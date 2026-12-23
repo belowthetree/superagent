@@ -306,9 +306,13 @@ export class OSBridgeService extends Service {
       return this.getDesktopAttachStatus()
     }
 
+    if (win.isFullScreen()) {
+      win.setFullScreen(false)
+    }
+    const b = win.getBounds()
     const myHwnd = this.readHwnd(win)
     this.attachState.originalParent = BigInt(w32.SetParent(myHwnd, workerW))
-    w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, b.width, b.height, SWP_NOACTIVATE)
 
     this.attachState.status = {
       supported: true,
@@ -339,6 +343,9 @@ export class OSBridgeService extends Service {
       } catch {
         // ignore
       }
+    }
+    if (process.env.SUPERAGENT_SMOKE_TEST !== '1' && !win.isDestroyed()) {
+      win.setFullScreen(true)
     }
     this.attachState.status = {
       supported: Boolean(w32),

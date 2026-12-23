@@ -95,16 +95,25 @@ function getAllWindows(): BrowserWindow[] {
 }
 
 function createDesktopWindow(): BrowserWindow {
-  const { workArea } = screen.getPrimaryDisplay()
+  const { bounds } = screen.getPrimaryDisplay()
   const win = new BrowserWindow({
-    x: workArea.x,
-    y: workArea.y,
-    width: workArea.width,
-    height: workArea.height,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
     frame: false,
+    thickFrame: false,
+    roundedCorners: false,
     transparent: false,
     backgroundColor: '#0b1120',
-    show: !isSmokeTest,
+    show: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: true,
+    fullscreen: !isSmokeTest,
+    simpleFullscreen: process.platform === 'darwin',
+    autoHideMenuBar: true,
     skipTaskbar: false,
     hasShadow: false,
     title: 'superagent Desktop',
@@ -116,6 +125,20 @@ function createDesktopWindow(): BrowserWindow {
       backgroundThrottling: !isSmokeTest,
     },
   })
+  win.setMenu(null)
+  win.setMenuBarVisibility(false)
+  win.setBounds(bounds)
+
+  if (!isSmokeTest) {
+    win.once('ready-to-show', () => {
+      if (win.isDestroyed()) return
+      const { bounds: b } = screen.getPrimaryDisplay()
+      win.setBounds(b)
+      win.setFullScreen(true)
+      win.show()
+    })
+  }
+
   win.on('closed', () => {
     desktopWindow = null
   })
@@ -138,9 +161,12 @@ function createOverlayWindow(): BrowserWindow {
     width: bounds.width,
     height: bounds.height,
     frame: false,
+    thickFrame: false,
+    roundedCorners: false,
     transparent: true,
     backgroundColor: '#00000000',
     alwaysOnTop: true,
+    autoHideMenuBar: true,
     skipTaskbar: true,
     resizable: false,
     movable: false,
@@ -156,6 +182,8 @@ function createOverlayWindow(): BrowserWindow {
       backgroundThrottling: !isSmokeTest,
     },
   })
+  win.setMenu(null)
+  win.setMenuBarVisibility(false)
   win.setAlwaysOnTop(true, 'screen-saver')
   win.setIgnoreMouseEvents(true, { forward: true })
   win.on('closed', () => {
@@ -228,10 +256,12 @@ function openRecoveryWindow(snapshot?: RecoverySnapshot): void {
 function startHeartbeatWatchdog(reason: string): void {
   if (watchdogTimer) clearTimeout(watchdogTimer)
   heartbeatReceived = false
+  const isDevInitialBoot = Boolean(process.env.ELECTRON_RENDERER_URL) && reason === 'initial boot'
+  const timeoutMs = isDevInitialBoot ? 12000 : 3000
   watchdogTimer = setTimeout(() => {
     if (heartbeatReceived || isQuitting) return
     void handleWatchdogTimeout(reason)
-  }, 3000)
+  }, timeoutMs)
 }
 
 async function handleWatchdogTimeout(reason: string): Promise<void> {
@@ -288,6 +318,9 @@ function activatePanicHatch(): void {
 function exitPanicMode(): void {
   panicActive = false
   if (desktopWindow && !desktopWindow.isDestroyed()) {
+    const { bounds } = screen.getPrimaryDisplay()
+    desktopWindow.setBounds(bounds)
+    desktopWindow.setFullScreen(true)
     desktopWindow.show()
     desktopWindow.focus()
   }
@@ -551,6 +584,17 @@ async function runSmokeVerification(): Promise<void> {
   }
   checks.tier1IframeMounted = clockMounted
 
+  // 7) Verify desktop window spans full primary display bounds
+  const primaryBounds = screen.getPrimaryDisplay().bounds
+  const winBounds = desktopWindow && !desktopWindow.isDestroyed() ? desktopWindow.getBounds() : null
+  checks.desktopFullscreenBounds = Boolean(
+    winBounds &&
+      winBounds.x === primaryBounds.x &&
+      winBounds.y === primaryBounds.y &&
+      winBounds.width === primaryBounds.width &&
+      winBounds.height === primaryBounds.height
+  )
+
   const allOk = Object.values(checks).every(Boolean)
   const clockState = ctx.sandboxHost.getPlugin('builtin.clock-note')
   console.log(
@@ -558,6 +602,8 @@ async function runSmokeVerification(): Promise<void> {
       {
         smoke: allOk ? 'PASSED' : 'FAILED',
         checks,
+        displayBounds: primaryBounds,
+        windowBounds: winBounds,
         clockNote: clockState
           ? {
               status: clockState.status,
@@ -597,6 +643,16 @@ app.whenReady().then(async () => {
   hostCtx = await bootHostKernel()
   desktopWindow = createDesktopWindow()
   overlayWindow = createOverlayWindow()
+
+  screen.on('display-metrics-changed', () => {
+    const { bounds } = screen.getPrimaryDisplay()
+    if (desktopWindow && !desktopWindow.isDestroyed() && !hostCtx?.get('osBridge')?.getDesktopAttachStatus().attached) {
+      desktopWindow.setBounds(bounds)
+    }
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.setBounds(bounds)
+    }
+  })
 
   const merged = await hostCtx.configPatch.getMerged()
   if (merged.desktopAttach === 'auto' && !isSmokeTest) {
