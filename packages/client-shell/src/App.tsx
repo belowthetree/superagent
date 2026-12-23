@@ -693,6 +693,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         onOpenPath={(p) => void rpc.invoke('os.openPath', p)}
         onOpenExternal={(u) => void rpc.invoke('os.openExternal', u)}
         onCopyText={(t) => void rpc.invoke('os.writeClipboard', t)}
+        onResolveAppIcons={(targets) =>
+          rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({}))
+        }
         onOpenAiCreator={(promptText) => {
           setInitialPrompt(promptText || '')
           setTargetPluginId(undefined)

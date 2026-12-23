@@ -43,6 +43,7 @@ export interface LauncherPluginProps {
   onOpenPath?: (filePath: string) => void
   onOpenExternal?: (url: string) => void
   onCopyText?: (text: string) => void
+  onResolveAppIcons?: (targets: string[]) => Promise<Record<string, string>>
   onAgentChat?: (prompt: string) => void
   onOpenAiCreator: (initialPrompt?: string) => void
   onOpenSwitcher: () => void
@@ -65,6 +66,7 @@ interface LauncherItem {
   subtitle: string
   badge?: string
   isCalc?: boolean
+  hasImageIcon?: boolean
   icon: React.ReactNode
   run: () => void
 }
@@ -143,6 +145,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   onOpenPath,
   onOpenExternal,
   onCopyText,
+  onResolveAppIcons,
   onAgentChat,
   onOpenAiCreator,
   onOpenSwitcher,
@@ -162,9 +165,11 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   const [mode, setMode] = useState<'search' | 'chat'>('search')
   const [chatPrompt, setChatPrompt] = useState('')
   const [fileResults, setFileResults] = useState<OsFileInfo[]>([])
+  const [resolvedIcons, setResolvedIcons] = useState<Record<string, string>>({})
   const inputRef = useRef<HTMLInputElement>(null)
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const fileReqIdRef = useRef(0)
+  const requestedIconsRef = useRef<Set<string>>(new Set())
 
   const focusInput = () => {
     requestAnimationFrame(() => inputRef.current?.focus())
@@ -203,6 +208,41 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
 
   const trimmedQuery = query.trim()
 
+  const matchedApps = useMemo<OsAppInfo[]>(() => {
+    const q = trimmedQuery.toLowerCase()
+    if (!q) return []
+    const scored: Array<{ app: OsAppInfo; score: number }> = []
+    for (const app of apps) {
+      const nameRank = rankText(app.name, q)
+      const pathRank = app.path.toLowerCase().includes(q) ? 3 : -1
+      const score = nameRank >= 0 ? nameRank : pathRank
+      if (score >= 0) scored.push({ app, score })
+    }
+    scored.sort((a, b) => a.score - b.score || a.app.name.length - b.app.name.length)
+    return scored.slice(0, 8).map((s) => s.app)
+  }, [trimmedQuery, apps])
+
+  useEffect(() => {
+    if (!onResolveAppIcons || matchedApps.length === 0) return
+    const missing: string[] = []
+    for (const app of matchedApps) {
+      if (app.icon || resolvedIcons[app.path] || requestedIconsRef.current.has(app.path)) continue
+      requestedIconsRef.current.add(app.path)
+      missing.push(app.path)
+    }
+    if (missing.length === 0) return
+    let cancelled = false
+    void onResolveAppIcons(missing)
+      .then((map) => {
+        if (cancelled || !map || Object.keys(map).length === 0) return
+        setResolvedIcons((prev) => ({ ...prev, ...map }))
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [matchedApps, onResolveAppIcons, resolvedIcons])
+
   const items = useMemo<LauncherItem[]>(() => {
     const q = trimmedQuery.toLowerCase()
     if (!q) return []
@@ -231,21 +271,19 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     }
 
     // 2. Local Applications & System Tools (prefix ranked first)
-    const matchedApps: Array<{ app: OsAppInfo; score: number }> = []
-    for (const app of apps) {
-      const nameRank = rankText(app.name, q)
-      const pathRank = app.path.toLowerCase().includes(q) ? 3 : -1
-      const score = nameRank >= 0 ? nameRank : pathRank
-      if (score >= 0) matchedApps.push({ app, score })
-    }
-    matchedApps.sort((a, b) => a.score - b.score || a.app.name.length - b.app.name.length)
-    for (const { app } of matchedApps.slice(0, 8)) {
+    for (const app of matchedApps) {
+      const iconUrl = app.icon || resolvedIcons[app.path]
       list.push({
         id: app.id,
         category: app.category === 'system' ? '系统' : '应用',
         title: app.name,
         subtitle: app.path,
-        icon: <Terminal size={15} />,
+        hasImageIcon: Boolean(iconUrl),
+        icon: iconUrl ? (
+          <img src={iconUrl} alt="" className="w-7 h-7 object-contain shrink-0" draggable={false} />
+        ) : (
+          <Terminal size={15} />
+        ),
         run: () => {
           onLaunchApp(app.path)
           onClose()
@@ -269,8 +307,9 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
         title: w.title,
         subtitle: `${w.processName ? `${w.processName} · ` : ''}${w.bounds.w}×${w.bounds.h}`,
         badge: w.isMinimized ? '已最小化' : undefined,
+        hasImageIcon: Boolean(w.iconDataUrl),
         icon: w.iconDataUrl ? (
-          <img src={w.iconDataUrl} alt="" className="w-5 h-5 object-contain rounded-sm" />
+          <img src={w.iconDataUrl} alt="" className="w-7 h-7 object-contain shrink-0" draggable={false} />
         ) : (
           <AppWindow size={15} />
         ),
@@ -489,7 +528,8 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     return list.slice(0, 28)
   }, [
     trimmedQuery,
-    apps,
+    matchedApps,
+    resolvedIcons,
     windows,
     fileResults,
     plugins,
@@ -564,20 +604,20 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
 
   return (
     <div
-      className="fixed inset-0 flex items-start justify-center pt-[18vh] px-4"
-      style={{ background: 'rgba(2, 6, 23, 0.28)', backdropFilter: 'blur(3px)' }}
+      className="fixed inset-0 flex items-start justify-center pt-[22vh] px-4"
+      style={{ background: 'transparent' }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
     >
       <div
-        className="w-full max-w-[660px] overflow-hidden flex flex-col rounded-2xl"
+        className="w-full max-w-[680px] overflow-hidden flex flex-col rounded-2xl"
         style={{
           background: 'var(--desk-bg-surface-strong)',
-          backdropFilter: 'blur(var(--desk-blur))',
-          WebkitBackdropFilter: 'blur(var(--desk-blur))',
+          backdropFilter: 'blur(28px) saturate(160%)',
+          WebkitBackdropFilter: 'blur(28px) saturate(160%)',
           border: '1px solid var(--desk-border-active)',
-          boxShadow: '0 24px 64px rgba(2, 6, 23, 0.55)',
+          boxShadow: '0 28px 72px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.08)',
           color: 'var(--desk-text-primary)',
         }}
         onKeyDown={handleKeyDown}
@@ -626,18 +666,18 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
         ) : (
           <>
             <div
-              className="flex items-center gap-3 px-4 py-3.5"
+              className="flex items-center gap-3 px-5 py-3.5"
               style={{
                 borderBottom: trimmedQuery ? '1px solid var(--desk-border)' : 'none',
               }}
             >
-              <Search size={19} style={{ color: 'var(--desk-accent)' }} className="shrink-0" />
+              <Search size={21} style={{ color: 'var(--desk-accent)' }} className="shrink-0" />
               <input
                 ref={inputRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索应用、窗口、文件、计算或指令..."
-                className="flex-1 bg-transparent outline-none text-[15px]"
+                className="flex-1 bg-transparent outline-none text-[17px]"
                 style={{ color: 'var(--desk-text-primary)' }}
               />
               <button
@@ -686,10 +726,14 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                       >
                         <div
                           className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
-                          style={{
-                            background: item.isCalc ? 'var(--desk-accent-soft)' : 'rgba(148,163,184,0.12)',
-                            border: `1px solid ${item.isCalc ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
-                          }}
+                          style={
+                            item.hasImageIcon
+                              ? undefined
+                              : {
+                                  background: item.isCalc ? 'var(--desk-accent-soft)' : 'rgba(148,163,184,0.12)',
+                                  border: `1px solid ${item.isCalc ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
+                                }
+                          }
                         >
                           {item.icon}
                         </div>

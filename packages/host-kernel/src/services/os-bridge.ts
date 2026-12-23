@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
+import zlib from 'node:zlib'
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { Service, type Context } from '@deepseek-ai/cordis'
@@ -160,7 +161,60 @@ interface Win32Bindings {
   DwmGetWindowAttributeRect: any
   SHAppBarMessage: any
   SystemParametersInfoWGetRect: any
+  PrivateExtractIconsW: any
+  ExtractIconExW: any
+  SHGetFileInfoW: any
+  DestroyIcon: any
+  GetIconInfo: any
+  GetDC: any
+  ReleaseDC: any
+  GetObjectW: any
+  GetDIBits: any
+  DeleteObject: any
   appBarDataSize: number
+  bitmapSize: number
+  bihSize: number
+  shfiSize: number
+}
+
+function pngCrc32(buf: Buffer): number {
+  let c = 0xffffffff
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i]
+    for (let k = 0; k < 8; k++) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1))
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const out = Buffer.alloc(12 + data.length)
+  out.writeUInt32BE(data.length, 0)
+  out.write(type, 4, 4, 'ascii')
+  data.copy(out, 8)
+  out.writeUInt32BE(pngCrc32(out.subarray(4, 8 + data.length)), 8 + data.length)
+  return out
+}
+
+function encodeRgbaToPng(w: number, h: number, rgba: Buffer): Buffer {
+  const stride = w * 4 + 1
+  const raw = Buffer.alloc(stride * h)
+  for (let y = 0; y < h; y++) {
+    raw[y * stride] = 0
+    rgba.copy(raw, y * stride + 1, y * w * 4, (y + 1) * w * 4)
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(w, 0)
+  ihdr.writeUInt32BE(h, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
 }
 
 const SWP_NOSIZE = 0x0001
@@ -377,6 +431,48 @@ export class OSBridgeService extends Service {
         rc: 'SA_RECT',
         lParam: 'intptr_t',
       })
+      const ICONINFO = koffi.struct('SA_ICONINFO', {
+        fIcon: 'int32',
+        xHotspot: 'uint32',
+        yHotspot: 'uint32',
+        hbmMask: 'uintptr_t',
+        hbmColor: 'uintptr_t',
+      })
+      const BITMAP = koffi.struct('SA_BITMAP', {
+        bmType: 'int32',
+        bmWidth: 'int32',
+        bmHeight: 'int32',
+        bmWidthBytes: 'int32',
+        bmPlanes: 'uint16',
+        bmBitsPixel: 'uint16',
+        bmBits: 'uintptr_t',
+      })
+      const BITMAPINFOHEADER = koffi.struct('SA_BITMAPINFOHEADER', {
+        biSize: 'uint32',
+        biWidth: 'int32',
+        biHeight: 'int32',
+        biPlanes: 'uint16',
+        biBitCount: 'uint16',
+        biCompression: 'uint32',
+        biSizeImage: 'uint32',
+        biXPelsPerMeter: 'int32',
+        biYPelsPerMeter: 'int32',
+        biClrUsed: 'uint32',
+        biClrImportant: 'uint32',
+      })
+      const SHFILEINFOW = koffi.struct('SA_SHFILEINFOW', {
+        hIcon: 'uintptr_t',
+        iIcon: 'int32',
+        dwAttributes: 'uint32',
+        szDisplayName: koffi.array('uint16', 260),
+        szTypeName: koffi.array('uint16', 80),
+      })
+      let gdi32: any = null
+      try {
+        gdi32 = koffi.load('gdi32.dll')
+      } catch {
+        gdi32 = null
+      }
       const EnumWindowsProto = koffi.proto('bool __stdcall EnumWindowsProc(uintptr_t hwnd, intptr_t lParam)')
 
       const bindings: Win32Bindings = {
@@ -443,10 +539,41 @@ export class OSBridgeService extends Service {
         SystemParametersInfoWGetRect: user32.func(
           'bool __stdcall SystemParametersInfoW(uint32 uiAction, uint32 uiParam, _Out_ SA_RECT* pvParam, uint32 fWinIni)'
         ),
+        PrivateExtractIconsW: user32.func(
+          'uint32 __stdcall PrivateExtractIconsW(str16 szFileName, int nIconIndex, int cxIcon, int cyIcon, _Out_ uintptr_t* phicon, _Out_ uint32* piconid, uint32 nIcons, uint32 flags)'
+        ),
+        ExtractIconExW: shell32
+          ? shell32.func(
+              'uint32 __stdcall ExtractIconExW(str16 lpszFile, int nIconIndex, _Out_ uintptr_t* phiconLarge, _Out_ uintptr_t* phiconSmall, uint32 nIcons)'
+            )
+          : null,
+        SHGetFileInfoW: shell32
+          ? shell32.func(
+              'uintptr_t __stdcall SHGetFileInfoW(str16 pszPath, uint32 dwFileAttributes, _Out_ SA_SHFILEINFOW* psfi, uint32 cbFileInfo, uint32 uFlags)'
+            )
+          : null,
+        DestroyIcon: user32.func('bool __stdcall DestroyIcon(uintptr_t hIcon)'),
+        GetIconInfo: user32.func('bool __stdcall GetIconInfo(uintptr_t hIcon, _Out_ SA_ICONINFO* piconinfo)'),
+        GetDC: user32.func('uintptr_t __stdcall GetDC(uintptr_t hWnd)'),
+        ReleaseDC: user32.func('int __stdcall ReleaseDC(uintptr_t hWnd, uintptr_t hDC)'),
+        GetObjectW: gdi32 ? gdi32.func('int __stdcall GetObjectW(uintptr_t h, int c, _Out_ SA_BITMAP* pv)') : null,
+        GetDIBits: gdi32
+          ? gdi32.func(
+              'int __stdcall GetDIBits(uintptr_t hdc, uintptr_t hbm, uint32 start, uint32 cLines, _Out_ uint8* lpvBits, _Inout_ SA_BITMAPINFOHEADER* lpbmi, uint32 usage)'
+            )
+          : null,
+        DeleteObject: gdi32 ? gdi32.func('bool __stdcall DeleteObject(uintptr_t ho)') : null,
         appBarDataSize: koffi.sizeof(APPBARDATA),
+        bitmapSize: koffi.sizeof(BITMAP),
+        bihSize: koffi.sizeof(BITMAPINFOHEADER),
+        shfiSize: koffi.sizeof(SHFILEINFOW),
       }
       void RECT
       void APPBARDATA
+      void ICONINFO
+      void BITMAP
+      void BITMAPINFOHEADER
+      void SHFILEINFOW
       cachedWin32State.bindings = bindings
       return bindings
     } catch (err) {
@@ -464,6 +591,7 @@ export class OSBridgeService extends Service {
   private registerRpcs(): void {
     const gw = this.ownerCtx.gateway
     gw.expose('os.scanApps', () => this.scanApplications())
+    gw.expose('os.getAppIcons', (targets: string[]) => this.getAppIcons(targets))
     gw.expose('os.launchApp', (target: string) => this.launchApp(target))
     gw.expose('os.openExternal', (url: string) => this.openExternal(url))
     gw.expose('os.searchFiles', (query: string, limit?: number) => this.searchFiles(query, limit))
@@ -1728,24 +1856,17 @@ export class OSBridgeService extends Service {
   }
 
   async hydrateWindowIcons(wins: OsWindowInfo[]): Promise<boolean> {
-    const electronApp = this.electronDeps.app
-    if (!electronApp?.getFileIcon) return false
     const missing = wins.filter((w) => w.exePath && !this.iconCache.has(w.exePath))
     if (missing.length === 0) return false
     let updated = false
     await Promise.all(
       missing.map(async (win) => {
         if (!win.exePath) return
-        try {
-          const img = await electronApp.getFileIcon(win.exePath, { size: 'normal' })
-          const url = img.isEmpty() ? null : img.toDataURL()
-          this.iconCache.set(win.exePath, url)
-          if (url) {
-            win.iconDataUrl = url
-            updated = true
-          }
-        } catch {
-          this.iconCache.set(win.exePath, null)
+        const url = await this.tryExtractFileIcon(win.exePath, 0)
+        this.iconCache.set(win.exePath, url)
+        if (url) {
+          win.iconDataUrl = url
+          updated = true
         }
       })
     )
@@ -2190,6 +2311,11 @@ export class OSBridgeService extends Service {
 
   async scanApplications(): Promise<OsAppInfo[]> {
     if (Date.now() - this.appCache.ts < 60_000 && this.appCache.apps.length > 0) {
+      for (const app of this.appCache.apps) {
+        if (!app.icon && this.iconCache.has(app.path)) {
+          app.icon = this.iconCache.get(app.path) ?? undefined
+        }
+      }
       return this.appCache.apps
     }
     const apps: OsAppInfo[] = []
@@ -2236,9 +2362,251 @@ export class OSBridgeService extends Service {
     }
 
     apps.sort((a, b) => a.name.localeCompare(b.name))
+    const finalApps = apps.slice(0, 300)
+    for (const app of finalApps) {
+      if (this.iconCache.has(app.path)) {
+        app.icon = this.iconCache.get(app.path) ?? undefined
+      }
+    }
     this.appCache.ts = Date.now()
-    this.appCache.apps = apps.slice(0, 300)
+    this.appCache.apps = finalApps
     return this.appCache.apps
+  }
+
+  private resolveSystemAppIconTarget(target: string): string | null {
+    if (process.platform !== 'win32') return null
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows'
+    const sys32 = path.join(sysRoot, 'System32')
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
+    const lower = target.toLowerCase()
+    const candidates: string[] = []
+
+    if (lower === 'notepad.exe' || lower === 'calc.exe' || lower === 'mspaint.exe' || lower === 'control.exe') {
+      candidates.push(path.join(sys32, lower))
+    } else if (lower === 'taskmgr.exe') {
+      candidates.push(path.join(sys32, 'Taskmgr.exe'))
+    } else if (lower === 'explorer.exe') {
+      candidates.push(path.join(sysRoot, 'explorer.exe'))
+    } else if (lower === 'powershell.exe') {
+      candidates.push(path.join(sys32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'))
+    } else if (lower === 'wt.exe') {
+      candidates.push(
+        path.join(localAppData, 'Microsoft', 'WindowsApps', 'wt.exe'),
+        path.join(sys32, 'cmd.exe')
+      )
+    } else if (lower === 'ms-settings:') {
+      candidates.push(path.join(sysRoot, 'ImmersiveControlPanel', 'SystemSettings.exe'))
+    }
+
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c
+    }
+    return null
+  }
+
+  private hiconToPngDataUrl(w32: Win32Bindings, hIcon: bigint): string | null {
+    if (!w32.GetObjectW || !w32.GetDIBits || !w32.DeleteObject) return null
+    const ii = { fIcon: 0, xHotspot: 0, yHotspot: 0, hbmMask: 0n, hbmColor: 0n }
+    if (!w32.GetIconInfo(hIcon, ii)) return null
+    try {
+      const hbm = ii.hbmColor !== 0n ? ii.hbmColor : ii.hbmMask
+      if (hbm === 0n) return null
+      const bm = {
+        bmType: 0,
+        bmWidth: 0,
+        bmHeight: 0,
+        bmWidthBytes: 0,
+        bmPlanes: 0,
+        bmBitsPixel: 0,
+        bmBits: 0n,
+      }
+      if (!w32.GetObjectW(hbm, w32.bitmapSize, bm)) return null
+      const w = bm.bmWidth
+      const h = ii.hbmColor !== 0n ? Math.abs(bm.bmHeight) : Math.floor(Math.abs(bm.bmHeight) / 2)
+      if (w <= 0 || h <= 0 || w > 512 || h > 512) return null
+
+      const hdc = BigInt(w32.GetDC(0n))
+      if (hdc === 0n) return null
+      try {
+        const bgra = Buffer.alloc(w * h * 4)
+        const bih = {
+          biSize: w32.bihSize,
+          biWidth: w,
+          biHeight: -h,
+          biPlanes: 1,
+          biBitCount: 32,
+          biCompression: 0,
+          biSizeImage: 0,
+          biXPelsPerMeter: 0,
+          biYPelsPerMeter: 0,
+          biClrUsed: 0,
+          biClrImportant: 0,
+        }
+        const got = Number(w32.GetDIBits(hdc, hbm, 0, h, bgra, bih, 0))
+        if (got <= 0) return null
+
+        let hasAlpha = false
+        for (let i = 3; i < bgra.length; i += 4) {
+          if (bgra[i] !== 0) {
+            hasAlpha = true
+            break
+          }
+        }
+        if (!hasAlpha && ii.hbmMask !== 0n) {
+          const maskBuf = Buffer.alloc(w * h * 4)
+          const mbih = { ...bih }
+          if (Number(w32.GetDIBits(hdc, ii.hbmMask, 0, h, maskBuf, mbih, 0)) > 0) {
+            for (let i = 0; i < w * h; i++) {
+              bgra[i * 4 + 3] = maskBuf[i * 4] === 0 ? 255 : 0
+            }
+          }
+        }
+
+        const rgba = Buffer.alloc(w * h * 4)
+        for (let i = 0; i < w * h * 4; i += 4) {
+          rgba[i] = bgra[i + 2]
+          rgba[i + 1] = bgra[i + 1]
+          rgba[i + 2] = bgra[i]
+          rgba[i + 3] = bgra[i + 3]
+        }
+        const png = encodeRgbaToPng(w, h, rgba)
+        return `data:image/png;base64,${png.toString('base64')}`
+      } finally {
+        w32.ReleaseDC(0n, hdc)
+      }
+    } catch {
+      return null
+    } finally {
+      if (ii.hbmColor !== 0n) w32.DeleteObject(ii.hbmColor)
+      if (ii.hbmMask !== 0n) w32.DeleteObject(ii.hbmMask)
+    }
+  }
+
+  private extractWin32IconDataUrl(filePath: string, iconIndex = 0): string | null {
+    const w32 = this.loadWin32()
+    if (!w32 || !filePath) return null
+    let hIcon = 0n
+    try {
+      const ph = [0n]
+      const pid = [0]
+      const n = Number(w32.PrivateExtractIconsW(filePath, iconIndex, 64, 64, ph, pid, 1, 0))
+      if (n > 0 && n !== 0xffffffff && ph[0] !== 0n) {
+        hIcon = BigInt(ph[0])
+      }
+      if (hIcon === 0n && w32.ExtractIconExW) {
+        const large = [0n]
+        const small = [0n]
+        w32.ExtractIconExW(filePath, iconIndex, large, small, 1)
+        const lH = BigInt(large[0] || 0n)
+        const sH = BigInt(small[0] || 0n)
+        if (lH !== 0n) {
+          hIcon = lH
+          if (sH !== 0n) w32.DestroyIcon(sH)
+        } else if (sH !== 0n) {
+          hIcon = sH
+        }
+      }
+      if (hIcon === 0n && w32.SHGetFileInfoW && !filePath.toLowerCase().endsWith('.exe')) {
+        const shfi = {
+          hIcon: 0n,
+          iIcon: 0,
+          dwAttributes: 0,
+          szDisplayName: new Uint16Array(260),
+          szTypeName: new Uint16Array(80),
+        }
+        w32.SHGetFileInfoW(filePath, 0, shfi, w32.shfiSize, 0x100 /* SHGFI_ICON */)
+        if (shfi.hIcon) {
+          hIcon = BigInt(shfi.hIcon)
+        }
+      }
+      if (hIcon === 0n) return null
+      return this.hiconToPngDataUrl(w32, hIcon)
+    } catch {
+      return null
+    } finally {
+      if (hIcon !== 0n) {
+        try {
+          w32.DestroyIcon(hIcon)
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private async tryExtractFileIcon(filePath: string, iconIndex = 0): Promise<string | null> {
+    if (!filePath) return null
+    if (process.platform === 'win32') {
+      const nativeUrl = this.extractWin32IconDataUrl(filePath, iconIndex)
+      if (nativeUrl) return nativeUrl
+    }
+    const electronApp = this.electronDeps.app
+    if (!electronApp?.getFileIcon) return null
+    try {
+      const img = await electronApp.getFileIcon(filePath, { size: 'normal' })
+      return img.isEmpty() ? null : img.toDataURL()
+    } catch {
+      return null
+    }
+  }
+
+  private async resolveSingleAppIcon(target: string): Promise<string | null> {
+    if (this.iconCache.has(target)) {
+      return this.iconCache.get(target) ?? null
+    }
+
+    let url: string | null = null
+    const lower = target.toLowerCase()
+
+    if (process.platform === 'win32' && lower.endsWith('.lnk')) {
+      try {
+        const link = this.electronDeps.shell?.readShortcutLink?.(target)
+        if (link) {
+          if (link.icon && fs.existsSync(link.icon)) {
+            url = await this.tryExtractFileIcon(link.icon, link.iconIndex ?? 0)
+          }
+          if (!url && link.target && fs.existsSync(link.target)) {
+            url = await this.tryExtractFileIcon(link.target, 0)
+          }
+        }
+      } catch {
+        // fall through to reading icon directly from the .lnk shortcut
+      }
+      if (!url) {
+        url = await this.tryExtractFileIcon(target, 0)
+      }
+    } else if (lower.endsWith(':') || (!path.isAbsolute(target) && process.platform === 'win32')) {
+      const resolved = this.resolveSystemAppIconTarget(target)
+      if (resolved) {
+        url = await this.tryExtractFileIcon(resolved, 0)
+      }
+    } else {
+      url = await this.tryExtractFileIcon(target, 0)
+    }
+
+    this.iconCache.set(target, url)
+    return url
+  }
+
+  async getAppIcons(targets: string[]): Promise<Record<string, string>> {
+    const result: Record<string, string> = {}
+    if (!Array.isArray(targets) || targets.length === 0) return result
+    const unique = Array.from(new Set(targets.filter((t): t is string => typeof t === 'string' && t.length > 0))).slice(0, 20)
+    await Promise.all(
+      unique.map(async (target) => {
+        const url = await this.resolveSingleAppIcon(target)
+        if (url) {
+          result[target] = url
+        }
+      })
+    )
+    if (this.appCache.apps.length > 0 && Object.keys(result).length > 0) {
+      for (const app of this.appCache.apps) {
+        const icon = result[app.path]
+        if (icon) app.icon = icon
+      }
+    }
+    return result
   }
 
   private async collectShortcuts(

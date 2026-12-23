@@ -13,6 +13,7 @@ import {
   OSBridgeService,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
+import { vi } from 'vitest'
 
 const tempDirs: string[] = []
 
@@ -190,6 +191,64 @@ describe('Focus border DIP conversion and OSBridge frame probe', () => {
       expect(frame.rectPx.w).toBeGreaterThanOrEqual(80)
       expect(frame.rectPx.h).toBeGreaterThanOrEqual(60)
       expect(typeof frame.isMaximized).toBe('boolean')
+    }
+
+    await ctx.fiber.dispose()
+  })
+})
+
+describe('OSBridgeService.getAppIcons', () => {
+  it('returns {} for empty input, resolves .lnk and system targets, caches results, and backfills scanApplications', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-app-icons-'))
+    tempDirs.push(dir)
+
+    const fakeExe = path.join(dir, 'MyApp.exe')
+    const fakeLnk = path.join(dir, 'MyApp.lnk')
+    await fsp.writeFile(fakeExe, '', 'utf8')
+    await fsp.writeFile(fakeLnk, '', 'utf8')
+
+    const getFileIcon = vi.fn(async (p: string) => ({
+      isEmpty: () => false,
+      toDataURL: () => `data:image/png;base64,${Buffer.from(p).toString('base64')}`,
+    }))
+    const readShortcutLink = vi.fn(() => ({ target: fakeExe, icon: '', iconIndex: 0 }))
+
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      autoGrantPermissions: true,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx, {
+      app: { getFileIcon } as unknown as Electron.App,
+      shell: { readShortcutLink } as unknown as Electron.Shell,
+    })
+
+    expect(await osBridge.getAppIcons([])).toEqual({})
+
+    const targets = process.platform === 'win32' ? [fakeLnk, 'notepad.exe'] : [fakeExe]
+    const first = await osBridge.getAppIcons(targets)
+    expect(first[targets[0]]).toMatch(/^data:image\/png;base64,/)
+    if (process.platform === 'win32') {
+      expect(readShortcutLink).toHaveBeenCalledWith(fakeLnk)
+      expect(getFileIcon).toHaveBeenCalledWith(fakeExe, { size: 'normal' })
+      expect(first['notepad.exe']).toMatch(/^data:image\/png;base64,/)
+      const png = Buffer.from(first['notepad.exe'].slice('data:image/png;base64,'.length), 'base64')
+      expect(png.readUInt32BE(16)).toBe(64)
+      expect(png.readUInt32BE(20)).toBe(64)
+    }
+
+    const callsAfterFirst = getFileIcon.mock.calls.length
+    const second = await osBridge.getAppIcons(targets)
+    expect(second).toEqual(first)
+    expect(getFileIcon.mock.calls.length).toBe(callsAfterFirst)
+
+    if (process.platform === 'win32') {
+      const apps = await osBridge.scanApplications()
+      const notepad = apps.find((a) => a.path === 'notepad.exe')
+      expect(notepad?.icon).toBe(first['notepad.exe'])
     }
 
     await ctx.fiber.dispose()
