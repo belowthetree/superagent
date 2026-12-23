@@ -12,6 +12,9 @@
 #ifndef ABM_SETSTATE
 #define ABM_SETSTATE 0x0000000a
 #endif
+#ifndef VK_NONAME
+#define VK_NONAME 0xFC
+#endif
 
 /*
  * superagent low-level Win32 hook helper (WH_KEYBOARD_LL + SetWinEventHook).
@@ -43,7 +46,13 @@ enum HookEventType {
   EV_WIN_RESTORE = 15,
   EV_WIN_DRAG_START = 16,
   EV_WIN_DRAG_MOVE = 17,
-  EV_WIN_DRAG_END = 18
+  EV_WIN_DRAG_END = 18,
+  EV_CTRL_ALT_TAB = 19,
+  EV_CTRL_ALT_SHIFT_TAB = 20,
+  EV_NAV_HOME = 21,
+  EV_NAV_END = 22,
+  EV_CONFIRM = 23,
+  EV_CLOSE_SELECTED = 24
 };
 
 struct HookEvent {
@@ -167,8 +176,20 @@ static void write_event_json(const struct HookEvent* e) {
     case EV_ALT_SHIFT_TAB:
       fputs("{\"type\":\"alt-tab\",\"shift\":true}\n", stdout);
       break;
+    case EV_CTRL_ALT_TAB:
+      fputs("{\"type\":\"ctrl-alt-tab\",\"shift\":false}\n", stdout);
+      break;
+    case EV_CTRL_ALT_SHIFT_TAB:
+      fputs("{\"type\":\"ctrl-alt-tab\",\"shift\":true}\n", stdout);
+      break;
     case EV_ALT_RELEASE:
       fputs("{\"type\":\"alt-release\"}\n", stdout);
+      break;
+    case EV_CONFIRM:
+      fputs("{\"type\":\"confirm\"}\n", stdout);
+      break;
+    case EV_CLOSE_SELECTED:
+      fputs("{\"type\":\"close-selected\"}\n", stdout);
       break;
     case EV_CANCEL:
       fputs("{\"type\":\"cancel\"}\n", stdout);
@@ -184,6 +205,12 @@ static void write_event_json(const struct HookEvent* e) {
       break;
     case EV_NAV_DOWN:
       fputs("{\"type\":\"nav\",\"dir\":\"down\"}\n", stdout);
+      break;
+    case EV_NAV_HOME:
+      fputs("{\"type\":\"nav\",\"dir\":\"home\"}\n", stdout);
+      break;
+    case EV_NAV_END:
+      fputs("{\"type\":\"nav\",\"dir\":\"end\"}\n", stdout);
       break;
     case EV_WIN_FOREGROUND:
       fprintf(stdout, "{\"type\":\"win-foreground\",\"hwnd\":\"%llu\"}\n", e->hwnd);
@@ -293,18 +320,54 @@ static DWORD WINAPI parent_watch_thread(LPVOID param) {
   return 0;
 }
 
+static void suppress_alt_menu_activation(void) {
+  INPUT in;
+  memset(&in, 0, sizeof(in));
+  in.type = INPUT_KEYBOARD;
+  in.ki.wVk = VK_NONAME;
+  in.ki.dwFlags = KEYEVENTF_KEYUP;
+  SendInput(1, &in, sizeof(INPUT));
+}
+
 static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
   if (nCode == HC_ACTION && InterlockedCompareExchange(&g_enabled, 0, 0) != 0) {
     const KBDLLHOOKSTRUCT* kb = (const KBDLLHOOKSTRUCT*)lParam;
+    if (kb->flags & LLKHF_INJECTED) {
+      return CallNextHookEx(g_hook, nCode, wParam, lParam);
+    }
     int isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     int isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
     int ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     int shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     int altDown = ((kb->flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+    int winDown = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
     LONG active = InterlockedCompareExchange(&g_altTabActive, 0, 0);
 
-    if (kb->vkCode == VK_TAB && altDown && !ctrlDown) {
+    /* Auto-unstuck guard if Alt keyup was swallowed by UAC / Lock Screen */
+    if (active && !isUp && !altDown) {
+      InterlockedExchange(&g_altTabActive, 0);
+      enqueue_event(EV_ALT_RELEASE);
+      return CallNextHookEx(g_hook, nCode, wParam, lParam);
+    }
+
+    /* Ctrl+Alt+Tab: Windows sticky window switcher */
+    if (kb->vkCode == VK_TAB && altDown && ctrlDown && !winDown) {
       if (isDown) {
+        suppress_alt_menu_activation();
+        enqueue_event(shiftDown ? EV_CTRL_ALT_SHIFT_TAB : EV_CTRL_ALT_TAB);
+        return 1;
+      }
+      if (isUp) {
+        return 1;
+      }
+    }
+
+    /* Alt+Tab: classic hold-to-browse switcher */
+    if (kb->vkCode == VK_TAB && altDown && !ctrlDown && !winDown) {
+      if (isDown) {
+        if (!active) {
+          suppress_alt_menu_activation();
+        }
         InterlockedExchange(&g_altTabActive, 1);
         enqueue_event(shiftDown ? EV_ALT_SHIFT_TAB : EV_ALT_TAB);
         return 1;
@@ -323,6 +386,17 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
         if (kb->vkCode == VK_RIGHT) { enqueue_event(EV_NAV_RIGHT); return 1; }
         if (kb->vkCode == VK_UP) { enqueue_event(EV_NAV_UP); return 1; }
         if (kb->vkCode == VK_DOWN) { enqueue_event(EV_NAV_DOWN); return 1; }
+        if (kb->vkCode == VK_HOME) { enqueue_event(EV_NAV_HOME); return 1; }
+        if (kb->vkCode == VK_END) { enqueue_event(EV_NAV_END); return 1; }
+        if (kb->vkCode == VK_RETURN || kb->vkCode == VK_SPACE) {
+          InterlockedExchange(&g_altTabActive, 0);
+          enqueue_event(EV_CONFIRM);
+          return 1;
+        }
+        if (kb->vkCode == VK_DELETE || kb->vkCode == 0x57 /* W */ || kb->vkCode == 0x51 /* Q */) {
+          enqueue_event(EV_CLOSE_SELECTED);
+          return 1;
+        }
         if (kb->vkCode == VK_ESCAPE) {
           InterlockedExchange(&g_altTabActive, 0);
           enqueue_event(EV_CANCEL);

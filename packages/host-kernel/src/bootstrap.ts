@@ -360,19 +360,25 @@ function createOverlayWindow(): BrowserWindow {
   return win
 }
 
-function setOverlayInteractive(interactive: boolean): void {
+function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
   overlayInteractive = interactive
   if (!overlayWindow || overlayWindow.isDestroyed()) return
   if (interactive) {
     overlayWindow.setIgnoreMouseEvents(false)
     if (!isSmokeTest) {
-      overlayWindow.show()
-      overlayWindow.focus()
+      if (shouldFocus) {
+        overlayWindow.show()
+        overlayWindow.focus()
+      } else {
+        overlayWindow.showInactive()
+      }
     }
   } else {
     overlayWindow.setIgnoreMouseEvents(true, { forward: true })
     if (!isSmokeTest) {
-      overlayWindow.blur()
+      if (overlayWindow.isFocused()) {
+        overlayWindow.blur()
+      }
       overlayWindow.hide()
     }
   }
@@ -391,7 +397,8 @@ function applySnapOverlayVisibility(snap: SnapPreviewState): void {
 
 function toggleOverlayView(
   view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null,
-  targetPluginId?: string
+  targetPluginId?: string,
+  opts?: { focus?: boolean }
 ): void {
   if (panicActive) return
   activeOverlayView = view
@@ -404,7 +411,7 @@ function toggleOverlayView(
     hostCtx?.get('gateway')?.broadcast('overlay:view', { view: null, targetPluginId })
     return
   }
-  setOverlayInteractive(true)
+  setOverlayInteractive(true, opts?.focus ?? true)
   hostCtx?.get('gateway')?.broadcast('overlay:view', { view, targetPluginId })
 }
 
@@ -632,12 +639,16 @@ async function bootHostKernel(): Promise<Context> {
 
   const switcher = new WindowSwitcherController({
     listWindows: () => osBridge.listOpenWindowsEnriched(),
+    listWindowsSync: () => osBridge.listOpenWindowsFast(),
+    hydrateIcons: (wins) => osBridge.hydrateWindowIcons(wins),
     focusWindow: (hwnd) => osBridge.focusWindow(hwnd),
     closeWindow: (hwnd) => osBridge.closeWindow(hwnd),
-    setOverlayVisible: (visible) => toggleOverlayView(visible ? 'switcher' : null),
+    setOverlayVisible: (visible, mode) =>
+      toggleOverlayView(visible ? 'switcher' : null, undefined, { focus: mode !== 'alt-hold' }),
     emitState: (state) => gateway.broadcast('switcher:state', state),
     resetHookSession: () => osBridge.resetAltTabHookSession(),
     columns: 4,
+    showDelayMs: 95,
   })
   switcherController = switcher
 
@@ -736,7 +747,9 @@ async function bootHostKernel(): Promise<Context> {
     switcher.hover(Number(index))
     return true
   })
-  gateway.expose('switcher.nav', (dir: 'left' | 'right' | 'up' | 'down') => switcher.onNav(dir))
+  gateway.expose('switcher.nav', (dir: 'left' | 'right' | 'up' | 'down' | 'home' | 'end') => switcher.onNav(dir))
+  gateway.expose('switcher.confirm', () => switcher.confirm())
+  gateway.expose('switcher.closeSelected', () => switcher.closeSelectedWindow())
   gateway.expose('switcher.closeWindow', (hwnd: string) => switcher.closeWindow(hwnd))
   gateway.expose('switcher.cancel', () => {
     switcher.cancel()
@@ -847,13 +860,28 @@ async function bootHostKernel(): Promise<Context> {
         if (panicActive) return
         if (ev.type === 'alt-tab') {
           void switcher.onAltTab(ev.shift)
+        } else if (ev.type === 'ctrl-alt-tab') {
+          void switcher.openSticky(ev.shift)
         } else if (ev.type === 'nav') {
           switcher.onNav(ev.dir)
+        } else if (ev.type === 'confirm') {
+          switcher.confirm()
+        } else if (ev.type === 'close-selected') {
+          switcher.closeSelectedWindow()
         } else if (ev.type === 'alt-release') {
           switcher.onAltRelease()
         } else if (ev.type === 'cancel') {
           switcher.cancel()
         } else if (ev.type.startsWith('win-')) {
+          if (ev.type === 'win-foreground') {
+            osBridge.recordWindowForeground(ev.hwnd)
+          } else if (ev.type === 'win-minimize') {
+            osBridge.recordWindowMinimized(ev.hwnd)
+          } else if (ev.type === 'win-restore') {
+            osBridge.recordWindowRestored(ev.hwnd)
+          } else if (ev.type === 'win-destroy') {
+            osBridge.recordWindowDestroyed(ev.hwnd)
+          }
           wm.handleWinEvent(ev)
         }
       },

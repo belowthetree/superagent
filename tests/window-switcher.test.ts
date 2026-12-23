@@ -10,6 +10,7 @@ import {
   IpcGatewayService,
   OSBridgeService,
   WindowSwitcherController,
+  sortWindowsByMru,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
 
@@ -88,6 +89,158 @@ describe('WindowSwitcherController state machine', () => {
     expect(ctrl.getState().active).toBe(false)
     expect(focused).toEqual(['103'])
     expect(resets).toBeGreaterThanOrEqual(1)
+  })
+
+  it('selects index 0 when desktop is focused (no foreground app window)', async () => {
+    const wins = makeWindows().map((w) => ({ ...w, isForeground: false }))
+    const ctrl = new WindowSwitcherController({
+      listWindows: async () => wins,
+      focusWindow: () => true,
+      closeWindow: () => true,
+      setOverlayVisible: () => undefined,
+      emitState: () => undefined,
+      resetHookSession: () => undefined,
+    })
+
+    const st = await ctrl.onAltTab(false)
+    expect(st.selectedIndex).toBe(0)
+  })
+
+  it('switches without flashing overlay on quick tap, reveals immediately on rapid multi-tap', async () => {
+    const focused: string[] = []
+    const visibleHistory: Array<{ visible: boolean; mode?: string }> = []
+    const ctrl = new WindowSwitcherController({
+      listWindows: async () => makeWindows(),
+      listWindowsSync: () => makeWindows(),
+      focusWindow: (hwnd) => {
+        focused.push(hwnd)
+        return true
+      },
+      closeWindow: () => true,
+      setOverlayVisible: (visible, mode) => visibleHistory.push({ visible, mode }),
+      emitState: () => undefined,
+      resetHookSession: () => undefined,
+      showDelayMs: 120,
+    })
+
+    // Quick flick: Alt+Tab then release before 120ms -> zero overlay flash
+    await ctrl.onAltTab(false)
+    expect(visibleHistory).toEqual([])
+    expect(ctrl.onAltRelease()).toBe(true)
+    expect(focused).toEqual(['102'])
+    expect(visibleHistory).toEqual([])
+
+    // Rapid double tap during delay -> reveals HUD immediately and moves to index 2
+    await ctrl.onAltTab(false)
+    expect(visibleHistory).toEqual([])
+    const st = await ctrl.onAltTab(false)
+    expect(st.selectedIndex).toBe(2)
+    expect(visibleHistory).toEqual([{ visible: true, mode: 'alt-hold' }])
+    ctrl.cancel()
+    expect(visibleHistory.at(-1)).toEqual({ visible: false, mode: undefined })
+  })
+
+  it('preserves quick Alt+Tab flick when Alt is released before async enumeration finishes', async () => {
+    const focused: string[] = []
+    const visibleHistory: boolean[] = []
+    let resolveList!: (wins: OsWindowInfo[]) => void
+
+    const ctrl = new WindowSwitcherController({
+      listWindows: () =>
+        new Promise<OsWindowInfo[]>((r) => {
+          resolveList = r
+        }),
+      focusWindow: (hwnd) => {
+        focused.push(hwnd)
+        return true
+      },
+      closeWindow: () => true,
+      setOverlayVisible: (v) => visibleHistory.push(v),
+      emitState: () => undefined,
+      resetHookSession: () => undefined,
+      showDelayMs: 95,
+    })
+
+    const p = ctrl.onAltTab(false)
+    // User rapidly releases Alt while listWindows is still pending
+    expect(ctrl.onAltRelease()).toBe(true)
+    resolveList(makeWindows())
+    await p
+
+    expect(focused).toEqual(['102'])
+    expect(visibleHistory).toEqual([])
+    expect(ctrl.getState().active).toBe(false)
+  })
+
+  it('supports sticky Ctrl+Alt+Tab mode, Home/End, Delete closeSelected, and confirm', async () => {
+    const focused: string[] = []
+    const closed: string[] = []
+    const ctrl = new WindowSwitcherController({
+      listWindows: async () => makeWindows(),
+      focusWindow: (hwnd) => {
+        focused.push(hwnd)
+        return true
+      },
+      closeWindow: (hwnd) => {
+        closed.push(hwnd)
+        return true
+      },
+      setOverlayVisible: () => undefined,
+      emitState: () => undefined,
+      resetHookSession: () => undefined,
+    })
+
+    const st = await ctrl.openSticky(false)
+    expect(st.active).toBe(true)
+    expect(st.interactiveMode).toBe('manual')
+
+    // Releasing Alt in sticky mode does NOT dismiss or focus
+    expect(ctrl.onAltRelease()).toBe(false)
+    expect(ctrl.getState().active).toBe(true)
+    expect(focused).toEqual([])
+
+    expect(ctrl.onNav('end').selectedIndex).toBe(4)
+    expect(ctrl.onNav('home').selectedIndex).toBe(0)
+    expect(ctrl.closeSelectedWindow()).toBe(true)
+    expect(closed).toEqual(['101'])
+    expect(ctrl.getState().windows.map((w) => w.hwnd)).toEqual(['102', '103', '104', '105'])
+
+    expect(ctrl.confirm()).toBe(true)
+    expect(focused).toEqual(['102'])
+    expect(ctrl.getState().active).toBe(false)
+  })
+
+  it('sorts windows by MRU with foreground first, topmost demoted, and minimized last', () => {
+    const raw: OsWindowInfo[] = [
+      { hwnd: 'top', title: 'Pinned Top', bounds: { x: 0, y: 0, w: 300, h: 300 }, isForeground: false, isMinimized: false },
+      { hwnd: 'min', title: 'Minimized', bounds: { x: 0, y: 0, w: 800, h: 600 }, isForeground: false, isMinimized: true },
+      { hwnd: 'b', title: 'App B', bounds: { x: 0, y: 0, w: 800, h: 600 }, isForeground: false, isMinimized: false },
+      { hwnd: 'a', title: 'App A', bounds: { x: 0, y: 0, w: 800, h: 600 }, isForeground: true, isMinimized: false },
+      { hwnd: 'c', title: 'App C', bounds: { x: 0, y: 0, w: 800, h: 600 }, isForeground: false, isMinimized: false },
+    ]
+    const topmost = new Set(['top'])
+
+    // Initial order: foreground 'a', then MRU 'b', unseen non-topmost 'c', unfocused topmost 'top', minimized 'min'
+    expect(sortWindowsByMru(raw, ['b', 'a', 'min'], topmost).map((w) => w.hwnd)).toEqual([
+      'a',
+      'b',
+      'c',
+      'top',
+      'min',
+    ])
+
+    // Ping-pong: switch foreground to 'b' -> 'a' becomes index 1
+    const toggled = raw.map((w) => ({
+      ...w,
+      isForeground: w.hwnd === 'b',
+    }))
+    expect(sortWindowsByMru(toggled, ['b', 'a', 'min'], topmost).map((w) => w.hwnd)).toEqual([
+      'b',
+      'a',
+      'c',
+      'top',
+      'min',
+    ])
   })
 })
 

@@ -27,7 +27,10 @@ interface ElectronOsDeps {
 export type AltTabHookEvent =
   | { type: 'ready' }
   | { type: 'alt-tab'; shift: boolean }
+  | { type: 'ctrl-alt-tab'; shift: boolean }
   | { type: 'alt-release' }
+  | { type: 'confirm' }
+  | { type: 'close-selected' }
   | { type: 'cancel' }
   | { type: 'nav'; dir: SwitcherNavDir }
   | { type: 'win-foreground'; hwnd: string }
@@ -40,6 +43,50 @@ export type AltTabHookEvent =
   | { type: 'win-drag-move'; hwnd: string; x: number; y: number; shift: boolean }
   | { type: 'win-drag-end'; hwnd: string; x: number; y: number; shift: boolean }
   | { type: 'error'; message: string }
+
+/**
+ * Pure Windows/macOS-style MRU window sorter:
+ * 1) Foreground window always first (index 0)
+ * 2) Non-minimized windows before minimized windows
+ * 3) Recorded MRU index ascending (most recently focused first)
+ * 4) Unseen windows: non-topmost before unfocused WS_EX_TOPMOST, then EnumWindows Z-order
+ */
+export function sortWindowsByMru(
+  windows: OsWindowInfo[],
+  mruOrder: readonly string[],
+  topmostHwnds?: ReadonlySet<string>
+): OsWindowInfo[] {
+  const mruMap = new Map<string, number>()
+  for (let i = 0; i < mruOrder.length; i++) {
+    mruMap.set(mruOrder[i], i)
+  }
+  const origIdx = new Map<string, number>()
+  for (let i = 0; i < windows.length; i++) {
+    origIdx.set(windows[i].hwnd, i)
+  }
+
+  return [...windows].sort((a, b) => {
+    const af = a.isForeground ? 0 : 1
+    const bf = b.isForeground ? 0 : 1
+    if (af !== bf) return af - bf
+
+    const amin = a.isMinimized ? 1 : 0
+    const bmin = b.isMinimized ? 1 : 0
+    if (amin !== bmin) return amin - bmin
+
+    const am = mruMap.get(a.hwnd) ?? Number.POSITIVE_INFINITY
+    const bm = mruMap.get(b.hwnd) ?? Number.POSITIVE_INFINITY
+    if (am !== bm) return am - bm
+
+    if (topmostHwnds) {
+      const at = topmostHwnds.has(a.hwnd) ? 1 : 0
+      const bt = topmostHwnds.has(b.hwnd) ? 1 : 0
+      if (at !== bt) return at - bt
+    }
+
+    return (origIdx.get(a.hwnd) ?? 0) - (origIdx.get(b.hwnd) ?? 0)
+  })
+}
 
 interface Win32Bindings {
   koffi: any
@@ -62,12 +109,16 @@ interface Win32Bindings {
   GetWindowRect: any
   GetWindowLongPtrW: any
   GetWindow: any
+  GetAncestor: any
+  GetLastActivePopup: any
   GetForegroundWindow: any
   GetWindowThreadProcessId: any
   GetSystemMetrics: any
   AttachThreadInput: any
+  AllowSetForegroundWindow: any
   BringWindowToTop: any
   SetForegroundWindow: any
+  SwitchToThisWindow: any
   ShowWindow: any
   GetCurrentThreadId: any
   OpenProcess: any
@@ -96,9 +147,13 @@ const GWL_EXSTYLE = -20
 const WS_THICKFRAME = 0x00040000
 const WS_MAXIMIZEBOX = 0x00010000
 const WS_CAPTION = 0x00c00000
+const WS_EX_TOPMOST = 0x00000008
 const WS_EX_TOOLWINDOW = 0x00000080
 const WS_EX_APPWINDOW = 0x00040000
+const WS_EX_NOACTIVATE = 0x08000000
 const GW_OWNER = 4
+const GA_ROOTOWNER = 3
+const ASFW_ANY = 0xffffffff
 const DWMWA_EXTENDED_FRAME_BOUNDS = 9
 const DWMWA_CLOAKED = 14
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -135,6 +190,8 @@ const IGNORED_WINDOW_TITLES = new Set([
   'MSCTFIME UI',
   'Windows Input Experience',
   'Microsoft Text Input Application',
+  'superagent Desktop',
+  'superagent TopBar',
   'superagent Overlay',
   'superagent Recovery',
 ])
@@ -167,6 +224,10 @@ export class OSBridgeService extends Service {
   private readonly appCache: { ts: number; apps: OsAppInfo[] } = { ts: 0, apps: [] }
   private readonly iconCache = new Map<string, string | null>()
   private readonly floatingProcesses = new Set<string>(DEFAULT_FLOATING_PROCESSES)
+  private readonly mruState: { order: string[]; minimized: Set<string> } = {
+    order: [],
+    minimized: new Set(),
+  }
   private readonly appBarState: {
     registeredHwnd: bigint
     heightDip: number
@@ -306,14 +367,18 @@ export class OSBridgeService extends Service {
         GetWindowRect: user32.func('bool __stdcall GetWindowRect(uintptr_t hWnd, _Out_ SA_RECT* lpRect)'),
         GetWindowLongPtrW: user32.func('intptr_t __stdcall GetWindowLongPtrW(uintptr_t hWnd, int nIndex)'),
         GetWindow: user32.func('uintptr_t __stdcall GetWindow(uintptr_t hWnd, uint32 uCmd)'),
+        GetAncestor: user32.func('uintptr_t __stdcall GetAncestor(uintptr_t hWnd, uint32 gaFlags)'),
+        GetLastActivePopup: user32.func('uintptr_t __stdcall GetLastActivePopup(uintptr_t hWnd)'),
         GetForegroundWindow: user32.func('uintptr_t __stdcall GetForegroundWindow()'),
         GetWindowThreadProcessId: user32.func(
           'uint32 __stdcall GetWindowThreadProcessId(uintptr_t hWnd, _Out_ uint32* lpdwProcessId)'
         ),
         GetSystemMetrics: user32.func('int __stdcall GetSystemMetrics(int nIndex)'),
         AttachThreadInput: user32.func('bool __stdcall AttachThreadInput(uint32 idAttach, uint32 idAttachTo, bool fAttach)'),
+        AllowSetForegroundWindow: user32.func('bool __stdcall AllowSetForegroundWindow(uint32 dwProcessId)'),
         BringWindowToTop: user32.func('bool __stdcall BringWindowToTop(uintptr_t hWnd)'),
         SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(uintptr_t hWnd)'),
+        SwitchToThisWindow: user32.func('void __stdcall SwitchToThisWindow(uintptr_t hWnd, bool fUnknown)'),
         ShowWindow: user32.func('bool __stdcall ShowWindow(uintptr_t hWnd, int nCmdShow)'),
         GetCurrentThreadId: kernel32.func('uint32 __stdcall GetCurrentThreadId()'),
         OpenProcess: kernel32.func('uintptr_t __stdcall OpenProcess(uint32 dwDesiredAccess, bool bInheritHandle, uint32 dwProcessId)'),
@@ -1344,10 +1409,71 @@ export class OSBridgeService extends Service {
     return { applied, failed }
   }
 
-  listOpenWindows(): OsWindowInfo[] {
+  resolveRootOwnerHwnd(hwnd: bigint): bigint {
+    const w32 = this.loadWin32()
+    if (!w32?.GetAncestor || hwnd === 0n) return hwnd
+    try {
+      const root = BigInt(w32.GetAncestor(hwnd, GA_ROOTOWNER))
+      return root !== 0n ? root : hwnd
+    } catch {
+      return hwnd
+    }
+  }
+
+  recordWindowForeground(hwndStr: string): void {
+    const w32 = this.loadWin32()
+    if (!hwndStr || hwndStr === '0') return
+    let key = hwndStr
+    if (w32) {
+      try {
+        const hwnd = BigInt(hwndStr)
+        const root = this.resolveRootOwnerHwnd(hwnd)
+        const pidPtr = [0]
+        w32.GetWindowThreadProcessId(root, pidPtr)
+        if (pidPtr[0] === process.pid) return
+        key = root.toString()
+      } catch {
+        return
+      }
+    }
+    this.mruState.minimized.delete(key)
+    const idx = this.mruState.order.indexOf(key)
+    if (idx === 0) return
+    if (idx > 0) this.mruState.order.splice(idx, 1)
+    this.mruState.order.unshift(key)
+    if (this.mruState.order.length > 64) {
+      this.mruState.order.length = 64
+    }
+  }
+
+  recordWindowMinimized(hwndStr: string): void {
+    if (!hwndStr || hwndStr === '0') return
+    this.mruState.minimized.add(hwndStr)
+    const idx = this.mruState.order.indexOf(hwndStr)
+    if (idx >= 0) {
+      this.mruState.order.splice(idx, 1)
+      this.mruState.order.push(hwndStr)
+    }
+  }
+
+  recordWindowRestored(hwndStr: string): void {
+    if (!hwndStr || hwndStr === '0') return
+    this.mruState.minimized.delete(hwndStr)
+  }
+
+  recordWindowDestroyed(hwndStr: string): void {
+    if (!hwndStr || hwndStr === '0') return
+    this.mruState.minimized.delete(hwndStr)
+    const idx = this.mruState.order.indexOf(hwndStr)
+    if (idx >= 0) this.mruState.order.splice(idx, 1)
+  }
+
+  listOpenWindows(options?: { includeSuperagent?: boolean }): OsWindowInfo[] {
     const w32 = this.loadWin32()
     if (!w32) return []
     const windows: OsWindowInfo[] = []
+    const topmostHwnds = new Set<string>()
+    const includeSuperagent = Boolean(options?.includeSuperagent)
     const titleBuf = new Uint16Array(256)
     const classBuf = new Uint16Array(128)
     const pidPtr = [0]
@@ -1355,7 +1481,8 @@ export class OSBridgeService extends Service {
 
     let fgHwnd = 0n
     try {
-      fgHwnd = BigInt(w32.GetForegroundWindow())
+      const rawFg = BigInt(w32.GetForegroundWindow())
+      fgHwnd = rawFg !== 0n ? this.resolveRootOwnerHwnd(rawFg) : 0n
     } catch {
       fgHwnd = 0n
     }
@@ -1372,13 +1499,15 @@ export class OSBridgeService extends Service {
         const classLen = w32.GetClassNameW(hwnd, classBuf, classBuf.length)
         const windowClass =
           classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
+        if (IGNORED_WINDOW_CLASSES.has(windowClass)) return true
 
         // Canonical Alt+Tab style filtering
         const style = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_STYLE))
         const exStyle = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
         const isAppWindow = (exStyle & BigInt(WS_EX_APPWINDOW)) !== 0n
         const isToolWindow = (exStyle & BigInt(WS_EX_TOOLWINDOW)) !== 0n
-        if (isToolWindow && !isAppWindow) return true
+        const isNoActivate = (exStyle & BigInt(WS_EX_NOACTIVATE)) !== 0n
+        if ((isToolWindow || isNoActivate) && !isAppWindow) return true
 
         const owner = BigInt(w32.GetWindow(hwnd, GW_OWNER))
         if (owner !== 0n && !isAppWindow) return true
@@ -1390,6 +1519,11 @@ export class OSBridgeService extends Service {
           if (hr === 0 && cloakedPtr[0] !== 0) return true
         }
 
+        pidPtr[0] = 0
+        w32.GetWindowThreadProcessId(hwnd, pidPtr)
+        const pid = pidPtr[0] || undefined
+        if (!includeSuperagent && pid === process.pid) return true
+
         const isMinimized = Boolean(w32.IsIconic(hwnd))
         const isMaximized = Boolean(w32.IsZoomed(hwnd))
         const rect = { left: 0, top: 0, right: 0, bottom: 0 }
@@ -1398,9 +1532,6 @@ export class OSBridgeService extends Service {
         const h = Math.max(0, rect.bottom - rect.top)
         if (!isMinimized && (w < 80 || h < 60)) return true
 
-        pidPtr[0] = 0
-        w32.GetWindowThreadProcessId(hwnd, pidPtr)
-        const pid = pidPtr[0] || undefined
         const exePath = pid ? this.getProcessExePath(w32, pid) : undefined
         const processName = exePath ? path.basename(exePath, path.extname(exePath)) : undefined
         const bounds = { x: rect.left, y: rect.top, w, h }
@@ -1415,9 +1546,13 @@ export class OSBridgeService extends Service {
           isMinimized,
           bounds
         )
+        const hwndStr = hwnd.toString()
+        if ((exStyle & BigInt(WS_EX_TOPMOST)) !== 0n) {
+          topmostHwnds.add(hwndStr)
+        }
 
         windows.push({
-          hwnd: hwnd.toString(),
+          hwnd: hwndStr,
           title,
           bounds,
           pid,
@@ -1441,31 +1576,47 @@ export class OSBridgeService extends Service {
     } finally {
       w32.koffi.unregister(cb)
     }
-    return windows
+    return sortWindowsByMru(windows, this.mruState.order, topmostHwnds)
   }
 
-  async listOpenWindowsEnriched(): Promise<OsWindowInfo[]> {
+  listOpenWindowsFast(): OsWindowInfo[] {
     const wins = this.listOpenWindows()
-    const electronApp = this.electronDeps.app
-    if (!electronApp?.getFileIcon) return wins
+    for (const win of wins) {
+      if (win.exePath && this.iconCache.has(win.exePath)) {
+        win.iconDataUrl = this.iconCache.get(win.exePath) ?? undefined
+      }
+    }
+    return wins
+  }
 
+  async hydrateWindowIcons(wins: OsWindowInfo[]): Promise<boolean> {
+    const electronApp = this.electronDeps.app
+    if (!electronApp?.getFileIcon) return false
+    const missing = wins.filter((w) => w.exePath && !this.iconCache.has(w.exePath))
+    if (missing.length === 0) return false
+    let updated = false
     await Promise.all(
-      wins.map(async (win) => {
+      missing.map(async (win) => {
         if (!win.exePath) return
-        if (this.iconCache.has(win.exePath)) {
-          win.iconDataUrl = this.iconCache.get(win.exePath) ?? undefined
-          return
-        }
         try {
           const img = await electronApp.getFileIcon(win.exePath, { size: 'normal' })
           const url = img.isEmpty() ? null : img.toDataURL()
           this.iconCache.set(win.exePath, url)
-          win.iconDataUrl = url ?? undefined
+          if (url) {
+            win.iconDataUrl = url
+            updated = true
+          }
         } catch {
           this.iconCache.set(win.exePath, null)
         }
       })
     )
+    return updated
+  }
+
+  async listOpenWindowsEnriched(): Promise<OsWindowInfo[]> {
+    const wins = this.listOpenWindowsFast()
+    await this.hydrateWindowIcons(wins)
     return wins
   }
 
@@ -1477,15 +1628,36 @@ export class OSBridgeService extends Service {
       if (w32.IsIconic(hwnd)) {
         w32.ShowWindow(hwnd, SW_RESTORE)
       }
+      let target = hwnd
+      if (w32.GetLastActivePopup) {
+        try {
+          const popup = BigInt(w32.GetLastActivePopup(hwnd))
+          if (popup !== 0n && w32.IsWindowVisible(popup)) {
+            target = popup
+          }
+        } catch {
+          target = hwnd
+        }
+      }
       const curTid = Number(w32.GetCurrentThreadId())
       const fgHwnd = BigInt(w32.GetForegroundWindow())
       const pidPtr = [0]
       const fgTid = fgHwnd ? Number(w32.GetWindowThreadProcessId(fgHwnd, pidPtr)) : 0
       const attached = fgTid !== 0 && fgTid !== curTid ? Boolean(w32.AttachThreadInput(curTid, fgTid, true)) : false
+      let ok = false
       try {
-        w32.BringWindowToTop(hwnd)
-        const ok = Boolean(w32.SetForegroundWindow(hwnd))
-        return ok
+        try {
+          w32.AllowSetForegroundWindow(ASFW_ANY)
+        } catch {
+          // ignore
+        }
+        w32.BringWindowToTop(target)
+        ok = Boolean(w32.SetForegroundWindow(target))
+        if (BigInt(w32.GetForegroundWindow()) !== target) {
+          w32.SwitchToThisWindow(target, true)
+          const nowFg = BigInt(w32.GetForegroundWindow())
+          ok = ok || nowFg === target || nowFg === hwnd
+        }
       } finally {
         if (attached) {
           try {
@@ -1495,6 +1667,10 @@ export class OSBridgeService extends Service {
           }
         }
       }
+      if (ok) {
+        this.recordWindowForeground(hwndStr)
+      }
+      return ok
     } catch {
       return false
     }

@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react'
+import React, { useEffect, useRef } from 'react'
 import { AppWindow, Monitor, Minimize2, X, Layers, Shield, ShieldOff, Pin, PinOff } from 'lucide-react'
 import type { AltTabHookStatus, OsWindowInfo, WindowSwitcherState } from '@superagent/shared'
 
@@ -12,7 +12,7 @@ export interface WindowSwitcherPluginProps {
   onToggleFloating?: (hwnd: string) => void
   onCancel: () => void
   onToggleHook: (enabled: boolean) => void
-  onManualNav: (dir: 'left' | 'right' | 'up' | 'down') => void
+  onManualNav: (dir: 'left' | 'right' | 'up' | 'down' | 'home' | 'end') => void
 }
 
 export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
@@ -27,12 +27,31 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
   onToggleHook,
   onManualNav,
 }) => {
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+
   useEffect(() => {
+    if (!state.active) {
+      lastPointerRef.current = null
+    }
+  }, [state.active])
+
+  // Auto-scroll selected card into view on keyboard navigation
+  useEffect(() => {
+    const sel = state.windows[state.selectedIndex]
+    if (!sel) return
+    cardRefs.current.get(sel.hwnd)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [state.selectedIndex, state.windows])
+
+  // Only handle DOM keyboard events in manual / sticky Ctrl+Alt+Tab mode;
+  // in alt-hold mode sa-key-hook.exe owns keyboard input to prevent double handling.
+  useEffect(() => {
+    if (state.interactiveMode !== 'manual') return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
         onCancel()
-      } else if (e.key === 'Enter') {
+      } else if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault()
         const target = state.windows[state.selectedIndex]
         if (target) onSelect(target.hwnd)
@@ -51,11 +70,34 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
       } else if (e.key === 'ArrowDown') {
         e.preventDefault()
         onManualNav('down')
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        onManualNav('home')
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        onManualNav('end')
+      } else if (e.key === 'Delete' || e.key.toLowerCase() === 'w' || e.key.toLowerCase() === 'q') {
+        const target = state.windows[state.selectedIndex]
+        if (target && !target.isSuperagent) {
+          e.preventDefault()
+          onCloseWindow(target.hwnd)
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [state.windows, state.selectedIndex, onCancel, onSelect, onManualNav])
+  }, [state.interactiveMode, state.windows, state.selectedIndex, onCancel, onSelect, onCloseWindow, onManualNav])
+
+  const handleCardPointerMove = (idx: number, e: React.MouseEvent) => {
+    const prev = lastPointerRef.current
+    if (!prev) {
+      lastPointerRef.current = { x: e.clientX, y: e.clientY }
+      return
+    }
+    if (Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 4) return
+    lastPointerRef.current = { x: e.clientX, y: e.clientY }
+    onHover(idx)
+  }
 
   const selected = state.windows[state.selectedIndex]
   const hookEnabled = Boolean(hookStatus?.enabled)
@@ -141,7 +183,11 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                 return (
                   <div
                     key={win.hwnd}
-                    onMouseEnter={() => onHover(idx)}
+                    ref={(el) => {
+                      if (el) cardRefs.current.set(win.hwnd, el)
+                      else cardRefs.current.delete(win.hwnd)
+                    }}
+                    onMouseMove={(e) => handleCardPointerMove(idx, e)}
                     onClick={() => onSelect(win.hwnd)}
                     className="group relative flex flex-col gap-2.5 p-3.5 rounded-xl cursor-pointer transition-all duration-100"
                     style={{
@@ -269,7 +315,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
             )}
           </div>
           <div className="shrink-0 opacity-80 hidden sm:block">
-            Alt+Tab 下一个 · Alt+Shift+Tab 上一个 · 方向键选择 · {state.interactiveMode === 'alt-hold' ? '松开 Alt 切换' : 'Enter 切换'} · Esc 取消
+            Alt+Tab / Shift+Tab · 方向键 / Home / End · Delete/W 关闭 · Ctrl+Alt+Tab 常驻 · {state.interactiveMode === 'alt-hold' ? '松开 Alt 切换' : 'Enter/Space 切换'} · Esc 取消
           </div>
         </div>
       </div>
