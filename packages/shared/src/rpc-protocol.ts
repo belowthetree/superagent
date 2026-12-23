@@ -151,6 +151,14 @@ export interface OsAppInfo {
   icon?: string
 }
 
+export interface OsFileInfo {
+  path: string
+  name: string
+  dir: string
+  isDir: boolean
+  ext?: string
+}
+
 export interface OsWindowInfo {
   hwnd: string
   title: string

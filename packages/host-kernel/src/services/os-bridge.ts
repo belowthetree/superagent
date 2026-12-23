@@ -10,6 +10,7 @@ import type {
   DesktopAttachStatus,
   HyprDirection,
   OsAppInfo,
+  OsFileInfo,
   OsWindowInfo,
   ShowDesktopState,
   SimpleRect,
@@ -35,6 +36,7 @@ export type AltTabHookEvent =
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
   | { type: 'win-n' }
   | { type: 'win-m' }
+  | { type: 'alt-space' }
   | { type: 'alt-release' }
   | { type: 'confirm' }
   | { type: 'close-selected' }
@@ -255,6 +257,7 @@ export class OSBridgeService extends Service {
     lastText: '',
   }
   private readonly appCache: { ts: number; apps: OsAppInfo[] } = { ts: 0, apps: [] }
+  private readonly fileCache: { ts: number; files: OsFileInfo[] } = { ts: 0, files: [] }
   private readonly iconCache = new Map<string, string | null>()
   private readonly floatingProcesses = new Set<string>(DEFAULT_FLOATING_PROCESSES)
   private readonly showDesktopState: {
@@ -463,6 +466,9 @@ export class OSBridgeService extends Service {
     gw.expose('os.scanApps', () => this.scanApplications())
     gw.expose('os.launchApp', (target: string) => this.launchApp(target))
     gw.expose('os.openExternal', (url: string) => this.openExternal(url))
+    gw.expose('os.searchFiles', (query: string, limit?: number) => this.searchFiles(query, limit))
+    gw.expose('os.openPath', (targetPath: string) => this.openPath(targetPath))
+    gw.expose('os.writeClipboard', (text: string) => this.writeClipboard(text))
     gw.expose('os.listWindows', () => this.listOpenWindows())
     gw.expose('os.listWindowsEnriched', () => this.listOpenWindowsEnriched())
     gw.expose('os.focusWindow', (hwnd: string) => this.focusWindow(hwnd))
@@ -1907,6 +1913,10 @@ export class OSBridgeService extends Service {
     this.syncTaskbarHookTracking()
   }
 
+  isTilingWinHotkeysEnabled(): boolean {
+    return this.tilingWinState.enabled
+  }
+
   setTilingWinHotkeysEnabled(enabled: boolean): void {
     this.tilingWinState.enabled = enabled
     this.sendHookCmd(enabled ? 'tiling-resume' : 'tiling-pause')
@@ -1915,12 +1925,15 @@ export class OSBridgeService extends Service {
   startAltTabHook(
     binaryPath: string,
     onEvent: (ev: AltTabHookEvent) => void,
-    options?: { pauseAltTab?: boolean; pauseWinD?: boolean }
+    options?: { pauseAltTab?: boolean; pauseWinD?: boolean; enableTilingWin?: boolean }
   ): AltTabHookStatus {
     this.hookState.binaryPath = binaryPath
     this.hookState.onEvent = onEvent
     const initialEnabled = !options?.pauseAltTab
     this.winDState.enabled = !options?.pauseWinD
+    if (options?.enableTilingWin !== undefined) {
+      this.tilingWinState.enabled = Boolean(options.enableTilingWin)
+    }
 
     if (process.platform !== 'win32') {
       this.hookState.message = '当前平台不支持 Win32 WH_KEYBOARD_LL'
@@ -2211,5 +2224,101 @@ export class OSBridgeService extends Service {
       return true
     }
     return false
+  }
+
+  async openPath(targetPath: string): Promise<boolean> {
+    if (!targetPath) return false
+    if (this.electronDeps.shell) {
+      const err = await this.electronDeps.shell.openPath(targetPath)
+      if (err === '') return true
+    }
+    return this.launchApp(targetPath)
+  }
+
+  async searchFiles(query: string, limit = 10): Promise<OsFileInfo[]> {
+    const q = query.trim().toLowerCase()
+    if (!q) return []
+
+    const maxItems = Math.max(1, Math.min(30, limit))
+    const TTL_MS = 60_000
+    const MAX_INDEX = 2500
+
+    if (Date.now() - this.fileCache.ts >= TTL_MS || this.fileCache.files.length === 0) {
+      const skipDirs = new Set([
+        'node_modules',
+        '.git',
+        '.trajectories',
+        'out',
+        'dist',
+        '.vite',
+        '__pycache__',
+        '$recycle.bin',
+      ])
+      const roots = Array.from(
+        new Set(
+          [
+            this.ownerCtx.hostDeps.repoRoot,
+            path.join(os.homedir(), 'Desktop'),
+            path.join(os.homedir(), 'Documents'),
+            path.join(os.homedir(), 'Downloads'),
+          ].filter(Boolean)
+        )
+      )
+      const indexed: OsFileInfo[] = []
+      const seenPaths = new Set<string>()
+      const perRootCap = Math.max(400, Math.ceil(MAX_INDEX / Math.max(1, roots.length)))
+      for (const root of roots) {
+        const rootLimit = Math.min(MAX_INDEX, indexed.length + perRootCap)
+        await this.collectFiles(root, indexed, seenPaths, skipDirs, 0, 3, rootLimit)
+        if (indexed.length >= MAX_INDEX) break
+      }
+      this.fileCache.ts = Date.now()
+      this.fileCache.files = indexed
+    }
+
+    const scored: Array<{ file: OsFileInfo; score: number }> = []
+    for (const file of this.fileCache.files) {
+      const nameLower = file.name.toLowerCase()
+      const pathLower = file.path.toLowerCase()
+      let score = -1
+      if (nameLower === q) score = 0
+      else if (nameLower.startsWith(q)) score = 1
+      else if (nameLower.includes(q)) score = 2
+      else if (pathLower.includes(q)) score = 3
+      if (score >= 0) scored.push({ file, score })
+    }
+
+    scored.sort((a, b) => a.score - b.score || a.file.name.length - b.file.name.length || a.file.name.localeCompare(b.file.name))
+    return scored.slice(0, maxItems).map((s) => s.file)
+  }
+
+  private async collectFiles(
+    dir: string,
+    out: OsFileInfo[],
+    seenPaths: Set<string>,
+    skipDirs: ReadonlySet<string>,
+    depth: number,
+    maxDepth: number,
+    maxIndex: number
+  ): Promise<void> {
+    if (depth > maxDepth || out.length >= maxIndex || !fs.existsSync(dir)) return
+    const items = await fsp.readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const item of items) {
+      if (out.length >= maxIndex) return
+      const name = item.name
+      if (!name || name.startsWith('.')) continue
+      const lower = name.toLowerCase()
+      if (item.isDirectory() && skipDirs.has(lower)) continue
+      const full = path.join(dir, name)
+      const norm = path.normalize(full)
+      if (seenPaths.has(norm)) continue
+      seenPaths.add(norm)
+      const isDir = item.isDirectory()
+      const ext = !isDir ? path.extname(name).toLowerCase() || undefined : undefined
+      out.push({ path: full, name, dir, isDir, ext })
+      if (isDir && depth < maxDepth) {
+        await this.collectFiles(full, out, seenPaths, skipDirs, depth + 1, maxDepth, maxIndex)
+      }
+    }
   }
 }

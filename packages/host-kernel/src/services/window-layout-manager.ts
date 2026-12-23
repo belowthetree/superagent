@@ -171,6 +171,21 @@ export class WindowLayoutManager {
     return fg?.hwnd ?? this.tree.getLeafOrder()[0] ?? null
   }
 
+  private computeFloatingMaximizeRect(area: SimpleRect): SimpleRect {
+    const cfg = this.tree.getConfig()
+    const pad = Math.max(cfg.gapsOut + 12, Math.round(Math.min(area.w, area.h) * 0.035))
+    const maxPadX = Math.max(0, Math.floor((area.w - 320) / 2))
+    const maxPadY = Math.max(0, Math.floor((area.h - 240) / 2))
+    const px = Math.min(pad, maxPadX)
+    const py = Math.min(pad, maxPadY)
+    return {
+      x: Math.round(area.x + px),
+      y: Math.round(area.y + py),
+      w: Math.max(320, Math.round(area.w - px * 2)),
+      h: Math.max(240, Math.round(area.h - py * 2)),
+    }
+  }
+
   private applyDwindleTree(reason: string): WindowManagerState {
     const area = this.deps.getWorkArea()
     const leafOrder = this.tree.getLeafOrder()
@@ -181,23 +196,26 @@ export class WindowLayoutManager {
       this.deps.emitState(this.getState())
       return this.getState()
     }
-    if (
-      this.maximizedHwnd &&
-      (!this.tree.has(this.maximizedHwnd) ||
-        (this.deps.isWindowMaximized && !this.deps.isWindowMaximized(this.maximizedHwnd)))
-    ) {
+    if (this.maximizedHwnd && !this.tree.has(this.maximizedHwnd)) {
       this.maximizedHwnd = null
     }
     const rectMap = this.tree.computeRects(area)
+    const floatRect = this.maximizedHwnd ? this.computeFloatingMaximizeRect(area) : null
     const placements = leafOrder
-      .filter((id) => id !== this.maximizedHwnd && Boolean(rectMap[id]))
-      .map((id) => ({ hwnd: id, rect: rectMap[id] }))
+      .map((id) => ({
+        hwnd: id,
+        rect: id === this.maximizedHwnd && floatRect ? floatRect : rectMap[id],
+      }))
+      .filter((p): p is { hwnd: string; rect: SimpleRect } => Boolean(p.rect))
 
     this.suppressUntil = Date.now() + 250
     const result = this.deps.applyBatch(placements)
     for (const badHwnd of result.failed) {
       this.uipiRejected.add(badHwnd)
       this.tree.remove(badHwnd)
+      if (this.maximizedHwnd === badHwnd) {
+        this.maximizedHwnd = null
+      }
     }
     this.managedCount = this.tree.size()
     this.deps.emitState(this.getState())
@@ -211,9 +229,7 @@ export class WindowLayoutManager {
     const neighbor = this.tree.findNeighbor(active, dir, this.deps.getWorkArea())
     if (!neighbor) return null
     if (this.maximizedHwnd && this.maximizedHwnd !== neighbor) {
-      const prev = this.maximizedHwnd
       this.maximizedHwnd = null
-      this.deps.restoreWindow?.(prev)
       this.applyDwindleTree('focus-unmaximize')
     }
     this.focusedHwnd = neighbor
@@ -265,6 +281,17 @@ export class WindowLayoutManager {
     if (this.mode !== 'tiling') return false
     const active = this.resolveActiveHwnd(true)
     if (!active) return false
+    const nativelyMaximized = Boolean(this.deps.isWindowMaximized?.(active))
+    if (this.maximizedHwnd === active || nativelyMaximized) {
+      if (nativelyMaximized) {
+        this.deps.restoreWindow?.(active)
+      }
+      this.maximizedHwnd = null
+      this.focusedHwnd = active
+      this.applyDwindleTree('unmaximize-from-minimize')
+      this.deps.focusWindow?.(active)
+      return true
+    }
     const area = this.deps.getWorkArea()
     const nextFocus =
       this.tree.findNeighbor(active, 'r', area) ??
@@ -273,9 +300,6 @@ export class WindowLayoutManager {
       this.tree.findNeighbor(active, 'u', area) ??
       this.tree.getLeafOrder().find((id) => id !== active) ??
       null
-    if (this.maximizedHwnd === active) {
-      this.maximizedHwnd = null
-    }
     this.tree.remove(active)
     this.deps.minimizeWindow?.(active)
     this.focusedHwnd = nextFocus
@@ -290,27 +314,17 @@ export class WindowLayoutManager {
     if (this.mode !== 'tiling') return false
     const active = this.resolveActiveHwnd(true)
     if (!active) return false
-    const isCurrentlyMaximized = this.deps.isWindowMaximized
-      ? this.deps.isWindowMaximized(active)
-      : this.maximizedHwnd === active
-    if (isCurrentlyMaximized) {
+    if (this.maximizedHwnd === active) {
       this.maximizedHwnd = null
       this.focusedHwnd = active
-      this.suppressUntil = Date.now() + 300
-      this.deps.restoreWindow?.(active)
       this.applyDwindleTree('unmaximize')
       this.deps.focusWindow?.(active)
       return true
     }
-    if (this.maximizedHwnd && this.maximizedHwnd !== active) {
-      this.deps.restoreWindow?.(this.maximizedHwnd)
-    }
     this.maximizedHwnd = active
     this.focusedHwnd = active
-    this.lastAction = 'maximize'
-    this.suppressUntil = Date.now() + 300
-    this.deps.maximizeWindow?.(active)
-    this.deps.emitState(this.getState())
+    this.applyDwindleTree('maximize')
+    this.deps.focusWindow?.(active)
     return true
   }
 
@@ -520,6 +534,10 @@ export class WindowLayoutManager {
       this.dragTitle = undefined
       this.dragTitles.clear()
       this.clearSnapPreview()
+
+      if (this.maximizedHwnd === targetHwnd || this.maximizedHwnd === ev.hwnd) {
+        this.maximizedHwnd = null
+      }
 
       if (wasActive && chosenZone && targetHwnd && !this.uipiRejected.has(targetHwnd)) {
         if (chosenZone.id.startsWith('swap:')) {

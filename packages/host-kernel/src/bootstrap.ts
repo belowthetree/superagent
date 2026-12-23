@@ -107,8 +107,13 @@ let switcherController: WindowSwitcherController | null = null
 let layoutManager: WindowLayoutManager | null = null
 let tilingHotkeyDisposers: Array<() => void> = []
 
-function clearTilingHotkeys(): void {
-  hostCtx?.get('osBridge')?.setTilingWinHotkeysEnabled(false)
+function isValidLayoutMode(v: unknown): v is LayoutMode {
+  return v === 'free' || v === 'tiling' || v === 'grid' || v === 'monocle'
+}
+
+function clearTilingHotkeys(osbOverride?: OSBridgeService): void {
+  const osb = osbOverride ?? hostCtx?.get('osBridge')
+  osb?.setTilingWinHotkeysEnabled(false)
   while (tilingHotkeyDisposers.length > 0) {
     const dispose = tilingHotkeyDisposers.pop()
     try {
@@ -119,10 +124,10 @@ function clearTilingHotkeys(): void {
   }
 }
 
-function syncTilingHotkeys(mode: LayoutMode): void {
-  clearTilingHotkeys()
+function syncTilingHotkeys(mode: LayoutMode, osbOverride?: OSBridgeService): void {
+  clearTilingHotkeys(osbOverride)
   if (mode !== 'tiling' || isSmokeTest || panicActive) return
-  const osb = hostCtx?.get('osBridge')
+  const osb = osbOverride ?? hostCtx?.get('osBridge')
   const wm = layoutManager
   if (!osb || !wm) return
 
@@ -354,9 +359,15 @@ function createTopbarWindow(): BrowserWindow {
             // Release Windows bottom taskbar FIRST (ABS_AUTOHIDE + SW_HIDE), then register top AppBar
             await applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
             if (win.isDestroyed() || panicActive) return
-            syncTopbarAppBar(win, true)
+            const willApplyStartupLayout = Boolean(
+              !isLivenessTest && layoutManager && layoutManager.getMode() !== 'free'
+            )
+            syncTopbarAppBar(win, !willApplyStartupLayout)
             scheduleEnforceTopbar(250)
             schedulePinDesktopBottom(250)
+            if (willApplyStartupLayout && layoutManager) {
+              layoutManager.relayout('startup')
+            }
           })()
         }, 40)
       }
@@ -429,6 +440,11 @@ function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
       if (shouldFocus) {
         overlayWindow.show()
         overlayWindow.focus()
+        if (process.platform === 'win32') {
+          const osb = hostCtx?.get('osBridge')
+          const hwnd = osb?.getWindowHandleString(overlayWindow)
+          if (hwnd) osb?.focusWindow(hwnd)
+        }
       } else {
         overlayWindow.showInactive()
       }
@@ -638,7 +654,13 @@ function exitPanicMode(): void {
       topbarSyncTimer = null
       if (!topbarWindow || topbarWindow.isDestroyed() || panicActive) return
       syncTopbarAppBar(topbarWindow, true)
-      void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+      void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
+        if (panicActive || !layoutManager) return
+        syncTilingHotkeys(layoutManager.getMode())
+        if (!isLivenessTest && layoutManager.getMode() !== 'free') {
+          layoutManager.relayout('exit-panic')
+        }
+      })
     }, 40)
   }
 }
@@ -817,11 +839,11 @@ async function bootHostKernel(): Promise<Context> {
       }
     },
     getDesktopHwnd: () => osBridge.getWindowHandleString(desktopWindow),
-    initialMode: mergedInit.windowLayoutMode ?? 'free',
+    initialMode: isValidLayoutMode(mergedInit.windowLayoutMode) ? mergedInit.windowLayoutMode : 'free',
   })
   layoutManager = wm
   ctx.effect(() => () => {
-    clearTilingHotkeys()
+    clearTilingHotkeys(osBridge)
     wm.dispose()
   }, 'bootstrap:window-layout-manager')
 
@@ -853,13 +875,18 @@ async function bootHostKernel(): Promise<Context> {
 
   gateway.expose('wm.getState', () => wm.getState())
   gateway.expose('wm.setMode', async (mode: LayoutMode) => {
-    const st = wm.setMode(mode)
-    syncTilingHotkeys(mode)
+    const safeMode: LayoutMode = isValidLayoutMode(mode) ? mode : 'free'
+    if (safeMode === 'tiling') {
+      switcher.cancel()
+    }
+    const st = wm.setMode(safeMode)
+    syncTilingHotkeys(safeMode, osBridge)
+    refreshTrayMenu()
     await configPatch.applyPatch((p) => {
-      p.windowLayoutMode = mode
+      p.windowLayoutMode = safeMode
       return p
     })
-    gateway.broadcast('shell:set-layout-mode', mode)
+    gateway.broadcast('shell:set-layout-mode', safeMode)
     return st
   })
   gateway.expose('wm.relayout', () => wm.relayout('manual'))
@@ -896,7 +923,10 @@ async function bootHostKernel(): Promise<Context> {
     return applyShellTaskbarMode(next, { persist: true, resyncTopbar: true })
   })
 
-  gateway.expose('switcher.open', () => switcher.openManual())
+  gateway.expose('switcher.open', () => {
+    if (wm.getMode() === 'tiling') return false
+    return switcher.openManual()
+  })
   gateway.expose('switcher.getState', () => switcher.getState())
   gateway.expose('switcher.select', (hwnd: string) => switcher.select(hwnd))
   gateway.expose('switcher.hover', (index: number) => {
@@ -926,6 +956,7 @@ async function bootHostKernel(): Promise<Context> {
   })
   gateway.expose('shell.toggleOverlay', (view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null, targetPluginId?: string) => {
     if (view === 'switcher') {
+      if (wm.getMode() === 'tiling') return false
       void switcher.openManual()
       return true
     }
@@ -978,14 +1009,17 @@ async function bootHostKernel(): Promise<Context> {
     return true
   })
 
-  // Register global shortcuts inside Cordis fiber so reboot unregisters cleanly
-  osBridge.registerHotkey('Alt+Space', () => {
-    if (overlayInteractive) {
-      toggleOverlayView(null)
-    } else {
-      toggleOverlayView('launcher')
-    }
-  })
+  // Register global shortcuts inside Cordis fiber so reboot unregisters cleanly.
+  // On Windows with sa-key-hook.exe active, Alt+Space is intercepted in WH_KEYBOARD_LL to avoid double-toggle.
+  if (process.platform !== 'win32' || isSmokeTest || !fs.existsSync(nativeHookPath)) {
+    osBridge.registerHotkey('Alt+Space', () => {
+      if (activeOverlayView === 'launcher') {
+        toggleOverlayView(null)
+      } else {
+        toggleOverlayView('launcher')
+      }
+    })
+  }
   osBridge.registerHotkey('Alt+E', () => {
     gateway.broadcast('shell:toggle-edit', {})
   })
@@ -1016,9 +1050,17 @@ async function bootHostKernel(): Promise<Context> {
       (ev) => {
         if (panicActive) return
         if (ev.type === 'alt-tab') {
+          if (wm.getMode() === 'tiling') return
           void switcher.onAltTab(ev.shift)
         } else if (ev.type === 'ctrl-alt-tab') {
+          if (wm.getMode() === 'tiling') return
           void switcher.openSticky(ev.shift)
+        } else if (ev.type === 'alt-space') {
+          if (activeOverlayView === 'launcher') {
+            toggleOverlayView(null)
+          } else {
+            toggleOverlayView('launcher')
+          }
         } else if (ev.type === 'win-d') {
           handleShowSuperagentDesktop()
         } else if (ev.type === 'win-arrow') {
@@ -1052,12 +1094,16 @@ async function bootHostKernel(): Promise<Context> {
           wm.handleWinEvent(ev)
         }
       },
-      { pauseAltTab: !merged.altTabTakeover, pauseWinD: !winDTakeover }
+      {
+        pauseAltTab: !merged.altTabTakeover,
+        pauseWinD: !winDTakeover,
+        enableTilingWin: wm.getMode() === 'tiling',
+      }
     )
   }
 
   if (!isSmokeTest) {
-    syncTilingHotkeys(wm.getMode())
+    syncTilingHotkeys(wm.getMode(), osBridge)
   }
 
   return ctx
@@ -1083,7 +1129,12 @@ async function rebootHost(): Promise<void> {
       if (topbarWindow && !topbarWindow.isDestroyed()) {
         syncTopbarAppBar(topbarWindow, false)
       }
-      void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+      void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
+        if (panicActive || isLivenessTest || !layoutManager) return
+        if (layoutManager.getMode() !== 'free') {
+          layoutManager.relayout('reboot')
+        }
+      })
     }, 60)
   }
   hostCtx.get('gateway')?.broadcast('host:rebooted', { ts: Date.now() })
@@ -1147,7 +1198,9 @@ function refreshTrayMenu(): void {
       },
       {
         label: '窗口切换器 (Alt+Tab)',
+        enabled: layoutManager?.getMode() !== 'tiling',
         click: () => {
+          if (layoutManager?.getMode() === 'tiling') return
           void switcherController?.openManual()
         },
       },

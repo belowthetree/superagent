@@ -170,22 +170,29 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             border: '1px solid var(--desk-border)',
             color: 'var(--desk-text-primary)',
           }}
-          title="全局启动器 (Alt + Space)"
+          title="Spotlight 搜索 (Alt + Space) · Ctrl+Enter 与智体对话"
         >
           <Search size={12} style={{ color: 'var(--desk-accent)' }} />
-          <span>启动器</span>
+          <span>搜索</span>
           <kbd className="text-[10px] opacity-60 hidden lg:inline">Alt+Space</kbd>
         </button>
 
         <button
           onClick={onOpenSwitcher}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition hover:brightness-110 cursor-pointer whitespace-nowrap shrink-0"
+          disabled={layoutMode === 'tiling'}
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition whitespace-nowrap shrink-0"
           style={{
             background: 'rgba(148, 163, 184, 0.12)',
             border: '1px solid var(--desk-border)',
             color: 'var(--desk-text-primary)',
+            opacity: layoutMode === 'tiling' ? 0.45 : 1,
+            cursor: layoutMode === 'tiling' ? 'not-allowed' : 'pointer',
           }}
-          title="窗口切换器 (Alt + Tab)"
+          title={
+            layoutMode === 'tiling'
+              ? '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键 或 Alt+Space 搜索）'
+              : '窗口切换器 (Alt + Tab)'
+          }
         >
           <Layers size={12} style={{ color: 'var(--desk-accent)' }} />
           <span>窗口切换</span>
@@ -229,7 +236,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             border: `1px solid ${layoutMode !== 'free' ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
             background: layoutMode !== 'free' ? 'var(--desk-accent-soft)' : 'rgba(148, 163, 184, 0.08)',
           }}
-          title="选择外部窗口与桌面布局模式 · Dwindle 专属快捷键: Win+方向键 / Alt+HJKL 切焦点 · Ctrl+Win+方向键 / Alt+Shift+HJKL 挪动窗口 · Win+N 最小化 · Win+M 最大化 · Alt+R 翻转分割 · Alt+± 调比例 · Alt+Shift+F 浮动"
+          title="选择外部窗口与桌面布局模式 · Dwindle 专属快捷键: Win+方向键 / Alt+HJKL 切焦点 · Ctrl+Win+方向键 / Alt+Shift+HJKL 挪动窗口 · Win+N 最小化/还原 · Win+M 浮窗最大化 · Alt+R 翻转分割 · Alt+± 调比例 · Alt+Shift+F 浮动"
         >
           <span className="pointer-events-none flex items-center gap-1">
             {layoutMode === 'grid' && <LayoutGrid size={12} />}

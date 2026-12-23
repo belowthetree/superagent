@@ -17,6 +17,7 @@ import type {
   LayoutMode,
   LlmProviderConfig,
   OsAppInfo,
+  OsFileInfo,
   OsWindowInfo,
   PermissionDecision,
   PermissionPromptRequest,
@@ -450,16 +451,19 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         }
       })
       .catch(() => undefined)
-    void rpc.invoke<WindowManagerState>('wm.getState').then((w) => {
-      if (w) {
-        setWmState(w)
-        setLayoutMode(w.mode)
-      }
-    }).catch(() => undefined)
-    void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((s) => s && setAttachStatus(s)).catch(() => undefined)
-    void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
-    void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveLlm(p)).catch(() => undefined)
-    void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((list) => Array.isArray(list) && setPlugins(list)).catch(() => undefined)
+    const refreshTopBarMeta = () => {
+      void rpc.invoke<WindowManagerState>('wm.getState').then((w) => {
+        if (w) {
+          setWmState(w)
+          setLayoutMode(w.mode)
+        }
+      }).catch(() => undefined)
+      void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((s) => s && setAttachStatus(s)).catch(() => undefined)
+      void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
+      void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveLlm(p)).catch(() => undefined)
+      void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((list) => Array.isArray(list) && setPlugins(list)).catch(() => undefined)
+    }
+    refreshTopBarMeta()
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => {
@@ -477,6 +481,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => p && setActiveLlm(p)),
       rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => Array.isArray(list) && setPlugins(list)),
       rpc.on('shell:toggle-edit', () => setEditMode((v) => !v)),
+      rpc.on('host:rebooted', refreshTopBarMeta),
     ]
     return () => {
       for (const u of unsubs) u()
@@ -561,8 +566,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   const loadLauncherData = useCallback(() => {
     void rpc.invoke<OsAppInfo[]>('os.scanApps').then((a) => Array.isArray(a) && setApps(a)).catch(() => undefined)
-    void rpc.invoke<OsWindowInfo[]>('os.listWindows').then((w) => Array.isArray(w) && setWindows(w)).catch(() => undefined)
+    void rpc.invoke<OsWindowInfo[]>('os.listWindowsEnriched').then((w) => Array.isArray(w) && setWindows(w)).catch(() => undefined)
     void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
+    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
   }, [rpc])
 
   const loadAiData = useCallback(() => {
@@ -668,9 +674,14 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         apps={apps}
         windows={windows}
         plugins={plugins}
+        layoutMode={wmState?.mode}
         onClose={closeOverlay}
         onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
         onFocusWindow={(hwnd) => void rpc.invoke('os.focusWindow', hwnd)}
+        onSearchFiles={(q) => rpc.invoke<OsFileInfo[]>('os.searchFiles', q).catch(() => [])}
+        onOpenPath={(p) => void rpc.invoke('os.openPath', p)}
+        onOpenExternal={(u) => void rpc.invoke('os.openExternal', u)}
+        onCopyText={(t) => void rpc.invoke('os.writeClipboard', t)}
         onOpenAiCreator={(promptText) => {
           setInitialPrompt(promptText || '')
           setTargetPluginId(undefined)

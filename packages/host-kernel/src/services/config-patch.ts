@@ -113,6 +113,7 @@ export class ConfigPatchService extends Service {
     debounce: null,
     ignoreSelfUntil: 0,
   }
+  private readonly patchQueue: { tail: Promise<unknown> } = { tail: Promise.resolve() }
 
   constructor(ctx: Context) {
     super(ctx, 'configPatch')
@@ -277,19 +278,24 @@ export class ConfigPatchService extends Service {
   }
 
   async applyPatch(updater: (current: DeskPatchConfig) => DeskPatchConfig): Promise<DeskPatchConfig> {
-    const current = await this.getPatch()
-    // Backup previous patch before overwriting
-    if (fs.existsSync(this.patchPath)) {
-      const prevRaw = await fsp.readFile(this.patchPath, 'utf8')
-      await writeAtomic(this.patchBakPath, prevRaw)
+    const run = async (): Promise<DeskPatchConfig> => {
+      const current = await this.getPatch()
+      // Backup previous patch before overwriting
+      if (fs.existsSync(this.patchPath)) {
+        const prevRaw = await fsp.readFile(this.patchPath, 'utf8')
+        await writeAtomic(this.patchBakPath, prevRaw)
+      }
+      const next = updater(structuredClone(current))
+      const yamlText = `# superagent incremental config patch\n${YAML.stringify(next)}`
+      this.watchState.ignoreSelfUntil = Date.now() + 500
+      await writeAtomic(this.patchPath, yamlText)
+      this.ownerCtx.emit('config:patch-changed', next)
+      this.ownerCtx.gateway.broadcast('config:patch-changed', next)
+      return next
     }
-    const next = updater(structuredClone(current))
-    const yamlText = `# superagent incremental config patch\n${YAML.stringify(next)}`
-    this.watchState.ignoreSelfUntil = Date.now() + 500
-    await writeAtomic(this.patchPath, yamlText)
-    this.ownerCtx.emit('config:patch-changed', next)
-    this.ownerCtx.gateway.broadcast('config:patch-changed', next)
-    return next
+    const nextTask = this.patchQueue.tail.then(run, run)
+    this.patchQueue.tail = nextTask.then(() => undefined, () => undefined)
+    return nextTask
   }
 
   async rollbackLastPatch(): Promise<boolean> {

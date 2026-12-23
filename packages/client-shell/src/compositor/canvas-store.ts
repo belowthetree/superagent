@@ -14,6 +14,7 @@ import {
   type SceneNode,
   type ThemePresetId,
   type ThemeTokens,
+  type WindowManagerState,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
 import { applyThemeToDocument } from './theme-engine'
@@ -59,18 +60,25 @@ export function useCompositorStore(rpc: HostRpcService) {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [loadedScene, loadedPlugins] = await Promise.all([
+      const [loadedScene, loadedPlugins, wmState] = await Promise.all([
         rpc.invoke<SceneGraph>('scene.load'),
         rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins'),
+        rpc.invoke<WindowManagerState>('wm.getState').catch(() => null),
       ])
       if (loadedScene) {
-        setScene(loadedScene)
-        applyThemeToDocument(loadedScene.theme)
-        void rpc.invoke('shell.syncTheme', loadedScene.theme).catch(() => undefined)
+        const syncedScene =
+          wmState?.mode &&
+          (wmState.mode === 'free' || wmState.mode === 'tiling' || wmState.mode === 'grid' || wmState.mode === 'monocle') &&
+          wmState.mode !== loadedScene.layoutMode
+            ? { ...loadedScene, layoutMode: wmState.mode }
+            : loadedScene
+        setScene(syncedScene)
+        applyThemeToDocument(syncedScene.theme)
+        void rpc.invoke('shell.syncTheme', syncedScene.theme).catch(() => undefined)
         void rpc
           .invoke(
             'shell.syncOccupiedRects',
-            loadedScene.nodes.map((n) => ({ id: n.id, rect: { x: n.x, y: n.y, w: n.w, h: n.h } }))
+            syncedScene.nodes.map((n) => ({ id: n.id, rect: { x: n.x, y: n.y, w: n.w, h: n.h } }))
           )
           .catch(() => undefined)
       }

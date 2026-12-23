@@ -69,7 +69,8 @@ enum HookEventType {
   EV_CTRL_WIN_ARROW_UP = 32,
   EV_CTRL_WIN_ARROW_DOWN = 33,
   EV_WIN_N = 34,
-  EV_WIN_M = 35
+  EV_WIN_M = 35,
+  EV_ALT_SPACE = 36
 };
 
 struct HookEvent {
@@ -95,6 +96,8 @@ static volatile LONG g_tilingWinEnabled = 0;
 static volatile LONG g_winArrowSwallowed[4] = { 0, 0, 0, 0 };
 static volatile LONG g_winNSwallowed = 0;
 static volatile LONG g_winMSwallowed = 0;
+static volatile LONG g_tilingAltTabSwallowed = 0;
+static volatile LONG g_altSpaceSwallowed = 0;
 static volatile LONG g_altTabActive = 0;
 static volatile LONG g_stopping = 0;
 #define WM_APP_TASKBAR_HIDE     (WM_APP + 1)
@@ -298,6 +301,9 @@ static void write_event_json(const struct HookEvent* e) {
     case EV_WIN_M:
       fputs("{\"type\":\"win-m\"}\n", stdout);
       break;
+    case EV_ALT_SPACE:
+      fputs("{\"type\":\"alt-space\"}\n", stdout);
+      break;
     case EV_WIN_FOREGROUND:
       fprintf(stdout, "{\"type\":\"win-foreground\",\"hwnd\":\"%llu\"}\n", e->hwnd);
       break;
@@ -386,7 +392,9 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       }
       InterlockedExchange(&g_winNSwallowed, 0);
       InterlockedExchange(&g_winMSwallowed, 0);
+      InterlockedExchange(&g_tilingAltTabSwallowed, 0);
     } else if (strcmp(buf, "tiling-resume") == 0 || strcmp(buf, "winarrow-resume") == 0) {
+      InterlockedExchange(&g_altTabActive, 0);
       InterlockedExchange(&g_tilingWinEnabled, 1);
     } else if (strncmp(buf, "appbar-track ", 13) == 0) {
       unsigned long long h = strtoull(buf + 13, NULL, 10);
@@ -493,8 +501,41 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Tiling-mode exclusive Win shortcuts: Win+Arrow (focus), Ctrl+Win+Arrow (move/swap), Win+N (minimize), Win+M (maximize) */
+    /* Alt+Space Spotlight search bar takeover (independent of tiling & Alt+Tab toggle) */
+    if (InterlockedCompareExchange(&g_altTabActive, 0, 0) == 0) {
+      if (kb->vkCode == VK_SPACE) {
+        if (isDown && altDown && !ctrlDown && !shiftDown && !winDown) {
+          if (InterlockedCompareExchange(&g_altSpaceSwallowed, 1, 0) == 0) {
+            suppress_modifier_tap();
+            enqueue_event(EV_ALT_SPACE);
+          }
+          return 1;
+        }
+        if (isUp && InterlockedExchange(&g_altSpaceSwallowed, 0) != 0) {
+          return 1;
+        }
+      }
+      if (isUp && (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU || kb->vkCode == VK_MENU)) {
+        InterlockedExchange(&g_altSpaceSwallowed, 0);
+      }
+    }
+
+    /* Tiling-mode exclusive Win shortcuts + complete Alt+Tab block */
     if (InterlockedCompareExchange(&g_tilingWinEnabled, 0, 0) != 0) {
+      if (kb->vkCode == VK_TAB) {
+        if (isDown && altDown && !winDown) {
+          if (InterlockedCompareExchange(&g_tilingAltTabSwallowed, 1, 0) == 0) {
+            suppress_modifier_tap();
+          }
+          return 1;
+        }
+        if (isUp && InterlockedExchange(&g_tilingAltTabSwallowed, 0) != 0) {
+          return 1;
+        }
+      }
+      if (isUp && (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU || kb->vkCode == VK_MENU)) {
+        InterlockedExchange(&g_tilingAltTabSwallowed, 0);
+      }
       int arrowIdx = -1;
       int focusEv = 0;
       int moveEv = 0;

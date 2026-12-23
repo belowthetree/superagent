@@ -555,32 +555,63 @@ describe('Hyprland DwindleTree BSP engine', () => {
     const slotTopRight = { ...lastRects.get('2')! }
     const slotBottomRight = { ...lastRects.get('3')! }
 
-    // Maximize '1'
+    // Maximize '1' as Hyprland-style centered floating overlay over underlying Dwindle tiles
     expect(wm.toggleMaximizeActive()).toBe(true)
-    expect(maximizedCalls).toEqual(['1'])
+    expect(maximizedCalls).toEqual([])
     expect(wm.getState().maximizedHwnd).toBe('1')
+    expect(focusedCalls.at(-1)).toBe('1')
+    const floatRect1 = { ...lastRects.get('1')! }
+    expect(floatRect1.x).toBeGreaterThan(WIDE.x)
+    expect(floatRect1.y).toBeGreaterThan(WIDE.y)
+    expect(floatRect1.w).toBeGreaterThan(slotLeft.w)
+    expect(floatRect1.w).toBeLessThan(WIDE.w)
+    expect(floatRect1.h).toBeLessThan(WIDE.h)
+    expect(lastRects.get('2')).toEqual(slotTopRight)
+    expect(lastRects.get('3')).toEqual(slotBottomRight)
 
-    // Background relayout must not overwrite/unmaximize '1'
-    lastRects.delete('1')
+    // Background relayout keeps '1' at the floating maximized rect and tiles intact underneath
     wm.relayout('bg-event')
-    expect(lastRects.has('1')).toBe(false)
+    expect(lastRects.get('1')).toEqual(floatRect1)
+    expect(lastRects.get('2')).toEqual(slotTopRight)
+    expect(lastRects.get('3')).toEqual(slotBottomRight)
     expect(wm.getState().maximizedHwnd).toBe('1')
 
-    // Toggle maximize off restores '1' and re-tiles exact slots
+    // Minimize while maximized restores '1' back to its original tile instead of minimizing
+    expect(wm.minimizeActive()).toBe(true)
+    expect(minimized).toEqual([])
+    expect(wm.getState().maximizedHwnd).toBeUndefined()
+    expect(wm.getState().focusedHwnd).toBe('1')
+    expect(focusedCalls.at(-1)).toBe('1')
+    expect(lastRects.get('1')).toEqual(slotLeft)
+    expect(lastRects.get('2')).toEqual(slotTopRight)
+    expect(lastRects.get('3')).toEqual(slotBottomRight)
+
+    // Maximize '1' then toggle maximize off restores exact Dwindle slots
     expect(wm.toggleMaximizeActive()).toBe(true)
-    expect(restoredCalls).toEqual(['1'])
+    expect(wm.getState().maximizedHwnd).toBe('1')
+    expect(wm.toggleMaximizeActive()).toBe(true)
     expect(wm.getState().maximizedHwnd).toBeUndefined()
     expect(lastRects.get('1')).toEqual(slotLeft)
     expect(lastRects.get('2')).toEqual(slotTopRight)
     expect(lastRects.get('3')).toEqual(slotBottomRight)
 
-    // Minimize '1' removes it from tree, expands remaining tiles, and moves focus to neighbor '2'
+    // Minimize '1' when in normal tiled state minimizes it, expands remaining tiles, and focuses neighbor '2'
     expect(wm.minimizeActive()).toBe(true)
     expect(minimized).toEqual(['1'])
     expect(focusedCalls.at(-1)).toBe('2')
     expect(wm.getState().focusedHwnd).toBe('2')
     expect(lastRects.get('2')!.w).toBeGreaterThan(slotTopRight.w)
     expect(lastRects.get('3')!.w).toBeGreaterThan(slotBottomRight.w)
+
+    // Floating maximize on '2', then moveFocus('d') to '3' unmaximizes '2' back to its tile
+    const expanded2 = { ...lastRects.get('2')! }
+    const expanded3 = { ...lastRects.get('3')! }
+    expect(wm.toggleMaximizeActive()).toBe(true)
+    expect(wm.getState().maximizedHwnd).toBe('2')
+    expect(wm.moveFocus('d')).toBe('3')
+    expect(wm.getState().maximizedHwnd).toBeUndefined()
+    expect(lastRects.get('2')).toEqual(expanded2)
+    expect(lastRects.get('3')).toEqual(expanded3)
 
     // All 4 shortcut actions are disabled outside 'tiling' mode ('free', 'grid', 'monocle')
     for (const nonTiling of ['free', 'grid', 'monocle'] as const) {
@@ -598,5 +629,82 @@ describe('Hyprland DwindleTree BSP engine', () => {
     }
 
     wm.dispose()
+  })
+
+  it('persists last selected windowLayoutMode across serialized patches and restores it on startup relayout', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-wm-persist-'))
+    try {
+      const userdataDir = path.join(dir, 'userdata')
+      const makeCtx = () => {
+        const ctx = new Context()
+        ctx.provide('hostDeps', {
+          userdataDir,
+          repoRoot: dir,
+          sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+          autoGrantPermissions: true,
+        } satisfies HostRuntimeDeps)
+        new IpcGatewayService(ctx)
+        const cfg = new ConfigPatchService(ctx)
+        return { ctx, cfg }
+      }
+
+      const first = makeCtx()
+      // Concurrent patches must serialize cleanly without losing either field
+      await Promise.all([
+        first.cfg.applyPatch((p) => {
+          p.windowLayoutMode = 'tiling'
+          return p
+        }),
+        first.cfg.applyPatch((p) => {
+          p.taskbarMode = 'autohide'
+          return p
+        }),
+      ])
+      await first.ctx.fiber.dispose()
+
+      // Fresh boot reads back both persisted settings
+      const second = makeCtx()
+      const merged = await second.cfg.getMerged()
+      expect(merged.windowLayoutMode).toBe('tiling')
+      expect(merged.taskbarMode).toBe('autohide')
+      await second.ctx.fiber.dispose()
+
+      // Fresh WindowLayoutManager booted with initialMode + startup relayout immediately tiles & tracks leaves
+      const windows: OsWindowInfo[] = [
+        makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+        makeWin('2', 'managed', { title: 'Right', isForeground: false }),
+      ]
+      const lastRects = new Map<string, SimpleRect>()
+      const focused: string[] = []
+      const wm = new WindowLayoutManager({
+        listWindows: () => windows,
+        applyBatch: (placements) => {
+          for (const p of placements) lastRects.set(p.hwnd, p.rect)
+          return { applied: placements.map((p) => p.hwnd), failed: [] }
+        },
+        focusWindow: (hwnd) => {
+          focused.push(hwnd)
+          return true
+        },
+        getWorkArea: () => WIDE,
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        initialMode: merged.windowLayoutMode,
+        dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+      })
+
+      expect(wm.getMode()).toBe('tiling')
+      wm.relayout('startup')
+      expect(wm.getState().managedCount).toBe(2)
+      expect(rectsOverlap(lastRects.get('1')!, lastRects.get('2')!)).toBe(false)
+      expect(wm.moveFocus('r')).toBe('2')
+      expect(focused).toEqual(['2'])
+
+      wm.dispose()
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true })
+    }
   })
 })
