@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { GripHorizontal, Lock, Unlock, Wand2, Trash2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
 import {
   AiCreatorPanel,
+  FocusBorderOverlay,
   LauncherPlugin,
   SnapPreviewOverlay,
   StatusBarPlugin,
@@ -14,6 +15,7 @@ import type {
   AltTabHookStatus,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
+  FocusBorderState,
   LayoutMode,
   LlmProviderConfig,
   OsAppInfo,
@@ -556,6 +558,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     zones: [],
     hoveredIndex: -1,
   })
+  const [focusBorder, setFocusBorder] = useState<FocusBorderState>({ active: false })
 
   const closeOverlay = useCallback(() => {
     setView(null)
@@ -569,6 +572,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<OsWindowInfo[]>('os.listWindowsEnriched').then((w) => Array.isArray(w) && setWindows(w)).catch(() => undefined)
     void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then((s) => s && setFocusBorder(s)).catch(() => undefined)
   }, [rpc])
 
   const loadAiData = useCallback(() => {
@@ -583,6 +587,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
     void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then((s) => s && setFocusBorder(s)).catch(() => undefined)
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
@@ -597,6 +602,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           void rpc.invoke<WindowSwitcherState>('switcher.getState').then((s) => s && setSwitcherState(s)).catch(() => undefined)
           void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
           void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then((s) => s && setFocusBorder(s)).catch(() => undefined)
         }
       }),
       rpc.on<WindowSwitcherState>('switcher:state', (s) => {
@@ -614,6 +620,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<SnapPreviewState>('snap:preview', (s) => {
         if (s) setSnapPreview(s)
       }),
+      rpc.on<FocusBorderState>('focus:border', (s) => {
+        if (s) setFocusBorder(s)
+      }),
       rpc.on<AiPipelineEvent>('ai:pipeline-event', (ev) => {
         setEvents((prev) => [...prev, ev])
       }),
@@ -627,7 +636,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }, [rpc, loadLauncherData, loadAiData])
 
   if (!view) {
-    return snapPreview.active ? <SnapPreviewOverlay state={snapPreview} /> : null
+    if (snapPreview.active) return <SnapPreviewOverlay state={snapPreview} />
+    if (focusBorder.active) return <FocusBorderOverlay state={focusBorder} />
+    return null
   }
 
   if (view === 'health') {

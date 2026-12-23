@@ -18,12 +18,15 @@ import {
 import { Context } from '@deepseek-ai/cordis'
 import {
   THEME_PRESETS,
+  computeFocusBorderOverlayLayout,
   type DesktopLayerMode,
   type DwindleConfig,
+  type FocusBorderState,
   type HyprDirection,
   type LayoutMode,
   type PluginRect,
   type RecoverySnapshot,
+  type SimpleRect,
   type SnapPreviewState,
   type SplitAxis,
   type TaskbarMode,
@@ -102,6 +105,11 @@ let taskbarMode: TaskbarMode = 'immersive'
 let winDTakeover = true
 let shutdownCleaned = false
 let currentSnapActive = false
+let currentFocusBorder: FocusBorderState = { active: false }
+let focusBorderPollTimer: NodeJS.Timeout | null = null
+let focusBorderSettleTimer: NodeJS.Timeout | null = null
+let externalDragActive = false
+let passiveOverlayVisible = false
 let isQuitting = false
 let switcherController: WindowSwitcherController | null = null
 let layoutManager: WindowLayoutManager | null = null
@@ -424,6 +432,16 @@ function createOverlayWindow(): BrowserWindow {
   win.setMenuBarVisibility(false)
   win.setAlwaysOnTop(true, 'screen-saver')
   win.setIgnoreMouseEvents(true, { forward: true })
+  win.on('move', () => {
+    if (!panicActive && !isSmokeTest && !isLivenessTest) {
+      refreshFocusBorder()
+    }
+  })
+  win.on('resize', () => {
+    if (!panicActive && !isSmokeTest && !isLivenessTest) {
+      refreshFocusBorder()
+    }
+  })
   win.on('closed', () => {
     overlayWindow = null
   })
@@ -431,10 +449,152 @@ function createOverlayWindow(): BrowserWindow {
   return win
 }
 
+function syncPassiveOverlayVisibility(): void {
+  if (
+    activeOverlayView ||
+    !overlayWindow ||
+    overlayWindow.isDestroyed() ||
+    isSmokeTest ||
+    isLivenessTest ||
+    panicActive
+  ) {
+    return
+  }
+  const shouldShow = currentSnapActive || currentFocusBorder.active
+  if (shouldShow && !passiveOverlayVisible) {
+    passiveOverlayVisible = true
+    overlayWindow.setIgnoreMouseEvents(true, { forward: false })
+    overlayWindow.showInactive()
+    scheduleFocusBorderSettle(20)
+  } else if (!shouldShow && passiveOverlayVisible) {
+    passiveOverlayVisible = false
+    overlayWindow.hide()
+  }
+}
+
+function getOverlayPhysicalBounds(osb: OSBridgeService): SimpleRect {
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    const phys = osb.getPhysicalWindowRect(overlayWindow)
+    if (phys && phys.w > 0 && phys.h > 0) return phys
+  }
+  const d = screen.getPrimaryDisplay()
+  const sf = d.scaleFactor || 1
+  return {
+    x: Math.round(d.bounds.x * sf),
+    y: Math.round(d.bounds.y * sf),
+    w: Math.round(d.bounds.width * sf),
+    h: Math.round(d.bounds.height * sf),
+  }
+}
+
+function focusBorderEquals(a: FocusBorderState, b: FocusBorderState): boolean {
+  if (a.active !== b.active) return false
+  if (!a.active && !b.active) return true
+  if (
+    a.hwnd !== b.hwnd ||
+    Boolean(a.isMaximized) !== Boolean(b.isMaximized) ||
+    Boolean(a.dragging) !== Boolean(b.dragging) ||
+    (a.topClipDip ?? 0) !== (b.topClipDip ?? 0)
+  ) {
+    return false
+  }
+  const ar = a.rect
+  const br = b.rect
+  if (!ar && !br) return true
+  if (!ar || !br) return false
+  return ar.x === br.x && ar.y === br.y && ar.w === br.w && ar.h === br.h
+}
+
+function emitFocusBorder(next: FocusBorderState): void {
+  if (focusBorderEquals(currentFocusBorder, next)) return
+  currentFocusBorder = next
+  hostCtx?.get('gateway')?.broadcast('focus:border', next)
+  syncPassiveOverlayVisibility()
+}
+
+function refreshFocusBorder(osbOverride?: OSBridgeService): void {
+  if (
+    isSmokeTest ||
+    isLivenessTest ||
+    panicActive ||
+    activeOverlayView ||
+    currentSnapActive ||
+    process.platform !== 'win32'
+  ) {
+    emitFocusBorder({ active: false })
+    return
+  }
+  const osb = osbOverride ?? hostCtx?.get('osBridge')
+  if (!osb) {
+    emitFocusBorder({ active: false })
+    return
+  }
+  const frame = osb.getFocusedWindowFrame()
+  if (!frame) {
+    emitFocusBorder({ active: false })
+    return
+  }
+  const display = screen.getPrimaryDisplay()
+  const sf = display.scaleFactor || 1
+  const dispBounds = {
+    x: display.bounds.x,
+    y: display.bounds.y,
+    w: display.bounds.width,
+    h: display.bounds.height,
+  }
+  const overlayPx = getOverlayPhysicalBounds(osb)
+  const layout = computeFocusBorderOverlayLayout(frame.rectPx, dispBounds, overlayPx, sf, TOPBAR_HEIGHT)
+  if (!layout) {
+    emitFocusBorder({ active: false })
+    return
+  }
+  emitFocusBorder({
+    active: true,
+    hwnd: frame.hwnd,
+    rect: layout.rect,
+    topClipDip: layout.topClipDip,
+    isMaximized: frame.isMaximized,
+    dragging: externalDragActive,
+  })
+}
+
+function scheduleFocusBorderSettle(delayMs = 70, osbOverride?: OSBridgeService): void {
+  if (focusBorderSettleTimer) clearTimeout(focusBorderSettleTimer)
+  focusBorderSettleTimer = setTimeout(() => {
+    focusBorderSettleTimer = null
+    refreshFocusBorder(osbOverride)
+  }, delayMs)
+}
+
+function clearFocusBorderWatch(): void {
+  if (focusBorderPollTimer) {
+    clearInterval(focusBorderPollTimer)
+    focusBorderPollTimer = null
+  }
+  if (focusBorderSettleTimer) {
+    clearTimeout(focusBorderSettleTimer)
+    focusBorderSettleTimer = null
+  }
+  externalDragActive = false
+  currentFocusBorder = { active: false }
+  passiveOverlayVisible = false
+}
+
+function startFocusBorderWatch(osbOverride?: OSBridgeService): void {
+  if (process.platform !== 'win32' || isSmokeTest || isLivenessTest || panicActive) return
+  if (focusBorderPollTimer) clearInterval(focusBorderPollTimer)
+  focusBorderPollTimer = setInterval(() => {
+    refreshFocusBorder(osbOverride)
+  }, 200)
+  focusBorderPollTimer.unref?.()
+  refreshFocusBorder(osbOverride)
+}
+
 function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
   overlayInteractive = interactive
   if (!overlayWindow || overlayWindow.isDestroyed()) return
   if (interactive) {
+    passiveOverlayVisible = false
     overlayWindow.setIgnoreMouseEvents(false)
     if (!isSmokeTest) {
       if (shouldFocus) {
@@ -450,6 +610,7 @@ function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
       }
     }
   } else {
+    passiveOverlayVisible = false
     overlayWindow.setIgnoreMouseEvents(true, { forward: true })
     if (!isSmokeTest) {
       if (overlayWindow.isFocused()) {
@@ -462,13 +623,10 @@ function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
 
 function applySnapOverlayVisibility(snap: SnapPreviewState): void {
   currentSnapActive = snap.active
-  if (activeOverlayView || !overlayWindow || overlayWindow.isDestroyed() || isSmokeTest) return
   if (snap.active) {
-    overlayWindow.setIgnoreMouseEvents(true, { forward: false })
-    overlayWindow.showInactive()
-  } else {
-    overlayWindow.hide()
+    emitFocusBorder({ active: false })
   }
+  syncPassiveOverlayVisibility()
 }
 
 function toggleOverlayView(
@@ -480,13 +638,13 @@ function toggleOverlayView(
   activeOverlayView = view
   if (view === null) {
     setOverlayInteractive(false)
-    if (currentSnapActive && overlayWindow && !overlayWindow.isDestroyed() && !isSmokeTest) {
-      overlayWindow.setIgnoreMouseEvents(true, { forward: false })
-      overlayWindow.showInactive()
-    }
+    syncPassiveOverlayVisibility()
+    scheduleFocusBorderSettle(50)
     hostCtx?.get('gateway')?.broadcast('overlay:view', { view: null, targetPluginId })
     return
   }
+  passiveOverlayVisible = false
+  emitFocusBorder({ active: false })
   setOverlayInteractive(true, opts?.focus ?? true)
   hostCtx?.get('gateway')?.broadcast('overlay:view', { view, targetPluginId })
 }
@@ -560,6 +718,7 @@ function activatePanicHatch(): void {
   console.warn('[bootstrap] PANIC HATCH activated (Ctrl+Alt+Shift+Esc)')
   try {
     clearWindowGuardTimers()
+    clearFocusBorderWatch()
     clearTilingHotkeys()
     hostCtx?.get('osBridge')?.unregisterTopAppBar()
     hostCtx?.get('osBridge')?.restoreTaskbarOnExit()
@@ -601,6 +760,7 @@ function performFullShutdownCleanup(): void {
       watchdogTimer = null
     }
     clearWindowGuardTimers()
+    clearFocusBorderWatch()
     clearTilingHotkeys()
     switcherController?.cancel()
     layoutManager?.dispose()
@@ -626,6 +786,7 @@ function handleShowSuperagentDesktop() {
   layoutManager?.suppressEventsFor(600)
   const state = hostCtx?.get('osBridge')?.toggleShowSuperagentDesktop() ?? { active: true, minimizedCount: 0 }
   if (state.active) {
+    emitFocusBorder({ active: false })
     if (desktopWindow && !desktopWindow.isDestroyed()) {
       desktopWindow.show()
       desktopWindow.focus()
@@ -635,6 +796,8 @@ function handleShowSuperagentDesktop() {
       topbarWindow.showInactive()
       scheduleEnforceTopbar(50)
     }
+  } else {
+    scheduleFocusBorderSettle(120)
   }
   return state
 }
@@ -657,6 +820,7 @@ function exitPanicMode(): void {
       void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
         if (panicActive || !layoutManager) return
         syncTilingHotkeys(layoutManager.getMode())
+        startFocusBorderWatch()
         if (!isLivenessTest && layoutManager.getMode() !== 'free') {
           layoutManager.relayout('exit-panic')
         }
@@ -814,18 +978,23 @@ async function bootHostKernel(): Promise<Context> {
         h: Math.max(240, Math.round((effectiveBottomDip - effectiveTopDip) * sf)),
       }
     },
-    emitState: (state) => gateway.broadcast('wm:state', state),
+    emitState: (state) => {
+      gateway.broadcast('wm:state', state)
+      scheduleFocusBorderSettle(60, osBridge)
+      refreshFocusBorder(osBridge)
+    },
     emitSnapPreview: (snap) => {
       applySnapOverlayVisibility(snap)
-      // Convert physical-pixel zones back to DIP/CSS pixels for overlayWindow
+      // Convert physical-pixel zones into overlayWindow's actual DIP viewport coordinates
       const sf = screen.getPrimaryDisplay().scaleFactor || 1
+      const overlayPx = getOverlayPhysicalBounds(osBridge)
       const dipSnap: SnapPreviewState = {
         ...snap,
         zones: snap.zones.map((z) => ({
           ...z,
           rect: {
-            x: Math.round(z.rect.x / sf),
-            y: Math.round(z.rect.y / sf),
+            x: Math.round((z.rect.x - overlayPx.x) / sf),
+            y: Math.round((z.rect.y - overlayPx.y) / sf),
             w: Math.round(z.rect.w / sf),
             h: Math.round(z.rect.h / sf),
           },
@@ -843,6 +1012,7 @@ async function bootHostKernel(): Promise<Context> {
   })
   layoutManager = wm
   ctx.effect(() => () => {
+    clearFocusBorderWatch()
     clearTilingHotkeys(osBridge)
     wm.dispose()
   }, 'bootstrap:window-layout-manager')
@@ -874,6 +1044,7 @@ async function bootHostKernel(): Promise<Context> {
   }
 
   gateway.expose('wm.getState', () => wm.getState())
+  gateway.expose('wm.getFocusBorder', () => currentFocusBorder)
   gateway.expose('wm.setMode', async (mode: LayoutMode) => {
     const safeMode: LayoutMode = isValidLayoutMode(mode) ? mode : 'free'
     if (safeMode === 'tiling') {
@@ -1065,12 +1236,20 @@ async function bootHostKernel(): Promise<Context> {
           handleShowSuperagentDesktop()
         } else if (ev.type === 'win-arrow') {
           wm.moveFocus(ev.dir)
+          refreshFocusBorder(osBridge)
+          scheduleFocusBorderSettle(70, osBridge)
         } else if (ev.type === 'ctrl-win-arrow') {
           wm.swapWindow(ev.dir)
+          refreshFocusBorder(osBridge)
+          scheduleFocusBorderSettle(70, osBridge)
         } else if (ev.type === 'win-n') {
           wm.minimizeActive()
+          refreshFocusBorder(osBridge)
+          scheduleFocusBorderSettle(70, osBridge)
         } else if (ev.type === 'win-m') {
           wm.toggleMaximizeActive()
+          refreshFocusBorder(osBridge)
+          scheduleFocusBorderSettle(70, osBridge)
         } else if (ev.type === 'nav') {
           switcher.onNav(ev.dir)
         } else if (ev.type === 'confirm') {
@@ -1090,8 +1269,16 @@ async function bootHostKernel(): Promise<Context> {
             osBridge.recordWindowRestored(ev.hwnd)
           } else if (ev.type === 'win-destroy') {
             osBridge.recordWindowDestroyed(ev.hwnd)
+          } else if (ev.type === 'win-drag-start') {
+            externalDragActive = true
+          } else if (ev.type === 'win-drag-end') {
+            externalDragActive = false
           }
           wm.handleWinEvent(ev)
+          refreshFocusBorder(osBridge)
+          if (ev.type !== 'win-drag-move') {
+            scheduleFocusBorderSettle(80, osBridge)
+          }
         }
       },
       {
@@ -1104,6 +1291,7 @@ async function bootHostKernel(): Promise<Context> {
 
   if (!isSmokeTest) {
     syncTilingHotkeys(wm.getMode(), osBridge)
+    startFocusBorderWatch(osBridge)
   }
 
   return ctx

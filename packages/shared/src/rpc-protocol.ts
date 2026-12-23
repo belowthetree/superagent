@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifest'
-import type { LayoutMode, SnapZone, ThemeTokens } from './scene-schema'
+import type { LayoutMode, SimpleRect, SnapZone, ThemeTokens } from './scene-schema'
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 
 export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery'
@@ -214,6 +214,15 @@ export interface SnapPreviewState {
   hoveredIndex: number
   draggedHwnd?: string
   draggedTitle?: string
+}
+
+export interface FocusBorderState {
+  active: boolean
+  hwnd?: string
+  rect?: SimpleRect
+  topClipDip?: number
+  isMaximized?: boolean
+  dragging?: boolean
 }
 
 export interface AltTabHookStatus {

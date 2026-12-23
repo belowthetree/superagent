@@ -1758,6 +1758,83 @@ export class OSBridgeService extends Service {
     return wins
   }
 
+  /**
+   * Reads the currently focused external window's visible screen frame in physical pixels
+   * via DWMWA_EXTENDED_FRAME_BOUNDS (avoiding Windows 11's invisible ~7px shadow border).
+   */
+  getFocusedWindowFrame(): { hwnd: string; rectPx: SimpleRect; isMaximized: boolean; title: string } | null {
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const rawFg = BigInt(w32.GetForegroundWindow())
+      if (rawFg === 0n) return null
+      const hwnd = this.resolveRootOwnerHwnd(rawFg)
+      if (hwnd === 0n || !w32.IsWindow(hwnd) || !w32.IsWindowVisible(hwnd) || w32.IsIconic(hwnd)) {
+        return null
+      }
+
+      const pidPtr = [0]
+      w32.GetWindowThreadProcessId(hwnd, pidPtr)
+      const pid = pidPtr[0] || undefined
+      if (pid === process.pid) return null
+
+      const classBuf = new Uint16Array(128)
+      const classLen = w32.GetClassNameW(hwnd, classBuf, classBuf.length)
+      const windowClass =
+        classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
+      if (IGNORED_WINDOW_CLASSES.has(windowClass)) return null
+
+      const titleBuf = new Uint16Array(256)
+      const titleLen = w32.GetWindowTextW(hwnd, titleBuf, titleBuf.length)
+      const title = titleLen > 0 ? Buffer.from(titleBuf.buffer, 0, titleLen * 2).toString('utf16le').trim() : ''
+      if (title && IGNORED_WINDOW_TITLES.has(title)) return null
+
+      const style = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_STYLE))
+      const exStyle = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+      const owner = BigInt(w32.GetWindow(hwnd, GW_OWNER))
+
+      const rawRect = { left: 0, top: 0, right: 0, bottom: 0 }
+      let gotRect = false
+      if (w32.DwmGetWindowAttributeRect) {
+        const hr = w32.DwmGetWindowAttributeRect(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, rawRect, 16)
+        if (hr === 0 && rawRect.right > rawRect.left && rawRect.bottom > rawRect.top) {
+          gotRect = true
+        }
+      }
+      if (!gotRect && !w32.GetWindowRect(hwnd, rawRect)) return null
+
+      const rectPx: SimpleRect = {
+        x: rawRect.left,
+        y: rawRect.top,
+        w: Math.max(0, rawRect.right - rawRect.left),
+        h: Math.max(0, rawRect.bottom - rawRect.top),
+      }
+      if (rectPx.w < 80 || rectPx.h < 60) return null
+
+      const role = this.classifyWindow(
+        w32,
+        pid,
+        undefined,
+        windowClass,
+        style,
+        exStyle,
+        owner,
+        false,
+        rectPx
+      )
+      if (role === 'ignored') return null
+
+      return {
+        hwnd: hwnd.toString(),
+        rectPx,
+        isMaximized: Boolean(w32.IsZoomed(hwnd)),
+        title,
+      }
+    } catch {
+      return null
+    }
+  }
+
   focusWindow(hwndStr: string): boolean {
     const w32 = this.loadWin32()
     if (!w32) return false
