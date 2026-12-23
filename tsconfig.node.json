@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "types": ["node"],
+    "lib": ["ES2022"]
+  },
+  "include": [
+    "packages/shared/src/**/*.ts",
+    "packages/preload/src/**/*.ts",
+    "packages/host-kernel/src/**/*.ts",
+    "packages/builtin-plugins/src/host.ts",
+    "packages/builtin-plugins/src/index.ts",
+    "packages/builtin-plugins/src/plugin-llm-router/**/*.ts",
+    "packages/builtin-plugins/src/plugin-ai-creator/host.ts",
+    "packages/builtin-plugins/src/plugin-clock-note/**/*.ts",
+    "packages/builtin-plugins/src/plugin-tier2-demo/**/*.ts",
+    "tests/**/*.ts",
+    "electron.vite.config.ts",
+    "vitest.config.ts"
+  ]
+}

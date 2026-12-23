@@ -1,0 +1,167 @@
+import fsp from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import {
+  ConfigPatchService,
+  IpcGatewayService,
+  JitCompilerService,
+  OSBridgeService,
+  PluginProtocolService,
+  SandboxHostService,
+  type HostRuntimeDeps,
+} from '@superagent/host-kernel'
+
+const tempDirs: string[] = []
+
+async function setupEnv() {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-sbx-test-'))
+  tempDirs.push(dir)
+  const userdataDir = path.join(dir, 'userdata')
+  const sharedRuntimeDir = path.join(dir, 'shared-runtime')
+  await fsp.mkdir(sharedRuntimeDir, { recursive: true })
+
+  const ctx = new Context()
+  ctx.provide('hostDeps', {
+    userdataDir,
+    repoRoot: dir,
+    sharedRuntimeDir,
+    autoGrantPermissions: true,
+  } satisfies HostRuntimeDeps)
+  new IpcGatewayService(ctx)
+  new ConfigPatchService(ctx)
+  new PluginProtocolService(ctx)
+  new JitCompilerService(ctx)
+  const sandboxHost = new SandboxHostService(ctx)
+  const osBridge = new OSBridgeService(ctx)
+  return { ctx, sandboxHost, osBridge }
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await fsp.rm(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', () => {
+  it('enforces Tier 1 node:vm timeout on infinite loops and rejects undeclared permissions', async () => {
+    const { ctx, sandboxHost } = await setupEnv()
+
+    await sandboxHost.registerPlugin({
+      manifest: {
+        id: 'test.vm-plugin',
+        name: 'VM Test',
+        version: '1.0.0',
+        tier: 1,
+        mountMode: 'canvas-widget',
+        defaultRect: { x: 0, y: 0, w: 300, h: 200 },
+        permissions: [],
+      },
+      sourceTsx: `import React from 'react'; export default () => <div>ok</div>;`,
+      source: 'dynamic',
+    })
+
+    // Infinite loop inside node:vm stops cleanly via timeout
+    const hangRes = await sandboxHost.runTier1HostScript('test.vm-plugin', 'while (true) {}', 120)
+    expect(hangRes.ok).toBe(false)
+    expect(hangRes.error).toMatch(/timed out/i)
+
+    // Permission check blocks undeclared clipboard.read
+    await expect(
+      sandboxHost.handlePluginCall('test.vm-plugin', 'clipboard.readText', [])
+    ).rejects.toThrow(/Permission denied/)
+
+    // Storage works strictly namespaced to pluginId
+    await sandboxHost.handlePluginCall('test.vm-plugin', 'storage.set', ['counter', 42])
+    expect(await sandboxHost.handlePluginCall('test.vm-plugin', 'storage.get', ['counter'])).toBe(42)
+
+    await ctx.fiber.dispose()
+  })
+
+  it('triggers Tier 2 watchdog circuit-breaker when heartbeats time out', async () => {
+    const { ctx, sandboxHost } = await setupEnv()
+    const events: string[] = []
+    ctx.gateway.addEventSink((frame) => {
+      if (frame.event === 'sandbox:circuit-broken') {
+        events.push((frame.payload as { pluginId: string }).pluginId)
+      }
+    })
+
+    await sandboxHost.registerPlugin({
+      manifest: {
+        id: 'test.tier2-hang',
+        name: 'Tier 2 Hang Test',
+        version: '1.0.0',
+        tier: 2,
+        mountMode: 'canvas-widget',
+        defaultRect: { x: 0, y: 0, w: 300, h: 200 },
+        permissions: [],
+      },
+      sourceTsx: `import React from 'react'; export default () => <div>t2</div>;`,
+      source: 'builtin',
+    })
+
+    expect(sandboxHost.triggerTier2HangTest('test.tier2-hang')).toBe(true)
+    sandboxHost.tickWatchdog()
+
+    expect(events).toContain('test.tier2-hang')
+    expect(sandboxHost.getPlugin('test.tier2-hang')?.status).toBe('circuit-broken')
+
+    // Restart restores active state
+    await sandboxHost.restartPlugin('test.tier2-hang')
+    expect(sandboxHost.getPlugin('test.tier2-hang')?.status).toBe('active')
+
+    await ctx.fiber.dispose()
+  })
+
+  it('roundtrips .deskp package export and import with SHA-256 verification', async () => {
+    const { ctx, sandboxHost } = await setupEnv()
+
+    await sandboxHost.registerPlugin({
+      manifest: {
+        id: 'test.export-me',
+        name: 'Exportable Widget',
+        version: '1.2.3',
+        tier: 1,
+        mountMode: 'canvas-widget',
+        defaultRect: { x: 10, y: 60, w: 280, h: 200 },
+        permissions: [],
+      },
+      sourceTsx: `import React from 'react'; export default function W(){ return <div>hi</div>; }`,
+      source: 'dynamic',
+    })
+
+    const pkg = await sandboxHost.exportDeskp('test.export-me')
+    expect(pkg.format).toBe('superagent-deskp-v1')
+    expect(pkg.sha256).toHaveLength(64)
+
+    await sandboxHost.destroyPlugin('test.export-me')
+    expect(sandboxHost.getPlugin('test.export-me')).toBeNull()
+
+    const imported = await sandboxHost.importDeskp(JSON.stringify(pkg))
+    expect(imported.manifest.id).toBe('test.export-me')
+    expect(imported.status).toBe('active')
+
+    // Tampered checksum rejected
+    const badPkg = { ...pkg, sourceTsx: 'export default () => <div>hacked</div>;' }
+    await expect(sandboxHost.importDeskp(JSON.stringify(badPkg))).rejects.toThrow(/SHA-256/)
+
+    await ctx.fiber.dispose()
+  })
+
+  it('loads koffi Win32 bridge on Windows and scans local applications', async () => {
+    const { ctx, osBridge } = await setupEnv()
+    if (process.platform === 'win32') {
+      expect(osBridge.isWin32Loaded()).toBe(true)
+      const wins = osBridge.listOpenWindows()
+      expect(Array.isArray(wins)).toBe(true)
+    }
+    const apps = await osBridge.scanApplications()
+    expect(Array.isArray(apps)).toBe(true)
+    if (process.platform === 'win32') {
+      expect(apps.some((a) => a.path === 'notepad.exe')).toBe(true)
+    }
+    await ctx.fiber.dispose()
+  })
+})

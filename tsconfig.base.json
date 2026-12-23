@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": false,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "noFallthroughCasesInSwitch": true,
+    "paths": {
+      "@superagent/shared": ["./packages/shared/src/index.ts"],
+      "@superagent/shared/*": ["./packages/shared/src/*"],
+      "@superagent/builtin-plugins": ["./packages/builtin-plugins/src/index.ts"],
+      "@superagent/builtin-plugins/host": ["./packages/builtin-plugins/src/host.ts"],
+      "@superagent/builtin-plugins/client": ["./packages/builtin-plugins/src/client.ts"],
+      "@superagent/host-kernel": ["./packages/host-kernel/src/index.ts"]
+    }
+  }
+}

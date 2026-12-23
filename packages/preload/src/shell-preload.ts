@@ -1,0 +1,36 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import type { DeskHostBridge, RpcEventFrame, WindowRole } from '@superagent/shared'
+
+function resolveWindowRole(): WindowRole {
+  const loc = (globalThis as { location?: { hash?: string } }).location
+  const hash = (loc?.hash || '').replace(/^#\/?/, '').toLowerCase()
+  if (hash.startsWith('overlay')) return 'overlay'
+  if (hash.startsWith('recovery')) return 'recovery'
+  return 'desktop'
+}
+
+const bridge: DeskHostBridge = {
+  invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
+    return ipcRenderer.invoke('cordis:rpc', method, args) as Promise<T>
+  },
+  onEvent(handler: (frame: RpcEventFrame) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, frame: RpcEventFrame) => {
+      handler(frame)
+    }
+    ipcRenderer.on('cordis:event', listener)
+    return () => {
+      ipcRenderer.removeListener('cordis:event', listener)
+    }
+  },
+  sendHeartbeat(): void {
+    ipcRenderer.send('cordis:heartbeat')
+  },
+  getWindowRole(): WindowRole {
+    return resolveWindowRole()
+  },
+  setOverlayInteractive(interactive: boolean): Promise<void> {
+    return ipcRenderer.invoke('overlay:set-interactive', interactive)
+  },
+}
+
+contextBridge.exposeInMainWorld('deskHost', bridge)

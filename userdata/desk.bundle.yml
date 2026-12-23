@@ -1,0 +1,21 @@
+# superagent base plugin bundle (read-only defaults)
+version: 1
+desktopAttach: manual
+plugins:
+  plugin-wallpaper:
+    enabled: true
+    config:
+      style: aurora
+      showGridLines: true
+  plugin-statusbar:
+    enabled: true
+  plugin-launcher:
+    enabled: true
+  plugin-llm-router:
+    enabled: true
+  plugin-ai-creator:
+    enabled: true
+  builtin.clock-note:
+    enabled: true
+  builtin.tier2-monitor:
+    enabled: true

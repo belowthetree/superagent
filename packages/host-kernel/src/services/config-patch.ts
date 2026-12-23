@@ -1,0 +1,427 @@
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import { Service, type Context } from '@deepseek-ai/cordis'
+import YAML from 'yaml'
+import {
+  DEFAULT_SCENE_GRAPH,
+  SceneGraphSchema,
+  isValidPluginId,
+  type DeskBundleConfig,
+  type DeskPatchConfig,
+  type LlmProviderConfig,
+  type MergedDeskConfig,
+  type PluginPermission,
+  type SceneGraph,
+} from '@superagent/shared'
+import '../types'
+
+const DEFAULT_BUNDLE: DeskBundleConfig = {
+  version: 1,
+  desktopAttach: 'manual',
+  plugins: {
+    'plugin-wallpaper': { enabled: true, config: { style: 'aurora', showGridLines: true } },
+    'plugin-statusbar': { enabled: true },
+    'plugin-launcher': { enabled: true },
+    'plugin-llm-router': { enabled: true },
+    'plugin-ai-creator': { enabled: true },
+    'builtin.clock-note': { enabled: true },
+    'builtin.tier2-monitor': { enabled: true },
+  },
+}
+
+const DEFAULT_LLM_PROVIDERS: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>> = {
+  'mock-demo': {
+    id: 'mock-demo',
+    provider: 'mock-demo',
+    label: '内置离线演示 AI（免 Key）',
+    baseUrl: 'mock://local',
+    model: 'superagent-demo-v1',
+  },
+  deepseek: {
+    id: 'deepseek',
+    provider: 'deepseek',
+    label: 'DeepSeek Chat',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+  },
+  openai: {
+    id: 'openai',
+    provider: 'openai',
+    label: 'OpenAI GPT',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini',
+  },
+  ollama: {
+    id: 'ollama',
+    provider: 'ollama',
+    label: 'Ollama 本地模型',
+    baseUrl: 'http://localhost:11434/v1',
+    model: 'qwen2.5-coder:7b',
+  },
+}
+
+export async function writeAtomic(filePath: string, content: string): Promise<void> {
+  await fsp.mkdir(path.dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+  await fsp.writeFile(tmpPath, content, 'utf8')
+  await fsp.rename(tmpPath, filePath)
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function deepMerge<T extends Record<string, unknown>>(base: T, override: Record<string, unknown>): T {
+  const out: Record<string, unknown> = { ...base }
+  for (const [k, v] of Object.entries(override)) {
+    if (v === undefined) continue
+    if (isPlainObject(v) && isPlainObject(out[k])) {
+      out[k] = deepMerge(out[k] as Record<string, unknown>, v)
+    } else {
+      out[k] = v
+    }
+  }
+  return out as T
+}
+
+export class ConfigPatchService extends Service {
+  static readonly provide = 'configPatch'
+  static readonly inject = ['gateway', 'hostDeps']
+
+  readonly userdataDir: string
+  readonly bundlePath: string
+  readonly patchPath: string
+  readonly patchBakPath: string
+  readonly scenePath: string
+  readonly dynamicPluginsDir: string
+  readonly storageDir: string
+  readonly scopedFsDir: string
+  readonly permissionsPath: string
+
+  private readonly ownerCtx: Context
+  private readonly watchState: { watcher: fs.FSWatcher | null; debounce: NodeJS.Timeout | null; ignoreSelfUntil: number } = {
+    watcher: null,
+    debounce: null,
+    ignoreSelfUntil: 0,
+  }
+
+  constructor(ctx: Context) {
+    super(ctx, 'configPatch')
+    this.ownerCtx = ctx
+    this.userdataDir = ctx.hostDeps.userdataDir
+    this.bundlePath = path.join(this.userdataDir, 'desk.bundle.yml')
+    this.patchPath = path.join(this.userdataDir, 'desk.patch.yml')
+    this.patchBakPath = path.join(this.userdataDir, 'desk.patch.yml.bak')
+    this.scenePath = path.join(this.userdataDir, 'layout.scene.json')
+    this.dynamicPluginsDir = path.join(this.userdataDir, 'dynamic-plugins')
+    this.storageDir = path.join(this.userdataDir, 'storage')
+    this.scopedFsDir = path.join(this.userdataDir, 'fs')
+    this.permissionsPath = path.join(this.userdataDir, 'permissions.json')
+
+    this.ensureDirsSync()
+    this.registerRpcs()
+    this.startWatcher()
+
+    ctx.effect(() => () => {
+      if (this.watchState.debounce) clearTimeout(this.watchState.debounce)
+      this.watchState.watcher?.close()
+      this.watchState.watcher = null
+    }, 'config-patch:watcher')
+  }
+
+  private ensureDirsSync(): void {
+    for (const d of [this.userdataDir, this.dynamicPluginsDir, this.storageDir, this.scopedFsDir]) {
+      fs.mkdirSync(d, { recursive: true })
+    }
+    if (!fs.existsSync(this.bundlePath)) {
+      fs.writeFileSync(this.bundlePath, YAML.stringify(DEFAULT_BUNDLE), 'utf8')
+    }
+    if (!fs.existsSync(this.patchPath)) {
+      fs.writeFileSync(
+        this.patchPath,
+        '# User & AI incremental config overlay (overrides desk.bundle.yml)\nplugins: {}\n',
+        'utf8'
+      )
+    }
+    if (!fs.existsSync(this.scenePath)) {
+      fs.writeFileSync(this.scenePath, JSON.stringify(DEFAULT_SCENE_GRAPH, null, 2), 'utf8')
+    }
+  }
+
+  private startWatcher(): void {
+    try {
+      this.watchState.watcher = fs.watch(this.userdataDir, (_eventType, filename) => {
+        if (!filename || path.basename(String(filename)) !== 'desk.patch.yml') return
+        if (Date.now() < this.watchState.ignoreSelfUntil) return
+        if (this.watchState.debounce) clearTimeout(this.watchState.debounce)
+        this.watchState.debounce = setTimeout(() => {
+          void this.getPatch()
+            .then((patch) => {
+              this.ownerCtx.emit('config:patch-changed', patch)
+              this.ownerCtx.gateway.broadcast('config:patch-changed', patch)
+            })
+            .catch(() => {
+              // ignore malformed transient edit
+            })
+        }, 180)
+      })
+    } catch {
+      // fs.watch may not be available in some environments
+    }
+  }
+
+  private registerRpcs(): void {
+    const gw = this.ownerCtx.gateway
+    gw.expose('config.getMerged', () => this.getMerged())
+    gw.expose('config.getPatch', () => this.getPatch())
+    gw.expose('config.setPluginEnabled', (pluginId: string, enabled: boolean) =>
+      this.setPluginEnabled(pluginId, enabled)
+    )
+    gw.expose('config.updatePluginConfig', (pluginId: string, cfg: Record<string, unknown>) =>
+      this.updatePluginConfig(pluginId, cfg)
+    )
+    gw.expose('config.rollbackPatch', () => this.rollbackLastPatch())
+    gw.expose('scene.load', () => this.loadScene())
+    gw.expose('scene.save', (scene: SceneGraph) => this.saveScene(scene))
+    gw.expose('storage.get', (pluginId: string, key: string) => this.storageGet(pluginId, key))
+    gw.expose('storage.set', (pluginId: string, key: string, value: unknown) =>
+      this.storageSet(pluginId, key, value)
+    )
+    gw.expose('storage.remove', (pluginId: string, key: string) => this.storageRemove(pluginId, key))
+    gw.expose('storage.list', (pluginId: string) => this.storageList(pluginId))
+    gw.expose('fs.read', (pluginId: string, relPath: string) => this.scopedFsRead(pluginId, relPath))
+    gw.expose('fs.write', (pluginId: string, relPath: string, content: string) =>
+      this.scopedFsWrite(pluginId, relPath, content)
+    )
+    gw.expose('fs.list', (pluginId: string, relDir?: string) => this.scopedFsList(pluginId, relDir))
+  }
+
+  async getBundle(): Promise<DeskBundleConfig> {
+    try {
+      const raw = await fsp.readFile(this.bundlePath, 'utf8')
+      const parsed = YAML.parse(raw)
+      if (!isPlainObject(parsed)) return { ...DEFAULT_BUNDLE }
+      return deepMerge(DEFAULT_BUNDLE as unknown as Record<string, unknown>, parsed) as unknown as DeskBundleConfig
+    } catch {
+      return { ...DEFAULT_BUNDLE }
+    }
+  }
+
+  async getPatch(): Promise<DeskPatchConfig> {
+    try {
+      const raw = await fsp.readFile(this.patchPath, 'utf8')
+      const parsed = YAML.parse(raw)
+      if (!isPlainObject(parsed)) return { plugins: {} }
+      return parsed as DeskPatchConfig
+    } catch {
+      return { plugins: {} }
+    }
+  }
+
+  async getMerged(): Promise<MergedDeskConfig> {
+    const bundle = await this.getBundle()
+    const patch = await this.getPatch()
+    const pluginsMerged: MergedDeskConfig['plugins'] = {}
+
+    for (const [id, entry] of Object.entries(bundle.plugins ?? {})) {
+      pluginsMerged[id] = {
+        enabled: Boolean(entry.enabled),
+        config: entry.config ? { ...entry.config } : undefined,
+        dynamic: false,
+      }
+    }
+
+    for (const [id, entry] of Object.entries(patch.plugins ?? {})) {
+      const prev = pluginsMerged[id] ?? { enabled: true, dynamic: Boolean(entry.dynamic) }
+      pluginsMerged[id] = {
+        enabled: entry.enabled !== undefined ? Boolean(entry.enabled) : prev.enabled,
+        config: entry.config
+          ? deepMerge(prev.config ?? {}, entry.config)
+          : prev.config,
+        dynamic: entry.dynamic !== undefined ? Boolean(entry.dynamic) : prev.dynamic,
+      }
+    }
+
+    const llmProviders = deepMerge(
+      DEFAULT_LLM_PROVIDERS as unknown as Record<string, unknown>,
+      (patch.llmProviders ?? {}) as Record<string, unknown>
+    ) as Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
+
+    return {
+      version: bundle.version ?? 1,
+      desktopAttach: patch.desktopAttach ?? bundle.desktopAttach ?? 'manual',
+      activeLlmProvider: patch.activeLlmProvider ?? 'mock-demo',
+      llmProviders,
+      plugins: pluginsMerged,
+    }
+  }
+
+  async applyPatch(updater: (current: DeskPatchConfig) => DeskPatchConfig): Promise<DeskPatchConfig> {
+    const current = await this.getPatch()
+    // Backup previous patch before overwriting
+    if (fs.existsSync(this.patchPath)) {
+      const prevRaw = await fsp.readFile(this.patchPath, 'utf8')
+      await writeAtomic(this.patchBakPath, prevRaw)
+    }
+    const next = updater(structuredClone(current))
+    const yamlText = `# superagent incremental config patch\n${YAML.stringify(next)}`
+    this.watchState.ignoreSelfUntil = Date.now() + 500
+    await writeAtomic(this.patchPath, yamlText)
+    this.ownerCtx.emit('config:patch-changed', next)
+    this.ownerCtx.gateway.broadcast('config:patch-changed', next)
+    return next
+  }
+
+  async rollbackLastPatch(): Promise<boolean> {
+    if (!fs.existsSync(this.patchBakPath)) return false
+    const bakRaw = await fsp.readFile(this.patchBakPath, 'utf8')
+    this.watchState.ignoreSelfUntil = Date.now() + 500
+    await writeAtomic(this.patchPath, bakRaw)
+    const restored = await this.getPatch()
+    this.ownerCtx.emit('config:patch-changed', restored)
+    this.ownerCtx.gateway.broadcast('config:patch-changed', restored)
+    return true
+  }
+
+  async setPluginEnabled(pluginId: string, enabled: boolean, dynamic?: boolean): Promise<DeskPatchConfig> {
+    return this.applyPatch((p) => {
+      p.plugins ??= {}
+      p.plugins[pluginId] = {
+        ...(p.plugins[pluginId] ?? {}),
+        enabled,
+        ...(dynamic !== undefined ? { dynamic } : {}),
+      }
+      return p
+    })
+  }
+
+  async removePluginFromPatch(pluginId: string): Promise<DeskPatchConfig> {
+    return this.applyPatch((p) => {
+      if (p.plugins && pluginId in p.plugins) {
+        delete p.plugins[pluginId]
+      }
+      return p
+    })
+  }
+
+  async updatePluginConfig(pluginId: string, cfg: Record<string, unknown>): Promise<DeskPatchConfig> {
+    return this.applyPatch((p) => {
+      p.plugins ??= {}
+      const prev = p.plugins[pluginId] ?? {}
+      p.plugins[pluginId] = {
+        ...prev,
+        config: deepMerge(prev.config ?? {}, cfg),
+      }
+      return p
+    })
+  }
+
+  async loadScene(): Promise<SceneGraph> {
+    try {
+      const raw = await fsp.readFile(this.scenePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      const checked = SceneGraphSchema.safeParse(parsed)
+      if (checked.success) return checked.data
+    } catch {
+      // fall back to default
+    }
+    return structuredClone(DEFAULT_SCENE_GRAPH)
+  }
+
+  async saveScene(scene: SceneGraph): Promise<SceneGraph> {
+    const validated = SceneGraphSchema.parse(scene)
+    await writeAtomic(this.scenePath, JSON.stringify(validated, null, 2))
+    return validated
+  }
+
+  // ---- Per-plugin KV storage ----
+  private getStorageFile(pluginId: string): string {
+    if (!isValidPluginId(pluginId)) throw new Error(`Invalid pluginId: ${pluginId}`)
+    return path.join(this.storageDir, `${pluginId}.json`)
+  }
+
+  private async readStorageMap(pluginId: string): Promise<Record<string, unknown>> {
+    const file = this.getStorageFile(pluginId)
+    try {
+      const raw = await fsp.readFile(file, 'utf8')
+      const data = JSON.parse(raw)
+      return isPlainObject(data) ? data : {}
+    } catch {
+      return {}
+    }
+  }
+
+  async storageGet(pluginId: string, key: string): Promise<unknown> {
+    const map = await this.readStorageMap(pluginId)
+    return map[key]
+  }
+
+  async storageSet(pluginId: string, key: string, value: unknown): Promise<void> {
+    const map = await this.readStorageMap(pluginId)
+    map[key] = value
+    await writeAtomic(this.getStorageFile(pluginId), JSON.stringify(map, null, 2))
+  }
+
+  async storageRemove(pluginId: string, key: string): Promise<void> {
+    const map = await this.readStorageMap(pluginId)
+    delete map[key]
+    await writeAtomic(this.getStorageFile(pluginId), JSON.stringify(map, null, 2))
+  }
+
+  async storageList(pluginId: string): Promise<string[]> {
+    const map = await this.readStorageMap(pluginId)
+    return Object.keys(map)
+  }
+
+  // ---- Scoped filesystem (strict containment inside userdata/fs/<pluginId>) ----
+  private resolveScopedPath(pluginId: string, relPath = '.'): string {
+    if (!isValidPluginId(pluginId)) throw new Error(`Invalid pluginId: ${pluginId}`)
+    const root = path.resolve(this.scopedFsDir, pluginId)
+    const target = path.resolve(root, relPath)
+    if (target !== root && !target.startsWith(root + path.sep)) {
+      throw new Error(`Path escapes plugin sandbox: ${relPath}`)
+    }
+    return target
+  }
+
+  async scopedFsRead(pluginId: string, relPath: string): Promise<string> {
+    const target = this.resolveScopedPath(pluginId, relPath)
+    return fsp.readFile(target, 'utf8')
+  }
+
+  async scopedFsWrite(pluginId: string, relPath: string, content: string): Promise<void> {
+    const target = this.resolveScopedPath(pluginId, relPath)
+    await writeAtomic(target, content)
+  }
+
+  async scopedFsList(pluginId: string, relDir = '.'): Promise<string[]> {
+    const target = this.resolveScopedPath(pluginId, relDir)
+    await fsp.mkdir(target, { recursive: true })
+    return fsp.readdir(target)
+  }
+
+  // ---- Persisted Permission Grants ----
+  async getGrantedPermissions(): Promise<Record<string, PluginPermission[]>> {
+    try {
+      const raw = await fsp.readFile(this.permissionsPath, 'utf8')
+      const data = JSON.parse(raw)
+      return isPlainObject(data) ? (data as Record<string, PluginPermission[]>) : {}
+    } catch {
+      return {}
+    }
+  }
+
+  async grantPermission(pluginId: string, permission: PluginPermission): Promise<void> {
+    const map = await this.getGrantedPermissions()
+    const list = new Set<PluginPermission>(map[pluginId] ?? [])
+    list.add(permission)
+    map[pluginId] = Array.from(list)
+    await writeAtomic(this.permissionsPath, JSON.stringify(map, null, 2))
+  }
+
+  async hasPermissionGrant(pluginId: string, permission: PluginPermission): Promise<boolean> {
+    const map = await this.getGrantedPermissions()
+    return Boolean(map[pluginId]?.includes(permission))
+  }
+}

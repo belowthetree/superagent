@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "layoutMode": "grid",
+  "grid": {
+    "columns": 12,
+    "rowHeight": 64,
+    "gap": 14,
+    "topInset": 52,
+    "marginX": 20
+  },
+  "theme": {
+    "presetId": "glass-dark",
+    "--desk-bg-wallpaper": "radial-gradient(circle at 20% 20%, #1d2d50 0%, #0b1120 45%, #060913 100%)",
+    "--desk-bg-surface": "rgba(15, 23, 42, 0.58)",
+    "--desk-bg-surface-strong": "rgba(15, 23, 42, 0.84)",
+    "--desk-blur": "18px",
+    "--desk-radius": "16px",
+    "--desk-border": "rgba(148, 163, 184, 0.2)",
+    "--desk-border-active": "rgba(56, 189, 248, 0.72)",
+    "--desk-text-primary": "#f1f5f9",
+    "--desk-text-secondary": "#94a3b8",
+    "--desk-accent": "#38bdf8",
+    "--desk-accent-soft": "rgba(56, 189, 248, 0.16)",
+    "--desk-shadow": "0 16px 40px rgba(2, 6, 23, 0.45)",
+    "--desk-font-family": "\"Segoe UI\", \"Inter\", system-ui, sans-serif"
+  },
+  "wallpaperProps": {
+    "style": "aurora",
+    "showGridLines": true,
+    "intensity": 0.7
+  },
+  "nodes": [
+    {
+      "id": "node-clock-note",
+      "pluginId": "builtin.clock-note",
+      "x": 232,
+      "y": 52,
+      "w": 409,
+      "h": 298,
+      "zIndex": 16,
+      "frameless": false,
+      "locked": false,
+      "visible": true,
+      "props": {
+        "format24h": true,
+        "showSeconds": true,
+        "noteTitle": "桌面速记",
+        "accentTint": "#38bdf8",
+        "fontSize": 14
+      }
+    },
+    {
+      "id": "node-tier2-monitor",
+      "pluginId": "builtin.tier2-monitor",
+      "x": 1289,
+      "y": 208,
+      "w": 409,
+      "h": 220,
+      "zIndex": 12,
+      "frameless": false,
+      "locked": false,
+      "visible": true,
+      "props": {
+        "refreshMs": 1000,
+        "accentColor": "#a78bfa"
+      }
+    }
+  ]
+}

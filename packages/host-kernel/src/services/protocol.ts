@@ -1,0 +1,503 @@
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import { Service, type Context } from '@deepseek-ai/cordis'
+import { isValidPluginId, type DeskPluginManifest } from '@superagent/shared'
+import { writeAtomic } from './config-patch'
+import '../types'
+
+export interface VirtualAsset {
+  data: Uint8Array | string
+  mimeType: string
+}
+
+export interface ProtocolResolvedResponse {
+  status: number
+  headers: Record<string, string>
+  body: Uint8Array
+}
+
+export interface ElectronProtocolLike {
+  handle(scheme: string, handler: (request: Request) => Response | Promise<Response>): void
+  unhandle?(scheme: string): void
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+}
+
+const BASE_CSP = [
+  "default-src 'none'",
+  "script-src 'self' 'unsafe-inline' plugin:",
+  "style-src 'self' 'unsafe-inline' plugin:",
+  "img-src 'self' data: blob: plugin: https:",
+  "font-src 'self' data: plugin:",
+  "connect-src 'self' plugin: https: http://localhost:* http://127.0.0.1:*",
+].join('; ')
+
+function guessMime(filePath: string): string {
+  return MIME_BY_EXT[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream'
+}
+
+export function buildPluginIndexHtml(pluginId: string): string {
+  const escapedId = JSON.stringify(pluginId)
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="${BASE_CSP}" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${pluginId}</title>
+  <style>
+    :root {
+      --desk-bg-surface: rgba(15, 23, 42, 0.58);
+      --desk-bg-surface-strong: rgba(15, 23, 42, 0.84);
+      --desk-blur: 18px;
+      --desk-radius: 16px;
+      --desk-border: rgba(148, 163, 184, 0.2);
+      --desk-border-active: rgba(56, 189, 248, 0.72);
+      --desk-text-primary: #f1f5f9;
+      --desk-text-secondary: #94a3b8;
+      --desk-accent: #38bdf8;
+      --desk-accent-soft: rgba(56, 189, 248, 0.16);
+      --desk-shadow: 0 16px 40px rgba(2, 6, 23, 0.45);
+      --desk-font-family: "Segoe UI", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body, #root {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      color: var(--desk-text-primary);
+      font-family: var(--desk-font-family);
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, textarea, select {
+      font-family: inherit;
+    }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.3); border-radius: 999px; }
+  </style>
+  <script>
+    (function () {
+      const pluginId = ${escapedId};
+      const params = new URLSearchParams(window.location.search);
+      const trialId = params.get('trialId') || undefined;
+
+      function applyTheme(tokens) {
+        if (!tokens || typeof tokens !== 'object') return;
+        const root = document.documentElement;
+        for (const [k, v] of Object.entries(tokens)) {
+          if (k.startsWith('--desk-') && typeof v === 'string') {
+            root.style.setProperty(k, v);
+          }
+        }
+      }
+
+      // Only install postMessage proxy shim when Tier 2 preload did not already inject window.superagent
+      if (!window.superagent) {
+        let reqSeq = 0;
+        const pending = new Map();
+        const propsHandlers = new Set();
+        const themeHandlers = new Set();
+        const busHandlers = new Map();
+
+        function post(msg) {
+          window.parent.postMessage(Object.assign({ source: 'superagent-plugin', pluginId }, msg), '*');
+        }
+
+        function rpcCall(method, ...args) {
+          const reqId = 'r-' + (++reqSeq) + '-' + Date.now();
+          return new Promise((resolve, reject) => {
+            pending.set(reqId, { resolve, reject });
+            post({ type: 'rpc:call', reqId, method, args });
+            setTimeout(() => {
+              if (pending.has(reqId)) {
+                pending.delete(reqId);
+                reject(new Error('RPC timeout: ' + method));
+              }
+            }, 30000);
+          });
+        }
+
+        window.addEventListener('message', (event) => {
+          const data = event.data;
+          if (!data || data.source !== 'superagent-host') return;
+          if (data.type === 'rpc:reply') {
+            const p = pending.get(data.reqId);
+            if (!p) return;
+            pending.delete(data.reqId);
+            if (data.ok) p.resolve(data.result);
+            else p.reject(new Error(data.error || 'RPC error'));
+          } else if (data.type === 'props:update') {
+            for (const h of propsHandlers) { try { h(data.props || {}); } catch {} }
+          } else if (data.type === 'theme:update') {
+            applyTheme(data.tokens);
+            for (const h of themeHandlers) { try { h(data.tokens || {}); } catch {} }
+          } else if (data.type === 'bus:event') {
+            const set = busHandlers.get(data.topic);
+            if (set) {
+              for (const h of set) { try { h(data.payload); } catch {} }
+            }
+          }
+        });
+
+        window.superagent = {
+          pluginId,
+          call: rpcCall,
+          storage: {
+            get: (k) => rpcCall('storage.get', k),
+            set: (k, v) => rpcCall('storage.set', k, v),
+            remove: (k) => rpcCall('storage.remove', k),
+            list: () => rpcCall('storage.list'),
+          },
+          fs: {
+            read: (p) => rpcCall('fs.read', p),
+            write: (p, c) => rpcCall('fs.write', p, c),
+            list: (d) => rpcCall('fs.list', d),
+          },
+          clipboard: {
+            readText: () => rpcCall('clipboard.readText'),
+            writeText: (t) => rpcCall('clipboard.writeText', t),
+          },
+          shell: {
+            openExternal: (u) => rpcCall('shell.openExternal', u),
+            launchApp: (t) => rpcCall('shell.launchApp', t),
+          },
+          os: {
+            listWindows: () => rpcCall('os.listWindows'),
+            focusWindow: (h) => rpcCall('os.focusWindow', h),
+          },
+          llm: {
+            chat: (messages, options) => rpcCall('llm.chat', messages, options),
+          },
+          bus: {
+            publish: (topic, payload) => rpcCall('bus.publish', topic, payload),
+            subscribe: (topic, handler) => {
+              let set = busHandlers.get(topic);
+              if (!set) {
+                set = new Set();
+                busHandlers.set(topic, set);
+                post({ type: 'bus:subscribe', topic });
+              }
+              set.add(handler);
+              return () => {
+                set.delete(handler);
+                if (set.size === 0) {
+                  busHandlers.delete(topic);
+                  post({ type: 'bus:unsubscribe', topic });
+                }
+              };
+            },
+          },
+          __notifyMounted: () => post({ type: 'plugin:mounted', trialId }),
+          __reportError: (err) => post({
+            type: 'plugin:error',
+            trialId,
+            message: String((err && err.message) || err || 'Unknown plugin error'),
+            stack: err && err.stack ? String(err.stack) : undefined,
+            phase: (err && err.phase) || 'runtime',
+          }),
+          __onPropsChange: (h) => { propsHandlers.add(h); return () => propsHandlers.delete(h); },
+          __onThemeChange: (h) => { themeHandlers.add(h); return () => themeHandlers.delete(h); },
+        };
+      }
+
+      window.addEventListener('error', (event) => {
+        const msg = event.message || (event.error && event.error.message) || 'Script error';
+        const stack = event.error && event.error.stack ? String(event.error.stack) : (event.filename + ':' + event.lineno + ':' + event.colno);
+        window.superagent.__reportError({ message: msg, stack, phase: 'window.onerror' });
+      });
+
+      window.addEventListener('unhandledrejection', (event) => {
+        const reason = event.reason;
+        window.superagent.__reportError({
+          message: reason && reason.message ? String(reason.message) : String(reason || 'Unhandled promise rejection'),
+          stack: reason && reason.stack ? String(reason.stack) : undefined,
+          phase: 'unhandledrejection',
+        });
+      });
+    })();
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="plugin://${pluginId}/bundle.js"></script>
+</body>
+</html>`
+}
+
+/**
+ * Serves `plugin://<plugin-id>/<path>` using memory-first lookup with disk fallback.
+ * Always emits `Access-Control-Allow-Origin: *` (required for opaque `sandbox="allow-scripts"` ES modules)
+ * and injects a strict Content-Security-Policy header.
+ */
+export class PluginProtocolService extends Service {
+  static readonly provide = 'protocol'
+  static readonly inject = ['hostDeps', 'configPatch']
+
+  private readonly ownerCtx: Context
+  private readonly virtualAssets = new Map<string, Map<string, VirtualAsset>>()
+  private readonly sharedRuntimeDir: string
+  private readonly dynamicPluginsDir: string
+  private readonly encoder = new TextEncoder()
+
+  constructor(ctx: Context, electronProtocol?: ElectronProtocolLike) {
+    super(ctx, 'protocol')
+    this.ownerCtx = ctx
+    this.sharedRuntimeDir = ctx.hostDeps.sharedRuntimeDir
+    this.dynamicPluginsDir = ctx.configPatch.dynamicPluginsDir
+
+    if (electronProtocol) {
+      electronProtocol.handle('plugin', async (request) => {
+        const resolved = await this.resolveRequest(request.url)
+        return new Response(Buffer.from(resolved.body), {
+          status: resolved.status,
+          headers: resolved.headers,
+        })
+      })
+      ctx.effect(() => () => {
+        electronProtocol.unhandle?.('plugin')
+      }, 'protocol:plugin-handle')
+    }
+  }
+
+  private makeHeaders(mimeType: string): Record<string, string> {
+    return {
+      'Content-Type': mimeType,
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Access-Control-Allow-Headers': '*',
+      'Content-Security-Policy': BASE_CSP,
+      'Cache-Control': 'no-store',
+    }
+  }
+
+  private toBytes(data: Uint8Array | string): Uint8Array {
+    return typeof data === 'string' ? this.encoder.encode(data) : data
+  }
+
+  setVirtualAsset(pluginId: string, fileName: string, asset: VirtualAsset): void {
+    let bucket = this.virtualAssets.get(pluginId)
+    if (!bucket) {
+      bucket = new Map()
+      this.virtualAssets.set(pluginId, bucket)
+    }
+    bucket.set(fileName.replace(/^\/+/, ''), asset)
+  }
+
+  setVirtualPlugin(pluginId: string, assets: { manifest?: DeskPluginManifest; bundleJs: string; indexHtml?: string; sourceTsx?: string }): void {
+    if (!isValidPluginId(pluginId)) throw new Error(`Invalid pluginId: ${pluginId}`)
+    this.setVirtualAsset(pluginId, 'bundle.js', {
+      data: assets.bundleJs,
+      mimeType: 'application/javascript; charset=utf-8',
+    })
+    this.setVirtualAsset(pluginId, 'index.html', {
+      data: assets.indexHtml ?? buildPluginIndexHtml(pluginId),
+      mimeType: 'text/html; charset=utf-8',
+    })
+    if (assets.manifest) {
+      this.setVirtualAsset(pluginId, 'manifest.json', {
+        data: JSON.stringify(assets.manifest, null, 2),
+        mimeType: 'application/json; charset=utf-8',
+      })
+    }
+    if (assets.sourceTsx) {
+      this.setVirtualAsset(pluginId, 'source.tsx', {
+        data: assets.sourceTsx,
+        mimeType: 'text/plain; charset=utf-8',
+      })
+    }
+  }
+
+  clearVirtualPlugin(pluginId: string): void {
+    this.virtualAssets.delete(pluginId)
+  }
+
+  hasVirtualPlugin(pluginId: string): boolean {
+    return this.virtualAssets.has(pluginId)
+  }
+
+  async commitPluginToDisk(
+    pluginId: string,
+    payload: { manifest: DeskPluginManifest; sourceTsx: string; bundleJs: string; hostJs?: string }
+  ): Promise<string> {
+    if (!isValidPluginId(pluginId)) throw new Error(`Invalid pluginId: ${pluginId}`)
+    const pluginDir = path.join(this.dynamicPluginsDir, pluginId)
+    await fsp.mkdir(pluginDir, { recursive: true })
+    await writeAtomic(path.join(pluginDir, 'manifest.json'), JSON.stringify(payload.manifest, null, 2))
+    await writeAtomic(path.join(pluginDir, 'source.tsx'), payload.sourceTsx)
+    await writeAtomic(path.join(pluginDir, 'bundle.js'), payload.bundleJs)
+    if (payload.hostJs) {
+      await writeAtomic(path.join(pluginDir, 'host.js'), payload.hostJs)
+    }
+    // Keep virtual memory copy in sync as well
+    this.setVirtualPlugin(pluginId, {
+      manifest: payload.manifest,
+      bundleJs: payload.bundleJs,
+      sourceTsx: payload.sourceTsx,
+    })
+    return pluginDir
+  }
+
+  async loadDiskPlugin(pluginId: string): Promise<{
+    manifest: DeskPluginManifest
+    sourceTsx: string
+    bundleJs: string
+    hostJs?: string
+  } | null> {
+    if (!isValidPluginId(pluginId)) return null
+    const pluginDir = path.join(this.dynamicPluginsDir, pluginId)
+    const manifestPath = path.join(pluginDir, 'manifest.json')
+    if (!fs.existsSync(manifestPath)) return null
+    const manifest = JSON.parse(await fsp.readFile(manifestPath, 'utf8')) as DeskPluginManifest
+    const sourceTsx = fs.existsSync(path.join(pluginDir, 'source.tsx'))
+      ? await fsp.readFile(path.join(pluginDir, 'source.tsx'), 'utf8')
+      : ''
+    const bundleJs = fs.existsSync(path.join(pluginDir, 'bundle.js'))
+      ? await fsp.readFile(path.join(pluginDir, 'bundle.js'), 'utf8')
+      : ''
+    const hostJs = fs.existsSync(path.join(pluginDir, 'host.js'))
+      ? await fsp.readFile(path.join(pluginDir, 'host.js'), 'utf8')
+      : undefined
+    return { manifest, sourceTsx, bundleJs, hostJs }
+  }
+
+  async resolveRequest(urlStr: string): Promise<ProtocolResolvedResponse> {
+    // Raw pre-check against encoded or literal traversal before WHATWG URL normalization
+    const lowerRaw = urlStr.toLowerCase()
+    if (lowerRaw.includes('\0') || lowerRaw.includes('%00') || lowerRaw.includes('%2e%2e') || lowerRaw.includes('%5c') || /\/\.\.(?:\/|$|\?|#)/.test(lowerRaw) || lowerRaw.includes('\\')) {
+      return {
+        status: 403,
+        headers: this.makeHeaders('text/plain; charset=utf-8'),
+        body: this.toBytes('Forbidden path traversal'),
+      }
+    }
+
+    let parsed: URL
+    try {
+      parsed = new URL(urlStr)
+    } catch {
+      return {
+        status: 400,
+        headers: this.makeHeaders('text/plain; charset=utf-8'),
+        body: this.toBytes('Invalid plugin URL'),
+      }
+    }
+
+    if (parsed.protocol !== 'plugin:') {
+      return {
+        status: 400,
+        headers: this.makeHeaders('text/plain; charset=utf-8'),
+        body: this.toBytes('Unsupported protocol'),
+      }
+    }
+
+    const host = parsed.hostname
+    const decodedPath = decodeURIComponent(parsed.pathname || '/index.html').replace(/^\/+/, '')
+    const relPath = decodedPath === '' ? 'index.html' : decodedPath
+
+    // Reject path traversal & null bytes strictly
+    if (relPath.includes('\0') || relPath.split('/').some((seg) => seg === '..' || seg === '.') || relPath.includes('\\')) {
+      return {
+        status: 403,
+        headers: this.makeHeaders('text/plain; charset=utf-8'),
+        body: this.toBytes('Forbidden path traversal'),
+      }
+    }
+
+    // 1) Shared runtime modules (plugin://shared-runtime/*)
+    if (host === 'shared-runtime') {
+      const root = path.resolve(this.sharedRuntimeDir)
+      const target = path.resolve(root, relPath)
+      if (!target.startsWith(root + path.sep)) {
+        return {
+          status: 403,
+          headers: this.makeHeaders('text/plain; charset=utf-8'),
+          body: this.toBytes('Forbidden'),
+        }
+      }
+      if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+        const bytes = await fsp.readFile(target)
+        return {
+          status: 200,
+          headers: this.makeHeaders(guessMime(target)),
+          body: new Uint8Array(bytes),
+        }
+      }
+      return {
+        status: 404,
+        headers: this.makeHeaders('text/plain; charset=utf-8'),
+        body: this.toBytes(`Shared runtime asset not found: ${relPath}`),
+      }
+    }
+
+    if (!isValidPluginId(host)) {
+      return {
+        status: 400,
+        headers: this.makeHeaders('text/plain; charset=utf-8'),
+        body: this.toBytes(`Invalid plugin host: ${host}`),
+      }
+    }
+
+    // 2) Memory-first lookup
+    const virtualBucket = this.virtualAssets.get(host)
+    if (virtualBucket?.has(relPath)) {
+      const asset = virtualBucket.get(relPath)!
+      return {
+        status: 200,
+        headers: this.makeHeaders(asset.mimeType),
+        body: this.toBytes(asset.data),
+      }
+    }
+
+    // 3) Disk fallback inside userdata/dynamic-plugins/<host>/
+    const pluginRoot = path.resolve(this.dynamicPluginsDir, host)
+    const diskTarget = path.resolve(pluginRoot, relPath)
+    if (!diskTarget.startsWith(pluginRoot + path.sep)) {
+      return {
+        status: 403,
+        headers: this.makeHeaders('text/plain; charset=utf-8'),
+        body: this.toBytes('Forbidden'),
+      }
+    }
+    if (fs.existsSync(diskTarget) && fs.statSync(diskTarget).isFile()) {
+      const bytes = await fsp.readFile(diskTarget)
+      return {
+        status: 200,
+        headers: this.makeHeaders(guessMime(diskTarget)),
+        body: new Uint8Array(bytes),
+      }
+    }
+
+    // Dynamic index.html fallback when plugin exists on disk (has bundle.js)
+    if (relPath === 'index.html' && fs.existsSync(path.join(pluginRoot, 'bundle.js'))) {
+      return {
+        status: 200,
+        headers: this.makeHeaders('text/html; charset=utf-8'),
+        body: this.toBytes(buildPluginIndexHtml(host)),
+      }
+    }
+
+    return {
+      status: 404,
+      headers: this.makeHeaders('text/plain; charset=utf-8'),
+      body: this.toBytes(`Not found: plugin://${host}/${relPath}`),
+    }
+  }
+}

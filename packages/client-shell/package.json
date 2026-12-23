@@ -1,0 +1,13 @@
+{
+  "name": "@superagent/client-shell",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@superagent/builtin-plugins": "workspace:*",
+    "@superagent/shared": "workspace:*",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

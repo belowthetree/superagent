@@ -1,0 +1,16 @@
+{
+  "name": "@superagent/builtin-plugins",
+  "version": "0.1.0",
+  "private": true,
+  "exports": {
+    ".": "./src/index.ts",
+    "./host": "./src/host.ts",
+    "./client": "./src/client.ts"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@superagent/shared": "workspace:*",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1"
+  }
+}

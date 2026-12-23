@@ -1,0 +1,3 @@
+# User & AI incremental config overlay (overrides desk.bundle.yml)
+# Editing this file hot-reloads configuration without restarting Electron.
+plugins: {}

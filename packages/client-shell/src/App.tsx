@@ -1,0 +1,579 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { GripHorizontal, Lock, Unlock, Wand2, Trash2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
+import {
+  AiCreatorPanel,
+  LauncherPlugin,
+  StatusBarPlugin,
+  WallpaperPlugin,
+} from '@superagent/builtin-plugins/client'
+import type {
+  AiPipelineEvent,
+  AiPipelineResult,
+  DesktopAttachStatus,
+  DesktopInspectSnapshot,
+  LlmProviderConfig,
+  OsAppInfo,
+  OsWindowInfo,
+  PermissionDecision,
+  PermissionPromptRequest,
+  PluginRuntimeState,
+  SceneNode,
+  ThemeTokens,
+} from '@superagent/shared'
+import type { HostRpcService } from './client-kernel'
+import { useCompositorStore } from './compositor/canvas-store'
+import { IframeSlot } from './compositor/iframe-slot'
+import { Tier2Slot } from './compositor/tier2-slot'
+import { EditInspector } from './compositor/edit-overlay'
+import { PermissionModal } from './compositor/permission-modal'
+import { HealthMonitor } from './compositor/health-monitor'
+import { TrialSandboxRunner } from './compositor/trial-sandbox-runner'
+import { RecoveryApp } from './recovery/RecoveryApp'
+import { applyThemeToDocument } from './compositor/theme-engine'
+
+interface DragState {
+  nodeId: string
+  mode: 'move' | 'resize'
+  startX: number
+  startY: number
+  origin: { x: number; y: number; w: number; h: number }
+}
+
+const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const store = useCompositorStore(rpc)
+  const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
+    supported: true,
+    attached: false,
+    mode: 'detached',
+    message: '未挂载至系统壁纸层',
+  })
+  const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
+  const [permissionPrompt, setPermissionPrompt] = useState<PermissionPromptRequest | null>(null)
+  const [healthOpen, setHealthOpen] = useState(false)
+  const [overlayOpen, setOverlayOpen] = useState(false)
+  const [drag, setDrag] = useState<DragState | null>(null)
+  const dragRef = useRef<DragState | null>(null)
+  dragRef.current = drag
+
+  const refreshHostMeta = useCallback(() => {
+    void rpc
+      .invoke<DesktopAttachStatus>('os.getDesktopAttachStatus')
+      .then((s) => s && setAttachStatus(s))
+      .catch(() => undefined)
+    void rpc
+      .invoke<LlmProviderConfig>('llm.getActiveProvider')
+      .then((p) => p && setActiveLlm(p))
+      .catch(() => undefined)
+  }, [rpc])
+
+  useEffect(() => {
+    // Notify host watchdog that client-shell kernel is healthy!
+    rpc.sendHeartbeat()
+    refreshHostMeta()
+
+    const unsubs = [
+      rpc.on<PermissionPromptRequest>('permission:prompt', (req) => setPermissionPrompt(req)),
+      rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => setActiveLlm(p)),
+      rpc.on<{ view: string | null }>('overlay:view', (ev) => {
+        setOverlayOpen(Boolean(ev.view))
+      }),
+      rpc.on('shell:open-health', () => {
+        setHealthOpen(true)
+      }),
+      rpc.on('host:rebooted', () => {
+        rpc.sendHeartbeat()
+        refreshHostMeta()
+      }),
+    ]
+    return () => {
+      for (const u of unsubs) u()
+    }
+  }, [rpc, refreshHostMeta])
+
+  // Global keyboard fallback when window is focused
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key.toLowerCase() === 'e') {
+        e.preventDefault()
+        store.setEditMode((v) => !v)
+      } else if (e.altKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault()
+        void rpc.invoke('shell.toggleOverlay', 'ai-creator')
+      } else if (e.altKey && e.code === 'Space') {
+        e.preventDefault()
+        void rpc.invoke('shell.toggleOverlay', 'launcher')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [rpc, store.setEditMode])
+
+  // Pointer drag / resize loop
+  useEffect(() => {
+    if (!drag) return
+    const onMove = (e: PointerEvent) => {
+      const d = dragRef.current
+      if (!d) return
+      const dx = e.clientX - d.startX
+      const dy = e.clientY - d.startY
+      if (d.mode === 'move') {
+        store.updateNode(d.nodeId, {
+          x: Math.max(8, d.origin.x + dx),
+          y: Math.max(50, d.origin.y + dy),
+        })
+      } else {
+        store.updateNode(d.nodeId, {
+          w: Math.max(200, d.origin.w + dx),
+          h: Math.max(150, d.origin.h + dy),
+        })
+      }
+    }
+    const onUp = (e: PointerEvent) => {
+      const d = dragRef.current
+      if (d) {
+        const dx = e.clientX - d.startX
+        const dy = e.clientY - d.startY
+        const nextRect =
+          d.mode === 'move'
+            ? { ...d.origin, x: Math.max(8, d.origin.x + dx), y: Math.max(50, d.origin.y + dy) }
+            : { ...d.origin, w: Math.max(200, d.origin.w + dx), h: Math.max(150, d.origin.h + dy) }
+        store.commitNodeRect(d.nodeId, nextRect)
+      }
+      setDrag(null)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+  }, [drag, store.updateNode, store.commitNodeRect])
+
+  const startDrag = (node: SceneNode, mode: 'move' | 'resize', e: React.PointerEvent) => {
+    if (node.locked) return
+    e.stopPropagation()
+    store.setSelectedNodeId(node.id)
+    store.bringToFront(node.id)
+    setDrag({
+      nodeId: node.id,
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      origin: { x: node.x, y: node.y, w: node.w, h: node.h },
+    })
+  }
+
+  const handleToggleAttach = async () => {
+    const next = attachStatus.attached
+      ? await rpc.invoke<DesktopAttachStatus>('os.detachDesktop')
+      : await rpc.invoke<DesktopAttachStatus>('os.attachDesktop')
+    if (next) setAttachStatus(next)
+  }
+
+  const handlePermissionDecision = async (requestId: string, decision: PermissionDecision) => {
+    setPermissionPrompt(null)
+    await rpc.invoke('permission.respond', requestId, decision).catch(() => undefined)
+  }
+
+  const openAiModify = (pluginId: string) => {
+    void rpc.invoke('shell.toggleOverlay', 'ai-creator', pluginId)
+  }
+
+  const brokenCount = store.plugins.filter((p) => p.status === 'circuit-broken' || p.status === 'error').length
+  const selectedNode = store.scene.nodes.find((n) => n.id === store.selectedNodeId) ?? null
+  const selectedPlugin = selectedNode
+    ? store.plugins.find((p) => p.manifest.id === selectedNode.pluginId) ?? null
+    : null
+  const tier2Occluded = store.editMode || healthOpen || Boolean(permissionPrompt) || overlayOpen
+
+  return (
+    <div
+      className="relative w-full h-full overflow-hidden"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) store.setSelectedNodeId(null)
+      }}
+    >
+      <WallpaperPlugin
+        theme={store.scene.theme}
+        editMode={store.editMode}
+        style={(store.scene.wallpaperProps.style as 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'aurora'}
+        showGridLines={Boolean(store.scene.wallpaperProps.showGridLines)}
+        intensity={Number(store.scene.wallpaperProps.intensity ?? 0.7)}
+      />
+
+      <StatusBarPlugin
+        editMode={store.editMode}
+        layoutMode={store.scene.layoutMode}
+        themePreset={store.scene.theme.presetId}
+        attachStatus={attachStatus}
+        activeLlm={activeLlm}
+        brokenCount={brokenCount}
+        pluginCount={store.plugins.length}
+        onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+        onOpenAiCreator={() => void rpc.invoke('shell.toggleOverlay', 'ai-creator')}
+        onToggleEditMode={() => store.setEditMode((v) => !v)}
+        onChangeLayoutMode={store.setLayoutMode}
+        onCycleTheme={store.cycleTheme}
+        onToggleAttachDesktop={() => void handleToggleAttach()}
+        onOpenHealth={() => setHealthOpen(true)}
+        onRebootHost={() => void rpc.invoke('shell.rebootHost')}
+      />
+
+      {/* Scene Graph Canvas Widgets */}
+      <main
+        className="fixed inset-0"
+        style={{ zIndex: 10, pointerEvents: 'none' }}
+      >
+        {store.scene.nodes
+          .filter((n) => n.visible)
+          .map((node) => {
+            const plugin = store.plugins.find((p) => p.manifest.id === node.pluginId)
+            if (!plugin || !plugin.enabled) return null
+            const isSelected = store.selectedNodeId === node.id
+            const showHeader = store.editMode || !node.frameless
+
+            return (
+              <div
+                key={node.id}
+                onMouseDown={() => {
+                  store.setSelectedNodeId(node.id)
+                  store.bringToFront(node.id)
+                }}
+                style={{
+                  position: 'fixed',
+                  left: node.x,
+                  top: node.y,
+                  width: node.w,
+                  height: node.h,
+                  zIndex: node.zIndex,
+                  pointerEvents: 'auto',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  overflow: 'hidden',
+                  borderRadius: node.frameless && !store.editMode ? 0 : 'var(--desk-radius)',
+                  background: node.frameless && !store.editMode ? 'transparent' : 'var(--desk-bg-surface)',
+                  backdropFilter: node.frameless && !store.editMode ? 'none' : 'blur(var(--desk-blur))',
+                  WebkitBackdropFilter: node.frameless && !store.editMode ? 'none' : 'blur(var(--desk-blur))',
+                  border:
+                    store.editMode && isSelected
+                      ? '2px solid var(--desk-border-active)'
+                      : node.frameless && !store.editMode
+                        ? '1px solid transparent'
+                        : '1px solid var(--desk-border)',
+                  boxShadow: node.frameless && !store.editMode ? 'none' : 'var(--desk-shadow)',
+                  transition: drag?.nodeId === node.id ? 'none' : 'border-color 0.15s, box-shadow 0.15s',
+                }}
+              >
+                {showHeader && (
+                  <div
+                    onPointerDown={(e) => startDrag(node, 'move', e)}
+                    className="h-7 shrink-0 flex items-center justify-between px-2.5 gap-2 select-none"
+                    style={{
+                      cursor: node.locked ? 'default' : 'grab',
+                      borderBottom: '1px solid var(--desk-border)',
+                      background: 'rgba(2, 6, 23, 0.22)',
+                      fontSize: 11,
+                      color: 'var(--desk-text-secondary)',
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <GripHorizontal size={12} className="opacity-60 shrink-0" />
+                      <span className="truncate font-medium" style={{ color: 'var(--desk-text-primary)' }}>
+                        {plugin.manifest.name}
+                      </span>
+                      <span className="text-[9px] px-1 rounded bg-white/10 shrink-0">T{plugin.manifest.tier}</span>
+                    </div>
+
+                    <div
+                      className="flex items-center gap-1 shrink-0"
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        title="AI 局部魔改界面"
+                        onClick={() => openAiModify(plugin.manifest.id)}
+                        className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                        style={{ color: 'var(--desk-accent)' }}
+                      >
+                        <Wand2 size={11} />
+                      </button>
+                      <button
+                        title="切换无边框"
+                        onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
+                        className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                      >
+                        <Frame size={11} />
+                      </button>
+                      {store.editMode && (
+                        <>
+                          <button
+                            title="置顶"
+                            onClick={() => store.bringToFront(node.id)}
+                            className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                          >
+                            <ArrowUpToLine size={11} />
+                          </button>
+                          <button
+                            title={node.locked ? '解锁' : '锁定'}
+                            onClick={() => store.updateNode(node.id, { locked: !node.locked })}
+                            className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                          >
+                            {node.locked ? <Lock size={11} /> : <Unlock size={11} />}
+                          </button>
+                          <button
+                            title="重启插件"
+                            onClick={() => void rpc.invoke('sandbox.restartPlugin', plugin.manifest.id)}
+                            className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                          >
+                            <RotateCcw size={11} />
+                          </button>
+                          <button
+                            title="从桌面移除"
+                            onClick={() => store.removeNode(node.id)}
+                            className="p-0.5 rounded hover:bg-red-500/30 text-red-300 cursor-pointer"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex-1 min-h-0 relative">
+                  {plugin.manifest.tier === 2 ? (
+                    <Tier2Slot
+                      plugin={plugin}
+                      props={node.props}
+                      rpc={rpc}
+                      occluded={tier2Occluded}
+                      rect={{ x: node.x, y: node.y, w: node.w, h: node.h }}
+                      headerHeight={showHeader ? 28 : 0}
+                      onAiRepair={(id) => openAiModify(id)}
+                      onRestart={(id) => void rpc.invoke('sandbox.restartPlugin', id)}
+                      onDestroy={(id) => void rpc.invoke('sandbox.destroyPlugin', id)}
+                    />
+                  ) : (
+                    <IframeSlot
+                      plugin={plugin}
+                      props={node.props}
+                      theme={store.scene.theme}
+                      rpc={rpc}
+                      pointerEventsBlocked={Boolean(drag) || store.editMode}
+                      onAiRepair={(id) => openAiModify(id)}
+                      onRestart={(id) => void rpc.invoke('sandbox.restartPlugin', id)}
+                      onDestroy={(id) => void rpc.invoke('sandbox.destroyPlugin', id)}
+                    />
+                  )}
+                </div>
+
+                {/* Resize handle (visible on edit mode or hover corner) */}
+                {!node.locked && (store.editMode || isSelected) && (
+                  <div
+                    onPointerDown={(e) => startDrag(node, 'resize', e)}
+                    title="拖拽缩放"
+                    style={{
+                      position: 'absolute',
+                      right: 0,
+                      bottom: 0,
+                      width: 16,
+                      height: 16,
+                      cursor: 'nwse-resize',
+                      background: 'linear-gradient(135deg, transparent 50%, var(--desk-accent) 50%)',
+                      opacity: 0.75,
+                    }}
+                  />
+                )}
+              </div>
+            )
+          })}
+      </main>
+
+      {store.editMode && (
+        <EditInspector
+          scene={store.scene}
+          plugins={store.plugins}
+          selectedNode={selectedNode}
+          selectedPlugin={selectedPlugin}
+          rpc={rpc}
+          onClose={() => store.setEditMode(false)}
+          onChangeLayoutMode={store.setLayoutMode}
+          onSetThemePreset={store.setThemePreset}
+          onUpdateThemeToken={store.updateThemeToken}
+          onUpdateNodeProp={store.updateNodeProp}
+          onUpdateNode={store.updateNode}
+          onUpdateWallpaperProps={store.updateWallpaperProps}
+          onMountPlugin={(p) => store.mountPluginOnCanvas(p.manifest)}
+          onOpenAiModify={openAiModify}
+          onRefreshPlugins={() => void store.reload()}
+        />
+      )}
+
+      <PermissionModal request={permissionPrompt} onDecision={(id, d) => void handlePermissionDecision(id, d)} />
+      <HealthMonitor
+        open={healthOpen}
+        rpc={rpc}
+        onClose={() => setHealthOpen(false)}
+        onAiRepair={(id) => openAiModify(id)}
+      />
+      <TrialSandboxRunner rpc={rpc} />
+    </div>
+  )
+}
+
+const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const [view, setView] = useState<'launcher' | 'ai-creator' | null>(null)
+  const [targetPluginId, setTargetPluginId] = useState<string | undefined>(undefined)
+  const [initialPrompt, setInitialPrompt] = useState<string>('')
+  const [apps, setApps] = useState<OsAppInfo[]>([])
+  const [windows, setWindows] = useState<OsWindowInfo[]>([])
+  const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
+  const [events, setEvents] = useState<AiPipelineEvent[]>([])
+  const [lastResult, setLastResult] = useState<AiPipelineResult | null>(null)
+  const [isRunning, setIsRunning] = useState(false)
+  const [providers, setProviders] = useState<LlmProviderConfig[]>([])
+  const [activeProviderId, setActiveProviderId] = useState('mock-demo')
+  const [inspectSnapshot, setInspectSnapshot] = useState<DesktopInspectSnapshot | null>(null)
+
+  const closeOverlay = useCallback(() => {
+    setView(null)
+    setTargetPluginId(undefined)
+    setInitialPrompt('')
+    void rpc.invoke('shell.toggleOverlay', null).catch(() => undefined)
+  }, [rpc])
+
+  const loadLauncherData = useCallback(() => {
+    void rpc.invoke<OsAppInfo[]>('os.scanApps').then((a) => Array.isArray(a) && setApps(a)).catch(() => undefined)
+    void rpc.invoke<OsWindowInfo[]>('os.listWindows').then((w) => Array.isArray(w) && setWindows(w)).catch(() => undefined)
+    void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
+  }, [rpc])
+
+  const loadAiData = useCallback(() => {
+    void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
+    void rpc.invoke<LlmProviderConfig[]>('llm.listProviders').then((list) => Array.isArray(list) && setProviders(list)).catch(() => undefined)
+    void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveProviderId(p.id)).catch(() => undefined)
+    void rpc.invoke<DesktopInspectSnapshot>('inspect.snapshot').then((s) => s && setInspectSnapshot(s)).catch(() => undefined)
+  }, [rpc])
+
+  useEffect(() => {
+    void rpc.invoke<{ theme?: ThemeTokens }>('scene.load').then((s) => s?.theme && applyThemeToDocument(s.theme)).catch(() => undefined)
+
+    const unsubs = [
+      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
+      rpc.on<{ view: 'launcher' | 'ai-creator' | null; targetPluginId?: string }>('overlay:view', (ev) => {
+        setView(ev.view)
+        setTargetPluginId(ev.targetPluginId)
+        setEvents([])
+        setLastResult(null)
+        if (ev.view === 'launcher') loadLauncherData()
+        if (ev.view === 'ai-creator') loadAiData()
+      }),
+      rpc.on<AiPipelineEvent>('ai:pipeline-event', (ev) => {
+        setEvents((prev) => [...prev, ev])
+      }),
+      rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => {
+        setActiveProviderId(p.id)
+      }),
+    ]
+    return () => {
+      for (const u of unsubs) u()
+    }
+  }, [rpc, loadLauncherData, loadAiData])
+
+  if (!view) return null
+
+  const targetPlugin = targetPluginId
+    ? plugins.find((p) => p.manifest.id === targetPluginId) ?? null
+    : null
+
+  if (view === 'launcher') {
+    return (
+      <LauncherPlugin
+        apps={apps}
+        windows={windows}
+        plugins={plugins}
+        onClose={closeOverlay}
+        onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
+        onFocusWindow={(hwnd) => void rpc.invoke('os.focusWindow', hwnd)}
+        onOpenAiCreator={(promptText) => {
+          setInitialPrompt(promptText || '')
+          setTargetPluginId(undefined)
+          setView('ai-creator')
+          loadAiData()
+        }}
+        onToggleEditMode={() => {
+          void rpc.invoke('shell.toggleOverlay', null)
+          void rpc.invoke('shell.toggleEditMode')
+        }}
+        onOpenHealth={() => {
+          void rpc.invoke('shell.toggleOverlay', null)
+          void rpc.invoke('shell.openHealth')
+        }}
+        onAttachToggle={() => {
+          void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((st) => {
+            void rpc.invoke(st.attached ? 'os.detachDesktop' : 'os.attachDesktop')
+          })
+        }}
+      />
+    )
+  }
+
+  return (
+    <AiCreatorPanel
+      mode={targetPlugin ? 'modify' : 'create'}
+      initialPrompt={initialPrompt}
+      targetPlugin={targetPlugin}
+      events={events}
+      lastResult={lastResult}
+      isRunning={isRunning}
+      providers={providers}
+      activeProviderId={activeProviderId}
+      inspectSnapshot={inspectSnapshot}
+      onClose={closeOverlay}
+      onGenerate={async (prompt, forceSelfHealDemo) => {
+        setIsRunning(true)
+        setEvents([])
+        setLastResult(null)
+        try {
+          const res = await rpc.invoke<AiPipelineResult>('ai.generatePlugin', {
+            prompt,
+            forceSelfHealDemo,
+            viewport: { w: window.screen.availWidth || 1280, h: window.screen.availHeight || 800 },
+          })
+          setLastResult(res)
+        } finally {
+          setIsRunning(false)
+        }
+      }}
+      onModify={async (pluginId, instruction, forceSelfHealDemo) => {
+        setIsRunning(true)
+        setEvents([])
+        setLastResult(null)
+        try {
+          const res = await rpc.invoke<AiPipelineResult>('ai.modifyPlugin', {
+            pluginId,
+            instruction,
+            forceSelfHealDemo,
+          })
+          setLastResult(res)
+        } finally {
+          setIsRunning(false)
+        }
+      }}
+      onSelectProvider={(id) => {
+        void rpc.invoke('llm.setActiveProvider', id).then(() => loadAiData())
+      }}
+      onSaveProvider={(cfg) => {
+        void rpc.invoke('llm.upsertProvider', cfg).then(() => loadAiData())
+      }}
+      onRefreshInspect={() => {
+        void rpc.invoke<DesktopInspectSnapshot>('inspect.snapshot').then((s) => s && setInspectSnapshot(s))
+      }}
+    />
+  )
+}
+
+export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
+  if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
+  return <DesktopApp rpc={rpc} />
+}

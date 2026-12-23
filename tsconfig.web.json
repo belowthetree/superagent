@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+  },
+  "include": [
+    "packages/shared/src/**/*.ts",
+    "packages/client-shell/src/**/*.ts",
+    "packages/client-shell/src/**/*.tsx",
+    "packages/builtin-plugins/src/client.ts",
+    "packages/builtin-plugins/src/plugin-wallpaper/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-statusbar/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-launcher/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-ai-creator/AiCreatorPanel.tsx",
+    "packages/builtin-plugins/src/plugin-ai-creator/presets.ts"
+  ]
+}

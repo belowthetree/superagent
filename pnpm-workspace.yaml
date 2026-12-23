@@ -1,0 +1,12 @@
+packages:
+  - 'packages/*'
+allowBuilds:
+  electron: true
+  esbuild: true
+  koffi: true
+peerDependencyRules:
+  ignoreMissing:
+    - '@deepseek-ai/cordis-plugin-loader'
+    - '@deepseek-ai/cordis-plugin-include'
+minimumReleaseAgeExclude:
+  - lucide-react@1.96.0
