@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "b890bebe-e99b-443f-83b5-5f8fe40ff7bf",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-23T12:55:03Z",
+  "updated_at": "2026-12-23T15:01:48Z",
+  "turn_count": 19,
+  "step_count": 221,
+  "token_summary": {
+    "input_tokens": 5310916,
+    "cache_read_tokens": 43629874,
+    "output_tokens": 499205
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "branch": "main",
+    "base_commit": "61e5ff5c6306147127c5a4c65a0b5e4d11f951fc",
+    "head_commit": "6974ed1aee88580bbe0fe6a12c3e1126f9c6f1f7",
+    "commits_created": [
+      "6974ed1aee88580bbe0fe6a12c3e1126f9c6f1f7",
+      "12ecdf8932e3a2fc19b041926d4ac4d732579e6c",
+      "4a3315bad00283f47d56ec3f642f0f8917ed5447",
+      "f78d9db1e11ace9ab128261a70e623ed19baa590"
+    ],
+    "diff_stat": {
+      "files_changed": 24,
+      "insertions": 5106,
+      "deletions": 131
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 599,
+    "counts_by_category": {
+      "home_path": 38,
+      "workspace_path": 561
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm build:native-hook && pnpm typecheck && pnpm test && pnpm build && pnpm smoke",
+    "last_test_exit_code": 1,
+    "last_build_exit_code": 1
+  }
+}

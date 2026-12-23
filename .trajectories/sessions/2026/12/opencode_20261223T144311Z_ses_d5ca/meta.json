@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "ses_d5ca7b283ffe0bn6nW9dmJwMzm",
+  "platform": "opencode",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "deepseek-v4.1-flash"
+  ],
+  "started_at": "2026-12-23T14:43:11Z",
+  "updated_at": "2026-12-23T14:45:04Z",
+  "turn_count": 2,
+  "step_count": 34,
+  "token_summary": {
+    "input_tokens": 104975,
+    "cache_read_tokens": 2136064,
+    "output_tokens": 8560
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "branch": "main",
+    "base_commit": "4a3315bad00283f47d56ec3f642f0f8917ed5447",
+    "head_commit": "4a3315bad00283f47d56ec3f642f0f8917ed5447",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 18,
+      "insertions": 2386,
+      "deletions": 188
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 21,
+    "counts_by_category": {
+      "home_path": 21
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {}
+}
