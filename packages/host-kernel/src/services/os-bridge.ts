@@ -10,6 +10,7 @@ import type {
   DesktopAttachStatus,
   OsAppInfo,
   OsWindowInfo,
+  ShowDesktopState,
   SimpleRect,
   TaskbarMode,
   TaskbarStatus,
@@ -28,6 +29,7 @@ export type AltTabHookEvent =
   | { type: 'ready' }
   | { type: 'alt-tab'; shift: boolean }
   | { type: 'ctrl-alt-tab'; shift: boolean }
+  | { type: 'win-d' }
   | { type: 'alt-release' }
   | { type: 'confirm' }
   | { type: 'close-selected' }
@@ -43,6 +45,27 @@ export type AltTabHookEvent =
   | { type: 'win-drag-move'; hwnd: string; x: number; y: number; shift: boolean }
   | { type: 'win-drag-end'; hwnd: string; x: number; y: number; shift: boolean }
   | { type: 'error'; message: string }
+
+export function planShowDesktopToggle(
+  openWindows: OsWindowInfo[],
+  savedHwnds: readonly string[]
+): { action: 'minimize' | 'restore' | 'focus-desktop'; hwnds: string[]; prevForegroundHwnd?: string } {
+  const toMinimize = openWindows.filter((w) => !w.isMinimized && !w.isSuperagent)
+  if (toMinimize.length > 0) {
+    return {
+      action: 'minimize',
+      hwnds: toMinimize.map((w) => w.hwnd),
+      prevForegroundHwnd: toMinimize.find((w) => w.isForeground)?.hwnd ?? toMinimize[0].hwnd,
+    }
+  }
+  if (savedHwnds.length > 0) {
+    return {
+      action: 'restore',
+      hwnds: [...savedHwnds].reverse(),
+    }
+  }
+  return { action: 'focus-desktop', hwnds: [] }
+}
 
 /**
  * Pure Windows/macOS-style MRU window sorter:
@@ -101,6 +124,7 @@ interface Win32Bindings {
   BeginDeferWindowPos: any
   DeferWindowPos: any
   EndDeferWindowPos: any
+  IsWindow: any
   IsWindowVisible: any
   IsIconic: any
   IsZoomed: any
@@ -120,6 +144,7 @@ interface Win32Bindings {
   SetForegroundWindow: any
   SwitchToThisWindow: any
   ShowWindow: any
+  ShowWindowAsync: any
   GetCurrentThreadId: any
   OpenProcess: any
   CloseHandle: any
@@ -140,6 +165,7 @@ const HWND_TOPMOST = -1
 const SMTO_NORMAL = 0x0000
 const SW_HIDE = 0
 const SW_SHOW = 5
+const SW_SHOWMINNOACTIVE = 7
 const SW_RESTORE = 9
 const WM_CLOSE = 0x0010
 const GWL_STYLE = -16
@@ -224,6 +250,16 @@ export class OSBridgeService extends Service {
   private readonly appCache: { ts: number; apps: OsAppInfo[] } = { ts: 0, apps: [] }
   private readonly iconCache = new Map<string, string | null>()
   private readonly floatingProcesses = new Set<string>(DEFAULT_FLOATING_PROCESSES)
+  private readonly showDesktopState: {
+    active: boolean
+    minimizedHwnds: string[]
+    prevForegroundHwnd: string | null
+  } = {
+    active: false,
+    minimizedHwnds: [],
+    prevForegroundHwnd: null,
+  }
+  private readonly winDState: { enabled: boolean } = { enabled: true }
   private readonly mruState: { order: string[]; minimized: Set<string> } = {
     order: [],
     minimized: new Set(),
@@ -241,23 +277,19 @@ export class OSBridgeService extends Service {
   }
   private readonly taskbarState: {
     mode: TaskbarMode
-    captured: boolean
-    originalWorkArea: { left: number; top: number; right: number; bottom: number } | null
-    originalAutoHideState: number
-    originalPrimaryTrayVisible: boolean
-    autoHideModified: boolean
-    taskbarHidden: boolean
+    flagsRead: boolean
+    prevAutoHideState: number
+    autoHideChangedByUs: boolean
+    taskbarHiddenByUs: boolean
     lastDisplayBoundsPx: { left: number; top: number; right: number; bottom: number } | null
     lastTopReservedPx: number
     message: string
   } = {
     mode: 'native',
-    captured: false,
-    originalWorkArea: null,
-    originalAutoHideState: 0,
-    originalPrimaryTrayVisible: true,
-    autoHideModified: false,
-    taskbarHidden: false,
+    flagsRead: false,
+    prevAutoHideState: 0,
+    autoHideChangedByUs: false,
+    taskbarHiddenByUs: false,
     lastDisplayBoundsPx: null,
     lastTopReservedPx: 0,
     message: process.platform === 'win32' ? '使用 Windows 原生底栏' : '当前平台不支持 Windows 任务栏接管',
@@ -359,6 +391,7 @@ export class OSBridgeService extends Service {
           'uintptr_t __stdcall DeferWindowPos(uintptr_t hWinPosInfo, uintptr_t hWnd, intptr_t hWndInsertAfter, int x, int y, int cx, int cy, uint32 uFlags)'
         ),
         EndDeferWindowPos: user32.func('bool __stdcall EndDeferWindowPos(uintptr_t hWinPosInfo)'),
+        IsWindow: user32.func('bool __stdcall IsWindow(uintptr_t hWnd)'),
         IsWindowVisible: user32.func('bool __stdcall IsWindowVisible(uintptr_t hWnd)'),
         IsIconic: user32.func('bool __stdcall IsIconic(uintptr_t hWnd)'),
         IsZoomed: user32.func('bool __stdcall IsZoomed(uintptr_t hWnd)'),
@@ -380,6 +413,7 @@ export class OSBridgeService extends Service {
         SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(uintptr_t hWnd)'),
         SwitchToThisWindow: user32.func('void __stdcall SwitchToThisWindow(uintptr_t hWnd, bool fUnknown)'),
         ShowWindow: user32.func('bool __stdcall ShowWindow(uintptr_t hWnd, int nCmdShow)'),
+        ShowWindowAsync: user32.func('bool __stdcall ShowWindowAsync(uintptr_t hWnd, int nCmdShow)'),
         GetCurrentThreadId: kernel32.func('uint32 __stdcall GetCurrentThreadId()'),
         OpenProcess: kernel32.func('uintptr_t __stdcall OpenProcess(uint32 dwDesiredAccess, bool bInheritHandle, uint32 dwProcessId)'),
         CloseHandle: kernel32.func('bool __stdcall CloseHandle(uintptr_t hObject)'),
@@ -431,6 +465,8 @@ export class OSBridgeService extends Service {
     gw.expose('os.getAltTabHookStatus', () => this.getAltTabHookStatus())
     gw.expose('os.setAltTabHookEnabled', (enabled: boolean) => this.setAltTabHookEnabled(Boolean(enabled)))
     gw.expose('os.getTaskbarStatus', () => this.getTaskbarStatus())
+    gw.expose('os.getShowDesktopState', () => this.getShowDesktopState())
+    gw.expose('os.setWinDTakeoverEnabled', (enabled: boolean) => this.setWinDTakeoverEnabled(Boolean(enabled)))
     gw.expose('os.attachDesktop', () => {
       const win = this.ownerCtx.hostDeps.getDesktopWindow?.()
       if (!win) return this.attachState.status
@@ -704,8 +740,6 @@ export class OSBridgeService extends Service {
     const heightPx = Math.round(heightDip * sf)
     const hwnd = this.readHwnd(win)
 
-    // Snapshot original taskbar visibility, auto-hide flag, and workArea BEFORE ABM_SETPOS mutates workArea.top
-    this.captureOriginalTaskbarSnapshot()
     this.taskbarState.lastDisplayBoundsPx = { left: leftPx, top: topPx, right: rightPx, bottom: bottomPx }
     this.taskbarState.lastTopReservedPx = heightPx
 
@@ -736,6 +770,7 @@ export class OSBridgeService extends Service {
         w32.SHAppBarMessage(ABM_NEW, abd)
         this.appBarState.registeredHwnd = hwnd
       }
+      this.sendHookCmd(`appbar-track ${hwnd.toString()}`)
       w32.SHAppBarMessage(ABM_QUERYPOS, abd)
       abd.rc.left = leftPx
       abd.rc.right = rightPx
@@ -821,6 +856,7 @@ export class OSBridgeService extends Service {
     this.appBarState.registeredHwnd = 0n
     this.appBarState.heightDip = 0
     this.appBarState.rectPx = null
+    this.sendHookCmd('appbar-clear')
     if (!w32?.SHAppBarMessage) return false
     try {
       w32.SHAppBarMessage(ABM_REMOVE, {
@@ -868,46 +904,43 @@ export class OSBridgeService extends Service {
     return out
   }
 
-  private captureOriginalTaskbarSnapshot(): void {
-    if (this.taskbarState.captured) return
+  private ensurePreTakeoverAutoHideRead(): void {
+    if (this.taskbarState.flagsRead) return
     const w32 = this.loadWin32()
     if (!w32) return
-    try {
-      const wa = { left: 0, top: 0, right: 0, bottom: 0 }
-      if (w32.SystemParametersInfoWGetRect(SPI_GETWORKAREA, 0, wa, 0) && wa.right > wa.left && wa.bottom > wa.top) {
-        this.taskbarState.originalWorkArea = { ...wa }
-      }
-    } catch {
-      // ignore
-    }
     const primaryTray = this.getPrimaryTaskbarHwnd(w32)
-    if (primaryTray !== 0n) {
+    if (primaryTray !== 0n && w32.SHAppBarMessage) {
       try {
-        this.taskbarState.originalPrimaryTrayVisible = Boolean(w32.IsWindowVisible(primaryTray))
-      } catch {
-        this.taskbarState.originalPrimaryTrayVisible = true
-      }
-      if (w32.SHAppBarMessage) {
-        try {
-          const state = Number(
-            w32.SHAppBarMessage(ABM_GETSTATE, {
-              cbSize: w32.appBarDataSize,
-              hWnd: primaryTray,
-              uCallbackMessage: 0,
-              uEdge: 0,
-              rc: { left: 0, top: 0, right: 0, bottom: 0 },
-              lParam: 0n,
-            })
-          )
-          if (Number.isFinite(state) && state >= 0) {
-            this.taskbarState.originalAutoHideState = state
-          }
-        } catch {
-          // ignore
+        const state = Number(
+          w32.SHAppBarMessage(ABM_GETSTATE, {
+            cbSize: w32.appBarDataSize,
+            hWnd: primaryTray,
+            uCallbackMessage: 0,
+            uEdge: 0,
+            rc: { left: 0, top: 0, right: 0, bottom: 0 },
+            lParam: 0n,
+          })
+        )
+        if (Number.isFinite(state) && state >= 0) {
+          this.taskbarState.prevAutoHideState = state
         }
+      } catch {
+        // ignore
       }
     }
-    this.taskbarState.captured = true
+    this.taskbarState.flagsRead = true
+  }
+
+  getActiveWindowsMutations(): {
+    appBarRegistered: boolean
+    taskbarHiddenByUs: boolean
+    autoHideChangedByUs: boolean
+  } {
+    return {
+      appBarRegistered: this.appBarState.registeredHwnd !== 0n,
+      taskbarHiddenByUs: this.taskbarState.taskbarHiddenByUs,
+      autoHideChangedByUs: this.taskbarState.autoHideChangedByUs,
+    }
   }
 
   private setSystemTaskbarAutoHideState(w32: Win32Bindings, stateFlags: number): boolean {
@@ -932,18 +965,19 @@ export class OSBridgeService extends Service {
   private syncTaskbarHookTracking(): void {
     const proc = this.hookState.proc
     if (!proc || !proc.stdin || proc.stdin.destroyed) return
-    const origState = this.taskbarState.originalAutoHideState >>> 0
-    if (this.taskbarState.mode === 'immersive' && this.taskbarState.taskbarHidden) {
-      this.sendHookCmd(`taskbar-hide ${origState}`)
-    } else if (this.taskbarState.mode === 'autohide' && this.taskbarState.autoHideModified) {
-      this.sendHookCmd(`taskbar-autohide ${origState}`)
+    const prevState = this.taskbarState.prevAutoHideState >>> 0
+    const changedFlag = this.taskbarState.autoHideChangedByUs ? 1 : 0
+    if (this.taskbarState.mode === 'immersive' && this.taskbarState.taskbarHiddenByUs) {
+      this.sendHookCmd(`taskbar-hide ${prevState} ${changedFlag}`)
+    } else if (this.taskbarState.mode === 'autohide') {
+      this.sendHookCmd(`taskbar-autohide ${prevState} ${changedFlag}`)
     } else {
       this.sendHookCmd('taskbar-restore')
     }
   }
 
   getOriginalTaskbarAutoHide(): boolean {
-    return (this.taskbarState.originalAutoHideState & ABS_AUTOHIDE) !== 0
+    return (this.taskbarState.prevAutoHideState & ABS_AUTOHIDE) !== 0
   }
 
   isPrimaryTaskbarVisible(): boolean {
@@ -996,7 +1030,7 @@ export class OSBridgeService extends Service {
     return {
       supported: process.platform === 'win32' && Boolean(this.loadWin32()),
       mode: this.taskbarState.mode,
-      taskbarHidden: this.taskbarState.taskbarHidden,
+      taskbarHidden: this.taskbarState.taskbarHiddenByUs,
       autoHideActive:
         this.taskbarState.mode === 'autohide' ||
         (process.platform === 'win32' && this.isSystemTaskbarAutoHide()),
@@ -1017,13 +1051,11 @@ export class OSBridgeService extends Service {
     const w32 = this.loadWin32()
     if (!w32) {
       this.taskbarState.mode = mode
-      this.taskbarState.taskbarHidden = false
+      this.taskbarState.taskbarHiddenByUs = false
       this.taskbarState.message = '当前平台不支持 Windows 任务栏接管'
       this.broadcastTaskbarStatus()
       return this.getTaskbarStatus()
     }
-
-    this.captureOriginalTaskbarSnapshot()
 
     if (displayBounds) {
       const sf = scaleFactor && scaleFactor > 0 ? scaleFactor : 1
@@ -1040,10 +1072,12 @@ export class OSBridgeService extends Service {
     const hookReady = Boolean(this.hookState.proc && this.hookState.ready)
 
     if (mode === 'immersive') {
-      // Enable ABS_AUTOHIDE FIRST so Windows Explorer natively releases the bottom 72px workArea reservation
-      this.setSystemTaskbarAutoHideState(w32, this.taskbarState.originalAutoHideState | ABS_AUTOHIDE)
-      this.taskbarState.autoHideModified =
-        this.taskbarState.autoHideModified || (this.taskbarState.originalAutoHideState & ABS_AUTOHIDE) === 0
+      this.ensurePreTakeoverAutoHideRead()
+      // Only mutate ABS_AUTOHIDE if it was OFF before superagent changed it
+      if ((this.taskbarState.prevAutoHideState & ABS_AUTOHIDE) === 0) {
+        this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState | ABS_AUTOHIDE)
+        this.taskbarState.autoHideChangedByUs = true
+      }
       for (const hwnd of trays) {
         try {
           w32.ShowWindow(hwnd, SW_HIDE)
@@ -1052,19 +1086,23 @@ export class OSBridgeService extends Service {
         }
       }
       this.taskbarState.mode = 'immersive'
-      this.taskbarState.taskbarHidden = true
+      this.taskbarState.taskbarHiddenByUs = true
       this.syncTaskbarHookTracking()
-      this.taskbarState.message = '方案2 · 已沉浸隐藏 Windows 底栏（退出或崩溃时自动恢复）'
+      this.taskbarState.message = '方案2 · 已沉浸隐藏 Windows 底栏（退出或崩溃时自动撤销改动）'
     } else if (mode === 'autohide') {
+      this.ensurePreTakeoverAutoHideRead()
+      let ok = true
+      if ((this.taskbarState.prevAutoHideState & ABS_AUTOHIDE) === 0) {
+        ok = this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState | ABS_AUTOHIDE)
+        if (ok) this.taskbarState.autoHideChangedByUs = true
+      }
+      const wasHiddenByUs = this.taskbarState.taskbarHiddenByUs
       this.taskbarState.mode = 'autohide'
-      this.taskbarState.taskbarHidden = false
-      this.taskbarState.autoHideModified =
-        this.taskbarState.autoHideModified || (this.taskbarState.originalAutoHideState & ABS_AUTOHIDE) === 0
-      const ok = this.setSystemTaskbarAutoHideState(w32, this.taskbarState.originalAutoHideState | ABS_AUTOHIDE)
+      this.taskbarState.taskbarHiddenByUs = false
       if (hookReady) {
         // sa-key-hook.exe atomically clears g_hideTaskbarGuard BEFORE calling SW_SHOW (zero race)
         this.syncTaskbarHookTracking()
-      } else {
+      } else if (wasHiddenByUs) {
         for (const hwnd of trays) {
           try {
             w32.ShowWindow(hwnd, SW_SHOW)
@@ -1077,23 +1115,28 @@ export class OSBridgeService extends Service {
         ? '方案1 · Windows 底栏已设为自动隐藏（鼠标移到底部可唤出）'
         : '方案1 · 已显示 Windows 底栏，但设置自动隐藏失败'
     } else {
+      const wasHiddenByUs = this.taskbarState.taskbarHiddenByUs
+      const didChangeAutoHide = this.taskbarState.autoHideChangedByUs
       this.taskbarState.mode = 'native'
-      this.taskbarState.taskbarHidden = false
+      this.taskbarState.taskbarHiddenByUs = false
       if (hookReady) {
         this.syncTaskbarHookTracking()
       } else {
-        for (const hwnd of trays) {
-          try {
-            w32.ShowWindow(hwnd, SW_SHOW)
-          } catch {
-            // ignore
+        if (wasHiddenByUs) {
+          for (const hwnd of trays) {
+            try {
+              w32.ShowWindow(hwnd, SW_SHOW)
+            } catch {
+              // ignore
+            }
           }
         }
+        if (didChangeAutoHide) {
+          this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState)
+        }
       }
-      if (this.taskbarState.autoHideModified) {
-        this.setSystemTaskbarAutoHideState(w32, this.taskbarState.originalAutoHideState)
-        this.taskbarState.autoHideModified = false
-      }
+      this.taskbarState.autoHideChangedByUs = false
+      this.taskbarState.flagsRead = false
       this.taskbarState.message = '已恢复 Windows 原生底栏'
     }
 
@@ -1103,32 +1146,113 @@ export class OSBridgeService extends Service {
 
   restoreTaskbarOnExit(): boolean {
     const hookReady = Boolean(this.hookState.proc && this.hookState.ready)
-    if (hookReady) {
-      this.sendHookCmd('taskbar-restore')
+    const hasMutation = this.taskbarState.taskbarHiddenByUs || this.taskbarState.autoHideChangedByUs
+    if (!hasMutation) {
+      if (hookReady) {
+        this.sendHookCmd('taskbar-restore')
+      }
+      return false
     }
-    if (!this.taskbarState.captured) return false
-    const w32 = this.loadWin32()
-    if (!w32) return false
 
-    if (!hookReady && (this.taskbarState.originalPrimaryTrayVisible || this.taskbarState.taskbarHidden)) {
-      const trays = this.getTaskbarHwnds(w32)
-      for (const hwnd of trays) {
+    if (hookReady) {
+      // sa-key-hook.exe reverses only the mutations tracked via taskbar-hide / taskbar-autohide
+      this.sendHookCmd('taskbar-restore')
+    } else {
+      const w32 = this.loadWin32()
+      if (w32) {
+        if (this.taskbarState.taskbarHiddenByUs) {
+          const trays = this.getTaskbarHwnds(w32)
+          for (const hwnd of trays) {
+            try {
+              w32.ShowWindow(hwnd, SW_SHOW)
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (this.taskbarState.autoHideChangedByUs) {
+          this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState)
+        }
+      }
+    }
+
+    this.taskbarState.autoHideChangedByUs = false
+    this.taskbarState.taskbarHiddenByUs = false
+    this.taskbarState.flagsRead = false
+    this.taskbarState.mode = 'native'
+    this.taskbarState.message = '已恢复 Windows 原生底栏'
+    this.broadcastTaskbarStatus()
+    return true
+  }
+
+  getShowDesktopState(): ShowDesktopState {
+    return {
+      active: this.showDesktopState.active,
+      minimizedCount: this.showDesktopState.minimizedHwnds.length,
+    }
+  }
+
+  toggleShowSuperagentDesktop(): ShowDesktopState {
+    const w32 = this.loadWin32()
+    const plan = planShowDesktopToggle(this.listOpenWindows(), this.showDesktopState.minimizedHwnds)
+    if (plan.action === 'minimize') {
+      this.showDesktopState.minimizedHwnds = plan.hwnds
+      this.showDesktopState.prevForegroundHwnd = plan.prevForegroundHwnd ?? null
+      this.showDesktopState.active = true
+      if (w32) {
+        for (const hwndStr of plan.hwnds) {
+          try {
+            w32.ShowWindowAsync(BigInt(hwndStr), SW_SHOWMINNOACTIVE)
+          } catch {
+            // ignore UIPI-protected windows
+          }
+        }
+      }
+    } else if (plan.action === 'restore') {
+      const prevFg = this.showDesktopState.prevForegroundHwnd
+      if (w32) {
+        for (const hwndStr of plan.hwnds) {
+          try {
+            const hwnd = BigInt(hwndStr)
+            if (w32.IsWindow(hwnd) && w32.IsIconic(hwnd)) {
+              w32.ShowWindowAsync(hwnd, SW_RESTORE)
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (prevFg && w32) {
         try {
-          w32.ShowWindow(hwnd, SW_SHOW)
+          if (w32.IsWindow(BigInt(prevFg))) {
+            this.focusWindow(prevFg)
+          }
         } catch {
           // ignore
         }
       }
+      this.showDesktopState.minimizedHwnds = []
+      this.showDesktopState.prevForegroundHwnd = null
+      this.showDesktopState.active = false
+    } else {
+      this.showDesktopState.active = true
     }
-    if (this.taskbarState.autoHideModified) {
-      this.setSystemTaskbarAutoHideState(w32, this.taskbarState.originalAutoHideState)
-      this.taskbarState.autoHideModified = false
+    const next = this.getShowDesktopState()
+    this.ownerCtx.gateway.broadcast('os:show-desktop-changed', next)
+    return next
+  }
+
+  async setWinDTakeoverEnabled(enabled: boolean): Promise<boolean> {
+    this.winDState.enabled = enabled
+    this.sendHookCmd(enabled ? 'wind-resume' : 'wind-pause')
+    const cfg = this.ownerCtx.get('configPatch')
+    if (cfg) {
+      await cfg.applyPatch((p) => {
+        p.winDTakeover = enabled
+        return p
+      }).catch(() => undefined)
     }
-    this.taskbarState.mode = 'native'
-    this.taskbarState.taskbarHidden = false
-    this.taskbarState.message = '已恢复 Windows 原生底栏'
-    this.broadcastTaskbarStatus()
-    return true
+    return enabled
   }
 
   /**
@@ -1713,14 +1837,23 @@ export class OSBridgeService extends Service {
     }
   }
 
+  private syncHookAuxiliaryState(): void {
+    this.sendHookCmd(this.winDState.enabled ? 'wind-resume' : 'wind-pause')
+    if (this.appBarState.registeredHwnd !== 0n) {
+      this.sendHookCmd(`appbar-track ${this.appBarState.registeredHwnd.toString()}`)
+    }
+    this.syncTaskbarHookTracking()
+  }
+
   startAltTabHook(
     binaryPath: string,
     onEvent: (ev: AltTabHookEvent) => void,
-    options?: { pauseAltTab?: boolean }
+    options?: { pauseAltTab?: boolean; pauseWinD?: boolean }
   ): AltTabHookStatus {
     this.hookState.binaryPath = binaryPath
     this.hookState.onEvent = onEvent
     const initialEnabled = !options?.pauseAltTab
+    this.winDState.enabled = !options?.pauseWinD
 
     if (process.platform !== 'win32') {
       this.hookState.message = '当前平台不支持 Win32 WH_KEYBOARD_LL'
@@ -1735,6 +1868,7 @@ export class OSBridgeService extends Service {
     if (this.hookState.proc) {
       this.hookState.enabled = initialEnabled
       this.sendHookCmd(initialEnabled ? 'resume' : 'pause')
+      this.syncHookAuxiliaryState()
       this.hookState.message = initialEnabled
         ? '已接管 Alt+Tab 窗口切换'
         : 'Alt+Tab 钩子已暂停（WinEvent 布局监听运行中）'
@@ -1743,10 +1877,14 @@ export class OSBridgeService extends Service {
     }
 
     try {
+      // detached: true puts sa-key-hook.exe in its own process group so Ctrl+C in dev console
+      // cannot kill the watchdog before it restores Windows taskbar/AppBar state
       const child = spawn(binaryPath, [String(process.pid)], {
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
+        detached: true,
       })
+      child.unref()
       this.hookState.proc = child
       this.hookState.enabled = initialEnabled
       this.hookState.ready = false
@@ -1756,7 +1894,7 @@ export class OSBridgeService extends Service {
       if (!initialEnabled) {
         this.sendHookCmd('pause')
       }
-      this.syncTaskbarHookTracking()
+      this.syncHookAuxiliaryState()
 
       child.stdout.on('data', (chunk: Buffer) => {
         this.hookState.stdoutBuf += chunk.toString('utf8')
@@ -1772,7 +1910,7 @@ export class OSBridgeService extends Service {
                 this.hookState.message = this.hookState.enabled
                   ? '已接管 Alt+Tab 窗口切换'
                   : 'Alt+Tab 钩子已暂停（使用系统原生切换）'
-                this.syncTaskbarHookTracking()
+                this.syncHookAuxiliaryState()
                 this.broadcastAltTabStatus()
               } else if (ev.type === 'error') {
                 this.hookState.message = `钩子错误: ${ev.message}`

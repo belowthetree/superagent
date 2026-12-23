@@ -9,8 +9,14 @@
 #include <string.h>
 #include <wchar.h>
 
+#ifndef ABM_REMOVE
+#define ABM_REMOVE 0x00000001
+#endif
 #ifndef ABM_SETSTATE
 #define ABM_SETSTATE 0x0000000a
+#endif
+#ifndef VK_NONAME
+#define VK_NONAME 0xFC
 #endif
 #ifndef VK_NONAME
 #define VK_NONAME 0xFC
@@ -23,8 +29,9 @@
  *
  * Stdout emits newline-delimited JSON events.
  * Stdin accepts line commands: "pause", "resume", "reset",
- * "taskbar-hide <origState>", "taskbar-autohide <origState>",
- * "taskbar-restore", "quit".
+ * "wind-pause", "wind-resume", "appbar-track <hwnd>", "appbar-clear",
+ * "taskbar-hide <prevState> <autoHideChanged>",
+ * "taskbar-autohide <prevState> <autoHideChanged>", "taskbar-restore", "quit".
  * argv[1] (optional): parent process PID to watch for crash self-destruct.
  */
 
@@ -52,7 +59,8 @@ enum HookEventType {
   EV_NAV_HOME = 21,
   EV_NAV_END = 22,
   EV_CONFIRM = 23,
-  EV_CLOSE_SELECTED = 24
+  EV_CLOSE_SELECTED = 24,
+  EV_WIN_D = 25
 };
 
 struct HookEvent {
@@ -72,6 +80,8 @@ static HWINEVENTHOOK g_winHooks[4] = { NULL, NULL, NULL, NULL };
 static DWORD g_mainThreadId = 0;
 
 static volatile LONG g_enabled = 1;
+static volatile LONG g_winDEnabled = 1;
+static volatile LONG g_winDSwallowed = 0;
 static volatile LONG g_altTabActive = 0;
 static volatile LONG g_stopping = 0;
 #define WM_APP_TASKBAR_HIDE     (WM_APP + 1)
@@ -79,9 +89,11 @@ static volatile LONG g_stopping = 0;
 #define WM_APP_TASKBAR_RESTORE  (WM_APP + 3)
 
 static volatile LONG g_hideTaskbarGuard = 0;
+static volatile LONG g_taskbarHiddenByUs = 0;
 static volatile LONG g_taskbarDirty = 0;
 static volatile LONG g_autoHideModified = 0;
 static LPARAM g_origTaskbarState = 0;
+static HWND g_appBarHwnd = NULL;
 static ULONGLONG g_lastTrayHideTs = 0;
 static UINT_PTR g_trayTimerId = 0;
 static unsigned long long g_draggingHwnd = 0;
@@ -114,18 +126,34 @@ static void hide_visible_taskbars_if_guarded(void) {
   }
 }
 
-static void restore_taskbar_if_needed(void) {
-  if (InterlockedExchange(&g_taskbarDirty, 0) == 0) {
-    return;
+static void perform_taskbar_and_appbar_restore(int removeAppBar) {
+  if (g_trayTimerId) {
+    KillTimer(NULL, g_trayTimerId);
+    g_trayTimerId = 0;
   }
-  InterlockedExchange(&g_hideTaskbarGuard, 0);
+  LONG wasHidden = InterlockedExchange(&g_hideTaskbarGuard, 0) | InterlockedExchange(&g_taskbarHiddenByUs, 0);
 
   LPARAM origState = 0;
+  HWND appBarHwnd = NULL;
   EnterCriticalSection(&g_cs);
   origState = g_origTaskbarState;
+  if (removeAppBar) {
+    appBarHwnd = g_appBarHwnd;
+    g_appBarHwnd = NULL;
+  }
   LeaveCriticalSection(&g_cs);
 
-  show_all_taskbars(SW_SHOW);
+  if (removeAppBar && appBarHwnd != NULL) {
+    APPBARDATA abd;
+    memset(&abd, 0, sizeof(abd));
+    abd.cbSize = sizeof(APPBARDATA);
+    abd.hWnd = appBarHwnd;
+    SHAppBarMessage(ABM_REMOVE, &abd);
+  }
+
+  if (wasHidden != 0) {
+    show_all_taskbars(SW_SHOW);
+  }
 
   if (InterlockedExchange(&g_autoHideModified, 0) != 0) {
     HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
@@ -138,6 +166,18 @@ static void restore_taskbar_if_needed(void) {
       SHAppBarMessage(ABM_SETSTATE, &abd);
     }
   }
+}
+
+static void restore_taskbar_if_needed(void) {
+  int dirty = (InterlockedExchange(&g_taskbarDirty, 0) != 0);
+  HWND appBarHwnd = NULL;
+  EnterCriticalSection(&g_cs);
+  appBarHwnd = g_appBarHwnd;
+  LeaveCriticalSection(&g_cs);
+  if (!dirty && appBarHwnd == NULL) {
+    return;
+  }
+  perform_taskbar_and_appbar_restore(1);
 }
 
 static struct HookEvent g_ring[RING_CAP];
@@ -212,6 +252,9 @@ static void write_event_json(const struct HookEvent* e) {
     case EV_NAV_END:
       fputs("{\"type\":\"nav\",\"dir\":\"end\"}\n", stdout);
       break;
+    case EV_WIN_D:
+      fputs("{\"type\":\"win-d\"}\n", stdout);
+      break;
     case EV_WIN_FOREGROUND:
       fprintf(stdout, "{\"type\":\"win-foreground\",\"hwnd\":\"%llu\"}\n", e->hwnd);
       break;
@@ -272,7 +315,7 @@ static DWORD WINAPI writer_thread(LPVOID unused) {
 
 static DWORD WINAPI stdin_thread(LPVOID unused) {
   (void)unused;
-  char buf[256];
+  char buf[1024];
   while (fgets(buf, sizeof(buf), stdin) != NULL) {
     size_t len = strlen(buf);
     while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n' || buf[len - 1] == ' ')) {
@@ -288,15 +331,35 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       InterlockedExchange(&g_enabled, 1);
     } else if (strcmp(buf, "reset") == 0) {
       InterlockedExchange(&g_altTabActive, 0);
+    } else if (strcmp(buf, "wind-pause") == 0) {
+      InterlockedExchange(&g_winDEnabled, 0);
+      InterlockedExchange(&g_winDSwallowed, 0);
+    } else if (strcmp(buf, "wind-resume") == 0) {
+      InterlockedExchange(&g_winDEnabled, 1);
+    } else if (strncmp(buf, "appbar-track ", 13) == 0) {
+      unsigned long long h = strtoull(buf + 13, NULL, 10);
+      if (h != 0) {
+        EnterCriticalSection(&g_cs);
+        g_appBarHwnd = (HWND)(ULONG_PTR)h;
+        LeaveCriticalSection(&g_cs);
+      }
+    } else if (strcmp(buf, "appbar-clear") == 0) {
+      EnterCriticalSection(&g_cs);
+      g_appBarHwnd = NULL;
+      LeaveCriticalSection(&g_cs);
     } else if (strncmp(buf, "taskbar-hide ", 13) == 0) {
       unsigned long origState = 0;
-      if (sscanf(buf + 13, "%lu", &origState) == 1) {
-        PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_HIDE, (WPARAM)origState, 0);
+      int changed = 1;
+      int parsed = sscanf(buf + 13, "%lu %d", &origState, &changed);
+      if (parsed >= 1) {
+        PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_HIDE, (WPARAM)origState, (LPARAM)(changed != 0 ? 1 : 0));
       }
     } else if (strncmp(buf, "taskbar-autohide ", 17) == 0) {
       unsigned long origState = 0;
-      if (sscanf(buf + 17, "%lu", &origState) == 1) {
-        PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_AUTOHIDE, (WPARAM)origState, 0);
+      int changed = 1;
+      int parsed = sscanf(buf + 17, "%lu %d", &origState, &changed);
+      if (parsed >= 1) {
+        PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_AUTOHIDE, (WPARAM)origState, (LPARAM)(changed != 0 ? 1 : 0));
       }
     } else if (strcmp(buf, "taskbar-restore") == 0) {
       PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_RESTORE, 0, 0);
@@ -320,17 +383,34 @@ static DWORD WINAPI parent_watch_thread(LPVOID param) {
   return 0;
 }
 
-static void suppress_alt_menu_activation(void) {
-  INPUT in;
-  memset(&in, 0, sizeof(in));
-  in.type = INPUT_KEYBOARD;
-  in.ki.wVk = VK_NONAME;
-  in.ki.dwFlags = KEYEVENTF_KEYUP;
-  SendInput(1, &in, sizeof(INPUT));
+static void suppress_modifier_tap(void) {
+  INPUT inputs[2];
+  memset(inputs, 0, sizeof(inputs));
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wVk = VK_NONAME;
+  inputs[0].ki.dwFlags = 0;
+  inputs[1].type = INPUT_KEYBOARD;
+  inputs[1].ki.wVk = VK_NONAME;
+  inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  SendInput(2, inputs, sizeof(INPUT));
+}
+
+static BOOL WINAPI console_ctrl_handler(DWORD ctrlType) {
+  if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT) {
+    /* Ignore dev-console Ctrl+C so parent_watch_thread survives to restore Windows state */
+    return TRUE;
+  }
+  if (ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_LOGOFF_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {
+    if (g_mainThreadId) {
+      PostThreadMessageW(g_mainThreadId, WM_QUIT, 0, 0);
+    }
+    return TRUE;
+  }
+  return FALSE;
 }
 
 static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
-  if (nCode == HC_ACTION && InterlockedCompareExchange(&g_enabled, 0, 0) != 0) {
+  if (nCode == HC_ACTION) {
     const KBDLLHOOKSTRUCT* kb = (const KBDLLHOOKSTRUCT*)lParam;
     if (kb->flags & LLKHF_INJECTED) {
       return CallNextHookEx(g_hook, nCode, wParam, lParam);
@@ -341,6 +421,30 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
     int shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     int altDown = ((kb->flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
     int winDown = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+
+    /* Win+D takeover (independent of Alt+Tab g_enabled toggle) */
+    if (InterlockedCompareExchange(&g_winDEnabled, 0, 0) != 0) {
+      if (kb->vkCode == 0x44 /* 'D' */) {
+        if (isDown && winDown && !ctrlDown && !altDown && !shiftDown) {
+          if (InterlockedCompareExchange(&g_winDSwallowed, 1, 0) == 0) {
+            suppress_modifier_tap();
+            enqueue_event(EV_WIN_D);
+          }
+          return 1;
+        }
+        if (isUp && InterlockedExchange(&g_winDSwallowed, 0) != 0) {
+          return 1;
+        }
+      }
+      if (isUp && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN)) {
+        InterlockedExchange(&g_winDSwallowed, 0);
+      }
+    }
+
+    if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0) {
+      return CallNextHookEx(g_hook, nCode, wParam, lParam);
+    }
+
     LONG active = InterlockedCompareExchange(&g_altTabActive, 0, 0);
 
     /* Auto-unstuck guard if Alt keyup was swallowed by UAC / Lock Screen */
@@ -353,7 +457,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
     /* Ctrl+Alt+Tab: Windows sticky window switcher */
     if (kb->vkCode == VK_TAB && altDown && ctrlDown && !winDown) {
       if (isDown) {
-        suppress_alt_menu_activation();
+        suppress_modifier_tap();
         enqueue_event(shiftDown ? EV_CTRL_ALT_SHIFT_TAB : EV_CTRL_ALT_TAB);
         return 1;
       }
@@ -366,7 +470,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
     if (kb->vkCode == VK_TAB && altDown && !ctrlDown && !winDown) {
       if (isDown) {
         if (!active) {
-          suppress_alt_menu_activation();
+          suppress_modifier_tap();
         }
         InterlockedExchange(&g_altTabActive, 1);
         enqueue_event(shiftDown ? EV_ALT_SHIFT_TAB : EV_ALT_TAB);
@@ -505,6 +609,7 @@ static void CALLBACK win_event_proc(
 int main(int argc, char** argv) {
   g_mainThreadId = GetCurrentThreadId();
   InitializeCriticalSection(&g_cs);
+  SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
   g_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
   if (!g_evt) {
     DeleteCriticalSection(&g_cs);
@@ -552,7 +657,10 @@ int main(int argc, char** argv) {
       EnterCriticalSection(&g_cs);
       g_origTaskbarState = (LPARAM)msg.wParam;
       LeaveCriticalSection(&g_cs);
-      InterlockedExchange(&g_autoHideModified, 1);
+      if (msg.lParam != 0) {
+        InterlockedExchange(&g_autoHideModified, 1);
+      }
+      InterlockedExchange(&g_taskbarHiddenByUs, 1);
       InterlockedExchange(&g_taskbarDirty, 1);
       InterlockedExchange(&g_hideTaskbarGuard, 1);
       show_all_taskbars(SW_HIDE);
@@ -569,25 +677,22 @@ int main(int argc, char** argv) {
       EnterCriticalSection(&g_cs);
       g_origTaskbarState = (LPARAM)msg.wParam;
       LeaveCriticalSection(&g_cs);
-      LONG wasHidden = InterlockedExchange(&g_hideTaskbarGuard, 0);
-      InterlockedExchange(&g_autoHideModified, 1);
-      InterlockedExchange(&g_taskbarDirty, 1);
+      LONG wasHidden = InterlockedExchange(&g_hideTaskbarGuard, 0) | InterlockedExchange(&g_taskbarHiddenByUs, 0);
+      if (msg.lParam != 0) {
+        InterlockedExchange(&g_autoHideModified, 1);
+        InterlockedExchange(&g_taskbarDirty, 1);
+      } else {
+        InterlockedExchange(&g_autoHideModified, 0);
+        InterlockedExchange(&g_taskbarDirty, 0);
+      }
       if (wasHidden != 0) {
         show_all_taskbars(SW_SHOW);
       }
       continue;
     }
     if (msg.message == WM_APP_TASKBAR_RESTORE) {
-      if (g_trayTimerId) {
-        KillTimer(NULL, g_trayTimerId);
-        g_trayTimerId = 0;
-      }
-      LONG wasHidden = InterlockedExchange(&g_hideTaskbarGuard, 0);
       InterlockedExchange(&g_taskbarDirty, 0);
-      InterlockedExchange(&g_autoHideModified, 0);
-      if (wasHidden != 0) {
-        show_all_taskbars(SW_SHOW);
-      }
+      perform_taskbar_and_appbar_restore(0);
       continue;
     }
     if (msg.message == WM_TIMER && msg.hwnd == NULL && msg.wParam == g_trayTimerId) {

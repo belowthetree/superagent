@@ -179,6 +179,11 @@ export interface TaskbarStatus {
   message: string
 }
 
+export interface ShowDesktopState {
+  active: boolean
+  minimizedCount: number
+}
+
 export interface WindowManagerState {
   mode: LayoutMode
   enabled: boolean
@@ -342,6 +347,7 @@ export interface DeskBundleConfig {
   windowLayoutMode?: LayoutMode
   floatingProcesses?: string[]
   altTabTakeover?: boolean
+  winDTakeover?: boolean
   taskbarMode?: TaskbarMode
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown> }>
 }
@@ -352,6 +358,7 @@ export interface DeskPatchConfig {
   windowLayoutMode?: LayoutMode
   floatingProcesses?: string[]
   altTabTakeover?: boolean
+  winDTakeover?: boolean
   taskbarMode?: TaskbarMode
   activeLlmProvider?: string
   llmProviders?: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
@@ -365,6 +372,7 @@ export interface MergedDeskConfig {
   windowLayoutMode: LayoutMode
   floatingProcesses: string[]
   altTabTakeover: boolean
+  winDTakeover: boolean
   taskbarMode: TaskbarMode
   activeLlmProvider: string
   llmProviders: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>

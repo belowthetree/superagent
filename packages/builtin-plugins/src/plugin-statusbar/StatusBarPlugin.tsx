@@ -19,6 +19,7 @@ import {
   PanelBottom,
   PanelBottomOpen,
   Settings,
+  Power,
 } from 'lucide-react'
 import type {
   DesktopAttachStatus,
@@ -49,8 +50,10 @@ export interface StatusBarPluginProps {
   onToggleAttachDesktop: () => void
   onToggleTaskbarMode?: () => void
   onOpenSystemSettings?: () => void
+  onShowDesktop?: () => void
   onOpenHealth: () => void
   onRebootHost: () => void
+  onQuit?: () => void
 }
 
 const THEME_LABELS: Record<ThemePresetId, string> = {
@@ -80,8 +83,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   onToggleAttachDesktop,
   onToggleTaskbarMode,
   onOpenSystemSettings,
+  onShowDesktop,
   onOpenHealth,
   onRebootHost,
+  onQuit,
 }) => {
   const [clock, setClock] = useState(() => new Date())
 
@@ -128,13 +133,28 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
     >
       {/* Left: Brand & Quick Launchers */}
       <div className="flex items-center gap-2 min-w-0 shrink-0">
-        <div className="flex items-center gap-1.5 pr-2 border-r whitespace-nowrap shrink-0" style={{ borderColor: 'var(--desk-border)' }}>
-          <div
-            className="w-2.5 h-2.5 rounded-full shrink-0"
-            style={{ background: 'var(--desk-accent)', boxShadow: '0 0 10px var(--desk-accent)' }}
-          />
-          <span className="text-xs font-bold tracking-wide whitespace-nowrap">superagent</span>
-        </div>
+        {onShowDesktop ? (
+          <button
+            onClick={onShowDesktop}
+            className="flex items-center gap-1.5 pr-2 border-r whitespace-nowrap shrink-0 cursor-pointer hover:opacity-85 transition"
+            style={{ borderColor: 'var(--desk-border)' }}
+            title="回到智体桌面 / 还原窗口 (Win + D)"
+          >
+            <div
+              className="w-2.5 h-2.5 rounded-full shrink-0"
+              style={{ background: 'var(--desk-accent)', boxShadow: '0 0 10px var(--desk-accent)' }}
+            />
+            <span className="text-xs font-bold tracking-wide whitespace-nowrap">superagent</span>
+          </button>
+        ) : (
+          <div className="flex items-center gap-1.5 pr-2 border-r whitespace-nowrap shrink-0" style={{ borderColor: 'var(--desk-border)' }}>
+            <div
+              className="w-2.5 h-2.5 rounded-full shrink-0"
+              style={{ background: 'var(--desk-accent)', boxShadow: '0 0 10px var(--desk-accent)' }}
+            />
+            <span className="text-xs font-bold tracking-wide whitespace-nowrap">superagent</span>
+          </div>
+        )}
 
         <button
           onClick={onOpenLauncher}
@@ -318,6 +338,22 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         >
           {timeStr}
         </span>
+
+        {onQuit && (
+          <button
+            onClick={onQuit}
+            className="flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer hover:brightness-125 whitespace-nowrap shrink-0"
+            style={{
+              border: '1px solid rgba(248, 113, 113, 0.4)',
+              background: 'rgba(127, 29, 29, 0.28)',
+              color: '#fecaca',
+            }}
+            title="退出 superagent 并恢复系统设置"
+          >
+            <Power size={12} />
+            <span>退出</span>
+          </button>
+        )}
       </div>
     </header>
   )

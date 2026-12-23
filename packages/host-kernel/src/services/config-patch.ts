@@ -23,6 +23,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
   windowLayoutMode: 'free',
   floatingProcesses: ['ScreenClippingHost', 'SnippingTool', 'Taskmgr', 'CalculatorApp'],
   altTabTakeover: true,
+  winDTakeover: true,
   taskbarMode: 'immersive',
   plugins: {
     'plugin-wallpaper': { enabled: true, config: { style: 'aurora', showGridLines: true } },
@@ -261,6 +262,7 @@ export class ConfigPatchService extends Service {
       windowLayoutMode: patch.windowLayoutMode ?? bundle.windowLayoutMode ?? 'free',
       floatingProcesses: patch.floatingProcesses ?? bundle.floatingProcesses ?? ['ScreenClippingHost', 'SnippingTool', 'Taskmgr', 'CalculatorApp'],
       altTabTakeover: patch.altTabTakeover ?? bundle.altTabTakeover ?? true,
+      winDTakeover: patch.winDTakeover ?? bundle.winDTakeover ?? true,
       taskbarMode: patch.taskbarMode ?? bundle.taskbarMode ?? 'immersive',
       activeLlmProvider: patch.activeLlmProvider ?? 'mock-demo',
       llmProviders,

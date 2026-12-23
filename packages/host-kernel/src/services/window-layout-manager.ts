@@ -57,6 +57,10 @@ export class WindowLayoutManager {
     }
   }
 
+  suppressEventsFor(ms: number): void {
+    this.suppressUntil = Math.max(this.suppressUntil, Date.now() + ms)
+  }
+
   getMode(): LayoutMode {
     return this.mode
   }

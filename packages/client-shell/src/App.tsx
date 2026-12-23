@@ -511,8 +511,10 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           void rpc.invoke<TaskbarStatus>('os.toggleTaskbarMode').then((s) => s && setTaskbarStatus(s))
         }}
         onOpenSystemSettings={() => void rpc.invoke('os.launchApp', 'ms-settings:')}
+        onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
         onOpenHealth={() => void rpc.invoke('shell.openHealth')}
         onRebootHost={() => void rpc.invoke('shell.rebootHost')}
+        onQuit={() => void rpc.invoke('shell.quit')}
       />
     </div>
   )
@@ -692,6 +694,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             void rpc.invoke(st.attached ? 'os.detachDesktop' : 'os.attachDesktop')
           })
         }}
+        onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
         taskbarStatus={taskbarStatus}
         onSetTaskbarMode={(mode) => {
           void rpc.invoke<TaskbarStatus>('os.setTaskbarMode', mode).then((s) => s && setTaskbarStatus(s))

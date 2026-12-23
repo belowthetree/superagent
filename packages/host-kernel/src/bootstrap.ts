@@ -96,6 +96,8 @@ let overlayInteractive = false
 let activeOverlayView: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null = null
 let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
+let winDTakeover = true
+let shutdownCleaned = false
 let currentSnapActive = false
 let isQuitting = false
 let switcherController: WindowSwitcherController | null = null
@@ -514,6 +516,53 @@ function activatePanicHatch(): void {
   })
 }
 
+function performFullShutdownCleanup(): void {
+  if (shutdownCleaned) return
+  shutdownCleaned = true
+  try {
+    globalShortcut.unregisterAll()
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer)
+      watchdogTimer = null
+    }
+    clearWindowGuardTimers()
+    switcherController?.cancel()
+    layoutManager?.dispose()
+    const osb = hostCtx?.get('osBridge')
+    osb?.unregisterTopAppBar()
+    if (desktopWindow && !desktopWindow.isDestroyed()) {
+      osb?.detachFromDesktop(desktopWindow)
+    }
+    osb?.restoreTaskbarOnExit()
+    osb?.stopAltTabHook()
+    hostCtx?.get('sandboxHost')?.terminateAllTier2()
+  } catch (err) {
+    console.error('[bootstrap] Shutdown cleanup error:', err)
+  }
+}
+
+function handleShowSuperagentDesktop() {
+  if (panicActive) {
+    return { active: false, minimizedCount: 0 }
+  }
+  switcherController?.cancel()
+  toggleOverlayView(null)
+  layoutManager?.suppressEventsFor(600)
+  const state = hostCtx?.get('osBridge')?.toggleShowSuperagentDesktop() ?? { active: true, minimizedCount: 0 }
+  if (state.active) {
+    if (desktopWindow && !desktopWindow.isDestroyed()) {
+      desktopWindow.show()
+      desktopWindow.focus()
+      schedulePinDesktopBottom(30)
+    }
+    if (topbarWindow && !topbarWindow.isDestroyed() && !isSmokeTest) {
+      topbarWindow.showInactive()
+      scheduleEnforceTopbar(50)
+    }
+  }
+  return state
+}
+
 function exitPanicMode(): void {
   panicActive = false
   if (desktopWindow && !desktopWindow.isDestroyed()) {
@@ -655,6 +704,7 @@ async function bootHostKernel(): Promise<Context> {
   const mergedInit = await configPatch.getMerged()
   desktopLayerMode = mergedInit.desktopLayerMode ?? 'bottom-lock'
   taskbarMode = mergedInit.taskbarMode ?? 'immersive'
+  winDTakeover = mergedInit.winDTakeover ?? true
   osBridge.setFloatingProcesses(mergedInit.floatingProcesses ?? [])
 
   const wm = new WindowLayoutManager({
@@ -815,6 +865,7 @@ async function bootHostKernel(): Promise<Context> {
     exitPanicMode()
     return true
   })
+  gateway.expose('shell.showDesktop', () => handleShowSuperagentDesktop())
   gateway.expose('shell.quit', () => {
     isQuitting = true
     app.quit()
@@ -862,6 +913,8 @@ async function bootHostKernel(): Promise<Context> {
           void switcher.onAltTab(ev.shift)
         } else if (ev.type === 'ctrl-alt-tab') {
           void switcher.openSticky(ev.shift)
+        } else if (ev.type === 'win-d') {
+          handleShowSuperagentDesktop()
         } else if (ev.type === 'nav') {
           switcher.onNav(ev.dir)
         } else if (ev.type === 'confirm') {
@@ -885,7 +938,7 @@ async function bootHostKernel(): Promise<Context> {
           wm.handleWinEvent(ev)
         }
       },
-      { pauseAltTab: !merged.altTabTakeover }
+      { pauseAltTab: !merged.altTabTakeover, pauseWinD: !winDTakeover }
     )
   }
 
@@ -925,6 +978,12 @@ function refreshTrayMenu(): void {
       {
         label: '显示桌面 (Exit Panic)',
         click: () => exitPanicMode(),
+      },
+      {
+        label: '回到智体桌面 (Win+D)',
+        click: () => {
+          handleShowSuperagentDesktop()
+        },
       },
       {
         label: '呼出启动器 (Alt+Space)',
@@ -1152,6 +1211,8 @@ app.whenReady().then(async () => {
   // Boot host Cordis kernel FIRST so `plugin://` protocol and `cordis:rpc` are live
   // before the desktop/overlay renderers execute their initial mount requests.
   hostCtx = await bootHostKernel()
+  const preTakeoverAutoHide = isLivenessTest ? hostCtx.osBridge.isSystemTaskbarAutoHide() : false
+  const preTakeoverWa = isLivenessTest ? hostCtx.osBridge.getSystemWorkAreaPx() : null
   desktopWindow = createDesktopWindow()
   topbarWindow = createTopbarWindow()
   overlayWindow = createOverlayWindow()
@@ -1212,9 +1273,19 @@ app.whenReady().then(async () => {
           const expectedHeight = Math.round(d.bounds.height * sf)
           const expectedBottom = Math.round((d.bounds.y + d.bounds.height) * sf)
 
+          const waitUntil = async (fn: () => boolean, timeoutMs: number, intervalMs = 80): Promise<boolean> => {
+            const end = Date.now() + timeoutMs
+            while (Date.now() < end) {
+              if (fn()) return true
+              await new Promise((r) => setTimeout(r, intervalMs))
+            }
+            return fn()
+          }
+
+          await waitUntil(() => Boolean(osb && !osb.isPrimaryTaskbarVisible()), 1000)
           const dRect = desktopWindow && !desktopWindow.isDestroyed() ? osb?.getPhysicalWindowRect(desktopWindow) : null
           const tRect = topbarWindow && !topbarWindow.isDestroyed() ? osb?.getPhysicalWindowRect(topbarWindow) : null
-          const initialAutoHide = osb ? osb.getOriginalTaskbarAutoHide() : false
+          const mutationsDuringRun = osb ? osb.getActiveWindowsMutations() : null
           const immersiveHidden = osb ? !osb.isPrimaryTaskbarVisible() : false
           const immersiveWa = osb ? osb.getSystemWorkAreaPx() : null
           const immersiveWorkAreaBottom = immersiveWa ? immersiveWa.y + immersiveWa.h : null
@@ -1231,10 +1302,32 @@ app.whenReady().then(async () => {
           clearWindowGuardTimers()
           osb?.unregisterTopAppBar()
           osb?.restoreTaskbarOnExit()
-          await new Promise((r) => setTimeout(r, 350))
+          await waitUntil(() => {
+            if (!osb) return false
+            const wa = osb.getSystemWorkAreaPx()
+            const waOk = Boolean(
+              preTakeoverWa &&
+                wa &&
+                wa.x === preTakeoverWa.x &&
+                wa.y === preTakeoverWa.y &&
+                wa.w === preTakeoverWa.w &&
+                wa.h === preTakeoverWa.h
+            )
+            return osb.isPrimaryTaskbarVisible() && osb.isSystemTaskbarAutoHide() === preTakeoverAutoHide && waOk
+          }, 1500)
+          const mutationsAfterRestore = osb ? osb.getActiveWindowsMutations() : null
           const restoredVisible = osb ? osb.isPrimaryTaskbarVisible() : false
           const restoredAutoHide = osb ? osb.isSystemTaskbarAutoHide() : false
-          const restoredAutoHideMatchesOriginal = restoredAutoHide === initialAutoHide
+          const restoredAutoHideMatchesOriginal = restoredAutoHide === preTakeoverAutoHide
+          const restoredWa = osb ? osb.getSystemWorkAreaPx() : null
+          const restoredWorkAreaMatchesOriginal = Boolean(
+            preTakeoverWa &&
+              restoredWa &&
+              restoredWa.x === preTakeoverWa.x &&
+              restoredWa.y === preTakeoverWa.y &&
+              restoredWa.w === preTakeoverWa.w &&
+              restoredWa.h === preTakeoverWa.h
+          )
 
           ok = Boolean(
             dRect &&
@@ -1243,6 +1336,9 @@ app.whenReady().then(async () => {
               dRect.h === expectedHeight &&
               tRect.y === 0 &&
               tRect.w === dRect.w &&
+              mutationsDuringRun?.appBarRegistered === true &&
+              mutationsDuringRun?.taskbarHiddenByUs === true &&
+              mutationsDuringRun?.autoHideChangedByUs === !preTakeoverAutoHide &&
               immersiveHidden &&
               immersiveWa &&
               immersiveWa.y === tRect.h &&
@@ -1252,8 +1348,12 @@ app.whenReady().then(async () => {
               autohideFlag &&
               tRectAfterAutohide?.y === 0 &&
               dRectAfterAutohide?.y === 0 &&
+              mutationsAfterRestore?.appBarRegistered === false &&
+              mutationsAfterRestore?.taskbarHiddenByUs === false &&
+              mutationsAfterRestore?.autoHideChangedByUs === false &&
               restoredVisible &&
-              restoredAutoHideMatchesOriginal
+              restoredAutoHideMatchesOriginal &&
+              restoredWorkAreaMatchesOriginal
           )
           result = {
             liveness: ok ? 'PASSED' : 'FAILED',
@@ -1261,6 +1361,7 @@ app.whenReady().then(async () => {
             topbarPhysicalRect: tRect,
             expectedHeight,
             expectedBottom,
+            mutationsDuringRun,
             immersiveHidden,
             immersiveWa,
             immersiveWorkAreaBottom,
@@ -1268,9 +1369,13 @@ app.whenReady().then(async () => {
             autohideFlag,
             dRectAfterAutohide,
             tRectAfterAutohide,
+            mutationsAfterRestore,
             restoredVisible,
             restoredAutoHideMatchesOriginal,
-            initialAutoHide,
+            preTakeoverWa,
+            restoredWa,
+            restoredWorkAreaMatchesOriginal,
+            preTakeoverAutoHide,
             restoredAutoHide,
           }
         } catch (err) {
@@ -1280,10 +1385,7 @@ app.whenReady().then(async () => {
           }
           ok = false
         } finally {
-          clearWindowGuardTimers()
-          osb?.unregisterTopAppBar()
-          osb?.restoreTaskbarOnExit()
-          osb?.stopAltTabHook()
+          performFullShutdownCleanup()
           console.log(JSON.stringify(result, null, 2))
           isQuitting = true
           if (hostCtx) await hostCtx.fiber.dispose()
@@ -1294,15 +1396,22 @@ app.whenReady().then(async () => {
   }
 })
 
-app.on('will-quit', () => {
-  globalShortcut.unregisterAll()
-  if (watchdogTimer) clearTimeout(watchdogTimer)
-  clearWindowGuardTimers()
-  hostCtx?.get('osBridge')?.unregisterTopAppBar()
-  hostCtx?.get('osBridge')?.restoreTaskbarOnExit()
-  hostCtx?.get('osBridge')?.stopAltTabHook()
-  hostCtx?.get('sandboxHost')?.terminateAllTier2()
+app.on('before-quit', () => {
+  isQuitting = true
+  performFullShutdownCleanup()
 })
+
+app.on('will-quit', () => {
+  performFullShutdownCleanup()
+})
+
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
+  process.on(sig, () => {
+    isQuitting = true
+    performFullShutdownCleanup()
+    app.exit(0)
+  })
+}
 
 app.on('window-all-closed', () => {
   if (isQuitting || isSmokeTest) {

@@ -19,6 +19,7 @@ import {
   IpcGatewayService,
   OSBridgeService,
   WindowLayoutManager,
+  planShowDesktopToggle,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
 
@@ -157,6 +158,7 @@ describe('WindowLayoutManager orchestration', () => {
 
       const merged = await configPatch.getMerged()
       expect(merged.taskbarMode).toBe('immersive')
+      expect(merged.winDTakeover).toBe(true)
 
       await configPatch.applyPatch((p) => {
         p.taskbarMode = 'autohide'
@@ -172,6 +174,59 @@ describe('WindowLayoutManager orchestration', () => {
       expect(typeof st.autoHideActive).toBe('boolean')
       expect(typeof osBridge.isPrimaryTaskbarVisible()).toBe('boolean')
 
+      await ctx.fiber.dispose()
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('plans Win+D show-desktop toggle (minimize -> reverse restore -> focus desktop)', () => {
+    const visible = [
+      makeWin('10', 'managed', { isForeground: false }),
+      makeWin('20', 'managed', { isForeground: true }),
+      makeWin('30', 'managed', { isMinimized: true }),
+      makeWin('40', 'ignored', { isSuperagent: true }),
+    ]
+    const minPlan = planShowDesktopToggle(visible, [])
+    expect(minPlan.action).toBe('minimize')
+    expect(minPlan.hwnds).toEqual(['10', '20'])
+    expect(minPlan.prevForegroundHwnd).toBe('20')
+
+    // All external windows minimized -> restore in reverse order
+    const allMin = visible.map((w) => (w.isSuperagent ? w : { ...w, isMinimized: true }))
+    const resPlan = planShowDesktopToggle(allMin, minPlan.hwnds)
+    expect(resPlan.action).toBe('restore')
+    expect(resPlan.hwnds).toEqual(['20', '10'])
+
+    // Nothing minimized and nothing saved -> focus desktop only
+    const emptyPlan = planShowDesktopToggle(allMin, [])
+    expect(emptyPlan.action).toBe('focus-desktop')
+
+    // If a new external window is opened while in show-desktop state -> minimize it
+    const withNew = [...allMin, makeWin('50', 'managed', { isForeground: true })]
+    const nextMin = planShowDesktopToggle(withNew, minPlan.hwnds)
+    expect(nextMin.action).toBe('minimize')
+    expect(nextMin.hwnds).toEqual(['50'])
+  })
+
+  it('tracks active Windows mutations strictly and treats restoreTaskbarOnExit as a no-op without mutations', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-mutations-test-'))
+    try {
+      const ctx = new Context()
+      ctx.provide('hostDeps', {
+        userdataDir: dir,
+        repoRoot: dir,
+        sharedRuntimeDir: dir,
+      } satisfies HostRuntimeDeps)
+      new IpcGatewayService(ctx)
+      const osBridge = new OSBridgeService(ctx)
+
+      expect(osBridge.getActiveWindowsMutations()).toEqual({
+        appBarRegistered: false,
+        taskbarHiddenByUs: false,
+        autoHideChangedByUs: false,
+      })
+      expect(osBridge.restoreTaskbarOnExit()).toBe(false)
       await ctx.fiber.dispose()
     } finally {
       await fsp.rm(dir, { recursive: true, force: true })

@@ -29,6 +29,7 @@ export interface LauncherPluginProps {
   onToggleEditMode: () => void
   onOpenHealth: () => void
   onAttachToggle: () => void
+  onShowDesktop?: () => void
   taskbarStatus?: TaskbarStatus | null
   onSetTaskbarMode?: (mode: TaskbarMode) => void
 }
@@ -55,6 +56,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   onToggleEditMode,
   onOpenHealth,
   onAttachToggle,
+  onShowDesktop,
   taskbarStatus,
   onSetTaskbarMode,
 }) => {
@@ -129,6 +131,21 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
           onClose()
         },
       },
+      ...(onShowDesktop
+        ? [
+            {
+              id: 'cmd:show-desktop',
+              category: '桌面指令',
+              title: '回到智体桌面 / 还原窗口 (Win + D)',
+              subtitle: '最小化外部窗口回到智体桌面，再次触发按原样还原',
+              icon: <Monitor size={15} style={{ color: 'var(--desk-accent)' }} />,
+              run: () => {
+                onShowDesktop()
+                onClose()
+              },
+            },
+          ]
+        : []),
       {
         id: 'cmd:attach',
         category: '桌面指令',
@@ -207,7 +224,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     }
 
     return list.slice(0, 30)
-  }, [query, apps, windows, plugins, taskbarStatus, onClose, onLaunchApp, onFocusWindow, onOpenAiCreator, onOpenSwitcher, onToggleAltTabHook, onToggleEditMode, onOpenHealth, onAttachToggle, onSetTaskbarMode])
+  }, [query, apps, windows, plugins, taskbarStatus, onClose, onLaunchApp, onFocusWindow, onOpenAiCreator, onOpenSwitcher, onToggleAltTabHook, onToggleEditMode, onOpenHealth, onAttachToggle, onShowDesktop, onSetTaskbarMode])
 
   useEffect(() => {
     setActiveIndex(0)
