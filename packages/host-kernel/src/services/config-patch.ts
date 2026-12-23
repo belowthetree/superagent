@@ -4,6 +4,7 @@ import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import YAML from 'yaml'
 import {
+  DEFAULT_DWINDLE_CONFIG,
   DEFAULT_SCENE_GRAPH,
   SceneGraphSchema,
   isValidPluginId,
@@ -260,6 +261,11 @@ export class ConfigPatchService extends Service {
       desktopAttach: patch.desktopAttach ?? bundle.desktopAttach ?? 'manual',
       desktopLayerMode: patch.desktopLayerMode ?? bundle.desktopLayerMode ?? 'bottom-lock',
       windowLayoutMode: patch.windowLayoutMode ?? bundle.windowLayoutMode ?? 'free',
+      dwindle: {
+        ...DEFAULT_DWINDLE_CONFIG,
+        ...(bundle.dwindle ?? {}),
+        ...(patch.dwindle ?? {}),
+      },
       floatingProcesses: patch.floatingProcesses ?? bundle.floatingProcesses ?? ['ScreenClippingHost', 'SnippingTool', 'Taskmgr', 'CalculatorApp'],
       altTabTakeover: patch.altTabTakeover ?? bundle.altTabTakeover ?? true,
       winDTakeover: patch.winDTakeover ?? bundle.winDTakeover ?? true,

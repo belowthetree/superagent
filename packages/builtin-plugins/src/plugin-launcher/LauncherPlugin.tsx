@@ -30,6 +30,9 @@ export interface LauncherPluginProps {
   onOpenHealth: () => void
   onAttachToggle: () => void
   onShowDesktop?: () => void
+  onSetTilingMode?: () => void
+  onToggleSplit?: () => void
+  onToggleActiveFloating?: () => void
   taskbarStatus?: TaskbarStatus | null
   onSetTaskbarMode?: (mode: TaskbarMode) => void
 }
@@ -57,6 +60,9 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   onOpenHealth,
   onAttachToggle,
   onShowDesktop,
+  onSetTilingMode,
+  onToggleSplit,
+  onToggleActiveFloating,
   taskbarStatus,
   onSetTaskbarMode,
 }) => {
@@ -131,6 +137,51 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
           onClose()
         },
       },
+      ...(onSetTilingMode
+        ? [
+            {
+              id: 'cmd:wm-dwindle',
+              category: '桌面指令',
+              title: '切换为 Hyprland Dwindle 平铺模式',
+              subtitle: 'Win+方向键 / Alt+HJKL 切焦点 · Ctrl+Win+方向键 / Alt+Shift+HJKL 挪动 · Win+N 最小化 · Win+M 最大化 · Alt+R 翻转分割 · Alt+± 调比例',
+              icon: <Layers size={15} style={{ color: 'var(--desk-accent)' }} />,
+              run: () => {
+                onSetTilingMode()
+                onClose()
+              },
+            },
+          ]
+        : []),
+      ...(onToggleSplit
+        ? [
+            {
+              id: 'cmd:wm-toggle-split',
+              category: '桌面指令',
+              title: '翻转当前平铺分割方向 (Alt + R)',
+              subtitle: '在水平左右切分与垂直上下切分间切换',
+              icon: <Layers size={15} />,
+              run: () => {
+                onToggleSplit()
+                onClose()
+              },
+            },
+          ]
+        : []),
+      ...(onToggleActiveFloating
+        ? [
+            {
+              id: 'cmd:wm-toggle-floating',
+              category: '桌面指令',
+              title: '切换当前窗口浮动 / 平铺 (Alt + Shift + F)',
+              subtitle: '将当前聚焦窗口移出或重新纳入 Dwindle 平铺树',
+              icon: <AppWindow size={15} />,
+              run: () => {
+                onToggleActiveFloating()
+                onClose()
+              },
+            },
+          ]
+        : []),
       ...(onShowDesktop
         ? [
             {
@@ -224,7 +275,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     }
 
     return list.slice(0, 30)
-  }, [query, apps, windows, plugins, taskbarStatus, onClose, onLaunchApp, onFocusWindow, onOpenAiCreator, onOpenSwitcher, onToggleAltTabHook, onToggleEditMode, onOpenHealth, onAttachToggle, onShowDesktop, onSetTaskbarMode])
+  }, [query, apps, windows, plugins, taskbarStatus, onClose, onLaunchApp, onFocusWindow, onOpenAiCreator, onOpenSwitcher, onToggleAltTabHook, onToggleEditMode, onOpenHealth, onAttachToggle, onShowDesktop, onSetTilingMode, onToggleSplit, onToggleActiveFloating, onSetTaskbarMode])
 
   useEffect(() => {
     setActiveIndex(0)

@@ -20,6 +20,8 @@ import {
   PanelBottomOpen,
   Settings,
   Power,
+  SplitSquareHorizontal,
+  ChevronDown,
 } from 'lucide-react'
 import type {
   DesktopAttachStatus,
@@ -46,6 +48,7 @@ export interface StatusBarPluginProps {
   onToggleEditMode: () => void
   onChangeLayoutMode: (mode: LayoutMode) => void
   onRelayoutWindows?: () => void
+  onToggleSplit?: () => void
   onCycleTheme: () => void
   onToggleAttachDesktop: () => void
   onToggleTaskbarMode?: () => void
@@ -63,6 +66,13 @@ const THEME_LABELS: Record<ThemePresetId, string> = {
   'cyber-neon': '赛博霓虹',
 }
 
+const LAYOUT_MODES: Array<{ id: LayoutMode; shortLabel: string; label: string }> = [
+  { id: 'free', shortLabel: '自由', label: '自由窗口' },
+  { id: 'tiling', shortLabel: 'Dwindle', label: 'Dwindle 平铺' },
+  { id: 'grid', shortLabel: '网格', label: '网格布局' },
+  { id: 'monocle', shortLabel: '堆叠', label: '单窗堆叠' },
+]
+
 export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   editMode,
   layoutMode,
@@ -79,6 +89,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   onToggleEditMode,
   onChangeLayoutMode,
   onRelayoutWindows,
+  onToggleSplit,
   onCycleTheme,
   onToggleAttachDesktop,
   onToggleTaskbarMode,
@@ -97,15 +108,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
 
   const timeStr = clock.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 
-  const nextLayout = (): LayoutMode => {
-    if (layoutMode === 'free') return 'tiling'
-    if (layoutMode === 'tiling') return 'grid'
-    if (layoutMode === 'grid') return 'monocle'
-    return 'free'
-  }
-
-  const layoutLabel =
-    layoutMode === 'grid' ? '网格' : layoutMode === 'free' ? '自由' : layoutMode === 'tiling' ? '平铺' : '堆叠'
+  const layoutLabel = LAYOUT_MODES.find((m) => m.id === layoutMode)?.shortLabel ?? '自由'
+  const isLightTheme = themePreset === 'glass-light'
+  const selectBg = isLightTheme ? '#f8fafc' : '#0f172a'
+  const selectColor = isLightTheme ? '#0f172a' : '#f1f5f9'
 
   const layerLabel =
     attachStatus.mode === 'bottom-lock'
@@ -217,24 +223,58 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
 
       {/* Right: Layout / Theme / OS Layer / Health / Clock */}
       <div className="flex items-center gap-1.5 text-xs shrink-0 whitespace-nowrap">
-        <button
-          onClick={() => onChangeLayoutMode(nextLayout())}
-          className="flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer hover:brightness-110 whitespace-nowrap shrink-0"
+        <div
+          className="relative flex items-center gap-1 px-2 py-1 rounded-md hover:brightness-110 whitespace-nowrap shrink-0 focus-within:ring-1 focus-within:ring-[var(--desk-accent)]"
           style={{
             border: `1px solid ${layoutMode !== 'free' ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
             background: layoutMode !== 'free' ? 'var(--desk-accent-soft)' : 'rgba(148, 163, 184, 0.08)',
           }}
-          title="切换外部窗口与桌面布局模式 (free / tiling / grid / monocle)"
+          title="选择外部窗口与桌面布局模式 · Dwindle 专属快捷键: Win+方向键 / Alt+HJKL 切焦点 · Ctrl+Win+方向键 / Alt+Shift+HJKL 挪动窗口 · Win+N 最小化 · Win+M 最大化 · Alt+R 翻转分割 · Alt+± 调比例 · Alt+Shift+F 浮动"
         >
-          {layoutMode === 'grid' && <LayoutGrid size={12} />}
-          {layoutMode === 'free' && <Move size={12} />}
-          {layoutMode === 'tiling' && <Columns2 size={12} />}
-          {layoutMode === 'monocle' && <Maximize2 size={12} />}
-          <span>{layoutLabel}</span>
-          {wmState && wmState.enabled && wmState.managedCount > 0 && (
-            <span className="text-[10px] opacity-75 tabular-nums">({wmState.managedCount})</span>
-          )}
-        </button>
+          <span className="pointer-events-none flex items-center gap-1">
+            {layoutMode === 'grid' && <LayoutGrid size={12} />}
+            {layoutMode === 'free' && <Move size={12} />}
+            {layoutMode === 'tiling' && <Columns2 size={12} />}
+            {layoutMode === 'monocle' && <Maximize2 size={12} />}
+            <span>{layoutLabel}</span>
+            {wmState && wmState.enabled && wmState.managedCount > 0 && (
+              <span className="text-[10px] opacity-75 tabular-nums">({wmState.managedCount})</span>
+            )}
+            <ChevronDown size={11} className="opacity-70 shrink-0" />
+          </span>
+          <select
+            aria-label="窗口布局模式"
+            value={layoutMode}
+            onChange={(e) => onChangeLayoutMode(e.target.value as LayoutMode)}
+            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+            style={{
+              colorScheme: isLightTheme ? 'light' : 'dark',
+              backgroundColor: selectBg,
+              color: selectColor,
+            }}
+          >
+            {LAYOUT_MODES.map((m) => (
+              <option
+                key={m.id}
+                value={m.id}
+                style={{ backgroundColor: selectBg, color: selectColor }}
+              >
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {onToggleSplit && layoutMode === 'tiling' && (
+          <button
+            onClick={onToggleSplit}
+            className="p-1.5 rounded-md cursor-pointer hover:brightness-125 shrink-0"
+            style={{ border: '1px solid var(--desk-border)', background: 'rgba(148, 163, 184, 0.08)' }}
+            title="翻转当前平铺分割方向 (Alt + R)"
+          >
+            <SplitSquareHorizontal size={11} />
+          </button>
+        )}
 
         {onRelayoutWindows && layoutMode !== 'free' && (
           <button

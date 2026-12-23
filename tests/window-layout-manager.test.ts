@@ -4,6 +4,7 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
+  DwindleTree,
   computeBspTilingRects,
   computeGridWindowRects,
   computeGridZones,
@@ -251,5 +252,351 @@ describe('WindowLayoutManager orchestration', () => {
     } finally {
       await fsp.rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('Hyprland DwindleTree BSP engine', () => {
+  const WIDE: SimpleRect = { x: 0, y: 0, w: 1920, h: 1080 }
+
+  it('supports smartGaps for single window and dynamic aspect-ratio spiral splitting', () => {
+    const tree = new DwindleTree({ gapsIn: 8, gapsOut: 10, smartGaps: true, defaultSplitRatio: 0.5 })
+    tree.insert('a', null, WIDE)
+    // Single window fills full area with 0 gap
+    expect(tree.computeRects(WIDE)['a']).toEqual(WIDE)
+
+    // Wide 1920x1080 splits horizontally ('h')
+    tree.insert('b', 'a', WIDE)
+    const r2 = tree.computeRects(WIDE)
+    expect(r2.a.x).toBe(10)
+    expect(r2.a.y).toBe(10)
+    expect(r2.b.x).toBeGreaterThan(r2.a.x + r2.a.w)
+    expect(r2.a.h).toBe(r2.b.h)
+    expect(r2.a.w).toBeGreaterThan(0)
+    expect(r2.b.w).toBeLessThan(1000)
+
+    // Focused leaf 'b' is ~946x1060 (taller than wide) -> splits vertically ('v') while 'a' stays identical!
+    tree.insert('c', 'b', WIDE)
+    const r3 = tree.computeRects(WIDE)
+    expect(r3.a).toEqual(r2.a)
+    expect(r3.c.y).toBeGreaterThan(r3.b.y + r3.b.h)
+    expect(r3.b.w).toBe(r3.c.w)
+
+    // Focused leaf 'c' is ~946x526 (wider than tall) -> splits horizontally ('h') while 'a' and 'b' stay identical!
+    tree.insert('d', 'c', WIDE)
+    const r4 = tree.computeRects(WIDE)
+    expect(r4.a).toEqual(r3.a)
+    expect(r4.b).toEqual(r3.b)
+    expect(r4.d.x).toBeGreaterThan(r4.c.x + r4.c.w)
+
+    // Closing 'c' promotes sibling 'd' into 'c's parent rect without touching 'a' or 'b'
+    tree.remove('c')
+    const rAfterClose = tree.computeRects(WIDE)
+    expect(rAfterClose.a).toEqual(r3.a)
+    expect(rAfterClose.b).toEqual(r3.b)
+    expect(rAfterClose.d).toEqual(r3.c)
+  })
+
+  it('supports neighbor lookup, swap, togglesplit, resize clamping, and preselect', () => {
+    const tree = new DwindleTree({ gapsIn: 8, gapsOut: 10, smartGaps: true })
+    tree.insert('a', null, WIDE)
+    tree.insert('b', 'a', WIDE)
+    tree.insert('c', 'b', WIDE)
+
+    expect(tree.findNeighbor('a', 'r', WIDE)).toBe('b')
+    expect(tree.findNeighbor('b', 'd', WIDE)).toBe('c')
+    expect(tree.findNeighbor('c', 'u', WIDE)).toBe('b')
+    expect(tree.findNeighbor('c', 'l', WIDE)).toBe('a')
+
+    // Swap a <-> b in place
+    expect(tree.swapInDirection('a', 'r', WIDE)).toBe('b')
+    const swapped = tree.computeRects(WIDE)
+    expect(swapped.b.x).toBe(10)
+    expect(swapped.a.x).toBeGreaterThan(swapped.b.x)
+
+    // Toggle split on 'c' flips its parent (a/c vertical -> horizontal)
+    expect(tree.toggleSplit('c')).toBe(true)
+    const flipped = tree.computeRects(WIDE)
+    expect(flipped.a.y).toBe(flipped.c.y)
+    expect(flipped.c.x).toBeGreaterThan(flipped.a.x)
+
+    // Resize clamps cleanly to [0.15, 0.85]
+    for (let i = 0; i < 20; i++) tree.resizeSplit('b', 0.1)
+    const grown = tree.computeRects(WIDE)
+    expect(grown.b.w / WIDE.w).toBeGreaterThan(0.8)
+    expect(grown.b.w / WIDE.w).toBeLessThan(0.88)
+
+    // Preselect forces next split axis regardless of aspect ratio
+    tree.setPreselect('v')
+    tree.insert('e', 'b', WIDE)
+    const afterPre = tree.computeRects(WIDE)
+    expect(afterPre.e.y).toBeGreaterThan(afterPre.b.y + afterPre.b.h)
+    expect(tree.getPreselect()).toBeNull()
+  })
+
+  it('keeps Dwindle tile positions stable when MRU reorders listWindows and supports drag-to-swap', () => {
+    let windows: OsWindowInfo[] = [
+      makeWin('1', 'managed', { title: 'One', isForeground: true }),
+      makeWin('2', 'managed', { title: 'Two', isForeground: false }),
+      makeWin('3', 'managed', { title: 'Three', isForeground: false }),
+    ]
+    const lastRects = new Map<string, SimpleRect>()
+    const focused: string[] = []
+    const snaps: SnapPreviewState[] = []
+
+    const wm = new WindowLayoutManager({
+      listWindows: () => windows,
+      applyBatch: (placements) => {
+        for (const p of placements) lastRects.set(p.hwnd, p.rect)
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      focusWindow: (hwnd) => {
+        focused.push(hwnd)
+        return true
+      },
+      getWorkArea: () => WIDE,
+      emitState: () => undefined,
+      emitSnapPreview: (s) => snaps.push(s),
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+    })
+
+    wm.setMode('tiling')
+    const initial1 = { ...lastRects.get('1')! }
+    const initial2 = { ...lastRects.get('2')! }
+    const initial3 = { ...lastRects.get('3')! }
+
+    // Simulate Alt+Tab MRU reordering listWindows() -> zero jumping!
+    windows = [
+      makeWin('3', 'managed', { title: 'Three', isForeground: true }),
+      makeWin('2', 'managed', { title: 'Two', isForeground: false }),
+      makeWin('1', 'managed', { title: 'One', isForeground: false }),
+    ]
+    wm.relayout('mru-shuffle')
+    expect(lastRects.get('1')).toEqual(initial1)
+    expect(lastRects.get('2')).toEqual(initial2)
+    expect(lastRects.get('3')).toEqual(initial3)
+
+    // Hyprland directional focus from '3' -> left goes to '1'
+    expect(wm.moveFocus('l')).toBe('1')
+    expect(focused).toEqual(['1'])
+
+    // Drag '1' over '2' (no Shift) -> highlights swap zone and swaps their exact rects on drop
+    wm.handleWinEvent({ type: 'win-drag-start', hwnd: '1' })
+    wm.handleWinEvent({
+      type: 'win-drag-move',
+      hwnd: '1',
+      x: initial2.x + 20,
+      y: initial2.y + 20,
+      shift: false,
+    })
+    expect(snaps.at(-1)?.active).toBe(true)
+    expect(snaps.at(-1)?.zones.some((z) => z.id === 'swap:2')).toBe(true)
+
+    wm.handleWinEvent({
+      type: 'win-drag-end',
+      hwnd: '1',
+      x: initial2.x + 20,
+      y: initial2.y + 20,
+      shift: false,
+    })
+    expect(lastRects.get('1')).toEqual(initial2)
+    expect(lastRects.get('2')).toEqual(initial1)
+    expect(wm.getState().algorithm).toBe('dwindle')
+
+    wm.dispose()
+  })
+
+  it('supports 4-direction moveFocus in tiling mode and disables it outside tiling mode', () => {
+    const windows: OsWindowInfo[] = [
+      makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+      makeWin('2', 'managed', { title: 'TopRight', isForeground: false }),
+      makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
+    ]
+    const focused: string[] = []
+
+    const wm = new WindowLayoutManager({
+      listWindows: () => windows,
+      applyBatch: (placements) => ({ applied: placements.map((p) => p.hwnd), failed: [] }),
+      focusWindow: (hwnd) => {
+        focused.push(hwnd)
+        return true
+      },
+      getWorkArea: () => WIDE,
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+    })
+
+    wm.setMode('tiling')
+    expect(wm.moveFocus('r')).toBe('2')
+    expect(wm.moveFocus('d')).toBe('3')
+    expect(wm.moveFocus('u')).toBe('2')
+    expect(wm.moveFocus('l')).toBe('1')
+    expect(focused).toEqual(['2', '3', '2', '1'])
+
+    wm.setMode('free')
+    expect(wm.moveFocus('r')).toBeNull()
+    expect(wm.moveFocus('l')).toBeNull()
+    expect(wm.moveFocus('u')).toBeNull()
+    expect(wm.moveFocus('d')).toBeNull()
+    expect(focused).toEqual(['2', '3', '2', '1'])
+
+    wm.dispose()
+  })
+
+  it('supports consecutive 4-direction swapWindow keeping focusedHwnd tracked and disables outside tiling mode', () => {
+    const windows: OsWindowInfo[] = [
+      makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+      makeWin('2', 'managed', { title: 'TopRight', isForeground: false }),
+      makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
+    ]
+    const lastRects = new Map<string, SimpleRect>()
+
+    const wm = new WindowLayoutManager({
+      listWindows: () => windows,
+      applyBatch: (placements) => {
+        for (const p of placements) lastRects.set(p.hwnd, p.rect)
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      getWorkArea: () => WIDE,
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+    })
+
+    wm.setMode('tiling')
+    const slotLeft = { ...lastRects.get('1')! }
+    const slotTopRight = { ...lastRects.get('2')! }
+    const slotBottomRight = { ...lastRects.get('3')! }
+
+    expect(wm.swapWindow('r')).toBe(true)
+    expect(wm.getState().focusedHwnd).toBe('1')
+    expect(lastRects.get('1')).toEqual(slotTopRight)
+    expect(lastRects.get('2')).toEqual(slotLeft)
+
+    expect(wm.swapWindow('d')).toBe(true)
+    expect(wm.getState().focusedHwnd).toBe('1')
+    expect(lastRects.get('1')).toEqual(slotBottomRight)
+    expect(lastRects.get('3')).toEqual(slotTopRight)
+
+    expect(wm.swapWindow('u')).toBe(true)
+    expect(wm.getState().focusedHwnd).toBe('1')
+    expect(lastRects.get('1')).toEqual(slotTopRight)
+    expect(lastRects.get('3')).toEqual(slotBottomRight)
+
+    expect(wm.swapWindow('l')).toBe(true)
+    expect(wm.getState().focusedHwnd).toBe('1')
+    expect(lastRects.get('1')).toEqual(slotLeft)
+    expect(lastRects.get('2')).toEqual(slotTopRight)
+
+    wm.setMode('free')
+    expect(wm.swapWindow('r')).toBe(false)
+    expect(wm.swapWindow('l')).toBe(false)
+    expect(wm.swapWindow('u')).toBe(false)
+    expect(wm.swapWindow('d')).toBe(false)
+
+    wm.dispose()
+  })
+
+  it('supports tiling-exclusive minimizeActive and toggleMaximizeActive and disables all 4 actions outside tiling mode', () => {
+    let windows: OsWindowInfo[] = [
+      makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+      makeWin('2', 'managed', { title: 'TopRight', isForeground: false }),
+      makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
+    ]
+    const lastRects = new Map<string, SimpleRect>()
+    const minimized: string[] = []
+    const maximizedSet = new Set<string>()
+    const maximizedCalls: string[] = []
+    const restoredCalls: string[] = []
+    const focusedCalls: string[] = []
+
+    const wm = new WindowLayoutManager({
+      listWindows: () => windows,
+      applyBatch: (placements) => {
+        for (const p of placements) lastRects.set(p.hwnd, p.rect)
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      focusWindow: (hwnd) => {
+        focusedCalls.push(hwnd)
+        return true
+      },
+      minimizeWindow: (hwnd) => {
+        minimized.push(hwnd)
+        windows = windows.map((w) => (w.hwnd === hwnd ? { ...w, isMinimized: true, isForeground: false } : w))
+        return true
+      },
+      maximizeWindow: (hwnd) => {
+        maximizedSet.add(hwnd)
+        maximizedCalls.push(hwnd)
+        return true
+      },
+      restoreWindow: (hwnd) => {
+        maximizedSet.delete(hwnd)
+        restoredCalls.push(hwnd)
+        return true
+      },
+      isWindowMaximized: (hwnd) => maximizedSet.has(hwnd),
+      getWorkArea: () => WIDE,
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+    })
+
+    wm.setMode('tiling')
+    const slotLeft = { ...lastRects.get('1')! }
+    const slotTopRight = { ...lastRects.get('2')! }
+    const slotBottomRight = { ...lastRects.get('3')! }
+
+    // Maximize '1'
+    expect(wm.toggleMaximizeActive()).toBe(true)
+    expect(maximizedCalls).toEqual(['1'])
+    expect(wm.getState().maximizedHwnd).toBe('1')
+
+    // Background relayout must not overwrite/unmaximize '1'
+    lastRects.delete('1')
+    wm.relayout('bg-event')
+    expect(lastRects.has('1')).toBe(false)
+    expect(wm.getState().maximizedHwnd).toBe('1')
+
+    // Toggle maximize off restores '1' and re-tiles exact slots
+    expect(wm.toggleMaximizeActive()).toBe(true)
+    expect(restoredCalls).toEqual(['1'])
+    expect(wm.getState().maximizedHwnd).toBeUndefined()
+    expect(lastRects.get('1')).toEqual(slotLeft)
+    expect(lastRects.get('2')).toEqual(slotTopRight)
+    expect(lastRects.get('3')).toEqual(slotBottomRight)
+
+    // Minimize '1' removes it from tree, expands remaining tiles, and moves focus to neighbor '2'
+    expect(wm.minimizeActive()).toBe(true)
+    expect(minimized).toEqual(['1'])
+    expect(focusedCalls.at(-1)).toBe('2')
+    expect(wm.getState().focusedHwnd).toBe('2')
+    expect(lastRects.get('2')!.w).toBeGreaterThan(slotTopRight.w)
+    expect(lastRects.get('3')!.w).toBeGreaterThan(slotBottomRight.w)
+
+    // All 4 shortcut actions are disabled outside 'tiling' mode ('free', 'grid', 'monocle')
+    for (const nonTiling of ['free', 'grid', 'monocle'] as const) {
+      wm.setMode(nonTiling)
+      const prevMax = maximizedCalls.length
+      const prevMin = minimized.length
+      const prevFocus = focusedCalls.length
+      expect(wm.moveFocus('r')).toBeNull()
+      expect(wm.swapWindow('r')).toBe(false)
+      expect(wm.minimizeActive()).toBe(false)
+      expect(wm.toggleMaximizeActive()).toBe(false)
+      expect(maximizedCalls.length).toBe(prevMax)
+      expect(minimized.length).toBe(prevMin)
+      expect(focusedCalls.length).toBe(prevFocus)
+    }
+
+    wm.dispose()
   })
 })

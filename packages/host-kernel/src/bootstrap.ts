@@ -19,10 +19,13 @@ import { Context } from '@deepseek-ai/cordis'
 import {
   THEME_PRESETS,
   type DesktopLayerMode,
+  type DwindleConfig,
+  type HyprDirection,
   type LayoutMode,
   type PluginRect,
   type RecoverySnapshot,
   type SnapPreviewState,
+  type SplitAxis,
   type TaskbarMode,
   type ThemeTokens,
 } from '@superagent/shared'
@@ -102,6 +105,61 @@ let currentSnapActive = false
 let isQuitting = false
 let switcherController: WindowSwitcherController | null = null
 let layoutManager: WindowLayoutManager | null = null
+let tilingHotkeyDisposers: Array<() => void> = []
+
+function clearTilingHotkeys(): void {
+  hostCtx?.get('osBridge')?.setTilingWinHotkeysEnabled(false)
+  while (tilingHotkeyDisposers.length > 0) {
+    const dispose = tilingHotkeyDisposers.pop()
+    try {
+      dispose?.()
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function syncTilingHotkeys(mode: LayoutMode): void {
+  clearTilingHotkeys()
+  if (mode !== 'tiling' || isSmokeTest || panicActive) return
+  const osb = hostCtx?.get('osBridge')
+  const wm = layoutManager
+  if (!osb || !wm) return
+
+  const bindings: Array<[string, () => void]> = [
+    ['Alt+H', () => wm.moveFocus('l')],
+    ['Alt+J', () => wm.moveFocus('d')],
+    ['Alt+K', () => wm.moveFocus('u')],
+    ['Alt+L', () => wm.moveFocus('r')],
+    ['Alt+Shift+H', () => wm.swapWindow('l')],
+    ['Alt+Shift+J', () => wm.swapWindow('d')],
+    ['Alt+Shift+K', () => wm.swapWindow('u')],
+    ['Alt+Shift+L', () => wm.swapWindow('r')],
+    ['Alt+R', () => wm.toggleSplit()],
+    ['Alt+Shift+F', () => wm.toggleActiveFloating()],
+    ['Alt+=', () => wm.resizeActive(0.05)],
+    ['Alt+-', () => wm.resizeActive(-0.05)],
+  ]
+  if (process.platform === 'win32') {
+    osb.setTilingWinHotkeysEnabled(true)
+  } else {
+    bindings.push(
+      ['Super+Left', () => wm.moveFocus('l')],
+      ['Super+Right', () => wm.moveFocus('r')],
+      ['Super+Up', () => wm.moveFocus('u')],
+      ['Super+Down', () => wm.moveFocus('d')],
+      ['CommandOrControl+Super+Left', () => wm.swapWindow('l')],
+      ['CommandOrControl+Super+Right', () => wm.swapWindow('r')],
+      ['CommandOrControl+Super+Up', () => wm.swapWindow('u')],
+      ['CommandOrControl+Super+Down', () => wm.swapWindow('d')],
+      ['Super+N', () => wm.minimizeActive()],
+      ['Super+M', () => wm.toggleMaximizeActive()]
+    )
+  }
+  for (const [accel, fn] of bindings) {
+    tilingHotkeyDisposers.push(osb.registerHotkey(accel, fn))
+  }
+}
 
 function loadWindowUrl(win: BrowserWindow, role: 'desktop' | 'topbar' | 'overlay' | 'recovery'): void {
   const devUrl = process.env.ELECTRON_RENDERER_URL
@@ -486,6 +544,7 @@ function activatePanicHatch(): void {
   console.warn('[bootstrap] PANIC HATCH activated (Ctrl+Alt+Shift+Esc)')
   try {
     clearWindowGuardTimers()
+    clearTilingHotkeys()
     hostCtx?.get('osBridge')?.unregisterTopAppBar()
     hostCtx?.get('osBridge')?.restoreTaskbarOnExit()
     hostCtx?.get('osBridge')?.stopAltTabHook()
@@ -526,6 +585,7 @@ function performFullShutdownCleanup(): void {
       watchdogTimer = null
     }
     clearWindowGuardTimers()
+    clearTilingHotkeys()
     switcherController?.cancel()
     layoutManager?.dispose()
     const osb = hostCtx?.get('osBridge')
@@ -710,21 +770,46 @@ async function bootHostKernel(): Promise<Context> {
   const wm = new WindowLayoutManager({
     listWindows: () => osBridge.listOpenWindows(),
     applyBatch: (placements) => osBridge.applyWindowRectsBatch(placements),
+    focusWindow: (hwnd) => osBridge.focusWindow(hwnd),
+    minimizeWindow: (hwnd) => osBridge.minimizeWindow(hwnd),
+    maximizeWindow: (hwnd) => osBridge.maximizeWindow(hwnd),
+    restoreWindow: (hwnd) => osBridge.restoreWindow(hwnd),
+    isWindowMaximized: (hwnd) => osBridge.isWindowMaximized(hwnd),
+    dwindleConfig: mergedInit.dwindle,
     getWorkArea: () => {
+      // Return physical pixels so DeferWindowPos/SetWindowPos and GetCursorPos() match on high-DPI displays
       const { bounds, workArea } = screen.getPrimaryDisplay()
-      const effectiveTop = Math.max(workArea.y, bounds.y + TOPBAR_HEIGHT)
-      const effectiveBottom = taskbarMode === 'immersive' ? bounds.y + bounds.height : workArea.y + workArea.height
+      const sf = screen.getPrimaryDisplay().scaleFactor || 1
+      const effectiveTopDip = Math.max(workArea.y, bounds.y + TOPBAR_HEIGHT)
+      const effectiveBottomDip =
+        taskbarMode === 'immersive' ? bounds.y + bounds.height : workArea.y + workArea.height
+      const xDip = taskbarMode === 'immersive' ? bounds.x : workArea.x
+      const wDip = taskbarMode === 'immersive' ? bounds.width : workArea.width
       return {
-        x: taskbarMode === 'immersive' ? bounds.x : workArea.x,
-        y: effectiveTop,
-        w: taskbarMode === 'immersive' ? bounds.width : workArea.width,
-        h: Math.max(240, effectiveBottom - effectiveTop),
+        x: Math.round(xDip * sf),
+        y: Math.round(effectiveTopDip * sf),
+        w: Math.max(320, Math.round(wDip * sf)),
+        h: Math.max(240, Math.round((effectiveBottomDip - effectiveTopDip) * sf)),
       }
     },
     emitState: (state) => gateway.broadcast('wm:state', state),
     emitSnapPreview: (snap) => {
       applySnapOverlayVisibility(snap)
-      gateway.broadcast('snap:preview', snap)
+      // Convert physical-pixel zones back to DIP/CSS pixels for overlayWindow
+      const sf = screen.getPrimaryDisplay().scaleFactor || 1
+      const dipSnap: SnapPreviewState = {
+        ...snap,
+        zones: snap.zones.map((z) => ({
+          ...z,
+          rect: {
+            x: Math.round(z.rect.x / sf),
+            y: Math.round(z.rect.y / sf),
+            w: Math.round(z.rect.w / sf),
+            h: Math.round(z.rect.h / sf),
+          },
+        })),
+      }
+      gateway.broadcast('snap:preview', dipSnap)
     },
     pinDesktopToBottom: () => {
       if (desktopWindow && !desktopWindow.isDestroyed() && desktopLayerMode === 'bottom-lock' && !isSmokeTest) {
@@ -735,7 +820,10 @@ async function bootHostKernel(): Promise<Context> {
     initialMode: mergedInit.windowLayoutMode ?? 'free',
   })
   layoutManager = wm
-  ctx.effect(() => () => wm.dispose(), 'bootstrap:window-layout-manager')
+  ctx.effect(() => () => {
+    clearTilingHotkeys()
+    wm.dispose()
+  }, 'bootstrap:window-layout-manager')
 
   const applyDesktopLayerMode = async (mode: DesktopLayerMode) => {
     desktopLayerMode = mode
@@ -766,6 +854,7 @@ async function bootHostKernel(): Promise<Context> {
   gateway.expose('wm.getState', () => wm.getState())
   gateway.expose('wm.setMode', async (mode: LayoutMode) => {
     const st = wm.setMode(mode)
+    syncTilingHotkeys(mode)
     await configPatch.applyPatch((p) => {
       p.windowLayoutMode = mode
       return p
@@ -775,6 +864,23 @@ async function bootHostKernel(): Promise<Context> {
   })
   gateway.expose('wm.relayout', () => wm.relayout('manual'))
   gateway.expose('wm.toggleFloating', (hwnd: string) => wm.toggleFloating(hwnd))
+  gateway.expose('wm.toggleActiveFloating', () => wm.toggleActiveFloating())
+  gateway.expose('wm.moveFocus', (dir: HyprDirection) => wm.moveFocus(dir))
+  gateway.expose('wm.swapWindow', (dir: HyprDirection) => wm.swapWindow(dir))
+  gateway.expose('wm.toggleSplit', (hwnd?: string) => wm.toggleSplit(hwnd))
+  gateway.expose('wm.resizeActive', (delta: number, hwnd?: string) => wm.resizeActive(Number(delta), hwnd))
+  gateway.expose('wm.minimizeActive', () => wm.minimizeActive())
+  gateway.expose('wm.toggleMaximizeActive', () => wm.toggleMaximizeActive())
+  gateway.expose('wm.preselectSplit', (axis: SplitAxis | null) => wm.preselectSplit(axis))
+  gateway.expose('wm.getTreeSnapshot', () => wm.getTreeSnapshot())
+  gateway.expose('wm.updateDwindleConfig', async (partial: Partial<DwindleConfig>) => {
+    const st = wm.updateDwindleConfig(partial)
+    await configPatch.applyPatch((p) => {
+      p.dwindle = { ...(p.dwindle ?? {}), ...partial }
+      return p
+    })
+    return st
+  })
   gateway.expose('wm.getDesktopLayerMode', () => desktopLayerMode)
   gateway.expose('wm.setDesktopLayerMode', (mode: DesktopLayerMode) => applyDesktopLayerMode(mode))
   gateway.expose('wm.cycleDesktopLayer', () => {
@@ -915,6 +1021,14 @@ async function bootHostKernel(): Promise<Context> {
           void switcher.openSticky(ev.shift)
         } else if (ev.type === 'win-d') {
           handleShowSuperagentDesktop()
+        } else if (ev.type === 'win-arrow') {
+          wm.moveFocus(ev.dir)
+        } else if (ev.type === 'ctrl-win-arrow') {
+          wm.swapWindow(ev.dir)
+        } else if (ev.type === 'win-n') {
+          wm.minimizeActive()
+        } else if (ev.type === 'win-m') {
+          wm.toggleMaximizeActive()
         } else if (ev.type === 'nav') {
           switcher.onNav(ev.dir)
         } else if (ev.type === 'confirm') {
@@ -940,6 +1054,10 @@ async function bootHostKernel(): Promise<Context> {
       },
       { pauseAltTab: !merged.altTabTakeover, pauseWinD: !winDTakeover }
     )
+  }
+
+  if (!isSmokeTest) {
+    syncTilingHotkeys(wm.getMode())
   }
 
   return ctx

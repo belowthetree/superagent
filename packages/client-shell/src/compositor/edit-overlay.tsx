@@ -10,6 +10,8 @@ import {
   Columns2,
   LayoutGrid,
   Move,
+  Maximize2,
+  ChevronDown,
   Plus,
 } from 'lucide-react'
 import {
@@ -47,6 +49,13 @@ const PRESET_LIST: Array<{ id: ThemePresetId; name: string }> = [
   { id: 'glass-light', name: '浅色毛玻璃' },
   { id: 'pixel-retro', name: '像素复古' },
   { id: 'cyber-neon', name: '赛博霓虹' },
+]
+
+const LAYOUT_MODES: Array<{ id: LayoutMode; label: string }> = [
+  { id: 'free', label: '自由窗口' },
+  { id: 'tiling', label: 'Dwindle 平铺' },
+  { id: 'grid', label: '网格布局' },
+  { id: 'monocle', label: '单窗堆叠' },
 ]
 
 export const EditInspector: React.FC<EditInspectorProps> = ({
@@ -119,6 +128,10 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 
   const widgetPlugins = plugins.filter((p) => p.manifest.tier === 1 || p.manifest.tier === 2)
   const schemaEntries = Object.entries(selectedPlugin?.manifest.propsSchema ?? {})
+  const isLightTheme = scene.theme.presetId === 'glass-light'
+  const selectBg = isLightTheme ? '#f8fafc' : '#0f172a'
+  const selectColor = isLightTheme ? '#0f172a' : '#f1f5f9'
+  const activeLayoutLabel = LAYOUT_MODES.find((m) => m.id === scene.layoutMode)?.label ?? '自由窗口'
 
   return (
     <aside
@@ -146,29 +159,49 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
         </button>
       </div>
 
-      {/* Layout Mode quick switch */}
-      <div className="px-4 py-2.5 border-b flex items-center gap-1.5" style={{ borderColor: 'var(--desk-border)' }}>
-        {([
-          { id: 'grid', label: '网格磁吸', Icon: LayoutGrid },
-          { id: 'free', label: '自由坐标', Icon: Move },
-          { id: 'tiling', label: '自动平铺', Icon: Columns2 },
-        ] as const).map(({ id, label, Icon }) => {
-          const active = scene.layoutMode === id
-          return (
-            <button
-              key={id}
-              onClick={() => onChangeLayoutMode(id)}
-              className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded-lg text-[11px] cursor-pointer"
-              style={{
-                background: active ? 'var(--desk-accent-soft)' : 'rgba(148,163,184,0.08)',
-                border: `1px solid ${active ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
-                color: active ? 'var(--desk-accent)' : 'var(--desk-text-primary)',
-              }}
-            >
-              <Icon size={12} /> {label}
-            </button>
-          )
-        })}
+      {/* Layout Mode dropdown */}
+      <div className="px-4 py-2.5 border-b flex items-center justify-between gap-2" style={{ borderColor: 'var(--desk-border)' }}>
+        <span className="text-[11px] shrink-0" style={{ color: 'var(--desk-text-secondary)' }}>
+          窗口布局模式
+        </span>
+        <div
+          className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] hover:brightness-110 focus-within:ring-1 focus-within:ring-[var(--desk-accent)]"
+          style={{
+            background: scene.layoutMode !== 'free' ? 'var(--desk-accent-soft)' : 'rgba(148,163,184,0.08)',
+            border: `1px solid ${scene.layoutMode !== 'free' ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
+            color: scene.layoutMode !== 'free' ? 'var(--desk-accent)' : 'var(--desk-text-primary)',
+          }}
+        >
+          <span className="pointer-events-none flex items-center gap-1.5">
+            {scene.layoutMode === 'grid' && <LayoutGrid size={12} />}
+            {scene.layoutMode === 'free' && <Move size={12} />}
+            {scene.layoutMode === 'tiling' && <Columns2 size={12} />}
+            {scene.layoutMode === 'monocle' && <Maximize2 size={12} />}
+            <span>{activeLayoutLabel}</span>
+            <ChevronDown size={11} className="opacity-70 shrink-0" />
+          </span>
+          <select
+            aria-label="窗口布局模式"
+            value={scene.layoutMode}
+            onChange={(e) => onChangeLayoutMode(e.target.value as LayoutMode)}
+            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+            style={{
+              colorScheme: isLightTheme ? 'light' : 'dark',
+              backgroundColor: selectBg,
+              color: selectColor,
+            }}
+          >
+            {LAYOUT_MODES.map((m) => (
+              <option
+                key={m.id}
+                value={m.id}
+                style={{ backgroundColor: selectBg, color: selectColor }}
+              >
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {/* Tabs */}

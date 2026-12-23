@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifest'
 import type { LayoutMode, SnapZone, ThemeTokens } from './scene-schema'
+import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 
 export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery'
 
@@ -190,6 +191,13 @@ export interface WindowManagerState {
   managedCount: number
   floatingHwnds: string[]
   lastAction?: string
+  algorithm?: 'dwindle' | 'grid' | 'monocle' | 'free'
+  focusedHwnd?: string
+  maximizedHwnd?: string
+  preselectAxis?: SplitAxis | null
+  gapsIn?: number
+  gapsOut?: number
+  smartGaps?: boolean
 }
 
 export interface SnapPreviewState {
@@ -345,6 +353,7 @@ export interface DeskBundleConfig {
   desktopAttach: 'auto' | 'manual'
   desktopLayerMode?: DesktopLayerMode
   windowLayoutMode?: LayoutMode
+  dwindle?: Partial<DwindleConfig>
   floatingProcesses?: string[]
   altTabTakeover?: boolean
   winDTakeover?: boolean
@@ -356,6 +365,7 @@ export interface DeskPatchConfig {
   desktopAttach?: 'auto' | 'manual'
   desktopLayerMode?: DesktopLayerMode
   windowLayoutMode?: LayoutMode
+  dwindle?: Partial<DwindleConfig>
   floatingProcesses?: string[]
   altTabTakeover?: boolean
   winDTakeover?: boolean
@@ -370,6 +380,7 @@ export interface MergedDeskConfig {
   desktopAttach: 'auto' | 'manual'
   desktopLayerMode: DesktopLayerMode
   windowLayoutMode: LayoutMode
+  dwindle: DwindleConfig
   floatingProcesses: string[]
   altTabTakeover: boolean
   winDTakeover: boolean

@@ -398,7 +398,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           selectedPlugin={selectedPlugin}
           rpc={rpc}
           onClose={() => store.setEditMode(false)}
-          onChangeLayoutMode={store.setLayoutMode}
+          onChangeLayoutMode={(mode) => {
+            store.setLayoutMode(mode)
+            void rpc.invoke('wm.setMode', mode)
+          }}
           onSetThemePreset={store.setThemePreset}
           onUpdateThemeToken={store.updateThemeToken}
           onUpdateNodeProp={store.updateNodeProp}
@@ -503,6 +506,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           void rpc.invoke('wm.setMode', mode)
         }}
         onRelayoutWindows={() => void rpc.invoke('wm.relayout')}
+        onToggleSplit={() => void rpc.invoke('wm.toggleSplit')}
         onCycleTheme={() => void rpc.invoke('shell.cycleTheme')}
         onToggleAttachDesktop={() => {
           void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer').then((s) => s && setAttachStatus(s))
@@ -695,6 +699,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           })
         }}
         onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
+        onSetTilingMode={() => void rpc.invoke('wm.setMode', 'tiling')}
+        onToggleSplit={() => void rpc.invoke('wm.toggleSplit')}
+        onToggleActiveFloating={() => void rpc.invoke('wm.toggleActiveFloating')}
         taskbarStatus={taskbarStatus}
         onSetTaskbarMode={(mode) => {
           void rpc.invoke<TaskbarStatus>('os.setTaskbarMode', mode).then((s) => s && setTaskbarStatus(s))

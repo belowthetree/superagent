@@ -8,6 +8,7 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import type {
   AltTabHookStatus,
   DesktopAttachStatus,
+  HyprDirection,
   OsAppInfo,
   OsWindowInfo,
   ShowDesktopState,
@@ -30,6 +31,10 @@ export type AltTabHookEvent =
   | { type: 'alt-tab'; shift: boolean }
   | { type: 'ctrl-alt-tab'; shift: boolean }
   | { type: 'win-d' }
+  | { type: 'win-arrow'; dir: HyprDirection }
+  | { type: 'ctrl-win-arrow'; dir: HyprDirection }
+  | { type: 'win-n' }
+  | { type: 'win-m' }
   | { type: 'alt-release' }
   | { type: 'confirm' }
   | { type: 'close-selected' }
@@ -164,7 +169,9 @@ const HWND_BOTTOM = 1
 const HWND_TOPMOST = -1
 const SMTO_NORMAL = 0x0000
 const SW_HIDE = 0
+const SW_MAXIMIZE = 3
 const SW_SHOW = 5
+const SW_MINIMIZE = 6
 const SW_SHOWMINNOACTIVE = 7
 const SW_RESTORE = 9
 const WM_CLOSE = 0x0010
@@ -260,6 +267,7 @@ export class OSBridgeService extends Service {
     prevForegroundHwnd: null,
   }
   private readonly winDState: { enabled: boolean } = { enabled: true }
+  private readonly tilingWinState: { enabled: boolean } = { enabled: false }
   private readonly mruState: { order: string[]; minimized: Set<string> } = {
     order: [],
     minimized: new Set(),
@@ -1811,6 +1819,59 @@ export class OSBridgeService extends Service {
     }
   }
 
+  minimizeWindow(hwndStr: string): boolean {
+    const w32 = this.loadWin32()
+    if (!w32) return false
+    try {
+      const hwnd = BigInt(hwndStr)
+      if (!w32.IsWindow(hwnd)) return false
+      const ok = Boolean(w32.ShowWindow(hwnd, SW_MINIMIZE))
+      this.recordWindowMinimized(hwndStr)
+      return ok || Boolean(w32.IsIconic(hwnd))
+    } catch {
+      return false
+    }
+  }
+
+  maximizeWindow(hwndStr: string): boolean {
+    const w32 = this.loadWin32()
+    if (!w32) return false
+    try {
+      const hwnd = BigInt(hwndStr)
+      if (!w32.IsWindow(hwnd)) return false
+      w32.ShowWindow(hwnd, SW_MAXIMIZE)
+      this.focusWindow(hwndStr)
+      return Boolean(w32.IsZoomed(hwnd))
+    } catch {
+      return false
+    }
+  }
+
+  restoreWindow(hwndStr: string): boolean {
+    const w32 = this.loadWin32()
+    if (!w32) return false
+    try {
+      const hwnd = BigInt(hwndStr)
+      if (!w32.IsWindow(hwnd)) return false
+      const ok = Boolean(w32.ShowWindow(hwnd, SW_RESTORE))
+      this.recordWindowRestored(hwndStr)
+      return ok
+    } catch {
+      return false
+    }
+  }
+
+  isWindowMaximized(hwndStr: string): boolean {
+    const w32 = this.loadWin32()
+    if (!w32) return false
+    try {
+      const hwnd = BigInt(hwndStr)
+      return Boolean(w32.IsWindow(hwnd) && w32.IsZoomed(hwnd))
+    } catch {
+      return false
+    }
+  }
+
   // ---- Alt+Tab Low-Level Hook Helper Process ----
   getAltTabHookStatus(): AltTabHookStatus {
     return {
@@ -1839,10 +1900,16 @@ export class OSBridgeService extends Service {
 
   private syncHookAuxiliaryState(): void {
     this.sendHookCmd(this.winDState.enabled ? 'wind-resume' : 'wind-pause')
+    this.sendHookCmd(this.tilingWinState.enabled ? 'tiling-resume' : 'tiling-pause')
     if (this.appBarState.registeredHwnd !== 0n) {
       this.sendHookCmd(`appbar-track ${this.appBarState.registeredHwnd.toString()}`)
     }
     this.syncTaskbarHookTracking()
+  }
+
+  setTilingWinHotkeysEnabled(enabled: boolean): void {
+    this.tilingWinState.enabled = enabled
+    this.sendHookCmd(enabled ? 'tiling-resume' : 'tiling-pause')
   }
 
   startAltTabHook(
