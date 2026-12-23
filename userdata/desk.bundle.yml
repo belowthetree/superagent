@@ -2,6 +2,7 @@
 version: 1
 desktopAttach: manual
 altTabTakeover: true
+taskbarMode: immersive
 plugins:
   plugin-wallpaper:
     enabled: true

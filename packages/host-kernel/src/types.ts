@@ -43,6 +43,7 @@ export interface HostRuntimeDeps {
   sandboxPreloadPath?: string
   nativeHookPath?: string
   getDesktopWindow?: () => Electron.BrowserWindow | null
+  getTopbarWindow?: () => Electron.BrowserWindow | null
   getOverlayWindow?: () => Electron.BrowserWindow | null
   getAllWindows?: () => Electron.BrowserWindow[]
   toggleOverlayView?: (view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null, targetPluginId?: string) => void

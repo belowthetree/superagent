@@ -1,8 +1,8 @@
 import { z } from 'zod'
 import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifest'
-import type { ThemeTokens } from './scene-schema'
+import type { LayoutMode, SnapZone, ThemeTokens } from './scene-schema'
 
-export type WindowRole = 'desktop' | 'overlay' | 'recovery'
+export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery'
 
 export interface RpcRequest {
   id: string
@@ -158,9 +158,41 @@ export interface OsWindowInfo {
   processName?: string
   exePath?: string
   iconDataUrl?: string
+  windowClass?: string
+  windowRole?: 'managed' | 'floating' | 'ignored'
   isMinimized?: boolean
+  isMaximized?: boolean
   isForeground?: boolean
   isSuperagent?: boolean
+  floatingOverride?: boolean
+}
+
+export type DesktopLayerMode = 'bottom-lock' | 'workerw' | 'detached'
+
+export type TaskbarMode = 'immersive' | 'autohide' | 'native'
+
+export interface TaskbarStatus {
+  supported: boolean
+  mode: TaskbarMode
+  taskbarHidden: boolean
+  autoHideActive: boolean
+  message: string
+}
+
+export interface WindowManagerState {
+  mode: LayoutMode
+  enabled: boolean
+  managedCount: number
+  floatingHwnds: string[]
+  lastAction?: string
+}
+
+export interface SnapPreviewState {
+  active: boolean
+  zones: SnapZone[]
+  hoveredIndex: number
+  draggedHwnd?: string
+  draggedTitle?: string
 }
 
 export interface AltTabHookStatus {
@@ -181,7 +213,7 @@ export interface WindowSwitcherState {
 export interface DesktopAttachStatus {
   supported: boolean
   attached: boolean
-  mode: 'workerw-sibling' | 'workerw-child' | 'macos-desktop-level' | 'detached' | 'fallback'
+  mode: 'bottom-lock' | 'workerw-sibling' | 'workerw-child' | 'macos-desktop-level' | 'detached' | 'fallback'
   message: string
 }
 
@@ -306,13 +338,21 @@ export interface DeskpPackage {
 export interface DeskBundleConfig {
   version: number
   desktopAttach: 'auto' | 'manual'
+  desktopLayerMode?: DesktopLayerMode
+  windowLayoutMode?: LayoutMode
+  floatingProcesses?: string[]
   altTabTakeover?: boolean
+  taskbarMode?: TaskbarMode
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown> }>
 }
 
 export interface DeskPatchConfig {
   desktopAttach?: 'auto' | 'manual'
+  desktopLayerMode?: DesktopLayerMode
+  windowLayoutMode?: LayoutMode
+  floatingProcesses?: string[]
   altTabTakeover?: boolean
+  taskbarMode?: TaskbarMode
   activeLlmProvider?: string
   llmProviders?: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   plugins?: Record<string, { enabled?: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
@@ -321,7 +361,11 @@ export interface DeskPatchConfig {
 export interface MergedDeskConfig {
   version: number
   desktopAttach: 'auto' | 'manual'
+  desktopLayerMode: DesktopLayerMode
+  windowLayoutMode: LayoutMode
+  floatingProcesses: string[]
   altTabTakeover: boolean
+  taskbarMode: TaskbarMode
   activeLlmProvider: string
   llmProviders: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown>; dynamic?: boolean }>

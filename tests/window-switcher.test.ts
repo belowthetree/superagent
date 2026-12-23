@@ -115,7 +115,7 @@ describe('Native Win32 WH_KEYBOARD_LL helper (sa-key-hook.exe)', () => {
       })
       expect(ready).toBe(true)
 
-      child.stdin.write('pause\nresume\nreset\nquit\n')
+      child.stdin.write('pause\nresume\nreset\ntaskbar-restore\nquit\n')
       const exitCode = await new Promise<number | null>((resolve) => {
         const timer = setTimeout(() => {
           child.kill()

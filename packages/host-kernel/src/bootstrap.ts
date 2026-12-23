@@ -18,8 +18,12 @@ import {
 import { Context } from '@deepseek-ai/cordis'
 import {
   THEME_PRESETS,
+  type DesktopLayerMode,
+  type LayoutMode,
   type PluginRect,
   type RecoverySnapshot,
+  type SnapPreviewState,
+  type TaskbarMode,
   type ThemeTokens,
 } from '@superagent/shared'
 import { registerBuiltinHostPlugins } from '@superagent/builtin-plugins/host'
@@ -30,6 +34,7 @@ import { JitCompilerService } from './services/jit-compiler'
 import { SandboxHostService } from './services/sandbox-host'
 import { OSBridgeService } from './services/os-bridge'
 import { WindowSwitcherController } from './services/window-switcher'
+import { WindowLayoutManager } from './services/window-layout-manager'
 import { InspectHostService } from './services/inspect-host'
 import type { HostRuntimeDeps } from './types'
 
@@ -48,6 +53,7 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 const isSmokeTest = process.env.SUPERAGENT_SMOKE_TEST === '1'
+const isLivenessTest = process.env.SUPERAGENT_LIVENESS_TEST === '1'
 const repoRoot = path.resolve(__dirname, '..', '..')
 const sharedRuntimeDir = path.join(repoRoot, 'out', 'shared-runtime')
 const shellPreloadPath = path.join(repoRoot, 'out', 'preload', 'shell-preload.cjs')
@@ -67,22 +73,35 @@ function resolveUserdataDir(): string {
   return path.join(app.getPath('userData'), 'userdata')
 }
 
+const TOPBAR_HEIGHT = 40
+let lastPrimaryDisplayKey = ''
+
 let desktopWindow: BrowserWindow | null = null
+let topbarWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
 let recoveryWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let hostCtx: Context | null = null
 let watchdogTimer: NodeJS.Timeout | null = null
+let pinDesktopTimer: NodeJS.Timeout | null = null
+let enforceTopbarTimer: NodeJS.Timeout | null = null
+let topbarSyncTimer: NodeJS.Timeout | null = null
+let taskbarResyncTimer: NodeJS.Timeout | null = null
 let heartbeatReceived = false
 let panicActive = false
 let currentTheme: ThemeTokens = THEME_PRESETS['glass-dark']
 let occupiedRects: Array<{ id: string; rect: PluginRect }> = []
 let lastRecoverySnapshot: RecoverySnapshot | null = null
 let overlayInteractive = false
+let activeOverlayView: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null = null
+let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
+let taskbarMode: TaskbarMode = 'immersive'
+let currentSnapActive = false
 let isQuitting = false
 let switcherController: WindowSwitcherController | null = null
+let layoutManager: WindowLayoutManager | null = null
 
-function loadWindowUrl(win: BrowserWindow, role: 'desktop' | 'overlay' | 'recovery'): void {
+function loadWindowUrl(win: BrowserWindow, role: 'desktop' | 'topbar' | 'overlay' | 'recovery'): void {
   const devUrl = process.env.ELECTRON_RENDERER_URL
   if (devUrl) {
     void win.loadURL(`${devUrl}#${role}`)
@@ -92,9 +111,53 @@ function loadWindowUrl(win: BrowserWindow, role: 'desktop' | 'overlay' | 'recove
 }
 
 function getAllWindows(): BrowserWindow[] {
-  return [desktopWindow, overlayWindow, recoveryWindow].filter(
+  return [desktopWindow, topbarWindow, overlayWindow, recoveryWindow].filter(
     (w): w is BrowserWindow => Boolean(w && !w.isDestroyed())
   )
+}
+
+function clearWindowGuardTimers(): void {
+  if (pinDesktopTimer) {
+    clearTimeout(pinDesktopTimer)
+    pinDesktopTimer = null
+  }
+  if (enforceTopbarTimer) {
+    clearTimeout(enforceTopbarTimer)
+    enforceTopbarTimer = null
+  }
+  if (topbarSyncTimer) {
+    clearTimeout(topbarSyncTimer)
+    topbarSyncTimer = null
+  }
+  if (taskbarResyncTimer) {
+    clearTimeout(taskbarResyncTimer)
+    taskbarResyncTimer = null
+  }
+}
+
+function schedulePinDesktopBottom(delayMs = 30): void {
+  if (pinDesktopTimer) clearTimeout(pinDesktopTimer)
+  pinDesktopTimer = setTimeout(() => {
+    pinDesktopTimer = null
+    if (isSmokeTest || panicActive || desktopLayerMode !== 'bottom-lock') return
+    pinDesktopBottom()
+  }, delayMs)
+}
+
+function scheduleEnforceTopbar(delayMs = 50): void {
+  if (enforceTopbarTimer) clearTimeout(enforceTopbarTimer)
+  enforceTopbarTimer = setTimeout(() => {
+    enforceTopbarTimer = null
+    if (isSmokeTest || panicActive || !topbarWindow || topbarWindow.isDestroyed()) return
+    hostCtx?.get('osBridge')?.enforceTopAppBarBounds(topbarWindow)
+  }, delayMs)
+}
+
+function pinDesktopBottom(): void {
+  if (!desktopWindow || desktopWindow.isDestroyed()) return
+  const d = screen.getPrimaryDisplay()
+  const rect = { x: d.bounds.x, y: d.bounds.y, w: d.bounds.width, h: d.bounds.height }
+  hostCtx?.get('osBridge')?.pinWindowToBottom(desktopWindow, rect, d.scaleFactor || 1)
 }
 
 function createDesktopWindow(): BrowserWindow {
@@ -113,11 +176,9 @@ function createDesktopWindow(): BrowserWindow {
     movable: false,
     minimizable: false,
     maximizable: false,
-    fullscreenable: true,
-    fullscreen: !isSmokeTest,
-    simpleFullscreen: process.platform === 'darwin',
+    fullscreenable: false,
     autoHideMenuBar: true,
-    skipTaskbar: false,
+    skipTaskbar: true,
     hasShadow: false,
     title: 'superagent Desktop',
     webPreferences: {
@@ -132,14 +193,25 @@ function createDesktopWindow(): BrowserWindow {
   win.setMenuBarVisibility(false)
   win.setBounds(bounds)
 
+  // Defer Win32 SetWindowPos outside Chromium's synchronous WndProc to prevent uxtheme.dll stack re-entrancy
+  const keepBottom = () => {
+    if (isSmokeTest || panicActive || win.isDestroyed()) return
+    if (desktopLayerMode === 'bottom-lock') {
+      schedulePinDesktopBottom(30)
+    }
+  }
+
   if (!isSmokeTest) {
     win.once('ready-to-show', () => {
       if (win.isDestroyed()) return
-      const { bounds: b } = screen.getPrimaryDisplay()
-      win.setBounds(b)
-      win.setFullScreen(true)
-      win.show()
+      win.showInactive()
+      keepBottom()
     })
+    win.on('focus', keepBottom)
+    win.on('show', keepBottom)
+    win.on('restore', keepBottom)
+    win.on('move', keepBottom)
+    win.on('resize', keepBottom)
   }
 
   win.on('closed', () => {
@@ -153,6 +225,98 @@ function createDesktopWindow(): BrowserWindow {
     })
   }
   loadWindowUrl(win, 'desktop')
+  return win
+}
+
+function syncTopbarAppBar(win: BrowserWindow, nudge = false): void {
+  if (isSmokeTest || panicActive || win.isDestroyed()) return
+  const d = screen.getPrimaryDisplay()
+  const sf = d.scaleFactor || 1
+  const rect = { x: d.bounds.x, y: d.bounds.y, w: d.bounds.width, h: d.bounds.height }
+  const osb = hostCtx?.get('osBridge')
+  if (osb && process.platform === 'win32') {
+    osb.registerTopAppBar(win, rect, sf, TOPBAR_HEIGHT)
+    if (desktopLayerMode === 'bottom-lock') {
+      pinDesktopBottom()
+    }
+    if (nudge) {
+      const topPx = Math.round((d.bounds.y + TOPBAR_HEIGHT) * sf)
+      osb.nudgeOverlappingWindowsBelow(topPx)
+    }
+  } else {
+    win.setBounds({ x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: TOPBAR_HEIGHT })
+  }
+}
+
+function createTopbarWindow(): BrowserWindow {
+  const { bounds } = screen.getPrimaryDisplay()
+  const win = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: TOPBAR_HEIGHT,
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    autoHideMenuBar: true,
+    skipTaskbar: true,
+    resizable: true,
+    movable: false,
+    focusable: true,
+    show: false,
+    hasShadow: false,
+    title: 'superagent TopBar',
+    webPreferences: {
+      preload: shellPreloadPath,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      backgroundThrottling: !isSmokeTest,
+    },
+  })
+  win.setMenu(null)
+  win.setMenuBarVisibility(false)
+  win.setBounds({ x: bounds.x, y: bounds.y, width: bounds.width, height: TOPBAR_HEIGHT })
+  win.setAlwaysOnTop(true, 'screen-saver')
+  if (!isSmokeTest) {
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed() && !panicActive) {
+        // Show FIRST and let ShowWindow unwind before registering AppBar & SetWindowPos
+        win.showInactive()
+        if (topbarSyncTimer) clearTimeout(topbarSyncTimer)
+        topbarSyncTimer = setTimeout(() => {
+          topbarSyncTimer = null
+          if (win.isDestroyed() || panicActive) return
+          void (async () => {
+            // Release Windows bottom taskbar FIRST (ABS_AUTOHIDE + SW_HIDE), then register top AppBar
+            await applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+            if (win.isDestroyed() || panicActive) return
+            syncTopbarAppBar(win, true)
+            scheduleEnforceTopbar(250)
+            schedulePinDesktopBottom(250)
+          })()
+        }, 40)
+      }
+    })
+    win.on('move', () => {
+      if (!panicActive && !win.isDestroyed()) {
+        scheduleEnforceTopbar(50)
+      }
+    })
+    win.on('resize', () => {
+      if (!panicActive && !win.isDestroyed()) {
+        scheduleEnforceTopbar(50)
+      }
+    })
+  }
+  win.on('closed', () => {
+    hostCtx?.get('osBridge')?.unregisterTopAppBar()
+    topbarWindow = null
+  })
+  loadWindowUrl(win, 'topbar')
   return win
 }
 
@@ -214,13 +378,29 @@ function setOverlayInteractive(interactive: boolean): void {
   }
 }
 
+function applySnapOverlayVisibility(snap: SnapPreviewState): void {
+  currentSnapActive = snap.active
+  if (activeOverlayView || !overlayWindow || overlayWindow.isDestroyed() || isSmokeTest) return
+  if (snap.active) {
+    overlayWindow.setIgnoreMouseEvents(true, { forward: false })
+    overlayWindow.showInactive()
+  } else {
+    overlayWindow.hide()
+  }
+}
+
 function toggleOverlayView(
   view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null,
   targetPluginId?: string
 ): void {
   if (panicActive) return
+  activeOverlayView = view
   if (view === null) {
     setOverlayInteractive(false)
+    if (currentSnapActive && overlayWindow && !overlayWindow.isDestroyed() && !isSmokeTest) {
+      overlayWindow.setIgnoreMouseEvents(true, { forward: false })
+      overlayWindow.showInactive()
+    }
     hostCtx?.get('gateway')?.broadcast('overlay:view', { view: null, targetPluginId })
     return
   }
@@ -296,12 +476,19 @@ function activatePanicHatch(): void {
   panicActive = true
   console.warn('[bootstrap] PANIC HATCH activated (Ctrl+Alt+Shift+Esc)')
   try {
+    clearWindowGuardTimers()
+    hostCtx?.get('osBridge')?.unregisterTopAppBar()
+    hostCtx?.get('osBridge')?.restoreTaskbarOnExit()
     hostCtx?.get('osBridge')?.stopAltTabHook()
     switcherController?.cancel()
+    layoutManager?.dispose()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
     if (desktopWindow && !desktopWindow.isDestroyed()) {
       hostCtx?.get('osBridge')?.detachFromDesktop(desktopWindow)
       desktopWindow.hide()
+    }
+    if (topbarWindow && !topbarWindow.isDestroyed()) {
+      topbarWindow.hide()
     }
     if (overlayWindow && !overlayWindow.isDestroyed()) {
       overlayWindow.setIgnoreMouseEvents(true, { forward: true })
@@ -323,12 +510,68 @@ function activatePanicHatch(): void {
 function exitPanicMode(): void {
   panicActive = false
   if (desktopWindow && !desktopWindow.isDestroyed()) {
-    const { bounds } = screen.getPrimaryDisplay()
-    desktopWindow.setBounds(bounds)
-    desktopWindow.setFullScreen(true)
-    desktopWindow.show()
-    desktopWindow.focus()
+    desktopWindow.showInactive()
+    if (desktopLayerMode === 'bottom-lock') {
+      pinDesktopBottom()
+    }
   }
+  if (topbarWindow && !topbarWindow.isDestroyed() && !isSmokeTest) {
+    topbarWindow.showInactive()
+    if (topbarSyncTimer) clearTimeout(topbarSyncTimer)
+    topbarSyncTimer = setTimeout(() => {
+      topbarSyncTimer = null
+      if (!topbarWindow || topbarWindow.isDestroyed() || panicActive) return
+      syncTopbarAppBar(topbarWindow, true)
+      void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+    }, 40)
+  }
+}
+
+async function applyShellTaskbarMode(
+  mode: TaskbarMode,
+  opts: { persist: boolean; resyncTopbar: boolean }
+) {
+  taskbarMode = mode
+  const cfg = hostCtx?.get('configPatch')
+  if (opts.persist && cfg) {
+    await cfg.applyPatch((p) => {
+      p.taskbarMode = mode
+      return p
+    })
+  }
+  const osb = hostCtx?.get('osBridge')
+  const d = screen.getPrimaryDisplay()
+  const rect = { x: d.bounds.x, y: d.bounds.y, w: d.bounds.width, h: d.bounds.height }
+  const status = osb
+    ? osb.applyTaskbarMode(mode, rect, d.scaleFactor || 1, TOPBAR_HEIGHT)
+    : {
+        supported: false,
+        mode,
+        taskbarHidden: false,
+        autoHideActive: false,
+        message: 'OSBridge 未就绪',
+      }
+  refreshTrayMenu()
+  if (opts.resyncTopbar && !isSmokeTest && !panicActive) {
+    if (taskbarResyncTimer) clearTimeout(taskbarResyncTimer)
+    taskbarResyncTimer = setTimeout(() => {
+      taskbarResyncTimer = null
+      if (panicActive || !hostCtx) return
+      const curOsb = hostCtx.get('osBridge')
+      if (topbarWindow && !topbarWindow.isDestroyed()) {
+        if (taskbarMode === 'native') {
+          syncTopbarAppBar(topbarWindow, false)
+        } else {
+          curOsb?.enforceTopAppBarBounds(topbarWindow)
+        }
+      }
+      if (desktopLayerMode === 'bottom-lock') {
+        pinDesktopBottom()
+      }
+      layoutManager?.relayout('taskbar-mode')
+    }, 180)
+  }
+  return status
 }
 
 function createHostDeps(): HostRuntimeDeps {
@@ -340,6 +583,7 @@ function createHostDeps(): HostRuntimeDeps {
     sandboxPreloadPath,
     nativeHookPath,
     getDesktopWindow: () => desktopWindow,
+    getTopbarWindow: () => topbarWindow,
     getOverlayWindow: () => overlayWindow,
     getAllWindows,
     toggleOverlayView,
@@ -397,6 +641,94 @@ async function bootHostKernel(): Promise<Context> {
   })
   switcherController = switcher
 
+  const mergedInit = await configPatch.getMerged()
+  desktopLayerMode = mergedInit.desktopLayerMode ?? 'bottom-lock'
+  taskbarMode = mergedInit.taskbarMode ?? 'immersive'
+  osBridge.setFloatingProcesses(mergedInit.floatingProcesses ?? [])
+
+  const wm = new WindowLayoutManager({
+    listWindows: () => osBridge.listOpenWindows(),
+    applyBatch: (placements) => osBridge.applyWindowRectsBatch(placements),
+    getWorkArea: () => {
+      const { bounds, workArea } = screen.getPrimaryDisplay()
+      const effectiveTop = Math.max(workArea.y, bounds.y + TOPBAR_HEIGHT)
+      const effectiveBottom = taskbarMode === 'immersive' ? bounds.y + bounds.height : workArea.y + workArea.height
+      return {
+        x: taskbarMode === 'immersive' ? bounds.x : workArea.x,
+        y: effectiveTop,
+        w: taskbarMode === 'immersive' ? bounds.width : workArea.width,
+        h: Math.max(240, effectiveBottom - effectiveTop),
+      }
+    },
+    emitState: (state) => gateway.broadcast('wm:state', state),
+    emitSnapPreview: (snap) => {
+      applySnapOverlayVisibility(snap)
+      gateway.broadcast('snap:preview', snap)
+    },
+    pinDesktopToBottom: () => {
+      if (desktopWindow && !desktopWindow.isDestroyed() && desktopLayerMode === 'bottom-lock' && !isSmokeTest) {
+        pinDesktopBottom()
+      }
+    },
+    getDesktopHwnd: () => osBridge.getWindowHandleString(desktopWindow),
+    initialMode: mergedInit.windowLayoutMode ?? 'free',
+  })
+  layoutManager = wm
+  ctx.effect(() => () => wm.dispose(), 'bootstrap:window-layout-manager')
+
+  const applyDesktopLayerMode = async (mode: DesktopLayerMode) => {
+    desktopLayerMode = mode
+    await configPatch.applyPatch((p) => {
+      p.desktopLayerMode = mode
+      return p
+    })
+    if (!desktopWindow || desktopWindow.isDestroyed()) {
+      return osBridge.getDesktopAttachStatus()
+    }
+    const status =
+      mode === 'bottom-lock'
+        ? (() => {
+            const d = screen.getPrimaryDisplay()
+            return osBridge.pinWindowToBottom(
+              desktopWindow,
+              { x: d.bounds.x, y: d.bounds.y, w: d.bounds.width, h: d.bounds.height },
+              d.scaleFactor || 1
+            )
+          })()
+        : mode === 'workerw'
+          ? osBridge.attachToDesktop(desktopWindow)
+          : osBridge.detachFromDesktop(desktopWindow)
+    gateway.broadcast('os:desktop-layer-changed', status)
+    return status
+  }
+
+  gateway.expose('wm.getState', () => wm.getState())
+  gateway.expose('wm.setMode', async (mode: LayoutMode) => {
+    const st = wm.setMode(mode)
+    await configPatch.applyPatch((p) => {
+      p.windowLayoutMode = mode
+      return p
+    })
+    gateway.broadcast('shell:set-layout-mode', mode)
+    return st
+  })
+  gateway.expose('wm.relayout', () => wm.relayout('manual'))
+  gateway.expose('wm.toggleFloating', (hwnd: string) => wm.toggleFloating(hwnd))
+  gateway.expose('wm.getDesktopLayerMode', () => desktopLayerMode)
+  gateway.expose('wm.setDesktopLayerMode', (mode: DesktopLayerMode) => applyDesktopLayerMode(mode))
+  gateway.expose('wm.cycleDesktopLayer', () => {
+    const next: DesktopLayerMode =
+      desktopLayerMode === 'bottom-lock' ? 'workerw' : desktopLayerMode === 'workerw' ? 'detached' : 'bottom-lock'
+    return applyDesktopLayerMode(next)
+  })
+  gateway.expose('os.setTaskbarMode', (mode: TaskbarMode) =>
+    applyShellTaskbarMode(mode, { persist: true, resyncTopbar: true })
+  )
+  gateway.expose('os.toggleTaskbarMode', () => {
+    const next: TaskbarMode = taskbarMode === 'immersive' ? 'autohide' : 'immersive'
+    return applyShellTaskbarMode(next, { persist: true, resyncTopbar: true })
+  })
+
   gateway.expose('switcher.open', () => switcher.openManual())
   gateway.expose('switcher.getState', () => switcher.getState())
   gateway.expose('switcher.select', (hwnd: string) => switcher.select(hwnd))
@@ -440,7 +772,11 @@ async function bootHostKernel(): Promise<Context> {
     return true
   })
   gateway.expose('shell.openHealth', () => {
-    gateway.broadcast('shell:open-health', {})
+    toggleOverlayView('health')
+    return true
+  })
+  gateway.expose('shell.cycleTheme', () => {
+    gateway.broadcast('shell:cycle-theme', {})
     return true
   })
   gateway.expose('shell.rebootHost', async () => {
@@ -493,26 +829,36 @@ async function bootHostKernel(): Promise<Context> {
   // Load persisted dynamic AI plugins from userdata/dynamic-plugins/
   await sandboxHost.loadDynamicPluginsFromDisk()
 
-  // Auto-attach desktop layer if configured
+  // Apply configured desktop layer mode if window already exists
   const merged = await configPatch.getMerged()
-  if (merged.desktopAttach === 'auto' && desktopWindow && !desktopWindow.isDestroyed() && !isSmokeTest) {
-    osBridge.attachToDesktop(desktopWindow)
+  if (desktopWindow && !desktopWindow.isDestroyed() && !isSmokeTest) {
+    if (desktopLayerMode === 'bottom-lock') {
+      osBridge.pinWindowToBottom(desktopWindow)
+    } else if (desktopLayerMode === 'workerw') {
+      osBridge.attachToDesktop(desktopWindow)
+    }
   }
 
-  // Start native Win32 WH_KEYBOARD_LL Alt+Tab takeover helper when enabled
-  if (process.platform === 'win32' && !isSmokeTest && merged.altTabTakeover) {
-    osBridge.startAltTabHook(nativeHookPath, (ev) => {
-      if (panicActive) return
-      if (ev.type === 'alt-tab') {
-        void switcher.onAltTab(ev.shift)
-      } else if (ev.type === 'nav') {
-        switcher.onNav(ev.dir)
-      } else if (ev.type === 'alt-release') {
-        switcher.onAltRelease()
-      } else if (ev.type === 'cancel') {
-        switcher.cancel()
-      }
-    })
+  // Start native Win32 hook helper (WH_KEYBOARD_LL + SetWinEventHook) on Windows
+  if (process.platform === 'win32' && !isSmokeTest) {
+    osBridge.startAltTabHook(
+      nativeHookPath,
+      (ev) => {
+        if (panicActive) return
+        if (ev.type === 'alt-tab') {
+          void switcher.onAltTab(ev.shift)
+        } else if (ev.type === 'nav') {
+          switcher.onNav(ev.dir)
+        } else if (ev.type === 'alt-release') {
+          switcher.onAltRelease()
+        } else if (ev.type === 'cancel') {
+          switcher.cancel()
+        } else if (ev.type.startsWith('win-')) {
+          wm.handleWinEvent(ev)
+        }
+      },
+      { pauseAltTab: !merged.altTabTakeover }
+    )
   }
 
   return ctx
@@ -530,16 +876,22 @@ async function rebootHost(): Promise<void> {
   }
   hostCtx = await bootHostKernel()
   startHeartbeatWatchdog('in-process reboot')
+  if (!isSmokeTest && !panicActive) {
+    if (taskbarResyncTimer) clearTimeout(taskbarResyncTimer)
+    taskbarResyncTimer = setTimeout(() => {
+      taskbarResyncTimer = null
+      if (panicActive || !hostCtx) return
+      if (topbarWindow && !topbarWindow.isDestroyed()) {
+        syncTopbarAppBar(topbarWindow, false)
+      }
+      void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+    }, 60)
+  }
   hostCtx.get('gateway')?.broadcast('host:rebooted', { ts: Date.now() })
 }
 
-function createTray(): void {
-  const svgIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f172a"/><circle cx="16" cy="16" r="8" fill="none" stroke="#38bdf8" stroke-width="3"/><circle cx="16" cy="16" r="3" fill="#e879f9"/></svg>`
-  const icon = nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(svgIcon).toString('base64')}`
-  )
-  tray = new Tray(icon.resize({ width: 16, height: 16 }))
-  tray.setToolTip('superagent Desktop Shell')
+function refreshTrayMenu(): void {
+  if (!tray) return
   tray.setContextMenu(
     Menu.buildFromTemplate([
       {
@@ -559,6 +911,35 @@ function createTray(): void {
         click: () => hostCtx?.get('gateway')?.broadcast('shell:toggle-edit', {}),
       },
       { type: 'separator' },
+      {
+        label: 'Windows 底栏模式',
+        submenu: [
+          {
+            label: '沉浸隐藏底栏 (方案2 · 默认)',
+            type: 'radio',
+            checked: taskbarMode === 'immersive',
+            click: () => {
+              void applyShellTaskbarMode('immersive', { persist: true, resyncTopbar: true })
+            },
+          },
+          {
+            label: '底栏自动隐藏 (方案1)',
+            type: 'radio',
+            checked: taskbarMode === 'autohide',
+            click: () => {
+              void applyShellTaskbarMode('autohide', { persist: true, resyncTopbar: true })
+            },
+          },
+          {
+            label: '恢复原生底栏',
+            type: 'radio',
+            checked: taskbarMode === 'native',
+            click: () => {
+              void applyShellTaskbarMode('native', { persist: true, resyncTopbar: true })
+            },
+          },
+        ],
+      },
       {
         label: '窗口切换器 (Alt+Tab)',
         click: () => {
@@ -606,6 +987,16 @@ function createTray(): void {
       },
     ])
   )
+}
+
+function createTray(): void {
+  const svgIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f172a"/><circle cx="16" cy="16" r="8" fill="none" stroke="#38bdf8" stroke-width="3"/><circle cx="16" cy="16" r="3" fill="#e879f9"/></svg>`
+  const icon = nativeImage.createFromDataURL(
+    `data:image/svg+xml;base64,${Buffer.from(svgIcon).toString('base64')}`
+  )
+  tray = new Tray(icon.resize({ width: 16, height: 16 }))
+  tray.setToolTip('superagent Desktop Shell')
+  refreshTrayMenu()
 }
 
 async function runSmokeVerification(): Promise<void> {
@@ -665,6 +1056,26 @@ async function runSmokeVerification(): Promise<void> {
       winBounds.height === primaryBounds.height
   )
 
+  // 8) Verify topbar window spans full primary display width at exact docked height
+  const barBounds = topbarWindow && !topbarWindow.isDestroyed() ? topbarWindow.getBounds() : null
+  checks.topbarFullWidth = Boolean(
+    barBounds && barBounds.width === primaryBounds.width && barBounds.height === TOPBAR_HEIGHT
+  )
+
+  // 9) Verify raw Win32 bottom-lock positions desktopWindow flush at physical top y=0
+  const primaryDisplay = screen.getPrimaryDisplay()
+  const sf = primaryDisplay.scaleFactor || 1
+  if (desktopWindow && !desktopWindow.isDestroyed()) {
+    ctx.osBridge.pinWindowToBottom(
+      desktopWindow,
+      { x: primaryBounds.x, y: primaryBounds.y, w: primaryBounds.width, h: primaryBounds.height },
+      sf
+    )
+  }
+  const physRect = desktopWindow && !desktopWindow.isDestroyed() ? ctx.osBridge.getPhysicalWindowRect(desktopWindow) : null
+  checks.desktopPhysicalTopZero =
+    process.platform !== 'win32' || Boolean(physRect && physRect.y === Math.round(primaryBounds.y * sf))
+
   const allOk = Object.values(checks).every(Boolean)
   const clockState = ctx.sandboxHost.getPlugin('builtin.clock-note')
   console.log(
@@ -674,6 +1085,8 @@ async function runSmokeVerification(): Promise<void> {
         checks,
         displayBounds: primaryBounds,
         windowBounds: winBounds,
+        topbarBounds: barBounds,
+        desktopPhysicalRect: physRect,
         clockNote: clockState
           ? {
               status: clockState.status,
@@ -712,36 +1125,153 @@ app.whenReady().then(async () => {
   // before the desktop/overlay renderers execute their initial mount requests.
   hostCtx = await bootHostKernel()
   desktopWindow = createDesktopWindow()
+  topbarWindow = createTopbarWindow()
   overlayWindow = createOverlayWindow()
 
-  screen.on('display-metrics-changed', () => {
-    const { bounds } = screen.getPrimaryDisplay()
-    if (desktopWindow && !desktopWindow.isDestroyed() && !hostCtx?.get('osBridge')?.getDesktopAttachStatus().attached) {
-      desktopWindow.setBounds(bounds)
+  const initDisplay = screen.getPrimaryDisplay()
+  lastPrimaryDisplayKey = `${initDisplay.bounds.x},${initDisplay.bounds.y},${initDisplay.bounds.width},${initDisplay.bounds.height},${initDisplay.scaleFactor}`
+
+  screen.on('display-metrics-changed', (_ev, _display, changedMetrics) => {
+    const d = screen.getPrimaryDisplay()
+    const key = `${d.bounds.x},${d.bounds.y},${d.bounds.width},${d.bounds.height},${d.scaleFactor}`
+    if (key === lastPrimaryDisplayKey) {
+      if (changedMetrics.includes('workArea') && !isSmokeTest && !panicActive) {
+        scheduleEnforceTopbar(80)
+        if (desktopLayerMode === 'bottom-lock') {
+          schedulePinDesktopBottom(80)
+        }
+      }
+      return
+    }
+    lastPrimaryDisplayKey = key
+
+    if (desktopWindow && !desktopWindow.isDestroyed() && desktopLayerMode !== 'workerw') {
+      if (desktopLayerMode === 'bottom-lock') {
+        pinDesktopBottom()
+      } else {
+        desktopWindow.setBounds(d.bounds)
+      }
+    }
+    if (topbarWindow && !topbarWindow.isDestroyed()) {
+      syncTopbarAppBar(topbarWindow, false)
     }
     if (overlayWindow && !overlayWindow.isDestroyed()) {
-      overlayWindow.setBounds(bounds)
+      overlayWindow.setBounds(d.bounds)
     }
   })
 
-  const merged = await hostCtx.configPatch.getMerged()
-  if (merged.desktopAttach === 'auto' && !isSmokeTest) {
-    hostCtx.osBridge.attachToDesktop(desktopWindow)
-  }
-
   if (!isSmokeTest) {
+    if (desktopLayerMode === 'bottom-lock') {
+      pinDesktopBottom()
+    } else if (desktopLayerMode === 'workerw') {
+      hostCtx.osBridge.attachToDesktop(desktopWindow)
+    }
     createTray()
   }
   startHeartbeatWatchdog('initial boot')
 
   if (isSmokeTest) {
     await runSmokeVerification()
+  } else if (isLivenessTest) {
+    setTimeout(() => {
+      void (async () => {
+        const osb = hostCtx?.get('osBridge')
+        let result: Record<string, unknown> = {}
+        let ok = false
+        try {
+          const d = screen.getPrimaryDisplay()
+          const sf = d.scaleFactor || 1
+          const expectedHeight = Math.round(d.bounds.height * sf)
+          const expectedBottom = Math.round((d.bounds.y + d.bounds.height) * sf)
+
+          const dRect = desktopWindow && !desktopWindow.isDestroyed() ? osb?.getPhysicalWindowRect(desktopWindow) : null
+          const tRect = topbarWindow && !topbarWindow.isDestroyed() ? osb?.getPhysicalWindowRect(topbarWindow) : null
+          const initialAutoHide = osb ? osb.getOriginalTaskbarAutoHide() : false
+          const immersiveHidden = osb ? !osb.isPrimaryTaskbarVisible() : false
+          const immersiveWa = osb ? osb.getSystemWorkAreaPx() : null
+          const immersiveWorkAreaBottom = immersiveWa ? immersiveWa.y + immersiveWa.h : null
+
+          await applyShellTaskbarMode('autohide', { persist: false, resyncTopbar: true })
+          await new Promise((r) => setTimeout(r, 350))
+          const autohideVisible = osb ? osb.isPrimaryTaskbarVisible() : false
+          const autohideFlag = osb ? osb.isSystemTaskbarAutoHide() : false
+          const dRectAfterAutohide =
+            desktopWindow && !desktopWindow.isDestroyed() ? osb?.getPhysicalWindowRect(desktopWindow) : null
+          const tRectAfterAutohide =
+            topbarWindow && !topbarWindow.isDestroyed() ? osb?.getPhysicalWindowRect(topbarWindow) : null
+
+          clearWindowGuardTimers()
+          osb?.unregisterTopAppBar()
+          osb?.restoreTaskbarOnExit()
+          await new Promise((r) => setTimeout(r, 350))
+          const restoredVisible = osb ? osb.isPrimaryTaskbarVisible() : false
+          const restoredAutoHide = osb ? osb.isSystemTaskbarAutoHide() : false
+          const restoredAutoHideMatchesOriginal = restoredAutoHide === initialAutoHide
+
+          ok = Boolean(
+            dRect &&
+              tRect &&
+              dRect.y === 0 &&
+              dRect.h === expectedHeight &&
+              tRect.y === 0 &&
+              tRect.w === dRect.w &&
+              immersiveHidden &&
+              immersiveWa &&
+              immersiveWa.y === tRect.h &&
+              immersiveWorkAreaBottom !== null &&
+              immersiveWorkAreaBottom >= expectedBottom - 4 &&
+              autohideVisible &&
+              autohideFlag &&
+              tRectAfterAutohide?.y === 0 &&
+              dRectAfterAutohide?.y === 0 &&
+              restoredVisible &&
+              restoredAutoHideMatchesOriginal
+          )
+          result = {
+            liveness: ok ? 'PASSED' : 'FAILED',
+            desktopPhysicalRect: dRect,
+            topbarPhysicalRect: tRect,
+            expectedHeight,
+            expectedBottom,
+            immersiveHidden,
+            immersiveWa,
+            immersiveWorkAreaBottom,
+            autohideVisible,
+            autohideFlag,
+            dRectAfterAutohide,
+            tRectAfterAutohide,
+            restoredVisible,
+            restoredAutoHideMatchesOriginal,
+            initialAutoHide,
+            restoredAutoHide,
+          }
+        } catch (err) {
+          result = {
+            liveness: 'FAILED',
+            error: err instanceof Error ? err.message : String(err),
+          }
+          ok = false
+        } finally {
+          clearWindowGuardTimers()
+          osb?.unregisterTopAppBar()
+          osb?.restoreTaskbarOnExit()
+          osb?.stopAltTabHook()
+          console.log(JSON.stringify(result, null, 2))
+          isQuitting = true
+          if (hostCtx) await hostCtx.fiber.dispose()
+          app.exit(ok ? 0 : 1)
+        }
+      })()
+    }, 2000)
   }
 })
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()
   if (watchdogTimer) clearTimeout(watchdogTimer)
+  clearWindowGuardTimers()
+  hostCtx?.get('osBridge')?.unregisterTopAppBar()
+  hostCtx?.get('osBridge')?.restoreTaskbarOnExit()
   hostCtx?.get('osBridge')?.stopAltTabHook()
   hostCtx?.get('sandboxHost')?.terminateAllTier2()
 })

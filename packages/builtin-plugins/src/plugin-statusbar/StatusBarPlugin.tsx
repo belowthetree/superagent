@@ -7,20 +7,35 @@ import {
   LayoutGrid,
   Move,
   Columns2,
+  Maximize2,
   ShieldCheck,
   Monitor,
   MonitorOff,
   Cpu,
   RotateCcw,
   Layers,
+  RefreshCw,
+  PanelBottomClose,
+  PanelBottom,
+  PanelBottomOpen,
+  Settings,
 } from 'lucide-react'
-import type { DesktopAttachStatus, LayoutMode, LlmProviderConfig, ThemePresetId } from '@superagent/shared'
+import type {
+  DesktopAttachStatus,
+  LayoutMode,
+  LlmProviderConfig,
+  TaskbarStatus,
+  ThemePresetId,
+  WindowManagerState,
+} from '@superagent/shared'
 
 export interface StatusBarPluginProps {
   editMode: boolean
   layoutMode: LayoutMode
+  wmState?: WindowManagerState | null
   themePreset: ThemePresetId
   attachStatus: DesktopAttachStatus
+  taskbarStatus?: TaskbarStatus | null
   activeLlm: LlmProviderConfig | null
   brokenCount: number
   pluginCount: number
@@ -29,8 +44,11 @@ export interface StatusBarPluginProps {
   onOpenAiCreator: () => void
   onToggleEditMode: () => void
   onChangeLayoutMode: (mode: LayoutMode) => void
+  onRelayoutWindows?: () => void
   onCycleTheme: () => void
   onToggleAttachDesktop: () => void
+  onToggleTaskbarMode?: () => void
+  onOpenSystemSettings?: () => void
   onOpenHealth: () => void
   onRebootHost: () => void
 }
@@ -45,8 +63,10 @@ const THEME_LABELS: Record<ThemePresetId, string> = {
 export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   editMode,
   layoutMode,
+  wmState,
   themePreset,
   attachStatus,
+  taskbarStatus,
   activeLlm,
   brokenCount,
   pluginCount,
@@ -55,8 +75,11 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   onOpenAiCreator,
   onToggleEditMode,
   onChangeLayoutMode,
+  onRelayoutWindows,
   onCycleTheme,
   onToggleAttachDesktop,
+  onToggleTaskbarMode,
+  onOpenSystemSettings,
   onOpenHealth,
   onRebootHost,
 }) => {
@@ -70,38 +93,52 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   const timeStr = clock.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 
   const nextLayout = (): LayoutMode => {
-    if (layoutMode === 'grid') return 'free'
     if (layoutMode === 'free') return 'tiling'
-    return 'grid'
+    if (layoutMode === 'tiling') return 'grid'
+    if (layoutMode === 'grid') return 'monocle'
+    return 'free'
   }
+
+  const layoutLabel =
+    layoutMode === 'grid' ? '网格' : layoutMode === 'free' ? '自由' : layoutMode === 'tiling' ? '平铺' : '堆叠'
+
+  const layerLabel =
+    attachStatus.mode === 'bottom-lock'
+      ? '底层驻留'
+      : attachStatus.attached
+        ? '壁纸层'
+        : '独立窗'
+
+  const tbMode = taskbarStatus?.mode ?? 'immersive'
+  const taskbarLabel =
+    tbMode === 'immersive' ? '底栏:隐藏' : tbMode === 'autohide' ? '底栏:自动隐藏' : '底栏:原生'
+  const taskbarTitle = `${taskbarStatus?.message ?? 'Windows 底栏控制'}（点击在 方案2:沉浸隐藏 与 方案1:自动隐藏 间切换）`
 
   return (
     <header
-      className="fixed top-2 left-3 right-3 h-10 flex items-center justify-between px-3 gap-2 select-none"
+      className="fixed inset-0 h-10 flex items-center justify-between px-3 gap-2 select-none overflow-hidden"
       style={{
         zIndex: 900,
-        background: 'var(--desk-bg-surface)',
+        background: 'var(--desk-bg-surface-strong)',
         backdropFilter: 'blur(var(--desk-blur))',
         WebkitBackdropFilter: 'blur(var(--desk-blur))',
-        border: '1px solid var(--desk-border)',
-        borderRadius: 'var(--desk-radius)',
-        boxShadow: 'var(--desk-shadow)',
+        borderBottom: '1px solid var(--desk-border)',
         color: 'var(--desk-text-primary)',
       }}
     >
       {/* Left: Brand & Quick Launchers */}
-      <div className="flex items-center gap-2 min-w-0">
-        <div className="flex items-center gap-1.5 pr-2 border-r" style={{ borderColor: 'var(--desk-border)' }}>
+      <div className="flex items-center gap-2 min-w-0 shrink-0">
+        <div className="flex items-center gap-1.5 pr-2 border-r whitespace-nowrap shrink-0" style={{ borderColor: 'var(--desk-border)' }}>
           <div
-            className="w-2.5 h-2.5 rounded-full"
+            className="w-2.5 h-2.5 rounded-full shrink-0"
             style={{ background: 'var(--desk-accent)', boxShadow: '0 0 10px var(--desk-accent)' }}
           />
-          <span className="text-xs font-bold tracking-wide">superagent</span>
+          <span className="text-xs font-bold tracking-wide whitespace-nowrap">superagent</span>
         </div>
 
         <button
           onClick={onOpenLauncher}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition hover:brightness-110 cursor-pointer"
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition hover:brightness-110 cursor-pointer whitespace-nowrap shrink-0"
           style={{
             background: 'rgba(148, 163, 184, 0.12)',
             border: '1px solid var(--desk-border)',
@@ -111,12 +148,12 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         >
           <Search size={12} style={{ color: 'var(--desk-accent)' }} />
           <span>启动器</span>
-          <kbd className="text-[10px] opacity-60 hidden sm:inline">Alt+Space</kbd>
+          <kbd className="text-[10px] opacity-60 hidden lg:inline">Alt+Space</kbd>
         </button>
 
         <button
           onClick={onOpenSwitcher}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition hover:brightness-110 cursor-pointer"
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition hover:brightness-110 cursor-pointer whitespace-nowrap shrink-0"
           style={{
             background: 'rgba(148, 163, 184, 0.12)',
             border: '1px solid var(--desk-border)',
@@ -125,12 +162,12 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           title="窗口切换器 (Alt + Tab)"
         >
           <Layers size={12} style={{ color: 'var(--desk-accent)' }} />
-          <span className="hidden sm:inline">窗口切换</span>
+          <span>窗口切换</span>
         </button>
 
         <button
           onClick={onOpenAiCreator}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition hover:brightness-110 cursor-pointer"
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition hover:brightness-110 cursor-pointer whitespace-nowrap shrink-0"
           style={{
             background: 'var(--desk-accent-soft)',
             border: '1px solid var(--desk-border-active)',
@@ -144,7 +181,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
 
         <button
           onClick={onToggleEditMode}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition cursor-pointer"
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition cursor-pointer whitespace-nowrap shrink-0"
           style={{
             background: editMode ? 'var(--desk-accent)' : 'rgba(148, 163, 184, 0.12)',
             color: editMode ? '#08101e' : 'var(--desk-text-primary)',
@@ -159,22 +196,40 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
       </div>
 
       {/* Right: Layout / Theme / OS Layer / Health / Clock */}
-      <div className="flex items-center gap-1.5 text-xs shrink-0">
+      <div className="flex items-center gap-1.5 text-xs shrink-0 whitespace-nowrap">
         <button
           onClick={() => onChangeLayoutMode(nextLayout())}
-          className="flex items-center gap-1 px-2 py-1 rounded-lg cursor-pointer hover:brightness-110"
-          style={{ border: '1px solid var(--desk-border)', background: 'rgba(148, 163, 184, 0.08)' }}
-          title="切换画布布局模式 (grid / free / tiling)"
+          className="flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer hover:brightness-110 whitespace-nowrap shrink-0"
+          style={{
+            border: `1px solid ${layoutMode !== 'free' ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
+            background: layoutMode !== 'free' ? 'var(--desk-accent-soft)' : 'rgba(148, 163, 184, 0.08)',
+          }}
+          title="切换外部窗口与桌面布局模式 (free / tiling / grid / monocle)"
         >
           {layoutMode === 'grid' && <LayoutGrid size={12} />}
           {layoutMode === 'free' && <Move size={12} />}
           {layoutMode === 'tiling' && <Columns2 size={12} />}
-          <span className="hidden md:inline">{layoutMode === 'grid' ? '网格' : layoutMode === 'free' ? '自由' : '平铺'}</span>
+          {layoutMode === 'monocle' && <Maximize2 size={12} />}
+          <span>{layoutLabel}</span>
+          {wmState && wmState.enabled && wmState.managedCount > 0 && (
+            <span className="text-[10px] opacity-75 tabular-nums">({wmState.managedCount})</span>
+          )}
         </button>
+
+        {onRelayoutWindows && layoutMode !== 'free' && (
+          <button
+            onClick={onRelayoutWindows}
+            className="p-1.5 rounded-md cursor-pointer hover:brightness-125 shrink-0"
+            style={{ border: '1px solid var(--desk-border)', background: 'rgba(148, 163, 184, 0.08)' }}
+            title="立即重排所有纳管窗口"
+          >
+            <RefreshCw size={11} />
+          </button>
+        )}
 
         <button
           onClick={onCycleTheme}
-          className="flex items-center gap-1 px-2 py-1 rounded-lg cursor-pointer hover:brightness-110"
+          className="flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer hover:brightness-110 whitespace-nowrap shrink-0"
           style={{ border: '1px solid var(--desk-border)', background: 'rgba(148, 163, 184, 0.08)' }}
           title="一键切换全局主题 Token"
         >
@@ -184,7 +239,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
 
         <button
           onClick={onToggleAttachDesktop}
-          className="flex items-center gap-1 px-2 py-1 rounded-lg cursor-pointer hover:brightness-110"
+          className="flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer hover:brightness-110 whitespace-nowrap shrink-0"
           style={{
             border: `1px solid ${attachStatus.attached ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
             background: attachStatus.attached ? 'var(--desk-accent-soft)' : 'rgba(148, 163, 184, 0.08)',
@@ -192,12 +247,40 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           title={attachStatus.message}
         >
           {attachStatus.attached ? <Monitor size={12} /> : <MonitorOff size={12} />}
-          <span className="hidden xl:inline">{attachStatus.attached ? '已挂载壁纸层' : '挂载壁纸层'}</span>
+          <span className="hidden xl:inline">{layerLabel}</span>
         </button>
+
+        {onToggleTaskbarMode && (
+          <button
+            onClick={onToggleTaskbarMode}
+            className="flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer hover:brightness-110 whitespace-nowrap shrink-0"
+            style={{
+              border: `1px solid ${tbMode === 'immersive' ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
+              background: tbMode === 'immersive' ? 'var(--desk-accent-soft)' : 'rgba(148, 163, 184, 0.08)',
+            }}
+            title={taskbarTitle}
+          >
+            {tbMode === 'immersive' && <PanelBottomClose size={12} />}
+            {tbMode === 'autohide' && <PanelBottom size={12} />}
+            {tbMode === 'native' && <PanelBottomOpen size={12} />}
+            <span>{taskbarLabel}</span>
+          </button>
+        )}
+
+        {onOpenSystemSettings && (
+          <button
+            onClick={onOpenSystemSettings}
+            className="p-1.5 rounded-md cursor-pointer hover:brightness-125 shrink-0"
+            style={{ border: '1px solid var(--desk-border)', background: 'rgba(148, 163, 184, 0.08)' }}
+            title="打开 Windows 系统设置"
+          >
+            <Settings size={12} />
+          </button>
+        )}
 
         <button
           onClick={onOpenHealth}
-          className="flex items-center gap-1 px-2 py-1 rounded-lg cursor-pointer hover:brightness-110"
+          className="flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer hover:brightness-110 whitespace-nowrap shrink-0"
           style={{
             border: `1px solid ${brokenCount > 0 ? 'rgba(248,113,113,0.65)' : 'var(--desk-border)'}`,
             background: brokenCount > 0 ? 'rgba(127,29,29,0.4)' : 'rgba(148, 163, 184, 0.08)',

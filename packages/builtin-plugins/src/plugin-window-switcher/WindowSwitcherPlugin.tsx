@@ -1,13 +1,15 @@
 import React, { useEffect } from 'react'
-import { AppWindow, Monitor, Minimize2, X, Layers, Shield, ShieldOff } from 'lucide-react'
+import { AppWindow, Monitor, Minimize2, X, Layers, Shield, ShieldOff, Pin, PinOff } from 'lucide-react'
 import type { AltTabHookStatus, OsWindowInfo, WindowSwitcherState } from '@superagent/shared'
 
 export interface WindowSwitcherPluginProps {
   state: WindowSwitcherState
   hookStatus: AltTabHookStatus | null
+  floatingHwnds?: string[]
   onSelect: (hwnd: string) => void
   onHover: (index: number) => void
   onCloseWindow: (hwnd: string) => void
+  onToggleFloating?: (hwnd: string) => void
   onCancel: () => void
   onToggleHook: (enabled: boolean) => void
   onManualNav: (dir: 'left' | 'right' | 'up' | 'down') => void
@@ -16,9 +18,11 @@ export interface WindowSwitcherPluginProps {
 export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
   state,
   hookStatus,
+  floatingHwnds = [],
   onSelect,
   onHover,
   onCloseWindow,
+  onToggleFloating,
   onCancel,
   onToggleHook,
   onManualNav,
@@ -147,18 +151,32 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                       boxShadow: isSelected ? '0 0 0 2px rgba(56,189,248,0.22)' : 'none',
                     }}
                   >
-                    {/* Close button */}
+                    {/* Pin / Close actions */}
                     {!win.isSuperagent && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onCloseWindow(win.hwnd)
-                        }}
-                        title="关闭此窗口"
-                        className="absolute top-2 right-2 p-1 rounded-md opacity-0 group-hover:opacity-80 hover:!opacity-100 hover:bg-red-500/30 text-red-200 transition cursor-pointer"
-                      >
-                        <X size={12} />
-                      </button>
+                      <div className="absolute top-2 right-2 flex items-center gap-0.5">
+                        {onToggleFloating && win.windowRole === 'managed' && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onToggleFloating(win.hwnd)
+                            }}
+                            title={floatingHwnds.includes(win.hwnd) ? '重新纳入平铺/网格' : '设为浮动（不参与平铺）'}
+                            className="p-1 rounded-md opacity-0 group-hover:opacity-80 hover:!opacity-100 hover:bg-sky-500/25 text-sky-200 transition cursor-pointer"
+                          >
+                            {floatingHwnds.includes(win.hwnd) ? <PinOff size={12} /> : <Pin size={12} />}
+                          </button>
+                        )}
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onCloseWindow(win.hwnd)
+                          }}
+                          title="关闭此窗口"
+                          className="p-1 rounded-md opacity-0 group-hover:opacity-80 hover:!opacity-100 hover:bg-red-500/30 text-red-200 transition cursor-pointer"
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
                     )}
 
                     {/* Top Icon + App Name + Badges */}
@@ -196,6 +214,24 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                           {win.isSuperagent && (
                             <span className="text-[9px] px-1.5 py-0.5 rounded bg-purple-500/25 text-purple-200">
                               桌面
+                            </span>
+                          )}
+                          {!win.isSuperagent && win.windowRole === 'managed' && (
+                            <span
+                              className="text-[9px] px-1.5 py-0.5 rounded"
+                              style={{
+                                background: floatingHwnds.includes(win.hwnd)
+                                  ? 'rgba(251,191,36,0.22)'
+                                  : 'rgba(56,189,248,0.18)',
+                                color: floatingHwnds.includes(win.hwnd) ? '#fde68a' : '#bae6fd',
+                              }}
+                            >
+                              {floatingHwnds.includes(win.hwnd) ? '浮动' : '纳管'}
+                            </span>
+                          )}
+                          {!win.isSuperagent && win.windowRole === 'floating' && (
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-500/25 text-slate-300">
+                              浮动
                             </span>
                           )}
                         </div>

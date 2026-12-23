@@ -11,8 +11,10 @@ import {
   Monitor,
   Layers,
   Shield,
+  PanelBottomClose,
+  PanelBottomOpen,
 } from 'lucide-react'
-import type { OsAppInfo, OsWindowInfo, PluginRuntimeState } from '@superagent/shared'
+import type { OsAppInfo, OsWindowInfo, PluginRuntimeState, TaskbarMode, TaskbarStatus } from '@superagent/shared'
 
 export interface LauncherPluginProps {
   apps: OsAppInfo[]
@@ -27,6 +29,8 @@ export interface LauncherPluginProps {
   onToggleEditMode: () => void
   onOpenHealth: () => void
   onAttachToggle: () => void
+  taskbarStatus?: TaskbarStatus | null
+  onSetTaskbarMode?: (mode: TaskbarMode) => void
 }
 
 interface LauncherItem {
@@ -51,6 +55,8 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   onToggleEditMode,
   onOpenHealth,
   onAttachToggle,
+  taskbarStatus,
+  onSetTaskbarMode,
 }) => {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
@@ -134,6 +140,32 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
           onClose()
         },
       },
+      ...(onSetTaskbarMode
+        ? [
+            {
+              id: 'cmd:taskbar-toggle',
+              category: '桌面指令',
+              title: '切换底栏模式：沉浸隐藏 (方案2) / 自动隐藏 (方案1)',
+              subtitle: `当前状态：${taskbarStatus?.message ?? (taskbarStatus?.mode === 'autohide' ? '自动隐藏' : taskbarStatus?.mode === 'native' ? '原生底栏' : '沉浸隐藏')}`,
+              icon: <PanelBottomClose size={15} />,
+              run: () => {
+                onSetTaskbarMode(taskbarStatus?.mode === 'immersive' ? 'autohide' : 'immersive')
+                onClose()
+              },
+            },
+            {
+              id: 'cmd:taskbar-native',
+              category: '桌面指令',
+              title: '恢复 Windows 原生底栏',
+              subtitle: '立即显示系统底栏并还原初始自动隐藏与工作区设置',
+              icon: <PanelBottomOpen size={15} />,
+              run: () => {
+                onSetTaskbarMode('native')
+                onClose()
+              },
+            },
+          ]
+        : []),
     ]
 
     for (const c of commands) {
@@ -175,7 +207,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     }
 
     return list.slice(0, 30)
-  }, [query, apps, windows, plugins, onClose, onLaunchApp, onFocusWindow, onOpenAiCreator, onOpenSwitcher, onToggleAltTabHook, onToggleEditMode, onOpenHealth, onAttachToggle])
+  }, [query, apps, windows, plugins, taskbarStatus, onClose, onLaunchApp, onFocusWindow, onOpenAiCreator, onOpenSwitcher, onToggleAltTabHook, onToggleEditMode, onOpenHealth, onAttachToggle, onSetTaskbarMode])
 
   useEffect(() => {
     setActiveIndex(0)

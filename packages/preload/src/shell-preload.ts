@@ -4,6 +4,7 @@ import type { DeskHostBridge, RpcEventFrame, WindowRole } from '@superagent/shar
 function resolveWindowRole(): WindowRole {
   const loc = (globalThis as { location?: { hash?: string } }).location
   const hash = (loc?.hash || '').replace(/^#\/?/, '').toLowerCase()
+  if (hash.startsWith('topbar')) return 'topbar'
   if (hash.startsWith('overlay')) return 'overlay'
   if (hash.startsWith('recovery')) return 'recovery'
   return 'desktop'

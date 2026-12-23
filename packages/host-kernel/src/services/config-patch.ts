@@ -19,7 +19,11 @@ import '../types'
 const DEFAULT_BUNDLE: DeskBundleConfig = {
   version: 1,
   desktopAttach: 'manual',
+  desktopLayerMode: 'bottom-lock',
+  windowLayoutMode: 'free',
+  floatingProcesses: ['ScreenClippingHost', 'SnippingTool', 'Taskmgr', 'CalculatorApp'],
   altTabTakeover: true,
+  taskbarMode: 'immersive',
   plugins: {
     'plugin-wallpaper': { enabled: true, config: { style: 'aurora', showGridLines: true } },
     'plugin-statusbar': { enabled: true },
@@ -253,7 +257,11 @@ export class ConfigPatchService extends Service {
     return {
       version: bundle.version ?? 1,
       desktopAttach: patch.desktopAttach ?? bundle.desktopAttach ?? 'manual',
+      desktopLayerMode: patch.desktopLayerMode ?? bundle.desktopLayerMode ?? 'bottom-lock',
+      windowLayoutMode: patch.windowLayoutMode ?? bundle.windowLayoutMode ?? 'free',
+      floatingProcesses: patch.floatingProcesses ?? bundle.floatingProcesses ?? ['ScreenClippingHost', 'SnippingTool', 'Taskmgr', 'CalculatorApp'],
       altTabTakeover: patch.altTabTakeover ?? bundle.altTabTakeover ?? true,
+      taskbarMode: patch.taskbarMode ?? bundle.taskbarMode ?? 'immersive',
       activeLlmProvider: patch.activeLlmProvider ?? 'mock-demo',
       llmProviders,
       plugins: pluginsMerged,

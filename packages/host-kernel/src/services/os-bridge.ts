@@ -5,7 +5,15 @@ import os from 'node:os'
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import type { AltTabHookStatus, DesktopAttachStatus, OsAppInfo, OsWindowInfo } from '@superagent/shared'
+import type {
+  AltTabHookStatus,
+  DesktopAttachStatus,
+  OsAppInfo,
+  OsWindowInfo,
+  SimpleRect,
+  TaskbarMode,
+  TaskbarStatus,
+} from '@superagent/shared'
 import type { SwitcherNavDir } from './window-switcher'
 import '../types'
 
@@ -22,6 +30,15 @@ export type AltTabHookEvent =
   | { type: 'alt-release' }
   | { type: 'cancel' }
   | { type: 'nav'; dir: SwitcherNavDir }
+  | { type: 'win-foreground'; hwnd: string }
+  | { type: 'win-show'; hwnd: string }
+  | { type: 'win-hide'; hwnd: string }
+  | { type: 'win-destroy'; hwnd: string }
+  | { type: 'win-minimize'; hwnd: string }
+  | { type: 'win-restore'; hwnd: string }
+  | { type: 'win-drag-start'; hwnd: string }
+  | { type: 'win-drag-move'; hwnd: string; x: number; y: number; shift: boolean }
+  | { type: 'win-drag-end'; hwnd: string; x: number; y: number; shift: boolean }
   | { type: 'error'; message: string }
 
 interface Win32Bindings {
@@ -34,14 +51,20 @@ interface Win32Bindings {
   EnumWindowsProto: any
   SetParent: any
   SetWindowPos: any
+  BeginDeferWindowPos: any
+  DeferWindowPos: any
+  EndDeferWindowPos: any
   IsWindowVisible: any
   IsIconic: any
+  IsZoomed: any
   GetWindowTextW: any
+  GetClassNameW: any
   GetWindowRect: any
   GetWindowLongPtrW: any
   GetWindow: any
   GetForegroundWindow: any
   GetWindowThreadProcessId: any
+  GetSystemMetrics: any
   AttachThreadInput: any
   BringWindowToTop: any
   SetForegroundWindow: any
@@ -51,21 +74,60 @@ interface Win32Bindings {
   CloseHandle: any
   QueryFullProcessImageNameW: any
   DwmGetWindowAttribute: any
+  DwmGetWindowAttributeRect: any
+  SHAppBarMessage: any
+  SystemParametersInfoWGetRect: any
+  appBarDataSize: number
 }
 
 const SWP_NOSIZE = 0x0001
 const SWP_NOMOVE = 0x0002
+const SWP_NOZORDER = 0x0004
 const SWP_NOACTIVATE = 0x0010
 const HWND_BOTTOM = 1
+const HWND_TOPMOST = -1
 const SMTO_NORMAL = 0x0000
+const SW_HIDE = 0
+const SW_SHOW = 5
 const SW_RESTORE = 9
 const WM_CLOSE = 0x0010
+const GWL_STYLE = -16
 const GWL_EXSTYLE = -20
+const WS_THICKFRAME = 0x00040000
+const WS_MAXIMIZEBOX = 0x00010000
+const WS_CAPTION = 0x00c00000
 const WS_EX_TOOLWINDOW = 0x00000080
 const WS_EX_APPWINDOW = 0x00040000
 const GW_OWNER = 4
+const DWMWA_EXTENDED_FRAME_BOUNDS = 9
 const DWMWA_CLOAKED = 14
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+const ABM_NEW = 0x00
+const ABM_REMOVE = 0x01
+const ABM_QUERYPOS = 0x02
+const ABM_SETPOS = 0x03
+const ABM_GETSTATE = 0x04
+const ABM_SETSTATE = 0x0a
+const ABE_TOP = 1
+const ABS_AUTOHIDE = 0x01
+const SPI_GETWORKAREA = 0x0030
+const WM_USER_APPBAR = 0x0400 + 101
+
+const IGNORED_WINDOW_CLASSES = new Set([
+  'Progman',
+  'WorkerW',
+  'Shell_TrayWnd',
+  'Shell_SecondaryTrayWnd',
+  'NotifyIconOverflowWindow',
+  'Windows.UI.Core.CoreWindow',
+])
+
+const DEFAULT_FLOATING_PROCESSES = new Set([
+  'screenclippinghost',
+  'snippingtool',
+  'taskmgr',
+  'calculatorapp',
+])
 
 const IGNORED_WINDOW_TITLES = new Set([
   'Program Manager',
@@ -77,16 +139,18 @@ const IGNORED_WINDOW_TITLES = new Set([
   'superagent Recovery',
 ])
 
+// Module-level cache prevents koffi duplicate struct/prototype errors across tests and in-process Cordis rebootHost()
+const cachedWin32State: { attempted: boolean; bindings: Win32Bindings | null; error?: string } = {
+  attempted: false,
+  bindings: null,
+}
+
 export class OSBridgeService extends Service {
   static readonly provide = 'osBridge'
   static readonly inject = ['gateway', 'hostDeps']
 
   private readonly ownerCtx: Context
   private readonly electronDeps: ElectronOsDeps
-  private readonly win32State: { attempted: boolean; bindings: Win32Bindings | null; error?: string } = {
-    attempted: false,
-    bindings: null,
-  }
   private readonly attachState: { status: DesktopAttachStatus; originalParent: bigint | null } = {
     status: {
       supported: process.platform === 'win32' || process.platform === 'darwin',
@@ -102,6 +166,41 @@ export class OSBridgeService extends Service {
   }
   private readonly appCache: { ts: number; apps: OsAppInfo[] } = { ts: 0, apps: [] }
   private readonly iconCache = new Map<string, string | null>()
+  private readonly floatingProcesses = new Set<string>(DEFAULT_FLOATING_PROCESSES)
+  private readonly appBarState: {
+    registeredHwnd: bigint
+    heightDip: number
+    rectPx: SimpleRect | null
+    inEnforce: boolean
+  } = {
+    registeredHwnd: 0n,
+    heightDip: 0,
+    rectPx: null,
+    inEnforce: false,
+  }
+  private readonly taskbarState: {
+    mode: TaskbarMode
+    captured: boolean
+    originalWorkArea: { left: number; top: number; right: number; bottom: number } | null
+    originalAutoHideState: number
+    originalPrimaryTrayVisible: boolean
+    autoHideModified: boolean
+    taskbarHidden: boolean
+    lastDisplayBoundsPx: { left: number; top: number; right: number; bottom: number } | null
+    lastTopReservedPx: number
+    message: string
+  } = {
+    mode: 'native',
+    captured: false,
+    originalWorkArea: null,
+    originalAutoHideState: 0,
+    originalPrimaryTrayVisible: true,
+    autoHideModified: false,
+    taskbarHidden: false,
+    lastDisplayBoundsPx: null,
+    lastTopReservedPx: 0,
+    message: process.platform === 'win32' ? '使用 Windows 原生底栏' : '当前平台不支持 Windows 任务栏接管',
+  }
   private readonly hookState: {
     proc: ChildProcessByStdio<Writable, Readable, null> | null
     binaryPath: string
@@ -133,19 +232,27 @@ export class OSBridgeService extends Service {
         clearInterval(this.clipboardState.timer)
         this.clipboardState.timer = null
       }
+      this.unregisterTopAppBar()
+      this.restoreTaskbarOnExit()
       this.stopAltTabHook()
     }, 'os-bridge:cleanup')
   }
 
   private loadWin32(): Win32Bindings | null {
     if (process.platform !== 'win32') return null
-    if (this.win32State.attempted) return this.win32State.bindings
-    this.win32State.attempted = true
+    if (cachedWin32State.attempted) return cachedWin32State.bindings
+    cachedWin32State.attempted = true
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const koffi = require('koffi')
       const user32 = koffi.load('user32.dll')
       const kernel32 = koffi.load('kernel32.dll')
+      let shell32: any = null
+      try {
+        shell32 = koffi.load('shell32.dll')
+      } catch {
+        shell32 = null
+      }
       let dwmapi: any = null
       try {
         dwmapi = koffi.load('dwmapi.dll')
@@ -157,6 +264,14 @@ export class OSBridgeService extends Service {
         top: 'int32',
         right: 'int32',
         bottom: 'int32',
+      })
+      const APPBARDATA = koffi.struct('SA_APPBARDATA', {
+        cbSize: 'uint32',
+        hWnd: 'uintptr_t',
+        uCallbackMessage: 'uint32',
+        uEdge: 'uint32',
+        rc: 'SA_RECT',
+        lParam: 'intptr_t',
       })
       const EnumWindowsProto = koffi.proto('bool __stdcall EnumWindowsProc(uintptr_t hwnd, intptr_t lParam)')
 
@@ -178,9 +293,16 @@ export class OSBridgeService extends Service {
         SetWindowPos: user32.func(
           'bool __stdcall SetWindowPos(uintptr_t hWnd, intptr_t hWndInsertAfter, int X, int Y, int cx, int cy, uint32 uFlags)'
         ),
+        BeginDeferWindowPos: user32.func('uintptr_t __stdcall BeginDeferWindowPos(int nNumWindows)'),
+        DeferWindowPos: user32.func(
+          'uintptr_t __stdcall DeferWindowPos(uintptr_t hWinPosInfo, uintptr_t hWnd, intptr_t hWndInsertAfter, int x, int y, int cx, int cy, uint32 uFlags)'
+        ),
+        EndDeferWindowPos: user32.func('bool __stdcall EndDeferWindowPos(uintptr_t hWinPosInfo)'),
         IsWindowVisible: user32.func('bool __stdcall IsWindowVisible(uintptr_t hWnd)'),
         IsIconic: user32.func('bool __stdcall IsIconic(uintptr_t hWnd)'),
+        IsZoomed: user32.func('bool __stdcall IsZoomed(uintptr_t hWnd)'),
         GetWindowTextW: user32.func('int __stdcall GetWindowTextW(uintptr_t hWnd, uint16* lpString, int nMaxCount)'),
+        GetClassNameW: user32.func('int __stdcall GetClassNameW(uintptr_t hWnd, uint16* lpClassName, int nMaxCount)'),
         GetWindowRect: user32.func('bool __stdcall GetWindowRect(uintptr_t hWnd, _Out_ SA_RECT* lpRect)'),
         GetWindowLongPtrW: user32.func('intptr_t __stdcall GetWindowLongPtrW(uintptr_t hWnd, int nIndex)'),
         GetWindow: user32.func('uintptr_t __stdcall GetWindow(uintptr_t hWnd, uint32 uCmd)'),
@@ -188,6 +310,7 @@ export class OSBridgeService extends Service {
         GetWindowThreadProcessId: user32.func(
           'uint32 __stdcall GetWindowThreadProcessId(uintptr_t hWnd, _Out_ uint32* lpdwProcessId)'
         ),
+        GetSystemMetrics: user32.func('int __stdcall GetSystemMetrics(int nIndex)'),
         AttachThreadInput: user32.func('bool __stdcall AttachThreadInput(uint32 idAttach, uint32 idAttachTo, bool fAttach)'),
         BringWindowToTop: user32.func('bool __stdcall BringWindowToTop(uintptr_t hWnd)'),
         SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(uintptr_t hWnd)'),
@@ -201,12 +324,23 @@ export class OSBridgeService extends Service {
         DwmGetWindowAttribute: dwmapi
           ? dwmapi.func('int32 __stdcall DwmGetWindowAttribute(uintptr_t hwnd, uint32 dwAttribute, _Out_ uint32* pvAttribute, uint32 cbAttribute)')
           : null,
+        DwmGetWindowAttributeRect: dwmapi
+          ? dwmapi.func('int32 __stdcall DwmGetWindowAttribute(uintptr_t hwnd, uint32 dwAttribute, _Out_ SA_RECT* pvAttribute, uint32 cbAttribute)')
+          : null,
+        SHAppBarMessage: shell32
+          ? shell32.func('uintptr_t __stdcall SHAppBarMessage(uint32 dwMessage, _Inout_ SA_APPBARDATA* pData)')
+          : null,
+        SystemParametersInfoWGetRect: user32.func(
+          'bool __stdcall SystemParametersInfoW(uint32 uiAction, uint32 uiParam, _Out_ SA_RECT* pvParam, uint32 fWinIni)'
+        ),
+        appBarDataSize: koffi.sizeof(APPBARDATA),
       }
       void RECT
-      this.win32State.bindings = bindings
+      void APPBARDATA
+      cachedWin32State.bindings = bindings
       return bindings
     } catch (err) {
-      this.win32State.error = err instanceof Error ? err.message : String(err)
+      cachedWin32State.error = err instanceof Error ? err.message : String(err)
       return null
     }
   }
@@ -231,6 +365,7 @@ export class OSBridgeService extends Service {
     )
     gw.expose('os.getAltTabHookStatus', () => this.getAltTabHookStatus())
     gw.expose('os.setAltTabHookEnabled', (enabled: boolean) => this.setAltTabHookEnabled(Boolean(enabled)))
+    gw.expose('os.getTaskbarStatus', () => this.getTaskbarStatus())
     gw.expose('os.attachDesktop', () => {
       const win = this.ownerCtx.hostDeps.getDesktopWindow?.()
       if (!win) return this.attachState.status
@@ -336,7 +471,7 @@ export class OSBridgeService extends Service {
         supported: false,
         attached: false,
         mode: 'fallback',
-        message: `koffi Win32 桥不可用 (${this.win32State.error ?? 'unsupported'})，保持独立窗口模式`,
+        message: `koffi Win32 桥不可用 (${cachedWin32State.error ?? 'unsupported'})，保持独立窗口模式`,
       }
       return this.getDesktopAttachStatus()
     }
@@ -435,9 +570,6 @@ export class OSBridgeService extends Service {
         // ignore
       }
     }
-    if (process.env.SUPERAGENT_SMOKE_TEST !== '1' && !win.isDestroyed()) {
-      win.setFullScreen(true)
-    }
     this.attachState.status = {
       supported: Boolean(w32),
       attached: false,
@@ -472,11 +604,752 @@ export class OSBridgeService extends Service {
     }
   }
 
+  isAppBarSupported(): boolean {
+    const w32 = this.loadWin32()
+    return Boolean(w32?.SHAppBarMessage && w32.appBarDataSize > 0)
+  }
+
+  /**
+   * Register the top bar as a Windows Shell AppBar (`SHAppBarMessage`), shrinking the
+   * OS workArea from the top so maximized and normal windows sit BELOW the bar instead
+   * of having their titlebars and buttons covered.
+   */
+  registerTopAppBar(
+    win: Electron.BrowserWindow,
+    displayBounds: SimpleRect,
+    scaleFactor: number,
+    heightDip: number
+  ): { ok: boolean; dipBounds: SimpleRect } {
+    const fallbackDip: SimpleRect = {
+      x: displayBounds.x,
+      y: displayBounds.y,
+      w: displayBounds.w,
+      h: heightDip,
+    }
+    const w32 = this.loadWin32()
+    if (!w32?.SHAppBarMessage || win.isDestroyed()) {
+      return { ok: false, dipBounds: fallbackDip }
+    }
+
+    const sf = scaleFactor > 0 ? scaleFactor : 1
+    const leftPx = Math.round(displayBounds.x * sf)
+    const topPx = Math.round(displayBounds.y * sf)
+    const rightPx = Math.round((displayBounds.x + displayBounds.w) * sf)
+    const bottomPx = Math.round((displayBounds.y + displayBounds.h) * sf)
+    const heightPx = Math.round(heightDip * sf)
+    const hwnd = this.readHwnd(win)
+
+    // Snapshot original taskbar visibility, auto-hide flag, and workArea BEFORE ABM_SETPOS mutates workArea.top
+    this.captureOriginalTaskbarSnapshot()
+    this.taskbarState.lastDisplayBoundsPx = { left: leftPx, top: topPx, right: rightPx, bottom: bottomPx }
+    this.taskbarState.lastTopReservedPx = heightPx
+
+    if (this.appBarState.registeredHwnd !== 0n && this.appBarState.registeredHwnd !== hwnd) {
+      this.unregisterTopAppBar()
+    }
+
+    const abd = {
+      cbSize: w32.appBarDataSize,
+      hWnd: hwnd,
+      uCallbackMessage: WM_USER_APPBAR,
+      uEdge: ABE_TOP,
+      rc: {
+        left: leftPx,
+        top: topPx,
+        right: rightPx,
+        bottom: topPx + heightPx,
+      },
+      lParam: 0n,
+    }
+
+    try {
+      if (this.appBarState.inEnforce) {
+        return { ok: false, dipBounds: fallbackDip }
+      }
+      this.appBarState.inEnforce = true
+      if (this.appBarState.registeredHwnd !== hwnd) {
+        w32.SHAppBarMessage(ABM_NEW, abd)
+        this.appBarState.registeredHwnd = hwnd
+      }
+      w32.SHAppBarMessage(ABM_QUERYPOS, abd)
+      abd.rc.left = leftPx
+      abd.rc.right = rightPx
+      abd.rc.bottom = abd.rc.top + heightPx
+      w32.SHAppBarMessage(ABM_SETPOS, abd)
+      this.appBarState.heightDip = heightDip
+
+      const barW = Math.max(320, abd.rc.right - abd.rc.left)
+      const barH = Math.max(16, abd.rc.bottom - abd.rc.top)
+      this.appBarState.rectPx = { x: abd.rc.left, y: abd.rc.top, w: barW, h: barH }
+
+      // Bypass Electron/Chromium setBounds workArea clamping by positioning via raw Win32 SetWindowPos
+      w32.SetWindowPos(hwnd, HWND_TOPMOST, abd.rc.left, abd.rc.top, barW, barH, SWP_NOACTIVATE)
+
+      const dipBounds: SimpleRect = {
+        x: Math.round(abd.rc.left / sf),
+        y: Math.round(abd.rc.top / sf),
+        w: Math.max(320, Math.round(barW / sf)),
+        h: heightDip,
+      }
+      return { ok: true, dipBounds }
+    } catch {
+      return { ok: false, dipBounds: fallbackDip }
+    } finally {
+      this.appBarState.inEnforce = false
+    }
+  }
+
+  /**
+   * Re-assert the AppBar's exact physical screen rect whenever Chromium tries
+   * to clamp it down below the reserved AppBar workArea inset.
+   */
+  enforceTopAppBarBounds(win: Electron.BrowserWindow): boolean {
+    const rect = this.appBarState.rectPx
+    if (!rect || this.appBarState.registeredHwnd === 0n || this.appBarState.inEnforce || win.isDestroyed()) {
+      return false
+    }
+    const w32 = this.loadWin32()
+    if (!w32) return false
+    this.appBarState.inEnforce = true
+    try {
+      const hwnd = this.readHwnd(win)
+      const cur = { left: 0, top: 0, right: 0, bottom: 0 }
+      if (w32.GetWindowRect(hwnd, cur)) {
+        const curW = cur.right - cur.left
+        const curH = cur.bottom - cur.top
+        if (cur.left === rect.x && cur.top === rect.y && curW === rect.w && curH === rect.h) {
+          return true
+        }
+      }
+      w32.SetWindowPos(hwnd, HWND_TOPMOST, rect.x, rect.y, rect.w, rect.h, SWP_NOACTIVATE)
+      return true
+    } catch {
+      return false
+    } finally {
+      this.appBarState.inEnforce = false
+    }
+  }
+
+  getPhysicalWindowRect(win: Electron.BrowserWindow): SimpleRect | null {
+    if (win.isDestroyed()) return null
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const hwnd = this.readHwnd(win)
+      const cur = { left: 0, top: 0, right: 0, bottom: 0 }
+      if (!w32.GetWindowRect(hwnd, cur)) return null
+      return {
+        x: cur.left,
+        y: cur.top,
+        w: cur.right - cur.left,
+        h: cur.bottom - cur.top,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  unregisterTopAppBar(): boolean {
+    if (this.appBarState.registeredHwnd === 0n) return false
+    const w32 = this.loadWin32()
+    const hwnd = this.appBarState.registeredHwnd
+    this.appBarState.registeredHwnd = 0n
+    this.appBarState.heightDip = 0
+    this.appBarState.rectPx = null
+    if (!w32?.SHAppBarMessage) return false
+    try {
+      w32.SHAppBarMessage(ABM_REMOVE, {
+        cbSize: w32.appBarDataSize,
+        hWnd: hwnd,
+        uCallbackMessage: 0,
+        uEdge: ABE_TOP,
+        rc: { left: 0, top: 0, right: 0, bottom: 0 },
+        lParam: 0n,
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private getPrimaryTaskbarHwnd(w32: Win32Bindings): bigint {
+    try {
+      return BigInt(w32.FindWindowW('Shell_TrayWnd', null))
+    } catch {
+      return 0n
+    }
+  }
+
+  private getTaskbarHwnds(w32: Win32Bindings): bigint[] {
+    const out: bigint[] = []
+    const seen = new Set<bigint>()
+    const primary = this.getPrimaryTaskbarHwnd(w32)
+    if (primary !== 0n) {
+      seen.add(primary)
+      out.push(primary)
+    }
+    try {
+      let prev = 0n
+      for (let i = 0; i < 16; i++) {
+        const next = BigInt(w32.FindWindowExW(0n, prev, 'Shell_SecondaryTrayWnd', null))
+        if (next === 0n || seen.has(next)) break
+        seen.add(next)
+        out.push(next)
+        prev = next
+      }
+    } catch {
+      // ignore secondary tray probe errors
+    }
+    return out
+  }
+
+  private captureOriginalTaskbarSnapshot(): void {
+    if (this.taskbarState.captured) return
+    const w32 = this.loadWin32()
+    if (!w32) return
+    try {
+      const wa = { left: 0, top: 0, right: 0, bottom: 0 }
+      if (w32.SystemParametersInfoWGetRect(SPI_GETWORKAREA, 0, wa, 0) && wa.right > wa.left && wa.bottom > wa.top) {
+        this.taskbarState.originalWorkArea = { ...wa }
+      }
+    } catch {
+      // ignore
+    }
+    const primaryTray = this.getPrimaryTaskbarHwnd(w32)
+    if (primaryTray !== 0n) {
+      try {
+        this.taskbarState.originalPrimaryTrayVisible = Boolean(w32.IsWindowVisible(primaryTray))
+      } catch {
+        this.taskbarState.originalPrimaryTrayVisible = true
+      }
+      if (w32.SHAppBarMessage) {
+        try {
+          const state = Number(
+            w32.SHAppBarMessage(ABM_GETSTATE, {
+              cbSize: w32.appBarDataSize,
+              hWnd: primaryTray,
+              uCallbackMessage: 0,
+              uEdge: 0,
+              rc: { left: 0, top: 0, right: 0, bottom: 0 },
+              lParam: 0n,
+            })
+          )
+          if (Number.isFinite(state) && state >= 0) {
+            this.taskbarState.originalAutoHideState = state
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.taskbarState.captured = true
+  }
+
+  private setSystemTaskbarAutoHideState(w32: Win32Bindings, stateFlags: number): boolean {
+    if (!w32.SHAppBarMessage) return false
+    const primaryTray = this.getPrimaryTaskbarHwnd(w32)
+    if (primaryTray === 0n) return false
+    try {
+      w32.SHAppBarMessage(ABM_SETSTATE, {
+        cbSize: w32.appBarDataSize,
+        hWnd: primaryTray,
+        uCallbackMessage: 0,
+        uEdge: 0,
+        rc: { left: 0, top: 0, right: 0, bottom: 0 },
+        lParam: BigInt(stateFlags),
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private syncTaskbarHookTracking(): void {
+    const proc = this.hookState.proc
+    if (!proc || !proc.stdin || proc.stdin.destroyed) return
+    const origState = this.taskbarState.originalAutoHideState >>> 0
+    if (this.taskbarState.mode === 'immersive' && this.taskbarState.taskbarHidden) {
+      this.sendHookCmd(`taskbar-hide ${origState}`)
+    } else if (this.taskbarState.mode === 'autohide' && this.taskbarState.autoHideModified) {
+      this.sendHookCmd(`taskbar-autohide ${origState}`)
+    } else {
+      this.sendHookCmd('taskbar-restore')
+    }
+  }
+
+  getOriginalTaskbarAutoHide(): boolean {
+    return (this.taskbarState.originalAutoHideState & ABS_AUTOHIDE) !== 0
+  }
+
+  isPrimaryTaskbarVisible(): boolean {
+    const w32 = this.loadWin32()
+    if (!w32) return false
+    const primaryTray = this.getPrimaryTaskbarHwnd(w32)
+    if (primaryTray === 0n) return false
+    try {
+      return Boolean(w32.IsWindowVisible(primaryTray))
+    } catch {
+      return false
+    }
+  }
+
+  isSystemTaskbarAutoHide(): boolean {
+    const w32 = this.loadWin32()
+    if (!w32?.SHAppBarMessage) return false
+    const primaryTray = this.getPrimaryTaskbarHwnd(w32)
+    if (primaryTray === 0n) return false
+    try {
+      const state = Number(
+        w32.SHAppBarMessage(ABM_GETSTATE, {
+          cbSize: w32.appBarDataSize,
+          hWnd: primaryTray,
+          uCallbackMessage: 0,
+          uEdge: 0,
+          rc: { left: 0, top: 0, right: 0, bottom: 0 },
+          lParam: 0n,
+        })
+      )
+      return (state & ABS_AUTOHIDE) !== 0
+    } catch {
+      return false
+    }
+  }
+
+  getSystemWorkAreaPx(): SimpleRect | null {
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const wa = { left: 0, top: 0, right: 0, bottom: 0 }
+      if (!w32.SystemParametersInfoWGetRect(SPI_GETWORKAREA, 0, wa, 0)) return null
+      return { x: wa.left, y: wa.top, w: wa.right - wa.left, h: wa.bottom - wa.top }
+    } catch {
+      return null
+    }
+  }
+
+  getTaskbarStatus(): TaskbarStatus {
+    return {
+      supported: process.platform === 'win32' && Boolean(this.loadWin32()),
+      mode: this.taskbarState.mode,
+      taskbarHidden: this.taskbarState.taskbarHidden,
+      autoHideActive:
+        this.taskbarState.mode === 'autohide' ||
+        (process.platform === 'win32' && this.isSystemTaskbarAutoHide()),
+      message: this.taskbarState.message,
+    }
+  }
+
+  private broadcastTaskbarStatus(): void {
+    this.ownerCtx.gateway.broadcast('os:taskbar-status', this.getTaskbarStatus())
+  }
+
+  applyTaskbarMode(
+    mode: TaskbarMode,
+    displayBounds?: SimpleRect,
+    scaleFactor?: number,
+    topReservedDip = 40
+  ): TaskbarStatus {
+    const w32 = this.loadWin32()
+    if (!w32) {
+      this.taskbarState.mode = mode
+      this.taskbarState.taskbarHidden = false
+      this.taskbarState.message = '当前平台不支持 Windows 任务栏接管'
+      this.broadcastTaskbarStatus()
+      return this.getTaskbarStatus()
+    }
+
+    this.captureOriginalTaskbarSnapshot()
+
+    if (displayBounds) {
+      const sf = scaleFactor && scaleFactor > 0 ? scaleFactor : 1
+      this.taskbarState.lastDisplayBoundsPx = {
+        left: Math.round(displayBounds.x * sf),
+        top: Math.round(displayBounds.y * sf),
+        right: Math.round((displayBounds.x + displayBounds.w) * sf),
+        bottom: Math.round((displayBounds.y + displayBounds.h) * sf),
+      }
+      this.taskbarState.lastTopReservedPx = Math.round(topReservedDip * sf)
+    }
+
+    const trays = this.getTaskbarHwnds(w32)
+    const hookReady = Boolean(this.hookState.proc && this.hookState.ready)
+
+    if (mode === 'immersive') {
+      // Enable ABS_AUTOHIDE FIRST so Windows Explorer natively releases the bottom 72px workArea reservation
+      this.setSystemTaskbarAutoHideState(w32, this.taskbarState.originalAutoHideState | ABS_AUTOHIDE)
+      this.taskbarState.autoHideModified =
+        this.taskbarState.autoHideModified || (this.taskbarState.originalAutoHideState & ABS_AUTOHIDE) === 0
+      for (const hwnd of trays) {
+        try {
+          w32.ShowWindow(hwnd, SW_HIDE)
+        } catch {
+          // ignore
+        }
+      }
+      this.taskbarState.mode = 'immersive'
+      this.taskbarState.taskbarHidden = true
+      this.syncTaskbarHookTracking()
+      this.taskbarState.message = '方案2 · 已沉浸隐藏 Windows 底栏（退出或崩溃时自动恢复）'
+    } else if (mode === 'autohide') {
+      this.taskbarState.mode = 'autohide'
+      this.taskbarState.taskbarHidden = false
+      this.taskbarState.autoHideModified =
+        this.taskbarState.autoHideModified || (this.taskbarState.originalAutoHideState & ABS_AUTOHIDE) === 0
+      const ok = this.setSystemTaskbarAutoHideState(w32, this.taskbarState.originalAutoHideState | ABS_AUTOHIDE)
+      if (hookReady) {
+        // sa-key-hook.exe atomically clears g_hideTaskbarGuard BEFORE calling SW_SHOW (zero race)
+        this.syncTaskbarHookTracking()
+      } else {
+        for (const hwnd of trays) {
+          try {
+            w32.ShowWindow(hwnd, SW_SHOW)
+          } catch {
+            // ignore
+          }
+        }
+      }
+      this.taskbarState.message = ok
+        ? '方案1 · Windows 底栏已设为自动隐藏（鼠标移到底部可唤出）'
+        : '方案1 · 已显示 Windows 底栏，但设置自动隐藏失败'
+    } else {
+      this.taskbarState.mode = 'native'
+      this.taskbarState.taskbarHidden = false
+      if (hookReady) {
+        this.syncTaskbarHookTracking()
+      } else {
+        for (const hwnd of trays) {
+          try {
+            w32.ShowWindow(hwnd, SW_SHOW)
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (this.taskbarState.autoHideModified) {
+        this.setSystemTaskbarAutoHideState(w32, this.taskbarState.originalAutoHideState)
+        this.taskbarState.autoHideModified = false
+      }
+      this.taskbarState.message = '已恢复 Windows 原生底栏'
+    }
+
+    this.broadcastTaskbarStatus()
+    return this.getTaskbarStatus()
+  }
+
+  restoreTaskbarOnExit(): boolean {
+    const hookReady = Boolean(this.hookState.proc && this.hookState.ready)
+    if (hookReady) {
+      this.sendHookCmd('taskbar-restore')
+    }
+    if (!this.taskbarState.captured) return false
+    const w32 = this.loadWin32()
+    if (!w32) return false
+
+    if (!hookReady && (this.taskbarState.originalPrimaryTrayVisible || this.taskbarState.taskbarHidden)) {
+      const trays = this.getTaskbarHwnds(w32)
+      for (const hwnd of trays) {
+        try {
+          w32.ShowWindow(hwnd, SW_SHOW)
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (this.taskbarState.autoHideModified) {
+      this.setSystemTaskbarAutoHideState(w32, this.taskbarState.originalAutoHideState)
+      this.taskbarState.autoHideModified = false
+    }
+    this.taskbarState.mode = 'native'
+    this.taskbarState.taskbarHidden = false
+    this.taskbarState.message = '已恢复 Windows 原生底栏'
+    this.broadcastTaskbarStatus()
+    return true
+  }
+
+  /**
+   * Gently shift any non-minimized, non-maximized managed window whose visual top edge
+   * sits behind the top AppBar down below `topPx` (physical pixels). Maximized windows
+   * are shifted automatically by Windows Shell on `ABM_SETPOS`.
+   */
+  nudgeOverlappingWindowsBelow(topPx: number): number {
+    const w32 = this.loadWin32()
+    if (!w32) return 0
+    const wins = this.listOpenWindows()
+    let moved = 0
+    for (const win of wins) {
+      if (win.windowRole !== 'managed' || win.isMinimized || win.isMaximized || win.isSuperagent) continue
+      const hwnd = BigInt(win.hwnd)
+      try {
+        const winRect = { left: 0, top: 0, right: 0, bottom: 0 }
+        if (!w32.GetWindowRect(hwnd, winRect)) continue
+        let visualTop = winRect.top
+        let topPad = 0
+        if (w32.DwmGetWindowAttributeRect) {
+          const frameRect = { left: 0, top: 0, right: 0, bottom: 0 }
+          if (w32.DwmGetWindowAttributeRect(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, frameRect, 16) === 0) {
+            visualTop = frameRect.top
+            topPad = Math.max(0, Math.min(24, frameRect.top - winRect.top))
+          }
+        }
+        if (visualTop < topPx) {
+          w32.SetWindowPos(hwnd, 0n, winRect.left, Math.round(topPx - topPad), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+          moved += 1
+        }
+      } catch {
+        // ignore UIPI-protected windows
+      }
+    }
+    return moved
+  }
+
+  getWindowHandleString(win: Electron.BrowserWindow | null): string | null {
+    if (!win || win.isDestroyed()) return null
+    try {
+      return this.readHwnd(win).toString()
+    } catch {
+      return null
+    }
+  }
+
+  setFloatingProcesses(names: string[]): void {
+    this.floatingProcesses.clear()
+    for (const d of DEFAULT_FLOATING_PROCESSES) this.floatingProcesses.add(d)
+    for (const n of names) {
+      if (n && n.trim()) this.floatingProcesses.add(n.trim().toLowerCase())
+    }
+  }
+
+  /**
+   * Keep the superagent desktop canvas pinned underneath every native app window
+   * (`HWND_BOTTOM`) without WorkerW parent coupling quirks on Win11 24H2.
+   */
+  pinWindowToBottom(
+    win: Electron.BrowserWindow,
+    displayBounds?: SimpleRect,
+    scaleFactor?: number
+  ): DesktopAttachStatus {
+    if (process.platform === 'darwin') {
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+      win.setAlwaysOnTop(false)
+      this.attachState.status = {
+        supported: true,
+        attached: true,
+        mode: 'bottom-lock',
+        message: '已锁定至 macOS 底层桌面模式',
+      }
+      return this.getDesktopAttachStatus()
+    }
+
+    const w32 = this.loadWin32()
+    if (!w32) {
+      this.attachState.status = {
+        supported: false,
+        attached: false,
+        mode: 'fallback',
+        message: `koffi Win32 桥不可用 (${cachedWin32State.error ?? 'unsupported'})`,
+      }
+      return this.getDesktopAttachStatus()
+    }
+
+    if (this.attachState.status.mode === 'workerw-sibling' || this.attachState.status.mode === 'workerw-child') {
+      try {
+        w32.SetParent(this.readHwnd(win), 0n)
+      } catch {
+        // ignore
+      }
+    }
+    if (win.isFullScreen()) {
+      win.setFullScreen(false)
+    }
+    const myHwnd = this.readHwnd(win)
+    if (displayBounds) {
+      const sf = scaleFactor && scaleFactor > 0 ? scaleFactor : 1
+      const leftPx = Math.round(displayBounds.x * sf)
+      const topPx = Math.round(displayBounds.y * sf)
+      const widthPx = Math.round(displayBounds.w * sf)
+      const heightPx = Math.round(displayBounds.h * sf)
+      const cur = { left: 0, top: 0, right: 0, bottom: 0 }
+      const matches =
+        w32.GetWindowRect(myHwnd, cur) &&
+        cur.left === leftPx &&
+        cur.top === topPx &&
+        cur.right - cur.left === widthPx &&
+        cur.bottom - cur.top === heightPx
+      if (matches) {
+        // Z-order only when rect already matches, avoiding redundant WM_MOVE/WM_SIZE
+        w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+      } else {
+        // Raw Win32 SetWindowPos bypasses Chromium workArea clamping so the desktop canvas stays flush at y=0
+        w32.SetWindowPos(myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
+      }
+    } else {
+      w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    }
+    this.attachState.status = {
+      supported: true,
+      attached: true,
+      mode: 'bottom-lock',
+      message: '已锁定至桌面底层 (HWND_BOTTOM)，所有应用浮于其上',
+    }
+    return this.getDesktopAttachStatus()
+  }
+
+  private classifyWindow(
+    w32: Win32Bindings,
+    pid: number | undefined,
+    processName: string | undefined,
+    windowClass: string,
+    style: bigint,
+    exStyle: bigint,
+    owner: bigint,
+    isMinimized: boolean,
+    rect: SimpleRect
+  ): 'managed' | 'floating' | 'ignored' {
+    if (pid === process.pid) return 'ignored'
+    if (IGNORED_WINDOW_CLASSES.has(windowClass)) return 'ignored'
+
+    const hasCaption = (style & BigInt(WS_CAPTION)) === BigInt(WS_CAPTION)
+    const hasThickFrame = (style & BigInt(WS_THICKFRAME)) !== 0n
+    const hasMaxBox = (style & BigInt(WS_MAXIMIZEBOX)) !== 0n
+    const isAppWindow = (exStyle & BigInt(WS_EX_APPWINDOW)) !== 0n
+
+    if (!isMinimized) {
+      const screenW = Number(w32.GetSystemMetrics(0)) || 1920
+      const screenH = Number(w32.GetSystemMetrics(1)) || 1080
+      if (rect.w >= screenW && rect.h >= screenH && !hasCaption && !hasThickFrame) {
+        return 'ignored' // exclusive/borderless fullscreen game or presentation
+      }
+    }
+
+    if (windowClass === '#32770') return 'floating' // Win32 dialog
+    if (owner !== 0n && !isAppWindow) return 'floating'
+    if (!hasThickFrame || !hasMaxBox) return 'floating'
+    if (processName && this.floatingProcesses.has(processName.toLowerCase())) return 'floating'
+
+    return 'managed'
+  }
+
+  private computeCompensatedRect(w32: Win32Bindings, hwnd: bigint, target: SimpleRect): SimpleRect {
+    if (!w32.DwmGetWindowAttributeRect) return target
+    try {
+      const winRect = { left: 0, top: 0, right: 0, bottom: 0 }
+      const frameRect = { left: 0, top: 0, right: 0, bottom: 0 }
+      if (!w32.GetWindowRect(hwnd, winRect)) return target
+      const hr = w32.DwmGetWindowAttributeRect(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, frameRect, 16)
+      if (hr !== 0) return target
+      const clamp = (v: number) => Math.max(0, Math.min(24, v))
+      const leftPad = clamp(frameRect.left - winRect.left)
+      const topPad = clamp(frameRect.top - winRect.top)
+      const rightPad = clamp(winRect.right - frameRect.right)
+      const bottomPad = clamp(winRect.bottom - frameRect.bottom)
+      return {
+        x: Math.round(target.x - leftPad),
+        y: Math.round(target.y - topPad),
+        w: Math.round(target.w + leftPad + rightPad),
+        h: Math.round(target.h + topPad + bottomPad),
+      }
+    } catch {
+      return target
+    }
+  }
+
+  applyWindowRectsBatch(
+    placements: Array<{ hwnd: string; rect: SimpleRect }>
+  ): { applied: string[]; failed: string[] } {
+    const applied: string[] = []
+    const failed: string[] = []
+    const w32 = this.loadWin32()
+    if (!w32 || placements.length === 0) return { applied, failed }
+
+    const resolved = placements.map((p) => {
+      const hwnd = BigInt(p.hwnd)
+      try {
+        if (w32.IsZoomed(hwnd) || w32.IsIconic(hwnd)) {
+          w32.ShowWindow(hwnd, SW_RESTORE)
+        }
+      } catch {
+        // ignore restore probe errors
+      }
+      return {
+        hwndStr: p.hwnd,
+        hwnd,
+        rect: this.computeCompensatedRect(w32, hwnd, p.rect),
+      }
+    })
+
+    // Atomic multi-window move via DeferWindowPos to minimize flicker
+    let hdwp = 0n
+    try {
+      hdwp = BigInt(w32.BeginDeferWindowPos(resolved.length))
+    } catch {
+      hdwp = 0n
+    }
+
+    if (hdwp !== 0n) {
+      let cur = hdwp
+      let allDeferred = true
+      for (const item of resolved) {
+        try {
+          const next = BigInt(
+            w32.DeferWindowPos(
+              cur,
+              item.hwnd,
+              0n,
+              item.rect.x,
+              item.rect.y,
+              item.rect.w,
+              item.rect.h,
+              SWP_NOZORDER | SWP_NOACTIVATE
+            )
+          )
+          if (next === 0n) {
+            allDeferred = false
+            break
+          }
+          cur = next
+        } catch {
+          allDeferred = false
+          break
+        }
+      }
+      if (allDeferred) {
+        const committed = Boolean(w32.EndDeferWindowPos(cur))
+        if (committed) {
+          for (const item of resolved) applied.push(item.hwndStr)
+          return { applied, failed }
+        }
+      }
+    }
+
+    // Fallback: apply individually so a single UIPI-elevated window never blocks others
+    for (const item of resolved) {
+      try {
+        const ok = Boolean(
+          w32.SetWindowPos(
+            item.hwnd,
+            0n,
+            item.rect.x,
+            item.rect.y,
+            item.rect.w,
+            item.rect.h,
+            SWP_NOZORDER | SWP_NOACTIVATE
+          )
+        )
+        if (ok) applied.push(item.hwndStr)
+        else failed.push(item.hwndStr)
+      } catch {
+        failed.push(item.hwndStr)
+      }
+    }
+    return { applied, failed }
+  }
+
   listOpenWindows(): OsWindowInfo[] {
     const w32 = this.loadWin32()
     if (!w32) return []
     const windows: OsWindowInfo[] = []
     const titleBuf = new Uint16Array(256)
+    const classBuf = new Uint16Array(128)
     const pidPtr = [0]
     const cloakedPtr = [0]
 
@@ -496,7 +1369,12 @@ export class OSBridgeService extends Service {
         const title = Buffer.from(titleBuf.buffer, 0, len * 2).toString('utf16le').trim()
         if (!title || IGNORED_WINDOW_TITLES.has(title)) return true
 
+        const classLen = w32.GetClassNameW(hwnd, classBuf, classBuf.length)
+        const windowClass =
+          classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
+
         // Canonical Alt+Tab style filtering
+        const style = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_STYLE))
         const exStyle = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
         const isAppWindow = (exStyle & BigInt(WS_EX_APPWINDOW)) !== 0n
         const isToolWindow = (exStyle & BigInt(WS_EX_TOOLWINDOW)) !== 0n
@@ -513,11 +1391,11 @@ export class OSBridgeService extends Service {
         }
 
         const isMinimized = Boolean(w32.IsIconic(hwnd))
+        const isMaximized = Boolean(w32.IsZoomed(hwnd))
         const rect = { left: 0, top: 0, right: 0, bottom: 0 }
         w32.GetWindowRect(hwnd, rect)
         const w = Math.max(0, rect.right - rect.left)
         const h = Math.max(0, rect.bottom - rect.top)
-        // Keep minimized windows (their Win32 rect is offscreen -32000), only skip tiny non-minimized ghosts
         if (!isMinimized && (w < 80 || h < 60)) return true
 
         pidPtr[0] = 0
@@ -525,15 +1403,30 @@ export class OSBridgeService extends Service {
         const pid = pidPtr[0] || undefined
         const exePath = pid ? this.getProcessExePath(w32, pid) : undefined
         const processName = exePath ? path.basename(exePath, path.extname(exePath)) : undefined
+        const bounds = { x: rect.left, y: rect.top, w, h }
+        const windowRole = this.classifyWindow(
+          w32,
+          pid,
+          processName,
+          windowClass,
+          style,
+          exStyle,
+          owner,
+          isMinimized,
+          bounds
+        )
 
         windows.push({
           hwnd: hwnd.toString(),
           title,
-          bounds: { x: rect.left, y: rect.top, w, h },
+          bounds,
           pid,
           processName,
           exePath,
+          windowClass,
+          windowRole,
           isMinimized,
+          isMaximized,
           isForeground: fgHwnd !== 0n && hwnd === fgHwnd,
           isSuperagent: pid === process.pid || title === 'superagent Desktop',
         })
@@ -633,7 +1526,7 @@ export class OSBridgeService extends Service {
     this.ownerCtx.gateway.broadcast('os:alt-tab-status', this.getAltTabHookStatus())
   }
 
-  private sendHookCmd(cmd: 'pause' | 'resume' | 'reset' | 'quit'): boolean {
+  private sendHookCmd(cmd: string): boolean {
     const proc = this.hookState.proc
     if (!proc || !proc.stdin || proc.stdin.destroyed) return false
     try {
@@ -644,9 +1537,14 @@ export class OSBridgeService extends Service {
     }
   }
 
-  startAltTabHook(binaryPath: string, onEvent: (ev: AltTabHookEvent) => void): AltTabHookStatus {
+  startAltTabHook(
+    binaryPath: string,
+    onEvent: (ev: AltTabHookEvent) => void,
+    options?: { pauseAltTab?: boolean }
+  ): AltTabHookStatus {
     this.hookState.binaryPath = binaryPath
     this.hookState.onEvent = onEvent
+    const initialEnabled = !options?.pauseAltTab
 
     if (process.platform !== 'win32') {
       this.hookState.message = '当前平台不支持 Win32 WH_KEYBOARD_LL'
@@ -659,9 +1557,11 @@ export class OSBridgeService extends Service {
       return this.getAltTabHookStatus()
     }
     if (this.hookState.proc) {
-      this.hookState.enabled = true
-      this.sendHookCmd('resume')
-      this.hookState.message = '已接管 Alt+Tab 窗口切换'
+      this.hookState.enabled = initialEnabled
+      this.sendHookCmd(initialEnabled ? 'resume' : 'pause')
+      this.hookState.message = initialEnabled
+        ? '已接管 Alt+Tab 窗口切换'
+        : 'Alt+Tab 钩子已暂停（WinEvent 布局监听运行中）'
       this.broadcastAltTabStatus()
       return this.getAltTabHookStatus()
     }
@@ -672,10 +1572,15 @@ export class OSBridgeService extends Service {
         windowsHide: true,
       })
       this.hookState.proc = child
-      this.hookState.enabled = true
+      this.hookState.enabled = initialEnabled
       this.hookState.ready = false
       this.hookState.stdoutBuf = ''
-      this.hookState.message = '正在启动 Alt+Tab 钩子进程...'
+      this.hookState.message = '正在启动 Win32 钩子进程...'
+
+      if (!initialEnabled) {
+        this.sendHookCmd('pause')
+      }
+      this.syncTaskbarHookTracking()
 
       child.stdout.on('data', (chunk: Buffer) => {
         this.hookState.stdoutBuf += chunk.toString('utf8')
@@ -691,6 +1596,7 @@ export class OSBridgeService extends Service {
                 this.hookState.message = this.hookState.enabled
                   ? '已接管 Alt+Tab 窗口切换'
                   : 'Alt+Tab 钩子已暂停（使用系统原生切换）'
+                this.syncTaskbarHookTracking()
                 this.broadcastAltTabStatus()
               } else if (ev.type === 'error') {
                 this.hookState.message = `钩子错误: ${ev.message}`
@@ -745,11 +1651,14 @@ export class OSBridgeService extends Service {
       } catch {
         // ignore
       }
-      try {
-        if (!proc.killed) proc.kill()
-      } catch {
-        // ignore
-      }
+      const killTimer = setTimeout(() => {
+        try {
+          if (!proc.killed) proc.kill()
+        } catch {
+          // ignore
+        }
+      }, 150)
+      killTimer.unref?.()
     }
     this.hookState.message = 'Alt+Tab 接管已停止（使用系统原生切换）'
     this.broadcastAltTabStatus()

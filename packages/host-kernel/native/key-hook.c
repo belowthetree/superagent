@@ -1,16 +1,27 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
+
+#ifndef ABM_SETSTATE
+#define ABM_SETSTATE 0x0000000a
+#endif
 
 /*
- * superagent low-level Win32 keyboard hook helper (WH_KEYBOARD_LL).
- * Runs outside Electron's JS thread so the hook callback completes in microseconds
- * and never triggers Windows LowLevelHooksTimeout (~200-300ms).
+ * superagent low-level Win32 hook helper (WH_KEYBOARD_LL + SetWinEventHook).
+ * Runs outside Electron's JS thread so callbacks complete in microseconds
+ * and never hit Windows LowLevelHooksTimeout (~200-300ms).
  *
  * Stdout emits newline-delimited JSON events.
- * Stdin accepts line commands: "pause", "resume", "reset", "quit".
+ * Stdin accepts line commands: "pause", "resume", "reset",
+ * "taskbar-hide <origState>", "taskbar-autohide <origState>",
+ * "taskbar-restore", "quit".
  * argv[1] (optional): parent process PID to watch for crash self-destruct.
  */
 
@@ -23,29 +34,116 @@ enum HookEventType {
   EV_NAV_LEFT = 6,
   EV_NAV_RIGHT = 7,
   EV_NAV_UP = 8,
-  EV_NAV_DOWN = 9
+  EV_NAV_DOWN = 9,
+  EV_WIN_FOREGROUND = 10,
+  EV_WIN_SHOW = 11,
+  EV_WIN_HIDE = 12,
+  EV_WIN_DESTROY = 13,
+  EV_WIN_MINIMIZE = 14,
+  EV_WIN_RESTORE = 15,
+  EV_WIN_DRAG_START = 16,
+  EV_WIN_DRAG_MOVE = 17,
+  EV_WIN_DRAG_END = 18
 };
 
-#define RING_CAP 64
+struct HookEvent {
+  int type;
+  unsigned long long hwnd;
+  int x;
+  int y;
+  int shift;
+};
+
+#define RING_CAP 128
 
 static CRITICAL_SECTION g_cs;
 static HANDLE g_evt = NULL;
 static HHOOK g_hook = NULL;
+static HWINEVENTHOOK g_winHooks[4] = { NULL, NULL, NULL, NULL };
 static DWORD g_mainThreadId = 0;
 
 static volatile LONG g_enabled = 1;
 static volatile LONG g_altTabActive = 0;
 static volatile LONG g_stopping = 0;
+#define WM_APP_TASKBAR_HIDE     (WM_APP + 1)
+#define WM_APP_TASKBAR_AUTOHIDE (WM_APP + 2)
+#define WM_APP_TASKBAR_RESTORE  (WM_APP + 3)
 
-static int g_ring[RING_CAP];
+static volatile LONG g_hideTaskbarGuard = 0;
+static volatile LONG g_taskbarDirty = 0;
+static volatile LONG g_autoHideModified = 0;
+static LPARAM g_origTaskbarState = 0;
+static ULONGLONG g_lastTrayHideTs = 0;
+static UINT_PTR g_trayTimerId = 0;
+static unsigned long long g_draggingHwnd = 0;
+static ULONGLONG g_lastDragEmit = 0;
+
+static void show_all_taskbars(int cmdShow) {
+  HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+  if (tray) {
+    ShowWindow(tray, cmdShow);
+  }
+  HWND sec = NULL;
+  while ((sec = FindWindowExW(NULL, sec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
+    ShowWindow(sec, cmdShow);
+  }
+}
+
+static void hide_visible_taskbars_if_guarded(void) {
+  if (InterlockedCompareExchange(&g_hideTaskbarGuard, 0, 0) == 0) {
+    return;
+  }
+  HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+  if (tray && IsWindowVisible(tray)) {
+    ShowWindowAsync(tray, SW_HIDE);
+  }
+  HWND sec = NULL;
+  while ((sec = FindWindowExW(NULL, sec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
+    if (IsWindowVisible(sec)) {
+      ShowWindowAsync(sec, SW_HIDE);
+    }
+  }
+}
+
+static void restore_taskbar_if_needed(void) {
+  if (InterlockedExchange(&g_taskbarDirty, 0) == 0) {
+    return;
+  }
+  InterlockedExchange(&g_hideTaskbarGuard, 0);
+
+  LPARAM origState = 0;
+  EnterCriticalSection(&g_cs);
+  origState = g_origTaskbarState;
+  LeaveCriticalSection(&g_cs);
+
+  show_all_taskbars(SW_SHOW);
+
+  if (InterlockedExchange(&g_autoHideModified, 0) != 0) {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (tray) {
+      APPBARDATA abd;
+      memset(&abd, 0, sizeof(abd));
+      abd.cbSize = sizeof(APPBARDATA);
+      abd.hWnd = tray;
+      abd.lParam = origState;
+      SHAppBarMessage(ABM_SETSTATE, &abd);
+    }
+  }
+}
+
+static struct HookEvent g_ring[RING_CAP];
 static int g_head = 0;
 static int g_tail = 0;
 
-static void enqueue_event(int ev) {
+static void enqueue_event_ex(int ev, unsigned long long hwnd, int x, int y, int shift) {
   EnterCriticalSection(&g_cs);
   int next = (g_head + 1) % RING_CAP;
   if (next != g_tail) {
-    g_ring[g_head] = ev;
+    g_ring[g_head].type = ev;
+    g_ring[g_head].hwnd = hwnd;
+    g_ring[g_head].x = x;
+    g_ring[g_head].y = y;
+    g_ring[g_head].shift = shift;
     g_head = next;
   }
   LeaveCriticalSection(&g_cs);
@@ -54,19 +152,72 @@ static void enqueue_event(int ev) {
   }
 }
 
-static const char* event_to_json(int ev) {
-  switch (ev) {
-    case EV_READY: return "{\"type\":\"ready\"}\n";
-    case EV_ALT_TAB: return "{\"type\":\"alt-tab\",\"shift\":false}\n";
-    case EV_ALT_SHIFT_TAB: return "{\"type\":\"alt-tab\",\"shift\":true}\n";
-    case EV_ALT_RELEASE: return "{\"type\":\"alt-release\"}\n";
-    case EV_CANCEL: return "{\"type\":\"cancel\"}\n";
-    case EV_NAV_LEFT: return "{\"type\":\"nav\",\"dir\":\"left\"}\n";
-    case EV_NAV_RIGHT: return "{\"type\":\"nav\",\"dir\":\"right\"}\n";
-    case EV_NAV_UP: return "{\"type\":\"nav\",\"dir\":\"up\"}\n";
-    case EV_NAV_DOWN: return "{\"type\":\"nav\",\"dir\":\"down\"}\n";
-    default: return NULL;
+static void enqueue_event(int ev) {
+  enqueue_event_ex(ev, 0, 0, 0, 0);
+}
+
+static void write_event_json(const struct HookEvent* e) {
+  switch (e->type) {
+    case EV_READY:
+      fputs("{\"type\":\"ready\"}\n", stdout);
+      break;
+    case EV_ALT_TAB:
+      fputs("{\"type\":\"alt-tab\",\"shift\":false}\n", stdout);
+      break;
+    case EV_ALT_SHIFT_TAB:
+      fputs("{\"type\":\"alt-tab\",\"shift\":true}\n", stdout);
+      break;
+    case EV_ALT_RELEASE:
+      fputs("{\"type\":\"alt-release\"}\n", stdout);
+      break;
+    case EV_CANCEL:
+      fputs("{\"type\":\"cancel\"}\n", stdout);
+      break;
+    case EV_NAV_LEFT:
+      fputs("{\"type\":\"nav\",\"dir\":\"left\"}\n", stdout);
+      break;
+    case EV_NAV_RIGHT:
+      fputs("{\"type\":\"nav\",\"dir\":\"right\"}\n", stdout);
+      break;
+    case EV_NAV_UP:
+      fputs("{\"type\":\"nav\",\"dir\":\"up\"}\n", stdout);
+      break;
+    case EV_NAV_DOWN:
+      fputs("{\"type\":\"nav\",\"dir\":\"down\"}\n", stdout);
+      break;
+    case EV_WIN_FOREGROUND:
+      fprintf(stdout, "{\"type\":\"win-foreground\",\"hwnd\":\"%llu\"}\n", e->hwnd);
+      break;
+    case EV_WIN_SHOW:
+      fprintf(stdout, "{\"type\":\"win-show\",\"hwnd\":\"%llu\"}\n", e->hwnd);
+      break;
+    case EV_WIN_HIDE:
+      fprintf(stdout, "{\"type\":\"win-hide\",\"hwnd\":\"%llu\"}\n", e->hwnd);
+      break;
+    case EV_WIN_DESTROY:
+      fprintf(stdout, "{\"type\":\"win-destroy\",\"hwnd\":\"%llu\"}\n", e->hwnd);
+      break;
+    case EV_WIN_MINIMIZE:
+      fprintf(stdout, "{\"type\":\"win-minimize\",\"hwnd\":\"%llu\"}\n", e->hwnd);
+      break;
+    case EV_WIN_RESTORE:
+      fprintf(stdout, "{\"type\":\"win-restore\",\"hwnd\":\"%llu\"}\n", e->hwnd);
+      break;
+    case EV_WIN_DRAG_START:
+      fprintf(stdout, "{\"type\":\"win-drag-start\",\"hwnd\":\"%llu\"}\n", e->hwnd);
+      break;
+    case EV_WIN_DRAG_MOVE:
+      fprintf(stdout, "{\"type\":\"win-drag-move\",\"hwnd\":\"%llu\",\"x\":%d,\"y\":%d,\"shift\":%s}\n",
+        e->hwnd, e->x, e->y, e->shift ? "true" : "false");
+      break;
+    case EV_WIN_DRAG_END:
+      fprintf(stdout, "{\"type\":\"win-drag-end\",\"hwnd\":\"%llu\",\"x\":%d,\"y\":%d,\"shift\":%s}\n",
+        e->hwnd, e->x, e->y, e->shift ? "true" : "false");
+      break;
+    default:
+      return;
   }
+  fflush(stdout);
 }
 
 static DWORD WINAPI writer_thread(LPVOID unused) {
@@ -74,19 +225,16 @@ static DWORD WINAPI writer_thread(LPVOID unused) {
   for (;;) {
     WaitForSingleObject(g_evt, 100);
     for (;;) {
-      int ev = 0;
+      struct HookEvent ev;
+      ev.type = 0;
       EnterCriticalSection(&g_cs);
       if (g_tail != g_head) {
         ev = g_ring[g_tail];
         g_tail = (g_tail + 1) % RING_CAP;
       }
       LeaveCriticalSection(&g_cs);
-      if (ev == 0) break;
-      const char* line = event_to_json(ev);
-      if (line) {
-        fputs(line, stdout);
-        fflush(stdout);
-      }
+      if (ev.type == 0) break;
+      write_event_json(&ev);
     }
     if (InterlockedCompareExchange(&g_stopping, 0, 0) != 0) {
       break;
@@ -97,7 +245,7 @@ static DWORD WINAPI writer_thread(LPVOID unused) {
 
 static DWORD WINAPI stdin_thread(LPVOID unused) {
   (void)unused;
-  char buf[128];
+  char buf[256];
   while (fgets(buf, sizeof(buf), stdin) != NULL) {
     size_t len = strlen(buf);
     while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n' || buf[len - 1] == ' ')) {
@@ -113,6 +261,18 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       InterlockedExchange(&g_enabled, 1);
     } else if (strcmp(buf, "reset") == 0) {
       InterlockedExchange(&g_altTabActive, 0);
+    } else if (strncmp(buf, "taskbar-hide ", 13) == 0) {
+      unsigned long origState = 0;
+      if (sscanf(buf + 13, "%lu", &origState) == 1) {
+        PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_HIDE, (WPARAM)origState, 0);
+      }
+    } else if (strncmp(buf, "taskbar-autohide ", 17) == 0) {
+      unsigned long origState = 0;
+      if (sscanf(buf + 17, "%lu", &origState) == 1) {
+        PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_AUTOHIDE, (WPARAM)origState, 0);
+      }
+    } else if (strcmp(buf, "taskbar-restore") == 0) {
+      PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_RESTORE, 0, 0);
     }
   }
   /* Parent closed stdin pipe -> auto-exit to avoid leaving orphaned hook */
@@ -124,7 +284,6 @@ static DWORD WINAPI parent_watch_thread(LPVOID param) {
   DWORD parentPid = (DWORD)(ULONG_PTR)param;
   HANDLE hParent = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
   if (!hParent) {
-    /* Parent already exited or unreachable -> self-destruct immediately */
     PostThreadMessageW(g_mainThreadId, WM_QUIT, 0, 0);
     return 0;
   }
@@ -173,12 +332,100 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       if (isUp && (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU || kb->vkCode == VK_MENU)) {
         InterlockedExchange(&g_altTabActive, 0);
         enqueue_event(EV_ALT_RELEASE);
-        /* Pass through so OS clears Alt modifier cleanly */
         return CallNextHookEx(g_hook, nCode, wParam, lParam);
       }
     }
   }
   return CallNextHookEx(g_hook, nCode, wParam, lParam);
+}
+
+static void CALLBACK win_event_proc(
+  HWINEVENTHOOK hWinEventHook,
+  DWORD event,
+  HWND hwnd,
+  LONG idObject,
+  LONG idChild,
+  DWORD dwEventThread,
+  DWORD dwmsEventTime
+) {
+  (void)hWinEventHook;
+  (void)dwEventThread;
+  (void)dwmsEventTime;
+
+  if (!hwnd) return;
+  unsigned long long h = (unsigned long long)(ULONG_PTR)hwnd;
+
+  if (event == EVENT_SYSTEM_FOREGROUND) {
+    enqueue_event_ex(EV_WIN_FOREGROUND, h, 0, 0, 0);
+    return;
+  }
+
+  if (event == EVENT_SYSTEM_MOVESIZESTART) {
+    g_draggingHwnd = h;
+    g_lastDragEmit = 0;
+    enqueue_event_ex(EV_WIN_DRAG_START, h, 0, 0, 0);
+    return;
+  }
+
+  if (event == EVENT_SYSTEM_MOVESIZEEND) {
+    POINT pt = { 0, 0 };
+    GetCursorPos(&pt);
+    int shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    g_draggingHwnd = 0;
+    enqueue_event_ex(EV_WIN_DRAG_END, h, (int)pt.x, (int)pt.y, shiftDown);
+    return;
+  }
+
+  if (event == EVENT_SYSTEM_MINIMIZESTART) {
+    enqueue_event_ex(EV_WIN_MINIMIZE, h, 0, 0, 0);
+    return;
+  }
+
+  if (event == EVENT_SYSTEM_MINIMIZEEND) {
+    enqueue_event_ex(EV_WIN_RESTORE, h, 0, 0, 0);
+    return;
+  }
+
+  if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+
+  if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+    if (g_draggingHwnd != 0 && h == g_draggingHwnd) {
+      ULONGLONG now = GetTickCount64();
+      if (now - g_lastDragEmit >= 35) {
+        g_lastDragEmit = now;
+        POINT pt = { 0, 0 };
+        GetCursorPos(&pt);
+        int shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        enqueue_event_ex(EV_WIN_DRAG_MOVE, h, (int)pt.x, (int)pt.y, shiftDown);
+      }
+    }
+    return;
+  }
+
+  if (event == EVENT_OBJECT_DESTROY) {
+    enqueue_event_ex(EV_WIN_DESTROY, h, 0, 0, 0);
+    return;
+  }
+
+  if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
+
+  if (event == EVENT_OBJECT_SHOW) {
+    if (InterlockedCompareExchange(&g_hideTaskbarGuard, 0, 0) != 0) {
+      wchar_t cls[64];
+      int clen = GetClassNameW(hwnd, cls, 64);
+      if (clen > 0 && (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0)) {
+        ULONGLONG now = GetTickCount64();
+        if (now - g_lastTrayHideTs >= 250) {
+          g_lastTrayHideTs = now;
+          ShowWindowAsync(hwnd, SW_HIDE);
+        }
+        return;
+      }
+    }
+    enqueue_event_ex(EV_WIN_SHOW, h, 0, 0, 0);
+  } else if (event == EVENT_OBJECT_HIDE) {
+    enqueue_event_ex(EV_WIN_HIDE, h, 0, 0, 0);
+  }
 }
 
 int main(int argc, char** argv) {
@@ -217,16 +464,81 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  DWORD weFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+  g_winHooks[0] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, win_event_proc, 0, 0, weFlags);
+  g_winHooks[1] = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, NULL, win_event_proc, 0, 0, weFlags);
+  g_winHooks[2] = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, NULL, win_event_proc, 0, 0, weFlags);
+  g_winHooks[3] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, NULL, win_event_proc, 0, 0, weFlags);
+
   enqueue_event(EV_READY);
 
   MSG msg;
   while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    if (msg.message == WM_APP_TASKBAR_HIDE) {
+      EnterCriticalSection(&g_cs);
+      g_origTaskbarState = (LPARAM)msg.wParam;
+      LeaveCriticalSection(&g_cs);
+      InterlockedExchange(&g_autoHideModified, 1);
+      InterlockedExchange(&g_taskbarDirty, 1);
+      InterlockedExchange(&g_hideTaskbarGuard, 1);
+      show_all_taskbars(SW_HIDE);
+      if (!g_trayTimerId) {
+        g_trayTimerId = SetTimer(NULL, 0, 250, NULL);
+      }
+      continue;
+    }
+    if (msg.message == WM_APP_TASKBAR_AUTOHIDE) {
+      if (g_trayTimerId) {
+        KillTimer(NULL, g_trayTimerId);
+        g_trayTimerId = 0;
+      }
+      EnterCriticalSection(&g_cs);
+      g_origTaskbarState = (LPARAM)msg.wParam;
+      LeaveCriticalSection(&g_cs);
+      LONG wasHidden = InterlockedExchange(&g_hideTaskbarGuard, 0);
+      InterlockedExchange(&g_autoHideModified, 1);
+      InterlockedExchange(&g_taskbarDirty, 1);
+      if (wasHidden != 0) {
+        show_all_taskbars(SW_SHOW);
+      }
+      continue;
+    }
+    if (msg.message == WM_APP_TASKBAR_RESTORE) {
+      if (g_trayTimerId) {
+        KillTimer(NULL, g_trayTimerId);
+        g_trayTimerId = 0;
+      }
+      LONG wasHidden = InterlockedExchange(&g_hideTaskbarGuard, 0);
+      InterlockedExchange(&g_taskbarDirty, 0);
+      InterlockedExchange(&g_autoHideModified, 0);
+      if (wasHidden != 0) {
+        show_all_taskbars(SW_SHOW);
+      }
+      continue;
+    }
+    if (msg.message == WM_TIMER && msg.hwnd == NULL && msg.wParam == g_trayTimerId) {
+      hide_visible_taskbars_if_guarded();
+      continue;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
 
+  if (g_trayTimerId) {
+    KillTimer(NULL, g_trayTimerId);
+    g_trayTimerId = 0;
+  }
+
+  for (int i = 0; i < 4; i++) {
+    if (g_winHooks[i]) {
+      UnhookWinEvent(g_winHooks[i]);
+      g_winHooks[i] = NULL;
+    }
+  }
   UnhookWindowsHookEx(g_hook);
   g_hook = NULL;
+
+  restore_taskbar_if_needed();
 
   InterlockedExchange(&g_stopping, 1);
   SetEvent(g_evt);

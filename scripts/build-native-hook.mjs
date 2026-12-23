@@ -28,6 +28,7 @@ async function main() {
       srcPath,
       '-luser32',
       '-lkernel32',
+      '-lshell32',
     ])
     console.log('[native-hook] Built successfully:', outExe)
   } catch (err) {

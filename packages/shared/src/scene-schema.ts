@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-export type LayoutMode = 'grid' | 'free' | 'tiling'
+export type LayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
 
 export type ThemePresetId = 'glass-dark' | 'glass-light' | 'pixel-retro' | 'cyber-neon'
 
@@ -133,7 +133,7 @@ export type SceneNode = z.infer<typeof SceneNodeSchema>
 
 export const SceneGraphSchema = z.object({
   version: z.number().int().default(1),
-  layoutMode: z.enum(['grid', 'free', 'tiling']).default('grid'),
+  layoutMode: z.enum(['grid', 'free', 'tiling', 'monocle']).default('grid'),
   grid: GridConfigSchema.default({ columns: 12, rowHeight: 64, gap: 14, topInset: 52, marginX: 20 }),
   theme: ThemeTokensSchema.default(THEME_PRESETS['glass-dark']),
   wallpaperProps: z.record(z.string(), z.unknown()).default({
@@ -321,4 +321,156 @@ export function findFreeRect(
     w: width,
     h: height,
   }
+}
+
+export interface SnapZone {
+  id: string
+  label: string
+  rect: SimpleRect
+}
+
+/**
+ * Recursive BSP Master-Stack tiling rects for external windows.
+ * 1 -> 100%; 2 -> 55%/45% split; 3 -> 55% master left + 2 stacked right;
+ * 4+ -> balanced alternating vertical/horizontal splits.
+ */
+export function computeBspTilingRects(
+  ids: string[],
+  area: SimpleRect,
+  gap = 8
+): Record<string, SimpleRect> {
+  const result: Record<string, SimpleRect> = {}
+  const n = ids.length
+  if (n === 0) return result
+
+  const usable: SimpleRect = {
+    x: Math.round(area.x + gap),
+    y: Math.round(area.y + gap),
+    w: Math.max(200, Math.round(area.w - gap * 2)),
+    h: Math.max(160, Math.round(area.h - gap * 2)),
+  }
+
+  function split(slice: string[], rect: SimpleRect, depth: number, isMasterSplit: boolean): void {
+    if (slice.length === 1) {
+      result[slice[0]] = {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        w: Math.max(160, Math.round(rect.w)),
+        h: Math.max(120, Math.round(rect.h)),
+      }
+      return
+    }
+    const horizontal = depth % 2 === 0
+    const splitMaster = isMasterSplit && slice.length >= 2
+    const leftCount = splitMaster ? 1 : Math.floor(slice.length / 2)
+    const ratio = splitMaster ? 0.55 : leftCount / slice.length
+
+    if (horizontal) {
+      const leftW = Math.floor((rect.w - gap) * ratio)
+      const rightW = rect.w - gap - leftW
+      split(slice.slice(0, leftCount), { x: rect.x, y: rect.y, w: leftW, h: rect.h }, depth + 1, false)
+      split(slice.slice(leftCount), { x: rect.x + leftW + gap, y: rect.y, w: rightW, h: rect.h }, depth + 1, false)
+    } else {
+      const topH = Math.floor((rect.h - gap) * ratio)
+      const botH = rect.h - gap - topH
+      split(slice.slice(0, leftCount), { x: rect.x, y: rect.y, w: rect.w, h: topH }, depth + 1, false)
+      split(slice.slice(leftCount), { x: rect.x, y: rect.y + topH + gap, w: rect.w, h: botH }, depth + 1, false)
+    }
+  }
+
+  split(ids, usable, 0, true)
+  return result
+}
+
+export function computeGridZones(
+  area: SimpleRect,
+  preset: '2x2' | '3x2' | 'columns-3' = '2x2',
+  gap = 10
+): SnapZone[] {
+  const cols = preset === '2x2' ? 2 : 3
+  const rows = preset === 'columns-3' ? 1 : 2
+  const usableW = Math.max(320, area.w - gap * (cols + 1))
+  const usableH = Math.max(240, area.h - gap * (rows + 1))
+  const cellW = Math.floor(usableW / cols)
+  const cellH = Math.floor(usableH / rows)
+
+  const zones: SnapZone[] = []
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const w = c === cols - 1 ? area.w - gap * (cols + 1) - cellW * (cols - 1) : cellW
+      const h = r === rows - 1 ? area.h - gap * (rows + 1) - cellH * (rows - 1) : cellH
+      const rowLabel = rows === 1 ? '' : r === 0 ? '上' : '下'
+      const colLabel = cols === 2 ? (c === 0 ? '左' : '右') : c === 0 ? '左' : c === 1 ? '中' : '右'
+      zones.push({
+        id: `${preset}-r${r}c${c}`,
+        label: `${rowLabel}${colLabel}`,
+        rect: {
+          x: Math.round(area.x + gap + c * (cellW + gap)),
+          y: Math.round(area.y + gap + r * (cellH + gap)),
+          w: Math.max(180, Math.round(w)),
+          h: Math.max(140, Math.round(h)),
+        },
+      })
+    }
+  }
+  return zones
+}
+
+export function computeGridWindowRects(
+  ids: string[],
+  area: SimpleRect,
+  gap = 8
+): Record<string, SimpleRect> {
+  const result: Record<string, SimpleRect> = {}
+  const n = ids.length
+  if (n === 0) return result
+  const cols = n === 1 ? 1 : n <= 4 ? 2 : 3
+  const rows = Math.ceil(n / cols)
+  const usableW = Math.max(320, area.w - gap * (cols + 1))
+  const usableH = Math.max(240, area.h - gap * (rows + 1))
+  const cellH = Math.floor(usableH / rows)
+
+  ids.forEach((id, idx) => {
+    const r = Math.floor(idx / cols)
+    const c = idx % cols
+    const isLastRow = r === rows - 1
+    const itemsInRow = isLastRow ? n - r * cols : cols
+    const rowUsableW = Math.max(320, area.w - gap * (itemsInRow + 1))
+    const rowCellW = Math.floor(rowUsableW / itemsInRow)
+    const w = c === itemsInRow - 1 ? rowUsableW - rowCellW * (itemsInRow - 1) : rowCellW
+    const h = r === rows - 1 ? usableH - cellH * (rows - 1) : cellH
+
+    result[id] = {
+      x: Math.round(area.x + gap + c * (rowCellW + gap)),
+      y: Math.round(area.y + gap + r * (cellH + gap)),
+      w: Math.max(160, Math.round(w)),
+      h: Math.max(120, Math.round(h)),
+    }
+  })
+
+  return result
+}
+
+export function computeMonocleRects(ids: string[], area: SimpleRect, gap = 6): Record<string, SimpleRect> {
+  const result: Record<string, SimpleRect> = {}
+  const full: SimpleRect = {
+    x: Math.round(area.x + gap),
+    y: Math.round(area.y + gap),
+    w: Math.max(200, Math.round(area.w - gap * 2)),
+    h: Math.max(160, Math.round(area.h - gap * 2)),
+  }
+  for (const id of ids) {
+    result[id] = { ...full }
+  }
+  return result
+}
+
+export function findSnapZoneAtPoint(zones: SnapZone[], x: number, y: number): number {
+  for (let i = 0; i < zones.length; i++) {
+    const r = zones[i].rect
+    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+      return i
+    }
+  }
+  return -1
 }

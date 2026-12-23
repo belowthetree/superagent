@@ -3,6 +3,7 @@ import { GripHorizontal, Lock, Unlock, Wand2, Trash2, Frame, ArrowUpToLine, Rota
 import {
   AiCreatorPanel,
   LauncherPlugin,
+  SnapPreviewOverlay,
   StatusBarPlugin,
   WallpaperPlugin,
   WindowSwitcherPlugin,
@@ -13,6 +14,7 @@ import type {
   AltTabHookStatus,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
+  LayoutMode,
   LlmProviderConfig,
   OsAppInfo,
   OsWindowInfo,
@@ -20,7 +22,11 @@ import type {
   PermissionPromptRequest,
   PluginRuntimeState,
   SceneNode,
+  SnapPreviewState,
+  TaskbarStatus,
+  ThemePresetId,
   ThemeTokens,
+  WindowManagerState,
   WindowSwitcherState,
 } from '@superagent/shared'
 import type { HostRpcService } from './client-kernel'
@@ -82,6 +88,17 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       }),
       rpc.on('shell:open-health', () => {
         setHealthOpen(true)
+      }),
+      rpc.on('shell:cycle-theme', () => {
+        store.cycleTheme()
+      }),
+      rpc.on<LayoutMode>('shell:set-layout-mode', (mode) => {
+        if (mode === 'grid' || mode === 'free' || mode === 'tiling' || mode === 'monocle') {
+          store.setLayoutMode(mode)
+        }
+      }),
+      rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (st) => {
+        if (st) setAttachStatus(st)
       }),
       rpc.on('host:rebooted', () => {
         rpc.sendHeartbeat()
@@ -204,26 +221,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         intensity={Number(store.scene.wallpaperProps.intensity ?? 0.7)}
       />
 
-      <StatusBarPlugin
-        editMode={store.editMode}
-        layoutMode={store.scene.layoutMode}
-        themePreset={store.scene.theme.presetId}
-        attachStatus={attachStatus}
-        activeLlm={activeLlm}
-        brokenCount={brokenCount}
-        pluginCount={store.plugins.length}
-        onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
-        onOpenSwitcher={() => void rpc.invoke('switcher.open')}
-        onOpenAiCreator={() => void rpc.invoke('shell.toggleOverlay', 'ai-creator')}
-        onToggleEditMode={() => store.setEditMode((v) => !v)}
-        onChangeLayoutMode={store.setLayoutMode}
-        onCycleTheme={store.cycleTheme}
-        onToggleAttachDesktop={() => void handleToggleAttach()}
-        onOpenHealth={() => setHealthOpen(true)}
-        onRebootHost={() => void rpc.invoke('shell.rebootHost')}
-      />
-
-      {/* Scene Graph Canvas Widgets */}
+      {/* Scene Graph Canvas Widgets (TopBar runs in its own persistent always-on-top topbarWindow) */}
       <main
         className="fixed inset-0"
         style={{ zIndex: 10, pointerEvents: 'none' }}
@@ -424,8 +422,104 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   )
 }
 
+const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const [editMode, setEditMode] = useState(false)
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('free')
+  const [wmState, setWmState] = useState<WindowManagerState | null>(null)
+  const [themePreset, setThemePreset] = useState<ThemePresetId>('glass-dark')
+  const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
+    supported: true,
+    attached: true,
+    mode: 'bottom-lock',
+    message: '已锁定至桌面底层',
+  })
+  const [taskbarStatus, setTaskbarStatus] = useState<TaskbarStatus | null>(null)
+  const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
+  const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
+
+  useEffect(() => {
+    void rpc
+      .invoke<{ theme?: ThemeTokens }>('scene.load')
+      .then((s) => {
+        if (s?.theme) {
+          applyThemeToDocument(s.theme)
+          setThemePreset(s.theme.presetId)
+        }
+      })
+      .catch(() => undefined)
+    void rpc.invoke<WindowManagerState>('wm.getState').then((w) => {
+      if (w) {
+        setWmState(w)
+        setLayoutMode(w.mode)
+      }
+    }).catch(() => undefined)
+    void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((s) => s && setAttachStatus(s)).catch(() => undefined)
+    void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
+    void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveLlm(p)).catch(() => undefined)
+    void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((list) => Array.isArray(list) && setPlugins(list)).catch(() => undefined)
+
+    const unsubs = [
+      rpc.on<ThemeTokens>('theme:changed', (t) => {
+        applyThemeToDocument(t)
+        setThemePreset(t.presetId)
+      }),
+      rpc.on<WindowManagerState>('wm:state', (w) => {
+        if (w) {
+          setWmState(w)
+          setLayoutMode(w.mode)
+        }
+      }),
+      rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (s) => s && setAttachStatus(s)),
+      rpc.on<TaskbarStatus>('os:taskbar-status', (s) => s && setTaskbarStatus(s)),
+      rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => p && setActiveLlm(p)),
+      rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => Array.isArray(list) && setPlugins(list)),
+      rpc.on('shell:toggle-edit', () => setEditMode((v) => !v)),
+    ]
+    return () => {
+      for (const u of unsubs) u()
+    }
+  }, [rpc])
+
+  const brokenCount = plugins.filter((p) => p.status === 'circuit-broken' || p.status === 'error').length
+
+  return (
+    <div className="w-full h-full bg-transparent">
+      <StatusBarPlugin
+        editMode={editMode}
+        layoutMode={layoutMode}
+        wmState={wmState}
+        themePreset={themePreset}
+        attachStatus={attachStatus}
+        taskbarStatus={taskbarStatus}
+        activeLlm={activeLlm}
+        brokenCount={brokenCount}
+        pluginCount={plugins.length}
+        onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+        onOpenSwitcher={() => void rpc.invoke('switcher.open')}
+        onOpenAiCreator={() => void rpc.invoke('shell.toggleOverlay', 'ai-creator')}
+        onToggleEditMode={() => void rpc.invoke('shell.toggleEditMode')}
+        onChangeLayoutMode={(mode) => {
+          setLayoutMode(mode)
+          void rpc.invoke('wm.setMode', mode)
+        }}
+        onRelayoutWindows={() => void rpc.invoke('wm.relayout')}
+        onCycleTheme={() => void rpc.invoke('shell.cycleTheme')}
+        onToggleAttachDesktop={() => {
+          void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer').then((s) => s && setAttachStatus(s))
+        }}
+        onToggleTaskbarMode={() => {
+          void rpc.invoke<TaskbarStatus>('os.toggleTaskbarMode').then((s) => s && setTaskbarStatus(s))
+        }}
+        onOpenSystemSettings={() => void rpc.invoke('os.launchApp', 'ms-settings:')}
+        onOpenHealth={() => void rpc.invoke('shell.openHealth')}
+        onRebootHost={() => void rpc.invoke('shell.rebootHost')}
+      />
+    </div>
+  )
+}
+
 const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
-  const [view, setView] = useState<'launcher' | 'ai-creator' | 'switcher' | null>(null)
+  const [view, setView] = useState<'launcher' | 'ai-creator' | 'switcher' | 'health' | null>(null)
   const [targetPluginId, setTargetPluginId] = useState<string | undefined>(undefined)
   const [initialPrompt, setInitialPrompt] = useState<string>('')
   const [apps, setApps] = useState<OsAppInfo[]>([])
@@ -444,6 +538,13 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     selectedIndex: 0,
   })
   const [hookStatus, setHookStatus] = useState<AltTabHookStatus | null>(null)
+  const [taskbarStatus, setTaskbarStatus] = useState<TaskbarStatus | null>(null)
+  const [wmState, setWmState] = useState<WindowManagerState | null>(null)
+  const [snapPreview, setSnapPreview] = useState<SnapPreviewState>({
+    active: false,
+    zones: [],
+    hoveredIndex: -1,
+  })
 
   const closeOverlay = useCallback(() => {
     setView(null)
@@ -468,10 +569,12 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   useEffect(() => {
     void rpc.invoke<{ theme?: ThemeTokens }>('scene.load').then((s) => s?.theme && applyThemeToDocument(s.theme)).catch(() => undefined)
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
+    void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
+    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
-      rpc.on<{ view: 'launcher' | 'ai-creator' | 'switcher' | null; targetPluginId?: string }>('overlay:view', (ev) => {
+      rpc.on<{ view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null; targetPluginId?: string }>('overlay:view', (ev) => {
         setView(ev.view)
         setTargetPluginId(ev.targetPluginId)
         setEvents([])
@@ -481,6 +584,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (ev.view === 'switcher') {
           void rpc.invoke<WindowSwitcherState>('switcher.getState').then((s) => s && setSwitcherState(s)).catch(() => undefined)
           void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
+          void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
         }
       }),
       rpc.on<WindowSwitcherState>('switcher:state', (s) => {
@@ -488,6 +592,15 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       }),
       rpc.on<AltTabHookStatus>('os:alt-tab-status', (s) => {
         if (s) setHookStatus(s)
+      }),
+      rpc.on<TaskbarStatus>('os:taskbar-status', (s) => {
+        if (s) setTaskbarStatus(s)
+      }),
+      rpc.on<WindowManagerState>('wm:state', (s) => {
+        if (s) setWmState(s)
+      }),
+      rpc.on<SnapPreviewState>('snap:preview', (s) => {
+        if (s) setSnapPreview(s)
       }),
       rpc.on<AiPipelineEvent>('ai:pipeline-event', (ev) => {
         setEvents((prev) => [...prev, ev])
@@ -501,16 +614,35 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   }, [rpc, loadLauncherData, loadAiData])
 
-  if (!view) return null
+  if (!view) {
+    return snapPreview.active ? <SnapPreviewOverlay state={snapPreview} /> : null
+  }
+
+  if (view === 'health') {
+    return (
+      <HealthMonitor
+        open={true}
+        rpc={rpc}
+        onClose={closeOverlay}
+        onAiRepair={(id) => {
+          setTargetPluginId(id)
+          setView('ai-creator')
+          loadAiData()
+        }}
+      />
+    )
+  }
 
   if (view === 'switcher') {
     return (
       <WindowSwitcherPlugin
         state={switcherState}
         hookStatus={hookStatus}
+        floatingHwnds={wmState?.floatingHwnds ?? []}
         onSelect={(hwnd) => void rpc.invoke('switcher.select', hwnd)}
         onHover={(index) => void rpc.invoke('switcher.hover', index)}
         onCloseWindow={(hwnd) => void rpc.invoke('switcher.closeWindow', hwnd)}
+        onToggleFloating={(hwnd) => void rpc.invoke('wm.toggleFloating', hwnd)}
         onCancel={() => void rpc.invoke('switcher.cancel')}
         onToggleHook={(enabled) => {
           void rpc.invoke<AltTabHookStatus>('os.setAltTabHookEnabled', enabled).then((s) => s && setHookStatus(s))
@@ -559,6 +691,10 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((st) => {
             void rpc.invoke(st.attached ? 'os.detachDesktop' : 'os.attachDesktop')
           })
+        }}
+        taskbarStatus={taskbarStatus}
+        onSetTaskbarMode={(mode) => {
+          void rpc.invoke<TaskbarStatus>('os.setTaskbarMode', mode).then((s) => s && setTaskbarStatus(s))
         }}
       />
     )
@@ -620,6 +756,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 }
 
 export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  if (rpc.role === 'topbar') return <TopBarApp rpc={rpc} />
   if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
   if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
   return <DesktopApp rpc={rpc} />
