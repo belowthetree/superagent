@@ -1,6 +1,7 @@
 # superagent base plugin bundle (read-only defaults)
 version: 1
 desktopAttach: manual
+altTabTakeover: true
 plugins:
   plugin-wallpaper:
     enabled: true
@@ -10,6 +11,8 @@ plugins:
   plugin-statusbar:
     enabled: true
   plugin-launcher:
+    enabled: true
+  plugin-window-switcher:
     enabled: true
   plugin-llm-router:
     enabled: true

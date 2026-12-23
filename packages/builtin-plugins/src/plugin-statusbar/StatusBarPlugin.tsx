@@ -12,6 +12,7 @@ import {
   MonitorOff,
   Cpu,
   RotateCcw,
+  Layers,
 } from 'lucide-react'
 import type { DesktopAttachStatus, LayoutMode, LlmProviderConfig, ThemePresetId } from '@superagent/shared'
 
@@ -24,6 +25,7 @@ export interface StatusBarPluginProps {
   brokenCount: number
   pluginCount: number
   onOpenLauncher: () => void
+  onOpenSwitcher: () => void
   onOpenAiCreator: () => void
   onToggleEditMode: () => void
   onChangeLayoutMode: (mode: LayoutMode) => void
@@ -49,6 +51,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   brokenCount,
   pluginCount,
   onOpenLauncher,
+  onOpenSwitcher,
   onOpenAiCreator,
   onToggleEditMode,
   onChangeLayoutMode,
@@ -109,6 +112,20 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           <Search size={12} style={{ color: 'var(--desk-accent)' }} />
           <span>启动器</span>
           <kbd className="text-[10px] opacity-60 hidden sm:inline">Alt+Space</kbd>
+        </button>
+
+        <button
+          onClick={onOpenSwitcher}
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition hover:brightness-110 cursor-pointer"
+          style={{
+            background: 'rgba(148, 163, 184, 0.12)',
+            border: '1px solid var(--desk-border)',
+            color: 'var(--desk-text-primary)',
+          }}
+          title="窗口切换器 (Alt + Tab)"
+        >
+          <Layers size={12} style={{ color: 'var(--desk-accent)' }} />
+          <span className="hidden sm:inline">窗口切换</span>
         </button>
 
         <button

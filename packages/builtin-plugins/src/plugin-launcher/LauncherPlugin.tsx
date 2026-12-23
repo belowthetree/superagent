@@ -9,6 +9,8 @@ import {
   X,
   ArrowRight,
   Monitor,
+  Layers,
+  Shield,
 } from 'lucide-react'
 import type { OsAppInfo, OsWindowInfo, PluginRuntimeState } from '@superagent/shared'
 
@@ -20,6 +22,8 @@ export interface LauncherPluginProps {
   onLaunchApp: (target: string) => void
   onFocusWindow: (hwnd: string) => void
   onOpenAiCreator: (initialPrompt?: string) => void
+  onOpenSwitcher: () => void
+  onToggleAltTabHook: () => void
   onToggleEditMode: () => void
   onOpenHealth: () => void
   onAttachToggle: () => void
@@ -42,6 +46,8 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   onLaunchApp,
   onFocusWindow,
   onOpenAiCreator,
+  onOpenSwitcher,
+  onToggleAltTabHook,
   onToggleEditMode,
   onOpenHealth,
   onAttachToggle,
@@ -99,6 +105,25 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
         run: () => onOpenHealth(),
       },
       {
+        id: 'cmd:window-switcher',
+        category: '桌面指令',
+        title: '打开窗口切换器 (Alt + Tab)',
+        subtitle: '浏览并切换当前打开的所有应用窗口',
+        icon: <Layers size={15} />,
+        run: () => onOpenSwitcher(),
+      },
+      {
+        id: 'cmd:toggle-alt-tab',
+        category: '桌面指令',
+        title: '开启 / 关闭 Alt + Tab 接管',
+        subtitle: '切换使用 superagent 窗口切换器或 Windows 原生切换',
+        icon: <Shield size={15} />,
+        run: () => {
+          onToggleAltTabHook()
+          onClose()
+        },
+      },
+      {
         id: 'cmd:attach',
         category: '桌面指令',
         title: '挂载 / 脱离系统壁纸层 (WorkerW)',
@@ -150,7 +175,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     }
 
     return list.slice(0, 30)
-  }, [query, apps, windows, plugins, onClose, onLaunchApp, onFocusWindow, onOpenAiCreator, onToggleEditMode, onOpenHealth, onAttachToggle])
+  }, [query, apps, windows, plugins, onClose, onLaunchApp, onFocusWindow, onOpenAiCreator, onOpenSwitcher, onToggleAltTabHook, onToggleEditMode, onOpenHealth, onAttachToggle])
 
   useEffect(() => {
     setActiveIndex(0)

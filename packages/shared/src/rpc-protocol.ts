@@ -154,6 +154,28 @@ export interface OsWindowInfo {
   hwnd: string
   title: string
   bounds: { x: number; y: number; w: number; h: number }
+  pid?: number
+  processName?: string
+  exePath?: string
+  iconDataUrl?: string
+  isMinimized?: boolean
+  isForeground?: boolean
+  isSuperagent?: boolean
+}
+
+export interface AltTabHookStatus {
+  supported: boolean
+  running: boolean
+  enabled: boolean
+  binaryPath?: string
+  message: string
+}
+
+export interface WindowSwitcherState {
+  active: boolean
+  interactiveMode: 'alt-hold' | 'manual'
+  windows: OsWindowInfo[]
+  selectedIndex: number
 }
 
 export interface DesktopAttachStatus {
@@ -284,11 +306,13 @@ export interface DeskpPackage {
 export interface DeskBundleConfig {
   version: number
   desktopAttach: 'auto' | 'manual'
+  altTabTakeover?: boolean
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown> }>
 }
 
 export interface DeskPatchConfig {
   desktopAttach?: 'auto' | 'manual'
+  altTabTakeover?: boolean
   activeLlmProvider?: string
   llmProviders?: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   plugins?: Record<string, { enabled?: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
@@ -297,6 +321,7 @@ export interface DeskPatchConfig {
 export interface MergedDeskConfig {
   version: number
   desktopAttach: 'auto' | 'manual'
+  altTabTakeover: boolean
   activeLlmProvider: string
   llmProviders: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown>; dynamic?: boolean }>

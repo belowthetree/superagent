@@ -19,10 +19,12 @@ import '../types'
 const DEFAULT_BUNDLE: DeskBundleConfig = {
   version: 1,
   desktopAttach: 'manual',
+  altTabTakeover: true,
   plugins: {
     'plugin-wallpaper': { enabled: true, config: { style: 'aurora', showGridLines: true } },
     'plugin-statusbar': { enabled: true },
     'plugin-launcher': { enabled: true },
+    'plugin-window-switcher': { enabled: true },
     'plugin-llm-router': { enabled: true },
     'plugin-ai-creator': { enabled: true },
     'builtin.clock-note': { enabled: true },
@@ -251,6 +253,7 @@ export class ConfigPatchService extends Service {
     return {
       version: bundle.version ?? 1,
       desktopAttach: patch.desktopAttach ?? bundle.desktopAttach ?? 'manual',
+      altTabTakeover: patch.altTabTakeover ?? bundle.altTabTakeover ?? true,
       activeLlmProvider: patch.activeLlmProvider ?? 'mock-demo',
       llmProviders,
       plugins: pluginsMerged,

@@ -5,9 +5,10 @@
   "description": "AI-Native Microkernel Desktop Shell (Electron + Dual Cordis + JIT esbuild + Scene Graph Compositor)",
   "main": "./out/main/bootstrap.js",
   "scripts": {
-    "dev": "pnpm build:shared-runtime && electron-vite dev",
+    "dev": "pnpm build:shared-runtime && pnpm build:native-hook && electron-vite dev",
     "build:shared-runtime": "node scripts/build-shared-runtime.mjs",
-    "build": "pnpm build:shared-runtime && electron-vite build",
+    "build:native-hook": "node scripts/build-native-hook.mjs",
+    "build": "pnpm build:shared-runtime && pnpm build:native-hook && electron-vite build",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "vitest run",
     "smoke": "node scripts/run-smoke.mjs",

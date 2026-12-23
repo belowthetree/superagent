@@ -29,6 +29,7 @@ import { PluginProtocolService } from './services/protocol'
 import { JitCompilerService } from './services/jit-compiler'
 import { SandboxHostService } from './services/sandbox-host'
 import { OSBridgeService } from './services/os-bridge'
+import { WindowSwitcherController } from './services/window-switcher'
 import { InspectHostService } from './services/inspect-host'
 import type { HostRuntimeDeps } from './types'
 
@@ -52,6 +53,7 @@ const sharedRuntimeDir = path.join(repoRoot, 'out', 'shared-runtime')
 const shellPreloadPath = path.join(repoRoot, 'out', 'preload', 'shell-preload.cjs')
 const sandboxPreloadPath = path.join(repoRoot, 'out', 'preload', 'sandbox-preload.cjs')
 const tier2WorkerPath = path.join(repoRoot, 'out', 'main', 'tier2-worker.js')
+const nativeHookPath = path.join(repoRoot, 'out', 'native', 'sa-key-hook.exe')
 
 function resolveUserdataDir(): string {
   if (process.env.SUPERAGENT_USERDATA_DIR) {
@@ -78,6 +80,7 @@ let occupiedRects: Array<{ id: string; rect: PluginRect }> = []
 let lastRecoverySnapshot: RecoverySnapshot | null = null
 let overlayInteractive = false
 let isQuitting = false
+let switcherController: WindowSwitcherController | null = null
 
 function loadWindowUrl(win: BrowserWindow, role: 'desktop' | 'overlay' | 'recovery'): void {
   const devUrl = process.env.ELECTRON_RENDERER_URL
@@ -212,7 +215,7 @@ function setOverlayInteractive(interactive: boolean): void {
 }
 
 function toggleOverlayView(
-  view: 'launcher' | 'ai-creator' | 'health' | null,
+  view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null,
   targetPluginId?: string
 ): void {
   if (panicActive) return
@@ -293,6 +296,8 @@ function activatePanicHatch(): void {
   panicActive = true
   console.warn('[bootstrap] PANIC HATCH activated (Ctrl+Alt+Shift+Esc)')
   try {
+    hostCtx?.get('osBridge')?.stopAltTabHook()
+    switcherController?.cancel()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
     if (desktopWindow && !desktopWindow.isDestroyed()) {
       hostCtx?.get('osBridge')?.detachFromDesktop(desktopWindow)
@@ -333,6 +338,7 @@ function createHostDeps(): HostRuntimeDeps {
     sharedRuntimeDir,
     tier2WorkerPath,
     sandboxPreloadPath,
+    nativeHookPath,
     getDesktopWindow: () => desktopWindow,
     getOverlayWindow: () => overlayWindow,
     getAllWindows,
@@ -374,10 +380,36 @@ async function bootHostKernel(): Promise<Context> {
     globalShortcut,
     clipboard,
     shell,
+    app,
   })
   void osBridge
   const inspectHost = new InspectHostService(ctx)
   void inspectHost
+
+  const switcher = new WindowSwitcherController({
+    listWindows: () => osBridge.listOpenWindowsEnriched(),
+    focusWindow: (hwnd) => osBridge.focusWindow(hwnd),
+    closeWindow: (hwnd) => osBridge.closeWindow(hwnd),
+    setOverlayVisible: (visible) => toggleOverlayView(visible ? 'switcher' : null),
+    emitState: (state) => gateway.broadcast('switcher:state', state),
+    resetHookSession: () => osBridge.resetAltTabHookSession(),
+    columns: 4,
+  })
+  switcherController = switcher
+
+  gateway.expose('switcher.open', () => switcher.openManual())
+  gateway.expose('switcher.getState', () => switcher.getState())
+  gateway.expose('switcher.select', (hwnd: string) => switcher.select(hwnd))
+  gateway.expose('switcher.hover', (index: number) => {
+    switcher.hover(Number(index))
+    return true
+  })
+  gateway.expose('switcher.nav', (dir: 'left' | 'right' | 'up' | 'down') => switcher.onNav(dir))
+  gateway.expose('switcher.closeWindow', (hwnd: string) => switcher.closeWindow(hwnd))
+  gateway.expose('switcher.cancel', () => {
+    switcher.cancel()
+    return true
+  })
 
   // Kernel-level shell coordination RPCs
   gateway.expose('shell.syncTheme', (tokens: ThemeTokens) => {
@@ -391,7 +423,15 @@ async function bootHostKernel(): Promise<Context> {
     occupiedRects = Array.isArray(rects) ? rects : []
     return true
   })
-  gateway.expose('shell.toggleOverlay', (view: 'launcher' | 'ai-creator' | 'health' | null, targetPluginId?: string) => {
+  gateway.expose('shell.toggleOverlay', (view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null, targetPluginId?: string) => {
+    if (view === 'switcher') {
+      void switcher.openManual()
+      return true
+    }
+    if (view === null && switcher.getState().active) {
+      switcher.cancel()
+      return true
+    }
     toggleOverlayView(view, targetPluginId)
     return true
   })
@@ -459,6 +499,22 @@ async function bootHostKernel(): Promise<Context> {
     osBridge.attachToDesktop(desktopWindow)
   }
 
+  // Start native Win32 WH_KEYBOARD_LL Alt+Tab takeover helper when enabled
+  if (process.platform === 'win32' && !isSmokeTest && merged.altTabTakeover) {
+    osBridge.startAltTabHook(nativeHookPath, (ev) => {
+      if (panicActive) return
+      if (ev.type === 'alt-tab') {
+        void switcher.onAltTab(ev.shift)
+      } else if (ev.type === 'nav') {
+        switcher.onNav(ev.dir)
+      } else if (ev.type === 'alt-release') {
+        switcher.onAltRelease()
+      } else if (ev.type === 'cancel') {
+        switcher.cancel()
+      }
+    })
+  }
+
   return ctx
 }
 
@@ -503,6 +559,20 @@ function createTray(): void {
         click: () => hostCtx?.get('gateway')?.broadcast('shell:toggle-edit', {}),
       },
       { type: 'separator' },
+      {
+        label: '窗口切换器 (Alt+Tab)',
+        click: () => {
+          void switcherController?.openManual()
+        },
+      },
+      {
+        label: '切换 Alt+Tab 接管',
+        click: () => {
+          const osb = hostCtx?.get('osBridge')
+          if (!osb) return
+          void osb.setAltTabHookEnabled(!osb.getAltTabHookStatus().enabled)
+        },
+      },
       {
         label: '挂载/脱离系统壁纸层',
         click: () => {
@@ -672,6 +742,7 @@ app.whenReady().then(async () => {
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()
   if (watchdogTimer) clearTimeout(watchdogTimer)
+  hostCtx?.get('osBridge')?.stopAltTabHook()
   hostCtx?.get('sandboxHost')?.terminateAllTier2()
 })
 

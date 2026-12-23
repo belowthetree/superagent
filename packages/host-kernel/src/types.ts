@@ -41,10 +41,11 @@ export interface HostRuntimeDeps {
   sharedRuntimeDir: string
   tier2WorkerPath?: string
   sandboxPreloadPath?: string
+  nativeHookPath?: string
   getDesktopWindow?: () => Electron.BrowserWindow | null
   getOverlayWindow?: () => Electron.BrowserWindow | null
   getAllWindows?: () => Electron.BrowserWindow[]
-  toggleOverlayView?: (view: 'launcher' | 'ai-creator' | 'health' | null, targetPluginId?: string) => void
+  toggleOverlayView?: (view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null, targetPluginId?: string) => void
   toggleEditMode?: () => void
   openRecovery?: (snapshot: RecoverySnapshot) => void
   getRecoverySnapshot?: () => RecoverySnapshot | null

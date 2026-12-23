@@ -1,5 +1,6 @@
 export * from './plugin-wallpaper/WallpaperPlugin'
 export * from './plugin-statusbar/StatusBarPlugin'
 export * from './plugin-launcher/LauncherPlugin'
+export * from './plugin-window-switcher/WindowSwitcherPlugin'
 export * from './plugin-ai-creator/AiCreatorPanel'
 export * from './plugin-ai-creator/presets'

@@ -5,10 +5,12 @@ import {
   LauncherPlugin,
   StatusBarPlugin,
   WallpaperPlugin,
+  WindowSwitcherPlugin,
 } from '@superagent/builtin-plugins/client'
 import type {
   AiPipelineEvent,
   AiPipelineResult,
+  AltTabHookStatus,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
   LlmProviderConfig,
@@ -19,6 +21,7 @@ import type {
   PluginRuntimeState,
   SceneNode,
   ThemeTokens,
+  WindowSwitcherState,
 } from '@superagent/shared'
 import type { HostRpcService } from './client-kernel'
 import { useCompositorStore } from './compositor/canvas-store'
@@ -210,6 +213,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         brokenCount={brokenCount}
         pluginCount={store.plugins.length}
         onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+        onOpenSwitcher={() => void rpc.invoke('switcher.open')}
         onOpenAiCreator={() => void rpc.invoke('shell.toggleOverlay', 'ai-creator')}
         onToggleEditMode={() => store.setEditMode((v) => !v)}
         onChangeLayoutMode={store.setLayoutMode}
@@ -421,7 +425,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 }
 
 const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
-  const [view, setView] = useState<'launcher' | 'ai-creator' | null>(null)
+  const [view, setView] = useState<'launcher' | 'ai-creator' | 'switcher' | null>(null)
   const [targetPluginId, setTargetPluginId] = useState<string | undefined>(undefined)
   const [initialPrompt, setInitialPrompt] = useState<string>('')
   const [apps, setApps] = useState<OsAppInfo[]>([])
@@ -433,6 +437,13 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
   const [activeProviderId, setActiveProviderId] = useState('mock-demo')
   const [inspectSnapshot, setInspectSnapshot] = useState<DesktopInspectSnapshot | null>(null)
+  const [switcherState, setSwitcherState] = useState<WindowSwitcherState>({
+    active: false,
+    interactiveMode: 'alt-hold',
+    windows: [],
+    selectedIndex: 0,
+  })
+  const [hookStatus, setHookStatus] = useState<AltTabHookStatus | null>(null)
 
   const closeOverlay = useCallback(() => {
     setView(null)
@@ -456,16 +467,27 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   useEffect(() => {
     void rpc.invoke<{ theme?: ThemeTokens }>('scene.load').then((s) => s?.theme && applyThemeToDocument(s.theme)).catch(() => undefined)
+    void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
-      rpc.on<{ view: 'launcher' | 'ai-creator' | null; targetPluginId?: string }>('overlay:view', (ev) => {
+      rpc.on<{ view: 'launcher' | 'ai-creator' | 'switcher' | null; targetPluginId?: string }>('overlay:view', (ev) => {
         setView(ev.view)
         setTargetPluginId(ev.targetPluginId)
         setEvents([])
         setLastResult(null)
         if (ev.view === 'launcher') loadLauncherData()
         if (ev.view === 'ai-creator') loadAiData()
+        if (ev.view === 'switcher') {
+          void rpc.invoke<WindowSwitcherState>('switcher.getState').then((s) => s && setSwitcherState(s)).catch(() => undefined)
+          void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
+        }
+      }),
+      rpc.on<WindowSwitcherState>('switcher:state', (s) => {
+        if (s) setSwitcherState(s)
+      }),
+      rpc.on<AltTabHookStatus>('os:alt-tab-status', (s) => {
+        if (s) setHookStatus(s)
       }),
       rpc.on<AiPipelineEvent>('ai:pipeline-event', (ev) => {
         setEvents((prev) => [...prev, ev])
@@ -480,6 +502,23 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }, [rpc, loadLauncherData, loadAiData])
 
   if (!view) return null
+
+  if (view === 'switcher') {
+    return (
+      <WindowSwitcherPlugin
+        state={switcherState}
+        hookStatus={hookStatus}
+        onSelect={(hwnd) => void rpc.invoke('switcher.select', hwnd)}
+        onHover={(index) => void rpc.invoke('switcher.hover', index)}
+        onCloseWindow={(hwnd) => void rpc.invoke('switcher.closeWindow', hwnd)}
+        onCancel={() => void rpc.invoke('switcher.cancel')}
+        onToggleHook={(enabled) => {
+          void rpc.invoke<AltTabHookStatus>('os.setAltTabHookEnabled', enabled).then((s) => s && setHookStatus(s))
+        }}
+        onManualNav={(dir) => void rpc.invoke('switcher.nav', dir)}
+      />
+    )
+  }
 
   const targetPlugin = targetPluginId
     ? plugins.find((p) => p.manifest.id === targetPluginId) ?? null
@@ -499,6 +538,14 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           setTargetPluginId(undefined)
           setView('ai-creator')
           loadAiData()
+        }}
+        onOpenSwitcher={() => {
+          void rpc.invoke('switcher.open')
+        }}
+        onToggleAltTabHook={() => {
+          void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((st) => {
+            void rpc.invoke('os.setAltTabHookEnabled', !st.enabled)
+          })
         }}
         onToggleEditMode={() => {
           void rpc.invoke('shell.toggleOverlay', null)
