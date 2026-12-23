@@ -4,7 +4,7 @@
 
 面向 Windows 11 的 **AI 原生微内核桌面壳**（Electron 45 + 双端 Cordis 微内核 + React 19 + Tailwind CSS v4 + `esbuild` JIT + Win32 `koffi` + 原生键盘/窗口钩子 `sa-key-hook.exe`）。
 
-设计理念与架构细节见 [`docs/设计方案.md`](./docs/设计方案.md)。
+设计理念与架构细节见 [`docs/设计方案.md`](./docs/设计方案.md)（已拆分为微内核与配置、插件体系与预构建 `.deskp` v2 Bundle、桌面合成器与交互、窗口管理与 OS 接管、实施路线 5 份专题文档）。
 
 ## 核心特性
 
