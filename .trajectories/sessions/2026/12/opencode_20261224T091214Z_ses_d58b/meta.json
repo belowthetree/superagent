@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "ses_d58b0de68ffeW7fv4LNK6eJSo5",
+  "platform": "opencode",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "deepseek-v4.1-flash"
+  ],
+  "started_at": "2026-12-24T09:12:14Z",
+  "updated_at": "2026-12-24T09:12:14Z",
+  "turn_count": 1,
+  "step_count": 39,
+  "token_summary": {
+    "input_tokens": 139368,
+    "cache_read_tokens": 3956480,
+    "output_tokens": 14122
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "b23a311ddf0c259bbbe16104917e254ea4e1a9fb",
+    "head_commit": "b23a311ddf0c259bbbe16104917e254ea4e1a9fb",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 30,
+      "insertions": 3716,
+      "deletions": 785
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 86,
+    "counts_by_category": {
+      "home_path": 11,
+      "workspace_path": 75
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "$env:TEMP='C:\\Users\\ZGG\\AppData\\Local\\Temp\\opencode'; $env:TMP='C:\\Users\\ZGG\\AppData\\Local\\Temp\\opencode'; $env:TMPDIR='C:\\Users\\ZGG\\AppData\\Local\\Temp\\opencode'; pnpm test",
+    "last_test_exit_code": 1
+  }
+}

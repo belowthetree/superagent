@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "ses_d595b8e00ffevtvK42f5tFMzJW",
+  "platform": "opencode",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "deepseek-v4.1-flash"
+  ],
+  "started_at": "2026-12-24T06:06:28Z",
+  "updated_at": "2026-12-24T06:34:43Z",
+  "turn_count": 4,
+  "step_count": 72,
+  "token_summary": {
+    "input_tokens": 72438,
+    "cache_read_tokens": 4519680,
+    "output_tokens": 14974
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "b99efd7477c36ac8aedb977e8d1db85156107dc9",
+    "head_commit": "b23a311ddf0c259bbbe16104917e254ea4e1a9fb",
+    "commits_created": [
+      "b23a311ddf0c259bbbe16104917e254ea4e1a9fb",
+      "ba42380c67302a1da41ab8fd279840a3541d95b7",
+      "0078ddc085272252a1b1f9b884889a019c01803b"
+    ],
+    "diff_stat": {
+      "files_changed": 11,
+      "insertions": 425,
+      "deletions": 62
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 35,
+    "counts_by_category": {
+      "home_path": 6,
+      "workspace_path": 29
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "New-Item -ItemType Directory -Force .tmp-test | Out-Null; $env:TEMP=(Resolve-Path .tmp-test).Path; $env:TMP=$env:TEMP; pnpm test 2>&1 | Select-Object -Last 20",
+    "last_test_exit_code": 1,
+    "last_build_exit_code": 1
+  }
+}
