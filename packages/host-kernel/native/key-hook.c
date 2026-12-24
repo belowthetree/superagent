@@ -28,6 +28,7 @@
  * Stdin accepts line commands: "pause", "resume", "reset",
  * "wind-pause", "wind-resume", "tiling-pause", "tiling-resume",
  * "winarrow-pause", "winarrow-resume",
+ * "overlay-arm <overlayHwnd> [keepHwnd ...]", "overlay-disarm",
  * "appbar-track <hwnd>", "appbar-untrack <hwnd>", "appbar-clear",
  * "taskbar-hide <prevState> <autoHideChanged>",
  * "taskbar-autohide <prevState> <autoHideChanged>", "taskbar-restore", "quit".
@@ -70,8 +71,9 @@ enum HookEventType {
   EV_CTRL_WIN_ARROW_DOWN = 33,
   EV_WIN_N = 34,
   EV_WIN_M = 35,
-  EV_WIN_SPACE = 36,
-  EV_WIN_TAP = 37
+  EV_ALT_SPACE = 36,
+  EV_WIN_TAP = 37,
+  EV_OUTSIDE_CLICK = 38
 };
 
 struct HookEvent {
@@ -87,6 +89,7 @@ struct HookEvent {
 static CRITICAL_SECTION g_cs;
 static HANDLE g_evt = NULL;
 static HHOOK g_hook = NULL;
+static HHOOK g_mouseHook = NULL;
 static HWINEVENTHOOK g_winHooks[4] = { NULL, NULL, NULL, NULL };
 static DWORD g_mainThreadId = 0;
 
@@ -101,7 +104,12 @@ static volatile LONG g_tilingAltTabSwallowed = 0;
 static volatile LONG g_winTapEnabled = 1;
 static volatile LONG g_winKeyDown = 0;
 static volatile LONG g_winComboUsed = 0;
-static volatile LONG g_winSpaceSwallowed = 0;
+static volatile LONG g_altSpaceSwallowed = 0;
+static volatile LONG g_overlayArmed = 0;
+static HWND g_overlayHwnd = NULL;
+#define MAX_OVERLAY_KEEP_HWNDS 8
+static HWND g_overlayKeepHwnds[MAX_OVERLAY_KEEP_HWNDS];
+static int g_overlayKeepCount = 0;
 static volatile LONG g_altTabActive = 0;
 static volatile LONG g_stopping = 0;
 #define WM_APP_TASKBAR_HIDE     (WM_APP + 1)
@@ -351,11 +359,14 @@ static void write_event_json(const struct HookEvent* e) {
     case EV_WIN_M:
       fputs("{\"type\":\"win-m\"}\n", stdout);
       break;
-    case EV_WIN_SPACE:
-      fputs("{\"type\":\"win-space\"}\n", stdout);
+    case EV_ALT_SPACE:
+      fputs("{\"type\":\"alt-space\"}\n", stdout);
       break;
     case EV_WIN_TAP:
       fputs("{\"type\":\"win-tap\"}\n", stdout);
+      break;
+    case EV_OUTSIDE_CLICK:
+      fputs("{\"type\":\"outside-click\"}\n", stdout);
       break;
     case EV_WIN_FOREGROUND:
       fprintf(stdout, "{\"type\":\"win-foreground\",\"hwnd\":\"%llu\"}\n", e->hwnd);
@@ -483,6 +494,35 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       }
     } else if (strcmp(buf, "taskbar-restore") == 0) {
       PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_RESTORE, 0, 0);
+    } else if (strncmp(buf, "overlay-arm ", 12) == 0) {
+      /* overlay-arm <overlayHwnd> [keepHwnd ...]: presses inside these windows are not "outside" */
+      char* cursor = buf + 12;
+      HWND overlay = (HWND)(ULONG_PTR)strtoull(cursor, &cursor, 10);
+      HWND keep[MAX_OVERLAY_KEEP_HWNDS];
+      int count = 0;
+      while (count < MAX_OVERLAY_KEEP_HWNDS) {
+        char* end = NULL;
+        unsigned long long h = strtoull(cursor, &end, 10);
+        if (end == cursor) break;
+        cursor = end;
+        if (h != 0) keep[count++] = (HWND)(ULONG_PTR)h;
+      }
+      if (overlay != NULL) {
+        EnterCriticalSection(&g_cs);
+        g_overlayHwnd = overlay;
+        for (int i = 0; i < count; i++) {
+          g_overlayKeepHwnds[i] = keep[i];
+        }
+        g_overlayKeepCount = count;
+        InterlockedExchange(&g_overlayArmed, 1);
+        LeaveCriticalSection(&g_cs);
+      }
+    } else if (strcmp(buf, "overlay-disarm") == 0) {
+      EnterCriticalSection(&g_cs);
+      InterlockedExchange(&g_overlayArmed, 0);
+      g_overlayHwnd = NULL;
+      g_overlayKeepCount = 0;
+      LeaveCriticalSection(&g_cs);
     }
   }
   /* Parent closed stdin pipe -> auto-exit to avoid leaving orphaned hook */
@@ -575,23 +615,23 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Win+Space Spotlight search bar takeover (independent of tiling & Alt+Tab toggle) */
+    /* Alt+Space Spotlight search bar takeover (independent of tiling & Alt+Tab toggle).
+     * Skipped while the Alt+Tab switcher is up, where Space confirms the selection. */
     if (InterlockedCompareExchange(&g_altTabActive, 0, 0) == 0) {
       if (kb->vkCode == VK_SPACE) {
-        if (isDown && winDown && !ctrlDown && !altDown && !shiftDown) {
-          InterlockedExchange(&g_winComboUsed, 1);
-          if (InterlockedCompareExchange(&g_winSpaceSwallowed, 1, 0) == 0) {
+        if (isDown && altDown && !winDown && !ctrlDown && !shiftDown) {
+          if (InterlockedCompareExchange(&g_altSpaceSwallowed, 1, 0) == 0) {
             suppress_modifier_tap();
-            enqueue_event(EV_WIN_SPACE);
+            enqueue_event(EV_ALT_SPACE);
           }
           return 1;
         }
-        if (isUp && InterlockedExchange(&g_winSpaceSwallowed, 0) != 0) {
+        if (isUp && InterlockedExchange(&g_altSpaceSwallowed, 0) != 0) {
           return 1;
         }
       }
-      if (isUp && isWinKey) {
-        InterlockedExchange(&g_winSpaceSwallowed, 0);
+      if (isUp && (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU || kb->vkCode == VK_MENU)) {
+        InterlockedExchange(&g_altSpaceSwallowed, 0);
       }
     }
 
@@ -666,7 +706,6 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
 
     /* Standalone Win key tap -> toggle macOS Launchpad & Window Dock */
     if (isUp && isWinKey) {
-      InterlockedExchange(&g_winSpaceSwallowed, 0);
       InterlockedExchange(&g_winDSwallowed, 0);
       for (int i = 0; i < 4; i++) {
         InterlockedExchange(&g_winArrowSwallowed[i], 0);
@@ -759,6 +798,54 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
   return CallNextHookEx(g_hook, nCode, wParam, lParam);
 }
 
+/*
+ * While armed with `overlay-arm <overlayHwnd> [keepHwnd ...]`, reports mouse-button presses
+ * that land outside the overlay window and the other listed windows (top bars). The host
+ * uses it to close a panel when the user clicks outside of it: the overlay window is shrunk
+ * to the panel, so such a click never reaches its renderer. Both the cursor point and the
+ * window rectangles are read in this process, so no hit test and no cross-process
+ * coordinates are involved. The click is never swallowed.
+ */
+static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lParam) {
+  if (nCode == HC_ACTION &&
+      (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN) &&
+      InterlockedCompareExchange(&g_overlayArmed, 0, 0) != 0) {
+    HWND overlayHwnd = NULL;
+    HWND keepHwnds[MAX_OVERLAY_KEEP_HWNDS];
+    int keepCount = 0;
+    int armed = 0;
+    EnterCriticalSection(&g_cs);
+    if (InterlockedCompareExchange(&g_overlayArmed, 0, 0) != 0) {
+      armed = 1;
+      overlayHwnd = g_overlayHwnd;
+      keepCount = g_overlayKeepCount;
+      for (int i = 0; i < keepCount; i++) {
+        keepHwnds[i] = g_overlayKeepHwnds[i];
+      }
+    }
+    LeaveCriticalSection(&g_cs);
+    if (armed) {
+      const MSLLHOOKSTRUCT* ms = (const MSLLHOOKSTRUCT*)lParam;
+      RECT rc;
+      int inside = 0;
+      if (overlayHwnd && IsWindow(overlayHwnd) && GetWindowRect(overlayHwnd, &rc) &&
+          PtInRect(&rc, ms->pt)) {
+        inside = 1;
+      }
+      for (int i = 0; !inside && i < keepCount; i++) {
+        HWND h = keepHwnds[i];
+        if (h && IsWindow(h) && GetWindowRect(h, &rc) && PtInRect(&rc, ms->pt)) {
+          inside = 1;
+        }
+      }
+      if (!inside) {
+        enqueue_event(EV_OUTSIDE_CLICK);
+      }
+    }
+  }
+  return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+}
+
 static void CALLBACK win_event_proc(
   HWINEVENTHOOK hWinEventHook,
   DWORD event,
@@ -848,7 +935,27 @@ static void CALLBACK win_event_proc(
   }
 }
 
+/*
+ * Without a DPI manifest the process is DPI-unaware and Windows virtualizes the coordinates
+ * it reads, while low-level hook structs carry physical pixels. Opt into per-monitor
+ * awareness so cursor points and window rectangles are in the same physical space the host
+ * works in (it compares them against physical display bounds).
+ */
+static void enable_per_monitor_dpi_awareness(void) {
+  HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  if (!user32) return;
+  typedef BOOL(WINAPI * SetDpiAwarenessContextFn)(HANDLE);
+  SetDpiAwarenessContextFn setContext =
+    (SetDpiAwarenessContextFn)(void*)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+  /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+  if (setContext && setContext((HANDLE)(LONG_PTR)-4)) return;
+  typedef BOOL(WINAPI * SetDpiAwareFn)(void);
+  SetDpiAwareFn setAware = (SetDpiAwareFn)(void*)GetProcAddress(user32, "SetProcessDPIAware");
+  if (setAware) setAware();
+}
+
 int main(int argc, char** argv) {
+  enable_per_monitor_dpi_awareness();
   g_mainThreadId = GetCurrentThreadId();
   InitializeCriticalSection(&g_cs);
   SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
@@ -890,6 +997,9 @@ int main(int argc, char** argv) {
   g_winHooks[1] = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, NULL, win_event_proc, 0, 0, weFlags);
   g_winHooks[2] = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, NULL, win_event_proc, 0, 0, weFlags);
   g_winHooks[3] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, NULL, win_event_proc, 0, 0, weFlags);
+
+  /* Best effort: without it the host simply cannot see clicks outside a panel. */
+  g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, low_level_mouse_proc, GetModuleHandleW(NULL), 0);
 
   enqueue_event(EV_READY);
 
@@ -958,6 +1068,10 @@ int main(int argc, char** argv) {
   }
   UnhookWindowsHookEx(g_hook);
   g_hook = NULL;
+  if (g_mouseHook) {
+    UnhookWindowsHookEx(g_mouseHook);
+    g_mouseHook = NULL;
+  }
 
   restore_taskbar_if_needed();
 

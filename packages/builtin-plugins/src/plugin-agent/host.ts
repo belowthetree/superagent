@@ -341,7 +341,7 @@ export class AgentService extends Service implements AgentServiceContract {
     gw.expose('agent.testAcpRuntime', (runtimeId: string) => this.testAcpRuntime(runtimeId))
     gw.expose(
       'agent.listModelsForProvider',
-      (providerKind: 'llm' | 'acp', providerId: string, opts?: { refresh?: boolean }) =>
+      (providerKind: 'llm' | 'acp', providerId: string, opts?: { refresh?: boolean; modelId?: string }) =>
         this.listModelsForProvider(providerKind, providerId, opts)
     )
     gw.expose('agent.getConfig', () => this.getConfig())
@@ -418,7 +418,7 @@ export class AgentService extends Service implements AgentServiceContract {
   async listModelsForProvider(
     providerKind: 'llm' | 'acp',
     providerId: string,
-    opts?: { refresh?: boolean }
+    opts?: { refresh?: boolean; modelId?: string }
   ): Promise<ProviderModelsResponse> {
     if (providerKind === 'llm') {
       return this.ownerCtx.llm.listProviderModels(providerId)
@@ -618,6 +618,12 @@ export class AgentService extends Service implements AgentServiceContract {
           effectiveReq.providerId = binding.providerId
           effectiveReq.model = req.model ?? (binding.modelId || undefined)
         }
+        // The binding owns the search agent's thinking effort, so a stale per-message value
+        // from the composer pill can never override it. Unset / 'default' = model default.
+        effectiveReq.reasoningEffort =
+          binding.reasoningEffort && binding.reasoningEffort !== 'default'
+            ? binding.reasoningEffort
+            : undefined
       }
     }
 

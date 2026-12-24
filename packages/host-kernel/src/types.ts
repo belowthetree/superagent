@@ -109,7 +109,8 @@ export interface AgentRuntimeAdapter {
     emit: (ev: AgentEvent) => void,
     signal: AbortSignal
   ): Promise<void>
-  listModels?(opts?: { refresh?: boolean }): Promise<ProviderModelsResponse>
+  /** `modelId` asks for the option list (e.g. thought levels) that model reports. */
+  listModels?(opts?: { refresh?: boolean; modelId?: string }): Promise<ProviderModelsResponse>
   cancel?(runId: string): Promise<void>
 }
 
@@ -151,7 +152,7 @@ export interface AgentServiceContract {
   listModelsForProvider(
     providerKind: 'llm' | 'acp',
     providerId: string,
-    opts?: { refresh?: boolean }
+    opts?: { refresh?: boolean; modelId?: string }
   ): Promise<ProviderModelsResponse>
   getConfig(): Promise<AgentConfig>
   updateConfig(patch: Partial<AgentConfig>): Promise<AgentConfig>

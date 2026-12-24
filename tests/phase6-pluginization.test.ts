@@ -351,4 +351,52 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
 
     await ctx.fiber.dispose()
   })
+
+  it('skips the focus border for a maximized window', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p6-maximized-'))
+    tempDirs.push(dir)
+    const userdataDir = path.join(dir, 'userdata')
+    const sharedRuntimeDir = path.join(dir, 'shared-runtime')
+    await fsp.mkdir(sharedRuntimeDir, { recursive: true })
+
+    const ctx = new Context()
+    const deps: HostRuntimeDeps = {
+      userdataDir,
+      repoRoot: dir,
+      sharedRuntimeDir,
+      isSmokeTest: false,
+      isLivenessTest: false,
+      autoGrantPermissions: true,
+      getWorkAreaPx: () => ({ x: 0, y: 40, w: 1200, h: 800 }),
+      getPrimaryDisplayMetrics: () => ({ bounds: { x: 0, y: 0, w: 1280, h: 800 }, scaleFactor: 1 }),
+      getOverlayPhysicalBounds: () => ({ x: 0, y: 0, w: 1280, h: 800 }),
+    }
+    ctx.provide('hostDeps', deps)
+    new IpcGatewayService(ctx)
+    new ConfigPatchService(ctx)
+    new PluginProtocolService(ctx)
+    new JitCompilerService(ctx)
+    new SandboxHostService(ctx)
+    const osBridge = new OSBridgeService(ctx)
+    new InspectHostService(ctx)
+    await registerBuiltinHostPlugins(ctx)
+
+    const wm = ctx.get('wm')!
+    const focusSpy = vi.spyOn(osBridge, 'getFocusedWindowFrame').mockReturnValue({
+      hwnd: '0xdef',
+      title: 'Maximized Window',
+      rectPx: { x: 0, y: 0, w: 1280, h: 800 },
+      isMaximized: true,
+    })
+
+    wm.refreshFocusBorder()
+    if (process.platform === 'win32') {
+      expect(focusSpy).toHaveBeenCalled()
+    }
+    // A full-screen transparent overlay over a maximized window would only cost it its
+    // hardware video overlay, and the ring would sit on the screen edges anyway.
+    expect(wm.getFocusBorder().active).toBe(false)
+
+    await ctx.fiber.dispose()
+  })
 })

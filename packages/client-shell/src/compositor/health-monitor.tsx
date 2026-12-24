@@ -49,14 +49,15 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 flex items-center justify-center p-4 desk-scrim ${motionClass(exiting, 'fade')}`}
+      className={`fixed inset-0 flex items-center justify-center p-4 ${motionClass(exiting, 'fade')}`}
       style={{ zIndex: 1100, pointerEvents: exiting ? 'none' : undefined }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
     >
       <div
-        className={`w-full max-w-[760px] max-h-[80vh] flex flex-col overflow-hidden desk-material-strong ${motionClass(exiting, 'pop')}`}
+        data-desk-panel
+        className={`w-full max-w-[760px] max-h-[calc(var(--desk-overlay-vh,100vh)_*_0.8)] flex flex-col overflow-hidden desk-material-strong ${motionClass(exiting, 'pop')}`}
       >
         <div
           className="flex items-center justify-between px-4 py-3"

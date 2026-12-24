@@ -44,6 +44,8 @@
   --desk-material: blur(var(--desk-blur)) saturate(180%);
   --desk-shadow-lifted: 0 34px 80px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(0, 0, 0, 0.4);
   --desk-focus-ring: 0 0 0 3px color-mix(in srgb, var(--desk-accent) 50%, transparent);
+  /* Ring around the focused external window (FocusBorderOverlay); fixed, not theme-dependent. */
+  --desk-focus-border: #ff9f0a;
 
   /*
    * Motion tokens. Deliberately kept out of ThemeTokens: they describe timing,
@@ -372,6 +374,18 @@ body,
     -webkit-backdrop-filter: blur(8px) saturate(140%);
   }
 
+  /*
+   * Overlay windows are transparent, so `backdrop-filter` can only blur the page's own
+   * (empty) backdrop: no visual effect, but a filter pass over the whole element every time
+   * the overlay repaints. Disable it inside the overlay root.
+   */
+  .desk-overlay-root .desk-scrim,
+  .desk-overlay-root .desk-material,
+  .desk-overlay-root .desk-material-strong {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
   /* Push buttons. */
   .desk-btn {
     display: inline-flex;
@@ -471,6 +485,49 @@ body,
     background: var(--desk-bg-raised);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
     color: var(--desk-text-primary);
+  }
+
+  /*
+   * Pill switch: accent track with a white knob when on, translucent grey when off.
+   * Driven by `data-on`, so the markup only needs `<button role="switch" data-on>`.
+   */
+  .desk-switch {
+    position: relative;
+    flex: none;
+    width: 36px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--desk-text-secondary) 35%, transparent);
+    cursor: pointer;
+    transition: background-color var(--desk-duration-fast) var(--desk-ease-out);
+  }
+  .desk-switch[data-on='true'] {
+    background: var(--desk-accent);
+  }
+  .desk-switch::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    transition: transform var(--desk-duration-fast) var(--desk-ease-out);
+  }
+  .desk-switch[data-on='true']::after {
+    transform: translateX(16px);
+  }
+  .desk-switch:focus-visible {
+    outline: 3px solid color-mix(in srgb, var(--desk-accent) 55%, transparent);
+    outline-offset: 1px;
+  }
+  .desk-switch:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
   }
 
   /* Text fields. */

@@ -493,6 +493,13 @@ export class WindowManagerService extends Service implements WindowManagerServic
       this.emitFocusBorder({ active: false })
       return
     }
+    // A maximized window (including a tiled window maximized with Win+M) fills the display:
+    // the ring would sit on the screen edges, and the full-screen transparent overlay would
+    // only cost whatever is underneath its hardware video overlay. Skip it.
+    if (frame.isMaximized) {
+      this.emitFocusBorder({ active: false })
+      return
+    }
     let displayId = frame.displayId
     if (!displayId) {
       const known = deps.getManagedDisplays?.() ?? deps.listDisplays?.() ?? []

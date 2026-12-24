@@ -68,6 +68,11 @@ export interface AgentRoleBinding {
   providerId: string
   providerKind: 'llm' | 'acp'
   modelId: string
+  /**
+   * Thinking effort for this role: a `REASONING_EFFORT_OPTIONS` id or an option id reported
+   * by an ACP agent. Unset / `'default'` means "model default".
+   */
+  reasoningEffort?: string
 }
 
 export interface AgentRolesConfig {

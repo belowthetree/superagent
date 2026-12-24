@@ -369,6 +369,33 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
   )
 }
 
+/**
+ * Pill switch (药丸开关) for the settings lists. Styling lives in `styles.css` (`.desk-switch`)
+ * so it follows the theme tokens; this only wires state and accessibility.
+ */
+const PillSwitch: React.FC<{
+  checked: boolean
+  onChange: (next: boolean) => void
+  label?: string
+  ariaLabel: string
+  disabled?: boolean
+}> = ({ checked, onChange, label = '启用', ariaLabel, disabled }) => (
+  <span className="flex items-center gap-2 text-[11px] select-none">
+    <span>{label}</span>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      title={ariaLabel}
+      disabled={disabled}
+      data-on={checked}
+      onClick={() => onChange(!checked)}
+      className="desk-switch"
+    />
+  </span>
+)
+
 export const AgentPanel: React.FC<AgentPanelProps> = ({
   rpc,
   activeDisplayId,
@@ -473,6 +500,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const composerTargetRef = useRef(composerTarget)
   const reasoningEffortRef = useRef(reasoningEffort)
   const reasoningInitializedRef = useRef(false)
+  const searchModelsSeqRef = useRef(0)
+  const lastLoadedSearchBindingKeyRef = useRef<string | null>(null)
   const reasoningPopoverRef = useRef<HTMLDivElement>(null)
   const policyPopoverRef = useRef<HTMLDivElement>(null)
   const scrollEndRef = useRef<HTMLDivElement>(null)
@@ -483,6 +512,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   activeProviderModelRef.current = activeProviderModel
   composerTargetRef.current = composerTarget
   reasoningEffortRef.current = reasoningEffort
+
+  /** True while the panel acts as the search agent: opened from Spotlight, target not overridden. */
+  const isSearchRoleSession = useCallback(
+    () => initialContext?.role === 'search' && !userOverrodeSearchRoleRef.current,
+    [initialContext?.role]
+  )
 
   const refreshSessions = useCallback(async () => {
     const list = await rpc.invoke<AgentSessionMeta[]>('agent.listSessions').catch(() => [])
@@ -582,12 +617,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         ? enabledLlms.some((p) => p.id === cur.providerId)
         : enabledAcps.some(([id]) => id === cur.providerId)
 
-    if (
-      initialContext?.role === 'search' &&
-      !userOverrodeSearchRoleRef.current &&
-      cfg?.agents?.searchAgent?.providerId
-    ) {
+    if (isSearchRoleSession() && cfg?.agents?.searchAgent?.providerId) {
       setComposerTarget(cfg.agents.searchAgent)
+      // The pill edits the search agent's own binding, so it must show the binding's effort.
+      setReasoningEffort(cfg.agents.searchAgent.reasoningEffort ?? 'default')
     } else if (!userSelectedTargetRef.current || !isCurEnabled) {
       setComposerTarget(pickFallbackTarget())
     }
@@ -595,7 +628,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (Array.isArray(aprs)) setPendingApprovals(aprs)
     if (Array.isArray(mcp)) setMcpHealth(mcp)
     if (Array.isArray(mems)) setMemories(mems)
-  }, [rpc, initialContext?.role])
+  }, [rpc, isSearchRoleSession])
 
   useEffect(() => {
     let cancelled = false
@@ -751,10 +784,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (!clean) return
       setErrorBanner(null)
       setInput('')
-      const useSearchRole =
-        initialContext?.role === 'search' &&
-        !userOverrodeSearchRoleRef.current &&
-        !opts?.runtimeId
+      const useSearchRole = isSearchRoleSession() && !opts?.runtimeId
       const target = composerTargetRef.current
       const sessionRuntimeId =
         opts?.runtimeId ?? (target.providerKind === 'acp' ? target.providerId : 'builtin')
@@ -803,7 +833,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         void refreshSessions()
       }
     },
-    [rpc, activeDisplayId, initialContext?.role, loadSession, refreshSessions]
+    [rpc, activeDisplayId, isSearchRoleSession, loadSession, refreshSessions]
   )
 
   // Handle context prefill from widget "魔改", HealthMonitor "AI 修复", TopBar "智体设置", or Spotlight Ctrl+Enter
@@ -968,9 +998,49 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return REASONING_EFFORT_OPTIONS
   }, [composerTarget.providerKind, composerTarget.providerId, acpReasoningById])
 
+  // Load model-specific ACP reasoning options so the composer pill matches the active model
+  // (including search-role sessions opened from Spotlight).
+  useEffect(() => {
+    if (composerTarget.providerKind !== 'acp') return
+    const targetId = composerTarget.providerId
+    const cfg = agentConfig?.externalRuntimes?.[targetId]
+    if (!cfg?.enabled) return
+    const targetModel = composerTarget.modelId
+    let cancelled = false
+    void rpc
+      .invoke<ProviderModelsResponse>(
+        'agent.listModelsForProvider',
+        'acp',
+        targetId,
+        targetModel ? { modelId: targetModel } : undefined
+      )
+      .then((res) => {
+        if (cancelled || !res) return
+        setAcpReasoningById((prev) => {
+          if (res.reasoningOptions && res.reasoningOptions.length > 0) {
+            return {
+              ...prev,
+              [targetId]: { options: res.reasoningOptions, current: res.currentReasoning },
+            }
+          }
+          if (!(targetId in prev)) return prev
+          const next = { ...prev }
+          delete next[targetId]
+          return next
+        })
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [rpc, composerTarget.providerKind, composerTarget.providerId, composerTarget.modelId, agentConfig?.externalRuntimes])
+
   const currentReasoningOption: ReasoningOptionItem = useMemo(() => {
     const matched = activeReasoningOptions.find((o) => o.id === reasoningEffort)
     if (matched) return matched
+    if (reasoningEffort && reasoningEffort !== 'default') {
+      return { id: reasoningEffort, label: reasoningEffort }
+    }
     return (
       activeReasoningOptions.find((o) => o.id === 'default') ??
       REASONING_EFFORT_OPTIONS[0]
@@ -1194,18 +1264,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }
 
   const loadModelsForSearchBinding = useCallback(
-    async (binding: AgentRoleBinding, refresh = false): Promise<ProviderModelsResponse | null> => {
-      setLoadingSearchModels(true)
+    async (
+      binding: AgentRoleBinding,
+      refresh = false,
+      silent = false
+    ): Promise<ProviderModelsResponse | null> => {
+      const seq = ++searchModelsSeqRef.current
+      if (!silent) setLoadingSearchModels(true)
       try {
         const res = await rpc.invoke<ProviderModelsResponse>(
           'agent.listModelsForProvider',
           binding.providerKind,
           binding.providerId,
-          refresh ? { refresh: true } : undefined
+          // ACP agents report thought levels per model, so ask for the bound model's list.
+          {
+            ...(refresh ? { refresh: true } : {}),
+            ...(binding.modelId ? { modelId: binding.modelId } : {}),
+          }
         )
+        if (seq !== searchModelsSeqRef.current) return null
         setSearchAgentModels(res ?? { models: [], source: 'catalog' })
         return res ?? null
       } catch (err) {
+        if (seq !== searchModelsSeqRef.current) return null
         const fallback: ProviderModelsResponse = {
           models: [],
           source: 'catalog',
@@ -1214,7 +1295,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setSearchAgentModels(fallback)
         return fallback
       } finally {
-        setLoadingSearchModels(false)
+        if (!silent && seq === searchModelsSeqRef.current) setLoadingSearchModels(false)
       }
     },
     [rpc]
@@ -1223,12 +1304,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const searchAgentBinding = agentConfig?.agents?.searchAgent ?? null
 
   useEffect(() => {
-    if (rightTab !== 'settings' || settingsTab !== 'agents' || !searchAgentBinding?.providerId) return
+    if (rightTab !== 'settings' || settingsTab !== 'agents' || !searchAgentBinding?.providerId) {
+      lastLoadedSearchBindingKeyRef.current = null
+      return
+    }
+    const key = `${searchAgentBinding.providerKind}:${searchAgentBinding.providerId}:${searchAgentBinding.modelId}`
+    if (lastLoadedSearchBindingKeyRef.current === key) return
+    lastLoadedSearchBindingKeyRef.current = key
     void loadModelsForSearchBinding(searchAgentBinding, false)
-  }, [rightTab, settingsTab, searchAgentBinding?.providerKind, searchAgentBinding?.providerId, loadModelsForSearchBinding])
+  }, [
+    rightTab,
+    settingsTab,
+    searchAgentBinding?.providerKind,
+    searchAgentBinding?.providerId,
+    searchAgentBinding?.modelId,
+    loadModelsForSearchBinding,
+  ])
 
   const handleChangeSearchProvider = async (encoded: string) => {
     if (!encoded) {
+      searchModelsSeqRef.current += 1
+      lastLoadedSearchBindingKeyRef.current = null
       setSearchAgentModels(null)
       const updated = await rpc
         .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: undefined } })
@@ -1246,10 +1342,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       providerKind: kind,
       providerId: id,
       modelId: fallbackModel,
+      // Option ids are provider-specific (ACP agents report their own), so start from the default.
+      reasoningEffort: 'default',
     }
     const res = await loadModelsForSearchBinding(nextBinding, false)
+    if (res === null) return
     const resolvedModel =
-      res && res.models.length > 0
+      res.models.length > 0
         ? res.models.some((m) => m.id === fallbackModel)
           ? fallbackModel
           : res.models[0].id
@@ -1259,7 +1358,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: finalBinding } })
       .catch(() => null)
     if (updated) {
+      lastLoadedSearchBindingKeyRef.current = `${finalBinding.providerKind}:${finalBinding.providerId}:${finalBinding.modelId}`
       setAgentConfig(updated)
+      if (isSearchRoleSession()) {
+        setComposerTarget(finalBinding)
+        setReasoningEffort(finalBinding.reasoningEffort ?? 'default')
+      }
+      if (resolvedModel !== fallbackModel) {
+        // The thought-level list follows the model, and the first list was the fallback's.
+        void loadModelsForSearchBinding(finalBinding, false, true)
+      }
       setAgentSavedMsg('已保存搜索智能体配置')
       setTimeout(() => setAgentSavedMsg(''), 2000)
     }
@@ -1272,7 +1380,42 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: finalBinding } })
       .catch(() => null)
     if (updated) {
+      lastLoadedSearchBindingKeyRef.current = `${finalBinding.providerKind}:${finalBinding.providerId}:${finalBinding.modelId}`
       setAgentConfig(updated)
+      if (isSearchRoleSession()) setComposerTarget(finalBinding)
+      setAgentSavedMsg('已保存搜索智能体配置')
+      setTimeout(() => setAgentSavedMsg(''), 2000)
+      // The thought-level list belongs to the model: reload it for the new one and reset stale effort if unsupported.
+      const res = await loadModelsForSearchBinding(finalBinding, false, true)
+      if (res) {
+        const curEffort = finalBinding.reasoningEffort ?? 'default'
+        const nextEffortOptions =
+          res.reasoningOptions && res.reasoningOptions.length > 0
+            ? res.reasoningOptions
+            : REASONING_EFFORT_OPTIONS
+        if (curEffort !== 'default' && !nextEffortOptions.some((o) => o.id === curEffort)) {
+          const resetBinding: AgentRoleBinding = { ...finalBinding, reasoningEffort: 'default' }
+          const resetUpdated = await rpc
+            .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: resetBinding } })
+            .catch(() => null)
+          if (resetUpdated) {
+            setAgentConfig(resetUpdated)
+            if (isSearchRoleSession()) setReasoningEffort('default')
+          }
+        }
+      }
+    }
+  }
+
+  const handleChangeSearchReasoning = async (reasoningEffort: string) => {
+    if (!searchAgentBinding) return
+    const finalBinding: AgentRoleBinding = { ...searchAgentBinding, reasoningEffort }
+    const updated = await rpc
+      .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: finalBinding } })
+      .catch(() => null)
+    if (updated) {
+      setAgentConfig(updated)
+      if (isSearchRoleSession()) setReasoningEffort(reasoningEffort)
       setAgentSavedMsg('已保存搜索智能体配置')
       setTimeout(() => setAgentSavedMsg(''), 2000)
     }
@@ -1382,14 +1525,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 flex items-center justify-center p-5 desk-scrim ${motionClass(exiting, 'fade')}`}
+      className={`fixed inset-0 flex items-center justify-center p-5 ${motionClass(exiting, 'fade')}`}
       style={{ zIndex: 1050, pointerEvents: exiting ? 'none' : undefined }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
     >
       <div
-        className={`w-full max-w-[1060px] h-[min(82vh,760px)] flex flex-col overflow-hidden ${rightTab === 'settings' ? 'desk-surface-solid' : 'desk-material-strong'} ${motionClass(exiting, 'pop')}`}
+        data-desk-panel
+        className={`relative w-full max-w-[1060px] h-[min(calc(var(--desk-overlay-vh,100vh)_*_0.82),760px)] flex flex-col overflow-hidden ${rightTab === 'settings' ? 'desk-surface-solid' : 'desk-material-strong'} ${motionClass(exiting, 'pop')}`}
       >
         {/* Header */}
         <header
@@ -1664,15 +1808,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         </div>
                       )}
 
-                      <div className="flex flex-col gap-2">
+                      <div
+                        className="flex flex-col"
+                        style={{ borderTop: '1px solid var(--desk-separator)' }}
+                      >
                         {providers.map((p) => {
                           const isActive = p.id === activeProviderId
                           const modelCount = p.models?.length ?? (p.model ? 1 : 0)
                           return (
                             <div
                               key={`llm-${p.id}`}
-                              className="desk-card p-3 flex items-center justify-between gap-3"
-                              style={isActive ? { borderColor: 'var(--desk-border-active)' } : undefined}
+                              className="py-3 flex items-center justify-between gap-3"
+                              style={{ borderBottom: '1px solid var(--desk-separator)' }}
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2 flex-wrap">
@@ -1689,14 +1836,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 </div>
                               </div>
                               <div className="flex items-center gap-2 shrink-0">
-                                <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
-                                  <input
-                                    type="checkbox"
-                                    checked={p.enabled !== false}
-                                    onChange={(e) => void handleToggleLlmEnabled(p, e.target.checked)}
-                                  />
-                                  <span>启用</span>
-                                </label>
+                                <PillSwitch
+                                  checked={p.enabled !== false}
+                                  onChange={(next) => void handleToggleLlmEnabled(p, next)}
+                                  ariaLabel={`启用 ${p.label}`}
+                                />
                                 {!isActive && (
                                   <button
                                     onClick={() => {
@@ -1766,8 +1910,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           return (
                             <div
                               key={`acp-${id}`}
-                              className="desk-card p-3 flex flex-col gap-1.5"
-                              style={cfg.enabled ? { borderColor: 'var(--desk-border-active)' } : undefined}
+                              className="py-3 flex flex-col gap-1.5"
+                              style={{ borderBottom: '1px solid var(--desk-separator)' }}
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="min-w-0 flex items-center gap-2 flex-wrap">
@@ -1779,14 +1923,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                   </span>
                                 </div>
                                 <div className="flex items-center gap-2 shrink-0">
-                                  <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
-                                    <input
-                                      type="checkbox"
-                                      checked={cfg.enabled}
-                                      onChange={(e) => void handleToggleAcpEnabled(id, e.target.checked)}
-                                    />
-                                    <span>启用</span>
-                                  </label>
+                                  <PillSwitch
+                                    checked={cfg.enabled}
+                                    onChange={(next) => void handleToggleAcpEnabled(id, next)}
+                                    ariaLabel={`启用 ${cfg.label || id}`}
+                                  />
                                   <button
                                     onClick={() => void handleTestAcp(id)}
                                     disabled={testSt === 'testing'}
@@ -1859,6 +2000,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   const availableModels = searchAgentModels?.models ?? []
                   const currentModelValue = searchAgentBinding?.modelId ?? ''
                   const hasModelInList = availableModels.some((m) => m.id === currentModelValue)
+                  // ACP agents report their own thinking-effort options; model APIs use the generic list.
+                  const effortOptions =
+                    searchAgentModels?.reasoningOptions && searchAgentModels.reasoningOptions.length > 0
+                      ? searchAgentModels.reasoningOptions
+                      : REASONING_EFFORT_OPTIONS
+                  const currentEffortValue = searchAgentBinding?.reasoningEffort ?? 'default'
+                  const hasEffortInList = effortOptions.some((o) => o.id === currentEffortValue)
 
                   return (
                     <div className="flex flex-col gap-3">
@@ -1866,7 +2014,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         <div>
                           <div className="font-semibold">智能体绑定</div>
                           <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                            为不同桌面入口指定使用的提供商（模型 API 或本地 ACP 智能体）及对应模型
+                            为不同桌面入口指定使用的提供商（模型 API 或本地 ACP 智能体）、对应模型与思考强度
                           </div>
                         </div>
                         {agentSavedMsg && (
@@ -1874,8 +2022,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         )}
                       </div>
 
-                      <div className="desk-card px-4 py-3 flex items-center justify-between gap-4">
-                        <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="desk-card px-4 py-3 flex flex-wrap items-center gap-x-4 gap-y-2.5">
+                        <div className="flex items-center gap-2.5 min-w-[220px] max-w-[320px] flex-1 basis-[240px]">
                           <div
                             className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
                             style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
@@ -1885,17 +2033,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           <div className="min-w-0">
                             <div className="font-semibold text-[12.5px]">搜索智能体</div>
                             <div className="text-[11px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-                              Spotlight (Win + 空格) 中按 Ctrl + Enter 发起提问时使用
+                              Spotlight (Alt + 空格) 中按 Ctrl + Enter 发起提问时使用
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                        {/* Provider, model and thinking effort side by side: provider on the left,
+                            model stretching to the right, effort and refresh at the far end. */}
+                        <div className="flex items-center gap-2 flex-1 min-w-[320px] flex-wrap">
                           <select
                             aria-label="搜索智能体提供商"
                             value={selectedProviderValue}
                             onChange={(e) => void handleChangeSearchProvider(e.target.value)}
-                            className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[190px]"
+                            className="desk-field h-8 text-[12px] py-0 px-2.5 w-[190px] shrink-0"
                           >
                             <option value="">选择提供商...</option>
                             <optgroup label="模型 API 提供商">
@@ -1924,7 +2074,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 value={currentModelValue}
                                 disabled={loadingSearchModels}
                                 onChange={(e) => void handleChangeSearchModel(e.target.value)}
-                                className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[200px] disabled:opacity-60"
+                                className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
                               >
                                 {loadingSearchModels && <option value={currentModelValue}>正在加载模型...</option>}
                                 {!loadingSearchModels && availableModels.length === 0 && !currentModelValue && (
@@ -1939,13 +2089,37 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                   </option>
                                 ))}
                               </select>
+                              <span
+                                className="text-[11px] shrink-0 pl-1"
+                                style={{ color: 'var(--desk-text-secondary)' }}
+                              >
+                                思考强度
+                              </span>
+                              <select
+                                aria-label="搜索智能体思考强度"
+                                title="思考强度"
+                                value={currentEffortValue}
+                                onChange={(e) => void handleChangeSearchReasoning(e.target.value)}
+                                className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
+                              >
+                                {!hasEffortInList && (
+                                  <option value={currentEffortValue}>
+                                    {currentEffortValue === 'default' ? '默认' : currentEffortValue}
+                                  </option>
+                                )}
+                                {effortOptions.map((o) => (
+                                  <option key={o.id} value={o.id}>
+                                    {o.label}
+                                  </option>
+                                ))}
+                              </select>
                               <button
                                 onClick={() =>
                                   searchAgentBinding &&
                                   void loadModelsForSearchBinding(searchAgentBinding, true)
                                 }
                                 disabled={loadingSearchModels}
-                                className="desk-btn desk-btn-sm desk-btn-icon desk-pressable"
+                                className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
                                 title="刷新模型列表"
                                 aria-label="刷新模型列表"
                               >
@@ -2373,7 +2547,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 onClick={() => {
                                   setReasoningPopoverOpen(false)
                                   setReasoningEffort(opt.id)
-                                  if (REASONING_EFFORT_OPTIONS.some((r) => r.id === opt.id)) {
+                                  const searchBinding = isSearchRoleSession()
+                                    ? agentConfig?.agents?.searchAgent
+                                    : undefined
+                                  if (searchBinding?.providerId) {
+                                    // Search-role sessions edit the search agent's own
+                                    // binding, not the global default.
+                                    void rpc
+                                      .invoke<AgentConfig>('agent.updateConfig', {
+                                        agents: {
+                                          searchAgent: { ...searchBinding, reasoningEffort: opt.id },
+                                        },
+                                      })
+                                      .then((cfg) => cfg && setAgentConfig(cfg))
+                                  } else if (REASONING_EFFORT_OPTIONS.some((r) => r.id === opt.id)) {
                                     void rpc
                                       .invoke<AgentConfig>('agent.updateConfig', {
                                         defaultReasoningEffort: opt.id,
@@ -2694,17 +2881,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </aside>
           )}
         </div>
-      </div>
       {/* Solid opaque Add/Edit Provider Modal (modeled after deepseek-harness model settings) */}
       {modalMode && (
         <div
-          className="fixed inset-0 flex items-center justify-center p-6"
+          className="absolute inset-0 flex items-center justify-center p-6"
           style={{ zIndex: 1100, background: 'rgba(0, 0, 0, 0.58)' }}
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) closeProviderModal()
           }}
         >
-          <div className="w-full max-w-[640px] max-h-[86vh] flex flex-col overflow-hidden desk-surface-solid rounded-2xl">
+          <div className="w-full max-w-[640px] max-h-full flex flex-col overflow-hidden desk-surface-solid rounded-2xl">
             <div
               className="px-5 py-3.5 flex items-center justify-between gap-3 shrink-0"
               style={{ borderBottom: '1px solid var(--desk-separator)' }}
@@ -3137,6 +3323,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           </div>
         </div>
       )}
+      </div>
     </div>
   )
 }

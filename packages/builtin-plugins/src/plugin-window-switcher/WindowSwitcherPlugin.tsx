@@ -116,14 +116,15 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 flex items-center justify-center p-6 select-none desk-scrim ${motionClass(exiting, 'fade')}`}
+      className={`fixed inset-0 flex items-center justify-center p-6 select-none ${motionClass(exiting, 'fade')}`}
       style={{ pointerEvents: exiting ? 'none' : undefined }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onCancel()
       }}
     >
       <div
-        className={`w-full max-w-[920px] max-h-[80vh] flex flex-col overflow-hidden desk-material-strong ${motionClass(exiting, 'pop')}`}
+        data-desk-panel
+        className={`w-full max-w-[920px] max-h-[calc(var(--desk-overlay-vh,100vh)_*_0.8)] flex flex-col overflow-hidden desk-material-strong ${motionClass(exiting, 'pop')}`}
       >
         {/* Header */}
         <div

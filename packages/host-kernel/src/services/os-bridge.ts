@@ -41,8 +41,9 @@ export type AltTabHookEvent =
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
   | { type: 'win-n' }
   | { type: 'win-m' }
-  | { type: 'win-space' }
+  | { type: 'alt-space' }
   | { type: 'win-tap' }
+  | { type: 'outside-click' }
   | { type: 'alt-release' }
   | { type: 'confirm' }
   | { type: 'close-selected' }
@@ -438,6 +439,7 @@ export class OSBridgeService extends Service {
     message: process.platform === 'win32' ? 'Alt+Tab 接管未启动' : '当前平台暂不支持 Win32 WH_KEYBOARD_LL',
     onEvent: null,
   }
+  private overlayClickCatcher: { overlayHwnd: string; keepHwnds: string[] } | null = null
 
   constructor(ctx: Context, electronDeps: ElectronOsDeps = {}) {
     super(ctx, 'osBridge')
@@ -2743,7 +2745,26 @@ export class OSBridgeService extends Service {
         this.sendHookCmd(`appbar-track ${entry.registeredHwnd.toString()}`)
       }
     }
+    this.sendOverlayClickCatcher()
     this.syncTaskbarHookTracking()
+  }
+
+  /**
+   * Arms the native mouse hook's outside-click detector: a mouse button press outside `overlayHwnd`
+   * and every window in `keepHwnds` is reported as `outside-click`. `null` disarms it.
+   */
+  setOverlayClickCatcher(overlayHwnd: string | null, keepHwnds: string[] = []): void {
+    this.overlayClickCatcher = overlayHwnd ? { overlayHwnd, keepHwnds: [...keepHwnds] } : null
+    this.sendOverlayClickCatcher()
+  }
+
+  private sendOverlayClickCatcher(): void {
+    const catcher = this.overlayClickCatcher
+    if (!catcher) {
+      this.sendHookCmd('overlay-disarm')
+      return
+    }
+    this.sendHookCmd(['overlay-arm', catcher.overlayHwnd, ...catcher.keepHwnds].join(' '))
   }
 
   isTilingWinHotkeysEnabled(): boolean {

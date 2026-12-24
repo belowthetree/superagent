@@ -382,7 +382,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 flex items-start justify-center pt-[22vh] px-4 ${motionClass(exiting, 'fade')}`}
+      className={`fixed inset-0 flex items-start justify-center pt-[calc(var(--desk-overlay-vh,100vh)_*_0.22)] px-4 ${motionClass(exiting, 'fade')}`}
       style={{ background: 'transparent', pointerEvents: exiting ? 'none' : undefined }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
@@ -390,6 +390,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     >
       <div
         ref={dialogRef}
+        data-desk-panel
         className={`w-full max-w-[680px] overflow-hidden flex flex-col desk-material-strong ${motionClass(exiting, 'pop')}`}
         onKeyDown={handleKeyDown}
         tabIndex={-1}

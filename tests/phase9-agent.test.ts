@@ -1073,6 +1073,47 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
       { sessionId: 'acp-m-1', configId: 'model-select', value: 'gpt-4.1' },
     ])
 
+    // A thinking effort on the binding is forwarded to the ACP agent and wins over a stale
+    // per-message value; `default` means "model default" and sends nothing.
+    await agent.updateConfig({
+      agents: {
+        searchAgent: {
+          providerKind: 'acp',
+          providerId: 'opencode',
+          modelId: 'gpt-4.1',
+          reasoningEffort: 'high',
+        },
+      },
+    })
+    await sendAndWait(ctx, agent, {
+      prompt: '搜索 ACP 思考强度测试',
+      role: 'search',
+      reasoningEffort: 'low',
+    } as never)
+    expect(setConfigCalls.slice(1)).toEqual([
+      { sessionId: 'acp-m-1', configId: 'model-select', value: 'gpt-4.1' },
+      { sessionId: 'acp-m-1', configId: 'reasoning_effort', value: 'high' },
+    ])
+
+    await agent.updateConfig({
+      agents: {
+        searchAgent: {
+          providerKind: 'acp',
+          providerId: 'opencode',
+          modelId: 'gpt-4.1',
+          reasoningEffort: 'default',
+        },
+      },
+    })
+    await sendAndWait(ctx, agent, {
+      prompt: '搜索 ACP 默认思考强度测试',
+      role: 'search',
+      reasoningEffort: 'low',
+    } as never)
+    expect(setConfigCalls.slice(3)).toEqual([
+      { sessionId: 'acp-m-1', configId: 'model-select', value: 'gpt-4.1' },
+    ])
+
     await ctx.fiber.dispose()
   })
 
@@ -1444,6 +1485,232 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(setConfigCalls).toEqual([
       { sessionId: 'acp-r-1', configId: 'reasoning_effort', value: 'high' },
     ])
+
+    await ctx.fiber.dispose()
+  })
+
+  it('reports thought levels for the selected ACP model and follows config_option_update', async () => {
+    const { ctx, agent } = await createAgentEnv()
+    const setConfigCalls: unknown[] = []
+
+    const modelOption = (current: string) => ({
+      configId: 'model',
+      category: 'model',
+      type: 'select',
+      currentValue: current,
+      options: [
+        { value: 'fast', name: 'Fast' },
+        { value: 'deep', name: 'Deep' },
+      ],
+    })
+
+    agent.setAcpConnectionFactoryForTesting(async (_id, _cfg, handlers) => ({
+      pid: 8888,
+      async request(method: string, params: unknown) {
+        if (method === 'initialize') {
+          return { protocolVersion: 1, agentInfo: { name: 'MockProbe', version: '0.1.0' } } as never
+        }
+        if (method === 'session/new') {
+          return {
+            sessionId: 'acp-p-1',
+            configOptions: [
+              modelOption('fast'),
+              // No category: detection must fall back to the configId.
+              {
+                configId: 'thought_level',
+                type: 'select',
+                currentValue: 'low',
+                options: [{ value: 'low', name: 'Low' }],
+              },
+            ],
+          } as never
+        }
+        if (method === 'session/set_config_option') {
+          setConfigCalls.push(params)
+          const { value } = params as { value: string }
+          return {
+            configOptions: [
+              modelOption(value),
+              {
+                configId: 'thought_level',
+                type: 'select',
+                currentValue: 'high',
+                options: [
+                  { value: 'medium', name: 'Medium' },
+                  { value: 'high', name: 'High' },
+                ],
+              },
+            ],
+          } as never
+        }
+        if (method === 'session/prompt') {
+          const p = params as { sessionId: string }
+          handlers.onSessionUpdate({
+            sessionId: p.sessionId,
+            update: {
+              sessionUpdate: 'config_option_update',
+              configOptions: [
+                {
+                  configId: 'thought_level',
+                  type: 'select',
+                  currentValue: 'max',
+                  options: [{ value: 'max', name: 'Max' }],
+                },
+              ],
+            },
+          } as never)
+          return { stopReason: 'end_turn' } as never
+        }
+        throw new Error(`Unexpected method ${method}`)
+      },
+      notify: async () => undefined,
+      close: () => undefined,
+    }))
+
+    const cfg = await agent.getConfig()
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...cfg.externalRuntimes,
+        opencode: { ...cfg.externalRuntimes.opencode, enabled: true },
+      },
+    })
+
+    // Default model: one thought level, detected through `configId` alone.
+    const base = await agent.listModelsForProvider('acp', 'opencode')
+    expect(base.reasoningOptions).toEqual([{ id: 'low', label: 'Low' }])
+    expect(base.currentReasoning).toBe('low')
+
+    // Selected model: applying it to the probe session returns that model's own list.
+    const deep = await agent.listModelsForProvider('acp', 'opencode', { modelId: 'deep' })
+    expect(setConfigCalls).toEqual([{ sessionId: 'acp-p-1', configId: 'model', value: 'deep' }])
+    expect(deep.reasoningOptions).toEqual([
+      { id: 'medium', label: 'Medium' },
+      { id: 'high', label: 'High' },
+    ])
+    expect(deep.currentReasoning).toBe('high')
+
+    // The list is cached for that model: asking again does not touch the agent.
+    const cached = await agent.listModelsForProvider('acp', 'opencode', { modelId: 'deep' })
+    expect(setConfigCalls).toHaveLength(1)
+    expect(cached.reasoningOptions).toEqual(deep.reasoningOptions)
+
+    // A config_option_update notification replaces the list.
+    await sendAndWait(ctx, agent, { prompt: '通知更新思考强度', runtimeId: 'opencode' } as never)
+    const afterUpdate = await agent.listModelsForProvider('acp', 'opencode')
+    expect(afterUpdate.reasoningOptions).toEqual([{ id: 'max', label: 'Max' }])
+    expect(afterUpdate.currentReasoning).toBe('max')
+
+    await ctx.fiber.dispose()
+  })
+
+  it('preserves session/new models when session/set_config_option returns partial responses', async () => {
+    const { ctx, agent } = await createAgentEnv()
+    let mode: 'thought-only' | 'model-only' | 'empty' = 'thought-only'
+
+    const modelOption = (current: string) => ({
+      configId: 'model',
+      category: 'model',
+      type: 'select',
+      currentValue: current,
+      options: [
+        { value: 'fast', name: 'Fast' },
+        { value: 'deep', name: 'Deep' },
+      ],
+    })
+
+    agent.setAcpConnectionFactoryForTesting(async () => ({
+      pid: 9999,
+      async request(method: string, params: unknown) {
+        if (method === 'initialize') {
+          return { protocolVersion: 1, agentInfo: { name: 'MockPartial', version: '0.1.0' } } as never
+        }
+        if (method === 'session/new') {
+          return {
+            sessionId: 'acp-partial-1',
+            configOptions: [
+              modelOption('fast'),
+              {
+                configId: 'thought_level',
+                type: 'select',
+                currentValue: 'low',
+                options: [{ value: 'low', name: 'Low' }],
+              },
+            ],
+          } as never
+        }
+        if (method === 'session/set_config_option') {
+          const { value } = params as { value: string }
+          if (mode === 'thought-only') {
+            return {
+              configOptions: [
+                {
+                  configId: 'thought_level',
+                  type: 'select',
+                  currentValue: 'high',
+                  options: [{ value: 'high', name: 'High' }],
+                },
+              ],
+            } as never
+          }
+          if (mode === 'model-only') {
+            return { configOptions: [modelOption(value)] } as never
+          }
+          return {} as never
+        }
+        throw new Error(`Unexpected method ${method}`)
+      },
+      notify: async () => undefined,
+      close: () => undefined,
+    }))
+
+    const cfg = await agent.getConfig()
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...cfg.externalRuntimes,
+        opencode: { ...cfg.externalRuntimes.opencode, enabled: true },
+      },
+    })
+
+    // 1. Response omits model option: keep session/new models, update thought levels.
+    mode = 'thought-only'
+    const thoughtOnly = await agent.listModelsForProvider('acp', 'opencode', {
+      refresh: true,
+      modelId: 'deep',
+    })
+    expect(thoughtOnly.source).toBe('acp')
+    expect(thoughtOnly.models).toEqual([
+      { id: 'fast', label: 'Fast' },
+      { id: 'deep', label: 'Deep' },
+    ])
+    expect(thoughtOnly.reasoningOptions).toEqual([{ id: 'high', label: 'High' }])
+    expect(thoughtOnly.currentReasoning).toBe('high')
+
+    // 2. Response has configOptions array without thought_level: keep models, clear stale thought levels.
+    mode = 'model-only'
+    const modelOnly = await agent.listModelsForProvider('acp', 'opencode', {
+      refresh: true,
+      modelId: 'fast',
+    })
+    expect(modelOnly.source).toBe('acp')
+    expect(modelOnly.models).toEqual([
+      { id: 'fast', label: 'Fast' },
+      { id: 'deep', label: 'Deep' },
+    ])
+    expect(modelOnly.reasoningOptions).toBeUndefined()
+
+    // 3. Response has no configOptions array ({}): keep session/new models and reasoning options.
+    mode = 'empty'
+    const emptyResp = await agent.listModelsForProvider('acp', 'opencode', {
+      refresh: true,
+      modelId: 'deep',
+    })
+    expect(emptyResp.source).toBe('acp')
+    expect(emptyResp.models).toEqual([
+      { id: 'fast', label: 'Fast' },
+      { id: 'deep', label: 'Deep' },
+    ])
+    expect(emptyResp.reasoningOptions).toEqual([{ id: 'low', label: 'Low' }])
+    expect(emptyResp.currentReasoning).toBe('low')
 
     await ctx.fiber.dispose()
   })

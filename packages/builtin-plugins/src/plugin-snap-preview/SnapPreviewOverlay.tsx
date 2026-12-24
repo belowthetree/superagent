@@ -22,7 +22,6 @@ export const SnapPreviewOverlay: React.FC<{ state: SnapPreviewState }> = ({ stat
               border: hovered
                 ? '2px solid var(--desk-accent)'
                 : '1.5px dashed var(--desk-border)',
-              backdropFilter: hovered ? 'blur(10px)' : 'blur(2px)',
               boxShadow: hovered
                 ? '0 0 0 4px color-mix(in srgb, var(--desk-accent) 28%, transparent)'
                 : 'none',
@@ -32,7 +31,7 @@ export const SnapPreviewOverlay: React.FC<{ state: SnapPreviewState }> = ({ stat
               justifyContent: 'center',
               gap: 6,
               transition:
-                'background-color var(--desk-duration-fast) var(--desk-ease-out), border-color var(--desk-duration-fast) var(--desk-ease-out), box-shadow var(--desk-duration-fast) var(--desk-ease-out), backdrop-filter var(--desk-duration-fast) var(--desk-ease-out)',
+                'background-color var(--desk-duration-fast) var(--desk-ease-out), border-color var(--desk-duration-fast) var(--desk-ease-out), box-shadow var(--desk-duration-fast) var(--desk-ease-out)',
             }}
           >
             <span

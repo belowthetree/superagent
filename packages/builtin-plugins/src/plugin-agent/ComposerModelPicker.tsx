@@ -165,11 +165,16 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       reqSeqRef.current[key] = seq
       setLoadingKeys((prev) => ({ ...prev, [key]: true }))
       try {
+        const opts: { refresh?: boolean; modelId?: string } = {}
+        if (refresh) opts.refresh = true
+        if (kind === 'acp' && value.providerKind === 'acp' && value.providerId === id && value.modelId) {
+          opts.modelId = value.modelId
+        }
         const res = await rpc.invoke<ProviderModelsResponse>(
           'agent.listModelsForProvider',
           kind,
           id,
-          refresh ? { refresh: true } : undefined
+          Object.keys(opts).length > 0 ? opts : undefined
         )
         if (reqSeqRef.current[key] !== seq) return
         const payload = res ?? { models: [], source: 'catalog' as const }
@@ -195,7 +200,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         }
       }
     },
-    [rpc, onModelsLoaded]
+    [rpc, onModelsLoaded, value.providerKind, value.providerId, value.modelId]
   )
 
   // Lazily fetch models for the active enabled rail when the popover is open

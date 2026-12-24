@@ -286,8 +286,6 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
       className={`fixed inset-0 flex flex-col items-center justify-between pt-14 pb-6 px-6 select-none ${motionClass(exiting, 'fade')}`}
       style={{
         background: 'rgba(10, 14, 28, 0.56)',
-        backdropFilter: 'blur(34px) saturate(165%)',
-        WebkitBackdropFilter: 'blur(34px) saturate(165%)',
         pointerEvents: exiting ? 'none' : undefined,
       }}
       onKeyDown={handleKeyDown}
@@ -472,7 +470,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
           )}
         </div>
         <div className="text-[10.5px]" style={{ color: 'rgba(255,255,255,0.58)' }}>
-          Win 打开/收起 · Win+Space 搜索 · 点击 Dock 图标切换窗口{layoutMode === 'tiling' ? '（最小化窗口将还原并加入平铺）' : ''}
+          Win 打开/收起 · Alt+空格 搜索 · 点击 Dock 图标切换窗口{layoutMode === 'tiling' ? '（最小化窗口将还原并加入平铺）' : ''}
         </div>
       </div>
     </div>

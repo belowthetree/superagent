@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Wand2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
 import {
   AgentPanel,
@@ -238,7 +238,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       } else if (e.altKey && e.key.toLowerCase() === 'a') {
         e.preventDefault()
         void rpc.invoke('shell.toggleOverlay', 'agent')
-      } else if (e.metaKey && e.code === 'Space') {
+      } else if (e.altKey && e.code === 'Space') {
         e.preventDefault()
         void rpc.invoke('shell.toggleOverlay', 'launcher')
       }
@@ -888,6 +888,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const closingRef = useRef(false)
   const closeTimerRef = useRef<number | null>(null)
   const reducedMotion = usePrefersReducedMotion()
+  const [overlayOrigin, setOverlayOrigin] = useState({ x: 0, y: 0 })
+  const [panelReady, setPanelReady] = useState(true)
+  const overlayRootRef = useRef<HTMLDivElement>(null)
 
   const cancelPendingClose = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -911,6 +914,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         setView(null)
         setClosing(false)
         setAgentContext(null)
+        // The host restores the full-display window once the view is gone.
+        setOverlayOrigin({ x: 0, y: 0 })
       },
       reducedMotion ? 0 : MOTION_EXIT_MS
     )
@@ -997,6 +1002,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (!res || res.view === null) return
         if (res.displayId && myDisplayId && res.displayId !== myDisplayId) return
         cancelPendingClose()
+        // Host-driven open: the host has just restored the full-display window.
+        setOverlayOrigin({ x: 0, y: 0 })
         setView(res.view)
         setAgentContext(
           res.context ?? (res.targetPluginId ? { targetPluginId: res.targetPluginId, action: 'modify' } : null)
@@ -1024,6 +1031,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           return
         }
         cancelPendingClose()
+        // Host-driven open: the host has just restored the full-display window.
+        setOverlayOrigin({ x: 0, y: 0 })
         setView(ev.view)
         setAgentContext(
           ev.context ?? (ev.targetPluginId ? { targetPluginId: ev.targetPluginId, action: 'modify' } : null)
@@ -1079,14 +1088,90 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   }, [view, slots, closeOverlay])
 
-  if (!view) {
-    if (snapPreview.active && slots.isEnabled('snap-preview')) return <SnapPreviewOverlay state={snapPreview} />
-    if (focusBorder.active && slots.isEnabled('focus-border')) return <FocusBorderOverlay state={focusBorder} />
-    return null
-  }
+  // The overlay window is transparent and always on top: while it covers the whole display,
+  // whatever is underneath pays for it (a video loses its hardware overlay plane). So the
+  // host shrinks the window to the panel's rectangle. This root keeps the full-display
+  // layout box and is shifted by the window origin, so the panel never moves on screen.
+  const overlaySize = useMemo(() => {
+    const mine = displays.find((d) => d.id === myDisplayId)
+    return mine
+      ? { w: mine.boundsDip.w, h: mine.boundsDip.h }
+      : { w: window.innerWidth, h: window.innerHeight }
+  }, [displays, myDisplayId])
 
-  if (view === 'health') {
-    return (
+  const isPanelViewEnabled =
+    view === 'launcher'
+      ? slots.isEnabled('launcher')
+      : view === 'agent'
+        ? slots.isEnabled('agent')
+        : view === 'switcher'
+          ? slots.isEnabled('window-switcher')
+          : Boolean(view && view !== 'launchpad')
+
+  useLayoutEffect(() => {
+    const panel =
+      view && view !== 'launchpad' && isPanelViewEnabled
+        ? overlayRootRef.current?.querySelector<HTMLElement>('[data-desk-panel]')
+        : null
+    // Nothing is being shrunk for this view; make sure a pending report from the previous
+    // one cannot leave the root hidden.
+    if (!panel) {
+      setPanelReady(true)
+      return
+    }
+    let cancelled = false
+    let frame = 0
+    let first = true
+    let lastW = panel.offsetWidth
+    let lastH = panel.offsetHeight
+
+    const report = () => {
+      frame = 0
+      if (cancelled) return
+      // offsetLeft / offsetTop are relative to the view root, which fills the display-sized
+      // box above, and ignore the entrance transform: display-relative DIP.
+      const rect = { x: panel.offsetLeft, y: panel.offsetTop, w: panel.offsetWidth, h: panel.offsetHeight }
+      if (rect.w <= 0 || rect.h <= 0) return
+      // The first report moves the window under the panel, so hide it for that frame or two.
+      if (first) setPanelReady(false)
+      first = false
+      void rpc
+        .invoke<{ originX: number; originY: number } | null>('shell.setOverlayPanelRect', myDisplayId, rect)
+        .then((res) => {
+          if (cancelled) return
+          if (res) setOverlayOrigin({ x: res.originX, y: res.originY })
+          setPanelReady(true)
+        })
+        .catch(() => {
+          if (!cancelled) setPanelReady(true)
+        })
+    }
+
+    report()
+    const observer = new ResizeObserver(() => {
+      if (panel.offsetWidth === lastW && panel.offsetHeight === lastH) return
+      lastW = panel.offsetWidth
+      lastH = panel.offsetHeight
+      if (!frame) frame = requestAnimationFrame(report)
+    })
+    observer.observe(panel)
+    return () => {
+      cancelled = true
+      observer.disconnect()
+      if (frame) cancelAnimationFrame(frame)
+    }
+  }, [view, isPanelViewEnabled, rpc, myDisplayId, overlaySize.w, overlaySize.h])
+
+  let content: React.ReactNode = null
+
+  if (!view) {
+    if (snapPreview.active && slots.isEnabled('snap-preview')) {
+      content = <SnapPreviewOverlay state={snapPreview} />
+    } else if (focusBorder.active && slots.isEnabled('focus-border')) {
+      content = <FocusBorderOverlay state={focusBorder} />
+    }
+  } else if (view === 'health') {
+    content = (
       <HealthMonitor
         open={true}
         exiting={closing}
@@ -1098,32 +1183,29 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         }}
       />
     )
-  }
-
-  if (view === 'switcher') {
-    if (!slots.isEnabled('window-switcher')) return null
-    return (
-      <WindowSwitcherPlugin
-        state={switcherState}
-        exiting={closing}
-        hookStatus={hookStatus}
-        floatingHwnds={wmState?.floatingHwnds ?? []}
-        displays={displays}
-        onSelect={(hwnd) => void rpc.invoke('switcher.select', hwnd)}
-        onHover={(index) => void rpc.invoke('switcher.hover', index)}
-        onCloseWindow={(hwnd) => void rpc.invoke('switcher.closeWindow', hwnd)}
-        onToggleFloating={(hwnd) => void rpc.invoke('wm.toggleFloating', hwnd)}
-        onCancel={() => void rpc.invoke('switcher.cancel')}
-        onToggleHook={(enabled) => {
-          void rpc.invoke<AltTabHookStatus>('os.setAltTabHookEnabled', enabled).then((s) => s && setHookStatus(s))
-        }}
-        onManualNav={(dir) => void rpc.invoke('switcher.nav', dir)}
-      />
-    )
-  }
-
-  if (view === 'launchpad') {
-    return (
+  } else if (view === 'switcher') {
+    if (slots.isEnabled('window-switcher')) {
+      content = (
+        <WindowSwitcherPlugin
+          state={switcherState}
+          exiting={closing}
+          hookStatus={hookStatus}
+          floatingHwnds={wmState?.floatingHwnds ?? []}
+          displays={displays}
+          onSelect={(hwnd) => void rpc.invoke('switcher.select', hwnd)}
+          onHover={(index) => void rpc.invoke('switcher.hover', index)}
+          onCloseWindow={(hwnd) => void rpc.invoke('switcher.closeWindow', hwnd)}
+          onToggleFloating={(hwnd) => void rpc.invoke('wm.toggleFloating', hwnd)}
+          onCancel={() => void rpc.invoke('switcher.cancel')}
+          onToggleHook={(enabled) => {
+            void rpc.invoke<AltTabHookStatus>('os.setAltTabHookEnabled', enabled).then((s) => s && setHookStatus(s))
+          }}
+          onManualNav={(dir) => void rpc.invoke('switcher.nav', dir)}
+        />
+      )
+    }
+  } else if (view === 'launchpad') {
+    content = (
       <LaunchpadPanel
         apps={apps}
         windows={windows}
@@ -1153,79 +1235,100 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         }
       />
     )
-  }
-
-  if (view === 'launcher') {
-    if (!slots.isEnabled('launcher')) return null
-    return (
-      <LauncherPlugin
-        apps={apps}
-        windows={windows}
-        plugins={plugins}
+  } else if (view === 'launcher') {
+    if (slots.isEnabled('launcher')) {
+      content = (
+        <LauncherPlugin
+          apps={apps}
+          windows={windows}
+          plugins={plugins}
+          exiting={closing}
+          layoutMode={wmState?.mode}
+          displays={displays}
+          onClose={closeOverlay}
+          onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
+          onFocusWindow={(hwnd) => void rpc.invoke('os.focusWindow', hwnd)}
+          onSearchFiles={(q) => rpc.invoke<OsFileInfo[]>('os.searchFiles', q).catch(() => [])}
+          onOpenPath={(p) => void rpc.invoke('os.openPath', p)}
+          onOpenExternal={(u) => void rpc.invoke('os.openExternal', u)}
+          onCopyText={(t) => void rpc.invoke('os.writeClipboard', t)}
+          onResolveAppIcons={(targets) =>
+            rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({}))
+          }
+          onOpenAgent={(promptText, autoSend) => {
+            setAgentContext(
+              promptText
+                ? { initialPrompt: promptText, autoSend: Boolean(autoSend), role: 'search' }
+                : { role: 'search' }
+            )
+            setView('agent')
+          }}
+          onOpenSwitcher={() => {
+            void rpc.invoke('switcher.open')
+          }}
+          onToggleAltTabHook={() => {
+            void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((st) => {
+              void rpc.invoke('os.setAltTabHookEnabled', !st.enabled)
+            })
+          }}
+          onToggleEditMode={() => {
+            void rpc.invoke('shell.toggleOverlay', null)
+            void rpc.invoke('shell.toggleEditMode')
+          }}
+          onOpenHealth={() => {
+            void rpc.invoke('shell.toggleOverlay', null)
+            void rpc.invoke('shell.openHealth')
+          }}
+          onAttachToggle={() => {
+            void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((st) => {
+              void rpc.invoke(st.attached ? 'os.detachDesktop' : 'os.attachDesktop')
+            })
+          }}
+          onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
+          onSetTilingMode={() => void rpc.invoke('wm.setMode', 'tiling')}
+          onToggleSplit={() => void rpc.invoke('wm.toggleSplit')}
+          onToggleActiveFloating={() => void rpc.invoke('wm.toggleActiveFloating')}
+          taskbarStatus={taskbarStatus}
+          onSetTaskbarMode={(mode) => {
+            void rpc.invoke<TaskbarStatus>('os.setTaskbarMode', mode).then((s) => s && setTaskbarStatus(s))
+          }}
+        />
+      )
+    }
+  } else if (slots.isEnabled('agent')) {
+    content = (
+      <AgentPanel
+        rpc={rpc}
+        activeDisplayId={myDisplayId}
+        initialContext={agentContext}
         exiting={closing}
-        layoutMode={wmState?.mode}
-        displays={displays}
         onClose={closeOverlay}
-        onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
-        onFocusWindow={(hwnd) => void rpc.invoke('os.focusWindow', hwnd)}
-        onSearchFiles={(q) => rpc.invoke<OsFileInfo[]>('os.searchFiles', q).catch(() => [])}
-        onOpenPath={(p) => void rpc.invoke('os.openPath', p)}
-        onOpenExternal={(u) => void rpc.invoke('os.openExternal', u)}
-        onCopyText={(t) => void rpc.invoke('os.writeClipboard', t)}
-        onResolveAppIcons={(targets) =>
-          rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({}))
-        }
-        onOpenAgent={(promptText, autoSend) => {
-          setAgentContext(
-            promptText
-              ? { initialPrompt: promptText, autoSend: Boolean(autoSend), role: 'search' }
-              : { role: 'search' }
-          )
-          setView('agent')
-        }}
-        onOpenSwitcher={() => {
-          void rpc.invoke('switcher.open')
-        }}
-        onToggleAltTabHook={() => {
-          void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((st) => {
-            void rpc.invoke('os.setAltTabHookEnabled', !st.enabled)
-          })
-        }}
-        onToggleEditMode={() => {
-          void rpc.invoke('shell.toggleOverlay', null)
-          void rpc.invoke('shell.toggleEditMode')
-        }}
-        onOpenHealth={() => {
-          void rpc.invoke('shell.toggleOverlay', null)
-          void rpc.invoke('shell.openHealth')
-        }}
-        onAttachToggle={() => {
-          void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((st) => {
-            void rpc.invoke(st.attached ? 'os.detachDesktop' : 'os.attachDesktop')
-          })
-        }}
-        onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
-        onSetTilingMode={() => void rpc.invoke('wm.setMode', 'tiling')}
-        onToggleSplit={() => void rpc.invoke('wm.toggleSplit')}
-        onToggleActiveFloating={() => void rpc.invoke('wm.toggleActiveFloating')}
-        taskbarStatus={taskbarStatus}
-        onSetTaskbarMode={(mode) => {
-          void rpc.invoke<TaskbarStatus>('os.setTaskbarMode', mode).then((s) => s && setTaskbarStatus(s))
-        }}
       />
     )
   }
 
-  if (!slots.isEnabled('agent')) return null
+  if (!content) return null
 
   return (
-    <AgentPanel
-      rpc={rpc}
-      activeDisplayId={myDisplayId}
-      initialContext={agentContext}
-      exiting={closing}
-      onClose={closeOverlay}
-    />
+    <div
+      ref={overlayRootRef}
+      className="desk-overlay-root fixed"
+      style={
+        {
+          left: -overlayOrigin.x,
+          top: -overlayOrigin.y,
+          width: overlaySize.w,
+          height: overlaySize.h,
+          // Makes this box the containing block for the views' `fixed inset-0` roots, so
+          // their layout does not change when the window shrinks around the panel.
+          transform: 'translateZ(0)',
+          visibility: panelReady ? 'visible' : 'hidden',
+          '--desk-overlay-vh': `${overlaySize.h}px`,
+        } as React.CSSProperties
+      }
+    >
+      {content}
+    </div>
   )
 }
 

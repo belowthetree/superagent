@@ -6,3 +6,4 @@ userdata/storage
 userdata/fs
 userdata/permissions.json
 userdata/*.bak
+userdata/agent

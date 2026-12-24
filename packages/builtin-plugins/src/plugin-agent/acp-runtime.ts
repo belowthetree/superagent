@@ -209,7 +209,8 @@ function extractAcpConfigOptions(resp: unknown): {
           opt?.category === 'thought_level' ||
           opt?.id === 'reasoning_effort' ||
           opt?.id === 'thought_level' ||
-          opt?.configId === 'reasoning_effort'
+          opt?.configId === 'reasoning_effort' ||
+          opt?.configId === 'thought_level'
 
         if (isModelOpt) {
           modelConfigId = opt.id || opt.configId || 'model'
@@ -266,6 +267,8 @@ function extractAcpConfigOptions(resp: unknown): {
   }
 }
 
+type ExtractedAcpConfig = ReturnType<typeof extractAcpConfigOptions>
+
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${label} 超时 (${timeoutMs}ms)`)), timeoutMs)
@@ -310,6 +313,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private cachedReasoningOptions: ReasoningOptionItem[] | null = null
   private cachedReasoningConfigId = 'reasoning_effort'
   private cachedCurrentReasoning: string | undefined = undefined
+  /** Model the cached thought-level list belongs to (undefined = the agent's default model). */
+  private cachedAppliedModelId: string | undefined = undefined
 
   constructor(opts: {
     id: string
@@ -338,10 +343,39 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     return { ok: true }
   }
 
+  /**
+   * Caches what an agent-reported `configOptions` list says about the session's models and
+   * thought levels. `appliedModel` is the model that list is valid for (undefined = the
+   * agent's default). Accepts a `session/new` response, a `session/set_config_option`
+   * response or a `config_option_update` notification.
+   */
+  private rememberConfigOptions(resp: unknown, appliedModel: string | undefined): ExtractedAcpConfig {
+    const extracted = extractAcpConfigOptions(resp)
+    if (extracted.models.length > 0) {
+      this.cachedModels = extracted.models
+      this.cachedModelConfigId = extracted.modelConfigId
+    }
+    const rec = resp as { configOptions?: unknown } | null
+    if (rec && Array.isArray(rec.configOptions)) {
+      // An absent thought-level option means the current model has none: drop the stale list.
+      const hasReasoning = extracted.reasoningOptions.length > 0
+      this.cachedReasoningOptions = hasReasoning ? extracted.reasoningOptions : null
+      this.cachedCurrentReasoning = hasReasoning ? extracted.currentReasoning : undefined
+      if (hasReasoning) this.cachedReasoningConfigId = extracted.reasoningConfigId
+      this.cachedAppliedModelId = appliedModel
+    }
+    return extracted
+  }
+
   private handleSessionUpdate(notification: SessionNotification): void {
+    const update = notification.update
+    // The agent can replace the whole option list at any time (e.g. after a model switch),
+    // including while no run is active.
+    if (update?.sessionUpdate === 'config_option_update') {
+      this.rememberConfigOptions(update, this.cachedAppliedModelId)
+    }
     const active = this.activeRunByAcpSession.get(notification.sessionId)
     if (!active) return
-    const update = notification.update
     const ts = Date.now()
 
     switch (update.sessionUpdate) {
@@ -536,10 +570,22 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
   }
 
-  async listModels(opts?: { refresh?: boolean }): Promise<ProviderModelsResponse> {
-    if (!opts?.refresh && this.cachedModels && this.cachedModels.length > 0) {
+  /**
+   * Lists the agent's models and the thought levels of the session's current model.
+   * With `modelId`, the list is the one that model reports: the agent advertises thought
+   * levels per session, so the model is applied to a throwaway probe session first.
+   */
+  async listModels(opts?: { refresh?: boolean; modelId?: string }): Promise<ProviderModelsResponse> {
+    const wantedModel = opts?.modelId && opts.modelId !== 'default' ? opts.modelId : undefined
+    const cacheValid =
+      !opts?.refresh &&
+      this.cachedModels !== null &&
+      this.cachedModels.length > 0 &&
+      // Callers that do not care about a specific model keep the previous behaviour.
+      (opts?.modelId === undefined || wantedModel === this.cachedAppliedModelId)
+    if (cacheValid) {
       return {
-        models: this.cachedModels,
+        models: this.cachedModels!,
         source: 'acp',
         ...(this.cachedReasoningOptions && this.cachedReasoningOptions.length > 0
           ? {
@@ -584,36 +630,40 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         25000,
         `ACP session/new (${this.id})`
       )
-      const extracted = extractAcpConfigOptions(created)
-      if (extracted.reasoningOptions.length > 0) {
-        this.cachedReasoningOptions = extracted.reasoningOptions
-        this.cachedReasoningConfigId = extracted.reasoningConfigId
-        this.cachedCurrentReasoning = extracted.currentReasoning
-      }
-      if (extracted.models.length > 0) {
-        this.cachedModels = extracted.models
-        this.cachedModelConfigId = extracted.modelConfigId
-        return {
-          models: extracted.models,
-          source: 'acp',
-          ...(extracted.reasoningOptions.length > 0
-            ? {
-                reasoningOptions: extracted.reasoningOptions,
-                currentReasoning: extracted.currentReasoning,
-              }
-            : {}),
+      const initial = this.rememberConfigOptions(created, undefined)
+      let models = initial.models.length > 0 ? initial.models : (this.cachedModels ?? [])
+      let reasoningOptions = initial.reasoningOptions
+      let currentReasoning = initial.currentReasoning
+      if (wantedModel && models.length > 0) {
+        const updated = await withTimeout(
+          targetConn.request<unknown>('session/set_config_option', {
+            sessionId: created.sessionId,
+            configId: initial.modelConfigId,
+            value: wantedModel,
+          }),
+          25000,
+          `ACP session/set_config_option (${this.id})`
+        ).catch(() => null)
+        if (updated) {
+          const after = this.rememberConfigOptions(updated, wantedModel)
+          if (after.models.length > 0) models = after.models
+          if (Array.isArray((updated as { configOptions?: unknown }).configOptions)) {
+            reasoningOptions = after.reasoningOptions
+            currentReasoning = after.currentReasoning
+          }
         }
       }
-      return {
-        models: FALLBACK_ACP_MODELS,
-        source: 'catalog',
-        ...(extracted.reasoningOptions.length > 0
+      const reasoning =
+        reasoningOptions.length > 0
           ? {
-              reasoningOptions: extracted.reasoningOptions,
-              currentReasoning: extracted.currentReasoning,
+              reasoningOptions,
+              currentReasoning,
             }
-          : {}),
+          : {}
+      if (models.length > 0) {
+        return { models, source: 'acp', ...reasoning }
       }
+      return { models: FALLBACK_ACP_MODELS, source: 'catalog', ...reasoning }
     } catch (err) {
       return {
         models: this.cachedModels && this.cachedModels.length > 0 ? this.cachedModels : FALLBACK_ACP_MODELS,
@@ -688,36 +738,31 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         })
         acpSessionId = created.sessionId
         this.sessionMap.set(req.sessionId, acpSessionId)
-        const extracted = extractAcpConfigOptions(created)
-        if (extracted.models.length > 0) {
-          this.cachedModels = extracted.models
-          this.cachedModelConfigId = extracted.modelConfigId
-        }
-        if (extracted.reasoningOptions.length > 0) {
-          this.cachedReasoningOptions = extracted.reasoningOptions
-          this.cachedReasoningConfigId = extracted.reasoningConfigId
-          this.cachedCurrentReasoning = extracted.currentReasoning
-        }
+        this.rememberConfigOptions(created, undefined)
       }
 
+      // Both calls answer with the session's full option list, which is the only place the
+      // agent reports the thought levels of the model now in effect.
       if (req.model && req.model !== 'default') {
-        await conn
-          .request('session/set_config_option', {
+        const updated = await conn
+          .request<unknown>('session/set_config_option', {
             sessionId: acpSessionId,
             configId: this.cachedModelConfigId,
             value: req.model,
           })
-          .catch(() => undefined)
+          .catch(() => null)
+        if (updated) this.rememberConfigOptions(updated, req.model)
       }
 
       if (req.reasoningEffort && req.reasoningEffort !== 'default') {
-        await conn
-          .request('session/set_config_option', {
+        const updated = await conn
+          .request<unknown>('session/set_config_option', {
             sessionId: acpSessionId,
             configId: this.cachedReasoningConfigId,
             value: req.reasoningEffort,
           })
-          .catch(() => undefined)
+          .catch(() => null)
+        if (updated) this.rememberConfigOptions(updated, this.cachedAppliedModelId)
       }
 
       this.activeRunByAcpSession.set(acpSessionId, {

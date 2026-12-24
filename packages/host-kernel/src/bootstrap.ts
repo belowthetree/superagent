@@ -90,6 +90,12 @@ const TOPBAR_HEIGHT = 40
  */
 const OVERLAY_EXIT_GRACE_MS = 180
 
+/**
+ * Transparent margin kept around a panel when the overlay window shrinks to it, so the
+ * panel's shadow is not clipped.
+ */
+const OVERLAY_PANEL_MARGIN = 88
+
 interface DisplayShellBundle {
   displayId: string
   displayKey: string
@@ -692,6 +698,7 @@ function ensureOverlayWindow(displayId: string): BrowserWindow | null {
     clearBundleOverlayHideTimer(bundle)
     bundle.overlayInteractive = false
     bundle.passiveOverlayVisible = false
+    hostCtx?.get('osBridge')?.setOverlayClickCatcher(null)
   })
   win.webContents.once('did-finish-load', () => {
     if (win.isDestroyed() || win.webContents.isDestroyed()) return
@@ -726,6 +733,45 @@ function clearBundleOverlayHideTimer(bundle: DisplayShellBundle): void {
   }
 }
 
+/** Puts the overlay window back to full-display bounds (passive overlays and fresh views need them). */
+function resetOverlayWindowBounds(displayId: string): void {
+  const win = shellBundles.get(displayId)?.overlayWindow
+  if (!win || win.isDestroyed()) return
+  const b = getDisplayOrFallback(displayId).boundsDip
+  win.setBounds({ x: b.x, y: b.y, width: b.w, height: b.h })
+}
+
+/**
+ * Shrinks the overlay window to a panel rectangle (display-relative DIP) so the rest of the
+ * display is not covered by a transparent always-on-top surface, which would cost anything
+ * underneath its hardware overlay (video playback). Returns the window origin relative to
+ * the display so the renderer can keep the panel where it is.
+ */
+function setOverlayPanelRect(
+  displayId: string | undefined,
+  rect: SimpleRect
+): { originX: number; originY: number } | null {
+  const id =
+    displayId && shellBundles.has(displayId)
+      ? displayId
+      : activeOverlayDisplayId ?? getPrimaryDisplayId()
+  const bundle = shellBundles.get(id)
+  const win = bundle?.overlayWindow
+  // Only while an interactive view owns the window: a late report must not shrink a passive overlay.
+  if (!bundle || !win || win.isDestroyed() || !bundle.overlayInteractive || !activeOverlayView) {
+    return null
+  }
+  if (!(rect.w > 0) || !(rect.h > 0)) return null
+  const b = getDisplayOrFallback(id).boundsDip
+  const x = Math.max(b.x, Math.round(b.x + rect.x - OVERLAY_PANEL_MARGIN))
+  const y = Math.max(b.y, Math.round(b.y + rect.y - OVERLAY_PANEL_MARGIN))
+  const right = Math.min(b.x + b.w, Math.round(b.x + rect.x + rect.w + OVERLAY_PANEL_MARGIN))
+  const bottom = Math.min(b.y + b.h, Math.round(b.y + rect.y + rect.h + OVERLAY_PANEL_MARGIN))
+  if (right <= x || bottom <= y) return null
+  win.setBounds({ x, y, width: right - x, height: bottom - y })
+  return { originX: x - b.x, originY: y - b.y }
+}
+
 /**
  * Hide the overlay window only after the renderer finished its exit animation
  * (`MOTION_EXIT_MS` in builtin-plugins `motion.ts`, plus IPC latency for the close broadcast).
@@ -733,9 +779,11 @@ function clearBundleOverlayHideTimer(bundle: DisplayShellBundle): void {
 function scheduleBundleOverlayHide(bundle: DisplayShellBundle): void {
   clearBundleOverlayHideTimer(bundle)
   bundle.overlayHideTimer = setTimeout(() => {
-    bundle.overlayHideTimer = null
     const win = bundle.overlayWindow
-    if (!win || win.isDestroyed()) return
+    if (!win || win.isDestroyed()) {
+      bundle.overlayHideTimer = null
+      return
+    }
     // The window was re-used (new view / passive snap or focus overlay) while the animation played.
     if (
       bundle.overlayInteractive ||
@@ -743,9 +791,16 @@ function scheduleBundleOverlayHide(bundle: DisplayShellBundle): void {
       (activeOverlayView && activeOverlayDisplayId === bundle.displayId) ||
       panicActive
     ) {
+      bundle.overlayHideTimer = null
       return
     }
+    // Hide first, then restore full-display bounds while hidden and still guarded by
+    // `overlayHideTimer` so synchronous move/resize events cannot re-show the window
+    // before `syncPassiveOverlayVisibility` runs.
     win.hide()
+    resetOverlayWindowBounds(bundle.displayId)
+    bundle.overlayHideTimer = null
+    syncPassiveOverlayVisibility(bundle)
   }, OVERLAY_EXIT_GRACE_MS)
 }
 
@@ -753,6 +808,8 @@ function syncPassiveOverlayVisibility(bundle: DisplayShellBundle): void {
   if (activeOverlayView || isSmokeTest || isLivenessTest || panicActive) {
     return
   }
+  // An interactive view is still playing its exit animation inside the panel-sized window.
+  if (bundle.overlayHideTimer) return
   const shouldShow = bundle.currentSnapActive || bundle.currentFocusBorderActive
   if (shouldShow) {
     if (!bundle.overlayWindow || bundle.overlayWindow.isDestroyed()) {
@@ -761,7 +818,10 @@ function syncPassiveOverlayVisibility(bundle: DisplayShellBundle): void {
     if (!bundle.passiveOverlayVisible && bundle.overlayWindow && !bundle.overlayWindow.isDestroyed()) {
       bundle.passiveOverlayVisible = true
       clearBundleOverlayHideTimer(bundle)
+      resetOverlayWindowBounds(bundle.displayId)
       bundle.overlayWindow.setIgnoreMouseEvents(true, { forward: false })
+      // Same always-on-top level as the top bar: make sure the ring draws over it.
+      bundle.overlayWindow.moveTop()
       bundle.overlayWindow.showInactive()
       hostCtx?.get('wm')?.scheduleFocusBorderSettle(20)
     }
@@ -804,7 +864,9 @@ function setOverlayInteractive(displayId: string, interactive: boolean, shouldFo
         win.showInactive()
       }
     }
+    armOverlayClickCatcher(displayId)
   } else {
+    hostCtx?.get('osBridge')?.setOverlayClickCatcher(null)
     bundle.passiveOverlayVisible = false
     win.setIgnoreMouseEvents(true, { forward: true })
     if (!isSmokeTest) {
@@ -815,6 +877,24 @@ function setOverlayInteractive(displayId: string, interactive: boolean, shouldFo
       scheduleBundleOverlayHide(bundle)
     }
   }
+}
+
+/**
+ * Tells the native mouse hook which windows count as "inside" while a panel is open: the
+ * overlay window itself and every top bar (their buttons own the open / close toggle).
+ */
+function armOverlayClickCatcher(displayId: string): void {
+  const osb = hostCtx?.get('osBridge')
+  const win = shellBundles.get(displayId)?.overlayWindow
+  const overlayHwnd = osb && win && !win.isDestroyed() ? osb.getWindowHandleString(win) : null
+  if (!osb || !overlayHwnd) return
+  const keepHwnds: string[] = []
+  for (const b of shellBundles.values()) {
+    if (!b.topbarWindow || b.topbarWindow.isDestroyed()) continue
+    const hwnd = osb.getWindowHandleString(b.topbarWindow)
+    if (hwnd) keepHwnds.push(hwnd)
+  }
+  osb.setOverlayClickCatcher(overlayHwnd, keepHwnds)
 }
 
 function resolveActiveOverlayDisplayId(
@@ -891,6 +971,7 @@ function toggleOverlayView(
       setOverlayInteractive(activeOverlayDisplayId, false)
       clearBundleOverlayHideTimer(prevBundle)
       prevBundle.overlayWindow?.hide()
+      resetOverlayWindowBounds(activeOverlayDisplayId)
     }
   }
   activeOverlayView = view
@@ -900,6 +981,9 @@ function toggleOverlayView(
   if (!bundle) return
   bundle.passiveOverlayVisible = false
   ensureOverlayWindow(targetId)
+  // A previous view may have left the window shrunk to its panel: start every view
+  // from full-display bounds; the renderer shrinks it again once the panel is laid out.
+  resetOverlayWindowBounds(targetId)
   hostCtx?.get('wm')?.clearFocusBorderOverlay()
   setOverlayInteractive(targetId, true, opts?.focus ?? true)
   hostCtx?.get('gateway')?.broadcast('overlay:view', {
@@ -908,6 +992,25 @@ function toggleOverlayView(
     targetPluginId: activeOverlayContext?.targetPluginId,
     displayId: targetId,
   })
+}
+
+/** Panel views that close when the user clicks outside of them. */
+const OUTSIDE_CLICK_CLOSABLE_VIEWS = new Set(['launcher', 'agent', 'health'])
+
+/**
+ * The overlay window is shrunk to the panel, so a click outside it never reaches the
+ * renderer. The native mouse hook (armed by `armOverlayClickCatcher`) reports such clicks.
+ */
+function handleOverlayOutsideClick(): void {
+  if (!activeOverlayView) return
+  const bundle = shellBundles.get(activeOverlayDisplayId ?? '')
+  if (!bundle?.overlayInteractive) return
+  if (activeOverlayView === 'switcher') {
+    hostCtx?.get('switcher')?.cancel()
+    return
+  }
+  if (!OUTSIDE_CLICK_CLOSABLE_VIEWS.has(activeOverlayView)) return
+  toggleOverlayView(null)
 }
 
 function createShellForDisplay(display: DisplayMetrics): DisplayShellBundle {
@@ -1179,6 +1282,7 @@ function activatePanicHatch(): void {
     }
     hostCtx?.get('wm')?.suspend()
     hostCtx?.get('switcher')?.cancel()
+    hostCtx?.get('osBridge')?.setOverlayClickCatcher(null)
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()
@@ -1696,6 +1800,9 @@ async function bootHostKernel(): Promise<Context> {
     targetPluginId: activeOverlayContext?.targetPluginId,
     displayId: activeOverlayDisplayId,
   }))
+  gateway.expose('shell.setOverlayPanelRect', (displayId: string | undefined, rect: SimpleRect) =>
+    setOverlayPanelRect(displayId, rect)
+  )
   gateway.expose('shell.exitPanicMode', () => {
     exitPanicMode()
     return true
@@ -1708,9 +1815,9 @@ async function bootHostKernel(): Promise<Context> {
   })
 
   // Register global shortcuts inside Cordis fiber so reboot unregisters cleanly.
-  // On Windows with sa-key-hook.exe active, Win+Space and Win tap are intercepted in WH_KEYBOARD_LL.
+  // On Windows with sa-key-hook.exe active, Alt+Space and Win tap are intercepted in WH_KEYBOARD_LL.
   if (process.platform !== 'win32' || isSmokeTest || !fs.existsSync(nativeHookPath)) {
-    osBridge.registerHotkey('Super+Space', () => {
+    osBridge.registerHotkey('Alt+Space', () => {
       if (activeOverlayView === 'launcher') {
         toggleOverlayView(null)
       } else {
@@ -1784,7 +1891,7 @@ async function bootHostKernel(): Promise<Context> {
         } else if (ev.type === 'ctrl-alt-tab') {
           if (wm?.getMode() === 'tiling') return
           void switcher?.openSticky(ev.shift)
-        } else if (ev.type === 'win-space') {
+        } else if (ev.type === 'alt-space') {
           if (activeOverlayView === 'launcher') {
             toggleOverlayView(null)
           } else {
@@ -1824,6 +1931,8 @@ async function bootHostKernel(): Promise<Context> {
           switcher?.onAltRelease()
         } else if (ev.type === 'cancel') {
           switcher?.cancel()
+        } else if (ev.type === 'outside-click') {
+          handleOverlayOutsideClick()
         } else if (ev.type.startsWith('win-')) {
           if (ev.type === 'win-foreground') {
             osBridge.recordWindowForeground(ev.hwnd)
@@ -1917,7 +2026,7 @@ function refreshTrayMenu(): void {
         },
       },
       {
-        label: '呼出启动器搜索 (Win+Space)',
+        label: '呼出启动器搜索 (Alt+Space)',
         click: () => toggleOverlayView('launcher'),
       },
       {

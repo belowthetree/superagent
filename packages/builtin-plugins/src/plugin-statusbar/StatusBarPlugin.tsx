@@ -183,7 +183,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           <button
             onClick={onOpenLauncher}
             className="desk-menu-item desk-pressable"
-            title="Spotlight 搜索 (Win + Space)"
+            title="Spotlight 搜索 (Alt + Space)"
           >
             <Search size={13} style={{ color: 'var(--desk-accent)' }} />
             <span>搜索</span>
@@ -271,11 +271,11 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         <button
           onClick={onOpenLauncher}
           className="desk-menu-item desk-pressable"
-          title="Spotlight 搜索 (Win + Space) · Ctrl+Enter 与智体对话"
+          title="Spotlight 搜索 (Alt + Space) · Ctrl+Enter 与智体对话"
         >
           <Search size={13} style={{ color: 'var(--desk-accent)' }} />
           <span>搜索</span>
-          <kbd className="desk-kbd hidden lg:inline">Win+Space</kbd>
+          <kbd className="desk-kbd hidden lg:inline">Alt+Space</kbd>
         </button>
 
         <button
@@ -284,7 +284,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           className="desk-menu-item desk-pressable disabled:opacity-45"
           title={
             layoutMode === 'tiling'
-              ? '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键、Win 键 Dock 或 Win+Space 搜索）'
+              ? '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键、Win 键 Dock 或 Alt+Space 搜索）'
               : '窗口切换器 (Alt + Tab)'
           }
         >
