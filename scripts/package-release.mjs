@@ -67,8 +67,16 @@ async function stageApp(appDir, pkg, version) {
 
 async function stageRuntime(stageDir) {
   const electronDist = path.join(rootDir, 'node_modules', 'electron', 'dist')
+  const electronInstaller = path.join(rootDir, 'node_modules', 'electron', 'install.js')
   if (!existsSync(electronDist)) {
-    throw new Error('Electron runtime not found in node_modules/electron/dist. Run `pnpm install` first.')
+    if (!existsSync(electronInstaller)) {
+      throw new Error('Electron runtime not found in node_modules/electron/dist. Run `pnpm install` first.')
+    }
+    console.log('[package-release] Downloading Electron runtime binary...')
+    run(process.execPath, [electronInstaller])
+  }
+  if (!existsSync(electronDist)) {
+    throw new Error('Electron runtime not found in node_modules/electron/dist after install.js.')
   }
   await fs.mkdir(stageDir, { recursive: true })
   if (isWindows) {
