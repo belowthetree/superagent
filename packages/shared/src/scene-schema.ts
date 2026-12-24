@@ -2,105 +2,139 @@ import { z } from 'zod'
 
 export type LayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
 
-export type ThemePresetId = 'glass-dark' | 'glass-light' | 'pixel-retro' | 'cyber-neon'
+export type ThemePresetId = 'glass-dark' | 'glass-light'
 
 export interface ThemeTokens {
   presetId: ThemePresetId
   '--desk-bg-wallpaper': string
   '--desk-bg-surface': string
   '--desk-bg-surface-strong': string
+  '--desk-bg-control': string
+  '--desk-bg-hover': string
+  '--desk-bg-active': string
+  '--desk-bg-raised': string
+  '--desk-scrim': string
   '--desk-blur': string
   '--desk-radius': string
+  '--desk-radius-sm': string
   '--desk-border': string
   '--desk-border-active': string
+  '--desk-separator': string
   '--desk-text-primary': string
   '--desk-text-secondary': string
+  '--desk-text-on-accent': string
   '--desk-accent': string
   '--desk-accent-soft': string
+  '--desk-danger': string
+  '--desk-danger-soft': string
+  '--desk-warning': string
+  '--desk-warning-soft': string
+  '--desk-success': string
+  '--desk-success-soft': string
   '--desk-shadow': string
   '--desk-font-family': string
 }
 
+/**
+ * macOS-style light / dark vibrancy themes.
+ * Values follow Apple's system colors: `#0a84ff` / `#007aff` accent, `#f5f5f7` / `#1d1d1f`
+ * label, translucent window materials with heavy blur + saturation (see `--desk-material`
+ * in the shell stylesheet).
+ */
 export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
   'glass-dark': {
     presetId: 'glass-dark',
-    '--desk-bg-wallpaper': 'radial-gradient(circle at 20% 20%, #1d2d50 0%, #0b1120 45%, #060913 100%)',
-    '--desk-bg-surface': 'rgba(15, 23, 42, 0.58)',
-    '--desk-bg-surface-strong': 'rgba(15, 23, 42, 0.84)',
-    '--desk-blur': '18px',
-    '--desk-radius': '16px',
-    '--desk-border': 'rgba(148, 163, 184, 0.2)',
-    '--desk-border-active': 'rgba(56, 189, 248, 0.72)',
-    '--desk-text-primary': '#f1f5f9',
-    '--desk-text-secondary': '#94a3b8',
-    '--desk-accent': '#38bdf8',
-    '--desk-accent-soft': 'rgba(56, 189, 248, 0.16)',
-    '--desk-shadow': '0 16px 40px rgba(2, 6, 23, 0.45)',
-    '--desk-font-family': '"Segoe UI", "Inter", system-ui, sans-serif',
+    '--desk-bg-wallpaper':
+      'radial-gradient(120% 90% at 12% 8%, #1b2a6b 0%, rgba(27,42,107,0) 55%), radial-gradient(100% 80% at 88% 14%, #4a2378 0%, rgba(74,35,120,0) 60%), radial-gradient(120% 100% at 50% 112%, #7a2b52 0%, rgba(122,43,82,0) 62%), #0a0e22',
+    '--desk-bg-surface': 'rgba(40, 40, 44, 0.62)',
+    '--desk-bg-surface-strong': 'rgba(34, 34, 37, 0.78)',
+    '--desk-bg-control': 'rgba(255, 255, 255, 0.10)',
+    '--desk-bg-hover': 'rgba(255, 255, 255, 0.08)',
+    '--desk-bg-active': 'rgba(255, 255, 255, 0.14)',
+    '--desk-bg-raised': 'rgba(255, 255, 255, 0.22)',
+    '--desk-scrim': 'rgba(0, 0, 0, 0.42)',
+    '--desk-blur': '30px',
+    '--desk-radius': '12px',
+    '--desk-radius-sm': '7px',
+    '--desk-border': 'rgba(255, 255, 255, 0.12)',
+    '--desk-border-active': 'rgba(10, 132, 255, 0.9)',
+    '--desk-separator': 'rgba(255, 255, 255, 0.10)',
+    '--desk-text-primary': '#f5f5f7',
+    '--desk-text-secondary': 'rgba(235, 235, 245, 0.6)',
+    '--desk-text-on-accent': '#ffffff',
+    '--desk-accent': '#0a84ff',
+    '--desk-accent-soft': 'rgba(10, 132, 255, 0.2)',
+    '--desk-danger': '#ff453a',
+    '--desk-danger-soft': 'rgba(255, 69, 58, 0.18)',
+    '--desk-warning': '#ffd60a',
+    '--desk-warning-soft': 'rgba(255, 214, 10, 0.16)',
+    '--desk-success': '#30d158',
+    '--desk-success-soft': 'rgba(48, 209, 88, 0.16)',
+    '--desk-shadow': '0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(0, 0, 0, 0.6)',
+    '--desk-font-family':
+      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
   },
   'glass-light': {
     presetId: 'glass-light',
-    '--desk-bg-wallpaper': 'linear-gradient(135deg, #e0f2fe 0%, #eef2ff 50%, #fce7f3 100%)',
-    '--desk-bg-surface': 'rgba(255, 255, 255, 0.68)',
-    '--desk-bg-surface-strong': 'rgba(255, 255, 255, 0.9)',
-    '--desk-blur': '20px',
-    '--desk-radius': '18px',
-    '--desk-border': 'rgba(15, 23, 42, 0.12)',
-    '--desk-border-active': 'rgba(37, 99, 235, 0.65)',
-    '--desk-text-primary': '#0f172a',
-    '--desk-text-secondary': '#475569',
-    '--desk-accent': '#2563eb',
-    '--desk-accent-soft': 'rgba(37, 99, 235, 0.12)',
-    '--desk-shadow': '0 12px 32px rgba(15, 23, 42, 0.12)',
-    '--desk-font-family': '"Segoe UI", "Inter", system-ui, sans-serif',
-  },
-  'pixel-retro': {
-    presetId: 'pixel-retro',
-    '--desk-bg-wallpaper': 'repeating-linear-gradient(0deg, #1a1c2c 0px, #1a1c2c 4px, #151724 4px, #151724 8px)',
-    '--desk-bg-surface': 'rgba(26, 28, 44, 0.92)',
-    '--desk-bg-surface-strong': '#29366f',
-    '--desk-blur': '0px',
-    '--desk-radius': '2px',
-    '--desk-border': 'rgba(244, 244, 244, 0.72)',
-    '--desk-border-active': '#ffcd75',
-    '--desk-text-primary': '#f4f4f4',
-    '--desk-text-secondary': '#94b0c2',
-    '--desk-accent': '#38b764',
-    '--desk-accent-soft': 'rgba(56, 183, 100, 0.22)',
-    '--desk-shadow': '4px 4px 0px #0d0e17',
-    '--desk-font-family': '"Cascadia Mono", "Consolas", "Courier New", monospace',
-  },
-  'cyber-neon': {
-    presetId: 'cyber-neon',
-    '--desk-bg-wallpaper': 'radial-gradient(circle at 80% 15%, #3b0764 0%, #09051a 52%, #030712 100%)',
-    '--desk-bg-surface': 'rgba(13, 10, 32, 0.72)',
-    '--desk-bg-surface-strong': 'rgba(24, 15, 56, 0.9)',
-    '--desk-blur': '14px',
-    '--desk-radius': '10px',
-    '--desk-border': 'rgba(232, 121, 249, 0.35)',
-    '--desk-border-active': '#22d3ee',
-    '--desk-text-primary': '#fdf4ff',
-    '--desk-text-secondary': '#c084fc',
-    '--desk-accent': '#e879f9',
-    '--desk-accent-soft': 'rgba(232, 121, 249, 0.18)',
-    '--desk-shadow': '0 0 28px rgba(232, 121, 249, 0.22)',
-    '--desk-font-family': '"Segoe UI", "Orbitron", system-ui, sans-serif',
+    '--desk-bg-wallpaper':
+      'radial-gradient(120% 90% at 12% 8%, #a8ccff 0%, rgba(168,204,255,0) 55%), radial-gradient(100% 80% at 88% 14%, #dcc2ff 0%, rgba(220,194,255,0) 60%), radial-gradient(120% 100% at 50% 112%, #ffd0b5 0%, rgba(255,208,181,0) 62%), #e8edfb',
+    '--desk-bg-surface': 'rgba(246, 246, 248, 0.66)',
+    '--desk-bg-surface-strong': 'rgba(250, 250, 252, 0.8)',
+    '--desk-bg-control': 'rgba(0, 0, 0, 0.06)',
+    '--desk-bg-hover': 'rgba(0, 0, 0, 0.05)',
+    '--desk-bg-active': 'rgba(0, 0, 0, 0.09)',
+    '--desk-bg-raised': 'rgba(255, 255, 255, 0.95)',
+    '--desk-scrim': 'rgba(0, 0, 0, 0.24)',
+    '--desk-blur': '30px',
+    '--desk-radius': '12px',
+    '--desk-radius-sm': '7px',
+    '--desk-border': 'rgba(0, 0, 0, 0.10)',
+    '--desk-border-active': 'rgba(0, 122, 255, 0.85)',
+    '--desk-separator': 'rgba(0, 0, 0, 0.10)',
+    '--desk-text-primary': '#1d1d1f',
+    '--desk-text-secondary': 'rgba(60, 60, 67, 0.6)',
+    '--desk-text-on-accent': '#ffffff',
+    '--desk-accent': '#007aff',
+    '--desk-accent-soft': 'rgba(0, 122, 255, 0.14)',
+    '--desk-danger': '#ff3b30',
+    '--desk-danger-soft': 'rgba(255, 59, 48, 0.12)',
+    '--desk-warning': '#ff9f0a',
+    '--desk-warning-soft': 'rgba(255, 159, 10, 0.14)',
+    '--desk-success': '#34c759',
+    '--desk-success-soft': 'rgba(52, 199, 89, 0.14)',
+    '--desk-shadow': '0 20px 50px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.12)',
+    '--desk-font-family':
+      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
   },
 }
 
 export const ThemeTokensSchema = z.object({
-  presetId: z.enum(['glass-dark', 'glass-light', 'pixel-retro', 'cyber-neon']),
+  presetId: z.enum(['glass-dark', 'glass-light']),
   '--desk-bg-wallpaper': z.string(),
   '--desk-bg-surface': z.string(),
   '--desk-bg-surface-strong': z.string(),
+  '--desk-bg-control': z.string(),
+  '--desk-bg-hover': z.string(),
+  '--desk-bg-active': z.string(),
+  '--desk-bg-raised': z.string(),
+  '--desk-scrim': z.string(),
   '--desk-blur': z.string(),
   '--desk-radius': z.string(),
+  '--desk-radius-sm': z.string(),
   '--desk-border': z.string(),
   '--desk-border-active': z.string(),
+  '--desk-separator': z.string(),
   '--desk-text-primary': z.string(),
   '--desk-text-secondary': z.string(),
+  '--desk-text-on-accent': z.string(),
   '--desk-accent': z.string(),
   '--desk-accent-soft': z.string(),
+  '--desk-danger': z.string(),
+  '--desk-danger-soft': z.string(),
+  '--desk-warning': z.string(),
+  '--desk-warning-soft': z.string(),
+  '--desk-success': z.string(),
+  '--desk-success-soft': z.string(),
   '--desk-shadow': z.string(),
   '--desk-font-family': z.string(),
 })
@@ -131,11 +165,53 @@ export const SceneNodeSchema = z.object({
 
 export type SceneNode = z.infer<typeof SceneNodeSchema>
 
-export const SceneGraphSchema = z.object({
-  version: z.number().int().default(1),
+/**
+ * Scene schema version.
+ * v2: macOS light/dark redesign — every preset's tokens were replaced, pixel-retro / cyber-neon removed.
+ * v3: canvas widgets stopped following the window manager's tiling mode.
+ */
+export const SCENE_VERSION = 3
+
+/** v1 stored the full token set, so a v1 theme fails the current strict schema. */
+const THEME_MIGRATED_VERSION = 2
+
+const LEGACY_PRESET_IDS: Record<string, ThemePresetId> = {
+  'pixel-retro': 'glass-dark',
+  'cyber-neon': 'glass-dark',
+}
+
+function resolvePresetId(value: unknown): ThemePresetId {
+  if (typeof value !== 'string') return 'glass-dark'
+  if (value === 'glass-dark' || value === 'glass-light') return value
+  return LEGACY_PRESET_IDS[value] ?? 'glass-dark'
+}
+
+/**
+ * v1 scenes stored the full token set, so a v1 theme fails the current strict schema.
+ * Rewrite it to the preset it selected instead of letting the whole scene fall back to
+ * the default (which would drop the user's layout).
+ *
+ * v2 scenes pass through untouched: the v2 → v3 step (un-stretching widgets that the
+ * window manager's tiling mode had stretched) needs plugin manifests, so the client owns it.
+ */
+function migrateScene(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const scene = raw as Record<string, unknown>
+  const version = typeof scene.version === 'number' ? scene.version : 1
+  if (version >= THEME_MIGRATED_VERSION) return scene
+  const theme = scene.theme
+  const presetId = resolvePresetId(
+    theme && typeof theme === 'object' ? (theme as Record<string, unknown>).presetId : undefined
+  )
+  return { ...scene, version: THEME_MIGRATED_VERSION, theme: { ...THEME_PRESETS[presetId] } }
+}
+
+const SceneGraphShape = z.object({
+  version: z.number().int().default(SCENE_VERSION),
   layoutMode: z.enum(['grid', 'free', 'tiling', 'monocle']).default('grid'),
   grid: GridConfigSchema.default({ columns: 12, rowHeight: 64, gap: 14, topInset: 52, marginX: 20 }),
-  theme: ThemeTokensSchema.default(THEME_PRESETS['glass-dark']),
+  // A corrupt or hand-edited theme must not cost the user their layout.
+  theme: ThemeTokensSchema.catch(THEME_PRESETS['glass-dark']),
   wallpaperProps: z.record(z.string(), z.unknown()).default({
     style: 'aurora',
     showGridLines: true,
@@ -144,10 +220,12 @@ export const SceneGraphSchema = z.object({
   nodes: z.array(SceneNodeSchema).default([]),
 })
 
+export const SceneGraphSchema = z.unknown().transform(migrateScene).pipe(SceneGraphShape)
+
 export type SceneGraph = z.infer<typeof SceneGraphSchema>
 
 export const DEFAULT_SCENE_GRAPH: SceneGraph = {
-  version: 1,
+  version: SCENE_VERSION,
   layoutMode: 'grid',
   grid: {
     columns: 12,

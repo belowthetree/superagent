@@ -5,7 +5,7 @@ export const SnapPreviewOverlay: React.FC<{ state: SnapPreviewState }> = ({ stat
   if (!state.active || state.zones.length === 0) return null
 
   return (
-    <div className="fixed inset-0 pointer-events-none select-none">
+    <div className="fixed inset-0 pointer-events-none select-none desk-enter-fade">
       {state.zones.map((zone, idx) => {
         const hovered = idx === state.hoveredIndex
         return (
@@ -18,33 +18,39 @@ export const SnapPreviewOverlay: React.FC<{ state: SnapPreviewState }> = ({ stat
               width: zone.rect.w,
               height: zone.rect.h,
               borderRadius: 'var(--desk-radius)',
-              background: hovered ? 'var(--desk-accent-soft)' : 'rgba(15, 23, 42, 0.22)',
+              background: hovered ? 'var(--desk-accent-soft)' : 'var(--desk-scrim)',
               border: hovered
                 ? '2px solid var(--desk-accent)'
                 : '1.5px dashed var(--desk-border)',
               backdropFilter: hovered ? 'blur(10px)' : 'blur(2px)',
-              boxShadow: hovered ? '0 0 28px var(--desk-accent-soft)' : 'none',
+              boxShadow: hovered
+                ? '0 0 0 4px color-mix(in srgb, var(--desk-accent) 28%, transparent)'
+                : 'none',
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
               justifyContent: 'center',
               gap: 6,
-              transition: 'background 0.1s, border-color 0.1s, box-shadow 0.1s',
+              transition:
+                'background-color var(--desk-duration-fast) var(--desk-ease-out), border-color var(--desk-duration-fast) var(--desk-ease-out), box-shadow var(--desk-duration-fast) var(--desk-ease-out), backdrop-filter var(--desk-duration-fast) var(--desk-ease-out)',
             }}
           >
             <span
-              className="text-sm font-semibold px-3 py-1 rounded-full"
+              className="text-[13px] font-semibold px-3 py-1 rounded-full"
               style={{
-                background: hovered ? 'var(--desk-accent)' : 'rgba(2, 6, 23, 0.45)',
-                color: hovered ? '#08101e' : 'var(--desk-text-primary)',
+                background: hovered ? 'var(--desk-accent)' : 'var(--desk-bg-surface-strong)',
+                color: hovered ? 'var(--desk-text-on-accent)' : 'var(--desk-text-primary)',
               }}
             >
               {zone.label}
             </span>
             {hovered && state.draggedTitle && (
               <span
-                className="text-[11px] max-w-[80%] truncate px-2 py-0.5 rounded bg-black/40"
-                style={{ color: 'var(--desk-text-primary)' }}
+                className="text-[11px] max-w-[80%] truncate px-2 py-0.5 rounded-full"
+                style={{
+                  background: 'var(--desk-bg-surface-strong)',
+                  color: 'var(--desk-text-primary)',
+                }}
               >
                 松手吸附：{state.draggedTitle}
               </span>

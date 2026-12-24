@@ -39,6 +39,7 @@ import {
   type SpotlightItem,
   type SpotlightSearchProvider,
 } from './providers'
+import { motionClass } from '../motion'
 
 export interface LauncherPluginProps {
   apps: OsAppInfo[]
@@ -47,6 +48,8 @@ export interface LauncherPluginProps {
   layoutMode?: LayoutMode
   extraProviders?: SpotlightSearchProvider[]
   chatProvider?: SpotlightChatProvider
+  /** Play the exit animation; the owner keeps rendering the launcher until it is over. */
+  exiting?: boolean
   onClose: () => void
   onLaunchApp: (target: string) => void
   onFocusWindow: (hwnd: string) => void
@@ -70,11 +73,13 @@ export interface LauncherPluginProps {
   onSetTaskbarMode?: (mode: TaskbarMode) => void
 }
 
-function renderSpotlightIcon(item: SpotlightItem): React.ReactNode {
+function renderSpotlightIcon(item: SpotlightItem, onAccent = false): React.ReactNode {
   if (item.iconUrl) {
     return <img src={item.iconUrl} alt="" className="w-7 h-7 object-contain shrink-0" draggable={false} />
   }
-  const style = item.iconAccent ? { color: 'var(--desk-accent)' } : undefined
+  const style = item.iconAccent
+    ? { color: onAccent ? 'var(--desk-text-on-accent)' : 'var(--desk-accent)' }
+    : undefined
   switch (item.iconKind) {
     case 'calc':
       return <Calculator size={16} style={style} />
@@ -116,6 +121,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   layoutMode,
   extraProviders,
   chatProvider,
+  exiting = false,
   onClose,
   onLaunchApp,
   onFocusWindow,
@@ -367,48 +373,34 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
 
   return (
     <div
-      className="fixed inset-0 flex items-start justify-center pt-[22vh] px-4"
-      style={{ background: 'transparent' }}
+      className={`fixed inset-0 flex items-start justify-center pt-[22vh] px-4 ${motionClass(exiting, 'fade')}`}
+      style={{ background: 'transparent', pointerEvents: exiting ? 'none' : undefined }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
     >
       <div
         ref={dialogRef}
-        className="w-full max-w-[680px] overflow-hidden flex flex-col rounded-2xl"
-        style={{
-          background: 'var(--desk-bg-surface-strong)',
-          backdropFilter: 'blur(28px) saturate(160%)',
-          WebkitBackdropFilter: 'blur(28px) saturate(160%)',
-          border: '1px solid var(--desk-border-active)',
-          boxShadow: '0 28px 72px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.08)',
-          color: 'var(--desk-text-primary)',
-        }}
+        className={`w-full max-w-[680px] overflow-hidden flex flex-col desk-material-strong ${motionClass(exiting, 'pop')}`}
         onKeyDown={handleKeyDown}
         tabIndex={-1}
       >
         {mode === 'chat' ? (
           <>
             <div
-              className="flex items-center justify-between gap-3 px-4 py-3.5 border-b"
-              style={{ borderColor: 'var(--desk-border)' }}
+              className="flex items-center justify-between gap-3 px-4 py-3"
+              style={{ borderBottom: '1px solid var(--desk-separator)' }}
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <MessageSquare size={18} style={{ color: 'var(--desk-accent)' }} />
-                <span className="text-sm font-medium">
+                <span className="desk-title truncate">
                   {chatProvider?.label ? `与智体对话 · ${chatProvider.label}` : '与智体对话'}
                 </span>
               </div>
-              <button
-                onClick={returnToSearch}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] opacity-80 hover:opacity-100 cursor-pointer"
-                style={{
-                  background: 'rgba(148, 163, 184, 0.12)',
-                  border: '1px solid var(--desk-border)',
-                }}
-              >
+              <button onClick={returnToSearch} className="desk-btn desk-btn-sm desk-pressable shrink-0">
                 <ArrowLeft size={12} />
-                <span>返回搜索 (Esc)</span>
+                <span>返回搜索</span>
+                <kbd className="desk-kbd">Esc</kbd>
               </button>
             </div>
             {chatProvider ? (
@@ -422,25 +414,28 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                     chatMessages.map((msg, i) => (
                       <div
                         key={i}
-                        className={`max-w-[85%] px-3 py-2 rounded-xl text-xs whitespace-pre-wrap break-words ${
+                        className={`max-w-[85%] px-3 py-2 rounded-[10px] text-xs whitespace-pre-wrap break-words ${
                           msg.role === 'user' ? 'self-end' : 'self-start'
                         }`}
-                        style={{
-                          background: msg.role === 'user' ? 'var(--desk-accent-soft)' : 'rgba(148,163,184,0.12)',
-                          border: `1px solid ${msg.role === 'user' ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
-                        }}
+                        style={
+                          msg.role === 'user'
+                            ? { background: 'var(--desk-accent)', color: 'var(--desk-text-on-accent)' }
+                            : { background: 'var(--desk-bg-control)' }
+                        }
                       >
                         {msg.content}
                       </div>
                     ))
                   )}
                   {chatBusy && (
-                    <div className="self-start text-[11px] px-2 opacity-70">思考中...</div>
+                    <div className="self-start text-[11px] px-2" style={{ color: 'var(--desk-text-secondary)' }}>
+                      思考中...
+                    </div>
                   )}
                 </div>
                 <div
-                  className="flex items-center gap-2 px-4 py-2.5 border-t"
-                  style={{ borderColor: 'var(--desk-border)' }}
+                  className="flex items-center gap-2 px-4 py-2.5"
+                  style={{ borderTop: '1px solid var(--desk-separator)' }}
                 >
                   <input
                     ref={chatInputRef}
@@ -453,14 +448,14 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                       }
                     }}
                     placeholder="继续追问..."
-                    className="flex-1 bg-transparent outline-none text-sm"
+                    className="desk-field flex-1"
                   />
                   <button
                     onClick={() => void sendChatMessage(chatInput)}
                     disabled={chatBusy || !chatInput.trim()}
-                    className="p-1.5 rounded-lg cursor-pointer disabled:opacity-40"
-                    style={{ background: 'var(--desk-accent)', color: '#08101e' }}
+                    className="desk-btn desk-btn-primary desk-btn-icon desk-pressable shrink-0"
                     title="发送"
+                    aria-label="发送"
                   >
                     <Send size={13} />
                   </button>
@@ -470,11 +465,10 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
               <div className="px-6 py-10 flex flex-col items-center justify-center gap-3 text-center">
                 {chatPrompt && (
                   <div
-                    className="max-w-full px-3.5 py-2 rounded-xl text-xs break-words"
+                    className="max-w-full px-3.5 py-2 rounded-[10px] text-xs break-words"
                     style={{
-                      background: 'var(--desk-accent-soft)',
-                      border: '1px solid var(--desk-border-active)',
-                      color: 'var(--desk-text-primary)',
+                      background: 'var(--desk-accent)',
+                      color: 'var(--desk-text-on-accent)',
                     }}
                   >
                     {chatPrompt}
@@ -489,44 +483,41 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
         ) : (
           <>
             <div
-              className="flex items-center gap-3 px-5 py-3.5"
+              className="flex items-center gap-3 px-4 py-3"
               style={{
-                borderBottom: trimmedQuery ? '1px solid var(--desk-border)' : 'none',
+                borderBottom: trimmedQuery ? '1px solid var(--desk-separator)' : 'none',
               }}
             >
-              <Search size={21} style={{ color: 'var(--desk-accent)' }} className="shrink-0" />
+              <Search size={20} style={{ color: 'var(--desk-text-secondary)' }} className="shrink-0" />
               <input
                 ref={inputRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索应用、窗口、文件、计算或指令..."
-                className="flex-1 bg-transparent outline-none text-[17px]"
+                className="flex-1 bg-transparent outline-none text-[17px] placeholder:text-[var(--desk-text-secondary)]"
                 style={{ color: 'var(--desk-text-primary)' }}
               />
               <button
                 onClick={enterAgentChat}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] whitespace-nowrap shrink-0 cursor-pointer hover:brightness-110 transition"
-                style={{
-                  background: 'var(--desk-accent-soft)',
-                  border: '1px solid var(--desk-border-active)',
-                  color: 'var(--desk-accent)',
-                }}
+                className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable shrink-0"
                 title="与智体对话 (Ctrl + Enter)"
               >
-                <MessageSquare size={11} />
-                <span>Ctrl+↵ 对话</span>
+                <MessageSquare size={12} />
+                <kbd className="desk-kbd">Ctrl+↵</kbd>
+                <span>对话</span>
               </button>
               <button
                 onClick={onClose}
-                className="p-1 rounded-md opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+                className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable shrink-0"
                 title="关闭 (Esc)"
+                aria-label="关闭"
               >
-                <X size={16} />
+                <X size={14} />
               </button>
             </div>
 
             {trimmedQuery && (
-              <div className="max-h-[420px] overflow-y-auto py-1.5">
+              <div className="max-h-[420px] overflow-y-auto p-1.5">
                 {items.length === 0 ? (
                   <div className="py-8 text-center text-xs" style={{ color: 'var(--desk-text-secondary)' }}>
                     未找到匹配项
@@ -535,6 +526,9 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                   items.map((item, idx) => {
                     const selected = idx === activeIndex
                     const hasImageIcon = Boolean(item.iconUrl)
+                    const onAccent = 'var(--desk-text-on-accent)'
+                    const dimOnAccent = 'color-mix(in srgb, var(--desk-text-on-accent) 75%, transparent)'
+                    const tintOnAccent = 'color-mix(in srgb, var(--desk-text-on-accent) 22%, transparent)'
                     return (
                       <button
                         key={item.id}
@@ -543,49 +537,61 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                         }}
                         onMouseEnter={() => setActiveIndex(idx)}
                         onClick={item.run}
-                        className="w-full flex items-center gap-3 px-4 py-2 text-left transition cursor-pointer"
-                        style={{
-                          background: selected ? 'var(--desk-accent-soft)' : 'transparent',
-                        }}
+                        className="desk-item w-full flex items-center gap-3 px-2.5 py-1.5 text-left cursor-pointer rounded-[7px]"
+                        style={
+                          selected
+                            ? { background: 'var(--desk-accent)', color: onAccent }
+                            : undefined
+                        }
                       >
                         <div
-                          className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
+                          className="w-7 h-7 rounded-[7px] flex items-center justify-center shrink-0"
                           style={
                             hasImageIcon
                               ? undefined
                               : {
-                                  background: item.isCalc ? 'var(--desk-accent-soft)' : 'rgba(148,163,184,0.12)',
-                                  border: `1px solid ${item.isCalc ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
+                                  background: selected
+                                    ? tintOnAccent
+                                    : item.isCalc
+                                      ? 'var(--desk-accent-soft)'
+                                      : 'var(--desk-bg-control)',
                                 }
                           }
                         >
-                          {renderSpotlightIcon(item)}
+                          {renderSpotlightIcon(item, selected)}
                         </div>
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-2 min-w-0">
-                            <span className={`${item.isCalc ? 'text-base font-semibold tabular-nums' : 'text-sm font-medium'} truncate`}>
+                            <span className={`${item.isCalc ? 'text-[15px] font-semibold tabular-nums' : 'text-[13px] font-medium'} truncate`}>
                               {item.title}
                             </span>
                             {item.badge && (
                               <span
-                                className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
-                                style={{ background: 'rgba(148,163,184,0.18)', color: 'var(--desk-text-secondary)' }}
+                                className="desk-chip shrink-0"
+                                style={
+                                  selected
+                                    ? { background: tintOnAccent, color: onAccent }
+                                    : undefined
+                                }
                               >
                                 {item.badge}
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+                          <div
+                            className="text-[11px] truncate"
+                            style={{ color: selected ? dimOnAccent : 'var(--desk-text-secondary)' }}
+                          >
                             {item.subtitle}
                           </div>
                         </div>
                         <span
-                          className="text-[10px] px-2 py-0.5 rounded-full shrink-0"
-                          style={{ background: 'rgba(148,163,184,0.12)', color: 'var(--desk-text-secondary)' }}
+                          className="desk-chip shrink-0"
+                          style={selected ? { background: tintOnAccent, color: onAccent } : undefined}
                         >
                           {item.category}
                         </span>
-                        {selected && <ArrowRight size={13} style={{ color: 'var(--desk-accent)' }} />}
+                        {selected && <ArrowRight size={13} style={{ color: onAccent }} className="shrink-0" />}
                       </button>
                     )
                   })
@@ -594,10 +600,15 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
             )}
 
             <div
-              className="flex items-center justify-between px-4 py-1.5 text-[10px] border-t"
-              style={{ borderColor: 'var(--desk-border)', color: 'var(--desk-text-secondary)' }}
+              className="flex items-center justify-between px-4 py-1.5 text-[11px]"
+              style={{ borderTop: '1px solid var(--desk-separator)', color: 'var(--desk-text-secondary)' }}
             >
-              <span>↵ 打开 · ↑↓ 选择 · Ctrl+↵ 与智体对话 · Esc 关闭</span>
+              <span className="flex items-center gap-1.5">
+                <kbd className="desk-kbd">↵</kbd> 打开
+                <kbd className="desk-kbd ml-1">↑↓</kbd> 选择
+                <kbd className="desk-kbd ml-1">Ctrl+↵</kbd> 与智体对话
+                <kbd className="desk-kbd ml-1">Esc</kbd> 关闭
+              </span>
               {layoutMode === 'tiling' && <span>平铺模式</span>}
             </div>
           </>

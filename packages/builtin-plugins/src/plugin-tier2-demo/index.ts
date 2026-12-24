@@ -64,34 +64,34 @@ export default function Tier2MonitorWidget({ props, sdk }: { props: Record<strin
         </div>
         <span style={{
           fontSize: 10, fontWeight: 700, padding: '2px 7px', borderRadius: 99,
-          background: 'rgba(167, 139, 250, 0.2)', color: accent,
+          background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)',
         }}>独立进程</span>
       </div>
 
       <div style={{
         display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8,
       }}>
-        <div style={{ border: '1px solid var(--desk-border)', borderRadius: 10, padding: 10, background: 'rgba(2,6,23,0.28)' }}>
+        <div style={{ border: '1px solid var(--desk-border)', borderRadius: 'var(--desk-radius-sm)', padding: 10, background: 'var(--desk-bg-control)' }}>
           <div style={{ fontSize: 10, color: 'var(--desk-text-secondary)' }}>渲染进程心跳</div>
           <div style={{ fontSize: 22, fontWeight: 700, fontVariantNumeric: 'tabular-nums', marginTop: 2 }}>{ticks}</div>
         </div>
-        <div style={{ border: '1px solid var(--desk-border)', borderRadius: 10, padding: 10, background: 'rgba(2,6,23,0.28)' }}>
+        <div style={{ border: '1px solid var(--desk-border)', borderRadius: 'var(--desk-radius-sm)', padding: 10, background: 'var(--desk-bg-control)' }}>
           <div style={{ fontSize: 10, color: 'var(--desk-text-secondary)' }}>Worker 子进程</div>
           <div style={{ fontSize: 22, fontWeight: 700, fontVariantNumeric: 'tabular-nums', marginTop: 2 }}>{workerBeat}</div>
         </div>
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--desk-text-secondary)', fontSize: 11 }}>
-        <Activity size={13} style={{ color: '#4ade80' }} />
+        <Activity size={13} style={{ color: 'var(--desk-success)' }} />
         <span>主画布与当前挂件物理隔离，卡死不拖垮桌面</span>
       </div>
 
       <button
         onClick={simulateFreeze}
         style={{
-          marginTop: 'auto', border: '1px solid rgba(248, 113, 113, 0.45)',
-          background: 'rgba(127, 29, 29, 0.35)', color: '#fecaca',
-          borderRadius: 10, padding: '8px 12px', cursor: 'pointer',
+          marginTop: 'auto', border: '1px solid transparent',
+          background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)',
+          borderRadius: 'var(--desk-radius-sm)', padding: '8px 12px', cursor: 'pointer',
           display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, fontWeight: 600,
         }}
       >

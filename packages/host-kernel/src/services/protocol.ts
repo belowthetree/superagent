@@ -95,18 +95,32 @@ export function buildPluginIndexHtml(pluginId: string): string {
   <title>${pluginId}</title>
   <style>
     :root {
-      --desk-bg-surface: rgba(15, 23, 42, 0.58);
-      --desk-bg-surface-strong: rgba(15, 23, 42, 0.84);
-      --desk-blur: 18px;
-      --desk-radius: 16px;
-      --desk-border: rgba(148, 163, 184, 0.2);
-      --desk-border-active: rgba(56, 189, 248, 0.72);
-      --desk-text-primary: #f1f5f9;
-      --desk-text-secondary: #94a3b8;
-      --desk-accent: #38bdf8;
-      --desk-accent-soft: rgba(56, 189, 248, 0.16);
-      --desk-shadow: 0 16px 40px rgba(2, 6, 23, 0.45);
-      --desk-font-family: "Segoe UI", system-ui, sans-serif;
+      --desk-bg-surface: rgba(40, 40, 44, 0.62);
+      --desk-bg-surface-strong: rgba(34, 34, 37, 0.78);
+      --desk-bg-control: rgba(255, 255, 255, 0.10);
+      --desk-bg-hover: rgba(255, 255, 255, 0.08);
+      --desk-bg-active: rgba(255, 255, 255, 0.14);
+      --desk-bg-raised: rgba(255, 255, 255, 0.22);
+      --desk-scrim: rgba(0, 0, 0, 0.42);
+      --desk-blur: 30px;
+      --desk-radius: 12px;
+      --desk-radius-sm: 7px;
+      --desk-border: rgba(255, 255, 255, 0.12);
+      --desk-border-active: rgba(10, 132, 255, 0.9);
+      --desk-separator: rgba(255, 255, 255, 0.10);
+      --desk-text-primary: #f5f5f7;
+      --desk-text-secondary: rgba(235, 235, 245, 0.6);
+      --desk-text-on-accent: #ffffff;
+      --desk-accent: #0a84ff;
+      --desk-accent-soft: rgba(10, 132, 255, 0.2);
+      --desk-danger: #ff453a;
+      --desk-danger-soft: rgba(255, 69, 58, 0.18);
+      --desk-warning: #ffd60a;
+      --desk-warning-soft: rgba(255, 214, 10, 0.16);
+      --desk-success: #30d158;
+      --desk-success-soft: rgba(48, 209, 88, 0.16);
+      --desk-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(0, 0, 0, 0.6);
+      --desk-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     }
     * { box-sizing: border-box; }
     html, body, #root {
@@ -119,13 +133,22 @@ export function buildPluginIndexHtml(pluginId: string): string {
       color: var(--desk-text-primary);
       font-family: var(--desk-font-family);
       -webkit-font-smoothing: antialiased;
+      accent-color: var(--desk-accent);
     }
     button, input, textarea, select {
       font-family: inherit;
     }
-    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
     ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.3); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb {
+      background-color: transparent;
+      border: 3px solid transparent;
+      border-radius: 999px;
+      background-clip: content-box;
+    }
+    *:hover::-webkit-scrollbar-thumb {
+      background-color: color-mix(in srgb, var(--desk-text-secondary) 45%, transparent);
+    }
   </style>
   <script>
     (function () {

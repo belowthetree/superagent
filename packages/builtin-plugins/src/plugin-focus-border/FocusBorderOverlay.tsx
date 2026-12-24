@@ -30,12 +30,15 @@ export const FocusBorderOverlay: React.FC<{ state: FocusBorderState }> = ({ stat
           width,
           height,
           boxSizing: 'border-box',
-          borderRadius: state.isMaximized ? 0 : 8,
-          border: '2px solid var(--desk-accent)',
+          borderRadius: state.isMaximized ? 0 : 10,
+          // macOS focus ring, sized to stay readable over busy window content: a solid
+          // 2px accent ring plus a soft halo, no hard border.
           boxShadow:
-            '0 0 0 1px rgba(255,255,255,0.14) inset, 0 0 14px var(--desk-accent-soft), 0 0 4px var(--desk-accent)',
+            '0 0 0 2px var(--desk-accent), 0 0 0 6px color-mix(in srgb, var(--desk-accent) 36%, transparent)',
+          // 90ms on purpose: the border must keep up with the window it tracks, so it stays
+          // faster than --desk-duration-fast while sharing the shell easing curve.
           transition: shouldTransition
-            ? 'left 90ms cubic-bezier(0.2, 0.9, 0.2, 1), top 90ms cubic-bezier(0.2, 0.9, 0.2, 1), width 90ms cubic-bezier(0.2, 0.9, 0.2, 1), height 90ms cubic-bezier(0.2, 0.9, 0.2, 1)'
+            ? 'left 90ms var(--desk-ease-out), top 90ms var(--desk-ease-out), width 90ms var(--desk-ease-out), height 90ms var(--desk-ease-out)'
             : 'none',
         }}
       />

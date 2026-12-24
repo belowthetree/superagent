@@ -73,6 +73,12 @@ function resolveUserdataDir(): string {
 }
 
 const TOPBAR_HEIGHT = 40
+/**
+ * Grace period between "overlay starts closing" and hiding the overlay window, so the
+ * renderer's exit animation can finish. Keep it above `MOTION_EXIT_MS` (140ms) in
+ * builtin-plugins `motion.ts` with enough slack for the close broadcast to arrive.
+ */
+const OVERLAY_EXIT_GRACE_MS = 180
 let lastPrimaryDisplayKey = ''
 
 let desktopWindow: BrowserWindow | null = null
@@ -92,6 +98,7 @@ let currentTheme: ThemeTokens = THEME_PRESETS['glass-dark']
 let occupiedRects: Array<{ id: string; rect: PluginRect }> = []
 let lastRecoverySnapshot: RecoverySnapshot | null = null
 let overlayInteractive = false
+let overlayHideTimer: NodeJS.Timeout | null = null
 let activeOverlayView: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null = null
 let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
@@ -440,6 +447,28 @@ function createOverlayWindow(): BrowserWindow {
   return win
 }
 
+function clearOverlayHideTimer(): void {
+  if (overlayHideTimer) {
+    clearTimeout(overlayHideTimer)
+    overlayHideTimer = null
+  }
+}
+
+/**
+ * Hide the overlay window only after the renderer finished its exit animation
+ * (`MOTION_EXIT_MS` in builtin-plugins `motion.ts`, plus IPC latency for the close broadcast).
+ */
+function scheduleOverlayHide(): void {
+  clearOverlayHideTimer()
+  overlayHideTimer = setTimeout(() => {
+    overlayHideTimer = null
+    if (!overlayWindow || overlayWindow.isDestroyed()) return
+    // The window was re-used (new view / passive snap or focus overlay) while the animation played.
+    if (overlayInteractive || passiveOverlayVisible || activeOverlayView || panicActive) return
+    overlayWindow.hide()
+  }, OVERLAY_EXIT_GRACE_MS)
+}
+
 function syncPassiveOverlayVisibility(): void {
   if (
     activeOverlayView ||
@@ -454,6 +483,7 @@ function syncPassiveOverlayVisibility(): void {
   const shouldShow = currentSnapActive || currentFocusBorderActive
   if (shouldShow && !passiveOverlayVisible) {
     passiveOverlayVisible = true
+    clearOverlayHideTimer()
     overlayWindow.setIgnoreMouseEvents(true, { forward: false })
     overlayWindow.showInactive()
     hostCtx?.get('wm')?.scheduleFocusBorderSettle(20)
@@ -483,6 +513,7 @@ function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
   if (!overlayWindow || overlayWindow.isDestroyed()) return
   if (interactive) {
     passiveOverlayVisible = false
+    clearOverlayHideTimer()
     overlayWindow.setIgnoreMouseEvents(false)
     if (!isSmokeTest) {
       if (shouldFocus) {
@@ -504,7 +535,8 @@ function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
       if (overlayWindow.isFocused()) {
         overlayWindow.blur()
       }
-      overlayWindow.hide()
+      // Input is already click-through; keep the window visible for the exit animation.
+      scheduleOverlayHide()
     }
   }
 }
@@ -616,6 +648,7 @@ function activatePanicHatch(): void {
       topbarWindow.hide()
     }
     if (overlayWindow && !overlayWindow.isDestroyed()) {
+      clearOverlayHideTimer()
       overlayWindow.setIgnoreMouseEvents(true, { forward: true })
       overlayWindow.hide()
     }

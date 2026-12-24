@@ -144,30 +144,36 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
 
   if (plugin.status === 'error' || plugin.status === 'circuit-broken') {
     return (
-      <div className="w-full h-full flex flex-col items-center justify-center p-4 gap-3 text-center text-xs bg-red-950/35">
-        <AlertTriangle size={24} className="text-red-400" />
-        <div className="font-semibold text-red-200">
+      <div
+        className="w-full h-full flex flex-col items-center justify-center p-4 gap-3 text-center text-xs"
+        style={{ background: 'var(--desk-danger-soft)' }}
+      >
+        <AlertTriangle size={24} style={{ color: 'var(--desk-danger)' }} />
+        <div className="font-semibold" style={{ color: 'var(--desk-danger)' }}>
           {plugin.status === 'circuit-broken' ? '插件已熔断隔离' : '插件渲染出错'}
         </div>
-        <div className="text-[11px] opacity-80 max-w-full break-words line-clamp-3">
+        <div
+          className="text-[11px] max-w-full break-words line-clamp-3"
+          style={{ color: 'var(--desk-text-secondary)' }}
+        >
           {plugin.lastError || plugin.circuitBrokenReason || '未知错误'}
         </div>
         <div className="flex items-center gap-2 flex-wrap justify-center">
           <button
             onClick={() => onAiRepair(plugin.manifest.id, plugin.lastError || '插件异常')}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/25 text-sky-200 border border-sky-400/40 cursor-pointer"
+            className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
           >
             <Wand2 size={12} /> AI 修复
           </button>
           <button
             onClick={() => onRestart(plugin.manifest.id)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 border border-white/20 cursor-pointer"
+            className="desk-btn desk-btn-sm desk-pressable"
           >
             <RotateCcw size={12} /> 重启
           </button>
           <button
             onClick={() => onDestroy(plugin.manifest.id)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-500/25 text-red-200 border border-red-400/40 cursor-pointer"
+            className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
           >
             <Trash2 size={12} /> 销毁
           </button>

@@ -77,7 +77,7 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
         <span style={{ fontSize: 11, color: 'var(--desk-text-secondary)' }}>{dateStr}</span>
       </div>
 
-      <div style={{ height: 1, background: 'var(--desk-border)' }} />
+      <div style={{ height: 1, background: 'var(--desk-separator)' }} />
 
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6, minHeight: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11, color: 'var(--desk-text-secondary)' }}>
@@ -85,7 +85,7 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
             <StickyNote size={12} style={{ color: accent }} /> {noteTitle}
           </span>
           {savedTip && (
-            <span style={{ display: 'flex', alignItems: 'center', gap: 3, color: '#4ade80' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 3, color: 'var(--desk-success)' }}>
               <Save size={11} /> 已保存
             </span>
           )}
@@ -95,9 +95,9 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
           onChange={(e) => persistNote(e.target.value)}
           placeholder="在此写下速记，内容会通过 sandbox storage 自动持久化..."
           style={{
-            flex: 1, resize: 'none', borderRadius: 10, padding: 10,
+            flex: 1, resize: 'none', borderRadius: 'var(--desk-radius-sm)', padding: 10,
             border: '1px solid var(--desk-border)',
-            background: 'rgba(2, 6, 23, 0.24)',
+            background: 'var(--desk-bg-control)',
             color: 'var(--desk-text-primary)',
             fontSize, lineHeight: 1.55, outline: 'none',
           }}

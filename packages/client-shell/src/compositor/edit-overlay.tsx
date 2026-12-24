@@ -11,7 +11,6 @@ import {
   LayoutGrid,
   Move,
   Maximize2,
-  ChevronDown,
   Plus,
 } from 'lucide-react'
 import {
@@ -25,6 +24,7 @@ import {
   type ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
+import { motionClass } from '@superagent/builtin-plugins/client'
 
 interface EditInspectorProps {
   scene: SceneGraph
@@ -32,9 +32,11 @@ interface EditInspectorProps {
   selectedNode: SceneNode | null
   selectedPlugin: PluginRuntimeState | null
   rpc: HostRpcService
+  /** Play the exit animation; the owner keeps rendering the inspector until it is over. */
+  exiting?: boolean
   onClose: () => void
   onChangeLayoutMode: (mode: string) => void
-  onSetThemePreset: (preset: ThemePresetId) => void
+  onSetThemePreset: (presetId: ThemePresetId) => void
   onUpdateThemeToken: (key: keyof ThemeTokens, value: string) => void
   onUpdateNodeProp: (nodeId: string, key: string, value: unknown) => void
   onUpdateNode: (nodeId: string, patch: Partial<SceneNode>) => void
@@ -45,10 +47,8 @@ interface EditInspectorProps {
 }
 
 const PRESET_LIST: Array<{ id: ThemePresetId; name: string }> = [
-  { id: 'glass-dark', name: '深色毛玻璃' },
-  { id: 'glass-light', name: '浅色毛玻璃' },
-  { id: 'pixel-retro', name: '像素复古' },
-  { id: 'cyber-neon', name: '赛博霓虹' },
+  { id: 'glass-dark', name: '深色' },
+  { id: 'glass-light', name: '浅色' },
 ]
 
 const DEFAULT_LAYOUT_MODES: Array<{ id: string; label: string }> = [
@@ -58,12 +58,69 @@ const DEFAULT_LAYOUT_MODES: Array<{ id: string; label: string }> = [
   { id: 'monocle', label: '单窗堆叠' },
 ]
 
+const LAYOUT_ICONS: Record<string, React.ComponentType<{ size?: number }>> = {
+  free: Move,
+  tiling: Columns2,
+  grid: LayoutGrid,
+  monocle: Maximize2,
+}
+
+type IconComponent = React.ComponentType<{ size?: number }>
+
+interface SegmentItem {
+  id: string
+  label: string
+  Icon?: IconComponent
+  /** Show the label next to the icon; otherwise the segment is icon-only. */
+  showLabel?: boolean
+}
+
+const Segmented: React.FC<{
+  items: SegmentItem[]
+  value: string
+  onChange: (id: string) => void
+  ariaLabel: string
+  /** Stretch the track to the full width and give every segment an equal share. */
+  fill?: boolean
+}> = ({ items, value, onChange, ariaLabel, fill = false }) => (
+  <div className={`desk-segmented ${fill ? 'w-full' : ''}`} role="group" aria-label={ariaLabel}>
+    {items.map(({ id, label, Icon, showLabel }) => (
+      <button
+        key={id}
+        onClick={() => onChange(id)}
+        data-active={value === id}
+        aria-pressed={value === id}
+        aria-label={label}
+        className={`desk-segmented-item desk-item ${fill ? 'flex-1' : ''}`}
+        title={label}
+      >
+        {Icon && <Icon size={12} />}
+        {showLabel && <span>{label}</span>}
+      </button>
+    ))}
+  </div>
+)
+
+const Row: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
+  <div className="flex items-center justify-between gap-3 min-h-[28px]">
+    <span className="text-[12px]">{label}</span>
+    {children}
+  </div>
+)
+
+const optionStyle: React.CSSProperties = {
+  background: 'var(--desk-bg-surface-strong)',
+  color: 'var(--desk-text-primary)',
+}
+
+/** macOS-style inspector: translucent sidebar, segmented tabs, grouped rows. */
 export const EditInspector: React.FC<EditInspectorProps> = ({
   scene,
   plugins,
   selectedNode,
   selectedPlugin,
   rpc,
+  exiting = false,
   onClose,
   onChangeLayoutMode,
   onSetThemePreset,
@@ -163,104 +220,66 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 
   const widgetPlugins = plugins.filter((p) => p.manifest.tier === 1 || p.manifest.tier === 2)
   const schemaEntries = Object.entries(selectedPlugin?.manifest.propsSchema ?? {})
-  const isLightTheme = scene.theme.presetId === 'glass-light'
-  const selectBg = isLightTheme ? '#f8fafc' : '#0f172a'
-  const selectColor = isLightTheme ? '#0f172a' : '#f1f5f9'
   const activeLayoutLabel = layoutModes.find((m) => m.id === scene.layoutMode)?.label ?? '自由窗口'
 
   return (
     <aside
-      className="fixed top-14 right-3 bottom-3 w-[320px] flex flex-col overflow-hidden select-none"
-      style={{
-        zIndex: 880,
-        background: 'var(--desk-bg-surface-strong)',
-        backdropFilter: 'blur(var(--desk-blur))',
-        WebkitBackdropFilter: 'blur(var(--desk-blur))',
-        border: '1px solid var(--desk-border-active)',
-        borderRadius: 'var(--desk-radius)',
-        boxShadow: 'var(--desk-shadow)',
-        color: 'var(--desk-text-primary)',
-      }}
+      className={`fixed top-14 right-3 bottom-3 w-[320px] flex flex-col overflow-hidden select-none desk-material-strong ${motionClass(exiting, 'panel')}`}
+      style={{ zIndex: 880, pointerEvents: exiting ? 'none' : undefined }}
     >
-      <div className="flex items-center justify-between px-4 py-3 border-b" style={{ borderColor: 'var(--desk-border)' }}>
-        <div>
-          <div className="text-xs font-bold">自由编辑检查器 (Alt + E)</div>
-          <div className="text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
+      <div
+        className="flex items-center justify-between px-4 py-3"
+        style={{ borderBottom: '1px solid var(--desk-separator)' }}
+      >
+        <div className="min-w-0">
+          <div className="desk-title truncate">自由编辑检查器 (Alt + E)</div>
+          <div className="text-[11px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
             {selectedPlugin ? `已选中：${selectedPlugin.manifest.name}` : '点击桌面挂件编辑参数'}
           </div>
         </div>
-        <button onClick={onClose} className="p-1 rounded-md opacity-70 hover:opacity-100 cursor-pointer">
-          <X size={15} />
+        <button
+          onClick={onClose}
+          className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable shrink-0"
+          title="完成编辑"
+          aria-label="完成编辑"
+        >
+          <X size={14} />
         </button>
       </div>
 
-      {/* Layout Mode dropdown */}
-      <div className="px-4 py-2.5 border-b flex items-center justify-between gap-2" style={{ borderColor: 'var(--desk-border)' }}>
-        <span className="text-[11px] shrink-0" style={{ color: 'var(--desk-text-secondary)' }}>
-          窗口布局模式
+      {/* Layout Mode */}
+      <div
+        className="px-4 py-2.5 flex items-center justify-between gap-2"
+        style={{ borderBottom: '1px solid var(--desk-separator)' }}
+      >
+        <span className="text-[12px] truncate" title={activeLayoutLabel}>
+          挂件布局 · {activeLayoutLabel}
         </span>
-        <div
-          className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] hover:brightness-110 focus-within:ring-1 focus-within:ring-[var(--desk-accent)]"
-          style={{
-            background: scene.layoutMode !== 'free' ? 'var(--desk-accent-soft)' : 'rgba(148,163,184,0.08)',
-            border: `1px solid ${scene.layoutMode !== 'free' ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
-            color: scene.layoutMode !== 'free' ? 'var(--desk-accent)' : 'var(--desk-text-primary)',
-          }}
-        >
-          <span className="pointer-events-none flex items-center gap-1.5">
-            {scene.layoutMode === 'grid' && <LayoutGrid size={12} />}
-            {scene.layoutMode === 'free' && <Move size={12} />}
-            {scene.layoutMode === 'tiling' && <Columns2 size={12} />}
-            {scene.layoutMode === 'monocle' && <Maximize2 size={12} />}
-            <span>{activeLayoutLabel}</span>
-            <ChevronDown size={11} className="opacity-70 shrink-0" />
-          </span>
-          <select
-            aria-label="窗口布局模式"
-            value={scene.layoutMode}
-            onChange={(e) => onChangeLayoutMode(e.target.value as LayoutMode)}
-            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-            style={{
-              colorScheme: isLightTheme ? 'light' : 'dark',
-              backgroundColor: selectBg,
-              color: selectColor,
-            }}
-          >
-            {layoutModes.map((m) => (
-              <option
-                key={m.id}
-                value={m.id}
-                style={{ backgroundColor: selectBg, color: selectColor }}
-              >
-                {m.label}
-              </option>
-            ))}
-          </select>
-        </div>
+        <Segmented
+          ariaLabel="挂件布局模式"
+          value={scene.layoutMode}
+          onChange={(id) => onChangeLayoutMode(id as LayoutMode)}
+          items={layoutModes.map((m) => ({
+            id: m.id,
+            label: m.label,
+            Icon: LAYOUT_ICONS[m.id] ?? LayoutGrid,
+          }))}
+        />
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b px-3 pt-2 gap-1" style={{ borderColor: 'var(--desk-border)' }}>
-        {([
-          { id: 'props', label: '参数面板', Icon: Sliders },
-          { id: 'theme', label: '全局换肤', Icon: Palette },
-          { id: 'info', label: '插件信息', Icon: Info },
-        ] as const).map(({ id, label, Icon }) => {
-          const active = tab === id
-          return (
-            <button
-              key={id}
-              onClick={() => setTab(id)}
-              className="flex-1 flex items-center justify-center gap-1 py-1.5 text-[11px] border-b-2 cursor-pointer"
-              style={{
-                borderColor: active ? 'var(--desk-accent)' : 'transparent',
-                color: active ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
-              }}
-            >
-              <Icon size={12} /> {label}
-            </button>
-          )
-        })}
+      <div className="px-4 pt-3">
+        <Segmented
+          ariaLabel="检查器标签页"
+          fill
+          value={tab}
+          onChange={(id) => setTab(id as 'props' | 'theme' | 'info')}
+          items={[
+            { id: 'props', label: '参数面板', Icon: Sliders, showLabel: true },
+            { id: 'theme', label: '全局换肤', Icon: Palette, showLabel: true },
+            { id: 'info', label: '插件信息', Icon: Info, showLabel: true },
+          ]}
+        />
       </div>
 
       {/* Body */}
@@ -285,22 +304,17 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                   {widgetPlugins.map((p) => {
                     const mounted = scene.nodes.some((n) => n.pluginId === p.manifest.id && n.visible)
                     return (
-                      <div
-                        key={p.manifest.id}
-                        className="flex items-center justify-between p-2 rounded-lg border"
-                        style={{ borderColor: 'var(--desk-border)', background: 'rgba(2,6,23,0.2)' }}
-                      >
-                        <div>
-                          <div className="font-medium">{p.manifest.name}</div>
-                          <div className="text-[10px] opacity-60">Tier {p.manifest.tier} · {p.manifest.id}</div>
+                      <div key={p.manifest.id} className="flex items-center justify-between p-2 rounded-lg desk-card">
+                        <div className="min-w-0">
+                          <div className="font-medium truncate">{p.manifest.name}</div>
+                          <div className="text-[10px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+                            Tier {p.manifest.tier} · {p.manifest.id}
+                          </div>
                         </div>
                         <button
                           onClick={() => onMountPlugin(p)}
-                          className="flex items-center gap-1 px-2 py-1 rounded-md text-[10px] cursor-pointer"
-                          style={{
-                            background: mounted ? 'rgba(148,163,184,0.12)' : 'var(--desk-accent-soft)',
-                            color: mounted ? 'var(--desk-text-secondary)' : 'var(--desk-accent)',
-                          }}
+                          className={`desk-btn desk-btn-sm desk-pressable shrink-0 ${mounted ? 'desk-btn-ghost' : 'desk-btn-primary'}`}
+                          disabled={mounted}
                         >
                           <Plus size={11} /> {mounted ? '已显示' : '挂载'}
                         </button>
@@ -308,35 +322,34 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                     )
                   })}
                 </div>
-                <button
-                  onClick={handleImportDeskp}
-                  className="mt-2 flex items-center justify-center gap-1.5 py-2 rounded-lg border cursor-pointer"
-                  style={{ borderColor: 'var(--desk-border)', background: 'rgba(148,163,184,0.08)' }}
-                >
+                <button onClick={handleImportDeskp} className="desk-btn desk-pressable mt-1">
                   <Upload size={13} /> 导入 .deskp 插件包
                 </button>
               </div>
             ) : (
               <>
-                <div className="flex items-center justify-between p-2.5 rounded-lg border" style={{ borderColor: 'var(--desk-border)' }}>
-                  <span className="text-[11px]">无边框融入壁纸 (frameless)</span>
-                  <input
-                    type="checkbox"
-                    checked={selectedNode.frameless}
-                    onChange={(e) => onUpdateNode(selectedNode.id, { frameless: e.target.checked })}
-                  />
-                </div>
-                <div className="flex items-center justify-between p-2.5 rounded-lg border" style={{ borderColor: 'var(--desk-border)' }}>
-                  <span className="text-[11px]">锁定位置与尺寸</span>
-                  <input
-                    type="checkbox"
-                    checked={selectedNode.locked}
-                    onChange={(e) => onUpdateNode(selectedNode.id, { locked: e.target.checked })}
-                  />
+                <div className="px-3 py-1.5 rounded-lg desk-card flex flex-col">
+                  <Row label="无边框融入壁纸 (frameless)">
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.frameless}
+                      onChange={(e) => onUpdateNode(selectedNode.id, { frameless: e.target.checked })}
+                    />
+                  </Row>
+                  <div className="h-px my-1" style={{ background: 'var(--desk-separator)' }} />
+                  <Row label="锁定位置与尺寸">
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.locked}
+                      onChange={(e) => onUpdateNode(selectedNode.id, { locked: e.target.checked })}
+                    />
+                  </Row>
                 </div>
 
                 {schemaEntries.length === 0 ? (
-                  <div className="text-[11px] opacity-65 py-4 text-center">该插件未声明 propsSchema 参数</div>
+                  <div className="text-[11px] py-4 text-center" style={{ color: 'var(--desk-text-secondary)' }}>
+                    该插件未声明 propsSchema 参数
+                  </div>
                 ) : (
                   schemaEntries.map(([key, field]) => {
                     const value = selectedNode.props[key] ?? field.default
@@ -344,15 +357,18 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                       <label key={key} className="flex flex-col gap-1.5">
                         <div className="flex items-center justify-between text-[11px]">
                           <span>{field.label}</span>
-                          {field.type === 'number' && <span className="opacity-65 tabular-nums">{String(value)}</span>}
+                          {field.type === 'number' && (
+                            <span className="tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
+                              {String(value)}
+                            </span>
+                          )}
                         </div>
                         {field.type === 'string' && (
                           <input
                             type="text"
                             value={String(value ?? '')}
                             onChange={(e) => onUpdateNodeProp(selectedNode.id, key, e.target.value)}
-                            className="rounded-lg px-2.5 py-1.5 border outline-none bg-black/25"
-                            style={{ borderColor: 'var(--desk-border)' }}
+                            className="desk-field"
                           />
                         )}
                         {field.type === 'number' && (
@@ -363,6 +379,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                             step={field.step ?? 1}
                             value={Number(value ?? 0)}
                             onChange={(e) => onUpdateNodeProp(selectedNode.id, key, Number(e.target.value))}
+                            className="w-full"
                           />
                         )}
                         {field.type === 'boolean' && (
@@ -378,18 +395,17 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                             type="color"
                             value={String(value || '#38bdf8')}
                             onChange={(e) => onUpdateNodeProp(selectedNode.id, key, e.target.value)}
-                            className="w-full h-8 rounded cursor-pointer bg-transparent border-0"
+                            className="w-full h-7 rounded cursor-pointer bg-transparent border-0"
                           />
                         )}
                         {field.type === 'select' && (
                           <select
                             value={String(value ?? '')}
                             onChange={(e) => onUpdateNodeProp(selectedNode.id, key, e.target.value)}
-                            className="rounded-lg px-2.5 py-1.5 border outline-none bg-slate-900"
-                            style={{ borderColor: 'var(--desk-border)' }}
+                            className="desk-field"
                           >
                             {(field.options ?? []).map((opt) => (
-                              <option key={opt} value={opt}>
+                              <option key={opt} value={opt} style={optionStyle}>
                                 {opt}
                               </option>
                             ))}
@@ -403,8 +419,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                 <button
                   onClick={() => onOpenAiModify(selectedPlugin.manifest.id)}
                   disabled={selectedPlugin.manifest.buildMode === 'prebuilt-bundle' && !hasEditableSource}
-                  className="mt-2 py-2 rounded-lg font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                  style={{ background: 'var(--desk-accent)', color: '#08101e' }}
+                  className="desk-btn desk-btn-primary desk-pressable mt-1"
                 >
                   {selectedPlugin.manifest.buildMode === 'prebuilt-bundle' && !hasEditableSource
                     ? '预构建插件无源码（不可 AI 魔改）'
@@ -420,87 +435,121 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
             <div className="grid grid-cols-2 gap-2">
               {PRESET_LIST.map((p) => {
                 const active = scene.theme.presetId === p.id
+                const preset = THEME_PRESETS[p.id]
                 return (
                   <button
                     key={p.id}
                     onClick={() => onSetThemePreset(p.id)}
-                    className="p-2.5 rounded-xl border text-left cursor-pointer transition"
+                    className="desk-item p-2 rounded-xl text-left cursor-pointer"
                     style={{
-                      borderColor: active ? 'var(--desk-border-active)' : 'var(--desk-border)',
-                      background: THEME_PRESETS[p.id]['--desk-bg-surface'],
-                      color: THEME_PRESETS[p.id]['--desk-text-primary'],
+                      border: `1.5px solid ${active ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
+                      background: 'var(--desk-bg-control)',
                     }}
                   >
-                    <div className="font-semibold text-[11px]">{p.name}</div>
+                    {/* Miniature of the preset: wallpaper, a window, and the accent dot. */}
                     <div
-                      className="w-full h-1.5 rounded-full mt-2"
-                      style={{ background: THEME_PRESETS[p.id]['--desk-accent'] }}
-                    />
+                      className="w-full h-14 rounded-lg overflow-hidden relative"
+                      style={{ background: preset['--desk-bg-wallpaper'] }}
+                    >
+                      <div
+                        className="absolute left-2 right-2 bottom-2 h-6 rounded-[5px]"
+                        style={{
+                          background: preset['--desk-bg-surface-strong'],
+                          boxShadow: `0 0 0 0.5px ${preset['--desk-border']}`,
+                        }}
+                      />
+                      <div
+                        className="absolute left-3 bottom-3.5 w-2 h-2 rounded-full"
+                        style={{ background: preset['--desk-accent'] }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between mt-1.5 px-0.5">
+                      <span className="text-[12px] font-medium">{p.name}</span>
+                      {active && <Check size={12} style={{ color: 'var(--desk-accent)' }} />}
+                    </div>
                   </button>
                 )
               })}
             </div>
 
-            <label className="flex flex-col gap-1">
-              <div className="flex justify-between text-[11px]">
-                <span>强调色 (--desk-accent)</span>
-              </div>
-              <input
-                type="color"
-                value={scene.theme['--desk-accent'].startsWith('#') ? scene.theme['--desk-accent'] : '#38bdf8'}
-                onChange={(e) => onUpdateThemeToken('--desk-accent', e.target.value)}
-                className="w-full h-8 rounded cursor-pointer bg-transparent"
-              />
-            </label>
+            <div className="px-3 py-2 rounded-lg desk-card flex flex-col gap-2">
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px]">强调色 (--desk-accent)</span>
+                <input
+                  type="color"
+                  value={scene.theme['--desk-accent'].startsWith('#') ? scene.theme['--desk-accent'] : '#0a84ff'}
+                  onChange={(e) => onUpdateThemeToken('--desk-accent', e.target.value)}
+                  className="w-full h-7 rounded cursor-pointer bg-transparent border-0"
+                />
+              </label>
 
-            <label className="flex flex-col gap-1">
-              <div className="flex justify-between text-[11px]">
-                <span>毛玻璃模糊 (--desk-blur)</span>
-                <span>{scene.theme['--desk-blur']}</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={32}
-                value={parseInt(scene.theme['--desk-blur'], 10) || 0}
-                onChange={(e) => onUpdateThemeToken('--desk-blur', `${e.target.value}px`)}
-              />
-            </label>
+              <label className="flex flex-col gap-1">
+                <div className="flex justify-between text-[11px]">
+                  <span>毛玻璃模糊 (--desk-blur)</span>
+                  <span className="tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
+                    {scene.theme['--desk-blur']}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={40}
+                  value={parseInt(scene.theme['--desk-blur'], 10) || 0}
+                  onChange={(e) => onUpdateThemeToken('--desk-blur', `${e.target.value}px`)}
+                />
+              </label>
 
-            <label className="flex flex-col gap-1">
-              <div className="flex justify-between text-[11px]">
-                <span>圆角半径 (--desk-radius)</span>
-                <span>{scene.theme['--desk-radius']}</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={28}
-                value={parseInt(scene.theme['--desk-radius'], 10) || 0}
-                onChange={(e) => onUpdateThemeToken('--desk-radius', `${e.target.value}px`)}
-              />
-            </label>
+              <label className="flex flex-col gap-1">
+                <div className="flex justify-between text-[11px]">
+                  <span>圆角半径 (--desk-radius)</span>
+                  <span className="tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
+                    {scene.theme['--desk-radius']}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={24}
+                  value={parseInt(scene.theme['--desk-radius'], 10) || 0}
+                  onChange={(e) => onUpdateThemeToken('--desk-radius', `${e.target.value}px`)}
+                />
+              </label>
+            </div>
 
-            <div className="pt-2 border-t flex flex-col gap-2" style={{ borderColor: 'var(--desk-border)' }}>
-              <div className="text-[11px] font-semibold">动态壁纸设置</div>
+            <div className="flex flex-col gap-2">
+              <div className="desk-label">动态壁纸</div>
               <select
                 value={String(scene.wallpaperProps.style ?? 'aurora')}
                 onChange={(e) => onUpdateWallpaperProps({ style: e.target.value })}
-                className="rounded-lg px-2.5 py-1.5 border outline-none bg-slate-900"
-                style={{ borderColor: 'var(--desk-border)' }}
+                className="desk-field"
               >
-                <option value="aurora">极光流动 (Aurora)</option>
-                <option value="mesh">柔和渐变 (Mesh)</option>
-                <option value="solid">纯净底色 (Solid)</option>
+                <option value="aurora" style={optionStyle}>
+                  极光流动 (Aurora)
+                </option>
+                <option value="mesh" style={optionStyle}>
+                  柔和渐变 (Mesh)
+                </option>
+                <option value="solid" style={optionStyle}>
+                  纯净底色 (Solid)
+                </option>
               </select>
-              <label className="flex items-center justify-between text-[11px]">
-                <span>常显背景微网格</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(scene.wallpaperProps.showGridLines)}
-                  onChange={(e) => onUpdateWallpaperProps({ showGridLines: e.target.checked })}
-                />
-              </label>
+              <div className="px-3 py-1.5 rounded-lg desk-card flex flex-col">
+                <Row label="常显背景微网格">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(scene.wallpaperProps.showGridLines)}
+                    onChange={(e) => onUpdateWallpaperProps({ showGridLines: e.target.checked })}
+                  />
+                </Row>
+                <div className="h-px my-1" style={{ background: 'var(--desk-separator)' }} />
+                <Row label="极光缓慢漂移（关闭可降低 GPU 占用）">
+                  <input
+                    type="checkbox"
+                    checked={scene.wallpaperProps.motion !== false}
+                    onChange={(e) => onUpdateWallpaperProps({ motion: e.target.checked })}
+                  />
+                </Row>
+              </div>
             </div>
           </div>
         )}
@@ -508,47 +557,51 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
         {tab === 'info' && (
           <div className="flex flex-col gap-3">
             {!selectedPlugin || !selectedNode ? (
-              <div className="text-[11px] opacity-65 text-center py-6">请先选中一个挂件</div>
+              <div className="text-[11px] text-center py-6" style={{ color: 'var(--desk-text-secondary)' }}>
+                请先选中一个挂件
+              </div>
             ) : (
               <>
-                <div className="p-3 rounded-xl border flex flex-col gap-1 text-[11px]" style={{ borderColor: 'var(--desk-border)' }}>
+                <div className="p-3 rounded-xl desk-card flex flex-col gap-1 text-[11px]">
                   <div className="flex items-center justify-between gap-2">
-                    <span><strong>ID:</strong> {selectedPlugin.manifest.id}</span>
+                    <span className="truncate">
+                      <strong>ID:</strong> {selectedPlugin.manifest.id}
+                    </span>
                     <span
-                      className="text-[9px] px-1.5 py-0.5 rounded-full shrink-0"
-                      style={{
-                        background:
-                          selectedPlugin.manifest.buildMode === 'prebuilt-bundle'
-                            ? 'rgba(56,189,248,0.18)'
-                            : 'rgba(148,163,184,0.15)',
-                        color:
-                          selectedPlugin.manifest.buildMode === 'prebuilt-bundle'
-                            ? 'var(--desk-accent)'
-                            : 'var(--desk-text-secondary)',
-                      }}
+                      className={`desk-chip shrink-0 ${selectedPlugin.manifest.buildMode === 'prebuilt-bundle' ? 'desk-chip-accent' : ''}`}
                     >
                       {selectedPlugin.manifest.buildMode === 'prebuilt-bundle' ? '预构建 Bundle' : '源码 JIT'}
                     </span>
                   </div>
-                  <div><strong>版本:</strong> v{selectedPlugin.manifest.version} · Tier {selectedPlugin.manifest.tier}</div>
+                  <div>
+                    <strong>版本:</strong> v{selectedPlugin.manifest.version} · Tier {selectedPlugin.manifest.tier}
+                  </div>
                   {selectedPlugin.manifest.engines && (
                     <div>
-                      <strong>兼容宿主:</strong> {selectedPlugin.manifest.engines.superagent} (SDK v{selectedPlugin.manifest.engines.sdkProtocol})
+                      <strong>兼容宿主:</strong> {selectedPlugin.manifest.engines.superagent} (SDK v
+                      {selectedPlugin.manifest.engines.sdkProtocol})
                     </div>
                   )}
-                  <div><strong>坐标:</strong> x={Math.round(selectedNode.x)}, y={Math.round(selectedNode.y)}, {Math.round(selectedNode.w)}×{Math.round(selectedNode.h)}</div>
-                  <div><strong>来源:</strong> {selectedPlugin.source === 'builtin' ? '官方内置' : 'AI / 动态插件'}</div>
+                  <div>
+                    <strong>坐标:</strong> x={Math.round(selectedNode.x)}, y={Math.round(selectedNode.y)},{' '}
+                    {Math.round(selectedNode.w)}×{Math.round(selectedNode.h)}
+                  </div>
+                  <div>
+                    <strong>来源:</strong> {selectedPlugin.source === 'builtin' ? '官方内置' : 'AI / 动态插件'}
+                  </div>
                 </div>
 
                 {selectedPlugin.manifest.bundledDependencies &&
                   Object.keys(selectedPlugin.manifest.bundledDependencies).length > 0 && (
                     <div>
-                      <div className="text-[11px] font-semibold mb-1.5">已预打包依赖</div>
-                      <div className="p-2 rounded-lg border font-mono text-[10px] flex flex-col gap-0.5" style={{ borderColor: 'var(--desk-border)', background: 'rgba(2,6,23,0.25)' }}>
+                      <div className="desk-label mb-1.5">已预打包依赖</div>
+                      <div className="p-2 rounded-lg desk-card font-mono text-[10px] flex flex-col gap-0.5">
                         {Object.entries(selectedPlugin.manifest.bundledDependencies).map(([dep, ver]) => (
                           <div key={dep} className="flex justify-between gap-2">
                             <span className="truncate">{dep}</span>
-                            <span className="opacity-65 shrink-0">{ver}</span>
+                            <span className="shrink-0" style={{ color: 'var(--desk-text-secondary)' }}>
+                              {ver}
+                            </span>
                           </div>
                         ))}
                       </div>
@@ -558,15 +611,11 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                 {selectedPlugin.manifest.requires &&
                   Object.keys(selectedPlugin.manifest.requires).length > 0 && (
                     <div>
-                      <div className="text-[11px] font-semibold mb-1.5">前置能力 / 插件依赖</div>
+                      <div className="desk-label mb-1.5">前置能力 / 插件依赖</div>
                       <div className="flex flex-wrap gap-1 font-mono text-[10px]">
-                        {Object.entries(selectedPlugin.manifest.requires).map(([dep, ver]) => (
-                          <span
-                            key={dep}
-                            className="px-2 py-0.5 rounded-full border"
-                            style={{ borderColor: 'var(--desk-border)', background: 'rgba(148,163,184,0.1)' }}
-                          >
-                            {dep} {ver}
+                        {Object.entries(selectedPlugin.manifest.requires).map(([k, v]) => (
+                          <span key={k} className="desk-chip">
+                            {k} {v}
                           </span>
                         ))}
                       </div>
@@ -574,17 +623,15 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                   )}
 
                 <div>
-                  <div className="text-[11px] font-semibold mb-1.5">权限声明</div>
+                  <div className="desk-label mb-1.5">权限声明</div>
                   {selectedPlugin.manifest.permissions.length === 0 ? (
-                    <div className="text-[11px] opacity-60">无敏感权限需求（纯界面沙箱）</div>
+                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      无敏感权限需求（纯界面沙箱）
+                    </div>
                   ) : (
                     <div className="flex flex-wrap gap-1">
                       {selectedPlugin.manifest.permissions.map((perm) => (
-                        <span
-                          key={perm}
-                          className="text-[10px] px-2 py-0.5 rounded-full border"
-                          style={{ borderColor: 'var(--desk-border)', background: 'var(--desk-accent-soft)' }}
-                        >
+                        <span key={perm} className="desk-chip desk-chip-warning">
                           {PERMISSION_LABELS[perm] ?? perm}
                         </span>
                       ))}
@@ -593,27 +640,16 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                 </div>
 
                 <div className="flex gap-2">
-                  <button
-                    onClick={handleExportDeskp}
-                    className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded-lg border cursor-pointer"
-                    style={{ borderColor: 'var(--desk-border)', background: 'rgba(148,163,184,0.08)' }}
-                  >
+                  <button onClick={handleExportDeskp} className="desk-btn desk-pressable flex-1">
                     <Download size={12} /> 导出 .deskp
                   </button>
-                  <button
-                    onClick={handleImportDeskp}
-                    className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded-lg border cursor-pointer"
-                    style={{ borderColor: 'var(--desk-border)', background: 'rgba(148,163,184,0.08)' }}
-                  >
+                  <button onClick={handleImportDeskp} className="desk-btn desk-pressable flex-1">
                     <Upload size={12} /> 导入 .deskp
                   </button>
                 </div>
 
                 {sourcePreview && (
-                  <pre
-                    className="p-2.5 rounded-lg text-[10px] font-mono overflow-auto max-h-[200px]"
-                    style={{ background: 'rgba(2,6,23,0.45)', border: '1px solid var(--desk-border)' }}
-                  >
+                  <pre className="p-2.5 rounded-lg text-[10px] font-mono overflow-auto max-h-[200px] desk-card">
                     {sourcePreview.slice(0, 3000)}
                   </pre>
                 )}

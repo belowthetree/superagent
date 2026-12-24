@@ -1,20 +1,57 @@
 @import "tailwindcss";
 @source "../../builtin-plugins/src";
 
+/*
+ * Theme tokens. These defaults mirror the `glass-dark` preset in
+ * `@superagent/shared`; `applyThemeToDocument()` overrides them at runtime.
+ */
 :root {
-  --desk-bg-wallpaper: radial-gradient(circle at 20% 20%, #1d2d50 0%, #0b1120 45%, #060913 100%);
-  --desk-bg-surface: rgba(15, 23, 42, 0.58);
-  --desk-bg-surface-strong: rgba(15, 23, 42, 0.84);
-  --desk-blur: 18px;
-  --desk-radius: 16px;
-  --desk-border: rgba(148, 163, 184, 0.2);
-  --desk-border-active: rgba(56, 189, 248, 0.72);
-  --desk-text-primary: #f1f5f9;
-  --desk-text-secondary: #94a3b8;
-  --desk-accent: #38bdf8;
-  --desk-accent-soft: rgba(56, 189, 248, 0.16);
-  --desk-shadow: 0 16px 40px rgba(2, 6, 23, 0.45);
-  --desk-font-family: "Segoe UI", "Inter", system-ui, sans-serif;
+  --desk-bg-wallpaper: radial-gradient(120% 90% at 12% 8%, #1b2a6b 0%, rgba(27, 42, 107, 0) 55%),
+    radial-gradient(100% 80% at 88% 14%, #4a2378 0%, rgba(74, 35, 120, 0) 60%),
+    radial-gradient(120% 100% at 50% 112%, #7a2b52 0%, rgba(122, 43, 82, 0) 62%), #0a0e22;
+  --desk-bg-surface: rgba(40, 40, 44, 0.62);
+  --desk-bg-surface-strong: rgba(34, 34, 37, 0.78);
+  --desk-bg-control: rgba(255, 255, 255, 0.1);
+  --desk-bg-hover: rgba(255, 255, 255, 0.08);
+  --desk-bg-active: rgba(255, 255, 255, 0.14);
+  --desk-bg-raised: rgba(255, 255, 255, 0.22);
+  --desk-scrim: rgba(0, 0, 0, 0.42);
+  --desk-blur: 30px;
+  --desk-radius: 12px;
+  --desk-radius-sm: 7px;
+  --desk-border: rgba(255, 255, 255, 0.12);
+  --desk-border-active: rgba(10, 132, 255, 0.9);
+  --desk-separator: rgba(255, 255, 255, 0.1);
+  --desk-text-primary: #f5f5f7;
+  --desk-text-secondary: rgba(235, 235, 245, 0.6);
+  --desk-text-on-accent: #ffffff;
+  --desk-accent: #0a84ff;
+  --desk-accent-soft: rgba(10, 132, 255, 0.2);
+  --desk-danger: #ff453a;
+  --desk-danger-soft: rgba(255, 69, 58, 0.18);
+  --desk-warning: #ffd60a;
+  --desk-warning-soft: rgba(255, 214, 10, 0.16);
+  --desk-success: #30d158;
+  --desk-success-soft: rgba(48, 209, 88, 0.16);
+  --desk-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(0, 0, 0, 0.6);
+  --desk-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue",
+    "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+
+  /* Derived from theme tokens (not persisted). */
+  --desk-material: blur(var(--desk-blur)) saturate(180%);
+  --desk-shadow-lifted: 0 34px 80px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(0, 0, 0, 0.4);
+  --desk-focus-ring: 0 0 0 3px color-mix(in srgb, var(--desk-accent) 50%, transparent);
+
+  /*
+   * Motion tokens. Deliberately kept out of ThemeTokens: they describe timing,
+   * not appearance, so a theme switch must never change them.
+   */
+  --desk-ease-out: cubic-bezier(0.2, 0.9, 0.2, 1);
+  --desk-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --desk-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --desk-duration-fast: 120ms;
+  --desk-duration-base: 180ms;
+  --desk-duration-slow: 260ms;
 }
 
 html,
@@ -29,20 +66,526 @@ body,
   color: var(--desk-text-primary);
   font-family: var(--desk-font-family);
   -webkit-font-smoothing: antialiased;
+  accent-color: var(--desk-accent);
 }
 
 * {
   box-sizing: border-box;
 }
 
+::selection {
+  background: var(--desk-accent);
+  color: var(--desk-text-on-accent);
+}
+
+/* macOS overlay scrollbars: thin, rounded, only visible while the container is hovered. */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 10px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.32);
+  background-color: transparent;
+  border: 3px solid transparent;
   border-radius: 999px;
+  background-clip: content-box;
+}
+*:hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--desk-text-secondary) 45%, transparent);
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--desk-text-secondary) 75%, transparent);
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyframes                                                           */
+/* ------------------------------------------------------------------ */
+
+@keyframes desk-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes desk-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes desk-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes desk-pop-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(0.98);
+  }
+}
+
+@keyframes desk-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translate3d(16px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes desk-slide-out-right {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(16px, 0, 0);
+  }
+}
+
+/* Theme cross-fade (View Transitions): new snapshot fades in over the old one. */
+@keyframes desk-vt-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Slow aurora drift. Transform-only so the blurred layer is rasterized once. */
+@keyframes desk-aurora-drift-a {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(48px, 28px, 0) scale(1.06);
+  }
+  66% {
+    transform: translate3d(-24px, 52px, 0) scale(0.96);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes desk-aurora-drift-b {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(-52px, 30px, 0) scale(1.05);
+  }
+  66% {
+    transform: translate3d(-20px, -36px, 0) scale(0.95);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes desk-aurora-drift-c {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(40px, -30px, 0) scale(1.07);
+  }
+  66% {
+    transform: translate3d(-44px, -12px, 0) scale(0.97);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Motion classes                                                      */
+/* ------------------------------------------------------------------ */
+
+@layer components {
+  /*
+   * Overlay entrance / exit pairs. `motionClass()` in builtin-plugins picks one.
+   * Entrance uses `backwards` only: a forwards fill would keep the keyframe `transform`
+   * applied and override the inline transform the compositor writes while dragging.
+   */
+  .desk-enter-fade {
+    animation: desk-fade-in var(--desk-duration-fast) var(--desk-ease-out) backwards;
+  }
+  .desk-enter-pop {
+    animation: desk-pop-in var(--desk-duration-base) var(--desk-ease-out) backwards;
+  }
+  .desk-enter-panel {
+    animation: desk-slide-in-right var(--desk-duration-base) var(--desk-ease-out) backwards;
+  }
+  .desk-exit-fade {
+    animation: desk-fade-out var(--desk-duration-fast) var(--desk-ease-in) both;
+  }
+  .desk-exit-pop {
+    animation: desk-pop-out var(--desk-duration-fast) var(--desk-ease-in) both;
+  }
+  .desk-exit-panel {
+    animation: desk-slide-out-right var(--desk-duration-fast) var(--desk-ease-in) both;
+  }
+
+  /*
+   * Unified hover / press / keyboard-focus feedback.
+   * The highlight is a translucent overlay rather than a background change, so it works
+   * on any element regardless of its own (often inline) background.
+   */
+  .desk-pressable,
+  .desk-item {
+    position: relative;
+    transition:
+      color var(--desk-duration-fast) var(--desk-ease-out),
+      background-color var(--desk-duration-fast) var(--desk-ease-out),
+      border-color var(--desk-duration-fast) var(--desk-ease-out),
+      opacity var(--desk-duration-fast) var(--desk-ease-out),
+      box-shadow var(--desk-duration-fast) var(--desk-ease-out);
+  }
+  .desk-pressable::after,
+  .desk-item::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--desk-bg-hover);
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      opacity var(--desk-duration-fast) var(--desk-ease-out),
+      background-color var(--desk-duration-fast) var(--desk-ease-out);
+  }
+  .desk-pressable:hover::after,
+  .desk-item:hover::after {
+    opacity: 1;
+  }
+  .desk-pressable:active::after {
+    background: var(--desk-bg-active);
+    opacity: 1;
+  }
+  .desk-pressable:disabled {
+    cursor: not-allowed;
+  }
+  .desk-pressable:disabled::after {
+    display: none;
+  }
+  .desk-pressable:focus-visible,
+  .desk-item:focus-visible {
+    outline: 3px solid color-mix(in srgb, var(--desk-accent) 55%, transparent);
+    outline-offset: 1px;
+  }
+
+  .desk-aurora-blob {
+    will-change: transform;
+  }
+  .desk-aurora-blob-a {
+    animation: desk-aurora-drift-a 42s var(--desk-ease-standard) infinite;
+  }
+  .desk-aurora-blob-b {
+    animation: desk-aurora-drift-b 54s var(--desk-ease-standard) infinite;
+  }
+  .desk-aurora-blob-c {
+    animation: desk-aurora-drift-c 66s var(--desk-ease-standard) infinite;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* macOS materials & controls                                        */
+  /* ---------------------------------------------------------------- */
+
+  /* Window material (widgets, sheets). */
+  .desk-material {
+    background: var(--desk-bg-surface);
+    backdrop-filter: var(--desk-material);
+    -webkit-backdrop-filter: var(--desk-material);
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius);
+    box-shadow: var(--desk-shadow);
+    color: var(--desk-text-primary);
+  }
+  /* Popover / panel material: a touch more opaque so text stays legible over busy content. */
+  .desk-material-strong {
+    background: var(--desk-bg-surface-strong);
+    backdrop-filter: var(--desk-material);
+    -webkit-backdrop-filter: var(--desk-material);
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius);
+    box-shadow: var(--desk-shadow);
+    color: var(--desk-text-primary);
+  }
+  .desk-scrim {
+    background: var(--desk-scrim);
+    backdrop-filter: blur(8px) saturate(140%);
+    -webkit-backdrop-filter: blur(8px) saturate(140%);
+  }
+
+  /* Push buttons. */
+  .desk-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px;
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius-sm);
+    background: var(--desk-bg-control);
+    box-shadow: 0 1px 1px rgba(0, 0, 0, 0.06);
+    color: var(--desk-text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .desk-btn-sm {
+    height: 24px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+  .desk-btn-pill {
+    border-radius: 999px;
+  }
+  .desk-btn-icon {
+    width: 28px;
+    padding: 0;
+  }
+  .desk-btn-primary {
+    background: var(--desk-accent);
+    border-color: transparent;
+    color: var(--desk-text-on-accent);
+  }
+  .desk-btn-danger {
+    background: var(--desk-danger-soft);
+    border-color: transparent;
+    color: var(--desk-danger);
+  }
+  .desk-btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  /* Menu bar items: plain text, rounded highlight on hover. */
+  .desk-menu-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 6px;
+    color: var(--desk-text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .desk-menu-item[data-on='true'] {
+    background: var(--desk-bg-active);
+  }
+  .desk-menu-icon {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  /* Segmented control. */
+  .desk-segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 28px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--desk-bg-control);
+  }
+  .desk-segmented-item {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 24px;
+    min-width: 30px;
+    padding: 0 8px;
+    border-radius: 6px;
+    color: var(--desk-text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .desk-segmented-item[data-active='true'] {
+    background: var(--desk-bg-raised);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+    color: var(--desk-text-primary);
+  }
+
+  /* Text fields. */
+  .desk-field {
+    width: 100%;
+    padding: 6px 10px;
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius-sm);
+    background: var(--desk-bg-control);
+    color: var(--desk-text-primary);
+    font-size: 13px;
+    outline: none;
+  }
+  .desk-field::placeholder {
+    color: var(--desk-text-secondary);
+  }
+  .desk-field:focus {
+    border-color: var(--desk-border-active);
+    box-shadow: var(--desk-focus-ring);
+  }
+
+  /* Pills. */
+  .desk-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 18px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: var(--desk-bg-control);
+    color: var(--desk-text-secondary);
+    font-size: 10px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .desk-chip-accent {
+    background: var(--desk-accent-soft);
+    color: var(--desk-accent);
+  }
+  .desk-chip-danger {
+    background: var(--desk-danger-soft);
+    color: var(--desk-danger);
+  }
+  .desk-chip-warning {
+    background: var(--desk-warning-soft);
+    color: var(--desk-warning);
+  }
+  .desk-chip-success {
+    background: var(--desk-success-soft);
+    color: var(--desk-success);
+  }
+
+  /* Card / grouped row surface. */
+  .desk-card {
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius);
+    background: var(--desk-bg-control);
+  }
+
+  /* Window title bar text. */
+  .desk-title {
+    color: var(--desk-text-primary);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .desk-label {
+    color: var(--desk-text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .desk-kbd {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--desk-bg-control);
+    color: var(--desk-text-secondary);
+    font-family: inherit;
+    font-size: 10px;
+  }
+
+  /*
+   * Traffic lights. Inactive windows show grey dots (as macOS does for unfocused
+   * windows); `data-active` switches them to the coloured, clickable form.
+   */
+  .desk-lights {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .desk-light {
+    display: inline-block;
+    flex: none;
+    width: 12px;
+    height: 12px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--desk-text-secondary) 35%, transparent);
+    box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.2);
+  }
+  .desk-lights[data-active='true'] .desk-light {
+    cursor: pointer;
+  }
+  .desk-lights[data-active='true'] .desk-light-close {
+    background: #ff5f57;
+  }
+  .desk-lights[data-active='true'] .desk-light-min {
+    background: #febc2e;
+  }
+  .desk-lights[data-active='true'] .desk-light-zoom {
+    background: #28c840;
+  }
+}
+
+/* Theme switch: keep the old snapshot fully opaque underneath, fade the new one in. */
+::view-transition-old(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-new(root) {
+  animation: desk-vt-fade-in var(--desk-duration-slow) var(--desk-ease-standard) both;
+  mix-blend-mode: normal;
+}
+
+/* ------------------------------------------------------------------ */
+/* Reduced motion                                                      */
+/* ------------------------------------------------------------------ */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .desk-aurora-blob {
+    animation: none !important;
+    will-change: auto;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   DEFAULT_SCENE_GRAPH,
+  SCENE_VERSION,
   THEME_PRESETS,
   computeTilingRects,
   extractDefaultProps,
@@ -12,14 +13,38 @@ import {
   type PluginRuntimeState,
   type SceneGraph,
   type SceneNode,
+  type SimpleRect,
   type ThemePresetId,
   type ThemeTokens,
-  type WindowManagerState,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { applyThemeToDocument } from './theme-engine'
+import { applyThemeToDocument, type ApplyThemeOptions } from './theme-engine'
 
-const THEME_ORDER: ThemePresetId[] = ['glass-dark', 'glass-light', 'pixel-retro', 'cyber-neon']
+const THEME_ORDER: ThemePresetId[] = ['glass-dark', 'glass-light']
+
+/**
+ * v2 → v3: until v2 the canvas followed the window manager's mode, so a `tiling` scene was
+ * always produced by that coupling — widgets stretched to the whole desktop. Give every
+ * visible widget back its manifest `defaultRect` and drop back to free layout.
+ * Needs plugin manifests, which is why this step lives here and not in the schema.
+ */
+function migrateCanvasScene(scene: SceneGraph, plugins: PluginRuntimeState[]): SceneGraph {
+  if (scene.version >= SCENE_VERSION) return scene
+  if (scene.layoutMode !== 'tiling') return { ...scene, version: SCENE_VERSION }
+
+  const viewport = { w: window.innerWidth, h: window.innerHeight }
+  const placed: SimpleRect[] = []
+  const nodes = scene.nodes.map((node) => {
+    if (!node.visible) return node
+    const manifest = plugins.find((p) => p.manifest.id === node.pluginId)?.manifest
+    if (!manifest) return node
+    const { w, h } = manifest.defaultRect
+    const free = findFreeRect(placed, w, h, viewport)
+    placed.push({ x: free.x, y: free.y, w, h })
+    return { ...node, x: free.x, y: free.y, w, h }
+  })
+  return { ...scene, version: SCENE_VERSION, layoutMode: 'free', nodes }
+}
 
 export function useCompositorStore(rpc: HostRpcService) {
   const [scene, setScene] = useState<SceneGraph>(DEFAULT_SCENE_GRAPH)
@@ -60,25 +85,20 @@ export function useCompositorStore(rpc: HostRpcService) {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [loadedScene, loadedPlugins, wmState] = await Promise.all([
+      const [loadedScene, loadedPlugins] = await Promise.all([
         rpc.invoke<SceneGraph>('scene.load'),
         rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins'),
-        rpc.invoke<WindowManagerState>('wm.getState').catch(() => null),
       ])
       if (loadedScene) {
-        const syncedScene =
-          wmState?.mode &&
-          (wmState.mode === 'free' || wmState.mode === 'tiling' || wmState.mode === 'grid' || wmState.mode === 'monocle') &&
-          wmState.mode !== loadedScene.layoutMode
-            ? { ...loadedScene, layoutMode: wmState.mode }
-            : loadedScene
-        setScene(syncedScene)
-        applyThemeToDocument(syncedScene.theme)
-        void rpc.invoke('shell.syncTheme', syncedScene.theme).catch(() => undefined)
+        const scene = migrateCanvasScene(loadedScene, Array.isArray(loadedPlugins) ? loadedPlugins : [])
+        setScene(scene)
+        if (scene !== loadedScene) scheduleSave(scene)
+        applyThemeToDocument(scene.theme, { animate: false })
+        void rpc.invoke('shell.syncTheme', scene.theme).catch(() => undefined)
         void rpc
           .invoke(
             'shell.syncOccupiedRects',
-            syncedScene.nodes.map((n) => ({ id: n.id, rect: { x: n.x, y: n.y, w: n.w, h: n.h } }))
+            scene.nodes.map((n) => ({ id: n.id, rect: { x: n.x, y: n.y, w: n.w, h: n.h } }))
           )
           .catch(() => undefined)
       }
@@ -88,7 +108,7 @@ export function useCompositorStore(rpc: HostRpcService) {
     } finally {
       setReady(true)
     }
-  }, [rpc])
+  }, [rpc, scheduleSave])
 
   useEffect(() => {
     void loadInitial()
@@ -301,8 +321,8 @@ export function useCompositorStore(rpc: HostRpcService) {
   )
 
   const setTheme = useCallback(
-    (tokens: ThemeTokens) => {
-      applyThemeToDocument(tokens)
+    (tokens: ThemeTokens, opts?: ApplyThemeOptions) => {
+      applyThemeToDocument(tokens, opts)
       void rpc.invoke('shell.syncTheme', tokens).catch(() => undefined)
       mutateScene((prev) => ({ ...prev, theme: tokens }))
     },
@@ -311,6 +331,7 @@ export function useCompositorStore(rpc: HostRpcService) {
 
   const setThemePreset = useCallback(
     (presetId: ThemePresetId) => {
+      // Preset switches cross-fade; single-token tweaks (sliders) apply instantly.
       setTheme({ ...THEME_PRESETS[presetId] })
     },
     [setTheme]
@@ -325,7 +346,7 @@ export function useCompositorStore(rpc: HostRpcService) {
   const updateThemeToken = useCallback(
     (key: keyof ThemeTokens, value: string) => {
       const next = { ...sceneRef.current.theme, [key]: value } as ThemeTokens
-      setTheme(next)
+      setTheme(next, { animate: false })
     },
     [setTheme]
   )

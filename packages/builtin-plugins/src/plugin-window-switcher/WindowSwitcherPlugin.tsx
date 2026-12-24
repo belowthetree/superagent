@@ -1,11 +1,14 @@
 import React, { useEffect, useRef } from 'react'
 import { AppWindow, Monitor, Minimize2, X, Layers, Shield, ShieldOff, Pin, PinOff } from 'lucide-react'
 import type { AltTabHookStatus, OsWindowInfo, WindowSwitcherState } from '@superagent/shared'
+import { motionClass } from '../motion'
 
 export interface WindowSwitcherPluginProps {
   state: WindowSwitcherState
   hookStatus: AltTabHookStatus | null
   floatingHwnds?: string[]
+  /** Play the exit animation; the owner keeps rendering the switcher until it is over. */
+  exiting?: boolean
   onSelect: (hwnd: string) => void
   onHover: (index: number) => void
   onCloseWindow: (hwnd: string) => void
@@ -19,6 +22,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
   state,
   hookStatus,
   floatingHwnds = [],
+  exiting = false,
   onSelect,
   onHover,
   onCloseWindow,
@@ -101,54 +105,43 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
 
   const selected = state.windows[state.selectedIndex]
   const hookEnabled = Boolean(hookStatus?.enabled)
-  const cols = Math.min(4, Math.max(1, state.windows.length))
 
   return (
     <div
-      className="fixed inset-0 flex items-center justify-center p-6 select-none"
-      style={{ background: 'rgba(2, 6, 23, 0.42)', backdropFilter: 'blur(8px)' }}
+      className={`fixed inset-0 flex items-center justify-center p-6 select-none desk-scrim ${motionClass(exiting, 'fade')}`}
+      style={{ pointerEvents: exiting ? 'none' : undefined }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onCancel()
       }}
     >
       <div
-        className="w-full max-w-[920px] max-h-[80vh] flex flex-col overflow-hidden"
-        style={{
-          background: 'var(--desk-bg-surface-strong)',
-          backdropFilter: 'blur(var(--desk-blur))',
-          WebkitBackdropFilter: 'blur(var(--desk-blur))',
-          border: '1px solid var(--desk-border-active)',
-          borderRadius: 'calc(var(--desk-radius) + 6px)',
-          boxShadow: 'var(--desk-shadow)',
-          color: 'var(--desk-text-primary)',
-        }}
+        className={`w-full max-w-[920px] max-h-[80vh] flex flex-col overflow-hidden desk-material-strong ${motionClass(exiting, 'pop')}`}
       >
         {/* Header */}
         <div
-          className="flex items-center justify-between px-5 py-3 border-b"
-          style={{ borderColor: 'var(--desk-border)' }}
+          className="flex items-center justify-between px-4 py-3"
+          style={{ borderBottom: '1px solid var(--desk-separator)' }}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <Layers size={16} style={{ color: 'var(--desk-accent)' }} />
-            <span className="text-sm font-semibold">窗口切换器</span>
-            <span
-              className="text-[11px] px-2 py-0.5 rounded-full"
-              style={{ background: 'rgba(148,163,184,0.14)', color: 'var(--desk-text-secondary)' }}
-            >
-              {state.windows.length} 个窗口
-            </span>
+            <span className="desk-title truncate">窗口切换器</span>
+            <span className="desk-chip">{state.windows.length} 个窗口</span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             {hookStatus?.supported && (
               <button
                 onClick={() => onToggleHook(!hookEnabled)}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] cursor-pointer transition hover:brightness-110"
-                style={{
-                  background: hookEnabled ? 'var(--desk-accent-soft)' : 'rgba(148,163,184,0.12)',
-                  border: `1px solid ${hookEnabled ? 'var(--desk-border-active)' : 'var(--desk-border)'}`,
-                  color: hookEnabled ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
-                }}
+                className="desk-btn desk-btn-sm desk-pressable"
+                style={
+                  hookEnabled
+                    ? {
+                        background: 'var(--desk-accent-soft)',
+                        borderColor: 'transparent',
+                        color: 'var(--desk-accent)',
+                      }
+                    : { color: 'var(--desk-text-secondary)' }
+                }
                 title={hookStatus.message}
               >
                 {hookEnabled ? <Shield size={12} /> : <ShieldOff size={12} />}
@@ -157,10 +150,11 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
             )}
             <button
               onClick={onCancel}
-              className="p-1 rounded-md opacity-65 hover:opacity-100 cursor-pointer"
+              className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
               title="取消 (Esc)"
+              aria-label="取消"
             >
-              <X size={16} />
+              <X size={14} />
             </button>
           </div>
         </div>
@@ -175,11 +169,14 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
             <div
               className="grid gap-3"
               style={{
-                gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                // Always 4 tracks: matches the host's `columns: 4` keyboard navigation, and
+                // windows appearing / closing no longer re-flow the whole grid.
+                gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
               }}
             >
               {state.windows.map((win: OsWindowInfo, idx: number) => {
                 const isSelected = idx === state.selectedIndex
+                const isFloating = floatingHwnds.includes(win.hwnd)
                 return (
                   <div
                     key={win.hwnd}
@@ -189,12 +186,14 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                     }}
                     onMouseMove={(e) => handleCardPointerMove(idx, e)}
                     onClick={() => onSelect(win.hwnd)}
-                    className="group relative flex flex-col gap-2.5 p-3.5 rounded-xl cursor-pointer transition-all duration-100"
+                    className="desk-item group relative flex flex-col gap-2.5 p-3 rounded-[10px] cursor-pointer"
                     style={{
-                      background: isSelected ? 'var(--desk-accent-soft)' : 'rgba(2, 6, 23, 0.28)',
+                      background: isSelected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
                       border: `1.5px solid ${isSelected ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
                       transform: isSelected ? 'scale(1.02)' : 'scale(1)',
-                      boxShadow: isSelected ? '0 0 0 2px rgba(56,189,248,0.22)' : 'none',
+                      boxShadow: isSelected
+                        ? '0 0 0 3px color-mix(in srgb, var(--desk-accent) 28%, transparent)'
+                        : 'none',
                     }}
                   >
                     {/* Pin / Close actions */}
@@ -206,10 +205,12 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                               e.stopPropagation()
                               onToggleFloating(win.hwnd)
                             }}
-                            title={floatingHwnds.includes(win.hwnd) ? '重新纳入平铺/网格' : '设为浮动（不参与平铺）'}
-                            className="p-1 rounded-md opacity-0 group-hover:opacity-80 hover:!opacity-100 hover:bg-sky-500/25 text-sky-200 transition cursor-pointer"
+                            title={isFloating ? '重新纳入平铺/网格' : '设为浮动（不参与平铺）'}
+                            aria-label={isFloating ? '重新纳入平铺/网格' : '设为浮动'}
+                            className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable opacity-0 group-hover:opacity-100"
+                            style={{ color: 'var(--desk-accent)' }}
                           >
-                            {floatingHwnds.includes(win.hwnd) ? <PinOff size={12} /> : <Pin size={12} />}
+                            {isFloating ? <PinOff size={12} /> : <Pin size={12} />}
                           </button>
                         )}
                         <button
@@ -218,7 +219,9 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                             onCloseWindow(win.hwnd)
                           }}
                           title="关闭此窗口"
-                          className="p-1 rounded-md opacity-0 group-hover:opacity-80 hover:!opacity-100 hover:bg-red-500/30 text-red-200 transition cursor-pointer"
+                          aria-label="关闭此窗口"
+                          className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable opacity-0 group-hover:opacity-100"
+                          style={{ color: 'var(--desk-danger)' }}
                         >
                           <X size={12} />
                         </button>
@@ -226,71 +229,50 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                     )}
 
                     {/* Top Icon + App Name + Badges */}
-                    <div className="flex items-center gap-2.5 min-w-0 pr-5">
+                    <div className="flex items-center gap-2.5 min-w-0 pr-12">
                       <div
-                        className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 overflow-hidden"
-                        style={{
-                          background: 'rgba(148,163,184,0.12)',
-                          border: '1px solid var(--desk-border)',
-                        }}
+                        className="w-9 h-9 rounded-[9px] flex items-center justify-center shrink-0 overflow-hidden"
+                        style={{ background: 'var(--desk-bg-raised)' }}
                       >
                         {win.iconDataUrl ? (
-                          <img src={win.iconDataUrl} alt="" className="w-7 h-7 object-contain" />
+                          <img src={win.iconDataUrl} alt="" className="w-6 h-6 object-contain" />
                         ) : win.isSuperagent ? (
-                          <Monitor size={20} style={{ color: 'var(--desk-accent)' }} />
+                          <Monitor size={18} style={{ color: 'var(--desk-accent)' }} />
                         ) : (
-                          <AppWindow size={20} style={{ color: 'var(--desk-text-secondary)' }} />
+                          <AppWindow size={18} style={{ color: 'var(--desk-text-secondary)' }} />
                         )}
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="text-[11px] font-semibold truncate opacity-85">
+                        <div className="text-[11px] font-semibold truncate">
                           {win.processName || (win.isSuperagent ? 'superagent' : '应用窗口')}
                         </div>
-                        <div className="flex items-center gap-1 mt-0.5 flex-wrap">
-                          {win.isForeground && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-sky-500/25 text-sky-200">
-                              当前
-                            </span>
-                          )}
+                        <div className="flex items-center gap-1 mt-1 flex-wrap">
+                          {win.isForeground && <span className="desk-chip desk-chip-accent">当前</span>}
                           {win.isMinimized && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 flex items-center gap-0.5">
+                            <span className="desk-chip desk-chip-warning">
                               <Minimize2 size={9} /> 最小化
                             </span>
                           )}
-                          {win.isSuperagent && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-purple-500/25 text-purple-200">
-                              桌面
-                            </span>
-                          )}
+                          {win.isSuperagent && <span className="desk-chip">桌面</span>}
                           {!win.isSuperagent && win.windowRole === 'managed' && (
-                            <span
-                              className="text-[9px] px-1.5 py-0.5 rounded"
-                              style={{
-                                background: floatingHwnds.includes(win.hwnd)
-                                  ? 'rgba(251,191,36,0.22)'
-                                  : 'rgba(56,189,248,0.18)',
-                                color: floatingHwnds.includes(win.hwnd) ? '#fde68a' : '#bae6fd',
-                              }}
-                            >
-                              {floatingHwnds.includes(win.hwnd) ? '浮动' : '纳管'}
+                            <span className={`desk-chip ${isFloating ? 'desk-chip-warning' : 'desk-chip-accent'}`}>
+                              {isFloating ? '浮动' : '纳管'}
                             </span>
                           )}
                           {!win.isSuperagent && win.windowRole === 'floating' && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-500/25 text-slate-300">
-                              浮动
-                            </span>
+                            <span className="desk-chip">浮动</span>
                           )}
                         </div>
                       </div>
                     </div>
 
                     {/* Title */}
-                    <div className="text-xs font-medium line-clamp-2 min-h-[2rem] leading-snug">
+                    <div className="text-[12px] font-medium line-clamp-2 min-h-[2rem] leading-snug">
                       {win.title}
                     </div>
 
                     {/* Bottom meta */}
-                    <div className="text-[10px] tabular-nums opacity-55">
+                    <div className="text-[10px] tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
                       {win.isMinimized ? '已最小化' : `${win.bounds.w} × ${win.bounds.h}`}
                     </div>
                   </div>
@@ -302,8 +284,8 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
 
         {/* Footer */}
         <div
-          className="px-5 py-2.5 border-t flex items-center justify-between gap-4 text-[11px]"
-          style={{ borderColor: 'var(--desk-border)', color: 'var(--desk-text-secondary)' }}
+          className="px-4 py-2.5 flex items-center justify-between gap-4 text-[11px]"
+          style={{ borderTop: '1px solid var(--desk-separator)', color: 'var(--desk-text-secondary)' }}
         >
           <div className="truncate flex-1">
             {selected ? (
@@ -314,7 +296,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
               <span>使用方向键或鼠标选择目标窗口</span>
             )}
           </div>
-          <div className="shrink-0 opacity-80 hidden sm:block">
+          <div className="shrink-0 hidden sm:block">
             Alt+Tab / Shift+Tab · 方向键 / Home / End · Delete/W 关闭 · Ctrl+Alt+Tab 常驻 · {state.interactiveMode === 'alt-hold' ? '松开 Alt 切换' : 'Enter/Space 切换'} · Esc 取消
           </div>
         </div>

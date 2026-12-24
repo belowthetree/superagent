@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { GripHorizontal, Lock, Unlock, Wand2, Trash2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
+import { Wand2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
 import {
   AiCreatorPanel,
   FocusBorderOverlay,
   LauncherPlugin,
+  MOTION_EXIT_MS,
   SnapPreviewOverlay,
   StatusBarPlugin,
   WallpaperPlugin,
   WindowSwitcherPlugin,
+  usePrefersReducedMotion,
+  usePresence,
 } from '@superagent/builtin-plugins/client'
 import type {
   AiPipelineEvent,
@@ -38,7 +41,7 @@ import type { HostRpcService } from './client-kernel'
 import { useCompositorStore } from './compositor/canvas-store'
 import { useShellPluginSlots } from './compositor/shell-slots'
 import { IframeSlot } from './compositor/iframe-slot'
-import { Tier2Slot } from './compositor/tier2-slot'
+import { Tier2Slot, type Tier2SlotHandle } from './compositor/tier2-slot'
 import { EditInspector } from './compositor/edit-overlay'
 import { BundleImportModal, PermissionModal } from './compositor/permission-modal'
 import { HealthMonitor } from './compositor/health-monitor'
@@ -49,9 +52,72 @@ import { applyThemeToDocument } from './compositor/theme-engine'
 interface DragState {
   nodeId: string
   mode: 'move' | 'resize'
+}
+
+/**
+ * Mutable per-drag runtime. Kept out of React state so pointer moves never re-render the
+ * scene: the node is moved through an inline transform and only committed on release.
+ */
+interface DragRuntime {
+  nodeId: string
+  mode: 'move' | 'resize'
   startX: number
   startY: number
   origin: { x: number; y: number; w: number; h: number }
+  el: HTMLDivElement | null
+  frame: number
+  dx: number
+  dy: number
+}
+
+const DRAG_MIN = { x: 8, y: 50, w: 200, h: 150 }
+const SELECTION_GLOW = '0 0 0 7px color-mix(in srgb, var(--desk-accent) 26%, transparent)'
+
+function dragRect(d: DragRuntime, dx: number, dy: number): { x: number; y: number; w: number; h: number } {
+  return d.mode === 'move'
+    ? {
+        ...d.origin,
+        x: Math.max(DRAG_MIN.x, d.origin.x + dx),
+        y: Math.max(DRAG_MIN.y, d.origin.y + dy),
+      }
+    : {
+        ...d.origin,
+        w: Math.max(DRAG_MIN.w, d.origin.w + dx),
+        h: Math.max(DRAG_MIN.h, d.origin.h + dy),
+      }
+}
+
+function applyDragFrame(d: DragRuntime, tier2: Map<string, Tier2SlotHandle>): void {
+  const el = d.el
+  if (!el) return
+  const next = dragRect(d, d.dx, d.dy)
+  if (d.mode === 'move') {
+    el.style.transform = `translate3d(${next.x - d.origin.x}px, ${next.y - d.origin.y}px, 0)`
+  } else {
+    el.style.width = `${next.w}px`
+    el.style.height = `${next.h}px`
+  }
+  // Native Tier 2 views do not observe transforms; push the moved rect explicitly.
+  tier2.get(d.nodeId)?.syncBounds()
+}
+
+/**
+ * Hand the node back to React when a drag ends.
+ * `transform` / `will-change` are not part of React's style prop, so clearing them is safe.
+ * `width` / `height` are: React only writes a style property when its value changes, so
+ * clearing them leaves the node unsized whenever the commit keeps the same size (always
+ * the case for a move, and for a click on the resize handle). Restore what React last
+ * applied (the drag origin) and let the commit overwrite it.
+ */
+function releaseDragStyles(d: DragRuntime): void {
+  const el = d.el
+  if (!el) return
+  el.style.transform = ''
+  el.style.willChange = ''
+  if (d.mode === 'resize') {
+    el.style.width = `${d.origin.w}px`
+    el.style.height = `${d.origin.h}px`
+  }
 }
 
 const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
@@ -72,8 +138,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [healthOpen, setHealthOpen] = useState(false)
   const [overlayOpen, setOverlayOpen] = useState(false)
   const [drag, setDrag] = useState<DragState | null>(null)
-  const dragRef = useRef<DragState | null>(null)
-  dragRef.current = drag
+  const dragRef = useRef<DragRuntime | null>(null)
+  const nodeElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const tier2Refs = useRef<Map<string, Tier2SlotHandle>>(new Map())
 
   const refreshHostMeta = useCallback(() => {
     void rpc
@@ -107,11 +174,6 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       }),
       rpc.on('shell:cycle-theme', () => {
         store.cycleTheme()
-      }),
-      rpc.on<LayoutMode>('shell:set-layout-mode', (mode) => {
-        if (mode === 'grid' || mode === 'free' || mode === 'tiling' || mode === 'monocle') {
-          store.setLayoutMode(mode)
-        }
       }),
       rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (st) => {
         if (st) setAttachStatus(st)
@@ -150,53 +212,67 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     const onMove = (e: PointerEvent) => {
       const d = dragRef.current
       if (!d) return
-      const dx = e.clientX - d.startX
-      const dy = e.clientY - d.startY
-      if (d.mode === 'move') {
-        store.updateNode(d.nodeId, {
-          x: Math.max(8, d.origin.x + dx),
-          y: Math.max(50, d.origin.y + dy),
-        })
-      } else {
-        store.updateNode(d.nodeId, {
-          w: Math.max(200, d.origin.w + dx),
-          h: Math.max(150, d.origin.h + dy),
-        })
-      }
+      d.dx = e.clientX - d.startX
+      d.dy = e.clientY - d.startY
+      if (d.frame) return
+      d.frame = requestAnimationFrame(() => {
+        d.frame = 0
+        applyDragFrame(d, tier2Refs.current)
+      })
     }
-    const onUp = (e: PointerEvent) => {
+    const finish = (e: PointerEvent | null) => {
       const d = dragRef.current
-      if (d) {
-        const dx = e.clientX - d.startX
-        const dy = e.clientY - d.startY
-        const nextRect =
-          d.mode === 'move'
-            ? { ...d.origin, x: Math.max(8, d.origin.x + dx), y: Math.max(50, d.origin.y + dy) }
-            : { ...d.origin, w: Math.max(200, d.origin.w + dx), h: Math.max(150, d.origin.h + dy) }
-        store.commitNodeRect(d.nodeId, nextRect)
+      dragRef.current = null
+      if (!d) return
+      if (d.frame) {
+        cancelAnimationFrame(d.frame)
+        d.frame = 0
+      }
+      // Release the imperative styles before committing: React flushes this discrete
+      // event before paint, so the node lands on its final left/top with no flicker.
+      releaseDragStyles(d)
+      if (e) {
+        store.commitNodeRect(d.nodeId, dragRect(d, e.clientX - d.startX, e.clientY - d.startY))
+      } else {
+        requestAnimationFrame(() => tier2Refs.current.get(d.nodeId)?.syncBounds())
       }
       setDrag(null)
     }
+    const onUp = (e: PointerEvent) => finish(e)
+    const onCancel = () => finish(null)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
+    window.addEventListener('blur', onCancel)
     return () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onCancel)
+      window.removeEventListener('blur', onCancel)
     }
-  }, [drag, store.updateNode, store.commitNodeRect])
+  }, [drag, store.commitNodeRect])
 
   const startDrag = (node: SceneNode, mode: 'move' | 'resize', e: React.PointerEvent) => {
     if (node.locked) return
+    // A second pointer going down mid-drag must not orphan the first node's inline styles.
+    if (dragRef.current) return
     e.stopPropagation()
     store.setSelectedNodeId(node.id)
     store.bringToFront(node.id)
-    setDrag({
+    const el = nodeElsRef.current.get(node.id) ?? null
+    if (el) el.style.willChange = mode === 'move' ? 'transform' : 'width, height'
+    dragRef.current = {
       nodeId: node.id,
       mode,
       startX: e.clientX,
       startY: e.clientY,
       origin: { x: node.x, y: node.y, w: node.w, h: node.h },
-    })
+      el,
+      frame: 0,
+      dx: 0,
+      dy: 0,
+    }
+    setDrag({ nodeId: node.id, mode })
   }
 
   const handleToggleAttach = async () => {
@@ -229,8 +305,18 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     ...store.scene.wallpaperProps,
     ...wallpaperCfg,
   }
+  // Overlays stay mounted for one exit animation; native Tier 2 views must stay hidden
+  // until that animation is over, so occlusion follows `mounted`, not the open flag.
+  const inspectorPresence = usePresence(store.editMode)
+  const healthPresence = usePresence(healthOpen)
+  const permissionPresence = usePresence(Boolean(permissionPrompt))
+  const bundleImportPresence = usePresence(Boolean(bundleImportPrompt))
   const tier2Occluded =
-    store.editMode || healthOpen || Boolean(permissionPrompt) || Boolean(bundleImportPrompt) || overlayOpen
+    inspectorPresence.mounted ||
+    healthPresence.mounted ||
+    permissionPresence.mounted ||
+    bundleImportPresence.mounted ||
+    overlayOpen
 
   return (
     <div
@@ -246,6 +332,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           style={(effectiveWallpaperProps.style as 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'aurora'}
           showGridLines={Boolean(effectiveWallpaperProps.showGridLines)}
           intensity={Number(effectiveWallpaperProps.intensity ?? 0.7)}
+          motion={effectiveWallpaperProps.motion !== false}
         />
       )}
 
@@ -260,11 +347,29 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             const plugin = store.plugins.find((p) => p.manifest.id === node.pluginId)
             if (!plugin || !plugin.enabled) return null
             const isSelected = store.selectedNodeId === node.id
+            const isDragging = drag?.nodeId === node.id
             const showHeader = store.editMode || !node.frameless
+            const isFrameless = node.frameless && !store.editMode
 
             return (
               <div
                 key={node.id}
+                ref={(el) => {
+                  if (!el) {
+                    nodeElsRef.current.delete(node.id)
+                    return
+                  }
+                  nodeElsRef.current.set(node.id, el)
+                  // React only writes a style property when its value changes, so the DOM size
+                  // can drift from the scene (e.g. an imperative resize that ended on the stored
+                  // size, or a stale node left by an older build). Re-assert it outside of drags.
+                  if (dragRef.current?.nodeId !== node.id) {
+                    if (el.style.width !== `${node.w}px`) el.style.width = `${node.w}px`
+                    if (el.style.height !== `${node.h}px`) el.style.height = `${node.h}px`
+                  }
+                }}
+                // Native Tier 2 views cannot follow a CSS entrance animation, so they skip it.
+                className={plugin.manifest.tier === 2 ? undefined : 'desk-enter-pop'}
                 onMouseDown={() => {
                   store.setSelectedNodeId(node.id)
                   store.bringToFront(node.id)
@@ -280,88 +385,117 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   display: 'flex',
                   flexDirection: 'column',
                   overflow: 'hidden',
-                  borderRadius: node.frameless && !store.editMode ? 0 : 'var(--desk-radius)',
-                  background: node.frameless && !store.editMode ? 'transparent' : 'var(--desk-bg-surface)',
-                  backdropFilter: node.frameless && !store.editMode ? 'none' : 'blur(var(--desk-blur))',
-                  WebkitBackdropFilter: node.frameless && !store.editMode ? 'none' : 'blur(var(--desk-blur))',
+                  contain: 'layout paint style',
+                  borderRadius: isFrameless ? 0 : 'var(--desk-radius)',
+                  background: isFrameless ? 'transparent' : 'var(--desk-bg-surface)',
+                  // Dropping the blur while dragging avoids re-blurring a moving backdrop every frame.
+                  backdropFilter: isFrameless || isDragging ? 'none' : 'var(--desk-material)',
+                  WebkitBackdropFilter: isFrameless || isDragging ? 'none' : 'var(--desk-material)',
                   border:
                     store.editMode && isSelected
                       ? '2px solid var(--desk-border-active)'
-                      : node.frameless && !store.editMode
+                      : isFrameless
                         ? '1px solid transparent'
                         : '1px solid var(--desk-border)',
-                  boxShadow: node.frameless && !store.editMode ? 'none' : 'var(--desk-shadow)',
-                  transition: drag?.nodeId === node.id ? 'none' : 'border-color 0.15s, box-shadow 0.15s',
+                  boxShadow: isFrameless
+                    ? 'none'
+                    : `${isDragging ? 'var(--desk-shadow-lifted)' : 'var(--desk-shadow)'}${isSelected ? `, ${SELECTION_GLOW}` : ''}`,
+                  // Selection ring drawn outside the border box, so its thickness never reflows the widget.
+                  outline: isSelected ? `${store.editMode ? 3 : 2}px solid var(--desk-accent)` : 'none',
+                  outlineOffset: 1,
+                  transition: isDragging
+                    ? 'none'
+                    : 'border-color var(--desk-duration-fast) var(--desk-ease-out), outline-color var(--desk-duration-fast) var(--desk-ease-out), box-shadow var(--desk-duration-base) var(--desk-ease-out), backdrop-filter var(--desk-duration-base) var(--desk-ease-out), -webkit-backdrop-filter var(--desk-duration-base) var(--desk-ease-out)',
                 }}
               >
                 {showHeader && (
                   <div
                     onPointerDown={(e) => startDrag(node, 'move', e)}
-                    className="h-7 shrink-0 flex items-center justify-between px-2.5 gap-2 select-none"
+                    className="h-7 shrink-0 flex items-center justify-between px-3 gap-2 select-none"
                     style={{
-                      cursor: node.locked ? 'default' : 'grab',
-                      borderBottom: '1px solid var(--desk-border)',
-                      background: 'rgba(2, 6, 23, 0.22)',
-                      fontSize: 11,
-                      color: 'var(--desk-text-secondary)',
+                      cursor: node.locked ? 'default' : isDragging ? 'grabbing' : 'grab',
+                      borderBottom: '1px solid var(--desk-separator)',
                     }}
                   >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <GripHorizontal size={12} className="opacity-60 shrink-0" />
-                      <span className="truncate font-medium" style={{ color: 'var(--desk-text-primary)' }}>
-                        {plugin.manifest.name}
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {/*
+                        Traffic lights: grey while the window is "inactive" (normal use),
+                        coloured and functional in Edit Mode — close / lock / frameless.
+                      */}
+                      <span
+                        className="desk-lights shrink-0"
+                        data-active={store.editMode}
+                        onPointerDown={(e) => e.stopPropagation()}
+                      >
+                        {store.editMode ? (
+                          <>
+                            <button
+                              className="desk-light desk-light-close"
+                              title="从桌面移除"
+                              aria-label="从桌面移除"
+                              onClick={() => store.removeNode(node.id)}
+                            />
+                            <button
+                              className="desk-light desk-light-min"
+                              title={node.locked ? '解锁' : '锁定'}
+                              aria-label={node.locked ? '解锁' : '锁定'}
+                              onClick={() => store.updateNode(node.id, { locked: !node.locked })}
+                            />
+                            <button
+                              className="desk-light desk-light-zoom"
+                              title="切换无边框"
+                              aria-label="切换无边框"
+                              onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
+                            />
+                          </>
+                        ) : (
+                          <>
+                            <span className="desk-light" />
+                            <span className="desk-light" />
+                            <span className="desk-light" />
+                          </>
+                        )}
                       </span>
-                      <span className="text-[9px] px-1 rounded bg-white/10 shrink-0">T{plugin.manifest.tier}</span>
+                      <span className="desk-title truncate">{plugin.manifest.name}</span>
+                      <span className="desk-chip shrink-0">T{plugin.manifest.tier}</span>
                     </div>
 
                     <div
-                      className="flex items-center gap-1 shrink-0"
+                      className="flex items-center gap-0.5 shrink-0"
                       onPointerDown={(e) => e.stopPropagation()}
                     >
                       <button
                         title="AI 局部魔改界面"
                         onClick={() => openAiModify(plugin.manifest.id)}
-                        className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                        className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                         style={{ color: 'var(--desk-accent)' }}
                       >
-                        <Wand2 size={11} />
+                        <Wand2 size={12} />
                       </button>
-                      <button
-                        title="切换无边框"
-                        onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
-                        className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
-                      >
-                        <Frame size={11} />
-                      </button>
+                      {!store.editMode && (
+                        <button
+                          title="切换无边框"
+                          onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
+                          className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                        >
+                          <Frame size={12} />
+                        </button>
+                      )}
                       {store.editMode && (
                         <>
                           <button
                             title="置顶"
                             onClick={() => store.bringToFront(node.id)}
-                            className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                            className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                           >
-                            <ArrowUpToLine size={11} />
-                          </button>
-                          <button
-                            title={node.locked ? '解锁' : '锁定'}
-                            onClick={() => store.updateNode(node.id, { locked: !node.locked })}
-                            className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
-                          >
-                            {node.locked ? <Lock size={11} /> : <Unlock size={11} />}
+                            <ArrowUpToLine size={12} />
                           </button>
                           <button
                             title="重启插件"
                             onClick={() => void rpc.invoke('sandbox.restartPlugin', plugin.manifest.id)}
-                            className="p-0.5 rounded hover:bg-white/15 cursor-pointer"
+                            className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                           >
-                            <RotateCcw size={11} />
-                          </button>
-                          <button
-                            title="从桌面移除"
-                            onClick={() => store.removeNode(node.id)}
-                            className="p-0.5 rounded hover:bg-red-500/30 text-red-300 cursor-pointer"
-                          >
-                            <Trash2 size={11} />
+                            <RotateCcw size={12} />
                           </button>
                         </>
                       )}
@@ -372,6 +506,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 <div className="flex-1 min-h-0 relative">
                   {plugin.manifest.tier === 2 ? (
                     <Tier2Slot
+                      ref={(handle) => {
+                        if (handle) tier2Refs.current.set(node.id, handle)
+                        else tier2Refs.current.delete(node.id)
+                      }}
                       plugin={plugin}
                       props={node.props}
                       rpc={rpc}
@@ -395,31 +533,49 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                     />
                   )}
                 </div>
-
-                {/* Resize handle (visible on edit mode or hover corner) */}
-                {!node.locked && (store.editMode || isSelected) && (
-                  <div
-                    onPointerDown={(e) => startDrag(node, 'resize', e)}
-                    title="拖拽缩放"
-                    style={{
-                      position: 'absolute',
-                      right: 0,
-                      bottom: 0,
-                      width: 16,
-                      height: 16,
-                      cursor: 'nwse-resize',
-                      background: 'linear-gradient(135deg, transparent 50%, var(--desk-accent) 50%)',
-                      opacity: 0.75,
-                    }}
-                  />
-                )}
               </div>
+            )
+          })}
+
+        {/*
+          Resize knobs live outside the node box on purpose: a Tier 2 widget's native
+          WebContentsView is layered on top of the DOM inside the node, so a handle placed
+          in the bottom-right corner is visible through it but never receives the pointer.
+          Hidden while dragging because the knob follows the committed rect, not the live one.
+        */}
+        {store.scene.nodes
+          .filter((n) => n.visible)
+          .map((node) => {
+            const plugin = store.plugins.find((p) => p.manifest.id === node.pluginId)
+            if (!plugin || !plugin.enabled || node.locked) return null
+            const isSelected = store.selectedNodeId === node.id
+            if (!(store.editMode || isSelected) || drag?.nodeId === node.id) return null
+            return (
+              <div
+                key={`${node.id}-resize`}
+                onPointerDown={(e) => startDrag(node, 'resize', e)}
+                title="拖拽缩放"
+                style={{
+                  position: 'fixed',
+                  left: node.x + node.w + 4,
+                  top: node.y + node.h + 4,
+                  width: 16,
+                  height: 16,
+                  zIndex: node.zIndex + 1,
+                  pointerEvents: 'auto',
+                  cursor: 'nwse-resize',
+                  borderRadius: 999,
+                  background: 'var(--desk-accent)',
+                  boxShadow: '0 0 0 2px var(--desk-bg-surface-strong), 0 2px 6px rgba(0, 0, 0, 0.28)',
+                }}
+              />
             )
           })}
       </main>
 
-      {store.editMode && (
+      {inspectorPresence.mounted && (
         <EditInspector
+          exiting={inspectorPresence.exiting}
           scene={{ ...store.scene, wallpaperProps: effectiveWallpaperProps }}
           plugins={store.plugins}
           selectedNode={selectedNode}
@@ -427,10 +583,11 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           rpc={rpc}
           onClose={() => store.setEditMode(false)}
           onChangeLayoutMode={(mode) => {
+            // Canvas widgets have their own layout mode; the window manager's mode
+            // (top bar) no longer drives them.
             if (mode === 'free' || mode === 'tiling' || mode === 'grid' || mode === 'monocle') {
               store.setLayoutMode(mode)
             }
-            void rpc.invoke('wm.setMode', mode)
           }}
           onSetThemePreset={store.setThemePreset}
           onUpdateThemeToken={store.updateThemeToken}
@@ -446,10 +603,19 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         />
       )}
 
-      <PermissionModal request={permissionPrompt} onDecision={(id, d) => void handlePermissionDecision(id, d)} />
-      <BundleImportModal request={bundleImportPrompt} onDecision={(id, d) => void handleBundleImportDecision(id, d)} />
+      <PermissionModal
+        request={permissionPrompt}
+        exiting={permissionPresence.exiting}
+        onDecision={(id, d) => void handlePermissionDecision(id, d)}
+      />
+      <BundleImportModal
+        request={bundleImportPrompt}
+        exiting={bundleImportPresence.exiting}
+        onDecision={(id, d) => void handleBundleImportDecision(id, d)}
+      />
       <HealthMonitor
-        open={healthOpen}
+        open={healthPresence.mounted}
+        exiting={healthPresence.exiting}
         rpc={rpc}
         onClose={() => setHealthOpen(false)}
         onAiRepair={(id) => openAiModify(id)}
@@ -480,7 +646,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .invoke<{ theme?: ThemeTokens }>('scene.load')
       .then((s) => {
         if (s?.theme) {
-          applyThemeToDocument(s.theme)
+          applyThemeToDocument(s.theme, { animate: false })
           setThemePreset(s.theme.presetId)
         }
       })
@@ -594,13 +760,49 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     hoveredIndex: -1,
   })
   const [focusBorder, setFocusBorder] = useState<FocusBorderState>({ active: false })
+  const [closing, setClosing] = useState(false)
+  const closingRef = useRef(false)
+  const closeTimerRef = useRef<number | null>(null)
+  const reducedMotion = usePrefersReducedMotion()
+
+  const cancelPendingClose = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+    closingRef.current = false
+    setClosing(false)
+  }, [])
+
+  // Keep the view mounted for one exit animation. The host delays hiding the overlay
+  // window by the same budget (see bootstrap.ts), so the animation is never cut off.
+  const beginClose = useCallback(() => {
+    if (closingRef.current) return
+    closingRef.current = true
+    setClosing(true)
+    closeTimerRef.current = window.setTimeout(
+      () => {
+        closeTimerRef.current = null
+        closingRef.current = false
+        setView(null)
+        setClosing(false)
+        setTargetPluginId(undefined)
+        setInitialPrompt('')
+      },
+      reducedMotion ? 0 : MOTION_EXIT_MS
+    )
+  }, [reducedMotion])
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current)
+    }
+  }, [])
 
   const closeOverlay = useCallback(() => {
-    setView(null)
-    setTargetPluginId(undefined)
-    setInitialPrompt('')
+    beginClose()
     void rpc.invoke('shell.toggleOverlay', null).catch(() => undefined)
-  }, [rpc])
+  }, [beginClose, rpc])
 
   const loadLauncherData = useCallback(() => {
     void rpc.invoke<OsAppInfo[]>('os.scanApps').then((a) => Array.isArray(a) && setApps(a)).catch(() => undefined)
@@ -618,7 +820,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }, [rpc])
 
   useEffect(() => {
-    void rpc.invoke<{ theme?: ThemeTokens }>('scene.load').then((s) => s?.theme && applyThemeToDocument(s.theme)).catch(() => undefined)
+    void rpc.invoke<{ theme?: ThemeTokens }>('scene.load').then((s) => s?.theme && applyThemeToDocument(s.theme, { animate: false })).catch(() => undefined)
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
     void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
@@ -627,6 +829,11 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
       rpc.on<{ view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null; targetPluginId?: string }>('overlay:view', (ev) => {
+        if (ev.view === null) {
+          beginClose()
+          return
+        }
+        cancelPendingClose()
         setView(ev.view)
         setTargetPluginId(ev.targetPluginId)
         setEvents([])
@@ -668,7 +875,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     return () => {
       for (const u of unsubs) u()
     }
-  }, [rpc, loadLauncherData, loadAiData])
+  }, [rpc, loadLauncherData, loadAiData, beginClose, cancelPendingClose])
 
   useEffect(() => {
     if (!view) return
@@ -691,6 +898,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     return (
       <HealthMonitor
         open={true}
+        exiting={closing}
         rpc={rpc}
         onClose={closeOverlay}
         onAiRepair={(id) => {
@@ -707,6 +915,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     return (
       <WindowSwitcherPlugin
         state={switcherState}
+        exiting={closing}
         hookStatus={hookStatus}
         floatingHwnds={wmState?.floatingHwnds ?? []}
         onSelect={(hwnd) => void rpc.invoke('switcher.select', hwnd)}
@@ -733,6 +942,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         apps={apps}
         windows={windows}
         plugins={plugins}
+        exiting={closing}
         layoutMode={wmState?.mode}
         onClose={closeOverlay}
         onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
@@ -790,6 +1000,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       mode={targetPlugin ? 'modify' : 'create'}
       initialPrompt={initialPrompt}
       targetPlugin={targetPlugin}
+      exiting={closing}
       events={events}
       lastResult={lastResult}
       isRunning={isRunning}

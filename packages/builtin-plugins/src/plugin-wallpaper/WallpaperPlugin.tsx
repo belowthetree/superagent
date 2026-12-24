@@ -7,6 +7,12 @@ export interface WallpaperProps {
   style?: 'aurora' | 'mesh' | 'grid' | 'solid'
   showGridLines?: boolean
   intensity?: number
+  /**
+   * Slow transform-only drift of the aurora blobs.
+   * Every blurred panel on the desktop re-blurs while the wallpaper moves, so turn it
+   * off on weak GPUs. Automatically disabled when the OS asks for reduced motion.
+   */
+  motion?: boolean
 }
 
 export const WallpaperPlugin: React.FC<WallpaperProps> = ({
@@ -15,9 +21,11 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
   style = 'aurora',
   showGridLines = true,
   intensity = 0.7,
+  motion = true,
 }) => {
-  const isPixel = theme.presetId === 'pixel-retro'
   const isLight = theme.presetId === 'glass-light'
+  const drift = (variant: 'a' | 'b' | 'c') =>
+    motion ? `desk-aurora-blob desk-aurora-blob-${variant}` : ''
 
   return (
     <div
@@ -27,28 +35,28 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         zIndex: 0,
       }}
     >
-      {/* Aurora dynamic blobs */}
-      {style === 'aurora' && !isPixel && (
+      {/* Aurora blobs in macOS system colors: blue, indigo, warm orange / purple. */}
+      {style === 'aurora' && (
         <>
           <div
-            className="absolute -top-32 -left-24 w-[640px] h-[640px] rounded-full blur-[120px] transition-all duration-700"
+            className={`absolute -top-32 -left-24 w-[640px] h-[640px] rounded-full blur-[120px] ${drift('a')}`}
             style={{
               background: theme['--desk-accent'],
-              opacity: (isLight ? 0.25 : 0.22) * intensity,
+              opacity: (isLight ? 0.3 : 0.26) * intensity,
             }}
           />
           <div
-            className="absolute top-[28%] right-[-8%] w-[560px] h-[560px] rounded-full blur-[130px] transition-all duration-700"
+            className={`absolute top-[28%] right-[-8%] w-[560px] h-[560px] rounded-full blur-[130px] ${drift('b')}`}
             style={{
-              background: theme.presetId === 'cyber-neon' ? '#22d3ee' : '#6366f1',
+              background: '#5e5ce6',
+              opacity: (isLight ? 0.26 : 0.24) * intensity,
+            }}
+          />
+          <div
+            className={`absolute bottom-[-16%] left-[32%] w-[620px] h-[420px] rounded-full blur-[140px] ${drift('c')}`}
+            style={{
+              background: isLight ? '#ff9f0a' : '#bf5af2',
               opacity: (isLight ? 0.22 : 0.2) * intensity,
-            }}
-          />
-          <div
-            className="absolute bottom-[-16%] left-[32%] w-[620px] h-[420px] rounded-full blur-[140px] transition-all duration-700"
-            style={{
-              background: theme.presetId === 'cyber-neon' ? '#e879f9' : '#0ea5e9',
-              opacity: 0.16 * intensity,
             }}
           />
         </>
@@ -59,30 +67,20 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         <div
           className="absolute inset-0"
           style={{
-            backgroundImage: `radial-gradient(circle at 18% 24%, ${theme['--desk-accent-soft']} 0%, transparent 45%), radial-gradient(circle at 82% 70%, rgba(167,139,250,0.18) 0%, transparent 50%)`,
+            backgroundImage: `radial-gradient(circle at 18% 24%, ${theme['--desk-accent-soft']} 0%, transparent 45%), radial-gradient(circle at 82% 70%, rgba(191, 90, 242, 0.16) 0%, transparent 50%)`,
           }}
         />
       )}
 
-      {/* Subtle spatial grid overlay (brighter during Edit Mode) */}
+      {/* Spatial grid: barely there normally, visible while arranging widgets in Edit Mode */}
       {(showGridLines || editMode) && (
-        <div
-          className="absolute inset-0 transition-opacity duration-200"
-          style={{
-            opacity: editMode ? 0.42 : isPixel ? 0.18 : 0.12,
-            backgroundImage: `linear-gradient(to right, ${editMode ? theme['--desk-border-active'] : theme['--desk-border']} 1px, transparent 1px), linear-gradient(to bottom, ${editMode ? theme['--desk-border-active'] : theme['--desk-border']} 1px, transparent 1px)`,
-            backgroundSize: isPixel ? '24px 24px' : '48px 48px',
-          }}
-        />
-      )}
-
-      {/* Pixel scanline gloss */}
-      {isPixel && (
         <div
           className="absolute inset-0"
           style={{
-            backgroundImage:
-              'repeating-linear-gradient(0deg, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0.03) 1px, transparent 1px, transparent 3px)',
+            opacity: editMode ? 0.32 : 0.07,
+            backgroundImage: `linear-gradient(to right, ${editMode ? theme['--desk-border-active'] : theme['--desk-border']} 1px, transparent 1px), linear-gradient(to bottom, ${editMode ? theme['--desk-border-active'] : theme['--desk-border']} 1px, transparent 1px)`,
+            backgroundSize: '48px 48px',
+            transition: 'opacity var(--desk-duration-base) var(--desk-ease-out)',
           }}
         />
       )}
