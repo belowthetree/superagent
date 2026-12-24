@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "ses_d57759402ffe7TMdomzW11pKcv",
+  "platform": "opencode",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "MiniMax-M4"
+  ],
+  "started_at": "2026-12-24T15:05:26Z",
+  "updated_at": "2026-12-24T15:05:26Z",
+  "turn_count": 1,
+  "step_count": 39,
+  "token_summary": {
+    "input_tokens": 138501,
+    "cache_read_tokens": 2953728,
+    "output_tokens": 11291
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "425437edf056d2ffbcabbc4e19a16bfaf0aa5ef1",
+    "head_commit": "425437edf056d2ffbcabbc4e19a16bfaf0aa5ef1",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 50,
+      "insertions": 3192,
+      "deletions": 1320
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 62,
+    "counts_by_category": {
+      "workspace_path": 62
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm test 2>&1 | Select-Object -Last 60",
+    "last_test_exit_code": 0
+  }
+}
