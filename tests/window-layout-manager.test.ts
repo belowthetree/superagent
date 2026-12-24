@@ -1,7 +1,7 @@
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   DwindleTree,
@@ -703,6 +703,283 @@ describe('Hyprland DwindleTree BSP engine', () => {
       expect(focused).toEqual(['2'])
 
       wm.dispose()
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+function collectTreeLeaves(node: ReturnType<DwindleTree['getRoot']>): string[] {
+  if (!node) return []
+  if (node.kind === 'leaf') return [node.hwnd]
+  return [...collectTreeLeaves(node.first), ...collectTreeLeaves(node.second)]
+}
+
+describe('Win+D Show Desktop Dwindle stability regressions', () => {
+  const WIDE: SimpleRect = { x: 0, y: 0, w: 1920, h: 1080 }
+
+  it('preserves Dwindle tree across >600ms Show Desktop, stray OS events, and scrambled MRU on restore', () => {
+    vi.useFakeTimers()
+    try {
+      let windows: OsWindowInfo[] = [
+        makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+        makeWin('2', 'managed', { title: 'Chrome', isForeground: false }),
+        makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
+      ]
+      const lastRects = new Map<string, SimpleRect>()
+
+      const wm = new WindowLayoutManager({
+        listWindows: () => windows,
+        applyBatch: (placements) => {
+          for (const p of placements) lastRects.set(p.hwnd, p.rect)
+          return { applied: placements.map((p) => p.hwnd), failed: [] }
+        },
+        getWorkArea: () => WIDE,
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+      })
+
+      wm.setMode('tiling')
+      const slotLeft = { ...lastRects.get('1')! }
+      const slotTopRight = { ...lastRects.get('2')! }
+      const slotBottomRight = { ...lastRects.get('3')! }
+
+      // Enter Show Desktop and minimize all windows
+      wm.beginShowDesktop(['1', '2', '3'])
+      windows = windows.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
+
+      // Wait >600ms while noisy OS events and a stray relayout fire
+      vi.advanceTimersByTime(2000)
+      wm.handleWinEvent({ type: 'win-minimize', hwnd: '1' })
+      wm.handleWinEvent({ type: 'win-hide', hwnd: '2' })
+      wm.handleWinEvent({ type: 'win-show', hwnd: '9999' })
+      wm.handleWinEvent({ type: 'win-destroy', hwnd: '9999' })
+      wm.relayout('win-show')
+      expect(collectTreeLeaves(wm.getTreeSnapshot().root)).toEqual(['1', '2', '3'])
+
+      // Restore with scrambled MRU order [1, 3, 2]
+      windows = [
+        makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+        makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
+        makeWin('2', 'managed', { title: 'Chrome', isForeground: false }),
+      ]
+      wm.endShowDesktop(['3', '2', '1'])
+      vi.advanceTimersByTime(100)
+
+      expect(lastRects.get('1')).toEqual(slotLeft)
+      expect(lastRects.get('2')).toEqual(slotTopRight)
+      expect(lastRects.get('3')).toEqual(slotBottomRight)
+
+      wm.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not prune a slow-restoring Chrome window during staggered Win+D restore', () => {
+    vi.useFakeTimers()
+    try {
+      let windows: OsWindowInfo[] = [
+        makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+        makeWin('2', 'managed', { title: 'Chrome', isForeground: false }),
+        makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
+      ]
+      const lastRects = new Map<string, SimpleRect>()
+
+      const wm = new WindowLayoutManager({
+        listWindows: () => windows,
+        applyBatch: (placements) => {
+          for (const p of placements) lastRects.set(p.hwnd, p.rect)
+          return { applied: placements.map((p) => p.hwnd), failed: [] }
+        },
+        getWorkArea: () => WIDE,
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+      })
+
+      wm.setMode('tiling')
+      const slotLeft = { ...lastRects.get('1')! }
+      const slotTopRight = { ...lastRects.get('2')! }
+      const slotBottomRight = { ...lastRects.get('3')! }
+
+      wm.beginShowDesktop(['1', '2', '3'])
+      windows = windows.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
+      wm.endShowDesktop(['3', '2', '1'])
+
+      // Fast windows 1 and 3 restore immediately while Chrome (2) stays minimized
+      windows = windows.map((w) => (w.hwnd === '2' ? w : { ...w, isMinimized: false }))
+      vi.advanceTimersByTime(250)
+      wm.handleWinEvent({ type: 'win-restore', hwnd: '1' })
+      wm.handleWinEvent({ type: 'win-restore', hwnd: '3' })
+      vi.advanceTimersByTime(250)
+      wm.handleWinEvent({ type: 'win-show', hwnd: '8888' })
+      wm.handleWinEvent({ type: 'win-hide', hwnd: '8888' })
+      wm.relayout('bg-event')
+      vi.advanceTimersByTime(250)
+
+      expect(collectTreeLeaves(wm.getTreeSnapshot().root)).toEqual(['1', '2', '3'])
+
+      // Chrome finally finishes restoring after 750ms
+      windows = windows.map((w) => ({ ...w, isMinimized: false, isForeground: w.hwnd === '1' }))
+      wm.handleWinEvent({ type: 'win-restore', hwnd: '2' })
+
+      expect(wm.getState().lastAction).toBe('show-desktop-restore')
+      expect(lastRects.get('1')).toEqual(slotLeft)
+      expect(lastRects.get('2')).toEqual(slotTopRight)
+      expect(lastRects.get('2')).not.toEqual(slotBottomRight)
+      expect(lastRects.get('3')).toEqual(slotBottomRight)
+
+      wm.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels queued relayoutTimer on Show Desktop, exits on new window launch, and settles destroyed window fast', () => {
+    vi.useFakeTimers()
+    try {
+      let windows: OsWindowInfo[] = [
+        makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+        makeWin('2', 'managed', { title: 'Chrome', isForeground: false }),
+        makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
+      ]
+      const lastRects = new Map<string, SimpleRect>()
+
+      const wm = new WindowLayoutManager({
+        listWindows: () => windows,
+        applyBatch: (placements) => {
+          for (const p of placements) lastRects.set(p.hwnd, p.rect)
+          return { applied: placements.map((p) => p.hwnd), failed: [] }
+        },
+        getWorkArea: () => WIDE,
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+      })
+
+      wm.setMode('tiling')
+      vi.advanceTimersByTime(300)
+
+      // Queue a relayoutTimer 50ms before Win+D hits
+      wm.handleWinEvent({ type: 'win-show', hwnd: '99' })
+      vi.advanceTimersByTime(50)
+      windows = windows.map((w) => (w.hwnd === '2' ? { ...w, isMinimized: true } : w))
+      wm.beginShowDesktop(['1', '2', '3'])
+      vi.advanceTimersByTime(250)
+      expect(collectTreeLeaves(wm.getTreeSnapshot().root)).toEqual(['1', '2', '3'])
+
+      // All 3 minimized, wait >600ms, then launch brand-new window 4
+      windows = windows.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
+      vi.advanceTimersByTime(700)
+      windows = [...windows, makeWin('4', 'managed', { title: 'NewApp', isForeground: true })]
+      wm.handleWinEvent({ type: 'win-show', hwnd: '4' })
+      vi.advanceTimersByTime(200)
+      expect(collectTreeLeaves(wm.getTreeSnapshot().root)).toContain('4')
+
+      wm.dispose()
+
+      // Closing a window during Show Desktop settles restore in ~80ms instead of waiting 2500ms
+      let windows2: OsWindowInfo[] = [
+        makeWin('1', 'managed', { title: 'Left', isForeground: true }),
+        makeWin('2', 'managed', { title: 'Chrome', isForeground: false }),
+        makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
+      ]
+      const rects2 = new Map<string, SimpleRect>()
+      const wm2 = new WindowLayoutManager({
+        listWindows: () => windows2,
+        applyBatch: (placements) => {
+          for (const p of placements) rects2.set(p.hwnd, p.rect)
+          return { applied: placements.map((p) => p.hwnd), failed: [] }
+        },
+        getWorkArea: () => WIDE,
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+      })
+
+      wm2.setMode('tiling')
+      wm2.beginShowDesktop(['1', '2', '3'])
+      windows2 = windows2.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
+      wm2.handleWinEvent({ type: 'win-destroy', hwnd: '2' })
+      windows2 = windows2.filter((w) => w.hwnd !== '2')
+      windows2 = windows2.map((w) => ({ ...w, isMinimized: false, isForeground: w.hwnd === '1' }))
+
+      wm2.endShowDesktop(['3', '2', '1'])
+      vi.advanceTimersByTime(100)
+      expect(wm2.getState().lastAction).toBe('show-desktop-restore')
+      expect(wm2.getState().managedCount).toBe(2)
+      expect(rectsOverlap(rects2.get('1')!, rects2.get('3')!)).toBe(false)
+
+      wm2.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves MRU order in OSBridgeService across Win+D bulk minimize and restore churn', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-mru-guard-test-'))
+    try {
+      const ctx = new Context()
+      ctx.provide('hostDeps', {
+        userdataDir: dir,
+        repoRoot: dir,
+        sharedRuntimeDir: dir,
+      } satisfies HostRuntimeDeps)
+      new IpcGatewayService(ctx)
+      const osBridge = new OSBridgeService(ctx)
+
+      vi.spyOn(osBridge as unknown as { loadWin32: () => unknown }, 'loadWin32').mockReturnValue(null)
+      let mockWindows: OsWindowInfo[] = [
+        makeWin('1', 'managed', { isForeground: true }),
+        makeWin('2', 'managed', { isForeground: false }),
+        makeWin('3', 'managed', { isForeground: false }),
+      ]
+      vi.spyOn(osBridge, 'listOpenWindows').mockImplementation(() => mockWindows)
+
+      // Seed initial MRU order: ['1', '2', '3']
+      osBridge.recordWindowForeground('3')
+      osBridge.recordWindowForeground('2')
+      osBridge.recordWindowForeground('1')
+      expect(osBridge.getMruOrder()).toEqual(['1', '2', '3'])
+
+      // Win+D minimize
+      const minState = osBridge.toggleShowSuperagentDesktop()
+      expect(minState.active).toBe(true)
+      expect(osBridge.getShowDesktopTransition()).toEqual({
+        active: true,
+        minimizedHwnds: ['1', '2', '3'],
+        restoredHwnds: [],
+      })
+
+      // Out-of-order async minimize notifications must not scramble MRU
+      osBridge.recordWindowMinimized('1')
+      osBridge.recordWindowMinimized('3')
+      osBridge.recordWindowMinimized('2')
+      expect(osBridge.getMruOrder()).toEqual(['1', '2', '3'])
+
+      // Win+D restore
+      mockWindows = mockWindows.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
+      const resState = osBridge.toggleShowSuperagentDesktop()
+      expect(resState.active).toBe(false)
+      expect(osBridge.getShowDesktopTransition().restoredHwnds).toEqual(['3', '2', '1'])
+
+      // Out-of-order async foreground notifications must not scramble MRU
+      osBridge.recordWindowForeground('2')
+      osBridge.recordWindowForeground('3')
+      osBridge.recordWindowForeground('1')
+      expect(osBridge.getMruOrder()).toEqual(['1', '2', '3'])
+
+      await ctx.fiber.dispose()
     } finally {
       await fsp.rm(dir, { recursive: true, force: true })
     }

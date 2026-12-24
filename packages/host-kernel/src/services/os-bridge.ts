@@ -318,10 +318,16 @@ export class OSBridgeService extends Service {
     active: boolean
     minimizedHwnds: string[]
     prevForegroundHwnd: string | null
+    savedMruOrder: string[] | null
+    mruGuardUntil: number
+    lastRestoredHwnds: string[]
   } = {
     active: false,
     minimizedHwnds: [],
     prevForegroundHwnd: null,
+    savedMruOrder: null,
+    mruGuardUntil: 0,
+    lastRestoredHwnds: [],
   }
   private readonly winDState: { enabled: boolean } = { enabled: true }
   private readonly tilingWinState: { enabled: boolean } = { enabled: false }
@@ -1334,12 +1340,39 @@ export class OSBridgeService extends Service {
     }
   }
 
+  getShowDesktopTransition(): { active: boolean; minimizedHwnds: string[]; restoredHwnds: string[] } {
+    return {
+      active: this.showDesktopState.active,
+      minimizedHwnds: [...this.showDesktopState.minimizedHwnds],
+      restoredHwnds: [...this.showDesktopState.lastRestoredHwnds],
+    }
+  }
+
+  getMruOrder(): string[] {
+    return [...this.mruState.order]
+  }
+
+  private isWindowAlive(w32: Win32Bindings, hwndStr: string): boolean {
+    try {
+      return Boolean(w32.IsWindow(BigInt(hwndStr)))
+    } catch {
+      return false
+    }
+  }
+
   toggleShowSuperagentDesktop(): ShowDesktopState {
     const w32 = this.loadWin32()
     const plan = planShowDesktopToggle(this.listOpenWindows(), this.showDesktopState.minimizedHwnds)
     if (plan.action === 'minimize') {
+      const visibleSet = new Set(plan.hwnds)
+      this.showDesktopState.savedMruOrder = [
+        ...plan.hwnds,
+        ...this.mruState.order.filter((h) => !visibleSet.has(h)),
+      ].slice(0, 64)
+      this.showDesktopState.mruGuardUntil = Date.now() + 1500
       this.showDesktopState.minimizedHwnds = plan.hwnds
       this.showDesktopState.prevForegroundHwnd = plan.prevForegroundHwnd ?? null
+      this.showDesktopState.lastRestoredHwnds = []
       this.showDesktopState.active = true
       if (w32) {
         for (const hwndStr of plan.hwnds) {
@@ -1352,8 +1385,25 @@ export class OSBridgeService extends Service {
       }
     } else if (plan.action === 'restore') {
       const prevFg = this.showDesktopState.prevForegroundHwnd
+      const restoredHwnds = [...plan.hwnds]
+      const savedMru = this.showDesktopState.savedMruOrder
+      if (savedMru) {
+        const alive = savedMru.filter((h) => !w32 || this.isWindowAlive(w32, h))
+        const seen = new Set(alive)
+        const extras = this.mruState.order.filter((h) => !seen.has(h))
+        this.mruState.order = [...alive, ...extras].slice(0, 64)
+      }
+      for (const h of restoredHwnds) {
+        this.mruState.minimized.delete(h)
+      }
+      this.showDesktopState.lastRestoredHwnds = restoredHwnds
+      this.showDesktopState.mruGuardUntil = Date.now() + 800
+      this.showDesktopState.minimizedHwnds = []
+      this.showDesktopState.prevForegroundHwnd = null
+      this.showDesktopState.savedMruOrder = null
+      this.showDesktopState.active = false
       if (w32) {
-        for (const hwndStr of plan.hwnds) {
+        for (const hwndStr of restoredHwnds) {
           try {
             const hwnd = BigInt(hwndStr)
             if (w32.IsWindow(hwnd) && w32.IsIconic(hwnd)) {
@@ -1373,10 +1423,8 @@ export class OSBridgeService extends Service {
           // ignore
         }
       }
-      this.showDesktopState.minimizedHwnds = []
-      this.showDesktopState.prevForegroundHwnd = null
-      this.showDesktopState.active = false
     } else {
+      this.showDesktopState.lastRestoredHwnds = []
       this.showDesktopState.active = true
     }
     const next = this.getShowDesktopState()
@@ -1703,6 +1751,13 @@ export class OSBridgeService extends Service {
       }
     }
     this.mruState.minimized.delete(key)
+    if (
+      Date.now() < this.showDesktopState.mruGuardUntil &&
+      (this.showDesktopState.lastRestoredHwnds.includes(key) ||
+        this.showDesktopState.minimizedHwnds.includes(key))
+    ) {
+      return
+    }
     const idx = this.mruState.order.indexOf(key)
     if (idx === 0) return
     if (idx > 0) this.mruState.order.splice(idx, 1)
@@ -1715,6 +1770,12 @@ export class OSBridgeService extends Service {
   recordWindowMinimized(hwndStr: string): void {
     if (!hwndStr || hwndStr === '0') return
     this.mruState.minimized.add(hwndStr)
+    if (
+      Date.now() < this.showDesktopState.mruGuardUntil &&
+      this.showDesktopState.minimizedHwnds.includes(hwndStr)
+    ) {
+      return
+    }
     const idx = this.mruState.order.indexOf(hwndStr)
     if (idx >= 0) {
       this.mruState.order.splice(idx, 1)

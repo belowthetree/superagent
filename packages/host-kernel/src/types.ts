@@ -70,6 +70,8 @@ export interface WindowManagerServiceContract {
   unregisterLayoutStrategy(id: string): boolean
   listLayoutStrategies(): Array<{ id: string; label: string }>
   suppressEventsFor(ms: number): void
+  beginShowDesktop(minimizedHwnds?: readonly string[]): void
+  endShowDesktop(restoredHwnds?: readonly string[]): void
   handleWinEvent(ev: AltTabHookEvent): void
   syncTilingHotkeys(): void
   clearTilingHotkeys(): void

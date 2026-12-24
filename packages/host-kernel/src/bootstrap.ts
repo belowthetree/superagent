@@ -697,12 +697,18 @@ function handleShowSuperagentDesktop() {
   if (panicActive) {
     return { active: false, minimizedCount: 0 }
   }
+  const wm = hostCtx?.get('wm')
+  const osb = hostCtx?.get('osBridge')
   hostCtx?.get('switcher')?.cancel()
   toggleOverlayView(null)
-  hostCtx?.get('wm')?.suppressEventsFor(600)
-  const state = hostCtx?.get('osBridge')?.toggleShowSuperagentDesktop() ?? { active: true, minimizedCount: 0 }
+  wm?.suppressEventsFor(600)
+  const state = osb?.toggleShowSuperagentDesktop() ?? { active: true, minimizedCount: 0 }
+  const transition = osb?.getShowDesktopTransition()
   if (state.active) {
-    hostCtx?.get('wm')?.clearFocusBorderOverlay()
+    if (transition && transition.minimizedHwnds.length > 0) {
+      wm?.beginShowDesktop(transition.minimizedHwnds)
+    }
+    wm?.clearFocusBorderOverlay()
     if (desktopWindow && !desktopWindow.isDestroyed()) {
       desktopWindow.show()
       desktopWindow.focus()
@@ -713,7 +719,8 @@ function handleShowSuperagentDesktop() {
       scheduleEnforceTopbar(50)
     }
   } else {
-    hostCtx?.get('wm')?.scheduleFocusBorderSettle(120)
+    wm?.endShowDesktop(transition?.restoredHwnds ?? [])
+    wm?.scheduleFocusBorderSettle(120)
   }
   return state
 }

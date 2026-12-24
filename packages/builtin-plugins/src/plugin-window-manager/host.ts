@@ -334,6 +334,14 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.state.layoutManager.suppressEventsFor(ms)
   }
 
+  beginShowDesktop(minimizedHwnds: readonly string[] = []): void {
+    this.state.layoutManager.beginShowDesktop(minimizedHwnds)
+  }
+
+  endShowDesktop(restoredHwnds: readonly string[] = []): void {
+    this.state.layoutManager.endShowDesktop(restoredHwnds)
+  }
+
   handleWinEvent(ev: AltTabHookEvent): void {
     this.state.layoutManager.handleWinEvent(ev)
   }

@@ -63,6 +63,13 @@ export class WindowLayoutManager {
   private lastAction = ''
   private suppressUntil = 0
   private relayoutTimer: NodeJS.Timeout | null = null
+  private showDesktopSuspended = false
+  private showDesktopMinimizedHwnds = new Set<string>()
+  private showDesktopStartedAt = 0
+  private pendingRestoreHwnds = new Set<string>()
+  private restoreStartedAt = 0
+  private restoreDeadline = 0
+  private restoreSettleTimer: NodeJS.Timeout | null = null
   private dragHwnd: string | null = null
   private dragTitle: string | undefined
   private snapState: SnapPreviewState = {
@@ -116,15 +123,140 @@ export class WindowLayoutManager {
     return id === 'free' || id === 'tiling' || this.strategies.has(id)
   }
 
-  dispose(): void {
+  private clearRelayoutTimer(): void {
     if (this.relayoutTimer) {
       clearTimeout(this.relayoutTimer)
       this.relayoutTimer = null
     }
   }
 
+  private clearRestoreSettleTimer(): void {
+    if (this.restoreSettleTimer) {
+      clearTimeout(this.restoreSettleTimer)
+      this.restoreSettleTimer = null
+    }
+  }
+
+  private resetShowDesktopState(): void {
+    this.showDesktopSuspended = false
+    this.showDesktopMinimizedHwnds.clear()
+    this.showDesktopStartedAt = 0
+    this.pendingRestoreHwnds.clear()
+    this.restoreStartedAt = 0
+    this.restoreDeadline = 0
+    this.clearRestoreSettleTimer()
+  }
+
+  private isStillMinimizingForShowDesktop(managed: OsWindowInfo[]): boolean {
+    if (!this.showDesktopSuspended) return false
+    if (managed.length === 0) return true
+    if (Date.now() - this.showDesktopStartedAt < 2000) {
+      return managed.every((w) => this.showDesktopMinimizedHwnds.has(w.hwnd))
+    }
+    return false
+  }
+
+  private scheduleRestoreSettleCheck(delayMs: number): void {
+    this.clearRestoreSettleTimer()
+    this.restoreSettleTimer = setTimeout(() => {
+      this.restoreSettleTimer = null
+      this.checkPendingRestores('show-desktop-restore')
+    }, delayMs)
+  }
+
+  private checkPendingRestores(reason: string): void {
+    if (this.pendingRestoreHwnds.size === 0) return
+    if (this.mode === 'free') {
+      this.pendingRestoreHwnds.clear()
+      this.restoreStartedAt = 0
+      this.restoreDeadline = 0
+      this.clearRestoreSettleTimer()
+      return
+    }
+    const all = this.deps.listWindows()
+    const byHwnd = new Map<string, OsWindowInfo>()
+    for (const w of all) {
+      byHwnd.set(w.hwnd, w)
+    }
+    for (const h of Array.from(this.pendingRestoreHwnds)) {
+      const win = byHwnd.get(h)
+      if (!win || !win.isMinimized) {
+        this.pendingRestoreHwnds.delete(h)
+      }
+    }
+    if (this.pendingRestoreHwnds.size === 0 || Date.now() >= this.restoreDeadline) {
+      const timedOut = this.pendingRestoreHwnds.size > 0
+      this.pendingRestoreHwnds.clear()
+      this.restoreStartedAt = 0
+      this.restoreDeadline = 0
+      this.clearRestoreSettleTimer()
+      this.relayout(timedOut ? `${reason}-timeout` : reason)
+      return
+    }
+    this.scheduleRestoreSettleCheck(80)
+  }
+
+  dispose(): void {
+    this.clearRelayoutTimer()
+    this.resetShowDesktopState()
+  }
+
   suppressEventsFor(ms: number): void {
     this.suppressUntil = Math.max(this.suppressUntil, Date.now() + ms)
+    this.clearRelayoutTimer()
+  }
+
+  beginShowDesktop(minimizedHwnds: readonly string[] = []): void {
+    this.clearRelayoutTimer()
+    this.clearRestoreSettleTimer()
+    this.pendingRestoreHwnds.clear()
+    this.restoreStartedAt = 0
+    this.restoreDeadline = 0
+    if (minimizedHwnds.length > 0) {
+      if (this.showDesktopSuspended) {
+        for (const h of minimizedHwnds) {
+          this.showDesktopMinimizedHwnds.add(h)
+        }
+      } else {
+        this.showDesktopSuspended = true
+        this.showDesktopMinimizedHwnds = new Set(minimizedHwnds)
+      }
+      this.showDesktopStartedAt = Date.now()
+    }
+    this.suppressEventsFor(600)
+  }
+
+  endShowDesktop(restoredHwnds: readonly string[] = []): void {
+    this.clearRelayoutTimer()
+    this.clearRestoreSettleTimer()
+    this.showDesktopSuspended = false
+    this.showDesktopMinimizedHwnds.clear()
+    this.showDesktopStartedAt = 0
+
+    const toAwait = new Set<string>()
+    for (const h of restoredHwnds) {
+      if (
+        !this.floatingOverrides.has(h) &&
+        !this.uipiRejected.has(h) &&
+        (this.mode !== 'tiling' || this.tree.has(h) || this.tree.size() === 0)
+      ) {
+        toAwait.add(h)
+      }
+    }
+
+    if (this.mode !== 'free' && toAwait.size > 0) {
+      this.pendingRestoreHwnds = toAwait
+      const now = Date.now()
+      this.restoreStartedAt = now
+      this.restoreDeadline = now + 2500
+      this.suppressEventsFor(250)
+      this.scheduleRestoreSettleCheck(80)
+    } else {
+      this.pendingRestoreHwnds.clear()
+      this.restoreStartedAt = 0
+      this.restoreDeadline = 0
+      this.suppressEventsFor(600)
+    }
   }
 
   getMode(): LayoutMode | string {
@@ -165,6 +297,8 @@ export class WindowLayoutManager {
   }
 
   setMode(mode: LayoutMode | string): WindowManagerState {
+    this.clearRelayoutTimer()
+    this.resetShowDesktopState()
     const nextMode = this.hasStrategy(mode) ? mode : 'free'
     this.mode = nextMode
     this.maximizedHwnd = null
@@ -237,7 +371,7 @@ export class WindowLayoutManager {
     }
   }
 
-  private applyDwindleTree(reason: string): WindowManagerState {
+  private applyDwindleTree(reason: string, skipHwnds?: ReadonlySet<string>): WindowManagerState {
     const area = this.deps.getWorkArea()
     const leafOrder = this.tree.getLeafOrder()
     this.managedCount = leafOrder.length
@@ -253,19 +387,22 @@ export class WindowLayoutManager {
     const rectMap = this.tree.computeRects(area)
     const floatRect = this.maximizedHwnd ? this.computeFloatingMaximizeRect(area) : null
     const placements = leafOrder
+      .filter((id) => !skipHwnds?.has(id))
       .map((id) => ({
         hwnd: id,
         rect: id === this.maximizedHwnd && floatRect ? floatRect : rectMap[id],
       }))
       .filter((p): p is { hwnd: string; rect: SimpleRect } => Boolean(p.rect))
 
-    this.suppressUntil = Date.now() + 250
-    const result = this.deps.applyBatch(placements)
-    for (const badHwnd of result.failed) {
-      this.uipiRejected.add(badHwnd)
-      this.tree.remove(badHwnd)
-      if (this.maximizedHwnd === badHwnd) {
-        this.maximizedHwnd = null
+    if (placements.length > 0) {
+      this.suppressUntil = Date.now() + 250
+      const result = this.deps.applyBatch(placements)
+      for (const badHwnd of result.failed) {
+        this.uipiRejected.add(badHwnd)
+        this.tree.remove(badHwnd)
+        if (this.maximizedHwnd === badHwnd) {
+          this.maximizedHwnd = null
+        }
       }
     }
     this.managedCount = this.tree.size()
@@ -415,21 +552,46 @@ export class WindowLayoutManager {
         !this.uipiRejected.has(w.hwnd)
     )
 
+    if (this.showDesktopSuspended) {
+      const isExplicit =
+        reason === 'manual' ||
+        reason.startsWith('mode-change:') ||
+        reason === 'exit-panic' ||
+        reason === 'reboot'
+      if (!isExplicit && this.isStillMinimizingForShowDesktop(managed)) {
+        this.lastAction = reason
+        this.deps.emitState(this.getState())
+        return this.getState()
+      }
+      this.showDesktopSuspended = false
+      this.showDesktopMinimizedHwnds.clear()
+      this.showDesktopStartedAt = 0
+    }
+
+    const stillRestoring = new Set<string>()
+    if (this.pendingRestoreHwnds.size > 0 && Date.now() < this.restoreDeadline) {
+      for (const w of all) {
+        if (w.isMinimized && this.pendingRestoreHwnds.has(w.hwnd) && this.tree.has(w.hwnd)) {
+          stillRestoring.add(w.hwnd)
+        }
+      }
+    }
+
     const managedSet = new Set(managed.map((w) => w.hwnd))
     const fgManaged = managed.find((w) => w.isForeground)
     if (fgManaged) {
       this.focusedHwnd = fgManaged.hwnd
-    } else if (this.focusedHwnd && !managedSet.has(this.focusedHwnd)) {
+    } else if (this.focusedHwnd && !managedSet.has(this.focusedHwnd) && !stillRestoring.has(this.focusedHwnd)) {
       this.focusedHwnd = null
     }
 
     if (this.mode === 'tiling') {
       this.tree.syncWindows(
-        managed.map((w) => w.hwnd),
+        [...managed.map((w) => w.hwnd), ...Array.from(stillRestoring)],
         this.focusedHwnd,
         area
       )
-      return this.applyDwindleTree(reason)
+      return this.applyDwindleTree(reason, stillRestoring.size > 0 ? stillRestoring : undefined)
     }
 
     this.managedCount = managed.length
@@ -464,8 +626,9 @@ export class WindowLayoutManager {
 
   private scheduleRelayout(reason: string): void {
     if (this.mode === 'free') return
+    if (this.pendingRestoreHwnds.size > 0 && Date.now() < this.restoreDeadline) return
     if (Date.now() < this.suppressUntil) return
-    if (this.relayoutTimer) clearTimeout(this.relayoutTimer)
+    this.clearRelayoutTimer()
     this.relayoutTimer = setTimeout(() => {
       this.relayoutTimer = null
       this.relayout(reason)
@@ -502,15 +665,103 @@ export class WindowLayoutManager {
       if (ev.type === 'win-destroy') {
         this.floatingOverrides.delete(ev.hwnd)
         this.uipiRejected.delete(ev.hwnd)
-        this.tree.remove(ev.hwnd)
+        this.showDesktopMinimizedHwnds.delete(ev.hwnd)
+        const wasPendingRestore = this.pendingRestoreHwnds.delete(ev.hwnd)
+        const removedFromTree = this.tree.remove(ev.hwnd)
         if (this.focusedHwnd === ev.hwnd) {
           this.focusedHwnd = null
         }
         if (this.maximizedHwnd === ev.hwnd) {
           this.maximizedHwnd = null
         }
-      } else if (ev.type === 'win-minimize' && this.maximizedHwnd === ev.hwnd) {
-        this.maximizedHwnd = null
+        if (this.showDesktopSuspended) {
+          return
+        }
+        if (wasPendingRestore) {
+          if (this.pendingRestoreHwnds.size === 0) {
+            this.restoreStartedAt = 0
+            this.restoreDeadline = 0
+            this.clearRestoreSettleTimer()
+            this.relayout('show-desktop-restore')
+          } else {
+            this.checkPendingRestores('show-desktop-restore')
+          }
+          return
+        }
+        if (this.mode === 'tiling' && !removedFromTree) {
+          return
+        }
+        this.scheduleRelayout(ev.type)
+        return
+      }
+
+      if (this.showDesktopSuspended) {
+        if (ev.type === 'win-minimize' || ev.type === 'win-hide') {
+          return
+        }
+        if (ev.type === 'win-restore') {
+          if (Date.now() < this.suppressUntil) return
+          const hasVisibleManaged = this.deps.listWindows().some(
+            (w) =>
+              w.windowRole === 'managed' &&
+              !w.isMinimized &&
+              !w.isSuperagent &&
+              !this.floatingOverrides.has(w.hwnd) &&
+              !this.uipiRejected.has(w.hwnd)
+          )
+          if (this.showDesktopMinimizedHwnds.has(ev.hwnd) || hasVisibleManaged) {
+            this.showDesktopSuspended = false
+            this.showDesktopMinimizedHwnds.clear()
+            this.showDesktopStartedAt = 0
+            this.scheduleRelayout('win-restore')
+          }
+          return
+        }
+        if (ev.type === 'win-show') {
+          if (Date.now() < this.suppressUntil) return
+          const managed = this.deps.listWindows().filter(
+            (w) =>
+              w.windowRole === 'managed' &&
+              !w.isMinimized &&
+              !w.isSuperagent &&
+              !this.floatingOverrides.has(w.hwnd) &&
+              !this.uipiRejected.has(w.hwnd)
+          )
+          if (!this.isStillMinimizingForShowDesktop(managed)) {
+            this.showDesktopSuspended = false
+            this.showDesktopMinimizedHwnds.clear()
+            this.showDesktopStartedAt = 0
+            this.scheduleRelayout('win-show')
+          }
+          return
+        }
+      }
+
+      if (this.pendingRestoreHwnds.size > 0) {
+        if (ev.type === 'win-restore' && this.pendingRestoreHwnds.has(ev.hwnd)) {
+          if (Date.now() - this.restoreStartedAt >= 80) {
+            this.checkPendingRestores('show-desktop-restore')
+          } else if (!this.restoreSettleTimer) {
+            this.scheduleRestoreSettleCheck(80)
+          }
+          return
+        }
+        if (Date.now() < this.restoreDeadline) {
+          return
+        }
+      }
+
+      if (ev.type === 'win-minimize') {
+        if (this.maximizedHwnd === ev.hwnd) {
+          this.maximizedHwnd = null
+        }
+        if (this.mode === 'tiling' && !this.tree.has(ev.hwnd)) {
+          return
+        }
+      } else if (ev.type === 'win-hide') {
+        if (this.mode === 'tiling' && !this.tree.has(ev.hwnd)) {
+          return
+        }
       }
       this.scheduleRelayout(ev.type)
       return
