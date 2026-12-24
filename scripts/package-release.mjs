@@ -90,7 +90,7 @@ async function stageRuntime(stageDir) {
   }
 
   // Preserve executable bits and bundle symlinks (critical for macOS frameworks).
-  run('cp', ['-a', path.join(electronDist, '.'), stageDir])
+  run('cp', ['-a', `${electronDist}${path.sep}.`, stageDir])
 
   if (isLinux) {
     if (!existsSync(path.join(stageDir, 'electron'))) {
