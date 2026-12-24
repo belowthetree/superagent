@@ -1,0 +1,625 @@
+import type { Context } from '@deepseek-ai/cordis'
+import {
+  THEME_PRESETS,
+  type AgentToolSummary,
+  type DeskPatchConfig,
+  type HyprDirection,
+  type LayoutMode,
+  type LlmToolDefinition,
+  type TaskbarMode,
+  type ThemePresetId,
+  type ThemeTokens,
+} from '@superagent/shared'
+import type { AgentTool } from '@superagent/host-kernel'
+import type { AgentSessionStore } from './session-store'
+import type { WidgetPipelineEngine } from './widget-pipeline'
+
+export class AgentToolRegistry {
+  private readonly tools = new Map<string, AgentTool>()
+
+  register(tool: AgentTool): () => void {
+    this.tools.set(tool.name, tool)
+    return () => {
+      if (this.tools.get(tool.name) === tool) {
+        this.tools.delete(tool.name)
+      }
+    }
+  }
+
+  unregister(name: string): boolean {
+    return this.tools.delete(name)
+  }
+
+  unregisterByPrefix(prefix: string): number {
+    let removed = 0
+    for (const name of Array.from(this.tools.keys())) {
+      if (name.startsWith(prefix)) {
+        this.tools.delete(name)
+        removed += 1
+      }
+    }
+    return removed
+  }
+
+  get(name: string): AgentTool | undefined {
+    return this.tools.get(name)
+  }
+
+  listSummaries(): AgentToolSummary[] {
+    return Array.from(this.tools.values())
+      .map((t) => ({
+        name: t.name,
+        source: t.source,
+        description: t.description,
+        inputSchema: t.inputSchema,
+        risk: t.risk,
+        timeoutMs: t.timeoutMs,
+        pluginId: t.pluginId,
+        serverId: t.serverId,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  toLlmToolDefinitions(): LlmToolDefinition[] {
+    return Array.from(this.tools.values()).map((t) => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.inputSchema,
+      },
+    }))
+  }
+}
+
+export function validateToolInput(
+  schema: Record<string, unknown>,
+  input: unknown
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, error: '工具参数必须为 JSON 对象' }
+  }
+  const obj = input as Record<string, unknown>
+  const required = Array.isArray(schema.required) ? (schema.required as string[]) : []
+  for (const key of required) {
+    if (obj[key] === undefined || obj[key] === null) {
+      return { ok: false, error: `缺少必填参数: ${key}` }
+    }
+  }
+  const props =
+    schema.properties && typeof schema.properties === 'object'
+      ? (schema.properties as Record<string, { type?: string; enum?: unknown[] }>)
+      : {}
+  for (const [key, spec] of Object.entries(props)) {
+    const val = obj[key]
+    if (val === undefined || val === null) continue
+    if (spec.type === 'string' && typeof val !== 'string') {
+      return { ok: false, error: `参数 ${key} 应为 string` }
+    }
+    if (spec.type === 'number' && typeof val !== 'number') {
+      return { ok: false, error: `参数 ${key} 应为 number` }
+    }
+    if (spec.type === 'boolean' && typeof val !== 'boolean') {
+      return { ok: false, error: `参数 ${key} 应为 boolean` }
+    }
+    if (spec.type === 'array' && !Array.isArray(val)) {
+      return { ok: false, error: `参数 ${key} 应为 array` }
+    }
+    if (spec.type === 'object' && (typeof val !== 'object' || Array.isArray(val))) {
+      return { ok: false, error: `参数 ${key} 应为 object` }
+    }
+    if (Array.isArray(spec.enum) && !spec.enum.includes(val)) {
+      return { ok: false, error: `参数 ${key} 取值必须为 ${spec.enum.join(' / ')} 之一` }
+    }
+  }
+  return { ok: true, value: obj }
+}
+
+/**
+ * Registers built-in desktop Agent tools across all three risk tiers (`read` / `mutate` / `dangerous`).
+ */
+export function registerBuiltinDesktopTools(
+  ctx: Context,
+  registry: AgentToolRegistry,
+  deps: {
+    sessionStore: AgentSessionStore
+    widgetPipeline: WidgetPipelineEngine
+  }
+): void {
+  const add = <T = Record<string, unknown>>(tool: AgentTool<T, unknown>) => {
+    registry.register(tool as AgentTool)
+  }
+
+  const requireOsBridge = () => {
+    const osb = ctx.get('osBridge')
+    if (!osb) throw new Error('osBridge 服务当前不可用')
+    return osb
+  }
+
+  const requireWm = () => {
+    const wm = ctx.get('wm')
+    if (!wm) throw new Error('wm 窗口管理服务当前不可用')
+    return wm
+  }
+
+  // ---- READ TOOLS (auto-approved) ----
+
+  add({
+    name: 'desktop.inspect',
+    source: 'builtin',
+    risk: 'read',
+    description: '自省桌面运行时状态：活跃服务、已安装插件、主题 Token、空闲坐标与当前 LLM 路由',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => ctx.inspectHost.getSnapshot(),
+  })
+
+  add({
+    name: 'os.list_windows',
+    source: 'builtin',
+    risk: 'read',
+    description: '列出当前打开的外部应用窗口（含 hwnd、标题、坐标、进程名与所在 displayId）',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => requireOsBridge().listOpenWindows(),
+  })
+
+  add({
+    name: 'os.list_displays',
+    source: 'builtin',
+    risk: 'read',
+    description: '列出所有已连接显示器的物理/DIP 坐标、缩放比例、主屏标记与 displayKey',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => ctx.hostDeps.listDisplays?.() ?? [],
+  })
+
+  add<{ query: string; limit?: number }>({
+    name: 'os.search_files',
+    source: 'builtin',
+    risk: 'read',
+    description: '按关键词搜索本地常用目录中的文件或文件夹',
+    inputSchema: {
+      type: 'object',
+      required: ['query'],
+      properties: {
+        query: { type: 'string', description: '文件名关键词' },
+        limit: { type: 'number', description: '最多返回条数，默认 12' },
+      },
+    },
+    execute: async (input) => requireOsBridge().searchFiles(input.query, input.limit ?? 12),
+  })
+
+  add({
+    name: 'os.scan_apps',
+    source: 'builtin',
+    risk: 'read',
+    description: '扫描系统已安装应用列表',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => requireOsBridge().scanApplications(),
+  })
+
+  add({
+    name: 'clipboard.read',
+    source: 'builtin',
+    risk: 'read',
+    description: '读取当前系统剪贴板文本',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => ({ text: requireOsBridge().readClipboard() }),
+  })
+
+  add({
+    name: 'widget.list',
+    source: 'builtin',
+    risk: 'read',
+    description: '列出已安装的桌面挂件与插件运行时状态',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () =>
+      ctx.sandboxHost.listPlugins().map((p) => ({
+        id: p.manifest.id,
+        name: p.manifest.name,
+        tier: p.manifest.tier,
+        status: p.status,
+        enabled: p.enabled,
+        buildMode: p.manifest.buildMode ?? 'source-jit',
+        lastError: p.lastError,
+      })),
+  })
+
+  add<{ pluginId: string }>({
+    name: 'widget.get_source',
+    source: 'builtin',
+    risk: 'read',
+    description: '读取指定挂件的 manifest 与 source.tsx 源码',
+    inputSchema: {
+      type: 'object',
+      required: ['pluginId'],
+      properties: { pluginId: { type: 'string', description: '插件 ID' } },
+    },
+    execute: async (input) => {
+      const src = await deps.widgetPipeline.getPluginSource(input.pluginId)
+      if (!src) throw new Error(`未找到插件源码: ${input.pluginId}`)
+      return src
+    },
+  })
+
+  add<{ query: string; limit?: number }>({
+    name: 'memory.recall',
+    source: 'builtin',
+    risk: 'read',
+    description: '按关键词检索用户透明长期记忆（memory.json）',
+    inputSchema: {
+      type: 'object',
+      required: ['query'],
+      properties: {
+        query: { type: 'string', description: '检索关键词' },
+        limit: { type: 'number', description: '最多返回条数' },
+      },
+    },
+    execute: async (input) => deps.sessionStore.recall(input.query, input.limit ?? 6),
+  })
+
+  // ---- MUTATE TOOLS (policy-controlled approval) ----
+
+  add<{ hwnd: string }>({
+    name: 'os.focus_window',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '聚焦并前置指定 hwnd 的窗口',
+    inputSchema: {
+      type: 'object',
+      required: ['hwnd'],
+      properties: { hwnd: { type: 'string' } },
+    },
+    execute: async (input) => ({ ok: requireOsBridge().focusWindow(input.hwnd), hwnd: input.hwnd }),
+  })
+
+  add<{ target: string }>({
+    name: 'os.launch_app',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '启动本地应用程序或系统 URI（如 ms-settings:）',
+    inputSchema: {
+      type: 'object',
+      required: ['target'],
+      properties: { target: { type: 'string' } },
+    },
+    execute: async (input) => ({ ok: await requireOsBridge().launchApp(input.target) }),
+  })
+
+  add<{ url: string }>({
+    name: 'os.open_external',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '在默认浏览器中打开外部链接（http/https）',
+    inputSchema: {
+      type: 'object',
+      required: ['url'],
+      properties: { url: { type: 'string' } },
+    },
+    execute: async (input) => ({ ok: await requireOsBridge().openExternal(input.url) }),
+  })
+
+  add<{ mode: LayoutMode }>({
+    name: 'wm.set_mode',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '切换外部窗口管理布局模式（free / tiling / grid / monocle）',
+    inputSchema: {
+      type: 'object',
+      required: ['mode'],
+      properties: { mode: { type: 'string', enum: ['free', 'tiling', 'grid', 'monocle'] } },
+    },
+    execute: async (input) => requireWm().setMode(input.mode),
+  })
+
+  add<{ direction: HyprDirection }>({
+    name: 'wm.move_focus',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '在平铺窗口之间按方向移动焦点（left / right / up / down）',
+    inputSchema: {
+      type: 'object',
+      required: ['direction'],
+      properties: { direction: { type: 'string', enum: ['left', 'right', 'up', 'down'] } },
+    },
+    execute: async (input) => ({ focusedHwnd: requireWm().moveFocus(input.direction) }),
+  })
+
+  add<{ direction: HyprDirection }>({
+    name: 'wm.swap_window',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '按方向与相邻窗口交换位置（支持跨屏）',
+    inputSchema: {
+      type: 'object',
+      required: ['direction'],
+      properties: { direction: { type: 'string', enum: ['left', 'right', 'up', 'down'] } },
+    },
+    execute: async (input) => ({ ok: requireWm().swapWindow(input.direction) }),
+  })
+
+  add<{ hwnd: string; targetDisplayId: string }>({
+    name: 'wm.move_to_display',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '将指定窗口迁移至目标显示器（displayId）',
+    inputSchema: {
+      type: 'object',
+      required: ['hwnd', 'targetDisplayId'],
+      properties: {
+        hwnd: { type: 'string' },
+        targetDisplayId: { type: 'string' },
+      },
+    },
+    execute: async (input) => ({
+      ok: requireWm().moveWindowToDisplay(input.hwnd, input.targetDisplayId),
+      hwnd: input.hwnd,
+      targetDisplayId: input.targetDisplayId,
+    }),
+  })
+
+  add<{ hwnd: string }>({
+    name: 'wm.toggle_floating',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '切换指定窗口在浮动与平铺状态之间转换',
+    inputSchema: {
+      type: 'object',
+      required: ['hwnd'],
+      properties: { hwnd: { type: 'string' } },
+    },
+    execute: async (input) => requireWm().toggleFloating(input.hwnd),
+  })
+
+  add<{ presetId?: ThemePresetId; tokens?: Partial<ThemeTokens> }>({
+    name: 'desktop.set_theme',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '切换桌面主题 Preset（glass-dark / glass-light）或微调语义化主题 Token',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        presetId: { type: 'string', enum: ['glass-dark', 'glass-light'] },
+        tokens: { type: 'object' },
+      },
+    },
+    execute: async (input) => {
+      const currentScene = await ctx.configPatch.loadScene()
+      const basePreset = input.presetId ? THEME_PRESETS[input.presetId] : currentScene.theme
+      const nextTheme: ThemeTokens = {
+        ...basePreset,
+        ...(input.tokens ?? {}),
+        presetId: input.presetId ?? basePreset.presetId,
+      }
+      await ctx.configPatch.saveScene({
+        ...currentScene,
+        theme: nextTheme,
+      })
+      ctx.emit('theme:changed', nextTheme)
+      ctx.sandboxHost.broadcastThemeToTier2(nextTheme)
+      ctx.gateway.broadcast('theme:changed', nextTheme)
+      return { ok: true, theme: nextTheme }
+    },
+  })
+
+  add<{ prompt: string; preferredId?: string; forceSelfHealDemo?: boolean }>({
+    name: 'widget.create',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '通过运行时自省 -> 内存 esbuild JIT 编译 -> 1500ms 试挂载 -> 最多 3 轮自愈创建并挂载新桌面挂件',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        prompt: { type: 'string', description: '挂件功能与视觉描述' },
+        preferredId: { type: 'string', description: '可选的首选插件 ID' },
+        forceSelfHealDemo: { type: 'boolean', description: '是否故意触发一次语法错误以演示自动自愈' },
+      },
+    },
+    timeoutMs: 90000,
+    execute: async (input, tctx) =>
+      deps.widgetPipeline.generatePlugin(
+        {
+          prompt: input.prompt,
+          preferredId: input.preferredId,
+          forceSelfHealDemo: input.forceSelfHealDemo,
+        },
+        { signal: tctx.signal, onProgress: tctx.emitProgress }
+      ),
+  })
+
+  add<{ pluginId: string; instruction: string; forceSelfHealDemo?: boolean }>({
+    name: 'widget.modify',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '对现有动态挂件执行源码级局部修改（保留 pluginId 与持久化 storage），经试挂载验证后热替换',
+    inputSchema: {
+      type: 'object',
+      required: ['pluginId', 'instruction'],
+      properties: {
+        pluginId: { type: 'string' },
+        instruction: { type: 'string' },
+        forceSelfHealDemo: { type: 'boolean' },
+      },
+    },
+    timeoutMs: 90000,
+    execute: async (input, tctx) =>
+      deps.widgetPipeline.modifyPlugin(
+        {
+          pluginId: input.pluginId,
+          instruction: input.instruction,
+          forceSelfHealDemo: input.forceSelfHealDemo,
+        },
+        { signal: tctx.signal, onProgress: tctx.emitProgress }
+      ),
+  })
+
+  add<{ pluginId: string; errorMessage: string; errorStack?: string }>({
+    name: 'widget.repair',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '根据运行时报错或熔断原因自动修复挂件源码并热重载',
+    inputSchema: {
+      type: 'object',
+      required: ['pluginId', 'errorMessage'],
+      properties: {
+        pluginId: { type: 'string' },
+        errorMessage: { type: 'string' },
+        errorStack: { type: 'string' },
+      },
+    },
+    timeoutMs: 90000,
+    execute: async (input, tctx) =>
+      deps.widgetPipeline.repairPlugin(
+        {
+          pluginId: input.pluginId,
+          errorMessage: input.errorMessage,
+          errorStack: input.errorStack,
+        },
+        { signal: tctx.signal, onProgress: tctx.emitProgress }
+      ),
+  })
+
+  add<{ pluginId: string }>({
+    name: 'widget.remove',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '停用并从运行态移除挂件（不永久删除磁盘源码，可重新启用）',
+    inputSchema: {
+      type: 'object',
+      required: ['pluginId'],
+      properties: { pluginId: { type: 'string' } },
+    },
+    execute: async (input) => deps.widgetPipeline.removeWidget(input.pluginId),
+  })
+
+  add<{ text: string; tags?: string[] }>({
+    name: 'memory.remember',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '将用户偏好或常用信息写入透明长期记忆（userdata/agent/memory.json）',
+    inputSchema: {
+      type: 'object',
+      required: ['text'],
+      properties: {
+        text: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    execute: async (input, tctx) =>
+      deps.sessionStore.remember(input.text, input.tags ?? [], tctx.sessionId),
+  })
+
+  add<{ id: string }>({
+    name: 'memory.forget',
+    source: 'builtin',
+    risk: 'mutate',
+    description: '按 ID 删除一条长期记忆条目',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: { id: { type: 'string' } },
+    },
+    execute: async (input) => ({
+      ok: await deps.sessionStore.forget(input.id),
+      id: input.id,
+    }),
+  })
+
+  // ---- DANGEROUS TOOLS (ALWAYS require explicit human approval) ----
+
+  add<{ hwnd: string }>({
+    name: 'os.close_window',
+    source: 'builtin',
+    risk: 'dangerous',
+    description: '发送 WM_CLOSE 关闭指定的外部应用窗口（可能导致未保存工作丢失）',
+    inputSchema: {
+      type: 'object',
+      required: ['hwnd'],
+      properties: { hwnd: { type: 'string' } },
+    },
+    execute: async (input) => ({ ok: requireOsBridge().closeWindow(input.hwnd), hwnd: input.hwnd }),
+  })
+
+  add<{ patch: Partial<DeskPatchConfig> }>({
+    name: 'config.patch',
+    source: 'builtin',
+    risk: 'dangerous',
+    description: '向 desk.patch.yml 写入增量系统配置补丁（影响窗口接管、多屏、插件启停或 Agent 策略）',
+    inputSchema: {
+      type: 'object',
+      required: ['patch'],
+      properties: { patch: { type: 'object' } },
+    },
+    execute: async (input) => {
+      const next = await ctx.configPatch.applyPatch((cur) => ({
+        ...cur,
+        ...input.patch,
+      }))
+      return { ok: true, patch: next }
+    },
+  })
+
+  add<{ mode: TaskbarMode }>({
+    name: 'os.set_taskbar_mode',
+    source: 'builtin',
+    risk: 'dangerous',
+    description: '切换 Windows 系统底栏接管模式（immersive / autohide / native）',
+    inputSchema: {
+      type: 'object',
+      required: ['mode'],
+      properties: { mode: { type: 'string', enum: ['immersive', 'autohide', 'native'] } },
+    },
+    execute: async (input) => ctx.gateway.invokeLocal('os.setTaskbarMode', [input.mode]),
+  })
+
+  add<{ pluginId: string }>({
+    name: 'plugin.destroy',
+    source: 'builtin',
+    risk: 'dangerous',
+    description: '永久卸载并删除指定动态插件文件与数据（不可逆）',
+    inputSchema: {
+      type: 'object',
+      required: ['pluginId'],
+      properties: { pluginId: { type: 'string' } },
+    },
+    execute: async (input) => {
+      await ctx.sandboxHost.destroyPlugin(input.pluginId)
+      return { ok: true, pluginId: input.pluginId }
+    },
+  })
+}
+
+/**
+ * Synchronizes plugin-declared `manifest.agentTools` into `AgentToolRegistry` under
+ * `plugin.<pluginId>.<toolName>`, automatically removing disabled/destroyed/broken plugins.
+ */
+export function syncPluginAgentTools(ctx: Context, registry: AgentToolRegistry): void {
+  registry.unregisterByPrefix('plugin.')
+  for (const plugin of ctx.sandboxHost.listPlugins()) {
+    if (!plugin.enabled || plugin.status === 'circuit-broken' || plugin.status === 'error') {
+      continue
+    }
+    const decls = plugin.manifest.agentTools ?? []
+    for (const decl of decls) {
+      const fullName = `plugin.${plugin.manifest.id}.${decl.name}`
+      registry.register({
+        name: fullName,
+        source: 'plugin',
+        pluginId: plugin.manifest.id,
+        description: decl.description,
+        inputSchema: decl.inputSchema ?? { type: 'object', properties: {} },
+        risk: decl.risk ?? 'mutate',
+        timeoutMs: decl.timeoutMs ?? 30000,
+        execute: async (input) => {
+          const rpcName = `plugin.${plugin.manifest.id}.tool.${decl.name}`
+          if (ctx.gateway.listMethods().includes(rpcName)) {
+            return ctx.gateway.invokeLocal(rpcName, [input])
+          }
+          return {
+            ok: false,
+            error: `插件 ${plugin.manifest.id} 已声明工具 ${decl.name}，但未注册 host RPC 处理器 ${rpcName}`,
+          }
+        },
+      })
+    }
+  }
+}

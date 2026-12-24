@@ -70,7 +70,8 @@ enum HookEventType {
   EV_CTRL_WIN_ARROW_DOWN = 33,
   EV_WIN_N = 34,
   EV_WIN_M = 35,
-  EV_ALT_SPACE = 36
+  EV_WIN_SPACE = 36,
+  EV_WIN_TAP = 37
 };
 
 struct HookEvent {
@@ -97,7 +98,10 @@ static volatile LONG g_winArrowSwallowed[4] = { 0, 0, 0, 0 };
 static volatile LONG g_winNSwallowed = 0;
 static volatile LONG g_winMSwallowed = 0;
 static volatile LONG g_tilingAltTabSwallowed = 0;
-static volatile LONG g_altSpaceSwallowed = 0;
+static volatile LONG g_winTapEnabled = 1;
+static volatile LONG g_winKeyDown = 0;
+static volatile LONG g_winComboUsed = 0;
+static volatile LONG g_winSpaceSwallowed = 0;
 static volatile LONG g_altTabActive = 0;
 static volatile LONG g_stopping = 0;
 #define WM_APP_TASKBAR_HIDE     (WM_APP + 1)
@@ -347,8 +351,11 @@ static void write_event_json(const struct HookEvent* e) {
     case EV_WIN_M:
       fputs("{\"type\":\"win-m\"}\n", stdout);
       break;
-    case EV_ALT_SPACE:
-      fputs("{\"type\":\"alt-space\"}\n", stdout);
+    case EV_WIN_SPACE:
+      fputs("{\"type\":\"win-space\"}\n", stdout);
+      break;
+    case EV_WIN_TAP:
+      fputs("{\"type\":\"win-tap\"}\n", stdout);
       break;
     case EV_WIN_FOREGROUND:
       fprintf(stdout, "{\"type\":\"win-foreground\",\"hwnd\":\"%llu\"}\n", e->hwnd);
@@ -431,6 +438,12 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       InterlockedExchange(&g_winDSwallowed, 0);
     } else if (strcmp(buf, "wind-resume") == 0) {
       InterlockedExchange(&g_winDEnabled, 1);
+    } else if (strcmp(buf, "wintap-pause") == 0) {
+      InterlockedExchange(&g_winTapEnabled, 0);
+      InterlockedExchange(&g_winKeyDown, 0);
+      InterlockedExchange(&g_winComboUsed, 0);
+    } else if (strcmp(buf, "wintap-resume") == 0) {
+      InterlockedExchange(&g_winTapEnabled, 1);
     } else if (strcmp(buf, "tiling-pause") == 0 || strcmp(buf, "winarrow-pause") == 0) {
       InterlockedExchange(&g_tilingWinEnabled, 0);
       for (int i = 0; i < 4; i++) {
@@ -529,6 +542,20 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
     int altDown = ((kb->flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
     int winDown = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
 
+    /* Track standalone Win key tap WITHOUT swallowing Win keydown so native Win combos keep working */
+    int isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
+    if (InterlockedCompareExchange(&g_winKeyDown, 0, 0) != 0 && !winDown && !isWinKey) {
+      InterlockedExchange(&g_winKeyDown, 0);
+      InterlockedExchange(&g_winComboUsed, 0);
+    }
+    if (isWinKey && isDown) {
+      if (InterlockedCompareExchange(&g_winKeyDown, 1, 0) == 0) {
+        InterlockedExchange(&g_winComboUsed, (ctrlDown || altDown || shiftDown) ? 1 : 0);
+      }
+    } else if (!isWinKey && isDown && (InterlockedCompareExchange(&g_winKeyDown, 0, 0) != 0 || winDown)) {
+      InterlockedExchange(&g_winComboUsed, 1);
+    }
+
     /* Win+D takeover (independent of Alt+Tab g_enabled toggle) */
     if (InterlockedCompareExchange(&g_winDEnabled, 0, 0) != 0) {
       if (kb->vkCode == 0x44 /* 'D' */) {
@@ -543,27 +570,28 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
           return 1;
         }
       }
-      if (isUp && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN)) {
+      if (isUp && isWinKey) {
         InterlockedExchange(&g_winDSwallowed, 0);
       }
     }
 
-    /* Alt+Space Spotlight search bar takeover (independent of tiling & Alt+Tab toggle) */
+    /* Win+Space Spotlight search bar takeover (independent of tiling & Alt+Tab toggle) */
     if (InterlockedCompareExchange(&g_altTabActive, 0, 0) == 0) {
       if (kb->vkCode == VK_SPACE) {
-        if (isDown && altDown && !ctrlDown && !shiftDown && !winDown) {
-          if (InterlockedCompareExchange(&g_altSpaceSwallowed, 1, 0) == 0) {
+        if (isDown && winDown && !ctrlDown && !altDown && !shiftDown) {
+          InterlockedExchange(&g_winComboUsed, 1);
+          if (InterlockedCompareExchange(&g_winSpaceSwallowed, 1, 0) == 0) {
             suppress_modifier_tap();
-            enqueue_event(EV_ALT_SPACE);
+            enqueue_event(EV_WIN_SPACE);
           }
           return 1;
         }
-        if (isUp && InterlockedExchange(&g_altSpaceSwallowed, 0) != 0) {
+        if (isUp && InterlockedExchange(&g_winSpaceSwallowed, 0) != 0) {
           return 1;
         }
       }
-      if (isUp && (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU || kb->vkCode == VK_MENU)) {
-        InterlockedExchange(&g_altSpaceSwallowed, 0);
+      if (isUp && isWinKey) {
+        InterlockedExchange(&g_winSpaceSwallowed, 0);
       }
     }
 
@@ -627,12 +655,31 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
           return 1;
         }
       }
-      if (isUp && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN)) {
+      if (isUp && isWinKey) {
         for (int i = 0; i < 4; i++) {
           InterlockedExchange(&g_winArrowSwallowed[i], 0);
         }
         InterlockedExchange(&g_winNSwallowed, 0);
         InterlockedExchange(&g_winMSwallowed, 0);
+      }
+    }
+
+    /* Standalone Win key tap -> toggle macOS Launchpad & Window Dock */
+    if (isUp && isWinKey) {
+      InterlockedExchange(&g_winSpaceSwallowed, 0);
+      InterlockedExchange(&g_winDSwallowed, 0);
+      for (int i = 0; i < 4; i++) {
+        InterlockedExchange(&g_winArrowSwallowed[i], 0);
+      }
+      InterlockedExchange(&g_winNSwallowed, 0);
+      InterlockedExchange(&g_winMSwallowed, 0);
+      LONG wasDown = InterlockedExchange(&g_winKeyDown, 0);
+      LONG comboUsed = InterlockedExchange(&g_winComboUsed, 0);
+      int mouseDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+      if (wasDown != 0 && comboUsed == 0 && !mouseDown && !ctrlDown && !altDown && !shiftDown &&
+          InterlockedCompareExchange(&g_winTapEnabled, 0, 0) != 0) {
+        suppress_modifier_tap();
+        enqueue_event(EV_WIN_TAP);
       }
     }
 

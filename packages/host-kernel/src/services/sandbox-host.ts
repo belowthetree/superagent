@@ -366,6 +366,7 @@ export class SandboxHostService extends Service {
       this.mountTier2View(manifest.id, prevBounds, prevDisplayId)
       this.setTier2Bounds(manifest.id, prevBounds, prevVisible)
     }
+    this.ownerCtx.emit('sandbox:status-changed', manifest.id)
     this.broadcastPluginsUpdated()
     return state
   }
@@ -1049,6 +1050,7 @@ export class SandboxHostService extends Service {
       await this.ownerCtx.configPatch.setPluginEnabled(pluginId, false)
     }
     this.plugins.delete(pluginId)
+    this.ownerCtx.emit('sandbox:status-changed', pluginId)
     this.ownerCtx.gateway.broadcast('sandbox:plugin-destroyed', { pluginId })
     this.broadcastPluginsUpdated()
     return true

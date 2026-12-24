@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Wand2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
 import {
-  AiCreatorPanel,
+  AgentPanel,
   FocusBorderOverlay,
   LauncherPlugin,
+  LaunchpadPanel,
   MOTION_EXIT_MS,
   SnapPreviewOverlay,
   StatusBarPlugin,
@@ -18,13 +19,12 @@ import {
   resolveDisplayTopbarMode,
 } from '@superagent/shared'
 import type {
-  AiPipelineEvent,
-  AiPipelineResult,
+  AgentOverlayContext,
+  AgentStatusSummary,
   AltTabHookStatus,
   BundleImportDecision,
   BundleImportPromptRequest,
   DesktopAttachStatus,
-  DesktopInspectSnapshot,
   DisplayMetrics,
   FocusBorderState,
   LayoutMode,
@@ -237,8 +237,8 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         store.setEditMode((v) => !v)
       } else if (e.altKey && e.key.toLowerCase() === 'a') {
         e.preventDefault()
-        void rpc.invoke('shell.toggleOverlay', 'ai-creator')
-      } else if (e.altKey && e.code === 'Space') {
+        void rpc.invoke('shell.toggleOverlay', 'agent')
+      } else if (e.metaKey && e.code === 'Space') {
         e.preventDefault()
         void rpc.invoke('shell.toggleOverlay', 'launcher')
       }
@@ -333,8 +333,14 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     await rpc.invoke('bundleImport.respond', requestId, decision).catch(() => undefined)
   }
 
-  const openAiModify = (pluginId: string) => {
-    void rpc.invoke('shell.toggleOverlay', 'ai-creator', pluginId)
+  const openAgentModify = (pluginId: string) => {
+    const ctx: AgentOverlayContext = { targetPluginId: pluginId, action: 'modify' }
+    void rpc.invoke('shell.toggleOverlay', 'agent', ctx)
+  }
+
+  const openAgentRepair = (pluginId: string, errorMessage: string) => {
+    const ctx: AgentOverlayContext = { targetPluginId: pluginId, action: 'repair', errorMessage }
+    void rpc.invoke('shell.toggleOverlay', 'agent', ctx)
   }
 
   const moveNodeToDisplay = (nodeId: string, displayKey: string) => {
@@ -525,7 +531,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                     >
                       <button
                         title="AI 局部魔改界面"
-                        onClick={() => openAiModify(plugin.manifest.id)}
+                        onClick={() => openAgentModify(plugin.manifest.id)}
                         className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                         style={{ color: 'var(--desk-accent)' }}
                       >
@@ -577,7 +583,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       headerHeight={showHeader ? 28 : 0}
                       displayId={currentDisplay?.id}
                       shouldPreserveOnUnmount={() => store.hasVisibleNode(node.id)}
-                      onAiRepair={(id) => openAiModify(id)}
+                      onAiRepair={(id) => openAgentRepair(id, plugin.lastError || '插件异常或熔断')}
                       onRestart={(id) => void rpc.invoke('sandbox.restartPlugin', id)}
                       onDestroy={(id) => void rpc.invoke('sandbox.destroyPlugin', id)}
                     />
@@ -588,7 +594,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       theme={store.scene.theme}
                       rpc={rpc}
                       pointerEventsBlocked={Boolean(drag) || store.editMode}
-                      onAiRepair={(id) => openAiModify(id)}
+                      onAiRepair={(id) => openAgentRepair(id, plugin.lastError || '插件异常或熔断')}
                       onRestart={(id) => void rpc.invoke('sandbox.restartPlugin', id)}
                       onDestroy={(id) => void rpc.invoke('sandbox.destroyPlugin', id)}
                     />
@@ -661,7 +667,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             void rpc.invoke('config.updatePluginConfig', 'plugin-wallpaper', patch).catch(() => undefined)
           }}
           onMountPlugin={(p) => store.mountPluginOnCanvas(p.manifest)}
-          onOpenAiModify={openAiModify}
+          onOpenAiModify={openAgentModify}
           onRefreshPlugins={() => void store.reload()}
         />
       )}
@@ -681,7 +687,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         exiting={healthPresence.exiting}
         rpc={rpc}
         onClose={() => setHealthOpen(false)}
-        onAiRepair={(id) => openAiModify(id)}
+        onAiRepair={(id, err) => openAgentRepair(id, err)}
       />
       <TrialSandboxRunner rpc={rpc} />
     </div>
@@ -705,6 +711,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   })
   const [taskbarStatus, setTaskbarStatus] = useState<TaskbarStatus | null>(null)
   const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
+  const [agentStatus, setAgentStatus] = useState<AgentStatusSummary | null>(null)
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
 
   useEffect(() => {
@@ -727,6 +734,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((s) => s && setAttachStatus(s)).catch(() => undefined)
       void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
       void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveLlm(p)).catch(() => undefined)
+      void rpc.invoke<AgentStatusSummary>('agent.getStatus').then((s) => s && setAgentStatus(s)).catch(() => undefined)
       void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((list) => Array.isArray(list) && setPlugins(list)).catch(() => undefined)
     }
     refreshTopBarMeta()
@@ -745,6 +753,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (s) => s && setAttachStatus(s)),
       rpc.on<TaskbarStatus>('os:taskbar-status', (s) => s && setTaskbarStatus(s)),
       rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => p && setActiveLlm(p)),
+      rpc.on<AgentStatusSummary>('agent:status', (s) => s && setAgentStatus(s)),
       rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => Array.isArray(list) && setPlugins(list)),
       rpc.on('shell:toggle-edit', () => setEditMode((v) => !v)),
       rpc.on('host:rebooted', refreshTopBarMeta),
@@ -815,13 +824,17 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         attachStatus={attachStatus}
         taskbarStatus={taskbarStatus}
         activeLlm={activeLlm}
+        agentStatus={agentStatus}
         brokenCount={brokenCount}
         pluginCount={plugins.length}
         variant={variant}
         displayBadge={displayBadge}
         onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
         onOpenSwitcher={() => void rpc.invoke('switcher.open')}
-        onOpenAiCreator={() => void rpc.invoke('shell.toggleOverlay', 'ai-creator')}
+        onOpenAgent={() => void rpc.invoke('shell.toggleOverlay', 'agent')}
+        onOpenAgentSettings={() =>
+          void rpc.invoke('shell.toggleOverlay', 'agent', { initialTab: 'settings' })
+        }
         onToggleEditMode={() => void rpc.invoke('shell.toggleEditMode')}
         onChangeLayoutMode={(mode) => {
           setLayoutMode(mode)
@@ -851,18 +864,11 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const hashParams = useRef(parseWindowHashParams()).current
   const myDisplayId = hashParams.displayId
   const [displays, setDisplays] = useState<DisplayMetrics[]>([])
-  const [view, setView] = useState<'launcher' | 'ai-creator' | 'switcher' | 'health' | null>(null)
-  const [targetPluginId, setTargetPluginId] = useState<string | undefined>(undefined)
-  const [initialPrompt, setInitialPrompt] = useState<string>('')
+  const [view, setView] = useState<'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null>(null)
+  const [agentContext, setAgentContext] = useState<AgentOverlayContext | null>(null)
   const [apps, setApps] = useState<OsAppInfo[]>([])
   const [windows, setWindows] = useState<OsWindowInfo[]>([])
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
-  const [events, setEvents] = useState<AiPipelineEvent[]>([])
-  const [lastResult, setLastResult] = useState<AiPipelineResult | null>(null)
-  const [isRunning, setIsRunning] = useState(false)
-  const [providers, setProviders] = useState<LlmProviderConfig[]>([])
-  const [activeProviderId, setActiveProviderId] = useState('mock-demo')
-  const [inspectSnapshot, setInspectSnapshot] = useState<DesktopInspectSnapshot | null>(null)
   const [switcherState, setSwitcherState] = useState<WindowSwitcherState>({
     active: false,
     interactiveMode: 'alt-hold',
@@ -904,8 +910,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         closingRef.current = false
         setView(null)
         setClosing(false)
-        setTargetPluginId(undefined)
-        setInitialPrompt('')
+        setAgentContext(null)
       },
       reducedMotion ? 0 : MOTION_EXIT_MS
     )
@@ -941,13 +946,6 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
     void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
   }, [rpc, applyFocusBorder])
-
-  const loadAiData = useCallback(() => {
-    void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
-    void rpc.invoke<LlmProviderConfig[]>('llm.listProviders').then((list) => Array.isArray(list) && setProviders(list)).catch(() => undefined)
-    void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveProviderId(p.id)).catch(() => undefined)
-    void rpc.invoke<DesktopInspectSnapshot>('inspect.snapshot').then((s) => s && setInspectSnapshot(s)).catch(() => undefined)
-  }, [rpc])
 
   const loadSwitcherData = useCallback(() => {
     void rpc.invoke<WindowSwitcherState>('switcher.getState').then((s) => s && setSwitcherState(s)).catch(() => undefined)
@@ -990,7 +988,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     // ahead of this renderer's IPC subscription.
     void rpc
       .invoke<{
-        view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null
+        view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
+        context?: AgentOverlayContext | null
         targetPluginId?: string
         displayId?: string | null
       }>('shell.getOverlayState')
@@ -999,11 +998,10 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (res.displayId && myDisplayId && res.displayId !== myDisplayId) return
         cancelPendingClose()
         setView(res.view)
-        setTargetPluginId(res.targetPluginId)
-        setEvents([])
-        setLastResult(null)
-        if (res.view === 'launcher') loadLauncherData()
-        if (res.view === 'ai-creator') loadAiData()
+        setAgentContext(
+          res.context ?? (res.targetPluginId ? { targetPluginId: res.targetPluginId, action: 'modify' } : null)
+        )
+        if (res.view === 'launcher' || res.view === 'launchpad') loadLauncherData()
         if (res.view === 'switcher') loadSwitcherData()
       })
       .catch(() => undefined)
@@ -1011,7 +1009,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
       rpc.on<{
-        view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null
+        view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
+        context?: AgentOverlayContext | null
         targetPluginId?: string
         displayId?: string
       }>('overlay:view', (ev) => {
@@ -1026,11 +1025,10 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         }
         cancelPendingClose()
         setView(ev.view)
-        setTargetPluginId(ev.targetPluginId)
-        setEvents([])
-        setLastResult(null)
-        if (ev.view === 'launcher') loadLauncherData()
-        if (ev.view === 'ai-creator') loadAiData()
+        setAgentContext(
+          ev.context ?? (ev.targetPluginId ? { targetPluginId: ev.targetPluginId, action: 'modify' } : null)
+        )
+        if (ev.view === 'launcher' || ev.view === 'launchpad') loadLauncherData()
         if (ev.view === 'switcher') loadSwitcherData()
       }),
       rpc.on<WindowSwitcherState>('switcher:state', (s) => {
@@ -1056,12 +1054,6 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<FocusBorderState>('focus:border', (s) => {
         applyFocusBorder(s)
       }),
-      rpc.on<AiPipelineEvent>('ai:pipeline-event', (ev) => {
-        setEvents((prev) => [...prev, ev])
-      }),
-      rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => {
-        setActiveProviderId(p.id)
-      }),
     ]
     return () => {
       for (const u of unsubs) u()
@@ -1069,7 +1061,6 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }, [
     rpc,
     loadLauncherData,
-    loadAiData,
     loadSwitcherData,
     applyFocusBorder,
     beginClose,
@@ -1081,7 +1072,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     if (!view) return
     if (
       (view === 'launcher' && !slots.isEnabled('launcher')) ||
-      (view === 'ai-creator' && !slots.isEnabled('ai-creator')) ||
+      (view === 'agent' && !slots.isEnabled('agent')) ||
       (view === 'switcher' && !slots.isEnabled('window-switcher'))
     ) {
       closeOverlay()
@@ -1101,10 +1092,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         exiting={closing}
         rpc={rpc}
         onClose={closeOverlay}
-        onAiRepair={(id) => {
-          setTargetPluginId(id)
-          setView('ai-creator')
-          loadAiData()
+        onAiRepair={(id, err) => {
+          setAgentContext({ targetPluginId: id, action: 'repair', errorMessage: err })
+          setView('agent')
         }}
       />
     )
@@ -1132,9 +1122,38 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     )
   }
 
-  const targetPlugin = targetPluginId
-    ? plugins.find((p) => p.manifest.id === targetPluginId) ?? null
-    : null
+  if (view === 'launchpad') {
+    return (
+      <LaunchpadPanel
+        apps={apps}
+        windows={windows}
+        displays={displays}
+        layoutMode={wmState?.mode}
+        exiting={closing}
+        onClose={closeOverlay}
+        onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
+        onActivateWindow={(hwnd, wasMinimized) => {
+          void rpc
+            .invoke('wm.activateWindow', hwnd, {
+              joinTiling: wasMinimized,
+              targetDisplayId: myDisplayId,
+            })
+            .catch(() => rpc.invoke('os.focusWindow', hwnd))
+        }}
+        onCloseWindow={(hwnd) => {
+          void rpc
+            .invoke('os.closeWindow', hwnd)
+            .then(() => {
+              setTimeout(loadLauncherData, 150)
+            })
+            .catch(() => undefined)
+        }}
+        onResolveAppIcons={(targets) =>
+          rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({}))
+        }
+      />
+    )
+  }
 
   if (view === 'launcher') {
     if (!slots.isEnabled('launcher')) return null
@@ -1156,11 +1175,13 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         onResolveAppIcons={(targets) =>
           rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({}))
         }
-        onOpenAiCreator={(promptText) => {
-          setInitialPrompt(promptText || '')
-          setTargetPluginId(undefined)
-          setView('ai-creator')
-          loadAiData()
+        onOpenAgent={(promptText, autoSend) => {
+          setAgentContext(
+            promptText
+              ? { initialPrompt: promptText, autoSend: Boolean(autoSend), role: 'search' }
+              : { role: 'search' }
+          )
+          setView('agent')
         }}
         onOpenSwitcher={() => {
           void rpc.invoke('switcher.open')
@@ -1195,60 +1216,15 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     )
   }
 
-  if (!slots.isEnabled('ai-creator')) return null
+  if (!slots.isEnabled('agent')) return null
 
   return (
-    <AiCreatorPanel
-      mode={targetPlugin ? 'modify' : 'create'}
-      initialPrompt={initialPrompt}
-      targetPlugin={targetPlugin}
+    <AgentPanel
+      rpc={rpc}
+      activeDisplayId={myDisplayId}
+      initialContext={agentContext}
       exiting={closing}
-      events={events}
-      lastResult={lastResult}
-      isRunning={isRunning}
-      providers={providers}
-      activeProviderId={activeProviderId}
-      inspectSnapshot={inspectSnapshot}
       onClose={closeOverlay}
-      onGenerate={async (prompt, forceSelfHealDemo) => {
-        setIsRunning(true)
-        setEvents([])
-        setLastResult(null)
-        try {
-          const res = await rpc.invoke<AiPipelineResult>('ai.generatePlugin', {
-            prompt,
-            forceSelfHealDemo,
-            viewport: { w: window.screen.availWidth || 1280, h: window.screen.availHeight || 800 },
-          })
-          setLastResult(res)
-        } finally {
-          setIsRunning(false)
-        }
-      }}
-      onModify={async (pluginId, instruction, forceSelfHealDemo) => {
-        setIsRunning(true)
-        setEvents([])
-        setLastResult(null)
-        try {
-          const res = await rpc.invoke<AiPipelineResult>('ai.modifyPlugin', {
-            pluginId,
-            instruction,
-            forceSelfHealDemo,
-          })
-          setLastResult(res)
-        } finally {
-          setIsRunning(false)
-        }
-      }}
-      onSelectProvider={(id) => {
-        void rpc.invoke('llm.setActiveProvider', id).then(() => loadAiData())
-      }}
-      onSaveProvider={(cfg) => {
-        void rpc.invoke('llm.upsertProvider', cfg).then(() => loadAiData())
-      }}
-      onRefreshInspect={() => {
-        void rpc.invoke<DesktopInspectSnapshot>('inspect.snapshot').then((s) => s && setInspectSnapshot(s))
-      }}
     />
   )
 }

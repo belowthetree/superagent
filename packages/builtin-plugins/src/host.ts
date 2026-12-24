@@ -1,14 +1,20 @@
 import type { Context } from '@deepseek-ai/cordis'
 import '@superagent/host-kernel'
 import { LlmRouterService } from './plugin-llm-router'
-import { AiCreatorService } from './plugin-ai-creator/host'
+import { AgentService } from './plugin-agent/host'
 import { WindowManagerService } from './plugin-window-manager/host'
 import { WindowSwitcherService } from './plugin-window-switcher/host'
 import { CLOCK_NOTE_MANIFEST, CLOCK_NOTE_SOURCE_TSX } from './plugin-clock-note'
 import { TIER2_DEMO_HOST_JS, TIER2_DEMO_MANIFEST, TIER2_DEMO_SOURCE_TSX } from './plugin-tier2-demo'
 
 export * from './plugin-llm-router'
-export * from './plugin-ai-creator/host'
+export * from './plugin-agent/host'
+export * from './plugin-agent/widget-pipeline'
+export * from './plugin-agent/tool-registry'
+export * from './plugin-agent/session-store'
+export * from './plugin-agent/mcp-manager'
+export * from './plugin-agent/external-runtimes'
+export * from './plugin-agent/acp-runtime'
 export * from './plugin-window-manager/host'
 export * from './plugin-window-switcher/host'
 export * from './plugin-clock-note'
@@ -27,10 +33,10 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
     void llm
   }
 
-  // AI App-to-Plugin pipeline: ctx.aiCreator (requires ctx.llm)
-  if ((merged.plugins['plugin-ai-creator']?.enabled ?? true) && Boolean(ctx.get('llm'))) {
-    const aiCreator = new AiCreatorService(ctx)
-    void aiCreator
+  // Unified Desktop Agent: ctx.agent (requires ctx.llm)
+  if ((merged.plugins['plugin-agent']?.enabled ?? true) && Boolean(ctx.get('llm'))) {
+    const agent = new AgentService(ctx)
+    void agent
   }
 
   // Window Manager plugin: ctx.wm (requires ctx.osBridge)

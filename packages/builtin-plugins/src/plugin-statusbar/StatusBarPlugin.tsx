@@ -21,8 +21,10 @@ import {
   SplitSquareHorizontal,
   Sun,
   Moon,
+  Loader2,
 } from 'lucide-react'
 import type {
+  AgentStatusSummary,
   DesktopAttachStatus,
   LayoutMode,
   LlmProviderConfig,
@@ -39,6 +41,7 @@ export interface StatusBarPluginProps {
   attachStatus: DesktopAttachStatus
   taskbarStatus?: TaskbarStatus | null
   activeLlm: LlmProviderConfig | null
+  agentStatus?: AgentStatusSummary | null
   brokenCount: number
   pluginCount: number
   /** 'minimal' renders the compact secondary-display top bar (default 'full' keeps primary unchanged). */
@@ -47,7 +50,8 @@ export interface StatusBarPluginProps {
   displayBadge?: string
   onOpenLauncher: () => void
   onOpenSwitcher: () => void
-  onOpenAiCreator: () => void
+  onOpenAgent: () => void
+  onOpenAgentSettings: () => void
   onToggleEditMode: () => void
   onChangeLayoutMode: (mode: LayoutMode) => void
   onRelayoutWindows?: () => void
@@ -86,13 +90,15 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   attachStatus,
   taskbarStatus,
   activeLlm,
+  agentStatus,
   brokenCount,
   pluginCount,
   variant = 'full',
   displayBadge,
   onOpenLauncher,
   onOpenSwitcher,
-  onOpenAiCreator,
+  onOpenAgent,
+  onOpenAgentSettings,
   onToggleEditMode,
   onChangeLayoutMode,
   onRelayoutWindows,
@@ -133,7 +139,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
       <span
         className="w-3.5 h-3.5 rounded-[4px] shrink-0"
         style={{
-          background: 'linear-gradient(145deg, var(--desk-accent), color-mix(in srgb, var(--desk-accent) 55%, #5e5ce6))',
+          // The light preset is monochrome: fade the accent into grey instead of indigo.
+          background: isLightTheme
+            ? 'linear-gradient(145deg, var(--desk-accent), color-mix(in srgb, var(--desk-accent) 55%, #8e8e93))'
+            : 'linear-gradient(145deg, var(--desk-accent), color-mix(in srgb, var(--desk-accent) 55%, #5e5ce6))',
           boxShadow: 'inset 0 0 0 0.5px rgba(255, 255, 255, 0.35)',
         }}
       />
@@ -174,11 +183,33 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           <button
             onClick={onOpenLauncher}
             className="desk-menu-item desk-pressable"
-            title="Spotlight 搜索 (Alt + Space)"
+            title="Spotlight 搜索 (Win + Space)"
           >
             <Search size={13} style={{ color: 'var(--desk-accent)' }} />
             <span>搜索</span>
           </button>
+          {agentStatus && (agentStatus.runningCount > 0 || agentStatus.waitingApprovalCount > 0) && (
+            <button
+              onClick={onOpenAgent}
+              className="desk-menu-item desk-pressable"
+              title="打开桌面智体 (Alt + A)"
+            >
+              {agentStatus.runningCount > 0 ? (
+                <Loader2 size={12} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
+              ) : (
+                <Sparkles size={12} style={{ color: 'var(--desk-accent)' }} />
+              )}
+              <span>智体</span>
+              {agentStatus.waitingApprovalCount > 0 && (
+                <span
+                  className="desk-chip tabular-nums"
+                  style={{ background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }}
+                >
+                  {agentStatus.waitingApprovalCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {/* Right: compact layout mode switcher, window count and clock */}
@@ -240,11 +271,11 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         <button
           onClick={onOpenLauncher}
           className="desk-menu-item desk-pressable"
-          title="Spotlight 搜索 (Alt + Space) · Ctrl+Enter 与智体对话"
+          title="Spotlight 搜索 (Win + Space) · Ctrl+Enter 与智体对话"
         >
           <Search size={13} style={{ color: 'var(--desk-accent)' }} />
           <span>搜索</span>
-          <kbd className="desk-kbd hidden lg:inline">Alt+Space</kbd>
+          <kbd className="desk-kbd hidden lg:inline">Win+Space</kbd>
         </button>
 
         <button
@@ -253,7 +284,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           className="desk-menu-item desk-pressable disabled:opacity-45"
           title={
             layoutMode === 'tiling'
-              ? '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键 或 Alt+Space 搜索）'
+              ? '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键、Win 键 Dock 或 Win+Space 搜索）'
               : '窗口切换器 (Alt + Tab)'
           }
         >
@@ -262,12 +293,34 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         </button>
 
         <button
-          onClick={onOpenAiCreator}
+          onClick={onOpenAgent}
           className="desk-menu-item desk-pressable"
-          title="AI 造物台 (Alt + A)"
+          title="桌面智体 (Alt + A) · 关闭窗口后仍可在后台续跑"
         >
-          <Sparkles size={13} style={{ color: 'var(--desk-accent)' }} />
-          <span>AI 造物</span>
+          {agentStatus && agentStatus.runningCount > 0 ? (
+            <Loader2 size={13} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
+          ) : (
+            <Sparkles size={13} style={{ color: 'var(--desk-accent)' }} />
+          )}
+          <span>智体</span>
+          {agentStatus && agentStatus.waitingApprovalCount > 0 && (
+            <span
+              className="desk-chip tabular-nums"
+              style={{ background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }}
+              title={`${agentStatus.waitingApprovalCount} 个工具调用待审批`}
+            >
+              {agentStatus.waitingApprovalCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={onOpenAgentSettings}
+          className="desk-menu-item desk-pressable"
+          title="智体设置（模型提供商与 ACP 智能体连接）"
+        >
+          <Settings size={13} />
+          <span className="hidden xl:inline">智体设置</span>
         </button>
 
         <button

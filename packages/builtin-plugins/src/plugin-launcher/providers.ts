@@ -60,7 +60,7 @@ export interface SpotlightSearchContext {
     onOpenPath?: (filePath: string) => void
     onOpenExternal?: (url: string) => void
     onCopyText?: (text: string) => void
-    onOpenAiCreator: (initialPrompt?: string) => void
+    onOpenAgent: (initialPrompt?: string, autoSend?: boolean) => void
     onOpenSwitcher: () => void
     onToggleAltTabHook: () => void
     onToggleEditMode: () => void
@@ -325,12 +325,12 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           },
         },
         {
-          id: 'cmd:ai-studio',
+          id: 'cmd:agent',
           category: '指令',
-          title: '打开 AI 造物与改界面工作台 (Alt + A)',
-          subtitle: '自然语言生成或局部魔改插件源码',
+          title: '打开统一桌面智体 (Alt + A)',
+          subtitle: '自然语言操控桌面、调用工具、生成或魔改挂件',
           iconKind: 'sparkles',
-          run: () => actions.onOpenAiCreator(),
+          run: () => actions.onOpenAgent(),
         },
         {
           id: 'cmd:health',

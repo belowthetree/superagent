@@ -4,11 +4,13 @@ import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import YAML from 'yaml'
 import {
+  DEFAULT_AGENT_CONFIG,
   DEFAULT_DWINDLE_CONFIG,
   DEFAULT_MONITORS_CONFIG,
   DEFAULT_SCENE_GRAPH,
   SceneGraphSchema,
   isValidPluginId,
+  type AgentConfig,
   type DeskBundleConfig,
   type DeskPatchConfig,
   type LlmProviderConfig,
@@ -37,7 +39,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
     'plugin-focus-border': { enabled: true },
     'plugin-snap-preview': { enabled: true },
     'plugin-llm-router': { enabled: true },
-    'plugin-ai-creator': { enabled: true },
+    'plugin-agent': { enabled: true },
     'builtin.clock-note': { enabled: true },
     'builtin.tier2-monitor': { enabled: true },
   },
@@ -47,30 +49,12 @@ const DEFAULT_LLM_PROVIDERS: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>
   'mock-demo': {
     id: 'mock-demo',
     provider: 'mock-demo',
+    api: 'openai-completions',
     label: '内置离线演示 AI（免 Key）',
     baseUrl: 'mock://local',
     model: 'superagent-demo-v1',
-  },
-  deepseek: {
-    id: 'deepseek',
-    provider: 'deepseek',
-    label: 'DeepSeek Chat',
-    baseUrl: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
-  },
-  openai: {
-    id: 'openai',
-    provider: 'openai',
-    label: 'OpenAI GPT',
-    baseUrl: 'https://api.openai.com/v1',
-    model: 'gpt-4o-mini',
-  },
-  ollama: {
-    id: 'ollama',
-    provider: 'ollama',
-    label: 'Ollama 本地模型',
-    baseUrl: 'http://localhost:11434/v1',
-    model: 'qwen2.5-coder:7b',
+    models: [{ id: 'superagent-demo-v1', label: 'Superagent Demo v1' }],
+    enabled: false,
   },
 }
 
@@ -83,6 +67,19 @@ export async function writeAtomic(filePath: string, content: string): Promise<vo
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function isLegacyOpenCodeAcpEntry(entry: unknown): boolean {
+  if (!isPlainObject(entry)) return false
+  if (entry.protocol !== 'acp') return false
+  if (entry.command !== 'opencode') return false
+  if (!Array.isArray(entry.args) || entry.args.length !== 1 || entry.args[0] !== 'acp') return false
+  if (typeof entry.cwd === 'string' && entry.cwd.trim() !== '') return false
+  if (entry.cwd !== undefined && typeof entry.cwd !== 'string') return false
+  if (entry.env !== undefined && (!isPlainObject(entry.env) || Object.keys(entry.env).length > 0)) {
+    return false
+  }
+  return true
 }
 
 function deepMerge<T extends Record<string, unknown>>(base: T, override: Record<string, unknown>): T {
@@ -273,6 +270,29 @@ export class ConfigPatchService extends Service {
       (patch.monitors ?? {}) as Record<string, unknown>
     ) as unknown as MonitorsConfig
 
+    const agent = deepMerge(
+      deepMerge(
+        structuredClone(DEFAULT_AGENT_CONFIG) as unknown as Record<string, unknown>,
+        (bundle.agent ?? {}) as Record<string, unknown>
+      ),
+      (patch.agent ?? {}) as Record<string, unknown>
+    ) as unknown as AgentConfig
+
+    const legacyOpenCode = agent.externalRuntimes?.['opencode-acp']
+    if (legacyOpenCode && isLegacyOpenCodeAcpEntry(legacyOpenCode) && agent.externalRuntimes?.opencode) {
+      const patchOpencode = (patch.agent?.externalRuntimes as Record<string, unknown> | undefined)?.opencode
+      if (patchOpencode === undefined && legacyOpenCode.enabled) {
+        agent.externalRuntimes.opencode.enabled = true
+      }
+      delete agent.externalRuntimes['opencode-acp']
+      if (
+        agent.agents?.searchAgent?.providerKind === 'acp' &&
+        agent.agents.searchAgent.providerId === 'opencode-acp'
+      ) {
+        agent.agents.searchAgent.providerId = 'opencode'
+      }
+    }
+
     return {
       version: bundle.version ?? 1,
       desktopAttach: patch.desktopAttach ?? bundle.desktopAttach ?? 'manual',
@@ -290,6 +310,7 @@ export class ConfigPatchService extends Service {
       activeLlmProvider: patch.activeLlmProvider ?? 'mock-demo',
       llmProviders,
       monitors,
+      agent,
       plugins: pluginsMerged,
     }
   }

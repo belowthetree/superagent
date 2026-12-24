@@ -22,7 +22,17 @@ export default defineConfig({
     build: {
       outDir: path.resolve(__dirname, 'out/main'),
       externalizeDeps: {
-        exclude: ['@superagent/shared', '@superagent/builtin-plugins', '@superagent/host-kernel'],
+        exclude: [
+          '@superagent/shared',
+          '@superagent/builtin-plugins',
+          '@superagent/host-kernel',
+          'ai',
+          '@ai-sdk/openai',
+          '@ai-sdk/anthropic',
+          '@ai-sdk/google',
+          '@ai-sdk/openai-compatible',
+          '@agentclientprotocol/sdk',
+        ],
       },
       rollupOptions: {
         input: {

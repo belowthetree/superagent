@@ -13,7 +13,7 @@ export type ShellSlotId =
   | 'window-switcher'
   | 'focus-border'
   | 'snap-preview'
-  | 'ai-creator'
+  | 'agent'
 
 export const SHELL_SLOT_PLUGIN_IDS: Record<ShellSlotId, string> = {
   wallpaper: 'plugin-wallpaper',
@@ -22,7 +22,7 @@ export const SHELL_SLOT_PLUGIN_IDS: Record<ShellSlotId, string> = {
   'window-switcher': 'plugin-window-switcher',
   'focus-border': 'plugin-focus-border',
   'snap-preview': 'plugin-snap-preview',
-  'ai-creator': 'plugin-ai-creator',
+  agent: 'plugin-agent',
 }
 
 export interface ResolvedShellSlot {

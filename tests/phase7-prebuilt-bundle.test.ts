@@ -15,7 +15,7 @@ import {
   scanHostCjsSecurity,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
-import { AiCreatorService, LlmRouterService } from '@superagent/builtin-plugins/host'
+import { AgentService, LlmRouterService } from '@superagent/builtin-plugins/host'
 import {
   buildDeskpV2HashInput,
   canonicalStringify,
@@ -632,7 +632,7 @@ exports.Widget = function Widget() {
     const env = await createHostEnv()
     new LlmRouterService(env.ctx)
     new InspectHostService(env.ctx)
-    const aiCreator = new AiCreatorService(env.ctx)
+    const agent = new AgentService(env.ctx)
 
     // First import has assets/logo.svg
     await env.sandboxHost.importDeskp(JSON.stringify(pkg))
@@ -647,7 +647,7 @@ exports.Widget = function Widget() {
     expect(clearedAsset.status).toBe(404)
 
     // Sourceless prebuilt plugin must refuse AI modify without touching plugin files
-    const modRes = await aiCreator.modifyPlugin({
+    const modRes = await agent.widgetPipeline.modifyPlugin({
       pluginId: 'community.spark-panel',
       instruction: '改个颜色',
     })

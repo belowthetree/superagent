@@ -13,7 +13,7 @@ import {
   SandboxHostService,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
-import { AiCreatorService, LlmRouterService } from '@superagent/builtin-plugins/host'
+import { AgentService, LlmRouterService } from '@superagent/builtin-plugins/host'
 
 const tempDirs: string[] = []
 
@@ -39,8 +39,8 @@ async function createHostEnv() {
   new SandboxHostService(ctx)
   new InspectHostService(ctx)
   new LlmRouterService(ctx)
-  const aiCreator = new AiCreatorService(ctx)
-  return { ctx, userdataDir, aiCreator }
+  const agent = new AgentService(ctx)
+  return { ctx, userdataDir, agent }
 }
 
 afterEach(async () => {
@@ -87,7 +87,7 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
   })
 
   it('auto-heals across syntax error (attempt 1) + runtime trial error (attempt 2) -> succeeds on attempt 3', async () => {
-    const { ctx, userdataDir, aiCreator } = await createHostEnv()
+    const { ctx, userdataDir, agent } = await createHostEnv()
 
     let llmCalls = 0
     let trialCalls = 0
@@ -126,7 +126,7 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
       })
     }
 
-    aiCreator.setTrialRunner(async () => {
+    agent.setTrialRunner(async () => {
       trialCalls += 1
       if (trialCalls === 1) {
         // Attempt 2 fails inside 1500ms runtime trial window
@@ -136,7 +136,7 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
       return { ok: true }
     })
 
-    const res = await aiCreator.generatePlugin({ prompt: '做一个测试自愈的挂件' })
+    const res = await agent.widgetPipeline.generatePlugin({ prompt: '做一个测试自愈的挂件' })
     expect(res.ok).toBe(true)
     expect(res.healed).toBe(true)
     expect(res.attempts).toBe(3)
@@ -154,10 +154,10 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
 
     // Restore & verify US-03 modifyPlugin preserves plugin KV storage
     ;(ctx.llm as any).chat = origChat
-    aiCreator.setTrialRunner(async () => ({ ok: true }))
+    agent.setTrialRunner(async () => ({ ok: true }))
     await ctx.configPatch.storageSet('ai.widget.heal-test', 'note', 'keep-this-data')
 
-    const modRes = await aiCreator.modifyPlugin({
+    const modRes = await agent.widgetPipeline.modifyPlugin({
       pluginId: 'ai.widget.heal-test',
       instruction: '将当前挂件按钮布局改为环形菜单',
     })
@@ -173,6 +173,14 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     const events: string[] = []
     ctx.on('llm:provider-changed', (p) => events.push(p.id))
 
+    await ctx.llm.upsertProvider({
+      id: 'deepseek',
+      provider: 'deepseek',
+      api: 'openai-completions',
+      label: 'DeepSeek Chat',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+    })
     const next = await ctx.llm.setActiveProvider('deepseek')
     expect(next.id).toBe('deepseek')
     expect(events).toEqual(['deepseek'])

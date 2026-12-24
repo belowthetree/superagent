@@ -25,6 +25,7 @@ import {
   isDisplayManaged,
   resolveDisplayTopbarMode,
   type ActiveOverlayTarget,
+  type AgentOverlayContext,
   type DesktopLayerMode,
   type DisplayMetrics,
   type MonitorsConfig,
@@ -131,8 +132,8 @@ let currentTheme: ThemeTokens = THEME_PRESETS['glass-dark']
 let occupiedRects: Array<{ id: string; rect: PluginRect }> = []
 let lastRecoverySnapshot: RecoverySnapshot | null = null
 let activeOverlayDisplayId: string | null = null
-let activeOverlayView: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null = null
-let activeOverlayTargetPluginId: string | undefined = undefined
+let activeOverlayView: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null = null
+let activeOverlayContext: AgentOverlayContext | null = null
 let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
 let winDTakeover = true
@@ -141,13 +142,23 @@ let isQuitting = false
 let shellPluginEnabled: Record<string, boolean> = {}
 let shellConfigSyncSeq = 0
 
+function normalizeOverlayContext(
+  targetOrContext?: string | AgentOverlayContext | null
+): AgentOverlayContext | null {
+  if (!targetOrContext) return null
+  if (typeof targetOrContext === 'string') {
+    return { targetPluginId: targetOrContext, action: 'modify' }
+  }
+  return { ...targetOrContext }
+}
+
 function isShellPluginEnabled(pluginId: string): boolean {
   return shellPluginEnabled[pluginId] !== false
 }
 
-function isOverlayViewAllowed(view: 'launcher' | 'ai-creator' | 'switcher' | 'health'): boolean {
-  if (view === 'launcher') return isShellPluginEnabled('plugin-launcher')
-  if (view === 'ai-creator') return isShellPluginEnabled('plugin-ai-creator')
+function isOverlayViewAllowed(view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health'): boolean {
+  if (view === 'launcher' || view === 'launchpad') return isShellPluginEnabled('plugin-launcher')
+  if (view === 'agent') return isShellPluginEnabled('plugin-agent')
   if (view === 'switcher') {
     return isShellPluginEnabled('plugin-window-switcher') && Boolean(hostCtx?.get('switcher'))
   }
@@ -690,7 +701,8 @@ function ensureOverlayWindow(displayId: string): BrowserWindow | null {
           event: 'overlay:view',
           payload: {
             view: activeOverlayView,
-            targetPluginId: activeOverlayTargetPluginId,
+            context: activeOverlayContext,
+            targetPluginId: activeOverlayContext?.targetPluginId,
             displayId,
           },
           ts: Date.now(),
@@ -843,15 +855,15 @@ function resolveActiveOverlayDisplayId(
 }
 
 function toggleOverlayView(
-  view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null,
-  targetPluginId?: string,
+  view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
+  targetOrContext?: string | AgentOverlayContext,
   opts?: { focus?: boolean }
 ): void {
   if (panicActive) return
   if (view === null) {
     const prevDisplayId = activeOverlayDisplayId
     activeOverlayView = null
-    activeOverlayTargetPluginId = undefined
+    activeOverlayContext = null
     if (prevDisplayId) {
       const prevBundle = shellBundles.get(prevDisplayId)
       setOverlayInteractive(prevDisplayId, false)
@@ -866,7 +878,7 @@ function toggleOverlayView(
     hostCtx?.get('wm')?.scheduleFocusBorderSettle(50)
     hostCtx?.get('gateway')?.broadcast('overlay:view', {
       view: null,
-      targetPluginId,
+      context: null,
       displayId: prevDisplayId ?? undefined,
     })
     return
@@ -883,7 +895,7 @@ function toggleOverlayView(
   }
   activeOverlayView = view
   activeOverlayDisplayId = targetId
-  activeOverlayTargetPluginId = targetPluginId
+  activeOverlayContext = normalizeOverlayContext(targetOrContext)
   const bundle = shellBundles.get(targetId)
   if (!bundle) return
   bundle.passiveOverlayVisible = false
@@ -892,7 +904,8 @@ function toggleOverlayView(
   setOverlayInteractive(targetId, true, opts?.focus ?? true)
   hostCtx?.get('gateway')?.broadcast('overlay:view', {
     view,
-    targetPluginId,
+    context: activeOverlayContext,
+    targetPluginId: activeOverlayContext?.targetPluginId,
     displayId: targetId,
   })
 }
@@ -1166,6 +1179,7 @@ function activatePanicHatch(): void {
     }
     hostCtx?.get('wm')?.suspend()
     hostCtx?.get('switcher')?.cancel()
+    void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()
     osb?.restoreTaskbarOnExit()
@@ -1216,6 +1230,7 @@ function performFullShutdownCleanup(): void {
     }
     hostCtx?.get('wm')?.dispose()
     hostCtx?.get('switcher')?.cancel()
+    void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()
     for (const bundle of shellBundles.values()) {
@@ -1623,21 +1638,27 @@ async function bootHostKernel(): Promise<Context> {
     occupiedRects = Array.isArray(rects) ? rects : []
     return true
   })
-  gateway.expose('shell.toggleOverlay', (view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null, targetPluginId?: string) => {
-    const wm = ctx.get('wm')
-    const switcher = ctx.get('switcher')
-    if (view === 'switcher') {
-      if (wm?.getMode() === 'tiling' || !switcher) return false
-      void switcher.openManual()
+  gateway.expose(
+    'shell.toggleOverlay',
+    (
+      view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
+      targetOrContext?: string | AgentOverlayContext
+    ) => {
+      const wm = ctx.get('wm')
+      const switcher = ctx.get('switcher')
+      if (view === 'switcher') {
+        if (wm?.getMode() === 'tiling' || !switcher) return false
+        void switcher.openManual()
+        return true
+      }
+      if (view === null && switcher?.getState().active) {
+        switcher.cancel()
+        return true
+      }
+      toggleOverlayView(view, targetOrContext)
       return true
     }
-    if (view === null && switcher?.getState().active) {
-      switcher.cancel()
-      return true
-    }
-    toggleOverlayView(view, targetPluginId)
-    return true
-  })
+  )
   gateway.expose('shell.toggleEditMode', () => {
     gateway.broadcast('shell:toggle-edit', {})
     return true
@@ -1671,7 +1692,8 @@ async function bootHostKernel(): Promise<Context> {
   gateway.expose('shell.getRecoverySnapshot', () => lastRecoverySnapshot)
   gateway.expose('shell.getOverlayState', () => ({
     view: activeOverlayView,
-    targetPluginId: activeOverlayTargetPluginId,
+    context: activeOverlayContext,
+    targetPluginId: activeOverlayContext?.targetPluginId,
     displayId: activeOverlayDisplayId,
   }))
   gateway.expose('shell.exitPanicMode', () => {
@@ -1686,9 +1708,9 @@ async function bootHostKernel(): Promise<Context> {
   })
 
   // Register global shortcuts inside Cordis fiber so reboot unregisters cleanly.
-  // On Windows with sa-key-hook.exe active, Alt+Space is intercepted in WH_KEYBOARD_LL to avoid double-toggle.
+  // On Windows with sa-key-hook.exe active, Win+Space and Win tap are intercepted in WH_KEYBOARD_LL.
   if (process.platform !== 'win32' || isSmokeTest || !fs.existsSync(nativeHookPath)) {
-    osBridge.registerHotkey('Alt+Space', () => {
+    osBridge.registerHotkey('Super+Space', () => {
       if (activeOverlayView === 'launcher') {
         toggleOverlayView(null)
       } else {
@@ -1700,10 +1722,10 @@ async function bootHostKernel(): Promise<Context> {
     gateway.broadcast('shell:toggle-edit', {})
   })
   osBridge.registerHotkey('Alt+A', () => {
-    toggleOverlayView('ai-creator')
+    toggleOverlayView('agent')
   })
 
-  // Mount official builtin host plugins (llm-router, ai-creator, wm, switcher, clock-note, tier2-monitor)
+  // Mount official builtin host plugins (llm-router, agent, wm, switcher, clock-note, tier2-monitor)
   await registerBuiltinHostPlugins(ctx)
 
   // Load persisted dynamic AI plugins from userdata/dynamic-plugins/
@@ -1711,6 +1733,12 @@ async function bootHostKernel(): Promise<Context> {
 
   // Apply configured desktop layer mode if windows already exist (in-process reboot path)
   const merged = await configPatch.getMerged()
+  if (
+    !isSmokeTest &&
+    Object.values(merged.agent?.mcpServers ?? {}).some((s) => s?.enabled)
+  ) {
+    void ctx.get('agent')?.reloadMcpServers()
+  }
   if (!isSmokeTest && !panicActive) {
     for (const bundle of shellBundles.values()) {
       const display = getDisplayOrFallback(bundle.displayId)
@@ -1756,11 +1784,17 @@ async function bootHostKernel(): Promise<Context> {
         } else if (ev.type === 'ctrl-alt-tab') {
           if (wm?.getMode() === 'tiling') return
           void switcher?.openSticky(ev.shift)
-        } else if (ev.type === 'alt-space') {
+        } else if (ev.type === 'win-space') {
           if (activeOverlayView === 'launcher') {
             toggleOverlayView(null)
           } else {
             toggleOverlayView('launcher')
+          }
+        } else if (ev.type === 'win-tap') {
+          if (activeOverlayView === 'launchpad') {
+            toggleOverlayView(null)
+          } else {
+            toggleOverlayView('launchpad')
           }
         } else if (ev.type === 'win-d') {
           handleShowSuperagentDesktop()
@@ -1883,12 +1917,20 @@ function refreshTrayMenu(): void {
         },
       },
       {
-        label: '呼出启动器 (Alt+Space)',
+        label: '呼出启动器搜索 (Win+Space)',
         click: () => toggleOverlayView('launcher'),
       },
       {
-        label: 'AI 造物台 (Alt+A)',
-        click: () => toggleOverlayView('ai-creator'),
+        label: '应用面板与窗口 Dock (Win)',
+        click: () => toggleOverlayView('launchpad'),
+      },
+      {
+        label: '桌面智体 (Alt+A)',
+        click: () => toggleOverlayView('agent'),
+      },
+      {
+        label: '智体设置 (提供商 / ACP)',
+        click: () => toggleOverlayView('agent', { initialTab: 'settings' }),
       },
       {
         label: '编辑桌面布局 (Alt+E)',

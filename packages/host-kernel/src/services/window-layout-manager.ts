@@ -87,6 +87,7 @@ export class WindowLayoutManager {
   private restoreStartedAt = 0
   private restoreDeadline = 0
   private restoreSettleTimer: NodeJS.Timeout | null = null
+  private dockRestoreTimer: NodeJS.Timeout | null = null
   private dragHwnd: string | null = null
   private dragTitle: string | undefined
   private snapState: SnapPreviewState = {
@@ -350,6 +351,10 @@ export class WindowLayoutManager {
 
   dispose(): void {
     this.clearRelayoutTimer()
+    if (this.dockRestoreTimer) {
+      clearTimeout(this.dockRestoreTimer)
+      this.dockRestoreTimer = null
+    }
     this.resetShowDesktopState()
   }
 
@@ -902,6 +907,61 @@ export class WindowLayoutManager {
     this.lastFocusedByDisplay.set(displayId, active)
     this.applyDwindleTree('maximize', displayId)
     this.deps.focusWindow?.(active)
+    return true
+  }
+
+  /**
+   * Focuses a window from the Launchpad Dock (or any caller).
+   * If the window was minimized, restores it and (in tiling mode) immediately inserts it
+   * back into the display's Dwindle tree with a settle relayout pass.
+   */
+  activateWindow(
+    hwnd: string,
+    opts?: { joinTiling?: boolean; targetDisplayId?: string }
+  ): boolean {
+    const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
+    const wasMinimized = Boolean(win?.isMinimized)
+    const displayId =
+      win?.displayId ??
+      this.findDisplayForHwnd(hwnd) ??
+      opts?.targetDisplayId ??
+      this.getPrimaryDisplayId()
+
+    if (this.showDesktopSuspended) {
+      this.clearShowDesktopSuspension()
+    }
+
+    const prevFocused = this.lastFocusedByDisplay.get(displayId) ?? this.focusedHwnd
+    this.focusedHwnd = hwnd
+    this.lastFocusedByDisplay.set(displayId, hwnd)
+    this.deps.focusWindow?.(hwnd)
+
+    const effectiveMode = this.getEffectiveMode(displayId)
+    if (wasMinimized && opts?.joinTiling !== false && win?.windowRole !== 'ignored') {
+      this.clearMaximizedForHwnd(hwnd)
+      if (effectiveMode === 'tiling' && !this.floatingOverrides.has(hwnd)) {
+        const tree = this.getOrCreateTree(displayId)
+        if (!tree.has(hwnd)) {
+          const anchor = prevFocused && prevFocused !== hwnd && tree.has(prevFocused) ? prevFocused : null
+          tree.insert(hwnd, anchor, this.deps.getWorkArea(displayId))
+        }
+        this.lastAction = 'dock-restore'
+        this.relayout('dock-restore')
+        if (this.dockRestoreTimer) clearTimeout(this.dockRestoreTimer)
+        this.dockRestoreTimer = setTimeout(() => {
+          this.dockRestoreTimer = null
+          if (this.getEffectiveMode(displayId) !== 'tiling') return
+          this.relayout('dock-restore-settle')
+          this.deps.focusWindow?.(hwnd)
+        }, 140)
+        return true
+      }
+    }
+
+    this.lastAction = 'activate'
+    if (effectiveMode === 'tiling') {
+      this.deps.emitState(this.getState())
+    }
     return true
   }
 

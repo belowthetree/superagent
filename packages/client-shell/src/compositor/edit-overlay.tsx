@@ -170,7 +170,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
     let cancelled = false
     setHasEditableSource(selectedPlugin.manifest.buildMode !== 'prebuilt-bundle')
     void rpc
-      .invoke<{ sourceTsx: string } | null>('ai.getPluginSource', selectedPlugin.manifest.id)
+      .invoke<{ sourceTsx: string } | null>('agent.getPluginSource', selectedPlugin.manifest.id)
       .then((res) => {
         if (cancelled) return
         const src = res?.sourceTsx ?? ''

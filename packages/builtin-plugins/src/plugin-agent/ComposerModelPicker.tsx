@@ -1,0 +1,793 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Check,
+  ChevronDown,
+  Cpu,
+  Loader2,
+  RefreshCw,
+  Search,
+  Settings,
+  Terminal,
+  X,
+} from 'lucide-react'
+import {
+  BUILTIN_ACP_AGENT_IDS,
+  type AgentExternalRuntimeConfig,
+  type LlmProviderConfig,
+  type ProviderModelOption,
+  type ProviderModelsResponse,
+} from '@superagent/shared'
+
+export interface ComposerTarget {
+  providerKind: 'llm' | 'acp'
+  providerId: string
+  modelId: string
+}
+
+export interface ComposerModelPickerProps {
+  rpc: { invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T> }
+  providers: LlmProviderConfig[]
+  acpRuntimes: Array<{ id: string; config: AgentExternalRuntimeConfig }>
+  value: ComposerTarget
+  onChange: (next: ComposerTarget) => void
+  onModelsLoaded?: (kind: 'llm' | 'acp', id: string, res: ProviderModelsResponse) => void
+  onOpenSettings?: () => void
+  onOpenChange?: (open: boolean) => void
+  disabled?: boolean
+}
+
+type RailKey = `llm:${string}` | `acp:${string}`
+
+interface SearchRow {
+  key: string
+  group: 'llm' | 'acp'
+  providerKind: 'llm' | 'acp'
+  providerId: string
+  providerLabel: string
+  modelId: string
+  modelLabel: string
+  enabled: boolean
+}
+
+function makeRailKey(kind: 'llm' | 'acp', id: string): RailKey {
+  return `${kind}:${id}`
+}
+
+function parseRailKey(key: RailKey): { kind: 'llm' | 'acp'; id: string } {
+  const idx = key.indexOf(':')
+  return {
+    kind: key.slice(0, idx) as 'llm' | 'acp',
+    id: key.slice(idx + 1),
+  }
+}
+
+function seedLlmModels(provider: LlmProviderConfig): ProviderModelOption[] {
+  const out: ProviderModelOption[] = []
+  const seen = new Set<string>()
+  for (const m of provider.models ?? []) {
+    const id = m.id.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, label: m.label || id })
+  }
+  if (provider.model && !seen.has(provider.model)) {
+    out.unshift({ id: provider.model, label: provider.model })
+  }
+  return out
+}
+
+function sortAcpRuntimes(
+  entries: Array<{ id: string; config: AgentExternalRuntimeConfig }>
+): Array<{ id: string; config: AgentExternalRuntimeConfig }> {
+  return [...entries].sort((a, b) => {
+    const ai = BUILTIN_ACP_AGENT_IDS.indexOf(a.id as (typeof BUILTIN_ACP_AGENT_IDS)[number])
+    const bi = BUILTIN_ACP_AGENT_IDS.indexOf(b.id as (typeof BUILTIN_ACP_AGENT_IDS)[number])
+    if (ai >= 0 && bi >= 0) return ai - bi
+    if (ai >= 0) return -1
+    if (bi >= 0) return 1
+    if (a.config.enabled !== b.config.enabled) return a.config.enabled ? -1 : 1
+    return a.id.localeCompare(b.id)
+  })
+}
+
+function formatSourceLabel(source?: ProviderModelsResponse['source']): string {
+  if (source === 'endpoint') return 'API'
+  if (source === 'acp') return 'ACP'
+  return '目录'
+}
+
+export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
+  rpc,
+  providers,
+  acpRuntimes,
+  value,
+  onChange,
+  onModelsLoaded,
+  onOpenSettings,
+  onOpenChange,
+  disabled = false,
+}) => {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [activeRailKey, setActiveRailKey] = useState<RailKey>(
+    makeRailKey(value.providerKind, value.providerId)
+  )
+  const [modelsCache, setModelsCache] = useState<Record<string, ProviderModelsResponse>>({})
+  const [loadingKeys, setLoadingKeys] = useState<Record<string, boolean>>({})
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0)
+
+  const rootRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const fetchedKeysRef = useRef<Set<string>>(new Set())
+  const reqSeqRef = useRef<Record<string, number>>({})
+
+  const enabledProviders = useMemo(
+    () => providers.filter((p) => p.enabled !== false),
+    [providers]
+  )
+  const enabledAcp = useMemo(
+    () => sortAcpRuntimes(acpRuntimes).filter((a) => a.config.enabled),
+    [acpRuntimes]
+  )
+  const hasAnyEnabled = enabledProviders.length > 0 || enabledAcp.length > 0
+
+  const resolveInitialRailKey = useCallback((): RailKey => {
+    const currentKey = makeRailKey(value.providerKind, value.providerId)
+    const exists =
+      value.providerKind === 'llm'
+        ? enabledProviders.some((p) => p.id === value.providerId)
+        : enabledAcp.some((a) => a.id === value.providerId)
+    if (exists) return currentKey
+    if (enabledProviders.length > 0) return makeRailKey('llm', enabledProviders[0].id)
+    if (enabledAcp.length > 0) return makeRailKey('acp', enabledAcp[0].id)
+    return currentKey
+  }, [value.providerKind, value.providerId, enabledProviders, enabledAcp])
+
+  const setOpenState = useCallback(
+    (next: boolean) => {
+      setOpen(next)
+      onOpenChange?.(next)
+      if (next) {
+        setQuery('')
+        setActiveSearchIndex(0)
+        setActiveRailKey(resolveInitialRailKey())
+        requestAnimationFrame(() => searchInputRef.current?.focus())
+      }
+    },
+    [onOpenChange, resolveInitialRailKey]
+  )
+
+  const fetchModelsFor = useCallback(
+    async (kind: 'llm' | 'acp', id: string, refresh = false) => {
+      const key = makeRailKey(kind, id)
+      if (!refresh && fetchedKeysRef.current.has(key)) return
+      const seq = (reqSeqRef.current[key] ?? 0) + 1
+      reqSeqRef.current[key] = seq
+      setLoadingKeys((prev) => ({ ...prev, [key]: true }))
+      try {
+        const res = await rpc.invoke<ProviderModelsResponse>(
+          'agent.listModelsForProvider',
+          kind,
+          id,
+          refresh ? { refresh: true } : undefined
+        )
+        if (reqSeqRef.current[key] !== seq) return
+        const payload = res ?? { models: [], source: 'catalog' as const }
+        fetchedKeysRef.current.add(key)
+        setModelsCache((prev) => ({
+          ...prev,
+          [key]: payload,
+        }))
+        onModelsLoaded?.(kind, id, payload)
+      } catch (err) {
+        if (reqSeqRef.current[key] !== seq) return
+        setModelsCache((prev) => ({
+          ...prev,
+          [key]: {
+            models: prev[key]?.models ?? [],
+            source: prev[key]?.source ?? 'catalog',
+            error: err instanceof Error ? err.message : String(err),
+          },
+        }))
+      } finally {
+        if (reqSeqRef.current[key] === seq) {
+          setLoadingKeys((prev) => ({ ...prev, [key]: false }))
+        }
+      }
+    },
+    [rpc, onModelsLoaded]
+  )
+
+  // Lazily fetch models for the active enabled rail when the popover is open
+  useEffect(() => {
+    if (!open || !hasAnyEnabled) return
+    const { kind, id } = parseRailKey(activeRailKey)
+    if (kind === 'llm' && !enabledProviders.some((p) => p.id === id)) {
+      setActiveRailKey(resolveInitialRailKey())
+      return
+    }
+    if (kind === 'acp' && !enabledAcp.some((a) => a.id === id)) {
+      setActiveRailKey(resolveInitialRailKey())
+      return
+    }
+    void fetchModelsFor(kind, id, false)
+  }, [open, hasAnyEnabled, activeRailKey, enabledProviders, enabledAcp, resolveInitialRailKey, fetchModelsFor])
+
+  // Outside click closes popover
+  useEffect(() => {
+    if (!open) return
+    const onMouseDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpenState(false)
+      }
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    return () => document.removeEventListener('mousedown', onMouseDown)
+  }, [open, setOpenState])
+
+  // Capture Escape before AgentPanel's global handler: clear search first, then close popover
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (query.trim()) {
+          setQuery('')
+          setActiveSearchIndex(0)
+          requestAnimationFrame(() => searchInputRef.current?.focus())
+        } else {
+          setOpenState(false)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [open, query, setOpenState])
+
+  // Current trigger label
+  const triggerMeta = useMemo(() => {
+    if (!hasAnyEnabled) {
+      return {
+        providerLabel: '未启用提供商',
+        display: '未启用提供商',
+        title: '请前往设置启用或添加提供商',
+      }
+    }
+    if (value.providerKind === 'acp') {
+      const acp = enabledAcp.find((a) => a.id === value.providerId)
+      const provLabel = acp?.config.label || value.providerId
+      const hasExplicitModel = Boolean(value.modelId && value.modelId !== 'default')
+      return {
+        providerLabel: provLabel,
+        display: hasExplicitModel ? `${provLabel} · ${value.modelId}` : provLabel,
+        title: hasExplicitModel ? `${provLabel} · ${value.modelId} (ACP)` : `${provLabel} (ACP)`,
+      }
+    }
+    const llm = enabledProviders.find((p) => p.id === value.providerId) ?? providers.find((p) => p.id === value.providerId)
+    const provLabel = llm?.label || value.providerId
+    const modelId = value.modelId || llm?.model || ''
+    return {
+      providerLabel: provLabel,
+      display: modelId ? `${provLabel} · ${modelId}` : provLabel,
+      title: modelId ? `${provLabel} · ${modelId}` : provLabel,
+    }
+  }, [hasAnyEnabled, enabledProviders, enabledAcp, providers, value])
+
+  const activeParsed = parseRailKey(activeRailKey)
+  const activeLlm =
+    activeParsed.kind === 'llm'
+      ? enabledProviders.find((p) => p.id === activeParsed.id) ?? null
+      : null
+  const activeAcp =
+    activeParsed.kind === 'acp'
+      ? enabledAcp.find((a) => a.id === activeParsed.id) ?? null
+      : null
+
+  const activeEntry: ProviderModelsResponse = useMemo(() => {
+    const cached = modelsCache[activeRailKey]
+    if (cached && cached.models.length > 0) return cached
+    if (activeLlm) {
+      return {
+        models: seedLlmModels(activeLlm),
+        source: cached?.source ?? 'catalog',
+        error: cached?.error,
+      }
+    }
+    if (activeAcp) {
+      return {
+        models:
+          cached?.models && cached.models.length > 0
+            ? cached.models
+            : [{ id: 'default', label: '默认模型（跟随智能体）' }],
+        source: cached?.source ?? 'catalog',
+        error: cached?.error,
+      }
+    }
+    return cached ?? { models: [], source: 'catalog' }
+  }, [modelsCache, activeRailKey, activeLlm, activeAcp])
+
+  const isLoadingActive = Boolean(loadingKeys[activeRailKey])
+
+  // Build unified search rows across enabled providers & known/cached models only
+  const searchRows = useMemo<SearchRow[]>(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return []
+    const rows: SearchRow[] = []
+
+    for (const p of enabledProviders) {
+      const key = makeRailKey('llm', p.id)
+      const list =
+        modelsCache[key]?.models && modelsCache[key].models.length > 0
+          ? modelsCache[key].models
+          : seedLlmModels(p)
+      for (const m of list) {
+        const label = m.label || m.id
+        const haystack = `${p.label} ${p.id} ${m.id} ${label}`.toLowerCase()
+        if (!haystack.includes(q)) continue
+        rows.push({
+          key: `s-${key}-${m.id}`,
+          group: 'llm',
+          providerKind: 'llm',
+          providerId: p.id,
+          providerLabel: p.label,
+          modelId: m.id,
+          modelLabel: label,
+          enabled: true,
+        })
+      }
+    }
+
+    for (const a of enabledAcp) {
+      const key = makeRailKey('acp', a.id)
+      const provLabel = a.config.label || a.id
+      const list =
+        modelsCache[key]?.models && modelsCache[key].models.length > 0
+          ? modelsCache[key].models
+          : [{ id: 'default', label: '默认模型（跟随智能体）' }]
+      for (const m of list) {
+        const label = m.label || m.id
+        const haystack = `${provLabel} ${a.id} ${m.id} ${label} acp`.toLowerCase()
+        if (!haystack.includes(q)) continue
+        rows.push({
+          key: `s-${key}-${m.id}`,
+          group: 'acp',
+          providerKind: 'acp',
+          providerId: a.id,
+          providerLabel: provLabel,
+          modelId: m.id,
+          modelLabel: label,
+          enabled: true,
+        })
+      }
+    }
+
+    return rows
+  }, [query, enabledProviders, enabledAcp, modelsCache])
+
+  const llmSearchRows = useMemo(() => searchRows.filter((r) => r.group === 'llm'), [searchRows])
+  const acpSearchRows = useMemo(() => searchRows.filter((r) => r.group === 'acp'), [searchRows])
+  const orderedSearchRows = useMemo(
+    () => [...llmSearchRows, ...acpSearchRows],
+    [llmSearchRows, acpSearchRows]
+  )
+
+  useEffect(() => {
+    setActiveSearchIndex(0)
+  }, [query])
+
+  const handleSelectModel = (kind: 'llm' | 'acp', providerId: string, modelId: string) => {
+    onChange({ providerKind: kind, providerId, modelId })
+    setOpenState(false)
+  }
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!query.trim() || orderedSearchRows.length === 0) return
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setActiveSearchIndex((i) => (i + 1) % orderedSearchRows.length)
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setActiveSearchIndex((i) => (i - 1 + orderedSearchRows.length) % orderedSearchRows.length)
+    } else if (e.key === 'Enter') {
+      e.preventDefault()
+      const picked = orderedSearchRows[activeSearchIndex]
+      if (!picked) return
+      handleSelectModel(picked.providerKind, picked.providerId, picked.modelId)
+    }
+  }
+
+  const isSearching = query.trim().length > 0
+
+  return (
+    <div ref={rootRef} className="relative min-w-0">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setOpenState(!open)}
+        title={triggerMeta.title}
+        aria-label={`选择提供商与模型：${triggerMeta.title}`}
+        aria-expanded={open}
+        className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] max-w-[260px] min-w-0 cursor-pointer transition-colors disabled:opacity-50"
+        style={{
+          background: open ? 'var(--desk-bg-hover)' : 'transparent',
+          color: 'var(--desk-text-secondary)',
+        }}
+        onMouseEnter={(e) => {
+          if (!disabled && !open) {
+            e.currentTarget.style.background = 'var(--desk-bg-hover)'
+          }
+        }}
+        onMouseLeave={(e) => {
+          if (!open) {
+            e.currentTarget.style.background = 'transparent'
+          }
+        }}
+      >
+        {value.providerKind === 'acp' ? (
+          <Terminal size={13} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+        ) : (
+          <Cpu size={13} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+        )}
+        <span className="truncate" style={{ color: 'var(--desk-text-primary)' }}>
+          {triggerMeta.display}
+        </span>
+        <ChevronDown size={12} className="shrink-0 opacity-70" />
+      </button>
+
+      {open && (
+        <div
+          className="absolute bottom-full left-0 mb-2 w-[520px] max-w-[calc(100vw-80px)] h-[340px] rounded-xl flex flex-col overflow-hidden desk-surface-solid"
+          style={{
+            zIndex: 60,
+            boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
+          }}
+        >
+          {/* Top Search Header */}
+          <div
+            className="h-11 shrink-0 px-3 flex items-center gap-2"
+            style={{ borderBottom: '1px solid var(--desk-separator)' }}
+          >
+            <Search size={13} className="shrink-0 opacity-60" />
+            <input
+              ref={searchInputRef}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={handleSearchKeyDown}
+              placeholder="搜索提供商或模型..."
+              className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[12px]"
+              style={{ color: 'var(--desk-text-primary)' }}
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery('')
+                  requestAnimationFrame(() => searchInputRef.current?.focus())
+                }}
+                className="p-0.5 rounded opacity-60 hover:opacity-100 cursor-pointer"
+                aria-label="清空搜索"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+
+          {/* Body: empty state OR unified search list OR Paseo-style two-pane browser */}
+          {!hasAnyEnabled ? (
+            <div className="flex-1 flex flex-col items-center justify-center gap-2.5 p-6 text-center">
+              <Cpu size={22} style={{ color: 'var(--desk-text-secondary)' }} />
+              <div className="text-[12.5px] font-medium">暂无已启用的提供商</div>
+              <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                请在设置中开启 ACP 智能体，或通过「添加自定义提供商」添加模型 API
+              </div>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenState(false)
+                    onOpenSettings()
+                  }}
+                  className="desk-btn desk-btn-sm desk-btn-primary desk-pressable mt-1"
+                >
+                  <Settings size={11} /> 前往设置
+                </button>
+              )}
+            </div>
+          ) : isSearching ? (
+            <div className="flex-1 min-h-0 overflow-y-auto py-1.5 px-1.5">
+              {orderedSearchRows.length === 0 ? (
+                <div
+                  className="h-full flex items-center justify-center text-[12px]"
+                  style={{ color: 'var(--desk-text-secondary)' }}
+                >
+                  未找到匹配的提供商或模型
+                </div>
+              ) : (
+                <>
+                  {llmSearchRows.length > 0 && (
+                    <div className="mb-1.5">
+                      <div
+                        className="px-2.5 py-1 text-[10.5px] font-medium"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        模型 API 提供商
+                      </div>
+                      {llmSearchRows.map((row) => {
+                        const idx = orderedSearchRows.indexOf(row)
+                        const isActive = idx === activeSearchIndex
+                        const isSelected =
+                          value.providerKind === row.providerKind &&
+                          value.providerId === row.providerId &&
+                          value.modelId === row.modelId
+                        return (
+                          <button
+                            key={row.key}
+                            type="button"
+                            onMouseEnter={() => setActiveSearchIndex(idx)}
+                            onClick={() =>
+                              handleSelectModel(row.providerKind, row.providerId, row.modelId)
+                            }
+                            className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer"
+                            style={{
+                              background: isActive ? 'var(--desk-bg-hover)' : 'transparent',
+                            }}
+                          >
+                            <Cpu size={12} className="shrink-0 opacity-70" />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[12px] truncate">{row.modelLabel}</div>
+                              <div
+                                className="text-[10.5px] font-mono truncate"
+                                style={{ color: 'var(--desk-text-secondary)' }}
+                              >
+                                {row.providerLabel} · {row.modelId}
+                              </div>
+                            </div>
+                            {isSelected && (
+                              <Check size={13} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {acpSearchRows.length > 0 && (
+                    <div>
+                      <div
+                        className="px-2.5 py-1 text-[10.5px] font-medium"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        本地 ACP 智能体
+                      </div>
+                      {acpSearchRows.map((row) => {
+                        const idx = orderedSearchRows.indexOf(row)
+                        const isActive = idx === activeSearchIndex
+                        const isSelected =
+                          value.providerKind === row.providerKind &&
+                          value.providerId === row.providerId &&
+                          value.modelId === row.modelId
+                        return (
+                          <button
+                            key={row.key}
+                            type="button"
+                            onMouseEnter={() => setActiveSearchIndex(idx)}
+                            onClick={() =>
+                              handleSelectModel(row.providerKind, row.providerId, row.modelId)
+                            }
+                            className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer"
+                            style={{
+                              background: isActive ? 'var(--desk-bg-hover)' : 'transparent',
+                            }}
+                          >
+                            <Terminal size={12} className="shrink-0 opacity-70" />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[12px] truncate">{row.modelLabel}</div>
+                              <div
+                                className="text-[10.5px] font-mono truncate"
+                                style={{ color: 'var(--desk-text-secondary)' }}
+                              >
+                                {row.providerLabel} · {row.modelId}
+                              </div>
+                            </div>
+                            {isSelected && (
+                              <Check size={13} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="flex-1 min-h-0 flex">
+              {/* Left Rail: Enabled LLM API providers + optional Divider + Enabled Local ACP agents */}
+              <div
+                className="w-[176px] shrink-0 overflow-y-auto p-1.5 flex flex-col gap-0.5"
+                style={{ borderRight: '1px solid var(--desk-separator)' }}
+              >
+                {enabledProviders.map((p) => {
+                  const key = makeRailKey('llm', p.id)
+                  const isRailActive = activeRailKey === key
+                  const isCurrent = value.providerKind === 'llm' && value.providerId === p.id
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => {
+                        setActiveRailKey(key)
+                        requestAnimationFrame(() => searchInputRef.current?.focus())
+                      }}
+                      className="w-full px-2 py-1.5 rounded-lg flex items-center gap-2 text-left text-[11.5px] cursor-pointer transition-colors"
+                      style={{
+                        background: isRailActive ? 'var(--desk-bg-hover)' : 'transparent',
+                        color: 'var(--desk-text-primary)',
+                      }}
+                    >
+                      <Cpu
+                        size={12}
+                        className="shrink-0"
+                        style={{ color: isCurrent ? 'var(--desk-accent)' : 'var(--desk-text-secondary)' }}
+                      />
+                      <span className="truncate flex-1">{p.label}</span>
+                      {loadingKeys[key] && <Loader2 size={11} className="animate-spin shrink-0 opacity-70" />}
+                    </button>
+                  )
+                })}
+
+                {enabledProviders.length > 0 && enabledAcp.length > 0 && (
+                  <div className="my-1.5 mx-1 h-px" style={{ background: 'var(--desk-separator)' }} />
+                )}
+
+                {enabledAcp.map((a) => {
+                  const key = makeRailKey('acp', a.id)
+                  const isRailActive = activeRailKey === key
+                  const isCurrent = value.providerKind === 'acp' && value.providerId === a.id
+                  const label = a.config.label || a.id
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => {
+                        setActiveRailKey(key)
+                        requestAnimationFrame(() => searchInputRef.current?.focus())
+                      }}
+                      className="w-full px-2 py-1.5 rounded-lg flex items-center gap-1.5 text-left text-[11.5px] cursor-pointer transition-colors"
+                      style={{
+                        background: isRailActive ? 'var(--desk-bg-hover)' : 'transparent',
+                        color: 'var(--desk-text-primary)',
+                      }}
+                    >
+                      <Terminal
+                        size={12}
+                        className="shrink-0"
+                        style={{ color: isCurrent ? 'var(--desk-accent)' : 'var(--desk-text-secondary)' }}
+                      />
+                      <span className="truncate flex-1">{label}</span>
+                      {loadingKeys[key] && <Loader2 size={11} className="animate-spin shrink-0 opacity-70" />}
+                    </button>
+                  )
+                })}
+              </div>
+
+              {/* Right List Pane */}
+              <div className="flex-1 min-w-0 flex flex-col min-h-0">
+                <div
+                  className="h-9 shrink-0 px-3 flex items-center justify-between gap-2"
+                  style={{ borderBottom: '1px solid var(--desk-separator)' }}
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[12px] font-semibold truncate">
+                      {activeLlm?.label || activeAcp?.config.label || activeParsed.id}
+                    </span>
+                    <span className="desk-chip shrink-0">
+                      {formatSourceLabel(activeEntry.source)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isLoadingActive}
+                    onClick={() => void fetchModelsFor(activeParsed.kind, activeParsed.id, true)}
+                    className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
+                    title="刷新模型列表"
+                    aria-label="刷新模型列表"
+                  >
+                    {isLoadingActive ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <RefreshCw size={12} />
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto p-1.5 flex flex-col gap-0.5">
+                    {isLoadingActive && activeEntry.models.length === 0 && (
+                      <div
+                        className="h-full flex items-center justify-center gap-2 text-[12px]"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        <Loader2 size={14} className="animate-spin" />
+                        <span>正在加载模型...</span>
+                      </div>
+                    )}
+
+                    {activeEntry.error && (
+                      <div
+                        className="mx-1 mb-1 px-2.5 py-1.5 rounded-lg text-[10.5px]"
+                        style={{
+                          background: 'var(--desk-warning-soft)',
+                          color: 'var(--desk-warning)',
+                        }}
+                      >
+                        {activeEntry.error}
+                      </div>
+                    )}
+
+                    {activeEntry.models.map((m) => {
+                      const isSelected =
+                        value.providerKind === activeParsed.kind &&
+                        value.providerId === activeParsed.id &&
+                        value.modelId === m.id
+                      return (
+                        <button
+                          key={`${activeRailKey}-${m.id}`}
+                          type="button"
+                          onClick={() =>
+                            handleSelectModel(activeParsed.kind, activeParsed.id, m.id)
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors hover:opacity-95"
+                          style={{
+                            background: isSelected ? 'var(--desk-accent-soft)' : 'transparent',
+                          }}
+                          onMouseEnter={(e) => {
+                            if (!isSelected) {
+                              e.currentTarget.style.background = 'var(--desk-bg-hover)'
+                            }
+                          }}
+                          onMouseLeave={(e) => {
+                            if (!isSelected) {
+                              e.currentTarget.style.background = 'transparent'
+                            }
+                          }}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[12px] truncate">{m.label || m.id}</div>
+                            {m.label && m.label !== m.id && (
+                              <div
+                                className="text-[10.5px] font-mono truncate"
+                                style={{ color: 'var(--desk-text-secondary)' }}
+                              >
+                                {m.id}
+                              </div>
+                            )}
+                          </div>
+                          {isSelected && (
+                            <Check
+                              size={13}
+                              className="shrink-0"
+                              style={{ color: 'var(--desk-accent)' }}
+                            />
+                          )}
+                        </button>
+                      )
+                    })}
+
+                    {!isLoadingActive && activeEntry.models.length === 0 && (
+                      <div
+                        className="h-full flex items-center justify-center text-[11.5px]"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        暂无可用模型
+                      </div>
+                    )}
+                  </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}

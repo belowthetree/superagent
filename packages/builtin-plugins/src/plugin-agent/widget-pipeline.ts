@@ -1,4 +1,4 @@
-import { Service, type Context } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import {
   DeskPluginManifestSchema,
   findFreeRect,
@@ -12,22 +12,33 @@ import {
   type TrialMountPayload,
   type TrialMountResult,
 } from '@superagent/shared'
-import type { AiCreatorServiceContract } from '@superagent/host-kernel'
 
 const MAX_HEAL_ATTEMPTS = 3
 const TRIAL_TIMEOUT_MS = 1500
 
 export type TrialRunnerFn = (payload: TrialMountPayload) => Promise<TrialMountResult>
 
-function parseAiPluginPayload(raw: string): { manifest: DeskPluginManifest; sourceTsx: string; hostJs?: string } {
+export interface WidgetPipelineExecOptions {
+  signal?: AbortSignal
+  onProgress?: (message: string) => void
+}
+
+function parseAiPluginPayload(raw: string): {
+  manifest: DeskPluginManifest
+  sourceTsx: string
+  hostJs?: string
+} {
   const trimmed = raw.trim()
 
-  // 1) Try direct JSON
   const tryJson = (text: string) => {
     const parsed = JSON.parse(text)
     if (parsed && parsed.manifest && typeof parsed.sourceTsx === 'string') {
       const manifest = DeskPluginManifestSchema.parse(parsed.manifest) as DeskPluginManifest
-      return { manifest, sourceTsx: parsed.sourceTsx, hostJs: typeof parsed.hostJs === 'string' ? parsed.hostJs : undefined }
+      return {
+        manifest,
+        sourceTsx: parsed.sourceTsx,
+        hostJs: typeof parsed.hostJs === 'string' ? parsed.hostJs : undefined,
+      }
     }
     return null
   }
@@ -39,7 +50,6 @@ function parseAiPluginPayload(raw: string): { manifest: DeskPluginManifest; sour
     // continue
   }
 
-  // 2) Try JSON code fence
   const jsonFence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/)
   if (jsonFence) {
     try {
@@ -50,7 +60,6 @@ function parseAiPluginPayload(raw: string): { manifest: DeskPluginManifest; sour
     }
   }
 
-  // 3) Try extracting first {...} object
   const firstBrace = trimmed.indexOf('{')
   const lastBrace = trimmed.lastIndexOf('}')
   if (firstBrace >= 0 && lastBrace > firstBrace) {
@@ -65,14 +74,19 @@ function parseAiPluginPayload(raw: string): { manifest: DeskPluginManifest; sour
   throw new Error('AI 输出无法解析为合法的 { manifest, sourceTsx } JSON 载荷')
 }
 
-/**
- * AI App-to-Plugin Pipeline with Runtime Introspection, in-memory esbuild JIT,
- * 1500ms Trial Mount Observation Window, and automatic 3-attempt Self-Healing Loop.
- */
-export class AiCreatorService extends Service implements AiCreatorServiceContract {
-  static readonly provide = 'aiCreator'
-  static readonly inject = ['llm', 'jitCompiler', 'protocol', 'inspectHost', 'sandboxHost', 'configPatch', 'gateway']
+function checkAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = new Error('Widget pipeline aborted')
+    err.name = 'AbortError'
+    throw err
+  }
+}
 
+/**
+ * Reusable JIT compilation + 1500ms Trial Mount + 3-attempt Self-Healing engine
+ * absorbed from the legacy AI Creator panel into built-in `widget.*` Agent tools.
+ */
+export class WidgetPipelineEngine {
   private readonly ownerCtx: Context
   private readonly pendingTrials = new Map<
     string,
@@ -81,32 +95,19 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
   private readonly customTrialHolder: { fn: TrialRunnerFn | null } = { fn: null }
 
   constructor(ctx: Context) {
-    super(ctx, 'aiCreator')
     this.ownerCtx = ctx
-
-    const gw = ctx.gateway
-    gw.expose('ai.generatePlugin', (req: AiGenerateRequest) => this.generatePlugin(req))
-    gw.expose('ai.modifyPlugin', (req: AiModifyRequest) => this.modifyPlugin(req))
-    gw.expose('ai.repairPlugin', (req: AiRepairRequest) => this.repairPlugin(req))
-    gw.expose('ai.getPluginSource', (pluginId: string) => this.getPluginSource(pluginId))
-    gw.expose('ai.reportTrialResult', (trialId: string, result: TrialMountResult) =>
-      this.reportTrialResult(trialId, result)
-    )
-
-    ctx.effect(() => () => {
-      for (const [, p] of this.pendingTrials) {
-        clearTimeout(p.timer)
-        p.resolve({ ok: false, message: 'Host disposed' })
-      }
-      this.pendingTrials.clear()
-    }, 'ai-creator:cleanup')
   }
 
-  /**
-   * Optional test hook allowing headless unit tests to simulate trial iframe mount/error.
-   */
   setTrialRunner(fn: TrialRunnerFn | null): void {
     this.customTrialHolder.fn = fn
+  }
+
+  disposePendingTrials(reason = 'Host disposed'): void {
+    for (const [, p] of this.pendingTrials) {
+      clearTimeout(p.timer)
+      p.resolve({ ok: false, message: reason, phase: 'aborted' })
+    }
+    this.pendingTrials.clear()
   }
 
   reportTrialResult(trialId: string, result: TrialMountResult): boolean {
@@ -118,15 +119,26 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
     return true
   }
 
-  private async runTrialMount(payload: TrialMountPayload): Promise<TrialMountResult> {
+  private async runTrialMount(
+    payload: TrialMountPayload,
+    signal?: AbortSignal
+  ): Promise<TrialMountResult> {
+    if (signal?.aborted) {
+      return { ok: false, message: '已取消', phase: 'aborted' }
+    }
     if (this.customTrialHolder.fn) {
       return this.customTrialHolder.fn(payload)
     }
 
-    // Broadcast to renderer trial sandbox runner
     this.ownerCtx.gateway.broadcast('ai:trial-mount', payload)
     return new Promise<TrialMountResult>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        this.pendingTrials.delete(payload.trialId)
+        resolve({ ok: false, message: '试挂载被取消', phase: 'aborted' })
+      }
       const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort)
         this.pendingTrials.delete(payload.trialId)
         resolve({
           ok: false,
@@ -134,12 +146,24 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
           phase: 'timeout',
         })
       }, payload.timeoutMs)
-      this.pendingTrials.set(payload.trialId, { resolve, timer })
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.pendingTrials.set(payload.trialId, {
+        resolve: (res) => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve(res)
+        },
+        timer,
+      })
     })
   }
 
-  private emitEvent(history: AiPipelineEvent[], ev: AiPipelineEvent): void {
+  private emitEvent(
+    history: AiPipelineEvent[],
+    ev: AiPipelineEvent,
+    onProgress?: (message: string) => void
+  ): void {
     history.push(ev)
+    onProgress?.(ev.message)
     this.ownerCtx.gateway.broadcast('ai:pipeline-event', ev)
   }
 
@@ -163,17 +187,34 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
     }
   }
 
-  async generatePlugin(req: AiGenerateRequest): Promise<AiPipelineResult> {
+  async removeWidget(pluginId: string): Promise<{ ok: boolean; pluginId: string }> {
+    const existing = this.ownerCtx.sandboxHost.getPlugin(pluginId)
+    if (!existing) {
+      throw new Error(`未找到挂件插件: ${pluginId}`)
+    }
+    await this.ownerCtx.configPatch.setPluginEnabled(pluginId, false)
+    this.ownerCtx.sandboxHost.circuitBreak(pluginId, '由 Agent widget.remove 停用')
+    return { ok: true, pluginId }
+  }
+
+  async generatePlugin(
+    req: AiGenerateRequest,
+    opts?: WidgetPipelineExecOptions
+  ): Promise<AiPipelineResult> {
     const jobId = `gen-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
     const history: AiPipelineEvent[] = []
 
-    this.emitEvent(history, {
-      jobId,
-      stage: 'inspecting',
-      attempt: 0,
-      maxAttempts: MAX_HEAL_ATTEMPTS,
-      message: '正在自省活跃 Cordis 服务、主题 CSS 变量与桌面空闲坐标...',
-    })
+    this.emitEvent(
+      history,
+      {
+        jobId,
+        stage: 'inspecting',
+        attempt: 0,
+        maxAttempts: MAX_HEAL_ATTEMPTS,
+        message: '正在自省活跃 Cordis 服务、主题 CSS 变量与桌面空闲坐标...',
+      },
+      opts?.onProgress
+    )
 
     const snapshot = this.ownerCtx.inspectHost.getSnapshot({
       viewport: req.viewport,
@@ -210,36 +251,48 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
       themeTokens: snapshot.themeTokens,
       viewport: req.viewport ?? { w: 1280, h: 800 },
       occupiedRects: req.occupiedRects ?? snapshot.occupiedRects,
+      opts,
     })
   }
 
-  async modifyPlugin(req: AiModifyRequest): Promise<AiPipelineResult> {
+  async modifyPlugin(
+    req: AiModifyRequest,
+    opts?: WidgetPipelineExecOptions
+  ): Promise<AiPipelineResult> {
     const jobId = `mod-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
     const history: AiPipelineEvent[] = []
 
-    this.emitEvent(history, {
-      jobId,
-      stage: 'inspecting',
-      attempt: 0,
-      maxAttempts: MAX_HEAL_ATTEMPTS,
-      pluginId: req.pluginId,
-      message: `正在读取插件 ${req.pluginId} 当前源码与契约...`,
-    })
+    this.emitEvent(
+      history,
+      {
+        jobId,
+        stage: 'inspecting',
+        attempt: 0,
+        maxAttempts: MAX_HEAL_ATTEMPTS,
+        pluginId: req.pluginId,
+        message: `正在读取插件 ${req.pluginId} 当前源码与契约...`,
+      },
+      opts?.onProgress
+    )
 
     const existing = await this.getPluginSource(req.pluginId)
     if (!existing || !existing.sourceTsx.trim()) {
       const errMsg = !existing
         ? `Plugin source not found: ${req.pluginId}`
         : `预构建插件 ${req.pluginId} 未附带 sourceTsx 源码，不支持 AI 源码级修改`
-      this.emitEvent(history, {
-        jobId,
-        stage: 'failed',
-        attempt: 0,
-        maxAttempts: MAX_HEAL_ATTEMPTS,
-        pluginId: req.pluginId,
-        message: !existing ? `未找到插件源码: ${req.pluginId}` : errMsg,
-        error: errMsg,
-      })
+      this.emitEvent(
+        history,
+        {
+          jobId,
+          stage: 'failed',
+          attempt: 0,
+          maxAttempts: MAX_HEAL_ATTEMPTS,
+          pluginId: req.pluginId,
+          message: !existing ? `未找到插件源码: ${req.pluginId}` : errMsg,
+          error: errMsg,
+        },
+        opts?.onProgress
+      )
       return {
         ok: false,
         jobId,
@@ -277,17 +330,24 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
       themeTokens: snapshot.themeTokens,
       viewport: { w: 1280, h: 800 },
       occupiedRects: snapshot.occupiedRects,
+      opts,
     })
   }
 
-  async repairPlugin(req: AiRepairRequest): Promise<AiPipelineResult> {
-    return this.modifyPlugin({
-      pluginId: req.pluginId,
-      instruction: `请修复以下运行时报错并保持原有功能与存储结构不变: ${req.errorMessage}\n${req.errorStack ?? ''}`,
-    })
+  async repairPlugin(
+    req: AiRepairRequest,
+    opts?: WidgetPipelineExecOptions
+  ): Promise<AiPipelineResult> {
+    return this.modifyPlugin(
+      {
+        pluginId: req.pluginId,
+        instruction: `请修复以下运行时报错并保持原有功能与存储结构不变: ${req.errorMessage}\n${req.errorStack ?? ''}`,
+      },
+      opts
+    )
   }
 
-  private async executeHealingLoop(opts: {
+  private async executeHealingLoop(params: {
     jobId: string
     mode: 'create' | 'modify'
     fixedPluginId?: string
@@ -297,44 +357,54 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
     themeTokens: TrialMountPayload['themeTokens']
     viewport: { w: number; h: number }
     occupiedRects: Array<{ id: string; rect: { x: number; y: number; w: number; h: number } }>
+    opts?: WidgetPipelineExecOptions
   }): Promise<AiPipelineResult> {
     let lastError = ''
     let healed = false
     let latestCompileMs = 0
+    const signal = params.opts?.signal
+    const onProgress = params.opts?.onProgress
 
     for (let attempt = 1; attempt <= MAX_HEAL_ATTEMPTS; attempt++) {
-      this.emitEvent(opts.history, {
-        jobId: opts.jobId,
-        stage: attempt === 1 ? 'generating' : 'healing',
-        attempt,
-        maxAttempts: MAX_HEAL_ATTEMPTS,
-        pluginId: opts.fixedPluginId,
-        message:
-          attempt === 1
-            ? '正在调用大模型生成插件代码...'
-            : `第 ${attempt}/${MAX_HEAL_ATTEMPTS} 次自动自愈修复中（上一轮错误：${lastError.slice(0, 80)}）...`,
-        error: attempt > 1 ? lastError : undefined,
-      })
+      checkAborted(signal)
+      this.emitEvent(
+        params.history,
+        {
+          jobId: params.jobId,
+          stage: attempt === 1 ? 'generating' : 'healing',
+          attempt,
+          maxAttempts: MAX_HEAL_ATTEMPTS,
+          pluginId: params.fixedPluginId,
+          message:
+            attempt === 1
+              ? '正在调用大模型生成插件代码...'
+              : `第 ${attempt}/${MAX_HEAL_ATTEMPTS} 次自动自愈修复中（上一轮错误：${lastError.slice(0, 80)}）...`,
+          error: attempt > 1 ? lastError : undefined,
+        },
+        onProgress
+      )
 
       const messages: LlmMessage[] = [
-        { role: 'system', content: opts.systemPrompt },
+        { role: 'system', content: params.systemPrompt },
         {
           role: 'user',
           content:
             attempt === 1
-              ? opts.baseUserPrompt
-              : `${opts.baseUserPrompt.replace('FORCE_SELF_HEAL_DEMO: true', '')}\nSELF_HEAL_ERROR: ${lastError}\n请直接输出修复后的合法 JSON。`,
+              ? params.baseUserPrompt
+              : `${params.baseUserPrompt.replace('FORCE_SELF_HEAL_DEMO: true', '')}\nSELF_HEAL_ERROR: ${lastError}\n请直接输出修复后的合法 JSON。`,
         },
       ]
 
       let payload: { manifest: DeskPluginManifest; sourceTsx: string; hostJs?: string }
       try {
         const raw = await this.ownerCtx.llm.chat(messages)
+        checkAborted(signal)
         payload = parseAiPluginPayload(raw)
-        if (opts.fixedPluginId) {
-          payload.manifest.id = opts.fixedPluginId
+        if (params.fixedPluginId) {
+          payload.manifest.id = params.fixedPluginId
         }
       } catch (err) {
+        if (signal?.aborted) throw err
         lastError = err instanceof Error ? err.message : String(err)
         healed = true
         continue
@@ -342,17 +412,21 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
 
       const pluginId = payload.manifest.id
 
-      // Step 2: In-memory esbuild JIT compile
-      this.emitEvent(opts.history, {
-        jobId: opts.jobId,
-        stage: 'compiling',
-        attempt,
-        maxAttempts: MAX_HEAL_ATTEMPTS,
-        pluginId,
-        message: `正在使用内置 esbuild 内存编译 ${pluginId}...`,
-      })
+      this.emitEvent(
+        params.history,
+        {
+          jobId: params.jobId,
+          stage: 'compiling',
+          attempt,
+          maxAttempts: MAX_HEAL_ATTEMPTS,
+          pluginId,
+          message: `正在使用内置 esbuild 内存编译 ${pluginId}...`,
+        },
+        onProgress
+      )
 
       const compiled = await this.ownerCtx.jitCompiler.compilePlugin(pluginId, payload.sourceTsx)
+      checkAborted(signal)
       latestCompileMs = compiled.durationMs
       if (!compiled.ok || !compiled.code) {
         lastError = compiled.errors
@@ -362,33 +436,39 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
         continue
       }
 
-      // Step 3: Put candidate bundle in virtual memory map & run 1500ms Trial Mount observation window
-      const trialPluginId = opts.mode === 'modify' ? `${pluginId}` : pluginId
-      this.ownerCtx.protocol.setVirtualPlugin(trialPluginId, {
+      this.ownerCtx.protocol.setVirtualPlugin(pluginId, {
         manifest: payload.manifest,
         bundleJs: compiled.code,
         sourceTsx: payload.sourceTsx,
       })
 
-      this.emitEvent(opts.history, {
-        jobId: opts.jobId,
-        stage: 'trial-mounting',
-        attempt,
-        maxAttempts: MAX_HEAL_ATTEMPTS,
-        pluginId,
-        compileMs: compiled.durationMs,
-        message: `编译完成 (${compiled.durationMs}ms)，进入 ${TRIAL_TIMEOUT_MS}ms 沙箱试挂载观察窗...`,
-      })
+      this.emitEvent(
+        params.history,
+        {
+          jobId: params.jobId,
+          stage: 'trial-mounting',
+          attempt,
+          maxAttempts: MAX_HEAL_ATTEMPTS,
+          pluginId,
+          compileMs: compiled.durationMs,
+          message: `编译完成 (${compiled.durationMs}ms)，进入 ${TRIAL_TIMEOUT_MS}ms 沙箱试挂载观察窗...`,
+        },
+        onProgress
+      )
 
-      const trialId = `${opts.jobId}-t${attempt}`
-      const trialResult = await this.runTrialMount({
-        trialId,
-        pluginId: trialPluginId,
-        manifest: payload.manifest,
-        bundleNonce: Date.now(),
-        timeoutMs: TRIAL_TIMEOUT_MS,
-        themeTokens: opts.themeTokens,
-      })
+      const trialId = `${params.jobId}-t${attempt}`
+      const trialResult = await this.runTrialMount(
+        {
+          trialId,
+          pluginId,
+          manifest: payload.manifest,
+          bundleNonce: Date.now(),
+          timeoutMs: TRIAL_TIMEOUT_MS,
+          themeTokens: params.themeTokens,
+        },
+        signal
+      )
+      checkAborted(signal)
 
       if (!trialResult.ok) {
         lastError = `[${trialResult.phase ?? 'runtime'}] ${trialResult.message ?? '试挂载失败'}\n${trialResult.stack ?? ''}`.trim()
@@ -396,16 +476,19 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
         continue
       }
 
-      // Step 4: Trial passed! Commit atomically to disk & desk.patch.yml
-      this.emitEvent(opts.history, {
-        jobId: opts.jobId,
-        stage: 'committing',
-        attempt,
-        maxAttempts: MAX_HEAL_ATTEMPTS,
-        pluginId,
-        compileMs: compiled.durationMs,
-        message: '试挂载健康通过，正在落盘至 userdata/dynamic-plugins/ 并热更新桌面...',
-      })
+      this.emitEvent(
+        params.history,
+        {
+          jobId: params.jobId,
+          stage: 'committing',
+          attempt,
+          maxAttempts: MAX_HEAL_ATTEMPTS,
+          pluginId,
+          compileMs: compiled.durationMs,
+          message: '试挂载健康通过，正在落盘至 userdata/dynamic-plugins/ 并热更新桌面...',
+        },
+        onProgress
+      )
 
       await this.ownerCtx.protocol.commitPluginToDisk(pluginId, {
         manifest: payload.manifest,
@@ -425,10 +508,10 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
       })
 
       const freeRect = findFreeRect(
-        opts.occupiedRects.map((o) => o.rect),
+        params.occupiedRects.map((o) => o.rect),
         payload.manifest.defaultRect.w,
         payload.manifest.defaultRect.h,
-        opts.viewport,
+        params.viewport,
         68,
         16,
         24
@@ -440,7 +523,7 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
         y: freeRect.y,
       }
 
-      if (opts.mode === 'create') {
+      if (params.mode === 'create') {
         this.ownerCtx.gateway.broadcast('ai:plugin-committed', {
           pluginId,
           manifest: payload.manifest,
@@ -457,51 +540,59 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
         })
       }
 
-      this.emitEvent(opts.history, {
-        jobId: opts.jobId,
-        stage: 'done',
-        attempt,
-        maxAttempts: MAX_HEAL_ATTEMPTS,
-        pluginId,
-        compileMs: compiled.durationMs,
-        message: healed
-          ? `✅ 自愈成功！经 ${attempt} 轮修复后已热挂载 ${payload.manifest.name}`
-          : `✅ 编译 (${compiled.durationMs}ms) 并挂载 ${payload.manifest.name}`,
-      })
+      this.emitEvent(
+        params.history,
+        {
+          jobId: params.jobId,
+          stage: 'done',
+          attempt,
+          maxAttempts: MAX_HEAL_ATTEMPTS,
+          pluginId,
+          compileMs: compiled.durationMs,
+          message: healed
+            ? `✅ 自愈成功！经 ${attempt} 轮修复后已热挂载 ${payload.manifest.name}`
+            : `✅ 编译 (${compiled.durationMs}ms) 并挂载 ${payload.manifest.name}`,
+        },
+        onProgress
+      )
 
       return {
         ok: true,
-        jobId: opts.jobId,
+        jobId: params.jobId,
         pluginId,
         manifest: payload.manifest,
         rect: committedRect,
         attempts: attempt,
         compileMs: compiled.durationMs,
         healed,
-        history: opts.history,
+        history: params.history,
         sourceTsx: payload.sourceTsx,
       }
     }
 
-    this.emitEvent(opts.history, {
-      jobId: opts.jobId,
-      stage: 'failed',
-      attempt: MAX_HEAL_ATTEMPTS,
-      maxAttempts: MAX_HEAL_ATTEMPTS,
-      pluginId: opts.fixedPluginId,
-      compileMs: latestCompileMs,
-      message: `自愈已达上限 (${MAX_HEAL_ATTEMPTS} 次)，未能通过验证`,
-      error: lastError,
-    })
+    this.emitEvent(
+      params.history,
+      {
+        jobId: params.jobId,
+        stage: 'failed',
+        attempt: MAX_HEAL_ATTEMPTS,
+        maxAttempts: MAX_HEAL_ATTEMPTS,
+        pluginId: params.fixedPluginId,
+        compileMs: latestCompileMs,
+        message: `自愈已达上限 (${MAX_HEAL_ATTEMPTS} 次)，未能通过验证`,
+        error: lastError,
+      },
+      onProgress
+    )
 
     return {
       ok: false,
-      jobId: opts.jobId,
-      pluginId: opts.fixedPluginId,
+      jobId: params.jobId,
+      pluginId: params.fixedPluginId,
       attempts: MAX_HEAL_ATTEMPTS,
       compileMs: latestCompileMs,
       healed,
-      history: opts.history,
+      history: params.history,
       error: lastError,
     }
   }

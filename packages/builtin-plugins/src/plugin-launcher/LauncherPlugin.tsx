@@ -61,7 +61,7 @@ export interface LauncherPluginProps {
   onCopyText?: (text: string) => void
   onResolveAppIcons?: (targets: string[]) => Promise<Record<string, string>>
   onAgentChat?: (prompt: string) => void
-  onOpenAiCreator: (initialPrompt?: string) => void
+  onOpenAgent: (initialPrompt?: string, autoSend?: boolean) => void
   onOpenSwitcher: () => void
   onToggleAltTabHook: () => void
   onToggleEditMode: () => void
@@ -134,7 +134,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   onCopyText,
   onResolveAppIcons,
   onAgentChat,
-  onOpenAiCreator,
+  onOpenAgent,
   onOpenSwitcher,
   onToggleAltTabHook,
   onToggleEditMode,
@@ -259,7 +259,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
           onOpenPath,
           onOpenExternal,
           onCopyText,
-          onOpenAiCreator,
+          onOpenAgent,
           onOpenSwitcher,
           onToggleAltTabHook,
           onToggleEditMode,
@@ -291,7 +291,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
       onOpenPath,
       onOpenExternal,
       onCopyText,
-      onOpenAiCreator,
+      onOpenAgent,
       onOpenSwitcher,
       onToggleAltTabHook,
       onToggleEditMode,
@@ -335,10 +335,14 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
 
   const enterAgentChat = () => {
     const prompt = trimmedQuery
+    onAgentChat?.(prompt)
+    if (!chatProvider) {
+      onOpenAgent(prompt || undefined, Boolean(prompt))
+      return
+    }
     setChatPrompt(prompt)
     setMode('chat')
-    onAgentChat?.(prompt)
-    if (chatProvider && prompt) {
+    if (prompt) {
       void sendChatMessage(prompt)
     }
   }

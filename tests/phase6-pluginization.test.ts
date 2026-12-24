@@ -212,7 +212,7 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
         onLaunchApp: () => undefined,
         onFocusWindow: () => undefined,
         onOpenExternal: () => undefined,
-        onOpenAiCreator: () => undefined,
+        onOpenAgent: () => undefined,
         onOpenSwitcher: () => undefined,
         onToggleAltTabHook: () => undefined,
         onToggleEditMode: () => undefined,
@@ -241,7 +241,7 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
         onClose: () => undefined,
         onLaunchApp: () => undefined,
         onFocusWindow: () => undefined,
-        onOpenAiCreator: () => undefined,
+        onOpenAgent: () => undefined,
         onOpenSwitcher: () => undefined,
         onToggleAltTabHook: () => undefined,
         onToggleEditMode: () => undefined,
@@ -252,6 +252,34 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
     expect(calcItems[0].id).toBe('calc:result')
     expect(calcItems[0].title).toBe('= 42')
     expect(calcItems.some((i) => i.id === 'cmd:window-switcher')).toBe(false)
+
+    // Unified agent command replaces legacy AI studio command
+    const cmdItems = collectSpotlightItems(providers, {
+      query: '智体',
+      trimmedQuery: '智体',
+      lowerQuery: '智体',
+      apps,
+      matchedApps: [],
+      resolvedIcons: {},
+      windows: [],
+      fileResults: [],
+      plugins: [],
+      layoutMode: 'free',
+      actions: {
+        onClose: () => undefined,
+        onLaunchApp: () => undefined,
+        onFocusWindow: () => undefined,
+        onOpenExternal: () => undefined,
+        onOpenAgent: () => undefined,
+        onOpenSwitcher: () => undefined,
+        onToggleAltTabHook: () => undefined,
+        onToggleEditMode: () => undefined,
+        onOpenHealth: () => undefined,
+        onAttachToggle: () => undefined,
+      },
+    })
+    expect(cmdItems.some((i) => i.id === 'cmd:agent')).toBe(true)
+    expect(cmdItems.some((i) => i.id === 'cmd:ai-studio')).toBe(false)
   })
 
   it('allows wm.suspend() to resume focus-border watching and config hot-reload, while wm.dispose() stops permanently', async () => {

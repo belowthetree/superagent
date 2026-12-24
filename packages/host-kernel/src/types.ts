@@ -1,30 +1,44 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   ActiveOverlayTarget,
-  AiGenerateRequest,
-  AiModifyRequest,
-  AiPipelineResult,
-  AiRepairRequest,
+  AcpTestResult,
+  AgentApprovalDecision,
+  AgentApprovalRequest,
+  AgentConfig,
+  AgentEvent,
+  AgentMemoryEntry,
+  AgentOverlayContext,
+  AgentRuntimeInfo,
+  AgentSessionDetail,
+  AgentSessionMeta,
+  AgentStatusSummary,
+  AgentToolSummary,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
   DesktopLayerMode,
-  DeskPluginManifest,
   DisplayMetrics,
   DwindleConfig,
   DwindleSnapshot,
   FocusBorderState,
   HyprDirection,
   LayoutMode,
+  LlmChatStreamRequest,
+  LlmChatStreamResult,
+  LlmDiscoverModelsRequest,
   LlmMessage,
   LlmProviderConfig,
+  LlmStreamCallbacks,
+  McpServerHealth,
   MonitorsConfig,
   PluginRect,
+  ProviderModelsResponse,
   RecoverySnapshot,
   ShowDesktopScope,
   SimpleRect,
   SplitAxis,
   TaskbarMode,
   ThemeTokens,
+  ToolRiskLevel,
   WindowManagerState,
   WindowSwitcherState,
 } from '@superagent/shared'
@@ -39,18 +53,109 @@ import type { LayoutStrategy } from './services/window-layout-manager'
 import type { SwitcherNavDir } from './services/window-switcher'
 
 export interface LlmServiceContract {
-  chat(messages: LlmMessage[], options?: { temperature?: number }): Promise<string>
+  chat(
+    messages: LlmMessage[],
+    options?: { temperature?: number; model?: string; providerId?: string }
+  ): Promise<string>
+  chatStream(
+    req: LlmChatStreamRequest,
+    callbacks: LlmStreamCallbacks,
+    signal?: AbortSignal
+  ): Promise<LlmChatStreamResult>
   listProviders(): LlmProviderConfig[]
   getActiveProvider(): LlmProviderConfig
   setActiveProvider(id: string): Promise<LlmProviderConfig>
   upsertProvider(cfg: Omit<LlmProviderConfig, 'hasApiKey'>): Promise<LlmProviderConfig>
+  deleteProvider(id: string): Promise<boolean>
+  discoverModels(req: LlmDiscoverModelsRequest): Promise<ProviderModelsResponse>
+  listProviderModels(providerId: string): Promise<ProviderModelsResponse>
 }
 
-export interface AiCreatorServiceContract {
-  generatePlugin(req: AiGenerateRequest): Promise<AiPipelineResult>
-  modifyPlugin(req: AiModifyRequest): Promise<AiPipelineResult>
-  repairPlugin(req: AiRepairRequest): Promise<AiPipelineResult>
-  getPluginSource(pluginId: string): Promise<{ manifest: DeskPluginManifest; sourceTsx: string; hostJs?: string } | null>
+export interface AgentToolContext {
+  sessionId: string
+  runId: string
+  activeDisplayId?: string
+  signal: AbortSignal
+  emitProgress: (message: string) => void
+}
+
+export interface AgentTool<TInput = unknown, TOutput = unknown> {
+  name: string
+  source: 'builtin' | 'plugin' | 'mcp'
+  description: string
+  inputSchema: Record<string, unknown>
+  risk: ToolRiskLevel
+  timeoutMs?: number
+  pluginId?: string
+  serverId?: string
+  execute(input: TInput, ctx: AgentToolContext): Promise<TOutput>
+}
+
+export interface AgentRuntimeAdapter {
+  id: string
+  label: string
+  kind: 'builtin' | 'external'
+  isAvailable(): Promise<{ ok: boolean; reason?: string }>
+  sendTurn(
+    req: {
+      sessionId: string
+      runId: string
+      prompt: string
+      model?: string
+      reasoningEffort?: string
+      activeDisplayId?: string
+      attachments?: unknown[]
+    },
+    emit: (ev: AgentEvent) => void,
+    signal: AbortSignal
+  ): Promise<void>
+  listModels?(opts?: { refresh?: boolean }): Promise<ProviderModelsResponse>
+  cancel?(runId: string): Promise<void>
+}
+
+export interface AgentSendMessageRequest {
+  sessionId?: string
+  prompt: string
+  runtimeId?: string
+  providerId?: string
+  model?: string
+  reasoningEffort?: string
+  role?: 'default' | 'search'
+  activeDisplayId?: string
+  attachments?: unknown[]
+}
+
+export interface AgentServiceContract {
+  sendMessage(req: AgentSendMessageRequest): Promise<{ sessionId: string; runId: string; runtimeId: string }>
+  cancelRun(runId: string): Promise<boolean>
+  respondApproval(approvalId: string, decision: AgentApprovalDecision): boolean
+  getStatus(): AgentStatusSummary
+  listPendingApprovals(): AgentApprovalRequest[]
+  listSessions(): Promise<AgentSessionMeta[]>
+  getSession(sessionId: string): Promise<AgentSessionDetail | null>
+  createSession(opts?: { title?: string; runtimeId?: string }): Promise<AgentSessionDetail>
+  renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null>
+  pinSession(sessionId: string, pinned: boolean): Promise<AgentSessionMeta | null>
+  deleteSession(sessionId: string): Promise<boolean>
+  listMemories(): Promise<AgentMemoryEntry[]>
+  addMemory(text: string, tags?: string[], sourceSessionId?: string): Promise<AgentMemoryEntry>
+  updateMemory(id: string, patch: { text?: string; tags?: string[] }): Promise<AgentMemoryEntry | null>
+  deleteMemory(id: string): Promise<boolean>
+  listTools(): AgentToolSummary[]
+  registerTool(tool: AgentTool): () => void
+  listRuntimes(): Promise<AgentRuntimeInfo[]>
+  registerRuntime(adapter: AgentRuntimeAdapter): () => void
+  getMcpHealth(): McpServerHealth[]
+  reloadMcpServers(): Promise<McpServerHealth[]>
+  testAcpRuntime(runtimeId: string): Promise<AcpTestResult>
+  listModelsForProvider(
+    providerKind: 'llm' | 'acp',
+    providerId: string,
+    opts?: { refresh?: boolean }
+  ): Promise<ProviderModelsResponse>
+  getConfig(): Promise<AgentConfig>
+  updateConfig(patch: Partial<AgentConfig>): Promise<AgentConfig>
+  emergencyStopAndCleanup(): Promise<void>
 }
 
 export interface WindowManagerServiceContract {
@@ -68,6 +173,10 @@ export interface WindowManagerServiceContract {
   resizeActive(delta: number, hwnd?: string): boolean
   minimizeActive(): boolean
   toggleMaximizeActive(): boolean
+  activateWindow(
+    hwnd: string,
+    opts?: { joinTiling?: boolean; targetDisplayId?: string }
+  ): boolean
   preselectSplit(axis: SplitAxis | null): WindowManagerState
   getTreeSnapshot(displayId?: string): DwindleSnapshot
   updateDwindleConfig(partial: Partial<DwindleConfig>): Promise<WindowManagerState>
@@ -128,11 +237,11 @@ export interface HostRuntimeDeps {
   getOverlayWindow?: (displayId?: string) => Electron.BrowserWindow | null
   getAllWindows?: () => Electron.BrowserWindow[]
   toggleOverlayView?: (
-    view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null,
-    targetPluginId?: string,
+    view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
+    targetOrContext?: string | AgentOverlayContext,
     opts?: { focus?: boolean }
   ) => void
-  getActiveOverlayView?: () => 'launcher' | 'ai-creator' | 'switcher' | 'health' | null
+  getActiveOverlayView?: () => 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
   toggleEditMode?: () => void
   openRecovery?: (snapshot: RecoverySnapshot) => void
   getRecoverySnapshot?: () => RecoverySnapshot | null
@@ -174,7 +283,7 @@ declare module '@deepseek-ai/cordis' {
     osBridge: OSBridgeService
     inspectHost: InspectHostService
     llm: LlmServiceContract
-    aiCreator: AiCreatorServiceContract
+    agent: AgentServiceContract
     wm: WindowManagerServiceContract
     switcher: WindowSwitcherServiceContract
   }
@@ -186,6 +295,8 @@ declare module '@deepseek-ai/cordis' {
     'sandbox:status-changed': (pluginId: string) => void
     'host:rebooted': () => void
     'llm:provider-changed': (provider: LlmProviderConfig) => void
+    'agent:event': (event: AgentEvent) => void
+    'agent:status': (status: AgentStatusSummary) => void
   }
 }
 

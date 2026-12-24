@@ -1,0 +1,448 @@
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import { writeAtomic } from '@superagent/host-kernel'
+import type {
+  AgentApprovalRecord,
+  AgentMemoryEntry,
+  AgentSessionDetail,
+  AgentSessionMessage,
+  AgentSessionMeta,
+  LlmMessage,
+} from '@superagent/shared'
+
+const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
+
+function isValidSessionId(id: string): boolean {
+  return SESSION_ID_RE.test(id) && !id.includes('..') && !id.includes('/') && !id.includes('\\')
+}
+
+function makeTitleFromPrompt(prompt: string): string {
+  const clean = prompt.trim().replace(/\s+/g, ' ')
+  if (!clean) return '新对话'
+  return clean.length > 28 ? `${clean.slice(0, 28)}…` : clean
+}
+
+function estimateMessageChars(msg: AgentSessionMessage): number {
+  let n = (msg.content ?? '').length + (msg.reasoning ?? '').length
+  if (msg.toolCalls) {
+    for (const tc of msg.toolCalls) {
+      n += tc.name.length + JSON.stringify(tc.args ?? {}).length + JSON.stringify(tc.result ?? '').length
+    }
+  }
+  return n
+}
+
+function toSummaryLine(msg: AgentSessionMessage): string {
+  const roleLabel =
+    msg.role === 'user' ? '用户' : msg.role === 'assistant' ? '智体' : msg.role === 'tool' ? `工具(${msg.toolName ?? 'tool'})` : '系统'
+  const text = (msg.content ?? '').replace(/\s+/g, ' ').trim()
+  const clipped = text.length > 180 ? `${text.slice(0, 180)}…` : text
+  if (msg.role === 'assistant' && msg.toolCalls?.length) {
+    const names = msg.toolCalls.map((tc) => tc.name).join(', ')
+    return `- ${roleLabel}: ${clipped || '[调用工具]'} [tools: ${names}]`
+  }
+  return `- ${roleLabel}: ${clipped}`
+}
+
+function toLlmMessages(messages: AgentSessionMessage[]): LlmMessage[] {
+  const out: LlmMessage[] = []
+  for (const msg of messages) {
+    if (msg.kind === 'summary') {
+      out.push({
+        role: 'system',
+        content: `【历史对话摘要检查点】\n${msg.content}`,
+      })
+      continue
+    }
+    if (msg.role === 'tool') {
+      out.push({
+        role: 'tool',
+        toolCallId: msg.toolCallId,
+        name: msg.toolName,
+        content: msg.content,
+      })
+      continue
+    }
+    if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+      out.push({
+        role: 'assistant',
+        content: msg.content || null,
+        toolCalls: msg.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: 'function',
+          function: {
+            name: tc.name,
+            arguments: JSON.stringify(tc.args ?? {}),
+          },
+        })),
+      })
+      continue
+    }
+    out.push({
+      role: msg.role,
+      content: msg.content,
+    })
+  }
+  return out
+}
+
+/**
+ * Atomic file-backed persistence for Agent multi-sessions (`userdata/agent/sessions/`),
+ * automatic context compression checkpoints (preserving raw history), and transparent
+ * long-term memory (`userdata/agent/memory.json`).
+ */
+export class AgentSessionStore {
+  readonly agentDir: string
+  readonly sessionsDir: string
+  readonly indexPath: string
+  readonly memoryPath: string
+
+  private writeTail: Promise<unknown> = Promise.resolve()
+
+  constructor(userdataDir: string) {
+    this.agentDir = path.join(userdataDir, 'agent')
+    this.sessionsDir = path.join(this.agentDir, 'sessions')
+    this.indexPath = path.join(this.sessionsDir, 'index.json')
+    this.memoryPath = path.join(this.agentDir, 'memory.json')
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.writeTail.then(fn, fn)
+    this.writeTail = task.then(() => undefined, () => undefined)
+    return task
+  }
+
+  private sessionFile(sessionId: string): string {
+    if (!isValidSessionId(sessionId)) {
+      throw new Error(`Invalid sessionId: ${sessionId}`)
+    }
+    return path.join(this.sessionsDir, `${sessionId}.json`)
+  }
+
+  private async readIndex(): Promise<AgentSessionMeta[]> {
+    try {
+      const raw = await fsp.readFile(this.indexPath, 'utf8')
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? (parsed as AgentSessionMeta[]) : []
+    } catch {
+      return []
+    }
+  }
+
+  private async writeIndex(index: AgentSessionMeta[]): Promise<void> {
+    const sorted = [...index].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+      return b.updatedAt - a.updatedAt
+    })
+    await writeAtomic(this.indexPath, JSON.stringify(sorted, null, 2))
+  }
+
+  private extractMeta(detail: AgentSessionDetail): AgentSessionMeta {
+    const lastVisible = [...detail.messages]
+      .reverse()
+      .find((m) => m.kind !== 'summary' && (m.role === 'user' || m.role === 'assistant') && m.content.trim())
+    const preview = lastVisible?.content.trim().replace(/\s+/g, ' ').slice(0, 80)
+    return {
+      id: detail.id,
+      title: detail.title,
+      pinned: detail.pinned,
+      runtimeId: detail.runtimeId,
+      createdAt: detail.createdAt,
+      updatedAt: detail.updatedAt,
+      messageCount: detail.messages.filter((m) => m.kind !== 'summary').length,
+      lastPreview: preview,
+    }
+  }
+
+  private async writeSessionUnlocked(detail: AgentSessionDetail): Promise<void> {
+    const meta = this.extractMeta(detail)
+    detail.messageCount = meta.messageCount
+    detail.lastPreview = meta.lastPreview
+    await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+    const index = await this.readIndex()
+    const pos = index.findIndex((item) => item.id === detail.id)
+    if (pos >= 0) index[pos] = meta
+    else index.push(meta)
+    await this.writeIndex(index)
+  }
+
+  async listSessions(): Promise<AgentSessionMeta[]> {
+    const index = await this.readIndex()
+    return [...index].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+      return b.updatedAt - a.updatedAt
+    })
+  }
+
+  async getSession(sessionId: string): Promise<AgentSessionDetail | null> {
+    try {
+      const raw = await fsp.readFile(this.sessionFile(sessionId), 'utf8')
+      const parsed = JSON.parse(raw) as AgentSessionDetail
+      if (!parsed || typeof parsed.id !== 'string' || !Array.isArray(parsed.messages)) {
+        return null
+      }
+      parsed.approvals ??= []
+      return parsed
+    } catch {
+      return null
+    }
+  }
+
+  async createSession(opts?: { title?: string; runtimeId?: string }): Promise<AgentSessionDetail> {
+    return this.enqueue(async () => {
+      const now = Date.now()
+      const id = `ses-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+      const detail: AgentSessionDetail = {
+        id,
+        title: opts?.title?.trim() || '新对话',
+        pinned: false,
+        runtimeId: opts?.runtimeId || 'builtin',
+        createdAt: now,
+        updatedAt: now,
+        messageCount: 0,
+        messages: [],
+        approvals: [],
+      }
+      await this.writeSessionUnlocked(detail)
+      return detail
+    })
+  }
+
+  async appendMessage(
+    sessionId: string,
+    msg: Omit<AgentSessionMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: number }
+  ): Promise<AgentSessionMessage> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) throw new Error(`Session not found: ${sessionId}`)
+      const entry: AgentSessionMessage = {
+        ...msg,
+        id: msg.id ?? `msg-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+        createdAt: msg.createdAt ?? Date.now(),
+      }
+      detail.messages.push(entry)
+      detail.updatedAt = Date.now()
+      if (
+        entry.role === 'user' &&
+        detail.title === '新对话' &&
+        entry.content.trim().length > 0
+      ) {
+        detail.title = makeTitleFromPrompt(entry.content)
+      }
+      await this.writeSessionUnlocked(detail)
+      return entry
+    })
+  }
+
+  async recordApproval(sessionId: string, record: AgentApprovalRecord): Promise<void> {
+    await this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return
+      detail.approvals.push(record)
+      detail.updatedAt = Date.now()
+      await this.writeSessionUnlocked(detail)
+    })
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      detail.title = title.trim() || detail.title
+      detail.updatedAt = Date.now()
+      await this.writeSessionUnlocked(detail)
+      return this.extractMeta(detail)
+    })
+  }
+
+  async pinSession(sessionId: string, pinned: boolean): Promise<AgentSessionMeta | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      detail.pinned = Boolean(pinned)
+      detail.updatedAt = Date.now()
+      await this.writeSessionUnlocked(detail)
+      return this.extractMeta(detail)
+    })
+  }
+
+  async deleteSession(sessionId: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const file = this.sessionFile(sessionId)
+      const index = await this.readIndex()
+      const next = index.filter((item) => item.id !== sessionId)
+      const existed = next.length !== index.length
+      await fsp.rm(file, { force: true }).catch(() => undefined)
+      await this.writeIndex(next)
+      return existed
+    })
+  }
+
+  /**
+   * Builds model-facing messages for `sessionId`, creating and persisting a `kind: 'summary'`
+   * checkpoint once active unsummarized content exceeds 70% of `budgetChars`.
+   * Raw messages inside `<sessionId>.json` are NEVER deleted.
+   */
+  async prepareModelContext(sessionId: string, budgetChars: number): Promise<LlmMessage[]> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return []
+
+      const threshold = Math.max(400, Math.floor(budgetChars * 0.7))
+      let lastSummary: AgentSessionMessage | null = null
+      for (const m of detail.messages) {
+        if (m.kind === 'summary') lastSummary = m
+      }
+
+      const rawStartIdx = lastSummary ? (lastSummary.summarizedThroughIndex ?? -1) + 1 : 0
+      const activeRawEntries: Array<{ index: number; msg: AgentSessionMessage }> = []
+      let activeChars = 0
+      for (let i = rawStartIdx; i < detail.messages.length; i++) {
+        const msg = detail.messages[i]
+        if (msg.kind === 'summary') continue
+        activeRawEntries.push({ index: i, msg })
+        activeChars += estimateMessageChars(msg)
+      }
+
+      const keepRecentCount = 4
+      if (activeChars > threshold && activeRawEntries.length > keepRecentCount + 1) {
+        let splitPos = activeRawEntries.length - keepRecentCount
+        // Avoid splitting right inside an assistant tool-call / tool-result sequence.
+        while (splitPos > 1 && activeRawEntries[splitPos].msg.role === 'tool') {
+          splitPos -= 1
+        }
+        if (splitPos >= 1) {
+          const toSummarize = activeRawEntries.slice(0, splitPos)
+          const summarizedThroughIndex = toSummarize[toSummarize.length - 1].index
+          const prevSummaryText = lastSummary?.content ? `${lastSummary.content}\n` : ''
+          const newLines = toSummarize.map((e) => toSummaryLine(e.msg)).join('\n')
+          const combined = `${prevSummaryText}${newLines}`
+          // Keep checkpoint compact if many rounds accumulate
+          const maxSummaryChars = Math.max(600, Math.floor(budgetChars * 0.25))
+          const summaryContent =
+            combined.length > maxSummaryChars
+              ? `${combined.slice(combined.length - maxSummaryChars)}`
+              : combined
+
+          const checkpoint: AgentSessionMessage = {
+            id: `sum-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+            role: 'system',
+            kind: 'summary',
+            content: summaryContent,
+            summarizedThroughIndex,
+            createdAt: Date.now(),
+          }
+          detail.messages.push(checkpoint)
+          detail.updatedAt = Date.now()
+          await this.writeSessionUnlocked(detail)
+          lastSummary = checkpoint
+
+          const tailMessages = activeRawEntries.slice(splitPos).map((e) => e.msg)
+          return toLlmMessages([checkpoint, ...tailMessages])
+        }
+      }
+
+      const modelSlice: AgentSessionMessage[] = []
+      if (lastSummary) modelSlice.push(lastSummary)
+      for (const entry of activeRawEntries) modelSlice.push(entry.msg)
+      return toLlmMessages(modelSlice)
+    })
+  }
+
+  // ---- Transparent Long-Term Memory (`userdata/agent/memory.json`) ----
+
+  private async readMemoriesUnlocked(): Promise<AgentMemoryEntry[]> {
+    try {
+      const raw = await fsp.readFile(this.memoryPath, 'utf8')
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? (parsed as AgentMemoryEntry[]) : []
+    } catch {
+      return []
+    }
+  }
+
+  private async writeMemoriesUnlocked(entries: AgentMemoryEntry[]): Promise<void> {
+    await writeAtomic(this.memoryPath, JSON.stringify(entries, null, 2))
+  }
+
+  async listMemories(): Promise<AgentMemoryEntry[]> {
+    const entries = await this.readMemoriesUnlocked()
+    return [...entries].sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  async remember(
+    text: string,
+    tags: string[] = [],
+    sourceSessionId?: string
+  ): Promise<AgentMemoryEntry> {
+    return this.enqueue(async () => {
+      const clean = text.trim()
+      if (!clean) throw new Error('记忆内容不能为空')
+      const entries = await this.readMemoriesUnlocked()
+      const now = Date.now()
+      const entry: AgentMemoryEntry = {
+        id: `mem-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+        text: clean,
+        tags: Array.from(new Set(tags.map((t) => t.trim()).filter(Boolean))),
+        sourceSessionId,
+        createdAt: now,
+        updatedAt: now,
+      }
+      entries.push(entry)
+      await this.writeMemoriesUnlocked(entries)
+      return entry
+    })
+  }
+
+  async recall(query: string, limit = 6): Promise<AgentMemoryEntry[]> {
+    const entries = await this.readMemoriesUnlocked()
+    if (entries.length === 0) return []
+    const q = query.trim().toLowerCase()
+    if (!q) return [...entries].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit)
+    const tokens = q.split(/[\s,，。；;、]+/).filter((t) => t.length >= 1)
+    const scored = entries.map((entry) => {
+      const hay = `${entry.text} ${entry.tags.join(' ')}`.toLowerCase()
+      let score = 0
+      if (hay.includes(q)) score += 5
+      for (const tok of tokens) {
+        if (hay.includes(tok)) score += 1
+      }
+      return { entry, score }
+    })
+    const matched = scored.filter((s) => s.score > 0)
+    matched.sort((a, b) => b.score - a.score || b.entry.updatedAt - a.entry.updatedAt)
+    return matched.slice(0, limit).map((m) => m.entry)
+  }
+
+  async updateMemory(
+    id: string,
+    patch: { text?: string; tags?: string[] }
+  ): Promise<AgentMemoryEntry | null> {
+    return this.enqueue(async () => {
+      const entries = await this.readMemoriesUnlocked()
+      const target = entries.find((m) => m.id === id)
+      if (!target) return null
+      if (patch.text !== undefined) {
+        const clean = patch.text.trim()
+        if (!clean) throw new Error('记忆内容不能为空')
+        target.text = clean
+      }
+      if (patch.tags !== undefined) {
+        target.tags = Array.from(new Set(patch.tags.map((t) => t.trim()).filter(Boolean)))
+      }
+      target.updatedAt = Date.now()
+      await this.writeMemoriesUnlocked(entries)
+      return target
+    })
+  }
+
+  async forget(id: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const entries = await this.readMemoriesUnlocked()
+      const next = entries.filter((m) => m.id !== id)
+      if (next.length === entries.length) return false
+      await this.writeMemoriesUnlocked(next)
+      return true
+    })
+  }
+}

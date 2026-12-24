@@ -30,12 +30,12 @@ export const TrialSandboxRunner: React.FC<{ rpc: HostRpcService }> = ({ rpc }) =
 
       if (data.type === 'plugin:mounted') {
         reportedRef.current = trial.trialId
-        void rpc.invoke('ai.reportTrialResult', trial.trialId, { ok: true }).catch(() => undefined)
+        void rpc.invoke('agent.reportTrialResult', trial.trialId, { ok: true }).catch(() => undefined)
         setTrial(null)
       } else if (data.type === 'plugin:error') {
         reportedRef.current = trial.trialId
         void rpc
-          .invoke('ai.reportTrialResult', trial.trialId, {
+          .invoke('agent.reportTrialResult', trial.trialId, {
             ok: false,
             message: data.message,
             stack: data.stack,

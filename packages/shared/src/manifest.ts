@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { ToolRiskLevel } from './agent'
 
 export type PluginTier = 0 | 1 | 2
 
@@ -97,6 +98,22 @@ export type PluginRect = z.infer<typeof PluginRectSchema>
 
 export const PLUGIN_ID_REGEX = /^[a-z0-9][a-z0-9._-]{1,63}$/
 
+export const PluginAgentToolDeclarationSchema = z.object({
+  name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, 'Tool name must be alphanumeric with ._-'),
+  description: z.string().min(1).max(400),
+  inputSchema: z.record(z.string(), z.unknown()).default({ type: 'object', properties: {} }),
+  risk: z.enum(['read', 'mutate', 'dangerous']).default('mutate'),
+  timeoutMs: z.number().int().positive().max(300000).optional(),
+})
+
+export interface PluginAgentToolDeclaration {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+  risk: ToolRiskLevel
+  timeoutMs?: number
+}
+
 export const DeskPluginManifestSchema = z.object({
   id: z.string().regex(PLUGIN_ID_REGEX, 'Plugin id must match /^[a-z0-9][a-z0-9._-]{1,63}$/'),
   name: z.string().min(1).max(80),
@@ -116,6 +133,7 @@ export const DeskPluginManifestSchema = z.object({
   bundledDependencies: z.record(z.string(), z.string()).optional(),
   requires: z.record(z.string(), z.string()).optional(),
   nativeAddons: z.array(NativeAddonDeclarationSchema).optional(),
+  agentTools: z.array(PluginAgentToolDeclarationSchema).optional(),
 })
 
 export interface DeskPluginManifest {
@@ -145,6 +163,7 @@ export interface DeskPluginManifest {
   bundledDependencies?: Record<string, string>
   requires?: Record<string, string>
   nativeAddons?: NativeAddonDeclaration[]
+  agentTools?: PluginAgentToolDeclaration[]
 }
 
 export function extractDefaultProps(schema?: Record<string, PropSchemaField>): Record<string, unknown> {

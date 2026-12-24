@@ -984,4 +984,55 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       await fsp.rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('activateWindow restores a minimized window, clears show-desktop freeze, and joins Dwindle tiling', () => {
+    let windows: OsWindowInfo[] = [
+      makeWin('1', 'managed', { title: 'Editor', isForeground: true }),
+      makeWin('2', 'managed', { title: 'Browser', isMinimized: true, isForeground: false }),
+    ]
+    const lastRects = new Map<string, SimpleRect>()
+    const focused: string[] = []
+    const wm = new WindowLayoutManager({
+      listWindows: () => windows,
+      applyBatch: (placements) => {
+        for (const p of placements) lastRects.set(p.hwnd, p.rect)
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      focusWindow: (hwnd) => {
+        focused.push(hwnd)
+        // Simulate OS un-minimizing the window
+        windows = windows.map((w) => (w.hwnd === hwnd ? { ...w, isMinimized: false, isForeground: true } : { ...w, isForeground: false }))
+        return true
+      },
+      getWorkArea: () => WIDE,
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      initialMode: 'tiling',
+      dwindleConfig: { gapsIn: 8, gapsOut: 10, smartGaps: true },
+    })
+
+    const collectLeaves = (node: ReturnType<typeof wm.getTreeSnapshot>['root']): string[] => {
+      if (!node) return []
+      if (node.kind === 'leaf') return [node.hwnd]
+      return [...collectLeaves(node.first), ...collectLeaves(node.second)]
+    }
+
+    wm.relayout('initial')
+    expect(collectLeaves(wm.getTreeSnapshot().root)).toEqual(['1'])
+
+    // Simulate Win+D suspension before clicking minimized window in Dock
+    wm.beginShowDesktop(['2'])
+
+    expect(wm.activateWindow('2', { joinTiling: true })).toBe(true)
+    expect(focused).toContain('2')
+    const leaves = collectLeaves(wm.getTreeSnapshot().root)
+    expect(leaves).toContain('2')
+    expect(leaves).toHaveLength(2)
+    expect(lastRects.get('2')).toBeDefined()
+    expect(lastRects.get('1')!.w).toBeLessThan(WIDE.w)
+
+    wm.dispose()
+  })
 })

@@ -13,7 +13,7 @@
     "packages/builtin-plugins/src/host.ts",
     "packages/builtin-plugins/src/index.ts",
     "packages/builtin-plugins/src/plugin-llm-router/**/*.ts",
-    "packages/builtin-plugins/src/plugin-ai-creator/host.ts",
+    "packages/builtin-plugins/src/plugin-agent/**/*.ts",
     "packages/builtin-plugins/src/plugin-window-manager/**/*.ts",
     "packages/builtin-plugins/src/plugin-window-switcher/**/*.ts",
     "packages/builtin-plugins/src/plugin-launcher/**/*.ts",

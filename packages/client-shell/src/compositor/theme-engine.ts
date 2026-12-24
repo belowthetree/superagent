@@ -36,6 +36,7 @@ function prefersReducedMotion(): boolean {
 function applyTokens(tokens: ThemeTokens): void {
   const root = document.documentElement
   if (!root) return
+  root.dataset.deskTheme = tokens.presetId
   for (const [key, value] of Object.entries(tokens)) {
     if (key.startsWith('--desk-') && typeof value === 'string') {
       root.style.setProperty(key, value)

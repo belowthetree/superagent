@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { X, ShieldCheck, ZapOff, RotateCcw, Trash2, Wand2, RefreshCw } from 'lucide-react'
-import type { ProcessHealthInfo } from '@superagent/shared'
+import { X, ShieldCheck, ZapOff, RotateCcw, Trash2, Wand2, RefreshCw, Plug } from 'lucide-react'
+import type { McpServerHealth, ProcessHealthInfo } from '@superagent/shared'
 import { motionClass } from '@superagent/builtin-plugins/client'
 import type { HostRpcService } from '../client-kernel'
 
@@ -21,12 +21,19 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
   onAiRepair,
 }) => {
   const [rows, setRows] = useState<ProcessHealthInfo[]>([])
+  const [mcpRows, setMcpRows] = useState<McpServerHealth[]>([])
 
   const refresh = () => {
     void rpc
       .invoke<ProcessHealthInfo[]>('sandbox.getHealthList')
       .then((list) => {
         if (Array.isArray(list)) setRows(list)
+      })
+      .catch(() => undefined)
+    void rpc
+      .invoke<McpServerHealth[]>('agent.getMcpHealth')
+      .then((list) => {
+        if (Array.isArray(list)) setMcpRows(list)
       })
       .catch(() => undefined)
   }
@@ -168,6 +175,73 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
               </div>
             )
           })}
+
+          <div
+            className="mt-3 pt-3 flex flex-col gap-2"
+            style={{ borderTop: '1px solid var(--desk-separator)' }}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 font-semibold text-xs">
+                <Plug size={13} style={{ color: 'var(--desk-accent)' }} />
+                <span>MCP 外部工具服务</span>
+              </div>
+              <button
+                onClick={() => {
+                  void rpc
+                    .invoke<McpServerHealth[]>('agent.reloadMcpServers')
+                    .then((list) => Array.isArray(list) && setMcpRows(list))
+                    .catch(() => undefined)
+                }}
+                className="desk-btn desk-btn-sm desk-pressable"
+              >
+                <RefreshCw size={11} /> 重连 MCP
+              </button>
+            </div>
+            {mcpRows.length === 0 ? (
+              <div className="text-[11px] p-3 rounded-xl desk-card" style={{ color: 'var(--desk-text-secondary)' }}>
+                暂未启用 MCP 服务（可在 desk.patch.yml 的 agent.mcpServers 中配置）
+              </div>
+            ) : (
+              mcpRows.map((m) => {
+                const bad = m.status === 'error'
+                return (
+                  <div
+                    key={m.serverId}
+                    className="p-2.5 rounded-xl desk-card flex items-center justify-between gap-2"
+                    style={
+                      bad
+                        ? { borderColor: 'var(--desk-danger)', background: 'var(--desk-danger-soft)' }
+                        : undefined
+                    }
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-semibold">{m.serverId}</span>
+                        <span className="desk-chip">{m.transport}</span>
+                        <span
+                          className={`desk-chip ${
+                            m.status === 'connected' ? 'desk-chip-success' : bad ? 'desk-chip-danger' : ''
+                          }`}
+                        >
+                          {m.status}
+                        </span>
+                      </div>
+                      <div className="text-[11px] mt-0.5 font-mono" style={{ color: 'var(--desk-text-secondary)' }}>
+                        {m.toolCount} 工具
+                        {m.latencyMs !== undefined ? ` · ${m.latencyMs}ms` : ''}
+                        {m.pid ? ` · PID ${m.pid}` : ''}
+                      </div>
+                      {m.lastError && (
+                        <div className="text-[11px] mt-0.5" style={{ color: 'var(--desk-danger)' }}>
+                          {m.lastError}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
         </div>
       </div>
     </div>

@@ -3,6 +3,7 @@ import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifes
 import type { LayoutMode, SimpleRect, SnapZone, ThemeTokens } from './scene-schema'
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 import type { MonitorsConfig } from './display'
+import type { AgentConfig } from './agent'
 
 export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery'
 
@@ -146,21 +147,271 @@ export interface BundleImportPromptRequest {
 
 export type BundleImportDecision = 'approve' | 'deny'
 
-export interface LlmMessage {
-  role: 'system' | 'user' | 'assistant'
-  content: string
+export interface LlmToolCall {
+  id: string
+  type: 'function'
+  function: {
+    name: string
+    arguments: string
+  }
 }
 
-export type LlmProviderType = 'mock-demo' | 'deepseek' | 'openai' | 'ollama' | 'custom'
+export interface LlmMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string | null
+  toolCalls?: LlmToolCall[]
+  toolCallId?: string
+  name?: string
+}
+
+export interface LlmToolDefinition {
+  type: 'function'
+  function: {
+    name: string
+    description: string
+    parameters: Record<string, unknown>
+  }
+}
+
+export interface LlmUsage {
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+}
+
+export interface LlmStreamCallbacks {
+  onDelta?: (text: string) => void
+  onReasoningDelta?: (text: string) => void
+  onToolCallDelta?: (index: number, patch: Partial<LlmToolCall>) => void
+  onUsage?: (usage: LlmUsage) => void
+}
+
+export type ReasoningEffortLevel =
+  | 'default'
+  | 'none'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+
+export const REASONING_EFFORT_OPTIONS: Array<{
+  id: ReasoningEffortLevel
+  label: string
+  desc: string
+}> = [
+  { id: 'default', label: '默认', desc: '跟随模型默认思考强度' },
+  { id: 'none', label: '关闭', desc: '关闭扩展思考（如模型支持）' },
+  { id: 'low', label: '低', desc: '轻度思考，响应更快' },
+  { id: 'medium', label: '中', desc: '平衡速度与推理深度' },
+  { id: 'high', label: '高', desc: '深度推理，适合复杂任务' },
+  { id: 'xhigh', label: '极高', desc: '最大思考深度（如模型支持）' },
+]
+
+export interface LlmChatStreamRequest {
+  messages: LlmMessage[]
+  tools?: LlmToolDefinition[]
+  temperature?: number
+  model?: string
+  providerId?: string
+  reasoningEffort?: string
+  maxRetries?: number
+}
+
+export interface LlmChatStreamResult {
+  content: string
+  reasoning?: string
+  toolCalls: LlmToolCall[]
+  finishReason?: string
+  usage?: LlmUsage
+}
+
+export type LlmApiProtocol =
+  | 'openai-completions'
+  | 'openai-responses'
+  | 'anthropic-messages'
+  | 'google-generative-ai'
+
+export type LlmProviderType =
+  | 'mock-demo'
+  | 'deepseek'
+  | 'openai'
+  | 'anthropic'
+  | 'google'
+  | 'moonshotai'
+  | 'zai'
+  | 'ollama'
+  | 'custom'
+
+export interface LlmModelDescriptor {
+  id: string
+  label?: string
+}
+
+export interface LlmProviderPreset {
+  id: Exclude<LlmProviderType, 'mock-demo' | 'custom'>
+  label: string
+  api: LlmApiProtocol
+  baseUrl: string
+  defaultModel: string
+  envVar?: string
+  desc?: string
+  models: LlmModelDescriptor[]
+}
+
+export const LLM_API_PROTOCOL_OPTIONS: Array<{
+  value: LlmApiProtocol
+  label: string
+  placeholder: string
+  hint: string
+}> = [
+  {
+    value: 'openai-completions',
+    label: 'OpenAI Completions',
+    placeholder: 'https://api.example.com/v1',
+    hint: '最通用的兼容协议（DeepSeek、Ollama、硅基流动、vLLM 等）',
+  },
+  {
+    value: 'openai-responses',
+    label: 'OpenAI Responses',
+    placeholder: 'https://api.openai.com/v1',
+    hint: 'OpenAI 新一代 Responses API 协议',
+  },
+  {
+    value: 'anthropic-messages',
+    label: 'Anthropic Messages',
+    placeholder: 'https://api.anthropic.com/v1',
+    hint: 'Claude 原生消息协议（兼容网关通常填至 /v1）',
+  },
+  {
+    value: 'google-generative-ai',
+    label: 'Google Gemini',
+    placeholder: 'https://generativelanguage.googleapis.com/v1beta',
+    hint: 'Gemini API 地址（通常需包含版本路径 /v1beta）',
+  },
+]
+
+export const THIRD_PARTY_PROVIDER_PRESETS: LlmProviderPreset[] = [
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    api: 'openai-completions',
+    baseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+    envVar: 'DEEPSEEK_API_KEY',
+    desc: '高性价比中文与代码推理模型',
+    models: [
+      { id: 'deepseek-chat', label: 'DeepSeek Chat' },
+      { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner' },
+    ],
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    api: 'openai-responses',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4o-mini',
+    envVar: 'OPENAI_API_KEY',
+    desc: 'GPT-4o / GPT-4.1 / o3 系列（Responses API）',
+    models: [
+      { id: 'gpt-4o-mini', label: 'GPT-4o mini' },
+      { id: 'gpt-4o', label: 'GPT-4o' },
+      { id: 'gpt-4.1', label: 'GPT-4.1' },
+      { id: 'gpt-4.1-mini', label: 'GPT-4.1 mini' },
+      { id: 'o3-mini', label: 'o3-mini' },
+    ],
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    api: 'anthropic-messages',
+    baseUrl: 'https://api.anthropic.com/v1',
+    defaultModel: 'claude-sonnet-4-20250514',
+    envVar: 'ANTHROPIC_API_KEY',
+    desc: 'Claude Sonnet / Haiku 原生 Messages API',
+    models: [
+      { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
+      { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet' },
+      { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku' },
+    ],
+  },
+  {
+    id: 'google',
+    label: 'Google Gemini',
+    api: 'google-generative-ai',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: 'gemini-2.5-flash',
+    envVar: 'GEMINI_API_KEY',
+    desc: 'Gemini 2.5 Flash / Pro 原生协议',
+    models: [
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+    ],
+  },
+  {
+    id: 'moonshotai',
+    label: 'Moonshot Kimi',
+    api: 'openai-completions',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    defaultModel: 'moonshot-v1-8k',
+    envVar: 'MOONSHOT_API_KEY',
+    desc: '月之暗面 Kimi OpenAI 兼容接口',
+    models: [
+      { id: 'moonshot-v1-8k', label: 'Moonshot v1 8K' },
+      { id: 'moonshot-v1-32k', label: 'Moonshot v1 32K' },
+      { id: 'kimi-k2-0711-preview', label: 'Kimi K2 Preview' },
+    ],
+  },
+  {
+    id: 'zai',
+    label: '智谱 Z.AI (GLM)',
+    api: 'openai-completions',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    defaultModel: 'glm-4.5',
+    envVar: 'ZHIPU_API_KEY',
+    desc: '智谱 GLM OpenAI 兼容接口',
+    models: [
+      { id: 'glm-4.5', label: 'GLM-4.5' },
+      { id: 'glm-4.5-air', label: 'GLM-4.5 Air' },
+      { id: 'glm-4-plus', label: 'GLM-4 Plus' },
+    ],
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama 本地模型',
+    api: 'openai-completions',
+    baseUrl: 'http://localhost:11434/v1',
+    defaultModel: 'qwen2.5-coder:7b',
+    desc: '本机 Ollama OpenAI 兼容端点（免 Key）',
+    models: [
+      { id: 'qwen2.5-coder:7b', label: 'Qwen2.5 Coder 7B' },
+      { id: 'qwen3:8b', label: 'Qwen3 8B' },
+      { id: 'deepseek-r1:8b', label: 'DeepSeek R1 8B' },
+    ],
+  },
+]
+
+export interface LlmDiscoverModelsRequest {
+  api: LlmApiProtocol
+  baseUrl: string
+  apiKey?: string
+  providerId?: string
+}
 
 export interface LlmProviderConfig {
   id: string
   provider: LlmProviderType
+  api?: LlmApiProtocol
   label: string
   baseUrl: string
   model: string
+  models?: LlmModelDescriptor[]
   apiKey?: string
   hasApiKey?: boolean
+  enabled?: boolean
+  removed?: boolean
 }
 
 export interface OsAppInfo {
@@ -399,6 +650,7 @@ export interface DeskBundleConfig {
   winDTakeover?: boolean
   taskbarMode?: TaskbarMode
   monitors?: Partial<MonitorsConfig>
+  agent?: Partial<AgentConfig>
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown> }>
 }
 
@@ -414,6 +666,7 @@ export interface DeskPatchConfig {
   activeLlmProvider?: string
   llmProviders?: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   monitors?: Partial<MonitorsConfig>
+  agent?: Partial<AgentConfig>
   plugins?: Record<string, { enabled?: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }
 
@@ -430,5 +683,6 @@ export interface MergedDeskConfig {
   activeLlmProvider: string
   llmProviders: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   monitors: MonitorsConfig
+  agent: AgentConfig
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }

@@ -267,6 +267,11 @@ export class WindowManagerService extends Service implements WindowManagerServic
     gw.expose('wm.resizeActive', (delta: number, hwnd?: string) => this.resizeActive(Number(delta), hwnd))
     gw.expose('wm.minimizeActive', () => this.minimizeActive())
     gw.expose('wm.toggleMaximizeActive', () => this.toggleMaximizeActive())
+    gw.expose(
+      'wm.activateWindow',
+      (hwnd: string, opts?: { joinTiling?: boolean; targetDisplayId?: string }) =>
+        this.activateWindow(hwnd, opts)
+    )
     gw.expose('wm.preselectSplit', (axis: SplitAxis | null) => this.preselectSplit(axis))
     gw.expose('wm.getTreeSnapshot', (displayId?: string) => this.getTreeSnapshot(displayId))
     gw.expose('wm.updateDwindleConfig', (partial: Partial<DwindleConfig>) => this.updateDwindleConfig(partial))
@@ -348,6 +353,17 @@ export class WindowManagerService extends Service implements WindowManagerServic
 
   toggleMaximizeActive(): boolean {
     return this.state.layoutManager.toggleMaximizeActive()
+  }
+
+  activateWindow(
+    hwnd: string,
+    opts?: { joinTiling?: boolean; targetDisplayId?: string }
+  ): boolean {
+    this.ownerCtx.osBridge.recordWindowRestored(hwnd)
+    const ok = this.state.layoutManager.activateWindow(hwnd, opts)
+    this.refreshFocusBorder()
+    this.scheduleFocusBorderSettle(160)
+    return ok
   }
 
   preselectSplit(axis: SplitAxis | null): WindowManagerState {

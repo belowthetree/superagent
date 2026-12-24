@@ -41,7 +41,8 @@ export type AltTabHookEvent =
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
   | { type: 'win-n' }
   | { type: 'win-m' }
-  | { type: 'alt-space' }
+  | { type: 'win-space' }
+  | { type: 'win-tap' }
   | { type: 'alt-release' }
   | { type: 'confirm' }
   | { type: 'close-selected' }
