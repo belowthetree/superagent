@@ -2,6 +2,7 @@ import { z } from 'zod'
 import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifest'
 import type { LayoutMode, SimpleRect, SnapZone, ThemeTokens } from './scene-schema'
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
+import type { MonitorsConfig } from './display'
 
 export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery'
 
@@ -193,6 +194,7 @@ export interface OsWindowInfo {
   isForeground?: boolean
   isSuperagent?: boolean
   floatingOverride?: boolean
+  displayId?: string
 }
 
 export type DesktopLayerMode = 'bottom-lock' | 'workerw' | 'detached'
@@ -233,6 +235,7 @@ export interface SnapPreviewState {
   hoveredIndex: number
   draggedHwnd?: string
   draggedTitle?: string
+  displayId?: string
 }
 
 export interface FocusBorderState {
@@ -242,6 +245,7 @@ export interface FocusBorderState {
   topClipDip?: number
   isMaximized?: boolean
   dragging?: boolean
+  displayId?: string
 }
 
 export interface AltTabHookStatus {
@@ -394,6 +398,7 @@ export interface DeskBundleConfig {
   altTabTakeover?: boolean
   winDTakeover?: boolean
   taskbarMode?: TaskbarMode
+  monitors?: Partial<MonitorsConfig>
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown> }>
 }
 
@@ -408,6 +413,7 @@ export interface DeskPatchConfig {
   taskbarMode?: TaskbarMode
   activeLlmProvider?: string
   llmProviders?: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
+  monitors?: Partial<MonitorsConfig>
   plugins?: Record<string, { enabled?: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }
 
@@ -423,5 +429,6 @@ export interface MergedDeskConfig {
   taskbarMode: TaskbarMode
   activeLlmProvider: string
   llmProviders: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
+  monitors: MonitorsConfig
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }

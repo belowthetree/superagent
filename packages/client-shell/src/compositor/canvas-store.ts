@@ -30,29 +30,39 @@ const THEME_ORDER: ThemePresetId[] = ['glass-dark', 'glass-light']
  */
 function migrateCanvasScene(scene: SceneGraph, plugins: PluginRuntimeState[]): SceneGraph {
   if (scene.version >= SCENE_VERSION) return scene
-  if (scene.layoutMode !== 'tiling') return { ...scene, version: SCENE_VERSION }
-
-  const viewport = { w: window.innerWidth, h: window.innerHeight }
-  const placed: SimpleRect[] = []
-  const nodes = scene.nodes.map((node) => {
-    if (!node.visible) return node
-    const manifest = plugins.find((p) => p.manifest.id === node.pluginId)?.manifest
-    if (!manifest) return node
-    const { w, h } = manifest.defaultRect
-    const free = findFreeRect(placed, w, h, viewport)
-    placed.push({ x: free.x, y: free.y, w, h })
-    return { ...node, x: free.x, y: free.y, w, h }
-  })
-  return { ...scene, version: SCENE_VERSION, layoutMode: 'free', nodes }
+  // Only v2 → v3 scenes were coupled to the window manager's tiling mode. A v3+ scene
+  // already has its own canvas layout mode and must never have `tiling` reset.
+  if (scene.version < 3 && scene.layoutMode === 'tiling') {
+    const viewport = { w: window.innerWidth, h: window.innerHeight }
+    const placed: SimpleRect[] = []
+    const nodes = scene.nodes.map((node) => {
+      if (!node.visible) return node
+      const manifest = plugins.find((p) => p.manifest.id === node.pluginId)?.manifest
+      if (!manifest) return node
+      const { w, h } = manifest.defaultRect
+      const free = findFreeRect(placed, w, h, viewport)
+      placed.push({ x: free.x, y: free.y, w, h })
+      return { ...node, x: free.x, y: free.y, w, h }
+    })
+    return { ...scene, version: SCENE_VERSION, layoutMode: 'free', nodes }
+  }
+  return { ...scene, version: SCENE_VERSION }
 }
 
-export function useCompositorStore(rpc: HostRpcService) {
+export function useCompositorStore(
+  rpc: HostRpcService,
+  options?: { isPrimaryDesktop?: boolean }
+) {
+  const isPrimaryDesktop = options?.isPrimaryDesktop ?? true
+  const isPrimaryDesktopRef = useRef(isPrimaryDesktop)
+  isPrimaryDesktopRef.current = isPrimaryDesktop
   const [scene, setScene] = useState<SceneGraph>(DEFAULT_SCENE_GRAPH)
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
   const [editMode, setEditMode] = useState(false)
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [ready, setReady] = useState(false)
   const saveTimerRef = useRef<number | null>(null)
+  const lastLocalSaveJsonRef = useRef<string | null>(null)
   const sceneRef = useRef(scene)
   sceneRef.current = scene
 
@@ -60,7 +70,15 @@ export function useCompositorStore(rpc: HostRpcService) {
     (next: SceneGraph) => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = window.setTimeout(() => {
-        void rpc.invoke('scene.save', next).catch(() => undefined)
+        // Remember the locally submitted payload so the host's `scene:updated` echo can be
+        // recognized and skipped without triggering a render/save ping-pong.
+        lastLocalSaveJsonRef.current = JSON.stringify(next)
+        void rpc
+          .invoke<SceneGraph>('scene.save', next)
+          .then((saved) => {
+            if (saved) lastLocalSaveJsonRef.current = JSON.stringify(saved)
+          })
+          .catch(() => undefined)
         void rpc
           .invoke(
             'shell.syncOccupiedRects',
@@ -76,12 +94,19 @@ export function useCompositorStore(rpc: HostRpcService) {
     (updater: (prev: SceneGraph) => SceneGraph) => {
       setScene((prev) => {
         const next = updater(prev)
+        // Keep the ref in sync inside the updater so unmount cleanups fired during the
+        // same commit observe the new scene (e.g. a node removed from the canvas).
+        sceneRef.current = next
         scheduleSave(next)
         return next
       })
     },
     [scheduleSave]
   )
+
+  const hasVisibleNode = useCallback((nodeId: string): boolean => {
+    return sceneRef.current.nodes.some((n) => n.id === nodeId && n.visible)
+  }, [])
 
   const loadInitial = useCallback(async () => {
     try {
@@ -91,6 +116,7 @@ export function useCompositorStore(rpc: HostRpcService) {
       ])
       if (loadedScene) {
         const scene = migrateCanvasScene(loadedScene, Array.isArray(loadedPlugins) ? loadedPlugins : [])
+        sceneRef.current = scene
         setScene(scene)
         if (scene !== loadedScene) scheduleSave(scene)
         applyThemeToDocument(scene.theme, { animate: false })
@@ -130,9 +156,25 @@ export function useCompositorStore(rpc: HostRpcService) {
       rpc.on('shell:toggle-edit', () => {
         setEditMode((v) => !v)
       }),
+      rpc.on<SceneGraph>('scene:updated', (updated) => {
+        if (!updated || typeof updated !== 'object') return
+        const incomingJson = JSON.stringify(updated)
+        if (incomingJson === lastLocalSaveJsonRef.current) {
+          lastLocalSaveJsonRef.current = null
+          return
+        }
+        if (incomingJson === JSON.stringify(sceneRef.current)) return
+        lastLocalSaveJsonRef.current = null
+        sceneRef.current = updated
+        setScene(updated)
+        if (updated.theme) applyThemeToDocument(updated.theme, { animate: false })
+      }),
       rpc.on<{ pluginId: string; manifest: DeskPluginManifest; rect: PluginRect }>(
         'ai:plugin-committed',
         ({ manifest, rect }) => {
+          // Multiple desktopWindows receive this broadcast; only the primary desktop may
+          // append the node so a new AI widget is not duplicated per screen.
+          if (!isPrimaryDesktopRef.current) return
           mutateScene((prev) => {
             const exists = prev.nodes.find((n) => n.pluginId === manifest.id)
             if (exists) {
@@ -380,6 +422,7 @@ export function useCompositorStore(rpc: HostRpcService) {
     cycleTheme,
     updateThemeToken,
     updateWallpaperProps,
+    hasVisibleNode,
     reload: loadInitial,
   }
 }

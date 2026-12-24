@@ -20,15 +20,40 @@ interface Tier2SlotProps {
   occluded: boolean
   rect: { x: number; y: number; w: number; h: number }
   headerHeight: number
+  /** Target display whose desktopWindow should host the native WebContentsView. */
+  displayId?: string
+  /**
+   * Queried at unmount time: when the node still exists in the scene (e.g. moved to another
+   * display), the old desktop's slot must not unmount/destroy the shared Tier 2 view.
+   */
+  shouldPreserveOnUnmount?: () => boolean
   onAiRepair: (pluginId: string, errorMessage: string) => void
   onRestart: (pluginId: string) => void
   onDestroy: (pluginId: string) => void
 }
 
 export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
-  ({ plugin, props, rpc, occluded, rect, headerHeight, onAiRepair, onRestart, onDestroy }, ref) => {
+  (
+    {
+      plugin,
+      props,
+      rpc,
+      occluded,
+      rect,
+      headerHeight,
+      displayId,
+      shouldPreserveOnUnmount,
+      onAiRepair,
+      onRestart,
+      onDestroy,
+    },
+    ref
+  ) => {
     const containerRef = useRef<HTMLDivElement>(null)
     const mountedRef = useRef(false)
+    const mountedDisplayIdRef = useRef<string | undefined>(undefined)
+    const shouldPreserveOnUnmountRef = useRef(shouldPreserveOnUnmount)
+    shouldPreserveOnUnmountRef.current = shouldPreserveOnUnmount
     const isBroken = plugin.status === 'circuit-broken' || plugin.status === 'error'
 
     const syncBounds = useCallback(() => {
@@ -41,15 +66,23 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
         width: Math.max(0, Math.round(b.width)),
         height: Math.max(0, Math.round(b.height)),
       }
-      if (!mountedRef.current) {
+      if (!mountedRef.current || mountedDisplayIdRef.current !== displayId) {
         mountedRef.current = true
-        void rpc.invoke('sandbox.tier2.mount', plugin.manifest.id, bounds).catch(() => undefined)
+        mountedDisplayIdRef.current = displayId
+        void rpc
+          .invoke('sandbox.tier2.mount', plugin.manifest.id, bounds, displayId)
+          .then(() =>
+            rpc
+              .invoke('sandbox.tier2.setBounds', plugin.manifest.id, bounds, !occluded)
+              .catch(() => undefined)
+          )
+          .catch(() => undefined)
       } else {
         void rpc
           .invoke('sandbox.tier2.setBounds', plugin.manifest.id, bounds, !occluded)
           .catch(() => undefined)
       }
-    }, [plugin.manifest.id, occluded, rpc])
+    }, [plugin.manifest.id, occluded, rpc, displayId])
 
     useImperativeHandle(ref, () => ({ syncBounds }), [syncBounds])
 
@@ -57,6 +90,7 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
       if (isBroken) {
         if (mountedRef.current) {
           mountedRef.current = false
+          mountedDisplayIdRef.current = undefined
           void rpc.invoke('sandbox.tier2.unmount', plugin.manifest.id).catch(() => undefined)
         }
         return
@@ -71,15 +105,34 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
         ro.disconnect()
         window.removeEventListener('resize', syncBounds)
       }
-      // rect.* / headerHeight are commit triggers: once React applies the new layout the
-      // measured rect is authoritative, so they must re-run the measurement.
-    }, [plugin.manifest.id, isBroken, occluded, rect.x, rect.y, rect.w, rect.h, headerHeight, rpc, syncBounds])
+      // rect.* / headerHeight / displayId are commit triggers: once React applies the new
+      // layout the measured rect is authoritative, so they must re-run the measurement.
+    }, [
+      plugin.manifest.id,
+      isBroken,
+      occluded,
+      rect.x,
+      rect.y,
+      rect.w,
+      rect.h,
+      headerHeight,
+      displayId,
+      rpc,
+      syncBounds,
+    ])
 
     useEffect(() => {
       return () => {
         if (mountedRef.current) {
+          const mountedDisplayId = mountedDisplayIdRef.current
           mountedRef.current = false
-          void rpc.invoke('sandbox.tier2.unmount', plugin.manifest.id).catch(() => undefined)
+          mountedDisplayIdRef.current = undefined
+          const preserve = shouldPreserveOnUnmountRef.current?.() ?? false
+          if (!preserve) {
+            void rpc
+              .invoke('sandbox.tier2.unmount', plugin.manifest.id, mountedDisplayId)
+              .catch(() => undefined)
+          }
         }
       }
     }, [plugin.manifest.id, rpc])

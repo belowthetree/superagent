@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { DisplayMetrics } from './display'
 
 export type LayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
 
@@ -161,6 +162,8 @@ export const SceneNodeSchema = z.object({
   locked: z.boolean().default(false),
   visible: z.boolean().default(true),
   props: z.record(z.string(), z.unknown()).default({}),
+  /** Stable display fingerprint (`DisplayMetrics.displayKey`). Omitted = default primary display. */
+  displayKey: z.string().min(1).optional(),
 })
 
 export type SceneNode = z.infer<typeof SceneNodeSchema>
@@ -169,8 +172,9 @@ export type SceneNode = z.infer<typeof SceneNodeSchema>
  * Scene schema version.
  * v2: macOS light/dark redesign — every preset's tokens were replaced, pixel-retro / cyber-neon removed.
  * v3: canvas widgets stopped following the window manager's tiling mode.
+ * v4: multi-display canvas — optional per-node `displayKey` ownership with hot-plug fallback.
  */
-export const SCENE_VERSION = 3
+export const SCENE_VERSION = 4
 
 /** v1 stored the full token set, so a v1 theme fails the current strict schema. */
 const THEME_MIGRATED_VERSION = 2
@@ -277,6 +281,57 @@ export const DEFAULT_SCENE_GRAPH: SceneGraph = {
       },
     },
   ],
+}
+
+/**
+ * Resolves which display a scene node is rendered on right now.
+ *
+ * - A node whose `displayKey` matches a currently connected display belongs to that display.
+ * - Otherwise (no key / original secondary display unplugged) it falls back to the primary
+ *   display (or the first available display). The node's stored `displayKey` is NEVER rewritten,
+ *   so re-plugging the secondary display automatically returns the widget to its home screen.
+ */
+export function resolveNodeEffectiveDisplay(
+  node: Pick<SceneNode, 'displayKey'>,
+  displays: readonly DisplayMetrics[]
+): DisplayMetrics | null {
+  if (node.displayKey) {
+    const matched = displays.find((d) => d.displayKey === node.displayKey)
+    if (matched) return matched
+  }
+  return displays.find((d) => d.isPrimary) ?? displays[0] ?? null
+}
+
+/**
+ * Filters scene nodes to the ones effective on `targetDisplay`.
+ * With no target or a single-display topology every node is returned (legacy behaviour).
+ */
+export function filterNodesForDisplay(
+  nodes: readonly SceneNode[],
+  targetDisplay: DisplayMetrics | null,
+  allDisplays: readonly DisplayMetrics[]
+): SceneNode[] {
+  if (!targetDisplay || allDisplays.length <= 1) return [...nodes]
+  return nodes.filter((n) => resolveNodeEffectiveDisplay(n, allDisplays)?.id === targetDisplay.id)
+}
+
+/**
+ * Formats a compact per-display badge for multi-monitor UI (`屏 1`, `屏 2`, ...).
+ * Returns `undefined` on single-display setups or unknown / missing ids.
+ * Ordering always places the primary display first as `屏 1`.
+ */
+export function formatDisplayBadge(
+  displayId: string | undefined,
+  displays: readonly DisplayMetrics[]
+): string | undefined {
+  if (displays.length <= 1 || !displayId) return undefined
+  const ordered = [
+    ...displays.filter((d) => d.isPrimary),
+    ...displays.filter((d) => !d.isPrimary),
+  ]
+  const index = ordered.findIndex((d) => d.id === displayId)
+  if (index < 0) return undefined
+  return `屏 ${index + 1}`
 }
 
 export interface SimpleRect {

@@ -1,6 +1,9 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
+  DEFAULT_MONITORS_CONFIG,
   computeFocusBorderOverlayLayout,
+  isDisplayManaged,
+  resolveDisplayTopbarMode,
   type DesktopLayerMode,
   type DwindleConfig,
   type DwindleSnapshot,
@@ -8,6 +11,7 @@ import {
   type HyprDirection,
   type LayoutMode,
   type SimpleRect,
+  type ShowDesktopScope,
   type SnapPreviewState,
   type SplitAxis,
   type WindowManagerState,
@@ -32,6 +36,7 @@ function isPersistedLayoutMode(v: string): v is LayoutMode {
 
 function focusBorderEquals(a: FocusBorderState, b: FocusBorderState): boolean {
   if (a.active !== b.active) return false
+  if (a.displayId !== b.displayId) return false
   if (!a.active && !b.active) return true
   if (
     a.hwnd !== b.hwnd ||
@@ -65,6 +70,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     focusBorderEnabled: boolean
     snapPreviewEnabled: boolean
     currentSnapActive: boolean
+    currentSnapDisplayId: string | null
     externalDragActive: boolean
     focusBorderPollTimer: NodeJS.Timeout | null
     focusBorderSettleTimer: NodeJS.Timeout | null
@@ -85,18 +91,22 @@ export class WindowManagerService extends Service implements WindowManagerServic
       restoreWindow: (hwnd) => ctx.osBridge.restoreWindow(hwnd),
       isWindowMaximized: (hwnd) => ctx.osBridge.isWindowMaximized(hwnd),
       dwindleConfig: init.dwindleConfig,
-      getWorkArea: () => this.resolveWorkAreaPx(),
+      getWorkArea: (displayId?: string) => this.resolveWorkAreaPx(displayId),
+      listDisplays: () => ctx.hostDeps.listDisplays?.() ?? [],
+      getManagedDisplays: () => ctx.hostDeps.getManagedDisplays?.() ?? [],
+      getMonitorsConfig: () => ctx.hostDeps.getMonitorsConfig?.() ?? DEFAULT_MONITORS_CONFIG,
       emitState: (wmState) => {
         ctx.gateway.broadcast('wm:state', wmState)
         this.scheduleFocusBorderSettle(60)
         this.refreshFocusBorder()
       },
       emitSnapPreview: (snap) => this.handleSnapPreview(snap),
-      pinDesktopToBottom: () => ctx.hostDeps.pinDesktopToBottom?.(),
+      pinDesktopToBottom: (displayId?: string) => ctx.hostDeps.pinDesktopToBottom?.(displayId),
       getDesktopHwnd: () => {
         const win = ctx.hostDeps.getDesktopWindow?.()
         return ctx.osBridge.getWindowHandleString(win ?? null)
       },
+      getDesktopHwnds: () => ctx.hostDeps.getDesktopHwnds?.() ?? [],
       initialMode: init.initialMode ?? 'free',
     })
 
@@ -107,6 +117,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       focusBorderEnabled: init.focusBorderEnabled ?? true,
       snapPreviewEnabled: init.snapPreviewEnabled ?? true,
       currentSnapActive: false,
+      currentSnapDisplayId: null,
       externalDragActive: false,
       focusBorderPollTimer: null,
       focusBorderSettleTimer: null,
@@ -124,8 +135,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
     }, 'plugin-window-manager:cleanup')
   }
 
-  private resolveWorkAreaPx(): SimpleRect {
-    const provided = this.ownerCtx.hostDeps.getWorkAreaPx?.()
+  private resolveWorkAreaPx(displayId?: string): SimpleRect {
+    const provided = this.ownerCtx.hostDeps.getWorkAreaPx?.(displayId)
     if (provided) return provided
     return { x: 0, y: 40, w: 1280, h: 760 }
   }
@@ -146,12 +157,15 @@ export class WindowManagerService extends Service implements WindowManagerServic
       this.refreshFocusBorder()
     }
     if (!nextSnapPreview && this.state.currentSnapActive) {
+      const prevDisplayId = this.state.currentSnapDisplayId ?? undefined
       this.state.currentSnapActive = false
-      deps?.onSnapPreviewVisibility?.(false)
+      this.state.currentSnapDisplayId = null
+      deps?.onSnapPreviewVisibility?.(false, prevDisplayId)
       this.ownerCtx.get('gateway')?.broadcast('snap:preview', {
         active: false,
         zones: [],
         hoveredIndex: -1,
+        ...(prevDisplayId ? { displayId: prevDisplayId } : {}),
       } satisfies SnapPreviewState)
     }
   }
@@ -159,25 +173,46 @@ export class WindowManagerService extends Service implements WindowManagerServic
   private handleSnapPreview(snap: SnapPreviewState): void {
     if (!this.state.snapPreviewEnabled) {
       if (this.state.currentSnapActive) {
+        const prevDisplayId = this.state.currentSnapDisplayId ?? undefined
         this.state.currentSnapActive = false
-        this.ownerCtx.hostDeps.onSnapPreviewVisibility?.(false)
+        this.state.currentSnapDisplayId = null
+        this.ownerCtx.hostDeps.onSnapPreviewVisibility?.(false, prevDisplayId)
         this.ownerCtx.gateway.broadcast('snap:preview', {
           active: false,
           zones: [],
           hoveredIndex: -1,
+          ...(prevDisplayId ? { displayId: prevDisplayId } : {}),
         } satisfies SnapPreviewState)
       }
       return
     }
-    this.state.currentSnapActive = snap.active
-    if (snap.active) {
-      this.emitFocusBorder({ active: false })
-    }
-    this.ownerCtx.hostDeps.onSnapPreviewVisibility?.(snap.active)
+    const deps = this.ownerCtx.hostDeps
+    const prevActive = this.state.currentSnapActive
+    const prevDisplayId = this.state.currentSnapDisplayId
+    const targetDisplayId = snap.active
+      ? (snap.displayId ?? prevDisplayId ?? undefined)
+      : (snap.displayId ?? prevDisplayId ?? undefined)
 
-    const metrics = this.ownerCtx.hostDeps.getPrimaryDisplayMetrics?.()
+    if (!snap.active) {
+      if (prevActive || prevDisplayId) {
+        deps.onSnapPreviewVisibility?.(false, prevDisplayId ?? undefined)
+      }
+      this.state.currentSnapActive = false
+      this.state.currentSnapDisplayId = null
+    } else {
+      if (prevActive && prevDisplayId && prevDisplayId !== targetDisplayId) {
+        deps.onSnapPreviewVisibility?.(false, prevDisplayId)
+      }
+      this.state.currentSnapActive = true
+      this.state.currentSnapDisplayId = targetDisplayId ?? null
+      this.emitFocusBorder({ active: false })
+      deps.onSnapPreviewVisibility?.(true, targetDisplayId)
+    }
+
+    const metrics =
+      deps.getDisplayMetrics?.(targetDisplayId) ?? deps.getPrimaryDisplayMetrics?.()
     const sf = metrics?.scaleFactor && metrics.scaleFactor > 0 ? metrics.scaleFactor : 1
-    const overlayPx = this.ownerCtx.hostDeps.getOverlayPhysicalBounds?.() ?? {
+    const overlayPx = deps.getOverlayPhysicalBounds?.(targetDisplayId) ?? {
       x: 0,
       y: 0,
       w: Math.round((metrics?.bounds.w ?? 1280) * sf),
@@ -186,6 +221,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
 
     const dipSnap: SnapPreviewState = {
       ...snap,
+      ...(targetDisplayId ? { displayId: targetDisplayId } : {}),
       zones: snap.zones.map((z) => ({
         ...z,
         rect: {
@@ -201,9 +237,15 @@ export class WindowManagerService extends Service implements WindowManagerServic
 
   private emitFocusBorder(next: FocusBorderState): void {
     if (focusBorderEquals(this.state.currentFocusBorder, next)) return
+    const prev = this.state.currentFocusBorder
     this.state.currentFocusBorder = next
     this.ownerCtx.gateway.broadcast('focus:border', next)
-    this.ownerCtx.hostDeps.onFocusBorderVisibility?.(next.active)
+    if (prev.active && (!next.active || prev.displayId !== next.displayId)) {
+      this.ownerCtx.hostDeps.onFocusBorderVisibility?.(false, prev.displayId)
+    }
+    if (next.active) {
+      this.ownerCtx.hostDeps.onFocusBorderVisibility?.(true, next.displayId)
+    }
   }
 
   private registerRpcs(): void {
@@ -218,12 +260,15 @@ export class WindowManagerService extends Service implements WindowManagerServic
     gw.expose('wm.toggleActiveFloating', () => this.toggleActiveFloating())
     gw.expose('wm.moveFocus', (dir: HyprDirection) => this.moveFocus(dir))
     gw.expose('wm.swapWindow', (dir: HyprDirection) => this.swapWindow(dir))
+    gw.expose('wm.moveWindowToDisplay', (hwnd: string, targetDisplayId: string) =>
+      this.moveWindowToDisplay(hwnd, targetDisplayId)
+    )
     gw.expose('wm.toggleSplit', (hwnd?: string) => this.toggleSplit(hwnd))
     gw.expose('wm.resizeActive', (delta: number, hwnd?: string) => this.resizeActive(Number(delta), hwnd))
     gw.expose('wm.minimizeActive', () => this.minimizeActive())
     gw.expose('wm.toggleMaximizeActive', () => this.toggleMaximizeActive())
     gw.expose('wm.preselectSplit', (axis: SplitAxis | null) => this.preselectSplit(axis))
-    gw.expose('wm.getTreeSnapshot', () => this.getTreeSnapshot())
+    gw.expose('wm.getTreeSnapshot', (displayId?: string) => this.getTreeSnapshot(displayId))
     gw.expose('wm.updateDwindleConfig', (partial: Partial<DwindleConfig>) => this.updateDwindleConfig(partial))
     gw.expose('wm.listStrategies', () => this.listLayoutStrategies())
     gw.expose('wm.getDesktopLayerMode', () => deps.getDesktopLayerMode?.() ?? 'bottom-lock')
@@ -285,6 +330,10 @@ export class WindowManagerService extends Service implements WindowManagerServic
     return this.state.layoutManager.swapWindow(dir)
   }
 
+  moveWindowToDisplay(hwnd: string, targetDisplayId: string): boolean {
+    return this.state.layoutManager.moveWindowToDisplay(hwnd, targetDisplayId)
+  }
+
   toggleSplit(hwnd?: string): boolean {
     return this.state.layoutManager.toggleSplit(hwnd)
   }
@@ -305,8 +354,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
     return this.state.layoutManager.preselectSplit(axis)
   }
 
-  getTreeSnapshot(): DwindleSnapshot {
-    return this.state.layoutManager.getTreeSnapshot()
+  getTreeSnapshot(displayId?: string): DwindleSnapshot {
+    return this.state.layoutManager.getTreeSnapshot(displayId)
   }
 
   async updateDwindleConfig(partial: Partial<DwindleConfig>): Promise<WindowManagerState> {
@@ -334,12 +383,19 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.state.layoutManager.suppressEventsFor(ms)
   }
 
-  beginShowDesktop(minimizedHwnds: readonly string[] = []): void {
-    this.state.layoutManager.beginShowDesktop(minimizedHwnds)
+  beginShowDesktop(
+    minimizedHwnds: readonly string[] = [],
+    options?: { scope?: ShowDesktopScope; displayId?: string }
+  ): void {
+    this.state.layoutManager.beginShowDesktop(minimizedHwnds, options)
   }
 
   endShowDesktop(restoredHwnds: readonly string[] = []): void {
     this.state.layoutManager.endShowDesktop(restoredHwnds)
+  }
+
+  handleDisplayRemoved(displayId: string): void {
+    this.state.layoutManager.handleDisplayRemoved(displayId)
   }
 
   handleWinEvent(ev: AltTabHookEvent): void {
@@ -421,24 +477,56 @@ export class WindowManagerService extends Service implements WindowManagerServic
       this.emitFocusBorder({ active: false })
       return
     }
-    const metrics = deps.getPrimaryDisplayMetrics?.()
+    let displayId = frame.displayId
+    if (!displayId) {
+      const known = deps.getManagedDisplays?.() ?? deps.listDisplays?.() ?? []
+      const primary = known.find((d) => d.isPrimary) ?? known[0]
+      displayId = primary?.id
+    }
+    if (displayId) {
+      const targetDisplay =
+        deps.getDisplayById?.(displayId) ??
+        deps.listDisplays?.().find((d) => d.id === displayId) ??
+        deps.getManagedDisplays?.().find((d) => d.id === displayId)
+      const monitorsCfg = deps.getMonitorsConfig?.()
+      if (targetDisplay && monitorsCfg && !isDisplayManaged(targetDisplay, monitorsCfg)) {
+        this.emitFocusBorder({ active: false })
+        return
+      }
+      const managedDisplays = deps.getManagedDisplays?.()
+      if (managedDisplays && managedDisplays.length > 0 && !managedDisplays.some((d) => d.id === displayId)) {
+        this.emitFocusBorder({ active: false })
+        return
+      }
+    }
+    const metrics =
+      deps.getDisplayMetrics?.(displayId) ?? deps.getPrimaryDisplayMetrics?.()
     if (!metrics) {
       this.emitFocusBorder({ active: false })
       return
     }
     const sf = metrics.scaleFactor || 1
-    const overlayPx = deps.getOverlayPhysicalBounds?.() ?? {
+    const overlayPx = deps.getOverlayPhysicalBounds?.(displayId) ?? {
       x: Math.round(metrics.bounds.x * sf),
       y: Math.round(metrics.bounds.y * sf),
       w: Math.round(metrics.bounds.w * sf),
       h: Math.round(metrics.bounds.h * sf),
     }
+    const targetDisplay = displayId
+      ? (deps.getDisplayById?.(displayId) ??
+        deps.listDisplays?.().find((d) => d.id === displayId) ??
+        deps.getManagedDisplays?.().find((d) => d.id === displayId))
+      : undefined
+    const monitorsCfg = deps.getMonitorsConfig?.()
+    const topbarMode =
+      targetDisplay && monitorsCfg ? resolveDisplayTopbarMode(targetDisplay, monitorsCfg) : 'full'
+    const topbarHeightDip = topbarMode === 'none' ? 0 : (deps.topbarHeight ?? 40)
     const layout = computeFocusBorderOverlayLayout(
       frame.rectPx,
       metrics.bounds,
       overlayPx,
       sf,
-      deps.topbarHeight ?? 40
+      topbarHeightDip
     )
     if (!layout) {
       this.emitFocusBorder({ active: false })
@@ -451,6 +539,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       topClipDip: layout.topClipDip,
       isMaximized: frame.isMaximized,
       dragging: this.state.externalDragActive,
+      ...(displayId ? { displayId } : {}),
     })
   }
 
@@ -474,8 +563,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
       this.state.focusBorderSettleTimer = null
     }
     this.state.externalDragActive = false
+    const prevDisplayId = this.state.currentFocusBorder.displayId
     this.state.currentFocusBorder = { active: false }
-    this.ownerCtx.hostDeps.onFocusBorderVisibility?.(false)
+    this.ownerCtx.hostDeps.onFocusBorderVisibility?.(false, prevDisplayId)
   }
 
   clearFocusBorderOverlay(): void {

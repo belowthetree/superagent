@@ -41,6 +41,10 @@ export interface StatusBarPluginProps {
   activeLlm: LlmProviderConfig | null
   brokenCount: number
   pluginCount: number
+  /** 'minimal' renders the compact secondary-display top bar (default 'full' keeps primary unchanged). */
+  variant?: 'full' | 'minimal'
+  /** Multi-monitor screen badge such as `屏 1` / `屏 2`. */
+  displayBadge?: string
   onOpenLauncher: () => void
   onOpenSwitcher: () => void
   onOpenAiCreator: () => void
@@ -84,6 +88,8 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   activeLlm,
   brokenCount,
   pluginCount,
+  variant = 'full',
+  displayBadge,
   onOpenLauncher,
   onOpenSwitcher,
   onOpenAiCreator,
@@ -134,6 +140,74 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
       <span className="font-bold tracking-tight">superagent</span>
     </>
   )
+
+  if (variant === 'minimal') {
+    return (
+      <header
+        className="fixed inset-0 h-10 flex items-center justify-between px-3 gap-3 select-none overflow-hidden"
+        style={{
+          zIndex: 900,
+          background: 'var(--desk-bg-surface-strong)',
+          backdropFilter: 'var(--desk-material)',
+          WebkitBackdropFilter: 'var(--desk-material)',
+          borderBottom: '1px solid var(--desk-border)',
+          color: 'var(--desk-text-primary)',
+        }}
+      >
+        {/* Left: compact brand + display badge (Win+D) and search */}
+        <div className="flex items-center gap-0.5 min-w-0 shrink-0">
+          {onShowDesktop ? (
+            <button
+              onClick={onShowDesktop}
+              className="desk-menu-item desk-pressable"
+              title="回到智体桌面 / 还原窗口 (Win + D)"
+            >
+              {brand}
+              {displayBadge && <span className="desk-chip shrink-0">{displayBadge}</span>}
+            </button>
+          ) : (
+            <div className="desk-menu-item">
+              {brand}
+              {displayBadge && <span className="desk-chip shrink-0">{displayBadge}</span>}
+            </div>
+          )}
+          <button
+            onClick={onOpenLauncher}
+            className="desk-menu-item desk-pressable"
+            title="Spotlight 搜索 (Alt + Space)"
+          >
+            <Search size={13} style={{ color: 'var(--desk-accent)' }} />
+            <span>搜索</span>
+          </button>
+        </div>
+
+        {/* Right: compact layout mode switcher, window count and clock */}
+        <div className="flex items-center gap-1 text-[13px] shrink-0 whitespace-nowrap">
+          <div className="desk-segmented" role="group" aria-label="窗口布局模式">
+            {LAYOUT_MODES.map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                onClick={() => onChangeLayoutMode(id)}
+                data-active={layoutMode === id}
+                aria-pressed={layoutMode === id}
+                aria-label={label}
+                className="desk-segmented-item desk-item"
+                title={label}
+              >
+                <Icon size={12} />
+              </button>
+            ))}
+          </div>
+          {wmState && wmState.enabled && wmState.managedCount > 0 && (
+            <span className="desk-chip tabular-nums" title="当前纳管的外部窗口数">
+              {wmState.managedCount}
+            </span>
+          )}
+          <span className="pl-1.5 ml-0.5 font-medium tabular-nums">{timeStr}</span>
+        </div>
+      </header>
+    )
+  }
 
   return (
     <header

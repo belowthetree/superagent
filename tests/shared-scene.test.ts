@@ -7,9 +7,14 @@ import {
   THEME_PRESETS,
   computeTilingRects,
   extractDefaultProps,
+  filterNodesForDisplay,
   findFreeRect,
+  formatDisplayBadge,
   isValidPluginId,
+  resolveNodeEffectiveDisplay,
   snapRectToGrid,
+  type DisplayMetrics,
+  type SceneNode,
 } from '@superagent/shared'
 
 describe('shared contracts & scene layout algorithms', () => {
@@ -102,6 +107,145 @@ describe('shared contracts & scene layout algorithms', () => {
     expect(Object.keys(rects)).toEqual(['a', 'b', 'c', 'd'])
     expect(rects.a.x + rects.a.w).toBeLessThanOrEqual(rects.b.x)
     expect(rects.a.y + rects.a.h).toBeLessThanOrEqual(rects.c.y)
+  })
+
+  it('parses v3 -> v4 scenes preserving optional displayKey and keeping v1/v2 migrations intact', () => {
+    expect(SCENE_VERSION).toBe(4)
+
+    const v3 = SceneGraphSchema.safeParse({
+      version: 3,
+      layoutMode: 'tiling',
+      theme: THEME_PRESETS['glass-light'],
+      nodes: [
+        { id: 'n-primary', pluginId: 'builtin.clock-note', x: 10, y: 60, w: 300, h: 200 },
+        {
+          id: 'n-secondary',
+          pluginId: 'builtin.tier2-monitor',
+          x: 20,
+          y: 70,
+          w: 320,
+          h: 220,
+          displayKey: 'DELL-U2723QE-1920x1080',
+        },
+      ],
+    })
+    expect(v3.success).toBe(true)
+    if (v3.success) {
+      expect(v3.data.layoutMode).toBe('tiling')
+      expect(v3.data.nodes).toHaveLength(2)
+      expect(v3.data.nodes[0].displayKey).toBeUndefined()
+      expect(v3.data.nodes[1].displayKey).toBe('DELL-U2723QE-1920x1080')
+    }
+
+    // Invalid empty displayKey is rejected by the schema.
+    const invalid = SceneGraphSchema.safeParse({
+      version: SCENE_VERSION,
+      nodes: [
+        { id: 'bad', pluginId: 'builtin.clock-note', x: 0, y: 0, w: 200, h: 120, displayKey: '' },
+      ],
+    })
+    expect(invalid.success).toBe(false)
+  })
+
+  it('resolves display ownership with hot-unplug fallback and re-plug restoration', () => {
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'PRIMARY-2560x1440',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 2560, h: 1440 },
+      workAreaDip: { x: 0, y: 0, w: 2560, h: 1400 },
+      boundsPx: { x: 0, y: 0, w: 2560, h: 1440 },
+      workAreaPx: { x: 0, y: 0, w: 2560, h: 1400 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'SECONDARY-1920x1080',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 2560, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 2560, y: 0, w: 1920, h: 1040 },
+      boundsPx: { x: 2560, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 2560, y: 0, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const nodeOnPrimary: SceneNode = {
+      id: 'a',
+      pluginId: 'builtin.clock-note',
+      x: 0,
+      y: 0,
+      w: 200,
+      h: 120,
+      zIndex: 1,
+      frameless: false,
+      locked: false,
+      visible: true,
+      props: {},
+    }
+    const nodeOnSecondary: SceneNode = {
+      ...nodeOnPrimary,
+      id: 'b',
+      pluginId: 'builtin.tier2-monitor',
+      displayKey: secondary.displayKey,
+    }
+    const nodes = [nodeOnPrimary, nodeOnSecondary]
+
+    // Both displays online: each screen only sees its own widgets.
+    const both = [primary, secondary]
+    expect(resolveNodeEffectiveDisplay(nodeOnPrimary, both)?.id).toBe('primary')
+    expect(resolveNodeEffectiveDisplay(nodeOnSecondary, both)?.id).toBe('secondary')
+    expect(filterNodesForDisplay(nodes, primary, both).map((n) => n.id)).toEqual(['a'])
+    expect(filterNodesForDisplay(nodes, secondary, both).map((n) => n.id)).toEqual(['b'])
+
+    // Secondary unplugged: its widget falls back to primary, displayKey untouched.
+    const onlyPrimary = [primary]
+    expect(resolveNodeEffectiveDisplay(nodeOnSecondary, onlyPrimary)?.id).toBe('primary')
+    expect(filterNodesForDisplay(nodes, primary, onlyPrimary).map((n) => n.id)).toEqual(['a', 'b'])
+    expect(nodeOnSecondary.displayKey).toBe(secondary.displayKey)
+    // With <= 1 displays all nodes are returned regardless of target.
+    expect(filterNodesForDisplay(nodes, primary, onlyPrimary).map((n) => n.id)).toEqual(['a', 'b'])
+
+    // Re-plugged: the widget automatically returns to the secondary display.
+    expect(resolveNodeEffectiveDisplay(nodeOnSecondary, both)?.id).toBe('secondary')
+    expect(filterNodesForDisplay(nodes, secondary, both).map((n) => n.id)).toEqual(['b'])
+
+    // Empty displays / no target fallback safely.
+    expect(resolveNodeEffectiveDisplay(nodeOnSecondary, [])).toBeNull()
+    expect(filterNodesForDisplay(nodes, null, both)).toHaveLength(2)
+  })
+
+  it('formats display badges only on multi-monitor setups with primary first', () => {
+    const primary: DisplayMetrics = {
+      id: 'p',
+      displayKey: 'P',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1000, h: 800 },
+      workAreaDip: { x: 0, y: 0, w: 1000, h: 760 },
+      boundsPx: { x: 0, y: 0, w: 1000, h: 800 },
+      workAreaPx: { x: 0, y: 0, w: 1000, h: 760 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      ...primary,
+      id: 's',
+      displayKey: 'S',
+      isPrimary: false,
+    }
+    const tertiary: DisplayMetrics = {
+      ...primary,
+      id: 't',
+      displayKey: 'T',
+      isPrimary: false,
+    }
+
+    expect(formatDisplayBadge('p', [primary])).toBeUndefined()
+    expect(formatDisplayBadge(undefined, [primary, secondary])).toBeUndefined()
+    // Even if the array lists a secondary first, primary is always `屏 1`.
+    expect(formatDisplayBadge('p', [secondary, primary, tertiary])).toBe('屏 1')
+    expect(formatDisplayBadge('s', [secondary, primary, tertiary])).toBe('屏 2')
+    expect(formatDisplayBadge('t', [secondary, primary, tertiary])).toBe('屏 3')
+    expect(formatDisplayBadge('missing', [primary, secondary])).toBeUndefined()
   })
 
   it('finds free unoccupied rectangle avoiding existing widgets', () => {

@@ -16,6 +16,8 @@ import {
 import {
   PERMISSION_LABELS,
   THEME_PRESETS,
+  formatDisplayBadge,
+  type DisplayMetrics,
   type LayoutMode,
   type PluginRuntimeState,
   type SceneGraph,
@@ -32,6 +34,10 @@ interface EditInspectorProps {
   selectedNode: SceneNode | null
   selectedPlugin: PluginRuntimeState | null
   rpc: HostRpcService
+  /** Connected displays (multi-monitor mode only shows the "所在显示器" selector when > 1). */
+  displays?: DisplayMetrics[]
+  /** Move the selected node to the display identified by its stable displayKey. */
+  onMoveNodeToDisplay?: (nodeId: string, displayKey: string) => void
   /** Play the exit animation; the owner keeps rendering the inspector until it is over. */
   exiting?: boolean
   onClose: () => void
@@ -120,6 +126,8 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
   selectedNode,
   selectedPlugin,
   rpc,
+  displays = [],
+  onMoveNodeToDisplay,
   exiting = false,
   onClose,
   onChangeLayoutMode,
@@ -328,6 +336,36 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
               </div>
             ) : (
               <>
+                {displays.length > 1 && onMoveNodeToDisplay && (
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px]">所在显示器</span>
+                    <select
+                      value={
+                        selectedNode.displayKey ??
+                        displays.find((d) => d.isPrimary)?.displayKey ??
+                        displays[0]?.displayKey ??
+                        ''
+                      }
+                      onChange={(e) => onMoveNodeToDisplay(selectedNode.id, e.target.value)}
+                      className="desk-field"
+                    >
+                      {[
+                        ...displays.filter((d) => d.isPrimary),
+                        ...displays.filter((d) => !d.isPrimary),
+                      ].map((d) => {
+                        const badge = formatDisplayBadge(d.id, displays)
+                        return (
+                          <option key={d.id} value={d.displayKey} style={optionStyle}>
+                            {d.isPrimary
+                              ? `${badge ?? '屏 1'} (主屏)`
+                              : `${badge ?? '副屏'}${d.label ? ` · ${d.label}` : ''}`}
+                          </option>
+                        )
+                      })}
+                    </select>
+                  </label>
+                )}
+
                 <div className="px-3 py-1.5 rounded-lg desk-card flex flex-col">
                   <Row label="无边框融入壁纸 (frameless)">
                     <input

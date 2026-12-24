@@ -28,7 +28,7 @@
  * Stdin accepts line commands: "pause", "resume", "reset",
  * "wind-pause", "wind-resume", "tiling-pause", "tiling-resume",
  * "winarrow-pause", "winarrow-resume",
- * "appbar-track <hwnd>", "appbar-clear",
+ * "appbar-track <hwnd>", "appbar-untrack <hwnd>", "appbar-clear",
  * "taskbar-hide <prevState> <autoHideChanged>",
  * "taskbar-autohide <prevState> <autoHideChanged>", "taskbar-restore", "quit".
  * argv[1] (optional): parent process PID to watch for crash self-destruct.
@@ -108,8 +108,10 @@ static volatile LONG g_hideTaskbarGuard = 0;
 static volatile LONG g_taskbarHiddenByUs = 0;
 static volatile LONG g_taskbarDirty = 0;
 static volatile LONG g_autoHideModified = 0;
+#define MAX_APPBARS 16
+static HWND g_appBarHwnds[MAX_APPBARS];
+static int g_appBarCount = 0;
 static LPARAM g_origTaskbarState = 0;
-static HWND g_appBarHwnd = NULL;
 static ULONGLONG g_lastTrayHideTs = 0;
 static UINT_PTR g_trayTimerId = 0;
 static unsigned long long g_draggingHwnd = 0;
@@ -142,6 +144,43 @@ static void hide_visible_taskbars_if_guarded(void) {
   }
 }
 
+static void track_appbar_hwnd(HWND h) {
+  if (h == NULL) return;
+  EnterCriticalSection(&g_cs);
+  for (int i = 0; i < g_appBarCount; i++) {
+    if (g_appBarHwnds[i] == h) {
+      LeaveCriticalSection(&g_cs);
+      return;
+    }
+  }
+  if (g_appBarCount < MAX_APPBARS) {
+    g_appBarHwnds[g_appBarCount++] = h;
+  }
+  LeaveCriticalSection(&g_cs);
+}
+
+static void untrack_appbar_hwnd(HWND h) {
+  if (h == NULL) return;
+  EnterCriticalSection(&g_cs);
+  for (int i = 0; i < g_appBarCount; i++) {
+    if (g_appBarHwnds[i] == h) {
+      for (int j = i; j < g_appBarCount - 1; j++) {
+        g_appBarHwnds[j] = g_appBarHwnds[j + 1];
+      }
+      g_appBarCount--;
+      g_appBarHwnds[g_appBarCount] = NULL;
+      break;
+    }
+  }
+  LeaveCriticalSection(&g_cs);
+}
+
+static void clear_appbar_hwnds(void) {
+  EnterCriticalSection(&g_cs);
+  g_appBarCount = 0;
+  LeaveCriticalSection(&g_cs);
+}
+
 static void perform_taskbar_and_appbar_restore(int removeAppBar) {
   if (g_trayTimerId) {
     KillTimer(NULL, g_trayTimerId);
@@ -150,21 +189,28 @@ static void perform_taskbar_and_appbar_restore(int removeAppBar) {
   LONG wasHidden = InterlockedExchange(&g_hideTaskbarGuard, 0) | InterlockedExchange(&g_taskbarHiddenByUs, 0);
 
   LPARAM origState = 0;
-  HWND appBarHwnd = NULL;
+  HWND appBarHwnds[MAX_APPBARS];
+  int appBarCount = 0;
   EnterCriticalSection(&g_cs);
   origState = g_origTaskbarState;
+  appBarCount = g_appBarCount;
+  for (int i = 0; i < appBarCount; i++) {
+    appBarHwnds[i] = g_appBarHwnds[i];
+  }
   if (removeAppBar) {
-    appBarHwnd = g_appBarHwnd;
-    g_appBarHwnd = NULL;
+    g_appBarCount = 0;
   }
   LeaveCriticalSection(&g_cs);
 
-  if (removeAppBar && appBarHwnd != NULL) {
-    APPBARDATA abd;
-    memset(&abd, 0, sizeof(abd));
-    abd.cbSize = sizeof(APPBARDATA);
-    abd.hWnd = appBarHwnd;
-    SHAppBarMessage(ABM_REMOVE, &abd);
+  if (removeAppBar && appBarCount > 0) {
+    for (int i = 0; i < appBarCount; i++) {
+      if (appBarHwnds[i] == NULL) continue;
+      APPBARDATA abd;
+      memset(&abd, 0, sizeof(abd));
+      abd.cbSize = sizeof(APPBARDATA);
+      abd.hWnd = appBarHwnds[i];
+      SHAppBarMessage(ABM_REMOVE, &abd);
+    }
   }
 
   if (wasHidden != 0) {
@@ -186,11 +232,11 @@ static void perform_taskbar_and_appbar_restore(int removeAppBar) {
 
 static void restore_taskbar_if_needed(void) {
   int dirty = (InterlockedExchange(&g_taskbarDirty, 0) != 0);
-  HWND appBarHwnd = NULL;
+  int hasAppBar = 0;
   EnterCriticalSection(&g_cs);
-  appBarHwnd = g_appBarHwnd;
+  hasAppBar = (g_appBarCount > 0);
   LeaveCriticalSection(&g_cs);
-  if (!dirty && appBarHwnd == NULL) {
+  if (!dirty && !hasAppBar) {
     return;
   }
   perform_taskbar_and_appbar_restore(1);
@@ -399,14 +445,15 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
     } else if (strncmp(buf, "appbar-track ", 13) == 0) {
       unsigned long long h = strtoull(buf + 13, NULL, 10);
       if (h != 0) {
-        EnterCriticalSection(&g_cs);
-        g_appBarHwnd = (HWND)(ULONG_PTR)h;
-        LeaveCriticalSection(&g_cs);
+        track_appbar_hwnd((HWND)(ULONG_PTR)h);
+      }
+    } else if (strncmp(buf, "appbar-untrack ", 15) == 0) {
+      unsigned long long h = strtoull(buf + 15, NULL, 10);
+      if (h != 0) {
+        untrack_appbar_hwnd((HWND)(ULONG_PTR)h);
       }
     } else if (strcmp(buf, "appbar-clear") == 0) {
-      EnterCriticalSection(&g_cs);
-      g_appBarHwnd = NULL;
-      LeaveCriticalSection(&g_cs);
+      clear_appbar_hwnds();
     } else if (strncmp(buf, "taskbar-hide ", 13) == 0) {
       unsigned long origState = 0;
       int changed = 1;

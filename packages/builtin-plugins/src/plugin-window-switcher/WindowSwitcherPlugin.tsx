@@ -1,12 +1,19 @@
 import React, { useEffect, useRef } from 'react'
 import { AppWindow, Monitor, Minimize2, X, Layers, Shield, ShieldOff, Pin, PinOff } from 'lucide-react'
-import type { AltTabHookStatus, OsWindowInfo, WindowSwitcherState } from '@superagent/shared'
+import {
+  formatDisplayBadge,
+  type AltTabHookStatus,
+  type DisplayMetrics,
+  type OsWindowInfo,
+  type WindowSwitcherState,
+} from '@superagent/shared'
 import { motionClass } from '../motion'
 
 export interface WindowSwitcherPluginProps {
   state: WindowSwitcherState
   hookStatus: AltTabHookStatus | null
   floatingHwnds?: string[]
+  displays?: DisplayMetrics[]
   /** Play the exit animation; the owner keeps rendering the switcher until it is over. */
   exiting?: boolean
   onSelect: (hwnd: string) => void
@@ -22,6 +29,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
   state,
   hookStatus,
   floatingHwnds = [],
+  displays = [],
   exiting = false,
   onSelect,
   onHover,
@@ -177,6 +185,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
               {state.windows.map((win: OsWindowInfo, idx: number) => {
                 const isSelected = idx === state.selectedIndex
                 const isFloating = floatingHwnds.includes(win.hwnd)
+                const displayBadge = formatDisplayBadge(win.displayId, displays)
                 return (
                   <div
                     key={win.hwnd}
@@ -247,6 +256,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                           {win.processName || (win.isSuperagent ? 'superagent' : '应用窗口')}
                         </div>
                         <div className="flex items-center gap-1 mt-1 flex-wrap">
+                          {displayBadge && <span className="desk-chip">{displayBadge}</span>}
                           {win.isForeground && <span className="desk-chip desk-chip-accent">当前</span>}
                           {win.isMinimized && (
                             <span className="desk-chip desk-chip-warning">

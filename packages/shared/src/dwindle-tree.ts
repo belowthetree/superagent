@@ -334,6 +334,20 @@ export class DwindleTree {
     return bestHwnd
   }
 
+  replaceLeaf(oldHwnd: string, newHwnd: string): boolean {
+    if (!this.root || !oldHwnd || !newHwnd || oldHwnd === newHwnd) return false
+    if (this.has(newHwnd) || !this.has(oldHwnd)) return false
+    const replace = (node: DwindleNode): boolean => {
+      if (node.kind === 'leaf') {
+        if (node.hwnd !== oldHwnd) return false
+        node.hwnd = newHwnd
+        return true
+      }
+      return replace(node.first) || replace(node.second)
+    }
+    return replace(this.root)
+  }
+
   swapLeaves(hwndA: string, hwndB: string): boolean {
     if (hwndA === hwndB || !this.root) return false
     const findLeaf = (node: DwindleNode | null, target: string): DwindleLeaf | null => {

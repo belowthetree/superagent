@@ -12,6 +12,11 @@ import {
   usePrefersReducedMotion,
   usePresence,
 } from '@superagent/builtin-plugins/client'
+import {
+  filterNodesForDisplay,
+  formatDisplayBadge,
+  resolveDisplayTopbarMode,
+} from '@superagent/shared'
 import type {
   AiPipelineEvent,
   AiPipelineResult,
@@ -20,6 +25,7 @@ import type {
   BundleImportPromptRequest,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
+  DisplayMetrics,
   FocusBorderState,
   LayoutMode,
   LlmProviderConfig,
@@ -30,6 +36,7 @@ import type {
   PermissionPromptRequest,
   PluginRuntimeState,
   SceneNode,
+  SecondaryTopbarMode,
   SnapPreviewState,
   TaskbarStatus,
   ThemePresetId,
@@ -48,6 +55,7 @@ import { HealthMonitor } from './compositor/health-monitor'
 import { TrialSandboxRunner } from './compositor/trial-sandbox-runner'
 import { RecoveryApp } from './recovery/RecoveryApp'
 import { applyThemeToDocument } from './compositor/theme-engine'
+import { parseWindowHashParams } from './window-hash'
 
 interface DragState {
   nodeId: string
@@ -121,7 +129,18 @@ function releaseDragStyles(d: DragRuntime): void {
 }
 
 const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
-  const store = useCompositorStore(rpc)
+  const hashParams = useRef(parseWindowHashParams()).current
+  const [displays, setDisplays] = useState<DisplayMetrics[]>([])
+  const currentDisplay = displays.length > 0
+    ? (hashParams.displayId
+        ? displays.find((d) => d.id === hashParams.displayId)
+        : undefined) ??
+      displays.find((d) => d.isPrimary) ??
+      displays[0] ??
+      null
+    : null
+  const isPrimaryDesktop = !currentDisplay || currentDisplay.isPrimary
+  const store = useCompositorStore(rpc, { isPrimaryDesktop })
   const slots = useShellPluginSlots(rpc)
   const wallpaperCfg = slots.getConfig('wallpaper')
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
@@ -151,6 +170,28 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .invoke<LlmProviderConfig>('llm.getActiveProvider')
       .then((p) => p && setActiveLlm(p))
       .catch(() => undefined)
+  }, [rpc])
+
+  useEffect(() => {
+    const loadDisplays = () => {
+      void rpc
+        .invoke<DisplayMetrics[]>('os.listDisplays')
+        .then((list) => {
+          if (Array.isArray(list)) setDisplays(list)
+        })
+        .catch(() => undefined)
+    }
+    loadDisplays()
+    const unsubs = [
+      rpc.on<{ displays?: DisplayMetrics[] }>('os:displays-changed', (ev) => {
+        if (ev && Array.isArray(ev.displays)) setDisplays(ev.displays)
+        else loadDisplays()
+      }),
+      rpc.on('host:rebooted', loadDisplays),
+    ]
+    return () => {
+      for (const u of unsubs) u()
+    }
   }, [rpc])
 
   useEffect(() => {
@@ -296,7 +337,25 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke('shell.toggleOverlay', 'ai-creator', pluginId)
   }
 
+  const moveNodeToDisplay = (nodeId: string, displayKey: string) => {
+    const node = store.scene.nodes.find((n) => n.id === nodeId)
+    if (!node) return
+    const target = displays.find((d) => d.displayKey === displayKey)
+    if (!target) {
+      store.updateNode(nodeId, { displayKey })
+      return
+    }
+    const maxX = Math.max(20, target.boundsDip.w - node.w - 20)
+    const maxY = Math.max(52, target.boundsDip.h - node.h - 20)
+    store.updateNode(nodeId, {
+      displayKey,
+      x: Math.min(Math.max(20, node.x), maxX),
+      y: Math.min(Math.max(52, node.y), maxY),
+    })
+  }
+
   const brokenCount = store.plugins.filter((p) => p.status === 'circuit-broken' || p.status === 'error').length
+  const visibleNodes = filterNodesForDisplay(store.scene.nodes, currentDisplay, displays)
   const selectedNode = store.scene.nodes.find((n) => n.id === store.selectedNodeId) ?? null
   const selectedPlugin = selectedNode
     ? store.plugins.find((p) => p.manifest.id === selectedNode.pluginId) ?? null
@@ -341,7 +400,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         className="fixed inset-0"
         style={{ zIndex: 10, pointerEvents: 'none' }}
       >
-        {store.scene.nodes
+        {visibleNodes
           .filter((n) => n.visible)
           .map((node) => {
             const plugin = store.plugins.find((p) => p.manifest.id === node.pluginId)
@@ -516,6 +575,8 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       occluded={tier2Occluded}
                       rect={{ x: node.x, y: node.y, w: node.w, h: node.h }}
                       headerHeight={showHeader ? 28 : 0}
+                      displayId={currentDisplay?.id}
+                      shouldPreserveOnUnmount={() => store.hasVisibleNode(node.id)}
                       onAiRepair={(id) => openAiModify(id)}
                       onRestart={(id) => void rpc.invoke('sandbox.restartPlugin', id)}
                       onDestroy={(id) => void rpc.invoke('sandbox.destroyPlugin', id)}
@@ -543,7 +604,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           in the bottom-right corner is visible through it but never receives the pointer.
           Hidden while dragging because the knob follows the committed rect, not the live one.
         */}
-        {store.scene.nodes
+        {visibleNodes
           .filter((n) => n.visible)
           .map((node) => {
             const plugin = store.plugins.find((p) => p.manifest.id === node.pluginId)
@@ -581,6 +642,8 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           selectedNode={selectedNode}
           selectedPlugin={selectedPlugin}
           rpc={rpc}
+          displays={displays}
+          onMoveNodeToDisplay={moveNodeToDisplay}
           onClose={() => store.setEditMode(false)}
           onChangeLayoutMode={(mode) => {
             // Canvas widgets have their own layout mode; the window manager's mode
@@ -627,6 +690,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
 const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const slots = useShellPluginSlots(rpc)
+  const hashParams = useRef(parseWindowHashParams()).current
+  const [displays, setDisplays] = useState<DisplayMetrics[]>([])
+  const [topbarModes, setTopbarModes] = useState<Record<string, SecondaryTopbarMode>>({})
   const [editMode, setEditMode] = useState(false)
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('free')
   const [wmState, setWmState] = useState<WindowManagerState | null>(null)
@@ -688,7 +754,54 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   }, [rpc])
 
+  useEffect(() => {
+    const loadDisplays = () => {
+      void rpc
+        .invoke<DisplayMetrics[]>('os.listDisplays')
+        .then((list) => {
+          if (Array.isArray(list)) setDisplays(list)
+        })
+        .catch(() => undefined)
+    }
+    loadDisplays()
+    const unsubs = [
+      rpc.on<{
+        displays?: DisplayMetrics[]
+        topbarModes?: Record<string, SecondaryTopbarMode>
+      }>('os:displays-changed', (ev) => {
+        if (ev && Array.isArray(ev.displays)) setDisplays(ev.displays)
+        else loadDisplays()
+        if (ev?.topbarModes) setTopbarModes(ev.topbarModes)
+        slots.refresh()
+      }),
+      rpc.on('config:patch-changed', () => slots.refresh()),
+      rpc.on('host:rebooted', loadDisplays),
+    ]
+    return () => {
+      for (const u of unsubs) u()
+    }
+  }, [rpc, slots.refresh])
+
   const brokenCount = plugins.filter((p) => p.status === 'circuit-broken' || p.status === 'error').length
+  const currentDisplay = displays.length > 0
+    ? (hashParams.displayId
+        ? displays.find((d) => d.id === hashParams.displayId)
+        : undefined) ??
+      displays.find((d) => d.isPrimary) ??
+      displays[0] ??
+      null
+    : null
+  const resolvedTopbarMode: SecondaryTopbarMode | undefined =
+    currentDisplay && slots.merged?.monitors
+      ? resolveDisplayTopbarMode(currentDisplay, slots.merged.monitors)
+      : currentDisplay && topbarModes[currentDisplay.id]
+        ? topbarModes[currentDisplay.id]
+        : hashParams.topbarMode
+  const variant: 'full' | 'minimal' = resolvedTopbarMode === 'minimal' ? 'minimal' : 'full'
+  const displayBadge = formatDisplayBadge(
+    currentDisplay?.id ?? hashParams.displayId,
+    displays
+  )
 
   if (!slots.isEnabled('statusbar')) return null
 
@@ -704,6 +817,8 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         activeLlm={activeLlm}
         brokenCount={brokenCount}
         pluginCount={plugins.length}
+        variant={variant}
+        displayBadge={displayBadge}
         onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
         onOpenSwitcher={() => void rpc.invoke('switcher.open')}
         onOpenAiCreator={() => void rpc.invoke('shell.toggleOverlay', 'ai-creator')}
@@ -733,6 +848,9 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
 const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const slots = useShellPluginSlots(rpc)
+  const hashParams = useRef(parseWindowHashParams()).current
+  const myDisplayId = hashParams.displayId
+  const [displays, setDisplays] = useState<DisplayMetrics[]>([])
   const [view, setView] = useState<'launcher' | 'ai-creator' | 'switcher' | 'health' | null>(null)
   const [targetPluginId, setTargetPluginId] = useState<string | undefined>(undefined)
   const [initialPrompt, setInitialPrompt] = useState<string>('')
@@ -804,13 +922,25 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke('shell.toggleOverlay', null).catch(() => undefined)
   }, [beginClose, rpc])
 
+  const applyFocusBorder = useCallback(
+    (s: FocusBorderState | null | undefined) => {
+      if (!s) return
+      if (s.active && s.displayId && myDisplayId && s.displayId !== myDisplayId) {
+        setFocusBorder({ active: false })
+        return
+      }
+      setFocusBorder(s)
+    },
+    [myDisplayId]
+  )
+
   const loadLauncherData = useCallback(() => {
     void rpc.invoke<OsAppInfo[]>('os.scanApps').then((a) => Array.isArray(a) && setApps(a)).catch(() => undefined)
     void rpc.invoke<OsWindowInfo[]>('os.listWindowsEnriched').then((w) => Array.isArray(w) && setWindows(w)).catch(() => undefined)
     void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
-    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then((s) => s && setFocusBorder(s)).catch(() => undefined)
-  }, [rpc])
+    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
+  }, [rpc, applyFocusBorder])
 
   const loadAiData = useCallback(() => {
     void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
@@ -819,16 +949,77 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<DesktopInspectSnapshot>('inspect.snapshot').then((s) => s && setInspectSnapshot(s)).catch(() => undefined)
   }, [rpc])
 
+  const loadSwitcherData = useCallback(() => {
+    void rpc.invoke<WindowSwitcherState>('switcher.getState').then((s) => s && setSwitcherState(s)).catch(() => undefined)
+    void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
+    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
+  }, [rpc, applyFocusBorder])
+
+  useEffect(() => {
+    const loadDisplays = () => {
+      void rpc
+        .invoke<DisplayMetrics[]>('os.listDisplays')
+        .then((list) => {
+          if (Array.isArray(list)) setDisplays(list)
+        })
+        .catch(() => undefined)
+    }
+    loadDisplays()
+    const unsubs = [
+      rpc.on<{ displays?: DisplayMetrics[] }>('os:displays-changed', (ev) => {
+        if (ev && Array.isArray(ev.displays)) setDisplays(ev.displays)
+        else loadDisplays()
+      }),
+      rpc.on('host:rebooted', loadDisplays),
+    ]
+    return () => {
+      for (const u of unsubs) u()
+    }
+  }, [rpc])
+
   useEffect(() => {
     void rpc.invoke<{ theme?: ThemeTokens }>('scene.load').then((s) => s?.theme && applyThemeToDocument(s.theme, { animate: false })).catch(() => undefined)
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
     void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
-    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then((s) => s && setFocusBorder(s)).catch(() => undefined)
+    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
+
+    // Hydrate the currently active overlay view after a late mount (e.g. lazily created
+    // secondary overlay window): the host's initial overlay:view broadcast may have raced
+    // ahead of this renderer's IPC subscription.
+    void rpc
+      .invoke<{
+        view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null
+        targetPluginId?: string
+        displayId?: string | null
+      }>('shell.getOverlayState')
+      .then((res) => {
+        if (!res || res.view === null) return
+        if (res.displayId && myDisplayId && res.displayId !== myDisplayId) return
+        cancelPendingClose()
+        setView(res.view)
+        setTargetPluginId(res.targetPluginId)
+        setEvents([])
+        setLastResult(null)
+        if (res.view === 'launcher') loadLauncherData()
+        if (res.view === 'ai-creator') loadAiData()
+        if (res.view === 'switcher') loadSwitcherData()
+      })
+      .catch(() => undefined)
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
-      rpc.on<{ view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null; targetPluginId?: string }>('overlay:view', (ev) => {
+      rpc.on<{
+        view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null
+        targetPluginId?: string
+        displayId?: string
+      }>('overlay:view', (ev) => {
+        if (ev.view !== null && ev.displayId && myDisplayId && ev.displayId !== myDisplayId) {
+          // This overlay window belongs to another display: do not open, close any stale view.
+          beginClose()
+          return
+        }
         if (ev.view === null) {
           beginClose()
           return
@@ -840,12 +1031,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         setLastResult(null)
         if (ev.view === 'launcher') loadLauncherData()
         if (ev.view === 'ai-creator') loadAiData()
-        if (ev.view === 'switcher') {
-          void rpc.invoke<WindowSwitcherState>('switcher.getState').then((s) => s && setSwitcherState(s)).catch(() => undefined)
-          void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
-          void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
-    void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then((s) => s && setFocusBorder(s)).catch(() => undefined)
-        }
+        if (ev.view === 'switcher') loadSwitcherData()
       }),
       rpc.on<WindowSwitcherState>('switcher:state', (s) => {
         if (s) setSwitcherState(s)
@@ -860,10 +1046,15 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (s) setWmState(s)
       }),
       rpc.on<SnapPreviewState>('snap:preview', (s) => {
-        if (s) setSnapPreview(s)
+        if (!s) return
+        if (s.active && s.displayId && myDisplayId && s.displayId !== myDisplayId) {
+          setSnapPreview({ active: false, zones: [], hoveredIndex: -1 })
+          return
+        }
+        setSnapPreview(s)
       }),
       rpc.on<FocusBorderState>('focus:border', (s) => {
-        if (s) setFocusBorder(s)
+        applyFocusBorder(s)
       }),
       rpc.on<AiPipelineEvent>('ai:pipeline-event', (ev) => {
         setEvents((prev) => [...prev, ev])
@@ -875,7 +1066,16 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     return () => {
       for (const u of unsubs) u()
     }
-  }, [rpc, loadLauncherData, loadAiData, beginClose, cancelPendingClose])
+  }, [
+    rpc,
+    loadLauncherData,
+    loadAiData,
+    loadSwitcherData,
+    applyFocusBorder,
+    beginClose,
+    cancelPendingClose,
+    myDisplayId,
+  ])
 
   useEffect(() => {
     if (!view) return
@@ -918,6 +1118,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         exiting={closing}
         hookStatus={hookStatus}
         floatingHwnds={wmState?.floatingHwnds ?? []}
+        displays={displays}
         onSelect={(hwnd) => void rpc.invoke('switcher.select', hwnd)}
         onHover={(index) => void rpc.invoke('switcher.hover', index)}
         onCloseWindow={(hwnd) => void rpc.invoke('switcher.closeWindow', hwnd)}
@@ -944,6 +1145,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         plugins={plugins}
         exiting={closing}
         layoutMode={wmState?.mode}
+        displays={displays}
         onClose={closeOverlay}
         onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
         onFocusWindow={(hwnd) => void rpc.invoke('os.focusWindow', hwnd)}

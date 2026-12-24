@@ -9,16 +9,20 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import type {
   AltTabHookStatus,
   DesktopAttachStatus,
+  DisplayMetrics,
   HyprDirection,
   OsAppInfo,
   OsFileInfo,
   OsWindowInfo,
+  ShowDesktopScope,
   ShowDesktopState,
   SimpleRect,
   TaskbarMode,
   TaskbarStatus,
 } from '@superagent/shared'
 import type { SwitcherNavDir } from './window-switcher'
+import type { Win32MonitorInfo } from './display-registry'
+import { findDisplayForRectPx, toWorkerWLocalRectPx } from '@superagent/shared'
 import '../types'
 
 interface ElectronOsDeps {
@@ -175,6 +179,41 @@ interface Win32Bindings {
   bitmapSize: number
   bihSize: number
   shfiSize: number
+  monitorInfoExSize: number
+  windowPlacementSize: number
+  EnumDisplayMonitors: any
+  MonitorEnumProc: any
+  GetMonitorInfoW: any
+  MonitorFromWindow: any
+  MonitorFromRect: any
+  GetWindowPlacement: any
+  GetDpiForMonitor: any
+}
+
+function decodeUtf16Array(input: unknown): string {
+  if (!input) return ''
+  if (typeof input === 'string') return input
+  let view: Uint16Array | null = null
+  if (input instanceof Uint16Array) {
+    view = input
+  } else if (ArrayBuffer.isView(input)) {
+    const bytes = input as ArrayBufferView
+    view = new Uint16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2))
+  } else if (Array.isArray(input)) {
+    view = Uint16Array.from(input as number[])
+  } else if (typeof input === 'object' && 'length' in (input as ArrayLike<unknown>)) {
+    view = Uint16Array.from(Array.from(input as ArrayLike<number>))
+  }
+  if (!view || view.length === 0) return ''
+  let end = view.length
+  for (let i = 0; i < view.length; i++) {
+    if (view[i] === 0) {
+      end = i
+      break
+    }
+  }
+  if (end <= 0) return ''
+  return Buffer.from(view.buffer, view.byteOffset, end * 2).toString('utf16le')
 }
 
 function pngCrc32(buf: Buffer): number {
@@ -256,6 +295,13 @@ const ABE_TOP = 1
 const ABS_AUTOHIDE = 0x01
 const SPI_GETWORKAREA = 0x0030
 const WM_USER_APPBAR = 0x0400 + 101
+const MONITOR_DEFAULTTONEAREST = 2
+const MONITORINFOF_PRIMARY = 1
+const MDT_EFFECTIVE_DPI = 0
+const SM_XVIRTUALSCREEN = 76
+const SM_YVIRTUALSCREEN = 77
+const SM_CXVIRTUALSCREEN = 78
+const SM_CYVIRTUALSCREEN = 79
 
 const IGNORED_WINDOW_CLASSES = new Set([
   'Progman',
@@ -291,13 +337,24 @@ const cachedWin32State: { attempted: boolean; bindings: Win32Bindings | null; er
   bindings: null,
 }
 
+interface AppBarEntry {
+  registeredHwnd: bigint
+  heightDip: number
+  rectPx: SimpleRect
+  inEnforce: boolean
+}
+
 export class OSBridgeService extends Service {
   static readonly provide = 'osBridge'
   static readonly inject = ['gateway', 'hostDeps']
 
   private readonly ownerCtx: Context
   private readonly electronDeps: ElectronOsDeps
-  private readonly attachState: { status: DesktopAttachStatus; originalParent: bigint | null } = {
+  private readonly attachState: {
+    status: DesktopAttachStatus
+    originalParent: bigint | null
+    originalParents: Map<bigint, bigint>
+  } = {
     status: {
       supported: process.platform === 'win32' || process.platform === 'darwin',
       attached: false,
@@ -305,6 +362,7 @@ export class OSBridgeService extends Service {
       message: '未挂载至系统壁纸层（独立窗口模式）',
     },
     originalParent: null,
+    originalParents: new Map<bigint, bigint>(),
   }
   private readonly clipboardState: { timer: NodeJS.Timeout | null; lastText: string } = {
     timer: null,
@@ -316,6 +374,8 @@ export class OSBridgeService extends Service {
   private readonly floatingProcesses = new Set<string>(DEFAULT_FLOATING_PROCESSES)
   private readonly showDesktopState: {
     active: boolean
+    scope: ShowDesktopScope
+    displayId: string | null
     minimizedHwnds: string[]
     prevForegroundHwnd: string | null
     savedMruOrder: string[] | null
@@ -323,28 +383,23 @@ export class OSBridgeService extends Service {
     lastRestoredHwnds: string[]
   } = {
     active: false,
+    scope: 'all',
+    displayId: null,
     minimizedHwnds: [],
     prevForegroundHwnd: null,
     savedMruOrder: null,
     mruGuardUntil: 0,
     lastRestoredHwnds: [],
   }
+  private readonly displaySnapshotState: { displays: DisplayMetrics[] } = { displays: [] }
   private readonly winDState: { enabled: boolean } = { enabled: true }
   private readonly tilingWinState: { enabled: boolean } = { enabled: false }
   private readonly mruState: { order: string[]; minimized: Set<string> } = {
     order: [],
     minimized: new Set(),
   }
-  private readonly appBarState: {
-    registeredHwnd: bigint
-    heightDip: number
-    rectPx: SimpleRect | null
-    inEnforce: boolean
-  } = {
-    registeredHwnd: 0n,
-    heightDip: 0,
-    rectPx: null,
-    inEnforce: false,
+  private readonly appBarState: { entries: Map<string, AppBarEntry> } = {
+    entries: new Map<string, AppBarEntry>(),
   }
   private readonly taskbarState: {
     mode: TaskbarMode
@@ -423,11 +478,36 @@ export class OSBridgeService extends Service {
       } catch {
         dwmapi = null
       }
+      let shcore: any = null
+      try {
+        shcore = koffi.load('shcore.dll')
+      } catch {
+        shcore = null
+      }
       const RECT = koffi.struct('SA_RECT', {
         left: 'int32',
         top: 'int32',
         right: 'int32',
         bottom: 'int32',
+      })
+      const POINT = koffi.struct('SA_POINT', {
+        x: 'int32',
+        y: 'int32',
+      })
+      const MONITORINFOEXW = koffi.struct('SA_MONITORINFOEXW', {
+        cbSize: 'uint32',
+        rcMonitor: 'SA_RECT',
+        rcWork: 'SA_RECT',
+        dwFlags: 'uint32',
+        szDevice: koffi.array('uint16', 32),
+      })
+      const WINDOWPLACEMENT = koffi.struct('SA_WINDOWPLACEMENT', {
+        length: 'uint32',
+        flags: 'uint32',
+        showCmd: 'uint32',
+        ptMinPosition: 'SA_POINT',
+        ptMaxPosition: 'SA_POINT',
+        rcNormalPosition: 'SA_RECT',
       })
       const APPBARDATA = koffi.struct('SA_APPBARDATA', {
         cbSize: 'uint32',
@@ -480,6 +560,9 @@ export class OSBridgeService extends Service {
         gdi32 = null
       }
       const EnumWindowsProto = koffi.proto('bool __stdcall EnumWindowsProc(uintptr_t hwnd, intptr_t lParam)')
+      const MonitorEnumProc = koffi.proto(
+        'bool __stdcall MonitorEnumProc(uintptr_t hMonitor, uintptr_t hdcMonitor, uintptr_t lprcMonitor, intptr_t dwData)'
+      )
 
       const bindings: Win32Bindings = {
         koffi,
@@ -573,8 +656,34 @@ export class OSBridgeService extends Service {
         bitmapSize: koffi.sizeof(BITMAP),
         bihSize: koffi.sizeof(BITMAPINFOHEADER),
         shfiSize: koffi.sizeof(SHFILEINFOW),
+        monitorInfoExSize: koffi.sizeof(MONITORINFOEXW),
+        windowPlacementSize: koffi.sizeof(WINDOWPLACEMENT),
+        EnumDisplayMonitors: user32.func(
+          'bool __stdcall EnumDisplayMonitors(uintptr_t hdc, SA_RECT* lprcClip, MonitorEnumProc* lpfnEnum, intptr_t dwData)'
+        ),
+        MonitorEnumProc,
+        GetMonitorInfoW: user32.func(
+          'bool __stdcall GetMonitorInfoW(uintptr_t hMonitor, _Inout_ SA_MONITORINFOEXW* lpmi)'
+        ),
+        MonitorFromWindow: user32.func(
+          'uintptr_t __stdcall MonitorFromWindow(uintptr_t hwnd, uint32 dwFlags)'
+        ),
+        MonitorFromRect: user32.func(
+          'uintptr_t __stdcall MonitorFromRect(SA_RECT* lprc, uint32 dwFlags)'
+        ),
+        GetWindowPlacement: user32.func(
+          'bool __stdcall GetWindowPlacement(uintptr_t hwnd, _Inout_ SA_WINDOWPLACEMENT* lpwndpl)'
+        ),
+        GetDpiForMonitor: shcore
+          ? shcore.func(
+              'int32 __stdcall GetDpiForMonitor(uintptr_t hmonitor, int32 dpiType, _Out_ uint32* dpiX, _Out_ uint32* dpiY)'
+            )
+          : null,
       }
       void RECT
+      void POINT
+      void MONITORINFOEXW
+      void WINDOWPLACEMENT
       void APPBARDATA
       void ICONINFO
       void BITMAP
@@ -605,6 +714,10 @@ export class OSBridgeService extends Service {
     gw.expose('os.writeClipboard', (text: string) => this.writeClipboard(text))
     gw.expose('os.listWindows', () => this.listOpenWindows())
     gw.expose('os.listWindowsEnriched', () => this.listOpenWindowsEnriched())
+    gw.expose(
+      'os.listDisplays',
+      () => this.ownerCtx.hostDeps.listDisplays?.() ?? [...this.displaySnapshotState.displays]
+    )
     gw.expose('os.focusWindow', (hwnd: string) => this.focusWindow(hwnd))
     gw.expose('os.closeWindow', (hwnd: string) => this.closeWindow(hwnd))
     gw.expose('os.moveWindow', (hwnd: string, rect: { x: number; y: number; w: number; h: number }) =>
@@ -701,7 +814,258 @@ export class OSBridgeService extends Service {
     return Boolean(this.loadWin32())
   }
 
-  attachToDesktop(win: Electron.BrowserWindow): DesktopAttachStatus {
+  setDisplaySnapshot(displays: readonly DisplayMetrics[]): void {
+    this.displaySnapshotState.displays = displays.map((d) => ({
+      ...d,
+      boundsDip: { ...d.boundsDip },
+      workAreaDip: { ...d.workAreaDip },
+      boundsPx: { ...d.boundsPx },
+      workAreaPx: { ...d.workAreaPx },
+    }))
+  }
+
+  listWin32Monitors(): Win32MonitorInfo[] {
+    const w32 = this.loadWin32()
+    if (!w32 || !w32.EnumDisplayMonitors || !w32.GetMonitorInfoW) return []
+    const monitors: Win32MonitorInfo[] = []
+    let cb: any = null
+    try {
+      cb = w32.koffi.register((hMonitorRaw: number | bigint) => {
+        try {
+          const hMonitor = BigInt(hMonitorRaw)
+          const info = {
+            cbSize: w32.monitorInfoExSize,
+            rcMonitor: { left: 0, top: 0, right: 0, bottom: 0 },
+            rcWork: { left: 0, top: 0, right: 0, bottom: 0 },
+            dwFlags: 0,
+            szDevice: new Uint16Array(32),
+          }
+          if (!w32.GetMonitorInfoW(hMonitor, info)) return true
+          const rc = info.rcMonitor
+          const boundsPx: SimpleRect = {
+            x: Number(rc.left),
+            y: Number(rc.top),
+            w: Math.max(0, Number(rc.right) - Number(rc.left)),
+            h: Math.max(0, Number(rc.bottom) - Number(rc.top)),
+          }
+          if (boundsPx.w <= 0 || boundsPx.h <= 0) return true
+          const wk = info.rcWork
+          const workAreaPx: SimpleRect = {
+            x: Number(wk.left),
+            y: Number(wk.top),
+            w: Math.max(0, Number(wk.right) - Number(wk.left)),
+            h: Math.max(0, Number(wk.bottom) - Number(wk.top)),
+          }
+          let scaleFactor = 1
+          if (w32.GetDpiForMonitor) {
+            try {
+              const dx = [0]
+              const dy = [0]
+              const hr = Number(w32.GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, dx, dy))
+              if (hr === 0 && dx[0] > 0) scaleFactor = dx[0] / 96
+            } catch {
+              // keep 1.0 fallback
+            }
+          }
+          monitors.push({
+            hmonitor: hMonitor.toString(),
+            deviceName: decodeUtf16Array(info.szDevice),
+            isPrimary: (Number(info.dwFlags) & MONITORINFOF_PRIMARY) !== 0,
+            boundsPx,
+            workAreaPx,
+            scaleFactor,
+          })
+        } catch {
+          // ignore individual monitor probe errors
+        }
+        return true
+      }, w32.koffi.pointer(w32.MonitorEnumProc))
+      w32.EnumDisplayMonitors(0n, null, cb, 0n)
+    } catch {
+      // platform/runtime limitations should degrade safely to empty list
+    } finally {
+      if (cb) {
+        try {
+          w32.koffi.unregister(cb)
+        } catch {
+          // ignore unregister failures
+        }
+      }
+    }
+    return monitors
+  }
+
+  getVirtualScreenBoundsPx(): SimpleRect | null {
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const x = Number(w32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+      const y = Number(w32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+      const w = Number(w32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+      const h = Number(w32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+      if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null
+      return {
+        x: Number.isFinite(x) ? x : 0,
+        y: Number.isFinite(y) ? y : 0,
+        w,
+        h,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  private readMonitorInfo(
+    w32: Win32Bindings,
+    hMonitor: bigint
+  ): { boundsPx: SimpleRect; deviceName: string } | null {
+    if (hMonitor === 0n || !w32.GetMonitorInfoW) return null
+    try {
+      const info = {
+        cbSize: w32.monitorInfoExSize,
+        rcMonitor: { left: 0, top: 0, right: 0, bottom: 0 },
+        rcWork: { left: 0, top: 0, right: 0, bottom: 0 },
+        dwFlags: 0,
+        szDevice: new Uint16Array(32),
+      }
+      if (!w32.GetMonitorInfoW(hMonitor, info)) return null
+      const rc = info.rcMonitor
+      const boundsPx: SimpleRect = {
+        x: Number(rc.left),
+        y: Number(rc.top),
+        w: Math.max(0, Number(rc.right) - Number(rc.left)),
+        h: Math.max(0, Number(rc.bottom) - Number(rc.top)),
+      }
+      if (boundsPx.w <= 0 || boundsPx.h <= 0) return null
+      return { boundsPx, deviceName: decodeUtf16Array(info.szDevice) }
+    } catch {
+      return null
+    }
+  }
+
+  private probeWindowMonitor(
+    w32: Win32Bindings,
+    hwnd: bigint,
+    isMinimized: boolean,
+    rect: SimpleRect
+  ): {
+    targetRect: SimpleRect
+    monitorBoundsPx: SimpleRect | null
+    deviceName: string
+  } {
+    let targetRect = rect
+    let normalRect: SimpleRect | null = null
+    if (isMinimized && w32.GetWindowPlacement) {
+      try {
+        const wp = {
+          length: w32.windowPlacementSize,
+          flags: 0,
+          showCmd: 0,
+          ptMinPosition: { x: 0, y: 0 },
+          ptMaxPosition: { x: 0, y: 0 },
+          rcNormalPosition: { left: 0, top: 0, right: 0, bottom: 0 },
+        }
+        if (w32.GetWindowPlacement(hwnd, wp)) {
+          const rc = wp.rcNormalPosition
+          const w = Number(rc.right) - Number(rc.left)
+          const h = Number(rc.bottom) - Number(rc.top)
+          if (w > 0 && h > 0) {
+            normalRect = { x: Number(rc.left), y: Number(rc.top), w, h }
+            targetRect = normalRect
+          }
+        }
+      } catch {
+        normalRect = null
+      }
+    }
+
+    let hMonitor = 0n
+    try {
+      if (normalRect && w32.MonitorFromRect) {
+        const rc = {
+          left: normalRect.x,
+          top: normalRect.y,
+          right: normalRect.x + normalRect.w,
+          bottom: normalRect.y + normalRect.h,
+        }
+        hMonitor = BigInt(w32.MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST))
+      }
+    } catch {
+      hMonitor = 0n
+    }
+    if (hMonitor === 0n && w32.MonitorFromWindow) {
+      try {
+        hMonitor = BigInt(w32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+      } catch {
+        hMonitor = 0n
+      }
+    }
+    if (hMonitor === 0n && normalRect && w32.MonitorFromRect) {
+      try {
+        const rc = {
+          left: normalRect.x,
+          top: normalRect.y,
+          right: normalRect.x + normalRect.w,
+          bottom: normalRect.y + normalRect.h,
+        }
+        hMonitor = BigInt(w32.MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST))
+      } catch {
+        hMonitor = 0n
+      }
+    }
+
+    const info = this.readMonitorInfo(w32, hMonitor)
+    return {
+      targetRect,
+      monitorBoundsPx: info?.boundsPx ?? null,
+      deviceName: info?.deviceName ?? '',
+    }
+  }
+
+  private resolveWindowDisplayInfo(
+    w32: Win32Bindings,
+    hwnd: bigint,
+    isMinimized: boolean,
+    rect: SimpleRect
+  ): { displayId?: string; monitorBoundsPx?: SimpleRect } {
+    const probe = this.probeWindowMonitor(w32, hwnd, isMinimized, rect)
+    const displays = this.displaySnapshotState.displays
+    let matchedDisplay: DisplayMetrics | undefined
+    if (displays.length > 0) {
+      if (probe.deviceName) {
+        const needle = probe.deviceName.toLowerCase()
+        matchedDisplay = displays.find((d) => (d.deviceName ?? '').toLowerCase() === needle)
+      }
+      if (!matchedDisplay && probe.monitorBoundsPx) {
+        const b = probe.monitorBoundsPx
+        matchedDisplay = displays.find(
+          (d) =>
+            Math.abs(d.boundsPx.x - b.x) <= 2 &&
+            Math.abs(d.boundsPx.y - b.y) <= 2 &&
+            Math.abs(d.boundsPx.w - b.w) <= 2 &&
+            Math.abs(d.boundsPx.h - b.h) <= 2
+        )
+      }
+      if (!matchedDisplay) {
+        matchedDisplay = findDisplayForRectPx(displays, probe.targetRect) ?? undefined
+      }
+    }
+    return {
+      displayId: matchedDisplay?.id,
+      monitorBoundsPx: probe.monitorBoundsPx ?? matchedDisplay?.boundsPx,
+    }
+  }
+
+  resolveWindowDisplayId(
+    w32: Win32Bindings,
+    hwnd: bigint,
+    isMinimized: boolean,
+    rect: SimpleRect
+  ): string | undefined {
+    return this.resolveWindowDisplayInfo(w32, hwnd, isMinimized, rect).displayId
+  }
+
+  attachToDesktop(win: Electron.BrowserWindow, boundsPx?: SimpleRect): DesktopAttachStatus {
     if (process.platform === 'darwin') {
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
       win.setAlwaysOnTop(false)
@@ -784,10 +1148,26 @@ export class OSBridgeService extends Service {
     if (win.isFullScreen()) {
       win.setFullScreen(false)
     }
-    const b = win.getBounds()
     const myHwnd = this.readHwnd(win)
-    this.attachState.originalParent = BigInt(w32.SetParent(myHwnd, workerW))
-    w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, b.width, b.height, SWP_NOACTIVATE)
+    const prevParent = BigInt(w32.SetParent(myHwnd, workerW))
+    this.attachState.originalParents.set(myHwnd, prevParent)
+    this.attachState.originalParent = prevParent
+    if (boundsPx) {
+      const virtualBounds = this.getVirtualScreenBoundsPx() ?? boundsPx
+      const localRect = toWorkerWLocalRectPx(boundsPx, virtualBounds)
+      w32.SetWindowPos(
+        myHwnd,
+        HWND_BOTTOM,
+        localRect.x,
+        localRect.y,
+        localRect.w,
+        localRect.h,
+        SWP_NOACTIVATE
+      )
+    } else {
+      const b = win.getBounds()
+      w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, b.width, b.height, SWP_NOACTIVATE)
+    }
 
     this.attachState.status = {
       supported: true,
@@ -801,29 +1181,52 @@ export class OSBridgeService extends Service {
   detachFromDesktop(win: Electron.BrowserWindow): DesktopAttachStatus {
     if (process.platform === 'darwin') {
       win.setVisibleOnAllWorkspaces(false)
-      this.attachState.status = {
-        supported: true,
-        attached: false,
-        mode: 'detached',
-        message: '已脱离 macOS 桌面级模式',
+      let hwnd = 0n
+      try {
+        hwnd = this.readHwnd(win)
+      } catch {
+        hwnd = 0n
+      }
+      if (hwnd !== 0n) this.attachState.originalParents.delete(hwnd)
+      if (this.attachState.originalParents.size === 0) {
+        this.attachState.originalParent = null
+        this.attachState.status = {
+          supported: true,
+          attached: false,
+          mode: 'detached',
+          message: '已脱离 macOS 桌面级模式',
+        }
       }
       return this.getDesktopAttachStatus()
     }
 
     const w32 = this.loadWin32()
-    if (w32 && this.attachState.status.attached) {
-      try {
-        const myHwnd = this.readHwnd(win)
-        w32.SetParent(myHwnd, 0n)
-      } catch {
-        // ignore
-      }
+    let hwnd = 0n
+    try {
+      hwnd = this.readHwnd(win)
+    } catch {
+      hwnd = 0n
     }
-    this.attachState.status = {
-      supported: Boolean(w32),
-      attached: false,
-      mode: 'detached',
-      message: '已脱离系统壁纸层，恢复独立窗口模式',
+    if (hwnd !== 0n) {
+      const hadParent = this.attachState.originalParents.has(hwnd)
+      const original = this.attachState.originalParents.get(hwnd)
+      if (w32 && (hadParent || this.attachState.status.attached)) {
+        try {
+          w32.SetParent(hwnd, hadParent ? (original ?? 0n) : 0n)
+        } catch {
+          // ignore
+        }
+      }
+      this.attachState.originalParents.delete(hwnd)
+    }
+    if (this.attachState.originalParents.size === 0) {
+      this.attachState.originalParent = null
+      this.attachState.status = {
+        supported: Boolean(w32),
+        attached: false,
+        mode: 'detached',
+        message: '已脱离系统壁纸层，恢复独立窗口模式',
+      }
     }
     return this.getDesktopAttachStatus()
   }
@@ -861,14 +1264,16 @@ export class OSBridgeService extends Service {
   /**
    * Register the top bar as a Windows Shell AppBar (`SHAppBarMessage`), shrinking the
    * OS workArea from the top so maximized and normal windows sit BELOW the bar instead
-   * of having their titlebars and buttons covered.
+   * of having their titlebars and buttons covered. Supports one AppBar per display.
    */
   registerTopAppBar(
     win: Electron.BrowserWindow,
     displayBounds: SimpleRect,
     scaleFactor: number,
-    heightDip: number
+    heightDip: number,
+    options?: { displayId?: string; boundsPx?: SimpleRect }
   ): { ok: boolean; dipBounds: SimpleRect } {
+    const displayId = options?.displayId ?? 'primary'
     const fallbackDip: SimpleRect = {
       x: displayBounds.x,
       y: displayBounds.y,
@@ -881,19 +1286,52 @@ export class OSBridgeService extends Service {
     }
 
     const sf = scaleFactor > 0 ? scaleFactor : 1
-    const leftPx = Math.round(displayBounds.x * sf)
-    const topPx = Math.round(displayBounds.y * sf)
-    const rightPx = Math.round((displayBounds.x + displayBounds.w) * sf)
-    const bottomPx = Math.round((displayBounds.y + displayBounds.h) * sf)
+    let leftPx: number
+    let topPx: number
+    let rightPx: number
+    let bottomPx: number
+    if (options?.boundsPx) {
+      leftPx = options.boundsPx.x
+      topPx = options.boundsPx.y
+      rightPx = options.boundsPx.x + options.boundsPx.w
+      bottomPx = options.boundsPx.y + options.boundsPx.h
+    } else {
+      leftPx = Math.round(displayBounds.x * sf)
+      topPx = Math.round(displayBounds.y * sf)
+      rightPx = Math.round((displayBounds.x + displayBounds.w) * sf)
+      bottomPx = Math.round((displayBounds.y + displayBounds.h) * sf)
+    }
     const heightPx = Math.round(heightDip * sf)
     const hwnd = this.readHwnd(win)
 
     this.taskbarState.lastDisplayBoundsPx = { left: leftPx, top: topPx, right: rightPx, bottom: bottomPx }
     this.taskbarState.lastTopReservedPx = heightPx
 
-    if (this.appBarState.registeredHwnd !== 0n && this.appBarState.registeredHwnd !== hwnd) {
-      this.unregisterTopAppBar()
+    const existingForDisplay = this.appBarState.entries.get(displayId)
+    if (existingForDisplay && existingForDisplay.registeredHwnd !== hwnd) {
+      this.unregisterTopAppBar(displayId)
     }
+    const current = this.appBarState.entries.get(displayId)
+    if (current?.inEnforce) {
+      return { ok: false, dipBounds: fallbackDip }
+    }
+
+    const alreadyRegistered = current?.registeredHwnd === hwnd
+    const entry: AppBarEntry = current ?? {
+      registeredHwnd: hwnd,
+      heightDip,
+      rectPx: {
+        x: leftPx,
+        y: topPx,
+        w: Math.max(320, rightPx - leftPx),
+        h: Math.max(16, heightPx),
+      },
+      inEnforce: false,
+    }
+    entry.registeredHwnd = hwnd
+    entry.heightDip = heightDip
+    entry.inEnforce = true
+    this.appBarState.entries.set(displayId, entry)
 
     const abd = {
       cbSize: w32.appBarDataSize,
@@ -910,13 +1348,8 @@ export class OSBridgeService extends Service {
     }
 
     try {
-      if (this.appBarState.inEnforce) {
-        return { ok: false, dipBounds: fallbackDip }
-      }
-      this.appBarState.inEnforce = true
-      if (this.appBarState.registeredHwnd !== hwnd) {
+      if (!alreadyRegistered) {
         w32.SHAppBarMessage(ABM_NEW, abd)
-        this.appBarState.registeredHwnd = hwnd
       }
       this.sendHookCmd(`appbar-track ${hwnd.toString()}`)
       w32.SHAppBarMessage(ABM_QUERYPOS, abd)
@@ -924,11 +1357,10 @@ export class OSBridgeService extends Service {
       abd.rc.right = rightPx
       abd.rc.bottom = abd.rc.top + heightPx
       w32.SHAppBarMessage(ABM_SETPOS, abd)
-      this.appBarState.heightDip = heightDip
 
       const barW = Math.max(320, abd.rc.right - abd.rc.left)
       const barH = Math.max(16, abd.rc.bottom - abd.rc.top)
-      this.appBarState.rectPx = { x: abd.rc.left, y: abd.rc.top, w: barW, h: barH }
+      entry.rectPx = { x: abd.rc.left, y: abd.rc.top, w: barW, h: barH }
 
       // Bypass Electron/Chromium setBounds workArea clamping by positioning via raw Win32 SetWindowPos
       w32.SetWindowPos(hwnd, HWND_TOPMOST, abd.rc.left, abd.rc.top, barW, barH, SWP_NOACTIVATE)
@@ -943,7 +1375,7 @@ export class OSBridgeService extends Service {
     } catch {
       return { ok: false, dipBounds: fallbackDip }
     } finally {
-      this.appBarState.inEnforce = false
+      entry.inEnforce = false
     }
   }
 
@@ -951,14 +1383,32 @@ export class OSBridgeService extends Service {
    * Re-assert the AppBar's exact physical screen rect whenever Chromium tries
    * to clamp it down below the reserved AppBar workArea inset.
    */
-  enforceTopAppBarBounds(win: Electron.BrowserWindow): boolean {
-    const rect = this.appBarState.rectPx
-    if (!rect || this.appBarState.registeredHwnd === 0n || this.appBarState.inEnforce || win.isDestroyed()) {
+  enforceTopAppBarBounds(win: Electron.BrowserWindow, displayId?: string): boolean {
+    let entry: AppBarEntry | undefined
+    if (displayId !== undefined) {
+      entry = this.appBarState.entries.get(displayId)
+    } else {
+      let hwnd = 0n
+      try {
+        hwnd = this.readHwnd(win)
+      } catch {
+        hwnd = 0n
+      }
+      for (const candidate of this.appBarState.entries.values()) {
+        if (candidate.registeredHwnd === hwnd) {
+          entry = candidate
+          break
+        }
+      }
+      if (!entry) entry = this.appBarState.entries.get('primary')
+    }
+    if (!entry || entry.registeredHwnd === 0n || entry.inEnforce || win.isDestroyed()) {
       return false
     }
+    const rect = entry.rectPx
     const w32 = this.loadWin32()
     if (!w32) return false
-    this.appBarState.inEnforce = true
+    entry.inEnforce = true
     try {
       const hwnd = this.readHwnd(win)
       const cur = { left: 0, top: 0, right: 0, bottom: 0 }
@@ -974,7 +1424,7 @@ export class OSBridgeService extends Service {
     } catch {
       return false
     } finally {
-      this.appBarState.inEnforce = false
+      entry.inEnforce = false
     }
   }
 
@@ -997,14 +1447,20 @@ export class OSBridgeService extends Service {
     }
   }
 
-  unregisterTopAppBar(): boolean {
-    if (this.appBarState.registeredHwnd === 0n) return false
+  unregisterTopAppBar(displayId?: string): boolean {
+    if (displayId === undefined) return this.unregisterAllTopAppBars()
+    const entry = this.appBarState.entries.get(displayId)
+    if (!entry) return false
+    const hwnd = entry.registeredHwnd
+    this.appBarState.entries.delete(displayId)
+    if (hwnd !== 0n) {
+      this.sendHookCmd(`appbar-untrack ${hwnd.toString()}`)
+    }
+    if (this.appBarState.entries.size === 0) {
+      this.sendHookCmd('appbar-clear')
+    }
+    if (hwnd === 0n) return false
     const w32 = this.loadWin32()
-    const hwnd = this.appBarState.registeredHwnd
-    this.appBarState.registeredHwnd = 0n
-    this.appBarState.heightDip = 0
-    this.appBarState.rectPx = null
-    this.sendHookCmd('appbar-clear')
     if (!w32?.SHAppBarMessage) return false
     try {
       w32.SHAppBarMessage(ABM_REMOVE, {
@@ -1019,6 +1475,36 @@ export class OSBridgeService extends Service {
     } catch {
       return false
     }
+  }
+
+  unregisterAllTopAppBars(): boolean {
+    if (this.appBarState.entries.size === 0) return false
+    const w32 = this.loadWin32()
+    const hwnds = [...this.appBarState.entries.values()]
+      .map((e) => e.registeredHwnd)
+      .filter((h) => h !== 0n)
+    this.appBarState.entries.clear()
+    this.sendHookCmd('appbar-clear')
+    if (!w32?.SHAppBarMessage) return false
+    try {
+      for (const hwnd of hwnds) {
+        w32.SHAppBarMessage(ABM_REMOVE, {
+          cbSize: w32.appBarDataSize,
+          hWnd: hwnd,
+          uCallbackMessage: 0,
+          uEdge: ABE_TOP,
+          rc: { left: 0, top: 0, right: 0, bottom: 0 },
+          lParam: 0n,
+        })
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  getRegisteredAppBarCount(): number {
+    return this.appBarState.entries.size
   }
 
   private getPrimaryTaskbarHwnd(w32: Win32Bindings): bigint {
@@ -1085,7 +1571,7 @@ export class OSBridgeService extends Service {
     autoHideChangedByUs: boolean
   } {
     return {
-      appBarRegistered: this.appBarState.registeredHwnd !== 0n,
+      appBarRegistered: this.appBarState.entries.size > 0,
       taskbarHiddenByUs: this.taskbarState.taskbarHiddenByUs,
       autoHideChangedByUs: this.taskbarState.autoHideChangedByUs,
     }
@@ -1340,12 +1826,50 @@ export class OSBridgeService extends Service {
     }
   }
 
-  getShowDesktopTransition(): { active: boolean; minimizedHwnds: string[]; restoredHwnds: string[] } {
-    return {
+  getShowDesktopTransition(): {
+    active: boolean
+    minimizedHwnds: string[]
+    restoredHwnds: string[]
+    scope: ShowDesktopScope
+    displayId?: string
+  } {
+    const scope = this.showDesktopState.scope
+    const displayId = this.showDesktopState.displayId ?? undefined
+    const base: {
+      active: boolean
+      minimizedHwnds: string[]
+      restoredHwnds: string[]
+      scope: ShowDesktopScope
+      displayId?: string
+    } = {
       active: this.showDesktopState.active,
       minimizedHwnds: [...this.showDesktopState.minimizedHwnds],
       restoredHwnds: [...this.showDesktopState.lastRestoredHwnds],
+      scope,
     }
+    if (scope !== 'active-monitor') {
+      Object.defineProperty(base, 'scope', {
+        value: scope,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      })
+      if (displayId === undefined) {
+        delete (base as { displayId?: string }).displayId
+      } else {
+        Object.defineProperty(base, 'displayId', {
+          value: displayId,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        })
+      }
+    } else if (displayId !== undefined) {
+      base.displayId = displayId
+    } else {
+      delete (base as { displayId?: string }).displayId
+    }
+    return base
   }
 
   getMruOrder(): string[] {
@@ -1360,9 +1884,22 @@ export class OSBridgeService extends Service {
     }
   }
 
-  toggleShowSuperagentDesktop(): ShowDesktopState {
+  toggleShowSuperagentDesktop(options?: {
+    scope?: ShowDesktopScope
+    activeDisplayId?: string
+  }): ShowDesktopState {
     const w32 = this.loadWin32()
-    const plan = planShowDesktopToggle(this.listOpenWindows(), this.showDesktopState.minimizedHwnds)
+    const scope: ShowDesktopScope = options?.scope ?? 'all'
+    const activeDisplayId =
+      scope === 'active-monitor' ? (options?.activeDisplayId ?? null) : null
+    this.showDesktopState.scope = scope
+    this.showDesktopState.displayId = activeDisplayId
+    const openWindows = this.listOpenWindows()
+    const scopedWindows =
+      scope === 'active-monitor' && activeDisplayId
+        ? openWindows.filter((w) => w.displayId === activeDisplayId)
+        : openWindows
+    const plan = planShowDesktopToggle(scopedWindows, this.showDesktopState.minimizedHwnds)
     if (plan.action === 'minimize') {
       const visibleSet = new Set(plan.hwnds)
       this.showDesktopState.savedMruOrder = [
@@ -1450,13 +1987,14 @@ export class OSBridgeService extends Service {
    * sits behind the top AppBar down below `topPx` (physical pixels). Maximized windows
    * are shifted automatically by Windows Shell on `ABM_SETPOS`.
    */
-  nudgeOverlappingWindowsBelow(topPx: number): number {
+  nudgeOverlappingWindowsBelow(topPx: number, displayId?: string): number {
     const w32 = this.loadWin32()
     if (!w32) return 0
     const wins = this.listOpenWindows()
     let moved = 0
     for (const win of wins) {
       if (win.windowRole !== 'managed' || win.isMinimized || win.isMaximized || win.isSuperagent) continue
+      if (displayId && win.displayId !== displayId) continue
       const hwnd = BigInt(win.hwnd)
       try {
         const winRect = { left: 0, top: 0, right: 0, bottom: 0 }
@@ -1505,7 +2043,8 @@ export class OSBridgeService extends Service {
   pinWindowToBottom(
     win: Electron.BrowserWindow,
     displayBounds?: SimpleRect,
-    scaleFactor?: number
+    scaleFactor?: number,
+    boundsPx?: SimpleRect
   ): DesktopAttachStatus {
     if (process.platform === 'darwin') {
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
@@ -1530,9 +2069,11 @@ export class OSBridgeService extends Service {
       return this.getDesktopAttachStatus()
     }
 
+    const myHwnd = this.readHwnd(win)
     if (this.attachState.status.mode === 'workerw-sibling' || this.attachState.status.mode === 'workerw-child') {
       try {
-        w32.SetParent(this.readHwnd(win), 0n)
+        w32.SetParent(myHwnd, 0n)
+        this.attachState.originalParents.delete(myHwnd)
       } catch {
         // ignore
       }
@@ -1540,8 +2081,24 @@ export class OSBridgeService extends Service {
     if (win.isFullScreen()) {
       win.setFullScreen(false)
     }
-    const myHwnd = this.readHwnd(win)
-    if (displayBounds) {
+    if (boundsPx) {
+      const leftPx = boundsPx.x
+      const topPx = boundsPx.y
+      const widthPx = boundsPx.w
+      const heightPx = boundsPx.h
+      const cur = { left: 0, top: 0, right: 0, bottom: 0 }
+      const matches =
+        w32.GetWindowRect(myHwnd, cur) &&
+        cur.left === leftPx &&
+        cur.top === topPx &&
+        cur.right - cur.left === widthPx &&
+        cur.bottom - cur.top === heightPx
+      if (matches) {
+        w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+      } else {
+        w32.SetWindowPos(myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
+      }
+    } else if (displayBounds) {
       const sf = scaleFactor && scaleFactor > 0 ? scaleFactor : 1
       const leftPx = Math.round(displayBounds.x * sf)
       const topPx = Math.round(displayBounds.y * sf)
@@ -1582,7 +2139,8 @@ export class OSBridgeService extends Service {
     exStyle: bigint,
     owner: bigint,
     isMinimized: boolean,
-    rect: SimpleRect
+    rect: SimpleRect,
+    monitorBoundsPx?: SimpleRect
   ): 'managed' | 'floating' | 'ignored' {
     if (pid === process.pid) return 'ignored'
     if (IGNORED_WINDOW_CLASSES.has(windowClass)) return 'ignored'
@@ -1593,8 +2151,8 @@ export class OSBridgeService extends Service {
     const isAppWindow = (exStyle & BigInt(WS_EX_APPWINDOW)) !== 0n
 
     if (!isMinimized) {
-      const screenW = Number(w32.GetSystemMetrics(0)) || 1920
-      const screenH = Number(w32.GetSystemMetrics(1)) || 1080
+      const screenW = monitorBoundsPx?.w || Number(w32.GetSystemMetrics(0)) || 1920
+      const screenH = monitorBoundsPx?.h || Number(w32.GetSystemMetrics(1)) || 1080
       if (rect.w >= screenW && rect.h >= screenH && !hasCaption && !hasThickFrame) {
         return 'ignored' // exclusive/borderless fullscreen game or presentation
       }
@@ -1862,6 +2420,7 @@ export class OSBridgeService extends Service {
         const exePath = pid ? this.getProcessExePath(w32, pid) : undefined
         const processName = exePath ? path.basename(exePath, path.extname(exePath)) : undefined
         const bounds = { x: rect.left, y: rect.top, w, h }
+        const displayInfo = this.resolveWindowDisplayInfo(w32, hwnd, isMinimized, bounds)
         const windowRole = this.classifyWindow(
           w32,
           pid,
@@ -1871,7 +2430,8 @@ export class OSBridgeService extends Service {
           exStyle,
           owner,
           isMinimized,
-          bounds
+          bounds,
+          displayInfo.monitorBoundsPx
         )
         const hwndStr = hwnd.toString()
         if ((exStyle & BigInt(WS_EX_TOPMOST)) !== 0n) {
@@ -1891,6 +2451,7 @@ export class OSBridgeService extends Service {
           isMaximized,
           isForeground: fgHwnd !== 0n && hwnd === fgHwnd,
           isSuperagent: pid === process.pid || title === 'superagent Desktop',
+          ...(displayInfo.displayId ? { displayId: displayInfo.displayId } : {}),
         })
       } catch {
         // ignore individual window probe errors
@@ -1944,7 +2505,13 @@ export class OSBridgeService extends Service {
    * Reads the currently focused external window's visible screen frame in physical pixels
    * via DWMWA_EXTENDED_FRAME_BOUNDS (avoiding Windows 11's invisible ~7px shadow border).
    */
-  getFocusedWindowFrame(): { hwnd: string; rectPx: SimpleRect; isMaximized: boolean; title: string } | null {
+  getFocusedWindowFrame(): {
+    hwnd: string
+    rectPx: SimpleRect
+    isMaximized: boolean
+    title: string
+    displayId?: string
+  } | null {
     const w32 = this.loadWin32()
     if (!w32) return null
     try {
@@ -1993,6 +2560,7 @@ export class OSBridgeService extends Service {
       }
       if (rectPx.w < 80 || rectPx.h < 60) return null
 
+      const displayInfo = this.resolveWindowDisplayInfo(w32, hwnd, false, rectPx)
       const role = this.classifyWindow(
         w32,
         pid,
@@ -2002,7 +2570,8 @@ export class OSBridgeService extends Service {
         exStyle,
         owner,
         false,
-        rectPx
+        rectPx,
+        displayInfo.monitorBoundsPx
       )
       if (role === 'ignored') return null
 
@@ -2011,6 +2580,7 @@ export class OSBridgeService extends Service {
         rectPx,
         isMaximized: Boolean(w32.IsZoomed(hwnd)),
         title,
+        ...(displayInfo.displayId ? { displayId: displayInfo.displayId } : {}),
       }
     } catch {
       return null
@@ -2166,8 +2736,11 @@ export class OSBridgeService extends Service {
   private syncHookAuxiliaryState(): void {
     this.sendHookCmd(this.winDState.enabled ? 'wind-resume' : 'wind-pause')
     this.sendHookCmd(this.tilingWinState.enabled ? 'tiling-resume' : 'tiling-pause')
-    if (this.appBarState.registeredHwnd !== 0n) {
-      this.sendHookCmd(`appbar-track ${this.appBarState.registeredHwnd.toString()}`)
+    this.sendHookCmd('appbar-clear')
+    for (const entry of this.appBarState.entries.values()) {
+      if (entry.registeredHwnd !== 0n) {
+        this.sendHookCmd(`appbar-track ${entry.registeredHwnd.toString()}`)
+      }
     }
     this.syncTaskbarHookTracking()
   }

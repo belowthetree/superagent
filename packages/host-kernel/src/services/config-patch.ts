@@ -5,6 +5,7 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import YAML from 'yaml'
 import {
   DEFAULT_DWINDLE_CONFIG,
+  DEFAULT_MONITORS_CONFIG,
   DEFAULT_SCENE_GRAPH,
   SceneGraphSchema,
   isValidPluginId,
@@ -12,6 +13,7 @@ import {
   type DeskPatchConfig,
   type LlmProviderConfig,
   type MergedDeskConfig,
+  type MonitorsConfig,
   type PluginPermission,
   type SceneGraph,
 } from '@superagent/shared'
@@ -260,6 +262,17 @@ export class ConfigPatchService extends Service {
       (patch.llmProviders ?? {}) as Record<string, unknown>
     ) as Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
 
+    const monitors = deepMerge(
+      deepMerge(
+        {
+          ...DEFAULT_MONITORS_CONFIG,
+          perMonitor: { ...DEFAULT_MONITORS_CONFIG.perMonitor },
+        } as unknown as Record<string, unknown>,
+        (bundle.monitors ?? {}) as Record<string, unknown>
+      ),
+      (patch.monitors ?? {}) as Record<string, unknown>
+    ) as unknown as MonitorsConfig
+
     return {
       version: bundle.version ?? 1,
       desktopAttach: patch.desktopAttach ?? bundle.desktopAttach ?? 'manual',
@@ -276,6 +289,7 @@ export class ConfigPatchService extends Service {
       taskbarMode: patch.taskbarMode ?? bundle.taskbarMode ?? 'immersive',
       activeLlmProvider: patch.activeLlmProvider ?? 'mock-demo',
       llmProviders,
+      monitors,
       plugins: pluginsMerged,
     }
   }
@@ -360,6 +374,8 @@ export class ConfigPatchService extends Service {
   async saveScene(scene: SceneGraph): Promise<SceneGraph> {
     const validated = SceneGraphSchema.parse(scene)
     await writeAtomic(this.scenePath, JSON.stringify(validated, null, 2))
+    // Broadcast so every per-display desktopWindow stays in sync (widget CRUD + cross-screen moves).
+    this.ownerCtx.gateway.broadcast('scene:updated', validated)
     return validated
   }
 

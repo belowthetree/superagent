@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {
+  ActiveOverlayTarget,
   AiGenerateRequest,
   AiModifyRequest,
   AiPipelineResult,
@@ -8,6 +9,7 @@ import type {
   DesktopInspectSnapshot,
   DesktopLayerMode,
   DeskPluginManifest,
+  DisplayMetrics,
   DwindleConfig,
   DwindleSnapshot,
   FocusBorderState,
@@ -15,8 +17,10 @@ import type {
   LayoutMode,
   LlmMessage,
   LlmProviderConfig,
+  MonitorsConfig,
   PluginRect,
   RecoverySnapshot,
+  ShowDesktopScope,
   SimpleRect,
   SplitAxis,
   TaskbarMode,
@@ -59,19 +63,24 @@ export interface WindowManagerServiceContract {
   toggleActiveFloating(): WindowManagerState
   moveFocus(dir: HyprDirection): string | null
   swapWindow(dir: HyprDirection): boolean
+  moveWindowToDisplay(hwnd: string, targetDisplayId: string): boolean
   toggleSplit(hwnd?: string): boolean
   resizeActive(delta: number, hwnd?: string): boolean
   minimizeActive(): boolean
   toggleMaximizeActive(): boolean
   preselectSplit(axis: SplitAxis | null): WindowManagerState
-  getTreeSnapshot(): DwindleSnapshot
+  getTreeSnapshot(displayId?: string): DwindleSnapshot
   updateDwindleConfig(partial: Partial<DwindleConfig>): Promise<WindowManagerState>
   registerLayoutStrategy(strategy: LayoutStrategy): void
   unregisterLayoutStrategy(id: string): boolean
   listLayoutStrategies(): Array<{ id: string; label: string }>
   suppressEventsFor(ms: number): void
-  beginShowDesktop(minimizedHwnds?: readonly string[]): void
+  beginShowDesktop(
+    minimizedHwnds?: readonly string[],
+    options?: { scope?: ShowDesktopScope; displayId?: string }
+  ): void
   endShowDesktop(restoredHwnds?: readonly string[]): void
+  handleDisplayRemoved(displayId: string): void
   handleWinEvent(ev: AltTabHookEvent): void
   syncTilingHotkeys(): void
   clearTilingHotkeys(): void
@@ -114,9 +123,9 @@ export interface HostRuntimeDeps {
   hostVersion?: string
   sdkProtocolVersion?: number
   trustedPublicKeys?: Record<string, string>
-  getDesktopWindow?: () => Electron.BrowserWindow | null
-  getTopbarWindow?: () => Electron.BrowserWindow | null
-  getOverlayWindow?: () => Electron.BrowserWindow | null
+  getDesktopWindow?: (displayId?: string) => Electron.BrowserWindow | null
+  getTopbarWindow?: (displayId?: string) => Electron.BrowserWindow | null
+  getOverlayWindow?: (displayId?: string) => Electron.BrowserWindow | null
   getAllWindows?: () => Electron.BrowserWindow[]
   toggleOverlayView?: (
     view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null,
@@ -135,12 +144,19 @@ export interface HostRuntimeDeps {
   setDesktopLayerMode?: (mode: DesktopLayerMode) => Promise<DesktopAttachStatus>
   cycleDesktopLayer?: () => Promise<DesktopAttachStatus>
   getTaskbarMode?: () => TaskbarMode
-  getWorkAreaPx?: () => SimpleRect
+  getWorkAreaPx?: (displayId?: string) => SimpleRect
   getPrimaryDisplayMetrics?: () => { bounds: SimpleRect; scaleFactor: number }
-  getOverlayPhysicalBounds?: () => SimpleRect
-  onSnapPreviewVisibility?: (active: boolean) => void
-  onFocusBorderVisibility?: (active: boolean) => void
-  pinDesktopToBottom?: () => void
+  listDisplays?: () => DisplayMetrics[]
+  getOverlayPhysicalBounds?: (displayId?: string) => SimpleRect
+  onSnapPreviewVisibility?: (active: boolean, displayId?: string) => void
+  onFocusBorderVisibility?: (active: boolean, displayId?: string) => void
+  pinDesktopToBottom?: (displayId?: string) => void
+  getDisplayById?: (displayId: string) => DisplayMetrics | null
+  getDisplayMetrics?: (displayId?: string) => { bounds: SimpleRect; scaleFactor: number } | null
+  getManagedDisplays?: () => DisplayMetrics[]
+  getDesktopHwnds?: () => string[]
+  getActiveDisplayId?: (target?: ActiveOverlayTarget) => string | null
+  getMonitorsConfig?: () => MonitorsConfig
   refreshTrayMenu?: () => void
   autoGrantPermissions?: boolean
 }

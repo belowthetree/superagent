@@ -44,6 +44,124 @@ afterEach(async () => {
   }
 })
 
+const BOUNDS = { x: 10, y: 20, width: 320, height: 220 }
+
+class FakeWebContents {
+  closed = false
+  private destroyed = false
+  getOSProcessId(): number {
+    return 4242
+  }
+  isDestroyed(): boolean {
+    return this.destroyed
+  }
+  close(): void {
+    this.closed = true
+    this.destroyed = true
+  }
+  forcefullyCrashRenderer(): void {
+    // no-op
+  }
+  send(): void {
+    // no-op
+  }
+  on(): void {
+    // no-op
+  }
+  loadURL(): Promise<void> {
+    return Promise.resolve()
+  }
+}
+
+interface FakeViewInstance {
+  webContents: FakeWebContents
+  setBackgroundColor: (color: string) => void
+  setVisible: (visible: boolean) => void
+  setBounds: (bounds: Electron.Rectangle) => void
+}
+
+interface FakeDesktopWindow {
+  window: Electron.BrowserWindow
+  added: unknown[]
+  removed: unknown[]
+}
+
+async function setupTier2Env() {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-tier2-display-'))
+  tempDirs.push(dir)
+  const userdataDir = path.join(dir, 'userdata')
+  const sharedRuntimeDir = path.join(dir, 'shared-runtime')
+  await fsp.mkdir(sharedRuntimeDir, { recursive: true })
+
+  const windows = new Map<string, FakeDesktopWindow>()
+  for (const displayId of ['display-1', 'display-2']) {
+    const added: unknown[] = []
+    const removed: unknown[] = []
+    const window = {
+      isDestroyed: () => false,
+      contentView: {
+        addChildView: (view: unknown) => added.push(view),
+        removeChildView: (view: unknown) => removed.push(view),
+      },
+    } as unknown as Electron.BrowserWindow
+    windows.set(displayId, { window, added, removed })
+  }
+
+  const viewInstances: FakeViewInstance[] = []
+  class FakeWebContentsView implements FakeViewInstance {
+    webContents = new FakeWebContents()
+    constructor() {
+      viewInstances.push(this)
+    }
+    setBackgroundColor(_color: string): void {
+      // no-op
+    }
+    setVisible(_visible: boolean): void {
+      // no-op
+    }
+    setBounds(_bounds: Electron.Rectangle): void {
+      // no-op
+    }
+  }
+
+  const ctx = new Context()
+  ctx.provide('hostDeps', {
+    userdataDir,
+    repoRoot: dir,
+    sharedRuntimeDir,
+    autoGrantPermissions: true,
+    getDesktopWindow: (displayId?: string) =>
+      (displayId ? windows.get(displayId)?.window : windows.get('display-1')?.window) ?? null,
+  } satisfies HostRuntimeDeps)
+  new IpcGatewayService(ctx)
+  new ConfigPatchService(ctx)
+  new PluginProtocolService(ctx)
+  new JitCompilerService(ctx)
+  const sandboxHost = new SandboxHostService(ctx, {
+    WebContentsView: FakeWebContentsView as unknown as typeof Electron.WebContentsView,
+  })
+  return { ctx, sandboxHost, viewInstances, windows }
+}
+
+async function registerTier2Plugin(
+  sandboxHost: SandboxHostService,
+  pluginId: string
+): Promise<void> {
+  await sandboxHost.registerPlugin({
+    manifest: {
+      id: pluginId,
+      name: 'Tier 2 Display Test',
+      version: '1.0.0',
+      tier: 2,
+      mountMode: 'canvas-widget',
+      defaultRect: { x: 0, y: 0, w: 320, h: 220 },
+      permissions: [],
+    },
+    sourceTsx: `import React from 'react'; export default () => <div>t2</div>;`,
+    source: 'builtin',
+  })
+}
+
 describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', () => {
   it('enforces Tier 1 node:vm timeout on infinite loops and rejects undeclared permissions', async () => {
     const { ctx, sandboxHost } = await setupEnv()
@@ -146,6 +264,66 @@ describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', 
     // Tampered checksum rejected
     const badPkg = { ...pkg, sourceTsx: 'export default () => <div>hacked</div>;' }
     await expect(sandboxHost.importDeskp(JSON.stringify(badPkg))).rejects.toThrow(/SHA-256/)
+
+    await ctx.fiber.dispose()
+  })
+
+  it('re-parents Tier 2 views across displays without closing webContents', async () => {
+    const { ctx, sandboxHost, viewInstances, windows } = await setupTier2Env()
+    await registerTier2Plugin(sandboxHost, 'test.tier2-move')
+
+    expect(sandboxHost.mountTier2View('test.tier2-move', BOUNDS, 'display-2')).toBe(true)
+    expect(viewInstances).toHaveLength(1)
+    const view = viewInstances[0]
+    expect(windows.get('display-2')!.added).toContain(view)
+
+    expect(sandboxHost.mountTier2View('test.tier2-move', BOUNDS, 'display-1')).toBe(true)
+    expect(viewInstances).toHaveLength(1)
+    expect(windows.get('display-2')!.removed).toContain(view)
+    expect(windows.get('display-1')!.added).toContain(view)
+    expect(view.webContents.closed).toBe(false)
+    expect(view.webContents.isDestroyed()).toBe(false)
+
+    await ctx.fiber.dispose()
+  })
+
+  it('ignores stale unmountTier2View for old display but destroys for current display', async () => {
+    const { ctx, sandboxHost, viewInstances, windows } = await setupTier2Env()
+    await registerTier2Plugin(sandboxHost, 'test.tier2-unmount')
+
+    expect(sandboxHost.mountTier2View('test.tier2-unmount', BOUNDS, 'display-2')).toBe(true)
+    expect(sandboxHost.mountTier2View('test.tier2-unmount', BOUNDS, 'display-1')).toBe(true)
+    const view = viewInstances[0]
+
+    sandboxHost.unmountTier2View('test.tier2-unmount', 'display-2')
+    expect(view.webContents.isDestroyed()).toBe(false)
+    expect(view.webContents.closed).toBe(false)
+    expect(windows.get('display-1')!.removed).not.toContain(view)
+
+    sandboxHost.unmountTier2View('test.tier2-unmount', 'display-1')
+    expect(view.webContents.closed).toBe(true)
+    expect(view.webContents.isDestroyed()).toBe(true)
+    expect(windows.get('display-1')!.removed).toContain(view)
+
+    await ctx.fiber.dispose()
+  })
+
+  it('detachTier2ViewsForDisplay removes child view without closing webContents and allows reuse', async () => {
+    const { ctx, sandboxHost, viewInstances, windows } = await setupTier2Env()
+    await registerTier2Plugin(sandboxHost, 'test.tier2-detach')
+
+    expect(sandboxHost.mountTier2View('test.tier2-detach', BOUNDS, 'display-2')).toBe(true)
+    const view = viewInstances[0]
+
+    expect(sandboxHost.detachTier2ViewsForDisplay('display-2')).toBe(1)
+    expect(windows.get('display-2')!.removed).toContain(view)
+    expect(view.webContents.closed).toBe(false)
+    expect(view.webContents.isDestroyed()).toBe(false)
+
+    expect(sandboxHost.mountTier2View('test.tier2-detach', BOUNDS, 'display-1')).toBe(true)
+    expect(viewInstances).toHaveLength(1)
+    expect(windows.get('display-1')!.added).toContain(view)
+    expect(view.webContents.closed).toBe(false)
 
     await ctx.fiber.dispose()
   })

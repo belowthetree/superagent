@@ -22,6 +22,7 @@ import {
   Send,
 } from 'lucide-react'
 import type {
+  DisplayMetrics,
   LayoutMode,
   OsAppInfo,
   OsFileInfo,
@@ -46,6 +47,7 @@ export interface LauncherPluginProps {
   windows: OsWindowInfo[]
   plugins: PluginRuntimeState[]
   layoutMode?: LayoutMode
+  displays?: DisplayMetrics[]
   extraProviders?: SpotlightSearchProvider[]
   chatProvider?: SpotlightChatProvider
   /** Play the exit animation; the owner keeps rendering the launcher until it is over. */
@@ -119,6 +121,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   windows,
   plugins,
   layoutMode,
+  displays,
   extraProviders,
   chatProvider,
   exiting = false,
@@ -248,6 +251,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
         plugins,
         layoutMode,
         taskbarStatus,
+        displays,
         actions: {
           onClose,
           onLaunchApp,
@@ -280,6 +284,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
       plugins,
       layoutMode,
       taskbarStatus,
+      displays,
       onClose,
       onLaunchApp,
       onFocusWindow,

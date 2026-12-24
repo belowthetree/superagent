@@ -51,6 +51,8 @@ interface Tier2Runtime {
   missedPings: number
   visible: boolean
   bounds: { x: number; y: number; width: number; height: number }
+  /** Target display the child WebContentsView is currently attached to (undefined = primary). */
+  displayId?: string
 }
 
 interface PluginEntry {
@@ -155,15 +157,20 @@ export class SandboxHostService extends Service {
     gw.expose('sandbox.triggerTier2HangTest', (pluginId: string) => this.triggerTier2HangTest(pluginId))
     gw.expose(
       'sandbox.tier2.mount',
-      (pluginId: string, bounds: { x: number; y: number; width: number; height: number }) =>
-        this.mountTier2View(pluginId, bounds)
+      (
+        pluginId: string,
+        bounds: { x: number; y: number; width: number; height: number },
+        displayId?: string
+      ) => this.mountTier2View(pluginId, bounds, displayId)
     )
     gw.expose(
       'sandbox.tier2.setBounds',
       (pluginId: string, bounds: { x: number; y: number; width: number; height: number }, visible: boolean) =>
         this.setTier2Bounds(pluginId, bounds, visible)
     )
-    gw.expose('sandbox.tier2.unmount', (pluginId: string) => this.unmountTier2View(pluginId))
+    gw.expose('sandbox.tier2.unmount', (pluginId: string, expectedDisplayId?: string) =>
+      this.unmountTier2View(pluginId, expectedDisplayId)
+    )
     gw.expose('sandbox.tier2.broadcastTheme', (tokens: ThemeTokens) => this.broadcastThemeToTier2(tokens))
     gw.expose('sandbox.tier2.pushProps', (pluginId: string, props: Record<string, unknown>) =>
       this.pushPropsToTier2(pluginId, props)
@@ -328,6 +335,7 @@ export class SandboxHostService extends Service {
     const wasMounted = Boolean(prevTier2 && (prevTier2.view || prevTier2.worker))
     const prevBounds = prevTier2?.bounds
     const prevVisible = prevTier2?.visible ?? true
+    const prevDisplayId = prevTier2?.displayId
     if (prev?.tier2) {
       this.terminateTier2Entry(prev)
     }
@@ -355,7 +363,7 @@ export class SandboxHostService extends Service {
     }
     this.plugins.set(manifest.id, entry)
     if (wasMounted && prevBounds && state.enabled && manifest.tier === 2) {
-      this.mountTier2View(manifest.id, prevBounds)
+      this.mountTier2View(manifest.id, prevBounds, prevDisplayId)
       this.setTier2Bounds(manifest.id, prevBounds, prevVisible)
     }
     this.broadcastPluginsUpdated()
@@ -703,13 +711,17 @@ export class SandboxHostService extends Service {
   }
 
   // ---- Tier 2 Frontend (WebContentsView) + Backend (utilityProcess) ----
-  mountTier2View(pluginId: string, bounds: { x: number; y: number; width: number; height: number }): boolean {
+  mountTier2View(
+    pluginId: string,
+    bounds: { x: number; y: number; width: number; height: number },
+    displayId?: string
+  ): boolean {
     const entry = this.plugins.get(pluginId)
     if (!entry || entry.state.manifest.tier !== 2) return false
     if (entry.state.status === 'circuit-broken') return false
 
     const { WebContentsView } = this.electronDeps
-    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.()
+    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(displayId)
     if (!WebContentsView || !desktopWin || desktopWin.isDestroyed()) {
       return false
     }
@@ -723,10 +735,31 @@ export class SandboxHostService extends Service {
         missedPings: 0,
         visible: true,
         bounds,
+        displayId,
       }
     }
 
     const t2 = entry.tier2
+    if (t2.view && !t2.view.webContents.isDestroyed() && t2.displayId !== displayId) {
+      // Seamless cross-display re-parenting: detach from the old desktopWindow and attach to
+      // the target one without restarting the Tier 2 renderer or worker process.
+      const oldDisplayId = t2.displayId
+      const oldWin = oldDisplayId
+        ? this.ownerCtx.hostDeps.getDesktopWindow?.(oldDisplayId)
+        : null
+      try {
+        if (oldWin && oldWin !== desktopWin && !oldWin.isDestroyed()) {
+          oldWin.contentView.removeChildView(t2.view)
+        }
+        if (oldWin !== desktopWin || !oldDisplayId) {
+          desktopWin.contentView.addChildView(t2.view)
+        }
+        t2.displayId = displayId
+      } catch {
+        // ignore transient detach/attach errors during display hot-plug
+      }
+    }
+
     if (!t2.view || t2.view.webContents.isDestroyed()) {
       const view = new WebContentsView({
         webPreferences: {
@@ -757,6 +790,7 @@ export class SandboxHostService extends Service {
       })
 
       t2.view = view
+      t2.displayId = displayId
       t2.lastPongTs = Date.now()
       t2.missedPings = 0
       void wc.loadURL(`plugin://${pluginId}/index.html?v=${entry.state.bundleNonce}`)
@@ -829,10 +863,18 @@ export class SandboxHostService extends Service {
     return true
   }
 
-  unmountTier2View(pluginId: string): void {
+  unmountTier2View(pluginId: string, expectedDisplayId?: string): void {
     const entry = this.plugins.get(pluginId)
     if (!entry?.tier2) return
-    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.()
+    if (
+      expectedDisplayId &&
+      entry.tier2.displayId &&
+      entry.tier2.displayId !== expectedDisplayId
+    ) {
+      // The view has already been re-parented to another display; ignore the stale unmount.
+      return
+    }
+    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(entry.tier2.displayId)
     if (entry.tier2.view) {
       try {
         if (desktopWin && !desktopWin.isDestroyed()) {
@@ -848,8 +890,31 @@ export class SandboxHostService extends Service {
     }
   }
 
+  /**
+   * Detach (without closing) all Tier 2 views hosted on a display that is about to be
+   * destroyed. The renderer + worker stay alive so the primary desktop can re-parent them.
+   */
+  detachTier2ViewsForDisplay(displayId: string): number {
+    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(displayId)
+    let detached = 0
+    for (const entry of this.plugins.values()) {
+      const t2 = entry.tier2
+      if (!t2?.view || t2.displayId !== displayId) continue
+      try {
+        if (desktopWin && !desktopWin.isDestroyed()) {
+          desktopWin.contentView.removeChildView(t2.view)
+        }
+      } catch {
+        // ignore transient detach errors during display hot-unplug
+      }
+      t2.displayId = undefined
+      detached += 1
+    }
+    return detached
+  }
+
   private terminateTier2Entry(entry: PluginEntry): void {
-    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.()
+    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(entry.tier2?.displayId)
     if (entry.tier2?.view) {
       try {
         if (desktopWin && !desktopWin.isDestroyed()) {
@@ -962,7 +1027,7 @@ export class SandboxHostService extends Service {
       entry.tier2.lastPongTs = Date.now()
       entry.tier2.missedPings = 0
       if (entry.state.manifest.tier === 2) {
-        this.mountTier2View(pluginId, entry.tier2.bounds)
+        this.mountTier2View(pluginId, entry.tier2.bounds, entry.tier2.displayId)
       }
     }
     this.broadcastPluginsUpdated()

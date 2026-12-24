@@ -1,5 +1,7 @@
 import {
   evaluateSpotlightMath,
+  formatDisplayBadge,
+  type DisplayMetrics,
   type LayoutMode,
   type OsAppInfo,
   type OsFileInfo,
@@ -50,6 +52,7 @@ export interface SpotlightSearchContext {
   plugins: PluginRuntimeState[]
   layoutMode?: LayoutMode
   taskbarStatus?: TaskbarStatus | null
+  displays?: DisplayMetrics[]
   actions: {
     onClose: () => void
     onLaunchApp: (target: string) => void
@@ -234,19 +237,25 @@ export function createWindowsProvider(): SpotlightSearchProvider {
         if (score >= 0) matchedWins.push({ win: w, score })
       }
       matchedWins.sort((a, b) => a.score - b.score)
-      return matchedWins.slice(0, 6).map(({ win: w }) => ({
-        id: `win:${w.hwnd}`,
-        category: '窗口',
-        title: w.title,
-        subtitle: `${w.processName ? `${w.processName} · ` : ''}${w.bounds.w}×${w.bounds.h}`,
-        badge: w.isMinimized ? '已最小化' : undefined,
-        iconKind: 'window' as const,
-        iconUrl: w.iconDataUrl,
-        run: () => {
-          ctx.actions.onFocusWindow(w.hwnd)
-          ctx.actions.onClose()
-        },
-      }))
+      return matchedWins.slice(0, 6).map(({ win: w }) => {
+        const displayBadge = formatDisplayBadge(w.displayId, ctx.displays ?? [])
+        const badge = [displayBadge, w.isMinimized ? '已最小化' : undefined]
+          .filter(Boolean)
+          .join(' · ')
+        return {
+          id: `win:${w.hwnd}`,
+          category: '窗口',
+          title: w.title,
+          subtitle: `${w.processName ? `${w.processName} · ` : ''}${w.bounds.w}×${w.bounds.h}`,
+          badge: badge || undefined,
+          iconKind: 'window' as const,
+          iconUrl: w.iconDataUrl,
+          run: () => {
+            ctx.actions.onFocusWindow(w.hwnd)
+            ctx.actions.onClose()
+          },
+        }
+      })
     },
   }
 }
