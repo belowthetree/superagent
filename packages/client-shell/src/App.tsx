@@ -1322,7 +1322,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           // Makes this box the containing block for the views' `fixed inset-0` roots, so
           // their layout does not change when the window shrinks around the panel.
           transform: 'translateZ(0)',
-          visibility: panelReady ? 'visible' : 'hidden',
+          opacity: panelReady ? 1 : 0,
+          pointerEvents: panelReady ? undefined : 'none',
           '--desk-overlay-vh': `${overlaySize.h}px`,
         } as React.CSSProperties
       }

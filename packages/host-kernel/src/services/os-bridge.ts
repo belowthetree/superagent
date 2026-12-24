@@ -2590,6 +2590,62 @@ export class OSBridgeService extends Service {
     }
   }
 
+  /**
+   * Resolves the display containing the currently focused external foreground window,
+   * including borderless fullscreen apps and modal dialogs that `getFocusedWindowFrame()` skips.
+   */
+  getFocusedWindowDisplayId(): string | null {
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const hwnd = BigInt(w32.GetForegroundWindow())
+      if (hwnd === 0n || !w32.IsWindow(hwnd) || !w32.IsWindowVisible(hwnd) || w32.IsIconic(hwnd)) {
+        return null
+      }
+
+      const pidPtr = [0]
+      w32.GetWindowThreadProcessId(hwnd, pidPtr)
+      if (pidPtr[0] === process.pid) return null
+
+      const classBuf = new Uint16Array(128)
+      const classLen = w32.GetClassNameW(hwnd, classBuf, classBuf.length)
+      const windowClass =
+        classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
+      if (IGNORED_WINDOW_CLASSES.has(windowClass)) return null
+
+      const titleBuf = new Uint16Array(256)
+      const titleLen = w32.GetWindowTextW(hwnd, titleBuf, titleBuf.length)
+      const title =
+        titleLen > 0 ? Buffer.from(titleBuf.buffer, 0, titleLen * 2).toString('utf16le').trim() : ''
+      if (title && IGNORED_WINDOW_TITLES.has(title)) return null
+
+      const rawRect = { left: 0, top: 0, right: 0, bottom: 0 }
+      let gotRect = false
+      if (w32.DwmGetWindowAttributeRect) {
+        const hr = w32.DwmGetWindowAttributeRect(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, rawRect, 16)
+        if (hr === 0 && rawRect.right > rawRect.left && rawRect.bottom > rawRect.top) {
+          gotRect = true
+        }
+      }
+      if (!gotRect && w32.GetWindowRect(hwnd, rawRect) && rawRect.right > rawRect.left && rawRect.bottom > rawRect.top) {
+        gotRect = true
+      }
+
+      const rectPx: SimpleRect = gotRect
+        ? {
+            x: rawRect.left,
+            y: rawRect.top,
+            w: Math.max(0, rawRect.right - rawRect.left),
+            h: Math.max(0, rawRect.bottom - rawRect.top),
+          }
+        : { x: 0, y: 0, w: 0, h: 0 }
+
+      return this.resolveWindowDisplayInfo(w32, hwnd, false, rectPx).displayId ?? null
+    } catch {
+      return null
+    }
+  }
+
   focusWindow(hwndStr: string): boolean {
     const w32 = this.loadWin32()
     if (!w32) return false

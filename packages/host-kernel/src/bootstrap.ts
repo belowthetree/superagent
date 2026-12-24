@@ -714,6 +714,9 @@ function ensureOverlayWindow(displayId: string): BrowserWindow | null {
           },
           ts: Date.now(),
         })
+        if (bundle.overlayInteractive && win.isFocused()) {
+          win.webContents.focus()
+        }
       } catch {
         // ignore race during overlay teardown
       }
@@ -860,6 +863,7 @@ function setOverlayInteractive(displayId: string, interactive: boolean, shouldFo
           const hwnd = osb?.getWindowHandleString(win)
           if (hwnd) osb?.focusWindow(hwnd)
         }
+        if (!win.webContents.isDestroyed()) win.webContents.focus()
       } else {
         win.showInactive()
       }
@@ -897,6 +901,25 @@ function armOverlayClickCatcher(displayId: string): void {
   osb.setOverlayClickCatcher(overlayHwnd, keepHwnds)
 }
 
+function getFocusedShellDisplayId(): string | null {
+  const focusedWin = BrowserWindow.getFocusedWindow()
+  if (!focusedWin || focusedWin.isDestroyed()) return null
+  for (const bundle of shellBundles.values()) {
+    if (
+      bundle.desktopWindow === focusedWin ||
+      bundle.topbarWindow === focusedWin ||
+      bundle.overlayWindow === focusedWin
+    ) {
+      return bundle.displayId
+    }
+  }
+  try {
+    return String(screen.getDisplayMatching(focusedWin.getBounds()).id)
+  } catch {
+    return null
+  }
+}
+
 function resolveActiveOverlayDisplayId(
   target: ActiveOverlayTarget = monitorsConfig.activeOverlayTarget
 ): string {
@@ -905,7 +928,11 @@ function resolveActiveOverlayDisplayId(
     candidate = getPrimaryDisplayId()
   } else if (target === 'focused-window') {
     const osb = hostCtx?.get('osBridge')
-    candidate = osb?.getFocusedWindowFrame()?.displayId ?? null
+    candidate =
+      getFocusedShellDisplayId() ??
+      osb?.getFocusedWindowDisplayId() ??
+      osb?.getFocusedWindowFrame()?.displayId ??
+      null
     if (!candidate) {
       try {
         candidate = String(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id)

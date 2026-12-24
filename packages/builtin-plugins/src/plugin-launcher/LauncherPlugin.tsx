@@ -169,10 +169,12 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   }, [extraProviders])
 
   const focusInput = () => {
+    inputRef.current?.focus()
     requestAnimationFrame(() => inputRef.current?.focus())
   }
 
   useEffect(() => {
+    if (exiting) return
     const applyFocus = () => {
       if (mode === 'search') {
         focusInput()
@@ -185,7 +187,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     applyFocus()
     window.addEventListener('focus', applyFocus)
     return () => window.removeEventListener('focus', applyFocus)
-  }, [mode, chatProvider])
+  }, [mode, chatProvider, exiting])
 
   useEffect(() => {
     const trimmed = query.trim()
@@ -501,6 +503,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
               <Search size={20} style={{ color: 'var(--desk-text-secondary)' }} className="shrink-0" />
               <input
                 ref={inputRef}
+                autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索应用、窗口、文件、计算或指令..."

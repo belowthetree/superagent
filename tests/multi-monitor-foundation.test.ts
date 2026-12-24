@@ -399,6 +399,7 @@ describe('ConfigPatchService monitors config merge', () => {
     const initial = await cfg.getMerged()
     expect(initial.monitors).toEqual(DEFAULT_MONITORS_CONFIG)
     expect(initial.monitors.mode).toBe('all-managed')
+    expect(initial.monitors.activeOverlayTarget).toBe('focused-window')
     expect(initial.monitors.secondaryTopbar).toBe('minimal')
     expect(initial.monitors.perMonitor).toEqual({})
 
@@ -655,6 +656,109 @@ describe('OSBridgeService Win32 monitor probes', () => {
       expect(virtualBounds!.x).toBeLessThanOrEqual(primary.boundsPx.x)
       expect(virtualBounds!.y).toBeLessThanOrEqual(primary.boundsPx.y)
     }
+
+    await ctx.fiber.dispose()
+  })
+
+  it('resolves the display of focused external windows including borderless fullscreen apps', async () => {
+    const dir = await makeTempDir('sa-focused-display-')
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      autoGrantPermissions: true,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx)
+
+    osBridge.setDisplaySnapshot([
+      {
+        id: 'display-1',
+        displayKey: 'PRIMARY-1920x1080',
+        isPrimary: true,
+        boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+        workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+        boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+        workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+        scaleFactor: 1,
+        deviceName: '\\\\.\\DISPLAY1',
+      },
+      {
+        id: 'display-2',
+        displayKey: 'SECONDARY-1920x1080',
+        isPrimary: false,
+        boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+        workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+        boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+        workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+        scaleFactor: 1,
+        deviceName: '\\\\.\\DISPLAY2',
+      },
+    ])
+
+    let state = {
+      hwnd: 42n,
+      pid: process.pid + 1,
+      className: 'BorderlessGame',
+      title: 'Fullscreen App',
+      iconic: false,
+      rect: { left: 1920, top: 0, right: 3840, bottom: 1080 },
+    }
+    const writeUtf16 = (str: string, buf: Uint16Array) => {
+      const len = Math.min(str.length, buf.length)
+      for (let i = 0; i < len; i++) buf[i] = str.charCodeAt(i)
+      return len
+    }
+    const stubWin32 = {
+      GetForegroundWindow: () => state.hwnd,
+      IsWindow: () => true,
+      IsWindowVisible: () => true,
+      IsIconic: () => state.iconic,
+      GetWindowThreadProcessId: (_hwnd: bigint, pidPtr: number[]) => {
+        pidPtr[0] = state.pid
+        return 1
+      },
+      GetClassNameW: (_hwnd: bigint, buf: Uint16Array) => writeUtf16(state.className, buf),
+      GetWindowTextW: (_hwnd: bigint, buf: Uint16Array) => writeUtf16(state.title, buf),
+      DwmGetWindowAttributeRect: (
+        _hwnd: bigint,
+        _attr: number,
+        out: { left: number; top: number; right: number; bottom: number }
+      ) => {
+        Object.assign(out, state.rect)
+        return 0
+      },
+      GetWindowRect: (
+        _hwnd: bigint,
+        out: { left: number; top: number; right: number; bottom: number }
+      ) => {
+        Object.assign(out, state.rect)
+        return true
+      },
+      MonitorFromWindow: () => 0n,
+      MonitorFromRect: () => 0n,
+    }
+    ;(osBridge as unknown as { loadWin32: () => typeof stubWin32 }).loadWin32 = () => stubWin32
+
+    // Borderless fullscreen window covering display-2 (skipped by classifyWindow / getFocusedWindowFrame)
+    expect(osBridge.getFocusedWindowDisplayId()).toBe('display-2')
+
+    // Small dialog window on display-2
+    state = { ...state, className: '#32770', title: 'Dialog', rect: { left: 2200, top: 200, right: 2260, bottom: 240 } }
+    expect(osBridge.getFocusedWindowDisplayId()).toBe('display-2')
+
+    // Own process PID returns null (shell windows are resolved in bootstrap via BrowserWindow)
+    state = { ...state, pid: process.pid }
+    expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
+
+    // Ignored desktop class returns null
+    state = { ...state, pid: process.pid + 1, className: 'Progman', title: 'Program Manager' }
+    expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
+
+    // Minimized window returns null
+    state = { ...state, className: 'BorderlessGame', title: 'Fullscreen App', iconic: true }
+    expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
 
     await ctx.fiber.dispose()
   })

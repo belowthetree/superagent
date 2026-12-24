@@ -36,7 +36,7 @@ export interface MonitorsConfig {
 
 export const DEFAULT_MONITORS_CONFIG: MonitorsConfig = {
   mode: 'all-managed',
-  activeOverlayTarget: 'cursor',
+  activeOverlayTarget: 'focused-window',
   showDesktopScope: 'all',
   secondaryTopbar: 'minimal',
   perMonitor: {},
