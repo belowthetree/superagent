@@ -17,6 +17,16 @@ import {
 } from '@superagent/shared'
 import type { AltTabHookEvent } from './os-bridge'
 
+export interface LayoutStrategy {
+  id: string
+  label: string
+  computeRects(
+    windowIds: string[],
+    area: SimpleRect,
+    options?: { gapsIn?: number; gapsOut?: number }
+  ): Record<string, SimpleRect>
+}
+
 export interface WindowLayoutManagerDeps {
   listWindows: () => OsWindowInfo[]
   applyBatch: (placements: Array<{ hwnd: string; rect: SimpleRect }>) => { applied: string[]; failed: string[] }
@@ -42,7 +52,8 @@ export interface WindowLayoutManagerDeps {
 export class WindowLayoutManager {
   private readonly deps: WindowLayoutManagerDeps
   private readonly tree: DwindleTree
-  private mode: LayoutMode
+  private readonly strategies = new Map<string, LayoutStrategy>()
+  private mode: LayoutMode | string
   private readonly floatingOverrides = new Set<string>()
   private readonly uipiRejected = new Set<string>()
   private readonly dragTitles = new Map<string, string>()
@@ -64,6 +75,45 @@ export class WindowLayoutManager {
     this.deps = deps
     this.mode = deps.initialMode ?? 'free'
     this.tree = new DwindleTree(deps.dwindleConfig)
+    this.strategies.set('grid', {
+      id: 'grid',
+      label: '网格布局',
+      computeRects: (ids, area, options) => computeGridWindowRects(ids, area, options?.gapsIn ?? 8),
+    })
+    this.strategies.set('monocle', {
+      id: 'monocle',
+      label: '单窗堆叠',
+      computeRects: (ids, area, options) => computeMonocleRects(ids, area, options?.gapsIn ?? 6),
+    })
+  }
+
+  registerStrategy(strategy: LayoutStrategy): void {
+    if (!strategy.id || strategy.id === 'free' || strategy.id === 'tiling') {
+      throw new Error(`Reserved layout strategy id: ${strategy.id}`)
+    }
+    this.strategies.set(strategy.id, strategy)
+  }
+
+  unregisterStrategy(id: string): boolean {
+    if (id === 'free' || id === 'tiling') return false
+    const removed = this.strategies.delete(id)
+    if (removed && this.mode === id) {
+      this.mode = 'free'
+      this.deps.emitState(this.getState())
+    }
+    return removed
+  }
+
+  listStrategies(): Array<{ id: string; label: string }> {
+    return [
+      { id: 'free', label: '自由窗口' },
+      { id: 'tiling', label: 'Dwindle 平铺' },
+      ...Array.from(this.strategies.values()).map((s) => ({ id: s.id, label: s.label })),
+    ]
+  }
+
+  hasStrategy(id: string): boolean {
+    return id === 'free' || id === 'tiling' || this.strategies.has(id)
   }
 
   dispose(): void {
@@ -77,7 +127,7 @@ export class WindowLayoutManager {
     this.suppressUntil = Math.max(this.suppressUntil, Date.now() + ms)
   }
 
-  getMode(): LayoutMode {
+  getMode(): LayoutMode | string {
     return this.mode
   }
 
@@ -92,7 +142,7 @@ export class WindowLayoutManager {
   getState(): WindowManagerState {
     const cfg = this.tree.getConfig()
     return {
-      mode: this.mode,
+      mode: this.mode as LayoutMode,
       enabled: this.mode !== 'free',
       managedCount: this.managedCount,
       floatingHwnds: Array.from(this.floatingOverrides),
@@ -114,12 +164,13 @@ export class WindowLayoutManager {
     }
   }
 
-  setMode(mode: LayoutMode): WindowManagerState {
-    this.mode = mode
+  setMode(mode: LayoutMode | string): WindowManagerState {
+    const nextMode = this.hasStrategy(mode) ? mode : 'free'
+    this.mode = nextMode
     this.maximizedHwnd = null
-    this.lastAction = `layout:${mode}`
-    if (mode !== 'free') {
-      return this.relayout(`mode-change:${mode}`)
+    this.lastAction = `layout:${nextMode}`
+    if (nextMode !== 'free') {
+      return this.relayout(`mode-change:${nextMode}`)
     }
     this.clearSnapPreview()
     this.deps.emitState(this.getState())
@@ -390,10 +441,11 @@ export class WindowLayoutManager {
     }
 
     const ids = managed.map((w) => w.hwnd)
-    const rectMap =
-      this.mode === 'grid'
-        ? computeGridWindowRects(ids, area, 8)
-        : computeMonocleRects(ids, area, 6)
+    const cfg = this.tree.getConfig()
+    const strategy = this.strategies.get(this.mode)
+    const rectMap = strategy
+      ? strategy.computeRects(ids, area, { gapsIn: cfg.gapsIn, gapsOut: cfg.gapsOut })
+      : computeMonocleRects(ids, area, cfg.gapsIn)
 
     const placements = ids
       .filter((id) => Boolean(rectMap[id]))

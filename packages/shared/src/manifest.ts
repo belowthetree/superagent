@@ -2,7 +2,37 @@ import { z } from 'zod'
 
 export type PluginTier = 0 | 1 | 2
 
+export type PluginBuildMode = 'source-jit' | 'prebuilt-bundle'
+
 export type MountMode = 'canvas-widget' | 'floating-window' | 'overlay' | 'headless'
+
+export const HOST_SDK_PROTOCOL_VERSION = 1
+export const DEFAULT_HOST_VERSION = '0.1.0'
+
+export const SHARED_RUNTIME_EXTERNALS: Record<string, string> = {
+  react: 'plugin://shared-runtime/react.js',
+  'react/jsx-runtime': 'plugin://shared-runtime/react-jsx-runtime.js',
+  'react/jsx-dev-runtime': 'plugin://shared-runtime/react-jsx-runtime.js',
+  'react-dom/client': 'plugin://shared-runtime/react-dom-client.js',
+  'lucide-react': 'plugin://shared-runtime/lucide-react.js',
+}
+
+export const PluginEnginesSchema = z.object({
+  superagent: z.string().min(1).max(64),
+  sdkProtocol: z.number().int().positive(),
+})
+
+export type PluginEngines = z.infer<typeof PluginEnginesSchema>
+
+export const NativeAddonDeclarationSchema = z.object({
+  kind: z.enum(['sidecar', 'node-addon']),
+  name: z.string().min(1).max(120),
+  platform: z.array(z.enum(['win32', 'darwin', 'linux'])).min(1),
+  arch: z.array(z.enum(['x64', 'arm64'])).min(1),
+  sha256: z.string().regex(/^[a-fA-F0-9]{64}$/, 'nativeAddon sha256 must be 64 hex chars'),
+})
+
+export type NativeAddonDeclaration = z.infer<typeof NativeAddonDeclarationSchema>
 
 export const PLUGIN_PERMISSIONS = [
   'fs.scoped',
@@ -80,6 +110,12 @@ export const DeskPluginManifestSchema = z.object({
   propsSchema: PropsSchema.optional(),
   hasHostScript: z.boolean().optional(),
   builtin: z.boolean().optional(),
+  buildMode: z.enum(['source-jit', 'prebuilt-bundle']).optional(),
+  engines: PluginEnginesSchema.optional(),
+  externals: z.array(z.string().min(1)).optional(),
+  bundledDependencies: z.record(z.string(), z.string()).optional(),
+  requires: z.record(z.string(), z.string()).optional(),
+  nativeAddons: z.array(NativeAddonDeclarationSchema).optional(),
 })
 
 export interface DeskPluginManifest {
@@ -103,6 +139,12 @@ export interface DeskPluginManifest {
   propsSchema?: Record<string, PropSchemaField>
   hasHostScript?: boolean
   builtin?: boolean
+  buildMode?: PluginBuildMode
+  engines?: PluginEngines
+  externals?: string[]
+  bundledDependencies?: Record<string, string>
+  requires?: Record<string, string>
+  nativeAddons?: NativeAddonDeclaration[]
 }
 
 export function extractDefaultProps(schema?: Record<string, PropSchemaField>): Record<string, unknown> {

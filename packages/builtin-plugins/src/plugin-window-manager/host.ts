@@ -1,0 +1,506 @@
+import { Service, type Context } from '@deepseek-ai/cordis'
+import {
+  computeFocusBorderOverlayLayout,
+  type DesktopLayerMode,
+  type DwindleConfig,
+  type DwindleSnapshot,
+  type FocusBorderState,
+  type HyprDirection,
+  type LayoutMode,
+  type SimpleRect,
+  type SnapPreviewState,
+  type SplitAxis,
+  type WindowManagerState,
+} from '@superagent/shared'
+import {
+  WindowLayoutManager,
+  type AltTabHookEvent,
+  type LayoutStrategy,
+  type WindowManagerServiceContract,
+} from '@superagent/host-kernel'
+
+export interface WindowManagerPluginInit {
+  initialMode?: LayoutMode
+  dwindleConfig?: Partial<DwindleConfig>
+  focusBorderEnabled?: boolean
+  snapPreviewEnabled?: boolean
+}
+
+function isPersistedLayoutMode(v: string): v is LayoutMode {
+  return v === 'free' || v === 'tiling' || v === 'grid' || v === 'monocle'
+}
+
+function focusBorderEquals(a: FocusBorderState, b: FocusBorderState): boolean {
+  if (a.active !== b.active) return false
+  if (!a.active && !b.active) return true
+  if (
+    a.hwnd !== b.hwnd ||
+    Boolean(a.isMaximized) !== Boolean(b.isMaximized) ||
+    Boolean(a.dragging) !== Boolean(b.dragging) ||
+    (a.topClipDip ?? 0) !== (b.topClipDip ?? 0)
+  ) {
+    return false
+  }
+  const ar = a.rect
+  const br = b.rect
+  if (!ar && !br) return true
+  if (!ar || !br) return false
+  return ar.x === br.x && ar.y === br.y && ar.w === br.w && ar.h === br.h
+}
+
+/**
+ * Builtin host plugin providing `ctx.wm`:
+ * owns WindowLayoutManager, pluggable layout strategies, tiling hotkeys,
+ * focus border tracking, snap preview projection, and all `wm.*` RPCs.
+ */
+export class WindowManagerService extends Service implements WindowManagerServiceContract {
+  static readonly provide = 'wm'
+  static readonly inject = ['gateway', 'configPatch', 'osBridge', 'hostDeps']
+
+  private readonly ownerCtx: Context
+  private readonly state: {
+    layoutManager: WindowLayoutManager
+    tilingHotkeyDisposers: Array<() => void>
+    currentFocusBorder: FocusBorderState
+    focusBorderEnabled: boolean
+    snapPreviewEnabled: boolean
+    currentSnapActive: boolean
+    externalDragActive: boolean
+    focusBorderPollTimer: NodeJS.Timeout | null
+    focusBorderSettleTimer: NodeJS.Timeout | null
+    configSyncSeq: number
+    disposed: boolean
+  }
+
+  constructor(ctx: Context, init: WindowManagerPluginInit = {}) {
+    super(ctx, 'wm')
+    this.ownerCtx = ctx
+
+    const layoutManager = new WindowLayoutManager({
+      listWindows: () => ctx.osBridge.listOpenWindows(),
+      applyBatch: (placements) => ctx.osBridge.applyWindowRectsBatch(placements),
+      focusWindow: (hwnd) => ctx.osBridge.focusWindow(hwnd),
+      minimizeWindow: (hwnd) => ctx.osBridge.minimizeWindow(hwnd),
+      maximizeWindow: (hwnd) => ctx.osBridge.maximizeWindow(hwnd),
+      restoreWindow: (hwnd) => ctx.osBridge.restoreWindow(hwnd),
+      isWindowMaximized: (hwnd) => ctx.osBridge.isWindowMaximized(hwnd),
+      dwindleConfig: init.dwindleConfig,
+      getWorkArea: () => this.resolveWorkAreaPx(),
+      emitState: (wmState) => {
+        ctx.gateway.broadcast('wm:state', wmState)
+        this.scheduleFocusBorderSettle(60)
+        this.refreshFocusBorder()
+      },
+      emitSnapPreview: (snap) => this.handleSnapPreview(snap),
+      pinDesktopToBottom: () => ctx.hostDeps.pinDesktopToBottom?.(),
+      getDesktopHwnd: () => {
+        const win = ctx.hostDeps.getDesktopWindow?.()
+        return ctx.osBridge.getWindowHandleString(win ?? null)
+      },
+      initialMode: init.initialMode ?? 'free',
+    })
+
+    this.state = {
+      layoutManager,
+      tilingHotkeyDisposers: [],
+      currentFocusBorder: { active: false },
+      focusBorderEnabled: init.focusBorderEnabled ?? true,
+      snapPreviewEnabled: init.snapPreviewEnabled ?? true,
+      currentSnapActive: false,
+      externalDragActive: false,
+      focusBorderPollTimer: null,
+      focusBorderSettleTimer: null,
+      configSyncSeq: 0,
+      disposed: false,
+    }
+
+    this.registerRpcs()
+    ctx.on('config:patch-changed', () => {
+      void this.syncVisualPluginFlags()
+    })
+
+    ctx.effect(() => () => {
+      this.dispose()
+    }, 'plugin-window-manager:cleanup')
+  }
+
+  private resolveWorkAreaPx(): SimpleRect {
+    const provided = this.ownerCtx.hostDeps.getWorkAreaPx?.()
+    if (provided) return provided
+    return { x: 0, y: 40, w: 1280, h: 760 }
+  }
+
+  private async syncVisualPluginFlags(): Promise<void> {
+    if (this.state.disposed) return
+    const seq = ++this.state.configSyncSeq
+    const merged = await this.ownerCtx.configPatch.getMerged()
+    if (this.state.disposed || seq !== this.state.configSyncSeq) return
+    const deps = this.ownerCtx.get('hostDeps')
+    const nextFocusBorder = merged.plugins['plugin-focus-border']?.enabled !== false
+    const nextSnapPreview = merged.plugins['plugin-snap-preview']?.enabled !== false
+    this.state.focusBorderEnabled = nextFocusBorder
+    this.state.snapPreviewEnabled = nextSnapPreview
+    if (!nextFocusBorder) {
+      this.emitFocusBorder({ active: false })
+    } else {
+      this.refreshFocusBorder()
+    }
+    if (!nextSnapPreview && this.state.currentSnapActive) {
+      this.state.currentSnapActive = false
+      deps?.onSnapPreviewVisibility?.(false)
+      this.ownerCtx.get('gateway')?.broadcast('snap:preview', {
+        active: false,
+        zones: [],
+        hoveredIndex: -1,
+      } satisfies SnapPreviewState)
+    }
+  }
+
+  private handleSnapPreview(snap: SnapPreviewState): void {
+    if (!this.state.snapPreviewEnabled) {
+      if (this.state.currentSnapActive) {
+        this.state.currentSnapActive = false
+        this.ownerCtx.hostDeps.onSnapPreviewVisibility?.(false)
+        this.ownerCtx.gateway.broadcast('snap:preview', {
+          active: false,
+          zones: [],
+          hoveredIndex: -1,
+        } satisfies SnapPreviewState)
+      }
+      return
+    }
+    this.state.currentSnapActive = snap.active
+    if (snap.active) {
+      this.emitFocusBorder({ active: false })
+    }
+    this.ownerCtx.hostDeps.onSnapPreviewVisibility?.(snap.active)
+
+    const metrics = this.ownerCtx.hostDeps.getPrimaryDisplayMetrics?.()
+    const sf = metrics?.scaleFactor && metrics.scaleFactor > 0 ? metrics.scaleFactor : 1
+    const overlayPx = this.ownerCtx.hostDeps.getOverlayPhysicalBounds?.() ?? {
+      x: 0,
+      y: 0,
+      w: Math.round((metrics?.bounds.w ?? 1280) * sf),
+      h: Math.round((metrics?.bounds.h ?? 800) * sf),
+    }
+
+    const dipSnap: SnapPreviewState = {
+      ...snap,
+      zones: snap.zones.map((z) => ({
+        ...z,
+        rect: {
+          x: Math.round((z.rect.x - overlayPx.x) / sf),
+          y: Math.round((z.rect.y - overlayPx.y) / sf),
+          w: Math.round(z.rect.w / sf),
+          h: Math.round(z.rect.h / sf),
+        },
+      })),
+    }
+    this.ownerCtx.gateway.broadcast('snap:preview', dipSnap)
+  }
+
+  private emitFocusBorder(next: FocusBorderState): void {
+    if (focusBorderEquals(this.state.currentFocusBorder, next)) return
+    this.state.currentFocusBorder = next
+    this.ownerCtx.gateway.broadcast('focus:border', next)
+    this.ownerCtx.hostDeps.onFocusBorderVisibility?.(next.active)
+  }
+
+  private registerRpcs(): void {
+    const gw = this.ownerCtx.gateway
+    const deps = this.ownerCtx.hostDeps
+
+    gw.expose('wm.getState', () => this.getState())
+    gw.expose('wm.getFocusBorder', () => this.getFocusBorder())
+    gw.expose('wm.setMode', (mode: LayoutMode | string) => this.setMode(mode))
+    gw.expose('wm.relayout', () => this.relayout('manual'))
+    gw.expose('wm.toggleFloating', (hwnd: string) => this.toggleFloating(hwnd))
+    gw.expose('wm.toggleActiveFloating', () => this.toggleActiveFloating())
+    gw.expose('wm.moveFocus', (dir: HyprDirection) => this.moveFocus(dir))
+    gw.expose('wm.swapWindow', (dir: HyprDirection) => this.swapWindow(dir))
+    gw.expose('wm.toggleSplit', (hwnd?: string) => this.toggleSplit(hwnd))
+    gw.expose('wm.resizeActive', (delta: number, hwnd?: string) => this.resizeActive(Number(delta), hwnd))
+    gw.expose('wm.minimizeActive', () => this.minimizeActive())
+    gw.expose('wm.toggleMaximizeActive', () => this.toggleMaximizeActive())
+    gw.expose('wm.preselectSplit', (axis: SplitAxis | null) => this.preselectSplit(axis))
+    gw.expose('wm.getTreeSnapshot', () => this.getTreeSnapshot())
+    gw.expose('wm.updateDwindleConfig', (partial: Partial<DwindleConfig>) => this.updateDwindleConfig(partial))
+    gw.expose('wm.listStrategies', () => this.listLayoutStrategies())
+    gw.expose('wm.getDesktopLayerMode', () => deps.getDesktopLayerMode?.() ?? 'bottom-lock')
+    gw.expose('wm.setDesktopLayerMode', (mode: DesktopLayerMode) =>
+      deps.setDesktopLayerMode ? deps.setDesktopLayerMode(mode) : this.ownerCtx.osBridge.getDesktopAttachStatus()
+    )
+    gw.expose('wm.cycleDesktopLayer', () =>
+      deps.cycleDesktopLayer ? deps.cycleDesktopLayer() : this.ownerCtx.osBridge.getDesktopAttachStatus()
+    )
+  }
+
+  getMode(): LayoutMode | string {
+    return this.state.layoutManager.getMode()
+  }
+
+  getState(): WindowManagerState {
+    return this.state.layoutManager.getState()
+  }
+
+  getFocusBorder(): FocusBorderState {
+    return this.state.currentFocusBorder
+  }
+
+  async setMode(mode: LayoutMode | string): Promise<WindowManagerState> {
+    const safeMode = this.state.layoutManager.hasStrategy(mode) ? mode : 'free'
+    if (safeMode === 'tiling') {
+      this.ownerCtx.get('switcher')?.cancel()
+    }
+    const st = this.state.layoutManager.setMode(safeMode)
+    this.syncTilingHotkeys()
+    this.ownerCtx.hostDeps.refreshTrayMenu?.()
+    if (isPersistedLayoutMode(safeMode)) {
+      await this.ownerCtx.configPatch.applyPatch((p) => {
+        p.windowLayoutMode = safeMode
+        return p
+      })
+      this.ownerCtx.gateway.broadcast('shell:set-layout-mode', safeMode)
+    }
+    return st
+  }
+
+  relayout(reason = 'manual'): WindowManagerState {
+    return this.state.layoutManager.relayout(reason)
+  }
+
+  toggleFloating(hwnd: string): WindowManagerState {
+    return this.state.layoutManager.toggleFloating(hwnd)
+  }
+
+  toggleActiveFloating(): WindowManagerState {
+    return this.state.layoutManager.toggleActiveFloating()
+  }
+
+  moveFocus(dir: HyprDirection): string | null {
+    return this.state.layoutManager.moveFocus(dir)
+  }
+
+  swapWindow(dir: HyprDirection): boolean {
+    return this.state.layoutManager.swapWindow(dir)
+  }
+
+  toggleSplit(hwnd?: string): boolean {
+    return this.state.layoutManager.toggleSplit(hwnd)
+  }
+
+  resizeActive(delta: number, hwnd?: string): boolean {
+    return this.state.layoutManager.resizeActive(delta, hwnd)
+  }
+
+  minimizeActive(): boolean {
+    return this.state.layoutManager.minimizeActive()
+  }
+
+  toggleMaximizeActive(): boolean {
+    return this.state.layoutManager.toggleMaximizeActive()
+  }
+
+  preselectSplit(axis: SplitAxis | null): WindowManagerState {
+    return this.state.layoutManager.preselectSplit(axis)
+  }
+
+  getTreeSnapshot(): DwindleSnapshot {
+    return this.state.layoutManager.getTreeSnapshot()
+  }
+
+  async updateDwindleConfig(partial: Partial<DwindleConfig>): Promise<WindowManagerState> {
+    const st = this.state.layoutManager.updateDwindleConfig(partial)
+    await this.ownerCtx.configPatch.applyPatch((p) => {
+      p.dwindle = { ...(p.dwindle ?? {}), ...partial }
+      return p
+    })
+    return st
+  }
+
+  registerLayoutStrategy(strategy: LayoutStrategy): void {
+    this.state.layoutManager.registerStrategy(strategy)
+  }
+
+  unregisterLayoutStrategy(id: string): boolean {
+    return this.state.layoutManager.unregisterStrategy(id)
+  }
+
+  listLayoutStrategies(): Array<{ id: string; label: string }> {
+    return this.state.layoutManager.listStrategies()
+  }
+
+  suppressEventsFor(ms: number): void {
+    this.state.layoutManager.suppressEventsFor(ms)
+  }
+
+  handleWinEvent(ev: AltTabHookEvent): void {
+    this.state.layoutManager.handleWinEvent(ev)
+  }
+
+  clearTilingHotkeys(): void {
+    this.ownerCtx.osBridge.setTilingWinHotkeysEnabled(false)
+    while (this.state.tilingHotkeyDisposers.length > 0) {
+      const dispose = this.state.tilingHotkeyDisposers.pop()
+      try {
+        dispose?.()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  syncTilingHotkeys(): void {
+    this.clearTilingHotkeys()
+    const deps = this.ownerCtx.hostDeps
+    if (this.getMode() !== 'tiling' || deps.isSmokeTest || deps.isPanicActive?.()) return
+    const osb = this.ownerCtx.osBridge
+    const wm = this.state.layoutManager
+
+    const bindings: Array<[string, () => void]> = [
+      ['Alt+H', () => wm.moveFocus('l')],
+      ['Alt+J', () => wm.moveFocus('d')],
+      ['Alt+K', () => wm.moveFocus('u')],
+      ['Alt+L', () => wm.moveFocus('r')],
+      ['Alt+Shift+H', () => wm.swapWindow('l')],
+      ['Alt+Shift+J', () => wm.swapWindow('d')],
+      ['Alt+Shift+K', () => wm.swapWindow('u')],
+      ['Alt+Shift+L', () => wm.swapWindow('r')],
+      ['Alt+R', () => wm.toggleSplit()],
+      ['Alt+Shift+F', () => wm.toggleActiveFloating()],
+      ['Alt+=', () => wm.resizeActive(0.05)],
+      ['Alt+-', () => wm.resizeActive(-0.05)],
+    ]
+    if (process.platform === 'win32') {
+      osb.setTilingWinHotkeysEnabled(true)
+    } else {
+      bindings.push(
+        ['Super+Left', () => wm.moveFocus('l')],
+        ['Super+Right', () => wm.moveFocus('r')],
+        ['Super+Up', () => wm.moveFocus('u')],
+        ['Super+Down', () => wm.moveFocus('d')],
+        ['CommandOrControl+Super+Left', () => wm.swapWindow('l')],
+        ['CommandOrControl+Super+Right', () => wm.swapWindow('r')],
+        ['CommandOrControl+Super+Up', () => wm.swapWindow('u')],
+        ['CommandOrControl+Super+Down', () => wm.swapWindow('d')],
+        ['Super+N', () => wm.minimizeActive()],
+        ['Super+M', () => wm.toggleMaximizeActive()]
+      )
+    }
+    for (const [accel, fn] of bindings) {
+      this.state.tilingHotkeyDisposers.push(osb.registerHotkey(accel, fn))
+    }
+  }
+
+  refreshFocusBorder(): void {
+    if (this.state.disposed) return
+    const deps = this.ownerCtx.get('hostDeps')
+    if (!deps) return
+    if (
+      !this.state.focusBorderEnabled ||
+      deps.isSmokeTest ||
+      deps.isLivenessTest ||
+      deps.isPanicActive?.() ||
+      deps.getActiveOverlayView?.() ||
+      this.state.currentSnapActive ||
+      process.platform !== 'win32'
+    ) {
+      this.emitFocusBorder({ active: false })
+      return
+    }
+    const frame = this.ownerCtx.osBridge.getFocusedWindowFrame()
+    if (!frame) {
+      this.emitFocusBorder({ active: false })
+      return
+    }
+    const metrics = deps.getPrimaryDisplayMetrics?.()
+    if (!metrics) {
+      this.emitFocusBorder({ active: false })
+      return
+    }
+    const sf = metrics.scaleFactor || 1
+    const overlayPx = deps.getOverlayPhysicalBounds?.() ?? {
+      x: Math.round(metrics.bounds.x * sf),
+      y: Math.round(metrics.bounds.y * sf),
+      w: Math.round(metrics.bounds.w * sf),
+      h: Math.round(metrics.bounds.h * sf),
+    }
+    const layout = computeFocusBorderOverlayLayout(
+      frame.rectPx,
+      metrics.bounds,
+      overlayPx,
+      sf,
+      deps.topbarHeight ?? 40
+    )
+    if (!layout) {
+      this.emitFocusBorder({ active: false })
+      return
+    }
+    this.emitFocusBorder({
+      active: true,
+      hwnd: frame.hwnd,
+      rect: layout.rect,
+      topClipDip: layout.topClipDip,
+      isMaximized: frame.isMaximized,
+      dragging: this.state.externalDragActive,
+    })
+  }
+
+  scheduleFocusBorderSettle(delayMs = 70): void {
+    if (this.state.focusBorderSettleTimer) {
+      clearTimeout(this.state.focusBorderSettleTimer)
+    }
+    this.state.focusBorderSettleTimer = setTimeout(() => {
+      this.state.focusBorderSettleTimer = null
+      this.refreshFocusBorder()
+    }, delayMs)
+  }
+
+  clearFocusBorderWatch(): void {
+    if (this.state.focusBorderPollTimer) {
+      clearInterval(this.state.focusBorderPollTimer)
+      this.state.focusBorderPollTimer = null
+    }
+    if (this.state.focusBorderSettleTimer) {
+      clearTimeout(this.state.focusBorderSettleTimer)
+      this.state.focusBorderSettleTimer = null
+    }
+    this.state.externalDragActive = false
+    this.state.currentFocusBorder = { active: false }
+    this.ownerCtx.hostDeps.onFocusBorderVisibility?.(false)
+  }
+
+  clearFocusBorderOverlay(): void {
+    this.emitFocusBorder({ active: false })
+  }
+
+  startFocusBorderWatch(): void {
+    const deps = this.ownerCtx.hostDeps
+    if (process.platform !== 'win32' || deps.isSmokeTest || deps.isLivenessTest || deps.isPanicActive?.()) {
+      return
+    }
+    if (this.state.focusBorderPollTimer) {
+      clearInterval(this.state.focusBorderPollTimer)
+    }
+    this.state.focusBorderPollTimer = setInterval(() => {
+      this.refreshFocusBorder()
+    }, 200)
+    this.state.focusBorderPollTimer.unref?.()
+    this.refreshFocusBorder()
+  }
+
+  setExternalDragActive(active: boolean): void {
+    this.state.externalDragActive = active
+  }
+
+  suspend(): void {
+    this.clearFocusBorderWatch()
+    this.clearTilingHotkeys()
+    this.state.layoutManager.dispose()
+  }
+
+  dispose(): void {
+    this.state.disposed = true
+    this.suspend()
+  }
+}

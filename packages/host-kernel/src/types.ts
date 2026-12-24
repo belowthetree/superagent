@@ -4,21 +4,35 @@ import type {
   AiModifyRequest,
   AiPipelineResult,
   AiRepairRequest,
+  DesktopAttachStatus,
   DesktopInspectSnapshot,
+  DesktopLayerMode,
   DeskPluginManifest,
+  DwindleConfig,
+  DwindleSnapshot,
+  FocusBorderState,
+  HyprDirection,
+  LayoutMode,
   LlmMessage,
   LlmProviderConfig,
   PluginRect,
   RecoverySnapshot,
+  SimpleRect,
+  SplitAxis,
+  TaskbarMode,
   ThemeTokens,
+  WindowManagerState,
+  WindowSwitcherState,
 } from '@superagent/shared'
 import type { IpcGatewayService } from './services/ipc-gateway'
 import type { ConfigPatchService } from './services/config-patch'
 import type { PluginProtocolService } from './services/protocol'
 import type { JitCompilerService } from './services/jit-compiler'
 import type { SandboxHostService } from './services/sandbox-host'
-import type { OSBridgeService } from './services/os-bridge'
+import type { AltTabHookEvent, OSBridgeService } from './services/os-bridge'
 import type { InspectHostService } from './services/inspect-host'
+import type { LayoutStrategy } from './services/window-layout-manager'
+import type { SwitcherNavDir } from './services/window-switcher'
 
 export interface LlmServiceContract {
   chat(messages: LlmMessage[], options?: { temperature?: number }): Promise<string>
@@ -35,6 +49,55 @@ export interface AiCreatorServiceContract {
   getPluginSource(pluginId: string): Promise<{ manifest: DeskPluginManifest; sourceTsx: string; hostJs?: string } | null>
 }
 
+export interface WindowManagerServiceContract {
+  getMode(): LayoutMode | string
+  getState(): WindowManagerState
+  getFocusBorder(): FocusBorderState
+  setMode(mode: LayoutMode | string): Promise<WindowManagerState>
+  relayout(reason?: string): WindowManagerState
+  toggleFloating(hwnd: string): WindowManagerState
+  toggleActiveFloating(): WindowManagerState
+  moveFocus(dir: HyprDirection): string | null
+  swapWindow(dir: HyprDirection): boolean
+  toggleSplit(hwnd?: string): boolean
+  resizeActive(delta: number, hwnd?: string): boolean
+  minimizeActive(): boolean
+  toggleMaximizeActive(): boolean
+  preselectSplit(axis: SplitAxis | null): WindowManagerState
+  getTreeSnapshot(): DwindleSnapshot
+  updateDwindleConfig(partial: Partial<DwindleConfig>): Promise<WindowManagerState>
+  registerLayoutStrategy(strategy: LayoutStrategy): void
+  unregisterLayoutStrategy(id: string): boolean
+  listLayoutStrategies(): Array<{ id: string; label: string }>
+  suppressEventsFor(ms: number): void
+  handleWinEvent(ev: AltTabHookEvent): void
+  syncTilingHotkeys(): void
+  clearTilingHotkeys(): void
+  refreshFocusBorder(): void
+  scheduleFocusBorderSettle(delayMs?: number): void
+  startFocusBorderWatch(): void
+  clearFocusBorderWatch(): void
+  clearFocusBorderOverlay(): void
+  setExternalDragActive(active: boolean): void
+  suspend(): void
+  dispose(): void
+}
+
+export interface WindowSwitcherServiceContract {
+  openManual(): Promise<WindowSwitcherState | false>
+  openSticky(shift?: boolean): Promise<WindowSwitcherState | false>
+  onAltTab(shift: boolean): Promise<WindowSwitcherState | false>
+  onNav(dir: SwitcherNavDir): WindowSwitcherState
+  onAltRelease(): boolean
+  confirm(): boolean
+  select(hwnd: string): boolean
+  hover(index: number): void
+  closeSelectedWindow(): boolean
+  closeWindow(hwnd: string): boolean
+  cancel(): void
+  getState(): WindowSwitcherState
+}
+
 export interface HostRuntimeDeps {
   userdataDir: string
   repoRoot: string
@@ -42,11 +105,23 @@ export interface HostRuntimeDeps {
   tier2WorkerPath?: string
   sandboxPreloadPath?: string
   nativeHookPath?: string
+  isSmokeTest?: boolean
+  isLivenessTest?: boolean
+  isPanicActive?: () => boolean
+  topbarHeight?: number
+  hostVersion?: string
+  sdkProtocolVersion?: number
+  trustedPublicKeys?: Record<string, string>
   getDesktopWindow?: () => Electron.BrowserWindow | null
   getTopbarWindow?: () => Electron.BrowserWindow | null
   getOverlayWindow?: () => Electron.BrowserWindow | null
   getAllWindows?: () => Electron.BrowserWindow[]
-  toggleOverlayView?: (view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null, targetPluginId?: string) => void
+  toggleOverlayView?: (
+    view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null,
+    targetPluginId?: string,
+    opts?: { focus?: boolean }
+  ) => void
+  getActiveOverlayView?: () => 'launcher' | 'ai-creator' | 'switcher' | 'health' | null
   toggleEditMode?: () => void
   openRecovery?: (snapshot: RecoverySnapshot) => void
   getRecoverySnapshot?: () => RecoverySnapshot | null
@@ -54,6 +129,17 @@ export interface HostRuntimeDeps {
   exitPanicMode?: () => void
   getCurrentTheme?: () => ThemeTokens
   getOccupiedRects?: () => Array<{ id: string; rect: PluginRect }>
+  getDesktopLayerMode?: () => DesktopLayerMode
+  setDesktopLayerMode?: (mode: DesktopLayerMode) => Promise<DesktopAttachStatus>
+  cycleDesktopLayer?: () => Promise<DesktopAttachStatus>
+  getTaskbarMode?: () => TaskbarMode
+  getWorkAreaPx?: () => SimpleRect
+  getPrimaryDisplayMetrics?: () => { bounds: SimpleRect; scaleFactor: number }
+  getOverlayPhysicalBounds?: () => SimpleRect
+  onSnapPreviewVisibility?: (active: boolean) => void
+  onFocusBorderVisibility?: (active: boolean) => void
+  pinDesktopToBottom?: () => void
+  refreshTrayMenu?: () => void
   autoGrantPermissions?: boolean
 }
 
@@ -71,6 +157,8 @@ declare module '@deepseek-ai/cordis' {
     inspectHost: InspectHostService
     llm: LlmServiceContract
     aiCreator: AiCreatorServiceContract
+    wm: WindowManagerServiceContract
+    switcher: WindowSwitcherServiceContract
   }
 
   interface Events {

@@ -2,9 +2,39 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import { isValidPluginId, type DeskPluginManifest } from '@superagent/shared'
+import {
+  isValidAssetRelPath,
+  isValidPluginId,
+  normalizeAssetRelPath,
+  type DeskPluginManifest,
+} from '@superagent/shared'
 import { writeAtomic } from './config-patch'
 import '../types'
+
+async function writeAtomicBinary(filePath: string, data: Buffer): Promise<void> {
+  await fsp.mkdir(path.dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+  await fsp.writeFile(tmpPath, data)
+  await fsp.rename(tmpPath, filePath)
+}
+
+async function readAssetsRecursive(rootDir: string, curDir = rootDir, out: Record<string, string> = {}): Promise<Record<string, string>> {
+  if (!fs.existsSync(curDir)) return out
+  const entries = await fsp.readdir(curDir, { withFileTypes: true })
+  for (const entry of entries) {
+    const full = path.join(curDir, entry.name)
+    if (entry.isDirectory()) {
+      await readAssetsRecursive(rootDir, full, out)
+    } else if (entry.isFile()) {
+      const rel = path.relative(rootDir, full).split(path.sep).join('/')
+      if (isValidAssetRelPath(rel)) {
+        const buf = await fsp.readFile(full)
+        out[rel] = buf.toString('base64')
+      }
+    }
+  }
+  return out
+}
 
 export interface VirtualAsset {
   data: Uint8Array | string
@@ -34,6 +64,10 @@ const MIME_BY_EXT: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.wasm': 'application/wasm',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
   '.txt': 'text/plain; charset=utf-8',
 }
 
@@ -301,8 +335,18 @@ export class PluginProtocolService extends Service {
     bucket.set(fileName.replace(/^\/+/, ''), asset)
   }
 
-  setVirtualPlugin(pluginId: string, assets: { manifest?: DeskPluginManifest; bundleJs: string; indexHtml?: string; sourceTsx?: string }): void {
+  setVirtualPlugin(
+    pluginId: string,
+    assets: {
+      manifest?: DeskPluginManifest
+      bundleJs: string
+      indexHtml?: string
+      sourceTsx?: string
+      assets?: Record<string, string>
+    }
+  ): void {
     if (!isValidPluginId(pluginId)) throw new Error(`Invalid pluginId: ${pluginId}`)
+    this.virtualAssets.delete(pluginId)
     this.setVirtualAsset(pluginId, 'bundle.js', {
       data: assets.bundleJs,
       mimeType: 'application/javascript; charset=utf-8',
@@ -323,6 +367,24 @@ export class PluginProtocolService extends Service {
         mimeType: 'text/plain; charset=utf-8',
       })
     }
+    if (assets.assets) {
+      const seenAssets = new Set<string>()
+      for (const [rawKey, b64] of Object.entries(assets.assets)) {
+        const normKey = normalizeAssetRelPath(rawKey)
+        if (!isValidAssetRelPath(normKey)) {
+          throw new Error(`Invalid plugin asset path: ${rawKey}`)
+        }
+        if (seenAssets.has(normKey)) {
+          throw new Error(`Duplicate normalized plugin asset path: ${normKey}`)
+        }
+        seenAssets.add(normKey)
+        const bytes = Buffer.from(b64, 'base64')
+        this.setVirtualAsset(pluginId, `assets/${normKey}`, {
+          data: new Uint8Array(bytes),
+          mimeType: guessMime(normKey),
+        })
+      }
+    }
   }
 
   clearVirtualPlugin(pluginId: string): void {
@@ -335,22 +397,81 @@ export class PluginProtocolService extends Service {
 
   async commitPluginToDisk(
     pluginId: string,
-    payload: { manifest: DeskPluginManifest; sourceTsx: string; bundleJs: string; hostJs?: string }
+    payload: {
+      manifest: DeskPluginManifest
+      sourceTsx: string
+      bundleJs: string
+      hostJs?: string
+      hostCjs?: string
+      assets?: Record<string, string>
+    }
   ): Promise<string> {
     if (!isValidPluginId(pluginId)) throw new Error(`Invalid pluginId: ${pluginId}`)
+    await fsp.mkdir(this.dynamicPluginsDir, { recursive: true })
     const pluginDir = path.join(this.dynamicPluginsDir, pluginId)
-    await fsp.mkdir(pluginDir, { recursive: true })
-    await writeAtomic(path.join(pluginDir, 'manifest.json'), JSON.stringify(payload.manifest, null, 2))
-    await writeAtomic(path.join(pluginDir, 'source.tsx'), payload.sourceTsx)
-    await writeAtomic(path.join(pluginDir, 'bundle.js'), payload.bundleJs)
-    if (payload.hostJs) {
-      await writeAtomic(path.join(pluginDir, 'host.js'), payload.hostJs)
+    const stamp = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`
+    const stagingDir = path.join(this.dynamicPluginsDir, `.staging-${pluginId}-${stamp}`)
+    const backupDir = path.join(this.dynamicPluginsDir, `.prev-${pluginId}-${stamp}`)
+
+    try {
+      await fsp.mkdir(stagingDir, { recursive: true })
+      await writeAtomic(path.join(stagingDir, 'manifest.json'), JSON.stringify(payload.manifest, null, 2))
+      if (payload.sourceTsx) {
+        await writeAtomic(path.join(stagingDir, 'source.tsx'), payload.sourceTsx)
+      }
+      await writeAtomic(path.join(stagingDir, 'bundle.js'), payload.bundleJs)
+      if (payload.hostJs) {
+        await writeAtomic(path.join(stagingDir, 'host.js'), payload.hostJs)
+      }
+      if (payload.hostCjs) {
+        await writeAtomic(path.join(stagingDir, 'host.cjs'), payload.hostCjs)
+      }
+      if (payload.assets) {
+        const assetsRoot = path.resolve(stagingDir, 'assets')
+        const seenAssets = new Set<string>()
+        for (const [rawKey, b64] of Object.entries(payload.assets)) {
+          const normKey = normalizeAssetRelPath(rawKey)
+          if (!isValidAssetRelPath(normKey)) {
+            throw new Error(`Invalid plugin asset path: ${rawKey}`)
+          }
+          if (seenAssets.has(normKey)) {
+            throw new Error(`Duplicate normalized plugin asset path: ${normKey}`)
+          }
+          seenAssets.add(normKey)
+          const target = path.resolve(assetsRoot, normKey)
+          if (!target.startsWith(assetsRoot + path.sep)) {
+            throw new Error(`Asset path escapes staging directory: ${rawKey}`)
+          }
+          await writeAtomicBinary(target, Buffer.from(b64, 'base64'))
+        }
+      }
+
+      const hadExisting = fs.existsSync(pluginDir)
+      if (hadExisting) {
+        await fsp.rename(pluginDir, backupDir)
+      }
+      try {
+        await fsp.rename(stagingDir, pluginDir)
+      } catch (err) {
+        if (hadExisting && fs.existsSync(backupDir)) {
+          await fsp.rename(backupDir, pluginDir).catch(() => undefined)
+        }
+        throw err
+      }
+      if (hadExisting && fs.existsSync(backupDir)) {
+        await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    } catch (err) {
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+      throw err
     }
+
     // Keep virtual memory copy in sync as well
     this.setVirtualPlugin(pluginId, {
       manifest: payload.manifest,
       bundleJs: payload.bundleJs,
       sourceTsx: payload.sourceTsx,
+      assets: payload.assets,
     })
     return pluginDir
   }
@@ -360,6 +481,8 @@ export class PluginProtocolService extends Service {
     sourceTsx: string
     bundleJs: string
     hostJs?: string
+    hostCjs?: string
+    assets?: Record<string, string>
   } | null> {
     if (!isValidPluginId(pluginId)) return null
     const pluginDir = path.join(this.dynamicPluginsDir, pluginId)
@@ -375,7 +498,13 @@ export class PluginProtocolService extends Service {
     const hostJs = fs.existsSync(path.join(pluginDir, 'host.js'))
       ? await fsp.readFile(path.join(pluginDir, 'host.js'), 'utf8')
       : undefined
-    return { manifest, sourceTsx, bundleJs, hostJs }
+    const hostCjs = fs.existsSync(path.join(pluginDir, 'host.cjs'))
+      ? await fsp.readFile(path.join(pluginDir, 'host.cjs'), 'utf8')
+      : undefined
+    const assetsDir = path.join(pluginDir, 'assets')
+    const assetsMap = fs.existsSync(assetsDir) ? await readAssetsRecursive(assetsDir) : {}
+    const assets = Object.keys(assetsMap).length > 0 ? assetsMap : undefined
+    return { manifest, sourceTsx, bundleJs, hostJs, hostCjs, assets }
   }
 
   async resolveRequest(urlStr: string): Promise<ProtocolResolvedResponse> {

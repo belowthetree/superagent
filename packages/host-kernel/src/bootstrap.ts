@@ -17,18 +17,13 @@ import {
 } from 'electron'
 import { Context } from '@deepseek-ai/cordis'
 import {
+  DEFAULT_HOST_VERSION,
+  HOST_SDK_PROTOCOL_VERSION,
   THEME_PRESETS,
-  computeFocusBorderOverlayLayout,
   type DesktopLayerMode,
-  type DwindleConfig,
-  type FocusBorderState,
-  type HyprDirection,
-  type LayoutMode,
   type PluginRect,
   type RecoverySnapshot,
   type SimpleRect,
-  type SnapPreviewState,
-  type SplitAxis,
   type TaskbarMode,
   type ThemeTokens,
 } from '@superagent/shared'
@@ -39,8 +34,6 @@ import { PluginProtocolService } from './services/protocol'
 import { JitCompilerService } from './services/jit-compiler'
 import { SandboxHostService } from './services/sandbox-host'
 import { OSBridgeService } from './services/os-bridge'
-import { WindowSwitcherController } from './services/window-switcher'
-import { WindowLayoutManager } from './services/window-layout-manager'
 import { InspectHostService } from './services/inspect-host'
 import type { HostRuntimeDeps } from './types'
 
@@ -105,73 +98,60 @@ let taskbarMode: TaskbarMode = 'immersive'
 let winDTakeover = true
 let shutdownCleaned = false
 let currentSnapActive = false
-let currentFocusBorder: FocusBorderState = { active: false }
-let focusBorderPollTimer: NodeJS.Timeout | null = null
-let focusBorderSettleTimer: NodeJS.Timeout | null = null
-let externalDragActive = false
+let currentFocusBorderActive = false
 let passiveOverlayVisible = false
 let isQuitting = false
-let switcherController: WindowSwitcherController | null = null
-let layoutManager: WindowLayoutManager | null = null
-let tilingHotkeyDisposers: Array<() => void> = []
+let shellPluginEnabled: Record<string, boolean> = {}
+let shellConfigSyncSeq = 0
 
-function isValidLayoutMode(v: unknown): v is LayoutMode {
-  return v === 'free' || v === 'tiling' || v === 'grid' || v === 'monocle'
+function isShellPluginEnabled(pluginId: string): boolean {
+  return shellPluginEnabled[pluginId] !== false
 }
 
-function clearTilingHotkeys(osbOverride?: OSBridgeService): void {
-  const osb = osbOverride ?? hostCtx?.get('osBridge')
-  osb?.setTilingWinHotkeysEnabled(false)
-  while (tilingHotkeyDisposers.length > 0) {
-    const dispose = tilingHotkeyDisposers.pop()
-    try {
-      dispose?.()
-    } catch {
-      // ignore
-    }
+function isOverlayViewAllowed(view: 'launcher' | 'ai-creator' | 'switcher' | 'health'): boolean {
+  if (view === 'launcher') return isShellPluginEnabled('plugin-launcher')
+  if (view === 'ai-creator') return isShellPluginEnabled('plugin-ai-creator')
+  if (view === 'switcher') {
+    return isShellPluginEnabled('plugin-window-switcher') && Boolean(hostCtx?.get('switcher'))
   }
+  return true
 }
 
-function syncTilingHotkeys(mode: LayoutMode, osbOverride?: OSBridgeService): void {
-  clearTilingHotkeys(osbOverride)
-  if (mode !== 'tiling' || isSmokeTest || panicActive) return
-  const osb = osbOverride ?? hostCtx?.get('osBridge')
-  const wm = layoutManager
-  if (!osb || !wm) return
+function syncShellPluginFlags(): void {
+  const ctx = hostCtx
+  const cfg = ctx?.get('configPatch')
+  if (!ctx || !cfg) return
+  const seq = ++shellConfigSyncSeq
+  void cfg
+    .getMerged()
+    .then((merged) => {
+      if (seq !== shellConfigSyncSeq || hostCtx !== ctx) return
+      const prevStatusbarEnabled = isShellPluginEnabled('plugin-statusbar')
+      const nextMap: Record<string, boolean> = {}
+      for (const [id, entry] of Object.entries(merged.plugins ?? {})) {
+        nextMap[id] = Boolean(entry.enabled)
+      }
+      shellPluginEnabled = nextMap
 
-  const bindings: Array<[string, () => void]> = [
-    ['Alt+H', () => wm.moveFocus('l')],
-    ['Alt+J', () => wm.moveFocus('d')],
-    ['Alt+K', () => wm.moveFocus('u')],
-    ['Alt+L', () => wm.moveFocus('r')],
-    ['Alt+Shift+H', () => wm.swapWindow('l')],
-    ['Alt+Shift+J', () => wm.swapWindow('d')],
-    ['Alt+Shift+K', () => wm.swapWindow('u')],
-    ['Alt+Shift+L', () => wm.swapWindow('r')],
-    ['Alt+R', () => wm.toggleSplit()],
-    ['Alt+Shift+F', () => wm.toggleActiveFloating()],
-    ['Alt+=', () => wm.resizeActive(0.05)],
-    ['Alt+-', () => wm.resizeActive(-0.05)],
-  ]
-  if (process.platform === 'win32') {
-    osb.setTilingWinHotkeysEnabled(true)
-  } else {
-    bindings.push(
-      ['Super+Left', () => wm.moveFocus('l')],
-      ['Super+Right', () => wm.moveFocus('r')],
-      ['Super+Up', () => wm.moveFocus('u')],
-      ['Super+Down', () => wm.moveFocus('d')],
-      ['CommandOrControl+Super+Left', () => wm.swapWindow('l')],
-      ['CommandOrControl+Super+Right', () => wm.swapWindow('r')],
-      ['CommandOrControl+Super+Up', () => wm.swapWindow('u')],
-      ['CommandOrControl+Super+Down', () => wm.swapWindow('d')],
-      ['Super+N', () => wm.minimizeActive()],
-      ['Super+M', () => wm.toggleMaximizeActive()]
-    )
-  }
-  for (const [accel, fn] of bindings) {
-    tilingHotkeyDisposers.push(osb.registerHotkey(accel, fn))
-  }
+      if (activeOverlayView && !isOverlayViewAllowed(activeOverlayView)) {
+        toggleOverlayView(null)
+      }
+      if (!isShellPluginEnabled('plugin-window-switcher')) {
+        ctx.get('switcher')?.cancel()
+      }
+
+      const nextStatusbarEnabled = isShellPluginEnabled('plugin-statusbar')
+      if (prevStatusbarEnabled !== nextStatusbarEnabled && topbarWindow && !topbarWindow.isDestroyed()) {
+        if (!nextStatusbarEnabled) {
+          ctx.get('osBridge')?.unregisterTopAppBar()
+          topbarWindow.hide()
+        } else if (!isSmokeTest && !panicActive) {
+          topbarWindow.showInactive()
+          syncTopbarAppBar(topbarWindow, false)
+        }
+      }
+    })
+    .catch(() => undefined)
 }
 
 function loadWindowUrl(win: BrowserWindow, role: 'desktop' | 'topbar' | 'overlay' | 'recovery'): void {
@@ -357,6 +337,16 @@ function createTopbarWindow(): BrowserWindow {
   if (!isSmokeTest) {
     win.once('ready-to-show', () => {
       if (!win.isDestroyed() && !panicActive) {
+        if (!isShellPluginEnabled('plugin-statusbar')) {
+          void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
+            if (win.isDestroyed() || panicActive) return
+            const wm = hostCtx?.get('wm')
+            if (!isLivenessTest && wm && wm.getMode() !== 'free') {
+              wm.relayout('startup')
+            }
+          })
+          return
+        }
         // Show FIRST and let ShowWindow unwind before registering AppBar & SetWindowPos
         win.showInactive()
         if (topbarSyncTimer) clearTimeout(topbarSyncTimer)
@@ -367,14 +357,15 @@ function createTopbarWindow(): BrowserWindow {
             // Release Windows bottom taskbar FIRST (ABS_AUTOHIDE + SW_HIDE), then register top AppBar
             await applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
             if (win.isDestroyed() || panicActive) return
+            const wm = hostCtx?.get('wm')
             const willApplyStartupLayout = Boolean(
-              !isLivenessTest && layoutManager && layoutManager.getMode() !== 'free'
+              !isLivenessTest && wm && wm.getMode() !== 'free'
             )
             syncTopbarAppBar(win, !willApplyStartupLayout)
             scheduleEnforceTopbar(250)
             schedulePinDesktopBottom(250)
-            if (willApplyStartupLayout && layoutManager) {
-              layoutManager.relayout('startup')
+            if (willApplyStartupLayout && wm) {
+              wm.relayout('startup')
             }
           })()
         }, 40)
@@ -434,12 +425,12 @@ function createOverlayWindow(): BrowserWindow {
   win.setIgnoreMouseEvents(true, { forward: true })
   win.on('move', () => {
     if (!panicActive && !isSmokeTest && !isLivenessTest) {
-      refreshFocusBorder()
+      hostCtx?.get('wm')?.refreshFocusBorder()
     }
   })
   win.on('resize', () => {
     if (!panicActive && !isSmokeTest && !isLivenessTest) {
-      refreshFocusBorder()
+      hostCtx?.get('wm')?.refreshFocusBorder()
     }
   })
   win.on('closed', () => {
@@ -460,12 +451,12 @@ function syncPassiveOverlayVisibility(): void {
   ) {
     return
   }
-  const shouldShow = currentSnapActive || currentFocusBorder.active
+  const shouldShow = currentSnapActive || currentFocusBorderActive
   if (shouldShow && !passiveOverlayVisible) {
     passiveOverlayVisible = true
     overlayWindow.setIgnoreMouseEvents(true, { forward: false })
     overlayWindow.showInactive()
-    scheduleFocusBorderSettle(20)
+    hostCtx?.get('wm')?.scheduleFocusBorderSettle(20)
   } else if (!shouldShow && passiveOverlayVisible) {
     passiveOverlayVisible = false
     overlayWindow.hide()
@@ -485,109 +476,6 @@ function getOverlayPhysicalBounds(osb: OSBridgeService): SimpleRect {
     w: Math.round(d.bounds.width * sf),
     h: Math.round(d.bounds.height * sf),
   }
-}
-
-function focusBorderEquals(a: FocusBorderState, b: FocusBorderState): boolean {
-  if (a.active !== b.active) return false
-  if (!a.active && !b.active) return true
-  if (
-    a.hwnd !== b.hwnd ||
-    Boolean(a.isMaximized) !== Boolean(b.isMaximized) ||
-    Boolean(a.dragging) !== Boolean(b.dragging) ||
-    (a.topClipDip ?? 0) !== (b.topClipDip ?? 0)
-  ) {
-    return false
-  }
-  const ar = a.rect
-  const br = b.rect
-  if (!ar && !br) return true
-  if (!ar || !br) return false
-  return ar.x === br.x && ar.y === br.y && ar.w === br.w && ar.h === br.h
-}
-
-function emitFocusBorder(next: FocusBorderState): void {
-  if (focusBorderEquals(currentFocusBorder, next)) return
-  currentFocusBorder = next
-  hostCtx?.get('gateway')?.broadcast('focus:border', next)
-  syncPassiveOverlayVisibility()
-}
-
-function refreshFocusBorder(osbOverride?: OSBridgeService): void {
-  if (
-    isSmokeTest ||
-    isLivenessTest ||
-    panicActive ||
-    activeOverlayView ||
-    currentSnapActive ||
-    process.platform !== 'win32'
-  ) {
-    emitFocusBorder({ active: false })
-    return
-  }
-  const osb = osbOverride ?? hostCtx?.get('osBridge')
-  if (!osb) {
-    emitFocusBorder({ active: false })
-    return
-  }
-  const frame = osb.getFocusedWindowFrame()
-  if (!frame) {
-    emitFocusBorder({ active: false })
-    return
-  }
-  const display = screen.getPrimaryDisplay()
-  const sf = display.scaleFactor || 1
-  const dispBounds = {
-    x: display.bounds.x,
-    y: display.bounds.y,
-    w: display.bounds.width,
-    h: display.bounds.height,
-  }
-  const overlayPx = getOverlayPhysicalBounds(osb)
-  const layout = computeFocusBorderOverlayLayout(frame.rectPx, dispBounds, overlayPx, sf, TOPBAR_HEIGHT)
-  if (!layout) {
-    emitFocusBorder({ active: false })
-    return
-  }
-  emitFocusBorder({
-    active: true,
-    hwnd: frame.hwnd,
-    rect: layout.rect,
-    topClipDip: layout.topClipDip,
-    isMaximized: frame.isMaximized,
-    dragging: externalDragActive,
-  })
-}
-
-function scheduleFocusBorderSettle(delayMs = 70, osbOverride?: OSBridgeService): void {
-  if (focusBorderSettleTimer) clearTimeout(focusBorderSettleTimer)
-  focusBorderSettleTimer = setTimeout(() => {
-    focusBorderSettleTimer = null
-    refreshFocusBorder(osbOverride)
-  }, delayMs)
-}
-
-function clearFocusBorderWatch(): void {
-  if (focusBorderPollTimer) {
-    clearInterval(focusBorderPollTimer)
-    focusBorderPollTimer = null
-  }
-  if (focusBorderSettleTimer) {
-    clearTimeout(focusBorderSettleTimer)
-    focusBorderSettleTimer = null
-  }
-  externalDragActive = false
-  currentFocusBorder = { active: false }
-  passiveOverlayVisible = false
-}
-
-function startFocusBorderWatch(osbOverride?: OSBridgeService): void {
-  if (process.platform !== 'win32' || isSmokeTest || isLivenessTest || panicActive) return
-  if (focusBorderPollTimer) clearInterval(focusBorderPollTimer)
-  focusBorderPollTimer = setInterval(() => {
-    refreshFocusBorder(osbOverride)
-  }, 200)
-  focusBorderPollTimer.unref?.()
-  refreshFocusBorder(osbOverride)
 }
 
 function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
@@ -621,14 +509,6 @@ function setOverlayInteractive(interactive: boolean, shouldFocus = true): void {
   }
 }
 
-function applySnapOverlayVisibility(snap: SnapPreviewState): void {
-  currentSnapActive = snap.active
-  if (snap.active) {
-    emitFocusBorder({ active: false })
-  }
-  syncPassiveOverlayVisibility()
-}
-
 function toggleOverlayView(
   view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null,
   targetPluginId?: string,
@@ -639,12 +519,13 @@ function toggleOverlayView(
   if (view === null) {
     setOverlayInteractive(false)
     syncPassiveOverlayVisibility()
-    scheduleFocusBorderSettle(50)
+    hostCtx?.get('wm')?.scheduleFocusBorderSettle(50)
     hostCtx?.get('gateway')?.broadcast('overlay:view', { view: null, targetPluginId })
     return
   }
+  if (!isOverlayViewAllowed(view)) return
   passiveOverlayVisible = false
-  emitFocusBorder({ active: false })
+  hostCtx?.get('wm')?.clearFocusBorderOverlay()
   setOverlayInteractive(true, opts?.focus ?? true)
   hostCtx?.get('gateway')?.broadcast('overlay:view', { view, targetPluginId })
 }
@@ -718,13 +599,14 @@ function activatePanicHatch(): void {
   console.warn('[bootstrap] PANIC HATCH activated (Ctrl+Alt+Shift+Esc)')
   try {
     clearWindowGuardTimers()
-    clearFocusBorderWatch()
-    clearTilingHotkeys()
+    currentSnapActive = false
+    currentFocusBorderActive = false
+    passiveOverlayVisible = false
+    hostCtx?.get('wm')?.suspend()
+    hostCtx?.get('switcher')?.cancel()
     hostCtx?.get('osBridge')?.unregisterTopAppBar()
     hostCtx?.get('osBridge')?.restoreTaskbarOnExit()
     hostCtx?.get('osBridge')?.stopAltTabHook()
-    switcherController?.cancel()
-    layoutManager?.dispose()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
     if (desktopWindow && !desktopWindow.isDestroyed()) {
       hostCtx?.get('osBridge')?.detachFromDesktop(desktopWindow)
@@ -760,10 +642,11 @@ function performFullShutdownCleanup(): void {
       watchdogTimer = null
     }
     clearWindowGuardTimers()
-    clearFocusBorderWatch()
-    clearTilingHotkeys()
-    switcherController?.cancel()
-    layoutManager?.dispose()
+    currentSnapActive = false
+    currentFocusBorderActive = false
+    passiveOverlayVisible = false
+    hostCtx?.get('wm')?.dispose()
+    hostCtx?.get('switcher')?.cancel()
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterTopAppBar()
     if (desktopWindow && !desktopWindow.isDestroyed()) {
@@ -781,12 +664,12 @@ function handleShowSuperagentDesktop() {
   if (panicActive) {
     return { active: false, minimizedCount: 0 }
   }
-  switcherController?.cancel()
+  hostCtx?.get('switcher')?.cancel()
   toggleOverlayView(null)
-  layoutManager?.suppressEventsFor(600)
+  hostCtx?.get('wm')?.suppressEventsFor(600)
   const state = hostCtx?.get('osBridge')?.toggleShowSuperagentDesktop() ?? { active: true, minimizedCount: 0 }
   if (state.active) {
-    emitFocusBorder({ active: false })
+    hostCtx?.get('wm')?.clearFocusBorderOverlay()
     if (desktopWindow && !desktopWindow.isDestroyed()) {
       desktopWindow.show()
       desktopWindow.focus()
@@ -797,7 +680,7 @@ function handleShowSuperagentDesktop() {
       scheduleEnforceTopbar(50)
     }
   } else {
-    scheduleFocusBorderSettle(120)
+    hostCtx?.get('wm')?.scheduleFocusBorderSettle(120)
   }
   return state
 }
@@ -811,21 +694,34 @@ function exitPanicMode(): void {
     }
   }
   if (topbarWindow && !topbarWindow.isDestroyed() && !isSmokeTest) {
-    topbarWindow.showInactive()
-    if (topbarSyncTimer) clearTimeout(topbarSyncTimer)
-    topbarSyncTimer = setTimeout(() => {
-      topbarSyncTimer = null
-      if (!topbarWindow || topbarWindow.isDestroyed() || panicActive) return
-      syncTopbarAppBar(topbarWindow, true)
+    if (isShellPluginEnabled('plugin-statusbar')) {
+      topbarWindow.showInactive()
+      if (topbarSyncTimer) clearTimeout(topbarSyncTimer)
+      topbarSyncTimer = setTimeout(() => {
+        topbarSyncTimer = null
+        if (!topbarWindow || topbarWindow.isDestroyed() || panicActive) return
+        syncTopbarAppBar(topbarWindow, true)
+        void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
+          const wm = hostCtx?.get('wm')
+          if (panicActive || !wm) return
+          wm.syncTilingHotkeys()
+          wm.startFocusBorderWatch()
+          if (!isLivenessTest && wm.getMode() !== 'free') {
+            wm.relayout('exit-panic')
+          }
+        })
+      }, 40)
+    } else {
       void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
-        if (panicActive || !layoutManager) return
-        syncTilingHotkeys(layoutManager.getMode())
-        startFocusBorderWatch()
-        if (!isLivenessTest && layoutManager.getMode() !== 'free') {
-          layoutManager.relayout('exit-panic')
+        const wm = hostCtx?.get('wm')
+        if (panicActive || !wm) return
+        wm.syncTilingHotkeys()
+        wm.startFocusBorderWatch()
+        if (!isLivenessTest && wm.getMode() !== 'free') {
+          wm.relayout('exit-panic')
         }
       })
-    }, 40)
+    }
   }
 }
 
@@ -870,7 +766,7 @@ async function applyShellTaskbarMode(
       if (desktopLayerMode === 'bottom-lock') {
         pinDesktopBottom()
       }
-      layoutManager?.relayout('taskbar-mode')
+      hostCtx.get('wm')?.relayout('taskbar-mode')
     }, 180)
   }
   return status
@@ -884,11 +780,18 @@ function createHostDeps(): HostRuntimeDeps {
     tier2WorkerPath,
     sandboxPreloadPath,
     nativeHookPath,
+    isSmokeTest,
+    isLivenessTest,
+    isPanicActive: () => panicActive,
+    topbarHeight: TOPBAR_HEIGHT,
+    hostVersion: DEFAULT_HOST_VERSION,
+    sdkProtocolVersion: HOST_SDK_PROTOCOL_VERSION,
     getDesktopWindow: () => desktopWindow,
     getTopbarWindow: () => topbarWindow,
     getOverlayWindow: () => overlayWindow,
     getAllWindows,
     toggleOverlayView,
+    getActiveOverlayView: () => activeOverlayView,
     toggleEditMode: () => {
       hostCtx?.get('gateway')?.broadcast('shell:toggle-edit', {})
     },
@@ -898,6 +801,44 @@ function createHostDeps(): HostRuntimeDeps {
     exitPanicMode,
     getCurrentTheme: () => currentTheme,
     getOccupiedRects: () => occupiedRects,
+    getDesktopLayerMode: () => desktopLayerMode,
+    getTaskbarMode: () => taskbarMode,
+    getWorkAreaPx: () => {
+      const { bounds, workArea } = screen.getPrimaryDisplay()
+      const sf = screen.getPrimaryDisplay().scaleFactor || 1
+      const effectiveTopDip = Math.max(workArea.y, bounds.y + TOPBAR_HEIGHT)
+      const effectiveBottomDip =
+        taskbarMode === 'immersive' ? bounds.y + bounds.height : workArea.y + workArea.height
+      const xDip = taskbarMode === 'immersive' ? bounds.x : workArea.x
+      const wDip = taskbarMode === 'immersive' ? bounds.width : workArea.width
+      return {
+        x: Math.round(xDip * sf),
+        y: Math.round(effectiveTopDip * sf),
+        w: Math.max(320, Math.round(wDip * sf)),
+        h: Math.max(240, Math.round((effectiveBottomDip - effectiveTopDip) * sf)),
+      }
+    },
+    getPrimaryDisplayMetrics: () => {
+      const d = screen.getPrimaryDisplay()
+      return {
+        bounds: { x: d.bounds.x, y: d.bounds.y, w: d.bounds.width, h: d.bounds.height },
+        scaleFactor: d.scaleFactor || 1,
+      }
+    },
+    onSnapPreviewVisibility: (active) => {
+      currentSnapActive = active
+      syncPassiveOverlayVisibility()
+    },
+    onFocusBorderVisibility: (active) => {
+      currentFocusBorderActive = active
+      syncPassiveOverlayVisibility()
+    },
+    pinDesktopToBottom: () => {
+      if (desktopWindow && !desktopWindow.isDestroyed() && desktopLayerMode === 'bottom-lock' && !isSmokeTest) {
+        pinDesktopBottom()
+      }
+    },
+    refreshTrayMenu,
   }
 }
 
@@ -932,90 +873,20 @@ async function bootHostKernel(): Promise<Context> {
   const inspectHost = new InspectHostService(ctx)
   void inspectHost
 
-  const switcher = new WindowSwitcherController({
-    listWindows: () => osBridge.listOpenWindowsEnriched(),
-    listWindowsSync: () => osBridge.listOpenWindowsFast(),
-    hydrateIcons: (wins) => osBridge.hydrateWindowIcons(wins),
-    focusWindow: (hwnd) => osBridge.focusWindow(hwnd),
-    closeWindow: (hwnd) => osBridge.closeWindow(hwnd),
-    setOverlayVisible: (visible, mode) =>
-      toggleOverlayView(visible ? 'switcher' : null, undefined, { focus: mode !== 'alt-hold' }),
-    emitState: (state) => gateway.broadcast('switcher:state', state),
-    resetHookSession: () => osBridge.resetAltTabHookSession(),
-    columns: 4,
-    showDelayMs: 95,
-  })
-  switcherController = switcher
+  deps.getOverlayPhysicalBounds = () => getOverlayPhysicalBounds(osBridge)
 
   const mergedInit = await configPatch.getMerged()
+  shellPluginEnabled = {}
+  for (const [id, entry] of Object.entries(mergedInit.plugins ?? {})) {
+    shellPluginEnabled[id] = Boolean(entry.enabled)
+  }
+  ctx.on('config:patch-changed', () => {
+    syncShellPluginFlags()
+  })
   desktopLayerMode = mergedInit.desktopLayerMode ?? 'bottom-lock'
   taskbarMode = mergedInit.taskbarMode ?? 'immersive'
   winDTakeover = mergedInit.winDTakeover ?? true
   osBridge.setFloatingProcesses(mergedInit.floatingProcesses ?? [])
-
-  const wm = new WindowLayoutManager({
-    listWindows: () => osBridge.listOpenWindows(),
-    applyBatch: (placements) => osBridge.applyWindowRectsBatch(placements),
-    focusWindow: (hwnd) => osBridge.focusWindow(hwnd),
-    minimizeWindow: (hwnd) => osBridge.minimizeWindow(hwnd),
-    maximizeWindow: (hwnd) => osBridge.maximizeWindow(hwnd),
-    restoreWindow: (hwnd) => osBridge.restoreWindow(hwnd),
-    isWindowMaximized: (hwnd) => osBridge.isWindowMaximized(hwnd),
-    dwindleConfig: mergedInit.dwindle,
-    getWorkArea: () => {
-      // Return physical pixels so DeferWindowPos/SetWindowPos and GetCursorPos() match on high-DPI displays
-      const { bounds, workArea } = screen.getPrimaryDisplay()
-      const sf = screen.getPrimaryDisplay().scaleFactor || 1
-      const effectiveTopDip = Math.max(workArea.y, bounds.y + TOPBAR_HEIGHT)
-      const effectiveBottomDip =
-        taskbarMode === 'immersive' ? bounds.y + bounds.height : workArea.y + workArea.height
-      const xDip = taskbarMode === 'immersive' ? bounds.x : workArea.x
-      const wDip = taskbarMode === 'immersive' ? bounds.width : workArea.width
-      return {
-        x: Math.round(xDip * sf),
-        y: Math.round(effectiveTopDip * sf),
-        w: Math.max(320, Math.round(wDip * sf)),
-        h: Math.max(240, Math.round((effectiveBottomDip - effectiveTopDip) * sf)),
-      }
-    },
-    emitState: (state) => {
-      gateway.broadcast('wm:state', state)
-      scheduleFocusBorderSettle(60, osBridge)
-      refreshFocusBorder(osBridge)
-    },
-    emitSnapPreview: (snap) => {
-      applySnapOverlayVisibility(snap)
-      // Convert physical-pixel zones into overlayWindow's actual DIP viewport coordinates
-      const sf = screen.getPrimaryDisplay().scaleFactor || 1
-      const overlayPx = getOverlayPhysicalBounds(osBridge)
-      const dipSnap: SnapPreviewState = {
-        ...snap,
-        zones: snap.zones.map((z) => ({
-          ...z,
-          rect: {
-            x: Math.round((z.rect.x - overlayPx.x) / sf),
-            y: Math.round((z.rect.y - overlayPx.y) / sf),
-            w: Math.round(z.rect.w / sf),
-            h: Math.round(z.rect.h / sf),
-          },
-        })),
-      }
-      gateway.broadcast('snap:preview', dipSnap)
-    },
-    pinDesktopToBottom: () => {
-      if (desktopWindow && !desktopWindow.isDestroyed() && desktopLayerMode === 'bottom-lock' && !isSmokeTest) {
-        pinDesktopBottom()
-      }
-    },
-    getDesktopHwnd: () => osBridge.getWindowHandleString(desktopWindow),
-    initialMode: isValidLayoutMode(mergedInit.windowLayoutMode) ? mergedInit.windowLayoutMode : 'free',
-  })
-  layoutManager = wm
-  ctx.effect(() => () => {
-    clearFocusBorderWatch()
-    clearTilingHotkeys(osBridge)
-    wm.dispose()
-  }, 'bootstrap:window-layout-manager')
 
   const applyDesktopLayerMode = async (mode: DesktopLayerMode) => {
     desktopLayerMode = mode
@@ -1043,74 +914,19 @@ async function bootHostKernel(): Promise<Context> {
     return status
   }
 
-  gateway.expose('wm.getState', () => wm.getState())
-  gateway.expose('wm.getFocusBorder', () => currentFocusBorder)
-  gateway.expose('wm.setMode', async (mode: LayoutMode) => {
-    const safeMode: LayoutMode = isValidLayoutMode(mode) ? mode : 'free'
-    if (safeMode === 'tiling') {
-      switcher.cancel()
-    }
-    const st = wm.setMode(safeMode)
-    syncTilingHotkeys(safeMode, osBridge)
-    refreshTrayMenu()
-    await configPatch.applyPatch((p) => {
-      p.windowLayoutMode = safeMode
-      return p
-    })
-    gateway.broadcast('shell:set-layout-mode', safeMode)
-    return st
-  })
-  gateway.expose('wm.relayout', () => wm.relayout('manual'))
-  gateway.expose('wm.toggleFloating', (hwnd: string) => wm.toggleFloating(hwnd))
-  gateway.expose('wm.toggleActiveFloating', () => wm.toggleActiveFloating())
-  gateway.expose('wm.moveFocus', (dir: HyprDirection) => wm.moveFocus(dir))
-  gateway.expose('wm.swapWindow', (dir: HyprDirection) => wm.swapWindow(dir))
-  gateway.expose('wm.toggleSplit', (hwnd?: string) => wm.toggleSplit(hwnd))
-  gateway.expose('wm.resizeActive', (delta: number, hwnd?: string) => wm.resizeActive(Number(delta), hwnd))
-  gateway.expose('wm.minimizeActive', () => wm.minimizeActive())
-  gateway.expose('wm.toggleMaximizeActive', () => wm.toggleMaximizeActive())
-  gateway.expose('wm.preselectSplit', (axis: SplitAxis | null) => wm.preselectSplit(axis))
-  gateway.expose('wm.getTreeSnapshot', () => wm.getTreeSnapshot())
-  gateway.expose('wm.updateDwindleConfig', async (partial: Partial<DwindleConfig>) => {
-    const st = wm.updateDwindleConfig(partial)
-    await configPatch.applyPatch((p) => {
-      p.dwindle = { ...(p.dwindle ?? {}), ...partial }
-      return p
-    })
-    return st
-  })
-  gateway.expose('wm.getDesktopLayerMode', () => desktopLayerMode)
-  gateway.expose('wm.setDesktopLayerMode', (mode: DesktopLayerMode) => applyDesktopLayerMode(mode))
-  gateway.expose('wm.cycleDesktopLayer', () => {
+  deps.setDesktopLayerMode = applyDesktopLayerMode
+  deps.cycleDesktopLayer = () => {
     const next: DesktopLayerMode =
       desktopLayerMode === 'bottom-lock' ? 'workerw' : desktopLayerMode === 'workerw' ? 'detached' : 'bottom-lock'
     return applyDesktopLayerMode(next)
-  })
+  }
+
   gateway.expose('os.setTaskbarMode', (mode: TaskbarMode) =>
     applyShellTaskbarMode(mode, { persist: true, resyncTopbar: true })
   )
   gateway.expose('os.toggleTaskbarMode', () => {
     const next: TaskbarMode = taskbarMode === 'immersive' ? 'autohide' : 'immersive'
     return applyShellTaskbarMode(next, { persist: true, resyncTopbar: true })
-  })
-
-  gateway.expose('switcher.open', () => {
-    if (wm.getMode() === 'tiling') return false
-    return switcher.openManual()
-  })
-  gateway.expose('switcher.getState', () => switcher.getState())
-  gateway.expose('switcher.select', (hwnd: string) => switcher.select(hwnd))
-  gateway.expose('switcher.hover', (index: number) => {
-    switcher.hover(Number(index))
-    return true
-  })
-  gateway.expose('switcher.nav', (dir: 'left' | 'right' | 'up' | 'down' | 'home' | 'end') => switcher.onNav(dir))
-  gateway.expose('switcher.confirm', () => switcher.confirm())
-  gateway.expose('switcher.closeSelected', () => switcher.closeSelectedWindow())
-  gateway.expose('switcher.closeWindow', (hwnd: string) => switcher.closeWindow(hwnd))
-  gateway.expose('switcher.cancel', () => {
-    switcher.cancel()
-    return true
   })
 
   // Kernel-level shell coordination RPCs
@@ -1126,12 +942,14 @@ async function bootHostKernel(): Promise<Context> {
     return true
   })
   gateway.expose('shell.toggleOverlay', (view: 'launcher' | 'ai-creator' | 'switcher' | 'health' | null, targetPluginId?: string) => {
+    const wm = ctx.get('wm')
+    const switcher = ctx.get('switcher')
     if (view === 'switcher') {
-      if (wm.getMode() === 'tiling') return false
+      if (wm?.getMode() === 'tiling' || !switcher) return false
       void switcher.openManual()
       return true
     }
-    if (view === null && switcher.getState().active) {
+    if (view === null && switcher?.getState().active) {
       switcher.cancel()
       return true
     }
@@ -1198,7 +1016,7 @@ async function bootHostKernel(): Promise<Context> {
     toggleOverlayView('ai-creator')
   })
 
-  // Mount official builtin host plugins (llm-router, ai-creator, clock-note, tier2-monitor)
+  // Mount official builtin host plugins (llm-router, ai-creator, wm, switcher, clock-note, tier2-monitor)
   await registerBuiltinHostPlugins(ctx)
 
   // Load persisted dynamic AI plugins from userdata/dynamic-plugins/
@@ -1214,18 +1032,23 @@ async function bootHostKernel(): Promise<Context> {
     }
   }
 
+  const wmSvc = ctx.get('wm')
+  const switcherSvc = ctx.get('switcher')
+
   // Start native Win32 hook helper (WH_KEYBOARD_LL + SetWinEventHook) on Windows
   if (process.platform === 'win32' && !isSmokeTest) {
     osBridge.startAltTabHook(
       nativeHookPath,
       (ev) => {
         if (panicActive) return
+        const wm = ctx.get('wm')
+        const switcher = ctx.get('switcher')
         if (ev.type === 'alt-tab') {
-          if (wm.getMode() === 'tiling') return
-          void switcher.onAltTab(ev.shift)
+          if (wm?.getMode() === 'tiling') return
+          void switcher?.onAltTab(ev.shift)
         } else if (ev.type === 'ctrl-alt-tab') {
-          if (wm.getMode() === 'tiling') return
-          void switcher.openSticky(ev.shift)
+          if (wm?.getMode() === 'tiling') return
+          void switcher?.openSticky(ev.shift)
         } else if (ev.type === 'alt-space') {
           if (activeOverlayView === 'launcher') {
             toggleOverlayView(null)
@@ -1235,31 +1058,31 @@ async function bootHostKernel(): Promise<Context> {
         } else if (ev.type === 'win-d') {
           handleShowSuperagentDesktop()
         } else if (ev.type === 'win-arrow') {
-          wm.moveFocus(ev.dir)
-          refreshFocusBorder(osBridge)
-          scheduleFocusBorderSettle(70, osBridge)
+          wm?.moveFocus(ev.dir)
+          wm?.refreshFocusBorder()
+          wm?.scheduleFocusBorderSettle(70)
         } else if (ev.type === 'ctrl-win-arrow') {
-          wm.swapWindow(ev.dir)
-          refreshFocusBorder(osBridge)
-          scheduleFocusBorderSettle(70, osBridge)
+          wm?.swapWindow(ev.dir)
+          wm?.refreshFocusBorder()
+          wm?.scheduleFocusBorderSettle(70)
         } else if (ev.type === 'win-n') {
-          wm.minimizeActive()
-          refreshFocusBorder(osBridge)
-          scheduleFocusBorderSettle(70, osBridge)
+          wm?.minimizeActive()
+          wm?.refreshFocusBorder()
+          wm?.scheduleFocusBorderSettle(70)
         } else if (ev.type === 'win-m') {
-          wm.toggleMaximizeActive()
-          refreshFocusBorder(osBridge)
-          scheduleFocusBorderSettle(70, osBridge)
+          wm?.toggleMaximizeActive()
+          wm?.refreshFocusBorder()
+          wm?.scheduleFocusBorderSettle(70)
         } else if (ev.type === 'nav') {
-          switcher.onNav(ev.dir)
+          switcher?.onNav(ev.dir)
         } else if (ev.type === 'confirm') {
-          switcher.confirm()
+          switcher?.confirm()
         } else if (ev.type === 'close-selected') {
-          switcher.closeSelectedWindow()
+          switcher?.closeSelectedWindow()
         } else if (ev.type === 'alt-release') {
-          switcher.onAltRelease()
+          switcher?.onAltRelease()
         } else if (ev.type === 'cancel') {
-          switcher.cancel()
+          switcher?.cancel()
         } else if (ev.type.startsWith('win-')) {
           if (ev.type === 'win-foreground') {
             osBridge.recordWindowForeground(ev.hwnd)
@@ -1270,28 +1093,28 @@ async function bootHostKernel(): Promise<Context> {
           } else if (ev.type === 'win-destroy') {
             osBridge.recordWindowDestroyed(ev.hwnd)
           } else if (ev.type === 'win-drag-start') {
-            externalDragActive = true
+            wm?.setExternalDragActive(true)
           } else if (ev.type === 'win-drag-end') {
-            externalDragActive = false
+            wm?.setExternalDragActive(false)
           }
-          wm.handleWinEvent(ev)
-          refreshFocusBorder(osBridge)
+          wm?.handleWinEvent(ev)
+          wm?.refreshFocusBorder()
           if (ev.type !== 'win-drag-move') {
-            scheduleFocusBorderSettle(80, osBridge)
+            wm?.scheduleFocusBorderSettle(80)
           }
         }
       },
       {
-        pauseAltTab: !merged.altTabTakeover,
+        pauseAltTab: !merged.altTabTakeover || !switcherSvc,
         pauseWinD: !winDTakeover,
-        enableTilingWin: wm.getMode() === 'tiling',
+        enableTilingWin: wmSvc?.getMode() === 'tiling',
       }
     )
   }
 
   if (!isSmokeTest) {
-    syncTilingHotkeys(wm.getMode(), osBridge)
-    startFocusBorderWatch(osBridge)
+    wmSvc?.syncTilingHotkeys()
+    wmSvc?.startFocusBorderWatch()
   }
 
   return ctx
@@ -1318,9 +1141,10 @@ async function rebootHost(): Promise<void> {
         syncTopbarAppBar(topbarWindow, false)
       }
       void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
-        if (panicActive || isLivenessTest || !layoutManager) return
-        if (layoutManager.getMode() !== 'free') {
-          layoutManager.relayout('reboot')
+        const wm = hostCtx?.get('wm')
+        if (panicActive || isLivenessTest || !wm) return
+        if (wm.getMode() !== 'free') {
+          wm.relayout('reboot')
         }
       })
     }, 60)
@@ -1386,10 +1210,10 @@ function refreshTrayMenu(): void {
       },
       {
         label: '窗口切换器 (Alt+Tab)',
-        enabled: layoutManager?.getMode() !== 'tiling',
+        enabled: hostCtx?.get('wm')?.getMode() !== 'tiling' && Boolean(hostCtx?.get('switcher')),
         click: () => {
-          if (layoutManager?.getMode() === 'tiling') return
-          void switcherController?.openManual()
+          if (hostCtx?.get('wm')?.getMode() === 'tiling') return
+          void hostCtx?.get('switcher')?.openManual()
         },
       },
       {

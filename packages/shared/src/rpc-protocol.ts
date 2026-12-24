@@ -126,6 +126,25 @@ export interface PermissionPromptRequest {
 
 export type PermissionDecision = 'allow-once' | 'allow-always' | 'deny'
 
+export interface BundleImportPromptRequest {
+  requestId: string
+  pluginId: string
+  pluginName: string
+  version: string
+  tier: 0 | 1 | 2
+  buildMode: 'source-jit' | 'prebuilt-bundle'
+  permissions: PluginPermission[]
+  bundledDependencies: Record<string, string>
+  requires: Record<string, string>
+  hasHostCjs: boolean
+  nativeAddonsCount: number
+  bundleSizeBytes: number
+  assetCount: number
+  thirdPartyPrebuilt: boolean
+}
+
+export type BundleImportDecision = 'approve' | 'deny'
+
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant'
   content: string
@@ -199,7 +218,7 @@ export interface WindowManagerState {
   managedCount: number
   floatingHwnds: string[]
   lastAction?: string
-  algorithm?: 'dwindle' | 'grid' | 'monocle' | 'free'
+  algorithm?: string
   focusedHwnd?: string
   maximizedHwnd?: string
   preselectAxis?: SplitAxis | null

@@ -2,27 +2,53 @@ import type { Context } from '@deepseek-ai/cordis'
 import '@superagent/host-kernel'
 import { LlmRouterService } from './plugin-llm-router'
 import { AiCreatorService } from './plugin-ai-creator/host'
+import { WindowManagerService } from './plugin-window-manager/host'
+import { WindowSwitcherService } from './plugin-window-switcher/host'
 import { CLOCK_NOTE_MANIFEST, CLOCK_NOTE_SOURCE_TSX } from './plugin-clock-note'
 import { TIER2_DEMO_HOST_JS, TIER2_DEMO_MANIFEST, TIER2_DEMO_SOURCE_TSX } from './plugin-tier2-demo'
 
 export * from './plugin-llm-router'
 export * from './plugin-ai-creator/host'
+export * from './plugin-window-manager/host'
+export * from './plugin-window-switcher/host'
 export * from './plugin-clock-note'
 export * from './plugin-tier2-demo'
 
 /**
- * Registers all official builtin host-side Cordis plugins & Tier 1/2 example widgets.
+ * Registers all official builtin host-side Cordis plugins & Tier 1/2 example widgets,
+ * honoring enable/disable flags from `desk.bundle.yml` + `desk.patch.yml`.
  */
 export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
-  // Capability seam provider: ctx.llm
-  const llm = new LlmRouterService(ctx)
-  void llm
-
-  // AI App-to-Plugin pipeline: ctx.aiCreator
-  const aiCreator = new AiCreatorService(ctx)
-  void aiCreator
-
   const merged = await ctx.configPatch.getMerged()
+
+  // Capability seam provider: ctx.llm
+  if (merged.plugins['plugin-llm-router']?.enabled ?? true) {
+    const llm = new LlmRouterService(ctx)
+    void llm
+  }
+
+  // AI App-to-Plugin pipeline: ctx.aiCreator (requires ctx.llm)
+  if ((merged.plugins['plugin-ai-creator']?.enabled ?? true) && Boolean(ctx.get('llm'))) {
+    const aiCreator = new AiCreatorService(ctx)
+    void aiCreator
+  }
+
+  // Window Manager plugin: ctx.wm (requires ctx.osBridge)
+  if ((merged.plugins['plugin-window-manager']?.enabled ?? true) && Boolean(ctx.get('osBridge'))) {
+    const wm = new WindowManagerService(ctx, {
+      initialMode: merged.windowLayoutMode,
+      dwindleConfig: merged.dwindle,
+      focusBorderEnabled: merged.plugins['plugin-focus-border']?.enabled !== false,
+      snapPreviewEnabled: merged.plugins['plugin-snap-preview']?.enabled !== false,
+    })
+    void wm
+  }
+
+  // Window Switcher plugin: ctx.switcher (requires ctx.osBridge)
+  if ((merged.plugins['plugin-window-switcher']?.enabled ?? true) && Boolean(ctx.get('osBridge'))) {
+    const switcher = new WindowSwitcherService(ctx)
+    void switcher
+  }
 
   // Register official Tier 1 widget (compiled through JIT esbuild + served via plugin://)
   await ctx.sandboxHost.registerPlugin({

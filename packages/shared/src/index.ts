@@ -1,5 +1,6 @@
 export * from './manifest'
 export * from './rpc-protocol'
+export * from './deskp-bundle'
 export * from './scene-schema'
 export * from './dwindle-tree'
 export * from './spotlight-math'

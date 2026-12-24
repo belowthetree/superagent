@@ -13,6 +13,8 @@ import type {
   AiPipelineEvent,
   AiPipelineResult,
   AltTabHookStatus,
+  BundleImportDecision,
+  BundleImportPromptRequest,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
   FocusBorderState,
@@ -34,10 +36,11 @@ import type {
 } from '@superagent/shared'
 import type { HostRpcService } from './client-kernel'
 import { useCompositorStore } from './compositor/canvas-store'
+import { useShellPluginSlots } from './compositor/shell-slots'
 import { IframeSlot } from './compositor/iframe-slot'
 import { Tier2Slot } from './compositor/tier2-slot'
 import { EditInspector } from './compositor/edit-overlay'
-import { PermissionModal } from './compositor/permission-modal'
+import { BundleImportModal, PermissionModal } from './compositor/permission-modal'
 import { HealthMonitor } from './compositor/health-monitor'
 import { TrialSandboxRunner } from './compositor/trial-sandbox-runner'
 import { RecoveryApp } from './recovery/RecoveryApp'
@@ -53,6 +56,8 @@ interface DragState {
 
 const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const store = useCompositorStore(rpc)
+  const slots = useShellPluginSlots(rpc)
+  const wallpaperCfg = slots.getConfig('wallpaper')
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
     supported: true,
     attached: false,
@@ -60,7 +65,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     message: '未挂载至系统壁纸层',
   })
   const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
-  const [permissionPrompt, setPermissionPrompt] = useState<PermissionPromptRequest | null>(null)
+  const [permissionQueue, setPermissionQueue] = useState<PermissionPromptRequest[]>([])
+  const [bundleImportQueue, setBundleImportQueue] = useState<BundleImportPromptRequest[]>([])
+  const permissionPrompt = permissionQueue[0] ?? null
+  const bundleImportPrompt = bundleImportQueue[0] ?? null
   const [healthOpen, setHealthOpen] = useState(false)
   const [overlayOpen, setOverlayOpen] = useState(false)
   const [drag, setDrag] = useState<DragState | null>(null)
@@ -84,7 +92,12 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     refreshHostMeta()
 
     const unsubs = [
-      rpc.on<PermissionPromptRequest>('permission:prompt', (req) => setPermissionPrompt(req)),
+      rpc.on<PermissionPromptRequest>('permission:prompt', (req) => {
+        setPermissionQueue((prev) => [...prev, req])
+      }),
+      rpc.on<BundleImportPromptRequest>('bundle-import:prompt', (req) => {
+        setBundleImportQueue((prev) => [...prev, req])
+      }),
       rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => setActiveLlm(p)),
       rpc.on<{ view: string | null }>('overlay:view', (ev) => {
         setOverlayOpen(Boolean(ev.view))
@@ -194,8 +207,13 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }
 
   const handlePermissionDecision = async (requestId: string, decision: PermissionDecision) => {
-    setPermissionPrompt(null)
+    setPermissionQueue((prev) => prev.filter((item) => item.requestId !== requestId))
     await rpc.invoke('permission.respond', requestId, decision).catch(() => undefined)
+  }
+
+  const handleBundleImportDecision = async (requestId: string, decision: BundleImportDecision) => {
+    setBundleImportQueue((prev) => prev.filter((item) => item.requestId !== requestId))
+    await rpc.invoke('bundleImport.respond', requestId, decision).catch(() => undefined)
   }
 
   const openAiModify = (pluginId: string) => {
@@ -207,7 +225,12 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const selectedPlugin = selectedNode
     ? store.plugins.find((p) => p.manifest.id === selectedNode.pluginId) ?? null
     : null
-  const tier2Occluded = store.editMode || healthOpen || Boolean(permissionPrompt) || overlayOpen
+  const effectiveWallpaperProps = {
+    ...store.scene.wallpaperProps,
+    ...wallpaperCfg,
+  }
+  const tier2Occluded =
+    store.editMode || healthOpen || Boolean(permissionPrompt) || Boolean(bundleImportPrompt) || overlayOpen
 
   return (
     <div
@@ -216,13 +239,15 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (e.target === e.currentTarget) store.setSelectedNodeId(null)
       }}
     >
-      <WallpaperPlugin
-        theme={store.scene.theme}
-        editMode={store.editMode}
-        style={(store.scene.wallpaperProps.style as 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'aurora'}
-        showGridLines={Boolean(store.scene.wallpaperProps.showGridLines)}
-        intensity={Number(store.scene.wallpaperProps.intensity ?? 0.7)}
-      />
+      {slots.isEnabled('wallpaper') && (
+        <WallpaperPlugin
+          theme={store.scene.theme}
+          editMode={store.editMode}
+          style={(effectiveWallpaperProps.style as 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'aurora'}
+          showGridLines={Boolean(effectiveWallpaperProps.showGridLines)}
+          intensity={Number(effectiveWallpaperProps.intensity ?? 0.7)}
+        />
+      )}
 
       {/* Scene Graph Canvas Widgets (TopBar runs in its own persistent always-on-top topbarWindow) */}
       <main
@@ -395,21 +420,26 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
       {store.editMode && (
         <EditInspector
-          scene={store.scene}
+          scene={{ ...store.scene, wallpaperProps: effectiveWallpaperProps }}
           plugins={store.plugins}
           selectedNode={selectedNode}
           selectedPlugin={selectedPlugin}
           rpc={rpc}
           onClose={() => store.setEditMode(false)}
           onChangeLayoutMode={(mode) => {
-            store.setLayoutMode(mode)
+            if (mode === 'free' || mode === 'tiling' || mode === 'grid' || mode === 'monocle') {
+              store.setLayoutMode(mode)
+            }
             void rpc.invoke('wm.setMode', mode)
           }}
           onSetThemePreset={store.setThemePreset}
           onUpdateThemeToken={store.updateThemeToken}
           onUpdateNodeProp={store.updateNodeProp}
           onUpdateNode={store.updateNode}
-          onUpdateWallpaperProps={store.updateWallpaperProps}
+          onUpdateWallpaperProps={(patch) => {
+            store.updateWallpaperProps(patch)
+            void rpc.invoke('config.updatePluginConfig', 'plugin-wallpaper', patch).catch(() => undefined)
+          }}
           onMountPlugin={(p) => store.mountPluginOnCanvas(p.manifest)}
           onOpenAiModify={openAiModify}
           onRefreshPlugins={() => void store.reload()}
@@ -417,6 +447,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       )}
 
       <PermissionModal request={permissionPrompt} onDecision={(id, d) => void handlePermissionDecision(id, d)} />
+      <BundleImportModal request={bundleImportPrompt} onDecision={(id, d) => void handleBundleImportDecision(id, d)} />
       <HealthMonitor
         open={healthOpen}
         rpc={rpc}
@@ -429,6 +460,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 }
 
 const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const slots = useShellPluginSlots(rpc)
   const [editMode, setEditMode] = useState(false)
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('free')
   const [wmState, setWmState] = useState<WindowManagerState | null>(null)
@@ -492,6 +524,8 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   const brokenCount = plugins.filter((p) => p.status === 'circuit-broken' || p.status === 'error').length
 
+  if (!slots.isEnabled('statusbar')) return null
+
   return (
     <div className="w-full h-full bg-transparent">
       <StatusBarPlugin
@@ -532,6 +566,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 }
 
 const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const slots = useShellPluginSlots(rpc)
   const [view, setView] = useState<'launcher' | 'ai-creator' | 'switcher' | 'health' | null>(null)
   const [targetPluginId, setTargetPluginId] = useState<string | undefined>(undefined)
   const [initialPrompt, setInitialPrompt] = useState<string>('')
@@ -635,9 +670,20 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   }, [rpc, loadLauncherData, loadAiData])
 
+  useEffect(() => {
+    if (!view) return
+    if (
+      (view === 'launcher' && !slots.isEnabled('launcher')) ||
+      (view === 'ai-creator' && !slots.isEnabled('ai-creator')) ||
+      (view === 'switcher' && !slots.isEnabled('window-switcher'))
+    ) {
+      closeOverlay()
+    }
+  }, [view, slots, closeOverlay])
+
   if (!view) {
-    if (snapPreview.active) return <SnapPreviewOverlay state={snapPreview} />
-    if (focusBorder.active) return <FocusBorderOverlay state={focusBorder} />
+    if (snapPreview.active && slots.isEnabled('snap-preview')) return <SnapPreviewOverlay state={snapPreview} />
+    if (focusBorder.active && slots.isEnabled('focus-border')) return <FocusBorderOverlay state={focusBorder} />
     return null
   }
 
@@ -657,6 +703,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }
 
   if (view === 'switcher') {
+    if (!slots.isEnabled('window-switcher')) return null
     return (
       <WindowSwitcherPlugin
         state={switcherState}
@@ -680,6 +727,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     : null
 
   if (view === 'launcher') {
+    if (!slots.isEnabled('launcher')) return null
     return (
       <LauncherPlugin
         apps={apps}
@@ -734,6 +782,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       />
     )
   }
+
+  if (!slots.isEnabled('ai-creator')) return null
 
   return (
     <AiCreatorPanel

@@ -5,11 +5,22 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
+  DEFAULT_HOST_VERSION,
   DeskPluginManifestSchema,
+  DeskpBundleV2Schema,
   DeskpPackageSchema,
+  HOST_SDK_PROTOCOL_VERSION,
   SENSITIVE_PERMISSIONS,
+  SHARED_RUNTIME_EXTERNALS,
+  buildDeskpV2HashInput,
+  isValidAssetRelPath,
   isValidPluginId,
+  normalizeAssetRelPath,
+  satisfiesSemverRange,
+  type BundleImportDecision,
+  type BundleImportPromptRequest,
   type DeskPluginManifest,
+  type DeskpBundleV2,
   type DeskpPackage,
   type PermissionDecision,
   type PermissionPromptRequest,
@@ -18,7 +29,19 @@ import {
   type ProcessHealthInfo,
   type ThemeTokens,
 } from '@superagent/shared'
+import { scanBundleJsSecurity, scanHostCjsSecurity } from './bundle-security'
 import '../types'
+
+const MAX_BUNDLE_JS_BYTES = 5 * 1024 * 1024
+const MAX_HOST_CJS_BYTES = 5 * 1024 * 1024
+const MAX_TOTAL_ASSETS_BYTES = 20 * 1024 * 1024
+
+function isValidBase64Strict(str: string): boolean {
+  if (str === '') return true
+  const cleaned = str.replace(/\s+/g, '')
+  if (cleaned.length % 4 !== 0) return false
+  return /^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)
+}
 
 interface Tier2Runtime {
   view: Electron.WebContentsView | null
@@ -34,7 +57,10 @@ interface PluginEntry {
   state: PluginRuntimeState
   sourceTsx: string
   hostJs?: string
+  hostCjs?: string
   bundleJs?: string
+  assets?: Record<string, string>
+  prebuilt?: boolean
   oncePermissions: Set<PluginPermission>
   tier2?: Tier2Runtime
   busUnsubs: Map<string, () => void>
@@ -69,6 +95,10 @@ export class SandboxHostService extends Service {
     string,
     { resolve: (decision: PermissionDecision) => void; timer: NodeJS.Timeout }
   >()
+  private readonly pendingBundleImports = new Map<
+    string,
+    { resolve: (decision: BundleImportDecision) => void; timer: NodeJS.Timeout }
+  >()
   private readonly watchdogState: {
     timer: NodeJS.Timeout | null
     pingSeq: number
@@ -97,6 +127,11 @@ export class SandboxHostService extends Service {
         p.resolve('deny')
       }
       this.pendingPermissions.clear()
+      for (const [, p] of this.pendingBundleImports) {
+        clearTimeout(p.timer)
+        p.resolve('deny')
+      }
+      this.pendingBundleImports.clear()
       this.terminateAllTier2()
     }, 'sandbox-host:cleanup')
   }
@@ -136,7 +171,11 @@ export class SandboxHostService extends Service {
     gw.expose('permission.respond', (requestId: string, decision: PermissionDecision) =>
       this.resolvePermissionPrompt(requestId, decision)
     )
+    gw.expose('bundleImport.respond', (requestId: string, decision: BundleImportDecision) =>
+      this.resolveBundleImportPrompt(requestId, decision)
+    )
     gw.expose('plugin.exportDeskp', (pluginId: string) => this.exportDeskp(pluginId))
+    gw.expose('plugin.exportDeskpV2', (pluginId: string) => this.exportDeskpV2(pluginId))
     gw.expose('plugin.importDeskp', (rawJson: string) => this.importDeskp(rawJson))
   }
 
@@ -225,14 +264,26 @@ export class SandboxHostService extends Service {
     manifest: DeskPluginManifest
     sourceTsx: string
     hostJs?: string
+    hostCjs?: string
     bundleJs?: string
+    assets?: Record<string, string>
+    prebuilt?: boolean
     source: 'builtin' | 'dynamic'
     enabled?: boolean
   }): Promise<PluginRuntimeState> {
-    const manifest = DeskPluginManifestSchema.parse(input.manifest) as DeskPluginManifest
+    const parsedManifest = DeskPluginManifestSchema.parse(input.manifest) as DeskPluginManifest
+    const manifest: DeskPluginManifest =
+      input.source === 'builtin'
+        ? { ...parsedManifest }
+        : { ...parsedManifest, builtin: false }
+    const isPrebuilt = Boolean(input.prebuilt || manifest.buildMode === 'prebuilt-bundle')
     let bundleJs = input.bundleJs
 
-    if ((manifest.tier === 1 || manifest.tier === 2) && !bundleJs && input.sourceTsx) {
+    if (isPrebuilt) {
+      if (!bundleJs || !bundleJs.trim()) {
+        throw new Error(`Prebuilt plugin "${manifest.id}" is missing bundleJs`)
+      }
+    } else if ((manifest.tier === 1 || manifest.tier === 2) && !bundleJs && input.sourceTsx) {
       const compiled = await this.ownerCtx.jitCompiler.compilePlugin(manifest.id, input.sourceTsx)
       if (!compiled.ok || !compiled.code) {
         const msg = compiled.errors.map((e) => e.message).join('; ')
@@ -244,10 +295,17 @@ export class SandboxHostService extends Service {
           bundleNonce: Date.now(),
           lastError: msg,
         }
+        const prevErr = this.plugins.get(manifest.id)
+        if (prevErr?.tier2) {
+          this.terminateTier2Entry(prevErr)
+        }
         this.plugins.set(manifest.id, {
           state: errState,
           sourceTsx: input.sourceTsx,
           hostJs: input.hostJs,
+          hostCjs: input.hostCjs,
+          assets: input.assets,
+          prebuilt: isPrebuilt,
           oncePermissions: new Set(),
           busUnsubs: new Map(),
         })
@@ -261,10 +319,19 @@ export class SandboxHostService extends Service {
         manifest,
         bundleJs,
         sourceTsx: input.sourceTsx,
+        assets: input.assets,
       })
     }
 
     const prev = this.plugins.get(manifest.id)
+    const prevTier2 = prev?.tier2
+    const wasMounted = Boolean(prevTier2 && (prevTier2.view || prevTier2.worker))
+    const prevBounds = prevTier2?.bounds
+    const prevVisible = prevTier2?.visible ?? true
+    if (prev?.tier2) {
+      this.terminateTier2Entry(prev)
+    }
+
     const state: PluginRuntimeState = {
       manifest,
       status: (input.enabled ?? true) ? 'active' : 'disabled',
@@ -278,14 +345,47 @@ export class SandboxHostService extends Service {
       state,
       sourceTsx: input.sourceTsx,
       hostJs: input.hostJs,
+      hostCjs: input.hostCjs,
       bundleJs,
+      assets: input.assets,
+      prebuilt: isPrebuilt,
       oncePermissions: prev?.oncePermissions ?? new Set(),
-      tier2: prev?.tier2,
+      tier2: undefined,
       busUnsubs: prev?.busUnsubs ?? new Map(),
     }
     this.plugins.set(manifest.id, entry)
+    if (wasMounted && prevBounds && state.enabled && manifest.tier === 2) {
+      this.mountTier2View(manifest.id, prevBounds)
+      this.setTier2Bounds(manifest.id, prevBounds, prevVisible)
+    }
     this.broadcastPluginsUpdated()
     return state
+  }
+
+  private checkPrebuiltHostCompat(manifest: DeskPluginManifest): string | null {
+    if (manifest.buildMode !== 'prebuilt-bundle') return null
+    const expectedSdk = this.ownerCtx.hostDeps.sdkProtocolVersion ?? HOST_SDK_PROTOCOL_VERSION
+    const hostVersion = this.ownerCtx.hostDeps.hostVersion ?? DEFAULT_HOST_VERSION
+    if (!manifest.engines) {
+      return `预构建插件 "${manifest.id}" 缺少 engines 兼容性声明`
+    }
+    if (manifest.engines.sdkProtocol !== expectedSdk) {
+      return `预构建插件兼容性失败：需要 sdkProtocol=${manifest.engines.sdkProtocol}，当前宿主为 ${expectedSdk}`
+    }
+    if (!satisfiesSemverRange(hostVersion, manifest.engines.superagent)) {
+      return `预构建插件兼容性失败：需要宿主版本 "${manifest.engines.superagent}"，当前宿主为 ${hostVersion}`
+    }
+    for (const [dep, range] of Object.entries(manifest.requires ?? {})) {
+      if (!dep.startsWith('ctx.')) continue
+      const svcName = dep.slice(4)
+      if (!svcName || !this.ownerCtx.get(svcName as never)) {
+        return `预构建插件依赖缺失：宿主能力接缝 "${dep}" 未就绪`
+      }
+      if (!satisfiesSemverRange(String(expectedSdk), range)) {
+        return `预构建插件依赖不兼容：宿主能力接缝 "${dep}" 版本 ${expectedSdk} 不满足 "${range}"`
+      }
+    }
+    return null
   }
 
   async loadDynamicPluginsFromDisk(): Promise<void> {
@@ -293,23 +393,65 @@ export class SandboxHostService extends Service {
     if (!fs.existsSync(dir)) return
     const merged = await this.ownerCtx.configPatch.getMerged()
     const entries = await fsp.readdir(dir, { withFileTypes: true })
+    const loadedPrebuiltIds: string[] = []
+
+    // Pass 1: load dynamic plugins & verify host engines / ctx.* requires
     for (const d of entries) {
       if (!d.isDirectory() || !isValidPluginId(d.name)) continue
+      if (d.name.startsWith('builtin.') || this.plugins.get(d.name)?.state.source === 'builtin') {
+        continue
+      }
       try {
         const loaded = await this.ownerCtx.protocol.loadDiskPlugin(d.name)
         if (!loaded) continue
+        if (loaded.manifest.id.startsWith('builtin.') || this.plugins.get(loaded.manifest.id)?.state.source === 'builtin') {
+          continue
+        }
+        const safeManifest: DeskPluginManifest = { ...loaded.manifest, builtin: false }
         const cfg = merged.plugins[d.name]
         const enabled = cfg ? cfg.enabled : true
+        const isPrebuilt = safeManifest.buildMode === 'prebuilt-bundle'
         await this.registerPlugin({
-          manifest: loaded.manifest,
+          manifest: safeManifest,
           sourceTsx: loaded.sourceTsx,
           hostJs: loaded.hostJs,
+          hostCjs: loaded.hostCjs,
           bundleJs: loaded.bundleJs || undefined,
+          assets: loaded.assets,
+          prebuilt: isPrebuilt,
           source: 'dynamic',
           enabled,
         })
+        if (isPrebuilt) {
+          loadedPrebuiltIds.push(safeManifest.id)
+          const hostErr = this.checkPrebuiltHostCompat(safeManifest)
+          if (hostErr) {
+            this.markError(safeManifest.id, hostErr)
+          }
+        }
       } catch {
         // skip corrupted plugin folder; user can inspect in Recovery
+      }
+    }
+
+    // Pass 2: verify inter-plugin requires after all dynamic plugins are registered
+    for (const id of loadedPrebuiltIds) {
+      const entry = this.plugins.get(id)
+      if (!entry || entry.state.status === 'error') continue
+      for (const [dep, range] of Object.entries(entry.state.manifest.requires ?? {})) {
+        if (dep.startsWith('ctx.')) continue
+        const installed = this.plugins.get(dep)
+        if (!installed || !installed.state.enabled) {
+          this.markError(id, `预构建插件依赖缺失：缺少前置插件 "${dep}" (${range})`)
+          break
+        }
+        if (!satisfiesSemverRange(installed.state.manifest.version, range)) {
+          this.markError(
+            id,
+            `预构建插件依赖不兼容：插件 "${dep}" 版本 ${installed.state.manifest.version} 不满足 "${range}"`
+          )
+          break
+        }
       }
     }
   }
@@ -400,7 +542,7 @@ export class SandboxHostService extends Service {
       return false
     }
     if (!SENSITIVE_PERMISSIONS.has(permission)) return true
-    if (entry.state.manifest.builtin || this.ownerCtx.hostDeps.autoGrantPermissions) return true
+    if (entry.state.source === 'builtin' || this.ownerCtx.hostDeps.autoGrantPermissions) return true
     if (entry.oncePermissions.has(permission)) return true
     if (await this.ownerCtx.configPatch.hasPermissionGrant(pluginId, permission)) return true
 
@@ -620,16 +762,20 @@ export class SandboxHostService extends Service {
       void wc.loadURL(`plugin://${pluginId}/index.html?v=${entry.state.bundleNonce}`)
     }
 
-    // Spawn utilityProcess worker if plugin defines hostJs
-    if (entry.hostJs && !t2.worker && this.electronDeps.utilityProcess && this.ownerCtx.hostDeps.tier2WorkerPath) {
+    // Spawn utilityProcess worker if plugin defines hostCjs (prebuilt) or hostJs (inline script)
+    const workerCode = entry.hostCjs ?? entry.hostJs
+    const workerFormat: 'cjs' | 'script' = entry.hostCjs ? 'cjs' : 'script'
+    if (workerCode && !t2.worker && this.electronDeps.utilityProcess && this.ownerCtx.hostDeps.tier2WorkerPath) {
       try {
+        const workerDir = path.dirname(this.ownerCtx.hostDeps.tier2WorkerPath)
         const worker = this.electronDeps.utilityProcess.fork(this.ownerCtx.hostDeps.tier2WorkerPath, [], {
           serviceName: `superagent-plugin-${pluginId}`,
+          execArgv: ['--permission', `--allow-fs-read=${workerDir}`],
         })
         t2.worker = worker
         worker.on('spawn', () => {
           entry.state.workerPid = worker.pid
-          worker.postMessage({ type: 'init', pluginId, code: entry.hostJs })
+          worker.postMessage({ type: 'init', pluginId, code: workerCode, format: workerFormat })
           this.broadcastPluginsUpdated()
         })
         worker.on('message', (msg: { type?: string; topic?: string; payload?: unknown; error?: string }) => {
@@ -875,6 +1021,191 @@ export class SandboxHostService extends Service {
     return list
   }
 
+  resolveBundleImportPrompt(requestId: string, decision: BundleImportDecision): boolean {
+    const pending = this.pendingBundleImports.get(requestId)
+    if (!pending) return false
+    clearTimeout(pending.timer)
+    this.pendingBundleImports.delete(requestId)
+    pending.resolve(decision)
+    return true
+  }
+
+  private async requestBundleImportApproval(pkg: DeskpBundleV2): Promise<boolean> {
+    const requestId = `bundle-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    const prompt: BundleImportPromptRequest = {
+      requestId,
+      pluginId: pkg.manifest.id,
+      pluginName: pkg.manifest.name,
+      version: pkg.manifest.version,
+      tier: pkg.manifest.tier,
+      buildMode: pkg.manifest.buildMode,
+      permissions: pkg.manifest.permissions,
+      bundledDependencies: pkg.manifest.bundledDependencies ?? {},
+      requires: pkg.manifest.requires ?? {},
+      hasHostCjs: Boolean(pkg.hostCjs),
+      nativeAddonsCount: pkg.manifest.nativeAddons?.length ?? 0,
+      bundleSizeBytes: Buffer.byteLength(pkg.bundleJs, 'utf8') + Buffer.byteLength(pkg.hostCjs ?? '', 'utf8'),
+      assetCount: Object.keys(pkg.assets ?? {}).length,
+      thirdPartyPrebuilt: pkg.manifest.buildMode === 'prebuilt-bundle',
+    }
+    this.ownerCtx.gateway.broadcast('bundle-import:prompt', prompt)
+    const decision = await new Promise<BundleImportDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingBundleImports.delete(requestId)
+        resolve('deny')
+      }, 60000)
+      this.pendingBundleImports.set(requestId, { resolve, timer })
+    })
+    return decision === 'approve'
+  }
+
+  private assertNotBuiltinOverride(pluginId: string, manifest: { builtin?: boolean }): void {
+    if (manifest.builtin === true) {
+      throw new Error('.deskp 安全拦截：第三方插件禁止声明 builtin=true')
+    }
+    if (pluginId.startsWith('builtin.') || this.plugins.get(pluginId)?.state.source === 'builtin') {
+      throw new Error(`.deskp 安全拦截：禁止覆盖官方内置插件 "${pluginId}"`)
+    }
+  }
+
+  validateDeskpV2(
+    raw: unknown,
+    opts?: { allowNativeAddons?: boolean }
+  ): DeskpBundleV2 {
+    // Step 1: Zod schema + canonical SHA-256 + optional Ed25519 signature + builtin guard
+    const parsed = DeskpBundleV2Schema.parse(raw) as DeskpBundleV2
+    const hashInput = buildDeskpV2HashInput(parsed)
+    const expectedHash = crypto.createHash('sha256').update(hashInput).digest('hex')
+    if (parsed.sha256.toLowerCase() !== expectedHash.toLowerCase()) {
+      throw new Error('.deskp v2 校验失败：SHA-256 摘要不匹配')
+    }
+    this.assertNotBuiltinOverride(parsed.manifest.id, parsed.manifest)
+    if (parsed.signature) {
+      const pubKeyPem = this.ownerCtx.hostDeps.trustedPublicKeys?.[parsed.signature.keyId]
+      if (!pubKeyPem) {
+        throw new Error(`.deskp v2 签名校验失败：未受信任的公钥 keyId "${parsed.signature.keyId}"`)
+      }
+      if (!isValidBase64Strict(parsed.signature.sig)) {
+        throw new Error('.deskp v2 签名校验失败：Ed25519 签名不是合法 base64 编码')
+      }
+      let sigOk = false
+      try {
+        sigOk = crypto.verify(
+          null,
+          Buffer.from(hashInput, 'utf8'),
+          pubKeyPem,
+          Buffer.from(parsed.signature.sig, 'base64')
+        )
+      } catch (err) {
+        throw new Error(
+          `.deskp v2 签名校验失败：${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+      if (!sigOk) {
+        throw new Error('.deskp v2 签名校验失败：Ed25519 签名无效')
+      }
+    }
+
+    // Step 2: Host compatibility, shared-runtime externals & requires declarations
+    const expectedSdk = this.ownerCtx.hostDeps.sdkProtocolVersion ?? HOST_SDK_PROTOCOL_VERSION
+    if (parsed.manifest.engines.sdkProtocol !== expectedSdk) {
+      throw new Error(
+        `.deskp v2 兼容性校验失败：需要 sdkProtocol=${parsed.manifest.engines.sdkProtocol}，当前宿主为 ${expectedSdk}`
+      )
+    }
+    const hostVersion = this.ownerCtx.hostDeps.hostVersion ?? DEFAULT_HOST_VERSION
+    if (!satisfiesSemverRange(hostVersion, parsed.manifest.engines.superagent)) {
+      throw new Error(
+        `.deskp v2 兼容性校验失败：需要宿主版本 "${parsed.manifest.engines.superagent}"，当前宿主为 ${hostVersion}`
+      )
+    }
+    for (const ext of parsed.manifest.externals ?? []) {
+      if (!Object.prototype.hasOwnProperty.call(SHARED_RUNTIME_EXTERNALS, ext)) {
+        throw new Error(
+          `.deskp v2 externals 校验失败：宿主 shared-runtime 不提供 "${ext}"`
+        )
+      }
+    }
+    for (const [dep, range] of Object.entries(parsed.manifest.requires ?? {})) {
+      if (dep.startsWith('ctx.')) {
+        const svcName = dep.slice(4)
+        if (!svcName || !this.ownerCtx.get(svcName as never)) {
+          throw new Error(`.deskp v2 依赖校验失败：宿主能力接缝 "${dep}" 未就绪`)
+        }
+        if (!satisfiesSemverRange(String(expectedSdk), range)) {
+          throw new Error(
+            `.deskp v2 依赖校验失败：宿主能力接缝 "${dep}" 版本 ${expectedSdk} 不满足 "${range}"`
+          )
+        }
+      } else {
+        const installed = this.plugins.get(dep)
+        if (!installed || !installed.state.enabled) {
+          throw new Error(`.deskp v2 依赖校验失败：缺少前置插件 "${dep}" (${range})`)
+        }
+        if (!satisfiesSemverRange(installed.state.manifest.version, range)) {
+          throw new Error(
+            `.deskp v2 依赖校验失败：插件 "${dep}" 版本 ${installed.state.manifest.version} 不满足 "${range}"`
+          )
+        }
+      }
+    }
+
+    // Step 3: Size limits, asset path/base64 checks, static security scan & nativeAddon policy
+    if (Buffer.byteLength(parsed.bundleJs, 'utf8') > MAX_BUNDLE_JS_BYTES) {
+      throw new Error('.deskp v2 安全拦截：bundleJs 体积超过 5MB 上限')
+    }
+    if (parsed.hostCjs && Buffer.byteLength(parsed.hostCjs, 'utf8') > MAX_HOST_CJS_BYTES) {
+      throw new Error('.deskp v2 安全拦截：hostCjs 体积超过 5MB 上限')
+    }
+
+    const normalizedAssets: Record<string, string> = {}
+    let totalAssetBytes = 0
+    for (const [rawKey, b64] of Object.entries(parsed.assets ?? {})) {
+      const normKey = normalizeAssetRelPath(rawKey)
+      if (!isValidAssetRelPath(normKey)) {
+        throw new Error(`.deskp v2 安全拦截：非法静态资源路径 "${rawKey}"`)
+      }
+      if (Object.prototype.hasOwnProperty.call(normalizedAssets, normKey)) {
+        throw new Error(`.deskp v2 安全拦截：存在重复的静态资源路径 "${normKey}"`)
+      }
+      if (!isValidBase64Strict(b64)) {
+        throw new Error(`.deskp v2 安全拦截：静态资源 "${rawKey}" 不是合法 base64 编码`)
+      }
+      const bytes = Buffer.from(b64, 'base64')
+      totalAssetBytes += bytes.length
+      if (totalAssetBytes > MAX_TOTAL_ASSETS_BYTES) {
+        throw new Error('.deskp v2 安全拦截：静态资源总体积超过 20MB 上限')
+      }
+      normalizedAssets[normKey] = b64
+    }
+
+    scanBundleJsSecurity(parsed.bundleJs)
+    if (parsed.hostCjs) {
+      scanHostCjsSecurity(parsed.hostCjs)
+    }
+
+    const addons = parsed.manifest.nativeAddons ?? []
+    if (addons.length > 0) {
+      if (!opts?.allowNativeAddons) {
+        throw new Error('.deskp v2 安全拦截：插件声明了 nativeAddons 原生二进制，默认禁止导入')
+      }
+      const curPlatform = process.platform as 'win32' | 'darwin' | 'linux'
+      const curArch = process.arch as 'x64' | 'arm64'
+      for (const addon of addons) {
+        if (!addon.platform.includes(curPlatform) || !addon.arch.includes(curArch)) {
+          throw new Error(
+            `.deskp v2 平台不匹配：nativeAddon "${addon.name}" 不支持 ${curPlatform}-${curArch}`
+          )
+        }
+      }
+    }
+
+    return {
+      ...parsed,
+      assets: Object.keys(normalizedAssets).length > 0 ? normalizedAssets : undefined,
+    }
+  }
+
   // ---- .deskp Package Import / Export ----
   async exportDeskp(pluginId: string): Promise<DeskpPackage> {
     const entry = this.plugins.get(pluginId)
@@ -894,8 +1225,87 @@ export class SandboxHostService extends Service {
     }
   }
 
-  async importDeskp(rawJson: string): Promise<PluginRuntimeState> {
-    const parsed = DeskpPackageSchema.parse(JSON.parse(rawJson))
+  async exportDeskpV2(pluginId: string): Promise<DeskpBundleV2> {
+    const entry = this.plugins.get(pluginId)
+    if (!entry) throw new Error(`Plugin not found: ${pluginId}`)
+    if (!entry.bundleJs) throw new Error(`Plugin "${pluginId}" has no compiled bundleJs`)
+    const manifest: DeskpBundleV2['manifest'] = {
+      ...entry.state.manifest,
+      buildMode: entry.prebuilt ? 'prebuilt-bundle' : 'source-jit',
+      engines: entry.state.manifest.engines ?? {
+        superagent: `>=${this.ownerCtx.hostDeps.hostVersion ?? DEFAULT_HOST_VERSION} <1.0.0`,
+        sdkProtocol: this.ownerCtx.hostDeps.sdkProtocolVersion ?? HOST_SDK_PROTOCOL_VERSION,
+      },
+    }
+    const base = {
+      manifest,
+      bundleJs: entry.bundleJs,
+      hostCjs: entry.hostCjs,
+      assets: entry.assets,
+      sourceTsx: entry.sourceTsx || undefined,
+    }
+    const sha256 = crypto.createHash('sha256').update(buildDeskpV2HashInput(base)).digest('hex')
+    return {
+      format: 'superagent-deskp-v2',
+      exportedAt: Date.now(),
+      ...base,
+      sha256,
+    }
+  }
+
+  async importDeskp(
+    rawJson: string,
+    opts?: { autoApprove?: boolean; allowNativeAddons?: boolean }
+  ): Promise<PluginRuntimeState> {
+    const raw = JSON.parse(rawJson) as { format?: string }
+    if (raw?.format === 'superagent-deskp-v2') {
+      const pkg = this.validateDeskpV2(raw, { allowNativeAddons: opts?.allowNativeAddons })
+
+      // Step 4: Interactive user approval for third-party prebuilt bundle
+      const autoApprove = Boolean(opts?.autoApprove || this.ownerCtx.hostDeps.autoGrantPermissions)
+      if (!autoApprove) {
+        const approved = await this.requestBundleImportApproval(pkg)
+        if (!approved) {
+          throw new Error(`用户拒绝导入预构建插件 "${pkg.manifest.id}"`)
+        }
+      }
+
+      // Step 5: Atomic persist + patch update + mount (zero JIT compile for prebuilt-bundle!)
+      const isPrebuilt = pkg.manifest.buildMode === 'prebuilt-bundle'
+      let finalBundleJs = pkg.bundleJs
+      if (!isPrebuilt) {
+        if (!pkg.sourceTsx) {
+          throw new Error('.deskp v2 source-jit 模式缺少 sourceTsx')
+        }
+        const compiled = await this.ownerCtx.jitCompiler.compilePlugin(pkg.manifest.id, pkg.sourceTsx)
+        if (!compiled.ok || !compiled.code) {
+          throw new Error(`.deskp v2 编译失败: ${compiled.errors.map((e) => e.message).join('; ')}`)
+        }
+        finalBundleJs = compiled.code
+      }
+
+      await this.ownerCtx.protocol.commitPluginToDisk(pkg.manifest.id, {
+        manifest: pkg.manifest,
+        sourceTsx: pkg.sourceTsx ?? '',
+        bundleJs: finalBundleJs,
+        hostCjs: pkg.hostCjs,
+        assets: pkg.assets,
+      })
+      await this.ownerCtx.configPatch.setPluginEnabled(pkg.manifest.id, true, true)
+      return this.registerPlugin({
+        manifest: pkg.manifest,
+        sourceTsx: pkg.sourceTsx ?? '',
+        hostCjs: pkg.hostCjs,
+        bundleJs: finalBundleJs,
+        assets: pkg.assets,
+        prebuilt: isPrebuilt,
+        source: 'dynamic',
+        enabled: true,
+      })
+    }
+
+    // Legacy .deskp v1 (source-jit) path preserved verbatim
+    const parsed = DeskpPackageSchema.parse(raw)
     const manifest = DeskPluginManifestSchema.parse(parsed.manifest) as DeskPluginManifest
     const expectedHash = crypto
       .createHash('sha256')
@@ -904,19 +1314,21 @@ export class SandboxHostService extends Service {
     if (parsed.sha256 && parsed.sha256 !== expectedHash) {
       throw new Error('.deskp 校验失败：SHA-256 摘要不匹配')
     }
-    const compiled = await this.ownerCtx.jitCompiler.compilePlugin(manifest.id, parsed.sourceTsx)
+    this.assertNotBuiltinOverride(manifest.id, manifest)
+    const safeManifest: DeskPluginManifest = { ...manifest, builtin: false }
+    const compiled = await this.ownerCtx.jitCompiler.compilePlugin(safeManifest.id, parsed.sourceTsx)
     if (!compiled.ok || !compiled.code) {
       throw new Error(`.deskp 编译失败: ${compiled.errors.map((e) => e.message).join('; ')}`)
     }
-    await this.ownerCtx.protocol.commitPluginToDisk(manifest.id, {
-      manifest,
+    await this.ownerCtx.protocol.commitPluginToDisk(safeManifest.id, {
+      manifest: safeManifest,
       sourceTsx: parsed.sourceTsx,
       bundleJs: compiled.code,
       hostJs: parsed.hostJs,
     })
-    await this.ownerCtx.configPatch.setPluginEnabled(manifest.id, true, true)
+    await this.ownerCtx.configPatch.setPluginEnabled(safeManifest.id, true, true)
     return this.registerPlugin({
-      manifest,
+      manifest: safeManifest,
       sourceTsx: parsed.sourceTsx,
       hostJs: parsed.hostJs,
       bundleJs: compiled.code,

@@ -227,15 +227,18 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
     })
 
     const existing = await this.getPluginSource(req.pluginId)
-    if (!existing) {
+    if (!existing || !existing.sourceTsx.trim()) {
+      const errMsg = !existing
+        ? `Plugin source not found: ${req.pluginId}`
+        : `预构建插件 ${req.pluginId} 未附带 sourceTsx 源码，不支持 AI 源码级修改`
       this.emitEvent(history, {
         jobId,
         stage: 'failed',
         attempt: 0,
         maxAttempts: MAX_HEAL_ATTEMPTS,
         pluginId: req.pluginId,
-        message: `未找到插件源码: ${req.pluginId}`,
-        error: `Plugin source not found: ${req.pluginId}`,
+        message: !existing ? `未找到插件源码: ${req.pluginId}` : errMsg,
+        error: errMsg,
       })
       return {
         ok: false,
@@ -244,7 +247,7 @@ export class AiCreatorService extends Service implements AiCreatorServiceContrac
         attempts: 0,
         healed: false,
         history,
-        error: `Plugin source not found: ${req.pluginId}`,
+        error: errMsg,
       }
     }
 

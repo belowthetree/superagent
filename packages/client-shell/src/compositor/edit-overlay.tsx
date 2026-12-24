@@ -33,7 +33,7 @@ interface EditInspectorProps {
   selectedPlugin: PluginRuntimeState | null
   rpc: HostRpcService
   onClose: () => void
-  onChangeLayoutMode: (mode: LayoutMode) => void
+  onChangeLayoutMode: (mode: string) => void
   onSetThemePreset: (preset: ThemePresetId) => void
   onUpdateThemeToken: (key: keyof ThemeTokens, value: string) => void
   onUpdateNodeProp: (nodeId: string, key: string, value: unknown) => void
@@ -51,7 +51,7 @@ const PRESET_LIST: Array<{ id: ThemePresetId; name: string }> = [
   { id: 'cyber-neon', name: '赛博霓虹' },
 ]
 
-const LAYOUT_MODES: Array<{ id: LayoutMode; label: string }> = [
+const DEFAULT_LAYOUT_MODES: Array<{ id: string; label: string }> = [
   { id: 'free', label: '自由窗口' },
   { id: 'tiling', label: 'Dwindle 平铺' },
   { id: 'grid', label: '网格布局' },
@@ -77,22 +77,55 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 }) => {
   const [tab, setTab] = useState<'props' | 'theme' | 'info'>('props')
   const [sourcePreview, setSourcePreview] = useState<string>('')
+  const [hasEditableSource, setHasEditableSource] = useState<boolean>(true)
+  const [layoutModes, setLayoutModes] = useState<Array<{ id: string; label: string }>>(DEFAULT_LAYOUT_MODES)
   const [statusMsg, setStatusMsg] = useState<string>('')
 
   useEffect(() => {
-    setSourcePreview('')
-    if (tab === 'info' && selectedPlugin) {
-      void rpc
-        .invoke<{ sourceTsx: string } | null>('ai.getPluginSource', selectedPlugin.manifest.id)
-        .then((res) => setSourcePreview(res?.sourceTsx ?? ''))
-        .catch(() => undefined)
+    let cancelled = false
+    void rpc
+      .invoke<Array<{ id: string; label: string }>>('wm.listStrategies')
+      .then((list) => {
+        if (!cancelled && Array.isArray(list) && list.length > 0) {
+          setLayoutModes(list)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
     }
-  }, [tab, selectedPlugin?.manifest.id, rpc])
+  }, [rpc])
+
+  useEffect(() => {
+    setSourcePreview('')
+    if (!selectedPlugin) {
+      setHasEditableSource(false)
+      return
+    }
+    let cancelled = false
+    setHasEditableSource(selectedPlugin.manifest.buildMode !== 'prebuilt-bundle')
+    void rpc
+      .invoke<{ sourceTsx: string } | null>('ai.getPluginSource', selectedPlugin.manifest.id)
+      .then((res) => {
+        if (cancelled) return
+        const src = res?.sourceTsx ?? ''
+        setSourcePreview(src)
+        setHasEditableSource(Boolean(src.trim()))
+      })
+      .catch(() => {
+        if (!cancelled) setHasEditableSource(selectedPlugin.manifest.buildMode !== 'prebuilt-bundle')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedPlugin?.manifest.id, selectedPlugin?.manifest.buildMode, rpc])
 
   const handleExportDeskp = async () => {
     if (!selectedPlugin) return
     try {
-      const pkg = await rpc.invoke<Record<string, unknown>>('plugin.exportDeskp', selectedPlugin.manifest.id)
+      const rpcMethod =
+        selectedPlugin.manifest.buildMode === 'prebuilt-bundle' ? 'plugin.exportDeskpV2' : 'plugin.exportDeskp'
+      const pkg = await rpc.invoke<Record<string, unknown>>(rpcMethod, selectedPlugin.manifest.id)
       const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -100,7 +133,9 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
       a.download = `${selectedPlugin.manifest.id}.deskp`
       a.click()
       URL.revokeObjectURL(url)
-      setStatusMsg('已导出 .deskp 插件包')
+      setStatusMsg(
+        rpcMethod === 'plugin.exportDeskpV2' ? '已导出预构建 .deskp v2 插件包' : '已导出 .deskp 插件包'
+      )
     } catch (e) {
       setStatusMsg(`导出失败: ${e instanceof Error ? e.message : String(e)}`)
     }
@@ -131,7 +166,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
   const isLightTheme = scene.theme.presetId === 'glass-light'
   const selectBg = isLightTheme ? '#f8fafc' : '#0f172a'
   const selectColor = isLightTheme ? '#0f172a' : '#f1f5f9'
-  const activeLayoutLabel = LAYOUT_MODES.find((m) => m.id === scene.layoutMode)?.label ?? '自由窗口'
+  const activeLayoutLabel = layoutModes.find((m) => m.id === scene.layoutMode)?.label ?? '自由窗口'
 
   return (
     <aside
@@ -191,7 +226,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
               color: selectColor,
             }}
           >
-            {LAYOUT_MODES.map((m) => (
+            {layoutModes.map((m) => (
               <option
                 key={m.id}
                 value={m.id}
@@ -367,10 +402,13 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 
                 <button
                   onClick={() => onOpenAiModify(selectedPlugin.manifest.id)}
-                  className="mt-2 py-2 rounded-lg font-semibold cursor-pointer"
+                  disabled={selectedPlugin.manifest.buildMode === 'prebuilt-bundle' && !hasEditableSource}
+                  className="mt-2 py-2 rounded-lg font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   style={{ background: 'var(--desk-accent)', color: '#08101e' }}
                 >
-                  AI 局部魔改此挂件源码
+                  {selectedPlugin.manifest.buildMode === 'prebuilt-bundle' && !hasEditableSource
+                    ? '预构建插件无源码（不可 AI 魔改）'
+                    : 'AI 局部魔改此挂件源码'}
                 </button>
               </>
             )}
@@ -474,11 +512,66 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
             ) : (
               <>
                 <div className="p-3 rounded-xl border flex flex-col gap-1 text-[11px]" style={{ borderColor: 'var(--desk-border)' }}>
-                  <div><strong>ID:</strong> {selectedPlugin.manifest.id}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span><strong>ID:</strong> {selectedPlugin.manifest.id}</span>
+                    <span
+                      className="text-[9px] px-1.5 py-0.5 rounded-full shrink-0"
+                      style={{
+                        background:
+                          selectedPlugin.manifest.buildMode === 'prebuilt-bundle'
+                            ? 'rgba(56,189,248,0.18)'
+                            : 'rgba(148,163,184,0.15)',
+                        color:
+                          selectedPlugin.manifest.buildMode === 'prebuilt-bundle'
+                            ? 'var(--desk-accent)'
+                            : 'var(--desk-text-secondary)',
+                      }}
+                    >
+                      {selectedPlugin.manifest.buildMode === 'prebuilt-bundle' ? '预构建 Bundle' : '源码 JIT'}
+                    </span>
+                  </div>
                   <div><strong>版本:</strong> v{selectedPlugin.manifest.version} · Tier {selectedPlugin.manifest.tier}</div>
+                  {selectedPlugin.manifest.engines && (
+                    <div>
+                      <strong>兼容宿主:</strong> {selectedPlugin.manifest.engines.superagent} (SDK v{selectedPlugin.manifest.engines.sdkProtocol})
+                    </div>
+                  )}
                   <div><strong>坐标:</strong> x={Math.round(selectedNode.x)}, y={Math.round(selectedNode.y)}, {Math.round(selectedNode.w)}×{Math.round(selectedNode.h)}</div>
                   <div><strong>来源:</strong> {selectedPlugin.source === 'builtin' ? '官方内置' : 'AI / 动态插件'}</div>
                 </div>
+
+                {selectedPlugin.manifest.bundledDependencies &&
+                  Object.keys(selectedPlugin.manifest.bundledDependencies).length > 0 && (
+                    <div>
+                      <div className="text-[11px] font-semibold mb-1.5">已预打包依赖</div>
+                      <div className="p-2 rounded-lg border font-mono text-[10px] flex flex-col gap-0.5" style={{ borderColor: 'var(--desk-border)', background: 'rgba(2,6,23,0.25)' }}>
+                        {Object.entries(selectedPlugin.manifest.bundledDependencies).map(([dep, ver]) => (
+                          <div key={dep} className="flex justify-between gap-2">
+                            <span className="truncate">{dep}</span>
+                            <span className="opacity-65 shrink-0">{ver}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                {selectedPlugin.manifest.requires &&
+                  Object.keys(selectedPlugin.manifest.requires).length > 0 && (
+                    <div>
+                      <div className="text-[11px] font-semibold mb-1.5">前置能力 / 插件依赖</div>
+                      <div className="flex flex-wrap gap-1 font-mono text-[10px]">
+                        {Object.entries(selectedPlugin.manifest.requires).map(([dep, ver]) => (
+                          <span
+                            key={dep}
+                            className="px-2 py-0.5 rounded-full border"
+                            style={{ borderColor: 'var(--desk-border)', background: 'rgba(148,163,184,0.1)' }}
+                          >
+                            {dep} {ver}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                 <div>
                   <div className="text-[11px] font-semibold mb-1.5">权限声明</div>

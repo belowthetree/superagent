@@ -13,7 +13,11 @@
     "packages/builtin-plugins/src/client.ts",
     "packages/builtin-plugins/src/plugin-wallpaper/**/*.tsx",
     "packages/builtin-plugins/src/plugin-statusbar/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-launcher/**/*.ts",
     "packages/builtin-plugins/src/plugin-launcher/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-window-switcher/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-snap-preview/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-focus-border/**/*.tsx",
     "packages/builtin-plugins/src/plugin-ai-creator/AiCreatorPanel.tsx",
     "packages/builtin-plugins/src/plugin-ai-creator/presets.ts"
   ]

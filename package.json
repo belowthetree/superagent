@@ -13,6 +13,7 @@
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "vitest run",
     "smoke": "node scripts/run-smoke.mjs",
+    "pack:plugin": "node scripts/superagent-pack.mjs",
     "start": "electron ."
   },
   "dependencies": {
