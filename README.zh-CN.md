@@ -115,6 +115,19 @@ pnpm smoke
 
 > 运行 `pnpm dev` 时如修改了 `packages/host-kernel/native/key-hook.c`，请先退出正在运行的 `superagent` 实例再重新启动，以避免 `sa-key-hook.exe` 被占用无法覆盖。
 
+## 自动发布（GitHub Actions）
+
+`.github/workflows/release.yml` 会在推送到 `main` 后自动检查 `package.json` 的版本号：
+
+1. 若该版本对应的 GitHub Release 尚未发布，则在 `windows-latest`、`macos-latest`、`ubuntu-latest` 三端矩阵上并行安装依赖、执行 `pnpm typecheck` 与 `pnpm build`（Windows 端同时编译 `sa-key-hook.exe`）。
+2. 运行 `scripts/package-release.mjs`，生成三端便携版产物：
+   - `dist/superagent-<version>-win-<arch>.zip`（解压后运行 `superagent.exe`）
+   - `dist/superagent-<version>-mac-<arch>.zip`（解压后运行 `superagent.app`）
+   - `dist/superagent-<version>-linux-<arch>.tar.gz`（解压后运行 `./superagent`）
+3. 汇总三端产物，创建并推送 `v<version>` 标签，同时发布 GitHub Release 并上传全部产物。
+
+**发版步骤**：修改 `package.json` 中的 `version` → 提交并推送到 `main` 即可。也可以在 Actions 页面手动触发 `Release` 工作流，勾选 `force` 可对已发布的同版本重新构建并更新 Release。
+
 ## 许可协议
 
 本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（SPDX 标识：`LicenseRef-MITNC-1.0`）。

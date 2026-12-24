@@ -118,6 +118,19 @@ pnpm pack:plugin <pluginDir>
 
 > If you modify `packages/host-kernel/native/key-hook.c` while using `pnpm dev`, exit the running `superagent` instance first so `sa-key-hook.exe` is not locked when rebuilding.
 
+## Automated Release (GitHub Actions)
+
+`.github/workflows/release.yml` runs on every push to `main` and checks the version in `package.json`:
+
+1. If no GitHub Release exists for that version, it installs dependencies and runs `pnpm typecheck` and `pnpm build` in parallel across `windows-latest`, `macos-latest`, and `ubuntu-latest` (the Windows job also compiles `sa-key-hook.exe`).
+2. It runs `scripts/package-release.mjs` to produce portable archives for all three platforms:
+   - `dist/superagent-<version>-win-<arch>.zip` (extract and run `superagent.exe`)
+   - `dist/superagent-<version>-mac-<arch>.zip` (extract and run `superagent.app`)
+   - `dist/superagent-<version>-linux-<arch>.tar.gz` (extract and run `./superagent`)
+3. It collects all artifacts, creates and pushes the `v<version>` tag, then publishes the GitHub Release with every archive attached.
+
+**To release**: bump `version` in `package.json`, commit, and push to `main`. You can also run the `Release` workflow manually from the Actions tab; enable `force` to rebuild and update an existing release for the same version.
+
 ## License
 
 This project is licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)** (SPDX identifier: `LicenseRef-MITNC-1.0`).
