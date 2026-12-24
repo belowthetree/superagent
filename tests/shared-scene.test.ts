@@ -110,7 +110,7 @@ describe('shared contracts & scene layout algorithms', () => {
   })
 
   it('parses v3 -> v4 scenes preserving optional displayKey and keeping v1/v2 migrations intact', () => {
-    expect(SCENE_VERSION).toBe(4)
+    expect(SCENE_VERSION).toBe(5)
 
     const v3 = SceneGraphSchema.safeParse({
       version: 3,
@@ -145,6 +145,66 @@ describe('shared contracts & scene layout algorithms', () => {
       ],
     })
     expect(invalid.success).toBe(false)
+  })
+
+  it('restyles saved glass-light scenes to the monochrome palette but keeps hand-tuned tokens', () => {
+    // The glass-light tokens exactly as scene v4 shipped them (colourful wallpaper, blue accent).
+    const legacyLight = {
+      presetId: 'glass-light',
+      '--desk-bg-wallpaper':
+        'radial-gradient(120% 90% at 12% 8%, #a8ccff 0%, rgba(168,204,255,0) 55%), radial-gradient(100% 80% at 88% 14%, #dcc2ff 0%, rgba(220,194,255,0) 60%), radial-gradient(120% 100% at 50% 112%, #ffd0b5 0%, rgba(255,208,181,0) 62%), #e8edfb',
+      '--desk-bg-surface': 'rgba(246, 246, 248, 0.66)',
+      '--desk-bg-surface-strong': 'rgba(250, 250, 252, 0.8)',
+      '--desk-bg-control': 'rgba(0, 0, 0, 0.06)',
+      '--desk-bg-hover': 'rgba(0, 0, 0, 0.05)',
+      '--desk-bg-active': 'rgba(0, 0, 0, 0.09)',
+      '--desk-bg-raised': 'rgba(255, 255, 255, 0.95)',
+      '--desk-scrim': 'rgba(0, 0, 0, 0.24)',
+      '--desk-blur': '30px',
+      '--desk-radius': '12px',
+      '--desk-radius-sm': '7px',
+      '--desk-border': 'rgba(0, 0, 0, 0.10)',
+      '--desk-border-active': 'rgba(0, 122, 255, 0.85)',
+      '--desk-separator': 'rgba(0, 0, 0, 0.10)',
+      '--desk-text-primary': '#1d1d1f',
+      '--desk-text-secondary': 'rgba(60, 60, 67, 0.6)',
+      '--desk-text-on-accent': '#ffffff',
+      '--desk-accent': '#007aff',
+      '--desk-accent-soft': 'rgba(0, 122, 255, 0.14)',
+      '--desk-danger': '#ff3b30',
+      '--desk-danger-soft': 'rgba(255, 59, 48, 0.12)',
+      '--desk-warning': '#ff9f0a',
+      '--desk-warning-soft': 'rgba(255, 159, 10, 0.14)',
+      '--desk-success': '#34c759',
+      '--desk-success-soft': 'rgba(52, 199, 89, 0.14)',
+      '--desk-shadow': '0 20px 50px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.12)',
+      '--desk-font-family':
+        '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+    }
+
+    const untouched = SceneGraphSchema.safeParse({ version: 4, theme: legacyLight })
+    expect(untouched.success && untouched.data.theme).toEqual(THEME_PRESETS['glass-light'])
+    // The version is left for the client's own migration to bump and persist.
+    expect(untouched.success && untouched.data.version).toBe(4)
+
+    // A hand-tuned accent survives; every token still holding the old preset value is restyled.
+    const tuned = SceneGraphSchema.safeParse({
+      version: 4,
+      theme: { ...legacyLight, '--desk-accent': '#ff2d55' },
+    })
+    expect(tuned.success && tuned.data.theme['--desk-accent']).toBe('#ff2d55')
+    expect(tuned.success && tuned.data.theme['--desk-bg-surface']).toBe(
+      THEME_PRESETS['glass-light']['--desk-bg-surface']
+    )
+
+    // Dark scenes and already-restyled scenes pass through untouched.
+    const dark = SceneGraphSchema.safeParse({ version: 4, theme: THEME_PRESETS['glass-dark'] })
+    expect(dark.success && dark.data.theme).toEqual(THEME_PRESETS['glass-dark'])
+    const current = SceneGraphSchema.safeParse({
+      version: SCENE_VERSION,
+      theme: THEME_PRESETS['glass-light'],
+    })
+    expect(current.success && current.data.theme).toEqual(THEME_PRESETS['glass-light'])
   })
 
   it('resolves display ownership with hot-unplug fallback and re-plug restoration', () => {

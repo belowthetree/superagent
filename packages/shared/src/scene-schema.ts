@@ -38,8 +38,13 @@ export interface ThemeTokens {
 
 /**
  * macOS-style light / dark vibrancy themes.
- * Values follow Apple's system colors: `#0a84ff` / `#007aff` accent, `#f5f5f7` / `#1d1d1f`
- * label, translucent window materials with heavy blur + saturation (see `--desk-material`
+ *
+ * - `glass-dark`: Apple's system colors (`#0a84ff` accent, `#f5f5f7` label).
+ * - `glass-light`: minimal monochrome — white / grey / near-black only, no coloured accent.
+ *   Status colors (danger / warning / success) stay colored on purpose so a broken plugin or
+ *   a pending approval still reads at a glance.
+ *
+ * Both use translucent window materials with heavy blur + saturation (see `--desk-material`
  * in the shell stylesheet).
  */
 export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
@@ -78,35 +83,73 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
   'glass-light': {
     presetId: 'glass-light',
     '--desk-bg-wallpaper':
-      'radial-gradient(120% 90% at 12% 8%, #a8ccff 0%, rgba(168,204,255,0) 55%), radial-gradient(100% 80% at 88% 14%, #dcc2ff 0%, rgba(220,194,255,0) 60%), radial-gradient(120% 100% at 50% 112%, #ffd0b5 0%, rgba(255,208,181,0) 62%), #e8edfb',
-    '--desk-bg-surface': 'rgba(246, 246, 248, 0.66)',
-    '--desk-bg-surface-strong': 'rgba(250, 250, 252, 0.8)',
-    '--desk-bg-control': 'rgba(0, 0, 0, 0.06)',
-    '--desk-bg-hover': 'rgba(0, 0, 0, 0.05)',
-    '--desk-bg-active': 'rgba(0, 0, 0, 0.09)',
+      'radial-gradient(120% 90% at 12% 8%, #ffffff 0%, rgba(255,255,255,0) 55%), radial-gradient(100% 80% at 88% 14%, #d6d6db 0%, rgba(214,214,219,0) 60%), radial-gradient(120% 100% at 50% 112%, #c9c9ce 0%, rgba(201,201,206,0) 62%), #ececee',
+    '--desk-bg-surface': 'rgba(255, 255, 255, 0.72)',
+    '--desk-bg-surface-strong': 'rgba(255, 255, 255, 0.86)',
+    '--desk-bg-control': 'rgba(0, 0, 0, 0.05)',
+    '--desk-bg-hover': 'rgba(0, 0, 0, 0.04)',
+    '--desk-bg-active': 'rgba(0, 0, 0, 0.08)',
     '--desk-bg-raised': 'rgba(255, 255, 255, 0.95)',
     '--desk-scrim': 'rgba(0, 0, 0, 0.24)',
     '--desk-blur': '30px',
     '--desk-radius': '12px',
     '--desk-radius-sm': '7px',
-    '--desk-border': 'rgba(0, 0, 0, 0.10)',
-    '--desk-border-active': 'rgba(0, 122, 255, 0.85)',
-    '--desk-separator': 'rgba(0, 0, 0, 0.10)',
+    '--desk-border': 'rgba(0, 0, 0, 0.08)',
+    '--desk-border-active': 'rgba(29, 29, 31, 0.8)',
+    '--desk-separator': 'rgba(0, 0, 0, 0.08)',
     '--desk-text-primary': '#1d1d1f',
     '--desk-text-secondary': 'rgba(60, 60, 67, 0.6)',
     '--desk-text-on-accent': '#ffffff',
-    '--desk-accent': '#007aff',
-    '--desk-accent-soft': 'rgba(0, 122, 255, 0.14)',
+    '--desk-accent': '#1d1d1f',
+    '--desk-accent-soft': 'rgba(0, 0, 0, 0.07)',
     '--desk-danger': '#ff3b30',
     '--desk-danger-soft': 'rgba(255, 59, 48, 0.12)',
     '--desk-warning': '#ff9f0a',
     '--desk-warning-soft': 'rgba(255, 159, 10, 0.14)',
     '--desk-success': '#34c759',
     '--desk-success-soft': 'rgba(52, 199, 89, 0.14)',
-    '--desk-shadow': '0 20px 50px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.12)',
+    '--desk-shadow': '0 20px 50px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.08)',
     '--desk-font-family':
       '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
   },
+}
+
+/**
+ * `glass-light` exactly as it shipped before the monochrome restyle (scene v4 and earlier).
+ * Saved scenes store the full token set, so a scene still holding these values would never
+ * pick up the new palette on its own — see `restyleLightTheme`.
+ */
+const LEGACY_GLASS_LIGHT_TOKENS: ThemeTokens = {
+  presetId: 'glass-light',
+  '--desk-bg-wallpaper':
+    'radial-gradient(120% 90% at 12% 8%, #a8ccff 0%, rgba(168,204,255,0) 55%), radial-gradient(100% 80% at 88% 14%, #dcc2ff 0%, rgba(220,194,255,0) 60%), radial-gradient(120% 100% at 50% 112%, #ffd0b5 0%, rgba(255,208,181,0) 62%), #e8edfb',
+  '--desk-bg-surface': 'rgba(246, 246, 248, 0.66)',
+  '--desk-bg-surface-strong': 'rgba(250, 250, 252, 0.8)',
+  '--desk-bg-control': 'rgba(0, 0, 0, 0.06)',
+  '--desk-bg-hover': 'rgba(0, 0, 0, 0.05)',
+  '--desk-bg-active': 'rgba(0, 0, 0, 0.09)',
+  '--desk-bg-raised': 'rgba(255, 255, 255, 0.95)',
+  '--desk-scrim': 'rgba(0, 0, 0, 0.24)',
+  '--desk-blur': '30px',
+  '--desk-radius': '12px',
+  '--desk-radius-sm': '7px',
+  '--desk-border': 'rgba(0, 0, 0, 0.10)',
+  '--desk-border-active': 'rgba(0, 122, 255, 0.85)',
+  '--desk-separator': 'rgba(0, 0, 0, 0.10)',
+  '--desk-text-primary': '#1d1d1f',
+  '--desk-text-secondary': 'rgba(60, 60, 67, 0.6)',
+  '--desk-text-on-accent': '#ffffff',
+  '--desk-accent': '#007aff',
+  '--desk-accent-soft': 'rgba(0, 122, 255, 0.14)',
+  '--desk-danger': '#ff3b30',
+  '--desk-danger-soft': 'rgba(255, 59, 48, 0.12)',
+  '--desk-warning': '#ff9f0a',
+  '--desk-warning-soft': 'rgba(255, 159, 10, 0.14)',
+  '--desk-success': '#34c759',
+  '--desk-success-soft': 'rgba(52, 199, 89, 0.14)',
+  '--desk-shadow': '0 20px 50px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.12)',
+  '--desk-font-family':
+    '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
 }
 
 export const ThemeTokensSchema = z.object({
@@ -173,11 +216,15 @@ export type SceneNode = z.infer<typeof SceneNodeSchema>
  * v2: macOS light/dark redesign — every preset's tokens were replaced, pixel-retro / cyber-neon removed.
  * v3: canvas widgets stopped following the window manager's tiling mode.
  * v4: multi-display canvas — optional per-node `displayKey` ownership with hot-plug fallback.
+ * v5: `glass-light` restyled to a monochrome black / white / grey palette.
  */
-export const SCENE_VERSION = 4
+export const SCENE_VERSION = 5
 
 /** v1 stored the full token set, so a v1 theme fails the current strict schema. */
 const THEME_MIGRATED_VERSION = 2
+
+/** First version whose `glass-light` tokens are the monochrome palette. */
+const THEME_RESTYLED_VERSION = 5
 
 const LEGACY_PRESET_IDS: Record<string, ThemePresetId> = {
   'pixel-retro': 'glass-dark',
@@ -191,18 +238,41 @@ function resolvePresetId(value: unknown): ThemePresetId {
 }
 
 /**
+ * v4 → v5: swap the pre-restyle `glass-light` tokens for the monochrome palette.
+ *
+ * Only tokens still holding the previous preset's value are replaced; a token the user
+ * hand-tuned (accent picker, `desktop.set_theme`) is kept, so a customisation is never
+ * silently overwritten. Idempotent: once a token holds the new value it no longer matches
+ * the legacy one.
+ */
+function restyleLightTheme(scene: Record<string, unknown>): unknown {
+  const theme = scene.theme
+  if (!theme || typeof theme !== 'object' || Array.isArray(theme)) return scene
+  const stored = theme as Record<string, unknown>
+  if (stored.presetId !== 'glass-light') return scene
+  const next: Record<string, unknown> = { ...stored }
+  for (const [key, legacyValue] of Object.entries(LEGACY_GLASS_LIGHT_TOKENS)) {
+    if (stored[key] !== legacyValue) continue
+    next[key] = THEME_PRESETS['glass-light'][key as keyof ThemeTokens]
+  }
+  return { ...scene, theme: next }
+}
+
+/**
  * v1 scenes stored the full token set, so a v1 theme fails the current strict schema.
  * Rewrite it to the preset it selected instead of letting the whole scene fall back to
  * the default (which would drop the user's layout).
  *
- * v2 scenes pass through untouched: the v2 → v3 step (un-stretching widgets that the
+ * v2+ scenes keep their version: the v2 → v3 step (un-stretching widgets that the
  * window manager's tiling mode had stretched) needs plugin manifests, so the client owns it.
  */
 function migrateScene(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
   const scene = raw as Record<string, unknown>
   const version = typeof scene.version === 'number' ? scene.version : 1
-  if (version >= THEME_MIGRATED_VERSION) return scene
+  if (version >= THEME_MIGRATED_VERSION) {
+    return version < THEME_RESTYLED_VERSION ? restyleLightTheme(scene) : scene
+  }
   const theme = scene.theme
   const presetId = resolvePresetId(
     theme && typeof theme === 'object' ? (theme as Record<string, unknown>).presetId : undefined

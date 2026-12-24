@@ -27,6 +27,13 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
   const drift = (variant: 'a' | 'b' | 'c') =>
     motion ? `desk-aurora-blob desk-aurora-blob-${variant}` : ''
 
+  // Dark: macOS system colors (blue, indigo, purple). Light: strictly monochrome, so the
+  // blobs are white / grey — never the accent, which is near-black in that preset.
+  const blobs = isLight
+    ? { a: '#ffffff', b: '#c7c7cc', c: '#aeaeb2' }
+    : { a: theme['--desk-accent'], b: '#5e5ce6', c: '#bf5af2' }
+  const meshSecondary = isLight ? 'rgba(0, 0, 0, 0.05)' : 'rgba(191, 90, 242, 0.16)'
+
   return (
     <div
       className="fixed inset-0 overflow-hidden pointer-events-none select-none"
@@ -35,27 +42,27 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         zIndex: 0,
       }}
     >
-      {/* Aurora blobs in macOS system colors: blue, indigo, warm orange / purple. */}
+      {/* Aurora blobs: accent + indigo + purple (dark) / white + greys (light). */}
       {style === 'aurora' && (
         <>
           <div
             className={`absolute -top-32 -left-24 w-[640px] h-[640px] rounded-full blur-[120px] ${drift('a')}`}
             style={{
-              background: theme['--desk-accent'],
+              background: blobs.a,
               opacity: (isLight ? 0.3 : 0.26) * intensity,
             }}
           />
           <div
             className={`absolute top-[28%] right-[-8%] w-[560px] h-[560px] rounded-full blur-[130px] ${drift('b')}`}
             style={{
-              background: '#5e5ce6',
+              background: blobs.b,
               opacity: (isLight ? 0.26 : 0.24) * intensity,
             }}
           />
           <div
             className={`absolute bottom-[-16%] left-[32%] w-[620px] h-[420px] rounded-full blur-[140px] ${drift('c')}`}
             style={{
-              background: isLight ? '#ff9f0a' : '#bf5af2',
+              background: blobs.c,
               opacity: (isLight ? 0.22 : 0.2) * intensity,
             }}
           />
@@ -67,7 +74,7 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         <div
           className="absolute inset-0"
           style={{
-            backgroundImage: `radial-gradient(circle at 18% 24%, ${theme['--desk-accent-soft']} 0%, transparent 45%), radial-gradient(circle at 82% 70%, rgba(191, 90, 242, 0.16) 0%, transparent 50%)`,
+            backgroundImage: `radial-gradient(circle at 18% 24%, ${theme['--desk-accent-soft']} 0%, transparent 45%), radial-gradient(circle at 82% 70%, ${meshSecondary} 0%, transparent 50%)`,
           }}
         />
       )}
