@@ -14,17 +14,14 @@
 
 ### 内核基座与内置插件边界
 - **保留在内核基座（不应插件化）**：`IpcGatewayService`、`ConfigPatchService`、`PluginProtocolService`、`JitCompilerService`、`SandboxHostService`、`OSBridgeService`（含 `sa-key-hook.exe`）、`InspectHostService`、硬件逃生舱、看门狗、`RecoveryApp`、`PermissionModal`、合成器底座。
-- **已真正插件化**：`plugin-llm-router`（`ctx.llm`）、`plugin-ai-creator/host`（`ctx.aiCreator`）、`builtin.clock-note`（Tier 1）、`builtin.tier2-monitor`（Tier 2）。
-- **适合后续抽离为官方内置插件的模块**：
-  1. 宿主服务插件：`plugin-window-manager`（`ctx.wm`）、`plugin-window-switcher`（`ctx.switcher`）、`plugin-focus-border` / `plugin-snap-preview`；
-  2. Tier 0 壳层 UI 插件（接通 `desk.bundle.yml` / `desk.patch.yml` 的 `enabled` 与 `config`）：`plugin-launcher`（含 SearchProvider / ChatProvider 注册点）、`plugin-statusbar`、`plugin-wallpaper`、`plugin-ai-creator` 前端面板；
-  3. 低优先级工具面板：自由编辑检查器、沙箱健康监控面板。
+- **已真正插件化**：`plugin-llm-router`（`ctx.llm`）、`plugin-window-manager`（`ctx.wm`）、`plugin-window-switcher`（`ctx.switcher`）、`plugin-focus-border` / `plugin-snap-preview`、`builtin.clock-note`（Tier 1）、`builtin.tier2-monitor`（Tier 2），以及接通启停开关的 `plugin-launcher`、`plugin-statusbar`、`plugin-wallpaper`。
+- **Phase 9 架构收敛（见 [`07-智体Agent架构.md`](./07-智体Agent架构.md)）**：将下线独立的 `plugin-ai-creator` / `AiCreatorPanel` 造物台，统一收敛为官方内置插件 `plugin-agent`（`ctx.agent`），原造挂件/魔改/自愈能力收编为内置 `widget.*` 工具。
 
 ---
 
 ## 二、 Tier 1 轻量插件：单文件 JIT 与 AI 自愈管线（`.deskp` v1，已实现）
 
-针对“AI 一句话秒级造挂件”，保持**无 `npm/pnpm` 依赖、百毫秒内存编译**：
+针对“AI 一句话秒级造挂件”，保持**无 `npm/pnpm` 依赖、百毫秒内存编译**（Phase 9 起由统一智体 `ctx.agent` 的 `widget.create` / `widget.modify` / `widget.repair` 工具调用，不再保留独立 AI 造物台面板）：
 
 1. **运行时自省（`desktop_inspect`）**：汇总活跃服务、RPC 方法、总线 Topic、主题 Token 与画布空闲矩形注入 Prompt。
 2. **内存 `esbuild` 转译（`JitCompilerService`）**：
