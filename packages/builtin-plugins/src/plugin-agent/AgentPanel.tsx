@@ -444,6 +444,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
   const [wmMode, setWmMode] = useState<LayoutMode>('agent-deck')
   const [deckConfig, setDeckConfig] = useState<DeckConfig | null>(null)
+  const [perMonitorModes, setPerMonitorModes] = useState<Record<string, LayoutMode>>({})
 
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
   const [activeProviderId, setActiveProviderId] = useState('mock-demo')
@@ -601,6 +602,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     ])
     if (wmSt?.mode) setWmMode(wmSt.mode)
     if (mergedCfg?.deck) setDeckConfig(mergedCfg.deck)
+    if (mergedCfg?.monitors?.perMonitor) {
+      const overrides: Record<string, LayoutMode> = {}
+      for (const [k, v] of Object.entries(mergedCfg.monitors.perMonitor)) {
+        if (v?.windowLayoutMode) overrides[k] = v.windowLayoutMode
+      }
+      setPerMonitorModes(overrides)
+    } else {
+      setPerMonitorModes({})
+    }
     if (Array.isArray(provList)) setProviders(provList)
     if (activeProv) {
       setActiveProviderId(activeProv.id)
@@ -2200,6 +2210,30 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
                         仅在 Dwindle 平铺模式下显示窗口焦点框并禁用 Alt+Tab；其他模式（含智能优先模式）自动隐藏焦点框。
                       </div>
+                      {Object.keys(perMonitorModes).length > 0 && (
+                        <div className="flex items-center justify-between gap-2 text-[11px] pt-1">
+                          <span style={{ color: 'var(--desk-warning)' }}>
+                            当前存在 {Object.keys(perMonitorModes).length} 个显示器独立布局覆盖（
+                            {Object.entries(perMonitorModes)
+                              .map(([k, m]) => `${k}: ${m}`)
+                              .join('，')}
+                            ）
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const keys = Object.keys(perMonitorModes)
+                              setPerMonitorModes({})
+                              void Promise.all(
+                                keys.map((k) => rpc.invoke('wm.setDisplayMode', k, null))
+                              ).catch(() => undefined)
+                            }}
+                            className="desk-btn desk-btn-sm shrink-0"
+                          >
+                            清除分屏覆盖
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="desk-card p-3 flex flex-col gap-3">

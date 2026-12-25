@@ -234,10 +234,19 @@ export function computeDeckLayoutPx(
   }
 
   // `deck` 与 `home`（预置在 agentHomeWindow 后方）共享完全一致的堆叠几何布局。
+  const stageHDip = stageH / sf
+  const effectiveHeightRatio =
+    stageHDip < 680 && cfg.activePageHeightRatio <= DEFAULT_DECK_CONFIG.activePageHeightRatio
+      ? clamp(
+          cfg.activePageHeightRatio + ((680 - stageHDip) / 680) * 0.12,
+          cfg.activePageHeightRatio,
+          0.93
+        )
+      : cfg.activePageHeightRatio
   const minCardW = Math.min(stageW, Math.round(480 * sf))
   const minCardH = Math.min(stageH, Math.round(360 * sf))
   const cardW = Math.round(clamp(Math.round(stageW * cfg.activePageWidthRatio), minCardW, stageW))
-  const cardH = Math.round(clamp(Math.round(stageH * cfg.activePageHeightRatio), minCardH, stageH))
+  const cardH = Math.round(clamp(Math.round(stageH * effectiveHeightRatio), minCardH, stageH))
   const centerX = stageX + Math.round((stageW - cardW) / 2)
   const centerY = stageY + Math.round((stageH - cardH) / 2)
 
@@ -246,7 +255,8 @@ export function computeDeckLayoutPx(
     Math.round(cfg.stackOffsetXDip * sf),
     Math.floor(sideMargin / Math.max(1, cfg.maxVisibleStackDepth))
   )
-  const insetYPx = Math.round(cfg.stackInsetYDip * sf)
+  const insetScale = stageHDip < 680 ? clamp(stageHDip / 680, 0.4, 1) : 1
+  const insetYPx = Math.round(cfg.stackInsetYDip * insetScale * sf)
   const visualSign = cfg.pagerSide === 'right' ? 1 : -1
 
   const minDeepW = Math.min(cardW, Math.round(420 * sf))

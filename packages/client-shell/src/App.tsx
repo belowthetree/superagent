@@ -1428,7 +1428,14 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .catch(() => undefined)
     void rpc
       .invoke<DeckState>('wm.getDeckState', myDisplayId)
-      .then((ds) => ds && setDeckState(ds))
+      .then((ds) => {
+        if (!ds) return
+        setDeckState((prev) => ({
+          ...ds,
+          workAreaDip: ds.workAreaDip ?? prev.workAreaDip,
+          windowOriginX: ds.windowOriginX ?? prev.windowOriginX,
+        }))
+      })
       .catch(() => undefined)
 
     const unsubs = [
@@ -1436,14 +1443,21 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<DeckState>('wm:deck-state', (ds) => {
         if (!ds) return
         if (myDisplayId && ds.displayId && ds.displayId !== myDisplayId) return
-        setDeckState(ds)
+        setDeckState((prev) => ({
+          ...ds,
+          workAreaDip: ds.workAreaDip ?? prev.workAreaDip,
+          windowOriginX: ds.windowOriginX ?? prev.windowOriginX,
+        }))
       }),
       rpc.on<{ displayId?: string; context?: AgentOverlayContext | null }>(
         'agent-home:context',
         (ev) => {
           if (!ev?.context) return
           if (myDisplayId && ev.displayId && ev.displayId !== myDisplayId) return
-          setContext({ ...ev.context })
+          setContext({
+            ...ev.context,
+            nonce: ev.context.nonce ?? Date.now(),
+          })
         }
       ),
     ]

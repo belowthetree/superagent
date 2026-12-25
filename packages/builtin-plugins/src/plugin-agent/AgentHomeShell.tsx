@@ -54,9 +54,10 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
   const isCompactPeek = peekW <= 40
   const fullW = deckState.workAreaDip?.w ?? (typeof window !== 'undefined' ? window.innerWidth : 1280)
   const fullH = deckState.workAreaDip?.h ?? (typeof window !== 'undefined' ? window.innerHeight : 760)
-  const winOriginX = deckState.windowOriginX ?? 0
 
   // 平稳偏移内容，使露出的边缘条始终朝向翻页舞台。
+  // 当 pagerSide === 'left'（露边位于屏幕右缘）时，原生窗口无论在全宽还是收缩态其右边界均钉死在屏幕右缘，
+  // 直接以 `right: 0` 锚定全宽容器即可在原生 setBounds 的同一渲染帧内保持坐标恒定，彻底消除跨进程 IPC 延迟带来的 1~2 帧闪屏。
   const slideOffsetX = isPeek ? (isRight ? -(fullW - peekW) : fullW - peekW) : 0
   const returnLabel = returnDir === 'l' ? 'Win+←' : 'Win+→'
 
@@ -72,7 +73,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
         className="relative flex flex-col overflow-hidden"
         style={{
           position: 'fixed',
-          left: -winOriginX,
+          ...(isRight ? { left: 0 } : { right: 0 }),
           top: 0,
           width: fullW,
           height: fullH,

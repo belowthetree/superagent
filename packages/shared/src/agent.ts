@@ -284,6 +284,8 @@ export interface AgentOverlayContext {
   initialSettingsTab?: 'providers' | 'agents' | 'policy' | 'deck'
   workspaceId?: string
   role?: 'default' | 'search'
+  /** 单调递增请求序号，确保常驻智体主页重复接收相同动作（如二次打开设置/魔改）时不被幂等去重吞没。 */
+  nonce?: number
 }
 
 export type AgentEvent =

@@ -285,6 +285,7 @@ export interface HostRuntimeDeps {
   isTopbarVisibleOnDisplay?: (displayId?: string) => boolean
   raiseOverlayAboveEdgeDock?: (displayId?: string) => void
   syncAgentHomeForDeckState?: (state: DeckState) => void
+  enrichDeckState?: (state: DeckState) => DeckState
   focusAgentHome?: (displayId?: string) => void
   pickDirectory?: () => Promise<string | null>
   getAllWindows?: () => Electron.BrowserWindow[]

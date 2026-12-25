@@ -604,6 +604,60 @@ export class WindowLayoutManager {
     return this.getManagedDisplayIds().map((id) => this.buildDeckState(id, false))
   }
 
+  refreshDeckWindowIcons(windows: readonly OsWindowInfo[]): DeckState[] {
+    const iconByHwnd = new Map<string, string>()
+    for (const w of windows) {
+      if (w.iconDataUrl) iconByHwnd.set(w.hwnd, w.iconDataUrl)
+    }
+    if (iconByHwnd.size === 0) return []
+    const updatedStates: DeckState[] = []
+    for (const [displayId, deck] of this.deckByDisplay) {
+      if (this.getEffectiveMode(displayId) !== 'agent-deck') continue
+      let changed = false
+      for (const hwnd of deck.pageOrder) {
+        const icon = iconByHwnd.get(hwnd)
+        const prev = deck.metaByHwnd.get(hwnd)
+        if (icon && prev && prev.iconDataUrl !== icon) {
+          deck.metaByHwnd.set(hwnd, { ...prev, iconDataUrl: icon })
+          changed = true
+        }
+      }
+      if (changed) {
+        updatedStates.push(this.buildDeckState(displayId, false))
+      }
+    }
+    return updatedStates
+  }
+
+  private deactivateDeckDisplay(displayId: string, nextMode: LayoutMode | string): void {
+    this.cancelDeckSlide(displayId)
+    const deck = this.deckByDisplay.get(displayId)
+    if (!deck) {
+      this.deps.emitDeckState?.(this.buildDeckState(displayId, false))
+      return
+    }
+    const wasDesktopParted = deck.phase === 'desktop'
+    const resetPhase: DeckPhase = this.isPrimaryDeckDisplay(displayId) ? 'home' : 'deck'
+    if (nextMode === 'free') {
+      if (deck.savedPreDeckRects.size > 0) {
+        this.restorePreDeckRects(displayId)
+      } else if (wasDesktopParted) {
+        deck.phase = 'deck'
+        this.applyDeckLayout(displayId, 'deck:desktop-cleanup', {
+          animateSlide: false,
+          emit: false,
+          focusActive: false,
+          skipFocusHome: true,
+        })
+      }
+    } else {
+      deck.savedPreDeckRects.clear()
+      deck.lastAppliedRects.clear()
+    }
+    deck.phase = resetPhase
+    this.deps.emitDeckState?.(this.buildDeckState(displayId, false))
+  }
+
   updateDeckConfig(partial: Partial<DeckConfig>): DeckState {
     this.deckConfig = normalizeDeckConfig({ ...this.deckConfig, ...partial })
     this.lastAction = 'deck:config'
@@ -1404,37 +1458,40 @@ export class WindowLayoutManager {
     this.clearRelayoutTimer()
     this.cancelDeckSlide()
     this.resetShowDesktopState()
-    const prevMode = this.mode
+    const managedIds = this.getManagedDisplayIds()
+    const prevEffectiveByDisplay = new Map<string, LayoutMode | string>()
+    for (const id of managedIds) {
+      prevEffectiveByDisplay.set(id, this.getEffectiveMode(id))
+    }
     const nextMode = this.hasStrategy(mode) ? mode : 'free'
     this.mode = nextMode
     this.maximizedByDisplay.clear()
     this.lastAction = `layout:${nextMode}`
 
-    if (prevMode === 'agent-deck' && nextMode !== 'agent-deck') {
-      for (const id of this.getManagedDisplayIds()) {
-        if (this.getEffectiveMode(id) === 'agent-deck') continue
-        if (nextMode === 'free') {
-          this.restorePreDeckRects(id)
-        } else {
-          this.deckByDisplay.get(id)?.savedPreDeckRects.clear()
-        }
-        this.deps.emitDeckState?.(this.buildDeckState(id, false))
+    for (const id of managedIds) {
+      const wasDeck = prevEffectiveByDisplay.get(id) === 'agent-deck'
+      const nowMode = this.getEffectiveMode(id)
+      if (wasDeck && nowMode !== 'agent-deck') {
+        this.deactivateDeckDisplay(id, nowMode)
       }
     }
 
-    if (nextMode === 'agent-deck') {
-      for (const id of this.getManagedDisplayIds()) {
-        if (this.getEffectiveMode(id) === 'agent-deck') {
+    const anyDeck = managedIds.some((id) => this.getEffectiveMode(id) === 'agent-deck')
+    if (anyDeck) {
+      for (const id of managedIds) {
+        if (this.getEffectiveMode(id) === 'agent-deck' && prevEffectiveByDisplay.get(id) !== 'agent-deck') {
           const deck = this.getOrCreateDeck(id)
           deck.phase = this.isPrimaryDeckDisplay(id) ? 'home' : 'deck'
         }
       }
-      return this.relayout(`mode-change:${nextMode}`)
     }
 
-    if (nextMode !== 'free') {
+    const anyActive = managedIds.some((id) => this.getEffectiveMode(id) !== 'free')
+    if (anyActive) {
       return this.relayout(`mode-change:${nextMode}`)
     }
+    this.managedCount = 0
+    this.managedCountByDisplay.clear()
     this.clearSnapPreview()
     this.deps.emitState(this.getState())
     return this.getState()
@@ -1714,10 +1771,22 @@ export class WindowLayoutManager {
   swapWindow(dir: HyprDirection): boolean {
     const active = this.resolveActiveHwnd(false)
     const srcDisplayId =
-      (active ? this.findDisplayForHwnd(active) : null) ?? this.getPrimaryDisplayId()
+      (active ? this.findDisplayForHwnd(active) : null) ??
+      this.resolveNavDisplayId()
     if (this.getEffectiveMode(srcDisplayId) === 'agent-deck') {
       if (dir === 'l' || dir === 'r') {
         return this.deckReorderActive(dir, srcDisplayId)
+      }
+      if ((dir === 'u' || dir === 'd') && this.hasDisplayTopology()) {
+        const deck = this.getOrCreateDeck(srcDisplayId)
+        const activeHwnd =
+          deck.phase !== 'home' && deck.phase !== 'desktop'
+            ? deck.pageOrder[deck.activeIndex]
+            : undefined
+        if (activeHwnd) {
+          const adj = findAdjacentDisplay(this.getManagedDisplaysSafe(), srcDisplayId, dir)
+          if (adj) return this.moveWindowToDisplay(activeHwnd, adj.id)
+        }
       }
       return false
     }
@@ -1926,6 +1995,43 @@ export class WindowLayoutManager {
   }
 
   minimizeActive(): boolean {
+    const navDisplayId = this.resolveNavDisplayId()
+    if (this.getEffectiveMode(navDisplayId) === 'agent-deck') {
+      const deck = this.getOrCreateDeck(navDisplayId)
+      if (
+        (deck.phase !== 'deck' && deck.phase !== 'expanded') ||
+        deck.pageOrder.length === 0
+      ) {
+        return false
+      }
+      const targetHwnd = deck.pageOrder[deck.activeIndex]
+      if (!targetHwnd) return false
+      if (deck.phase === 'expanded') {
+        deck.phase = 'deck'
+        deck.lastNonHomePhase = 'deck'
+        this.applyDeckLayout(navDisplayId, 'deck:restore-before-minimize', {
+          focusActive: true,
+        })
+        return true
+      }
+      deck.pageOrder.splice(deck.activeIndex, 1)
+      deck.metaByHwnd.delete(targetHwnd)
+      deck.lastAppliedRects.delete(targetHwnd)
+      this.deps.minimizeWindow?.(targetHwnd)
+      if (deck.pageOrder.length === 0) {
+        deck.activeIndex = 0
+        deck.lastActiveIndex = 0
+        deck.phase = this.isPrimaryDeckDisplay(navDisplayId) ? 'home' : 'deck'
+        this.focusedHwnd = null
+        this.applyDeckLayout(navDisplayId, 'deck:minimize', { focusActive: false })
+      } else {
+        deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
+        deck.lastActiveIndex = deck.activeIndex
+        this.applyDeckLayout(navDisplayId, 'deck:minimize', { focusActive: true })
+      }
+      return true
+    }
+
     const active = this.resolveActiveHwnd(true)
     if (!active) return false
     const displayId = this.findDisplayForHwnd(active) ?? this.getPrimaryDisplayId()
@@ -2195,6 +2301,12 @@ export class WindowLayoutManager {
 
     for (const displayId of activeDisplayIds) {
       const mode = this.getEffectiveMode(displayId)
+      if (mode !== 'agent-deck') {
+        const prevDeck = this.deckByDisplay.get(displayId)
+        if (prevDeck && (prevDeck.savedPreDeckRects.size > 0 || prevDeck.phase === 'desktop')) {
+          this.deactivateDeckDisplay(displayId, mode)
+        }
+      }
       if (mode === 'free') {
         this.managedCountByDisplay.delete(displayId)
         continue
@@ -2227,12 +2339,17 @@ export class WindowLayoutManager {
         const shouldFocusActive = hasHome
           ? deck.phase !== 'home' && deck.phase !== 'desktop' && added.length > 0
           : reason === 'win-show' && deck.phase !== 'desktop' && added.length > 0
+        const explicitHomeFocus =
+          reason === 'startup' ||
+          reason.startsWith('mode-change:') ||
+          reason === 'reboot' ||
+          reason === 'exit-panic' ||
+          (prevPhase !== 'home' && deck.phase === 'home')
         this.applyDeckLayout(displayId, reason, {
           animating,
           animateSlide: prevPhase === 'desktop' && deck.phase !== 'desktop',
           focusActive: shouldFocusActive,
-          skipFocusHome:
-            deck.phase === 'desktop' || (reason === 'win-show' && deck.phase === 'home'),
+          skipFocusHome: deck.phase !== 'home' || !explicitHomeFocus,
           emit: false,
         })
         this.deps.emitDeckState?.(this.buildDeckState(displayId, animating))

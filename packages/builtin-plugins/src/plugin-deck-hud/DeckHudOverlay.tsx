@@ -41,7 +41,10 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
           className="fixed top-10 bottom-12 flex items-center justify-center pointer-events-none"
           style={{ ...offsetStyle, zIndex: 25 }}
         >
-          <div className="desk-material-strong pointer-events-auto px-6 py-5 rounded-2xl flex flex-col items-center gap-3 text-center max-w-[380px]">
+          <div
+            className="desk-material-strong pointer-events-auto px-6 py-5 rounded-2xl flex flex-col items-center gap-3 text-center max-w-[380px]"
+            onMouseDown={(e) => e.preventDefault()}
+          >
             <div
               className="w-10 h-10 rounded-xl flex items-center justify-center"
               style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
@@ -71,7 +74,10 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
           className="fixed bottom-1.5 h-9 flex items-center justify-center pointer-events-none"
           style={{ ...offsetStyle, zIndex: 40 }}
         >
-          <div className="desk-material-strong pointer-events-auto h-8 px-2 rounded-full flex items-center gap-1.5 max-w-[92%] overflow-hidden text-[11.5px]">
+          <div
+            className="desk-material-strong pointer-events-auto h-8 px-2 rounded-full flex items-center gap-1.5 max-w-[92%] overflow-hidden text-[11.5px]"
+            onMouseDown={(e) => e.preventDefault()}
+          >
             {deckState.hasHome && (
               <>
                 <button
@@ -101,9 +107,14 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                 const isActive = idx === deckState.activeIndex
                 const shortTitle =
                   page.title.length > 14 ? `${page.title.slice(0, 13)}…` : page.title || page.processName || `页 ${idx + 1}`
+                const monogram = (page.processName || page.title || `${idx + 1}`)
+                  .trim()
+                  .slice(0, 1)
+                  .toUpperCase()
                 return (
                   <button
                     key={page.hwnd}
+                    type="button"
                     onClick={() => onJumpToPage(page.hwnd)}
                     className="h-6 px-2 rounded-full flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
                     style={{
@@ -116,11 +127,18 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                       <img src={page.iconDataUrl} alt="" className="w-3.5 h-3.5 rounded-[3px] shrink-0" />
                     ) : (
                       <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        className="w-3.5 h-3.5 rounded-[4px] flex items-center justify-center text-[9px] font-semibold shrink-0"
                         style={{
-                          background: isActive ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
+                          background: isActive
+                            ? 'rgba(255, 255, 255, 0.22)'
+                            : 'var(--desk-bg-control)',
+                          color: isActive
+                            ? 'var(--desk-text-on-accent)'
+                            : 'var(--desk-text-primary)',
                         }}
-                      />
+                      >
+                        {monogram}
+                      </span>
                     )}
                     {isActive && <span className="font-medium text-[11px]">{shortTitle}</span>}
                   </button>

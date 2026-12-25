@@ -111,6 +111,7 @@ interface DisplayShellBundle {
   agentHomeWindow: BrowserWindow | null
   agentHomeBoundsMode: 'hidden' | 'full' | 'peek'
   agentHomeSlideTimer: NodeJS.Timeout | null
+  pendingSlideDeckState: DeckState | null
   agentHomeWaDip: SimpleRect | null
   pendingAgentHomeContext: AgentOverlayContext | null
   overlayInteractive: boolean
@@ -167,15 +168,17 @@ let shutdownCleaned = false
 let isQuitting = false
 let shellPluginEnabled: Record<string, boolean> = {}
 let shellConfigSyncSeq = 0
+let overlayContextSeq = 0
 
 function normalizeOverlayContext(
   targetOrContext?: string | AgentOverlayContext | null
 ): AgentOverlayContext | null {
   if (!targetOrContext) return null
+  const nonce = ++overlayContextSeq
   if (typeof targetOrContext === 'string') {
-    return { targetPluginId: targetOrContext, action: 'modify' }
+    return { targetPluginId: targetOrContext, action: 'modify', nonce }
   }
-  return { ...targetOrContext }
+  return { ...targetOrContext, nonce: targetOrContext.nonce ?? nonce }
 }
 
 function isShellPluginEnabled(pluginId: string): boolean {
@@ -983,6 +986,7 @@ function destroyAgentHomeWindow(bundle: DisplayShellBundle): void {
     clearTimeout(bundle.agentHomeSlideTimer)
     bundle.agentHomeSlideTimer = null
   }
+  bundle.pendingSlideDeckState = null
   bundle.agentHomeBoundsMode = 'hidden'
   bundle.agentHomeWaDip = null
   bundle.pendingAgentHomeContext = null
@@ -1069,7 +1073,7 @@ function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
 }
 
 function focusAgentHome(displayId?: string): void {
-  if (isSmokeTest || isLivenessTest || panicActive) return
+  if (isSmokeTest || isLivenessTest || panicActive || isExplorerDeckOpen()) return
   const primaryId = getPrimaryDisplayId()
   if (displayId && displayId !== primaryId) return
   const id = primaryId
@@ -1082,13 +1086,31 @@ function focusAgentHome(displayId?: string): void {
     clearTimeout(bundle.agentHomeSlideTimer)
     bundle.agentHomeSlideTimer = null
   }
+  bundle.pendingSlideDeckState = null
   win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
   bundle.agentHomeWaDip = waDip
   bundle.agentHomeBoundsMode = 'full'
-  hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
+  const osb = hostCtx?.get('osBridge')
+  osb?.raiseWindowNonTopmost(win)
   win.show()
   win.focus()
+  if (process.platform === 'win32' && osb) {
+    const hwnd = osb.getWindowHandleString(win)
+    if (hwnd) osb.focusWindow(hwnd)
+  }
   if (!win.webContents.isDestroyed()) win.webContents.focus()
+}
+
+function enrichDeckStateWithGeometry(state: DeckState): DeckState {
+  const bundle = shellBundles.get(state.displayId)
+  const waDip = getWorkAreaDip(state.displayId)
+  const peekDip = getPeekRectDip(waDip, state.peekWidthDip, state.pagerSide)
+  const computedOriginX = bundle?.agentHomeBoundsMode === 'peek' ? peekDip.x - waDip.x : 0
+  return {
+    ...state,
+    workAreaDip: state.workAreaDip ?? waDip,
+    windowOriginX: state.windowOriginX ?? computedOriginX,
+  }
 }
 
 function syncAgentHomeForDeckState(deckState: DeckState): void {
@@ -1116,22 +1138,34 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
   bundle.agentHomeWaDip = waDip
   deckState.workAreaDip = waDip
 
-  if (bundle.agentHomeSlideTimer) {
-    clearTimeout(bundle.agentHomeSlideTimer)
-    bundle.agentHomeSlideTimer = null
-  }
-
   if (deckState.phase === 'home') {
+    if (bundle.agentHomeSlideTimer) {
+      clearTimeout(bundle.agentHomeSlideTimer)
+      bundle.agentHomeSlideTimer = null
+    }
+    bundle.pendingSlideDeckState = null
     deckState.windowOriginX = 0
+    const wasFullAndVisible = bundle.agentHomeBoundsMode === 'full' && win.isVisible()
     win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
     bundle.agentHomeBoundsMode = 'full'
-    hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
-    win.show()
-    win.focus()
+    // 仅在真正切入 home 阶段（或窗口尚未显示）且文件浏览器未打开时抬升并聚焦，
+    // 防止后台窗口关闭/配置同步等被动 relayout 压住 Win+E 文件牌堆或外部浮动窗口。
+    if (!wasFullAndVisible && !isExplorerDeckOpen()) {
+      hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
+      win.show()
+      win.focus()
+    } else if (!win.isVisible()) {
+      win.showInactive()
+    }
     return
   }
 
   if (deckState.phase === 'expanded') {
+    if (bundle.agentHomeSlideTimer) {
+      clearTimeout(bundle.agentHomeSlideTimer)
+      bundle.agentHomeSlideTimer = null
+    }
+    bundle.pendingSlideDeckState = null
     deckState.windowOriginX = 0
     bundle.agentHomeBoundsMode = 'hidden'
     win.hide()
@@ -1139,25 +1173,36 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
   }
 
   // phase === 'deck' | 'desktop'
+  // 若 210ms 抽屉收起动画仍在进行中（用户连按 Win+→ 连续翻页），仅刷新最新目标页而不提前硬切 48px 窗口。
+  if (bundle.agentHomeSlideTimer && bundle.agentHomeBoundsMode === 'full') {
+    bundle.pendingSlideDeckState = { ...deckState }
+    deckState.windowOriginX = 0
+    deckState.animating = true
+    return
+  }
+
   if (deckState.animating && bundle.agentHomeBoundsMode === 'full') {
     deckState.windowOriginX = 0
+    bundle.pendingSlideDeckState = { ...deckState }
     win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
     win.showInactive()
     bundle.agentHomeSlideTimer = setTimeout(() => {
       bundle.agentHomeSlideTimer = null
+      const latest = bundle.pendingSlideDeckState ?? deckState
+      bundle.pendingSlideDeckState = null
       if (win.isDestroyed() || panicActive || bundle.agentHomeWindow !== win) return
-      const curWa = getWorkAreaDip(deckState.displayId)
-      const curPeek = getPeekRectDip(curWa, deckState.peekWidthDip, deckState.pagerSide)
+      const curWa = getWorkAreaDip(latest.displayId)
+      const curPeek = getPeekRectDip(curWa, latest.peekWidthDip, latest.pagerSide)
       win.setBounds({ x: curPeek.x, y: curPeek.y, width: curPeek.w, height: curPeek.h })
       bundle.agentHomeBoundsMode = 'peek'
       sendToWindow(win, 'wm:deck-state', {
-        ...deckState,
+        ...latest,
         animating: false,
         workAreaDip: curWa,
         windowOriginX: curPeek.x - curWa.x,
       })
-      if (deckState.phase !== 'desktop' && deckState.activeHwnd) {
-        hostCtx?.get('osBridge')?.focusWindow(deckState.activeHwnd)
+      if (latest.phase !== 'desktop' && latest.activeHwnd && !isExplorerDeckOpen()) {
+        hostCtx?.get('osBridge')?.focusWindow(latest.activeHwnd)
       }
     }, 210)
     return
@@ -1499,14 +1544,17 @@ function toggleOverlayView(
       closeExplorerDeck({ immediate: true, restoreFocus: false })
     }
     const primaryId = getPrimaryDisplayId()
-    if (hostCtx?.get('wm')?.getDeckState(primaryId)?.active) {
-      // 复用常驻的主屏 agentHomeWindow，避免叠加重复的模态浮层。
+    const primaryDeckActive = Boolean(hostCtx?.get('wm')?.getDeckState(primaryId)?.active)
+    const targetDeckActive = Boolean(hostCtx?.get('wm')?.getDeckState(targetId)?.active)
+    // 当活跃屏处于 agent-deck（或目标即为主屏）且主屏常驻主页已启用时，复用常驻 agentHomeWindow；
+    // 若用户正在处于平铺/自由模式的副屏上按 Alt+A，则尊重 activeOverlayTarget 在该副屏弹出轻量对话浮层。
+    if (primaryDeckActive && (targetId === primaryId || targetDeckActive)) {
       if (activeOverlayView) toggleOverlayView(null)
       const normalizedCtx = normalizeOverlayContext(targetOrContext)
       const bundle = shellBundles.get(primaryId)
       if (bundle) {
         const win = ensureAgentHomeWindow(primaryId)
-        hostCtx.get('wm')?.deckFocusHome(primaryId)
+        hostCtx?.get('wm')?.deckFocusHome(primaryId)
         if (normalizedCtx) {
           if (win && !win.isDestroyed() && !win.webContents.isLoading()) {
             sendToWindow(win, 'agent-home:context', { displayId: primaryId, context: normalizedCtx })
@@ -1582,6 +1630,7 @@ function createShellForDisplay(display: DisplayMetrics): DisplayShellBundle {
     agentHomeWindow: null,
     agentHomeBoundsMode: 'hidden',
     agentHomeSlideTimer: null,
+    pendingSlideDeckState: null,
     agentHomeWaDip: null,
     pendingAgentHomeContext: null,
     overlayInteractive: false,
@@ -2213,6 +2262,7 @@ function createHostDeps(): HostRuntimeDeps {
       }
     },
     syncAgentHomeForDeckState,
+    enrichDeckState: enrichDeckStateWithGeometry,
     focusAgentHome,
     openExplorerDeck,
     closeExplorerDeck,

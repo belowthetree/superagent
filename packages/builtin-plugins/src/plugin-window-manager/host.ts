@@ -78,6 +78,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
     externalDragActive: boolean
     focusBorderPollTimer: NodeJS.Timeout | null
     focusBorderSettleTimer: NodeJS.Timeout | null
+    attemptedDeckIconPaths: Set<string>
+    deckIconHydrateInFlight: boolean
     configSyncSeq: number
     disposed: boolean
   }
@@ -87,7 +89,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.ownerCtx = ctx
 
     const layoutManager = new WindowLayoutManager({
-      listWindows: () => ctx.osBridge.listOpenWindows(),
+      listWindows: () => ctx.osBridge.listOpenWindowsFast(),
       applyBatch: (placements) => ctx.osBridge.applyWindowRectsBatch(placements),
       applyStackBatch: (orderedPlacements, insertAfterHwnd) =>
         ctx.osBridge.applyWindowStackBatch(orderedPlacements, insertAfterHwnd),
@@ -113,7 +115,11 @@ export class WindowManagerService extends Service implements WindowManagerServic
       },
       emitDeckState: (deckState) => {
         ctx.hostDeps.syncAgentHomeForDeckState?.(deckState)
-        ctx.gateway.broadcast('wm:deck-state', deckState)
+        const enriched = ctx.hostDeps.enrichDeckState
+          ? ctx.hostDeps.enrichDeckState(deckState)
+          : deckState
+        ctx.gateway.broadcast('wm:deck-state', enriched)
+        this.scheduleDeckIconHydration()
         this.scheduleFocusBorderSettle(60)
         this.refreshFocusBorder()
       },
@@ -143,6 +149,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
       externalDragActive: false,
       focusBorderPollTimer: null,
       focusBorderSettleTimer: null,
+      attemptedDeckIconPaths: new Set<string>(),
+      deckIconHydrateInFlight: false,
       configSyncSeq: 0,
       disposed: false,
     }
@@ -320,6 +328,35 @@ export class WindowManagerService extends Service implements WindowManagerServic
         this.deckToggleDesktop(displayId, options)
     )
     gw.expose('wm.updateDeckConfig', (partial: Partial<DeckConfig>) => this.updateDeckConfig(partial))
+    gw.expose(
+      'wm.setDisplayMode',
+      async (displayKey: string, mode: LayoutMode | null) => {
+        if (!displayKey) return this.getState()
+        await this.ownerCtx.configPatch.applyPatch((p) => {
+          const nextMonitors = {
+            ...(p.monitors ?? {}),
+            perMonitor: { ...(p.monitors?.perMonitor ?? {}) },
+          }
+          const prevEntry = { ...(nextMonitors.perMonitor[displayKey] ?? {}) }
+          if (mode && isPersistedLayoutMode(mode)) {
+            prevEntry.windowLayoutMode = mode
+            nextMonitors.perMonitor[displayKey] = prevEntry
+          } else {
+            delete prevEntry.windowLayoutMode
+            if (Object.keys(prevEntry).length === 0) {
+              delete nextMonitors.perMonitor[displayKey]
+            } else {
+              nextMonitors.perMonitor[displayKey] = prevEntry
+            }
+          }
+          p.monitors = nextMonitors
+          return p
+        })
+        this.syncTilingHotkeys()
+        this.ownerCtx.hostDeps.refreshTrayMenu?.()
+        return this.relayout('per-monitor-mode')
+      }
+    )
     gw.expose('wm.listStrategies', () => this.listLayoutStrategies())
     gw.expose('wm.getDesktopLayerMode', () => deps.getDesktopLayerMode?.() ?? 'bottom-lock')
     gw.expose('wm.setDesktopLayerMode', (mode: DesktopLayerMode) =>
@@ -428,12 +465,51 @@ export class WindowManagerService extends Service implements WindowManagerServic
     return st
   }
 
+  private scheduleDeckIconHydration(): void {
+    if (this.state.disposed || this.state.deckIconHydrateInFlight) return
+    const deps = this.ownerCtx.hostDeps
+    if (deps.isSmokeTest || deps.isLivenessTest || deps.isPanicActive?.()) return
+    const fastWins = this.ownerCtx.osBridge.listOpenWindowsFast()
+    const pending = fastWins.filter(
+      (w) =>
+        !w.iconDataUrl &&
+        Boolean(w.exePath) &&
+        !this.state.attemptedDeckIconPaths.has(w.exePath!)
+    )
+    if (pending.length === 0) return
+    for (const w of pending) {
+      if (w.exePath) this.state.attemptedDeckIconPaths.add(w.exePath)
+    }
+    this.state.deckIconHydrateInFlight = true
+    void this.ownerCtx.osBridge
+      .hydrateWindowIcons(pending)
+      .then((updated) => {
+        if (!updated || this.state.disposed) return
+        const refreshed = this.state.layoutManager.refreshDeckWindowIcons(fastWins)
+        for (const ds of refreshed) {
+          const enriched = this.ownerCtx.hostDeps.enrichDeckState
+            ? this.ownerCtx.hostDeps.enrichDeckState(ds)
+            : ds
+          this.ownerCtx.gateway.broadcast('wm:deck-state', enriched)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.state.deckIconHydrateInFlight = false
+      })
+  }
+
   getDeckState(displayId?: string): DeckState {
-    return this.state.layoutManager.getDeckState(displayId)
+    const st = this.state.layoutManager.getDeckState(displayId)
+    return this.ownerCtx.hostDeps.enrichDeckState
+      ? this.ownerCtx.hostDeps.enrichDeckState(st)
+      : st
   }
 
   getAllDeckStates(): DeckState[] {
-    return this.state.layoutManager.getAllDeckStates()
+    const list = this.state.layoutManager.getAllDeckStates()
+    const enrich = this.ownerCtx.hostDeps.enrichDeckState
+    return enrich ? list.map((st) => enrich(st)) : list
   }
 
   deckNavigate(dir: 'l' | 'r', displayId?: string): DeckState {

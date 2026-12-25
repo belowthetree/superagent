@@ -1124,4 +1124,227 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
       vi.useRealTimers()
     }
   })
+
+  it('prevents passive relayouts from stealing focus to agentHome, supports minimizeActive & vertical Ctrl+Win+Up/Down, and restores perMonitor parted windows', () => {
+    const primary = makeDisplay('primary', true, 0, 0)
+    const upper = makeDisplay('upper', false, 0, -1080)
+    let primaryOverride: 'agent-deck' | 'free' = 'agent-deck'
+    const origRect1: SimpleRect = { x: 120, y: 140, w: 780, h: 560 }
+    const origRect2: SimpleRect = { x: 260, y: 180, w: 760, h: 540 }
+    let windows: OsWindowInfo[] = [
+      makeWin('w1', 'W1', origRect1, { displayId: 'primary' }),
+      makeWin('w2', 'W2', origRect2, { displayId: 'primary' }),
+    ]
+    let homeFocusCount = 0
+    const minimized: string[] = []
+    const batchCalls: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+
+    const wm = new WindowLayoutManager({
+      initialMode: 'tiling',
+      listDisplays: () => [primary, upper],
+      getManagedDisplays: () => [primary, upper],
+      getMonitorsConfig: () => ({
+        ...DEFAULT_MONITORS_CONFIG,
+        perMonitor: {
+          [primary.displayKey]: { windowLayoutMode: primaryOverride },
+          [upper.displayKey]: { windowLayoutMode: 'agent-deck' },
+        },
+      }),
+      listWindows: () => windows,
+      applyBatch: (p) => {
+        batchCalls.push(p)
+        return { applied: p.map((i) => i.hwnd), failed: [] }
+      },
+      applyStackBatch: (p) => ({ applied: p.map((i) => i.hwnd), failed: [] }),
+      minimizeWindow: (hwnd) => {
+        minimized.push(hwnd)
+        return true
+      },
+      getWorkArea: (id) => (id === 'upper' ? upper.workAreaPx : primary.workAreaPx),
+      emitState: () => undefined,
+      emitDeckState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusAgentHome: () => {
+        homeFocusCount += 1
+      },
+      focusWindow: () => true,
+    })
+
+    // 1) startup 首次进入 home 会聚焦一次常驻主页；后续后台被动 relayout 绝不重复抢焦
+    wm.relayout('startup')
+    expect(wm.getDeckState('primary').phase).toBe('home')
+    expect(homeFocusCount).toBe(1)
+
+    wm.relayout('win-destroy')
+    wm.relayout('taskbar-mode')
+    wm.updateDeckConfig({ peekWidthDip: 52 })
+    expect(homeFocusCount).toBe(1)
+
+    // 2) 进入 deck 并放大 w1 -> minimizeActive 先原地恢复为卡片，第二次调用才真正最小化 w1 并切到 w2
+    wm.deckNavigate('r', 'primary')
+    wm.deckExpandActive('primary')
+    expect(wm.getDeckState('primary').phase).toBe('expanded')
+    expect(wm.minimizeActive()).toBe(true)
+    expect(wm.getDeckState('primary').phase).toBe('deck')
+    expect(minimized).toEqual([])
+
+    expect(wm.minimizeActive()).toBe(true)
+    expect(minimized).toEqual(['w1'])
+    windows = windows.filter((w) => w.hwnd !== 'w1')
+    expect(wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['w2'])
+
+    // 3) 纵置双屏下 Ctrl+Win+Up（swapWindow('u')）将激活卡片 w2 跨屏迁移至上方显示器牌堆，主屏空牌堆自动回焦 home
+    expect(wm.swapWindow('u')).toBe(true)
+    windows = windows.map((w) => (w.hwnd === 'w2' ? { ...w, displayId: 'upper' } : w))
+    expect(wm.getDeckState('upper').pages.map((p) => p.hwnd)).toEqual(['w2'])
+    expect(wm.getDeckState('primary').phase).toBe('home')
+
+    // 4) perMonitor 覆写下处于 desktop 分开态时动态切回 free，会将窗口还原至原始矩形而非遗留屏外
+    windows = [makeWin('w1', 'W1', origRect1, { displayId: 'primary' })]
+    wm.relayout('win-show')
+    expect(wm.deckToggleDesktop('primary', { scope: 'active-monitor' }).active).toBe(true)
+    expect(wm.getDeckState('primary').phase).toBe('desktop')
+
+    const beforeSwitchBatches = batchCalls.length
+    primaryOverride = 'free'
+    wm.relayout('per-monitor-mode')
+    expect(wm.getDeckState('primary').active).toBe(false)
+    expect(batchCalls.length).toBeGreaterThan(beforeSwitchBatches)
+    expect(batchCalls.at(-1)).toEqual([{ hwnd: 'w1', rect: origRect1 }])
+
+    // 5) 小逻辑高度屏幕（1080p@150% -> workArea 1920x1020px, sf=1.5 -> stageHDip < 680）自适应提升卡片可用高度
+    const laptopLayout = computeDeckLayoutPx(
+      ['a', 'b', 'c'],
+      0,
+      'deck',
+      { x: 0, y: 60, w: 1920, h: 1020 },
+      1.5,
+      DEFAULT_DECK_CONFIG
+    )
+    const depth0 = laptopLayout.orderedPlacements.find((p) => p.hwnd === 'a')!
+    const depth2 = laptopLayout.orderedPlacements.find((p) => p.hwnd === 'c')!
+    // 未缩放时 depth0 为 805px、depth2 仅约 637px；自适应收敛后两者可用高度均明显提升
+    expect(depth0.rectPx.h).toBeGreaterThan(805)
+    expect(depth2.rectPx.h).toBeGreaterThan(655)
+
+    wm.dispose()
+  })
+
+  it('wires Agent tools (wm.move_focus/swap_window direction mapping & deck.*), enriches getDeckState geometry, and hydrates Deck HUD icons', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p10-tools-'))
+    tempDirs.push(dir)
+    const userdataDir = path.join(dir, 'userdata')
+    const sharedRuntimeDir = path.join(dir, 'shared-runtime')
+    await fsp.mkdir(sharedRuntimeDir, { recursive: true })
+
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir,
+      repoRoot: dir,
+      sharedRuntimeDir,
+      isSmokeTest: false,
+      isLivenessTest: false,
+      autoGrantPermissions: true,
+      enrichDeckState: (st) => ({
+        ...st,
+        workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+        windowOriginX: st.phase === 'deck' && st.pagerSide === 'left' ? 1872 : 0,
+      }),
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    new ConfigPatchService(ctx)
+    new PluginProtocolService(ctx)
+    new JitCompilerService(ctx)
+    new SandboxHostService(ctx)
+    const osBridge = new OSBridgeService(ctx)
+    new InspectHostService(ctx)
+
+    const mockWins: OsWindowInfo[] = [
+      makeWin('101', 'Code Editor', { x: 40, y: 80, w: 900, h: 640 }, { exePath: 'C:\\Apps\\code.exe' }),
+      makeWin('102', 'Terminal', { x: 80, y: 100, w: 900, h: 640 }, { exePath: 'C:\\Apps\\wt.exe' }),
+    ]
+    vi.spyOn(osBridge, 'listOpenWindows').mockImplementation(() => mockWins)
+    vi.spyOn(osBridge, 'applyWindowRectsBatch').mockImplementation((p) => ({
+      applied: p.map((i) => i.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'applyWindowStackBatch').mockImplementation((p) => ({
+      applied: p.map((i) => i.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'focusWindow').mockReturnValue(true)
+    vi.spyOn(osBridge, 'hydrateWindowIcons').mockImplementation(async (pending) => {
+      for (const w of pending) {
+        w.iconDataUrl = `data:image/png;base64,icon-${w.hwnd}`
+        const match = mockWins.find((m) => m.hwnd === w.hwnd)
+        if (match) match.iconDataUrl = w.iconDataUrl
+      }
+      return pending.length > 0
+    })
+
+    const broadcastedDeckStates: DeckState[] = []
+    ctx.gateway.addEventSink((frame) => {
+      if (frame.event === 'wm:deck-state') {
+        broadcastedDeckStates.push(frame.payload as DeckState)
+      }
+    })
+
+    await registerBuiltinHostPlugins(ctx)
+    const wm = ctx.get('wm') as WindowManagerService
+    const agent = ctx.get('agent') as AgentService
+    wm.relayout('startup')
+
+    // 等待异步图标回填完成 -> DeckState.pages 中应包含应用图标且附带 enrichDeckState 几何字段
+    await new Promise((r) => setTimeout(r, 40))
+    const enrichedInit = wm.getDeckState()
+    expect(enrichedInit.workAreaDip).toEqual({ x: 0, y: 40, w: 1920, h: 1040 })
+    expect(enrichedInit.pages.map((p) => p.iconDataUrl)).toEqual([
+      'data:image/png;base64,icon-101',
+      'data:image/png;base64,icon-102',
+    ])
+    expect(broadcastedDeckStates.at(-1)?.pages[0]?.iconDataUrl).toBe('data:image/png;base64,icon-101')
+
+    const toolCtx = {
+      sessionId: 's1',
+      runId: 'r1',
+      signal: new AbortController().signal,
+      emitProgress: () => undefined,
+    }
+
+    // 验证 wm.move_focus('right' / 'up') 与 wm.swap_window('right') 在 agent-deck 下正常工作
+    const moveFocusTool = agent.toolRegistry.get('wm.move_focus')!
+    const swapTool = agent.toolRegistry.get('wm.swap_window')!
+    const deckControlTool = agent.toolRegistry.get('deck.control')!
+    const deckGetTool = agent.toolRegistry.get('deck.get_state')!
+    const deckCfgTool = agent.toolRegistry.get('deck.update_config')!
+
+    expect(await moveFocusTool.execute({ direction: 'right' }, toolCtx)).toEqual({
+      focusedHwnd: '101',
+    })
+    expect(wm.getDeckState().phase).toBe('deck')
+
+    expect(await swapTool.execute({ direction: 'right' }, toolCtx)).toEqual({ ok: true })
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['102', '101'])
+
+    await moveFocusTool.execute({ direction: 'up' }, toolCtx)
+    expect(wm.getDeckState().phase).toBe('expanded')
+
+    await deckControlTool.execute({ action: 'restore' }, toolCtx)
+    expect(wm.getDeckState().phase).toBe('deck')
+
+    await deckControlTool.execute({ action: 'jump', hwnd: '102' }, toolCtx)
+    expect(wm.getDeckState().activeHwnd).toBe('102')
+
+    await deckCfgTool.execute({ pagerSide: 'left' }, toolCtx)
+    const afterLeft = (await deckGetTool.execute({}, toolCtx)) as { state: DeckState }
+    expect(afterLeft.state.pagerSide).toBe('left')
+    expect(afterLeft.state.windowOriginX).toBe(1872)
+
+    await deckControlTool.execute({ action: 'home' }, toolCtx)
+    expect(wm.getDeckState().phase).toBe('home')
+
+    await ctx.fiber.dispose()
+  })
 })

@@ -1,7 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
   THEME_PRESETS,
+  getDeckDirections,
   type AgentToolSummary,
+  type DeckConfig,
   type DeskPatchConfig,
   type HyprDirection,
   type LayoutMode,
@@ -326,30 +328,172 @@ export function registerBuiltinDesktopTools(
     execute: async (input) => requireWm().setMode(input.mode),
   })
 
-  add<{ direction: HyprDirection }>({
+  const normalizeHyprDirection = (raw: string): HyprDirection => {
+    const lower = String(raw ?? '').trim().toLowerCase()
+    if (lower === 'left' || lower === 'l') return 'l'
+    if (lower === 'right' || lower === 'r') return 'r'
+    if (lower === 'up' || lower === 'u') return 'u'
+    if (lower === 'down' || lower === 'd') return 'd'
+    throw new Error(`Invalid direction "${raw}": expected left/right/up/down or l/r/u/d`)
+  }
+
+  add<{ direction: string }>({
     name: 'wm.move_focus',
     source: 'builtin',
     risk: 'mutate',
-    description: '在平铺窗口之间按方向移动焦点（left / right / up / down）',
+    description:
+      '按方向切换窗口焦点或在智能优先模式下翻页/放大/还原（left / right / up / down）',
     inputSchema: {
       type: 'object',
       required: ['direction'],
-      properties: { direction: { type: 'string', enum: ['left', 'right', 'up', 'down'] } },
+      properties: {
+        direction: {
+          type: 'string',
+          enum: ['left', 'right', 'up', 'down', 'l', 'r', 'u', 'd'],
+        },
+      },
     },
-    execute: async (input) => ({ focusedHwnd: requireWm().moveFocus(input.direction) }),
+    execute: async (input) => ({
+      focusedHwnd: requireWm().moveFocus(normalizeHyprDirection(input.direction)),
+    }),
   })
 
-  add<{ direction: HyprDirection }>({
+  add<{ direction: string }>({
     name: 'wm.swap_window',
     source: 'builtin',
     risk: 'mutate',
-    description: '按方向与相邻窗口交换位置（支持跨屏）',
+    description: '按方向与相邻窗口/卡片交换顺序（到达边缘支持跨屏迁移）',
     inputSchema: {
       type: 'object',
       required: ['direction'],
-      properties: { direction: { type: 'string', enum: ['left', 'right', 'up', 'down'] } },
+      properties: {
+        direction: {
+          type: 'string',
+          enum: ['left', 'right', 'up', 'down', 'l', 'r', 'u', 'd'],
+        },
+      },
     },
-    execute: async (input) => ({ ok: requireWm().swapWindow(input.direction) }),
+    execute: async (input) => ({
+      ok: requireWm().swapWindow(normalizeHyprDirection(input.direction)),
+    }),
+  })
+
+  add<{ displayId?: string; allDisplays?: boolean }>({
+    name: 'deck.get_state',
+    source: 'builtin',
+    risk: 'read',
+    description: '读取智能优先模式（agent-deck）当前阶段、牌堆页序、激活窗口及露边几何状态',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        displayId: { type: 'string' },
+        allDisplays: { type: 'boolean' },
+      },
+    },
+    execute: async (input) => {
+      const wm = requireWm()
+      return {
+        state: wm.getDeckState(input.displayId),
+        ...(input.allDisplays ? { allStates: wm.getAllDeckStates() } : {}),
+      }
+    },
+  })
+
+  add<{
+    action:
+      | 'enter'
+      | 'return'
+      | 'next'
+      | 'prev'
+      | 'expand'
+      | 'restore'
+      | 'home'
+      | 'desktop'
+      | 'jump'
+      | 'minimize'
+    hwnd?: string
+    displayId?: string
+  }>({
+    name: 'deck.control',
+    source: 'builtin',
+    risk: 'mutate',
+    description:
+      '操控智能优先模式牌堆：进入翻页区/下一页(enter|next)、上一页/回主页(return|prev)、放大(expand)、还原(restore)、回常驻主页(home)、双向分开显示桌面(desktop)、直达指定窗口页(jump，需传 hwnd)或最小化当前卡片(minimize)',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'enter',
+            'return',
+            'next',
+            'prev',
+            'expand',
+            'restore',
+            'home',
+            'desktop',
+            'jump',
+            'minimize',
+          ],
+        },
+        hwnd: { type: 'string' },
+        displayId: { type: 'string' },
+      },
+    },
+    execute: async (input) => {
+      const wm = requireWm()
+      const cur = wm.getDeckState(input.displayId)
+      const { enterDir, returnDir } = getDeckDirections(cur.pagerSide)
+      switch (input.action) {
+        case 'enter':
+        case 'next':
+          return wm.deckNavigate(enterDir, input.displayId)
+        case 'return':
+        case 'prev':
+          return wm.deckNavigate(returnDir, input.displayId)
+        case 'expand':
+          return wm.deckExpandActive(input.displayId)
+        case 'restore':
+          return wm.deckRestoreFromExpanded(input.displayId)
+        case 'home':
+          return wm.deckFocusHome(input.displayId)
+        case 'desktop':
+          return wm.deckToggleDesktop(input.displayId)
+        case 'jump':
+          if (!input.hwnd) throw new Error('deck.control action="jump" requires hwnd')
+          return wm.deckJumpToPage(input.hwnd, input.displayId)
+        case 'minimize':
+          return { ok: wm.minimizeActive(), state: wm.getDeckState(input.displayId) }
+        default:
+          throw new Error(`Unsupported deck.control action: ${String(input.action)}`)
+      }
+    },
+  })
+
+  add<Partial<DeckConfig>>({
+    name: 'deck.update_config',
+    source: 'builtin',
+    risk: 'mutate',
+    description:
+      '调整智能优先模式翻页配置（pagerSide、peekWidthDip、maxVisibleStackDepth、activePageWidthRatio、expandedArrowBehavior、onNewWindowInHome、rememberLastPage、showDeckHud）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pagerSide: { type: 'string', enum: ['right', 'left'] },
+        peekWidthDip: { type: 'number' },
+        desktopEdgePeekDip: { type: 'number' },
+        maxVisibleStackDepth: { type: 'number' },
+        activePageWidthRatio: { type: 'number' },
+        activePageHeightRatio: { type: 'number' },
+        expandedArrowBehavior: { type: 'string', enum: ['restore-and-step', 'restore-only'] },
+        onNewWindowInHome: { type: 'string', enum: ['enter-deck', 'enter-expanded', 'stay-home'] },
+        rememberLastPage: { type: 'boolean' },
+        showDeckHud: { type: 'boolean' },
+      },
+    },
+    execute: async (input) => requireWm().updateDeckConfig(input),
   })
 
   add<{ hwnd: string; targetDisplayId: string }>({

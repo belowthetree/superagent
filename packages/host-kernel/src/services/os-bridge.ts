@@ -299,6 +299,10 @@ export class OSBridgeService extends Service {
     string,
     { ts: number; left: number; top: number; right: number; bottom: number }
   >()
+  private readonly minSizeClampCache = new Map<
+    string,
+    { reqW: number; reqH: number; actualW: number; actualH: number }
+  >()
 
   constructor(ctx: Context, electronDeps: ElectronOsDeps = {}) {
     super(ctx, 'osBridge')
@@ -315,6 +319,7 @@ export class OSBridgeService extends Service {
       }
       this.clearWindowSettleTimer()
       this.dwmFramePadCache.clear()
+      this.minSizeClampCache.clear()
       this.unregisterTopAppBar()
       this.restoreTaskbarOnExit()
       this.stopAltTabHook()
@@ -2023,7 +2028,17 @@ export class OSBridgeService extends Service {
         const hasCur = Boolean(w32.GetWindowRect(hwnd, cur))
         const curW = cur.right - cur.left
         const curH = cur.bottom - cur.top
-        const sizeChanged = wasZoomed || !hasCur || curW !== rect.w || curH !== rect.h
+        const prevClamp = this.minSizeClampCache.get(p.hwnd)
+        const clampedUnchanged =
+          !wasZoomed &&
+          hasCur &&
+          prevClamp !== undefined &&
+          prevClamp.reqW === rect.w &&
+          prevClamp.reqH === rect.h &&
+          prevClamp.actualW === curW &&
+          prevClamp.actualH === curH
+        const sizeChanged =
+          !clampedUnchanged && (wasZoomed || !hasCur || curW !== rect.w || curH !== rect.h)
         const posChanged = wasZoomed || !hasCur || cur.left !== rect.x || cur.top !== rect.y
         const flags =
           SWP_NOZORDER |
@@ -2034,7 +2049,25 @@ export class OSBridgeService extends Service {
         const ok = Boolean(w32.SetWindowPos(hwnd, 0n, rect.x, rect.y, rect.w, rect.h, flags))
         if (ok) {
           applied.push(p.hwnd)
+          if (sizeChanged && !wasZoomed) {
+            const post = { left: 0, top: 0, right: 0, bottom: 0 }
+            if (w32.GetWindowRect(hwnd, post)) {
+              const postW = post.right - post.left
+              const postH = post.bottom - post.top
+              if (postW !== rect.w || postH !== rect.h) {
+                this.minSizeClampCache.set(p.hwnd, {
+                  reqW: rect.w,
+                  reqH: rect.h,
+                  actualW: postW,
+                  actualH: postH,
+                })
+              } else {
+                this.minSizeClampCache.delete(p.hwnd)
+              }
+            }
+          }
           if (wasZoomed) {
+            this.minSizeClampCache.delete(p.hwnd)
             this.scheduleWindowSettle(p.hwnd, p.rect)
           }
         } else {
@@ -2103,7 +2136,17 @@ export class OSBridgeService extends Service {
         const hasCur = Boolean(w32.GetWindowRect(hwnd, cur))
         const curW = cur.right - cur.left
         const curH = cur.bottom - cur.top
-        const sizeChanged = wasZoomed || !hasCur || curW !== rect.w || curH !== rect.h
+        const prevClamp = this.minSizeClampCache.get(p.hwnd)
+        const clampedUnchanged =
+          !wasZoomed &&
+          hasCur &&
+          prevClamp !== undefined &&
+          prevClamp.reqW === rect.w &&
+          prevClamp.reqH === rect.h &&
+          prevClamp.actualW === curW &&
+          prevClamp.actualH === curH
+        const sizeChanged =
+          !clampedUnchanged && (wasZoomed || !hasCur || curW !== rect.w || curH !== rect.h)
         const posChanged = wasZoomed || !hasCur || cur.left !== rect.x || cur.top !== rect.y
         const baseFlags =
           SWP_NOACTIVATE |
@@ -2130,7 +2173,25 @@ export class OSBridgeService extends Service {
           if (usedZOrder && !this.isTopmostWindow(w32, hwnd)) {
             prevAfter = hwnd
           }
+          if (sizeChanged && !wasZoomed) {
+            const post = { left: 0, top: 0, right: 0, bottom: 0 }
+            if (w32.GetWindowRect(hwnd, post)) {
+              const postW = post.right - post.left
+              const postH = post.bottom - post.top
+              if (postW !== rect.w || postH !== rect.h) {
+                this.minSizeClampCache.set(p.hwnd, {
+                  reqW: rect.w,
+                  reqH: rect.h,
+                  actualW: postW,
+                  actualH: postH,
+                })
+              } else {
+                this.minSizeClampCache.delete(p.hwnd)
+              }
+            }
+          }
           if (wasZoomed) {
+            this.minSizeClampCache.delete(p.hwnd)
             this.scheduleWindowSettle(p.hwnd, p.rect)
           }
         } else {
@@ -2285,6 +2346,7 @@ export class OSBridgeService extends Service {
     if (!hwndStr || hwndStr === '0') return
     this.clearWindowSettleTimer(hwndStr)
     this.dwmFramePadCache.delete(hwndStr)
+    this.minSizeClampCache.delete(hwndStr)
     this.mruState.minimized.delete(hwndStr)
     const idx = this.mruState.order.indexOf(hwndStr)
     if (idx >= 0) this.mruState.order.splice(idx, 1)
