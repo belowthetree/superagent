@@ -22,6 +22,10 @@ import type {
   DisplayMetrics,
   DwindleConfig,
   DwindleSnapshot,
+  ExplorerConfig,
+  ExplorerDirListing,
+  ExplorerDrivesResponse,
+  ExplorerPreviewResult,
   FocusBorderState,
   HyprDirection,
   LayoutMode,
@@ -308,6 +312,36 @@ export interface HostRuntimeDeps {
   getMonitorsConfig?: () => MonitorsConfig
   refreshTrayMenu?: () => void
   autoGrantPermissions?: boolean
+  openExplorerDeck?: (targetPath?: string, displayId?: string) => boolean
+  closeExplorerDeck?: (opts?: { immediate?: boolean; restoreFocus?: boolean }) => void
+  toggleExplorerDeck?: (displayId?: string) => boolean
+  isExplorerDeckOpen?: () => boolean
+  isExplorerPluginEnabled?: () => boolean
+  consumeExplorerPendingPath?: () => string | null
+}
+
+export interface FileExplorerServiceContract {
+  toggle(displayId?: string): boolean
+  open(targetPath?: string, displayId?: string): boolean
+  close(opts?: { immediate?: boolean; restoreFocus?: boolean }): void
+  getState(opts?: { consumePending?: boolean }): {
+    open: boolean
+    config: ExplorerConfig
+    pendingOpenPath?: string | null
+  }
+  updateConfig(partial: Partial<ExplorerConfig>): Promise<ExplorerConfig>
+  listDrives(): Promise<ExplorerDrivesResponse>
+  listDir(
+    dirPath: string,
+    opts?: { bypassCache?: boolean; showHidden?: boolean; maxEntries?: number }
+  ): Promise<ExplorerDirListing>
+  previewFile(filePath: string): Promise<ExplorerPreviewResult>
+  openFile(targetPath: string): Promise<boolean>
+  revealInSystem(targetPath: string): boolean
+  mkdir(parentDir: string, name: string): Promise<{ ok: boolean; path?: string; error?: string }>
+  rename(oldPath: string, newName: string): Promise<{ ok: boolean; path?: string; error?: string }>
+  trash(targetPath: string): Promise<{ ok: boolean; error?: string }>
+  invalidateCache(dirPath?: string): void
 }
 
 export const HOST_RUNTIME_DEPS_SERVICE = 'hostDeps'
@@ -326,6 +360,7 @@ declare module '@deepseek-ai/cordis' {
     agent: AgentServiceContract
     wm: WindowManagerServiceContract
     switcher: WindowSwitcherServiceContract
+    explorer: FileExplorerServiceContract
   }
 
   interface Events {

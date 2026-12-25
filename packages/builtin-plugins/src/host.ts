@@ -4,6 +4,7 @@ import { LlmRouterService } from './plugin-llm-router'
 import { AgentService } from './plugin-agent/host'
 import { WindowManagerService } from './plugin-window-manager/host'
 import { WindowSwitcherService } from './plugin-window-switcher/host'
+import { FileExplorerService } from './plugin-file-explorer/host'
 import { CLOCK_NOTE_MANIFEST, CLOCK_NOTE_SOURCE_TSX } from './plugin-clock-note'
 import { TIER2_DEMO_HOST_JS, TIER2_DEMO_MANIFEST, TIER2_DEMO_SOURCE_TSX } from './plugin-tier2-demo'
 
@@ -17,6 +18,7 @@ export * from './plugin-agent/external-runtimes'
 export * from './plugin-agent/acp-runtime'
 export * from './plugin-window-manager/host'
 export * from './plugin-window-switcher/host'
+export * from './plugin-file-explorer/host'
 export * from './plugin-clock-note'
 export * from './plugin-tier2-demo'
 
@@ -55,6 +57,15 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
   if ((merged.plugins['plugin-window-switcher']?.enabled ?? true) && Boolean(ctx.get('osBridge'))) {
     const switcher = new WindowSwitcherService(ctx)
     void switcher
+  }
+
+  // 智能优先独立羊皮纸文件浏览器插件：ctx.explorer（依赖 ctx.osBridge）
+  if ((merged.plugins['plugin-file-explorer']?.enabled ?? true) && Boolean(ctx.get('osBridge'))) {
+    const explorer = new FileExplorerService(
+      ctx,
+      merged.plugins['plugin-file-explorer']?.config as Record<string, unknown> | undefined
+    )
+    void explorer
   }
 
   // 注册官方 Tier 1 挂件（经由 JIT esbuild 编译并通过 plugin:// 协议提供）

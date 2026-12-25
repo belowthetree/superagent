@@ -62,6 +62,7 @@ export interface LauncherPluginProps {
   onResolveAppIcons?: (targets: string[]) => Promise<Record<string, string>>
   onAgentChat?: (prompt: string) => void
   onOpenAgent: (initialPrompt?: string, autoSend?: boolean) => void
+  onToggleExplorer?: () => void
   onOpenSwitcher: () => void
   onToggleAltTabHook: () => void
   onToggleEditMode: () => void
@@ -135,6 +136,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   onResolveAppIcons,
   onAgentChat,
   onOpenAgent,
+  onToggleExplorer,
   onOpenSwitcher,
   onToggleAltTabHook,
   onToggleEditMode,
@@ -262,6 +264,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
           onOpenExternal,
           onCopyText,
           onOpenAgent,
+          onToggleExplorer,
           onOpenSwitcher,
           onToggleAltTabHook,
           onToggleEditMode,
@@ -294,6 +297,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
       onOpenExternal,
       onCopyText,
       onOpenAgent,
+      onToggleExplorer,
       onOpenSwitcher,
       onToggleAltTabHook,
       onToggleEditMode,

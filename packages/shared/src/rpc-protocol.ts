@@ -6,7 +6,7 @@ import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
 import type { AgentConfig } from './agent'
 
-export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home'
+export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer'
 
 export interface RpcRequest {
   id: string

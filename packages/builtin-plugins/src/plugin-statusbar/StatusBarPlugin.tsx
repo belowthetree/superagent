@@ -8,6 +8,7 @@ import {
   Cpu,
   RotateCcw,
   Layers,
+  FolderOpen,
   Settings,
   Power,
   Sun,
@@ -25,6 +26,9 @@ export interface StatusBarPluginProps {
   editMode: boolean
   /** 平铺模式屏蔽 Alt+Tab 时禁用窗口切换器菜单项。 */
   tilingActive?: boolean
+  /** 智能优先模式且文件浏览器插件启用时展示顶栏「文件」按钮。 */
+  showExplorerButton?: boolean
+  explorerOpen?: boolean
   themePreset: ThemePresetId
   attachStatus: DesktopAttachStatus
   activeLlm: LlmProviderConfig | null
@@ -39,6 +43,7 @@ export interface StatusBarPluginProps {
   onOpenSwitcher: () => void
   onOpenAgent: () => void
   onOpenAgentSettings: () => void
+  onToggleExplorer?: () => void
   onToggleEditMode: () => void
   onCycleTheme: () => void
   onToggleAttachDesktop: () => void
@@ -62,6 +67,8 @@ const THEME_LABELS: Record<ThemePresetId, string> = {
 export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   editMode,
   tilingActive = false,
+  showExplorerButton = false,
+  explorerOpen = false,
   themePreset,
   attachStatus,
   activeLlm,
@@ -74,6 +81,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   onOpenSwitcher,
   onOpenAgent,
   onOpenAgentSettings,
+  onToggleExplorer,
   onToggleEditMode,
   onCycleTheme,
   onToggleAttachDesktop,
@@ -270,6 +278,22 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           <Settings size={13} />
           <span className="hidden xl:inline">智体设置</span>
         </button>
+
+        {showExplorerButton && onToggleExplorer && (
+          <button
+            onClick={onToggleExplorer}
+            data-on={explorerOpen}
+            className="desk-menu-item desk-pressable"
+            title={
+              explorerOpen
+                ? '关闭独立文件浏览器牌堆 (Win + E)'
+                : '打开浅暖羊皮纸文件浏览器牌堆 (Win + E)'
+            }
+          >
+            <FolderOpen size={13} style={{ color: explorerOpen ? 'var(--desk-accent)' : undefined }} />
+            <span>文件</span>
+          </button>
+        )}
 
         <button
           onClick={onToggleEditMode}

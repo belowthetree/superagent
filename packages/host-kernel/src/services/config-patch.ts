@@ -41,6 +41,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
     'plugin-snap-preview': { enabled: true },
     'plugin-llm-router': { enabled: true },
     'plugin-agent': { enabled: true },
+    'plugin-file-explorer': { enabled: true },
     'builtin.clock-note': { enabled: true },
     'builtin.tier2-monitor': { enabled: true },
   },

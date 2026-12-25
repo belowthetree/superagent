@@ -73,7 +73,8 @@ enum HookEventType {
   EV_WIN_M = 35,
   EV_ALT_SPACE = 36,
   EV_WIN_TAP = 37,
-  EV_OUTSIDE_CLICK = 38
+  EV_OUTSIDE_CLICK = 38,
+  EV_WIN_E = 39
 };
 
 struct HookEvent {
@@ -96,6 +97,8 @@ static DWORD g_mainThreadId = 0;
 static volatile LONG g_enabled = 1;
 static volatile LONG g_winDEnabled = 1;
 static volatile LONG g_winDSwallowed = 0;
+static volatile LONG g_winEEnabled = 0;
+static volatile LONG g_winESwallowed = 0;
 static volatile LONG g_tilingWinEnabled = 0;
 static volatile LONG g_winArrowEnabled = 0;
 static volatile LONG g_winArrowSwallowed[4] = { 0, 0, 0, 0 };
@@ -330,6 +333,9 @@ static void write_event_json(const struct HookEvent* e) {
     case EV_WIN_D:
       fputs("{\"type\":\"win-d\"}\n", stdout);
       break;
+    case EV_WIN_E:
+      fputs("{\"type\":\"win-e\"}\n", stdout);
+      break;
     case EV_WIN_ARROW_LEFT:
       fputs("{\"type\":\"win-arrow\",\"dir\":\"l\"}\n", stdout);
       break;
@@ -450,6 +456,11 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       InterlockedExchange(&g_winDSwallowed, 0);
     } else if (strcmp(buf, "wind-resume") == 0) {
       InterlockedExchange(&g_winDEnabled, 1);
+    } else if (strcmp(buf, "wine-pause") == 0) {
+      InterlockedExchange(&g_winEEnabled, 0);
+      InterlockedExchange(&g_winESwallowed, 0);
+    } else if (strcmp(buf, "wine-resume") == 0) {
+      InterlockedExchange(&g_winEEnabled, 1);
     } else if (strcmp(buf, "wintap-pause") == 0) {
       InterlockedExchange(&g_winTapEnabled, 0);
       InterlockedExchange(&g_winKeyDown, 0);
@@ -620,6 +631,26 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
+    /* Win+E 独立羊皮纸文件浏览器牌堆接管（仅在智能优先模式且插件启用时开启） */
+    if (InterlockedCompareExchange(&g_winEEnabled, 0, 0) != 0) {
+      if (kb->vkCode == 0x45 /* 'E' */) {
+        if (isDown && winDown && !ctrlDown && !altDown && !shiftDown) {
+          if (InterlockedCompareExchange(&g_winESwallowed, 1, 0) == 0) {
+            InterlockedExchange(&g_winComboUsed, 1);
+            suppress_modifier_tap();
+            enqueue_event(EV_WIN_E);
+          }
+          return 1;
+        }
+        if (isUp && InterlockedExchange(&g_winESwallowed, 0) != 0) {
+          return 1;
+        }
+      }
+      if (isUp && isWinKey) {
+        InterlockedExchange(&g_winESwallowed, 0);
+      }
+    }
+
     /* Alt+Space 聚光灯搜索栏接管（独立于平铺模式与 Alt+Tab 开关）。
      * 当 Alt+Tab 切换器显示时跳过，此时空格键用于确认选中项。 */
     if (InterlockedCompareExchange(&g_altTabActive, 0, 0) == 0) {
@@ -718,6 +749,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
     /* 独立轻按 Win 键 -> 切换 macOS Launchpad 与窗口 Dock */
     if (isUp && isWinKey) {
       InterlockedExchange(&g_winDSwallowed, 0);
+      InterlockedExchange(&g_winESwallowed, 0);
       for (int i = 0; i < 4; i++) {
         InterlockedExchange(&g_winArrowSwallowed[i], 0);
       }

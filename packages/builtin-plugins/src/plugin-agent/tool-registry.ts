@@ -297,6 +297,22 @@ export function registerBuiltinDesktopTools(
     execute: async (input) => ({ ok: await requireOsBridge().openExternal(input.url) }),
   })
 
+  add<{ path?: string }>({
+    name: 'explorer.open',
+    source: 'builtin',
+    risk: 'read',
+    description: '在智能优先模式下打开独立浅暖羊皮纸文件浏览器牌堆（可选定位到指定目录或文件）',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string' } },
+    },
+    execute: async (input) => {
+      const explorer = ctx.get('explorer')
+      if (!explorer) throw new Error('plugin-file-explorer 服务未启用')
+      return { ok: explorer.open(input.path) }
+    },
+  })
+
   add<{ mode: LayoutMode }>({
     name: 'wm.set_mode',
     source: 'builtin',

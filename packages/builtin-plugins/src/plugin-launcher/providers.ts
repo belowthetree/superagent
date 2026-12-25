@@ -61,6 +61,7 @@ export interface SpotlightSearchContext {
     onOpenExternal?: (url: string) => void
     onCopyText?: (text: string) => void
     onOpenAgent: (initialPrompt?: string, autoSend?: boolean) => void
+    onToggleExplorer?: () => void
     onOpenSwitcher: () => void
     onToggleAltTabHook: () => void
     onToggleEditMode: () => void
@@ -332,6 +333,22 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           iconKind: 'sparkles',
           run: () => actions.onOpenAgent(),
         },
+        ...(layoutMode === 'agent-deck' && actions.onToggleExplorer
+          ? [
+              {
+                id: 'cmd:file-explorer',
+                category: '指令',
+                title: '打开 / 关闭文件浏览器 (Win + E)',
+                subtitle: '独立浅暖羊皮纸文件牌堆：磁盘树 + 三栏级联预览',
+                iconKind: 'folder' as const,
+                iconAccent: true,
+                run: () => {
+                  actions.onToggleExplorer?.()
+                  actions.onClose()
+                },
+              },
+            ]
+          : []),
         {
           id: 'cmd:health',
           category: '指令',

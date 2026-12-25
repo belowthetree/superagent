@@ -10,6 +10,8 @@ import type {
   AltTabHookStatus,
   DesktopAttachStatus,
   DisplayMetrics,
+  ExplorerDriveInfo,
+  ExplorerDriveType,
   HyprDirection,
   OsAppInfo,
   OsFileInfo,
@@ -38,6 +40,7 @@ export type AltTabHookEvent =
   | { type: 'alt-tab'; shift: boolean }
   | { type: 'ctrl-alt-tab'; shift: boolean }
   | { type: 'win-d' }
+  | { type: 'win-e' }
   | { type: 'win-arrow'; dir: HyprDirection }
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
   | { type: 'win-n' }
@@ -164,6 +167,10 @@ interface Win32Bindings {
   OpenProcess: any
   CloseHandle: any
   QueryFullProcessImageNameW: any
+  GetLogicalDrives: any
+  GetDriveTypeW: any
+  GetVolumeInformationW: any
+  SetThreadErrorMode: any
   DwmGetWindowAttribute: any
   DwmGetWindowAttributeRect: any
   SHAppBarMessage: any
@@ -333,8 +340,50 @@ const IGNORED_WINDOW_TITLES = new Set([
   'superagent TopBar',
   'superagent Overlay',
   'superagent AgentHome',
+  'superagent Explorer',
   'superagent Recovery',
 ])
+
+const ICON_CACHE_MAX = 512
+const SEM_FAILCRITICALERRORS = 0x0001
+const PER_FILE_ICON_EXTS = new Set([
+  '.exe',
+  '.ico',
+  '.lnk',
+  '.msi',
+  '.scr',
+  '.cur',
+  '.ani',
+  '.dll',
+])
+
+async function statfsWithTimeout(
+  targetPath: string,
+  timeoutMs: number
+): Promise<{ totalBytes?: number; freeBytes?: number }> {
+  let timer: NodeJS.Timeout | null = null
+  try {
+    const stats = await Promise.race([
+      fsp.statfs(targetPath),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('statfs timeout')), timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+    const bsize = Number(stats.bsize)
+    if (bsize > 0) {
+      return {
+        totalBytes: Number(stats.blocks) * bsize,
+        freeBytes: Number(stats.bavail) * bsize,
+      }
+    }
+    return {}
+  } catch {
+    return {}
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 // 模块级缓存，防止测试和进程内 Cordis rebootHost() 时出现 koffi 结构体/原型重复定义错误
 const cachedWin32State: { attempted: boolean; bindings: Win32Bindings | null; error?: string } = {
@@ -398,6 +447,7 @@ export class OSBridgeService extends Service {
   }
   private readonly displaySnapshotState: { displays: DisplayMetrics[] } = { displays: [] }
   private readonly winDState: { enabled: boolean } = { enabled: true }
+  private readonly winEState: { enabled: boolean } = { enabled: false }
   private readonly tilingWinState: { enabled: boolean } = { enabled: false }
   private readonly winArrowState: { enabled: boolean } = { enabled: false }
   private readonly mruState: { order: string[]; minimized: Set<string> } = {
@@ -623,6 +673,20 @@ export class OSBridgeService extends Service {
         QueryFullProcessImageNameW: kernel32.func(
           'bool __stdcall QueryFullProcessImageNameW(uintptr_t hProcess, uint32 dwFlags, uint16* lpExeName, _Inout_ uint32* lpdwSize)'
         ),
+        GetLogicalDrives: kernel32.func('uint32 __stdcall GetLogicalDrives()'),
+        GetDriveTypeW: kernel32.func('uint32 __stdcall GetDriveTypeW(str16 lpRootPathName)'),
+        GetVolumeInformationW: kernel32.func(
+          'bool __stdcall GetVolumeInformationW(str16 lpRootPathName, uint16* lpVolumeNameBuffer, uint32 nVolumeNameSize, uint32* lpVolumeSerialNumber, uint32* lpMaximumComponentLength, uint32* lpFileSystemFlags, uint16* lpFileSystemNameBuffer, uint32 nFileSystemNameSize)'
+        ),
+        SetThreadErrorMode: (() => {
+          try {
+            return kernel32.func(
+              'bool __stdcall SetThreadErrorMode(uint32 dwNewMode, _Out_ uint32* lpOldMode)'
+            )
+          } catch {
+            return null
+          }
+        })(),
         DwmGetWindowAttribute: dwmapi
           ? dwmapi.func('int32 __stdcall DwmGetWindowAttribute(uintptr_t hwnd, uint32 dwAttribute, _Out_ uint32* pvAttribute, uint32 cbAttribute)')
           : null,
@@ -2941,6 +3005,7 @@ export class OSBridgeService extends Service {
 
   private syncHookAuxiliaryState(): void {
     this.sendHookCmd(this.winDState.enabled ? 'wind-resume' : 'wind-pause')
+    this.sendHookCmd(this.winEState.enabled ? 'wine-resume' : 'wine-pause')
     this.sendHookCmd(this.tilingWinState.enabled ? 'tiling-resume' : 'tiling-pause')
     this.sendHookCmd(this.winArrowState.enabled ? 'winarrow-resume' : 'winarrow-pause')
     this.sendHookCmd('appbar-clear')
@@ -2971,6 +3036,15 @@ export class OSBridgeService extends Service {
     this.sendHookCmd(['overlay-arm', catcher.overlayHwnd, ...catcher.keepHwnds].join(' '))
   }
 
+  isWinEHotkeysEnabled(): boolean {
+    return this.winEState.enabled
+  }
+
+  setWinEHotkeysEnabled(enabled: boolean): void {
+    this.winEState.enabled = enabled
+    this.sendHookCmd(enabled ? 'wine-resume' : 'wine-pause')
+  }
+
   isTilingWinHotkeysEnabled(): boolean {
     return this.tilingWinState.enabled
   }
@@ -2997,12 +3071,16 @@ export class OSBridgeService extends Service {
       pauseWinD?: boolean
       enableTilingWin?: boolean
       enableWinArrow?: boolean
+      enableWinE?: boolean
     }
   ): AltTabHookStatus {
     this.hookState.binaryPath = binaryPath
     this.hookState.onEvent = onEvent
     const initialEnabled = !options?.pauseAltTab
     this.winDState.enabled = !options?.pauseWinD
+    if (options?.enableWinE !== undefined) {
+      this.winEState.enabled = Boolean(options.enableWinE)
+    }
     if (options?.enableTilingWin !== undefined) {
       this.tilingWinState.enabled = Boolean(options.enableTilingWin)
     }
@@ -3427,9 +3505,21 @@ export class OSBridgeService extends Service {
     }
   }
 
+  private putIconCache(key: string, value: string | null): void {
+    if (this.iconCache.has(key)) {
+      this.iconCache.delete(key)
+    } else if (this.iconCache.size >= ICON_CACHE_MAX) {
+      const oldest = this.iconCache.keys().next().value
+      if (oldest !== undefined) this.iconCache.delete(oldest)
+    }
+    this.iconCache.set(key, value)
+  }
+
   private async resolveSingleAppIcon(target: string): Promise<string | null> {
     if (this.iconCache.has(target)) {
-      return this.iconCache.get(target) ?? null
+      const cached = this.iconCache.get(target) ?? null
+      this.putIconCache(target, cached)
+      return cached
     }
 
     let url: string | null = null
@@ -3461,7 +3551,7 @@ export class OSBridgeService extends Service {
       url = await this.tryExtractFileIcon(target, 0)
     }
 
-    this.iconCache.set(target, url)
+    this.putIconCache(target, url)
     return url
   }
 
@@ -3555,6 +3645,186 @@ export class OSBridgeService extends Service {
       if (err === '') return true
     }
     return this.launchApp(targetPath)
+  }
+
+  showItemInFolder(targetPath: string): boolean {
+    if (!targetPath || !this.electronDeps.shell?.showItemInFolder) return false
+    try {
+      this.electronDeps.shell.showItemInFolder(targetPath)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async trashItem(targetPath: string): Promise<boolean> {
+    if (!targetPath || !this.electronDeps.shell?.trashItem) return false
+    try {
+      await this.electronDeps.shell.trashItem(targetPath)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async getFileIconDataUrl(targetPath: string): Promise<string | null> {
+    if (!targetPath) return null
+    const ext = path.extname(targetPath).toLowerCase()
+    const cacheKey =
+      !ext || PER_FILE_ICON_EXTS.has(ext)
+        ? `file:${targetPath.toLowerCase()}`
+        : `file-ext:${ext}`
+    if (this.iconCache.has(cacheKey)) {
+      const cached = this.iconCache.get(cacheKey) ?? null
+      this.putIconCache(cacheKey, cached)
+      return cached
+    }
+    const url = await this.tryExtractFileIcon(targetPath, 0)
+    this.putIconCache(cacheKey, url)
+    return url
+  }
+
+  async listLogicalDrives(): Promise<ExplorerDriveInfo[]> {
+    const driveTypeMap: Record<number, ExplorerDriveType> = {
+      2: 'removable',
+      3: 'fixed',
+      4: 'network',
+      5: 'cdrom',
+      6: 'ram',
+    }
+
+    if (process.platform === 'win32') {
+      const w32 = this.loadWin32()
+      const letters: string[] = []
+      if (w32?.GetLogicalDrives) {
+        try {
+          const mask = Number(w32.GetLogicalDrives()) >>> 0
+          for (let i = 0; i < 26; i++) {
+            if ((mask & (1 << i)) !== 0) {
+              letters.push(String.fromCharCode(65 + i))
+            }
+          }
+        } catch {
+          // 回退到盘符探测
+        }
+      }
+      if (letters.length === 0) {
+        for (let i = 0; i < 26; i++) {
+          const letter = String.fromCharCode(65 + i)
+          if (fs.existsSync(`${letter}:\\`)) letters.push(letter)
+        }
+      }
+
+      const oldMode = [0]
+      let changedErrorMode = false
+      if (w32?.SetThreadErrorMode) {
+        try {
+          changedErrorMode = Boolean(w32.SetThreadErrorMode(SEM_FAILCRITICALERRORS, oldMode))
+        } catch {
+          changedErrorMode = false
+        }
+      }
+
+      const metaList: Array<{
+        letter: string
+        rootPath: string
+        driveType: ExplorerDriveType
+        label: string
+        fileSystem?: string
+      }> = []
+      try {
+        for (const letter of letters) {
+          const rootPath = `${letter}:\\`
+          let driveType: ExplorerDriveType = 'fixed'
+          let label = ''
+          let fileSystem: string | undefined
+          if (w32?.GetDriveTypeW) {
+            try {
+              driveType = driveTypeMap[Number(w32.GetDriveTypeW(rootPath))] ?? 'unknown'
+            } catch {
+              driveType = 'unknown'
+            }
+          }
+          if (w32?.GetVolumeInformationW) {
+            try {
+              const volBuf = new Uint16Array(261)
+              const fsBuf = new Uint16Array(65)
+              const ok = Boolean(
+                w32.GetVolumeInformationW(
+                  rootPath,
+                  volBuf,
+                  volBuf.length,
+                  null,
+                  null,
+                  null,
+                  fsBuf,
+                  fsBuf.length
+                )
+              )
+              if (ok) {
+                label = decodeUtf16Array(volBuf).trim()
+                const fsName = decodeUtf16Array(fsBuf).trim()
+                if (fsName) fileSystem = fsName
+              }
+            } catch {
+              // 忽略光驱空盘或受限卷
+            }
+          }
+          metaList.push({ letter, rootPath, driveType, label, fileSystem })
+        }
+      } finally {
+        if (changedErrorMode && w32?.SetThreadErrorMode) {
+          try {
+            const ignored = [0]
+            w32.SetThreadErrorMode(oldMode[0] >>> 0, ignored)
+          } catch {
+            // 忽略错误模式恢复异常
+          }
+        }
+      }
+
+      const spaceResults = await Promise.all(
+        metaList.map((m) =>
+          statfsWithTimeout(m.rootPath, m.driveType === 'network' ? 1200 : 3000)
+        )
+      )
+
+      return metaList.map((m, idx) => {
+        const defaultLabel =
+          m.driveType === 'removable'
+            ? '可移动磁盘'
+            : m.driveType === 'network'
+              ? '网络驱动器'
+              : m.driveType === 'cdrom'
+                ? '光驱'
+                : '本地磁盘'
+        const displayName = m.label ? `${m.label} (${m.letter}:)` : `${defaultLabel} (${m.letter}:)`
+        return {
+          id: m.rootPath,
+          rootPath: m.rootPath,
+          label: m.label || defaultLabel,
+          displayName,
+          fileSystem: m.fileSystem,
+          driveType: m.driveType,
+          totalBytes: spaceResults[idx]?.totalBytes,
+          freeBytes: spaceResults[idx]?.freeBytes,
+        }
+      })
+    }
+
+    // 非 Windows 平台降级为根目录
+    const { totalBytes, freeBytes } = await statfsWithTimeout('/', 3000)
+    return [
+      {
+        id: '/',
+        rootPath: '/',
+        label: '根目录',
+        displayName: '根目录 (/)',
+        driveType: 'fixed',
+        totalBytes,
+        freeBytes,
+      },
+    ]
   }
 
   async searchFiles(query: string, limit = 10): Promise<OsFileInfo[]> {

@@ -4,6 +4,7 @@ import {
   AgentHomeShell,
   AgentPanel,
   DeckHudOverlay,
+  FileExplorerWindow,
   FocusBorderOverlay,
   LauncherPlugin,
   LaunchpadPanel,
@@ -29,6 +30,7 @@ import type {
   DeckState,
   DesktopAttachStatus,
   DisplayMetrics,
+  ExplorerVisibilityEvent,
   FocusBorderState,
   LlmProviderConfig,
   OsAppInfo,
@@ -725,6 +727,8 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [topbarModes, setTopbarModes] = useState<Record<string, SecondaryTopbarMode>>({})
   const [editMode, setEditMode] = useState(false)
   const [tilingActive, setTilingActive] = useState(false)
+  const [deckModeActive, setDeckModeActive] = useState(false)
+  const [explorerOpen, setExplorerOpen] = useState(false)
   const [themePreset, setThemePreset] = useState<ThemePresetId>('neumorph-light')
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
     supported: true,
@@ -746,12 +750,37 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         }
       })
       .catch(() => undefined)
+    const syncDeckModeActive = (fallbackMode?: string) => {
+      void rpc
+        .invoke<DeckState[]>('wm.getAllDeckStates')
+        .then((states) => {
+          if (Array.isArray(states) && states.some((ds) => ds?.active)) {
+            setDeckModeActive(true)
+          } else if (fallbackMode !== undefined) {
+            setDeckModeActive(fallbackMode === 'agent-deck')
+          } else {
+            setDeckModeActive(false)
+          }
+        })
+        .catch(() => {
+          if (fallbackMode !== undefined) setDeckModeActive(fallbackMode === 'agent-deck')
+        })
+    }
     const refreshTopBarMeta = () => {
       void rpc
         .invoke<WindowManagerState>('wm.getState')
         .then((w) => {
-          if (w) setTilingActive(w.mode === 'tiling')
+          if (w) {
+            setTilingActive(w.mode === 'tiling')
+            syncDeckModeActive(w.mode)
+          } else {
+            syncDeckModeActive()
+          }
         })
+        .catch(() => syncDeckModeActive())
+      void rpc
+        .invoke<{ open: boolean }>('explorer.getState')
+        .then((st) => st && setExplorerOpen(Boolean(st.open)))
         .catch(() => undefined)
       void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((s) => s && setAttachStatus(s)).catch(() => undefined)
       void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveLlm(p)).catch(() => undefined)
@@ -766,7 +795,16 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         setThemePreset(t.presetId)
       }),
       rpc.on<WindowManagerState>('wm:state', (w) => {
-        if (w) setTilingActive(w.mode === 'tiling')
+        if (w) {
+          setTilingActive(w.mode === 'tiling')
+          syncDeckModeActive(w.mode)
+        }
+      }),
+      rpc.on<DeckState>('wm:deck-state', () => {
+        syncDeckModeActive()
+      }),
+      rpc.on<ExplorerVisibilityEvent>('explorer:visibility-changed', (ev) => {
+        if (ev) setExplorerOpen(Boolean(ev.open))
       }),
       rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (s) => s && setAttachStatus(s)),
       rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => p && setActiveLlm(p)),
@@ -836,6 +874,8 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       <StatusBarPlugin
         editMode={editMode}
         tilingActive={tilingActive}
+        showExplorerButton={deckModeActive && slots.isEnabled('file-explorer')}
+        explorerOpen={explorerOpen}
         themePreset={themePreset}
         attachStatus={attachStatus}
         activeLlm={activeLlm}
@@ -850,6 +890,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         onOpenAgentSettings={() =>
           void rpc.invoke('shell.toggleOverlay', 'agent', { initialTab: 'settings' })
         }
+        onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
         onToggleEditMode={() => void rpc.invoke('shell.toggleEditMode')}
         onCycleTheme={() => void rpc.invoke('shell.cycleTheme')}
         onToggleAttachDesktop={() => {
@@ -1269,6 +1310,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             setAgentContext(ctx)
             setView('agent')
           }}
+          onToggleExplorer={
+            slots.isEnabled('file-explorer') ? () => void rpc.invoke('explorer.toggle') : undefined
+          }
           onOpenSwitcher={() => {
             void rpc.invoke('switcher.open')
           }}
@@ -1404,6 +1448,7 @@ export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   if (rpc.role === 'topbar') return <TopBarApp rpc={rpc} />
   if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
   if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
+  if (rpc.role === 'explorer') return <FileExplorerWindow rpc={rpc} />
   if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
   return <DesktopApp rpc={rpc} />
 }

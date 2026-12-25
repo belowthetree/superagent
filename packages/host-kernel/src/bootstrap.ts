@@ -135,6 +135,16 @@ const displayShellSnapshots = new Map<string, DisplayShellSnapshot>()
 let monitorsConfig: MonitorsConfig = { ...DEFAULT_MONITORS_CONFIG, perMonitor: {} }
 
 let recoveryWindow: BrowserWindow | null = null
+let explorerWindow: BrowserWindow | null = null
+let explorerDisplayId: string | null = null
+let explorerCloseTimer: NodeJS.Timeout | null = null
+let explorerClosing = false
+let pendingExplorerOpenPath: string | null = null
+let prevFocusBeforeExplorer:
+  | { kind: 'agent-home'; displayId: string }
+  | { kind: 'external'; hwnd: string }
+  | { kind: 'desktop'; displayId: string }
+  | null = null
 let tray: Tray | null = null
 let hostCtx: Context | null = null
 let watchdogTimer: NodeJS.Timeout | null = null
@@ -207,6 +217,7 @@ function syncShellPluginFlags(): void {
     .then((merged) => {
       if (seq !== shellConfigSyncSeq || hostCtx !== ctx) return
       const prevStatusbarEnabled = isShellPluginEnabled('plugin-statusbar')
+      const prevExplorerEnabled = isShellPluginEnabled('plugin-file-explorer')
       const nextMap: Record<string, boolean> = {}
       for (const [id, entry] of Object.entries(merged.plugins ?? {})) {
         nextMap[id] = Boolean(entry.enabled)
@@ -218,6 +229,15 @@ function syncShellPluginFlags(): void {
       }
       if (!isShellPluginEnabled('plugin-window-switcher')) {
         ctx.get('switcher')?.cancel()
+      }
+
+      const nextExplorerEnabled = isShellPluginEnabled('plugin-file-explorer')
+      if (!nextExplorerEnabled && explorerWindow && !explorerWindow.isDestroyed()) {
+        closeExplorerDeck({ immediate: true, restoreFocus: false })
+      }
+      if (prevExplorerEnabled !== nextExplorerEnabled) {
+        ctx.get('wm')?.syncTilingHotkeys()
+        refreshTrayMenu()
       }
 
       const prevMonitorsKey = JSON.stringify(monitorsConfig)
@@ -250,7 +270,7 @@ function syncShellPluginFlags(): void {
 
 function loadWindowUrl(
   win: BrowserWindow,
-  role: 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home',
+  role: 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer',
   params?: Record<string, string>
 ): void {
   const search = params && Object.keys(params).length > 0 ? `?${new URLSearchParams(params).toString()}` : ''
@@ -275,6 +295,7 @@ function getAllWindows(): BrowserWindow[] {
       if (win && !win.isDestroyed()) out.push(win)
     }
   }
+  if (explorerWindow && !explorerWindow.isDestroyed()) out.push(explorerWindow)
   if (recoveryWindow && !recoveryWindow.isDestroyed()) out.push(recoveryWindow)
   return out
 }
@@ -1142,9 +1163,240 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
   win.showInactive()
 }
 
+function hasAnyDeckDisplay(): boolean {
+  const wm = hostCtx?.get('wm')
+  if (!wm) return false
+  return wm.getMode() === 'agent-deck' || wm.getAllDeckStates().some((ds) => ds.active)
+}
+
+function isExplorerDeckOpen(): boolean {
+  return Boolean(explorerWindow && !explorerWindow.isDestroyed() && !explorerClosing)
+}
+
+function consumeExplorerPendingPath(): string | null {
+  const pending = pendingExplorerOpenPath
+  pendingExplorerOpenPath = null
+  return pending
+}
+
+function syncExplorerWindowBounds(): void {
+  if (!explorerWindow || explorerWindow.isDestroyed() || !explorerDisplayId) return
+  const waDip = getWorkAreaDip(explorerDisplayId)
+  explorerWindow.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
+}
+
+function captureFocusBeforeExplorer():
+  | { kind: 'agent-home'; displayId: string }
+  | { kind: 'external'; hwnd: string }
+  | { kind: 'desktop'; displayId: string }
+  | null {
+  const focusedWin = BrowserWindow.getFocusedWindow()
+  if (focusedWin && !focusedWin.isDestroyed()) {
+    for (const bundle of shellBundles.values()) {
+      if (bundle.agentHomeWindow === focusedWin) {
+        return { kind: 'agent-home', displayId: bundle.displayId }
+      }
+      if (bundle.desktopWindow === focusedWin) {
+        return { kind: 'desktop', displayId: bundle.displayId }
+      }
+    }
+  }
+  const fgHwnd = hostCtx?.get('osBridge')?.getFocusedWindowFrame()?.hwnd
+  if (fgHwnd) {
+    return { kind: 'external', hwnd: fgHwnd }
+  }
+  const primaryBundle = getPrimaryBundle()
+  if (
+    primaryBundle?.agentHomeWindow &&
+    !primaryBundle.agentHomeWindow.isDestroyed() &&
+    primaryBundle.agentHomeBoundsMode === 'full'
+  ) {
+    return { kind: 'agent-home', displayId: primaryBundle.displayId }
+  }
+  return null
+}
+
+function restoreFocusAfterExplorer(): void {
+  const prev = prevFocusBeforeExplorer
+  prevFocusBeforeExplorer = null
+  if (!prev || panicActive) return
+  if (prev.kind === 'agent-home') {
+    focusAgentHome(prev.displayId)
+  } else if (prev.kind === 'external') {
+    hostCtx?.get('osBridge')?.focusWindow(prev.hwnd)
+  } else if (prev.kind === 'desktop') {
+    const win = shellBundles.get(prev.displayId)?.desktopWindow
+    if (win && !win.isDestroyed()) {
+      win.show()
+      win.focus()
+    }
+  }
+}
+
+function destroyExplorerWindowNow(): void {
+  if (explorerCloseTimer) {
+    clearTimeout(explorerCloseTimer)
+    explorerCloseTimer = null
+  }
+  explorerClosing = false
+  pendingExplorerOpenPath = null
+  const win = explorerWindow
+  explorerWindow = null
+  explorerDisplayId = null
+  if (win && !win.isDestroyed()) {
+    win.destroy()
+  }
+}
+
+function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
+  if (panicActive || isSmokeTest || !isShellPluginEnabled('plugin-file-explorer')) return false
+  if (hostCtx?.get('wm') && !hasAnyDeckDisplay()) {
+    return false
+  }
+  if (activeOverlayView) toggleOverlayView(null)
+
+  // 若旧窗口尚在 170ms 退出动画中，直接销毁重建，防止复用 exiting=true 的透明窗。
+  if (explorerClosing) {
+    destroyExplorerWindowNow()
+  } else if (explorerCloseTimer) {
+    clearTimeout(explorerCloseTimer)
+    explorerCloseTimer = null
+  }
+
+  const targetId =
+    displayId && shellBundles.has(displayId) ? displayId : resolveActiveOverlayDisplayId()
+  const waDip = getWorkAreaDip(targetId)
+
+  if (explorerWindow && !explorerWindow.isDestroyed()) {
+    explorerDisplayId = targetId
+    explorerWindow.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
+    if (targetPath) {
+      sendToWindow(explorerWindow, 'explorer:open-path', { path: targetPath })
+    }
+    hostCtx?.get('osBridge')?.raiseWindowNonTopmost(explorerWindow)
+    explorerWindow.show()
+    explorerWindow.focus()
+    if (!explorerWindow.webContents.isDestroyed()) explorerWindow.webContents.focus()
+    hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
+      open: true,
+      displayId: targetId,
+    })
+    return true
+  }
+
+  prevFocusBeforeExplorer = captureFocusBeforeExplorer()
+  pendingExplorerOpenPath = targetPath ?? null
+  explorerDisplayId = targetId
+
+  const win = new BrowserWindow({
+    x: waDip.x,
+    y: waDip.y,
+    width: waDip.w,
+    height: waDip.h,
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: false,
+    autoHideMenuBar: true,
+    skipTaskbar: true,
+    resizable: false,
+    movable: false,
+    focusable: true,
+    show: false,
+    hasShadow: false,
+    title: 'superagent Explorer',
+    webPreferences: {
+      preload: shellPreloadPath,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      backgroundThrottling: !isSmokeTest,
+    },
+  })
+  win.setMenu(null)
+  win.setMenuBarVisibility(false)
+  explorerWindow = win
+
+  win.on('closed', () => {
+    if (explorerWindow === win) {
+      if (explorerCloseTimer) {
+        clearTimeout(explorerCloseTimer)
+        explorerCloseTimer = null
+      }
+      explorerWindow = null
+      explorerDisplayId = null
+      explorerClosing = false
+      pendingExplorerOpenPath = null
+      hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
+        open: false,
+        displayId: null,
+      })
+    }
+  })
+
+  win.once('ready-to-show', () => {
+    if (win.isDestroyed() || explorerWindow !== win || explorerClosing || panicActive) return
+    hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
+    win.show()
+    win.focus()
+    if (!win.webContents.isDestroyed()) win.webContents.focus()
+  })
+
+  loadWindowUrl(win, 'explorer', { displayId: targetId })
+  hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
+    open: true,
+    displayId: targetId,
+  })
+  return true
+}
+
+function closeExplorerDeck(opts?: { immediate?: boolean; restoreFocus?: boolean }): void {
+  if (!explorerWindow || explorerWindow.isDestroyed()) {
+    destroyExplorerWindowNow()
+    prevFocusBeforeExplorer = null
+    return
+  }
+  const shouldRestore = opts?.restoreFocus !== false
+  if (opts?.immediate) {
+    destroyExplorerWindowNow()
+    hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
+      open: false,
+      displayId: null,
+    })
+    if (shouldRestore) restoreFocusAfterExplorer()
+    else prevFocusBeforeExplorer = null
+    return
+  }
+  if (explorerClosing) return
+  explorerClosing = true
+  hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
+    open: false,
+    displayId: null,
+  })
+  sendToWindow(explorerWindow, 'explorer:closing', {})
+  if (shouldRestore) restoreFocusAfterExplorer()
+  else prevFocusBeforeExplorer = null
+  explorerCloseTimer = setTimeout(() => {
+    destroyExplorerWindowNow()
+  }, 170)
+}
+
+function toggleExplorerDeck(displayId?: string): boolean {
+  if (isExplorerDeckOpen()) {
+    closeExplorerDeck({ restoreFocus: true })
+    return false
+  }
+  return openExplorerDeck(undefined, displayId)
+}
+
 function getFocusedShellDisplayId(): string | null {
   const focusedWin = BrowserWindow.getFocusedWindow()
   if (!focusedWin || focusedWin.isDestroyed()) return null
+  if (explorerWindow === focusedWin) {
+    return explorerDisplayId ?? getPrimaryDisplayId()
+  }
   for (const bundle of shellBundles.values()) {
     if (
       bundle.desktopWindow === focusedWin ||
@@ -1235,6 +1487,9 @@ function toggleOverlayView(
   if (!isOverlayViewAllowed(view)) return
   const targetId = resolveActiveOverlayDisplayId()
   if (view === 'agent' && !isSmokeTest) {
+    if (explorerWindow && !explorerWindow.isDestroyed()) {
+      closeExplorerDeck({ immediate: true, restoreFocus: false })
+    }
     const primaryId = getPrimaryDisplayId()
     if (hostCtx?.get('wm')?.getDeckState(primaryId)?.active) {
       // 复用常驻的主屏 agentHomeWindow，避免叠加重复的模态浮层。
@@ -1424,6 +1679,9 @@ function updateShellForDisplay(
       topbarModes: buildTopbarModesMap(),
     })
   }
+  if ((geometryChanged || topbarChanged) && explorerDisplayId === bundle.displayId) {
+    syncExplorerWindowBounds()
+  }
 }
 
 function reconcileDisplays(reason: string): void {
@@ -1456,6 +1714,13 @@ function reconcileDisplays(reason: string): void {
     if (activeOverlayDisplayId === displayId) {
       activeOverlayDisplayId = null
       if (activeOverlayView) toggleOverlayView(null)
+    }
+    if (explorerDisplayId === displayId) {
+      destroyExplorerWindowNow()
+      hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
+        open: false,
+        displayId: null,
+      })
     }
   }
 
@@ -1593,6 +1858,7 @@ function activatePanicHatch(): void {
     osb?.restoreTaskbarOnExit()
     osb?.stopAltTabHook()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
+    destroyExplorerWindowNow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
         osb?.detachFromDesktop(bundle.desktopWindow)
@@ -1642,6 +1908,7 @@ function performFullShutdownCleanup(): void {
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()
+    destroyExplorerWindowNow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
         osb?.detachFromDesktop(bundle.desktopWindow)
@@ -1664,6 +1931,9 @@ function handleShowSuperagentDesktop() {
   const osb = hostCtx?.get('osBridge')
   hostCtx?.get('switcher')?.cancel()
   toggleOverlayView(null)
+  if (explorerWindow && !explorerWindow.isDestroyed()) {
+    closeExplorerDeck({ immediate: true, restoreFocus: false })
+  }
   const targetDisplayId = resolveActiveOverlayDisplayId()
   const scope = monitorsConfig.showDesktopScope
   const managedDisplays = displayRegistry.list().filter((d) => isDisplayManaged(d, monitorsConfig))
@@ -1855,6 +2125,7 @@ async function applyShellTaskbarMode(
       if (desktopLayerMode === 'bottom-lock') {
         pinAllDesktopsBottom()
       }
+      syncExplorerWindowBounds()
       hostCtx.get('wm')?.relayout('taskbar-mode')
     }, 180)
   }
@@ -1899,6 +2170,12 @@ function createHostDeps(): HostRuntimeDeps {
     },
     syncAgentHomeForDeckState,
     focusAgentHome,
+    openExplorerDeck,
+    closeExplorerDeck,
+    toggleExplorerDeck,
+    isExplorerDeckOpen,
+    isExplorerPluginEnabled: () => isShellPluginEnabled('plugin-file-explorer'),
+    consumeExplorerPendingPath,
     pickDirectory: () => hostCtx?.get('osBridge')?.pickDirectory() ?? Promise.resolve(null),
     getAllWindows,
     toggleOverlayView,
@@ -2264,10 +2541,22 @@ async function bootHostKernel(): Promise<Context> {
           }
         } else if (ev.type === 'win-d') {
           handleShowSuperagentDesktop()
+        } else if (ev.type === 'win-e') {
+          toggleExplorerDeck()
         } else if (ev.type === 'win-arrow') {
-          wm?.moveFocus(ev.dir)
-          wm?.refreshFocusBorder()
-          wm?.scheduleFocusBorderSettle(70)
+          if (isExplorerDeckOpen() && explorerWindow && !explorerWindow.isDestroyed()) {
+            const action =
+              ev.dir === 'l' || ev.dir === 'r'
+                ? { type: 'nav', dir: ev.dir }
+                : ev.dir === 'u'
+                  ? { type: 'expand' }
+                  : { type: 'restore' }
+            sendToWindow(explorerWindow, 'explorer:deck-action', action)
+          } else {
+            wm?.moveFocus(ev.dir)
+            wm?.refreshFocusBorder()
+            wm?.scheduleFocusBorderSettle(70)
+          }
         } else if (ev.type === 'ctrl-win-arrow') {
           wm?.swapWindow(ev.dir)
           wm?.refreshFocusBorder()
@@ -2318,6 +2607,8 @@ async function bootHostKernel(): Promise<Context> {
         pauseWinD: !winDTakeover,
         enableTilingWin: wmSvc?.getMode() === 'tiling',
         enableWinArrow: wmSvc?.getMode() === 'tiling' || wmSvc?.getMode() === 'agent-deck',
+        enableWinE:
+          hasAnyDeckDisplay() && isShellPluginEnabled('plugin-file-explorer'),
       }
     )
   }
@@ -2335,12 +2626,17 @@ async function bootHostKernel(): Promise<Context> {
  * 无需关闭 Electron 桌面窗口。
  */
 async function rebootHost(): Promise<void> {
+  destroyExplorerWindowNow()
   if (hostCtx) {
     const old = hostCtx
     hostCtx = null
     await old.fiber.dispose()
   }
   hostCtx = await bootHostKernel()
+  hostCtx.get('gateway')?.broadcast('explorer:visibility-changed', {
+    open: false,
+    displayId: null,
+  })
   startHeartbeatWatchdog('in-process reboot')
   if (!isSmokeTest && !panicActive) {
     if (desktopLayerMode === 'bottom-lock') {
@@ -2396,6 +2692,13 @@ function refreshTrayMenu(): void {
       {
         label: '桌面智体 (Alt+A)',
         click: () => toggleOverlayView('agent'),
+      },
+      {
+        label: '文件浏览器 (Win+E)',
+        visible:
+          hasAnyDeckDisplay() &&
+          isShellPluginEnabled('plugin-file-explorer'),
+        click: () => toggleExplorerDeck(),
       },
       {
         label: '智体设置 (提供商 / ACP)',

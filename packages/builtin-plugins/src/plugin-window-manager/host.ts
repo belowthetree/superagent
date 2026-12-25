@@ -72,6 +72,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     currentFocusBorder: FocusBorderState
     focusBorderEnabled: boolean
     snapPreviewEnabled: boolean
+    explorerEnabled: boolean
     currentSnapActive: boolean
     currentSnapDisplayId: string | null
     externalDragActive: boolean
@@ -135,6 +136,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       currentFocusBorder: { active: false },
       focusBorderEnabled: init.focusBorderEnabled ?? true,
       snapPreviewEnabled: init.snapPreviewEnabled ?? true,
+      explorerEnabled: true,
       currentSnapActive: false,
       currentSnapDisplayId: null,
       externalDragActive: false,
@@ -168,8 +170,11 @@ export class WindowManagerService extends Service implements WindowManagerServic
     const deps = this.ownerCtx.get('hostDeps')
     const nextFocusBorder = merged.plugins['plugin-focus-border']?.enabled !== false
     const nextSnapPreview = merged.plugins['plugin-snap-preview']?.enabled !== false
+    const nextExplorerEnabled = merged.plugins['plugin-file-explorer']?.enabled !== false
+    const prevExplorerEnabled = this.state.explorerEnabled
     this.state.focusBorderEnabled = nextFocusBorder
     this.state.snapPreviewEnabled = nextSnapPreview
+    this.state.explorerEnabled = nextExplorerEnabled
     if (!nextFocusBorder) {
       this.emitFocusBorder({ active: false })
     } else {
@@ -186,6 +191,12 @@ export class WindowManagerService extends Service implements WindowManagerServic
         hoveredIndex: -1,
         ...(prevDisplayId ? { displayId: prevDisplayId } : {}),
       } satisfies SnapPreviewState)
+    }
+    if (
+      prevExplorerEnabled !== nextExplorerEnabled ||
+      (!nextExplorerEnabled && deps?.isExplorerDeckOpen?.())
+    ) {
+      this.syncTilingHotkeys()
     }
   }
 
@@ -502,6 +513,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
   clearTilingHotkeys(): void {
     this.ownerCtx.osBridge.setTilingWinHotkeysEnabled(false)
     this.ownerCtx.osBridge.setWinArrowHotkeysEnabled(false)
+    this.ownerCtx.osBridge.setWinEHotkeysEnabled(false)
     while (this.state.tilingHotkeyDisposers.length > 0) {
       const dispose = this.state.tilingHotkeyDisposers.pop()
       try {
@@ -526,6 +538,14 @@ export class WindowManagerService extends Service implements WindowManagerServic
       managedIds.length > 0
         ? managedIds.some((id) => wm.getEffectiveMode(id) === 'agent-deck')
         : this.getMode() === 'agent-deck'
+    const explorerEnabled =
+      Boolean(this.ownerCtx.get('explorer')) &&
+      this.state.explorerEnabled &&
+      (deps.isExplorerPluginEnabled?.() ?? true)
+
+    if ((!hasDeck || !explorerEnabled) && deps.isExplorerDeckOpen?.()) {
+      deps.closeExplorerDeck?.({ immediate: true, restoreFocus: false })
+    }
 
     if (!hasTiling && !hasDeck) return
     const osb = this.ownerCtx.osBridge
@@ -550,6 +570,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     if (process.platform === 'win32') {
       osb.setTilingWinHotkeysEnabled(hasTiling)
       osb.setWinArrowHotkeysEnabled(hasTiling || hasDeck)
+      osb.setWinEHotkeysEnabled(hasDeck && explorerEnabled)
     } else {
       bindings.push(
         ['Super+Left', () => wm.moveFocus('l')],
@@ -561,6 +582,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
         ['CommandOrControl+Super+Up', () => wm.swapWindow('u')],
         ['CommandOrControl+Super+Down', () => wm.swapWindow('d')]
       )
+      if (hasDeck && explorerEnabled && deps.toggleExplorerDeck) {
+        bindings.push(['Super+E', () => deps.toggleExplorerDeck?.()])
+      }
       if (hasTiling) {
         bindings.push(
           ['Super+N', () => wm.minimizeActive()],
