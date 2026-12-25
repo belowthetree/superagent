@@ -270,6 +270,8 @@ const SWP_NOSIZE = 0x0001
 const SWP_NOMOVE = 0x0002
 const SWP_NOZORDER = 0x0004
 const SWP_NOACTIVATE = 0x0010
+const SWP_FRAMECHANGED = 0x0020
+const SWP_NOOWNERZORDER = 0x0200
 const HWND_TOP = 0
 const HWND_BOTTOM = 1
 const HWND_TOPMOST = -1
@@ -341,6 +343,7 @@ const IGNORED_WINDOW_TITLES = new Set([
   'superagent Overlay',
   'superagent AgentHome',
   'superagent Explorer',
+  'superagent EdgeDock',
   'superagent Recovery',
 ])
 
@@ -494,6 +497,7 @@ export class OSBridgeService extends Service {
     onEvent: null,
   }
   private overlayClickCatcher: { overlayHwnd: string; keepHwnds: string[] } | null = null
+  private readonly windowSettleTimers = new Map<string, NodeJS.Timeout>()
 
   constructor(ctx: Context, electronDeps: ElectronOsDeps = {}) {
     super(ctx, 'osBridge')
@@ -508,10 +512,69 @@ export class OSBridgeService extends Service {
         clearInterval(this.clipboardState.timer)
         this.clipboardState.timer = null
       }
+      this.clearWindowSettleTimer()
       this.unregisterTopAppBar()
       this.restoreTaskbarOnExit()
       this.stopAltTabHook()
     }, 'os-bridge:cleanup')
+  }
+
+  private clearWindowSettleTimer(hwndStr?: string): void {
+    if (hwndStr !== undefined) {
+      const timer = this.windowSettleTimers.get(hwndStr)
+      if (timer) {
+        clearTimeout(timer)
+        this.windowSettleTimers.delete(hwndStr)
+      }
+      return
+    }
+    for (const timer of this.windowSettleTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.windowSettleTimers.clear()
+  }
+
+  private isTopmostWindow(w32: Win32Bindings, hwnd: bigint): boolean {
+    try {
+      const ex = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+      return (ex & BigInt(WS_EX_TOPMOST)) !== 0n
+    } catch {
+      return false
+    }
+  }
+
+  private scheduleWindowSettle(hwndStr: string, targetRect: SimpleRect): void {
+    this.clearWindowSettleTimer(hwndStr)
+    const timer = setTimeout(() => {
+      this.windowSettleTimers.delete(hwndStr)
+      const w32 = this.loadWin32()
+      if (!w32) return
+      try {
+        const hwnd = BigInt(hwndStr)
+        if (
+          !w32.IsWindow(hwnd) ||
+          !w32.IsWindowVisible(hwnd) ||
+          w32.IsIconic(hwnd) ||
+          w32.IsZoomed(hwnd)
+        ) {
+          return
+        }
+        const rect = this.computeCompensatedRect(w32, hwnd, targetRect)
+        w32.SetWindowPos(
+          hwnd,
+          0n,
+          rect.x,
+          rect.y,
+          rect.w,
+          rect.h,
+          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+        )
+      } catch {
+        // 忽略窗口已关闭或权限变更
+      }
+    }, 60)
+    timer.unref?.()
+    this.windowSettleTimers.set(hwndStr, timer)
   }
 
   private loadWin32(): Win32Bindings | null {
@@ -2264,13 +2327,41 @@ export class OSBridgeService extends Service {
       const winRect = { left: 0, top: 0, right: 0, bottom: 0 }
       const frameRect = { left: 0, top: 0, right: 0, bottom: 0 }
       if (!w32.GetWindowRect(hwnd, winRect)) return target
+      if (
+        winRect.right <= winRect.left ||
+        winRect.bottom <= winRect.top ||
+        winRect.left <= -16000 ||
+        winRect.top <= -16000
+      ) {
+        return target
+      }
       const hr = w32.DwmGetWindowAttributeRect(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, frameRect, 16)
       if (hr !== 0) return target
+      if (
+        frameRect.right <= frameRect.left ||
+        frameRect.bottom <= frameRect.top ||
+        frameRect.left <= -16000 ||
+        frameRect.top <= -16000
+      ) {
+        return target
+      }
+      const rawLeft = frameRect.left - winRect.left
+      const rawTop = frameRect.top - winRect.top
+      const rawRight = winRect.right - frameRect.right
+      const rawBottom = winRect.bottom - frameRect.bottom
+      if (
+        Math.abs(rawLeft) > 32 ||
+        Math.abs(rawTop) > 32 ||
+        Math.abs(rawRight) > 32 ||
+        Math.abs(rawBottom) > 32
+      ) {
+        return target
+      }
       const clamp = (v: number) => Math.max(0, Math.min(24, v))
-      const leftPad = clamp(frameRect.left - winRect.left)
-      const topPad = clamp(frameRect.top - winRect.top)
-      const rightPad = clamp(winRect.right - frameRect.right)
-      const bottomPad = clamp(winRect.bottom - frameRect.bottom)
+      const leftPad = clamp(rawLeft)
+      const topPad = clamp(rawTop)
+      const rightPad = clamp(rawRight)
+      const bottomPad = clamp(rawBottom)
       return {
         x: Math.round(target.x - leftPad),
         y: Math.round(target.y - topPad),
@@ -2290,92 +2381,57 @@ export class OSBridgeService extends Service {
     const w32 = this.loadWin32()
     if (!w32 || placements.length === 0) return { applied, failed }
 
-    const resolved = placements.map((p) => {
-      const hwnd = BigInt(p.hwnd)
+    for (const p of placements) {
+      let hwnd = 0n
       try {
-        if (w32.IsZoomed(hwnd) || w32.IsIconic(hwnd)) {
-          w32.ShowWindow(hwnd, SW_RESTORE)
+        hwnd = BigInt(p.hwnd)
+        if (!w32.IsWindow(hwnd) || !w32.IsWindowVisible(hwnd) || w32.IsIconic(hwnd)) {
+          continue
         }
-      } catch {
-        // 忽略恢复状态探测错误
-      }
-      return {
-        hwndStr: p.hwnd,
-        hwnd,
-        rect: this.computeCompensatedRect(w32, hwnd, p.rect),
-      }
-    })
-
-    // 通过 DeferWindowPos 原子移动多个窗口以减少闪烁
-    let hdwp = 0n
-    try {
-      hdwp = BigInt(w32.BeginDeferWindowPos(resolved.length))
-    } catch {
-      hdwp = 0n
-    }
-
-    if (hdwp !== 0n) {
-      let cur = hdwp
-      let allDeferred = true
-      for (const item of resolved) {
+        this.clearWindowSettleTimer(p.hwnd)
+        let wasZoomed = false
         try {
-          const next = BigInt(
-            w32.DeferWindowPos(
-              cur,
-              item.hwnd,
-              0n,
-              item.rect.x,
-              item.rect.y,
-              item.rect.w,
-              item.rect.h,
-              SWP_NOZORDER | SWP_NOACTIVATE
-            )
-          )
-          if (next === 0n) {
-            allDeferred = false
-            break
+          if (w32.IsZoomed(hwnd)) {
+            w32.ShowWindow(hwnd, SW_RESTORE)
+            wasZoomed = true
           }
-          cur = next
         } catch {
-          allDeferred = false
-          break
+          // 忽略恢复状态探测错误
         }
-      }
-      if (allDeferred) {
-        const committed = Boolean(w32.EndDeferWindowPos(cur))
-        if (committed) {
-          for (const item of resolved) applied.push(item.hwndStr)
-          return { applied, failed }
+        const rect = this.computeCompensatedRect(w32, hwnd, p.rect)
+        const cur = { left: 0, top: 0, right: 0, bottom: 0 }
+        const hasCur = Boolean(w32.GetWindowRect(hwnd, cur))
+        const curW = cur.right - cur.left
+        const curH = cur.bottom - cur.top
+        const sizeChanged = wasZoomed || !hasCur || curW !== rect.w || curH !== rect.h
+        const posChanged = wasZoomed || !hasCur || cur.left !== rect.x || cur.top !== rect.y
+        const flags =
+          SWP_NOZORDER |
+          SWP_NOACTIVATE |
+          SWP_NOOWNERZORDER |
+          (!sizeChanged ? SWP_NOSIZE : SWP_FRAMECHANGED) |
+          (!posChanged ? SWP_NOMOVE : 0)
+        const ok = Boolean(w32.SetWindowPos(hwnd, 0n, rect.x, rect.y, rect.w, rect.h, flags))
+        if (ok) {
+          applied.push(p.hwnd)
+          if (wasZoomed) {
+            this.scheduleWindowSettle(p.hwnd, p.rect)
+          }
+        } else {
+          failed.push(p.hwnd)
         }
-      }
-    }
-
-    // 兜底：逐个应用位置，避免单个受 UIPI 保护的提权窗口阻塞其他窗口
-    for (const item of resolved) {
-      try {
-        const ok = Boolean(
-          w32.SetWindowPos(
-            item.hwnd,
-            0n,
-            item.rect.x,
-            item.rect.y,
-            item.rect.w,
-            item.rect.h,
-            SWP_NOZORDER | SWP_NOACTIVATE
-          )
-        )
-        if (ok) applied.push(item.hwndStr)
-        else failed.push(item.hwndStr)
       } catch {
-        failed.push(item.hwndStr)
+        failed.push(p.hwnd)
       }
     }
     return { applied, failed }
   }
 
   /**
-   * 按从前（索引 0）到后的顺序原子性地定位并排列一组窗口的 Z 序。
-   * 传入 `insertAfterHwnd` 可将整组窗口干净地置于该窗口后方
+   * 按从前（索引 0）到后的顺序逐个定位并排列一组窗口的 Z 序。
+   * 跳过最小化/不可见窗口且绝不强制反最小化；避免跨进程 DeferWindowPos 破坏
+   * Chromium/VS Code 的 DirectComposition 与非客户区布局。
+   * 传入 `insertAfterHwnd` 可将整组窗口置于有效的非 Topmost 窗口后方
    * （例如 home-to-deck 预置阶段置于 `agentHomeWindow` 之后）。
    */
   applyWindowStackBatch(
@@ -2387,93 +2443,80 @@ export class OSBridgeService extends Service {
     const w32 = this.loadWin32()
     if (!w32 || orderedPlacements.length === 0) return { applied, failed }
 
-    const resolved = orderedPlacements.map((p) => {
-      const hwnd = BigInt(p.hwnd)
+    let prevAfter = BigInt(HWND_TOP)
+    if (insertAfterHwnd && insertAfterHwnd !== '0') {
       try {
-        if (w32.IsZoomed(hwnd) || w32.IsIconic(hwnd)) {
-          w32.ShowWindow(hwnd, SW_RESTORE)
+        const cand = BigInt(insertAfterHwnd)
+        if (
+          cand !== 0n &&
+          w32.IsWindow(cand) &&
+          w32.IsWindowVisible(cand) &&
+          !this.isTopmostWindow(w32, cand)
+        ) {
+          prevAfter = cand
         }
       } catch {
-        // 忽略恢复状态探测错误
+        prevAfter = BigInt(HWND_TOP)
       }
-      return {
-        hwndStr: p.hwnd,
-        hwnd,
-        rect: this.computeCompensatedRect(w32, hwnd, p.rect),
-      }
-    })
-
-    const initialInsertAfter =
-      insertAfterHwnd && insertAfterHwnd !== '0' ? BigInt(insertAfterHwnd) : BigInt(HWND_TOP)
-
-    let hdwp = 0n
-    try {
-      hdwp = BigInt(w32.BeginDeferWindowPos(resolved.length))
-    } catch {
-      hdwp = 0n
     }
 
-    if (hdwp !== 0n) {
-      let cur = hdwp
-      let prevAfter = initialInsertAfter
-      let allDeferred = true
-      for (const item of resolved) {
+    for (const p of orderedPlacements) {
+      let hwnd = 0n
+      try {
+        hwnd = BigInt(p.hwnd)
+        if (!w32.IsWindow(hwnd) || !w32.IsWindowVisible(hwnd) || w32.IsIconic(hwnd)) {
+          continue
+        }
+        this.clearWindowSettleTimer(p.hwnd)
+        let wasZoomed = false
         try {
-          const next = BigInt(
-            w32.DeferWindowPos(
-              cur,
-              item.hwnd,
-              prevAfter,
-              item.rect.x,
-              item.rect.y,
-              item.rect.w,
-              item.rect.h,
-              SWP_NOACTIVATE
-            )
-          )
-          if (next === 0n) {
-            allDeferred = false
-            break
+          if (w32.IsZoomed(hwnd)) {
+            w32.ShowWindow(hwnd, SW_RESTORE)
+            wasZoomed = true
           }
-          cur = next
-          prevAfter = item.hwnd
         } catch {
-          allDeferred = false
-          break
+          // 忽略恢复状态探测错误
         }
-      }
-      if (allDeferred) {
-        const committed = Boolean(w32.EndDeferWindowPos(cur))
-        if (committed) {
-          for (const item of resolved) applied.push(item.hwndStr)
-          return { applied, failed }
-        }
-      }
-    }
+        const rect = this.computeCompensatedRect(w32, hwnd, p.rect)
+        const cur = { left: 0, top: 0, right: 0, bottom: 0 }
+        const hasCur = Boolean(w32.GetWindowRect(hwnd, cur))
+        const curW = cur.right - cur.left
+        const curH = cur.bottom - cur.top
+        const sizeChanged = wasZoomed || !hasCur || curW !== rect.w || curH !== rect.h
+        const posChanged = wasZoomed || !hasCur || cur.left !== rect.x || cur.top !== rect.y
+        const baseFlags =
+          SWP_NOACTIVATE |
+          SWP_NOOWNERZORDER |
+          (!sizeChanged ? SWP_NOSIZE : SWP_FRAMECHANGED) |
+          (!posChanged ? SWP_NOMOVE : 0)
 
-    // 兜底：按从前到后逐个应用，避免提权窗口阻塞整组窗口堆叠。
-    let prevAfter = initialInsertAfter
-    for (const item of resolved) {
-      try {
-        const ok = Boolean(
-          w32.SetWindowPos(
-            item.hwnd,
-            prevAfter,
-            item.rect.x,
-            item.rect.y,
-            item.rect.w,
-            item.rect.h,
-            SWP_NOACTIVATE
+        let usedZOrder = true
+        let ok = Boolean(w32.SetWindowPos(hwnd, prevAfter, rect.x, rect.y, rect.w, rect.h, baseFlags))
+        if (!ok && prevAfter !== BigInt(HWND_TOP)) {
+          ok = Boolean(
+            w32.SetWindowPos(hwnd, BigInt(HWND_TOP), rect.x, rect.y, rect.w, rect.h, baseFlags)
           )
-        )
+        }
+        if (!ok) {
+          ok = Boolean(
+            w32.SetWindowPos(hwnd, 0n, rect.x, rect.y, rect.w, rect.h, baseFlags | SWP_NOZORDER)
+          )
+          if (ok) usedZOrder = false
+        }
+
         if (ok) {
-          applied.push(item.hwndStr)
-          prevAfter = item.hwnd
+          applied.push(p.hwnd)
+          if (usedZOrder && !this.isTopmostWindow(w32, hwnd)) {
+            prevAfter = hwnd
+          }
+          if (wasZoomed) {
+            this.scheduleWindowSettle(p.hwnd, p.rect)
+          }
         } else {
-          failed.push(item.hwndStr)
+          failed.push(p.hwnd)
         }
       } catch {
-        failed.push(item.hwndStr)
+        failed.push(p.hwnd)
       }
     }
     return { applied, failed }
@@ -2490,6 +2533,63 @@ export class OSBridgeService extends Service {
         )
       }
       return Boolean(w32.SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+    } catch {
+      return false
+    }
+  }
+
+  raiseWindowTopmost(win: Electron.BrowserWindow): boolean {
+    const w32 = this.loadWin32()
+    if (!w32 || win.isDestroyed()) return false
+    try {
+      const hwnd = this.readHwnd(win)
+      return Boolean(
+        w32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+      )
+    } catch {
+      return false
+    }
+  }
+
+  isDisplayCoveredByFullscreenWindow(displayBoundsPx: SimpleRect): boolean {
+    const w32 = this.loadWin32()
+    if (!w32) return false
+    try {
+      const rawFg = BigInt(w32.GetForegroundWindow())
+      if (rawFg === 0n) return false
+      const fg = this.resolveRootOwnerHwnd(rawFg)
+      if (fg === 0n || !w32.IsWindow(fg) || !w32.IsWindowVisible(fg) || w32.IsIconic(fg)) {
+        return false
+      }
+      const pidPtr = [0]
+      w32.GetWindowThreadProcessId(fg, pidPtr)
+      if (pidPtr[0] === process.pid) return false
+
+      const classBuf = new Uint16Array(128)
+      const classLen = w32.GetClassNameW(fg, classBuf, classBuf.length)
+      const windowClass =
+        classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
+      if (IGNORED_WINDOW_CLASSES.has(windowClass)) return false
+
+      const titleBuf = new Uint16Array(256)
+      const titleLen = w32.GetWindowTextW(fg, titleBuf, titleBuf.length)
+      const title =
+        titleLen > 0 ? Buffer.from(titleBuf.buffer, 0, titleLen * 2).toString('utf16le').trim() : ''
+      if (title && IGNORED_WINDOW_TITLES.has(title)) return false
+
+      const style = Number(BigInt(w32.GetWindowLongPtrW(fg, GWL_STYLE)) & 0xffffffffn)
+      if (w32.IsZoomed(fg) && (style & WS_CAPTION) === WS_CAPTION) {
+        return false
+      }
+
+      const rc = { left: 0, top: 0, right: 0, bottom: 0 }
+      if (!w32.GetWindowRect(fg, rc)) return false
+      return (
+        rc.left <= displayBoundsPx.x + 2 &&
+        rc.top <= displayBoundsPx.y + 2 &&
+        rc.right >= displayBoundsPx.x + displayBoundsPx.w - 2 &&
+        rc.bottom >= displayBoundsPx.y + displayBoundsPx.h - 2
+      )
     } catch {
       return false
     }
@@ -2562,6 +2662,7 @@ export class OSBridgeService extends Service {
 
   recordWindowDestroyed(hwndStr: string): void {
     if (!hwndStr || hwndStr === '0') return
+    this.clearWindowSettleTimer(hwndStr)
     this.mruState.minimized.delete(hwndStr)
     const idx = this.mruState.order.indexOf(hwndStr)
     if (idx >= 0) this.mruState.order.splice(idx, 1)
@@ -2928,6 +3029,7 @@ export class OSBridgeService extends Service {
     const w32 = this.loadWin32()
     if (!w32) return false
     try {
+      this.clearWindowSettleTimer(hwndStr)
       const hwnd = BigInt(hwndStr)
       if (!w32.IsWindow(hwnd)) return false
       const ok = Boolean(w32.ShowWindow(hwnd, SW_MINIMIZE))
@@ -2942,6 +3044,7 @@ export class OSBridgeService extends Service {
     const w32 = this.loadWin32()
     if (!w32) return false
     try {
+      this.clearWindowSettleTimer(hwndStr)
       const hwnd = BigInt(hwndStr)
       if (!w32.IsWindow(hwnd)) return false
       w32.ShowWindow(hwnd, SW_MAXIMIZE)
@@ -2956,6 +3059,7 @@ export class OSBridgeService extends Service {
     const w32 = this.loadWin32()
     if (!w32) return false
     try {
+      this.clearWindowSettleTimer(hwndStr)
       const hwnd = BigInt(hwndStr)
       if (!w32.IsWindow(hwnd)) return false
       const ok = Boolean(w32.ShowWindow(hwnd, SW_RESTORE))

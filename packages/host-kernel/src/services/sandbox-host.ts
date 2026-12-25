@@ -22,6 +22,7 @@ import {
   type DeskPluginManifest,
   type DeskpBundleV2,
   type DeskpPackage,
+  type EdgeDockPluginState,
   type PermissionDecision,
   type PermissionPromptRequest,
   type PluginPermission,
@@ -160,8 +161,9 @@ export class SandboxHostService extends Service {
       (
         pluginId: string,
         bounds: { x: number; y: number; width: number; height: number },
-        displayId?: string
-      ) => this.mountTier2View(pluginId, bounds, displayId)
+        displayId?: string,
+        visible?: boolean
+      ) => this.mountTier2View(pluginId, bounds, displayId, visible)
     )
     gw.expose(
       'sandbox.tier2.setBounds',
@@ -470,6 +472,7 @@ export class SandboxHostService extends Service {
     const merged = await this.ownerCtx.configPatch.getMerged()
     if (seq !== this.configSyncState.seq) return
     let changed = false
+    const changedIds: string[] = []
     for (const [id, entry] of this.plugins) {
       const cfg = merged.plugins[id]
       if (!cfg) continue
@@ -485,8 +488,12 @@ export class SandboxHostService extends Service {
         entry.state.status = 'active'
       }
       changed = true
+      changedIds.push(id)
     }
     if (changed) {
+      for (const id of changedIds) {
+        this.ownerCtx.emit('sandbox:status-changed', id)
+      }
       this.broadcastPluginsUpdated()
     }
   }
@@ -651,6 +658,16 @@ export class SandboxHostService extends Service {
         return this.ownerCtx.gateway.invokeLocal('os.listWindows', [])
       case 'os.focusWindow':
         return this.ownerCtx.gateway.invokeLocal('os.focusWindow', [String(args[0] ?? '')])
+      case 'dock.getState':
+        return this.ownerCtx.get('edgeDock')?.getState(pluginId) ?? null
+      case 'dock.setPinned':
+        return this.ownerCtx.get('edgeDock')?.setPinned(pluginId, Boolean(args[0])) ?? false
+      case 'dock.collapse':
+        return this.ownerCtx.get('edgeDock')?.collapse(pluginId, { forceUnpin: Boolean(args[0]) }) ?? false
+      case 'dock.setAutoHidePaused':
+        return this.ownerCtx.get('edgeDock')?.setAutoHidePaused(pluginId, Boolean(args[0])) ?? false
+      case 'dock.setInputFocused':
+        return this.ownerCtx.get('edgeDock')?.setInputFocused(pluginId, Boolean(args[0])) ?? false
       default:
         throw new Error(`Disallowed sandbox RPC method: ${method}`)
     }
@@ -711,19 +728,29 @@ export class SandboxHostService extends Service {
     }
   }
 
+  private getHostWindowForPlugin(pluginId: string, displayId?: string): Electron.BrowserWindow | null {
+    const entry = this.plugins.get(pluginId)
+    if (entry?.state.manifest.mountMode === 'edge-dock') {
+      return this.ownerCtx.hostDeps.getEdgeDockWindow?.(pluginId) ?? null
+    }
+    return this.ownerCtx.hostDeps.getDesktopWindow?.(displayId) ?? null
+  }
+
   // ---- Tier 2 前端（WebContentsView）+ 后端（utilityProcess） ----
   mountTier2View(
     pluginId: string,
     bounds: { x: number; y: number; width: number; height: number },
-    displayId?: string
+    displayId?: string,
+    visible = true
   ): boolean {
     const entry = this.plugins.get(pluginId)
     if (!entry || entry.state.manifest.tier !== 2) return false
     if (entry.state.status === 'circuit-broken') return false
 
     const { WebContentsView } = this.electronDeps
-    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(displayId)
-    if (!WebContentsView || !desktopWin || desktopWin.isDestroyed()) {
+    const isEdgeDock = entry.state.manifest.mountMode === 'edge-dock'
+    const hostWin = this.getHostWindowForPlugin(pluginId, displayId)
+    if (!WebContentsView || !hostWin || hostWin.isDestroyed()) {
       return false
     }
 
@@ -741,7 +768,7 @@ export class SandboxHostService extends Service {
     }
 
     const t2 = entry.tier2
-    if (t2.view && !t2.view.webContents.isDestroyed() && t2.displayId !== displayId) {
+    if (!isEdgeDock && t2.view && !t2.view.webContents.isDestroyed() && t2.displayId !== displayId) {
       // 无缝跨屏重新挂载：从旧 desktopWindow 分离并挂载到目标显示器窗口，
       // 无需重启 Tier 2 渲染进程或 worker 进程。
       const oldDisplayId = t2.displayId
@@ -749,11 +776,11 @@ export class SandboxHostService extends Service {
         ? this.ownerCtx.hostDeps.getDesktopWindow?.(oldDisplayId)
         : null
       try {
-        if (oldWin && oldWin !== desktopWin && !oldWin.isDestroyed()) {
+        if (oldWin && oldWin !== hostWin && !oldWin.isDestroyed()) {
           oldWin.contentView.removeChildView(t2.view)
         }
-        if (oldWin !== desktopWin || !oldDisplayId) {
-          desktopWin.contentView.addChildView(t2.view)
+        if (oldWin !== hostWin || !oldDisplayId) {
+          hostWin.contentView.addChildView(t2.view)
         }
         t2.displayId = displayId
       } catch {
@@ -772,7 +799,7 @@ export class SandboxHostService extends Service {
         },
       })
       view.setBackgroundColor('#00000000')
-      desktopWin.contentView.addChildView(view)
+      hostWin.contentView.addChildView(view)
 
       const wc = view.webContents
       entry.state.pid = wc.getOSProcessId()
@@ -781,8 +808,25 @@ export class SandboxHostService extends Service {
         entry.state.pid = wc.getOSProcessId()
         const theme = this.ownerCtx.hostDeps.getCurrentTheme?.()
         if (theme) wc.send('sandbox:theme', theme)
+        if (isEdgeDock) {
+          const st = this.ownerCtx.get('edgeDock')?.getState(pluginId)
+          if (st) wc.send('sandbox:dock-state', st)
+        }
         this.markMounted(pluginId)
       })
+      if (isEdgeDock) {
+        wc.on('before-input-event', (_event, input) => {
+          if (
+            input.type === 'keyDown' &&
+            input.key === 'Escape' &&
+            !input.control &&
+            !input.alt &&
+            !input.meta
+          ) {
+            this.ownerCtx.get('edgeDock')?.collapse(pluginId, { forceUnpin: true })
+          }
+        })
+      }
       wc.on('render-process-gone', (_ev, details) => {
         this.circuitBreak(pluginId, `渲染进程异常退出: ${details.reason}`)
       })
@@ -835,7 +879,7 @@ export class SandboxHostService extends Service {
       }
     }
 
-    this.setTier2Bounds(pluginId, bounds, true)
+    this.setTier2Bounds(pluginId, bounds, visible)
     return true
   }
 
@@ -875,11 +919,11 @@ export class SandboxHostService extends Service {
       // 视图已被重新挂载到其他显示器；忽略过期的卸载请求。
       return
     }
-    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(entry.tier2.displayId)
+    const hostWin = this.getHostWindowForPlugin(pluginId, entry.tier2.displayId)
     if (entry.tier2.view) {
       try {
-        if (desktopWin && !desktopWin.isDestroyed()) {
-          desktopWin.contentView.removeChildView(entry.tier2.view)
+        if (hostWin && !hostWin.isDestroyed()) {
+          hostWin.contentView.removeChildView(entry.tier2.view)
         }
         if (!entry.tier2.view.webContents.isDestroyed()) {
           entry.tier2.view.webContents.close()
@@ -899,6 +943,7 @@ export class SandboxHostService extends Service {
     const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(displayId)
     let detached = 0
     for (const entry of this.plugins.values()) {
+      if (entry.state.manifest.mountMode === 'edge-dock') continue
       const t2 = entry.tier2
       if (!t2?.view || t2.displayId !== displayId) continue
       try {
@@ -915,11 +960,11 @@ export class SandboxHostService extends Service {
   }
 
   private terminateTier2Entry(entry: PluginEntry): void {
-    const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(entry.tier2?.displayId)
+    const hostWin = this.getHostWindowForPlugin(entry.state.manifest.id, entry.tier2?.displayId)
     if (entry.tier2?.view) {
       try {
-        if (desktopWin && !desktopWin.isDestroyed()) {
-          desktopWin.contentView.removeChildView(entry.tier2.view)
+        if (hostWin && !hostWin.isDestroyed()) {
+          hostWin.contentView.removeChildView(entry.tier2.view)
         }
         if (!entry.tier2.view.webContents.isDestroyed()) {
           entry.tier2.view.webContents.forcefullyCrashRenderer?.()
@@ -963,6 +1008,13 @@ export class SandboxHostService extends Service {
     const wc = this.plugins.get(pluginId)?.tier2?.view?.webContents
     if (wc && !wc.isDestroyed()) {
       wc.send('sandbox:props', props)
+    }
+  }
+
+  pushDockStateToTier2(pluginId: string, state: EdgeDockPluginState): void {
+    const wc = this.plugins.get(pluginId)?.tier2?.view?.webContents
+    if (wc && !wc.isDestroyed()) {
+      wc.send('sandbox:dock-state', state)
     }
   }
 
@@ -1019,16 +1071,23 @@ export class SandboxHostService extends Service {
     const entry = this.plugins.get(pluginId)
     if (!entry) return false
     this.terminateTier2Entry(entry)
+    this.ownerCtx.get('edgeDock')?.resetTransientLocks(pluginId)
     entry.state.status = 'active'
     entry.state.enabled = true
     entry.state.circuitBrokenReason = undefined
     entry.state.lastError = undefined
     entry.state.bundleNonce += 1
+    this.ownerCtx.emit('sandbox:status-changed', pluginId)
     if (entry.tier2) {
       entry.tier2.lastPongTs = Date.now()
       entry.tier2.missedPings = 0
       if (entry.state.manifest.tier === 2) {
-        this.mountTier2View(pluginId, entry.tier2.bounds, entry.tier2.displayId)
+        this.mountTier2View(
+          pluginId,
+          entry.tier2.bounds,
+          entry.tier2.displayId,
+          entry.tier2.visible
+        )
       }
     }
     this.broadcastPluginsUpdated()

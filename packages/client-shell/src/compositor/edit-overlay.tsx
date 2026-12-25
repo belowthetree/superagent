@@ -312,21 +312,24 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {widgetPlugins.map((p) => {
+                    const isEdgeDock = p.manifest.mountMode === 'edge-dock'
+                    const disabledEdgeDock = isEdgeDock && (!p.enabled || p.status === 'disabled')
                     const mounted = scene.nodes.some((n) => n.pluginId === p.manifest.id && n.visible)
+                    const buttonDisabled = disabledEdgeDock || (!isEdgeDock && mounted)
                     return (
                       <div key={p.manifest.id} className="flex items-center justify-between p-2 rounded-lg desk-card">
                         <div className="min-w-0">
                           <div className="font-medium truncate">{p.manifest.name}</div>
                           <div className="text-[10px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-                            Tier {p.manifest.tier} · {p.manifest.id}
+                            Tier {p.manifest.tier} · {isEdgeDock ? '顶部贴边' : p.manifest.id}
                           </div>
                         </div>
                         <button
                           onClick={() => onMountPlugin(p)}
-                          className={`desk-btn desk-btn-sm desk-pressable shrink-0 ${mounted ? 'desk-btn-ghost' : 'desk-btn-primary'}`}
-                          disabled={mounted}
+                          className={`desk-btn desk-btn-sm desk-pressable shrink-0 ${buttonDisabled ? 'desk-btn-ghost' : 'desk-btn-primary'}`}
+                          disabled={buttonDisabled}
                         >
-                          <Plus size={11} /> {mounted ? '已显示' : '挂载'}
+                          <Plus size={11} /> {disabledEdgeDock ? '已停用' : isEdgeDock ? '展开' : mounted ? '已显示' : '挂载'}
                         </button>
                       </div>
                     )

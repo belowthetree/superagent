@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { LlmMessage, SandboxBridge, ThemeTokens } from '@superagent/shared'
+import type { EdgeDockPluginState, LlmMessage, SandboxBridge, ThemeTokens } from '@superagent/shared'
 
 // 从 plugin://<pluginId>/... URL 解析 pluginId
 function getPluginId(): string {
@@ -26,6 +26,7 @@ ipcRenderer.on('sandbox:ping', (_event, seq: number) => {
 const propsHandlers = new Set<(props: Record<string, unknown>) => void>()
 const themeHandlers = new Set<(tokens: ThemeTokens) => void>()
 const busHandlers = new Map<string, Set<(payload: unknown) => void>>()
+const dockStateHandlers = new Set<(state: EdgeDockPluginState) => void>()
 
 ipcRenderer.on('sandbox:props', (_event, props: Record<string, unknown>) => {
   for (const h of propsHandlers) {
@@ -54,6 +55,16 @@ ipcRenderer.on('sandbox:bus-event', (_event, msg: { topic: string; payload: unkn
   for (const h of set) {
     try {
       h(msg.payload)
+    } catch {
+      // 忽略异常
+    }
+  }
+})
+
+ipcRenderer.on('sandbox:dock-state', (_event, state: EdgeDockPluginState) => {
+  for (const h of dockStateHandlers) {
+    try {
+      h(state)
     } catch {
       // 忽略异常
     }
@@ -133,6 +144,18 @@ const sandboxBridge: SandboxBridge = {
           busHandlers.delete(topic)
           void call('bus.unsubscribe', topic)
         }
+      }
+    },
+  },
+  dock: {
+    getState: () => call('dock.getState'),
+    setPinned: (pinned: boolean) => call('dock.setPinned', pinned),
+    collapse: (forceUnpin?: boolean) => call('dock.collapse', forceUnpin),
+    setAutoHidePaused: (paused: boolean) => call('dock.setAutoHidePaused', paused),
+    onStateChange: (handler: (state: EdgeDockPluginState) => void) => {
+      dockStateHandlers.add(handler)
+      return () => {
+        dockStateHandlers.delete(handler)
       }
     },
   },

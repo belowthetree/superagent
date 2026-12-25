@@ -22,6 +22,7 @@ import type {
   DisplayMetrics,
   DwindleConfig,
   DwindleSnapshot,
+  EdgeDockPluginState,
   ExplorerConfig,
   ExplorerDirListing,
   ExplorerDrivesResponse,
@@ -275,6 +276,10 @@ export interface HostRuntimeDeps {
   getOverlayWindow?: (displayId?: string) => Electron.BrowserWindow | null
   getAgentHomeWindow?: (displayId?: string) => Electron.BrowserWindow | null
   getAgentHomeHwnd?: (displayId?: string) => string | null
+  getEdgeDockWindow?: (pluginId: string) => Electron.BrowserWindow | null
+  isDisplayShellReady?: () => boolean
+  isTopbarVisibleOnDisplay?: (displayId?: string) => boolean
+  raiseOverlayAboveEdgeDock?: (displayId?: string) => void
   syncAgentHomeForDeckState?: (state: DeckState) => void
   focusAgentHome?: (displayId?: string) => void
   pickDirectory?: () => Promise<string | null>
@@ -344,6 +349,31 @@ export interface FileExplorerServiceContract {
   invalidateCache(dirPath?: string): void
 }
 
+export interface EdgeDockServiceContract {
+  reconcile(): void
+  list(): EdgeDockPluginState[]
+  getState(pluginId: string): EdgeDockPluginState | null
+  open(pluginId: string, opts?: { focus?: boolean }): boolean
+  collapse(pluginId: string, opts?: { immediate?: boolean; forceUnpin?: boolean }): boolean
+  setPinned(pluginId: string, pinned: boolean): boolean
+  setAutoHidePaused(pluginId: string, paused: boolean): boolean
+  setInputFocused(pluginId: string, focused: boolean): boolean
+  setMousePassthrough(pluginId: string, ignore: boolean): boolean
+  resetTransientLocks(pluginId: string): boolean
+  pointerEnter(pluginId: string): boolean
+  pointerLeave(pluginId: string): boolean
+  handleOutsideClick(): void
+  resyncClickCatcher(): void
+  collapseAllUnpinned(opts?: { immediate?: boolean }): void
+  syncFullscreenSuppression(): void
+  raiseAboveTopbar(displayId?: string): void
+  getWindow(pluginId: string): Electron.BrowserWindow | null
+  getWindows(): Electron.BrowserWindow[]
+  suspendForPanic(): void
+  resumeFromPanic(): void
+  dispose(): void
+}
+
 export const HOST_RUNTIME_DEPS_SERVICE = 'hostDeps'
 
 declare module '@deepseek-ai/cordis' {
@@ -356,6 +386,7 @@ declare module '@deepseek-ai/cordis' {
     sandboxHost: SandboxHostService
     osBridge: OSBridgeService
     inspectHost: InspectHostService
+    edgeDock: EdgeDockServiceContract
     llm: LlmServiceContract
     agent: AgentServiceContract
     wm: WindowManagerServiceContract

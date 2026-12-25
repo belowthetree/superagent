@@ -5,8 +5,9 @@ import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
 import type { AgentConfig } from './agent'
+import type { EdgeDockPluginState } from './edge-dock'
 
-export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer'
+export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer' | 'edge-dock'
 
 export interface RpcRequest {
   id: string
@@ -68,6 +69,13 @@ export interface SandboxBridge {
     publish(topic: string, payload?: unknown): Promise<void>
     subscribe(topic: string, handler: (payload: unknown) => void): () => void
   }
+  dock?: {
+    getState(): Promise<EdgeDockPluginState | null>
+    setPinned(pinned: boolean): Promise<boolean>
+    collapse(forceUnpin?: boolean): Promise<boolean>
+    setAutoHidePaused(paused: boolean): Promise<boolean>
+    onStateChange?(handler: (state: EdgeDockPluginState) => void): () => void
+  }
   __notifyMounted(): void
   __reportError(error: { message: string; stack?: string; phase?: string }): void
   __onPropsChange(handler: (props: Record<string, unknown>) => void): () => void
@@ -86,6 +94,7 @@ export type HostToIframeMessage =
   | { source: 'superagent-host'; type: 'props:update'; props: Record<string, unknown> }
   | { source: 'superagent-host'; type: 'theme:update'; tokens: ThemeTokens }
   | { source: 'superagent-host'; type: 'bus:event'; topic: string; payload: unknown }
+  | { source: 'superagent-host'; type: 'dock:state'; state: EdgeDockPluginState }
 
 export type PluginStatus = 'active' | 'disabled' | 'trial' | 'error' | 'circuit-broken'
 

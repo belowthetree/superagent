@@ -174,7 +174,8 @@ export function useCompositorStore(
         ({ manifest, rect }) => {
           // 多个 desktopWindow 都会收到该广播；仅由主屏桌面追加节点，
           // 避免新的 AI 挂件在每块屏幕上重复创建一份。
-          if (!isPrimaryDesktopRef.current) return
+          // edge-dock 插件由 EdgeDockManager 独立托管，不加入桌面画布。
+          if (!isPrimaryDesktopRef.current || manifest.mountMode === 'edge-dock') return
           mutateScene((prev) => {
             const exists = prev.nodes.find((n) => n.pluginId === manifest.id)
             if (exists) {
@@ -289,6 +290,7 @@ export function useCompositorStore(
 
   const mountPluginOnCanvas = useCallback(
     (manifest: DeskPluginManifest) => {
+      if (manifest.mountMode === 'edge-dock') return
       mutateScene((prev) => {
         const existing = prev.nodes.find((n) => n.pluginId === manifest.id)
         if (existing) {

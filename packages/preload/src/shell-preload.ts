@@ -8,6 +8,7 @@ function resolveWindowRole(): WindowRole {
   if (hash.startsWith('overlay')) return 'overlay'
   if (hash.startsWith('agent-home')) return 'agent-home'
   if (hash.startsWith('explorer')) return 'explorer'
+  if (hash.startsWith('edge-dock')) return 'edge-dock'
   if (hash.startsWith('recovery')) return 'recovery'
   return 'desktop'
 }

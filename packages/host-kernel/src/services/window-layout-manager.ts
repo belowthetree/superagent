@@ -423,7 +423,10 @@ export class WindowLayoutManager {
           ? this.deps.applyStackBatch(items, insertAfter)
           : this.deps.applyBatch(items)
 
-      const recordFailed = (failed: string[]) => {
+      const recordFailed = (failed: string[], appliedCount: number, totalCount: number) => {
+        if (appliedCount === 0 && failed.length === totalCount && totalCount > 1) {
+          return
+        }
         for (const badHwnd of failed) {
           this.uipiRejected.add(badHwnd)
           deck.pageOrder = deck.pageOrder.filter((h) => h !== badHwnd)
@@ -469,12 +472,12 @@ export class WindowLayoutManager {
                   : {
                       x: Math.round(it.from.x + (it.to.x - it.from.x) * eased),
                       y: Math.round(it.from.y + (it.to.y - it.from.y) * eased),
-                      w: Math.round(it.from.w + (it.to.w - it.from.w) * eased),
-                      h: Math.round(it.from.h + (it.to.h - it.from.h) * eased),
+                      w: it.from.w,
+                      h: it.from.h,
                     },
             }))
             const res = runBatch(frameBatch)
-            if (res.failed.length > 0) recordFailed(res.failed)
+            if (res.failed.length > 0) recordFailed(res.failed, res.applied.length, frameBatch.length)
             if (t >= 1) {
               this.deckSlideTimers.delete(displayId)
               for (const it of activeItems) {
@@ -492,7 +495,7 @@ export class WindowLayoutManager {
         } else {
           this.suppressUntil = Date.now() + 300
           const res = runBatch(batch)
-          recordFailed(res.failed)
+          recordFailed(res.failed, res.applied.length, batch.length)
           for (const item of batch) {
             if (!this.uipiRejected.has(item.hwnd)) {
               deck.lastAppliedRects.set(item.hwnd, { ...item.rect })
@@ -502,7 +505,7 @@ export class WindowLayoutManager {
       } else {
         this.suppressUntil = Date.now() + 300
         const res = runBatch(batch)
-        recordFailed(res.failed)
+        recordFailed(res.failed, res.applied.length, batch.length)
         for (const item of batch) {
           if (!this.uipiRejected.has(item.hwnd)) {
             deck.lastAppliedRects.set(item.hwnd, { ...item.rect })
@@ -1533,12 +1536,20 @@ export class WindowLayoutManager {
     if (placements.length > 0) {
       this.suppressUntil = Date.now() + 250
       const result = this.deps.applyBatch(placements)
-      for (const badHwnd of result.failed) {
-        this.uipiRejected.add(badHwnd)
-        tree.remove(badHwnd)
-        if (maximized === badHwnd) {
-          maximized = null
-          this.maximizedByDisplay.set(displayId, null)
+      if (
+        !(
+          result.applied.length === 0 &&
+          result.failed.length === placements.length &&
+          placements.length > 1
+        )
+      ) {
+        for (const badHwnd of result.failed) {
+          this.uipiRejected.add(badHwnd)
+          tree.remove(badHwnd)
+          if (maximized === badHwnd) {
+            maximized = null
+            this.maximizedByDisplay.set(displayId, null)
+          }
         }
       }
     }
@@ -2418,12 +2429,62 @@ export class WindowLayoutManager {
 
       if (ev.type === 'win-minimize') {
         this.clearMaximizedForHwnd(ev.hwnd)
+        let removedFromDeck = false
+        for (const [dId, deck] of this.deckByDisplay) {
+          const idx = deck.pageOrder.indexOf(ev.hwnd)
+          if (idx >= 0) {
+            deck.pageOrder.splice(idx, 1)
+            deck.metaByHwnd.delete(ev.hwnd)
+            deck.lastAppliedRects.delete(ev.hwnd)
+            removedFromDeck = true
+            if (deck.pageOrder.length === 0) {
+              deck.activeIndex = 0
+              deck.lastActiveIndex = 0
+              if (deck.phase !== 'desktop') {
+                deck.phase = this.isPrimaryDeckDisplay(dId) ? 'home' : 'deck'
+              }
+            } else {
+              deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
+              deck.lastActiveIndex = Math.max(
+                0,
+                Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1)
+              )
+            }
+          }
+        }
+        if (removedFromDeck && this.focusedHwnd === ev.hwnd) {
+          this.focusedHwnd = null
+        }
         if (eventMode === 'tiling' && !this.findDisplayForHwnd(ev.hwnd)) {
+          return
+        }
+        if (eventMode === 'agent-deck' && !removedFromDeck) {
           return
         }
       } else if (ev.type === 'win-hide') {
         if (eventMode === 'tiling' && !this.findDisplayForHwnd(ev.hwnd)) {
           return
+        }
+        if (eventMode === 'agent-deck' && !this.findDeckDisplayForHwnd(ev.hwnd)) {
+          return
+        }
+      } else if (
+        (ev.type === 'win-show' || ev.type === 'win-restore') &&
+        eventMode === 'agent-deck'
+      ) {
+        if (!this.findDeckDisplayForHwnd(ev.hwnd)) {
+          const cand = this.deps.listWindows().find(
+            (w) =>
+              w.hwnd === ev.hwnd &&
+              w.windowRole === 'managed' &&
+              !w.isMinimized &&
+              !w.isSuperagent &&
+              !this.floatingOverrides.has(w.hwnd) &&
+              !this.uipiRejected.has(w.hwnd)
+          )
+          if (!cand) {
+            return
+          }
         }
       }
       this.scheduleRelayout(ev.type)

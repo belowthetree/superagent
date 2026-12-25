@@ -51,6 +51,13 @@ interface SuperagentSDK {
     publish(topic: string, payload?: any): Promise<void>;
     subscribe(topic: string, handler: (payload: any) => void): () => void;
   };
+  dock?: {
+    getState(): Promise<any>;
+    setPinned(pinned: boolean): Promise<boolean>;
+    collapse(forceUnpin?: boolean): Promise<boolean>;
+    setAutoHidePaused(paused: boolean): Promise<boolean>;
+    onStateChange?(handler: (state: any) => void): () => void;
+  };
 }
 
 // Active CSS Custom Properties (always use these for automatic theme switching):

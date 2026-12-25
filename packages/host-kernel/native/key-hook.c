@@ -93,6 +93,7 @@ static HHOOK g_hook = NULL;
 static HHOOK g_mouseHook = NULL;
 static HWINEVENTHOOK g_winHooks[4] = { NULL, NULL, NULL, NULL };
 static DWORD g_mainThreadId = 0;
+static DWORD g_parentPid = 0;
 
 static volatile LONG g_enabled = 1;
 static volatile LONG g_winDEnabled = 1;
@@ -925,11 +926,17 @@ static void CALLBACK win_event_proc(
   }
 
   if (event == EVENT_SYSTEM_MINIMIZESTART) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (g_parentPid != 0 && pid == g_parentPid) return;
     enqueue_event_ex(EV_WIN_MINIMIZE, h, 0, 0, 0);
     return;
   }
 
   if (event == EVENT_SYSTEM_MINIMIZEEND) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (g_parentPid != 0 && pid == g_parentPid) return;
     enqueue_event_ex(EV_WIN_RESTORE, h, 0, 0, 0);
     return;
   }
@@ -951,6 +958,9 @@ static void CALLBACK win_event_proc(
   }
 
   if (event == EVENT_OBJECT_DESTROY) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (g_parentPid != 0 && pid == g_parentPid) return;
     enqueue_event_ex(EV_WIN_DESTROY, h, 0, 0, 0);
     return;
   }
@@ -958,6 +968,9 @@ static void CALLBACK win_event_proc(
   if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
 
   if (event == EVENT_OBJECT_SHOW) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (g_parentPid != 0 && pid == g_parentPid) return;
     if (InterlockedCompareExchange(&g_hideTaskbarGuard, 0, 0) != 0) {
       wchar_t cls[64];
       int clen = GetClassNameW(hwnd, cls, 64);
@@ -972,6 +985,9 @@ static void CALLBACK win_event_proc(
     }
     enqueue_event_ex(EV_WIN_SHOW, h, 0, 0, 0);
   } else if (event == EVENT_OBJECT_HIDE) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (g_parentPid != 0 && pid == g_parentPid) return;
     enqueue_event_ex(EV_WIN_HIDE, h, 0, 0, 0);
   }
 }
@@ -1012,6 +1028,7 @@ int main(int argc, char** argv) {
   if (argc >= 2) {
     DWORD parentPid = (DWORD)strtoul(argv[1], NULL, 10);
     if (parentPid > 0) {
+      g_parentPid = parentPid;
       HANDLE hWatch = CreateThread(NULL, 0, parent_watch_thread, (LPVOID)(ULONG_PTR)parentPid, 0, NULL);
       if (hWatch) CloseHandle(hWatch);
     }

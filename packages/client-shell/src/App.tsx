@@ -53,6 +53,7 @@ import { useCompositorStore } from './compositor/canvas-store'
 import { useShellPluginSlots } from './compositor/shell-slots'
 import { IframeSlot } from './compositor/iframe-slot'
 import { Tier2Slot, type Tier2SlotHandle } from './compositor/tier2-slot'
+import { EdgeDockApp } from './compositor/edge-dock-app'
 import { EditInspector } from './compositor/edit-overlay'
 import { BundleImportModal, PermissionModal } from './compositor/permission-modal'
 import { HealthMonitor } from './compositor/health-monitor'
@@ -426,7 +427,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           .filter((n) => n.visible)
           .map((node) => {
             const plugin = store.plugins.find((p) => p.manifest.id === node.pluginId)
-            if (!plugin || !plugin.enabled) return null
+            if (!plugin || !plugin.enabled || plugin.manifest.mountMode === 'edge-dock') return null
             const isSelected = store.selectedNodeId === node.id
             const isDragging = drag?.nodeId === node.id
             const showHeader = store.editMode || !node.frameless
@@ -681,7 +682,13 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             store.updateWallpaperProps(patch)
             void rpc.invoke('config.updatePluginConfig', 'plugin-wallpaper', patch).catch(() => undefined)
           }}
-          onMountPlugin={(p) => store.mountPluginOnCanvas(p.manifest)}
+          onMountPlugin={(p) => {
+            if (p.manifest.mountMode === 'edge-dock') {
+              void rpc.invoke('edgeDock.open', p.manifest.id, { focus: true })
+              return
+            }
+            store.mountPluginOnCanvas(p.manifest)
+          }}
           onOpenAiModify={openAgentModify}
           onRefreshPlugins={() => void store.reload()}
         />
@@ -1449,6 +1456,7 @@ export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
   if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
   if (rpc.role === 'explorer') return <FileExplorerWindow rpc={rpc} />
+  if (rpc.role === 'edge-dock') return <EdgeDockApp rpc={rpc} />
   if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
   return <DesktopApp rpc={rpc} />
 }

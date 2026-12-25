@@ -20,6 +20,8 @@ interface Tier2SlotProps {
   occluded: boolean
   rect: { x: number; y: number; w: number; h: number }
   headerHeight: number
+  /** 直接指定相对宿主窗口的最终几何矩形，用于绕过外层 transform 动画期间的测量偏差。 */
+  explicitBounds?: { x: number; y: number; width: number; height: number }
   /** 负责承载该原生 WebContentsView 的目标显示器 desktopWindow。 */
   displayId?: string
   /**
@@ -41,6 +43,7 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
       occluded,
       rect,
       headerHeight,
+      explicitBounds,
       displayId,
       shouldPreserveOnUnmount,
       onAiRepair,
@@ -57,20 +60,30 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
     const isBroken = plugin.status === 'circuit-broken' || plugin.status === 'error'
 
     const syncBounds = useCallback(() => {
-      const el = containerRef.current
-      if (!el) return
-      const b = el.getBoundingClientRect()
-      const bounds = {
-        x: Math.round(b.left),
-        y: Math.round(b.top),
-        width: Math.max(0, Math.round(b.width)),
-        height: Math.max(0, Math.round(b.height)),
+      let bounds: { x: number; y: number; width: number; height: number }
+      if (explicitBounds) {
+        bounds = {
+          x: Math.round(explicitBounds.x),
+          y: Math.round(explicitBounds.y),
+          width: Math.max(0, Math.round(explicitBounds.width)),
+          height: Math.max(0, Math.round(explicitBounds.height)),
+        }
+      } else {
+        const el = containerRef.current
+        if (!el) return
+        const b = el.getBoundingClientRect()
+        bounds = {
+          x: Math.round(b.left),
+          y: Math.round(b.top),
+          width: Math.max(0, Math.round(b.width)),
+          height: Math.max(0, Math.round(b.height)),
+        }
       }
       if (!mountedRef.current || mountedDisplayIdRef.current !== displayId) {
         mountedRef.current = true
         mountedDisplayIdRef.current = displayId
         void rpc
-          .invoke('sandbox.tier2.mount', plugin.manifest.id, bounds, displayId)
+          .invoke('sandbox.tier2.mount', plugin.manifest.id, bounds, displayId, !occluded)
           .then(() =>
             rpc
               .invoke('sandbox.tier2.setBounds', plugin.manifest.id, bounds, !occluded)
@@ -82,7 +95,16 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
           .invoke('sandbox.tier2.setBounds', plugin.manifest.id, bounds, !occluded)
           .catch(() => undefined)
       }
-    }, [plugin.manifest.id, occluded, rpc, displayId])
+    }, [
+      plugin.manifest.id,
+      occluded,
+      rpc,
+      displayId,
+      explicitBounds?.x,
+      explicitBounds?.y,
+      explicitBounds?.width,
+      explicitBounds?.height,
+    ])
 
     useImperativeHandle(ref, () => ({ syncBounds }), [syncBounds])
 
@@ -116,6 +138,10 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
       rect.w,
       rect.h,
       headerHeight,
+      explicitBounds?.x,
+      explicitBounds?.y,
+      explicitBounds?.width,
+      explicitBounds?.height,
       displayId,
       rpc,
       syncBounds,

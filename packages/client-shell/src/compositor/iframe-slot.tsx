@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react'
 import { AlertTriangle, RotateCcw, Trash2, Wand2 } from 'lucide-react'
 import type {
+  EdgeDockPluginState,
   HostToIframeMessage,
   IframeToHostMessage,
   PluginRuntimeState,
@@ -15,6 +16,7 @@ interface IframeSlotProps {
   theme: ThemeTokens
   rpc: HostRpcService
   pointerEventsBlocked?: boolean
+  dockState?: EdgeDockPluginState | null
   onAiRepair: (pluginId: string, errorMessage: string) => void
   onRestart: (pluginId: string) => void
   onDestroy: (pluginId: string) => void
@@ -26,6 +28,7 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
   theme,
   rpc,
   pointerEventsBlocked = false,
+  dockState = null,
   onAiRepair,
   onRestart,
   onDestroy,
@@ -33,10 +36,12 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const propsRef = useRef(props)
   const themeRef = useRef(theme)
+  const dockStateRef = useRef<EdgeDockPluginState | null>(dockState)
   const busUnsubsRef = useRef<Map<string, () => void>>(new Map())
 
   propsRef.current = props
   themeRef.current = theme
+  dockStateRef.current = dockState
 
   const postToFrame = (msg: HostToIframeMessage) => {
     try {
@@ -55,6 +60,12 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
   }, [theme])
 
   useEffect(() => {
+    if (dockState) {
+      postToFrame({ source: 'superagent-host', type: 'dock:state', state: dockState })
+    }
+  }, [dockState])
+
+  useEffect(() => {
     return subscribeThemeBroadcast((tokens) => {
       postToFrame({ source: 'superagent-host', type: 'theme:update', tokens })
     })
@@ -71,6 +82,9 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
       if (data.type === 'plugin:mounted') {
         postToFrame({ source: 'superagent-host', type: 'theme:update', tokens: themeRef.current })
         postToFrame({ source: 'superagent-host', type: 'props:update', props: propsRef.current })
+        if (dockStateRef.current) {
+          postToFrame({ source: 'superagent-host', type: 'dock:state', state: dockStateRef.current })
+        }
         void rpc.invoke('sandbox.reportMounted', pluginId).catch(() => undefined)
         return
       }

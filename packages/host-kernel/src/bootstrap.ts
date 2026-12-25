@@ -47,6 +47,7 @@ import { JitCompilerService } from './services/jit-compiler'
 import { SandboxHostService } from './services/sandbox-host'
 import { OSBridgeService } from './services/os-bridge'
 import { InspectHostService } from './services/inspect-host'
+import { EdgeDockManagerService } from './services/edge-dock-manager'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
 import type { HostRuntimeDeps } from './types'
 
@@ -270,7 +271,7 @@ function syncShellPluginFlags(): void {
 
 function loadWindowUrl(
   win: BrowserWindow,
-  role: 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer',
+  role: 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer' | 'edge-dock',
   params?: Record<string, string>
 ): void {
   const search = params && Object.keys(params).length > 0 ? `?${new URLSearchParams(params).toString()}` : ''
@@ -296,6 +297,9 @@ function getAllWindows(): BrowserWindow[] {
     }
   }
   if (explorerWindow && !explorerWindow.isDestroyed()) out.push(explorerWindow)
+  for (const dockWin of hostCtx?.get('edgeDock')?.getWindows() ?? []) {
+    if (!dockWin.isDestroyed()) out.push(dockWin)
+  }
   if (recoveryWindow && !recoveryWindow.isDestroyed()) out.push(recoveryWindow)
   return out
 }
@@ -460,6 +464,7 @@ function scheduleEnforceTopbar(bundle: DisplayShellBundle, delayMs = 50): void {
     const win = bundle.topbarWindow
     if (isSmokeTest || panicActive || !win || win.isDestroyed()) return
     hostCtx?.get('osBridge')?.enforceTopAppBarBounds(win, bundle.displayId)
+    hostCtx?.get('edgeDock')?.raiseAboveTopbar(bundle.displayId)
   }, delayMs)
 }
 
@@ -587,6 +592,7 @@ function syncTopbarAppBar(bundle: DisplayShellBundle, nudge = false): void {
       height: TOPBAR_HEIGHT,
     })
   }
+  hostCtx?.get('edgeDock')?.raiseAboveTopbar(bundle.displayId)
 }
 
 function createTopbarWindow(
@@ -1476,6 +1482,7 @@ function toggleOverlayView(
       }
     }
     activeOverlayDisplayId = null
+    hostCtx?.get('edgeDock')?.resyncClickCatcher()
     hostCtx?.get('wm')?.scheduleFocusBorderSettle(50)
     hostCtx?.get('gateway')?.broadcast('overlay:view', {
       view: null,
@@ -1485,6 +1492,7 @@ function toggleOverlayView(
     return
   }
   if (!isOverlayViewAllowed(view)) return
+  hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: true })
   const targetId = resolveActiveOverlayDisplayId()
   if (view === 'agent' && !isSmokeTest) {
     if (explorerWindow && !explorerWindow.isDestroyed()) {
@@ -1547,7 +1555,10 @@ const OUTSIDE_CLICK_CLOSABLE_VIEWS = new Set(['launcher', 'agent', 'health'])
  * 原生鼠标钩子（由 `armOverlayClickCatcher` 启用）负责上报此类点击。
  */
 function handleOverlayOutsideClick(): void {
-  if (!activeOverlayView) return
+  if (!activeOverlayView) {
+    hostCtx?.get('edgeDock')?.handleOutsideClick()
+    return
+  }
   const bundle = shellBundles.get(activeOverlayDisplayId ?? '')
   if (!bundle?.overlayInteractive) return
   if (activeOverlayView === 'switcher') {
@@ -1745,6 +1756,7 @@ function reconcileDisplays(reason: string): void {
     reason,
     topbarModes: buildTopbarModesMap(),
   })
+  hostCtx?.get('edgeDock')?.reconcile()
   if (!panicActive) {
     hostCtx?.get('wm')?.relayout(reason)
   }
@@ -1771,6 +1783,7 @@ function initializeDisplayShells(): void {
   if (primary && shellBundles.has(primary.id)) {
     ensureOverlayWindow(primary.id)
   }
+  hostCtx?.get('edgeDock')?.reconcile()
 }
 
 function openRecoveryWindow(snapshot?: RecoverySnapshot): void {
@@ -1858,6 +1871,7 @@ function activatePanicHatch(): void {
     osb?.restoreTaskbarOnExit()
     osb?.stopAltTabHook()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
+    hostCtx?.get('edgeDock')?.suspendForPanic()
     destroyExplorerWindowNow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
@@ -1916,7 +1930,8 @@ function performFullShutdownCleanup(): void {
       destroyAgentHomeWindow(bundle)
     }
     osb?.restoreTaskbarOnExit()
-    osb?.stopAltTabHook()
+    hostCtx?.get('osBridge')?.stopAltTabHook()
+    hostCtx?.get('edgeDock')?.dispose()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
   } catch (err) {
     console.error('[bootstrap] Shutdown cleanup error:', err)
@@ -1931,6 +1946,7 @@ function handleShowSuperagentDesktop() {
   const osb = hostCtx?.get('osBridge')
   hostCtx?.get('switcher')?.cancel()
   toggleOverlayView(null)
+  hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: false })
   if (explorerWindow && !explorerWindow.isDestroyed()) {
     closeExplorerDeck({ immediate: true, restoreFocus: false })
   }
@@ -2028,6 +2044,7 @@ function exitPanicMode(): void {
       }
     }
   }
+  hostCtx?.get('edgeDock')?.resumeFromPanic()
   const hasTopbar = Boolean(
     primaryBundle?.topbarWindow && !primaryBundle.topbarWindow.isDestroyed()
   )
@@ -2168,6 +2185,24 @@ function createHostDeps(): HostRuntimeDeps {
       if (!win || win.isDestroyed()) return null
       return hostCtx?.get('osBridge')?.getWindowHandleString(win) ?? null
     },
+    getEdgeDockWindow: (pluginId: string) => hostCtx?.get('edgeDock')?.getWindow(pluginId) ?? null,
+    isDisplayShellReady: () => shellBundles.size > 0,
+    isTopbarVisibleOnDisplay: (displayId?: string) => {
+      const bundle = displayId ? shellBundles.get(displayId) : getPrimaryBundle()
+      return Boolean(
+        bundle && bundle.topbarMode !== 'none' && isShellPluginEnabled('plugin-statusbar')
+      )
+    },
+    raiseOverlayAboveEdgeDock: (displayId?: string) => {
+      const bundle = displayId ? shellBundles.get(displayId) : getPrimaryBundle()
+      if (
+        bundle?.overlayWindow &&
+        !bundle.overlayWindow.isDestroyed() &&
+        (bundle.overlayInteractive || bundle.passiveOverlayVisible)
+      ) {
+        hostCtx?.get('osBridge')?.raiseWindowTopmost(bundle.overlayWindow)
+      }
+    },
     syncAgentHomeForDeckState,
     focusAgentHome,
     openExplorerDeck,
@@ -2304,6 +2339,13 @@ async function bootHostKernel(): Promise<Context> {
   void osBridge
   const inspectHost = new InspectHostService(ctx)
   void inspectHost
+  const edgeDock = new EdgeDockManagerService(ctx, {
+    BrowserWindow,
+    screen,
+    loadWindowUrl,
+    shellPreloadPath,
+  })
+  void edgeDock
 
   deps.getOverlayPhysicalBounds = (displayId?: string) =>
     getOverlayPhysicalBounds(osBridge, displayId)
@@ -2473,6 +2515,7 @@ async function bootHostKernel(): Promise<Context> {
 
   // 从 userdata/dynamic-plugins/ 加载持久化的动态 AI 插件
   await sandboxHost.loadDynamicPluginsFromDisk()
+  edgeDock.reconcile()
 
   // 若窗口已存在（进程内重启路径），应用配置的桌面层级模式
   const merged = await configPatch.getMerged()
@@ -2599,6 +2642,15 @@ async function bootHostKernel(): Promise<Context> {
           wm?.refreshFocusBorder()
           if (ev.type !== 'win-drag-move') {
             wm?.scheduleFocusBorderSettle(80)
+          }
+          if (
+            ev.type === 'win-foreground' ||
+            ev.type === 'win-minimize' ||
+            ev.type === 'win-restore' ||
+            ev.type === 'win-destroy' ||
+            ev.type === 'win-drag-end'
+          ) {
+            ctx.get('edgeDock')?.syncFullscreenSuppression()
           }
         }
       },

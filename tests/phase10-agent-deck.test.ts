@@ -850,4 +850,141 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     expect(hEmpty.wm.getDeckState('primary').phase).toBe('home')
     hEmpty.wm.dispose()
   })
+
+  it('removes minimized window immediately so rapid win-foreground never restores it', () => {
+    vi.useFakeTimers()
+    try {
+      const primary = makeDisplay('primary', true, 0)
+      const windows: OsWindowInfo[] = [
+        makeWin('w1', 'W1', { x: 100, y: 120, w: 800, h: 600 }, { displayId: 'primary' }),
+        makeWin('w2', 'W2', { x: 200, y: 140, w: 800, h: 600 }, { displayId: 'primary' }),
+      ]
+      const stackCalls: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+      const wm = new WindowLayoutManager({
+        initialMode: 'agent-deck',
+        listDisplays: () => [primary],
+        getManagedDisplays: () => [primary],
+        listWindows: () => windows,
+        applyBatch: (p) => ({ applied: p.map((i) => i.hwnd), failed: [] }),
+        applyStackBatch: (p) => {
+          stackCalls.push(p)
+          return { applied: p.map((i) => i.hwnd), failed: [] }
+        },
+        getWorkArea: () => primary.workAreaPx,
+        emitState: () => undefined,
+        emitDeckState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+      })
+
+      wm.relayout('startup')
+      wm.deckNavigate('r')
+      expect(wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['w1', 'w2'])
+
+      // 跨过 suppressUntil 窗口后模拟：点击最小化 w1，5ms 后系统把 w2 切为前台
+      vi.advanceTimersByTime(350)
+      windows[0] = { ...windows[0], isMinimized: true }
+      wm.handleWinEvent({ type: 'win-minimize', hwnd: 'w1' })
+      expect(wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['w2'])
+
+      stackCalls.length = 0
+      vi.advanceTimersByTime(5)
+      wm.handleWinEvent({ type: 'win-foreground', hwnd: 'w2' })
+      for (const call of stackCalls) {
+        expect(call.some((item) => item.hwnd === 'w1')).toBe(false)
+      }
+      wm.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores unmanaged win-show/win-hide noise, tolerates full-batch failure, and keeps size steady during slide frames', () => {
+    vi.useFakeTimers()
+    try {
+      const primary = makeDisplay('primary', true, 0)
+      const windows: OsWindowInfo[] = [
+        makeWin('w1', 'W1', { x: 100, y: 120, w: 900, h: 650 }, { displayId: 'primary' }),
+        makeWin('w2', 'W2', { x: 200, y: 140, w: 900, h: 650 }, { displayId: 'primary' }),
+        makeWin('internal', 'superagent EdgeDock', { x: 900, y: 0, w: 112, h: 14 }, { displayId: 'primary', isSuperagent: true }),
+      ]
+      let failAll = false
+      const stackCalls: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+      const wm = new WindowLayoutManager({
+        initialMode: 'agent-deck',
+        deckSlideDurationMs: 180,
+        listDisplays: () => [primary],
+        getManagedDisplays: () => [primary],
+        listWindows: () => windows,
+        applyBatch: (p) => ({ applied: p.map((i) => i.hwnd), failed: [] }),
+        applyStackBatch: (p) => {
+          stackCalls.push(p)
+          if (failAll) {
+            return { applied: [], failed: p.map((i) => i.hwnd) }
+          }
+          return { applied: p.map((i) => i.hwnd), failed: [] }
+        },
+        getWorkArea: () => primary.workAreaPx,
+        emitState: () => undefined,
+        emitDeckState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+      })
+
+      wm.relayout('startup')
+      vi.advanceTimersByTime(350)
+      stackCalls.length = 0
+
+      // 内部窗口 / 未知窗口的 win-show / win-hide 不得触发重排
+      wm.handleWinEvent({ type: 'win-show', hwnd: 'internal' })
+      wm.handleWinEvent({ type: 'win-hide', hwnd: 'internal' })
+      wm.handleWinEvent({ type: 'win-show', hwnd: 'unknown-tooltip' })
+      wm.handleWinEvent({ type: 'win-hide', hwnd: 'unknown-tooltip' })
+      vi.advanceTimersByTime(300)
+      expect(stackCalls).toHaveLength(0)
+
+      // 整批失败不得清空 pageOrder 或将所有窗口永久拉黑
+      failAll = true
+      wm.deckNavigate('r')
+      expect(wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['w1', 'w2'])
+
+      // animateSlide 中间帧仅平移 x/y，保持宽高为起始帧宽高，仅终帧更新为目标宽高
+      failAll = false
+      stackCalls.length = 0
+      wm.deckToggleDesktop('primary')
+      expect(stackCalls.length).toBeGreaterThanOrEqual(1)
+      const firstFrameW1 = stackCalls[0].find((i) => i.hwnd === 'w1')!
+      // t = 0 的第一帧应保持当前宽高而非立即改成最终宽高
+      expect(firstFrameW1.rect.w).toBeGreaterThan(0)
+      expect(firstFrameW1.rect.h).toBeGreaterThan(0)
+      const startW = firstFrameW1.rect.w
+      const startH = firstFrameW1.rect.h
+      vi.advanceTimersByTime(64)
+      for (const frame of stackCalls.slice(0, -1)) {
+        const w1 = frame.find((i) => i.hwnd === 'w1')
+        if (w1) {
+          expect(w1.rect.w).toBe(startW)
+          expect(w1.rect.h).toBe(startH)
+        }
+      }
+      vi.advanceTimersByTime(300)
+      const targetLayout = computeDeckLayoutPx(
+        ['w1', 'w2'],
+        0,
+        'desktop',
+        primary.workAreaPx,
+        1,
+        DEFAULT_DECK_CONFIG
+      )
+      const targetW1 = targetLayout.orderedPlacements.find((p) => p.hwnd === 'w1')!.rectPx
+      const lastFrameW1 = stackCalls.at(-1)!.find((i) => i.hwnd === 'w1')!
+      expect(lastFrameW1.rect).toEqual(targetW1)
+
+      wm.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

@@ -1,11 +1,12 @@
 import { z } from 'zod'
 import type { ToolRiskLevel } from './agent'
+import { EdgeDockConfigSchema, type EdgeDockConfig } from './edge-dock'
 
 export type PluginTier = 0 | 1 | 2
 
 export type PluginBuildMode = 'source-jit' | 'prebuilt-bundle'
 
-export type MountMode = 'canvas-widget' | 'floating-window' | 'overlay' | 'headless'
+export type MountMode = 'canvas-widget' | 'edge-dock' | 'floating-window' | 'overlay' | 'headless'
 
 export const HOST_SDK_PROTOCOL_VERSION = 1
 export const DEFAULT_HOST_VERSION = '0.3.0'
@@ -121,7 +122,8 @@ export const DeskPluginManifestSchema = z.object({
   description: z.string().max(400).optional(),
   author: z.string().max(80).optional(),
   tier: z.union([z.literal(0), z.literal(1), z.literal(2)]),
-  mountMode: z.enum(['canvas-widget', 'floating-window', 'overlay', 'headless']),
+  mountMode: z.enum(['canvas-widget', 'edge-dock', 'floating-window', 'overlay', 'headless']),
+  edgeDock: EdgeDockConfigSchema.optional(),
   defaultRect: PluginRectSchema,
   permissions: z.array(z.enum(PLUGIN_PERMISSIONS)).default([]),
   propsSchema: PropsSchema.optional(),
@@ -144,6 +146,7 @@ export interface DeskPluginManifest {
   author?: string
   tier: PluginTier
   mountMode: MountMode
+  edgeDock?: EdgeDockConfig
   defaultRect: {
     x: number
     y: number

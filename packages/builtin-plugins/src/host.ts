@@ -6,6 +6,10 @@ import { WindowManagerService } from './plugin-window-manager/host'
 import { WindowSwitcherService } from './plugin-window-switcher/host'
 import { FileExplorerService } from './plugin-file-explorer/host'
 import { CLOCK_NOTE_MANIFEST, CLOCK_NOTE_SOURCE_TSX } from './plugin-clock-note'
+import {
+  EDGE_DRAWER_DEMO_MANIFEST,
+  EDGE_DRAWER_DEMO_SOURCE_TSX,
+} from './plugin-edge-drawer-demo'
 import { TIER2_DEMO_HOST_JS, TIER2_DEMO_MANIFEST, TIER2_DEMO_SOURCE_TSX } from './plugin-tier2-demo'
 
 export * from './plugin-llm-router'
@@ -20,6 +24,7 @@ export * from './plugin-window-manager/host'
 export * from './plugin-window-switcher/host'
 export * from './plugin-file-explorer/host'
 export * from './plugin-clock-note'
+export * from './plugin-edge-drawer-demo'
 export * from './plugin-tier2-demo'
 
 /**
@@ -74,6 +79,14 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
     sourceTsx: CLOCK_NOTE_SOURCE_TSX,
     source: 'builtin',
     enabled: merged.plugins[CLOCK_NOTE_MANIFEST.id]?.enabled ?? true,
+  })
+
+  // 注册官方 Tier 1 顶部贴边下拉演示插件（验证通用 edge-dock 挂载能力）
+  await ctx.sandboxHost.registerPlugin({
+    manifest: EDGE_DRAWER_DEMO_MANIFEST,
+    sourceTsx: EDGE_DRAWER_DEMO_SOURCE_TSX,
+    source: 'builtin',
+    enabled: merged.plugins[EDGE_DRAWER_DEMO_MANIFEST.id]?.enabled ?? true,
   })
 
   // 注册官方 Tier 2 挂件（WebContentsView + utilityProcess）

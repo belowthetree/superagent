@@ -226,7 +226,7 @@ export class WidgetPipelineEngine {
       '请仅输出严格合法的 JSON 对象，结构为: {"manifest": DeskPluginManifest, "sourceTsx": string}。',
       '不要包含多余解释文字。',
       '约束:',
-      '1. manifest.tier 设为 1, manifest.mountMode 设为 "canvas-widget"。',
+      '1. manifest.tier 设为 1；manifest.mountMode 默认为 "canvas-widget"，若用户要求屏幕顶部贴边自动隐藏/悬停下拉抽屉，则设为 "edge-dock" 并提供 manifest.edgeDock = { edge: "top", width, height, peekWidth, peekHeight, peekLabel, hoverDelayMs, hideDelayMs, pinnable }。',
       '2. sourceTsx 使用 React 19 + TypeScript，默认导出组件 function Widget({ props, sdk, theme })。',
       '3. 仅允许导入 "react" 和 "lucide-react"，禁止 node:*、electron 与相对导入。',
       '4. 颜色、边框、字体必须优先使用 CSS 变量 var(--desk-*)。',

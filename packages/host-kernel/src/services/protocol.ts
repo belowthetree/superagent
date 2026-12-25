@@ -188,6 +188,7 @@ export function buildPluginIndexHtml(pluginId: string): string {
         const propsHandlers = new Set();
         const themeHandlers = new Set();
         const busHandlers = new Map();
+        const dockStateHandlers = new Set();
 
         function post(msg) {
           window.parent.postMessage(Object.assign({ source: 'superagent-plugin', pluginId }, msg), '*');
@@ -226,6 +227,8 @@ export function buildPluginIndexHtml(pluginId: string): string {
             if (set) {
               for (const h of set) { try { h(data.payload); } catch {} }
             }
+          } else if (data.type === 'dock:state') {
+            for (const h of dockStateHandlers) { try { h(data.state); } catch {} }
           }
         });
 
@@ -277,6 +280,13 @@ export function buildPluginIndexHtml(pluginId: string): string {
               };
             },
           },
+          dock: {
+            getState: () => rpcCall('dock.getState'),
+            setPinned: (pinned) => rpcCall('dock.setPinned', pinned),
+            collapse: (forceUnpin) => rpcCall('dock.collapse', forceUnpin),
+            setAutoHidePaused: (paused) => rpcCall('dock.setAutoHidePaused', paused),
+            onStateChange: (h) => { dockStateHandlers.add(h); return () => dockStateHandlers.delete(h); },
+          },
           __notifyMounted: () => post({ type: 'plugin:mounted', trialId }),
           __reportError: (err) => post({
             type: 'plugin:error',
@@ -304,6 +314,36 @@ export function buildPluginIndexHtml(pluginId: string): string {
           phase: 'unhandledrejection',
         });
       });
+
+      // 自动上报输入控件聚焦状态，供 edge-dock 宿主在打字期间暂停自动收起
+      let lastInputFocused = false;
+      function isTextInputElement(el) {
+        if (!el || typeof el !== 'object') return false;
+        if (el.isContentEditable) return true;
+        const tag = String(el.tagName || '').toUpperCase();
+        if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+        if (tag === 'INPUT') {
+          const t = String(el.type || 'text').toLowerCase();
+          return t !== 'button' && t !== 'checkbox' && t !== 'radio' && t !== 'submit' && t !== 'reset' && t !== 'range' && t !== 'color' && t !== 'file';
+        }
+        return false;
+      }
+      function reportInputFocus(focused) {
+        if (focused === lastInputFocused) return;
+        lastInputFocused = focused;
+        try {
+          if (window.superagent && typeof window.superagent.call === 'function') {
+            window.superagent.call('dock.setInputFocused', focused).catch(() => {});
+          }
+        } catch {}
+      }
+      function syncInputFocus() {
+        reportInputFocus(document.hasFocus() && isTextInputElement(document.activeElement));
+      }
+      document.addEventListener('focusin', syncInputFocus, true);
+      document.addEventListener('focusout', () => setTimeout(syncInputFocus, 0), true);
+      window.addEventListener('focus', () => setTimeout(syncInputFocus, 0));
+      window.addEventListener('blur', () => reportInputFocus(false));
     })();
   </script>
 </head>
