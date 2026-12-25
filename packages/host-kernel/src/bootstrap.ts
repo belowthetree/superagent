@@ -7,6 +7,7 @@ import {
   Tray,
   WebContentsView,
   clipboard,
+  dialog,
   globalShortcut,
   ipcMain,
   nativeImage,
@@ -26,8 +27,10 @@ import {
   resolveDisplayTopbarMode,
   type ActiveOverlayTarget,
   type AgentOverlayContext,
+  type DeckState,
   type DesktopLayerMode,
   type DisplayMetrics,
+  type LayoutMode,
   type MonitorsConfig,
   type PluginRect,
   type RecoverySnapshot,
@@ -103,6 +106,11 @@ interface DisplayShellBundle {
   desktopWindow: BrowserWindow | null
   topbarWindow: BrowserWindow | null
   overlayWindow: BrowserWindow | null
+  agentHomeWindow: BrowserWindow | null
+  agentHomeBoundsMode: 'hidden' | 'full' | 'peek'
+  agentHomeSlideTimer: NodeJS.Timeout | null
+  agentHomeWaDip: SimpleRect | null
+  pendingAgentHomeContext: AgentOverlayContext | null
   overlayInteractive: boolean
   passiveOverlayVisible: boolean
   currentSnapActive: boolean
@@ -241,7 +249,7 @@ function syncShellPluginFlags(): void {
 
 function loadWindowUrl(
   win: BrowserWindow,
-  role: 'desktop' | 'topbar' | 'overlay' | 'recovery',
+  role: 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home',
   params?: Record<string, string>
 ): void {
   const search = params && Object.keys(params).length > 0 ? `?${new URLSearchParams(params).toString()}` : ''
@@ -257,7 +265,12 @@ function loadWindowUrl(
 function getAllWindows(): BrowserWindow[] {
   const out: BrowserWindow[] = []
   for (const bundle of shellBundles.values()) {
-    for (const win of [bundle.desktopWindow, bundle.topbarWindow, bundle.overlayWindow]) {
+    for (const win of [
+      bundle.desktopWindow,
+      bundle.topbarWindow,
+      bundle.overlayWindow,
+      bundle.agentHomeWindow,
+    ]) {
       if (win && !win.isDestroyed()) out.push(win)
     }
   }
@@ -277,6 +290,10 @@ function clearBundleTimers(bundle: DisplayShellBundle): void {
   if (bundle.overlayHideTimer) {
     clearTimeout(bundle.overlayHideTimer)
     bundle.overlayHideTimer = null
+  }
+  if (bundle.agentHomeSlideTimer) {
+    clearTimeout(bundle.agentHomeSlideTimer)
+    bundle.agentHomeSlideTimer = null
   }
 }
 
@@ -901,6 +918,231 @@ function armOverlayClickCatcher(displayId: string): void {
   osb.setOverlayClickCatcher(overlayHwnd, keepHwnds)
 }
 
+function getWorkAreaDip(displayId: string): SimpleRect {
+  const display = getDisplayOrFallback(displayId)
+  const topbarMode = resolveDisplayTopbarMode(display, monitorsConfig)
+  const topPx = topbarMode === 'none' ? 0 : TOPBAR_HEIGHT
+  const base = taskbarMode === 'immersive' ? display.boundsDip : display.workAreaDip
+  const y = Math.max(base.y, display.boundsDip.y + topPx)
+  return {
+    x: Math.round(base.x),
+    y: Math.round(y),
+    w: Math.max(320, Math.round(base.x + base.w - base.x)),
+    h: Math.max(240, Math.round(base.y + base.h - y)),
+  }
+}
+
+function getPeekRectDip(
+  waDip: SimpleRect,
+  peekWidthDip: number,
+  pagerSide: 'right' | 'left'
+): SimpleRect {
+  const w = Math.max(24, Math.min(peekWidthDip, waDip.w))
+  return pagerSide === 'left'
+    ? { x: waDip.x + waDip.w - w, y: waDip.y, w, h: waDip.h }
+    : { x: waDip.x, y: waDip.y, w, h: waDip.h }
+}
+
+function sendToWindow(win: BrowserWindow | null | undefined, event: string, payload: unknown): void {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return
+  try {
+    win.webContents.send('cordis:event', { event, payload, ts: Date.now() })
+  } catch {
+    // ignore teardown race
+  }
+}
+
+function destroyAgentHomeWindow(bundle: DisplayShellBundle): void {
+  if (bundle.agentHomeSlideTimer) {
+    clearTimeout(bundle.agentHomeSlideTimer)
+    bundle.agentHomeSlideTimer = null
+  }
+  bundle.agentHomeBoundsMode = 'hidden'
+  bundle.agentHomeWaDip = null
+  bundle.pendingAgentHomeContext = null
+  const win = bundle.agentHomeWindow
+  bundle.agentHomeWindow = null
+  if (win && !win.isDestroyed()) {
+    win.destroy()
+  }
+}
+
+function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
+  const bundle = shellBundles.get(displayId)
+  if (!bundle) return null
+  if (displayId !== getPrimaryDisplayId()) {
+    if (bundle.agentHomeWindow) destroyAgentHomeWindow(bundle)
+    return null
+  }
+  if (bundle.agentHomeWindow && !bundle.agentHomeWindow.isDestroyed()) {
+    return bundle.agentHomeWindow
+  }
+  const waDip = getWorkAreaDip(displayId)
+  const win = new BrowserWindow({
+    x: waDip.x,
+    y: waDip.y,
+    width: waDip.w,
+    height: waDip.h,
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: false,
+    autoHideMenuBar: true,
+    skipTaskbar: true,
+    resizable: false,
+    movable: false,
+    focusable: true,
+    show: false,
+    hasShadow: false,
+    title: 'superagent AgentHome',
+    webPreferences: {
+      preload: shellPreloadPath,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      backgroundThrottling: !isSmokeTest,
+    },
+  })
+  win.setMenu(null)
+  win.setMenuBarVisibility(false)
+  bundle.agentHomeWindow = win
+  bundle.agentHomeWaDip = waDip
+  bundle.agentHomeBoundsMode = 'full'
+
+  win.on('closed', () => {
+    if (bundle.agentHomeWindow === win) {
+      bundle.agentHomeWindow = null
+      bundle.agentHomeBoundsMode = 'hidden'
+    }
+  })
+
+  win.webContents.once('did-finish-load', () => {
+    if (win.isDestroyed() || bundle.agentHomeWindow !== win) return
+    const wm = hostCtx?.get('wm')
+    if (wm) {
+      const ds = wm.getDeckState(displayId)
+      const curWa = getWorkAreaDip(displayId)
+      const peekRect = getPeekRectDip(curWa, ds.peekWidthDip, ds.pagerSide)
+      sendToWindow(win, 'wm:deck-state', {
+        ...ds,
+        workAreaDip: curWa,
+        windowOriginX: bundle.agentHomeBoundsMode === 'peek' ? peekRect.x - curWa.x : 0,
+      })
+    }
+    if (bundle.pendingAgentHomeContext) {
+      const ctxPayload = bundle.pendingAgentHomeContext
+      bundle.pendingAgentHomeContext = null
+      sendToWindow(win, 'agent-home:context', { displayId, context: ctxPayload })
+    }
+  })
+
+  loadWindowUrl(win, 'agent-home', { displayId })
+  return win
+}
+
+function focusAgentHome(displayId?: string): void {
+  if (isSmokeTest || isLivenessTest || panicActive) return
+  const primaryId = getPrimaryDisplayId()
+  if (displayId && displayId !== primaryId) return
+  const id = primaryId
+  const bundle = shellBundles.get(id)
+  if (!bundle) return
+  const win = ensureAgentHomeWindow(id)
+  if (!win || win.isDestroyed()) return
+  const waDip = getWorkAreaDip(id)
+  if (bundle.agentHomeSlideTimer) {
+    clearTimeout(bundle.agentHomeSlideTimer)
+    bundle.agentHomeSlideTimer = null
+  }
+  win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
+  bundle.agentHomeWaDip = waDip
+  bundle.agentHomeBoundsMode = 'full'
+  hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
+  win.show()
+  win.focus()
+  if (!win.webContents.isDestroyed()) win.webContents.focus()
+}
+
+function syncAgentHomeForDeckState(deckState: DeckState): void {
+  const bundle = shellBundles.get(deckState.displayId)
+  if (!bundle) return
+  if (deckState.displayId !== getPrimaryDisplayId() || deckState.hasHome === false) {
+    if (bundle.agentHomeWindow) destroyAgentHomeWindow(bundle)
+    return
+  }
+  if (isSmokeTest || isLivenessTest || panicActive) {
+    if (bundle.agentHomeWindow && !bundle.agentHomeWindow.isDestroyed()) {
+      bundle.agentHomeWindow.hide()
+    }
+    return
+  }
+  if (!deckState.active) {
+    destroyAgentHomeWindow(bundle)
+    return
+  }
+
+  const win = ensureAgentHomeWindow(deckState.displayId)
+  if (!win || win.isDestroyed()) return
+  const waDip = getWorkAreaDip(deckState.displayId)
+  const peekDip = getPeekRectDip(waDip, deckState.peekWidthDip, deckState.pagerSide)
+  bundle.agentHomeWaDip = waDip
+  deckState.workAreaDip = waDip
+
+  if (bundle.agentHomeSlideTimer) {
+    clearTimeout(bundle.agentHomeSlideTimer)
+    bundle.agentHomeSlideTimer = null
+  }
+
+  if (deckState.phase === 'home') {
+    deckState.windowOriginX = 0
+    win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
+    bundle.agentHomeBoundsMode = 'full'
+    hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
+    win.show()
+    win.focus()
+    return
+  }
+
+  if (deckState.phase === 'expanded') {
+    deckState.windowOriginX = 0
+    bundle.agentHomeBoundsMode = 'hidden'
+    win.hide()
+    return
+  }
+
+  // phase === 'deck'
+  if (deckState.animating && bundle.agentHomeBoundsMode === 'full') {
+    deckState.windowOriginX = 0
+    win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
+    win.showInactive()
+    bundle.agentHomeSlideTimer = setTimeout(() => {
+      bundle.agentHomeSlideTimer = null
+      if (win.isDestroyed() || panicActive || bundle.agentHomeWindow !== win) return
+      const curWa = getWorkAreaDip(deckState.displayId)
+      const curPeek = getPeekRectDip(curWa, deckState.peekWidthDip, deckState.pagerSide)
+      win.setBounds({ x: curPeek.x, y: curPeek.y, width: curPeek.w, height: curPeek.h })
+      bundle.agentHomeBoundsMode = 'peek'
+      sendToWindow(win, 'wm:deck-state', {
+        ...deckState,
+        animating: false,
+        workAreaDip: curWa,
+        windowOriginX: curPeek.x - curWa.x,
+      })
+      if (deckState.activeHwnd) {
+        hostCtx?.get('osBridge')?.focusWindow(deckState.activeHwnd)
+      }
+    }, 210)
+    return
+  }
+
+  deckState.windowOriginX = peekDip.x - waDip.x
+  win.setBounds({ x: peekDip.x, y: peekDip.y, width: peekDip.w, height: peekDip.h })
+  bundle.agentHomeBoundsMode = 'peek'
+  win.showInactive()
+}
+
 function getFocusedShellDisplayId(): string | null {
   const focusedWin = BrowserWindow.getFocusedWindow()
   if (!focusedWin || focusedWin.isDestroyed()) return null
@@ -908,7 +1150,8 @@ function getFocusedShellDisplayId(): string | null {
     if (
       bundle.desktopWindow === focusedWin ||
       bundle.topbarWindow === focusedWin ||
-      bundle.overlayWindow === focusedWin
+      bundle.overlayWindow === focusedWin ||
+      bundle.agentHomeWindow === focusedWin
     ) {
       return bundle.displayId
     }
@@ -992,6 +1235,27 @@ function toggleOverlayView(
   }
   if (!isOverlayViewAllowed(view)) return
   const targetId = resolveActiveOverlayDisplayId()
+  if (view === 'agent' && !isSmokeTest) {
+    const primaryId = getPrimaryDisplayId()
+    if (hostCtx?.get('wm')?.getDeckState(primaryId)?.active) {
+      // Reuse the persistent primary agentHomeWindow instead of stacking a duplicate modal overlay.
+      if (activeOverlayView) toggleOverlayView(null)
+      const normalizedCtx = normalizeOverlayContext(targetOrContext)
+      const bundle = shellBundles.get(primaryId)
+      if (bundle) {
+        const win = ensureAgentHomeWindow(primaryId)
+        hostCtx.get('wm')?.deckFocusHome(primaryId)
+        if (normalizedCtx) {
+          if (win && !win.isDestroyed() && !win.webContents.isLoading()) {
+            sendToWindow(win, 'agent-home:context', { displayId: primaryId, context: normalizedCtx })
+          } else {
+            bundle.pendingAgentHomeContext = normalizedCtx
+          }
+        }
+      }
+      return
+    }
+  }
   if (activeOverlayDisplayId && activeOverlayDisplayId !== targetId) {
     const prevBundle = shellBundles.get(activeOverlayDisplayId)
     if (prevBundle) {
@@ -1050,6 +1314,11 @@ function createShellForDisplay(display: DisplayMetrics): DisplayShellBundle {
     desktopWindow: null,
     topbarWindow: null,
     overlayWindow: null,
+    agentHomeWindow: null,
+    agentHomeBoundsMode: 'hidden',
+    agentHomeSlideTimer: null,
+    agentHomeWaDip: null,
+    pendingAgentHomeContext: null,
     overlayInteractive: false,
     passiveOverlayVisible: false,
     currentSnapActive: false,
@@ -1181,6 +1450,7 @@ function reconcileDisplays(reason: string): void {
     if (bundle.overlayWindow && !bundle.overlayWindow.isDestroyed()) {
       bundle.overlayWindow.destroy()
     }
+    destroyAgentHomeWindow(bundle)
     shellBundles.delete(displayId)
     displayShellSnapshots.delete(displayId)
     hostCtx?.get('wm')?.handleDisplayRemoved(displayId)
@@ -1196,6 +1466,13 @@ function reconcileDisplays(reason: string): void {
       createShellForDisplay(display)
     } else {
       updateShellForDisplay(existing, display, osb)
+    }
+  }
+
+  const primaryId = getPrimaryDisplayId()
+  for (const [displayId, bundle] of shellBundles) {
+    if (displayId !== primaryId && bundle.agentHomeWindow) {
+      destroyAgentHomeWindow(bundle)
     }
   }
 
@@ -1329,6 +1606,7 @@ function activatePanicHatch(): void {
         bundle.overlayWindow.setIgnoreMouseEvents(true, { forward: true })
         bundle.overlayWindow.hide()
       }
+      destroyAgentHomeWindow(bundle)
     }
   } catch (err) {
     console.error('[bootstrap] Panic hatch cleanup error:', err)
@@ -1368,6 +1646,7 @@ function performFullShutdownCleanup(): void {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
         osb?.detachFromDesktop(bundle.desktopWindow)
       }
+      destroyAgentHomeWindow(bundle)
     }
     osb?.restoreTaskbarOnExit()
     osb?.stopAltTabHook()
@@ -1385,6 +1664,17 @@ function handleShowSuperagentDesktop() {
   const osb = hostCtx?.get('osBridge')
   hostCtx?.get('switcher')?.cancel()
   toggleOverlayView(null)
+  const targetDisplayId = resolveActiveOverlayDisplayId()
+  const primaryId = getPrimaryDisplayId()
+  const targetDeckActive = Boolean(wm?.getDeckState(targetDisplayId)?.active)
+  const primaryDeckActive = Boolean(wm?.getDeckState(primaryId)?.active)
+  if (primaryDeckActive && (targetDisplayId === primaryId || targetDeckActive)) {
+    const st =
+      targetDisplayId === primaryId
+        ? wm!.deckToggleHome(primaryId)
+        : wm!.deckFocusHome(primaryId)
+    return { active: st.phase === 'home', minimizedCount: 0 }
+  }
   wm?.suppressEventsFor(600)
   const scope = monitorsConfig.showDesktopScope
   const activeDisplayId =
@@ -1570,6 +1860,19 @@ function createHostDeps(): HostRuntimeDeps {
       const bundle = displayId ? shellBundles.get(displayId) : getPrimaryBundle()
       return bundle?.overlayWindow ?? null
     },
+    getAgentHomeWindow: (displayId?: string) => {
+      const bundle = displayId ? shellBundles.get(displayId) : getPrimaryBundle()
+      return bundle?.agentHomeWindow ?? null
+    },
+    getAgentHomeHwnd: (displayId?: string) => {
+      const bundle = displayId ? shellBundles.get(displayId) : getPrimaryBundle()
+      const win = bundle?.agentHomeWindow
+      if (!win || win.isDestroyed()) return null
+      return hostCtx?.get('osBridge')?.getWindowHandleString(win) ?? null
+    },
+    syncAgentHomeForDeckState,
+    focusAgentHome,
+    pickDirectory: () => hostCtx?.get('osBridge')?.pickDirectory() ?? Promise.resolve(null),
     getAllWindows,
     toggleOverlayView,
     getActiveOverlayView: () => activeOverlayView,
@@ -1623,6 +1926,7 @@ function createHostDeps(): HostRuntimeDeps {
       }
       return out
     },
+    getFocusedShellDisplayId,
     getActiveDisplayId: (target?: ActiveOverlayTarget) => resolveActiveOverlayDisplayId(target),
     getMonitorsConfig: () => ({
       ...monitorsConfig,
@@ -1691,6 +1995,7 @@ async function bootHostKernel(): Promise<Context> {
     clipboard,
     shell,
     app,
+    dialog,
   })
   void osBridge
   const inspectHost = new InspectHostService(ctx)
@@ -1985,6 +2290,7 @@ async function bootHostKernel(): Promise<Context> {
         pauseAltTab: !merged.altTabTakeover || !switcherSvc,
         pauseWinD: !winDTakeover,
         enableTilingWin: wmSvc?.getMode() === 'tiling',
+        enableWinArrow: wmSvc?.getMode() === 'tiling' || wmSvc?.getMode() === 'agent-deck',
       }
     )
   }
@@ -2073,6 +2379,25 @@ function refreshTrayMenu(): void {
         click: () => hostCtx?.get('gateway')?.broadcast('shell:toggle-edit', {}),
       },
       { type: 'separator' },
+      {
+        label: '窗口布局模式',
+        submenu: (
+          [
+            { id: 'agent-deck', label: '智体翻页 (默认)' },
+            { id: 'tiling', label: 'Dwindle 平铺' },
+            { id: 'free', label: '自由窗口' },
+            { id: 'grid', label: '网格布局' },
+            { id: 'monocle', label: '单窗堆叠' },
+          ] as Array<{ id: LayoutMode; label: string }>
+        ).map((m) => ({
+          label: m.label,
+          type: 'radio' as const,
+          checked: (hostCtx?.get('wm')?.getMode() ?? 'agent-deck') === m.id,
+          click: () => {
+            void hostCtx?.get('wm')?.setMode(m.id)
+          },
+        })),
+      },
       {
         label: 'Windows 底栏模式',
         submenu: [

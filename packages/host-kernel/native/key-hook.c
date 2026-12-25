@@ -97,6 +97,7 @@ static volatile LONG g_enabled = 1;
 static volatile LONG g_winDEnabled = 1;
 static volatile LONG g_winDSwallowed = 0;
 static volatile LONG g_tilingWinEnabled = 0;
+static volatile LONG g_winArrowEnabled = 0;
 static volatile LONG g_winArrowSwallowed[4] = { 0, 0, 0, 0 };
 static volatile LONG g_winNSwallowed = 0;
 static volatile LONG g_winMSwallowed = 0;
@@ -455,17 +456,21 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       InterlockedExchange(&g_winComboUsed, 0);
     } else if (strcmp(buf, "wintap-resume") == 0) {
       InterlockedExchange(&g_winTapEnabled, 1);
-    } else if (strcmp(buf, "tiling-pause") == 0 || strcmp(buf, "winarrow-pause") == 0) {
+    } else if (strcmp(buf, "tiling-pause") == 0) {
       InterlockedExchange(&g_tilingWinEnabled, 0);
-      for (int i = 0; i < 4; i++) {
-        InterlockedExchange(&g_winArrowSwallowed[i], 0);
-      }
       InterlockedExchange(&g_winNSwallowed, 0);
       InterlockedExchange(&g_winMSwallowed, 0);
       InterlockedExchange(&g_tilingAltTabSwallowed, 0);
-    } else if (strcmp(buf, "tiling-resume") == 0 || strcmp(buf, "winarrow-resume") == 0) {
+    } else if (strcmp(buf, "tiling-resume") == 0) {
       InterlockedExchange(&g_altTabActive, 0);
       InterlockedExchange(&g_tilingWinEnabled, 1);
+    } else if (strcmp(buf, "winarrow-pause") == 0) {
+      InterlockedExchange(&g_winArrowEnabled, 0);
+      for (int i = 0; i < 4; i++) {
+        InterlockedExchange(&g_winArrowSwallowed[i], 0);
+      }
+    } else if (strcmp(buf, "winarrow-resume") == 0) {
+      InterlockedExchange(&g_winArrowEnabled, 1);
     } else if (strncmp(buf, "appbar-track ", 13) == 0) {
       unsigned long long h = strtoull(buf + 13, NULL, 10);
       if (h != 0) {
@@ -635,22 +640,8 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Tiling-mode exclusive Win shortcuts + complete Alt+Tab block */
-    if (InterlockedCompareExchange(&g_tilingWinEnabled, 0, 0) != 0) {
-      if (kb->vkCode == VK_TAB) {
-        if (isDown && altDown && !winDown) {
-          if (InterlockedCompareExchange(&g_tilingAltTabSwallowed, 1, 0) == 0) {
-            suppress_modifier_tap();
-          }
-          return 1;
-        }
-        if (isUp && InterlockedExchange(&g_tilingAltTabSwallowed, 0) != 0) {
-          return 1;
-        }
-      }
-      if (isUp && (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU || kb->vkCode == VK_MENU)) {
-        InterlockedExchange(&g_tilingAltTabSwallowed, 0);
-      }
+    /* Shared Win+Arrow / Ctrl+Win+Arrow takeover (enabled in both tiling and agent-deck modes) */
+    if (InterlockedCompareExchange(&g_winArrowEnabled, 0, 0) != 0) {
       int arrowIdx = -1;
       int focusEv = 0;
       int moveEv = 0;
@@ -670,6 +661,29 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
         if (isUp && InterlockedExchange(&g_winArrowSwallowed[arrowIdx], 0) != 0) {
           return 1;
         }
+      }
+      if (isUp && isWinKey) {
+        for (int i = 0; i < 4; i++) {
+          InterlockedExchange(&g_winArrowSwallowed[i], 0);
+        }
+      }
+    }
+
+    /* Tiling-mode exclusive Win+N / Win+M shortcuts + complete Alt+Tab block */
+    if (InterlockedCompareExchange(&g_tilingWinEnabled, 0, 0) != 0) {
+      if (kb->vkCode == VK_TAB) {
+        if (isDown && altDown && !winDown) {
+          if (InterlockedCompareExchange(&g_tilingAltTabSwallowed, 1, 0) == 0) {
+            suppress_modifier_tap();
+          }
+          return 1;
+        }
+        if (isUp && InterlockedExchange(&g_tilingAltTabSwallowed, 0) != 0) {
+          return 1;
+        }
+      }
+      if (isUp && (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU || kb->vkCode == VK_MENU)) {
+        InterlockedExchange(&g_tilingAltTabSwallowed, 0);
       }
       if (kb->vkCode == 0x4E /* 'N' */) {
         if (isDown && winDown && !ctrlDown && !altDown && !shiftDown) {
@@ -696,9 +710,6 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
         }
       }
       if (isUp && isWinKey) {
-        for (int i = 0; i < 4; i++) {
-          InterlockedExchange(&g_winArrowSwallowed[i], 0);
-        }
         InterlockedExchange(&g_winNSwallowed, 0);
         InterlockedExchange(&g_winMSwallowed, 0);
       }

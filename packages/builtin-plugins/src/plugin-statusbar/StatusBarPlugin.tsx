@@ -2,23 +2,14 @@ import React, { useEffect, useState } from 'react'
 import {
   Sparkles,
   Search,
-  LayoutGrid,
-  Move,
-  Columns2,
-  Maximize2,
   ShieldCheck,
   Monitor,
   MonitorOff,
   Cpu,
   RotateCcw,
   Layers,
-  RefreshCw,
-  PanelBottomClose,
-  PanelBottom,
-  PanelBottomOpen,
   Settings,
   Power,
-  SplitSquareHorizontal,
   Sun,
   Moon,
   Loader2,
@@ -26,20 +17,16 @@ import {
 import type {
   AgentStatusSummary,
   DesktopAttachStatus,
-  LayoutMode,
   LlmProviderConfig,
-  TaskbarStatus,
   ThemePresetId,
-  WindowManagerState,
 } from '@superagent/shared'
 
 export interface StatusBarPluginProps {
   editMode: boolean
-  layoutMode: LayoutMode
-  wmState?: WindowManagerState | null
+  /** Disables the Window switcher menu item while tiling mode blocks Alt+Tab. */
+  tilingActive?: boolean
   themePreset: ThemePresetId
   attachStatus: DesktopAttachStatus
-  taskbarStatus?: TaskbarStatus | null
   activeLlm: LlmProviderConfig | null
   agentStatus?: AgentStatusSummary | null
   brokenCount: number
@@ -53,12 +40,8 @@ export interface StatusBarPluginProps {
   onOpenAgent: () => void
   onOpenAgentSettings: () => void
   onToggleEditMode: () => void
-  onChangeLayoutMode: (mode: LayoutMode) => void
-  onRelayoutWindows?: () => void
-  onToggleSplit?: () => void
   onCycleTheme: () => void
   onToggleAttachDesktop: () => void
-  onToggleTaskbarMode?: () => void
   onOpenSystemSettings?: () => void
   onShowDesktop?: () => void
   onOpenHealth: () => void
@@ -71,24 +54,15 @@ const THEME_LABELS: Record<ThemePresetId, string> = {
   'glass-light': '浅色',
 }
 
-const LAYOUT_MODES: Array<{ id: LayoutMode; label: string; Icon: React.ComponentType<{ size?: number }> }> = [
-  { id: 'free', label: '自由窗口', Icon: Move },
-  { id: 'tiling', label: 'Dwindle 平铺', Icon: Columns2 },
-  { id: 'grid', label: '网格布局', Icon: LayoutGrid },
-  { id: 'monocle', label: '单窗堆叠', Icon: Maximize2 },
-]
-
 /**
  * macOS-style menu bar: translucent material, bold app name, plain-text menus on the left,
  * borderless status items on the right.
  */
 export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   editMode,
-  layoutMode,
-  wmState,
+  tilingActive = false,
   themePreset,
   attachStatus,
-  taskbarStatus,
   activeLlm,
   agentStatus,
   brokenCount,
@@ -100,12 +74,8 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   onOpenAgent,
   onOpenAgentSettings,
   onToggleEditMode,
-  onChangeLayoutMode,
-  onRelayoutWindows,
-  onToggleSplit,
   onCycleTheme,
   onToggleAttachDesktop,
-  onToggleTaskbarMode,
   onOpenSystemSettings,
   onShowDesktop,
   onOpenHealth,
@@ -128,11 +98,6 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
       : attachStatus.attached
         ? '壁纸层'
         : '独立窗'
-
-  const tbMode = taskbarStatus?.mode ?? 'immersive'
-  const taskbarLabel =
-    tbMode === 'immersive' ? '底栏:隐藏' : tbMode === 'autohide' ? '底栏:自动隐藏' : '底栏:原生'
-  const taskbarTitle = `${taskbarStatus?.message ?? 'Windows 底栏控制'}（点击在 方案2:沉浸隐藏 与 方案1:自动隐藏 间切换）`
 
   const brand = (
     <>
@@ -212,28 +177,8 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           )}
         </div>
 
-        {/* Right: compact layout mode switcher, window count and clock */}
+        {/* Right: clock */}
         <div className="flex items-center gap-1 text-[13px] shrink-0 whitespace-nowrap">
-          <div className="desk-segmented" role="group" aria-label="窗口布局模式">
-            {LAYOUT_MODES.map(({ id, label, Icon }) => (
-              <button
-                key={id}
-                onClick={() => onChangeLayoutMode(id)}
-                data-active={layoutMode === id}
-                aria-pressed={layoutMode === id}
-                aria-label={label}
-                className="desk-segmented-item desk-item"
-                title={label}
-              >
-                <Icon size={12} />
-              </button>
-            ))}
-          </div>
-          {wmState && wmState.enabled && wmState.managedCount > 0 && (
-            <span className="desk-chip tabular-nums" title="当前纳管的外部窗口数">
-              {wmState.managedCount}
-            </span>
-          )}
           <span className="pl-1.5 ml-0.5 font-medium tabular-nums">{timeStr}</span>
         </div>
       </header>
@@ -280,10 +225,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
 
         <button
           onClick={onOpenSwitcher}
-          disabled={layoutMode === 'tiling'}
+          disabled={tilingActive}
           className="desk-menu-item desk-pressable disabled:opacity-45"
           title={
-            layoutMode === 'tiling'
+            tilingActive
               ? '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键、Win 键 Dock 或 Alt+Space 搜索）'
               : '窗口切换器 (Alt + Tab)'
           }
@@ -335,54 +280,6 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
 
       {/* Right: status items */}
       <div className="flex items-center gap-1 text-[13px] shrink-0 whitespace-nowrap">
-        <div
-          className="desk-segmented"
-          role="group"
-          aria-label="窗口布局模式"
-          title="选择外部窗口的布局模式（桌面挂件有自己的布局模式，在编辑检查器里设置） · Dwindle 专属快捷键: Win+方向键 / Alt+HJKL 切焦点 · Ctrl+Win+方向键 / Alt+Shift+HJKL 挪动窗口 · Win+N 最小化/还原 · Win+M 浮窗最大化 · Alt+R 翻转分割 · Alt+± 调比例 · Alt+Shift+F 浮动"
-        >
-          {LAYOUT_MODES.map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              onClick={() => onChangeLayoutMode(id)}
-              data-active={layoutMode === id}
-              aria-pressed={layoutMode === id}
-              aria-label={label}
-              className="desk-segmented-item desk-item"
-              title={label}
-            >
-              <Icon size={13} />
-            </button>
-          ))}
-        </div>
-        {wmState && wmState.enabled && wmState.managedCount > 0 && (
-          <span className="desk-chip tabular-nums" title="当前纳管的外部窗口数">
-            {wmState.managedCount}
-          </span>
-        )}
-
-        {onToggleSplit && layoutMode === 'tiling' && (
-          <button
-            onClick={onToggleSplit}
-            className="desk-menu-item desk-menu-icon desk-pressable"
-            title="翻转当前平铺分割方向 (Alt + R)"
-          >
-            <SplitSquareHorizontal size={13} />
-          </button>
-        )}
-
-        {onRelayoutWindows && layoutMode !== 'free' && (
-          <button
-            onClick={onRelayoutWindows}
-            className="desk-menu-item desk-menu-icon desk-pressable"
-            title="立即重排所有纳管窗口"
-          >
-            <RefreshCw size={13} />
-          </button>
-        )}
-
-        <span className="w-px h-4 mx-1 shrink-0" style={{ background: 'var(--desk-separator)' }} />
-
         <button
           onClick={onCycleTheme}
           className="desk-menu-item desk-pressable"
@@ -401,19 +298,6 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           {attachStatus.attached ? <Monitor size={13} /> : <MonitorOff size={13} />}
           <span className="hidden xl:inline">{layerLabel}</span>
         </button>
-
-        {onToggleTaskbarMode && (
-          <button
-            onClick={onToggleTaskbarMode}
-            className="desk-menu-item desk-pressable"
-            title={taskbarTitle}
-          >
-            {tbMode === 'immersive' && <PanelBottomClose size={13} />}
-            {tbMode === 'autohide' && <PanelBottom size={13} />}
-            {tbMode === 'native' && <PanelBottomOpen size={13} />}
-            <span>{taskbarLabel}</span>
-          </button>
-        )}
 
         {onOpenSystemSettings && (
           <button

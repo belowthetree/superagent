@@ -1,7 +1,9 @@
 import { z } from 'zod'
 import type { DisplayMetrics } from './display'
 
-export type LayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
+export type CanvasLayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
+
+export type LayoutMode = CanvasLayoutMode | 'agent-deck'
 
 export type ThemePresetId = 'glass-dark' | 'glass-light'
 

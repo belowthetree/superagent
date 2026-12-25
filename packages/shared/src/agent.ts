@@ -200,11 +200,26 @@ export interface AgentApprovalRecord {
   ts: number
 }
 
+export interface AgentWorkspace {
+  id: string
+  name: string
+  rootPath?: string
+  color?: string
+  defaultRuntimeId?: string
+  defaultModelId?: string
+  collapsed?: boolean
+  sortOrder?: number
+  createdAt: number
+  updatedAt: number
+}
+
 export interface AgentSessionMeta {
   id: string
   title: string
   pinned: boolean
   runtimeId: string
+  workspaceId?: string
+  unread?: boolean
   createdAt: number
   updatedAt: number
   messageCount: number
@@ -266,6 +281,8 @@ export interface AgentOverlayContext {
   initialPrompt?: string
   autoSend?: boolean
   initialTab?: 'chat' | 'memory' | 'settings'
+  initialSettingsTab?: 'providers' | 'agents' | 'policy' | 'deck'
+  workspaceId?: string
   role?: 'default' | 'search'
 }
 

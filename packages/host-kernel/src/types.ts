@@ -13,6 +13,9 @@ import type {
   AgentSessionMeta,
   AgentStatusSummary,
   AgentToolSummary,
+  AgentWorkspace,
+  DeckConfig,
+  DeckState,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
   DesktopLayerMode,
@@ -104,6 +107,7 @@ export interface AgentRuntimeAdapter {
       model?: string
       reasoningEffort?: string
       activeDisplayId?: string
+      workspaceCwd?: string
       attachments?: unknown[]
     },
     emit: (ev: AgentEvent) => void,
@@ -123,6 +127,7 @@ export interface AgentSendMessageRequest {
   reasoningEffort?: string
   role?: 'default' | 'search'
   activeDisplayId?: string
+  workspaceId?: string
   attachments?: unknown[]
 }
 
@@ -134,10 +139,25 @@ export interface AgentServiceContract {
   listPendingApprovals(): AgentApprovalRequest[]
   listSessions(): Promise<AgentSessionMeta[]>
   getSession(sessionId: string): Promise<AgentSessionDetail | null>
-  createSession(opts?: { title?: string; runtimeId?: string }): Promise<AgentSessionDetail>
+  createSession(opts?: { title?: string; runtimeId?: string; workspaceId?: string }): Promise<AgentSessionDetail>
   renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null>
   pinSession(sessionId: string, pinned: boolean): Promise<AgentSessionMeta | null>
   deleteSession(sessionId: string): Promise<boolean>
+  listWorkspaces(): Promise<AgentWorkspace[]>
+  createWorkspace(input: {
+    name: string
+    rootPath?: string
+    color?: string
+    defaultRuntimeId?: string
+    defaultModelId?: string
+  }): Promise<AgentWorkspace>
+  updateWorkspace(
+    id: string,
+    patch: Partial<Pick<AgentWorkspace, 'name' | 'rootPath' | 'color' | 'defaultRuntimeId' | 'defaultModelId' | 'collapsed' | 'sortOrder'>>
+  ): Promise<AgentWorkspace | null>
+  deleteWorkspace(id: string, opts?: { deleteSessions?: boolean }): Promise<boolean>
+  moveSessionToWorkspace(sessionId: string, workspaceId: string | null): Promise<AgentSessionMeta | null>
+  pickDirectory(): Promise<string | null>
   listMemories(): Promise<AgentMemoryEntry[]>
   addMemory(text: string, tags?: string[], sourceSessionId?: string): Promise<AgentMemoryEntry>
   updateMemory(id: string, patch: { text?: string; tags?: string[] }): Promise<AgentMemoryEntry | null>
@@ -181,6 +201,15 @@ export interface WindowManagerServiceContract {
   preselectSplit(axis: SplitAxis | null): WindowManagerState
   getTreeSnapshot(displayId?: string): DwindleSnapshot
   updateDwindleConfig(partial: Partial<DwindleConfig>): Promise<WindowManagerState>
+  getDeckState(displayId?: string): DeckState
+  getAllDeckStates(): DeckState[]
+  deckNavigate(dir: 'l' | 'r', displayId?: string): DeckState
+  deckExpandActive(displayId?: string): DeckState
+  deckRestoreFromExpanded(displayId?: string): DeckState
+  deckFocusHome(displayId?: string): DeckState
+  deckJumpToPage(hwnd: string, displayId?: string): DeckState
+  deckToggleHome(displayId?: string): DeckState
+  updateDeckConfig(partial: Partial<DeckConfig>): Promise<DeckState>
   registerLayoutStrategy(strategy: LayoutStrategy): void
   unregisterLayoutStrategy(id: string): boolean
   listLayoutStrategies(): Array<{ id: string; label: string }>
@@ -236,6 +265,11 @@ export interface HostRuntimeDeps {
   getDesktopWindow?: (displayId?: string) => Electron.BrowserWindow | null
   getTopbarWindow?: (displayId?: string) => Electron.BrowserWindow | null
   getOverlayWindow?: (displayId?: string) => Electron.BrowserWindow | null
+  getAgentHomeWindow?: (displayId?: string) => Electron.BrowserWindow | null
+  getAgentHomeHwnd?: (displayId?: string) => string | null
+  syncAgentHomeForDeckState?: (state: DeckState) => void
+  focusAgentHome?: (displayId?: string) => void
+  pickDirectory?: () => Promise<string | null>
   getAllWindows?: () => Electron.BrowserWindow[]
   toggleOverlayView?: (
     view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
@@ -265,6 +299,7 @@ export interface HostRuntimeDeps {
   getDisplayMetrics?: (displayId?: string) => { bounds: SimpleRect; scaleFactor: number } | null
   getManagedDisplays?: () => DisplayMetrics[]
   getDesktopHwnds?: () => string[]
+  getFocusedShellDisplayId?: () => string | null
   getActiveDisplayId?: (target?: ActiveOverlayTarget) => string | null
   getMonitorsConfig?: () => MonitorsConfig
   refreshTrayMenu?: () => void

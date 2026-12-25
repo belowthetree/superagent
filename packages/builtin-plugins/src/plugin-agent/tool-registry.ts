@@ -301,11 +301,11 @@ export function registerBuiltinDesktopTools(
     name: 'wm.set_mode',
     source: 'builtin',
     risk: 'mutate',
-    description: '切换外部窗口管理布局模式（free / tiling / grid / monocle）',
+    description: '切换外部窗口管理布局模式（agent-deck / free / tiling / grid / monocle）',
     inputSchema: {
       type: 'object',
       required: ['mode'],
-      properties: { mode: { type: 'string', enum: ['free', 'tiling', 'grid', 'monocle'] } },
+      properties: { mode: { type: 'string', enum: ['agent-deck', 'free', 'tiling', 'grid', 'monocle'] } },
     },
     execute: async (input) => requireWm().setMode(input.mode),
   })

@@ -6,14 +6,14 @@ import {
   Brain,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Edit3,
   Eye,
   EyeOff,
+  Layers,
   Loader2,
   PanelLeft,
-  Pencil,
-  Pin,
   Plus,
   RefreshCw,
   Search,
@@ -31,6 +31,7 @@ import {
   LLM_API_PROTOCOL_OPTIONS,
   REASONING_EFFORT_OPTIONS,
   THIRD_PARTY_PROVIDER_PRESETS,
+  getDeckDirections,
   type AcpTestResult,
   type AgentApprovalDecision,
   type AgentApprovalPolicy,
@@ -46,16 +47,23 @@ import {
   type AgentSessionMeta,
   type AgentStatusSummary,
   type AgentToolCallRecord,
+  type AgentWorkspace,
+  type DeckConfig,
+  type DeckState,
+  type LayoutMode,
   type LlmApiProtocol,
   type LlmModelDescriptor,
   type LlmProviderConfig,
   type McpServerHealth,
+  type MergedDeskConfig,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
   type ToolRiskLevel,
+  type WindowManagerState,
 } from '@superagent/shared'
 import { motionClass } from '../motion'
 import { ComposerModelPicker, type ComposerTarget } from './ComposerModelPicker'
+import { WorkspaceSidebar } from './WorkspaceSidebar'
 
 export interface AgentPanelRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -67,6 +75,9 @@ export interface AgentPanelProps {
   activeDisplayId?: string
   initialContext?: AgentOverlayContext | null
   exiting?: boolean
+  variant?: 'modal' | 'home'
+  deckState?: DeckState | null
+  onSwitchToDeck?: () => void
   onClose: () => void
 }
 
@@ -401,13 +412,26 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   activeDisplayId,
   initialContext,
   exiting = false,
+  variant = 'modal',
+  deckState,
+  onSwitchToDeck,
   onClose,
 }) => {
+  const isHome = variant === 'home'
   const [sessions, setSessions] = useState<AgentSessionMeta[]>([])
+  const [workspaces, setWorkspaces] = useState<AgentWorkspace[]>([])
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const [activeSession, setActiveSession] = useState<AgentSessionDetail | null>(null)
-  const [sessionSearch, setSessionSearch] = useState('')
   const [drawerOpen, setDrawerOpen] = useState(true)
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('sa.agent.sidebarWidth'))
+      if (Number.isFinite(saved) && saved >= 220 && saved <= 380) return saved
+    } catch {
+      // ignore storage errors
+    }
+    return 252
+  })
   const [rightTab, setRightTab] = useState<'none' | 'memory' | 'settings'>(
     initialContext?.initialTab === 'settings'
       ? 'settings'
@@ -415,9 +439,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         ? 'memory'
         : 'none'
   )
-  const [settingsTab, setSettingsTab] = useState<'providers' | 'agents' | 'policy'>('providers')
-  const [editingSessionId, setEditingSessionId] = useState<string | null>(null)
-  const [editingSessionTitle, setEditingSessionTitle] = useState('')
+  const [settingsTab, setSettingsTab] = useState<'providers' | 'agents' | 'policy' | 'deck'>(
+    initialContext?.initialSettingsTab ?? 'providers'
+  )
+  const [wmMode, setWmMode] = useState<LayoutMode>('agent-deck')
+  const [deckConfig, setDeckConfig] = useState<DeckConfig | null>(null)
 
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
   const [activeProviderId, setActiveProviderId] = useState('mock-demo')
@@ -520,8 +546,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   const refreshSessions = useCallback(async () => {
-    const list = await rpc.invoke<AgentSessionMeta[]>('agent.listSessions').catch(() => [])
+    const [list, wsList] = await Promise.all([
+      rpc.invoke<AgentSessionMeta[]>('agent.listSessions').catch(() => []),
+      rpc.invoke<AgentWorkspace[]>('agent.listWorkspaces').catch(() => []),
+    ])
     if (Array.isArray(list)) setSessions(list)
+    if (Array.isArray(wsList)) setWorkspaces(wsList)
     return Array.isArray(list) ? list : []
   }, [rpc])
 
@@ -558,7 +588,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   const refreshMeta = useCallback(async () => {
-    const [provList, activeProv, cfg, st, aprs, mcp, mems] = await Promise.all([
+    const [provList, activeProv, cfg, st, aprs, mcp, mems, wmSt, mergedCfg] = await Promise.all([
       rpc.invoke<LlmProviderConfig[]>('llm.listProviders').catch(() => []),
       rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').catch(() => null),
       rpc.invoke<AgentConfig>('agent.getConfig').catch(() => null),
@@ -566,7 +596,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       rpc.invoke<AgentApprovalRequest[]>('agent.listPendingApprovals').catch(() => []),
       rpc.invoke<McpServerHealth[]>('agent.getMcpHealth').catch(() => []),
       rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => []),
+      rpc.invoke<WindowManagerState>('wm.getState').catch(() => null),
+      rpc.invoke<MergedDeskConfig>('config.getMerged').catch(() => null),
     ])
+    if (wmSt?.mode) setWmMode(wmSt.mode)
+    if (mergedCfg?.deck) setDeckConfig(mergedCfg.deck)
     if (Array.isArray(provList)) setProviders(provList)
     if (activeProv) {
       setActiveProviderId(activeProv.id)
@@ -648,6 +682,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const unsubs = [
       rpc.on<AgentStatusSummary>('agent:status', (st) => {
         if (st) setAgentStatus(st)
+      }),
+      rpc.on<AgentWorkspace[]>('agent:workspaces-updated', (wsList) => {
+        if (Array.isArray(wsList)) setWorkspaces(wsList)
+      }),
+      rpc.on<WindowManagerState>('wm:state', (w) => {
+        if (w?.mode) setWmMode(w.mode)
       }),
       rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => {
         if (p) {
@@ -846,6 +886,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
     if (initialContext.initialTab === 'settings') {
       setRightTab('settings')
+      if (initialContext.initialSettingsTab) setSettingsTab(initialContext.initialSettingsTab)
       return
     }
     if (initialContext.initialTab === 'memory') {
@@ -933,12 +974,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         return
       }
       if (modelPickerOpen) return
+      if (isHome) return
       e.preventDefault()
       onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose, modalMode, reasoningPopoverOpen, policyPopoverOpen, modelPickerOpen])
+  }, [onClose, isHome, modalMode, reasoningPopoverOpen, policyPopoverOpen, modelPickerOpen])
 
   const acpRuntimeEntries = useMemo(
     () =>
@@ -1051,19 +1093,28 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const visibleApprovals = pendingApprovals.filter(
     (a) => !activeSessionId || a.sessionId === activeSessionId
   )
-  const filteredSessions = useMemo(() => {
-    const q = sessionSearch.trim().toLowerCase()
-    if (!q) return sessions
-    return sessions.filter(
-      (s) => s.title.toLowerCase().includes(q) || (s.lastPreview ?? '').toLowerCase().includes(q)
-    )
-  }, [sessions, sessionSearch])
+  const pendingApprovalSessionIds = useMemo(
+    () => new Set(pendingApprovals.map((a) => a.sessionId)),
+    [pendingApprovals]
+  )
 
-  const handleCreateSession = async () => {
+  const handleResizeSidebar = useCallback((w: number) => {
+    setSidebarWidth(w)
+    try {
+      window.localStorage.setItem('sa.agent.sidebarWidth', String(w))
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const handleCreateSession = async (workspaceId?: string) => {
     const runtimeId =
       composerTarget.providerKind === 'acp' ? composerTarget.providerId : 'builtin'
     const created = await rpc
-      .invoke<AgentSessionDetail>('agent.createSession', { runtimeId })
+      .invoke<AgentSessionDetail>('agent.createSession', {
+        runtimeId,
+        ...(workspaceId ? { workspaceId } : {}),
+      })
       .catch(() => null)
     if (created) {
       setDraft(null)
@@ -1073,6 +1124,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       await refreshSessions()
       requestAnimationFrame(() => textareaRef.current?.focus())
     }
+  }
+
+  const handleUpdateDeckConfig = async (partial: Partial<DeckConfig>) => {
+    setDeckConfig((prev) => (prev ? { ...prev, ...partial } : (partial as DeckConfig)))
+    await rpc.invoke('wm.updateDeckConfig', partial).catch(() => undefined)
+    const merged = await rpc.invoke<MergedDeskConfig>('config.getMerged').catch(() => null)
+    if (merged?.deck) setDeckConfig(merged.deck)
   }
 
   const handleApproval = async (approvalId: string, decision: AgentApprovalDecision) => {
@@ -1522,19 +1580,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const renderedMessages = activeSession?.messages ?? []
   const isBusy = Boolean(activeRunForSession || draft)
+  const activeWorkspace = activeSession?.workspaceId
+    ? workspaces.find((w) => w.id === activeSession.workspaceId) ?? null
+    : null
+  const deckDirs = getDeckDirections(deckState?.pagerSide ?? deckConfig?.pagerSide ?? 'right')
+  const enterKeyLabel = deckDirs.enterDir === 'r' ? 'Win+→' : 'Win+←'
 
-  return (
-    <div
-      className={`fixed inset-0 flex items-center justify-center p-5 ${motionClass(exiting, 'fade')}`}
-      style={{ zIndex: 1050, pointerEvents: exiting ? 'none' : undefined }}
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
-    >
-      <div
-        data-desk-panel
-        className={`relative w-full max-w-[1060px] h-[min(calc(var(--desk-overlay-vh,100vh)_*_0.82),760px)] flex flex-col overflow-hidden ${rightTab === 'settings' ? 'desk-surface-solid' : 'desk-material-strong'} ${motionClass(exiting, 'pop')}`}
-      >
+  const panelBody = (
+    <>
         {/* Header */}
         <header
           className="h-12 shrink-0 flex items-center gap-2 px-3"
@@ -1551,6 +1604,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
           <Bot size={17} style={{ color: 'var(--desk-accent)' }} className="shrink-0" />
           <span className="desk-title shrink-0">桌面智体</span>
+          {activeWorkspace && (
+            <span className="desk-chip shrink-0 flex items-center gap-1" title={activeWorkspace.rootPath || activeWorkspace.name}>
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ background: activeWorkspace.color || 'var(--desk-accent)' }}
+              />
+              {activeWorkspace.name}
+            </span>
+          )}
 
           {agentStatus.runningCount > 0 && (
             <span className="desk-chip shrink-0 flex items-center gap-1" style={{ color: 'var(--desk-accent)' }}>
@@ -1575,6 +1637,23 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
           <div className="flex-1" />
 
+          {isHome && onSwitchToDeck && (
+            <button
+              onClick={onSwitchToDeck}
+              className="desk-btn desk-btn-sm desk-pressable"
+              title={`切换到窗口翻页 (${enterKeyLabel})`}
+            >
+              {deckDirs.enterDir === 'l' && <ChevronLeft size={13} />}
+              <Layers size={13} style={{ color: 'var(--desk-accent)' }} />
+              <span>翻页</span>
+              {deckState && deckState.pages.length > 0 && (
+                <span className="desk-chip tabular-nums">{deckState.pages.length}</span>
+              )}
+              <kbd className="desk-kbd hidden lg:inline">{enterKeyLabel}</kbd>
+              {deckDirs.enterDir === 'r' && <ChevronRight size={13} />}
+            </button>
+          )}
+
           <button
             onClick={() => setRightTab((t) => (t === 'memory' ? 'none' : 'memory'))}
             className={`desk-btn desk-btn-sm desk-pressable ${rightTab === 'memory' ? 'desk-btn-primary' : 'desk-btn-ghost'}`}
@@ -1587,150 +1666,81 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           <button
             onClick={() => setRightTab((t) => (t === 'settings' ? 'none' : 'settings'))}
             className={`desk-btn desk-btn-sm desk-btn-icon desk-pressable ${rightTab === 'settings' ? 'desk-btn-primary' : 'desk-btn-ghost'}`}
-            title="智体策略、模型与 MCP 设置"
+            title="智体策略、模型与窗口翻页设置"
             aria-label="智体设置"
           >
             <Settings size={14} />
           </button>
 
-          <button
-            onClick={onClose}
-            className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-            title="关闭 (Esc) · 后台运行不会中止"
-            aria-label="关闭"
-          >
-            <X size={14} />
-          </button>
+          {!isHome && (
+            <button
+              onClick={onClose}
+              className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
+              title="关闭 (Esc) · 后台运行不会中止"
+              aria-label="关闭"
+            >
+              <X size={14} />
+            </button>
+          )}
         </header>
 
         {/* Main 3-column body */}
         <div className="flex-1 min-h-0 flex">
-          {/* Left: Session Drawer */}
+          {/* Left: Paseo-style Workspace Session Sidebar */}
           {drawerOpen && rightTab !== 'settings' && (
-            <aside
-              className="w-[220px] shrink-0 flex flex-col min-h-0"
-              style={{ borderRight: '1px solid var(--desk-separator)' }}
-            >
-              <div className="p-2 flex flex-col gap-1.5">
-                <button
-                  onClick={() => void handleCreateSession()}
-                  className="desk-btn desk-btn-sm desk-btn-primary w-full justify-center desk-pressable"
-                >
-                  <Plus size={13} /> 新建会话
-                </button>
-                <input
-                  value={sessionSearch}
-                  onChange={(e) => setSessionSearch(e.target.value)}
-                  placeholder="搜索会话..."
-                  className="desk-field h-7 text-[11.5px]"
-                />
-              </div>
-              <div className="flex-1 overflow-y-auto px-1.5 pb-2 flex flex-col gap-1">
-                {filteredSessions.map((ses) => {
-                  const selected = ses.id === activeSessionId
-                  const hasRun = agentStatus.activeRuns.some((r) => r.sessionId === ses.id)
-                  const isEditing = editingSessionId === ses.id
-                  return (
-                    <div
-                      key={ses.id}
-                      onClick={() => {
-                        if (!isEditing) {
-                          setDraft(null)
-                          setErrorBanner(null)
-                          void loadSession(ses.id)
-                        }
-                      }}
-                      className="group rounded-lg px-2.5 py-2 cursor-pointer text-[12px] flex flex-col gap-0.5"
-                      style={{
-                        background: selected ? 'var(--desk-accent-soft)' : 'transparent',
-                        border: selected
-                          ? '1px solid var(--desk-border-active)'
-                          : '1px solid transparent',
-                      }}
-                    >
-                      <div className="flex items-center gap-1 min-w-0">
-                        {ses.pinned && <Pin size={10} style={{ color: 'var(--desk-accent)' }} className="shrink-0" />}
-                        {hasRun && <Loader2 size={10} className="animate-spin shrink-0" style={{ color: 'var(--desk-accent)' }} />}
-                        {isEditing ? (
-                          <input
-                            value={editingSessionTitle}
-                            autoFocus
-                            onChange={(e) => setEditingSessionTitle(e.target.value)}
-                            onBlur={() => {
-                              setEditingSessionId(null)
-                              void rpc
-                                .invoke('agent.renameSession', ses.id, editingSessionTitle)
-                                .then(() => refreshSessions())
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                setEditingSessionId(null)
-                                void rpc
-                                  .invoke('agent.renameSession', ses.id, editingSessionTitle)
-                                  .then(() => refreshSessions())
-                              } else if (e.key === 'Escape') {
-                                e.stopPropagation()
-                                setEditingSessionId(null)
-                              }
-                            }}
-                            onClick={(e) => e.stopPropagation()}
-                            className="desk-field h-5 text-[11px] flex-1 min-w-0 px-1"
-                          />
-                        ) : (
-                          <span className="font-medium truncate flex-1">{ses.title}</span>
-                        )}
-                      </div>
-                      <div className="flex items-center justify-between gap-1 text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                        <span className="truncate">{ses.lastPreview || `${ses.messageCount} 条消息`}</span>
-                        <div className="hidden group-hover:flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            title={ses.pinned ? '取消置顶' : '置顶'}
-                            onClick={() => void rpc.invoke('agent.pinSession', ses.id, !ses.pinned).then(() => refreshSessions())}
-                            className="p-0.5 rounded hover:opacity-100 opacity-75 cursor-pointer"
-                          >
-                            <Pin size={10} />
-                          </button>
-                          <button
-                            title="重命名"
-                            onClick={() => {
-                              setEditingSessionId(ses.id)
-                              setEditingSessionTitle(ses.title)
-                            }}
-                            className="p-0.5 rounded hover:opacity-100 opacity-75 cursor-pointer"
-                          >
-                            <Pencil size={10} />
-                          </button>
-                          <button
-                            title="删除会话"
-                            onClick={() => {
-                              void rpc.invoke('agent.deleteSession', ses.id).then(async () => {
-                                const rest = await refreshSessions()
-                                if (activeSessionId === ses.id) {
-                                  if (rest.length > 0) await loadSession(rest[0].id)
-                                  else {
-                                    setActiveSessionId(null)
-                                    setActiveSession(null)
-                                  }
-                                }
-                              })
-                            }}
-                            className="p-0.5 rounded hover:opacity-100 opacity-75 cursor-pointer"
-                            style={{ color: 'var(--desk-danger)' }}
-                          >
-                            <Trash2 size={10} />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })}
-                {filteredSessions.length === 0 && (
-                  <div className="text-[11px] text-center py-6" style={{ color: 'var(--desk-text-secondary)' }}>
-                    暂无会话
-                  </div>
-                )}
-              </div>
-            </aside>
+            <WorkspaceSidebar
+              workspaces={workspaces}
+              sessions={sessions}
+              activeSessionId={activeSessionId}
+              agentStatus={agentStatus}
+              pendingApprovalSessionIds={pendingApprovalSessionIds}
+              width={sidebarWidth}
+              onResizeWidth={handleResizeSidebar}
+              onSelectSession={(id) => {
+                setDraft(null)
+                setErrorBanner(null)
+                void loadSession(id)
+              }}
+              onCreateSession={(wsId) => void handleCreateSession(wsId)}
+              onPinSession={(id, pinned) => {
+                void rpc.invoke('agent.pinSession', id, pinned).then(() => refreshSessions())
+              }}
+              onRenameSession={(id, title) => {
+                void rpc.invoke('agent.renameSession', id, title).then(() => refreshSessions())
+              }}
+              onMoveSession={(id, wsId) => {
+                void rpc.invoke('agent.moveSessionToWorkspace', id, wsId).then(async () => {
+                  await refreshSessions()
+                  if (activeSessionId === id) await loadSession(id)
+                })
+              }}
+              onDeleteSession={(id) => {
+                void rpc.invoke('agent.deleteSession', id).then(async () => {
+                  const rest = await refreshSessions()
+                  if (activeSessionId === id) {
+                    if (rest.length > 0) await loadSession(rest[0].id)
+                    else {
+                      setActiveSessionId(null)
+                      setActiveSession(null)
+                    }
+                  }
+                })
+              }}
+              onCreateWorkspace={async (input) => {
+                await rpc.invoke('agent.createWorkspace', input)
+                await refreshSessions()
+              }}
+              onUpdateWorkspace={(id, patch) => {
+                void rpc.invoke('agent.updateWorkspace', id, patch).then(() => refreshSessions())
+              }}
+              onDeleteWorkspace={(id) => {
+                void rpc.invoke('agent.deleteWorkspace', id).then(() => refreshSessions())
+              }}
+              onPickDirectory={() => rpc.invoke<string | null>('agent.pickDirectory').catch(() => null)}
+              onOpenPath={(dir) => {
+                void rpc.invoke('os.openPath', dir).catch(() => undefined)
+              }}
+            />
           )}
 
           {/* Center: Settings Workspace OR Conversation + Approval + Composer */}
@@ -1761,6 +1771,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     className="desk-segmented-item text-[12px]"
                   >
                     审批与 MCP
+                  </button>
+                  <button
+                    data-active={settingsTab === 'deck'}
+                    onClick={() => setSettingsTab('deck')}
+                    className="desk-segmented-item text-[12px]"
+                  >
+                    窗口与翻页
                   </button>
                 </div>
                 <button
@@ -2152,6 +2169,168 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     </div>
                   )
                 })()}
+
+                {settingsTab === 'deck' && (
+                  <div className="flex flex-col gap-3 max-w-[640px]">
+                    <div className="flex flex-col gap-1.5">
+                      <div className="font-semibold">外部窗口模式</div>
+                      <div className="desk-segmented w-full flex-wrap" role="group" aria-label="外部窗口模式">
+                        {(
+                          [
+                            { id: 'agent-deck', label: '智体翻页' },
+                            { id: 'tiling', label: 'Dwindle 平铺' },
+                            { id: 'free', label: '自由窗口' },
+                            { id: 'grid', label: '网格布局' },
+                            { id: 'monocle', label: '单窗堆叠' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            data-active={wmMode === opt.id}
+                            onClick={() => {
+                              setWmMode(opt.id)
+                              void rpc.invoke('wm.setMode', opt.id).catch(() => undefined)
+                            }}
+                            className="desk-segmented-item flex-1 justify-center text-[11.5px]"
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                        仅在 Dwindle 平铺模式下显示窗口焦点框并禁用 Alt+Tab；其他模式（含智体翻页）自动隐藏焦点框。
+                      </div>
+                    </div>
+
+                    <div className="desk-card p-3 flex flex-col gap-3">
+                      <div className="font-semibold">智体翻页（agent-deck）设置</div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <div className="text-[12px] font-medium">翻页区域方向</div>
+                          <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                            决定按 Win+→ 还是 Win+← 进入翻页区（主页向反方向抽屉收起并露边）
+                          </div>
+                        </div>
+                        <div className="desk-segmented shrink-0">
+                          <button
+                            data-active={(deckConfig?.pagerSide ?? 'right') === 'right'}
+                            onClick={() => void handleUpdateDeckConfig({ pagerSide: 'right' })}
+                            className="desk-segmented-item text-[11px]"
+                          >
+                            右侧 (Win+→)
+                          </button>
+                          <button
+                            data-active={deckConfig?.pagerSide === 'left'}
+                            onClick={() => void handleUpdateDeckConfig({ pagerSide: 'left' })}
+                            className="desk-segmented-item text-[11px]"
+                          >
+                            左侧 (Win+←)
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <div className="text-[12px] font-medium">放大态再次按 Win+左右键</div>
+                          <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                            默认 1 步恢复为堆叠页面并直接翻到相邻页
+                          </div>
+                        </div>
+                        <div className="desk-segmented shrink-0">
+                          <button
+                            data-active={(deckConfig?.expandedArrowBehavior ?? 'restore-and-step') === 'restore-and-step'}
+                            onClick={() => void handleUpdateDeckConfig({ expandedArrowBehavior: 'restore-and-step' })}
+                            className="desk-segmented-item text-[11px]"
+                          >
+                            恢复并翻页
+                          </button>
+                          <button
+                            data-active={deckConfig?.expandedArrowBehavior === 'restore-only'}
+                            onClick={() => void handleUpdateDeckConfig({ expandedArrowBehavior: 'restore-only' })}
+                            className="desk-segmented-item text-[11px]"
+                          >
+                            仅恢复卡片
+                          </button>
+                        </div>
+                      </div>
+
+                      <label className="flex items-center justify-between gap-3">
+                        <span className="text-[12px]">露边宽度 ({deckConfig?.peekWidthDip ?? 48}px)</span>
+                        <input
+                          type="range"
+                          min={24}
+                          max={96}
+                          step={4}
+                          value={deckConfig?.peekWidthDip ?? 48}
+                          onChange={(e) => void handleUpdateDeckConfig({ peekWidthDip: Number(e.target.value) })}
+                          className="w-44"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between gap-3">
+                        <span className="text-[12px]">两侧可见堆叠层数 ({deckConfig?.maxVisibleStackDepth ?? 2})</span>
+                        <input
+                          type="range"
+                          min={1}
+                          max={4}
+                          step={1}
+                          value={deckConfig?.maxVisibleStackDepth ?? 2}
+                          onChange={(e) => void handleUpdateDeckConfig({ maxVisibleStackDepth: Number(e.target.value) })}
+                          className="w-44"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between gap-3">
+                        <span className="text-[12px]">前台卡片宽度占比 ({Math.round((deckConfig?.activePageWidthRatio ?? 0.76) * 100)}%)</span>
+                        <input
+                          type="range"
+                          min={55}
+                          max={92}
+                          step={1}
+                          value={Math.round((deckConfig?.activePageWidthRatio ?? 0.76) * 100)}
+                          onChange={(e) => void handleUpdateDeckConfig({ activePageWidthRatio: Number(e.target.value) / 100 })}
+                          className="w-44"
+                        />
+                      </label>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-[12px]">主页态新开窗口行为</span>
+                        <select
+                          value={deckConfig?.onNewWindowInHome ?? 'enter-deck'}
+                          onChange={(e) =>
+                            void handleUpdateDeckConfig({
+                              onNewWindowInHome: e.target.value as DeckConfig['onNewWindowInHome'],
+                            })
+                          }
+                          className="desk-field h-7 text-[11.5px] w-44 py-0"
+                        >
+                          <option value="enter-deck">自动切到翻页区</option>
+                          <option value="enter-expanded">直接放大新窗口</option>
+                          <option value="stay-home">留在智体主页</option>
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-[12px]">返回主页后记住上次页码</span>
+                        <PillSwitch
+                          checked={deckConfig?.rememberLastPage !== false}
+                          onChange={(v) => void handleUpdateDeckConfig({ rememberLastPage: v })}
+                          ariaLabel="记住上次页码"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-[12px]">翻页态显示底部页码指示条</span>
+                        <PillSwitch
+                          checked={deckConfig?.showDeckHud !== false}
+                          onChange={(v) => void handleUpdateDeckConfig({ showDeckHud: v })}
+                          ariaLabel="显示底部 Deck HUD"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {settingsTab === 'policy' && (
                   <div className="flex flex-col gap-3 max-w-[600px]">
@@ -3323,6 +3502,30 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           </div>
         </div>
       )}
+    </>
+  )
+
+  if (isHome) {
+    return (
+      <div className="relative w-full h-full flex flex-col overflow-hidden" style={{ color: 'var(--desk-text-primary)' }}>
+        {panelBody}
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className={`fixed inset-0 flex items-center justify-center p-5 ${motionClass(exiting, 'fade')}`}
+      style={{ zIndex: 1050, pointerEvents: exiting ? 'none' : undefined }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div
+        data-desk-panel
+        className={`relative w-full max-w-[1060px] h-[min(calc(var(--desk-overlay-vh,100vh)_*_0.82),760px)] flex flex-col overflow-hidden ${rightTab === 'settings' ? 'desk-surface-solid' : 'desk-material-strong'} ${motionClass(exiting, 'pop')}`}
+      >
+        {panelBody}
       </div>
     </div>
   )

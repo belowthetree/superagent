@@ -7,6 +7,7 @@ import type {
   AgentSessionDetail,
   AgentSessionMessage,
   AgentSessionMeta,
+  AgentWorkspace,
   LlmMessage,
 } from '@superagent/shared'
 
@@ -96,6 +97,7 @@ export class AgentSessionStore {
   readonly sessionsDir: string
   readonly indexPath: string
   readonly memoryPath: string
+  readonly workspacesPath: string
 
   private writeTail: Promise<unknown> = Promise.resolve()
 
@@ -104,6 +106,7 @@ export class AgentSessionStore {
     this.sessionsDir = path.join(this.agentDir, 'sessions')
     this.indexPath = path.join(this.sessionsDir, 'index.json')
     this.memoryPath = path.join(this.agentDir, 'memory.json')
+    this.workspacesPath = path.join(this.agentDir, 'workspaces.json')
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -147,6 +150,8 @@ export class AgentSessionStore {
       title: detail.title,
       pinned: detail.pinned,
       runtimeId: detail.runtimeId,
+      ...(detail.workspaceId ? { workspaceId: detail.workspaceId } : {}),
+      ...(detail.unread ? { unread: true } : {}),
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
       messageCount: detail.messages.filter((m) => m.kind !== 'summary').length,
@@ -188,7 +193,11 @@ export class AgentSessionStore {
     }
   }
 
-  async createSession(opts?: { title?: string; runtimeId?: string }): Promise<AgentSessionDetail> {
+  async createSession(opts?: {
+    title?: string
+    runtimeId?: string
+    workspaceId?: string
+  }): Promise<AgentSessionDetail> {
     return this.enqueue(async () => {
       const now = Date.now()
       const id = `ses-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`
@@ -197,6 +206,7 @@ export class AgentSessionStore {
         title: opts?.title?.trim() || '新对话',
         pinned: false,
         runtimeId: opts?.runtimeId || 'builtin',
+        ...(opts?.workspaceId ? { workspaceId: opts.workspaceId } : {}),
         createdAt: now,
         updatedAt: now,
         messageCount: 0,
@@ -263,6 +273,180 @@ export class AgentSessionStore {
       detail.updatedAt = Date.now()
       await this.writeSessionUnlocked(detail)
       return this.extractMeta(detail)
+    })
+  }
+
+  async moveSessionToWorkspace(
+    sessionId: string,
+    workspaceId: string | null
+  ): Promise<AgentSessionMeta | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      if (workspaceId && workspaceId.trim()) {
+        detail.workspaceId = workspaceId.trim()
+      } else {
+        delete detail.workspaceId
+      }
+      detail.updatedAt = Date.now()
+      await this.writeSessionUnlocked(detail)
+      return this.extractMeta(detail)
+    })
+  }
+
+  async markSessionUnread(sessionId: string, unread: boolean): Promise<AgentSessionMeta | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      if (unread) detail.unread = true
+      else delete detail.unread
+      await this.writeSessionUnlocked(detail)
+      return this.extractMeta(detail)
+    })
+  }
+
+  // ---- Local Workspaces (`userdata/agent/workspaces.json`) ----
+
+  private async readWorkspacesUnlocked(): Promise<AgentWorkspace[]> {
+    try {
+      const raw = await fsp.readFile(this.workspacesPath, 'utf8')
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? (parsed as AgentWorkspace[]) : []
+    } catch {
+      return []
+    }
+  }
+
+  private async writeWorkspacesUnlocked(list: AgentWorkspace[]): Promise<void> {
+    const sorted = [...list].sort((a, b) => {
+      const ao = a.sortOrder ?? Number.MAX_SAFE_INTEGER
+      const bo = b.sortOrder ?? Number.MAX_SAFE_INTEGER
+      if (ao !== bo) return ao - bo
+      return a.createdAt - b.createdAt
+    })
+    await writeAtomic(this.workspacesPath, JSON.stringify(sorted, null, 2))
+  }
+
+  async listWorkspaces(): Promise<AgentWorkspace[]> {
+    const list = await this.readWorkspacesUnlocked()
+    return [...list].sort((a, b) => {
+      const ao = a.sortOrder ?? Number.MAX_SAFE_INTEGER
+      const bo = b.sortOrder ?? Number.MAX_SAFE_INTEGER
+      if (ao !== bo) return ao - bo
+      return a.createdAt - b.createdAt
+    })
+  }
+
+  async getWorkspace(id: string): Promise<AgentWorkspace | null> {
+    const list = await this.readWorkspacesUnlocked()
+    return list.find((w) => w.id === id) ?? null
+  }
+
+  async createWorkspace(input: {
+    name: string
+    rootPath?: string
+    color?: string
+    defaultRuntimeId?: string
+    defaultModelId?: string
+  }): Promise<AgentWorkspace> {
+    return this.enqueue(async () => {
+      const name = input.name.trim()
+      if (!name) throw new Error('工作区名称不能为空')
+      const list = await this.readWorkspacesUnlocked()
+      const now = Date.now()
+      const ws: AgentWorkspace = {
+        id: `ws-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+        name,
+        ...(input.rootPath?.trim() ? { rootPath: input.rootPath.trim() } : {}),
+        ...(input.color?.trim() ? { color: input.color.trim() } : {}),
+        ...(input.defaultRuntimeId?.trim() ? { defaultRuntimeId: input.defaultRuntimeId.trim() } : {}),
+        ...(input.defaultModelId?.trim() ? { defaultModelId: input.defaultModelId.trim() } : {}),
+        collapsed: false,
+        sortOrder: list.length,
+        createdAt: now,
+        updatedAt: now,
+      }
+      list.push(ws)
+      await this.writeWorkspacesUnlocked(list)
+      return ws
+    })
+  }
+
+  async updateWorkspace(
+    id: string,
+    patch: Partial<
+      Pick<
+        AgentWorkspace,
+        'name' | 'rootPath' | 'color' | 'defaultRuntimeId' | 'defaultModelId' | 'collapsed' | 'sortOrder'
+      >
+    >
+  ): Promise<AgentWorkspace | null> {
+    return this.enqueue(async () => {
+      const list = await this.readWorkspacesUnlocked()
+      const target = list.find((w) => w.id === id)
+      if (!target) return null
+      if (patch.name !== undefined) {
+        const clean = patch.name.trim()
+        if (!clean) throw new Error('工作区名称不能为空')
+        target.name = clean
+      }
+      if (patch.rootPath !== undefined) {
+        if (patch.rootPath.trim()) target.rootPath = patch.rootPath.trim()
+        else delete target.rootPath
+      }
+      if (patch.color !== undefined) {
+        if (patch.color.trim()) target.color = patch.color.trim()
+        else delete target.color
+      }
+      if (patch.defaultRuntimeId !== undefined) {
+        if (patch.defaultRuntimeId.trim()) target.defaultRuntimeId = patch.defaultRuntimeId.trim()
+        else delete target.defaultRuntimeId
+      }
+      if (patch.defaultModelId !== undefined) {
+        if (patch.defaultModelId.trim()) target.defaultModelId = patch.defaultModelId.trim()
+        else delete target.defaultModelId
+      }
+      if (patch.collapsed !== undefined) target.collapsed = Boolean(patch.collapsed)
+      if (patch.sortOrder !== undefined && Number.isFinite(patch.sortOrder)) {
+        target.sortOrder = patch.sortOrder
+      }
+      target.updatedAt = Date.now()
+      await this.writeWorkspacesUnlocked(list)
+      return target
+    })
+  }
+
+  async deleteWorkspace(id: string, opts?: { deleteSessions?: boolean }): Promise<boolean> {
+    return this.enqueue(async () => {
+      const list = await this.readWorkspacesUnlocked()
+      const next = list.filter((w) => w.id !== id)
+      if (next.length === list.length) return false
+      await this.writeWorkspacesUnlocked(next)
+
+      const index = await this.readIndex()
+      let indexChanged = false
+      const nextIndex: AgentSessionMeta[] = []
+      for (const meta of index) {
+        if (meta.workspaceId !== id) {
+          nextIndex.push(meta)
+          continue
+        }
+        indexChanged = true
+        if (opts?.deleteSessions) {
+          await fsp.rm(this.sessionFile(meta.id), { force: true }).catch(() => undefined)
+        } else {
+          const detail = await this.getSession(meta.id)
+          if (detail) {
+            delete detail.workspaceId
+            await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+            nextIndex.push(this.extractMeta(detail))
+          }
+        }
+      }
+      if (indexChanged) {
+        await this.writeIndex(nextIndex)
+      }
+      return true
     })
   }
 

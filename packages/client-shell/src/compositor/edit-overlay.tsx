@@ -152,7 +152,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
       .invoke<Array<{ id: string; label: string }>>('wm.listStrategies')
       .then((list) => {
         if (!cancelled && Array.isArray(list) && list.length > 0) {
-          setLayoutModes(list)
+          setLayoutModes(list.filter((item) => item.id !== 'agent-deck'))
         }
       })
       .catch(() => undefined)

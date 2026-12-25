@@ -6,6 +6,7 @@ function resolveWindowRole(): WindowRole {
   const hash = (loc?.hash || '').replace(/^#\/?/, '').toLowerCase()
   if (hash.startsWith('topbar')) return 'topbar'
   if (hash.startsWith('overlay')) return 'overlay'
+  if (hash.startsWith('agent-home')) return 'agent-home'
   if (hash.startsWith('recovery')) return 'recovery'
   return 'desktop'
 }

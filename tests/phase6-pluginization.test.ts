@@ -312,12 +312,22 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
     await registerBuiltinHostPlugins(ctx)
 
     const wm = ctx.get('wm')!
+    await wm.setMode('tiling')
     const focusSpy = vi.spyOn(osBridge, 'getFocusedWindowFrame').mockReturnValue({
       hwnd: '0xabc',
       title: 'Test Window',
       rectPx: { x: 100, y: 100, w: 500, h: 400 },
       isMaximized: false,
     })
+
+    // Non-tiling modes suppress the focus border completely.
+    for (const nonTiling of ['free', 'grid', 'monocle', 'agent-deck'] as const) {
+      await wm.setMode(nonTiling)
+      wm.refreshFocusBorder()
+      expect(wm.getFocusBorder().active).toBe(false)
+    }
+
+    await wm.setMode('tiling')
 
     // Suspend simulates Panic Hatch: clears state without permanently disposing
     wm.suspend()

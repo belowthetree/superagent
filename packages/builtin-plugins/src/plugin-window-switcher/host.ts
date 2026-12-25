@@ -26,7 +26,11 @@ export class WindowSwitcherService extends Service implements WindowSwitcherServ
       listWindows: () => ctx.osBridge.listOpenWindowsEnriched(),
       listWindowsSync: () => ctx.osBridge.listOpenWindowsFast(),
       hydrateIcons: (wins) => ctx.osBridge.hydrateWindowIcons(wins),
-      focusWindow: (hwnd) => ctx.osBridge.focusWindow(hwnd),
+      focusWindow: (hwnd) => {
+        const wm = ctx.get('wm')
+        if (wm) return wm.activateWindow(hwnd)
+        return ctx.osBridge.focusWindow(hwnd)
+      },
       closeWindow: (hwnd) => ctx.osBridge.closeWindow(hwnd),
       setOverlayVisible: (visible, mode) =>
         ctx.hostDeps.toggleOverlayView?.(visible ? 'switcher' : null, undefined, {

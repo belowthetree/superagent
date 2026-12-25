@@ -30,6 +30,7 @@ interface ElectronOsDeps {
   clipboard?: Electron.Clipboard
   shell?: Electron.Shell
   app?: Electron.App
+  dialog?: Electron.Dialog
 }
 
 export type AltTabHookEvent =
@@ -262,6 +263,7 @@ const SWP_NOSIZE = 0x0001
 const SWP_NOMOVE = 0x0002
 const SWP_NOZORDER = 0x0004
 const SWP_NOACTIVATE = 0x0010
+const HWND_TOP = 0
 const HWND_BOTTOM = 1
 const HWND_TOPMOST = -1
 const SMTO_NORMAL = 0x0000
@@ -330,6 +332,7 @@ const IGNORED_WINDOW_TITLES = new Set([
   'superagent Desktop',
   'superagent TopBar',
   'superagent Overlay',
+  'superagent AgentHome',
   'superagent Recovery',
 ])
 
@@ -396,6 +399,7 @@ export class OSBridgeService extends Service {
   private readonly displaySnapshotState: { displays: DisplayMetrics[] } = { displays: [] }
   private readonly winDState: { enabled: boolean } = { enabled: true }
   private readonly tilingWinState: { enabled: boolean } = { enabled: false }
+  private readonly winArrowState: { enabled: boolean } = { enabled: false }
   private readonly mruState: { order: string[]; minimized: Set<string> } = {
     order: [],
     minimized: new Set(),
@@ -744,6 +748,21 @@ export class OSBridgeService extends Service {
     gw.expose('os.getDesktopAttachStatus', () => this.getDesktopAttachStatus())
     gw.expose('clipboard.readText', () => this.readClipboard())
     gw.expose('clipboard.writeText', (text: string) => this.writeClipboard(text))
+  }
+
+  async pickDirectory(): Promise<string | null> {
+    const dlg = this.electronDeps.dialog
+    if (!dlg) return null
+    try {
+      const res = await dlg.showOpenDialog({
+        title: '选择工作区目录',
+        properties: ['openDirectory', 'createDirectory'],
+      })
+      if (res.canceled || res.filePaths.length === 0) return null
+      return res.filePaths[0] ?? null
+    } catch {
+      return null
+    }
   }
 
   registerHotkey(accelerator: string, handler: () => void): () => void {
@@ -2284,6 +2303,128 @@ export class OSBridgeService extends Service {
     return { applied, failed }
   }
 
+  /**
+   * Atomically positions and Z-orders a stack of windows from front (index 0) to back.
+   * Passing `insertAfterHwnd` keeps the entire stack tucked cleanly behind that window
+   * (e.g. `agentHomeWindow` during home-to-deck pre-staging).
+   */
+  applyWindowStackBatch(
+    orderedPlacements: Array<{ hwnd: string; rect: SimpleRect }>,
+    insertAfterHwnd?: string | null
+  ): { applied: string[]; failed: string[] } {
+    const applied: string[] = []
+    const failed: string[] = []
+    const w32 = this.loadWin32()
+    if (!w32 || orderedPlacements.length === 0) return { applied, failed }
+
+    const resolved = orderedPlacements.map((p) => {
+      const hwnd = BigInt(p.hwnd)
+      try {
+        if (w32.IsZoomed(hwnd) || w32.IsIconic(hwnd)) {
+          w32.ShowWindow(hwnd, SW_RESTORE)
+        }
+      } catch {
+        // ignore restore probe errors
+      }
+      return {
+        hwndStr: p.hwnd,
+        hwnd,
+        rect: this.computeCompensatedRect(w32, hwnd, p.rect),
+      }
+    })
+
+    const initialInsertAfter =
+      insertAfterHwnd && insertAfterHwnd !== '0' ? BigInt(insertAfterHwnd) : BigInt(HWND_TOP)
+
+    let hdwp = 0n
+    try {
+      hdwp = BigInt(w32.BeginDeferWindowPos(resolved.length))
+    } catch {
+      hdwp = 0n
+    }
+
+    if (hdwp !== 0n) {
+      let cur = hdwp
+      let prevAfter = initialInsertAfter
+      let allDeferred = true
+      for (const item of resolved) {
+        try {
+          const next = BigInt(
+            w32.DeferWindowPos(
+              cur,
+              item.hwnd,
+              prevAfter,
+              item.rect.x,
+              item.rect.y,
+              item.rect.w,
+              item.rect.h,
+              SWP_NOACTIVATE
+            )
+          )
+          if (next === 0n) {
+            allDeferred = false
+            break
+          }
+          cur = next
+          prevAfter = item.hwnd
+        } catch {
+          allDeferred = false
+          break
+        }
+      }
+      if (allDeferred) {
+        const committed = Boolean(w32.EndDeferWindowPos(cur))
+        if (committed) {
+          for (const item of resolved) applied.push(item.hwndStr)
+          return { applied, failed }
+        }
+      }
+    }
+
+    // Fallback: apply front-to-back individually so elevated windows cannot block the stack.
+    let prevAfter = initialInsertAfter
+    for (const item of resolved) {
+      try {
+        const ok = Boolean(
+          w32.SetWindowPos(
+            item.hwnd,
+            prevAfter,
+            item.rect.x,
+            item.rect.y,
+            item.rect.w,
+            item.rect.h,
+            SWP_NOACTIVATE
+          )
+        )
+        if (ok) {
+          applied.push(item.hwndStr)
+          prevAfter = item.hwnd
+        } else {
+          failed.push(item.hwndStr)
+        }
+      } catch {
+        failed.push(item.hwndStr)
+      }
+    }
+    return { applied, failed }
+  }
+
+  raiseWindowNonTopmost(win: Electron.BrowserWindow, rectPx?: SimpleRect): boolean {
+    const w32 = this.loadWin32()
+    if (!w32 || win.isDestroyed()) return false
+    try {
+      const hwnd = this.readHwnd(win)
+      if (rectPx) {
+        return Boolean(
+          w32.SetWindowPos(hwnd, HWND_TOP, rectPx.x, rectPx.y, rectPx.w, rectPx.h, SWP_NOACTIVATE)
+        )
+      }
+      return Boolean(w32.SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+    } catch {
+      return false
+    }
+  }
+
   resolveRootOwnerHwnd(hwnd: bigint): bigint {
     const w32 = this.loadWin32()
     if (!w32?.GetAncestor || hwnd === 0n) return hwnd
@@ -2795,6 +2936,7 @@ export class OSBridgeService extends Service {
   private syncHookAuxiliaryState(): void {
     this.sendHookCmd(this.winDState.enabled ? 'wind-resume' : 'wind-pause')
     this.sendHookCmd(this.tilingWinState.enabled ? 'tiling-resume' : 'tiling-pause')
+    this.sendHookCmd(this.winArrowState.enabled ? 'winarrow-resume' : 'winarrow-pause')
     this.sendHookCmd('appbar-clear')
     for (const entry of this.appBarState.entries.values()) {
       if (entry.registeredHwnd !== 0n) {
@@ -2832,10 +2974,24 @@ export class OSBridgeService extends Service {
     this.sendHookCmd(enabled ? 'tiling-resume' : 'tiling-pause')
   }
 
+  isWinArrowHotkeysEnabled(): boolean {
+    return this.winArrowState.enabled
+  }
+
+  setWinArrowHotkeysEnabled(enabled: boolean): void {
+    this.winArrowState.enabled = enabled
+    this.sendHookCmd(enabled ? 'winarrow-resume' : 'winarrow-pause')
+  }
+
   startAltTabHook(
     binaryPath: string,
     onEvent: (ev: AltTabHookEvent) => void,
-    options?: { pauseAltTab?: boolean; pauseWinD?: boolean; enableTilingWin?: boolean }
+    options?: {
+      pauseAltTab?: boolean
+      pauseWinD?: boolean
+      enableTilingWin?: boolean
+      enableWinArrow?: boolean
+    }
   ): AltTabHookStatus {
     this.hookState.binaryPath = binaryPath
     this.hookState.onEvent = onEvent
@@ -2843,6 +2999,9 @@ export class OSBridgeService extends Service {
     this.winDState.enabled = !options?.pauseWinD
     if (options?.enableTilingWin !== undefined) {
       this.tilingWinState.enabled = Boolean(options.enableTilingWin)
+    }
+    if (options?.enableWinArrow !== undefined) {
+      this.winArrowState.enabled = Boolean(options.enableWinArrow)
     }
 
     if (process.platform !== 'win32') {

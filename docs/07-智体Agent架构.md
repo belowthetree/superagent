@@ -178,11 +178,14 @@ Tier 1/2 插件（含 `.deskp` v2 Bundle）可在 `manifest` 中可选声明 `ag
 
 ```text
 userdata/agent/
+├── workspaces.json         # （规划）本地工作区定义与侧栏折叠态（见 08-智体翻页窗口模式.md）
 ├── sessions/
-│   ├── index.json          # 会话元数据索引（id / title / pinned / runtimeId / updatedAt / messageCount）
+│   ├── index.json          # 会话元数据索引（id / title / pinned / runtimeId / workspaceId? / updatedAt / messageCount）
 │   └── <sessionId>.json    # 完整消息历史、工具调用摘要、压缩检查点与审批记录
 └── memory.json             # 结构化透明长期记忆（id / text / tags / source / createdAt）
 ```
+
+> 工作区 `workspaces.json` 与 `agent-deck` 模式下 Paseo 风格按工作区折叠分组的会话侧栏设计详见 [`08-智体翻页窗口模式.md`](./08-智体翻页窗口模式.md)。
 
 ### 2. 多会话管理
 - 支持新建、切换、搜索、重命名、置顶与删除会话；重新唤出对话视图默认恢复最近活跃会话。
@@ -235,8 +238,8 @@ export interface AgentRuntimeAdapter {
 
 ## 七、 交互 UI、配置契约与逃生舱边界
 
-### 1. 统一对话界面（运行于 `overlayWindow[activeDisplayId]`）
-- 遵循 [`06-多显示器屏幕支持.md`](./06-多显示器屏幕支持.md) 的活跃屏定位规则（默认 `cursor` 所在屏）。
+### 1. 统一对话界面（运行于 `overlayWindow[activeDisplayId]`，规划在 `agent-deck` 下复用至常驻 `agentHomeWindow`）
+- 遵循 [`06-多显示器屏幕支持.md`](./06-多显示器屏幕支持.md) 的活跃屏定位规则（默认 `focused-window`，无有效焦点窗口时回落至光标所在屏）；在规划的 `agent-deck` 模式下，将抽出共享 `AgentWorkbench` 内核直接承载于常驻 `agentHomeWindow`，使 `Alt + A` 与 Spotlight `Ctrl + Enter` 不再叠开重复模态浮层（详见 [`08-智体翻页窗口模式.md`](./08-智体翻页窗口模式.md)）。
 - 核心元素：流式 Markdown / 代码块渲染、可折叠工具调用卡片（参数/耗时/截断输出）、内联权限审批卡片、停止生成按钮、会话抽屉/切换器、Runtime 与模型快速选择器、长期记忆管理入口。
 
 ### 2. `desk.patch.yml` 配置契约（`agent` 段）

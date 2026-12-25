@@ -7,8 +7,8 @@ import {
   extractDefaultProps,
   findFreeRect,
   snapRectToGrid,
+  type CanvasLayoutMode,
   type DeskPluginManifest,
-  type LayoutMode,
   type PluginRect,
   type PluginRuntimeState,
   type SceneGraph,
@@ -329,7 +329,7 @@ export function useCompositorStore(
   )
 
   const setLayoutMode = useCallback(
-    (mode: LayoutMode) => {
+    (mode: CanvasLayoutMode) => {
       mutateScene((prev) => {
         const viewport = { w: window.innerWidth, h: window.innerHeight }
         if (mode === 'tiling') {

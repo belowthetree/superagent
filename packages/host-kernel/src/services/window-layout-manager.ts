@@ -1,12 +1,20 @@
 import {
   DwindleTree,
+  computeDeckLayoutPx,
   computeGridWindowRects,
   computeGridZones,
   computeMonocleRects,
   findAdjacentDisplay,
   findDisplayAtPointPx,
   findSnapZoneAtPoint,
+  getDeckDirections,
   isDisplayManaged,
+  normalizeDeckConfig,
+  reduceDeckNavigation,
+  type DeckConfig,
+  type DeckPageInfo,
+  type DeckPhase,
+  type DeckState,
   type DisplayMetrics,
   type DwindleConfig,
   type DwindleSnapshot,
@@ -36,22 +44,41 @@ export interface LayoutStrategy {
 export interface WindowLayoutManagerDeps {
   listWindows: () => OsWindowInfo[]
   applyBatch: (placements: Array<{ hwnd: string; rect: SimpleRect }>) => { applied: string[]; failed: string[] }
+  applyStackBatch?: (
+    orderedPlacements: Array<{ hwnd: string; rect: SimpleRect }>,
+    insertAfterHwnd?: string | null
+  ) => { applied: string[]; failed: string[] }
   getWorkArea: (displayId?: string) => SimpleRect
   emitState: (state: WindowManagerState) => void
+  emitDeckState?: (state: DeckState) => void
   emitSnapPreview: (preview: SnapPreviewState) => void
   pinDesktopToBottom: (displayId?: string) => void
   getDesktopHwnd: () => string | null
+  getAgentHomeHwnd?: (displayId?: string) => string | null
+  focusAgentHome?: (displayId?: string) => void
   focusWindow?: (hwnd: string) => boolean
   minimizeWindow?: (hwnd: string) => boolean
   maximizeWindow?: (hwnd: string) => boolean
   restoreWindow?: (hwnd: string) => boolean
   isWindowMaximized?: (hwnd: string) => boolean
   dwindleConfig?: Partial<DwindleConfig>
+  deckConfig?: Partial<DeckConfig>
   initialMode?: LayoutMode
   getDesktopHwnds?: () => string[]
+  getFocusedShellDisplayId?: () => string | null
   listDisplays?: () => DisplayMetrics[]
   getManagedDisplays?: () => DisplayMetrics[]
   getMonitorsConfig?: () => MonitorsConfig
+}
+
+interface DisplayDeckRuntime {
+  phase: DeckPhase
+  pageOrder: string[]
+  activeIndex: number
+  lastActiveIndex: number
+  lastNonHomePhase: 'deck' | 'expanded'
+  savedPreDeckRects: Map<string, SimpleRect>
+  metaByHwnd: Map<string, DeckPageInfo>
 }
 
 /**
@@ -66,7 +93,9 @@ export class WindowLayoutManager {
   private readonly strategies = new Map<string, LayoutStrategy>()
   private mode: LayoutMode | string
   private dwindleConfig: Partial<DwindleConfig>
+  private deckConfig: DeckConfig
   private readonly trees = new Map<string, DwindleTree>()
+  private readonly deckByDisplay = new Map<string, DisplayDeckRuntime>()
   private readonly maximizedByDisplay = new Map<string, string | null>()
   private readonly lastFocusedByDisplay = new Map<string, string | null>()
   private readonly managedCountByDisplay = new Map<string, number>()
@@ -74,6 +103,7 @@ export class WindowLayoutManager {
   private readonly uipiRejected = new Set<string>()
   private readonly dragTitles = new Map<string, string>()
   private focusedHwnd: string | null = null
+  private activeDeckDisplayId: string | null = null
   private managedCount = 0
   private lastAction = ''
   private suppressUntil = 0
@@ -100,6 +130,7 @@ export class WindowLayoutManager {
     this.deps = deps
     this.mode = deps.initialMode ?? 'free'
     this.dwindleConfig = { ...(deps.dwindleConfig ?? {}) }
+    this.deckConfig = normalizeDeckConfig(deps.deckConfig)
     this.strategies.set('grid', {
       id: 'grid',
       label: '网格布局',
@@ -164,11 +195,618 @@ export class WindowLayoutManager {
     return tree
   }
 
-  findDisplayForHwnd(hwnd: string): string | null {
+  private isPrimaryDeckDisplay(displayId: string): boolean {
+    return displayId === this.getPrimaryDisplayId()
+  }
+
+  private getOrCreateDeck(displayId: string): DisplayDeckRuntime {
+    let deck = this.deckByDisplay.get(displayId)
+    if (!deck) {
+      const hasHome = this.isPrimaryDeckDisplay(displayId)
+      deck = {
+        phase: hasHome ? 'home' : 'deck',
+        pageOrder: [],
+        activeIndex: 0,
+        lastActiveIndex: 0,
+        lastNonHomePhase: 'deck',
+        savedPreDeckRects: new Map(),
+        metaByHwnd: new Map(),
+      }
+      this.deckByDisplay.set(displayId, deck)
+    }
+    return deck
+  }
+
+  private getDisplayScaleFactor(displayId: string): number {
+    const d = this.getDisplayById(displayId)
+    return d?.scaleFactor && d.scaleFactor > 0 && Number.isFinite(d.scaleFactor) ? d.scaleFactor : 1
+  }
+
+  private findDeckDisplayForHwnd(hwnd: string): string | null {
+    for (const [displayId, deck] of this.deckByDisplay) {
+      if (deck.pageOrder.includes(hwnd)) return displayId
+    }
+    return null
+  }
+
+  private buildDeckState(displayId: string, animating = false): DeckState {
+    const deck = this.getOrCreateDeck(displayId)
+    const hasHome = this.isPrimaryDeckDisplay(displayId)
+    const count = deck.pageOrder.length
+    const safeActive = count > 0 ? Math.max(0, Math.min(deck.activeIndex, count - 1)) : 0
+    const pages: DeckPageInfo[] = deck.pageOrder.map(
+      (h) => deck.metaByHwnd.get(h) ?? { hwnd: h, title: h }
+    )
+    return {
+      displayId,
+      active: this.getEffectiveMode(displayId) === 'agent-deck',
+      hasHome,
+      phase: !hasHome && deck.phase === 'home' ? 'deck' : deck.phase,
+      pagerSide: this.deckConfig.pagerSide,
+      peekWidthDip: hasHome ? this.deckConfig.peekWidthDip : 0,
+      pages,
+      activeIndex: safeActive,
+      activeHwnd: count > 0 ? deck.pageOrder[safeActive] : undefined,
+      showDeckHud: this.deckConfig.showDeckHud,
+      animating: animating || undefined,
+    }
+  }
+
+  private syncDeckWindows(
+    displayId: string,
+    candidates: OsWindowInfo[]
+  ): { added: string[]; removed: string[] } {
+    const deck = this.getOrCreateDeck(displayId)
+    const byHwnd = new Map<string, OsWindowInfo>()
+    for (const w of candidates) {
+      byHwnd.set(w.hwnd, w)
+    }
+
+    const removed: string[] = []
+    const kept: string[] = []
+    for (const h of deck.pageOrder) {
+      if (byHwnd.has(h)) kept.push(h)
+      else removed.push(h)
+    }
+
+    const keptSet = new Set(kept)
+    const added: string[] = []
+    for (const w of candidates) {
+      if (!keptSet.has(w.hwnd)) {
+        added.push(w.hwnd)
+        if (!deck.savedPreDeckRects.has(w.hwnd)) {
+          deck.savedPreDeckRects.set(w.hwnd, { ...w.bounds })
+        }
+      }
+      deck.metaByHwnd.set(w.hwnd, {
+        hwnd: w.hwnd,
+        title: w.title,
+        processName: w.processName,
+        iconDataUrl: w.iconDataUrl,
+      })
+    }
+
+    for (const h of removed) {
+      deck.metaByHwnd.delete(h)
+    }
+
+    if (added.length > 0) {
+      const insertAt = kept.length > 0 ? Math.min(kept.length, Math.max(0, deck.activeIndex + 1)) : 0
+      kept.splice(insertAt, 0, ...added)
+    }
+
+    deck.pageOrder = kept
+    if (kept.length === 0) {
+      deck.activeIndex = 0
+      deck.lastActiveIndex = 0
+      deck.phase = this.isPrimaryDeckDisplay(displayId) ? 'home' : 'deck'
+    } else {
+      deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, kept.length - 1))
+      deck.lastActiveIndex = Math.max(0, Math.min(deck.lastActiveIndex, kept.length - 1))
+    }
+
+    return { added, removed }
+  }
+
+  private applyDeckLayout(
+    displayId: string,
+    reason: string,
+    options?: { animating?: boolean; focusActive?: boolean; skipFocusHome?: boolean; emit?: boolean }
+  ): DeckState {
+    const deck = this.getOrCreateDeck(displayId)
+    const hasHome = this.isPrimaryDeckDisplay(displayId)
+    if (!hasHome && deck.phase === 'home') {
+      deck.phase = 'deck'
+    }
+    const area = this.deps.getWorkArea(displayId)
+    const sf = this.getDisplayScaleFactor(displayId)
+    const layout = computeDeckLayoutPx(
+      deck.pageOrder,
+      deck.activeIndex,
+      deck.phase,
+      area,
+      sf,
+      this.deckConfig,
+      { hasHome }
+    )
+    this.lastAction = reason
+
+    if (layout.orderedPlacements.length > 0) {
+      const batch = layout.orderedPlacements.map((p) => ({ hwnd: p.hwnd, rect: p.rectPx }))
+      const insertAfter =
+        hasHome && deck.phase === 'home' ? (this.deps.getAgentHomeHwnd?.(displayId) ?? null) : null
+      this.suppressUntil = Date.now() + 300
+      const res = this.deps.applyStackBatch
+        ? this.deps.applyStackBatch(batch, insertAfter)
+        : this.deps.applyBatch(batch)
+      for (const badHwnd of res.failed) {
+        this.uipiRejected.add(badHwnd)
+        deck.pageOrder = deck.pageOrder.filter((h) => h !== badHwnd)
+        deck.metaByHwnd.delete(badHwnd)
+      }
+      if (deck.pageOrder.length === 0) {
+        deck.activeIndex = 0
+        deck.lastActiveIndex = 0
+        deck.phase = hasHome ? 'home' : 'deck'
+      } else {
+        deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
+        deck.lastActiveIndex = Math.max(0, Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1))
+      }
+    }
+
+    this.managedCountByDisplay.set(displayId, deck.pageOrder.length)
+    this.recomputeManagedCount()
+
+    const state = this.buildDeckState(displayId, Boolean(options?.animating))
+    if (options?.focusActive && deck.phase !== 'home' && state.activeHwnd) {
+      this.focusedHwnd = state.activeHwnd
+      this.lastFocusedByDisplay.set(displayId, state.activeHwnd)
+      this.activeDeckDisplayId = displayId
+      if (!options?.animating) {
+        this.deps.focusWindow?.(state.activeHwnd)
+      }
+    } else if (hasHome && deck.phase === 'home' && !options?.skipFocusHome) {
+      this.focusedHwnd = null
+      this.activeDeckDisplayId = displayId
+      this.deps.focusAgentHome?.(displayId)
+    }
+
+    if (options?.emit !== false) {
+      this.deps.emitDeckState?.(state)
+      this.deps.emitState(this.getState())
+    }
+    return state
+  }
+
+  private restorePreDeckRects(displayId: string): void {
+    const deck = this.deckByDisplay.get(displayId)
+    if (!deck || deck.savedPreDeckRects.size === 0) return
+    const alive = new Set(
+      this.deps
+        .listWindows()
+        .filter((w) => !w.isMinimized && !w.isSuperagent && !this.uipiRejected.has(w.hwnd))
+        .map((w) => w.hwnd)
+    )
+    const placements: Array<{ hwnd: string; rect: SimpleRect }> = []
+    for (const [hwnd, rect] of deck.savedPreDeckRects) {
+      if (alive.has(hwnd)) placements.push({ hwnd, rect })
+    }
+    deck.savedPreDeckRects.clear()
+    if (placements.length > 0) {
+      this.suppressUntil = Date.now() + 250
+      this.deps.applyBatch(placements)
+    }
+  }
+
+  getDeckState(displayId?: string): DeckState {
+    const id = displayId ?? this.getPrimaryDisplayId()
+    return this.buildDeckState(id, false)
+  }
+
+  getAllDeckStates(): DeckState[] {
+    return this.getManagedDisplayIds().map((id) => this.buildDeckState(id, false))
+  }
+
+  updateDeckConfig(partial: Partial<DeckConfig>): DeckState {
+    this.deckConfig = normalizeDeckConfig({ ...this.deckConfig, ...partial })
+    this.lastAction = 'deck:config'
+    let primaryState: DeckState | null = null
+    const primaryId = this.getPrimaryDisplayId()
+    for (const id of this.getManagedDisplayIds()) {
+      if (this.getEffectiveMode(id) === 'agent-deck') {
+        const st = this.applyDeckLayout(id, 'deck:config', {
+          focusActive: false,
+          skipFocusHome: true,
+        })
+        if (id === primaryId || !primaryState) primaryState = st
+      }
+    }
+    if (primaryState) return primaryState
+    const fallback = this.buildDeckState(primaryId, false)
+    this.deps.emitDeckState?.(fallback)
+    this.deps.emitState(this.getState())
+    return fallback
+  }
+
+  private resolveNavDisplayId(displayId?: string): string {
+    if (displayId) return displayId
+    const managedIds = this.getManagedDisplayIds()
+    const isManaged = (id: string | null | undefined): id is string =>
+      Boolean(id && (!this.hasDisplayTopology() || managedIds.includes(id)))
+
+    const shellDisplayId = this.deps.getFocusedShellDisplayId?.()
+    if (isManaged(shellDisplayId)) return shellDisplayId
+
+    if (isManaged(this.activeDeckDisplayId)) return this.activeDeckDisplayId
+
+    if (this.focusedHwnd) {
+      const fromTree = this.findDisplayForHwnd(this.focusedHwnd)
+      if (isManaged(fromTree)) return fromTree
+      const focusedWin = this.deps.listWindows().find((w) => w.hwnd === this.focusedHwnd)
+      if (isManaged(focusedWin?.displayId)) return focusedWin!.displayId!
+    }
+
+    const fg = this.deps
+      .listWindows()
+      .find((w) => w.isForeground && !w.isSuperagent && w.windowRole === 'managed')
+    const fgDisplay = fg ? (fg.displayId ?? this.findDisplayForHwnd(fg.hwnd)) : null
+    if (isManaged(fgDisplay)) return fgDisplay
+
+    return this.getPrimaryDisplayId()
+  }
+
+  private resolveDeckDisplayId(displayId?: string): string {
+    return this.resolveNavDisplayId(displayId)
+  }
+
+  private canReceiveCrossDisplayFocus(displayId: string): boolean {
+    const mode = this.getEffectiveMode(displayId)
+    if (mode === 'agent-deck') {
+      if (this.isPrimaryDeckDisplay(displayId)) return true
+      return this.getOrCreateDeck(displayId).pageOrder.length > 0
+    }
+    if (mode === 'tiling') {
+      return (this.trees.get(displayId)?.size() ?? 0) > 0
+    }
+    const primaryId = this.getPrimaryDisplayId()
+    return this.deps.listWindows().some(
+      (w) =>
+        w.windowRole === 'managed' &&
+        !w.isMinimized &&
+        !w.isSuperagent &&
+        !this.uipiRejected.has(w.hwnd) &&
+        (w.displayId ?? primaryId) === displayId
+    )
+  }
+
+  private findCrossMonitorTarget(
+    fromId: string,
+    dir: 'l' | 'r',
+    allowCyclicFallback: boolean
+  ): DisplayMetrics | null {
+    const managed = this.getManagedDisplaysSafe()
+    if (managed.length <= 1) return null
+
+    const visited = new Set<string>([fromId])
+    let curId = fromId
+    while (true) {
+      const adj = findAdjacentDisplay(managed, curId, dir)
+      if (!adj || visited.has(adj.id)) break
+      visited.add(adj.id)
+      if (this.canReceiveCrossDisplayFocus(adj.id)) return adj
+      curId = adj.id
+    }
+
+    if (!allowCyclicFallback) return null
+    const sorted = [...managed].sort((a, b) => {
+      if (a.boundsPx.x !== b.boundsPx.x) return a.boundsPx.x - b.boundsPx.x
+      if (a.boundsPx.y !== b.boundsPx.y) return a.boundsPx.y - b.boundsPx.y
+      return Number(!a.isPrimary) - Number(!b.isPrimary)
+    })
+    const startIdx = sorted.findIndex((d) => d.id === fromId)
+    if (startIdx < 0) return null
+    const step = dir === 'r' ? 1 : -1
+    for (let i = 1; i < sorted.length; i++) {
+      const cand = sorted[(startIdx + i * step + sorted.length) % sorted.length]
+      if (cand.id !== fromId && this.canReceiveCrossDisplayFocus(cand.id)) {
+        return cand
+      }
+    }
+    return null
+  }
+
+  private focusDisplayFromDirection(targetId: string, dir: 'l' | 'r'): void {
+    const targetMode = this.getEffectiveMode(targetId)
+    if (targetMode === 'agent-deck') {
+      const hasHome = this.isPrimaryDeckDisplay(targetId)
+      const { enterDir } = getDeckDirections(this.deckConfig.pagerSide)
+      const deck = this.getOrCreateDeck(targetId)
+      this.activeDeckDisplayId = targetId
+      if (dir === enterDir) {
+        if (hasHome) {
+          this.deckFocusHome(targetId)
+          return
+        }
+        deck.phase = 'deck'
+        deck.lastNonHomePhase = 'deck'
+        deck.activeIndex = 0
+        deck.lastActiveIndex = 0
+        this.applyDeckLayout(targetId, `deck:cross:${dir}`, { focusActive: true })
+        return
+      }
+      if (deck.pageOrder.length > 0) {
+        deck.phase = 'deck'
+        deck.lastNonHomePhase = 'deck'
+        deck.activeIndex = deck.pageOrder.length - 1
+        deck.lastActiveIndex = deck.activeIndex
+        this.applyDeckLayout(targetId, `deck:cross:${dir}`, { focusActive: true })
+        return
+      }
+      if (hasHome) {
+        this.deckFocusHome(targetId)
+      }
+      return
+    }
+
+    if (targetMode === 'tiling') {
+      const picked = this.pickEntryLeaf(targetId, dir)
+      if (!picked) return
+      const dstMax = this.maximizedByDisplay.get(targetId)
+      if (dstMax && dstMax !== picked) {
+        this.maximizedByDisplay.set(targetId, null)
+        this.applyDwindleTree('focus-unmaximize', targetId, undefined, false)
+      }
+      this.focusedHwnd = picked
+      this.lastFocusedByDisplay.set(targetId, picked)
+      this.activeDeckDisplayId = null
+      this.lastAction = `focus:${dir}`
+      this.deps.focusWindow?.(picked)
+      this.deps.emitState(this.getState())
+      return
+    }
+
+    const primaryId = this.getPrimaryDisplayId()
+    const visible = this.deps.listWindows().filter(
+      (w) =>
+        w.windowRole === 'managed' &&
+        !w.isMinimized &&
+        !w.isSuperagent &&
+        !this.uipiRejected.has(w.hwnd) &&
+        (w.displayId ?? primaryId) === targetId
+    )
+    if (visible.length === 0) return
+    visible.sort((a, b) =>
+      dir === 'r'
+        ? a.bounds.x - b.bounds.x
+        : (b.bounds.x + b.bounds.w) - (a.bounds.x + a.bounds.w)
+    )
+    const targetWin = visible[0]
+    this.focusedHwnd = targetWin.hwnd
+    this.lastFocusedByDisplay.set(targetId, targetWin.hwnd)
+    this.activeDeckDisplayId = null
+    this.lastAction = `focus:${dir}`
+    this.deps.focusWindow?.(targetWin.hwnd)
+    this.deps.emitState(this.getState())
+  }
+
+  deckNavigate(dir: 'l' | 'r', displayId?: string): DeckState {
+    const id = this.resolveNavDisplayId(displayId)
+    if (this.getEffectiveMode(id) !== 'agent-deck') return this.buildDeckState(id, false)
+    const deck = this.getOrCreateDeck(id)
+    const hasHome = this.isPrimaryDeckDisplay(id)
+    const prevPhase = !hasHome && deck.phase === 'home' ? 'deck' : deck.phase
+    const { returnDir } = getDeckDirections(this.deckConfig.pagerSide)
+    const res = reduceDeckNavigation(
+      {
+        phase: prevPhase,
+        pageOrder: deck.pageOrder,
+        activeIndex: deck.activeIndex,
+        lastActiveIndex: deck.lastActiveIndex,
+      },
+      { type: 'nav', dir },
+      this.deckConfig,
+      { hasHome }
+    )
+    if (res.hitEdge) {
+      const allowCyclicFallback = !(prevPhase === 'home' && dir === returnDir)
+      const target = this.findCrossMonitorTarget(id, dir, allowCyclicFallback)
+      if (target) {
+        if (prevPhase === 'expanded') {
+          deck.phase = 'deck'
+          deck.lastNonHomePhase = 'deck'
+          this.applyDeckLayout(id, 'deck:restore', { focusActive: false, skipFocusHome: true })
+        }
+        this.focusDisplayFromDirection(target.id, dir)
+        return this.buildDeckState(target.id, false)
+      }
+    }
+    if (!res.changed) return this.buildDeckState(id, false)
+    deck.phase = res.phase
+    deck.pageOrder = res.pageOrder
+    deck.activeIndex = res.activeIndex
+    deck.lastActiveIndex = res.lastActiveIndex
+    if (res.phase !== 'home') deck.lastNonHomePhase = res.phase
+    this.activeDeckDisplayId = id
+    const animating = prevPhase === 'home' && res.phase === 'deck'
+    return this.applyDeckLayout(id, `deck:nav:${dir}`, {
+      animating,
+      focusActive: res.phase !== 'home',
+    })
+  }
+
+  deckExpandActive(displayId?: string): DeckState {
+    const id = this.resolveNavDisplayId(displayId)
+    if (this.getEffectiveMode(id) !== 'agent-deck') return this.buildDeckState(id, false)
+    const deck = this.getOrCreateDeck(id)
+    const hasHome = this.isPrimaryDeckDisplay(id)
+    const res = reduceDeckNavigation(
+      {
+        phase: deck.phase,
+        pageOrder: deck.pageOrder,
+        activeIndex: deck.activeIndex,
+        lastActiveIndex: deck.lastActiveIndex,
+      },
+      { type: 'expand' },
+      this.deckConfig,
+      { hasHome }
+    )
+    if (!res.changed) return this.buildDeckState(id, false)
+    deck.phase = res.phase
+    deck.activeIndex = res.activeIndex
+    deck.lastActiveIndex = res.lastActiveIndex
+    if (res.phase !== 'home') deck.lastNonHomePhase = res.phase
+    this.activeDeckDisplayId = id
+    return this.applyDeckLayout(id, res.phase === 'expanded' ? 'deck:expand' : 'deck:restore', {
+      focusActive: res.phase !== 'home',
+    })
+  }
+
+  deckRestoreFromExpanded(displayId?: string): DeckState {
+    const id = this.resolveNavDisplayId(displayId)
+    if (this.getEffectiveMode(id) !== 'agent-deck') return this.buildDeckState(id, false)
+    const deck = this.getOrCreateDeck(id)
+    const hasHome = this.isPrimaryDeckDisplay(id)
+    const res = reduceDeckNavigation(
+      {
+        phase: deck.phase,
+        pageOrder: deck.pageOrder,
+        activeIndex: deck.activeIndex,
+        lastActiveIndex: deck.lastActiveIndex,
+      },
+      { type: 'restore-expanded' },
+      this.deckConfig,
+      { hasHome }
+    )
+    if (!res.changed) return this.buildDeckState(id, false)
+    deck.phase = res.phase
+    deck.lastNonHomePhase = 'deck'
+    this.activeDeckDisplayId = id
+    return this.applyDeckLayout(id, 'deck:restore', { focusActive: true })
+  }
+
+  deckFocusHome(_displayId?: string): DeckState {
+    const primaryId = this.getPrimaryDisplayId()
+    if (this.getEffectiveMode(primaryId) !== 'agent-deck') {
+      return this.buildDeckState(primaryId, false)
+    }
+    const deck = this.getOrCreateDeck(primaryId)
+    const res = reduceDeckNavigation(
+      {
+        phase: deck.phase,
+        pageOrder: deck.pageOrder,
+        activeIndex: deck.activeIndex,
+        lastActiveIndex: deck.lastActiveIndex,
+      },
+      { type: 'focus-home' },
+      this.deckConfig,
+      { hasHome: true }
+    )
+    deck.phase = 'home'
+    deck.activeIndex = res.activeIndex
+    deck.lastActiveIndex = res.lastActiveIndex
+    this.focusedHwnd = null
+    this.activeDeckDisplayId = primaryId
+    return this.applyDeckLayout(primaryId, 'deck:home', { focusActive: false })
+  }
+
+  deckToggleHome(displayId?: string): DeckState {
+    const id = this.resolveNavDisplayId(displayId)
+    if (!this.isPrimaryDeckDisplay(id)) {
+      return this.deckFocusHome(this.getPrimaryDisplayId())
+    }
+    if (this.getEffectiveMode(id) !== 'agent-deck') return this.buildDeckState(id, false)
+    const deck = this.getOrCreateDeck(id)
+    if (deck.phase !== 'home') {
+      return this.deckFocusHome(id)
+    }
+    if (deck.pageOrder.length === 0) {
+      return this.deckFocusHome(id)
+    }
+    deck.phase = deck.lastNonHomePhase
+    if (this.deckConfig.rememberLastPage) {
+      deck.activeIndex = Math.max(0, Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1))
+    }
+    this.activeDeckDisplayId = id
+    return this.applyDeckLayout(id, 'deck:resume', {
+      animating: deck.phase === 'deck',
+      focusActive: true,
+    })
+  }
+
+  deckJumpToPage(hwnd: string, displayId?: string): DeckState {
+    const id = this.findDeckDisplayForHwnd(hwnd) ?? this.resolveNavDisplayId(displayId)
+    if (this.getEffectiveMode(id) !== 'agent-deck') return this.buildDeckState(id, false)
+    const deck = this.getOrCreateDeck(id)
+    const hasHome = this.isPrimaryDeckDisplay(id)
+    const prevPhase = !hasHome && deck.phase === 'home' ? 'deck' : deck.phase
+    let idx = deck.pageOrder.indexOf(hwnd)
+    if (idx < 0) {
+      const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
+      if (!win || win.windowRole !== 'managed' || win.isSuperagent || this.uipiRejected.has(hwnd)) {
+        this.deps.focusWindow?.(hwnd)
+        return this.buildDeckState(id, false)
+      }
+      if (!deck.savedPreDeckRects.has(hwnd)) {
+        deck.savedPreDeckRects.set(hwnd, { ...win.bounds })
+      }
+      deck.metaByHwnd.set(hwnd, {
+        hwnd: win.hwnd,
+        title: win.title,
+        processName: win.processName,
+        iconDataUrl: win.iconDataUrl,
+      })
+      deck.pageOrder.push(hwnd)
+      idx = deck.pageOrder.length - 1
+    }
+    deck.activeIndex = idx
+    deck.lastActiveIndex = idx
+    if (deck.phase === 'home') {
+      deck.phase = 'deck'
+      deck.lastNonHomePhase = 'deck'
+    }
+    this.activeDeckDisplayId = id
+    const animating = hasHome && prevPhase === 'home' && deck.phase === 'deck'
+    return this.applyDeckLayout(id, 'deck:jump', { animating, focusActive: true })
+  }
+
+  deckReorderActive(dir: 'l' | 'r', displayId?: string): boolean {
+    const id = this.resolveDeckDisplayId(displayId)
+    if (this.getEffectiveMode(id) !== 'agent-deck') return false
+    const deck = this.getOrCreateDeck(id)
+    const res = reduceDeckNavigation(
+      {
+        phase: deck.phase,
+        pageOrder: deck.pageOrder,
+        activeIndex: deck.activeIndex,
+        lastActiveIndex: deck.lastActiveIndex,
+      },
+      { type: 'reorder', dir },
+      this.deckConfig
+    )
+    if (res.movedOutEdge && this.hasDisplayTopology()) {
+      const managed = this.getManagedDisplaysSafe()
+      if (managed.length > 1) {
+        const adj = findAdjacentDisplay(managed, id, res.movedOutEdge)
+        const activeHwnd = deck.pageOrder[deck.activeIndex]
+        if (adj && activeHwnd) {
+          return this.moveWindowToDisplay(activeHwnd, adj.id)
+        }
+      }
+    }
+    if (!res.changed) return false
+    deck.phase = res.phase
+    deck.pageOrder = res.pageOrder
+    deck.activeIndex = res.activeIndex
+    deck.lastActiveIndex = res.lastActiveIndex
+    this.applyDeckLayout(id, `deck:reorder:${dir}`, { focusActive: true })
+    return true
+  }
+
+  private findDisplayForHwnd(hwnd: string): string | null {
     for (const [displayId, tree] of this.trees) {
       if (tree.has(hwnd)) return displayId
     }
-    return null
+    return this.findDeckDisplayForHwnd(hwnd)
   }
 
   getEffectiveMode(displayId: string): LayoutMode | string {
@@ -263,12 +901,13 @@ export class WindowLayoutManager {
     return [
       { id: 'free', label: '自由窗口' },
       { id: 'tiling', label: 'Dwindle 平铺' },
+      { id: 'agent-deck', label: '智体翻页' },
       ...Array.from(this.strategies.values()).map((s) => ({ id: s.id, label: s.label })),
     ]
   }
 
   hasStrategy(id: string): boolean {
-    return id === 'free' || id === 'tiling' || this.strategies.has(id)
+    return id === 'free' || id === 'tiling' || id === 'agent-deck' || this.strategies.has(id)
   }
 
   private clearRelayoutTimer(): void {
@@ -491,10 +1130,34 @@ export class WindowLayoutManager {
   setMode(mode: LayoutMode | string): WindowManagerState {
     this.clearRelayoutTimer()
     this.resetShowDesktopState()
+    const prevMode = this.mode
     const nextMode = this.hasStrategy(mode) ? mode : 'free'
     this.mode = nextMode
     this.maximizedByDisplay.clear()
     this.lastAction = `layout:${nextMode}`
+
+    if (prevMode === 'agent-deck' && nextMode !== 'agent-deck') {
+      for (const id of this.getManagedDisplayIds()) {
+        if (this.getEffectiveMode(id) === 'agent-deck') continue
+        if (nextMode === 'free') {
+          this.restorePreDeckRects(id)
+        } else {
+          this.deckByDisplay.get(id)?.savedPreDeckRects.clear()
+        }
+        this.deps.emitDeckState?.(this.buildDeckState(id, false))
+      }
+    }
+
+    if (nextMode === 'agent-deck') {
+      for (const id of this.getManagedDisplayIds()) {
+        if (this.getEffectiveMode(id) === 'agent-deck') {
+          const deck = this.getOrCreateDeck(id)
+          deck.phase = this.isPrimaryDeckDisplay(id) ? 'home' : 'deck'
+        }
+      }
+      return this.relayout(`mode-change:${nextMode}`)
+    }
+
     if (nextMode !== 'free') {
       return this.relayout(`mode-change:${nextMode}`)
     }
@@ -680,39 +1343,75 @@ export class WindowLayoutManager {
   }
 
   moveFocus(dir: HyprDirection): string | null {
-    const active = this.resolveActiveHwnd(true)
-    if (!active) return null
-    const activeDisplayId = this.findDisplayForHwnd(active) ?? this.getPrimaryDisplayId()
-    if (this.getEffectiveMode(activeDisplayId) !== 'tiling') return null
-    const srcTree = this.getOrCreateTree(activeDisplayId)
-    const srcArea = this.deps.getWorkArea(activeDisplayId)
-    let neighbor = srcTree.findNeighbor(active, dir, srcArea)
-    let neighborDisplayId = activeDisplayId
+    const activeDisplayId = this.resolveNavDisplayId()
+    const activeMode = this.getEffectiveMode(activeDisplayId)
+    if (activeMode === 'agent-deck') {
+      if (dir === 'l' || dir === 'r') {
+        const st = this.deckNavigate(dir, activeDisplayId)
+        return st.activeHwnd ?? this.focusedHwnd ?? null
+      }
+      if (dir === 'u') {
+        const st = this.deckExpandActive(activeDisplayId)
+        return st.activeHwnd ?? null
+      }
+      const st = this.deckRestoreFromExpanded(activeDisplayId)
+      return st.activeHwnd ?? null
+    }
+    if (activeMode !== 'tiling') {
+      if ((dir === 'l' || dir === 'r') && this.hasDisplayTopology()) {
+        const target = this.findCrossMonitorTarget(activeDisplayId, dir, false)
+        if (target) {
+          this.focusDisplayFromDirection(target.id, dir)
+          return this.focusedHwnd ?? null
+        }
+      }
+      return null
+    }
+    const tilingActive = this.resolveActiveHwnd(true)
+    if (!tilingActive) return null
+    const tilingDisplayId = this.findDisplayForHwnd(tilingActive) ?? this.getPrimaryDisplayId()
+    if (this.getEffectiveMode(tilingDisplayId) !== 'tiling') return null
+    const srcTree = this.getOrCreateTree(tilingDisplayId)
+    const srcArea = this.deps.getWorkArea(tilingDisplayId)
+    let neighbor = srcTree.findNeighbor(tilingActive, dir, srcArea)
+    let neighborDisplayId = tilingDisplayId
     if (!neighbor) {
       const managed = this.getManagedDisplaysSafe()
       if (managed.length > 1) {
-        const adj = findAdjacentDisplay(managed, activeDisplayId, dir)
+        const adj = findAdjacentDisplay(managed, tilingDisplayId, dir)
         if (adj && this.getEffectiveMode(adj.id) === 'tiling') {
           const adjTree = this.trees.get(adj.id)
           if (adjTree && adjTree.size() > 0) {
-            const srcRect = srcTree.computeRects(srcArea)[active]
+            const srcRect = srcTree.computeRects(srcArea)[tilingActive]
             const picked = this.pickEntryLeaf(adj.id, dir, srcRect)
             if (picked) {
               neighbor = picked
               neighborDisplayId = adj.id
             }
           }
+        } else if (dir === 'l' || dir === 'r') {
+          const target = this.findCrossMonitorTarget(tilingDisplayId, dir, false)
+          if (target) {
+            const srcMax = this.maximizedByDisplay.get(tilingDisplayId)
+            if (srcMax) {
+              this.maximizedByDisplay.set(tilingDisplayId, null)
+              this.applyDwindleTree('focus-unmaximize', tilingDisplayId, undefined, false)
+            }
+            this.lastFocusedByDisplay.set(tilingDisplayId, tilingActive)
+            this.focusDisplayFromDirection(target.id, dir)
+            return this.focusedHwnd ?? null
+          }
         }
       }
     }
     if (!neighbor) return null
 
-    const srcMax = this.maximizedByDisplay.get(activeDisplayId)
+    const srcMax = this.maximizedByDisplay.get(tilingDisplayId)
     if (srcMax && srcMax !== neighbor) {
-      this.maximizedByDisplay.set(activeDisplayId, null)
-      this.applyDwindleTree('focus-unmaximize', activeDisplayId, undefined, false)
+      this.maximizedByDisplay.set(tilingDisplayId, null)
+      this.applyDwindleTree('focus-unmaximize', tilingDisplayId, undefined, false)
     }
-    if (neighborDisplayId !== activeDisplayId) {
+    if (neighborDisplayId !== tilingDisplayId) {
       const dstMax = this.maximizedByDisplay.get(neighborDisplayId)
       if (dstMax && dstMax !== neighbor) {
         this.maximizedByDisplay.set(neighborDisplayId, null)
@@ -721,8 +1420,8 @@ export class WindowLayoutManager {
     }
     this.focusedHwnd = neighbor
     this.lastFocusedByDisplay.set(neighborDisplayId, neighbor)
-    if (neighborDisplayId !== activeDisplayId) {
-      this.lastFocusedByDisplay.set(activeDisplayId, active)
+    if (neighborDisplayId !== tilingDisplayId) {
+      this.lastFocusedByDisplay.set(tilingDisplayId, tilingActive)
     }
     this.lastAction = `focus:${dir}`
     this.deps.focusWindow?.(neighbor)
@@ -731,19 +1430,28 @@ export class WindowLayoutManager {
   }
 
   swapWindow(dir: HyprDirection): boolean {
-    const active = this.resolveActiveHwnd(true)
-    if (!active) return false
-    const srcDisplayId = this.findDisplayForHwnd(active) ?? this.getPrimaryDisplayId()
-    if (this.getEffectiveMode(srcDisplayId) !== 'tiling') return false
-    const srcTree = this.getOrCreateTree(srcDisplayId)
-    const swapped = srcTree.swapInDirection(active, dir, this.deps.getWorkArea(srcDisplayId))
-    if (swapped) {
-      if (this.maximizedByDisplay.get(srcDisplayId)) {
-        this.maximizedByDisplay.set(srcDisplayId, null)
+    const active = this.resolveActiveHwnd(false)
+    const srcDisplayId =
+      (active ? this.findDisplayForHwnd(active) : null) ?? this.getPrimaryDisplayId()
+    if (this.getEffectiveMode(srcDisplayId) === 'agent-deck') {
+      if (dir === 'l' || dir === 'r') {
+        return this.deckReorderActive(dir, srcDisplayId)
       }
-      this.focusedHwnd = active
-      this.lastFocusedByDisplay.set(srcDisplayId, active)
-      this.applyDwindleTree(`swap:${dir}`, srcDisplayId)
+      return false
+    }
+    const tilingActive = this.resolveActiveHwnd(true)
+    if (!tilingActive) return false
+    const tilingDisplayId = this.findDisplayForHwnd(tilingActive) ?? this.getPrimaryDisplayId()
+    if (this.getEffectiveMode(tilingDisplayId) !== 'tiling') return false
+    const srcTree = this.getOrCreateTree(tilingDisplayId)
+    const swapped = srcTree.swapInDirection(tilingActive, dir, this.deps.getWorkArea(tilingDisplayId))
+    if (swapped) {
+      if (this.maximizedByDisplay.get(tilingDisplayId)) {
+        this.maximizedByDisplay.set(tilingDisplayId, null)
+      }
+      this.focusedHwnd = tilingActive
+      this.lastFocusedByDisplay.set(tilingDisplayId, tilingActive)
+      this.applyDwindleTree(`swap:${dir}`, tilingDisplayId)
       return true
     }
     if (this.hasDisplayTopology()) {
@@ -751,8 +1459,8 @@ export class WindowLayoutManager {
         (d) => this.getEffectiveMode(d.id) === 'tiling'
       )
       if (tilingDisplays.length > 1) {
-        const adj = findAdjacentDisplay(tilingDisplays, srcDisplayId, dir)
-        if (adj) return this.moveWindowToDisplay(active, adj.id)
+        const adj = findAdjacentDisplay(tilingDisplays, tilingDisplayId, dir)
+        if (adj) return this.moveWindowToDisplay(tilingActive, adj.id)
       }
     }
     return false
@@ -764,6 +1472,60 @@ export class WindowLayoutManager {
     if (!srcDisplayId || srcDisplayId === targetDisplayId) return false
     if (this.hasDisplayTopology() && !this.getManagedDisplayIds().includes(targetDisplayId)) {
       return false
+    }
+    const srcMode = this.getEffectiveMode(srcDisplayId)
+    const targetMode = this.getEffectiveMode(targetDisplayId)
+    if (srcMode === 'agent-deck' || targetMode === 'agent-deck') {
+      const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
+      if (srcMode === 'agent-deck') {
+        const srcDeck = this.getOrCreateDeck(srcDisplayId)
+        srcDeck.pageOrder = srcDeck.pageOrder.filter((h) => h !== hwnd)
+        srcDeck.metaByHwnd.delete(hwnd)
+        if (srcDeck.pageOrder.length === 0) {
+          srcDeck.activeIndex = 0
+          srcDeck.phase = this.isPrimaryDeckDisplay(srcDisplayId) ? 'home' : 'deck'
+        } else {
+          srcDeck.activeIndex = Math.max(0, Math.min(srcDeck.activeIndex, srcDeck.pageOrder.length - 1))
+        }
+        this.applyDeckLayout(srcDisplayId, `move-display:${targetDisplayId}`, {
+          focusActive: false,
+          skipFocusHome: true,
+        })
+      } else {
+        this.trees.get(srcDisplayId)?.remove(hwnd)
+        if (this.maximizedByDisplay.get(srcDisplayId) === hwnd) {
+          this.maximizedByDisplay.set(srcDisplayId, null)
+        }
+        this.applyDwindleTree(`move-display:${targetDisplayId}`, srcDisplayId, undefined, false)
+      }
+      if (targetMode === 'agent-deck') {
+        const dstDeck = this.getOrCreateDeck(targetDisplayId)
+        if (!dstDeck.pageOrder.includes(hwnd)) dstDeck.pageOrder.push(hwnd)
+        if (win) {
+          dstDeck.metaByHwnd.set(hwnd, {
+            hwnd: win.hwnd,
+            title: win.title,
+            processName: win.processName,
+            iconDataUrl: win.iconDataUrl,
+          })
+          if (!dstDeck.savedPreDeckRects.has(hwnd)) {
+            dstDeck.savedPreDeckRects.set(hwnd, { ...win.bounds })
+          }
+        }
+        dstDeck.activeIndex = dstDeck.pageOrder.indexOf(hwnd)
+        dstDeck.lastActiveIndex = dstDeck.activeIndex
+        dstDeck.phase = 'deck'
+        dstDeck.lastNonHomePhase = 'deck'
+        this.applyDeckLayout(targetDisplayId, `move-display:${targetDisplayId}`, { focusActive: true })
+      } else {
+        const dstTree = this.getOrCreateTree(targetDisplayId)
+        dstTree.insert(hwnd, null, this.deps.getWorkArea(targetDisplayId))
+        this.applyDwindleTree(`move-display:${targetDisplayId}`, targetDisplayId)
+      }
+      this.focusedHwnd = hwnd
+      this.lastFocusedByDisplay.set(targetDisplayId, hwnd)
+      this.deps.focusWindow?.(hwnd)
+      return true
     }
     const srcTree = this.trees.get(srcDisplayId)
     if (!srcTree || !srcTree.has(hwnd)) return false
@@ -937,6 +1699,10 @@ export class WindowLayoutManager {
     this.deps.focusWindow?.(hwnd)
 
     const effectiveMode = this.getEffectiveMode(displayId)
+    if (effectiveMode === 'agent-deck') {
+      this.deckJumpToPage(hwnd, displayId)
+      return true
+    }
     if (wasMinimized && opts?.joinTiling !== false && win?.windowRole !== 'ignored') {
       this.clearMaximizedForHwnd(hwnd)
       if (effectiveMode === 'tiling' && !this.floatingOverrides.has(hwnd)) {
@@ -1111,6 +1877,37 @@ export class WindowLayoutManager {
         continue
       }
       const displayManaged = grouped.get(displayId) ?? []
+      if (mode === 'agent-deck') {
+        const deck = this.getOrCreateDeck(displayId)
+        const prevPhase = deck.phase
+        const { added } = this.syncDeckWindows(displayId, displayManaged)
+        if (reason === 'win-show' && added.length > 0 && prevPhase === 'home') {
+          if (this.deckConfig.onNewWindowInHome === 'enter-deck') {
+            deck.phase = 'deck'
+            deck.lastNonHomePhase = 'deck'
+            deck.activeIndex = Math.max(0, deck.pageOrder.indexOf(added[0]))
+            deck.lastActiveIndex = deck.activeIndex
+          } else if (this.deckConfig.onNewWindowInHome === 'enter-expanded') {
+            deck.phase = 'expanded'
+            deck.lastNonHomePhase = 'expanded'
+            deck.activeIndex = Math.max(0, deck.pageOrder.indexOf(added[0]))
+            deck.lastActiveIndex = deck.activeIndex
+          }
+        }
+        const hasHome = this.isPrimaryDeckDisplay(displayId)
+        const animating = hasHome && prevPhase === 'home' && deck.phase === 'deck'
+        const shouldFocusActive = hasHome
+          ? deck.phase !== 'home' && added.length > 0
+          : reason === 'win-show' && added.length > 0
+        this.applyDeckLayout(displayId, reason, {
+          animating,
+          focusActive: shouldFocusActive,
+          skipFocusHome: reason === 'win-show' && deck.phase === 'home',
+          emit: false,
+        })
+        this.deps.emitDeckState?.(this.buildDeckState(displayId, animating))
+        continue
+      }
       const tree = this.getOrCreateTree(displayId)
       const area = this.deps.getWorkArea(displayId)
       if (mode === 'tiling') {
@@ -1202,10 +1999,46 @@ export class WindowLayoutManager {
         return
       }
       // Track focused leaf without relayouting — zero MRU window jumping!
+      const deckDisplayId = this.findDeckDisplayForHwnd(ev.hwnd)
+      if (deckDisplayId && this.getEffectiveMode(deckDisplayId) === 'agent-deck') {
+        const deck = this.getOrCreateDeck(deckDisplayId)
+        const idx = deck.pageOrder.indexOf(ev.hwnd)
+        if (idx >= 0) {
+          this.focusedHwnd = ev.hwnd
+          this.lastFocusedByDisplay.set(deckDisplayId, ev.hwnd)
+          this.activeDeckDisplayId = deckDisplayId
+          if (Date.now() < this.suppressUntil) return
+          if (deck.phase === 'home') {
+            deck.phase = 'deck'
+            deck.lastNonHomePhase = 'deck'
+            deck.activeIndex = idx
+            deck.lastActiveIndex = idx
+            this.applyDeckLayout(deckDisplayId, 'deck:foreground', {
+              animating: true,
+              focusActive: false,
+            })
+            return
+          }
+          if (deck.activeIndex !== idx) {
+            deck.activeIndex = idx
+            deck.lastActiveIndex = idx
+            this.applyDeckLayout(deckDisplayId, 'deck:foreground', { focusActive: false })
+          }
+        }
+        return
+      }
       const displayId = this.findDisplayForHwnd(ev.hwnd)
       if (displayId) {
         this.focusedHwnd = ev.hwnd
         this.lastFocusedByDisplay.set(displayId, ev.hwnd)
+        this.activeDeckDisplayId = null
+      } else {
+        const win = this.deps.listWindows().find((w) => w.hwnd === ev.hwnd)
+        if (win && win.windowRole === 'managed' && !win.isSuperagent) {
+          this.focusedHwnd = ev.hwnd
+          if (win.displayId) this.lastFocusedByDisplay.set(win.displayId, ev.hwnd)
+          this.activeDeckDisplayId = null
+        }
       }
       return
     }
@@ -1230,6 +2063,24 @@ export class WindowLayoutManager {
         const removedFromTree = ownerDisplayId
           ? (this.trees.get(ownerDisplayId)?.remove(ev.hwnd) ?? false)
           : false
+        let removedFromDeck = false
+        for (const [dId, deck] of this.deckByDisplay) {
+          const idx = deck.pageOrder.indexOf(ev.hwnd)
+          if (idx >= 0) {
+            deck.pageOrder.splice(idx, 1)
+            deck.metaByHwnd.delete(ev.hwnd)
+            deck.savedPreDeckRects.delete(ev.hwnd)
+            removedFromDeck = true
+            if (deck.pageOrder.length === 0) {
+              deck.activeIndex = 0
+              deck.lastActiveIndex = 0
+              deck.phase = this.isPrimaryDeckDisplay(dId) ? 'home' : 'deck'
+            } else if (deck.activeIndex >= deck.pageOrder.length) {
+              deck.activeIndex = deck.pageOrder.length - 1
+              deck.lastActiveIndex = deck.activeIndex
+            }
+          }
+        }
         if (this.focusedHwnd === ev.hwnd) {
           this.focusedHwnd = null
         }
@@ -1255,6 +2106,9 @@ export class WindowLayoutManager {
           return
         }
         if (eventMode === 'tiling' && !removedFromTree) {
+          return
+        }
+        if (eventMode === 'agent-deck' && !removedFromDeck) {
           return
         }
         this.scheduleRelayout(ev.type)
@@ -1511,6 +2365,38 @@ export class WindowLayoutManager {
         }
       }
 
+      // Dragging a card in agent-deck mode swaps order across the card midpoint or snaps back.
+      if (
+        targetHwnd &&
+        this.getEffectiveMode(srcDisplayId) === 'agent-deck' &&
+        this.deckByDisplay.get(srcDisplayId)?.pageOrder.includes(targetHwnd)
+      ) {
+        const deck = this.deckByDisplay.get(srcDisplayId)!
+        if (deck.phase === 'deck') {
+          const area = this.deps.getWorkArea(srcDisplayId)
+          const sf = this.getDisplayScaleFactor(srcDisplayId)
+          const layout = computeDeckLayoutPx(
+            deck.pageOrder,
+            deck.activeIndex,
+            deck.phase,
+            area,
+            sf,
+            this.deckConfig
+          )
+          const activeRect = layout.orderedPlacements[0]?.rectPx
+          if (activeRect && ev.x < activeRect.x) {
+            this.deckReorderActive('l', srcDisplayId)
+            return
+          }
+          if (activeRect && ev.x > activeRect.x + activeRect.w) {
+            this.deckReorderActive('r', srcDisplayId)
+            return
+          }
+          this.applyDeckLayout(srcDisplayId, 'deck:drag-restore', { focusActive: true })
+          return
+        }
+      }
+
       // Dropping a tiled window without a swap/snap target cleanly re-snaps it back to its tile
       if (
         targetHwnd &&
@@ -1529,6 +2415,10 @@ export class WindowLayoutManager {
       this.focusedHwnd = null
     }
     this.trees.delete(removedDisplayId)
+    this.deckByDisplay.delete(removedDisplayId)
+    if (this.activeDeckDisplayId === removedDisplayId) {
+      this.activeDeckDisplayId = null
+    }
     this.maximizedByDisplay.delete(removedDisplayId)
     this.lastFocusedByDisplay.delete(removedDisplayId)
     this.managedCountByDisplay.delete(removedDisplayId)

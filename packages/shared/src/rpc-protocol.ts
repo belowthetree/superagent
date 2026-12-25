@@ -2,10 +2,11 @@ import { z } from 'zod'
 import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifest'
 import type { LayoutMode, SimpleRect, SnapZone, ThemeTokens } from './scene-schema'
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
+import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
 import type { AgentConfig } from './agent'
 
-export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery'
+export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home'
 
 export interface RpcRequest {
   id: string
@@ -645,6 +646,7 @@ export interface DeskBundleConfig {
   desktopLayerMode?: DesktopLayerMode
   windowLayoutMode?: LayoutMode
   dwindle?: Partial<DwindleConfig>
+  deck?: Partial<DeckConfig>
   floatingProcesses?: string[]
   altTabTakeover?: boolean
   winDTakeover?: boolean
@@ -659,6 +661,7 @@ export interface DeskPatchConfig {
   desktopLayerMode?: DesktopLayerMode
   windowLayoutMode?: LayoutMode
   dwindle?: Partial<DwindleConfig>
+  deck?: Partial<DeckConfig>
   floatingProcesses?: string[]
   altTabTakeover?: boolean
   winDTakeover?: boolean
@@ -676,6 +679,7 @@ export interface MergedDeskConfig {
   desktopLayerMode: DesktopLayerMode
   windowLayoutMode: LayoutMode
   dwindle: DwindleConfig
+  deck: DeckConfig
   floatingProcesses: string[]
   altTabTakeover: boolean
   winDTakeover: boolean

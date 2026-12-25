@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Wand2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
 import {
+  AgentHomeShell,
   AgentPanel,
+  DeckHudOverlay,
   FocusBorderOverlay,
   LauncherPlugin,
   LaunchpadPanel,
@@ -24,10 +26,10 @@ import type {
   AltTabHookStatus,
   BundleImportDecision,
   BundleImportPromptRequest,
+  DeckState,
   DesktopAttachStatus,
   DisplayMetrics,
   FocusBorderState,
-  LayoutMode,
   LlmProviderConfig,
   OsAppInfo,
   OsFileInfo,
@@ -156,6 +158,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const bundleImportPrompt = bundleImportQueue[0] ?? null
   const [healthOpen, setHealthOpen] = useState(false)
   const [overlayOpen, setOverlayOpen] = useState(false)
+  const [deckState, setDeckState] = useState<DeckState | null>(null)
   const [drag, setDrag] = useState<DragState | null>(null)
   const dragRef = useRef<DragRuntime | null>(null)
   const nodeElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
@@ -210,6 +213,11 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<{ view: string | null }>('overlay:view', (ev) => {
         setOverlayOpen(Boolean(ev.view))
       }),
+      rpc.on<DeckState>('wm:deck-state', (ds) => {
+        if (!ds) return
+        if (currentDisplay && ds.displayId && ds.displayId !== currentDisplay.id) return
+        setDeckState(ds)
+      }),
       rpc.on('shell:open-health', () => {
         setHealthOpen(true)
       }),
@@ -224,10 +232,14 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         refreshHostMeta()
       }),
     ]
+    void rpc
+      .invoke<DeckState>('wm.getDeckState', currentDisplay?.id ?? hashParams.displayId)
+      .then((ds) => ds && setDeckState(ds))
+      .catch(() => undefined)
     return () => {
       for (const u of unsubs) u()
     }
-  }, [rpc, refreshHostMeta])
+  }, [rpc, refreshHostMeta, currentDisplay?.id, hashParams.displayId])
 
   // Global keyboard fallback when window is focused
   useEffect(() => {
@@ -689,6 +701,17 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         onClose={() => setHealthOpen(false)}
         onAiRepair={(id, err) => openAgentRepair(id, err)}
       />
+      {deckState && deckState.active && deckState.phase === 'deck' && (
+        <DeckHudOverlay
+          deckState={deckState}
+          onFocusHome={() => void rpc.invoke('wm.deckFocusHome', currentDisplay?.id ?? hashParams.displayId)}
+          onNavigate={(dir) => void rpc.invoke('wm.deckNavigate', dir, currentDisplay?.id ?? hashParams.displayId)}
+          onJumpToPage={(hwnd) =>
+            void rpc.invoke('wm.deckJumpToPage', hwnd, currentDisplay?.id ?? hashParams.displayId)
+          }
+          onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+        />
+      )}
       <TrialSandboxRunner rpc={rpc} />
     </div>
   )
@@ -700,8 +723,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [displays, setDisplays] = useState<DisplayMetrics[]>([])
   const [topbarModes, setTopbarModes] = useState<Record<string, SecondaryTopbarMode>>({})
   const [editMode, setEditMode] = useState(false)
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>('free')
-  const [wmState, setWmState] = useState<WindowManagerState | null>(null)
+  const [tilingActive, setTilingActive] = useState(false)
   const [themePreset, setThemePreset] = useState<ThemePresetId>('glass-dark')
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
     supported: true,
@@ -709,7 +731,6 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     mode: 'bottom-lock',
     message: '已锁定至桌面底层',
   })
-  const [taskbarStatus, setTaskbarStatus] = useState<TaskbarStatus | null>(null)
   const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
   const [agentStatus, setAgentStatus] = useState<AgentStatusSummary | null>(null)
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
@@ -725,14 +746,13 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       })
       .catch(() => undefined)
     const refreshTopBarMeta = () => {
-      void rpc.invoke<WindowManagerState>('wm.getState').then((w) => {
-        if (w) {
-          setWmState(w)
-          setLayoutMode(w.mode)
-        }
-      }).catch(() => undefined)
+      void rpc
+        .invoke<WindowManagerState>('wm.getState')
+        .then((w) => {
+          if (w) setTilingActive(w.mode === 'tiling')
+        })
+        .catch(() => undefined)
       void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((s) => s && setAttachStatus(s)).catch(() => undefined)
-      void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
       void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveLlm(p)).catch(() => undefined)
       void rpc.invoke<AgentStatusSummary>('agent.getStatus').then((s) => s && setAgentStatus(s)).catch(() => undefined)
       void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((list) => Array.isArray(list) && setPlugins(list)).catch(() => undefined)
@@ -745,13 +765,9 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         setThemePreset(t.presetId)
       }),
       rpc.on<WindowManagerState>('wm:state', (w) => {
-        if (w) {
-          setWmState(w)
-          setLayoutMode(w.mode)
-        }
+        if (w) setTilingActive(w.mode === 'tiling')
       }),
       rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (s) => s && setAttachStatus(s)),
-      rpc.on<TaskbarStatus>('os:taskbar-status', (s) => s && setTaskbarStatus(s)),
       rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => p && setActiveLlm(p)),
       rpc.on<AgentStatusSummary>('agent:status', (s) => s && setAgentStatus(s)),
       rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => Array.isArray(list) && setPlugins(list)),
@@ -818,11 +834,9 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     <div className="w-full h-full bg-transparent">
       <StatusBarPlugin
         editMode={editMode}
-        layoutMode={layoutMode}
-        wmState={wmState}
+        tilingActive={tilingActive}
         themePreset={themePreset}
         attachStatus={attachStatus}
-        taskbarStatus={taskbarStatus}
         activeLlm={activeLlm}
         agentStatus={agentStatus}
         brokenCount={brokenCount}
@@ -836,18 +850,9 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           void rpc.invoke('shell.toggleOverlay', 'agent', { initialTab: 'settings' })
         }
         onToggleEditMode={() => void rpc.invoke('shell.toggleEditMode')}
-        onChangeLayoutMode={(mode) => {
-          setLayoutMode(mode)
-          void rpc.invoke('wm.setMode', mode)
-        }}
-        onRelayoutWindows={() => void rpc.invoke('wm.relayout')}
-        onToggleSplit={() => void rpc.invoke('wm.toggleSplit')}
         onCycleTheme={() => void rpc.invoke('shell.cycleTheme')}
         onToggleAttachDesktop={() => {
           void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer').then((s) => s && setAttachStatus(s))
-        }}
-        onToggleTaskbarMode={() => {
-          void rpc.invoke<TaskbarStatus>('os.toggleTaskbarMode').then((s) => s && setTaskbarStatus(s))
         }}
         onOpenSystemSettings={() => void rpc.invoke('os.launchApp', 'ms-settings:')}
         onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
@@ -1256,11 +1261,14 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({}))
           }
           onOpenAgent={(promptText, autoSend) => {
-            setAgentContext(
-              promptText
-                ? { initialPrompt: promptText, autoSend: Boolean(autoSend), role: 'search' }
-                : { role: 'search' }
-            )
+            const ctx: AgentOverlayContext = promptText
+              ? { initialPrompt: promptText, autoSend: Boolean(autoSend), role: 'search' }
+              : { role: 'search' }
+            if (wmState?.mode === 'agent-deck') {
+              void rpc.invoke('shell.toggleOverlay', 'agent', ctx)
+              return
+            }
+            setAgentContext(ctx)
             setView('agent')
           }}
           onOpenSwitcher={() => {
@@ -1333,9 +1341,71 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   )
 }
 
+const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const hashParams = useRef(parseWindowHashParams()).current
+  const myDisplayId = hashParams.displayId
+  const [context, setContext] = useState<AgentOverlayContext | null>(null)
+  const [deckState, setDeckState] = useState<DeckState>({
+    displayId: myDisplayId ?? 'primary',
+    active: true,
+    hasHome: true,
+    phase: 'home',
+    pagerSide: 'right',
+    peekWidthDip: 48,
+    pages: [],
+    activeIndex: 0,
+    showDeckHud: true,
+  })
+
+  useEffect(() => {
+    void rpc
+      .invoke<{ theme?: ThemeTokens }>('scene.load')
+      .then((s) => s?.theme && applyThemeToDocument(s.theme, { animate: false }))
+      .catch(() => undefined)
+    void rpc
+      .invoke<DeckState>('wm.getDeckState', myDisplayId)
+      .then((ds) => ds && setDeckState(ds))
+      .catch(() => undefined)
+
+    const unsubs = [
+      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
+      rpc.on<DeckState>('wm:deck-state', (ds) => {
+        if (!ds) return
+        if (myDisplayId && ds.displayId && ds.displayId !== myDisplayId) return
+        setDeckState(ds)
+      }),
+      rpc.on<{ displayId?: string; context?: AgentOverlayContext | null }>(
+        'agent-home:context',
+        (ev) => {
+          if (!ev?.context) return
+          if (myDisplayId && ev.displayId && ev.displayId !== myDisplayId) return
+          setContext({ ...ev.context })
+        }
+      ),
+    ]
+    return () => {
+      for (const u of unsubs) u()
+    }
+  }, [rpc, myDisplayId])
+
+  const enterDir = deckState.pagerSide === 'left' ? 'l' : 'r'
+
+  return (
+    <AgentHomeShell
+      rpc={rpc}
+      displayId={myDisplayId}
+      deckState={deckState}
+      initialContext={context}
+      onSwitchToDeck={() => void rpc.invoke('wm.deckNavigate', enterDir, myDisplayId)}
+      onFocusHome={() => void rpc.invoke('wm.deckFocusHome', myDisplayId)}
+    />
+  )
+}
+
 export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   if (rpc.role === 'topbar') return <TopBarApp rpc={rpc} />
   if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
+  if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
   if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
   return <DesktopApp rpc={rpc} />
 }

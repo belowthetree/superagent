@@ -16,6 +16,7 @@ import {
   type AgentStatusSummary,
   type AgentToolCallRecord,
   type AgentToolSummary,
+  type AgentWorkspace,
   type LlmMessage,
   type McpServerHealth,
   type ProviderModelsResponse,
@@ -316,8 +317,10 @@ export class AgentService extends Service implements AgentServiceContract {
     gw.expose('agent.listPendingApprovals', () => this.listPendingApprovals())
     gw.expose('agent.listSessions', () => this.listSessions())
     gw.expose('agent.getSession', (sessionId: string) => this.getSession(sessionId))
-    gw.expose('agent.createSession', (opts?: { title?: string; runtimeId?: string }) =>
-      this.createSession(opts)
+    gw.expose(
+      'agent.createSession',
+      (opts?: { title?: string; runtimeId?: string; workspaceId?: string }) =>
+        this.createSession(opts)
     )
     gw.expose('agent.renameSession', (sessionId: string, title: string) =>
       this.renameSession(sessionId, title)
@@ -326,6 +329,36 @@ export class AgentService extends Service implements AgentServiceContract {
       this.pinSession(sessionId, pinned)
     )
     gw.expose('agent.deleteSession', (sessionId: string) => this.deleteSession(sessionId))
+    gw.expose('agent.listWorkspaces', () => this.listWorkspaces())
+    gw.expose(
+      'agent.createWorkspace',
+      (input: {
+        name: string
+        rootPath?: string
+        color?: string
+        defaultRuntimeId?: string
+        defaultModelId?: string
+      }) => this.createWorkspace(input)
+    )
+    gw.expose(
+      'agent.updateWorkspace',
+      (
+        id: string,
+        patch: Partial<
+          Pick<
+            AgentWorkspace,
+            'name' | 'rootPath' | 'color' | 'defaultRuntimeId' | 'defaultModelId' | 'collapsed' | 'sortOrder'
+          >
+        >
+      ) => this.updateWorkspace(id, patch)
+    )
+    gw.expose('agent.deleteWorkspace', (id: string, opts?: { deleteSessions?: boolean }) =>
+      this.deleteWorkspace(id, opts)
+    )
+    gw.expose('agent.moveSessionToWorkspace', (sessionId: string, workspaceId: string | null) =>
+      this.moveSessionToWorkspace(sessionId, workspaceId)
+    )
+    gw.expose('agent.pickDirectory', () => this.pickDirectory())
     gw.expose('agent.listMemories', () => this.listMemories())
     gw.expose('agent.addMemory', (text: string, tags?: string[], sourceSessionId?: string) =>
       this.addMemory(text, tags, sourceSessionId)
@@ -464,8 +497,72 @@ export class AgentService extends Service implements AgentServiceContract {
     return this.sessionStore.getSession(sessionId)
   }
 
-  createSession(opts?: { title?: string; runtimeId?: string }): Promise<AgentSessionDetail> {
+  createSession(opts?: {
+    title?: string
+    runtimeId?: string
+    workspaceId?: string
+  }): Promise<AgentSessionDetail> {
     return this.sessionStore.createSession(opts)
+  }
+
+  private async broadcastWorkspaces(): Promise<void> {
+    if (this.state.disposed) return
+    const list = await this.sessionStore.listWorkspaces()
+    this.ownerCtx.get('gateway')?.broadcast('agent:workspaces-updated', list)
+  }
+
+  listWorkspaces(): Promise<AgentWorkspace[]> {
+    return this.sessionStore.listWorkspaces()
+  }
+
+  async createWorkspace(input: {
+    name: string
+    rootPath?: string
+    color?: string
+    defaultRuntimeId?: string
+    defaultModelId?: string
+  }): Promise<AgentWorkspace> {
+    const ws = await this.sessionStore.createWorkspace(input)
+    await this.broadcastWorkspaces()
+    return ws
+  }
+
+  async updateWorkspace(
+    id: string,
+    patch: Partial<
+      Pick<
+        AgentWorkspace,
+        'name' | 'rootPath' | 'color' | 'defaultRuntimeId' | 'defaultModelId' | 'collapsed' | 'sortOrder'
+      >
+    >
+  ): Promise<AgentWorkspace | null> {
+    const updated = await this.sessionStore.updateWorkspace(id, patch)
+    if (updated) await this.broadcastWorkspaces()
+    return updated
+  }
+
+  async deleteWorkspace(id: string, opts?: { deleteSessions?: boolean }): Promise<boolean> {
+    const ok = await this.sessionStore.deleteWorkspace(id, opts)
+    if (ok) await this.broadcastWorkspaces()
+    return ok
+  }
+
+  moveSessionToWorkspace(
+    sessionId: string,
+    workspaceId: string | null
+  ): Promise<AgentSessionMeta | null> {
+    return this.sessionStore.moveSessionToWorkspace(sessionId, workspaceId)
+  }
+
+  async pickDirectory(): Promise<string | null> {
+    if (this.ownerCtx.hostDeps.pickDirectory) {
+      return this.ownerCtx.hostDeps.pickDirectory()
+    }
+    const osb = this.ownerCtx.get('osBridge')
+    if (osb && 'pickDirectory' in osb && typeof osb.pickDirectory === 'function') {
+      return osb.pickDirectory()
+    }
+    return null
   }
 
   renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null> {
@@ -633,8 +730,11 @@ export class AgentService extends Service implements AgentServiceContract {
     if (!session) {
       session = await this.sessionStore.createSession({
         runtimeId: effectiveReq.runtimeId || cfg.defaultRuntime || 'builtin',
+        workspaceId: effectiveReq.workspaceId,
       })
     }
+    const workspaceId = session.workspaceId ?? effectiveReq.workspaceId
+    const workspace = workspaceId ? await this.sessionStore.getWorkspace(workspaceId) : null
 
     const runtimeId =
       effectiveReq.runtimeId || session.runtimeId || cfg.defaultRuntime || 'builtin'
@@ -669,7 +769,7 @@ export class AgentService extends Service implements AgentServiceContract {
     this.broadcastStatus()
 
     // Execute in background so closing overlayWindow never aborts an active run.
-    void this.executeRun(runState, effectiveReq, cfg, adapter).catch((err) => {
+    void this.executeRun(runState, effectiveReq, cfg, adapter, workspace).catch((err) => {
       console.error('[agent] unexpected run failure:', err)
     })
 
@@ -680,13 +780,14 @@ export class AgentService extends Service implements AgentServiceContract {
     run: ActiveRunState,
     req: AgentSendMessageRequest,
     cfg: AgentConfig,
-    adapter?: AgentRuntimeAdapter
+    adapter?: AgentRuntimeAdapter,
+    workspace?: AgentWorkspace | null
   ): Promise<void> {
     try {
       if (adapter && adapter.kind === 'external') {
-        await this.runExternalAdapter(run, req, adapter)
+        await this.runExternalAdapter(run, req, adapter, workspace)
       } else {
-        await this.runBuiltinLoop(run, req, cfg)
+        await this.runBuiltinLoop(run, req, cfg, workspace)
       }
     } catch (err) {
       if (run.controller.signal.aborted) {
@@ -716,7 +817,8 @@ export class AgentService extends Service implements AgentServiceContract {
   private async runExternalAdapter(
     run: ActiveRunState,
     req: AgentSendMessageRequest,
-    adapter: AgentRuntimeAdapter
+    adapter: AgentRuntimeAdapter,
+    workspace?: AgentWorkspace | null
   ): Promise<void> {
     let textBuffer = ''
     let terminalEmitted = false
@@ -738,6 +840,7 @@ export class AgentService extends Service implements AgentServiceContract {
           model: req.model,
           reasoningEffort: req.reasoningEffort,
           activeDisplayId: req.activeDisplayId,
+          workspaceCwd: workspace?.rootPath,
           attachments: req.attachments,
         },
         emit,
@@ -787,7 +890,8 @@ export class AgentService extends Service implements AgentServiceContract {
   private buildSystemPrompt(
     cfg: AgentConfig,
     memories: AgentMemoryEntry[],
-    activeDisplayId?: string
+    activeDisplayId?: string,
+    workspace?: AgentWorkspace | null
   ): string {
     const snap = this.ownerCtx.inspectHost.getSnapshot()
     const displays = this.ownerCtx.hostDeps.listDisplays?.() ?? []
@@ -819,6 +923,16 @@ export class AgentService extends Service implements AgentServiceContract {
         plugins: compactPlugins,
       })}`,
     ]
+
+    if (workspace) {
+      lines.push(
+        `当前会话工作区: ${JSON.stringify({
+          id: workspace.id,
+          name: workspace.name,
+          rootPath: workspace.rootPath,
+        })}`
+      )
+    }
 
     if (cfg.memoryEnabled && memories.length > 0) {
       lines.push(
@@ -903,12 +1017,13 @@ export class AgentService extends Service implements AgentServiceContract {
   private async runBuiltinLoop(
     run: ActiveRunState,
     req: AgentSendMessageRequest,
-    cfg: AgentConfig
+    cfg: AgentConfig,
+    workspace?: AgentWorkspace | null
   ): Promise<void> {
     const memories = cfg.memoryEnabled
       ? await this.sessionStore.recall(req.prompt, 6)
       : []
-    const systemPrompt = this.buildSystemPrompt(cfg, memories, req.activeDisplayId)
+    const systemPrompt = this.buildSystemPrompt(cfg, memories, req.activeDisplayId, workspace)
     const toolDefs = this.toolRegistry.toLlmToolDefinitions()
     const maxSteps = Math.max(1, cfg.maxSteps ?? 12)
     const failureCounts = new Map<string, number>()

@@ -689,6 +689,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       model?: string
       reasoningEffort?: string
       activeDisplayId?: string
+      workspaceCwd?: string
       attachments?: unknown[]
     },
     emit: (ev: AgentEvent) => void,
@@ -731,7 +732,11 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
 
       acpSessionId = this.sessionMap.get(req.sessionId)
       if (!acpSessionId) {
-        const cwd = this.config.cwd ? expandEnvPlaceholders(this.config.cwd, process.env) : process.cwd()
+        const cwd = req.workspaceCwd?.trim()
+          ? expandEnvPlaceholders(req.workspaceCwd.trim(), process.env)
+          : this.config.cwd
+            ? expandEnvPlaceholders(this.config.cwd, process.env)
+            : process.cwd()
         const created = await conn.request<NewSessionResponse>('session/new', {
           cwd,
           mcpServers: [],

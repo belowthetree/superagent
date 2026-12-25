@@ -4,6 +4,8 @@ import {
   computeFocusBorderOverlayLayout,
   isDisplayManaged,
   resolveDisplayTopbarMode,
+  type DeckConfig,
+  type DeckState,
   type DesktopLayerMode,
   type DwindleConfig,
   type DwindleSnapshot,
@@ -26,12 +28,13 @@ import {
 export interface WindowManagerPluginInit {
   initialMode?: LayoutMode
   dwindleConfig?: Partial<DwindleConfig>
+  deckConfig?: Partial<DeckConfig>
   focusBorderEnabled?: boolean
   snapPreviewEnabled?: boolean
 }
 
 function isPersistedLayoutMode(v: string): v is LayoutMode {
-  return v === 'free' || v === 'tiling' || v === 'grid' || v === 'monocle'
+  return v === 'free' || v === 'tiling' || v === 'grid' || v === 'monocle' || v === 'agent-deck'
 }
 
 function focusBorderEquals(a: FocusBorderState, b: FocusBorderState): boolean {
@@ -85,18 +88,27 @@ export class WindowManagerService extends Service implements WindowManagerServic
     const layoutManager = new WindowLayoutManager({
       listWindows: () => ctx.osBridge.listOpenWindows(),
       applyBatch: (placements) => ctx.osBridge.applyWindowRectsBatch(placements),
+      applyStackBatch: (orderedPlacements, insertAfterHwnd) =>
+        ctx.osBridge.applyWindowStackBatch(orderedPlacements, insertAfterHwnd),
       focusWindow: (hwnd) => ctx.osBridge.focusWindow(hwnd),
       minimizeWindow: (hwnd) => ctx.osBridge.minimizeWindow(hwnd),
       maximizeWindow: (hwnd) => ctx.osBridge.maximizeWindow(hwnd),
       restoreWindow: (hwnd) => ctx.osBridge.restoreWindow(hwnd),
       isWindowMaximized: (hwnd) => ctx.osBridge.isWindowMaximized(hwnd),
       dwindleConfig: init.dwindleConfig,
+      deckConfig: init.deckConfig,
       getWorkArea: (displayId?: string) => this.resolveWorkAreaPx(displayId),
       listDisplays: () => ctx.hostDeps.listDisplays?.() ?? [],
       getManagedDisplays: () => ctx.hostDeps.getManagedDisplays?.() ?? [],
       getMonitorsConfig: () => ctx.hostDeps.getMonitorsConfig?.() ?? DEFAULT_MONITORS_CONFIG,
       emitState: (wmState) => {
         ctx.gateway.broadcast('wm:state', wmState)
+        this.scheduleFocusBorderSettle(60)
+        this.refreshFocusBorder()
+      },
+      emitDeckState: (deckState) => {
+        ctx.hostDeps.syncAgentHomeForDeckState?.(deckState)
+        ctx.gateway.broadcast('wm:deck-state', deckState)
         this.scheduleFocusBorderSettle(60)
         this.refreshFocusBorder()
       },
@@ -107,7 +119,10 @@ export class WindowManagerService extends Service implements WindowManagerServic
         return ctx.osBridge.getWindowHandleString(win ?? null)
       },
       getDesktopHwnds: () => ctx.hostDeps.getDesktopHwnds?.() ?? [],
-      initialMode: init.initialMode ?? 'free',
+      getFocusedShellDisplayId: () => ctx.hostDeps.getFocusedShellDisplayId?.() ?? null,
+      getAgentHomeHwnd: (displayId?: string) => ctx.hostDeps.getAgentHomeHwnd?.(displayId) ?? null,
+      focusAgentHome: (displayId?: string) => ctx.hostDeps.focusAgentHome?.(displayId),
+      initialMode: init.initialMode ?? 'agent-deck',
     })
 
     this.state = {
@@ -275,6 +290,15 @@ export class WindowManagerService extends Service implements WindowManagerServic
     gw.expose('wm.preselectSplit', (axis: SplitAxis | null) => this.preselectSplit(axis))
     gw.expose('wm.getTreeSnapshot', (displayId?: string) => this.getTreeSnapshot(displayId))
     gw.expose('wm.updateDwindleConfig', (partial: Partial<DwindleConfig>) => this.updateDwindleConfig(partial))
+    gw.expose('wm.getDeckState', (displayId?: string) => this.getDeckState(displayId))
+    gw.expose('wm.getAllDeckStates', () => this.getAllDeckStates())
+    gw.expose('wm.deckNavigate', (dir: 'l' | 'r', displayId?: string) => this.deckNavigate(dir, displayId))
+    gw.expose('wm.deckExpandActive', (displayId?: string) => this.deckExpandActive(displayId))
+    gw.expose('wm.deckRestoreFromExpanded', (displayId?: string) => this.deckRestoreFromExpanded(displayId))
+    gw.expose('wm.deckFocusHome', (displayId?: string) => this.deckFocusHome(displayId))
+    gw.expose('wm.deckJumpToPage', (hwnd: string, displayId?: string) => this.deckJumpToPage(hwnd, displayId))
+    gw.expose('wm.deckToggleHome', (displayId?: string) => this.deckToggleHome(displayId))
+    gw.expose('wm.updateDeckConfig', (partial: Partial<DeckConfig>) => this.updateDeckConfig(partial))
     gw.expose('wm.listStrategies', () => this.listLayoutStrategies())
     gw.expose('wm.getDesktopLayerMode', () => deps.getDesktopLayerMode?.() ?? 'bottom-lock')
     gw.expose('wm.setDesktopLayerMode', (mode: DesktopLayerMode) =>
@@ -383,6 +407,47 @@ export class WindowManagerService extends Service implements WindowManagerServic
     return st
   }
 
+  getDeckState(displayId?: string): DeckState {
+    return this.state.layoutManager.getDeckState(displayId)
+  }
+
+  getAllDeckStates(): DeckState[] {
+    return this.state.layoutManager.getAllDeckStates()
+  }
+
+  deckNavigate(dir: 'l' | 'r', displayId?: string): DeckState {
+    return this.state.layoutManager.deckNavigate(dir, displayId)
+  }
+
+  deckExpandActive(displayId?: string): DeckState {
+    return this.state.layoutManager.deckExpandActive(displayId)
+  }
+
+  deckRestoreFromExpanded(displayId?: string): DeckState {
+    return this.state.layoutManager.deckRestoreFromExpanded(displayId)
+  }
+
+  deckFocusHome(displayId?: string): DeckState {
+    return this.state.layoutManager.deckFocusHome(displayId)
+  }
+
+  deckJumpToPage(hwnd: string, displayId?: string): DeckState {
+    return this.state.layoutManager.deckJumpToPage(hwnd, displayId)
+  }
+
+  deckToggleHome(displayId?: string): DeckState {
+    return this.state.layoutManager.deckToggleHome(displayId)
+  }
+
+  async updateDeckConfig(partial: Partial<DeckConfig>): Promise<DeckState> {
+    const st = this.state.layoutManager.updateDeckConfig(partial)
+    await this.ownerCtx.configPatch.applyPatch((p) => {
+      p.deck = { ...(p.deck ?? {}), ...partial }
+      return p
+    })
+    return st
+  }
+
   registerLayoutStrategy(strategy: LayoutStrategy): void {
     this.state.layoutManager.registerStrategy(strategy)
   }
@@ -420,6 +485,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
 
   clearTilingHotkeys(): void {
     this.ownerCtx.osBridge.setTilingWinHotkeysEnabled(false)
+    this.ownerCtx.osBridge.setWinArrowHotkeysEnabled(false)
     while (this.state.tilingHotkeyDisposers.length > 0) {
       const dispose = this.state.tilingHotkeyDisposers.pop()
       try {
@@ -433,26 +499,41 @@ export class WindowManagerService extends Service implements WindowManagerServic
   syncTilingHotkeys(): void {
     this.clearTilingHotkeys()
     const deps = this.ownerCtx.hostDeps
-    if (this.getMode() !== 'tiling' || deps.isSmokeTest || deps.isPanicActive?.()) return
-    const osb = this.ownerCtx.osBridge
+    if (deps.isSmokeTest || deps.isPanicActive?.()) return
     const wm = this.state.layoutManager
+    const managedIds = wm.getManagedDisplayIds()
+    const hasTiling =
+      managedIds.length > 0
+        ? managedIds.some((id) => wm.getEffectiveMode(id) === 'tiling')
+        : this.getMode() === 'tiling'
+    const hasDeck =
+      managedIds.length > 0
+        ? managedIds.some((id) => wm.getEffectiveMode(id) === 'agent-deck')
+        : this.getMode() === 'agent-deck'
 
-    const bindings: Array<[string, () => void]> = [
-      ['Alt+H', () => wm.moveFocus('l')],
-      ['Alt+J', () => wm.moveFocus('d')],
-      ['Alt+K', () => wm.moveFocus('u')],
-      ['Alt+L', () => wm.moveFocus('r')],
-      ['Alt+Shift+H', () => wm.swapWindow('l')],
-      ['Alt+Shift+J', () => wm.swapWindow('d')],
-      ['Alt+Shift+K', () => wm.swapWindow('u')],
-      ['Alt+Shift+L', () => wm.swapWindow('r')],
-      ['Alt+R', () => wm.toggleSplit()],
-      ['Alt+Shift+F', () => wm.toggleActiveFloating()],
-      ['Alt+=', () => wm.resizeActive(0.05)],
-      ['Alt+-', () => wm.resizeActive(-0.05)],
-    ]
+    if (!hasTiling && !hasDeck) return
+    const osb = this.ownerCtx.osBridge
+
+    const bindings: Array<[string, () => void]> = []
+    if (hasTiling) {
+      bindings.push(
+        ['Alt+H', () => wm.moveFocus('l')],
+        ['Alt+J', () => wm.moveFocus('d')],
+        ['Alt+K', () => wm.moveFocus('u')],
+        ['Alt+L', () => wm.moveFocus('r')],
+        ['Alt+Shift+H', () => wm.swapWindow('l')],
+        ['Alt+Shift+J', () => wm.swapWindow('d')],
+        ['Alt+Shift+K', () => wm.swapWindow('u')],
+        ['Alt+Shift+L', () => wm.swapWindow('r')],
+        ['Alt+R', () => wm.toggleSplit()],
+        ['Alt+Shift+F', () => wm.toggleActiveFloating()],
+        ['Alt+=', () => wm.resizeActive(0.05)],
+        ['Alt+-', () => wm.resizeActive(-0.05)]
+      )
+    }
     if (process.platform === 'win32') {
-      osb.setTilingWinHotkeysEnabled(true)
+      osb.setTilingWinHotkeysEnabled(hasTiling)
+      osb.setWinArrowHotkeysEnabled(hasTiling || hasDeck)
     } else {
       bindings.push(
         ['Super+Left', () => wm.moveFocus('l')],
@@ -462,10 +543,14 @@ export class WindowManagerService extends Service implements WindowManagerServic
         ['CommandOrControl+Super+Left', () => wm.swapWindow('l')],
         ['CommandOrControl+Super+Right', () => wm.swapWindow('r')],
         ['CommandOrControl+Super+Up', () => wm.swapWindow('u')],
-        ['CommandOrControl+Super+Down', () => wm.swapWindow('d')],
-        ['Super+N', () => wm.minimizeActive()],
-        ['Super+M', () => wm.toggleMaximizeActive()]
+        ['CommandOrControl+Super+Down', () => wm.swapWindow('d')]
       )
+      if (hasTiling) {
+        bindings.push(
+          ['Super+N', () => wm.minimizeActive()],
+          ['Super+M', () => wm.toggleMaximizeActive()]
+        )
+      }
     }
     for (const [accel, fn] of bindings) {
       this.state.tilingHotkeyDisposers.push(osb.registerHotkey(accel, fn))
@@ -521,6 +606,14 @@ export class WindowManagerService extends Service implements WindowManagerServic
         this.emitFocusBorder({ active: false })
         return
       }
+    }
+    // Only tiling mode renders the external window focus border.
+    const effectiveMode = this.state.layoutManager.getEffectiveMode(
+      displayId ?? this.state.layoutManager.getPrimaryDisplayId()
+    )
+    if (effectiveMode !== 'tiling') {
+      this.emitFocusBorder({ active: false })
+      return
     }
     const metrics =
       deps.getDisplayMetrics?.(displayId) ?? deps.getPrimaryDisplayMetrics?.()

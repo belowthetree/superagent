@@ -1,6 +1,6 @@
 # superagent incremental config patch
 plugins: {}
-windowLayoutMode: tiling
+windowLayoutMode: agent-deck
 taskbarMode: immersive
 activeLlmProvider: deepseek
 agent:

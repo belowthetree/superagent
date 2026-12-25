@@ -1,0 +1,157 @@
+import React from 'react'
+import { Bot, ChevronLeft, ChevronRight, Layers, Search } from 'lucide-react'
+import { getDeckDirections, type DeckState } from '@superagent/shared'
+
+export interface DeckHudOverlayProps {
+  deckState: DeckState
+  onFocusHome: () => void
+  onNavigate: (dir: 'l' | 'r') => void
+  onJumpToPage: (hwnd: string) => void
+  onOpenLauncher: () => void
+}
+
+/**
+ * Interactive bottom deck HUD rendered in DesktopApp's uncovered stage footer
+ * (`showDeckHud` reserves 44px at the bottom of `stagePx` while in `deck` phase).
+ */
+export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
+  deckState,
+  onFocusHome,
+  onNavigate,
+  onJumpToPage,
+  onOpenLauncher,
+}) => {
+  const { enterDir, returnDir } = getDeckDirections(deckState.pagerSide)
+  const isRight = deckState.pagerSide === 'right'
+  const peekOffset = deckState.hasHome ? deckState.peekWidthDip : 0
+  const enterLabel = enterDir === 'r' ? 'Win+→' : 'Win+←'
+  const returnLabel = returnDir === 'l' ? 'Win+←' : 'Win+→'
+
+  if (!deckState.active || deckState.phase !== 'deck') return null
+  if (!deckState.hasHome && deckState.pages.length === 0) return null
+
+  const offsetStyle: React.CSSProperties = isRight
+    ? { left: `${peekOffset}px`, right: 0 }
+    : { left: 0, right: `${peekOffset}px` }
+
+  return (
+    <>
+      {deckState.pages.length === 0 && (
+        <div
+          className="fixed top-10 bottom-12 flex items-center justify-center pointer-events-none"
+          style={{ ...offsetStyle, zIndex: 25 }}
+        >
+          <div className="desk-material-strong pointer-events-auto px-6 py-5 rounded-2xl flex flex-col items-center gap-3 text-center max-w-[380px]">
+            <div
+              className="w-10 h-10 rounded-xl flex items-center justify-center"
+              style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
+            >
+              <Layers size={18} />
+            </div>
+            <div>
+              <div className="text-[13.5px] font-semibold">翻页工作区为空</div>
+              <div className="text-[11.5px] mt-1" style={{ color: 'var(--desk-text-secondary)' }}>
+                按 Alt+Space 启动应用，打开的窗口会自动排成堆叠卡片
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button onClick={onOpenLauncher} className="desk-btn desk-btn-sm desk-btn-primary desk-pressable">
+                <Search size={12} /> 启动应用
+              </button>
+              <button onClick={onFocusHome} className="desk-btn desk-btn-sm desk-pressable">
+                <Bot size={12} /> 返回智体 ({returnLabel})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deckState.showDeckHud && (
+        <div
+          className="fixed bottom-1.5 h-9 flex items-center justify-center pointer-events-none"
+          style={{ ...offsetStyle, zIndex: 40 }}
+        >
+          <div className="desk-material-strong pointer-events-auto h-8 px-2 rounded-full flex items-center gap-1.5 max-w-[92%] overflow-hidden text-[11.5px]">
+            {deckState.hasHome && (
+              <>
+                <button
+                  onClick={onFocusHome}
+                  className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill h-6 px-2 text-[11px] shrink-0"
+                  title={`返回常驻智体主页 (${returnLabel})`}
+                >
+                  <Bot size={12} style={{ color: 'var(--desk-accent)' }} />
+                  <span>主页</span>
+                </button>
+
+                <span className="w-px h-3.5 shrink-0" style={{ background: 'var(--desk-separator)' }} />
+              </>
+            )}
+
+            <button
+              onClick={() => onNavigate('l')}
+              className="w-6 h-6 rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0"
+              title="向左翻页 (Win+←)"
+              aria-label="向左翻页"
+            >
+              <ChevronLeft size={13} />
+            </button>
+
+            <div className="flex items-center gap-1 min-w-0 overflow-x-auto">
+              {deckState.pages.map((page, idx) => {
+                const isActive = idx === deckState.activeIndex
+                const shortTitle =
+                  page.title.length > 14 ? `${page.title.slice(0, 13)}…` : page.title || page.processName || `页 ${idx + 1}`
+                return (
+                  <button
+                    key={page.hwnd}
+                    onClick={() => onJumpToPage(page.hwnd)}
+                    className="h-6 px-2 rounded-full flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                    style={{
+                      background: isActive ? 'var(--desk-accent)' : 'transparent',
+                      color: isActive ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
+                    }}
+                    title={page.title}
+                  >
+                    {page.iconDataUrl ? (
+                      <img src={page.iconDataUrl} alt="" className="w-3.5 h-3.5 rounded-[3px] shrink-0" />
+                    ) : (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{
+                          background: isActive ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
+                        }}
+                      />
+                    )}
+                    {isActive && <span className="font-medium text-[11px]">{shortTitle}</span>}
+                  </button>
+                )
+              })}
+            </div>
+
+            <button
+              onClick={() => onNavigate('r')}
+              className="w-6 h-6 rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0"
+              title="向右翻页 (Win+→)"
+              aria-label="向右翻页"
+            >
+              <ChevronRight size={13} />
+            </button>
+
+            {deckState.pages.length > 0 && (
+              <span
+                className="text-[10.5px] tabular-nums px-1 shrink-0"
+                style={{ color: 'var(--desk-text-secondary)' }}
+              >
+                {deckState.activeIndex + 1}/{deckState.pages.length}
+              </span>
+            )}
+
+            <span className="hidden md:inline text-[10px] px-1 shrink-0" style={{ color: 'var(--desk-text-secondary)' }}>
+              {enterLabel} 翻页 · Win+↑ 放大
+            </span>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
