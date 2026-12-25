@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "688903ee-8a1a-4667-8ace-6f9b28a40ba1",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-25T03:10:00Z",
+  "updated_at": "2026-12-25T03:11:10Z",
+  "turn_count": 1,
+  "step_count": 6,
+  "token_summary": {
+    "input_tokens": 124406,
+    "cache_read_tokens": 317993,
+    "output_tokens": 17300
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "f20f9c934ce220794d8231d32304a5c7ab1c62ba",
+    "head_commit": "f20f9c934ce220794d8231d32304a5c7ab1c62ba",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 73,
+      "insertions": 808,
+      "deletions": 843
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 52,
+    "counts_by_category": {
+      "workspace_path": 52
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {}
+}
