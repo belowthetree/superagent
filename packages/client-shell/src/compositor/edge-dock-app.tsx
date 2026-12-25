@@ -183,12 +183,10 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           height: layout.peekHeight,
           borderRadius: '0 0 8px 8px',
           background: 'var(--desk-bg-surface-strong)',
-          backdropFilter: 'var(--desk-material)',
-          WebkitBackdropFilter: 'var(--desk-material)',
           borderLeft: '1px solid var(--desk-border)',
           borderRight: '1px solid var(--desk-border)',
           borderBottom: '1px solid var(--desk-border)',
-          boxShadow: isLight ? '0 2px 6px rgba(0, 0, 0, 0.08)' : '0 2px 8px rgba(0, 0, 0, 0.35)',
+          boxShadow: isLight ? '0 3px 10px rgba(15, 23, 42, 0.09)' : '0 3px 10px rgba(0, 0, 0, 0.34)',
           opacity: isDrawerVisible ? 0 : 1,
           pointerEvents: isDrawerVisible ? 'none' : 'auto',
           transition: 'opacity 140ms ease',
@@ -217,14 +215,12 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           height: layout.panelHeight,
           borderRadius: '0 0 var(--desk-radius) var(--desk-radius)',
           background: 'var(--desk-bg-surface-strong)',
-          backdropFilter: 'var(--desk-material)',
-          WebkitBackdropFilter: 'var(--desk-material)',
           borderLeft: '1px solid var(--desk-border)',
           borderRight: '1px solid var(--desk-border)',
           borderBottom: '1px solid var(--desk-border)',
           boxShadow: isLight
-            ? '0 10px 24px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.06)'
-            : '0 14px 28px rgba(0, 0, 0, 0.45), 0 0 0 0.5px rgba(0, 0, 0, 0.5)',
+            ? '0 10px 26px rgba(15, 23, 42, 0.10), 0 2px 8px rgba(15, 23, 42, 0.05)'
+            : '0 14px 30px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.24)',
           color: 'var(--desk-text-primary)',
           transform: isDrawerVisible
             ? 'translate3d(0, 0, 0)'

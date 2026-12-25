@@ -57,8 +57,8 @@ export interface StatusBarPluginProps {
 const THEME_LABELS: Record<ThemePresetId, string> = {
   'neumorph-light': '新拟物浅色',
   'neumorph-dark': '新拟物深色',
-  'glass-dark': '毛玻璃深色',
-  'glass-light': '毛玻璃浅色',
+  'glass-dark': '扁平深色',
+  'glass-light': '扁平浅色',
 }
 
 /**
@@ -131,8 +131,6 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         style={{
           zIndex: 900,
           background: 'var(--desk-bg-surface-strong)',
-          backdropFilter: 'var(--desk-material)',
-          WebkitBackdropFilter: 'var(--desk-material)',
           borderBottom: '1px solid var(--desk-border)',
           color: 'var(--desk-text-primary)',
         }}
@@ -200,8 +198,6 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
       style={{
         zIndex: 900,
         background: 'var(--desk-bg-surface-strong)',
-        backdropFilter: 'var(--desk-material)',
-        WebkitBackdropFilter: 'var(--desk-material)',
         borderBottom: '1px solid var(--desk-border)',
         color: 'var(--desk-text-primary)',
       }}

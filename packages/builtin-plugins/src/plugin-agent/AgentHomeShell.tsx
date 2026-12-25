@@ -84,8 +84,8 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           borderLeft: !isRight ? '1px solid var(--desk-border)' : undefined,
           boxShadow: isPeek
             ? isRight
-              ? '10px 0 32px rgba(0, 0, 0, 0.38)'
-              : '-10px 0 32px rgba(0, 0, 0, 0.38)'
+              ? '10px 0 32px rgba(15, 23, 42, 0.12)'
+              : '-10px 0 32px rgba(15, 23, 42, 0.12)'
             : undefined,
         }}
       >
@@ -120,8 +120,6 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
               width: `${peekW}px`,
               ...(isRight ? { right: 0 } : { left: 0 }),
               background: 'var(--desk-bg-surface-strong)',
-              backdropFilter: 'var(--desk-material)',
-              WebkitBackdropFilter: 'var(--desk-material)',
               color: 'var(--desk-text-primary)',
               borderLeft: isRight ? '1px solid var(--desk-separator)' : undefined,
               borderRight: !isRight ? '1px solid var(--desk-separator)' : undefined,

@@ -16,6 +16,15 @@ import {
   type OsWindowInfo,
 } from '@superagent/shared'
 import { motionClass } from '../motion'
+import {
+  LAUNCHPAD_APPS_PER_PAGE,
+  getLaunchpadPageItemCount,
+  resolveLaunchpadColsFromWidth,
+  stepLaunchpadGridNavigation,
+  type LaunchpadNavDirection,
+} from './navigation'
+
+export * from './navigation'
 
 export interface LaunchpadPanelProps {
   apps: OsAppInfo[]
@@ -30,7 +39,9 @@ export interface LaunchpadPanelProps {
   onResolveAppIcons?: (targets: string[]) => Promise<Record<string, string>>
 }
 
-const APPS_PER_PAGE = 28
+const ICON_CHUNK_SIZE = 7
+const WHEEL_COOLDOWN_MS = 220
+const zhCollator = new Intl.Collator('zh-CN')
 
 const SQUIRCLE_GRADIENTS = [
   'linear-gradient(145deg, #0a84ff, #5e5ce6)',
@@ -73,6 +84,22 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
   const [hoveredWinHwnd, setHoveredWinHwnd] = useState<string | null>(null)
   const requestedIconsRef = useRef<Set<string>>(new Set())
   const searchRef = useRef<HTMLInputElement>(null)
+  const gridRef = useRef<HTMLDivElement>(null)
+  const resolveIconsRef = useRef(onResolveAppIcons)
+  const resolvedIconsRef = useRef(resolvedIcons)
+  const mountedRef = useRef(true)
+  const lastWheelAtRef = useRef(0)
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
+
+  resolveIconsRef.current = onResolveAppIcons
+  resolvedIconsRef.current = resolvedIcons
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     requestAnimationFrame(() => searchRef.current?.focus())
@@ -80,46 +107,74 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
 
   const filteredApps = useMemo(() => {
     const q = query.trim().toLowerCase()
-    const base = [...apps].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+    const base = [...apps].sort((a, b) => zhCollator.compare(a.name, b.name))
     if (!q) return base
     return base.filter(
       (a) => a.name.toLowerCase().includes(q) || a.path.toLowerCase().includes(q)
     )
   }, [apps, query])
 
-  const pageCount = Math.max(1, Math.ceil(filteredApps.length / APPS_PER_PAGE))
+  const pageCount = Math.max(1, Math.ceil(filteredApps.length / LAUNCHPAD_APPS_PER_PAGE))
   const safePage = Math.min(page, pageCount - 1)
   const pageApps = useMemo(() => {
-    const start = safePage * APPS_PER_PAGE
-    return filteredApps.slice(start, start + APPS_PER_PAGE)
+    const start = safePage * LAUNCHPAD_APPS_PER_PAGE
+    return filteredApps.slice(start, start + LAUNCHPAD_APPS_PER_PAGE)
   }, [filteredApps, safePage])
+  const safeSelectedIndex =
+    pageApps.length > 0 ? Math.min(selectedIndex, pageApps.length - 1) : 0
 
   useEffect(() => {
     setPage(0)
     setSelectedIndex(0)
   }, [query])
 
-  // 按需为当前页可见应用加载原生 64x64 图标
   useEffect(() => {
-    if (!onResolveAppIcons || pageApps.length === 0) return
+    if (pageApps.length > 0 && selectedIndex >= pageApps.length) {
+      setSelectedIndex(pageApps.length - 1)
+    }
+  }, [pageApps.length, selectedIndex])
+
+  // 分块按需加载当前页可见应用图标，切页时取消未开始的批次且避免依赖回调引用抖动
+  useEffect(() => {
+    const resolveFn = resolveIconsRef.current
+    if (!resolveFn || pageApps.length === 0) return
     const missing: string[] = []
     for (const app of pageApps) {
-      if (app.icon || resolvedIcons[app.path] || requestedIconsRef.current.has(app.path)) continue
-      requestedIconsRef.current.add(app.path)
+      if (
+        app.icon ||
+        resolvedIconsRef.current[app.path] ||
+        requestedIconsRef.current.has(app.path)
+      ) {
+        continue
+      }
       missing.push(app.path)
     }
     if (missing.length === 0) return
     let cancelled = false
-    void onResolveAppIcons(missing)
-      .then((map) => {
-        if (cancelled || !map || Object.keys(map).length === 0) return
-        setResolvedIcons((prev) => ({ ...prev, ...map }))
-      })
-      .catch(() => undefined)
+    void (async () => {
+      for (let i = 0; i < missing.length; i += ICON_CHUNK_SIZE) {
+        if (cancelled || !mountedRef.current) break
+        const fn = resolveIconsRef.current
+        if (!fn) break
+        const chunk = missing.slice(i, i + ICON_CHUNK_SIZE).filter(
+          (p) => !resolvedIconsRef.current[p] && !requestedIconsRef.current.has(p)
+        )
+        if (chunk.length === 0) continue
+        for (const p of chunk) requestedIconsRef.current.add(p)
+        try {
+          const map = await fn(chunk)
+          if (mountedRef.current && map && Object.keys(map).length > 0) {
+            setResolvedIcons((prev) => ({ ...prev, ...map }))
+          }
+        } catch {
+          for (const p of chunk) requestedIconsRef.current.delete(p)
+        }
+      }
+    })()
     return () => {
       cancelled = true
     }
-  }, [pageApps, onResolveAppIcons, resolvedIcons])
+  }, [pageApps])
 
   const openWindows = useMemo(
     () => windows.filter((w) => !w.isSuperagent),
@@ -134,38 +189,99 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     [openWindows]
   )
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      onClose()
-      return
+  const getGridCols = (): number => {
+    const el = gridRef.current
+    if (el) {
+      const cols = window
+        .getComputedStyle(el)
+        .gridTemplateColumns.trim()
+        .split(/\s+/)
+        .filter(Boolean).length
+      if (cols > 0) return cols
     }
-    if (pageApps.length === 0) return
-    if (e.key === 'ArrowRight') {
-      e.preventDefault()
-      setSelectedIndex((i) => (i + 1) % pageApps.length)
-    } else if (e.key === 'ArrowLeft') {
-      e.preventDefault()
-      setSelectedIndex((i) => (i - 1 + pageApps.length) % pageApps.length)
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault()
-      setSelectedIndex((i) => Math.min(pageApps.length - 1, i + 7))
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault()
-      setSelectedIndex((i) => Math.max(0, i - 7))
-    } else if (e.key === 'Enter' && pageApps[selectedIndex]) {
-      e.preventDefault()
-      onLaunchApp(pageApps[selectedIndex].path)
-      onClose()
-    }
+    return resolveLaunchpadColsFromWidth(window.innerWidth)
   }
+
+  const jumpToPage = (targetPage: number, preserveSelected = true) => {
+    const clampedPage = Math.max(0, Math.min(pageCount - 1, targetPage))
+    const targetCount = getLaunchpadPageItemCount(
+      filteredApps.length,
+      clampedPage,
+      LAUNCHPAD_APPS_PER_PAGE
+    )
+    setPage(clampedPage)
+    setSelectedIndex(
+      targetCount <= 0 ? 0 : preserveSelected ? Math.min(safeSelectedIndex, targetCount - 1) : 0
+    )
+  }
+
+  useEffect(() => {
+    if (exiting) return
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+        return
+      }
+      if (
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp'
+      ) {
+        if (filteredApps.length === 0) return
+        e.preventDefault()
+        const next = stepLaunchpadGridNavigation({
+          page: safePage,
+          pageCount,
+          selectedIndex: safeSelectedIndex,
+          totalItems: filteredApps.length,
+          cols: getGridCols(),
+          appsPerPage: LAUNCHPAD_APPS_PER_PAGE,
+          direction: e.key as LaunchpadNavDirection,
+        })
+        setPage(next.page)
+        setSelectedIndex(next.selectedIndex)
+        return
+      }
+      if (e.key === 'PageDown' || e.key === 'PageUp') {
+        if (pageCount <= 1) return
+        e.preventDefault()
+        const nextPage =
+          e.key === 'PageDown'
+            ? Math.min(pageCount - 1, safePage + 1)
+            : Math.max(0, safePage - 1)
+        const targetCount = getLaunchpadPageItemCount(
+          filteredApps.length,
+          nextPage,
+          LAUNCHPAD_APPS_PER_PAGE
+        )
+        setPage(nextPage)
+        setSelectedIndex(targetCount > 0 ? Math.min(safeSelectedIndex, targetCount - 1) : 0)
+        return
+      }
+      if (e.key === 'Enter') {
+        if (document.activeElement instanceof HTMLButtonElement) return
+        const target = pageApps[safeSelectedIndex]
+        if (!target) return
+        e.preventDefault()
+        onLaunchApp(target.path)
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onWindowKeyDown)
+    return () => window.removeEventListener('keydown', onWindowKeyDown)
+  }, [exiting, filteredApps.length, pageApps, pageCount, safePage, safeSelectedIndex, onClose, onLaunchApp])
 
   const handleWheel = (e: React.WheelEvent) => {
     if (pageCount <= 1) return
     if (Math.abs(e.deltaY) < 20 && Math.abs(e.deltaX) < 20) return
+    const now = Date.now()
+    if (now - lastWheelAtRef.current < WHEEL_COOLDOWN_MS) return
+    lastWheelAtRef.current = now
     const forward = e.deltaY > 0 || e.deltaX > 0
-    setPage((p) => (forward ? Math.min(pageCount - 1, p + 1) : Math.max(0, p - 1)))
-    setSelectedIndex(0)
+    jumpToPage(forward ? safePage + 1 : safePage - 1, false)
   }
 
   const renderDockItem = (win: OsWindowInfo) => {
@@ -229,14 +345,14 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
           className="relative w-12 h-12 rounded-[14px] flex items-center justify-center cursor-pointer transition-transform duration-150"
           style={{
             transform: isHovered ? 'translateY(-8px) scale(1.16)' : 'translateY(0) scale(1)',
-            background: win.isMinimized ? 'rgba(255,255,255,0.08)' : 'var(--desk-bg-control)',
+            background: 'var(--desk-bg-control)',
             border: win.isForeground
               ? '1.5px solid var(--desk-accent)'
               : '1px solid var(--desk-border)',
             opacity: win.isMinimized ? 0.78 : 1,
             boxShadow: isHovered
-              ? '0 10px 24px rgba(0,0,0,0.42)'
-              : '0 4px 10px rgba(0,0,0,0.22)',
+              ? '0 8px 20px rgba(15, 23, 42, 0.14)'
+              : '0 2px 6px rgba(15, 23, 42, 0.06)',
           }}
         >
           {win.iconDataUrl ? (
@@ -274,7 +390,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
               ? 'var(--desk-accent)'
               : win.isMinimized
                 ? 'var(--desk-warning)'
-                : 'rgba(255,255,255,0.48)',
+                : 'var(--desk-text-secondary)',
           }}
         />
       </div>
@@ -285,171 +401,175 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     <div
       className={`fixed inset-0 flex flex-col items-center justify-between pt-14 pb-6 px-6 select-none ${motionClass(exiting, 'fade')}`}
       style={{
-        background: 'rgba(10, 14, 28, 0.56)',
+        background: 'var(--desk-scrim)',
         pointerEvents: exiting ? 'none' : undefined,
       }}
-      onKeyDown={handleKeyDown}
       onWheel={handleWheel}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
       tabIndex={-1}
     >
-      {/* 顶部居中的毛玻璃搜索胶囊 */}
+      {/* 居中扁平白色卡片：承载搜索栏、分页应用网格与页码指示器 */}
       <div
-        className={`w-full max-w-[320px] flex items-center gap-2 px-3.5 h-9 rounded-full ${motionClass(exiting, 'pop')}`}
-        style={{
-          background: 'rgba(255, 255, 255, 0.14)',
-          border: '1px solid rgba(255, 255, 255, 0.22)',
-          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.24)',
-        }}
-      >
-        <Search size={14} style={{ color: 'rgba(255,255,255,0.72)' }} className="shrink-0" />
-        <input
-          ref={searchRef}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索已安装应用..."
-          className="flex-1 bg-transparent outline-none text-[13px] placeholder:text-white/55"
-          style={{ color: '#fff' }}
-        />
-        {query && (
-          <button
-            onClick={() => setQuery('')}
-            className="w-4 h-4 rounded-full flex items-center justify-center opacity-75 hover:opacity-100 cursor-pointer"
-            style={{ background: 'rgba(255,255,255,0.2)', color: '#fff' }}
-            aria-label="清除搜索"
-          >
-            <X size={10} />
-          </button>
-        )}
-      </div>
-
-      {/* 中央分页 Launchpad 应用网格 */}
-      <div
-        className={`relative flex-1 w-full max-w-[1120px] flex flex-col items-center justify-center my-4 ${motionClass(exiting, 'pop')}`}
+        className={`w-full max-w-[960px] flex-1 max-h-[calc(100vh-170px)] flex flex-col items-center justify-between px-6 py-5 rounded-[20px] desk-material-strong ${motionClass(exiting, 'pop')}`}
         onMouseDown={(e) => {
-          if (e.target === e.currentTarget) onClose()
+          if (e.target === e.currentTarget) e.stopPropagation()
         }}
       >
-        {pageCount > 1 && (
-          <>
+        {/* 顶部居中搜索胶囊 */}
+        <div
+          className="w-full max-w-[320px] flex items-center gap-2 px-3.5 h-9 rounded-full shrink-0"
+          style={{
+            background: 'var(--desk-bg-control)',
+            border: '1px solid var(--desk-border)',
+          }}
+        >
+          <Search size={14} style={{ color: 'var(--desk-text-secondary)' }} className="shrink-0" />
+          <input
+            ref={searchRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索已安装应用..."
+            className="flex-1 bg-transparent outline-none text-[13px]"
+            style={{ color: 'var(--desk-text-primary)' }}
+          />
+          {query && (
             <button
-              onClick={() => setPage((p) => Math.max(0, p - 1))}
-              disabled={safePage === 0}
-              aria-label="上一页"
-              className="absolute left-0 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-25"
-              style={{
-                background: 'rgba(255,255,255,0.12)',
-                border: '1px solid rgba(255,255,255,0.18)',
-                color: '#fff',
-              }}
+              onClick={() => setQuery('')}
+              className="w-4 h-4 rounded-full flex items-center justify-center opacity-75 hover:opacity-100 cursor-pointer"
+              style={{ background: 'var(--desk-bg-active)', color: 'var(--desk-text-primary)' }}
+              aria-label="清除搜索"
             >
-              <ChevronLeft size={18} />
+              <X size={10} />
             </button>
-            <button
-              onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-              disabled={safePage >= pageCount - 1}
-              aria-label="下一页"
-              className="absolute right-0 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-25"
-              style={{
-                background: 'rgba(255,255,255,0.12)',
-                border: '1px solid rgba(255,255,255,0.18)',
-                color: '#fff',
-              }}
-            >
-              <ChevronRight size={18} />
-            </button>
-          </>
-        )}
+          )}
+        </div>
 
-        {pageApps.length === 0 ? (
-          <div className="text-sm" style={{ color: 'rgba(255,255,255,0.68)' }}>
-            未找到匹配应用
-          </div>
-        ) : (
-          <div className="w-full px-12 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-7 gap-x-4 gap-y-6 justify-items-center">
-            {pageApps.map((app, idx) => {
-              const iconUrl = app.icon || resolvedIcons[app.path]
-              const selected = idx === selectedIndex
-              return (
-                <button
-                  key={app.id}
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  onClick={() => {
-                    onLaunchApp(app.path)
-                    onClose()
-                  }}
-                  className="group w-[112px] flex flex-col items-center gap-2 py-2 px-1 rounded-2xl cursor-pointer transition-transform duration-150"
-                  style={{
-                    background: selected ? 'rgba(255,255,255,0.12)' : 'transparent',
-                    transform: selected ? 'scale(1.04)' : 'scale(1)',
-                  }}
-                  title={app.path}
-                >
-                  <div
-                    className="w-16 h-16 rounded-[18px] flex items-center justify-center overflow-hidden transition-transform duration-150 group-hover:scale-105"
-                    style={
-                      iconUrl
-                        ? {
-                            background: 'rgba(255,255,255,0.10)',
-                            boxShadow: '0 8px 20px rgba(0,0,0,0.28)',
-                          }
-                        : {
-                            background: pickGradient(app.name),
-                            boxShadow: '0 8px 20px rgba(0,0,0,0.32)',
-                          }
-                    }
-                  >
-                    {iconUrl ? (
-                      <img src={iconUrl} alt="" className="w-12 h-12 object-contain" draggable={false} />
-                    ) : (
-                      <Terminal size={26} color="#fff" />
-                    )}
-                  </div>
-                  <span
-                    className="text-[12px] font-medium text-center leading-tight line-clamp-2 max-w-[104px]"
-                    style={{
-                      color: '#fff',
-                      textShadow: '0 1px 4px rgba(0,0,0,0.65)',
-                    }}
-                  >
-                    {app.name}
-                  </span>
-                </button>
-              )
-            })}
-          </div>
-        )}
-
-        {pageCount > 1 && (
-          <div className="flex items-center gap-2 mt-6">
-            {Array.from({ length: pageCount }).map((_, idx) => (
+        {/* 中央分页 Launchpad 应用网格 */}
+        <div className="relative flex-1 w-full flex flex-col items-center justify-center my-4 min-h-0">
+          {pageCount > 1 && (
+            <>
               <button
-                key={idx}
-                onClick={() => {
-                  setPage(idx)
-                  setSelectedIndex(0)
-                }}
-                aria-label={`第 ${idx + 1} 页`}
-                className="w-2 h-2 rounded-full cursor-pointer transition-all"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => jumpToPage(safePage - 1)}
+                disabled={safePage === 0}
+                aria-label="上一页"
+                className="absolute left-0 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-25"
                 style={{
-                  background: idx === safePage ? '#fff' : 'rgba(255,255,255,0.35)',
-                  transform: idx === safePage ? 'scale(1.25)' : 'scale(1)',
+                  background: 'var(--desk-bg-control)',
+                  border: '1px solid var(--desk-border)',
+                  color: 'var(--desk-text-primary)',
                 }}
-              />
-            ))}
-          </div>
-        )}
+              >
+                <ChevronLeft size={18} />
+              </button>
+              <button
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => jumpToPage(safePage + 1)}
+                disabled={safePage >= pageCount - 1}
+                aria-label="下一页"
+                className="absolute right-0 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-25"
+                style={{
+                  background: 'var(--desk-bg-control)',
+                  border: '1px solid var(--desk-border)',
+                  color: 'var(--desk-text-primary)',
+                }}
+              >
+                <ChevronRight size={18} />
+              </button>
+            </>
+          )}
+
+          {pageApps.length === 0 ? (
+            <div className="text-sm" style={{ color: 'var(--desk-text-secondary)' }}>
+              未找到匹配应用
+            </div>
+          ) : (
+            <div
+              ref={gridRef}
+              className="w-full px-12 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-7 gap-x-4 gap-y-6 justify-items-center"
+            >
+              {pageApps.map((app, idx) => {
+                const iconUrl = app.icon || resolvedIcons[app.path]
+                const selected = idx === safeSelectedIndex
+                return (
+                  <button
+                    key={app.id}
+                    onMouseMove={(e) => {
+                      const prev = lastPointerRef.current
+                      if (prev && prev.x === e.clientX && prev.y === e.clientY) return
+                      lastPointerRef.current = { x: e.clientX, y: e.clientY }
+                      setSelectedIndex(idx)
+                    }}
+                    onClick={() => {
+                      onLaunchApp(app.path)
+                      onClose()
+                    }}
+                    className="group w-[112px] flex flex-col items-center gap-2 py-2 px-1 rounded-2xl cursor-pointer transition-transform duration-150"
+                    style={{
+                      background: selected ? 'var(--desk-bg-hover)' : 'transparent',
+                      transform: selected ? 'scale(1.04)' : 'scale(1)',
+                    }}
+                    title={app.path}
+                  >
+                    <div
+                      className="w-16 h-16 rounded-[18px] flex items-center justify-center overflow-hidden transition-transform duration-150 group-hover:scale-105"
+                      style={
+                        iconUrl
+                          ? {
+                              background: 'var(--desk-bg-surface)',
+                              border: '1px solid var(--desk-border)',
+                              boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
+                            }
+                          : {
+                              background: pickGradient(app.name),
+                              boxShadow: '0 4px 12px rgba(15, 23, 42, 0.14)',
+                            }
+                      }
+                    >
+                      {iconUrl ? (
+                        <img src={iconUrl} alt="" className="w-12 h-12 object-contain" draggable={false} />
+                      ) : (
+                        <Terminal size={26} color="#fff" />
+                      )}
+                    </div>
+                    <span
+                      className="text-[12px] font-medium text-center leading-tight line-clamp-2 max-w-[104px]"
+                      style={{ color: 'var(--desk-text-primary)' }}
+                    >
+                      {app.name}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {pageCount > 1 && (
+            <div className="flex items-center gap-2 mt-6">
+              {Array.from({ length: pageCount }).map((_, idx) => (
+                <button
+                  key={idx}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => jumpToPage(idx, false)}
+                  aria-label={`第 ${idx + 1} 页`}
+                  className="w-2 h-2 rounded-full cursor-pointer transition-all"
+                  style={{
+                    background: idx === safePage ? 'var(--desk-accent)' : 'var(--desk-separator)',
+                    transform: idx === safePage ? 'scale(1.25)' : 'scale(1)',
+                  }}
+                />
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* 底部 macOS 风格悬浮窗口 Dock（包含最小化在内的所有已打开窗口） */}
-      <div className="flex flex-col items-center gap-1.5 max-w-full">
+      {/* 底部扁平白色悬浮窗口 Dock（包含最小化在内的所有已打开窗口） */}
+      <div className="flex flex-col items-center gap-1.5 max-w-full mt-3">
         <div
           className={`flex items-end gap-2.5 px-4 pt-2.5 pb-2 rounded-[22px] max-w-[92vw] overflow-x-auto desk-material-strong ${motionClass(exiting, 'pop')}`}
-          style={{
-            boxShadow: '0 22px 54px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.22)',
-          }}
         >
           {openWindows.length === 0 ? (
             <div className="px-4 py-2.5 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -461,7 +581,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
               {visibleWindows.length > 0 && minimizedWindows.length > 0 && (
                 <div
                   className="w-px h-9 self-center mx-1 shrink-0"
-                  style={{ background: 'rgba(255,255,255,0.25)' }}
+                  style={{ background: 'var(--desk-separator)' }}
                   title="最小化窗口"
                 />
               )}
@@ -469,7 +589,15 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
             </>
           )}
         </div>
-        <div className="text-[10.5px]" style={{ color: 'rgba(255,255,255,0.58)' }}>
+        <div
+          className="text-[10.5px] px-2.5 py-0.5 rounded-full"
+          style={{
+            background: 'var(--desk-bg-surface-strong)',
+            color: 'var(--desk-text-secondary)',
+            border: '1px solid var(--desk-border)',
+            boxShadow: '0 2px 8px rgba(15, 23, 42, 0.06)',
+          }}
+        >
           Win 打开/收起 · Alt+空格 搜索 · 点击 Dock 图标切换窗口{layoutMode === 'tiling' ? '（最小化窗口将还原并加入平铺）' : ''}
         </div>
       </div>

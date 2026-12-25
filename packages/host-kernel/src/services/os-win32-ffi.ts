@@ -38,6 +38,9 @@ export interface Win32Bindings {
   GetCurrentThreadId: any
   OpenProcess: any
   CloseHandle: any
+  CreateEventW?: any
+  SetEvent?: any
+  ResetEvent?: any
   QueryFullProcessImageNameW: any
   GetLogicalDrives: any
   GetDriveTypeW: any
@@ -508,6 +511,11 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
         'uintptr_t __stdcall OpenProcess(uint32 dwDesiredAccess, bool bInheritHandle, uint32 dwProcessId)'
       ),
       CloseHandle: kernel32.func('bool __stdcall CloseHandle(uintptr_t hObject)'),
+      CreateEventW: kernel32.func(
+        'uintptr_t __stdcall CreateEventW(uintptr_t lpEventAttributes, bool bManualReset, bool bInitialState, str16 lpName)'
+      ),
+      SetEvent: kernel32.func('bool __stdcall SetEvent(uintptr_t hEvent)'),
+      ResetEvent: kernel32.func('bool __stdcall ResetEvent(uintptr_t hEvent)'),
       QueryFullProcessImageNameW: kernel32.func(
         'bool __stdcall QueryFullProcessImageNameW(uintptr_t hProcess, uint32 dwFlags, uint16* lpExeName, _Inout_ uint32* lpdwSize)'
       ),

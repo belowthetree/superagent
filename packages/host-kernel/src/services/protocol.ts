@@ -95,31 +95,31 @@ export function buildPluginIndexHtml(pluginId: string): string {
   <title>${pluginId}</title>
   <style>
     :root {
-      --desk-bg-surface: rgba(40, 40, 44, 0.62);
-      --desk-bg-surface-strong: rgba(34, 34, 37, 0.78);
-      --desk-bg-control: rgba(255, 255, 255, 0.10);
-      --desk-bg-hover: rgba(255, 255, 255, 0.08);
-      --desk-bg-active: rgba(255, 255, 255, 0.14);
-      --desk-bg-raised: rgba(255, 255, 255, 0.22);
-      --desk-scrim: rgba(0, 0, 0, 0.42);
-      --desk-blur: 30px;
+      --desk-bg-surface: #ffffff;
+      --desk-bg-surface-strong: #ffffff;
+      --desk-bg-control: #f4f5f7;
+      --desk-bg-hover: rgba(15, 23, 42, 0.045);
+      --desk-bg-active: rgba(15, 23, 42, 0.085);
+      --desk-bg-raised: #ffffff;
+      --desk-scrim: rgba(15, 23, 42, 0.16);
+      --desk-blur: 0px;
       --desk-radius: 12px;
       --desk-radius-sm: 7px;
-      --desk-border: rgba(255, 255, 255, 0.12);
-      --desk-border-active: rgba(10, 132, 255, 0.9);
-      --desk-separator: rgba(255, 255, 255, 0.10);
-      --desk-text-primary: #f5f5f7;
-      --desk-text-secondary: rgba(235, 235, 245, 0.6);
+      --desk-border: rgba(15, 23, 42, 0.07);
+      --desk-border-active: rgba(29, 29, 31, 0.75);
+      --desk-separator: rgba(15, 23, 42, 0.07);
+      --desk-text-primary: #1d1d1f;
+      --desk-text-secondary: rgba(60, 60, 67, 0.6);
       --desk-text-on-accent: #ffffff;
-      --desk-accent: #0a84ff;
-      --desk-accent-soft: rgba(10, 132, 255, 0.2);
-      --desk-danger: #ff453a;
-      --desk-danger-soft: rgba(255, 69, 58, 0.18);
-      --desk-warning: #ffd60a;
-      --desk-warning-soft: rgba(255, 214, 10, 0.16);
-      --desk-success: #30d158;
-      --desk-success-soft: rgba(48, 209, 88, 0.16);
-      --desk-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(0, 0, 0, 0.6);
+      --desk-accent: #1d1d1f;
+      --desk-accent-soft: rgba(0, 0, 0, 0.07);
+      --desk-danger: #ff3b30;
+      --desk-danger-soft: rgba(255, 59, 48, 0.12);
+      --desk-warning: #ff9f0a;
+      --desk-warning-soft: rgba(255, 159, 10, 0.14);
+      --desk-success: #34c759;
+      --desk-success-soft: rgba(52, 199, 89, 0.14);
+      --desk-shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 2px 8px rgba(15, 23, 42, 0.04);
       --desk-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     }
     :root[data-desk-theme='neumorph-light'] {

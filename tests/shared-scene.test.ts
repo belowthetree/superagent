@@ -457,5 +457,14 @@ describe('shared contracts & scene layout algorithms', () => {
     }
     expect(resolveShellChromeTheme(customGlassLight)).toBe(customGlassLight)
     expect(resolveShellChromeTheme(customGlassDark)).toBe(customGlassDark)
+
+    // 扁平浅色/深色预设均须使用不透明纯色表面与 0px 模糊
+    expect(THEME_PRESETS['glass-light']['--desk-bg-surface']).toBe('#ffffff')
+    expect(THEME_PRESETS['glass-light']['--desk-bg-surface-strong']).toBe('#ffffff')
+    expect(THEME_PRESETS['glass-light']['--desk-blur']).toBe('0px')
+    expect(THEME_PRESETS['glass-light']['--desk-shadow']).toBeTruthy()
+    expect(THEME_PRESETS['glass-dark']['--desk-blur']).toBe('0px')
+    expect(THEME_PRESETS['glass-dark']['--desk-bg-surface'].startsWith('rgba(')).toBe(false)
+    expect(THEME_PRESETS['glass-dark']['--desk-bg-surface-strong'].startsWith('rgba(')).toBe(false)
   })
 })

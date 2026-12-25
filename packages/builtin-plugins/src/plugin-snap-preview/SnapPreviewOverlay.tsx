@@ -39,6 +39,8 @@ export const SnapPreviewOverlay: React.FC<{ state: SnapPreviewState }> = ({ stat
               style={{
                 background: hovered ? 'var(--desk-accent)' : 'var(--desk-bg-surface-strong)',
                 color: hovered ? 'var(--desk-text-on-accent)' : 'var(--desk-text-primary)',
+                border: hovered ? '1px solid transparent' : '1px solid var(--desk-border)',
+                boxShadow: 'var(--desk-shadow)',
               }}
             >
               {zone.label}
@@ -49,6 +51,8 @@ export const SnapPreviewOverlay: React.FC<{ state: SnapPreviewState }> = ({ stat
                 style={{
                   background: 'var(--desk-bg-surface-strong)',
                   color: 'var(--desk-text-primary)',
+                  border: '1px solid var(--desk-border)',
+                  boxShadow: 'var(--desk-shadow)',
                 }}
               >
                 松手吸附：{state.draggedTitle}

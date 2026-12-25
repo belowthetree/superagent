@@ -480,9 +480,6 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   contain: 'layout paint style',
                   borderRadius: isFrameless ? 0 : 'var(--desk-radius)',
                   background: isFrameless ? 'transparent' : 'var(--desk-surface-convex, var(--desk-bg-surface))',
-                  // 拖拽期间或新拟物主题下关闭模糊，避免无意义的模糊重算。
-                  backdropFilter: isFrameless || isDragging || isNeumorph ? 'none' : 'var(--desk-material)',
-                  WebkitBackdropFilter: isFrameless || isDragging || isNeumorph ? 'none' : 'var(--desk-material)',
                   border:
                     store.editMode && isSelected
                       ? '2px solid var(--desk-border-active)'
@@ -497,7 +494,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   outlineOffset: 1,
                   transition: isDragging
                     ? 'none'
-                    : 'border-color var(--desk-duration-fast) var(--desk-ease-out), outline-color var(--desk-duration-fast) var(--desk-ease-out), box-shadow var(--desk-duration-base) var(--desk-ease-out), backdrop-filter var(--desk-duration-base) var(--desk-ease-out), -webkit-backdrop-filter var(--desk-duration-base) var(--desk-ease-out)',
+                    : 'border-color var(--desk-duration-fast) var(--desk-ease-out), outline-color var(--desk-duration-fast) var(--desk-ease-out), box-shadow var(--desk-duration-base) var(--desk-ease-out)',
                 }}
               >
                 {showHeader && (
@@ -1027,6 +1024,12 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
   }, [rpc, applyFocusBorder])
 
+  const handleResolveAppIcons = useCallback(
+    (targets: string[]) =>
+      rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({})),
+    [rpc]
+  )
+
   const loadSwitcherData = useCallback(() => {
     void rpc.invoke<WindowSwitcherState>('switcher.getState').then((s) => s && setSwitcherState(s)).catch(() => undefined)
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
@@ -1305,9 +1308,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             })
             .catch(() => undefined)
         }}
-        onResolveAppIcons={(targets) =>
-          rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({}))
-        }
+        onResolveAppIcons={handleResolveAppIcons}
       />
     )
   } else if (view === 'launcher') {
@@ -1327,9 +1328,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           onOpenPath={(p) => void rpc.invoke('os.openPath', p)}
           onOpenExternal={(u) => void rpc.invoke('os.openExternal', u)}
           onCopyText={(t) => void rpc.invoke('os.writeClipboard', t)}
-          onResolveAppIcons={(targets) =>
-            rpc.invoke<Record<string, string>>('os.getAppIcons', targets).catch(() => ({}))
-          }
+          onResolveAppIcons={handleResolveAppIcons}
           onOpenAgent={(promptText, autoSend) => {
             const ctx: AgentOverlayContext = promptText
               ? { initialPrompt: promptText, autoSend: Boolean(autoSend), role: 'search' }

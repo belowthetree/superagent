@@ -147,6 +147,67 @@ export function planShowDesktopToggle(
   return { action: 'focus-desktop', hwnds: [] }
 }
 
+const ICON_RESOURCE_EXTS = new Set(['.exe', '.dll', '.ico', '.icl', '.cpl', '.scr', '.ocx', '.mun'])
+const APP_ICON_BATCH_MAX = 32
+const APP_ICON_CONCURRENCY = 4
+const ICON_ACCESS_TIMEOUT_MS = 250
+const ELECTRON_ICON_TIMEOUT_MS = 1500
+
+function isUncOrNetworkPath(p: string): boolean {
+  return /^(\\\\|\/\/)/.test(p)
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | null = null
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function fileExistsAsync(filePath: string, timeoutMs = ICON_ACCESS_TIMEOUT_MS): Promise<boolean> {
+  if (!filePath || isUncOrNetworkPath(filePath)) return false
+  return withTimeout(
+    fsp
+      .access(filePath)
+      .then(() => true)
+      .catch(() => false),
+    timeoutMs,
+    false
+  )
+}
+
+function callKoffiAsync<T>(fn: any, ...args: unknown[]): Promise<T> {
+  if (typeof fn?.async === 'function') {
+    return new Promise<T>((resolve, reject) => {
+      try {
+        fn.async(...args, (err: unknown, res: T) => {
+          if (err) reject(err)
+          else resolve(res)
+        })
+      } catch (err) {
+        reject(err)
+      }
+    })
+  }
+  try {
+    return Promise.resolve(fn(...args) as T)
+  } catch (err) {
+    return Promise.reject(err)
+  }
+}
+
 /**
  * 纯函数式的 Windows/macOS 风格 MRU 窗口排序器：
  * 1) 前台窗口始终排在首位（索引 0）
@@ -225,6 +286,7 @@ export class OSBridgeService extends Service {
   private readonly appCache: { ts: number; apps: OsAppInfo[] } = { ts: 0, apps: [] }
   private readonly fileCache: { ts: number; files: OsFileInfo[] } = { ts: 0, files: [] }
   private readonly iconCache = new Map<string, string | null>()
+  private readonly inFlightIcons = new Map<string, Promise<string | null>>()
   private readonly floatingProcesses = new Set<string>(DEFAULT_FLOATING_PROCESSES)
   private readonly showDesktopState: {
     active: boolean
@@ -263,6 +325,7 @@ export class OSBridgeService extends Service {
     prevAutoHideState: number
     autoHideChangedByUs: boolean
     taskbarHiddenByUs: boolean
+    guardEvent: bigint
     lastDisplayBoundsPx: { left: number; top: number; right: number; bottom: number } | null
     lastTopReservedPx: number
     message: string
@@ -272,6 +335,7 @@ export class OSBridgeService extends Service {
     prevAutoHideState: 0,
     autoHideChangedByUs: false,
     taskbarHiddenByUs: false,
+    guardEvent: 0n,
     lastDisplayBoundsPx: null,
     lastTopReservedPx: 0,
     message: process.platform === 'win32' ? '使用 Windows 原生底栏' : '当前平台不支持 Windows 任务栏接管',
@@ -323,6 +387,7 @@ export class OSBridgeService extends Service {
       this.unregisterTopAppBar()
       this.restoreTaskbarOnExit()
       this.stopAltTabHook()
+      this.closeTaskbarGuardEvent()
     }, 'os-bridge:cleanup')
   }
 
@@ -1292,6 +1357,48 @@ export class OSBridgeService extends Service {
     return out
   }
 
+  private setTaskbarGuardEvent(w32: Win32Bindings | null, armed: boolean): void {
+    if (!w32?.CreateEventW || !w32.SetEvent || !w32.ResetEvent) return
+    if (this.taskbarState.guardEvent === 0n) {
+      if (!armed) return
+      try {
+        const name = `Local\\SuperagentTaskbarGuard_${process.pid}`
+        const handle = BigInt(w32.CreateEventW(0n, true, true, name))
+        if (handle === 0n) return
+        this.taskbarState.guardEvent = handle
+      } catch {
+        return
+      }
+    }
+    try {
+      if (armed) {
+        w32.SetEvent(this.taskbarState.guardEvent)
+      } else {
+        w32.ResetEvent(this.taskbarState.guardEvent)
+      }
+    } catch {
+      // 忽略事件对象状态更新错误
+    }
+  }
+
+  private closeTaskbarGuardEvent(): void {
+    if (this.taskbarState.guardEvent === 0n) return
+    const handle = this.taskbarState.guardEvent
+    this.taskbarState.guardEvent = 0n
+    const w32 = this.loadWin32ForMutation()
+    if (!w32) return
+    try {
+      w32.ResetEvent?.(handle)
+    } catch {
+      // 忽略
+    }
+    try {
+      w32.CloseHandle?.(handle)
+    } catch {
+      // 忽略
+    }
+  }
+
   private getTaskbarJournalPath(): string | null {
     const dir = this.ownerCtx.hostDeps.userdataDir
     return dir ? path.join(dir, '.taskbar-takeover.json') : null
@@ -1300,19 +1407,23 @@ export class OSBridgeService extends Service {
   private readPersistedTaskbarTakeover(): {
     prevAutoHideState: number
     autoHideChangedByUs: boolean
+    taskbarHiddenByUs: boolean
   } | null {
     const filePath = this.getTaskbarJournalPath()
     if (!filePath || !fs.existsSync(filePath)) return null
     try {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>
+      const autoHideChangedByUs = parsed.autoHideChangedByUs === true
+      const taskbarHiddenByUs = parsed.taskbarHiddenByUs === true
       if (
         typeof parsed.prevAutoHideState === 'number' &&
         Number.isFinite(parsed.prevAutoHideState) &&
-        parsed.autoHideChangedByUs === true
+        (autoHideChangedByUs || taskbarHiddenByUs)
       ) {
         return {
           prevAutoHideState: parsed.prevAutoHideState,
-          autoHideChangedByUs: true,
+          autoHideChangedByUs,
+          taskbarHiddenByUs,
         }
       }
     } catch {
@@ -1321,7 +1432,11 @@ export class OSBridgeService extends Service {
     return null
   }
 
-  private persistTaskbarTakeover(prevAutoHideState: number): void {
+  private persistTaskbarTakeover(
+    prevAutoHideState: number,
+    autoHideChangedByUs: boolean,
+    taskbarHiddenByUs: boolean
+  ): void {
     const filePath = this.getTaskbarJournalPath()
     if (!filePath) return
     try {
@@ -1330,7 +1445,8 @@ export class OSBridgeService extends Service {
         filePath,
         JSON.stringify({
           prevAutoHideState,
-          autoHideChangedByUs: true,
+          autoHideChangedByUs,
+          taskbarHiddenByUs,
           pid: process.pid,
           ts: Date.now(),
         }),
@@ -1355,7 +1471,12 @@ export class OSBridgeService extends Service {
     const saved = this.readPersistedTaskbarTakeover()
     if (!saved) return false
     this.taskbarState.prevAutoHideState = saved.prevAutoHideState
-    this.taskbarState.autoHideChangedByUs = true
+    if (saved.autoHideChangedByUs) {
+      this.taskbarState.autoHideChangedByUs = true
+    }
+    if (saved.taskbarHiddenByUs) {
+      this.taskbarState.taskbarHiddenByUs = true
+    }
     this.taskbarState.flagsRead = true
     return true
   }
@@ -1538,9 +1659,9 @@ export class OSBridgeService extends Service {
         )
         if (ok || this.taskbarState.autoHideChangedByUs) {
           this.taskbarState.autoHideChangedByUs = true
-          this.persistTaskbarTakeover(this.taskbarState.prevAutoHideState)
         }
       }
+      this.setTaskbarGuardEvent(w32, true)
       for (const hwnd of trays) {
         try {
           w32.ShowWindow(hwnd, SW_HIDE)
@@ -1550,25 +1671,31 @@ export class OSBridgeService extends Service {
       }
       this.taskbarState.mode = 'immersive'
       this.taskbarState.taskbarHiddenByUs = true
+      this.persistTaskbarTakeover(
+        this.taskbarState.prevAutoHideState,
+        this.taskbarState.autoHideChangedByUs,
+        true
+      )
       this.syncTaskbarHookTracking()
       this.taskbarState.message = '方案2 · 已沉浸隐藏 Windows 底栏（退出或崩溃时自动撤销改动）'
     } else if (mode === 'autohide') {
       this.ensurePreTakeoverAutoHideRead()
+      // 先同步拉低命名事件守卫，彻底阻止 sa-key-hook.exe 在 SW_SHOW 期间异步重藏任务栏
+      this.setTaskbarGuardEvent(w32, false)
       let ok = true
       if ((this.taskbarState.prevAutoHideState & ABS_AUTOHIDE) === 0) {
         ok = this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState | ABS_AUTOHIDE)
         if (ok || this.taskbarState.autoHideChangedByUs) {
           this.taskbarState.autoHideChangedByUs = true
-          this.persistTaskbarTakeover(this.taskbarState.prevAutoHideState)
         }
       }
       const wasHiddenByUs = this.taskbarState.taskbarHiddenByUs
       this.taskbarState.mode = 'autohide'
       this.taskbarState.taskbarHiddenByUs = false
       if (hookReady) {
-        // sa-key-hook.exe 在调用 SW_SHOW 之前原子性地清除 g_hideTaskbarGuard（零竞态）
         this.syncTaskbarHookTracking()
-      } else if (wasHiddenByUs) {
+      }
+      if (wasHiddenByUs) {
         for (const hwnd of trays) {
           try {
             w32.ShowWindow(hwnd, SW_SHOW)
@@ -1576,6 +1703,11 @@ export class OSBridgeService extends Service {
             // 忽略
           }
         }
+      }
+      if (this.taskbarState.autoHideChangedByUs) {
+        this.persistTaskbarTakeover(this.taskbarState.prevAutoHideState, true, false)
+      } else {
+        this.clearPersistedTaskbarTakeover()
       }
       this.taskbarState.message = ok
         ? '方案1 · Windows 底栏已设为自动隐藏（鼠标移到底部可唤出）'
@@ -1589,6 +1721,8 @@ export class OSBridgeService extends Service {
       const prevAutoHideState = this.taskbarState.prevAutoHideState
       this.taskbarState.mode = 'native'
       this.taskbarState.taskbarHiddenByUs = false
+      // 先同步拉低命名事件守卫，确保后续任何 ShowWindow(SW_SHOW) 都不会被钩子进程异步隐藏
+      this.setTaskbarGuardEvent(w32, false)
       if (hookReady) {
         this.syncTaskbarHookTracking()
       }
@@ -1630,6 +1764,9 @@ export class OSBridgeService extends Service {
     if (!this.taskbarState.flagsRead) {
       this.adoptPersistedTaskbarTakeover()
     }
+    const w32 = this.loadWin32ForMutation()
+    // 无论当前是否有待恢复状态，先同步拉低命名事件守卫，防止钩子进程在退出瞬间异步隐藏任务栏
+    this.setTaskbarGuardEvent(w32, false)
     const hookReady = Boolean(this.hookState.proc && this.hookState.ready)
     const wasHidden = this.taskbarState.taskbarHiddenByUs
     const didChangeAutoHide = this.taskbarState.autoHideChangedByUs
@@ -1643,12 +1780,10 @@ export class OSBridgeService extends Service {
     }
 
     if (hookReady) {
-      // 先通过管道通知 sa-key-hook.exe 立即解除 g_hideTaskbarGuard，
-      // 再同步执行本进程 Win32 恢复，避免退出/强杀竞态导致自动隐藏未还原
+      // 管道通知 sa-key-hook.exe 清理内部状态；真正零竞态守卫已由上方 ResetEvent 同步完成
       this.sendHookCmd('taskbar-restore')
     }
     let autoHideRestored = !didChangeAutoHide
-    const w32 = this.loadWin32ForMutation()
     if (w32) {
       const trays = wasHidden ? this.getTaskbarHwnds(w32) : []
       if (wasHidden) {
@@ -1674,7 +1809,7 @@ export class OSBridgeService extends Service {
       }
     }
 
-    if (!didChangeAutoHide || autoHideRestored) {
+    if ((!didChangeAutoHide || autoHideRestored) && (!wasHidden || w32 !== null)) {
       this.clearPersistedTaskbarTakeover()
     }
     this.taskbarState.autoHideChangedByUs = false
@@ -2333,11 +2468,24 @@ export class OSBridgeService extends Service {
     }
   }
 
-  raiseWindowTopmost(win: Electron.BrowserWindow): boolean {
+  raiseWindowTopmost(win: Electron.BrowserWindow, rectPx?: SimpleRect): boolean {
     const w32 = this.loadWin32ForMutation()
     if (!w32 || win.isDestroyed()) return false
     try {
       const hwnd = this.readHwnd(win)
+      if (rectPx) {
+        return Boolean(
+          w32.SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            Math.round(rectPx.x),
+            Math.round(rectPx.y),
+            Math.max(1, Math.round(rectPx.w)),
+            Math.max(1, Math.round(rectPx.h)),
+            SWP_NOACTIVATE
+          )
+        )
+      }
       return Boolean(
         w32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
       )
@@ -3095,6 +3243,7 @@ export class OSBridgeService extends Service {
   }
 
   stopAltTabHook(): void {
+    this.setTaskbarGuardEvent(this.loadWin32ForMutation(), false)
     const proc = this.hookState.proc
     this.hookState.proc = null
     this.hookState.ready = false
@@ -3273,31 +3422,41 @@ export class OSBridgeService extends Service {
     return convertHiconToPngDataUrl(w32, hIcon)
   }
 
-  private extractWin32IconDataUrl(filePath: string, iconIndex = 0): string | null {
+  private async extractWin32IconDataUrl(
+    filePath: string,
+    iconIndex = 0,
+    allowShellFallback = true
+  ): Promise<string | null> {
     const w32 = this.loadWin32()
-    if (!w32 || !filePath) return null
+    if (!w32 || !filePath || isUncOrNetworkPath(filePath)) return null
+    const ext = path.extname(filePath).toLowerCase()
+    const isIconResource = ICON_RESOURCE_EXTS.has(ext)
     let hIcon = 0n
     try {
-      const ph = [0n]
-      const pid = [0]
-      const n = Number(w32.PrivateExtractIconsW(filePath, iconIndex, 64, 64, ph, pid, 1, 0))
-      if (n > 0 && n !== 0xffffffff && ph[0] !== 0n) {
-        hIcon = BigInt(ph[0])
-      }
-      if (hIcon === 0n && w32.ExtractIconExW) {
-        const large = [0n]
-        const small = [0n]
-        w32.ExtractIconExW(filePath, iconIndex, large, small, 1)
-        const lH = BigInt(large[0] || 0n)
-        const sH = BigInt(small[0] || 0n)
-        if (lH !== 0n) {
-          hIcon = lH
-          if (sH !== 0n) w32.DestroyIcon(sH)
-        } else if (sH !== 0n) {
-          hIcon = sH
+      if (isIconResource) {
+        const ph = [0n]
+        const pid = [0]
+        const n = Number(
+          await callKoffiAsync<number>(w32.PrivateExtractIconsW, filePath, iconIndex, 64, 64, ph, pid, 1, 0)
+        )
+        if (n > 0 && n !== 0xffffffff && ph[0] !== 0n) {
+          hIcon = BigInt(ph[0])
+        }
+        if (hIcon === 0n && w32.ExtractIconExW) {
+          const large = [0n]
+          const small = [0n]
+          await callKoffiAsync<number>(w32.ExtractIconExW, filePath, iconIndex, large, small, 1)
+          const lH = BigInt(large[0] || 0n)
+          const sH = BigInt(small[0] || 0n)
+          if (lH !== 0n) {
+            hIcon = lH
+            if (sH !== 0n) w32.DestroyIcon(sH)
+          } else if (sH !== 0n) {
+            hIcon = sH
+          }
         }
       }
-      if (hIcon === 0n && w32.SHGetFileInfoW && !filePath.toLowerCase().endsWith('.exe')) {
+      if (allowShellFallback && hIcon === 0n && w32.SHGetFileInfoW && !isIconResource) {
         const shfi = {
           hIcon: 0n,
           iIcon: 0,
@@ -3326,16 +3485,19 @@ export class OSBridgeService extends Service {
   }
 
   private async tryExtractFileIcon(filePath: string, iconIndex = 0): Promise<string | null> {
-    if (!filePath) return null
+    if (!filePath || isUncOrNetworkPath(filePath)) return null
+    const electronApp = this.electronDeps.app
+    const hasElectronFallback = typeof electronApp?.getFileIcon === 'function'
     if (process.platform === 'win32') {
-      const nativeUrl = this.extractWin32IconDataUrl(filePath, iconIndex)
+      const nativeUrl = await this.extractWin32IconDataUrl(filePath, iconIndex, !hasElectronFallback)
       if (nativeUrl) return nativeUrl
     }
-    const electronApp = this.electronDeps.app
-    if (!electronApp?.getFileIcon) return null
+    if (!hasElectronFallback || !electronApp?.getFileIcon) return null
     try {
-      const img = await electronApp.getFileIcon(filePath, { size: 'normal' })
-      return img.isEmpty() ? null : img.toDataURL()
+      const iconPromise = Promise.resolve(electronApp.getFileIcon(filePath, { size: 'normal' }))
+        .then((img) => (img.isEmpty() ? null : img.toDataURL()))
+        .catch(() => null)
+      return await withTimeout(iconPromise, ELECTRON_ICON_TIMEOUT_MS, null)
     } catch {
       return null
     }
@@ -3357,52 +3519,78 @@ export class OSBridgeService extends Service {
       this.putIconCache(target, cached)
       return cached
     }
+    const existing = this.inFlightIcons.get(target)
+    if (existing) return existing
 
-    let url: string | null = null
-    const lower = target.toLowerCase()
-
-    if (process.platform === 'win32' && lower.endsWith('.lnk')) {
-      try {
-        const link = this.electronDeps.shell?.readShortcutLink?.(target)
-        if (link) {
-          if (link.icon && fs.existsSync(link.icon)) {
-            url = await this.tryExtractFileIcon(link.icon, link.iconIndex ?? 0)
-          }
-          if (!url && link.target && fs.existsSync(link.target)) {
-            url = await this.tryExtractFileIcon(link.target, 0)
-          }
-        }
-      } catch {
-        // 回退为直接从 .lnk 快捷方式读取图标
+    const task = (async (): Promise<string | null> => {
+      if (isUncOrNetworkPath(target)) {
+        this.putIconCache(target, null)
+        return null
       }
-      if (!url) {
+
+      let url: string | null = null
+      const lower = target.toLowerCase()
+
+      if (process.platform === 'win32' && lower.endsWith('.lnk')) {
+        try {
+          await yieldToEventLoop()
+          const link = this.electronDeps.shell?.readShortcutLink?.(target)
+          if (link) {
+            if (link.icon && (await fileExistsAsync(link.icon))) {
+              url = await this.tryExtractFileIcon(link.icon, link.iconIndex ?? 0)
+            }
+            if (!url && link.target && (await fileExistsAsync(link.target))) {
+              url = await this.tryExtractFileIcon(link.target, 0)
+            }
+          }
+        } catch {
+          // 回退为直接从 .lnk 快捷方式读取图标
+        }
+        if (!url) {
+          url = await this.tryExtractFileIcon(target, 0)
+        }
+      } else if (lower.endsWith(':') || (!path.isAbsolute(target) && process.platform === 'win32')) {
+        const resolved = this.resolveSystemAppIconTarget(target)
+        if (resolved) {
+          url = await this.tryExtractFileIcon(resolved, 0)
+        }
+      } else {
         url = await this.tryExtractFileIcon(target, 0)
       }
-    } else if (lower.endsWith(':') || (!path.isAbsolute(target) && process.platform === 'win32')) {
-      const resolved = this.resolveSystemAppIconTarget(target)
-      if (resolved) {
-        url = await this.tryExtractFileIcon(resolved, 0)
-      }
-    } else {
-      url = await this.tryExtractFileIcon(target, 0)
-    }
 
-    this.putIconCache(target, url)
-    return url
+      this.putIconCache(target, url)
+      return url
+    })().finally(() => {
+      this.inFlightIcons.delete(target)
+    })
+
+    this.inFlightIcons.set(target, task)
+    return task
   }
 
   async getAppIcons(targets: string[]): Promise<Record<string, string>> {
     const result: Record<string, string> = {}
     if (!Array.isArray(targets) || targets.length === 0) return result
-    const unique = Array.from(new Set(targets.filter((t): t is string => typeof t === 'string' && t.length > 0))).slice(0, 20)
+    const unique = Array.from(
+      new Set(targets.filter((t): t is string => typeof t === 'string' && t.length > 0))
+    ).slice(0, APP_ICON_BATCH_MAX)
+    if (unique.length === 0) return result
+
+    let nextIndex = 0
+    const workerCount = Math.min(APP_ICON_CONCURRENCY, unique.length)
     await Promise.all(
-      unique.map(async (target) => {
-        const url = await this.resolveSingleAppIcon(target)
-        if (url) {
-          result[target] = url
+      Array.from({ length: workerCount }, async () => {
+        while (nextIndex < unique.length) {
+          const target = unique[nextIndex++]
+          await yieldToEventLoop()
+          const url = await this.resolveSingleAppIcon(target)
+          if (url) {
+            result[target] = url
+          }
         }
       })
     )
+
     if (this.appCache.apps.length > 0 && Object.keys(result).length > 0) {
       for (const app of this.appCache.apps) {
         const icon = result[app.path]

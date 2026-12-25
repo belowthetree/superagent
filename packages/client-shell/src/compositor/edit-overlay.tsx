@@ -55,8 +55,8 @@ interface EditInspectorProps {
 const PRESET_LIST: Array<{ id: ThemePresetId; name: string }> = [
   { id: 'neumorph-light', name: '新拟物浅' },
   { id: 'neumorph-dark', name: '新拟物深' },
-  { id: 'glass-light', name: '毛玻璃浅' },
-  { id: 'glass-dark', name: '毛玻璃深' },
+  { id: 'glass-light', name: '扁平浅' },
+  { id: 'glass-dark', name: '扁平深' },
 ]
 
 const DEFAULT_LAYOUT_MODES: Array<{ id: string; label: string }> = [
@@ -528,22 +528,6 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                   value={scene.theme['--desk-accent'].startsWith('#') ? scene.theme['--desk-accent'] : '#0a84ff'}
                   onChange={(e) => onUpdateThemeToken('--desk-accent', e.target.value)}
                   className="w-full h-7 rounded cursor-pointer bg-transparent border-0"
-                />
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <div className="flex justify-between text-[11px]">
-                  <span>毛玻璃模糊 (--desk-blur)</span>
-                  <span className="tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
-                    {scene.theme['--desk-blur']}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={40}
-                  value={parseInt(scene.theme['--desk-blur'], 10) || 0}
-                  onChange={(e) => onUpdateThemeToken('--desk-blur', `${e.target.value}px`)}
                 />
               </label>
 

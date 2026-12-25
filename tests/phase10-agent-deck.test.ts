@@ -152,6 +152,52 @@ describe('Phase 10.1: computeDeckLayoutPx & reduceDeckNavigation', () => {
     const backHome = reduceDeckNavigation(atZero, { type: 'nav', dir: 'l' }, cfgDefault)
     expect(backHome.phase).toBe('home')
   })
+
+  it('keeps uniform card size across all depths and home/deck/desktop phases, resizing only the active expanded card', () => {
+    const pages = ['a', 'b', 'c', 'd', 'e']
+    const baseDeck = computeDeckLayoutPx(pages, 2, 'deck', workArea, 1, DEFAULT_DECK_CONFIG)
+    const canonicalW = baseDeck.orderedPlacements[0].rectPx.w
+    const canonicalH = baseDeck.orderedPlacements[0].rectPx.h
+
+    // 任意 activeIndex 下，所有卡片（depth 0 / 1 / 2 / >maxVisibleStackDepth）保持完全相同的 (w, h)，
+    // 且可见相邻卡片在舞台内具有互不相同的 x 坐标
+    for (let activeIdx = 0; activeIdx < pages.length; activeIdx++) {
+      const res = computeDeckLayoutPx(pages, activeIdx, 'deck', workArea, 1, DEFAULT_DECK_CONFIG)
+      for (const p of res.orderedPlacements) {
+        expect(p.rectPx.w).toBe(canonicalW)
+        expect(p.rectPx.h).toBe(canonicalH)
+        expect(p.rectPx.y).toBe(res.orderedPlacements[0].rectPx.y)
+      }
+      const forwardXs = res.orderedPlacements
+        .filter((p) => p.visibleInStack && p.offset >= 0)
+        .map((p) => p.rectPx.x)
+      expect(new Set(forwardXs).size).toBe(forwardXs.length)
+      const backwardXs = res.orderedPlacements
+        .filter((p) => p.visibleInStack && p.offset <= 0)
+        .map((p) => p.rectPx.x)
+      expect(new Set(backwardXs).size).toBe(backwardXs.length)
+    }
+
+    // home 与 desktop 阶段同样保持完全相同的 (w, h)
+    for (const phase of ['home', 'desktop'] as const) {
+      const res = computeDeckLayoutPx(pages, 2, phase, workArea, 1, DEFAULT_DECK_CONFIG)
+      for (const p of res.orderedPlacements) {
+        expect(p.rectPx.w).toBe(canonicalW)
+        expect(p.rectPx.h).toBe(canonicalH)
+      }
+    }
+
+    // expanded 阶段仅当前激活卡片放大到 workArea，其余背景卡片维持 canonical (w, h)
+    const exp = computeDeckLayoutPx(pages, 2, 'expanded', workArea, 1, {
+      ...DEFAULT_DECK_CONFIG,
+      expandedGapDip: 0,
+    })
+    expect(exp.orderedPlacements[0].rectPx).toEqual(workArea)
+    for (const bg of exp.orderedPlacements.slice(1)) {
+      expect(bg.rectPx.w).toBe(canonicalW)
+      expect(bg.rectPx.h).toBe(canonicalH)
+    }
+  })
 })
 
 describe('Phase 10.2: WindowLayoutManager agent-deck orchestration', () => {
@@ -209,7 +255,25 @@ describe('Phase 10.2: WindowLayoutManager agent-deck orchestration', () => {
     expect(d1.activeHwnd).toBe('1')
     expect(stackCalls.at(-1)?.insertAfter).toBeNull()
 
-    // Win + Right 切到索引 1
+    // Win + Right 切到索引 1：所有卡片宽高保持完全一致（仅改位置与 Z 序）
+    const sizesBeforeFlip = new Map(
+      (stackCalls.at(-1)?.placements ?? []).map((p) => [p.hwnd, `${p.rect.w}x${p.rect.h}`])
+    )
+    expect(wm.deckNavigate('r').activeHwnd).toBe('2')
+    for (const p of stackCalls.at(-1)?.placements ?? []) {
+      expect(`${p.rect.w}x${p.rect.h}`).toBe(sizesBeforeFlip.get(p.hwnd))
+    }
+
+    // Win + Left 返回索引 0，以及 Win + D 推边到 desktop，宽高依然保持完全一致
+    expect(wm.deckNavigate('l').activeHwnd).toBe('1')
+    for (const p of stackCalls.at(-1)?.placements ?? []) {
+      expect(`${p.rect.w}x${p.rect.h}`).toBe(sizesBeforeFlip.get(p.hwnd))
+    }
+    expect(wm.deckToggleDesktop().active).toBe(true)
+    for (const p of stackCalls.at(-1)?.placements ?? []) {
+      expect(`${p.rect.w}x${p.rect.h}`).toBe(sizesBeforeFlip.get(p.hwnd))
+    }
+    expect(wm.deckToggleDesktop().active).toBe(false)
     expect(wm.deckNavigate('r').activeHwnd).toBe('2')
 
     // Win + Up 展开索引 1

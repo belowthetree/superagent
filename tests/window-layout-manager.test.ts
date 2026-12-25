@@ -262,22 +262,41 @@ describe('WindowLayoutManager orchestration', () => {
       let currentState = initialState
       const setStateCalls: number[] = []
       const showWindowCalls: Array<[bigint, number]> = []
+      const eventLog: string[] = []
       const stub = {
         appBarDataSize: 48,
         FindWindowW: (cls: string) => (cls === 'Shell_TrayWnd' ? 65808n : 0n),
         FindWindowExW: () => 0n,
+        CreateEventW: () => {
+          eventLog.push('CreateEventW')
+          return 777n
+        },
+        SetEvent: (h: bigint) => {
+          eventLog.push(`SetEvent:${h}`)
+          return true
+        },
+        ResetEvent: (h: bigint) => {
+          eventLog.push(`ResetEvent:${h}`)
+          return true
+        },
+        CloseHandle: (h: bigint) => {
+          eventLog.push(`CloseHandle:${h}`)
+          return true
+        },
         SHAppBarMessage: (msg: number, data: { lParam: bigint }) => {
           if (msg === 0x04) return BigInt(currentState) // ABM_GETSTATE
           if (msg === 0x0a) {
             // ABM_SETSTATE
             currentState = Number(data.lParam)
             setStateCalls.push(currentState)
+            eventLog.push(`ABM_SETSTATE:${currentState}`)
             return 1n
           }
           return 0n
         },
         ShowWindow: (hwnd: bigint, cmd: number) => {
           showWindowCalls.push([hwnd, cmd])
+          eventLog.push(`ShowWindow:${cmd}`)
           return true
         },
       }
@@ -286,6 +305,7 @@ describe('WindowLayoutManager orchestration', () => {
         getState: () => currentState,
         setStateCalls,
         showWindowCalls,
+        eventLog,
       }
     }
 
@@ -334,13 +354,19 @@ describe('WindowLayoutManager orchestration', () => {
 
         osBridge.applyTaskbarMode('immersive')
         expect(w32.getState()).toBe(1)
+        expect(w32.eventLog).toContain('SetEvent:777')
         expect(fs.existsSync(journalPath)).toBe(true)
 
+        w32.eventLog.length = 0
         expect(osBridge.restoreTaskbarOnExit()).toBe(true)
         expect(hookWrites.some((line) => line.startsWith('taskbar-restore'))).toBe(true)
         expect(w32.setStateCalls).toEqual([1, 0])
         expect(w32.getState()).toBe(0)
         expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
+        const resetIdx = w32.eventLog.indexOf('ResetEvent:777')
+        const firstShowIdx = w32.eventLog.indexOf('ShowWindow:5')
+        expect(resetIdx).toBeGreaterThanOrEqual(0)
+        expect(firstShowIdx).toBeGreaterThan(resetIdx)
         expect(fs.existsSync(journalPath)).toBe(false)
 
         detachHookBeforeDispose(osBridge)
@@ -365,21 +391,59 @@ describe('WindowLayoutManager orchestration', () => {
         expect(w32.getState()).toBe(1)
         expect(fs.existsSync(journalPath)).toBe(true)
 
+        w32.eventLog.length = 0
         osBridge.applyTaskbarMode('native')
         expect(w32.setStateCalls).toEqual([1, 0])
         expect(w32.getState()).toBe(0)
         expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
+        expect(w32.eventLog.indexOf('ResetEvent:777')).toBeGreaterThanOrEqual(0)
+        expect(w32.eventLog.indexOf('ShowWindow:5')).toBeGreaterThan(
+          w32.eventLog.indexOf('ResetEvent:777')
+        )
         expect(fs.existsSync(journalPath)).toBe(false)
 
         detachHookBeforeDispose(osBridge)
         await ctx.fiber.dispose()
       }
 
-      // 3) 崩溃恢复：磁盘残留 .taskbar-takeover.json 且系统当前为自动隐藏时，退出仍能恢复为 0
+      // 2b) hookReady=true 时从 immersive 切到 autohide 也必须先 ResetEvent 再同步 SW_SHOW
+      {
+        const w32 = makeStubWin32(0)
+        const ctx = new Context()
+        ctx.provide('hostDeps', {
+          userdataDir: dir,
+          repoRoot: dir,
+          sharedRuntimeDir: dir,
+        } satisfies HostRuntimeDeps)
+        new IpcGatewayService(ctx)
+        const osBridge = new OSBridgeService(ctx)
+        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
+        attachReadyHook(osBridge)
+
+        osBridge.applyTaskbarMode('immersive')
+        w32.eventLog.length = 0
+        osBridge.applyTaskbarMode('autohide')
+        expect(w32.eventLog.indexOf('ResetEvent:777')).toBeGreaterThanOrEqual(0)
+        expect(w32.eventLog.indexOf('ShowWindow:5')).toBeGreaterThan(
+          w32.eventLog.indexOf('ResetEvent:777')
+        )
+        expect(fs.existsSync(journalPath)).toBe(true)
+
+        detachHookBeforeDispose(osBridge)
+        await ctx.fiber.dispose()
+      }
+
+      // 3) 崩溃恢复：磁盘残留 .taskbar-takeover.json（含 taskbarHiddenByUs: true）且系统当前为自动隐藏时，退出仍能恢复为 0 并 SW_SHOW
       {
         await fsp.writeFile(
           journalPath,
-          JSON.stringify({ prevAutoHideState: 0, autoHideChangedByUs: true, pid: 99999, ts: Date.now() }),
+          JSON.stringify({
+            prevAutoHideState: 0,
+            autoHideChangedByUs: true,
+            taskbarHiddenByUs: true,
+            pid: 99999,
+            ts: Date.now(),
+          }),
           'utf8'
         )
         const w32 = makeStubWin32(1)
@@ -396,6 +460,7 @@ describe('WindowLayoutManager orchestration', () => {
         expect(osBridge.restoreTaskbarOnExit()).toBe(true)
         expect(w32.setStateCalls).toEqual([0])
         expect(w32.getState()).toBe(0)
+        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
         expect(fs.existsSync(journalPath)).toBe(false)
 
         await ctx.fiber.dispose()
@@ -415,12 +480,18 @@ describe('WindowLayoutManager orchestration', () => {
         ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
 
         osBridge.applyTaskbarMode('immersive')
-        expect(fs.existsSync(journalPath)).toBe(false)
         expect(osBridge.getActiveWindowsMutations().autoHideChangedByUs).toBe(false)
+        expect(osBridge.getActiveWindowsMutations().taskbarHiddenByUs).toBe(true)
+        expect(JSON.parse(await fsp.readFile(journalPath, 'utf8'))).toMatchObject({
+          autoHideChangedByUs: false,
+          taskbarHiddenByUs: true,
+        })
 
         expect(osBridge.restoreTaskbarOnExit()).toBe(true)
         expect(w32.setStateCalls).toEqual([])
         expect(w32.getState()).toBe(1)
+        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
+        expect(fs.existsSync(journalPath)).toBe(false)
 
         await ctx.fiber.dispose()
       }

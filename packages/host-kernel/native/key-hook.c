@@ -125,6 +125,7 @@ static volatile LONG g_hideTaskbarGuard = 0;
 static volatile LONG g_taskbarHiddenByUs = 0;
 static volatile LONG g_taskbarDirty = 0;
 static volatile LONG g_autoHideModified = 0;
+static HANDLE g_guardEvent = NULL;
 #define MAX_APPBARS 16
 static HWND g_appBarHwnds[MAX_APPBARS];
 static int g_appBarCount = 0;
@@ -145,8 +146,26 @@ static void show_all_taskbars(int cmdShow) {
   }
 }
 
-static void hide_visible_taskbars_if_guarded(void) {
+static void open_guard_event_if_needed(void) {
+  if (g_guardEvent || g_parentPid == 0) return;
+  wchar_t name[96];
+  swprintf(name, 96, L"Local\\SuperagentTaskbarGuard_%lu", (unsigned long)g_parentPid);
+  g_guardEvent = OpenEventW(SYNCHRONIZE, FALSE, name);
+}
+
+static int is_taskbar_hide_guarded(void) {
   if (InterlockedCompareExchange(&g_hideTaskbarGuard, 0, 0) == 0) {
+    return 0;
+  }
+  if (g_guardEvent && WaitForSingleObject(g_guardEvent, 0) != WAIT_OBJECT_0) {
+    InterlockedExchange(&g_hideTaskbarGuard, 0);
+    return 0;
+  }
+  return 1;
+}
+
+static void hide_visible_taskbars_if_guarded(void) {
+  if (!is_taskbar_hide_guarded()) {
     return;
   }
   HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
@@ -973,7 +992,7 @@ static void CALLBACK win_event_proc(
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (g_parentPid != 0 && pid == g_parentPid) return;
-    if (InterlockedCompareExchange(&g_hideTaskbarGuard, 0, 0) != 0) {
+    if (is_taskbar_hide_guarded()) {
       wchar_t cls[64];
       int clen = GetClassNameW(hwnd, cls, 64);
       if (clen > 0 && (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0)) {
@@ -1046,7 +1065,11 @@ int main(int argc, char** argv) {
       WaitForSingleObject(hWriter, 500);
       CloseHandle(hWriter);
     }
-    CloseHandle(g_evt);
+    if (g_guardEvent) {
+    CloseHandle(g_guardEvent);
+    g_guardEvent = NULL;
+  }
+  CloseHandle(g_evt);
     DeleteCriticalSection(&g_cs);
     return 2;
   }
@@ -1065,6 +1088,10 @@ int main(int argc, char** argv) {
   MSG msg;
   while (GetMessageW(&msg, NULL, 0, 0) > 0) {
     if (msg.message == WM_APP_TASKBAR_HIDE) {
+      open_guard_event_if_needed();
+      if (g_guardEvent && WaitForSingleObject(g_guardEvent, 0) != WAIT_OBJECT_0) {
+        continue;
+      }
       EnterCriticalSection(&g_cs);
       g_origTaskbarState = (LPARAM)msg.wParam;
       LeaveCriticalSection(&g_cs);
@@ -1139,6 +1166,10 @@ int main(int argc, char** argv) {
   if (hWriter) {
     WaitForSingleObject(hWriter, 500);
     CloseHandle(hWriter);
+  }
+  if (g_guardEvent) {
+    CloseHandle(g_guardEvent);
+    g_guardEvent = NULL;
   }
   CloseHandle(g_evt);
   DeleteCriticalSection(&g_cs);

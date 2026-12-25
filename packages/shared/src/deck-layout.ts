@@ -30,7 +30,7 @@ export const DEFAULT_DECK_CONFIG: DeckConfig = {
   desktopEdgePeekDip: 36,
   maxVisibleStackDepth: 2,
   stackOffsetXDip: 56,
-  stackInsetYDip: 28,
+  stackInsetYDip: 0,
   activePageWidthRatio: 0.76,
   activePageHeightRatio: 0.86,
   expandedGapDip: 0,
@@ -198,6 +198,28 @@ export function computeDeckLayoutPx(
 
   const safeActive = clamp(Math.floor(activeIndex), 0, count - 1)
 
+  // 统一基于 deck 阶段舞台尺寸计算单张卡片宽高，确保 home / deck / desktop / expanded 背景卡片
+  // 以及所有层叠深度的窗口尺寸严格一致，切换卡片时仅改位置与 Z 序（SWP_NOSIZE，零重排）。
+  const deckPeekPx = hasHome ? Math.min(Math.round(cfg.peekWidthDip * sf), waW) : 0
+  const deckStageW = hasHome
+    ? Math.max(200, waW - deckPeekPx - stageGapPx * 2)
+    : Math.max(200, waW - stageGapPx * 2)
+  const stageHDip = stageH / sf
+  const effectiveHeightRatio =
+    stageHDip < 680 && cfg.activePageHeightRatio <= DEFAULT_DECK_CONFIG.activePageHeightRatio
+      ? clamp(
+          cfg.activePageHeightRatio + ((680 - stageHDip) / 680) * 0.12,
+          cfg.activePageHeightRatio,
+          0.93
+        )
+      : cfg.activePageHeightRatio
+  const minCardW = Math.min(deckStageW, Math.round(480 * sf))
+  const minCardH = Math.min(stageH, Math.round(360 * sf))
+  const cardW = Math.round(clamp(Math.round(deckStageW * cfg.activePageWidthRatio), minCardW, deckStageW))
+  const cardH = Math.round(clamp(Math.round(stageH * effectiveHeightRatio), minCardH, stageH))
+  const centerX = stageX + Math.round((stageW - cardW) / 2)
+  const centerY = stageY + Math.round((stageH - cardH) / 2)
+
   if (phase === 'expanded') {
     const gapPx = Math.round(cfg.expandedGapDip * sf)
     const expW = Math.max(240, waW - gapPx * 2)
@@ -208,14 +230,13 @@ export function computeDeckLayoutPx(
       w: expW,
       h: expH,
     }
-    const padPx = Math.round(24 * sf)
-    const hiddenW = Math.max(Math.min(expW, Math.round(320 * sf)), expW - padPx * 2)
-    const hiddenH = Math.max(Math.min(expH, Math.round(240 * sf)), expH - padPx * 2)
+    const bgW = Math.min(cardW, expW)
+    const bgH = Math.min(cardH, expH)
     const hiddenRect: SimpleRect = {
-      x: expandedRect.x + Math.round((expW - hiddenW) / 2),
-      y: expandedRect.y + Math.round((expH - hiddenH) / 2),
-      w: hiddenW,
-      h: hiddenH,
+      x: expandedRect.x + Math.round((expW - bgW) / 2),
+      y: expandedRect.y + Math.round((expH - bgH) / 2),
+      w: bgW,
+      h: bgH,
     }
 
     const orderedPlacements: DeckPagePlacement[] = pageHwnds.map((hwnd, idx) => {
@@ -233,43 +254,12 @@ export function computeDeckLayoutPx(
     return { peekRectPx, stagePx, orderedPlacements }
   }
 
-  // `deck` 与 `home`（预置在 agentHomeWindow 后方）共享完全一致的堆叠几何布局。
-  const stageHDip = stageH / sf
-  const effectiveHeightRatio =
-    stageHDip < 680 && cfg.activePageHeightRatio <= DEFAULT_DECK_CONFIG.activePageHeightRatio
-      ? clamp(
-          cfg.activePageHeightRatio + ((680 - stageHDip) / 680) * 0.12,
-          cfg.activePageHeightRatio,
-          0.93
-        )
-      : cfg.activePageHeightRatio
-  const minCardW = Math.min(stageW, Math.round(480 * sf))
-  const minCardH = Math.min(stageH, Math.round(360 * sf))
-  const cardW = Math.round(clamp(Math.round(stageW * cfg.activePageWidthRatio), minCardW, stageW))
-  const cardH = Math.round(clamp(Math.round(stageH * effectiveHeightRatio), minCardH, stageH))
-  const centerX = stageX + Math.round((stageW - cardW) / 2)
-  const centerY = stageY + Math.round((stageH - cardH) / 2)
-
   const sideMargin = Math.max(0, Math.floor((stageW - cardW) / 2))
   const effectiveStepX = Math.min(
     Math.round(cfg.stackOffsetXDip * sf),
     Math.floor(sideMargin / Math.max(1, cfg.maxVisibleStackDepth))
   )
-  const insetScale = stageHDip < 680 ? clamp(stageHDip / 680, 0.4, 1) : 1
-  const insetYPx = Math.round(cfg.stackInsetYDip * insetScale * sf)
   const visualSign = cfg.pagerSide === 'right' ? 1 : -1
-
-  const minDeepW = Math.min(cardW, Math.round(420 * sf))
-  const minDeepH = Math.min(cardH, Math.round(320 * sf))
-  const deepPadPx = Math.round(16 * sf)
-  const deepW = Math.max(minDeepW, cardW - deepPadPx * 2)
-  const deepH = Math.max(minDeepH, cardH - deepPadPx * 2)
-  const deepRect: SimpleRect = {
-    x: centerX + Math.round((cardW - deepW) / 2),
-    y: centerY + Math.round((cardH - deepH) / 2),
-    w: deepW,
-    h: deepH,
-  }
 
   if (phase === 'desktop') {
     const edgePeekPx = Math.round(cfg.desktopEdgePeekDip * sf)
@@ -325,23 +315,20 @@ export function computeDeckLayoutPx(
           })
           return
         }
-        const depthCap = Math.min(sideDepth, cfg.maxVisibleStackDepth)
-        const h = Math.max(minDeepH, cardH - depthCap * insetYPx * 2)
-        const w = Math.max(minDeepW, cardW - depthCap * Math.round(12 * sf))
         const peekForDepth = Math.max(
           Math.round(8 * sf),
           baseFrontPeek - Math.min(sideDepth, 2) * Math.round(10 * sf)
         )
-        let x = centerX + Math.round((cardW - w) / 2)
-        let y = centerY + Math.round((cardH - h) / 2)
-        if (side === 'left') x = waX - w + peekForDepth
+        let x = centerX
+        let y = centerY
+        if (side === 'left') x = waX - cardW + peekForDepth
         else if (side === 'right') x = waX + waW - peekForDepth
         else y = waY + waH - peekForDepth
         orderedPlacements.push({
           hwnd: item.hwnd,
           depth: sideDepth,
           offset,
-          rectPx: { x, y, w, h },
+          rectPx: { x, y, w: cardW, h: cardH },
           visibleInStack: sideDepth <= 1,
         })
       })
@@ -368,20 +355,17 @@ export function computeDeckLayoutPx(
       }
     }
     if (depth <= cfg.maxVisibleStackDepth) {
-      const h = Math.max(minDeepH, cardH - depth * insetYPx * 2)
-      const w = Math.max(minDeepW, cardW - depth * Math.round(12 * sf))
-      const y = centerY + Math.round((cardH - h) / 2)
       const visualOffset = offset * visualSign
       const rawX =
         visualOffset > 0
-          ? centerX + cardW + depth * effectiveStepX - w
+          ? centerX + depth * effectiveStepX
           : centerX - depth * effectiveStepX
-      const x = Math.round(clamp(rawX, stageX, stageX + stageW - w))
+      const x = Math.round(clamp(rawX, stageX, stageX + stageW - cardW))
       return {
         hwnd,
         depth,
         offset,
-        rectPx: { x, y, w, h },
+        rectPx: { x, y: centerY, w: cardW, h: cardH },
         visibleInStack: true,
       }
     }
@@ -389,7 +373,7 @@ export function computeDeckLayoutPx(
       hwnd,
       depth,
       offset,
-      rectPx: { ...deepRect },
+      rectPx: { x: centerX, y: centerY, w: cardW, h: cardH },
       visibleInStack: false,
     }
   })

@@ -253,4 +253,80 @@ describe('OSBridgeService.getAppIcons', () => {
 
     await ctx.fiber.dispose()
   })
+
+  it('resolves a full 28-icon page, skips UNC paths, deduplicates in-flight requests, caches misses, and times out hung calls', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-app-icons-batch-'))
+    tempDirs.push(dir)
+
+    const files = Array.from({ length: 28 }, (_, i) => path.join(dir, `App${i}.exe`))
+    await Promise.all(files.map((f) => fsp.writeFile(f, '', 'utf8')))
+    const slowExe = path.join(dir, 'Slow.exe')
+    const failExe = path.join(dir, 'Fail.exe')
+    const dedupExe = path.join(dir, 'Dedup.exe')
+    await Promise.all([
+      fsp.writeFile(slowExe, '', 'utf8'),
+      fsp.writeFile(failExe, '', 'utf8'),
+      fsp.writeFile(dedupExe, '', 'utf8'),
+    ])
+    const uncPath = '\\\\nonexistent-host\\share\\Remote.exe'
+
+    const getFileIcon = vi.fn(async (p: string) => {
+      if (p === slowExe) {
+        return new Promise<{ isEmpty: () => boolean; toDataURL: () => string }>(() => undefined)
+      }
+      if (p === failExe) {
+        return { isEmpty: () => true, toDataURL: () => '' }
+      }
+      if (p === dedupExe) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      return {
+        isEmpty: () => false,
+        toDataURL: () => `data:image/png;base64,${Buffer.from(p).toString('base64')}`,
+      }
+    })
+
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      autoGrantPermissions: true,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx, {
+      app: { getFileIcon } as unknown as Electron.App,
+    })
+
+    const batch = await osBridge.getAppIcons(files)
+    expect(Object.keys(batch)).toHaveLength(28)
+    for (const f of files) {
+      expect(batch[f]).toMatch(/^data:image\/png;base64,/)
+    }
+
+    const callsBeforeUnc = getFileIcon.mock.calls.length
+    expect(await osBridge.getAppIcons([uncPath])).toEqual({})
+    expect(getFileIcon.mock.calls.length).toBe(callsBeforeUnc)
+
+    // In-flight dedup across concurrent calls
+    const [d1, d2] = await Promise.all([
+      osBridge.getAppIcons([dedupExe]),
+      osBridge.getAppIcons([dedupExe]),
+    ])
+    expect(d1[dedupExe]).toBe(d2[dedupExe])
+    expect(getFileIcon.mock.calls.filter(([p]) => p === dedupExe)).toHaveLength(1)
+
+    // Negative caching on empty icon result
+    expect(await osBridge.getAppIcons([failExe])).toEqual({})
+    expect(await osBridge.getAppIcons([failExe])).toEqual({})
+    expect(getFileIcon.mock.calls.filter(([p]) => p === failExe)).toHaveLength(1)
+
+    // Hung getFileIcon times out cleanly while healthy target resolves
+    const goodExe = files[0]
+    const mixed = await osBridge.getAppIcons([slowExe, goodExe])
+    expect(mixed[slowExe]).toBeUndefined()
+    expect(mixed[goodExe]).toMatch(/^data:image\/png;base64,/)
+
+    await ctx.fiber.dispose()
+  })
 })

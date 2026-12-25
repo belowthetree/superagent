@@ -184,7 +184,7 @@ const SafeMarkdown: React.FC<{ content: string }> = ({ content }) => {
               key={`code-${idx}`}
               className="rounded-lg p-2.5 overflow-x-auto font-mono text-[11px] leading-snug"
               style={{
-                background: 'rgba(0, 0, 0, 0.28)',
+                background: 'var(--desk-bg-control)',
                 border: '1px solid var(--desk-separator)',
               }}
             >
@@ -284,7 +284,7 @@ const ToolCallCard: React.FC<{ call: AgentToolCallRecord }> = ({ call }) => {
             <div className="text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
               参数
             </div>
-            <pre className="p-2 rounded overflow-x-auto font-mono max-h-32" style={{ background: 'rgba(0,0,0,0.22)' }}>
+            <pre className="p-2 rounded overflow-x-auto font-mono max-h-32" style={{ background: 'var(--desk-bg-control)' }}>
               {formatJson(call.args)}
             </pre>
           </div>
@@ -307,7 +307,7 @@ const ToolCallCard: React.FC<{ call: AgentToolCallRecord }> = ({ call }) => {
               </div>
               <pre
                 className="p-2 rounded overflow-x-auto font-mono max-h-48"
-                style={{ background: call.error ? 'var(--desk-danger-soft)' : 'rgba(0,0,0,0.22)' }}
+                style={{ background: call.error ? 'var(--desk-danger-soft)' : 'var(--desk-bg-control)' }}
               >
                 {call.error ? call.error : formatJson(call.result)}
               </pre>
@@ -326,7 +326,7 @@ const ReasoningBlock: React.FC<{ text: string; defaultOpen?: boolean }> = ({ tex
     <div
       className="rounded-lg overflow-hidden text-[11px]"
       style={{
-        background: 'rgba(255,255,255,0.04)',
+        background: 'var(--desk-bg-control)',
         border: '1px solid var(--desk-separator)',
       }}
     >
@@ -2624,7 +2624,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       </div>
                       <pre
                         className="p-2 rounded font-mono text-[10.5px] overflow-x-auto max-h-24"
-                        style={{ background: 'rgba(0,0,0,0.22)' }}
+                        style={{ background: 'var(--desk-bg-control)' }}
                       >
                         {formatJson(apr.args)}
                       </pre>
@@ -3098,7 +3098,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       {modalMode && (
         <div
           className="absolute inset-0 flex items-center justify-center p-6"
-          style={{ zIndex: 1100, background: 'rgba(0, 0, 0, 0.58)' }}
+          style={{ zIndex: 1100, background: 'var(--desk-scrim)' }}
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) closeProviderModal()
           }}

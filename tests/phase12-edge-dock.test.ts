@@ -127,6 +127,7 @@ async function createEdgeDockEnv(opts?: {
   activeOverlayView?: 'launcher' | null
   shellReady?: boolean
   registerGetAllWindows?: boolean
+  scaleFactor?: number
 }) {
   MockBrowserWindow.instances = []
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p12-dock-'))
@@ -141,12 +142,20 @@ async function createEdgeDockEnv(opts?: {
   let shellReady = opts?.shellReady ?? true
   let clickCatcher: { hwnd: string | null; keep: string[] } = { hwnd: null, keep: [] }
   const raisedTopmost: unknown[] = []
+  const raisedTopmostRects: Array<{
+    win: unknown
+    rectPx?: { x: number; y: number; w: number; h: number }
+  }> = []
   const hwndMap = new WeakMap<object, string>()
   let hwndSeq = 100
 
   const mockOsBridge = {
-    raiseWindowTopmost: (win: object) => {
+    raiseWindowTopmost: (
+      win: object,
+      rectPx?: { x: number; y: number; w: number; h: number }
+    ) => {
       raisedTopmost.push(win)
+      raisedTopmostRects.push({ win, rectPx })
       return true
     },
     isDisplayCoveredByFullscreenWindow: () => fullscreen,
@@ -183,9 +192,19 @@ async function createEdgeDockEnv(opts?: {
         isPrimary: true,
         boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
         workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
-        boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
-        workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
-        scaleFactor: 1,
+        boundsPx: {
+          x: 0,
+          y: 0,
+          w: Math.round(1920 * (opts?.scaleFactor ?? 1)),
+          h: Math.round(1080 * (opts?.scaleFactor ?? 1)),
+        },
+        workAreaPx: {
+          x: 0,
+          y: Math.round(40 * (opts?.scaleFactor ?? 1)),
+          w: Math.round(1920 * (opts?.scaleFactor ?? 1)),
+          h: Math.round(1040 * (opts?.scaleFactor ?? 1)),
+        },
+        scaleFactor: opts?.scaleFactor ?? 1,
       },
     ],
   }
@@ -224,6 +243,7 @@ async function createEdgeDockEnv(opts?: {
     },
     getClickCatcher: () => clickCatcher,
     raisedTopmost,
+    raisedTopmostRects,
   }
 }
 
@@ -780,5 +800,63 @@ describe('Phase 12: builtin.edge-drawer-demo & protocol dock bridge', () => {
     expect(deskWc.sent).toEqual([
       { channel: 'sandbox:theme', payload: THEME_PRESETS['neumorph-dark'] },
     ])
+  })
+
+  it('pins EdgeDock windows to physical y=0 via raiseWindowTopmost on show, open, collapse, and move drift', async () => {
+    const { ctx, edgeDock, raisedTopmostRects } = await createEdgeDockEnv({
+      scaleFactor: 1.5,
+    })
+    await ctx.sandboxHost.registerPlugin({
+      manifest: makeDockManifest('dock.pin-y0'),
+      sourceTsx: SIMPLE_WIDGET_TSX,
+      source: 'builtin',
+      enabled: true,
+    })
+    edgeDock.reconcile()
+    const win = edgeDock.getWindow('dock.pin-y0') as unknown as MockBrowserWindow
+    expect(win).toBeTruthy()
+
+    const initialLayout = edgeDock.getState('dock.pin-y0')!.layout
+    const expectedPeekPx = {
+      x: Math.round(initialLayout.peekWindowRectDip.x * 1.5),
+      y: 0,
+      w: Math.round(initialLayout.peekWindowRectDip.w * 1.5),
+      h: Math.round(initialLayout.peekWindowRectDip.h * 1.5),
+    }
+    const expectedExpandedPx = {
+      x: Math.round(initialLayout.expandedWindowRectDip.x * 1.5),
+      y: 0,
+      w: Math.round(initialLayout.expandedWindowRectDip.w * 1.5),
+      h: Math.round(initialLayout.expandedWindowRectDip.h * 1.5),
+    }
+
+    // 1) ready-to-show 初始定位钉死物理 y=0
+    expect(raisedTopmostRects.at(-1)?.rectPx).toEqual(expectedPeekPx)
+
+    // 2) open() 展开后钉死物理 y=0
+    raisedTopmostRects.length = 0
+    edgeDock.open('dock.pin-y0', { focus: false })
+    expect(raisedTopmostRects.length).toBeGreaterThanOrEqual(1)
+    expect(raisedTopmostRects.at(-1)?.rectPx).toEqual(expectedExpandedPx)
+
+    // 3) 模拟 Chromium 按顶部 AppBar workArea 将窗口向下挤到 y=40 并触发 move，应立即拉回物理 y=0
+    raisedTopmostRects.length = 0
+    win.bounds.y = 40
+    win.emit('move')
+    expect(raisedTopmostRects.length).toBe(1)
+    expect(raisedTopmostRects[0].rectPx).toEqual(expectedExpandedPx)
+
+    // 4) raiseAboveTopbar 携带精确物理 rectPx
+    raisedTopmostRects.length = 0
+    edgeDock.raiseAboveTopbar('primary')
+    expect(raisedTopmostRects.at(-1)?.rectPx).toEqual(expectedExpandedPx)
+
+    // 5) collapse(immediate: true) 收回露边态后重新钉死物理 y=0
+    raisedTopmostRects.length = 0
+    edgeDock.collapse('dock.pin-y0', { immediate: true, forceUnpin: true })
+    expect(raisedTopmostRects.length).toBeGreaterThanOrEqual(1)
+    expect(raisedTopmostRects.at(-1)?.rectPx).toEqual(expectedPeekPx)
+
+    edgeDock.dispose()
   })
 })

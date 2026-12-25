@@ -41,9 +41,9 @@ export interface ThemeTokens {
 /**
  * 桌面主题预设：
  *
- * - `neumorph-light` / `neumorph-dark`（默认新拟物风格）：同色哑光陶瓷/石墨表面 + 双光源内外凹立体投影。
- * - `glass-dark`：Apple 系统毛玻璃深色配色（`#0a84ff` 强调色，`#f5f5f7` 标签文字色）。
- * - `glass-light`：极简黑白灰毛玻璃——仅使用白 / 灰 / 近黑色，不带彩色强调色。
+ * - `neumorph-light` / `neumorph-dark`（默认新拟物风格）：同色哑光陶瓷/石墨表面 + 双光源内外凹立体投影（仅用于桌面表面与桌面挂件）。
+ * - `glass-dark`：扁平纯色深色表面 + 柔和阴影（保留 presetId 兼容已有场景）。
+ * - `glass-light`：扁平纯白极简风格——不透明 `#ffffff` 表面 + 极细描边 + 柔和阴影（保留 presetId 兼容已有场景）。
  *   状态色（danger / warning / success）刻意保留彩色，确保插件异常或待审批状态仍能一眼识别。
  */
 export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
@@ -115,14 +115,14 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
     presetId: 'glass-dark',
     '--desk-bg-wallpaper':
       'radial-gradient(120% 90% at 12% 8%, #1b2a6b 0%, rgba(27,42,107,0) 55%), radial-gradient(100% 80% at 88% 14%, #4a2378 0%, rgba(74,35,120,0) 60%), radial-gradient(120% 100% at 50% 112%, #7a2b52 0%, rgba(122,43,82,0) 62%), #0a0e22',
-    '--desk-bg-surface': 'rgba(40, 40, 44, 0.62)',
-    '--desk-bg-surface-strong': 'rgba(34, 34, 37, 0.78)',
-    '--desk-bg-control': 'rgba(255, 255, 255, 0.10)',
+    '--desk-bg-surface': '#1f2026',
+    '--desk-bg-surface-strong': '#1b1c22',
+    '--desk-bg-control': '#292b33',
     '--desk-bg-hover': 'rgba(255, 255, 255, 0.08)',
     '--desk-bg-active': 'rgba(255, 255, 255, 0.14)',
-    '--desk-bg-raised': 'rgba(255, 255, 255, 0.22)',
+    '--desk-bg-raised': '#323540',
     '--desk-scrim': 'rgba(0, 0, 0, 0.42)',
-    '--desk-blur': '30px',
+    '--desk-blur': '0px',
     '--desk-radius': '12px',
     '--desk-radius-sm': '7px',
     '--desk-border': 'rgba(255, 255, 255, 0.12)',
@@ -139,7 +139,7 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
     '--desk-warning-soft': 'rgba(255, 214, 10, 0.16)',
     '--desk-success': '#30d158',
     '--desk-success-soft': 'rgba(48, 209, 88, 0.16)',
-    '--desk-shadow': '0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(0, 0, 0, 0.6)',
+    '--desk-shadow': '0 12px 32px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.22)',
     '--desk-font-family':
       '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
   },
@@ -147,19 +147,19 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
     presetId: 'glass-light',
     '--desk-bg-wallpaper':
       'radial-gradient(120% 90% at 12% 8%, #ffffff 0%, rgba(255,255,255,0) 55%), radial-gradient(100% 80% at 88% 14%, #d6d6db 0%, rgba(214,214,219,0) 60%), radial-gradient(120% 100% at 50% 112%, #c9c9ce 0%, rgba(201,201,206,0) 62%), #ececee',
-    '--desk-bg-surface': 'rgba(255, 255, 255, 0.72)',
-    '--desk-bg-surface-strong': 'rgba(255, 255, 255, 0.86)',
-    '--desk-bg-control': 'rgba(0, 0, 0, 0.05)',
-    '--desk-bg-hover': 'rgba(0, 0, 0, 0.04)',
-    '--desk-bg-active': 'rgba(0, 0, 0, 0.08)',
-    '--desk-bg-raised': 'rgba(255, 255, 255, 0.95)',
-    '--desk-scrim': 'rgba(0, 0, 0, 0.24)',
-    '--desk-blur': '30px',
+    '--desk-bg-surface': '#ffffff',
+    '--desk-bg-surface-strong': '#ffffff',
+    '--desk-bg-control': '#f4f5f7',
+    '--desk-bg-hover': 'rgba(15, 23, 42, 0.045)',
+    '--desk-bg-active': 'rgba(15, 23, 42, 0.085)',
+    '--desk-bg-raised': '#ffffff',
+    '--desk-scrim': 'rgba(15, 23, 42, 0.16)',
+    '--desk-blur': '0px',
     '--desk-radius': '12px',
     '--desk-radius-sm': '7px',
-    '--desk-border': 'rgba(0, 0, 0, 0.08)',
-    '--desk-border-active': 'rgba(29, 29, 31, 0.8)',
-    '--desk-separator': 'rgba(0, 0, 0, 0.08)',
+    '--desk-border': 'rgba(15, 23, 42, 0.07)',
+    '--desk-border-active': 'rgba(29, 29, 31, 0.75)',
+    '--desk-separator': 'rgba(15, 23, 42, 0.07)',
     '--desk-text-primary': '#1d1d1f',
     '--desk-text-secondary': 'rgba(60, 60, 67, 0.6)',
     '--desk-text-on-accent': '#ffffff',
@@ -171,7 +171,7 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
     '--desk-warning-soft': 'rgba(255, 159, 10, 0.14)',
     '--desk-success': '#34c759',
     '--desk-success-soft': 'rgba(52, 199, 89, 0.14)',
-    '--desk-shadow': '0 20px 50px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.08)',
+    '--desk-shadow': '0 10px 30px rgba(15, 23, 42, 0.08), 0 2px 8px rgba(15, 23, 42, 0.04)',
     '--desk-font-family':
       '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
   },
@@ -179,8 +179,8 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
 
 /**
  * 轻拟物（Neumorphism）仅用于桌面表面与桌面挂件；
- * 顶栏、浮层、下拉抽屉、智体主页等非桌面壳层 UI 统一回退到对应的毛玻璃主题，
- * 若用户本身已处于毛玻璃主题则原样保留（支持用户微调的自定义 Token）。
+ * 顶栏、浮层、下拉抽屉、智体主页等非桌面壳层 UI 统一回退到对应的扁平纯色主题（`glass-light` / `glass-dark`），
+ * 若用户本身已处于扁平主题则原样保留（支持用户微调的自定义 Token）。
  */
 export function resolveShellChromeTheme(tokens: ThemeTokens): ThemeTokens {
   if (tokens.presetId === 'neumorph-light') return THEME_PRESETS['glass-light']

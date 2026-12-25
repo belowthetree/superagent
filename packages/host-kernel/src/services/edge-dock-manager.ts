@@ -30,6 +30,10 @@ export interface ElectronEdgeDockDeps {
 interface EdgeDockEntry {
   pluginId: string
   displayId: string
+  scaleFactor: number
+  displayOriginDip: { x: number; y: number }
+  displayOriginPx: { x: number; y: number }
+  inEnforceBounds: boolean
   config: NormalizedEdgeDockConfig
   layout: EdgeDockSlotLayout
   phase: EdgeDockPhase
@@ -126,7 +130,12 @@ export class EdgeDockManagerService extends Service {
     gw.expose('edgeDock.pointerLeave', (pluginId: string) => this.pointerLeave(pluginId))
   }
 
-  private resolvePrimaryDisplay(): { id: string; boundsDip: SimpleRect; boundsPx: SimpleRect } {
+  private resolvePrimaryDisplay(): {
+    id: string
+    boundsDip: SimpleRect
+    boundsPx: SimpleRect
+    scaleFactor: number
+  } {
     const displays = this.ownerCtx.hostDeps.listDisplays?.() ?? []
     const primary = displays.find((d) => d.isPrimary) ?? displays[0]
     if (primary) {
@@ -134,6 +143,7 @@ export class EdgeDockManagerService extends Service {
         id: primary.id,
         boundsDip: cloneRect(primary.boundsDip),
         boundsPx: cloneRect(primary.boundsPx),
+        scaleFactor: primary.scaleFactor || 1,
       }
     }
     const metrics = this.ownerCtx.hostDeps.getPrimaryDisplayMetrics?.()
@@ -148,12 +158,30 @@ export class EdgeDockManagerService extends Service {
           w: Math.round(metrics.bounds.w * sf),
           h: Math.round(metrics.bounds.h * sf),
         },
+        scaleFactor: sf,
       }
     }
     return {
       id: 'primary',
       boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
       boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      scaleFactor: 1,
+    }
+  }
+
+  private getTargetRectDip(entry: EdgeDockEntry): SimpleRect {
+    return entry.phase === 'peek'
+      ? entry.layout.peekWindowRectDip
+      : entry.layout.expandedWindowRectDip
+  }
+
+  private toEntryPhysicalRect(entry: EdgeDockEntry, rectDip: SimpleRect): SimpleRect {
+    const sf = entry.scaleFactor > 0 ? entry.scaleFactor : 1
+    return {
+      x: Math.round(entry.displayOriginPx.x + (rectDip.x - entry.displayOriginDip.x) * sf),
+      y: Math.round(entry.displayOriginPx.y + (rectDip.y - entry.displayOriginDip.y) * sf),
+      w: Math.max(1, Math.round(rectDip.w * sf)),
+      h: Math.max(1, Math.round(rectDip.h * sf)),
     }
   }
 
@@ -300,7 +328,25 @@ export class EdgeDockManagerService extends Service {
       if (win.isDestroyed() || this.disposed || this.entries.get(entry.pluginId) !== entry) return
       if (this.isPanicActive() || entry.suppressedByFullscreen) return
       win.showInactive?.()
+      this.applyEntryBounds(entry)
       this.raiseAboveTopbar(entry.displayId)
+    })
+
+    win.on?.('move', () => {
+      if (
+        this.disposed ||
+        entry.inEnforceBounds ||
+        entry.suppressedByFullscreen ||
+        this.isPanicActive() ||
+        win.isDestroyed()
+      ) {
+        return
+      }
+      const b = win.getBounds?.()
+      const target = this.getTargetRectDip(entry)
+      if (b && (b.x !== target.x || b.y !== target.y)) {
+        this.applyEntryBounds(entry)
+      }
     })
 
     win.webContents?.once?.('did-finish-load', () => {
@@ -353,20 +399,26 @@ export class EdgeDockManagerService extends Service {
 
   private applyEntryBounds(entry: EdgeDockEntry): void {
     const win = entry.window
-    if (!win || win.isDestroyed()) return
-    const rect =
-      entry.phase === 'peek'
-        ? entry.layout.peekWindowRectDip
-        : entry.layout.expandedWindowRectDip
+    if (!win || win.isDestroyed() || entry.inEnforceBounds) return
+    entry.inEnforceBounds = true
     try {
-      win.setBounds?.({
-        x: rect.x,
-        y: rect.y,
-        width: rect.w,
-        height: rect.h,
-      })
-    } catch {
-      // 忽略瞬时窗口销毁
+      const rect = this.getTargetRectDip(entry)
+      try {
+        win.setBounds?.({
+          x: rect.x,
+          y: rect.y,
+          width: rect.w,
+          height: rect.h,
+        })
+      } catch {
+        // 忽略瞬时窗口销毁
+      }
+      // 通过原生 Win32 SetWindowPos 定位，绕过 Chromium 按顶部 AppBar workArea 向下裁剪到 y=40 的限制
+      this.ownerCtx
+        .get('osBridge')
+        ?.raiseWindowTopmost(win, this.toEntryPhysicalRect(entry, rect))
+    } finally {
+      entry.inEnforceBounds = false
     }
   }
 
@@ -418,6 +470,9 @@ export class EdgeDockManagerService extends Service {
       if (existing) {
         const wasSuppressed = existing.suppressedByFullscreen
         existing.displayId = primary.id
+        existing.scaleFactor = primary.scaleFactor
+        existing.displayOriginDip = { x: primary.boundsDip.x, y: primary.boundsDip.y }
+        existing.displayOriginPx = { x: primary.boundsPx.x, y: primary.boundsPx.y }
         existing.config = cfg
         existing.layout = layout
         existing.suppressedByFullscreen = suppressed
@@ -439,6 +494,10 @@ export class EdgeDockManagerService extends Service {
         const entry: EdgeDockEntry = {
           pluginId: layout.pluginId,
           displayId: primary.id,
+          scaleFactor: primary.scaleFactor,
+          displayOriginDip: { x: primary.boundsDip.x, y: primary.boundsDip.y },
+          displayOriginPx: { x: primary.boundsPx.x, y: primary.boundsPx.y },
+          inEnforceBounds: false,
           config: cfg,
           layout,
           phase: 'peek',
@@ -773,7 +832,7 @@ export class EdgeDockManagerService extends Service {
       if (entry.suppressedByFullscreen) continue
       const win = entry.window
       if (!win || win.isDestroyed()) continue
-      osb.raiseWindowTopmost(win)
+      osb.raiseWindowTopmost(win, this.toEntryPhysicalRect(entry, this.getTargetRectDip(entry)))
     }
     this.ownerCtx.hostDeps.raiseOverlayAboveEdgeDock?.(displayId)
   }
