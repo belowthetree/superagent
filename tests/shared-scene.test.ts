@@ -13,6 +13,7 @@ import {
   formatDisplayBadge,
   isValidPluginId,
   resolveNodeEffectiveDisplay,
+  resolveShellChromeTheme,
   snapRectToGrid,
   type DisplayMetrics,
   type SceneNode,
@@ -436,5 +437,25 @@ describe('shared contracts & scene layout algorithms', () => {
       tiledPrimary.nodes.find((n) => n.id === 'p-1')
     )
     expect(griddedSecondary.nodes.find((n) => n.id === 's-1')).not.toEqual(initialScene.nodes[2])
+  })
+
+  it('maps neumorph themes to glass chrome themes and passes glass themes through unchanged', () => {
+    expect(resolveShellChromeTheme(THEME_PRESETS['neumorph-light'])).toEqual(
+      THEME_PRESETS['glass-light']
+    )
+    expect(resolveShellChromeTheme(THEME_PRESETS['neumorph-dark'])).toEqual(
+      THEME_PRESETS['glass-dark']
+    )
+
+    const customGlassLight = {
+      ...THEME_PRESETS['glass-light'],
+      '--desk-accent': '#123456',
+    }
+    const customGlassDark = {
+      ...THEME_PRESETS['glass-dark'],
+      '--desk-accent': '#abcdef',
+    }
+    expect(resolveShellChromeTheme(customGlassLight)).toBe(customGlassLight)
+    expect(resolveShellChromeTheme(customGlassDark)).toBe(customGlassDark)
   })
 })

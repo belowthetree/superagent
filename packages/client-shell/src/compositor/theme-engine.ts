@@ -79,6 +79,16 @@ export function applyThemeToDocument(tokens: ThemeTokens, opts: ApplyThemeOption
   applyTokens(tokens)
 }
 
+export function themeTokensToCssVars(tokens: ThemeTokens): Record<string, string> {
+  const vars: Record<string, string> = {}
+  for (const [key, value] of Object.entries(tokens)) {
+    if (key.startsWith('--desk-') && typeof value === 'string') {
+      vars[key] = value
+    }
+  }
+  return vars
+}
+
 export function subscribeThemeBroadcast(fn: ThemeListener): () => void {
   listeners.add(fn)
   return () => {

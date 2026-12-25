@@ -20,6 +20,7 @@ import {
   filterNodesForDisplay,
   formatDisplayBadge,
   resolveDisplayTopbarMode,
+  resolveShellChromeTheme,
 } from '@superagent/shared'
 import type {
   AgentOverlayContext,
@@ -59,7 +60,7 @@ import { BundleImportModal, PermissionModal } from './compositor/permission-moda
 import { HealthMonitor } from './compositor/health-monitor'
 import { TrialSandboxRunner } from './compositor/trial-sandbox-runner'
 import { RecoveryApp } from './recovery/RecoveryApp'
-import { applyThemeToDocument } from './compositor/theme-engine'
+import { applyThemeToDocument, themeTokensToCssVars } from './compositor/theme-engine'
 import { parseWindowHashParams } from './window-hash'
 
 interface DragState {
@@ -396,6 +397,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const isNeumorph =
     store.scene.theme.presetId === 'neumorph-light' ||
     store.scene.theme.presetId === 'neumorph-dark'
+  const chromeTheme = resolveShellChromeTheme(store.scene.theme)
   // 浮层在退出动画期间仍会保持挂载；原生 Tier 2 视图必须等到动画结束后再恢复显示，
   // 因此遮挡状态依据 `mounted` 而非开关布尔值。
   const inspectorPresence = usePresence(store.editMode)
@@ -429,7 +431,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
       {/* 场景图画布挂件（TopBar 运行在独立常驻置顶的 topbarWindow 中） */}
       <main
-        className="fixed inset-0"
+        className="desk-desktop-canvas fixed inset-0"
         style={{ zIndex: 10, pointerEvents: 'none' }}
       >
         {visibleNodes
@@ -509,42 +511,36 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       {/*
-                        红黄绿控制点：常规使用（非激活态）为灰色，
-                        编辑模式下着色并可操作——关闭 / 锁定 / 无边框。
+                        红黄绿控制点：始终可点击——关闭 / 锁定 / 无边框。
                       */}
                       <span
                         className="desk-lights shrink-0"
-                        data-active={store.editMode}
+                        data-active={store.editMode || isSelected}
                         onPointerDown={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => e.stopPropagation()}
                       >
-                        {store.editMode ? (
-                          <>
-                            <button
-                              className="desk-light desk-light-close"
-                              title="从桌面移除"
-                              aria-label="从桌面移除"
-                              onClick={() => store.removeNode(node.id)}
-                            />
-                            <button
-                              className="desk-light desk-light-min"
-                              title={node.locked ? '解锁' : '锁定'}
-                              aria-label={node.locked ? '解锁' : '锁定'}
-                              onClick={() => store.updateNode(node.id, { locked: !node.locked })}
-                            />
-                            <button
-                              className="desk-light desk-light-zoom"
-                              title="切换无边框"
-                              aria-label="切换无边框"
-                              onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
-                            />
-                          </>
-                        ) : (
-                          <>
-                            <span className="desk-light" />
-                            <span className="desk-light" />
-                            <span className="desk-light" />
-                          </>
-                        )}
+                        <button
+                          type="button"
+                          className="desk-light desk-light-close"
+                          title="从桌面移除"
+                          aria-label="从桌面移除"
+                          onClick={() => store.removeNode(node.id)}
+                        />
+                        <button
+                          type="button"
+                          className="desk-light desk-light-min"
+                          data-on={node.locked || undefined}
+                          title={node.locked ? '解锁位置与尺寸' : '锁定位置与尺寸'}
+                          aria-label={node.locked ? '解锁' : '锁定'}
+                          onClick={() => store.updateNode(node.id, { locked: !node.locked })}
+                        />
+                        <button
+                          type="button"
+                          className="desk-light desk-light-zoom"
+                          title={node.frameless ? '恢复窗口边框' : '切换无边框'}
+                          aria-label={node.frameless ? '恢复窗口边框' : '切换无边框'}
+                          onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
+                        />
                       </span>
                       <span className="desk-title truncate">{plugin.manifest.name}</span>
                       <span className="desk-chip shrink-0">T{plugin.manifest.tier}</span>
@@ -552,7 +548,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
                     <div
                       className="flex items-center gap-0.5 shrink-0"
+                      style={{ cursor: 'default' }}
                       onPointerDown={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
                     >
                       <button
                         title="AI 局部魔改界面"
@@ -666,71 +664,77 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           })}
       </main>
 
-      {inspectorPresence.mounted && (
-        <EditInspector
-          exiting={inspectorPresence.exiting}
-          scene={{ ...store.scene, wallpaperProps: effectiveWallpaperProps }}
-          plugins={store.plugins}
-          selectedNode={selectedNode}
-          selectedPlugin={selectedPlugin}
-          rpc={rpc}
-          displays={displays}
-          onMoveNodeToDisplay={moveNodeToDisplay}
-          onClose={() => store.setEditMode(false)}
-          onChangeLayoutMode={(mode) => {
-            // 画布挂件拥有独立的布局模式；窗口管理器（顶栏）的模式不再驱动它们。
-            if (mode === 'free' || mode === 'tiling' || mode === 'grid' || mode === 'monocle') {
-              store.setLayoutMode(mode)
-            }
-          }}
-          onSetThemePreset={store.setThemePreset}
-          onUpdateThemeToken={store.updateThemeToken}
-          onUpdateNodeProp={store.updateNodeProp}
-          onUpdateNode={store.updateNode}
-          onUpdateWallpaperProps={(patch) => {
-            store.updateWallpaperProps(patch)
-            void rpc.invoke('config.updatePluginConfig', 'plugin-wallpaper', patch).catch(() => undefined)
-          }}
-          onMountPlugin={(p) => {
-            if (p.manifest.mountMode === 'edge-dock') {
-              void rpc.invoke('edgeDock.open', p.manifest.id, { focus: true })
-              return
-            }
-            store.mountPluginOnCanvas(p.manifest)
-          }}
-          onOpenAiModify={openAgentModify}
-          onRefreshPlugins={() => void store.reload()}
-        />
-      )}
+      <div
+        className="desk-chrome-surface"
+        data-desk-chrome-theme={isNeumorph ? chromeTheme.presetId : undefined}
+        style={isNeumorph ? (themeTokensToCssVars(chromeTheme) as React.CSSProperties) : undefined}
+      >
+        {inspectorPresence.mounted && (
+          <EditInspector
+            exiting={inspectorPresence.exiting}
+            scene={{ ...store.scene, wallpaperProps: effectiveWallpaperProps }}
+            plugins={store.plugins}
+            selectedNode={selectedNode}
+            selectedPlugin={selectedPlugin}
+            rpc={rpc}
+            displays={displays}
+            onMoveNodeToDisplay={moveNodeToDisplay}
+            onClose={() => store.setEditMode(false)}
+            onChangeLayoutMode={(mode) => {
+              // 画布挂件拥有独立的布局模式；窗口管理器（顶栏）的模式不再驱动它们。
+              if (mode === 'free' || mode === 'tiling' || mode === 'grid' || mode === 'monocle') {
+                store.setLayoutMode(mode)
+              }
+            }}
+            onSetThemePreset={store.setThemePreset}
+            onUpdateThemeToken={store.updateThemeToken}
+            onUpdateNodeProp={store.updateNodeProp}
+            onUpdateNode={store.updateNode}
+            onUpdateWallpaperProps={(patch) => {
+              store.updateWallpaperProps(patch)
+              void rpc.invoke('config.updatePluginConfig', 'plugin-wallpaper', patch).catch(() => undefined)
+            }}
+            onMountPlugin={(p) => {
+              if (p.manifest.mountMode === 'edge-dock') {
+                void rpc.invoke('edgeDock.open', p.manifest.id, { focus: true })
+                return
+              }
+              store.mountPluginOnCanvas(p.manifest)
+            }}
+            onOpenAiModify={openAgentModify}
+            onRefreshPlugins={() => void store.reload()}
+          />
+        )}
 
-      <PermissionModal
-        request={permissionPrompt}
-        exiting={permissionPresence.exiting}
-        onDecision={(id, d) => void handlePermissionDecision(id, d)}
-      />
-      <BundleImportModal
-        request={bundleImportPrompt}
-        exiting={bundleImportPresence.exiting}
-        onDecision={(id, d) => void handleBundleImportDecision(id, d)}
-      />
-      <HealthMonitor
-        open={healthPresence.mounted}
-        exiting={healthPresence.exiting}
-        rpc={rpc}
-        onClose={() => setHealthOpen(false)}
-        onAiRepair={(id, err) => openAgentRepair(id, err)}
-      />
-      {deckState && deckState.active && deckState.phase === 'deck' && (
-        <DeckHudOverlay
-          deckState={deckState}
-          onFocusHome={() => void rpc.invoke('wm.deckFocusHome', currentDisplay?.id ?? hashParams.displayId)}
-          onNavigate={(dir) => void rpc.invoke('wm.deckNavigate', dir, currentDisplay?.id ?? hashParams.displayId)}
-          onJumpToPage={(hwnd) =>
-            void rpc.invoke('wm.deckJumpToPage', hwnd, currentDisplay?.id ?? hashParams.displayId)
-          }
-          onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+        <PermissionModal
+          request={permissionPrompt}
+          exiting={permissionPresence.exiting}
+          onDecision={(id, d) => void handlePermissionDecision(id, d)}
         />
-      )}
+        <BundleImportModal
+          request={bundleImportPrompt}
+          exiting={bundleImportPresence.exiting}
+          onDecision={(id, d) => void handleBundleImportDecision(id, d)}
+        />
+        <HealthMonitor
+          open={healthPresence.mounted}
+          exiting={healthPresence.exiting}
+          rpc={rpc}
+          onClose={() => setHealthOpen(false)}
+          onAiRepair={(id, err) => openAgentRepair(id, err)}
+        />
+        {deckState && deckState.active && deckState.phase === 'deck' && (
+          <DeckHudOverlay
+            deckState={deckState}
+            onFocusHome={() => void rpc.invoke('wm.deckFocusHome', currentDisplay?.id ?? hashParams.displayId)}
+            onNavigate={(dir) => void rpc.invoke('wm.deckNavigate', dir, currentDisplay?.id ?? hashParams.displayId)}
+            onJumpToPage={(hwnd) =>
+              void rpc.invoke('wm.deckJumpToPage', hwnd, currentDisplay?.id ?? hashParams.displayId)
+            }
+            onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+          />
+        )}
+      </div>
       <TrialSandboxRunner rpc={rpc} />
     </div>
   )
@@ -761,7 +765,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .invoke<{ theme?: ThemeTokens }>('scene.load')
       .then((s) => {
         if (s?.theme) {
-          applyThemeToDocument(s.theme, { animate: false })
+          applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false })
           setThemePreset(s.theme.presetId)
         }
       })
@@ -807,7 +811,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => {
-        applyThemeToDocument(t)
+        applyThemeToDocument(resolveShellChromeTheme(t))
         setThemePreset(t.presetId)
       }),
       rpc.on<WindowManagerState>('wm:state', (w) => {
@@ -1053,7 +1057,10 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }, [rpc])
 
   useEffect(() => {
-    void rpc.invoke<{ theme?: ThemeTokens }>('scene.load').then((s) => s?.theme && applyThemeToDocument(s.theme, { animate: false })).catch(() => undefined)
+    void rpc
+      .invoke<{ theme?: ThemeTokens }>('scene.load')
+      .then((s) => s?.theme && applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false }))
+      .catch(() => undefined)
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
     void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
@@ -1084,7 +1091,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .catch(() => undefined)
 
     const unsubs = [
-      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
+      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(resolveShellChromeTheme(t))),
       rpc.on<{
         view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
         context?: AgentOverlayContext | null
@@ -1424,7 +1431,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   useEffect(() => {
     void rpc
       .invoke<{ theme?: ThemeTokens }>('scene.load')
-      .then((s) => s?.theme && applyThemeToDocument(s.theme, { animate: false }))
+      .then((s) => s?.theme && applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false }))
       .catch(() => undefined)
     void rpc
       .invoke<DeckState>('wm.getDeckState', myDisplayId)
@@ -1439,7 +1446,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .catch(() => undefined)
 
     const unsubs = [
-      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
+      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(resolveShellChromeTheme(t))),
       rpc.on<DeckState>('wm:deck-state', (ds) => {
         if (!ds) return
         if (myDisplayId && ds.displayId && ds.displayId !== myDisplayId) return

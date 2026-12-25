@@ -125,7 +125,7 @@ export default function EdgeDrawerDemoWidget({ sdk }: { props: Record<string, an
               display: 'inline-flex', alignItems: 'center', gap: 4,
               padding: '2px 8px', borderRadius: 6,
               border: '1px solid var(--desk-border)',
-              background: 'var(--desk-surface-convex, var(--desk-bg-surface))',
+              background: 'var(--desk-bg-control)',
               color: 'var(--desk-text-primary)', cursor: 'pointer', fontSize: 11,
             }}
           >
@@ -153,7 +153,6 @@ export default function EdgeDrawerDemoWidget({ sdk }: { props: Record<string, an
             width: '100%', padding: '9px 10px', borderRadius: 'var(--desk-radius-sm)',
             border: '1px solid var(--desk-border)',
             background: 'var(--desk-bg-control)',
-            boxShadow: 'var(--desk-shadow-inset-sm, none)',
             color: 'var(--desk-text-primary)',
             fontSize: 13, outline: 'none',
           }}

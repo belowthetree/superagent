@@ -9,6 +9,7 @@ import {
   EDGE_DOCK_CLOSE_ANIM_MS,
   EDGE_DOCK_MIN_PEEK_WIDTH,
   EdgeDockConfigSchema,
+  THEME_PRESETS,
   computeTopEdgeDockLayout,
   normalizeEdgeDockConfig,
   type DeskPluginManifest,
@@ -665,5 +666,119 @@ describe('Phase 12: builtin.edge-drawer-demo & protocol dock bridge', () => {
     expect(html).toContain("window.addEventListener('blur'")
     expect(html).toContain("focusin")
     expect(html).toContain("focusout")
+  })
+
+  it('sends glass chrome theme to edge-dock Tier 2 views while keeping desktop canvas Tier 2 theme', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p12-t2-theme-'))
+    tempDirs.push(dir)
+    const userdataDir = path.join(dir, 'userdata')
+    const sharedRuntimeDir = path.join(dir, 'shared-runtime')
+    await fsp.mkdir(sharedRuntimeDir, { recursive: true })
+
+    class MockTier2WebContents extends EventEmitter {
+      destroyed = false
+      sent: Array<{ channel: string; payload: unknown }> = []
+      isDestroyed() {
+        return this.destroyed
+      }
+      getOSProcessId() {
+        return 4242
+      }
+      send(channel: string, payload: unknown) {
+        this.sent.push({ channel, payload })
+      }
+      loadURL() {
+        return Promise.resolve()
+      }
+      close() {
+        this.destroyed = true
+      }
+      forcefullyCrashRenderer() {}
+    }
+
+    const createdViews: MockTier2WebContents[] = []
+    class MockWebContentsView {
+      webContents = new MockTier2WebContents()
+      constructor() {
+        createdViews.push(this.webContents)
+      }
+      setBackgroundColor() {}
+      setVisible() {}
+      setBounds() {}
+    }
+
+    const makeHostWin = () => ({
+      isDestroyed: () => false,
+      contentView: {
+        addChildView: () => {},
+        removeChildView: () => {},
+      },
+    })
+    const desktopWin = makeHostWin()
+    const dockWin = makeHostWin()
+
+    const ctx = new Context()
+    const deps: HostRuntimeDeps = {
+      userdataDir,
+      repoRoot: dir,
+      sharedRuntimeDir,
+      autoGrantPermissions: true,
+      getCurrentTheme: () => THEME_PRESETS['neumorph-light'],
+      getDesktopWindow: () => desktopWin as never,
+      getEdgeDockWindow: () => dockWin as never,
+    }
+    ctx.provide('hostDeps', deps)
+    new IpcGatewayService(ctx)
+    new ConfigPatchService(ctx)
+    new PluginProtocolService(ctx)
+    new JitCompilerService(ctx)
+    const sandbox = new SandboxHostService(ctx, {
+      WebContentsView: MockWebContentsView as never,
+    })
+
+    await sandbox.registerPlugin({
+      manifest: makeDockManifest('dock.t2-theme', { tier: 2 }),
+      sourceTsx: SIMPLE_WIDGET_TSX,
+      source: 'builtin',
+      enabled: true,
+    })
+    await sandbox.registerPlugin({
+      manifest: {
+        id: 'desk.t2-theme',
+        name: 'desk.t2-theme',
+        version: '1.0.0',
+        tier: 2,
+        mountMode: 'canvas-widget',
+        defaultRect: { x: 20, y: 60, w: 300, h: 200 },
+        permissions: [],
+      },
+      sourceTsx: SIMPLE_WIDGET_TSX,
+      source: 'builtin',
+      enabled: true,
+    })
+
+    const rect = { x: 0, y: 0, width: 300, height: 200 }
+    expect(sandbox.mountTier2View('dock.t2-theme', rect, 'primary', true)).toBe(true)
+    expect(sandbox.mountTier2View('desk.t2-theme', rect, 'primary', true)).toBe(true)
+
+    const [dockWc, deskWc] = createdViews
+    dockWc.emit('did-finish-load')
+    deskWc.emit('did-finish-load')
+    expect(dockWc.sent.find((m) => m.channel === 'sandbox:theme')?.payload).toEqual(
+      THEME_PRESETS['glass-light']
+    )
+    expect(deskWc.sent.find((m) => m.channel === 'sandbox:theme')?.payload).toEqual(
+      THEME_PRESETS['neumorph-light']
+    )
+
+    dockWc.sent = []
+    deskWc.sent = []
+    sandbox.broadcastThemeToTier2(THEME_PRESETS['neumorph-dark'])
+    expect(dockWc.sent).toEqual([
+      { channel: 'sandbox:theme', payload: THEME_PRESETS['glass-dark'] },
+    ])
+    expect(deskWc.sent).toEqual([
+      { channel: 'sandbox:theme', payload: THEME_PRESETS['neumorph-dark'] },
+    ])
   })
 })

@@ -1292,8 +1292,77 @@ export class OSBridgeService extends Service {
     return out
   }
 
+  private getTaskbarJournalPath(): string | null {
+    const dir = this.ownerCtx.hostDeps.userdataDir
+    return dir ? path.join(dir, '.taskbar-takeover.json') : null
+  }
+
+  private readPersistedTaskbarTakeover(): {
+    prevAutoHideState: number
+    autoHideChangedByUs: boolean
+  } | null {
+    const filePath = this.getTaskbarJournalPath()
+    if (!filePath || !fs.existsSync(filePath)) return null
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>
+      if (
+        typeof parsed.prevAutoHideState === 'number' &&
+        Number.isFinite(parsed.prevAutoHideState) &&
+        parsed.autoHideChangedByUs === true
+      ) {
+        return {
+          prevAutoHideState: parsed.prevAutoHideState,
+          autoHideChangedByUs: true,
+        }
+      }
+    } catch {
+      // 忽略损坏的接管日志
+    }
+    return null
+  }
+
+  private persistTaskbarTakeover(prevAutoHideState: number): void {
+    const filePath = this.getTaskbarJournalPath()
+    if (!filePath) return
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true })
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify({
+          prevAutoHideState,
+          autoHideChangedByUs: true,
+          pid: process.pid,
+          ts: Date.now(),
+        }),
+        'utf8'
+      )
+    } catch {
+      // 忽略日志写入错误
+    }
+  }
+
+  private clearPersistedTaskbarTakeover(): void {
+    const filePath = this.getTaskbarJournalPath()
+    if (!filePath) return
+    try {
+      fs.rmSync(filePath, { force: true })
+    } catch {
+      // 忽略日志清理错误
+    }
+  }
+
+  private adoptPersistedTaskbarTakeover(): boolean {
+    const saved = this.readPersistedTaskbarTakeover()
+    if (!saved) return false
+    this.taskbarState.prevAutoHideState = saved.prevAutoHideState
+    this.taskbarState.autoHideChangedByUs = true
+    this.taskbarState.flagsRead = true
+    return true
+  }
+
   private ensurePreTakeoverAutoHideRead(): void {
     if (this.taskbarState.flagsRead) return
+    if (this.adoptPersistedTaskbarTakeover()) return
     const w32 = this.loadWin32()
     if (!w32) return
     const primaryTray = this.getPrimaryTaskbarHwnd(w32)
@@ -1463,8 +1532,14 @@ export class OSBridgeService extends Service {
       this.ensurePreTakeoverAutoHideRead()
       // 仅在 superagent 修改前 ABS_AUTOHIDE 为关闭状态时才改动它
       if ((this.taskbarState.prevAutoHideState & ABS_AUTOHIDE) === 0) {
-        this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState | ABS_AUTOHIDE)
-        this.taskbarState.autoHideChangedByUs = true
+        const ok = this.setSystemTaskbarAutoHideState(
+          w32,
+          this.taskbarState.prevAutoHideState | ABS_AUTOHIDE
+        )
+        if (ok || this.taskbarState.autoHideChangedByUs) {
+          this.taskbarState.autoHideChangedByUs = true
+          this.persistTaskbarTakeover(this.taskbarState.prevAutoHideState)
+        }
       }
       for (const hwnd of trays) {
         try {
@@ -1482,7 +1557,10 @@ export class OSBridgeService extends Service {
       let ok = true
       if ((this.taskbarState.prevAutoHideState & ABS_AUTOHIDE) === 0) {
         ok = this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState | ABS_AUTOHIDE)
-        if (ok) this.taskbarState.autoHideChangedByUs = true
+        if (ok || this.taskbarState.autoHideChangedByUs) {
+          this.taskbarState.autoHideChangedByUs = true
+          this.persistTaskbarTakeover(this.taskbarState.prevAutoHideState)
+        }
       }
       const wasHiddenByUs = this.taskbarState.taskbarHiddenByUs
       this.taskbarState.mode = 'autohide'
@@ -1503,25 +1581,41 @@ export class OSBridgeService extends Service {
         ? '方案1 · Windows 底栏已设为自动隐藏（鼠标移到底部可唤出）'
         : '方案1 · 已显示 Windows 底栏，但设置自动隐藏失败'
     } else {
+      if (!this.taskbarState.flagsRead) {
+        this.adoptPersistedTaskbarTakeover()
+      }
       const wasHiddenByUs = this.taskbarState.taskbarHiddenByUs
       const didChangeAutoHide = this.taskbarState.autoHideChangedByUs
+      const prevAutoHideState = this.taskbarState.prevAutoHideState
       this.taskbarState.mode = 'native'
       this.taskbarState.taskbarHiddenByUs = false
       if (hookReady) {
         this.syncTaskbarHookTracking()
-      } else {
-        if (wasHiddenByUs) {
-          for (const hwnd of trays) {
-            try {
-              w32.ShowWindow(hwnd, SW_SHOW)
-            } catch {
-              // 忽略
-            }
+      }
+      if (wasHiddenByUs) {
+        for (const hwnd of trays) {
+          try {
+            w32.ShowWindow(hwnd, SW_SHOW)
+          } catch {
+            // 忽略
           }
         }
-        if (didChangeAutoHide) {
-          this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState)
+      }
+      let autoHideRestored = !didChangeAutoHide
+      if (didChangeAutoHide) {
+        autoHideRestored = this.setSystemTaskbarAutoHideState(w32, prevAutoHideState)
+      }
+      if (wasHiddenByUs && hookReady) {
+        for (const hwnd of trays) {
+          try {
+            w32.ShowWindow(hwnd, SW_SHOW)
+          } catch {
+            // 忽略
+          }
         }
+      }
+      if (!didChangeAutoHide || autoHideRestored) {
+        this.clearPersistedTaskbarTakeover()
       }
       this.taskbarState.autoHideChangedByUs = false
       this.taskbarState.flagsRead = false
@@ -1533,8 +1627,14 @@ export class OSBridgeService extends Service {
   }
 
   restoreTaskbarOnExit(): boolean {
+    if (!this.taskbarState.flagsRead) {
+      this.adoptPersistedTaskbarTakeover()
+    }
     const hookReady = Boolean(this.hookState.proc && this.hookState.ready)
-    const hasMutation = this.taskbarState.taskbarHiddenByUs || this.taskbarState.autoHideChangedByUs
+    const wasHidden = this.taskbarState.taskbarHiddenByUs
+    const didChangeAutoHide = this.taskbarState.autoHideChangedByUs
+    const prevAutoHideState = this.taskbarState.prevAutoHideState
+    const hasMutation = wasHidden || didChangeAutoHide
     if (!hasMutation) {
       if (hookReady) {
         this.sendHookCmd('taskbar-restore')
@@ -1543,27 +1643,40 @@ export class OSBridgeService extends Service {
     }
 
     if (hookReady) {
-      // sa-key-hook.exe 仅回滚通过 taskbar-hide / taskbar-autohide 追踪的改动
+      // 先通过管道通知 sa-key-hook.exe 立即解除 g_hideTaskbarGuard，
+      // 再同步执行本进程 Win32 恢复，避免退出/强杀竞态导致自动隐藏未还原
       this.sendHookCmd('taskbar-restore')
-    } else {
-      const w32 = this.loadWin32ForMutation()
-      if (w32) {
-        if (this.taskbarState.taskbarHiddenByUs) {
-          const trays = this.getTaskbarHwnds(w32)
-          for (const hwnd of trays) {
-            try {
-              w32.ShowWindow(hwnd, SW_SHOW)
-            } catch {
-              // 忽略
-            }
+    }
+    let autoHideRestored = !didChangeAutoHide
+    const w32 = this.loadWin32ForMutation()
+    if (w32) {
+      const trays = wasHidden ? this.getTaskbarHwnds(w32) : []
+      if (wasHidden) {
+        for (const hwnd of trays) {
+          try {
+            w32.ShowWindow(hwnd, SW_SHOW)
+          } catch {
+            // 忽略
           }
         }
-        if (this.taskbarState.autoHideChangedByUs) {
-          this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState)
+      }
+      if (didChangeAutoHide) {
+        autoHideRestored = this.setSystemTaskbarAutoHideState(w32, prevAutoHideState)
+      }
+      if (wasHidden && hookReady) {
+        for (const hwnd of trays) {
+          try {
+            w32.ShowWindow(hwnd, SW_SHOW)
+          } catch {
+            // 忽略
+          }
         }
       }
     }
 
+    if (!didChangeAutoHide || autoHideRestored) {
+      this.clearPersistedTaskbarTakeover()
+    }
     this.taskbarState.autoHideChangedByUs = false
     this.taskbarState.taskbarHiddenByUs = false
     this.taskbarState.flagsRead = false
@@ -3001,7 +3114,7 @@ export class OSBridgeService extends Service {
         } catch {
           // 忽略
         }
-      }, 150)
+      }, 1500)
       killTimer.unref?.()
     }
     this.hookState.message = 'Alt+Tab 接管已停止（使用系统原生切换）'

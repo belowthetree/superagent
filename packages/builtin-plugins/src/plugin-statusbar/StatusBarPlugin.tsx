@@ -100,7 +100,6 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
 
   const timeStr = clock.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
   const isLightTheme = themePreset === 'glass-light' || themePreset === 'neumorph-light'
-  const isNeumorph = themePreset === 'neumorph-light' || themePreset === 'neumorph-dark'
 
   const layerLabel =
     attachStatus.mode === 'bottom-lock'
@@ -132,10 +131,9 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         style={{
           zIndex: 900,
           background: 'var(--desk-bg-surface-strong)',
-          backdropFilter: isNeumorph ? 'none' : 'var(--desk-material)',
-          WebkitBackdropFilter: isNeumorph ? 'none' : 'var(--desk-material)',
-          borderBottom: isNeumorph ? '1px solid var(--desk-separator)' : '1px solid var(--desk-border)',
-          boxShadow: isNeumorph ? 'var(--desk-topbar-shadow)' : undefined,
+          backdropFilter: 'var(--desk-material)',
+          WebkitBackdropFilter: 'var(--desk-material)',
+          borderBottom: '1px solid var(--desk-border)',
           color: 'var(--desk-text-primary)',
         }}
       >

@@ -178,6 +178,17 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
 }
 
 /**
+ * 轻拟物（Neumorphism）仅用于桌面表面与桌面挂件；
+ * 顶栏、浮层、下拉抽屉、智体主页等非桌面壳层 UI 统一回退到对应的毛玻璃主题，
+ * 若用户本身已处于毛玻璃主题则原样保留（支持用户微调的自定义 Token）。
+ */
+export function resolveShellChromeTheme(tokens: ThemeTokens): ThemeTokens {
+  if (tokens.presetId === 'neumorph-light') return THEME_PRESETS['glass-light']
+  if (tokens.presetId === 'neumorph-dark') return THEME_PRESETS['glass-dark']
+  return tokens
+}
+
+/**
  * 黑白灰改版前的 `glass-light` 原始配色（场景 v4 及更早版本）。
  * 已保存的场景会存储完整的 token 集合，仍保留这些旧值的场景不会自动切换到新配色——见 `restyleLightTheme`。
  */

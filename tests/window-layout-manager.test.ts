@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -249,6 +250,180 @@ describe('WindowLayoutManager orchestration', () => {
         expect(osBridge.isAppBarSupported()).toBe(true)
       }
       await ctx.fiber.dispose()
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('synchronously restores taskbar auto-hide and visibility even when native hook is ready, and cleans up journal', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-taskbar-restore-'))
+    const journalPath = path.join(dir, '.taskbar-takeover.json')
+    const makeStubWin32 = (initialState: number) => {
+      let currentState = initialState
+      const setStateCalls: number[] = []
+      const showWindowCalls: Array<[bigint, number]> = []
+      const stub = {
+        appBarDataSize: 48,
+        FindWindowW: (cls: string) => (cls === 'Shell_TrayWnd' ? 65808n : 0n),
+        FindWindowExW: () => 0n,
+        SHAppBarMessage: (msg: number, data: { lParam: bigint }) => {
+          if (msg === 0x04) return BigInt(currentState) // ABM_GETSTATE
+          if (msg === 0x0a) {
+            // ABM_SETSTATE
+            currentState = Number(data.lParam)
+            setStateCalls.push(currentState)
+            return 1n
+          }
+          return 0n
+        },
+        ShowWindow: (hwnd: bigint, cmd: number) => {
+          showWindowCalls.push([hwnd, cmd])
+          return true
+        },
+      }
+      return {
+        stub,
+        getState: () => currentState,
+        setStateCalls,
+        showWindowCalls,
+      }
+    }
+
+    const attachReadyHook = (osBridge: OSBridgeService) => {
+      const hookWrites: string[] = []
+      const state = osBridge as unknown as {
+        hookState: { proc: unknown; ready: boolean }
+      }
+      state.hookState.proc = {
+        stdin: {
+          destroyed: false,
+          write: (line: string) => {
+            hookWrites.push(line)
+            return true
+          },
+        },
+        killed: false,
+        kill: () => {},
+      }
+      state.hookState.ready = true
+      return hookWrites
+    }
+
+    const detachHookBeforeDispose = (osBridge: OSBridgeService) => {
+      const state = osBridge as unknown as {
+        hookState: { proc: unknown; ready: boolean }
+      }
+      state.hookState.proc = null
+      state.hookState.ready = false
+    }
+
+    try {
+      // 1) hookReady=true 时调用 restoreTaskbarOnExit() 仍必须同步恢复 ABM_SETSTATE(0) + SW_SHOW 并删除日志
+      {
+        const w32 = makeStubWin32(0)
+        const ctx = new Context()
+        ctx.provide('hostDeps', {
+          userdataDir: dir,
+          repoRoot: dir,
+          sharedRuntimeDir: dir,
+        } satisfies HostRuntimeDeps)
+        new IpcGatewayService(ctx)
+        const osBridge = new OSBridgeService(ctx)
+        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
+        const hookWrites = attachReadyHook(osBridge)
+
+        osBridge.applyTaskbarMode('immersive')
+        expect(w32.getState()).toBe(1)
+        expect(fs.existsSync(journalPath)).toBe(true)
+
+        expect(osBridge.restoreTaskbarOnExit()).toBe(true)
+        expect(hookWrites.some((line) => line.startsWith('taskbar-restore'))).toBe(true)
+        expect(w32.setStateCalls).toEqual([1, 0])
+        expect(w32.getState()).toBe(0)
+        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
+        expect(fs.existsSync(journalPath)).toBe(false)
+
+        detachHookBeforeDispose(osBridge)
+        await ctx.fiber.dispose()
+      }
+
+      // 2) hookReady=true 时从 immersive 切回 native 也必须同步恢复 ABM_SETSTATE(0) 并删除日志
+      {
+        const w32 = makeStubWin32(0)
+        const ctx = new Context()
+        ctx.provide('hostDeps', {
+          userdataDir: dir,
+          repoRoot: dir,
+          sharedRuntimeDir: dir,
+        } satisfies HostRuntimeDeps)
+        new IpcGatewayService(ctx)
+        const osBridge = new OSBridgeService(ctx)
+        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
+        attachReadyHook(osBridge)
+
+        osBridge.applyTaskbarMode('immersive')
+        expect(w32.getState()).toBe(1)
+        expect(fs.existsSync(journalPath)).toBe(true)
+
+        osBridge.applyTaskbarMode('native')
+        expect(w32.setStateCalls).toEqual([1, 0])
+        expect(w32.getState()).toBe(0)
+        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
+        expect(fs.existsSync(journalPath)).toBe(false)
+
+        detachHookBeforeDispose(osBridge)
+        await ctx.fiber.dispose()
+      }
+
+      // 3) 崩溃恢复：磁盘残留 .taskbar-takeover.json 且系统当前为自动隐藏时，退出仍能恢复为 0
+      {
+        await fsp.writeFile(
+          journalPath,
+          JSON.stringify({ prevAutoHideState: 0, autoHideChangedByUs: true, pid: 99999, ts: Date.now() }),
+          'utf8'
+        )
+        const w32 = makeStubWin32(1)
+        const ctx = new Context()
+        ctx.provide('hostDeps', {
+          userdataDir: dir,
+          repoRoot: dir,
+          sharedRuntimeDir: dir,
+        } satisfies HostRuntimeDeps)
+        new IpcGatewayService(ctx)
+        const osBridge = new OSBridgeService(ctx)
+        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
+
+        expect(osBridge.restoreTaskbarOnExit()).toBe(true)
+        expect(w32.setStateCalls).toEqual([0])
+        expect(w32.getState()).toBe(0)
+        expect(fs.existsSync(journalPath)).toBe(false)
+
+        await ctx.fiber.dispose()
+      }
+
+      // 4) 保留用户原有自动隐藏设置：无日志且初始 ABM_GETSTATE=1 时不写入日志也不关闭自动隐藏
+      {
+        const w32 = makeStubWin32(1)
+        const ctx = new Context()
+        ctx.provide('hostDeps', {
+          userdataDir: dir,
+          repoRoot: dir,
+          sharedRuntimeDir: dir,
+        } satisfies HostRuntimeDeps)
+        new IpcGatewayService(ctx)
+        const osBridge = new OSBridgeService(ctx)
+        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
+
+        osBridge.applyTaskbarMode('immersive')
+        expect(fs.existsSync(journalPath)).toBe(false)
+        expect(osBridge.getActiveWindowsMutations().autoHideChangedByUs).toBe(false)
+
+        expect(osBridge.restoreTaskbarOnExit()).toBe(true)
+        expect(w32.setStateCalls).toEqual([])
+        expect(w32.getState()).toBe(1)
+
+        await ctx.fiber.dispose()
+      }
     } finally {
       await fsp.rm(dir, { recursive: true, force: true })
     }

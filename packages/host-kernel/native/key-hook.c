@@ -443,6 +443,7 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       buf[--len] = '\0';
     }
     if (strcmp(buf, "quit") == 0) {
+      InterlockedExchange(&g_hideTaskbarGuard, 0);
       PostThreadMessageW(g_mainThreadId, WM_QUIT, 0, 0);
       return 0;
     } else if (strcmp(buf, "pause") == 0) {
@@ -510,6 +511,7 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
         PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_AUTOHIDE, (WPARAM)origState, (LPARAM)(changed != 0 ? 1 : 0));
       }
     } else if (strcmp(buf, "taskbar-restore") == 0) {
+      InterlockedExchange(&g_hideTaskbarGuard, 0);
       PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_RESTORE, 0, 0);
     } else if (strncmp(buf, "overlay-arm ", 12) == 0) {
       /* overlay-arm <overlayHwnd> [keepHwnd ...]：位于这些窗口内的点击不算“外部点击” */

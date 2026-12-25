@@ -1,24 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ChevronDown,
-  ChevronRight,
+  Disc,
   Download,
   FileText,
-  Folder,
   HardDrive,
   Home,
   Image as ImageIcon,
   Monitor,
   Network,
-  Disc,
   Usb,
 } from 'lucide-react'
 import {
   formatFileSize,
-  getPathBreadcrumbs,
   normalizeFsPath,
   toFsPathKey,
-  type ExplorerDirListing,
   type ExplorerDriveInfo,
   type ExplorerQuickPlace,
 } from '@superagent/shared'
@@ -27,11 +22,9 @@ export interface DriveTreeNode {
   key: string
   path: string
   label: string
-  depth: number
-  kind: 'quick' | 'drive' | 'folder'
+  kind: 'quick' | 'drive'
   drive?: ExplorerDriveInfo
   quickPlace?: ExplorerQuickPlace
-  parentKey?: string
 }
 
 export interface DriveTreePaneProps {
@@ -40,9 +33,6 @@ export interface DriveTreePaneProps {
   activePath: string
   focused: boolean
   width: number
-  showHidden?: boolean
-  reloadTick?: number
-  listDirs: (dirPath: string, opts?: { bypassCache?: boolean }) => Promise<ExplorerDirListing>
   onFocusPane: () => void
   onSelectPath: (dirPath: string, moveFocusToCurrent: boolean) => void
   onResizeWidth: (nextWidth: number) => void
@@ -70,113 +60,18 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
   activePath,
   focused,
   width,
-  showHidden = false,
-  reloadTick = 0,
-  listDirs,
   onFocusPane,
   onSelectPath,
   onResizeWidth,
   onResizeCommit,
 }) => {
-  const [expanded, setExpanded] = useState<Record<string, string>>({})
-  const [childrenByPath, setChildrenByPath] = useState<
-    Record<string, Array<{ name: string; path: string }>>
-  >({})
-  const [loadingPaths, setLoadingPaths] = useState<Set<string>>(() => new Set())
   const [cursorKey, setCursorKey] = useState<string | null>(null)
   const itemRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const dragStartRef = useRef<{ x: number; w: number; latestW: number } | null>(null)
-  const expandedRef = useRef(expanded)
-  expandedRef.current = expanded
-  const childrenRef = useRef(childrenByPath)
-  childrenRef.current = childrenByPath
   const lastTreePathKeyRef = useRef<string | null>(null)
   const prevFocusedRef = useRef(focused)
-  const mountRefreshSkippedRef = useRef(false)
-  const loadSeqRef = useRef(0)
 
-  const loadFolderChildren = useCallback(
-    async (dirPath: string, opts?: { seqSnapshot?: number; bypassCache?: boolean }) => {
-      const norm = normalizeFsPath(dirPath)
-      const key = toFsPathKey(norm)
-      if (!norm || !key) return
-      const mySeq = opts?.seqSnapshot ?? loadSeqRef.current
-      setLoadingPaths((prev) => {
-        if (prev.has(key)) return prev
-        const next = new Set(prev)
-        next.add(key)
-        return next
-      })
-      try {
-        const res = await listDirs(norm, opts?.bypassCache ? { bypassCache: true } : undefined)
-        if (mySeq !== loadSeqRef.current) return
-        const dirs = res.entries
-          .filter((e) => e.isDir)
-          .map((e) => ({ name: e.name, path: e.path }))
-        setChildrenByPath((prev) => ({ ...prev, [key]: dirs }))
-      } finally {
-        setLoadingPaths((prev) => {
-          if (!prev.has(key)) return prev
-          const next = new Set(prev)
-          next.delete(key)
-          return next
-        })
-      }
-    },
-    [listDirs]
-  )
-
-  // showHidden 或 reloadTick 变更时清空树缓存并刷新已展开节点（跳过首次挂载）
-  useEffect(() => {
-    if (!mountRefreshSkippedRef.current) {
-      mountRefreshSkippedRef.current = true
-      return
-    }
-    const seq = ++loadSeqRef.current
-    setChildrenByPath({})
-    const openPaths = Object.values(expandedRef.current)
-    for (const p of openPaths) {
-      void loadFolderChildren(p, { seqSnapshot: seq, bypassCache: true })
-    }
-  }, [showHidden, reloadTick, loadFolderChildren])
-
-  // 根据当前三栏路径自动展开所属磁盘的祖先链（纯 state 更新 + 外部发起 IPC，兼容 StrictMode）
-  useEffect(() => {
-    const normActive = normalizeFsPath(activePath)
-    if (!normActive || drives.length === 0) return
-    const crumbs = getPathBreadcrumbs(normActive)
-    if (crumbs.length === 0) return
-    const rootKey = toFsPathKey(crumbs[0].path)
-    if (!drives.some((d) => toFsPathKey(d.rootPath) === rootKey)) {
-      return
-    }
-    const toExpand = crumbs.slice(0, -1).map((c) => {
-      const p = normalizeFsPath(c.path)
-      return { key: toFsPathKey(p), path: p }
-    })
-    const curExpanded = expandedRef.current
-    const missingExpand = toExpand.filter((item) => item.key && !(item.key in curExpanded))
-    if (missingExpand.length > 0) {
-      setExpanded((prev) => {
-        let changed = false
-        const next = { ...prev }
-        for (const item of missingExpand) {
-          if (!(item.key in next)) {
-            next[item.key] = item.path
-            changed = true
-          }
-        }
-        return changed ? next : prev
-      })
-    }
-    for (const item of toExpand) {
-      if (item.key && !(item.key in childrenRef.current)) {
-        void loadFolderChildren(item.path)
-      }
-    }
-  }, [activePath, drives, loadFolderChildren])
-
-  // 失去焦点或外部路径跳转时清除陈旧树光标，避免切回树时跳回旧磁盘
+  // 失去焦点或外部路径跳转时清除陈旧光标，避免切回侧栏时跳回旧磁盘
   useEffect(() => {
     const normKey = toFsPathKey(activePath)
     const wasFocused = prevFocusedRef.current
@@ -199,86 +94,64 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
         key: `quick:${qp.id}`,
         path: normalizeFsPath(qp.path),
         label: qp.label,
-        depth: 0,
         kind: 'quick',
         quickPlace: qp,
       })
     }
-
-    const pushFolderChildren = (parentKeyId: string, parentNodeKey: string, depth: number) => {
-      if (!(parentKeyId in expanded) || depth > 12) return
-      const kids = childrenByPath[parentKeyId] ?? []
-      for (const child of kids) {
-        const childPathKey = toFsPathKey(child.path)
-        const key = `dir:${childPathKey}`
-        out.push({
-          key,
-          path: child.path,
-          label: child.name,
-          depth,
-          kind: 'folder',
-          parentKey: parentNodeKey,
-        })
-        pushFolderChildren(childPathKey, key, depth + 1)
-      }
-    }
-
     for (const d of drives) {
       const root = normalizeFsPath(d.rootPath)
       const rootKey = toFsPathKey(root)
-      const key = `drive:${rootKey}`
       out.push({
-        key,
+        key: `drive:${rootKey}`,
         path: root,
         label: d.displayName,
-        depth: 0,
         kind: 'drive',
         drive: d,
       })
-      pushFolderChildren(rootKey, key, 1)
     }
     return out
-  }, [quickPlaces, drives, expanded, childrenByPath])
+  }, [quickPlaces, drives])
 
-  // 默认高亮与当前路径匹配的节点
+  const normActiveKey = toFsPathKey(activePath)
+
+  const exactQuickNode = useMemo(
+    () => flatNodes.find((n) => n.kind === 'quick' && toFsPathKey(n.path) === normActiveKey) ?? null,
+    [flatNodes, normActiveKey]
+  )
+
+  const matchedDriveNode = useMemo(() => {
+    const driveList = flatNodes.filter((n) => n.kind === 'drive')
+    const exact = driveList.find((n) => toFsPathKey(n.path) === normActiveKey)
+    if (exact) return exact
+    let best: DriveTreeNode | null = null
+    let bestLen = -1
+    for (const n of driveList) {
+      const key = toFsPathKey(n.path)
+      if (!key) continue
+      const prefix = key.endsWith('\\') || key.endsWith('/') ? key : `${key}/`
+      if (normActiveKey.startsWith(prefix) && key.length > bestLen) {
+        best = n
+        bestLen = key.length
+      }
+    }
+    return best
+  }, [flatNodes, normActiveKey])
+
+  // 默认高亮与当前路径匹配的节点（精确磁盘匹配 > 精确快捷位置 > 所属磁盘前缀）
   const activeKey = useMemo(() => {
     if (cursorKey && flatNodes.some((n) => n.key === cursorKey)) return cursorKey
-    const normActiveKey = toFsPathKey(activePath)
-    const matchDir = flatNodes.find(
-      (n) => n.kind !== 'quick' && toFsPathKey(n.path) === normActiveKey
-    )
-    if (matchDir) return matchDir.key
-    const matchAny = flatNodes.find((n) => toFsPathKey(n.path) === normActiveKey)
-    return matchAny?.key ?? flatNodes[0]?.key ?? null
-  }, [cursorKey, flatNodes, activePath])
+    if (matchedDriveNode && toFsPathKey(matchedDriveNode.path) === normActiveKey) {
+      return matchedDriveNode.key
+    }
+    if (exactQuickNode) return exactQuickNode.key
+    if (matchedDriveNode) return matchedDriveNode.key
+    return flatNodes[0]?.key ?? null
+  }, [cursorKey, flatNodes, matchedDriveNode, exactQuickNode, normActiveKey])
 
   useEffect(() => {
     if (!focused || !activeKey) return
     itemRefs.current.get(activeKey)?.scrollIntoView({ block: 'nearest' })
   }, [focused, activeKey])
-
-  const toggleExpand = useCallback(
-    (dirPath: string) => {
-      const norm = normalizeFsPath(dirPath)
-      const key = toFsPathKey(norm)
-      if (!key) return
-      const isOpen = key in expandedRef.current
-      if (isOpen) {
-        setExpanded((prev) => {
-          if (!(key in prev)) return prev
-          const next = { ...prev }
-          delete next[key]
-          return next
-        })
-      } else {
-        setExpanded((prev) => (key in prev ? prev : { ...prev, [key]: norm }))
-        if (!(key in childrenRef.current)) {
-          void loadFolderChildren(norm)
-        }
-      }
-    },
-    [loadFolderChildren]
-  )
 
   useEffect(() => {
     if (!focused) return
@@ -309,43 +182,19 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
           setCursorKey(next.key)
           onSelectPath(next.path, false)
         }
-      } else if (e.key === 'ArrowRight' && curNode) {
-        e.preventDefault()
-        e.stopPropagation()
-        if (curNode.kind === 'quick') {
-          lastTreePathKeyRef.current = toFsPathKey(curNode.path)
-          onSelectPath(curNode.path, true)
-          return
-        }
-        if (!(toFsPathKey(curNode.path) in expandedRef.current)) {
-          toggleExpand(curNode.path)
-        } else {
-          lastTreePathKeyRef.current = toFsPathKey(curNode.path)
-          onSelectPath(curNode.path, true)
-        }
-      } else if (e.key === 'ArrowLeft' && curNode) {
-        e.preventDefault()
-        e.stopPropagation()
-        if (curNode.kind !== 'quick' && toFsPathKey(curNode.path) in expandedRef.current) {
-          toggleExpand(curNode.path)
-        } else if (curNode.parentKey) {
-          const parentNode = flatNodes.find((n) => n.key === curNode.parentKey)
-          if (parentNode) {
-            lastTreePathKeyRef.current = toFsPathKey(parentNode.path)
-            setCursorKey(parentNode.key)
-            onSelectPath(parentNode.path, false)
-          }
-        }
-      } else if (e.key === 'Enter' && curNode) {
+      } else if ((e.key === 'ArrowRight' || e.key === 'Enter') && curNode) {
         e.preventDefault()
         e.stopPropagation()
         lastTreePathKeyRef.current = toFsPathKey(curNode.path)
         onSelectPath(curNode.path, true)
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        e.stopPropagation()
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [focused, flatNodes, activeKey, toggleExpand, onSelectPath])
+  }, [focused, flatNodes, activeKey, onSelectPath])
 
   const beginResize = (e: React.PointerEvent) => {
     e.preventDefault()
@@ -373,8 +222,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
   }
 
   const quickNodes = flatNodes.filter((n) => n.kind === 'quick')
-  const driveNodes = flatNodes.filter((n) => n.kind !== 'quick')
-  const normActiveKey = toFsPathKey(activePath)
+  const driveNodes = flatNodes.filter((n) => n.kind === 'drive')
 
   return (
     <aside
@@ -421,7 +269,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
                     borderLeft: isSelected
                       ? '3px solid var(--p-accent)'
                       : '3px solid transparent',
-                    color: isSelected || isCurrent ? 'var(--p-ink)' : 'var(--p-ink)',
+                    color: 'var(--p-ink)',
                   }}
                 >
                   <Icon
@@ -446,11 +294,10 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
 
         {driveNodes.map((node) => {
           const nodePathKey = toFsPathKey(node.path)
-          const isOpen = nodePathKey in expanded
-          const isLoading = loadingPaths.has(nodePathKey)
           const isSelected = focused && activeKey === node.key
-          const isCurrent = nodePathKey === normActiveKey
-          const Icon = node.kind === 'drive' && node.drive ? driveIcon(node.drive) : Folder
+          const isCurrent =
+            nodePathKey === normActiveKey || (!exactQuickNode && matchedDriveNode?.key === node.key)
+          const Icon = node.drive ? driveIcon(node.drive) : HardDrive
           const usedPct =
             node.drive &&
             node.drive.totalBytes &&
@@ -476,51 +323,29 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
                   onFocusPane()
                   onSelectPath(node.path, false)
                 }}
-                onDoubleClick={() => {
-                  toggleExpand(node.path)
-                  onSelectPath(node.path, true)
-                }}
-                className="w-full min-h-[28px] pr-2 rounded-md flex items-center gap-1 text-left text-[12px] cursor-pointer transition-colors"
+                onDoubleClick={() => onSelectPath(node.path, true)}
+                className="w-full h-[28px] px-2 rounded-md flex items-center gap-2 text-left text-[12.5px] cursor-pointer transition-colors"
                 style={{
-                  paddingLeft: `${4 + node.depth * 12}px`,
                   background: isSelected
                     ? 'var(--p-select)'
                     : isCurrent
                       ? 'var(--p-select-inactive)'
                       : 'transparent',
                   borderLeft: isSelected ? '3px solid var(--p-accent)' : '3px solid transparent',
+                  color: 'var(--p-ink)',
                 }}
                 title={node.path}
               >
-                <span
-                  role="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    setCursorKey(node.key)
-                    toggleExpand(node.path)
-                  }}
-                  className="w-4 h-4 flex items-center justify-center rounded shrink-0 opacity-70 hover:opacity-100"
-                  aria-label={isOpen ? '折叠' : '展开'}
-                >
-                  {isLoading ? (
-                    <span className="w-2 h-2 rounded-full border border-current border-t-transparent animate-spin" />
-                  ) : isOpen ? (
-                    <ChevronDown size={12} />
-                  ) : (
-                    <ChevronRight size={12} />
-                  )}
-                </span>
                 <Icon
-                  size={13.5}
+                  size={14}
                   className="shrink-0"
                   style={{ color: isCurrent || isSelected ? 'var(--p-accent)' : 'var(--p-ink-muted)' }}
                 />
-                <span className="truncate flex-1 ml-0.5">{node.label}</span>
+                <span className="truncate flex-1">{node.label}</span>
               </button>
 
-              {node.kind === 'drive' && node.drive && usedPct !== null && (
-                <div className="pl-7 pr-2.5 pb-1.5 -mt-0.5 flex flex-col gap-0.5 pointer-events-none">
+              {node.drive && usedPct !== null && (
+                <div className="pl-[30px] pr-2.5 pb-1.5 -mt-0.5 flex flex-col gap-0.5 pointer-events-none">
                   <div
                     className="h-1 w-full rounded-full overflow-hidden"
                     style={{ background: 'rgba(122, 98, 66, 0.16)' }}
@@ -549,7 +374,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
       <div
         onPointerDown={beginResize}
         className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-[rgba(166,93,50,0.22)] transition-colors"
-        title="拖拽调整目录树宽度"
+        title="拖拽调整侧栏宽度"
       />
     </aside>
   )

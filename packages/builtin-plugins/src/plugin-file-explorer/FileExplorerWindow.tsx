@@ -100,6 +100,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
   const toastTimerRef = useRef<number | null>(null)
   const deckRef = useRef(deck)
   deckRef.current = deck
+  const currentListingRef = useRef<ExplorerDirListing | null>(null)
+  currentListingRef.current = currentListing
 
   const activePage = deck.pages[deck.activePageIndex] ?? deck.pages[0]
 
@@ -288,6 +290,12 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     if (!parentDir) {
       setParentListing(null)
     } else {
+      if (
+        currentListingRef.current &&
+        toFsPathKey(currentListingRef.current.path) === toFsPathKey(parentDir)
+      ) {
+        setParentListing(currentListingRef.current)
+      }
       void listDirRpc(parentDir, { bypassCache: bypass, showHidden: activePage.showHidden })
         .then((res) => {
           if (parentSeq !== parentSeqRef.current) return
@@ -1086,52 +1094,74 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                   </div>
                 )}
 
-                {/* 四区主体：最左磁盘树 + 上级 / 当前 / 右栏子目录或文件预览 */}
+                {/* 主体：最左磁盘栏 + 上级（非根目录） / 当前 / 右栏子目录或文件预览 */}
                 <div className="flex-1 min-h-0 flex">
-                  {!previewZoomed && (
-                    <>
-                      <DriveTreePane
-                        quickPlaces={quickPlaces}
-                        drives={drives}
-                        activePath={page.currentPath}
-                        focused={page.focusPane === 'tree'}
-                        width={treeWidth}
-                        showHidden={page.showHidden}
-                        reloadTick={reloadTick}
-                        listDirs={(d, opts) =>
-                          listDirRpc(d, {
-                            bypassCache: opts?.bypassCache,
-                            showHidden: page.showHidden,
-                          })
-                        }
-                        onFocusPane={() => dispatch({ type: 'set-focus-pane', pane: 'tree' })}
-                        onSelectPath={(dirPath, moveFocus) =>
-                          dispatch({
-                            type: 'navigate-dir',
-                            dirPath,
-                            focusPane: moveFocus ? 'current' : 'tree',
-                          })
-                        }
-                        onResizeWidth={setTreeWidth}
-                        onResizeCommit={handleCommitTreeWidth}
-                      />
+                  {!previewZoomed && (() => {
+                    const hasParentDir = Boolean(getParentDirPath(page.currentPath))
+                    return (
+                      <>
+                        <DriveTreePane
+                          quickPlaces={quickPlaces}
+                          drives={drives}
+                          activePath={page.currentPath}
+                          focused={page.focusPane === 'tree'}
+                          width={treeWidth}
+                          onFocusPane={() => dispatch({ type: 'set-focus-pane', pane: 'tree' })}
+                          onSelectPath={(dirPath, moveFocus) =>
+                            dispatch({
+                              type: 'navigate-dir',
+                              dirPath,
+                              focusPane: moveFocus ? 'current' : 'tree',
+                            })
+                          }
+                          onResizeWidth={setTreeWidth}
+                          onResizeCommit={handleCommitTreeWidth}
+                        />
 
-                      {/* 左栏：上一级目录 */}
-                      {parentListing ? (
+                        {/* 左栏：上一级目录（磁盘根目录不显示空占位栏） */}
+                        {hasParentDir && (
+                          <MillerColumn
+                            dirKey={parentListing?.path ?? '__parent_loading__'}
+                            entries={parentListing ? visibleParentEntries : []}
+                            loading={!parentListing}
+                            selectedPath={page.currentPath}
+                            inactiveHighlight
+                            background="var(--p-parent)"
+                            className="sa-parchment-fold-r shrink-0"
+                            style={{ width: '21%' }}
+                            emptyText="无上级项"
+                            onSelect={(entry) => {
+                              if (entry.isDir) {
+                                dispatch({ type: 'navigate-dir', dirPath: entry.path, focusPane: 'current' })
+                              }
+                            }}
+                            onOpen={(entry) => {
+                              if (entry.isDir) {
+                                dispatch({ type: 'navigate-dir', dirPath: entry.path, focusPane: 'current' })
+                              } else {
+                                handleOpenFile(entry.path)
+                              }
+                            }}
+                          />
+                        )}
+
+                        {/* 中栏：当前目录（默认焦点栏） */}
                         <MillerColumn
-                          dirKey={parentListing.path}
-                          entries={visibleParentEntries}
-                          selectedPath={page.currentPath}
-                          inactiveHighlight
-                          background="var(--p-parent)"
+                          dirKey={page.currentPath}
+                          entries={visibleEntries}
+                          selectedPath={page.selectedPath}
+                          focused={page.focusPane === 'current'}
+                          background="var(--p-main)"
+                          loading={currentLoading}
+                          errorText={currentListing?.error}
+                          truncated={currentListing?.truncated}
+                          totalCount={currentListing?.totalCount}
+                          showSize
+                          emptyText={page.filterQuery ? '无匹配项' : '此目录为空'}
                           className="sa-parchment-fold-r shrink-0"
-                          style={{ width: '21%' }}
-                          emptyText="无上级项"
-                          onSelect={(entry) => {
-                            if (entry.isDir) {
-                              dispatch({ type: 'navigate-dir', dirPath: entry.path, focusPane: 'current' })
-                            }
-                          }}
+                          style={{ width: hasParentDir ? '29%' : '34%' }}
+                          onFocus={() => dispatch({ type: 'set-focus-pane', pane: 'current' })}
+                          onSelect={(entry) => dispatch({ type: 'select-entry', path: entry.path })}
                           onOpen={(entry) => {
                             if (entry.isDir) {
                               dispatch({ type: 'navigate-dir', dirPath: entry.path, focusPane: 'current' })
@@ -1140,45 +1170,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             }
                           }}
                         />
-                      ) : (
-                        <div
-                          className="sa-parchment-fold-r shrink-0 p-3 flex flex-col justify-center items-center text-center gap-1.5"
-                          style={{ width: '18%', background: 'var(--p-parent)', color: 'var(--p-ink-muted)' }}
-                        >
-                          <div className="text-[12.5px] font-semibold" style={{ fontFamily: 'var(--p-serif)', color: 'var(--p-ink)' }}>
-                            {currentDrive?.displayName ?? page.currentPath}
-                          </div>
-                          <div className="text-[11px]">{currentDrive?.fileSystem ?? '根目录'}</div>
-                        </div>
-                      )}
-
-                      {/* 中栏：当前目录（默认焦点栏） */}
-                      <MillerColumn
-                        dirKey={page.currentPath}
-                        entries={visibleEntries}
-                        selectedPath={page.selectedPath}
-                        focused={page.focusPane === 'current'}
-                        background="var(--p-main)"
-                        loading={currentLoading}
-                        errorText={currentListing?.error}
-                        truncated={currentListing?.truncated}
-                        totalCount={currentListing?.totalCount}
-                        showSize
-                        emptyText={page.filterQuery ? '无匹配项' : '此目录为空'}
-                        className="sa-parchment-fold-r shrink-0"
-                        style={{ width: '29%' }}
-                        onFocus={() => dispatch({ type: 'set-focus-pane', pane: 'current' })}
-                        onSelect={(entry) => dispatch({ type: 'select-entry', path: entry.path })}
-                        onOpen={(entry) => {
-                          if (entry.isDir) {
-                            dispatch({ type: 'navigate-dir', dirPath: entry.path, focusPane: 'current' })
-                          } else {
-                            handleOpenFile(entry.path)
-                          }
-                        }}
-                      />
-                    </>
-                  )}
+                      </>
+                    )
+                  })()}
 
                   {/* 右栏：选中文件夹的子目录 或 选中文件富预览 */}
                   <FilePreviewPane
@@ -1228,7 +1222,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     {toast ? ` · ${toast}` : ''}
                   </span>
                   <span className="hidden md:inline shrink-0 text-[10.5px]" style={{ color: 'var(--p-ink-faint)' }}>
-                    ↑↓ 移动 · ← 上级 · →/Enter 进入 · Tab 切磁盘树 · / 过滤 · Ctrl+T 新页 · Ctrl+Enter 发给智体
+                    ↑↓ 移动 · ← 上级 · →/Enter 进入 · Tab 切磁盘栏 · / 过滤 · Ctrl+T 新页 · Ctrl+Enter 发给智体
                   </span>
                 </footer>
               </div>

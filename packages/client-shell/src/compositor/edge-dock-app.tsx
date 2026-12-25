@@ -3,6 +3,7 @@ import { ChevronUp, Pin, PinOff, RotateCcw } from 'lucide-react'
 import {
   THEME_PRESETS,
   extractDefaultProps,
+  resolveShellChromeTheme,
   type EdgeDockPluginState,
   type PluginRuntimeState,
   type ThemeTokens,
@@ -19,16 +20,18 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   const [dockState, setDockState] = useState<EdgeDockPluginState | null>(null)
   const [plugin, setPlugin] = useState<PluginRuntimeState | null>(null)
-  const [theme, setTheme] = useState<ThemeTokens>(THEME_PRESETS['neumorph-light'])
+  const [theme, setTheme] = useState<ThemeTokens>(THEME_PRESETS['glass-light'])
   const passthroughRef = useRef(false)
 
   useEffect(() => {
+    applyThemeToDocument(THEME_PRESETS['glass-light'], { animate: false })
     void rpc
       .invoke<{ theme?: ThemeTokens }>('scene.load')
       .then((s) => {
         if (s?.theme) {
-          setTheme(s.theme)
-          applyThemeToDocument(s.theme, { animate: false })
+          const chromeTheme = resolveShellChromeTheme(s.theme)
+          setTheme(chromeTheme)
+          applyThemeToDocument(chromeTheme, { animate: false })
         }
       })
       .catch(() => undefined)
@@ -51,8 +54,9 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => {
         if (!t) return
-        setTheme(t)
-        applyThemeToDocument(t)
+        const chromeTheme = resolveShellChromeTheme(t)
+        setTheme(chromeTheme)
+        applyThemeToDocument(chromeTheme)
       }),
       rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => {
         if (!Array.isArray(list) || !pluginId) return
@@ -141,6 +145,7 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const { layout, config } = dockState
   const isExpandedWindow = phase !== 'peek'
   const accent = config.accentColor || 'var(--desk-accent)'
+  const isLight = theme.presetId === 'glass-light'
   const earLeft = isExpandedWindow ? layout.peekOffsetX : 0
   const headerHeight = 28
 
@@ -176,12 +181,14 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           left: earLeft,
           width: layout.peekWidth,
           height: layout.peekHeight,
-          borderRadius: '0 0 10px 10px',
-          background: 'var(--desk-surface-convex, var(--desk-bg-surface-strong))',
+          borderRadius: '0 0 8px 8px',
+          background: 'var(--desk-bg-surface-strong)',
+          backdropFilter: 'var(--desk-material)',
+          WebkitBackdropFilter: 'var(--desk-material)',
           borderLeft: '1px solid var(--desk-border)',
           borderRight: '1px solid var(--desk-border)',
           borderBottom: '1px solid var(--desk-border)',
-          boxShadow: '0 2px 6px rgba(0, 0, 0, 0.16)',
+          boxShadow: isLight ? '0 2px 6px rgba(0, 0, 0, 0.08)' : '0 2px 8px rgba(0, 0, 0, 0.35)',
           opacity: isDrawerVisible ? 0 : 1,
           pointerEvents: isDrawerVisible ? 'none' : 'auto',
           transition: 'opacity 140ms ease',
@@ -209,11 +216,15 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           width: layout.panelWidth,
           height: layout.panelHeight,
           borderRadius: '0 0 var(--desk-radius) var(--desk-radius)',
-          background: 'var(--desk-surface-convex, var(--desk-bg-surface-strong))',
+          background: 'var(--desk-bg-surface-strong)',
+          backdropFilter: 'var(--desk-material)',
+          WebkitBackdropFilter: 'var(--desk-material)',
           borderLeft: '1px solid var(--desk-border)',
           borderRight: '1px solid var(--desk-border)',
           borderBottom: '1px solid var(--desk-border)',
-          boxShadow: 'var(--desk-shadow)',
+          boxShadow: isLight
+            ? '0 10px 24px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.06)'
+            : '0 14px 28px rgba(0, 0, 0, 0.45), 0 0 0 0.5px rgba(0, 0, 0, 0.5)',
           color: 'var(--desk-text-primary)',
           transform: isDrawerVisible
             ? 'translate3d(0, 0, 0)'
