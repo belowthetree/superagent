@@ -72,6 +72,8 @@ const shellPreloadPath = path.join(repoRoot, 'out', 'preload', 'shell-preload.cj
 const sandboxPreloadPath = path.join(repoRoot, 'out', 'preload', 'sandbox-preload.cjs')
 const tier2WorkerPath = path.join(repoRoot, 'out', 'main', 'tier2-worker.js')
 const nativeHookPath = path.join(repoRoot, 'out', 'native', 'sa-key-hook.exe')
+const appIconPath = path.join(repoRoot, 'assets', 'chuan-oracle.ico')
+const trayIconPath = path.join(repoRoot, 'assets', 'chuan-oracle-tray.png')
 
 function resolveUserdataDir(): string {
   if (process.env.SUPERAGENT_USERDATA_DIR) {
@@ -1518,6 +1520,7 @@ function openRecoveryWindow(snapshot?: RecoverySnapshot): void {
     width: 720,
     height: 540,
     title: 'superagent Recovery',
+    icon: appIconPath,
     backgroundColor: '#0f172a',
     webPreferences: {
       preload: shellPreloadPath,
@@ -2487,11 +2490,14 @@ function refreshTrayMenu(): void {
 }
 
 function createTray(): void {
-  const svgIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f172a"/><circle cx="16" cy="16" r="8" fill="none" stroke="#38bdf8" stroke-width="3"/><circle cx="16" cy="16" r="3" fill="#e879f9"/></svg>`
-  const icon = nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(svgIcon).toString('base64')}`
-  )
-  tray = new Tray(icon.resize({ width: 16, height: 16 }))
+  const icon = nativeImage.createFromPath(trayIconPath)
+  if (icon.isEmpty()) {
+    console.warn('[bootstrap] Tray icon unavailable, tray not created:', trayIconPath)
+    return
+  }
+  // 托盘图标按主显示器缩放取 16/24/32px，避免高分屏上被系统拉伸后发虚
+  const traySize = Math.round(16 * (screen.getPrimaryDisplay().scaleFactor || 1))
+  tray = new Tray(icon.resize({ width: traySize, height: traySize }))
   tray.setToolTip('superagent Desktop Shell')
   refreshTrayMenu()
 }
