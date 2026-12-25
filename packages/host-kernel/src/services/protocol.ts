@@ -122,6 +122,18 @@ export function buildPluginIndexHtml(pluginId: string): string {
       --desk-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(0, 0, 0, 0.6);
       --desk-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     }
+    :root[data-desk-theme='neumorph-light'] {
+      --desk-surface-convex: linear-gradient(145deg, #f0f4fa 0%, #e1e7f0 100%);
+      --desk-shadow-sm: 4px 4px 9px rgba(163, 177, 198, 0.55), -4px -4px 9px rgba(255, 255, 255, 0.88);
+      --desk-shadow-inset: inset 6px 6px 12px rgba(163, 177, 198, 0.52), inset -6px -6px 12px rgba(255, 255, 255, 0.88);
+      --desk-shadow-inset-sm: inset 3px 3px 6px rgba(163, 177, 198, 0.5), inset -3px -3px 6px rgba(255, 255, 255, 0.85);
+    }
+    :root[data-desk-theme='neumorph-dark'] {
+      --desk-surface-convex: linear-gradient(145deg, #282d38 0%, #1f232b 100%);
+      --desk-shadow-sm: 4px 4px 9px rgba(11, 13, 18, 0.68), -4px -4px 8px rgba(52, 59, 74, 0.45);
+      --desk-shadow-inset: inset 6px 6px 12px rgba(11, 13, 18, 0.68), inset -5px -5px 10px rgba(52, 59, 74, 0.42);
+      --desk-shadow-inset-sm: inset 3px 3px 6px rgba(11, 13, 18, 0.65), inset -3px -3px 6px rgba(52, 59, 74, 0.38);
+    }
     * { box-sizing: border-box; }
     html, body, #root {
       margin: 0;
@@ -159,6 +171,9 @@ export function buildPluginIndexHtml(pluginId: string): string {
       function applyTheme(tokens) {
         if (!tokens || typeof tokens !== 'object') return;
         const root = document.documentElement;
+        if (typeof tokens.presetId === 'string') {
+          root.dataset.deskTheme = tokens.presetId;
+        }
         for (const [k, v] of Object.entries(tokens)) {
           if (k.startsWith('--desk-') && typeof v === 'string') {
             root.style.setProperty(k, v);

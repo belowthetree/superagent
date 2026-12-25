@@ -67,6 +67,32 @@
   --desk-shadow-lifted: 0 34px 80px rgba(0, 0, 0, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
 }
 
+:root[data-desk-theme='neumorph-light'] {
+  --desk-bg-solid: #e6ebf2;
+  --desk-bg-card-solid: #e6ebf2;
+  --desk-bg-field-solid: #e3e8f0;
+  --desk-material: none;
+  --desk-surface-convex: linear-gradient(145deg, #f0f4fa 0%, #e1e7f0 100%);
+  --desk-shadow-lifted: 16px 16px 34px rgba(154, 169, 192, 0.65), -16px -16px 34px rgba(255, 255, 255, 0.94);
+  --desk-shadow-sm: 4px 4px 9px rgba(163, 177, 198, 0.55), -4px -4px 9px rgba(255, 255, 255, 0.88);
+  --desk-shadow-inset: inset 6px 6px 12px rgba(163, 177, 198, 0.52), inset -6px -6px 12px rgba(255, 255, 255, 0.88);
+  --desk-shadow-inset-sm: inset 3px 3px 6px rgba(163, 177, 198, 0.5), inset -3px -3px 6px rgba(255, 255, 255, 0.85);
+  --desk-topbar-shadow: 0 4px 14px rgba(163, 177, 198, 0.35);
+}
+
+:root[data-desk-theme='neumorph-dark'] {
+  --desk-bg-solid: #232730;
+  --desk-bg-card-solid: #232730;
+  --desk-bg-field-solid: #1f232b;
+  --desk-material: none;
+  --desk-surface-convex: linear-gradient(145deg, #282d38 0%, #1f232b 100%);
+  --desk-shadow-lifted: 16px 16px 34px rgba(9, 11, 16, 0.78), -14px -14px 28px rgba(54, 62, 78, 0.5);
+  --desk-shadow-sm: 4px 4px 9px rgba(11, 13, 18, 0.68), -4px -4px 8px rgba(52, 59, 74, 0.45);
+  --desk-shadow-inset: inset 6px 6px 12px rgba(11, 13, 18, 0.68), inset -5px -5px 10px rgba(52, 59, 74, 0.42);
+  --desk-shadow-inset-sm: inset 3px 3px 6px rgba(11, 13, 18, 0.65), inset -3px -3px 6px rgba(52, 59, 74, 0.38);
+  --desk-topbar-shadow: 0 6px 18px rgba(9, 11, 16, 0.5);
+}
+
 html,
 body,
 #root {
@@ -637,6 +663,103 @@ body,
   }
   .desk-lights[data-active='true'] .desk-light-zoom {
     background: #28c840;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 新拟物风格（Neumorphism）立体凸凹材质覆盖                          */
+  /* ---------------------------------------------------------------- */
+  :root[data-desk-theme^='neumorph'] .desk-material,
+  :root[data-desk-theme^='neumorph'] .desk-material-strong {
+    background: var(--desk-surface-convex, var(--desk-bg-surface));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--desk-border);
+    box-shadow: var(--desk-shadow);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-btn {
+    background: var(--desk-surface-convex, var(--desk-bg-control));
+    border-color: var(--desk-border);
+    box-shadow: var(--desk-shadow-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-btn:active {
+    box-shadow: var(--desk-shadow-inset-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-btn-primary {
+    background: var(--desk-accent);
+    border-color: transparent;
+    box-shadow: 4px 4px 10px color-mix(in srgb, var(--desk-accent) 34%, transparent),
+      -3px -3px 8px color-mix(in srgb, #ffffff 30%, transparent);
+    color: var(--desk-text-on-accent);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-btn-primary:active {
+    box-shadow: inset 3px 3px 6px rgba(0, 0, 0, 0.25);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  :root[data-desk-theme^='neumorph'] .desk-btn-ghost:hover {
+    box-shadow: var(--desk-shadow-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-btn-ghost:active {
+    box-shadow: var(--desk-shadow-inset-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-menu-item:hover {
+    box-shadow: var(--desk-shadow-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-menu-item[data-on='true'] {
+    background: var(--desk-bg-control);
+    box-shadow: var(--desk-shadow-inset-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-segmented {
+    background: var(--desk-bg-control);
+    box-shadow: var(--desk-shadow-inset-sm);
+    border-radius: 12px;
+  }
+  :root[data-desk-theme^='neumorph'] .desk-segmented-item {
+    border-radius: 9px;
+  }
+  :root[data-desk-theme^='neumorph'] .desk-segmented-item[data-active='true'] {
+    background: var(--desk-surface-convex, var(--desk-bg-raised));
+    box-shadow: var(--desk-shadow-sm);
+    color: var(--desk-text-primary);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-field {
+    background: var(--desk-bg-field-solid, var(--desk-bg-control));
+    border-color: transparent;
+    box-shadow: var(--desk-shadow-inset-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-field:focus {
+    border-color: var(--desk-border-active);
+    box-shadow: var(--desk-shadow-inset-sm), var(--desk-focus-ring);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-switch {
+    background: var(--desk-bg-control);
+    box-shadow: var(--desk-shadow-inset-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-switch[data-on='true'] {
+    background: var(--desk-accent);
+    box-shadow: inset 2px 2px 5px rgba(0, 0, 0, 0.22);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-switch::after {
+    box-shadow: var(--desk-shadow-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-chip {
+    background: var(--desk-bg-control);
+    box-shadow: var(--desk-shadow-inset-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-card {
+    background: var(--desk-surface-convex, var(--desk-bg-control));
+    border-color: var(--desk-border);
+    box-shadow: var(--desk-shadow-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-light {
+    box-shadow: var(--desk-shadow-sm);
+  }
+  :root[data-desk-theme^='neumorph'] .desk-pressable::after,
+  :root[data-desk-theme^='neumorph'] .desk-item::after {
+    opacity: 0;
   }
 }
 

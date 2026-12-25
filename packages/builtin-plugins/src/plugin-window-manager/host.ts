@@ -97,6 +97,10 @@ export class WindowManagerService extends Service implements WindowManagerServic
       isWindowMaximized: (hwnd) => ctx.osBridge.isWindowMaximized(hwnd),
       dwindleConfig: init.dwindleConfig,
       deckConfig: init.deckConfig,
+      deckSlideDurationMs:
+        process.platform === 'win32' && !ctx.hostDeps.isSmokeTest && !ctx.hostDeps.isLivenessTest
+          ? 180
+          : 0,
       getWorkArea: (displayId?: string) => this.resolveWorkAreaPx(displayId),
       listDisplays: () => ctx.hostDeps.listDisplays?.() ?? [],
       getManagedDisplays: () => ctx.hostDeps.getManagedDisplays?.() ?? [],
@@ -298,6 +302,11 @@ export class WindowManagerService extends Service implements WindowManagerServic
     gw.expose('wm.deckFocusHome', (displayId?: string) => this.deckFocusHome(displayId))
     gw.expose('wm.deckJumpToPage', (hwnd: string, displayId?: string) => this.deckJumpToPage(hwnd, displayId))
     gw.expose('wm.deckToggleHome', (displayId?: string) => this.deckToggleHome(displayId))
+    gw.expose(
+      'wm.deckToggleDesktop',
+      (displayId?: string, options?: { scope?: ShowDesktopScope }) =>
+        this.deckToggleDesktop(displayId, options)
+    )
     gw.expose('wm.updateDeckConfig', (partial: Partial<DeckConfig>) => this.updateDeckConfig(partial))
     gw.expose('wm.listStrategies', () => this.listLayoutStrategies())
     gw.expose('wm.getDesktopLayerMode', () => deps.getDesktopLayerMode?.() ?? 'bottom-lock')
@@ -437,6 +446,13 @@ export class WindowManagerService extends Service implements WindowManagerServic
 
   deckToggleHome(displayId?: string): DeckState {
     return this.state.layoutManager.deckToggleHome(displayId)
+  }
+
+  deckToggleDesktop(
+    displayId?: string,
+    options?: { scope?: ShowDesktopScope }
+  ): { active: boolean; states: DeckState[] } {
+    return this.state.layoutManager.deckToggleDesktop(displayId, options)
   }
 
   async updateDeckConfig(partial: Partial<DeckConfig>): Promise<DeckState> {

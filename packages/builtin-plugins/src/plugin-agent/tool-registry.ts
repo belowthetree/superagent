@@ -301,7 +301,7 @@ export function registerBuiltinDesktopTools(
     name: 'wm.set_mode',
     source: 'builtin',
     risk: 'mutate',
-    description: '切换外部窗口管理布局模式（agent-deck / free / tiling / grid / monocle）',
+    description: '切换外部窗口管理布局模式（agent-deck 智能优先模式 / free / tiling / grid / monocle）',
     inputSchema: {
       type: 'object',
       required: ['mode'],
@@ -373,11 +373,14 @@ export function registerBuiltinDesktopTools(
     name: 'desktop.set_theme',
     source: 'builtin',
     risk: 'mutate',
-    description: '切换桌面主题 Preset（glass-dark / glass-light）或微调语义化主题 Token',
+    description: '切换桌面主题 Preset（neumorph-light / neumorph-dark / glass-dark / glass-light）或微调语义化主题 Token',
     inputSchema: {
       type: 'object',
       properties: {
-        presetId: { type: 'string', enum: ['glass-dark', 'glass-light'] },
+        presetId: {
+          type: 'string',
+          enum: ['neumorph-light', 'neumorph-dark', 'glass-dark', 'glass-light'],
+        },
         tokens: { type: 'object' },
       },
     },

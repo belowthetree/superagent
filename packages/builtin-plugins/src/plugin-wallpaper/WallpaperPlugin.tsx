@@ -4,7 +4,7 @@ import type { ThemeTokens } from '@superagent/shared'
 export interface WallpaperProps {
   theme: ThemeTokens
   editMode: boolean
-  style?: 'aurora' | 'mesh' | 'grid' | 'solid'
+  style?: 'neumorph' | 'aurora' | 'mesh' | 'grid' | 'solid'
   showGridLines?: boolean
   intensity?: number
   /**
@@ -18,12 +18,15 @@ export interface WallpaperProps {
 export const WallpaperPlugin: React.FC<WallpaperProps> = ({
   theme,
   editMode,
-  style = 'aurora',
-  showGridLines = true,
+  style = 'neumorph',
+  showGridLines = false,
   intensity = 0.7,
   motion = true,
 }) => {
-  const isLight = theme.presetId === 'glass-light'
+  const isLight = theme.presetId === 'glass-light' || theme.presetId === 'neumorph-light'
+  const isNeumorph = theme.presetId === 'neumorph-light' || theme.presetId === 'neumorph-dark'
+  const isNeumorphDark = theme.presetId === 'neumorph-dark'
+  const renderNeumorphRelief = style === 'neumorph' || (isNeumorph && style === 'aurora')
   const drift = (variant: 'a' | 'b' | 'c') =>
     motion ? `desk-aurora-blob desk-aurora-blob-${variant}` : ''
 
@@ -33,6 +36,13 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
     ? { a: '#ffffff', b: '#c7c7cc', c: '#aeaeb2' }
     : { a: theme['--desk-accent'], b: '#5e5ce6', c: '#bf5af2' }
   const meshSecondary = isLight ? 'rgba(0, 0, 0, 0.05)' : 'rgba(191, 90, 242, 0.16)'
+  const reliefShadow = isNeumorphDark
+    ? '18px 18px 36px rgba(10, 12, 17, 0.56), -18px -18px 36px rgba(54, 62, 78, 0.28)'
+    : '18px 18px 36px rgba(163, 177, 198, 0.42), -18px -18px 36px rgba(255, 255, 255, 0.72)'
+  const reliefInset = isNeumorphDark
+    ? 'inset 10px 10px 22px rgba(10, 12, 17, 0.5), inset -10px -10px 22px rgba(54, 62, 78, 0.24)'
+    : 'inset 10px 10px 22px rgba(163, 177, 198, 0.36), inset -10px -10px 22px rgba(255, 255, 255, 0.7)'
+  const dotColor = isNeumorphDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(120, 136, 160, 0.24)'
 
   return (
     <div
@@ -42,8 +52,38 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         zIndex: 0,
       }}
     >
+      {/* 新拟物柔和几何浮雕：双光源内外凹圆环，保持背景安静克制。 */}
+      {renderNeumorphRelief && (
+        <>
+          <div
+            className="absolute -top-28 -left-24 w-[440px] h-[440px] rounded-full"
+            style={{
+              background: isNeumorphDark ? '#232730' : '#e6ebf2',
+              boxShadow: reliefShadow,
+              opacity: Math.max(0.45, Math.min(1, intensity)),
+            }}
+          />
+          <div
+            className="absolute top-[18%] right-[-70px] w-[360px] h-[360px] rounded-full"
+            style={{
+              background: isNeumorphDark ? '#232730' : '#e6ebf2',
+              boxShadow: `${reliefShadow}, ${reliefInset}`,
+              opacity: Math.max(0.4, Math.min(0.95, intensity)),
+            }}
+          />
+          <div
+            className="absolute bottom-[-120px] left-[22%] w-[520px] h-[520px] rounded-full"
+            style={{
+              background: isNeumorphDark ? '#232730' : '#e6ebf2',
+              boxShadow: reliefInset,
+              opacity: Math.max(0.35, Math.min(0.9, intensity)),
+            }}
+          />
+        </>
+      )}
+
       {/* 极光光斑：深色为强调色 + 靛蓝 + 紫色，浅色为白色 + 灰阶。 */}
-      {style === 'aurora' && (
+      {!renderNeumorphRelief && style === 'aurora' && (
         <>
           <div
             className={`absolute -top-32 -left-24 w-[640px] h-[640px] rounded-full blur-[120px] ${drift('a')}`}
@@ -79,16 +119,25 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         />
       )}
 
-      {/* 空间网格：平时若隐若现，在编辑态编排挂件时清晰可见 */}
+      {/* 空间网格：新拟物风格下为轻柔点阵，毛玻璃风格下保持细线网格 */}
       {(showGridLines || editMode) && (
         <div
           className="absolute inset-0"
-          style={{
-            opacity: editMode ? 0.32 : 0.07,
-            backgroundImage: `linear-gradient(to right, ${editMode ? theme['--desk-border-active'] : theme['--desk-border']} 1px, transparent 1px), linear-gradient(to bottom, ${editMode ? theme['--desk-border-active'] : theme['--desk-border']} 1px, transparent 1px)`,
-            backgroundSize: '48px 48px',
-            transition: 'opacity var(--desk-duration-base) var(--desk-ease-out)',
-          }}
+          style={
+            isNeumorph
+              ? {
+                  opacity: editMode ? 0.72 : 0.38,
+                  backgroundImage: `radial-gradient(circle, ${editMode ? theme['--desk-accent'] : dotColor} 1.4px, transparent 1.5px)`,
+                  backgroundSize: '36px 36px',
+                  transition: 'opacity var(--desk-duration-base) var(--desk-ease-out)',
+                }
+              : {
+                  opacity: editMode ? 0.32 : 0.07,
+                  backgroundImage: `linear-gradient(to right, ${editMode ? theme['--desk-border-active'] : theme['--desk-border']} 1px, transparent 1px), linear-gradient(to bottom, ${editMode ? theme['--desk-border-active'] : theme['--desk-border']} 1px, transparent 1px)`,
+                  backgroundSize: '48px 48px',
+                  transition: 'opacity var(--desk-duration-base) var(--desk-ease-out)',
+                }
+          }
         />
       )}
     </div>

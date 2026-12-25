@@ -61,9 +61,21 @@ ipcRenderer.on('sandbox:bus-event', (_event, msg: { topic: string; payload: unkn
 })
 
 function applyThemeTokens(tokens: ThemeTokens) {
-  const doc = (globalThis as { document?: { documentElement?: { style: { setProperty(k: string, v: string): void } } } }).document
+  const doc = (
+    globalThis as {
+      document?: {
+        documentElement?: {
+          dataset?: Record<string, string>
+          style: { setProperty(k: string, v: string): void }
+        }
+      }
+    }
+  ).document
   const root = doc?.documentElement
   if (!root || !tokens) return
+  if (root.dataset && typeof tokens.presetId === 'string') {
+    root.dataset.deskTheme = tokens.presetId
+  }
   for (const [k, v] of Object.entries(tokens)) {
     if (k.startsWith('--desk-') && typeof v === 'string') {
       root.style.setProperty(k, v)

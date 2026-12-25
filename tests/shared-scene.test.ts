@@ -77,7 +77,7 @@ describe('shared contracts & scene layout algorithms', () => {
     expect(v2.success && v2.data.layoutMode).toBe('tiling')
     expect(SCENE_VERSION).toBeGreaterThan(2)
 
-    // 损坏的主题回退到默认预设，同时保留场景的其余部分。
+    // 损坏的主题回退到默认新拟物预设，同时保留场景的其余部分。
     const corrupt = SceneGraphSchema.safeParse({
       version: SCENE_VERSION,
       layoutMode: 'grid',
@@ -85,7 +85,7 @@ describe('shared contracts & scene layout algorithms', () => {
     })
     expect(corrupt.success).toBe(true)
     if (corrupt.success) {
-      expect(corrupt.data.theme).toEqual(THEME_PRESETS['glass-dark'])
+      expect(corrupt.data.theme).toEqual(THEME_PRESETS['neumorph-light'])
       expect(corrupt.data.layoutMode).toBe('grid')
     }
   })
@@ -110,7 +110,7 @@ describe('shared contracts & scene layout algorithms', () => {
   })
 
   it('parses v3 -> v4 scenes preserving optional displayKey and keeping v1/v2 migrations intact', () => {
-    expect(SCENE_VERSION).toBe(5)
+    expect(SCENE_VERSION).toBe(6)
 
     const v3 = SceneGraphSchema.safeParse({
       version: 3,
@@ -147,7 +147,7 @@ describe('shared contracts & scene layout algorithms', () => {
     expect(invalid.success).toBe(false)
   })
 
-  it('restyles saved glass-light scenes to the monochrome palette but keeps hand-tuned tokens', () => {
+  it('upgrades saved v4/v5 glass scenes to neumorph presets while preserving hand-tuned tokens and v6 choices', () => {
     // 场景 v4 发布时的原始 glass-light 令牌（彩色壁纸、蓝色强调色）。
     const legacyLight = {
       presetId: 'glass-light',
@@ -182,29 +182,51 @@ describe('shared contracts & scene layout algorithms', () => {
         '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
     }
 
-    const untouched = SceneGraphSchema.safeParse({ version: 4, theme: legacyLight })
-    expect(untouched.success && untouched.data.theme).toEqual(THEME_PRESETS['glass-light'])
+    const v4Untouched = SceneGraphSchema.safeParse({
+      version: 4,
+      theme: legacyLight,
+      wallpaperProps: { style: 'aurora', showGridLines: true, intensity: 0.7 },
+    })
+    expect(v4Untouched.success && v4Untouched.data.theme).toEqual(THEME_PRESETS['neumorph-light'])
+    expect(v4Untouched.success && v4Untouched.data.wallpaperProps.style).toBe('neumorph')
+    expect(v4Untouched.success && v4Untouched.data.wallpaperProps.showGridLines).toBe(false)
     // 版本号留给客户端自身的迁移去递增并持久化。
-    expect(untouched.success && untouched.data.version).toBe(4)
+    expect(v4Untouched.success && v4Untouched.data.version).toBe(4)
 
-    // 手动调整的强调色得以保留；其余仍为旧预设值的令牌会被重设为新样式。
+    const v5Light = SceneGraphSchema.safeParse({
+      version: 5,
+      theme: THEME_PRESETS['glass-light'],
+      wallpaperProps: { style: 'aurora', showGridLines: true },
+    })
+    expect(v5Light.success && v5Light.data.theme).toEqual(THEME_PRESETS['neumorph-light'])
+    expect(v5Light.success && v5Light.data.wallpaperProps.style).toBe('neumorph')
+
+    // 手动调整的强调色得以保留；其余仍为旧预设值的令牌会被升级为新拟物样式。
     const tuned = SceneGraphSchema.safeParse({
       version: 4,
       theme: { ...legacyLight, '--desk-accent': '#ff2d55' },
     })
+    expect(tuned.success && tuned.data.theme.presetId).toBe('neumorph-light')
     expect(tuned.success && tuned.data.theme['--desk-accent']).toBe('#ff2d55')
     expect(tuned.success && tuned.data.theme['--desk-bg-surface']).toBe(
-      THEME_PRESETS['glass-light']['--desk-bg-surface']
+      THEME_PRESETS['neumorph-light']['--desk-bg-surface']
     )
 
-    // 深色场景与已更新样式的场景原样透传。
-    const dark = SceneGraphSchema.safeParse({ version: 4, theme: THEME_PRESETS['glass-dark'] })
-    expect(dark.success && dark.data.theme).toEqual(THEME_PRESETS['glass-dark'])
-    const current = SceneGraphSchema.safeParse({
+    // v5 glass-dark 自动升级为 neumorph-dark。
+    const dark = SceneGraphSchema.safeParse({ version: 5, theme: THEME_PRESETS['glass-dark'] })
+    expect(dark.success && dark.data.theme).toEqual(THEME_PRESETS['neumorph-dark'])
+
+    // v6 中显式选择的 glass-light / glass-dark 原样保留。
+    const v6GlassLight = SceneGraphSchema.safeParse({
       version: SCENE_VERSION,
       theme: THEME_PRESETS['glass-light'],
     })
-    expect(current.success && current.data.theme).toEqual(THEME_PRESETS['glass-light'])
+    expect(v6GlassLight.success && v6GlassLight.data.theme).toEqual(THEME_PRESETS['glass-light'])
+    const v6GlassDark = SceneGraphSchema.safeParse({
+      version: SCENE_VERSION,
+      theme: THEME_PRESETS['glass-dark'],
+    })
+    expect(v6GlassDark.success && v6GlassDark.data.theme).toEqual(THEME_PRESETS['glass-dark'])
   })
 
   it('resolves display ownership with hot-unplug fallback and re-plug restoration', () => {

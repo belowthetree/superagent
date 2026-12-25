@@ -2,7 +2,7 @@ import type { SimpleRect } from './scene-schema'
 
 export type DeckPagerSide = 'right' | 'left'
 
-export type DeckPhase = 'home' | 'deck' | 'expanded'
+export type DeckPhase = 'home' | 'deck' | 'expanded' | 'desktop'
 
 export type DeckExpandedArrowBehavior = 'restore-and-step' | 'restore-only'
 
@@ -11,6 +11,7 @@ export type DeckNewWindowBehavior = 'enter-deck' | 'enter-expanded' | 'stay-home
 export interface DeckConfig {
   pagerSide: DeckPagerSide
   peekWidthDip: number
+  desktopEdgePeekDip: number
   maxVisibleStackDepth: number
   stackOffsetXDip: number
   stackInsetYDip: number
@@ -26,6 +27,7 @@ export interface DeckConfig {
 export const DEFAULT_DECK_CONFIG: DeckConfig = {
   pagerSide: 'right',
   peekWidthDip: 48,
+  desktopEdgePeekDip: 36,
   maxVisibleStackDepth: 2,
   stackOffsetXDip: 56,
   stackInsetYDip: 28,
@@ -97,6 +99,9 @@ export function normalizeDeckConfig(partial?: Partial<DeckConfig>): DeckConfig {
   return {
     pagerSide,
     peekWidthDip: Math.round(clamp(finiteOr(src.peekWidthDip, DEFAULT_DECK_CONFIG.peekWidthDip), 24, 96)),
+    desktopEdgePeekDip: Math.round(
+      clamp(finiteOr(src.desktopEdgePeekDip, DEFAULT_DECK_CONFIG.desktopEdgePeekDip), 16, 96)
+    ),
     maxVisibleStackDepth: Math.round(
       clamp(finiteOr(src.maxVisibleStackDepth, DEFAULT_DECK_CONFIG.maxVisibleStackDepth), 1, 4)
     ),
@@ -150,12 +155,16 @@ export function computeDeckLayoutPx(
   workAreaPx: SimpleRect,
   scaleFactor: number,
   rawConfig?: Partial<DeckConfig>,
-  options?: { hasHome?: boolean }
+  options?: { hasHome?: boolean; openLeftEdge?: boolean; openRightEdge?: boolean }
 ): DeckLayoutResult {
   const cfg = normalizeDeckConfig(rawConfig)
   const hasHome = options?.hasHome !== false
+  const openLeftEdge = options?.openLeftEdge !== false
+  const openRightEdge = options?.openRightEdge !== false
   const sf = scaleFactor > 0 && Number.isFinite(scaleFactor) ? scaleFactor : 1
-  const peekPx = hasHome ? Math.round(cfg.peekWidthDip * sf) : 0
+  const peekPx = hasHome
+    ? Math.round((phase === 'desktop' ? cfg.desktopEdgePeekDip : cfg.peekWidthDip) * sf)
+    : 0
   const stageGapPx = Math.round(12 * sf)
   const hudBottomPx = cfg.showDeckHud ? Math.round(44 * sf) : Math.round(12 * sf)
 
@@ -250,6 +259,90 @@ export function computeDeckLayoutPx(
     y: centerY + Math.round((cardH - deepH) / 2),
     w: deepW,
     h: deepH,
+  }
+
+  if (phase === 'desktop') {
+    const edgePeekPx = Math.round(cfg.desktopEdgePeekDip * sf)
+    const homeExtraPeekPx = Math.round(14 * sf)
+    const homeSide: 'left' | 'right' = cfg.pagerSide === 'right' ? 'left' : 'right'
+    const pagerSideEdge: 'left' | 'right' = cfg.pagerSide === 'right' ? 'right' : 'left'
+    const splitIdx =
+      !hasHome && count >= 2 ? (safeActive > 0 ? safeActive : Math.floor(count / 2)) : safeActive
+
+    type DockSide = 'left' | 'right' | 'bottom'
+    const sideByIdx: DockSide[] = pageHwnds.map((_, idx) => {
+      if (openLeftEdge && openRightEdge) {
+        if (hasHome) {
+          return idx < safeActive ? homeSide : pagerSideEdge
+        }
+        if (count === 1) return pagerSideEdge
+        return idx < splitIdx ? homeSide : pagerSideEdge
+      }
+      if (openLeftEdge && !openRightEdge) return 'left'
+      if (!openLeftEdge && openRightEdge) return 'right'
+      return 'bottom'
+    })
+
+    const sideItems: Record<DockSide, Array<{ hwnd: string; idx: number; dist: number }>> = {
+      left: [],
+      right: [],
+      bottom: [],
+    }
+    pageHwnds.forEach((hwnd, idx) => {
+      sideItems[sideByIdx[idx]].push({ hwnd, idx, dist: Math.abs(idx - safeActive) })
+    })
+
+    const orderedPlacements: DeckPagePlacement[] = []
+    for (const side of ['left', 'right', 'bottom'] as const) {
+      const items = sideItems[side]
+      items.sort((a, b) => a.dist - b.dist || a.idx - b.idx)
+      const baseFrontPeek =
+        hasHome && side === homeSide ? edgePeekPx + homeExtraPeekPx : edgePeekPx
+      items.forEach((item, sideDepth) => {
+        const offset = item.idx - safeActive
+        if (sideDepth === 0) {
+          let x = centerX
+          let y = centerY
+          if (side === 'left') x = waX - cardW + baseFrontPeek
+          else if (side === 'right') x = waX + waW - baseFrontPeek
+          else y = waY + waH - baseFrontPeek
+          orderedPlacements.push({
+            hwnd: item.hwnd,
+            depth: sideDepth,
+            offset,
+            rectPx: { x, y, w: cardW, h: cardH },
+            visibleInStack: true,
+          })
+          return
+        }
+        const depthCap = Math.min(sideDepth, cfg.maxVisibleStackDepth)
+        const h = Math.max(minDeepH, cardH - depthCap * insetYPx * 2)
+        const w = Math.max(minDeepW, cardW - depthCap * Math.round(12 * sf))
+        const peekForDepth = Math.max(
+          Math.round(8 * sf),
+          baseFrontPeek - Math.min(sideDepth, 2) * Math.round(10 * sf)
+        )
+        let x = centerX + Math.round((cardW - w) / 2)
+        let y = centerY + Math.round((cardH - h) / 2)
+        if (side === 'left') x = waX - w + peekForDepth
+        else if (side === 'right') x = waX + waW - peekForDepth
+        else y = waY + waH - peekForDepth
+        orderedPlacements.push({
+          hwnd: item.hwnd,
+          depth: sideDepth,
+          offset,
+          rectPx: { x, y, w, h },
+          visibleInStack: sideDepth <= 1,
+        })
+      })
+    }
+
+    orderedPlacements.sort((a, b) => {
+      if (a.depth !== b.depth) return a.depth - b.depth
+      return b.offset * visualSign - a.offset * visualSign
+    })
+
+    return { peekRectPx, stagePx, orderedPlacements }
   }
 
   const orderedPlacements: DeckPagePlacement[] = pageHwnds.map((hwnd, idx) => {
@@ -357,7 +450,7 @@ export function reduceDeckNavigation(
   }
 
   if (action.type === 'expand') {
-    if (phase === 'deck') {
+    if (phase === 'deck' || phase === 'desktop') {
       if (count === 0) {
         return { ...input, phase, activeIndex: 0, lastActiveIndex: 0, changed: false }
       }
@@ -395,7 +488,7 @@ export function reduceDeckNavigation(
   }
 
   if (action.type === 'reorder') {
-    if (phase === 'home' || count === 0) {
+    if (phase === 'home' || phase === 'desktop' || count === 0) {
       return { ...input, phase, activeIndex: safeActive, lastActiveIndex: safeLast, changed: false }
     }
     const delta = action.dir === enterDir ? 1 : -1
@@ -522,6 +615,29 @@ export function reduceDeckNavigation(
         hitEdge: action.dir,
       }
     }
+  }
+
+  if (phase === 'desktop') {
+    if (stepForward) {
+      const targetIdx = count === 0 ? 0 : cfg.rememberLastPage ? safeLast : 0
+      return {
+        phase: 'deck',
+        pageOrder: [...input.pageOrder],
+        activeIndex: targetIdx,
+        lastActiveIndex: targetIdx,
+        changed: true,
+      }
+    }
+    if (stepBackward) {
+      return {
+        phase: hasHome ? 'home' : 'deck',
+        pageOrder: [...input.pageOrder],
+        activeIndex: safeActive,
+        lastActiveIndex: safeLast,
+        changed: true,
+      }
+    }
+    return { ...input, phase, activeIndex: safeActive, lastActiveIndex: safeLast, changed: false }
   }
 
   // phase === 'deck'

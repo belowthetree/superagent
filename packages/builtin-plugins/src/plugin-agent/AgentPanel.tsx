@@ -2177,7 +2177,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       <div className="desk-segmented w-full flex-wrap" role="group" aria-label="外部窗口模式">
                         {(
                           [
-                            { id: 'agent-deck', label: '智体翻页' },
+                            { id: 'agent-deck', label: '智能优先模式' },
                             { id: 'tiling', label: 'Dwindle 平铺' },
                             { id: 'free', label: '自由窗口' },
                             { id: 'grid', label: '网格布局' },
@@ -2198,12 +2198,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         ))}
                       </div>
                       <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                        仅在 Dwindle 平铺模式下显示窗口焦点框并禁用 Alt+Tab；其他模式（含智体翻页）自动隐藏焦点框。
+                        仅在 Dwindle 平铺模式下显示窗口焦点框并禁用 Alt+Tab；其他模式（含智能优先模式）自动隐藏焦点框。
                       </div>
                     </div>
 
                     <div className="desk-card p-3 flex flex-col gap-3">
-                      <div className="font-semibold">智体翻页（agent-deck）设置</div>
+                      <div className="font-semibold">智能优先模式（agent-deck）设置</div>
 
                       <div className="flex items-center justify-between gap-3">
                         <div>

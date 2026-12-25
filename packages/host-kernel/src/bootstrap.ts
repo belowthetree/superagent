@@ -143,7 +143,7 @@ let taskbarResyncTimer: NodeJS.Timeout | null = null
 let displayReconcileTimer: NodeJS.Timeout | null = null
 let heartbeatReceived = false
 let panicActive = false
-let currentTheme: ThemeTokens = THEME_PRESETS['glass-dark']
+let currentTheme: ThemeTokens = THEME_PRESETS['neumorph-light']
 let occupiedRects: Array<{ id: string; rect: PluginRect }> = []
 let lastRecoverySnapshot: RecoverySnapshot | null = null
 let activeOverlayDisplayId: string | null = null
@@ -1111,7 +1111,7 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
     return
   }
 
-  // phase === 'deck'
+  // phase === 'deck' | 'desktop'
   if (deckState.animating && bundle.agentHomeBoundsMode === 'full') {
     deckState.windowOriginX = 0
     win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
@@ -1129,7 +1129,7 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
         workAreaDip: curWa,
         windowOriginX: curPeek.x - curWa.x,
       })
-      if (deckState.activeHwnd) {
+      if (deckState.phase !== 'desktop' && deckState.activeHwnd) {
         hostCtx?.get('osBridge')?.focusWindow(deckState.activeHwnd)
       }
     }, 210)
@@ -1665,18 +1665,45 @@ function handleShowSuperagentDesktop() {
   hostCtx?.get('switcher')?.cancel()
   toggleOverlayView(null)
   const targetDisplayId = resolveActiveOverlayDisplayId()
-  const primaryId = getPrimaryDisplayId()
+  const scope = monitorsConfig.showDesktopScope
+  const managedDisplays = displayRegistry.list().filter((d) => isDisplayManaged(d, monitorsConfig))
+  const allDeckStates = wm?.getAllDeckStates() ?? []
+  const deckDisplayIds = allDeckStates.filter((ds) => ds.active).map((ds) => ds.displayId)
   const targetDeckActive = Boolean(wm?.getDeckState(targetDisplayId)?.active)
-  const primaryDeckActive = Boolean(wm?.getDeckState(primaryId)?.active)
-  if (primaryDeckActive && (targetDisplayId === primaryId || targetDeckActive)) {
-    const st =
-      targetDisplayId === primaryId
-        ? wm!.deckToggleHome(primaryId)
-        : wm!.deckFocusHome(primaryId)
-    return { active: st.phase === 'home', minimizedCount: 0 }
+  const shouldUseDeckPart =
+    scope === 'active-monitor' ? targetDeckActive : deckDisplayIds.length > 0
+
+  if (shouldUseDeckPart && wm) {
+    const deckRes = wm.deckToggleDesktop(targetDisplayId, { scope })
+    if (scope === 'all') {
+      const hasNonDeckDisplays = managedDisplays.some((d) => !deckDisplayIds.includes(d.id))
+      if (hasNonDeckDisplays) {
+        osb?.toggleShowSuperagentDesktop({ scope, excludeDisplayIds: deckDisplayIds })
+      }
+    }
+    if (deckRes.active) {
+      wm.clearFocusBorderOverlay()
+      const primaryBundle = getPrimaryBundle()
+      const focusBundle = shellBundles.get(targetDisplayId) ?? primaryBundle
+      for (const bundle of shellBundles.values()) {
+        if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
+          if (bundle === focusBundle) {
+            bundle.desktopWindow.show()
+            bundle.desktopWindow.focus()
+          } else {
+            bundle.desktopWindow.showInactive()
+          }
+          schedulePinDesktopBottom(bundle, 30)
+        }
+        if (bundle.topbarWindow && !bundle.topbarWindow.isDestroyed() && !isSmokeTest) {
+          bundle.topbarWindow.showInactive()
+          scheduleEnforceTopbar(bundle, 50)
+        }
+      }
+    }
+    return { active: deckRes.active, minimizedCount: 0 }
   }
   wm?.suppressEventsFor(600)
-  const scope = monitorsConfig.showDesktopScope
   const activeDisplayId =
     scope === 'active-monitor' ? resolveActiveOverlayDisplayId() : undefined
   const toggleOptions =
@@ -2383,7 +2410,7 @@ function refreshTrayMenu(): void {
         label: '窗口布局模式',
         submenu: (
           [
-            { id: 'agent-deck', label: '智体翻页 (默认)' },
+            { id: 'agent-deck', label: '智能优先模式 (默认)' },
             { id: 'tiling', label: 'Dwindle 平铺' },
             { id: 'free', label: '自由窗口' },
             { id: 'grid', label: '网格布局' },

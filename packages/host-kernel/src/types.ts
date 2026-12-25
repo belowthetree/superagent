@@ -209,6 +209,10 @@ export interface WindowManagerServiceContract {
   deckFocusHome(displayId?: string): DeckState
   deckJumpToPage(hwnd: string, displayId?: string): DeckState
   deckToggleHome(displayId?: string): DeckState
+  deckToggleDesktop(
+    displayId?: string,
+    options?: { scope?: ShowDesktopScope }
+  ): { active: boolean; states: DeckState[] }
   updateDeckConfig(partial: Partial<DeckConfig>): Promise<DeckState>
   registerLayoutStrategy(strategy: LayoutStrategy): void
   unregisterLayoutStrategy(id: string): boolean

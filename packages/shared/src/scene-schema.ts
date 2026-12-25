@@ -5,7 +5,7 @@ export type CanvasLayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
 
 export type LayoutMode = CanvasLayoutMode | 'agent-deck'
 
-export type ThemePresetId = 'glass-dark' | 'glass-light'
+export type ThemePresetId = 'neumorph-light' | 'neumorph-dark' | 'glass-dark' | 'glass-light'
 
 export interface ThemeTokens {
   presetId: ThemePresetId
@@ -39,15 +39,78 @@ export interface ThemeTokens {
 }
 
 /**
- * macOS 风格的浅色 / 深色毛玻璃主题。
+ * 桌面主题预设：
  *
- * - `glass-dark`：Apple 系统配色（`#0a84ff` 强调色，`#f5f5f7` 标签文字色）。
- * - `glass-light`：极简黑白灰——仅使用白 / 灰 / 近黑色，不带彩色强调色。
+ * - `neumorph-light` / `neumorph-dark`（默认新拟物风格）：同色哑光陶瓷/石墨表面 + 双光源内外凹立体投影。
+ * - `glass-dark`：Apple 系统毛玻璃深色配色（`#0a84ff` 强调色，`#f5f5f7` 标签文字色）。
+ * - `glass-light`：极简黑白灰毛玻璃——仅使用白 / 灰 / 近黑色，不带彩色强调色。
  *   状态色（danger / warning / success）刻意保留彩色，确保插件异常或待审批状态仍能一眼识别。
- *
- * 两套主题均使用半透明窗口材质并叠加高强度模糊与饱和度（见外壳样式表中的 `--desk-material`）。
  */
 export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
+  'neumorph-light': {
+    presetId: 'neumorph-light',
+    '--desk-bg-wallpaper': 'linear-gradient(145deg, #f1f5fa 0%, #e6ebf2 52%, #d5dde8 100%)',
+    '--desk-bg-surface': '#e6ebf2',
+    '--desk-bg-surface-strong': '#e8edf4',
+    '--desk-bg-control': '#e6ebf2',
+    '--desk-bg-hover': 'rgba(255, 255, 255, 0.36)',
+    '--desk-bg-active': 'rgba(163, 177, 198, 0.24)',
+    '--desk-bg-raised': '#eef2f7',
+    '--desk-scrim': 'rgba(224, 231, 240, 0.56)',
+    '--desk-blur': '0px',
+    '--desk-radius': '22px',
+    '--desk-radius-sm': '12px',
+    '--desk-border': 'rgba(255, 255, 255, 0.58)',
+    '--desk-border-active': 'rgba(59, 110, 245, 0.8)',
+    '--desk-separator': 'rgba(163, 177, 198, 0.32)',
+    '--desk-text-primary': '#242d3d',
+    '--desk-text-secondary': '#66748a',
+    '--desk-text-on-accent': '#ffffff',
+    '--desk-accent': '#3b6ef5',
+    '--desk-accent-soft': 'rgba(59, 110, 245, 0.14)',
+    '--desk-danger': '#e5484d',
+    '--desk-danger-soft': 'rgba(229, 72, 77, 0.12)',
+    '--desk-warning': '#d97706',
+    '--desk-warning-soft': 'rgba(217, 119, 6, 0.14)',
+    '--desk-success': '#1f9d55',
+    '--desk-success-soft': 'rgba(31, 157, 85, 0.14)',
+    '--desk-shadow':
+      '10px 10px 22px rgba(163, 177, 198, 0.58), -10px -10px 22px rgba(255, 255, 255, 0.88)',
+    '--desk-font-family':
+      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+  },
+  'neumorph-dark': {
+    presetId: 'neumorph-dark',
+    '--desk-bg-wallpaper': 'linear-gradient(145deg, #282d38 0%, #232730 52%, #1d2129 100%)',
+    '--desk-bg-surface': '#232730',
+    '--desk-bg-surface-strong': '#252a34',
+    '--desk-bg-control': '#232730',
+    '--desk-bg-hover': 'rgba(255, 255, 255, 0.05)',
+    '--desk-bg-active': 'rgba(0, 0, 0, 0.22)',
+    '--desk-bg-raised': '#2a2f3a',
+    '--desk-scrim': 'rgba(15, 18, 24, 0.62)',
+    '--desk-blur': '0px',
+    '--desk-radius': '22px',
+    '--desk-radius-sm': '12px',
+    '--desk-border': 'rgba(255, 255, 255, 0.06)',
+    '--desk-border-active': 'rgba(91, 141, 255, 0.85)',
+    '--desk-separator': 'rgba(255, 255, 255, 0.07)',
+    '--desk-text-primary': '#edf1f8',
+    '--desk-text-secondary': 'rgba(196, 206, 224, 0.64)',
+    '--desk-text-on-accent': '#ffffff',
+    '--desk-accent': '#5b8dff',
+    '--desk-accent-soft': 'rgba(91, 141, 255, 0.2)',
+    '--desk-danger': '#ff5c5c',
+    '--desk-danger-soft': 'rgba(255, 92, 92, 0.16)',
+    '--desk-warning': '#f5b841',
+    '--desk-warning-soft': 'rgba(245, 184, 65, 0.16)',
+    '--desk-success': '#3dd68c',
+    '--desk-success-soft': 'rgba(61, 214, 140, 0.16)',
+    '--desk-shadow':
+      '10px 10px 24px rgba(11, 13, 18, 0.72), -9px -9px 20px rgba(52, 59, 74, 0.48)',
+    '--desk-font-family':
+      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+  },
   'glass-dark': {
     presetId: 'glass-dark',
     '--desk-bg-wallpaper':
@@ -152,7 +215,7 @@ const LEGACY_GLASS_LIGHT_TOKENS: ThemeTokens = {
 }
 
 export const ThemeTokensSchema = z.object({
-  presetId: z.enum(['glass-dark', 'glass-light']),
+  presetId: z.enum(['neumorph-light', 'neumorph-dark', 'glass-dark', 'glass-light']),
   '--desk-bg-wallpaper': z.string(),
   '--desk-bg-surface': z.string(),
   '--desk-bg-surface-strong': z.string(),
@@ -216,14 +279,15 @@ export type SceneNode = z.infer<typeof SceneNodeSchema>
  * v3：画布小组件不再跟随窗口管理器的平铺模式。
  * v4：多显示器画布——节点支持可选的 `displayKey` 归属及热插拔兜底。
  * v5：`glass-light` 改版为极简黑白灰配色。
+ * v6：新增新拟物（Neumorphism）默认主题 `neumorph-light` / `neumorph-dark` 与浮雕壁纸。
  */
-export const SCENE_VERSION = 5
+export const SCENE_VERSION = 6
 
 /** v1 存储了完整的 token 集合，因此 v1 主题无法通过当前的严格 schema 校验。 */
 const THEME_MIGRATED_VERSION = 2
 
-/** 首个将 `glass-light` token 改为黑白灰配色的版本。 */
-const THEME_RESTYLED_VERSION = 5
+/** 首个将默认桌面样式升级为新拟物风格的场景版本。 */
+const THEME_NEUMORPH_VERSION = 6
 
 const LEGACY_PRESET_IDS: Record<string, ThemePresetId> = {
   'pixel-retro': 'glass-dark',
@@ -231,28 +295,66 @@ const LEGACY_PRESET_IDS: Record<string, ThemePresetId> = {
 }
 
 function resolvePresetId(value: unknown): ThemePresetId {
-  if (typeof value !== 'string') return 'glass-dark'
-  if (value === 'glass-dark' || value === 'glass-light') return value
-  return LEGACY_PRESET_IDS[value] ?? 'glass-dark'
+  if (typeof value !== 'string') return 'neumorph-light'
+  if (
+    value === 'neumorph-light' ||
+    value === 'neumorph-dark' ||
+    value === 'glass-dark' ||
+    value === 'glass-light'
+  ) {
+    return value
+  }
+  return LEGACY_PRESET_IDS[value] ?? 'neumorph-light'
 }
 
 /**
- * v4 → v5：将改版前的 `glass-light` token 替换为黑白灰配色。
- *
- * 仅替换仍保持旧预设值的 token；用户手动调整过的 token（如强调色选择器、`desktop.set_theme`）
- * 会被保留，避免自定义配置被静默覆盖。此操作幂等：一旦 token 变为新值，便不再匹配旧值。
+ * v2–v5 → v6：将旧版 `glass-light` / `glass-dark` 预设升级为对应的
+ * `neumorph-light` / `neumorph-dark`，保留用户手动调整过的单个 token，
+ * 并将默认 `'aurora'` 壁纸切换为 `'neumorph'` 浮雕壁纸。
  */
-function restyleLightTheme(scene: Record<string, unknown>): unknown {
+function upgradeToNeumorphTheme(scene: Record<string, unknown>): unknown {
+  let nextScene: Record<string, unknown> = { ...scene }
   const theme = scene.theme
-  if (!theme || typeof theme !== 'object' || Array.isArray(theme)) return scene
-  const stored = theme as Record<string, unknown>
-  if (stored.presetId !== 'glass-light') return scene
-  const next: Record<string, unknown> = { ...stored }
-  for (const [key, legacyValue] of Object.entries(LEGACY_GLASS_LIGHT_TOKENS)) {
-    if (stored[key] !== legacyValue) continue
-    next[key] = THEME_PRESETS['glass-light'][key as keyof ThemeTokens]
+  if (theme && typeof theme === 'object' && !Array.isArray(theme)) {
+    const stored = theme as Record<string, unknown>
+    if (stored.presetId === 'glass-light') {
+      const target = THEME_PRESETS['neumorph-light']
+      const prevDefault = THEME_PRESETS['glass-light']
+      const next: Record<string, unknown> = { ...stored, presetId: 'neumorph-light' }
+      for (const [key, targetVal] of Object.entries(target)) {
+        if (key === 'presetId') continue
+        const k = key as keyof ThemeTokens
+        if (stored[key] === prevDefault[k] || stored[key] === LEGACY_GLASS_LIGHT_TOKENS[k]) {
+          next[key] = targetVal
+        }
+      }
+      nextScene.theme = next
+    } else if (stored.presetId === 'glass-dark') {
+      const target = THEME_PRESETS['neumorph-dark']
+      const prevDefault = THEME_PRESETS['glass-dark']
+      const next: Record<string, unknown> = { ...stored, presetId: 'neumorph-dark' }
+      for (const [key, targetVal] of Object.entries(target)) {
+        if (key === 'presetId') continue
+        const k = key as keyof ThemeTokens
+        if (stored[key] === prevDefault[k]) {
+          next[key] = targetVal
+        }
+      }
+      nextScene.theme = next
+    }
   }
-  return { ...scene, theme: next }
+
+  const wp = scene.wallpaperProps
+  if (!wp || typeof wp !== 'object' || Array.isArray(wp)) {
+    nextScene.wallpaperProps = { style: 'neumorph', showGridLines: false, intensity: 0.7 }
+  } else {
+    const wpObj = wp as Record<string, unknown>
+    if (wpObj.style === 'aurora' || wpObj.style === undefined) {
+      nextScene.wallpaperProps = { ...wpObj, style: 'neumorph', showGridLines: false }
+    }
+  }
+
+  return nextScene
 }
 
 /**
@@ -267,7 +369,7 @@ function migrateScene(raw: unknown): unknown {
   const scene = raw as Record<string, unknown>
   const version = typeof scene.version === 'number' ? scene.version : 1
   if (version >= THEME_MIGRATED_VERSION) {
-    return version < THEME_RESTYLED_VERSION ? restyleLightTheme(scene) : scene
+    return version < THEME_NEUMORPH_VERSION ? upgradeToNeumorphTheme(scene) : scene
   }
   const theme = scene.theme
   const presetId = resolvePresetId(
@@ -281,10 +383,10 @@ const SceneGraphShape = z.object({
   layoutMode: z.enum(['grid', 'free', 'tiling', 'monocle']).default('grid'),
   grid: GridConfigSchema.default({ columns: 12, rowHeight: 64, gap: 14, topInset: 52, marginX: 20 }),
   // 主题配置损坏或被手动改坏时，不应导致用户布局丢失。
-  theme: ThemeTokensSchema.catch(THEME_PRESETS['glass-dark']),
+  theme: ThemeTokensSchema.catch(THEME_PRESETS['neumorph-light']),
   wallpaperProps: z.record(z.string(), z.unknown()).default({
-    style: 'aurora',
-    showGridLines: true,
+    style: 'neumorph',
+    showGridLines: false,
     intensity: 0.7,
   }),
   nodes: z.array(SceneNodeSchema).default([]),
@@ -304,10 +406,10 @@ export const DEFAULT_SCENE_GRAPH: SceneGraph = {
     topInset: 52,
     marginX: 20,
   },
-  theme: THEME_PRESETS['glass-dark'],
+  theme: THEME_PRESETS['neumorph-light'],
   wallpaperProps: {
-    style: 'aurora',
-    showGridLines: true,
+    style: 'neumorph',
+    showGridLines: false,
     intensity: 0.7,
   },
   nodes: [

@@ -32,7 +32,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
   winDTakeover: true,
   taskbarMode: 'immersive',
   plugins: {
-    'plugin-wallpaper': { enabled: true, config: { style: 'aurora', showGridLines: true } },
+    'plugin-wallpaper': { enabled: true, config: { style: 'neumorph', showGridLines: false } },
     'plugin-statusbar': { enabled: true },
     'plugin-launcher': { enabled: true },
     'plugin-window-manager': { enabled: true },

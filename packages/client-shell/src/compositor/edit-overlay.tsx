@@ -53,8 +53,10 @@ interface EditInspectorProps {
 }
 
 const PRESET_LIST: Array<{ id: ThemePresetId; name: string }> = [
-  { id: 'glass-dark', name: '深色' },
-  { id: 'glass-light', name: '浅色' },
+  { id: 'neumorph-light', name: '新拟物浅' },
+  { id: 'neumorph-dark', name: '新拟物深' },
+  { id: 'glass-light', name: '毛玻璃浅' },
+  { id: 'glass-dark', name: '毛玻璃深' },
 ]
 
 const DEFAULT_LAYOUT_MODES: Array<{ id: string; label: string }> = [
@@ -493,7 +495,12 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                         className="absolute left-2 right-2 bottom-2 h-6 rounded-[5px]"
                         style={{
                           background: preset['--desk-bg-surface-strong'],
-                          boxShadow: `0 0 0 0.5px ${preset['--desk-border']}`,
+                          boxShadow:
+                            p.id === 'neumorph-light'
+                              ? '4px 4px 8px rgba(163, 177, 198, 0.55), -4px -4px 8px rgba(255, 255, 255, 0.85)'
+                              : p.id === 'neumorph-dark'
+                                ? '4px 4px 8px rgba(11, 13, 18, 0.65), -4px -4px 8px rgba(52, 59, 74, 0.45)'
+                                : `0 0 0 0.5px ${preset['--desk-border']}`,
                         }}
                       />
                       <div
@@ -547,7 +554,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                 <input
                   type="range"
                   min={0}
-                  max={24}
+                  max={28}
                   value={parseInt(scene.theme['--desk-radius'], 10) || 0}
                   onChange={(e) => onUpdateThemeToken('--desk-radius', `${e.target.value}px`)}
                 />
@@ -557,10 +564,13 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
             <div className="flex flex-col gap-2">
               <div className="desk-label">动态壁纸</div>
               <select
-                value={String(scene.wallpaperProps.style ?? 'aurora')}
+                value={String(scene.wallpaperProps.style ?? 'neumorph')}
                 onChange={(e) => onUpdateWallpaperProps({ style: e.target.value })}
                 className="desk-field"
               >
+                <option value="neumorph" style={optionStyle}>
+                  新拟物浮雕 (Neumorph)
+                </option>
                 <option value="aurora" style={optionStyle}>
                   极光流动 (Aurora)
                 </option>

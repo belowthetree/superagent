@@ -378,9 +378,12 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     ? store.plugins.find((p) => p.manifest.id === selectedNode.pluginId) ?? null
     : null
   const effectiveWallpaperProps = {
-    ...store.scene.wallpaperProps,
     ...wallpaperCfg,
+    ...store.scene.wallpaperProps,
   }
+  const isNeumorph =
+    store.scene.theme.presetId === 'neumorph-light' ||
+    store.scene.theme.presetId === 'neumorph-dark'
   // 浮层在退出动画期间仍会保持挂载；原生 Tier 2 视图必须等到动画结束后再恢复显示，
   // 因此遮挡状态依据 `mounted` 而非开关布尔值。
   const inspectorPresence = usePresence(store.editMode)
@@ -405,7 +408,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         <WallpaperPlugin
           theme={store.scene.theme}
           editMode={store.editMode}
-          style={(effectiveWallpaperProps.style as 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'aurora'}
+          style={(effectiveWallpaperProps.style as 'neumorph' | 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'neumorph'}
           showGridLines={Boolean(effectiveWallpaperProps.showGridLines)}
           intensity={Number(effectiveWallpaperProps.intensity ?? 0.7)}
           motion={effectiveWallpaperProps.motion !== false}
@@ -462,10 +465,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   overflow: 'hidden',
                   contain: 'layout paint style',
                   borderRadius: isFrameless ? 0 : 'var(--desk-radius)',
-                  background: isFrameless ? 'transparent' : 'var(--desk-bg-surface)',
-                  // 拖拽期间关闭模糊，避免每一帧都对移动中的背景重新计算模糊。
-                  backdropFilter: isFrameless || isDragging ? 'none' : 'var(--desk-material)',
-                  WebkitBackdropFilter: isFrameless || isDragging ? 'none' : 'var(--desk-material)',
+                  background: isFrameless ? 'transparent' : 'var(--desk-surface-convex, var(--desk-bg-surface))',
+                  // 拖拽期间或新拟物主题下关闭模糊，避免无意义的模糊重算。
+                  backdropFilter: isFrameless || isDragging || isNeumorph ? 'none' : 'var(--desk-material)',
+                  WebkitBackdropFilter: isFrameless || isDragging || isNeumorph ? 'none' : 'var(--desk-material)',
                   border:
                     store.editMode && isSelected
                       ? '2px solid var(--desk-border-active)'
@@ -486,7 +489,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 {showHeader && (
                   <div
                     onPointerDown={(e) => startDrag(node, 'move', e)}
-                    className="h-7 shrink-0 flex items-center justify-between px-3 gap-2 select-none"
+                    className={`${isNeumorph ? 'h-9' : 'h-7'} shrink-0 flex items-center justify-between px-3 gap-2 select-none`}
                     style={{
                       cursor: node.locked ? 'default' : isDragging ? 'grabbing' : 'grab',
                       borderBottom: '1px solid var(--desk-separator)',
@@ -590,7 +593,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       rpc={rpc}
                       occluded={tier2Occluded}
                       rect={{ x: node.x, y: node.y, w: node.w, h: node.h }}
-                      headerHeight={showHeader ? 28 : 0}
+                      headerHeight={showHeader ? (isNeumorph ? 36 : 28) : 0}
                       displayId={currentDisplay?.id}
                       shouldPreserveOnUnmount={() => store.hasVisibleNode(node.id)}
                       onAiRepair={(id) => openAgentRepair(id, plugin.lastError || '插件异常或熔断')}
@@ -642,7 +645,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   cursor: 'nwse-resize',
                   borderRadius: 999,
                   background: 'var(--desk-accent)',
-                  boxShadow: '0 0 0 2px var(--desk-bg-surface-strong), 0 2px 6px rgba(0, 0, 0, 0.28)',
+                  boxShadow: isNeumorph
+                    ? 'var(--desk-shadow-sm)'
+                    : '0 0 0 2px var(--desk-bg-surface-strong), 0 2px 6px rgba(0, 0, 0, 0.28)',
                 }}
               />
             )
@@ -720,7 +725,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [topbarModes, setTopbarModes] = useState<Record<string, SecondaryTopbarMode>>({})
   const [editMode, setEditMode] = useState(false)
   const [tilingActive, setTilingActive] = useState(false)
-  const [themePreset, setThemePreset] = useState<ThemePresetId>('glass-dark')
+  const [themePreset, setThemePreset] = useState<ThemePresetId>('neumorph-light')
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
     supported: true,
     attached: true,

@@ -20,7 +20,7 @@ export interface AgentHomeShellProps {
 /**
  * 持久化全工作区智体主页窗口外壳（`#agent-home`）。
  * 保持全宽对话与工作区侧栏持续挂载，避免丢失草稿或流式输出；
- * 当 `phase === 'deck'` 时滑出屏幕边缘，仅保留磨砂露边条。
+ * 当 `phase === 'deck'` 或 `'desktop'` 时滑出屏幕边缘，仅保留磨砂露边条。
  */
 export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
   rpc,
@@ -46,10 +46,12 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
     })
   }, [rpc])
 
-  const isPeek = deckState.phase === 'deck'
+  const isPeek = deckState.phase === 'deck' || deckState.phase === 'desktop'
+  const isDesktop = deckState.phase === 'desktop'
   const isRight = deckState.pagerSide === 'right'
   const { returnDir } = getDeckDirections(deckState.pagerSide)
   const peekW = deckState.peekWidthDip || 48
+  const isCompactPeek = peekW <= 40
   const fullW = deckState.workAreaDip?.w ?? (typeof window !== 'undefined' ? window.innerWidth : 1280)
   const fullH = deckState.workAreaDip?.h ?? (typeof window !== 'undefined' ? window.innerHeight : 760)
   const winOriginX = deckState.windowOriginX ?? 0
@@ -126,13 +128,13 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           >
             <div className="flex flex-col items-center gap-2">
               <div
-                className="w-8 h-8 rounded-xl flex items-center justify-center"
+                className={`${isCompactPeek ? 'w-7 h-7' : 'w-8 h-8'} rounded-xl flex items-center justify-center`}
                 style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
               >
                 {agentStatus.runningCount > 0 ? (
-                  <Loader2 size={15} className="animate-spin" />
+                  <Loader2 size={isCompactPeek ? 13 : 15} className="animate-spin" />
                 ) : (
-                  <Bot size={15} />
+                  <Bot size={isCompactPeek ? 13 : 15} />
                 )}
               </div>
               {agentStatus.waitingApprovalCount > 0 && (
@@ -154,9 +156,11 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
             </div>
 
             <div className="text-[10px] font-medium tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
-              {deckState.pages.length > 0
-                ? `${deckState.activeIndex + 1}/${deckState.pages.length}`
-                : '主页'}
+              {isDesktop
+                ? '桌面'
+                : deckState.pages.length > 0
+                  ? `${deckState.activeIndex + 1}/${deckState.pages.length}`
+                  : '主页'}
             </div>
           </button>
         )}

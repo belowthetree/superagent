@@ -321,6 +321,7 @@ describe('Phase 10.2/10.5: default mode, hotkey decoupling, focus border & multi
 
     await registerBuiltinHostPlugins(ctx)
     const wm = ctx.get('wm') as WindowManagerService
+    expect(wm.listLayoutStrategies().find((s) => s.id === 'agent-deck')?.label).toBe('智能优先模式')
     const switcher = ctx.get('switcher') as WindowSwitcherService
 
     // 主屏处于 agent-deck 时不屏蔽 Alt+Tab 切换器；Win32 上启用 winArrow
@@ -476,13 +477,17 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
       placements: Array<{ hwnd: string; rect: SimpleRect }>
       insertAfter?: string | null
     }> = []
+    const batchCalls: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
 
     const wm = new WindowLayoutManager({
       initialMode: 'agent-deck',
       listDisplays: () => displays,
       getManagedDisplays: () => displays,
       listWindows: () => windows,
-      applyBatch: (placements) => ({ applied: placements.map((p) => p.hwnd), failed: [] }),
+      applyBatch: (placements) => {
+        batchCalls.push(placements)
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
       applyStackBatch: (placements, insertAfterHwnd) => {
         stackCalls.push({ placements, insertAfter: insertAfterHwnd })
         return { applied: placements.map((p) => p.hwnd), failed: [] }
@@ -510,6 +515,7 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
       focused,
       homeFocusedDisplays,
       stackCalls,
+      batchCalls,
       setFocusedShellDisplayId: (id: string | null) => {
         focusedShellDisplayId = id
       },
@@ -677,5 +683,171 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     expect(directJump.activeHwnd).toBe('t1')
     expect(h2.wm.getDeckState('primary').phase).toBe('home')
     h2.wm.dispose()
+  })
+
+  it('computes desktop phase edge-parting layouts with mirroring and multi-monitor edge clamping', () => {
+    const wa: SimpleRect = { x: 0, y: 40, w: 1920, h: 1040 }
+
+    // 单屏单窗（pagerSide: right）：应用向右侧挪开并保留 36px 露边
+    const single = computeDeckLayoutPx(['a'], 0, 'desktop', wa, 1, DEFAULT_DECK_CONFIG, {
+      hasHome: true,
+    })
+    expect(single.peekRectPx.w).toBe(36)
+    expect(single.orderedPlacements[0].rectPx.x).toBe(1920 - 36)
+
+    // 单屏多窗（activeIndex = 1）：idx 0 在左侧（多露 14px 探出主页露边），idx 1 在右侧
+    const multi = computeDeckLayoutPx(['a', 'b', 'c'], 1, 'desktop', wa, 1, DEFAULT_DECK_CONFIG, {
+      hasHome: true,
+    })
+    const pa = multi.orderedPlacements.find((p) => p.hwnd === 'a')!
+    const pb = multi.orderedPlacements.find((p) => p.hwnd === 'b')!
+    const pc = multi.orderedPlacements.find((p) => p.hwnd === 'c')!
+    expect(pa.rectPx.x + pa.rectPx.w).toBe(36 + 14)
+    expect(pb.rectPx.x).toBe(1920 - 36)
+    expect(pc.rectPx.x).toBe(1920 - 26)
+    expect(pc.visibleInStack).toBe(true)
+
+    // pagerSide: left 镜像对称
+    const mirrored = computeDeckLayoutPx(
+      ['a', 'b'],
+      1,
+      'desktop',
+      wa,
+      1,
+      { pagerSide: 'left', desktopEdgePeekDip: 36 },
+      { hasHome: true }
+    )
+    const ma = mirrored.orderedPlacements.find((p) => p.hwnd === 'a')!
+    const mb = mirrored.orderedPlacements.find((p) => p.hwnd === 'b')!
+    expect(ma.rectPx.x).toBe(1920 - (36 + 14))
+    expect(mb.rectPx.x + mb.rectPx.w).toBe(36)
+
+    // 双屏贴边防跨屏溢出：左屏仅向左挪，右屏仅向右挪
+    const leftScreen = computeDeckLayoutPx(['a', 'b'], 1, 'desktop', wa, 1, DEFAULT_DECK_CONFIG, {
+      hasHome: true,
+      openLeftEdge: true,
+      openRightEdge: false,
+    })
+    expect(leftScreen.orderedPlacements.every((p) => p.rectPx.x < 0)).toBe(true)
+
+    const rightScreen = computeDeckLayoutPx(['a', 'b'], 1, 'desktop', wa, 1, DEFAULT_DECK_CONFIG, {
+      hasHome: false,
+      openLeftEdge: false,
+      openRightEdge: true,
+    })
+    expect(rightScreen.orderedPlacements.every((p) => p.rectPx.x > 0)).toBe(true)
+
+    // 三屏中间屏左右均不开放：统一向下边挪开
+    const midScreen = computeDeckLayoutPx(['a', 'b'], 0, 'desktop', wa, 1, DEFAULT_DECK_CONFIG, {
+      hasHome: true,
+      openLeftEdge: false,
+      openRightEdge: false,
+    })
+    expect(midScreen.orderedPlacements.every((p) => p.rectPx.y >= wa.y + wa.h - 36)).toBe(true)
+
+    // reduceDeckNavigation from desktop
+    const desktopState = {
+      phase: 'desktop' as const,
+      pageOrder: ['a', 'b'],
+      activeIndex: 1,
+      lastActiveIndex: 1,
+    }
+    expect(reduceDeckNavigation(desktopState, { type: 'nav', dir: 'r' }, DEFAULT_DECK_CONFIG)).toMatchObject({
+      phase: 'deck',
+      activeIndex: 1,
+      changed: true,
+    })
+    expect(reduceDeckNavigation(desktopState, { type: 'nav', dir: 'l' }, DEFAULT_DECK_CONFIG)).toMatchObject({
+      phase: 'home',
+      changed: true,
+    })
+    expect(
+      reduceDeckNavigation(desktopState, { type: 'nav', dir: 'l' }, DEFAULT_DECK_CONFIG, { hasHome: false })
+    ).toMatchObject({
+      phase: 'deck',
+      changed: true,
+    })
+    expect(reduceDeckNavigation(desktopState, { type: 'expand' }, DEFAULT_DECK_CONFIG)).toMatchObject({
+      phase: 'expanded',
+      changed: true,
+    })
+    expect(reduceDeckNavigation(desktopState, { type: 'focus-home' }, DEFAULT_DECK_CONFIG)).toMatchObject({
+      phase: 'home',
+      changed: true,
+    })
+    expect(
+      reduceDeckNavigation(desktopState, { type: 'reorder', dir: 'r' }, DEFAULT_DECK_CONFIG).changed
+    ).toBe(false)
+  })
+
+  it('toggles desktop parting across home/deck/expanded, stays on 0 windows, recovers on edge click and dispose', () => {
+    const primary = makeDisplay('primary', true, 0)
+    const origRect1: SimpleRect = { x: 100, y: 120, w: 720, h: 520 }
+    const origRect2: SimpleRect = { x: 240, y: 160, w: 680, h: 480 }
+    const h = createMultiDeckHarness(
+      [primary],
+      [
+        makeWin('w1', 'W1', origRect1, { displayId: 'primary' }),
+        makeWin('w2', 'W2', origRect2, { displayId: 'primary' }),
+      ]
+    )
+    h.wm.relayout('startup')
+
+    // home -> desktop -> home
+    const fromHome = h.wm.deckToggleDesktop('primary')
+    expect(fromHome.active).toBe(true)
+    expect(h.wm.getDeckState('primary').phase).toBe('desktop')
+    expect(h.wm.getDeckState('primary').peekWidthDip).toBe(DEFAULT_DECK_CONFIG.desktopEdgePeekDip)
+    const backHome = h.wm.deckToggleDesktop('primary')
+    expect(backHome.active).toBe(false)
+    expect(h.wm.getDeckState('primary').phase).toBe('home')
+
+    // deck -> desktop -> deck
+    h.wm.deckNavigate('r')
+    expect(h.wm.getDeckState('primary').phase).toBe('deck')
+    expect(h.wm.deckToggleDesktop('primary').active).toBe(true)
+    expect(h.wm.getDeckState('primary').phase).toBe('desktop')
+    expect(h.wm.deckToggleDesktop('primary').active).toBe(false)
+    expect(h.wm.getDeckState('primary').phase).toBe('deck')
+
+    // expanded -> desktop -> expanded
+    h.wm.deckExpandActive('primary')
+    expect(h.wm.getDeckState('primary').phase).toBe('expanded')
+    expect(h.wm.deckToggleDesktop('primary').active).toBe(true)
+    expect(h.wm.getDeckState('primary').phase).toBe('desktop')
+    expect(h.wm.deckToggleDesktop('primary').active).toBe(false)
+    expect(h.wm.getDeckState('primary').phase).toBe('expanded')
+
+    // desktop 态点击边缘露边外部窗口自动滑回 deck（需跨过 300ms 事件抑制窗口）
+    expect(h.wm.deckToggleDesktop('primary').active).toBe(true)
+    vi.useFakeTimers()
+    try {
+      vi.advanceTimersByTime(350)
+      h.wm.handleWinEvent({ type: 'win-foreground', hwnd: 'w2' })
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(h.wm.getDeckState('primary').phase).toBe('deck')
+    expect(h.wm.getDeckState('primary').activeHwnd).toBe('w2')
+
+    // desktop 态 dispose() 将窗口归位至屏幕内原始矩形
+    expect(h.wm.deckToggleDesktop('primary').active).toBe(true)
+    const callsBeforeDispose = h.batchCalls.length
+    h.wm.dispose()
+    expect(h.batchCalls.length).toBeGreaterThan(callsBeforeDispose)
+    const restored = h.batchCalls[h.batchCalls.length - 1]
+    expect(restored).toEqual([
+      { hwnd: 'w1', rect: origRect1 },
+      { hwnd: 'w2', rect: origRect2 },
+    ])
+
+    // 0 外部窗口时仍能停留在 desktop 态
+    const hEmpty = createMultiDeckHarness([primary], [])
+    hEmpty.wm.relayout('startup')
+    expect(hEmpty.wm.deckToggleDesktop('primary').active).toBe(true)
+    expect(hEmpty.wm.getDeckState('primary').phase).toBe('desktop')
+    expect(hEmpty.wm.deckToggleDesktop('primary').active).toBe(false)
+    expect(hEmpty.wm.getDeckState('primary').phase).toBe('home')
+    hEmpty.wm.dispose()
   })
 })

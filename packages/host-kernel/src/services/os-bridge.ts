@@ -1908,18 +1908,26 @@ export class OSBridgeService extends Service {
   toggleShowSuperagentDesktop(options?: {
     scope?: ShowDesktopScope
     activeDisplayId?: string
+    excludeDisplayIds?: readonly string[]
   }): ShowDesktopState {
     const w32 = this.loadWin32()
     const scope: ShowDesktopScope = options?.scope ?? 'all'
     const activeDisplayId =
       scope === 'active-monitor' ? (options?.activeDisplayId ?? null) : null
+    const excluded =
+      options?.excludeDisplayIds && options.excludeDisplayIds.length > 0
+        ? new Set(options.excludeDisplayIds)
+        : null
     this.showDesktopState.scope = scope
     this.showDesktopState.displayId = activeDisplayId
     const openWindows = this.listOpenWindows()
-    const scopedWindows =
-      scope === 'active-monitor' && activeDisplayId
-        ? openWindows.filter((w) => w.displayId === activeDisplayId)
-        : openWindows
+    const scopedWindows = openWindows.filter((w) => {
+      if (excluded && w.displayId && excluded.has(w.displayId)) return false
+      if (scope === 'active-monitor' && activeDisplayId) {
+        return w.displayId === activeDisplayId
+      }
+      return true
+    })
     const plan = planShowDesktopToggle(scopedWindows, this.showDesktopState.minimizedHwnds)
     if (plan.action === 'minimize') {
       const visibleSet = new Set(plan.hwnds)

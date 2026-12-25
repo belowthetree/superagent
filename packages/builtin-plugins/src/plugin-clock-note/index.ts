@@ -67,8 +67,15 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
       padding: 16, gap: 12, color: 'var(--desk-text-primary)',
     }}>
       <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Clock size={16} style={{ color: accent }} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span style={{
+            width: 34, height: 34, borderRadius: 999, display: 'inline-flex',
+            alignItems: 'center', justifyContent: 'center',
+            background: 'var(--desk-surface-convex, var(--desk-bg-control))',
+            boxShadow: 'var(--desk-shadow-sm, none)',
+          }}>
+            <Clock size={16} style={{ color: accent }} />
+          </span>
           <span style={{ fontSize: 32, fontWeight: 700, letterSpacing: '-0.03em', fontVariantNumeric: 'tabular-nums' }}>
             {hh}:{mm}{showSeconds ? ':' + ss : ''}
           </span>
@@ -98,6 +105,7 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
             flex: 1, resize: 'none', borderRadius: 'var(--desk-radius-sm)', padding: 10,
             border: '1px solid var(--desk-border)',
             background: 'var(--desk-bg-control)',
+            boxShadow: 'var(--desk-shadow-inset-sm, none)',
             color: 'var(--desk-text-primary)',
             fontSize, lineHeight: 1.55, outline: 'none',
           }}
