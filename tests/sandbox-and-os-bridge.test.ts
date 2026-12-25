@@ -334,6 +334,16 @@ describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', 
       expect(osBridge.isWin32Loaded()).toBe(true)
       const wins = osBridge.listOpenWindows()
       expect(Array.isArray(wins)).toBe(true)
+      // 在 Vitest 单测环境下，未 mock 的真实 OSBridgeService 必须硬拦截一切宿主机窗口写操作
+      const sampleHwnd = wins[0]?.hwnd ?? '12345'
+      expect(
+        osBridge.applyWindowRectsBatch([{ hwnd: sampleHwnd, rect: { x: 0, y: 40, w: 600, h: 400 } }])
+      ).toEqual({ applied: [], failed: [] })
+      expect(
+        osBridge.applyWindowStackBatch([{ hwnd: sampleHwnd, rect: { x: 0, y: 40, w: 600, h: 400 } }])
+      ).toEqual({ applied: [], failed: [] })
+      expect(osBridge.focusWindow(sampleHwnd)).toBe(false)
+      expect(osBridge.moveWindow(sampleHwnd, { x: 0, y: 40, w: 600, h: 400 })).toBe(false)
     }
     const apps = await osBridge.scanApplications()
     expect(Array.isArray(apps)).toBe(true)

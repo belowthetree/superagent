@@ -65,7 +65,12 @@ export async function writeAtomic(filePath: string, content: string): Promise<vo
   await fsp.mkdir(path.dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
   await fsp.writeFile(tmpPath, content, 'utf8')
-  await fsp.rename(tmpPath, filePath)
+  try {
+    await fsp.rename(tmpPath, filePath)
+  } catch (err) {
+    await fsp.unlink(tmpPath).catch(() => undefined)
+    throw err
+  }
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -119,6 +124,7 @@ export class ConfigPatchService extends Service {
     ignoreSelfUntil: 0,
   }
   private readonly patchQueue: { tail: Promise<unknown> } = { tail: Promise.resolve() }
+  private readonly sceneQueue: { tail: Promise<unknown> } = { tail: Promise.resolve() }
 
   constructor(ctx: Context) {
     super(ctx, 'configPatch')
@@ -401,10 +407,15 @@ export class ConfigPatchService extends Service {
 
   async saveScene(scene: SceneGraph): Promise<SceneGraph> {
     const validated = SceneGraphSchema.parse(scene)
-    await writeAtomic(this.scenePath, JSON.stringify(validated, null, 2))
-    // 广播以保持每个显示器的 desktopWindow 同步（微件增删改与跨屏移动）。
-    this.ownerCtx.gateway.broadcast('scene:updated', validated)
-    return validated
+    const run = async (): Promise<SceneGraph> => {
+      await writeAtomic(this.scenePath, JSON.stringify(validated, null, 2))
+      // 广播以保持每个显示器的 desktopWindow 同步（微件增删改与跨屏移动）。
+      this.ownerCtx.gateway.broadcast('scene:updated', validated)
+      return validated
+    }
+    const nextTask = this.sceneQueue.tail.then(run, run)
+    this.sceneQueue.tail = nextTask.then(() => undefined, () => undefined)
+    return nextTask
   }
 
   // ---- 按插件隔离的 KV 存储 ----

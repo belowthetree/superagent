@@ -325,8 +325,18 @@ describe('Phase 10.2/10.5: default mode, hotkey decoupling, focus border & multi
     const switcher = ctx.get('switcher') as WindowSwitcherService
 
     // 主屏处于 agent-deck 时不屏蔽 Alt+Tab 切换器；Win32 上启用 winArrow
+    vi.spyOn(osBridge, 'listOpenWindows').mockReturnValue([makeWin('1', 'App 1')])
     vi.spyOn(osBridge, 'listOpenWindowsEnriched').mockResolvedValue([makeWin('1', 'App 1')])
     vi.spyOn(osBridge, 'listOpenWindowsFast').mockReturnValue([makeWin('1', 'App 1')])
+    vi.spyOn(osBridge, 'applyWindowRectsBatch').mockImplementation((placements) => ({
+      applied: placements.map((p) => p.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'applyWindowStackBatch').mockImplementation((placements) => ({
+      applied: placements.map((p) => p.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'focusWindow').mockReturnValue(true)
     wm.syncTilingHotkeys()
     if (process.platform === 'win32') {
       expect(osBridge.isWinArrowHotkeysEnabled()).toBe(true)
@@ -981,6 +991,133 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
       const targetW1 = targetLayout.orderedPlacements.find((p) => p.hwnd === 'w1')!.rectPx
       const lastFrameW1 = stackCalls.at(-1)!.find((i) => i.hwnd === 'w1')!
       expect(lastFrameW1.rect).toEqual(targetW1)
+
+      wm.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('migrates windows across displays via mouse drag across agent-deck <-> agent-deck and agent-deck <-> tiling', () => {
+    const collectLeaves = (
+      node: ReturnType<WindowLayoutManager['getTreeSnapshot']>['root']
+    ): string[] => {
+      if (!node) return []
+      if (node.kind === 'leaf') return [node.hwnd]
+      return [...collectLeaves(node.first), ...collectLeaves(node.second)]
+    }
+    const primary = makeDisplay('primary', true, 0)
+    const secondary = makeDisplay('secondary', false, 1920)
+    let secMode: 'agent-deck' | 'tiling' = 'agent-deck'
+    const windows: OsWindowInfo[] = [
+      makeWin('p1', 'P1', { x: 100, y: 100, w: 800, h: 600 }, { displayId: 'primary' }),
+      makeWin('p2', 'P2', { x: 200, y: 120, w: 800, h: 600 }, { displayId: 'primary' }),
+      makeWin('s1', 'S1', { x: 2000, y: 100, w: 800, h: 600 }, { displayId: 'secondary' }),
+    ]
+
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => [primary, secondary],
+      getManagedDisplays: () => [primary, secondary],
+      getMonitorsConfig: () => ({
+        ...DEFAULT_MONITORS_CONFIG,
+        perMonitor: {
+          [primary.displayKey]: { windowLayoutMode: 'agent-deck' },
+          [secondary.displayKey]: { windowLayoutMode: secMode },
+        },
+      }),
+      listWindows: () => windows,
+      applyBatch: (p) => ({ applied: p.map((i) => i.hwnd), failed: [] }),
+      applyStackBatch: (p) => ({ applied: p.map((i) => i.hwnd), failed: [] }),
+      getWorkArea: (id) => (id === 'secondary' ? secondary.workAreaPx : primary.workAreaPx),
+      emitState: () => undefined,
+      emitDeckState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: () => true,
+    })
+
+    wm.relayout('startup')
+    expect(wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['p1', 'p2'])
+    expect(wm.getDeckState('secondary').pages.map((p) => p.hwnd)).toEqual(['s1'])
+
+    // 1) agent-deck -> agent-deck 鼠标跨屏拖拽迁移
+    wm.handleWinEvent({ type: 'win-drag-start', hwnd: 'p1' })
+    wm.handleWinEvent({ type: 'win-drag-move', hwnd: 'p1', x: 2400, y: 400, shift: false })
+    wm.handleWinEvent({ type: 'win-drag-end', hwnd: 'p1', x: 2400, y: 400, shift: false })
+    windows[0] = { ...windows[0], displayId: 'secondary' }
+
+    expect(wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['p2'])
+    expect(wm.getDeckState('secondary').pages.map((p) => p.hwnd)).toEqual(['s1', 'p1'])
+
+    // 2) agent-deck -> tiling 鼠标跨屏拖拽迁移（不再被网格吸附拦截在源牌堆）
+    secMode = 'tiling'
+    wm.relayout('mode-switch')
+    wm.handleWinEvent({ type: 'win-drag-start', hwnd: 'p2' })
+    wm.handleWinEvent({ type: 'win-drag-move', hwnd: 'p2', x: 2500, y: 500, shift: false })
+    wm.handleWinEvent({ type: 'win-drag-end', hwnd: 'p2', x: 2500, y: 500, shift: false })
+    windows[1] = { ...windows[1], displayId: 'secondary' }
+
+    expect(wm.getDeckState('primary').pages).toHaveLength(0)
+    expect(wm.getDeckState('primary').phase).toBe('home')
+    expect(collectLeaves(wm.getTreeSnapshot('secondary').root).sort()).toEqual(['p1', 'p2', 's1'])
+
+    // 3) tiling -> agent-deck 鼠标跨屏拖拽迁移
+    wm.handleWinEvent({ type: 'win-drag-start', hwnd: 's1' })
+    wm.handleWinEvent({ type: 'win-drag-move', hwnd: 's1', x: 600, y: 500, shift: false })
+    wm.handleWinEvent({ type: 'win-drag-end', hwnd: 's1', x: 600, y: 500, shift: false })
+    windows[2] = { ...windows[2], displayId: 'primary' }
+
+    expect(wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['s1'])
+    expect(collectLeaves(wm.getTreeSnapshot('secondary').root).sort()).toEqual(['p1', 'p2'])
+
+    wm.dispose()
+  })
+
+  it('skips deep non-visible background cards during intermediate slide animation frames', () => {
+    vi.useFakeTimers()
+    try {
+      const primary = makeDisplay('primary', true, 0)
+      const windows: OsWindowInfo[] = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6'].map((id, idx) =>
+        makeWin(id, id.toUpperCase(), { x: 100 + idx * 20, y: 120, w: 900, h: 650 }, { displayId: 'primary' })
+      )
+      const stackCalls: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+      const wm = new WindowLayoutManager({
+        initialMode: 'agent-deck',
+        deckSlideDurationMs: 180,
+        listDisplays: () => [primary],
+        getManagedDisplays: () => [primary],
+        listWindows: () => windows,
+        applyBatch: (p) => ({ applied: p.map((i) => i.hwnd), failed: [] }),
+        applyStackBatch: (p) => {
+          stackCalls.push(p)
+          return { applied: p.map((i) => i.hwnd), failed: [] }
+        },
+        getWorkArea: () => primary.workAreaPx,
+        emitState: () => undefined,
+        emitDeckState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+      })
+
+      wm.relayout('startup')
+      wm.deckNavigate('r')
+      vi.advanceTimersByTime(350)
+      stackCalls.length = 0
+
+      wm.deckToggleDesktop('primary')
+      vi.advanceTimersByTime(240)
+
+      expect(stackCalls.length).toBeGreaterThan(3)
+      // 首帧与终帧落位全部 6 张卡片，中间插值帧仅更新可见栈层卡片（< 6 张）
+      expect(stackCalls[0]).toHaveLength(6)
+      expect(stackCalls.at(-1)).toHaveLength(6)
+      for (const midFrame of stackCalls.slice(1, -1)) {
+        expect(midFrame.length).toBeLessThan(6)
+        expect(midFrame.some((it) => it.hwnd === 'w6')).toBe(false)
+      }
 
       wm.dispose()
     } finally {

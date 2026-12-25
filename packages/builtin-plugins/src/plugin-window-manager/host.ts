@@ -124,6 +124,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
         return ctx.osBridge.getWindowHandleString(win ?? null)
       },
       getDesktopHwnds: () => ctx.hostDeps.getDesktopHwnds?.() ?? [],
+      resolveDesktopDisplayId: (hwnd) => ctx.hostDeps.resolveDesktopDisplayId?.(hwnd) ?? null,
       getFocusedShellDisplayId: () => ctx.hostDeps.getFocusedShellDisplayId?.() ?? null,
       getAgentHomeHwnd: (displayId?: string) => ctx.hostDeps.getAgentHomeHwnd?.(displayId) ?? null,
       focusAgentHome: (displayId?: string) => ctx.hostDeps.focusAgentHome?.(displayId),
@@ -654,24 +655,28 @@ export class WindowManagerService extends Service implements WindowManagerServic
       this.emitFocusBorder({ active: false })
       return
     }
-    const metrics =
-      deps.getDisplayMetrics?.(displayId) ?? deps.getPrimaryDisplayMetrics?.()
-    if (!metrics) {
-      this.emitFocusBorder({ active: false })
-      return
-    }
-    const sf = metrics.scaleFactor || 1
-    const overlayPx = deps.getOverlayPhysicalBounds?.(displayId) ?? {
-      x: Math.round(metrics.bounds.x * sf),
-      y: Math.round(metrics.bounds.y * sf),
-      w: Math.round(metrics.bounds.w * sf),
-      h: Math.round(metrics.bounds.h * sf),
-    }
     const targetDisplay = displayId
       ? (deps.getDisplayById?.(displayId) ??
         deps.listDisplays?.().find((d) => d.id === displayId) ??
         deps.getManagedDisplays?.().find((d) => d.id === displayId))
       : undefined
+    const metrics =
+      deps.getDisplayMetrics?.(displayId) ??
+      (targetDisplay
+        ? { bounds: targetDisplay.boundsDip, scaleFactor: targetDisplay.scaleFactor }
+        : deps.getPrimaryDisplayMetrics?.())
+    if (!metrics) {
+      this.emitFocusBorder({ active: false })
+      return
+    }
+    const sf = targetDisplay?.scaleFactor || metrics.scaleFactor || 1
+    const fallbackBoundsPx = targetDisplay?.boundsPx ?? {
+      x: Math.round(metrics.bounds.x * sf),
+      y: Math.round(metrics.bounds.y * sf),
+      w: Math.round(metrics.bounds.w * sf),
+      h: Math.round(metrics.bounds.h * sf),
+    }
+    const overlayPx = deps.getOverlayPhysicalBounds?.(displayId) ?? fallbackBoundsPx
     const monitorsCfg = deps.getMonitorsConfig?.()
     const topbarMode =
       targetDisplay && monitorsCfg ? resolveDisplayTopbarMode(targetDisplay, monitorsCfg) : 'full'
@@ -681,7 +686,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
       metrics.bounds,
       overlayPx,
       sf,
-      topbarHeightDip
+      topbarHeightDip,
+      targetDisplay?.boundsPx
     )
     if (!layout) {
       this.emitFocusBorder({ active: false })

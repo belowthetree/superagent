@@ -483,6 +483,52 @@ export function filterNodesForDisplay(
 }
 
 /**
+ * 仅对归属于目标显示器的画布节点应用 `tiling` / `grid` / `free` / `monocle` 布局重算，
+ * 保持其他显示器上的挂件坐标与尺寸完全不受影响。
+ */
+export function applyCanvasLayoutModeForDisplay(
+  scene: SceneGraph,
+  mode: CanvasLayoutMode,
+  viewport: { w: number; h: number },
+  targetDisplay: DisplayMetrics | null = null,
+  allDisplays: readonly DisplayMetrics[] = []
+): SceneGraph {
+  const multiDisplay = Boolean(targetDisplay && allDisplays.length > 1)
+  const belongs = (node: SceneNode): boolean =>
+    !multiDisplay || resolveNodeEffectiveDisplay(node, allDisplays)?.id === targetDisplay!.id
+
+  if (mode === 'tiling') {
+    const tiled = computeTilingRects(
+      scene.nodes.filter((n) => n.visible && belongs(n)).map((n) => n.id),
+      viewport,
+      scene.grid.topInset,
+      scene.grid.gap,
+      scene.grid.marginX
+    )
+    return {
+      ...scene,
+      layoutMode: mode,
+      nodes: scene.nodes.map((n) => (tiled[n.id] ? { ...n, ...tiled[n.id] } : n)),
+    }
+  }
+  if (mode === 'grid') {
+    return {
+      ...scene,
+      layoutMode: mode,
+      nodes: scene.nodes.map((n) =>
+        belongs(n)
+          ? {
+              ...n,
+              ...snapRectToGrid({ x: n.x, y: n.y, w: n.w, h: n.h }, scene.grid, viewport),
+            }
+          : n
+      ),
+    }
+  }
+  return { ...scene, layoutMode: mode }
+}
+
+/**
  * 为多屏界面格式化紧凑的显示器角标（`屏 1`、`屏 2` 等）。
  * 单屏环境或未知/缺失 id 时返回 `undefined`。
  * 排序始终将主显示器放在第一位作为 `屏 1`。

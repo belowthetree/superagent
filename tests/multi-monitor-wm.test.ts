@@ -714,4 +714,125 @@ describe('Phase 8.3 mixed-DPI per-display FocusBorderOverlay math', () => {
       topClipDip: 0,
     })
   })
+
+  it('projects focus borders accurately on right/bottom secondary displays under heterogeneous DPI', () => {
+    // 场景 A：主屏 3840x2160 @ 1.5x（DIP 宽 2560），右侧副屏 1920x1080 @ 1.0x
+    // Windows 赋予右侧副屏 boundsDip.x = 2560，但物理像素 boundsPx.x = 3840（2560 * 1.0 !== 3840！）
+    const right100DisplayDip: SimpleRect = { x: 2560, y: 0, w: 1920, h: 1080 }
+    const right100DisplayPx: SimpleRect = { x: 3840, y: 0, w: 1920, h: 1080 }
+    const right100OverlayPx: SimpleRect = { x: 3840, y: 40, w: 1920, h: 1040 }
+
+    // 位于右屏右半侧（x=4600..5600）的窗口，旧算法因 2560+1920=4480 误判越界返回 null
+    const rightHalfWin = computeFocusBorderOverlayLayout(
+      { x: 4600, y: 100, w: 1000, h: 600 },
+      right100DisplayDip,
+      right100OverlayPx,
+      1.0,
+      40,
+      right100DisplayPx
+    )
+    expect(rightHalfWin).toEqual({
+      rect: { x: 760, y: 60, w: 1000, h: 600 },
+      topClipDip: 0,
+    })
+
+    // 场景 B：主屏 1920x1080 @ 1.0x，右侧副屏 3840x2160 @ 1.5x
+    // 右侧副屏 boundsDip.x = 1920，物理像素 boundsPx.x = 1920（旧算法 1920 * 1.5 = 2880 会误裁左半屏！）
+    const right150DisplayDip: SimpleRect = { x: 1920, y: 0, w: 2560, h: 1440 }
+    const right150DisplayPx: SimpleRect = { x: 1920, y: 0, w: 3840, h: 2160 }
+    const right150OverlayPx: SimpleRect = { x: 1920, y: 0, w: 3840, h: 2160 }
+    const leftHalfOnScaledRight = computeFocusBorderOverlayLayout(
+      { x: 2070, y: 150, w: 900, h: 600 },
+      right150DisplayDip,
+      right150OverlayPx,
+      1.5,
+      40,
+      right150DisplayPx
+    )
+    expect(leftHalfOnScaledRight).toEqual({
+      rect: { x: 100, y: 100, w: 600, h: 400 },
+      topClipDip: 40,
+    })
+
+    // 场景 C：主屏 1920x1080 @ 1.0x，下方副屏 3840x2160 @ 1.5x（boundsDip.y = 1080, boundsPx.y = 1080）
+    const bottom150DisplayDip: SimpleRect = { x: 0, y: 1080, w: 2560, h: 1440 }
+    const bottom150DisplayPx: SimpleRect = { x: 0, y: 1080, w: 3840, h: 2160 }
+    const bottom150OverlayPx: SimpleRect = { x: 0, y: 1140, w: 3840, h: 2100 }
+    const topHalfOnScaledBottom = computeFocusBorderOverlayLayout(
+      { x: 150, y: 1200, w: 1200, h: 750 },
+      bottom150DisplayDip,
+      bottom150OverlayPx,
+      1.5,
+      40,
+      bottom150DisplayPx
+    )
+    expect(topHalfOnScaledBottom).toEqual({
+      rect: { x: 100, y: 40, w: 800, h: 500 },
+      topClipDip: 0,
+    })
+  })
+
+  it('auto-exits Win+M floating maximize on external foreground switch and activateWindow, and maps desktop HWNDs directly', () => {
+    vi.useFakeTimers()
+    try {
+      const pinnedDisplays: Array<string | undefined> = []
+      const rects = new Map<string, SimpleRect>()
+      const windows: OsWindowInfo[] = [
+        makeWin('p1', PRIMARY_ID, { isForeground: true }),
+        makeWin('p2', PRIMARY_ID),
+      ]
+      const wm = new WindowLayoutManager({
+        initialMode: 'tiling',
+        listDisplays: () => makeDisplays(),
+        getManagedDisplays: () => makeDisplays(),
+        listWindows: () => windows,
+        applyBatch: (placements) => {
+          for (const p of placements) rects.set(p.hwnd, { ...p.rect })
+          return { applied: placements.map((p) => p.hwnd), failed: [] }
+        },
+        getWorkArea: (id) => (id === LEFT_ID ? LEFT_AREA : PRIMARY_AREA),
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: (displayId) => {
+          pinnedDisplays.push(displayId)
+        },
+        getDesktopHwnd: () => null,
+        // 故意打乱 getDesktopHwnds 顺序以验证 resolveDesktopDisplayId 直接映射优先
+        getDesktopHwnds: () => ['desk-left', 'desk-primary'],
+        resolveDesktopDisplayId: (hwnd) =>
+          hwnd === 'desk-left' ? LEFT_ID : hwnd === 'desk-primary' ? PRIMARY_ID : null,
+        focusWindow: () => true,
+      })
+
+      wm.relayout('startup')
+      const tiledP1 = { ...rects.get('p1')! }
+      const tiledP2 = { ...rects.get('p2')! }
+      expect(tiledP1.w).toBeLessThan(PRIMARY_AREA.w - 200)
+
+      // Win+M 将 p1 放大为居中大浮窗
+      wm.handleWinEvent({ type: 'win-foreground', hwnd: 'p1' })
+      expect(wm.toggleMaximizeActive()).toBe(true)
+      expect(rects.get('p1')!.w).toBeGreaterThan(tiledP1.w)
+
+      // 跨过 suppressUntil 后鼠标点击另一平铺窗口 p2 -> p1 自动退出浮窗最大化回到原平铺槽位
+      vi.advanceTimersByTime(300)
+      wm.handleWinEvent({ type: 'win-foreground', hwnd: 'p2' })
+      expect(rects.get('p1')).toEqual(tiledP1)
+      expect(rects.get('p2')).toEqual(tiledP2)
+
+      // 再次放大 p2，随后通过 Spotlight / Dock 调用 activateWindow('p1') -> p2 自动还原
+      expect(wm.toggleMaximizeActive()).toBe(true)
+      expect(rects.get('p2')!.w).toBeGreaterThan(tiledP2.w)
+      expect(wm.activateWindow('p1')).toBe(true)
+      expect(rects.get('p2')).toEqual(tiledP2)
+
+      // 验证桌面窗口句柄直接按 resolveDesktopDisplayId 锁定目标屏到底层
+      wm.handleWinEvent({ type: 'win-foreground', hwnd: 'desk-left' })
+      expect(pinnedDisplays).toEqual([LEFT_ID])
+
+      wm.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

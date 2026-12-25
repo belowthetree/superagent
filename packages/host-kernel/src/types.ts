@@ -266,6 +266,10 @@ export interface HostRuntimeDeps {
   nativeHookPath?: string
   isSmokeTest?: boolean
   isLivenessTest?: boolean
+  /** 显式禁用对宿主机真实 Win32 窗口/任务栏/AppBar 的修改操作（Vitest 单测环境默认自动禁用）。 */
+  disableWin32Mutations?: boolean
+  /** 在测试环境中显式放行真实 Win32 修改操作（默认 false）。 */
+  allowWin32Mutations?: boolean
   isPanicActive?: () => boolean
   topbarHeight?: number
   hostVersion?: string
@@ -290,7 +294,7 @@ export interface HostRuntimeDeps {
     opts?: { focus?: boolean }
   ) => void
   getActiveOverlayView?: () => 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
-  toggleEditMode?: () => void
+  toggleEditMode?: (displayId?: string) => void
   openRecovery?: (snapshot: RecoverySnapshot) => void
   getRecoverySnapshot?: () => RecoverySnapshot | null
   rebootHost?: () => Promise<void>
@@ -312,6 +316,7 @@ export interface HostRuntimeDeps {
   getDisplayMetrics?: (displayId?: string) => { bounds: SimpleRect; scaleFactor: number } | null
   getManagedDisplays?: () => DisplayMetrics[]
   getDesktopHwnds?: () => string[]
+  resolveDesktopDisplayId?: (hwnd: string) => string | null
   getFocusedShellDisplayId?: () => string | null
   getActiveDisplayId?: (target?: ActiveOverlayTarget) => string | null
   getMonitorsConfig?: () => MonitorsConfig

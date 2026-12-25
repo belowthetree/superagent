@@ -144,7 +144,14 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       null
     : null
   const isPrimaryDesktop = !currentDisplay || currentDisplay.isPrimary
-  const store = useCompositorStore(rpc, { isPrimaryDesktop })
+  const isPrimaryDesktopRef = useRef(isPrimaryDesktop)
+  isPrimaryDesktopRef.current = isPrimaryDesktop
+  const store = useCompositorStore(rpc, {
+    isPrimaryDesktop,
+    currentDisplay,
+    displays,
+    displayIdHint: hashParams.displayId,
+  })
   const slots = useShellPluginSlots(rpc)
   const wallpaperCfg = slots.getConfig('wallpaper')
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
@@ -224,6 +231,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         setHealthOpen(true)
       }),
       rpc.on('shell:cycle-theme', () => {
+        if (!isPrimaryDesktopRef.current) return
         store.cycleTheme()
       }),
       rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (st) => {
@@ -331,9 +339,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }
 
   const handleToggleAttach = async () => {
-    const next = attachStatus.attached
-      ? await rpc.invoke<DesktopAttachStatus>('os.detachDesktop')
-      : await rpc.invoke<DesktopAttachStatus>('os.attachDesktop')
+    const targetMode = attachStatus.mode === 'workerw-sibling' || attachStatus.mode === 'workerw-child' || attachStatus.mode === 'macos-desktop-level'
+      ? 'bottom-lock'
+      : 'workerw'
+    const next = await rpc.invoke<DesktopAttachStatus>('wm.setDesktopLayerMode', targetMode)
     if (next) setAttachStatus(next)
   }
 
@@ -817,7 +826,13 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => p && setActiveLlm(p)),
       rpc.on<AgentStatusSummary>('agent:status', (s) => s && setAgentStatus(s)),
       rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => Array.isArray(list) && setPlugins(list)),
-      rpc.on('shell:toggle-edit', () => setEditMode((v) => !v)),
+      rpc.on<{ displayId?: string } | undefined>('shell:toggle-edit', (ev) => {
+        if (ev?.displayId && hashParams.displayId && ev.displayId !== hashParams.displayId) {
+          setEditMode(false)
+          return
+        }
+        setEditMode((v) => !v)
+      }),
       rpc.on('host:rebooted', refreshTopBarMeta),
     ]
     return () => {
@@ -898,7 +913,9 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           void rpc.invoke('shell.toggleOverlay', 'agent', { initialTab: 'settings' })
         }
         onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
-        onToggleEditMode={() => void rpc.invoke('shell.toggleEditMode')}
+        onToggleEditMode={() =>
+          void rpc.invoke('shell.toggleEditMode', currentDisplay?.id ?? hashParams.displayId)
+        }
         onCycleTheme={() => void rpc.invoke('shell.cycleTheme')}
         onToggleAttachDesktop={() => {
           void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer').then((s) => s && setAttachStatus(s))
@@ -1337,9 +1354,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             void rpc.invoke('shell.openHealth')
           }}
           onAttachToggle={() => {
-            void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((st) => {
-              void rpc.invoke(st.attached ? 'os.detachDesktop' : 'os.attachDesktop')
-            })
+            void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer')
           }}
           onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
           onSetTilingMode={() => void rpc.invoke('wm.setMode', 'tiling')}

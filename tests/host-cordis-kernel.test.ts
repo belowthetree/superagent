@@ -7,10 +7,12 @@ import {
   ConfigPatchService,
   IpcGatewayService,
   JitCompilerService,
+  OSBridgeService,
   PluginProtocolService,
   SandboxHostService,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
+import { DEFAULT_SCENE_GRAPH, type DesktopLayerMode } from '@superagent/shared'
 
 const tempDirs: string[] = []
 
@@ -208,6 +210,66 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
     await sandboxHost.syncEnabledFromConfig()
     expect(sandboxHost.getPlugin('builtin.clock-note')?.enabled).toBe(true)
     expect(sandboxHost.getPlugin('builtin.clock-note')?.status).toBe('active')
+
+    await ctx.fiber.dispose()
+  })
+
+  it('serializes concurrent saveScene calls without leftover .tmp files and routes os.attachDesktop through setDesktopLayerMode', async () => {
+    const env = await makeTempEnv()
+    const layerCalls: DesktopLayerMode[] = []
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: env.userdataDir,
+      repoRoot: env.userdataDir,
+      sharedRuntimeDir: env.sharedRuntimeDir,
+      setDesktopLayerMode: async (mode) => {
+        layerCalls.push(mode)
+        return {
+          supported: true,
+          attached: mode !== 'detached',
+          mode: mode === 'workerw' ? 'workerw-child' : mode,
+          message: `layer:${mode}`,
+        }
+      },
+    } satisfies HostRuntimeDeps)
+    const gw = new IpcGatewayService(ctx)
+    const cfg = new ConfigPatchService(ctx)
+    new OSBridgeService(ctx)
+
+    // 并发触发多次 saveScene：队列必须严格串行完成，且不得遗留任何 .tmp 文件
+    const writes = Array.from({ length: 8 }, (_, idx) =>
+      cfg.saveScene({
+        ...DEFAULT_SCENE_GRAPH,
+        nodes: [
+          {
+            id: `n-${idx}`,
+            pluginId: 'builtin.clock-note',
+            x: 20 + idx * 10,
+            y: 60,
+            w: 300,
+            h: 200,
+            zIndex: 1,
+            frameless: false,
+            locked: false,
+            visible: true,
+            props: {},
+          },
+        ],
+      })
+    )
+    await Promise.all(writes)
+
+    const finalScene = await cfg.loadScene()
+    expect(finalScene.nodes.map((n) => n.id)).toEqual(['n-7'])
+    const files = await fs.readdir(env.userdataDir)
+    expect(files.filter((f) => f.endsWith('.tmp'))).toEqual([])
+
+    // os.attachDesktop / os.detachDesktop 统一委托给宿主 setDesktopLayerMode 状态机
+    const attached = await gw.invokeLocal('os.attachDesktop', [])
+    expect(attached).toMatchObject({ mode: 'workerw-child', attached: true })
+    const detached = await gw.invokeLocal('os.detachDesktop', [])
+    expect(detached).toMatchObject({ mode: 'bottom-lock', attached: true })
+    expect(layerCalls).toEqual(['workerw', 'bottom-lock'])
 
     await ctx.fiber.dispose()
   })

@@ -3,12 +3,14 @@ import {
   DEFAULT_SCENE_GRAPH,
   SCENE_VERSION,
   THEME_PRESETS,
-  computeTilingRects,
+  applyCanvasLayoutModeForDisplay,
   extractDefaultProps,
   findFreeRect,
+  resolveNodeEffectiveDisplay,
   snapRectToGrid,
   type CanvasLayoutMode,
   type DeskPluginManifest,
+  type DisplayMetrics,
   type PluginRect,
   type PluginRuntimeState,
   type SceneGraph,
@@ -51,11 +53,22 @@ function migrateCanvasScene(scene: SceneGraph, plugins: PluginRuntimeState[]): S
 
 export function useCompositorStore(
   rpc: HostRpcService,
-  options?: { isPrimaryDesktop?: boolean }
+  options?: {
+    isPrimaryDesktop?: boolean
+    currentDisplay?: DisplayMetrics | null
+    displays?: readonly DisplayMetrics[]
+    displayIdHint?: string
+  }
 ) {
   const isPrimaryDesktop = options?.isPrimaryDesktop ?? true
   const isPrimaryDesktopRef = useRef(isPrimaryDesktop)
   isPrimaryDesktopRef.current = isPrimaryDesktop
+  const currentDisplayRef = useRef<DisplayMetrics | null>(options?.currentDisplay ?? null)
+  currentDisplayRef.current = options?.currentDisplay ?? null
+  const displaysRef = useRef<readonly DisplayMetrics[]>(options?.displays ?? [])
+  displaysRef.current = options?.displays ?? []
+  const displayIdHintRef = useRef<string | undefined>(options?.displayIdHint)
+  displayIdHintRef.current = options?.displayIdHint
   const [scene, setScene] = useState<SceneGraph>(DEFAULT_SCENE_GRAPH)
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
   const [editMode, setEditMode] = useState(false)
@@ -118,15 +131,17 @@ export function useCompositorStore(
         const scene = migrateCanvasScene(loadedScene, Array.isArray(loadedPlugins) ? loadedPlugins : [])
         sceneRef.current = scene
         setScene(scene)
-        if (scene !== loadedScene) scheduleSave(scene)
         applyThemeToDocument(scene.theme, { animate: false })
-        void rpc.invoke('shell.syncTheme', scene.theme).catch(() => undefined)
-        void rpc
-          .invoke(
-            'shell.syncOccupiedRects',
-            scene.nodes.map((n) => ({ id: n.id, rect: { x: n.x, y: n.y, w: n.w, h: n.h } }))
-          )
-          .catch(() => undefined)
+        if (isPrimaryDesktopRef.current) {
+          if (scene !== loadedScene) scheduleSave(scene)
+          void rpc.invoke('shell.syncTheme', scene.theme).catch(() => undefined)
+          void rpc
+            .invoke(
+              'shell.syncOccupiedRects',
+              scene.nodes.map((n) => ({ id: n.id, rect: { x: n.x, y: n.y, w: n.w, h: n.h } }))
+            )
+            .catch(() => undefined)
+        }
       }
       if (Array.isArray(loadedPlugins)) {
         setPlugins(loadedPlugins)
@@ -144,16 +159,23 @@ export function useCompositorStore(
         if (Array.isArray(next)) setPlugins(next)
       }),
       rpc.on<{ pluginId: string }>('sandbox:plugin-destroyed', ({ pluginId }) => {
-        mutateScene((prev) => ({
-          ...prev,
-          nodes: prev.nodes.filter((n) => n.pluginId !== pluginId),
-        }))
         setSelectedNodeId((cur) => {
           const match = sceneRef.current.nodes.find((n) => n.id === cur)
           return match?.pluginId === pluginId ? null : cur
         })
+        if (!isPrimaryDesktopRef.current) return
+        mutateScene((prev) => ({
+          ...prev,
+          nodes: prev.nodes.filter((n) => n.pluginId !== pluginId),
+        }))
       }),
-      rpc.on('shell:toggle-edit', () => {
+      rpc.on<{ displayId?: string } | undefined>('shell:toggle-edit', (ev) => {
+        const targetId = ev?.displayId
+        const myId = currentDisplayRef.current?.id ?? displayIdHintRef.current
+        if (targetId && myId && displaysRef.current.length > 1 && targetId !== myId) {
+          setEditMode(false)
+          return
+        }
         setEditMode((v) => !v)
       }),
       rpc.on<SceneGraph>('scene:updated', (updated) => {
@@ -292,18 +314,41 @@ export function useCompositorStore(
     (manifest: DeskPluginManifest) => {
       if (manifest.mountMode === 'edge-dock') return
       mutateScene((prev) => {
+        const targetDisplay = currentDisplayRef.current
+        const allDisplays = displaysRef.current
+        const multiDisplay = Boolean(targetDisplay && allDisplays.length > 1)
+        const targetDisplayKey =
+          targetDisplay && !targetDisplay.isPrimary ? targetDisplay.displayKey : undefined
         const existing = prev.nodes.find((n) => n.pluginId === manifest.id)
         if (existing) {
           return {
             ...prev,
-            nodes: prev.nodes.map((n) => (n.id === existing.id ? { ...n, visible: true } : n)),
+            nodes: prev.nodes.map((n) =>
+              n.id === existing.id
+                ? {
+                    ...n,
+                    visible: true,
+                    ...(targetDisplayKey ? { displayKey: targetDisplayKey } : {}),
+                  }
+                : n
+            ),
           }
         }
+        const sameDisplayRects = prev.nodes
+          .filter(
+            (n) =>
+              n.visible &&
+              (!multiDisplay || resolveNodeEffectiveDisplay(n, allDisplays)?.id === targetDisplay!.id)
+          )
+          .map((n) => ({ x: n.x, y: n.y, w: n.w, h: n.h }))
+        const viewport = targetDisplay
+          ? { w: targetDisplay.boundsDip.w, h: targetDisplay.boundsDip.h }
+          : { w: window.innerWidth, h: window.innerHeight }
         const free = findFreeRect(
-          prev.nodes.map((n) => ({ x: n.x, y: n.y, w: n.w, h: n.h })),
+          sameDisplayRects,
           manifest.defaultRect.w,
           manifest.defaultRect.h,
-          { w: window.innerWidth, h: window.innerHeight }
+          viewport
         )
         const maxZ = prev.nodes.reduce((m, n) => Math.max(m, n.zIndex), 0)
         return {
@@ -322,6 +367,7 @@ export function useCompositorStore(
               locked: false,
               visible: true,
               props: extractDefaultProps(manifest.propsSchema),
+              ...(targetDisplayKey ? { displayKey: targetDisplayKey } : {}),
             },
           ],
         }
@@ -333,32 +379,17 @@ export function useCompositorStore(
   const setLayoutMode = useCallback(
     (mode: CanvasLayoutMode) => {
       mutateScene((prev) => {
-        const viewport = { w: window.innerWidth, h: window.innerHeight }
-        if (mode === 'tiling') {
-          const tiled = computeTilingRects(
-            prev.nodes.filter((n) => n.visible).map((n) => n.id),
-            viewport,
-            prev.grid.topInset,
-            prev.grid.gap,
-            prev.grid.marginX
-          )
-          return {
-            ...prev,
-            layoutMode: mode,
-            nodes: prev.nodes.map((n) => (tiled[n.id] ? { ...n, ...tiled[n.id] } : n)),
-          }
-        }
-        if (mode === 'grid') {
-          return {
-            ...prev,
-            layoutMode: mode,
-            nodes: prev.nodes.map((n) => ({
-              ...n,
-              ...snapRectToGrid({ x: n.x, y: n.y, w: n.w, h: n.h }, prev.grid, viewport),
-            })),
-          }
-        }
-        return { ...prev, layoutMode: mode }
+        const targetDisplay = currentDisplayRef.current
+        const viewport = targetDisplay
+          ? { w: targetDisplay.boundsDip.w, h: targetDisplay.boundsDip.h }
+          : { w: window.innerWidth, h: window.innerHeight }
+        return applyCanvasLayoutModeForDisplay(
+          prev,
+          mode,
+          viewport,
+          targetDisplay,
+          displaysRef.current
+        )
       })
     },
     [mutateScene]

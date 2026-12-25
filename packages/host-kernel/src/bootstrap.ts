@@ -2136,6 +2136,7 @@ async function applyShellTaskbarMode(
             syncTopbarAppBar(bundle, false)
           } else {
             curOsb?.enforceTopAppBarBounds(win, bundle.displayId)
+            hostCtx.get('edgeDock')?.raiseAboveTopbar(bundle.displayId)
           }
         }
       }
@@ -2147,6 +2148,14 @@ async function applyShellTaskbarMode(
     }, 180)
   }
   return status
+}
+
+function broadcastToggleEditMode(displayId?: string): void {
+  const targetId =
+    displayId && shellBundles.has(displayId)
+      ? displayId
+      : resolveActiveOverlayDisplayId()
+  hostCtx?.get('gateway')?.broadcast('shell:toggle-edit', { displayId: targetId })
 }
 
 function createHostDeps(): HostRuntimeDeps {
@@ -2215,8 +2224,8 @@ function createHostDeps(): HostRuntimeDeps {
     getAllWindows,
     toggleOverlayView,
     getActiveOverlayView: () => activeOverlayView,
-    toggleEditMode: () => {
-      hostCtx?.get('gateway')?.broadcast('shell:toggle-edit', {})
+    toggleEditMode: (displayId?: string) => {
+      broadcastToggleEditMode(displayId)
     },
     openRecovery: (snap) => openRecoveryWindow(snap),
     getRecoverySnapshot: () => lastRecoverySnapshot,
@@ -2264,6 +2273,17 @@ function createHostDeps(): HostRuntimeDeps {
         if (hwnd) out.push(hwnd)
       }
       return out
+    },
+    resolveDesktopDisplayId: (hwnd: string) => {
+      if (!hwnd) return null
+      const osb = hostCtx?.get('osBridge')
+      if (!osb) return null
+      for (const bundle of shellBundles.values()) {
+        const win = bundle.desktopWindow
+        if (!win || win.isDestroyed()) continue
+        if (osb.getWindowHandleString(win) === hwnd) return bundle.displayId
+      }
+      return null
     },
     getFocusedShellDisplayId,
     getActiveDisplayId: (target?: ActiveOverlayTarget) => resolveActiveOverlayDisplayId(target),
@@ -2441,8 +2461,8 @@ async function bootHostKernel(): Promise<Context> {
       return true
     }
   )
-  gateway.expose('shell.toggleEditMode', () => {
-    gateway.broadcast('shell:toggle-edit', {})
+  gateway.expose('shell.toggleEditMode', (displayId?: string) => {
+    broadcastToggleEditMode(displayId)
     return true
   })
   gateway.expose('shell.openHealth', () => {
@@ -2504,7 +2524,7 @@ async function bootHostKernel(): Promise<Context> {
     })
   }
   osBridge.registerHotkey('Alt+E', () => {
-    gateway.broadcast('shell:toggle-edit', {})
+    broadcastToggleEditMode()
   })
   osBridge.registerHotkey('Alt+A', () => {
     toggleOverlayView('agent')
@@ -2549,6 +2569,7 @@ async function bootHostKernel(): Promise<Context> {
           TOPBAR_HEIGHT,
           { displayId: display.id, boundsPx: display.boundsPx }
         )
+        edgeDock.raiseAboveTopbar(bundle.displayId)
       }
     }
   }
@@ -2758,7 +2779,7 @@ function refreshTrayMenu(): void {
       },
       {
         label: '编辑桌面布局 (Alt+E)',
-        click: () => hostCtx?.get('gateway')?.broadcast('shell:toggle-edit', {}),
+        click: () => broadcastToggleEditMode(),
       },
       { type: 'separator' },
       {
@@ -2828,13 +2849,20 @@ function refreshTrayMenu(): void {
       {
         label: '挂载/脱离系统壁纸层',
         click: () => {
+          const setLayerMode = hostCtx?.get('hostDeps')?.setDesktopLayerMode
+          if (setLayerMode) {
+            const nextMode: DesktopLayerMode =
+              desktopLayerMode === 'workerw' ? 'bottom-lock' : 'workerw'
+            void setLayerMode(nextMode)
+            return
+          }
           const osb = hostCtx?.get('osBridge')
           if (!osb) return
           const bundles = [...shellBundles.values()].filter(
             (b) => b.desktopWindow && !b.desktopWindow.isDestroyed()
           )
           if (bundles.length === 0) return
-          if (osb.getDesktopAttachStatus().attached) {
+          if (osb.getDesktopAttachStatus().attached && desktopLayerMode === 'workerw') {
             for (const bundle of bundles) {
               if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
                 osb.detachFromDesktop(bundle.desktopWindow)

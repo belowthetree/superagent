@@ -308,6 +308,16 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
     new JitCompilerService(ctx)
     new SandboxHostService(ctx)
     const osBridge = new OSBridgeService(ctx)
+    vi.spyOn(osBridge, 'listOpenWindows').mockReturnValue([])
+    vi.spyOn(osBridge, 'applyWindowRectsBatch').mockImplementation((placements) => ({
+      applied: placements.map((p) => p.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'applyWindowStackBatch').mockImplementation((placements) => ({
+      applied: placements.map((p) => p.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'focusWindow').mockReturnValue(true)
     new InspectHostService(ctx)
     await registerBuiltinHostPlugins(ctx)
 
@@ -388,6 +398,16 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
     new JitCompilerService(ctx)
     new SandboxHostService(ctx)
     const osBridge = new OSBridgeService(ctx)
+    vi.spyOn(osBridge, 'listOpenWindows').mockReturnValue([])
+    vi.spyOn(osBridge, 'applyWindowRectsBatch').mockImplementation((placements) => ({
+      applied: placements.map((p) => p.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'applyWindowStackBatch').mockImplementation((placements) => ({
+      applied: placements.map((p) => p.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'focusWindow').mockReturnValue(true)
     new InspectHostService(ctx)
     await registerBuiltinHostPlugins(ctx)
 

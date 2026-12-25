@@ -5,6 +5,7 @@ import {
   SCENE_VERSION,
   SceneGraphSchema,
   THEME_PRESETS,
+  applyCanvasLayoutModeForDisplay,
   computeTilingRects,
   extractDefaultProps,
   filterNodesForDisplay,
@@ -340,5 +341,100 @@ describe('shared contracts & scene layout algorithms', () => {
       (r) => free.x < r.x + r.w && free.x + free.w > r.x && free.y < r.y + r.h && free.y + free.h > r.y
     )
     expect(overlaps).toBe(false)
+  })
+
+  it('isolates canvas tiling/grid layout changes to the target display without mutating other displays', () => {
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'PRIMARY-2560x1440',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 2560, h: 1440 },
+      workAreaDip: { x: 0, y: 40, w: 2560, h: 1400 },
+      boundsPx: { x: 0, y: 0, w: 2560, h: 1440 },
+      workAreaPx: { x: 0, y: 40, w: 2560, h: 1400 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'SECONDARY-1920x1080',
+      isPrimary: false,
+      boundsDip: { x: 2560, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 2560, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 2560, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 2560, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const displays = [primary, secondary]
+
+    const initialScene = {
+      ...DEFAULT_SCENE_GRAPH,
+      nodes: [
+        {
+          id: 'p-1',
+          pluginId: 'builtin.clock-note',
+          x: 33,
+          y: 77,
+          w: 310,
+          h: 215,
+          zIndex: 1,
+          frameless: false,
+          locked: false,
+          visible: true,
+          props: {},
+        },
+        {
+          id: 'p-2',
+          pluginId: 'builtin.tier2-monitor',
+          x: 380,
+          y: 95,
+          w: 340,
+          h: 240,
+          zIndex: 2,
+          frameless: false,
+          locked: false,
+          visible: true,
+          props: {},
+        },
+        {
+          id: 's-1',
+          pluginId: 'ai.widget.sec-note',
+          displayKey: secondary.displayKey,
+          x: 111,
+          y: 123,
+          w: 295,
+          h: 195,
+          zIndex: 1,
+          frameless: false,
+          locked: false,
+          visible: true,
+          props: {},
+        },
+      ],
+    }
+
+    // 在主屏执行画布平铺：仅主屏 p-1 / p-2 重排，副屏 s-1 坐标与尺寸纹丝不动
+    const tiledPrimary = applyCanvasLayoutModeForDisplay(
+      initialScene,
+      'tiling',
+      { w: 2560, h: 1440 },
+      primary,
+      displays
+    )
+    const secAfterPrimaryTile = tiledPrimary.nodes.find((n) => n.id === 's-1')!
+    expect(secAfterPrimaryTile).toEqual(initialScene.nodes[2])
+    expect(tiledPrimary.nodes.find((n) => n.id === 'p-1')!.w).toBeGreaterThan(800)
+
+    // 在副屏执行网格吸附：仅副屏 s-1 对齐网格，主屏节点保持原状
+    const griddedSecondary = applyCanvasLayoutModeForDisplay(
+      tiledPrimary,
+      'grid',
+      { w: 1920, h: 1080 },
+      secondary,
+      displays
+    )
+    expect(griddedSecondary.nodes.find((n) => n.id === 'p-1')).toEqual(
+      tiledPrimary.nodes.find((n) => n.id === 'p-1')
+    )
+    expect(griddedSecondary.nodes.find((n) => n.id === 's-1')).not.toEqual(initialScene.nodes[2])
   })
 })

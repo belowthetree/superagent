@@ -254,6 +254,8 @@ describe('Native Win32 WH_KEYBOARD_LL helper (sa-key-hook.exe)', () => {
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
       })
+      // 立即暂停所有全局按键拦截开关，防止单测运行瞬间吞掉用户真实按键
+      child.stdin.write('pause\nwind-pause\nwintap-pause\ntiling-pause\nwinarrow-pause\nwine-pause\n')
 
       let out = ''
       const ready = await new Promise<boolean>((resolve) => {

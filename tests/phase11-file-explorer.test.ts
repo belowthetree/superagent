@@ -383,6 +383,16 @@ describe('Phase 11.1/11.2: FileExplorerService & Win+E mode gating', () => {
     new IpcGatewayService(ctx)
     const configPatch = new ConfigPatchService(ctx)
     const osBridge = new OSBridgeService(ctx)
+    vi.spyOn(osBridge, 'listOpenWindows').mockReturnValue([])
+    vi.spyOn(osBridge, 'applyWindowRectsBatch').mockImplementation((placements) => ({
+      applied: placements.map((p) => p.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'applyWindowStackBatch').mockImplementation((placements) => ({
+      applied: placements.map((p) => p.hwnd),
+      failed: [],
+    }))
+    vi.spyOn(osBridge, 'focusWindow').mockReturnValue(true)
     new FileExplorerService(ctx)
     const wm = new WindowManagerService(ctx, { initialMode: 'agent-deck' })
 
