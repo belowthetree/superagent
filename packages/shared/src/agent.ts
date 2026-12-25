@@ -69,8 +69,8 @@ export interface AgentRoleBinding {
   providerKind: 'llm' | 'acp'
   modelId: string
   /**
-   * Thinking effort for this role: a `REASONING_EFFORT_OPTIONS` id or an option id reported
-   * by an ACP agent. Unset / `'default'` means "model default".
+   * 该角色的思考强度：`REASONING_EFFORT_OPTIONS` 的 id 或由 ACP 代理报告的选项 id。
+   * 未设置 / `'default'` 表示“跟随模型默认”。
    */
   reasoningEffort?: string
 }
@@ -186,7 +186,7 @@ export interface AgentSessionMessage {
   runtimeId?: string
   model?: string
   createdAt: number
-  /** For `kind: 'summary'`, index (inclusive) in `session.messages` covered by this checkpoint. */
+  /** 当 `kind: 'summary'` 时，表示此检查点所覆盖的 `session.messages` 结束索引（含）。 */
   summarizedThroughIndex?: number
 }
 
@@ -368,7 +368,7 @@ function sliceUtf8Bytes(text: string, maxBytes: number): string {
   if (maxBytes <= 0) return ''
   const bytes = textEncoder.encode(text)
   if (bytes.byteLength <= maxBytes) return text
-  // Trim backward if slicing lands inside a multi-byte UTF-8 character sequence.
+  // 若截断位置落在多字节 UTF-8 字符序列内部，则向前回退。
   let end = maxBytes
   while (end > 0 && (bytes[end] & 0xc0) === 0x80) {
     end -= 1
@@ -377,8 +377,8 @@ function sliceUtf8Bytes(text: string, maxBytes: number): string {
 }
 
 /**
- * Truncates tool output so no single tool response exceeds `maxBytes` UTF-8 bytes
- * (default 16 KB), preventing context-window blowups.
+ * 截断工具输出，确保单次工具响应不超过 `maxBytes` 个 UTF-8 字节（默认 16 KB），
+ * 避免上下文窗口溢出。
  */
 export function truncateToolOutput(
   value: unknown,
@@ -422,7 +422,7 @@ export function truncateToolOutput(
 }
 
 /**
- * Replaces `${ENV_VAR}` placeholders using the supplied environment map.
+ * 使用传入的环境变量映射替换 `${ENV_VAR}` 占位符。
  */
 export function expandEnvPlaceholders(
   input: string,
@@ -452,7 +452,7 @@ function normalizeForCanonicalJson(value: unknown, seen = new WeakSet<object>())
 }
 
 /**
- * Produces deterministic sorted-key JSON for anti-loop duplicate tool-call detection.
+ * 生成按字段名排序的确定性 JSON，用于防死循环的重复工具调用检测。
  */
 export function canonicalizeToolArgs(args: unknown): string {
   try {

@@ -60,13 +60,13 @@ class FakeWebContents {
     this.destroyed = true
   }
   forcefullyCrashRenderer(): void {
-    // no-op
+    // 空操作
   }
   send(): void {
-    // no-op
+    // 空操作
   }
   on(): void {
-    // no-op
+    // 空操作
   }
   loadURL(): Promise<void> {
     return Promise.resolve()
@@ -114,13 +114,13 @@ async function setupTier2Env() {
       viewInstances.push(this)
     }
     setBackgroundColor(_color: string): void {
-      // no-op
+      // 空操作
     }
     setVisible(_visible: boolean): void {
-      // no-op
+      // 空操作
     }
     setBounds(_bounds: Electron.Rectangle): void {
-      // no-op
+      // 空操作
     }
   }
 
@@ -180,17 +180,17 @@ describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', 
       source: 'dynamic',
     })
 
-    // Infinite loop inside node:vm stops cleanly via timeout
+    // node:vm 内的死循环会通过超时机制安全终止
     const hangRes = await sandboxHost.runTier1HostScript('test.vm-plugin', 'while (true) {}', 120)
     expect(hangRes.ok).toBe(false)
     expect(hangRes.error).toMatch(/timed out/i)
 
-    // Permission check blocks undeclared clipboard.read
+    // 权限校验阻止未声明的 clipboard.read
     await expect(
       sandboxHost.handlePluginCall('test.vm-plugin', 'clipboard.readText', [])
     ).rejects.toThrow(/Permission denied/)
 
-    // Storage works strictly namespaced to pluginId
+    // 存储严格按 pluginId 命名空间隔离
     await sandboxHost.handlePluginCall('test.vm-plugin', 'storage.set', ['counter', 42])
     expect(await sandboxHost.handlePluginCall('test.vm-plugin', 'storage.get', ['counter'])).toBe(42)
 
@@ -226,7 +226,7 @@ describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', 
     expect(events).toContain('test.tier2-hang')
     expect(sandboxHost.getPlugin('test.tier2-hang')?.status).toBe('circuit-broken')
 
-    // Restart restores active state
+    // 重启后恢复 active 状态
     await sandboxHost.restartPlugin('test.tier2-hang')
     expect(sandboxHost.getPlugin('test.tier2-hang')?.status).toBe('active')
 
@@ -261,7 +261,7 @@ describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', 
     expect(imported.manifest.id).toBe('test.export-me')
     expect(imported.status).toBe('active')
 
-    // Tampered checksum rejected
+    // 拒绝校验和被篡改的包
     const badPkg = { ...pkg, sourceTsx: 'export default () => <div>hacked</div>;' }
     await expect(sandboxHost.importDeskp(JSON.stringify(badPkg))).rejects.toThrow(/SHA-256/)
 

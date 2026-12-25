@@ -21,25 +21,25 @@ export * from './plugin-clock-note'
 export * from './plugin-tier2-demo'
 
 /**
- * Registers all official builtin host-side Cordis plugins & Tier 1/2 example widgets,
- * honoring enable/disable flags from `desk.bundle.yml` + `desk.patch.yml`.
+ * 注册所有官方内置宿主端 Cordis 插件及 Tier 1/2 示例挂件，
+ * 并遵循 `desk.bundle.yml` 与 `desk.patch.yml` 中的启用/禁用配置。
  */
 export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
   const merged = await ctx.configPatch.getMerged()
 
-  // Capability seam provider: ctx.llm
+  // 能力接缝提供者：ctx.llm
   if (merged.plugins['plugin-llm-router']?.enabled ?? true) {
     const llm = new LlmRouterService(ctx)
     void llm
   }
 
-  // Unified Desktop Agent: ctx.agent (requires ctx.llm)
+  // 统一桌面智体：ctx.agent（依赖 ctx.llm）
   if ((merged.plugins['plugin-agent']?.enabled ?? true) && Boolean(ctx.get('llm'))) {
     const agent = new AgentService(ctx)
     void agent
   }
 
-  // Window Manager plugin: ctx.wm (requires ctx.osBridge)
+  // 窗口管理器插件：ctx.wm（依赖 ctx.osBridge）
   if ((merged.plugins['plugin-window-manager']?.enabled ?? true) && Boolean(ctx.get('osBridge'))) {
     const wm = new WindowManagerService(ctx, {
       initialMode: merged.windowLayoutMode,
@@ -51,13 +51,13 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
     void wm
   }
 
-  // Window Switcher plugin: ctx.switcher (requires ctx.osBridge)
+  // 窗口切换器插件：ctx.switcher（依赖 ctx.osBridge）
   if ((merged.plugins['plugin-window-switcher']?.enabled ?? true) && Boolean(ctx.get('osBridge'))) {
     const switcher = new WindowSwitcherService(ctx)
     void switcher
   }
 
-  // Register official Tier 1 widget (compiled through JIT esbuild + served via plugin://)
+  // 注册官方 Tier 1 挂件（经由 JIT esbuild 编译并通过 plugin:// 协议提供）
   await ctx.sandboxHost.registerPlugin({
     manifest: CLOCK_NOTE_MANIFEST,
     sourceTsx: CLOCK_NOTE_SOURCE_TSX,
@@ -65,7 +65,7 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
     enabled: merged.plugins[CLOCK_NOTE_MANIFEST.id]?.enabled ?? true,
   })
 
-  // Register official Tier 2 widget (WebContentsView + utilityProcess)
+  // 注册官方 Tier 2 挂件（WebContentsView + utilityProcess）
   await ctx.sandboxHost.registerPlugin({
     manifest: TIER2_DEMO_MANIFEST,
     sourceTsx: TIER2_DEMO_SOURCE_TSX,

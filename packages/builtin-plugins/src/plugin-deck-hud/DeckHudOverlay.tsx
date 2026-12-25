@@ -11,8 +11,8 @@ export interface DeckHudOverlayProps {
 }
 
 /**
- * Interactive bottom deck HUD rendered in DesktopApp's uncovered stage footer
- * (`showDeckHud` reserves 44px at the bottom of `stagePx` while in `deck` phase).
+ * 渲染在 DesktopApp 未被遮挡舞台底部的交互式 Deck 底栏 HUD
+ * （处于 `deck` 阶段时，`showDeckHud` 会在 `stagePx` 底部预留 44px）。
  */
 export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   deckState,

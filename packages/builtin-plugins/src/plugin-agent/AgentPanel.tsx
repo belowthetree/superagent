@@ -381,8 +381,8 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
 }
 
 /**
- * Pill switch (药丸开关) for the settings lists. Styling lives in `styles.css` (`.desk-switch`)
- * so it follows the theme tokens; this only wires state and accessibility.
+ * 用于设置列表的药丸开关组件。样式定义在 `styles.css`（`.desk-switch`）中，
+ * 以自动跟随主题 Token；此处仅绑定状态与无障碍属性。
  */
 const PillSwitch: React.FC<{
   checked: boolean
@@ -428,7 +428,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       const saved = Number(window.localStorage.getItem('sa.agent.sidebarWidth'))
       if (Number.isFinite(saved) && saved >= 220 && saved <= 380) return saved
     } catch {
-      // ignore storage errors
+      // 忽略存储错误
     }
     return 252
   })
@@ -474,7 +474,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null)
   const [editingMemoryText, setEditingMemoryText] = useState('')
 
-  // Unified "Add / Edit Provider" modal state (preset / custom API / local ACP)
+  // 统一的“添加/编辑提供商”弹窗状态（预设 / 自定义 API / 本地 ACP）
   const [modalMode, setModalMode] = useState<'preset' | 'custom-api' | 'acp' | null>(null)
   const [selectedPresetId, setSelectedPresetId] = useState<string>(THIRD_PARTY_PROVIDER_PRESETS[0].id)
   const [showApiKey, setShowApiKey] = useState(false)
@@ -495,7 +495,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   } | null>(null)
   const [providerMsg, setProviderMsg] = useState<string>('')
 
-  // ACP agent editor & test results state
+  // ACP 智能体编辑器与测试结果状态
   const [acpDraft, setAcpDraft] = useState<{
     id: string
     label: string
@@ -508,7 +508,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   } | null>(null)
   const [acpTestResults, setAcpTestResults] = useState<Record<string, AcpTestResult | 'testing'>>({})
 
-  // Agent role binding ("搜索智能体") state
+  // 智能体角色绑定（“搜索智能体”）状态
   const [searchAgentModels, setSearchAgentModels] = useState<ProviderModelsResponse | null>(null)
   const [loadingSearchModels, setLoadingSearchModels] = useState(false)
   const [agentSavedMsg, setAgentSavedMsg] = useState('')
@@ -539,7 +539,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   composerTargetRef.current = composerTarget
   reasoningEffortRef.current = reasoningEffort
 
-  /** True while the panel acts as the search agent: opened from Spotlight, target not overridden. */
+  /** 当面板作为搜索智能体运行时为 true：从 Spotlight 打开且目标未被手动覆盖。 */
   const isSearchRoleSession = useCallback(
     () => initialContext?.role === 'search' && !userOverrodeSearchRoleRef.current,
     [initialContext?.role]
@@ -653,7 +653,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
     if (isSearchRoleSession() && cfg?.agents?.searchAgent?.providerId) {
       setComposerTarget(cfg.agents.searchAgent)
-      // The pill edits the search agent's own binding, so it must show the binding's effort.
+      // 该药丸按钮编辑的是搜索智能体自身的绑定，因此必须显示该绑定的思考强度。
       setReasoningEffort(cfg.agents.searchAgent.reasoningEffort ?? 'default')
     } else if (!userSelectedTargetRef.current || !isCurEnabled) {
       setComposerTarget(pickFallbackTarget())
@@ -876,7 +876,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [rpc, activeDisplayId, isSearchRoleSession, loadSession, refreshSessions]
   )
 
-  // Handle context prefill from widget "魔改", HealthMonitor "AI 修复", TopBar "智体设置", or Spotlight Ctrl+Enter
+  // 处理来自挂件“魔改”、HealthMonitor“AI 修复”、TopBar“智体设置”或 Spotlight Ctrl+Enter 的上下文预填
   useEffect(() => {
     if (!initialContext) return
     const key = JSON.stringify(initialContext)
@@ -918,7 +918,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     scrollEndRef.current?.scrollIntoView({ block: 'end' })
   }, [activeSession?.messages.length, draft?.text, draft?.toolCalls.length, pendingApprovals.length])
 
-  // Auto-grow composer textarea height smoothly between 44px and 160px
+  // 将输入框高度平滑自适应在 44px 到 160px 之间
   useEffect(() => {
     const el = textareaRef.current
     if (!el) return
@@ -926,7 +926,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`
   }, [input, rightTab])
 
-  // Close reasoning effort popover on outside click
+  // 点击外部时关闭思考强度弹层
   useEffect(() => {
     if (!reasoningPopoverOpen) return
     const onMouseDown = (e: MouseEvent) => {
@@ -938,7 +938,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return () => document.removeEventListener('mousedown', onMouseDown)
   }, [reasoningPopoverOpen])
 
-  // Close approval policy popover on outside click
+  // 点击外部时关闭审批策略弹层
   useEffect(() => {
     if (!policyPopoverOpen) return
     const onMouseDown = (e: MouseEvent) => {
@@ -1040,8 +1040,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return REASONING_EFFORT_OPTIONS
   }, [composerTarget.providerKind, composerTarget.providerId, acpReasoningById])
 
-  // Load model-specific ACP reasoning options so the composer pill matches the active model
-  // (including search-role sessions opened from Spotlight).
+  // 加载特定模型对应的 ACP 思考强度选项，使输入框药丸按钮与当前模型匹配
+  // （包括从 Spotlight 打开的搜索角色会话）。
   useEffect(() => {
     if (composerTarget.providerKind !== 'acp') return
     const targetId = composerTarget.providerId
@@ -1103,7 +1103,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     try {
       window.localStorage.setItem('sa.agent.sidebarWidth', String(w))
     } catch {
-      // ignore
+      // 忽略
     }
   }, [])
 
@@ -1334,7 +1334,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           'agent.listModelsForProvider',
           binding.providerKind,
           binding.providerId,
-          // ACP agents report thought levels per model, so ask for the bound model's list.
+          // ACP 智能体按模型上报思考等级，因此需请求所绑定模型对应的列表。
           {
             ...(refresh ? { refresh: true } : {}),
             ...(binding.modelId ? { modelId: binding.modelId } : {}),
@@ -1400,7 +1400,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       providerKind: kind,
       providerId: id,
       modelId: fallbackModel,
-      // Option ids are provider-specific (ACP agents report their own), so start from the default.
+      // 选项 ID 因提供商而异（ACP 智能体会自行上报），因此先从默认值开始。
       reasoningEffort: 'default',
     }
     const res = await loadModelsForSearchBinding(nextBinding, false)
@@ -1423,7 +1423,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setReasoningEffort(finalBinding.reasoningEffort ?? 'default')
       }
       if (resolvedModel !== fallbackModel) {
-        // The thought-level list follows the model, and the first list was the fallback's.
+        // 思考等级列表跟随模型变化，首次获取的是回退模型的列表。
         void loadModelsForSearchBinding(finalBinding, false, true)
       }
       setAgentSavedMsg('已保存搜索智能体配置')
@@ -1443,7 +1443,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (isSearchRoleSession()) setComposerTarget(finalBinding)
       setAgentSavedMsg('已保存搜索智能体配置')
       setTimeout(() => setAgentSavedMsg(''), 2000)
-      // The thought-level list belongs to the model: reload it for the new one and reset stale effort if unsupported.
+      // 思考等级列表从属于具体模型：为新模型重新加载，若不支持原强度则重置为默认。
       const res = await loadModelsForSearchBinding(finalBinding, false, true)
       if (res) {
         const curEffort = finalBinding.reasoningEffort ?? 'default'
@@ -1588,7 +1588,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const panelBody = (
     <>
-        {/* Header */}
+        {/* 顶栏 */}
         <header
           className="h-12 shrink-0 flex items-center gap-2 px-3"
           style={{ borderBottom: '1px solid var(--desk-separator)' }}
@@ -1684,9 +1684,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           )}
         </header>
 
-        {/* Main 3-column body */}
+        {/* 主三栏内容区 */}
         <div className="flex-1 min-h-0 flex">
-          {/* Left: Paseo-style Workspace Session Sidebar */}
+          {/* 左侧：Paseo 风格的工作区会话侧栏 */}
           {drawerOpen && rightTab !== 'settings' && (
             <WorkspaceSidebar
               workspaces={workspaces}
@@ -1743,7 +1743,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             />
           )}
 
-          {/* Center: Settings Workspace OR Conversation + Approval + Composer */}
+          {/* 中间：设置工作区 或 对话 + 审批 + 输入框 */}
           {rightTab === 'settings' ? (
             <section className="flex-1 min-w-0 flex flex-col min-h-0">
               <div
@@ -2017,7 +2017,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   const availableModels = searchAgentModels?.models ?? []
                   const currentModelValue = searchAgentBinding?.modelId ?? ''
                   const hasModelInList = availableModels.some((m) => m.id === currentModelValue)
-                  // ACP agents report their own thinking-effort options; model APIs use the generic list.
+                  // ACP 智能体会上报自身的思考强度选项；模型 API 使用通用列表。
                   const effortOptions =
                     searchAgentModels?.reasoningOptions && searchAgentModels.reasoningOptions.length > 0
                       ? searchAgentModels.reasoningOptions
@@ -2055,8 +2055,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           </div>
                         </div>
 
-                        {/* Provider, model and thinking effort side by side: provider on the left,
-                            model stretching to the right, effort and refresh at the far end. */}
+                        {/* 提供商、模型与思考强度并排展示：左侧为提供商，
+                            中间模型自适应拉伸，最右侧为思考强度与刷新按钮。 */}
                         <div className="flex items-center gap-2 flex-1 min-w-[320px] flex-wrap">
                           <select
                             aria-label="搜索智能体提供商"
@@ -2497,7 +2497,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 })
               )}
 
-              {/* Live streaming draft */}
+              {/* 实时流式草稿 */}
               {draft && (
                 <div className="flex flex-col gap-1.5 items-start">
                   <div className="flex items-center gap-1.5 text-[10px]" style={{ color: 'var(--desk-accent)' }}>
@@ -2527,7 +2527,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 </div>
               )}
 
-              {/* Error banner with one-click fallback to builtin runtime */}
+              {/* 错误横幅，支持一键回退至内置运行时 */}
               {errorBanner && (
                 <div
                   className="p-3 rounded-xl text-[12px] flex items-center justify-between gap-3"
@@ -2562,7 +2562,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               <div ref={scrollEndRef} />
             </div>
 
-            {/* Inline Approval Cards */}
+            {/* 内联审批卡片 */}
             {visibleApprovals.length > 0 && (
               <div className="px-4 pb-2 flex flex-col gap-2">
                 {visibleApprovals.map((apr) => {
@@ -2622,7 +2622,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               </div>
             )}
 
-            {/* Paseo-style unified Composer */}
+            {/* Paseo 风格的统一输入框 */}
             <div className="px-4 pb-3 pt-2 shrink-0">
               <div
                 className="relative rounded-xl border transition-colors"
@@ -2680,7 +2680,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       disabled={isBusy}
                     />
 
-                    {/* Thinking / Reasoning Effort Pill */}
+                    {/* 思考/推理强度药丸按钮 */}
                     <div ref={reasoningPopoverRef} className="relative shrink-0">
                       <button
                         type="button"
@@ -2730,8 +2730,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                     ? agentConfig?.agents?.searchAgent
                                     : undefined
                                   if (searchBinding?.providerId) {
-                                    // Search-role sessions edit the search agent's own
-                                    // binding, not the global default.
+                                    // 搜索角色会话编辑的是搜索智能体自身的绑定，
+                                    // 而非全局默认值。
                                     void rpc
                                       .invoke<AgentConfig>('agent.updateConfig', {
                                         agents: {
@@ -2787,7 +2787,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       )}
                     </div>
 
-                    {/* Approval Policy Pill */}
+                    {/* 审批策略药丸按钮 */}
                     <div ref={policyPopoverRef} className="relative shrink-0">
                       <button
                         type="button"
@@ -2886,7 +2886,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     </div>
                   </div>
 
-                  {/* Right circular action disc */}
+                  {/* 右侧圆形操作按钮 */}
                   {isBusy ? (
                     <button
                       type="button"
@@ -2929,7 +2929,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           </section>
           )}
 
-          {/* Right: Transparent Memory Drawer */}
+          {/* 右侧：透明记忆抽屉 */}
           {rightTab === 'memory' && (
             <aside
               className="w-[290px] shrink-0 flex flex-col min-h-0"
@@ -3060,7 +3060,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </aside>
           )}
         </div>
-      {/* Solid opaque Add/Edit Provider Modal (modeled after deepseek-harness model settings) */}
+      {/* 不透明实色“添加/编辑提供商”弹窗（参考 deepseek-harness 模型设置风格） */}
       {modalMode && (
         <div
           className="absolute inset-0 flex items-center justify-center p-6"

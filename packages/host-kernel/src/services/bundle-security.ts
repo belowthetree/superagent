@@ -108,8 +108,8 @@ function canStartRegex(prev: Token | undefined, parenIsCond: boolean): boolean {
 }
 
 /**
- * Lightweight, zero-dependency JS/ESM lexer that skips comments & regex literals,
- * decodes string/template literals, and recursively tokenizes `${...}` template expressions.
+ * 轻量级、零依赖的 JS/ESM 词法分析器：跳过注释与正则字面量，
+ * 解码字符串/模板字面量，并递归分词 `${...}` 模板表达式。
  */
 function tokenizeJs(source: string): TokenizeResult {
   const tokens: Token[] = []
@@ -122,13 +122,13 @@ function tokenizeJs(source: string): TokenizeResult {
   while (i < len) {
     const ch = source[i]
 
-    // Whitespace
+    // 空白字符
     if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
       i += 1
       continue
     }
 
-    // Comments
+    // 注释
     if (ch === '/' && source[i + 1] === '/') {
       i += 2
       while (i < len && source[i] !== '\n' && source[i] !== '\r') i += 1
@@ -141,7 +141,7 @@ function tokenizeJs(source: string): TokenizeResult {
       continue
     }
 
-    // Regex literal
+    // 正则字面量
     if (ch === '/') {
       const prev = tokens[tokens.length - 1]
       if (canStartRegex(prev, lastClosedParenWasCond)) {
@@ -180,7 +180,7 @@ function tokenizeJs(source: string): TokenizeResult {
       continue
     }
 
-    // String literals
+    // 字符串字面量
     if (ch === "'" || ch === '"') {
       const quote = ch
       i += 1
@@ -200,7 +200,7 @@ function tokenizeJs(source: string): TokenizeResult {
       continue
     }
 
-    // Template literals
+    // 模板字面量
     if (ch === '`') {
       i += 1
       let val = ''
@@ -228,7 +228,7 @@ function tokenizeJs(source: string): TokenizeResult {
               continue
             }
             if (ech === '`') {
-              // Advance through nested template literal simply by tracking escapes/closing backtick
+              // 通过跟踪转义和结束反引号，简单跳过嵌套模板字面量
               i += 1
               while (i < len && source[i] !== '`') {
                 if (source[i] === '\\') {
@@ -259,7 +259,7 @@ function tokenizeJs(source: string): TokenizeResult {
             if (depth > 0) i += 1
           }
           const exprSrc = source.slice(exprStart, i)
-          if (i < len) i += 1 // consume '}'
+          if (i < len) i += 1 // 消耗 '}'
           const sub = tokenizeJs(exprSrc)
           nested.push(sub.tokens, ...sub.nested)
           continue
@@ -273,7 +273,7 @@ function tokenizeJs(source: string): TokenizeResult {
       continue
     }
 
-    // Identifiers / keywords
+    // 标识符 / 关键字
     if (isIdentStart(ch)) {
       const start = i
       i += 1
@@ -283,7 +283,7 @@ function tokenizeJs(source: string): TokenizeResult {
       continue
     }
 
-    // Numbers
+    // 数字
     if (isDigit(ch) || (ch === '.' && i + 1 < len && isDigit(source[i + 1]))) {
       const start = i
       i += 1
@@ -293,7 +293,7 @@ function tokenizeJs(source: string): TokenizeResult {
       continue
     }
 
-    // Multi-char punctuators relevant to regex / member access heuristics
+    // 与正则/成员访问启发式判定相关的多字符标点
     const two = source.slice(i, i + 2)
     if (two === '?.') {
       if (!isDigit(source[i + 2] ?? '')) {
@@ -310,7 +310,7 @@ function tokenizeJs(source: string): TokenizeResult {
       continue
     }
 
-    // Single-char punctuator
+    // 单字符标点
     if (ch === '(') {
       const prev = tokens[tokens.length - 1]
       parenStack.push(Boolean(prev && prev.kind === 'ident' && COND_KEYWORDS.has(prev.value)))
@@ -438,12 +438,12 @@ function scanTokenStream(
     if (isMemberAccessPrev(prev) || isObjectKey(prev, next)) continue
     if (prev?.kind === 'ident' && NON_CALL_PREFIX_KEYWORDS.has(prev.value)) continue
 
-    // Static or dynamic import
+    // 静态或动态 import
     if (tok.value === 'import') {
       if (!next) continue
       // import.meta
       if (next.kind === 'punct' && next.value === '.') continue
-      // Dynamic import(...)
+      // 动态 import(...)
       if (next.kind === 'punct' && next.value === '(') {
         const closeIdx = findMatchingCloseParen(tokens, i + 1)
         const argTok = tokens[i + 2]
@@ -455,7 +455,7 @@ function scanTokenStream(
         i = closeIdx
         continue
       }
-      // Side-effect static import: import"spec"
+      // 副作用静态导入：import"spec"
       if (isStaticStringToken(next)) {
         validateSpecifier(next.value)
         i += 1
@@ -481,7 +481,7 @@ function scanTokenStream(
       continue
     }
 
-    // Re-export: export * from "spec" / export * as x from "spec" / export { ... } from "spec"
+    // 重导出：export * from "spec" / export * as x from "spec" / export { ... } from "spec"
     if (tok.value === 'export') {
       if (!next || next.kind !== 'punct') continue
       if (next.value === '*') {
@@ -513,11 +513,11 @@ function scanTokenStream(
       }
     }
 
-    // Bare require(...) call
+    // 裸 require(...) 调用
     if (tok.value === 'require' && next?.kind === 'punct' && next.value === '(') {
       const closeIdx = findMatchingCloseParen(tokens, i + 1)
       if (closeIdx < 0) continue
-      // Ignore object/class method shorthand: `{ require(x) { ... } }`
+      // 忽略对象/类方法简写：`{ require(x) { ... } }`
       const afterClose = tokens[closeIdx + 1]
       if (
         prev?.kind === 'punct' &&

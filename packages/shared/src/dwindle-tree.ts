@@ -25,7 +25,7 @@ export interface DwindleConfig {
   splitWidthMultiplier: number
   smartGaps: boolean
   preserveSplit: boolean
-  /** 0 = follow aspect ratio/default, 1 = new window first (left/top), 2 = new window second (right/bottom) */
+  /** 0 = 跟随宽高比/默认规则，1 = 新窗口放前面（左/上），2 = 新窗口放后面（右/下） */
   forceSplit: 0 | 1 | 2
 }
 
@@ -62,10 +62,10 @@ function cloneNode(node: DwindleNode | null): DwindleNode | null {
 }
 
 /**
- * Persistent Hyprland-style Dwindle BSP tree.
- * - Splits the currently focused leaf based on its actual aspect ratio (w * splitWidthMultiplier >= h -> 'h' else 'v').
- * - Stores per-node `axis` and `ratio` so unrelated branches stay rock-steady when windows open/close/focus changes.
- * - Supports directional neighbor lookup, in-place swap, togglesplit, ratio resize, preselect, and smart gaps.
+ * 持久化 Hyprland 风格 Dwindle BSP 树。
+ * - 根据当前聚焦叶子节点的实际宽高比进行分割（w * splitWidthMultiplier >= h -> 'h'，否则 'v'）。
+ * - 每个节点独立保存 `axis` 和 `ratio`，窗口打开/关闭/切换焦点时无关分支保持稳定。
+ * - 支持方向邻接查找、原地交换、togglesplit、比例调整、preselect 与智能间隙（smart gaps）。
  */
 export class DwindleTree {
   private root: DwindleNode | null = null
@@ -213,7 +213,7 @@ export class DwindleTree {
     for (const hwnd of activeHwnds) {
       if (!this.has(hwnd)) {
         this.insert(hwnd, curFocus, area)
-        // Advance spiral focus when building a fresh batch without an existing focused leaf
+        // 在没有既有聚焦叶子节点时构建新批次，顺次推进螺旋焦点
         if (!hadExistingFocus) {
           curFocus = hwnd
         }

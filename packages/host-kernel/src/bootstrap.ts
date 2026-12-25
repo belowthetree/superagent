@@ -50,7 +50,7 @@ import { InspectHostService } from './services/inspect-host'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
 import type { HostRuntimeDeps } from './types'
 
-// Register custom `plugin://` scheme as privileged & CORS-enabled BEFORE app.whenReady()
+// 在 app.whenReady() 之前将自定义 `plugin://` 协议注册为特权协议并启用 CORS
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'plugin',
@@ -87,15 +87,14 @@ function resolveUserdataDir(): string {
 
 const TOPBAR_HEIGHT = 40
 /**
- * Grace period between "overlay starts closing" and hiding the overlay window, so the
- * renderer's exit animation can finish. Keep it above `MOTION_EXIT_MS` (140ms) in
- * builtin-plugins `motion.ts` with enough slack for the close broadcast to arrive.
+ * “浮层开始关闭”到隐藏浮层窗口之间的宽限期，以便渲染进程完成退出动画。
+ * 需保持大于 builtin-plugins `motion.ts` 中的 `MOTION_EXIT_MS` (140ms)，
+ * 并为关闭广播到达预留足够余量。
  */
 const OVERLAY_EXIT_GRACE_MS = 180
 
 /**
- * Transparent margin kept around a panel when the overlay window shrinks to it, so the
- * panel's shadow is not clipped.
+ * 浮层窗口收缩至面板大小时在四周保留的透明边距，防止面板阴影被裁剪。
  */
 const OVERLAY_PANEL_MARGIN = 88
 
@@ -503,7 +502,7 @@ function createDesktopWindow(display: DisplayMetrics, bundle: DisplayShellBundle
   win.setMenuBarVisibility(false)
   win.setBounds({ x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h })
 
-  // Defer Win32 SetWindowPos outside Chromium's synchronous WndProc to prevent uxtheme.dll stack re-entrancy
+  // 将 Win32 SetWindowPos 延迟到 Chromium 同步 WndProc 之外执行，防止 uxtheme.dll 栈重入
   const keepBottom = () => {
     if (isSmokeTest || panicActive || win.isDestroyed()) return
     if (shellBundles.get(bundle.displayId) !== bundle) return
@@ -617,7 +616,7 @@ function createTopbarWindow(
         })
         return
       }
-      // Show FIRST and let ShowWindow unwind before registering AppBar & SetWindowPos
+      // 先显示窗口并等待 ShowWindow 栈展开完成，再注册 AppBar 和调用 SetWindowPos
       win.showInactive()
       if (display.isPrimary) {
         if (topbarSyncTimer) clearTimeout(topbarSyncTimer)
@@ -625,7 +624,7 @@ function createTopbarWindow(
           topbarSyncTimer = null
           if (win.isDestroyed() || panicActive) return
           void (async () => {
-            // Release Windows bottom taskbar FIRST (ABS_AUTOHIDE + SW_HIDE), then register top AppBar
+            // 先释放 Windows 底部任务栏（ABS_AUTOHIDE + SW_HIDE），再注册顶部 AppBar
             await applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
             if (win.isDestroyed() || panicActive) return
             const wm = hostCtx?.get('wm')
@@ -735,7 +734,7 @@ function ensureOverlayWindow(displayId: string): BrowserWindow | null {
           win.webContents.focus()
         }
       } catch {
-        // ignore race during overlay teardown
+        // 忽略浮层销毁过程中的竞态
       }
     }
     if (bundle.currentFocusBorderActive) {
@@ -753,7 +752,7 @@ function clearBundleOverlayHideTimer(bundle: DisplayShellBundle): void {
   }
 }
 
-/** Puts the overlay window back to full-display bounds (passive overlays and fresh views need them). */
+/** 将浮层窗口恢复为全屏显示器尺寸（被动浮层和新视图需要完整范围）。 */
 function resetOverlayWindowBounds(displayId: string): void {
   const win = shellBundles.get(displayId)?.overlayWindow
   if (!win || win.isDestroyed()) return
@@ -762,10 +761,9 @@ function resetOverlayWindowBounds(displayId: string): void {
 }
 
 /**
- * Shrinks the overlay window to a panel rectangle (display-relative DIP) so the rest of the
- * display is not covered by a transparent always-on-top surface, which would cost anything
- * underneath its hardware overlay (video playback). Returns the window origin relative to
- * the display so the renderer can keep the panel where it is.
+ * 将浮层窗口收缩到面板矩形（相对于显示器的 DIP 坐标），避免透明置顶表面覆盖屏幕其余区域，
+ * 从而防止其下方的内容（如视频播放）失去硬件叠加层。返回窗口相对于显示器的原点，
+ * 以便渲染进程将面板保持在原位。
  */
 function setOverlayPanelRect(
   displayId: string | undefined,
@@ -777,7 +775,7 @@ function setOverlayPanelRect(
       : activeOverlayDisplayId ?? getPrimaryDisplayId()
   const bundle = shellBundles.get(id)
   const win = bundle?.overlayWindow
-  // Only while an interactive view owns the window: a late report must not shrink a passive overlay.
+  // 仅当交互视图持有窗口时才生效：延迟到达的上报不得收缩被动浮层。
   if (!bundle || !win || win.isDestroyed() || !bundle.overlayInteractive || !activeOverlayView) {
     return null
   }
@@ -793,8 +791,8 @@ function setOverlayPanelRect(
 }
 
 /**
- * Hide the overlay window only after the renderer finished its exit animation
- * (`MOTION_EXIT_MS` in builtin-plugins `motion.ts`, plus IPC latency for the close broadcast).
+ * 仅在渲染进程完成退出动画后隐藏浮层窗口
+ * （参考 builtin-plugins `motion.ts` 中的 `MOTION_EXIT_MS`，并加上关闭广播的 IPC 延迟）。
  */
 function scheduleBundleOverlayHide(bundle: DisplayShellBundle): void {
   clearBundleOverlayHideTimer(bundle)
@@ -804,7 +802,7 @@ function scheduleBundleOverlayHide(bundle: DisplayShellBundle): void {
       bundle.overlayHideTimer = null
       return
     }
-    // The window was re-used (new view / passive snap or focus overlay) while the animation played.
+    // 动画播放期间窗口已被复用（新视图 / 被动吸附或焦点边框浮层）。
     if (
       bundle.overlayInteractive ||
       bundle.passiveOverlayVisible ||
@@ -814,9 +812,8 @@ function scheduleBundleOverlayHide(bundle: DisplayShellBundle): void {
       bundle.overlayHideTimer = null
       return
     }
-    // Hide first, then restore full-display bounds while hidden and still guarded by
-    // `overlayHideTimer` so synchronous move/resize events cannot re-show the window
-    // before `syncPassiveOverlayVisibility` runs.
+    // 先隐藏窗口，再在隐藏状态下且仍受 `overlayHideTimer` 保护时恢复全屏显示器尺寸，
+    // 防止同步触发的 move/resize 事件在 `syncPassiveOverlayVisibility` 运行前重新显示窗口。
     win.hide()
     resetOverlayWindowBounds(bundle.displayId)
     bundle.overlayHideTimer = null
@@ -828,7 +825,7 @@ function syncPassiveOverlayVisibility(bundle: DisplayShellBundle): void {
   if (activeOverlayView || isSmokeTest || isLivenessTest || panicActive) {
     return
   }
-  // An interactive view is still playing its exit animation inside the panel-sized window.
+  // 交互视图仍在面板大小的窗口内播放退出动画。
   if (bundle.overlayHideTimer) return
   const shouldShow = bundle.currentSnapActive || bundle.currentFocusBorderActive
   if (shouldShow) {
@@ -840,7 +837,7 @@ function syncPassiveOverlayVisibility(bundle: DisplayShellBundle): void {
       clearBundleOverlayHideTimer(bundle)
       resetOverlayWindowBounds(bundle.displayId)
       bundle.overlayWindow.setIgnoreMouseEvents(true, { forward: false })
-      // Same always-on-top level as the top bar: make sure the ring draws over it.
+      // 与顶栏处于同一置顶层级：确保焦点边框绘制在其上方。
       bundle.overlayWindow.moveTop()
       bundle.overlayWindow.showInactive()
       hostCtx?.get('wm')?.scheduleFocusBorderSettle(20)
@@ -894,15 +891,15 @@ function setOverlayInteractive(displayId: string, interactive: boolean, shouldFo
       if (win.isFocused()) {
         win.blur()
       }
-      // Input is already click-through; keep the window visible for the exit animation.
+      // 输入已设为穿透；保持窗口可见以播放退出动画。
       scheduleBundleOverlayHide(bundle)
     }
   }
 }
 
 /**
- * Tells the native mouse hook which windows count as "inside" while a panel is open: the
- * overlay window itself and every top bar (their buttons own the open / close toggle).
+ * 告知原生鼠标钩子在面板打开时哪些窗口视为“内部”：
+ * 浮层窗口本身以及所有顶栏（其按钮负责开关切换）。
  */
 function armOverlayClickCatcher(displayId: string): void {
   const osb = hostCtx?.get('osBridge')
@@ -948,7 +945,7 @@ function sendToWindow(win: BrowserWindow | null | undefined, event: string, payl
   try {
     win.webContents.send('cordis:event', { event, payload, ts: Date.now() })
   } catch {
-    // ignore teardown race
+    // 忽略销毁过程中的竞态
   }
 }
 
@@ -1238,7 +1235,7 @@ function toggleOverlayView(
   if (view === 'agent' && !isSmokeTest) {
     const primaryId = getPrimaryDisplayId()
     if (hostCtx?.get('wm')?.getDeckState(primaryId)?.active) {
-      // Reuse the persistent primary agentHomeWindow instead of stacking a duplicate modal overlay.
+      // 复用常驻的主屏 agentHomeWindow，避免叠加重复的模态浮层。
       if (activeOverlayView) toggleOverlayView(null)
       const normalizedCtx = normalizeOverlayContext(targetOrContext)
       const bundle = shellBundles.get(primaryId)
@@ -1272,8 +1269,8 @@ function toggleOverlayView(
   if (!bundle) return
   bundle.passiveOverlayVisible = false
   ensureOverlayWindow(targetId)
-  // A previous view may have left the window shrunk to its panel: start every view
-  // from full-display bounds; the renderer shrinks it again once the panel is laid out.
+  // 上一个视图可能让窗口保持在收缩后的面板尺寸：每个视图均从全屏显示器尺寸启动；
+  // 渲染进程会在面板布局完成后再次收缩窗口。
   resetOverlayWindowBounds(targetId)
   hostCtx?.get('wm')?.clearFocusBorderOverlay()
   setOverlayInteractive(targetId, true, opts?.focus ?? true)
@@ -1285,12 +1282,12 @@ function toggleOverlayView(
   })
 }
 
-/** Panel views that close when the user clicks outside of them. */
+/** 用户点击外部时会自动关闭的面板视图。 */
 const OUTSIDE_CLICK_CLOSABLE_VIEWS = new Set(['launcher', 'agent', 'health'])
 
 /**
- * The overlay window is shrunk to the panel, so a click outside it never reaches the
- * renderer. The native mouse hook (armed by `armOverlayClickCatcher`) reports such clicks.
+ * 浮层窗口已收缩至面板大小，因此面板外的点击不会到达渲染进程。
+ * 原生鼠标钩子（由 `armOverlayClickCatcher` 启用）负责上报此类点击。
  */
 function handleOverlayOutsideClick(): void {
   if (!activeOverlayView) return
@@ -1437,8 +1434,8 @@ function reconcileDisplays(reason: string): void {
     if (managedIds.has(displayId)) continue
     osb?.unregisterTopAppBar(displayId)
     clearBundleTimers(bundle)
-    // Detach Tier 2 views before the desktopWindow is destroyed so the renderer/worker
-    // survive and can be seamlessly re-parented onto another display.
+    // 在销毁 desktopWindow 之前先分离 Tier 2 视图，使渲染进程 / worker
+    // 得以存活并无缝重新挂载到另一台显示器。
     hostCtx?.get('sandboxHost')?.detachTier2ViewsForDisplay(displayId)
     if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
       osb?.detachFromDesktop(bundle.desktopWindow)
@@ -1570,8 +1567,8 @@ async function handleWatchdogTimeout(reason: string): Promise<void> {
 }
 
 /**
- * Hardware-level Panic Hatch registered directly in bootstrap outside the Cordis plugin tree.
- * Pressing Ctrl+Alt+Shift+Esc immediately halts sandboxes, detaches desktop hooks, and restores native desktop.
+ * 直接在 bootstrap 中（Cordis 插件树之外）注册的硬件级紧急逃生舱。
+ * 按下 Ctrl+Alt+Shift+Esc 会立即冻结沙箱、解除桌面钩子并恢复原生桌面。
  */
 function activatePanicHatch(): void {
   panicActive = true
@@ -1974,7 +1971,7 @@ async function bootHostKernel(): Promise<Context> {
   const deps = createHostDeps()
   ctx.provide('hostDeps', deps)
 
-  // Core host Cordis services (ordered by dependency)
+  // 核心宿主 Cordis 服务（按依赖顺序初始化）
   const gateway = new IpcGatewayService(ctx, ipcMain)
   void gateway
   const configPatch = new ConfigPatchService(ctx)
@@ -2062,7 +2059,7 @@ async function bootHostKernel(): Promise<Context> {
     return applyShellTaskbarMode(next, { persist: true, resyncTopbar: true })
   })
 
-  // Kernel-level shell coordination RPCs
+  // 内核级壳层协同 RPC
   gateway.expose('shell.syncTheme', (tokens: ThemeTokens) => {
     currentTheme = tokens
     ctx.emit('theme:changed', tokens)
@@ -2146,8 +2143,8 @@ async function bootHostKernel(): Promise<Context> {
     return true
   })
 
-  // Register global shortcuts inside Cordis fiber so reboot unregisters cleanly.
-  // On Windows with sa-key-hook.exe active, Alt+Space and Win tap are intercepted in WH_KEYBOARD_LL.
+  // 在 Cordis fiber 内注册全局快捷键，以便重启时干净注销。
+  // 在启用 sa-key-hook.exe 的 Windows 上，Alt+Space 和单按 Win 由 WH_KEYBOARD_LL 拦截。
   if (process.platform !== 'win32' || isSmokeTest || !fs.existsSync(nativeHookPath)) {
     osBridge.registerHotkey('Alt+Space', () => {
       if (activeOverlayView === 'launcher') {
@@ -2164,13 +2161,13 @@ async function bootHostKernel(): Promise<Context> {
     toggleOverlayView('agent')
   })
 
-  // Mount official builtin host plugins (llm-router, agent, wm, switcher, clock-note, tier2-monitor)
+  // 挂载官方内置宿主插件（llm-router、agent、wm、switcher、clock-note、tier2-monitor）
   await registerBuiltinHostPlugins(ctx)
 
-  // Load persisted dynamic AI plugins from userdata/dynamic-plugins/
+  // 从 userdata/dynamic-plugins/ 加载持久化的动态 AI 插件
   await sandboxHost.loadDynamicPluginsFromDisk()
 
-  // Apply configured desktop layer mode if windows already exist (in-process reboot path)
+  // 若窗口已存在（进程内重启路径），应用配置的桌面层级模式
   const merged = await configPatch.getMerged()
   if (
     !isSmokeTest &&
@@ -2209,7 +2206,7 @@ async function bootHostKernel(): Promise<Context> {
   const wmSvc = ctx.get('wm')
   const switcherSvc = ctx.get('switcher')
 
-  // Start native Win32 hook helper (WH_KEYBOARD_LL + SetWinEventHook) on Windows
+  // 在 Windows 上启动原生 Win32 钩子辅助进程（WH_KEYBOARD_LL + SetWinEventHook）
   if (process.platform === 'win32' && !isSmokeTest) {
     osBridge.startAltTabHook(
       nativeHookPath,
@@ -2304,8 +2301,8 @@ async function bootHostKernel(): Promise<Context> {
 }
 
 /**
- * In-process Host Reboot: disposes entire old Cordis service tree and builds a fresh Context
- * without closing the Electron desktop window.
+ * 进程内宿主重启：销毁整个旧的 Cordis 服务树并构建新的 Context，
+ * 无需关闭 Electron 桌面窗口。
  */
 async function rebootHost(): Promise<void> {
   if (hostCtx) {
@@ -2504,20 +2501,20 @@ async function runSmokeVerification(): Promise<void> {
   if (!ctx) throw new Error('Host context not initialized')
 
   const checks: Record<string, boolean> = {}
-  // 1) Shared runtime protocol check
+  // 1) 共享运行时协议检查
   const rtRes = await ctx.protocol.resolveRequest('plugin://shared-runtime/react.js')
   checks.sharedRuntimeReact = rtRes.status === 200 && rtRes.headers['Access-Control-Allow-Origin'] === '*'
 
-  // 2) Builtin Tier 1 plugin compiled & served via plugin://
+  // 2) 内置 Tier 1 插件编译及通过 plugin:// 提供服务
   const clockHtml = await ctx.protocol.resolveRequest('plugin://builtin.clock-note/index.html')
   const clockBundle = await ctx.protocol.resolveRequest('plugin://builtin.clock-note/bundle.js')
   checks.clockNoteServed = clockHtml.status === 200 && clockBundle.status === 200
 
-  // 3) Inspect snapshot & RPC check
+  // 3) Inspect 快照与 RPC 检查
   const snap = await ctx.gateway.invokeLocal<any>('inspect.snapshot', [])
   checks.inspectSnapshot = Array.isArray(snap.hostServices) && snap.hostServices.length >= 6
 
-  // 4) In-process AI mock generation test
+  // 4) 进程内 AI 模拟生成测试
   const tempId = `smoke.temp-${Date.now()}`
   const compiled = await ctx.jitCompiler.compilePlugin(
     tempId,
@@ -2525,14 +2522,14 @@ async function runSmokeVerification(): Promise<void> {
   )
   checks.jitCompiler = compiled.ok && Boolean(compiled.code?.includes('plugin://shared-runtime/react.js'))
 
-  // 5) Wait up to 4s for client-kernel:healthy heartbeat from real renderer
+  // 5) 最多等待 4s 以接收来自真实渲染进程的 client-kernel:healthy 心跳
   const deadline = Date.now() + 4000
   while (!heartbeatReceived && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 100))
   }
   checks.rendererHeartbeat = heartbeatReceived
 
-  // 6) Wait briefly for builtin.clock-note Tier 1 iframe to report mounted
+  // 6) 短暂等待 builtin.clock-note Tier 1 iframe 上报已挂载
   const mountDeadline = Date.now() + 4000
   let clockMounted = false
   while (!clockMounted && Date.now() < mountDeadline) {
@@ -2545,7 +2542,7 @@ async function runSmokeVerification(): Promise<void> {
   }
   checks.tier1IframeMounted = clockMounted
 
-  // 7) Verify desktop window spans full primary display bounds
+  // 7) 验证桌面窗口覆盖主显示器完整范围
   const primaryBundle = getPrimaryBundle()
   const primaryDesktop = primaryBundle?.desktopWindow ?? null
   const primaryTopbar = primaryBundle?.topbarWindow ?? null
@@ -2559,13 +2556,13 @@ async function runSmokeVerification(): Promise<void> {
       winBounds.height === primaryBounds.height
   )
 
-  // 8) Verify topbar window spans full primary display width at exact docked height
+  // 8) 验证顶栏窗口以精确停靠高度横跨主显示器全宽
   const barBounds = primaryTopbar && !primaryTopbar.isDestroyed() ? primaryTopbar.getBounds() : null
   checks.topbarFullWidth = Boolean(
     barBounds && barBounds.width === primaryBounds.width && barBounds.height === TOPBAR_HEIGHT
   )
 
-  // 9) Verify raw Win32 bottom-lock positions desktop window flush at physical top y=0
+  // 9) 验证原生 Win32 置底锁定将桌面窗口精确对齐物理顶部 y=0
   const primaryDisplay = screen.getPrimaryDisplay()
   const sf = primaryDisplay.scaleFactor || 1
   if (primaryDesktop && !primaryDesktop.isDestroyed()) {
@@ -2609,7 +2606,7 @@ async function runSmokeVerification(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
-  // Always register Panic Hatch BEFORE anything else and OUTSIDE Cordis
+  // 始终在所有其他逻辑之前且在 Cordis 之外注册紧急逃生舱热键
   globalShortcut.register('CommandOrControl+Alt+Shift+Escape', activatePanicHatch)
 
   ipcMain.on('cordis:heartbeat', () => {
@@ -2624,8 +2621,8 @@ app.whenReady().then(async () => {
     setOverlayInteractive(activeOverlayDisplayId ?? getPrimaryDisplayId(), Boolean(interactive))
   })
 
-  // Boot host Cordis kernel FIRST so `plugin://` protocol and `cordis:rpc` are live
-  // before the desktop/overlay renderers execute their initial mount requests.
+  // 先启动宿主 Cordis 内核，确保桌面/浮层渲染进程执行首次挂载请求前
+  // `plugin://` 协议和 `cordis:rpc` 已就绪。
   hostCtx = await bootHostKernel()
   const preTakeoverAutoHide = isLivenessTest ? hostCtx.osBridge.isSystemTaskbarAutoHide() : false
   const preTakeoverWa = isLivenessTest ? hostCtx.osBridge.getSystemWorkAreaPx() : null

@@ -197,14 +197,14 @@ describe('Phase 8.3 DwindleTree.replaceLeaf', () => {
     expect(tree.getLeafOrder()).toEqual(['z', 'b', 'c'])
     expect(tree.has('a')).toBe(false)
     expect(tree.has('z')).toBe(true)
-    expect(tree.replaceLeaf('b', 'z')).toBe(false) // newHwnd already exists
+    expect(tree.replaceLeaf('b', 'z')).toBe(false) // newHwnd 已存在
     expect(tree.replaceLeaf('missing', 'q')).toBe(false)
     const afterRoot = tree.getRoot()
     expect(afterRoot?.kind).toBe('split')
     const expected = JSON.parse(JSON.stringify(beforeRoot), (key, value) =>
       key === 'hwnd' && value === 'a' ? 'z' : value
     )
-    expect(afterRoot).toEqual(expected) // structure and ratios unchanged among others
+    expect(afterRoot).toEqual(expected) // 其余结构与切分比例保持不变
     const afterRects = tree.computeRects(area)
     expect(afterRects.z).toEqual(beforeRects.a)
     expect(afterRects.b).toEqual(beforeRects.b)
@@ -252,7 +252,7 @@ describe('Phase 8.3 per-display DwindleTree and cross-display operations', () =>
     expect(leaves(h.wm.getTreeSnapshot(GAME_ID).root)).toEqual([])
     expect(h.wm.getState().managedCount).toBe(3)
 
-    // Changes on the primary display never disturb the left display's tiling.
+    // 主屏变更绝不影响左屏的平铺状态。
     const l1Before = { ...l1 }
     const batchCountBefore = h.batches.length
     h.windows = [...h.windows, makeWin('p3', PRIMARY_ID)]
@@ -317,15 +317,15 @@ describe('Phase 8.3 per-display DwindleTree and cross-display operations', () =>
     expect(h.rects.get('p1')!.x).toBeLessThan(h.rects.get('p2')!.x)
     expect(h.rects.get('l1')!.x).toBeLessThan(h.rects.get('l2')!.x)
 
-    // Within-screen neighbor first: p1 is leftmost primary leaf -> crosses to left screen's
-    // rightmost leaf (l2) because entry is from the right edge of the left display.
+    // 优先查找同屏相邻窗口：p1 是主屏最左侧叶子 -> 从左屏右边缘进入，因此跨屏跳到左屏
+    // 最右侧叶子（l2）。
     expect(h.wm.moveFocus('r')).toBe('p2')
     expect(h.wm.moveFocus('l')).toBe('p1')
     expect(h.wm.moveFocus('l')).toBe('l2')
     expect(h.focusedCalls.at(-1)).toBe('l2')
     expect(h.wm.getState().focusedHwnd).toBe('l2')
 
-    // From left screen's rightmost leaf, moving right crosses back to primary's leftmost leaf.
+    // 从左屏最右侧叶子向右移动，会跨屏回到主屏最左侧叶子。
     expect(h.wm.moveFocus('r')).toBe('p1')
     expect(h.focusedCalls.at(-1)).toBe('p1')
     expect(h.wm.getState().focusedHwnd).toBe('p1')
@@ -344,7 +344,7 @@ describe('Phase 8.3 per-display DwindleTree and cross-display operations', () =>
     h.wm.relayout('startup')
     const batchStart = h.batches.length
 
-    // p1 is leftmost on the primary display -> Ctrl+Win+Left migrates it into the left screen.
+    // p1 位于主屏最左侧 -> Ctrl+Win+Left 将其迁移至左屏。
     expect(h.wm.swapWindow('l')).toBe(true)
     expect(leaves(h.wm.getTreeSnapshot(PRIMARY_ID).root)).toEqual(['p2'])
     expect(new Set(leaves(h.wm.getTreeSnapshot(LEFT_ID).root))).toEqual(
@@ -353,14 +353,14 @@ describe('Phase 8.3 per-display DwindleTree and cross-display operations', () =>
     expect(h.wm.getState().focusedHwnd).toBe('p1')
     expect(h.focusedCalls.at(-1)).toBe('p1')
     expect(h.rects.get('p1')!.x).toBeLessThan(0)
-    // Source relayout + target relayout + cross-DPI compensation batch
+    // 源屏重排 + 目标屏重排 + 跨 DPI 补偿批次
     expect(h.batches.length - batchStart).toBeGreaterThanOrEqual(3)
     const lastCompensation = h.batches.at(-1)!
     expect(lastCompensation).toHaveLength(1)
     expect(lastCompensation[0].hwnd).toBe('p1')
     expect(lastCompensation[0].rect).toEqual(h.rects.get('p1'))
 
-    // Reverse direction: l2 is rightmost on the left display -> Ctrl+Win+Right moves it to primary.
+    // 反向操作：l2 位于左屏最右侧 -> Ctrl+Win+Right 将其移至主屏。
     const h2 = createHarness({
       windows: [
         makeWin('p1', PRIMARY_ID),
@@ -411,7 +411,7 @@ describe('Phase 8.3 per-display DwindleTree and cross-display operations', () =>
     expect(comp[0].hwnd).toBe('p1')
     expect(comp[0].rect).toEqual(h.rects.get('p1'))
 
-    // Invalid/same-display moves are rejected.
+    // 拒绝无效或同屏移动。
     expect(h.wm.moveWindowToDisplay('p1', LEFT_ID)).toBe(false)
     expect(h.wm.moveWindowToDisplay('missing', PRIMARY_ID)).toBe(false)
   })
@@ -466,7 +466,7 @@ describe('Phase 8.3 per-display DwindleTree and cross-display operations', () =>
     expect(crossComp.find((p) => p.hwnd === 'p1')!.rect).toEqual(h.rects.get('p1'))
     expect(crossComp.find((p) => p.hwnd === 'l1')!.rect).toEqual(h.rects.get('l1'))
 
-    // Dragging into an empty display switches SnapPreviewState.displayId and posts a whole-screen drop zone.
+    // 拖入空显示器会切换 SnapPreviewState.displayId 并发布全屏投放区。
     const h2 = createHarness({
       windows: [
         makeWin('p1', PRIMARY_ID, { isForeground: true }),
@@ -533,7 +533,7 @@ describe('Phase 8.3 per-display DwindleTree and cross-display operations', () =>
     h.wm.handleDisplayRemoved(LEFT_ID)
     expect(leaves(h.wm.getTreeSnapshot(LEFT_ID).root)).toEqual([])
 
-    // OS reassigns orphaned windows to the remaining primary display after unplug.
+    // 拔出显示器后，OS 会将孤立窗口重新分配到剩余的主屏。
     h.displays = h.displays.filter((d) => d.id !== LEFT_ID)
     h.windows = h.windows.map((w) =>
       w.displayId === LEFT_ID ? { ...w, displayId: PRIMARY_ID } : w
@@ -585,7 +585,7 @@ describe('Phase 8.3 multi-monitor Win+D show desktop scope', () => {
     expect(h.wm.getTreeSnapshot(PRIMARY_ID).root).toEqual(primaryTreeBefore)
     expect(h.wm.getTreeSnapshot(LEFT_ID).root).toEqual(leftTreeBefore)
 
-    // The non-frozen left display continues normal tiling when a new window appears.
+    // 当新窗口出现时，未冻结的左屏会继续正常平铺。
     h.windows = [...h.windows, makeWin('l3', LEFT_ID)]
     h.wm.relayout('left-window-added')
     expect(new Set(leaves(h.wm.getTreeSnapshot(LEFT_ID).root))).toEqual(
@@ -662,7 +662,7 @@ describe('Phase 8.3 multi-monitor Win+D show desktop scope', () => {
 
 describe('Phase 8.3 mixed-DPI per-display FocusBorderOverlay math', () => {
   it('converts and clips negative left-display and scaled primary-display frames exactly', () => {
-    // Left display: x=-1920, scale=1, topbar none -> topbarHeightDip=0
+    // 左屏：x=-1920，scale=1，无顶栏 -> topbarHeightDip=0
     const leftLayout = computeFocusBorderOverlayLayout(
       { x: -1800, y: 100, w: 800, h: 600 },
       { x: -1920, y: 0, w: 1920, h: 1080 },
@@ -675,7 +675,7 @@ describe('Phase 8.3 mixed-DPI per-display FocusBorderOverlay math', () => {
       topClipDip: 0,
     })
 
-    // Left display clipping across its top-left boundary must stay pixel exact.
+    // 左屏跨左上边界裁剪必须保持像素精确。
     const clippedLeft = computeFocusBorderOverlayLayout(
       { x: -2000, y: -50, w: 600, h: 500 },
       { x: -1920, y: 0, w: 1920, h: 1080 },
@@ -688,7 +688,7 @@ describe('Phase 8.3 mixed-DPI per-display FocusBorderOverlay math', () => {
       topClipDip: 0,
     })
 
-    // Primary display: 3840x2160 @ 1.5x, boundsDip=2560x1440, topbar=40dip.
+    // 主屏：3840x2160 @ 1.5x，boundsDip=2560x1440，topbar=40dip。
     const primaryLayout = computeFocusBorderOverlayLayout(
       { x: 150, y: 150, w: 1800, h: 1200 },
       { x: 0, y: 0, w: 2560, h: 1440 },
@@ -701,7 +701,7 @@ describe('Phase 8.3 mixed-DPI per-display FocusBorderOverlay math', () => {
       topClipDip: 40,
     })
 
-    // Chromium/AppBar clamps overlay origin to y=60px (=40dip at 1.5x): frame is relative to it.
+    // Chromium/AppBar 将叠加层原点钳制在 y=60px（1.5x 下等于 40dip）：边框坐标相对于该原点计算。
     const appBarClampedLayout = computeFocusBorderOverlayLayout(
       { x: 150, y: 150, w: 1800, h: 1200 },
       { x: 0, y: 0, w: 2560, h: 1440 },

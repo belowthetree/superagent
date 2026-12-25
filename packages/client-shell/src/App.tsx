@@ -65,8 +65,8 @@ interface DragState {
 }
 
 /**
- * Mutable per-drag runtime. Kept out of React state so pointer moves never re-render the
- * scene: the node is moved through an inline transform and only committed on release.
+ * 单次拖拽的可变运行时状态。不放入 React state，以免指针移动时重绘整个场景：
+ * 节点通过内联 `transform` 移动，仅在释放时提交最终几何信息。
  */
 interface DragRuntime {
   nodeId: string
@@ -107,17 +107,16 @@ function applyDragFrame(d: DragRuntime, tier2: Map<string, Tier2SlotHandle>): vo
     el.style.width = `${next.w}px`
     el.style.height = `${next.h}px`
   }
-  // Native Tier 2 views do not observe transforms; push the moved rect explicitly.
+  // 原生 Tier 2 视图不会响应 CSS transform；这里显式同步移动后的矩形。
   tier2.get(d.nodeId)?.syncBounds()
 }
 
 /**
- * Hand the node back to React when a drag ends.
- * `transform` / `will-change` are not part of React's style prop, so clearing them is safe.
- * `width` / `height` are: React only writes a style property when its value changes, so
- * clearing them leaves the node unsized whenever the commit keeps the same size (always
- * the case for a move, and for a click on the resize handle). Restore what React last
- * applied (the drag origin) and let the commit overwrite it.
+ * 拖拽结束时将节点样式交还给 React。
+ * `transform` / `will-change` 不属于 React 的 style prop，直接清空是安全的。
+ * 而 `width` / `height` 属于 style prop：React 仅在值变化时才会写入属性，因此若提交时
+ * 尺寸未变（移动时始终如此，点击缩放手柄时亦然），直接清空会导致节点失去尺寸。
+ * 这里恢复 React 上次写入的值（即拖拽起点），再由提交更新覆盖。
  */
 function releaseDragStyles(d: DragRuntime): void {
   const el = d.el
@@ -198,7 +197,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }, [rpc])
 
   useEffect(() => {
-    // Notify host watchdog that client-shell kernel is healthy!
+    // 通知宿主看门狗 client-shell 内核运行正常！
     rpc.sendHeartbeat()
     refreshHostMeta()
 
@@ -241,7 +240,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   }, [rpc, refreshHostMeta, currentDisplay?.id, hashParams.displayId])
 
-  // Global keyboard fallback when window is focused
+  // 窗口聚焦时的全局键盘兜底快捷键
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && e.key.toLowerCase() === 'e') {
@@ -259,7 +258,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [rpc, store.setEditMode])
 
-  // Pointer drag / resize loop
+  // 指针拖拽 / 缩放循环
   useEffect(() => {
     if (!drag) return
     const onMove = (e: PointerEvent) => {
@@ -281,8 +280,8 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         cancelAnimationFrame(d.frame)
         d.frame = 0
       }
-      // Release the imperative styles before committing: React flushes this discrete
-      // event before paint, so the node lands on its final left/top with no flicker.
+      // 在提交前释放命令式样式：React 会在绘制前刷新该离散事件，
+      // 从而让节点直接落到最终 left/top，避免闪烁。
       releaseDragStyles(d)
       if (e) {
         store.commitNodeRect(d.nodeId, dragRect(d, e.clientX - d.startX, e.clientY - d.startY))
@@ -307,7 +306,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   const startDrag = (node: SceneNode, mode: 'move' | 'resize', e: React.PointerEvent) => {
     if (node.locked) return
-    // A second pointer going down mid-drag must not orphan the first node's inline styles.
+    // 拖拽途中若有第二个指针按下，不能让第一个节点的内联样式变成孤立残留。
     if (dragRef.current) return
     e.stopPropagation()
     store.setSelectedNodeId(node.id)
@@ -382,8 +381,8 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     ...store.scene.wallpaperProps,
     ...wallpaperCfg,
   }
-  // Overlays stay mounted for one exit animation; native Tier 2 views must stay hidden
-  // until that animation is over, so occlusion follows `mounted`, not the open flag.
+  // 浮层在退出动画期间仍会保持挂载；原生 Tier 2 视图必须等到动画结束后再恢复显示，
+  // 因此遮挡状态依据 `mounted` 而非开关布尔值。
   const inspectorPresence = usePresence(store.editMode)
   const healthPresence = usePresence(healthOpen)
   const permissionPresence = usePresence(Boolean(permissionPrompt))
@@ -413,7 +412,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         />
       )}
 
-      {/* Scene Graph Canvas Widgets (TopBar runs in its own persistent always-on-top topbarWindow) */}
+      {/* 场景图画布挂件（TopBar 运行在独立常驻置顶的 topbarWindow 中） */}
       <main
         className="fixed inset-0"
         style={{ zIndex: 10, pointerEvents: 'none' }}
@@ -437,15 +436,14 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                     return
                   }
                   nodeElsRef.current.set(node.id, el)
-                  // React only writes a style property when its value changes, so the DOM size
-                  // can drift from the scene (e.g. an imperative resize that ended on the stored
-                  // size, or a stale node left by an older build). Re-assert it outside of drags.
+                  // React 仅在值变化时才会写入 style 属性，因此 DOM 尺寸可能与场景数据漂移
+                  // （例如命令式缩放最终停在原尺寸，或旧版本留下的脏节点）。非拖拽态下重新对齐。
                   if (dragRef.current?.nodeId !== node.id) {
                     if (el.style.width !== `${node.w}px`) el.style.width = `${node.w}px`
                     if (el.style.height !== `${node.h}px`) el.style.height = `${node.h}px`
                   }
                 }}
-                // Native Tier 2 views cannot follow a CSS entrance animation, so they skip it.
+                // 原生 Tier 2 视图无法跟随 CSS 入场动画，因此跳过该类名。
                 className={plugin.manifest.tier === 2 ? undefined : 'desk-enter-pop'}
                 onMouseDown={() => {
                   store.setSelectedNodeId(node.id)
@@ -465,7 +463,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   contain: 'layout paint style',
                   borderRadius: isFrameless ? 0 : 'var(--desk-radius)',
                   background: isFrameless ? 'transparent' : 'var(--desk-bg-surface)',
-                  // Dropping the blur while dragging avoids re-blurring a moving backdrop every frame.
+                  // 拖拽期间关闭模糊，避免每一帧都对移动中的背景重新计算模糊。
                   backdropFilter: isFrameless || isDragging ? 'none' : 'var(--desk-material)',
                   WebkitBackdropFilter: isFrameless || isDragging ? 'none' : 'var(--desk-material)',
                   border:
@@ -477,7 +475,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   boxShadow: isFrameless
                     ? 'none'
                     : `${isDragging ? 'var(--desk-shadow-lifted)' : 'var(--desk-shadow)'}${isSelected ? `, ${SELECTION_GLOW}` : ''}`,
-                  // Selection ring drawn outside the border box, so its thickness never reflows the widget.
+                  // 选中高亮环绘制在 border box 之外，这样粗细变化不会导致挂件重排。
                   outline: isSelected ? `${store.editMode ? 3 : 2}px solid var(--desk-accent)` : 'none',
                   outlineOffset: 1,
                   transition: isDragging
@@ -496,8 +494,8 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       {/*
-                        Traffic lights: grey while the window is "inactive" (normal use),
-                        coloured and functional in Edit Mode — close / lock / frameless.
+                        红黄绿控制点：常规使用（非激活态）为灰色，
+                        编辑模式下着色并可操作——关闭 / 锁定 / 无边框。
                       */}
                       <span
                         className="desk-lights shrink-0"
@@ -617,10 +615,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           })}
 
         {/*
-          Resize knobs live outside the node box on purpose: a Tier 2 widget's native
-          WebContentsView is layered on top of the DOM inside the node, so a handle placed
-          in the bottom-right corner is visible through it but never receives the pointer.
-          Hidden while dragging because the knob follows the committed rect, not the live one.
+          缩放手柄有意放在节点容器外部：Tier 2 挂件的原生 WebContentsView 会叠加在
+          节点内部的 DOM 之上，因此放在右下角的手柄虽然看得见，但永远收不到指针事件。
+          拖拽期间隐藏手柄，因为它跟随的是已提交的矩形而非实时拖拽位置。
         */}
         {visibleNodes
           .filter((n) => n.visible)
@@ -664,8 +661,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           onMoveNodeToDisplay={moveNodeToDisplay}
           onClose={() => store.setEditMode(false)}
           onChangeLayoutMode={(mode) => {
-            // Canvas widgets have their own layout mode; the window manager's mode
-            // (top bar) no longer drives them.
+            // 画布挂件拥有独立的布局模式；窗口管理器（顶栏）的模式不再驱动它们。
             if (mode === 'free' || mode === 'tiling' || mode === 'grid' || mode === 'monocle') {
               store.setLayoutMode(mode)
             }
@@ -906,8 +902,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     setClosing(false)
   }, [])
 
-  // Keep the view mounted for one exit animation. The host delays hiding the overlay
-  // window by the same budget (see bootstrap.ts), so the animation is never cut off.
+  // 让视图在退出动画期间保持挂载。宿主会按相同的时长延迟隐藏 overlay 窗口
+  // （见 bootstrap.ts），因此动画不会被截断。
   const beginClose = useCallback(() => {
     if (closingRef.current) return
     closingRef.current = true
@@ -919,7 +915,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         setView(null)
         setClosing(false)
         setAgentContext(null)
-        // The host restores the full-display window once the view is gone.
+        // 视图销毁后，宿主会将窗口恢复至全屏显示。
         setOverlayOrigin({ x: 0, y: 0 })
       },
       reducedMotion ? 0 : MOTION_EXIT_MS
@@ -993,9 +989,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
     void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
 
-    // Hydrate the currently active overlay view after a late mount (e.g. lazily created
-    // secondary overlay window): the host's initial overlay:view broadcast may have raced
-    // ahead of this renderer's IPC subscription.
+    // 在延迟挂载（例如按需创建的副屏 overlay 窗口）后恢复当前激活的浮层视图：
+    // 宿主发出的初始 overlay:view 广播可能早于本渲染进程的 IPC 订阅到达。
     void rpc
       .invoke<{
         view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
@@ -1007,7 +1002,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (!res || res.view === null) return
         if (res.displayId && myDisplayId && res.displayId !== myDisplayId) return
         cancelPendingClose()
-        // Host-driven open: the host has just restored the full-display window.
+        // 宿主驱动打开：宿主刚刚将窗口恢复至全屏尺寸。
         setOverlayOrigin({ x: 0, y: 0 })
         setView(res.view)
         setAgentContext(
@@ -1027,7 +1022,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         displayId?: string
       }>('overlay:view', (ev) => {
         if (ev.view !== null && ev.displayId && myDisplayId && ev.displayId !== myDisplayId) {
-          // This overlay window belongs to another display: do not open, close any stale view.
+          // 该 overlay 窗口属于另一块显示器：不要打开，并关闭残留视图。
           beginClose()
           return
         }
@@ -1036,7 +1031,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           return
         }
         cancelPendingClose()
-        // Host-driven open: the host has just restored the full-display window.
+        // 宿主驱动打开：宿主刚刚将窗口恢复至全屏尺寸。
         setOverlayOrigin({ x: 0, y: 0 })
         setView(ev.view)
         setAgentContext(
@@ -1093,10 +1088,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   }, [view, slots, closeOverlay])
 
-  // The overlay window is transparent and always on top: while it covers the whole display,
-  // whatever is underneath pays for it (a video loses its hardware overlay plane). So the
-  // host shrinks the window to the panel's rectangle. This root keeps the full-display
-  // layout box and is shifted by the window origin, so the panel never moves on screen.
+  // overlay 窗口透明且始终置顶：当它覆盖整个显示器时，下方内容都要为此付出性能代价
+  // （例如视频会丢失硬件叠加层）。因此宿主会把窗口收缩到面板矩形范围。本根节点仍保持
+  // 全屏尺寸布局盒并按窗口原点偏移，从而确保面板在屏幕上的位置不动。
   const overlaySize = useMemo(() => {
     const mine = displays.find((d) => d.id === myDisplayId)
     return mine
@@ -1118,8 +1112,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       view && view !== 'launchpad' && isPanelViewEnabled
         ? overlayRootRef.current?.querySelector<HTMLElement>('[data-desk-panel]')
         : null
-    // Nothing is being shrunk for this view; make sure a pending report from the previous
-    // one cannot leave the root hidden.
+    // 当前视图不需要收缩窗口；确保上一视图尚未完成的汇报不会把根节点一直隐藏。
     if (!panel) {
       setPanelReady(true)
       return
@@ -1133,11 +1126,11 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     const report = () => {
       frame = 0
       if (cancelled) return
-      // offsetLeft / offsetTop are relative to the view root, which fills the display-sized
-      // box above, and ignore the entrance transform: display-relative DIP.
+      // offsetLeft / offsetTop 相对于填充整个显示器尺寸盒子的视图根节点，
+      // 且忽略入场 transform：结果为显示器相对 DIP 坐标。
       const rect = { x: panel.offsetLeft, y: panel.offsetTop, w: panel.offsetWidth, h: panel.offsetHeight }
       if (rect.w <= 0 || rect.h <= 0) return
-      // The first report moves the window under the panel, so hide it for that frame or two.
+      // 首次汇报会把窗口移动到面板下方，因此先隐藏一两帧避免跳动。
       if (first) setPanelReady(false)
       first = false
       void rpc
@@ -1327,8 +1320,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           top: -overlayOrigin.y,
           width: overlaySize.w,
           height: overlaySize.h,
-          // Makes this box the containing block for the views' `fixed inset-0` roots, so
-          // their layout does not change when the window shrinks around the panel.
+          // 使本容器成为各视图 `fixed inset-0` 根节点的包含块，
+          // 这样当窗口收缩贴合面板时，视图内部布局不会发生变化。
           transform: 'translateZ(0)',
           opacity: panelReady ? 1 : 0,
           pointerEvents: panelReady ? undefined : 'none',

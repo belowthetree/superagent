@@ -6,10 +6,9 @@ export interface FocusBorderOverlayLayout {
 }
 
 /**
- * Converts a physical-pixel Win32 visible frame rect into coordinates relative to
- * `overlayWindow`'s actual physical origin (handling Windows AppBar clamping where
- * Chromium may place `overlayWindow` at y = topBarHeightDip instead of y = 0).
- * Returns null for off-monitor or tiny windows.
+ * 将物理像素的 Win32 可见窗口框架矩形转换为相对于 `overlayWindow` 实际物理原点的坐标
+ * （处理 Windows AppBar 区域限制下 Chromium 可能将 `overlayWindow` 置于 y = topBarHeightDip 而非 y = 0 的情况）。
+ * 对于屏幕外或过小的窗口返回 null。
  */
 export function computeFocusBorderOverlayLayout(
   rectPx: SimpleRect,
@@ -56,7 +55,7 @@ export function computeFocusBorderOverlayLayout(
 }
 
 /**
- * Convenience wrapper assuming overlayWindow originates at displayBoundsDip.x/y.
+ * 便捷封装，假设 overlayWindow 的原点位于 displayBoundsDip.x/y。
  */
 export function computeFocusBorderDipRect(
   rectPx: SimpleRect,

@@ -23,7 +23,7 @@ import {
   type BundleImportPromptRequest,
 } from '@superagent/shared'
 import { executeWorkerCode } from '../packages/host-kernel/src/workers/tier2-worker'
-// @ts-expect-error ESM CLI script without .d.ts declaration
+// @ts-expect-error 无 .d.ts 声明的 ESM CLI 脚本
 import { packDeskpV2 } from '../scripts/superagent-pack.mjs'
 
 const tempDirs: string[] = []
@@ -64,7 +64,7 @@ async function createMultiFileThirdPartyPlugin(opts?: { requires?: Record<string
   await fsp.mkdir(path.join(pluginDir, 'assets'), { recursive: true })
   await fsp.mkdir(path.join(pluginDir, 'node_modules', 'spark-chart-lib'), { recursive: true })
 
-  // External pure-JS npm library NOT in Tier 1 whitelist
+  // 不在 Tier 1 白名单内的外部纯 JS npm 库
   await fsp.writeFile(
     path.join(pluginDir, 'node_modules', 'spark-chart-lib', 'package.json'),
     JSON.stringify({ name: 'spark-chart-lib', version: '2.4.0', main: 'index.js' }),
@@ -193,7 +193,7 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
     expect(assetRes.headers['Content-Type']).toBe('image/svg+xml')
     expect(new TextDecoder().decode(assetRes.body)).toContain('<circle')
 
-    // Simulate host restart with fresh Context pointing at same userdataDir
+    // 使用指向同一 userdataDir 的新 Context 模拟宿主重启
     await env.ctx.fiber.dispose()
     const ctx2 = new Context()
     ctx2.provide('hostDeps', {
@@ -216,7 +216,7 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
     expect(reloadedAsset.status).toBe(200)
     expect(new TextDecoder().decode(reloadedAsset.body)).toContain('<circle')
 
-    // Roundtrip exportDeskpV2 matches canonical hash
+    // exportDeskpV2 往返导出的结果与规范化哈希一致
     const reexported = await sbx2.exportDeskpV2('community.spark-panel')
     expect(reexported.format).toBe('superagent-deskp-v2')
     expect(reexported.sha256).toBe(
@@ -294,33 +294,33 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
     const { pkg } = await packDeskpV2({ pluginDir })
     const env = await createHostEnv()
 
-    // 1. Tampered SHA-256
+    // 1. SHA-256 被篡改
     await expect(
       env.sandboxHost.importDeskp(JSON.stringify({ ...pkg, bundleJs: pkg.bundleJs + '\n//x' }))
     ).rejects.toThrow(/SHA-256/)
 
-    // 2. Incompatible engines.superagent
+    // 2. engines.superagent 不兼容
     const badEngine = signV2({
       ...pkg,
       manifest: { ...pkg.manifest, engines: { superagent: '>=2.0.0', sdkProtocol: 1 } },
     })
     await expect(env.sandboxHost.importDeskp(JSON.stringify(badEngine))).rejects.toThrow(/宿主版本/)
 
-    // 3. Incompatible engines.sdkProtocol
+    // 3. engines.sdkProtocol 不兼容
     const badSdk = signV2({
       ...pkg,
       manifest: { ...pkg.manifest, engines: { superagent: '>=0.1.0 <1.0.0', sdkProtocol: 99 } },
     })
     await expect(env.sandboxHost.importDeskp(JSON.stringify(badSdk))).rejects.toThrow(/sdkProtocol/)
 
-    // 4. Unsupported externals
+    // 4. 不支持的 externals
     const badExt = signV2({
       ...pkg,
       manifest: { ...pkg.manifest, externals: ['react', 'lodash'] },
     })
     await expect(env.sandboxHost.importDeskp(JSON.stringify(badExt))).rejects.toThrow(/externals/)
 
-    // 5. Missing ctx.* requires and missing plugin requires
+    // 5. 缺少 ctx.* requires 与缺少前置插件 requires
     const badCtxReq = signV2({
       ...pkg,
       manifest: { ...pkg.manifest, requires: { 'ctx.nonexistent': '>=1' } },
@@ -333,21 +333,21 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
     })
     await expect(env.sandboxHost.importDeskp(JSON.stringify(badPluginReq))).rejects.toThrow(/前置插件/)
 
-    // 6. Asset path traversal
+    // 6. 静态资源路径穿越
     const badAsset = signV2({
       ...pkg,
       assets: { '../evil.txt': Buffer.from('nope').toString('base64') },
     })
     await expect(env.sandboxHost.importDeskp(JSON.stringify(badAsset))).rejects.toThrow(/非法静态资源路径/)
 
-    // 7. Undeclared .node addon rejected in importDeskp
+    // 7. importDeskp 拒绝未声明的 .node 原生插件
     const badNodeBundle = signV2({
       ...pkg,
       bundleJs: `${pkg.bundleJs}\nconst x = './addon.node';`,
     })
     await expect(env.sandboxHost.importDeskp(JSON.stringify(badNodeBundle))).rejects.toThrow(/\.node/)
 
-    // 8. Declared manifest.nativeAddons rejected by default, allowed only with explicit opt-in
+    // 8. 已声明的 manifest.nativeAddons 默认被拒绝，仅在显式允许时放行
     const withAddon = signV2({
       ...pkg,
       manifest: {
@@ -369,7 +369,7 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
     })
     expect(allowedAddon.status).toBe('active')
 
-    // 9. Undeclared .node addon rejected in packDeskpV2 CLI bundler
+    // 9. packDeskpV2 CLI 打包器拒绝未声明的 .node 原生插件
     const nativeDir = await makeTempDir('sa-p7-native-')
     await fsp.mkdir(path.join(nativeDir, 'src'), { recursive: true })
     await fsp.writeFile(
@@ -401,12 +401,12 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
     const { pkg } = await packDeskpV2({ pluginDir, includeSource: true })
     const env = await createHostEnv()
 
-    // 1. Tampered sourceTsx in prebuilt-bundle (--include-source)
+    // 1. prebuilt-bundle（--include-source）中的 sourceTsx 被篡改
     await expect(
       env.sandboxHost.importDeskp(JSON.stringify({ ...pkg, sourceTsx: 'export default () => <div>tampered</div>;' }))
     ).rejects.toThrow(/SHA-256/)
 
-    // 2. Tampered sourceTsx in source-jit v2 bundle
+    // 2. source-jit v2 包中的 sourceTsx 被篡改
     const jitPkg = signV2({
       ...pkg,
       manifest: { ...pkg.manifest, buildMode: 'source-jit' },
@@ -416,7 +416,7 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
       env.sandboxHost.importDeskp(JSON.stringify({ ...jitPkg, sourceTsx: 'export default () => <div>evil</div>;' }))
     ).rejects.toThrow(/SHA-256/)
 
-    // 3. Duplicate normalized asset keys ("logo.svg" and "assets/logo.svg")
+    // 3. 规范化后的静态资源键重复（"logo.svg" 与 "assets/logo.svg"）
     const dupAssets = {
       'logo.svg': Buffer.from('<svg/>').toString('base64'),
       'assets/logo.svg': Buffer.from('<svg id="evil"/>').toString('base64'),
@@ -428,7 +428,7 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
       env.sandboxHost.importDeskp(JSON.stringify({ ...pkg, assets: dupAssets }))
     ).rejects.toThrow(/重复/)
 
-    // 4. Third-party v2 cannot claim builtin: true or overwrite builtin.* namespace
+    // 4. 第三方 v2 包不得声称 builtin: true 或覆盖 builtin.* 命名空间
     const builtinSpoofV2 = signV2({
       ...pkg,
       manifest: { ...pkg.manifest, builtin: true },
@@ -445,7 +445,7 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
       env.sandboxHost.importDeskp(JSON.stringify(builtinNsV2))
     ).rejects.toThrow(/内置插件/)
 
-    // 5. Third-party v1 cannot claim builtin: true or overwrite builtin.* namespace
+    // 5. 第三方 v1 包不得声称 builtin: true 或覆盖 builtin.* 命名空间
     const v1Base = {
       format: 'superagent-deskp-v1',
       exportedAt: Date.now(),
@@ -475,7 +475,7 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
       .digest('hex')
     await expect(env.sandboxHost.importDeskp(JSON.stringify(v1Ns))).rejects.toThrow(/内置插件/)
 
-    // 6. Incompatible ctx.* version range rejected
+    // 6. 拒绝不兼容的 ctx.* 版本范围
     const badCtxVersion = signV2({
       ...pkg,
       manifest: { ...pkg.manifest, requires: { 'ctx.gateway': '>=99' } },
@@ -488,7 +488,7 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
   })
 
   it('catches minified ESM forbidden imports, allows CSS .node selectors, and enforces host.cjs allowlist', async () => {
-    // Minified ESM imports & dynamic import/require rejected
+    // 拒绝压缩后的 ESM 导入及动态 import/require
     expect(() => scanBundleJsSecurity('import e from"node:fs";console.log(e)')).toThrow(/node:fs/)
     expect(() => scanBundleJsSecurity('import{x}from"fs";console.log(x)')).toThrow(/fs/)
     expect(() => scanBundleJsSecurity('import"node:child_process";')).toThrow(/child_process/)
@@ -496,23 +496,23 @@ describe('Phase 7: prebuilt .deskp v2 bundle ecosystem', () => {
     expect(() => scanBundleJsSecurity('export{a}from"os";')).toThrow(/os/)
     expect(() => scanBundleJsSecurity('const x = "./addon.node";')).toThrow(/\.node/)
 
-    // Legitimate CSS selectors containing ".node" accepted
+    // 允许包含 ".node" 的合法 CSS 选择器
     expect(() =>
       scanBundleJsSecurity(`const sel = 'div.node'; const c = '.node'; const q = 'svg.node';`)
     ).not.toThrow()
-    // Valid shared-runtime minified import accepted
+    // 允许合法的 shared-runtime 压缩导入
     expect(() =>
       scanBundleJsSecurity(`import e from"plugin://shared-runtime/react.js";console.log(e);`)
     ).not.toThrow()
 
-    // hostCjs allowlist rejects os, dns, node:sqlite, and dynamic require(x)
+    // hostCjs 白名单拒绝 os、dns、node:sqlite 及动态 require(x)
     expect(() => scanHostCjsSecurity(`const os = require("os");`)).toThrow(/os/)
     expect(() => scanHostCjsSecurity(`const dns = require("dns");`)).toThrow(/dns/)
     expect(() => scanHostCjsSecurity(`const sq = require("node:sqlite");`)).toThrow(/node:sqlite/)
     expect(() => scanHostCjsSecurity(`const m = "buffer"; require(m);`)).toThrow(/动态 require/)
     expect(() => scanHostCjsSecurity(`const b = require("node:buffer");`)).not.toThrow()
 
-    // packDeskpV2 also rejects disallowed host builtin (e.g. os)
+    // packDeskpV2 同样拒绝不允许的宿主内置模块（如 os）
     const badHostDir = await makeTempDir('sa-p7-badhost-')
     await fsp.mkdir(path.join(badHostDir, 'src'), { recursive: true })
     await fsp.writeFile(
@@ -586,7 +586,7 @@ exports.Widget = function Widget() {
     expect(pkg.bundleJs).not.toContain('process.env.NODE_ENV')
     expect(() => scanBundleJsSecurity(pkg.bundleJs)).not.toThrow()
 
-    // VM-realm escapes blocked (codeGeneration strings disabled in VM realm)
+    // 阻止 VM 域逃逸（已在 VM 域中禁用字符串代码生成）
     for (const escapeCode of [
       `const f = this.constructor.constructor('return process')();`,
       `const f = emitBus.constructor('return process')();`,
@@ -604,7 +604,7 @@ exports.Widget = function Widget() {
       expect(res.error).toMatch(/disallowed|undefined|not a function/i)
     }
 
-    // Infinite loop inside exports.activate() / module.exports() is terminated by timeoutMs
+    // exports.activate() / module.exports() 中的死循环会被 timeoutMs 终止
     const hangActivate = executeWorkerCode({
       pluginId: 'evil.activate-hang',
       code: `module.exports.activate = function () { while (true) {} };`,
@@ -634,19 +634,19 @@ exports.Widget = function Widget() {
     new InspectHostService(env.ctx)
     const agent = new AgentService(env.ctx)
 
-    // First import has assets/logo.svg
+    // 首次导入包含 assets/logo.svg
     await env.sandboxHost.importDeskp(JSON.stringify(pkg))
     const oldAsset = await env.protocol.resolveRequest('plugin://community.spark-panel/assets/logo.svg')
     expect(oldAsset.status).toBe(200)
 
-    // Re-import without assets -> stale virtual asset must be cleared
+    // 重新导入不含静态资源 -> 必须清除陈旧的虚拟静态资源
     const updated = signV2({ ...pkg, assets: undefined })
     delete (updated as { assets?: unknown }).assets
     await env.sandboxHost.importDeskp(JSON.stringify(updated))
     const clearedAsset = await env.protocol.resolveRequest('plugin://community.spark-panel/assets/logo.svg')
     expect(clearedAsset.status).toBe(404)
 
-    // Sourceless prebuilt plugin must refuse AI modify without touching plugin files
+    // 无源码的预构建插件必须拒绝 AI 修改，且不改动插件文件
     const modRes = await agent.widgetPipeline.modifyPlugin({
       pluginId: 'community.spark-panel',
       instruction: '改个颜色',

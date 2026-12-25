@@ -6,9 +6,9 @@ export interface WindowHashParams {
 }
 
 /**
- * Lightweight parser for per-window hash query params emitted by the host, e.g.
- * `#desktop?displayId=123`, `#topbar?displayId=123&topbarMode=minimal`,
- * `#overlay?displayId=123`.
+ * 宿主所发单窗口 hash 查询参数的轻量解析器，例如：
+ * `#desktop?displayId=123`、`#topbar?displayId=123&topbarMode=minimal`、
+ * `#overlay?displayId=123`。
  */
 export function parseWindowHashParams(
   hash: string = typeof window !== 'undefined' ? window.location.hash : ''

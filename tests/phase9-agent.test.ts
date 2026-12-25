@@ -234,7 +234,7 @@ describe('Phase 9.1: Vercel AI SDK LLM router adapter', () => {
     expect(observedUsage).toEqual({ promptTokens: 12, completionTokens: 8, totalTokens: 20 })
     expect(observedAbortSignals[0]).toBeDefined()
 
-    // Already-aborted AbortSignal rejects immediately
+    // 已中止的 AbortSignal 会立即 reject
     const aborted = new AbortController()
     aborted.abort(new Error('user stopped'))
     await expect(
@@ -285,7 +285,7 @@ describe('Phase 9.1: Vercel AI SDK LLM router adapter', () => {
 
 describe('Phase 9.2: Agent ReAct loop, Tool Registry & tiered approvals', () => {
   it('truncates large outputs to 16 KB and triggers anti-loop hint after 2 identical failures', async () => {
-    const bigText = '汉'.repeat(10000) // ~30 KB UTF-8
+    const bigText = '汉'.repeat(10000) // 约 30 KB UTF-8
     const truncated = truncateToolOutput(bigText, 16384)
     expect(truncated.truncated).toBe(true)
     expect(Buffer.byteLength(String(truncated.value), 'utf8')).toBeLessThanOrEqual(16384)
@@ -404,7 +404,7 @@ describe('Phase 9.2: Agent ReAct loop, Tool Registry & tiered approvals', () => 
       },
     })
 
-    // 1) Balanced policy: first mutate prompts with allowSessionOption=true, second auto-allows after allow-session
+    // 1) Balanced 策略：首次 mutate 会弹窗询问（allowSessionOption=true），选择 allow-session 后第二次自动放行
     const approvals: AgentApprovalRequest[] = []
     ctx.on('agent:event', (ev) => {
       if (ev.type === 'approval-required') {
@@ -456,7 +456,7 @@ describe('Phase 9.2: Agent ReAct loop, Tool Registry & tiered approvals', () => 
 
     await sendAndWait(ctx, agent, { prompt: 'test approvals' })
 
-    expect(approvals.length).toBe(2) // m1 prompted; m2 allowed by session; d1 prompted
+    expect(approvals.length).toBe(2) // m1 弹窗；m2 由会话授权放行；d1 弹窗
     expect(approvals[0].toolName).toBe('test.mutate')
     expect(approvals[0].allowSessionOption).toBe(true)
     expect(approvals[1].toolName).toBe('test.danger')
@@ -464,7 +464,7 @@ describe('Phase 9.2: Agent ReAct loop, Tool Registry & tiered approvals', () => 
     expect(execLog).toEqual(['mutate:{"n":1}', 'mutate:{"n":2}'])
     expect(seenDenied.length).toBeGreaterThan(0)
 
-    // 2) Trusted policy STILL prompts for dangerous tools, while auto-allowing mutate
+    // 2) Trusted 策略对 dangerous 工具仍会弹窗询问，但会自动放行 mutate
     await agent.updateConfig({ approvalPolicy: 'trusted' })
     approvals.length = 0
     turn = 0
@@ -473,7 +473,7 @@ describe('Phase 9.2: Agent ReAct loop, Tool Registry & tiered approvals', () => 
     expect(approvals[0].toolName).toBe('test.danger')
     expect(approvals[0].allowSessionOption).toBe(false)
 
-    // 3) Strict policy always prompts for mutate with allowSessionOption=false
+    // 3) Strict 策略对 mutate 始终弹窗询问，且 allowSessionOption=false
     await agent.updateConfig({ approvalPolicy: 'strict' })
     approvals.length = 0
     turn = 0
@@ -565,13 +565,13 @@ describe('Phase 9.3: Absorbed widget.* pipeline tools', () => {
     expect(created.healed).toBe(true)
     expect(created.attempts).toBe(3)
 
-    // Modify works via pipeline tool
+    // 通过流水线工具执行修改可用
     ;(llm as any).chat = origChat
     agent.setTrialRunner(async () => ({ ok: true }))
     const src = await agent.widgetPipeline.getPluginSource('ai.widget.agent-heal')
     expect(src?.sourceTsx).toContain('OK')
 
-    // Sourceless prebuilt plugin refuses modification
+    // 无源码的预构建插件拒绝修改
     await ctx.sandboxHost.registerPlugin({
       manifest: {
         id: 'community.no-src',
@@ -612,7 +612,7 @@ describe('Phase 9.4: Session persistence, context compression & transparent memo
     expect(sessions[0].pinned).toBe(true)
     expect(sessions[1].title).toBe('重构规划')
 
-    // Append enough text to trigger summary checkpoint under a small budget
+    // 追加足够长的文本，以便在较小预算下触发摘要检查点
     for (let i = 0; i < 10; i++) {
       await agent.sessionStore.appendMessage(s1.id, {
         role: i % 2 === 0 ? 'user' : 'assistant',
@@ -624,19 +624,19 @@ describe('Phase 9.4: Session persistence, context compression & transparent memo
     expect(modelCtx[0].content).toContain('历史对话摘要检查点')
 
     const persisted = await agent.getSession(s1.id)
-    // All 10 original raw messages remain intact plus the appended summary checkpoint
+    // 所有 10 条原始消息保持完整，另附一条摘要检查点
     expect(persisted?.messages.filter((m) => m.kind !== 'summary').length).toBe(10)
     expect(persisted?.messages.some((m) => m.kind === 'summary')).toBe(true)
 
-    // Verify files live under userdata/agent/sessions/
+    // 验证文件保存在 userdata/agent/sessions/ 下
     const rawFile = await fsp.readFile(path.join(userdataDir, 'agent', 'sessions', `${s1.id}.json`), 'utf8')
     expect(rawFile).toContain('第 0 轮测试消息')
 
-    // Delete session removes file & index entry
+    // 删除会话会同时移除文件与索引项
     expect(await agent.deleteSession(s2.id)).toBe(true)
     expect(await agent.getSession(s2.id)).toBeNull()
 
-    // Memory CRUD + recall
+    // 记忆的增删改查与召回
     const mem = await agent.addMemory('偏好在副屏打开 Chrome，主屏使用 Dwindle 平铺', ['layout', 'chrome'], s1.id)
     expect(mem.sourceSessionId).toBe(s1.id)
     const recalled = await agent.sessionStore.recall('副屏 Chrome')
@@ -730,7 +730,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(callToolSpy).toHaveBeenCalledWith({ name: 'search', arguments: { q: 'cordis' } })
     expect(JSON.stringify(callRes)).toContain('called:search:cordis')
 
-    // Emergency stop shuts down MCP client/transport and removes mcp.* tools
+    // 紧急停止会关闭 MCP 客户端/传输层并移除 mcp.* 工具
     await agent.emergencyStopAndCleanup()
     expect(closeSpy).toHaveBeenCalledTimes(1)
     expect(transportCloseSpy).toHaveBeenCalledTimes(1)
@@ -743,7 +743,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
   it('forwards external runtime events, supports cancel, and returns fallback hint when unavailable', async () => {
     const { ctx, agent } = await createAgentEnv()
 
-    // Default disabled Paseo bridge emits run-error with fallbackRuntimeId: 'builtin'
+    // 默认禁用的 Paseo 桥接会发出携带 fallbackRuntimeId: 'builtin' 的 run-error
     const fallbackSession = await agent.createSession({ title: 'paseo-test', runtimeId: 'paseo' })
     const fallbackPromise = new Promise<AgentEvent[]>((resolve, reject) => {
       const collected: AgentEvent[] = []
@@ -766,7 +766,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     const errEv = fallbackEvs.find((e) => e.type === 'run-error')
     expect(errEv?.type === 'run-error' ? errEv.fallbackRuntimeId : undefined).toBe('builtin')
 
-    // Custom mock external runtime streams events and honors cancel
+    // 自定义 mock 外部运行时会流式推送事件并响应取消操作
     const cancelSpy = vi.fn(async () => undefined)
     const adapter: AgentRuntimeAdapter = {
       id: 'mock-ext',
@@ -843,10 +843,10 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     await llm.setActiveProvider('my-gateway')
     expect(llm.getActiveProvider().id).toBe('my-gateway')
 
-    // Refuses deleting mock-demo
+    // 拒绝删除 mock-demo
     await expect(llm.deleteProvider('mock-demo')).rejects.toThrow(/mock-demo/)
 
-    // Deleting active custom provider falls back cleanly to mock-demo
+    // 删除当前激活的自定义提供商时会干净地回退到 mock-demo
     expect(await llm.deleteProvider('my-gateway')).toBe(true)
     expect(llm.listProviders().some((p) => p.id === 'my-gateway')).toBe(false)
     expect(llm.getActiveProvider().id).toBe('mock-demo')
@@ -1036,7 +1036,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
       close: () => undefined,
     }))
 
-    // Toggle opencode on
+    // 开启 opencode
     await agent.updateConfig({
       externalRuntimes: {
         ...cfg.externalRuntimes,
@@ -1054,7 +1054,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
       { id: 'legacy-model', label: 'Legacy Model' },
     ])
 
-    // Bind searchAgent to ACP opencode + gpt-4.1 and verify sendMessage({ role: 'search' })
+    // 将 searchAgent 绑定到 ACP opencode + gpt-4.1 并验证 sendMessage({ role: 'search' })
     await agent.updateConfig({
       agents: {
         searchAgent: {
@@ -1073,8 +1073,8 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
       { sessionId: 'acp-m-1', configId: 'model-select', value: 'gpt-4.1' },
     ])
 
-    // A thinking effort on the binding is forwarded to the ACP agent and wins over a stale
-    // per-message value; `default` means "model default" and sends nothing.
+    // 绑定配置中的思考强度会转发给 ACP agent，并覆盖过时的单条消息值；
+    // `default` 表示“模型默认”，不发送该配置。
     await agent.updateConfig({
       agents: {
         searchAgent: {
@@ -1158,7 +1158,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
       })
     )
 
-    // OpenAI compatible discovery
+    // OpenAI 兼容协议的模型发现
     const oaRes = await llm.discoverModels({
       api: 'openai-completions',
       baseUrl: 'https://proxy.example/v1/',
@@ -1174,7 +1174,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(capturedCalls.at(-1)?.headers.Authorization).toBe('Bearer sk-oa')
     expect(capturedCalls.at(-1)?.url).toBe('https://proxy.example/v1/models')
 
-    // Anthropic discovery headers
+    // Anthropic 模型发现请求头
     const anRes = await llm.discoverModels({
       api: 'anthropic-messages',
       baseUrl: 'https://api.anthropic.com/v1',
@@ -1185,7 +1185,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(capturedCalls.at(-1)?.headers['x-api-key']).toBe('sk-ant')
     expect(capturedCalls.at(-1)?.headers['anthropic-version']).toBe('2023-06-01')
 
-    // Gemini discovery strips models/ prefix
+    // Gemini 模型发现会去除 models/ 前缀
     const gmRes = await llm.discoverModels({
       api: 'google-generative-ai',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
@@ -1195,7 +1195,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(gmRes.models[0]).toEqual({ id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' })
     expect(capturedCalls.at(-1)?.headers['x-goog-api-key']).toBe('sk-gem')
 
-    // Remote provider without key returns catalog immediately without calling fetch
+    // 未配置密钥的远程提供商直接返回内置目录，不发起 fetch
     await llm.upsertProvider({
       id: 'deepseek',
       provider: 'deepseek',
@@ -1210,7 +1210,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(catalogRes.models.some((m) => m.id === 'deepseek-chat')).toBe(true)
     expect(capturedCalls.length).toBe(fetchCountBefore)
 
-    // HTTP error falls back gracefully
+    // HTTP 错误时会优雅回退
     const failRes = await llm.discoverModels({
       api: 'openai-completions',
       baseUrl: 'https://fail.example/v1',
@@ -1220,7 +1220,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(failRes.source).toBe('catalog')
     expect(failRes.error).toContain('401')
 
-    // Upsert multi-protocol custom provider & route searchAgent to it
+    // 添加/更新多协议自定义提供商并将 searchAgent 路由至该提供商
     await llm.upsertProvider({
       id: 'corp-claude',
       provider: 'anthropic',
@@ -1265,7 +1265,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(llmSearchRes.events.some((e) => e.type === 'text-delta' && e.delta === 'LLM search routed ok')).toBe(true)
     expect(observedRoute).toEqual([{ providerId: 'corp-claude', modelId: 'claude-sonnet-4-20250514' }])
 
-    // Custom provider deletion removes entry cleanly, and re-upsert restores it
+    // 删除自定义提供商时会干净地移除条目，重新添加/更新可将其恢复
     await llm.upsertProvider({
       id: 'ollama',
       provider: 'ollama',
@@ -1278,7 +1278,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(llm.listProviders().some((p) => p.id === 'ollama')).toBe(false)
     const mergedAfterDelete = await ctx.configPatch.getMerged()
     expect(mergedAfterDelete.llmProviders.ollama).toBeUndefined()
-    // Emit patch change to force syncFromConfig
+    // 发出 patch 变更事件以强制触发 syncFromConfig
     ctx.emit('config:patch-changed', {})
     await new Promise((r) => setTimeout(r, 20))
     expect(llm.listProviders().some((p) => p.id === 'ollama')).toBe(false)
@@ -1299,7 +1299,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
   it('migrates legacy opencode-acp entry into opencode and preserves customized opencode-acp', async () => {
     const { ctx, agent } = await createAgentEnv()
 
-    // 1) Legacy default entry persisted in desk.patch.yml without explicit opencode entry
+    // 1) desk.patch.yml 中持久化了旧版默认条目，但未显式配置 opencode 条目
     await ctx.configPatch.applyPatch((cur) => {
       cur.agent = {
         externalRuntimes: {
@@ -1335,7 +1335,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(runtimes.some((r) => r.id === 'opencode-acp')).toBe(false)
     expect(runtimes.some((r) => r.id === 'opencode' && r.enabled)).toBe(true)
 
-    // Saving config cleans legacy opencode-acp out of desk.patch.yml without mutating caller patch
+    // 保存配置会从 desk.patch.yml 中清理旧版 opencode-acp，且不修改调用方传入的 patch
     await agent.updateConfig({ approvalPolicy: 'balanced' })
     const rawPatchAfterPolicy = await ctx.configPatch.getPatch()
     expect(rawPatchAfterPolicy.agent?.externalRuntimes?.['opencode-acp']).toBeUndefined()
@@ -1357,7 +1357,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(rawPatch.agent?.externalRuntimes?.['opencode-acp']).toBeUndefined()
     expect(callerPatch.externalRuntimes['opencode-acp']).toBeDefined()
 
-    // 2) Customized opencode-acp entry (custom cwd / command) must be preserved
+    // 2) 自定义的 opencode-acp 条目（自定义 cwd / command）必须予以保留
     const customExternal = {
       ...cfg.externalRuntimes,
       'opencode-acp': {
@@ -1386,7 +1386,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(defaultProviders.map((p) => p.id)).toEqual(['mock-demo'])
     expect(defaultProviders[0].enabled).toBe(false)
 
-    // 1) AI SDK streamText receives `reasoning` only when reasoningEffort is explicit (not 'default')
+    // 1) 仅当显式指定 reasoningEffort（非 'default'）时，AI SDK streamText 才会收到 `reasoning`
     const observedReasoning: Array<unknown> = []
     llm.setModelFactoryForTesting(() =>
       new MockLanguageModelV4({
@@ -1409,7 +1409,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     await llm.chatStream({ messages: [{ role: 'user', content: 'hi' }], reasoningEffort: 'default' }, {})
     expect(observedReasoning).toEqual(['high', undefined])
 
-    // 2) ACP extracts thought_level options and forwards reasoningEffort via session/set_config_option
+    // 2) ACP 会提取 thought_level 选项，并通过 session/set_config_option 转发 reasoningEffort
     const setConfigCalls: unknown[] = []
     agent.setAcpConnectionFactoryForTesting(async (_id, _cfg, handlers) => ({
       pid: 7777,
@@ -1515,7 +1515,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
             sessionId: 'acp-p-1',
             configOptions: [
               modelOption('fast'),
-              // No category: detection must fall back to the configId.
+              // 无 category：检测逻辑必须回退到 configId。
               {
                 configId: 'thought_level',
                 type: 'select',
@@ -1575,12 +1575,12 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
       },
     })
 
-    // Default model: one thought level, detected through `configId` alone.
+    // 默认模型：仅有一个思考强度选项，且仅通过 `configId` 检测。
     const base = await agent.listModelsForProvider('acp', 'opencode')
     expect(base.reasoningOptions).toEqual([{ id: 'low', label: 'Low' }])
     expect(base.currentReasoning).toBe('low')
 
-    // Selected model: applying it to the probe session returns that model's own list.
+    // 已选模型：将其应用到探测会话后会返回该模型自身的选项列表。
     const deep = await agent.listModelsForProvider('acp', 'opencode', { modelId: 'deep' })
     expect(setConfigCalls).toEqual([{ sessionId: 'acp-p-1', configId: 'model', value: 'deep' }])
     expect(deep.reasoningOptions).toEqual([
@@ -1589,12 +1589,12 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     ])
     expect(deep.currentReasoning).toBe('high')
 
-    // The list is cached for that model: asking again does not touch the agent.
+    // 该模型的列表已缓存：再次查询不会访问 agent。
     const cached = await agent.listModelsForProvider('acp', 'opencode', { modelId: 'deep' })
     expect(setConfigCalls).toHaveLength(1)
     expect(cached.reasoningOptions).toEqual(deep.reasoningOptions)
 
-    // A config_option_update notification replaces the list.
+    // config_option_update 通知会替换该列表。
     await sendAndWait(ctx, agent, { prompt: '通知更新思考强度', runtimeId: 'opencode' } as never)
     const afterUpdate = await agent.listModelsForProvider('acp', 'opencode')
     expect(afterUpdate.reasoningOptions).toEqual([{ id: 'max', label: 'Max' }])
@@ -1671,7 +1671,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
       },
     })
 
-    // 1. Response omits model option: keep session/new models, update thought levels.
+    // 1. 响应省略了 model 选项：保留 session/new 的模型列表，更新思考强度选项。
     mode = 'thought-only'
     const thoughtOnly = await agent.listModelsForProvider('acp', 'opencode', {
       refresh: true,
@@ -1685,7 +1685,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(thoughtOnly.reasoningOptions).toEqual([{ id: 'high', label: 'High' }])
     expect(thoughtOnly.currentReasoning).toBe('high')
 
-    // 2. Response has configOptions array without thought_level: keep models, clear stale thought levels.
+    // 2. 响应包含 configOptions 数组但不含 thought_level：保留模型列表，清除过时的思考强度选项。
     mode = 'model-only'
     const modelOnly = await agent.listModelsForProvider('acp', 'opencode', {
       refresh: true,
@@ -1698,7 +1698,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     ])
     expect(modelOnly.reasoningOptions).toBeUndefined()
 
-    // 3. Response has no configOptions array ({}): keep session/new models and reasoning options.
+    // 3. 响应不包含 configOptions 数组（{}）：保留 session/new 的模型列表与推理选项。
     mode = 'empty'
     const emptyResp = await agent.listModelsForProvider('acp', 'opencode', {
       refresh: true,

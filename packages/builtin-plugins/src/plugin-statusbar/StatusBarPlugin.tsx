@@ -23,7 +23,7 @@ import type {
 
 export interface StatusBarPluginProps {
   editMode: boolean
-  /** Disables the Window switcher menu item while tiling mode blocks Alt+Tab. */
+  /** 平铺模式屏蔽 Alt+Tab 时禁用窗口切换器菜单项。 */
   tilingActive?: boolean
   themePreset: ThemePresetId
   attachStatus: DesktopAttachStatus
@@ -31,9 +31,9 @@ export interface StatusBarPluginProps {
   agentStatus?: AgentStatusSummary | null
   brokenCount: number
   pluginCount: number
-  /** 'minimal' renders the compact secondary-display top bar (default 'full' keeps primary unchanged). */
+  /** 'minimal' 渲染紧凑型副屏顶栏（默认 'full' 保持主屏外观不变）。 */
   variant?: 'full' | 'minimal'
-  /** Multi-monitor screen badge such as `屏 1` / `屏 2`. */
+  /** 多屏显示器角标，例如 `屏 1` / `屏 2`。 */
   displayBadge?: string
   onOpenLauncher: () => void
   onOpenSwitcher: () => void
@@ -55,8 +55,7 @@ const THEME_LABELS: Record<ThemePresetId, string> = {
 }
 
 /**
- * macOS-style menu bar: translucent material, bold app name, plain-text menus on the left,
- * borderless status items on the right.
+ * macOS 风格菜单栏：半透明材质、加粗应用名、左侧纯文本菜单、右侧无边框状态项。
  */
 export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   editMode,
@@ -104,7 +103,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
       <span
         className="w-3.5 h-3.5 rounded-[4px] shrink-0"
         style={{
-          // The light preset is monochrome: fade the accent into grey instead of indigo.
+          // 浅色预设为单色风格：将强调色渐变过渡到灰色而非靛蓝色。
           background: isLightTheme
             ? 'linear-gradient(145deg, var(--desk-accent), color-mix(in srgb, var(--desk-accent) 55%, #8e8e93))'
             : 'linear-gradient(145deg, var(--desk-accent), color-mix(in srgb, var(--desk-accent) 55%, #5e5ce6))',
@@ -128,7 +127,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           color: 'var(--desk-text-primary)',
         }}
       >
-        {/* Left: compact brand + display badge (Win+D) and search */}
+        {/* 左侧：紧凑品牌标识、显示器角标 (Win+D) 与搜索 */}
         <div className="flex items-center gap-0.5 min-w-0 shrink-0">
           {onShowDesktop ? (
             <button
@@ -177,7 +176,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           )}
         </div>
 
-        {/* Right: clock */}
+        {/* 右侧：时钟 */}
         <div className="flex items-center gap-1 text-[13px] shrink-0 whitespace-nowrap">
           <span className="pl-1.5 ml-0.5 font-medium tabular-nums">{timeStr}</span>
         </div>
@@ -197,7 +196,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         color: 'var(--desk-text-primary)',
       }}
     >
-      {/* Left: Brand & menus */}
+      {/* 左侧：品牌标识与菜单 */}
       <div className="flex items-center gap-0.5 min-w-0 shrink-0">
         {onShowDesktop ? (
           <button
@@ -278,7 +277,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         </button>
       </div>
 
-      {/* Right: status items */}
+      {/* 右侧：状态项 */}
       <div className="flex items-center gap-1 text-[13px] shrink-0 whitespace-nowrap">
         <button
           onClick={onCycleTheme}

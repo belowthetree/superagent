@@ -20,19 +20,19 @@
 #endif
 
 /*
- * superagent low-level Win32 hook helper (WH_KEYBOARD_LL + SetWinEventHook).
- * Runs outside Electron's JS thread so callbacks complete in microseconds
- * and never hit Windows LowLevelHooksTimeout (~200-300ms).
+ * superagent 底层 Win32 钩子辅助进程（WH_KEYBOARD_LL + SetWinEventHook）。
+ * 运行在 Electron 的 JS 线程之外，因此回调可在微秒级内完成，
+ * 不会触发 Windows 的 LowLevelHooksTimeout（约 200-300ms）。
  *
- * Stdout emits newline-delimited JSON events.
- * Stdin accepts line commands: "pause", "resume", "reset",
- * "wind-pause", "wind-resume", "tiling-pause", "tiling-resume",
- * "winarrow-pause", "winarrow-resume",
- * "overlay-arm <overlayHwnd> [keepHwnd ...]", "overlay-disarm",
- * "appbar-track <hwnd>", "appbar-untrack <hwnd>", "appbar-clear",
- * "taskbar-hide <prevState> <autoHideChanged>",
- * "taskbar-autohide <prevState> <autoHideChanged>", "taskbar-restore", "quit".
- * argv[1] (optional): parent process PID to watch for crash self-destruct.
+ * stdout 输出换行分隔的 JSON 事件。
+ * stdin 接受按行输入以下命令："pause"、"resume"、"reset"、
+ * "wind-pause"、"wind-resume"、"tiling-pause"、"tiling-resume"、
+ * "winarrow-pause"、"winarrow-resume"、
+ * "overlay-arm <overlayHwnd> [keepHwnd ...]"、"overlay-disarm"、
+ * "appbar-track <hwnd>"、"appbar-untrack <hwnd>"、"appbar-clear"、
+ * "taskbar-hide <prevState> <autoHideChanged>"、
+ * "taskbar-autohide <prevState> <autoHideChanged>"、"taskbar-restore"、"quit"。
+ * argv[1]（可选）：要监控的父进程 PID，用于在父进程崩溃时自动退出。
  */
 
 enum HookEventType {
@@ -500,7 +500,7 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
     } else if (strcmp(buf, "taskbar-restore") == 0) {
       PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_RESTORE, 0, 0);
     } else if (strncmp(buf, "overlay-arm ", 12) == 0) {
-      /* overlay-arm <overlayHwnd> [keepHwnd ...]: presses inside these windows are not "outside" */
+      /* overlay-arm <overlayHwnd> [keepHwnd ...]：位于这些窗口内的点击不算“外部点击” */
       char* cursor = buf + 12;
       HWND overlay = (HWND)(ULONG_PTR)strtoull(cursor, &cursor, 10);
       HWND keep[MAX_OVERLAY_KEEP_HWNDS];
@@ -530,7 +530,7 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       LeaveCriticalSection(&g_cs);
     }
   }
-  /* Parent closed stdin pipe -> auto-exit to avoid leaving orphaned hook */
+  /* 父进程关闭了 stdin 管道 -> 自动退出，避免留下孤立钩子 */
   PostThreadMessageW(g_mainThreadId, WM_QUIT, 0, 0);
   return 0;
 }
@@ -562,7 +562,7 @@ static void suppress_modifier_tap(void) {
 
 static BOOL WINAPI console_ctrl_handler(DWORD ctrlType) {
   if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT) {
-    /* Ignore dev-console Ctrl+C so parent_watch_thread survives to restore Windows state */
+    /* 忽略开发控制台的 Ctrl+C，确保 parent_watch_thread 能继续存活以恢复 Windows 状态 */
     return TRUE;
   }
   if (ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_LOGOFF_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {
@@ -587,7 +587,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
     int altDown = ((kb->flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
     int winDown = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
 
-    /* Track standalone Win key tap WITHOUT swallowing Win keydown so native Win combos keep working */
+    /* 跟踪独立的 Win 键轻按，同时不吞掉 Win 按下事件，以便原生 Win 组合键继续生效 */
     int isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
     if (InterlockedCompareExchange(&g_winKeyDown, 0, 0) != 0 && !winDown && !isWinKey) {
       InterlockedExchange(&g_winKeyDown, 0);
@@ -601,7 +601,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       InterlockedExchange(&g_winComboUsed, 1);
     }
 
-    /* Win+D takeover (independent of Alt+Tab g_enabled toggle) */
+    /* Win+D 接管（独立于 Alt+Tab 的 g_enabled 开关） */
     if (InterlockedCompareExchange(&g_winDEnabled, 0, 0) != 0) {
       if (kb->vkCode == 0x44 /* 'D' */) {
         if (isDown && winDown && !ctrlDown && !altDown && !shiftDown) {
@@ -620,8 +620,8 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Alt+Space Spotlight search bar takeover (independent of tiling & Alt+Tab toggle).
-     * Skipped while the Alt+Tab switcher is up, where Space confirms the selection. */
+    /* Alt+Space 聚光灯搜索栏接管（独立于平铺模式与 Alt+Tab 开关）。
+     * 当 Alt+Tab 切换器显示时跳过，此时空格键用于确认选中项。 */
     if (InterlockedCompareExchange(&g_altTabActive, 0, 0) == 0) {
       if (kb->vkCode == VK_SPACE) {
         if (isDown && altDown && !winDown && !ctrlDown && !shiftDown) {
@@ -640,7 +640,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Shared Win+Arrow / Ctrl+Win+Arrow takeover (enabled in both tiling and agent-deck modes) */
+    /* 共享的 Win+方向键 / Ctrl+Win+方向键 接管（在平铺模式和 agent-deck 模式下均启用） */
     if (InterlockedCompareExchange(&g_winArrowEnabled, 0, 0) != 0) {
       int arrowIdx = -1;
       int focusEv = 0;
@@ -669,7 +669,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Tiling-mode exclusive Win+N / Win+M shortcuts + complete Alt+Tab block */
+    /* 平铺模式专属 Win+N / Win+M 快捷键 + 完全屏蔽 Alt+Tab */
     if (InterlockedCompareExchange(&g_tilingWinEnabled, 0, 0) != 0) {
       if (kb->vkCode == VK_TAB) {
         if (isDown && altDown && !winDown) {
@@ -715,7 +715,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Standalone Win key tap -> toggle macOS Launchpad & Window Dock */
+    /* 独立轻按 Win 键 -> 切换 macOS Launchpad 与窗口 Dock */
     if (isUp && isWinKey) {
       InterlockedExchange(&g_winDSwallowed, 0);
       for (int i = 0; i < 4; i++) {
@@ -739,14 +739,14 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
 
     LONG active = InterlockedCompareExchange(&g_altTabActive, 0, 0);
 
-    /* Auto-unstuck guard if Alt keyup was swallowed by UAC / Lock Screen */
+    /* 自动防卡键保护：防止 Alt 抬起事件被 UAC 或锁屏吞掉 */
     if (active && !isUp && !altDown) {
       InterlockedExchange(&g_altTabActive, 0);
       enqueue_event(EV_ALT_RELEASE);
       return CallNextHookEx(g_hook, nCode, wParam, lParam);
     }
 
-    /* Ctrl+Alt+Tab: Windows sticky window switcher */
+    /* Ctrl+Alt+Tab：Windows 粘滞窗口切换器 */
     if (kb->vkCode == VK_TAB && altDown && ctrlDown && !winDown) {
       if (isDown) {
         suppress_modifier_tap();
@@ -758,7 +758,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Alt+Tab: classic hold-to-browse switcher */
+    /* Alt+Tab：经典的按住浏览切换器 */
     if (kb->vkCode == VK_TAB && altDown && !ctrlDown && !winDown) {
       if (isDown) {
         if (!active) {
@@ -810,12 +810,10 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
 }
 
 /*
- * While armed with `overlay-arm <overlayHwnd> [keepHwnd ...]`, reports mouse-button presses
- * that land outside the overlay window and the other listed windows (top bars). The host
- * uses it to close a panel when the user clicks outside of it: the overlay window is shrunk
- * to the panel, so such a click never reaches its renderer. Both the cursor point and the
- * window rectangles are read in this process, so no hit test and no cross-process
- * coordinates are involved. The click is never swallowed.
+ * 在通过 `overlay-arm <overlayHwnd> [keepHwnd ...]` 布防期间，上报落在 overlay 窗口
+ * 以及其他列出的窗口（如顶栏）之外的鼠标按键点击事件。宿主用它在用户点击面板外部时
+ * 关闭面板：overlay 窗口会收缩到面板大小，因此这类点击不会到达其渲染进程。光标位置与
+ * 窗口矩形均在本进程内读取，不涉及命中测试或跨进程坐标转换。该点击永远不会被吞掉。
  */
 static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lParam) {
   if (nCode == HC_ACTION &&
@@ -947,10 +945,9 @@ static void CALLBACK win_event_proc(
 }
 
 /*
- * Without a DPI manifest the process is DPI-unaware and Windows virtualizes the coordinates
- * it reads, while low-level hook structs carry physical pixels. Opt into per-monitor
- * awareness so cursor points and window rectangles are in the same physical space the host
- * works in (it compares them against physical display bounds).
+ * 如果没有 DPI manifest，进程默认是 DPI 非感知的，Windows 会虚拟化其读取到的坐标，
+ * 而底层钩子结构体携带的是物理像素。启用按显示器 DPI 感知，使光标位置与窗口矩形
+ * 处于宿主使用的同一物理坐标空间（宿主会将它们与物理显示器边界比较）。
  */
 static void enable_per_monitor_dpi_awareness(void) {
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -1009,7 +1006,7 @@ int main(int argc, char** argv) {
   g_winHooks[2] = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, NULL, win_event_proc, 0, 0, weFlags);
   g_winHooks[3] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, NULL, win_event_proc, 0, 0, weFlags);
 
-  /* Best effort: without it the host simply cannot see clicks outside a panel. */
+  /* 尽力而为：缺少该钩子时，宿主只是无法感知面板外部的点击。 */
   g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, low_level_mouse_proc, GetModuleHandleW(NULL), 0);
 
   enqueue_event(EV_READY);

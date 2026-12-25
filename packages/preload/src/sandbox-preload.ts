@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { LlmMessage, SandboxBridge, ThemeTokens } from '@superagent/shared'
 
-// Resolve pluginId from plugin://<pluginId>/... URL
+// 从 plugin://<pluginId>/... URL 解析 pluginId
 function getPluginId(): string {
   try {
     const loc = (globalThis as { location?: { href?: string } }).location
@@ -10,15 +10,15 @@ function getPluginId(): string {
       if (url.protocol === 'plugin:') return url.hostname
     }
   } catch {
-    // ignore
+    // 忽略
   }
   return 'unknown'
 }
 
 const pluginId = getPluginId()
 
-// Immediately respond to main-process health pings on the renderer main thread.
-// If the plugin executes `while (true) {}`, this listener cannot fire and the watchdog circuit-breaks it.
+// 在渲染进程主线程立即响应主进程的健康检查 ping。
+// 若插件执行了 `while (true) {}`，此监听器将无法触发，看门狗会将其熔断。
 ipcRenderer.on('sandbox:ping', (_event, seq: number) => {
   ipcRenderer.send('sandbox:pong', { pluginId, seq, ts: Date.now() })
 })
@@ -32,7 +32,7 @@ ipcRenderer.on('sandbox:props', (_event, props: Record<string, unknown>) => {
     try {
       h(props)
     } catch {
-      // swallow listener errors
+      // 吞掉监听器异常
     }
   }
 })
@@ -43,7 +43,7 @@ ipcRenderer.on('sandbox:theme', (_event, tokens: ThemeTokens) => {
     try {
       h(tokens)
     } catch {
-      // swallow listener errors
+      // 吞掉监听器异常
     }
   }
 })
@@ -55,7 +55,7 @@ ipcRenderer.on('sandbox:bus-event', (_event, msg: { topic: string; payload: unkn
     try {
       h(msg.payload)
     } catch {
-      // swallow
+      // 忽略异常
     }
   }
 })

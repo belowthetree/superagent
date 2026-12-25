@@ -58,16 +58,15 @@ function sizeClose(a: number, b: number): number {
 }
 
 /**
- * Host-side display topology coordinator. Pure and Electron-free so it can be
- * unit-tested with synthetic Electron/Win32 monitor snapshots.
+ * 宿主侧显示器拓扑协调器。保持纯逻辑且不依赖 Electron，以便使用
+ * 合成的 Electron/Win32 显示器快照进行单元测试。
  */
 export class DisplayRegistry {
   private displays: DisplayMetrics[] = []
 
   /**
-   * Reconciles Electron's display list with authoritative Win32 physical monitor
-   * info. Never derives cross-monitor physical origins by `boundsDip.x * scaleFactor`
-   * when Win32 information is available.
+   * 将 Electron 的显示器列表与权威的 Win32 物理显示器信息对齐。
+   * 当存在 Win32 信息时，绝不通过 `boundsDip.x * scaleFactor` 推导跨屏物理原点。
    */
   sync(
     electronDisplays: readonly ElectronDisplayInput[],
@@ -200,7 +199,7 @@ export class DisplayRegistry {
     const usedMonitors = new Set<number>()
     const usedElectrons = new Set<number>()
 
-    // 1) Anchor primary displays together when possible.
+    // 1) 尽可能先将主显示器配对作为锚点。
     const electronPrimaryIdx = (() => {
       const idx = electrons.findIndex((e) => e.isPrimary === true)
       return idx >= 0 ? idx : 0
@@ -238,7 +237,7 @@ export class DisplayRegistry {
       if (dh <= 0.02) score += 120
       if ((e.isPrimary === true) === m.isPrimary) score += 60
 
-      // Topology direction relative to the anchored primary pair.
+      // 相对于已锚定主显示器对的拓扑方向。
       const eC = center({
         x: e.bounds.x,
         y: e.bounds.y,
@@ -261,7 +260,7 @@ export class DisplayRegistry {
       if (sy === smy) score += 80
       else score -= 120
 
-      // Normalized relative position similarity (scale-independent).
+      // 归一化相对位置相似度（与缩放比例无关）。
       const normEDx = eDx / Math.max(1, ePrimaryRect.w)
       const normEDy = eDy / Math.max(1, ePrimaryRect.h)
       const normMDx = mDx / Math.max(1, mPrimaryRect.w)
@@ -271,7 +270,7 @@ export class DisplayRegistry {
       return score
     }
 
-    // 2) Greedily assign remaining pairs by best score.
+    // 2) 按最高分贪心地分配剩余配对。
     const remainingPairs: Array<{ ei: number; mi: number; score: number }> = []
     for (let ei = 0; ei < electrons.length; ei++) {
       if (usedElectrons.has(ei)) continue
@@ -288,7 +287,7 @@ export class DisplayRegistry {
       usedMonitors.add(pair.mi)
     }
 
-    // 3) Fallback: any unmatched Electron display takes the next unused monitor in order.
+    // 3) 兜底：任何未匹配的 Electron 显示器按顺序取下一个未使用的显示器。
     for (let ei = 0; ei < electrons.length; ei++) {
       if (result[ei]) continue
       for (let mi = 0; mi < monitors.length; mi++) {

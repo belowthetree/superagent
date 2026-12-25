@@ -5,9 +5,9 @@ import type { HostRpcService } from '../client-kernel'
 
 export interface Tier2SlotHandle {
   /**
-   * Re-read the container rect and push it to the native view.
-   * ResizeObserver does not fire for transform-only moves, so the compositor calls
-   * this while dragging a Tier 2 node.
+   * 重新读取容器矩形并同步给原生视图。
+   * ResizeObserver 不会响应仅由 transform 引起的位移，因此合成器在拖拽
+   * Tier 2 节点时会主动调用该方法。
    */
   syncBounds: () => void
 }
@@ -16,15 +16,15 @@ interface Tier2SlotProps {
   plugin: PluginRuntimeState
   props: Record<string, unknown>
   rpc: HostRpcService
-  /** Hide native WebContentsView whenever Edit Mode / modals / overlays are open so DOM is never occluded. */
+  /** 当编辑模式 / 弹窗 / 浮层打开时隐藏原生 WebContentsView，避免遮挡 DOM。 */
   occluded: boolean
   rect: { x: number; y: number; w: number; h: number }
   headerHeight: number
-  /** Target display whose desktopWindow should host the native WebContentsView. */
+  /** 负责承载该原生 WebContentsView 的目标显示器 desktopWindow。 */
   displayId?: string
   /**
-   * Queried at unmount time: when the node still exists in the scene (e.g. moved to another
-   * display), the old desktop's slot must not unmount/destroy the shared Tier 2 view.
+   * 在卸载时查询：若节点仍存在于场景中（例如被移到另一块显示器），
+   * 旧显示器上的插槽不得卸载或销毁共享的 Tier 2 视图。
    */
   shouldPreserveOnUnmount?: () => boolean
   onAiRepair: (pluginId: string, errorMessage: string) => void
@@ -105,8 +105,8 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
         ro.disconnect()
         window.removeEventListener('resize', syncBounds)
       }
-      // rect.* / headerHeight / displayId are commit triggers: once React applies the new
-      // layout the measured rect is authoritative, so they must re-run the measurement.
+      // rect.* / headerHeight / displayId 是提交触发器：一旦 React 应用了新布局，
+      // 测量得到的矩形才是权威值，因此需要重新执行测量。
     }, [
       plugin.manifest.id,
       isBroken,

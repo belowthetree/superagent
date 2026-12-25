@@ -88,9 +88,8 @@ function toLlmMessages(messages: AgentSessionMessage[]): LlmMessage[] {
 }
 
 /**
- * Atomic file-backed persistence for Agent multi-sessions (`userdata/agent/sessions/`),
- * automatic context compression checkpoints (preserving raw history), and transparent
- * long-term memory (`userdata/agent/memory.json`).
+ * 面向智体多会话（`userdata/agent/sessions/`）、自动上下文压缩检查点（保留原始历史）
+ * 与透明长期记忆（`userdata/agent/memory.json`）的原子化文件持久化存储。
  */
 export class AgentSessionStore {
   readonly agentDir: string
@@ -305,7 +304,7 @@ export class AgentSessionStore {
     })
   }
 
-  // ---- Local Workspaces (`userdata/agent/workspaces.json`) ----
+  // ---- 本地工作区（`userdata/agent/workspaces.json`） ----
 
   private async readWorkspacesUnlocked(): Promise<AgentWorkspace[]> {
     try {
@@ -463,9 +462,9 @@ export class AgentSessionStore {
   }
 
   /**
-   * Builds model-facing messages for `sessionId`, creating and persisting a `kind: 'summary'`
-   * checkpoint once active unsummarized content exceeds 70% of `budgetChars`.
-   * Raw messages inside `<sessionId>.json` are NEVER deleted.
+   * 为 `sessionId` 构建面向模型的消息列表；当未摘要的活跃内容超过 `budgetChars` 的 70% 时，
+   * 自动创建并持久化一个 `kind: 'summary'` 检查点。
+   * `<sessionId>.json` 中的原始消息绝不会被删除。
    */
   async prepareModelContext(sessionId: string, budgetChars: number): Promise<LlmMessage[]> {
     return this.enqueue(async () => {
@@ -491,7 +490,7 @@ export class AgentSessionStore {
       const keepRecentCount = 4
       if (activeChars > threshold && activeRawEntries.length > keepRecentCount + 1) {
         let splitPos = activeRawEntries.length - keepRecentCount
-        // Avoid splitting right inside an assistant tool-call / tool-result sequence.
+        // 避免在 assistant 工具调用 / 工具结果序列中间截断。
         while (splitPos > 1 && activeRawEntries[splitPos].msg.role === 'tool') {
           splitPos -= 1
         }
@@ -501,7 +500,7 @@ export class AgentSessionStore {
           const prevSummaryText = lastSummary?.content ? `${lastSummary.content}\n` : ''
           const newLines = toSummarize.map((e) => toSummaryLine(e.msg)).join('\n')
           const combined = `${prevSummaryText}${newLines}`
-          // Keep checkpoint compact if many rounds accumulate
+          // 当多轮对话累积时，保持检查点精简
           const maxSummaryChars = Math.max(600, Math.floor(budgetChars * 0.25))
           const summaryContent =
             combined.length > maxSummaryChars
@@ -533,7 +532,7 @@ export class AgentSessionStore {
     })
   }
 
-  // ---- Transparent Long-Term Memory (`userdata/agent/memory.json`) ----
+  // ---- 透明长期记忆（`userdata/agent/memory.json`） ----
 
   private async readMemoriesUnlocked(): Promise<AgentMemoryEntry[]> {
     try {

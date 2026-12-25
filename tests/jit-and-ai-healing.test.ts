@@ -67,7 +67,7 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     expect(okRes.code).toContain('plugin://shared-runtime/react.js')
     expect(okRes.code).toContain('plugin://shared-runtime/lucide-react.js')
 
-    // Rejects Node / Electron imports
+    // 拒绝 Node / Electron 导入
     const badImport = await ctx.jitCompiler.compilePlugin(
       'ai.widget.bad',
       `import fs from 'fs'; export default () => null;`
@@ -75,7 +75,7 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     expect(badImport.ok).toBe(false)
     expect(badImport.errors[0].message).toContain('禁止')
 
-    // Reports syntax diagnostics with line/col
+    // 报告含行/列信息的语法诊断
     const syntaxErr = await ctx.jitCompiler.compilePlugin(
       'ai.widget.syntax',
       `export default function Bad() { return <div>unclosed; }`
@@ -92,12 +92,12 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     let llmCalls = 0
     let trialCalls = 0
 
-    // Override ctx.llm.chat for deterministic 3-step self-healing verification
+    // 覆盖 ctx.llm.chat 以确定性地验证 3 步自愈流程
     const origChat = ctx.llm.chat.bind(ctx.llm)
     ;(ctx.llm as any).chat = async () => {
       llmCalls += 1
       if (llmCalls === 1) {
-        // Attempt 1: Syntax error
+        // 第 1 次尝试：语法错误
         return JSON.stringify({
           manifest: {
             id: 'ai.widget.heal-test',
@@ -111,7 +111,7 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
           sourceTsx: `import React from 'react'; export default function Broken() { return <div>oops`,
         })
       }
-      // Attempt 2 & 3: Valid syntax
+      // 第 2、3 次尝试：语法合法
       return JSON.stringify({
         manifest: {
           id: 'ai.widget.heal-test',
@@ -129,10 +129,10 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     agent.setTrialRunner(async () => {
       trialCalls += 1
       if (trialCalls === 1) {
-        // Attempt 2 fails inside 1500ms runtime trial window
+        // 第 2 次尝试在 1500ms 运行时试运行窗口内失败
         return { ok: false, message: 'TypeError: cannot read property of undefined', phase: 'react-error-boundary' }
       }
-      // Attempt 3 passes!
+      // 第 3 次尝试通过！
       return { ok: true }
     })
 
@@ -143,7 +143,7 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     expect(llmCalls).toBe(3)
     expect(trialCalls).toBe(2)
 
-    // Verify committed files on disk & desk.patch.yml update
+    // 验证落盘文件与 desk.patch.yml 更新
     const pluginDir = path.join(userdataDir, 'dynamic-plugins', 'ai.widget.heal-test')
     expect(fs.existsSync(path.join(pluginDir, 'manifest.json'))).toBe(true)
     expect(fs.existsSync(path.join(pluginDir, 'source.tsx'))).toBe(true)
@@ -152,7 +152,7 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     const merged = await ctx.configPatch.getMerged()
     expect(merged.plugins['ai.widget.heal-test']?.enabled).toBe(true)
 
-    // Restore & verify US-03 modifyPlugin preserves plugin KV storage
+    // 恢复并验证 US-03 的 modifyPlugin 会保留插件 KV 存储
     ;(ctx.llm as any).chat = origChat
     agent.setTrialRunner(async () => ({ ok: true }))
     await ctx.configPatch.storageSet('ai.widget.heal-test', 'note', 'keep-this-data')

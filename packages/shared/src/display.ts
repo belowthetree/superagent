@@ -61,9 +61,9 @@ export interface BuildDisplayKeyInput {
 }
 
 /**
- * Builds a stable, human-readable display fingerprint:
- * `<cleaned label|deviceName|display>-<w>x<h>`, appending `#n` only when the
- * base key collides with an already-used key (e.g. two identical monitors).
+ * 生成稳定且可读的显示器指纹：
+ * `<cleaned label|deviceName|display>-<w>x<h>`，仅当基础键与已使用键冲突时
+ * （例如两台完全相同的显示器）才追加 `#n`。
  */
 export function buildDisplayKey(input: BuildDisplayKeyInput, usedKeys?: ReadonlySet<string>): string {
   const labelPart = sanitizeKeyPart(input.label)

@@ -14,7 +14,7 @@ export interface WindowSwitcherPluginProps {
   hookStatus: AltTabHookStatus | null
   floatingHwnds?: string[]
   displays?: DisplayMetrics[]
-  /** Play the exit animation; the owner keeps rendering the switcher until it is over. */
+  /** 播放退出动画；调用方会保持切换器渲染直至动画结束。 */
   exiting?: boolean
   onSelect: (hwnd: string) => void
   onHover: (index: number) => void
@@ -48,15 +48,15 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
     }
   }, [state.active])
 
-  // Auto-scroll selected card into view on keyboard navigation
+  // 键盘导航时自动将选中卡片滚动到可视区域内
   useEffect(() => {
     const sel = state.windows[state.selectedIndex]
     if (!sel) return
     cardRefs.current.get(sel.hwnd)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [state.selectedIndex, state.windows])
 
-  // Only handle DOM keyboard events in manual / sticky Ctrl+Alt+Tab mode;
-  // in alt-hold mode sa-key-hook.exe owns keyboard input to prevent double handling.
+  // 仅在手动 / 常驻 Ctrl+Alt+Tab 模式下处理 DOM 键盘事件；
+  // alt-hold 模式下由 sa-key-hook.exe 接管键盘输入以防止重复处理。
   useEffect(() => {
     if (state.interactiveMode !== 'manual') return
     const onKeyDown = (e: KeyboardEvent) => {
@@ -126,7 +126,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
         data-desk-panel
         className={`w-full max-w-[920px] max-h-[calc(var(--desk-overlay-vh,100vh)_*_0.8)] flex flex-col overflow-hidden desk-material-strong ${motionClass(exiting, 'pop')}`}
       >
-        {/* Header */}
+        {/* 顶部标题栏 */}
         <div
           className="flex items-center justify-between px-4 py-3"
           style={{ borderBottom: '1px solid var(--desk-separator)' }}
@@ -168,7 +168,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
           </div>
         </div>
 
-        {/* Window Grid */}
+        {/* 窗口网格 */}
         <div className="flex-1 overflow-y-auto p-4">
           {state.windows.length === 0 ? (
             <div className="py-12 text-center text-xs" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -178,8 +178,8 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
             <div
               className="grid gap-3"
               style={{
-                // Always 4 tracks: matches the host's `columns: 4` keyboard navigation, and
-                // windows appearing / closing no longer re-flow the whole grid.
+                // 固定为 4 列：与宿主端 `columns: 4` 的键盘导航保持一致，
+                // 避免窗口出现或关闭时导致整个网格重新排版。
                 gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
               }}
             >
@@ -206,7 +206,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                         : 'none',
                     }}
                   >
-                    {/* Pin / Close actions */}
+                    {/* 置顶浮动 / 关闭操作 */}
                     {!win.isSuperagent && (
                       <div className="absolute top-2 right-2 flex items-center gap-0.5">
                         {onToggleFloating && win.windowRole === 'managed' && (
@@ -238,7 +238,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                       </div>
                     )}
 
-                    {/* Top Icon + App Name + Badges */}
+                    {/* 顶部图标、应用名称与徽标 */}
                     <div className="flex items-center gap-2.5 min-w-0 pr-12">
                       <div
                         className="w-9 h-9 rounded-[9px] flex items-center justify-center shrink-0 overflow-hidden"
@@ -277,12 +277,12 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                       </div>
                     </div>
 
-                    {/* Title */}
+                    {/* 窗口标题 */}
                     <div className="text-[12px] font-medium line-clamp-2 min-h-[2rem] leading-snug">
                       {win.title}
                     </div>
 
-                    {/* Bottom meta */}
+                    {/* 底部元信息 */}
                     <div className="text-[10px] tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
                       {win.isMinimized ? '已最小化' : `${win.bounds.w} × ${win.bounds.h}`}
                     </div>
@@ -293,7 +293,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
           )}
         </div>
 
-        {/* Footer */}
+        {/* 底部栏 */}
         <div
           className="px-4 py-2.5 flex items-center justify-between gap-4 text-[11px]"
           style={{ borderTop: '1px solid var(--desk-separator)', color: 'var(--desk-text-secondary)' }}

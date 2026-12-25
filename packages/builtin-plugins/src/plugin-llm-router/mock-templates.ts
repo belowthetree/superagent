@@ -421,7 +421,7 @@ export function applyDemoModification(
   currentManifest: DeskPluginManifest
 ): { manifest: DeskPluginManifest; sourceTsx: string } {
   const lower = instruction.toLowerCase()
-  // US-03 flagship demo: convert layout into a radial circular menu while preserving storage keys!
+  // US-03 旗舰演示：将布局转换为环形菜单，同时保留原有存储键！
   if (/环形|圆盘|radial|circle|circular/.test(lower)) {
     const radialTsx = `import React, { useEffect, useState } from 'react';
 import { Clock, Copy, Sparkles, Star, Plus, Check, Trash2 } from 'lucide-react';
@@ -514,7 +514,7 @@ export default function RadialModifiedWidget({ props, sdk }: { props: Record<str
     }
   }
 
-  // Generic safe visual modification preserving state/storage
+  // 保留状态与存储的通用安全视觉修改
   const badge = `<div style={{position:'absolute',bottom:6,right:8,fontSize:9,padding:'2px 6px',borderRadius:99,background:'var(--desk-accent-soft)',color:'var(--desk-accent)',pointerEvents:'none'}}>AI 魔改: ${instruction.replace(/["'<>]/g, '').slice(0, 18)}</div>`
   const patched = currentSource.includes('</div>\n  );\n}')
     ? currentSource.replace('</div>\n  );\n}', `  ${badge}\n    </div>\n  );\n}`)

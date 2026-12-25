@@ -9,14 +9,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '..')
 const outDir = path.join(rootDir, 'out', 'shared-runtime')
 
-// Dynamically discover every React 19 export (including __CLIENT_INTERNALS_... shared with react-dom)
+// 动态发现 React 19 的全部导出（包括与 react-dom 共享的 __CLIENT_INTERNALS_...）
 const reactKeys = Object.keys(require('react')).filter((k) => k !== 'default' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
 const jsxKeys = Object.keys(require('react/jsx-runtime')).filter((k) => k !== 'default' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
 
 /**
- * Rewrites bare 'react' (including CJS require('react') inside react-dom/client)
- * through a virtual ESM namespace shim so esbuild emits a static ESM
- * `import * as ... from './react.js'` instead of `require('./react.js')`.
+ * 通过虚拟 ESM 命名空间垫片重写裸导入 'react'（包括 react-dom/client 内的 CJS require('react')），
+ * 使 esbuild 生成静态 ESM `import * as ... from './react.js'`，而非 `require('./react.js')`。
  */
 function sharedReactShimPlugin(options = {}) {
   const includeJsx = Boolean(options.includeJsx)
@@ -62,7 +61,7 @@ export const { ${jsxKeys.join(', ')} } = JsxNS;
 async function main() {
   await fs.mkdir(outDir, { recursive: true })
 
-  // 1) Bundle standalone React 19 ESM wrapper including all internal dispatcher fields
+  // 1) 打包独立的 React 19 ESM 包装层，包含全部内部调度器字段
   const reactEntry = `
 import * as ReactNS from 'react';
 const ReactObj = ReactNS.default ?? ReactNS;
@@ -81,7 +80,7 @@ export const { ${reactKeys.join(', ')} } = ReactObj;
     outfile: path.join(outDir, 'react.js'),
   })
 
-  // 2) Bundle react/jsx-runtime referencing ./react.js statically
+  // 2) 打包 react/jsx-runtime，静态引用 ./react.js
   await build({
     stdin: {
       contents: `
@@ -105,7 +104,7 @@ export default jsxRt;
     outfile: path.join(outDir, 'react-jsx-runtime.js'),
   })
 
-  // 3) Bundle react-dom/client referencing ./react.js statically (ZERO dynamic require!)
+  // 3) 打包 react-dom/client，静态引用 ./react.js（杜绝动态 require！）
   await build({
     stdin: {
       contents: `
@@ -128,7 +127,7 @@ export default ReactDOMClient;
     outfile: path.join(outDir, 'react-dom-client.js'),
   })
 
-  // 4) Bundle lucide-react referencing ./react.js & ./react-jsx-runtime.js statically
+  // 4) 打包 lucide-react，静态引用 ./react.js 与 ./react-jsx-runtime.js
   await build({
     stdin: {
       contents: `export * from 'lucide-react';`,
@@ -145,7 +144,7 @@ export default ReactDOMClient;
     outfile: path.join(outDir, 'lucide-react.js'),
   })
 
-  // Verify single-instance React ESM invariant & zero dynamic require('./react.js')
+  // 校验 React 单例 ESM 不变式，确保不存在动态 require('./react.js')
   for (const file of ['react-dom-client.js', 'lucide-react.js']) {
     const content = await fs.readFile(path.join(outDir, file), 'utf8')
     if (!content.includes('./react.js')) {

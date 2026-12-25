@@ -300,9 +300,9 @@ function sortRecord(obj) {
 }
 
 /**
- * Offline `.deskp` v2 prebuilt bundle packager.
- * Pre-bundles plugin code and arbitrary pure-JS npm dependencies into `bundleJs` (+ optional `hostCjs`)
- * while keeping shared React / Lucide externals pointing to `plugin://shared-runtime/*.js`.
+ * 离线 `.deskp` v2 预构建打包器。
+ * 将插件代码及任意纯 JS npm 依赖预打包为 `bundleJs`（以及可选的 `hostCjs`），
+ * 同时保持共享的 React / Lucide 外部依赖指向 `plugin://shared-runtime/*.js`。
  */
 export async function packDeskpV2(options) {
   const pluginDir = path.resolve(options.pluginDir)

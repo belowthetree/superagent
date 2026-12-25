@@ -79,7 +79,7 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
     expect(gateway.hasMethod('wm.listStrategies')).toBe(true)
     expect(gateway.hasMethod('switcher.open')).toBe(true)
 
-    // Mock 3 managed windows
+    // 模拟 3 个受管窗口
     const mockWins: OsWindowInfo[] = [
       { hwnd: '0x1', title: 'Editor', bounds: { x: 0, y: 40, w: 500, h: 400 }, windowRole: 'managed', isForeground: true },
       { hwnd: '0x2', title: 'Terminal', bounds: { x: 500, y: 40, w: 500, h: 400 }, windowRole: 'managed' },
@@ -94,7 +94,7 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
       return { applied: placements.map((p) => p.hwnd), failed: [] }
     })
 
-    // Register a custom master-stack layout strategy
+    // 注册自定义 master-stack 布局策略
     wm!.registerLayoutStrategy({
       id: 'master-stack',
       label: '主从分栏',
@@ -124,18 +124,18 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
       { hwnd: '0x3', rect: { x: 720, y: 440, w: 480, h: 400 } },
     ])
 
-    // Tiling mode blocks switcher.openManual and switcher.onAltTab
+    // 平铺模式阻止 switcher.openManual 和 switcher.onAltTab
     await wm!.setMode('tiling')
     expect(await switcher!.openManual()).toBe(false)
     expect(await switcher!.onAltTab(false)).toBe(false)
 
-    // Free mode allows switcher again
+    // 自由模式下重新允许切换器
     await wm!.setMode('free')
     const opened = await switcher!.openManual()
     expect(opened && opened.active).toBe(true)
     switcher!.cancel()
 
-    // Fiber dispose unregisters all wm.* and switcher.* RPCs
+    // Fiber 销毁时注销所有 wm.* 与 switcher.* RPC
     await ctx.fiber.dispose()
     expect(gateway.hasMethod('wm.setMode')).toBe(false)
     expect(gateway.hasMethod('switcher.open')).toBe(false)
@@ -221,11 +221,11 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
       },
     })
 
-    // Custom provider (order 15) appears before apps (20) & web search (100)
+    // 自定义提供方（order 15）位于应用（20）与网页搜索（100）之前
     expect(items[0].id).toBe('tr:result')
     expect(items.some((i) => i.id === 'web:search')).toBe(true)
 
-    // Built-in calculator still works cleanly and tiling mode omits window switcher command
+    // 内置计算器仍正常工作，且平铺模式下省略窗口切换器命令
     const calcItems = collectSpotlightItems(providers, {
       query: '6 * 7',
       trimmedQuery: '6 * 7',
@@ -253,7 +253,7 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
     expect(calcItems[0].title).toBe('= 42')
     expect(calcItems.some((i) => i.id === 'cmd:window-switcher')).toBe(false)
 
-    // Unified agent command replaces legacy AI studio command
+    // 统一智能体命令替代旧版 AI studio 命令
     const cmdItems = collectSpotlightItems(providers, {
       query: '智体',
       trimmedQuery: '智体',
@@ -320,7 +320,7 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
       isMaximized: false,
     })
 
-    // Non-tiling modes suppress the focus border completely.
+    // 非平铺模式完全抑制焦点边框。
     for (const nonTiling of ['free', 'grid', 'monocle', 'agent-deck'] as const) {
       await wm.setMode(nonTiling)
       wm.refreshFocusBorder()
@@ -329,11 +329,11 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
 
     await wm.setMode('tiling')
 
-    // Suspend simulates Panic Hatch: clears state without permanently disposing
+    // 挂起模拟应急逃生口（Panic Hatch）：清空状态但不永久销毁
     wm.suspend()
     expect(wm.getFocusBorder().active).toBe(false)
 
-    // Resume after exiting panic mode
+    // 退出应急模式后恢复
     wm.startFocusBorderWatch()
     wm.refreshFocusBorder()
     if (process.platform === 'win32') {
@@ -341,7 +341,7 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
       expect(wm.getFocusBorder().active).toBe(true)
     }
 
-    // Config hot-reload still works after suspend() + resume
+    // suspend() + 恢复后配置热重载仍可工作
     await configPatch.setPluginEnabled('plugin-focus-border', false)
     await new Promise((r) => setTimeout(r, 30))
     expect(wm.getFocusBorder().active).toBe(false)
@@ -352,7 +352,7 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
       expect(wm.getFocusBorder().active).toBe(true)
     }
 
-    // Permanent dispose stops refreshFocusBorder completely
+    // 永久销毁会彻底停止 refreshFocusBorder
     focusSpy.mockClear()
     wm.dispose()
     wm.refreshFocusBorder()
@@ -403,8 +403,8 @@ describe('Phase 6: builtin module pluginization, shell slots & Spotlight provide
     if (process.platform === 'win32') {
       expect(focusSpy).toHaveBeenCalled()
     }
-    // A full-screen transparent overlay over a maximized window would only cost it its
-    // hardware video overlay, and the ring would sit on the screen edges anyway.
+    // 在最大化窗口上叠加全屏透明覆盖层只会让其失去硬件视频叠加层，
+    // 而且边框环无论如何也只会贴在屏幕边缘。
     expect(wm.getFocusBorder().active).toBe(false)
 
     await ctx.fiber.dispose()

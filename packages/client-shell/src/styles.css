@@ -2,8 +2,8 @@
 @source "../../builtin-plugins/src";
 
 /*
- * Theme tokens. These defaults mirror the `glass-dark` preset in
- * `@superagent/shared`; `applyThemeToDocument()` overrides them at runtime.
+ * 主题 Token。这些默认值镜像了 `@superagent/shared` 中的 `glass-dark` 预设；
+ * 运行时由 `applyThemeToDocument()` 覆盖。
  */
 :root {
   --desk-bg-wallpaper: radial-gradient(120% 90% at 12% 8%, #1b2a6b 0%, rgba(27, 42, 107, 0) 55%),
@@ -40,16 +40,16 @@
   --desk-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue",
     "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 
-  /* Derived from theme tokens (not persisted). */
+  /* 由主题 Token 派生（不持久化）。 */
   --desk-material: blur(var(--desk-blur)) saturate(180%);
   --desk-shadow-lifted: 0 34px 80px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(0, 0, 0, 0.4);
   --desk-focus-ring: 0 0 0 3px color-mix(in srgb, var(--desk-accent) 50%, transparent);
-  /* Ring around the focused external window (FocusBorderOverlay); fixed, not theme-dependent. */
+  /* 当前聚焦外部窗口的边框环（FocusBorderOverlay）；固定色值，不随主题变化。 */
   --desk-focus-border: #ff9f0a;
 
   /*
-   * Motion tokens. Deliberately kept out of ThemeTokens: they describe timing,
-   * not appearance, so a theme switch must never change them.
+   * 动效 Token。有意不放入 ThemeTokens：它们描述的是时间曲线而非外观，
+   * 切换主题时绝不应改变它们。
    */
   --desk-ease-out: cubic-bezier(0.2, 0.9, 0.2, 1);
   --desk-ease-in: cubic-bezier(0.4, 0, 1, 1);
@@ -63,7 +63,7 @@
   --desk-bg-solid: #f5f5f7;
   --desk-bg-card-solid: #ffffff;
   --desk-bg-field-solid: #ffffff;
-  /* The dark preset's 50% black lifted shadow reads as a smudge on a white desktop. */
+  /* 深色预设的 50% 黑色悬浮阴影在白色桌面上会显得像一块污渍。 */
   --desk-shadow-lifted: 0 34px 80px rgba(0, 0, 0, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
 }
 
@@ -91,7 +91,7 @@ body,
   color: var(--desk-text-on-accent);
 }
 
-/* macOS overlay scrollbars: thin, rounded, only visible while the container is hovered. */
+/* macOS 悬浮滚动条：细长圆角，仅在悬停容器时显现。 */
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -113,7 +113,7 @@ body,
 }
 
 /* ------------------------------------------------------------------ */
-/* Keyframes                                                           */
+/* 关键帧动画                                                          */
 /* ------------------------------------------------------------------ */
 
 @keyframes desk-fade-in {
@@ -178,7 +178,7 @@ body,
   }
 }
 
-/* Theme cross-fade (View Transitions): new snapshot fades in over the old one. */
+/* 主题交叉淡入淡出（View Transitions）：新快照覆盖在旧快照上淡入。 */
 @keyframes desk-vt-fade-in {
   from {
     opacity: 0;
@@ -188,7 +188,7 @@ body,
   }
 }
 
-/* Slow aurora drift. Transform-only so the blurred layer is rasterized once. */
+/* 缓慢的极光漂移。仅使用 transform，让模糊层只需光栅化一次。 */
 @keyframes desk-aurora-drift-a {
   0% {
     transform: translate3d(0, 0, 0) scale(1);
@@ -235,14 +235,14 @@ body,
 }
 
 /* ------------------------------------------------------------------ */
-/* Motion classes                                                      */
+/* 动效工具类                                                          */
 /* ------------------------------------------------------------------ */
 
 @layer components {
   /*
-   * Overlay entrance / exit pairs. `motionClass()` in builtin-plugins picks one.
-   * Entrance uses `backwards` only: a forwards fill would keep the keyframe `transform`
-   * applied and override the inline transform the compositor writes while dragging.
+   * 浮层入场 / 退场动画对，由 builtin-plugins 中的 `motionClass()` 选取。
+   * 入场仅使用 `backwards`：使用 `forwards` 会保留关键帧的 `transform`，
+   * 从而覆盖合成器在拖拽时写入的内联 transform。
    */
   .desk-enter-fade {
     animation: desk-fade-in var(--desk-duration-fast) var(--desk-ease-out) backwards;
@@ -264,9 +264,9 @@ body,
   }
 
   /*
-   * Unified hover / press / keyboard-focus feedback.
-   * The highlight is a translucent overlay rather than a background change, so it works
-   * on any element regardless of its own (often inline) background.
+   * 统一的悬停 / 按下 / 键盘聚焦反馈。
+   * 高亮通过半透明叠加层实现而非直接改背景色，因此无论元素自身（通常是内联）
+   * 背景色如何都能正常工作。
    */
   .desk-pressable,
   .desk-item {
@@ -325,10 +325,10 @@ body,
   }
 
   /* ---------------------------------------------------------------- */
-  /* macOS materials & controls                                        */
+  /* macOS 材质与控件                                                  */
   /* ---------------------------------------------------------------- */
 
-  /* Window material (widgets, sheets). */
+  /* 窗口材质（挂件、面板弹层）。 */
   .desk-material {
     background: var(--desk-bg-surface);
     backdrop-filter: var(--desk-material);
@@ -338,7 +338,7 @@ body,
     box-shadow: var(--desk-shadow);
     color: var(--desk-text-primary);
   }
-  /* Popover / panel material: a touch more opaque so text stays legible over busy content. */
+  /* 弹出框 / 面板材质：略微提高不透明度，确保在复杂背景上文字依然清晰可读。 */
   .desk-material-strong {
     background: var(--desk-bg-surface-strong);
     backdrop-filter: var(--desk-material);
@@ -348,7 +348,7 @@ body,
     box-shadow: var(--desk-shadow);
     color: var(--desk-text-primary);
   }
-  /* Fully opaque surface for settings dialogs where zero background bleed-through is wanted. */
+  /* 用于设置对话框的完全不透明表面，避免任何背景透出。 */
   .desk-surface-solid {
     background: var(--desk-bg-solid);
     backdrop-filter: none;
@@ -375,9 +375,8 @@ body,
   }
 
   /*
-   * Overlay windows are transparent, so `backdrop-filter` can only blur the page's own
-   * (empty) backdrop: no visual effect, but a filter pass over the whole element every time
-   * the overlay repaints. Disable it inside the overlay root.
+   * overlay 窗口本身是透明的，`backdrop-filter` 只能模糊页面自身（空白）的背景：
+   * 既无视觉效果，又会在每次重绘时对整个元素执行一次滤镜通道。因此在 overlay 根节点内禁用它。
    */
   .desk-overlay-root .desk-scrim,
   .desk-overlay-root .desk-material,
@@ -386,7 +385,7 @@ body,
     -webkit-backdrop-filter: none;
   }
 
-  /* Push buttons. */
+  /* 按压按钮。 */
   .desk-btn {
     display: inline-flex;
     align-items: center;
@@ -433,7 +432,7 @@ body,
     box-shadow: none;
   }
 
-  /* Menu bar items: plain text, rounded highlight on hover. */
+  /* 菜单栏项：纯文本，悬停时显示圆角高亮。 */
   .desk-menu-item {
     display: inline-flex;
     align-items: center;
@@ -456,7 +455,7 @@ body,
     justify-content: center;
   }
 
-  /* Segmented control. */
+  /* 分段控制器。 */
   .desk-segmented {
     display: inline-flex;
     align-items: center;
@@ -488,8 +487,8 @@ body,
   }
 
   /*
-   * Pill switch: accent track with a white knob when on, translucent grey when off.
-   * Driven by `data-on`, so the markup only needs `<button role="switch" data-on>`.
+   * 胶囊开关：开启时为强调色轨道与白色滑块，关闭时为半透明灰色。
+   * 由 `data-on` 驱动，标记只需写成 `<button role="switch" data-on>`。
    */
   .desk-switch {
     position: relative;
@@ -530,7 +529,7 @@ body,
     opacity: 0.5;
   }
 
-  /* Text fields. */
+  /* 文本输入框。 */
   .desk-field {
     width: 100%;
     padding: 6px 10px;
@@ -549,7 +548,7 @@ body,
     box-shadow: var(--desk-focus-ring);
   }
 
-  /* Pills. */
+  /* 胶囊标签。 */
   .desk-chip {
     display: inline-flex;
     align-items: center;
@@ -580,14 +579,14 @@ body,
     color: var(--desk-success);
   }
 
-  /* Card / grouped row surface. */
+  /* 卡片 / 分组行表面。 */
   .desk-card {
     border: 1px solid var(--desk-border);
     border-radius: var(--desk-radius);
     background: var(--desk-bg-control);
   }
 
-  /* Window title bar text. */
+  /* 窗口标题栏文本。 */
   .desk-title {
     color: var(--desk-text-primary);
     font-size: 13px;
@@ -608,8 +607,8 @@ body,
   }
 
   /*
-   * Traffic lights. Inactive windows show grey dots (as macOS does for unfocused
-   * windows); `data-active` switches them to the coloured, clickable form.
+   * 红黄绿控制点。非激活窗口显示灰点（与 macOS 对未聚焦窗口的处理一致）；
+   * `data-active` 会将其切换为彩色可点击形态。
    */
   .desk-lights {
     display: inline-flex;
@@ -641,7 +640,7 @@ body,
   }
 }
 
-/* Theme switch: keep the old snapshot fully opaque underneath, fade the new one in. */
+/* 主题切换：旧快照在底层保持完全不透明，新快照在其上淡入。 */
 ::view-transition-old(root) {
   animation: none;
   mix-blend-mode: normal;
@@ -653,7 +652,7 @@ body,
 }
 
 /* ------------------------------------------------------------------ */
-/* Reduced motion                                                      */
+/* 减少动态效果                                                        */
 /* ------------------------------------------------------------------ */
 
 @media (prefers-reduced-motion: reduce) {

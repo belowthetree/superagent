@@ -116,7 +116,7 @@ export function validateToolInput(
 }
 
 /**
- * Registers built-in desktop Agent tools across all three risk tiers (`read` / `mutate` / `dangerous`).
+ * 注册覆盖全部三个风险级别（`read` / `mutate` / `dangerous`）的内置桌面智体工具。
  */
 export function registerBuiltinDesktopTools(
   ctx: Context,
@@ -142,7 +142,7 @@ export function registerBuiltinDesktopTools(
     return wm
   }
 
-  // ---- READ TOOLS (auto-approved) ----
+  // ---- 只读工具（自动放行） ----
 
   add({
     name: 'desktop.inspect',
@@ -256,7 +256,7 @@ export function registerBuiltinDesktopTools(
     execute: async (input) => deps.sessionStore.recall(input.query, input.limit ?? 6),
   })
 
-  // ---- MUTATE TOOLS (policy-controlled approval) ----
+  // ---- 变更工具（受审批策略控制） ----
 
   add<{ hwnd: string }>({
     name: 'os.focus_window',
@@ -524,7 +524,7 @@ export function registerBuiltinDesktopTools(
     }),
   })
 
-  // ---- DANGEROUS TOOLS (ALWAYS require explicit human approval) ----
+  // ---- 危险工具（始终要求显式人工审批） ----
 
   add<{ hwnd: string }>({
     name: 'os.close_window',
@@ -589,8 +589,8 @@ export function registerBuiltinDesktopTools(
 }
 
 /**
- * Synchronizes plugin-declared `manifest.agentTools` into `AgentToolRegistry` under
- * `plugin.<pluginId>.<toolName>`, automatically removing disabled/destroyed/broken plugins.
+ * 将插件声明的 `manifest.agentTools` 以 `plugin.<pluginId>.<toolName>` 形式同步到
+ * `AgentToolRegistry`，并自动移除已禁用/已销毁/已损坏的插件工具。
  */
 export function syncPluginAgentTools(ctx: Context, registry: AgentToolRegistry): void {
   registry.unregisterByPrefix('plugin.')

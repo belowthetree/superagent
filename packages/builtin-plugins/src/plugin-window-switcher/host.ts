@@ -7,9 +7,9 @@ import {
 } from '@superagent/host-kernel'
 
 /**
- * Builtin host plugin providing `ctx.switcher`:
- * wraps WindowSwitcherController and all `switcher.*` RPCs, automatically
- * respecting tiling-mode Alt+Tab suppression when `ctx.wm` is active.
+ * 提供 `ctx.switcher` 的内置宿主插件：
+ * 封装 WindowSwitcherController 及全部 `switcher.*` RPC，
+ * 并在 `ctx.wm` 处于平铺模式时自动遵循 Alt+Tab 抑制逻辑。
  */
 export class WindowSwitcherService extends Service implements WindowSwitcherServiceContract {
   static readonly provide = 'switcher'

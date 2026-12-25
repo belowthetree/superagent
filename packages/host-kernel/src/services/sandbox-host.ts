@@ -51,7 +51,7 @@ interface Tier2Runtime {
   missedPings: number
   visible: boolean
   bounds: { x: number; y: number; width: number; height: number }
-  /** Target display the child WebContentsView is currently attached to (undefined = primary). */
+  /** 子 WebContentsView 当前挂载的目标显示器（undefined 表示主屏）。 */
   displayId?: string
 }
 
@@ -233,7 +233,7 @@ export class SandboxHostService extends Service {
       const t2 = entry.tier2
       if (!t2 || entry.state.status !== 'active') continue
 
-      // Check ping response timeout (>= 3 missed pings / 3000ms)
+      // 检查 ping 响应超时（连续 >= 3 次未响应 / 3000ms）
       if (t2.lastPongTs > 0 && now - t2.lastPongTs > 3500) {
         t2.missedPings += 1
       }
@@ -247,14 +247,14 @@ export class SandboxHostService extends Service {
         try {
           t2.view.webContents.send('sandbox:ping', seq)
         } catch {
-          // ignore
+          // 忽略
         }
       }
       if (t2.worker) {
         try {
           t2.worker.postMessage({ type: 'ping', seq })
         } catch {
-          // ignore
+          // 忽略
         }
       }
     }
@@ -404,7 +404,7 @@ export class SandboxHostService extends Service {
     const entries = await fsp.readdir(dir, { withFileTypes: true })
     const loadedPrebuiltIds: string[] = []
 
-    // Pass 1: load dynamic plugins & verify host engines / ctx.* requires
+    // 第一阶段：加载动态插件并校验宿主 engines / ctx.* 依赖
     for (const d of entries) {
       if (!d.isDirectory() || !isValidPluginId(d.name)) continue
       if (d.name.startsWith('builtin.') || this.plugins.get(d.name)?.state.source === 'builtin') {
@@ -439,11 +439,11 @@ export class SandboxHostService extends Service {
           }
         }
       } catch {
-        // skip corrupted plugin folder; user can inspect in Recovery
+        // 跳过损坏的插件目录；用户可在恢复模式（Recovery）中排查
       }
     }
 
-    // Pass 2: verify inter-plugin requires after all dynamic plugins are registered
+    // 第二阶段：在所有动态插件注册完成后校验插件间 requires 依赖
     for (const id of loadedPrebuiltIds) {
       const entry = this.plugins.get(id)
       if (!entry || entry.state.status === 'error') continue
@@ -536,7 +536,7 @@ export class SandboxHostService extends Service {
     this.ownerCtx.gateway.broadcast('sandbox:plugins-updated', this.listPlugins())
   }
 
-  // ---- Permission Gate ----
+  // ---- 权限闸门 ----
   private requiredPermissionForMethod(method: string): PluginPermission | null {
     for (const [re, perm] of METHOD_PERMISSION_MAP) {
       if (re.test(method)) return perm
@@ -555,7 +555,7 @@ export class SandboxHostService extends Service {
     if (entry.oncePermissions.has(permission)) return true
     if (await this.ownerCtx.configPatch.hasPermissionGrant(pluginId, permission)) return true
 
-    // Ask user via interactive permission modal
+    // 通过交互式权限弹窗向用户确认
     const requestId = `perm-${Date.now()}-${Math.random().toString(16).slice(2)}`
     const prompt: PermissionPromptRequest = {
       requestId,
@@ -609,7 +609,7 @@ export class SandboxHostService extends Service {
       }
     }
 
-    // Route plugin-namespaced storage & scoped fs strictly to caller's pluginId!
+    // 严格按调用方 pluginId 隔离路由插件命名空间存储与作用域文件系统！
     switch (method) {
       case 'storage.get':
         return this.ownerCtx.configPatch.storageGet(pluginId, String(args[0] ?? ''))
@@ -677,7 +677,7 @@ export class SandboxHostService extends Service {
     }
   }
 
-  // ---- Tier 1 Backend (restricted node:vm) ----
+  // ---- Tier 1 后端（受限 node:vm） ----
   async runTier1HostScript(pluginId: string, code: string, timeoutMs = 5000): Promise<{ ok: boolean; result?: unknown; error?: string }> {
     const entry = this.plugins.get(pluginId)
     if (!entry) return { ok: false, error: `Plugin not found: ${pluginId}` }
@@ -711,7 +711,7 @@ export class SandboxHostService extends Service {
     }
   }
 
-  // ---- Tier 2 Frontend (WebContentsView) + Backend (utilityProcess) ----
+  // ---- Tier 2 前端（WebContentsView）+ 后端（utilityProcess） ----
   mountTier2View(
     pluginId: string,
     bounds: { x: number; y: number; width: number; height: number },
@@ -742,8 +742,8 @@ export class SandboxHostService extends Service {
 
     const t2 = entry.tier2
     if (t2.view && !t2.view.webContents.isDestroyed() && t2.displayId !== displayId) {
-      // Seamless cross-display re-parenting: detach from the old desktopWindow and attach to
-      // the target one without restarting the Tier 2 renderer or worker process.
+      // 无缝跨屏重新挂载：从旧 desktopWindow 分离并挂载到目标显示器窗口，
+      // 无需重启 Tier 2 渲染进程或 worker 进程。
       const oldDisplayId = t2.displayId
       const oldWin = oldDisplayId
         ? this.ownerCtx.hostDeps.getDesktopWindow?.(oldDisplayId)
@@ -757,7 +757,7 @@ export class SandboxHostService extends Service {
         }
         t2.displayId = displayId
       } catch {
-        // ignore transient detach/attach errors during display hot-plug
+        // 忽略显示器热插拔期间瞬时的分离/挂载错误
       }
     }
 
@@ -797,7 +797,7 @@ export class SandboxHostService extends Service {
       void wc.loadURL(`plugin://${pluginId}/index.html?v=${entry.state.bundleNonce}`)
     }
 
-    // Spawn utilityProcess worker if plugin defines hostCjs (prebuilt) or hostJs (inline script)
+    // 若插件定义了 hostCjs（预构建）或 hostJs（内联脚本），则拉起 utilityProcess worker
     const workerCode = entry.hostCjs ?? entry.hostJs
     const workerFormat: 'cjs' | 'script' = entry.hostCjs ? 'cjs' : 'script'
     if (workerCode && !t2.worker && this.electronDeps.utilityProcess && this.ownerCtx.hostDeps.tier2WorkerPath) {
@@ -831,7 +831,7 @@ export class SandboxHostService extends Service {
           }
         })
       } catch {
-        // non-fatal if utilityProcess unavailable
+        // 若 utilityProcess 不可用则视为非致命错误
       }
     }
 
@@ -872,7 +872,7 @@ export class SandboxHostService extends Service {
       entry.tier2.displayId &&
       entry.tier2.displayId !== expectedDisplayId
     ) {
-      // The view has already been re-parented to another display; ignore the stale unmount.
+      // 视图已被重新挂载到其他显示器；忽略过期的卸载请求。
       return
     }
     const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(entry.tier2.displayId)
@@ -885,15 +885,15 @@ export class SandboxHostService extends Service {
           entry.tier2.view.webContents.close()
         }
       } catch {
-        // ignore teardown errors
+        // 忽略销毁清理错误
       }
       entry.tier2.view = null
     }
   }
 
   /**
-   * Detach (without closing) all Tier 2 views hosted on a display that is about to be
-   * destroyed. The renderer + worker stay alive so the primary desktop can re-parent them.
+   * 分离（不关闭）即将销毁的显示器上托管的所有 Tier 2 视图。
+   * 渲染进程与 worker 保持存活，以便主桌面重新挂载它们。
    */
   detachTier2ViewsForDisplay(displayId: string): number {
     const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(displayId)
@@ -906,7 +906,7 @@ export class SandboxHostService extends Service {
           desktopWin.contentView.removeChildView(t2.view)
         }
       } catch {
-        // ignore transient detach errors during display hot-unplug
+        // 忽略显示器热拔出期间瞬时的分离错误
       }
       t2.displayId = undefined
       detached += 1
@@ -926,7 +926,7 @@ export class SandboxHostService extends Service {
           entry.tier2.view.webContents.close()
         }
       } catch {
-        // ignore
+        // 忽略
       }
       entry.tier2.view = null
     }
@@ -934,7 +934,7 @@ export class SandboxHostService extends Service {
       try {
         entry.tier2.worker.kill()
       } catch {
-        // ignore
+        // 忽略
       }
       entry.tier2.worker = null
     }
@@ -984,7 +984,7 @@ export class SandboxHostService extends Service {
   }
 
   /**
-   * Simulate a hung Tier 2 plugin (`while(true) {}`) for Phase 5 verification.
+   * 模拟卡死的 Tier 2 插件（`while(true) {}`），用于 Phase 5 验证。
    */
   triggerTier2HangTest(pluginId: string): boolean {
     const entry = this.plugins.get(pluginId)
@@ -997,7 +997,7 @@ export class SandboxHostService extends Service {
       void wc.executeJavaScript('while (true) {}').catch(() => undefined)
       return true
     }
-    // In headless/test environments without a live WebContentsView, register a simulated hung Tier 2 state
+    // 在无真实 WebContentsView 的无头/测试环境中，注册模拟的卡死 Tier 2 状态
     if (!entry.tier2) {
       entry.tier2 = {
         view: null,
@@ -1139,7 +1139,7 @@ export class SandboxHostService extends Service {
     raw: unknown,
     opts?: { allowNativeAddons?: boolean }
   ): DeskpBundleV2 {
-    // Step 1: Zod schema + canonical SHA-256 + optional Ed25519 signature + builtin guard
+    // 步骤 1：Zod schema 校验 + 规范化 SHA-256 + 可选 Ed25519 签名 + 内置插件保护
     const parsed = DeskpBundleV2Schema.parse(raw) as DeskpBundleV2
     const hashInput = buildDeskpV2HashInput(parsed)
     const expectedHash = crypto.createHash('sha256').update(hashInput).digest('hex')
@@ -1173,7 +1173,7 @@ export class SandboxHostService extends Service {
       }
     }
 
-    // Step 2: Host compatibility, shared-runtime externals & requires declarations
+    // 步骤 2：宿主兼容性、shared-runtime externals 与 requires 声明校验
     const expectedSdk = this.ownerCtx.hostDeps.sdkProtocolVersion ?? HOST_SDK_PROTOCOL_VERSION
     if (parsed.manifest.engines.sdkProtocol !== expectedSdk) {
       throw new Error(
@@ -1217,7 +1217,7 @@ export class SandboxHostService extends Service {
       }
     }
 
-    // Step 3: Size limits, asset path/base64 checks, static security scan & nativeAddon policy
+    // 步骤 3：体积限制、静态资源路径/base64 校验、静态安全扫描与 nativeAddon 策略
     if (Buffer.byteLength(parsed.bundleJs, 'utf8') > MAX_BUNDLE_JS_BYTES) {
       throw new Error('.deskp v2 安全拦截：bundleJs 体积超过 5MB 上限')
     }
@@ -1273,7 +1273,7 @@ export class SandboxHostService extends Service {
     }
   }
 
-  // ---- .deskp Package Import / Export ----
+  // ---- .deskp 插件包导入 / 导出 ----
   async exportDeskp(pluginId: string): Promise<DeskpPackage> {
     const entry = this.plugins.get(pluginId)
     if (!entry) throw new Error(`Plugin not found: ${pluginId}`)
@@ -1328,7 +1328,7 @@ export class SandboxHostService extends Service {
     if (raw?.format === 'superagent-deskp-v2') {
       const pkg = this.validateDeskpV2(raw, { allowNativeAddons: opts?.allowNativeAddons })
 
-      // Step 4: Interactive user approval for third-party prebuilt bundle
+      // 步骤 4：对第三方预构建包发起交互式用户确认
       const autoApprove = Boolean(opts?.autoApprove || this.ownerCtx.hostDeps.autoGrantPermissions)
       if (!autoApprove) {
         const approved = await this.requestBundleImportApproval(pkg)
@@ -1337,7 +1337,7 @@ export class SandboxHostService extends Service {
         }
       }
 
-      // Step 5: Atomic persist + patch update + mount (zero JIT compile for prebuilt-bundle!)
+      // 步骤 5：原子落盘 + patch 更新 + 挂载（prebuilt-bundle 模式零 JIT 编译！）
       const isPrebuilt = pkg.manifest.buildMode === 'prebuilt-bundle'
       let finalBundleJs = pkg.bundleJs
       if (!isPrebuilt) {
@@ -1371,7 +1371,7 @@ export class SandboxHostService extends Service {
       })
     }
 
-    // Legacy .deskp v1 (source-jit) path preserved verbatim
+    // 原样保留旧版 .deskp v1（source-jit）路径
     const parsed = DeskpPackageSchema.parse(raw)
     const manifest = DeskPluginManifestSchema.parse(parsed.manifest) as DeskPluginManifest
     const expectedHash = crypto

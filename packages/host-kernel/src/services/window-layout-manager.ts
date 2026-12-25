@@ -82,11 +82,10 @@ interface DisplayDeckRuntime {
 }
 
 /**
- * Event-driven external window layout manager powered by a persistent Hyprland Dwindle BSP tree.
- * - Maintains an independent DwindleTree per managed display while degrading to a single
- *   `'primary'` display when no display topology is provided.
- * - Unrelated branches stay completely stable when windows open, close, or change focus (decoupled from MRU order).
- * - Supports directional focus/swap across displays, togglesplit, ratio resize, preselect, smart gaps, and drag-to-swap.
+ * 由持久化 Hyprland Dwindle BSP 树驱动的事件驱动外部窗口布局管理器。
+ * - 为每个受管显示器维护独立的 DwindleTree；未提供显示器拓扑时退化为单个 `'primary'` 显示器。
+ * - 窗口打开、关闭或切换焦点时，无关分支保持完全稳定（与 MRU 顺序解耦）。
+ * - 支持跨显示器方向聚焦/交换、togglesplit、比例缩放、预选方向（preselect）、smart gaps 及拖拽交换。
  */
 export class WindowLayoutManager {
   private readonly deps: WindowLayoutManagerDeps
@@ -109,7 +108,7 @@ export class WindowLayoutManager {
   private suppressUntil = 0
   private relayoutTimer: NodeJS.Timeout | null = null
   private showDesktopSuspended = false
-  /** `null` freezes all displays; otherwise freezes only the specified display (active-monitor scope). */
+  /** `null` 表示冻结所有显示器；否则仅冻结指定显示器（当前活跃显示器范围）。 */
   private showDesktopDisplayId: string | null = null
   private showDesktopMinimizedHwnds = new Set<string>()
   private showDesktopStartedAt = 0
@@ -1673,9 +1672,9 @@ export class WindowLayoutManager {
   }
 
   /**
-   * Focuses a window from the Launchpad Dock (or any caller).
-   * If the window was minimized, restores it and (in tiling mode) immediately inserts it
-   * back into the display's Dwindle tree with a settle relayout pass.
+   * 从启动台 Dock（或任意调用方）聚焦窗口。
+   * 若窗口处于最小化状态，则将其恢复，并在平铺模式下立即重新插入该显示器的 Dwindle 树，
+   * 随后执行一次稳定重排。
    */
   activateWindow(
     hwnd: string,
@@ -1998,7 +1997,7 @@ export class WindowLayoutManager {
         this.deps.pinDesktopToBottom(desktopDisplayId)
         return
       }
-      // Track focused leaf without relayouting — zero MRU window jumping!
+      // 仅追踪聚焦叶子节点而不触发重排——零 MRU 窗口跳动！
       const deckDisplayId = this.findDeckDisplayForHwnd(ev.hwnd)
       if (deckDisplayId && this.getEffectiveMode(deckDisplayId) === 'agent-deck') {
         const deck = this.getOrCreateDeck(deckDisplayId)
@@ -2365,7 +2364,7 @@ export class WindowLayoutManager {
         }
       }
 
-      // Dragging a card in agent-deck mode swaps order across the card midpoint or snaps back.
+      // 在 agent-deck 模式下拖拽卡片：越过卡片中点则交换顺序，否则回弹复位。
       if (
         targetHwnd &&
         this.getEffectiveMode(srcDisplayId) === 'agent-deck' &&
@@ -2397,7 +2396,7 @@ export class WindowLayoutManager {
         }
       }
 
-      // Dropping a tiled window without a swap/snap target cleanly re-snaps it back to its tile
+      // 释放平铺窗口时若无交换/吸附目标，则平滑复位回其原有平铺槽位
       if (
         targetHwnd &&
         srcTree &&

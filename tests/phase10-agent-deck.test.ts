@@ -79,11 +79,11 @@ describe('Phase 10.1: computeDeckLayoutPx & reduceDeckNavigation', () => {
     expect(left.stagePx.x).toBe(12)
     expect(left.orderedPlacements[0].hwnd).toBe('b')
 
-    // Forward/backward directions flip symmetrically
+    // 前进/后退方向对称翻转
     expect(getDeckDirections('right')).toEqual({ enterDir: 'r', returnDir: 'l' })
     expect(getDeckDirections('left')).toEqual({ enterDir: 'l', returnDir: 'r' })
 
-    // Verify all visible cards remain strictly inside stage bounds
+    // 验证所有可见卡片均严格位于舞台边界内
     for (const p of right.orderedPlacements) {
       expect(p.rectPx.x).toBeGreaterThanOrEqual(right.stagePx.x)
       expect(p.rectPx.x + p.rectPx.w).toBeLessThanOrEqual(right.stagePx.x + right.stagePx.w)
@@ -128,17 +128,17 @@ describe('Phase 10.1: computeDeckLayoutPx & reduceDeckNavigation', () => {
       cfgDefault
     )
     expect(s0.phase).toBe('deck')
-    expect(s0.activeIndex).toBe(1) // rememberLastPage
+    expect(s0.activeIndex).toBe(1) // 记住上次页面（rememberLastPage）
 
     const sExp = reduceDeckNavigation(s0, { type: 'expand' }, cfgDefault)
     expect(sExp.phase).toBe('expanded')
 
-    // Default 1-step: pressing right from expanded restores AND steps to index 2
+    // 默认一步操作：在展开态按右方向键会同时恢复并切到索引 2
     const sStep = reduceDeckNavigation(sExp, { type: 'nav', dir: 'r' }, cfgDefault)
     expect(sStep.phase).toBe('deck')
     expect(sStep.activeIndex).toBe(2)
 
-    // restore-only: pressing right from expanded only restores to index 1
+    // restore-only：在展开态按右方向键仅恢复到索引 1
     const sOnly = reduceDeckNavigation(
       sExp,
       { type: 'nav', dir: 'r' },
@@ -147,7 +147,7 @@ describe('Phase 10.1: computeDeckLayoutPx & reduceDeckNavigation', () => {
     expect(sOnly.phase).toBe('deck')
     expect(sOnly.activeIndex).toBe(1)
 
-    // Pressing returnDir at index 0 returns cleanly to home
+    // 在索引 0 处按 returnDir 会干净地返回 home
     const atZero = { phase: 'deck' as const, pageOrder: ['a', 'b'], activeIndex: 0, lastActiveIndex: 0 }
     const backHome = reduceDeckNavigation(atZero, { type: 'nav', dir: 'l' }, cfgDefault)
     expect(backHome.phase).toBe('home')
@@ -196,42 +196,42 @@ describe('Phase 10.2: WindowLayoutManager agent-deck orchestration', () => {
       },
     })
 
-    // Initial relayout starts in `home` phase and pre-stages windows behind agentHomeHwnd (9999)
+    // 初始重排从 `home` 阶段开始，并将窗口预置在 agentHomeHwnd（9999）后方
     wm.relayout('startup')
     expect(wm.getDeckState().phase).toBe('home')
     expect(stackCalls.at(-1)?.insertAfter).toBe('9999')
     expect(homeFocusCount).toBeGreaterThan(0)
 
-    // Win + Right enters deck phase at index 0
+    // Win + Right 进入索引 0 的 deck 阶段
     const d1 = wm.deckNavigate('r')
     expect(d1.phase).toBe('deck')
     expect(d1.activeIndex).toBe(0)
     expect(d1.activeHwnd).toBe('1')
     expect(stackCalls.at(-1)?.insertAfter).toBeNull()
 
-    // Win + Right steps to index 1
+    // Win + Right 切到索引 1
     expect(wm.deckNavigate('r').activeHwnd).toBe('2')
 
-    // Win + Up expands index 1
+    // Win + Up 展开索引 1
     expect(wm.deckExpandActive().phase).toBe('expanded')
     expect(stackCalls.at(-1)?.placements[0].rect).toEqual({ x: 0, y: 40, w: 1920, h: 1040 })
 
-    // Win + Left from expanded restores & steps to index 0
+    // 在展开态按 Win + Left 会恢复并切到索引 0
     const afterExpLeft = wm.deckNavigate('l')
     expect(afterExpLeft.phase).toBe('deck')
     expect(afterExpLeft.activeIndex).toBe(0)
 
-    // Win + Left at index 0 returns to home
+    // 在索引 0 处按 Win + Left 返回 home
     expect(wm.deckNavigate('l').phase).toBe('home')
 
-    // Closing last windows automatically keeps phase in home
+    // 关闭最后一批窗口后自动保持在 home 阶段
     wm.deckNavigate('r')
     windows = []
     wm.relayout('win-destroy')
     expect(wm.getDeckState().phase).toBe('home')
     expect(wm.getDeckState().pages).toHaveLength(0)
 
-    // Leaving agent-deck to free restores saved pre-deck rects
+    // 从 agent-deck 切换到 free 会恢复进入 deck 前保存的矩形
     windows = [
       makeWin('1', 'Editor', { x: 20, y: 60, w: 700, h: 500 }),
       makeWin('2', 'Browser', { x: 740, y: 60, w: 700, h: 500 }),
@@ -314,7 +314,7 @@ describe('Phase 10.2/10.5: default mode, hotkey decoupling, focus border & multi
     const osBridge = new OSBridgeService(ctx)
     new InspectHostService(ctx)
 
-    // Default config mode is now agent-deck
+    // 默认配置模式现已改为 agent-deck
     const merged = await cfg.getMerged()
     expect(merged.windowLayoutMode).toBe('agent-deck')
     expect(merged.deck.pagerSide).toBe('right')
@@ -323,21 +323,21 @@ describe('Phase 10.2/10.5: default mode, hotkey decoupling, focus border & multi
     const wm = ctx.get('wm') as WindowManagerService
     const switcher = ctx.get('switcher') as WindowSwitcherService
 
-    // On primary agent-deck, Alt+Tab switcher is NOT blocked; winArrow IS enabled on Win32
+    // 主屏处于 agent-deck 时不屏蔽 Alt+Tab 切换器；Win32 上启用 winArrow
     vi.spyOn(osBridge, 'listOpenWindowsEnriched').mockResolvedValue([makeWin('1', 'App 1')])
     vi.spyOn(osBridge, 'listOpenWindowsFast').mockReturnValue([makeWin('1', 'App 1')])
     wm.syncTilingHotkeys()
     if (process.platform === 'win32') {
       expect(osBridge.isWinArrowHotkeysEnabled()).toBe(true)
-      expect(osBridge.isTilingWinHotkeysEnabled()).toBe(true) // because disp-2 is tiling
+      expect(osBridge.isTilingWinHotkeysEnabled()).toBe(true) // 因为 disp-2 处于 tiling 模式
     }
-    // Switching all to agent-deck turns off tiling-only Alt+Tab block while keeping winArrow on
+    // 将所有显示器切回 agent-deck 会关闭仅限平铺模式的 Alt+Tab 拦截，同时保持 winArrow 开启
     await wm.setMode('agent-deck')
     const opened = await switcher.openManual()
     expect(opened && opened.active).toBe(true)
     switcher.cancel()
 
-    // Focus border stays hidden on agent-deck display (disp-1)
+    // agent-deck 显示器（disp-1）上的焦点边框保持隐藏
     vi.spyOn(osBridge, 'getFocusedWindowFrame').mockReturnValue({
       hwnd: '1',
       title: 'App 1',
@@ -348,7 +348,7 @@ describe('Phase 10.2/10.5: default mode, hotkey decoupling, focus border & multi
     wm.refreshFocusBorder()
     expect(wm.getFocusBorder().active).toBe(false)
 
-    // Focus border IS shown on tiling display (disp-2)
+    // tiling 显示器（disp-2）上会显示焦点边框
     vi.spyOn(osBridge, 'getFocusedWindowFrame').mockReturnValue({
       hwnd: '2',
       title: 'App 2',
@@ -390,12 +390,12 @@ describe('Phase 10.3: AgentSessionStore & AgentService workspaces', () => {
     await store.updateWorkspace(ws.id, { collapsed: true })
     expect((await store.getWorkspace(ws.id))?.collapsed).toBe(true)
 
-    // Deleting a workspace keeps sessions intact under ungrouped
+    // 删除工作区后会保留会话并归入未分组
     expect(await store.deleteWorkspace(ws.id)).toBe(true)
     expect((await store.listWorkspaces())).toHaveLength(0)
     expect((await store.getSession(sesInWs.id))?.workspaceId).toBeUndefined()
 
-    // AgentService passes workspace.rootPath as workspaceCwd to external runtime adapters
+    // AgentService 会将 workspace.rootPath 作为 workspaceCwd 传给外部运行时适配器
     const ctx = new Context()
     const sharedRuntimeDir = path.join(dir, 'shared-runtime')
     await fsp.mkdir(sharedRuntimeDir, { recursive: true })
@@ -566,12 +566,12 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     )
     h.wm.relayout('startup')
 
-    // Win+Left at primary home stays on primary home (no wrap)
+    // 主屏 home 按 Win+Left 保持在主屏 home（不环绕）
     const stayHome = h.wm.deckNavigate('l')
     expect(stayHome.displayId).toBe('primary')
     expect(stayHome.phase).toBe('home')
 
-    // Primary Home -> p1 -> p2 -> secondary s1 -> secondary s2
+    // 主屏 Home -> p1 -> p2 -> 副屏 s1 -> 副屏 s2
     expect(h.wm.deckNavigate('r').activeHwnd).toBe('p1')
     expect(h.wm.deckNavigate('r').activeHwnd).toBe('p2')
     const crossToSec = h.wm.deckNavigate('r')
@@ -580,7 +580,7 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     expect(crossToSec.activeHwnd).toBe('s1')
     expect(h.wm.deckNavigate('r').activeHwnd).toBe('s2')
 
-    // Reverse: s2 -> s1 -> primary p2 -> primary p1 -> primary Home
+    // 反向：s2 -> s1 -> 主屏 p2 -> 主屏 p1 -> 主屏 Home
     expect(h.wm.deckNavigate('l').activeHwnd).toBe('s1')
     const crossBack = h.wm.deckNavigate('l')
     expect(crossBack.displayId).toBe('primary')
@@ -590,13 +590,13 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     expect(backHome.displayId).toBe('primary')
     expect(backHome.phase).toBe('home')
 
-    // Win+Right after returning to primary Home acts on primary (not stale secondary)
+    // 返回主屏 Home 后再按 Win+Right 作用于主屏（而非过时的副屏）
     const reEnter = h.wm.deckNavigate('r')
     expect(reEnter.displayId).toBe('primary')
     expect(reEnter.phase).toBe('deck')
     expect(reEnter.activeHwnd).toBe('p1')
 
-    // Focused shell display (primary home) overrides stale focusedHwnd on secondary
+    // 聚焦的 shell 显示器（主屏 home）覆盖副屏上过时的 focusedHwnd
     h.wm.handleWinEvent({ type: 'win-foreground', hwnd: 's2' })
     h.setFocusedShellDisplayId('primary')
     const shellNav = h.wm.deckNavigate('l')
@@ -619,17 +619,17 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     )
     h.wm.relayout('startup')
 
-    // Primary Home Win+Left jumps to left secondary's last page (s2)
+    // 主屏 Home 按 Win+Left 跳转到左侧副屏的最后一页（s2）
     const jumpedLeft = h.wm.deckNavigate('l')
     expect(jumpedLeft.displayId).toBe('secondary')
     expect(jumpedLeft.activeHwnd).toBe('s2')
 
-    // Secondary last page Win+Right returns to primary Home
+    // 副屏最后一页按 Win+Right 返回主屏 Home
     const backToHome = h.wm.deckNavigate('r')
     expect(backToHome.displayId).toBe('primary')
     expect(backToHome.phase).toBe('home')
 
-    // Primary Home -> p1 -> Win+Right wraps cyclically to secondary page 0 (s1)
+    // 主屏 Home -> p1 -> Win+Right 循环环绕到副屏第 0 页（s1）
     expect(h.wm.deckNavigate('r').activeHwnd).toBe('p1')
     const wrappedRight = h.wm.deckNavigate('r')
     expect(wrappedRight.displayId).toBe('secondary')
@@ -639,7 +639,7 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
   })
 
   it('supports vertical topology cyclic jump, restores expanded source, skips empty secondary, and jumps from empty primary', () => {
-    // Vertical: secondary above primary
+    // 垂直拓扑：副屏位于主屏上方
     const primary = makeDisplay('primary', true, 0, 0)
     const secondary = makeDisplay('secondary', false, 0, -1080)
     const h = createMultiDeckHarness(
@@ -651,10 +651,10 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     )
     h.wm.relayout('startup')
 
-    // Primary Home Win+Left does not wrap on vertical topology
+    // 垂直拓扑下主屏 Home 按 Win+Left 不发生环绕
     expect(h.wm.deckNavigate('l').phase).toBe('home')
 
-    // Expand primary last page -> Win+Right restores primary to deck and jumps to secondary
+    // 展开主屏最后一页 -> Win+Right 将主屏恢复为 deck 并跳转到副屏
     expect(h.wm.deckNavigate('r').activeHwnd).toBe('p1')
     expect(h.wm.deckExpandActive().phase).toBe('expanded')
     const afterExpJump = h.wm.deckNavigate('r')
@@ -663,7 +663,7 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     expect(h.wm.getDeckState('primary').phase).toBe('deck')
     h.wm.dispose()
 
-    // Empty secondary is skipped; empty primary jumps directly to populated third display
+    // 空副屏会被跳过；空主屏直接跳转到有窗口的第三块显示器
     const dPrimary = makeDisplay('primary', true, 0)
     const dEmpty = makeDisplay('empty-sec', false, 1920)
     const dThird = makeDisplay('third-sec', false, 3840)

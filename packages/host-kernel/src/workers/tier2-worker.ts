@@ -64,16 +64,16 @@ export interface ExecuteWorkerCodeResult {
 }
 
 /**
- * Executes either legacy inline Tier 2 `host.js` or prebuilt `.deskp` v2 `host.cjs`
- * inside a restricted `node:vm` context with VM-realm wrappers and an allowlisted `require()`.
+ * 在受限的 `node:vm` 上下文中执行旧版内联 Tier 2 `host.js` 或预构建 `.deskp` v2 `host.cjs`，
+ * 配合 VM 领域包装函数与白名单 `require()`。
  *
- * Security model (defense-in-depth):
- * - Layer 1 (here): VM-realm wrapper functions prevent direct `this` / `module` / `emitBus` /
- *   `require` `.constructor.constructor` escapes to the host realm's `Function`, and bound
- *   both module load AND `activate()` / exported function invocation by `timeoutMs`.
- * - Layer 2 (authoritative OS boundary): `SandboxHostService.mountTier2View()` spawns Electron
- *   `utilityProcess.fork()` with `--permission --allow-fs-read=<workerDir>`, blocking fs writes,
- *   arbitrary fs reads, child processes, worker threads, and native `.node` addons at process level.
+ * 安全模型（纵深防御）：
+ * - 第一层（此处）：VM 领域包装函数防止直接通过 `this` / `module` / `emitBus` /
+ *   `require` 的 `.constructor.constructor` 逃逸到宿主领域的 `Function`，并通过
+ *   `timeoutMs` 同时限制模块加载与 `activate()` / 导出函数调用的执行时间。
+ * - 第二层（权威系统边界）：`SandboxHostService.mountTier2View()` 使用
+ *   `--permission --allow-fs-read=<workerDir>` 启动 Electron `utilityProcess.fork()`，
+ *   在进程级别阻止文件写入、任意文件读取、子进程、工作线程以及原生 `.node` 插件。
  */
 export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWorkerCodeResult {
   const { pluginId, code, format = 'script', emitBus, timeoutMs = 2000 } = options
@@ -87,7 +87,7 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
       codeGeneration: { strings: false, wasm: false },
     })
 
-    // Install VM-realm wrappers so callbacks, module, exports, and thrown errors stay inside the VM realm.
+    // 安装 VM 领域包装函数，确保回调、module、exports 及抛出的错误均留在 VM 领域内。
     const bootstrapFn = vm.runInContext(
       `(function (host) {
         const g = globalThis;
@@ -202,9 +202,8 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
 }
 
 /**
- * Tier 2 isolated backend worker executed via Electron `utilityProcess.fork()`.
- * Responds to watchdog pings and executes plugin `host.js` or prebuilt `host.cjs`
- * inside a restricted vm context.
+ * 通过 Electron `utilityProcess.fork()` 运行的 Tier 2 隔离后端 worker。
+ * 响应看门狗 ping，并在受限的 `node:vm` 上下文中执行插件 `host.js` 或预构建 `host.cjs`。
  */
 const port = (process as unknown as { parentPort?: { on: Function; postMessage: Function } }).parentPort
 
@@ -225,10 +224,10 @@ if (port) {
       }
 
       if (msg.type === 'hang') {
-        // Deliberate infinite loop for Phase 5 circuit-breaker verification
+        // 为阶段 5 熔断器验证刻意构造的死循环
         // eslint-disable-next-line no-constant-condition
         while (true) {
-          // spin until main process kills utilityProcess
+          // 空转直到主进程终止 utilityProcess
         }
       }
 

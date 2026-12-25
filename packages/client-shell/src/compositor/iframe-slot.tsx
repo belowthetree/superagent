@@ -42,7 +42,7 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
     try {
       iframeRef.current?.contentWindow?.postMessage(msg, '*')
     } catch {
-      // ignore detached iframe
+      // 忽略已卸载的 iframe
     }
   }
 
@@ -63,7 +63,7 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
   useEffect(() => {
     const pluginId = plugin.manifest.id
     const handler = (event: MessageEvent) => {
-      // Validate sender strictly matches this slot's iframe contentWindow
+      // 严格校验消息发送方与当前插槽的 iframe contentWindow 一致
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return
       const data = event.data as IframeToHostMessage | undefined
       if (!data || data.source !== 'superagent-plugin' || data.pluginId !== pluginId) return

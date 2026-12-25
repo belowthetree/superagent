@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react'
 import type { FocusBorderState } from '@superagent/shared'
 
-/** Orange focus ring: a solid 2px line plus a 5px halo. */
+/** 橙色焦点环：2px 实线外加 5px 光晕。 */
 const FOCUS_RING_SHADOW =
   '0 0 0 2px var(--desk-focus-border), 0 0 0 7px color-mix(in srgb, var(--desk-focus-border) 45%, transparent)'
 
@@ -31,11 +31,11 @@ export const FocusBorderOverlay: React.FC<{ state: FocusBorderState }> = ({ stat
           height,
           boxSizing: 'border-box',
           borderRadius: state.isMaximized ? 0 : 10,
-          // The ring is not clipped at the top bar: it is drawn on top of it, so that a
-          // window sitting right below the bar still shows a complete ring.
+          // 焦点环不在顶栏处裁剪，而是绘制在顶栏上方，
+          // 确保紧贴顶栏下方的窗口依然能显示完整的边框。
           boxShadow: FOCUS_RING_SHADOW,
-          // 90ms on purpose: the border must keep up with the window it tracks, so it stays
-          // faster than --desk-duration-fast while sharing the shell easing curve.
+          // 刻意设为 90ms：焦点框需要紧跟所追踪的窗口移动，
+          // 因此比 --desk-duration-fast 更快，同时复用外壳的缓动曲线。
           transition: shouldTransition
             ? 'left 90ms var(--desk-ease-out), top 90ms var(--desk-ease-out), width 90ms var(--desk-ease-out), height 90ms var(--desk-ease-out)'
             : 'none',

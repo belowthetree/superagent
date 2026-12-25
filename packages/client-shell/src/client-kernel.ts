@@ -33,7 +33,7 @@ export class HostRpcService extends Service {
         try {
           fn(frame.payload)
         } catch {
-          // isolate UI subscriber errors
+          // 隔离 UI 订阅者抛出的异常
         }
       }
     })

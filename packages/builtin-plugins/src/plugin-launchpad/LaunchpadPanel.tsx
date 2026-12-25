@@ -50,9 +50,9 @@ function pickGradient(seed: string): string {
 }
 
 /**
- * macOS Launchpad-style fullscreen app grid triggered by tapping the Win key,
- * paired with a floating bottom Window Dock displaying all open windows (including minimized).
- * Clicking a minimized window restores it and joins Dwindle tiling in tiling mode.
+ * 由轻按 Win 键触发的 macOS Launchpad 风格全屏应用网格，
+ * 底部搭配悬浮窗口 Dock 栏，展示所有已打开窗口（包括已最小化的窗口）。
+ * 在平铺模式下点击最小化窗口会将其还原并加入 Dwindle 平铺。
  */
 export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
   apps,
@@ -99,7 +99,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     setSelectedIndex(0)
   }, [query])
 
-  // Lazily hydrate native 64x64 icons for visible page apps
+  // 按需为当前页可见应用加载原生 64x64 图标
   useEffect(() => {
     if (!onResolveAppIcons || pageApps.length === 0) return
     const missing: string[] = []
@@ -295,7 +295,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
       }}
       tabIndex={-1}
     >
-      {/* Top centered glass search pill */}
+      {/* 顶部居中的毛玻璃搜索胶囊 */}
       <div
         className={`w-full max-w-[320px] flex items-center gap-2 px-3.5 h-9 rounded-full ${motionClass(exiting, 'pop')}`}
         style={{
@@ -325,7 +325,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
         )}
       </div>
 
-      {/* Center paginated Launchpad app grid */}
+      {/* 中央分页 Launchpad 应用网格 */}
       <div
         className={`relative flex-1 w-full max-w-[1120px] flex flex-col items-center justify-center my-4 ${motionClass(exiting, 'pop')}`}
         onMouseDown={(e) => {
@@ -443,7 +443,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
         )}
       </div>
 
-      {/* Bottom macOS-style floating Window Dock (all open windows including minimized) */}
+      {/* 底部 macOS 风格悬浮窗口 Dock（包含最小化在内的所有已打开窗口） */}
       <div className="flex flex-col items-center gap-1.5 max-w-full">
         <div
           className={`flex items-end gap-2.5 px-4 pt-2.5 pb-2 rounded-[22px] max-w-[92vw] overflow-x-auto desk-material-strong ${motionClass(exiting, 'pop')}`}

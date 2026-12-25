@@ -150,10 +150,10 @@ if (!rootEl) {
 }
 
 /**
- * In-memory esbuild JIT compiler for dynamic AI-generated plugins.
- * Compiles TSX/TS directly from strings into ESM bundles in ~20-100ms,
- * rewriting React / Lucide imports to `plugin://shared-runtime/*.js`
- * and rejecting forbidden host/Node imports.
+ * 面向 AI 动态生成插件的内存级 `esbuild` JIT 编译器。
+ * 直接从字符串将 TSX/TS 编译为 ESM bundle（耗时约 20-100ms），
+ * 将 React / Lucide 导入重写为 `plugin://shared-runtime/*.js`，
+ * 并拒绝被禁止的宿主/Node 导入。
  */
 export class JitCompilerService extends Service {
   static readonly provide = 'jitCompiler'
@@ -164,7 +164,7 @@ export class JitCompilerService extends Service {
 
   async compilePlugin(pluginId: string, sourceTsx: string): Promise<CompileResult> {
     const start = performance.now()
-    // Pre-scan imports so forbidden modules are rejected even if TypeScript elides unused imports
+    // 预扫描导入语句，即使 TypeScript 移除了未使用的导入，也能拒绝禁用模块
     const importMatches = [
       ...sourceTsx.matchAll(/(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g),
       ...sourceTsx.matchAll(/\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g),

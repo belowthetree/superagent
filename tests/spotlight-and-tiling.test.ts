@@ -129,32 +129,32 @@ describe('OSBridgeService tiling Win hotkeys startup state', () => {
 describe('Focus border DIP conversion and OSBridge frame probe', () => {
   it('scales physical rects by DPI factor, clamps to display bounds, and rejects off-monitor or tiny windows', () => {
     const display = { x: 0, y: 0, w: 2560, h: 1440 }
-    // 150% DPI normal window
+    // 150% DPI 下的常规窗口
     expect(computeFocusBorderDipRect({ x: 150, y: 90, w: 1200, h: 900 }, display, 1.5)).toEqual({
       x: 100,
       y: 60,
       w: 800,
       h: 600,
     })
-    // Partially overhanging left/top gets clamped cleanly inside primary display
+    // 左侧/顶部部分越界的窗口会被干净地钳制在主屏内
     expect(computeFocusBorderDipRect({ x: -15, y: -15, w: 915, h: 615 }, display, 1.5)).toEqual({
       x: 0,
       y: 0,
       w: 600,
       h: 400,
     })
-    // Off-monitor window returns null
+    // 完全移出显示器的窗口返回 null
     expect(computeFocusBorderDipRect({ x: 4000, y: 100, w: 900, h: 600 }, display, 1.5)).toBeNull()
-    // Tiny window returns null
+    // 过小窗口返回 null
     expect(computeFocusBorderDipRect({ x: 100, y: 100, w: 60, h: 40 }, display, 1.5)).toBeNull()
   })
 
   it('aligns coordinates relative to overlayWindow physical origin when AppBar clamps y to 40 DIP', () => {
     const display = { x: 0, y: 0, w: 2560, h: 1440 }
-    // Window visible frame starts at y=70.5px (~47 DIP at 150% DPI)
+    // 窗口可见边框起始于 y=70.5px（150% DPI 下约 47 DIP）
     const winPx = { x: 15, y: 71, w: 1200, h: 900 }
 
-    // Unclamped overlay at y=0px -> rect.y=47, topClipDip=40
+    // 未钳制叠加层位于 y=0px -> rect.y=47, topClipDip=40
     expect(
       computeFocusBorderOverlayLayout(winPx, display, { x: 0, y: 0, w: 3840, h: 2160 }, 1.5, 40)
     ).toEqual({
@@ -162,7 +162,7 @@ describe('Focus border DIP conversion and OSBridge frame probe', () => {
       topClipDip: 40,
     })
 
-    // AppBar-clamped overlay at y=60px (40 DIP at 150% DPI) -> rect.y=7, topClipDip=0
+    // 被 AppBar 钳制到 y=60px（150% DPI 下为 40 DIP）的叠加层 -> rect.y=7, topClipDip=0
     expect(
       computeFocusBorderOverlayLayout(winPx, display, { x: 0, y: 60, w: 3840, h: 2100 }, 1.5, 40)
     ).toEqual({

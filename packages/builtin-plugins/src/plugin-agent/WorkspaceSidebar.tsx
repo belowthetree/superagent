@@ -60,9 +60,9 @@ function formatRelativeAge(ts: number): string {
 }
 
 /**
- * Paseo-inspired workspace-grouped session sidebar with pinned section,
- * collapsible workspace groups, hover inline "+", truncation, live status dots,
- * and resizable width (220-380px).
+ * 参考 Paseo 设计的按工作区分组会话侧栏，支持置顶分区、
+ * 可折叠工作区分组、悬停内联“+”按钮、数量截断、实时状态指示点，
+ * 以及可拖拽调整宽度（220-380px）。
  */
 export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   workspaces,
@@ -413,7 +413,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         borderRight: '1px solid var(--desk-separator)',
       }}
     >
-      {/* Top actions */}
+      {/* 顶部操作区 */}
       <div className="p-2 flex flex-col gap-1.5 shrink-0">
         <button
           onClick={() => onCreateSession(undefined)}
@@ -447,9 +447,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         </div>
       </div>
 
-      {/* Scrollable projection list */}
+      {/* 可滚动的投影列表 */}
       <div className="flex-1 overflow-y-auto px-1.5 pb-2 flex flex-col gap-2">
-        {/* Pinned Section */}
+        {/* 置顶分区 */}
         {pinnedSessions.length > 0 && (
           <div className="flex flex-col gap-0.5">
             <button
@@ -611,7 +611,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               )
             })}
 
-            {/* Ungrouped section */}
+            {/* 未分组分区 */}
             <div className="flex flex-col gap-0.5">
               <div
                 className="group flex items-center gap-1 px-1.5 py-1 rounded-md cursor-pointer text-[11.5px] font-semibold"
@@ -673,7 +673,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         )}
       </div>
 
-      {/* Footer: add workspace */}
+      {/* 底部：添加工作区 */}
       <div
         className="p-2 shrink-0 flex flex-col gap-1.5"
         style={{ borderTop: '1px solid var(--desk-separator)' }}
@@ -763,7 +763,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         )}
       </div>
 
-      {/* Right-edge resize handle */}
+      {/* 右边缘拖拽调宽手柄 */}
       <div
         onPointerDown={startResize}
         title="拖拽调整侧栏宽度"

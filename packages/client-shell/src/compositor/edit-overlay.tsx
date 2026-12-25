@@ -34,11 +34,11 @@ interface EditInspectorProps {
   selectedNode: SceneNode | null
   selectedPlugin: PluginRuntimeState | null
   rpc: HostRpcService
-  /** Connected displays (multi-monitor mode only shows the "所在显示器" selector when > 1). */
+  /** 已连接的显示器（多屏模式下仅在显示器数量 > 1 时显示“所在显示器”选择器）。 */
   displays?: DisplayMetrics[]
-  /** Move the selected node to the display identified by its stable displayKey. */
+  /** 将选中的节点移动到稳定 displayKey 对应的显示器。 */
   onMoveNodeToDisplay?: (nodeId: string, displayKey: string) => void
-  /** Play the exit animation; the owner keeps rendering the inspector until it is over. */
+  /** 播放退场动画；调用方会保持检查器渲染直至动画结束。 */
   exiting?: boolean
   onClose: () => void
   onChangeLayoutMode: (mode: string) => void
@@ -77,7 +77,7 @@ interface SegmentItem {
   id: string
   label: string
   Icon?: IconComponent
-  /** Show the label next to the icon; otherwise the segment is icon-only. */
+  /** 在图标旁显示文字标签；否则该分段仅显示图标。 */
   showLabel?: boolean
 }
 
@@ -86,7 +86,7 @@ const Segmented: React.FC<{
   value: string
   onChange: (id: string) => void
   ariaLabel: string
-  /** Stretch the track to the full width and give every segment an equal share. */
+  /** 将轨道拉伸至全宽，并让每个分段均分宽度。 */
   fill?: boolean
 }> = ({ items, value, onChange, ariaLabel, fill = false }) => (
   <div className={`desk-segmented ${fill ? 'w-full' : ''}`} role="group" aria-label={ariaLabel}>
@@ -119,7 +119,7 @@ const optionStyle: React.CSSProperties = {
   color: 'var(--desk-text-primary)',
 }
 
-/** macOS-style inspector: translucent sidebar, segmented tabs, grouped rows. */
+/** macOS 风格检查器：半透明侧栏、分段标签页与分组设置行。 */
 export const EditInspector: React.FC<EditInspectorProps> = ({
   scene,
   plugins,
@@ -255,7 +255,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
         </button>
       </div>
 
-      {/* Layout Mode */}
+      {/* 布局模式 */}
       <div
         className="px-4 py-2.5 flex items-center justify-between gap-2"
         style={{ borderBottom: '1px solid var(--desk-separator)' }}
@@ -275,7 +275,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
         />
       </div>
 
-      {/* Tabs */}
+      {/* 标签页 */}
       <div className="px-4 pt-3">
         <Segmented
           ariaLabel="检查器标签页"
@@ -290,7 +290,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
         />
       </div>
 
-      {/* Body */}
+      {/* 主体内容 */}
       <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3 text-xs">
         {statusMsg && (
           <div
@@ -484,7 +484,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                       background: 'var(--desk-bg-control)',
                     }}
                   >
-                    {/* Miniature of the preset: wallpaper, a window, and the accent dot. */}
+                    {/* 预设缩略图：壁纸、窗口示意与强调色圆点。 */}
                     <div
                       className="w-full h-14 rounded-lg overflow-hidden relative"
                       style={{ background: preset['--desk-bg-wallpaper'] }}

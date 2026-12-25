@@ -8,9 +8,9 @@ export interface WallpaperProps {
   showGridLines?: boolean
   intensity?: number
   /**
-   * Slow transform-only drift of the aurora blobs.
-   * Every blurred panel on the desktop re-blurs while the wallpaper moves, so turn it
-   * off on weak GPUs. Automatically disabled when the OS asks for reduced motion.
+   * 极光光斑仅使用 transform 的缓慢漂移效果。
+   * 壁纸移动时桌面上每个模糊面板都需要重新模糊，在性能较弱的 GPU 上建议关闭。
+   * 当操作系统请求减少动态效果时会自动禁用。
    */
   motion?: boolean
 }
@@ -27,8 +27,8 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
   const drift = (variant: 'a' | 'b' | 'c') =>
     motion ? `desk-aurora-blob desk-aurora-blob-${variant}` : ''
 
-  // Dark: macOS system colors (blue, indigo, purple). Light: strictly monochrome, so the
-  // blobs are white / grey — never the accent, which is near-black in that preset.
+  // 深色：macOS 系统色（蓝、靛、紫）；浅色：严格单色，
+  // 因此光斑使用白色/灰色——绝不使用强调色（该预设下强调色接近黑色）。
   const blobs = isLight
     ? { a: '#ffffff', b: '#c7c7cc', c: '#aeaeb2' }
     : { a: theme['--desk-accent'], b: '#5e5ce6', c: '#bf5af2' }
@@ -42,7 +42,7 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         zIndex: 0,
       }}
     >
-      {/* Aurora blobs: accent + indigo + purple (dark) / white + greys (light). */}
+      {/* 极光光斑：深色为强调色 + 靛蓝 + 紫色，浅色为白色 + 灰阶。 */}
       {style === 'aurora' && (
         <>
           <div
@@ -69,7 +69,7 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         </>
       )}
 
-      {/* Mesh accent pattern */}
+      {/* 网格渐变强调图案 */}
       {style === 'mesh' && (
         <div
           className="absolute inset-0"
@@ -79,7 +79,7 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         />
       )}
 
-      {/* Spatial grid: barely there normally, visible while arranging widgets in Edit Mode */}
+      {/* 空间网格：平时若隐若现，在编辑态编排挂件时清晰可见 */}
       {(showGridLines || editMode) && (
         <div
           className="absolute inset-0"

@@ -47,7 +47,7 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
     expect(gw.hasMethod('temp.echo')).toBe(true)
     expect(await gw.invokeLocal('temp.echo', ['hello'])).toBe('echo:hello')
 
-    // Dispose plugin fiber -> IPC handler must disappear automatically
+    // 销毁插件 fiber -> IPC 处理器必须自动消失
     await fiber.dispose()
     expect(gw.hasMethod('temp.echo')).toBe(false)
     await expect(gw.invokeLocal('temp.echo', ['hello'])).rejects.toThrow(/Unknown RPC method/)
@@ -79,7 +79,7 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
     const afterRollback = await cfg.getMerged()
     expect(afterRollback.plugins['builtin.clock-note'].enabled).toBe(true)
 
-    // Scoped FS rejects path traversal
+    // 受限 FS 拒绝路径穿越
     await expect(cfg.scopedFsWrite('test.plugin', '../escape.txt', 'nope')).rejects.toThrow(/escapes/)
     await cfg.scopedFsWrite('test.plugin', 'notes/ok.txt', 'safe-data')
     expect(await cfg.scopedFsRead('test.plugin', 'notes/ok.txt')).toBe('safe-data')
@@ -123,13 +123,13 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
     new ConfigPatchService(ctx)
     const proto = new PluginProtocolService(ctx)
 
-    // Shared runtime check
+    // 共享运行时检查
     const rt = await proto.resolveRequest('plugin://shared-runtime/react.js')
     expect(rt.status).toBe(200)
     expect(rt.headers['Access-Control-Allow-Origin']).toBe('*')
     expect(rt.headers['Content-Security-Policy']).toContain("default-src 'none'")
 
-    // Memory-first overrides disk
+    // 内存优先覆盖磁盘
     await proto.commitPluginToDisk('demo.widget', {
       manifest: {
         id: 'demo.widget',
@@ -150,12 +150,12 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
     const memRes = await proto.resolveRequest('plugin://demo.widget/bundle.js')
     expect(new TextDecoder().decode(memRes.body)).toBe('console.log("memory")')
 
-    // Clearing virtual memory falls back to disk
+    // 清空虚拟内存后回退至磁盘
     proto.clearVirtualPlugin('demo.widget')
     const diskRes = await proto.resolveRequest('plugin://demo.widget/bundle.js')
     expect(new TextDecoder().decode(diskRes.body)).toBe('console.log("disk")')
 
-    // Path traversal blocked
+    // 拦截路径穿越
     const travRes = await proto.resolveRequest('plugin://demo.widget/../../secret.txt')
     expect([403, 404]).toContain(travRes.status)
     const directTrav = await proto.resolveRequest('plugin://demo.widget/%2e%2e/secret.txt')
@@ -197,13 +197,13 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
     expect(sandboxHost.getPlugin('builtin.clock-note')?.enabled).toBe(true)
     expect(sandboxHost.getPlugin('builtin.clock-note')?.status).toBe('active')
 
-    // Toggle off via patch overlay -> live sync disables plugin without reboot
+    // 通过 patch 覆盖层关闭 -> 无需重启实时同步禁用插件
     await cfg.setPluginEnabled('builtin.clock-note', false)
     await sandboxHost.syncEnabledFromConfig()
     expect(sandboxHost.getPlugin('builtin.clock-note')?.enabled).toBe(false)
     expect(sandboxHost.getPlugin('builtin.clock-note')?.status).toBe('disabled')
 
-    // Toggle back on via patch overlay -> live sync re-enables plugin
+    // 通过 patch 覆盖层重新开启 -> 实时同步重新启用插件
     await cfg.setPluginEnabled('builtin.clock-note', true)
     await sandboxHost.syncEnabledFromConfig()
     expect(sandboxHost.getPlugin('builtin.clock-note')?.enabled).toBe(true)

@@ -57,7 +57,7 @@ describe('shared contracts & scene layout algorithms', () => {
     const migrated = SceneGraphSchema.safeParse(v1)
     expect(migrated.success).toBe(true)
     if (migrated.success) {
-      // v1 → v2 (theme). The v2 → v3 step needs plugin manifests and lives in the client.
+      // v1 → v2（主题）。v2 → v3 步骤依赖插件清单，位于客户端执行。
       expect(migrated.data.version).toBe(2)
       expect(migrated.data.theme).toEqual(THEME_PRESETS['glass-dark'])
       expect(migrated.data.layoutMode).toBe('tiling')
@@ -67,7 +67,7 @@ describe('shared contracts & scene layout algorithms', () => {
     const v1Light = SceneGraphSchema.safeParse({ version: 1, theme: { presetId: 'glass-light' } })
     expect(v1Light.success && v1Light.data.theme).toEqual(THEME_PRESETS['glass-light'])
 
-    // v2 scenes pass through untouched so the client can run its own migration on them.
+    // v2 场景原样透传，以便客户端对其执行自身迁移。
     const v2 = SceneGraphSchema.safeParse({
       version: 2,
       layoutMode: 'tiling',
@@ -77,7 +77,7 @@ describe('shared contracts & scene layout algorithms', () => {
     expect(v2.success && v2.data.layoutMode).toBe('tiling')
     expect(SCENE_VERSION).toBeGreaterThan(2)
 
-    // A corrupt theme falls back to the default preset but keeps the rest of the scene.
+    // 损坏的主题回退到默认预设，同时保留场景的其余部分。
     const corrupt = SceneGraphSchema.safeParse({
       version: SCENE_VERSION,
       layoutMode: 'grid',
@@ -137,7 +137,7 @@ describe('shared contracts & scene layout algorithms', () => {
       expect(v3.data.nodes[1].displayKey).toBe('DELL-U2723QE-1920x1080')
     }
 
-    // Invalid empty displayKey is rejected by the schema.
+    // schema 会拒绝无效的空 displayKey。
     const invalid = SceneGraphSchema.safeParse({
       version: SCENE_VERSION,
       nodes: [
@@ -148,7 +148,7 @@ describe('shared contracts & scene layout algorithms', () => {
   })
 
   it('restyles saved glass-light scenes to the monochrome palette but keeps hand-tuned tokens', () => {
-    // The glass-light tokens exactly as scene v4 shipped them (colourful wallpaper, blue accent).
+    // 场景 v4 发布时的原始 glass-light 令牌（彩色壁纸、蓝色强调色）。
     const legacyLight = {
       presetId: 'glass-light',
       '--desk-bg-wallpaper':
@@ -184,10 +184,10 @@ describe('shared contracts & scene layout algorithms', () => {
 
     const untouched = SceneGraphSchema.safeParse({ version: 4, theme: legacyLight })
     expect(untouched.success && untouched.data.theme).toEqual(THEME_PRESETS['glass-light'])
-    // The version is left for the client's own migration to bump and persist.
+    // 版本号留给客户端自身的迁移去递增并持久化。
     expect(untouched.success && untouched.data.version).toBe(4)
 
-    // A hand-tuned accent survives; every token still holding the old preset value is restyled.
+    // 手动调整的强调色得以保留；其余仍为旧预设值的令牌会被重设为新样式。
     const tuned = SceneGraphSchema.safeParse({
       version: 4,
       theme: { ...legacyLight, '--desk-accent': '#ff2d55' },
@@ -197,7 +197,7 @@ describe('shared contracts & scene layout algorithms', () => {
       THEME_PRESETS['glass-light']['--desk-bg-surface']
     )
 
-    // Dark scenes and already-restyled scenes pass through untouched.
+    // 深色场景与已更新样式的场景原样透传。
     const dark = SceneGraphSchema.safeParse({ version: 4, theme: THEME_PRESETS['glass-dark'] })
     expect(dark.success && dark.data.theme).toEqual(THEME_PRESETS['glass-dark'])
     const current = SceneGraphSchema.safeParse({
@@ -251,26 +251,26 @@ describe('shared contracts & scene layout algorithms', () => {
     }
     const nodes = [nodeOnPrimary, nodeOnSecondary]
 
-    // Both displays online: each screen only sees its own widgets.
+    // 双屏均在线：每块屏幕仅显示各自的挂件。
     const both = [primary, secondary]
     expect(resolveNodeEffectiveDisplay(nodeOnPrimary, both)?.id).toBe('primary')
     expect(resolveNodeEffectiveDisplay(nodeOnSecondary, both)?.id).toBe('secondary')
     expect(filterNodesForDisplay(nodes, primary, both).map((n) => n.id)).toEqual(['a'])
     expect(filterNodesForDisplay(nodes, secondary, both).map((n) => n.id)).toEqual(['b'])
 
-    // Secondary unplugged: its widget falls back to primary, displayKey untouched.
+    // 副屏拔出：其挂件回退到主屏，displayKey 保持不变。
     const onlyPrimary = [primary]
     expect(resolveNodeEffectiveDisplay(nodeOnSecondary, onlyPrimary)?.id).toBe('primary')
     expect(filterNodesForDisplay(nodes, primary, onlyPrimary).map((n) => n.id)).toEqual(['a', 'b'])
     expect(nodeOnSecondary.displayKey).toBe(secondary.displayKey)
-    // With <= 1 displays all nodes are returned regardless of target.
+    // 显示器数量 <= 1 时，无论目标为何都会返回所有节点。
     expect(filterNodesForDisplay(nodes, primary, onlyPrimary).map((n) => n.id)).toEqual(['a', 'b'])
 
-    // Re-plugged: the widget automatically returns to the secondary display.
+    // 重新接入：挂件自动返回副屏。
     expect(resolveNodeEffectiveDisplay(nodeOnSecondary, both)?.id).toBe('secondary')
     expect(filterNodesForDisplay(nodes, secondary, both).map((n) => n.id)).toEqual(['b'])
 
-    // Empty displays / no target fallback safely.
+    // 空显示器列表 / 无目标时安全兜底。
     expect(resolveNodeEffectiveDisplay(nodeOnSecondary, [])).toBeNull()
     expect(filterNodesForDisplay(nodes, null, both)).toHaveLength(2)
   })
@@ -301,7 +301,7 @@ describe('shared contracts & scene layout algorithms', () => {
 
     expect(formatDisplayBadge('p', [primary])).toBeUndefined()
     expect(formatDisplayBadge(undefined, [primary, secondary])).toBeUndefined()
-    // Even if the array lists a secondary first, primary is always `屏 1`.
+    // 即使数组中副屏排在前面，主屏始终为 `屏 1`。
     expect(formatDisplayBadge('p', [secondary, primary, tertiary])).toBe('屏 1')
     expect(formatDisplayBadge('s', [secondary, primary, tertiary])).toBe('屏 2')
     expect(formatDisplayBadge('t', [secondary, primary, tertiary])).toBe('屏 3')

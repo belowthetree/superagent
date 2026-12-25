@@ -133,7 +133,7 @@ function toToolResultOutput(content: string | null): ToolResultPart['output'] {
       return { type: 'json', value: parsed }
     }
   } catch {
-    // plain text tool output
+    // 纯文本工具输出
   }
   return { type: 'text', value: raw }
 }
@@ -159,8 +159,8 @@ export function splitSystemAndModelMessages(messages: LlmMessage[]): {
 }
 
 /**
- * Translates project-owned `LlmMessage[]` into AI SDK `ModelMessage[]`,
- * grouping consecutive `tool` messages into a single `ToolModelMessage`.
+ * 将项目自有的 `LlmMessage[]` 转换为 AI SDK 的 `ModelMessage[]`，
+ * 并将连续的 `tool` 消息合并为单个 `ToolModelMessage`。
  */
 export function toAiSdkMessages(messages: LlmMessage[]): ModelMessage[] {
   const out: ModelMessage[] = []
@@ -216,8 +216,8 @@ export function toAiSdkMessages(messages: LlmMessage[]): ModelMessage[] {
 }
 
 /**
- * Wraps raw JSON Schema tool definitions with AI SDK `jsonSchema(...)` and intentionally
- * omits `execute` so `ctx.agent` owns validation, tiered approval pausing, and execution.
+ * 使用 AI SDK 的 `jsonSchema(...)` 包装原始 JSON Schema 工具定义，并刻意省略
+ * `execute`，以便由 `ctx.agent` 统一负责校验、分级审批暂停与工具执行。
  */
 export function toAiSdkTools(defs?: LlmToolDefinition[]): ToolSet | undefined {
   if (!defs || defs.length === 0) return undefined
@@ -246,8 +246,8 @@ function extractPluginIdFromText(text: string): string | undefined {
 }
 
 /**
- * Capability-seam LLM router (`ctx.llm`) backed by Vercel AI SDK (`ai` + `@ai-sdk/openai-compatible`).
- * Keeps third-party SDK types completely private inside this service.
+ * 基于 Vercel AI SDK（`ai` + `@ai-sdk/openai-compatible`）的能力接缝 LLM 路由器（`ctx.llm`）。
+ * 将第三方 SDK 类型完全封装在本服务内部，不对外泄漏。
  */
 export class LlmRouterService extends Service implements LlmServiceContract {
   static readonly provide = 'llm'
@@ -309,8 +309,8 @@ export class LlmRouterService extends Service implements LlmServiceContract {
   }
 
   /**
-   * Optional test hook allowing Vitest suites to inject a mocked AI SDK `LanguageModel`
-   * (such as `MockLanguageModelV4`) without opening network connections.
+   * 可选的测试钩子，允许 Vitest 测试套件注入模拟的 AI SDK `LanguageModel`
+   * （例如 `MockLanguageModelV4`），而无需建立真实网络连接。
    */
   setModelFactoryForTesting(factory: LlmModelFactory | null): void {
     this.state.testModelFactory = factory
@@ -792,7 +792,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
     const lastUserPrompt =
       [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? ''
 
-    // Follow-up turn right after tool execution
+    // 工具执行完成后的后续轮次
     if (lastMsg?.role === 'tool') {
       const recentToolResults: LlmMessage[] = []
       for (let i = req.messages.length - 1; i >= 0; i--) {
@@ -817,7 +817,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       return { content, toolCalls: [], finishReason: 'stop', usage }
     }
 
-    // Emit deterministic tool calls when tools are registered
+    // 已注册工具时返回确定性的工具调用
     if (availableTools.size > 0) {
       let chosen: { name: string; args: Record<string, unknown>; thought: string } | null = null
       const lower = lastUserPrompt.toLowerCase()
@@ -925,7 +925,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
     const joined = messages.map((m) => m.content ?? '').join('\n')
     const userPrompt = messages.filter((m) => m.role === 'user').at(-1)?.content ?? ''
 
-    // Detect if this is a modification request
+    // 检测是否为修改请求
     const modifyMatch = joined.match(
       /CURRENT_MANIFEST_JSON:\s*(\{[\s\S]*?\})\s*CURRENT_SOURCE_TSX:\s*```tsx\n([\s\S]*?)\n```/
     )
@@ -938,7 +938,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       return JSON.stringify(modified)
     }
 
-    // If self-healing retry message is present, return clean fixed widget
+    // 若包含自愈重试消息，则返回修复后的正常挂件
     if (joined.includes('SELF_HEAL_ERROR:')) {
       const reqMatch = joined.match(/ORIGINAL_REQUEST:\s*(.+)/)
       const prefMatch = joined.match(/PREFERRED_ID:\s*([^\s\n]+)/)
@@ -946,7 +946,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       return JSON.stringify(widget)
     }
 
-    // If user intentionally enabled "Test Self-Healing", emit broken TSX on attempt 1!
+    // 若用户刻意开启了“测试自愈”，则在第 1 次尝试返回损坏的 TSX！
     if (joined.includes('FORCE_SELF_HEAL_DEMO')) {
       return JSON.stringify({
         manifest: pickDemoWidget('剪贴板代码收藏匣').manifest,
@@ -954,7 +954,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       })
     }
 
-    // Check if normal generation prompt
+    // 检查是否为常规生成提示词
     if (joined.includes('ORIGINAL_REQUEST:')) {
       const reqMatch = joined.match(/ORIGINAL_REQUEST:\s*(.+)/)
       const prefMatch = joined.match(/PREFERRED_ID:\s*([^\s\n]+)/)

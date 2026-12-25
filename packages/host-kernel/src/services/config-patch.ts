@@ -174,12 +174,12 @@ export class ConfigPatchService extends Service {
               this.ownerCtx.gateway.broadcast('config:patch-changed', patch)
             })
             .catch(() => {
-              // ignore malformed transient edit
+              // 忽略格式错误的瞬时编辑
             })
         }, 180)
       })
     } catch {
-      // fs.watch may not be available in some environments
+      // 某些环境下可能不支持 fs.watch
     }
   }
 
@@ -323,7 +323,7 @@ export class ConfigPatchService extends Service {
   async applyPatch(updater: (current: DeskPatchConfig) => DeskPatchConfig): Promise<DeskPatchConfig> {
     const run = async (): Promise<DeskPatchConfig> => {
       const current = await this.getPatch()
-      // Backup previous patch before overwriting
+      // 覆盖前先备份上一个 patch
       if (fs.existsSync(this.patchPath)) {
         const prevRaw = await fsp.readFile(this.patchPath, 'utf8')
         await writeAtomic(this.patchBakPath, prevRaw)
@@ -392,7 +392,7 @@ export class ConfigPatchService extends Service {
       const checked = SceneGraphSchema.safeParse(parsed)
       if (checked.success) return checked.data
     } catch {
-      // fall back to default
+      // 兜底回退到默认配置
     }
     return structuredClone(DEFAULT_SCENE_GRAPH)
   }
@@ -400,12 +400,12 @@ export class ConfigPatchService extends Service {
   async saveScene(scene: SceneGraph): Promise<SceneGraph> {
     const validated = SceneGraphSchema.parse(scene)
     await writeAtomic(this.scenePath, JSON.stringify(validated, null, 2))
-    // Broadcast so every per-display desktopWindow stays in sync (widget CRUD + cross-screen moves).
+    // 广播以保持每个显示器的 desktopWindow 同步（微件增删改与跨屏移动）。
     this.ownerCtx.gateway.broadcast('scene:updated', validated)
     return validated
   }
 
-  // ---- Per-plugin KV storage ----
+  // ---- 按插件隔离的 KV 存储 ----
   private getStorageFile(pluginId: string): string {
     if (!isValidPluginId(pluginId)) throw new Error(`Invalid pluginId: ${pluginId}`)
     return path.join(this.storageDir, `${pluginId}.json`)
@@ -444,7 +444,7 @@ export class ConfigPatchService extends Service {
     return Object.keys(map)
   }
 
-  // ---- Scoped filesystem (strict containment inside userdata/fs/<pluginId>) ----
+  // ---- 受限文件系统（严格限制在 userdata/fs/<pluginId> 目录内） ----
   private resolveScopedPath(pluginId: string, relPath = '.'): string {
     if (!isValidPluginId(pluginId)) throw new Error(`Invalid pluginId: ${pluginId}`)
     const root = path.resolve(this.scopedFsDir, pluginId)
@@ -471,7 +471,7 @@ export class ConfigPatchService extends Service {
     return fsp.readdir(target)
   }
 
-  // ---- Persisted Permission Grants ----
+  // ---- 持久化权限授权 ----
   async getGrantedPermissions(): Promise<Record<string, PluginPermission[]>> {
     try {
       const raw = await fsp.readFile(this.permissionsPath, 'utf8')

@@ -11,7 +11,7 @@ import { motionClass } from '@superagent/builtin-plugins/client'
 
 interface PermissionModalProps {
   request: PermissionPromptRequest | null
-  /** Keep rendering the last request for one exit animation after the queue empties. */
+  /** 队列清空后保留渲染上一个请求，用于完成一次退场动画。 */
   exiting?: boolean
   onDecision: (requestId: string, decision: PermissionDecision) => void
 }
@@ -87,7 +87,7 @@ export const PermissionModal: React.FC<PermissionModalProps> = ({
 
 interface BundleImportModalProps {
   request: BundleImportPromptRequest | null
-  /** Keep rendering the last request for one exit animation after the queue empties. */
+  /** 队列清空后保留渲染上一个请求，用于完成一次退场动画。 */
   exiting?: boolean
   onDecision: (requestId: string, decision: BundleImportDecision) => void
 }

@@ -83,11 +83,11 @@ export function planShowDesktopToggle(
 }
 
 /**
- * Pure Windows/macOS-style MRU window sorter:
- * 1) Foreground window always first (index 0)
- * 2) Non-minimized windows before minimized windows
- * 3) Recorded MRU index ascending (most recently focused first)
- * 4) Unseen windows: non-topmost before unfocused WS_EX_TOPMOST, then EnumWindows Z-order
+ * 纯函数式的 Windows/macOS 风格 MRU 窗口排序器：
+ * 1) 前台窗口始终排在首位（索引 0）
+ * 2) 非最小化窗口排在最小化窗口之前
+ * 3) 已记录的 MRU 索引升序排列（最近聚焦的在前）
+ * 4) 未记录的窗口：非置顶窗口排在未聚焦的 WS_EX_TOPMOST 之前，其次按 EnumWindows Z 序排列
  */
 export function sortWindowsByMru(
   windows: OsWindowInfo[],
@@ -336,7 +336,7 @@ const IGNORED_WINDOW_TITLES = new Set([
   'superagent Recovery',
 ])
 
-// Module-level cache prevents koffi duplicate struct/prototype errors across tests and in-process Cordis rebootHost()
+// 模块级缓存，防止测试和进程内 Cordis rebootHost() 时出现 koffi 结构体/原型重复定义错误
 const cachedWin32State: { attempted: boolean; bindings: Win32Bindings | null; error?: string } = {
   attempted: false,
   bindings: null,
@@ -777,7 +777,7 @@ export class OSBridgeService extends Service {
       try {
         gs.unregister(accelerator)
       } catch {
-        // ignore
+        // 忽略
       }
     }, `os-bridge.hotkey(${accelerator})`)
     return () => {
@@ -808,7 +808,7 @@ export class OSBridgeService extends Service {
           }
         })
         .catch(() => {
-          // ignore clipboard lock contention
+          // 忽略剪贴板锁竞争
         })
     }, 800)
     this.clipboardState.timer.unref?.()
@@ -886,7 +886,7 @@ export class OSBridgeService extends Service {
               const hr = Number(w32.GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, dx, dy))
               if (hr === 0 && dx[0] > 0) scaleFactor = dx[0] / 96
             } catch {
-              // keep 1.0 fallback
+              // 保持 1.0 兜底值
             }
           }
           monitors.push({
@@ -898,19 +898,19 @@ export class OSBridgeService extends Service {
             scaleFactor,
           })
         } catch {
-          // ignore individual monitor probe errors
+          // 忽略单个显示器探测错误
         }
         return true
       }, w32.koffi.pointer(w32.MonitorEnumProc))
       w32.EnumDisplayMonitors(0n, null, cb, 0n)
     } catch {
-      // platform/runtime limitations should degrade safely to empty list
+      // 平台/运行时限制应安全降级为空列表
     } finally {
       if (cb) {
         try {
           w32.koffi.unregister(cb)
         } catch {
-          // ignore unregister failures
+          // 忽略注销失败
         }
       }
     }
@@ -1122,14 +1122,14 @@ export class OSBridgeService extends Service {
       return this.getDesktopAttachStatus()
     }
 
-    // Trigger WorkerW separation
+    // 触发 WorkerW 分离
     const outPtr = [0n]
     w32.SendMessageTimeoutW(progman, 0x052c, 0x0000000d, 1, SMTO_NORMAL, 1000, outPtr)
 
     let workerW = 0n
     let mode: DesktopAttachStatus['mode'] = 'workerw-sibling'
 
-    // Classic Win10 / Win11 23H2 sibling WorkerW behind SHELLDLL_DefView
+    // 经典 Win10 / Win11 23H2 模式：位于 SHELLDLL_DefView 后方的同级 WorkerW
     const cb = w32.koffi.register((hwnd: number) => {
       const shellView = w32.FindWindowExW(hwnd, 0, 'SHELLDLL_DefView', null)
       if (shellView) {
@@ -1148,7 +1148,7 @@ export class OSBridgeService extends Service {
       w32.koffi.unregister(cb)
     }
 
-    // Win11 24H2 fallback: WorkerW may be a direct child of Progman
+    // Win11 24H2 兜底：WorkerW 可能是 Progman 的直接子窗口
     if (!workerW) {
       const childWorker = w32.FindWindowExW(progman, 0, 'WorkerW', null)
       if (childWorker) {
@@ -1236,7 +1236,7 @@ export class OSBridgeService extends Service {
         try {
           w32.SetParent(hwnd, hadParent ? (original ?? 0n) : 0n)
         } catch {
-          // ignore
+          // 忽略
         }
       }
       this.attachState.originalParents.delete(hwnd)
@@ -1272,7 +1272,7 @@ export class OSBridgeService extends Service {
         try {
           w32.CloseHandle(hProc)
         } catch {
-          // ignore
+          // 忽略
         }
       }
     }
@@ -1284,9 +1284,8 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * Register the top bar as a Windows Shell AppBar (`SHAppBarMessage`), shrinking the
-   * OS workArea from the top so maximized and normal windows sit BELOW the bar instead
-   * of having their titlebars and buttons covered. Supports one AppBar per display.
+   * 将顶栏注册为 Windows Shell AppBar（`SHAppBarMessage`），从顶部收缩操作系统 workArea，
+   * 使最大化和普通窗口位于顶栏下方，避免标题栏与按钮被遮挡。支持每个显示器一个 AppBar。
    */
   registerTopAppBar(
     win: Electron.BrowserWindow,
@@ -1384,7 +1383,7 @@ export class OSBridgeService extends Service {
       const barH = Math.max(16, abd.rc.bottom - abd.rc.top)
       entry.rectPx = { x: abd.rc.left, y: abd.rc.top, w: barW, h: barH }
 
-      // Bypass Electron/Chromium setBounds workArea clamping by positioning via raw Win32 SetWindowPos
+      // 通过原始 Win32 SetWindowPos 定位，绕过 Electron/Chromium setBounds 的 workArea 裁剪限制
       w32.SetWindowPos(hwnd, HWND_TOPMOST, abd.rc.left, abd.rc.top, barW, barH, SWP_NOACTIVATE)
 
       const dipBounds: SimpleRect = {
@@ -1402,8 +1401,8 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * Re-assert the AppBar's exact physical screen rect whenever Chromium tries
-   * to clamp it down below the reserved AppBar workArea inset.
+   * 每当 Chromium 试图将 AppBar 裁剪到预留 workArea 内边距下方时，
+   * 重新强制设置其精确的物理屏幕矩形。
    */
   enforceTopAppBarBounds(win: Electron.BrowserWindow, displayId?: string): boolean {
     let entry: AppBarEntry | undefined
@@ -1555,7 +1554,7 @@ export class OSBridgeService extends Service {
         prev = next
       }
     } catch {
-      // ignore secondary tray probe errors
+      // 忽略副屏任务栏探测错误
     }
     return out
   }
@@ -1581,7 +1580,7 @@ export class OSBridgeService extends Service {
           this.taskbarState.prevAutoHideState = state
         }
       } catch {
-        // ignore
+        // 忽略
       }
     }
     this.taskbarState.flagsRead = true
@@ -1729,7 +1728,7 @@ export class OSBridgeService extends Service {
 
     if (mode === 'immersive') {
       this.ensurePreTakeoverAutoHideRead()
-      // Only mutate ABS_AUTOHIDE if it was OFF before superagent changed it
+      // 仅在 superagent 修改前 ABS_AUTOHIDE 为关闭状态时才改动它
       if ((this.taskbarState.prevAutoHideState & ABS_AUTOHIDE) === 0) {
         this.setSystemTaskbarAutoHideState(w32, this.taskbarState.prevAutoHideState | ABS_AUTOHIDE)
         this.taskbarState.autoHideChangedByUs = true
@@ -1738,7 +1737,7 @@ export class OSBridgeService extends Service {
         try {
           w32.ShowWindow(hwnd, SW_HIDE)
         } catch {
-          // ignore
+          // 忽略
         }
       }
       this.taskbarState.mode = 'immersive'
@@ -1756,14 +1755,14 @@ export class OSBridgeService extends Service {
       this.taskbarState.mode = 'autohide'
       this.taskbarState.taskbarHiddenByUs = false
       if (hookReady) {
-        // sa-key-hook.exe atomically clears g_hideTaskbarGuard BEFORE calling SW_SHOW (zero race)
+        // sa-key-hook.exe 在调用 SW_SHOW 之前原子性地清除 g_hideTaskbarGuard（零竞态）
         this.syncTaskbarHookTracking()
       } else if (wasHiddenByUs) {
         for (const hwnd of trays) {
           try {
             w32.ShowWindow(hwnd, SW_SHOW)
           } catch {
-            // ignore
+            // 忽略
           }
         }
       }
@@ -1783,7 +1782,7 @@ export class OSBridgeService extends Service {
             try {
               w32.ShowWindow(hwnd, SW_SHOW)
             } catch {
-              // ignore
+              // 忽略
             }
           }
         }
@@ -1811,7 +1810,7 @@ export class OSBridgeService extends Service {
     }
 
     if (hookReady) {
-      // sa-key-hook.exe reverses only the mutations tracked via taskbar-hide / taskbar-autohide
+      // sa-key-hook.exe 仅回滚通过 taskbar-hide / taskbar-autohide 追踪的改动
       this.sendHookCmd('taskbar-restore')
     } else {
       const w32 = this.loadWin32()
@@ -1822,7 +1821,7 @@ export class OSBridgeService extends Service {
             try {
               w32.ShowWindow(hwnd, SW_SHOW)
             } catch {
-              // ignore
+              // 忽略
             }
           }
         }
@@ -1938,7 +1937,7 @@ export class OSBridgeService extends Service {
           try {
             w32.ShowWindowAsync(BigInt(hwndStr), SW_SHOWMINNOACTIVE)
           } catch {
-            // ignore UIPI-protected windows
+            // 忽略受 UIPI 保护的窗口
           }
         }
       }
@@ -1969,7 +1968,7 @@ export class OSBridgeService extends Service {
               w32.ShowWindowAsync(hwnd, SW_RESTORE)
             }
           } catch {
-            // ignore
+            // 忽略
           }
         }
       }
@@ -1979,7 +1978,7 @@ export class OSBridgeService extends Service {
             this.focusWindow(prevFg)
           }
         } catch {
-          // ignore
+          // 忽略
         }
       }
     } else {
@@ -2005,9 +2004,8 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * Gently shift any non-minimized, non-maximized managed window whose visual top edge
-   * sits behind the top AppBar down below `topPx` (physical pixels). Maximized windows
-   * are shifted automatically by Windows Shell on `ABM_SETPOS`.
+   * 将所有可视上边缘位于顶部 AppBar 后方的非最小化、非最大化受管窗口平滑下移至 `topPx`（物理像素）以下。
+   * 最大化窗口会由 Windows Shell 在 `ABM_SETPOS` 时自动调整位置。
    */
   nudgeOverlappingWindowsBelow(topPx: number, displayId?: string): number {
     const w32 = this.loadWin32()
@@ -2035,7 +2033,7 @@ export class OSBridgeService extends Service {
           moved += 1
         }
       } catch {
-        // ignore UIPI-protected windows
+        // 忽略受 UIPI 保护的窗口
       }
     }
     return moved
@@ -2059,8 +2057,8 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * Keep the superagent desktop canvas pinned underneath every native app window
-   * (`HWND_BOTTOM`) without WorkerW parent coupling quirks on Win11 24H2.
+   * 将 superagent 桌面画布固定在所有原生应用窗口之下（`HWND_BOTTOM`），
+   * 避免 Win11 24H2 下 WorkerW 父窗口耦合的异常行为。
    */
   pinWindowToBottom(
     win: Electron.BrowserWindow,
@@ -2097,7 +2095,7 @@ export class OSBridgeService extends Service {
         w32.SetParent(myHwnd, 0n)
         this.attachState.originalParents.delete(myHwnd)
       } catch {
-        // ignore
+        // 忽略
       }
     }
     if (win.isFullScreen()) {
@@ -2134,10 +2132,10 @@ export class OSBridgeService extends Service {
         cur.right - cur.left === widthPx &&
         cur.bottom - cur.top === heightPx
       if (matches) {
-        // Z-order only when rect already matches, avoiding redundant WM_MOVE/WM_SIZE
+        // 矩形已匹配时仅调整 Z 序，避免多余的 WM_MOVE/WM_SIZE
         w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
       } else {
-        // Raw Win32 SetWindowPos bypasses Chromium workArea clamping so the desktop canvas stays flush at y=0
+        // 原始 Win32 SetWindowPos 绕过 Chromium workArea 裁剪限制，使桌面画布保持紧贴 y=0
         w32.SetWindowPos(myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
       }
     } else {
@@ -2176,11 +2174,11 @@ export class OSBridgeService extends Service {
       const screenW = monitorBoundsPx?.w || Number(w32.GetSystemMetrics(0)) || 1920
       const screenH = monitorBoundsPx?.h || Number(w32.GetSystemMetrics(1)) || 1080
       if (rect.w >= screenW && rect.h >= screenH && !hasCaption && !hasThickFrame) {
-        return 'ignored' // exclusive/borderless fullscreen game or presentation
+        return 'ignored' // 独占/无边框全屏游戏或演示窗口
       }
     }
 
-    if (windowClass === '#32770') return 'floating' // Win32 dialog
+    if (windowClass === '#32770') return 'floating' // Win32 对话框
     if (owner !== 0n && !isAppWindow) return 'floating'
     if (!hasThickFrame || !hasMaxBox) return 'floating'
     if (processName && this.floatingProcesses.has(processName.toLowerCase())) return 'floating'
@@ -2227,7 +2225,7 @@ export class OSBridgeService extends Service {
           w32.ShowWindow(hwnd, SW_RESTORE)
         }
       } catch {
-        // ignore restore probe errors
+        // 忽略恢复状态探测错误
       }
       return {
         hwndStr: p.hwnd,
@@ -2236,7 +2234,7 @@ export class OSBridgeService extends Service {
       }
     })
 
-    // Atomic multi-window move via DeferWindowPos to minimize flicker
+    // 通过 DeferWindowPos 原子移动多个窗口以减少闪烁
     let hdwp = 0n
     try {
       hdwp = BigInt(w32.BeginDeferWindowPos(resolved.length))
@@ -2280,7 +2278,7 @@ export class OSBridgeService extends Service {
       }
     }
 
-    // Fallback: apply individually so a single UIPI-elevated window never blocks others
+    // 兜底：逐个应用位置，避免单个受 UIPI 保护的提权窗口阻塞其他窗口
     for (const item of resolved) {
       try {
         const ok = Boolean(
@@ -2304,9 +2302,9 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * Atomically positions and Z-orders a stack of windows from front (index 0) to back.
-   * Passing `insertAfterHwnd` keeps the entire stack tucked cleanly behind that window
-   * (e.g. `agentHomeWindow` during home-to-deck pre-staging).
+   * 按从前（索引 0）到后的顺序原子性地定位并排列一组窗口的 Z 序。
+   * 传入 `insertAfterHwnd` 可将整组窗口干净地置于该窗口后方
+   * （例如 home-to-deck 预置阶段置于 `agentHomeWindow` 之后）。
    */
   applyWindowStackBatch(
     orderedPlacements: Array<{ hwnd: string; rect: SimpleRect }>,
@@ -2324,7 +2322,7 @@ export class OSBridgeService extends Service {
           w32.ShowWindow(hwnd, SW_RESTORE)
         }
       } catch {
-        // ignore restore probe errors
+        // 忽略恢复状态探测错误
       }
       return {
         hwndStr: p.hwnd,
@@ -2381,7 +2379,7 @@ export class OSBridgeService extends Service {
       }
     }
 
-    // Fallback: apply front-to-back individually so elevated windows cannot block the stack.
+    // 兜底：按从前到后逐个应用，避免提权窗口阻塞整组窗口堆叠。
     let prevAfter = initialInsertAfter
     for (const item of resolved) {
       try {
@@ -2530,7 +2528,7 @@ export class OSBridgeService extends Service {
           classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
         if (IGNORED_WINDOW_CLASSES.has(windowClass)) return true
 
-        // Canonical Alt+Tab style filtering
+        // 标准的 Alt+Tab 样式过滤
         const style = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_STYLE))
         const exStyle = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
         const isAppWindow = (exStyle & BigInt(WS_EX_APPWINDOW)) !== 0n
@@ -2541,7 +2539,7 @@ export class OSBridgeService extends Service {
         const owner = BigInt(w32.GetWindow(hwnd, GW_OWNER))
         if (owner !== 0n && !isAppWindow) return true
 
-        // Skip DWM-cloaked background UWP / virtual desktop windows
+        // 跳过被 DWM 隐藏的后台 UWP 或虚拟桌面窗口
         if (w32.DwmGetWindowAttribute) {
           cloakedPtr[0] = 0
           const hr = w32.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, cloakedPtr, 4)
@@ -2598,7 +2596,7 @@ export class OSBridgeService extends Service {
           ...(displayInfo.displayId ? { displayId: displayInfo.displayId } : {}),
         })
       } catch {
-        // ignore individual window probe errors
+        // 忽略单个窗口探测错误
       }
       return windows.length < 48
     }, w32.koffi.pointer(w32.EnumWindowsProto))
@@ -2646,8 +2644,8 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * Reads the currently focused external window's visible screen frame in physical pixels
-   * via DWMWA_EXTENDED_FRAME_BOUNDS (avoiding Windows 11's invisible ~7px shadow border).
+   * 通过 DWMWA_EXTENDED_FRAME_BOUNDS 读取当前聚焦外部窗口的可见屏幕边界（物理像素），
+   * 避免计入 Windows 11 约 7px 的不可见阴影边框。
    */
   getFocusedWindowFrame(): {
     hwnd: string
@@ -2732,8 +2730,8 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * Resolves the display containing the currently focused external foreground window,
-   * including borderless fullscreen apps and modal dialogs that `getFocusedWindowFrame()` skips.
+   * 解析当前聚焦外部前台窗口所在的显示器，
+   * 包括 `getFocusedWindowFrame()` 会跳过的无边框全屏应用和模态对话框。
    */
   getFocusedWindowDisplayId(): string | null {
     const w32 = this.loadWin32()
@@ -2816,7 +2814,7 @@ export class OSBridgeService extends Service {
         try {
           w32.AllowSetForegroundWindow(ASFW_ANY)
         } catch {
-          // ignore
+          // 忽略
         }
         w32.BringWindowToTop(target)
         ok = Boolean(w32.SetForegroundWindow(target))
@@ -2830,7 +2828,7 @@ export class OSBridgeService extends Service {
           try {
             w32.AttachThreadInput(curTid, fgTid, false)
           } catch {
-            // ignore
+            // 忽略
           }
         }
       }
@@ -2907,7 +2905,7 @@ export class OSBridgeService extends Service {
     }
   }
 
-  // ---- Alt+Tab Low-Level Hook Helper Process ----
+  // ---- Alt+Tab 低级钩子辅助进程 ----
   getAltTabHookStatus(): AltTabHookStatus {
     return {
       supported: process.platform === 'win32',
@@ -2948,8 +2946,8 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * Arms the native mouse hook's outside-click detector: a mouse button press outside `overlayHwnd`
-   * and every window in `keepHwnds` is reported as `outside-click`. `null` disarms it.
+   * 启用原生鼠标钩子的外部点击检测器：在 `overlayHwnd` 及 `keepHwnds` 中所有窗口之外
+   * 按下鼠标键时会报告 `outside-click`。传入 `null` 可停用。
    */
   setOverlayClickCatcher(overlayHwnd: string | null, keepHwnds: string[] = []): void {
     this.overlayClickCatcher = overlayHwnd ? { overlayHwnd, keepHwnds: [...keepHwnds] } : null
@@ -3026,8 +3024,8 @@ export class OSBridgeService extends Service {
     }
 
     try {
-      // detached: true puts sa-key-hook.exe in its own process group so Ctrl+C in dev console
-      // cannot kill the watchdog before it restores Windows taskbar/AppBar state
+      // detached: true 使 sa-key-hook.exe 处于独立进程组，防止开发控制台的 Ctrl+C
+      // 在看门狗恢复 Windows 任务栏/AppBar 状态之前将其终止
       const child = spawn(binaryPath, [String(process.pid)], {
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
@@ -3067,7 +3065,7 @@ export class OSBridgeService extends Service {
               }
               this.hookState.onEvent?.(ev)
             } catch {
-              // ignore malformed line
+              // 忽略格式错误的行
             }
           }
           nlIdx = this.hookState.stdoutBuf.indexOf('\n')
@@ -3112,13 +3110,13 @@ export class OSBridgeService extends Service {
           proc.stdin.end()
         }
       } catch {
-        // ignore
+        // 忽略
       }
       const killTimer = setTimeout(() => {
         try {
           if (!proc.killed) proc.kill()
         } catch {
-          // ignore
+          // 忽略
         }
       }, 150)
       killTimer.unref?.()
@@ -3399,7 +3397,7 @@ export class OSBridgeService extends Service {
         try {
           w32.DestroyIcon(hIcon)
         } catch {
-          // ignore
+          // 忽略
         }
       }
     }
@@ -3441,7 +3439,7 @@ export class OSBridgeService extends Service {
           }
         }
       } catch {
-        // fall through to reading icon directly from the .lnk shortcut
+        // 回退为直接从 .lnk 快捷方式读取图标
       }
       if (!url) {
         url = await this.tryExtractFileIcon(target, 0)

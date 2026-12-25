@@ -1,4 +1,4 @@
-# superagent incremental config patch
+# superagent 增量配置补丁
 plugins: {}
 windowLayoutMode: agent-deck
 taskbarMode: immersive

@@ -72,7 +72,7 @@ export interface DeckPagePlacement {
 export interface DeckLayoutResult {
   peekRectPx: SimpleRect
   stagePx: SimpleRect
-  /** Ordered strictly from front-most (index 0 = active page) to back-most. */
+  /** 严格按从最前（索引 0 = 当前激活页）到最后的顺序排列。 */
   orderedPlacements: DeckPagePlacement[]
 }
 
@@ -140,8 +140,8 @@ export function getDeckDirections(pagerSide: DeckPagerSide): {
 }
 
 /**
- * Computes physical-pixel rects for the agent-deck peek strip, stage area, and
- * every managed page ordered strictly from front (index 0) to back.
+ * 计算 agent-deck 侧边露边条、舞台区域以及所有受管页面的物理像素矩形，
+ * 严格按从前（索引 0）到后的顺序排列。
  */
 export function computeDeckLayoutPx(
   pageHwnds: readonly string[],
@@ -224,7 +224,7 @@ export function computeDeckLayoutPx(
     return { peekRectPx, stagePx, orderedPlacements }
   }
 
-  // `deck` and `home` (pre-staged behind agentHomeWindow) share exact stacked geometry.
+  // `deck` 与 `home`（预置在 agentHomeWindow 后方）共享完全一致的堆叠几何布局。
   const minCardW = Math.min(stageW, Math.round(480 * sf))
   const minCardH = Math.min(stageH, Math.round(360 * sf))
   const cardW = Math.round(clamp(Math.round(stageW * cfg.activePageWidthRatio), minCardW, stageW))
@@ -293,7 +293,7 @@ export function computeDeckLayoutPx(
 
   orderedPlacements.sort((a, b) => {
     if (a.depth !== b.depth) return a.depth - b.depth
-    // Positive offset (forward/enter side) sits just ahead of negative offset at equal depth
+    // 深度相同时，正偏移（前进/进入方向一侧）排在负偏移之前
     return b.offset * visualSign - a.offset * visualSign
   })
 
@@ -471,7 +471,7 @@ export function reduceDeckNavigation(
         changed: true,
       }
     }
-    // Default `restore-and-step`: collapse back to deck AND immediately step.
+    // 默认 `restore-and-step`：先收起回 deck，并立即切换一页。
     if (stepForward) {
       if (count === 0 || safeActive >= count - 1) {
         const clamped = count > 0 ? count - 1 : 0

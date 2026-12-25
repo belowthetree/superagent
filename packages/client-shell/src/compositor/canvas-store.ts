@@ -23,15 +23,15 @@ import { applyThemeToDocument, type ApplyThemeOptions } from './theme-engine'
 const THEME_ORDER: ThemePresetId[] = ['glass-dark', 'glass-light']
 
 /**
- * v2 → v3: until v2 the canvas followed the window manager's mode, so a `tiling` scene was
- * always produced by that coupling — widgets stretched to the whole desktop. Give every
- * visible widget back its manifest `defaultRect` and drop back to free layout.
- * Needs plugin manifests, which is why this step lives here and not in the schema.
+ * v2 → v3：在 v2 之前画布一直跟随窗口管理器的模式，因此 `tiling` 场景总是由该耦合
+ * 产生的——挂件被拉伸到占满整个桌面。这里将每个可见挂件恢复为其 manifest 的
+ * `defaultRect`，并回退到自由布局。
+ * 由于需要读取插件 manifest，此迁移步骤放在这里而非 schema 中。
  */
 function migrateCanvasScene(scene: SceneGraph, plugins: PluginRuntimeState[]): SceneGraph {
   if (scene.version >= SCENE_VERSION) return scene
-  // Only v2 → v3 scenes were coupled to the window manager's tiling mode. A v3+ scene
-  // already has its own canvas layout mode and must never have `tiling` reset.
+  // 只有 v2 → v3 的场景耦合了窗口管理器的平铺模式。v3+ 场景
+  // 已经拥有独立的画布布局模式，绝不能重置其 `tiling` 设置。
   if (scene.version < 3 && scene.layoutMode === 'tiling') {
     const viewport = { w: window.innerWidth, h: window.innerHeight }
     const placed: SimpleRect[] = []
@@ -70,8 +70,8 @@ export function useCompositorStore(
     (next: SceneGraph) => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = window.setTimeout(() => {
-        // Remember the locally submitted payload so the host's `scene:updated` echo can be
-        // recognized and skipped without triggering a render/save ping-pong.
+        // 记录本地提交的载荷，以便识别并跳过宿主回显的 `scene:updated`，
+        // 避免触发渲染/保存的往返死循环。
         lastLocalSaveJsonRef.current = JSON.stringify(next)
         void rpc
           .invoke<SceneGraph>('scene.save', next)
@@ -94,8 +94,8 @@ export function useCompositorStore(
     (updater: (prev: SceneGraph) => SceneGraph) => {
       setScene((prev) => {
         const next = updater(prev)
-        // Keep the ref in sync inside the updater so unmount cleanups fired during the
-        // same commit observe the new scene (e.g. a node removed from the canvas).
+        // 在 updater 内同步更新 ref，使同一提交周期触发的卸载清理逻辑
+        // 能够看到新场景（例如从画布移除了某个节点）。
         sceneRef.current = next
         scheduleSave(next)
         return next
@@ -172,8 +172,8 @@ export function useCompositorStore(
       rpc.on<{ pluginId: string; manifest: DeskPluginManifest; rect: PluginRect }>(
         'ai:plugin-committed',
         ({ manifest, rect }) => {
-          // Multiple desktopWindows receive this broadcast; only the primary desktop may
-          // append the node so a new AI widget is not duplicated per screen.
+          // 多个 desktopWindow 都会收到该广播；仅由主屏桌面追加节点，
+          // 避免新的 AI 挂件在每块屏幕上重复创建一份。
           if (!isPrimaryDesktopRef.current) return
           mutateScene((prev) => {
             const exists = prev.nodes.find((n) => n.pluginId === manifest.id)
@@ -373,7 +373,7 @@ export function useCompositorStore(
 
   const setThemePreset = useCallback(
     (presetId: ThemePresetId) => {
-      // Preset switches cross-fade; single-token tweaks (sliders) apply instantly.
+      // 预设切换使用交叉淡入淡出；单项 Token 微调（滑块）立即生效。
       setTheme({ ...THEME_PRESETS[presetId] })
     },
     [setTheme]

@@ -20,9 +20,9 @@ export interface IpcMainLike {
 }
 
 /**
- * Unified thin RPC gateway + cross-plugin Event Bus.
- * Every `expose()` and `subscribeBus()` call registers a disposer via `this.ctx.effect()`,
- * so unloading the calling Cordis plugin automatically revokes its IPC endpoints and listeners.
+ * 统一的薄层 RPC 网关 + 跨插件事件总线。
+ * 每次 `expose()` 与 `subscribeBus()` 调用都会通过 `this.ctx.effect()` 注册销毁函数，
+ * 因此卸载调用方 Cordis 插件时会自动撤销其 IPC 端点和监听器。
  */
 export class IpcGatewayService extends Service {
   static readonly provide = 'gateway'
@@ -47,7 +47,7 @@ export class IpcGatewayService extends Service {
       }, 'ipc-gateway:main-handle')
     }
 
-    // Core introspection RPCs
+    // 核心自省 RPC
     this.expose('gateway.listMethods', () => this.listMethods(), {
       description: 'List active RPC method names registered on the host gateway',
     })
@@ -61,8 +61,8 @@ export class IpcGatewayService extends Service {
   }
 
   /**
-   * Expose an RPC method bound to the caller plugin's Cordis fiber.
-   * When the caller fiber is disposed, the RPC handler is automatically removed.
+   * 暴露一个绑定到调用方插件 Cordis fiber 的 RPC 方法。
+   * 当调用方 fiber 被销毁时，该 RPC 处理器会自动移除。
    */
   expose(method: string, fn: RpcHandler, meta?: RpcHandlerMeta): () => void {
     const record: HandlerRecord = { fn, meta }
@@ -126,7 +126,7 @@ export class IpcGatewayService extends Service {
       try {
         sink(frame)
       } catch {
-        // isolate failing window sink
+        // 隔离出错的窗口 sink
       }
     }
     const deps = this.ownerCtx.get('hostDeps')
@@ -136,7 +136,7 @@ export class IpcGatewayService extends Service {
         try {
           win.webContents.send('cordis:event', frame)
         } catch {
-          // ignore race during window teardown
+          // 忽略窗口销毁过程中的竞态异常
         }
       }
     }
@@ -151,7 +151,7 @@ export class IpcGatewayService extends Service {
         try {
           fn(payload, sourcePluginId)
         } catch {
-          // isolate subscriber error
+          // 隔离订阅者异常
         }
       }
     }

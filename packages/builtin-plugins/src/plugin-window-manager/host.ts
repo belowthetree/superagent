@@ -57,9 +57,9 @@ function focusBorderEquals(a: FocusBorderState, b: FocusBorderState): boolean {
 }
 
 /**
- * Builtin host plugin providing `ctx.wm`:
- * owns WindowLayoutManager, pluggable layout strategies, tiling hotkeys,
- * focus border tracking, snap preview projection, and all `wm.*` RPCs.
+ * 提供 `ctx.wm` 的内置宿主插件：
+ * 负责管理 WindowLayoutManager、可插拔布局策略、平铺热键、
+ * 焦点边框追踪、吸附预览投影以及全部 `wm.*` RPC。
  */
 export class WindowManagerService extends Service implements WindowManagerServiceContract {
   static readonly provide = 'wm'
@@ -491,7 +491,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       try {
         dispose?.()
       } catch {
-        // ignore
+        // 忽略
       }
     }
   }
@@ -578,9 +578,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
       this.emitFocusBorder({ active: false })
       return
     }
-    // A maximized window (including a tiled window maximized with Win+M) fills the display:
-    // the ring would sit on the screen edges, and the full-screen transparent overlay would
-    // only cost whatever is underneath its hardware video overlay. Skip it.
+    // 最大化窗口（包括用 Win+M 最大化的平铺窗口）会填满整个显示器：
+    // 焦点环会贴在屏幕边缘，而全屏透明浮层只会影响其下方硬件视频叠加层的性能。此处直接跳过。
     if (frame.isMaximized) {
       this.emitFocusBorder({ active: false })
       return
@@ -607,7 +606,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
         return
       }
     }
-    // Only tiling mode renders the external window focus border.
+    // 仅在平铺模式下渲染外部窗口焦点边框。
     const effectiveMode = this.state.layoutManager.getEffectiveMode(
       displayId ?? this.state.layoutManager.getPrimaryDisplayId()
     )

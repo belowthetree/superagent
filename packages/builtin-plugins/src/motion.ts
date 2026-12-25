@@ -1,16 +1,16 @@
 import { useEffect, useState } from 'react'
 
 /**
- * How long an overlay stays mounted after it starts closing.
- * Must stay >= the `--desk-duration-fast` exit animations in client-shell `styles.css`,
- * and the host keeps the overlay window visible for the same budget before hiding it.
+ * 浮层开始关闭后继续保持挂载的时长。
+ * 必须不小于 client-shell `styles.css` 中 `--desk-duration-fast` 的退出动画时长，
+ * 宿主也会在隐藏浮层窗口前按同样的时长保持可见。
  */
 export const MOTION_EXIT_MS = 140
 
 export interface PresenceState {
-  /** Keep rendering the overlay while this is true. */
+  /** 为 true 时保持浮层渲染。 */
   mounted: boolean
-  /** True during the exit animation (between `open` flipping to false and unmount). */
+  /** 退出动画期间为 true（介于 `open` 变为 false 与卸载之间）。 */
   exiting: boolean
 }
 
@@ -36,9 +36,9 @@ export function usePrefersReducedMotion(): boolean {
 }
 
 /**
- * Delays unmount by `exitMs` so an overlay can play its exit animation.
- * The owner of this hook also needs `mounted` for side effects that must outlive
- * the close (e.g. keeping native Tier 2 views hidden until the overlay is gone).
+ * 将卸载延迟 `exitMs`，以便浮层完整播放退出动画。
+ * 对于必须持续到关闭完成后的副作用（例如在浮层消失前保持原生 Tier 2 视图隐藏），
+ * 调用方同样需要使用 `mounted`。
  */
 export function usePresence(open: boolean, exitMs: number = MOTION_EXIT_MS): PresenceState {
   const reduced = usePrefersReducedMotion()
@@ -69,7 +69,7 @@ export function usePresence(open: boolean, exitMs: number = MOTION_EXIT_MS): Pre
   return { mounted, exiting }
 }
 
-/** Picks the matching entrance / exit class from client-shell `styles.css`. */
+/** 从 client-shell `styles.css` 中选取对应的入场/退场动画类名。 */
 export function motionClass(exiting: boolean, kind: MotionKind): string {
   return exiting ? `desk-exit-${kind}` : `desk-enter-${kind}`
 }

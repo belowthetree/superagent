@@ -18,9 +18,9 @@ export interface AgentHomeShellProps {
 }
 
 /**
- * Persistent full-workarea Agent home window shell (`#agent-home`).
- * Keeps the full-width chat & workspace sidebar mounted without losing drafts or
- * streaming output; when `phase === 'deck'`, slides off-edge leaving a frosted peek strip.
+ * 持久化全工作区智体主页窗口外壳（`#agent-home`）。
+ * 保持全宽对话与工作区侧栏持续挂载，避免丢失草稿或流式输出；
+ * 当 `phase === 'deck'` 时滑出屏幕边缘，仅保留磨砂露边条。
  */
 export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
   rpc,
@@ -54,7 +54,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
   const fullH = deckState.workAreaDip?.h ?? (typeof window !== 'undefined' ? window.innerHeight : 760)
   const winOriginX = deckState.windowOriginX ?? 0
 
-  // Shift content cleanly so the exposed peek edge always faces the page stage.
+  // 平稳偏移内容，使露出的边缘条始终朝向翻页舞台。
   const slideOffsetX = isPeek ? (isRight ? -(fullW - peekW) : fullW - peekW) : 0
   const returnLabel = returnDir === 'l' ? 'Win+←' : 'Win+→'
 
@@ -105,7 +105,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           />
         </div>
 
-        {/* Frosted interactive peek strip rendered on the stage-facing edge while collapsed */}
+        {/* 折叠时在朝向舞台的边缘渲染的磨砂可交互露边条 */}
         {isPeek && (
           <button
             type="button"

@@ -12,8 +12,8 @@ type StartViewTransition = (callback: () => void) => ViewTransitionLike
 
 export interface ApplyThemeOptions {
   /**
-   * Cross-fade the whole document with the View Transitions API.
-   * Use for preset switches; keep it off for initial load and live token sliders.
+   * 使用 View Transitions API 对整个文档进行交叉淡入淡出。
+   * 仅在切换预设时开启；首次加载与实时拖动 Token 滑块时请关闭。
    */
   animate?: boolean
 }
@@ -46,14 +46,13 @@ function applyTokens(tokens: ThemeTokens): void {
     try {
       fn(tokens)
     } catch {
-      // ignore
+      // 忽略
     }
   }
 }
 
 export function applyThemeToDocument(tokens: ThemeTokens, opts: ApplyThemeOptions = {}): void {
-  // The host echoes every theme change back to the sender; skip the duplicate so a
-  // preset switch animates once instead of twice.
+  // 宿主会将每次主题变更回显给发送方；跳过重复值，确保预设切换只播放一次动画。
   const key = JSON.stringify(tokens)
   if (key === lastKey) return
   lastKey = key
@@ -67,13 +66,13 @@ export function applyThemeToDocument(tokens: ThemeTokens, opts: ApplyThemeOption
   if (start) {
     try {
       const transition = start(() => applyTokens(tokens))
-      // A skipped or interrupted transition rejects; that is not an error here.
+      // 被跳过或中断的过渡会 reject；此处不算错误。
       transition.finished.catch(() => undefined)
       transition.ready.catch(() => undefined)
       transition.updateCallbackDone.catch(() => undefined)
       return
     } catch {
-      // Fall through to an instant swap.
+      // 降级为立即切换。
     }
   }
 

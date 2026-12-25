@@ -50,7 +50,7 @@ export interface LauncherPluginProps {
   displays?: DisplayMetrics[]
   extraProviders?: SpotlightSearchProvider[]
   chatProvider?: SpotlightChatProvider
-  /** Play the exit animation; the owner keeps rendering the launcher until it is over. */
+  /** 播放退出动画；调用方会保持启动器渲染直至动画结束。 */
   exiting?: boolean
   onClose: () => void
   onLaunchApp: (target: string) => void

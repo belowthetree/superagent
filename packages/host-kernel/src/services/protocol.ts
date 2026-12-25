@@ -300,9 +300,9 @@ export function buildPluginIndexHtml(pluginId: string): string {
 }
 
 /**
- * Serves `plugin://<plugin-id>/<path>` using memory-first lookup with disk fallback.
- * Always emits `Access-Control-Allow-Origin: *` (required for opaque `sandbox="allow-scripts"` ES modules)
- * and injects a strict Content-Security-Policy header.
+ * 以内存优先、磁盘兜底的方式提供 `plugin://<plugin-id>/<path>` 资源服务。
+ * 始终返回 `Access-Control-Allow-Origin: *`（不透明源 `sandbox="allow-scripts"` 的 ES 模块必需），
+ * 并注入严格的 Content-Security-Policy 响应头。
  */
 export class PluginProtocolService extends Service {
   static readonly provide = 'protocol'
@@ -489,7 +489,7 @@ export class PluginProtocolService extends Service {
       throw err
     }
 
-    // Keep virtual memory copy in sync as well
+    // 同步保持虚拟内存副本一致
     this.setVirtualPlugin(pluginId, {
       manifest: payload.manifest,
       bundleJs: payload.bundleJs,
@@ -531,7 +531,7 @@ export class PluginProtocolService extends Service {
   }
 
   async resolveRequest(urlStr: string): Promise<ProtocolResolvedResponse> {
-    // Raw pre-check against encoded or literal traversal before WHATWG URL normalization
+    // 在 WHATWG URL 规范化之前，对原始字符串预检查编码或字面量路径穿越
     const lowerRaw = urlStr.toLowerCase()
     if (lowerRaw.includes('\0') || lowerRaw.includes('%00') || lowerRaw.includes('%2e%2e') || lowerRaw.includes('%5c') || /\/\.\.(?:\/|$|\?|#)/.test(lowerRaw) || lowerRaw.includes('\\')) {
       return {
@@ -564,7 +564,7 @@ export class PluginProtocolService extends Service {
     const decodedPath = decodeURIComponent(parsed.pathname || '/index.html').replace(/^\/+/, '')
     const relPath = decodedPath === '' ? 'index.html' : decodedPath
 
-    // Reject path traversal & null bytes strictly
+    // 严格拒绝路径穿越与空字节
     if (relPath.includes('\0') || relPath.split('/').some((seg) => seg === '..' || seg === '.') || relPath.includes('\\')) {
       return {
         status: 403,
@@ -573,7 +573,7 @@ export class PluginProtocolService extends Service {
       }
     }
 
-    // 1) Shared runtime modules (plugin://shared-runtime/*)
+    // 1) 共享运行时模块（plugin://shared-runtime/*）
     if (host === 'shared-runtime') {
       const root = path.resolve(this.sharedRuntimeDir)
       const target = path.resolve(root, relPath)
@@ -607,7 +607,7 @@ export class PluginProtocolService extends Service {
       }
     }
 
-    // 2) Memory-first lookup
+    // 2) 内存优先查找
     const virtualBucket = this.virtualAssets.get(host)
     if (virtualBucket?.has(relPath)) {
       const asset = virtualBucket.get(relPath)!
@@ -618,7 +618,7 @@ export class PluginProtocolService extends Service {
       }
     }
 
-    // 3) Disk fallback inside userdata/dynamic-plugins/<host>/
+    // 3) 磁盘兜底：在 userdata/dynamic-plugins/<host>/ 目录内查找
     const pluginRoot = path.resolve(this.dynamicPluginsDir, host)
     const diskTarget = path.resolve(pluginRoot, relPath)
     if (!diskTarget.startsWith(pluginRoot + path.sep)) {
@@ -637,7 +637,7 @@ export class PluginProtocolService extends Service {
       }
     }
 
-    // Dynamic index.html fallback when plugin exists on disk (has bundle.js)
+    // 当插件存在于磁盘（含有 bundle.js）时，动态生成 index.html 兜底
     if (relPath === 'index.html' && fs.existsSync(path.join(pluginRoot, 'bundle.js'))) {
       return {
         status: 200,

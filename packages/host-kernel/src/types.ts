@@ -113,7 +113,7 @@ export interface AgentRuntimeAdapter {
     emit: (ev: AgentEvent) => void,
     signal: AbortSignal
   ): Promise<void>
-  /** `modelId` asks for the option list (e.g. thought levels) that model reports. */
+  /** `modelId` 用于请求该模型上报的选项列表（例如思考级别）。 */
   listModels?(opts?: { refresh?: boolean; modelId?: string }): Promise<ProviderModelsResponse>
   cancel?(runId: string): Promise<void>
 }

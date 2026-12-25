@@ -135,7 +135,7 @@ describe('DisplayRegistry.sync mixed DPI and Win32 association', () => {
     expect(left!.workAreaPx).toEqual({ x: -1920, y: 0, w: 1920, h: 1040 })
     expect(left!.scaleFactor).toBe(1)
 
-    // Duplicate same-model displays receive distinct stable keys.
+    // 同型号重复显示器会分配彼此不同且稳定的键。
     expect(primary!.displayKey).toBe('DELL-U2723QE-3840x2160')
     expect(left!.displayKey).toBe('DELL-U2723QE-1920x1080')
     expect(new Set(synced.map((d) => d.displayKey)).size).toBe(2)
@@ -287,20 +287,20 @@ describe('geometry helpers', () => {
   it('finds display at negative-coordinate point and falls back to nearest center outside bounds', () => {
     expect(findDisplayAtPointPx(mixedDisplays, -100, 500)?.id).toBe('left')
     expect(findDisplayAtPointPx(mixedDisplays, 1000, 500)?.id).toBe('primary')
-    // Gap between displays: closer to left monitor's center on this sample? Pick far right/up
+    // 显示器间隙：当前样例是否更靠近左屏中心？改用远右/远上方坐标
     expect(findDisplayAtPointPx(mixedDisplays, 6000, 3000)?.id).toBe('primary')
     expect(findDisplayAtPointPx(mixedDisplays, -5000, 500)?.id).toBe('left')
     expect(findDisplayAtPointPx([], 0, 0)).toBeNull()
   })
 
   it('assigns cross-monitor rects to the display with largest intersection area', () => {
-    // Mostly on left, slight overlap into primary
+    // 主要位于左屏，略微重叠到主屏
     const leftHeavy = findDisplayForRectPx(mixedDisplays, { x: -1500, y: 100, w: 1700, h: 800 })
     expect(leftHeavy?.id).toBe('left')
-    // Mostly on primary
+    // 主要位于主屏
     const primaryHeavy = findDisplayForRectPx(mixedDisplays, { x: -200, y: 100, w: 1000, h: 800 })
     expect(primaryHeavy?.id).toBe('primary')
-    // No overlap at all -> fallback by center nearest point
+    // 完全无重叠 -> 按中心点最近原则兜底
     const offscreen = findDisplayForRectPx(mixedDisplays, { x: 5000, y: 5000, w: 200, h: 200 })
     expect(offscreen?.id).toBe('primary')
     expect(findDisplayForRectPx([], { x: 0, y: 0, w: 10, h: 10 })).toBeNull()
@@ -333,32 +333,32 @@ describe('work area computation and WorkerW local rect conversion', () => {
     const primary = mixedDisplays[0]
     const left = mixedDisplays[1]
 
-    // immersive ignores OS workArea bottom (taskbar), deducts topbar 40 * 1.5 = 60
+    // immersive 忽略 OS workArea 底部（任务栏），扣除顶栏 40 * 1.5 = 60
     expect(
       computeDisplayWorkAreaPx(primary, { taskbarMode: 'immersive', topbarMode: 'full' })
     ).toEqual({ x: 0, y: 60, w: 3840, h: 2100 })
 
-    // native respects OS workArea (workArea bottom = 2100 but top must still clear topbar)
+    // native 尊重 OS workArea（底部仍为 2100，但顶部仍需避让顶栏）
     expect(
       computeDisplayWorkAreaPx(primary, { taskbarMode: 'native', topbarMode: 'full' })
     ).toEqual({ x: 0, y: 60, w: 3840, h: 2040 })
 
-    // minimal on secondary scale 1.0 deducts 40px
+    // 副屏 1.0 缩放下的 minimal 顶栏扣除 40px
     expect(
       computeDisplayWorkAreaPx(left, { taskbarMode: 'immersive', topbarMode: 'minimal' })
     ).toEqual({ x: -1920, y: 40, w: 1920, h: 1040 })
 
-    // none deducts no topbar height
+    // none 不扣除顶栏高度
     expect(
       computeDisplayWorkAreaPx(primary, { taskbarMode: 'immersive', topbarMode: 'none' })
     ).toEqual({ x: 0, y: 0, w: 3840, h: 2160 })
 
-    // native on secondary keeps OS workArea (has bottom taskbar inset 40)
+    // 副屏 native 保留 OS workArea（包含底部 40px 任务栏内边距）
     expect(
       computeDisplayWorkAreaPx(left, { taskbarMode: 'native', topbarMode: 'none' })
     ).toEqual({ x: -1920, y: 0, w: 1920, h: 1040 })
 
-    // custom topbarHeightDip still scaled by the display's own scaleFactor
+    // 自定义 topbarHeightDip 仍按该显示器自身的 scaleFactor 缩放
     expect(
       computeDisplayWorkAreaPx(primary, {
         taskbarMode: 'immersive',
@@ -535,7 +535,7 @@ describe('OSBridgeService multi-display AppBar state', () => {
     )
     const res2 = osBridge.registerTopAppBar(
       win2,
-      // Deliberately wrong DIP bounds * 1.5 would give right=960 instead of exact 0.
+      // 故意传入错误的 DIP 边界：若按 * 1.5 计算会得到 right=960，而非精确的 0。
       { x: -1280, y: 0, w: 1920, h: 1080 },
       1.5,
       40,
@@ -741,22 +741,22 @@ describe('OSBridgeService Win32 monitor probes', () => {
     }
     ;(osBridge as unknown as { loadWin32: () => typeof stubWin32 }).loadWin32 = () => stubWin32
 
-    // Borderless fullscreen window covering display-2 (skipped by classifyWindow / getFocusedWindowFrame)
+    // 覆盖 display-2 的无边框全屏窗口（会被 classifyWindow / getFocusedWindowFrame 跳过）
     expect(osBridge.getFocusedWindowDisplayId()).toBe('display-2')
 
-    // Small dialog window on display-2
+    // display-2 上的小对话框窗口
     state = { ...state, className: '#32770', title: 'Dialog', rect: { left: 2200, top: 200, right: 2260, bottom: 240 } }
     expect(osBridge.getFocusedWindowDisplayId()).toBe('display-2')
 
-    // Own process PID returns null (shell windows are resolved in bootstrap via BrowserWindow)
+    // 本进程 PID 返回 null（shell 窗口在 bootstrap 中通过 BrowserWindow 解析）
     state = { ...state, pid: process.pid }
     expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
 
-    // Ignored desktop class returns null
+    // 被忽略的桌面窗口类返回 null
     state = { ...state, pid: process.pid + 1, className: 'Progman', title: 'Program Manager' }
     expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
 
-    // Minimized window returns null
+    // 已最小化窗口返回 null
     state = { ...state, className: 'BorderlessGame', title: 'Fullscreen App', iconic: true }
     expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
 

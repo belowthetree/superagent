@@ -86,9 +86,8 @@ function defaultMcpClientFactory(
 }
 
 /**
- * Manages MCP server lifecycles via the official `@modelcontextprotocol/sdk`
- * (`Client`, `StdioClientTransport`, `StreamableHTTPClientTransport`), bridging discovered
- * tools into `AgentToolRegistry` under `mcp.<serverId>.<toolName>`.
+ * 通过官方 `@modelcontextprotocol/sdk`（`Client`、`StdioClientTransport`、`StreamableHTTPClientTransport`）
+ * 管理 MCP 服务器生命周期，并将发现的工具以 `mcp.<serverId>.<toolName>` 形式桥接到 `AgentToolRegistry`。
  */
 export class McpClientManager {
   private readonly registry: AgentToolRegistry
@@ -217,12 +216,12 @@ export class McpClientManager {
         try {
           await conn.client.close()
         } catch {
-          // ensure transport is still closed below
+          // 确保下方仍会关闭 transport
         }
         try {
           await conn.transport.close()
         } catch {
-          // best-effort teardown
+          // 尽力清理
         }
         this.healthMap.set(conn.serverId, {
           ...conn.health,

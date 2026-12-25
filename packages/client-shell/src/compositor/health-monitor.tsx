@@ -6,7 +6,7 @@ import type { HostRpcService } from '../client-kernel'
 
 interface HealthMonitorProps {
   open: boolean
-  /** Play the exit animation; the owner keeps `open` true until it is over. */
+  /** 播放退场动画；调用方会保持 `open` 为 true 直至动画结束。 */
   exiting?: boolean
   rpc: HostRpcService
   onClose: () => void

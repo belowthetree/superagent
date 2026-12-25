@@ -203,7 +203,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     [rpc, onModelsLoaded, value.providerKind, value.providerId, value.modelId]
   )
 
-  // Lazily fetch models for the active enabled rail when the popover is open
+  // 弹层打开时，按需懒加载当前选中且已启用侧栏项的模型列表
   useEffect(() => {
     if (!open || !hasAnyEnabled) return
     const { kind, id } = parseRailKey(activeRailKey)
@@ -218,7 +218,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     void fetchModelsFor(kind, id, false)
   }, [open, hasAnyEnabled, activeRailKey, enabledProviders, enabledAcp, resolveInitialRailKey, fetchModelsFor])
 
-  // Outside click closes popover
+  // 点击外部关闭弹层
   useEffect(() => {
     if (!open) return
     const onMouseDown = (e: MouseEvent) => {
@@ -230,7 +230,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     return () => document.removeEventListener('mousedown', onMouseDown)
   }, [open, setOpenState])
 
-  // Capture Escape before AgentPanel's global handler: clear search first, then close popover
+  // 在 AgentPanel 全局处理器之前捕获 Escape：先清空搜索词，再关闭弹层
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
@@ -250,7 +250,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [open, query, setOpenState])
 
-  // Current trigger label
+  // 当前触发按钮文本
   const triggerMeta = useMemo(() => {
     if (!hasAnyEnabled) {
       return {
@@ -314,7 +314,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
 
   const isLoadingActive = Boolean(loadingKeys[activeRailKey])
 
-  // Build unified search rows across enabled providers & known/cached models only
+  // 仅基于已启用提供商与已知/缓存模型构建统一搜索结果行
   const searchRows = useMemo<SearchRow[]>(() => {
     const q = query.trim().toLowerCase()
     if (!q) return []
@@ -448,7 +448,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
           }}
         >
-          {/* Top Search Header */}
+          {/* 顶部搜索栏 */}
           <div
             className="h-11 shrink-0 px-3 flex items-center gap-2"
             style={{ borderBottom: '1px solid var(--desk-separator)' }}
@@ -478,7 +478,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             )}
           </div>
 
-          {/* Body: empty state OR unified search list OR Paseo-style two-pane browser */}
+          {/* 主体：空状态 或 统一搜索列表 或 Paseo 风格双栏浏览器 */}
           {!hasAnyEnabled ? (
             <div className="flex-1 flex flex-col items-center justify-center gap-2.5 p-6 text-center">
               <Cpu size={22} style={{ color: 'var(--desk-text-secondary)' }} />
@@ -608,7 +608,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             </div>
           ) : (
             <div className="flex-1 min-h-0 flex">
-              {/* Left Rail: Enabled LLM API providers + optional Divider + Enabled Local ACP agents */}
+              {/* 左栏：已启用的模型 API 提供商 + 可选分隔线 + 已启用的本地 ACP 智能体 */}
               <div
                 className="w-[176px] shrink-0 overflow-y-auto p-1.5 flex flex-col gap-0.5"
                 style={{ borderRight: '1px solid var(--desk-separator)' }}
@@ -677,7 +677,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                 })}
               </div>
 
-              {/* Right List Pane */}
+              {/* 右侧列表面板 */}
               <div className="flex-1 min-w-0 flex flex-col min-h-0">
                 <div
                   className="h-9 shrink-0 px-3 flex items-center justify-between gap-2"

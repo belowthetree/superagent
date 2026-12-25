@@ -61,7 +61,7 @@ describe('External window layout algorithms', () => {
       }
     }
     const two = computeBspTilingRects(['a', 'b'], AREA, 8)
-    expect(two.a.w).toBeGreaterThan(two.b.w) // master split ~55%
+    expect(two.a.w).toBeGreaterThan(two.b.w) // 主区切分比例约 55%
   })
 
   it('computes non-overlapping Grid rects, Monocle rects, and SnapZone hit testing', () => {
@@ -85,7 +85,7 @@ describe('WindowLayoutManager orchestration', () => {
     let windows: OsWindowInfo[] = [
       makeWin('1', 'managed'),
       makeWin('2', 'managed'),
-      makeWin('3', 'managed'), // simulate UIPI rejection on this hwnd
+      makeWin('3', 'managed'), // 模拟该 hwnd 触发 UIPI 拒绝
       makeWin('4', 'floating'),
       makeWin('5', 'ignored'),
       makeWin('6', 'managed', { isMinimized: true }),
@@ -112,23 +112,23 @@ describe('WindowLayoutManager orchestration', () => {
       getDesktopHwnd: () => '999',
     })
 
-    // Switching to tiling places only managed non-minimized windows (1,2,3)
+    // 切换到 tiling 模式仅排布受管且未最小化的窗口（1、2、3）
     wm.setMode('tiling')
     expect(batches[0].map((p) => p.hwnd)).toEqual(['1', '2', '3'])
 
-    // Next relayout permanently skips UIPI-rejected hwnd '3'
+    // 下次重排会永久跳过被 UIPI 拒绝的 hwnd '3'
     wm.relayout('second')
     expect(batches[1].map((p) => p.hwnd)).toEqual(['1', '2'])
 
-    // Toggle floating on hwnd '2' -> only hwnd '1' remains tiled
+    // 将 hwnd '2' 切换为浮动 -> 仅剩 hwnd '1' 参与平铺
     wm.toggleFloating('2')
     expect(batches[2].map((p) => p.hwnd)).toEqual(['1'])
 
-    // Clicking desktopWindow triggers pinDesktopToBottom
+    // 点击 desktopWindow 会触发 pinDesktopToBottom
     wm.handleWinEvent({ type: 'win-foreground', hwnd: '999' })
     expect(pinCount).toBe(1)
 
-    // Shift+Drag emits live snap preview and snaps on drop
+    // Shift+拖拽会发出实时吸附预览并在松手时吸附
     wm.setMode('free')
     wm.handleWinEvent({ type: 'win-drag-start', hwnd: '2' })
     wm.handleWinEvent({ type: 'win-drag-move', hwnd: '2', x: 100, y: 120, shift: true })
@@ -193,17 +193,17 @@ describe('WindowLayoutManager orchestration', () => {
     expect(minPlan.hwnds).toEqual(['10', '20'])
     expect(minPlan.prevForegroundHwnd).toBe('20')
 
-    // All external windows minimized -> restore in reverse order
+    // 所有外部窗口均已最小化 -> 按逆序恢复
     const allMin = visible.map((w) => (w.isSuperagent ? w : { ...w, isMinimized: true }))
     const resPlan = planShowDesktopToggle(allMin, minPlan.hwnds)
     expect(resPlan.action).toBe('restore')
     expect(resPlan.hwnds).toEqual(['20', '10'])
 
-    // Nothing minimized and nothing saved -> focus desktop only
+    // 无最小化窗口且无已保存记录 -> 仅聚焦桌面
     const emptyPlan = planShowDesktopToggle(allMin, [])
     expect(emptyPlan.action).toBe('focus-desktop')
 
-    // If a new external window is opened while in show-desktop state -> minimize it
+    // 若在显示桌面状态下打开了新的外部窗口 -> 将其最小化
     const withNew = [...allMin, makeWin('50', 'managed', { isForeground: true })]
     const nextMin = planShowDesktopToggle(withNew, minPlan.hwnds)
     expect(nextMin.action).toBe('minimize')
@@ -261,10 +261,10 @@ describe('Hyprland DwindleTree BSP engine', () => {
   it('supports smartGaps for single window and dynamic aspect-ratio spiral splitting', () => {
     const tree = new DwindleTree({ gapsIn: 8, gapsOut: 10, smartGaps: true, defaultSplitRatio: 0.5 })
     tree.insert('a', null, WIDE)
-    // Single window fills full area with 0 gap
+    // 单窗口以 0 间距填满整个区域
     expect(tree.computeRects(WIDE)['a']).toEqual(WIDE)
 
-    // Wide 1920x1080 splits horizontally ('h')
+    // 宽屏 1920x1080 水平切分（'h'）
     tree.insert('b', 'a', WIDE)
     const r2 = tree.computeRects(WIDE)
     expect(r2.a.x).toBe(10)
@@ -274,21 +274,21 @@ describe('Hyprland DwindleTree BSP engine', () => {
     expect(r2.a.w).toBeGreaterThan(0)
     expect(r2.b.w).toBeLessThan(1000)
 
-    // Focused leaf 'b' is ~946x1060 (taller than wide) -> splits vertically ('v') while 'a' stays identical!
+    // 焦点叶子 'b' 约为 946x1060（高大于宽）-> 垂直切分（'v'），且 'a' 保持不变！
     tree.insert('c', 'b', WIDE)
     const r3 = tree.computeRects(WIDE)
     expect(r3.a).toEqual(r2.a)
     expect(r3.c.y).toBeGreaterThan(r3.b.y + r3.b.h)
     expect(r3.b.w).toBe(r3.c.w)
 
-    // Focused leaf 'c' is ~946x526 (wider than tall) -> splits horizontally ('h') while 'a' and 'b' stay identical!
+    // 焦点叶子 'c' 约为 946x526（宽大于高）-> 水平切分（'h'），且 'a' 和 'b' 保持不变！
     tree.insert('d', 'c', WIDE)
     const r4 = tree.computeRects(WIDE)
     expect(r4.a).toEqual(r3.a)
     expect(r4.b).toEqual(r3.b)
     expect(r4.d.x).toBeGreaterThan(r4.c.x + r4.c.w)
 
-    // Closing 'c' promotes sibling 'd' into 'c's parent rect without touching 'a' or 'b'
+    // 关闭 'c' 会将兄弟节点 'd' 提升到 'c' 的父矩形区域，且不影响 'a' 或 'b'
     tree.remove('c')
     const rAfterClose = tree.computeRects(WIDE)
     expect(rAfterClose.a).toEqual(r3.a)
@@ -307,25 +307,25 @@ describe('Hyprland DwindleTree BSP engine', () => {
     expect(tree.findNeighbor('c', 'u', WIDE)).toBe('b')
     expect(tree.findNeighbor('c', 'l', WIDE)).toBe('a')
 
-    // Swap a <-> b in place
+    // 原地交换 a <-> b
     expect(tree.swapInDirection('a', 'r', WIDE)).toBe('b')
     const swapped = tree.computeRects(WIDE)
     expect(swapped.b.x).toBe(10)
     expect(swapped.a.x).toBeGreaterThan(swapped.b.x)
 
-    // Toggle split on 'c' flips its parent (a/c vertical -> horizontal)
+    // 在 'c' 上切换切分方向会翻转其父节点（a/c 由垂直变为水平）
     expect(tree.toggleSplit('c')).toBe(true)
     const flipped = tree.computeRects(WIDE)
     expect(flipped.a.y).toBe(flipped.c.y)
     expect(flipped.c.x).toBeGreaterThan(flipped.a.x)
 
-    // Resize clamps cleanly to [0.15, 0.85]
+    // 调整大小时会干净地钳制在 [0.15, 0.85] 范围内
     for (let i = 0; i < 20; i++) tree.resizeSplit('b', 0.1)
     const grown = tree.computeRects(WIDE)
     expect(grown.b.w / WIDE.w).toBeGreaterThan(0.8)
     expect(grown.b.w / WIDE.w).toBeLessThan(0.88)
 
-    // Preselect forces next split axis regardless of aspect ratio
+    // 预选方向会无视宽高比强制指定下一次切分轴
     tree.setPreselect('v')
     tree.insert('e', 'b', WIDE)
     const afterPre = tree.computeRects(WIDE)
@@ -366,7 +366,7 @@ describe('Hyprland DwindleTree BSP engine', () => {
     const initial2 = { ...lastRects.get('2')! }
     const initial3 = { ...lastRects.get('3')! }
 
-    // Simulate Alt+Tab MRU reordering listWindows() -> zero jumping!
+    // 模拟 Alt+Tab MRU 重排 listWindows() -> 窗口零跳动！
     windows = [
       makeWin('3', 'managed', { title: 'Three', isForeground: true }),
       makeWin('2', 'managed', { title: 'Two', isForeground: false }),
@@ -377,11 +377,11 @@ describe('Hyprland DwindleTree BSP engine', () => {
     expect(lastRects.get('2')).toEqual(initial2)
     expect(lastRects.get('3')).toEqual(initial3)
 
-    // Hyprland directional focus from '3' -> left goes to '1'
+    // Hyprland 风格方向聚焦：从 '3' 向左移动到 '1'
     expect(wm.moveFocus('l')).toBe('1')
     expect(focused).toEqual(['1'])
 
-    // Drag '1' over '2' (no Shift) -> highlights swap zone and swaps their exact rects on drop
+    // 将 '1' 拖到 '2' 上（不按 Shift）-> 高亮交换区域并在松手时精确互换矩形
     wm.handleWinEvent({ type: 'win-drag-start', hwnd: '1' })
     wm.handleWinEvent({
       type: 'win-drag-move',
@@ -555,7 +555,7 @@ describe('Hyprland DwindleTree BSP engine', () => {
     const slotTopRight = { ...lastRects.get('2')! }
     const slotBottomRight = { ...lastRects.get('3')! }
 
-    // Maximize '1' as Hyprland-style centered floating overlay over underlying Dwindle tiles
+    // 将 '1' 最大化为覆盖在底层 Dwindle 平铺之上的 Hyprland 风格居中浮动层
     expect(wm.toggleMaximizeActive()).toBe(true)
     expect(maximizedCalls).toEqual([])
     expect(wm.getState().maximizedHwnd).toBe('1')
@@ -569,14 +569,14 @@ describe('Hyprland DwindleTree BSP engine', () => {
     expect(lastRects.get('2')).toEqual(slotTopRight)
     expect(lastRects.get('3')).toEqual(slotBottomRight)
 
-    // Background relayout keeps '1' at the floating maximized rect and tiles intact underneath
+    // 后台重排会保持 '1' 处于浮动最大化矩形，底层平铺保持完好
     wm.relayout('bg-event')
     expect(lastRects.get('1')).toEqual(floatRect1)
     expect(lastRects.get('2')).toEqual(slotTopRight)
     expect(lastRects.get('3')).toEqual(slotBottomRight)
     expect(wm.getState().maximizedHwnd).toBe('1')
 
-    // Minimize while maximized restores '1' back to its original tile instead of minimizing
+    // 最大化状态下最小化会将 '1' 恢复回原始平铺位，而不是最小化
     expect(wm.minimizeActive()).toBe(true)
     expect(minimized).toEqual([])
     expect(wm.getState().maximizedHwnd).toBeUndefined()
@@ -586,7 +586,7 @@ describe('Hyprland DwindleTree BSP engine', () => {
     expect(lastRects.get('2')).toEqual(slotTopRight)
     expect(lastRects.get('3')).toEqual(slotBottomRight)
 
-    // Maximize '1' then toggle maximize off restores exact Dwindle slots
+    // 将 '1' 最大化后再关闭最大化会精确恢复 Dwindle 槽位
     expect(wm.toggleMaximizeActive()).toBe(true)
     expect(wm.getState().maximizedHwnd).toBe('1')
     expect(wm.toggleMaximizeActive()).toBe(true)
@@ -595,7 +595,7 @@ describe('Hyprland DwindleTree BSP engine', () => {
     expect(lastRects.get('2')).toEqual(slotTopRight)
     expect(lastRects.get('3')).toEqual(slotBottomRight)
 
-    // Minimize '1' when in normal tiled state minimizes it, expands remaining tiles, and focuses neighbor '2'
+    // 在常规平铺状态下最小化 '1' 会将其最小化、扩展其余平铺窗口并聚焦相邻窗口 '2'
     expect(wm.minimizeActive()).toBe(true)
     expect(minimized).toEqual(['1'])
     expect(focusedCalls.at(-1)).toBe('2')
@@ -603,7 +603,7 @@ describe('Hyprland DwindleTree BSP engine', () => {
     expect(lastRects.get('2')!.w).toBeGreaterThan(slotTopRight.w)
     expect(lastRects.get('3')!.w).toBeGreaterThan(slotBottomRight.w)
 
-    // Floating maximize on '2', then moveFocus('d') to '3' unmaximizes '2' back to its tile
+    // 对 '2' 执行浮动最大化后，moveFocus('d') 切到 '3' 会取消 '2' 的最大化并恢复其平铺位
     const expanded2 = { ...lastRects.get('2')! }
     const expanded3 = { ...lastRects.get('3')! }
     expect(wm.toggleMaximizeActive()).toBe(true)
@@ -613,7 +613,7 @@ describe('Hyprland DwindleTree BSP engine', () => {
     expect(lastRects.get('2')).toEqual(expanded2)
     expect(lastRects.get('3')).toEqual(expanded3)
 
-    // All 4 shortcut actions are disabled outside 'tiling' mode ('free', 'grid', 'monocle')
+    // 这 4 个快捷键操作在 'tiling' 模式外（'free'、'grid'、'monocle'）均已禁用
     for (const nonTiling of ['free', 'grid', 'monocle'] as const) {
       wm.setMode(nonTiling)
       const prevMax = maximizedCalls.length
@@ -649,7 +649,7 @@ describe('Hyprland DwindleTree BSP engine', () => {
       }
 
       const first = makeCtx()
-      // Concurrent patches must serialize cleanly without losing either field
+      // 并发 patch 必须严格串行化，不得丢失任一字段
       await Promise.all([
         first.cfg.applyPatch((p) => {
           p.windowLayoutMode = 'tiling'
@@ -662,14 +662,14 @@ describe('Hyprland DwindleTree BSP engine', () => {
       ])
       await first.ctx.fiber.dispose()
 
-      // Fresh boot reads back both persisted settings
+      // 全新启动会读回两项持久化设置
       const second = makeCtx()
       const merged = await second.cfg.getMerged()
       expect(merged.windowLayoutMode).toBe('tiling')
       expect(merged.taskbarMode).toBe('autohide')
       await second.ctx.fiber.dispose()
 
-      // Fresh WindowLayoutManager booted with initialMode + startup relayout immediately tiles & tracks leaves
+      // 使用 initialMode 初始化的新 WindowLayoutManager 在启动重排时会立即平铺并跟踪叶子节点
       const windows: OsWindowInfo[] = [
         makeWin('1', 'managed', { title: 'Left', isForeground: true }),
         makeWin('2', 'managed', { title: 'Right', isForeground: false }),
@@ -747,11 +747,11 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       const slotTopRight = { ...lastRects.get('2')! }
       const slotBottomRight = { ...lastRects.get('3')! }
 
-      // Enter Show Desktop and minimize all windows
+      // 进入显示桌面并最小化所有窗口
       wm.beginShowDesktop(['1', '2', '3'])
       windows = windows.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
 
-      // Wait >600ms while noisy OS events and a stray relayout fire
+      // 等待超过 600ms，期间触发噪点 OS 事件与意外重排
       vi.advanceTimersByTime(2000)
       wm.handleWinEvent({ type: 'win-minimize', hwnd: '1' })
       wm.handleWinEvent({ type: 'win-hide', hwnd: '2' })
@@ -760,7 +760,7 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       wm.relayout('win-show')
       expect(collectTreeLeaves(wm.getTreeSnapshot().root)).toEqual(['1', '2', '3'])
 
-      // Restore with scrambled MRU order [1, 3, 2]
+      // 使用打乱的 MRU 顺序 [1, 3, 2] 恢复
       windows = [
         makeWin('1', 'managed', { title: 'Left', isForeground: true }),
         makeWin('3', 'managed', { title: 'BottomRight', isForeground: false }),
@@ -812,7 +812,7 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       windows = windows.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
       wm.endShowDesktop(['3', '2', '1'])
 
-      // Fast windows 1 and 3 restore immediately while Chrome (2) stays minimized
+      // 较快的窗口 1 和 3 立即恢复，而 Chrome（2）仍保持最小化
       windows = windows.map((w) => (w.hwnd === '2' ? w : { ...w, isMinimized: false }))
       vi.advanceTimersByTime(250)
       wm.handleWinEvent({ type: 'win-restore', hwnd: '1' })
@@ -825,7 +825,7 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
 
       expect(collectTreeLeaves(wm.getTreeSnapshot().root)).toEqual(['1', '2', '3'])
 
-      // Chrome finally finishes restoring after 750ms
+      // Chrome 最终在 750ms 后完成恢复
       windows = windows.map((w) => ({ ...w, isMinimized: false, isForeground: w.hwnd === '1' }))
       wm.handleWinEvent({ type: 'win-restore', hwnd: '2' })
 
@@ -868,7 +868,7 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       wm.setMode('tiling')
       vi.advanceTimersByTime(300)
 
-      // Queue a relayoutTimer 50ms before Win+D hits
+      // 在触发 Win+D 前 50ms 排队一个 relayoutTimer
       wm.handleWinEvent({ type: 'win-show', hwnd: '99' })
       vi.advanceTimersByTime(50)
       windows = windows.map((w) => (w.hwnd === '2' ? { ...w, isMinimized: true } : w))
@@ -876,7 +876,7 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       vi.advanceTimersByTime(250)
       expect(collectTreeLeaves(wm.getTreeSnapshot().root)).toEqual(['1', '2', '3'])
 
-      // All 3 minimized, wait >600ms, then launch brand-new window 4
+      // 3 个窗口全部最小化，等待超过 600ms 后启动全新窗口 4
       windows = windows.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
       vi.advanceTimersByTime(700)
       windows = [...windows, makeWin('4', 'managed', { title: 'NewApp', isForeground: true })]
@@ -886,7 +886,7 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
 
       wm.dispose()
 
-      // Closing a window during Show Desktop settles restore in ~80ms instead of waiting 2500ms
+      // 在显示桌面期间关闭窗口时，约 80ms 内即可完成恢复结算，无需等待 2500ms
       let windows2: OsWindowInfo[] = [
         makeWin('1', 'managed', { title: 'Left', isForeground: true }),
         makeWin('2', 'managed', { title: 'Chrome', isForeground: false }),
@@ -946,13 +946,13 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       ]
       vi.spyOn(osBridge, 'listOpenWindows').mockImplementation(() => mockWindows)
 
-      // Seed initial MRU order: ['1', '2', '3']
+      // 初始化 MRU 顺序：['1', '2', '3']
       osBridge.recordWindowForeground('3')
       osBridge.recordWindowForeground('2')
       osBridge.recordWindowForeground('1')
       expect(osBridge.getMruOrder()).toEqual(['1', '2', '3'])
 
-      // Win+D minimize
+      // Win+D 最小化
       const minState = osBridge.toggleShowSuperagentDesktop()
       expect(minState.active).toBe(true)
       expect(osBridge.getShowDesktopTransition()).toEqual({
@@ -961,19 +961,19 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
         restoredHwnds: [],
       })
 
-      // Out-of-order async minimize notifications must not scramble MRU
+      // 乱序到达的异步最小化通知不得打乱 MRU
       osBridge.recordWindowMinimized('1')
       osBridge.recordWindowMinimized('3')
       osBridge.recordWindowMinimized('2')
       expect(osBridge.getMruOrder()).toEqual(['1', '2', '3'])
 
-      // Win+D restore
+      // Win+D 恢复
       mockWindows = mockWindows.map((w) => ({ ...w, isMinimized: true, isForeground: false }))
       const resState = osBridge.toggleShowSuperagentDesktop()
       expect(resState.active).toBe(false)
       expect(osBridge.getShowDesktopTransition().restoredHwnds).toEqual(['3', '2', '1'])
 
-      // Out-of-order async foreground notifications must not scramble MRU
+      // 乱序到达的异步前台切换通知不得打乱 MRU
       osBridge.recordWindowForeground('2')
       osBridge.recordWindowForeground('3')
       osBridge.recordWindowForeground('1')
@@ -1000,7 +1000,7 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       },
       focusWindow: (hwnd) => {
         focused.push(hwnd)
-        // Simulate OS un-minimizing the window
+        // 模拟 OS 取消窗口最小化
         windows = windows.map((w) => (w.hwnd === hwnd ? { ...w, isMinimized: false, isForeground: true } : { ...w, isForeground: false }))
         return true
       },
@@ -1022,7 +1022,7 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
     wm.relayout('initial')
     expect(collectLeaves(wm.getTreeSnapshot().root)).toEqual(['1'])
 
-    // Simulate Win+D suspension before clicking minimized window in Dock
+    // 在点击 Dock 中已最小化窗口前模拟 Win+D 挂起状态
     wm.beginShowDesktop(['2'])
 
     expect(wm.activateWindow('2', { joinTiling: true })).toBe(true)

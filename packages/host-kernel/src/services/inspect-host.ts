@@ -64,9 +64,9 @@ interface SuperagentSDK {
 `.trim()
 
 /**
- * Runtime self-introspection service (`desktop_inspect`).
- * Collects live Cordis services, RPC methods, event bus topics, CSS tokens,
- * installed plugins, and unoccupied canvas coordinates for AI plugin generation.
+ * 运行时自省服务（`desktop_inspect`）。
+ * 收集实时的 Cordis 服务、RPC 方法、事件总线主题、CSS Token、
+ * 已安装插件以及空闲画布坐标，供 AI 生成插件使用。
  */
 export class InspectHostService extends Service {
   static readonly provide = 'inspectHost'

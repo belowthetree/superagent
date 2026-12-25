@@ -99,8 +99,8 @@ function formatNumber(n: number): string {
 }
 
 /**
- * Pure safe recursive-descent math evaluator for Spotlight instant calculation.
- * Never uses eval or new Function.
+ * 用于 Spotlight 即时计算的纯安全递归下降数学求值器。
+ * 绝不使用 eval 或 new Function。
  */
 export function evaluateSpotlightMath(input: string): SpotlightMathResult | null {
   const normalized = input
@@ -115,7 +115,7 @@ export function evaluateSpotlightMath(input: string): SpotlightMathResult | null
   const tokens = tokenize(normalized)
   if (!tokens || tokens.length === 0) return null
 
-  // Require at least one operator or function call so plain numbers like "2026" don't trigger math mode
+  // 至少包含一个运算符或函数调用，避免 "2026" 这类纯数字误触发计算模式
   const hasOpOrFn = tokens.some(
     (t) => t.kind === 'op' || (t.kind === 'ident' && Object.prototype.hasOwnProperty.call(MATH_FUNCTIONS, t.value))
   )
@@ -159,7 +159,7 @@ export function evaluateSpotlightMath(input: string): SpotlightMathResult | null
           left = left * right
         }
       } else if (tok?.kind === 'op' && tok.value === '%') {
-        // Distinguish binary modulo (`10 % 3`) from postfix percent (`15% * 200` or trailing `15%`)
+        // 区分二元取模（`10 % 3`）与后缀百分号（`15% * 200` 或末尾的 `15%`）
         const next = tokens[pos + 1]
         const isBinaryMod =
           next !== undefined && (next.kind === 'num' || next.kind === 'ident' || next.kind === 'lparen')

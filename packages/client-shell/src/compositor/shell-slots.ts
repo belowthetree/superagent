@@ -52,8 +52,8 @@ export interface ShellPluginSlotsHandle {
 }
 
 /**
- * Lightweight Tier 0 shell UI plugin slot registry honoring `desk.bundle.yml`
- * and `desk.patch.yml` `enabled` / `config` entries with live hot-reload.
+ * 轻量级 Tier 0 壳层 UI 插件插槽注册表，遵循 `desk.bundle.yml`
+ * 与 `desk.patch.yml` 中的 `enabled` / `config` 配置，并支持实时热重载。
  */
 export function useShellPluginSlots(rpc: ShellSlotsRpcLike): ShellPluginSlotsHandle {
   const [merged, setMerged] = useState<MergedDeskConfig | null>(null)

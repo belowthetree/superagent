@@ -39,15 +39,13 @@ export interface ThemeTokens {
 }
 
 /**
- * macOS-style light / dark vibrancy themes.
+ * macOS 风格的浅色 / 深色毛玻璃主题。
  *
- * - `glass-dark`: Apple's system colors (`#0a84ff` accent, `#f5f5f7` label).
- * - `glass-light`: minimal monochrome — white / grey / near-black only, no coloured accent.
- *   Status colors (danger / warning / success) stay colored on purpose so a broken plugin or
- *   a pending approval still reads at a glance.
+ * - `glass-dark`：Apple 系统配色（`#0a84ff` 强调色，`#f5f5f7` 标签文字色）。
+ * - `glass-light`：极简黑白灰——仅使用白 / 灰 / 近黑色，不带彩色强调色。
+ *   状态色（danger / warning / success）刻意保留彩色，确保插件异常或待审批状态仍能一眼识别。
  *
- * Both use translucent window materials with heavy blur + saturation (see `--desk-material`
- * in the shell stylesheet).
+ * 两套主题均使用半透明窗口材质并叠加高强度模糊与饱和度（见外壳样式表中的 `--desk-material`）。
  */
 export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
   'glass-dark': {
@@ -117,9 +115,8 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
 }
 
 /**
- * `glass-light` exactly as it shipped before the monochrome restyle (scene v4 and earlier).
- * Saved scenes store the full token set, so a scene still holding these values would never
- * pick up the new palette on its own — see `restyleLightTheme`.
+ * 黑白灰改版前的 `glass-light` 原始配色（场景 v4 及更早版本）。
+ * 已保存的场景会存储完整的 token 集合，仍保留这些旧值的场景不会自动切换到新配色——见 `restyleLightTheme`。
  */
 const LEGACY_GLASS_LIGHT_TOKENS: ThemeTokens = {
   presetId: 'glass-light',
@@ -207,25 +204,25 @@ export const SceneNodeSchema = z.object({
   locked: z.boolean().default(false),
   visible: z.boolean().default(true),
   props: z.record(z.string(), z.unknown()).default({}),
-  /** Stable display fingerprint (`DisplayMetrics.displayKey`). Omitted = default primary display. */
+  /** 稳定的显示器指纹（`DisplayMetrics.displayKey`）。省略时表示默认主显示器。 */
   displayKey: z.string().min(1).optional(),
 })
 
 export type SceneNode = z.infer<typeof SceneNodeSchema>
 
 /**
- * Scene schema version.
- * v2: macOS light/dark redesign — every preset's tokens were replaced, pixel-retro / cyber-neon removed.
- * v3: canvas widgets stopped following the window manager's tiling mode.
- * v4: multi-display canvas — optional per-node `displayKey` ownership with hot-plug fallback.
- * v5: `glass-light` restyled to a monochrome black / white / grey palette.
+ * 场景 schema 版本。
+ * v2：macOS 浅色/深色重设计——替换了全部预设的 token，移除 pixel-retro / cyber-neon。
+ * v3：画布小组件不再跟随窗口管理器的平铺模式。
+ * v4：多显示器画布——节点支持可选的 `displayKey` 归属及热插拔兜底。
+ * v5：`glass-light` 改版为极简黑白灰配色。
  */
 export const SCENE_VERSION = 5
 
-/** v1 stored the full token set, so a v1 theme fails the current strict schema. */
+/** v1 存储了完整的 token 集合，因此 v1 主题无法通过当前的严格 schema 校验。 */
 const THEME_MIGRATED_VERSION = 2
 
-/** First version whose `glass-light` tokens are the monochrome palette. */
+/** 首个将 `glass-light` token 改为黑白灰配色的版本。 */
 const THEME_RESTYLED_VERSION = 5
 
 const LEGACY_PRESET_IDS: Record<string, ThemePresetId> = {
@@ -240,12 +237,10 @@ function resolvePresetId(value: unknown): ThemePresetId {
 }
 
 /**
- * v4 → v5: swap the pre-restyle `glass-light` tokens for the monochrome palette.
+ * v4 → v5：将改版前的 `glass-light` token 替换为黑白灰配色。
  *
- * Only tokens still holding the previous preset's value are replaced; a token the user
- * hand-tuned (accent picker, `desktop.set_theme`) is kept, so a customisation is never
- * silently overwritten. Idempotent: once a token holds the new value it no longer matches
- * the legacy one.
+ * 仅替换仍保持旧预设值的 token；用户手动调整过的 token（如强调色选择器、`desktop.set_theme`）
+ * 会被保留，避免自定义配置被静默覆盖。此操作幂等：一旦 token 变为新值，便不再匹配旧值。
  */
 function restyleLightTheme(scene: Record<string, unknown>): unknown {
   const theme = scene.theme
@@ -261,12 +256,11 @@ function restyleLightTheme(scene: Record<string, unknown>): unknown {
 }
 
 /**
- * v1 scenes stored the full token set, so a v1 theme fails the current strict schema.
- * Rewrite it to the preset it selected instead of letting the whole scene fall back to
- * the default (which would drop the user's layout).
+ * v1 场景存储了完整的 token 集合，因此 v1 主题无法通过当前的严格 schema 校验。
+ * 这里将其重写为对应的预设主题，避免整个场景回退为默认值（否则会丢失用户布局）。
  *
- * v2+ scenes keep their version: the v2 → v3 step (un-stretching widgets that the
- * window manager's tiling mode had stretched) needs plugin manifests, so the client owns it.
+ * v2+ 场景保持原版本号不变：v2 → v3 迁移（恢复曾被窗口管理器平铺模式拉伸的小组件）
+ * 需要插件 manifest，因此由客户端负责执行。
  */
 function migrateScene(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
@@ -286,7 +280,7 @@ const SceneGraphShape = z.object({
   version: z.number().int().default(SCENE_VERSION),
   layoutMode: z.enum(['grid', 'free', 'tiling', 'monocle']).default('grid'),
   grid: GridConfigSchema.default({ columns: 12, rowHeight: 64, gap: 14, topInset: 52, marginX: 20 }),
-  // A corrupt or hand-edited theme must not cost the user their layout.
+  // 主题配置损坏或被手动改坏时，不应导致用户布局丢失。
   theme: ThemeTokensSchema.catch(THEME_PRESETS['glass-dark']),
   wallpaperProps: z.record(z.string(), z.unknown()).default({
     style: 'aurora',
@@ -356,12 +350,11 @@ export const DEFAULT_SCENE_GRAPH: SceneGraph = {
 }
 
 /**
- * Resolves which display a scene node is rendered on right now.
+ * 解析某个场景节点当前应当渲染在哪台显示器上。
  *
- * - A node whose `displayKey` matches a currently connected display belongs to that display.
- * - Otherwise (no key / original secondary display unplugged) it falls back to the primary
- *   display (or the first available display). The node's stored `displayKey` is NEVER rewritten,
- *   so re-plugging the secondary display automatically returns the widget to its home screen.
+ * - 若节点的 `displayKey` 匹配当前已连接的显示器，则归属于该显示器。
+ * - 否则（未设置键或原副屏已拔出），回退到主显示器（或首个可用显示器）。
+ *   节点保存的 `displayKey` 绝不会被改写，因此副屏重新接入后小组件会自动回到原屏幕。
  */
 export function resolveNodeEffectiveDisplay(
   node: Pick<SceneNode, 'displayKey'>,
@@ -375,8 +368,8 @@ export function resolveNodeEffectiveDisplay(
 }
 
 /**
- * Filters scene nodes to the ones effective on `targetDisplay`.
- * With no target or a single-display topology every node is returned (legacy behaviour).
+ * 筛选在 `targetDisplay` 上生效的场景节点。
+ * 未指定目标显示器或处于单屏拓扑时，返回全部节点（保持旧行为）。
  */
 export function filterNodesForDisplay(
   nodes: readonly SceneNode[],
@@ -388,9 +381,9 @@ export function filterNodesForDisplay(
 }
 
 /**
- * Formats a compact per-display badge for multi-monitor UI (`屏 1`, `屏 2`, ...).
- * Returns `undefined` on single-display setups or unknown / missing ids.
- * Ordering always places the primary display first as `屏 1`.
+ * 为多屏界面格式化紧凑的显示器角标（`屏 1`、`屏 2` 等）。
+ * 单屏环境或未知/缺失 id 时返回 `undefined`。
+ * 排序始终将主显示器放在第一位作为 `屏 1`。
  */
 export function formatDisplayBadge(
   displayId: string | undefined,
@@ -518,7 +511,7 @@ export function findFreeRect(
     }
   }
 
-  // Fallback cascade offset
+  // 兜底层叠偏移
   const offset = (existingRects.length % 6) * 28
   return {
     x: Math.min(maxX, marginX + offset),
@@ -535,9 +528,9 @@ export interface SnapZone {
 }
 
 /**
- * Recursive BSP Master-Stack tiling rects for external windows.
- * 1 -> 100%; 2 -> 55%/45% split; 3 -> 55% master left + 2 stacked right;
- * 4+ -> balanced alternating vertical/horizontal splits.
+ * 为外部窗口计算递归 BSP Master-Stack 平铺矩形。
+ * 1 -> 100%；2 -> 55%/45% 分割；3 -> 左侧 55% 主窗 + 右侧上下堆叠 2 窗；
+ * 4+ -> 交替进行水平/垂直均衡分割。
  */
 export function computeBspTilingRects(
   ids: string[],

@@ -12,9 +12,9 @@ export interface ExternalRuntimeOptions {
 }
 
 /**
- * Placeholder/bridge adapter for external agent runtimes (e.g. Paseo, OpenCode/ACP).
- * Defaults to disabled; emits explicit `run-error` with `fallbackRuntimeId: 'builtin'`
- * when unavailable or disconnected rather than silently mutating a user's session.
+ * 外部智能体运行时（如 Paseo、OpenCode/ACP）的占位/桥接适配器。
+ * 默认禁用；不可用或断开连接时显式发出带 `fallbackRuntimeId: 'builtin'` 的 `run-error`，
+ * 而非静默修改用户会话。
  */
 export function createExternalRuntimeBridge(opts: ExternalRuntimeOptions): AgentRuntimeAdapter {
   return {
@@ -58,7 +58,7 @@ export function createExternalRuntimeBridge(opts: ExternalRuntimeOptions): Agent
       })
     },
     async cancel() {
-      // No live external subscription in default placeholder bridge
+      // 默认占位桥接中无实时外部订阅
     },
   }
 }

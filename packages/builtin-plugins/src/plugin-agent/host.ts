@@ -108,10 +108,10 @@ function withTimeout<T>(promise: Promise<T>, toolName: string, timeoutMs: number
 }
 
 /**
- * Unified Desktop Agent service (`ctx.agent`).
- * Orchestrates the streaming ReAct / Tool-Use loop, tiered approval gateway,
- * atomic session/memory persistence, MCP Client servers, external Runtime adapters,
- * and the absorbed JIT widget creation/modification/repair pipeline.
+ * 统一桌面智体服务（`ctx.agent`）。
+ * 负责编排流式 ReAct / Tool-Use 循环、分级审批网关、
+ * 原子化会话/记忆持久化、MCP 客户端服务、外部运行时适配器，
+ * 以及收编的 JIT 挂件创建/修改/修复管线。
  */
 export class AgentService extends Service implements AgentServiceContract {
   static readonly provide = 'agent'
@@ -170,7 +170,7 @@ export class AgentService extends Service implements AgentServiceContract {
       kind: 'builtin',
       isAvailable: async () => ({ ok: true }),
       sendTurn: async () => {
-        // Handled directly by runBuiltinLoop inside AgentService
+        // 由 AgentService 内的 runBuiltinLoop 直接处理
       },
     })
     this.registerRuntime(
@@ -213,7 +213,7 @@ export class AgentService extends Service implements AgentServiceContract {
 
   setAcpConnectionFactoryForTesting(factory: AcpConnectionFactory | null): void {
     this.state.acpConnectionFactory = factory
-    // Force rebuild of existing ACP adapters so the test factory takes effect immediately.
+    // 强制重建现有的 ACP 适配器，使测试工厂立即生效。
     for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
       entry.adapter.dispose()
       this.state.acpAdapters.delete(id)
@@ -715,8 +715,8 @@ export class AgentService extends Service implements AgentServiceContract {
           effectiveReq.providerId = binding.providerId
           effectiveReq.model = req.model ?? (binding.modelId || undefined)
         }
-        // The binding owns the search agent's thinking effort, so a stale per-message value
-        // from the composer pill can never override it. Unset / 'default' = model default.
+        // 搜索智能体的思考强度归绑定配置所有，输入框药丸按钮遗留的单条消息值
+        // 绝不会覆盖它。未设置 / 'default' 表示使用模型默认强度。
         effectiveReq.reasoningEffort =
           binding.reasoningEffort && binding.reasoningEffort !== 'default'
             ? binding.reasoningEffort
@@ -768,7 +768,7 @@ export class AgentService extends Service implements AgentServiceContract {
     })
     this.broadcastStatus()
 
-    // Execute in background so closing overlayWindow never aborts an active run.
+    // 在后台执行，避免关闭 overlayWindow 中止当前活跃运行。
     void this.executeRun(runState, effectiveReq, cfg, adapter, workspace).catch((err) => {
       console.error('[agent] unexpected run failure:', err)
     })
@@ -960,7 +960,7 @@ export class AgentService extends Service implements AgentServiceContract {
       }
     }
 
-    // `dangerous` ALWAYS requires per-call confirmation with `allowSessionOption: false`.
+    // `dangerous` 风险级别始终要求逐次确认，且 `allowSessionOption: false`。
     const approvalId = `apr-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
     const approvalReq: AgentApprovalRequest = {
       approvalId,
@@ -1263,7 +1263,7 @@ export class AgentService extends Service implements AgentServiceContract {
         const durationMs = Date.now() - startedAt
         item.record.durationMs = durationMs
 
-        // Anti-loop duplicate-failure guard (2 consecutive identical failed calls)
+        // 防死循环重复失败保护（连续 2 次相同参数调用失败）
         const sigKey = `${item.name}:${canonicalizeToolArgs(item.args)}`
         let serializedOutput =
           typeof toolOutputPayload === 'string'

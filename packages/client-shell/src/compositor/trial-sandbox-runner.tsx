@@ -3,8 +3,8 @@ import type { IframeToHostMessage, TrialMountPayload } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
 
 /**
- * Runs hidden isolated `<iframe sandbox="allow-scripts">` trial mounts during the
- * AI Self-Healing Loop's 1500ms observation window and reports `mounted` or `error` back to host.
+ * 在 AI 自愈闭环（AI Self-Healing Loop）的 1500ms 观察窗口内运行隐藏隔离的
+ * `<iframe sandbox="allow-scripts">` 试挂载，并向宿主回传 `mounted` 或 `error`。
  */
 export const TrialSandboxRunner: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [trial, setTrial] = useState<TrialMountPayload | null>(null)

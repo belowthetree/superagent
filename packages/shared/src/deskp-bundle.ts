@@ -66,7 +66,7 @@ export interface DeskpBundleV2 {
 export type DeskpAnyPackage = DeskpPackage | DeskpBundleV2
 
 /**
- * Deterministic sorted-key JSON serialization (browser-safe, zero Node imports).
+ * 按键名排序的确定性 JSON 序列化（浏览器安全，无 Node 依赖）。
  */
 export function canonicalStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') {
@@ -83,8 +83,8 @@ export function canonicalStringify(value: unknown): string {
 }
 
 /**
- * Canonical SHA-256 preimage for `.deskp` v2 bundles.
- * Must be hashed identically by `scripts/superagent-pack.mjs` and `SandboxHostService`.
+ * `.deskp` v2 打包文件的规范化 SHA-256 原像。
+ * `scripts/superagent-pack.mjs` 与 `SandboxHostService` 必须使用完全一致的哈希逻辑。
  */
 export function buildDeskpV2HashInput(pkg: {
   manifest: unknown
@@ -213,8 +213,8 @@ function matchesSingleComparator(version: ParsedSemver, token: string): boolean 
 }
 
 /**
- * Lightweight browser-safe SemVer range matcher supporting `*`, exact, `=`,
- * `>=`, `<=`, `>`, `<`, `^`, `~`, space-separated AND comparators, and `||` OR groups.
+ * 轻量的浏览器安全 SemVer 版本范围匹配器，支持 `*`、精确版本、`=`、
+ * `>=`、`<=`、`>`、`<`、`^`、`~`、空格分隔的“与”比较器以及 `||` “或”分组。
  */
 export function satisfiesSemverRange(version: string, range: string): boolean {
   const parsed = parseSemver(version)
@@ -226,7 +226,7 @@ export function satisfiesSemverRange(version: string, range: string): boolean {
   if (orGroups.length === 0) return false
 
   return orGroups.some((group) => {
-    // Allow forms like ">= 0.1.0" as well as ">=0.1.0"
+    // 同时兼容 ">= 0.1.0" 与 ">=0.1.0" 两种写法
     const normalized = group.replace(/(>=|<=|>|<|=|\^|~)\s+/g, '$1')
     const tokens = normalized.split(/\s+/).filter(Boolean)
     return tokens.every((tok) => matchesSingleComparator(parsed, tok))

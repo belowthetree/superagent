@@ -1,4 +1,4 @@
-# superagent base plugin bundle (read-only defaults)
+# superagent 基础插件包配置（只读默认值）
 version: 1
 desktopAttach: manual
 altTabTakeover: true

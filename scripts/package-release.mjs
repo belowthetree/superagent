@@ -28,15 +28,15 @@ function run(command, args, options = {}) {
 async function stageApp(appDir, pkg, version) {
   await fs.mkdir(appDir, { recursive: true })
 
-  // Built app output + docs.
+  // 构建产物与文档。
   await fs.cp(path.join(rootDir, 'out'), path.join(appDir, 'out'), { recursive: true })
   for (const file of ['README.md', 'README.zh-CN.md', 'LICENSE']) {
     const src = path.join(rootDir, file)
     if (existsSync(src)) await fs.copyFile(src, path.join(appDir, file))
   }
 
-  // Runtime manifest with production dependencies only.
-  // Pin to the exact versions resolved by pnpm install for reproducible builds.
+  // 仅包含生产依赖的运行时 manifest。
+  // 锁定为 pnpm install 实际解析的精确版本，确保构建可复现。
   const dependencies = {}
   for (const [name, range] of Object.entries(pkg.dependencies ?? {})) {
     const depManifest = path.join(rootDir, 'node_modules', ...name.split('/'), 'package.json')
@@ -89,7 +89,7 @@ async function stageRuntime(stageDir) {
     return path.join(stageDir, 'resources', 'app')
   }
 
-  // Preserve executable bits and bundle symlinks (critical for macOS frameworks).
+  // 保留可执行权限与 bundle 符号链接（对 macOS framework 至关重要）。
   run('cp', ['-a', `${electronDist}${path.sep}.`, stageDir])
 
   if (isLinux) {
@@ -127,7 +127,7 @@ async function archive(distDir, bundleName, zipPath) {
     run('tar', ['-czf', zipPath, '-C', distDir, bundleName])
     return
   }
-  // Windows: built-in bsdtar can create zip archives.
+  // Windows：内置 bsdtar 可直接创建 zip 压缩包。
   run('tar', ['-a', '-c', '-f', zipPath, '-C', distDir, bundleName])
 }
 

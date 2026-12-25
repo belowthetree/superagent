@@ -22,18 +22,17 @@ function computeInitialIndex(windows: OsWindowInfo[], shift: boolean): number {
     return windows.length > 1 ? 1 : 0
   }
   if (windows.every((w) => w.isForeground === false)) {
-    // Desktop / shell focused: jump straight to most recently used app window
+    // 桌面/外壳处于焦点时：直接跳到最近使用的应用窗口
     return 0
   }
-  // Legacy mock windows where isForeground is omitted
+  // 兼容未提供 isForeground 字段的旧版模拟窗口
   return windows.length > 1 ? 1 : 0
 }
 
 /**
- * Pure state machine driving native Windows/macOS-style Alt+Tab, sticky Ctrl+Alt+Tab,
- * and manual Window Switcher.
- * Safe against async race conditions (e.g. Alt released before window enumeration finishes)
- * and flicker-free on quick taps via configurable `showDelayMs`.
+ * 驱动原生 Windows/macOS 风格 Alt+Tab、粘滞 Ctrl+Alt+Tab 以及手动窗口切换器的纯状态机。
+ * 可抵御异步竞态（例如窗口枚举完成前就松开 Alt），并通过可配置的 `showDelayMs`
+ * 避免快速轻按时出现闪烁。
  */
 export class WindowSwitcherController {
   private readonly deps: WindowSwitcherDeps
@@ -244,7 +243,7 @@ export class WindowSwitcherController {
         ...this.state,
         selectedIndex: (this.state.selectedIndex + delta + len) % len,
       }
-      // Rapid multi-tap cancels delay timer and reveals HUD immediately
+      // 快速连按时取消延迟定时器并立即显示 HUD
       this.revealOverlayNow(this.state.interactiveMode)
       this.deps.emitState(this.getState())
     }
@@ -291,7 +290,7 @@ export class WindowSwitcherController {
       this.pendingRelease = true
       return true
     }
-    // Sticky Ctrl+Alt+Tab / manual mode stays open when releasing Alt
+    // 粘滞 Ctrl+Alt+Tab / 手动模式下，松开 Alt 时保持打开
     if (this.state.active && this.state.interactiveMode === 'manual') {
       return false
     }

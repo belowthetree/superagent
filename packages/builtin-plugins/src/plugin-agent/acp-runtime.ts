@@ -99,7 +99,7 @@ async function defaultAcpConnectionFactory(
     windowsHide: true,
   })
 
-  // Prevent unhandled stream errors from crashing main process
+  // 防止未处理的流错误导致主进程崩溃
   proc.stdin.on('error', () => undefined)
   proc.stdout.on('error', () => undefined)
   proc.stderr.on('data', () => undefined)
@@ -131,13 +131,13 @@ async function defaultAcpConnectionFactory(
       try {
         conn.close()
       } catch {
-        // ignore close race
+        // 忽略关闭时的竞态错误
       }
       if (!proc.killed) {
         try {
           proc.kill()
         } catch {
-          // ignore already exited
+          // 忽略进程已退出的情况
         }
       }
     },
@@ -286,10 +286,10 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 }
 
 /**
- * ACP (Agent Client Protocol) runtime adapter built on the official
- * `@agentclientprotocol/sdk` (`ClientApp` + `ndJsonStream`).
- * Bridges external coding agents (e.g. OpenCode, Claude Code ACP, custom stdio ACP agents)
- * directly into `ctx.agent`'s streaming event log and inline permission approval cards.
+ * 基于官方 `@agentclientprotocol/sdk`（`ClientApp` + `ndJsonStream`）构建的
+ * ACP（Agent Client Protocol）运行时适配器。
+ * 将外部编程智能体（如 OpenCode、Claude Code ACP、自定义 stdio ACP 智能体）
+ * 直接桥接到 `ctx.agent` 的流式事件日志与内联权限审批卡片中。
  */
 export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   readonly id: string
@@ -313,7 +313,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private cachedReasoningOptions: ReasoningOptionItem[] | null = null
   private cachedReasoningConfigId = 'reasoning_effort'
   private cachedCurrentReasoning: string | undefined = undefined
-  /** Model the cached thought-level list belongs to (undefined = the agent's default model). */
+  /** 缓存的思考等级列表所属的模型（undefined 表示智能体的默认模型）。 */
   private cachedAppliedModelId: string | undefined = undefined
 
   constructor(opts: {
@@ -344,10 +344,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   }
 
   /**
-   * Caches what an agent-reported `configOptions` list says about the session's models and
-   * thought levels. `appliedModel` is the model that list is valid for (undefined = the
-   * agent's default). Accepts a `session/new` response, a `session/set_config_option`
-   * response or a `config_option_update` notification.
+   * 缓存智能体上报的 `configOptions` 列表中的模型与思考等级信息。
+   * `appliedModel` 为该列表所适用的模型（undefined 表示智能体默认模型）。
+   * 接受 `session/new` 响应、`session/set_config_option` 响应或 `config_option_update` 通知。
    */
   private rememberConfigOptions(resp: unknown, appliedModel: string | undefined): ExtractedAcpConfig {
     const extracted = extractAcpConfigOptions(resp)
@@ -357,7 +356,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
     const rec = resp as { configOptions?: unknown } | null
     if (rec && Array.isArray(rec.configOptions)) {
-      // An absent thought-level option means the current model has none: drop the stale list.
+      // 缺少思考等级选项表示当前模型不支持思考等级：丢弃过期缓存。
       const hasReasoning = extracted.reasoningOptions.length > 0
       this.cachedReasoningOptions = hasReasoning ? extracted.reasoningOptions : null
       this.cachedCurrentReasoning = hasReasoning ? extracted.currentReasoning : undefined
@@ -369,8 +368,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
 
   private handleSessionUpdate(notification: SessionNotification): void {
     const update = notification.update
-    // The agent can replace the whole option list at any time (e.g. after a model switch),
-    // including while no run is active.
+    // 智能体随时可能替换整个选项列表（例如切换模型后），
+    // 包括没有活跃运行任务时。
     if (update?.sessionUpdate === 'config_option_update') {
       this.rememberConfigOptions(update, this.cachedAppliedModelId)
     }
@@ -571,9 +570,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   }
 
   /**
-   * Lists the agent's models and the thought levels of the session's current model.
-   * With `modelId`, the list is the one that model reports: the agent advertises thought
-   * levels per session, so the model is applied to a throwaway probe session first.
+   * 列出智能体支持的模型以及当前会话模型的思考等级。
+   * 指定 `modelId` 时返回该模型上报的列表：由于智能体按会话通告思考等级，
+   * 因此会先将该模型应用到一个临时探测会话上。
    */
   async listModels(opts?: { refresh?: boolean; modelId?: string }): Promise<ProviderModelsResponse> {
     const wantedModel = opts?.modelId && opts.modelId !== 'default' ? opts.modelId : undefined
@@ -581,7 +580,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       !opts?.refresh &&
       this.cachedModels !== null &&
       this.cachedModels.length > 0 &&
-      // Callers that do not care about a specific model keep the previous behaviour.
+      // 不关心具体模型的调用方保持原有行为。
       (opts?.modelId === undefined || wantedModel === this.cachedAppliedModelId)
     if (cacheValid) {
       return {
@@ -746,8 +745,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         this.rememberConfigOptions(created, undefined)
       }
 
-      // Both calls answer with the session's full option list, which is the only place the
-      // agent reports the thought levels of the model now in effect.
+      // 这两次调用都会返回会话的完整选项列表，这也是智能体上报当前生效模型
+      // 思考等级的唯一来源。
       if (req.model && req.model !== 'default') {
         const updated = await conn
           .request<unknown>('session/set_config_option', {
@@ -802,7 +801,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         })
         return
       }
-      // Reset dead connection so the next attempt can reconnect cleanly.
+      // 重置失效连接，以便下次尝试时干净地重连。
       this.dispose()
       emit({
         type: 'run-error',

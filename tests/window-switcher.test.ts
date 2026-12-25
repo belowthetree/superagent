@@ -50,39 +50,39 @@ describe('WindowSwitcherController state machine', () => {
       columns: 4,
     })
 
-    // First forward Alt+Tab opens on index 1 (second window)
+    // 首次正向 Alt+Tab 打开时选中索引 1（第二个窗口）
     let st = await ctrl.onAltTab(false)
     expect(st.active).toBe(true)
     expect(st.selectedIndex).toBe(1)
     expect(visibleHistory).toEqual([true])
 
-    // Repeated Alt+Tab advances and wraps around
+    // 重复 Alt+Tab 向后切换并循环回绕
     st = await ctrl.onAltTab(false)
     expect(st.selectedIndex).toBe(2)
     st = ctrl.onNav('down')
-    expect(st.selectedIndex).toBe(2) // row 2 has only index 4 (column 0), so col 2 stays
+    expect(st.selectedIndex).toBe(2) // 第 2 行只有索引 4（第 0 列），因此停留在第 2 列
     st = ctrl.onNav('left')
     expect(st.selectedIndex).toBe(1)
     st = ctrl.onNav('left')
     expect(st.selectedIndex).toBe(0)
     st = ctrl.onNav('down')
-    expect(st.selectedIndex).toBe(4) // row 2 col 0
+    expect(st.selectedIndex).toBe(4) // 第 2 行第 0 列
     st = ctrl.onNav('up')
     expect(st.selectedIndex).toBe(0)
 
-    // Close window updates list in place
+    // 关闭窗口时原地更新列表
     expect(ctrl.closeWindow('105')).toBe(true)
     expect(closed).toEqual(['105'])
     expect(ctrl.getState().windows.length).toBe(4)
 
-    // Alt release focuses selected window & hides overlay
+    // 松开 Alt 时聚焦选中窗口并隐藏叠加层
     ctrl.hover(2)
     expect(ctrl.onAltRelease()).toBe(true)
     expect(focused).toEqual(['103'])
     expect(ctrl.getState().active).toBe(false)
     expect(visibleHistory.at(-1)).toBe(false)
 
-    // Reverse Alt+Shift+Tab selects last window; cancel does NOT focus
+    // 反向 Alt+Shift+Tab 选中最后一个窗口；取消操作不会聚焦
     st = await ctrl.onAltTab(true)
     expect(st.selectedIndex).toBe(4)
     ctrl.cancel()
@@ -123,14 +123,14 @@ describe('WindowSwitcherController state machine', () => {
       showDelayMs: 120,
     })
 
-    // Quick flick: Alt+Tab then release before 120ms -> zero overlay flash
+    // 快速轻按：Alt+Tab 后在 120ms 内松开 -> 零叠加层闪烁
     await ctrl.onAltTab(false)
     expect(visibleHistory).toEqual([])
     expect(ctrl.onAltRelease()).toBe(true)
     expect(focused).toEqual(['102'])
     expect(visibleHistory).toEqual([])
 
-    // Rapid double tap during delay -> reveals HUD immediately and moves to index 2
+    // 延迟期间快速连按两次 -> 立即显示 HUD 并移至索引 2
     await ctrl.onAltTab(false)
     expect(visibleHistory).toEqual([])
     const st = await ctrl.onAltTab(false)
@@ -162,7 +162,7 @@ describe('WindowSwitcherController state machine', () => {
     })
 
     const p = ctrl.onAltTab(false)
-    // User rapidly releases Alt while listWindows is still pending
+    // 在 listWindows 尚未返回时用户快速松开 Alt
     expect(ctrl.onAltRelease()).toBe(true)
     resolveList(makeWindows())
     await p
@@ -194,7 +194,7 @@ describe('WindowSwitcherController state machine', () => {
     expect(st.active).toBe(true)
     expect(st.interactiveMode).toBe('manual')
 
-    // Releasing Alt in sticky mode does NOT dismiss or focus
+    // 粘滞模式下松开 Alt 不会关闭叠加层或聚焦
     expect(ctrl.onAltRelease()).toBe(false)
     expect(ctrl.getState().active).toBe(true)
     expect(focused).toEqual([])
@@ -220,7 +220,7 @@ describe('WindowSwitcherController state machine', () => {
     ]
     const topmost = new Set(['top'])
 
-    // Initial order: foreground 'a', then MRU 'b', unseen non-topmost 'c', unfocused topmost 'top', minimized 'min'
+    // 初始顺序：前台 'a'，其次是 MRU 'b'、未记录的非置顶 'c'、未聚焦的置顶 'top'、最小化 'min'
     expect(sortWindowsByMru(raw, ['b', 'a', 'min'], topmost).map((w) => w.hwnd)).toEqual([
       'a',
       'b',
@@ -229,7 +229,7 @@ describe('WindowSwitcherController state machine', () => {
       'min',
     ])
 
-    // Ping-pong: switch foreground to 'b' -> 'a' becomes index 1
+    // 乒乓切换：前台切到 'b' -> 'a' 变为索引 1
     const toggled = raw.map((w) => ({
       ...w,
       isForeground: w.hwnd === 'b',
@@ -288,7 +288,7 @@ describe('Native Win32 WH_KEYBOARD_LL helper (sa-key-hook.exe)', () => {
   it.skipIf(process.platform !== 'win32' || !fs.existsSync(hookExe))(
     'auto-exits immediately when given a dead parent PID (anti-lockout watchdog)',
     async () => {
-      // Spawn a trivial child and wait for it to exit to obtain a dead PID
+      // 启动一个瞬时退出并等待结束的子进程，以获得已退出的父 PID
       const dummy = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
       const deadPid = dummy.pid!
       await new Promise((r) => dummy.on('exit', r))

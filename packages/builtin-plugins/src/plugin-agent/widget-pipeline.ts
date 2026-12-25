@@ -47,7 +47,7 @@ function parseAiPluginPayload(raw: string): {
     const direct = tryJson(trimmed)
     if (direct) return direct
   } catch {
-    // continue
+    // 继续
   }
 
   const jsonFence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/)
@@ -56,7 +56,7 @@ function parseAiPluginPayload(raw: string): {
       const fromFence = tryJson(jsonFence[1].trim())
       if (fromFence) return fromFence
     } catch {
-      // continue
+      // 继续
     }
   }
 
@@ -67,7 +67,7 @@ function parseAiPluginPayload(raw: string): {
       const extracted = tryJson(trimmed.slice(firstBrace, lastBrace + 1))
       if (extracted) return extracted
     } catch {
-      // continue
+      // 继续
     }
   }
 
@@ -83,8 +83,8 @@ function checkAborted(signal?: AbortSignal): void {
 }
 
 /**
- * Reusable JIT compilation + 1500ms Trial Mount + 3-attempt Self-Healing engine
- * absorbed from the legacy AI Creator panel into built-in `widget.*` Agent tools.
+ * 从旧版 AI 创作面板收编进内置 `widget.*` 智体工具的可复用引擎，
+ * 集成了 JIT 编译、1500ms 试挂载与最多 3 轮自愈修复流程。
  */
 export class WidgetPipelineEngine {
   private readonly ownerCtx: Context
