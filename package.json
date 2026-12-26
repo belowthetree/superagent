@@ -1,6 +1,6 @@
 {
   "name": "superagent",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "license": "LicenseRef-MITNC-1.0",
   "description": "AI-Native Microkernel Desktop Shell (Electron + Dual Cordis + JIT esbuild + Scene Graph Compositor)",
