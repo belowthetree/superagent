@@ -9,7 +9,7 @@ export type PluginBuildMode = 'source-jit' | 'prebuilt-bundle'
 export type MountMode = 'canvas-widget' | 'edge-dock' | 'floating-window' | 'overlay' | 'headless'
 
 export const HOST_SDK_PROTOCOL_VERSION = 1
-export const DEFAULT_HOST_VERSION = '0.4.1'
+export const DEFAULT_HOST_VERSION = '0.5.0'
 
 export const SHARED_RUNTIME_EXTERNALS: Record<string, string> = {
   react: 'plugin://shared-runtime/react.js',
