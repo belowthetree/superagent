@@ -1,5 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { EdgeDockPluginState, LlmMessage, SandboxBridge, ThemeTokens } from '@superagent/shared'
+import type {
+  EdgeDockPluginState,
+  LlmMessage,
+  SandboxBridge,
+  SandboxEmitTriggerInput,
+  SandboxTriggerCommand,
+  SandboxTriggerCommandResult,
+  ThemeTokens,
+} from '@superagent/shared'
 
 // 从 plugin://<pluginId>/... URL 解析 pluginId
 function getPluginId(): string {
@@ -27,6 +35,7 @@ const propsHandlers = new Set<(props: Record<string, unknown>) => void>()
 const themeHandlers = new Set<(tokens: ThemeTokens) => void>()
 const busHandlers = new Map<string, Set<(payload: unknown) => void>>()
 const dockStateHandlers = new Set<(state: EdgeDockPluginState) => void>()
+const triggerCommandHandlers = new Set<(cmd: SandboxTriggerCommand) => void>()
 
 ipcRenderer.on('sandbox:props', (_event, props: Record<string, unknown>) => {
   for (const h of propsHandlers) {
@@ -65,6 +74,16 @@ ipcRenderer.on('sandbox:dock-state', (_event, state: EdgeDockPluginState) => {
   for (const h of dockStateHandlers) {
     try {
       h(state)
+    } catch {
+      // 忽略异常
+    }
+  }
+})
+
+ipcRenderer.on('sandbox:trigger-command', (_event, cmd: SandboxTriggerCommand) => {
+  for (const h of triggerCommandHandlers) {
+    try {
+      h(cmd)
     } catch {
       // 忽略异常
     }
@@ -158,6 +177,19 @@ const sandboxBridge: SandboxBridge = {
         dockStateHandlers.delete(handler)
       }
     },
+  },
+  router: {
+    emitTrigger: (payload: SandboxEmitTriggerInput) => call('router.emitTrigger', payload),
+    replyTriggerCommand: (reqId: string, result: SandboxTriggerCommandResult) =>
+      call('router.replyTriggerCommand', reqId, result),
+    onTriggerCommand: (handler: (cmd: SandboxTriggerCommand) => void) => {
+      triggerCommandHandlers.add(handler)
+      return () => {
+        triggerCommandHandlers.delete(handler)
+      }
+    },
+    listTriggers: () => call('router.listTriggers'),
+    getStatus: () => call('router.getStatus'),
   },
   __notifyMounted() {
     ipcRenderer.send('sandbox:mounted', { pluginId, ts: Date.now() })

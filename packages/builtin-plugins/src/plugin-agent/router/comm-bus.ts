@@ -1,0 +1,930 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type {
+  AgentCommEnvelope,
+  AgentCommStatus,
+  AgentEvent,
+  RouterAgentConfig,
+  RouterMailboxMessage,
+  RouterTrustLevel,
+} from '@superagent/shared'
+import type { AgentToolContext } from '@superagent/host-kernel'
+import { RouterStore, isTerminalDispatchStatus } from './store'
+import type { ScopeGuard } from './scope-guard'
+import type { RouterHookEngine } from './hook-engine'
+
+export interface CommBusDeps {
+  ctx: Context
+  store: RouterStore
+  scopeGuard: ScopeGuard
+  hookEngine: RouterHookEngine
+  getRouter(id: string): Promise<RouterAgentConfig | null>
+  getActiveRouterRunCount(routerId: string): number
+  scheduleMailboxWakeup(routerId: string, preferredSessionId?: string): void
+  dispatchToTargetRouter(args: {
+    targetRouter: RouterAgentConfig
+    fromRouter: RouterAgentConfig
+    fromRouterSessionId: string
+    prompt: string
+    correlationId: string
+    traceId: string
+    depth: number
+    visitedRouterIds: string[]
+    trustLevel: RouterTrustLevel
+    dispatchId: string
+    deliverBackToRouter: boolean
+  }): Promise<{ sessionId: string; runId?: string; queued?: boolean }>
+  onDispatchUpdated(env: AgentCommEnvelope): void
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 7)}`
+}
+
+const DEFAULT_WAIT_TIMEOUT_MS = 240_000
+export const MAX_COMM_WAIT_TIMEOUT_MS = 295_000
+
+function clampWaitMs(ms?: number): number {
+  if (ms !== undefined && Number.isFinite(ms) && ms > 0) {
+    return Math.min(MAX_COMM_WAIT_TIMEOUT_MS, Math.floor(ms))
+  }
+  return DEFAULT_WAIT_TIMEOUT_MS
+}
+
+function isToolTimeoutAbort(signal?: AbortSignal): boolean {
+  if (!signal?.aborted) return false
+  const reason = signal.reason as { code?: string; isToolTimeout?: boolean } | undefined
+  return reason?.code === 'TOOL_TIMEOUT' || reason?.isToolTimeout === true
+}
+
+export class AgentCommBus {
+  private readonly deps: CommBusDeps
+  private readonly runIdToDispatchId = new Map<string, string>()
+  private readonly waiters = new Map<string, Set<() => void>>()
+  private readonly unsubAgentEvent: () => void
+
+  constructor(deps: CommBusDeps) {
+    this.deps = deps
+    this.unsubAgentEvent = deps.ctx.on('agent:event', (ev) => {
+      void this.handleAgentEvent(ev)
+    })
+  }
+
+  dispose(): void {
+    this.unsubAgentEvent()
+    for (const set of this.waiters.values()) {
+      for (const wake of set) wake()
+    }
+    this.waiters.clear()
+    this.runIdToDispatchId.clear()
+  }
+
+  private wakeWaiters(dispatchId: string): void {
+    const set = this.waiters.get(dispatchId)
+    if (!set) return
+    for (const wake of Array.from(set)) wake()
+  }
+
+  private async handleAgentEvent(ev: AgentEvent): Promise<void> {
+    const dispatchId = this.runIdToDispatchId.get(ev.runId)
+    if (!dispatchId) return
+    const env = await this.deps.store.getDispatch(dispatchId)
+    if (!env) return
+
+    if (ev.type === 'run-start') {
+      if (env.status === 'queued') {
+        env.status = 'running'
+        env.updatedAt = Date.now()
+        await this.deps.store.upsertDispatch(env)
+        this.deps.onDispatchUpdated(env)
+      }
+      return
+    }
+
+    if (ev.type === 'approval-required') {
+      env.status = 'waiting-approval'
+      env.pendingApprovalId = ev.approval.approvalId
+      env.updatedAt = Date.now()
+      await this.deps.store.upsertDispatch(env)
+      this.deps.onDispatchUpdated(env)
+      if (env.onApproval === 'return-pending') {
+        this.wakeWaiters(dispatchId)
+      }
+      return
+    }
+
+    if (ev.type === 'approval-resolved') {
+      if (env.status === 'waiting-approval') {
+        env.status = 'running'
+        env.pendingApprovalId = undefined
+        env.updatedAt = Date.now()
+        await this.deps.store.upsertDispatch(env)
+        this.deps.onDispatchUpdated(env)
+      }
+      return
+    }
+
+    if (ev.type === 'run-done' || ev.type === 'run-error' || ev.type === 'run-cancelled') {
+      this.runIdToDispatchId.delete(ev.runId)
+      if (ev.type === 'run-done') {
+        env.status = 'completed'
+        env.resultText = ev.finalText
+      } else if (ev.type === 'run-error') {
+        env.status = 'error'
+        env.error = ev.error
+      } else {
+        env.status = 'cancelled'
+      }
+      env.pendingApprovalId = undefined
+      env.updatedAt = Date.now()
+      await this.deps.store.upsertDispatch(env)
+      this.deps.onDispatchUpdated(env)
+
+      const fromRouter = await this.deps.getRouter(env.fromRouterId)
+      if (ev.type === 'run-error') {
+        await this.deps.hookEngine.runHooks('router:on-error', {
+          router: fromRouter ?? undefined,
+          envelope: env,
+          error: env.error,
+        })
+      } else {
+        await this.deps.hookEngine.runHooks('router:after-dispatch', {
+          router: fromRouter ?? undefined,
+          envelope: env,
+          resultText: env.resultText,
+        })
+      }
+
+      if (env.deliverBackToRouter) {
+        const preview =
+          env.status === 'completed'
+            ? (env.resultText ?? '').slice(0, 1500)
+            : env.error || env.status
+        await this.deps.store.pushMailbox({
+          routerId: env.fromRouterId,
+          routerSessionId: env.fromRouterSessionId || undefined,
+          fromKind: env.targetKind === 'router' ? 'router' : 'worker',
+          fromId: env.targetId,
+          dispatchId: env.dispatchId,
+          correlationId: env.correlationId,
+          traceId: env.traceId,
+          trustLevel: env.trustLevel,
+          summary: `${env.targetKind}:${env.targetId} 任务${env.status === 'completed' ? '已完成' : `状态: ${env.status}`}`,
+          content: preview,
+          status: env.status,
+        })
+        // P1-3：Mailbox 回执永不 drop，由 service 在路由空闲时合并批处理唤醒
+        this.deps.scheduleMailboxWakeup(env.fromRouterId, env.fromRouterSessionId || undefined)
+      }
+
+      this.wakeWaiters(dispatchId)
+    }
+  }
+
+  trackRouterDispatchRun(dispatchId: string, runId: string): void {
+    this.runIdToDispatchId.set(runId, dispatchId)
+  }
+
+  async finalizeDispatchWithoutRun(
+    dispatchId: string,
+    status: AgentCommStatus,
+    info?: { resultText?: string; error?: string }
+  ): Promise<void> {
+    const env = await this.deps.store.getDispatch(dispatchId)
+    if (!env) return
+    env.status = status
+    if (info?.resultText !== undefined) env.resultText = info.resultText
+    if (info?.error !== undefined) env.error = info.error
+    env.updatedAt = Date.now()
+    await this.deps.store.upsertDispatch(env)
+    this.deps.onDispatchUpdated(env)
+    this.wakeWaiters(dispatchId)
+  }
+
+  private waitForDispatch(
+    dispatchId: string,
+    timeoutMs: number,
+    onApproval: 'return-pending' | 'wait',
+    signal?: AbortSignal,
+    onAbort?: () => void
+  ): Promise<{ env: AgentCommEnvelope | null; timedOut: boolean; aborted: boolean }> {
+    return new Promise((resolve) => {
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+
+      const finish = (timedOut: boolean, aborted: boolean) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        if (signal) signal.removeEventListener('abort', handleAbort)
+        const set = this.waiters.get(dispatchId)
+        if (set) {
+          set.delete(check)
+          if (set.size === 0) this.waiters.delete(dispatchId)
+        }
+        void this.deps.store.getDispatch(dispatchId).then((env) => {
+          resolve({ env, timedOut, aborted })
+        })
+      }
+
+      const check = () => {
+        void this.deps.store.getDispatch(dispatchId).then((env) => {
+          if (settled) return
+          if (!env) {
+            finish(false, false)
+            return
+          }
+          if (
+            isTerminalDispatchStatus(env.status) ||
+            (onApproval === 'return-pending' && env.status === 'waiting-approval')
+          ) {
+            finish(false, false)
+          }
+        })
+      }
+
+      const handleAbort = () => {
+        onAbort?.()
+        finish(false, true)
+      }
+
+      if (signal?.aborted) {
+        handleAbort()
+        return
+      }
+
+      let set = this.waiters.get(dispatchId)
+      if (!set) {
+        set = new Set()
+        this.waiters.set(dispatchId, set)
+      }
+      set.add(check)
+      if (signal) signal.addEventListener('abort', handleAbort, { once: true })
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => finish(true, false), timeoutMs)
+        timer.unref?.()
+      }
+      // 立即检查一次，防止竞态遗漏
+      check()
+    })
+  }
+
+  private async dispatchToSession(
+    router: RouterAgentConfig,
+    routerSessionId: string,
+    mode: 'sync-ask' | 'async-send' | 'broadcast',
+    input: {
+      sessionId: string
+      prompt: string
+      busyPolicy?: 'queue' | 'reject' | 'interrupt'
+      onApproval?: 'return-pending' | 'wait'
+      deliverBackToRouter?: boolean
+      correlationId?: string
+    },
+    toolCtx: AgentToolContext
+  ): Promise<
+    | { ok: false; code: string; message: string; activeRunId?: string }
+    | {
+        ok: true
+        dispatchId: string
+        sessionId: string
+        runId: string
+        queued?: boolean
+        waitingApproval?: boolean
+        pendingApprovalId?: string
+        pendingApprovalSummary?: string
+        env: AgentCommEnvelope
+      }
+  > {
+    const scopeCheck = await this.deps.scopeGuard.assertSessionInScope(router, input.sessionId)
+    if (!scopeCheck.ok) {
+      return { ok: false, code: scopeCheck.code, message: scopeCheck.message }
+    }
+
+    const before = await this.deps.hookEngine.runHooks('router:before-dispatch', {
+      router,
+      targetSessionId: input.sessionId,
+      prompt: input.prompt,
+    })
+    if (before.blocked) {
+      return {
+        ok: false,
+        code: 'DISPATCH_BLOCKED',
+        message: '派发被 router:before-dispatch Hook 拦截',
+      }
+    }
+    const finalPrompt = before.prompt ?? input.prompt
+    const dispatchId = makeId('dsp')
+    const correlationId = input.correlationId ?? toolCtx.correlationId ?? makeId('cor')
+    const traceId = toolCtx.traceId ?? makeId('trc')
+    const trustLevel: RouterTrustLevel = toolCtx.trustLevel ?? 'trusted-user'
+    const depth = (toolCtx.depth ?? 0) + 1
+    const visitedRouterIds = Array.from(
+      new Set([...(toolCtx.visitedRouterIds ?? []), router.id])
+    )
+    const busyPolicy = input.busyPolicy ?? 'queue'
+    const onApproval = input.onApproval ?? 'return-pending'
+    const deliverBackToRouter = input.deliverBackToRouter ?? mode === 'async-send'
+
+    const env: AgentCommEnvelope = {
+      dispatchId,
+      correlationId,
+      traceId,
+      depth,
+      visitedRouterIds,
+      trustLevel,
+      fromRouterId: router.id,
+      fromRouterSessionId: routerSessionId,
+      targetKind: 'session',
+      targetId: input.sessionId,
+      workspaceId: scopeCheck.value.workspaceId,
+      mode,
+      prompt: finalPrompt,
+      busyPolicy,
+      onApproval,
+      deliverBackToRouter,
+      status: 'queued',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }
+    await this.deps.store.upsertDispatch(env)
+    this.deps.onDispatchUpdated(env)
+
+    // P0-1：预生成 runId 并在调用 sendMessage 前注册映射，避免快速终态丢失
+    const preRunId = makeId('run')
+    this.runIdToDispatchId.set(preRunId, dispatchId)
+
+    let sendRes: Awaited<ReturnType<typeof this.deps.ctx.agent.sendMessage>>
+    try {
+      sendRes = await this.deps.ctx.agent.sendMessage({
+        runId: preRunId,
+        sessionId: input.sessionId,
+        prompt: finalPrompt,
+        busyPolicy,
+        onApproval,
+        trustLevel,
+        traceId,
+        correlationId,
+        depth,
+        visitedRouterIds,
+        callerRouterId: router.id,
+        parentRouterSessionId: routerSessionId,
+        provenance: {
+          senderKind: 'router',
+          senderId: router.id,
+          senderLabel: router.name,
+          correlationId,
+          traceId,
+        },
+      })
+    } catch (err) {
+      this.runIdToDispatchId.delete(preRunId)
+      await this.finalizeDispatchWithoutRun(dispatchId, 'error', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+      throw err
+    }
+
+    if (sendRes.rejectedBusy) {
+      this.runIdToDispatchId.delete(preRunId)
+      await this.finalizeDispatchWithoutRun(dispatchId, 'cancelled', { error: 'SESSION_BUSY' })
+      return {
+        ok: false,
+        code: 'SESSION_BUSY',
+        message: `会话 ${input.sessionId} 正忙`,
+        activeRunId: sendRes.activeRunId,
+      }
+    }
+
+    if (sendRes.status === 'waiting-approval') {
+      this.runIdToDispatchId.delete(preRunId)
+      env.status = 'waiting-approval'
+      env.pendingApprovalId = sendRes.pendingApprovalId
+      env.updatedAt = Date.now()
+      await this.deps.store.upsertDispatch(env)
+      this.deps.onDispatchUpdated(env)
+      return {
+        ok: true,
+        dispatchId,
+        sessionId: sendRes.sessionId,
+        runId: sendRes.runId,
+        waitingApproval: true,
+        pendingApprovalId: sendRes.pendingApprovalId,
+        pendingApprovalSummary: sendRes.pendingApprovalSummary,
+        env,
+      }
+    }
+
+    if (sendRes.runId !== preRunId) {
+      this.runIdToDispatchId.delete(preRunId)
+      this.runIdToDispatchId.set(sendRes.runId, dispatchId)
+    }
+
+    // P0-1：重读最新记录，若已推进到 waiting-approval 或终态则严禁覆盖回 running
+    const latest = await this.deps.store.getDispatch(dispatchId)
+    let effectiveEnv = latest ?? env
+    if (latest && latest.status === 'queued') {
+      latest.status = sendRes.queued ? 'queued' : 'running'
+      latest.updatedAt = Date.now()
+      await this.deps.store.upsertDispatch(latest)
+      this.deps.onDispatchUpdated(latest)
+      effectiveEnv = latest
+    }
+
+    return {
+      ok: true,
+      dispatchId,
+      sessionId: sendRes.sessionId,
+      runId: sendRes.runId,
+      queued: sendRes.queued,
+      env: effectiveEnv,
+    }
+  }
+
+  async ask(
+    router: RouterAgentConfig,
+    routerSessionId: string,
+    input: {
+      sessionId: string
+      prompt: string
+      busyPolicy?: 'queue' | 'reject' | 'interrupt'
+      onApproval?: 'return-pending' | 'wait'
+      waitTimeoutMs?: number
+      correlationId?: string
+    },
+    toolCtx: AgentToolContext
+  ): Promise<Record<string, unknown>> {
+    const res = await this.dispatchToSession(router, routerSessionId, 'sync-ask', input, toolCtx)
+    if (!res.ok) return res
+    if (res.waitingApproval) {
+      return {
+        ok: true,
+        status: 'waiting-approval',
+        dispatchId: res.dispatchId,
+        sessionId: res.sessionId,
+        runId: res.runId,
+        pendingApprovalId: res.pendingApprovalId,
+        summary: res.pendingApprovalSummary,
+      }
+    }
+
+    const waitMs = clampWaitMs(input.waitTimeoutMs)
+    const onApproval = input.onApproval ?? 'return-pending'
+    const outcome = await this.waitForDispatch(
+      res.dispatchId,
+      waitMs,
+      onApproval,
+      toolCtx.signal,
+      () => {
+        // P1-3：单次工具超时绝不中止后台子会话，仅父路由真正取消时级联取消
+        if (isToolTimeoutAbort(toolCtx.signal)) return
+        void this.deps.ctx.agent.cancelRun(res.runId).catch(() => undefined)
+        void this.finalizeDispatchWithoutRun(res.dispatchId, 'cancelled', {
+          error: '父路由运行已取消',
+        })
+      }
+    )
+
+    const downgradedByTimeout =
+      outcome.timedOut || (outcome.aborted && isToolTimeoutAbort(toolCtx.signal))
+    if (outcome.aborted && !downgradedByTimeout) {
+      return {
+        ok: false,
+        status: 'cancelled',
+        dispatchId: res.dispatchId,
+        sessionId: res.sessionId,
+        runId: res.runId,
+      }
+    }
+
+    // P0-3 / P1-3：等待超时绝不抛错，平滑降级为 running-async 并自动开启回执投递
+    if (downgradedByTimeout && outcome.env && !isTerminalDispatchStatus(outcome.env.status)) {
+      outcome.env.deliverBackToRouter = true
+      outcome.env.updatedAt = Date.now()
+      await this.deps.store.upsertDispatch(outcome.env)
+      return {
+        ok: true,
+        status: 'running-async',
+        dispatchId: res.dispatchId,
+        sessionId: res.sessionId,
+        runId: res.runId,
+        message: '子会话仍在后台执行，已平滑切换为异步追踪。请勿重复派发，稍后可用 router.comm.wait 或等待 Mailbox 回执。',
+      }
+    }
+
+    const env = outcome.env
+    if (!env) {
+      return { ok: false, status: 'error', dispatchId: res.dispatchId, error: '未找到派发记录' }
+    }
+    if (env.status === 'waiting-approval') {
+      return {
+        ok: true,
+        status: 'waiting-approval',
+        dispatchId: env.dispatchId,
+        sessionId: res.sessionId,
+        runId: res.runId,
+        pendingApprovalId: env.pendingApprovalId,
+      }
+    }
+    return {
+      ok: env.status === 'completed',
+      status: env.status,
+      dispatchId: env.dispatchId,
+      sessionId: res.sessionId,
+      runId: res.runId,
+      resultText: env.resultText,
+      error: env.error,
+    }
+  }
+
+  async send(
+    router: RouterAgentConfig,
+    routerSessionId: string,
+    input: {
+      sessionId: string
+      prompt: string
+      busyPolicy?: 'queue' | 'reject' | 'interrupt'
+      deliverBackToRouter?: boolean
+      correlationId?: string
+    },
+    toolCtx: AgentToolContext
+  ): Promise<Record<string, unknown>> {
+    const res = await this.dispatchToSession(
+      router,
+      routerSessionId,
+      'async-send',
+      {
+        ...input,
+        deliverBackToRouter: input.deliverBackToRouter ?? true,
+      },
+      toolCtx
+    )
+    if (!res.ok) return res
+    if (res.waitingApproval) {
+      return {
+        ok: true,
+        status: 'waiting-approval',
+        dispatchId: res.dispatchId,
+        sessionId: res.sessionId,
+        runId: res.runId,
+        pendingApprovalId: res.pendingApprovalId,
+        summary: res.pendingApprovalSummary,
+      }
+    }
+    return {
+      ok: true,
+      status: res.queued ? 'queued' : 'running-async',
+      dispatchId: res.dispatchId,
+      sessionId: res.sessionId,
+      runId: res.runId,
+    }
+  }
+
+  async broadcast(
+    router: RouterAgentConfig,
+    routerSessionId: string,
+    input: {
+      sessionIds: string[]
+      prompt: string
+      waitMode?: 'all' | 'any' | 'none'
+      concurrency?: number
+      waitTimeoutMs?: number
+      deliverBackToRouter?: boolean
+    },
+    toolCtx: AgentToolContext
+  ): Promise<Record<string, unknown>> {
+    const uniqueIds = Array.from(new Set(input.sessionIds.filter(Boolean)))
+    const limit = Math.max(1, Math.min(8, input.concurrency ?? 3))
+    const dispatched: Array<{ sessionId: string; dispatchId?: string; runId?: string; status: string; error?: string }> = []
+    let cursor = 0
+
+    const workers = Array.from({ length: Math.min(limit, uniqueIds.length) }, async () => {
+      while (cursor < uniqueIds.length) {
+        const sid = uniqueIds[cursor++]
+        const res = await this.dispatchToSession(
+          router,
+          routerSessionId,
+          'broadcast',
+          {
+            sessionId: sid,
+            prompt: input.prompt,
+            deliverBackToRouter: input.deliverBackToRouter ?? true,
+          },
+          toolCtx
+        )
+        if (!res.ok) {
+          dispatched.push({ sessionId: sid, status: res.code, error: res.message })
+        } else if (res.waitingApproval) {
+          dispatched.push({
+            sessionId: sid,
+            dispatchId: res.dispatchId,
+            runId: res.runId,
+            status: 'waiting-approval',
+          })
+        } else {
+          dispatched.push({
+            sessionId: sid,
+            dispatchId: res.dispatchId,
+            runId: res.runId,
+            status: res.queued ? 'queued' : 'running-async',
+          })
+        }
+      }
+    })
+    await Promise.all(workers)
+
+    const waitMode = input.waitMode ?? 'all'
+    const idsToWait = dispatched.map((d) => d.dispatchId).filter((v): v is string => Boolean(v))
+    if (waitMode === 'none' || idsToWait.length === 0) {
+      return { ok: true, mode: waitMode, results: dispatched }
+    }
+
+    const waitMs = clampWaitMs(input.waitTimeoutMs)
+    if (waitMode === 'any') {
+      // P2-1：使用局部 AbortController 在首个胜出后立即释放其余 waiter 定时器与监听（不取消后台任务）
+      const raceCtrl = new AbortController()
+      const onParentAbort = () => raceCtrl.abort(toolCtx.signal.reason)
+      if (toolCtx.signal.aborted) {
+        raceCtrl.abort(toolCtx.signal.reason)
+      } else {
+        toolCtx.signal.addEventListener('abort', onParentAbort, { once: true })
+      }
+      try {
+        const winner = await Promise.race(
+          idsToWait.map((id) => this.waitForDispatch(id, waitMs, 'return-pending', raceCtrl.signal))
+        )
+        return {
+          ok: true,
+          mode: 'any',
+          first: winner.env,
+          timedOut: winner.timedOut,
+          dispatched,
+        }
+      } finally {
+        toolCtx.signal.removeEventListener('abort', onParentAbort)
+        raceCtrl.abort()
+      }
+    }
+
+    const waitRes = await this.wait(router, idsToWait, waitMs, toolCtx.signal)
+    return {
+      ok: true,
+      mode: 'all',
+      ...waitRes,
+    }
+  }
+
+  async wait(
+    router: RouterAgentConfig,
+    dispatchIds: string[],
+    waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
+    signal?: AbortSignal
+  ): Promise<{
+    completed: AgentCommEnvelope[]
+    pendingDispatchIds: string[]
+    waitingApproval: AgentCommEnvelope[]
+    forbiddenDispatchIds: string[]
+  }> {
+    const unique = Array.from(new Set(dispatchIds.filter(Boolean)))
+    const ownedIds: string[] = []
+    const forbiddenDispatchIds: string[] = []
+    // P1-2.1：严格校验 dispatchId 归属，禁止跨路由越权读取信封
+    for (const id of unique) {
+      const existing = await this.deps.store.getDispatch(id)
+      if (!existing) continue
+      if (existing.fromRouterId !== router.id) {
+        forbiddenDispatchIds.push(id)
+        continue
+      }
+      ownedIds.push(id)
+    }
+
+    const waitMs = clampWaitMs(waitTimeoutMs)
+    const outcomes = await Promise.all(
+      ownedIds.map((id) => this.waitForDispatch(id, waitMs, 'return-pending', signal))
+    )
+    const completed: AgentCommEnvelope[] = []
+    const pendingDispatchIds: string[] = []
+    const waitingApproval: AgentCommEnvelope[] = []
+    for (let i = 0; i < ownedIds.length; i++) {
+      const o = outcomes[i]
+      if (!o.env) continue
+      if (isTerminalDispatchStatus(o.env.status)) {
+        completed.push(o.env)
+      } else if (o.env.status === 'waiting-approval') {
+        waitingApproval.push(o.env)
+      } else {
+        pendingDispatchIds.push(ownedIds[i])
+      }
+    }
+    return { completed, pendingDispatchIds, waitingApproval, forbiddenDispatchIds }
+  }
+
+  async readMailbox(
+    router: RouterAgentConfig,
+    opts?: { routerSessionId?: string; consume?: boolean }
+  ): Promise<RouterMailboxMessage[]> {
+    const items = await this.deps.store.listUnreadMailbox(router.id, opts?.routerSessionId)
+    if (opts?.consume !== false && items.length > 0) {
+      await this.deps.store.markMailboxRead(items.map((m) => m.id))
+    }
+    return items
+  }
+
+  async delegateRouter(
+    fromRouter: RouterAgentConfig,
+    fromRouterSessionId: string,
+    input: {
+      targetRouterId: string
+      prompt: string
+      waitMode?: 'sync' | 'async'
+      busyPolicy?: 'queue' | 'reject'
+      waitTimeoutMs?: number
+      correlationId?: string
+    },
+    toolCtx: AgentToolContext
+  ): Promise<Record<string, unknown>> {
+    const scopeCheck = this.deps.scopeGuard.assertDelegateAllowed(fromRouter, input.targetRouterId)
+    if (!scopeCheck.ok) return scopeCheck
+
+    const targetRouter = await this.deps.getRouter(input.targetRouterId)
+    if (!targetRouter || !targetRouter.enabled) {
+      return {
+        ok: false,
+        code: 'ROUTER_UNAVAILABLE',
+        message: `目标路由 ${input.targetRouterId} 不存在或未启用`,
+      }
+    }
+
+    // P0-4：独立维护 visitedRouterIds 防环集合（不依赖 triggerId）
+    const visited = Array.from(new Set([...(toolCtx.visitedRouterIds ?? []), fromRouter.id]))
+    const nextDepth = (toolCtx.depth ?? 0) + 1
+    const maxDepth = Math.min(
+      fromRouter.limits.maxDelegationDepth,
+      targetRouter.limits.maxDelegationDepth
+    )
+    if (visited.includes(targetRouter.id) || nextDepth >= maxDepth) {
+      return {
+        ok: false,
+        code: 'CYCLE_DETECTED',
+        message: `检测到路由委托环路或超过最大委托深度 (${maxDepth})`,
+        visitedRouterIds: visited,
+      }
+    }
+
+    const dispatchId = makeId('dsp')
+    const correlationId = input.correlationId ?? toolCtx.correlationId ?? makeId('cor')
+    const traceId = toolCtx.traceId ?? makeId('trc')
+    const trustLevel: RouterTrustLevel = toolCtx.trustLevel ?? 'trusted-user'
+    const nextVisited = [...visited, targetRouter.id]
+    const targetBusy =
+      this.deps.getActiveRouterRunCount(targetRouter.id) >=
+      Math.max(1, targetRouter.limits.maxConcurrentRuns)
+
+    // P0-4：目标路由满载时严禁同步阻塞互等（防止双 Trace A↔B 交叉死锁）
+    if (targetBusy && input.busyPolicy === 'reject') {
+      return {
+        ok: false,
+        code: 'ROUTER_BUSY',
+        message: `目标路由「${targetRouter.name}」当前已达并发上限`,
+      }
+    }
+
+    const asyncOnly = targetBusy || input.waitMode === 'async'
+    const env: AgentCommEnvelope = {
+      dispatchId,
+      correlationId,
+      traceId,
+      depth: nextDepth,
+      visitedRouterIds: nextVisited,
+      trustLevel,
+      fromRouterId: fromRouter.id,
+      fromRouterSessionId,
+      targetKind: 'router',
+      targetId: targetRouter.id,
+      mode: 'delegate',
+      prompt: input.prompt,
+      busyPolicy: input.busyPolicy ?? 'queue',
+      onApproval: 'return-pending',
+      deliverBackToRouter: asyncOnly,
+      status: targetBusy ? 'queued' : 'running',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }
+    await this.deps.store.upsertDispatch(env)
+    this.deps.onDispatchUpdated(env)
+
+    const dispatched = await this.deps.dispatchToTargetRouter({
+      targetRouter,
+      fromRouter,
+      fromRouterSessionId,
+      prompt: input.prompt,
+      correlationId,
+      traceId,
+      depth: nextDepth,
+      visitedRouterIds: nextVisited,
+      trustLevel,
+      dispatchId,
+      deliverBackToRouter: asyncOnly,
+    })
+
+    if (dispatched.runId) {
+      this.runIdToDispatchId.set(dispatched.runId, dispatchId)
+    }
+
+    if (asyncOnly) {
+      return {
+        ok: true,
+        status: targetBusy ? 'queued-async' : 'running-async',
+        dispatchId,
+        targetRouterId: targetRouter.id,
+        targetSessionId: dispatched.sessionId,
+      }
+    }
+
+    const waitMs = clampWaitMs(input.waitTimeoutMs)
+    const outcome = await this.waitForDispatch(
+      dispatchId,
+      waitMs,
+      'return-pending',
+      toolCtx.signal,
+      () => {
+        if (isToolTimeoutAbort(toolCtx.signal)) return
+        if (dispatched.runId) {
+          void this.deps.ctx.agent.cancelRun(dispatched.runId).catch(() => undefined)
+        }
+        void this.finalizeDispatchWithoutRun(dispatchId, 'cancelled', { error: '上级路由已取消' })
+      }
+    )
+
+    const downgradedByTimeout =
+      outcome.timedOut || (outcome.aborted && isToolTimeoutAbort(toolCtx.signal))
+    if (downgradedByTimeout && outcome.env && !isTerminalDispatchStatus(outcome.env.status)) {
+      outcome.env.deliverBackToRouter = true
+      outcome.env.updatedAt = Date.now()
+      await this.deps.store.upsertDispatch(outcome.env)
+      return {
+        ok: true,
+        status: 'running-async',
+        dispatchId,
+        targetRouterId: targetRouter.id,
+        targetSessionId: dispatched.sessionId,
+      }
+    }
+
+    const finalEnv = outcome.env
+    return {
+      ok: finalEnv?.status === 'completed',
+      status: finalEnv?.status ?? 'error',
+      dispatchId,
+      targetRouterId: targetRouter.id,
+      targetSessionId: dispatched.sessionId,
+      resultText: finalEnv?.resultText,
+      error: finalEnv?.error,
+    }
+  }
+
+  async reportFromWorker(input: {
+    sessionId: string
+    routerId?: string
+    correlationId?: string
+    traceId?: string
+    trustLevel?: RouterTrustLevel
+    summary: string
+    content: string
+    urgent?: boolean
+  }): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+    let targetRouterId = input.routerId
+    let targetRouterSessionId: string | undefined
+    if (input.correlationId) {
+      const dispatches = await this.deps.store.listDispatches({ limit: 200 })
+      const matched = dispatches.find(
+        (d) =>
+          d.correlationId === input.correlationId &&
+          d.targetKind === 'session' &&
+          d.targetId === input.sessionId
+      )
+      if (matched) {
+        targetRouterId ??= matched.fromRouterId
+        targetRouterSessionId = matched.fromRouterSessionId || undefined
+      }
+    }
+    if (!targetRouterId) {
+      return { ok: false, error: '当前会话未关联任何父路由 Agent' }
+    }
+    const msg = await this.deps.store.pushMailbox({
+      routerId: targetRouterId,
+      routerSessionId: targetRouterSessionId,
+      fromKind: 'worker',
+      fromId: input.sessionId,
+      correlationId: input.correlationId,
+      traceId: input.traceId,
+      trustLevel: input.trustLevel ?? 'trusted-user',
+      summary: input.summary,
+      content: input.content,
+    })
+    if (input.urgent) {
+      this.deps.scheduleMailboxWakeup(targetRouterId, targetRouterSessionId)
+    }
+    return { ok: true, messageId: msg.id }
+  }
+}

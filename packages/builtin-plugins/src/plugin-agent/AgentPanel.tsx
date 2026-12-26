@@ -23,11 +23,11 @@ import {
   Sparkles,
   Square,
   Trash2,
-  Wrench,
   X,
 } from 'lucide-react'
 import {
   BUILTIN_ACP_AGENT_IDS,
+  DEFAULT_SEARCH_ROUTER_ID,
   LLM_API_PROTOCOL_OPTIONS,
   REASONING_EFFORT_OPTIONS,
   THIRD_PARTY_PROVIDER_PRESETS,
@@ -36,6 +36,7 @@ import {
   type AgentApprovalDecision,
   type AgentApprovalPolicy,
   type AgentApprovalRequest,
+  type AgentCommEnvelope,
   type AgentConfig,
   type AgentEvent,
   type AgentExternalRuntimeConfig,
@@ -43,10 +44,8 @@ import {
   type AgentOverlayContext,
   type AgentRoleBinding,
   type AgentSessionDetail,
-  type AgentSessionMessage,
   type AgentSessionMeta,
   type AgentStatusSummary,
-  type AgentToolCallRecord,
   type AgentWorkspace,
   type DeckConfig,
   type DeckState,
@@ -58,12 +57,21 @@ import {
   type MergedDeskConfig,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
+  type RouterAgentConfig,
+  type RouterStatusSummary,
+  type RouterWorkspaceScopeMode,
   type ToolRiskLevel,
+  type TriggerInstanceConfig,
+  type TriggerInstanceStatus,
+  type TriggerProbeResult,
+  type TriggerProviderSpec,
   type WindowManagerState,
 } from '@superagent/shared'
 import { motionClass } from '../motion'
 import { ComposerModelPicker, type ComposerTarget } from './ComposerModelPicker'
 import { WorkspaceSidebar } from './WorkspaceSidebar'
+import { ConversationStream, type StreamingDraft } from './ConversationStream'
+import { applyAgentEventToBlocks } from './conversation-model'
 
 export interface AgentPanelRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -81,17 +89,6 @@ export interface AgentPanelProps {
   onClose: () => void
 }
 
-interface StreamingDraft {
-  runId: string
-  sessionId: string
-  runtimeId: string
-  text: string
-  reasoning: string
-  toolCalls: AgentToolCallRecord[]
-  error?: string
-  fallbackRuntimeId?: string
-}
-
 const STARTER_PROMPTS = [
   '列出当前打开的窗口与所在屏幕',
   '帮我创建一个剪贴板代码收藏挂件',
@@ -103,6 +100,32 @@ const RISK_META: Record<ToolRiskLevel, { label: string; tone: string }> = {
   read: { label: '只读', tone: 'desk-chip-success' },
   mutate: { label: '变更', tone: '' },
   dangerous: { label: '危险', tone: 'desk-chip-danger' },
+}
+
+// 模块级模型列表缓存：跨 overlay 重挂载与设置页切换保留，避免重复拉起 ACP 进程探测
+const providerModelsCache = new Map<string, ProviderModelsResponse>()
+
+function makeModelsCacheKey(
+  providerKind: 'llm' | 'acp',
+  providerId: string,
+  modelId?: string
+): string {
+  return `${providerKind}:${providerId}:${modelId || ''}`
+}
+
+function encodeRouterRuntime(runtime?: RouterAgentConfig['runtime']): string {
+  if (!runtime) return ''
+  if (runtime.providerKind === 'acp') {
+    const id = runtime.providerId || runtime.runtimeId
+    return id && id !== 'builtin' ? `acp:${id}` : ''
+  }
+  if (runtime.runtimeId && runtime.runtimeId !== 'builtin') {
+    return `acp:${runtime.runtimeId}`
+  }
+  if (runtime.providerId) {
+    return `llm:${runtime.providerId}`
+  }
+  return ''
 }
 
 const SOURCE_LABELS: Record<'builtin' | 'plugin' | 'mcp' | 'acp', string> = {
@@ -118,14 +141,6 @@ const POLICY_OPTIONS: Array<{ id: AgentApprovalPolicy; label: string; desc: stri
   { id: 'trusted', label: '信任', desc: '变更自动放行，危险始终确认' },
 ]
 
-function formatShortTime(ts: number): string {
-  try {
-    return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-  } catch {
-    return ''
-  }
-}
-
 function formatJson(value: unknown): string {
   if (typeof value === 'string') return value
   try {
@@ -133,251 +148,6 @@ function formatJson(value: unknown): string {
   } catch {
     return String(value)
   }
-}
-
-function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[] {
-  const tokens = line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
-  return tokens.map((tok, i) => {
-    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-      return <strong key={`${keyPrefix}-b-${i}`}>{tok.slice(2, -2)}</strong>
-    }
-    if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
-      return (
-        <code
-          key={`${keyPrefix}-c-${i}`}
-          className="px-1 py-0.5 rounded font-mono text-[11px]"
-          style={{ background: 'var(--desk-bg-control)' }}
-        >
-          {tok.slice(1, -1)}
-        </code>
-      )
-    }
-    return <React.Fragment key={`${keyPrefix}-t-${i}`}>{tok}</React.Fragment>
-  })
-}
-
-const SafeMarkdown: React.FC<{ content: string }> = ({ content }) => {
-  const blocks = useMemo(() => {
-    const segments: Array<{ kind: 'text' | 'code'; lang?: string; body: string }> = []
-    const fenceRe = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g
-    let lastIndex = 0
-    let match: RegExpExecArray | null
-    while ((match = fenceRe.exec(content))) {
-      if (match.index > lastIndex) {
-        segments.push({ kind: 'text', body: content.slice(lastIndex, match.index) })
-      }
-      segments.push({ kind: 'code', lang: match[1] || '', body: match[2].replace(/\n$/, '') })
-      lastIndex = match.index + match[0].length
-    }
-    if (lastIndex < content.length) {
-      segments.push({ kind: 'text', body: content.slice(lastIndex) })
-    }
-    return segments
-  }, [content])
-
-  return (
-    <div className="flex flex-col gap-1.5 text-[12.5px] leading-relaxed break-words">
-      {blocks.map((seg, idx) => {
-        if (seg.kind === 'code') {
-          return (
-            <pre
-              key={`code-${idx}`}
-              className="rounded-lg p-2.5 overflow-x-auto font-mono text-[11px] leading-snug"
-              style={{
-                background: 'var(--desk-bg-control)',
-                border: '1px solid var(--desk-separator)',
-              }}
-            >
-              {seg.lang && (
-                <div className="text-[10px] mb-1 opacity-60 uppercase tracking-wider">{seg.lang}</div>
-              )}
-              <code>{seg.body}</code>
-            </pre>
-          )
-        }
-        const lines = seg.body.split('\n')
-        return (
-          <div key={`txt-${idx}`} className="flex flex-col gap-1">
-            {lines.map((line, li) => {
-              if (!line.trim()) return <div key={`sp-${li}`} className="h-1" />
-              if (/^\s*[-*]\s+/.test(line)) {
-                return (
-                  <div key={`li-${li}`} className="flex gap-1.5 pl-1">
-                    <span style={{ color: 'var(--desk-accent)' }}>•</span>
-                    <span className="flex-1">{renderInlineMarkdown(line.replace(/^\s*[-*]\s+/, ''), `li-${idx}-${li}`)}</span>
-                  </div>
-                )
-              }
-              return <div key={`p-${li}`}>{renderInlineMarkdown(line, `p-${idx}-${li}`)}</div>
-            })}
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-const ToolCallCard: React.FC<{ call: AgentToolCallRecord }> = ({ call }) => {
-  const [expanded, setExpanded] = useState(false)
-  const riskMeta = RISK_META[call.risk] ?? RISK_META.mutate
-  const statusColor =
-    call.status === 'ok'
-      ? 'var(--desk-success)'
-      : call.status === 'error' || call.status === 'denied' || call.status === 'cancelled'
-        ? 'var(--desk-danger)'
-        : 'var(--desk-accent)'
-
-  return (
-    <div
-      className="rounded-lg overflow-hidden text-[11.5px]"
-      style={{
-        background: 'var(--desk-bg-control)',
-        border: '1px solid var(--desk-separator)',
-      }}
-    >
-      <button
-        onClick={() => setExpanded((v) => !v)}
-        className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left cursor-pointer hover:opacity-90"
-      >
-        {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-        <Wrench size={12} style={{ color: statusColor }} className="shrink-0" />
-        <span className="font-mono font-medium truncate">{call.name}</span>
-        <span className="desk-chip shrink-0">{SOURCE_LABELS[call.source] ?? call.source}</span>
-        <span className={`desk-chip shrink-0 ${riskMeta.tone}`}>{riskMeta.label}</span>
-        {call.truncated && <span className="desk-chip shrink-0">已截断</span>}
-        <span className="flex-1" />
-        {call.status === 'running' && <Loader2 size={12} className="animate-spin shrink-0" />}
-        <span className="text-[10.5px] tabular-nums shrink-0" style={{ color: statusColor }}>
-          {call.status === 'ok'
-            ? call.durationMs !== undefined
-              ? `${call.durationMs}ms`
-              : '完成'
-            : call.status === 'waiting-approval'
-              ? '待审批'
-              : call.status === 'running'
-                ? '执行中'
-                : call.status === 'denied'
-                  ? '已拒绝'
-                  : call.status === 'cancelled'
-                    ? '已取消'
-                    : call.status === 'error'
-                      ? '失败'
-                      : '准备中'}
-        </span>
-      </button>
-
-      {call.progressMessages && call.progressMessages.length > 0 && !expanded && (
-        <div
-          className="px-3 pb-1.5 text-[10.5px] truncate"
-          style={{ color: 'var(--desk-text-secondary)' }}
-        >
-          {call.progressMessages[call.progressMessages.length - 1]}
-        </div>
-      )}
-
-      {expanded && (
-        <div
-          className="px-3 py-2 flex flex-col gap-2 text-[11px]"
-          style={{ borderTop: '1px solid var(--desk-separator)' }}
-        >
-          <div>
-            <div className="text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
-              参数
-            </div>
-            <pre className="p-2 rounded overflow-x-auto font-mono max-h-32" style={{ background: 'var(--desk-bg-control)' }}>
-              {formatJson(call.args)}
-            </pre>
-          </div>
-          {call.progressMessages && call.progressMessages.length > 0 && (
-            <div>
-              <div className="text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
-                进度
-              </div>
-              <div className="flex flex-col gap-0.5 font-mono text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                {call.progressMessages.map((line, i) => (
-                  <div key={i}>{line}</div>
-                ))}
-              </div>
-            </div>
-          )}
-          {(call.result !== undefined || call.error) && (
-            <div>
-              <div className="text-[10px] mb-0.5" style={{ color: call.error ? 'var(--desk-danger)' : 'var(--desk-text-secondary)' }}>
-                {call.error ? '错误' : '结果'}
-              </div>
-              <pre
-                className="p-2 rounded overflow-x-auto font-mono max-h-48"
-                style={{ background: call.error ? 'var(--desk-danger-soft)' : 'var(--desk-bg-control)' }}
-              >
-                {call.error ? call.error : formatJson(call.result)}
-              </pre>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
-const ReasoningBlock: React.FC<{ text: string; defaultOpen?: boolean }> = ({ text, defaultOpen = false }) => {
-  const [open, setOpen] = useState(defaultOpen)
-  if (!text.trim()) return null
-  return (
-    <div
-      className="rounded-lg overflow-hidden text-[11px]"
-      style={{
-        background: 'var(--desk-bg-control)',
-        border: '1px solid var(--desk-separator)',
-      }}
-    >
-      <button
-        onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center gap-1.5 px-2.5 py-1 cursor-pointer"
-        style={{ color: 'var(--desk-text-secondary)' }}
-      >
-        {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-        <Brain size={11} />
-        <span>思考过程</span>
-      </button>
-      {open && (
-        <div
-          className="px-3 pb-2 whitespace-pre-wrap break-words leading-relaxed"
-          style={{ color: 'var(--desk-text-secondary)' }}
-        >
-          {text}
-        </div>
-      )}
-    </div>
-  )
-}
-
-const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
-  const [open, setOpen] = useState(false)
-  return (
-    <div className="my-1">
-      <button
-        onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center gap-2 text-[10.5px] py-1 cursor-pointer"
-        style={{ color: 'var(--desk-text-secondary)' }}
-      >
-        <span className="flex-1 h-px" style={{ background: 'var(--desk-separator)' }} />
-        <span>{open ? '收起历史摘要检查点' : '已自动压缩较早对话（点击查看摘要）'}</span>
-        <span className="flex-1 h-px" style={{ background: 'var(--desk-separator)' }} />
-      </button>
-      {open && (
-        <div
-          className="mt-1 p-2.5 rounded-lg text-[11px] whitespace-pre-wrap"
-          style={{
-            background: 'var(--desk-bg-control)',
-            color: 'var(--desk-text-secondary)',
-            border: '1px solid var(--desk-separator)',
-          }}
-        >
-          {msg.content}
-        </div>
-      )}
-    </div>
-  )
 }
 
 /**
@@ -514,11 +284,58 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [loadingSearchModels, setLoadingSearchModels] = useState(false)
   const [agentSavedMsg, setAgentSavedMsg] = useState('')
 
+  // 路由 Agent 与触发器管理状态
+  const [routers, setRouters] = useState<RouterAgentConfig[]>([])
+  const [triggerProviders, setTriggerProviders] = useState<TriggerProviderSpec[]>([])
+  const [triggers, setTriggers] = useState<
+    Array<TriggerInstanceConfig & { runtime?: TriggerInstanceStatus }>
+  >([])
+  const [routerStatus, setRouterStatus] = useState<RouterStatusSummary | null>(null)
+  const [routerDispatches, setRouterDispatches] = useState<AgentCommEnvelope[]>([])
+  const [selectedRouterId, setSelectedRouterId] = useState<string>(DEFAULT_SEARCH_ROUTER_ID)
+  const [routerMsg, setRouterMsg] = useState('')
+  const [showDispatchHistory, setShowDispatchHistory] = useState(false)
+  const [probeResults, setProbeResults] = useState<Record<string, TriggerProbeResult>>({})
+  const [routerDraft, setRouterDraft] = useState<{
+    id?: string
+    name: string
+    description: string
+    enabled: boolean
+    priority: number
+    providerEncoded: string
+    modelId: string
+    reasoningEffort: string
+    scopeMode: RouterWorkspaceScopeMode
+    scopeTargets: string
+    allowCreateWorkspace: boolean
+    sessionStrategy: 'persistent' | 'per-trigger' | 'per-correlation'
+    toolAllow: string
+    systemPrompt: string
+  } | null>(null)
+  const [routerDraftModels, setRouterDraftModels] = useState<ProviderModelsResponse | null>(null)
+  const [loadingRouterDraftModels, setLoadingRouterDraftModels] = useState(false)
+  const routerDraftModelsSeqRef = useRef(0)
+  const [triggerDraft, setTriggerDraft] = useState<{
+    providerType: string
+    name: string
+    events: string[]
+    workspaceId: string
+    repoPath: string
+    owner: string
+    repo: string
+    authMode: 'gh-cli' | 'token-env' | 'anonymous'
+    tokenEnvVar: string
+    pollIntervalMs: number
+    customConfigJson: string
+  } | null>(null)
+
   const [input, setInput] = useState('')
   const [draft, setDraft] = useState<StreamingDraft | null>(null)
   const [errorBanner, setErrorBanner] = useState<{ message: string; fallbackRuntimeId?: string } | null>(null)
 
   const activeSessionIdRef = useRef<string | null>(null)
+  const activeSessionRef = useRef<AgentSessionDetail | null>(null)
+  const agentConfigRef = useRef<AgentConfig | null>(null)
   const autoSentContextKeyRef = useRef<string | null>(null)
   const userOverrodeSearchRoleRef = useRef(false)
   const userSelectedTargetRef = useRef(false)
@@ -535,6 +352,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   activeSessionIdRef.current = activeSessionId
+  activeSessionRef.current = activeSession
+  agentConfigRef.current = agentConfig
   activeProviderIdRef.current = activeProviderId
   activeProviderModelRef.current = activeProviderModel
   composerTargetRef.current = composerTarget
@@ -674,19 +493,46 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (Array.isArray(mems)) setMemories(mems)
   }, [rpc, isSearchRoleSession])
 
+  const refreshRouters = useCallback(async () => {
+    const [rList, pList, tList, rSt, dList] = await Promise.all([
+      rpc.invoke<RouterAgentConfig[]>('router.list').catch(() => []),
+      rpc.invoke<TriggerProviderSpec[]>('router.listTriggerProviders').catch(() => []),
+      rpc
+        .invoke<Array<TriggerInstanceConfig & { runtime?: TriggerInstanceStatus }>>(
+          'router.listTriggers'
+        )
+        .catch(() => []),
+      rpc.invoke<RouterStatusSummary>('router.getStatus').catch(() => null),
+      rpc.invoke<AgentCommEnvelope[]>('router.listDispatches', { limit: 50 }).catch(() => []),
+    ])
+    if (Array.isArray(rList)) {
+      setRouters(rList)
+      if (rList.length > 0 && !rList.some((r) => r.id === selectedRouterId)) {
+        setSelectedRouterId(rList[0].id)
+      }
+    }
+    if (Array.isArray(pList)) setTriggerProviders(pList)
+    if (Array.isArray(tList)) setTriggers(tList)
+    if (rSt) setRouterStatus(rSt)
+    if (Array.isArray(dList)) setRouterDispatches(dList)
+  }, [rpc, selectedRouterId])
+
   useEffect(() => {
     let cancelled = false
     void (async () => {
-      const [list] = await Promise.all([refreshSessions(), refreshMeta()])
+      const [list] = await Promise.all([refreshSessions(), refreshMeta(), refreshRouters()])
       if (cancelled) return
-      if (list.length > 0 && !activeSessionIdRef.current) {
-        await loadSession(list[0].id)
+      const skipAutoSelect =
+        initialContext?.role === 'search' && Boolean(initialContext.autoSend)
+      if (!skipAutoSelect && list.length > 0 && !activeSessionIdRef.current) {
+        const preferred = list.find((s) => s.sessionKind !== 'router') ?? list[0]
+        await loadSession(preferred.id)
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [refreshSessions, refreshMeta, loadSession])
+  }, [refreshSessions, refreshMeta, refreshRouters, loadSession, initialContext?.role, initialContext?.autoSend])
 
   useEffect(() => {
     const unsubs = [
@@ -704,6 +550,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setActiveProviderId(p.id)
           setActiveProviderModel(p.model)
         }
+      }),
+      rpc.on<AgentConfig>('agent:config-changed', (cfg) => {
+        if (cfg) setAgentConfig(cfg)
+      }),
+      rpc.on('config:patch-changed', () => {
+        void refreshMeta()
+      }),
+      rpc.on('router:updated', () => {
+        void refreshRouters()
+      }),
+      rpc.on<RouterStatusSummary>('router:status', (st) => {
+        if (st) setRouterStatus(st)
       }),
       rpc.on<AgentEvent>('agent:event', (ev) => {
         if (!ev) return
@@ -729,78 +587,33 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               runId: ev.runId,
               sessionId: ev.sessionId,
               runtimeId: ev.runtimeId,
-              text: '',
-              reasoning: '',
-              toolCalls: [],
+              startedAt: ev.ts,
+              blocks: [],
             })
             break
           case 'text-delta':
-            setDraft((cur) =>
-              cur && cur.runId === ev.runId
-                ? { ...cur, text: cur.text + ev.delta }
-                : {
-                    runId: ev.runId,
-                    sessionId: ev.sessionId,
-                    runtimeId:
-                      composerTargetRef.current.providerKind === 'acp'
-                        ? composerTargetRef.current.providerId
-                        : 'builtin',
-                    text: ev.delta,
-                    reasoning: '',
-                    toolCalls: [],
-                  }
-            )
-            break
           case 'reasoning-delta':
-            setDraft((cur) =>
-              cur && cur.runId === ev.runId
-                ? { ...cur, reasoning: cur.reasoning + ev.delta }
-                : cur
-            )
-            break
           case 'tool-call':
-            setDraft((cur) => {
-              if (!cur || cur.runId !== ev.runId) return cur
-              const next = [...cur.toolCalls]
-              const idx = next.findIndex((t) => t.id === ev.toolCall.id)
-              if (idx >= 0) next[idx] = ev.toolCall
-              else next.push(ev.toolCall)
-              return { ...cur, toolCalls: next }
-            })
-            break
           case 'tool-progress':
-            setDraft((cur) => {
-              if (!cur || cur.runId !== ev.runId) return cur
-              return {
-                ...cur,
-                toolCalls: cur.toolCalls.map((t) =>
-                  t.id === ev.toolCallId
-                    ? { ...t, progressMessages: [...(t.progressMessages ?? []), ev.message] }
-                    : t
-                ),
-              }
-            })
-            break
           case 'tool-result':
             setDraft((cur) => {
-              if (!cur || cur.runId !== ev.runId) return cur
-              return {
-                ...cur,
-                toolCalls: cur.toolCalls.map((t) =>
-                  t.id === ev.toolCallId
-                    ? {
-                        ...t,
-                        status: ev.ok ? 'ok' : ev.error?.includes('拒绝') ? 'denied' : 'error',
-                        result: ev.result,
-                        error: ev.error,
-                        truncated: ev.truncated,
-                        durationMs: ev.durationMs,
-                      }
-                    : t
-                ),
+              if (cur && cur.runId === ev.runId) {
+                return { ...cur, blocks: applyAgentEventToBlocks(cur.blocks, ev) }
               }
+              if (ev.type === 'text-delta' || ev.type === 'reasoning-delta' || ev.type === 'tool-call') {
+                return {
+                  runId: ev.runId,
+                  sessionId: ev.sessionId,
+                  runtimeId:
+                    composerTargetRef.current.providerKind === 'acp'
+                      ? composerTargetRef.current.providerId
+                      : 'builtin',
+                  startedAt: ev.ts,
+                  blocks: applyAgentEventToBlocks([], ev),
+                }
+              }
+              return cur
             })
-            void loadSession(ev.sessionId)
             break
           case 'run-done':
             setDraft(null)
@@ -826,7 +639,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return () => {
       for (const u of unsubs) u()
     }
-  }, [rpc, loadSession, refreshSessions])
+  }, [rpc, loadSession, refreshSessions, refreshRouters, refreshMeta])
+
+  useEffect(() => {
+    if (rightTab === 'settings') {
+      void refreshMeta()
+      void refreshRouters()
+    }
+  }, [rightTab, refreshMeta, refreshRouters])
 
   const sendPrompt = useCallback(
     async (text: string, opts?: { forceNewSession?: boolean; runtimeId?: string }) => {
@@ -838,8 +658,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       const target = composerTargetRef.current
       const sessionRuntimeId =
         opts?.runtimeId ?? (target.providerKind === 'acp' ? target.providerId : 'builtin')
+      const configuredSearchRouterId = agentConfigRef.current?.agents?.searchAgent?.routerId
+      const searchUsesRouter = useSearchRole && configuredSearchRouterId !== ''
       let targetSessionId = opts?.forceNewSession ? undefined : activeSessionIdRef.current ?? undefined
-      if (!targetSessionId) {
+      // P0-1：搜索态绑定路由时不预建普通孤儿会话，由后端返回真实路由 sessionId
+      if (searchUsesRouter) {
+        targetSessionId =
+          !opts?.forceNewSession && activeSessionRef.current?.sessionKind === 'router'
+            ? activeSessionRef.current.id
+            : undefined
+      } else if (!targetSessionId) {
         const created = await rpc
           .invoke<AgentSessionDetail>('agent.createSession', {
             runtimeId: useSearchRole ? 'builtin' : sessionRuntimeId,
@@ -926,7 +754,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ block: 'end' })
-  }, [activeSession?.messages.length, draft?.text, draft?.toolCalls.length, pendingApprovals.length])
+  }, [activeSession?.messages.length, draft?.blocks, pendingApprovals.length])
 
   // 将输入框高度平滑自适应在 44px 到 160px 之间
   useEffect(() => {
@@ -1337,6 +1165,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       refresh = false,
       silent = false
     ): Promise<ProviderModelsResponse | null> => {
+      const cacheKey = makeModelsCacheKey(binding.providerKind, binding.providerId, binding.modelId)
+      const baseKey = makeModelsCacheKey(binding.providerKind, binding.providerId)
+      if (!refresh) {
+        const cached =
+          providerModelsCache.get(cacheKey) ?? providerModelsCache.get(baseKey)
+        if (cached && cached.models.length > 0) {
+          setSearchAgentModels(cached)
+          if (providerModelsCache.has(cacheKey)) {
+            return cached
+          }
+        }
+      }
       const seq = ++searchModelsSeqRef.current
       if (!silent) setLoadingSearchModels(true)
       try {
@@ -1351,8 +1191,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           }
         )
         if (seq !== searchModelsSeqRef.current) return null
-        setSearchAgentModels(res ?? { models: [], source: 'catalog' })
-        return res ?? null
+        const finalRes = res ?? { models: [], source: 'catalog' as const }
+        if (finalRes.models.length > 0) {
+          providerModelsCache.set(cacheKey, finalRes)
+          providerModelsCache.set(baseKey, finalRes)
+        }
+        setSearchAgentModels(finalRes)
+        return finalRes
       } catch (err) {
         if (seq !== searchModelsSeqRef.current) return null
         const fallback: ProviderModelsResponse = {
@@ -1369,17 +1214,89 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [rpc]
   )
 
+  const loadModelsForRouterDraft = useCallback(
+    async (
+      encoded: string,
+      modelId?: string,
+      refresh = false,
+      silent = false
+    ): Promise<ProviderModelsResponse | null> => {
+      if (!encoded) {
+        routerDraftModelsSeqRef.current += 1
+        setRouterDraftModels(null)
+        return null
+      }
+      const sep = encoded.indexOf(':')
+      if (sep <= 0) return null
+      const kind = encoded.slice(0, sep) as 'llm' | 'acp'
+      const id = encoded.slice(sep + 1)
+      const cacheKey = makeModelsCacheKey(kind, id, modelId)
+      const baseKey = makeModelsCacheKey(kind, id)
+      if (!refresh) {
+        const cached =
+          providerModelsCache.get(cacheKey) ?? providerModelsCache.get(baseKey)
+        if (cached && cached.models.length > 0) {
+          setRouterDraftModels(cached)
+          if (providerModelsCache.has(cacheKey)) return cached
+        }
+      }
+      const seq = ++routerDraftModelsSeqRef.current
+      if (!silent) setLoadingRouterDraftModels(true)
+      try {
+        const res = await rpc.invoke<ProviderModelsResponse>(
+          'agent.listModelsForProvider',
+          kind,
+          id,
+          {
+            ...(refresh ? { refresh: true } : {}),
+            ...(modelId ? { modelId } : {}),
+          }
+        )
+        if (seq !== routerDraftModelsSeqRef.current) return null
+        const finalRes = res ?? { models: [], source: 'catalog' as const }
+        if (finalRes.models.length > 0) {
+          providerModelsCache.set(cacheKey, finalRes)
+          providerModelsCache.set(baseKey, finalRes)
+        }
+        setRouterDraftModels(finalRes)
+        return finalRes
+      } catch (err) {
+        if (seq !== routerDraftModelsSeqRef.current) return null
+        const fallback: ProviderModelsResponse = {
+          models: [],
+          source: 'catalog',
+          error: err instanceof Error ? err.message : String(err),
+        }
+        setRouterDraftModels(fallback)
+        return fallback
+      } finally {
+        if (!silent && seq === routerDraftModelsSeqRef.current) setLoadingRouterDraftModels(false)
+      }
+    },
+    [rpc]
+  )
+
   const searchAgentBinding = agentConfig?.agents?.searchAgent ?? null
 
   useEffect(() => {
     if (rightTab !== 'settings' || settingsTab !== 'agents' || !searchAgentBinding?.providerId) {
-      lastLoadedSearchBindingKeyRef.current = null
       return
     }
-    const key = `${searchAgentBinding.providerKind}:${searchAgentBinding.providerId}:${searchAgentBinding.modelId}`
+    const key = makeModelsCacheKey(
+      searchAgentBinding.providerKind,
+      searchAgentBinding.providerId,
+      searchAgentBinding.modelId
+    )
+    const cached = providerModelsCache.get(key)
+    if (cached) {
+      setSearchAgentModels(cached)
+      lastLoadedSearchBindingKeyRef.current = key
+      return
+    }
     if (lastLoadedSearchBindingKeyRef.current === key) return
     lastLoadedSearchBindingKeyRef.current = key
-    void loadModelsForSearchBinding(searchAgentBinding, false)
+    // 已保存模型时静默拉取列表，避免每次进入设置页闪现“正在加载模型...”
+    void loadModelsForSearchBinding(searchAgentBinding, false, Boolean(searchAgentBinding.modelId))
   }, [
     rightTab,
     settingsTab,
@@ -1390,6 +1307,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   ])
 
   const handleChangeSearchProvider = async (encoded: string) => {
+    const keepRouterId =
+      searchAgentBinding?.routerId !== undefined
+        ? { routerId: searchAgentBinding.routerId }
+        : {}
     if (!encoded) {
       searchModelsSeqRef.current += 1
       lastLoadedSearchBindingKeyRef.current = null
@@ -1412,7 +1333,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       modelId: fallbackModel,
       // 选项 ID 因提供商而异（ACP 智能体会自行上报），因此先从默认值开始。
       reasoningEffort: 'default',
+      ...keepRouterId,
     }
+    // 立即持久化提供商切换，避免在等待 ACP 探测期间切换标签/关窗导致丢失
+    lastLoadedSearchBindingKeyRef.current = makeModelsCacheKey(
+      nextBinding.providerKind,
+      nextBinding.providerId,
+      nextBinding.modelId
+    )
+    const immediateUpdated = await rpc
+      .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: nextBinding } })
+      .catch(() => null)
+    if (immediateUpdated) {
+      setAgentConfig(immediateUpdated)
+      if (isSearchRoleSession()) {
+        setComposerTarget(nextBinding)
+        setReasoningEffort(nextBinding.reasoningEffort ?? 'default')
+      }
+      setAgentSavedMsg('已保存搜索智能体配置')
+      setTimeout(() => setAgentSavedMsg(''), 2000)
+    }
+
     const res = await loadModelsForSearchBinding(nextBinding, false)
     if (res === null) return
     const resolvedModel =
@@ -1421,23 +1362,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           ? fallbackModel
           : res.models[0].id
         : fallbackModel
-    const finalBinding: AgentRoleBinding = { ...nextBinding, modelId: resolvedModel }
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: finalBinding } })
-      .catch(() => null)
-    if (updated) {
-      lastLoadedSearchBindingKeyRef.current = `${finalBinding.providerKind}:${finalBinding.providerId}:${finalBinding.modelId}`
-      setAgentConfig(updated)
-      if (isSearchRoleSession()) {
-        setComposerTarget(finalBinding)
-        setReasoningEffort(finalBinding.reasoningEffort ?? 'default')
-      }
-      if (resolvedModel !== fallbackModel) {
+    if (resolvedModel !== fallbackModel) {
+      const finalBinding: AgentRoleBinding = { ...nextBinding, modelId: resolvedModel }
+      const updated = await rpc
+        .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: finalBinding } })
+        .catch(() => null)
+      if (updated) {
+        lastLoadedSearchBindingKeyRef.current = makeModelsCacheKey(
+          finalBinding.providerKind,
+          finalBinding.providerId,
+          finalBinding.modelId
+        )
+        setAgentConfig(updated)
+        if (isSearchRoleSession()) {
+          setComposerTarget(finalBinding)
+          setReasoningEffort(finalBinding.reasoningEffort ?? 'default')
+        }
         // 思考等级列表跟随模型变化，首次获取的是回退模型的列表。
         void loadModelsForSearchBinding(finalBinding, false, true)
+        setAgentSavedMsg('已保存搜索智能体配置')
+        setTimeout(() => setAgentSavedMsg(''), 2000)
       }
-      setAgentSavedMsg('已保存搜索智能体配置')
-      setTimeout(() => setAgentSavedMsg(''), 2000)
     }
   }
 
@@ -1486,6 +1431,177 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (isSearchRoleSession()) setReasoningEffort(reasoningEffort)
       setAgentSavedMsg('已保存搜索智能体配置')
       setTimeout(() => setAgentSavedMsg(''), 2000)
+    }
+  }
+
+  const handleChangeSearchRouter = async (routerId: string) => {
+    const baseBinding: AgentRoleBinding = searchAgentBinding ?? {
+      providerKind: 'llm',
+      providerId: activeProviderId || 'mock-demo',
+      modelId: activeProviderModel || 'superagent-demo-v1',
+    }
+    const updated = await rpc
+      .invoke<AgentConfig>('agent.updateConfig', {
+        agents: { searchAgent: { ...baseBinding, routerId } },
+      })
+      .catch(() => null)
+    if (updated) {
+      setAgentConfig(updated)
+      setAgentSavedMsg('已保存搜索路由绑定')
+      setTimeout(() => setAgentSavedMsg(''), 2000)
+    }
+  }
+
+  const handleSaveRouterDraft = async () => {
+    if (!routerDraft || !routerDraft.name.trim()) return
+    const existing = routerDraft.id
+      ? routers.find((r) => r.id === routerDraft.id)
+      : undefined
+    const listTargets = routerDraft.scopeTargets
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    // P1-5：保留既有高级 scope 字段（allowedRootPaths / delegateToRouterIds / tagMatch / includeUngrouped），并清理互斥目标字段
+    const scope: RouterAgentConfig['scope'] = {
+      ...(existing?.scope ?? {}),
+      mode: routerDraft.scopeMode,
+      allowCreateWorkspace: routerDraft.allowCreateWorkspace,
+      includeUngrouped:
+        routerDraft.scopeMode === 'all'
+          ? true
+          : (existing?.scope.includeUngrouped ?? false),
+    }
+    if (routerDraft.scopeMode === 'explicit') {
+      scope.workspaceIds = listTargets
+      delete scope.tags
+      delete scope.tagMatch
+      delete scope.pathPatterns
+    } else if (routerDraft.scopeMode === 'tags') {
+      scope.tags = listTargets
+      scope.tagMatch = existing?.scope.tagMatch ?? 'any'
+      delete scope.workspaceIds
+      delete scope.pathPatterns
+    } else if (routerDraft.scopeMode === 'path-glob') {
+      scope.pathPatterns = listTargets
+      delete scope.workspaceIds
+      delete scope.tags
+      delete scope.tagMatch
+    } else {
+      delete scope.workspaceIds
+      delete scope.tags
+      delete scope.tagMatch
+      delete scope.pathPatterns
+    }
+    const toolAllow = routerDraft.toolAllow
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    // P1-5：保留既有高级 toolPolicy 开关（deny / includeDesktopTools / includePluginTools / includeMcpTools）
+    let runtime: RouterAgentConfig['runtime'] = { runtimeId: 'builtin' }
+    if (routerDraft.providerEncoded) {
+      const sep = routerDraft.providerEncoded.indexOf(':')
+      if (sep > 0) {
+        const kind = routerDraft.providerEncoded.slice(0, sep) as 'llm' | 'acp'
+        const id = routerDraft.providerEncoded.slice(sep + 1)
+        runtime =
+          kind === 'acp'
+            ? {
+                runtimeId: id,
+                providerKind: 'acp',
+                providerId: id,
+                ...(routerDraft.modelId.trim() ? { modelId: routerDraft.modelId.trim() } : {}),
+                ...(routerDraft.reasoningEffort && routerDraft.reasoningEffort !== 'default'
+                  ? { reasoningEffort: routerDraft.reasoningEffort }
+                  : {}),
+              }
+            : {
+                runtimeId: 'builtin',
+                providerKind: 'llm',
+                providerId: id,
+                ...(routerDraft.modelId.trim() ? { modelId: routerDraft.modelId.trim() } : {}),
+                ...(routerDraft.reasoningEffort && routerDraft.reasoningEffort !== 'default'
+                  ? { reasoningEffort: routerDraft.reasoningEffort }
+                  : {}),
+              }
+      }
+    }
+
+    const payload: Partial<RouterAgentConfig> & { name: string } = {
+      name: routerDraft.name.trim(),
+      description: routerDraft.description.trim() || undefined,
+      enabled: routerDraft.enabled,
+      priority: Number.isFinite(routerDraft.priority) ? routerDraft.priority : 50,
+      runtime,
+      scope,
+      sessionStrategy: routerDraft.sessionStrategy,
+      toolPolicy: {
+        ...(existing?.toolPolicy ?? {}),
+        allow: toolAllow.length > 0 ? toolAllow : ['router.*'],
+        includeDesktopTools: existing?.toolPolicy?.includeDesktopTools ?? false,
+        includePluginTools: existing?.toolPolicy?.includePluginTools ?? false,
+        includeMcpTools: existing?.toolPolicy?.includeMcpTools ?? false,
+      },
+      systemPrompt: routerDraft.systemPrompt,
+    }
+    try {
+      if (routerDraft.id) {
+        await rpc.invoke('router.update', routerDraft.id, payload)
+        setRouterMsg(`已更新路由「${payload.name}」`)
+      } else {
+        const created = await rpc.invoke<RouterAgentConfig>('router.create', payload)
+        if (created?.id) setSelectedRouterId(created.id)
+        setRouterMsg(`已新建路由「${payload.name}」`)
+      }
+      setRouterDraft(null)
+      await refreshRouters()
+    } catch (err) {
+      setRouterMsg(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleSaveTriggerDraft = async () => {
+    if (!triggerDraft || !selectedRouterId || !triggerDraft.name.trim()) return
+    let config: Record<string, unknown> = {}
+    if (triggerDraft.providerType === 'git.local') {
+      config = {
+        ...(triggerDraft.workspaceId.trim() ? { workspaceId: triggerDraft.workspaceId.trim() } : {}),
+        ...(triggerDraft.repoPath.trim() ? { repoPath: triggerDraft.repoPath.trim() } : {}),
+        pollIntervalMs: Math.max(3000, Number(triggerDraft.pollIntervalMs) || 15000),
+      }
+    } else if (triggerDraft.providerType === 'github.repo') {
+      config = {
+        owner: triggerDraft.owner.trim(),
+        repo: triggerDraft.repo.trim(),
+        authMode: triggerDraft.authMode,
+        tokenEnvVar: triggerDraft.tokenEnvVar.trim() || 'GITHUB_TOKEN',
+        pollIntervalMs:
+          triggerDraft.authMode === 'anonymous'
+            ? Math.max(300000, Number(triggerDraft.pollIntervalMs) || 300000)
+            : Math.max(15000, Number(triggerDraft.pollIntervalMs) || 60000),
+      }
+    } else {
+      try {
+        config = JSON.parse(triggerDraft.customConfigJson || '{}') as Record<string, unknown>
+      } catch {
+        setRouterMsg('触发器自定义配置 JSON 格式无效')
+        return
+      }
+    }
+    try {
+      await rpc.invoke('router.createTrigger', {
+        routerId: selectedRouterId,
+        providerType: triggerDraft.providerType,
+        name: triggerDraft.name.trim(),
+        events: triggerDraft.events,
+        config,
+        enabled: true,
+        ...(triggerDraft.workspaceId.trim() ? { workspaceId: triggerDraft.workspaceId.trim() } : {}),
+      })
+      setTriggerDraft(null)
+      setRouterMsg('已创建并启动触发器')
+      await refreshRouters()
+    } catch (err) {
+      setRouterMsg(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -1702,16 +1818,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               workspaces={workspaces}
               sessions={sessions}
               activeSessionId={activeSessionId}
+              primarySearchRouterSessionId={(() => {
+                const targetId =
+                  searchAgentBinding?.routerId === undefined
+                    ? DEFAULT_SEARCH_ROUTER_ID
+                    : searchAgentBinding.routerId
+                return targetId
+                  ? routers.find((r) => r.id === targetId)?.persistentSessionId
+                  : undefined
+              })()}
               agentStatus={agentStatus}
               pendingApprovalSessionIds={pendingApprovalSessionIds}
               width={sidebarWidth}
               onResizeWidth={handleResizeSidebar}
               onSelectSession={(id) => {
+                const picked = sessions.find((s) => s.id === id)
+                if (picked?.sessionKind !== 'router') {
+                  userOverrodeSearchRoleRef.current = true
+                }
                 setDraft(null)
                 setErrorBanner(null)
                 void loadSession(id)
               }}
-              onCreateSession={(wsId) => void handleCreateSession(wsId)}
+              onCreateSession={(wsId) => {
+                userOverrodeSearchRoleRef.current = true
+                void handleCreateSession(wsId)
+              }}
               onPinSession={(id, pinned) => {
                 void rpc.invoke('agent.pinSession', id, pinned).then(() => refreshSessions())
               }}
@@ -1728,7 +1860,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 void rpc.invoke('agent.deleteSession', id).then(async () => {
                   const rest = await refreshSessions()
                   if (activeSessionId === id) {
-                    if (rest.length > 0) await loadSession(rest[0].id)
+                    const fallback = rest.find((s) => s.sessionKind !== 'router') ?? rest[0]
+                    if (fallback) await loadSession(fallback.id)
                     else {
                       setActiveSessionId(null)
                       setActiveSession(null)
@@ -2176,6 +2309,957 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                               : '内置目录 / 默认值'}
                         </div>
                       )}
+
+                      {/* 搜索入口关联的路由 Agent */}
+                      <div className="desk-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-[200px]">
+                          <div className="text-[12.5px] font-semibold">关联路由 Agent</div>
+                          <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                            控制 Spotlight 搜索提问是否先交给路由 Agent 统筹工作区与触发器
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <select
+                            aria-label="搜索入口关联路由 Agent"
+                            value={
+                              searchAgentBinding?.routerId === undefined
+                                ? DEFAULT_SEARCH_ROUTER_ID
+                                : searchAgentBinding.routerId
+                            }
+                            onChange={(e) => void handleChangeSearchRouter(e.target.value)}
+                            className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[220px]"
+                          >
+                            <option value="">不使用路由（直连模型）</option>
+                            {routers.map((r) => (
+                              <option key={`sr-${r.id}`} value={r.id}>
+                                {r.name}
+                                {!r.enabled ? '（已停用）' : ''}
+                              </option>
+                            ))}
+                          </select>
+                          {(() => {
+                            const boundId =
+                              searchAgentBinding?.routerId === undefined
+                                ? DEFAULT_SEARCH_ROUTER_ID
+                                : searchAgentBinding.routerId
+                            const boundRouter = boundId
+                              ? routers.find((r) => r.id === boundId)
+                              : undefined
+                            if (!boundRouter) return null
+                            return (
+                              <button
+                                type="button"
+                                className="desk-btn desk-btn-sm desk-pressable"
+                                onClick={() => {
+                                  const encoded = encodeRouterRuntime(boundRouter.runtime)
+                                  setSelectedRouterId(boundRouter.id)
+                                  setRouterDraft({
+                                    id: boundRouter.id,
+                                    name: boundRouter.name,
+                                    description: boundRouter.description ?? '',
+                                    enabled: boundRouter.enabled,
+                                    priority: boundRouter.priority,
+                                    providerEncoded: encoded,
+                                    modelId: boundRouter.runtime?.modelId ?? '',
+                                    reasoningEffort: boundRouter.runtime?.reasoningEffort ?? 'default',
+                                    scopeMode: boundRouter.scope.mode,
+                                    scopeTargets: (
+                                      boundRouter.scope.workspaceIds ??
+                                      boundRouter.scope.tags ??
+                                      boundRouter.scope.pathPatterns ??
+                                      []
+                                    ).join(', '),
+                                    allowCreateWorkspace: Boolean(boundRouter.scope.allowCreateWorkspace),
+                                    sessionStrategy: boundRouter.sessionStrategy,
+                                    toolAllow: (boundRouter.toolPolicy?.allow ?? ['router.*']).join(', '),
+                                    systemPrompt: boundRouter.systemPrompt,
+                                  })
+                                  if (encoded) {
+                                    void loadModelsForRouterDraft(
+                                      encoded,
+                                      boundRouter.runtime?.modelId,
+                                      false,
+                                      Boolean(boundRouter.runtime?.modelId)
+                                    )
+                                  } else {
+                                    setRouterDraftModels(null)
+                                  }
+                                }}
+                              >
+                                配置路由供应商
+                              </button>
+                            )
+                          })()}
+                        </div>
+                      </div>
+
+                      {/* 多路由 Agent 与触发器管理 */}
+                      <div className="flex items-center justify-between gap-2 pt-2">
+                        <div>
+                          <div className="font-semibold">路由 Agent 管理</div>
+                          <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                            配置多个带工作区范围隔离的路由 Agent、触发器（git.local / github.repo / 插件）与调度历史
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setShowDispatchHistory((v) => !v)}
+                            className="desk-btn desk-btn-sm desk-pressable"
+                          >
+                            {showDispatchHistory ? '隐藏历史' : `调度历史 (${routerDispatches.length})`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRouterDraft({
+                                name: '',
+                                description: '',
+                                enabled: true,
+                                priority: 50,
+                                providerEncoded: '',
+                                modelId: '',
+                                reasoningEffort: 'default',
+                                scopeMode: 'explicit',
+                                scopeTargets: '',
+                                allowCreateWorkspace: false,
+                                sessionStrategy: 'persistent',
+                                toolAllow: 'router.*',
+                                systemPrompt: '',
+                              })
+                              setRouterDraftModels(null)
+                            }}
+                            className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+                          >
+                            <Plus size={12} /> 新建路由
+                          </button>
+                        </div>
+                      </div>
+
+                      {routerMsg && (
+                        <div className="text-[11px] px-2" style={{ color: 'var(--desk-accent)' }}>
+                          {routerMsg}
+                        </div>
+                      )}
+
+                      <div className="flex flex-col gap-2">
+                        {routers.map((r) => {
+                          const st = routerStatus?.routers.find((x) => x.id === r.id)
+                          const isSelected = r.id === selectedRouterId
+                          return (
+                            <div
+                              key={r.id}
+                              onClick={() => setSelectedRouterId(r.id)}
+                              className="desk-card px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer"
+                              style={{
+                                borderColor: isSelected ? 'var(--desk-border-active)' : undefined,
+                              }}
+                            >
+                              <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                                <span className="font-semibold text-[12.5px] truncate">{r.name}</span>
+                                <span className="desk-chip">{r.scope.mode}</span>
+                                <span className="desk-chip">P{r.priority}</span>
+                                <span className="desk-chip">
+                                  {(() => {
+                                    const enc = encodeRouterRuntime(r.runtime)
+                                    if (!enc) {
+                                      if (r.id === DEFAULT_SEARCH_ROUTER_ID && searchAgentBinding?.providerId) {
+                                        const label =
+                                          searchAgentBinding.providerKind === 'acp'
+                                            ? agentConfig?.externalRuntimes?.[searchAgentBinding.providerId]?.label ||
+                                              searchAgentBinding.providerId
+                                            : providers.find((p) => p.id === searchAgentBinding.providerId)?.label ||
+                                              searchAgentBinding.providerId
+                                        return `跟随搜索智能体 · ${label}${searchAgentBinding.modelId ? ` / ${searchAgentBinding.modelId}` : ''}`
+                                      }
+                                      return '跟随全局默认模型'
+                                    }
+                                    const sep = enc.indexOf(':')
+                                    const kind = enc.slice(0, sep)
+                                    const pid = enc.slice(sep + 1)
+                                    const label =
+                                      kind === 'acp'
+                                        ? agentConfig?.externalRuntimes?.[pid]?.label || pid
+                                        : providers.find((p) => p.id === pid)?.label || pid
+                                    return `${kind === 'acp' ? 'ACP' : 'LLM'} · ${label}${r.runtime.modelId ? ` / ${r.runtime.modelId}` : ''}`
+                                  })()}
+                                </span>
+                                {st && (st.activeRuns > 0 || st.queuedCount > 0) && (
+                                  <span className="desk-chip">
+                                    运行 {st.activeRuns} / 排队 {st.queuedCount}
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className="flex items-center gap-2 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <PillSwitch
+                                  checked={r.enabled}
+                                  ariaLabel={`启用路由 ${r.name}`}
+                                  onChange={(next) => {
+                                    void rpc
+                                      .invoke('router.update', r.id, { enabled: next })
+                                      .then(() => refreshRouters())
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="desk-btn desk-btn-sm desk-pressable"
+                                  onClick={() => {
+                                    const encoded = encodeRouterRuntime(r.runtime)
+                                    setSelectedRouterId(r.id)
+                                    setRouterDraft({
+                                      id: r.id,
+                                      name: r.name,
+                                      description: r.description ?? '',
+                                      enabled: r.enabled,
+                                      priority: r.priority,
+                                      providerEncoded: encoded,
+                                      modelId: r.runtime?.modelId ?? '',
+                                      reasoningEffort: r.runtime?.reasoningEffort ?? 'default',
+                                      scopeMode: r.scope.mode,
+                                      scopeTargets: (
+                                        r.scope.workspaceIds ??
+                                        r.scope.tags ??
+                                        r.scope.pathPatterns ??
+                                        []
+                                      ).join(', '),
+                                      allowCreateWorkspace: Boolean(r.scope.allowCreateWorkspace),
+                                      sessionStrategy: r.sessionStrategy,
+                                      toolAllow: (r.toolPolicy?.allow ?? ['router.*']).join(', '),
+                                      systemPrompt: r.systemPrompt,
+                                    })
+                                    if (encoded) {
+                                      void loadModelsForRouterDraft(
+                                        encoded,
+                                        r.runtime?.modelId,
+                                        false,
+                                        Boolean(r.runtime?.modelId)
+                                      )
+                                    } else {
+                                      setRouterDraftModels(null)
+                                    }
+                                  }}
+                                >
+                                  编辑
+                                </button>
+                                {r.id !== DEFAULT_SEARCH_ROUTER_ID && (
+                                  <button
+                                    type="button"
+                                    className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
+                                    aria-label={`删除路由 ${r.name}`}
+                                    onClick={() => {
+                                      void rpc
+                                        .invoke('router.delete', r.id)
+                                        .then(() => refreshRouters())
+                                    }}
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+
+                      {routerDraft && (
+                        <div className="desk-card p-3.5 flex flex-col gap-2.5">
+                          <div className="font-semibold text-[12px]">
+                            {routerDraft.id ? '编辑路由 Agent' : '新建路由 Agent'}
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              className="desk-field h-8 text-[12px]"
+                              placeholder="路由名称"
+                              value={routerDraft.name}
+                              onChange={(e) =>
+                                setRouterDraft((d) => (d ? { ...d, name: e.target.value } : d))
+                              }
+                            />
+                            <input
+                              className="desk-field h-8 text-[12px]"
+                              type="number"
+                              placeholder="优先级"
+                              value={routerDraft.priority}
+                              onChange={(e) =>
+                                setRouterDraft((d) =>
+                                  d ? { ...d, priority: Number(e.target.value) || 0 } : d
+                                )
+                              }
+                            />
+                            <select
+                              className="desk-field h-8 text-[12px]"
+                              value={routerDraft.scopeMode}
+                              onChange={(e) =>
+                                setRouterDraft((d) =>
+                                  d
+                                    ? {
+                                        ...d,
+                                        scopeMode: e.target.value as RouterWorkspaceScopeMode,
+                                      }
+                                    : d
+                                )
+                              }
+                            >
+                              <option value="all">全部工作区 (all)</option>
+                              <option value="explicit">指定 ID (explicit)</option>
+                              <option value="tags">按标签 (tags)</option>
+                              <option value="path-glob">按路径 (path-glob)</option>
+                              <option value="owned">仅自有 (owned)</option>
+                            </select>
+                            <select
+                              className="desk-field h-8 text-[12px]"
+                              value={routerDraft.sessionStrategy}
+                              onChange={(e) =>
+                                setRouterDraft((d) =>
+                                  d
+                                    ? {
+                                        ...d,
+                                        sessionStrategy: e.target.value as
+                                          | 'persistent'
+                                          | 'per-trigger'
+                                          | 'per-correlation',
+                                      }
+                                    : d
+                                )
+                              }
+                            >
+                              <option value="persistent">持久化会话 (persistent)</option>
+                              <option value="per-trigger">按触发新建 (per-trigger)</option>
+                              <option value="per-correlation">按关联复用 (per-correlation)</option>
+                            </select>
+                          </div>
+                          {routerDraft.scopeMode !== 'all' && routerDraft.scopeMode !== 'owned' && (
+                            <input
+                              className="desk-field h-8 text-[12px]"
+                              placeholder="范围目标（逗号分隔 workspaceIds / tags / pathPatterns）"
+                              value={routerDraft.scopeTargets}
+                              onChange={(e) =>
+                                setRouterDraft((d) =>
+                                  d ? { ...d, scopeTargets: e.target.value } : d
+                                )
+                              }
+                            />
+                          )}
+
+                          {/* 路由模型供应商 / 模型 / 思考强度配置 */}
+                          {(() => {
+                            const draftModels = routerDraftModels?.models ?? []
+                            const hasDraftModel = draftModels.some(
+                              (m) => m.id === routerDraft.modelId
+                            )
+                            const draftEffortOpts =
+                              routerDraftModels?.reasoningOptions &&
+                              routerDraftModels.reasoningOptions.length > 0
+                                ? routerDraftModels.reasoningOptions
+                                : REASONING_EFFORT_OPTIONS
+                            const hasDraftEffort = draftEffortOpts.some(
+                              (o) => o.id === routerDraft.reasoningEffort
+                            )
+                            const usesAcpDirect =
+                              routerDraft.providerEncoded.startsWith('acp:') ||
+                              (!routerDraft.providerEncoded &&
+                                routerDraft.id === DEFAULT_SEARCH_ROUTER_ID &&
+                                searchAgentBinding?.providerKind === 'acp')
+                            return (
+                              <div className="flex flex-col gap-1.5">
+                                <div className="text-[11px] font-medium" style={{ color: 'var(--desk-text-secondary)' }}>
+                                  模型供应商与模型
+                                </div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <select
+                                    aria-label="路由模型供应商"
+                                    className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[200px]"
+                                    value={routerDraft.providerEncoded}
+                                    onChange={(e) => {
+                                      const encoded = e.target.value
+                                      if (!encoded) {
+                                        setRouterDraft((d) =>
+                                          d
+                                            ? {
+                                                ...d,
+                                                providerEncoded: '',
+                                                modelId: '',
+                                                reasoningEffort: 'default',
+                                              }
+                                            : d
+                                        )
+                                        setRouterDraftModels(null)
+                                        return
+                                      }
+                                      const sep = encoded.indexOf(':')
+                                      const kind = encoded.slice(0, sep) as 'llm' | 'acp'
+                                      const pid = encoded.slice(sep + 1)
+                                      const fallbackModel =
+                                        kind === 'llm'
+                                          ? providers.find((p) => p.id === pid)?.model ?? ''
+                                          : 'default'
+                                      setRouterDraft((d) =>
+                                        d
+                                          ? {
+                                              ...d,
+                                              providerEncoded: encoded,
+                                              modelId: fallbackModel,
+                                              reasoningEffort: 'default',
+                                            }
+                                          : d
+                                      )
+                                      void loadModelsForRouterDraft(encoded, fallbackModel, false).then(
+                                        (res) => {
+                                          if (!res || res.models.length === 0) return
+                                          const resolved = res.models.some((m) => m.id === fallbackModel)
+                                            ? fallbackModel
+                                            : res.models[0].id
+                                          setRouterDraft((d) =>
+                                            d && d.providerEncoded === encoded
+                                              ? { ...d, modelId: resolved }
+                                              : d
+                                          )
+                                        }
+                                      )
+                                    }}
+                                  >
+                                    <option value="">
+                                      {routerDraft.id === DEFAULT_SEARCH_ROUTER_ID
+                                        ? '跟随「搜索智能体」设置'
+                                        : '跟随全局默认模型'}
+                                    </option>
+                                    <optgroup label="模型 API 提供商">
+                                      {providers.map((p) => (
+                                        <option key={`r-opt-llm-${p.id}`} value={`llm:${p.id}`}>
+                                          {p.label}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                    {acpEntries.length > 0 && (
+                                      <optgroup label="本地 ACP 智能体">
+                                        {acpEntries.map(([id, cfg]) => (
+                                          <option key={`r-opt-acp-${id}`} value={`acp:${id}`}>
+                                            {cfg.label || `${id} (ACP)`}
+                                            {!cfg.enabled ? '（未开启）' : ''}
+                                          </option>
+                                        ))}
+                                      </optgroup>
+                                    )}
+                                  </select>
+
+                                  {routerDraft.providerEncoded && (
+                                    <>
+                                      <select
+                                        aria-label="路由模型"
+                                        className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
+                                        value={routerDraft.modelId}
+                                        disabled={loadingRouterDraftModels}
+                                        onChange={(e) => {
+                                          const nextModel = e.target.value
+                                          setRouterDraft((d) =>
+                                            d ? { ...d, modelId: nextModel } : d
+                                          )
+                                          void loadModelsForRouterDraft(
+                                            routerDraft.providerEncoded,
+                                            nextModel,
+                                            false,
+                                            true
+                                          )
+                                        }}
+                                      >
+                                        {loadingRouterDraftModels && (
+                                          <option value={routerDraft.modelId}>正在加载模型...</option>
+                                        )}
+                                        {!loadingRouterDraftModels &&
+                                          draftModels.length === 0 &&
+                                          !routerDraft.modelId && (
+                                            <option value="">暂无可用模型</option>
+                                          )}
+                                        {!hasDraftModel && routerDraft.modelId && (
+                                          <option value={routerDraft.modelId}>
+                                            {routerDraft.modelId}
+                                          </option>
+                                        )}
+                                        {draftModels.map((m) => (
+                                          <option key={m.id} value={m.id}>
+                                            {m.label && m.label !== m.id
+                                              ? `${m.label} (${m.id})`
+                                              : m.id}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <select
+                                        aria-label="路由思考强度"
+                                        className="desk-field h-8 text-[12px] py-0 px-2.5 w-[108px] shrink-0"
+                                        value={routerDraft.reasoningEffort}
+                                        onChange={(e) =>
+                                          setRouterDraft((d) =>
+                                            d ? { ...d, reasoningEffort: e.target.value } : d
+                                          )
+                                        }
+                                      >
+                                        {!hasDraftEffort && (
+                                          <option value={routerDraft.reasoningEffort}>
+                                            {routerDraft.reasoningEffort === 'default'
+                                              ? '默认'
+                                              : routerDraft.reasoningEffort}
+                                          </option>
+                                        )}
+                                        {draftEffortOpts.map((o) => (
+                                          <option key={o.id} value={o.id}>
+                                            {o.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <button
+                                        type="button"
+                                        disabled={loadingRouterDraftModels}
+                                        onClick={() =>
+                                          void loadModelsForRouterDraft(
+                                            routerDraft.providerEncoded,
+                                            routerDraft.modelId,
+                                            true
+                                          )
+                                        }
+                                        className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
+                                        title="刷新模型列表"
+                                        aria-label="刷新路由模型列表"
+                                      >
+                                        {loadingRouterDraftModels ? (
+                                          <Loader2 size={12} className="animate-spin" />
+                                        ) : (
+                                          <RefreshCw size={12} />
+                                        )}
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                                {usesAcpDirect && (
+                                  <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                                    提示：当前路由将通过内置本地 MCP 桥接向外部 ACP 智能体注入允许的宿主工具（如 router.* 编排工具），并继续受作用域与审批策略管控。
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })()}
+                          <input
+                            className="desk-field h-8 text-[12px]"
+                            placeholder="工具白名单（逗号分隔，默认 router.*）"
+                            value={routerDraft.toolAllow}
+                            onChange={(e) =>
+                              setRouterDraft((d) => (d ? { ...d, toolAllow: e.target.value } : d))
+                            }
+                          />
+                          <label className="flex items-center gap-2 text-[11.5px] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={routerDraft.allowCreateWorkspace}
+                              onChange={(e) =>
+                                setRouterDraft((d) =>
+                                  d ? { ...d, allowCreateWorkspace: e.target.checked } : d
+                                )
+                              }
+                            />
+                            <span>允许该路由新建工作区</span>
+                          </label>
+                          <textarea
+                            rows={3}
+                            className="desk-field text-[12px]"
+                            placeholder="路由 System Prompt"
+                            value={routerDraft.systemPrompt}
+                            onChange={(e) =>
+                              setRouterDraft((d) =>
+                                d ? { ...d, systemPrompt: e.target.value } : d
+                              )
+                            }
+                          />
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              className="desk-btn desk-btn-sm"
+                              onClick={() => setRouterDraft(null)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="desk-btn desk-btn-sm desk-btn-primary"
+                              onClick={() => void handleSaveRouterDraft()}
+                            >
+                              保存路由
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* 当前选中路由的触发器列表 */}
+                      {(() => {
+                        const routerTriggers = triggers.filter(
+                          (t) => t.routerId === selectedRouterId
+                        )
+                        const selectedRouter = routers.find((r) => r.id === selectedRouterId)
+                        return (
+                          <div className="desk-card p-3.5 flex flex-col gap-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="font-semibold text-[12px]">
+                                触发器管理（{selectedRouter?.name ?? selectedRouterId}）
+                              </div>
+                              <button
+                                type="button"
+                                className="desk-btn desk-btn-sm desk-pressable"
+                                onClick={() => {
+                                  const firstProv =
+                                    triggerProviders[0]?.type ?? 'git.local'
+                                  const firstEvents =
+                                    triggerProviders
+                                      .find((p) => p.type === firstProv)
+                                      ?.events.slice(0, 2)
+                                      .map((e) => e.name) ?? ['commit']
+                                  setTriggerDraft({
+                                    providerType: firstProv,
+                                    name: '',
+                                    events: firstEvents,
+                                    workspaceId: '',
+                                    repoPath: '',
+                                    owner: '',
+                                    repo: '',
+                                    authMode: 'gh-cli',
+                                    tokenEnvVar: 'GITHUB_TOKEN',
+                                    pollIntervalMs: firstProv === 'git.local' ? 15000 : 60000,
+                                    customConfigJson: '{}',
+                                  })
+                                }}
+                              >
+                                <Plus size={12} /> 添加触发器
+                              </button>
+                            </div>
+
+                            {routerTriggers.length === 0 ? (
+                              <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                                暂无触发器；可添加 git.local / github.repo 或插件注册的触发器。
+                              </div>
+                            ) : (
+                              routerTriggers.map((t) => {
+                                const probe = probeResults[t.id]
+                                return (
+                                  <div
+                                    key={t.id}
+                                    className="py-2 flex flex-col gap-1"
+                                    style={{ borderTop: '1px solid var(--desk-separator)' }}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                                        <span className="font-medium text-[12px] truncate">
+                                          {t.name}
+                                        </span>
+                                        <span className="desk-chip">{t.providerType}</span>
+                                        <span
+                                          className={`desk-chip ${t.runtime?.status === 'active' ? 'desk-chip-success' : ''}`}
+                                        >
+                                          {t.runtime?.status ?? (t.enabled ? 'active' : 'paused')}
+                                        </span>
+                                        <span
+                                          className="text-[10.5px]"
+                                          style={{ color: 'var(--desk-text-secondary)' }}
+                                        >
+                                          命中 {t.runtime?.hitCount ?? 0}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <PillSwitch
+                                          checked={t.enabled}
+                                          ariaLabel={`启用触发器 ${t.name}`}
+                                          onChange={(next) => {
+                                            void rpc
+                                              .invoke('router.toggleTrigger', t.id, next)
+                                              .then(() => refreshRouters())
+                                          }}
+                                        />
+                                        <button
+                                          type="button"
+                                          className="desk-btn desk-btn-sm"
+                                          onClick={() => {
+                                            void rpc
+                                              .invoke<TriggerProbeResult>(
+                                                'router.probeTrigger',
+                                                t.id,
+                                                { dryRun: true }
+                                              )
+                                              .then((res) => {
+                                                if (res) {
+                                                  setProbeResults((prev) => ({
+                                                    ...prev,
+                                                    [t.id]: res,
+                                                  }))
+                                                }
+                                              })
+                                          }}
+                                        >
+                                          探测
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon"
+                                          aria-label={`删除触发器 ${t.name}`}
+                                          onClick={() => {
+                                            void rpc
+                                              .invoke('router.deleteTrigger', t.id)
+                                              .then(() => refreshRouters())
+                                          }}
+                                        >
+                                          <Trash2 size={12} />
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {t.runtime?.lastError && (
+                                      <div
+                                        className="text-[11px]"
+                                        style={{ color: 'var(--desk-danger)' }}
+                                      >
+                                        错误：{t.runtime.lastError}
+                                      </div>
+                                    )}
+                                    {probe && (
+                                      <div
+                                        className="text-[11px]"
+                                        style={{
+                                          color: probe.ok
+                                            ? 'var(--desk-success)'
+                                            : 'var(--desk-danger)',
+                                        }}
+                                      >
+                                        探测结果：{probe.summary}
+                                      </div>
+                                    )}
+                                  </div>
+                                )
+                              })
+                            )}
+
+                            {triggerDraft && (() => {
+                              const spec = triggerProviders.find(
+                                (p) => p.type === triggerDraft.providerType
+                              )
+                              return (
+                                <div
+                                  className="pt-2.5 flex flex-col gap-2"
+                                  style={{ borderTop: '1px solid var(--desk-separator)' }}
+                                >
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <select
+                                      className="desk-field h-8 text-[12px]"
+                                      value={triggerDraft.providerType}
+                                      onChange={(e) => {
+                                        const nextType = e.target.value
+                                        const nextSpec = triggerProviders.find(
+                                          (p) => p.type === nextType
+                                        )
+                                        setTriggerDraft((d) =>
+                                          d
+                                            ? {
+                                                ...d,
+                                                providerType: nextType,
+                                                events:
+                                                  nextSpec?.events.slice(0, 2).map((x) => x.name) ??
+                                                  [],
+                                                pollIntervalMs:
+                                                  nextType === 'git.local' ? 15000 : 60000,
+                                              }
+                                            : d
+                                        )
+                                      }}
+                                    >
+                                      {triggerProviders.map((p) => (
+                                        <option key={p.type} value={p.type}>
+                                          {p.label} ({p.type})
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <input
+                                      className="desk-field h-8 text-[12px]"
+                                      placeholder="触发器名称"
+                                      value={triggerDraft.name}
+                                      onChange={(e) =>
+                                        setTriggerDraft((d) =>
+                                          d ? { ...d, name: e.target.value } : d
+                                        )
+                                      }
+                                    />
+                                  </div>
+                                  {triggerDraft.providerType === 'git.local' && (
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <input
+                                        className="desk-field h-8 text-[12px]"
+                                        placeholder="repoPath（本地仓库路径）"
+                                        value={triggerDraft.repoPath}
+                                        onChange={(e) =>
+                                          setTriggerDraft((d) =>
+                                            d ? { ...d, repoPath: e.target.value } : d
+                                          )
+                                        }
+                                      />
+                                      <input
+                                        className="desk-field h-8 text-[12px]"
+                                        placeholder="或 workspaceId"
+                                        value={triggerDraft.workspaceId}
+                                        onChange={(e) =>
+                                          setTriggerDraft((d) =>
+                                            d ? { ...d, workspaceId: e.target.value } : d
+                                          )
+                                        }
+                                      />
+                                    </div>
+                                  )}
+                                  {triggerDraft.providerType === 'github.repo' && (
+                                    <div className="grid grid-cols-3 gap-2">
+                                      <input
+                                        className="desk-field h-8 text-[12px]"
+                                        placeholder="owner"
+                                        value={triggerDraft.owner}
+                                        onChange={(e) =>
+                                          setTriggerDraft((d) =>
+                                            d ? { ...d, owner: e.target.value } : d
+                                          )
+                                        }
+                                      />
+                                      <input
+                                        className="desk-field h-8 text-[12px]"
+                                        placeholder="repo"
+                                        value={triggerDraft.repo}
+                                        onChange={(e) =>
+                                          setTriggerDraft((d) =>
+                                            d ? { ...d, repo: e.target.value } : d
+                                          )
+                                        }
+                                      />
+                                      <select
+                                        className="desk-field h-8 text-[12px]"
+                                        value={triggerDraft.authMode}
+                                        onChange={(e) =>
+                                          setTriggerDraft((d) =>
+                                            d
+                                              ? {
+                                                  ...d,
+                                                  authMode: e.target.value as
+                                                    | 'gh-cli'
+                                                    | 'token-env'
+                                                    | 'anonymous',
+                                                }
+                                              : d
+                                          )
+                                        }
+                                      >
+                                        <option value="gh-cli">gh CLI</option>
+                                        <option value="token-env">环境变量 Token</option>
+                                        <option value="anonymous">匿名（≥5m）</option>
+                                      </select>
+                                    </div>
+                                  )}
+                                  {triggerDraft.providerType !== 'git.local' &&
+                                    triggerDraft.providerType !== 'github.repo' && (
+                                      <textarea
+                                        rows={2}
+                                        className="desk-field text-[11.5px] font-mono"
+                                        value={triggerDraft.customConfigJson}
+                                        onChange={(e) =>
+                                          setTriggerDraft((d) =>
+                                            d ? { ...d, customConfigJson: e.target.value } : d
+                                          )
+                                        }
+                                      />
+                                    )}
+                                  {spec && (
+                                    <div className="flex flex-wrap gap-2">
+                                      {spec.events.map((ev) => {
+                                        const checked = triggerDraft.events.includes(ev.name)
+                                        return (
+                                          <label
+                                            key={ev.name}
+                                            className="flex items-center gap-1 text-[11px] cursor-pointer"
+                                          >
+                                            <input
+                                              type="checkbox"
+                                              checked={checked}
+                                              onChange={(e) =>
+                                                setTriggerDraft((d) => {
+                                                  if (!d) return d
+                                                  const next = e.target.checked
+                                                    ? Array.from(new Set([...d.events, ev.name]))
+                                                    : d.events.filter((x) => x !== ev.name)
+                                                  return { ...d, events: next }
+                                                })
+                                              }
+                                            />
+                                            <span>{ev.label}</span>
+                                          </label>
+                                        )
+                                      })}
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      className="desk-btn desk-btn-sm"
+                                      onClick={() => setTriggerDraft(null)}
+                                    >
+                                      取消
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="desk-btn desk-btn-sm desk-btn-primary"
+                                      onClick={() => void handleSaveTriggerDraft()}
+                                    >
+                                      保存并启动
+                                    </button>
+                                  </div>
+                                </div>
+                              )
+                            })()}
+                          </div>
+                        )
+                      })()}
+
+                      {showDispatchHistory && (
+                        <div className="desk-card p-3 flex flex-col gap-1.5">
+                          <div className="font-semibold text-[12px]">最近调度历史</div>
+                          {routerDispatches.length === 0 ? (
+                            <div
+                              className="text-[11px]"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                            >
+                              暂无调度记录
+                            </div>
+                          ) : (
+                            routerDispatches.slice(0, 20).map((d) => (
+                              <div
+                                key={d.dispatchId}
+                                className="text-[11px] flex items-center justify-between gap-2 py-1"
+                                style={{ borderTop: '1px solid var(--desk-separator)' }}
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="desk-chip">{d.mode}</span>
+                                  <span className="desk-chip">{d.status}</span>
+                                  <span className="truncate">
+                                    {d.fromRouterId} → {d.targetKind}:{d.targetId}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="desk-btn desk-btn-sm shrink-0"
+                                  onClick={() => {
+                                    setRightTab('none')
+                                    void loadSession(
+                                      d.targetKind === 'session'
+                                        ? d.targetId
+                                        : d.fromRouterSessionId
+                                    )
+                                  }}
+                                >
+                                  查看
+                                </button>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
                     </div>
                   )
                 })()}
@@ -2457,144 +3541,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </section>
           ) : (
           <section className="flex-1 min-w-0 flex flex-col min-h-0">
-            <div className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3">
-              {renderedMessages.length === 0 && !draft ? (
-                <div className="flex-1 flex flex-col items-center justify-center gap-4 text-center px-6">
-                  <div
-                    className="w-11 h-11 rounded-2xl flex items-center justify-center"
-                    style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
-                  >
-                    <Sparkles size={20} />
-                  </div>
-                  <div>
-                    <div className="text-[14px] font-semibold">统一桌面智体</div>
-                    <div className="text-[11.5px] mt-1" style={{ color: 'var(--desk-text-secondary)' }}>
-                      对话操控窗口与主题、生成/魔改/修复桌面挂件、调用 MCP 工具，关闭窗口仍可在后台续跑
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap justify-center gap-2 max-w-[560px]">
-                    {STARTER_PROMPTS.map((sample) => (
-                      <button
-                        key={sample}
-                        onClick={() => void sendPrompt(sample)}
-                        className="desk-btn desk-btn-sm desk-pressable"
-                      >
-                        {sample}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                renderedMessages.map((msg) => {
-                  if (msg.kind === 'summary') {
-                    return <SummaryCheckpoint key={msg.id} msg={msg} />
-                  }
-                  if (msg.role === 'tool' || msg.role === 'system') {
-                    return null
-                  }
-                  const isUser = msg.role === 'user'
-                  return (
-                    <div
-                      key={msg.id}
-                      className={`flex flex-col gap-1.5 ${isUser ? 'items-end' : 'items-start'}`}
-                    >
-                      <div className="flex items-center gap-1.5 text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                        <span>{isUser ? '你' : msg.model || msg.runtimeId || '智体'}</span>
-                        <span>{formatShortTime(msg.createdAt)}</span>
-                      </div>
-                      {!isUser && msg.reasoning && <div className="max-w-[88%] w-full"><ReasoningBlock text={msg.reasoning} /></div>}
-                      {msg.content && (
-                        <div
-                          className="max-w-[88%] px-3 py-2 rounded-xl"
-                          style={
-                            isUser
-                              ? { background: 'var(--desk-accent)', color: 'var(--desk-text-on-accent)' }
-                              : { background: 'var(--desk-bg-control)', border: '1px solid var(--desk-separator)' }
-                          }
-                        >
-                          {isUser ? (
-                            <div className="text-[12.5px] whitespace-pre-wrap break-words">{msg.content}</div>
-                          ) : (
-                            <SafeMarkdown content={msg.content} />
-                          )}
-                        </div>
-                      )}
-                      {!isUser && msg.toolCalls && msg.toolCalls.length > 0 && (
-                        <div className="max-w-[88%] w-full flex flex-col gap-1.5">
-                          {msg.toolCalls.map((tc) => (
-                            <ToolCallCard key={tc.id} call={tc} />
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )
+            <ConversationStream
+              messages={renderedMessages}
+              draft={draft}
+              workspaceCwd={activeWorkspace?.rootPath}
+              starterPrompts={STARTER_PROMPTS}
+              onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
+              errorBanner={errorBanner}
+              onFallbackToBuiltin={() => {
+                userOverrodeSearchRoleRef.current = true
+                userSelectedTargetRef.current = true
+                setComposerTarget({
+                  providerKind: 'llm',
+                  providerId: activeProviderId,
+                  modelId: activeProviderModel,
                 })
-              )}
-
-              {/* 实时流式草稿 */}
-              {draft && (
-                <div className="flex flex-col gap-1.5 items-start">
-                  <div className="flex items-center gap-1.5 text-[10px]" style={{ color: 'var(--desk-accent)' }}>
-                    <Loader2 size={10} className="animate-spin" />
-                    <span>{draft.runtimeId} 正在输出...</span>
-                  </div>
-                  {draft.reasoning && (
-                    <div className="max-w-[88%] w-full">
-                      <ReasoningBlock text={draft.reasoning} defaultOpen={true} />
-                    </div>
-                  )}
-                  {draft.toolCalls.length > 0 && (
-                    <div className="max-w-[88%] w-full flex flex-col gap-1.5">
-                      {draft.toolCalls.map((tc) => (
-                        <ToolCallCard key={tc.id} call={tc} />
-                      ))}
-                    </div>
-                  )}
-                  {draft.text && (
-                    <div
-                      className="max-w-[88%] px-3 py-2 rounded-xl"
-                      style={{ background: 'var(--desk-bg-control)', border: '1px solid var(--desk-separator)' }}
-                    >
-                      <SafeMarkdown content={draft.text} />
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* 错误横幅，支持一键回退至内置运行时 */}
-              {errorBanner && (
-                <div
-                  className="p-3 rounded-xl text-[12px] flex items-center justify-between gap-3"
-                  style={{
-                    background: 'var(--desk-danger-soft)',
-                    border: '1px solid var(--desk-danger)',
-                  }}
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <AlertTriangle size={15} style={{ color: 'var(--desk-danger)' }} className="shrink-0" />
-                    <span className="truncate">{errorBanner.message}</span>
-                  </div>
-                  {errorBanner.fallbackRuntimeId === 'builtin' && (
-                    <button
-                      onClick={() => {
-                        userOverrodeSearchRoleRef.current = true
-                        userSelectedTargetRef.current = true
-                        setComposerTarget({
-                          providerKind: 'llm',
-                          providerId: activeProviderId,
-                          modelId: activeProviderModel,
-                        })
-                        setErrorBanner(null)
-                      }}
-                      className="desk-btn desk-btn-sm desk-btn-primary shrink-0 desk-pressable"
-                    >
-                      切回内置智体 (builtin)
-                    </button>
-                  )}
-                </div>
-              )}
-              <div ref={scrollEndRef} />
-            </div>
+                setErrorBanner(null)
+              }}
+              scrollEndRef={scrollEndRef}
+            />
 
             {/* 内联审批卡片 */}
             {visibleApprovals.length > 0 && (

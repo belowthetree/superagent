@@ -21,8 +21,44 @@ import {
   type ProviderModelOption,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
+  type ToolCallKind,
+  type ToolRiskLevel,
 } from '@superagent/shared'
-import type { AgentRuntimeAdapter } from '@superagent/host-kernel'
+import type {
+  AcpHttpMcpServerDeclaration,
+  AgentRuntimeAdapter,
+} from '@superagent/host-kernel'
+import { HOST_MCP_SERVER_NAME } from './loopback-mcp'
+import { deriveToolCallMeta } from './conversation-model'
+
+interface AcpToolSnapshot {
+  toolCallId: string
+  name: string
+  title?: string
+  kind?: string | null
+  locations?: Array<{ path?: string }> | null
+  rawInput?: unknown
+  rawOutput?: unknown
+  content?: unknown
+  startedAt: number
+}
+
+function riskFromToolKind(kind: ToolCallKind): ToolRiskLevel {
+  if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
+    return 'read'
+  }
+  if (kind === 'delete') return 'dangerous'
+  return 'mutate'
+}
+
+function isEmptyRecord(val: unknown): boolean {
+  return (
+    val !== null &&
+    typeof val === 'object' &&
+    !Array.isArray(val) &&
+    Object.keys(val as Record<string, unknown>).length === 0
+  )
+}
 
 export interface AcpConnectionLike {
   readonly pid?: number
@@ -305,6 +341,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     { localSessionId: string; runId: string; emit: (ev: AgentEvent) => void }
   >()
   private readonly activeSessionByRun = new Map<string, string>() // runId -> acpSessionId
+  private readonly toolSnapshots = new Map<string, AcpToolSnapshot>() // `${acpSessionId}:${toolCallId}` -> snapshot
   private conn: AcpConnectionLike | null = null
   private initInfo: InitializeResponse | null = null
   private connectPromise: Promise<AcpConnectionLike> | null = null
@@ -315,6 +352,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private cachedCurrentReasoning: string | undefined = undefined
   /** 缓存的思考等级列表所属的模型（undefined 表示智能体的默认模型）。 */
   private cachedAppliedModelId: string | undefined = undefined
+  /** 智能体是否上报过 `configOptions`（若无则模型列表不随 modelId 切换，可直接复用缓存）。 */
+  private supportsConfigOptions = false
 
   constructor(opts: {
     id: string
@@ -356,6 +395,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
     const rec = resp as { configOptions?: unknown } | null
     if (rec && Array.isArray(rec.configOptions)) {
+      this.supportsConfigOptions = true
       // 缺少思考等级选项表示当前模型不支持思考等级：丢弃过期缓存。
       const hasReasoning = extracted.reasoningOptions.length > 0
       this.cachedReasoningOptions = hasReasoning ? extracted.reasoningOptions : null
@@ -405,12 +445,41 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         break
       }
       case 'tool_call': {
+        const snapKey = `${notification.sessionId}:${update.toolCallId}`
+        const prev = this.toolSnapshots.get(snapKey)
+        const nextRawInput =
+          update.rawInput !== undefined && !(isEmptyRecord(update.rawInput) && prev?.rawInput !== undefined && !isEmptyRecord(prev.rawInput))
+            ? update.rawInput
+            : prev?.rawInput
+        const snapshot: AcpToolSnapshot = {
+          toolCallId: update.toolCallId,
+          name: update.name || prev?.name || update.title || 'acp.tool',
+          title: update.title || prev?.title,
+          kind: update.kind ?? prev?.kind ?? null,
+          locations:
+            Array.isArray(update.locations) && update.locations.length > 0
+              ? update.locations
+              : (prev?.locations ?? null),
+          rawInput: nextRawInput,
+          rawOutput: update.rawOutput !== undefined ? update.rawOutput : prev?.rawOutput,
+          content: update.content !== undefined ? update.content : prev?.content,
+          startedAt: prev?.startedAt ?? ts,
+        }
+        this.toolSnapshots.set(snapKey, snapshot)
+        const meta = deriveToolCallMeta(snapshot.name, snapshot.rawInput, {
+          acpKind: snapshot.kind,
+          title: snapshot.title,
+          locations: snapshot.locations,
+        })
         const tc: AgentToolCallRecord = {
-          id: update.toolCallId,
-          name: update.name || update.title || 'acp.tool',
+          id: snapshot.toolCallId,
+          name: snapshot.name,
           source: 'acp',
-          risk: 'mutate',
-          args: update.rawInput ?? { title: update.title },
+          risk: riskFromToolKind(meta.kind),
+          kind: meta.kind,
+          ...(snapshot.title ? { title: snapshot.title } : {}),
+          ...(meta.summary ? { summary: meta.summary } : {}),
+          args: snapshot.rawInput ?? (snapshot.title ? { title: snapshot.title } : {}),
           status: 'running',
         }
         active.emit({
@@ -424,30 +493,88 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         break
       }
       case 'tool_call_update': {
+        const snapKey = `${notification.sessionId}:${update.toolCallId}`
+        const prev = this.toolSnapshots.get(snapKey)
+        const nextRawInput =
+          update.rawInput !== undefined && !(isEmptyRecord(update.rawInput) && prev?.rawInput !== undefined && !isEmptyRecord(prev.rawInput))
+            ? update.rawInput
+            : prev?.rawInput
+        const hasMetaUpdate = Boolean(
+          update.name ||
+            update.title ||
+            update.kind ||
+            (Array.isArray(update.locations) && update.locations.length > 0) ||
+            (update.rawInput !== undefined && !isEmptyRecord(update.rawInput))
+        )
+        const snapshot: AcpToolSnapshot = {
+          toolCallId: update.toolCallId,
+          name: update.name || prev?.name || update.title || 'acp.tool',
+          title: update.title || prev?.title,
+          kind: update.kind ?? prev?.kind ?? null,
+          locations:
+            Array.isArray(update.locations) && update.locations.length > 0
+              ? update.locations
+              : (prev?.locations ?? null),
+          rawInput: nextRawInput,
+          rawOutput: update.rawOutput !== undefined ? update.rawOutput : prev?.rawOutput,
+          content: update.content !== undefined ? update.content : prev?.content,
+          startedAt: prev?.startedAt ?? ts,
+        }
+        this.toolSnapshots.set(snapKey, snapshot)
+
+        const meta = deriveToolCallMeta(snapshot.name, snapshot.rawInput, {
+          acpKind: snapshot.kind,
+          title: snapshot.title,
+          locations: snapshot.locations,
+        })
+        if (hasMetaUpdate) {
+          active.emit({
+            type: 'tool-call',
+            sessionId: active.localSessionId,
+            runId: active.runId,
+            step: 1,
+            toolCall: {
+              id: snapshot.toolCallId,
+              name: snapshot.name,
+              source: 'acp',
+              risk: riskFromToolKind(meta.kind),
+              kind: meta.kind,
+              ...(snapshot.title ? { title: snapshot.title } : {}),
+              ...(meta.summary ? { summary: meta.summary } : {}),
+              args: snapshot.rawInput ?? (snapshot.title ? { title: snapshot.title } : {}),
+              status: 'running',
+            },
+            ts,
+          })
+        }
+
         const status = update.status
-        const summary = summarizeToolContent(update.content)
+        const updateSummary = summarizeToolContent(update.content)
+        const fullSummary = summarizeToolContent(snapshot.content)
         if (status === 'completed' || status === 'failed') {
+          const durationMs = Math.max(0, ts - snapshot.startedAt)
+          this.toolSnapshots.delete(snapKey)
           active.emit({
             type: 'tool-result',
             sessionId: active.localSessionId,
             runId: active.runId,
             step: 1,
             toolCallId: update.toolCallId,
-            toolName: update.name || update.title || 'acp.tool',
+            toolName: snapshot.name,
             ok: status === 'completed',
-            result: status === 'completed' ? (update.rawOutput ?? summary) : undefined,
-            error: status === 'failed' ? (summary || 'ACP 工具执行失败') : undefined,
-            durationMs: 0,
+            result: status === 'completed' ? (snapshot.rawOutput ?? (fullSummary || undefined)) : undefined,
+            error: status === 'failed' ? (fullSummary || 'ACP 工具执行失败') : undefined,
+            durationMs,
             ts,
           })
-        } else if (summary || update.title) {
+        } else if (updateSummary) {
           active.emit({
             type: 'tool-progress',
             sessionId: active.localSessionId,
             runId: active.runId,
             toolCallId: update.toolCallId,
-            toolName: update.name || update.title || 'acp.tool',
-            message: summary || String(update.title),
+            toolName: snapshot.name,
+            message: updateSummary,
             ts,
           })
         }
@@ -580,8 +707,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       !opts?.refresh &&
       this.cachedModels !== null &&
       this.cachedModels.length > 0 &&
-      // 不关心具体模型的调用方保持原有行为。
-      (opts?.modelId === undefined || wantedModel === this.cachedAppliedModelId)
+      // 不关心具体模型，或智能体不上报按模型变化的 configOptions 时直接命中缓存。
+      (opts?.modelId === undefined ||
+        !this.supportsConfigOptions ||
+        wantedModel === this.cachedAppliedModelId)
     if (cacheValid) {
       return {
         models: this.cachedModels!,
@@ -660,6 +789,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             }
           : {}
       if (models.length > 0) {
+        // 即使智能体仅返回旧版 models.availableModels 或 set_config_option 返回空，也记录已探测的模型避免重复拉起进程
+        this.cachedAppliedModelId = wantedModel
         return { models, source: 'acp', ...reasoning }
       }
       return { models: FALLBACK_ACP_MODELS, source: 'catalog', ...reasoning }
@@ -680,6 +811,18 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
   }
 
+  private supportsHttpMcp(): boolean {
+    const caps = this.initInfo?.agentCapabilities as
+      | {
+          mcpCapabilities?: { http?: boolean }
+          mcp_capabilities?: { http?: boolean }
+        }
+      | undefined
+    const mcpCaps = caps?.mcpCapabilities ?? caps?.mcp_capabilities
+    if (!mcpCaps) return true
+    return mcpCaps.http !== false
+  }
+
   async sendTurn(
     req: {
       sessionId: string
@@ -690,6 +833,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       activeDisplayId?: string
       workspaceCwd?: string
       attachments?: unknown[]
+      mcpServers?: AcpHttpMcpServerDeclaration[]
+      systemPrompt?: string
     },
     emit: (ev: AgentEvent) => void,
     signal: AbortSignal
@@ -709,6 +854,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
 
     let acpSessionId: string | undefined
+    let isNewSession = false
+    let attachedHostMcp = false
     const onAbort = () => {
       if (acpSessionId && this.conn) {
         void this.conn.notify('session/cancel', { sessionId: acpSessionId }).catch(() => undefined)
@@ -731,15 +878,31 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
 
       acpSessionId = this.sessionMap.get(req.sessionId)
       if (!acpSessionId) {
+        isNewSession = true
         const cwd = req.workspaceCwd?.trim()
           ? expandEnvPlaceholders(req.workspaceCwd.trim(), process.env)
           : this.config.cwd
             ? expandEnvPlaceholders(this.config.cwd, process.env)
             : process.cwd()
-        const created = await conn.request<NewSessionResponse>('session/new', {
-          cwd,
-          mcpServers: [],
-        })
+        const effectiveMcpServers =
+          this.supportsHttpMcp() && req.mcpServers?.length ? req.mcpServers : []
+        let created: NewSessionResponse
+        try {
+          created = await conn.request<NewSessionResponse>('session/new', {
+            cwd,
+            mcpServers: effectiveMcpServers,
+          })
+          attachedHostMcp = effectiveMcpServers.some((s) => s.name === HOST_MCP_SERVER_NAME)
+        } catch (err) {
+          if (effectiveMcpServers.length === 0 || signal.aborted || this.conn !== conn) {
+            throw err
+          }
+          created = await conn.request<NewSessionResponse>('session/new', {
+            cwd,
+            mcpServers: [],
+          })
+          attachedHostMcp = false
+        }
         acpSessionId = created.sessionId
         this.sessionMap.set(req.sessionId, acpSessionId)
         this.rememberConfigOptions(created, undefined)
@@ -776,9 +939,19 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       })
       this.activeSessionByRun.set(req.runId, acpSessionId)
 
+      const trimmedSystemPrompt = req.systemPrompt?.trim()
+      const effectivePrompt =
+        isNewSession && trimmedSystemPrompt
+          ? `<host_instructions>\n${trimmedSystemPrompt}${
+              attachedHostMcp
+                ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、desktop.inspect -> desktop__inspect）。`
+                : ''
+            }\n</host_instructions>\n\n${req.prompt}`
+          : req.prompt
+
       const res = await conn.request<PromptResponse>('session/prompt', {
         sessionId: acpSessionId,
-        prompt: [{ type: 'text', text: req.prompt }],
+        prompt: [{ type: 'text', text: effectivePrompt }],
       })
 
       if (signal.aborted || res?.stopReason === 'cancelled') {
@@ -814,7 +987,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       })
     } finally {
       signal.removeEventListener('abort', onAbort)
-      if (acpSessionId) this.activeRunByAcpSession.delete(acpSessionId)
+      if (acpSessionId) {
+        this.activeRunByAcpSession.delete(acpSessionId)
+        const prefix = `${acpSessionId}:`
+        for (const key of Array.from(this.toolSnapshots.keys())) {
+          if (key.startsWith(prefix)) this.toolSnapshots.delete(key)
+        }
+      }
       this.activeSessionByRun.delete(req.runId)
     }
   }
@@ -834,6 +1013,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.sessionMap.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()
+    this.toolSnapshots.clear()
     conn?.close()
   }
 }

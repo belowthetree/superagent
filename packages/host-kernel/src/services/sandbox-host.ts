@@ -29,6 +29,9 @@ import {
   type PluginPermission,
   type PluginRuntimeState,
   type ProcessHealthInfo,
+  type SandboxEmitTriggerInput,
+  type SandboxTriggerCommand,
+  type SandboxTriggerCommandResult,
   type ThemeTokens,
 } from '@superagent/shared'
 import { scanBundleJsSecurity, scanHostCjsSecurity } from './bundle-security'
@@ -86,6 +89,9 @@ const METHOD_PERMISSION_MAP: Array<[RegExp, PluginPermission]> = [
   [/^llm\./, 'llm.chat'],
   [/^bus\.publish/, 'bus.pub'],
   [/^bus\.subscribe/, 'bus.sub'],
+  [/^router\.emitTrigger$/, 'router.trigger.emit'],
+  [/^router\.(listTriggers|getStatus)$/, 'router.read'],
+  [/^router\.manage\./, 'router.manage'],
 ]
 
 export class SandboxHostService extends Service {
@@ -103,6 +109,11 @@ export class SandboxHostService extends Service {
     string,
     { resolve: (decision: BundleImportDecision) => void; timer: NodeJS.Timeout }
   >()
+  private readonly pendingTriggerCommands = new Map<
+    string,
+    { pluginId: string; resolve: (res: SandboxTriggerCommandResult) => void; timer: NodeJS.Timeout }
+  >()
+  private readonly triggerCmdState: { seq: number } = { seq: 0 }
   private readonly watchdogState: {
     timer: NodeJS.Timeout | null
     pingSeq: number
@@ -136,6 +147,11 @@ export class SandboxHostService extends Service {
         p.resolve('deny')
       }
       this.pendingBundleImports.clear()
+      for (const [, p] of this.pendingTriggerCommands) {
+        clearTimeout(p.timer)
+        p.resolve({ ok: false, error: 'SandboxHost disposed' })
+      }
+      this.pendingTriggerCommands.clear()
       this.terminateAllTier2()
     }, 'sandbox-host:cleanup')
   }
@@ -482,6 +498,7 @@ export class SandboxHostService extends Service {
       entry.state.enabled = nextEnabled
       if (!nextEnabled) {
         entry.state.status = 'disabled'
+        this.cancelPendingTriggerCommands(id, `Plugin ${id} disabled`)
         if (entry.state.manifest.tier === 2) {
           this.terminateTier2Entry(entry)
         }
@@ -669,6 +686,44 @@ export class SandboxHostService extends Service {
         return this.ownerCtx.get('edgeDock')?.setAutoHidePaused(pluginId, Boolean(args[0])) ?? false
       case 'dock.setInputFocused':
         return this.ownerCtx.get('edgeDock')?.setInputFocused(pluginId, Boolean(args[0])) ?? false
+      case 'router.emitTrigger': {
+        const raw = args[0]
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new Error('router.emitTrigger payload must be an object')
+        }
+        const payload = raw as SandboxEmitTriggerInput
+        const declared = entry.state.manifest.routerTriggers ?? []
+        const rawProviderType = String(payload.providerType ?? '').trim()
+        const expectedPrefix = `plugin.${pluginId}.`
+        const matched = declared.find(
+          (d) =>
+            rawProviderType === `${expectedPrefix}${d.name}` || rawProviderType === d.name
+        )
+        if (!matched) {
+          throw new Error(
+            `Plugin "${pluginId}" is not allowed to emit trigger for providerType "${rawProviderType}"`
+          )
+        }
+        const canonicalProviderType = `${expectedPrefix}${matched.name}`
+        const router = this.ownerCtx.get('agentRouter')
+        if (!router) {
+          return { ok: false, error: 'agentRouter unavailable' }
+        }
+        return router.ingestPluginTriggerEvent(pluginId, {
+          ...payload,
+          providerType: canonicalProviderType,
+        })
+      }
+      case 'router.replyTriggerCommand':
+        return this.resolveTriggerCommandReply(
+          pluginId,
+          String(args[0] ?? ''),
+          (args[1] as SandboxTriggerCommandResult) ?? { ok: true }
+        )
+      case 'router.listTriggers':
+        return this.ownerCtx.get('agentRouter')?.listTriggersForPlugin(pluginId) ?? []
+      case 'router.getStatus':
+        return this.ownerCtx.get('agentRouter')?.getStatus() ?? null
       default:
         throw new Error(`Disallowed sandbox RPC method: ${method}`)
     }
@@ -860,17 +915,43 @@ export class SandboxHostService extends Service {
           worker.postMessage({ type: 'init', pluginId, code: workerCode, format: workerFormat })
           this.broadcastPluginsUpdated()
         })
-        worker.on('message', (msg: { type?: string; topic?: string; payload?: unknown; error?: string }) => {
-          if (msg?.type === 'pong') {
-            this.recordTier2Pong(pluginId)
-          } else if (msg?.type === 'bus:publish' && msg.topic) {
-            if (entry.state.manifest.permissions.includes('bus.pub')) {
-              this.ownerCtx.gateway.publishBus(msg.topic, msg.payload, pluginId)
+        worker.on(
+          'message',
+          (msg: {
+            type?: string
+            topic?: string
+            reqId?: string
+            result?: unknown
+            payload?: unknown
+            error?: string
+          }) => {
+            if (msg?.type === 'pong') {
+              this.recordTier2Pong(pluginId)
+            } else if (msg?.type === 'bus:publish' && msg.topic) {
+              if (entry.state.manifest.permissions.includes('bus.pub')) {
+                this.ownerCtx.gateway.publishBus(msg.topic, msg.payload, pluginId)
+              }
+            } else if (msg?.type === 'router:emitTrigger') {
+              // P1-6：权限拒绝或单次触发校验失败仅记警告，不将整个插件打成 error 崩溃态
+              void this.handlePluginCall(pluginId, 'router.emitTrigger', [msg.payload]).catch(
+                (err) => {
+                  console.warn(
+                    `[sandbox-host] Tier 2 worker trigger emit rejected for "${pluginId}":`,
+                    err instanceof Error ? err.message : String(err)
+                  )
+                }
+              )
+            } else if (msg?.type === 'router:replyTriggerCommand') {
+              this.resolveTriggerCommandReply(
+                pluginId,
+                String(msg.reqId ?? ''),
+                (msg.result as SandboxTriggerCommandResult) ?? { ok: true }
+              )
+            } else if (msg?.type === 'error' && msg.error) {
+              this.markError(pluginId, msg.error)
             }
-          } else if (msg?.type === 'error' && msg.error) {
-            this.markError(pluginId, msg.error)
           }
-        })
+        )
         worker.on('exit', (code) => {
           if (t2.worker === worker) t2.worker = null
           if (entry.state.status === 'active' && code !== 0) {
@@ -994,8 +1075,98 @@ export class SandboxHostService extends Service {
 
   terminateAllTier2(): void {
     for (const entry of this.plugins.values()) {
+      this.cancelPendingTriggerCommands(entry.state.manifest.id, 'Sandbox shutting down')
       this.terminateTier2Entry(entry)
     }
+  }
+
+  private cancelPendingTriggerCommands(pluginId: string, reason: string): void {
+    for (const [reqId, pending] of Array.from(this.pendingTriggerCommands.entries())) {
+      if (pending.pluginId !== pluginId) continue
+      clearTimeout(pending.timer)
+      this.pendingTriggerCommands.delete(reqId)
+      pending.resolve({ ok: false, error: reason })
+    }
+  }
+
+  sendTriggerCommand(
+    pluginId: string,
+    cmd: Omit<SandboxTriggerCommand, 'reqId'>,
+    timeoutMs = 8000
+  ): Promise<SandboxTriggerCommandResult> {
+    const entry = this.plugins.get(pluginId)
+    if (!entry) {
+      return Promise.resolve({ ok: false, error: `Plugin not registered: ${pluginId}` })
+    }
+    if (cmd.action !== 'stop') {
+      if (
+        !entry.state.enabled ||
+        entry.state.status === 'circuit-broken' ||
+        entry.state.status === 'error'
+      ) {
+        return Promise.resolve({
+          ok: false,
+          error: `Plugin "${pluginId}" is unavailable (status=${entry.state.status})`,
+        })
+      }
+    }
+
+    const reqId = `trgcmd-${++this.triggerCmdState.seq}-${Date.now().toString(36)}`
+    const fullCmd: SandboxTriggerCommand = { ...cmd, reqId }
+
+    return new Promise<SandboxTriggerCommandResult>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingTriggerCommands.has(reqId)) return
+        this.pendingTriggerCommands.delete(reqId)
+        if (cmd.action === 'stop') {
+          resolve({ ok: true, summary: 'stop timeout (plugin assumed stopped)' })
+        } else {
+          resolve({
+            ok: false,
+            error: `Trigger command "${cmd.action}" timed out for plugin "${pluginId}"`,
+          })
+        }
+      }, timeoutMs)
+      timer.unref?.()
+      this.pendingTriggerCommands.set(reqId, { pluginId, resolve, timer })
+
+      try {
+        if (entry.tier2?.worker) {
+          entry.tier2.worker.postMessage({ type: 'trigger:command', command: fullCmd })
+        }
+      } catch {
+        // 忽略 worker 发送异常
+      }
+      try {
+        const wc = entry.tier2?.view?.webContents
+        if (wc && !wc.isDestroyed()) {
+          wc.send('sandbox:trigger-command', fullCmd)
+        }
+      } catch {
+        // 忽略 view 发送异常
+      }
+      try {
+        this.ownerCtx.gateway.broadcast('sandbox:trigger-command', {
+          pluginId,
+          command: fullCmd,
+        })
+      } catch {
+        // 忽略广播异常
+      }
+    })
+  }
+
+  resolveTriggerCommandReply(
+    pluginId: string,
+    reqId: string,
+    result: SandboxTriggerCommandResult
+  ): boolean {
+    const pending = this.pendingTriggerCommands.get(reqId)
+    if (!pending || pending.pluginId !== pluginId) return false
+    clearTimeout(pending.timer)
+    this.pendingTriggerCommands.delete(reqId)
+    pending.resolve(result)
+    return true
   }
 
   broadcastThemeToTier2(tokens: ThemeTokens): void {
@@ -1027,6 +1198,7 @@ export class SandboxHostService extends Service {
   circuitBreak(pluginId: string, reason: string): boolean {
     const entry = this.plugins.get(pluginId)
     if (!entry) return false
+    this.cancelPendingTriggerCommands(pluginId, `Plugin circuit-broken: ${reason}`)
     this.terminateTier2Entry(entry)
     entry.state.status = 'circuit-broken'
     entry.state.circuitBrokenReason = reason
@@ -1103,6 +1275,7 @@ export class SandboxHostService extends Service {
   async destroyPlugin(pluginId: string): Promise<boolean> {
     const entry = this.plugins.get(pluginId)
     if (!entry) return false
+    this.cancelPendingTriggerCommands(pluginId, `Plugin destroyed: ${pluginId}`)
     this.terminateTier2Entry(entry)
     this.ownerCtx.protocol.clearVirtualPlugin(pluginId)
     if (entry.state.source === 'dynamic') {

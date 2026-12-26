@@ -3,11 +3,15 @@ import type {
   ActiveOverlayTarget,
   AcpTestResult,
   AgentApprovalDecision,
+  AgentApprovalPolicy,
   AgentApprovalRequest,
+  AgentCommEnvelope,
   AgentConfig,
   AgentEvent,
   AgentMemoryEntry,
+  AgentMessageProvenance,
   AgentOverlayContext,
+  AgentRunStatus,
   AgentRuntimeInfo,
   AgentSessionDetail,
   AgentSessionMeta,
@@ -41,12 +45,24 @@ import type {
   PluginRect,
   ProviderModelsResponse,
   RecoverySnapshot,
+  RouterAgentConfig,
+  RouterEvent,
+  RouterHookPoint,
+  RouterStatusSummary,
+  RouterToolPolicy,
+  RouterTrustLevel,
+  SandboxEmitTriggerInput,
   ShowDesktopScope,
   SimpleRect,
   SplitAxis,
   TaskbarMode,
   ThemeTokens,
   ToolRiskLevel,
+  TriggerEvent,
+  TriggerInstanceConfig,
+  TriggerInstanceStatus,
+  TriggerProbeResult,
+  TriggerProviderSpec,
   WindowManagerState,
   WindowSwitcherState,
 } from '@superagent/shared'
@@ -85,6 +101,13 @@ export interface AgentToolContext {
   activeDisplayId?: string
   signal: AbortSignal
   emitProgress: (message: string) => void
+  callerKind?: 'worker' | 'router'
+  routerId?: string
+  traceId?: string
+  correlationId?: string
+  depth?: number
+  visitedRouterIds?: string[]
+  trustLevel?: RouterTrustLevel
 }
 
 export interface AgentTool<TInput = unknown, TOutput = unknown> {
@@ -93,10 +116,18 @@ export interface AgentTool<TInput = unknown, TOutput = unknown> {
   description: string
   inputSchema: Record<string, unknown>
   risk: ToolRiskLevel
+  visibility?: 'all' | 'worker' | 'router'
   timeoutMs?: number
   pluginId?: string
   serverId?: string
   execute(input: TInput, ctx: AgentToolContext): Promise<TOutput>
+}
+
+export interface AcpHttpMcpServerDeclaration {
+  type: 'http'
+  name: string
+  url: string
+  headers: Array<{ name: string; value: string }>
 }
 
 export interface AgentRuntimeAdapter {
@@ -114,6 +145,8 @@ export interface AgentRuntimeAdapter {
       activeDisplayId?: string
       workspaceCwd?: string
       attachments?: unknown[]
+      mcpServers?: AcpHttpMcpServerDeclaration[]
+      systemPrompt?: string
     },
     emit: (ev: AgentEvent) => void,
     signal: AbortSignal
@@ -123,7 +156,21 @@ export interface AgentRuntimeAdapter {
   cancel?(runId: string): Promise<void>
 }
 
+export interface InternalRouterRunSpec {
+  routerId: string
+  systemPrompt: string
+  toolPolicy: RouterToolPolicy
+  maxSteps: number
+  approvalPolicy?: AgentApprovalPolicy
+  trustLevel: RouterTrustLevel
+  traceId: string
+  correlationId?: string
+  depth: number
+  visitedRouterIds: string[]
+}
+
 export interface AgentSendMessageRequest {
+  runId?: string
   sessionId?: string
   prompt: string
   runtimeId?: string
@@ -134,19 +181,60 @@ export interface AgentSendMessageRequest {
   activeDisplayId?: string
   workspaceId?: string
   attachments?: unknown[]
+  provenance?: AgentMessageProvenance
+  busyPolicy?: 'queue' | 'reject' | 'interrupt'
+  onApproval?: 'return-pending' | 'wait'
+  trustLevel?: RouterTrustLevel
+  traceId?: string
+  correlationId?: string
+  depth?: number
+  visitedRouterIds?: string[]
+  callerRouterId?: string
+  parentRouterSessionId?: string
+  internalRouterRun?: InternalRouterRunSpec
+}
+
+export interface AgentSendMessageResult {
+  sessionId: string
+  runId: string
+  runtimeId: string
+  queued?: boolean
+  rejectedBusy?: boolean
+  activeRunId?: string
+  status?: 'waiting-approval'
+  pendingApprovalId?: string
+  pendingApprovalSummary?: string
+}
+
+export interface AgentSessionRunStatus {
+  activeRunId?: string
+  status: AgentRunStatus
+  pendingApprovalId?: string
+  pendingApprovalSummary?: string
+  queueLength: number
 }
 
 export interface AgentServiceContract {
-  sendMessage(req: AgentSendMessageRequest): Promise<{ sessionId: string; runId: string; runtimeId: string }>
+  sendMessage(req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
   cancelRun(runId: string): Promise<boolean>
   respondApproval(approvalId: string, decision: AgentApprovalDecision): boolean
   getStatus(): AgentStatusSummary
+  getSessionRunStatus(sessionId: string): AgentSessionRunStatus
   listPendingApprovals(): AgentApprovalRequest[]
   listSessions(): Promise<AgentSessionMeta[]>
   getSession(sessionId: string): Promise<AgentSessionDetail | null>
-  createSession(opts?: { title?: string; runtimeId?: string; workspaceId?: string }): Promise<AgentSessionDetail>
+  createSession(opts?: {
+    title?: string
+    runtimeId?: string
+    workspaceId?: string
+    sessionKind?: 'worker' | 'router'
+    routerId?: string
+    parentRouterId?: string
+    tags?: string[]
+  }): Promise<AgentSessionDetail>
   renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null>
   pinSession(sessionId: string, pinned: boolean): Promise<AgentSessionMeta | null>
+  setSessionUnread(sessionId: string, unread: boolean): Promise<AgentSessionMeta | null>
   deleteSession(sessionId: string): Promise<boolean>
   listWorkspaces(): Promise<AgentWorkspace[]>
   createWorkspace(input: {
@@ -155,10 +243,27 @@ export interface AgentServiceContract {
     color?: string
     defaultRuntimeId?: string
     defaultModelId?: string
+    tags?: string[]
+    description?: string
+    ownerRouterId?: string
   }): Promise<AgentWorkspace>
   updateWorkspace(
     id: string,
-    patch: Partial<Pick<AgentWorkspace, 'name' | 'rootPath' | 'color' | 'defaultRuntimeId' | 'defaultModelId' | 'collapsed' | 'sortOrder'>>
+    patch: Partial<
+      Pick<
+        AgentWorkspace,
+        | 'name'
+        | 'rootPath'
+        | 'color'
+        | 'defaultRuntimeId'
+        | 'defaultModelId'
+        | 'collapsed'
+        | 'sortOrder'
+        | 'tags'
+        | 'description'
+        | 'ownerRouterId'
+      >
+    >
   ): Promise<AgentWorkspace | null>
   deleteWorkspace(id: string, opts?: { deleteSessions?: boolean }): Promise<boolean>
   moveSessionToWorkspace(sessionId: string, workspaceId: string | null): Promise<AgentSessionMeta | null>
@@ -401,6 +506,103 @@ export interface EdgeDockServiceContract {
   dispose(): void
 }
 
+export interface TriggerEmitFn {
+  (
+    ev: Omit<TriggerEvent, 'eventId' | 'triggerId' | 'providerType' | 'source' | 'pluginId' | 'trustLevel' | 'traceId' | 'depth'> & {
+      eventId?: string
+      traceId?: string
+      depth?: number
+      trustLevel?: RouterTrustLevel
+    }
+  ): Promise<{ ok: boolean; eventId?: string; dropped?: boolean; reason?: string }>
+}
+
+export interface TriggerRuntimeHelpers {
+  getState(): Promise<Record<string, unknown>>
+  setState(next: Record<string, unknown>): Promise<void>
+  resolveWorkspacePath(workspaceId: string): Promise<string | undefined>
+  reportError(err: string): void
+}
+
+export interface TriggerProviderRuntime {
+  spec: TriggerProviderSpec
+  validateConfig?(config: Record<string, unknown>): { ok: true; data: Record<string, unknown> } | { ok: false; error: string }
+  startInstance(
+    instance: TriggerInstanceConfig,
+    emit: TriggerEmitFn,
+    helpers: TriggerRuntimeHelpers
+  ): Promise<void>
+  stopInstance(triggerId: string): Promise<void>
+  probe?(instance: TriggerInstanceConfig): Promise<TriggerProbeResult>
+}
+
+export interface RouterHostHookContext {
+  point: RouterHookPoint
+  event?: TriggerEvent
+  trigger?: TriggerInstanceConfig
+  router?: RouterAgentConfig
+  candidateRouterIds?: string[]
+  targetSessionId?: string
+  prompt?: string
+  envelope?: AgentCommEnvelope
+  resultText?: string
+  error?: string
+}
+
+export type RouterHostHookResult =
+  | void
+  | 'continue'
+  | 'drop'
+  | 'block'
+  | { patchEvent?: Partial<TriggerEvent> }
+  | { overrideRouterIds?: string[] }
+  | { patchPrompt?: string }
+
+export interface RouterHostHook {
+  id: string
+  point: RouterHookPoint
+  priority?: number
+  timeoutMs?: number
+  handler: (ctx: RouterHostHookContext) => Promise<RouterHostHookResult> | RouterHostHookResult
+}
+
+export interface AgentRouterServiceContract {
+  listRouters(): Promise<RouterAgentConfig[]>
+  getRouter(id: string): Promise<RouterAgentConfig | null>
+  createRouter(input: Partial<RouterAgentConfig> & { name: string }): Promise<RouterAgentConfig>
+  updateRouter(id: string, patch: Partial<RouterAgentConfig>): Promise<RouterAgentConfig | null>
+  deleteRouter(id: string): Promise<boolean>
+  listTriggerProviders(): TriggerProviderSpec[]
+  listTriggers(routerId?: string): Promise<Array<TriggerInstanceConfig & { runtime?: TriggerInstanceStatus }>>
+  listTriggersForPlugin(pluginId: string): Promise<TriggerInstanceConfig[]>
+  createTrigger(input: Omit<TriggerInstanceConfig, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }): Promise<TriggerInstanceConfig>
+  updateTrigger(id: string, patch: Partial<TriggerInstanceConfig>): Promise<TriggerInstanceConfig | null>
+  toggleTrigger(id: string, enabled: boolean): Promise<TriggerInstanceConfig | null>
+  deleteTrigger(id: string): Promise<boolean>
+  probeTrigger(id: string, opts?: { dryRun?: boolean }): Promise<TriggerProbeResult>
+  listDispatches(opts?: { routerId?: string; limit?: number }): Promise<AgentCommEnvelope[]>
+  getStatus(): Promise<RouterStatusSummary>
+  dispatchFromSearch(routerId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
+  dispatchToRouterSession(routerId: string, sessionId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
+  registerHook(hook: RouterHostHook): () => void
+  registerTriggerProvider(runtime: TriggerProviderRuntime): () => void
+  ingestPluginTriggerEvent(
+    pluginId: string,
+    payload: SandboxEmitTriggerInput
+  ): Promise<{ ok: boolean; eventId?: string; dropped?: boolean; error?: string }>
+  reportFromWorker(input: {
+    sessionId: string
+    routerId?: string
+    correlationId?: string
+    traceId?: string
+    trustLevel?: RouterTrustLevel
+    summary: string
+    content: string
+    urgent?: boolean
+  }): Promise<{ ok: boolean; messageId?: string; error?: string }>
+  emergencyStop(): Promise<void>
+}
+
 export const HOST_RUNTIME_DEPS_SERVICE = 'hostDeps'
 
 declare module '@deepseek-ai/cordis' {
@@ -416,6 +618,7 @@ declare module '@deepseek-ai/cordis' {
     edgeDock: EdgeDockServiceContract
     llm: LlmServiceContract
     agent: AgentServiceContract
+    agentRouter: AgentRouterServiceContract
     wm: WindowManagerServiceContract
     switcher: WindowSwitcherServiceContract
     explorer: FileExplorerServiceContract
@@ -430,6 +633,10 @@ declare module '@deepseek-ai/cordis' {
     'llm:provider-changed': (provider: LlmProviderConfig) => void
     'agent:event': (event: AgentEvent) => void
     'agent:status': (status: AgentStatusSummary) => void
+    'agent:emergency-stop': () => void
+    'router:updated': () => void
+    'router:event': (event: RouterEvent) => void
+    'router:status': (status: RouterStatusSummary) => void
   }
 }
 

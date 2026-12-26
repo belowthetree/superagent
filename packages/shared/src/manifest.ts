@@ -45,6 +45,9 @@ export const PLUGIN_PERMISSIONS = [
   'llm.chat',
   'bus.pub',
   'bus.sub',
+  'router.trigger.emit',
+  'router.read',
+  'router.manage',
 ] as const
 
 export type PluginPermission = (typeof PLUGIN_PERMISSIONS)[number]
@@ -56,6 +59,9 @@ export const SENSITIVE_PERMISSIONS: ReadonlySet<PluginPermission> = new Set<Plug
   'shell.open',
   'os.window',
   'llm.chat',
+  'router.trigger.emit',
+  'router.read',
+  'router.manage',
 ])
 
 export const PERMISSION_LABELS: Record<PluginPermission, string> = {
@@ -67,6 +73,9 @@ export const PERMISSION_LABELS: Record<PluginPermission, string> = {
   'llm.chat': '调用大模型路由',
   'bus.pub': '发布跨插件事件',
   'bus.sub': '订阅跨插件事件',
+  'router.trigger.emit': '向路由 Agent 发送触发事件',
+  'router.read': '读取路由 Agent 与触发器状态',
+  'router.manage': '管理路由 Agent 与触发器配置',
 }
 
 export const PropSchemaFieldSchema = z.object({
@@ -104,6 +113,7 @@ export const PluginAgentToolDeclarationSchema = z.object({
   description: z.string().min(1).max(400),
   inputSchema: z.record(z.string(), z.unknown()).default({ type: 'object', properties: {} }),
   risk: z.enum(['read', 'mutate', 'dangerous']).default('mutate'),
+  visibility: z.enum(['all', 'worker', 'router']).optional(),
   timeoutMs: z.number().int().positive().max(300000).optional(),
 })
 
@@ -112,7 +122,32 @@ export interface PluginAgentToolDeclaration {
   description: string
   inputSchema: Record<string, unknown>
   risk: ToolRiskLevel
+  visibility?: 'all' | 'worker' | 'router'
   timeoutMs?: number
+}
+
+export const PluginRouterTriggerEventSchema = z.object({
+  name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, 'Trigger event name must be alphanumeric with ._-'),
+  label: z.string().min(1).max(80),
+  description: z.string().max(300).optional(),
+})
+
+export const PluginRouterTriggerDeclarationSchema = z.object({
+  name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, 'Trigger name must be alphanumeric with ._-'),
+  label: z.string().min(1).max(80),
+  description: z.string().min(1).max(400),
+  events: z.array(PluginRouterTriggerEventSchema).min(1),
+  configSchema: z.record(z.string(), z.unknown()).default({ type: 'object', properties: {} }),
+  payloadSchema: z.record(z.string(), z.unknown()).optional(),
+})
+
+export interface PluginRouterTriggerDeclaration {
+  name: string
+  label: string
+  description: string
+  events: Array<{ name: string; label: string; description?: string }>
+  configSchema: Record<string, unknown>
+  payloadSchema?: Record<string, unknown>
 }
 
 export const DeskPluginManifestSchema = z.object({
@@ -136,6 +171,7 @@ export const DeskPluginManifestSchema = z.object({
   requires: z.record(z.string(), z.string()).optional(),
   nativeAddons: z.array(NativeAddonDeclarationSchema).optional(),
   agentTools: z.array(PluginAgentToolDeclarationSchema).optional(),
+  routerTriggers: z.array(PluginRouterTriggerDeclarationSchema).optional(),
 })
 
 export interface DeskPluginManifest {
@@ -167,6 +203,7 @@ export interface DeskPluginManifest {
   requires?: Record<string, string>
   nativeAddons?: NativeAddonDeclaration[]
   agentTools?: PluginAgentToolDeclaration[]
+  routerTriggers?: PluginRouterTriggerDeclaration[]
 }
 
 export function extractDefaultProps(schema?: Record<string, PropSchemaField>): Record<string, unknown> {

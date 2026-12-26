@@ -1,3 +1,5 @@
+import type { AgentMessageProvenance } from './router'
+
 export type ToolRiskLevel = 'read' | 'mutate' | 'dangerous'
 
 export type AgentApprovalPolicy = 'strict' | 'balanced' | 'trusted'
@@ -73,6 +75,12 @@ export interface AgentRoleBinding {
    * 未设置 / `'default'` 表示“跟随模型默认”。
    */
   reasoningEffort?: string
+  /**
+   * 关联的路由 Agent ID。
+   * 缺省（undefined）表示在启用 AgentRouterService 时使用默认路由 `router-search-default`；
+   * 设为空字符串 `''` 表示显式禁用路由（直连模型）。
+   */
+  routerId?: string
 }
 
 export interface AgentRolesConfig {
@@ -141,6 +149,7 @@ export interface AgentToolSummary {
   description: string
   inputSchema: Record<string, unknown>
   risk: ToolRiskLevel
+  visibility?: 'all' | 'worker' | 'router'
   timeoutMs?: number
   pluginId?: string
   serverId?: string
@@ -160,11 +169,24 @@ export interface AgentApprovalRequest {
   createdAt: number
 }
 
+export type ToolCallKind =
+  | 'read'
+  | 'edit'
+  | 'delete'
+  | 'execute'
+  | 'search'
+  | 'fetch'
+  | 'think'
+  | 'other'
+
 export interface AgentToolCallRecord {
   id: string
   name: string
   source: 'builtin' | 'plugin' | 'mcp' | 'acp'
   risk: ToolRiskLevel
+  kind?: ToolCallKind
+  title?: string
+  summary?: string
   args: unknown
   status: 'pending' | 'waiting-approval' | 'running' | 'ok' | 'error' | 'denied' | 'cancelled'
   result?: unknown
@@ -174,6 +196,11 @@ export interface AgentToolCallRecord {
   progressMessages?: string[]
 }
 
+export type AgentMessageBlock =
+  | { kind: 'thought'; id: string; text: string }
+  | { kind: 'tool-call'; toolCall: AgentToolCallRecord }
+  | { kind: 'text'; id: string; text: string }
+
 export interface AgentSessionMessage {
   id: string
   role: 'system' | 'user' | 'assistant' | 'tool'
@@ -181,6 +208,7 @@ export interface AgentSessionMessage {
   reasoning?: string
   kind?: 'message' | 'summary'
   toolCalls?: AgentToolCallRecord[]
+  blocks?: AgentMessageBlock[]
   toolCallId?: string
   toolName?: string
   runtimeId?: string
@@ -188,6 +216,7 @@ export interface AgentSessionMessage {
   createdAt: number
   /** 当 `kind: 'summary'` 时，表示此检查点所覆盖的 `session.messages` 结束索引（含）。 */
   summarizedThroughIndex?: number
+  provenance?: AgentMessageProvenance
 }
 
 export interface AgentApprovalRecord {
@@ -209,6 +238,9 @@ export interface AgentWorkspace {
   defaultModelId?: string
   collapsed?: boolean
   sortOrder?: number
+  tags?: string[]
+  description?: string
+  ownerRouterId?: string
   createdAt: number
   updatedAt: number
 }
@@ -220,6 +252,10 @@ export interface AgentSessionMeta {
   runtimeId: string
   workspaceId?: string
   unread?: boolean
+  sessionKind?: 'worker' | 'router'
+  routerId?: string
+  parentRouterId?: string
+  tags?: string[]
   createdAt: number
   updatedAt: number
   messageCount: number

@@ -1,0 +1,621 @@
+import type {
+  AgentEvent,
+  AgentMessageBlock,
+  AgentSessionMessage,
+  AgentToolCallRecord,
+  ToolCallKind,
+} from '@superagent/shared'
+
+export interface ToolCallMetaInput {
+  acpKind?: string | null
+  title?: string
+  locations?: Array<{ path?: string }> | null
+}
+
+export interface ToolCallDisplayInfo {
+  kind: ToolCallKind
+  displayName: string
+  summary?: string
+}
+
+export interface WorkBlocksSummary {
+  thoughtCount: number
+  editedFileCount: number
+  commandCount: number
+  readFileCount: number
+  searchCount: number
+  otherToolCount: number
+  label: string
+}
+
+export interface ConversationTurn {
+  entryKind: 'turn'
+  id: string
+  userMessage?: AgentSessionMessage
+  assistantMessages: AgentSessionMessage[]
+  workBlocks: AgentMessageBlock[]
+  finalReplyBlocks: Array<Extract<AgentMessageBlock, { kind: 'text' }>>
+  trailingBlocks: AgentMessageBlock[]
+  assistantMeta?: {
+    model?: string
+    runtimeId?: string
+    createdAt: number
+  }
+  copyText: string
+}
+
+export type ConversationEntry =
+  | { entryKind: 'summary'; id: string; message: AgentSessionMessage }
+  | ConversationTurn
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function readString(rec: Record<string, unknown> | null, keys: readonly string[]): string | undefined {
+  if (!rec) return undefined
+  for (const k of keys) {
+    const val = rec[k]
+    if (typeof val === 'string') {
+      const trimmed = val.trim()
+      if (trimmed) return trimmed
+    }
+  }
+  return undefined
+}
+
+function readNumber(rec: Record<string, unknown> | null, keys: readonly string[]): number | undefined {
+  if (!rec) return undefined
+  for (const k of keys) {
+    const val = rec[k]
+    if (typeof val === 'number' && Number.isFinite(val)) return val
+  }
+  return undefined
+}
+
+function normalizeSingleLine(text: string, maxLen = 180): string {
+  const compact = text.replace(/\s+/g, ' ').trim()
+  if (compact.length <= maxLen) return compact
+  return `${compact.slice(0, maxLen - 1)}…`
+}
+
+function normalizeAcpKind(rawKind: string | null | undefined): ToolCallKind | undefined {
+  if (!rawKind) return undefined
+  switch (rawKind.trim().toLowerCase()) {
+    case 'read':
+      return 'read'
+    case 'edit':
+      return 'edit'
+    case 'delete':
+      return 'delete'
+    case 'execute':
+      return 'execute'
+    case 'search':
+      return 'search'
+    case 'fetch':
+      return 'fetch'
+    case 'think':
+      return 'think'
+    default:
+      return undefined
+  }
+}
+
+function inferKindFromName(name: string): ToolCallKind {
+  const lower = name.trim().toLowerCase()
+  if (!lower) return 'other'
+  if (/(?:^|[._:/-])(shell|bash|sh|zsh|powershell|pwsh|cmd|exec|execute|terminal|run_command)$/.test(lower)) {
+    return 'execute'
+  }
+  if (/(?:^|[._:/-])(read|read_file|view_file|cat|open_file)$/.test(lower)) {
+    return 'read'
+  }
+  if (
+    /(?:^|[._:/-])(edit|edit_file|write|write_file|patch|apply_patch|replace|str_replace|modify)$/.test(
+      lower
+    )
+  ) {
+    return 'edit'
+  }
+  if (/(?:^|[._:/-])(delete|delete_file|remove|rm|unlink)$/.test(lower)) {
+    return 'delete'
+  }
+  if (/(?:^|[._:/-])(search|grep|glob|find|ripgrep|web_search|search_files)$/.test(lower)) {
+    return 'search'
+  }
+  if (/(?:^|[._:/-])(fetch|web_fetch|http_get|curl|browse)$/.test(lower)) {
+    return 'fetch'
+  }
+  if (/(?:^|[._:/-])(think|thinking|thought|reasoning)$/.test(lower)) {
+    return 'think'
+  }
+  return 'other'
+}
+
+export function deriveToolCallMeta(
+  name: string,
+  args: unknown,
+  opts?: ToolCallMetaInput
+): { kind: ToolCallKind; summary?: string } {
+  const kind = normalizeAcpKind(opts?.acpKind) ?? inferKindFromName(name)
+  const rec = isRecord(args) ? args : null
+  const cleanTitle =
+    typeof opts?.title === 'string' &&
+    opts.title.trim() &&
+    opts.title.trim().toLowerCase() !== name.trim().toLowerCase()
+      ? opts.title.trim()
+      : undefined
+  const firstLocation = opts?.locations?.find((l) => typeof l?.path === 'string' && l.path.trim())
+    ?.path?.trim()
+
+  let summary: string | undefined
+  switch (kind) {
+    case 'execute': {
+      const cmd = readString(rec, ['command', 'cmd', 'script']) ?? cleanTitle
+      if (cmd) summary = normalizeSingleLine(cmd, 240)
+      break
+    }
+    case 'read':
+    case 'edit':
+    case 'delete': {
+      const filePath =
+        firstLocation ?? readString(rec, ['filePath', 'file_path', 'path', 'file']) ?? cleanTitle
+      if (filePath) {
+        const line = kind === 'read' ? readNumber(rec, ['offset', 'line', 'startLine']) : undefined
+        summary = line !== undefined && line > 0 ? `${filePath}:${line}` : filePath
+      }
+      break
+    }
+    case 'search': {
+      const q = readString(rec, ['query', 'pattern', 'regex', 'keyword']) ?? cleanTitle
+      if (q) summary = normalizeSingleLine(q, 140)
+      break
+    }
+    case 'fetch': {
+      const url = readString(rec, ['url', 'uri']) ?? cleanTitle
+      if (url) summary = normalizeSingleLine(url, 180)
+      break
+    }
+    case 'think':
+    case 'other':
+    default: {
+      const fallback =
+        cleanTitle ??
+        readString(rec, [
+          'workspaceId',
+          'sessionId',
+          'name',
+          'title',
+          'path',
+          'filePath',
+          'url',
+          'query',
+          'prompt',
+          'summary',
+          'command',
+          'pluginId',
+        ])
+      if (fallback) summary = normalizeSingleLine(fallback, 120)
+      break
+    }
+  }
+
+  return { kind, ...(summary ? { summary } : {}) }
+}
+
+function isWindowsStylePath(p: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(p) || p.includes('\\')
+}
+
+export function stripWorkspaceCwdPrefix(filePath: string, cwd?: string): string {
+  const cleanFile = filePath.trim()
+  const cleanCwd = cwd?.trim()
+  if (!cleanFile || !cleanCwd) return cleanFile
+
+  const win = isWindowsStylePath(cleanFile) || isWindowsStylePath(cleanCwd)
+  const normFile = cleanFile.replace(/\\/g, '/')
+  const normCwd = cleanCwd.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!normCwd) return cleanFile
+
+  const cmpFile = win ? normFile.toLowerCase() : normFile
+  const cmpCwd = win ? normCwd.toLowerCase() : normCwd
+
+  if (cmpFile === cmpCwd) return '.'
+  if (cmpFile.startsWith(`${cmpCwd}/`)) {
+    return normFile.slice(normCwd.length + 1)
+  }
+  return cleanFile
+}
+
+function stripPathSummary(summary: string, cwd?: string): string {
+  const m = /^(.*)(:\d+)$/.exec(summary)
+  if (m) {
+    return `${stripWorkspaceCwdPrefix(m[1], cwd)}${m[2]}`
+  }
+  return stripWorkspaceCwdPrefix(summary, cwd)
+}
+
+export function formatToolCallDisplay(
+  call: AgentToolCallRecord,
+  cwd?: string
+): ToolCallDisplayInfo {
+  const derived = deriveToolCallMeta(call.name, call.args, {
+    acpKind: call.kind,
+    title: call.title,
+  })
+  const kind = call.kind ?? derived.kind
+  const rawSummary = call.summary ?? derived.summary
+
+  switch (kind) {
+    case 'execute':
+      return {
+        kind,
+        displayName: 'Shell',
+        ...(rawSummary ? { summary: rawSummary } : {}),
+      }
+    case 'read':
+      return {
+        kind,
+        displayName: '读取',
+        ...(rawSummary ? { summary: stripPathSummary(rawSummary, cwd) } : {}),
+      }
+    case 'edit':
+      return {
+        kind,
+        displayName: '编辑',
+        ...(rawSummary ? { summary: stripPathSummary(rawSummary, cwd) } : {}),
+      }
+    case 'delete':
+      return {
+        kind,
+        displayName: '删除',
+        ...(rawSummary ? { summary: stripPathSummary(rawSummary, cwd) } : {}),
+      }
+    case 'search':
+      return {
+        kind,
+        displayName: '搜索',
+        ...(rawSummary ? { summary: rawSummary } : {}),
+      }
+    case 'fetch':
+      return {
+        kind,
+        displayName: '抓取',
+        ...(rawSummary ? { summary: rawSummary } : {}),
+      }
+    case 'think':
+      return {
+        kind,
+        displayName: '思考',
+        ...(rawSummary ? { summary: rawSummary } : {}),
+      }
+    case 'other':
+    default:
+      return {
+        kind,
+        displayName: call.name,
+        ...(rawSummary ? { summary: rawSummary } : {}),
+      }
+  }
+}
+
+function isEmptyPlainObject(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value as Record<string, unknown>).length === 0
+  )
+}
+
+function mergeToolCallRecord(
+  prev: AgentToolCallRecord,
+  incoming: AgentToolCallRecord
+): AgentToolCallRecord {
+  const mergedArgs =
+    isEmptyPlainObject(incoming.args) && !isEmptyPlainObject(prev.args)
+      ? prev.args
+      : incoming.args !== undefined
+        ? incoming.args
+        : prev.args
+  const mergedProgress =
+    incoming.progressMessages && incoming.progressMessages.length > 0
+      ? incoming.progressMessages
+      : prev.progressMessages
+
+  return {
+    ...prev,
+    ...incoming,
+    name: incoming.name || prev.name,
+    kind: incoming.kind && incoming.kind !== 'other' ? incoming.kind : (prev.kind ?? incoming.kind),
+    title: incoming.title || prev.title,
+    summary: incoming.summary || prev.summary,
+    args: mergedArgs,
+    ...(mergedProgress && mergedProgress.length > 0 ? { progressMessages: mergedProgress } : {}),
+  }
+}
+
+export function applyAgentEventToBlocks(
+  blocks: readonly AgentMessageBlock[],
+  ev: AgentEvent
+): AgentMessageBlock[] {
+  switch (ev.type) {
+    case 'reasoning-delta': {
+      if (!ev.delta) return blocks as AgentMessageBlock[]
+      const last = blocks[blocks.length - 1]
+      if (last && last.kind === 'thought') {
+        const next = blocks.slice()
+        next[next.length - 1] = { ...last, text: last.text + ev.delta }
+        return next
+      }
+      return [
+        ...blocks,
+        {
+          kind: 'thought',
+          id: `blk-th-${blocks.length}-${ev.ts.toString(36)}`,
+          text: ev.delta,
+        },
+      ]
+    }
+    case 'text-delta': {
+      if (!ev.delta) return blocks as AgentMessageBlock[]
+      const last = blocks[blocks.length - 1]
+      if (last && last.kind === 'text') {
+        const next = blocks.slice()
+        next[next.length - 1] = { ...last, text: last.text + ev.delta }
+        return next
+      }
+      return [
+        ...blocks,
+        {
+          kind: 'text',
+          id: `blk-tx-${blocks.length}-${ev.ts.toString(36)}`,
+          text: ev.delta,
+        },
+      ]
+    }
+    case 'tool-call': {
+      const idx = blocks.findIndex(
+        (b) => b.kind === 'tool-call' && b.toolCall.id === ev.toolCall.id
+      )
+      if (idx >= 0) {
+        const existing = blocks[idx] as Extract<AgentMessageBlock, { kind: 'tool-call' }>
+        const next = blocks.slice()
+        next[idx] = {
+          kind: 'tool-call',
+          toolCall: mergeToolCallRecord(existing.toolCall, ev.toolCall),
+        }
+        return next
+      }
+      return [...blocks, { kind: 'tool-call', toolCall: { ...ev.toolCall } }]
+    }
+    case 'tool-progress': {
+      const msg = ev.message.trim()
+      if (!msg) return blocks as AgentMessageBlock[]
+      const idx = blocks.findIndex(
+        (b) => b.kind === 'tool-call' && b.toolCall.id === ev.toolCallId
+      )
+      if (idx < 0) return blocks as AgentMessageBlock[]
+      const existing = blocks[idx] as Extract<AgentMessageBlock, { kind: 'tool-call' }>
+      const prevList = existing.toolCall.progressMessages ?? []
+      if (prevList[prevList.length - 1] === msg) {
+        return blocks as AgentMessageBlock[]
+      }
+      const next = blocks.slice()
+      next[idx] = {
+        kind: 'tool-call',
+        toolCall: {
+          ...existing.toolCall,
+          progressMessages: [...prevList, msg],
+        },
+      }
+      return next
+    }
+    case 'tool-result': {
+      const idx = blocks.findIndex(
+        (b) => b.kind === 'tool-call' && b.toolCall.id === ev.toolCallId
+      )
+      if (idx < 0) return blocks as AgentMessageBlock[]
+      const existing = blocks[idx] as Extract<AgentMessageBlock, { kind: 'tool-call' }>
+      const next = blocks.slice()
+      next[idx] = {
+        kind: 'tool-call',
+        toolCall: {
+          ...existing.toolCall,
+          status: ev.ok ? 'ok' : ev.error?.includes('拒绝') ? 'denied' : 'error',
+          result: ev.result,
+          error: ev.error,
+          truncated: ev.truncated,
+          durationMs: ev.durationMs,
+        },
+      }
+      return next
+    }
+    default:
+      return blocks as AgentMessageBlock[]
+  }
+}
+
+export function summarizeWorkBlocks(
+  blocks: readonly AgentMessageBlock[],
+  cwd?: string
+): WorkBlocksSummary {
+  const editedFiles = new Set<string>()
+  const readFiles = new Set<string>()
+  let thoughtCount = 0
+  let commandCount = 0
+  let searchCount = 0
+  let otherToolCount = 0
+
+  for (const block of blocks) {
+    if (block.kind === 'thought') {
+      if (block.text.trim()) thoughtCount += 1
+      continue
+    }
+    if (block.kind !== 'tool-call') continue
+    const info = formatToolCallDisplay(block.toolCall, cwd)
+    switch (info.kind) {
+      case 'edit':
+      case 'delete':
+        editedFiles.add(info.summary || `${block.toolCall.id}`)
+        break
+      case 'execute':
+        commandCount += 1
+        break
+      case 'read':
+        readFiles.add(info.summary || `${block.toolCall.id}`)
+        break
+      case 'search':
+        searchCount += 1
+        break
+      default:
+        otherToolCount += 1
+        break
+    }
+  }
+
+  const parts: string[] = []
+  if (editedFiles.size > 0) parts.push(`编辑 ${editedFiles.size} 个文件`)
+  if (commandCount > 0) parts.push(`执行 ${commandCount} 条命令`)
+  if (readFiles.size > 0) parts.push(`读取 ${readFiles.size} 个文件`)
+  if (searchCount > 0) parts.push(`搜索 ${searchCount} 次`)
+  if (otherToolCount > 0) parts.push(`调用 ${otherToolCount} 个工具`)
+
+  const label =
+    parts.length > 0 ? parts.join('、') : thoughtCount > 0 ? '思考过程' : '过程详情'
+
+  return {
+    thoughtCount,
+    editedFileCount: editedFiles.size,
+    commandCount,
+    readFileCount: readFiles.size,
+    searchCount,
+    otherToolCount,
+    label,
+  }
+}
+
+function extractLegacyAssistantBlocks(
+  msg: AgentSessionMessage,
+  isLastInTurn: boolean
+): AgentMessageBlock[] {
+  if (msg.blocks && msg.blocks.length > 0) {
+    return msg.blocks.filter((b) =>
+      b.kind === 'tool-call' ? true : b.text.trim().length > 0
+    )
+  }
+
+  const out: AgentMessageBlock[] = []
+  if (msg.reasoning && msg.reasoning.trim()) {
+    out.push({ kind: 'thought', id: `${msg.id}-th`, text: msg.reasoning })
+  }
+  const hasTools = Boolean(msg.toolCalls && msg.toolCalls.length > 0)
+  const hasText = Boolean(msg.content && msg.content.trim())
+
+  if (hasTools && hasText && isLastInTurn) {
+    // 兼容旧格式单条记录（例如外接 ACP 同时保存了 content 与 toolCalls）：工具在上，最终答复在下
+    for (const tc of msg.toolCalls!) {
+      out.push({ kind: 'tool-call', toolCall: tc })
+    }
+    out.push({ kind: 'text', id: `${msg.id}-tx`, text: msg.content })
+    return out
+  }
+
+  if (hasText) {
+    out.push({ kind: 'text', id: `${msg.id}-tx`, text: msg.content })
+  }
+  if (hasTools) {
+    for (const tc of msg.toolCalls!) {
+      out.push({ kind: 'tool-call', toolCall: tc })
+    }
+  }
+  return out
+}
+
+function flushTurn(
+  userMessage: AgentSessionMessage | undefined,
+  assistantMessages: AgentSessionMessage[],
+  fallbackIdx: number
+): ConversationTurn {
+  const allBlocks: AgentMessageBlock[] = []
+  assistantMessages.forEach((msg, idx) => {
+    const isLast = idx === assistantMessages.length - 1
+    allBlocks.push(...extractLegacyAssistantBlocks(msg, isLast))
+  })
+
+  let lastTextIdx = -1
+  for (let i = allBlocks.length - 1; i >= 0; i -= 1) {
+    const b = allBlocks[i]
+    if (b.kind === 'text' && b.text.trim().length > 0) {
+      lastTextIdx = i
+      break
+    }
+  }
+
+  const workBlocks = lastTextIdx >= 0 ? allBlocks.slice(0, lastTextIdx) : allBlocks
+  const finalReplyBlocks =
+    lastTextIdx >= 0
+      ? [allBlocks[lastTextIdx] as Extract<AgentMessageBlock, { kind: 'text' }>]
+      : []
+  const trailingBlocks = lastTextIdx >= 0 ? allBlocks.slice(lastTextIdx + 1) : []
+
+  const lastAssistant = assistantMessages[assistantMessages.length - 1]
+  const assistantMeta = lastAssistant
+    ? {
+        model: lastAssistant.model,
+        runtimeId: lastAssistant.runtimeId,
+        createdAt: lastAssistant.createdAt,
+      }
+    : undefined
+
+  return {
+    entryKind: 'turn',
+    id: userMessage?.id ?? assistantMessages[0]?.id ?? `turn-${fallbackIdx}`,
+    userMessage,
+    assistantMessages,
+    workBlocks,
+    finalReplyBlocks,
+    trailingBlocks,
+    assistantMeta,
+    copyText: finalReplyBlocks.map((b) => b.text).join('\n\n'),
+  }
+}
+
+export function buildConversationTurns(
+  messages: readonly AgentSessionMessage[]
+): ConversationEntry[] {
+  const entries: ConversationEntry[] = []
+  let currentUser: AgentSessionMessage | undefined
+  let currentAssistants: AgentSessionMessage[] = []
+  let turnSeq = 0
+
+  const commit = () => {
+    if (!currentUser && currentAssistants.length === 0) return
+    entries.push(flushTurn(currentUser, currentAssistants, turnSeq))
+    turnSeq += 1
+    currentUser = undefined
+    currentAssistants = []
+  }
+
+  for (const msg of messages) {
+    if (msg.kind === 'summary') {
+      commit()
+      entries.push({ entryKind: 'summary', id: msg.id, message: msg })
+      continue
+    }
+    if (msg.role === 'tool' || msg.role === 'system') {
+      continue
+    }
+    if (msg.role === 'user') {
+      commit()
+      currentUser = msg
+      continue
+    }
+    if (msg.role === 'assistant') {
+      currentAssistants.push(msg)
+    }
+  }
+  commit()
+
+  return entries
+}

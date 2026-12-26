@@ -151,6 +151,10 @@ export class AgentSessionStore {
       runtimeId: detail.runtimeId,
       ...(detail.workspaceId ? { workspaceId: detail.workspaceId } : {}),
       ...(detail.unread ? { unread: true } : {}),
+      ...(detail.sessionKind ? { sessionKind: detail.sessionKind } : {}),
+      ...(detail.routerId ? { routerId: detail.routerId } : {}),
+      ...(detail.parentRouterId ? { parentRouterId: detail.parentRouterId } : {}),
+      ...(detail.tags && detail.tags.length > 0 ? { tags: detail.tags } : {}),
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
       messageCount: detail.messages.filter((m) => m.kind !== 'summary').length,
@@ -196,16 +200,27 @@ export class AgentSessionStore {
     title?: string
     runtimeId?: string
     workspaceId?: string
+    sessionKind?: 'worker' | 'router'
+    routerId?: string
+    parentRouterId?: string
+    tags?: string[]
   }): Promise<AgentSessionDetail> {
     return this.enqueue(async () => {
       const now = Date.now()
       const id = `ses-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+      const tags = opts?.tags
+        ? Array.from(new Set(opts.tags.map((t) => t.trim()).filter(Boolean)))
+        : undefined
       const detail: AgentSessionDetail = {
         id,
         title: opts?.title?.trim() || '新对话',
         pinned: false,
         runtimeId: opts?.runtimeId || 'builtin',
         ...(opts?.workspaceId ? { workspaceId: opts.workspaceId } : {}),
+        ...(opts?.sessionKind ? { sessionKind: opts.sessionKind } : {}),
+        ...(opts?.routerId ? { routerId: opts.routerId } : {}),
+        ...(opts?.parentRouterId ? { parentRouterId: opts.parentRouterId } : {}),
+        ...(tags && tags.length > 0 ? { tags } : {}),
         createdAt: now,
         updatedAt: now,
         messageCount: 0,
@@ -240,6 +255,27 @@ export class AgentSessionStore {
       }
       await this.writeSessionUnlocked(detail)
       return entry
+    })
+  }
+
+  async updateMessage(
+    sessionId: string,
+    messageId: string,
+    patch: Partial<Pick<AgentSessionMessage, 'content' | 'reasoning' | 'toolCalls' | 'blocks'>>
+  ): Promise<AgentSessionMessage | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      const idx = detail.messages.findIndex((m) => m.id === messageId)
+      if (idx < 0) return null
+      const updated: AgentSessionMessage = {
+        ...detail.messages[idx],
+        ...patch,
+      }
+      detail.messages[idx] = updated
+      detail.updatedAt = Date.now()
+      await this.writeSessionUnlocked(detail)
+      return updated
     })
   }
 
@@ -347,12 +383,18 @@ export class AgentSessionStore {
     color?: string
     defaultRuntimeId?: string
     defaultModelId?: string
+    tags?: string[]
+    description?: string
+    ownerRouterId?: string
   }): Promise<AgentWorkspace> {
     return this.enqueue(async () => {
       const name = input.name.trim()
       if (!name) throw new Error('工作区名称不能为空')
       const list = await this.readWorkspacesUnlocked()
       const now = Date.now()
+      const tags = input.tags
+        ? Array.from(new Set(input.tags.map((t) => t.trim()).filter(Boolean)))
+        : undefined
       const ws: AgentWorkspace = {
         id: `ws-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
         name,
@@ -360,6 +402,9 @@ export class AgentSessionStore {
         ...(input.color?.trim() ? { color: input.color.trim() } : {}),
         ...(input.defaultRuntimeId?.trim() ? { defaultRuntimeId: input.defaultRuntimeId.trim() } : {}),
         ...(input.defaultModelId?.trim() ? { defaultModelId: input.defaultModelId.trim() } : {}),
+        ...(tags && tags.length > 0 ? { tags } : {}),
+        ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+        ...(input.ownerRouterId?.trim() ? { ownerRouterId: input.ownerRouterId.trim() } : {}),
         collapsed: false,
         sortOrder: list.length,
         createdAt: now,
@@ -376,7 +421,16 @@ export class AgentSessionStore {
     patch: Partial<
       Pick<
         AgentWorkspace,
-        'name' | 'rootPath' | 'color' | 'defaultRuntimeId' | 'defaultModelId' | 'collapsed' | 'sortOrder'
+        | 'name'
+        | 'rootPath'
+        | 'color'
+        | 'defaultRuntimeId'
+        | 'defaultModelId'
+        | 'collapsed'
+        | 'sortOrder'
+        | 'tags'
+        | 'description'
+        | 'ownerRouterId'
       >
     >
   ): Promise<AgentWorkspace | null> {
@@ -404,6 +458,19 @@ export class AgentSessionStore {
       if (patch.defaultModelId !== undefined) {
         if (patch.defaultModelId.trim()) target.defaultModelId = patch.defaultModelId.trim()
         else delete target.defaultModelId
+      }
+      if (patch.tags !== undefined) {
+        const cleanTags = Array.from(new Set(patch.tags.map((t) => t.trim()).filter(Boolean)))
+        if (cleanTags.length > 0) target.tags = cleanTags
+        else delete target.tags
+      }
+      if (patch.description !== undefined) {
+        if (patch.description.trim()) target.description = patch.description.trim()
+        else delete target.description
+      }
+      if (patch.ownerRouterId !== undefined) {
+        if (patch.ownerRouterId.trim()) target.ownerRouterId = patch.ownerRouterId.trim()
+        else delete target.ownerRouterId
       }
       if (patch.collapsed !== undefined) target.collapsed = Boolean(patch.collapsed)
       if (patch.sortOrder !== undefined && Number.isFinite(patch.sortOrder)) {

@@ -5,6 +5,7 @@ import type {
   HostToIframeMessage,
   IframeToHostMessage,
   PluginRuntimeState,
+  SandboxTriggerCommand,
   ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
@@ -147,8 +148,21 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
     }
 
     window.addEventListener('message', handler)
+    const unsubTriggerCmd = rpc.on<{ pluginId: string; command: SandboxTriggerCommand }>(
+      'sandbox:trigger-command',
+      (ev) => {
+        if (ev?.pluginId === pluginId && ev.command) {
+          postToFrame({
+            source: 'superagent-host',
+            type: 'trigger:command',
+            command: ev.command,
+          })
+        }
+      }
+    )
     return () => {
       window.removeEventListener('message', handler)
+      unsubTriggerCmd()
       for (const unsub of busUnsubsRef.current.values()) {
         unsub()
       }

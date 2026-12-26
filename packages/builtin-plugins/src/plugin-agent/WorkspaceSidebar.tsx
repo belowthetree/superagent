@@ -11,13 +11,15 @@ import {
   Pencil,
   Pin,
   Plus,
+  Route,
   Trash2,
   X,
 } from 'lucide-react'
-import type {
-  AgentSessionMeta,
-  AgentStatusSummary,
-  AgentWorkspace,
+import {
+  DEFAULT_SEARCH_ROUTER_ID,
+  type AgentSessionMeta,
+  type AgentStatusSummary,
+  type AgentWorkspace,
 } from '@superagent/shared'
 
 export type SidebarGroupMode = 'workspace' | 'status' | 'timeline'
@@ -29,6 +31,7 @@ export interface WorkspaceSidebarProps {
   workspaces: AgentWorkspace[]
   sessions: AgentSessionMeta[]
   activeSessionId: string | null
+  primarySearchRouterSessionId?: string
   agentStatus: AgentStatusSummary
   pendingApprovalSessionIds: ReadonlySet<string>
   width: number
@@ -68,6 +71,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   workspaces,
   sessions,
   activeSessionId,
+  primarySearchRouterSessionId,
   agentStatus,
   pendingApprovalSessionIds,
   width,
@@ -112,10 +116,21 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     [agentStatus.activeRuns]
   )
 
+  // P1-2：后台触发产生的路由会话隔离出普通/未分组列表，仅提取主搜索路由会话单独展示
+  const primaryRouterSession = useMemo(() => {
+    const routers = sessions.filter((s) => s.sessionKind === 'router')
+    if (primarySearchRouterSessionId) {
+      const exact = routers.find((s) => s.id === primarySearchRouterSessionId)
+      if (exact) return exact
+    }
+    return routers.find((s) => s.routerId === DEFAULT_SEARCH_ROUTER_ID) ?? null
+  }, [sessions, primarySearchRouterSessionId])
+
   const filteredSessions = useMemo(() => {
+    const workerSessions = sessions.filter((s) => s.sessionKind !== 'router')
     const q = search.trim().toLowerCase()
-    if (!q) return sessions
-    return sessions.filter((s) => {
+    if (!q) return workerSessions
+    return workerSessions.filter((s) => {
       const wsName = s.workspaceId ? wsById.get(s.workspaceId)?.name ?? '' : ''
       return (
         s.title.toLowerCase().includes(q) ||
@@ -295,7 +310,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             >
               <Pencil size={10} />
             </button>
-            {workspaces.length > 0 && (
+            {workspaces.length > 0 && ses.sessionKind !== 'router' && (
               <button
                 title="移动到工作区"
                 onClick={() => setMoveMenuSessionId((cur) => (cur === ses.id ? null : ses.id))}
@@ -330,7 +345,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           <span className="truncate">{ses.lastPreview || `${ses.messageCount} 条消息`}</span>
         </div>
 
-        {moveMenuSessionId === ses.id && (
+        {moveMenuSessionId === ses.id && ses.sessionKind !== 'router' && (
           <div
             onClick={(e) => e.stopPropagation()}
             className="absolute right-1 top-full mt-1 w-44 rounded-lg p-1 flex flex-col gap-0.5 desk-surface-solid"
@@ -449,6 +464,20 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
 
       {/* 可滚动的投影列表 */}
       <div className="flex-1 overflow-y-auto px-1.5 pb-2 flex flex-col gap-2">
+        {/* 搜索主路由独立入口（隔离于普通工作区与未分组会话） */}
+        {primaryRouterSession && (
+          <div className="flex flex-col gap-0.5">
+            <div
+              className="flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] font-semibold"
+              style={{ color: 'var(--desk-text-secondary)' }}
+            >
+              <Route size={11} style={{ color: 'var(--desk-accent)' }} />
+              <span>搜索路由</span>
+            </div>
+            {renderSessionRow(primaryRouterSession, false)}
+          </div>
+        )}
+
         {/* 置顶分区 */}
         {pinnedSessions.length > 0 && (
           <div className="flex flex-col gap-0.5">

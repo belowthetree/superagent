@@ -6,6 +6,13 @@ import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
 import type { AgentConfig } from './agent'
 import type { EdgeDockPluginState } from './edge-dock'
+import type {
+  RouterStatusSummary,
+  SandboxEmitTriggerInput,
+  SandboxTriggerCommand,
+  SandboxTriggerCommandResult,
+  TriggerInstanceConfig,
+} from './router'
 
 export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer' | 'edge-dock' | 'parked-window'
 
@@ -76,6 +83,15 @@ export interface SandboxBridge {
     setAutoHidePaused(paused: boolean): Promise<boolean>
     onStateChange?(handler: (state: EdgeDockPluginState) => void): () => void
   }
+  router?: {
+    emitTrigger(
+      payload: SandboxEmitTriggerInput
+    ): Promise<{ ok: boolean; eventId?: string; dropped?: boolean; error?: string }>
+    replyTriggerCommand(reqId: string, result: SandboxTriggerCommandResult): Promise<boolean>
+    onTriggerCommand(handler: (cmd: SandboxTriggerCommand) => void): () => void
+    listTriggers(): Promise<TriggerInstanceConfig[]>
+    getStatus(): Promise<RouterStatusSummary | null>
+  }
   __notifyMounted(): void
   __reportError(error: { message: string; stack?: string; phase?: string }): void
   __onPropsChange(handler: (props: Record<string, unknown>) => void): () => void
@@ -95,6 +111,7 @@ export type HostToIframeMessage =
   | { source: 'superagent-host'; type: 'theme:update'; tokens: ThemeTokens }
   | { source: 'superagent-host'; type: 'bus:event'; topic: string; payload: unknown }
   | { source: 'superagent-host'; type: 'dock:state'; state: EdgeDockPluginState }
+  | { source: 'superagent-host'; type: 'trigger:command'; command: SandboxTriggerCommand }
 
 export type PluginStatus = 'active' | 'disabled' | 'trial' | 'error' | 'circuit-broken'
 

@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  DEFAULT_ROUTER_TOOL_POLICY,
   THEME_PRESETS,
   getDeckDirections,
   type AgentToolSummary,
@@ -8,6 +9,7 @@ import {
   type HyprDirection,
   type LayoutMode,
   type LlmToolDefinition,
+  type RouterToolPolicy,
   type TaskbarMode,
   type ThemePresetId,
   type ThemeTokens,
@@ -15,6 +17,20 @@ import {
 import type { AgentTool } from '@superagent/host-kernel'
 import type { AgentSessionStore } from './session-store'
 import type { WidgetPipelineEngine } from './widget-pipeline'
+
+export interface ToolFilterOptions {
+  callerKind?: 'worker' | 'router'
+  toolPolicy?: RouterToolPolicy
+  hasParentRouter?: boolean
+}
+
+function matchToolPattern(pattern: string, toolName: string): boolean {
+  if (pattern === '*') return true
+  if (pattern === toolName) return true
+  if (!pattern.includes('*')) return false
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
+  return new RegExp(`^${escaped}$`).test(toolName)
+}
 
 export class AgentToolRegistry {
   private readonly tools = new Map<string, AgentTool>()
@@ -47,6 +63,44 @@ export class AgentToolRegistry {
     return this.tools.get(name)
   }
 
+  isToolAllowed(tool: AgentTool, filter?: ToolFilterOptions): boolean {
+    const callerKind = filter?.callerKind ?? 'worker'
+    const visibility = tool.visibility ?? 'all'
+
+    if (callerKind === 'worker') {
+      if (visibility === 'router') return false
+      if (tool.name === 'session.report_to_router' && !filter?.hasParentRouter) {
+        return false
+      }
+      return true
+    }
+
+    // callerKind === 'router'
+    if (visibility === 'worker') return false
+    const policy = filter?.toolPolicy ?? DEFAULT_ROUTER_TOOL_POLICY
+    const allowList =
+      Array.isArray(policy.allow) && policy.allow.length > 0
+        ? policy.allow
+        : DEFAULT_ROUTER_TOOL_POLICY.allow
+
+    if (tool.source === 'plugin' && !policy.includePluginTools) return false
+    if (tool.source === 'mcp' && !policy.includeMcpTools) return false
+    if (
+      tool.source === 'builtin' &&
+      !tool.name.startsWith('router.') &&
+      !policy.includeDesktopTools
+    ) {
+      return false
+    }
+
+    const allowed = allowList.some((pat) => matchToolPattern(pat, tool.name))
+    if (!allowed) return false
+    if (policy.deny && policy.deny.some((pat) => matchToolPattern(pat, tool.name))) {
+      return false
+    }
+    return true
+  }
+
   listSummaries(): AgentToolSummary[] {
     return Array.from(this.tools.values())
       .map((t) => ({
@@ -55,6 +109,7 @@ export class AgentToolRegistry {
         description: t.description,
         inputSchema: t.inputSchema,
         risk: t.risk,
+        visibility: t.visibility ?? 'all',
         timeoutMs: t.timeoutMs,
         pluginId: t.pluginId,
         serverId: t.serverId,
@@ -62,8 +117,14 @@ export class AgentToolRegistry {
       .sort((a, b) => a.name.localeCompare(b.name))
   }
 
-  toLlmToolDefinitions(): LlmToolDefinition[] {
-    return Array.from(this.tools.values()).map((t) => ({
+  listAllowed(filter?: ToolFilterOptions): AgentTool[] {
+    return Array.from(this.tools.values())
+      .filter((t) => this.isToolAllowed(t, filter))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  toLlmToolDefinitions(filter?: ToolFilterOptions): LlmToolDefinition[] {
+    return this.listAllowed(filter).map((t) => ({
       type: 'function',
       function: {
         name: t.name,
@@ -771,6 +832,7 @@ export function syncPluginAgentTools(ctx: Context, registry: AgentToolRegistry):
         description: decl.description,
         inputSchema: decl.inputSchema ?? { type: 'object', properties: {} },
         risk: decl.risk ?? 'mutate',
+        visibility: decl.visibility ?? 'all',
         timeoutMs: decl.timeoutMs ?? 30000,
         execute: async (input) => {
           const rpcName = `plugin.${plugin.manifest.id}.tool.${decl.name}`

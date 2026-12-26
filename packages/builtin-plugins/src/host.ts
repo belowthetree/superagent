@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import '@superagent/host-kernel'
 import { LlmRouterService } from './plugin-llm-router'
 import { AgentService } from './plugin-agent/host'
+import { AgentRouterService } from './plugin-agent/router/service'
 import { WindowManagerService } from './plugin-window-manager/host'
 import { WindowSwitcherService } from './plugin-window-switcher/host'
 import { FileExplorerService } from './plugin-file-explorer/host'
@@ -14,10 +15,20 @@ import { TIER2_DEMO_HOST_JS, TIER2_DEMO_MANIFEST, TIER2_DEMO_SOURCE_TSX } from '
 
 export * from './plugin-llm-router'
 export * from './plugin-agent/host'
+export * from './plugin-agent/router/service'
+export * from './plugin-agent/router/store'
+export * from './plugin-agent/router/scope-guard'
+export * from './plugin-agent/router/hook-engine'
+export * from './plugin-agent/router/comm-bus'
+export * from './plugin-agent/router/trigger-registry'
+export * from './plugin-agent/router/triggers/git-local'
+export * from './plugin-agent/router/triggers/github-repo'
 export * from './plugin-agent/widget-pipeline'
 export * from './plugin-agent/tool-registry'
 export * from './plugin-agent/session-store'
 export * from './plugin-agent/mcp-manager'
+export * from './plugin-agent/loopback-mcp'
+export * from './plugin-agent/conversation-model'
 export * from './plugin-agent/external-runtimes'
 export * from './plugin-agent/acp-runtime'
 export * from './plugin-window-manager/host'
@@ -44,6 +55,9 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
   if ((merged.plugins['plugin-agent']?.enabled ?? true) && Boolean(ctx.get('llm'))) {
     const agent = new AgentService(ctx)
     void agent
+    // 路由 Agent 编排层：ctx.agentRouter（依赖 ctx.agent）
+    const agentRouter = new AgentRouterService(ctx)
+    void agentRouter
   }
 
   // 窗口管理器插件：ctx.wm（依赖 ctx.osBridge）

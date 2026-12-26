@@ -2026,6 +2026,7 @@ function activatePanicHatch(): void {
     hostCtx?.get('wm')?.suspend()
     hostCtx?.get('switcher')?.cancel()
     hostCtx?.get('osBridge')?.setOverlayClickCatcher(null)
+    void hostCtx?.get('agentRouter')?.emergencyStop()
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()
@@ -2081,6 +2082,7 @@ function performFullShutdownCleanup(): void {
     }
     hostCtx?.get('wm')?.dispose()
     hostCtx?.get('switcher')?.cancel()
+    void hostCtx?.get('agentRouter')?.emergencyStop()
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()

@@ -54,12 +54,16 @@ export interface ExecuteWorkerCodeOptions {
   code: string
   format?: 'script' | 'cjs'
   emitBus: (topic: string, payload: unknown) => void
+  emitTrigger?: (payload: unknown) => void
+  replyTriggerCommand?: (reqId: string, result: unknown) => void
+  fetchFn?: typeof globalThis.fetch
   timeoutMs?: number
 }
 
 export interface ExecuteWorkerCodeResult {
   ok: boolean
   exports?: unknown
+  dispatchTriggerCommand?: (cmd: unknown) => void
   error?: string
 }
 
@@ -76,7 +80,16 @@ export interface ExecuteWorkerCodeResult {
  *   在进程级别阻止文件写入、任意文件读取、子进程、工作线程以及原生 `.node` 插件。
  */
 export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWorkerCodeResult {
-  const { pluginId, code, format = 'script', emitBus, timeoutMs = 2000 } = options
+  const {
+    pluginId,
+    code,
+    format = 'script',
+    emitBus,
+    emitTrigger,
+    replyTriggerCommand,
+    fetchFn = globalThis.fetch,
+    timeoutMs = 2000,
+  } = options
   if (!code.trim()) return { ok: true }
 
   const safeRequire = createSafeRequire(pluginId)
@@ -93,12 +106,108 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
         const g = globalThis;
         const wrapErr = (err) => new Error(err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err));
         const noop = () => undefined;
+        const triggerHandlers = new Set();
         const vmEmitBus = (topic, payload) => {
           try {
             return host.emitBus(String(topic), payload);
           } catch (err) {
             throw wrapErr(err);
           }
+        };
+        const vmEmitTrigger = (payload) => {
+          try {
+            return host.emitTrigger(payload);
+          } catch (err) {
+            throw wrapErr(err);
+          }
+        };
+        const vmReplyTriggerCommand = (reqId, result) => {
+          try {
+            return host.replyTriggerCommand(String(reqId || ''), result);
+          } catch (err) {
+            throw wrapErr(err);
+          }
+        };
+        const vmOnTriggerCommand = (handler) => {
+          if (typeof handler !== 'function') throw new TypeError('onTriggerCommand handler must be a function');
+          triggerHandlers.add(handler);
+          return () => { triggerHandlers.delete(handler); };
+        };
+        const dispatchTriggerCommand = (rawJson) => {
+          const cmd = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+          const reqId = cmd && typeof cmd.reqId === 'string' ? cmd.reqId : '';
+          for (const h of triggerHandlers) {
+            try {
+              const maybePromise = h(cmd);
+              if (maybePromise && typeof maybePromise.then === 'function') {
+                maybePromise.then(undefined, (err) => {
+                  if (reqId) {
+                    vmReplyTriggerCommand(reqId, {
+                      ok: false,
+                      error: err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err),
+                    });
+                  }
+                });
+              }
+            } catch (err) {
+              if (reqId) {
+                vmReplyTriggerCommand(reqId, {
+                  ok: false,
+                  error: err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err),
+                });
+              }
+            }
+          }
+        };
+        const vmFetch = (input, init) => {
+          return new Promise((resolve, reject) => {
+            try {
+              const url = typeof input === 'string' ? input : String(input && input.url ? input.url : input);
+              const initJson = init ? JSON.stringify(init) : '';
+              host.fetch(
+                url,
+                initJson,
+                (rawJson) => {
+                  try {
+                    const data = JSON.parse(rawJson);
+                    const headerEntries = Array.isArray(data.headers) ? data.headers : [];
+                    const headerMap = new Map();
+                    for (let i = 0; i < headerEntries.length; i++) {
+                      const pair = headerEntries[i];
+                      if (pair && pair.length >= 2) {
+                        headerMap.set(String(pair[0]).toLowerCase(), String(pair[1]));
+                      }
+                    }
+                    const bodyText = typeof data.bodyText === 'string' ? data.bodyText : '';
+                    resolve({
+                      ok: Boolean(data.ok),
+                      status: Number(data.status) || 0,
+                      statusText: String(data.statusText || ''),
+                      headers: {
+                        get: (k) => headerMap.get(String(k || '').toLowerCase()) || null,
+                        has: (k) => headerMap.has(String(k || '').toLowerCase()),
+                      },
+                      text: () => Promise.resolve(bodyText),
+                      json: () => {
+                        try {
+                          return Promise.resolve(JSON.parse(bodyText));
+                        } catch (parseErr) {
+                          return Promise.reject(wrapErr(parseErr));
+                        }
+                      },
+                    });
+                  } catch (err) {
+                    reject(wrapErr(err));
+                  }
+                },
+                (errMsg) => {
+                  reject(new Error(String(errMsg || 'fetch failed')));
+                }
+              );
+            } catch (err) {
+              reject(wrapErr(err));
+            }
+          });
         };
         const vmSetTimeout = (fn, ms) => {
           try {
@@ -134,7 +243,14 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
         g.setInterval = vmSetInterval;
         g.clearInterval = vmClearInterval;
         g.emitBus = vmEmitBus;
-        g.superagentHost = { pluginId: host.pluginId, emitBus: vmEmitBus };
+        g.fetch = vmFetch;
+        g.superagentHost = {
+          pluginId: host.pluginId,
+          emitBus: vmEmitBus,
+          emitTrigger: vmEmitTrigger,
+          replyTriggerCommand: vmReplyTriggerCommand,
+          onTriggerCommand: vmOnTriggerCommand,
+        };
 
         if (host.isCjs) {
           const vmRequire = (spec) => {
@@ -149,15 +265,64 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
           g.exports = mod.exports;
           g.require = vmRequire;
         }
+        return dispatchTriggerCommand;
       })`,
       ctx,
       { filename: `${pluginId}.bootstrap.js`, timeout: timeoutMs }
-    ) as (host: Record<string, unknown>) => void
+    ) as (host: Record<string, unknown>) => (rawJson: string) => void
 
-    bootstrapFn({
+    const vmDispatchTriggerCommand = bootstrapFn({
       pluginId,
       isCjs,
       emitBus,
+      emitTrigger: emitTrigger ?? (() => undefined),
+      replyTriggerCommand: replyTriggerCommand ?? (() => undefined),
+      fetch: (
+        url: string,
+        initJson: string,
+        onOk: (rawJson: string) => void,
+        onErr: (msg: string) => void
+      ) => {
+        if (typeof fetchFn !== 'function') {
+          onErr('fetch unavailable in worker runtime')
+          return
+        }
+        let parsedInit: RequestInit | undefined
+        if (initJson) {
+          try {
+            const raw = JSON.parse(initJson) as Record<string, unknown>
+            parsedInit = {
+              method: typeof raw.method === 'string' ? raw.method : undefined,
+              headers: raw.headers as Record<string, string> | undefined,
+              body: typeof raw.body === 'string' ? raw.body : undefined,
+            }
+          } catch {
+            onErr('Invalid fetch init options')
+            return
+          }
+        }
+        void Promise.resolve()
+          .then(() => fetchFn(url, parsedInit))
+          .then(async (res) => {
+            const bodyText = await res.text()
+            const headers: Array<[string, string]> = []
+            res.headers?.forEach?.((value, key) => {
+              headers.push([key, value])
+            })
+            onOk(
+              JSON.stringify({
+                ok: res.ok,
+                status: res.status,
+                statusText: res.statusText,
+                headers,
+                bodyText,
+              })
+            )
+          })
+          .catch((err) => {
+            onErr(err instanceof Error ? err.message : String(err))
+          })
+      },
       require: safeRequire,
       Buffer,
       URL,
@@ -169,6 +334,10 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
       setInterval,
       clearInterval,
     })
+
+    const dispatchTriggerCommand = (cmd: unknown) => {
+      vmDispatchTriggerCommand(JSON.stringify(cmd ?? null))
+    }
 
     const filename = isCjs ? `${pluginId}.host.cjs` : `${pluginId}.worker.js`
     const script = new vm.Script(code, { filename })
@@ -190,9 +359,9 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
         { filename: `${pluginId}.activate.js` }
       )
       const exp = activateScript.runInContext(ctx, { timeout: timeoutMs })
-      return { ok: true, exports: exp }
+      return { ok: true, exports: exp, dispatchTriggerCommand }
     }
-    return { ok: true }
+    return { ok: true, dispatchTriggerCommand }
   } catch (err) {
     return {
       ok: false,
@@ -209,11 +378,19 @@ const port = (process as unknown as { parentPort?: { on: Function; postMessage: 
 
 if (port) {
   let pluginId = 'unknown'
+  let dispatchTriggerCommand: ((cmd: unknown) => void) | undefined
 
   port.on(
     'message',
     (event: {
-      data: { type?: string; seq?: number; pluginId?: string; code?: string; format?: 'script' | 'cjs' }
+      data: {
+        type?: string
+        seq?: number
+        pluginId?: string
+        code?: string
+        format?: 'script' | 'cjs'
+        command?: { reqId?: string }
+      }
     }) => {
       const msg = event?.data
       if (!msg) return
@@ -240,9 +417,29 @@ if (port) {
           emitBus(topic: string, payload: unknown) {
             port.postMessage({ type: 'bus:publish', topic, payload })
           },
+          emitTrigger(payload: unknown) {
+            port.postMessage({ type: 'router:emitTrigger', payload })
+          },
+          replyTriggerCommand(reqId: string, result: unknown) {
+            port.postMessage({ type: 'router:replyTriggerCommand', reqId, result })
+          },
         })
+        dispatchTriggerCommand = res.dispatchTriggerCommand
         if (!res.ok && res.error) {
           port.postMessage({ type: 'error', error: res.error })
+        }
+        return
+      }
+
+      if (msg.type === 'trigger:command' && msg.command) {
+        try {
+          dispatchTriggerCommand?.(msg.command)
+        } catch (err) {
+          port.postMessage({
+            type: 'router:replyTriggerCommand',
+            reqId: msg.command.reqId || '',
+            result: { ok: false, error: err instanceof Error ? err.message : String(err) },
+          })
         }
       }
     }

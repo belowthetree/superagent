@@ -189,6 +189,7 @@ export function buildPluginIndexHtml(pluginId: string): string {
         const themeHandlers = new Set();
         const busHandlers = new Map();
         const dockStateHandlers = new Set();
+        const triggerCommandHandlers = new Set();
 
         function post(msg) {
           window.parent.postMessage(Object.assign({ source: 'superagent-plugin', pluginId }, msg), '*');
@@ -229,6 +230,8 @@ export function buildPluginIndexHtml(pluginId: string): string {
             }
           } else if (data.type === 'dock:state') {
             for (const h of dockStateHandlers) { try { h(data.state); } catch {} }
+          } else if (data.type === 'trigger:command') {
+            for (const h of triggerCommandHandlers) { try { h(data.command); } catch {} }
           }
         });
 
@@ -286,6 +289,13 @@ export function buildPluginIndexHtml(pluginId: string): string {
             collapse: (forceUnpin) => rpcCall('dock.collapse', forceUnpin),
             setAutoHidePaused: (paused) => rpcCall('dock.setAutoHidePaused', paused),
             onStateChange: (h) => { dockStateHandlers.add(h); return () => dockStateHandlers.delete(h); },
+          },
+          router: {
+            emitTrigger: (payload) => rpcCall('router.emitTrigger', payload),
+            replyTriggerCommand: (reqId, result) => rpcCall('router.replyTriggerCommand', reqId, result),
+            onTriggerCommand: (h) => { triggerCommandHandlers.add(h); return () => triggerCommandHandlers.delete(h); },
+            listTriggers: () => rpcCall('router.listTriggers'),
+            getStatus: () => rpcCall('router.getStatus'),
           },
           __notifyMounted: () => post({ type: 'plugin:mounted', trialId }),
           __reportError: (err) => post({
