@@ -48,6 +48,10 @@ export interface Win32Bindings {
   SetThreadErrorMode: any
   DwmGetWindowAttribute: any
   DwmGetWindowAttributeRect: any
+  DwmRegisterThumbnail?: any
+  DwmUnregisterThumbnail?: any
+  DwmUpdateThumbnailProperties?: any
+  DwmQueryThumbnailSourceSize?: any
   SHAppBarMessage: any
   SystemParametersInfoWGetRect: any
   PrivateExtractIconsW: any
@@ -87,6 +91,7 @@ export const HWND_TOPMOST = -1
 export const SMTO_NORMAL = 0x0000
 export const SW_HIDE = 0
 export const SW_MAXIMIZE = 3
+export const SW_SHOWNOACTIVATE = 4
 export const SW_SHOW = 5
 export const SW_MINIMIZE = 6
 export const SW_SHOWMINNOACTIVE = 7
@@ -106,6 +111,10 @@ export const GA_ROOTOWNER = 3
 export const ASFW_ANY = 0xffffffff
 export const DWMWA_EXTENDED_FRAME_BOUNDS = 9
 export const DWMWA_CLOAKED = 14
+export const DWM_TNP_RECTDESTINATION = 0x00000001
+export const DWM_TNP_OPACITY = 0x00000004
+export const DWM_TNP_VISIBLE = 0x00000008
+export const DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010
 export const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 export const ABM_NEW = 0x00
 export const ABM_REMOVE = 0x01
@@ -153,6 +162,7 @@ export const IGNORED_WINDOW_TITLES = new Set([
   'superagent AgentHome',
   'superagent Explorer',
   'superagent EdgeDock',
+  'superagent Parked',
   'superagent Recovery',
 ])
 
@@ -388,6 +398,10 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
       x: 'int32',
       y: 'int32',
     })
+    const SIZE = koffi.struct('SA_SIZE', {
+      cx: 'int32',
+      cy: 'int32',
+    })
     const MONITORINFOEXW = koffi.struct('SA_MONITORINFOEXW', {
       cbSize: 'uint32',
       rcMonitor: 'SA_RECT',
@@ -446,6 +460,15 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
       dwAttributes: 'uint32',
       szDisplayName: koffi.array('uint16', 260),
       szTypeName: koffi.array('uint16', 80),
+    })
+    // dwmapi.h 使用 1 字节对齐（pshpack1.h），总大小为 45 字节
+    const DWM_THUMBNAIL_PROPERTIES = koffi.pack('SA_DWM_THUMBNAIL_PROPERTIES', {
+      dwFlags: 'uint32',
+      rcDestination: 'SA_RECT',
+      rcSource: 'SA_RECT',
+      opacity: 'uint8',
+      fVisible: 'int32',
+      fSourceClientAreaOnly: 'int32',
     })
     let gdi32: any = null
     try {
@@ -543,6 +566,44 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
             'int32 __stdcall DwmGetWindowAttribute(uintptr_t hwnd, uint32 dwAttribute, _Out_ SA_RECT* pvAttribute, uint32 cbAttribute)'
           )
         : null,
+      DwmRegisterThumbnail: (() => {
+        if (!dwmapi) return null
+        try {
+          return dwmapi.func(
+            'int32 __stdcall DwmRegisterThumbnail(uintptr_t hwndDestination, uintptr_t hwndSource, _Out_ uintptr_t* phThumbnailId)'
+          )
+        } catch {
+          return null
+        }
+      })(),
+      DwmUnregisterThumbnail: (() => {
+        if (!dwmapi) return null
+        try {
+          return dwmapi.func('int32 __stdcall DwmUnregisterThumbnail(uintptr_t hThumbnailId)')
+        } catch {
+          return null
+        }
+      })(),
+      DwmUpdateThumbnailProperties: (() => {
+        if (!dwmapi) return null
+        try {
+          return dwmapi.func(
+            'int32 __stdcall DwmUpdateThumbnailProperties(uintptr_t hThumbnailId, SA_DWM_THUMBNAIL_PROPERTIES* ptnProperties)'
+          )
+        } catch {
+          return null
+        }
+      })(),
+      DwmQueryThumbnailSourceSize: (() => {
+        if (!dwmapi) return null
+        try {
+          return dwmapi.func(
+            'int32 __stdcall DwmQueryThumbnailSourceSize(uintptr_t hThumbnailId, _Out_ SA_SIZE* pSize)'
+          )
+        } catch {
+          return null
+        }
+      })(),
       SHAppBarMessage: shell32
         ? shell32.func('uintptr_t __stdcall SHAppBarMessage(uint32 dwMessage, _Inout_ SA_APPBARDATA* pData)')
         : null,
@@ -605,6 +666,7 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
     }
     void RECT
     void POINT
+    void SIZE
     void MONITORINFOEXW
     void WINDOWPLACEMENT
     void APPBARDATA
@@ -612,6 +674,7 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
     void BITMAP
     void BITMAPINFOHEADER
     void SHFILEINFOW
+    void DWM_THUMBNAIL_PROPERTIES
     cachedWin32State.bindings = bindings
     return bindings
   } catch (err) {

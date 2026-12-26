@@ -6,7 +6,10 @@ import { Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_DECK_CONFIG,
   DEFAULT_MONITORS_CONFIG,
+  computeAspectFitRectPx,
   computeDeckLayoutPx,
+  computeDeckParkedSlotsDip,
+  computeDeckUnparkPlan,
   getDeckDirections,
   reduceDeckNavigation,
   type DeckState,
@@ -20,6 +23,7 @@ import {
   IpcGatewayService,
   JitCompilerService,
   OSBridgeService,
+  ParkedWindowManager,
   PluginProtocolService,
   SandboxHostService,
   WindowLayoutManager,
@@ -1410,5 +1414,595 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     expect(wm.getDeckState().phase).toBe('home')
 
     await ctx.fiber.dispose()
+  })
+})
+
+describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, unpark rules)', () => {
+  it('computes non-overlapping slots up to 5 and overlapping stack beyond 5 within workArea', () => {
+    const wa: SimpleRect = { x: 0, y: 40, w: 1920, h: 1040 }
+    const five = computeDeckParkedSlotsDip(['1', '2', '3', '4', '5'], wa, { focusedHwnd: '3' })
+    expect(five).toHaveLength(5)
+    expect(five.every((s) => !s.stacked)).toBe(true)
+    for (let i = 1; i < five.length; i++) {
+      const prevBottom = five[i - 1].windowRectDip.y + five[i - 1].cardRectDip.h
+      expect(five[i].windowRectDip.y).toBeGreaterThanOrEqual(prevBottom)
+    }
+    expect(five[0].windowRectDip.y + five[0].cardRectDip.y).toBeGreaterThanOrEqual(wa.y)
+    expect(five[0].windowRectDip.x + five[0].windowRectDip.w).toBeLessThanOrEqual(wa.x + wa.w)
+    expect(five[2].zOrder).toBeGreaterThan(five[4].zOrder)
+
+    const eight = computeDeckParkedSlotsDip(
+      ['1', '2', '3', '4', '5', '6', '7', '8'],
+      wa,
+      { focusedHwnd: '2' }
+    )
+    expect(eight).toHaveLength(8)
+    expect(eight.every((s) => s.stacked)).toBe(true)
+    // Beyond 5 cards must overlap vertically and stay inside the 5-card height span
+    const step = eight[1].windowRectDip.y - eight[0].windowRectDip.y
+    expect(step).toBeLessThan(eight[0].cardRectDip.h)
+    expect(eight[7].windowRectDip.y + eight[7].windowRectDip.h).toBeLessThanOrEqual(wa.y + wa.h)
+    expect(eight[1].zOrder).toBeGreaterThan(eight[7].zOrder)
+  })
+
+  it('computes unpark insertion index and expanded transition plan accurately', () => {
+    expect(computeDeckUnparkPlan('deck', 1, 3)).toEqual({
+      insertIndex: 1,
+      nextPhase: 'deck',
+      restoreCurrentFirst: false,
+    })
+    expect(computeDeckUnparkPlan('expanded', 2, 4)).toEqual({
+      insertIndex: 2,
+      nextPhase: 'expanded',
+      restoreCurrentFirst: true,
+    })
+    expect(computeDeckUnparkPlan('home', 2, 4)).toEqual({
+      insertIndex: 0,
+      nextPhase: 'deck',
+      restoreCurrentFirst: false,
+    })
+    expect(computeDeckUnparkPlan('desktop', 1, 3)).toEqual({
+      insertIndex: 0,
+      nextPhase: 'deck',
+      restoreCurrentFirst: false,
+    })
+    expect(computeDeckUnparkPlan('deck', 0, 0)).toEqual({
+      insertIndex: 0,
+      nextPhase: 'deck',
+      restoreCurrentFirst: false,
+    })
+  })
+
+  it('preserves aspect ratio in computeAspectFitRectPx', () => {
+    const box: SimpleRect = { x: 10, y: 20, w: 200, h: 100 }
+    expect(computeAspectFitRectPx(box, { w: 1000, h: 1000 })).toEqual({
+      x: 60,
+      y: 20,
+      w: 100,
+      h: 100,
+    })
+    expect(computeAspectFitRectPx(box, { w: 400, h: 100 })).toEqual({
+      x: 10,
+      y: 45,
+      w: 200,
+      h: 50,
+    })
+    expect(computeAspectFitRectPx(box, null)).toEqual(box)
+  })
+
+  it('parks expanded window on second moveFocus(u), keeps it out of relayout, toggles Win+G focus, cycles unlimited stack, and unparks per rules', () => {
+    const makeW = (hwnd: string, x: number): OsWindowInfo => ({
+      hwnd,
+      title: `Win ${hwnd}`,
+      processName: 'app',
+      bounds: { x, y: 60, w: 600, h: 480 },
+      isMinimized: false,
+      isForeground: false,
+      isSuperagent: false,
+      windowRole: 'managed',
+    })
+    let windows: OsWindowInfo[] = ['1', '2', '3', '4', '5', '6', '7'].map((id, i) =>
+      makeW(id, 40 + i * 20)
+    )
+    const parkedOffscreenCalls: string[] = []
+    const restoredBatches: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+    const focusCalls: string[] = []
+    const focusHomeCalls: string[] = []
+    const focusParkedCalls: Array<{ displayId: string; hwnd: string }> = []
+    const winGFlags: boolean[] = []
+    const parkedSnapshots: Array<{ hwnds: string[]; focused: string | null }> = []
+    const stackEvents: Array<{ phase: string; hwnd: string; rect: SimpleRect }> = []
+
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listWindows: () => windows,
+      applyBatch: (placements) => {
+        restoredBatches.push(placements)
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      applyStackBatch: (placements) => {
+        for (const p of placements) {
+          stackEvents.push({ phase: 'batch', hwnd: p.hwnd, rect: p.rect })
+        }
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: (hwnd) => {
+        focusCalls.push(hwnd)
+        return true
+      },
+      focusAgentHome: (did) => {
+        focusHomeCalls.push(did ?? 'primary')
+      },
+      parkWindowOffscreen: (hwnd) => {
+        parkedOffscreenCalls.push(hwnd)
+        return true
+      },
+      onParkedWindowsChanged: (_did, parked, focused) => {
+        parkedSnapshots.push({ hwnds: parked.map((p) => p.hwnd), focused })
+      },
+      focusParkedWindow: (displayId, hwnd) => {
+        focusParkedCalls.push({ displayId, hwnd })
+      },
+      onWinGNeededChanged: (needed) => {
+        winGFlags.push(needed)
+      },
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r') // deck, active='1'
+    expect(wm.getDeckState().phase).toBe('deck')
+
+    // First Win+Up expands active card; second Win+Up parks it
+    wm.moveFocus('u')
+    expect(wm.getDeckState().phase).toBe('expanded')
+    wm.moveFocus('u')
+    expect(parkedOffscreenCalls).toEqual(['1'])
+    expect(wm.getDeckState().phase).toBe('deck')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['2', '3', '4', '5', '6', '7'])
+    expect(wm.getDeckState().parkedWindows?.map((p) => p.hwnd)).toEqual(['1'])
+    expect(winGFlags.at(-1)).toBe(true)
+
+    // relayout must NOT re-add parked window
+    wm.relayout('manual')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['2', '3', '4', '5', '6', '7'])
+
+    // Park 5 more windows (total 6 parked > 5 unstacked limit)
+    for (let i = 0; i < 5; i++) {
+      wm.moveFocus('u')
+      wm.moveFocus('u')
+    }
+    expect(wm.getDeckState().parkedWindows?.map((p) => p.hwnd)).toEqual(['1', '2', '3', '4', '5', '6'])
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['7'])
+
+    // Win+G focuses latest parked window and records previous focus ('7'), second Win+G restores it
+    const foc1 = wm.deckToggleParkedFocus()
+    expect(foc1).toEqual({ focused: true, displayId: 'primary', hwnd: '6' })
+    expect(focusParkedCalls.at(-1)).toEqual({ displayId: 'primary', hwnd: '6' })
+    expect(wm.getDeckState().parkedFocusHwnd).toBe('6')
+
+    // Cycle parked selection
+    expect(wm.deckStepParkedFocus(1)).toBe('1')
+    expect(wm.getDeckState().parkedFocusHwnd).toBe('1')
+    expect(wm.deckStepParkedFocus(-1)).toBe('6')
+
+    // Second Win+G restores previous window '7'
+    focusCalls.length = 0
+    expect(wm.deckToggleParkedFocus().focused).toBe(false)
+    expect(wm.getDeckState().parkedFocusHwnd).toBeNull()
+    expect(focusCalls).toEqual(['7'])
+
+    // Unpark '1' in deck phase -> inserted in front of current card '7' at index 0
+    wm.deckUnpark('1')
+    expect(wm.getDeckState().phase).toBe('deck')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['1', '7'])
+    expect(wm.getDeckState().activeHwnd).toBe('1')
+
+    // Expand '7' (index 1), then unpark '2' -> restores '7' back to deck first, inserts '2' at index 1, expands '2'!
+    wm.deckNavigate('r')
+    expect(wm.getDeckState().activeHwnd).toBe('7')
+    wm.deckExpandActive()
+    expect(wm.getDeckState().phase).toBe('expanded')
+    stackEvents.length = 0
+    wm.deckUnpark('2')
+    expect(wm.getDeckState().phase).toBe('expanded')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['1', '2', '7'])
+    expect(wm.getDeckState().activeIndex).toBe(1)
+    expect(wm.getDeckState().activeHwnd).toBe('2')
+    // Verify '7' was restored to non-expanded card size before '2' expanded to workArea
+    const restoredSeven = stackEvents.find((e) => e.hwnd === '7' && e.rect.w < 1920)
+    expect(restoredSeven).toBeDefined()
+    // applyStackBatch passes orderedPlacements from front (index 0 = active '2') to back
+    const expandedTwo = stackEvents.find((e) => e.hwnd === '2' && e.rect.w === 1920)
+    expect(expandedTwo?.rect).toEqual({ x: 0, y: 40, w: 1920, h: 1040 })
+
+    // Home phase unpark inserts at index 0 (top)
+    wm.deckFocusHome()
+    expect(wm.getDeckState().phase).toBe('home')
+    wm.deckUnpark('3')
+    expect(wm.getDeckState().phase).toBe('deck')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['3', '1', '2', '7'])
+    expect(wm.getDeckState().activeIndex).toBe(0)
+
+    // Destroy focused parked window clears focus and falls back
+    wm.deckToggleParkedFocus()
+    const focusedParked = wm.getDeckState().parkedFocusHwnd!
+    windows = windows.filter((w) => w.hwnd !== focusedParked)
+    wm.handleWinEvent({ type: 'win-destroy', hwnd: focusedParked })
+    expect(wm.getDeckState().parkedFocusHwnd).toBeNull()
+    expect(wm.getDeckState().parkedWindows?.some((p) => p.hwnd === focusedParked)).toBe(false)
+
+    // Minimize parked window removes it cleanly
+    const toMin = wm.getDeckState().parkedWindows![0].hwnd
+    wm.handleWinEvent({ type: 'win-minimize', hwnd: toMin })
+    expect(wm.getDeckState().parkedWindows?.some((p) => p.hwnd === toMin)).toBe(false)
+
+    // Leaving agent-deck restores all remaining parked windows and disables win-g
+    const remainingParked = wm.getDeckState().parkedWindows!.map((p) => p.hwnd)
+    restoredBatches.length = 0
+    wm.setMode('free')
+    const flattenedRestored = restoredBatches.flat().map((p) => p.hwnd)
+    for (const h of remainingParked) {
+      expect(flattenedRestored).toContain(h)
+    }
+    expect(wm.hasAnyParkedWindows()).toBe(false)
+    expect(winGFlags.at(-1)).toBe(false)
+    expect(parkedSnapshots.at(-1)?.hwnds).toEqual([])
+    expect(focusHomeCalls.length).toBeGreaterThanOrEqual(0)
+
+    wm.dispose()
+  })
+
+  it('restores parked windows on suspend()', () => {
+    const windows: OsWindowInfo[] = [
+      {
+        hwnd: '10',
+        title: 'A',
+        processName: 'app',
+        bounds: { x: 10, y: 60, w: 600, h: 480 },
+        isMinimized: false,
+        isForeground: false,
+        isSuperagent: false,
+        windowRole: 'managed',
+      },
+    ]
+    const restoredBatches: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listWindows: () => windows,
+      applyBatch: (placements) => {
+        restoredBatches.push(placements)
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      parkWindowOffscreen: () => true,
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r')
+    wm.moveFocus('u')
+    wm.moveFocus('u')
+    expect(wm.hasAnyParkedWindows()).toBe(true)
+
+    restoredBatches.length = 0
+    wm.suspend()
+    expect(wm.hasAnyParkedWindows()).toBe(false)
+    expect(restoredBatches.flat().map((p) => p.hwnd)).toContain('10')
+  })
+
+  it('unparks cleanly via activateWindow and deckJumpToPage even when window reports another displayId', () => {
+    const win: OsWindowInfo = {
+      hwnd: '20',
+      title: 'ParkedEditor',
+      processName: 'code',
+      bounds: { x: 100, y: 80, w: 700, h: 500 },
+      isMinimized: false,
+      isForeground: false,
+      isSuperagent: false,
+      windowRole: 'managed',
+      displayId: 'right',
+    }
+    const other: OsWindowInfo = {
+      hwnd: '21',
+      title: 'Browser',
+      processName: 'chrome',
+      bounds: { x: 100, y: 80, w: 700, h: 500 },
+      isMinimized: false,
+      isForeground: false,
+      isSuperagent: false,
+      windowRole: 'managed',
+      displayId: 'right',
+    }
+    const winGFlags: boolean[] = []
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listWindows: () => [win, other],
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      parkWindowOffscreen: () => {
+        // 模拟移到屏外后被 Win32 枚举归属到最左侧显示器
+        win.displayId = 'left'
+        return true
+      },
+      onWinGNeededChanged: (enabled) => winGFlags.push(enabled),
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r')
+    wm.deckExpandActive()
+    wm.deckParkActive()
+    expect(wm.getDeckState().parkedWindows?.map((p) => p.hwnd)).toEqual(['20'])
+    expect(wm.getAllParkedHwnds()).toEqual(['20'])
+    expect(winGFlags.at(-1)).toBe(true)
+
+    // 通过 activateWindow 唤醒（模拟 Alt+Tab / Dock），不得造成状态撕裂
+    expect(wm.activateWindow('20')).toBe(true)
+    expect(wm.getDeckState().parkedWindows).toEqual([])
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toContain('20')
+    expect(wm.getDeckState().activeHwnd).toBe('20')
+    expect(winGFlags.at(-1)).toBe(false)
+    wm.relayout('manual')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toContain('20')
+
+    // 再次挂起后通过 deckJumpToPage 唤醒（模拟 Agent 工具 deck.control(jump)）
+    wm.deckExpandActive()
+    wm.deckParkActive()
+    expect(wm.getDeckState().parkedWindows?.map((p) => p.hwnd)).toEqual(['20'])
+    const jumped = wm.deckJumpToPage('20')
+    expect(jumped.parkedWindows).toEqual([])
+    expect(jumped.pages.map((p) => p.hwnd)).toContain('20')
+    expect(jumped.activeHwnd).toBe('20')
+    wm.relayout('manual')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toContain('20')
+  })
+
+  it('aborts parking when parkWindowOffscreen returns false', () => {
+    const win: OsWindowInfo = {
+      hwnd: '30',
+      title: 'AdminApp',
+      processName: 'admin',
+      bounds: { x: 20, y: 60, w: 800, h: 600 },
+      isMinimized: false,
+      isForeground: false,
+      isSuperagent: false,
+      windowRole: 'managed',
+    }
+    const winGFlags: boolean[] = []
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listWindows: () => [win],
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      parkWindowOffscreen: () => false,
+      onWinGNeededChanged: (enabled) => winGFlags.push(enabled),
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r')
+    wm.deckExpandActive()
+    expect(wm.getDeckState().phase).toBe('expanded')
+
+    const after = wm.deckParkActive()
+    expect(after.phase).toBe('expanded')
+    expect(after.pages.map((p) => p.hwnd)).toEqual(['30'])
+    expect(after.parkedWindows).toEqual([])
+    expect(wm.hasAnyParkedWindows()).toBe(false)
+    expect(winGFlags).toEqual([])
+  })
+
+  it('skips offscreen parked windows in free-mode cross-monitor focus and excludes them from toggleShowSuperagentDesktop', async () => {
+    const leftDisplay: DisplayMetrics = {
+      id: 'left',
+      displayKey: 'left-key',
+      label: 'Left',
+      isPrimary: false,
+      boundsDip: { x: -1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: -1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: -1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: -1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const rightDisplay: DisplayMetrics = {
+      id: 'right',
+      displayKey: 'right-key',
+      label: 'Right',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const parkedWin: OsWindowInfo = {
+      hwnd: '40',
+      title: 'OffscreenParked',
+      processName: 'app',
+      bounds: { x: 40, y: 60, w: 800, h: 600 },
+      isMinimized: false,
+      isForeground: false,
+      isSuperagent: false,
+      windowRole: 'managed',
+      displayId: 'right',
+    }
+    const activeWin: OsWindowInfo = {
+      hwnd: '41',
+      title: 'RightActive',
+      processName: 'app',
+      bounds: { x: 40, y: 60, w: 800, h: 600 },
+      isMinimized: false,
+      isForeground: true,
+      isSuperagent: false,
+      windowRole: 'managed',
+      displayId: 'right',
+    }
+    const focusCalls: string[] = []
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listWindows: () => [parkedWin, activeWin],
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: (did) => (did === 'left' ? leftDisplay.workAreaPx : rightDisplay.workAreaPx),
+      listDisplays: () => [leftDisplay, rightDisplay],
+      getManagedDisplays: () => [leftDisplay, rightDisplay],
+      getMonitorsConfig: () => ({
+        ...DEFAULT_MONITORS_CONFIG,
+        perMonitor: { 'left-key': { windowLayoutMode: 'free' } },
+      }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: (hwnd) => {
+        focusCalls.push(hwnd)
+        return true
+      },
+      parkWindowOffscreen: () => {
+        // 模拟移至 virtualLeft 左侧导致 displayId 落入 free 模式的左屏
+        parkedWin.displayId = 'left'
+        parkedWin.bounds = { x: -2900, y: 40, w: 800, h: 600 }
+        return true
+      },
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r')
+    wm.deckExpandActive('right')
+    wm.deckParkActive('right')
+    expect(wm.getAllParkedHwnds()).toEqual(['40'])
+
+    // 从 right 的 '41' 向左跨越时，空的 free 左屏不得因屏外挂起窗口 '40' 被选中
+    focusCalls.length = 0
+    wm.deckNavigate('l', 'right')
+    expect(focusCalls).not.toContain('40')
+    expect(wm.isWindowParked('40')).toBe(true)
+
+    // 验证 OSBridgeService.toggleShowSuperagentDesktop 会按 excludeHwnds 跳过屏外挂起窗口
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-parked-showdesk-'))
+    tempDirs.push(dir)
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      autoGrantPermissions: true,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx)
+    const normalLeftWin: OsWindowInfo = {
+      hwnd: '42',
+      title: 'LeftNormal',
+      processName: 'app',
+      bounds: { x: -1200, y: 100, w: 600, h: 400 },
+      isMinimized: false,
+      isForeground: false,
+      isSuperagent: false,
+      windowRole: 'managed',
+      displayId: 'left',
+    }
+    vi.spyOn(osBridge, 'listOpenWindows').mockReturnValue([parkedWin, normalLeftWin, activeWin])
+    osBridge.toggleShowSuperagentDesktop({
+      scope: 'all',
+      excludeDisplayIds: ['right'],
+      excludeHwnds: wm.getAllParkedHwnds(),
+    })
+    const transition = osBridge.getShowDesktopTransition()
+    expect(transition.minimizedHwnds).toEqual(['42'])
+    expect(transition.minimizedHwnds).not.toContain('40')
+    await ctx.fiber.dispose()
+  })
+
+  it('configures frameless non-rounded BrowserWindow options and cancels stale blur timer in ParkedWindowManager', () => {
+    vi.useFakeTimers()
+    try {
+      const ctorOptions: Array<Record<string, unknown>> = []
+      const handlers = new Map<string, () => void>()
+      let isFocusedFlag = false
+      const onExternalBlur = vi.fn()
+
+      class FakeBrowserWindow {
+        webContents = {
+          on: vi.fn(),
+          isDestroyed: () => false,
+          focus: vi.fn(),
+          send: vi.fn(),
+        }
+        constructor(opts: Record<string, unknown>) {
+          ctorOptions.push(opts)
+        }
+        on(event: string, cb: () => void) {
+          handlers.set(event, cb)
+        }
+        once(_event: string, _cb: () => void) {
+          // noop
+        }
+        isDestroyed() {
+          return false
+        }
+        isFocused() {
+          return isFocusedFlag
+        }
+        isVisible() {
+          return true
+        }
+        setBounds() {}
+        setAlwaysOnTop() {}
+        show() {}
+        showInactive() {}
+        focus() {
+          isFocusedFlag = true
+        }
+        destroy() {}
+      }
+
+      const mgr = new ParkedWindowManager({
+        BrowserWindow: FakeBrowserWindow as unknown as typeof Electron.BrowserWindow,
+        loadWindowUrl: () => undefined,
+        shellPreloadPath: '',
+        getWorkAreaDip: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+        getDisplayScaleFactor: () => 1,
+        getDisplayOriginDip: () => ({ x: 0, y: 0 }),
+        getDisplayOriginPx: () => ({ x: 0, y: 0 }),
+        getOsBridge: () => undefined,
+        onExternalBlur,
+      })
+
+      mgr.syncDisplay(
+        'primary',
+        [{ hwnd: '50', title: 'Doc', displayId: 'primary', parkedAt: Date.now() }],
+        null
+      )
+      expect(ctorOptions[0]).toMatchObject({
+        thickFrame: false,
+        roundedCorners: false,
+        transparent: true,
+        frame: false,
+      })
+
+      // blur 后 60ms 内调用 focusWindow，应取消旧 blur 定时器，不误触发 onExternalBlur
+      handlers.get('blur')?.()
+      vi.advanceTimersByTime(30)
+      mgr.focusWindow('primary', '50')
+      vi.advanceTimersByTime(80)
+      expect(onExternalBlur).not.toHaveBeenCalled()
+
+      mgr.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

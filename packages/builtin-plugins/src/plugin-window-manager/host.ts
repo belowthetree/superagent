@@ -98,6 +98,20 @@ export class WindowManagerService extends Service implements WindowManagerServic
       maximizeWindow: (hwnd) => ctx.osBridge.maximizeWindow(hwnd),
       restoreWindow: (hwnd) => ctx.osBridge.restoreWindow(hwnd),
       isWindowMaximized: (hwnd) => ctx.osBridge.isWindowMaximized(hwnd),
+      parkWindowOffscreen: (hwnd, sizePx) => ctx.osBridge.parkWindowOffscreen(hwnd, sizePx),
+      onParkedWindowsChanged: (displayId, parked, focusedHwnd) => {
+        ctx.hostDeps.syncParkedWindowsForDisplay?.(displayId, parked, focusedHwnd)
+      },
+      focusParkedWindow: (displayId, hwnd) => {
+        ctx.hostDeps.focusParkedWindow?.(displayId, hwnd)
+      },
+      getParkedPreviousFocus: () => ctx.hostDeps.getParkedPreviousFocus?.() ?? null,
+      restoreParkedPreviousFocus: (prev) => {
+        ctx.hostDeps.restoreParkedPreviousFocus?.(prev)
+      },
+      onWinGNeededChanged: () => {
+        this.syncTilingHotkeys()
+      },
       dwindleConfig: init.dwindleConfig,
       deckConfig: init.deckConfig,
       deckSlideDurationMs:
@@ -319,6 +333,15 @@ export class WindowManagerService extends Service implements WindowManagerServic
     gw.expose('wm.deckNavigate', (dir: 'l' | 'r', displayId?: string) => this.deckNavigate(dir, displayId))
     gw.expose('wm.deckExpandActive', (displayId?: string) => this.deckExpandActive(displayId))
     gw.expose('wm.deckRestoreFromExpanded', (displayId?: string) => this.deckRestoreFromExpanded(displayId))
+    gw.expose('wm.deckParkActive', (displayId?: string) => this.deckParkActive(displayId))
+    gw.expose('wm.deckUnpark', (hwnd?: string, displayId?: string) => this.deckUnpark(hwnd, displayId))
+    gw.expose('wm.deckToggleParkedFocus', (displayId?: string) => this.deckToggleParkedFocus(displayId))
+    gw.expose('wm.deckStepParkedFocus', (delta: number, displayId?: string) =>
+      this.deckStepParkedFocus(Number(delta), displayId)
+    )
+    gw.expose('wm.deckBlurParkedFocus', (restorePrev?: boolean) =>
+      this.deckBlurParkedFocus(Boolean(restorePrev))
+    )
     gw.expose('wm.deckFocusHome', (displayId?: string) => this.deckFocusHome(displayId))
     gw.expose('wm.deckJumpToPage', (hwnd: string, displayId?: string) => this.deckJumpToPage(hwnd, displayId))
     gw.expose('wm.deckToggleHome', (displayId?: string) => this.deckToggleHome(displayId))
@@ -524,6 +547,38 @@ export class WindowManagerService extends Service implements WindowManagerServic
     return this.state.layoutManager.deckRestoreFromExpanded(displayId)
   }
 
+  deckParkActive(displayId?: string): DeckState {
+    return this.state.layoutManager.deckParkActive(displayId)
+  }
+
+  deckUnpark(hwnd?: string, displayId?: string): DeckState {
+    return this.state.layoutManager.deckUnpark(hwnd, displayId)
+  }
+
+  deckToggleParkedFocus(displayId?: string): {
+    focused: boolean
+    displayId: string | null
+    hwnd: string | null
+  } {
+    return this.state.layoutManager.deckToggleParkedFocus(displayId)
+  }
+
+  deckStepParkedFocus(delta: number, displayId?: string): string | null {
+    return this.state.layoutManager.deckStepParkedFocus(delta, displayId)
+  }
+
+  deckBlurParkedFocus(restorePrev = false): void {
+    this.state.layoutManager.deckBlurParkedFocus(restorePrev)
+  }
+
+  hasAnyParkedWindows(): boolean {
+    return this.state.layoutManager.hasAnyParkedWindows()
+  }
+
+  getAllParkedHwnds(): string[] {
+    return this.state.layoutManager.getAllParkedHwnds()
+  }
+
   deckFocusHome(displayId?: string): DeckState {
     return this.state.layoutManager.deckFocusHome(displayId)
   }
@@ -591,6 +646,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.ownerCtx.osBridge.setTilingWinHotkeysEnabled(false)
     this.ownerCtx.osBridge.setWinArrowHotkeysEnabled(false)
     this.ownerCtx.osBridge.setWinEHotkeysEnabled(false)
+    this.ownerCtx.osBridge.setWinGHotkeysEnabled(false)
     while (this.state.tilingHotkeyDisposers.length > 0) {
       const dispose = this.state.tilingHotkeyDisposers.pop()
       try {
@@ -648,6 +704,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       osb.setTilingWinHotkeysEnabled(hasTiling)
       osb.setWinArrowHotkeysEnabled(hasTiling || hasDeck)
       osb.setWinEHotkeysEnabled(hasDeck && explorerEnabled)
+      osb.setWinGHotkeysEnabled(hasDeck && wm.hasAnyParkedWindows())
     } else {
       bindings.push(
         ['Super+Left', () => wm.moveFocus('l')],
@@ -661,6 +718,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
       )
       if (hasDeck && explorerEnabled && deps.toggleExplorerDeck) {
         bindings.push(['Super+E', () => deps.toggleExplorerDeck?.()])
+      }
+      if (hasDeck && wm.hasAnyParkedWindows()) {
+        bindings.push(['Super+G', () => wm.deckToggleParkedFocus()])
       }
       if (hasTiling) {
         bindings.push(
@@ -831,11 +891,13 @@ export class WindowManagerService extends Service implements WindowManagerServic
   suspend(): void {
     this.clearFocusBorderWatch()
     this.clearTilingHotkeys()
-    this.state.layoutManager.dispose()
+    this.state.layoutManager.suspend()
   }
 
   dispose(): void {
     this.state.disposed = true
-    this.suspend()
+    this.clearFocusBorderWatch()
+    this.clearTilingHotkeys()
+    this.state.layoutManager.dispose()
   }
 }

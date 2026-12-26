@@ -211,6 +211,17 @@ export interface WindowManagerServiceContract {
   deckNavigate(dir: 'l' | 'r', displayId?: string): DeckState
   deckExpandActive(displayId?: string): DeckState
   deckRestoreFromExpanded(displayId?: string): DeckState
+  deckParkActive(displayId?: string): DeckState
+  deckUnpark(hwnd?: string, displayId?: string): DeckState
+  deckToggleParkedFocus(displayId?: string): {
+    focused: boolean
+    displayId: string | null
+    hwnd: string | null
+  }
+  deckStepParkedFocus(delta: number, displayId?: string): string | null
+  deckBlurParkedFocus(restorePrev?: boolean): void
+  hasAnyParkedWindows(): boolean
+  getAllParkedHwnds(): string[]
   deckFocusHome(displayId?: string): DeckState
   deckJumpToPage(hwnd: string, displayId?: string): DeckState
   deckToggleHome(displayId?: string): DeckState
@@ -287,6 +298,16 @@ export interface HostRuntimeDeps {
   syncAgentHomeForDeckState?: (state: DeckState) => void
   enrichDeckState?: (state: DeckState) => DeckState
   focusAgentHome?: (displayId?: string) => void
+  syncParkedWindowsForDisplay?: (
+    displayId: string,
+    parked: import('@superagent/shared').DeckParkedWindowInfo[],
+    focusedHwnd: string | null
+  ) => void
+  focusParkedWindow?: (displayId: string, hwnd: string) => void
+  getParkedPreviousFocus?: () => import('./services/window-layout-manager').ParkedPreviousFocus | null
+  restoreParkedPreviousFocus?: (
+    prev: import('./services/window-layout-manager').ParkedPreviousFocus
+  ) => void
   pickDirectory?: () => Promise<string | null>
   getAllWindows?: () => Electron.BrowserWindow[]
   toggleOverlayView?: (

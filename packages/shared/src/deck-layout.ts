@@ -47,6 +47,36 @@ export interface DeckPageInfo {
   iconDataUrl?: string
 }
 
+export const DECK_PARKED_MAX_UNSTACKED = 5
+export const DECK_PARKED_OUTER_PAD_DIP = 8
+export const DECK_PARKED_HEADER_H_DIP = 28
+export const DECK_PARKED_PREVIEW_INSET_DIP = 4
+
+export interface DeckParkedWindowInfo {
+  hwnd: string
+  title: string
+  processName?: string
+  iconDataUrl?: string
+  displayId: string
+  parkedAt: number
+}
+
+export interface DeckParkedSlotLayout {
+  hwnd: string
+  index: number
+  windowRectDip: SimpleRect
+  cardRectDip: SimpleRect
+  previewRectDip: SimpleRect
+  stacked: boolean
+  zOrder: number
+}
+
+export interface DeckUnparkPlan {
+  insertIndex: number
+  nextPhase: 'deck' | 'expanded'
+  restoreCurrentFirst: boolean
+}
+
 export interface DeckState {
   displayId: string
   active: boolean
@@ -57,6 +87,8 @@ export interface DeckState {
   pages: DeckPageInfo[]
   activeIndex: number
   activeHwnd?: string
+  parkedWindows?: DeckParkedWindowInfo[]
+  parkedFocusHwnd?: string | null
   showDeckHud: boolean
   animating?: boolean
   workAreaDip?: SimpleRect
@@ -688,4 +720,142 @@ export function reduceDeckNavigation(
   }
 
   return { ...input, phase, activeIndex: safeActive, lastActiveIndex: safeLast, changed: false }
+}
+
+/**
+ * 计算右上角（顶栏下方 workAreaDip 内）挂起窗口的布局矩形。
+ * 1..5 个无重叠竖向排列；超过 5 个时在 5 张卡片高度范围内均匀重合堆叠，
+ * 且被聚焦的卡片始终获得最高 zOrder 浮在最前。
+ */
+export function computeDeckParkedSlotsDip(
+  parkedHwnds: readonly string[],
+  workAreaDip: SimpleRect,
+  options?: {
+    focusedHwnd?: string | null
+    marginRightDip?: number
+    marginTopDip?: number
+    marginBottomDip?: number
+  }
+): DeckParkedSlotLayout[] {
+  const count = parkedHwnds.length
+  if (count === 0) return []
+
+  const pad = DECK_PARKED_OUTER_PAD_DIP
+  const headerH = DECK_PARKED_HEADER_H_DIP
+  const inset = DECK_PARKED_PREVIEW_INSET_DIP
+  const gap = 10
+  const marginRight = Math.max(0, Math.round(options?.marginRightDip ?? 12))
+  const marginTop = Math.max(0, Math.round(options?.marginTopDip ?? 12))
+  const marginBottom = Math.max(0, Math.round(options?.marginBottomDip ?? 12))
+
+  const availH = Math.max(120, Math.round(workAreaDip.h) - marginTop - marginBottom)
+  const cardH = Math.round(
+    clamp(
+      Math.min(148, Math.floor((availH - (DECK_PARKED_MAX_UNSTACKED - 1) * gap) / DECK_PARKED_MAX_UNSTACKED)),
+      96,
+      148
+    )
+  )
+  const cardW = Math.round(clamp(cardH * (248 / 148), 196, 248))
+  const cardX = Math.round(workAreaDip.x + workAreaDip.w - marginRight - cardW)
+  const topStart = Math.round(workAreaDip.y + marginTop)
+  const stacked = count > DECK_PARKED_MAX_UNSTACKED
+  const maxSpanH = Math.min(
+    availH,
+    DECK_PARKED_MAX_UNSTACKED * cardH + (DECK_PARKED_MAX_UNSTACKED - 1) * gap
+  )
+  const focusedHwnd = options?.focusedHwnd ?? null
+
+  return parkedHwnds.map((hwnd, index) => {
+    const cardY = stacked
+      ? topStart + Math.round((index / Math.max(1, count - 1)) * Math.max(0, maxSpanH - cardH))
+      : topStart + index * (cardH + gap)
+    return {
+      hwnd,
+      index,
+      windowRectDip: {
+        x: cardX - pad,
+        y: cardY - pad,
+        w: cardW + pad * 2,
+        h: cardH + pad * 2,
+      },
+      cardRectDip: {
+        x: pad,
+        y: pad,
+        w: cardW,
+        h: cardH,
+      },
+      previewRectDip: {
+        x: pad + inset,
+        y: pad + headerH + inset,
+        w: Math.max(32, cardW - inset * 2),
+        h: Math.max(24, cardH - headerH - inset * 2),
+      },
+      stacked,
+      zOrder: hwnd === focusedHwnd ? count + 10 : index,
+    }
+  })
+}
+
+/**
+ * 计算挂起窗口插回堆叠卡片时的插入位置和目标阶段：
+ * - expanded：先将当前放大卡片切回 deck，再插入到其前面并放大插回的卡片
+ * - deck：插入到当前卡片前面，保持 deck 阶段
+ * - home / desktop / 空牌堆：插入到最上方（索引 0），进入 deck 阶段
+ */
+export function computeDeckUnparkPlan(
+  phase: DeckPhase,
+  activeIndex: number,
+  pageCount: number
+): DeckUnparkPlan {
+  if (phase === 'expanded' && pageCount > 0) {
+    return {
+      insertIndex: clamp(Math.floor(activeIndex), 0, pageCount - 1),
+      nextPhase: 'expanded',
+      restoreCurrentFirst: true,
+    }
+  }
+  if (phase === 'deck' && pageCount > 0) {
+    return {
+      insertIndex: clamp(Math.floor(activeIndex), 0, pageCount - 1),
+      nextPhase: 'deck',
+      restoreCurrentFirst: false,
+    }
+  }
+  return {
+    insertIndex: 0,
+    nextPhase: 'deck',
+    restoreCurrentFirst: false,
+  }
+}
+
+/**
+ * 将源窗口尺寸等比缩放并居中嵌入到目标物理像素矩形中。
+ */
+export function computeAspectFitRectPx(
+  containerPx: SimpleRect,
+  sourceSize: { w: number; h: number } | null
+): SimpleRect {
+  const cw = Math.max(1, Math.round(containerPx.w))
+  const ch = Math.max(1, Math.round(containerPx.h))
+  const cx = Math.round(containerPx.x)
+  const cy = Math.round(containerPx.y)
+  if (
+    !sourceSize ||
+    !Number.isFinite(sourceSize.w) ||
+    !Number.isFinite(sourceSize.h) ||
+    sourceSize.w <= 0 ||
+    sourceSize.h <= 0
+  ) {
+    return { x: cx, y: cy, w: cw, h: ch }
+  }
+  const scale = Math.min(cw / sourceSize.w, ch / sourceSize.h)
+  const w = Math.max(1, Math.min(cw, Math.round(sourceSize.w * scale)))
+  const h = Math.max(1, Math.min(ch, Math.round(sourceSize.h * scale)))
+  return {
+    x: cx + Math.round((cw - w) / 2),
+    y: cy + Math.round((ch - h) / 2),
+    w,
+    h,
+  }
 }

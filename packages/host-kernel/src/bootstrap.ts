@@ -48,7 +48,9 @@ import { SandboxHostService } from './services/sandbox-host'
 import { OSBridgeService } from './services/os-bridge'
 import { InspectHostService } from './services/inspect-host'
 import { EdgeDockManagerService } from './services/edge-dock-manager'
+import { ParkedWindowManager } from './services/parked-window-manager'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
+import type { ParkedPreviousFocus } from './services/window-layout-manager'
 import type { HostRuntimeDeps } from './types'
 
 // 在 app.whenReady() 之前将自定义 `plugin://` 协议注册为特权协议并启用 CORS
@@ -170,6 +172,102 @@ let shellPluginEnabled: Record<string, boolean> = {}
 let shellConfigSyncSeq = 0
 let overlayContextSeq = 0
 
+function getParkedWorkAreaDip(displayId: string): SimpleRect {
+  const display = getDisplayOrFallback(displayId)
+  const topbarMode = resolveDisplayTopbarMode(display, monitorsConfig)
+  const waPx = computeDisplayWorkAreaPx(display, {
+    taskbarMode,
+    topbarMode,
+    topbarHeightDip: TOPBAR_HEIGHT,
+  })
+  const sf = display.scaleFactor || 1
+  return {
+    x: Math.round(display.boundsDip.x + (waPx.x - display.boundsPx.x) / sf),
+    y: Math.round(display.boundsDip.y + (waPx.y - display.boundsPx.y) / sf),
+    w: Math.max(320, Math.round(waPx.w / sf)),
+    h: Math.max(240, Math.round(waPx.h / sf)),
+  }
+}
+
+const parkedWindowManager = new ParkedWindowManager({
+  BrowserWindow,
+  loadWindowUrl: (win, role, params) => loadWindowUrl(win, role, params),
+  shellPreloadPath,
+  getWorkAreaDip: getParkedWorkAreaDip,
+  getDisplayScaleFactor: (displayId) => getDisplayOrFallback(displayId).scaleFactor || 1,
+  getDisplayOriginDip: (displayId) => {
+    const d = getDisplayOrFallback(displayId)
+    return { x: d.boundsDip.x, y: d.boundsDip.y }
+  },
+  getDisplayOriginPx: (displayId) => {
+    const d = getDisplayOrFallback(displayId)
+    return { x: d.boundsPx.x, y: d.boundsPx.y }
+  },
+  getOsBridge: () => hostCtx?.get('osBridge'),
+  onExternalBlur: () => {
+    hostCtx?.get('wm')?.deckBlurParkedFocus(false)
+  },
+  isDisabled: () => isSmokeTest || isLivenessTest || panicActive,
+})
+
+function getParkedPreviousFocus(): ParkedPreviousFocus | null {
+  const focused = BrowserWindow.getFocusedWindow()
+  if (!focused || focused.isDestroyed() || parkedWindowManager.isParkedWindow(focused)) {
+    return null
+  }
+  if (explorerWindow === focused) {
+    return { kind: 'explorer', displayId: explorerDisplayId ?? undefined }
+  }
+  for (const bundle of shellBundles.values()) {
+    if (bundle.agentHomeWindow === focused) {
+      return { kind: 'agent-home', displayId: bundle.displayId }
+    }
+    if (bundle.desktopWindow === focused) {
+      return { kind: 'desktop', displayId: bundle.displayId }
+    }
+  }
+  return null
+}
+
+function restoreParkedPreviousFocus(prev: ParkedPreviousFocus): void {
+  if (prev.kind === 'explorer') {
+    if (explorerWindow && !explorerWindow.isDestroyed()) {
+      explorerWindow.show()
+      explorerWindow.focus()
+      if (!explorerWindow.webContents.isDestroyed()) explorerWindow.webContents.focus()
+    }
+    return
+  }
+  if (prev.kind === 'agent-home') {
+    focusAgentHome(prev.displayId)
+    return
+  }
+  if (prev.kind === 'desktop') {
+    const bundle = shellBundles.get(prev.displayId) ?? getPrimaryBundle()
+    if (bundle?.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
+      bundle.desktopWindow.show()
+      bundle.desktopWindow.focus()
+    }
+    return
+  }
+  if (prev.kind === 'window') {
+    const osb = hostCtx?.get('osBridge')
+    const alive = osb
+      ?.listOpenWindowsFast()
+      .some((w) => w.hwnd === prev.hwnd && !w.isMinimized && !w.isSuperagent)
+    if (alive) {
+      osb?.focusWindow(prev.hwnd)
+      return
+    }
+    const ds = hostCtx?.get('wm')?.getDeckState(prev.displayId)
+    if (ds?.activeHwnd) {
+      osb?.focusWindow(ds.activeHwnd)
+    } else if (ds?.hasHome) {
+      focusAgentHome(prev.displayId)
+    }
+  }
+}
+
 function normalizeOverlayContext(
   targetOrContext?: string | AgentOverlayContext | null
 ): AgentOverlayContext | null {
@@ -274,7 +372,15 @@ function syncShellPluginFlags(): void {
 
 function loadWindowUrl(
   win: BrowserWindow,
-  role: 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer' | 'edge-dock',
+  role:
+    | 'desktop'
+    | 'topbar'
+    | 'overlay'
+    | 'recovery'
+    | 'agent-home'
+    | 'explorer'
+    | 'edge-dock'
+    | 'parked-window',
   params?: Record<string, string>
 ): void {
   const search = params && Object.keys(params).length > 0 ? `?${new URLSearchParams(params).toString()}` : ''
@@ -302,6 +408,9 @@ function getAllWindows(): BrowserWindow[] {
   if (explorerWindow && !explorerWindow.isDestroyed()) out.push(explorerWindow)
   for (const dockWin of hostCtx?.get('edgeDock')?.getWindows() ?? []) {
     if (!dockWin.isDestroyed()) out.push(dockWin)
+  }
+  for (const parkedWin of parkedWindowManager.getWindows()) {
+    if (!parkedWin.isDestroyed()) out.push(parkedWin)
   }
   if (recoveryWindow && !recoveryWindow.isDestroyed()) out.push(recoveryWindow)
   return out
@@ -1806,6 +1915,7 @@ function reconcileDisplays(reason: string): void {
     topbarModes: buildTopbarModesMap(),
   })
   hostCtx?.get('edgeDock')?.reconcile()
+  parkedWindowManager.repositionAll()
   if (!panicActive) {
     hostCtx?.get('wm')?.relayout(reason)
   }
@@ -1921,6 +2031,7 @@ function activatePanicHatch(): void {
     osb?.stopAltTabHook()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
     hostCtx?.get('edgeDock')?.suspendForPanic()
+    parkedWindowManager.suspendForPanic()
     destroyExplorerWindowNow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
@@ -1981,6 +2092,7 @@ function performFullShutdownCleanup(): void {
     osb?.restoreTaskbarOnExit()
     hostCtx?.get('osBridge')?.stopAltTabHook()
     hostCtx?.get('edgeDock')?.dispose()
+    parkedWindowManager.dispose()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
   } catch (err) {
     console.error('[bootstrap] Shutdown cleanup error:', err)
@@ -2005,6 +2117,7 @@ function handleShowSuperagentDesktop() {
   const allDeckStates = wm?.getAllDeckStates() ?? []
   const deckDisplayIds = allDeckStates.filter((ds) => ds.active).map((ds) => ds.displayId)
   const targetDeckActive = Boolean(wm?.getDeckState(targetDisplayId)?.active)
+  const parkedHwnds = wm?.getAllParkedHwnds() ?? []
   const shouldUseDeckPart =
     scope === 'active-monitor' ? targetDeckActive : deckDisplayIds.length > 0
 
@@ -2013,7 +2126,11 @@ function handleShowSuperagentDesktop() {
     if (scope === 'all') {
       const hasNonDeckDisplays = managedDisplays.some((d) => !deckDisplayIds.includes(d.id))
       if (hasNonDeckDisplays) {
-        osb?.toggleShowSuperagentDesktop({ scope, excludeDisplayIds: deckDisplayIds })
+        osb?.toggleShowSuperagentDesktop({
+          scope,
+          excludeDisplayIds: deckDisplayIds,
+          excludeHwnds: parkedHwnds,
+        })
       }
     }
     if (deckRes.active) {
@@ -2043,8 +2160,8 @@ function handleShowSuperagentDesktop() {
     scope === 'active-monitor' ? resolveActiveOverlayDisplayId() : undefined
   const toggleOptions =
     scope === 'active-monitor' && activeDisplayId
-      ? { scope, activeDisplayId }
-      : { scope }
+      ? { scope, activeDisplayId, excludeHwnds: parkedHwnds }
+      : { scope, excludeHwnds: parkedHwnds }
   const state = osb?.toggleShowSuperagentDesktop(toggleOptions) ?? { active: true, minimizedCount: 0 }
   const transition = osb?.getShowDesktopTransition()
   if (state.active) {
@@ -2264,6 +2381,14 @@ function createHostDeps(): HostRuntimeDeps {
     syncAgentHomeForDeckState,
     enrichDeckState: enrichDeckStateWithGeometry,
     focusAgentHome,
+    syncParkedWindowsForDisplay: (displayId, parked, focusedHwnd) => {
+      parkedWindowManager.syncDisplay(displayId, parked, focusedHwnd)
+    },
+    focusParkedWindow: (displayId, hwnd) => {
+      parkedWindowManager.focusWindow(displayId, hwnd)
+    },
+    getParkedPreviousFocus,
+    restoreParkedPreviousFocus,
     openExplorerDeck,
     closeExplorerDeck,
     toggleExplorerDeck,
@@ -2657,6 +2782,8 @@ async function bootHostKernel(): Promise<Context> {
           handleShowSuperagentDesktop()
         } else if (ev.type === 'win-e') {
           toggleExplorerDeck()
+        } else if (ev.type === 'win-g') {
+          wm?.deckToggleParkedFocus()
         } else if (ev.type === 'win-arrow') {
           if (isExplorerDeckOpen() && explorerWindow && !explorerWindow.isDestroyed()) {
             const action =
@@ -2732,6 +2859,7 @@ async function bootHostKernel(): Promise<Context> {
         enableWinArrow: wmSvc?.getMode() === 'tiling' || wmSvc?.getMode() === 'agent-deck',
         enableWinE:
           hasAnyDeckDisplay() && isShellPluginEnabled('plugin-file-explorer'),
+        enableWinG: Boolean(wmSvc?.hasAnyParkedWindows()),
       }
     )
   }
@@ -2749,6 +2877,7 @@ async function bootHostKernel(): Promise<Context> {
  * 无需关闭 Electron 桌面窗口。
  */
 async function rebootHost(): Promise<void> {
+  parkedWindowManager.suspendForPanic()
   destroyExplorerWindowNow()
   if (hostCtx) {
     const old = hostCtx

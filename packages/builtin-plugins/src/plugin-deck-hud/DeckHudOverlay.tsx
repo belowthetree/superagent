@@ -8,6 +8,7 @@ export interface DeckHudOverlayProps {
   onNavigate: (dir: 'l' | 'r') => void
   onJumpToPage: (hwnd: string) => void
   onOpenLauncher: () => void
+  onToggleParkedFocus?: () => void
 }
 
 /**
@@ -20,6 +21,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   onNavigate,
   onJumpToPage,
   onOpenLauncher,
+  onToggleParkedFocus,
 }) => {
   const { enterDir, returnDir } = getDeckDirections(deckState.pagerSide)
   const isRight = deckState.pagerSide === 'right'
@@ -164,8 +166,32 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
               </span>
             )}
 
+            {(deckState.parkedWindows?.length ?? 0) > 0 && (
+              <>
+                <span className="w-px h-3.5 shrink-0" style={{ background: 'var(--desk-separator)' }} />
+                <button
+                  type="button"
+                  onClick={onToggleParkedFocus}
+                  className="h-6 px-2 rounded-full flex items-center gap-1 text-[10.5px] font-medium shrink-0 cursor-pointer"
+                  style={{
+                    background: deckState.parkedFocusHwnd
+                      ? 'rgba(96, 165, 250, 0.24)'
+                      : 'var(--desk-bg-control)',
+                    color: deckState.parkedFocusHwnd ? '#1d4ed8' : 'var(--desk-text-secondary)',
+                    border: deckState.parkedFocusHwnd
+                      ? '1px solid #60a5fa'
+                      : '1px solid var(--desk-border)',
+                  }}
+                  title="聚焦右上角挂起窗口 (Win+G)"
+                >
+                  <span>挂起 {deckState.parkedWindows!.length}</span>
+                  <span className="opacity-75">Win+G</span>
+                </button>
+              </>
+            )}
+
             <span className="hidden md:inline text-[10px] px-1 shrink-0" style={{ color: 'var(--desk-text-secondary)' }}>
-              {enterLabel} 翻页 · Win+↑ 放大
+              {enterLabel} 翻页 · Win+↑ 放大/挂起
             </span>
           </div>
         </div>

@@ -23,7 +23,11 @@ import type {
 } from '@superagent/shared'
 import type { SwitcherNavDir } from './window-switcher'
 import type { Win32MonitorInfo } from './display-registry'
-import { findDisplayForRectPx, toWorkerWLocalRectPx } from '@superagent/shared'
+import {
+  computeAspectFitRectPx,
+  findDisplayForRectPx,
+  toWorkerWLocalRectPx,
+} from '@superagent/shared'
 import {
   ABE_TOP,
   ABM_GETSTATE,
@@ -33,6 +37,10 @@ import {
   ABM_SETPOS,
   ABM_SETSTATE,
   ABS_AUTOHIDE,
+  DWM_TNP_OPACITY,
+  DWM_TNP_RECTDESTINATION,
+  DWM_TNP_SOURCECLIENTAREAONLY,
+  DWM_TNP_VISIBLE,
   ASFW_ANY,
   DEFAULT_FLOATING_PROCESSES,
   DWMWA_CLOAKED,
@@ -71,6 +79,7 @@ import {
   SW_RESTORE,
   SW_SHOW,
   SW_SHOWMINNOACTIVE,
+  SW_SHOWNOACTIVATE,
   WM_CLOSE,
   WM_USER_APPBAR,
   WS_CAPTION,
@@ -103,6 +112,7 @@ export type AltTabHookEvent =
   | { type: 'ctrl-alt-tab'; shift: boolean }
   | { type: 'win-d' }
   | { type: 'win-e' }
+  | { type: 'win-g' }
   | { type: 'win-arrow'; dir: HyprDirection }
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
   | { type: 'win-n' }
@@ -310,6 +320,7 @@ export class OSBridgeService extends Service {
   private readonly displaySnapshotState: { displays: DisplayMetrics[] } = { displays: [] }
   private readonly winDState: { enabled: boolean } = { enabled: true }
   private readonly winEState: { enabled: boolean } = { enabled: false }
+  private readonly winGState: { enabled: boolean } = { enabled: false }
   private readonly tilingWinState: { enabled: boolean } = { enabled: false }
   private readonly winArrowState: { enabled: boolean } = { enabled: false }
   private readonly mruState: { order: string[]; minimized: Set<string> } = {
@@ -1890,6 +1901,7 @@ export class OSBridgeService extends Service {
     scope?: ShowDesktopScope
     activeDisplayId?: string
     excludeDisplayIds?: readonly string[]
+    excludeHwnds?: readonly string[]
   }): ShowDesktopState {
     const w32 = this.loadWin32ForMutation()
     const scope: ShowDesktopScope = options?.scope ?? 'all'
@@ -1899,10 +1911,15 @@ export class OSBridgeService extends Service {
       options?.excludeDisplayIds && options.excludeDisplayIds.length > 0
         ? new Set(options.excludeDisplayIds)
         : null
+    const excludedHwnds =
+      options?.excludeHwnds && options.excludeHwnds.length > 0
+        ? new Set(options.excludeHwnds)
+        : null
     this.showDesktopState.scope = scope
     this.showDesktopState.displayId = activeDisplayId
     const openWindows = this.listOpenWindows()
     const scopedWindows = openWindows.filter((w) => {
+      if (excludedHwnds && excludedHwnds.has(w.hwnd)) return false
       if (excluded && w.displayId && excluded.has(w.displayId)) return false
       if (scope === 'active-monitor' && activeDisplayId) {
         return w.displayId === activeDisplayId
@@ -2494,6 +2511,125 @@ export class OSBridgeService extends Service {
     }
   }
 
+  registerDwmThumbnail(dest: Electron.BrowserWindow | string, sourceHwndStr: string): string | null {
+    const w32 = this.loadWin32ForMutation()
+    if (!w32?.DwmRegisterThumbnail) return null
+    try {
+      const destHwnd =
+        typeof dest === 'string'
+          ? BigInt(dest)
+          : dest.isDestroyed()
+            ? 0n
+            : this.readHwnd(dest)
+      const srcHwnd = BigInt(sourceHwndStr)
+      if (destHwnd === 0n || srcHwnd === 0n || !w32.IsWindow(destHwnd) || !w32.IsWindow(srcHwnd)) {
+        return null
+      }
+      const out = [0n]
+      const hr = Number(w32.DwmRegisterThumbnail(destHwnd, srcHwnd, out))
+      if (hr !== 0 || !out[0]) return null
+      return BigInt(out[0]).toString()
+    } catch {
+      return null
+    }
+  }
+
+  updateDwmThumbnail(
+    thumbnailIdStr: string,
+    destRectPx: SimpleRect,
+    options?: {
+      opacity?: number
+      visible?: boolean
+      sourceClientAreaOnly?: boolean
+      fitAspect?: boolean
+    }
+  ): boolean {
+    const w32 = this.loadWin32ForMutation()
+    if (!w32?.DwmUpdateThumbnailProperties || !thumbnailIdStr) return false
+    try {
+      const thumbId = BigInt(thumbnailIdStr)
+      if (thumbId === 0n) return false
+      let targetRect: SimpleRect = {
+        x: Math.round(destRectPx.x),
+        y: Math.round(destRectPx.y),
+        w: Math.max(1, Math.round(destRectPx.w)),
+        h: Math.max(1, Math.round(destRectPx.h)),
+      }
+      if (options?.fitAspect !== false && w32.DwmQueryThumbnailSourceSize) {
+        const size = { cx: 0, cy: 0 }
+        const hrSize = Number(w32.DwmQueryThumbnailSourceSize(thumbId, size))
+        if (hrSize === 0 && size.cx > 0 && size.cy > 0) {
+          targetRect = computeAspectFitRectPx(targetRect, { w: size.cx, h: size.cy })
+        }
+      }
+      const dwFlags =
+        DWM_TNP_RECTDESTINATION |
+        DWM_TNP_OPACITY |
+        DWM_TNP_VISIBLE |
+        DWM_TNP_SOURCECLIENTAREAONLY
+      const props = {
+        dwFlags,
+        rcDestination: {
+          left: targetRect.x,
+          top: targetRect.y,
+          right: targetRect.x + targetRect.w,
+          bottom: targetRect.y + targetRect.h,
+        },
+        rcSource: { left: 0, top: 0, right: 0, bottom: 0 },
+        opacity: Math.max(0, Math.min(255, Math.round(options?.opacity ?? 255))),
+        fVisible: options?.visible === false ? 0 : 1,
+        fSourceClientAreaOnly: options?.sourceClientAreaOnly ? 1 : 0,
+      }
+      return Number(w32.DwmUpdateThumbnailProperties(thumbId, props)) === 0
+    } catch {
+      return false
+    }
+  }
+
+  unregisterDwmThumbnail(thumbnailIdStr: string): boolean {
+    const w32 = this.loadWin32ForMutation()
+    if (!w32?.DwmUnregisterThumbnail || !thumbnailIdStr) return false
+    try {
+      const thumbId = BigInt(thumbnailIdStr)
+      if (thumbId === 0n) return false
+      return Number(w32.DwmUnregisterThumbnail(thumbId)) === 0
+    } catch {
+      return false
+    }
+  }
+
+  parkWindowOffscreen(hwndStr: string, sizePx: { w: number; h: number }): boolean {
+    const w32 = this.loadWin32ForMutation()
+    if (!w32 || !hwndStr) return false
+    try {
+      const hwnd = BigInt(hwndStr)
+      if (!w32.IsWindow(hwnd)) return false
+      if (w32.IsZoomed(hwnd)) {
+        w32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+      }
+      const w = Math.max(200, Math.round(sizePx.w))
+      const h = Math.max(150, Math.round(sizePx.h))
+      const virtualLeft = Number(w32.GetSystemMetrics(SM_XVIRTUALSCREEN)) || 0
+      const virtualTop = Number(w32.GetSystemMetrics(SM_YVIRTUALSCREEN)) || 0
+      const offX = virtualLeft - Math.max(w, 800) - 180
+      const offY = virtualTop + 40
+      this.dwmFramePadCache.delete(hwndStr)
+      return Boolean(
+        w32.SetWindowPos(
+          hwnd,
+          BigInt(HWND_BOTTOM),
+          offX,
+          offY,
+          w,
+          h,
+          SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        )
+      )
+    } catch {
+      return false
+    }
+  }
+
   isDisplayCoveredByFullscreenWindow(displayBoundsPx: SimpleRect): boolean {
     const w32 = this.loadWin32()
     if (!w32) return false
@@ -3058,6 +3194,7 @@ export class OSBridgeService extends Service {
   private syncHookAuxiliaryState(): void {
     this.sendHookCmd(this.winDState.enabled ? 'wind-resume' : 'wind-pause')
     this.sendHookCmd(this.winEState.enabled ? 'wine-resume' : 'wine-pause')
+    this.sendHookCmd(this.winGState.enabled ? 'wing-resume' : 'wing-pause')
     this.sendHookCmd(this.tilingWinState.enabled ? 'tiling-resume' : 'tiling-pause')
     this.sendHookCmd(this.winArrowState.enabled ? 'winarrow-resume' : 'winarrow-pause')
     this.sendHookCmd('appbar-clear')
@@ -3097,6 +3234,15 @@ export class OSBridgeService extends Service {
     this.sendHookCmd(enabled ? 'wine-resume' : 'wine-pause')
   }
 
+  isWinGHotkeysEnabled(): boolean {
+    return this.winGState.enabled
+  }
+
+  setWinGHotkeysEnabled(enabled: boolean): void {
+    this.winGState.enabled = enabled
+    this.sendHookCmd(enabled ? 'wing-resume' : 'wing-pause')
+  }
+
   isTilingWinHotkeysEnabled(): boolean {
     return this.tilingWinState.enabled
   }
@@ -3124,6 +3270,7 @@ export class OSBridgeService extends Service {
       enableTilingWin?: boolean
       enableWinArrow?: boolean
       enableWinE?: boolean
+      enableWinG?: boolean
     }
   ): AltTabHookStatus {
     this.hookState.binaryPath = binaryPath
@@ -3132,6 +3279,9 @@ export class OSBridgeService extends Service {
     this.winDState.enabled = !options?.pauseWinD
     if (options?.enableWinE !== undefined) {
       this.winEState.enabled = Boolean(options.enableWinE)
+    }
+    if (options?.enableWinG !== undefined) {
+      this.winGState.enabled = Boolean(options.enableWinG)
     }
     if (options?.enableTilingWin !== undefined) {
       this.tilingWinState.enabled = Boolean(options.enableTilingWin)

@@ -7,7 +7,7 @@ import type { MonitorsConfig } from './display'
 import type { AgentConfig } from './agent'
 import type { EdgeDockPluginState } from './edge-dock'
 
-export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer' | 'edge-dock'
+export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer' | 'edge-dock' | 'parked-window'
 
 export interface RpcRequest {
   id: string

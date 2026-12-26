@@ -55,6 +55,7 @@ import { useShellPluginSlots } from './compositor/shell-slots'
 import { IframeSlot } from './compositor/iframe-slot'
 import { Tier2Slot, type Tier2SlotHandle } from './compositor/tier2-slot'
 import { EdgeDockApp } from './compositor/edge-dock-app'
+import { ParkedWindowApp } from './compositor/parked-window-app'
 import { EditInspector } from './compositor/edit-overlay'
 import { BundleImportModal, PermissionModal } from './compositor/permission-modal'
 import { HealthMonitor } from './compositor/health-monitor'
@@ -729,6 +730,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
               void rpc.invoke('wm.deckJumpToPage', hwnd, currentDisplay?.id ?? hashParams.displayId)
             }
             onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+            onToggleParkedFocus={() =>
+              void rpc.invoke('wm.deckToggleParkedFocus', currentDisplay?.id ?? hashParams.displayId)
+            }
           />
         )}
       </div>
@@ -1492,6 +1496,7 @@ export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
   if (rpc.role === 'explorer') return <FileExplorerWindow rpc={rpc} />
   if (rpc.role === 'edge-dock') return <EdgeDockApp rpc={rpc} />
+  if (rpc.role === 'parked-window') return <ParkedWindowApp rpc={rpc} />
   if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
   return <DesktopApp rpc={rpc} />
 }
