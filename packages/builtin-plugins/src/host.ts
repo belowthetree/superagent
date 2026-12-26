@@ -64,7 +64,7 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
     void switcher
   }
 
-  // 智能优先独立羊皮纸文件浏览器插件：ctx.explorer（依赖 ctx.osBridge）
+  // 智能优先独立文件浏览器插件：ctx.explorer（依赖 ctx.osBridge）
   if ((merged.plugins['plugin-file-explorer']?.enabled ?? true) && Boolean(ctx.get('osBridge'))) {
     const explorer = new FileExplorerService(
       ctx,

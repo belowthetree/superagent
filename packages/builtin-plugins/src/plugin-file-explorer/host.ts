@@ -145,7 +145,7 @@ interface DirCacheEntry {
 }
 
 /**
- * 面向智能优先模式的独立浅暖羊皮纸文件浏览器宿主服务（`ctx.explorer`）。
+ * 面向智能优先模式的独立文件浏览器宿主服务（`ctx.explorer`）。
  * 负责 Win32 磁盘与目录异步列举、短 TTL LRU 缓存、多格式安全只读预览及轻量文件操作。
  */
 export class FileExplorerService extends Service {

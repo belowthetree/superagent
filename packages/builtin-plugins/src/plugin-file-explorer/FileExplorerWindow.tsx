@@ -42,7 +42,7 @@ import {
 import { DriveTreePane } from './DriveTreePane'
 import { MillerColumn } from './MillerColumn'
 import { FilePreviewPane } from './FilePreviewPane'
-import './parchment.css'
+import './explorer.css'
 
 export interface FileExplorerRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -55,7 +55,7 @@ export interface FileExplorerWindowProps {
 
 const SORT_LABELS: Record<ExplorerSortBy, string> = {
   name: '名称',
-  mtime: '修改时间',
+  mtime: '时间',
   size: '大小',
 }
 
@@ -711,17 +711,17 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
   const pageCount = deck.pages.length
 
   return (
-    <div className="sa-parchment-root fixed inset-0 overflow-hidden select-none">
-      {/* 暖暗纱幕 */}
+    <div className="sa-explorer-root fixed inset-0 overflow-hidden select-none">
+      {/* 主题纱幕 */}
       <div
-        className="sa-parchment-scrim fixed inset-0"
+        className="sa-explorer-scrim fixed inset-0"
         data-exiting={exiting}
         onClick={closeExplorer}
       />
 
       {/* 独立文件牌堆舞台 */}
       <div
-        className="sa-parchment-stage fixed inset-0 flex flex-col items-center justify-center pointer-events-none"
+        className="sa-explorer-stage fixed inset-0 flex flex-col items-center justify-center pointer-events-none"
         data-exiting={exiting}
       >
         <div
@@ -742,7 +742,6 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
               ? {
                   width: '100%',
                   height: '100%',
-                  borderRadius: 0,
                   transform: 'translate3d(0, 0, 0) scale(1)',
                   zIndex: 20,
                   pointerEvents: 'auto',
@@ -750,7 +749,6 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
               : {
                   width: 'min(88vw, 1380px)',
                   height: 'min(86vh, 860px)',
-                  borderRadius: '14px',
                   transform: `translate3d(${offset * 52}px, ${depth * 4}px, 0) scale(${1 - depth * 0.045})`,
                   opacity: isActive ? 1 : Math.max(0.45, 0.85 - depth * 0.2),
                   zIndex: 20 - depth,
@@ -759,70 +757,59 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                 }
 
             if (!isActive) {
+              // 非当前页仅以纯色卡片露边（极简），页名由底部 HUD 标签呈现。
               return (
                 <button
                   key={page.id}
                   type="button"
                   onClick={() => dispatch({ type: 'deck-jump', pageIndex: idx })}
-                  className="sa-parchment-folio absolute cursor-pointer"
+                  className="sa-explorer-card cursor-pointer"
+                  data-inactive="true"
                   style={cardStyle}
                   title={`切换到：${page.currentPath}`}
-                >
-                  <div
-                    className="h-10 px-4 flex items-center gap-2 text-[12.5px] font-medium"
-                    style={{
-                      background: 'var(--p-chrome)',
-                      borderBottom: '1px solid var(--p-border)',
-                      fontFamily: 'var(--p-serif)',
-                      color: 'var(--p-ink-muted)',
-                    }}
-                  >
-                    <span className="truncate">{getPathBaseName(page.currentPath) || page.currentPath}</span>
-                  </div>
-                </button>
+                  aria-label={`切换到：${page.currentPath}`}
+                />
               )
             }
 
             return (
               <div
                 key={page.id}
-                className="sa-parchment-folio absolute flex flex-col"
+                className="sa-explorer-card flex flex-col"
+                data-expanded={isExpanded}
                 style={cardStyle}
               >
                 {/* 顶部路径与工具栏 */}
                 <header
-                  className="h-11 px-2.5 flex items-center gap-1.5 shrink-0"
-                  style={{
-                    background: 'var(--p-chrome)',
-                    borderBottom: '1px solid var(--p-border)',
-                  }}
+                  className="h-11 px-2 flex items-center gap-1 shrink-0"
+                  style={{ borderBottom: '1px solid var(--desk-separator)' }}
                 >
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     disabled={page.historyIndex <= 0}
                     onClick={() => dispatch({ type: 'history-nav', dir: 'back' })}
                     title="后退 (Alt+←)"
                   >
-                    <ArrowLeft size={13.5} />
+                    <ArrowLeft size={14} />
                   </button>
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     disabled={page.historyIndex >= page.history.length - 1}
                     onClick={() => dispatch({ type: 'history-nav', dir: 'forward' })}
                     title="前进 (Alt+→)"
                   >
-                    <ArrowRight size={13.5} />
+                    <ArrowRight size={14} />
                   </button>
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     disabled={!getParentDirPath(page.currentPath)}
                     onClick={() => dispatch({ type: 'go-parent' })}
                     title="上一级 (← / Backspace)"
                   >
-                    <ArrowUp size={13.5} />
+                    <ArrowUp size={14} />
                   </button>
 
                   {/* 路径面包屑 / 手动输入 */}
@@ -841,7 +828,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                         value={pathDraft}
                         onChange={(e) => setPathDraft(e.target.value)}
                         onBlur={() => setEditingPath(false)}
-                        className="sa-parchment-input w-full h-7"
+                        className="desk-field h-7 text-[12px]"
                         placeholder="输入路径并回车…"
                       />
                     </form>
@@ -851,13 +838,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                       onClick={(e) => {
                         if (e.target === e.currentTarget) setEditingPath(true)
                       }}
-                      className="flex-1 min-w-0 h-7 px-2 rounded-md flex items-center gap-0.5 overflow-x-auto cursor-text"
-                      style={{
-                        background: 'rgba(255, 252, 245, 0.56)',
-                        border: '1px solid var(--p-border)',
-                        fontFamily: 'var(--p-serif)',
-                      }}
-                      title="点击或按 Ctrl+L 编辑路径"
+                      className="flex-1 min-w-0 h-7 px-1 flex items-center gap-0.5 overflow-x-auto cursor-text"
+                      title="点击空白处或按 Ctrl+L 编辑路径"
                     >
                       {breadcrumbs.map((crumb, bi) => (
                         <React.Fragment key={crumb.path}>
@@ -865,17 +847,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             <ChevronRight
                               size={11}
                               className="shrink-0"
-                              style={{ color: 'var(--p-ink-faint)' }}
+                              style={{ color: 'var(--desk-text-secondary)' }}
                             />
                           )}
                           <button
                             type="button"
                             onClick={() => dispatch({ type: 'navigate-dir', dirPath: crumb.path, focusPane: 'current' })}
-                            className="px-1 py-0.5 rounded text-[12px] whitespace-nowrap hover:bg-[rgba(166,128,78,0.14)] cursor-pointer"
-                            style={{
-                              fontWeight: bi === breadcrumbs.length - 1 ? 600 : 400,
-                              color: bi === breadcrumbs.length - 1 ? 'var(--p-ink)' : 'var(--p-ink-muted)',
-                            }}
+                            className="sa-explorer-crumb"
+                            data-current={bi === breadcrumbs.length - 1}
                           >
                             {crumb.label}
                           </button>
@@ -886,11 +865,11 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
 
                   {/* 即时过滤框 */}
                   {filterOpen ? (
-                    <div className="relative flex items-center w-40 shrink-0">
+                    <div className="relative flex items-center w-44 shrink-0">
                       <Search
                         size={12}
                         className="absolute left-2 pointer-events-none"
-                        style={{ color: 'var(--p-ink-faint)' }}
+                        style={{ color: 'var(--desk-text-secondary)' }}
                       />
                       <input
                         ref={filterInputRef}
@@ -904,7 +883,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           }
                         }}
                         placeholder="过滤当前目录…"
-                        className="sa-parchment-input w-full h-7 pl-6 pr-6 text-[11.5px]"
+                        className="desk-field h-7 pl-6 pr-6 text-[11.5px]"
                       />
                       <button
                         type="button"
@@ -912,7 +891,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           dispatch({ type: 'set-filter', query: '' })
                           setFilterOpen(false)
                         }}
-                        className="absolute right-1.5 opacity-60 hover:opacity-100 cursor-pointer"
+                        className="absolute right-1.5 w-4 h-4 flex items-center justify-center rounded cursor-pointer"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                        aria-label="清空过滤"
                       >
                         <X size={11} />
                       </button>
@@ -920,46 +901,49 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                   ) : (
                     <button
                       type="button"
-                      className="sa-parchment-btn w-7 p-0"
+                      className="sa-explorer-icon-btn"
                       onClick={() => setFilterOpen(true)}
                       title="过滤当前目录 (/)"
                     >
-                      <Search size={13} />
+                      <Search size={13.5} />
                     </button>
                   )}
 
-                  <select
-                    value={page.sortBy}
-                    onChange={(e) => {
-                      const nextBy = e.target.value as ExplorerSortBy
-                      dispatch({
-                        type: 'set-sort',
-                        sortBy: nextBy,
-                        sortDir: nextBy === 'name' ? 'asc' : 'desc',
-                      })
-                    }}
-                    className="sa-parchment-input h-7 text-[11.5px] px-1.5 cursor-pointer"
-                    title="排序方式"
-                  >
+                  <div className="desk-segmented shrink-0" role="group" aria-label="排序方式">
                     {(['name', 'mtime', 'size'] as ExplorerSortBy[]).map((k) => (
-                      <option key={k} value={k}>
+                      <button
+                        key={k}
+                        type="button"
+                        className="desk-segmented-item px-2 text-[11.5px]"
+                        data-active={page.sortBy === k}
+                        onClick={() =>
+                          dispatch({
+                            type: 'set-sort',
+                            sortBy: k,
+                            sortDir: k === 'name' ? 'asc' : 'desc',
+                          })
+                        }
+                        title={`按${SORT_LABELS[k]}排序`}
+                      >
                         {SORT_LABELS[k]}
-                      </option>
+                      </button>
                     ))}
-                  </select>
+                  </div>
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     onClick={() => dispatch({ type: 'set-sort', sortBy: page.sortBy })}
                     title={page.sortDir === 'asc' ? '当前升序，点击切换降序' : '当前降序，点击切换升序'}
                     aria-label={page.sortDir === 'asc' ? '切换降序' : '切换升序'}
                   >
-                    {page.sortDir === 'asc' ? <ArrowUp size={12.5} /> : <ArrowDown size={12.5} />}
+                    {page.sortDir === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />}
                   </button>
+
+                  <span className="sa-explorer-toolbar-sep" />
 
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     data-active={page.showHidden}
                     onClick={() => {
                       dispatch({ type: 'toggle-hidden' })
@@ -969,20 +953,20 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     }}
                     title="显示 / 隐藏点文件"
                   >
-                    {page.showHidden ? <Eye size={13} /> : <EyeOff size={13} />}
+                    {page.showHidden ? <Eye size={13.5} /> : <EyeOff size={13.5} />}
                   </button>
 
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     onClick={() => setPromptMode({ kind: 'mkdir', value: '新建文件夹' })}
                     title="新建文件夹 (Ctrl+Shift+N)"
                   >
-                    <FolderPlus size={13} />
+                    <FolderPlus size={13.5} />
                   </button>
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     disabled={!selectedEntry}
                     onClick={() =>
                       selectedEntry &&
@@ -990,38 +974,41 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     }
                     title="重命名 (F2)"
                   >
-                    <Pencil size={12.5} />
+                    <Pencil size={13} />
                   </button>
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     disabled={!selectedEntry}
                     onClick={() =>
                       selectedEntry && setPromptMode({ kind: 'trash', target: selectedEntry })
                     }
                     title="移至回收站 (Delete)"
                   >
-                    <Trash2 size={12.5} />
+                    <Trash2 size={13} />
                   </button>
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     onClick={() => setReloadTick((v) => v + 1)}
                     title="刷新 (F5)"
                   >
-                    <RefreshCw size={12.5} />
+                    <RefreshCw size={13} />
                   </button>
+
+                  <span className="sa-explorer-toolbar-sep" />
+
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     onClick={() => dispatch({ type: 'deck-expand' })}
                     title={isExpanded ? '恢复卡片 (Win+↓)' : '放大当前页 (Win+↑)'}
                   >
-                    {isExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                    {isExpanded ? <Minimize2 size={13.5} /> : <Maximize2 size={13.5} />}
                   </button>
                   <button
                     type="button"
-                    className="sa-parchment-btn w-7 p-0"
+                    className="sa-explorer-icon-btn"
                     onClick={closeExplorer}
                     title="关闭文件牌堆 (Win+E)"
                     aria-label="关闭文件牌堆"
@@ -1035,8 +1022,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                   <div
                     className="px-3 py-2 flex items-center gap-2 text-[12px] shrink-0"
                     style={{
-                      background: 'var(--p-select-inactive)',
-                      borderBottom: '1px solid var(--p-border-strong)',
+                      background: 'var(--desk-bg-card-solid)',
+                      borderBottom: '1px solid var(--desk-separator)',
                     }}
                   >
                     {promptMode.kind === 'trash' ? (
@@ -1047,14 +1034,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                         <button
                           ref={trashConfirmBtnRef}
                           type="button"
-                          className="sa-parchment-btn sa-parchment-btn-danger"
+                          className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
                           onClick={() => void submitPrompt()}
                         >
                           移至回收站
                         </button>
                         <button
                           type="button"
-                          className="sa-parchment-btn"
+                          className="desk-btn desk-btn-sm desk-pressable"
                           onClick={() => setPromptMode(null)}
                         >
                           取消
@@ -1077,14 +1064,17 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           onChange={(e) =>
                             setPromptMode({ ...promptMode, value: e.target.value })
                           }
-                          className="sa-parchment-input flex-1 h-7"
+                          className="desk-field h-7 text-[12px] flex-1"
                         />
-                        <button type="submit" className="sa-parchment-btn sa-parchment-btn-primary">
+                        <button
+                          type="submit"
+                          className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+                        >
                           确定
                         </button>
                         <button
                           type="button"
-                          className="sa-parchment-btn"
+                          className="desk-btn desk-btn-sm desk-pressable"
                           onClick={() => setPromptMode(null)}
                         >
                           取消
@@ -1125,9 +1115,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             entries={parentListing ? visibleParentEntries : []}
                             loading={!parentListing}
                             selectedPath={page.currentPath}
-                            inactiveHighlight
-                            background="var(--p-parent)"
-                            className="sa-parchment-fold-r shrink-0"
+                            dimmed
+                            className="sa-explorer-sep-r shrink-0"
                             style={{ width: '21%' }}
                             emptyText="无上级项"
                             onSelect={(entry) => {
@@ -1151,14 +1140,13 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           entries={visibleEntries}
                           selectedPath={page.selectedPath}
                           focused={page.focusPane === 'current'}
-                          background="var(--p-main)"
                           loading={currentLoading}
                           errorText={currentListing?.error}
                           truncated={currentListing?.truncated}
                           totalCount={currentListing?.totalCount}
                           showSize
                           emptyText={page.filterQuery ? '无匹配项' : '此目录为空'}
-                          className="sa-parchment-fold-r shrink-0"
+                          className="sa-explorer-sep-r shrink-0"
                           style={{ width: hasParentDir ? '29%' : '34%' }}
                           onFocus={() => dispatch({ type: 'set-focus-pane', pane: 'current' })}
                           onSelect={(entry) => dispatch({ type: 'select-entry', path: entry.path })}
@@ -1211,9 +1199,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                 <footer
                   className="h-7 px-3 flex items-center justify-between gap-3 text-[11px] shrink-0"
                   style={{
-                    background: 'var(--p-chrome)',
-                    borderTop: '1px solid var(--p-border)',
-                    color: 'var(--p-ink-muted)',
+                    borderTop: '1px solid var(--desk-separator)',
+                    color: 'var(--desk-text-secondary)',
                   }}
                 >
                   <span className="truncate tabular-nums">
@@ -1221,7 +1208,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     {selectedEntry ? ` · ${selectedEntry.name}` : ''}
                     {toast ? ` · ${toast}` : ''}
                   </span>
-                  <span className="hidden md:inline shrink-0 text-[10.5px]" style={{ color: 'var(--p-ink-faint)' }}>
+                  <span className="hidden md:inline shrink-0 text-[10.5px]">
                     ↑↓ 移动 · ← 上级 · →/Enter 进入 · Tab 切磁盘栏 · / 过滤 · Ctrl+T 新页 · Ctrl+Enter 发给智体
                   </span>
                 </footer>
@@ -1230,13 +1217,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
           })}
         </div>
 
-        {/* 独立文件牌堆底部羊皮纸 HUD 胶囊 */}
+        {/* 独立文件牌堆底部多页 HUD 胶囊 */}
         {!isExpanded && (
           <div className="fixed bottom-2.5 left-0 right-0 flex justify-center pointer-events-none z-30">
-            <div className="sa-parchment-hud pointer-events-auto h-9 px-2 rounded-full flex items-center gap-1 max-w-[92vw] text-[11.5px]">
+            <div className="sa-explorer-hud pointer-events-auto h-9 px-1.5 flex items-center gap-1 max-w-[92vw] text-[11.5px]">
               <button
                 type="button"
-                className="sa-parchment-btn w-6 h-6 p-0 rounded-full"
+                className="sa-explorer-icon-btn"
+                style={{ width: 24, height: 24, borderRadius: 999 }}
                 disabled={deck.activePageIndex <= 0}
                 onClick={() => dispatch({ type: 'deck-nav', dir: 'l' })}
                 title="上一页 (Win+←)"
@@ -1253,12 +1241,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                       key={p.id}
                       type="button"
                       onClick={() => dispatch({ type: 'deck-jump', pageIndex: idx })}
-                      className="h-6 px-2.5 rounded-full flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
-                      style={{
-                        background: active ? 'var(--p-accent)' : 'transparent',
-                        color: active ? '#faf4e8' : 'var(--p-ink-muted)',
-                        fontFamily: 'var(--p-serif)',
-                      }}
+                      className="sa-explorer-hud-tab"
+                      data-active={active}
                       title={p.currentPath}
                     >
                       <span className="max-w-[120px] truncate">{label}</span>
@@ -1270,7 +1254,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             e.stopPropagation()
                             dispatch({ type: 'close-page', pageIndex: idx })
                           }}
-                          className="opacity-75 hover:opacity-100"
+                          className="opacity-70 hover:opacity-100"
                           title="关闭此页 (Ctrl+W)"
                         >
                           <X size={10} />
@@ -1283,7 +1267,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
 
               <button
                 type="button"
-                className="sa-parchment-btn w-6 h-6 p-0 rounded-full"
+                className="sa-explorer-icon-btn"
+                style={{ width: 24, height: 24, borderRadius: 999 }}
                 disabled={deck.activePageIndex >= pageCount - 1}
                 onClick={() => dispatch({ type: 'deck-nav', dir: 'r' })}
                 title="下一页 (Win+→)"
@@ -1291,21 +1276,27 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                 <ChevronRight size={13} />
               </button>
 
-              <span className="w-px h-3.5 mx-0.5" style={{ background: 'var(--p-border-strong)' }} />
+              <span className="sa-explorer-toolbar-sep" />
 
               <button
                 type="button"
-                className="sa-parchment-btn h-6 px-2 rounded-full text-[11px]"
+                className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill desk-pressable text-[11px]"
                 onClick={() => dispatch({ type: 'add-page' })}
                 title="在独立文件牌堆新建页 (Ctrl+T)"
               >
                 <Plus size={12} /> 新页
               </button>
 
-              <span className="text-[10.5px] tabular-nums px-1" style={{ color: 'var(--p-ink-muted)' }}>
+              <span
+                className="text-[10.5px] tabular-nums px-1"
+                style={{ color: 'var(--desk-text-secondary)' }}
+              >
                 {deck.activePageIndex + 1}/{pageCount}
               </span>
-              <span className="hidden lg:inline text-[10px] pr-1.5" style={{ color: 'var(--p-ink-faint)' }}>
+              <span
+                className="hidden lg:inline text-[10px] pr-1.5"
+                style={{ color: 'var(--desk-text-secondary)' }}
+              >
                 Win+←/→ 翻页 · Win+↑ 放大 · Win+E 关闭
               </span>
             </div>

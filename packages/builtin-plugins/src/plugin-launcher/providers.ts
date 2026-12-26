@@ -339,7 +339,7 @@ export function createCommandsProvider(): SpotlightSearchProvider {
                 id: 'cmd:file-explorer',
                 category: '指令',
                 title: '打开 / 关闭文件浏览器 (Win + E)',
-                subtitle: '独立浅暖羊皮纸文件牌堆：磁盘树 + 三栏级联预览',
+                subtitle: '独立文件牌堆：磁盘树 + 三栏级联预览',
                 iconKind: 'folder' as const,
                 iconAccent: true,
                 run: () => {

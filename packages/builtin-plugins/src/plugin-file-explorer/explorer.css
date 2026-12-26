@@ -1,0 +1,433 @@
+/*
+ * 独立文件牌堆的极简扁平视觉体系。
+ *
+ * 不再定义独立纸本 Token：颜色 / 圆角 / 阴影 / 字体全部直接消费桌面主题 Token（`--desk-*`），
+ * 因此文件浏览器与顶栏、浮层、智体主页保持同一套扁平纯色外观，并随主题（浅色 / 深色）自动切换。
+ * 文本按钮、输入框、标签等控件优先复用全局 `desk-btn` / `desk-field` / `desk-chip` 组件类。
+ */
+
+.sa-explorer-root {
+  font-family: var(--desk-font-family);
+  color: var(--desk-text-primary);
+  --ex-mono: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, monospace;
+}
+
+/* ------------------------------------------------------------------ */
+/* 纱幕与舞台入场 / 退场                                               */
+/* ------------------------------------------------------------------ */
+
+.sa-explorer-scrim {
+  background: var(--desk-scrim);
+  animation: sa-explorer-fade-in var(--desk-duration-fast) var(--desk-ease-out) backwards;
+}
+
+.sa-explorer-scrim[data-exiting='true'] {
+  animation: sa-explorer-fade-out var(--desk-duration-fast) var(--desk-ease-in) both;
+}
+
+.sa-explorer-stage {
+  animation: sa-explorer-pop-in var(--desk-duration-base) var(--desk-ease-out) backwards;
+}
+
+.sa-explorer-stage[data-exiting='true'] {
+  animation: sa-explorer-pop-out var(--desk-duration-fast) var(--desk-ease-in) both;
+}
+
+@keyframes sa-explorer-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sa-explorer-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes sa-explorer-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes sa-explorer-pop-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.98);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 牌堆卡片：扁平纯色表面 + 极细描边 + 柔和阴影（无纹理、无内高光）     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 牌堆卡片：扁平纯色表面 + 极细描边 + 柔和阴影（无纹理、无内高光）。
+ * 位置固定为绝对定位（由舞台居中），因此这里显式声明 `position`，
+ * 避免与 Tailwind 的 `absolute` 工具类产生层叠优先级歧义。
+ */
+.sa-explorer-card {
+  position: absolute;
+  overflow: hidden;
+  background: var(--desk-bg-surface-strong);
+  border: 1px solid var(--desk-border);
+  border-radius: var(--desk-radius);
+  box-shadow: var(--desk-shadow-lifted);
+  color: var(--desk-text-primary);
+}
+
+.sa-explorer-card[data-inactive='true'] {
+  box-shadow: var(--desk-shadow);
+}
+
+/* 放大态铺满工作区：去掉圆角与描边，仅保留纯色表面。 */
+.sa-explorer-card[data-expanded='true'] {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* 分栏：同色表面，仅以极细分割线区分；焦点栏顶边一条 2px 强调线        */
+/* ------------------------------------------------------------------ */
+
+.sa-explorer-pane {
+  position: relative;
+  background: var(--desk-bg-surface-strong);
+}
+
+.sa-explorer-sep-r {
+  border-right: 1px solid var(--desk-separator);
+}
+
+.sa-explorer-pane[data-focused='true']::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--desk-accent);
+  z-index: 5;
+}
+
+/* ------------------------------------------------------------------ */
+/* 列表行                                                              */
+/* ------------------------------------------------------------------ */
+
+.sa-explorer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--desk-text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--desk-duration-fast) var(--desk-ease-out);
+}
+
+.sa-explorer-row:hover {
+  background: var(--desk-bg-hover);
+}
+
+.sa-explorer-row[data-selected='true'] {
+  background: var(--desk-bg-active);
+}
+
+/* 失焦栏（上一级目录）中的参考高亮：更轻的填充 + 次级文本色。 */
+.sa-explorer-row[data-dim='true'] {
+  color: var(--desk-text-secondary);
+}
+
+.sa-explorer-row[data-selected='true'][data-dim='true'] {
+  background: var(--desk-bg-hover);
+  color: var(--desk-text-primary);
+}
+
+.sa-explorer-row:focus-visible,
+.sa-explorer-tree-item:focus-visible,
+.sa-explorer-icon-btn:focus-visible,
+.sa-explorer-crumb:focus-visible,
+.sa-explorer-hud-tab:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--desk-accent) 55%, transparent);
+  outline-offset: -2px;
+}
+
+/* ------------------------------------------------------------------ */
+/* 磁盘树条目                                                          */
+/* ------------------------------------------------------------------ */
+
+.sa-explorer-tree-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--desk-radius-sm);
+  background: transparent;
+  color: var(--desk-text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--desk-duration-fast) var(--desk-ease-out);
+}
+
+.sa-explorer-tree-item:hover {
+  background: var(--desk-bg-hover);
+}
+
+.sa-explorer-tree-item[data-current='true'] {
+  background: var(--desk-bg-hover);
+  font-weight: 500;
+}
+
+.sa-explorer-tree-item[data-selected='true'] {
+  background: var(--desk-bg-active);
+}
+
+.sa-explorer-section-label {
+  padding: 0 8px 4px;
+  color: var(--desk-text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+/* 磁盘容量条：2px 扁平进度条。 */
+.sa-explorer-meter {
+  height: 2px;
+  border-radius: 999px;
+  background: var(--desk-separator);
+  overflow: hidden;
+}
+
+.sa-explorer-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--desk-text-secondary);
+}
+
+.sa-explorer-meter-fill[data-danger='true'] {
+  background: var(--desk-danger);
+}
+
+.sa-explorer-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 5px;
+  cursor: col-resize;
+  transition: background-color var(--desk-duration-fast) var(--desk-ease-out);
+}
+
+.sa-explorer-resizer:hover,
+.sa-explorer-resizer[data-dragging='true'] {
+  background: var(--desk-bg-active);
+}
+
+/* ------------------------------------------------------------------ */
+/* 工具栏控件                                                          */
+/* ------------------------------------------------------------------ */
+
+.sa-explorer-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--desk-radius-sm);
+  background: transparent;
+  color: var(--desk-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color var(--desk-duration-fast) var(--desk-ease-out),
+    color var(--desk-duration-fast) var(--desk-ease-out);
+}
+
+.sa-explorer-icon-btn:hover:not(:disabled) {
+  background: var(--desk-bg-hover);
+  color: var(--desk-text-primary);
+}
+
+.sa-explorer-icon-btn:active:not(:disabled) {
+  background: var(--desk-bg-active);
+}
+
+.sa-explorer-icon-btn[data-active='true'] {
+  background: var(--desk-bg-active);
+  color: var(--desk-text-primary);
+}
+
+.sa-explorer-icon-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.sa-explorer-crumb {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--desk-radius-sm);
+  background: transparent;
+  color: var(--desk-text-secondary);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--desk-duration-fast) var(--desk-ease-out),
+    color var(--desk-duration-fast) var(--desk-ease-out);
+}
+
+.sa-explorer-crumb:hover {
+  background: var(--desk-bg-hover);
+  color: var(--desk-text-primary);
+}
+
+.sa-explorer-crumb[data-current='true'] {
+  color: var(--desk-text-primary);
+  font-weight: 500;
+}
+
+.sa-explorer-toolbar-sep {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--desk-separator);
+}
+
+/* ------------------------------------------------------------------ */
+/* 底部多页 HUD 胶囊                                                   */
+/* ------------------------------------------------------------------ */
+
+.sa-explorer-hud {
+  background: var(--desk-bg-surface-strong);
+  border: 1px solid var(--desk-border);
+  border-radius: 999px;
+  box-shadow: var(--desk-shadow);
+}
+
+.sa-explorer-hud-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--desk-text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition:
+    background-color var(--desk-duration-fast) var(--desk-ease-out),
+    color var(--desk-duration-fast) var(--desk-ease-out);
+}
+
+.sa-explorer-hud-tab:hover {
+  background: var(--desk-bg-hover);
+  color: var(--desk-text-primary);
+}
+
+.sa-explorer-hud-tab[data-active='true'] {
+  background: var(--desk-bg-active);
+  color: var(--desk-text-primary);
+  font-weight: 500;
+}
+
+/* ------------------------------------------------------------------ */
+/* 预览：代码 / 文本 / Markdown                                        */
+/* ------------------------------------------------------------------ */
+
+.sa-explorer-code {
+  padding: 12px;
+  color: var(--desk-text-primary);
+  font-family: var(--ex-mono);
+  font-size: 11.5px;
+  line-height: 20px;
+}
+
+.sa-explorer-code-line {
+  display: flex;
+}
+
+.sa-explorer-code-no {
+  flex: none;
+  width: 40px;
+  padding-right: 12px;
+  color: var(--desk-text-secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+}
+
+.sa-explorer-md {
+  padding: 16px;
+  color: var(--desk-text-primary);
+  font-size: 12.5px;
+  line-height: 24px;
+}
+
+.sa-explorer-md-h {
+  margin-top: 12px;
+  margin-bottom: 6px;
+  color: var(--desk-text-primary);
+  font-weight: 600;
+}
+
+.sa-explorer-md-h[data-level='1'] {
+  font-size: 18px;
+}
+
+.sa-explorer-md-h[data-level='2'] {
+  font-size: 15.5px;
+}
+
+.sa-explorer-md-h[data-level='3'],
+.sa-explorer-md-h[data-level='4'] {
+  font-size: 13.5px;
+}
+
+.sa-explorer-md-code {
+  margin: 8px 0;
+  padding: 12px;
+  border: 1px solid var(--desk-border);
+  border-radius: var(--desk-radius-sm);
+  background: var(--desk-bg-card-solid);
+  font-family: var(--ex-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  overflow-x: auto;
+}
+
+.sa-explorer-md-quote {
+  margin: 6px 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--desk-border-active);
+  color: var(--desk-text-secondary);
+}

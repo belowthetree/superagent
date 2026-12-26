@@ -52,8 +52,8 @@ function formatTime(ms?: number): string {
   }
 }
 
-/** 极简安全 Markdown 羊皮纸渲染器（纯 React 节点，无 dangerouslySetInnerHTML） */
-const ParchmentMarkdown: React.FC<{ content: string }> = ({ content }) => {
+/** 极简安全 Markdown 渲染器（纯 React 节点，无 dangerouslySetInnerHTML） */
+const FlatMarkdown: React.FC<{ content: string }> = ({ content }) => {
   const lines = content.split(/\r?\n/)
   const nodes: React.ReactNode[] = []
   let inCode = false
@@ -62,16 +62,7 @@ const ParchmentMarkdown: React.FC<{ content: string }> = ({ content }) => {
   const flushCode = (key: string) => {
     if (codeLines.length === 0) return
     nodes.push(
-      <pre
-        key={key}
-        className="my-2 p-3 rounded-lg overflow-x-auto text-[11.5px] leading-relaxed"
-        style={{
-          fontFamily: 'var(--p-mono)',
-          background: 'rgba(122, 98, 66, 0.08)',
-          border: '1px solid var(--p-border)',
-          color: 'var(--p-ink)',
-        }}
-      >
+      <pre key={key} className="sa-explorer-md-code">
         {codeLines.join('\n')}
       </pre>
     )
@@ -94,20 +85,8 @@ const ParchmentMarkdown: React.FC<{ content: string }> = ({ content }) => {
     }
     const hMatch = /^(#{1,4})\s+(.*)$/.exec(line)
     if (hMatch) {
-      const level = hMatch[1].length
-      const size = level === 1 ? '18px' : level === 2 ? '15.5px' : '13.5px'
       nodes.push(
-        <div
-          key={`h-${idx}`}
-          className="font-semibold mt-3 mb-1.5"
-          style={{
-            fontFamily: 'var(--p-serif)',
-            fontSize: size,
-            color: 'var(--p-ink)',
-            borderBottom: level <= 2 ? '1px solid var(--p-border)' : undefined,
-            paddingBottom: level <= 2 ? 3 : 0,
-          }}
-        >
+        <div key={`h-${idx}`} className="sa-explorer-md-h" data-level={hMatch[1].length}>
           {hMatch[2]}
         </div>
       )
@@ -115,8 +94,8 @@ const ParchmentMarkdown: React.FC<{ content: string }> = ({ content }) => {
     }
     if (/^[-*+]\s+/.test(line.trim())) {
       nodes.push(
-        <div key={`li-${idx}`} className="flex gap-2 pl-2 text-[12.5px] leading-6">
-          <span style={{ color: 'var(--p-accent)' }}>•</span>
+        <div key={`li-${idx}`} className="flex gap-2 pl-2">
+          <span style={{ color: 'var(--desk-text-secondary)' }}>•</span>
           <span>{line.trim().replace(/^[-*+]\s+/, '')}</span>
         </div>
       )
@@ -124,14 +103,7 @@ const ParchmentMarkdown: React.FC<{ content: string }> = ({ content }) => {
     }
     if (line.trim().startsWith('> ')) {
       nodes.push(
-        <blockquote
-          key={`bq-${idx}`}
-          className="my-1.5 pl-3 py-0.5 text-[12.5px] leading-6 italic"
-          style={{
-            borderLeft: '2px solid var(--p-accent)',
-            color: 'var(--p-ink-muted)',
-          }}
-        >
+        <blockquote key={`bq-${idx}`} className="sa-explorer-md-quote">
           {line.trim().slice(2)}
         </blockquote>
       )
@@ -142,14 +114,14 @@ const ParchmentMarkdown: React.FC<{ content: string }> = ({ content }) => {
       return
     }
     nodes.push(
-      <p key={`p-${idx}`} className="text-[12.5px] leading-6 break-words">
+      <p key={`p-${idx}`} className="break-words">
         {line}
       </p>
     )
   })
   if (inCode) flushCode('code-end')
 
-  return <div className="p-4">{nodes}</div>
+  return <div className="sa-explorer-md">{nodes}</div>
 }
 
 export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
@@ -201,18 +173,17 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       <div
         data-focused={focused}
         onMouseDown={onFocus}
-        className="sa-parchment-pane-bar flex-1 min-w-0 flex flex-col items-center justify-center p-6 text-center gap-3"
-        style={{ background: 'var(--p-preview)' }}
+        className="sa-explorer-pane flex-1 min-w-0 flex flex-col items-center justify-center p-6 text-center gap-3"
       >
-        <HardDrive size={28} style={{ color: 'var(--p-ink-faint)' }} />
-        <div
-          className="text-[14px] font-semibold"
-          style={{ fontFamily: 'var(--p-serif)' }}
-        >
+        <HardDrive size={28} style={{ color: 'var(--desk-text-secondary)' }} />
+        <div className="text-[14px] font-semibold">
           {currentDrive ? currentDrive.displayName : '选择文件或目录预览'}
         </div>
         {currentDrive && (
-          <div className="text-[12px] flex flex-col gap-1" style={{ color: 'var(--p-ink-muted)' }}>
+          <div
+            className="text-[12px] flex flex-col gap-1"
+            style={{ color: 'var(--desk-text-secondary)' }}
+          >
             <span>文件系统：{currentDrive.fileSystem ?? '未知'}</span>
             {currentDrive.totalBytes !== undefined && (
               <span className="tabular-nums">
@@ -237,15 +208,13 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       <div
         data-focused={focused}
         onMouseDown={onFocus}
-        className="sa-parchment-pane-bar flex-1 min-w-0 flex flex-col min-h-0"
-        style={{ background: 'var(--p-preview)' }}
+        className="sa-explorer-pane flex-1 min-w-0 flex flex-col min-h-0"
       >
         <MillerColumn
           dirKey={selectedEntry.path}
           entries={activeChildListing?.entries ?? []}
           selectedPath={null}
           focused={false}
-          background="var(--p-preview)"
           loading={childLoading || !activeChildListing}
           errorText={activeChildListing?.error}
           truncated={activeChildListing?.truncated}
@@ -259,9 +228,8 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         <div
           className="px-3 py-2 flex items-center justify-between gap-2 text-[11px] shrink-0"
           style={{
-            background: 'var(--p-chrome)',
-            borderTop: '1px solid var(--p-border)',
-            color: 'var(--p-ink-muted)',
+            borderTop: '1px solid var(--desk-separator)',
+            color: 'var(--desk-text-secondary)',
           }}
         >
           <span className="tabular-nums truncate">
@@ -270,7 +238,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              className="sa-parchment-btn h-6 px-2 text-[11px]"
+              className="desk-btn desk-btn-sm desk-pressable"
               onClick={() => onReveal(selectedEntry.path)}
               title="在资源管理器中定位"
             >
@@ -278,14 +246,14 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             </button>
             <button
               type="button"
-              className="sa-parchment-btn h-6 px-2 text-[11px]"
+              className="desk-btn desk-btn-sm desk-pressable"
               onClick={() => handleCopy(selectedEntry.path)}
             >
               <Copy size={12} /> {copiedTip ? '已复制' : '复制'}
             </button>
             <button
               type="button"
-              className="sa-parchment-btn sa-parchment-btn-primary h-6 px-2 text-[11px]"
+              className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
               onClick={() => onSendToAgent(selectedEntry.path)}
               title="发送到智体对话 (Ctrl+Enter)"
             >
@@ -305,43 +273,24 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     <div
       data-focused={focused}
       onMouseDown={onFocus}
-      className="sa-parchment-pane-bar flex-1 min-w-0 flex flex-col min-h-0"
-      style={{ background: 'var(--p-preview)' }}
+      className="sa-explorer-pane flex-1 min-w-0 flex flex-col min-h-0"
     >
       {/* 顶部标题行 */}
       <div
-        className="px-3 py-2 flex items-center justify-between gap-2 shrink-0"
-        style={{ borderBottom: '1px solid var(--p-border)' }}
+        className="px-3 h-9 flex items-center justify-between gap-2 shrink-0"
+        style={{ borderBottom: '1px solid var(--desk-separator)' }}
       >
         <div className="min-w-0 flex items-center gap-2">
-          <span
-            className="text-[13px] font-semibold truncate"
-            style={{ fontFamily: 'var(--p-serif)' }}
-            title={selectedEntry.name}
-          >
+          <span className="text-[13px] font-medium truncate" title={selectedEntry.name}>
             {selectedEntry.name}
           </span>
-          {activePreview?.language && (
-            <span
-              className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
-              style={{ background: 'var(--p-accent-soft)', color: 'var(--p-accent)' }}
-            >
-              {activePreview.language}
-            </span>
-          )}
-          {activePreview?.truncated && (
-            <span
-              className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
-              style={{ background: 'rgba(166, 93, 50, 0.12)', color: 'var(--p-ink-muted)' }}
-            >
-              已截断 (前 64 KB)
-            </span>
-          )}
+          {activePreview?.language && <span className="desk-chip shrink-0">{activePreview.language}</span>}
+          {activePreview?.truncated && <span className="desk-chip shrink-0">已截断 (前 64 KB)</span>}
         </div>
         {(activePreview?.kind === 'image' || activePreview?.kind === 'text' || activePreview?.kind === 'markdown') && (
           <button
             type="button"
-            className="sa-parchment-btn h-6 w-6 p-0 shrink-0"
+            className="sa-explorer-icon-btn"
             onClick={onToggleZoom}
             title={zoomed ? '退出聚焦预览 (Space)' : '展开聚焦预览 (Space)'}
           >
@@ -351,34 +300,26 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       </div>
 
       {/* 预览内容主区 */}
-      <div className="flex-1 min-h-0 overflow-auto sa-parchment-scroll">
+      <div className="flex-1 min-h-0 overflow-auto">
         {previewLoading && !activePreview ? (
-          <div className="p-4 text-[12px]" style={{ color: 'var(--p-ink-faint)' }}>
+          <div className="p-4 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
             正在读取文件预览…
           </div>
         ) : !activePreview ? (
-          <div className="p-4 text-[12px]" style={{ color: 'var(--p-ink-faint)' }}>
+          <div className="p-4 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
             等待预览…
           </div>
         ) : activePreview.kind === 'error' ? (
-          <div className="p-6 text-center text-[12.5px]" style={{ color: 'var(--p-ink-muted)' }}>
+          <div className="p-6 text-center text-[12.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
             {activePreview.error ?? '无法预览此文件'}
           </div>
         ) : activePreview.kind === 'markdown' ? (
-          <ParchmentMarkdown content={activePreview.content ?? ''} />
+          <FlatMarkdown content={activePreview.content ?? ''} />
         ) : activePreview.kind === 'text' ? (
-          <div
-            className="p-3 text-[11.5px] leading-5 whitespace-pre font-mono"
-            style={{ fontFamily: 'var(--p-mono)', color: 'var(--p-ink)' }}
-          >
+          <div className="sa-explorer-code">
             {(activePreview.content ?? '').split(/\r?\n/).map((line, i) => (
-              <div key={i} className="flex">
-                <span
-                  className="w-10 pr-3 text-right shrink-0 select-none tabular-nums"
-                  style={{ color: 'var(--p-ink-faint)' }}
-                >
-                  {i + 1}
-                </span>
+              <div key={i} className="sa-explorer-code-line">
+                <span className="sa-explorer-code-no">{i + 1}</span>
                 <span className="flex-1 min-w-0 whitespace-pre-wrap break-all">{line || ' '}</span>
               </div>
             ))}
@@ -393,21 +334,22 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
                 const img = e.currentTarget
                 setImgDims({ w: img.naturalWidth, h: img.naturalHeight })
               }}
-              className="max-w-full max-h-[calc(100%-24px)] object-contain rounded-lg"
+              className="max-w-full max-h-[calc(100%-24px)] object-contain"
               style={{
-                border: '1px solid var(--p-border)',
-                background: 'rgba(255, 255, 255, 0.55)',
+                border: '1px solid var(--desk-border)',
+                borderRadius: 'var(--desk-radius-sm)',
+                background: 'var(--desk-bg-card-solid)',
               }}
             />
             {imgDims && (
-              <span className="text-[11px] tabular-nums" style={{ color: 'var(--p-ink-muted)' }}>
+              <span className="text-[11px] tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
                 {imgDims.w} × {imgDims.h} px
               </span>
             )}
           </div>
         ) : activePreview.kind === 'audio' ? (
           <div className="w-full h-full flex flex-col items-center justify-center p-6 gap-4">
-            <FileIcon size={32} style={{ color: 'var(--p-accent)' }} />
+            <FileIcon size={32} style={{ color: 'var(--desk-text-secondary)' }} />
             <div className="text-[13px] font-medium">{activePreview.name}</div>
             <audio key={activePreview.path} controls src={activePreview.dataUrl} className="w-full max-w-[360px]" />
           </div>
@@ -417,8 +359,8 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
               key={activePreview.path}
               controls
               src={activePreview.dataUrl}
-              className="max-w-full max-h-full rounded-lg"
-              style={{ border: '1px solid var(--p-border)' }}
+              className="max-w-full max-h-full"
+              style={{ borderRadius: 'var(--desk-radius-sm)' }}
             />
           </div>
         ) : (
@@ -427,16 +369,21 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
               <img src={activePreview.iconDataUrl} alt="" className="w-14 h-14 object-contain" />
             ) : (
               <div
-                className="w-14 h-14 rounded-2xl flex items-center justify-center"
-                style={{ background: 'var(--p-select-inactive)', border: '1px solid var(--p-border)' }}
+                className="w-14 h-14 flex items-center justify-center"
+                style={{
+                  background: 'var(--desk-bg-card-solid)',
+                  border: '1px solid var(--desk-border)',
+                  borderRadius: 'var(--desk-radius)',
+                }}
               >
-                <FileIcon size={26} style={{ color: 'var(--p-accent)' }} />
+                <FileIcon size={26} style={{ color: 'var(--desk-text-secondary)' }} />
               </div>
             )}
-            <div className="text-[14px] font-semibold" style={{ fontFamily: 'var(--p-serif)' }}>
-              {activePreview.name}
-            </div>
-            <div className="text-[11.5px] tabular-nums flex flex-col gap-1" style={{ color: 'var(--p-ink-muted)' }}>
+            <div className="text-[14px] font-semibold">{activePreview.name}</div>
+            <div
+              className="text-[11.5px] tabular-nums flex flex-col gap-1"
+              style={{ color: 'var(--desk-text-secondary)' }}
+            >
               <span>类型：{activePreview.ext ? activePreview.ext.slice(1).toUpperCase() : '二进制文件'}</span>
               <span>大小：{formatFileSize(activePreview.size)}</span>
               <span>修改：{formatTime(activePreview.mtimeMs)}</span>
@@ -444,8 +391,12 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             </div>
             {activePreview.note && (
               <div
-                className="mt-1 px-3 py-1.5 rounded-md text-[11px]"
-                style={{ background: 'var(--p-accent-soft)', color: 'var(--p-accent)' }}
+                className="mt-1 px-2.5 py-1 text-[11px]"
+                style={{
+                  background: 'var(--desk-bg-control)',
+                  borderRadius: 'var(--desk-radius-sm)',
+                  color: 'var(--desk-text-secondary)',
+                }}
               >
                 {activePreview.note}
               </div>
@@ -457,14 +408,11 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       {/* 底部元信息与操作条 */}
       <div
         className="px-3 py-2 flex flex-col gap-1.5 shrink-0"
-        style={{
-          background: 'var(--p-chrome)',
-          borderTop: '1px solid var(--p-border)',
-        }}
+        style={{ borderTop: '1px solid var(--desk-separator)' }}
       >
         <div
           className="text-[10.5px] tabular-nums flex items-center justify-between gap-2"
-          style={{ color: 'var(--p-ink-muted)' }}
+          style={{ color: 'var(--desk-text-secondary)' }}
         >
           <span>{formatFileSize(selectedEntry.size)}</span>
           <span className="truncate">{formatTime(selectedEntry.mtimeMs)}</span>
@@ -472,21 +420,21 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         <div className="flex items-center gap-1 flex-wrap">
           <button
             type="button"
-            className="sa-parchment-btn h-6 px-2 text-[11px]"
+            className="desk-btn desk-btn-sm desk-pressable"
             onClick={() => onOpenFile(selectedEntry.path)}
           >
             <ExternalLink size={12} /> 打开
           </button>
           <button
             type="button"
-            className="sa-parchment-btn h-6 px-2 text-[11px]"
+            className="desk-btn desk-btn-sm desk-pressable"
             onClick={() => onReveal(selectedEntry.path)}
           >
             <FolderOpen size={12} /> 定位
           </button>
           <button
             type="button"
-            className="sa-parchment-btn h-6 px-2 text-[11px]"
+            className="desk-btn desk-btn-sm desk-pressable"
             onClick={() => handleCopy(selectedEntry.path)}
           >
             <Copy size={12} /> {copiedTip ? '已复制' : '复制路径'}
@@ -494,9 +442,9 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           <div className="flex-1" />
           <button
             type="button"
-            className="sa-parchment-btn sa-parchment-btn-primary h-6 px-2 text-[11px]"
+            className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
             onClick={() => onSendToAgent(selectedEntry.path)}
-            title="发送给常驻智体 (Ctrl+Enter)"
+            title="发送到常驻智体 (Ctrl+Enter)"
           >
             <Bot size={12} /> 发给智体
           </button>

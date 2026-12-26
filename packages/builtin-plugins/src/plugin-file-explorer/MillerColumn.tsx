@@ -17,7 +17,7 @@ import {
   type ExplorerEntry,
 } from '@superagent/shared'
 
-const ROW_HEIGHT = 30
+const ROW_HEIGHT = 28
 const OVERSCAN = 8
 
 const CODE_EXTS = new Set([
@@ -45,8 +45,8 @@ export interface MillerColumnProps {
   entries: ExplorerEntry[]
   selectedPath: string | null
   focused?: boolean
-  inactiveHighlight?: boolean
-  background: string
+  /** 失焦参考栏（上一级目录）：使用次级文本色与更轻的选中填充。 */
+  dimmed?: boolean
   emptyText?: string
   errorText?: string
   truncated?: boolean
@@ -65,8 +65,7 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
   entries,
   selectedPath,
   focused = false,
-  inactiveHighlight = false,
-  background,
+  dimmed = false,
   emptyText = '此目录为空',
   errorText,
   truncated,
@@ -141,25 +140,28 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
     <div
       data-focused={focused}
       onMouseDown={onFocus}
-      className={`sa-parchment-pane-bar relative flex flex-col min-h-0 min-w-0 select-none ${className}`}
-      style={{ background, ...style }}
+      className={`sa-explorer-pane flex flex-col min-h-0 min-w-0 select-none ${className}`}
+      style={style}
     >
       <div
         ref={scrollRef}
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-        className="flex-1 min-h-0 overflow-y-auto sa-parchment-scroll"
+        className="flex-1 min-h-0 overflow-y-auto"
       >
         {errorText ? (
           <div className="p-4 flex flex-col items-center text-center gap-2 mt-8">
-            <AlertCircle size={20} style={{ color: 'var(--p-accent)' }} />
+            <AlertCircle size={20} style={{ color: 'var(--desk-danger)' }} />
             <div className="text-[12.5px] font-medium">{errorText}</div>
           </div>
         ) : loading && entries.length === 0 ? (
-          <div className="p-4 text-[12px]" style={{ color: 'var(--p-ink-faint)' }}>
+          <div className="p-4 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
             正在读取目录…
           </div>
         ) : entries.length === 0 ? (
-          <div className="p-4 text-[12px] text-center mt-8" style={{ color: 'var(--p-ink-faint)' }}>
+          <div
+            className="p-4 text-[12px] text-center mt-8"
+            style={{ color: 'var(--desk-text-secondary)' }}
+          >
             {emptyText}
           </div>
         ) : (
@@ -177,11 +179,12 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
                   selectedPath && toFsPathKey(entry.path) === toFsPathKey(selectedPath)
                 )
                 const Icon = pickEntryIcon(entry)
-                const bg = isSelected
-                  ? inactiveHighlight && !focused
-                    ? 'var(--p-select-inactive)'
-                    : 'var(--p-select)'
-                  : 'transparent'
+                // 单色图标层级：选中项 > 目录 > 文件；失焦参考栏统一降为次级色。
+                const iconColor = isSelected
+                  ? 'var(--desk-text-primary)'
+                  : dimmed || !entry.isDir
+                    ? 'var(--desk-text-secondary)'
+                    : 'var(--desk-text-primary)'
 
                 return (
                   <button
@@ -192,34 +195,21 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
                       onSelect(entry)
                     }}
                     onDoubleClick={() => onOpen(entry)}
-                    className="w-full flex items-center gap-2 px-2.5 text-left text-[12.5px] cursor-pointer transition-colors hover:bg-[rgba(166,128,78,0.09)]"
+                    className="sa-explorer-row"
+                    data-selected={isSelected}
+                    data-dim={dimmed && !isSelected}
                     style={{
                       height: `${ROW_HEIGHT}px`,
-                      background: bg,
-                      borderLeft:
-                        isSelected && (!inactiveHighlight || focused)
-                          ? '3px solid var(--p-accent)'
-                          : '3px solid transparent',
-                      opacity: entry.isHidden ? 0.68 : 1,
+                      opacity: entry.isHidden ? 0.55 : 1,
                     }}
                     title={entry.path}
                   >
-                    <Icon
-                      size={14}
-                      className="shrink-0"
-                      style={{
-                        color: entry.isDir
-                          ? isSelected
-                            ? 'var(--p-accent)'
-                            : '#9c6c3b'
-                          : 'var(--p-ink-muted)',
-                      }}
-                    />
+                    <Icon size={14} className="shrink-0" style={{ color: iconColor }} />
                     <span className="truncate flex-1 min-w-0">{entry.name}</span>
                     {showSize && !entry.isDir && (
                       <span
                         className="text-[10.5px] tabular-nums shrink-0"
-                        style={{ color: 'var(--p-ink-faint)' }}
+                        style={{ color: 'var(--desk-text-secondary)' }}
                       >
                         {formatFileSize(entry.size)}
                       </span>
@@ -228,7 +218,7 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
                       <ChevronRight
                         size={12}
                         className="shrink-0"
-                        style={{ color: 'var(--p-ink-faint)' }}
+                        style={{ color: 'var(--desk-text-secondary)' }}
                       />
                     )}
                   </button>
@@ -241,11 +231,10 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
 
       {truncated && (
         <div
-          className="px-2.5 py-1 text-[10.5px] shrink-0"
+          className="px-3 py-1 text-[10.5px] shrink-0"
           style={{
-            background: 'var(--p-chrome)',
-            borderTop: '1px solid var(--p-border)',
-            color: 'var(--p-ink-muted)',
+            borderTop: '1px solid var(--desk-separator)',
+            color: 'var(--desk-text-secondary)',
           }}
         >
           仅展示前 {entries.length} / {totalCount} 项

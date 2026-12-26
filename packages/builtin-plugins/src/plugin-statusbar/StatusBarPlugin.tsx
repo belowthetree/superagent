@@ -281,7 +281,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             title={
               explorerOpen
                 ? '关闭独立文件浏览器牌堆 (Win + E)'
-                : '打开浅暖羊皮纸文件浏览器牌堆 (Win + E)'
+                : '打开独立文件浏览器牌堆 (Win + E)'
             }
           >
             <FolderOpen size={13} style={{ color: explorerOpen ? 'var(--desk-accent)' : undefined }} />

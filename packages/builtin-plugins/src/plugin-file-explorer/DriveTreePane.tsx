@@ -66,6 +66,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
   onResizeCommit,
 }) => {
   const [cursorKey, setCursorKey] = useState<string | null>(null)
+  const [dragging, setDragging] = useState(false)
   const itemRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const dragStartRef = useRef<{ x: number; w: number; latestW: number } | null>(null)
   const lastTreePathKeyRef = useRef<string | null>(null)
@@ -199,6 +200,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
   const beginResize = (e: React.PointerEvent) => {
     e.preventDefault()
     dragStartRef.current = { x: e.clientX, w: width, latestW: width }
+    setDragging(true)
     const onMove = (ev: PointerEvent) => {
       if (!dragStartRef.current) return
       const next = Math.max(
@@ -211,6 +213,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
     const onUp = () => {
       const start = dragStartRef.current
       dragStartRef.current = null
+      setDragging(false)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       if (start && start.latestW !== start.w) {
@@ -228,18 +231,13 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
     <aside
       onMouseDown={onFocusPane}
       data-focused={focused}
-      className="sa-parchment-pane-bar sa-parchment-fold-r relative shrink-0 flex flex-col min-h-0 select-none"
-      style={{ width, background: 'var(--p-spine)' }}
+      className="sa-explorer-pane sa-explorer-sep-r shrink-0 flex flex-col min-h-0 select-none"
+      style={{ width, background: 'var(--desk-bg-card-solid)' }}
     >
-      <div className="flex-1 min-h-0 overflow-y-auto sa-parchment-scroll py-2 px-1.5 flex flex-col gap-0.5">
+      <div className="flex-1 min-h-0 overflow-y-auto py-2 px-1.5 flex flex-col gap-0.5">
         {quickNodes.length > 0 && (
           <>
-            <div
-              className="px-2 pb-1 text-[10.5px] font-semibold tracking-wider"
-              style={{ color: 'var(--p-ink-muted)' }}
-            >
-              快捷位置
-            </div>
+            <div className="sa-explorer-section-label">快捷位置</div>
             {quickNodes.map((node) => {
               const Icon = quickIcon(node.quickPlace!.iconKind)
               const isSelected = focused && activeKey === node.key
@@ -259,38 +257,29 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
                     onSelectPath(node.path, false)
                   }}
                   onDoubleClick={() => onSelectPath(node.path, true)}
-                  className="w-full h-[28px] px-2 rounded-md flex items-center gap-2 text-left text-[12.5px] cursor-pointer transition-colors"
-                  style={{
-                    background: isSelected
-                      ? 'var(--p-select)'
-                      : isCurrent
-                        ? 'var(--p-select-inactive)'
-                        : 'transparent',
-                    borderLeft: isSelected
-                      ? '3px solid var(--p-accent)'
-                      : '3px solid transparent',
-                    color: 'var(--p-ink)',
-                  }}
+                  className="sa-explorer-tree-item"
+                  data-selected={isSelected}
+                  data-current={isCurrent}
                 >
                   <Icon
                     size={14}
-                    style={{ color: isCurrent || isSelected ? 'var(--p-accent)' : 'var(--p-ink-muted)' }}
                     className="shrink-0"
+                    style={{
+                      color:
+                        isCurrent || isSelected
+                          ? 'var(--desk-text-primary)'
+                          : 'var(--desk-text-secondary)',
+                    }}
                   />
                   <span className="truncate">{node.label}</span>
                 </button>
               )
             })}
-            <div className="my-2 mx-2 h-px" style={{ background: 'var(--p-border)' }} />
+            <div className="my-1.5 mx-2 h-px" style={{ background: 'var(--desk-separator)' }} />
           </>
         )}
 
-        <div
-          className="px-2 pb-1 text-[10.5px] font-semibold tracking-wider"
-          style={{ color: 'var(--p-ink-muted)' }}
-        >
-          本地磁盘
-        </div>
+        <div className="sa-explorer-section-label">本地磁盘</div>
 
         {driveNodes.map((node) => {
           const nodePathKey = toFsPathKey(node.path)
@@ -324,42 +313,37 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
                   onSelectPath(node.path, false)
                 }}
                 onDoubleClick={() => onSelectPath(node.path, true)}
-                className="w-full h-[28px] px-2 rounded-md flex items-center gap-2 text-left text-[12.5px] cursor-pointer transition-colors"
-                style={{
-                  background: isSelected
-                    ? 'var(--p-select)'
-                    : isCurrent
-                      ? 'var(--p-select-inactive)'
-                      : 'transparent',
-                  borderLeft: isSelected ? '3px solid var(--p-accent)' : '3px solid transparent',
-                  color: 'var(--p-ink)',
-                }}
+                className="sa-explorer-tree-item"
+                data-selected={isSelected}
+                data-current={isCurrent}
                 title={node.path}
               >
                 <Icon
                   size={14}
                   className="shrink-0"
-                  style={{ color: isCurrent || isSelected ? 'var(--p-accent)' : 'var(--p-ink-muted)' }}
+                  style={{
+                    color:
+                      isCurrent || isSelected
+                        ? 'var(--desk-text-primary)'
+                        : 'var(--desk-text-secondary)',
+                  }}
                 />
                 <span className="truncate flex-1">{node.label}</span>
               </button>
 
               {node.drive && usedPct !== null && (
-                <div className="pl-[30px] pr-2.5 pb-1.5 -mt-0.5 flex flex-col gap-0.5 pointer-events-none">
-                  <div
-                    className="h-1 w-full rounded-full overflow-hidden"
-                    style={{ background: 'rgba(122, 98, 66, 0.16)' }}
-                  >
+                <div className="pl-[30px] pr-2.5 pb-1.5 -mt-0.5 flex flex-col gap-1 pointer-events-none">
+                  <div className="sa-explorer-meter">
                     <div
-                      className="h-full rounded-full"
-                      style={{
-                        width: `${usedPct}%`,
-                        background: usedPct > 88 ? 'var(--p-danger)' : 'var(--p-accent)',
-                        opacity: 0.78,
-                      }}
+                      className="sa-explorer-meter-fill"
+                      data-danger={usedPct > 88}
+                      style={{ width: `${usedPct}%` }}
                     />
                   </div>
-                  <div className="text-[10px] tabular-nums flex justify-between" style={{ color: 'var(--p-ink-faint)' }}>
+                  <div
+                    className="text-[10px] tabular-nums flex justify-between"
+                    style={{ color: 'var(--desk-text-secondary)' }}
+                  >
                     <span>{node.drive.fileSystem ?? ''}</span>
                     <span>可用 {formatFileSize(node.drive.freeBytes ?? 0)}</span>
                   </div>
@@ -373,7 +357,8 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
       {/* 拖拽调宽手柄 */}
       <div
         onPointerDown={beginResize}
-        className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-[rgba(166,93,50,0.22)] transition-colors"
+        data-dragging={dragging}
+        className="sa-explorer-resizer"
         title="拖拽调整侧栏宽度"
       />
     </aside>

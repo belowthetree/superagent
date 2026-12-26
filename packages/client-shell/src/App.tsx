@@ -1490,11 +1490,48 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   )
 }
 
+/**
+ * 独立文件牌堆窗口：与顶栏 / 浮层 / 智体主页一致消费壳层扁平主题（`resolveShellChromeTheme`），
+ * 因此文件浏览器的极简扁平外观会随主题（浅色 / 深色）自动切换。
+ */
+const ExplorerApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const [themeReady, setThemeReady] = useState(false)
+
+  useEffect(() => {
+    let settled = false
+    const settle = () => {
+      if (settled) return
+      settled = true
+      setThemeReady(true)
+    }
+    // 兜底：主题读取异常或超时也照常渲染，避免文件牌堆永久空白。
+    const timer = window.setTimeout(settle, 400)
+    void rpc
+      .invoke<{ theme?: ThemeTokens }>('scene.load')
+      .then((s) => {
+        if (s?.theme) applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false })
+      })
+      .catch(() => undefined)
+      .finally(settle)
+
+    const unsub = rpc.on<ThemeTokens>('theme:changed', (t) => {
+      if (t) applyThemeToDocument(resolveShellChromeTheme(t))
+    })
+    return () => {
+      window.clearTimeout(timer)
+      unsub()
+    }
+  }, [rpc])
+
+  // 主题就绪前不渲染，避免深色主题下首帧闪白。
+  return themeReady ? <FileExplorerWindow rpc={rpc} /> : null
+}
+
 export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   if (rpc.role === 'topbar') return <TopBarApp rpc={rpc} />
   if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
   if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
-  if (rpc.role === 'explorer') return <FileExplorerWindow rpc={rpc} />
+  if (rpc.role === 'explorer') return <ExplorerApp rpc={rpc} />
   if (rpc.role === 'edge-dock') return <EdgeDockApp rpc={rpc} />
   if (rpc.role === 'parked-window') return <ParkedWindowApp rpc={rpc} />
   if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />

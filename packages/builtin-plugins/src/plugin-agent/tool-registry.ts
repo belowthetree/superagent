@@ -303,7 +303,7 @@ export function registerBuiltinDesktopTools(
     name: 'explorer.open',
     source: 'builtin',
     risk: 'read',
-    description: '在智能优先模式下打开独立浅暖羊皮纸文件浏览器牌堆（可选定位到指定目录或文件）',
+    description: '在智能优先模式下打开独立文件浏览器牌堆（可选定位到指定目录或文件）',
     inputSchema: {
       type: 'object',
       properties: { path: { type: 'string' } },
