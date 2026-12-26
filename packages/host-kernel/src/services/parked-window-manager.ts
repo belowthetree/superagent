@@ -44,6 +44,7 @@ interface ParkedWindowEntry {
   lastLayout: DeckParkedSlotLayout | null
   lastPayload: ParkedPreviewStatePayload | null
   ready: boolean
+  readyTimer?: NodeJS.Timeout | null
 }
 
 function sendEventToWindow<T>(win: Electron.BrowserWindow, event: string, payload: T): void {
@@ -101,6 +102,10 @@ export class ParkedWindowManager {
     const entry = this.entries.get(hwnd)
     if (!entry) return
     this.entries.delete(hwnd)
+    if (entry.readyTimer) {
+      clearTimeout(entry.readyTimer)
+      entry.readyTimer = null
+    }
     const osb = this.deps.getOsBridge()
     if (entry.thumbnailId) {
       osb?.unregisterDwmThumbnail(entry.thumbnailId)
@@ -202,6 +207,10 @@ export class ParkedWindowManager {
     })
 
     win.on('closed', () => {
+      if (entry.readyTimer) {
+        clearTimeout(entry.readyTimer)
+        entry.readyTimer = null
+      }
       if (this.entries.get(meta.hwnd) === entry) {
         const osb = this.deps.getOsBridge()
         if (entry.thumbnailId) {
@@ -233,10 +242,18 @@ export class ParkedWindowManager {
       if (!entry.window.isVisible()) {
         entry.window.showInactive()
       }
-      this.deps
-        .getOsBridge()
-        ?.applyWin11RoundedCardChrome(entry.window, Boolean(entry.lastPayload?.focused))
-      this.applyDisplayZOrder(entry.displayId)
+      if (entry.readyTimer) clearTimeout(entry.readyTimer)
+      entry.readyTimer = setTimeout(() => {
+        entry.readyTimer = null
+        if (entry.window.isDestroyed() || this.entries.get(meta.hwnd) !== entry || this.isDisabled()) {
+          return
+        }
+        this.deps
+          .getOsBridge()
+          ?.applyWin11RoundedCardChrome(entry.window, Boolean(entry.lastPayload?.focused))
+        this.applyDisplayZOrder(entry.displayId)
+      }, 20)
+      entry.readyTimer.unref?.()
     })
 
     this.deps.loadWindowUrl(win, 'parked-window', {

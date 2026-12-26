@@ -71,6 +71,7 @@ import {
   SM_XVIRTUALSCREEN,
   SM_YVIRTUALSCREEN,
   SPI_GETWORKAREA,
+  SWP_ASYNCWINDOWPOS,
   SWP_FRAMECHANGED,
   SWP_NOACTIVATE,
   SWP_NOMOVE,
@@ -373,6 +374,34 @@ export class OSBridgeService extends Service {
     onEvent: null,
   }
   private overlayClickCatcher: { overlayHwnd: string; keepHwnds: string[] } | null = null
+
+  private setOwnWindowPos(
+    w32: Win32Bindings,
+    hwnd: bigint,
+    insertAfter: number | bigint,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    flags: number
+  ): boolean {
+    if (typeof w32.SetWindowPos?.async === 'function') {
+      w32.SetWindowPos.async(
+        hwnd,
+        insertAfter,
+        x,
+        y,
+        w,
+        h,
+        flags | SWP_ASYNCWINDOWPOS,
+        () => {
+          // 跨线程异步提交至主线程消息队列，避免在 koffi 单栈上同步重入 Chromium WndProc / uxtheme.dll
+        }
+      )
+      return true
+    }
+    return Boolean(w32.SetWindowPos(hwnd, insertAfter, x, y, w, h, flags))
+  }
   private readonly windowSettleTimers = new Map<string, NodeJS.Timeout>()
   private readonly dwmFramePadCache = new Map<
     string,
@@ -994,7 +1023,8 @@ export class OSBridgeService extends Service {
       })()
     const virtualBounds = this.getVirtualScreenBoundsPx() ?? resolvedBoundsPx
     const localRect = toWorkerWLocalRectPx(resolvedBoundsPx, virtualBounds)
-    w32.SetWindowPos(
+    this.setOwnWindowPos(
+      w32,
       myHwnd,
       HWND_BOTTOM,
       localRect.x,
@@ -1197,7 +1227,16 @@ export class OSBridgeService extends Service {
       entry.rectPx = { x: abd.rc.left, y: abd.rc.top, w: barW, h: barH }
 
       // 通过原始 Win32 SetWindowPos 定位，绕过 Electron/Chromium setBounds 的 workArea 裁剪限制
-      w32.SetWindowPos(hwnd, HWND_TOPMOST, abd.rc.left, abd.rc.top, barW, barH, SWP_NOACTIVATE)
+      this.setOwnWindowPos(
+        w32,
+        hwnd,
+        HWND_TOPMOST,
+        abd.rc.left,
+        abd.rc.top,
+        barW,
+        barH,
+        SWP_NOACTIVATE
+      )
 
       const dipBounds: SimpleRect = {
         x: Math.round(abd.rc.left / sf),
@@ -1253,7 +1292,7 @@ export class OSBridgeService extends Service {
           return true
         }
       }
-      w32.SetWindowPos(hwnd, HWND_TOPMOST, rect.x, rect.y, rect.w, rect.h, SWP_NOACTIVATE)
+      this.setOwnWindowPos(w32, hwnd, HWND_TOPMOST, rect.x, rect.y, rect.w, rect.h, SWP_NOACTIVATE)
       return true
     } catch {
       return false
@@ -2124,9 +2163,9 @@ export class OSBridgeService extends Service {
         cur.right - cur.left === widthPx &&
         cur.bottom - cur.top === heightPx
       if (matches) {
-        w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
       } else {
-        w32.SetWindowPos(myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
+        this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
       }
     } else if (displayBounds) {
       const sf = scaleFactor && scaleFactor > 0 ? scaleFactor : 1
@@ -2143,13 +2182,13 @@ export class OSBridgeService extends Service {
         cur.bottom - cur.top === heightPx
       if (matches) {
         // 矩形已匹配时仅调整 Z 序，避免多余的 WM_MOVE/WM_SIZE
-        w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
       } else {
         // 原始 Win32 SetWindowPos 绕过 Chromium workArea 裁剪限制，使桌面画布保持紧贴 y=0
-        w32.SetWindowPos(myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
+        this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
       }
     } else {
-      w32.SetWindowPos(myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+      this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     }
     this.attachState.status = {
       supported: true,
@@ -2479,11 +2518,27 @@ export class OSBridgeService extends Service {
     try {
       const hwnd = this.readHwnd(win)
       if (rectPx) {
-        return Boolean(
-          w32.SetWindowPos(hwnd, HWND_TOP, rectPx.x, rectPx.y, rectPx.w, rectPx.h, SWP_NOACTIVATE)
+        return this.setOwnWindowPos(
+          w32,
+          hwnd,
+          HWND_TOP,
+          rectPx.x,
+          rectPx.y,
+          rectPx.w,
+          rectPx.h,
+          SWP_NOACTIVATE
         )
       }
-      return Boolean(w32.SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+      return this.setOwnWindowPos(
+        w32,
+        hwnd,
+        HWND_TOP,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+      )
     } catch {
       return false
     }
@@ -2495,20 +2550,26 @@ export class OSBridgeService extends Service {
     try {
       const hwnd = this.readHwnd(win)
       if (rectPx) {
-        return Boolean(
-          w32.SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            Math.round(rectPx.x),
-            Math.round(rectPx.y),
-            Math.max(1, Math.round(rectPx.w)),
-            Math.max(1, Math.round(rectPx.h)),
-            SWP_NOACTIVATE
-          )
+        return this.setOwnWindowPos(
+          w32,
+          hwnd,
+          HWND_TOPMOST,
+          Math.round(rectPx.x),
+          Math.round(rectPx.y),
+          Math.max(1, Math.round(rectPx.w)),
+          Math.max(1, Math.round(rectPx.h)),
+          SWP_NOACTIVATE
         )
       }
-      return Boolean(
-        w32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+      return this.setOwnWindowPos(
+        w32,
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
       )
     } catch {
       return false

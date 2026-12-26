@@ -621,6 +621,74 @@ describe('OSBridgeService multi-display AppBar state', () => {
 
     await ctx.fiber.dispose()
   })
+
+  it('dispatches own-window SetWindowPos calls via koffi .async with SWP_ASYNCWINDOWPOS', async () => {
+    const { ctx, osBridge } = await setupAppBarTest()
+    const syncCalls: unknown[][] = []
+    const asyncCalls: Array<{ flags: number; hwnd: bigint }> = []
+    const setWindowPosStub = Object.assign(
+      (...args: unknown[]) => {
+        syncCalls.push(args)
+        return true
+      },
+      {
+        async: (
+          hwnd: bigint,
+          _insertAfter: number | bigint,
+          _x: number,
+          _y: number,
+          _w: number,
+          _h: number,
+          flags: number,
+          cb: () => void
+        ) => {
+          asyncCalls.push({ hwnd: BigInt(hwnd), flags })
+          cb()
+        },
+      }
+    )
+    const stubWin32 = {
+      appBarDataSize: 40,
+      SHAppBarMessage: (_msg: number, abd: { rc: { left: number; top: number; right: number; bottom: number } }) => {
+        abd.rc.bottom = abd.rc.top + 40
+        return 1n
+      },
+      SetWindowPos: setWindowPosStub,
+      GetWindowRect: () => false,
+    }
+    ;(osBridge as unknown as { loadWin32ForMutation: () => typeof stubWin32 }).loadWin32ForMutation =
+      () => stubWin32
+
+    const win = Object.assign(makeFakeWindow(777n), {
+      isFullScreen: () => false,
+      setFullScreen: () => undefined,
+    })
+    osBridge.registerTopAppBar(
+      win,
+      { x: 0, y: 0, w: 1920, h: 1080 },
+      1,
+      40,
+      { displayId: 'display-1', boundsPx: { x: 0, y: 0, w: 1920, h: 1080 } }
+    )
+    osBridge.enforceTopAppBarBounds(win, 'display-1')
+    osBridge.pinWindowToBottom(win, { x: 0, y: 0, w: 1920, h: 1080 }, 1, {
+      x: 0,
+      y: 0,
+      w: 1920,
+      h: 1080,
+    })
+    osBridge.raiseWindowTopmost(win, { x: 0, y: 0, w: 200, h: 40 })
+    osBridge.raiseWindowNonTopmost(win, { x: 0, y: 0, w: 200, h: 40 })
+
+    expect(syncCalls).toEqual([])
+    expect(asyncCalls.length).toBe(5)
+    for (const c of asyncCalls) {
+      expect(c.hwnd).toBe(777n)
+      expect(c.flags & 0x4000).toBe(0x4000)
+    }
+
+    await ctx.fiber.dispose()
+  })
 })
 
 describe('OSBridgeService Win32 monitor probes', () => {

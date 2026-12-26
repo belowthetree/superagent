@@ -30,6 +30,11 @@ async function stageApp(appDir, pkg, version) {
 
   // 构建产物与文档。
   await fs.cp(path.join(rootDir, 'out'), path.join(appDir, 'out'), { recursive: true })
+  await fs.rm(path.join(appDir, 'out', 'native', 'sa-win-launcher.exe'), { force: true })
+  const assetsSrc = path.join(rootDir, 'assets')
+  if (existsSync(assetsSrc)) {
+    await fs.cp(assetsSrc, path.join(appDir, 'assets'), { recursive: true })
+  }
   for (const file of ['README.md', 'README.zh-CN.md', 'LICENSE']) {
     const src = path.join(rootDir, file)
     if (existsSync(src)) await fs.copyFile(src, path.join(appDir, file))
@@ -80,11 +85,18 @@ async function stageRuntime(stageDir) {
   }
   await fs.mkdir(stageDir, { recursive: true })
   if (isWindows) {
+    const launcherBin = path.join(rootDir, 'out', 'native', 'sa-win-launcher.exe')
+    if (!existsSync(launcherBin)) {
+      throw new Error(
+        'Windows launcher not found at out/native/sa-win-launcher.exe. Run `pnpm build` first.'
+      )
+    }
     await fs.cp(electronDist, stageDir, { recursive: true })
     if (!existsSync(path.join(stageDir, 'electron.exe'))) {
       throw new Error('Electron runtime not found in node_modules/electron/dist. Run `pnpm install` first.')
     }
-    await fs.rename(path.join(stageDir, 'electron.exe'), path.join(stageDir, 'superagent.exe'))
+    await fs.rename(path.join(stageDir, 'electron.exe'), path.join(stageDir, 'superagent-runtime.exe'))
+    await fs.copyFile(launcherBin, path.join(stageDir, 'superagent.exe'))
     await fs.rm(path.join(stageDir, 'resources', 'default_app.asar'), { force: true })
     return path.join(stageDir, 'resources', 'app')
   }

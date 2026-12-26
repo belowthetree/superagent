@@ -86,6 +86,7 @@ export const SWP_NOZORDER = 0x0004
 export const SWP_NOACTIVATE = 0x0010
 export const SWP_FRAMECHANGED = 0x0020
 export const SWP_NOOWNERZORDER = 0x0200
+export const SWP_ASYNCWINDOWPOS = 0x4000
 export const HWND_TOP = 0
 export const HWND_BOTTOM = 1
 export const HWND_TOPMOST = -1

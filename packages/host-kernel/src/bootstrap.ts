@@ -779,8 +779,11 @@ function createTopbarWindow(
           })()
         }, 40)
       } else {
-        syncTopbarAppBar(bundle, false)
-        scheduleEnforceTopbar(bundle, 250)
+        setTimeout(() => {
+          if (win.isDestroyed() || panicActive) return
+          syncTopbarAppBar(bundle, false)
+          scheduleEnforceTopbar(bundle, 250)
+        }, 40)
       }
     })
     win.on('move', () => {
@@ -842,12 +845,12 @@ function ensureOverlayWindow(displayId: string): BrowserWindow | null {
   bundle.overlayWindow = win
   win.on('move', () => {
     if (!panicActive && !isSmokeTest && !isLivenessTest) {
-      hostCtx?.get('wm')?.refreshFocusBorder()
+      hostCtx?.get('wm')?.scheduleFocusBorderSettle(30)
     }
   })
   win.on('resize', () => {
     if (!panicActive && !isSmokeTest && !isLivenessTest) {
-      hostCtx?.get('wm')?.refreshFocusBorder()
+      hostCtx?.get('wm')?.scheduleFocusBorderSettle(30)
     }
   })
   win.on('closed', () => {
@@ -1977,8 +1980,7 @@ function openRecoveryWindow(snapshot?: RecoverySnapshot): void {
 function startHeartbeatWatchdog(reason: string): void {
   if (watchdogTimer) clearTimeout(watchdogTimer)
   heartbeatReceived = false
-  const isDevInitialBoot = Boolean(process.env.ELECTRON_RENDERER_URL) && reason === 'initial boot'
-  const timeoutMs = isDevInitialBoot ? 12000 : 3000
+  const timeoutMs = reason === 'initial boot' ? 12000 : 3000
   watchdogTimer = setTimeout(() => {
     if (heartbeatReceived || isQuitting) return
     void handleWatchdogTimeout(reason)
@@ -3166,6 +3168,7 @@ async function runSmokeVerification(): Promise<void> {
       { x: primaryBounds.x, y: primaryBounds.y, w: primaryBounds.width, h: primaryBounds.height },
       sf
     )
+    await new Promise((r) => setTimeout(r, 60))
   }
   const physRect = primaryDesktop && !primaryDesktop.isDestroyed() ? ctx.osBridge.getPhysicalWindowRect(primaryDesktop) : null
   checks.desktopPhysicalTopZero =
@@ -3200,7 +3203,86 @@ async function runSmokeVerification(): Promise<void> {
   app.exit(allOk ? 0 : 1)
 }
 
+function getStartupLogPath(): string {
+  return path.join(app.getPath('userData'), 'logs', 'startup.log')
+}
+
+function appendStartupLog(level: 'INFO' | 'WARN' | 'ERROR', message: string, err?: unknown): void {
+  try {
+    const logPath = getStartupLogPath()
+    fs.mkdirSync(path.dirname(logPath), { recursive: true })
+    const detail =
+      err instanceof Error
+        ? ` | ${err.stack ?? err.message}`
+        : err !== undefined
+          ? ` | ${String(err)}`
+          : ''
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [${level}] ${message}${detail}\n`, 'utf8')
+  } catch {
+    // 日志落盘不得反向中断启动流程
+  }
+}
+
+function reportFatalStartupError(context: string, err: unknown): void {
+  const text = err instanceof Error ? err.stack ?? err.message : String(err)
+  console.error(`[bootstrap] Fatal error (${context}):`, text)
+  appendStartupLog('ERROR', `Fatal error (${context})`, err)
+  if (!isSmokeTest && !isLivenessTest && app.isReady()) {
+    try {
+      dialog.showErrorBox(
+        'superagent 启动失败',
+        `阶段: ${context}\n\n${text.slice(0, 1200)}\n\n日志位置: ${getStartupLogPath()}`
+      )
+    } catch {
+      // 忽略弹窗失败
+    }
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  console.error('[bootstrap] uncaughtException:', err)
+  appendStartupLog('ERROR', 'uncaughtException', err)
+  if (!heartbeatReceived && !isQuitting) {
+    reportFatalStartupError('uncaughtException', err)
+  }
+})
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[bootstrap] unhandledRejection:', reason)
+  appendStartupLog('ERROR', 'unhandledRejection', reason)
+  if (!heartbeatReceived && !isQuitting) {
+    reportFatalStartupError('unhandledRejection', reason)
+  }
+})
+
+const gotSingleInstanceLock = isSmokeTest || isLivenessTest ? true : app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  appendStartupLog('INFO', 'Another instance is already running; exiting')
+  app.quit()
+} else if (!isSmokeTest && !isLivenessTest) {
+  app.on('second-instance', () => {
+    if (recoveryWindow && !recoveryWindow.isDestroyed()) {
+      recoveryWindow.show()
+      recoveryWindow.focus()
+      return
+    }
+    if (hostCtx) {
+      if (isShellPluginEnabled('plugin-launcher')) {
+        toggleOverlayView('launcher')
+      } else {
+        const primary = getPrimaryBundle()
+        if (primary?.topbarWindow && !primary.topbarWindow.isDestroyed()) {
+          primary.topbarWindow.show()
+          primary.topbarWindow.focus()
+        }
+      }
+    }
+  })
+}
+
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return
+  appendStartupLog('INFO', `App ready (version=${DEFAULT_HOST_VERSION}, packaged=${app.isPackaged}, platform=${process.platform}/${process.arch})`)
   // 始终在所有其他逻辑之前且在 Cordis 之外注册紧急逃生舱热键
   globalShortcut.register('CommandOrControl+Alt+Shift+Escape', activatePanicHatch)
 
@@ -3379,6 +3461,10 @@ app.whenReady().then(async () => {
       })()
     }, 2000)
   }
+}).catch((err) => {
+  reportFatalStartupError('app.whenReady', err)
+  isQuitting = true
+  app.exit(1)
 })
 
 app.on('before-quit', () => {

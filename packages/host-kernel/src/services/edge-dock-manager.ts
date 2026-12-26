@@ -46,6 +46,7 @@ interface EdgeDockEntry {
   hoverTimer: NodeJS.Timeout | null
   hideTimer: NodeJS.Timeout | null
   closeAnimTimer: NodeJS.Timeout | null
+  enforceBoundsTimer: NodeJS.Timeout | null
   outsideSince: number | null
 }
 
@@ -262,6 +263,10 @@ export class EdgeDockManagerService extends Service {
       clearTimeout(entry.closeAnimTimer)
       entry.closeAnimTimer = null
     }
+    if (entry.enforceBoundsTimer) {
+      clearTimeout(entry.enforceBoundsTimer)
+      entry.enforceBoundsTimer = null
+    }
     entry.outsideSince = null
   }
 
@@ -328,8 +333,7 @@ export class EdgeDockManagerService extends Service {
       if (win.isDestroyed() || this.disposed || this.entries.get(entry.pluginId) !== entry) return
       if (this.isPanicActive() || entry.suppressedByFullscreen) return
       win.showInactive?.()
-      this.applyEntryBounds(entry)
-      this.raiseAboveTopbar(entry.displayId)
+      this.scheduleEnforceBounds(entry, 20, true)
     })
 
     win.on?.('move', () => {
@@ -345,7 +349,7 @@ export class EdgeDockManagerService extends Service {
       const b = win.getBounds?.()
       const target = this.getTargetRectDip(entry)
       if (b && (b.x !== target.x || b.y !== target.y)) {
-        this.applyEntryBounds(entry)
+        this.scheduleEnforceBounds(entry, 20, false)
       }
     })
 
@@ -395,6 +399,25 @@ export class EdgeDockManagerService extends Service {
     })
 
     return win
+  }
+
+  private scheduleEnforceBounds(entry: EdgeDockEntry, delayMs = 20, raiseTopbar = false): void {
+    if (entry.enforceBoundsTimer) {
+      clearTimeout(entry.enforceBoundsTimer)
+      entry.enforceBoundsTimer = null
+    }
+    entry.enforceBoundsTimer = setTimeout(() => {
+      entry.enforceBoundsTimer = null
+      if (this.disposed || this.entries.get(entry.pluginId) !== entry) return
+      if (this.isPanicActive() || entry.suppressedByFullscreen) return
+      const win = entry.window
+      if (!win || win.isDestroyed()) return
+      this.applyEntryBounds(entry)
+      if (raiseTopbar) {
+        this.raiseAboveTopbar(entry.displayId)
+      }
+    }, delayMs)
+    entry.enforceBoundsTimer.unref?.()
   }
 
   private applyEntryBounds(entry: EdgeDockEntry): void {
@@ -510,6 +533,7 @@ export class EdgeDockManagerService extends Service {
           hoverTimer: null,
           hideTimer: null,
           closeAnimTimer: null,
+          enforceBoundsTimer: null,
           outsideSince: null,
         }
         this.entries.set(layout.pluginId, entry)
@@ -832,7 +856,12 @@ export class EdgeDockManagerService extends Service {
       if (entry.suppressedByFullscreen) continue
       const win = entry.window
       if (!win || win.isDestroyed()) continue
-      osb.raiseWindowTopmost(win, this.toEntryPhysicalRect(entry, this.getTargetRectDip(entry)))
+      entry.inEnforceBounds = true
+      try {
+        osb.raiseWindowTopmost(win, this.toEntryPhysicalRect(entry, this.getTargetRectDip(entry)))
+      } finally {
+        entry.inEnforceBounds = false
+      }
     }
     this.ownerCtx.hostDeps.raiseOverlayAboveEdgeDock?.(displayId)
   }

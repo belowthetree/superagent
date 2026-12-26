@@ -813,6 +813,7 @@ describe('Phase 12: builtin.edge-drawer-demo & protocol dock bridge', () => {
       enabled: true,
     })
     edgeDock.reconcile()
+    await new Promise((r) => setTimeout(r, 40))
     const win = edgeDock.getWindow('dock.pin-y0') as unknown as MockBrowserWindow
     expect(win).toBeTruthy()
 
@@ -843,6 +844,7 @@ describe('Phase 12: builtin.edge-drawer-demo & protocol dock bridge', () => {
     raisedTopmostRects.length = 0
     win.bounds.y = 40
     win.emit('move')
+    await new Promise((r) => setTimeout(r, 40))
     expect(raisedTopmostRects.length).toBe(1)
     expect(raisedTopmostRects[0].rectPx).toEqual(expectedExpandedPx)
 
