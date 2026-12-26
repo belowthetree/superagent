@@ -2782,7 +2782,7 @@ async function bootHostKernel(): Promise<Context> {
           handleShowSuperagentDesktop()
         } else if (ev.type === 'win-e') {
           toggleExplorerDeck()
-        } else if (ev.type === 'win-g') {
+        } else if (ev.type === 'win-s') {
           wm?.deckToggleParkedFocus()
         } else if (ev.type === 'win-arrow') {
           if (isExplorerDeckOpen() && explorerWindow && !explorerWindow.isDestroyed()) {
@@ -2859,7 +2859,7 @@ async function bootHostKernel(): Promise<Context> {
         enableWinArrow: wmSvc?.getMode() === 'tiling' || wmSvc?.getMode() === 'agent-deck',
         enableWinE:
           hasAnyDeckDisplay() && isShellPluginEnabled('plugin-file-explorer'),
-        enableWinG: Boolean(wmSvc?.hasAnyParkedWindows()),
+        enableWinS: hasAnyDeckDisplay(),
       }
     )
   }

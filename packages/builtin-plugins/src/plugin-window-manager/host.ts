@@ -109,7 +109,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       restoreParkedPreviousFocus: (prev) => {
         ctx.hostDeps.restoreParkedPreviousFocus?.(prev)
       },
-      onWinGNeededChanged: () => {
+      onWinSNeededChanged: () => {
         this.syncTilingHotkeys()
       },
       dwindleConfig: init.dwindleConfig,
@@ -646,7 +646,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.ownerCtx.osBridge.setTilingWinHotkeysEnabled(false)
     this.ownerCtx.osBridge.setWinArrowHotkeysEnabled(false)
     this.ownerCtx.osBridge.setWinEHotkeysEnabled(false)
-    this.ownerCtx.osBridge.setWinGHotkeysEnabled(false)
+    this.ownerCtx.osBridge.setWinSHotkeysEnabled(false)
     while (this.state.tilingHotkeyDisposers.length > 0) {
       const dispose = this.state.tilingHotkeyDisposers.pop()
       try {
@@ -704,7 +704,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       osb.setTilingWinHotkeysEnabled(hasTiling)
       osb.setWinArrowHotkeysEnabled(hasTiling || hasDeck)
       osb.setWinEHotkeysEnabled(hasDeck && explorerEnabled)
-      osb.setWinGHotkeysEnabled(hasDeck && wm.hasAnyParkedWindows())
+      osb.setWinSHotkeysEnabled(hasDeck)
     } else {
       bindings.push(
         ['Super+Left', () => wm.moveFocus('l')],
@@ -719,8 +719,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
       if (hasDeck && explorerEnabled && deps.toggleExplorerDeck) {
         bindings.push(['Super+E', () => deps.toggleExplorerDeck?.()])
       }
-      if (hasDeck && wm.hasAnyParkedWindows()) {
-        bindings.push(['Super+G', () => wm.deckToggleParkedFocus()])
+      if (hasDeck) {
+        bindings.push(['Super+S', () => wm.deckToggleParkedFocus()])
       }
       if (hasTiling) {
         bindings.push(

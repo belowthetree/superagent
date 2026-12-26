@@ -33,10 +33,8 @@ function parseHashParams(): { displayId?: string; hwnd?: string } {
   return { displayId, hwnd }
 }
 
-const FOCUSED_RING_SHADOW =
-  '0 0 0 4px rgba(96, 165, 250, 0.34), 0 8px 22px rgba(15, 23, 42, 0.16)'
-const UNFOCUSED_CARD_SHADOW =
-  '0 4px 16px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.06)'
+const FOCUSED_RING_SHADOW = 'inset 0 0 0 1px rgba(96, 165, 250, 0.45)'
+const UNFOCUSED_CARD_SHADOW = 'none'
 
 export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const params = useRef(parseHashParams()).current
@@ -78,6 +76,23 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (!next) return
         if (params.hwnd && next.hwnd !== params.hwnd) return
         setState(next)
+      }),
+      rpc.on<DeckState>('wm:deck-state', (ds) => {
+        if (!ds?.parkedWindows || !params.hwnd) return
+        if (params.displayId && ds.displayId && ds.displayId !== params.displayId) return
+        const idx = ds.parkedWindows.findIndex((p) => p.hwnd === params.hwnd)
+        if (idx < 0) return
+        const meta = ds.parkedWindows[idx]
+        setState((prev) => ({
+          displayId: ds.displayId,
+          hwnd: meta.hwnd,
+          meta,
+          index: idx,
+          total: ds.parkedWindows!.length,
+          stacked: ds.parkedWindows!.length > 5,
+          focused: ds.parkedFocusHwnd === meta.hwnd,
+          hasLiveThumbnail: prev?.hasLiveThumbnail ?? false,
+        }))
       }),
     ]
     return () => {
@@ -141,7 +156,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       className="fixed inset-0 select-none overflow-hidden"
       style={{
         padding: `${DECK_PARKED_OUTER_PAD_DIP}px`,
-        background: 'transparent',
+        background: 'var(--desk-bg-surface-strong, #ffffff)',
       }}
     >
       <div
@@ -149,11 +164,11 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         tabIndex={0}
         onClick={handleUnpark}
         title={`${title} · 点击或按 Enter 插回堆叠卡片`}
-        className="w-full h-full flex flex-col overflow-hidden rounded-[12px] cursor-pointer transition-shadow duration-150 outline-none"
+        className="w-full h-full flex flex-col overflow-hidden rounded-[8px] cursor-pointer outline-none"
         style={{
           background: 'var(--desk-bg-surface-strong, #ffffff)',
           border: focused
-            ? '2px solid #60a5fa'
+            ? '3px solid #60a5fa'
             : '1px solid var(--desk-border, rgba(15, 23, 42, 0.12))',
           boxShadow: focused ? FOCUSED_RING_SHADOW : UNFOCUSED_CARD_SHADOW,
         }}
@@ -164,7 +179,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             height: `${DECK_PARKED_HEADER_H_DIP}px`,
             borderBottom: '1px solid var(--desk-border, rgba(15, 23, 42, 0.08))',
             background: focused
-              ? 'rgba(96, 165, 250, 0.12)'
+              ? 'rgba(96, 165, 250, 0.18)'
               : 'var(--desk-bg-surface-strong, #ffffff)',
           }}
         >

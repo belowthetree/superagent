@@ -44,7 +44,11 @@ import {
   ASFW_ANY,
   DEFAULT_FLOATING_PROCESSES,
   DWMWA_CLOAKED,
+  DWMWA_BORDER_COLOR,
+  DWMWA_COLOR_DEFAULT,
   DWMWA_EXTENDED_FRAME_BOUNDS,
+  DWMWA_WINDOW_CORNER_PREFERENCE,
+  DWMWCP_ROUND,
   GA_ROOTOWNER,
   GWL_EXSTYLE,
   GWL_STYLE,
@@ -112,7 +116,7 @@ export type AltTabHookEvent =
   | { type: 'ctrl-alt-tab'; shift: boolean }
   | { type: 'win-d' }
   | { type: 'win-e' }
-  | { type: 'win-g' }
+  | { type: 'win-s' }
   | { type: 'win-arrow'; dir: HyprDirection }
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
   | { type: 'win-n' }
@@ -320,7 +324,7 @@ export class OSBridgeService extends Service {
   private readonly displaySnapshotState: { displays: DisplayMetrics[] } = { displays: [] }
   private readonly winDState: { enabled: boolean } = { enabled: true }
   private readonly winEState: { enabled: boolean } = { enabled: false }
-  private readonly winGState: { enabled: boolean } = { enabled: false }
+  private readonly winSState: { enabled: boolean } = { enabled: false }
   private readonly tilingWinState: { enabled: boolean } = { enabled: false }
   private readonly winArrowState: { enabled: boolean } = { enabled: false }
   private readonly mruState: { order: string[]; minimized: Set<string> } = {
@@ -2511,6 +2515,20 @@ export class OSBridgeService extends Service {
     }
   }
 
+  applyWin11RoundedCardChrome(win: Electron.BrowserWindow, focused: boolean): void {
+    const w32 = this.loadWin32ForMutation()
+    if (!w32?.DwmSetWindowAttribute || win.isDestroyed()) return
+    try {
+      const hwnd = this.readHwnd(win)
+      w32.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, [DWMWCP_ROUND], 4)
+      // COLORREF 为 0x00BBGGRR；#60a5fa -> 0x00faa560
+      const borderColor = focused ? 0x00faa560 : DWMWA_COLOR_DEFAULT
+      w32.DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, [borderColor], 4)
+    } catch {
+      // 忽略不支持 DWM 圆角/边框色的旧版系统
+    }
+  }
+
   registerDwmThumbnail(dest: Electron.BrowserWindow | string, sourceHwndStr: string): string | null {
     const w32 = this.loadWin32ForMutation()
     if (!w32?.DwmRegisterThumbnail) return null
@@ -3194,7 +3212,7 @@ export class OSBridgeService extends Service {
   private syncHookAuxiliaryState(): void {
     this.sendHookCmd(this.winDState.enabled ? 'wind-resume' : 'wind-pause')
     this.sendHookCmd(this.winEState.enabled ? 'wine-resume' : 'wine-pause')
-    this.sendHookCmd(this.winGState.enabled ? 'wing-resume' : 'wing-pause')
+    this.sendHookCmd(this.winSState.enabled ? 'wins-resume' : 'wins-pause')
     this.sendHookCmd(this.tilingWinState.enabled ? 'tiling-resume' : 'tiling-pause')
     this.sendHookCmd(this.winArrowState.enabled ? 'winarrow-resume' : 'winarrow-pause')
     this.sendHookCmd('appbar-clear')
@@ -3234,13 +3252,13 @@ export class OSBridgeService extends Service {
     this.sendHookCmd(enabled ? 'wine-resume' : 'wine-pause')
   }
 
-  isWinGHotkeysEnabled(): boolean {
-    return this.winGState.enabled
+  isWinSHotkeysEnabled(): boolean {
+    return this.winSState.enabled
   }
 
-  setWinGHotkeysEnabled(enabled: boolean): void {
-    this.winGState.enabled = enabled
-    this.sendHookCmd(enabled ? 'wing-resume' : 'wing-pause')
+  setWinSHotkeysEnabled(enabled: boolean): void {
+    this.winSState.enabled = enabled
+    this.sendHookCmd(enabled ? 'wins-resume' : 'wins-pause')
   }
 
   isTilingWinHotkeysEnabled(): boolean {
@@ -3270,7 +3288,7 @@ export class OSBridgeService extends Service {
       enableTilingWin?: boolean
       enableWinArrow?: boolean
       enableWinE?: boolean
-      enableWinG?: boolean
+      enableWinS?: boolean
     }
   ): AltTabHookStatus {
     this.hookState.binaryPath = binaryPath
@@ -3280,8 +3298,8 @@ export class OSBridgeService extends Service {
     if (options?.enableWinE !== undefined) {
       this.winEState.enabled = Boolean(options.enableWinE)
     }
-    if (options?.enableWinG !== undefined) {
-      this.winGState.enabled = Boolean(options.enableWinG)
+    if (options?.enableWinS !== undefined) {
+      this.winSState.enabled = Boolean(options.enableWinS)
     }
     if (options?.enableTilingWin !== undefined) {
       this.tilingWinState.enabled = Boolean(options.enableTilingWin)

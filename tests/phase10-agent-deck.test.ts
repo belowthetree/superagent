@@ -1417,7 +1417,7 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
   })
 })
 
-describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, unpark rules)', () => {
+describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, unpark rules)', () => {
   it('computes non-overlapping slots up to 5 and overlapping stack beyond 5 within workArea', () => {
     const wa: SimpleRect = { x: 0, y: 40, w: 1920, h: 1040 }
     const five = computeDeckParkedSlotsDip(['1', '2', '3', '4', '5'], wa, { focusedHwnd: '3' })
@@ -1490,7 +1490,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
     expect(computeAspectFitRectPx(box, null)).toEqual(box)
   })
 
-  it('parks expanded window on second moveFocus(u), keeps it out of relayout, toggles Win+G focus, cycles unlimited stack, and unparks per rules', () => {
+  it('parks expanded window on second moveFocus(u), keeps it out of relayout, toggles Win+S focus, cycles unlimited stack, and unparks per rules', () => {
     const makeW = (hwnd: string, x: number): OsWindowInfo => ({
       hwnd,
       title: `Win ${hwnd}`,
@@ -1548,7 +1548,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
       focusParkedWindow: (displayId, hwnd) => {
         focusParkedCalls.push({ displayId, hwnd })
       },
-      onWinGNeededChanged: (needed) => {
+      onWinSNeededChanged: (needed) => {
         winGFlags.push(needed)
       },
     })
@@ -1579,7 +1579,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
     expect(wm.getDeckState().parkedWindows?.map((p) => p.hwnd)).toEqual(['1', '2', '3', '4', '5', '6'])
     expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['7'])
 
-    // Win+G focuses latest parked window and records previous focus ('7'), second Win+G restores it
+    // Win+S focuses latest parked window and records previous focus ('7'), second Win+S restores it
     const foc1 = wm.deckToggleParkedFocus()
     expect(foc1).toEqual({ focused: true, displayId: 'primary', hwnd: '6' })
     expect(focusParkedCalls.at(-1)).toEqual({ displayId: 'primary', hwnd: '6' })
@@ -1590,7 +1590,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
     expect(wm.getDeckState().parkedFocusHwnd).toBe('1')
     expect(wm.deckStepParkedFocus(-1)).toBe('6')
 
-    // Second Win+G restores previous window '7'
+    // Second Win+S restores previous window '7'
     focusCalls.length = 0
     expect(wm.deckToggleParkedFocus().focused).toBe(false)
     expect(wm.getDeckState().parkedFocusHwnd).toBeNull()
@@ -1641,7 +1641,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
     wm.handleWinEvent({ type: 'win-minimize', hwnd: toMin })
     expect(wm.getDeckState().parkedWindows?.some((p) => p.hwnd === toMin)).toBe(false)
 
-    // Leaving agent-deck restores all remaining parked windows and disables win-g
+    // Leaving agent-deck restores all remaining parked windows and disables win-s
     const remainingParked = wm.getDeckState().parkedWindows!.map((p) => p.hwnd)
     restoredBatches.length = 0
     wm.setMode('free')
@@ -1736,7 +1736,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
         win.displayId = 'left'
         return true
       },
-      onWinGNeededChanged: (enabled) => winGFlags.push(enabled),
+      onWinSNeededChanged: (enabled) => winGFlags.push(enabled),
     })
 
     wm.relayout('startup')
@@ -1790,7 +1790,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
       pinDesktopToBottom: () => undefined,
       getDesktopHwnd: () => null,
       parkWindowOffscreen: () => false,
-      onWinGNeededChanged: (enabled) => winGFlags.push(enabled),
+      onWinSNeededChanged: (enabled) => winGFlags.push(enabled),
     })
 
     wm.relayout('startup')
@@ -1931,6 +1931,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
     try {
       const ctorOptions: Array<Record<string, unknown>> = []
       const handlers = new Map<string, () => void>()
+      const sentEvents: Array<{ channel: string; frame: unknown }> = []
       let isFocusedFlag = false
       const onExternalBlur = vi.fn()
 
@@ -1939,7 +1940,9 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
           on: vi.fn(),
           isDestroyed: () => false,
           focus: vi.fn(),
-          send: vi.fn(),
+          send: vi.fn((channel: string, frame: unknown) => {
+            sentEvents.push({ channel, frame })
+          }),
         }
         constructor(opts: Record<string, unknown>) {
           ctorOptions.push(opts)
@@ -1988,9 +1991,32 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+G focus, >5 stack, un
       )
       expect(ctorOptions[0]).toMatchObject({
         thickFrame: false,
-        roundedCorners: false,
-        transparent: true,
+        roundedCorners: true,
+        transparent: false,
+        hasShadow: true,
         frame: false,
+      })
+      expect(sentEvents.at(-1)).toEqual({
+        channel: 'cordis:event',
+        frame: {
+          event: 'parked:state',
+          payload: expect.objectContaining({ hwnd: '50', focused: false }),
+          ts: expect.any(Number),
+        },
+      })
+
+      mgr.syncDisplay(
+        'primary',
+        [{ hwnd: '50', title: 'Doc', displayId: 'primary', parkedAt: Date.now() }],
+        '50'
+      )
+      expect(sentEvents.at(-1)).toEqual({
+        channel: 'cordis:event',
+        frame: {
+          event: 'parked:state',
+          payload: expect.objectContaining({ hwnd: '50', focused: true }),
+          ts: expect.any(Number),
+        },
       })
 
       // blur 后 60ms 内调用 focusWindow，应取消旧 blur 定时器，不误触发 onExternalBlur

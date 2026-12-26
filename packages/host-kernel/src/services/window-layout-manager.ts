@@ -79,7 +79,7 @@ export interface WindowLayoutManagerDeps {
   focusParkedWindow?: (displayId: string, hwnd: string) => void
   getParkedPreviousFocus?: () => ParkedPreviousFocus | null
   restoreParkedPreviousFocus?: (prev: ParkedPreviousFocus) => void
-  onWinGNeededChanged?: (enabled: boolean) => void
+  onWinSNeededChanged?: (enabled: boolean) => void
   dwindleConfig?: Partial<DwindleConfig>
   deckConfig?: Partial<DeckConfig>
   deckSlideDurationMs?: number
@@ -144,7 +144,7 @@ export class WindowLayoutManager {
     hwnd: string
     prevFocus: ParkedPreviousFocus
   } | null = null
-  private lastWinGNeeded = false
+  private lastWinSNeeded = false
   private managedCount = 0
   private lastAction = ''
   private suppressUntil = 0
@@ -410,11 +410,11 @@ export class WindowLayoutManager {
     return out
   }
 
-  private syncWinGNeeded(): void {
+  private syncWinSNeeded(): void {
     const needed = this.hasAnyParkedWindows()
-    if (needed === this.lastWinGNeeded) return
-    this.lastWinGNeeded = needed
-    this.deps.onWinGNeededChanged?.(needed)
+    if (needed === this.lastWinSNeeded) return
+    this.lastWinSNeeded = needed
+    this.deps.onWinSNeededChanged?.(needed)
   }
 
   private emitParkedChanged(displayId: string): void {
@@ -430,7 +430,7 @@ export class WindowLayoutManager {
         this.parkedFocusState = null
       }
       this.emitParkedChanged(displayId)
-      this.syncWinGNeeded()
+      this.syncWinSNeeded()
       return
     }
     const alive = new Set(
@@ -457,7 +457,7 @@ export class WindowLayoutManager {
       this.deps.applyBatch(placements)
     }
     this.emitParkedChanged(displayId)
-    this.syncWinGNeeded()
+    this.syncWinSNeeded()
   }
 
   private syncDeckWindows(
@@ -1184,7 +1184,7 @@ export class WindowLayoutManager {
       emit: false,
     })
     this.emitParkedChanged(id)
-    this.syncWinGNeeded()
+    this.syncWinSNeeded()
     this.deps.emitDeckState?.(this.buildDeckState(id, false))
     this.deps.emitState(this.getState())
     return state
@@ -1403,7 +1403,7 @@ export class WindowLayoutManager {
       }
     )
     this.emitParkedChanged(targetDisplayId)
-    this.syncWinGNeeded()
+    this.syncWinSNeeded()
     this.deps.emitDeckState?.(this.buildDeckState(targetDisplayId, state.animating))
     this.deps.emitState(this.getState())
     return this.buildDeckState(targetDisplayId, state.animating)
@@ -3061,7 +3061,7 @@ export class WindowLayoutManager {
               this.restoreParkedFocusFallback(prev)
             }
             this.emitParkedChanged(dId)
-            this.syncWinGNeeded()
+            this.syncWinSNeeded()
             this.deps.emitDeckState?.(this.buildDeckState(dId, false))
           }
           const idx = deck.pageOrder.indexOf(ev.hwnd)
@@ -3172,7 +3172,7 @@ export class WindowLayoutManager {
               this.restoreParkedFocusFallback(prev)
             }
             this.emitParkedChanged(dId)
-            this.syncWinGNeeded()
+            this.syncWinSNeeded()
             this.deps.emitDeckState?.(this.buildDeckState(dId, false))
             removedFromDeck = true
           }

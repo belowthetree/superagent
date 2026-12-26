@@ -48,6 +48,7 @@ export interface Win32Bindings {
   SetThreadErrorMode: any
   DwmGetWindowAttribute: any
   DwmGetWindowAttributeRect: any
+  DwmSetWindowAttribute?: any
   DwmRegisterThumbnail?: any
   DwmUnregisterThumbnail?: any
   DwmUpdateThumbnailProperties?: any
@@ -111,6 +112,10 @@ export const GA_ROOTOWNER = 3
 export const ASFW_ANY = 0xffffffff
 export const DWMWA_EXTENDED_FRAME_BOUNDS = 9
 export const DWMWA_CLOAKED = 14
+export const DWMWA_WINDOW_CORNER_PREFERENCE = 33
+export const DWMWA_BORDER_COLOR = 34
+export const DWMWCP_ROUND = 2
+export const DWMWA_COLOR_DEFAULT = 0xffffffff
 export const DWM_TNP_RECTDESTINATION = 0x00000001
 export const DWM_TNP_OPACITY = 0x00000004
 export const DWM_TNP_VISIBLE = 0x00000008
@@ -566,6 +571,16 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
             'int32 __stdcall DwmGetWindowAttribute(uintptr_t hwnd, uint32 dwAttribute, _Out_ SA_RECT* pvAttribute, uint32 cbAttribute)'
           )
         : null,
+      DwmSetWindowAttribute: (() => {
+        if (!dwmapi) return null
+        try {
+          return dwmapi.func(
+            'int32 __stdcall DwmSetWindowAttribute(uintptr_t hwnd, uint32 dwAttribute, uint32* pvAttribute, uint32 cbAttribute)'
+          )
+        } catch {
+          return null
+        }
+      })(),
       DwmRegisterThumbnail: (() => {
         if (!dwmapi) return null
         try {

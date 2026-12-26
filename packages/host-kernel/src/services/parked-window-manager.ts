@@ -2,6 +2,7 @@ import {
   computeDeckParkedSlotsDip,
   type DeckParkedSlotLayout,
   type DeckParkedWindowInfo,
+  type RpcEventFrame,
   type SimpleRect,
 } from '@superagent/shared'
 import type { OSBridgeService } from './os-bridge'
@@ -45,13 +46,14 @@ interface ParkedWindowEntry {
   ready: boolean
 }
 
-function sendJsonToWindow(win: Electron.BrowserWindow, topic: string, data: unknown): void {
+function sendEventToWindow<T>(win: Electron.BrowserWindow, event: string, payload: T): void {
   if (win.isDestroyed() || win.webContents.isDestroyed()) return
-  win.webContents.send('cordis:event', {
-    kind: 'event',
-    topic,
-    data,
-  })
+  const frame: RpcEventFrame<T> = {
+    event,
+    payload,
+    ts: Date.now(),
+  }
+  win.webContents.send('cordis:event', frame)
 }
 
 export class ParkedWindowManager {
@@ -148,9 +150,10 @@ export class ParkedWindowManager {
       height: layout.windowRectDip.h,
       frame: false,
       thickFrame: false,
-      roundedCorners: false,
-      transparent: true,
-      backgroundColor: '#00000000',
+      roundedCorners: true,
+      transparent: false,
+      backgroundColor: '#ffffff',
+      autoHideMenuBar: true,
       resizable: false,
       movable: false,
       minimizable: false,
@@ -158,7 +161,7 @@ export class ParkedWindowManager {
       fullscreenable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
-      hasShadow: false,
+      hasShadow: true,
       focusable: true,
       show: false,
       webPreferences: {
@@ -166,8 +169,11 @@ export class ParkedWindowManager {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        backgroundThrottling: false,
       },
     })
+    win.setMenu?.(null)
+    win.setMenuBarVisibility?.(false)
 
     const entry: ParkedWindowEntry = {
       hwnd: meta.hwnd,
@@ -211,7 +217,7 @@ export class ParkedWindowManager {
       const hasLiveThumbnail = this.applyEntryThumbnail(entry)
       if (entry.lastPayload) {
         entry.lastPayload = { ...entry.lastPayload, hasLiveThumbnail }
-        sendJsonToWindow(entry.window, 'parked:state', entry.lastPayload)
+        sendEventToWindow(entry.window, 'parked:state', entry.lastPayload)
       }
     })
 
@@ -222,11 +228,14 @@ export class ParkedWindowManager {
       const hasLiveThumbnail = this.applyEntryThumbnail(entry)
       if (entry.lastPayload && entry.lastPayload.hasLiveThumbnail !== hasLiveThumbnail) {
         entry.lastPayload = { ...entry.lastPayload, hasLiveThumbnail }
-        sendJsonToWindow(entry.window, 'parked:state', entry.lastPayload)
+        sendEventToWindow(entry.window, 'parked:state', entry.lastPayload)
       }
       if (!entry.window.isVisible()) {
         entry.window.showInactive()
       }
+      this.deps
+        .getOsBridge()
+        ?.applyWin11RoundedCardChrome(entry.window, Boolean(entry.lastPayload?.focused))
       this.applyDisplayZOrder(entry.displayId)
     })
 
@@ -310,13 +319,25 @@ export class ParkedWindowManager {
       if (!layout) continue
       const entry = this.ensureEntry(displayId, meta, layout)
       if (!entry) continue
+      const prevBounds = entry.lastLayout?.windowRectDip
+      const nextBounds = layout.windowRectDip
       entry.lastLayout = layout
-      entry.window.setBounds({
-        x: layout.windowRectDip.x,
-        y: layout.windowRectDip.y,
-        width: layout.windowRectDip.w,
-        height: layout.windowRectDip.h,
-      })
+      if (
+        !prevBounds ||
+        prevBounds.x !== nextBounds.x ||
+        prevBounds.y !== nextBounds.y ||
+        prevBounds.w !== nextBounds.w ||
+        prevBounds.h !== nextBounds.h
+      ) {
+        entry.window.setBounds({
+          x: nextBounds.x,
+          y: nextBounds.y,
+          width: nextBounds.w,
+          height: nextBounds.h,
+        })
+      }
+      const isFocused = meta.hwnd === focusedHwnd
+      osb?.applyWin11RoundedCardChrome(entry.window, isFocused)
       const hasLiveThumbnail = this.applyEntryThumbnail(entry)
       const payload: ParkedPreviewStatePayload = {
         displayId,
@@ -325,11 +346,11 @@ export class ParkedWindowManager {
         index: layout.index,
         total: parked.length,
         stacked: layout.stacked,
-        focused: meta.hwnd === focusedHwnd,
+        focused: isFocused,
         hasLiveThumbnail,
       }
       entry.lastPayload = payload
-      sendJsonToWindow(entry.window, 'parked:state', payload)
+      sendEventToWindow(entry.window, 'parked:state', payload)
       rendered.push({ entry, layout })
     }
 
@@ -366,6 +387,7 @@ export class ParkedWindowManager {
     const rectPx = entry.lastLayout ? this.toPhysicalRect(displayId, entry.lastLayout.windowRectDip) : undefined
     const osb = this.deps.getOsBridge()
     entry.window.setAlwaysOnTop(true, 'floating')
+    osb?.applyWin11RoundedCardChrome(entry.window, true)
     osb?.raiseWindowTopmost(entry.window, rectPx)
     entry.window.show()
     entry.window.focus()

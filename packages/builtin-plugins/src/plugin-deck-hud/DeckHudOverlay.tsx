@@ -182,10 +182,10 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                       ? '1px solid #60a5fa'
                       : '1px solid var(--desk-border)',
                   }}
-                  title="聚焦右上角挂起窗口 (Win+G)"
+                  title="聚焦右上角挂起窗口 (Win+S)"
                 >
                   <span>挂起 {deckState.parkedWindows!.length}</span>
-                  <span className="opacity-75">Win+G</span>
+                  <span className="opacity-75">Win+S</span>
                 </button>
               </>
             )}

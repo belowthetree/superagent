@@ -48,9 +48,9 @@ export interface DeckPageInfo {
 }
 
 export const DECK_PARKED_MAX_UNSTACKED = 5
-export const DECK_PARKED_OUTER_PAD_DIP = 8
+export const DECK_PARKED_OUTER_PAD_DIP = 0
 export const DECK_PARKED_HEADER_H_DIP = 28
-export const DECK_PARKED_PREVIEW_INSET_DIP = 4
+export const DECK_PARKED_PREVIEW_INSET_DIP = 5
 
 export interface DeckParkedWindowInfo {
   hwnd: string
