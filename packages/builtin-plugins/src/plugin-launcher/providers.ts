@@ -380,23 +380,7 @@ export function createCommandsProvider(): SpotlightSearchProvider {
             actions.onClose()
           },
         },
-        ...(actions.onSetTilingMode
-          ? [
-              {
-                id: 'cmd:wm-dwindle',
-                category: '指令',
-                title: '切换为 Hyprland Dwindle 平铺模式',
-                subtitle: 'Win+方向键 / Alt+HJKL 切焦点 · Ctrl+Win+方向键 / Alt+Shift+HJKL 挪动 · Win+N 最小化/还原 · Win+M 浮窗最大化 · Alt+R 翻转分割 · Alt+± 调比例',
-                iconKind: 'layers' as const,
-                iconAccent: true,
-                run: () => {
-                  actions.onSetTilingMode?.()
-                  actions.onClose()
-                },
-              },
-            ]
-          : []),
-        ...(actions.onToggleSplit
+        ...(layoutMode === 'tiling' && actions.onToggleSplit
           ? [
               {
                 id: 'cmd:wm-toggle-split',
@@ -411,7 +395,7 @@ export function createCommandsProvider(): SpotlightSearchProvider {
               },
             ]
           : []),
-        ...(actions.onToggleActiveFloating
+        ...(layoutMode === 'tiling' && actions.onToggleActiveFloating
           ? [
               {
                 id: 'cmd:wm-toggle-floating',

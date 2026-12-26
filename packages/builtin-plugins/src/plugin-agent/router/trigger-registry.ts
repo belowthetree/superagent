@@ -1,8 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type {
-  TriggerInstanceConfig,
-  TriggerProbeResult,
-  TriggerProviderSpec,
+import {
+  sanitizeTriggerDetailBlocks,
+  sanitizeTriggerProgressSnapshot,
+  type TriggerDetailBlock,
+  type TriggerInstanceConfig,
+  type TriggerProbeResult,
+  type TriggerProgressSnapshot,
+  type TriggerProviderSpec,
 } from '@superagent/shared'
 import type { TriggerEmitFn, TriggerProviderRuntime, TriggerRuntimeHelpers } from '@superagent/host-kernel'
 
@@ -113,6 +117,65 @@ export class TriggerProviderRegistry {
               summary: res.summary || (res.ok ? '插件触发器探测成功' : res.error || '探测失败'),
               details: res.details,
               error: res.error,
+            }
+          },
+          getProgressSnapshot: async (
+            instance: TriggerInstanceConfig
+          ): Promise<TriggerProgressSnapshot | null> => {
+            const res = await ctx.sandboxHost.sendTriggerCommand(pluginId, {
+              triggerId: instance.id,
+              providerType: fullType,
+              action: 'snapshot',
+              config: instance.config,
+              events: instance.events,
+            })
+            if (!res.ok || !res.snapshot) return null
+            const checked = sanitizeTriggerProgressSnapshot(res.snapshot, {
+              triggerId: instance.id,
+              providerType: fullType,
+            })
+            return checked.ok ? checked.data : null
+          },
+          fetchItemDetail: async (
+            instance: TriggerInstanceConfig,
+            itemId: string
+          ): Promise<TriggerDetailBlock[] | null> => {
+            const res = await ctx.sandboxHost.sendTriggerCommand(pluginId, {
+              triggerId: instance.id,
+              providerType: fullType,
+              action: 'detail',
+              config: instance.config,
+              itemId,
+            })
+            if (!res.ok || !res.detailBlocks) return null
+            const checked = sanitizeTriggerDetailBlocks(res.detailBlocks)
+            return checked.ok ? checked.data : null
+          },
+          runProgressAction: async (
+            instance: TriggerInstanceConfig,
+            itemId: string,
+            actionId: string,
+            payload?: Record<string, unknown>
+          ) => {
+            const res = await ctx.sandboxHost.sendTriggerCommand(pluginId, {
+              triggerId: instance.id,
+              providerType: fullType,
+              action: 'action',
+              config: instance.config,
+              itemId,
+              actionId,
+              actionPayload: payload,
+            })
+            const snapCheck = res.snapshot
+              ? sanitizeTriggerProgressSnapshot(res.snapshot, {
+                  triggerId: instance.id,
+                  providerType: fullType,
+                })
+              : null
+            return {
+              ok: res.ok,
+              message: res.message ?? res.summary ?? res.error,
+              snapshot: snapCheck?.ok ? snapCheck.data : undefined,
             }
           },
         }

@@ -18,6 +18,9 @@ interface IframeSlotProps {
   rpc: HostRpcService
   pointerEventsBlocked?: boolean
   dockState?: EdgeDockPluginState | null
+  mode?: 'widget' | 'router-detail'
+  queryParams?: Record<string, string>
+  onDetailError?: (message: string) => void
   onAiRepair: (pluginId: string, errorMessage: string) => void
   onRestart: (pluginId: string) => void
   onDestroy: (pluginId: string) => void
@@ -30,19 +33,25 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
   rpc,
   pointerEventsBlocked = false,
   dockState = null,
+  mode = 'widget',
+  queryParams,
+  onDetailError,
   onAiRepair,
   onRestart,
   onDestroy,
 }) => {
+  const isDetailMode = mode === 'router-detail'
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const propsRef = useRef(props)
   const themeRef = useRef(theme)
   const dockStateRef = useRef<EdgeDockPluginState | null>(dockState)
+  const onDetailErrorRef = useRef(onDetailError)
   const busUnsubsRef = useRef<Map<string, () => void>>(new Map())
 
   propsRef.current = props
   themeRef.current = theme
   dockStateRef.current = dockState
+  onDetailErrorRef.current = onDetailError
 
   const postToFrame = (msg: HostToIframeMessage) => {
     try {
@@ -74,6 +83,15 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
 
   useEffect(() => {
     const pluginId = plugin.manifest.id
+    let mountedOk = false
+    const mountTimer = isDetailMode
+      ? window.setTimeout(() => {
+          if (!mountedOk) {
+            onDetailErrorRef.current?.('详情视图加载超时')
+          }
+        }, 4000)
+      : null
+
     const handler = (event: MessageEvent) => {
       // 严格校验消息发送方与当前插槽的 iframe contentWindow 一致
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return
@@ -81,16 +99,27 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
       if (!data || data.source !== 'superagent-plugin' || data.pluginId !== pluginId) return
 
       if (data.type === 'plugin:mounted') {
+        mountedOk = true
+        if (mountTimer) window.clearTimeout(mountTimer)
         postToFrame({ source: 'superagent-host', type: 'theme:update', tokens: themeRef.current })
         postToFrame({ source: 'superagent-host', type: 'props:update', props: propsRef.current })
-        if (dockStateRef.current) {
+        if (!isDetailMode && dockStateRef.current) {
           postToFrame({ source: 'superagent-host', type: 'dock:state', state: dockStateRef.current })
         }
-        void rpc.invoke('sandbox.reportMounted', pluginId).catch(() => undefined)
+        // router-detail 模式隔离：跳过全局 reportMounted，避免污染主挂件状态
+        if (!isDetailMode) {
+          void rpc.invoke('sandbox.reportMounted', pluginId).catch(() => undefined)
+        }
         return
       }
 
       if (data.type === 'plugin:error') {
+        if (mountTimer) window.clearTimeout(mountTimer)
+        // router-detail 模式本地拦截错误降级回 L1，严禁调用全局 sandbox.reportError 拖垮主插件或触发器
+        if (isDetailMode) {
+          onDetailErrorRef.current?.(data.message || '详情视图渲染异常')
+          return
+        }
         void rpc
           .invoke('sandbox.reportError', pluginId, { message: data.message, stack: data.stack })
           .catch(() => undefined)
@@ -148,19 +177,22 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
     }
 
     window.addEventListener('message', handler)
-    const unsubTriggerCmd = rpc.on<{ pluginId: string; command: SandboxTriggerCommand }>(
-      'sandbox:trigger-command',
-      (ev) => {
-        if (ev?.pluginId === pluginId && ev.command) {
-          postToFrame({
-            source: 'superagent-host',
-            type: 'trigger:command',
-            command: ev.command,
-          })
-        }
-      }
-    )
+    const unsubTriggerCmd = isDetailMode
+      ? () => undefined
+      : rpc.on<{ pluginId: string; command: SandboxTriggerCommand }>(
+          'sandbox:trigger-command',
+          (ev) => {
+            if (ev?.pluginId === pluginId && ev.command) {
+              postToFrame({
+                source: 'superagent-host',
+                type: 'trigger:command',
+                command: ev.command,
+              })
+            }
+          }
+        )
     return () => {
+      if (mountTimer) window.clearTimeout(mountTimer)
       window.removeEventListener('message', handler)
       unsubTriggerCmd()
       for (const unsub of busUnsubsRef.current.values()) {
@@ -168,7 +200,7 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
       }
       busUnsubsRef.current.clear()
     }
-  }, [plugin.manifest.id, plugin.manifest.permissions, rpc])
+  }, [plugin.manifest.id, plugin.manifest.permissions, rpc, isDetailMode])
 
   if (plugin.status === 'error' || plugin.status === 'circuit-broken') {
     return (
@@ -210,12 +242,19 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
     )
   }
 
+  const extraQuery = queryParams
+    ? Object.entries(queryParams)
+        .filter(([, v]) => v !== undefined && v !== '')
+        .map(([k, v]) => `&${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+        .join('')
+    : ''
+
   return (
     <iframe
       ref={iframeRef}
       title={plugin.manifest.name}
       sandbox="allow-scripts"
-      src={`plugin://${plugin.manifest.id}/index.html?v=${plugin.bundleNonce}`}
+      src={`plugin://${plugin.manifest.id}/index.html?v=${plugin.bundleNonce}${extraQuery}`}
       className="w-full h-full border-0 bg-transparent block"
       style={{
         pointerEvents: pointerEventsBlocked ? 'none' : 'auto',

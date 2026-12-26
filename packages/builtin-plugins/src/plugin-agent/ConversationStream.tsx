@@ -242,10 +242,11 @@ const ExpandableBadge: React.FC<ExpandableBadgeProps> = ({
             icon
           )}
         </span>
-        <span className="shrink-0 font-medium text-[12px]">{label}</span>
+        <span className="shrink-0 font-medium" style={{ fontSize: 'var(--desk-fs-sm)' }}>{label}</span>
         {secondaryLabel && (
           <span
-            className="min-w-0 flex-1 truncate font-mono text-[11.5px] opacity-80"
+            className="min-w-0 flex-1 truncate font-mono opacity-80"
+            style={{ fontSize: 'var(--desk-fs-code)' }}
             title={secondaryLabel}
           >
             {secondaryLabel}
@@ -253,7 +254,7 @@ const ExpandableBadge: React.FC<ExpandableBadgeProps> = ({
         )}
         {!secondaryLabel && <span className="flex-1" />}
         {trailing && (
-          <span className="shrink-0 text-[11px] tabular-nums opacity-75 ml-1.5">{trailing}</span>
+          <span className="shrink-0 tabular-nums opacity-75 ml-1.5" style={{ fontSize: 'var(--desk-fs-xs)' }}>{trailing}</span>
         )}
       </button>
       {expanded && children}
@@ -314,8 +315,9 @@ const ToolCallRow: React.FC<{ call: AgentToolCallRecord; cwd?: string }> = ({ ca
       onToggle={() => setExpanded((v) => !v)}
     >
       <div
-        className="rounded-lg max-h-72 overflow-y-auto min-w-0 max-w-full flex flex-col text-[11px]"
+        className="rounded-lg max-h-72 overflow-y-auto min-w-0 max-w-full flex flex-col"
         style={{
+          fontSize: 'var(--desk-fs-sm)',
           background: 'var(--desk-bg-control)',
           border: '1px solid var(--desk-separator)',
         }}
@@ -342,8 +344,12 @@ const ToolCallRow: React.FC<{ call: AgentToolCallRecord; cwd?: string }> = ({ ca
         <div className="p-2.5 flex flex-col gap-2 min-w-0 max-w-full">
           {display.kind === 'execute' ? (
             <pre
-              className="p-2 rounded overflow-x-auto max-w-full font-mono text-[11px] leading-snug whitespace-pre m-0"
-              style={{ background: 'var(--desk-bg-surface)', border: '1px solid var(--desk-separator)' }}
+              className="p-2 rounded overflow-x-auto max-w-full font-mono leading-snug whitespace-pre m-0"
+              style={{
+                fontSize: 'var(--desk-fs-code)',
+                background: 'var(--desk-bg-surface)',
+                border: '1px solid var(--desk-separator)',
+              }}
             >
               <span style={{ color: 'var(--desk-accent)' }}>$ </span>
               {shellCmd}
@@ -355,8 +361,12 @@ const ToolCallRow: React.FC<{ call: AgentToolCallRecord; cwd?: string }> = ({ ca
                 参数
               </div>
               <pre
-                className="p-2 rounded overflow-x-auto max-w-full font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
-                style={{ background: 'var(--desk-bg-surface)', border: '1px solid var(--desk-separator)' }}
+                className="p-2 rounded overflow-x-auto max-w-full font-mono leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
+                style={{
+                  fontSize: 'var(--desk-fs-code)',
+                  background: 'var(--desk-bg-surface)',
+                  border: '1px solid var(--desk-separator)',
+                }}
               >
                 {formatJson(call.args)}
               </pre>
@@ -388,8 +398,9 @@ const ToolCallRow: React.FC<{ call: AgentToolCallRecord; cwd?: string }> = ({ ca
                 {call.error ? '错误' : '结果'}
               </div>
               <pre
-                className="p-2 rounded overflow-x-auto max-w-full font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
+                className="p-2 rounded overflow-x-auto max-w-full font-mono leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
                 style={{
+                  fontSize: 'var(--desk-fs-code)',
                   background: call.error ? 'var(--desk-danger-soft)' : 'var(--desk-bg-surface)',
                   border: '1px solid var(--desk-separator)',
                 }}
@@ -430,10 +441,11 @@ const ThoughtRow: React.FC<{ text: string; active?: boolean }> = ({ text, active
       onToggle={() => setManualOpen(!expanded)}
     >
       <div
-        className={`rounded-lg px-3 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full ${
+        className={`rounded-lg px-3 py-2 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full ${
           active ? 'max-h-36 overflow-y-auto' : 'max-h-64 overflow-y-auto'
         }`}
         style={{
+          fontSize: 'var(--desk-fs-sm)',
           background: 'var(--desk-bg-control)',
           color: 'var(--desk-text-secondary)',
           border: '1px solid var(--desk-separator)',
@@ -515,8 +527,8 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
       {userMsg && (
         <div className="w-full min-w-0 max-w-full flex flex-col items-end gap-1">
           <div
-            className="flex items-center gap-1.5 text-[10px]"
-            style={{ color: 'var(--desk-text-secondary)' }}
+            className="flex items-center gap-1.5"
+            style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
           >
             <span>你</span>
             {userMsg.provenance && userMsg.provenance.senderKind !== 'user' && (
@@ -531,8 +543,9 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
             <span>{formatShortTime(userMsg.createdAt)}</span>
           </div>
           <div
-            className="max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm text-[12.5px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+            className="max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
             style={{
+              fontSize: 'var(--desk-fs-base)',
               background: 'var(--desk-accent)',
               color: 'var(--desk-text-on-accent)',
             }}
@@ -579,8 +592,8 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
               </div>
               {turn.assistantMeta && (
                 <div
-                  className="flex items-center gap-1.5 px-1 text-[10.5px]"
-                  style={{ color: 'var(--desk-text-secondary)' }}
+                  className="flex items-center gap-1.5 px-1"
+                  style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                 >
                   {turn.copyText && <CopyIconButton text={turn.copyText} />}
                   <span>{turn.assistantMeta.model || turn.assistantMeta.runtimeId || '智体'}</span>

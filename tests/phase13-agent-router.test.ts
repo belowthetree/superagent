@@ -946,13 +946,27 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
       }
       if (urlStr.includes('/actions/runs')) {
         if (phase === 1) {
-          return new Response(JSON.stringify({ workflow_runs: [{ id: 10 }] }), {
-            status: 200,
-            headers: { etag: '"r1"' },
-          })
+          return new Response(
+            JSON.stringify({ workflow_runs: [{ id: 10, status: 'completed', conclusion: 'failure' }] }),
+            {
+              status: 200,
+              headers: { etag: '"r1"' },
+            }
+          )
         }
         return new Response(
-          JSON.stringify({ workflow_runs: [{ id: 11, name: 'CI', head_branch: 'main', updated_at: '2026-01-02T00:00:00Z' }] }),
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 11,
+                name: 'CI',
+                head_branch: 'main',
+                status: 'completed',
+                conclusion: 'failure',
+                updated_at: '2026-01-02T00:00:00Z',
+              },
+            ],
+          }),
           { status: 200, headers: { etag: '"r2"' } }
         )
       }

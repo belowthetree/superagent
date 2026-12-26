@@ -310,6 +310,8 @@ export interface AgentStatusSummary {
   }>
 }
 
+export type AgentSettingsTab = 'appearance' | 'providers' | 'agents' | 'policy' | 'deck'
+
 export interface AgentOverlayContext {
   targetPluginId?: string
   action?: 'modify' | 'repair'
@@ -317,8 +319,9 @@ export interface AgentOverlayContext {
   initialPrompt?: string
   autoSend?: boolean
   initialTab?: 'chat' | 'memory' | 'settings'
-  initialSettingsTab?: 'providers' | 'agents' | 'policy' | 'deck'
+  initialSettingsTab?: AgentSettingsTab
   workspaceId?: string
+  focusSessionId?: string
   role?: 'default' | 'search'
   /** 单调递增请求序号，确保常驻智体主页重复接收相同动作（如二次打开设置/魔改）时不被幂等去重吞没。 */
   nonce?: number

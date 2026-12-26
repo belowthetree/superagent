@@ -227,8 +227,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             onSelectSession(ses.id)
           }
         }}
-        className="group relative rounded-lg px-2 py-1.5 cursor-pointer text-[12px] flex flex-col gap-0.5 transition-colors"
+        className="group relative rounded-lg px-2 py-1.5 cursor-pointer flex flex-col gap-0.5 transition-colors"
         style={{
+          fontSize: 'var(--desk-fs-sm)',
           background: selected ? 'var(--desk-accent-soft)' : 'transparent',
           border: selected ? '1px solid var(--desk-border-active)' : '1px solid transparent',
         }}
@@ -507,8 +508,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               return (
                 <div key={ws.id} className="relative flex flex-col gap-0.5">
                   <div
-                    className="group flex items-center gap-1 px-1.5 py-1 rounded-md cursor-pointer text-[11.5px] font-semibold hover:opacity-100"
-                    style={{ color: 'var(--desk-text-primary)' }}
+                    className="group flex items-center gap-1 px-1.5 py-1 rounded-md cursor-pointer font-semibold hover:opacity-100"
+                    style={{ fontSize: 'var(--desk-fs-sm)', color: 'var(--desk-text-primary)' }}
                     onClick={() => {
                       if (!isEditingWs) onUpdateWorkspace(ws.id, { collapsed: !collapsed })
                     }}

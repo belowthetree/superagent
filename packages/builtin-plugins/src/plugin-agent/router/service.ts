@@ -5,19 +5,31 @@ import {
   DEFAULT_SEARCH_ROUTER_ID,
   RouterAgentConfigInputSchema,
   TriggerInstanceConfigInputSchema,
+  sanitizeTriggerDetailBlocks,
+  sanitizeTriggerProgressSnapshot,
   validateWithSchema,
   type AgentCommEnvelope,
   type AgentEvent,
   type AgentMessageProvenance,
   type RouterAgentConfig,
+  type RouterBuiltinPipelineSummary,
   type RouterEvent,
+  type RouterHookRuntimeRecord,
   type RouterStatusSummary,
   type RouterTrustLevel,
+  type RouterViewerDetail,
+  type RouterViewerOverview,
+  type RouterViewerPluginDetailViewMatch,
+  type RouterViewerRouterSummary,
+  type RouterViewerSessionSummary,
+  type RouterViewerWorkspaceSummary,
   type SandboxEmitTriggerInput,
+  type TriggerDetailBlock,
   type TriggerEvent,
   type TriggerInstanceConfig,
   type TriggerInstanceStatus,
   type TriggerProbeResult,
+  type TriggerProgressSnapshot,
   type TriggerProviderSpec,
 } from '@superagent/shared'
 import type {
@@ -26,10 +38,11 @@ import type {
   AgentSendMessageResult,
   RouterHostHook,
   TriggerProviderRuntime,
+  TriggerRuntimeHelpers,
 } from '@superagent/host-kernel'
 import { RouterStore } from './store'
 import { ScopeGuard } from './scope-guard'
-import { RouterHookEngine } from './hook-engine'
+import { RouterHookEngine, renderProgressActionPrompt } from './hook-engine'
 import { AgentCommBus } from './comm-bus'
 import { TriggerProviderRegistry } from './trigger-registry'
 import { registerRouterTools } from './router-tools'
@@ -86,6 +99,20 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
   private readonly externalTriggerQueues = new Map<string, QueuedTriggerTurn[]>()
   private readonly pendingMailboxWakeups = new Map<string, Set<string | undefined>>()
   private readonly correlationSessionMap = new Map<string, string>()
+  private readonly progressSnapshots = new Map<string, TriggerProgressSnapshot>()
+  private readonly pendingProgressBroadcasts = new Map<
+    string,
+    { triggerId: string; routerId: string; snapshot: TriggerProgressSnapshot }
+  >()
+  private readonly progressBroadcastTimers = new Map<string, NodeJS.Timeout>()
+  private readonly activeTriggersMeta = new Map<string, TriggerInstanceConfig>()
+  private readonly lastViewerActiveByTrigger = new Map<string, boolean>()
+  private hooksBroadcastTimer: NodeJS.Timeout | null = null
+  private viewerActiveLease: {
+    routerId?: string
+    expiresAt: number
+    timer: NodeJS.Timeout | null
+  } | null = null
   private readonly readyPromise: Promise<void>
   private disposed = false
   private unregisterTools: (() => void) | null = null
@@ -224,6 +251,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
   private async bootstrapAsync(): Promise<void> {
     await this.store.init()
+    const disabledHooks = await this.store.getDisabledHookIds()
+    this.hookEngine.setDisabledHookIds(disabledHooks)
+    this.hookEngine.setOnChanged((structural) => this.scheduleHooksBroadcast(structural))
     this.triggerRegistry.syncPluginProviders(this.ownerCtx)
     const triggers = await this.store.listTriggers()
     for (const trg of triggers) {
@@ -288,6 +318,30 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       this.listDispatches(opts)
     )
     gw.expose('router.getStatus', () => this.getStatus())
+    gw.expose('router.getViewerOverview', () => this.getViewerOverview())
+    gw.expose('router.getViewerDetail', (routerId: string) => this.getViewerDetail(routerId))
+    gw.expose('router.setViewerActive', (active: boolean, routerId?: string) =>
+      this.setViewerActive(active, routerId)
+    )
+    gw.expose('router.refreshTriggerProgress', (triggerId: string) =>
+      this.refreshTriggerProgress(triggerId)
+    )
+    gw.expose('router.fetchTriggerItemDetail', (triggerId: string, itemId: string) =>
+      this.fetchTriggerItemDetail(triggerId, itemId)
+    )
+    gw.expose(
+      'router.runTriggerProgressAction',
+      (
+        triggerId: string,
+        itemId: string,
+        actionId: string,
+        payload?: Record<string, unknown>
+      ) => this.runTriggerProgressAction(triggerId, itemId, actionId, payload)
+    )
+    gw.expose('router.listHooks', (routerId?: string) => this.listHooks(routerId))
+    gw.expose('router.setHookEnabled', (hookId: string, enabled: boolean) =>
+      this.setHookEnabled(hookId, enabled)
+    )
   }
 
   private emitRouterEvent(ev: RouterEvent): void {
@@ -543,6 +597,129 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     return res
   }
 
+  private isViewerActiveForRouter(routerId?: string): boolean {
+    if (!this.viewerActiveLease) return false
+    if (Date.now() > this.viewerActiveLease.expiresAt) {
+      this.clearViewerActiveLease()
+      return false
+    }
+    if (!this.viewerActiveLease.routerId) return true
+    return !routerId || this.viewerActiveLease.routerId === routerId
+  }
+
+  private clearViewerActiveLease(): void {
+    const prev = this.viewerActiveLease
+    if (!prev) return
+    if (prev.timer) clearTimeout(prev.timer)
+    this.viewerActiveLease = null
+    this.notifyProvidersViewerActiveChange()
+  }
+
+  private notifyProvidersViewerActiveChange(): void {
+    for (const trg of this.activeTriggersMeta.values()) {
+      const nowActive = this.isViewerActiveForRouter(trg.routerId)
+      const prevActive = this.lastViewerActiveByTrigger.get(trg.id) ?? false
+      if (nowActive === prevActive) continue
+      this.lastViewerActiveByTrigger.set(trg.id, nowActive)
+      const provider = this.triggerRegistry.get(trg.providerType)
+      if (!provider?.onViewerActiveChange) continue
+      try {
+        provider.onViewerActiveChange(trg, nowActive)
+      } catch {
+        // 忽略 Provider 回调异常
+      }
+    }
+  }
+
+  private scheduleHooksBroadcast(structural: boolean): void {
+    if (this.disposed) return
+    const emit = () => {
+      if (this.disposed) return
+      const payload = { routerId: this.viewerActiveLease?.routerId, ts: Date.now() }
+      this.ownerCtx.emit('router:hooks-updated', payload)
+      this.ownerCtx.get('gateway')?.broadcast('router:hooks-updated', payload)
+    }
+    if (structural) {
+      if (this.hooksBroadcastTimer) {
+        clearTimeout(this.hooksBroadcastTimer)
+        this.hooksBroadcastTimer = null
+      }
+      emit()
+      return
+    }
+    // 纯计数变更仅在查看器活跃租约内按 500ms 节流推送
+    if (!this.isViewerActiveForRouter()) return
+    if (this.hooksBroadcastTimer) return
+    this.hooksBroadcastTimer = setTimeout(() => {
+      this.hooksBroadcastTimer = null
+      emit()
+    }, 500)
+    this.hooksBroadcastTimer.unref?.()
+  }
+
+  private scheduleProgressBroadcast(
+    triggerId: string,
+    routerId: string,
+    snapshot: TriggerProgressSnapshot
+  ): void {
+    if (this.disposed) return
+    this.pendingProgressBroadcasts.set(triggerId, { triggerId, routerId, snapshot })
+    if (this.progressBroadcastTimers.has(triggerId)) return
+    const timer = setTimeout(() => {
+      this.progressBroadcastTimers.delete(triggerId)
+      const pending = this.pendingProgressBroadcasts.get(triggerId)
+      this.pendingProgressBroadcasts.delete(triggerId)
+      if (!pending || this.disposed) return
+      const ev = { ...pending, ts: Date.now() }
+      this.ownerCtx.emit('router:progress-updated', ev)
+      this.ownerCtx.get('gateway')?.broadcast('router:progress-updated', ev)
+    }, 250)
+    timer.unref?.()
+    this.progressBroadcastTimers.set(triggerId, timer)
+  }
+
+  private clearTriggerProgressCache(triggerId: string): void {
+    this.progressSnapshots.delete(triggerId)
+    this.pendingProgressBroadcasts.delete(triggerId)
+    this.activeTriggersMeta.delete(triggerId)
+    this.lastViewerActiveByTrigger.delete(triggerId)
+    const timer = this.progressBroadcastTimers.get(triggerId)
+    if (timer) {
+      clearTimeout(timer)
+      this.progressBroadcastTimers.delete(triggerId)
+    }
+  }
+
+  private createTriggerHelpers(
+    trg: TriggerInstanceConfig,
+    st: TriggerInstanceStatus
+  ): TriggerRuntimeHelpers {
+    return {
+      getState: () => this.store.getTriggerState(trg.id),
+      setState: (next) => this.store.setTriggerState(trg.id, next),
+      resolveWorkspacePath: async (wsId) => {
+        const ws = (await this.ownerCtx.agent.listWorkspaces()).find((w) => w.id === wsId)
+        return ws?.rootPath
+      },
+      reportError: (err) => {
+        st.status = 'error'
+        st.lastError = err
+        this.emitRouterEvent({ type: 'trigger-error', triggerId: trg.id, error: err, ts: Date.now() })
+        this.broadcastUpdated()
+      },
+      reportProgress: (snapshot) => {
+        const checked = sanitizeTriggerProgressSnapshot(snapshot, {
+          triggerId: trg.id,
+          providerType: trg.providerType,
+        })
+        if (!checked.ok) return
+        this.progressSnapshots.set(trg.id, checked.data)
+        this.scheduleProgressBroadcast(trg.id, trg.routerId, checked.data)
+      },
+      isViewerActive: () => this.isViewerActiveForRouter(trg.routerId),
+    }
+  }
+
   private async startTriggerInstance(trg: TriggerInstanceConfig): Promise<void> {
     const provider = this.triggerRegistry.get(trg.providerType)
     const st = this.ensureTriggerStatus(trg)
@@ -551,6 +728,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       st.lastError = `未找到 Provider: ${trg.providerType}`
       return
     }
+    this.activeTriggersMeta.set(trg.id, trg)
     try {
       await provider.startInstance(
         trg,
@@ -578,21 +756,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
           }
           return this.ingestTriggerEvent(fullEvent, trg)
         },
-        {
-          getState: () => this.store.getTriggerState(trg.id),
-          setState: (next) => this.store.setTriggerState(trg.id, next),
-          resolveWorkspacePath: async (wsId) => {
-            const ws = (await this.ownerCtx.agent.listWorkspaces()).find((w) => w.id === wsId)
-            return ws?.rootPath
-          },
-          reportError: (err) => {
-            st.status = 'error'
-            st.lastError = err
-            this.emitRouterEvent({ type: 'trigger-error', triggerId: trg.id, error: err, ts: Date.now() })
-            this.broadcastUpdated()
-          },
-        }
+        this.createTriggerHelpers(trg, st)
       )
+      this.lastViewerActiveByTrigger.set(trg.id, this.isViewerActiveForRouter(trg.routerId))
       st.status = 'active'
       st.lastError = undefined
     } catch (err) {
@@ -616,6 +782,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         await provider.stopInstance(triggerId).catch(() => undefined)
       }
     }
+    this.clearTriggerProgressCache(triggerId)
     if (st) {
       st.status = trg?.enabled ? 'stopped' : 'paused'
       if (reason) st.lastError = reason
@@ -1220,15 +1387,535 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     }
   }
 
+  // ---- Viewer Lease, Aggregation, Progress & Hook APIs ----
+
+  setViewerActive(active: boolean, routerId?: string): { ok: true; expiresAt?: number } {
+    if (!active) {
+      this.clearViewerActiveLease()
+      return { ok: true }
+    }
+    const TTL_MS = 90_000
+    const expiresAt = Date.now() + TTL_MS
+    if (this.viewerActiveLease?.timer) {
+      clearTimeout(this.viewerActiveLease.timer)
+    }
+    const timer = setTimeout(() => {
+      if (this.viewerActiveLease && Date.now() >= this.viewerActiveLease.expiresAt) {
+        this.clearViewerActiveLease()
+      }
+    }, TTL_MS)
+    timer.unref?.()
+    this.viewerActiveLease = { routerId, expiresAt, timer }
+    this.notifyProvidersViewerActiveChange()
+    return { ok: true, expiresAt }
+  }
+
+  private buildBuiltinPipelineSummary(router: RouterAgentConfig): RouterBuiltinPipelineSummary {
+    return {
+      maxTriggersPerMinute: router.limits.maxTriggersPerMinute,
+      maxConcurrentRuns: router.limits.maxConcurrentRuns,
+      queuePolicy: router.limits.queuePolicy,
+      maxDelegationDepth: router.limits.maxDelegationDepth,
+      approvalPolicy: router.approvalPolicy ?? 'balanced',
+      untrustedTaintClamped: true,
+      scopeMode: router.scope.mode,
+    }
+  }
+
+  private collectMatchingPluginDetailViews(
+    providerType: string
+  ): RouterViewerPluginDetailViewMatch[] {
+    const out: RouterViewerPluginDetailViewMatch[] = []
+    for (const plugin of this.ownerCtx.sandboxHost.listPlugins()) {
+      if (!plugin.enabled || plugin.status === 'error' || plugin.status === 'circuit-broken') {
+        continue
+      }
+      for (const view of plugin.manifest.routerDetailViews ?? []) {
+        if (view.target !== 'trigger') continue
+        if (
+          view.providerTypes &&
+          view.providerTypes.length > 0 &&
+          !view.providerTypes.includes(providerType)
+        ) {
+          continue
+        }
+        out.push({
+          pluginId: plugin.manifest.id,
+          pluginName: plugin.manifest.name,
+          viewId: view.id,
+          title: view.title,
+          target: view.target,
+          providerTypes: view.providerTypes ? [...view.providerTypes] : undefined,
+          defaultHeightDip: view.defaultHeightDip,
+          bundleNonce: plugin.bundleNonce,
+        })
+      }
+    }
+    return out
+  }
+
+  async getViewerOverview(): Promise<RouterViewerOverview> {
+    await this.readyPromise
+    const routers = await this.store.listRouters()
+    const triggers = await this.store.listTriggers()
+    const workspaces = await this.ownerCtx.agent.listWorkspaces()
+    const sessions = await this.ownerCtx.agent.listSessions()
+    const agentStatus = await this.ownerCtx.agent.getStatus()
+    const activeBySession = new Map(agentStatus.activeRuns.map((r) => [r.sessionId, r]))
+
+    const rows: RouterViewerRouterSummary[] = []
+    for (const router of routers) {
+      const scopedWs: typeof workspaces = []
+      for (const ws of workspaces) {
+        if (await this.scopeGuard.isWorkspaceInScope(router, ws)) {
+          scopedWs.push(ws)
+        }
+      }
+      const scopedWsIds = new Set(scopedWs.map((w) => w.id))
+      const scopedSessions = sessions.filter((s) => {
+        if (s.sessionKind === 'router') return s.routerId === router.id
+        if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
+        return Boolean(router.scope.includeUngrouped)
+      })
+      let activeSessionCount = 0
+      let waitingApprovalCount = 0
+      let hasError = false
+      for (const s of scopedSessions) {
+        const run = activeBySession.get(s.id)
+        if (run) {
+          activeSessionCount += 1
+          if (run.status === 'waiting-approval') waitingApprovalCount += 1
+          else if (run.status === 'error') hasError = true
+        }
+      }
+      const rTriggers = triggers.filter((t) => t.routerId === router.id)
+      let activeTriggerCount = 0
+      let errorTriggerCount = 0
+      let runningProgressCount = 0
+      for (const t of rTriggers) {
+        const st = this.ensureTriggerStatus(t)
+        if (st.status === 'active') activeTriggerCount += 1
+        if (st.status === 'error') {
+          errorTriggerCount += 1
+          hasError = true
+        }
+        const snap = this.progressSnapshots.get(t.id)
+        if (snap) {
+          if (snap.overallStatus === 'failed') hasError = true
+          runningProgressCount += snap.items.filter(
+            (it) => it.status === 'running' || it.status === 'queued'
+          ).length
+        }
+      }
+      const unreadMailboxCount = await this.store.countUnreadMailbox(router.id)
+      const routerHooks = this.hookEngine.listHookRecords(router.id)
+      if (routerHooks.some((h) => h.errorCount > 0)) hasError = true
+
+      rows.push({
+        id: router.id,
+        name: router.name,
+        description: router.description,
+        enabled: router.enabled,
+        runtimeId: router.runtime.runtimeId,
+        providerKind: router.runtime.providerKind,
+        providerId: router.runtime.providerId,
+        modelId: router.runtime.modelId,
+        scopeMode: router.scope.mode,
+        persistentSessionId: router.persistentSessionId,
+        workspaceCount: scopedWs.length,
+        activeSessionCount,
+        waitingApprovalCount,
+        activeTriggerCount,
+        errorTriggerCount,
+        runningProgressCount,
+        unreadMailboxCount,
+        hasError,
+      })
+    }
+    return { routers: rows, ts: Date.now() }
+  }
+
+  async getViewerDetail(routerId: string): Promise<RouterViewerDetail | null> {
+    await this.readyPromise
+    const router = await this.store.getRouter(routerId)
+    if (!router) return null
+
+    const workspaces = await this.ownerCtx.agent.listWorkspaces()
+    const sessions = await this.ownerCtx.agent.listSessions()
+    const agentStatus = await this.ownerCtx.agent.getStatus()
+    const activeBySession = new Map(agentStatus.activeRuns.map((r) => [r.sessionId, r]))
+
+    const scopedWs: typeof workspaces = []
+    for (const ws of workspaces) {
+      if (await this.scopeGuard.isWorkspaceInScope(router, ws)) {
+        scopedWs.push(ws)
+      }
+    }
+    const scopedWsIds = new Set(scopedWs.map((w) => w.id))
+
+    const mapSession = (s: (typeof sessions)[number]): RouterViewerSessionSummary => {
+      const run = activeBySession.get(s.id)
+      const status: RouterViewerSessionSummary['status'] =
+        run?.status === 'waiting-approval'
+          ? 'waiting-approval'
+          : run?.status === 'running'
+            ? 'running'
+            : run?.status === 'error'
+              ? 'error'
+              : 'idle'
+      return {
+        id: s.id,
+        title: s.title,
+        workspaceId: s.workspaceId,
+        sessionKind: s.sessionKind === 'router' ? 'router' : 'worker',
+        status,
+        activeRunId: run?.runId,
+        runtimeId: run?.runtimeId ?? s.runtimeId,
+        currentStepSummary: run ? `第 ${run.step} 步` : undefined,
+        startedAt: run?.startedAt,
+        updatedAt: s.updatedAt,
+      }
+    }
+
+    const routerOwnRaw =
+      (router.persistentSessionId
+        ? sessions.find((s) => s.id === router.persistentSessionId)
+        : undefined) ??
+      sessions
+        .filter((s) => s.sessionKind === 'router' && s.routerId === router.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt)[0]
+
+    const workerSessions = sessions
+      .filter((s) => {
+        if (s.sessionKind === 'router') return false
+        if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
+        return Boolean(router.scope.includeUngrouped)
+      })
+      .sort((a, b) => {
+        const aActive = activeBySession.has(a.id) ? 1 : 0
+        const bActive = activeBySession.has(b.id) ? 1 : 0
+        if (aActive !== bActive) return bActive - aActive
+        return b.updatedAt - a.updatedAt
+      })
+      .slice(0, 40)
+      .map(mapSession)
+
+    const wsSummaries: RouterViewerWorkspaceSummary[] = scopedWs.map((ws) => {
+      const wsSessions = sessions.filter((s) => s.sessionKind !== 'router' && s.workspaceId === ws.id)
+      const activeCount = wsSessions.filter((s) => activeBySession.has(s.id)).length
+      return {
+        id: ws.id,
+        name: ws.name,
+        rootPath: ws.rootPath,
+        tags: ws.tags ? [...ws.tags] : [],
+        activeSessionCount: activeCount,
+        sessionCount: wsSessions.length,
+        updatedAt: ws.updatedAt,
+      }
+    })
+
+    const rTriggers = await this.store.listTriggers(router.id)
+    const triggerEntries = rTriggers.map((trg) => {
+      const provider = this.triggerRegistry.get(trg.providerType)
+      return {
+        config: trg,
+        runtime: { ...this.ensureTriggerStatus(trg) },
+        providerLabel: provider?.spec.label ?? trg.providerType,
+        providerSource: provider?.spec.source ?? ('builtin' as const),
+        snapshot: this.progressSnapshots.get(trg.id) ?? null,
+        pluginDetailViews: this.collectMatchingPluginDetailViews(trg.providerType),
+      }
+    })
+
+    return {
+      router,
+      routerSession: routerOwnRaw ? mapSession(routerOwnRaw) : null,
+      builtinPipeline: this.buildBuiltinPipelineSummary(router),
+      hooks: this.hookEngine.listHookRecords(router.id),
+      workspaces: wsSummaries,
+      sessions: workerSessions,
+      dispatches: await this.store.listDispatches({ routerId: router.id, limit: 20 }),
+      unreadMailboxCount: await this.store.countUnreadMailbox(router.id),
+      triggers: triggerEntries,
+      ts: Date.now(),
+    }
+  }
+
+  async refreshTriggerProgress(triggerId: string): Promise<TriggerProgressSnapshot | null> {
+    await this.readyPromise
+    const trg = await this.store.getTrigger(triggerId)
+    if (!trg) return null
+    const provider = this.triggerRegistry.get(trg.providerType)
+    const st = this.ensureTriggerStatus(trg)
+    if (!provider?.getProgressSnapshot) {
+      return this.progressSnapshots.get(triggerId) ?? null
+    }
+    const snap = await provider.getProgressSnapshot(trg, this.createTriggerHelpers(trg, st))
+    if (!snap) return this.progressSnapshots.get(triggerId) ?? null
+    const checked = sanitizeTriggerProgressSnapshot(snap, {
+      triggerId: trg.id,
+      providerType: trg.providerType,
+    })
+    if (!checked.ok) return this.progressSnapshots.get(triggerId) ?? null
+    this.progressSnapshots.set(trg.id, checked.data)
+    this.scheduleProgressBroadcast(trg.id, trg.routerId, checked.data)
+    return checked.data
+  }
+
+  async fetchTriggerItemDetail(
+    triggerId: string,
+    itemId: string
+  ): Promise<TriggerDetailBlock[] | null> {
+    await this.readyPromise
+    const trg = await this.store.getTrigger(triggerId)
+    if (!trg) return null
+    const provider = this.triggerRegistry.get(trg.providerType)
+    const st = this.ensureTriggerStatus(trg)
+    if (!provider?.fetchItemDetail) return null
+    const blocks = await provider.fetchItemDetail(trg, itemId, this.createTriggerHelpers(trg, st))
+    if (!blocks) return null
+    const checked = sanitizeTriggerDetailBlocks(blocks)
+    return checked.ok ? checked.data : null
+  }
+
+  async runTriggerProgressAction(
+    triggerId: string,
+    itemId: string,
+    actionId: string,
+    payload?: Record<string, unknown>
+  ): Promise<{
+    ok: boolean
+    message?: string
+    snapshot?: TriggerProgressSnapshot
+    sessionId?: string
+    runId?: string
+  }> {
+    await this.readyPromise
+    const trg = await this.store.getTrigger(triggerId)
+    if (!trg) return { ok: false, message: `未找到触发器: ${triggerId}` }
+    const snapshot = this.progressSnapshots.get(triggerId)
+    const item = snapshot?.items.find((it) => it.id === itemId)
+    // 严格从宿主内存缓存的已校验快照反查动作定义，禁止信任渲染端任意 url / prompt
+    const action = item?.actions?.find((a) => a.id === actionId)
+    if (!action) {
+      return { ok: false, message: '动作未在服务端进度快照中登记，已拒绝执行' }
+    }
+
+    if (action.kind === 'open-url') {
+      if (!action.url || !/^https?:\/\//i.test(action.url)) {
+        return { ok: false, message: '非法链接协议，仅允许 http/https' }
+      }
+      await this.ownerCtx.get('osBridge')?.openExternal?.(action.url)
+      return { ok: true }
+    }
+
+    if (action.kind === 'copy') {
+      return { ok: true, message: action.copyText ?? '' }
+    }
+
+    if (action.kind === 'dispatch-router') {
+      const router = await this.store.getRouter(trg.routerId)
+      if (!router || !router.enabled) {
+        return { ok: false, message: `所属路由 ${trg.routerId} 未启用` }
+      }
+      const fullPrompt = (
+        action.prompt || `请分析触发器「${trg.name}」的进度条目：${item?.title ?? itemId}`
+      ).slice(0, 4000)
+      const safeLabel = action.label.replace(/[\r\n]+/g, ' ').trim().slice(0, 60)
+      const fakeEvent: TriggerEvent = {
+        eventId: makeId('evt'),
+        triggerId: trg.id,
+        providerType: trg.providerType,
+        eventName: 'progress-action',
+        source: trg.providerType.startsWith('plugin.') ? 'plugin' : 'builtin',
+        trustLevel: 'untrusted-trigger',
+        ts: Date.now(),
+        workspaceId: trg.workspaceId,
+        routerId: trg.routerId,
+        dedupeKey: `action:${trg.id}:${itemId}:${actionId}:${Date.now()}`,
+        traceId: makeId('trc'),
+        depth: 0,
+        visitedRouterIds: [router.id],
+        summary: `查看器动作：${safeLabel}${item?.title ? `（${item.title.slice(0, 80)}）` : ''}`,
+        payload: {
+          triggerId: trg.id,
+          itemId,
+          actionId,
+          actionLabel: action.label,
+          actionPrompt: fullPrompt,
+          itemTitle: item?.title,
+          itemStatus: item?.status,
+          itemUrl: item?.url,
+          ...(payload !== undefined ? { extraPayload: payload } : {}),
+        },
+      }
+      const beforeRoute = await this.hookEngine.runHooks('router:before-route', {
+        event: fakeEvent,
+        trigger: trg,
+        router,
+        candidateRouterIds: [router.id],
+      })
+      if (beforeRoute.dropped || beforeRoute.blocked) {
+        return { ok: false, message: '派发已被 before-route Hook 拦截' }
+      }
+      let targetRouter: RouterAgentConfig = router
+      if (beforeRoute.overrideRouterIds && beforeRoute.overrideRouterIds.length > 0) {
+        let resolved: RouterAgentConfig | null = null
+        for (const rid of beforeRoute.overrideRouterIds) {
+          const candidate = rid === router.id ? router : await this.store.getRouter(rid)
+          if (candidate && candidate.enabled) {
+            resolved = candidate
+            break
+          }
+        }
+        if (!resolved) {
+          return { ok: false, message: 'before-route Hook 重定向的目标路由不可用' }
+        }
+        targetRouter = resolved
+      }
+      const effectiveEvent: TriggerEvent = {
+        ...(beforeRoute.event ?? fakeEvent),
+        routerId: targetRouter.id,
+        visitedRouterIds: [targetRouter.id],
+      }
+      const fencedPrompt =
+        beforeRoute.prompt ??
+        renderProgressActionPrompt(trg, effectiveEvent, action.label, fullPrompt)
+      const turn: QueuedTriggerTurn = {
+        routerId: targetRouter.id,
+        prompt: fencedPrompt,
+        provenance: {
+          senderKind: 'trigger',
+          senderId: trg.id,
+          senderLabel: trg.name,
+          traceId: effectiveEvent.traceId,
+        },
+        trustLevel: 'untrusted-trigger',
+        traceId: effectiveEvent.traceId,
+        depth: 0,
+        visitedRouterIds: [targetRouter.id],
+        event: effectiveEvent,
+        trigger: trg,
+      }
+      const activeCount = this.activeRunsByRouter.get(targetRouter.id)?.size ?? 0
+      if (activeCount >= Math.max(1, targetRouter.limits.maxConcurrentRuns)) {
+        // 用户在 UI 显式点击触发：即便配置 queuePolicy === 'drop'，也按 queue 保达
+        const session = await this.resolveRouterSession(targetRouter, {
+          preferredSessionId: targetRouter.persistentSessionId,
+        })
+        turn.sessionId = session.id
+        this.enqueueExternalTurn(targetRouter.id, turn, 'queue')
+        return { ok: true, message: '已加入路由执行队列', sessionId: session.id }
+      }
+      const started = await this.executeRouterTurn(targetRouter, turn)
+      return { ok: true, message: '已派发给路由 Agent', sessionId: started.sessionId, runId: started.runId }
+    }
+
+    // trigger-command
+    const provider = this.triggerRegistry.get(trg.providerType)
+    const st = this.ensureTriggerStatus(trg)
+    if (!provider?.runProgressAction) {
+      return { ok: false, message: `Provider ${trg.providerType} 未实现动作处理` }
+    }
+    const mergedPayload = action.actionPayload ?? payload
+    const res = await provider.runProgressAction(
+      trg,
+      itemId,
+      actionId,
+      mergedPayload,
+      this.createTriggerHelpers(trg, st)
+    )
+    if (res.snapshot) {
+      const checked = sanitizeTriggerProgressSnapshot(res.snapshot, {
+        triggerId: trg.id,
+        providerType: trg.providerType,
+      })
+      if (checked.ok) {
+        this.progressSnapshots.set(trg.id, checked.data)
+        this.scheduleProgressBroadcast(trg.id, trg.routerId, checked.data)
+        return { ok: res.ok, message: res.message, snapshot: checked.data }
+      }
+    }
+    return { ok: res.ok, message: res.message }
+  }
+
+  async ingestPluginTriggerProgress(
+    pluginId: string,
+    triggerId: string,
+    rawSnapshot: unknown
+  ): Promise<{ ok: boolean; error?: string }> {
+    await this.readyPromise
+    if (!triggerId || typeof triggerId !== 'string') {
+      return { ok: false, error: 'INVALID_TRIGGER_ID' }
+    }
+    // 服务端权威查表校验 triggerId 真实归属，防跨插件或内置 triggerId 伪造劫持
+    const trg = await this.store.getTrigger(triggerId)
+    if (!trg) {
+      return { ok: false, error: 'TRIGGER_NOT_FOUND' }
+    }
+    const prefix = `plugin.${pluginId}.`
+    if (!trg.providerType.startsWith(prefix)) {
+      return { ok: false, error: 'TRIGGER_OWNERSHIP_DENIED' }
+    }
+    const plugin = this.ownerCtx.sandboxHost.getPlugin(pluginId)
+    const declared = plugin?.manifest.routerTriggers ?? []
+    const isDeclared = declared.some((d) => `${prefix}${d.name}` === trg.providerType)
+    if (!isDeclared) {
+      return { ok: false, error: 'PROVIDER_NOT_DECLARED' }
+    }
+    const checked = sanitizeTriggerProgressSnapshot(rawSnapshot, {
+      triggerId: trg.id,
+      providerType: trg.providerType,
+    })
+    if (!checked.ok) {
+      return { ok: false, error: checked.error }
+    }
+    this.progressSnapshots.set(trg.id, checked.data)
+    this.scheduleProgressBroadcast(trg.id, trg.routerId, checked.data)
+    return { ok: true }
+  }
+
+  async listHooks(
+    routerId?: string
+  ): Promise<{ builtin?: RouterBuiltinPipelineSummary; hooks: RouterHookRuntimeRecord[] }> {
+    await this.readyPromise
+    const router = routerId ? await this.store.getRouter(routerId) : null
+    return {
+      builtin: router ? this.buildBuiltinPipelineSummary(router) : undefined,
+      hooks: this.hookEngine.listHookRecords(routerId),
+    }
+  }
+
+  async setHookEnabled(
+    hookId: string,
+    enabled: boolean
+  ): Promise<{ ok: boolean; error?: string }> {
+    await this.readyPromise
+    const res = this.hookEngine.setHookEnabled(hookId, enabled)
+    if (!res.ok) return res
+    await this.store.setDisabledHookIds(this.hookEngine.getDisabledHookIds())
+    return { ok: true }
+  }
+
   // ---- Panic Hatch / Shutdown Emergency Stop (P1-5) ----
 
   async emergencyStop(): Promise<void> {
     this.hookEngine.clearTimers()
+    if (this.hooksBroadcastTimer) {
+      clearTimeout(this.hooksBroadcastTimer)
+      this.hooksBroadcastTimer = null
+    }
+    this.clearViewerActiveLease()
+    for (const t of this.progressBroadcastTimers.values()) clearTimeout(t)
+    this.progressBroadcastTimers.clear()
+    this.pendingProgressBroadcasts.clear()
     this.externalTriggerQueues.clear()
     this.pendingMailboxWakeups.clear()
 
     const triggers = await this.store.listTriggers().catch(() => [])
     await Promise.allSettled(triggers.map((t) => this.stopTriggerInstance(t.id)))
+    this.progressSnapshots.clear()
+    this.activeTriggersMeta.clear()
 
     const activeRunIds = Array.from(this.activeRunMeta.keys())
     const agentSvc = this.ownerCtx.get('agent')

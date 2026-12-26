@@ -3,6 +3,7 @@ import { Wand2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
 import {
   AgentHomeShell,
   AgentPanel,
+  AgentSettingsPanel,
   DeckHudOverlay,
   FileExplorerWindow,
   FocusBorderOverlay,
@@ -15,6 +16,7 @@ import {
   WindowSwitcherPlugin,
   usePrefersReducedMotion,
   usePresence,
+  type PluginDetailSlotRequest,
 } from '@superagent/builtin-plugins/client'
 import {
   filterNodesForDisplay,
@@ -26,6 +28,7 @@ import type {
   AgentOverlayContext,
   AgentStatusSummary,
   AltTabHookStatus,
+  AppearanceState,
   BundleImportDecision,
   BundleImportPromptRequest,
   DeckState,
@@ -50,6 +53,11 @@ import type {
   WindowSwitcherState,
 } from '@superagent/shared'
 import type { HostRpcService } from './client-kernel'
+import {
+  evaluateBlankDesktopPress,
+  shouldCommitBlankDesktopClick,
+  type BlankDesktopPressState,
+} from './desktop-blank-click'
 import { useCompositorStore } from './compositor/canvas-store'
 import { useShellPluginSlots } from './compositor/shell-slots'
 import { IframeSlot } from './compositor/iframe-slot'
@@ -61,7 +69,11 @@ import { BundleImportModal, PermissionModal } from './compositor/permission-moda
 import { HealthMonitor } from './compositor/health-monitor'
 import { TrialSandboxRunner } from './compositor/trial-sandbox-runner'
 import { RecoveryApp } from './recovery/RecoveryApp'
-import { applyThemeToDocument, themeTokensToCssVars } from './compositor/theme-engine'
+import {
+  applyAppearanceToDocument,
+  applyThemeToDocument,
+  themeTokensToCssVars,
+} from './compositor/theme-engine'
 import { parseWindowHashParams } from './window-hash'
 
 interface DragState {
@@ -87,6 +99,19 @@ interface DragRuntime {
 
 const DRAG_MIN = { x: 8, y: 50, w: 200, h: 150 }
 const SELECTION_GLOW = '0 0 0 7px color-mix(in srgb, var(--desk-accent) 26%, transparent)'
+
+function useAppearanceSync(rpc: HostRpcService, opts?: { scaleRootRem?: boolean }): void {
+  const scaleRootRem = opts?.scaleRootRem
+  useEffect(() => {
+    void rpc
+      .invoke<AppearanceState>('shell.getAppearance')
+      .then((st) => st && applyAppearanceToDocument(st, { scaleRootRem }))
+      .catch(() => undefined)
+    return rpc.on<AppearanceState>('appearance:changed', (st) => {
+      if (st) applyAppearanceToDocument(st, { scaleRootRem })
+    })
+  }, [rpc, scaleRootRem])
+}
 
 function dragRect(d: DragRuntime, dx: number, dy: number): { x: number; y: number; w: number; h: number } {
   return d.mode === 'move'
@@ -135,6 +160,7 @@ function releaseDragStyles(d: DragRuntime): void {
 }
 
 const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  useAppearanceSync(rpc)
   const hashParams = useRef(parseWindowHashParams()).current
   const [displays, setDisplays] = useState<DisplayMetrics[]>([])
   const currentDisplay = displays.length > 0
@@ -172,6 +198,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [deckState, setDeckState] = useState<DeckState | null>(null)
   const [drag, setDrag] = useState<DragState | null>(null)
   const dragRef = useRef<DragRuntime | null>(null)
+  const blankPressRef = useRef<BlankDesktopPressState | null>(null)
+  const lastOverlayClosedAtRef = useRef<number>(0)
+  const lastBlankShowDesktopAtRef = useRef<number>(0)
   const nodeElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const tier2Refs = useRef<Map<string, Tier2SlotHandle>>(new Map())
 
@@ -222,7 +251,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       }),
       rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => setActiveLlm(p)),
       rpc.on<{ view: string | null }>('overlay:view', (ev) => {
-        setOverlayOpen(Boolean(ev.view))
+        const open = Boolean(ev.view)
+        if (!open) lastOverlayClosedAtRef.current = Date.now()
+        setOverlayOpen(open)
       }),
       rpc.on<DeckState>('wm:deck-state', (ds) => {
         if (!ds) return
@@ -416,7 +447,57 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     <div
       className="relative w-full h-full overflow-hidden"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) store.setSelectedNodeId(null)
+        const activeTag = document.activeElement?.tagName
+        const decision = evaluateBlankDesktopPress({
+          button: e.button,
+          isBlankTarget: e.target === e.currentTarget,
+          isDragging: Boolean(dragRef.current),
+          editMode: store.editMode,
+          hasModalOrOverlay: tier2Occluded,
+          now: Date.now(),
+          lastOverlayClosedAt: lastOverlayClosedAtRef.current,
+          inDesktopPhase: Boolean(deckState?.active && deckState.phase === 'desktop'),
+          hadWidgetSelection: Boolean(store.selectedNodeId),
+          hadIframeFocus: activeTag === 'IFRAME',
+        })
+        if (decision.shouldClearSelection) {
+          store.setSelectedNodeId(null)
+        }
+        if (decision.shouldBlurIframe) {
+          ;(document.activeElement as HTMLElement | null)?.blur?.()
+        }
+        blankPressRef.current = decision.trackPress
+          ? {
+              x: e.clientX,
+              y: e.clientY,
+              suppressShowDesktop: decision.suppressShowDesktop,
+            }
+          : null
+      }}
+      onClick={(e) => {
+        const press = blankPressRef.current
+        blankPressRef.current = null
+        const now = Date.now()
+        if (
+          shouldCommitBlankDesktopClick(
+            press,
+            {
+              x: e.clientX,
+              y: e.clientY,
+              isBlankTarget: e.target === e.currentTarget,
+              isDragging: Boolean(dragRef.current),
+            },
+            now,
+            lastBlankShowDesktopAtRef.current
+          )
+        ) {
+          lastBlankShowDesktopAtRef.current = now
+          void rpc
+            .invoke('shell.showDesktop', currentDisplay?.id ?? hashParams.displayId, {
+              source: 'desktop-blank',
+            })
+            .catch(() => undefined)
+        }
       }}
     >
       {slots.isEnabled('wallpaper') && (
@@ -751,6 +832,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [deckModeActive, setDeckModeActive] = useState(false)
   const [explorerOpen, setExplorerOpen] = useState(false)
   const [themePreset, setThemePreset] = useState<ThemePresetId>('neumorph-light')
+  useAppearanceSync(rpc, { scaleRootRem: false })
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
     supported: true,
     attached: true,
@@ -914,9 +996,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
         onOpenSwitcher={() => void rpc.invoke('switcher.open')}
         onOpenAgent={() => void rpc.invoke('shell.toggleOverlay', 'agent')}
-        onOpenAgentSettings={() =>
-          void rpc.invoke('shell.toggleOverlay', 'agent', { initialTab: 'settings' })
-        }
+        onOpenAgentSettings={() => void rpc.invoke('shell.openAgentSettings')}
         onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
         onToggleEditMode={() =>
           void rpc.invoke('shell.toggleEditMode', currentDisplay?.id ?? hashParams.displayId)
@@ -926,7 +1006,9 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer').then((s) => s && setAttachStatus(s))
         }}
         onOpenSystemSettings={() => void rpc.invoke('os.launchApp', 'ms-settings:')}
-        onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
+        onShowDesktop={() =>
+          void rpc.invoke('shell.showDesktop', currentDisplay?.id ?? hashParams.displayId)
+        }
         onOpenHealth={() => void rpc.invoke('shell.openHealth')}
         onRebootHost={() => void rpc.invoke('shell.rebootHost')}
         onQuit={() => void rpc.invoke('shell.quit')}
@@ -936,6 +1018,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 }
 
 const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  useAppearanceSync(rpc)
   const slots = useShellPluginSlots(rpc)
   const hashParams = useRef(parseWindowHashParams()).current
   const myDisplayId = hashParams.displayId
@@ -1367,9 +1450,14 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer')
           }}
           onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
-          onSetTilingMode={() => void rpc.invoke('wm.setMode', 'tiling')}
-          onToggleSplit={() => void rpc.invoke('wm.toggleSplit')}
-          onToggleActiveFloating={() => void rpc.invoke('wm.toggleActiveFloating')}
+          onToggleSplit={
+            wmState?.mode === 'tiling' ? () => void rpc.invoke('wm.toggleSplit') : undefined
+          }
+          onToggleActiveFloating={
+            wmState?.mode === 'tiling'
+              ? () => void rpc.invoke('wm.toggleActiveFloating')
+              : undefined
+          }
           taskbarStatus={taskbarStatus}
           onSetTaskbarMode={(mode) => {
             void rpc.invoke<TaskbarStatus>('os.setTaskbarMode', mode).then((s) => s && setTaskbarStatus(s))
@@ -1418,7 +1506,12 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const hashParams = useRef(parseWindowHashParams()).current
   const myDisplayId = hashParams.displayId
+  const reducedMotion = usePrefersReducedMotion()
+  useAppearanceSync(rpc)
   const [context, setContext] = useState<AgentOverlayContext | null>(null)
+  const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
+  const [pluginsLoaded, setPluginsLoaded] = useState(false)
+  const [themeTokens, setThemeTokens] = useState<ThemeTokens | null>(null)
   const [deckState, setDeckState] = useState<DeckState>({
     displayId: myDisplayId ?? 'primary',
     active: true,
@@ -1434,8 +1527,20 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   useEffect(() => {
     void rpc
       .invoke<{ theme?: ThemeTokens }>('scene.load')
-      .then((s) => s?.theme && applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false }))
+      .then((s) => {
+        if (!s?.theme) return
+        const resolved = resolveShellChromeTheme(s.theme)
+        setThemeTokens(resolved)
+        applyThemeToDocument(resolved, { animate: false })
+      })
       .catch(() => undefined)
+    void rpc
+      .invoke<PluginRuntimeState[]>('sandbox.listPlugins')
+      .then((list) => {
+        if (Array.isArray(list)) setPlugins(list)
+      })
+      .catch(() => undefined)
+      .finally(() => setPluginsLoaded(true))
     void rpc
       .invoke<DeckState>('wm.getDeckState', myDisplayId)
       .then((ds) => {
@@ -1449,7 +1554,15 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .catch(() => undefined)
 
     const unsubs = [
-      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(resolveShellChromeTheme(t))),
+      rpc.on<ThemeTokens>('theme:changed', (t) => {
+        const resolved = resolveShellChromeTheme(t)
+        setThemeTokens(resolved)
+        applyThemeToDocument(resolved)
+      }),
+      rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => {
+        if (Array.isArray(list)) setPlugins(list)
+        setPluginsLoaded(true)
+      }),
       rpc.on<DeckState>('wm:deck-state', (ds) => {
         if (!ds) return
         if (myDisplayId && ds.displayId && ds.displayId !== myDisplayId) return
@@ -1476,6 +1589,50 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   }, [rpc, myDisplayId])
 
+  const renderPluginDetailSlot = useCallback(
+    (req: PluginDetailSlotRequest) => {
+      if (!pluginsLoaded || !themeTokens) return null
+      const plugin = plugins.find((p) => p.manifest.id === req.pluginId)
+      if (!plugin || !plugin.enabled || plugin.status === 'error' || plugin.status === 'circuit-broken') {
+        return (
+          <div className="text-[11px] pt-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
+            插件详情视图已降级：插件未启用或不可用
+          </div>
+        )
+      }
+      const declaredView = plugin.manifest.routerDetailViews?.find((v) => v.id === req.viewId)
+      if (!declaredView) {
+        return (
+          <div className="text-[11px] pt-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
+            {`插件详情视图已降级：插件未声明视图 ${req.viewId}`}
+          </div>
+        )
+      }
+      return (
+        <IframeSlot
+          key={`${plugin.manifest.id}:${plugin.bundleNonce}:${req.viewId}:${req.triggerId}:${req.itemId ?? ''}`}
+          plugin={plugin}
+          mode="router-detail"
+          queryParams={{ routerDetailView: req.viewId }}
+          props={{
+            ...(req.customProps ?? {}),
+            routerId: req.routerId,
+            triggerId: req.triggerId,
+            itemId: req.itemId,
+            snapshot: req.snapshot,
+          }}
+          theme={themeTokens}
+          rpc={rpc}
+          onDetailError={(msg) => req.onError?.(msg)}
+          onAiRepair={() => undefined}
+          onRestart={() => undefined}
+          onDestroy={() => undefined}
+        />
+      )
+    },
+    [plugins, pluginsLoaded, themeTokens, rpc]
+  )
+
   const enterDir = deckState.pagerSide === 'left' ? 'l' : 'r'
 
   return (
@@ -1484,8 +1641,10 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       displayId={myDisplayId}
       deckState={deckState}
       initialContext={context}
+      reducedMotion={reducedMotion}
       onSwitchToDeck={() => void rpc.invoke('wm.deckNavigate', enterDir, myDisplayId)}
       onFocusHome={() => void rpc.invoke('wm.deckFocusHome', myDisplayId)}
+      renderPluginDetailSlot={renderPluginDetailSlot}
     />
   )
 }
@@ -1495,6 +1654,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
  * 因此文件浏览器的极简扁平外观会随主题（浅色 / 深色）自动切换。
  */
 const ExplorerApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  useAppearanceSync(rpc)
   const [themeReady, setThemeReady] = useState(false)
 
   useEffect(() => {
@@ -1527,10 +1687,63 @@ const ExplorerApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   return themeReady ? <FileExplorerWindow rpc={rpc} /> : null
 }
 
+const AgentSettingsApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const hashParams = useRef(parseWindowHashParams()).current
+  const [ready, setReady] = useState(false)
+
+  useEffect(() => {
+    let settled = false
+    const settle = () => {
+      if (settled) return
+      settled = true
+      setReady(true)
+    }
+    const timer = window.setTimeout(settle, 400)
+    void Promise.all([
+      rpc
+        .invoke<{ theme?: ThemeTokens }>('scene.load')
+        .then((s) => {
+          if (s?.theme) applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false })
+        })
+        .catch(() => undefined),
+      rpc
+        .invoke<AppearanceState>('shell.getAppearance')
+        .then((st) => {
+          if (st) applyAppearanceToDocument(st)
+        })
+        .catch(() => undefined),
+    ]).finally(settle)
+
+    const unsubs = [
+      rpc.on<ThemeTokens>('theme:changed', (t) => {
+        if (t) applyThemeToDocument(resolveShellChromeTheme(t))
+      }),
+      rpc.on<AppearanceState>('appearance:changed', (st) => {
+        if (st) applyAppearanceToDocument(st)
+      }),
+    ]
+    return () => {
+      window.clearTimeout(timer)
+      for (const u of unsubs) u()
+    }
+  }, [rpc])
+
+  if (!ready) return null
+  return (
+    <AgentSettingsPanel
+      rpc={rpc}
+      initialTab={hashParams.tab ?? 'appearance'}
+      onClose={() => void rpc.invoke('shell.closeAgentSettings')}
+      onMinimize={() => void rpc.invoke('shell.minimizeAgentSettings')}
+    />
+  )
+}
+
 export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   if (rpc.role === 'topbar') return <TopBarApp rpc={rpc} />
   if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
   if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
+  if (rpc.role === 'agent-settings') return <AgentSettingsApp rpc={rpc} />
   if (rpc.role === 'explorer') return <ExplorerApp rpc={rpc} />
   if (rpc.role === 'edge-dock') return <EdgeDockApp rpc={rpc} />
   if (rpc.role === 'parked-window') return <ParkedWindowApp rpc={rpc} />

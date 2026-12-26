@@ -5,12 +5,13 @@ import {
   DECK_PARKED_OUTER_PAD_DIP,
   DECK_PARKED_PREVIEW_INSET_DIP,
   resolveShellChromeTheme,
+  type AppearanceState,
   type DeckParkedWindowInfo,
   type DeckState,
   type ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { applyThemeToDocument } from './theme-engine'
+import { applyAppearanceToDocument, applyThemeToDocument } from './theme-engine'
 
 interface ParkedPreviewState {
   displayId: string
@@ -46,6 +47,11 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .then((s) => s?.theme && applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false }))
       .catch(() => undefined)
 
+    void rpc
+      .invoke<AppearanceState>('shell.getAppearance')
+      .then((st) => st && applyAppearanceToDocument(st, { scaleRootRem: false }))
+      .catch(() => undefined)
+
     if (params.hwnd) {
       void rpc
         .invoke<DeckState>('wm.getDeckState', params.displayId)
@@ -72,6 +78,9 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(resolveShellChromeTheme(t))),
+      rpc.on<AppearanceState>('appearance:changed', (st) => {
+        if (st) applyAppearanceToDocument(st, { scaleRootRem: false })
+      }),
       rpc.on<ParkedPreviewState>('parked:state', (next) => {
         if (!next) return
         if (params.hwnd && next.hwnd !== params.hwnd) return

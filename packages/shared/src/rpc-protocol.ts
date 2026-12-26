@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifest'
-import type { LayoutMode, SimpleRect, SnapZone, ThemeTokens } from './scene-schema'
+import type { AppearanceConfig, LayoutMode, SimpleRect, SnapZone, ThemeTokens } from './scene-schema'
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
@@ -12,9 +12,10 @@ import type {
   SandboxTriggerCommand,
   SandboxTriggerCommandResult,
   TriggerInstanceConfig,
+  TriggerProgressSnapshot,
 } from './router'
 
-export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'explorer' | 'edge-dock' | 'parked-window'
+export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'agent-settings' | 'explorer' | 'edge-dock' | 'parked-window'
 
 export interface RpcRequest {
   id: string
@@ -87,6 +88,10 @@ export interface SandboxBridge {
     emitTrigger(
       payload: SandboxEmitTriggerInput
     ): Promise<{ ok: boolean; eventId?: string; dropped?: boolean; error?: string }>
+    reportTriggerProgress(
+      triggerId: string,
+      snapshot: Omit<TriggerProgressSnapshot, 'triggerId'>
+    ): Promise<{ ok: boolean; error?: string }>
     replyTriggerCommand(reqId: string, result: SandboxTriggerCommandResult): Promise<boolean>
     onTriggerCommand(handler: (cmd: SandboxTriggerCommand) => void): () => void
     listTriggers(): Promise<TriggerInstanceConfig[]>
@@ -678,6 +683,7 @@ export interface DeskBundleConfig {
   winDTakeover?: boolean
   taskbarMode?: TaskbarMode
   monitors?: Partial<MonitorsConfig>
+  appearance?: Partial<AppearanceConfig>
   agent?: Partial<AgentConfig>
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown> }>
 }
@@ -695,6 +701,7 @@ export interface DeskPatchConfig {
   activeLlmProvider?: string
   llmProviders?: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   monitors?: Partial<MonitorsConfig>
+  appearance?: Partial<AppearanceConfig>
   agent?: Partial<AgentConfig>
   plugins?: Record<string, { enabled?: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }
@@ -713,6 +720,7 @@ export interface MergedDeskConfig {
   activeLlmProvider: string
   llmProviders: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   monitors: MonitorsConfig
+  appearance: AppearanceConfig
   agent: AgentConfig
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }

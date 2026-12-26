@@ -180,6 +180,16 @@ const sandboxBridge: SandboxBridge = {
   },
   router: {
     emitTrigger: (payload: SandboxEmitTriggerInput) => call('router.emitTrigger', payload),
+    reportTriggerProgress: async (triggerId: string, snapshot: unknown) => {
+      try {
+        return (await call('router.reportTriggerProgress', triggerId, snapshot)) as {
+          ok: boolean
+          error?: string
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    },
     replyTriggerCommand: (reqId: string, result: SandboxTriggerCommandResult) =>
       call('router.replyTriggerCommand', reqId, result),
     onTriggerCommand: (handler: (cmd: SandboxTriggerCommand) => void) => {

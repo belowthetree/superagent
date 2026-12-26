@@ -55,6 +55,7 @@ export interface ExecuteWorkerCodeOptions {
   format?: 'script' | 'cjs'
   emitBus: (topic: string, payload: unknown) => void
   emitTrigger?: (payload: unknown) => void
+  reportTriggerProgress?: (triggerId: string, snapshot: unknown) => void
   replyTriggerCommand?: (reqId: string, result: unknown) => void
   fetchFn?: typeof globalThis.fetch
   timeoutMs?: number
@@ -86,6 +87,7 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
     format = 'script',
     emitBus,
     emitTrigger,
+    reportTriggerProgress,
     replyTriggerCommand,
     fetchFn = globalThis.fetch,
     timeoutMs = 2000,
@@ -121,6 +123,13 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
             throw wrapErr(err);
           }
         };
+        const vmReportTriggerProgress = (triggerId, snapshot) => {
+          try {
+            return host.reportTriggerProgress(String(triggerId || ''), snapshot);
+          } catch (err) {
+            throw wrapErr(err);
+          }
+        };
         const vmReplyTriggerCommand = (reqId, result) => {
           try {
             return host.replyTriggerCommand(String(reqId || ''), result);
@@ -136,6 +145,12 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
         const dispatchTriggerCommand = (rawJson) => {
           const cmd = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
           const reqId = cmd && typeof cmd.reqId === 'string' ? cmd.reqId : '';
+          if (triggerHandlers.size === 0) {
+            if (reqId) {
+              vmReplyTriggerCommand(reqId, { ok: false, error: 'UNHANDLED' });
+            }
+            return;
+          }
           for (const h of triggerHandlers) {
             try {
               const maybePromise = h(cmd);
@@ -248,6 +263,7 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
           pluginId: host.pluginId,
           emitBus: vmEmitBus,
           emitTrigger: vmEmitTrigger,
+          reportTriggerProgress: vmReportTriggerProgress,
           replyTriggerCommand: vmReplyTriggerCommand,
           onTriggerCommand: vmOnTriggerCommand,
         };
@@ -276,6 +292,7 @@ export function executeWorkerCode(options: ExecuteWorkerCodeOptions): ExecuteWor
       isCjs,
       emitBus,
       emitTrigger: emitTrigger ?? (() => undefined),
+      reportTriggerProgress: reportTriggerProgress ?? (() => undefined),
       replyTriggerCommand: replyTriggerCommand ?? (() => undefined),
       fetch: (
         url: string,
@@ -419,6 +436,9 @@ if (port) {
           },
           emitTrigger(payload: unknown) {
             port.postMessage({ type: 'router:emitTrigger', payload })
+          },
+          reportTriggerProgress(triggerId: string, snapshot: unknown) {
+            port.postMessage({ type: 'router:reportTriggerProgress', triggerId, snapshot })
           },
           replyTriggerCommand(reqId: string, result: unknown) {
             port.postMessage({ type: 'router:replyTriggerCommand', reqId, result })

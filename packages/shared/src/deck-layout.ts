@@ -2,7 +2,11 @@ import type { SimpleRect } from './scene-schema'
 
 export type DeckPagerSide = 'right' | 'left'
 
-export type DeckPhase = 'home' | 'deck' | 'expanded' | 'desktop'
+export type DeckPhase = 'home' | 'router-viewer' | 'deck' | 'expanded' | 'desktop'
+
+export function isHomeContainerPhase(phase: DeckPhase): boolean {
+  return phase === 'home' || phase === 'router-viewer'
+}
 
 export type DeckExpandedArrowBehavior = 'restore-and-step' | 'restore-only'
 
@@ -447,7 +451,7 @@ export function reduceDeckNavigation(
 ): DeckNavResult {
   const cfg = normalizeDeckConfig(rawConfig)
   const hasHome = options?.hasHome !== false
-  const phase: DeckPhase = !hasHome && input.phase === 'home' ? 'deck' : input.phase
+  const phase: DeckPhase = !hasHome && isHomeContainerPhase(input.phase) ? 'deck' : input.phase
   const { enterDir, returnDir } = getDeckDirections(cfg.pagerSide)
   const count = input.pageOrder.length
   const safeActive = count > 0 ? clamp(input.activeIndex, 0, count - 1) : 0
@@ -514,7 +518,7 @@ export function reduceDeckNavigation(
   }
 
   if (action.type === 'reorder') {
-    if (phase === 'home' || phase === 'desktop' || count === 0) {
+    if (isHomeContainerPhase(phase) || phase === 'desktop' || count === 0) {
       return { ...input, phase, activeIndex: safeActive, lastActiveIndex: safeLast, changed: false }
     }
     const delta = action.dir === enterDir ? 1 : -1
@@ -564,6 +568,38 @@ export function reduceDeckNavigation(
         pageOrder: [...input.pageOrder],
         activeIndex: targetIdx,
         lastActiveIndex: targetIdx,
+        changed: true,
+      }
+    }
+    if (stepBackward) {
+      if (hasHome) {
+        return {
+          phase: 'router-viewer',
+          pageOrder: [...input.pageOrder],
+          activeIndex: safeActive,
+          lastActiveIndex: safeLast,
+          changed: true,
+        }
+      }
+      return {
+        ...input,
+        phase,
+        activeIndex: safeActive,
+        lastActiveIndex: safeLast,
+        changed: false,
+        hitEdge: action.dir,
+      }
+    }
+    return { ...input, phase, activeIndex: safeActive, lastActiveIndex: safeLast, changed: false }
+  }
+
+  if (phase === 'router-viewer') {
+    if (stepForward) {
+      return {
+        phase: 'home',
+        pageOrder: [...input.pageOrder],
+        activeIndex: safeActive,
+        lastActiveIndex: safeLast,
         changed: true,
       }
     }

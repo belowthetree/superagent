@@ -10,6 +10,7 @@ import {
   DEFAULT_SCENE_GRAPH,
   SceneGraphSchema,
   isValidPluginId,
+  normalizeAppearanceConfig,
   normalizeDeckConfig,
   type AgentConfig,
   type DeskBundleConfig,
@@ -323,6 +324,10 @@ export class ConfigPatchService extends Service {
       activeLlmProvider: patch.activeLlmProvider ?? 'mock-demo',
       llmProviders,
       monitors,
+      appearance: normalizeAppearanceConfig({
+        ...(bundle.appearance ?? {}),
+        ...(patch.appearance ?? {}),
+      }),
       agent,
       plugins: pluginsMerged,
     }

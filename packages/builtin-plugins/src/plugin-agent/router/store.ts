@@ -69,6 +69,7 @@ export class RouterStore {
   readonly triggersPath: string
   readonly triggerStatePath: string
   readonly dispatchesPath: string
+  readonly hooksPath: string
 
   private writeTail: Promise<unknown> = Promise.resolve()
   private routersCache: RouterAgentConfig[] = []
@@ -76,6 +77,7 @@ export class RouterStore {
   private triggerStateCache: Record<string, Record<string, unknown>> = {}
   private dispatchesCache: AgentCommEnvelope[] = []
   private mailboxCache: RouterMailboxMessage[] = []
+  private disabledHookIdsCache: string[] = []
   private initialized = false
   private reconciledCount = 0
 
@@ -85,6 +87,7 @@ export class RouterStore {
     this.triggersPath = path.join(this.agentDir, 'triggers.json')
     this.triggerStatePath = path.join(this.agentDir, 'trigger-state.json')
     this.dispatchesPath = path.join(this.agentDir, 'router-dispatches.json')
+    this.hooksPath = path.join(this.agentDir, 'router-hooks.json')
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -186,6 +189,13 @@ export class RouterStore {
       if (reconciled > 0 || trimmed) {
         await this.persistDispatchesUnlocked()
       }
+
+      const hooksFile = await this.readJson<{ disabledHookIds?: string[] }>(this.hooksPath, {
+        disabledHookIds: [],
+      })
+      this.disabledHookIdsCache = Array.isArray(hooksFile?.disabledHookIds)
+        ? Array.from(new Set(hooksFile.disabledHookIds.filter((x) => typeof x === 'string' && x.trim())))
+        : []
 
       this.initialized = true
       return { reconciledOrphans: reconciled }
@@ -528,6 +538,22 @@ export class RouterStore {
       }
       if (count > 0) await this.persistDispatchesUnlocked()
       return count
+    })
+  }
+
+  async getDisabledHookIds(): Promise<string[]> {
+    await this.init()
+    return [...this.disabledHookIdsCache]
+  }
+
+  async setDisabledHookIds(ids: string[]): Promise<void> {
+    await this.init()
+    await this.enqueue(async () => {
+      this.disabledHookIdsCache = Array.from(new Set(ids.filter((x) => x.trim().length > 0)))
+      await writeAtomic(
+        this.hooksPath,
+        JSON.stringify({ disabledHookIds: this.disabledHookIdsCache }, null, 2)
+      )
     })
   }
 }

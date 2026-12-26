@@ -150,6 +150,22 @@ export interface PluginRouterTriggerDeclaration {
   payloadSchema?: Record<string, unknown>
 }
 
+export const PluginRouterDetailViewDeclarationSchema = z.object({
+  id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, 'Detail view id must be alphanumeric with ._-'),
+  target: z.enum(['trigger', 'hook', 'workspace', 'router']),
+  providerTypes: z.array(z.string().min(1)).optional(),
+  title: z.string().min(1).max(80),
+  defaultHeightDip: z.number().int().min(120).max(720).optional(),
+})
+
+export interface PluginRouterDetailViewDeclaration {
+  id: string
+  target: 'trigger' | 'hook' | 'workspace' | 'router'
+  providerTypes?: string[]
+  title: string
+  defaultHeightDip?: number
+}
+
 export const DeskPluginManifestSchema = z.object({
   id: z.string().regex(PLUGIN_ID_REGEX, 'Plugin id must match /^[a-z0-9][a-z0-9._-]{1,63}$/'),
   name: z.string().min(1).max(80),
@@ -172,6 +188,7 @@ export const DeskPluginManifestSchema = z.object({
   nativeAddons: z.array(NativeAddonDeclarationSchema).optional(),
   agentTools: z.array(PluginAgentToolDeclarationSchema).optional(),
   routerTriggers: z.array(PluginRouterTriggerDeclarationSchema).optional(),
+  routerDetailViews: z.array(PluginRouterDetailViewDeclarationSchema).optional(),
 })
 
 export interface DeskPluginManifest {
@@ -204,6 +221,7 @@ export interface DeskPluginManifest {
   nativeAddons?: NativeAddonDeclaration[]
   agentTools?: PluginAgentToolDeclaration[]
   routerTriggers?: PluginRouterTriggerDeclaration[]
+  routerDetailViews?: PluginRouterDetailViewDeclaration[]
 }
 
 export function extractDefaultProps(schema?: Record<string, PropSchemaField>): Record<string, unknown> {

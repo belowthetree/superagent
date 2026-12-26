@@ -11,6 +11,7 @@ import {
   globalShortcut,
   ipcMain,
   nativeImage,
+  nativeTheme,
   protocol,
   screen,
   shell,
@@ -18,19 +19,25 @@ import {
 } from 'electron'
 import { Context } from '@deepseek-ai/cordis'
 import {
+  DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_HOST_VERSION,
   DEFAULT_MONITORS_CONFIG,
   HOST_SDK_PROTOCOL_VERSION,
   THEME_PRESETS,
   computeDisplayWorkAreaPx,
+  isDarkThemePreset,
   isDisplayManaged,
+  normalizeAppearanceConfig,
   resolveDisplayTopbarMode,
+  resolveThemePresetForMode,
   type ActiveOverlayTarget,
   type AgentOverlayContext,
+  type AgentSettingsTab,
+  type AppearanceConfig,
+  type AppearanceState,
   type DeckState,
   type DesktopLayerMode,
   type DisplayMetrics,
-  type LayoutMode,
   type MonitorsConfig,
   type PluginRect,
   type RecoverySnapshot,
@@ -139,6 +146,8 @@ const displayShellSnapshots = new Map<string, DisplayShellSnapshot>()
 let monitorsConfig: MonitorsConfig = { ...DEFAULT_MONITORS_CONFIG, perMonitor: {} }
 
 let recoveryWindow: BrowserWindow | null = null
+let agentSettingsWindow: BrowserWindow | null = null
+let pendingAgentSettingsTab: AgentSettingsTab | null = null
 let explorerWindow: BrowserWindow | null = null
 let explorerDisplayId: string | null = null
 let explorerCloseTimer: NodeJS.Timeout | null = null
@@ -158,10 +167,13 @@ let displayReconcileTimer: NodeJS.Timeout | null = null
 let heartbeatReceived = false
 let panicActive = false
 let currentTheme: ThemeTokens = THEME_PRESETS['neumorph-light']
+let currentAppearance: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG }
+let nativeThemeListenerAttached = false
 let occupiedRects: Array<{ id: string; rect: PluginRect }> = []
 let lastRecoverySnapshot: RecoverySnapshot | null = null
 let activeOverlayDisplayId: string | null = null
 let activeOverlayView: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null = null
+let lastOutsideDismissAt = 0
 let activeOverlayContext: AgentOverlayContext | null = null
 let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
@@ -378,6 +390,7 @@ function loadWindowUrl(
     | 'overlay'
     | 'recovery'
     | 'agent-home'
+    | 'agent-settings'
     | 'explorer'
     | 'edge-dock'
     | 'parked-window',
@@ -406,6 +419,7 @@ function getAllWindows(): BrowserWindow[] {
     }
   }
   if (explorerWindow && !explorerWindow.isDestroyed()) out.push(explorerWindow)
+  if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) out.push(agentSettingsWindow)
   for (const dockWin of hostCtx?.get('edgeDock')?.getWindows() ?? []) {
     if (!dockWin.isDestroyed()) out.push(dockWin)
   }
@@ -1153,6 +1167,20 @@ function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
   bundle.agentHomeWaDip = waDip
   bundle.agentHomeBoundsMode = 'full'
 
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url).catch(() => undefined)
+    }
+    return { action: 'deny' }
+  })
+  win.webContents.on('will-navigate', (ev, url) => {
+    if (url === win.webContents.getURL()) return
+    ev.preventDefault()
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url).catch(() => undefined)
+    }
+  })
+
   win.on('closed', () => {
     if (bundle.agentHomeWindow === win) {
       bundle.agentHomeWindow = null
@@ -1250,7 +1278,7 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
   bundle.agentHomeWaDip = waDip
   deckState.workAreaDip = waDip
 
-  if (deckState.phase === 'home') {
+  if (deckState.phase === 'home' || deckState.phase === 'router-viewer') {
     if (bundle.agentHomeSlideTimer) {
       clearTimeout(bundle.agentHomeSlideTimer)
       bundle.agentHomeSlideTimer = null
@@ -1260,7 +1288,7 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
     const wasFullAndVisible = bundle.agentHomeBoundsMode === 'full' && win.isVisible()
     win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
     bundle.agentHomeBoundsMode = 'full'
-    // 仅在真正切入 home 阶段（或窗口尚未显示）且文件浏览器未打开时抬升并聚焦，
+    // 仅在真正切入 home / router-viewer 阶段（或窗口尚未显示）且文件浏览器未打开时抬升并聚焦，
     // 防止后台窗口关闭/配置同步等被动 relayout 压住 Win+E 文件牌堆或外部浮动窗口。
     if (!wasFullAndVisible && !isExplorerDeckOpen()) {
       hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
@@ -1534,6 +1562,7 @@ function closeExplorerDeck(opts?: { immediate?: boolean; restoreFocus?: boolean 
   }
   if (explorerClosing) return
   explorerClosing = true
+  lastOutsideDismissAt = Date.now()
   hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
     open: false,
     displayId: null,
@@ -1626,6 +1655,7 @@ function toggleOverlayView(
   if (panicActive) return
   if (view === null) {
     const prevDisplayId = activeOverlayDisplayId
+    if (activeOverlayView !== null) lastOutsideDismissAt = Date.now()
     activeOverlayView = null
     activeOverlayContext = null
     if (prevDisplayId) {
@@ -1651,6 +1681,13 @@ function toggleOverlayView(
   if (!isOverlayViewAllowed(view)) return
   hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: true })
   const targetId = resolveActiveOverlayDisplayId()
+  if (view === 'agent') {
+    const normalizedCtx = normalizeOverlayContext(targetOrContext)
+    if (normalizedCtx?.initialTab === 'settings') {
+      openAgentSettingsWindow({ tab: normalizedCtx.initialSettingsTab })
+      return
+    }
+  }
   if (view === 'agent' && !isSmokeTest) {
     if (explorerWindow && !explorerWindow.isDestroyed()) {
       closeExplorerDeck({ immediate: true, restoreFocus: false })
@@ -1716,16 +1753,20 @@ const OUTSIDE_CLICK_CLOSABLE_VIEWS = new Set(['launcher', 'agent', 'health'])
  */
 function handleOverlayOutsideClick(): void {
   if (!activeOverlayView) {
-    hostCtx?.get('edgeDock')?.handleOutsideClick()
+    if (hostCtx?.get('edgeDock')?.handleOutsideClick()) {
+      lastOutsideDismissAt = Date.now()
+    }
     return
   }
   const bundle = shellBundles.get(activeOverlayDisplayId ?? '')
   if (!bundle?.overlayInteractive) return
   if (activeOverlayView === 'switcher') {
+    lastOutsideDismissAt = Date.now()
     hostCtx?.get('switcher')?.cancel()
     return
   }
   if (!OUTSIDE_CLICK_CLOSABLE_VIEWS.has(activeOverlayView)) return
+  lastOutsideDismissAt = Date.now()
   toggleOverlayView(null)
 }
 
@@ -1948,6 +1989,151 @@ function initializeDisplayShells(): void {
   hostCtx?.get('edgeDock')?.reconcile()
 }
 
+function buildAppearanceState(): AppearanceState {
+  const systemDark = Boolean(nativeTheme.shouldUseDarkColors)
+  const effectiveTheme: 'light' | 'dark' =
+    currentAppearance.themeMode === 'system'
+      ? systemDark
+        ? 'dark'
+        : 'light'
+      : currentAppearance.themeMode
+  return {
+    ...currentAppearance,
+    systemDark,
+    effectiveTheme,
+  }
+}
+
+async function applyAppearanceTheme(
+  nextAppearance: AppearanceConfig,
+  opts?: { persistScene?: boolean; broadcastTheme?: boolean }
+): Promise<void> {
+  const systemDark = Boolean(nativeTheme.shouldUseDarkColors)
+  const targetPreset = resolveThemePresetForMode(
+    nextAppearance.themeMode,
+    systemDark,
+    currentTheme.presetId
+  )
+  const presetChanged = targetPreset !== currentTheme.presetId
+  currentTheme = { ...THEME_PRESETS[targetPreset] }
+
+  if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
+    agentSettingsWindow.setBackgroundColor(isDarkThemePreset(targetPreset) ? '#1b1c22' : '#ffffff')
+  }
+
+  if (opts?.persistScene && presetChanged) {
+    const cfg = hostCtx?.get('configPatch')
+    if (cfg) {
+      const scene = await cfg.loadScene().catch(() => null)
+      if (scene) {
+        await cfg.saveScene({ ...scene, theme: currentTheme }).catch(() => undefined)
+      }
+    }
+  }
+
+  if (opts?.broadcastTheme) {
+    hostCtx?.emit('theme:changed', currentTheme)
+    hostCtx?.get('sandboxHost')?.broadcastThemeToTier2(currentTheme)
+    hostCtx?.get('gateway')?.broadcast('theme:changed', currentTheme)
+  }
+}
+
+function destroyAgentSettingsWindow(): void {
+  const win = agentSettingsWindow
+  agentSettingsWindow = null
+  pendingAgentSettingsTab = null
+  if (win && !win.isDestroyed()) {
+    win.destroy()
+  }
+}
+
+function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
+  if (panicActive || isSmokeTest || isLivenessTest) return
+  if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
+    if (agentSettingsWindow.isMinimized()) agentSettingsWindow.restore()
+    hostCtx?.get('osBridge')?.raiseWindowNonTopmost(agentSettingsWindow)
+    agentSettingsWindow.show()
+    agentSettingsWindow.focus()
+    if (!agentSettingsWindow.webContents.isDestroyed()) {
+      agentSettingsWindow.webContents.focus()
+    }
+    if (opts?.tab) {
+      sendToWindow(agentSettingsWindow, 'agent-settings:select-tab', { tab: opts.tab })
+    }
+    return
+  }
+
+  const targetId = resolveActiveOverlayDisplayId()
+  const wa = getWorkAreaDip(targetId)
+  const width = Math.min(980, Math.max(740, wa.w - 80))
+  const height = Math.min(720, Math.max(540, wa.h - 80))
+  const x = Math.round(wa.x + (wa.w - width) / 2)
+  const y = Math.round(wa.y + (wa.h - height) / 2)
+
+  pendingAgentSettingsTab = opts?.tab ?? null
+  const isDark = isDarkThemePreset(currentTheme.presetId)
+  const win = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    minWidth: 680,
+    minHeight: 480,
+    frame: false,
+    transparent: false,
+    resizable: true,
+    movable: true,
+    minimizable: true,
+    maximizable: true,
+    skipTaskbar: false,
+    alwaysOnTop: false,
+    show: false,
+    title: '智体设置',
+    icon: appIconPath,
+    backgroundColor: isDark ? '#1b1c22' : '#ffffff',
+    webPreferences: {
+      preload: shellPreloadPath,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      backgroundThrottling: !isSmokeTest,
+    },
+  })
+  win.setMenu(null)
+  win.setMenuBarVisibility(false)
+  agentSettingsWindow = win
+
+  let shown = false
+  const showOnce = () => {
+    if (shown || win.isDestroyed() || agentSettingsWindow !== win || panicActive) return
+    shown = true
+    win.show()
+    win.focus()
+    if (!win.webContents.isDestroyed()) win.webContents.focus()
+  }
+  const fallbackTimer = setTimeout(showOnce, 450)
+  win.once('ready-to-show', () => {
+    clearTimeout(fallbackTimer)
+    showOnce()
+  })
+  win.webContents.on('did-finish-load', () => {
+    if (pendingAgentSettingsTab && agentSettingsWindow === win && !win.isDestroyed()) {
+      const tab = pendingAgentSettingsTab
+      pendingAgentSettingsTab = null
+      sendToWindow(win, 'agent-settings:select-tab', { tab })
+    }
+  })
+  win.on('closed', () => {
+    clearTimeout(fallbackTimer)
+    if (agentSettingsWindow === win) {
+      agentSettingsWindow = null
+      pendingAgentSettingsTab = null
+    }
+  })
+
+  loadWindowUrl(win, 'agent-settings', opts?.tab ? { tab: opts.tab } : undefined)
+}
+
 function openRecoveryWindow(snapshot?: RecoverySnapshot): void {
   if (snapshot) lastRecoverySnapshot = snapshot
   if (recoveryWindow && !recoveryWindow.isDestroyed()) {
@@ -2036,6 +2222,7 @@ function activatePanicHatch(): void {
     hostCtx?.get('edgeDock')?.suspendForPanic()
     parkedWindowManager.suspendForPanic()
     destroyExplorerWindowNow()
+    destroyAgentSettingsWindow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
         osb?.detachFromDesktop(bundle.desktopWindow)
@@ -2087,6 +2274,7 @@ function performFullShutdownCleanup(): void {
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()
     destroyExplorerWindowNow()
+    destroyAgentSettingsWindow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
         osb?.detachFromDesktop(bundle.desktopWindow)
@@ -2103,19 +2291,30 @@ function performFullShutdownCleanup(): void {
   }
 }
 
-function handleShowSuperagentDesktop() {
+function handleShowSuperagentDesktop(
+  displayId?: string,
+  options?: { source?: 'desktop-blank' }
+) {
   if (panicActive) {
+    return { active: false, minimizedCount: 0 }
+  }
+  if (
+    options?.source === 'desktop-blank' &&
+    (activeOverlayView !== null || isExplorerDeckOpen() || Date.now() - lastOutsideDismissAt < 350)
+  ) {
     return { active: false, minimizedCount: 0 }
   }
   const wm = hostCtx?.get('wm')
   const osb = hostCtx?.get('osBridge')
+  wm?.deckBlurParkedFocus(false)
   hostCtx?.get('switcher')?.cancel()
   toggleOverlayView(null)
   hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: false })
   if (explorerWindow && !explorerWindow.isDestroyed()) {
     closeExplorerDeck({ immediate: true, restoreFocus: false })
   }
-  const targetDisplayId = resolveActiveOverlayDisplayId()
+  const targetDisplayId =
+    displayId && shellBundles.has(displayId) ? displayId : resolveActiveOverlayDisplayId()
   const scope = monitorsConfig.showDesktopScope
   const managedDisplays = displayRegistry.list().filter((d) => isDisplayManaged(d, monitorsConfig))
   const allDeckStates = wm?.getAllDeckStates() ?? []
@@ -2160,8 +2359,7 @@ function handleShowSuperagentDesktop() {
     return { active: deckRes.active, minimizedCount: 0 }
   }
   wm?.suppressEventsFor(600)
-  const activeDisplayId =
-    scope === 'active-monitor' ? resolveActiveOverlayDisplayId() : undefined
+  const activeDisplayId = scope === 'active-monitor' ? targetDisplayId : undefined
   const toggleOptions =
     scope === 'active-monitor' && activeDisplayId
       ? { scope, activeDisplayId, excludeHwnds: parkedHwnds }
@@ -2549,7 +2747,35 @@ async function bootHostKernel(): Promise<Context> {
   deps.getOverlayPhysicalBounds = (displayId?: string) =>
     getOverlayPhysicalBounds(osBridge, displayId)
 
-  const mergedInit = await configPatch.getMerged()
+  const [mergedInit, patchInit, sceneInit] = await Promise.all([
+    configPatch.getMerged(),
+    configPatch.getPatch(),
+    configPatch.loadScene(),
+  ])
+  currentTheme = { ...sceneInit.theme }
+  currentAppearance = normalizeAppearanceConfig({
+    ...mergedInit.appearance,
+    ...(patchInit.appearance?.themeMode === undefined
+      ? { themeMode: isDarkThemePreset(sceneInit.theme.presetId) ? 'dark' : 'light' }
+      : {}),
+  })
+  if (currentAppearance.themeMode === 'system') {
+    await applyAppearanceTheme(currentAppearance, { persistScene: true, broadcastTheme: false })
+  }
+  nativeTheme.themeSource = 'system'
+  if (!nativeThemeListenerAttached) {
+    nativeThemeListenerAttached = true
+    nativeTheme.on('updated', () => {
+      if (isQuitting) return
+      if (currentAppearance.themeMode === 'system') {
+        void applyAppearanceTheme(currentAppearance, {
+          persistScene: true,
+          broadcastTheme: true,
+        }).catch(() => undefined)
+      }
+      hostCtx?.get('gateway')?.broadcast('appearance:changed', buildAppearanceState())
+    })
+  }
   shellPluginEnabled = {}
   for (const [id, entry] of Object.entries(mergedInit.plugins ?? {})) {
     shellPluginEnabled[id] = Boolean(entry.enabled)
@@ -2609,10 +2835,63 @@ async function bootHostKernel(): Promise<Context> {
 
   // 内核级壳层协同 RPC
   gateway.expose('shell.syncTheme', (tokens: ThemeTokens) => {
+    const prevDark = isDarkThemePreset(currentTheme.presetId)
+    const nextDark = isDarkThemePreset(tokens.presetId)
     currentTheme = tokens
+    if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
+      agentSettingsWindow.setBackgroundColor(nextDark ? '#1b1c22' : '#ffffff')
+    }
     ctx.emit('theme:changed', tokens)
     sandboxHost.broadcastThemeToTier2(tokens)
     gateway.broadcast('theme:changed', tokens)
+    if (currentAppearance.themeMode === 'system' || nextDark !== prevDark) {
+      const nextAppearance: AppearanceConfig = {
+        ...currentAppearance,
+        themeMode: nextDark ? 'dark' : 'light',
+      }
+      currentAppearance = nextAppearance
+      void configPatch
+        .applyPatch((p) => {
+          p.appearance = nextAppearance
+          return p
+        })
+        .catch(() => undefined)
+      gateway.broadcast('appearance:changed', buildAppearanceState())
+    }
+    return true
+  })
+  gateway.expose('shell.getAppearance', () => buildAppearanceState())
+  gateway.expose('shell.setAppearance', async (patch: Partial<AppearanceConfig>) => {
+    const next = normalizeAppearanceConfig({
+      ...currentAppearance,
+      ...(patch ?? {}),
+    })
+    currentAppearance = next
+    await configPatch.applyPatch((p) => {
+      p.appearance = next
+      return p
+    })
+    if (patch?.themeMode !== undefined) {
+      await applyAppearanceTheme(next, { persistScene: true, broadcastTheme: true })
+    }
+    const state = buildAppearanceState()
+    gateway.broadcast('appearance:changed', state)
+    return state
+  })
+  gateway.expose('shell.openAgentSettings', (opts?: { tab?: AgentSettingsTab }) => {
+    openAgentSettingsWindow(opts)
+    return true
+  })
+  gateway.expose('shell.closeAgentSettings', () => {
+    if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
+      agentSettingsWindow.close()
+    }
+    return true
+  })
+  gateway.expose('shell.minimizeAgentSettings', () => {
+    if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
+      agentSettingsWindow.minimize()
+    }
     return true
   })
   gateway.expose('shell.syncOccupiedRects', (rects: Array<{ id: string; rect: PluginRect }>) => {
@@ -2684,7 +2963,11 @@ async function bootHostKernel(): Promise<Context> {
     exitPanicMode()
     return true
   })
-  gateway.expose('shell.showDesktop', () => handleShowSuperagentDesktop())
+  gateway.expose(
+    'shell.showDesktop',
+    (displayId?: string, options?: { source?: 'desktop-blank' }) =>
+      handleShowSuperagentDesktop(displayId, options)
+  )
   gateway.expose('shell.quit', () => {
     isQuitting = true
     app.quit()
@@ -2957,8 +3240,8 @@ function refreshTrayMenu(): void {
         click: () => toggleExplorerDeck(),
       },
       {
-        label: '智体设置 (提供商 / ACP)',
-        click: () => toggleOverlayView('agent', { initialTab: 'settings' }),
+        label: '智体设置 (外观 / 提供商 / ACP)',
+        click: () => openAgentSettingsWindow(),
       },
       {
         label: '编辑桌面布局 (Alt+E)',
@@ -2966,23 +3249,11 @@ function refreshTrayMenu(): void {
       },
       { type: 'separator' },
       {
-        label: '窗口布局模式',
-        submenu: (
-          [
-            { id: 'agent-deck', label: '智能优先模式 (默认)' },
-            { id: 'tiling', label: 'Dwindle 平铺' },
-            { id: 'free', label: '自由窗口' },
-            { id: 'grid', label: '网格布局' },
-            { id: 'monocle', label: '单窗堆叠' },
-          ] as Array<{ id: LayoutMode; label: string }>
-        ).map((m) => ({
-          label: m.label,
-          type: 'radio' as const,
-          checked: (hostCtx?.get('wm')?.getMode() ?? 'agent-deck') === m.id,
-          click: () => {
-            void hostCtx?.get('wm')?.setMode(m.id)
-          },
-        })),
+        label: '恢复智能优先模式',
+        visible: (hostCtx?.get('wm')?.getMode() ?? 'agent-deck') !== 'agent-deck',
+        click: () => {
+          void hostCtx?.get('wm')?.setMode('agent-deck')
+        },
       },
       {
         label: 'Windows 底栏模式',

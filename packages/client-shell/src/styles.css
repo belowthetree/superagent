@@ -39,6 +39,14 @@
   --desk-shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 2px 8px rgba(15, 23, 42, 0.04);
   --desk-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue",
     "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --desk-font-size: 13px;
+  --desk-font-scale: 1;
+  --desk-fs-xs: calc(10.5px * var(--desk-font-scale, 1));
+  --desk-fs-sm: calc(11.5px * var(--desk-font-scale, 1));
+  --desk-fs-base: calc(12.5px * var(--desk-font-scale, 1));
+  --desk-fs-md: calc(13.5px * var(--desk-font-scale, 1));
+  --desk-fs-lg: calc(15px * var(--desk-font-scale, 1));
+  --desk-fs-code: calc(11.5px * var(--desk-font-scale, 1));
 
   /* 由主题 Token 派生（不持久化）。 */
   --desk-material: none;
@@ -138,6 +146,7 @@ body,
   background: transparent;
   color: var(--desk-text-primary);
   font-family: var(--desk-font-family);
+  font-size: var(--desk-font-size);
   -webkit-font-smoothing: antialiased;
   accent-color: var(--desk-accent);
 }
@@ -597,7 +606,7 @@ body,
     border-radius: var(--desk-radius-sm);
     background: var(--desk-bg-control);
     color: var(--desk-text-primary);
-    font-size: 13px;
+    font-size: var(--desk-font-size);
     outline: none;
   }
   .desk-field::placeholder {
@@ -649,7 +658,7 @@ body,
   /* 窗口标题栏文本。 */
   .desk-title {
     color: var(--desk-text-primary);
-    font-size: 13px;
+    font-size: var(--desk-font-size);
     font-weight: 600;
   }
   .desk-label {

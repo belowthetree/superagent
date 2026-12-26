@@ -1,15 +1,17 @@
-import type { SecondaryTopbarMode } from '@superagent/shared'
+import type { AgentSettingsTab, SecondaryTopbarMode } from '@superagent/shared'
 
 export interface WindowHashParams {
   displayId?: string
   topbarMode?: SecondaryTopbarMode
   pluginId?: string
+  tab?: AgentSettingsTab
 }
 
 /**
  * 宿主所发单窗口 hash 查询参数的轻量解析器，例如：
  * `#desktop?displayId=123`、`#topbar?displayId=123&topbarMode=minimal`、
- * `#overlay?displayId=123`、`#edge-dock?pluginId=foo&displayId=123`。
+ * `#overlay?displayId=123`、`#edge-dock?pluginId=foo&displayId=123`、
+ * `#agent-settings?tab=appearance`。
  */
 export function parseWindowHashParams(
   hash: string = typeof window !== 'undefined' ? window.location.hash : ''
@@ -23,5 +25,14 @@ export function parseWindowHashParams(
   const mode = params.get('topbarMode')
   const topbarMode: SecondaryTopbarMode | undefined =
     mode === 'full' || mode === 'minimal' || mode === 'none' ? mode : undefined
-  return { displayId, topbarMode, pluginId }
+  const rawTab = params.get('tab')
+  const tab: AgentSettingsTab | undefined =
+    rawTab === 'appearance' ||
+    rawTab === 'providers' ||
+    rawTab === 'agents' ||
+    rawTab === 'policy' ||
+    rawTab === 'deck'
+      ? rawTab
+      : undefined
+  return { displayId, topbarMode, pluginId, tab }
 }

@@ -58,6 +58,40 @@ interface SuperagentSDK {
     setAutoHidePaused(paused: boolean): Promise<boolean>;
     onStateChange?(handler: (state: any) => void): () => void;
   };
+  router?: {
+    emitTrigger(payload: {
+      triggerId?: string;
+      providerType: string;
+      eventName: string;
+      summary: string;
+      payload?: Record<string, any>;
+      dedupeKey?: string;
+      workspaceId?: string;
+      routerId?: string;
+    }): Promise<{ ok: boolean; eventId?: string; dropped?: boolean; error?: string }>;
+    reportTriggerProgress(triggerId: string, snapshot: {
+      providerType?: string;
+      overallStatus: 'idle' | 'queued' | 'running' | 'success' | 'warning' | 'failed' | 'cancelled';
+      headline: string;
+      percent?: number;
+      badges?: Array<{ label: string; value: string; tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' }>;
+      items: Array<{
+        id: string;
+        title: string;
+        subtitle?: string;
+        status: 'idle' | 'queued' | 'running' | 'success' | 'warning' | 'failed' | 'cancelled';
+        percent?: number;
+        url?: string;
+        hasLazyDetail?: boolean;
+        updatedAt: number;
+      }>;
+      updatedAt: number;
+    }): Promise<{ ok: boolean; error?: string }>;
+    replyTriggerCommand(reqId: string, result: { ok: boolean; summary?: string; details?: any; error?: string; snapshot?: any; detailBlocks?: any[]; message?: string }): Promise<boolean>;
+    onTriggerCommand(handler: (cmd: { reqId: string; triggerId: string; providerType: string; action: 'start' | 'stop' | 'probe' | 'snapshot' | 'detail' | 'action'; config?: Record<string, any>; events?: string[]; itemId?: string; actionId?: string; actionPayload?: Record<string, any> }) => void): () => void;
+    listTriggers(): Promise<any[]>;
+    getStatus(): Promise<any>;
+  };
 }
 
 // Active CSS Custom Properties (always use these for automatic theme switching):

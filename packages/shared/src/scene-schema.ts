@@ -7,6 +7,58 @@ export type LayoutMode = CanvasLayoutMode | 'agent-deck'
 
 export type ThemePresetId = 'neumorph-light' | 'neumorph-dark' | 'glass-dark' | 'glass-light'
 
+export type ThemeMode = 'light' | 'dark' | 'system'
+
+export interface AppearanceConfig {
+  themeMode: ThemeMode
+  fontSize: number
+}
+
+export interface AppearanceState extends AppearanceConfig {
+  systemDark: boolean
+  effectiveTheme: 'light' | 'dark'
+}
+
+export const APPEARANCE_FONT_SIZE_MIN = 11
+export const APPEARANCE_FONT_SIZE_MAX = 18
+
+export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
+  themeMode: 'light',
+  fontSize: 13,
+}
+
+export function isDarkThemePreset(presetId: ThemePresetId): boolean {
+  return presetId === 'neumorph-dark' || presetId === 'glass-dark'
+}
+
+export function normalizeAppearanceConfig(
+  raw?: Partial<AppearanceConfig> | null
+): AppearanceConfig {
+  const modeRaw = raw?.themeMode
+  const themeMode: ThemeMode =
+    modeRaw === 'light' || modeRaw === 'dark' || modeRaw === 'system'
+      ? modeRaw
+      : DEFAULT_APPEARANCE_CONFIG.themeMode
+  const sizeRaw = raw?.fontSize
+  const fontSize =
+    typeof sizeRaw === 'number' && Number.isFinite(sizeRaw)
+      ? Math.min(APPEARANCE_FONT_SIZE_MAX, Math.max(APPEARANCE_FONT_SIZE_MIN, Math.round(sizeRaw)))
+      : DEFAULT_APPEARANCE_CONFIG.fontSize
+  return { themeMode, fontSize }
+}
+
+export function resolveThemePresetForMode(
+  mode: ThemeMode,
+  systemPrefersDark: boolean,
+  currentPreset?: ThemePresetId
+): ThemePresetId {
+  const wantDark = mode === 'dark' || (mode === 'system' && systemPrefersDark)
+  if (currentPreset === 'glass-light' || currentPreset === 'glass-dark') {
+    return wantDark ? 'glass-dark' : 'glass-light'
+  }
+  return wantDark ? 'neumorph-dark' : 'neumorph-light'
+}
+
 export interface ThemeTokens {
   presetId: ThemePresetId
   '--desk-bg-wallpaper': string

@@ -1,4 +1,5 @@
-import type { ThemeTokens } from '@superagent/shared'
+import type { AppearanceConfig, ThemeTokens } from '@superagent/shared'
+import { APPEARANCE_FONT_SIZE_MAX, APPEARANCE_FONT_SIZE_MIN } from '@superagent/shared'
 
 type ThemeListener = (tokens: ThemeTokens) => void
 
@@ -93,5 +94,22 @@ export function subscribeThemeBroadcast(fn: ThemeListener): () => void {
   listeners.add(fn)
   return () => {
     listeners.delete(fn)
+  }
+}
+
+export function applyAppearanceToDocument(
+  appearance: Pick<AppearanceConfig, 'fontSize'>,
+  opts?: { scaleRootRem?: boolean }
+): void {
+  const root = document.documentElement
+  if (!root) return
+  const raw = typeof appearance?.fontSize === 'number' && Number.isFinite(appearance.fontSize)
+    ? appearance.fontSize
+    : 13
+  const size = Math.min(APPEARANCE_FONT_SIZE_MAX, Math.max(APPEARANCE_FONT_SIZE_MIN, Math.round(raw)))
+  root.style.setProperty('--desk-font-size', `${size}px`)
+  root.style.setProperty('--desk-font-scale', (size / 13).toFixed(4))
+  if (opts?.scaleRootRem !== false) {
+    root.style.fontSize = `${Math.round(((16 * size) / 13) * 100) / 100}px`
   }
 }

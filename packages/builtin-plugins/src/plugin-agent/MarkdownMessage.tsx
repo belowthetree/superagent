@@ -205,8 +205,9 @@ export function renderInlineMarkdown(text: string, keyPrefix: string): React.Rea
         out.push(
           <code
             key={`${keyPrefix}-c-${seq++}`}
-            className="px-1 py-0.5 rounded font-mono text-[11.5px] break-all"
+            className="px-1 py-0.5 rounded font-mono break-all"
             style={{
+              fontSize: 'var(--desk-fs-code)',
               background: 'var(--desk-bg-control)',
               border: '1px solid var(--desk-separator)',
             }}
@@ -417,7 +418,10 @@ const CodeBlockView: React.FC<{ lang: string; body: string }> = ({ lang, body })
           <span>{copied ? '已复制' : '复制'}</span>
         </button>
       </div>
-      <pre className="p-2.5 overflow-x-auto max-w-full font-mono text-[11.5px] leading-snug m-0">
+      <pre
+        className="p-2.5 overflow-x-auto max-w-full font-mono leading-snug m-0"
+        style={{ fontSize: 'var(--desk-fs-code)' }}
+      >
         <code>{body}</code>
       </pre>
     </div>
@@ -425,12 +429,21 @@ const CodeBlockView: React.FC<{ lang: string; body: string }> = ({ lang, body })
 }
 
 const HEADING_CLASSES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
-  1: 'text-[15.5px] font-semibold leading-snug mt-1.5',
-  2: 'text-[14px] font-semibold leading-snug mt-1',
-  3: 'text-[13px] font-semibold leading-snug mt-0.5',
-  4: 'text-[12.5px] font-semibold leading-snug',
-  5: 'text-[12px] font-semibold leading-snug',
-  6: 'text-[12px] font-semibold leading-snug opacity-80',
+  1: 'font-semibold leading-snug mt-1.5',
+  2: 'font-semibold leading-snug mt-1',
+  3: 'font-semibold leading-snug mt-0.5',
+  4: 'font-semibold leading-snug',
+  5: 'font-semibold leading-snug',
+  6: 'font-semibold leading-snug opacity-80',
+}
+
+const HEADING_FONT_SIZES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
+  1: 'calc(15.5px * var(--desk-font-scale, 1))',
+  2: 'calc(14px * var(--desk-font-scale, 1))',
+  3: 'calc(13px * var(--desk-font-scale, 1))',
+  4: 'calc(12.5px * var(--desk-font-scale, 1))',
+  5: 'calc(12px * var(--desk-font-scale, 1))',
+  6: 'calc(12px * var(--desk-font-scale, 1))',
 }
 
 function renderMarkdownBlocks(blocks: MarkdownBlock[], keyPrefix: string): React.ReactNode[] {
@@ -449,13 +462,14 @@ function renderMarkdownBlocks(blocks: MarkdownBlock[], keyPrefix: string): React
         )
       case 'heading': {
         const cls = `${HEADING_CLASSES[block.level]} [overflow-wrap:anywhere]`
+        const hStyle = { fontSize: HEADING_FONT_SIZES[block.level] }
         const content = renderInlineMarkdown(block.text, key)
-        if (block.level === 1) return <h1 key={key} className={cls}>{content}</h1>
-        if (block.level === 2) return <h2 key={key} className={cls}>{content}</h2>
-        if (block.level === 3) return <h3 key={key} className={cls}>{content}</h3>
-        if (block.level === 4) return <h4 key={key} className={cls}>{content}</h4>
-        if (block.level === 5) return <h5 key={key} className={cls}>{content}</h5>
-        return <h6 key={key} className={cls}>{content}</h6>
+        if (block.level === 1) return <h1 key={key} className={cls} style={hStyle}>{content}</h1>
+        if (block.level === 2) return <h2 key={key} className={cls} style={hStyle}>{content}</h2>
+        if (block.level === 3) return <h3 key={key} className={cls} style={hStyle}>{content}</h3>
+        if (block.level === 4) return <h4 key={key} className={cls} style={hStyle}>{content}</h4>
+        if (block.level === 5) return <h5 key={key} className={cls} style={hStyle}>{content}</h5>
+        return <h6 key={key} className={cls} style={hStyle}>{content}</h6>
       }
       case 'table':
         return (
@@ -464,7 +478,7 @@ function renderMarkdownBlocks(blocks: MarkdownBlock[], keyPrefix: string): React
             className="overflow-x-auto max-w-full rounded-lg min-w-0"
             style={{ border: '1px solid var(--desk-separator)' }}
           >
-            <table className="w-full border-collapse text-[12px]">
+            <table className="w-full border-collapse" style={{ fontSize: 'var(--desk-fs-sm)' }}>
               <thead style={{ background: 'var(--desk-bg-control)' }}>
                 <tr>
                   {block.headers.map((h, ci) => (
@@ -594,7 +608,8 @@ export const MarkdownMessage: React.FC<{ content: string; className?: string }> 
   const blocks = useMemo(() => parseMarkdownBlocks(content), [content])
   return (
     <div
-      className={`flex flex-col gap-2 text-[12.5px] leading-relaxed min-w-0 max-w-full ${className}`}
+      className={`flex flex-col gap-2 leading-relaxed min-w-0 max-w-full ${className}`}
+      style={{ fontSize: 'var(--desk-fs-base)' }}
     >
       {renderMarkdownBlocks(blocks, 'md')}
     </div>

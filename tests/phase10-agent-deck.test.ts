@@ -650,10 +650,14 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     )
     h.wm.relayout('startup')
 
-    // 主屏 home 按 Win+Left 保持在主屏 home（不环绕）
-    const stayHome = h.wm.deckNavigate('l')
-    expect(stayHome.displayId).toBe('primary')
-    expect(stayHome.phase).toBe('home')
+    // 主屏 home 按 Win+Left 进入 router-viewer，再按一次 Win+Left 保持在主屏 router-viewer（不环绕），Win+Right 返回 home
+    const enterViewer = h.wm.deckNavigate('l')
+    expect(enterViewer.displayId).toBe('primary')
+    expect(enterViewer.phase).toBe('router-viewer')
+    const stayViewer = h.wm.deckNavigate('l')
+    expect(stayViewer.displayId).toBe('primary')
+    expect(stayViewer.phase).toBe('router-viewer')
+    expect(h.wm.deckNavigate('r').phase).toBe('home')
 
     // 主屏 Home -> p1 -> p2 -> 副屏 s1 -> 副屏 s2
     expect(h.wm.deckNavigate('r').activeHwnd).toBe('p1')
@@ -703,7 +707,8 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     )
     h.wm.relayout('startup')
 
-    // 主屏 Home 按 Win+Left 跳转到左侧副屏的最后一页（s2）
+    // 主屏 Home 按两次 Win+Left（途经 router-viewer）跳转到左侧副屏的最后一页（s2）
+    expect(h.wm.deckNavigate('l').phase).toBe('router-viewer')
     const jumpedLeft = h.wm.deckNavigate('l')
     expect(jumpedLeft.displayId).toBe('secondary')
     expect(jumpedLeft.activeHwnd).toBe('s2')
@@ -735,8 +740,10 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     )
     h.wm.relayout('startup')
 
-    // 垂直拓扑下主屏 Home 按 Win+Left 不发生环绕
-    expect(h.wm.deckNavigate('l').phase).toBe('home')
+    // 垂直拓扑下主屏 Home 按 Win+Left 进入 router-viewer，再按一次不发生环绕，Win+Right 返回 home
+    expect(h.wm.deckNavigate('l').phase).toBe('router-viewer')
+    expect(h.wm.deckNavigate('l').phase).toBe('router-viewer')
+    expect(h.wm.deckNavigate('r').phase).toBe('home')
 
     // 展开主屏最后一页 -> Win+Right 将主屏恢复为 deck 并跳转到副屏
     expect(h.wm.deckNavigate('r').activeHwnd).toBe('p1')

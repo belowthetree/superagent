@@ -46,11 +46,17 @@ import type {
   ProviderModelsResponse,
   RecoverySnapshot,
   RouterAgentConfig,
+  RouterBuiltinPipelineSummary,
   RouterEvent,
   RouterHookPoint,
+  RouterHookRuntimeRecord,
+  RouterHooksUpdatedEvent,
+  RouterProgressUpdatedEvent,
   RouterStatusSummary,
   RouterToolPolicy,
   RouterTrustLevel,
+  RouterViewerDetail,
+  RouterViewerOverview,
   SandboxEmitTriggerInput,
   ShowDesktopScope,
   SimpleRect,
@@ -58,10 +64,12 @@ import type {
   TaskbarMode,
   ThemeTokens,
   ToolRiskLevel,
+  TriggerDetailBlock,
   TriggerEvent,
   TriggerInstanceConfig,
   TriggerInstanceStatus,
   TriggerProbeResult,
+  TriggerProgressSnapshot,
   TriggerProviderSpec,
   WindowManagerState,
   WindowSwitcherState,
@@ -494,7 +502,7 @@ export interface EdgeDockServiceContract {
   resetTransientLocks(pluginId: string): boolean
   pointerEnter(pluginId: string): boolean
   pointerLeave(pluginId: string): boolean
-  handleOutsideClick(): void
+  handleOutsideClick(): boolean
   resyncClickCatcher(): void
   collapseAllUnpinned(opts?: { immediate?: boolean }): void
   syncFullscreenSuppression(): void
@@ -522,6 +530,8 @@ export interface TriggerRuntimeHelpers {
   setState(next: Record<string, unknown>): Promise<void>
   resolveWorkspacePath(workspaceId: string): Promise<string | undefined>
   reportError(err: string): void
+  reportProgress?(snapshot: TriggerProgressSnapshot): void
+  isViewerActive?(): boolean
 }
 
 export interface TriggerProviderRuntime {
@@ -534,6 +544,23 @@ export interface TriggerProviderRuntime {
   ): Promise<void>
   stopInstance(triggerId: string): Promise<void>
   probe?(instance: TriggerInstanceConfig): Promise<TriggerProbeResult>
+  onViewerActiveChange?(instance: TriggerInstanceConfig, active: boolean): void
+  getProgressSnapshot?(
+    instance: TriggerInstanceConfig,
+    helpers: TriggerRuntimeHelpers
+  ): Promise<TriggerProgressSnapshot | null>
+  fetchItemDetail?(
+    instance: TriggerInstanceConfig,
+    itemId: string,
+    helpers: TriggerRuntimeHelpers
+  ): Promise<TriggerDetailBlock[] | null>
+  runProgressAction?(
+    instance: TriggerInstanceConfig,
+    itemId: string,
+    actionId: string,
+    payload: Record<string, unknown> | undefined,
+    helpers: TriggerRuntimeHelpers
+  ): Promise<{ ok: boolean; message?: string; snapshot?: TriggerProgressSnapshot }>
 }
 
 export interface RouterHostHookContext {
@@ -563,6 +590,11 @@ export interface RouterHostHook {
   point: RouterHookPoint
   priority?: number
   timeoutMs?: number
+  label?: string
+  description?: string
+  pluginId?: string
+  routerIds?: string[]
+  configurable?: boolean
   handler: (ctx: RouterHostHookContext) => Promise<RouterHostHookResult> | RouterHostHookResult
 }
 
@@ -582,6 +614,25 @@ export interface AgentRouterServiceContract {
   probeTrigger(id: string, opts?: { dryRun?: boolean }): Promise<TriggerProbeResult>
   listDispatches(opts?: { routerId?: string; limit?: number }): Promise<AgentCommEnvelope[]>
   getStatus(): Promise<RouterStatusSummary>
+  getViewerOverview(): Promise<RouterViewerOverview>
+  getViewerDetail(routerId: string): Promise<RouterViewerDetail | null>
+  setViewerActive(active: boolean, routerId?: string): { ok: true; expiresAt?: number }
+  refreshTriggerProgress(triggerId: string): Promise<TriggerProgressSnapshot | null>
+  fetchTriggerItemDetail(triggerId: string, itemId: string): Promise<TriggerDetailBlock[] | null>
+  runTriggerProgressAction(
+    triggerId: string,
+    itemId: string,
+    actionId: string,
+    payload?: Record<string, unknown>
+  ): Promise<{
+    ok: boolean
+    message?: string
+    snapshot?: TriggerProgressSnapshot
+    sessionId?: string
+    runId?: string
+  }>
+  listHooks(routerId?: string): Promise<{ builtin?: RouterBuiltinPipelineSummary; hooks: RouterHookRuntimeRecord[] }>
+  setHookEnabled(hookId: string, enabled: boolean): Promise<{ ok: boolean; error?: string }>
   dispatchFromSearch(routerId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
   dispatchToRouterSession(routerId: string, sessionId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
   registerHook(hook: RouterHostHook): () => void
@@ -590,6 +641,11 @@ export interface AgentRouterServiceContract {
     pluginId: string,
     payload: SandboxEmitTriggerInput
   ): Promise<{ ok: boolean; eventId?: string; dropped?: boolean; error?: string }>
+  ingestPluginTriggerProgress(
+    pluginId: string,
+    triggerId: string,
+    snapshot: unknown
+  ): Promise<{ ok: boolean; error?: string }>
   reportFromWorker(input: {
     sessionId: string
     routerId?: string
@@ -637,6 +693,8 @@ declare module '@deepseek-ai/cordis' {
     'router:updated': () => void
     'router:event': (event: RouterEvent) => void
     'router:status': (status: RouterStatusSummary) => void
+    'router:progress-updated': (event: RouterProgressUpdatedEvent) => void
+    'router:hooks-updated': (event: RouterHooksUpdatedEvent) => void
   }
 }
 

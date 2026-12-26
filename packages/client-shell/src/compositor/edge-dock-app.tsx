@@ -4,13 +4,14 @@ import {
   THEME_PRESETS,
   extractDefaultProps,
   resolveShellChromeTheme,
+  type AppearanceState,
   type EdgeDockPluginState,
   type PluginRuntimeState,
   type ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
 import { parseWindowHashParams } from '../window-hash'
-import { applyThemeToDocument } from './theme-engine'
+import { applyAppearanceToDocument, applyThemeToDocument } from './theme-engine'
 import { IframeSlot } from './iframe-slot'
 import { Tier2Slot } from './tier2-slot'
 
@@ -37,6 +38,11 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .catch(() => undefined)
 
     void rpc
+      .invoke<AppearanceState>('shell.getAppearance')
+      .then((st) => st && applyAppearanceToDocument(st, { scaleRootRem: false }))
+      .catch(() => undefined)
+
+    void rpc
       .invoke<PluginRuntimeState[]>('sandbox.listPlugins')
       .then((list) => {
         if (!Array.isArray(list) || !pluginId) return
@@ -57,6 +63,9 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         const chromeTheme = resolveShellChromeTheme(t)
         setTheme(chromeTheme)
         applyThemeToDocument(chromeTheme)
+      }),
+      rpc.on<AppearanceState>('appearance:changed', (st) => {
+        if (st) applyAppearanceToDocument(st, { scaleRootRem: false })
       }),
       rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => {
         if (!Array.isArray(list) || !pluginId) return

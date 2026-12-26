@@ -798,13 +798,16 @@ export class EdgeDockManagerService extends Service {
     return changed
   }
 
-  handleOutsideClick(): void {
+  handleOutsideClick(): boolean {
+    let collapsed = false
     for (const [id, entry] of this.entries) {
       if (entry.pinned) continue
       if (entry.phase === 'open') {
         this.collapse(id)
+        collapsed = true
       }
     }
+    return collapsed
   }
 
   resyncClickCatcher(): void {

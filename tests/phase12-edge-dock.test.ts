@@ -513,7 +513,7 @@ describe('Phase 12: EdgeDockManagerService lifecycle & state machine', () => {
     setCursor({ x: 10, y: 900 })
     vi.advanceTimersByTime(600)
     expect(edgeDock.getState('dock.b')?.phase).toBe('open')
-    edgeDock.handleOutsideClick()
+    expect(edgeDock.handleOutsideClick()).toBe(true)
     expect(edgeDock.getState('dock.b')?.phase).toBe('closing')
     vi.advanceTimersByTime(EDGE_DOCK_CLOSE_ANIM_MS)
     expect(edgeDock.getState('dock.b')?.phase).toBe('peek')
@@ -521,7 +521,7 @@ describe('Phase 12: EdgeDockManagerService lifecycle & state machine', () => {
     // 图钉锁定阻止外部点击与光标移出收起
     edgeDock.setPinned('dock.a', true)
     expect(edgeDock.getState('dock.a')?.phase).toBe('pinned')
-    edgeDock.handleOutsideClick()
+    expect(edgeDock.handleOutsideClick()).toBe(false)
     vi.advanceTimersByTime(600)
     expect(edgeDock.getState('dock.a')?.phase).toBe('pinned')
 

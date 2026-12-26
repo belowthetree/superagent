@@ -292,6 +292,11 @@ export function buildPluginIndexHtml(pluginId: string): string {
           },
           router: {
             emitTrigger: (payload) => rpcCall('router.emitTrigger', payload),
+            reportTriggerProgress: (triggerId, snapshot) =>
+              rpcCall('router.reportTriggerProgress', triggerId, snapshot).catch((err) => ({
+                ok: false,
+                error: (err && err.message) || String(err || 'reportTriggerProgress failed'),
+              })),
             replyTriggerCommand: (reqId, result) => rpcCall('router.replyTriggerCommand', reqId, result),
             onTriggerCommand: (h) => { triggerCommandHandlers.add(h); return () => triggerCommandHandlers.delete(h); },
             listTriggers: () => rpcCall('router.listTriggers'),
@@ -325,7 +330,9 @@ export function buildPluginIndexHtml(pluginId: string): string {
         });
       });
 
-      // 自动上报输入控件聚焦状态，供 edge-dock 宿主在打字期间暂停自动收起
+      // 自动上报输入控件聚焦状态，供 edge-dock 宿主在打字期间暂停自动收起；
+      // 路由查看器 L2 详情视图（?routerDetailView=...）跳过上报，避免串扰顶部下拉抽屉焦点锁。
+      const isRouterDetailView = /(?:^|[?&])routerDetailView=/.test(String(window.location && window.location.search || ''));
       let lastInputFocused = false;
       function isTextInputElement(el) {
         if (!el || typeof el !== 'object') return false;
@@ -339,6 +346,7 @@ export function buildPluginIndexHtml(pluginId: string): string {
         return false;
       }
       function reportInputFocus(focused) {
+        if (isRouterDetailView) return;
         if (focused === lastInputFocused) return;
         lastInputFocused = focused;
         try {

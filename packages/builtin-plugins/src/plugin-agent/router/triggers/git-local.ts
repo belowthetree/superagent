@@ -6,8 +6,11 @@ import {
   GitLocalTriggerConfigSchema,
   matchesAnyBranch,
   validateWithSchema,
+  type TriggerDetailBlock,
   type TriggerInstanceConfig,
   type TriggerProbeResult,
+  type TriggerProgressItem,
+  type TriggerProgressSnapshot,
 } from '@superagent/shared'
 import type {
   TriggerEmitFn,
@@ -22,9 +25,24 @@ export type GitCommandRunner = (
   cwd: string
 ) => Promise<{ stdout: string; stderr: string }>
 
+interface GitCommitEntry {
+  sha: string
+  ts: number
+  author: string
+  subject: string
+}
+
 interface GitSnapshot {
   headSha: string
   branch: string
+  ahead: number
+  behind: number
+  stagedCount: number
+  modifiedCount: number
+  untrackedCount: number
+  unmergedCount: number
+  changedFiles: string[]
+  recentCommits: GitCommitEntry[]
   commitSubject: string
   tags: string[]
   hasConflict: boolean
@@ -37,6 +55,11 @@ interface ActiveGitWatcher {
   debounceTimer: NodeJS.Timeout | null
   stopped: boolean
   polling: boolean
+  repoPath: string
+  gitDir: string
+  branches?: string[]
+  emit: TriggerEmitFn
+  helpers: TriggerRuntimeHelpers
 }
 
 const defaultGitRunner: GitCommandRunner = async (args, cwd) => {
@@ -64,10 +87,206 @@ const GIT_LOCAL_CONFIG_JSON_SCHEMA: Record<string, unknown> = {
   },
 }
 
-function hasConflictMarkers(porcelain: string): boolean {
-  return porcelain
-    .split(/\r?\n/)
-    .some((line) => /^(UU|AA|DD|DU|UD|AU|UA)\s/.test(line))
+function parsePorcelainV2Status(stdout: string): {
+  headSha: string
+  branch: string
+  ahead: number
+  behind: number
+  stagedCount: number
+  modifiedCount: number
+  untrackedCount: number
+  unmergedCount: number
+  changedFiles: string[]
+} {
+  let headSha = ''
+  let branch = 'HEAD'
+  let ahead = 0
+  let behind = 0
+  let stagedCount = 0
+  let modifiedCount = 0
+  let untrackedCount = 0
+  let unmergedCount = 0
+  const changedFiles: string[] = []
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine) continue
+    if (rawLine.startsWith('# branch.oid ')) {
+      const val = rawLine.slice('# branch.oid '.length).trim()
+      if (val && val !== '(initial)') headSha = val
+      continue
+    }
+    if (rawLine.startsWith('# branch.head ')) {
+      const val = rawLine.slice('# branch.head '.length).trim()
+      branch = !val || val === '(detached)' ? 'HEAD' : val
+      continue
+    }
+    if (rawLine.startsWith('# branch.ab ')) {
+      const m = rawLine.match(/\+(\d+)\s+-(\d+)/)
+      if (m) {
+        ahead = Number(m[1]) || 0
+        behind = Number(m[2]) || 0
+      }
+      continue
+    }
+    if (rawLine.startsWith('1 ') || rawLine.startsWith('2 ')) {
+      const parts = rawLine.split(' ')
+      const xy = parts[1] ?? '..'
+      if (xy[0] && xy[0] !== '.') stagedCount += 1
+      if (xy[1] && xy[1] !== '.') modifiedCount += 1
+      const filePart = rawLine.startsWith('2 ')
+        ? (rawLine.split('\t')[0]?.split(' ').slice(9).join(' ') ?? '')
+        : parts.slice(8).join(' ')
+      if (filePart && changedFiles.length < 20) changedFiles.push(`${xy} ${filePart}`)
+      continue
+    }
+    if (rawLine.startsWith('u ')) {
+      unmergedCount += 1
+      const filePart = rawLine.split(' ').slice(10).join(' ')
+      if (filePart && changedFiles.length < 20) changedFiles.push(`UU ${filePart}`)
+      continue
+    }
+    if (rawLine.startsWith('? ')) {
+      untrackedCount += 1
+      const filePart = rawLine.slice(2).trim()
+      if (filePart && changedFiles.length < 20) changedFiles.push(`?? ${filePart}`)
+    }
+  }
+  return {
+    headSha,
+    branch,
+    ahead,
+    behind,
+    stagedCount,
+    modifiedCount,
+    untrackedCount,
+    unmergedCount,
+    changedFiles,
+  }
+}
+
+function parseRecentCommits(stdout: string): GitCommitEntry[] {
+  const out: GitCommitEntry[] = []
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const [sha, ct, author, ...rest] = line.split('\x1f')
+    if (!sha) continue
+    out.push({
+      sha: sha.trim(),
+      ts: (Number(ct) || 0) * 1000,
+      author: (author ?? '').trim(),
+      subject: rest.join(' ').trim(),
+    })
+  }
+  return out
+}
+
+function buildGitProgressSnapshot(
+  instance: TriggerInstanceConfig,
+  repoPath: string,
+  snap: GitSnapshot
+): TriggerProgressSnapshot {
+  const items: TriggerProgressItem[] = []
+  const shortSha = snap.headSha ? snap.headSha.slice(0, 8) : '(空)'
+
+  if (snap.hasConflict) {
+    items.push({
+      id: 'conflict',
+      title: `检测到合并/变基冲突（${snap.branch}）`,
+      subtitle: snap.unmergedCount > 0 ? `${snap.unmergedCount} 个未解决冲突文件` : repoPath,
+      status: 'warning',
+      actions: [
+        {
+          id: 'resolve-conflict',
+          label: '让路由协助分析冲突',
+          kind: 'dispatch-router',
+          prompt: `本地仓库 ${repoPath}（分支 ${snap.branch}）检测到合并/变基冲突，请帮助分析状态并给出处理建议。`,
+        },
+      ],
+      updatedAt: Date.now(),
+    })
+  }
+
+  const detailBlocks: TriggerDetailBlock[] = []
+  if (snap.recentCommits.length > 0) {
+    detailBlocks.push({
+      type: 'timeline',
+      title: '最近提交',
+      events: snap.recentCommits.map((c) => ({
+        ts: c.ts || Date.now(),
+        label: `${c.sha.slice(0, 7)} · ${c.subject || '(无标题)'}`,
+        detail: c.author || undefined,
+      })),
+    })
+  }
+  if (snap.changedFiles.length > 0) {
+    detailBlocks.push({
+      type: 'kv',
+      title: '工作区变更摘要',
+      rows: snap.changedFiles.slice(0, 12).map((f) => ({
+        label: f.slice(0, 2).trim(),
+        value: f.slice(3).trim(),
+        mono: true,
+      })),
+    })
+  }
+
+  items.push({
+    id: 'repo-status',
+    title: `${snap.branch} @ ${shortSha}`,
+    subtitle: snap.commitSubject || repoPath,
+    status: snap.hasConflict ? 'warning' : snap.isDirty ? 'running' : 'success',
+    metrics: [
+      { label: '暂存', value: String(snap.stagedCount), tone: snap.stagedCount > 0 ? 'accent' : 'neutral' },
+      { label: '修改', value: String(snap.modifiedCount), tone: snap.modifiedCount > 0 ? 'warning' : 'neutral' },
+      { label: '未跟踪', value: String(snap.untrackedCount), tone: 'neutral' },
+    ],
+    actions: [
+      {
+        id: 'copy-branch',
+        label: '复制分支',
+        kind: 'copy',
+        copyText: snap.branch,
+      },
+      ...(snap.headSha
+        ? [
+            {
+              id: 'copy-sha',
+              label: '复制 SHA',
+              kind: 'copy' as const,
+              copyText: snap.headSha,
+            },
+          ]
+        : []),
+      ...(snap.isDirty
+        ? [
+            {
+              id: 'review-changes',
+              label: '让路由检查改动',
+              kind: 'dispatch-router' as const,
+              prompt: `请检查本地仓库 ${repoPath} 分支 ${snap.branch} 上的当前改动（暂存 ${snap.stagedCount} / 修改 ${snap.modifiedCount} / 未跟踪 ${snap.untrackedCount}）。`,
+            },
+          ]
+        : []),
+    ],
+    detailBlocks: detailBlocks.length > 0 ? detailBlocks : undefined,
+    updatedAt: Date.now(),
+  })
+
+  return {
+    triggerId: instance.id,
+    providerType: instance.providerType,
+    overallStatus: snap.hasConflict ? 'warning' : snap.isDirty ? 'running' : 'success',
+    headline: `${snap.branch} @ ${shortSha}${snap.hasConflict ? ' · 有冲突' : snap.isDirty ? ' · 有改动' : ' · 干净'}`,
+    badges: [
+      { label: '分支', value: snap.branch, tone: 'accent' },
+      ...(snap.ahead > 0 || snap.behind > 0
+        ? [{ label: '同步', value: `↑${snap.ahead} ↓${snap.behind}`, tone: 'neutral' as const }]
+        : []),
+      { label: '改动', value: `+${snap.stagedCount} ~${snap.modifiedCount} ?${snap.untrackedCount}`, tone: snap.isDirty ? 'warning' : 'success' },
+    ],
+    items,
+    updatedAt: Date.now(),
+  }
 }
 
 export function createGitLocalTriggerProvider(opts?: {
@@ -111,47 +330,77 @@ export function createGitLocalTriggerProvider(opts?: {
   async function collectSnapshot(
     repoPath: string,
     gitDir: string,
-    checkDirty: boolean
+    includeUntracked: boolean,
+    includeTags: boolean
   ): Promise<GitSnapshot> {
-    let headSha = ''
+    // 合并采集：1) git status --porcelain=v2 --branch  2) git log -5（tag --list 仅在订阅 tag-created 时按需执行）
+    let parsed = {
+      headSha: '',
+      branch: 'HEAD',
+      ahead: 0,
+      behind: 0,
+      stagedCount: 0,
+      modifiedCount: 0,
+      untrackedCount: 0,
+      unmergedCount: 0,
+      changedFiles: [] as string[],
+    }
+    try {
+      const statusArgs = [
+        'status',
+        '--porcelain=v2',
+        '--branch',
+        includeUntracked ? '--untracked-files=normal' : '--untracked-files=no',
+      ]
+      const res = await runner(statusArgs, repoPath)
+      parsed = parsePorcelainV2Status(res.stdout)
+    } catch {
+      // 兼容空仓库或测试桩只实现了旧版 rev-parse 的场景
+    }
+
+    let recentCommits: GitCommitEntry[] = []
     let commitSubject = ''
     try {
-      headSha = (await runner(['rev-parse', 'HEAD'], repoPath)).stdout.trim()
-      commitSubject = (await runner(['log', '-1', '--pretty=%s'], repoPath)).stdout.trim()
+      const logRes = await runner(['log', '-5', '--format=%H%x1f%ct%x1f%an%x1f%s'], repoPath)
+      recentCommits = parseRecentCommits(logRes.stdout)
+      commitSubject = recentCommits[0]?.subject ?? ''
+      if (!parsed.headSha && recentCommits[0]?.sha) {
+        parsed.headSha = recentCommits[0].sha
+      }
     } catch {
       // 空仓库尚无提交
     }
-    let branch = 'HEAD'
-    try {
-      branch = (await runner(['symbolic-ref', '--short', 'HEAD'], repoPath)).stdout.trim() || 'HEAD'
-    } catch {
-      branch = 'HEAD'
-    }
+
     let tags: string[] = []
-    try {
-      tags = (await runner(['tag', '--list'], repoPath)).stdout
-        .split(/\r?\n/)
-        .map((t) => t.trim())
-        .filter(Boolean)
-    } catch {
-      tags = []
+    if (includeTags) {
+      try {
+        tags = (await runner(['tag', '--list'], repoPath)).stdout
+          .split(/\r?\n/)
+          .map((t) => t.trim())
+          .filter(Boolean)
+      } catch {
+        tags = []
+      }
     }
+
     const markerConflict =
       fs.existsSync(path.join(gitDir, 'MERGE_HEAD')) ||
       fs.existsSync(path.join(gitDir, 'REBASE_HEAD'))
+    const hasConflict = markerConflict || parsed.unmergedCount > 0
+    const isDirty =
+      parsed.stagedCount > 0 ||
+      parsed.modifiedCount > 0 ||
+      parsed.untrackedCount > 0 ||
+      parsed.unmergedCount > 0
 
-    let porcelain = ''
-    let hasConflict = markerConflict
-    if (checkDirty || !markerConflict) {
-      try {
-        porcelain = (await runner(['status', '--porcelain'], repoPath)).stdout
-        if (!hasConflict) hasConflict = hasConflictMarkers(porcelain)
-      } catch {
-        // 忽略瞬态错误
-      }
+    return {
+      ...parsed,
+      recentCommits,
+      commitSubject,
+      tags,
+      hasConflict,
+      isDirty,
     }
-    const isDirty = porcelain.trim().length > 0
-    return { headSha, branch, commitSubject, tags, hasConflict, isDirty }
   }
 
   function isBranchAllowed(branch: string, allowed?: string[]): boolean {
@@ -166,22 +415,26 @@ export function createGitLocalTriggerProvider(opts?: {
     emit: TriggerEmitFn,
     helpers: TriggerRuntimeHelpers,
     entry: ActiveGitWatcher
-  ): Promise<void> {
-    if (entry.stopped || entry.polling) return
+  ): Promise<TriggerProgressSnapshot | null> {
+    if (entry.stopped || entry.polling) return null
     entry.polling = true
     try {
-      const checkDirty =
-        instance.events.includes('status-dirty') || instance.events.includes('*')
-      const snap = await collectSnapshot(repoPath, gitDir, checkDirty)
+      const subscribed = (name: string) =>
+        instance.events.includes('*') || instance.events.includes(name)
+      const includeUntracked =
+        subscribed('status-dirty') || Boolean(helpers.isViewerActive?.())
+      const includeTags = subscribed('tag-created')
+      const snap = await collectSnapshot(repoPath, gitDir, includeUntracked, includeTags)
+      const progressSnap = buildGitProgressSnapshot(instance, repoPath, snap)
+      helpers.reportProgress?.(progressSnap)
+
       const prev = (await helpers.getState()) as Partial<GitSnapshot> & { initialized?: boolean }
       if (!prev.initialized) {
         await helpers.setState({ ...snap, initialized: true })
-        return
+        return progressSnap
       }
 
       const prevTags = new Set(Array.isArray(prev.tags) ? prev.tags : [])
-      const subscribed = (name: string) =>
-        instance.events.includes('*') || instance.events.includes(name)
       const branchOk = isBranchAllowed(snap.branch, branches)
 
       if (
@@ -272,8 +525,10 @@ export function createGitLocalTriggerProvider(opts?: {
       }
 
       await helpers.setState({ ...snap, initialized: true })
+      return progressSnap
     } catch (err) {
       helpers.reportError(err instanceof Error ? err.message : String(err))
+      return null
     } finally {
       entry.polling = false
     }
@@ -316,6 +571,11 @@ export function createGitLocalTriggerProvider(opts?: {
         debounceTimer: null,
         stopped: false,
         polling: false,
+        repoPath,
+        gitDir,
+        branches: cfg.branches,
+        emit,
+        helpers,
       }
       active.set(instance.id, entry)
 
@@ -370,11 +630,26 @@ export function createGitLocalTriggerProvider(opts?: {
       }
       active.delete(triggerId)
     },
+    onViewerActiveChange(instance, isActive) {
+      const entry = active.get(instance.id)
+      if (!entry || !isActive || entry.stopped) return
+      void runPoll(instance, entry.repoPath, entry.gitDir, entry.branches, entry.emit, entry.helpers, entry)
+    },
+    async getProgressSnapshot(instance, helpers) {
+      const entry = active.get(instance.id)
+      if (entry) {
+        return runPoll(instance, entry.repoPath, entry.gitDir, entry.branches, entry.emit, helpers, entry)
+      }
+      const repoPath = await resolveRepoPath(instance, helpers)
+      const { gitDir } = await resolveGitDirs(repoPath)
+      const snap = await collectSnapshot(repoPath, gitDir, true, true)
+      return buildGitProgressSnapshot(instance, repoPath, snap)
+    },
     async probe(instance): Promise<TriggerProbeResult> {
       try {
         const repoPath = await resolveRepoPath(instance)
         const { gitDir, commonDir } = await resolveGitDirs(repoPath)
-        const snap = await collectSnapshot(repoPath, gitDir, true)
+        const snap = await collectSnapshot(repoPath, gitDir, true, true)
         return {
           ok: true,
           summary: `仓库可访问：分支 ${snap.branch} @ ${snap.headSha.slice(0, 8) || '(空)'}`,

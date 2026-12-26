@@ -89,7 +89,7 @@ const METHOD_PERMISSION_MAP: Array<[RegExp, PluginPermission]> = [
   [/^llm\./, 'llm.chat'],
   [/^bus\.publish/, 'bus.pub'],
   [/^bus\.subscribe/, 'bus.sub'],
-  [/^router\.emitTrigger$/, 'router.trigger.emit'],
+  [/^router\.(emitTrigger|reportTriggerProgress)$/, 'router.trigger.emit'],
   [/^router\.(listTriggers|getStatus)$/, 'router.read'],
   [/^router\.manage\./, 'router.manage'],
 ]
@@ -630,6 +630,9 @@ export class SandboxHostService extends Service {
     if (perm) {
       const allowed = await this.ensurePermission(pluginId, perm, `${method}(...)`)
       if (!allowed) {
+        if (method === 'router.reportTriggerProgress') {
+          return { ok: false, error: 'PERMISSION_DENIED' }
+        }
         throw new Error(`Permission denied for plugin "${pluginId}": requires "${perm}"`)
       }
     }
@@ -713,6 +716,15 @@ export class SandboxHostService extends Service {
           ...payload,
           providerType: canonicalProviderType,
         })
+      }
+      case 'router.reportTriggerProgress': {
+        const triggerId = String(args[0] ?? '')
+        const snapshot = args[1]
+        const router = this.ownerCtx.get('agentRouter')
+        if (!router) {
+          return { ok: false, error: 'agentRouter unavailable' }
+        }
+        return router.ingestPluginTriggerProgress(pluginId, triggerId, snapshot)
       }
       case 'router.replyTriggerCommand':
         return this.resolveTriggerCommandReply(
@@ -921,6 +933,8 @@ export class SandboxHostService extends Service {
             type?: string
             topic?: string
             reqId?: string
+            triggerId?: string
+            snapshot?: unknown
             result?: unknown
             payload?: unknown
             error?: string
@@ -941,6 +955,16 @@ export class SandboxHostService extends Service {
                   )
                 }
               )
+            } else if (msg?.type === 'router:reportTriggerProgress') {
+              void this.handlePluginCall(pluginId, 'router.reportTriggerProgress', [
+                msg.triggerId,
+                msg.snapshot,
+              ]).catch((err) => {
+                console.warn(
+                  `[sandbox-host] Tier 2 worker progress report rejected for "${pluginId}":`,
+                  err instanceof Error ? err.message : String(err)
+                )
+              })
             } else if (msg?.type === 'router:replyTriggerCommand') {
               this.resolveTriggerCommandReply(
                 pluginId,
@@ -1163,6 +1187,10 @@ export class SandboxHostService extends Service {
   ): boolean {
     const pending = this.pendingTriggerCommands.get(reqId)
     if (!pending || pending.pluginId !== pluginId) return false
+    // 多端广播防抢答：忽略未注册处理器的占位回执，等待真正处理该命令的沙箱端返回
+    if (result && result.ok === false && result.error === 'UNHANDLED') {
+      return false
+    }
     clearTimeout(pending.timer)
     this.pendingTriggerCommands.delete(reqId)
     pending.resolve(result)
