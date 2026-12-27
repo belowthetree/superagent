@@ -447,6 +447,8 @@ describe('Phase 16.1: Spatial navigation, WindowLayoutManager & mirrored keyboar
     expect(rightHtml).toContain('data-mirror="false"')
     expect(rightHtml).toContain('① Hook（管线钩子与安全策略）')
     expect(rightHtml).toContain('② Working Agent（受管工作区与活跃会话）')
+    expect(rightHtml).toContain('data-session-filter="all"')
+    expect(rightHtml).toContain('全部 (0)')
     expect(rightHtml).toContain('③ Progress（订阅触发器 &amp; 外部工作进度）')
     expect(leftHtml).toContain('data-mirror="true"')
   })
@@ -1158,6 +1160,79 @@ describe('Phase 16 review fixes regression coverage', () => {
     const sessionItems = items.filter((it) => it.kind === 'session')
     expect(sessionItems).toHaveLength(12)
     expect(sessionItems.at(-1)?.id).toBe('ses-11')
+  })
+
+  it('filters working sessions by default when present and supports manual working/all overrides', async () => {
+    const navPath: string =
+      '../packages/builtin-plugins/src/plugin-agent/router-viewer/keyboard-nav'
+    const {
+      buildViewerCursorItems,
+      filterViewerSessions,
+      isWorkingViewerSession,
+      resolveWorkingSessionFilter,
+    } = (await import(navPath)) as {
+      isWorkingViewerSession: (ses: { status: string }) => boolean
+      resolveWorkingSessionFilter: (
+        sessions: Array<{ status: string }>,
+        manualOverride: 'working' | 'all' | null
+      ) => 'working' | 'all'
+      filterViewerSessions: <T extends { status: string }>(
+        sessions: T[],
+        mode: 'working' | 'all'
+      ) => T[]
+      buildViewerCursorItems: (
+        detail: Record<string, unknown>,
+        options?: { sessionFilter?: 'working' | 'all' }
+      ) => Array<{ kind: string; id: string }>
+    }
+
+    expect(isWorkingViewerSession({ status: 'running' })).toBe(true)
+    expect(isWorkingViewerSession({ status: 'waiting-approval' })).toBe(true)
+    expect(isWorkingViewerSession({ status: 'queued' })).toBe(true)
+    expect(isWorkingViewerSession({ status: 'idle' })).toBe(false)
+    expect(isWorkingViewerSession({ status: 'error' })).toBe(false)
+
+    const idleOnly = [
+      { id: 's-idle', status: 'idle' },
+      { id: 's-err', status: 'error' },
+    ]
+    const mixed = [
+      ...Array.from({ length: 13 }, (_, i) => ({ id: `idle-${i}`, status: 'idle' })),
+      { id: 'run-1', status: 'running' },
+      { id: 'wait-1', status: 'waiting-approval' },
+      { id: 'queue-1', status: 'queued' },
+    ]
+
+    expect(resolveWorkingSessionFilter(idleOnly, null)).toBe('all')
+    expect(resolveWorkingSessionFilter(idleOnly, 'working')).toBe('working')
+    expect(resolveWorkingSessionFilter(mixed, null)).toBe('working')
+    expect(resolveWorkingSessionFilter(mixed, 'all')).toBe('all')
+
+    expect(filterViewerSessions(mixed, 'working').map((s) => s.id)).toEqual([
+      'run-1',
+      'wait-1',
+      'queue-1',
+    ])
+    expect(filterViewerSessions(mixed, 'all')).toHaveLength(16)
+
+    const detail = {
+      hooks: [],
+      workspaces: [{ id: 'ws-1' }],
+      sessions: mixed,
+      dispatches: [{ dispatchId: 'd-1' }],
+      triggers: [],
+    }
+    const workingCursor = buildViewerCursorItems(detail, { sessionFilter: 'working' })
+    expect(workingCursor.filter((it) => it.kind === 'workspace').map((it) => it.id)).toEqual(['ws-1'])
+    expect(workingCursor.filter((it) => it.kind === 'dispatch').map((it) => it.id)).toEqual(['d-1'])
+    expect(workingCursor.filter((it) => it.kind === 'session').map((it) => it.id)).toEqual([
+      'run-1',
+      'wait-1',
+      'queue-1',
+    ])
+
+    const defaultCursor = buildViewerCursorItems(detail)
+    expect(defaultCursor.filter((it) => it.kind === 'session')).toHaveLength(12)
   })
 
   it('P1-3: setViewerActive edge-diffs per trigger and github.repo immediately fetches CI on viewer open without starving timers', async () => {

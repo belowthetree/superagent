@@ -9,6 +9,7 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  Filter,
   FolderGit2,
   GitBranch,
   Layers,
@@ -49,9 +50,13 @@ import {
   MAX_VISIBLE_VIEWER_DISPATCHES,
   MAX_VISIBLE_VIEWER_SESSIONS,
   buildViewerCursorItems,
+  filterViewerSessions,
   isEditableTarget,
+  isWorkingViewerSession,
   reduceRouterViewerNav,
+  resolveWorkingSessionFilter,
   type RouterViewerNavState,
+  type WorkingSessionFilterMode,
 } from './keyboard-nav'
 import { ProgressDetailBlocks } from './ProgressDetailBlocks'
 import { RouterConnectors, type ConnectorTone, type RouterConnectorItem } from './RouterConnectors'
@@ -139,6 +144,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
   const [lazyDetails, setLazyDetails] = useState<Record<string, TriggerDetailBlock[]>>({})
   const [lazyLoadingKey, setLazyLoadingKey] = useState<string | null>(null)
   const [failedPluginViews, setFailedPluginViews] = useState<Record<string, string>>({})
+  const [sessionFilterOverride, setSessionFilterOverride] = useState<WorkingSessionFilterMode | null>(null)
 
   const [nav, setNav] = useState<RouterViewerNavState>({
     zone: 'routers',
@@ -253,6 +259,10 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
     void loadDetail(nav.selectedRouterId)
   }, [active, nav.selectedRouterId, loadDetail])
 
+  useEffect(() => {
+    setSessionFilterOverride(null)
+  }, [nav.selectedRouterId, active])
+
   // 90s TTL 查看器活跃租约：每 30s 续租，失焦/隐藏/离开即刻释放
   useEffect(() => {
     if (!active) {
@@ -337,7 +347,27 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
 
   const routerList = overview?.routers ?? []
   const routerIds = useMemo(() => routerList.map((r) => r.id), [routerList])
-  const cursorItems = useMemo(() => buildViewerCursorItems(detail), [detail])
+  const allSessions = useMemo(() => detail?.sessions ?? [], [detail?.sessions])
+  const workingSessions = useMemo(() => allSessions.filter(isWorkingViewerSession), [allSessions])
+  const effectiveSessionFilter = useMemo(
+    () => resolveWorkingSessionFilter(allSessions, sessionFilterOverride),
+    [allSessions, sessionFilterOverride]
+  )
+  const visibleSessions = useMemo(
+    () => filterViewerSessions(allSessions, effectiveSessionFilter).slice(0, MAX_VISIBLE_VIEWER_SESSIONS),
+    [allSessions, effectiveSessionFilter]
+  )
+  const cursorItems = useMemo(
+    () => buildViewerCursorItems(detail, { sessionFilter: effectiveSessionFilter }),
+    [detail, effectiveSessionFilter]
+  )
+
+  const handleToggleSessionFilter = useCallback(() => {
+    setSessionFilterOverride((prev) => {
+      const current = resolveWorkingSessionFilter(detailRef.current?.sessions ?? [], prev)
+      return current === 'working' ? 'all' : 'working'
+    })
+  }, [])
 
   useEffect(() => {
     if (routerList.length === 0 || !nav.selectedRouterId) {
@@ -534,9 +564,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
           ? 'pulsing'
           : 'idle'
 
-    const workingRunning = Boolean(
-      detail?.sessions.some((s) => s.status === 'running' || s.status === 'waiting-approval')
-    )
+    const workingRunning = Boolean(detail?.sessions.some(isWorkingViewerSession))
     const workingErr = Boolean(detail?.sessions.some((s) => s.status === 'error'))
     const workingTone: ConnectorTone = workingErr
       ? 'error'
@@ -880,12 +908,42 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
               boxShadow: 'var(--desk-shadow)',
             }}
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-semibold" style={{ fontSize: 'var(--desk-fs-sm)' }}>
-                <Bot size={14} style={{ color: 'var(--desk-accent)' }} />
-                <span>② Working Agent（受管工作区与活跃会话）</span>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <div className="flex items-center gap-2 font-semibold" style={{ fontSize: 'var(--desk-fs-sm)' }}>
+                  <Bot size={14} style={{ color: 'var(--desk-accent)' }} />
+                  <span>② Working Agent（受管工作区与活跃会话）</span>
+                </div>
+                <button
+                  type="button"
+                  data-session-filter={effectiveSessionFilter}
+                  aria-pressed={effectiveSessionFilter === 'working'}
+                  onClick={handleToggleSessionFilter}
+                  className="desk-btn desk-btn-sm desk-pressable shrink-0"
+                  style={
+                    effectiveSessionFilter === 'working'
+                      ? {
+                          background: 'var(--desk-accent-soft)',
+                          color: 'var(--desk-accent)',
+                          borderColor: 'color-mix(in srgb, var(--desk-accent) 35%, transparent)',
+                        }
+                      : undefined
+                  }
+                  title={
+                    effectiveSessionFilter === 'working'
+                      ? `当前仅显示正在工作的 Agent（${workingSessions.length}），点击切换显示全部（${allSessions.length}）`
+                      : `当前显示所有 Agent（${allSessions.length}），点击切换仅显示正在工作的（${workingSessions.length}）`
+                  }
+                >
+                  <Filter size={11} />
+                  <span className="tabular-nums">
+                    {effectiveSessionFilter === 'working'
+                      ? `仅工作中 (${workingSessions.length})`
+                      : `全部 (${allSessions.length})`}
+                  </span>
+                </button>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {(detail?.unreadMailboxCount ?? 0) > 0 && (
                   <span className="desk-chip" style={toneBadgeStyle('accent')}>
                     未读回执 {detail!.unreadMailboxCount}
@@ -929,12 +987,14 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             )}
 
             <div className="flex flex-col gap-1.5">
-              {(detail?.sessions.length ?? 0) === 0 ? (
+              {visibleSessions.length === 0 ? (
                 <div style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}>
-                  作用域内暂无活跃或历史普通会话
+                  {effectiveSessionFilter === 'working'
+                    ? '当前暂无正在工作的 Agent'
+                    : '作用域内暂无活跃或历史普通会话'}
                 </div>
               ) : (
-                detail!.sessions.slice(0, MAX_VISIBLE_VIEWER_SESSIONS).map((ses) => {
+                visibleSessions.map((ses) => {
                   const key = `session:${ses.id}`
                   const isFocused = nav.zone === 'lanes' && nav.activeItemKey === key
                   return (

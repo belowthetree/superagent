@@ -1,10 +1,30 @@
-import type { DeckPagerSide, RouterViewerDetail } from '@superagent/shared'
+import type { DeckPagerSide, RouterViewerDetail, RouterViewerSessionSummary } from '@superagent/shared'
 
 export type ViewerFocusZone = 'routers' | 'lanes'
 export type ViewerLaneId = 'hook' | 'working' | 'progress'
+export type WorkingSessionFilterMode = 'working' | 'all'
 
 export const MAX_VISIBLE_VIEWER_SESSIONS = 12
 export const MAX_VISIBLE_VIEWER_DISPATCHES = 6
+
+export function isWorkingViewerSession(ses: Pick<RouterViewerSessionSummary, 'status'>): boolean {
+  return ses.status === 'running' || ses.status === 'waiting-approval' || ses.status === 'queued'
+}
+
+export function resolveWorkingSessionFilter(
+  sessions: readonly Pick<RouterViewerSessionSummary, 'status'>[],
+  manualOverride: WorkingSessionFilterMode | null
+): WorkingSessionFilterMode {
+  if (manualOverride !== null) return manualOverride
+  return sessions.some(isWorkingViewerSession) ? 'working' : 'all'
+}
+
+export function filterViewerSessions<T extends Pick<RouterViewerSessionSummary, 'status'>>(
+  sessions: readonly T[],
+  mode: WorkingSessionFilterMode
+): T[] {
+  return mode === 'working' ? sessions.filter(isWorkingViewerSession) : [...sessions]
+}
 
 export interface ViewerCursorItem {
   key: string
@@ -59,8 +79,12 @@ export function isEditableTarget(target: EventTarget | null | undefined): boolea
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
 }
 
-export function buildViewerCursorItems(detail: RouterViewerDetail | null): ViewerCursorItem[] {
+export function buildViewerCursorItems(
+  detail: RouterViewerDetail | null,
+  options?: { sessionFilter?: WorkingSessionFilterMode }
+): ViewerCursorItem[] {
   if (!detail) return []
+  const sessionFilter = options?.sessionFilter ?? 'all'
   const items: ViewerCursorItem[] = []
 
   // Lane 1: Hook
@@ -82,7 +106,7 @@ export function buildViewerCursorItems(detail: RouterViewerDetail | null): Viewe
       id: ws.id,
     })
   }
-  for (const ses of detail.sessions.slice(0, MAX_VISIBLE_VIEWER_SESSIONS)) {
+  for (const ses of filterViewerSessions(detail.sessions, sessionFilter).slice(0, MAX_VISIBLE_VIEWER_SESSIONS)) {
     items.push({
       key: `session:${ses.id}`,
       lane: 'working',
