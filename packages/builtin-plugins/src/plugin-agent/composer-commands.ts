@@ -1,4 +1,26 @@
-import type { AgentSlashCommand } from '@superagent/shared'
+import type { AgentSlashCommand, SupportedLocale } from '@superagent/shared'
+
+const CLIENT_SLASH_COMMAND_DESCRIPTIONS_EN: Readonly<Record<string, string>> = {
+  new: 'Start a new session (resets the current router session in router mode)',
+  clear: 'Clear current chat and start a new session (triggers /clear hook in router mode)',
+  compact: 'Compact earlier messages into a summary checkpoint',
+  memory: 'Toggle the long-term memory sidebar',
+  tools: 'Open tool control and external MCP settings',
+  usage: 'Open usage and quota monitoring',
+  settings: 'Open the Agent Settings window',
+  policy: 'Switch tool approval policy',
+  help: 'Show all available slash commands',
+}
+
+export function getSlashCommandDescription(
+  cmd: AgentSlashCommand,
+  locale: SupportedLocale = 'zh-CN'
+): string {
+  if (locale === 'en-US' && cmd.source === 'client') {
+    return CLIENT_SLASH_COMMAND_DESCRIPTIONS_EN[cmd.name.toLowerCase()] ?? cmd.description
+  }
+  return cmd.description
+}
 
 export const CLIENT_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
   {

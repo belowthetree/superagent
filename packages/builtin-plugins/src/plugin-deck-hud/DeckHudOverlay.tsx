@@ -1,6 +1,7 @@
 import React from 'react'
 import { Bot, ChevronLeft, ChevronRight, Layers, Search } from 'lucide-react'
 import { getDeckDirections, type DeckState } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 export interface DeckHudOverlayProps {
   deckState: DeckState
@@ -23,6 +24,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   onOpenLauncher,
   onToggleParkedFocus,
 }) => {
+  const { l } = useI18n()
   const { enterDir, returnDir } = getDeckDirections(deckState.pagerSide)
   const isRight = deckState.pagerSide === 'right'
   const peekOffset = deckState.hasHome ? deckState.peekWidthDip : 0
@@ -54,17 +56,20 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
               <Layers size={18} />
             </div>
             <div>
-              <div className="text-[13.5px] font-semibold">翻页工作区为空</div>
+              <div className="text-[13.5px] font-semibold">{l('翻页工作区为空', 'Deck workspace is empty')}</div>
               <div className="text-[11.5px] mt-1" style={{ color: 'var(--desk-text-secondary)' }}>
-                按 Alt+Space 启动应用，打开的窗口会自动排成堆叠卡片
+                {l(
+                  '按 Alt+Space 启动应用，打开的窗口会自动排成堆叠卡片',
+                  'Press Alt+Space to launch an app; opened windows stack into cards automatically'
+                )}
               </div>
             </div>
             <div className="flex items-center gap-2">
               <button onClick={onOpenLauncher} className="desk-btn desk-btn-sm desk-btn-primary desk-pressable">
-                <Search size={12} /> 启动应用
+                <Search size={12} /> {l('启动应用', 'Launch App')}
               </button>
               <button onClick={onFocusHome} className="desk-btn desk-btn-sm desk-pressable">
-                <Bot size={12} /> 返回智体 ({returnLabel})
+                <Bot size={12} /> {l('返回智体 ({key})', 'Back to Agent ({key})', { key: returnLabel })}
               </button>
             </div>
           </div>
@@ -85,10 +90,10 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                 <button
                   onClick={onFocusHome}
                   className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill h-6 px-2 text-[11px] shrink-0"
-                  title={`返回常驻智体主页 (${returnLabel})`}
+                  title={l('返回常驻智体主页 ({key})', 'Return to Agent Home ({key})', { key: returnLabel })}
                 >
                   <Bot size={12} style={{ color: 'var(--desk-accent)' }} />
-                  <span>主页</span>
+                  <span>{l('主页', 'Home')}</span>
                 </button>
 
                 <span className="w-px h-3.5 shrink-0" style={{ background: 'var(--desk-separator)' }} />
@@ -98,8 +103,8 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
             <button
               onClick={() => onNavigate('l')}
               className="w-6 h-6 rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0"
-              title="向左翻页 (Win+←)"
-              aria-label="向左翻页"
+              title={l('向左翻页 (Win+←)', 'Previous page (Win+←)')}
+              aria-label={l('向左翻页', 'Previous page')}
             >
               <ChevronLeft size={13} />
             </button>
@@ -108,7 +113,9 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
               {deckState.pages.map((page, idx) => {
                 const isActive = idx === deckState.activeIndex
                 const shortTitle =
-                  page.title.length > 14 ? `${page.title.slice(0, 13)}…` : page.title || page.processName || `页 ${idx + 1}`
+                  page.title.length > 14
+                    ? `${page.title.slice(0, 13)}…`
+                    : page.title || page.processName || l('页 {index}', 'Page {index}', { index: idx + 1 })
                 const monogram = (page.processName || page.title || `${idx + 1}`)
                   .trim()
                   .slice(0, 1)
@@ -151,8 +158,8 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
             <button
               onClick={() => onNavigate('r')}
               className="w-6 h-6 rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0"
-              title="向右翻页 (Win+→)"
-              aria-label="向右翻页"
+              title={l('向右翻页 (Win+→)', 'Next page (Win+→)')}
+              aria-label={l('向右翻页', 'Next page')}
             >
               <ChevronRight size={13} />
             </button>
@@ -182,16 +189,16 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                       ? '1px solid #60a5fa'
                       : '1px solid var(--desk-border)',
                   }}
-                  title="聚焦右上角挂起窗口 (Win+S)"
+                  title={l('聚焦右上角挂起窗口 (Win+S)', 'Focus top-right parked window (Win+S)')}
                 >
-                  <span>挂起 {deckState.parkedWindows!.length}</span>
+                  <span>{l('挂起 {count}', 'Parked {count}', { count: deckState.parkedWindows!.length })}</span>
                   <span className="opacity-75">Win+S</span>
                 </button>
               </>
             )}
 
             <span className="hidden md:inline text-[10px] px-1 shrink-0" style={{ color: 'var(--desk-text-secondary)' }}>
-              {enterLabel} 翻页 · Win+↑ 放大/挂起
+              {l('{key} 翻页 · Win+↑ 放大/挂起', '{key} Page · Win+↑ Expand/Park', { key: enterLabel })}
             </span>
           </div>
         </div>

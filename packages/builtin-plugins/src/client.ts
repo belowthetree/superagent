@@ -1,4 +1,5 @@
 export * from './motion'
+export * from './i18n'
 export * from './plugin-wallpaper/WallpaperPlugin'
 export * from './plugin-statusbar/StatusBarPlugin'
 export * from './plugin-launcher/LauncherPlugin'

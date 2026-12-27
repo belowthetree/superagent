@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { BarChart3 } from 'lucide-react'
 import type { SessionUsageSummary } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 export interface ContextWindowMeterProps {
   usage: SessionUsageSummary | null
@@ -23,6 +24,7 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
   usage,
   onOpenUsageSettings,
 }) => {
+  const { l } = useI18n()
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
 
@@ -63,13 +65,19 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-label={
-          pct !== null ? `上下文窗口已使用 ${Math.round(pct)}%` : '上下文窗口：暂无数据'
+          pct !== null
+            ? l('上下文窗口已使用 {pct}%', 'Context window {pct}% used', { pct: Math.round(pct) })
+            : l('上下文窗口：暂无数据', 'Context window: no data')
         }
         aria-expanded={open}
         title={
           pct !== null
-            ? `上下文 ${formatTokenCount(used)} / ${formatTokenCount(max)} (${Math.round(pct)}%)`
-            : '查看用量与上下文窗口'
+            ? l('上下文 {used} / {max} ({pct}%)', 'Context {used} / {max} ({pct}%)', {
+                used: formatTokenCount(used),
+                max: formatTokenCount(max),
+                pct: Math.round(pct),
+              })
+            : l('查看用量与上下文窗口', 'View usage and context window')
         }
         className="select-none h-7 px-1.5 rounded-full inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--desk-bg-hover)]"
         style={{ color: 'var(--desk-text-secondary)' }}
@@ -116,11 +124,11 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
         >
           <div className="flex items-center justify-between">
             <span className="font-semibold text-[12px]" style={{ color: 'var(--desk-text-primary)' }}>
-              上下文窗口与用量
+              {l('上下文窗口与用量', 'Context Window & Usage')}
             </span>
             {pct !== null && (
               <span className="tabular-nums font-medium" style={{ color: ringColor }}>
-                已用 {pct.toFixed(1)}%
+                {l('已用 {pct}%', '{pct}% used', { pct: pct.toFixed(1) })}
               </span>
             )}
           </div>
@@ -141,11 +149,13 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
                 style={{ color: 'var(--desk-text-secondary)' }}
               >
                 <span>{used.toLocaleString()} tokens</span>
-                <span>上限 {max.toLocaleString()}</span>
+                <span>{l('上限 {max}', 'Limit {max}', { max: max.toLocaleString() })}</span>
               </div>
             </div>
           ) : (
-            <div style={{ color: 'var(--desk-text-secondary)' }}>暂无上下文窗口数据</div>
+            <div style={{ color: 'var(--desk-text-secondary)' }}>
+              {l('暂无上下文窗口数据', 'No context window data')}
+            </div>
           )}
 
           {usage && (
@@ -153,21 +163,21 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
               className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1.5 tabular-nums"
               style={{ borderTop: '1px solid var(--desk-separator)' }}
             >
-              <span style={{ color: 'var(--desk-text-secondary)' }}>输入 Token</span>
+              <span style={{ color: 'var(--desk-text-secondary)' }}>{l('输入 Token', 'Input tokens')}</span>
               <span className="text-right font-medium">{usage.inputTokens.toLocaleString()}</span>
-              <span style={{ color: 'var(--desk-text-secondary)' }}>输出 Token</span>
+              <span style={{ color: 'var(--desk-text-secondary)' }}>{l('输出 Token', 'Output tokens')}</span>
               <span className="text-right font-medium">{usage.outputTokens.toLocaleString()}</span>
               {usage.cachedInputTokens > 0 && (
                 <>
-                  <span style={{ color: 'var(--desk-text-secondary)' }}>缓存命中</span>
+                  <span style={{ color: 'var(--desk-text-secondary)' }}>{l('缓存命中', 'Cached input')}</span>
                   <span className="text-right font-medium">{usage.cachedInputTokens.toLocaleString()}</span>
                 </>
               )}
-              <span style={{ color: 'var(--desk-text-secondary)' }}>累计轮次</span>
+              <span style={{ color: 'var(--desk-text-secondary)' }}>{l('累计轮次', 'Turns')}</span>
               <span className="text-right font-medium">{usage.turnCount}</span>
               {costText && (
                 <>
-                  <span style={{ color: 'var(--desk-text-secondary)' }}>估算费用</span>
+                  <span style={{ color: 'var(--desk-text-secondary)' }}>{l('估算费用', 'Estimated cost')}</span>
                   <span className="text-right font-medium">{costText}</span>
                 </>
               )}
@@ -184,7 +194,7 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
               className="desk-btn desk-btn-sm w-full justify-center gap-1.5 mt-0.5"
             >
               <BarChart3 size={12} />
-              <span>查看全部使用情况</span>
+              <span>{l('查看全部使用情况', 'View All Usage')}</span>
             </button>
           )}
         </div>

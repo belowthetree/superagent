@@ -23,6 +23,7 @@ import {
   type AgentStatusSummary,
   type AgentWorkspace,
 } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 export type SidebarGroupMode = 'workspace' | 'status' | 'timeline'
 
@@ -101,9 +102,9 @@ export function resolveDefaultNewSessionWorkspaceId(
   return workspaces.some((w) => w.id === active.workspaceId) ? active.workspaceId : undefined
 }
 
-function formatRelativeAge(ts: number): string {
+function formatRelativeAge(ts: number, justNowLabel: string): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000))
-  if (diffSec < 60) return '刚刚'
+  if (diffSec < 60) return justNowLabel
   const diffMin = Math.floor(diffSec / 60)
   if (diffMin < 60) return `${diffMin}m`
   const diffHr = Math.floor(diffMin / 60)
@@ -141,6 +142,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   onOpenPath,
   onNotify,
 }) => {
+  const { l, t } = useI18n()
   const [search, setSearch] = useState('')
   const [groupMode, setGroupMode] = useState<SidebarGroupMode>('workspace')
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false)
@@ -245,15 +247,15 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     if (!q) return allArchived
     return allArchived.filter((s) => {
       const wsName = s.workspaceId ? wsById.get(s.workspaceId)?.name ?? '' : ''
-      const routerText = s.sessionKind === 'router' ? '路由' : ''
+      const routerText = s.sessionKind === 'router' ? l('路由', 'router') : ''
       return (
         s.title.toLowerCase().includes(q) ||
         (s.lastPreview ?? '').toLowerCase().includes(q) ||
         wsName.toLowerCase().includes(q) ||
-        routerText.includes(q)
+        routerText.toLowerCase().includes(q)
       )
     })
-  }, [sessions, search, wsById])
+  }, [sessions, search, wsById, l])
 
   const archivedExpanded =
     !archivedCollapsed ||
@@ -294,11 +296,11 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       else idle.push(s)
     }
     return [
-      { key: 'waiting', label: '待审批', items: waiting, dotColor: 'var(--desk-warning)' },
-      { key: 'running', label: '运行中', items: running, dotColor: 'var(--desk-accent)' },
-      { key: 'idle', label: '空闲', items: idle, dotColor: 'var(--desk-text-secondary)' },
+      { key: 'waiting', label: l('待审批', 'Awaiting approval'), items: waiting, dotColor: 'var(--desk-warning)' },
+      { key: 'running', label: l('运行中', 'Running'), items: running, dotColor: 'var(--desk-accent)' },
+      { key: 'idle', label: l('空闲', 'Idle'), items: idle, dotColor: 'var(--desk-text-secondary)' },
     ].filter((g) => g.items.length > 0)
-  }, [regularSessions, runningSessionIds, pendingApprovalSessionIds])
+  }, [regularSessions, runningSessionIds, pendingApprovalSessionIds, l])
 
   const visibleSessionIds = useMemo(() => {
     const ids = new Set<string>()
@@ -411,7 +413,11 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         }
         setGroupMode('workspace')
         setPreferredWorkspaceId(conflict.id)
-        onNotify?.(`工作区「${conflict.name}」已绑定该目录`)
+        onNotify?.(
+          l('工作区「{name}」已绑定该目录', 'Workspace "{name}" is already bound to this folder', {
+            name: conflict.name,
+          })
+        )
         return
       }
     }
@@ -428,9 +434,13 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       setNewWsName('')
       setNewWsPath('')
       setShowAddWs(false)
-      onNotify?.(`已新建工作区「${clean}」`)
+      onNotify?.(l('已新建工作区「{name}」', 'Created workspace "{name}"', { name: clean }))
     } catch (err) {
-      onNotify?.(`创建工作区失败：${err instanceof Error ? err.message : String(err)}`)
+      onNotify?.(
+        l('创建工作区失败：{err}', 'Failed to create workspace: {err}', {
+          err: err instanceof Error ? err.message : String(err),
+        })
+      )
     }
   }
 
@@ -444,10 +454,14 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       }
       setGroupMode('workspace')
       setPreferredWorkspaceId(existing.id)
-      onNotify?.(`工作区「${existing.name}」已绑定该目录`)
+      onNotify?.(
+        l('工作区「{name}」已绑定该目录', 'Workspace "{name}" is already bound to this folder', {
+          name: existing.name,
+        })
+      )
       return
     }
-    const name = deriveWorkspaceNameFromPath(trimmedDir) || '新工作区'
+    const name = deriveWorkspaceNameFromPath(trimmedDir) || l('新工作区', 'New Workspace')
     const color = WORKSPACE_COLORS[workspaces.length % WORKSPACE_COLORS.length]
     try {
       const created = await onCreateWorkspace({ name, rootPath: trimmedDir, color })
@@ -455,9 +469,15 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         setPreferredWorkspaceId(created.id)
       }
       setGroupMode('workspace')
-      onNotify?.(`已从目录新建工作区「${name}」`)
+      onNotify?.(
+        l('已从目录新建工作区「{name}」', 'Created workspace "{name}" from folder', { name })
+      )
     } catch (err) {
-      onNotify?.(`创建工作区失败：${err instanceof Error ? err.message : String(err)}`)
+      onNotify?.(
+        l('创建工作区失败：{err}', 'Failed to create workspace: {err}', {
+          err: err instanceof Error ? err.message : String(err),
+        })
+      )
     }
   }
 
@@ -467,11 +487,19 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     if (!trimmedDir) return
     const conflict = findWorkspaceByDir(trimmedDir, ws.id)
     if (conflict) {
-      onNotify?.(`工作区「${conflict.name}」已绑定该目录，未修改`)
+      onNotify?.(
+        l(
+          '工作区「{name}」已绑定该目录，未修改',
+          'Workspace "{name}" is already bound to this folder; unchanged',
+          { name: conflict.name }
+        )
+      )
       return
     }
     onUpdateWorkspace(ws.id, { rootPath: trimmedDir })
-    onNotify?.(`已绑定目录到工作区「${ws.name}」`)
+    onNotify?.(
+      l('已绑定目录到工作区「{name}」', 'Bound folder to workspace "{name}"', { name: ws.name })
+    )
   }
 
   const renderDeleteConfirmBar = (ses: AgentSessionMeta) => (
@@ -484,27 +512,29 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       }}
     >
       <span className="truncate font-medium" style={{ color: 'var(--desk-danger)' }}>
-        {ses.sessionKind === 'router' ? '确认永久删除路由会话？' : '确认删除此会话？'}
+        {ses.sessionKind === 'router'
+          ? l('确认永久删除路由会话？', 'Permanently delete this router session?')
+          : l('确认删除此会话？', 'Delete this session?')}
       </span>
       <div className="flex items-center gap-1 shrink-0">
         <button
           type="button"
-          aria-label="取消删除会话"
+          aria-label={l('取消删除会话', 'Cancel deleting session')}
           onClick={() => setConfirmDeleteSessionId(null)}
           className="desk-btn desk-btn-sm h-5 px-1.5 text-[10px] desk-pressable"
         >
-          取消
+          {t('common.cancel')}
         </button>
         <button
           type="button"
-          aria-label="确认删除会话"
+          aria-label={l('确认删除会话', 'Confirm deleting session')}
           onClick={() => {
             setConfirmDeleteSessionId(null)
             onDeleteSession(ses.id)
           }}
           className="desk-btn desk-btn-sm desk-btn-danger h-5 px-1.5 text-[10px] desk-pressable"
         >
-          确认删除
+          {l('确认删除', 'Delete')}
         </button>
       </div>
     </div>
@@ -543,13 +573,13 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               <span
                 className="w-2 h-2 rounded-full"
                 style={{ background: 'var(--desk-warning)' }}
-                title="待审批"
+                title={l('待审批', 'Awaiting approval')}
               />
             ) : ses.unread && !selected ? (
               <span
                 className="w-2 h-2 rounded-full"
                 style={{ background: 'var(--desk-accent)' }}
-                title="有新回复"
+                title={l('有新回复', 'Unread reply')}
               />
             ) : (
               <span
@@ -589,14 +619,14 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             className="text-[10px] tabular-nums shrink-0 group-hover:hidden"
             style={{ color: 'var(--desk-text-secondary)' }}
           >
-            {formatRelativeAge(ses.updatedAt)}
+            {formatRelativeAge(ses.updatedAt, l('刚刚', 'just now'))}
           </span>
           <div
             className="hidden group-hover:flex items-center gap-0.5 shrink-0"
             onClick={(e) => e.stopPropagation()}
           >
             <button
-              title={ses.pinned ? '取消置顶' : '置顶'}
+              title={ses.pinned ? l('取消置顶', 'Unpin') : l('置顶', 'Pin')}
               onClick={() => {
                 setConfirmDeleteSessionId(null)
                 onPinSession(ses.id, !ses.pinned)
@@ -606,7 +636,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               <Pin size={10} />
             </button>
             <button
-              title="重命名"
+              title={l('重命名', 'Rename')}
               onClick={() => {
                 setConfirmDeleteSessionId(null)
                 setEditingSessionId(ses.id)
@@ -618,7 +648,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             </button>
             {workspaces.length > 0 && ses.sessionKind !== 'router' && (
               <button
-                title="移动到工作区"
+                title={l('移动到工作区', 'Move to workspace')}
                 onClick={() => {
                   setConfirmDeleteSessionId(null)
                   setMoveMenuSessionId((cur) => (cur === ses.id ? null : ses.id))
@@ -630,8 +660,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             )}
             {onArchiveSession && ses.sessionKind !== 'router' && (
               <button
-                title="归档会话"
-                aria-label="归档会话"
+                title={l('归档会话', 'Archive session')}
+                aria-label={l('归档会话', 'Archive session')}
                 onClick={() => {
                   setConfirmDeleteSessionId(null)
                   onArchiveSession(ses.id)
@@ -642,8 +672,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               </button>
             )}
             <button
-              title="删除会话"
-              aria-label="删除会话"
+              title={l('删除会话', 'Delete session')}
+              aria-label={l('删除会话', 'Delete session')}
               onClick={() => {
                 setMoveMenuSessionId(null)
                 setConfirmDeleteSessionId((cur) => (cur === ses.id ? null : ses.id))
@@ -668,7 +698,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               {ws.name}
             </span>
           )}
-          <span className="truncate">{ses.lastPreview || `${ses.messageCount} 条消息`}</span>
+          <span className="truncate">
+            {ses.lastPreview || l('{count} 条消息', '{count} messages', { count: ses.messageCount })}
+          </span>
         </div>
 
         {moveMenuSessionId === ses.id && ses.sessionKind !== 'router' && (
@@ -678,7 +710,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             style={{ zIndex: 80, boxShadow: '0 10px 28px rgba(0,0,0,0.35)' }}
           >
             <div className="px-2 py-0.5 text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
-              移动到工作区
+              {l('移动到工作区', 'Move to workspace')}
             </div>
             <button
               onClick={() => {
@@ -690,7 +722,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                 background: !ses.workspaceId ? 'var(--desk-accent-soft)' : 'transparent',
               }}
             >
-              未分组
+              {l('未分组', 'Ungrouped')}
             </button>
             {workspaces.map((w) => (
               <button
@@ -731,7 +763,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             className="pl-5 py-1 text-left text-[10.5px] cursor-pointer hover:opacity-100 opacity-75"
             style={{ color: 'var(--desk-accent)' }}
           >
-            展开更多 ({hiddenCount})
+            {l('展开更多 ({count})', 'Show more ({count})', { count: hiddenCount })}
           </button>
         )}
         {expanded && list.length > MAX_VISIBLE_PER_GROUP && !search.trim() && (
@@ -740,7 +772,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             className="pl-5 py-1 text-left text-[10.5px] cursor-pointer hover:opacity-100 opacity-75"
             style={{ color: 'var(--desk-text-secondary)' }}
           >
-            收起
+            {l('收起', 'Collapse')}
           </button>
         )}
       </div>
@@ -759,7 +791,13 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       <div className="p-2 flex flex-col gap-1.5 shrink-0">
         <div className="flex items-center gap-1.5">
           <button
-            title={activeWorkspace ? `在工作区「${activeWorkspace.name}」新建会话` : '新建会话'}
+            title={
+              activeWorkspace
+                ? l('在工作区「{name}」新建会话', 'New session in "{name}"', {
+                    name: activeWorkspace.name,
+                  })
+                : l('新建会话', 'New Session')
+            }
             onClick={() => {
               if (activeWorkspace?.collapsed) {
                 onUpdateWorkspace(activeWorkspace.id, { collapsed: false })
@@ -768,14 +806,14 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             }}
             className="desk-btn desk-btn-sm desk-btn-primary flex-1 justify-center desk-pressable"
           >
-            <Plus size={13} /> 新建会话
+            <Plus size={13} /> {l('新建会话', 'New Session')}
           </button>
           <button
             type="button"
             disabled={pickingDirWs}
             onClick={() => void handleQuickCreateWorkspaceFromDir()}
-            title="选择目录新建工作区"
-            aria-label="选择目录新建工作区"
+            title={l('选择目录新建工作区', 'Create workspace from folder')}
+            aria-label={l('选择目录新建工作区', 'Create workspace from folder')}
             className="desk-btn desk-btn-sm desk-btn-icon shrink-0 desk-pressable"
           >
             {pickingDirWs ? (
@@ -791,15 +829,15 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             setConfirmDeleteSessionId(null)
             setSearch(e.target.value)
           }}
-          placeholder="搜索工作区或会话..."
+          placeholder={l('搜索工作区或会话...', 'Search workspaces or sessions...')}
           className="desk-field h-7 text-[11.5px]"
         />
-        <div className="desk-segmented w-full h-6 p-0.5" role="group" aria-label="会话分组方式">
+        <div className="desk-segmented w-full h-6 p-0.5" role="group" aria-label={l('会话分组方式', 'Session grouping')}>
           {(
             [
-              { id: 'workspace', label: '工作区' },
-              { id: 'status', label: '状态' },
-              { id: 'timeline', label: '时间' },
+              { id: 'workspace', label: l('工作区', 'Workspace') },
+              { id: 'status', label: l('状态', 'Status') },
+              { id: 'timeline', label: l('时间', 'Timeline') },
             ] as const
           ).map((opt) => (
             <button
@@ -827,12 +865,12 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               style={{ color: 'var(--desk-text-secondary)' }}
             >
               <Route size={11} style={{ color: 'var(--desk-accent)' }} />
-              <span className="flex-1 truncate">搜索路由</span>
+              <span className="flex-1 truncate">{l('搜索路由', 'Search Router')}</span>
               {onResetRouterSession && (
                 <button
                   type="button"
-                  title="新建路由会话（归档当前会话）"
-                  aria-label="新建路由会话"
+                  title={l('新建路由会话（归档当前会话）', 'New router session (archives current)')}
+                  aria-label={l('新建路由会话', 'New router session')}
                   onClick={() => onResetRouterSession()}
                   className="p-0.5 rounded hover:opacity-100 opacity-70 cursor-pointer"
                 >
@@ -856,7 +894,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               style={{ color: 'var(--desk-text-secondary)' }}
             >
               {pinnedCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
-              <span>已置顶</span>
+              <span>{l('已置顶', 'Pinned')}</span>
               <span className="opacity-70 tabular-nums">({pinnedSessions.length})</span>
             </button>
             {!pinnedCollapsed && (
@@ -930,14 +968,14 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                       onClick={(e) => e.stopPropagation()}
                     >
                       <button
-                        title={`在「${ws.name}」新建会话`}
+                        title={l('在「{name}」新建会话', 'New session in "{name}"', { name: ws.name })}
                         onClick={() => onCreateSession(ws.id)}
                         className="p-0.5 rounded hover:opacity-100 opacity-75 cursor-pointer"
                       >
                         <Plus size={11} />
                       </button>
                       <button
-                        title="工作区操作"
+                        title={l('工作区操作', 'Workspace actions')}
                         onClick={() => setWsMenuId((cur) => (cur === ws.id ? null : ws.id))}
                         className="p-0.5 rounded hover:opacity-100 opacity-75 cursor-pointer"
                       >
@@ -960,7 +998,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                         }}
                         className="px-2 py-1 rounded text-left text-[11px] hover:opacity-90 cursor-pointer"
                       >
-                        重命名工作区
+                        {l('重命名工作区', 'Rename workspace')}
                       </button>
                       <button
                         disabled={pickingDirWs}
@@ -969,7 +1007,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                         }}
                         className="px-2 py-1 rounded text-left text-[11px] hover:opacity-90 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
-                        绑定/修改目录
+                        {l('绑定/修改目录', 'Bind / change folder')}
                       </button>
                       {ws.rootPath && onOpenPath && (
                         <button
@@ -979,7 +1017,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                           }}
                           className="px-2 py-1 rounded text-left text-[11px] hover:opacity-90 cursor-pointer"
                         >
-                          在资源管理器打开
+                          {l('在资源管理器打开', 'Open in Explorer')}
                         </button>
                       )}
                       <button
@@ -990,7 +1028,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                         className="px-2 py-1 rounded text-left text-[11px] hover:opacity-90 cursor-pointer"
                         style={{ color: 'var(--desk-danger)' }}
                       >
-                        删除工作区（保留会话）
+                        {l('删除工作区（保留会话）', 'Delete workspace (keep sessions)')}
                       </button>
                     </div>
                   )}
@@ -1001,7 +1039,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                         className="pl-6 py-1 text-[10.5px]"
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
-                        暂无会话
+                        {l('暂无会话', 'No sessions')}
                       </div>
                     ) : (
                       renderTruncatedGroup(`ws:${ws.id}`, items)
@@ -1022,12 +1060,12 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               >
                 {ungroupedCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
                 <Folder size={12} className="shrink-0 opacity-70" />
-                <span className="truncate flex-1">未分组</span>
+                <span className="truncate flex-1">{l('未分组', 'Ungrouped')}</span>
                 <span className="text-[10px] font-normal tabular-nums opacity-60 group-hover:hidden">
                   {groupedByWorkspace.ungrouped.length}
                 </span>
                 <button
-                  title="新建未分组会话"
+                  title={l('新建未分组会话', 'New ungrouped session')}
                   onClick={(e) => {
                     e.stopPropagation()
                     onCreateSession(undefined)
@@ -1079,7 +1117,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             >
               {archivedExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
               <Archive size={11} className="opacity-75" />
-              <span>已归档</span>
+              <span>{l('已归档', 'Archived')}</span>
               <span className="opacity-70 tabular-nums">({archivedSessions.length})</span>
             </button>
             {archivedExpanded && (
@@ -1115,7 +1153,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                           className="text-[10px] tabular-nums shrink-0 group-hover:hidden"
                           style={{ color: 'var(--desk-text-secondary)' }}
                         >
-                          {formatRelativeAge(ses.archivedAt ?? ses.updatedAt)}
+                          {formatRelativeAge(ses.archivedAt ?? ses.updatedAt, l('刚刚', 'just now'))}
                         </span>
                         <div
                           className="hidden group-hover:flex items-center gap-0.5 shrink-0"
@@ -1126,10 +1164,10 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                               type="button"
                               title={
                                 ses.sessionKind === 'router'
-                                  ? '恢复为当前活跃路由会话'
-                                  : '恢复会话'
+                                  ? l('恢复为当前活跃路由会话', 'Restore as active router session')
+                                  : l('恢复会话', 'Restore session')
                               }
-                              aria-label="恢复会话"
+                              aria-label={l('恢复会话', 'Restore session')}
                               onClick={() => {
                                 setConfirmDeleteSessionId(null)
                                 onRestoreSession(ses)
@@ -1142,8 +1180,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                           )}
                           <button
                             type="button"
-                            title="删除会话"
-                            aria-label="删除会话"
+                            title={l('删除会话', 'Delete session')}
+                            aria-label={l('删除会话', 'Delete session')}
                             onClick={() =>
                               setConfirmDeleteSessionId((cur) => (cur === ses.id ? null : ses.id))
                             }
@@ -1159,7 +1197,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
                         {ses.sessionKind === 'router' && (
-                          <span className="desk-chip h-4 px-1.5 text-[9.5px] shrink-0">路由</span>
+                          <span className="desk-chip h-4 px-1.5 text-[9.5px] shrink-0">
+                            {l('路由', 'Router')}
+                          </span>
                         )}
                         {ws && ses.sessionKind !== 'router' && (
                           <span className="desk-chip h-4 px-1.5 text-[9.5px] shrink-0 flex items-center gap-1">
@@ -1171,7 +1211,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                           </span>
                         )}
                         <span className="truncate">
-                          {ses.lastPreview || `${ses.messageCount} 条消息`}
+                          {ses.lastPreview ||
+                            l('{count} 条消息', '{count} messages', { count: ses.messageCount })}
                         </span>
                       </div>
                       {confirmDeleteSessionId === ses.id && renderDeleteConfirmBar(ses)}
@@ -1188,7 +1229,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             className="text-[11px] text-center py-6 px-2"
             style={{ color: 'var(--desk-text-secondary)' }}
           >
-            {search.trim() ? '无匹配会话' : '点击上方「新建会话」开始对话'}
+            {search.trim()
+              ? l('无匹配会话', 'No matching sessions')
+              : l('点击上方「新建会话」开始对话', 'Click "New Session" above to start chatting')}
           </div>
         )}
       </div>
@@ -1201,11 +1244,11 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         {showAddWs ? (
           <div className="desk-card p-2 flex flex-col gap-1.5 text-[11px]">
             <div className="flex items-center justify-between">
-              <span className="font-semibold">添加工作区</span>
+              <span className="font-semibold">{l('添加工作区', 'Add Workspace')}</span>
               <button
                 onClick={() => setShowAddWs(false)}
                 className="cursor-pointer opacity-70 hover:opacity-100"
-                aria-label="取消"
+                aria-label={t('common.cancel')}
               >
                 <X size={12} />
               </button>
@@ -1217,14 +1260,14 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void handleSubmitAddWorkspace()
               }}
-              placeholder="工作区名称（如 superagent）"
+              placeholder={l('工作区名称（如 superagent）', 'Workspace name (e.g. superagent)')}
               className="desk-field h-7 text-[11px]"
             />
             <div className="flex gap-1">
               <input
                 value={newWsPath}
                 onChange={(e) => setNewWsPath(e.target.value)}
-                placeholder="可选绑定目录..."
+                placeholder={l('可选绑定目录...', 'Optional folder path...')}
                 className="desk-field h-7 text-[10.5px] font-mono flex-1 min-w-0"
               />
               <button
@@ -1243,7 +1286,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                 }}
                 className="desk-btn desk-btn-sm shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                浏览
+                {l('浏览', 'Browse')}
               </button>
             </div>
             <div className="flex items-center justify-between">
@@ -1259,7 +1302,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                       outline: newWsColor === c ? '2px solid var(--desk-text-primary)' : 'none',
                       outlineOffset: 1,
                     }}
-                    aria-label={`选择颜色 ${c}`}
+                    aria-label={l('选择颜色 {color}', 'Select color {color}', { color: c })}
                   />
                 ))}
               </div>
@@ -1269,7 +1312,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                 onClick={() => void handleSubmitAddWorkspace()}
                 className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
               >
-                创建
+                {l('创建', 'Create')}
               </button>
             </div>
           </div>
@@ -1295,13 +1338,15 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                 />
               )}
               <span className="truncate">
-                {pickingDirWs ? '正在选择目录...' : '选择目录新建工作区'}
+                {pickingDirWs
+                  ? l('正在选择目录...', 'Choosing folder...')
+                  : l('选择目录新建工作区', 'New workspace from folder')}
               </span>
             </button>
             <button
               type="button"
-              title="手动添加工作区"
-              aria-label="手动添加工作区"
+              title={l('手动添加工作区', 'Add workspace manually')}
+              aria-label={l('手动添加工作区', 'Add workspace manually')}
               onClick={() => setShowAddWs(true)}
               className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0 desk-pressable"
             >
@@ -1314,7 +1359,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       {/* 右边缘拖拽调宽手柄 */}
       <div
         onPointerDown={startResize}
-        title="拖拽调整侧栏宽度"
+        title={l('拖拽调整侧栏宽度', 'Drag to resize sidebar')}
         className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:opacity-100 opacity-0 transition-opacity"
         style={{ background: 'var(--desk-accent)' }}
       />

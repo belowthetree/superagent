@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import type { AgentToolCallRecord, AgentToolDetail } from '@superagent/shared'
+import { useI18n } from '../i18n'
 import { stripWorkspaceCwdPrefix } from './conversation-model'
 import {
   buildLineDiff,
@@ -45,7 +46,9 @@ const InlineCopyBtn: React.FC<{
   text: string
   label?: string
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ text, label = '复制', onCopyText }) => {
+}> = ({ text, label, onCopyText }) => {
+  const { t } = useI18n()
+  const resolvedLabel = label ?? t('common.copy')
   const [copied, setCopied] = useState(false)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -90,20 +93,21 @@ const InlineCopyBtn: React.FC<{
       onClick={handleCopy}
       className="select-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--desk-bg-hover)] cursor-pointer transition-colors"
       style={{ color: copied ? 'var(--desk-success)' : 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-xs)' }}
-      aria-label={label}
-      title={copied ? '已复制' : label}
+      aria-label={resolvedLabel}
+      title={copied ? t('common.copied') : resolvedLabel}
     >
       {copied ? <Check size={11} /> : <Copy size={11} />}
-      <span>{copied ? '已复制' : '复制'}</span>
+      <span>{copied ? t('common.copied') : t('common.copy')}</span>
     </button>
   )
 }
 
 const DiffViewer: React.FC<{ lines: DiffLine[] }> = ({ lines }) => {
+  const { l } = useI18n()
   if (lines.length === 0) {
     return (
       <div className="px-2.5 py-2 text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-        无文本差异
+        {l('无文本差异', 'No text differences')}
       </div>
     )
   }
@@ -203,24 +207,24 @@ export interface ToolCallDetailsViewProps {
   onCopyText?: (text: string) => Promise<void> | void
 }
 
-const SOURCE_LABELS: Record<'builtin' | 'plugin' | 'mcp' | 'acp', string> = {
-  builtin: '内置',
-  plugin: '插件',
-  mcp: 'MCP',
-  acp: 'ACP',
-}
-
-const RISK_META = {
-  read: { label: '只读', tone: 'desk-chip-success' },
-  mutate: { label: '变更', tone: '' },
-  dangerous: { label: '危险', tone: 'desk-chip-danger' },
-} as const
-
 export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
   call,
   cwd,
   onCopyText,
 }) => {
+  const { l, t } = useI18n()
+  const sourceLabels: Record<'builtin' | 'plugin' | 'mcp' | 'acp', string> = {
+    builtin: l('内置', 'Built-in'),
+    plugin: l('插件', 'Plugin'),
+    mcp: 'MCP',
+    acp: 'ACP',
+  }
+  const riskMetaMap = {
+    read: { label: l('只读', 'Read-only'), tone: 'desk-chip-success' },
+    mutate: { label: l('变更', 'Mutate'), tone: '' },
+    dangerous: { label: l('危险', 'Dangerous'), tone: 'desk-chip-danger' },
+  } as const
+
   const detail: AgentToolDetail | undefined = useMemo(
     () =>
       call.detail ??
@@ -240,13 +244,13 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
     return buildLineDiff(detail.oldString ?? '', detail.newString ?? '')
   }, [detail])
 
-  const riskMeta = RISK_META[call.risk] ?? RISK_META.mutate
+  const riskMeta = riskMetaMap[call.risk] ?? riskMetaMap.mutate
 
   const renderBody = () => {
     if (detail?.type === 'edit') {
-      const displayPath = detail.filePath ? stripWorkspaceCwdPrefix(detail.filePath, cwd) : '文件编辑'
+      const displayPath = detail.filePath ? stripWorkspaceCwdPrefix(detail.filePath, cwd) : l('文件编辑', 'File Edit')
       const rawDiffText =
-        detail.unifiedDiff ?? diffLines.map((l) => l.content).join('\n')
+        detail.unifiedDiff ?? diffLines.map((line) => line.content).join('\n')
       return (
         <div
           className="rounded-md overflow-hidden"
@@ -260,7 +264,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
               <FileCode2 size={12} className="shrink-0 opacity-75" />
               <span className="truncate" title={detail.filePath}>{displayPath}</span>
             </span>
-            {rawDiffText && <InlineCopyBtn text={rawDiffText} label="复制差异" onCopyText={onCopyText} />}
+            {rawDiffText && <InlineCopyBtn text={rawDiffText} label={l('复制差异', 'Copy diff')} onCopyText={onCopyText} />}
           </div>
           <DiffViewer lines={diffLines} />
         </div>
@@ -268,7 +272,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
     }
 
     if (detail?.type === 'write') {
-      const displayPath = detail.filePath ? stripWorkspaceCwdPrefix(detail.filePath, cwd) : '新建文件'
+      const displayPath = detail.filePath ? stripWorkspaceCwdPrefix(detail.filePath, cwd) : l('新建文件', 'New File')
       return (
         <div
           className="rounded-md overflow-hidden"
@@ -282,13 +286,13 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
               <FileCode2 size={12} className="shrink-0 opacity-75" />
               <span className="truncate" title={detail.filePath}>{displayPath}</span>
             </span>
-            {detail.content && <InlineCopyBtn text={detail.content} label="复制内容" onCopyText={onCopyText} />}
+            {detail.content && <InlineCopyBtn text={detail.content} label={l('复制内容', 'Copy content')} onCopyText={onCopyText} />}
           </div>
           {detail.content ? (
             <LineNumberCodeView content={detail.content} startLine={1} />
           ) : (
             <div className="px-2.5 py-2 text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-              空文件
+              {l('空文件', 'Empty file')}
             </div>
           )}
         </div>
@@ -296,7 +300,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
     }
 
     if (detail?.type === 'read') {
-      const displayPath = detail.filePath ? stripWorkspaceCwdPrefix(detail.filePath, cwd) : '文件预览'
+      const displayPath = detail.filePath ? stripWorkspaceCwdPrefix(detail.filePath, cwd) : l('文件预览', 'File Preview')
       return (
         <div
           className="rounded-md overflow-hidden"
@@ -313,13 +317,13 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
                 <span className="opacity-65 shrink-0">:{detail.offset}</span>
               )}
             </span>
-            {detail.content && <InlineCopyBtn text={detail.content} label="复制文件片段" onCopyText={onCopyText} />}
+            {detail.content && <InlineCopyBtn text={detail.content} label={l('复制文件片段', 'Copy file snippet')} onCopyText={onCopyText} />}
           </div>
           {detail.content ? (
             <LineNumberCodeView content={detail.content} startLine={detail.offset ?? 1} />
           ) : (
             <div className="px-2.5 py-2 text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-              暂无返回内容
+              {l('暂无返回内容', 'No content returned')}
             </div>
           )}
         </div>
@@ -353,7 +357,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
                 </span>
               )}
             </span>
-            <InlineCopyBtn text={fullCopy} label="复制命令与输出" onCopyText={onCopyText} />
+            <InlineCopyBtn text={fullCopy} label={l('复制命令与输出', 'Copy command and output')} onCopyText={onCopyText} />
           </div>
           <pre
             className="desk-chat-selectable select-text cursor-text p-2.5 overflow-x-auto max-w-full font-mono leading-snug whitespace-pre m-0"
@@ -416,7 +420,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
                       className="shrink-0 inline-flex items-center gap-1 text-[10.5px]"
                       style={{ color: 'var(--desk-accent)' }}
                     >
-                      打开 <ExternalLink size={10} />
+                      {t('common.open')} <ExternalLink size={10} />
                     </a>
                   )}
                 </div>
@@ -458,7 +462,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
                 className="select-none shrink-0 inline-flex items-center gap-1 text-[10.5px]"
                 style={{ color: 'var(--desk-accent)' }}
               >
-                打开 <ExternalLink size={10} />
+                {t('common.open')} <ExternalLink size={10} />
               </a>
             )}
           </div>
@@ -483,7 +487,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
         >
           <div className="select-none flex items-center justify-between text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
             <span className="inline-flex items-center gap-1 font-medium">
-              <ListTodo size={12} /> 任务清单
+              <ListTodo size={12} /> {l('任务清单', 'Task List')}
             </span>
             <span className="tabular-nums">{done}/{detail.todos.length}</span>
           </div>
@@ -520,7 +524,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
         >
           <div className="select-none flex items-center justify-between text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
             <span className="inline-flex items-center gap-1 font-medium">
-              <ClipboardList size={12} /> {detail.title || '执行计划'}
+              <ClipboardList size={12} /> {detail.title || l('执行计划', 'Execution Plan')}
             </span>
             <span className="tabular-nums">{done}/{detail.steps.length}</span>
           </div>
@@ -564,7 +568,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
       <>
         <div>
           <div className="select-none text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
-            参数
+            {l('参数', 'Arguments')}
           </div>
           <pre
             className="desk-chat-selectable select-text cursor-text p-2 rounded overflow-x-auto max-w-full font-mono leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
@@ -584,7 +588,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
               className="select-none text-[10px] mb-0.5"
               style={{ color: call.error ? 'var(--desk-danger)' : 'var(--desk-text-secondary)' }}
             >
-              {call.error ? '错误' : '结果'}
+              {call.error ? l('错误', 'Error') : l('结果', 'Result')}
             </div>
             <pre
               className="desk-chat-selectable select-text cursor-text p-2 rounded overflow-x-auto max-w-full font-mono leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
@@ -622,9 +626,9 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
         <span className="font-mono font-medium break-all" style={{ color: 'var(--desk-text-primary)' }}>
           {call.name}
         </span>
-        <span className="desk-chip">{SOURCE_LABELS[call.source] ?? call.source}</span>
+        <span className="desk-chip">{sourceLabels[call.source] ?? call.source}</span>
         <span className={`desk-chip ${riskMeta.tone}`}>{riskMeta.label}</span>
-        {call.truncated && <span className="desk-chip">已截断</span>}
+        {call.truncated && <span className="desk-chip">{l('已截断', 'Truncated')}</span>}
         {call.durationMs !== undefined && (
           <span className="tabular-nums">{call.durationMs}ms</span>
         )}
@@ -636,7 +640,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
         {call.progressMessages && call.progressMessages.length > 0 && (
           <div>
             <div className="select-none text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
-              进度
+              {l('进度', 'Progress')}
             </div>
             <div
               className="desk-chat-selectable select-text cursor-text flex flex-col gap-0.5 font-mono text-[10.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"

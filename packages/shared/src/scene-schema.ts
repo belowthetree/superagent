@@ -1,5 +1,11 @@
 import { z } from 'zod'
 import type { DisplayMetrics } from './display'
+import {
+  DEFAULT_LOCALE_MODE,
+  normalizeLocaleMode,
+  type LocaleMode,
+  type SupportedLocale,
+} from './i18n'
 
 export type CanvasLayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
 
@@ -12,11 +18,14 @@ export type ThemeMode = 'light' | 'dark' | 'system'
 export interface AppearanceConfig {
   themeMode: ThemeMode
   fontSize: number
+  locale: LocaleMode
 }
 
 export interface AppearanceState extends AppearanceConfig {
   systemDark: boolean
   effectiveTheme: 'light' | 'dark'
+  systemLocale: string
+  effectiveLocale: SupportedLocale
 }
 
 export const APPEARANCE_FONT_SIZE_MIN = 11
@@ -25,6 +34,7 @@ export const APPEARANCE_FONT_SIZE_MAX = 18
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   themeMode: 'light',
   fontSize: 13,
+  locale: DEFAULT_LOCALE_MODE,
 }
 
 export function isDarkThemePreset(presetId: ThemePresetId): boolean {
@@ -44,7 +54,8 @@ export function normalizeAppearanceConfig(
     typeof sizeRaw === 'number' && Number.isFinite(sizeRaw)
       ? Math.min(APPEARANCE_FONT_SIZE_MAX, Math.max(APPEARANCE_FONT_SIZE_MIN, Math.round(sizeRaw)))
       : DEFAULT_APPEARANCE_CONFIG.fontSize
-  return { themeMode, fontSize }
+  const locale = normalizeLocaleMode(raw?.locale)
+  return { themeMode, fontSize, locale }
 }
 
 export function resolveThemePresetForMode(

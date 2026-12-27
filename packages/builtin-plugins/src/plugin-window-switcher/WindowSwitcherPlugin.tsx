@@ -8,6 +8,7 @@ import {
   type WindowSwitcherState,
 } from '@superagent/shared'
 import { motionClass } from '../motion'
+import { useI18n } from '../i18n'
 
 export interface WindowSwitcherPluginProps {
   state: WindowSwitcherState
@@ -39,6 +40,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
   onToggleHook,
   onManualNav,
 }) => {
+  const { l } = useI18n()
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
 
@@ -133,8 +135,8 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <Layers size={16} style={{ color: 'var(--desk-accent)' }} />
-            <span className="desk-title truncate">窗口切换器</span>
-            <span className="desk-chip">{state.windows.length} 个窗口</span>
+            <span className="desk-title truncate">{l('窗口切换器', 'Window Switcher')}</span>
+            <span className="desk-chip">{l('{count} 个窗口', '{count} windows', { count: state.windows.length })}</span>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -154,14 +156,14 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                 title={hookStatus.message}
               >
                 {hookEnabled ? <Shield size={12} /> : <ShieldOff size={12} />}
-                <span>{hookEnabled ? 'Alt+Tab 已接管' : 'Alt+Tab 未接管'}</span>
+                <span>{hookEnabled ? l('Alt+Tab 已接管', 'Alt+Tab Active') : l('Alt+Tab 未接管', 'Alt+Tab Inactive')}</span>
               </button>
             )}
             <button
               onClick={onCancel}
               className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-              title="取消 (Esc)"
-              aria-label="取消"
+              title={l('取消 (Esc)', 'Cancel (Esc)')}
+              aria-label={l('取消', 'Cancel')}
             >
               <X size={14} />
             </button>
@@ -172,7 +174,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
         <div className="flex-1 overflow-y-auto p-4">
           {state.windows.length === 0 ? (
             <div className="py-12 text-center text-xs" style={{ color: 'var(--desk-text-secondary)' }}>
-              当前没有可切换的外部窗口
+              {l('当前没有可切换的外部窗口', 'No external windows to switch')}
             </div>
           ) : (
             <div
@@ -215,8 +217,16 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                               e.stopPropagation()
                               onToggleFloating(win.hwnd)
                             }}
-                            title={isFloating ? '重新纳入平铺/网格' : '设为浮动（不参与平铺）'}
-                            aria-label={isFloating ? '重新纳入平铺/网格' : '设为浮动'}
+                            title={
+                              isFloating
+                                ? l('重新纳入平铺/网格', 'Return to tiling/grid')
+                                : l('设为浮动（不参与平铺）', 'Float window (exclude from tiling)')
+                            }
+                            aria-label={
+                              isFloating
+                                ? l('重新纳入平铺/网格', 'Return to tiling/grid')
+                                : l('设为浮动', 'Float window')
+                            }
                             className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable opacity-0 group-hover:opacity-100"
                             style={{ color: 'var(--desk-accent)' }}
                           >
@@ -228,8 +238,8 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                             e.stopPropagation()
                             onCloseWindow(win.hwnd)
                           }}
-                          title="关闭此窗口"
-                          aria-label="关闭此窗口"
+                          title={l('关闭此窗口', 'Close this window')}
+                          aria-label={l('关闭此窗口', 'Close this window')}
                           className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable opacity-0 group-hover:opacity-100"
                           style={{ color: 'var(--desk-danger)' }}
                         >
@@ -254,24 +264,24 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="text-[11px] font-semibold truncate">
-                          {win.processName || (win.isSuperagent ? 'superagent' : '应用窗口')}
+                          {win.processName || (win.isSuperagent ? 'superagent' : l('应用窗口', 'App Window'))}
                         </div>
                         <div className="flex items-center gap-1 mt-1 flex-wrap">
                           {displayBadge && <span className="desk-chip">{displayBadge}</span>}
-                          {win.isForeground && <span className="desk-chip desk-chip-accent">当前</span>}
+                          {win.isForeground && <span className="desk-chip desk-chip-accent">{l('当前', 'Active')}</span>}
                           {win.isMinimized && (
                             <span className="desk-chip desk-chip-warning">
-                              <Minimize2 size={9} /> 最小化
+                              <Minimize2 size={9} /> {l('最小化', 'Minimized')}
                             </span>
                           )}
-                          {win.isSuperagent && <span className="desk-chip">桌面</span>}
+                          {win.isSuperagent && <span className="desk-chip">{l('桌面', 'Desktop')}</span>}
                           {!win.isSuperagent && win.windowRole === 'managed' && (
                             <span className={`desk-chip ${isFloating ? 'desk-chip-warning' : 'desk-chip-accent'}`}>
-                              {isFloating ? '浮动' : '纳管'}
+                              {isFloating ? l('浮动', 'Floating') : l('纳管', 'Managed')}
                             </span>
                           )}
                           {!win.isSuperagent && win.windowRole === 'floating' && (
-                            <span className="desk-chip">浮动</span>
+                            <span className="desk-chip">{l('浮动', 'Floating')}</span>
                           )}
                         </div>
                       </div>
@@ -284,7 +294,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
 
                     {/* 底部元信息 */}
                     <div className="text-[10px] tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
-                      {win.isMinimized ? '已最小化' : `${win.bounds.w} × ${win.bounds.h}`}
+                      {win.isMinimized ? l('已最小化', 'Minimized') : `${win.bounds.w} × ${win.bounds.h}`}
                     </div>
                   </div>
                 )
@@ -301,14 +311,24 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
           <div className="truncate flex-1">
             {selected ? (
               <span>
-                选中：<strong style={{ color: 'var(--desk-text-primary)' }}>{selected.title}</strong>
+                {l('选中：', 'Selected: ')}
+                <strong style={{ color: 'var(--desk-text-primary)' }}>{selected.title}</strong>
               </span>
             ) : (
-              <span>使用方向键或鼠标选择目标窗口</span>
+              <span>{l('使用方向键或鼠标选择目标窗口', 'Use arrow keys or mouse to select a window')}</span>
             )}
           </div>
           <div className="shrink-0 hidden sm:block">
-            Alt+Tab / Shift+Tab · 方向键 / Home / End · Delete/W 关闭 · Ctrl+Alt+Tab 常驻 · {state.interactiveMode === 'alt-hold' ? '松开 Alt 切换' : 'Enter/Space 切换'} · Esc 取消
+            {l(
+              'Alt+Tab / Shift+Tab · 方向键 / Home / End · Delete/W 关闭 · Ctrl+Alt+Tab 常驻 · {action} · Esc 取消',
+              'Alt+Tab / Shift+Tab · Arrows / Home / End · Delete/W Close · Ctrl+Alt+Tab Pin · {action} · Esc Cancel',
+              {
+                action:
+                  state.interactiveMode === 'alt-hold'
+                    ? l('松开 Alt 切换', 'Release Alt to switch')
+                    : l('Enter/Space 切换', 'Enter/Space to switch'),
+              }
+            )}
           </div>
         </div>
       </div>

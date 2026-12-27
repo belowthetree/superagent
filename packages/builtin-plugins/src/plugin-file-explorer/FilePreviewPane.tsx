@@ -18,6 +18,7 @@ import {
   type ExplorerPreviewResult,
 } from '@superagent/shared'
 import { MillerColumn } from './MillerColumn'
+import { useI18n } from '../i18n'
 
 export interface FilePreviewPaneProps {
   selectedEntry: ExplorerEntry | null
@@ -35,21 +36,6 @@ export interface FilePreviewPaneProps {
   onReveal: (targetPath: string) => void
   onCopyPath: (targetPath: string) => void
   onSendToAgent: (targetPath: string) => void
-}
-
-function formatTime(ms?: number): string {
-  if (!ms || !Number.isFinite(ms)) return '—'
-  try {
-    return new Date(ms).toLocaleString('zh-CN', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    })
-  } catch {
-    return '—'
-  }
 }
 
 /** 极简安全 Markdown 渲染器（纯 React 节点，无 dangerouslySetInnerHTML） */
@@ -141,9 +127,25 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   onCopyPath,
   onSendToAgent,
 }) => {
+  const { l, formatDateTime } = useI18n()
   const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null)
   const [copiedTip, setCopiedTip] = useState(false)
   const copiedTimerRef = useRef<number | null>(null)
+
+  const formatEntryTime = (ms?: number): string => {
+    if (!ms || !Number.isFinite(ms)) return '—'
+    try {
+      return formatDateTime(ms, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    } catch {
+      return '—'
+    }
+  }
 
   useEffect(() => {
     setImgDims(null)
@@ -177,17 +179,24 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       >
         <HardDrive size={28} style={{ color: 'var(--desk-text-secondary)' }} />
         <div className="text-[14px] font-semibold">
-          {currentDrive ? currentDrive.displayName : '选择文件或目录预览'}
+          {currentDrive ? currentDrive.displayName : l('选择文件或目录预览', 'Select a file or folder to preview')}
         </div>
         {currentDrive && (
           <div
             className="text-[12px] flex flex-col gap-1"
             style={{ color: 'var(--desk-text-secondary)' }}
           >
-            <span>文件系统：{currentDrive.fileSystem ?? '未知'}</span>
+            <span>
+              {l('文件系统：{fs}', 'File system: {fs}', {
+                fs: currentDrive.fileSystem ?? l('未知', 'Unknown'),
+              })}
+            </span>
             {currentDrive.totalBytes !== undefined && (
               <span className="tabular-nums">
-                可用 {formatFileSize(currentDrive.freeBytes ?? 0)} / 共 {formatFileSize(currentDrive.totalBytes)}
+                {l('可用 {free} / 共 {total}', '{free} free / {total} total', {
+                  free: formatFileSize(currentDrive.freeBytes ?? 0),
+                  total: formatFileSize(currentDrive.totalBytes),
+                })}
               </span>
             )}
           </div>
@@ -220,7 +229,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           truncated={activeChildListing?.truncated}
           totalCount={activeChildListing?.totalCount}
           showSize
-          emptyText="此文件夹为空"
+          emptyText={l('此文件夹为空', 'This folder is empty')}
           className="flex-1"
           onSelect={(entry) => onEnterChild(entry)}
           onOpen={(entry) => onEnterChild(entry)}
@@ -233,31 +242,35 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           }}
         >
           <span className="tabular-nums truncate">
-            共 {activeChildListing?.totalCount ?? 0} 项（{dirCount} 目录 · {fileCount} 文件）
+            {l('共 {total} 项（{dirs} 目录 · {files} 文件）', '{total} items ({dirs} folders · {files} files)', {
+              total: activeChildListing?.totalCount ?? 0,
+              dirs: dirCount,
+              files: fileCount,
+            })}
           </span>
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               className="desk-btn desk-btn-sm desk-pressable"
               onClick={() => onReveal(selectedEntry.path)}
-              title="在资源管理器中定位"
+              title={l('在资源管理器中定位', 'Reveal in File Explorer')}
             >
-              <FolderOpen size={12} /> 定位
+              <FolderOpen size={12} /> {l('定位', 'Reveal')}
             </button>
             <button
               type="button"
               className="desk-btn desk-btn-sm desk-pressable"
               onClick={() => handleCopy(selectedEntry.path)}
             >
-              <Copy size={12} /> {copiedTip ? '已复制' : '复制'}
+              <Copy size={12} /> {copiedTip ? l('已复制', 'Copied') : l('复制', 'Copy')}
             </button>
             <button
               type="button"
               className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
               onClick={() => onSendToAgent(selectedEntry.path)}
-              title="发送到智体对话 (Ctrl+Enter)"
+              title={l('发送到智体对话 (Ctrl+Enter)', 'Send to Agent chat (Ctrl+Enter)')}
             >
-              <Bot size={12} /> 发给智体
+              <Bot size={12} /> {l('发给智体', 'Ask Agent')}
             </button>
           </div>
         </div>
@@ -285,14 +298,20 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             {selectedEntry.name}
           </span>
           {activePreview?.language && <span className="desk-chip shrink-0">{activePreview.language}</span>}
-          {activePreview?.truncated && <span className="desk-chip shrink-0">已截断 (前 64 KB)</span>}
+          {activePreview?.truncated && (
+            <span className="desk-chip shrink-0">{l('已截断 (前 64 KB)', 'Truncated (first 64 KB)')}</span>
+          )}
         </div>
         {(activePreview?.kind === 'image' || activePreview?.kind === 'text' || activePreview?.kind === 'markdown') && (
           <button
             type="button"
             className="sa-explorer-icon-btn"
             onClick={onToggleZoom}
-            title={zoomed ? '退出聚焦预览 (Space)' : '展开聚焦预览 (Space)'}
+            title={
+              zoomed
+                ? l('退出聚焦预览 (Space)', 'Exit focused preview (Space)')
+                : l('展开聚焦预览 (Space)', 'Expand focused preview (Space)')
+            }
           >
             {zoomed ? <Minimize2 size={12.5} /> : <Maximize2 size={12.5} />}
           </button>
@@ -303,15 +322,15 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       <div className="flex-1 min-h-0 overflow-auto">
         {previewLoading && !activePreview ? (
           <div className="p-4 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
-            正在读取文件预览…
+            {l('正在读取文件预览…', 'Loading preview…')}
           </div>
         ) : !activePreview ? (
           <div className="p-4 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
-            等待预览…
+            {l('等待预览…', 'Waiting for preview…')}
           </div>
         ) : activePreview.kind === 'error' ? (
           <div className="p-6 text-center text-[12.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-            {activePreview.error ?? '无法预览此文件'}
+            {activePreview.error ?? l('无法预览此文件', 'Cannot preview this file')}
           </div>
         ) : activePreview.kind === 'markdown' ? (
           <FlatMarkdown content={activePreview.content ?? ''} />
@@ -384,10 +403,24 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
               className="text-[11.5px] tabular-nums flex flex-col gap-1"
               style={{ color: 'var(--desk-text-secondary)' }}
             >
-              <span>类型：{activePreview.ext ? activePreview.ext.slice(1).toUpperCase() : '二进制文件'}</span>
-              <span>大小：{formatFileSize(activePreview.size)}</span>
-              <span>修改：{formatTime(activePreview.mtimeMs)}</span>
-              {activePreview.birthtimeMs ? <span>创建：{formatTime(activePreview.birthtimeMs)}</span> : null}
+              <span>
+                {l('类型：{type}', 'Type: {type}', {
+                  type: activePreview.ext
+                    ? activePreview.ext.slice(1).toUpperCase()
+                    : l('二进制文件', 'Binary file'),
+                })}
+              </span>
+              <span>{l('大小：{size}', 'Size: {size}', { size: formatFileSize(activePreview.size) })}</span>
+              <span>
+                {l('修改：{time}', 'Modified: {time}', { time: formatEntryTime(activePreview.mtimeMs) })}
+              </span>
+              {activePreview.birthtimeMs ? (
+                <span>
+                  {l('创建：{time}', 'Created: {time}', {
+                    time: formatEntryTime(activePreview.birthtimeMs),
+                  })}
+                </span>
+              ) : null}
             </div>
             {activePreview.note && (
               <div
@@ -415,7 +448,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           style={{ color: 'var(--desk-text-secondary)' }}
         >
           <span>{formatFileSize(selectedEntry.size)}</span>
-          <span className="truncate">{formatTime(selectedEntry.mtimeMs)}</span>
+          <span className="truncate">{formatEntryTime(selectedEntry.mtimeMs)}</span>
         </div>
         <div className="flex items-center gap-1 flex-wrap">
           <button
@@ -423,30 +456,30 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             className="desk-btn desk-btn-sm desk-pressable"
             onClick={() => onOpenFile(selectedEntry.path)}
           >
-            <ExternalLink size={12} /> 打开
+            <ExternalLink size={12} /> {l('打开', 'Open')}
           </button>
           <button
             type="button"
             className="desk-btn desk-btn-sm desk-pressable"
             onClick={() => onReveal(selectedEntry.path)}
           >
-            <FolderOpen size={12} /> 定位
+            <FolderOpen size={12} /> {l('定位', 'Reveal')}
           </button>
           <button
             type="button"
             className="desk-btn desk-btn-sm desk-pressable"
             onClick={() => handleCopy(selectedEntry.path)}
           >
-            <Copy size={12} /> {copiedTip ? '已复制' : '复制路径'}
+            <Copy size={12} /> {copiedTip ? l('已复制', 'Copied') : l('复制路径', 'Copy Path')}
           </button>
           <div className="flex-1" />
           <button
             type="button"
             className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
             onClick={() => onSendToAgent(selectedEntry.path)}
-            title="发送到常驻智体 (Ctrl+Enter)"
+            title={l('发送到常驻智体 (Ctrl+Enter)', 'Send to Agent (Ctrl+Enter)')}
           >
-            <Bot size={12} /> 发给智体
+            <Bot size={12} /> {l('发给智体', 'Ask Agent')}
           </button>
         </div>
       </div>

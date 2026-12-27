@@ -29,7 +29,7 @@ export function filterViewerSessions<T extends Pick<RouterViewerSessionSummary, 
 export interface ViewerCursorItem {
   key: string
   lane: ViewerLaneId
-  kind: 'hook' | 'workspace' | 'session' | 'dispatch' | 'trigger' | 'progress-item'
+  kind: 'hook' | 'workspace' | 'session' | 'dispatch' | 'trigger' | 'progress-item' | 'progress-group'
   id: string
   triggerId?: string
   itemId?: string
@@ -81,10 +81,11 @@ export function isEditableTarget(target: EventTarget | null | undefined): boolea
 
 export function buildViewerCursorItems(
   detail: RouterViewerDetail | null,
-  options?: { sessionFilter?: WorkingSessionFilterMode }
+  options?: { sessionFilter?: WorkingSessionFilterMode; expandedKeys?: readonly string[] }
 ): ViewerCursorItem[] {
   if (!detail) return []
   const sessionFilter = options?.sessionFilter ?? 'all'
+  const expandedKeys = options?.expandedKeys ?? []
   const items: ViewerCursorItem[] = []
 
   // Lane 1: Hook
@@ -133,7 +134,9 @@ export function buildViewerCursorItems(
       triggerId: trg.config.id,
     })
     const snapItems = trg.snapshot?.items ?? []
-    for (const pit of snapItems) {
+    const activeItems = snapItems.filter((pit) => pit.group !== 'finished')
+    const finishedItems = snapItems.filter((pit) => pit.group === 'finished')
+    for (const pit of activeItems) {
       items.push({
         key: `progress:${trg.config.id}:${pit.id}`,
         lane: 'progress',
@@ -142,6 +145,28 @@ export function buildViewerCursorItems(
         triggerId: trg.config.id,
         itemId: pit.id,
       })
+    }
+    if (finishedItems.length > 0) {
+      const groupKey = `progress-finished:${trg.config.id}`
+      items.push({
+        key: groupKey,
+        lane: 'progress',
+        kind: 'progress-group',
+        id: 'finished',
+        triggerId: trg.config.id,
+      })
+      if (expandedKeys.includes(groupKey)) {
+        for (const pit of finishedItems) {
+          items.push({
+            key: `progress:${trg.config.id}:${pit.id}`,
+            lane: 'progress',
+            kind: 'progress-item',
+            id: pit.id,
+            triggerId: trg.config.id,
+            itemId: pit.id,
+          })
+        }
+      }
     }
   }
 
@@ -386,6 +411,19 @@ export function reduceRouterViewerNav(
       return {
         state,
         effect: { type: 'open-session', sessionId: active.id },
+        handled: true,
+      }
+    }
+
+    if (active.kind === 'progress-group') {
+      const nextExpanded = toggleKey(state.expandedKeys, active.key)
+      return {
+        state: {
+          ...state,
+          expandedKeys: nextExpanded,
+          drawerItem: state.drawerItem?.key === active.key ? null : state.drawerItem,
+        },
+        effect: { type: 'none' },
         handled: true,
       }
     }

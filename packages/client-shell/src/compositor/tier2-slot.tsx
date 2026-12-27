@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useImperativeHandle, useRef } from 'reac
 import { ShieldAlert, ShieldCheck, RotateCcw, Trash2, Wand2 } from 'lucide-react'
 import type { PluginRuntimeState } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
+import { useI18n } from '@superagent/builtin-plugins/client'
 
 export interface Tier2SlotHandle {
   /**
@@ -52,6 +53,7 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
     },
     ref
   ) => {
+    const { l } = useI18n()
     const containerRef = useRef<HTMLDivElement>(null)
     const mountedRef = useRef(false)
     const mountedDisplayIdRef = useRef<string | undefined>(undefined)
@@ -177,29 +179,36 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
         >
           <ShieldAlert size={28} style={{ color: 'var(--desk-danger)' }} />
           <div className="font-semibold text-sm" style={{ color: 'var(--desk-danger)' }}>
-            插件已熔断 — 独立进程已隔离
+            {l('插件已熔断 — 独立进程已隔离', 'Plugin circuit-broken — isolated process stopped')}
           </div>
           <div className="text-[11px] max-w-[90%] break-words" style={{ color: 'var(--desk-text-secondary)' }}>
-            {plugin.circuitBrokenReason || plugin.lastError || '子进程无响应或异常崩溃，主画布未受影响。'}
+            {plugin.circuitBrokenReason ||
+              plugin.lastError ||
+              l('子进程无响应或异常崩溃，主画布未受影响。', 'Worker stopped responding or crashed; main canvas is unaffected.')}
           </div>
           <div className="flex items-center gap-2 flex-wrap justify-center mt-1">
             <button
-              onClick={() => onAiRepair(plugin.manifest.id, plugin.circuitBrokenReason || plugin.lastError || '进程熔断')}
+              onClick={() =>
+                onAiRepair(
+                  plugin.manifest.id,
+                  plugin.circuitBrokenReason || plugin.lastError || l('进程熔断', 'Process circuit-broken')
+                )
+              }
               className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
             >
-              <Wand2 size={12} /> 由 AI 修复
+              <Wand2 size={12} /> {l('由 AI 修复', 'AI Repair')}
             </button>
             <button
               onClick={() => onRestart(plugin.manifest.id)}
               className="desk-btn desk-btn-sm desk-pressable"
             >
-              <RotateCcw size={12} /> 重启进程
+              <RotateCcw size={12} /> {l('重启进程', 'Restart')}
             </button>
             <button
               onClick={() => onDestroy(plugin.manifest.id)}
               className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
             >
-              <Trash2 size={12} /> 销毁插件
+              <Trash2 size={12} /> {l('销毁插件', 'Destroy')}
             </button>
           </div>
         </div>
@@ -217,7 +226,12 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
             <div className="font-medium" style={{ color: 'var(--desk-text-primary)' }}>
               {plugin.manifest.name}
             </div>
-            <div className="text-[11px] opacity-75">编辑/弹窗态已自动隐退原生 Tier 2 视图避免遮挡</div>
+            <div className="text-[11px] opacity-75">
+              {l(
+                '编辑/弹窗态已自动隐退原生 Tier 2 视图避免遮挡',
+                'Native Tier 2 view temporarily hidden while editing or viewing overlays'
+              )}
+            </div>
           </div>
         )}
       </div>

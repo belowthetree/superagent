@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BarChart3,
   Bot,
@@ -8,6 +8,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Layers,
   Loader2,
@@ -40,10 +41,13 @@ import {
   DEFAULT_SEARCH_ROUTER_ID,
   DEFAULT_SEARCH_ROUTER_MEMORY_POLICY,
   LLM_API_PROTOCOL_OPTIONS,
+  LOCALE_DISPLAY_NAMES,
   REASONING_EFFORT_OPTIONS,
   THIRD_PARTY_PROVIDER_PRESETS,
   formatAcpModelDisplay,
   formatModelOptionLabel,
+  resolveEffectiveLocale,
+  resolveSystemLocale,
   type AcpTestResult,
   type AgentApprovalPolicy,
   type AgentCommEnvelope,
@@ -63,6 +67,7 @@ import {
   type LlmApiProtocol,
   type LlmModelDescriptor,
   type LlmProviderConfig,
+  type LocaleMode,
   type McpServerHealth,
   type MergedDeskConfig,
   type ProviderModelsResponse,
@@ -80,6 +85,7 @@ import {
   type UsageOverviewSnapshot,
   type WindowManagerState,
 } from '@superagent/shared'
+import { useI18n } from '../i18n'
 import type { AgentPanelRpcLike } from './AgentPanel'
 import { MarkdownMessage } from './MarkdownMessage'
 
@@ -90,42 +96,172 @@ export interface AgentSettingsPanelProps {
   onMinimize?: () => void
 }
 
-const POLICY_OPTIONS: Array<{ id: AgentApprovalPolicy; label: string; desc: string }> = [
-  { id: 'strict', label: '严格', desc: '每次变更与危险操作都需确认' },
-  { id: 'balanced', label: '平衡', desc: '变更可按会话放行，危险始终确认' },
-  { id: 'trusted', label: '信任', desc: '变更自动放行，危险始终确认' },
-]
+type TranslateL = ReturnType<typeof useI18n>['l']
 
-const FONT_SIZE_PRESETS: Array<{ size: number; label: string }> = [
-  { size: 11, label: '小' },
-  { size: 12, label: '紧凑' },
-  { size: 13, label: '默认' },
-  { size: 15, label: '较大' },
-  { size: 17, label: '大' },
-]
-
-const NAV_ITEMS: Array<{ id: AgentSettingsTab; label: string; icon: React.ComponentType<{ size?: number }> }> = [
-  { id: 'appearance', label: '外观', icon: Palette },
-  { id: 'providers', label: '模型提供商', icon: Settings },
-  { id: 'agents', label: '智能体', icon: Bot },
-  { id: 'policy', label: '审批与 MCP', icon: Shield },
-  { id: 'usage', label: '使用情况', icon: BarChart3 },
-  { id: 'deck', label: '窗口与翻页', icon: Layers },
-]
-
-const TOOL_GROUP_META: Record<AgentToolGroupId, { title: string; hint: string }> = {
-  desktop: { title: '桌面与窗口', hint: '窗口布局、主题、搜索文件、剪贴板与系统信息' },
-  widgets: { title: '挂件开发', hint: '生成、修改、修复、移除或销毁桌面挂件' },
-  memory: { title: '长期记忆', hint: '供路由检索、写入或删除长期记忆（普通会话不启用）' },
-  orchestration: { title: '路由编排', hint: '工作区、会话、触发器管理与跨会话通信' },
-  plugins: { title: '插件工具', hint: '已启用插件通过 manifest 声明的扩展工具' },
-  externalMcp: { title: '外部 MCP 工具', hint: '从外部 MCP 服务器挂载的工具' },
+function getPolicyOptions(l: TranslateL): Array<{ id: AgentApprovalPolicy; label: string; desc: string }> {
+  return [
+    {
+      id: 'strict',
+      label: l('严格', 'Strict'),
+      desc: l('每次变更与危险操作都需确认', 'Ask for confirmation on every change and dangerous action'),
+    },
+    {
+      id: 'balanced',
+      label: l('平衡', 'Balanced'),
+      desc: l('变更可按会话放行，危险始终确认', 'Allow changes per session; always confirm dangerous actions'),
+    },
+    {
+      id: 'trusted',
+      label: l('信任', 'Trusted'),
+      desc: l('变更自动放行，危险始终确认', 'Auto-approve changes; always confirm dangerous actions'),
+    },
+  ]
 }
 
-const MCP_PRESET_LABELS: Record<ExternalMcpAccessPreset, string> = {
-  read: '只读',
-  orchestrate: '编排',
-  full: '完全',
+function getFontSizePresets(l: TranslateL): Array<{ size: number; label: string }> {
+  return [
+    { size: 11, label: l('小', 'Small') },
+    { size: 12, label: l('紧凑', 'Compact') },
+    { size: 13, label: l('默认', 'Default') },
+    { size: 15, label: l('较大', 'Large') },
+    { size: 17, label: l('大', 'X-Large') },
+  ]
+}
+
+function getNavItems(l: TranslateL): Array<{ id: AgentSettingsTab; label: string; icon: React.ComponentType<{ size?: number }> }> {
+  return [
+    { id: 'appearance', label: l('外观', 'Appearance'), icon: Palette },
+    { id: 'providers', label: l('模型提供商', 'Providers'), icon: Settings },
+    { id: 'agents', label: l('智能体', 'Agents'), icon: Bot },
+    { id: 'policy', label: l('审批与 MCP', 'Approval & MCP'), icon: Shield },
+    { id: 'usage', label: l('使用情况', 'Usage'), icon: BarChart3 },
+    { id: 'deck', label: l('窗口与翻页', 'Window & Pager'), icon: Layers },
+  ]
+}
+
+function getToolGroupMeta(l: TranslateL): Record<AgentToolGroupId, { title: string; hint: string }> {
+  return {
+    desktop: {
+      title: l('桌面与窗口', 'Desktop & Windows'),
+      hint: l('窗口布局、主题、搜索文件、剪贴板与系统信息', 'Window layout, theme, file search, clipboard, and system info'),
+    },
+    widgets: {
+      title: l('挂件开发', 'Widget Dev'),
+      hint: l('生成、修改、修复、移除或销毁桌面挂件', 'Create, update, repair, remove, or destroy desktop widgets'),
+    },
+    memory: {
+      title: l('长期记忆', 'Long-Term Memory'),
+      hint: l('供路由检索、写入或删除长期记忆（普通会话不启用）', 'Query, write, or delete long-term memory for routers (disabled in normal chats)'),
+    },
+    orchestration: {
+      title: l('路由编排', 'Router Orchestration'),
+      hint: l('工作区、会话、触发器管理与跨会话通信', 'Workspaces, sessions, trigger management, and cross-session messaging'),
+    },
+    plugins: {
+      title: l('插件工具', 'Plugin Tools'),
+      hint: l('已启用插件通过 manifest 声明的扩展工具', 'Extension tools declared in manifests of enabled plugins'),
+    },
+    externalMcp: {
+      title: l('外部 MCP 工具', 'External MCP Tools'),
+      hint: l('从外部 MCP 服务器挂载的工具', 'Tools mounted from external MCP servers'),
+    },
+  }
+}
+
+function getMcpPresetLabels(l: TranslateL): Record<ExternalMcpAccessPreset, string> {
+  return {
+    read: l('只读', 'Read-only'),
+    orchestrate: l('编排', 'Orchestrate'),
+    full: l('完全', 'Full'),
+  }
+}
+
+function getReasoningOptionLabel(opt: { id: string; label: string }, l: TranslateL): string {
+  switch (opt.id) {
+    case 'default':
+      return l('默认', 'Default')
+    case 'none':
+      return l('关闭', 'Off')
+    case 'low':
+      return l('低', 'Low')
+    case 'medium':
+      return l('中', 'Medium')
+    case 'high':
+      return l('高', 'High')
+    case 'xhigh':
+      return l('极高', 'X-High')
+    default:
+      return opt.label
+  }
+}
+
+function getProtocolHint(value: LlmApiProtocol, fallback: string, l: TranslateL): string {
+  switch (value) {
+    case 'openai-completions':
+      return l(
+        '最通用的兼容协议（DeepSeek、Ollama、硅基流动、vLLM 等）',
+        'Most widely compatible protocol (DeepSeek, Ollama, SiliconFlow, vLLM, etc.)'
+      )
+    case 'openai-responses':
+      return l('OpenAI 新一代 Responses API 协议', 'OpenAI Responses API protocol')
+    case 'anthropic-messages':
+      return l(
+        'Claude 原生消息协议（兼容网关通常填至 /v1）',
+        'Native Claude Messages API (compatible gateways usually end with /v1)'
+      )
+    case 'google-generative-ai':
+      return l(
+        'Gemini API 地址（通常需包含版本路径 /v1beta）',
+        'Gemini API endpoint (usually includes version path /v1beta)'
+      )
+    default:
+      return fallback
+  }
+}
+
+function getPresetDisplayLabel(id: string, fallback: string, l: TranslateL): string {
+  switch (id) {
+    case 'zai':
+      return l('智谱 Z.AI (GLM)', 'Z.AI (GLM)')
+    case 'ollama':
+      return l('Ollama 本地模型', 'Ollama Local')
+    default:
+      return fallback
+  }
+}
+
+function getPresetDisplayDesc(id: string, fallback: string, l: TranslateL): string {
+  switch (id) {
+    case 'deepseek':
+      return l('高性价比中文与代码推理模型', 'Cost-effective reasoning and coding models')
+    case 'openai':
+      return l('GPT-4o / GPT-4.1 / o3 系列（Responses API）', 'GPT-4o / GPT-4.1 / o3 series (Responses API)')
+    case 'anthropic':
+      return l('Claude Sonnet / Haiku 原生 Messages API', 'Native Claude Sonnet / Haiku Messages API')
+    case 'google':
+      return l('Gemini 2.5 Flash / Pro 原生协议', 'Native Gemini 2.5 Flash / Pro API')
+    case 'moonshotai':
+      return l('月之暗面 Kimi OpenAI 兼容接口', 'Moonshot Kimi OpenAI-compatible API')
+    case 'zai':
+      return l('智谱 GLM OpenAI 兼容接口', 'Z.AI GLM OpenAI-compatible API')
+    case 'ollama':
+      return l('本机 Ollama OpenAI 兼容端点（免 Key）', 'Local Ollama OpenAI-compatible endpoint (no key required)')
+    default:
+      return fallback
+  }
+}
+
+function getPreviewMarkdown(l: TranslateL): string {
+  return l(
+    `### 排版预览
+正文会按当前字号等比例缩放，包含 **粗体**、\`inline code\` 与列表：
+- 对话气泡与 Markdown 标题同步更新
+- 所有已打开的独立窗口实时生效`,
+    `### Typography Preview
+Body text scales proportionally with the current font size, including **bold**, \`inline code\`, and lists:
+- Chat bubbles and Markdown headings update together
+- Applies live across all open windows`
+  )
 }
 
 function classifySummaryToolGroup(tool: Pick<AgentToolSummary, 'name' | 'source'>): AgentToolGroupId {
@@ -145,11 +281,6 @@ function formatCompactTokens(n: number): string {
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
   return String(Math.round(n))
 }
-
-const PREVIEW_MARKDOWN = `### 排版预览
-正文会按当前字号等比例缩放，包含 **粗体**、\`inline code\` 与列表：
-- 对话气泡与 Markdown 标题同步更新
-- 所有已打开的独立窗口实时生效`
 
 // 模块级模型列表缓存：切换页签或重开设置窗口时复用，避免重复拉起 ACP 进程探测
 const providerModelsCache = new Map<string, ProviderModelsResponse>()
@@ -192,22 +323,26 @@ const PillSwitch: React.FC<{
   label?: string
   ariaLabel: string
   disabled?: boolean
-}> = ({ checked, onChange, label = '启用', ariaLabel, disabled }) => (
-  <span className="flex items-center gap-2 text-[11px] select-none">
-    <span>{label}</span>
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={ariaLabel}
-      title={ariaLabel}
-      disabled={disabled}
-      data-on={checked}
-      onClick={() => onChange(!checked)}
-      className="desk-switch"
-    />
-  </span>
-)
+}> = ({ checked, onChange, label, ariaLabel, disabled }) => {
+  const { l } = useI18n()
+  const resolvedLabel = label ?? l('启用', 'Enable')
+  return (
+    <span className="flex items-center gap-2 text-[11px] select-none">
+      <span>{resolvedLabel}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={ariaLabel}
+        title={ariaLabel}
+        disabled={disabled}
+        data-on={checked}
+        onClick={() => onChange(!checked)}
+        className="desk-switch"
+      />
+    </span>
+  )
+}
 
 export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   rpc,
@@ -215,11 +350,21 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   onClose,
   onMinimize,
 }) => {
+  const { t, l, locale } = useI18n()
+  const policyOptions = useMemo(() => getPolicyOptions(l), [locale, l])
+  const fontSizePresets = useMemo(() => getFontSizePresets(l), [locale, l])
+  const navItems = useMemo(() => getNavItems(l), [locale, l])
+  const toolGroupMeta = useMemo(() => getToolGroupMeta(l), [locale, l])
+  const mcpPresetLabels = useMemo(() => getMcpPresetLabels(l), [locale, l])
+  const previewMarkdown = useMemo(() => getPreviewMarkdown(l), [locale, l])
+
   const [settingsTab, setSettingsTab] = useState<AgentSettingsTab>(initialTab)
   const [appearance, setAppearance] = useState<AppearanceState>({
     ...DEFAULT_APPEARANCE_CONFIG,
     systemDark: false,
     effectiveTheme: 'light',
+    systemLocale: 'zh-CN',
+    effectiveLocale: 'zh-CN',
   })
 
   const [wmMode, setWmMode] = useState<LayoutMode>('agent-deck')
@@ -376,7 +521,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     if (extStatus) setExtMcpStatus(extStatus)
     if (Array.isArray(extTokens)) setExtMcpTokens(extTokens)
     if (appSt) {
-      setAppearance(appSt)
+      setAppearance((prev) => ({ ...prev, ...appSt }))
       applyFontVarsLocally(appSt.fontSize)
     }
   }, [rpc])
@@ -594,14 +739,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       const res = await rpc.invoke<{ count: number; userCount: number }>('router.reloadSkills')
       setToolsRefreshTick((t) => t + 1)
       if (res) {
-        setRouterMsg(`已重新扫描技能（共 ${res.count} 项，自定义 ${res.userCount} 项）`)
+        setRouterMsg(
+          l(
+            `已重新扫描技能（共 ${res.count} 项，自定义 ${res.userCount} 项）`,
+            `Rescanned skills (${res.count} total, ${res.userCount} custom)`
+          )
+        )
       }
     } catch (err) {
       setRouterMsg(err instanceof Error ? err.message : String(err))
     } finally {
       setReloadingSkills(false)
     }
-  }, [rpc])
+  }, [rpc, l])
 
   useEffect(() => {
     void refreshMeta()
@@ -615,7 +765,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       }),
       rpc.on<AppearanceState>('appearance:changed', (st) => {
         if (st) {
-          setAppearance(st)
+          setAppearance((prev) => ({ ...prev, ...st }))
           applyFontVarsLocally(st.fontSize)
         }
       }),
@@ -681,7 +831,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     const updated = await rpc
       .invoke<AppearanceState>('shell.setAppearance', { themeMode })
       .catch(() => null)
-    if (updated) setAppearance(updated)
+    if (updated) setAppearance((prev) => ({ ...prev, ...updated }))
+  }
+
+  const handleSetLocale = async (nextLocale: LocaleMode) => {
+    setAppearance((prev) => ({
+      ...prev,
+      locale: nextLocale,
+      effectiveLocale: resolveEffectiveLocale(nextLocale, prev.systemLocale),
+    }))
+    const updated = await rpc
+      .invoke<AppearanceState>('shell.setAppearance', { locale: nextLocale })
+      .catch(() => null)
+    if (updated) setAppearance((prev) => ({ ...prev, ...updated }))
   }
 
   const handleSetFontSize = async (fontSize: number) => {
@@ -692,7 +854,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       .invoke<AppearanceState>('shell.setAppearance', { fontSize: clamped })
       .catch(() => null)
     if (updated) {
-      setAppearance(updated)
+      setAppearance((prev) => ({ ...prev, ...updated }))
       applyFontVarsLocally(updated.fontSize)
     }
   }
@@ -732,7 +894,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           : []
     const model = providerDraft.model.trim() || modelsList[0]?.id || ''
     if (!baseUrl || !model) {
-      setDiscoverMsg({ text: '请填写 Base URL 并至少配置一个模型 ID', isError: true })
+      setDiscoverMsg({
+        text: l('请填写 Base URL 并至少配置一个模型 ID', 'Please enter a Base URL and configure at least one model ID'),
+        isError: true,
+      })
       return
     }
     const normalizedModels = modelsList.some((m) => m.id === model)
@@ -753,7 +918,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     if (activate) {
       await rpc.invoke('llm.setActiveProvider', payload.id)
     }
-    setProviderMsg(`已保存提供商「${label}」`)
+    setProviderMsg(l(`已保存提供商「${label}」`, `Saved provider "${label}"`))
     closeProviderModal()
     await refreshMeta()
   }
@@ -813,7 +978,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     if (!providerDraft) return
     const baseUrl = providerDraft.baseUrl.trim()
     if (!baseUrl) {
-      setDiscoverMsg({ text: '请先填写 Base URL', isError: true })
+      setDiscoverMsg({ text: l('请先填写 Base URL', 'Please enter a Base URL first'), isError: true })
       return
     }
     setDiscoveringModels(true)
@@ -841,19 +1006,30 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         setDiscoverMsg({
           text:
             res.source === 'endpoint'
-              ? `已从接口获取到 ${res.models.length} 个模型，点击下方标签勾选加入`
-              : `${res.error ? `拉取失败（${res.error}），` : ''}已显示目录中 ${res.models.length} 个模型`,
+              ? l(
+                  `已从接口获取到 ${res.models.length} 个模型，点击下方标签勾选加入`,
+                  `Fetched ${res.models.length} models from endpoint. Click chips below to select.`
+                )
+              : l(
+                  `${res.error ? `拉取失败（${res.error}），` : ''}已显示目录中 ${res.models.length} 个模型`,
+                  `${res.error ? `Fetch failed (${res.error}); ` : ''}showing ${res.models.length} catalog models`
+                ),
           isError: Boolean(res.error),
         })
       } else {
         setDiscoverMsg({
-          text: res?.error || '未获取到模型，可手动输入 Model ID 添加',
+          text:
+            res?.error ||
+            l('未获取到模型，可手动输入 Model ID 添加', 'No models returned. You can add a Model ID manually.'),
           isError: true,
         })
       }
     } catch (err) {
       setDiscoverMsg({
-        text: `获取失败：${err instanceof Error ? err.message : String(err)}`,
+        text: l(
+          `获取失败：${err instanceof Error ? err.message : String(err)}`,
+          `Fetch failed: ${err instanceof Error ? err.message : String(err)}`
+        ),
         isError: true,
       })
     } finally {
@@ -1068,7 +1244,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       .catch(() => null)
     if (immediateUpdated) {
       setAgentConfig(immediateUpdated)
-      setAgentSavedMsg('已保存搜索智能体配置')
+      setAgentSavedMsg(l('已保存搜索智能体配置', 'Saved search agent config'))
       setTimeout(() => setAgentSavedMsg(''), 2000)
     }
 
@@ -1095,7 +1271,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         )
         setAgentConfig(updated)
         void loadModelsForSearchBinding(finalBinding, false, true)
-        setAgentSavedMsg('已保存搜索智能体配置')
+        setAgentSavedMsg(l('已保存搜索智能体配置', 'Saved search agent config'))
         setTimeout(() => setAgentSavedMsg(''), 2000)
       }
     }
@@ -1110,7 +1286,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     if (updated) {
       lastLoadedSearchBindingKeyRef.current = `${finalBinding.providerKind}:${finalBinding.providerId}:${finalBinding.modelId}`
       setAgentConfig(updated)
-      setAgentSavedMsg('已保存搜索智能体配置')
+      setAgentSavedMsg(l('已保存搜索智能体配置', 'Saved search agent config'))
       setTimeout(() => setAgentSavedMsg(''), 2000)
       const res = await loadModelsForSearchBinding(finalBinding, false, true)
       if (res) {
@@ -1138,7 +1314,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       .catch(() => null)
     if (updated) {
       setAgentConfig(updated)
-      setAgentSavedMsg('已保存搜索智能体配置')
+      setAgentSavedMsg(l('已保存搜索智能体配置', 'Saved search agent config'))
       setTimeout(() => setAgentSavedMsg(''), 2000)
     }
   }
@@ -1156,7 +1332,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       .catch(() => null)
     if (updated) {
       setAgentConfig(updated)
-      setAgentSavedMsg('已保存搜索路由绑定')
+      setAgentSavedMsg(l('已保存搜索路由绑定', 'Saved search router binding'))
       setTimeout(() => setAgentSavedMsg(''), 2000)
     }
   }
@@ -1262,11 +1438,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     try {
       if (routerDraft.id) {
         await rpc.invoke('router.update', routerDraft.id, payload)
-        setRouterMsg(`已更新路由「${payload.name}」`)
+        setRouterMsg(l(`已更新路由「${payload.name}」`, `Updated router "${payload.name}"`))
       } else {
         const created = await rpc.invoke<RouterAgentConfig>('router.create', payload)
         if (created?.id) setSelectedRouterId(created.id)
-        setRouterMsg(`已新建路由「${payload.name}」`)
+        setRouterMsg(l(`已新建路由「${payload.name}」`, `Created router "${payload.name}"`))
       }
       setRouterDraft(null)
       await refreshRouters()
@@ -1299,7 +1475,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       try {
         config = JSON.parse(triggerDraft.customConfigJson || '{}') as Record<string, unknown>
       } catch {
-        setRouterMsg('触发器自定义配置 JSON 格式无效')
+        setRouterMsg(l('触发器自定义配置 JSON 格式无效', 'Invalid JSON format in custom trigger config'))
         return
       }
     }
@@ -1314,7 +1490,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         ...(triggerDraft.workspaceId.trim() ? { workspaceId: triggerDraft.workspaceId.trim() } : {}),
       })
       setTriggerDraft(null)
-      setRouterMsg('已创建并启动触发器')
+      setRouterMsg(l('已创建并启动触发器', 'Created and started trigger'))
       await refreshRouters()
     } catch (err) {
       setRouterMsg(err instanceof Error ? err.message : String(err))
@@ -1323,7 +1499,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
   const handleDeleteProvider = async (id: string) => {
     await rpc.invoke('llm.deleteProvider', id).catch(() => undefined)
-    setProviderMsg(`已删除提供商 ${id}`)
+    setProviderMsg(l(`已删除提供商 ${id}`, `Deleted provider ${id}`))
     await refreshMeta()
   }
 
@@ -1362,7 +1538,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       .invoke<AgentConfig>('agent.updateConfig', { externalRuntimes: nextExternal })
       .catch(() => null)
     if (updated) setAgentConfig(updated)
-    setProviderMsg(`已保存 ACP 智能体「${entry.label}」`)
+    setProviderMsg(l(`已保存 ACP 智能体「${entry.label}」`, `Saved ACP agent "${entry.label}"`))
     closeProviderModal()
     await refreshMeta()
   }
@@ -1406,18 +1582,52 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     if (Array.isArray(next)) setMcpHealth(next)
   }
 
+  const detectedSystemLocale = resolveSystemLocale(appearance.systemLocale)
+  const currentLocaleMode: LocaleMode = appearance.locale ?? DEFAULT_APPEARANCE_CONFIG.locale
+
+  const languageOptions: Array<{
+    id: LocaleMode
+    label: string
+    desc: string
+    icon: React.ComponentType<{ size?: number }>
+  }> = [
+    {
+      id: 'system',
+      label: t('appearance.languageSystem'),
+      desc: t('appearance.languageSystemDesc', {
+        locale: LOCALE_DISPLAY_NAMES[detectedSystemLocale],
+      }),
+      icon: Monitor,
+    },
+    {
+      id: 'zh-CN',
+      label: '简体中文',
+      desc: t('appearance.languageZhDesc'),
+      icon: Globe,
+    },
+    {
+      id: 'en-US',
+      label: 'English',
+      desc: t('appearance.languageEnDesc'),
+      icon: Globe,
+    },
+  ]
+
   const themeOptions: Array<{
     id: ThemeMode
     label: string
     desc: string
     icon: React.ComponentType<{ size?: number }>
   }> = [
-    { id: 'light', label: '浅色', desc: '明亮纯白扁平界面', icon: Sun },
-    { id: 'dark', label: '深色', desc: '低眩光深灰界面', icon: Moon },
+    { id: 'light', label: t('appearance.themeLight'), desc: l('明亮纯白扁平界面', 'Bright flat light interface'), icon: Sun },
+    { id: 'dark', label: t('appearance.themeDark'), desc: l('低眩光深灰界面', 'Low-glare dark gray interface'), icon: Moon },
     {
       id: 'system',
-      label: '跟随系统',
-      desc: `当前系统：${appearance.systemDark ? '深色' : '浅色'}`,
+      label: t('appearance.themeSystem'),
+      desc: l(
+        `当前系统：${appearance.systemDark ? '深色' : '浅色'}`,
+        `System: ${appearance.systemDark ? 'Dark' : 'Light'}`
+      ),
       icon: Monitor,
     },
   ]
@@ -1439,7 +1649,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       >
         <div className="flex items-center gap-2 min-w-0">
           <Settings size={16} style={{ color: 'var(--desk-accent)' }} className="shrink-0" />
-          <span className="desk-title truncate">智体设置</span>
+          <span className="desk-title truncate">{t('window.agentSettings')}</span>
         </div>
         <div
           className="flex items-center gap-1 shrink-0"
@@ -1450,8 +1660,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               type="button"
               onClick={onMinimize}
               className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-              title="最小化"
-              aria-label="最小化"
+              title={t('common.minimize')}
+              aria-label={t('common.minimize')}
             >
               <Minus size={14} />
             </button>
@@ -1460,8 +1670,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             type="button"
             onClick={onClose}
             className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-            title="关闭 (Esc)"
-            aria-label="关闭智体设置"
+            title={l('关闭 (Esc)', 'Close (Esc)')}
+            aria-label={l('关闭智体设置', 'Close Agent Settings')}
           >
             <X size={14} />
           </button>
@@ -1471,14 +1681,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       {/* 主体：左侧导航 + 右侧设置内容 */}
       <div className="flex-1 min-h-0 flex">
         <nav
-          aria-label="智体设置导航"
+          aria-label={l('智体设置导航', 'Agent settings navigation')}
           className="w-[184px] shrink-0 p-3 flex flex-col gap-1 overflow-y-auto"
           style={{
             borderRight: '1px solid var(--desk-separator)',
             background: 'var(--desk-bg-card-solid)',
           }}
         >
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon
             const active = settingsTab === item.id
             return (
@@ -1509,19 +1719,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             <div className="flex flex-col gap-4 max-w-[680px]">
               <div>
                 <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-lg)' }}>
-                  外观
+                  {t('appearance.title')}
                 </div>
                 <div className="mt-0.5" style={{ fontSize: 'var(--desk-fs-sm)', color: 'var(--desk-text-secondary)' }}>
-                  调整全局主题配色与界面字号，更改将即时应用并同步至所有窗口
+                  {t('appearance.subtitle')}
                 </div>
               </div>
 
               {/* 主题模式 */}
               <div className="desk-card p-4 flex flex-col gap-3">
                 <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>
-                  主题模式
+                  {t('appearance.themeMode')}
                 </div>
-                <div className="grid grid-cols-3 gap-2.5" role="radiogroup" aria-label="主题模式">
+                <div className="grid grid-cols-3 gap-2.5" role="radiogroup" aria-label={t('appearance.themeMode')}>
                   {themeOptions.map((opt) => {
                     const Icon = opt.icon
                     const active = appearance.themeMode === opt.id
@@ -1559,15 +1769,61 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 </div>
               </div>
 
+              {/* 界面语言 */}
+              <div className="desk-card p-4 flex flex-col gap-3">
+                <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>
+                  {t('appearance.language')}
+                </div>
+                <div className="grid grid-cols-3 gap-2.5" role="radiogroup" aria-label={t('appearance.language')}>
+                  {languageOptions.map((opt) => {
+                    const Icon = opt.icon
+                    const active = currentLocaleMode === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => void handleSetLocale(opt.id)}
+                        className="p-3 rounded-xl flex flex-col items-start gap-1.5 text-left transition-colors cursor-pointer desk-pressable"
+                        style={{
+                          background: active ? 'var(--desk-bg-raised)' : 'var(--desk-bg-solid)',
+                          border: `1.5px solid ${active ? 'var(--desk-border-active)' : 'var(--desk-separator)'}`,
+                        }}
+                      >
+                        <div
+                          className="w-8 h-8 rounded-lg flex items-center justify-center"
+                          style={{
+                            background: active ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
+                            color: active ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
+                          }}
+                        >
+                          <Icon size={16} />
+                        </div>
+                        <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-base)' }}>
+                          {opt.label}
+                        </div>
+                        <div style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}>
+                          {opt.desc}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
               {/* 字号设置 */}
               <div className="desk-card p-4 flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>
-                      字号设置
+                      {t('appearance.fontSize')}
                     </div>
                     <div className="mt-0.5" style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}>
-                      范围 {APPEARANCE_FONT_SIZE_MIN}px – {APPEARANCE_FONT_SIZE_MAX}px，按比例缩放对话、Markdown、侧栏与设置文字
+                      {l(
+                        `范围 ${APPEARANCE_FONT_SIZE_MIN}px – ${APPEARANCE_FONT_SIZE_MAX}px，按比例缩放对话、Markdown、侧栏与设置文字`,
+                        `Range ${APPEARANCE_FONT_SIZE_MIN}px – ${APPEARANCE_FONT_SIZE_MAX}px, scaling chat, Markdown, sidebar, and settings text proportionally`
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1580,13 +1836,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       disabled={appearance.fontSize === DEFAULT_APPEARANCE_CONFIG.fontSize}
                       className="desk-btn desk-btn-sm desk-pressable disabled:opacity-45"
                     >
-                      <RotateCcw size={11} /> 恢复默认
+                      <RotateCcw size={11} /> {t('common.resetDefault')}
                     </button>
                   </div>
                 </div>
 
-                <div className="desk-segmented w-full" role="group" aria-label="字号快捷档位">
-                  {FONT_SIZE_PRESETS.map((p) => (
+                <div className="desk-segmented w-full" role="group" aria-label={l('字号快捷档位', 'Font size presets')}>
+                  {fontSizePresets.map((p) => (
                     <button
                       key={p.size}
                       type="button"
@@ -1603,7 +1859,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   <span style={{ fontSize: '11px', color: 'var(--desk-text-secondary)' }}>A</span>
                   <input
                     type="range"
-                    aria-label="字号大小滑块"
+                    aria-label={l('字号大小滑块', 'Font size slider')}
                     min={APPEARANCE_FONT_SIZE_MIN}
                     max={APPEARANCE_FONT_SIZE_MAX}
                     step={1}
@@ -1618,7 +1874,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               {/* 实时预览 */}
               <div className="desk-card p-4 flex flex-col gap-3">
                 <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-sm)', color: 'var(--desk-text-secondary)' }}>
-                  实时效果预览
+                  {l('实时效果预览', 'Live Preview')}
                 </div>
                 <div className="flex flex-col items-end">
                   <div
@@ -1629,7 +1885,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       color: 'var(--desk-text-on-accent)',
                     }}
                   >
-                    调整到 {appearance.fontSize}px 后的对话气泡预览
+                    {l(
+                      `调整到 ${appearance.fontSize}px 后的对话气泡预览`,
+                      `Chat bubble preview at ${appearance.fontSize}px`
+                    )}
                   </div>
                 </div>
                 <div
@@ -1639,7 +1898,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     border: '1px solid var(--desk-separator)',
                   }}
                 >
-                  <MarkdownMessage content={PREVIEW_MARKDOWN} />
+                  <MarkdownMessage content={previewMarkdown} />
                 </div>
               </div>
             </div>
@@ -1662,16 +1921,21 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               <>
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>模型提供商与本地 ACP 智能体</div>
+                    <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>
+                      {l('模型提供商与本地 ACP 智能体', 'Model Providers & Local ACP Agents')}
+                    </div>
                     <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      默认内置本地 ACP 智能体（opencode / agy / dsh）；DeepSeek、OpenAI、Claude、Gemini、Ollama 等请通过「添加自定义提供商」按预设或自定义 API 添加
+                      {l(
+                        '默认内置本地 ACP 智能体（opencode / agy / dsh）；DeepSeek、OpenAI、Claude、Gemini、Ollama 等请通过「添加自定义提供商」按预设或自定义 API 添加',
+                        'Local ACP agents (opencode / agy / dsh) are built in by default. Add DeepSeek, OpenAI, Claude, Gemini, Ollama, etc. via "Add Custom Provider".'
+                      )}
                     </div>
                   </div>
                   <button
                     onClick={openAddProviderModal}
                     className="desk-btn desk-btn-sm desk-btn-primary desk-pressable shrink-0"
                   >
-                    <Plus size={12} /> 添加自定义提供商
+                    <Plus size={12} /> {l('添加自定义提供商', 'Add Custom Provider')}
                   </button>
                 </div>
 
@@ -1697,22 +1961,25 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-semibold truncate">{p.label}</span>
-                            <span className="desk-chip">{p.provider === 'mock-demo' ? '内置演示' : p.api || p.provider}</span>
+                            <span className="desk-chip">{p.provider === 'mock-demo' ? l('内置演示', 'Built-in Demo') : p.api || p.provider}</span>
                             <span className={`desk-chip ${p.enabled !== false ? 'desk-chip-success' : ''}`}>
-                              {p.enabled !== false ? '已开启' : '已关闭'}
+                              {p.enabled !== false ? l('已开启', 'On') : l('已关闭', 'Off')}
                             </span>
-                            {isActive && <span className="desk-chip desk-chip-success">当前启用</span>}
-                            {p.hasApiKey && <span className="desk-chip">已配置 Key</span>}
+                            {isActive && <span className="desk-chip desk-chip-success">{l('当前启用', 'Active')}</span>}
+                            {p.hasApiKey && <span className="desk-chip">{l('已配置 Key', 'Key Set')}</span>}
                           </div>
                           <div className="text-[11px] font-mono mt-0.5 truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-                            {p.model}（{modelCount} 个模型）· {p.baseUrl}
+                            {l(
+                              `${p.model}（${modelCount} 个模型）· ${p.baseUrl}`,
+                              `${p.model} (${modelCount} model${modelCount === 1 ? '' : 's'}) · ${p.baseUrl}`
+                            )}
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <PillSwitch
                             checked={p.enabled !== false}
                             onChange={(next) => void handleToggleLlmEnabled(p, next)}
-                            ariaLabel={`启用 ${p.label}`}
+                            ariaLabel={l(`启用 ${p.label}`, `Enable ${p.label}`)}
                           />
                           {!isActive && (
                             <button
@@ -1727,7 +1994,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               }}
                               className="desk-btn desk-btn-sm desk-pressable"
                             >
-                              设为当前
+                              {l('设为当前', 'Set Active')}
                             </button>
                           )}
                           {p.id !== 'mock-demo' && (
@@ -1759,15 +2026,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               }}
                               className="desk-btn desk-btn-sm desk-pressable"
                             >
-                              编辑
+                              {t('common.edit')}
                             </button>
                           )}
                           {p.id !== 'mock-demo' && (
                             <button
                               onClick={() => void handleDeleteProvider(p.id)}
                               className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
-                              title="删除提供商"
-                              aria-label={`删除 ${p.label}`}
+                              title={l('删除提供商', 'Delete provider')}
+                              aria-label={l(`删除 ${p.label}`, `Delete ${p.label}`)}
                             >
                               <Trash2 size={12} />
                             </button>
@@ -1789,24 +2056,24 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0 flex items-center gap-2 flex-wrap">
                             <span className="font-semibold truncate">{cfg.label || `${id} (ACP)`}</span>
-                            <span className="desk-chip">ACP 本地智能体</span>
-                            {isBuiltin && <span className="desk-chip">默认内置</span>}
+                            <span className="desk-chip">{l('ACP 本地智能体', 'Local ACP Agent')}</span>
+                            {isBuiltin && <span className="desk-chip">{l('默认内置', 'Built-in')}</span>}
                             <span className={`desk-chip ${cfg.enabled ? 'desk-chip-success' : ''}`}>
-                              {cfg.enabled ? '已开启' : '已关闭'}
+                              {cfg.enabled ? l('已开启', 'On') : l('已关闭', 'Off')}
                             </span>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <PillSwitch
                               checked={cfg.enabled}
                               onChange={(next) => void handleToggleAcpEnabled(id, next)}
-                              ariaLabel={`启用 ${cfg.label || id}`}
+                              ariaLabel={l(`启用 ${cfg.label || id}`, `Enable ${cfg.label || id}`)}
                             />
                             <button
                               onClick={() => void handleTestAcp(id)}
                               disabled={testSt === 'testing'}
                               className="desk-btn desk-btn-sm desk-pressable"
                             >
-                              {testSt === 'testing' ? '测试中...' : '测试连接'}
+                              {testSt === 'testing' ? l('测试中...', 'Testing...') : l('测试连接', 'Test Connection')}
                             </button>
                             <button
                               onClick={() => {
@@ -1827,14 +2094,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               }}
                               className="desk-btn desk-btn-sm desk-pressable"
                             >
-                              编辑
+                              {t('common.edit')}
                             </button>
                             {!isBuiltin && (
                               <button
                                 onClick={() => void handleDeleteAcp(id)}
                                 className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
-                                title="删除"
-                                aria-label={`删除 ${id}`}
+                                title={t('common.delete')}
+                                aria-label={l(`删除 ${id}`, `Delete ${id}`)}
                               >
                                 <Trash2 size={12} />
                               </button>
@@ -1842,7 +2109,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           </div>
                         </div>
                         <div className="text-[11px] font-mono truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-                          {cfg.command || '(未设置命令)'} {(cfg.args ?? []).join(' ')}
+                          {cfg.command || l('(未设置命令)', '(no command set)')} {(cfg.args ?? []).join(' ')}
                           {cfg.cwd ? ` · cwd: ${cfg.cwd}` : ''}
                         </div>
                         {testSt && testSt !== 'testing' && (
@@ -1851,8 +2118,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             style={{ color: testSt.ok ? 'var(--desk-success)' : 'var(--desk-danger)' }}
                           >
                             {testSt.ok
-                              ? `连接成功：${testSt.agentName ?? id}${testSt.agentVersion ? ` v${testSt.agentVersion}` : ''}（ACP v${testSt.protocolVersion ?? '?'}）`
-                              : `连接失败：${testSt.error}`}
+                              ? l(
+                                  `连接成功：${testSt.agentName ?? id}${testSt.agentVersion ? ` v${testSt.agentVersion}` : ''}（ACP v${testSt.protocolVersion ?? '?'}）`,
+                                  `Connected: ${testSt.agentName ?? id}${testSt.agentVersion ? ` v${testSt.agentVersion}` : ''} (ACP v${testSt.protocolVersion ?? '?'})`
+                                )
+                              : l(`连接失败：${testSt.error}`, `Connection failed: ${testSt.error}`)}
                           </div>
                         )}
                       </div>
@@ -1884,9 +2154,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>智能体绑定</div>
+                    <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>
+                      {l('智能体绑定', 'Agent Bindings')}
+                    </div>
                     <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      为不同桌面入口指定使用的提供商（模型 API 或本地 ACP 智能体）、对应模型与思考强度
+                      {l(
+                        '为不同桌面入口指定使用的提供商（模型 API 或本地 ACP 智能体）、对应模型与思考强度',
+                        'Assign providers (model API or local ACP agent), models, and reasoning effort for each desktop entry point'
+                      )}
                     </div>
                   </div>
                   {agentSavedMsg && (
@@ -1903,22 +2178,25 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       <Search size={15} />
                     </div>
                     <div className="min-w-0">
-                      <div className="font-semibold text-[12.5px]">搜索智能体</div>
+                      <div className="font-semibold text-[12.5px]">{l('搜索智能体', 'Search Agent')}</div>
                       <div className="text-[11px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-                        Spotlight (Alt + 空格) 中按 Ctrl + Enter 发起提问时使用
+                        {l(
+                          'Spotlight (Alt + 空格) 中按 Ctrl + Enter 发起提问时使用',
+                          'Used when asking a question with Ctrl + Enter in Spotlight (Alt + Space)'
+                        )}
                       </div>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-2 flex-1 min-w-[320px] flex-wrap">
                     <select
-                      aria-label="搜索智能体提供商"
+                      aria-label={l('搜索智能体提供商', 'Search agent provider')}
                       value={selectedProviderValue}
                       onChange={(e) => void handleChangeSearchProvider(e.target.value)}
                       className="desk-field h-8 text-[12px] py-0 px-2.5 w-[190px] shrink-0"
                     >
-                      <option value="">选择提供商...</option>
-                      <optgroup label="模型 API 提供商">
+                      <option value="">{l('选择提供商...', 'Select provider...')}</option>
+                      <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
                         {providers.map((p) => (
                           <option key={`opt-llm-${p.id}`} value={`llm:${p.id}`}>
                             {p.label}
@@ -1926,11 +2204,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         ))}
                       </optgroup>
                       {acpEntries.length > 0 && (
-                        <optgroup label="本地 ACP 智能体">
+                        <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
                           {acpEntries.map(([id, cfg]) => (
                             <option key={`opt-acp-${id}`} value={`acp:${id}`}>
                               {cfg.label || `${id} (ACP)`}
-                              {!cfg.enabled ? '（未开启）' : ''}
+                              {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
                             </option>
                           ))}
                         </optgroup>
@@ -1940,15 +2218,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     {selectedProviderValue && (
                       <>
                         <select
-                          aria-label="搜索智能体模型"
+                          aria-label={l('搜索智能体模型', 'Search agent model')}
                           value={currentModelValue}
                           disabled={loadingSearchModels}
                           onChange={(e) => void handleChangeSearchModel(e.target.value)}
                           className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
                         >
-                          {loadingSearchModels && <option value={currentModelValue}>正在加载模型...</option>}
+                          {loadingSearchModels && (
+                            <option value={currentModelValue}>{l('正在加载模型...', 'Loading models...')}</option>
+                          )}
                           {!loadingSearchModels && availableModels.length === 0 && !currentModelValue && (
-                            <option value="">暂无可用模型</option>
+                            <option value="">{l('暂无可用模型', 'No models available')}</option>
                           )}
                           {!hasModelInList && currentModelValue && (
                             <option value={currentModelValue}>
@@ -1965,23 +2245,23 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           className="text-[11px] shrink-0 pl-1"
                           style={{ color: 'var(--desk-text-secondary)' }}
                         >
-                          思考强度
+                          {l('思考强度', 'Reasoning')}
                         </span>
                         <select
-                          aria-label="搜索智能体思考强度"
-                          title="思考强度"
+                          aria-label={l('搜索智能体思考强度', 'Search agent reasoning effort')}
+                          title={l('思考强度', 'Reasoning effort')}
                           value={currentEffortValue}
                           onChange={(e) => void handleChangeSearchReasoning(e.target.value)}
                           className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
                         >
                           {!hasEffortInList && (
                             <option value={currentEffortValue}>
-                              {currentEffortValue === 'default' ? '默认' : currentEffortValue}
+                              {currentEffortValue === 'default' ? l('默认', 'Default') : currentEffortValue}
                             </option>
                           )}
                           {effortOptions.map((o) => (
                             <option key={o.id} value={o.id}>
-                              {o.label}
+                              {getReasoningOptionLabel(o, l)}
                             </option>
                           ))}
                         </select>
@@ -1992,8 +2272,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           }
                           disabled={loadingSearchModels}
                           className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
-                          title="刷新模型列表"
-                          aria-label="刷新模型列表"
+                          title={l('刷新模型列表', 'Refresh model list')}
+                          aria-label={l('刷新模型列表', 'Refresh model list')}
                         >
                           {loadingSearchModels ? (
                             <Loader2 size={12} className="animate-spin" />
@@ -2008,30 +2288,33 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                 {searchAgentModels?.error && (
                   <div className="text-[11px] px-2.5" style={{ color: 'var(--desk-warning)' }}>
-                    拉取模型提示：{searchAgentModels.error}
+                    {l(`拉取模型提示：${searchAgentModels.error}`, `Model fetch notice: ${searchAgentModels.error}`)}
                   </div>
                 )}
                 {selectedProviderValue && !loadingSearchModels && searchAgentModels && (
                   <div className="text-[11px] px-1" style={{ color: 'var(--desk-text-secondary)' }}>
-                    模型来源：
+                    {l('模型来源：', 'Model source: ')}
                     {searchAgentModels.source === 'endpoint'
-                      ? 'API 实时获取'
+                      ? l('API 实时获取', 'Live from API')
                       : searchAgentModels.source === 'acp'
-                        ? 'ACP 智能体上报'
-                        : '内置目录 / 默认值'}
+                        ? l('ACP 智能体上报', 'Reported by ACP agent')
+                        : l('内置目录 / 默认值', 'Built-in catalog / default')}
                   </div>
                 )}
 
                 <div className="desk-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-[200px]">
-                    <div className="text-[12.5px] font-semibold">关联路由 Agent</div>
+                    <div className="text-[12.5px] font-semibold">{l('关联路由 Agent', 'Linked Router Agent')}</div>
                     <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      控制 Spotlight 搜索提问是否先交给路由 Agent 统筹工作区与触发器
+                      {l(
+                        '控制 Spotlight 搜索提问是否先交给路由 Agent 统筹工作区与触发器',
+                        'Choose whether Spotlight queries are routed through a Router Agent to coordinate workspaces and triggers'
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <select
-                      aria-label="搜索入口关联路由 Agent"
+                      aria-label={l('搜索入口关联路由 Agent', 'Router Agent for Search entry')}
                       value={
                         searchAgentBinding?.routerId === undefined
                           ? DEFAULT_SEARCH_ROUTER_ID
@@ -2040,11 +2323,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       onChange={(e) => void handleChangeSearchRouter(e.target.value)}
                       className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[220px]"
                     >
-                      <option value="">不使用路由（直连模型）</option>
+                      <option value="">{l('不使用路由（直连模型）', 'No router (direct model)')}</option>
                       {routers.map((r) => (
                         <option key={`sr-${r.id}`} value={r.id}>
                           {r.name}
-                          {!r.enabled ? '（已停用）' : ''}
+                          {!r.enabled ? l('（已停用）', ' (Disabled)') : ''}
                         </option>
                       ))}
                     </select>
@@ -2113,7 +2396,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             }
                           }}
                         >
-                          配置路由供应商
+                          {l('配置路由供应商', 'Configure Router Provider')}
                         </button>
                       )
                     })()}
@@ -2122,9 +2405,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                 <div className="flex items-center justify-between gap-2 pt-2">
                   <div>
-                    <div className="font-semibold">路由 Agent 管理</div>
+                    <div className="font-semibold">{l('路由 Agent 管理', 'Router Agent Management')}</div>
                     <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      配置多个带工作区范围隔离的路由 Agent、触发器（git.local / github.repo / 插件）与调度历史
+                      {l(
+                        '配置多个带工作区范围隔离的路由 Agent、触发器（git.local / github.repo / 插件）与调度历史',
+                        'Configure workspace-scoped Router Agents, triggers (git.local / github.repo / plugins), and dispatch history'
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -2133,7 +2419,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       onClick={() => setShowDispatchHistory((v) => !v)}
                       className="desk-btn desk-btn-sm desk-pressable"
                     >
-                      {showDispatchHistory ? '隐藏历史' : `调度历史 (${routerDispatches.length})`}
+                      {showDispatchHistory
+                        ? l('隐藏历史', 'Hide History')
+                        : l(`调度历史 (${routerDispatches.length})`, `History (${routerDispatches.length})`)}
                     </button>
                     <button
                       type="button"
@@ -2162,7 +2450,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       }}
                       className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                     >
-                      <Plus size={12} /> 新建路由
+                      <Plus size={12} /> {l('新建路由', 'New Router')}
                     </button>
                   </div>
                 </div>
@@ -2201,9 +2489,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                         searchAgentBinding.providerId
                                       : providers.find((p) => p.id === searchAgentBinding.providerId)?.label ||
                                         searchAgentBinding.providerId
-                                  return `跟随搜索智能体 · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`
+                                  return l(
+                                    `跟随搜索智能体 · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`,
+                                    `Follow Search Agent · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`
+                                  )
                                 }
-                                return '跟随全局默认模型'
+                                return l('跟随全局默认模型', 'Follow global default model')
                               }
                               const sep = enc.indexOf(':')
                               const kind = enc.slice(0, sep)
@@ -2217,7 +2508,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           </span>
                           {st && (st.activeRuns > 0 || st.queuedCount > 0) && (
                             <span className="desk-chip">
-                              运行 {st.activeRuns} / 排队 {st.queuedCount}
+                              {l(
+                                `运行 ${st.activeRuns} / 排队 ${st.queuedCount}`,
+                                `Running ${st.activeRuns} / Queued ${st.queuedCount}`
+                              )}
                             </span>
                           )}
                         </div>
@@ -2227,7 +2521,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         >
                           <PillSwitch
                             checked={r.enabled}
-                            ariaLabel={`启用路由 ${r.name}`}
+                            ariaLabel={l(`启用路由 ${r.name}`, `Enable router ${r.name}`)}
                             onChange={(next) => {
                               void rpc
                                 .invoke('router.update', r.id, { enabled: next })
@@ -2289,13 +2583,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               }
                             }}
                           >
-                            编辑
+                            {t('common.edit')}
                           </button>
                           {r.id !== DEFAULT_SEARCH_ROUTER_ID && (
                             <button
                               type="button"
                               className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
-                              aria-label={`删除路由 ${r.name}`}
+                              aria-label={l(`删除路由 ${r.name}`, `Delete router ${r.name}`)}
                               onClick={() => {
                                 void rpc
                                   .invoke('router.delete', r.id)
@@ -2314,12 +2608,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 {routerDraft && (
                   <div className="desk-card p-3.5 flex flex-col gap-2.5">
                     <div className="font-semibold text-[12px]">
-                      {routerDraft.id ? '编辑路由 Agent' : '新建路由 Agent'}
+                      {routerDraft.id ? l('编辑路由 Agent', 'Edit Router Agent') : l('新建路由 Agent', 'New Router Agent')}
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <input
                         className="desk-field h-8 text-[12px]"
-                        placeholder="路由名称"
+                        placeholder={l('路由名称', 'Router name')}
                         value={routerDraft.name}
                         onChange={(e) =>
                           setRouterDraft((d) => (d ? { ...d, name: e.target.value } : d))
@@ -2328,7 +2622,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       <input
                         className="desk-field h-8 text-[12px]"
                         type="number"
-                        placeholder="优先级"
+                        placeholder={l('优先级', 'Priority')}
                         value={routerDraft.priority}
                         onChange={(e) =>
                           setRouterDraft((d) =>
@@ -2350,11 +2644,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           )
                         }
                       >
-                        <option value="all">全部工作区 (all)</option>
-                        <option value="explicit">指定 ID (explicit)</option>
-                        <option value="tags">按标签 (tags)</option>
-                        <option value="path-glob">按路径 (path-glob)</option>
-                        <option value="owned">仅自有 (owned)</option>
+                        <option value="all">{l('全部工作区 (all)', 'All workspaces (all)')}</option>
+                        <option value="explicit">{l('指定 ID (explicit)', 'Explicit IDs (explicit)')}</option>
+                        <option value="tags">{l('按标签 (tags)', 'By tags (tags)')}</option>
+                        <option value="path-glob">{l('按路径 (path-glob)', 'By path glob (path-glob)')}</option>
+                        <option value="owned">{l('仅自有 (owned)', 'Owned only (owned)')}</option>
                       </select>
                       <select
                         className="desk-field h-8 text-[12px]"
@@ -2373,15 +2667,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           )
                         }
                       >
-                        <option value="persistent">持久化会话 (persistent)</option>
-                        <option value="per-trigger">按触发新建 (per-trigger)</option>
-                        <option value="per-correlation">按关联复用 (per-correlation)</option>
+                        <option value="persistent">{l('持久化会话 (persistent)', 'Persistent session (persistent)')}</option>
+                        <option value="per-trigger">{l('按触发新建 (per-trigger)', 'New per trigger (per-trigger)')}</option>
+                        <option value="per-correlation">{l('按关联复用 (per-correlation)', 'Reuse by correlation (per-correlation)')}</option>
                       </select>
                     </div>
                     {routerDraft.scopeMode !== 'all' && routerDraft.scopeMode !== 'owned' && (
                       <input
                         className="desk-field h-8 text-[12px]"
-                        placeholder="范围目标（逗号分隔 workspaceIds / tags / pathPatterns）"
+                        placeholder={l(
+                          '范围目标（逗号分隔 workspaceIds / tags / pathPatterns）',
+                          'Scope targets (comma-separated workspaceIds / tags / pathPatterns)'
+                        )}
                         value={routerDraft.scopeTargets}
                         onChange={(e) =>
                           setRouterDraft((d) =>
@@ -2412,11 +2709,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       return (
                         <div className="flex flex-col gap-1.5">
                           <div className="text-[11px] font-medium" style={{ color: 'var(--desk-text-secondary)' }}>
-                            模型供应商与模型
+                            {l('模型供应商与模型', 'Model Provider & Model')}
                           </div>
                           <div className="flex items-center gap-2 flex-wrap">
                             <select
-                              aria-label="路由模型供应商"
+                              aria-label={l('路由模型供应商', 'Router model provider')}
                               className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[200px]"
                               value={routerDraft.providerEncoded}
                               onChange={(e) => {
@@ -2472,10 +2769,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             >
                               <option value="">
                                 {routerDraft.id === DEFAULT_SEARCH_ROUTER_ID
-                                  ? '跟随「搜索智能体」设置'
-                                  : '跟随全局默认模型'}
+                                  ? l('跟随「搜索智能体」设置', 'Follow "Search Agent" setting')
+                                  : l('跟随全局默认模型', 'Follow global default model')}
                               </option>
-                              <optgroup label="模型 API 提供商">
+                              <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
                                 {providers.map((p) => (
                                   <option key={`r-opt-llm-${p.id}`} value={`llm:${p.id}`}>
                                     {p.label}
@@ -2483,11 +2780,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 ))}
                               </optgroup>
                               {acpEntries.length > 0 && (
-                                <optgroup label="本地 ACP 智能体">
+                                <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
                                   {acpEntries.map(([id, cfg]) => (
                                     <option key={`r-opt-acp-${id}`} value={`acp:${id}`}>
                                       {cfg.label || `${id} (ACP)`}
-                                      {!cfg.enabled ? '（未开启）' : ''}
+                                      {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
                                     </option>
                                   ))}
                                 </optgroup>
@@ -2497,7 +2794,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             {routerDraft.providerEncoded && (
                               <>
                                 <select
-                                  aria-label="路由模型"
+                                  aria-label={l('路由模型', 'Router model')}
                                   className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
                                   value={routerDraft.modelId}
                                   disabled={loadingRouterDraftModels}
@@ -2515,12 +2812,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   }}
                                 >
                                   {loadingRouterDraftModels && (
-                                    <option value={routerDraft.modelId}>正在加载模型...</option>
+                                    <option value={routerDraft.modelId}>
+                                      {l('正在加载模型...', 'Loading models...')}
+                                    </option>
                                   )}
                                   {!loadingRouterDraftModels &&
                                     draftModels.length === 0 &&
                                     !routerDraft.modelId && (
-                                      <option value="">暂无可用模型</option>
+                                      <option value="">{l('暂无可用模型', 'No models available')}</option>
                                     )}
                                   {!hasDraftModel && routerDraft.modelId && (
                                     <option value={routerDraft.modelId}>
@@ -2534,7 +2833,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   ))}
                                 </select>
                                 <select
-                                  aria-label="路由思考强度"
+                                  aria-label={l('路由思考强度', 'Router reasoning effort')}
                                   className="desk-field h-8 text-[12px] py-0 px-2.5 w-[108px] shrink-0"
                                   value={routerDraft.reasoningEffort}
                                   onChange={(e) =>
@@ -2546,13 +2845,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   {!hasDraftEffort && (
                                     <option value={routerDraft.reasoningEffort}>
                                       {routerDraft.reasoningEffort === 'default'
-                                        ? '默认'
+                                        ? l('默认', 'Default')
                                         : routerDraft.reasoningEffort}
                                     </option>
                                   )}
                                   {draftEffortOpts.map((o) => (
                                     <option key={o.id} value={o.id}>
-                                      {o.label}
+                                      {getReasoningOptionLabel(o, l)}
                                     </option>
                                   ))}
                                 </select>
@@ -2567,8 +2866,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                     )
                                   }
                                   className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
-                                  title="刷新模型列表"
-                                  aria-label="刷新路由模型列表"
+                                  title={l('刷新模型列表', 'Refresh model list')}
+                                  aria-label={l('刷新路由模型列表', 'Refresh router model list')}
                                 >
                                   {loadingRouterDraftModels ? (
                                     <Loader2 size={12} className="animate-spin" />
@@ -2581,7 +2880,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           </div>
                           {usesAcpDirect && (
                             <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                              提示：当前路由将通过内置本地 MCP 桥接向外部 ACP 智能体注入允许的宿主工具（如 router.* 编排工具），并继续受作用域与审批策略管控。
+                              {l(
+                                '提示：当前路由将通过内置本地 MCP 桥接向外部 ACP 智能体注入允许的宿主工具（如 router.* 编排工具），并继续受作用域与审批策略管控。',
+                                'Note: This router exposes allowed host tools (such as router.* orchestration tools) to the external ACP agent via the built-in local MCP bridge, still governed by scope and approval policies.'
+                              )}
                             </div>
                           )}
                         </div>
@@ -2589,7 +2891,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     })()}
                     <input
                       className="desk-field h-8 text-[12px]"
-                      placeholder="工具白名单（逗号分隔，默认 router.*）"
+                      placeholder={l('工具白名单（逗号分隔，默认 router.*）', 'Tool allowlist (comma-separated, default router.*)')}
                       value={routerDraft.toolAllow}
                       onChange={(e) =>
                         setRouterDraft((d) => (d ? { ...d, toolAllow: e.target.value } : d))
@@ -2606,7 +2908,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             )
                           }
                         />
-                        <span>内置桌面/挂件/记忆工具 (includeDesktopTools)</span>
+                        <span>{l('内置桌面/挂件/记忆工具 (includeDesktopTools)', 'Built-in desktop/widget/memory tools (includeDesktopTools)')}</span>
                       </label>
                       <label className="flex items-center gap-1.5 cursor-pointer select-none">
                         <input
@@ -2618,7 +2920,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             )
                           }
                         />
-                        <span>插件工具 (includePluginTools)</span>
+                        <span>{l('插件工具 (includePluginTools)', 'Plugin tools (includePluginTools)')}</span>
                       </label>
                       <label className="flex items-center gap-1.5 cursor-pointer select-none">
                         <input
@@ -2630,12 +2932,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             )
                           }
                         />
-                        <span>外部 MCP 工具 (includeMcpTools)</span>
+                        <span>{l('外部 MCP 工具 (includeMcpTools)', 'External MCP tools (includeMcpTools)')}</span>
                       </label>
                     </div>
                     <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      提示：启用上述开关后，还需在上方工具白名单包含对应前缀（如{' '}
-                      <code>desktop.*, widget.*, memory.*, mcp.*</code> 或 <code>*</code>），对应工具与内置指引技能才会解锁。
+                      {l(
+                        '提示：启用上述开关后，还需在上方工具白名单包含对应前缀（如 ',
+                        'Note: After enabling the toggles above, also include the matching prefixes in the tool allowlist (e.g. '
+                      )}
+                      <code>desktop.*, widget.*, memory.*, mcp.*</code>
+                      {l(' 或 ', ' or ')}
+                      <code>*</code>
+                      {l('），对应工具与内置指引技能才会解锁。', ') to unlock those tools and built-in guide skills.')}
                     </div>
                     <label className="flex items-center gap-2 text-[11.5px] cursor-pointer select-none">
                       <input
@@ -2647,7 +2955,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           )
                         }
                       />
-                      <span>允许该路由新建工作区</span>
+                      <span>{l('允许该路由新建工作区', 'Allow this router to create workspaces')}</span>
                     </label>
                     <div
                       className="rounded-lg p-2.5 flex flex-col gap-1.5"
@@ -2674,7 +2982,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             )
                           }
                         />
-                        <span>启用长期记忆策略（与右侧记忆抽屉共用，最多 20 行）</span>
+                        <span>{l('启用长期记忆策略（与右侧记忆抽屉共用，最多 20 行）', 'Enable long-term memory policy (shared with memory drawer, max 20 lines)')}</span>
                       </label>
                       {routerDraft.memoryPolicy.enabled && (
                         <div className="pl-5 flex flex-col gap-1 text-[11px]">
@@ -2696,7 +3004,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 )
                               }
                             />
-                            <span>新建路由会话时自动注入并锁定记忆快照</span>
+                            <span>{l('新建路由会话时自动注入并锁定记忆快照', 'Auto-inject and lock a memory snapshot for new router sessions')}</span>
                           </label>
                           <label className="flex items-center gap-2 cursor-pointer select-none">
                             <input
@@ -2716,7 +3024,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 )
                               }
                             />
-                            <span>使用 /new、/clear 或新建路由会话时后台提炼更新记忆</span>
+                            <span>{l('使用 /new、/clear 或新建路由会话时后台提炼更新记忆', 'Distill and update memory in the background on /new, /clear, or new router session')}</span>
                           </label>
                         </div>
                       )}
@@ -2747,7 +3055,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               )
                             }
                           />
-                          <span>启用路由技能系统（按需加载工具使用指引与自定义技能）</span>
+                          <span>{l('启用路由技能系统（按需加载工具使用指引与自定义技能）', 'Enable router skills system (load tool guides and custom skills on demand)')}</span>
                         </label>
                         <button
                           type="button"
@@ -2756,11 +3064,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           className="desk-btn desk-btn-sm desk-pressable shrink-0"
                         >
                           <RefreshCw size={11} className={reloadingSkills ? 'animate-spin' : undefined} />
-                          <span>重新扫描</span>
+                          <span>{l('重新扫描', 'Rescan')}</span>
                         </button>
                       </div>
                       <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                        自定义技能目录：<code>userdata/agent/skills/&lt;skill-id&gt;/SKILL.md</code>
+                        {l('自定义技能目录：', 'Custom skills directory: ')}
+                        <code>userdata/agent/skills/&lt;skill-id&gt;/SKILL.md</code>
                       </div>
                       {routerDraft.skillPolicy.enabled && routerSkills.length > 0 && (
                         <div className="flex flex-col gap-1 max-h-[200px] overflow-y-auto pr-0.5">
@@ -2769,13 +3078,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             const checked = !deniedSet.has(sk.id)
                             const reasonLabel =
                               sk.disabledReason === 'tools-unavailable'
-                                ? '未放行对应工具'
+                                ? l('未放行对应工具', 'Required tools not allowed')
                                 : sk.disabledReason === 'router-mismatch'
-                                  ? '不适用此路由'
+                                  ? l('不适用此路由', 'Not applicable to this router')
                                   : sk.disabledReason === 'not-allowed'
-                                    ? '不在白名单'
+                                    ? l('不在白名单', 'Not in allowlist')
                                     : sk.disabledReason === 'policy-disabled'
-                                      ? '策略已关闭'
+                                      ? l('策略已关闭', 'Disabled by policy')
                                       : null
                             return (
                               <label
@@ -2818,7 +3127,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                       {sk.id}
                                     </code>
                                     <span className="desk-chip">
-                                      {sk.source === 'user' ? '自定义' : '内置'}
+                                      {sk.source === 'user' ? l('自定义', 'Custom') : l('内置', 'Built-in')}
                                     </span>
                                     {reasonLabel && (
                                       <span className="desk-chip desk-chip-warning">{reasonLabel}</span>
@@ -2840,7 +3149,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     <textarea
                       rows={3}
                       className="desk-field text-[12px]"
-                      placeholder="路由 System Prompt"
+                      placeholder={l('路由 System Prompt', 'Router System Prompt')}
                       value={routerDraft.systemPrompt}
                       onChange={(e) =>
                         setRouterDraft((d) =>
@@ -2854,14 +3163,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         className="desk-btn desk-btn-sm"
                         onClick={() => setRouterDraft(null)}
                       >
-                        取消
+                        {t('common.cancel')}
                       </button>
                       <button
                         type="button"
                         className="desk-btn desk-btn-sm desk-btn-primary"
                         onClick={() => void handleSaveRouterDraft()}
                       >
-                        保存路由
+                        {l('保存路由', 'Save Router')}
                       </button>
                     </div>
                   </div>
@@ -2876,7 +3185,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     <div className="desk-card p-3.5 flex flex-col gap-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <div className="font-semibold text-[12px]">
-                          触发器管理（{selectedRouter?.name ?? selectedRouterId}）
+                          {l(
+                            `触发器管理（${selectedRouter?.name ?? selectedRouterId}）`,
+                            `Triggers (${selectedRouter?.name ?? selectedRouterId})`
+                          )}
                         </div>
                         <button
                           type="button"
@@ -2904,13 +3216,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             })
                           }}
                         >
-                          <Plus size={12} /> 添加触发器
+                          <Plus size={12} /> {l('添加触发器', 'Add Trigger')}
                         </button>
                       </div>
 
                       {routerTriggers.length === 0 ? (
                         <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                          暂无触发器；可添加 git.local / github.repo 或插件注册的触发器。
+                          {l(
+                            '暂无触发器；可添加 git.local / github.repo 或插件注册的触发器。',
+                            'No triggers yet. Add git.local, github.repo, or a plugin-registered trigger.'
+                          )}
                         </div>
                       ) : (
                         routerTriggers.map((t) => {
@@ -2936,13 +3251,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                     className="text-[10.5px]"
                                     style={{ color: 'var(--desk-text-secondary)' }}
                                   >
-                                    命中 {t.runtime?.hitCount ?? 0}
+                                    {l(`命中 ${t.runtime?.hitCount ?? 0}`, `Hits ${t.runtime?.hitCount ?? 0}`)}
                                   </span>
                                 </div>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   <PillSwitch
                                     checked={t.enabled}
-                                    ariaLabel={`启用触发器 ${t.name}`}
+                                    ariaLabel={l(`启用触发器 ${t.name}`, `Enable trigger ${t.name}`)}
                                     onChange={(next) => {
                                       void rpc
                                         .invoke('router.toggleTrigger', t.id, next)
@@ -2969,12 +3284,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                         })
                                     }}
                                   >
-                                    探测
+                                    {l('探测', 'Probe')}
                                   </button>
                                   <button
                                     type="button"
                                     className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon"
-                                    aria-label={`删除触发器 ${t.name}`}
+                                    aria-label={l(`删除触发器 ${t.name}`, `Delete trigger ${t.name}`)}
                                     onClick={() => {
                                       void rpc
                                         .invoke('router.deleteTrigger', t.id)
@@ -2990,7 +3305,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   className="text-[11px]"
                                   style={{ color: 'var(--desk-danger)' }}
                                 >
-                                  错误：{t.runtime.lastError}
+                                  {l(`错误：${t.runtime.lastError}`, `Error: ${t.runtime.lastError}`)}
                                 </div>
                               )}
                               {probe && (
@@ -3002,7 +3317,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                       : 'var(--desk-danger)',
                                   }}
                                 >
-                                  探测结果：{probe.summary}
+                                  {l(`探测结果：${probe.summary}`, `Probe result: ${probe.summary}`)}
                                 </div>
                               )}
                             </div>
@@ -3051,7 +3366,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               </select>
                               <input
                                 className="desk-field h-8 text-[12px]"
-                                placeholder="触发器名称"
+                                placeholder={l('触发器名称', 'Trigger name')}
                                 value={triggerDraft.name}
                                 onChange={(e) =>
                                   setTriggerDraft((d) =>
@@ -3064,7 +3379,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               <div className="grid grid-cols-2 gap-2">
                                 <input
                                   className="desk-field h-8 text-[12px]"
-                                  placeholder="repoPath（本地仓库路径）"
+                                  placeholder={l('repoPath（本地仓库路径）', 'repoPath (local repo path)')}
                                   value={triggerDraft.repoPath}
                                   onChange={(e) =>
                                     setTriggerDraft((d) =>
@@ -3074,7 +3389,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 />
                                 <input
                                   className="desk-field h-8 text-[12px]"
-                                  placeholder="或 workspaceId"
+                                  placeholder={l('或 workspaceId', 'or workspaceId')}
                                   value={triggerDraft.workspaceId}
                                   onChange={(e) =>
                                     setTriggerDraft((d) =>
@@ -3124,8 +3439,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   }
                                 >
                                   <option value="gh-cli">gh CLI</option>
-                                  <option value="token-env">环境变量 Token</option>
-                                  <option value="anonymous">匿名（≥5m）</option>
+                                  <option value="token-env">{l('环境变量 Token', 'Env Token')}</option>
+                                  <option value="anonymous">{l('匿名（≥5m）', 'Anonymous (≥5m)')}</option>
                                 </select>
                               </div>
                             )}
@@ -3176,14 +3491,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 className="desk-btn desk-btn-sm"
                                 onClick={() => setTriggerDraft(null)}
                               >
-                                取消
+                                {t('common.cancel')}
                               </button>
                               <button
                                 type="button"
                                 className="desk-btn desk-btn-sm desk-btn-primary"
                                 onClick={() => void handleSaveTriggerDraft()}
                               >
-                                保存并启动
+                                {l('保存并启动', 'Save & Start')}
                               </button>
                             </div>
                           </div>
@@ -3195,13 +3510,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                 {showDispatchHistory && (
                   <div className="desk-card p-3 flex flex-col gap-1.5">
-                    <div className="font-semibold text-[12px]">最近调度历史</div>
+                    <div className="font-semibold text-[12px]">{l('最近调度历史', 'Recent Dispatch History')}</div>
                     {routerDispatches.length === 0 ? (
                       <div
                         className="text-[11px]"
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
-                        暂无调度记录
+                        {l('暂无调度记录', 'No dispatch records yet')}
                       </div>
                     ) : (
                       routerDispatches.slice(0, 20).map((d) => (
@@ -3222,7 +3537,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             className="desk-btn desk-btn-sm shrink-0"
                             onClick={() => void rpc.invoke('shell.toggleOverlay', 'agent')}
                           >
-                            打开对话
+                            {l('打开对话', 'Open Chat')}
                           </button>
                         </div>
                       ))
@@ -3248,7 +3563,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               groupCounts[classifySummaryToolGroup(t)] += 1
             }
             const runtimeIds = [
-              { id: 'builtin', label: '内置桌面智体 (builtin)' },
+              { id: 'builtin', label: l('内置桌面智体 (builtin)', 'Built-in Desktop Agent (builtin)') },
               ...Object.entries(agentConfig?.externalRuntimes ?? {}).map(([id, entry]) => ({
                 id,
                 label: `${entry.label || id} (${id})`,
@@ -3257,9 +3572,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             return (
             <div className="flex flex-col gap-4 max-w-[660px]">
               <div className="flex flex-col gap-1.5">
-                <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>工具审批策略</div>
+                <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>
+                  {l('工具审批策略', 'Tool Approval Policy')}
+                </div>
                 <div className="desk-segmented w-full" role="group">
-                  {POLICY_OPTIONS.map((opt) => (
+                  {policyOptions.map((opt) => (
                     <button
                       key={opt.id}
                       data-active={agentConfig?.approvalPolicy === opt.id}
@@ -3276,13 +3593,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   ))}
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                  {POLICY_OPTIONS.find((p) => p.id === agentConfig?.approvalPolicy)?.desc ??
-                    'dangerous 危险工具在任何策略下都需人工确认'}
+                  {policyOptions.find((p) => p.id === agentConfig?.approvalPolicy)?.desc ??
+                    l(
+                      'dangerous 危险工具在任何策略下都需人工确认',
+                      'Dangerous tools always require manual confirmation under every policy'
+                    )}
                 </div>
               </div>
 
               <label className="flex items-center justify-between cursor-pointer desk-card px-3 py-2.5">
-                <span>启用路由长期记忆（全局总开关）</span>
+                <span>{l('启用路由长期记忆（全局总开关）', 'Enable Router Long-Term Memory (global switch)')}</span>
                 <input
                   type="checkbox"
                   checked={agentConfig?.memoryEnabled !== false}
@@ -3304,17 +3624,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   >
                     {toolsExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                     <Wrench size={14} style={{ color: 'var(--desk-accent)' }} />
-                    <span className="font-semibold text-[13px]">智能体工具</span>
+                    <span className="font-semibold text-[13px]">{l('智能体工具', 'Agent Tools')}</span>
                     <span className="desk-chip tabular-nums">{registeredTools.length}</span>
                   </button>
                   <label className="flex items-center gap-2 text-[11.5px] cursor-pointer shrink-0">
-                    <span>启用工具</span>
+                    <span>{l('启用工具', 'Enable Tools')}</span>
                     <button
                       type="button"
                       role="switch"
                       aria-checked={toolsPolicy.enabled}
                       data-on={toolsPolicy.enabled}
-                      aria-label="启用工具"
+                      aria-label={l('启用工具', 'Enable Tools')}
                       className="desk-switch"
                       onClick={() => void handleUpdateToolsPolicy({ enabled: !toolsPolicy.enabled })}
                     />
@@ -3325,7 +3645,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   <div className="flex flex-col gap-2 pt-1" style={{ borderTop: '1px solid var(--desk-separator)' }}>
                     <div className="grid grid-cols-2 gap-2">
                       {AGENT_TOOL_GROUP_IDS.map((gid) => {
-                        const meta = TOOL_GROUP_META[gid]
+                        const meta = toolGroupMeta[gid]
                         const on = toolsPolicy.groups?.[gid] !== false
                         return (
                           <div
@@ -3350,7 +3670,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               aria-checked={on}
                               data-on={on}
                               disabled={!toolsPolicy.enabled}
-                              aria-label={`切换工具组：${meta.title}`}
+                              aria-label={l(`切换工具组：${meta.title}`, `Toggle tool group: ${meta.title}`)}
                               className="desk-switch shrink-0 mt-0.5"
                               onClick={() => void handleUpdateToolsPolicy({ groups: { [gid]: !on } })}
                             />
@@ -3361,7 +3681,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                     <div className="pt-2 flex flex-col gap-1.5" style={{ borderTop: '1px solid var(--desk-separator)' }}>
                       <div className="text-[11px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
-                        按运行时覆写（禁用指定工具或整组关闭）
+                        {l('按运行时覆写（禁用指定工具或整组关闭）', 'Per-runtime overrides (disable specific tools or turn off all host tools)')}
                       </div>
                       {runtimeIds.map((rt) => {
                         const override = toolsPolicy.perRuntime?.[rt.id] ?? {}
@@ -3380,7 +3700,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 aria-checked={rtEnabled}
                                 data-on={rtEnabled}
                                 disabled={!toolsPolicy.enabled}
-                                aria-label={`为 ${rt.id} 启用宿主工具`}
+                                aria-label={l(`为 ${rt.id} 启用宿主工具`, `Enable host tools for ${rt.id}`)}
                                 className="desk-switch"
                                 onClick={() =>
                                   void handleUpdateToolsPolicy({
@@ -3407,7 +3727,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   },
                                 })
                               }}
-                              placeholder="按工具名禁用（逗号分隔，如 os.close_window, config.patch）"
+                              placeholder={l(
+                                '按工具名禁用（逗号分隔，如 os.close_window, config.patch）',
+                                'Disable by tool name (comma-separated, e.g. os.close_window, config.patch)'
+                              )}
                               className="desk-field h-7 text-[11px] font-mono"
                             />
                           </div>
@@ -3423,7 +3746,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <Server size={14} style={{ color: 'var(--desk-accent)' }} />
-                    <span className="font-semibold text-[13px]">外部 HTTP MCP 服务器</span>
+                    <span className="font-semibold text-[13px]">{l('外部 HTTP MCP 服务器', 'External HTTP MCP Server')}</span>
                     <span
                       className={`desk-chip ${
                         extMcpStatus?.running
@@ -3433,7 +3756,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             : ''
                       }`}
                     >
-                      {extMcpStatus?.running ? '运行中' : extMcpStatus?.lastError ? '异常' : '已关闭'}
+                      {extMcpStatus?.running
+                        ? l('运行中', 'Running')
+                        : extMcpStatus?.lastError
+                          ? l('异常', 'Error')
+                          : l('已关闭', 'Stopped')}
                     </span>
                   </div>
                   <button
@@ -3441,14 +3768,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     role="switch"
                     aria-checked={extCfg.enabled}
                     data-on={extCfg.enabled}
-                    aria-label="启用外部 HTTP MCP 服务器"
+                    aria-label={l('启用外部 HTTP MCP 服务器', 'Enable external HTTP MCP server')}
                     className="desk-switch"
                     onClick={() => void handleUpdateExternalMcp({ enabled: !extCfg.enabled })}
                   />
                 </div>
 
                 <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                  向外部客户端（Claude Code / Codex / 脚本）暴露受权限与 Token 管控的 HTTP MCP 端点。浏览器 Origin 请求一律拒绝 (403)。
+                  {l(
+                    '向外部客户端（Claude Code / Codex / 脚本）暴露受权限与 Token 管控的 HTTP MCP 端点。浏览器 Origin 请求一律拒绝 (403)。',
+                    'Expose a permission- and token-gated HTTP MCP endpoint to external clients (Claude Code / Codex / scripts). Requests with a browser Origin header are rejected (403).'
+                  )}
                 </div>
 
                 {extMcpStatus?.url && (
@@ -3463,7 +3793,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       className="desk-btn desk-btn-sm desk-btn-ghost shrink-0"
                     >
                       {copiedFlag === 'mcp-url' ? <Check size={11} /> : <Copy size={11} />}
-                      <span>{copiedFlag === 'mcp-url' ? '已复制' : '复制'}</span>
+                      <span>{copiedFlag === 'mcp-url' ? t('common.copied') : t('common.copy')}</span>
                     </button>
                   </div>
                 )}
@@ -3476,7 +3806,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                 <div className="grid grid-cols-3 gap-2 text-[11px]">
                   <label className="flex flex-col gap-1">
-                    <span style={{ color: 'var(--desk-text-secondary)' }}>监听地址</span>
+                    <span style={{ color: 'var(--desk-text-secondary)' }}>{l('监听地址', 'Host')}</span>
                     <input
                       type="text"
                       value={extCfg.host}
@@ -3485,7 +3815,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     />
                   </label>
                   <label className="flex flex-col gap-1">
-                    <span style={{ color: 'var(--desk-text-secondary)' }}>端口</span>
+                    <span style={{ color: 'var(--desk-text-secondary)' }}>{l('端口', 'Port')}</span>
                     <input
                       type="number"
                       min={1}
@@ -3498,7 +3828,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     />
                   </label>
                   <label className="flex flex-col gap-1">
-                    <span style={{ color: 'var(--desk-text-secondary)' }}>无鉴权默认预设</span>
+                    <span style={{ color: 'var(--desk-text-secondary)' }}>{l('无鉴权默认预设', 'No-auth Preset')}</span>
                     <select
                       value={extCfg.defaultPreset}
                       onChange={(e) =>
@@ -3508,21 +3838,21 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       }
                       className="desk-field h-7 text-[11px]"
                     >
-                      <option value="read">只读</option>
-                      <option value="orchestrate">编排</option>
-                      <option value="full">完全</option>
+                      <option value="read">{mcpPresetLabels.read}</option>
+                      <option value="orchestrate">{mcpPresetLabels.orchestrate}</option>
+                      <option value="full">{mcpPresetLabels.full}</option>
                     </select>
                   </label>
                 </div>
 
                 <label className="flex items-center justify-between text-[11.5px] cursor-pointer">
-                  <span>强制 Bearer Token 鉴权</span>
+                  <span>{l('强制 Bearer Token 鉴权', 'Require Bearer Token Auth')}</span>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={extCfg.requireAuth}
                     data-on={extCfg.requireAuth}
-                    aria-label="强制 Bearer Token 鉴权"
+                    aria-label={l('强制 Bearer Token 鉴权', 'Require Bearer Token Auth')}
                     className="desk-switch"
                     onClick={() => void handleUpdateExternalMcp({ requireAuth: !extCfg.requireAuth })}
                   />
@@ -3530,7 +3860,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                 <div className="pt-2 flex flex-col gap-2" style={{ borderTop: '1px solid var(--desk-separator)' }}>
                   <div className="flex items-center gap-1.5 text-[11.5px] font-semibold">
-                    <KeyRound size={12} /> 访问令牌（仅存 SHA-256 哈希）
+                    <KeyRound size={12} /> {l('访问令牌（仅存 SHA-256 哈希）', 'Access Tokens (SHA-256 hash stored only)')}
                   </div>
 
                   {createdTokenSecret && (
@@ -3538,7 +3868,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       className="rounded-lg p-2.5 flex flex-col gap-1.5 text-[11px]"
                       style={{ background: 'var(--desk-success-soft)', border: '1px solid var(--desk-success)' }}
                     >
-                      <div className="font-medium">新令牌已创建（仅显示一次，请立即复制保存）：</div>
+                      <div className="font-medium">
+                        {l('新令牌已创建（仅显示一次，请立即复制保存）：', 'New token created (shown once — copy and save it now):')}
+                      </div>
                       <div className="flex items-center gap-2">
                         <code className="desk-chat-selectable select-text font-mono text-[10.5px] flex-1 truncate">
                           {createdTokenSecret}
@@ -3549,7 +3881,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           className="desk-btn desk-btn-sm shrink-0"
                         >
                           {copiedFlag === 'new-token' ? <Check size={11} /> : <Copy size={11} />}
-                          <span>{copiedFlag === 'new-token' ? '已复制' : '复制'}</span>
+                          <span>{copiedFlag === 'new-token' ? t('common.copied') : t('common.copy')}</span>
                         </button>
                       </div>
                     </div>
@@ -3560,7 +3892,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       type="text"
                       value={newTokenName}
                       onChange={(e) => setNewTokenName(e.target.value)}
-                      placeholder="令牌名称（如 Claude Code）"
+                      placeholder={l('令牌名称（如 Claude Code）', 'Token name (e.g. Claude Code)')}
                       className="desk-field h-7 text-[11px] flex-1"
                     />
                     <select
@@ -3568,9 +3900,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       onChange={(e) => setNewTokenPreset(e.target.value as ExternalMcpAccessPreset)}
                       className="desk-field h-7 text-[11px] w-[96px]"
                     >
-                      <option value="read">只读</option>
-                      <option value="orchestrate">编排</option>
-                      <option value="full">完全</option>
+                      <option value="read">{mcpPresetLabels.read}</option>
+                      <option value="orchestrate">{mcpPresetLabels.orchestrate}</option>
+                      <option value="full">{mcpPresetLabels.full}</option>
                     </select>
                     <button
                       type="button"
@@ -3578,7 +3910,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       onClick={() => void handleCreateMcpToken()}
                       className="desk-btn desk-btn-sm desk-btn-primary shrink-0"
                     >
-                      <Plus size={12} /> 创建
+                      <Plus size={12} /> {l('创建', 'Create')}
                     </button>
                   </div>
 
@@ -3594,7 +3926,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             <div className="flex items-center gap-1.5">
                               <span className="font-medium truncate">{tok.name}</span>
                               <span className="desk-chip h-4 px-1.5 text-[9.5px]">
-                                {MCP_PRESET_LABELS[tok.preset] ?? tok.preset}
+                                {mcpPresetLabels[tok.preset] ?? tok.preset}
                               </span>
                             </div>
                             <div className="font-mono text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -3606,7 +3938,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             onClick={() => void handleRevokeMcpToken(tok.id)}
                             className="desk-btn desk-btn-sm desk-btn-danger shrink-0"
                           >
-                            撤销
+                            {l('撤销', 'Revoke')}
                           </button>
                         </div>
                       ))}
@@ -3617,17 +3949,20 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold">MCP 外部工具服务（客户端连接）</span>
+                  <span className="font-semibold">{l('MCP 外部工具服务（客户端连接）', 'External MCP Tool Servers (Client Connections)')}</span>
                   <button
                     onClick={() => void handleReloadMcp()}
                     className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
                   >
-                    <RefreshCw size={11} /> 重连
+                    <RefreshCw size={11} /> {l('重连', 'Reconnect')}
                   </button>
                 </div>
                 {mcpHealth.length === 0 ? (
                   <div className="text-[11px] desk-card p-3" style={{ color: 'var(--desk-text-secondary)' }}>
-                    未配置 MCP 服务，可在 desk.patch.yml 的 agent.mcpServers 中添加。
+                    {l(
+                      '未配置 MCP 服务，可在 desk.patch.yml 的 agent.mcpServers 中添加。',
+                      'No MCP servers configured. Add them under agent.mcpServers in desk.patch.yml.'
+                    )}
                   </div>
                 ) : (
                   mcpHealth.map((h) => (
@@ -3647,7 +3982,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         </span>
                       </div>
                       <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                        {h.transport} · {h.toolCount} 工具
+                        {h.transport} · {l(`${h.toolCount} 工具`, `${h.toolCount} tool${h.toolCount === 1 ? '' : 's'}`)}
                         {h.latencyMs !== undefined ? ` · ${h.latencyMs}ms` : ''}
                         {h.pid ? ` · PID ${h.pid}` : ''}
                       </div>
@@ -3668,9 +4003,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             <div className="flex flex-col gap-4 max-w-[700px]">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>使用情况与配额</div>
+                  <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>
+                    {l('使用情况与配额', 'Usage & Quotas')}
+                  </div>
                   <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                    统计各模型提供商与会话的 Token 消耗、上下文占用及配额进度
+                    {l(
+                      '统计各模型提供商与会话的 Token 消耗、上下文占用及配额进度',
+                      'Track token consumption, context window usage, and quota progress across providers and sessions'
+                    )}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -3679,7 +4019,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     onClick={() => void refreshUsage()}
                     className="desk-btn desk-btn-sm desk-pressable"
                   >
-                    <RefreshCw size={12} className={loadingUsage ? 'animate-spin' : ''} /> 刷新
+                    <RefreshCw size={12} className={loadingUsage ? 'animate-spin' : ''} /> {t('common.refresh')}
                   </button>
                   <button
                     type="button"
@@ -3691,20 +4031,20 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     }}
                     className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
                   >
-                    重置统计
+                    {l('重置统计', 'Reset Stats')}
                   </button>
                 </div>
               </div>
 
               <div className="grid grid-cols-4 gap-2.5">
                 {[
-                  { label: '总 Token', value: formatCompactTokens(usageOverview?.totals.totalTokens ?? 0) },
+                  { label: l('总 Token', 'Total Tokens'), value: formatCompactTokens(usageOverview?.totals.totalTokens ?? 0) },
                   {
-                    label: '输入 / 输出',
+                    label: l('输入 / 输出', 'Input / Output'),
                     value: `${formatCompactTokens(usageOverview?.totals.inputTokens ?? 0)} / ${formatCompactTokens(usageOverview?.totals.outputTokens ?? 0)}`,
                   },
-                  { label: '对话轮次', value: String(usageOverview?.totals.turnCount ?? 0) },
-                  { label: '活跃会话', value: String(usageOverview?.totals.sessionCount ?? 0) },
+                  { label: l('对话轮次', 'Turns'), value: String(usageOverview?.totals.turnCount ?? 0) },
+                  { label: l('活跃会话', 'Active Sessions'), value: String(usageOverview?.totals.sessionCount ?? 0) },
                 ].map((kpi) => (
                   <div key={kpi.label} className="desk-card p-3 flex flex-col gap-1">
                     <span className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -3716,10 +4056,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               </div>
 
               <div className="flex flex-col gap-2">
-                <div className="font-semibold text-[12.5px]">提供商用量与配额</div>
+                <div className="font-semibold text-[12.5px]">{l('提供商用量与配额', 'Provider Usage & Quotas')}</div>
                 {(usageOverview?.providers ?? []).length === 0 ? (
                   <div className="desk-card p-4 text-[11.5px] text-center" style={{ color: 'var(--desk-text-secondary)' }}>
-                    暂无用量记录，发送对话后会自动累计
+                    {l('暂无用量记录，发送对话后会自动累计', 'No usage recorded yet. Usage accumulates automatically as you chat.')}
                   </div>
                 ) : (
                   usageOverview!.providers.map((p) => {
@@ -3734,7 +4074,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             <span className="font-semibold truncate">{p.providerLabel || p.providerId}</span>
                             <span className="desk-chip text-[9.5px]">{p.providerKind.toUpperCase()}</span>
                             <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
-                              {p.turnCount} 轮 · {p.totalTokens.toLocaleString()} tokens
+                              {l(
+                                `${p.turnCount} 轮 · ${p.totalTokens.toLocaleString()} tokens`,
+                                `${p.turnCount} turn${p.turnCount === 1 ? '' : 's'} · ${p.totalTokens.toLocaleString()} tokens`
+                              )}
                             </span>
                           </div>
                           {p.costUsd > 0 && (
@@ -3756,7 +4099,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           <div className="flex flex-col gap-1">
                             <div className="flex items-center justify-between text-[10.5px]">
                               <span style={{ color: 'var(--desk-text-secondary)' }}>
-                                今日 {formatCompactTokens(p.todayTokens)}
+                                {l(`今日 ${formatCompactTokens(p.todayTokens)}`, `Today ${formatCompactTokens(p.todayTokens)}`)}
                               </span>
                               <input
                                 type="number"
@@ -3780,7 +4123,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                       void refreshUsage()
                                     })
                                 }}
-                                placeholder="日配额"
+                                placeholder={l('日配额', 'Daily limit')}
                                 className="desk-field h-6 w-24 text-[10.5px] tabular-nums"
                               />
                             </div>
@@ -3799,7 +4142,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           <div className="flex flex-col gap-1">
                             <div className="flex items-center justify-between text-[10.5px]">
                               <span style={{ color: 'var(--desk-text-secondary)' }}>
-                                本月 {formatCompactTokens(p.monthTokens)}
+                                {l(`本月 ${formatCompactTokens(p.monthTokens)}`, `Month ${formatCompactTokens(p.monthTokens)}`)}
                               </span>
                               <input
                                 type="number"
@@ -3823,7 +4166,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                       void refreshUsage()
                                     })
                                 }}
-                                placeholder="月配额"
+                                placeholder={l('月配额', 'Monthly limit')}
                                 className="desk-field h-6 w-24 text-[10.5px] tabular-nums"
                               />
                             </div>
@@ -3848,16 +4191,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
               {(usageOverview?.sessions ?? []).length > 0 && (
                 <div className="flex flex-col gap-2">
-                  <div className="font-semibold text-[12.5px]">会话上下文占用明细</div>
+                  <div className="font-semibold text-[12.5px]">{l('会话上下文占用明细', 'Session Context Breakdown')}</div>
                   <div className="desk-card overflow-hidden">
                     <table className="w-full text-[11px] border-collapse tabular-nums">
                       <thead style={{ background: 'var(--desk-bg-surface)' }}>
                         <tr>
-                          <th className="text-left px-3 py-1.5 font-medium">会话</th>
-                          <th className="text-left px-2 py-1.5 font-medium">模型</th>
-                          <th className="text-right px-2 py-1.5 font-medium">轮次</th>
-                          <th className="text-right px-2 py-1.5 font-medium">累计 Token</th>
-                          <th className="text-right px-3 py-1.5 font-medium">上下文占用</th>
+                          <th className="text-left px-3 py-1.5 font-medium">{l('会话', 'Session')}</th>
+                          <th className="text-left px-2 py-1.5 font-medium">{l('模型', 'Model')}</th>
+                          <th className="text-right px-2 py-1.5 font-medium">{l('轮次', 'Turns')}</th>
+                          <th className="text-right px-2 py-1.5 font-medium">{l('累计 Token', 'Total Tokens')}</th>
+                          <th className="text-right px-3 py-1.5 font-medium">{l('上下文占用', 'Context Usage')}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3899,7 +4242,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   {wmMode !== 'agent-deck' && (
                     <div className="desk-card p-3 flex items-center justify-between gap-2 text-[11.5px]">
                       <span style={{ color: 'var(--desk-warning)' }}>
-                        当前仍处于旧版窗口模式（{wmMode}），可一键切换回智能优先模式
+                        {l(
+                          `当前仍处于旧版窗口模式（${wmMode}），可一键切换回智能优先模式`,
+                          `Currently in legacy window mode (${wmMode}). Switch back to Smart-First mode.`
+                        )}
                       </span>
                       <button
                         type="button"
@@ -3909,18 +4255,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         }}
                         className="desk-btn desk-btn-sm shrink-0"
                       >
-                        切换回智能优先模式
+                        {l('切换回智能优先模式', 'Switch to Smart-First')}
                       </button>
                     </div>
                   )}
                   {Object.keys(perMonitorModes).length > 0 && (
                     <div className="flex items-center justify-between gap-2 text-[11px] pt-1">
                       <span style={{ color: 'var(--desk-warning)' }}>
-                        当前存在 {Object.keys(perMonitorModes).length} 个显示器独立布局覆盖（
-                        {Object.entries(perMonitorModes)
-                          .map(([k, m]) => `${k}: ${m}`)
-                          .join('，')}
-                        ）
+                        {l(
+                          `当前存在 ${Object.keys(perMonitorModes).length} 个显示器独立布局覆盖（${Object.entries(perMonitorModes).map(([k, m]) => `${k}: ${m}`).join('，')}）`,
+                          `${Object.keys(perMonitorModes).length} per-monitor layout override(s) active (${Object.entries(perMonitorModes).map(([k, m]) => `${k}: ${m}`).join(', ')})`
+                        )}
                       </span>
                       <button
                         type="button"
@@ -3933,7 +4278,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         }}
                         className="desk-btn desk-btn-sm shrink-0"
                       >
-                        清除分屏覆盖
+                        {l('清除分屏覆盖', 'Clear Overrides')}
                       </button>
                     </div>
                   )}
@@ -3941,13 +4286,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               )}
 
               <div className="desk-card p-3 flex flex-col gap-3">
-                <div className="font-semibold">智能优先模式（agent-deck）设置</div>
+                <div className="font-semibold">{l('智能优先模式（agent-deck）设置', 'Smart-First Mode (agent-deck) Settings')}</div>
 
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <div className="text-[12px] font-medium">翻页区域方向</div>
+                    <div className="text-[12px] font-medium">{l('翻页区域方向', 'Pager Side')}</div>
                     <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      决定按 Win+→ 还是 Win+← 进入翻页区（主页向反方向抽屉收起并露边）
+                      {l(
+                        '决定按 Win+→ 还是 Win+← 进入翻页区（主页向反方向抽屉收起并露边）',
+                        'Choose whether Win+→ or Win+← enters the pager deck (home peeks on the opposite edge)'
+                      )}
                     </div>
                   </div>
                   <div className="desk-segmented shrink-0">
@@ -3956,23 +4304,26 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       onClick={() => void handleUpdateDeckConfig({ pagerSide: 'right' })}
                       className="desk-segmented-item text-[11px]"
                     >
-                      右侧 (Win+→)
+                      {l('右侧 (Win+→)', 'Right (Win+→)')}
                     </button>
                     <button
                       data-active={deckConfig?.pagerSide === 'left'}
                       onClick={() => void handleUpdateDeckConfig({ pagerSide: 'left' })}
                       className="desk-segmented-item text-[11px]"
                     >
-                      左侧 (Win+←)
+                      {l('左侧 (Win+←)', 'Left (Win+←)')}
                     </button>
                   </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <div className="text-[12px] font-medium">放大态再次按 Win+左右键</div>
+                    <div className="text-[12px] font-medium">{l('放大态再次按 Win+左右键', 'Win+Left/Right While Expanded')}</div>
                     <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      默认 1 步恢复为堆叠页面并直接翻到相邻页
+                      {l(
+                        '默认 1 步恢复为堆叠页面并直接翻到相邻页',
+                        'By default, restores to stacked cards and steps to the adjacent page in one press'
+                      )}
                     </div>
                   </div>
                   <div className="desk-segmented shrink-0">
@@ -3981,20 +4332,22 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       onClick={() => void handleUpdateDeckConfig({ expandedArrowBehavior: 'restore-and-step' })}
                       className="desk-segmented-item text-[11px]"
                     >
-                      恢复并翻页
+                      {l('恢复并翻页', 'Restore & Step')}
                     </button>
                     <button
                       data-active={deckConfig?.expandedArrowBehavior === 'restore-only'}
                       onClick={() => void handleUpdateDeckConfig({ expandedArrowBehavior: 'restore-only' })}
                       className="desk-segmented-item text-[11px]"
                     >
-                      仅恢复卡片
+                      {l('仅恢复卡片', 'Restore Only')}
                     </button>
                   </div>
                 </div>
 
                 <label className="flex items-center justify-between gap-3">
-                  <span className="text-[12px]">露边宽度 ({deckConfig?.peekWidthDip ?? 48}px)</span>
+                  <span className="text-[12px]">
+                    {l(`露边宽度 (${deckConfig?.peekWidthDip ?? 48}px)`, `Peek Width (${deckConfig?.peekWidthDip ?? 48}px)`)}
+                  </span>
                   <input
                     type="range"
                     min={24}
@@ -4007,7 +4360,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 </label>
 
                 <label className="flex items-center justify-between gap-3">
-                  <span className="text-[12px]">两侧可见堆叠层数 ({deckConfig?.maxVisibleStackDepth ?? 2})</span>
+                  <span className="text-[12px]">
+                    {l(
+                      `两侧可见堆叠层数 (${deckConfig?.maxVisibleStackDepth ?? 2})`,
+                      `Visible Stack Depth (${deckConfig?.maxVisibleStackDepth ?? 2})`
+                    )}
+                  </span>
                   <input
                     type="range"
                     min={1}
@@ -4020,7 +4378,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 </label>
 
                 <label className="flex items-center justify-between gap-3">
-                  <span className="text-[12px]">前台卡片宽度占比 ({Math.round((deckConfig?.activePageWidthRatio ?? 0.76) * 100)}%)</span>
+                  <span className="text-[12px]">
+                    {l(
+                      `前台卡片宽度占比 (${Math.round((deckConfig?.activePageWidthRatio ?? 0.76) * 100)}%)`,
+                      `Active Card Width (${Math.round((deckConfig?.activePageWidthRatio ?? 0.76) * 100)}%)`
+                    )}
+                  </span>
                   <input
                     type="range"
                     min={55}
@@ -4033,7 +4396,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 </label>
 
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-[12px]">主页态新开窗口行为</span>
+                  <span className="text-[12px]">{l('主页态新开窗口行为', 'New Window Behavior on Home')}</span>
                   <select
                     value={deckConfig?.onNewWindowInHome ?? 'enter-deck'}
                     onChange={(e) =>
@@ -4043,27 +4406,27 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     }
                     className="desk-field h-7 text-[11.5px] w-44 py-0"
                   >
-                    <option value="enter-deck">自动切到翻页区</option>
-                    <option value="enter-expanded">直接放大新窗口</option>
-                    <option value="stay-home">留在智体主页</option>
+                    <option value="enter-deck">{l('自动切到翻页区', 'Switch to pager deck')}</option>
+                    <option value="enter-expanded">{l('直接放大新窗口', 'Expand new window')}</option>
+                    <option value="stay-home">{l('留在智体主页', 'Stay on agent home')}</option>
                   </select>
                 </div>
 
                 <div className="flex items-center justify-between">
-                  <span className="text-[12px]">返回主页后记住上次页码</span>
+                  <span className="text-[12px]">{l('返回主页后记住上次页码', 'Remember Last Page on Home')}</span>
                   <PillSwitch
                     checked={deckConfig?.rememberLastPage !== false}
                     onChange={(v) => void handleUpdateDeckConfig({ rememberLastPage: v })}
-                    ariaLabel="记住上次页码"
+                    ariaLabel={l('记住上次页码', 'Remember last page')}
                   />
                 </div>
 
                 <div className="flex items-center justify-between">
-                  <span className="text-[12px]">翻页态显示底部页码指示条</span>
+                  <span className="text-[12px]">{l('翻页态显示底部页码指示条', 'Show Bottom Deck HUD')}</span>
                   <PillSwitch
                     checked={deckConfig?.showDeckHud !== false}
                     onChange={(v) => void handleUpdateDeckConfig({ showDeckHud: v })}
-                    ariaLabel="显示底部 Deck HUD"
+                    ariaLabel={l('显示底部 Deck HUD', 'Show bottom Deck HUD')}
                   />
                 </div>
               </div>
@@ -4090,20 +4453,23 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 <div className="font-semibold text-[14px]">
                   {modalMode === 'acp'
                     ? acpDraft?.isNew
-                      ? '添加本地 ACP 智能体'
-                      : `编辑 ACP 智能体：${acpDraft?.id}`
+                      ? l('添加本地 ACP 智能体', 'Add Local ACP Agent')
+                      : l(`编辑 ACP 智能体：${acpDraft?.id}`, `Edit ACP Agent: ${acpDraft?.id}`)
                     : providerDraft?.isNew
-                      ? '添加自定义提供商'
-                      : `编辑模型提供商：${providerDraft?.id}`}
+                      ? l('添加自定义提供商', 'Add Custom Provider')
+                      : l(`编辑模型提供商：${providerDraft?.id}`, `Edit Model Provider: ${providerDraft?.id}`)}
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                  支持选择第三方预设、按 API 协议添加自定义链接，或接入本地 ACP 智能体
+                  {l(
+                    '支持选择第三方预设、按 API 协议添加自定义链接，或接入本地 ACP 智能体',
+                    'Choose a third-party preset, configure a custom API endpoint, or connect a local ACP agent'
+                  )}
                 </div>
               </div>
               <button
                 onClick={closeProviderModal}
                 className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-                aria-label="关闭弹窗"
+                aria-label={l('关闭弹窗', 'Close dialog')}
               >
                 <X size={14} />
               </button>
@@ -4123,7 +4489,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     }}
                     className="desk-segmented-item flex-1 justify-center text-[12px]"
                   >
-                    第三方模型提供商
+                    {l('第三方模型提供商', 'Provider Presets')}
                   </button>
                   <button
                     data-active={modalMode === 'custom-api'}
@@ -4145,7 +4511,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     }}
                     className="desk-segmented-item flex-1 justify-center text-[12px]"
                   >
-                    自定义模型 API
+                    {l('自定义模型 API', 'Custom Model API')}
                   </button>
                   <button
                     data-active={modalMode === 'acp'}
@@ -4166,7 +4532,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     }}
                     className="desk-segmented-item flex-1 justify-center text-[12px]"
                   >
-                    本地 ACP 智能体
+                    {l('本地 ACP 智能体', 'Local ACP Agent')}
                   </button>
                 </div>
               </div>
@@ -4182,7 +4548,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   <>
                     {modalMode === 'preset' && providerDraft.isNew && (
                       <label className="flex flex-col gap-1 text-[11.5px]">
-                        <span style={{ color: 'var(--desk-text-secondary)' }}>选择第三方提供商</span>
+                        <span style={{ color: 'var(--desk-text-secondary)' }}>{l('选择第三方提供商', 'Choose a Provider Preset')}</span>
                         <select
                           value={selectedPresetId}
                           onChange={(e) => applyPresetToDraft(e.target.value)}
@@ -4190,14 +4556,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         >
                           {THIRD_PARTY_PROVIDER_PRESETS.map((preset) => (
                             <option key={preset.id} value={preset.id}>
-                              {preset.label}（{preset.api}）
+                              {l(
+                                `${getPresetDisplayLabel(preset.id, preset.label, l)}（${preset.api}）`,
+                                `${getPresetDisplayLabel(preset.id, preset.label, l)} (${preset.api})`
+                              )}
                             </option>
                           ))}
                         </select>
                         {activePreset?.desc && (
                           <span className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                            {activePreset.desc}
-                            {activePreset.envVar ? ` · 支持环境变量 ${activePreset.envVar}` : ''}
+                            {getPresetDisplayDesc(activePreset.id, activePreset.desc, l)}
+                            {activePreset.envVar
+                              ? l(` · 支持环境变量 ${activePreset.envVar}`, ` · Supports env var ${activePreset.envVar}`)
+                              : ''}
                           </span>
                         )}
                       </label>
@@ -4205,7 +4576,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                     <div className="grid grid-cols-2 gap-3">
                       <label className="flex flex-col gap-1 text-[11.5px]">
-                        <span style={{ color: 'var(--desk-text-secondary)' }}>提供商 ID（小写字母/数字/-）</span>
+                        <span style={{ color: 'var(--desk-text-secondary)' }}>
+                          {l('提供商 ID（小写字母/数字/-）', 'Provider ID (lowercase / digits / -)')}
+                        </span>
                         <input
                           value={providerDraft.id}
                           disabled={!providerDraft.isNew}
@@ -4220,18 +4593,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         />
                       </label>
                       <label className="flex flex-col gap-1 text-[11.5px]">
-                        <span style={{ color: 'var(--desk-text-secondary)' }}>显示名称</span>
+                        <span style={{ color: 'var(--desk-text-secondary)' }}>{l('显示名称', 'Display Name')}</span>
                         <input
                           value={providerDraft.label}
                           onChange={(e) => setProviderDraft({ ...providerDraft, label: e.target.value })}
-                          placeholder="例如：公司网关 / SiliconFlow"
+                          placeholder={l('例如：公司网关 / SiliconFlow', 'e.g. Company Gateway / SiliconFlow')}
                           className="desk-field h-8 text-[12px]"
                         />
                       </label>
                     </div>
 
                     <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: 'var(--desk-text-secondary)' }}>API 协议</span>
+                      <span style={{ color: 'var(--desk-text-secondary)' }}>{l('API 协议', 'API Protocol')}</span>
                       <select
                         value={providerDraft.api}
                         onChange={(e) =>
@@ -4249,7 +4622,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         ))}
                       </select>
                       <span className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                        {protoMeta.hint}
+                        {getProtocolHint(protoMeta.value, protoMeta.hint, l)}
                       </span>
                     </label>
 
@@ -4265,7 +4638,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                     <label className="flex flex-col gap-1 text-[11.5px]">
                       <span style={{ color: 'var(--desk-text-secondary)' }}>
-                        API Key（编辑时留空则保留原有 Key 或读取环境变量）
+                        {l(
+                          'API Key（编辑时留空则保留原有 Key 或读取环境变量）',
+                          'API Key (leave blank when editing to keep the existing key or use env var)'
+                        )}
                       </span>
                       <div className="flex items-center gap-1.5">
                         <input
@@ -4279,8 +4655,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           type="button"
                           onClick={() => setShowApiKey((v) => !v)}
                           className="desk-btn desk-btn-sm desk-btn-icon h-8 w-8 shrink-0"
-                          title={showApiKey ? '隐藏 Key' : '显示 Key'}
-                          aria-label={showApiKey ? '隐藏 Key' : '显示 Key'}
+                          title={showApiKey ? l('隐藏 Key', 'Hide Key') : l('显示 Key', 'Show Key')}
+                          aria-label={showApiKey ? l('隐藏 Key', 'Hide Key') : l('显示 Key', 'Show Key')}
                         >
                           {showApiKey ? <EyeOff size={13} /> : <Eye size={13} />}
                         </button>
@@ -4293,7 +4669,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-[11.5px]">
-                          可用模型列表（已选 {providerDraft.models.length} 个）
+                          {l(
+                            `可用模型列表（已选 ${providerDraft.models.length} 个）`,
+                            `Available Models (${providerDraft.models.length} selected)`
+                          )}
                         </span>
                         <button
                           type="button"
@@ -4303,11 +4682,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         >
                           {discoveringModels ? (
                             <>
-                              <Loader2 size={11} className="animate-spin" /> 获取中...
+                              <Loader2 size={11} className="animate-spin" /> {l('获取中...', 'Fetching...')}
                             </>
                           ) : (
                             <>
-                              <RefreshCw size={11} /> 获取可用模型
+                              <RefreshCw size={11} /> {l('获取可用模型', 'Fetch Models')}
                             </>
                           )}
                         </button>
@@ -4355,7 +4734,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               handleAddManualModel()
                             }
                           }}
-                          placeholder="手动输入 Model ID 后按回车添加..."
+                          placeholder={l('手动输入 Model ID 后按回车添加...', 'Type a Model ID and press Enter to add...')}
                           className="desk-field h-7 text-[11.5px] font-mono flex-1"
                         />
                         <button
@@ -4364,7 +4743,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           disabled={!manualModelInput.trim()}
                           className="desk-btn desk-btn-sm desk-pressable"
                         >
-                          添加
+                          {l('添加', 'Add')}
                         </button>
                       </div>
 
@@ -4385,13 +4764,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                     onClick={() => setProviderDraft({ ...providerDraft, model: m.id })}
                                     className={`desk-chip cursor-pointer ${isDefault ? 'desk-chip-success' : ''}`}
                                   >
-                                    {isDefault ? '默认模型' : '设为默认'}
+                                    {isDefault ? l('默认模型', 'Default') : l('设为默认', 'Set Default')}
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => toggleModelInDraft(m)}
                                     className="opacity-70 hover:opacity-100 cursor-pointer"
-                                    title="移除模型"
+                                    title={l('移除模型', 'Remove model')}
                                   >
                                     <X size={11} />
                                   </button>
@@ -4420,18 +4799,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       />
                     </label>
                     <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: 'var(--desk-text-secondary)' }}>显示名称</span>
+                      <span style={{ color: 'var(--desk-text-secondary)' }}>{l('显示名称', 'Display Name')}</span>
                       <input
                         value={acpDraft.label}
                         onChange={(e) => setAcpDraft({ ...acpDraft, label: e.target.value })}
-                        placeholder="例如：OpenCode / Claude Code"
+                        placeholder={l('例如：OpenCode / Claude Code', 'e.g. OpenCode / Claude Code')}
                         className="desk-field h-8 text-[12px]"
                       />
                     </label>
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: 'var(--desk-text-secondary)' }}>启动命令 (command)</span>
+                      <span style={{ color: 'var(--desk-text-secondary)' }}>{l('启动命令 (command)', 'Command')}</span>
                       <input
                         value={acpDraft.command}
                         onChange={(e) => setAcpDraft({ ...acpDraft, command: e.target.value })}
@@ -4440,17 +4819,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       />
                     </label>
                     <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: 'var(--desk-text-secondary)' }}>参数 (args，空格分隔)</span>
+                      <span style={{ color: 'var(--desk-text-secondary)' }}>{l('参数 (args，空格分隔)', 'Arguments (space-separated)')}</span>
                       <input
                         value={acpDraft.argsText}
                         onChange={(e) => setAcpDraft({ ...acpDraft, argsText: e.target.value })}
-                        placeholder="acp 或 --profile acp"
+                        placeholder={l('acp 或 --profile acp', 'acp or --profile acp')}
                         className="desk-field h-8 text-[12px] font-mono"
                       />
                     </label>
                   </div>
                   <label className="flex flex-col gap-1 text-[11.5px]">
-                    <span style={{ color: 'var(--desk-text-secondary)' }}>工作目录 cwd（可选）</span>
+                    <span style={{ color: 'var(--desk-text-secondary)' }}>{l('工作目录 cwd（可选）', 'Working Directory cwd (optional)')}</span>
                     <input
                       value={acpDraft.cwd}
                       onChange={(e) => setAcpDraft({ ...acpDraft, cwd: e.target.value })}
@@ -4459,7 +4838,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     />
                   </label>
                   <label className="flex flex-col gap-1 text-[11.5px]">
-                    <span style={{ color: 'var(--desk-text-secondary)' }}>环境变量（每行 KEY=VALUE，支持 ${'{ENV_VAR}'}）</span>
+                    <span style={{ color: 'var(--desk-text-secondary)' }}>
+                      {l(
+                        `环境变量（每行 KEY=VALUE，支持 \${ENV_VAR}）`,
+                        `Environment variables (KEY=VALUE per line, supports \${ENV_VAR})`
+                      )}
+                    </span>
                     <textarea
                       rows={2}
                       value={acpDraft.envText}
@@ -4474,7 +4858,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       checked={acpDraft.enabled}
                       onChange={(e) => setAcpDraft({ ...acpDraft, enabled: e.target.checked })}
                     />
-                    <span>启用该本地 ACP 智能体（可在顶栏 Runtime 下拉与「智能体」页签中选择）</span>
+                    <span>
+                      {l(
+                        '启用该本地 ACP 智能体（可在顶栏 Runtime 下拉与「智能体」页签中选择）',
+                        'Enable this local ACP agent (selectable in the Runtime dropdown and Agents tab)'
+                      )}
+                    </span>
                   </label>
                 </>
               )}
@@ -4485,14 +4874,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               style={{ borderTop: '1px solid var(--desk-separator)' }}
             >
               <button onClick={closeProviderModal} className="desk-btn desk-btn-sm">
-                取消
+                {t('common.cancel')}
               </button>
               {modalMode === 'acp' ? (
                 <button
                   onClick={() => void handleSaveAcp()}
                   className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                 >
-                  保存 ACP 配置
+                  {l('保存 ACP 配置', 'Save ACP Config')}
                 </button>
               ) : (
                 <>
@@ -4500,13 +4889,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     onClick={() => void handleSaveProvider(false)}
                     className="desk-btn desk-btn-sm desk-pressable"
                   >
-                    仅保存
+                    {l('仅保存', 'Save Only')}
                   </button>
                   <button
                     onClick={() => void handleSaveProvider(true)}
                     className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                   >
-                    保存并启用
+                    {l('保存并启用', 'Save & Enable')}
                   </button>
                 </>
               )}

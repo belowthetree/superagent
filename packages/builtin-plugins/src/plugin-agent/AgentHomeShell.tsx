@@ -9,6 +9,7 @@ import {
 import { AgentPanel, type AgentPanelRpcLike } from './AgentPanel'
 import { RouterViewerPanel } from './router-viewer/RouterViewerPanel'
 import type { PluginDetailSlotRequest } from './router-viewer/detail-renderer-registry'
+import { useI18n } from '../i18n'
 
 export interface AgentHomeShellProps {
   rpc: AgentPanelRpcLike
@@ -36,6 +37,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
   onFocusHome,
   renderPluginDetailSlot,
 }) => {
+  const { l } = useI18n()
   const [agentStatus, setAgentStatus] = useState<AgentStatusSummary>({
     runningCount: 0,
     waitingApprovalCount: 0,
@@ -171,8 +173,8 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           <button
             type="button"
             onClick={onFocusHome}
-            title={`返回对话 (${backToChatLabel} / 点击)`}
-            aria-label="返回对话"
+            title={l('返回对话 ({key} / 点击)', 'Back to Chat ({key} / click)', { key: backToChatLabel })}
+            aria-label={l('返回对话', 'Back to Chat')}
             className="absolute top-0 bottom-0 flex flex-col items-center justify-between py-4 cursor-pointer select-none transition-colors hover:opacity-100"
             style={{
               width: `${peekW}px`,
@@ -194,7 +196,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
               <div className="w-1 h-12 rounded-full" style={{ background: 'var(--desk-text-secondary)' }} />
               {isRight ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
               <span className="text-[10px] font-medium" style={{ writingMode: 'vertical-rl' }}>
-                返回对话
+                {l('返回对话', 'Back to Chat')}
               </span>
             </div>
             <div className="text-[10px] font-medium tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -208,8 +210,8 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           <button
             type="button"
             onClick={onFocusHome}
-            title={`展开智体主页 (${returnLabel} / 点击)`}
-            aria-label="展开智体主页"
+            title={l('展开智体主页 ({key} / 点击)', 'Expand Agent Home ({key} / click)', { key: returnLabel })}
+            aria-label={l('展开智体主页', 'Expand Agent Home')}
             className="absolute top-0 bottom-0 flex flex-col items-center justify-between py-4 cursor-pointer select-none transition-colors hover:opacity-100"
             style={{
               width: `${peekW}px`,
@@ -251,10 +253,10 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
 
             <div className="text-[10px] font-medium tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
               {isDesktop
-                ? '桌面'
+                ? l('桌面', 'Desktop')
                 : deckState.pages.length > 0
                   ? `${deckState.activeIndex + 1}/${deckState.pages.length}`
-                  : '主页'}
+                  : l('主页', 'Home')}
             </div>
           </button>
         )}

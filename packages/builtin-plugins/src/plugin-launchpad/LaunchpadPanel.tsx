@@ -16,6 +16,7 @@ import {
   type OsWindowInfo,
 } from '@superagent/shared'
 import { motionClass } from '../motion'
+import { useI18n } from '../i18n'
 import {
   LAUNCHPAD_APPS_PER_PAGE,
   getLaunchpadPageItemCount,
@@ -41,7 +42,6 @@ export interface LaunchpadPanelProps {
 
 const ICON_CHUNK_SIZE = 7
 const WHEEL_COOLDOWN_MS = 220
-const zhCollator = new Intl.Collator('zh-CN')
 
 const SQUIRCLE_GRADIENTS = [
   'linear-gradient(145deg, #0a84ff, #5e5ce6)',
@@ -77,6 +77,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
   onCloseWindow,
   onResolveAppIcons,
 }) => {
+  const { l, locale } = useI18n()
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
   const [selectedIndex, setSelectedIndex] = useState(0)
@@ -105,14 +106,16 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     requestAnimationFrame(() => searchRef.current?.focus())
   }, [])
 
+  const collator = useMemo(() => new Intl.Collator(locale), [locale])
+
   const filteredApps = useMemo(() => {
     const q = query.trim().toLowerCase()
-    const base = [...apps].sort((a, b) => zhCollator.compare(a.name, b.name))
+    const base = [...apps].sort((a, b) => collator.compare(a.name, b.name))
     if (!q) return base
     return base.filter(
       (a) => a.name.toLowerCase().includes(q) || a.path.toLowerCase().includes(q)
     )
-  }, [apps, query])
+  }, [apps, query, collator])
 
   const pageCount = Math.max(1, Math.ceil(filteredApps.length / LAUNCHPAD_APPS_PER_PAGE))
   const safePage = Math.min(page, pageCount - 1)
@@ -289,11 +292,11 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     const displayBadge = formatDisplayBadge(win.displayId, displays)
     const hint = win.isMinimized
       ? layoutMode === 'tiling'
-        ? '已最小化 · 点击还原并加入平铺'
-        : '已最小化 · 点击还原'
+        ? l('已最小化 · 点击还原并加入平铺', 'Minimized · Click to restore into tiling')
+        : l('已最小化 · 点击还原', 'Minimized · Click to restore')
       : win.isForeground
-        ? '当前焦点窗口'
-        : '点击切换焦点'
+        ? l('当前焦点窗口', 'Focused window')
+        : l('点击切换焦点', 'Click to focus')
 
     return (
       <div
@@ -313,7 +316,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
             }}
           >
             <div className="font-medium max-w-[240px] truncate flex items-center gap-1.5">
-              <span>{win.title || win.processName || '未命名窗口'}</span>
+              <span>{win.title || win.processName || l('未命名窗口', 'Untitled window')}</span>
               {displayBadge && <span className="desk-chip">{displayBadge}</span>}
             </div>
             <div className="text-[10px]" style={{ color: win.isMinimized ? 'var(--desk-warning)' : 'var(--desk-text-secondary)' }}>
@@ -325,8 +328,8 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
 
         <button
           onClick={() => onCloseWindow(win.hwnd)}
-          title="关闭窗口"
-          aria-label={`关闭 ${win.title}`}
+          title={l('关闭窗口', 'Close window')}
+          aria-label={l('关闭 {title}', 'Close {title}', { title: win.title })}
           className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full hidden group-hover:flex items-center justify-center z-10 cursor-pointer"
           style={{
             background: 'var(--desk-danger)',
@@ -374,7 +377,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
                 color: '#111',
                 boxShadow: '0 1px 4px rgba(0,0,0,0.4)',
               }}
-              title="已最小化"
+              title={l('已最小化', 'Minimized')}
             >
               <Minimize2 size={9} />
             </span>
@@ -430,7 +433,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
             ref={searchRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索已安装应用..."
+            placeholder={l('搜索已安装应用...', 'Search installed apps...')}
             className="flex-1 bg-transparent outline-none text-[13px]"
             style={{ color: 'var(--desk-text-primary)' }}
           />
@@ -439,7 +442,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
               onClick={() => setQuery('')}
               className="w-4 h-4 rounded-full flex items-center justify-center opacity-75 hover:opacity-100 cursor-pointer"
               style={{ background: 'var(--desk-bg-active)', color: 'var(--desk-text-primary)' }}
-              aria-label="清除搜索"
+              aria-label={l('清除搜索', 'Clear search')}
             >
               <X size={10} />
             </button>
@@ -454,7 +457,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => jumpToPage(safePage - 1)}
                 disabled={safePage === 0}
-                aria-label="上一页"
+                aria-label={l('上一页', 'Previous page')}
                 className="absolute left-0 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-25"
                 style={{
                   background: 'var(--desk-bg-control)',
@@ -468,7 +471,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => jumpToPage(safePage + 1)}
                 disabled={safePage >= pageCount - 1}
-                aria-label="下一页"
+                aria-label={l('下一页', 'Next page')}
                 className="absolute right-0 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-25"
                 style={{
                   background: 'var(--desk-bg-control)',
@@ -483,7 +486,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
 
           {pageApps.length === 0 ? (
             <div className="text-sm" style={{ color: 'var(--desk-text-secondary)' }}>
-              未找到匹配应用
+              {l('未找到匹配应用', 'No matching apps')}
             </div>
           ) : (
             <div
@@ -553,7 +556,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
                   key={idx}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => jumpToPage(idx, false)}
-                  aria-label={`第 ${idx + 1} 页`}
+                  aria-label={l('第 {page} 页', 'Page {page}', { page: idx + 1 })}
                   className="w-2 h-2 rounded-full cursor-pointer transition-all"
                   style={{
                     background: idx === safePage ? 'var(--desk-accent)' : 'var(--desk-separator)',
@@ -573,7 +576,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
         >
           {openWindows.length === 0 ? (
             <div className="px-4 py-2.5 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
-              当前没有打开的窗口
+              {l('当前没有打开的窗口', 'No open windows')}
             </div>
           ) : (
             <>
@@ -582,7 +585,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
                 <div
                   className="w-px h-9 self-center mx-1 shrink-0"
                   style={{ background: 'var(--desk-separator)' }}
-                  title="最小化窗口"
+                  title={l('最小化窗口', 'Minimized windows')}
                 />
               )}
               {minimizedWindows.map(renderDockItem)}
@@ -598,7 +601,13 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
             boxShadow: '0 2px 8px rgba(15, 23, 42, 0.06)',
           }}
         >
-          Win 打开/收起 · Alt+空格 搜索 · 点击 Dock 图标切换窗口{layoutMode === 'tiling' ? '（最小化窗口将还原并加入平铺）' : ''}
+          {l(
+            'Win 打开/收起 · Alt+空格 搜索 · 点击 Dock 图标切换窗口',
+            'Win Toggle · Alt+Space Search · Click Dock icon to switch'
+          )}
+          {layoutMode === 'tiling'
+            ? l('（最小化窗口将还原并加入平铺）', ' (minimized windows restore into tiling)')
+            : ''}
         </div>
       </div>
     </div>

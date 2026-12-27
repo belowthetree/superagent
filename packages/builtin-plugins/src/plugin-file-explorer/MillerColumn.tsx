@@ -16,6 +16,7 @@ import {
   toFsPathKey,
   type ExplorerEntry,
 } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 const ROW_HEIGHT = 28
 const OVERSCAN = 8
@@ -66,7 +67,7 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
   selectedPath,
   focused = false,
   dimmed = false,
-  emptyText = '此目录为空',
+  emptyText,
   errorText,
   truncated,
   totalCount,
@@ -78,6 +79,8 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
   onSelect,
   onOpen,
 }) => {
+  const { l } = useI18n()
+  const resolvedEmptyText = emptyText ?? l('此目录为空', 'This folder is empty')
   const scrollRef = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportH, setViewportH] = useState(400)
@@ -155,14 +158,14 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
           </div>
         ) : loading && entries.length === 0 ? (
           <div className="p-4 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
-            正在读取目录…
+            {l('正在读取目录…', 'Loading directory…')}
           </div>
         ) : entries.length === 0 ? (
           <div
             className="p-4 text-[12px] text-center mt-8"
             style={{ color: 'var(--desk-text-secondary)' }}
           >
-            {emptyText}
+            {resolvedEmptyText}
           </div>
         ) : (
           <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
@@ -237,7 +240,10 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
             color: 'var(--desk-text-secondary)',
           }}
         >
-          仅展示前 {entries.length} / {totalCount} 项
+          {l('仅展示前 {shown} / {total} 项', 'Showing first {shown} / {total} items', {
+            shown: entries.length,
+            total: totalCount,
+          })}
         </div>
       )}
     </div>

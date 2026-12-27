@@ -10,12 +10,14 @@ import {
   type ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
+import { useI18n } from '@superagent/builtin-plugins/client'
 import { parseWindowHashParams } from '../window-hash'
 import { applyAppearanceToDocument, applyThemeToDocument } from './theme-engine'
 import { IframeSlot } from './iframe-slot'
 import { Tier2Slot } from './tier2-slot'
 
 export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const { l } = useI18n()
   const hashParams = useRef(parseWindowHashParams()).current
   const pluginId = hashParams.pluginId
 
@@ -180,8 +182,8 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       {/* 顶部贴边露边耳标：展开期间隐藏避免覆盖抽屉微顶栏，窗口缩放前后位置 0px 跳变 */}
       <button
         type="button"
-        aria-label={`展开${config.peekLabel}`}
-        title={`${plugin.manifest.name}（悬停或点击下拉）`}
+        aria-label={l('展开{label}', 'Open {label}', { label: config.peekLabel })}
+        title={l('{name}（悬停或点击下拉）', '{name} (hover or click to open)', { name: plugin.manifest.name })}
         onMouseEnter={() => void rpc.invoke('edgeDock.pointerEnter', pluginId)}
         onMouseLeave={() => void rpc.invoke('edgeDock.pointerLeave', pluginId)}
         onClick={() => void rpc.invoke('edgeDock.open', pluginId, { focus: true })}
@@ -265,7 +267,7 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 className="desk-chip shrink-0"
                 style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
               >
-                已钉住
+                {l('已钉住', 'Pinned')}
               </span>
             )}
             {!dockState.pinned && (dockState.inputFocused || dockState.autoHidePaused) && (
@@ -273,7 +275,7 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 className="desk-chip shrink-0"
                 style={{ background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }}
               >
-                已锁定
+                {l('已锁定', 'Locked')}
               </span>
             )}
           </div>
@@ -282,8 +284,12 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             {config.pinnable && (
               <button
                 type="button"
-                title={dockState.pinned ? '取消钉住（允许自动收起）' : '钉住抽屉（保持展开）'}
-                aria-label={dockState.pinned ? '取消钉住' : '钉住抽屉'}
+                title={
+                  dockState.pinned
+                    ? l('取消钉住（允许自动收起）', 'Unpin (allow auto-hide)')
+                    : l('钉住抽屉（保持展开）', 'Pin drawer (keep open)')
+                }
+                aria-label={dockState.pinned ? l('取消钉住', 'Unpin') : l('钉住抽屉', 'Pin drawer')}
                 onClick={() => void rpc.invoke('edgeDock.setPinned', pluginId, !dockState.pinned)}
                 className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                 style={{
@@ -295,8 +301,8 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             )}
             <button
               type="button"
-              title="重启插件"
-              aria-label="重启插件"
+              title={l('重启插件', 'Restart plugin')}
+              aria-label={l('重启插件', 'Restart plugin')}
               onClick={() => handleRestart(pluginId)}
               className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
               style={{ color: 'var(--desk-text-secondary)' }}
@@ -305,8 +311,8 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             </button>
             <button
               type="button"
-              title="收起抽屉 (Esc)"
-              aria-label="收起抽屉"
+              title={l('收起抽屉 (Esc)', 'Collapse drawer (Esc)')}
+              aria-label={l('收起抽屉', 'Collapse drawer')}
               onClick={() => void rpc.invoke('edgeDock.collapse', pluginId, { forceUnpin: true })}
               className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
               style={{ color: 'var(--desk-text-secondary)' }}

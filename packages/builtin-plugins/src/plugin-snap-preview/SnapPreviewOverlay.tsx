@@ -1,7 +1,9 @@
 import React from 'react'
 import type { SnapPreviewState } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 export const SnapPreviewOverlay: React.FC<{ state: SnapPreviewState }> = ({ state }) => {
+  const { l } = useI18n()
   if (!state.active || state.zones.length === 0) return null
 
   return (
@@ -55,7 +57,7 @@ export const SnapPreviewOverlay: React.FC<{ state: SnapPreviewState }> = ({ stat
                   boxShadow: 'var(--desk-shadow)',
                 }}
               >
-                松手吸附：{state.draggedTitle}
+                {l('松手吸附：{title}', 'Release to snap: {title}', { title: state.draggedTitle })}
               </span>
             )}
           </div>

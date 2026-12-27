@@ -42,6 +42,7 @@ import {
 import { DriveTreePane } from './DriveTreePane'
 import { MillerColumn } from './MillerColumn'
 import { FilePreviewPane } from './FilePreviewPane'
+import { useI18n } from '../i18n'
 import './explorer.css'
 
 export interface FileExplorerRpcLike {
@@ -53,13 +54,8 @@ export interface FileExplorerWindowProps {
   rpc: FileExplorerRpcLike
 }
 
-const SORT_LABELS: Record<ExplorerSortBy, string> = {
-  name: '名称',
-  mtime: '时间',
-  size: '大小',
-}
-
 export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) => {
+  const { l } = useI18n()
   const [initialized, setInitialized] = useState(false)
   const [exiting, setExiting] = useState(false)
   const [quickPlaces, setQuickPlaces] = useState<ExplorerQuickPlace[]>([])
@@ -412,21 +408,23 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
   const handleCopyPath = useCallback(
     (targetPath: string) => {
       void rpc.invoke('os.writeClipboard', targetPath).catch(() => undefined)
-      showToast('已复制路径')
+      showToast(l('已复制路径', 'Path copied'))
     },
-    [rpc, showToast]
+    [rpc, showToast, l]
   )
 
   const handleSendToAgent = useCallback(
     (targetPath: string) => {
       void rpc
         .invoke('shell.toggleOverlay', 'agent', {
-          initialPrompt: `请帮我查看并处理路径：${targetPath}`,
+          initialPrompt: l('请帮我查看并处理路径：{path}', 'Please inspect and handle this path: {path}', {
+            path: targetPath,
+          }),
           autoSend: false,
         })
         .catch(() => undefined)
     },
-    [rpc]
+    [rpc, l]
   )
 
   const submitPrompt = useCallback(async () => {
@@ -443,9 +441,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
         setPromptMode(null)
         setReloadTick((v) => v + 1)
         dispatch({ type: 'select-entry', path: res.path })
-        showToast('已创建文件夹')
+        showToast(l('已创建文件夹', 'Folder created'))
       } else {
-        showToast(res.error ?? '创建失败')
+        showToast(res.error ?? l('创建失败', 'Create failed'))
       }
       return
     }
@@ -461,9 +459,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
         setPromptMode(null)
         setReloadTick((v) => v + 1)
         dispatch({ type: 'select-entry', path: res.path })
-        showToast('已重命名')
+        showToast(l('已重命名', 'Renamed'))
       } else {
-        showToast(res.error ?? '重命名失败')
+        showToast(res.error ?? l('重命名失败', 'Rename failed'))
       }
       return
     }
@@ -475,12 +473,12 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
       if (res.ok) {
         setPromptMode(null)
         setReloadTick((v) => v + 1)
-        showToast('已移至回收站')
+        showToast(l('已移至回收站', 'Moved to Recycle Bin'))
       } else {
-        showToast(res.error ?? '删除失败')
+        showToast(res.error ?? l('删除失败', 'Delete failed'))
       }
     }
-  }, [promptMode, activePage, rpc, dispatch, showToast])
+  }, [promptMode, activePage, rpc, dispatch, showToast, l])
 
   useEffect(() => {
     if (filterOpen) filterInputRef.current?.focus()
@@ -578,7 +576,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
       }
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'n') {
         e.preventDefault()
-        setPromptMode({ kind: 'mkdir', value: '新建文件夹' })
+        setPromptMode({ kind: 'mkdir', value: l('新建文件夹', 'New Folder') })
         return
       }
       if (e.ctrlKey && e.key === 'Enter') {
@@ -693,7 +691,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     handleOpenFile,
     handleSendToAgent,
     submitPrompt,
+    l,
   ])
+
+  const sortLabels: Record<ExplorerSortBy, string> = {
+    name: l('名称', 'Name'),
+    mtime: l('时间', 'Modified'),
+    size: l('大小', 'Size'),
+  }
 
   const breadcrumbs = useMemo(
     () => (activePage ? getPathBreadcrumbs(activePage.currentPath) : []),
@@ -766,8 +771,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                   className="sa-explorer-card cursor-pointer"
                   data-inactive="true"
                   style={cardStyle}
-                  title={`切换到：${page.currentPath}`}
-                  aria-label={`切换到：${page.currentPath}`}
+                  title={l('切换到：{path}', 'Switch to: {path}', { path: page.currentPath })}
+                  aria-label={l('切换到：{path}', 'Switch to: {path}', { path: page.currentPath })}
                 />
               )
             }
@@ -789,7 +794,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     className="sa-explorer-icon-btn"
                     disabled={page.historyIndex <= 0}
                     onClick={() => dispatch({ type: 'history-nav', dir: 'back' })}
-                    title="后退 (Alt+←)"
+                    title={l('后退 (Alt+←)', 'Back (Alt+←)')}
                   >
                     <ArrowLeft size={14} />
                   </button>
@@ -798,7 +803,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     className="sa-explorer-icon-btn"
                     disabled={page.historyIndex >= page.history.length - 1}
                     onClick={() => dispatch({ type: 'history-nav', dir: 'forward' })}
-                    title="前进 (Alt+→)"
+                    title={l('前进 (Alt+→)', 'Forward (Alt+→)')}
                   >
                     <ArrowRight size={14} />
                   </button>
@@ -807,7 +812,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     className="sa-explorer-icon-btn"
                     disabled={!getParentDirPath(page.currentPath)}
                     onClick={() => dispatch({ type: 'go-parent' })}
-                    title="上一级 (← / Backspace)"
+                    title={l('上一级 (← / Backspace)', 'Parent folder (← / Backspace)')}
                   >
                     <ArrowUp size={14} />
                   </button>
@@ -829,7 +834,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                         onChange={(e) => setPathDraft(e.target.value)}
                         onBlur={() => setEditingPath(false)}
                         className="desk-field h-7 text-[12px]"
-                        placeholder="输入路径并回车…"
+                        placeholder={l('输入路径并回车…', 'Enter path and press Enter…')}
                       />
                     </form>
                   ) : (
@@ -839,7 +844,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                         if (e.target === e.currentTarget) setEditingPath(true)
                       }}
                       className="flex-1 min-w-0 h-7 px-1 flex items-center gap-0.5 overflow-x-auto cursor-text"
-                      title="点击空白处或按 Ctrl+L 编辑路径"
+                      title={l('点击空白处或按 Ctrl+L 编辑路径', 'Click empty space or press Ctrl+L to edit path')}
                     >
                       {breadcrumbs.map((crumb, bi) => (
                         <React.Fragment key={crumb.path}>
@@ -882,7 +887,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             dispatch({ type: 'set-focus-pane', pane: 'current' })
                           }
                         }}
-                        placeholder="过滤当前目录…"
+                        placeholder={l('过滤当前目录…', 'Filter current folder…')}
                         className="desk-field h-7 pl-6 pr-6 text-[11.5px]"
                       />
                       <button
@@ -893,7 +898,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                         }}
                         className="absolute right-1.5 w-4 h-4 flex items-center justify-center rounded cursor-pointer"
                         style={{ color: 'var(--desk-text-secondary)' }}
-                        aria-label="清空过滤"
+                        aria-label={l('清空过滤', 'Clear filter')}
                       >
                         <X size={11} />
                       </button>
@@ -903,13 +908,13 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                       type="button"
                       className="sa-explorer-icon-btn"
                       onClick={() => setFilterOpen(true)}
-                      title="过滤当前目录 (/)"
+                      title={l('过滤当前目录 (/)', 'Filter current folder (/)')}
                     >
                       <Search size={13.5} />
                     </button>
                   )}
 
-                  <div className="desk-segmented shrink-0" role="group" aria-label="排序方式">
+                  <div className="desk-segmented shrink-0" role="group" aria-label={l('排序方式', 'Sort by')}>
                     {(['name', 'mtime', 'size'] as ExplorerSortBy[]).map((k) => (
                       <button
                         key={k}
@@ -923,9 +928,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             sortDir: k === 'name' ? 'asc' : 'desc',
                           })
                         }
-                        title={`按${SORT_LABELS[k]}排序`}
+                        title={l('按{field}排序', 'Sort by {field}', { field: sortLabels[k] })}
                       >
-                        {SORT_LABELS[k]}
+                        {sortLabels[k]}
                       </button>
                     ))}
                   </div>
@@ -933,8 +938,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     type="button"
                     className="sa-explorer-icon-btn"
                     onClick={() => dispatch({ type: 'set-sort', sortBy: page.sortBy })}
-                    title={page.sortDir === 'asc' ? '当前升序，点击切换降序' : '当前降序，点击切换升序'}
-                    aria-label={page.sortDir === 'asc' ? '切换降序' : '切换升序'}
+                    title={
+                      page.sortDir === 'asc'
+                        ? l('当前升序，点击切换降序', 'Ascending — click to sort descending')
+                        : l('当前降序，点击切换升序', 'Descending — click to sort ascending')
+                    }
+                    aria-label={
+                      page.sortDir === 'asc' ? l('切换降序', 'Sort descending') : l('切换升序', 'Sort ascending')
+                    }
                   >
                     {page.sortDir === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />}
                   </button>
@@ -951,7 +962,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                         .invoke('explorer.updateConfig', { showHidden: !page.showHidden })
                         .catch(() => undefined)
                     }}
-                    title="显示 / 隐藏点文件"
+                    title={l('显示 / 隐藏点文件', 'Show / hide dotfiles')}
                   >
                     {page.showHidden ? <Eye size={13.5} /> : <EyeOff size={13.5} />}
                   </button>
@@ -959,8 +970,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                   <button
                     type="button"
                     className="sa-explorer-icon-btn"
-                    onClick={() => setPromptMode({ kind: 'mkdir', value: '新建文件夹' })}
-                    title="新建文件夹 (Ctrl+Shift+N)"
+                    onClick={() => setPromptMode({ kind: 'mkdir', value: l('新建文件夹', 'New Folder') })}
+                    title={l('新建文件夹 (Ctrl+Shift+N)', 'New folder (Ctrl+Shift+N)')}
                   >
                     <FolderPlus size={13.5} />
                   </button>
@@ -972,7 +983,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                       selectedEntry &&
                       setPromptMode({ kind: 'rename', target: selectedEntry, value: selectedEntry.name })
                     }
-                    title="重命名 (F2)"
+                    title={l('重命名 (F2)', 'Rename (F2)')}
                   >
                     <Pencil size={13} />
                   </button>
@@ -983,7 +994,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     onClick={() =>
                       selectedEntry && setPromptMode({ kind: 'trash', target: selectedEntry })
                     }
-                    title="移至回收站 (Delete)"
+                    title={l('移至回收站 (Delete)', 'Move to Recycle Bin (Delete)')}
                   >
                     <Trash2 size={13} />
                   </button>
@@ -991,7 +1002,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     type="button"
                     className="sa-explorer-icon-btn"
                     onClick={() => setReloadTick((v) => v + 1)}
-                    title="刷新 (F5)"
+                    title={l('刷新 (F5)', 'Refresh (F5)')}
                   >
                     <RefreshCw size={13} />
                   </button>
@@ -1002,7 +1013,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     type="button"
                     className="sa-explorer-icon-btn"
                     onClick={() => dispatch({ type: 'deck-expand' })}
-                    title={isExpanded ? '恢复卡片 (Win+↓)' : '放大当前页 (Win+↑)'}
+                    title={isExpanded ? l('恢复卡片 (Win+↓)', 'Restore card (Win+↓)') : l('放大当前页 (Win+↑)', 'Expand page (Win+↑)')}
                   >
                     {isExpanded ? <Minimize2 size={13.5} /> : <Maximize2 size={13.5} />}
                   </button>
@@ -1010,8 +1021,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     type="button"
                     className="sa-explorer-icon-btn"
                     onClick={closeExplorer}
-                    title="关闭文件牌堆 (Win+E)"
-                    aria-label="关闭文件牌堆"
+                    title={l('关闭文件牌堆 (Win+E)', 'Close file deck (Win+E)')}
+                    aria-label={l('关闭文件牌堆', 'Close file deck')}
                   >
                     <X size={14} />
                   </button>
@@ -1029,7 +1040,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     {promptMode.kind === 'trash' ? (
                       <>
                         <span className="flex-1 truncate">
-                          确认将 <strong>{promptMode.target.name}</strong> 移至系统回收站？
+                          {l('确认将 ', 'Move ')}
+                          <strong>{promptMode.target.name}</strong>
+                          {l(' 移至系统回收站？', ' to the Recycle Bin?')}
                         </span>
                         <button
                           ref={trashConfirmBtnRef}
@@ -1037,14 +1050,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
                           onClick={() => void submitPrompt()}
                         >
-                          移至回收站
+                          {l('移至回收站', 'Move to Recycle Bin')}
                         </button>
                         <button
                           type="button"
                           className="desk-btn desk-btn-sm desk-pressable"
                           onClick={() => setPromptMode(null)}
                         >
-                          取消
+                          {l('取消', 'Cancel')}
                         </button>
                       </>
                     ) : (
@@ -1056,7 +1069,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                         }}
                       >
                         <span className="shrink-0 font-medium">
-                          {promptMode.kind === 'mkdir' ? '新建文件夹：' : '重命名：'}
+                          {promptMode.kind === 'mkdir'
+                            ? l('新建文件夹：', 'New folder: ')
+                            : l('重命名：', 'Rename: ')}
                         </span>
                         <input
                           ref={promptInputRef}
@@ -1070,14 +1085,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           type="submit"
                           className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                         >
-                          确定
+                          {l('确定', 'OK')}
                         </button>
                         <button
                           type="button"
                           className="desk-btn desk-btn-sm desk-pressable"
                           onClick={() => setPromptMode(null)}
                         >
-                          取消
+                          {l('取消', 'Cancel')}
                         </button>
                       </form>
                     )}
@@ -1118,7 +1133,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             dimmed
                             className="sa-explorer-sep-r shrink-0"
                             style={{ width: '21%' }}
-                            emptyText="无上级项"
+                            emptyText={l('无上级项', 'No parent items')}
                             onSelect={(entry) => {
                               if (entry.isDir) {
                                 dispatch({ type: 'navigate-dir', dirPath: entry.path, focusPane: 'current' })
@@ -1145,7 +1160,11 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           truncated={currentListing?.truncated}
                           totalCount={currentListing?.totalCount}
                           showSize
-                          emptyText={page.filterQuery ? '无匹配项' : '此目录为空'}
+                          emptyText={
+                            page.filterQuery
+                              ? l('无匹配项', 'No matching items')
+                              : l('此目录为空', 'This folder is empty')
+                          }
                           className="sa-explorer-sep-r shrink-0"
                           style={{ width: hasParentDir ? '29%' : '34%' }}
                           onFocus={() => dispatch({ type: 'set-focus-pane', pane: 'current' })}
@@ -1204,12 +1223,15 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                   }}
                 >
                   <span className="truncate tabular-nums">
-                    {visibleEntries.length} 项
+                    {l('{count} 项', '{count} items', { count: visibleEntries.length })}
                     {selectedEntry ? ` · ${selectedEntry.name}` : ''}
                     {toast ? ` · ${toast}` : ''}
                   </span>
                   <span className="hidden md:inline shrink-0 text-[10.5px]">
-                    ↑↓ 移动 · ← 上级 · →/Enter 进入 · Tab 切磁盘栏 · / 过滤 · Ctrl+T 新页 · Ctrl+Enter 发给智体
+                    {l(
+                      '↑↓ 移动 · ← 上级 · →/Enter 进入 · Tab 切磁盘栏 · / 过滤 · Ctrl+T 新页 · Ctrl+Enter 发给智体',
+                      '↑↓ Move · ← Parent · →/Enter Open · Tab Sidebar · / Filter · Ctrl+T New Tab · Ctrl+Enter Ask Agent'
+                    )}
                   </span>
                 </footer>
               </div>
@@ -1227,7 +1249,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                 style={{ width: 24, height: 24, borderRadius: 999 }}
                 disabled={deck.activePageIndex <= 0}
                 onClick={() => dispatch({ type: 'deck-nav', dir: 'l' })}
-                title="上一页 (Win+←)"
+                title={l('上一页 (Win+←)', 'Previous page (Win+←)')}
               >
                 <ChevronLeft size={13} />
               </button>
@@ -1255,7 +1277,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             dispatch({ type: 'close-page', pageIndex: idx })
                           }}
                           className="opacity-70 hover:opacity-100"
-                          title="关闭此页 (Ctrl+W)"
+                          title={l('关闭此页 (Ctrl+W)', 'Close tab (Ctrl+W)')}
                         >
                           <X size={10} />
                         </span>
@@ -1271,7 +1293,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                 style={{ width: 24, height: 24, borderRadius: 999 }}
                 disabled={deck.activePageIndex >= pageCount - 1}
                 onClick={() => dispatch({ type: 'deck-nav', dir: 'r' })}
-                title="下一页 (Win+→)"
+                title={l('下一页 (Win+→)', 'Next page (Win+→)')}
               >
                 <ChevronRight size={13} />
               </button>
@@ -1282,9 +1304,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                 type="button"
                 className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill desk-pressable text-[11px]"
                 onClick={() => dispatch({ type: 'add-page' })}
-                title="在独立文件牌堆新建页 (Ctrl+T)"
+                title={l('在独立文件牌堆新建页 (Ctrl+T)', 'Open new tab in file deck (Ctrl+T)')}
               >
-                <Plus size={12} /> 新页
+                <Plus size={12} /> {l('新页', 'New')}
               </button>
 
               <span
@@ -1297,7 +1319,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                 className="hidden lg:inline text-[10px] pr-1.5"
                 style={{ color: 'var(--desk-text-secondary)' }}
               >
-                Win+←/→ 翻页 · Win+↑ 放大 · Win+E 关闭
+                {l('Win+←/→ 翻页 · Win+↑ 放大 · Win+E 关闭', 'Win+←/→ Page · Win+↑ Expand · Win+E Close')}
               </span>
             </div>
           </div>

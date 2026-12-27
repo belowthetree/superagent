@@ -61,6 +61,7 @@ import {
 } from './keyboard-nav'
 import { ProgressDetailBlocks } from './ProgressDetailBlocks'
 import { RouterConnectors, type ConnectorTone, type RouterConnectorItem } from './RouterConnectors'
+import { useI18n } from '../../i18n'
 
 export interface RouterViewerPanelProps {
   rpc: AgentPanelRpcLike
@@ -98,23 +99,23 @@ function toneBadgeStyle(tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'd
   return { background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }
 }
 
-const HOOK_POINT_LABELS: Record<RouterHookPoint, string> = {
-  'router:before-trigger': '触发前',
-  'router:before-route': '路由前',
-  'router:before-dispatch': '派发前',
-  'router:after-dispatch': '派发后',
-  'router:after-run': '完成后',
-  'router:on-error': '异常时',
-  'router:before-command': '指令前',
-  'router:after-command': '指令后',
+const HOOK_POINT_LABELS: Record<RouterHookPoint, { zh: string; en: string }> = {
+  'router:before-trigger': { zh: '触发前', en: 'Before Trigger' },
+  'router:before-route': { zh: '路由前', en: 'Before Route' },
+  'router:before-dispatch': { zh: '派发前', en: 'Before Dispatch' },
+  'router:after-dispatch': { zh: '派发后', en: 'After Dispatch' },
+  'router:after-run': { zh: '完成后', en: 'After Run' },
+  'router:on-error': { zh: '异常时', en: 'On Error' },
+  'router:before-command': { zh: '指令前', en: 'Before Command' },
+  'router:after-command': { zh: '指令后', en: 'After Command' },
 }
 
-const SESSION_STATUS_LABELS: Record<string, string> = {
-  idle: '空闲',
-  running: '运行中',
-  'waiting-approval': '待审批',
-  queued: '排队',
-  error: '异常',
+const SESSION_STATUS_LABELS: Record<string, { zh: string; en: string }> = {
+  idle: { zh: '空闲', en: 'Idle' },
+  running: { zh: '运行中', en: 'Running' },
+  'waiting-approval': { zh: '待审批', en: 'Awaiting Approval' },
+  queued: { zh: '排队', en: 'Queued' },
+  error: { zh: '异常', en: 'Error' },
 }
 
 const PROGRESS_STATUS_BAR_COLOR: Record<ProgressStatus, string> = {
@@ -138,6 +139,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
   initialOverview = null,
   initialDetail = null,
 }) => {
+  const { l, t, formatDateTime } = useI18n()
   const isMirrored = pagerSide === 'left'
   const { enterDir } = getDeckDirections(pagerSide)
   const intoLanesLabel = isMirrored ? '→' : '←'
@@ -232,11 +234,11 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
         )
         await loadDetail(rid)
       }
-      showToast('已刷新路由与触发器进度')
+      showToast(l('已刷新路由与触发器进度', 'Refreshed router and trigger progress'))
     } finally {
       setRefreshing(false)
     }
-  }, [loadOverview, loadDetail, rpc, showToast])
+  }, [loadOverview, loadDetail, rpc, showToast, l])
 
   // 进入查看器时主动接管焦点（blur 对话框 textarea 等外部输入控件，防止方向键/Esc 被吞没）
   useEffect(() => {
@@ -365,8 +367,12 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
     [allSessions, effectiveSessionFilter]
   )
   const cursorItems = useMemo(
-    () => buildViewerCursorItems(detail, { sessionFilter: effectiveSessionFilter }),
-    [detail, effectiveSessionFilter]
+    () =>
+      buildViewerCursorItems(detail, {
+        sessionFilter: effectiveSessionFilter,
+        expandedKeys: nav.expandedKeys,
+      }),
+    [detail, effectiveSessionFilter, nav.expandedKeys]
   )
 
   const handleToggleSessionFilter = useCallback(() => {
@@ -415,7 +421,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
           !cur.enabled
         )
         if (!res?.ok) {
-          showToast(res?.error || '切换 Hook 失败')
+          showToast(res?.error || l('切换 Hook 失败', 'Failed to toggle hook'))
           return
         }
         const rid = navRef.current.selectedRouterId
@@ -424,7 +430,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
         showToast(err instanceof Error ? err.message : String(err))
       }
     },
-    [rpc, loadDetail, showToast]
+    [rpc, loadDetail, showToast, l]
   )
 
   const handleToggleTrigger = useCallback(
@@ -446,9 +452,9 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
       if (action.kind === 'copy') {
         try {
           await navigator.clipboard?.writeText(action.copyText ?? '')
-          showToast('已复制到剪贴板')
+          showToast(l('已复制到剪贴板', 'Copied to clipboard'))
         } catch {
-          showToast('复制失败')
+          showToast(l('复制失败', 'Failed to copy'))
         }
         return
       }
@@ -470,17 +476,17 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
           })
         }
         if (action.kind === 'dispatch-router' && res?.sessionId) {
-          showToast(res.message || '已派发给路由 Agent')
+          showToast(res.message || l('已派发给路由 Agent', 'Dispatched to Router Agent'))
           onOpenSession(res.sessionId)
           return
         }
         if (res?.message) showToast(res.message)
-        else if (!res?.ok) showToast('动作执行失败')
+        else if (!res?.ok) showToast(l('动作执行失败', 'Action failed'))
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err))
       }
     },
-    [rpc, onOpenSession, showToast]
+    [rpc, onOpenSession, showToast, l]
   )
 
   const handleOpenRouterSession = useCallback(
@@ -491,10 +497,10 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
       if (targetId) {
         onOpenSession(targetId)
       } else {
-        showToast('该路由暂无历史调度会话')
+        showToast(l('该路由暂无历史调度会话', 'No previous router session yet'))
       }
     },
-    [overview, onOpenSession, showToast]
+    [overview, onOpenSession, showToast, l]
   )
 
   // 全局查看器键盘监听（仅 active 时激活）
@@ -702,7 +708,9 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
           className="text-[11px] pt-1.5"
           style={{ color: 'var(--desk-text-secondary)' }}
         >
-          插件详情视图已降级：{failedPluginViews[viewKey]}
+          {l('插件详情视图已降级：{error}', 'Plugin detail view degraded: {error}', {
+            error: failedPluginViews[viewKey],
+          })}
         </div>
       )
     }
@@ -736,7 +744,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             <Layers size={14} />
           </div>
           <span className="font-semibold truncate" style={{ fontSize: 'var(--desk-fs-md)' }}>
-            路由 Agent 查看器
+            {l('路由 Agent 查看器', 'Router Agent Viewer')}
           </span>
           {detail?.router && (
             <span className="desk-chip truncate">{detail.router.name}</span>
@@ -759,10 +767,10 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             type="button"
             onClick={() => void handleRefreshAll()}
             className="desk-btn desk-btn-sm desk-pressable"
-            title="刷新路由与触发器进度 (r)"
+            title={l('刷新路由与触发器进度 (r)', 'Refresh router and trigger progress (r)')}
           >
             <RefreshCw size={12} className={refreshing ? 'animate-spin' : undefined} />
-            <span>刷新</span>
+            <span>{t('common.refresh')}</span>
           </button>
           <button
             type="button"
@@ -770,10 +778,10 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
               void rpc.invoke('shell.openAgentSettings', { tab: 'agents' }).catch(() => undefined)
             }
             className="desk-btn desk-btn-sm desk-pressable"
-            title="打开智体与路由设置"
+            title={l('打开智体与路由设置', 'Open agent and router settings')}
           >
             <Settings size={12} />
-            <span>设置</span>
+            <span>{l('设置', 'Settings')}</span>
           </button>
         </div>
       </header>
@@ -816,9 +824,11 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-semibold" style={{ fontSize: 'var(--desk-fs-sm)' }}>
                 <Shield size={14} style={{ color: 'var(--desk-accent)' }} />
-                <span>① Hook（管线钩子与安全策略）</span>
+                <span>{l('① Hook（管线钩子与安全策略）', '① Hook (Pipeline Hooks & Safety Policy)')}</span>
               </div>
-              <span className="desk-chip tabular-nums">{detail?.hooks.length ?? 0} 个埋点</span>
+              <span className="desk-chip tabular-nums">
+                {l('{count} 个埋点', '{count} hooks', { count: detail?.hooks.length ?? 0 })}
+              </span>
             </div>
 
             {detail?.builtinPipeline && (
@@ -826,18 +836,28 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                 className="flex flex-wrap gap-1.5"
                 style={{ fontSize: 'var(--desk-fs-xs)' }}
               >
-                <span className="desk-chip">限流 {detail.builtinPipeline.maxTriggersPerMinute}/分</span>
-                <span className="desk-chip">并发 {detail.builtinPipeline.maxConcurrentRuns}</span>
-                <span className="desk-chip">队列 {detail.builtinPipeline.queuePolicy}</span>
-                <span className="desk-chip">委托 ≤{detail.builtinPipeline.maxDelegationDepth}</span>
-                <span className="desk-chip">审批 {detail.builtinPipeline.approvalPolicy}</span>
+                <span className="desk-chip">
+                  {l('限流 {rate}/分', 'Rate {rate}/min', { rate: detail.builtinPipeline.maxTriggersPerMinute })}
+                </span>
+                <span className="desk-chip">
+                  {l('并发 {count}', 'Concurrency {count}', { count: detail.builtinPipeline.maxConcurrentRuns })}
+                </span>
+                <span className="desk-chip">
+                  {l('队列 {policy}', 'Queue {policy}', { policy: detail.builtinPipeline.queuePolicy })}
+                </span>
+                <span className="desk-chip">
+                  {l('委托 ≤{depth}', 'Delegation ≤{depth}', { depth: detail.builtinPipeline.maxDelegationDepth })}
+                </span>
+                <span className="desk-chip">
+                  {l('审批 {policy}', 'Approval {policy}', { policy: detail.builtinPipeline.approvalPolicy })}
+                </span>
                 {typeof detail.builtinPipeline.enabledSkillCount === 'number' && (
                   <span className="desk-chip tabular-nums">
-                    技能 {detail.builtinPipeline.enabledSkillCount}
+                    {l('技能 {count}', 'Skills {count}', { count: detail.builtinPipeline.enabledSkillCount })}
                   </span>
                 )}
                 <span className="desk-chip" style={toneBadgeStyle('success')}>
-                  污点降权已启用
+                  {l('污点降权已启用', 'Taint Downgrade Active')}
                 </span>
               </div>
             )}
@@ -845,12 +865,16 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             <div className="flex flex-col gap-1.5">
               {(detail?.hooks.length ?? 0) === 0 ? (
                 <div style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}>
-                  暂无注册的动态 Hook（内置安全护栏持续生效中）
+                  {l(
+                    '暂无注册的动态 Hook（内置安全护栏持续生效中）',
+                    'No dynamic hooks registered (built-in safety guardrails remain active)'
+                  )}
                 </div>
               ) : (
                 detail!.hooks.map((hook) => {
                   const key = `hook:${hook.id}`
                   const isFocused = nav.zone === 'lanes' && nav.activeItemKey === key
+                  const hookPointLabel = HOOK_POINT_LABELS[hook.point]
                   return (
                     <div
                       key={hook.id}
@@ -873,25 +897,31 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                           <span className="font-medium truncate" style={{ fontSize: 'var(--desk-fs-sm)' }}>
                             {hook.label}
                           </span>
-                          <span className="desk-chip">{HOOK_POINT_LABELS[hook.point] ?? hook.point}</span>
+                          <span className="desk-chip">
+                            {hookPointLabel ? l(hookPointLabel.zh, hookPointLabel.en) : hook.point}
+                          </span>
                           {hook.commandNames && hook.commandNames.length > 0 && (
                             <span className="desk-chip font-mono">
                               {hook.commandNames.map((n) => `/${n.replace(/^\/+/, '')}`).join(', ')}
                             </span>
                           )}
                           {!hook.configurable && (
-                            <span className="desk-chip" style={toneBadgeStyle('warning')}>不可禁用</span>
+                            <span className="desk-chip" style={toneBadgeStyle('warning')}>
+                              {l('不可禁用', 'Locked')}
+                            </span>
                           )}
                         </div>
                         <div
                           className="flex items-center gap-2 mt-0.5 tabular-nums"
                           style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                         >
-                          <span>命中 {hook.hitCount}</span>
-                          <span>丢弃 {hook.dropCount}</span>
-                          <span>拦截 {hook.blockCount}</span>
+                          <span>{l('命中 {count}', 'Hits {count}', { count: hook.hitCount })}</span>
+                          <span>{l('丢弃 {count}', 'Drops {count}', { count: hook.dropCount })}</span>
+                          <span>{l('拦截 {count}', 'Blocks {count}', { count: hook.blockCount })}</span>
                           {hook.errorCount > 0 && (
-                            <span style={{ color: 'var(--desk-danger)' }}>错误 {hook.errorCount}</span>
+                            <span style={{ color: 'var(--desk-danger)' }}>
+                              {l('错误 {count}', 'Errors {count}', { count: hook.errorCount })}
+                            </span>
                           )}
                         </div>
                       </div>
@@ -904,7 +934,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                         }}
                         className="desk-btn desk-btn-sm shrink-0 disabled:opacity-40"
                       >
-                        {hook.enabled ? '停用' : '启用'}
+                        {hook.enabled ? l('停用', 'Disable') : l('启用', 'Enable')}
                       </button>
                     </div>
                   )
@@ -929,7 +959,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
               <div className="flex items-center gap-2 min-w-0 flex-wrap">
                 <div className="flex items-center gap-2 font-semibold" style={{ fontSize: 'var(--desk-fs-sm)' }}>
                   <Bot size={14} style={{ color: 'var(--desk-accent)' }} />
-                  <span>② Working Agent（受管工作区与活跃会话）</span>
+                  <span>{l('② Working Agent（受管工作区与活跃会话）', '② Working Agent (Managed Workspaces & Active Sessions)')}</span>
                 </div>
                 <button
                   type="button"
@@ -948,26 +978,37 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                   }
                   title={
                     effectiveSessionFilter === 'working'
-                      ? `当前仅显示正在工作的 Agent（${workingSessions.length}），点击切换显示全部（${allSessions.length}）`
-                      : `当前显示所有 Agent（${allSessions.length}），点击切换仅显示正在工作的（${workingSessions.length}）`
+                      ? l(
+                          '当前仅显示正在工作的 Agent（{working}），点击切换显示全部（{all}）',
+                          'Showing working agents only ({working}). Click to show all ({all}).',
+                          { working: workingSessions.length, all: allSessions.length }
+                        )
+                      : l(
+                          '当前显示所有 Agent（{all}），点击切换仅显示正在工作的（{working}）',
+                          'Showing all agents ({all}). Click to show working only ({working}).',
+                          { all: allSessions.length, working: workingSessions.length }
+                        )
                   }
                 >
                   <Filter size={11} />
                   <span className="tabular-nums">
                     {effectiveSessionFilter === 'working'
-                      ? `仅工作中 (${workingSessions.length})`
-                      : `全部 (${allSessions.length})`}
+                      ? l('仅工作中 ({count})', 'Working Only ({count})', { count: workingSessions.length })
+                      : l('全部 ({count})', 'All ({count})', { count: allSessions.length })}
                   </span>
                 </button>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 {(detail?.unreadMailboxCount ?? 0) > 0 && (
                   <span className="desk-chip" style={toneBadgeStyle('accent')}>
-                    未读回执 {detail!.unreadMailboxCount}
+                    {l('未读回执 {count}', 'Unread Receipts {count}', { count: detail!.unreadMailboxCount })}
                   </span>
                 )}
                 <span className="desk-chip tabular-nums">
-                  {detail?.workspaces.length ?? 0} 工作区 · {detail?.sessions.length ?? 0} 会话
+                  {l('{workspaces} 工作区 · {sessions} 会话', '{workspaces} workspaces · {sessions} sessions', {
+                    workspaces: detail?.workspaces.length ?? 0,
+                    sessions: detail?.sessions.length ?? 0,
+                  })}
                 </span>
               </div>
             </div>
@@ -1007,13 +1048,14 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
               {visibleSessions.length === 0 ? (
                 <div style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}>
                   {effectiveSessionFilter === 'working'
-                    ? '当前暂无正在工作的 Agent'
-                    : '作用域内暂无活跃或历史普通会话'}
+                    ? l('当前暂无正在工作的 Agent', 'No agents are currently working')
+                    : l('作用域内暂无活跃或历史普通会话', 'No active or past sessions in this scope')}
                 </div>
               ) : (
                 visibleSessions.map((ses) => {
                   const key = `session:${ses.id}`
                   const isFocused = nav.zone === 'lanes' && nav.activeItemKey === key
+                  const statusLabel = SESSION_STATUS_LABELS[ses.status]
                   return (
                     <div
                       key={ses.id}
@@ -1038,7 +1080,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                             className="flex items-center gap-2 truncate"
                             style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                           >
-                            <span>{SESSION_STATUS_LABELS[ses.status] ?? ses.status}</span>
+                            <span>{statusLabel ? l(statusLabel.zh, statusLabel.en) : ses.status}</span>
                             {ses.runtimeId && <span>{ses.runtimeId}</span>}
                             {ses.model && <span className="truncate">{ses.model}</span>}
                             {ses.currentStepSummary && <span>{ses.currentStepSummary}</span>}
@@ -1061,9 +1103,9 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                                 .catch(() => undefined)
                             }}
                             className="desk-btn desk-btn-sm desk-btn-danger shrink-0"
-                            title="取消当前运行"
+                            title={l('取消当前运行', 'Cancel current run')}
                           >
-                            取消
+                            {t('common.cancel')}
                           </button>
                         )}
                         <button
@@ -1074,7 +1116,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                           }}
                           className="desk-btn desk-btn-sm shrink-0"
                         >
-                          打开
+                          {t('common.open')}
                         </button>
                       </div>
                     </div>
@@ -1089,7 +1131,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                   className="font-medium"
                   style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                 >
-                  近期派发记录
+                  {l('近期派发记录', 'Recent Dispatches')}
                 </div>
                 {detail.dispatches.slice(0, MAX_VISIBLE_VIEWER_DISPATCHES).map((disp) => {
                   const key = `dispatch:${disp.dispatchId}`
@@ -1135,14 +1177,19 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-semibold" style={{ fontSize: 'var(--desk-fs-sm)' }}>
                 <Activity size={14} style={{ color: 'var(--desk-accent)' }} />
-                <span>③ Progress（订阅触发器 & 外部工作进度）</span>
+                <span>{l('③ Progress（订阅触发器 & 外部工作进度）', '③ Progress (Subscribed Triggers & External Work Progress)')}</span>
               </div>
-              <span className="desk-chip tabular-nums">{detail?.triggers.length ?? 0} 个触发器</span>
+              <span className="desk-chip tabular-nums">
+                {l('{count} 个触发器', '{count} triggers', { count: detail?.triggers.length ?? 0 })}
+              </span>
             </div>
 
             {(detail?.triggers.length ?? 0) === 0 ? (
               <div style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}>
-                当前路由暂未订阅触发器（可在「设置 → 智能体」中添加 Git / GitHub / 插件触发器）
+                {l(
+                  '当前路由暂未订阅触发器（可在「设置 → 智能体」中添加 Git / GitHub / 插件触发器）',
+                  'No triggers subscribed for this router yet (add Git / GitHub / plugin triggers in Settings → Agents)'
+                )}
               </div>
             ) : (
               detail!.triggers.map((trg) => {
@@ -1184,7 +1231,10 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                             className="truncate"
                             style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                           >
-                            {snap?.headline || (trg.runtime.lastError ? `错误：${trg.runtime.lastError}` : `命中 ${trg.runtime.hitCount} 次`)}
+                            {snap?.headline ||
+                              (trg.runtime.lastError
+                                ? l('错误：{error}', 'Error: {error}', { error: trg.runtime.lastError })
+                                : l('命中 {count} 次', '{count} hits', { count: trg.runtime.hitCount }))}
                           </div>
                         </div>
                       </div>
@@ -1196,7 +1246,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                             void rpc.invoke('router.refreshTriggerProgress', trg.config.id)
                           }}
                           className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost"
-                          title="立即刷新该触发器进度"
+                          title={l('立即刷新该触发器进度', 'Refresh this trigger progress now')}
                         >
                           <RefreshCw size={12} />
                         </button>
@@ -1207,10 +1257,10 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                             void handleToggleTrigger(trg.config.id, !trg.config.enabled)
                           }}
                           className="desk-btn desk-btn-sm"
-                          title={trg.config.enabled ? '暂停触发器' : '启用触发器'}
+                          title={trg.config.enabled ? l('暂停触发器', 'Pause trigger') : l('启用触发器', 'Enable trigger')}
                         >
                           {trg.config.enabled ? <Square size={10} /> : <Play size={10} />}
-                          <span>{trg.config.enabled ? '暂停' : '启用'}</span>
+                          <span>{trg.config.enabled ? l('暂停', 'Pause') : l('启用', 'Enable')}</span>
                         </button>
                       </div>
                     </div>
@@ -1226,18 +1276,22 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                         }}
                       >
                         <div className="flex flex-wrap gap-x-3 gap-y-0.5">
-                          <span>Provider：{trg.config.providerType}</span>
-                          <span>事件：{trg.config.events.join(', ')}</span>
-                          <span className="tabular-nums">累计命中：{trg.runtime.hitCount}</span>
+                          <span>{l('Provider：{provider}', 'Provider: {provider}', { provider: trg.config.providerType })}</span>
+                          <span>{l('事件：{events}', 'Events: {events}', { events: trg.config.events.join(', ') })}</span>
+                          <span className="tabular-nums">
+                            {l('累计命中：{count}', 'Total hits: {count}', { count: trg.runtime.hitCount })}
+                          </span>
                           {trg.runtime.lastTriggeredAt && (
                             <span>
-                              最近触发：{new Date(trg.runtime.lastTriggeredAt).toLocaleString()}
+                              {l('最近触发：{time}', 'Last triggered: {time}', {
+                                time: formatDateTime(trg.runtime.lastTriggeredAt),
+                              })}
                             </span>
                           )}
                         </div>
                         {trg.runtime.lastError && (
                           <div style={{ color: 'var(--desk-danger)' }}>
-                            最近错误：{trg.runtime.lastError}
+                            {l('最近错误：{error}', 'Last error: {error}', { error: trg.runtime.lastError })}
                           </div>
                         )}
                       </div>
@@ -1251,7 +1305,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                             className="desk-chip inline-flex items-center gap-1"
                             style={toneBadgeStyle(b.tone)}
                           >
-                            {b.label === '分支' && <GitBranch size={10} />}
+                            {(b.label === '分支' || b.label === 'Branch') && <GitBranch size={10} />}
                             <span>{b.label}</span>
                             <span className="font-semibold">{b.value}</span>
                           </span>
@@ -1262,119 +1316,194 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                     {/* 触发器级别 L2 自定义详情槽位（未展开具体进度项时挂载，避免重复 iframe） */}
                     {!hasExpandedProgressItem && renderProgressCustomView(trg)}
 
-                    {/* L1 进度条目列表 */}
-                    {snap && snap.items.length > 0 && (
-                      <div className="flex flex-col gap-1.5">
-                        {snap.items.map((item) => {
-                          const pKey = `progress:${trg.config.id}:${item.id}`
-                          const pFocused = nav.zone === 'lanes' && nav.activeItemKey === pKey
-                          const expanded = nav.expandedKeys.includes(pKey)
-                          const lazyKey = `${trg.config.id}:${item.id}`
-                          const mergedBlocks = [
-                            ...(item.detailBlocks ?? []),
-                            ...(lazyDetails[lazyKey] ?? []),
-                          ]
-                          return (
+                    {/* L1 进度条目列表（已结束分组默认折叠，仅直接展示正在进行或未分组条目） */}
+                    {snap && snap.items.length > 0 && (() => {
+                      const activeItems = snap.items.filter((it) => it.group !== 'finished')
+                      const finishedItems = snap.items.filter((it) => it.group === 'finished')
+                      const finishedGroupKey = `progress-finished:${trg.config.id}`
+                      const finishedExpanded = nav.expandedKeys.includes(finishedGroupKey)
+                      const finishedGroupFocused =
+                        nav.zone === 'lanes' && nav.activeItemKey === finishedGroupKey
+                      const finishedFailedCount = finishedItems.filter(
+                        (it) => it.status === 'failed'
+                      ).length
+                      const finishedSuccessCount = finishedItems.filter(
+                        (it) => it.status === 'success'
+                      ).length
+
+                      const renderProgressItem = (item: TriggerProgressItem) => {
+                        const pKey = `progress:${trg.config.id}:${item.id}`
+                        const pFocused = nav.zone === 'lanes' && nav.activeItemKey === pKey
+                        const expanded = nav.expandedKeys.includes(pKey)
+                        const lazyKey = `${trg.config.id}:${item.id}`
+                        const mergedBlocks = [
+                          ...(item.detailBlocks ?? []),
+                          ...(lazyDetails[lazyKey] ?? []),
+                        ]
+                        return (
+                          <div
+                            key={item.id}
+                            ref={(el) => {
+                              if (el) itemElsRef.current.set(pKey, el)
+                              else itemElsRef.current.delete(pKey)
+                            }}
+                            className="rounded-lg p-2.5 flex flex-col gap-1.5"
+                            style={{
+                              background: 'var(--desk-bg-card-solid)',
+                              border: `1px solid ${pFocused ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
+                            }}
+                          >
                             <div
-                              key={item.id}
-                              ref={(el) => {
-                                if (el) itemElsRef.current.set(pKey, el)
-                                else itemElsRef.current.delete(pKey)
-                              }}
-                              className="rounded-lg p-2.5 flex flex-col gap-1.5"
-                              style={{
-                                background: 'var(--desk-bg-card-solid)',
-                                border: `1px solid ${pFocused ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
-                              }}
+                              className="flex items-center justify-between gap-2 cursor-pointer"
+                              onClick={() => toggleExpandProgressItem(trg, item)}
                             >
-                              <div
-                                className="flex items-center justify-between gap-2 cursor-pointer"
-                                onClick={() => toggleExpandProgressItem(trg, item)}
-                              >
-                                <div className="flex items-center gap-2 min-w-0 flex-1">
-                                  {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                                  <StatusDot status={item.status} />
-                                  <div className="min-w-0 flex-1">
-                                    <div className="font-medium truncate" style={{ fontSize: 'var(--desk-fs-sm)' }}>
-                                      {item.title}
-                                    </div>
-                                    {item.subtitle && (
-                                      <div
-                                        className="truncate"
-                                        style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
-                                      >
-                                        {item.subtitle}
-                                      </div>
-                                    )}
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
+                                {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                <StatusDot status={item.status} />
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-medium truncate" style={{ fontSize: 'var(--desk-fs-sm)' }}>
+                                    {item.title}
                                   </div>
-                                </div>
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  {item.metrics?.map((m, mIdx) => (
-                                    <span key={mIdx} className="desk-chip tabular-nums" style={toneBadgeStyle(m.tone)}>
-                                      {m.label} {m.value}
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-
-                              {(typeof item.percent === 'number' || item.status === 'running') && (
-                                <div
-                                  className="h-1.5 rounded-full overflow-hidden"
-                                  style={{ background: 'var(--desk-bg-control)' }}
-                                >
-                                  <div
-                                    className="h-full rounded-full transition-all"
-                                    style={{
-                                      width: `${typeof item.percent === 'number' ? item.percent : 65}%`,
-                                      background: PROGRESS_STATUS_BAR_COLOR[item.status],
-                                    }}
-                                  />
-                                </div>
-                              )}
-
-                              {expanded && (
-                                <div className="pt-1 flex flex-col gap-2">
-                                  {item.actions && item.actions.length > 0 && (
-                                    <div className="flex flex-wrap gap-1.5">
-                                      {item.actions.map((act) => (
-                                        <button
-                                          key={act.id}
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation()
-                                            void handleRunAction(trg.config.id, item.id, act)
-                                          }}
-                                          className={`desk-btn desk-btn-sm ${act.kind === 'dispatch-router' ? 'desk-btn-primary' : ''}`}
-                                        >
-                                          {act.kind === 'open-url' && <ExternalLink size={11} />}
-                                          {act.kind === 'copy' && <Copy size={11} />}
-                                          {act.kind === 'dispatch-router' && <Sparkles size={11} />}
-                                          <span>{act.label}</span>
-                                        </button>
-                                      ))}
-                                    </div>
-                                  )}
-                                  {lazyLoadingKey === lazyKey ? (
+                                  {item.subtitle && (
                                     <div
-                                      className="flex items-center gap-1.5"
+                                      className="truncate"
                                       style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                                     >
-                                      <Loader2 size={12} className="animate-spin" />
-                                      <span>正在加载详细进度…</span>
+                                      {item.subtitle}
                                     </div>
-                                  ) : (
-                                    <>
-                                      <ProgressDetailBlocks blocks={mergedBlocks} />
-                                      {renderProgressCustomView(trg, item.id)}
-                                    </>
                                   )}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {item.metrics?.map((m, mIdx) => (
+                                  <span key={mIdx} className="desk-chip tabular-nums" style={toneBadgeStyle(m.tone)}>
+                                    {m.label} {m.value}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            {(typeof item.percent === 'number' || item.status === 'running') && (
+                              <div
+                                className="h-1.5 rounded-full overflow-hidden"
+                                style={{ background: 'var(--desk-bg-control)' }}
+                              >
+                                <div
+                                  className="h-full rounded-full transition-all"
+                                  style={{
+                                    width: `${typeof item.percent === 'number' ? item.percent : 65}%`,
+                                    background: PROGRESS_STATUS_BAR_COLOR[item.status],
+                                  }}
+                                />
+                              </div>
+                            )}
+
+                            {expanded && (
+                              <div className="pt-1 flex flex-col gap-2">
+                                {item.actions && item.actions.length > 0 && (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {item.actions.map((act) => (
+                                      <button
+                                        key={act.id}
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          void handleRunAction(trg.config.id, item.id, act)
+                                        }}
+                                        className={`desk-btn desk-btn-sm ${act.kind === 'dispatch-router' ? 'desk-btn-primary' : ''}`}
+                                      >
+                                        {act.kind === 'open-url' && <ExternalLink size={11} />}
+                                        {act.kind === 'copy' && <Copy size={11} />}
+                                        {act.kind === 'dispatch-router' && <Sparkles size={11} />}
+                                        <span>{act.label}</span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                                {lazyLoadingKey === lazyKey ? (
+                                  <div
+                                    className="flex items-center gap-1.5"
+                                    style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+                                  >
+                                    <Loader2 size={12} className="animate-spin" />
+                                    <span>{l('正在加载详细进度…', 'Loading detailed progress…')}</span>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <ProgressDetailBlocks blocks={mergedBlocks} />
+                                    {renderProgressCustomView(trg, item.id)}
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      }
+
+                      return (
+                        <div className="flex flex-col gap-1.5">
+                          {activeItems.map(renderProgressItem)}
+                          {finishedItems.length > 0 && (
+                            <div className="flex flex-col gap-1.5">
+                              <button
+                                type="button"
+                                ref={(el) => {
+                                  if (el) itemElsRef.current.set(finishedGroupKey, el)
+                                  else itemElsRef.current.delete(finishedGroupKey)
+                                }}
+                                onClick={() => {
+                                  setNav((prev) => ({
+                                    ...prev,
+                                    zone: 'lanes',
+                                    activeItemKey: finishedGroupKey,
+                                    expandedKeys: prev.expandedKeys.includes(finishedGroupKey)
+                                      ? prev.expandedKeys.filter((k) => k !== finishedGroupKey)
+                                      : [...prev.expandedKeys, finishedGroupKey],
+                                  }))
+                                }}
+                                className="w-full rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer text-left"
+                                style={{
+                                  background: 'var(--desk-bg-card-solid)',
+                                  border: `1px solid ${finishedGroupFocused ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
+                                  fontSize: 'var(--desk-fs-xs)',
+                                  color: 'var(--desk-text-secondary)',
+                                }}
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  {finishedExpanded ? (
+                                    <ChevronDown size={12} className="shrink-0" />
+                                  ) : (
+                                    <ChevronRight size={12} className="shrink-0" />
+                                  )}
+                                  <span className="truncate font-medium">
+                                    {trg.config.providerType === 'github.repo'
+                                      ? l('已结束的 CI（{count}）', 'Finished CI ({count})', { count: finishedItems.length })
+                                      : l('已结束（{count}）', 'Finished ({count})', { count: finishedItems.length })}
+                                  </span>
+                                </span>
+                                <span className="flex items-center gap-1 shrink-0 tabular-nums">
+                                  {finishedFailedCount > 0 && (
+                                    <span className="desk-chip" style={toneBadgeStyle('danger')}>
+                                      {l('失败 {count}', 'Failed {count}', { count: finishedFailedCount })}
+                                    </span>
+                                  )}
+                                  {finishedSuccessCount > 0 && (
+                                    <span className="desk-chip" style={toneBadgeStyle('success')}>
+                                      {l('通过 {count}', 'Passed {count}', { count: finishedSuccessCount })}
+                                    </span>
+                                  )}
+                                </span>
+                              </button>
+                              {finishedExpanded && (
+                                <div className="flex flex-col gap-1.5 pl-3">
+                                  {finishedItems.map(renderProgressItem)}
                                 </div>
                               )}
                             </div>
-                          )
-                        })}
-                      </div>
-                    )}
+                          )}
+                        </div>
+                      )
+                    })()}
                   </div>
                 )
               })
@@ -1387,7 +1516,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
               style={{ fontSize: 'var(--desk-fs-sm)', color: 'var(--desk-text-secondary)' }}
             >
               <Loader2 size={14} className="animate-spin" />
-              <span>正在加载路由状态…</span>
+              <span>{l('正在加载路由状态…', 'Loading router status…')}</span>
             </div>
           )}
         </div>
@@ -1452,8 +1581,8 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                         handleOpenRouterSession(r.id)
                       }}
                       className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
-                      title="打开路由会话 (o)"
-                      aria-label={`打开 ${r.name} 会话`}
+                      title={l('打开路由会话 (o)', 'Open router session (o)')}
+                      aria-label={l('打开 {name} 会话', 'Open {name} session', { name: r.name })}
                     >
                       <MessageSquare size={12} />
                     </button>
@@ -1462,9 +1591,9 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                     className="flex flex-wrap items-center gap-1.5 tabular-nums"
                     style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                   >
-                    <span>{r.workspaceCount} 工作区</span>
+                    <span>{l('{count} 工作区', '{count} workspaces', { count: r.workspaceCount })}</span>
                     <span>·</span>
-                    <span>{r.activeSessionCount} 运行</span>
+                    <span>{l('{count} 运行', '{count} running', { count: r.activeSessionCount })}</span>
                     {r.runningProgressCount > 0 && (
                       <span className="desk-chip" style={toneBadgeStyle('accent')}>
                         CI {r.runningProgressCount}
@@ -1472,12 +1601,12 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                     )}
                     {r.waitingApprovalCount > 0 && (
                       <span className="desk-chip" style={toneBadgeStyle('warning')}>
-                        审批 {r.waitingApprovalCount}
+                        {l('审批 {count}', 'Approval {count}', { count: r.waitingApprovalCount })}
                       </span>
                     )}
                     {r.errorTriggerCount > 0 && (
                       <span className="desk-chip" style={toneBadgeStyle('danger')}>
-                        异常 {r.errorTriggerCount}
+                        {l('异常 {count}', 'Error {count}', { count: r.errorTriggerCount })}
                       </span>
                     )}
                   </div>
@@ -1495,7 +1624,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
               className="desk-btn desk-btn-sm desk-btn-primary flex-1 justify-center"
             >
               <Plus size={12} />
-              <span>新建路由</span>
+              <span>{l('新建路由', 'New Router')}</span>
             </button>
             <button
               type="button"
@@ -1505,7 +1634,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
               className="desk-btn desk-btn-sm"
             >
               <Settings size={12} />
-              <span>设置</span>
+              <span>{l('设置', 'Settings')}</span>
             </button>
           </div>
         </aside>
@@ -1521,10 +1650,16 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
         }}
       >
         <span className="truncate">
-          ↑↓ 切换 · {intoLanesLabel} 进入详情 · 1/2/3 跳区 · Enter 展开/跳转 · o 路由会话 · r 刷新 · Esc 返回 · {returnKeyLabel} 对话
+          {l(
+            '↑↓ 切换 · {into} 进入详情 · 1/2/3 跳区 · Enter 展开/跳转 · o 路由会话 · r 刷新 · Esc 返回 · {ret} 对话',
+            '↑↓ Navigate · {into} Lanes · 1/2/3 Jump · Enter Expand/Open · o Router Session · r Refresh · Esc Back · {ret} Chat',
+            { into: intoLanesLabel, ret: returnKeyLabel }
+          )}
         </span>
         <span className="shrink-0">
-          {nav.zone === 'routers' ? '焦点：路由队列' : '焦点：三轨详情'}
+          {nav.zone === 'routers'
+            ? l('焦点：路由队列', 'Focus: Routers')
+            : l('焦点：三轨详情', 'Focus: Lanes')}
         </span>
       </footer>
     </div>

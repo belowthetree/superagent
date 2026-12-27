@@ -9,6 +9,7 @@ import type {
   ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
+import { useI18n } from '@superagent/builtin-plugins/client'
 import { subscribeThemeBroadcast } from './theme-engine'
 
 interface IframeSlotProps {
@@ -40,18 +41,21 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
   onRestart,
   onDestroy,
 }) => {
+  const { l } = useI18n()
   const isDetailMode = mode === 'router-detail'
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const propsRef = useRef(props)
   const themeRef = useRef(theme)
   const dockStateRef = useRef<EdgeDockPluginState | null>(dockState)
   const onDetailErrorRef = useRef(onDetailError)
+  const lRef = useRef(l)
   const busUnsubsRef = useRef<Map<string, () => void>>(new Map())
 
   propsRef.current = props
   themeRef.current = theme
   dockStateRef.current = dockState
   onDetailErrorRef.current = onDetailError
+  lRef.current = l
 
   const postToFrame = (msg: HostToIframeMessage) => {
     try {
@@ -87,7 +91,7 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
     const mountTimer = isDetailMode
       ? window.setTimeout(() => {
           if (!mountedOk) {
-            onDetailErrorRef.current?.('详情视图加载超时')
+            onDetailErrorRef.current?.(lRef.current('详情视图加载超时', 'Detail view timed out'))
           }
         }, 4000)
       : null
@@ -117,7 +121,9 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
         if (mountTimer) window.clearTimeout(mountTimer)
         // router-detail 模式本地拦截错误降级回 L1，严禁调用全局 sandbox.reportError 拖垮主插件或触发器
         if (isDetailMode) {
-          onDetailErrorRef.current?.(data.message || '详情视图渲染异常')
+          onDetailErrorRef.current?.(
+            data.message || lRef.current('详情视图渲染异常', 'Detail view render error')
+          )
           return
         }
         void rpc
@@ -210,32 +216,34 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
       >
         <AlertTriangle size={24} style={{ color: 'var(--desk-danger)' }} />
         <div className="font-semibold" style={{ color: 'var(--desk-danger)' }}>
-          {plugin.status === 'circuit-broken' ? '插件已熔断隔离' : '插件渲染出错'}
+          {plugin.status === 'circuit-broken'
+            ? l('插件已熔断隔离', 'Plugin circuit-broken')
+            : l('插件渲染出错', 'Plugin render error')}
         </div>
         <div
           className="text-[11px] max-w-full break-words line-clamp-3"
           style={{ color: 'var(--desk-text-secondary)' }}
         >
-          {plugin.lastError || plugin.circuitBrokenReason || '未知错误'}
+          {plugin.lastError || plugin.circuitBrokenReason || l('未知错误', 'Unknown error')}
         </div>
         <div className="flex items-center gap-2 flex-wrap justify-center">
           <button
-            onClick={() => onAiRepair(plugin.manifest.id, plugin.lastError || '插件异常')}
+            onClick={() => onAiRepair(plugin.manifest.id, plugin.lastError || l('插件异常', 'Plugin error'))}
             className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
           >
-            <Wand2 size={12} /> AI 修复
+            <Wand2 size={12} /> {l('AI 修复', 'AI Repair')}
           </button>
           <button
             onClick={() => onRestart(plugin.manifest.id)}
             className="desk-btn desk-btn-sm desk-pressable"
           >
-            <RotateCcw size={12} /> 重启
+            <RotateCcw size={12} /> {l('重启', 'Restart')}
           </button>
           <button
             onClick={() => onDestroy(plugin.manifest.id)}
             className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
           >
-            <Trash2 size={12} /> 销毁
+            <Trash2 size={12} /> {l('销毁', 'Destroy')}
           </button>
         </div>
       </div>

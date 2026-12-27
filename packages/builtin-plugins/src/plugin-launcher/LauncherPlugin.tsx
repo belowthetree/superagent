@@ -41,6 +41,7 @@ import {
   type SpotlightSearchProvider,
 } from './providers'
 import { motionClass } from '../motion'
+import { useI18n } from '../i18n'
 
 export interface LauncherPluginProps {
   apps: OsAppInfo[]
@@ -149,6 +150,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   taskbarStatus,
   onSetTaskbarMode,
 }) => {
+  const { l, locale } = useI18n()
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const [mode, setMode] = useState<'search' | 'chat'>('search')
@@ -166,9 +168,9 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   const requestedIconsRef = useRef<Set<string>>(new Set())
 
   const providers = useMemo(() => {
-    const defaults = createDefaultSpotlightProviders()
+    const defaults = createDefaultSpotlightProviders(locale)
     return extraProviders?.length ? [...defaults, ...extraProviders] : defaults
-  }, [extraProviders])
+  }, [extraProviders, locale])
 
   const focusInput = () => {
     inputRef.current?.focus()
@@ -332,7 +334,12 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     } catch (err) {
       setChatMessages((prev) => [
         ...prev,
-        { role: 'assistant', content: `对话请求失败：${err instanceof Error ? err.message : String(err)}` },
+        {
+          role: 'assistant',
+          content: l('对话请求失败：{error}', 'Chat request failed: {error}', {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        },
       ])
     } finally {
       setChatBusy(false)
@@ -410,12 +417,14 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
               <div className="flex items-center gap-2.5 min-w-0">
                 <MessageSquare size={18} style={{ color: 'var(--desk-accent)' }} />
                 <span className="desk-title truncate">
-                  {chatProvider?.label ? `与智体对话 · ${chatProvider.label}` : '与智体对话'}
+                  {chatProvider?.label
+                    ? l('与智体对话 · {label}', 'Ask Agent · {label}', { label: chatProvider.label })
+                    : l('与智体对话', 'Ask Agent')}
                 </span>
               </div>
               <button onClick={returnToSearch} className="desk-btn desk-btn-sm desk-pressable shrink-0">
                 <ArrowLeft size={12} />
-                <span>返回搜索</span>
+                <span>{l('返回搜索', 'Back to Search')}</span>
                 <kbd className="desk-kbd">Esc</kbd>
               </button>
             </div>
@@ -424,7 +433,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                 <div className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-2.5 min-h-[180px]">
                   {chatMessages.length === 0 ? (
                     <div className="text-xs text-center py-8" style={{ color: 'var(--desk-text-secondary)' }}>
-                      输入问题开始与智体对话
+                      {l('输入问题开始与智体对话', 'Type a question to start chatting with the agent')}
                     </div>
                   ) : (
                     chatMessages.map((msg, i) => (
@@ -445,7 +454,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                   )}
                   {chatBusy && (
                     <div className="self-start text-[11px] px-2" style={{ color: 'var(--desk-text-secondary)' }}>
-                      思考中...
+                      {l('思考中...', 'Thinking...')}
                     </div>
                   )}
                 </div>
@@ -463,15 +472,15 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                         void sendChatMessage(chatInput)
                       }
                     }}
-                    placeholder="继续追问..."
+                    placeholder={l('继续追问...', 'Ask a follow-up...')}
                     className="desk-field flex-1"
                   />
                   <button
                     onClick={() => void sendChatMessage(chatInput)}
                     disabled={chatBusy || !chatInput.trim()}
                     className="desk-btn desk-btn-primary desk-btn-icon desk-pressable shrink-0"
-                    title="发送"
-                    aria-label="发送"
+                    title={l('发送', 'Send')}
+                    aria-label={l('发送', 'Send')}
                   >
                     <Send size={13} />
                   </button>
@@ -491,7 +500,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                   </div>
                 )}
                 <div className="text-xs" style={{ color: 'var(--desk-text-secondary)' }}>
-                  智体对话功能暂未接入（预留入口）
+                  {l('智体对话功能暂未接入（预留入口）', 'Agent chat is not connected yet (reserved entry)')}
                 </div>
               </div>
             )}
@@ -510,24 +519,27 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                 autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索应用、窗口、文件、计算或指令..."
+                placeholder={l(
+                  '搜索应用、窗口、文件、计算或指令...',
+                  'Search apps, windows, files, math, or commands...'
+                )}
                 className="flex-1 bg-transparent outline-none text-[17px] placeholder:text-[var(--desk-text-secondary)]"
                 style={{ color: 'var(--desk-text-primary)' }}
               />
               <button
                 onClick={enterAgentChat}
                 className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable shrink-0"
-                title="与智体对话 (Ctrl + Enter)"
+                title={l('与智体对话 (Ctrl + Enter)', 'Ask Agent (Ctrl + Enter)')}
               >
                 <MessageSquare size={12} />
                 <kbd className="desk-kbd">Ctrl+↵</kbd>
-                <span>对话</span>
+                <span>{l('对话', 'Chat')}</span>
               </button>
               <button
                 onClick={onClose}
                 className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable shrink-0"
-                title="关闭 (Esc)"
-                aria-label="关闭"
+                title={l('关闭 (Esc)', 'Close (Esc)')}
+                aria-label={l('关闭', 'Close')}
               >
                 <X size={14} />
               </button>
@@ -537,7 +549,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
               <div className="max-h-[420px] overflow-y-auto p-1.5">
                 {items.length === 0 ? (
                   <div className="py-8 text-center text-xs" style={{ color: 'var(--desk-text-secondary)' }}>
-                    未找到匹配项
+                    {l('未找到匹配项', 'No matching results')}
                   </div>
                 ) : (
                   items.map((item, idx) => {
@@ -621,12 +633,12 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
               style={{ borderTop: '1px solid var(--desk-separator)', color: 'var(--desk-text-secondary)' }}
             >
               <span className="flex items-center gap-1.5">
-                <kbd className="desk-kbd">↵</kbd> 打开
-                <kbd className="desk-kbd ml-1">↑↓</kbd> 选择
-                <kbd className="desk-kbd ml-1">Ctrl+↵</kbd> 与智体对话
-                <kbd className="desk-kbd ml-1">Esc</kbd> 关闭
+                <kbd className="desk-kbd">↵</kbd> {l('打开', 'Open')}
+                <kbd className="desk-kbd ml-1">↑↓</kbd> {l('选择', 'Select')}
+                <kbd className="desk-kbd ml-1">Ctrl+↵</kbd> {l('与智体对话', 'Ask Agent')}
+                <kbd className="desk-kbd ml-1">Esc</kbd> {l('关闭', 'Close')}
               </span>
-              {layoutMode === 'tiling' && <span>平铺模式</span>}
+              {layoutMode === 'tiling' && <span>{l('平铺模式', 'Tiling Mode')}</span>}
             </div>
           </>
         )}

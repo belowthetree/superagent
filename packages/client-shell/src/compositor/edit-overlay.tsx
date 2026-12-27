@@ -14,9 +14,8 @@ import {
   Plus,
 } from 'lucide-react'
 import {
-  PERMISSION_LABELS,
   THEME_PRESETS,
-  formatDisplayBadge,
+  getPermissionLabel,
   type DisplayMetrics,
   type LayoutMode,
   type PluginRuntimeState,
@@ -24,9 +23,10 @@ import {
   type SceneNode,
   type ThemePresetId,
   type ThemeTokens,
+  type Translator,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { motionClass } from '@superagent/builtin-plugins/client'
+import { motionClass, useI18n } from '@superagent/builtin-plugins/client'
 
 interface EditInspectorProps {
   scene: SceneGraph
@@ -52,11 +52,11 @@ interface EditInspectorProps {
   onRefreshPlugins: () => void
 }
 
-const PRESET_LIST: Array<{ id: ThemePresetId; name: string }> = [
-  { id: 'neumorph-light', name: '新拟物浅' },
-  { id: 'neumorph-dark', name: '新拟物深' },
-  { id: 'glass-light', name: '扁平浅' },
-  { id: 'glass-dark', name: '扁平深' },
+const PRESET_LIST: Array<{ id: ThemePresetId; zh: string; en: string }> = [
+  { id: 'neumorph-light', zh: '新拟物浅', en: 'Neumorph Light' },
+  { id: 'neumorph-dark', zh: '新拟物深', en: 'Neumorph Dark' },
+  { id: 'glass-light', zh: '扁平浅', en: 'Flat Light' },
+  { id: 'glass-dark', zh: '扁平深', en: 'Flat Dark' },
 ]
 
 const DEFAULT_LAYOUT_MODES: Array<{ id: string; label: string }> = [
@@ -65,6 +65,23 @@ const DEFAULT_LAYOUT_MODES: Array<{ id: string; label: string }> = [
   { id: 'grid', label: '网格布局' },
   { id: 'monocle', label: '单窗堆叠' },
 ]
+
+function getLayoutModeLabel(mode: { id: string; label: string }, t: Translator['t']): string {
+  switch (mode.id) {
+    case 'free':
+      return t('layout.free')
+    case 'tiling':
+      return t('layout.tiling')
+    case 'grid':
+      return t('layout.grid')
+    case 'monocle':
+      return t('layout.monocle')
+    case 'agent-deck':
+      return t('layout.agentDeck')
+    default:
+      return mode.label
+  }
+}
 
 const LAYOUT_ICONS: Record<string, React.ComponentType<{ size?: number }>> = {
   free: Move,
@@ -142,6 +159,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
   onOpenAiModify,
   onRefreshPlugins,
 }) => {
+  const { l, t, locale } = useI18n()
   const [tab, setTab] = useState<'props' | 'theme' | 'info'>('props')
   const [sourcePreview, setSourcePreview] = useState<string>('')
   const [hasEditableSource, setHasEditableSource] = useState<boolean>(true)
@@ -201,10 +219,16 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
       a.click()
       URL.revokeObjectURL(url)
       setStatusMsg(
-        rpcMethod === 'plugin.exportDeskpV2' ? '已导出预构建 .deskp v2 插件包' : '已导出 .deskp 插件包'
+        rpcMethod === 'plugin.exportDeskpV2'
+          ? l('已导出预构建 .deskp v2 插件包', 'Exported prebuilt .deskp v2 package')
+          : l('已导出 .deskp 插件包', 'Exported .deskp package')
       )
     } catch (e) {
-      setStatusMsg(`导出失败: ${e instanceof Error ? e.message : String(e)}`)
+      setStatusMsg(
+        l('导出失败: {error}', 'Export failed: {error}', {
+          error: e instanceof Error ? e.message : String(e),
+        })
+      )
     }
   }
 
@@ -220,9 +244,17 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
         const state = await rpc.invoke<PluginRuntimeState>('plugin.importDeskp', text)
         onRefreshPlugins()
         onMountPlugin(state)
-        setStatusMsg(`已导入并挂载 ${state.manifest.name}`)
+        setStatusMsg(
+          l('已导入并挂载 {name}', 'Imported and mounted {name}', {
+            name: state.manifest.name,
+          })
+        )
       } catch (e) {
-        setStatusMsg(`导入失败: ${e instanceof Error ? e.message : String(e)}`)
+        setStatusMsg(
+          l('导入失败: {error}', 'Import failed: {error}', {
+            error: e instanceof Error ? e.message : String(e),
+          })
+        )
       }
     }
     input.click()
@@ -230,7 +262,12 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 
   const widgetPlugins = plugins.filter((p) => p.manifest.tier === 1 || p.manifest.tier === 2)
   const schemaEntries = Object.entries(selectedPlugin?.manifest.propsSchema ?? {})
-  const activeLayoutLabel = layoutModes.find((m) => m.id === scene.layoutMode)?.label ?? '自由窗口'
+  const activeLayout = layoutModes.find((m) => m.id === scene.layoutMode)
+  const activeLayoutLabel = activeLayout ? getLayoutModeLabel(activeLayout, t) : t('layout.free')
+  const orderedDisplays = [
+    ...displays.filter((d) => d.isPrimary),
+    ...displays.filter((d) => !d.isPrimary),
+  ]
 
   return (
     <aside
@@ -242,16 +279,18 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
         style={{ borderBottom: '1px solid var(--desk-separator)' }}
       >
         <div className="min-w-0">
-          <div className="desk-title truncate">自由编辑检查器 (Alt + E)</div>
+          <div className="desk-title truncate">{l('自由编辑检查器 (Alt + E)', 'Layout Inspector (Alt + E)')}</div>
           <div className="text-[11px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-            {selectedPlugin ? `已选中：${selectedPlugin.manifest.name}` : '点击桌面挂件编辑参数'}
+            {selectedPlugin
+              ? l('已选中：{name}', 'Selected: {name}', { name: selectedPlugin.manifest.name })
+              : l('点击桌面挂件编辑参数', 'Click a desktop widget to edit')}
           </div>
         </div>
         <button
           onClick={onClose}
           className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable shrink-0"
-          title="完成编辑"
-          aria-label="完成编辑"
+          title={l('完成编辑', 'Done')}
+          aria-label={l('完成编辑', 'Done')}
         >
           <X size={14} />
         </button>
@@ -263,15 +302,15 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
         style={{ borderBottom: '1px solid var(--desk-separator)' }}
       >
         <span className="text-[12px] truncate" title={activeLayoutLabel}>
-          挂件布局 · {activeLayoutLabel}
+          {l('挂件布局 · {mode}', 'Widget Layout · {mode}', { mode: activeLayoutLabel })}
         </span>
         <Segmented
-          ariaLabel="挂件布局模式"
+          ariaLabel={l('挂件布局模式', 'Widget layout mode')}
           value={scene.layoutMode}
           onChange={(id) => onChangeLayoutMode(id as LayoutMode)}
           items={layoutModes.map((m) => ({
             id: m.id,
-            label: m.label,
+            label: getLayoutModeLabel(m, t),
             Icon: LAYOUT_ICONS[m.id] ?? LayoutGrid,
           }))}
         />
@@ -280,14 +319,14 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
       {/* 标签页 */}
       <div className="px-4 pt-3">
         <Segmented
-          ariaLabel="检查器标签页"
+          ariaLabel={l('检查器标签页', 'Inspector tabs')}
           fill
           value={tab}
           onChange={(id) => setTab(id as 'props' | 'theme' | 'info')}
           items={[
-            { id: 'props', label: '参数面板', Icon: Sliders, showLabel: true },
-            { id: 'theme', label: '全局换肤', Icon: Palette, showLabel: true },
-            { id: 'info', label: '插件信息', Icon: Info, showLabel: true },
+            { id: 'props', label: l('参数面板', 'Props'), Icon: Sliders, showLabel: true },
+            { id: 'theme', label: l('全局换肤', 'Theme'), Icon: Palette, showLabel: true },
+            { id: 'info', label: l('插件信息', 'Info'), Icon: Info, showLabel: true },
           ]}
         />
       </div>
@@ -308,7 +347,10 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
             {!selectedNode || !selectedPlugin ? (
               <div className="flex flex-col gap-3">
                 <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                  选中桌面上的任意组件即可可视化调参。也可以将已安装插件重新添加到画布：
+                  {l(
+                    '选中桌面上的任意组件即可可视化调参。也可以将已安装插件重新添加到画布：',
+                    'Select any widget on the desktop to edit its properties, or mount an installed plugin back onto the canvas:'
+                  )}
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {widgetPlugins.map((p) => {
@@ -321,7 +363,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                         <div className="min-w-0">
                           <div className="font-medium truncate">{p.manifest.name}</div>
                           <div className="text-[10px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-                            Tier {p.manifest.tier} · {isEdgeDock ? '顶部贴边' : p.manifest.id}
+                            Tier {p.manifest.tier} · {isEdgeDock ? l('顶部贴边', 'Top edge dock') : p.manifest.id}
                           </div>
                         </div>
                         <button
@@ -329,21 +371,28 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                           className={`desk-btn desk-btn-sm desk-pressable shrink-0 ${buttonDisabled ? 'desk-btn-ghost' : 'desk-btn-primary'}`}
                           disabled={buttonDisabled}
                         >
-                          <Plus size={11} /> {disabledEdgeDock ? '已停用' : isEdgeDock ? '展开' : mounted ? '已显示' : '挂载'}
+                          <Plus size={11} />{' '}
+                          {disabledEdgeDock
+                            ? t('common.disabled')
+                            : isEdgeDock
+                              ? l('展开', 'Open')
+                              : mounted
+                                ? l('已显示', 'Shown')
+                                : l('挂载', 'Mount')}
                         </button>
                       </div>
                     )
                   })}
                 </div>
                 <button onClick={handleImportDeskp} className="desk-btn desk-pressable mt-1">
-                  <Upload size={13} /> 导入 .deskp 插件包
+                  <Upload size={13} /> {l('导入 .deskp 插件包', 'Import .deskp package')}
                 </button>
               </div>
             ) : (
               <>
                 {displays.length > 1 && onMoveNodeToDisplay && (
                   <label className="flex flex-col gap-1">
-                    <span className="text-[11px]">所在显示器</span>
+                    <span className="text-[11px]">{l('所在显示器', 'Display')}</span>
                     <select
                       value={
                         selectedNode.displayKey ??
@@ -354,16 +403,13 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                       onChange={(e) => onMoveNodeToDisplay(selectedNode.id, e.target.value)}
                       className="desk-field"
                     >
-                      {[
-                        ...displays.filter((d) => d.isPrimary),
-                        ...displays.filter((d) => !d.isPrimary),
-                      ].map((d) => {
-                        const badge = formatDisplayBadge(d.id, displays)
+                      {orderedDisplays.map((d, idx) => {
+                        const badge = l('屏 {n}', 'Display {n}', { n: idx + 1 })
                         return (
                           <option key={d.id} value={d.displayKey} style={optionStyle}>
                             {d.isPrimary
-                              ? `${badge ?? '屏 1'} (主屏)`
-                              : `${badge ?? '副屏'}${d.label ? ` · ${d.label}` : ''}`}
+                              ? l('{badge} (主屏)', '{badge} (Primary)', { badge })
+                              : `${badge}${d.label ? ` · ${d.label}` : ''}`}
                           </option>
                         )
                       })}
@@ -372,7 +418,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                 )}
 
                 <div className="px-3 py-1.5 rounded-lg desk-card flex flex-col">
-                  <Row label="无边框融入壁纸 (frameless)">
+                  <Row label={l('无边框融入壁纸 (frameless)', 'Frameless (blend with wallpaper)')}>
                     <input
                       type="checkbox"
                       checked={selectedNode.frameless}
@@ -380,7 +426,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                     />
                   </Row>
                   <div className="h-px my-1" style={{ background: 'var(--desk-separator)' }} />
-                  <Row label="锁定位置与尺寸">
+                  <Row label={l('锁定位置与尺寸', 'Lock position & size')}>
                     <input
                       type="checkbox"
                       checked={selectedNode.locked}
@@ -391,7 +437,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 
                 {schemaEntries.length === 0 ? (
                   <div className="text-[11px] py-4 text-center" style={{ color: 'var(--desk-text-secondary)' }}>
-                    该插件未声明 propsSchema 参数
+                    {l('该插件未声明 propsSchema 参数', 'This plugin does not declare propsSchema')}
                   </div>
                 ) : (
                   schemaEntries.map(([key, field]) => {
@@ -465,8 +511,8 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                   className="desk-btn desk-btn-primary desk-pressable mt-1"
                 >
                   {selectedPlugin.manifest.buildMode === 'prebuilt-bundle' && !hasEditableSource
-                    ? '预构建插件无源码（不可 AI 魔改）'
-                    : 'AI 局部魔改此挂件源码'}
+                    ? l('预构建插件无源码（不可 AI 魔改）', 'Prebuilt plugin has no editable source')
+                    : l('AI 局部魔改此挂件源码', 'AI-edit this widget source')}
                 </button>
               </>
             )}
@@ -512,7 +558,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                       />
                     </div>
                     <div className="flex items-center justify-between mt-1.5 px-0.5">
-                      <span className="text-[12px] font-medium">{p.name}</span>
+                      <span className="text-[12px] font-medium">{l(p.zh, p.en)}</span>
                       {active && <Check size={12} style={{ color: 'var(--desk-accent)' }} />}
                     </div>
                   </button>
@@ -522,7 +568,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 
             <div className="px-3 py-2 rounded-lg desk-card flex flex-col gap-2">
               <label className="flex flex-col gap-1">
-                <span className="text-[11px]">强调色 (--desk-accent)</span>
+                <span className="text-[11px]">{l('强调色 (--desk-accent)', 'Accent color (--desk-accent)')}</span>
                 <input
                   type="color"
                   value={scene.theme['--desk-accent'].startsWith('#') ? scene.theme['--desk-accent'] : '#0a84ff'}
@@ -533,7 +579,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 
               <label className="flex flex-col gap-1">
                 <div className="flex justify-between text-[11px]">
-                  <span>圆角半径 (--desk-radius)</span>
+                  <span>{l('圆角半径 (--desk-radius)', 'Corner radius (--desk-radius)')}</span>
                   <span className="tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
                     {scene.theme['--desk-radius']}
                   </span>
@@ -549,27 +595,27 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
             </div>
 
             <div className="flex flex-col gap-2">
-              <div className="desk-label">动态壁纸</div>
+              <div className="desk-label">{l('动态壁纸', 'Dynamic Wallpaper')}</div>
               <select
                 value={String(scene.wallpaperProps.style ?? 'neumorph')}
                 onChange={(e) => onUpdateWallpaperProps({ style: e.target.value })}
                 className="desk-field"
               >
                 <option value="neumorph" style={optionStyle}>
-                  新拟物浮雕 (Neumorph)
+                  {l('新拟物浮雕 (Neumorph)', 'Neumorph')}
                 </option>
                 <option value="aurora" style={optionStyle}>
-                  极光流动 (Aurora)
+                  {l('极光流动 (Aurora)', 'Aurora')}
                 </option>
                 <option value="mesh" style={optionStyle}>
-                  柔和渐变 (Mesh)
+                  {l('柔和渐变 (Mesh)', 'Mesh')}
                 </option>
                 <option value="solid" style={optionStyle}>
-                  纯净底色 (Solid)
+                  {l('纯净底色 (Solid)', 'Solid')}
                 </option>
               </select>
               <div className="px-3 py-1.5 rounded-lg desk-card flex flex-col">
-                <Row label="常显背景微网格">
+                <Row label={l('常显背景微网格', 'Always show subtle grid')}>
                   <input
                     type="checkbox"
                     checked={Boolean(scene.wallpaperProps.showGridLines)}
@@ -577,7 +623,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                   />
                 </Row>
                 <div className="h-px my-1" style={{ background: 'var(--desk-separator)' }} />
-                <Row label="极光缓慢漂移（关闭可降低 GPU 占用）">
+                <Row label={l('极光缓慢漂移（关闭可降低 GPU 占用）', 'Slow aurora drift (disable to reduce GPU usage)')}>
                   <input
                     type="checkbox"
                     checked={scene.wallpaperProps.motion !== false}
@@ -593,7 +639,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
           <div className="flex flex-col gap-3">
             {!selectedPlugin || !selectedNode ? (
               <div className="text-[11px] text-center py-6" style={{ color: 'var(--desk-text-secondary)' }}>
-                请先选中一个挂件
+                {l('请先选中一个挂件', 'Select a widget first')}
               </div>
             ) : (
               <>
@@ -605,31 +651,37 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                     <span
                       className={`desk-chip shrink-0 ${selectedPlugin.manifest.buildMode === 'prebuilt-bundle' ? 'desk-chip-accent' : ''}`}
                     >
-                      {selectedPlugin.manifest.buildMode === 'prebuilt-bundle' ? '预构建 Bundle' : '源码 JIT'}
+                      {selectedPlugin.manifest.buildMode === 'prebuilt-bundle'
+                        ? l('预构建 Bundle', 'Prebuilt Bundle')
+                        : l('源码 JIT', 'Source JIT')}
                     </span>
                   </div>
                   <div>
-                    <strong>版本:</strong> v{selectedPlugin.manifest.version} · Tier {selectedPlugin.manifest.tier}
+                    <strong>{l('版本:', 'Version:')}</strong> v{selectedPlugin.manifest.version} · Tier{' '}
+                    {selectedPlugin.manifest.tier}
                   </div>
                   {selectedPlugin.manifest.engines && (
                     <div>
-                      <strong>兼容宿主:</strong> {selectedPlugin.manifest.engines.superagent} (SDK v
+                      <strong>{l('兼容宿主:', 'Host:')}</strong> {selectedPlugin.manifest.engines.superagent} (SDK v
                       {selectedPlugin.manifest.engines.sdkProtocol})
                     </div>
                   )}
                   <div>
-                    <strong>坐标:</strong> x={Math.round(selectedNode.x)}, y={Math.round(selectedNode.y)},{' '}
-                    {Math.round(selectedNode.w)}×{Math.round(selectedNode.h)}
+                    <strong>{l('坐标:', 'Bounds:')}</strong> x={Math.round(selectedNode.x)}, y=
+                    {Math.round(selectedNode.y)}, {Math.round(selectedNode.w)}×{Math.round(selectedNode.h)}
                   </div>
                   <div>
-                    <strong>来源:</strong> {selectedPlugin.source === 'builtin' ? '官方内置' : 'AI / 动态插件'}
+                    <strong>{l('来源:', 'Source:')}</strong>{' '}
+                    {selectedPlugin.source === 'builtin'
+                      ? l('官方内置', 'Built-in')
+                      : l('AI / 动态插件', 'AI / Dynamic')}
                   </div>
                 </div>
 
                 {selectedPlugin.manifest.bundledDependencies &&
                   Object.keys(selectedPlugin.manifest.bundledDependencies).length > 0 && (
                     <div>
-                      <div className="desk-label mb-1.5">已预打包依赖</div>
+                      <div className="desk-label mb-1.5">{l('已预打包依赖', 'Bundled Dependencies')}</div>
                       <div className="p-2 rounded-lg desk-card font-mono text-[10px] flex flex-col gap-0.5">
                         {Object.entries(selectedPlugin.manifest.bundledDependencies).map(([dep, ver]) => (
                           <div key={dep} className="flex justify-between gap-2">
@@ -646,7 +698,9 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                 {selectedPlugin.manifest.requires &&
                   Object.keys(selectedPlugin.manifest.requires).length > 0 && (
                     <div>
-                      <div className="desk-label mb-1.5">前置能力 / 插件依赖</div>
+                      <div className="desk-label mb-1.5">
+                        {l('前置能力 / 插件依赖', 'Required Capabilities / Plugins')}
+                      </div>
                       <div className="flex flex-wrap gap-1 font-mono text-[10px]">
                         {Object.entries(selectedPlugin.manifest.requires).map(([k, v]) => (
                           <span key={k} className="desk-chip">
@@ -658,16 +712,16 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                   )}
 
                 <div>
-                  <div className="desk-label mb-1.5">权限声明</div>
+                  <div className="desk-label mb-1.5">{l('权限声明', 'Permissions')}</div>
                   {selectedPlugin.manifest.permissions.length === 0 ? (
                     <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      无敏感权限需求（纯界面沙箱）
+                      {l('无敏感权限需求（纯界面沙箱）', 'No sensitive permissions required (UI-only sandbox)')}
                     </div>
                   ) : (
                     <div className="flex flex-wrap gap-1">
                       {selectedPlugin.manifest.permissions.map((perm) => (
                         <span key={perm} className="desk-chip desk-chip-warning">
-                          {PERMISSION_LABELS[perm] ?? perm}
+                          {getPermissionLabel(perm, locale)}
                         </span>
                       ))}
                     </div>
@@ -676,10 +730,10 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
 
                 <div className="flex gap-2">
                   <button onClick={handleExportDeskp} className="desk-btn desk-pressable flex-1">
-                    <Download size={12} /> 导出 .deskp
+                    <Download size={12} /> {l('导出 .deskp', 'Export .deskp')}
                   </button>
                   <button onClick={handleImportDeskp} className="desk-btn desk-pressable flex-1">
-                    <Upload size={12} /> 导入 .deskp
+                    <Upload size={12} /> {l('导入 .deskp', 'Import .deskp')}
                   </button>
                 </div>
 

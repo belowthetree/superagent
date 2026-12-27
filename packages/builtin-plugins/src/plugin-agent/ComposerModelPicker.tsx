@@ -18,6 +18,7 @@ import {
   type ProviderModelOption,
   type ProviderModelsResponse,
 } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 export interface ComposerTarget {
   providerKind: 'llm' | 'acp'
@@ -91,10 +92,13 @@ function sortAcpRuntimes(
   })
 }
 
-function formatSourceLabel(source?: ProviderModelsResponse['source']): string {
+function formatSourceLabel(
+  source: ProviderModelsResponse['source'] | undefined,
+  catalogLabel: string
+): string {
   if (source === 'endpoint') return 'API'
   if (source === 'acp') return 'ACP'
-  return '目录'
+  return catalogLabel
 }
 
 export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
@@ -108,6 +112,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
   onOpenChange,
   disabled = false,
 }) => {
+  const { l } = useI18n()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [activeRailKey, setActiveRailKey] = useState<RailKey>(
@@ -255,9 +260,9 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
   const triggerMeta = useMemo(() => {
     if (!hasAnyEnabled) {
       return {
-        providerLabel: '未启用提供商',
-        display: '未启用提供商',
-        title: '请前往设置启用或添加提供商',
+        providerLabel: l('未启用提供商', 'No provider enabled'),
+        display: l('未启用提供商', 'No provider enabled'),
+        title: l('请前往设置启用或添加提供商', 'Open Settings to enable or add a provider'),
       }
     }
     if (value.providerKind === 'acp') {
@@ -286,7 +291,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       display: modelId ? `${provLabel} · ${modelId}` : provLabel,
       title: modelId ? `${provLabel} · ${modelId}` : provLabel,
     }
-  }, [hasAnyEnabled, enabledProviders, enabledAcp, providers, value])
+  }, [hasAnyEnabled, enabledProviders, enabledAcp, providers, value, modelsCache, l])
 
   const activeParsed = parseRailKey(activeRailKey)
   const activeLlm =
@@ -313,13 +318,13 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         models:
           cached?.models && cached.models.length > 0
             ? cached.models
-            : [{ id: 'default', label: '默认模型（跟随智能体）' }],
+            : [{ id: 'default', label: l('默认模型（跟随智能体）', 'Default model (follow agent)') }],
         source: cached?.source ?? 'catalog',
         error: cached?.error,
       }
     }
     return cached ?? { models: [], source: 'catalog' }
-  }, [modelsCache, activeRailKey, activeLlm, activeAcp])
+  }, [modelsCache, activeRailKey, activeLlm, activeAcp, l])
 
   const isLoadingActive = Boolean(loadingKeys[activeRailKey])
 
@@ -358,7 +363,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       const list =
         modelsCache[key]?.models && modelsCache[key].models.length > 0
           ? modelsCache[key].models
-          : [{ id: 'default', label: '默认模型（跟随智能体）' }]
+          : [{ id: 'default', label: l('默认模型（跟随智能体）', 'Default model (follow agent)') }]
       for (const m of list) {
         const label = m.label || m.id
         const haystack = `${provLabel} ${a.id} ${m.id} ${label} acp`.toLowerCase()
@@ -377,7 +382,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     }
 
     return rows
-  }, [query, enabledProviders, enabledAcp, modelsCache])
+  }, [query, enabledProviders, enabledAcp, modelsCache, l])
 
   const llmSearchRows = useMemo(() => searchRows.filter((r) => r.group === 'llm'), [searchRows])
   const acpSearchRows = useMemo(() => searchRows.filter((r) => r.group === 'acp'), [searchRows])
@@ -420,7 +425,9 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         disabled={disabled}
         onClick={() => setOpenState(!open)}
         title={triggerMeta.title}
-        aria-label={`选择提供商与模型：${triggerMeta.title}`}
+        aria-label={l('选择提供商与模型：{title}', 'Select provider and model: {title}', {
+          title: triggerMeta.title,
+        })}
         aria-expanded={open}
         className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] max-w-[260px] min-w-0 cursor-pointer transition-colors disabled:opacity-50"
         style={{
@@ -468,7 +475,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleSearchKeyDown}
-              placeholder="搜索提供商或模型..."
+              placeholder={l('搜索提供商或模型...', 'Search providers or models...')}
               className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[12px]"
               style={{ color: 'var(--desk-text-primary)' }}
             />
@@ -480,7 +487,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                   requestAnimationFrame(() => searchInputRef.current?.focus())
                 }}
                 className="p-0.5 rounded opacity-60 hover:opacity-100 cursor-pointer"
-                aria-label="清空搜索"
+                aria-label={l('清空搜索', 'Clear search')}
               >
                 <X size={12} />
               </button>
@@ -491,9 +498,14 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           {!hasAnyEnabled ? (
             <div className="flex-1 flex flex-col items-center justify-center gap-2.5 p-6 text-center">
               <Cpu size={22} style={{ color: 'var(--desk-text-secondary)' }} />
-              <div className="text-[12.5px] font-medium">暂无已启用的提供商</div>
+              <div className="text-[12.5px] font-medium">
+                {l('暂无已启用的提供商', 'No enabled providers')}
+              </div>
               <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                请在设置中开启 ACP 智能体，或通过「添加自定义提供商」添加模型 API
+                {l(
+                  '请在设置中开启 ACP 智能体，或通过「添加自定义提供商」添加模型 API',
+                  'Enable an ACP agent in Settings or add a model API via "Add Custom Provider"'
+                )}
               </div>
               {onOpenSettings && (
                 <button
@@ -504,7 +516,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                   }}
                   className="desk-btn desk-btn-sm desk-btn-primary desk-pressable mt-1"
                 >
-                  <Settings size={11} /> 前往设置
+                  <Settings size={11} /> {l('前往设置', 'Open Settings')}
                 </button>
               )}
             </div>
@@ -515,7 +527,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                   className="h-full flex items-center justify-center text-[12px]"
                   style={{ color: 'var(--desk-text-secondary)' }}
                 >
-                  未找到匹配的提供商或模型
+                  {l('未找到匹配的提供商或模型', 'No matching providers or models')}
                 </div>
               ) : (
                 <>
@@ -525,7 +537,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                         className="px-2.5 py-1 text-[10.5px] font-medium"
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
-                        模型 API 提供商
+                        {l('模型 API 提供商', 'Model API Providers')}
                       </div>
                       {llmSearchRows.map((row) => {
                         const idx = orderedSearchRows.indexOf(row)
@@ -572,7 +584,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                         className="px-2.5 py-1 text-[10.5px] font-medium"
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
-                        本地 ACP 智能体
+                        {l('本地 ACP 智能体', 'Local ACP Agents')}
                       </div>
                       {acpSearchRows.map((row) => {
                         const idx = orderedSearchRows.indexOf(row)
@@ -697,7 +709,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                       {activeLlm?.label || activeAcp?.config.label || activeParsed.id}
                     </span>
                     <span className="desk-chip shrink-0">
-                      {formatSourceLabel(activeEntry.source)}
+                      {formatSourceLabel(activeEntry.source, l('目录', 'Catalog'))}
                     </span>
                   </div>
                   <button
@@ -705,8 +717,8 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                     disabled={isLoadingActive}
                     onClick={() => void fetchModelsFor(activeParsed.kind, activeParsed.id, true)}
                     className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
-                    title="刷新模型列表"
-                    aria-label="刷新模型列表"
+                    title={l('刷新模型列表', 'Refresh models')}
+                    aria-label={l('刷新模型列表', 'Refresh models')}
                   >
                     {isLoadingActive ? (
                       <Loader2 size={12} className="animate-spin" />
@@ -723,7 +735,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
                         <Loader2 size={14} className="animate-spin" />
-                        <span>正在加载模型...</span>
+                        <span>{l('正在加载模型...', 'Loading models...')}</span>
                       </div>
                     )}
 
@@ -798,7 +810,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                         className="h-full flex items-center justify-center text-[11.5px]"
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
-                        暂无可用模型
+                        {l('暂无可用模型', 'No available models')}
                       </div>
                     )}
                   </div>

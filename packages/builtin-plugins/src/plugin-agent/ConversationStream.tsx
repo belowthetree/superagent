@@ -28,12 +28,15 @@ import {
   type AgentSessionMessage,
   type AgentToolCallRecord,
   type ToolCallKind,
+  type Translator,
 } from '@superagent/shared'
+import { useI18n } from '../i18n'
 import {
   buildConversationTurns,
   formatToolCallDisplay,
   summarizeWorkBlocks,
   type ConversationTurn,
+  type WorkBlocksSummary,
 } from './conversation-model'
 import { MarkdownMessage } from './MarkdownMessage'
 import { ToolCallDetailsView } from './ToolCallDetailsView'
@@ -75,16 +78,56 @@ export interface ConversationStreamProps {
   scrollEndRef?: React.RefObject<HTMLDivElement | null>
 }
 
-function formatShortTime(ts: number): string {
-  try {
-    return new Date(ts).toLocaleTimeString('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    })
-  } catch {
-    return ''
+function localizeToolKindLabel(
+  kind: ToolCallKind,
+  fallbackName: string,
+  l: Translator['l']
+): string {
+  switch (kind) {
+    case 'execute':
+      return 'Shell'
+    case 'read':
+      return l('读取', 'Read')
+    case 'edit':
+      return l('编辑', 'Edit')
+    case 'delete':
+      return l('删除', 'Delete')
+    case 'search':
+      return l('搜索', 'Search')
+    case 'fetch':
+      return l('抓取', 'Fetch')
+    case 'think':
+      return l('思考', 'Think')
+    case 'todo':
+      return l('任务清单', 'Task List')
+    case 'plan':
+      return l('执行计划', 'Execution Plan')
+    case 'other':
+    default:
+      return fallbackName
   }
+}
+
+function formatWorkSummaryLabel(summary: WorkBlocksSummary, isZh: boolean): string {
+  if (isZh) return summary.label
+  const parts: string[] = []
+  if (summary.editedFileCount > 0) {
+    parts.push(`edited ${summary.editedFileCount} file${summary.editedFileCount === 1 ? '' : 's'}`)
+  }
+  if (summary.commandCount > 0) {
+    parts.push(`ran ${summary.commandCount} command${summary.commandCount === 1 ? '' : 's'}`)
+  }
+  if (summary.readFileCount > 0) {
+    parts.push(`read ${summary.readFileCount} file${summary.readFileCount === 1 ? '' : 's'}`)
+  }
+  if (summary.searchCount > 0) {
+    parts.push(`searched ${summary.searchCount} time${summary.searchCount === 1 ? '' : 's'}`)
+  }
+  if (summary.otherToolCount > 0) {
+    parts.push(`called ${summary.otherToolCount} tool${summary.otherToolCount === 1 ? '' : 's'}`)
+  }
+  if (parts.length > 0) return parts.join(', ')
+  return summary.thoughtCount > 0 ? 'Thought process' : 'Details'
 }
 
 function renderKindIcon(kind: ToolCallKind, color: string) {
@@ -135,7 +178,9 @@ const CopyIconButton: React.FC<{
   label?: string
   buttonText?: string
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ text, label = '复制回复', buttonText, onCopyText }) => {
+}> = ({ text, label, buttonText, onCopyText }) => {
+  const { l, t } = useI18n()
+  const resolvedLabel = label ?? l('复制回复', 'Copy reply')
   const [copied, setCopied] = useState(false)
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -183,11 +228,11 @@ const CopyIconButton: React.FC<{
       onClick={onCopy}
       className="select-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--desk-bg-hover)]"
       style={{ color: copied ? 'var(--desk-success)' : 'var(--desk-text-secondary)' }}
-      title={copied ? '已复制' : label}
-      aria-label={label}
+      title={copied ? t('common.copied') : resolvedLabel}
+      aria-label={resolvedLabel}
     >
       {copied ? <Check size={12} style={{ color: 'var(--desk-success)' }} /> : <Copy size={12} />}
-      {(copied || buttonText) && <span>{copied ? '已复制' : buttonText}</span>}
+      {(copied || buttonText) && <span>{copied ? t('common.copied') : buttonText}</span>}
     </button>
   )
 }
@@ -288,6 +333,7 @@ const ToolCallRow: React.FC<{
   defaultExpanded?: boolean
   onCopyText?: (text: string) => Promise<void> | void
 }> = ({ call, cwd, defaultExpanded = false, onCopyText }) => {
+  const { l } = useI18n()
   const display = useMemo(() => formatToolCallDisplay(call, cwd), [call, cwd])
   const isStructuredChecklist = display.kind === 'todo' || display.kind === 'plan'
   const isRunning = call.status === 'running' || call.status === 'pending'
@@ -306,21 +352,21 @@ const ToolCallRow: React.FC<{
         ? `${call.durationMs}ms`
         : ''
       : call.status === 'waiting-approval'
-        ? '待审批'
+        ? l('待审批', 'Awaiting approval')
         : call.status === 'running'
-          ? '执行中'
+          ? l('执行中', 'Running')
           : call.status === 'denied'
-            ? '已拒绝'
+            ? l('已拒绝', 'Denied')
             : call.status === 'cancelled'
-              ? '已取消'
+              ? l('已取消', 'Cancelled')
               : call.status === 'error'
-                ? '失败'
-                : '准备中'
+                ? l('失败', 'Failed')
+                : l('准备中', 'Pending')
 
   return (
     <ExpandableBadge
       icon={renderKindIcon(display.kind, iconColor)}
-      label={display.displayName}
+      label={localizeToolKindLabel(display.kind, display.displayName, l)}
       secondaryLabel={display.summary}
       trailing={statusText || undefined}
       expanded={expanded}
@@ -334,6 +380,7 @@ const ToolCallRow: React.FC<{
 }
 
 const ThoughtRow: React.FC<{ text: string; active?: boolean }> = ({ text, active = false }) => {
+  const { l } = useI18n()
   const [manualOpen, setManualOpen] = useState<boolean | null>(null)
   const expanded = manualOpen ?? active
   const preview = useMemo(() => (expanded ? undefined : firstLinePreview(text)), [expanded, text])
@@ -343,7 +390,7 @@ const ThoughtRow: React.FC<{ text: string; active?: boolean }> = ({ text, active
   return (
     <ExpandableBadge
       icon={<Brain size={12} />}
-      label="思考过程"
+      label={l('思考过程', 'Thought Process')}
       secondaryLabel={preview}
       expanded={expanded}
       isLoading={active}
@@ -367,6 +414,7 @@ const ThoughtRow: React.FC<{ text: string; active?: boolean }> = ({ text, active
 }
 
 const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
+  const { l } = useI18n()
   const [open, setOpen] = useState(false)
   return (
     <div className="my-1 w-full min-w-0 max-w-full">
@@ -377,7 +425,11 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
         style={{ color: 'var(--desk-text-secondary)' }}
       >
         <span className="flex-1 h-px" style={{ background: 'var(--desk-separator)' }} />
-        <span>{open ? '收起历史摘要检查点' : '已自动压缩较早对话（点击查看摘要）'}</span>
+        <span>
+          {open
+            ? l('收起历史摘要检查点', 'Hide summary checkpoint')
+            : l('已自动压缩较早对话（点击查看摘要）', 'Earlier messages compacted (click to view summary)')}
+        </span>
         <span className="flex-1 h-px" style={{ background: 'var(--desk-separator)' }} />
       </button>
       {open && (
@@ -435,7 +487,15 @@ const TurnView: React.FC<{
   cwd?: string
   onCopyText?: (text: string) => Promise<void> | void
 }> = ({ turn, cwd, onCopyText }) => {
+  const { l, t, isZh, formatTime } = useI18n()
   const [workExpanded, setWorkExpanded] = useState(false)
+  const formatShortTime = (ts: number) => {
+    try {
+      return formatTime(ts, { hour: '2-digit', minute: '2-digit', hour12: false })
+    } catch {
+      return ''
+    }
+  }
   const hasWork = turn.workBlocks.length > 0
   const hasFinal = turn.finalReplyBlocks.length > 0
   const workSummary = useMemo(
@@ -452,14 +512,20 @@ const TurnView: React.FC<{
             className="select-none flex items-center gap-1.5"
             style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
           >
-            <span>你</span>
+            <span>{l('你', 'You')}</span>
             {userMsg.provenance && userMsg.provenance.senderKind !== 'user' && (
               <span className="desk-chip h-4 px-1.5 text-[9.5px]">
                 {userMsg.provenance.senderKind === 'router'
-                  ? `来自路由 · ${userMsg.provenance.senderLabel || userMsg.provenance.senderId}`
+                  ? l('来自路由 · {sender}', 'From router · {sender}', {
+                      sender: userMsg.provenance.senderLabel || userMsg.provenance.senderId,
+                    })
                   : userMsg.provenance.senderKind === 'trigger'
-                    ? `来自触发器 · ${userMsg.provenance.senderLabel || userMsg.provenance.senderId}`
-                    : `来自插件 · ${userMsg.provenance.senderLabel || userMsg.provenance.senderId}`}
+                    ? l('来自触发器 · {sender}', 'From trigger · {sender}', {
+                        sender: userMsg.provenance.senderLabel || userMsg.provenance.senderId,
+                      })
+                    : l('来自插件 · {sender}', 'From plugin · {sender}', {
+                        sender: userMsg.provenance.senderLabel || userMsg.provenance.senderId,
+                      })}
               </span>
             )}
             <span>{formatShortTime(userMsg.createdAt)}</span>
@@ -481,8 +547,8 @@ const TurnView: React.FC<{
             >
               <CopyIconButton
                 text={userMsg.content}
-                label="复制用户消息"
-                buttonText="复制"
+                label={l('复制用户消息', 'Copy user message')}
+                buttonText={t('common.copy')}
                 onCopyText={onCopyText}
               />
             </div>
@@ -496,7 +562,7 @@ const TurnView: React.FC<{
           {hasWork && hasFinal && workSummary && (
             <ExpandableBadge
               icon={<ListChecks size={12} />}
-              label={workSummary.label}
+              label={formatWorkSummaryLabel(workSummary, isZh)}
               expanded={workExpanded}
               onToggle={() => setWorkExpanded((v) => !v)}
             >
@@ -533,8 +599,8 @@ const TurnView: React.FC<{
                   {turn.copyText.trim().length > 0 && (
                     <CopyIconButton
                       text={turn.copyText}
-                      label="复制最终回复"
-                      buttonText="复制"
+                      label={l('复制最终回复', 'Copy final reply')}
+                      buttonText={t('common.copy')}
                       onCopyText={onCopyText}
                     />
                   )}
@@ -543,7 +609,7 @@ const TurnView: React.FC<{
                       <span>
                         {turn.assistantMeta.model
                           ? formatAcpModelDisplay(turn.assistantMeta.model)
-                          : turn.assistantMeta.runtimeId || '智体'}
+                          : turn.assistantMeta.runtimeId || l('智体', 'Agent')}
                       </span>
                       <span>·</span>
                       <span>{formatShortTime(turn.assistantMeta.createdAt)}</span>
@@ -570,6 +636,7 @@ const LiveDraftView: React.FC<{
   cwd?: string
   onCopyText?: (text: string) => Promise<void> | void
 }> = ({ draft, cwd, onCopyText }) => {
+  const { l } = useI18n()
   const lastIdx = draft.blocks.length - 1
   return (
     <div className="w-full min-w-0 max-w-full flex flex-col gap-1.5">
@@ -584,7 +651,11 @@ const LiveDraftView: React.FC<{
         style={{ color: 'var(--desk-accent)' }}
       >
         <Loader2 size={11} className="animate-spin shrink-0" />
-        <span>{draft.runtimeId} 正在输出...</span>
+        <span>
+          {l('{runtimeId} 正在输出...', '{runtimeId} is responding...', {
+            runtimeId: draft.runtimeId,
+          })}
+        </span>
         <LiveElapsed startedAt={draft.startedAt} />
       </div>
     </div>
@@ -597,7 +668,16 @@ const ErrorRow: React.FC<{
   onRetryPrompt?: (prompt: string) => void
   onCopyText?: (text: string) => Promise<void> | void
   onFallbackToBuiltin: () => void
-}> = ({ msg, retryPrompt, onRetryPrompt, onCopyText, onFallbackToBuiltin }) => (
+}> = ({ msg, retryPrompt, onRetryPrompt, onCopyText, onFallbackToBuiltin }) => {
+  const { l, t, formatTime } = useI18n()
+  const formatShortTime = (ts: number) => {
+    try {
+      return formatTime(ts, { hour: '2-digit', minute: '2-digit', hour12: false })
+    } catch {
+      return ''
+    }
+  }
+  return (
   <div
     className="p-3 rounded-xl flex flex-col gap-2 min-w-0 max-w-full"
     style={{
@@ -628,8 +708,8 @@ const ErrorRow: React.FC<{
       <div className="flex items-center gap-1.5">
         <CopyIconButton
           text={msg.content}
-          label="复制错误"
-          buttonText="复制错误"
+          label={l('复制错误', 'Copy error')}
+          buttonText={l('复制错误', 'Copy error')}
           onCopyText={onCopyText}
         />
         {retryPrompt && onRetryPrompt && (
@@ -639,7 +719,7 @@ const ErrorRow: React.FC<{
             className="desk-btn desk-btn-sm desk-pressable inline-flex items-center gap-1"
           >
             <RotateCcw size={11} />
-            <span>重试</span>
+            <span>{t('common.retry')}</span>
           </button>
         )}
         {msg.fallbackRuntimeId === 'builtin' && (
@@ -648,24 +728,34 @@ const ErrorRow: React.FC<{
             onClick={onFallbackToBuiltin}
             className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
           >
-            切回内置智体 (builtin)
+            {l('切回内置智体 (builtin)', 'Switch back to built-in agent (builtin)')}
           </button>
         )}
       </div>
     </div>
   </div>
-)
+  )
+}
 
 const PendingUserBubble: React.FC<{
   pending: PendingUserMessage
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ pending, onCopyText }) => (
+}> = ({ pending, onCopyText }) => {
+  const { l, t, formatTime } = useI18n()
+  const formatShortTime = (ts: number) => {
+    try {
+      return formatTime(ts, { hour: '2-digit', minute: '2-digit', hour12: false })
+    } catch {
+      return ''
+    }
+  }
+  return (
   <div className="w-full min-w-0 max-w-full flex flex-col items-end gap-1 opacity-90">
     <div
       className="select-none flex items-center gap-1.5"
       style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
     >
-      <span>你</span>
+      <span>{l('你', 'You')}</span>
       <span>{formatShortTime(pending.createdAt)}</span>
     </div>
     <div
@@ -684,13 +774,14 @@ const PendingUserBubble: React.FC<{
     >
       <CopyIconButton
         text={pending.content}
-        label="复制用户消息"
-        buttonText="复制"
+        label={l('复制用户消息', 'Copy user message')}
+        buttonText={t('common.copy')}
         onCopyText={onCopyText}
       />
     </div>
   </div>
-)
+  )
+}
 
 export const ConversationStream: React.FC<ConversationStreamProps> = ({
   activeSessionId,
@@ -707,6 +798,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
   onFallbackToBuiltin,
   scrollEndRef,
 }) => {
+  const { l } = useI18n()
   const entries = useMemo(() => buildConversationTurns(messages), [messages])
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const isAtBottomRef = useRef(true)
@@ -785,9 +877,14 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
                 <Sparkles size={20} />
               </div>
               <div>
-                <div className="text-[14px] font-semibold">统一桌面智体</div>
+                <div className="text-[14px] font-semibold">
+                  {l('统一桌面智体', 'Unified Desktop Agent')}
+                </div>
                 <div className="text-[11.5px] mt-1" style={{ color: 'var(--desk-text-secondary)' }}>
-                  对话操控窗口与主题、生成/魔改/修复桌面挂件、调用 MCP 工具，关闭窗口仍可在后台续跑
+                  {l(
+                    '对话操控窗口与主题、生成/魔改/修复桌面挂件、调用 MCP 工具，关闭窗口仍可在后台续跑',
+                    'Control windows and themes, build or repair desktop widgets, and invoke MCP tools — keeps running in the background when closed'
+                  )}
                 </div>
               </div>
               <div className="flex flex-wrap justify-center gap-2 max-w-[560px]">
@@ -850,8 +947,8 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
                     type="button"
                     onClick={onDismissError}
                     className="select-none shrink-0 p-0.5 rounded opacity-70 hover:opacity-100 cursor-pointer"
-                    aria-label="关闭错误提示"
-                    title="关闭错误提示"
+                    aria-label={l('关闭错误提示', 'Dismiss error')}
+                    title={l('关闭错误提示', 'Dismiss error')}
                   >
                     <X size={13} />
                   </button>
@@ -860,8 +957,8 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
               <div className="select-none flex items-center justify-end gap-1.5 pl-6">
                 <CopyIconButton
                   text={errorBanner.message}
-                  label="复制错误"
-                  buttonText="复制错误"
+                  label={l('复制错误', 'Copy error')}
+                  buttonText={l('复制错误', 'Copy error')}
                   onCopyText={onCopyText}
                 />
                 {errorBanner.fallbackRuntimeId === 'builtin' && (
@@ -870,7 +967,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
                     onClick={onFallbackToBuiltin}
                     className="desk-btn desk-btn-sm desk-btn-primary shrink-0 desk-pressable"
                   >
-                    切回内置智体 (builtin)
+                    {l('切回内置智体 (builtin)', 'Switch back to built-in agent (builtin)')}
                   </button>
                 )}
               </div>
@@ -884,7 +981,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
         <button
           type="button"
           onClick={() => scrollToBottom('smooth')}
-          aria-label="回到底部"
+          aria-label={l('回到底部', 'Scroll to bottom')}
           className="select-none absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer desk-surface-solid desk-pressable"
           style={{
             zIndex: 20,
@@ -899,7 +996,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
             />
           )}
           <ArrowDown size={12} />
-          <span>回到底部</span>
+          <span>{l('回到底部', 'Scroll to bottom')}</span>
         </button>
       )}
     </div>

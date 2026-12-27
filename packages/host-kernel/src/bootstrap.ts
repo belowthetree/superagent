@@ -25,10 +25,13 @@ import {
   HOST_SDK_PROTOCOL_VERSION,
   THEME_PRESETS,
   computeDisplayWorkAreaPx,
+  createTranslator,
+  detectRuntimeSystemLocale,
   isDarkThemePreset,
   isDisplayManaged,
   normalizeAppearanceConfig,
   resolveDisplayTopbarMode,
+  resolveEffectiveLocale,
   resolveThemePresetForMode,
   type ActiveOverlayTarget,
   type AgentOverlayContext,
@@ -43,8 +46,10 @@ import {
   type RecoverySnapshot,
   type SecondaryTopbarMode,
   type SimpleRect,
+  type SupportedLocale,
   type TaskbarMode,
   type ThemeTokens,
+  type Translator,
 } from '@superagent/shared'
 import { registerBuiltinHostPlugins } from '@superagent/builtin-plugins/host'
 import { IpcGatewayService } from './services/ipc-gateway'
@@ -1537,7 +1542,7 @@ function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
     focusable: true,
     show: false,
     hasShadow: false,
-    title: 'superagent Explorer',
+    title: getHostTranslator().t('window.fileExplorer'),
     webPreferences: {
       preload: shellPreloadPath,
       contextIsolation: true,
@@ -2030,6 +2035,44 @@ function initializeDisplayShells(): void {
   hostCtx?.get('edgeDock')?.reconcile()
 }
 
+function getHostSystemLocale(): string {
+  try {
+    const preferred = app.getPreferredSystemLanguages?.()
+    if (Array.isArray(preferred) && preferred[0]?.trim()) return preferred[0].trim()
+  } catch {
+    // ignore
+  }
+  try {
+    const loc = app.getLocale?.()
+    if (typeof loc === 'string' && loc.trim()) return loc.trim()
+  } catch {
+    // ignore
+  }
+  return detectRuntimeSystemLocale()
+}
+
+function getEffectiveLocale(): SupportedLocale {
+  return resolveEffectiveLocale(currentAppearance.locale, getHostSystemLocale())
+}
+
+function getHostTranslator(): Translator {
+  return createTranslator(getEffectiveLocale())
+}
+
+function syncLocalizedWindowTitles(): void {
+  const tr = getHostTranslator()
+  tray?.setToolTip(tr.t('tray.tooltip'))
+  if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
+    agentSettingsWindow.setTitle(tr.t('window.agentSettings'))
+  }
+  if (explorerWindow && !explorerWindow.isDestroyed()) {
+    explorerWindow.setTitle(tr.t('window.fileExplorer'))
+  }
+  if (recoveryWindow && !recoveryWindow.isDestroyed()) {
+    recoveryWindow.setTitle(tr.t('window.recovery'))
+  }
+}
+
 function buildAppearanceState(): AppearanceState {
   const systemDark = Boolean(nativeTheme.shouldUseDarkColors)
   const effectiveTheme: 'light' | 'dark' =
@@ -2038,10 +2081,14 @@ function buildAppearanceState(): AppearanceState {
         ? 'dark'
         : 'light'
       : currentAppearance.themeMode
+  const systemLocale = getHostSystemLocale()
+  const effectiveLocale = resolveEffectiveLocale(currentAppearance.locale, systemLocale)
   return {
     ...currentAppearance,
     systemDark,
     effectiveTheme,
+    systemLocale,
+    effectiveLocale,
   }
 }
 
@@ -2129,7 +2176,7 @@ function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
     skipTaskbar: false,
     alwaysOnTop: false,
     show: false,
-    title: '智体设置',
+    title: getHostTranslator().t('window.agentSettings'),
     icon: appIconPath,
     backgroundColor: isDark ? '#1b1c22' : '#ffffff',
     webPreferences: {
@@ -2187,7 +2234,7 @@ function openRecoveryWindow(snapshot?: RecoverySnapshot): void {
   const win = new BrowserWindow({
     width: 720,
     height: 540,
-    title: 'superagent Recovery',
+    title: getHostTranslator().t('window.recovery'),
     icon: appIconPath,
     backgroundColor: '#0f172a',
     webPreferences: {
@@ -2932,6 +2979,10 @@ async function bootHostKernel(): Promise<Context> {
     if (patch?.themeMode !== undefined) {
       await applyAppearanceTheme(next, { persistScene: true, broadcastTheme: true })
     }
+    if (patch?.locale !== undefined) {
+      refreshTrayMenu()
+      syncLocalizedWindowTitles()
+    }
     const state = buildAppearanceState()
     gateway.broadcast('appearance:changed', state)
     return state
@@ -3266,58 +3317,59 @@ async function rebootHost(): Promise<void> {
 
 function refreshTrayMenu(): void {
   if (!tray) return
+  const tr = getHostTranslator()
   tray.setContextMenu(
     Menu.buildFromTemplate([
       {
-        label: '显示桌面 (Exit Panic)',
+        label: tr.t('tray.exitPanic'),
         click: () => exitPanicMode(),
       },
       {
-        label: '回到智体桌面 (Win+D)',
+        label: tr.t('tray.showDesktop'),
         click: () => {
           handleShowSuperagentDesktop()
         },
       },
       {
-        label: '呼出启动器搜索 (Alt+Space)',
+        label: tr.t('tray.launcher'),
         click: () => toggleOverlayView('launcher'),
       },
       {
-        label: '应用面板与窗口 Dock (Win)',
+        label: tr.t('tray.launchpad'),
         click: () => toggleOverlayView('launchpad'),
       },
       {
-        label: '桌面智体 (Alt+A)',
+        label: tr.t('tray.agent'),
         click: () => toggleOverlayView('agent'),
       },
       {
-        label: '文件浏览器 (Win+E)',
+        label: tr.t('tray.explorer'),
         visible:
           hasAnyDeckDisplay() &&
           isShellPluginEnabled('plugin-file-explorer'),
         click: () => toggleExplorerDeck(),
       },
       {
-        label: '智体设置 (外观 / 提供商 / ACP)',
+        label: tr.t('tray.agentSettings'),
         click: () => openAgentSettingsWindow(),
       },
       {
-        label: '编辑桌面布局 (Alt+E)',
+        label: tr.t('tray.editLayout'),
         click: () => broadcastToggleEditMode(),
       },
       { type: 'separator' },
       {
-        label: '恢复智能优先模式',
+        label: tr.t('tray.restoreSmartFirst'),
         visible: (hostCtx?.get('wm')?.getMode() ?? 'agent-deck') !== 'agent-deck',
         click: () => {
           void hostCtx?.get('wm')?.setMode('agent-deck')
         },
       },
       {
-        label: 'Windows 底栏模式',
+        label: tr.t('tray.taskbarMode'),
         submenu: [
           {
-            label: '沉浸隐藏底栏 (方案2 · 默认)',
+            label: tr.t('tray.taskbarImmersive'),
             type: 'radio',
             checked: taskbarMode === 'immersive',
             click: () => {
@@ -3325,7 +3377,7 @@ function refreshTrayMenu(): void {
             },
           },
           {
-            label: '底栏自动隐藏 (方案1)',
+            label: tr.t('tray.taskbarAutohide'),
             type: 'radio',
             checked: taskbarMode === 'autohide',
             click: () => {
@@ -3333,7 +3385,7 @@ function refreshTrayMenu(): void {
             },
           },
           {
-            label: '恢复原生底栏',
+            label: tr.t('tray.taskbarNative'),
             type: 'radio',
             checked: taskbarMode === 'native',
             click: () => {
@@ -3343,7 +3395,7 @@ function refreshTrayMenu(): void {
         ],
       },
       {
-        label: '窗口切换器 (Alt+Tab)',
+        label: tr.t('tray.switcher'),
         enabled: hostCtx?.get('wm')?.getMode() !== 'tiling' && Boolean(hostCtx?.get('switcher')),
         click: () => {
           if (hostCtx?.get('wm')?.getMode() === 'tiling') return
@@ -3351,7 +3403,7 @@ function refreshTrayMenu(): void {
         },
       },
       {
-        label: '切换 Alt+Tab 接管',
+        label: tr.t('tray.toggleAltTab'),
         click: () => {
           const osb = hostCtx?.get('osBridge')
           if (!osb) return
@@ -3359,7 +3411,7 @@ function refreshTrayMenu(): void {
         },
       },
       {
-        label: '挂载/脱离系统壁纸层',
+        label: tr.t('tray.toggleWallpaperLayer'),
         click: () => {
           const setLayerMode = hostCtx?.get('hostDeps')?.setDesktopLayerMode
           if (setLayerMode) {
@@ -3390,18 +3442,18 @@ function refreshTrayMenu(): void {
         },
       },
       {
-        label: '进程内热重启内核',
+        label: tr.t('tray.rebootHost'),
         click: () => {
           void rebootHost()
         },
       },
       {
-        label: '打开 Recovery 窗口',
+        label: tr.t('tray.openRecovery'),
         click: () => openRecoveryWindow(),
       },
       { type: 'separator' },
       {
-        label: '退出 superagent',
+        label: tr.t('tray.quit'),
         click: () => {
           isQuitting = true
           app.quit()
@@ -3420,7 +3472,7 @@ function createTray(): void {
   // 托盘图标按主显示器缩放取 16/24/32px，避免高分屏上被系统拉伸后发虚
   const traySize = Math.round(16 * (screen.getPrimaryDisplay().scaleFactor || 1))
   tray = new Tray(icon.resize({ width: traySize, height: traySize }))
-  tray.setToolTip('superagent Desktop Shell')
+  tray.setToolTip(getHostTranslator().t('tray.tooltip'))
   refreshTrayMenu()
 }
 

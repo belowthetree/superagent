@@ -21,6 +21,7 @@ import type {
   LlmProviderConfig,
   ThemePresetId,
 } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 export interface StatusBarPluginProps {
   editMode: boolean
@@ -54,13 +55,6 @@ export interface StatusBarPluginProps {
   onQuit?: () => void
 }
 
-const THEME_LABELS: Record<ThemePresetId, string> = {
-  'neumorph-light': '新拟物浅色',
-  'neumorph-dark': '新拟物深色',
-  'glass-dark': '扁平深色',
-  'glass-light': '扁平浅色',
-}
-
 /**
  * macOS 风格菜单栏：半透明材质、加粗应用名、左侧纯文本菜单、右侧无边框状态项。
  */
@@ -91,6 +85,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   onRebootHost,
   onQuit,
 }) => {
+  const { l, locale } = useI18n()
   const [clock, setClock] = useState(() => new Date())
 
   useEffect(() => {
@@ -98,15 +93,22 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
     return () => clearInterval(t)
   }, [])
 
-  const timeStr = clock.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const timeStr = clock.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
   const isLightTheme = themePreset === 'glass-light' || themePreset === 'neumorph-light'
+
+  const themeLabels: Record<ThemePresetId, string> = {
+    'neumorph-light': l('新拟物浅色', 'Neumorph Light'),
+    'neumorph-dark': l('新拟物深色', 'Neumorph Dark'),
+    'glass-dark': l('扁平深色', 'Flat Dark'),
+    'glass-light': l('扁平浅色', 'Flat Light'),
+  }
 
   const layerLabel =
     attachStatus.mode === 'bottom-lock'
-      ? '底层驻留'
+      ? l('底层驻留', 'Bottom-Lock')
       : attachStatus.attached
-        ? '壁纸层'
-        : '独立窗'
+        ? l('壁纸层', 'Wallpaper')
+        : l('独立窗', 'Standalone')
 
   const brand = (
     <>
@@ -141,7 +143,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             <button
               onClick={onShowDesktop}
               className="desk-menu-item desk-pressable"
-              title="回到智体桌面 / 还原窗口 (Win + D)"
+              title={l('回到智体桌面 / 还原窗口 (Win + D)', 'Show Agent Desktop / Restore Windows (Win + D)')}
             >
               {brand}
               {displayBadge && <span className="desk-chip shrink-0">{displayBadge}</span>}
@@ -155,23 +157,23 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           <button
             onClick={onOpenLauncher}
             className="desk-menu-item desk-pressable"
-            title="Spotlight 搜索 (Alt + Space)"
+            title={l('Spotlight 搜索 (Alt + Space)', 'Spotlight Search (Alt + Space)')}
           >
             <Search size={13} style={{ color: 'var(--desk-accent)' }} />
-            <span>搜索</span>
+            <span>{l('搜索', 'Search')}</span>
           </button>
           {agentStatus && (agentStatus.runningCount > 0 || agentStatus.waitingApprovalCount > 0) && (
             <button
               onClick={onOpenAgent}
               className="desk-menu-item desk-pressable"
-              title="打开桌面智体 (Alt + A)"
+              title={l('打开桌面智体 (Alt + A)', 'Open Desktop Agent (Alt + A)')}
             >
               {agentStatus.runningCount > 0 ? (
                 <Loader2 size={12} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
               ) : (
                 <Sparkles size={12} style={{ color: 'var(--desk-accent)' }} />
               )}
-              <span>智体</span>
+              <span>{l('智体', 'Agent')}</span>
               {agentStatus.waitingApprovalCount > 0 && (
                 <span
                   className="desk-chip tabular-nums"
@@ -208,7 +210,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           <button
             onClick={onShowDesktop}
             className="desk-menu-item desk-pressable"
-            title="回到智体桌面 / 还原窗口 (Win + D)"
+            title={l('回到智体桌面 / 还原窗口 (Win + D)', 'Show Agent Desktop / Restore Windows (Win + D)')}
           >
             {brand}
           </button>
@@ -221,10 +223,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         <button
           onClick={onOpenLauncher}
           className="desk-menu-item desk-pressable"
-          title="Spotlight 搜索 (Alt + Space) · Ctrl+Enter 与智体对话"
+          title={l('Spotlight 搜索 (Alt + Space) · Ctrl+Enter 与智体对话', 'Spotlight Search (Alt + Space) · Ctrl+Enter to chat with Agent')}
         >
           <Search size={13} style={{ color: 'var(--desk-accent)' }} />
-          <span>搜索</span>
+          <span>{l('搜索', 'Search')}</span>
           <kbd className="desk-kbd hidden lg:inline">Alt+Space</kbd>
         </button>
 
@@ -234,30 +236,35 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           className="desk-menu-item desk-pressable disabled:opacity-45"
           title={
             tilingActive
-              ? '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键、Win 键 Dock 或 Alt+Space 搜索）'
-              : '窗口切换器 (Alt + Tab)'
+              ? l(
+                  '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键、Win 键 Dock 或 Alt+Space 搜索）',
+                  'Alt+Tab switcher is disabled in tiling mode (use Win+Arrows, Win Launchpad Dock, or Alt+Space search)'
+                )
+              : l('窗口切换器 (Alt + Tab)', 'Window Switcher (Alt + Tab)')
           }
         >
           <Layers size={13} />
-          <span>窗口</span>
+          <span>{l('窗口', 'Windows')}</span>
         </button>
 
         <button
           onClick={onOpenAgent}
           className="desk-menu-item desk-pressable"
-          title="桌面智体 (Alt + A) · 关闭窗口后仍可在后台续跑"
+          title={l('桌面智体 (Alt + A) · 关闭窗口后仍可在后台续跑', 'Desktop Agent (Alt + A) · Keeps running in background when closed')}
         >
           {agentStatus && agentStatus.runningCount > 0 ? (
             <Loader2 size={13} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
           ) : (
             <Sparkles size={13} style={{ color: 'var(--desk-accent)' }} />
           )}
-          <span>智体</span>
+          <span>{l('智体', 'Agent')}</span>
           {agentStatus && agentStatus.waitingApprovalCount > 0 && (
             <span
               className="desk-chip tabular-nums"
               style={{ background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }}
-              title={`${agentStatus.waitingApprovalCount} 个工具调用待审批`}
+              title={l('{count} 个工具调用待审批', '{count} tool call(s) awaiting approval', {
+                count: agentStatus.waitingApprovalCount,
+              })}
             >
               {agentStatus.waitingApprovalCount}
             </span>
@@ -267,10 +274,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         <button
           onClick={onOpenAgentSettings}
           className="desk-menu-item desk-pressable"
-          title="智体设置（模型提供商与 ACP 智能体连接）"
+          title={l('智体设置（模型提供商与 ACP 智能体连接）', 'Agent Settings (Model providers & ACP agent connections)')}
         >
           <Settings size={13} />
-          <span className="hidden xl:inline">智体设置</span>
+          <span className="hidden xl:inline">{l('智体设置', 'Agent Settings')}</span>
         </button>
 
         {showExplorerButton && onToggleExplorer && (
@@ -280,12 +287,12 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             className="desk-menu-item desk-pressable"
             title={
               explorerOpen
-                ? '关闭独立文件浏览器牌堆 (Win + E)'
-                : '打开独立文件浏览器牌堆 (Win + E)'
+                ? l('关闭独立文件浏览器牌堆 (Win + E)', 'Close File Explorer deck (Win + E)')
+                : l('打开独立文件浏览器牌堆 (Win + E)', 'Open File Explorer deck (Win + E)')
             }
           >
             <FolderOpen size={13} style={{ color: explorerOpen ? 'var(--desk-accent)' : undefined }} />
-            <span>文件</span>
+            <span>{l('文件', 'Files')}</span>
           </button>
         )}
 
@@ -293,9 +300,9 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           onClick={onToggleEditMode}
           data-on={editMode}
           className="desk-menu-item desk-pressable"
-          title="进入/退出自由编辑态 (Alt + E)"
+          title={l('进入/退出自由编辑态 (Alt + E)', 'Enter / Exit Edit Mode (Alt + E)')}
         >
-          <span>{editMode ? '完成编辑' : '编辑桌面'}</span>
+          <span>{editMode ? l('完成编辑', 'Done') : l('编辑桌面', 'Edit')}</span>
         </button>
       </div>
 
@@ -304,10 +311,12 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         <button
           onClick={onCycleTheme}
           className="desk-menu-item desk-pressable"
-          title={`当前外观：${THEME_LABELS[themePreset]}（点击切换）`}
+          title={l('当前外观：{theme}（点击切换）', 'Current theme: {theme} (click to cycle)', {
+            theme: themeLabels[themePreset],
+          })}
         >
           {isLightTheme ? <Moon size={13} /> : <Sun size={13} />}
-          <span className="hidden lg:inline">{THEME_LABELS[themePreset]}</span>
+          <span className="hidden lg:inline">{themeLabels[themePreset]}</span>
         </button>
 
         <button
@@ -324,7 +333,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           <button
             onClick={onOpenSystemSettings}
             className="desk-menu-item desk-menu-icon desk-pressable"
-            title="打开 Windows 系统设置"
+            title={l('打开 Windows 系统设置', 'Open Windows Settings')}
           >
             <Settings size={13} />
           </button>
@@ -334,17 +343,24 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           onClick={onOpenHealth}
           className="desk-menu-item desk-pressable"
           style={{ color: brokenCount > 0 ? 'var(--desk-danger)' : undefined }}
-          title="查看沙箱进程监控与插件健康度"
+          title={l('查看沙箱进程监控与插件健康度', 'View sandbox process monitor and plugin health')}
         >
           <ShieldCheck size={13} />
-          <span>{brokenCount > 0 ? `${brokenCount} 熔断` : `${pluginCount} 插件`}</span>
+          <span>
+            {brokenCount > 0
+              ? l('{count} 熔断', '{count} tripped', { count: brokenCount })
+              : l('{count} 插件', '{count} plugins', { count: pluginCount })}
+          </span>
         </button>
 
         {activeLlm && (
           <div
             className="hidden lg:flex items-center gap-1.5 px-2 h-7"
             style={{ color: 'var(--desk-text-secondary)' }}
-            title={`当前 LLM 接缝: ${activeLlm.label} (${activeLlm.model})`}
+            title={l('当前 LLM 接缝: {label} ({model})', 'Active LLM seam: {label} ({model})', {
+              label: activeLlm.label,
+              model: activeLlm.model,
+            })}
           >
             <Cpu size={12} />
             <span className="text-[12px]">{activeLlm.provider}</span>
@@ -354,7 +370,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         <button
           onClick={onRebootHost}
           className="desk-menu-item desk-menu-icon desk-pressable"
-          title="进程内热重启 Cordis 微内核"
+          title={l('进程内热重启 Cordis 微内核', 'Hot-reboot Cordis microkernel in-process')}
         >
           <RotateCcw size={13} />
         </button>
@@ -366,10 +382,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             onClick={onQuit}
             className="desk-menu-item desk-pressable"
             style={{ color: 'var(--desk-danger)' }}
-            title="退出 superagent 并恢复系统设置"
+            title={l('退出 superagent 并恢复系统设置', 'Quit superagent and restore system settings')}
           >
             <Power size={13} />
-            <span>退出</span>
+            <span>{l('退出', 'Quit')}</span>
           </button>
         )}
       </div>

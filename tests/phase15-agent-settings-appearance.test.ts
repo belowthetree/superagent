@@ -42,24 +42,32 @@ function createMockRpc() {
 describe('Phase 15: Standalone Agent Settings Window & Appearance Settings', () => {
   it('normalizes appearance config edge cases safely', () => {
     expect(normalizeAppearanceConfig()).toEqual(DEFAULT_APPEARANCE_CONFIG)
-    expect(normalizeAppearanceConfig(null)).toEqual({ themeMode: 'light', fontSize: 13 })
+    expect(normalizeAppearanceConfig(null)).toEqual({
+      themeMode: 'light',
+      fontSize: 13,
+      locale: 'system',
+    })
     expect(
       normalizeAppearanceConfig({
         themeMode: 'invalid' as never,
         fontSize: Number.NaN,
+        locale: 'fr-FR' as never,
       })
     ).toEqual(DEFAULT_APPEARANCE_CONFIG)
-    expect(normalizeAppearanceConfig({ themeMode: 'dark', fontSize: 6 })).toEqual({
+    expect(normalizeAppearanceConfig({ themeMode: 'dark', fontSize: 6, locale: 'zh-Hans-CN' as never })).toEqual({
       themeMode: 'dark',
       fontSize: APPEARANCE_FONT_SIZE_MIN,
+      locale: 'zh-CN',
     })
-    expect(normalizeAppearanceConfig({ themeMode: 'system', fontSize: 99 })).toEqual({
+    expect(normalizeAppearanceConfig({ themeMode: 'system', fontSize: 99, locale: 'en_GB' as never })).toEqual({
       themeMode: 'system',
       fontSize: APPEARANCE_FONT_SIZE_MAX,
+      locale: 'en-US',
     })
-    expect(normalizeAppearanceConfig({ themeMode: 'system', fontSize: 14.6 })).toEqual({
+    expect(normalizeAppearanceConfig({ themeMode: 'system', fontSize: 14.6, locale: 'en-US' })).toEqual({
       themeMode: 'system',
       fontSize: 15,
+      locale: 'en-US',
     })
   })
 
@@ -94,15 +102,15 @@ describe('Phase 15: Standalone Agent Settings Window & Appearance Settings', () 
     const configPatch = new ConfigPatchService(ctx)
 
     const initial = await configPatch.getMerged()
-    expect(initial.appearance).toEqual({ themeMode: 'light', fontSize: 13 })
+    expect(initial.appearance).toEqual({ themeMode: 'light', fontSize: 13, locale: 'system' })
 
     await configPatch.applyPatch((p) => {
-      p.appearance = { themeMode: 'system', fontSize: 16 }
+      p.appearance = { themeMode: 'system', fontSize: 16, locale: 'en-US' }
       return p
     })
 
     const updated = await configPatch.getMerged()
-    expect(updated.appearance).toEqual({ themeMode: 'system', fontSize: 16 })
+    expect(updated.appearance).toEqual({ themeMode: 'system', fontSize: 16, locale: 'en-US' })
 
     // Partial patch keeps normalization safe
     await configPatch.applyPatch((p) => {
@@ -110,7 +118,11 @@ describe('Phase 15: Standalone Agent Settings Window & Appearance Settings', () 
       return p
     })
     const clamped = await configPatch.getMerged()
-    expect(clamped.appearance).toEqual({ themeMode: 'system', fontSize: APPEARANCE_FONT_SIZE_MAX })
+    expect(clamped.appearance).toEqual({
+      themeMode: 'system',
+      fontSize: APPEARANCE_FONT_SIZE_MAX,
+      locale: 'en-US',
+    })
   })
 
   it('parses agent-settings tab query parameter from window hash', async () => {

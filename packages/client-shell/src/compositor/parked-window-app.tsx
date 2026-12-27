@@ -11,6 +11,7 @@ import {
   type ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
+import { useI18n } from '@superagent/builtin-plugins/client'
 import { applyAppearanceToDocument, applyThemeToDocument } from './theme-engine'
 
 interface ParkedPreviewState {
@@ -38,6 +39,7 @@ const FOCUSED_RING_SHADOW = 'inset 0 0 0 1px rgba(96, 165, 250, 0.45)'
 const UNFOCUSED_CARD_SHADOW = 'none'
 
 export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const { l } = useI18n()
   const params = useRef(parseHashParams()).current
   const [state, setState] = useState<ParkedPreviewState | null>(null)
 
@@ -150,7 +152,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const meta = state?.meta
   const focused = Boolean(state?.focused)
   const hasLiveThumbnail = Boolean(state?.hasLiveThumbnail)
-  const title = meta?.title || meta?.processName || '已挂起窗口'
+  const title = meta?.title || meta?.processName || l('已挂起窗口', 'Parked Window')
   const monogram = (meta?.processName || title).trim().slice(0, 1).toUpperCase() || 'W'
   const targetHwnd = state?.hwnd ?? params.hwnd
   const targetDisplayId = state?.displayId ?? params.displayId
@@ -172,7 +174,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         role="button"
         tabIndex={0}
         onClick={handleUnpark}
-        title={`${title} · 点击或按 Enter 插回堆叠卡片`}
+        title={l('{title} · 点击或按 Enter 插回堆叠卡片', '{title} · Click or press Enter to restore', { title })}
         className="w-full h-full flex flex-col overflow-hidden rounded-[8px] cursor-pointer outline-none"
         style={{
           background: 'var(--desk-bg-surface-strong, #ffffff)',
@@ -228,7 +230,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
               style={{ color: 'var(--desk-accent, #2563eb)' }}
             >
               <CornerDownLeft size={10} />
-              插回
+              {l('插回', 'Restore')}
             </span>
           ) : (
             <CornerDownLeft
@@ -271,7 +273,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 className="text-[9.5px]"
                 style={{ color: 'var(--desk-text-secondary, #64748b)' }}
               >
-                点击或 Enter 插回
+                {l('点击或 Enter 插回', 'Click or Enter to restore')}
               </div>
             </div>
           )}

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { X, ShieldCheck, ZapOff, RotateCcw, Trash2, Wand2, RefreshCw, Plug } from 'lucide-react'
 import type { McpServerHealth, ProcessHealthInfo } from '@superagent/shared'
-import { motionClass } from '@superagent/builtin-plugins/client'
+import { motionClass, useI18n } from '@superagent/builtin-plugins/client'
 import type { HostRpcService } from '../client-kernel'
 
 interface HealthMonitorProps {
@@ -20,6 +20,7 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
   onClose,
   onAiRepair,
 }) => {
+  const { l, t } = useI18n()
   const [rows, setRows] = useState<ProcessHealthInfo[]>([])
   const [mcpRows, setMcpRows] = useState<McpServerHealth[]>([])
 
@@ -66,9 +67,14 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
           <div className="flex items-center gap-2.5 min-w-0">
             <ShieldCheck size={18} style={{ color: 'var(--desk-accent)' }} />
             <div className="min-w-0">
-              <div className="desk-title truncate">三级沙箱进程监控与熔断台</div>
+              <div className="desk-title truncate">
+                {l('三级沙箱进程监控与熔断台', 'Sandbox Process Monitor & Circuit Breaker')}
+              </div>
               <div className="text-[11px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-                实时采样 Tier 0/1/2 CPU 与内存 · 死循环心跳超时自动强杀隔离
+                {l(
+                  '实时采样 Tier 0/1/2 CPU 与内存 · 死循环心跳超时自动强杀隔离',
+                  'Live Tier 0/1/2 CPU & memory · auto-kills unresponsive loops'
+                )}
               </div>
             </div>
           </div>
@@ -76,16 +82,16 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
             <button
               onClick={refresh}
               className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-              title="刷新"
-              aria-label="刷新"
+              title={t('common.refresh')}
+              aria-label={t('common.refresh')}
             >
               <RefreshCw size={14} />
             </button>
             <button
               onClick={onClose}
               className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-              title="关闭"
-              aria-label="关闭"
+              title={t('common.close')}
+              aria-label={t('common.close')}
             >
               <X size={14} />
             </button>
@@ -132,27 +138,27 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
                       onClick={() => void rpc.invoke('sandbox.triggerTier2HangTest', r.pluginId)}
                       className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
                     >
-                      <ZapOff size={12} /> 测试死循环
+                      <ZapOff size={12} /> {l('测试死循环', 'Test Hang')}
                     </button>
                   )}
                   {bad && (
                     <button
                       onClick={() => {
                         onClose()
-                        onAiRepair(r.pluginId, r.reason || '插件熔断异常')
+                        onAiRepair(r.pluginId, r.reason || l('插件熔断异常', 'Plugin circuit-broken'))
                       }}
                       className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                     >
-                      <Wand2 size={12} /> AI 修复
+                      <Wand2 size={12} /> {l('AI 修复', 'AI Repair')}
                     </button>
                   )}
                   <button
                     onClick={() => {
-                      void rpc.invoke('sandbox.killPlugin', r.pluginId, '手动熔断').then(refresh)
+                      void rpc.invoke('sandbox.killPlugin', r.pluginId, l('手动熔断', 'Manual kill')).then(refresh)
                     }}
                     className="desk-btn desk-btn-sm desk-pressable"
                   >
-                    强杀
+                    {l('强杀', 'Kill')}
                   </button>
                   <button
                     onClick={() => {
@@ -160,15 +166,15 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
                     }}
                     className="desk-btn desk-btn-sm desk-pressable"
                   >
-                    <RotateCcw size={12} /> 重启
+                    <RotateCcw size={12} /> {l('重启', 'Restart')}
                   </button>
                   <button
                     onClick={() => {
                       void rpc.invoke('sandbox.destroyPlugin', r.pluginId).then(refresh)
                     }}
                     className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
-                    title="销毁插件"
-                    aria-label="销毁插件"
+                    title={l('销毁插件', 'Destroy plugin')}
+                    aria-label={l('销毁插件', 'Destroy plugin')}
                   >
                     <Trash2 size={12} />
                   </button>
@@ -184,7 +190,7 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 font-semibold text-xs">
                 <Plug size={13} style={{ color: 'var(--desk-accent)' }} />
-                <span>MCP 外部工具服务</span>
+                <span>{l('MCP 外部工具服务', 'MCP External Tool Servers')}</span>
               </div>
               <button
                 onClick={() => {
@@ -195,12 +201,15 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
                 }}
                 className="desk-btn desk-btn-sm desk-pressable"
               >
-                <RefreshCw size={11} /> 重连 MCP
+                <RefreshCw size={11} /> {l('重连 MCP', 'Reload MCP')}
               </button>
             </div>
             {mcpRows.length === 0 ? (
               <div className="text-[11px] p-3 rounded-xl desk-card" style={{ color: 'var(--desk-text-secondary)' }}>
-                暂未启用 MCP 服务（可在 desk.patch.yml 的 agent.mcpServers 中配置）
+                {l(
+                  '暂未启用 MCP 服务（可在 desk.patch.yml 的 agent.mcpServers 中配置）',
+                  'No MCP servers configured (add entries under agent.mcpServers in desk.patch.yml)'
+                )}
               </div>
             ) : (
               mcpRows.map((m) => {
@@ -228,7 +237,7 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
                         </span>
                       </div>
                       <div className="text-[11px] mt-0.5 font-mono" style={{ color: 'var(--desk-text-secondary)' }}>
-                        {m.toolCount} 工具
+                        {l('{count} 工具', '{count} tools', { count: m.toolCount })}
                         {m.latencyMs !== undefined ? ` · ${m.latencyMs}ms` : ''}
                         {m.pid ? ` · PID ${m.pid}` : ''}
                       </div>

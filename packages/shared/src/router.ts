@@ -431,6 +431,8 @@ export interface TriggerProgressItem {
   title: string
   subtitle?: string
   status: ProgressStatus
+  /** 可选分组标记：缺省视为直接展示；'finished' 在查看器中默认折叠 */
+  group?: 'active' | 'finished'
   /** 0~100；缺省且 status === 'running' 时展示不定长流动进度条 */
   percent?: number
   steps?: TriggerProgressStep[]
@@ -846,6 +848,7 @@ export const TriggerProgressItemSchema = z.object({
   title: z.string().min(1).max(200),
   subtitle: z.string().max(300).optional(),
   status: ProgressStatusSchema,
+  group: z.enum(['active', 'finished']).optional(),
   percent: z.number().finite().min(0).max(100).optional(),
   steps: z.array(TriggerProgressStepSchema).max(40).optional(),
   metrics: z.array(TriggerProgressMetricSchema).max(8).optional(),
@@ -993,6 +996,7 @@ export function sanitizeTriggerProgressSnapshot(
       ...it,
       title: clampStr(it.title, 200),
       subtitle: it.subtitle !== undefined ? clampStr(it.subtitle, 300) : undefined,
+      group: it.group === 'active' || it.group === 'finished' ? it.group : undefined,
       percent:
         typeof it.percent === 'number' && Number.isFinite(it.percent)
           ? Math.max(0, Math.min(100, it.percent))

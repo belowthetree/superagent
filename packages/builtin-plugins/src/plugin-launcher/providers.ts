@@ -1,4 +1,5 @@
 import {
+  createTranslator,
   evaluateSpotlightMath,
   formatDisplayBadge,
   type DisplayMetrics,
@@ -7,6 +8,7 @@ import {
   type OsFileInfo,
   type OsWindowInfo,
   type PluginRuntimeState,
+  type SupportedLocale,
   type TaskbarMode,
   type TaskbarStatus,
 } from '@superagent/shared'
@@ -168,7 +170,8 @@ export function matchSpotlightApps(apps: OsAppInfo[], trimmedQuery: string, limi
   return scored.slice(0, limit).map((s) => s.app)
 }
 
-export function createCalculatorProvider(): SpotlightSearchProvider {
+export function createCalculatorProvider(locale: SupportedLocale = 'zh-CN'): SpotlightSearchProvider {
+  const { l } = createTranslator(locale)
   return {
     id: 'builtin.calculator',
     order: 10,
@@ -178,9 +181,11 @@ export function createCalculatorProvider(): SpotlightSearchProvider {
       return [
         {
           id: 'calc:result',
-          category: '计算',
+          category: l('计算', 'Calculator'),
           title: `= ${math.result}`,
-          subtitle: `${math.expression} · 按 Enter 复制结果`,
+          subtitle: l('{expr} · 按 Enter 复制结果', '{expr} · Press Enter to copy result', {
+            expr: math.expression,
+          }),
           isCalc: true,
           iconKind: 'calc',
           iconAccent: true,
@@ -203,14 +208,15 @@ export function createCalculatorProvider(): SpotlightSearchProvider {
   }
 }
 
-export function createAppsProvider(): SpotlightSearchProvider {
+export function createAppsProvider(locale: SupportedLocale = 'zh-CN'): SpotlightSearchProvider {
+  const { l } = createTranslator(locale)
   return {
     id: 'builtin.apps',
     order: 20,
     search(ctx) {
       return ctx.matchedApps.map((app) => ({
         id: app.id,
-        category: app.category === 'system' ? '系统' : '应用',
+        category: app.category === 'system' ? l('系统', 'System') : l('应用', 'App'),
         title: app.name,
         subtitle: app.path,
         iconKind: 'app' as const,
@@ -224,7 +230,8 @@ export function createAppsProvider(): SpotlightSearchProvider {
   }
 }
 
-export function createWindowsProvider(): SpotlightSearchProvider {
+export function createWindowsProvider(locale: SupportedLocale = 'zh-CN'): SpotlightSearchProvider {
+  const { l } = createTranslator(locale)
   return {
     id: 'builtin.windows',
     order: 30,
@@ -240,12 +247,12 @@ export function createWindowsProvider(): SpotlightSearchProvider {
       matchedWins.sort((a, b) => a.score - b.score)
       return matchedWins.slice(0, 6).map(({ win: w }) => {
         const displayBadge = formatDisplayBadge(w.displayId, ctx.displays ?? [])
-        const badge = [displayBadge, w.isMinimized ? '已最小化' : undefined]
+        const badge = [displayBadge, w.isMinimized ? l('已最小化', 'Minimized') : undefined]
           .filter(Boolean)
           .join(' · ')
         return {
           id: `win:${w.hwnd}`,
-          category: '窗口',
+          category: l('窗口', 'Window'),
           title: w.title,
           subtitle: `${w.processName ? `${w.processName} · ` : ''}${w.bounds.w}×${w.bounds.h}`,
           badge: badge || undefined,
@@ -261,14 +268,15 @@ export function createWindowsProvider(): SpotlightSearchProvider {
   }
 }
 
-export function createFilesProvider(): SpotlightSearchProvider {
+export function createFilesProvider(locale: SupportedLocale = 'zh-CN'): SpotlightSearchProvider {
+  const { l } = createTranslator(locale)
   return {
     id: 'builtin.files',
     order: 40,
     search(ctx) {
       return ctx.fileResults.slice(0, 8).map((f) => ({
         id: `file:${f.path}`,
-        category: f.isDir ? '文件夹' : '文件',
+        category: f.isDir ? l('文件夹', 'Folder') : l('文件', 'File'),
         title: f.name,
         subtitle: f.dir,
         iconKind: f.isDir ? ('folder' as const) : ('file' as const),
@@ -282,7 +290,8 @@ export function createFilesProvider(): SpotlightSearchProvider {
   }
 }
 
-export function createDirectUrlProvider(): SpotlightSearchProvider {
+export function createDirectUrlProvider(locale: SupportedLocale = 'zh-CN'): SpotlightSearchProvider {
+  const { l } = createTranslator(locale)
   return {
     id: 'builtin.direct-url',
     order: 50,
@@ -292,9 +301,9 @@ export function createDirectUrlProvider(): SpotlightSearchProvider {
       return [
         {
           id: `url:${directUrl}`,
-          category: '网页',
-          title: `打开网址 ${directUrl}`,
-          subtitle: '在默认浏览器中打开',
+          category: l('网页', 'URL'),
+          title: l('打开网址 {url}', 'Open URL {url}', { url: directUrl }),
+          subtitle: l('在默认浏览器中打开', 'Open in default browser'),
           iconKind: 'globe',
           iconAccent: true,
           run: () => {
@@ -307,18 +316,23 @@ export function createDirectUrlProvider(): SpotlightSearchProvider {
   }
 }
 
-export function createCommandsProvider(): SpotlightSearchProvider {
+export function createCommandsProvider(locale: SupportedLocale = 'zh-CN'): SpotlightSearchProvider {
+  const { l } = createTranslator(locale)
   return {
     id: 'builtin.commands',
     order: 60,
     search(ctx) {
       const { actions, lowerQuery: q, plugins, layoutMode, taskbarStatus } = ctx
+      const commandCategory = l('指令', 'Command')
       const commands: SpotlightItem[] = [
         {
           id: 'cmd:edit-mode',
-          category: '指令',
-          title: '切换自由编辑态 (Alt + E)',
-          subtitle: '拖拽缩放挂件、调整 Schema 参数与主题 Token',
+          category: commandCategory,
+          title: l('切换自由编辑态 (Alt + E)', 'Toggle Edit Mode (Alt + E)'),
+          subtitle: l(
+            '拖拽缩放挂件、调整 Schema 参数与主题 Token',
+            'Drag/resize widgets, tune schema params and theme tokens'
+          ),
           iconKind: 'edit',
           run: () => {
             actions.onToggleEditMode()
@@ -327,9 +341,12 @@ export function createCommandsProvider(): SpotlightSearchProvider {
         },
         {
           id: 'cmd:agent',
-          category: '指令',
-          title: '打开统一桌面智体 (Alt + A)',
-          subtitle: '自然语言操控桌面、调用工具、生成或魔改挂件',
+          category: commandCategory,
+          title: l('打开统一桌面智体 (Alt + A)', 'Open Desktop Agent (Alt + A)'),
+          subtitle: l(
+            '自然语言操控桌面、调用工具、生成或魔改挂件',
+            'Control desktop with natural language, run tools, and create or edit widgets'
+          ),
           iconKind: 'sparkles',
           run: () => actions.onOpenAgent(),
         },
@@ -337,9 +354,12 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           ? [
               {
                 id: 'cmd:file-explorer',
-                category: '指令',
-                title: '打开 / 关闭文件浏览器 (Win + E)',
-                subtitle: '独立文件牌堆：磁盘树 + 三栏级联预览',
+                category: commandCategory,
+                title: l('打开 / 关闭文件浏览器 (Win + E)', 'Toggle File Explorer (Win + E)'),
+                subtitle: l(
+                  '独立文件牌堆：磁盘树 + 三栏级联预览',
+                  'Standalone file deck: drive tree + Miller columns preview'
+                ),
                 iconKind: 'folder' as const,
                 iconAccent: true,
                 run: () => {
@@ -351,9 +371,11 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           : []),
         {
           id: 'cmd:health',
-          category: '指令',
-          title: '查看沙箱进程健康监控',
-          subtitle: `当前已注册 ${plugins.length} 个插件`,
+          category: commandCategory,
+          title: l('查看沙箱进程健康监控', 'View Sandbox Process Health'),
+          subtitle: l('当前已注册 {count} 个插件', '{count} plugins registered', {
+            count: plugins.length,
+          }),
           iconKind: 'health',
           run: () => actions.onOpenHealth(),
         },
@@ -361,9 +383,12 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           ? [
               {
                 id: 'cmd:window-switcher',
-                category: '指令',
-                title: '打开窗口切换器 (Alt + Tab)',
-                subtitle: '浏览并切换当前打开的所有应用窗口',
+                category: commandCategory,
+                title: l('打开窗口切换器 (Alt + Tab)', 'Open Window Switcher (Alt + Tab)'),
+                subtitle: l(
+                  '浏览并切换当前打开的所有应用窗口',
+                  'Browse and switch between all open windows'
+                ),
                 iconKind: 'layers' as const,
                 run: () => actions.onOpenSwitcher(),
               },
@@ -371,9 +396,12 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           : []),
         {
           id: 'cmd:toggle-alt-tab',
-          category: '指令',
-          title: '开启 / 关闭 Alt + Tab 接管',
-          subtitle: '切换使用 superagent 窗口切换器或 Windows 原生切换',
+          category: commandCategory,
+          title: l('开启 / 关闭 Alt + Tab 接管', 'Toggle Alt + Tab Takeover'),
+          subtitle: l(
+            '切换使用 superagent 窗口切换器或 Windows 原生切换',
+            'Switch between superagent switcher and native Windows switching'
+          ),
           iconKind: 'shield',
           run: () => {
             actions.onToggleAltTabHook()
@@ -384,9 +412,12 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           ? [
               {
                 id: 'cmd:wm-toggle-split',
-                category: '指令',
-                title: '翻转当前平铺分割方向 (Alt + R)',
-                subtitle: '在水平左右切分与垂直上下切分间切换',
+                category: commandCategory,
+                title: l('翻转当前平铺分割方向 (Alt + R)', 'Flip Tiling Split Direction (Alt + R)'),
+                subtitle: l(
+                  '在水平左右切分与垂直上下切分间切换',
+                  'Toggle between horizontal and vertical split'
+                ),
                 iconKind: 'layers' as const,
                 run: () => {
                   actions.onToggleSplit?.()
@@ -399,9 +430,15 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           ? [
               {
                 id: 'cmd:wm-toggle-floating',
-                category: '指令',
-                title: '切换当前窗口浮动 / 平铺 (Alt + Shift + F)',
-                subtitle: '将当前聚焦窗口移出或重新纳入 Dwindle 平铺树',
+                category: commandCategory,
+                title: l(
+                  '切换当前窗口浮动 / 平铺 (Alt + Shift + F)',
+                  'Toggle Window Floating / Tiled (Alt + Shift + F)'
+                ),
+                subtitle: l(
+                  '将当前聚焦窗口移出或重新纳入 Dwindle 平铺树',
+                  'Pop focused window out of or back into the Dwindle tiling tree'
+                ),
                 iconKind: 'window' as const,
                 run: () => {
                   actions.onToggleActiveFloating?.()
@@ -414,9 +451,15 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           ? [
               {
                 id: 'cmd:show-desktop',
-                category: '指令',
-                title: '回到智体桌面 / 还原窗口 (Win + D)',
-                subtitle: '最小化外部窗口回到智体桌面，再次触发按原样还原',
+                category: commandCategory,
+                title: l(
+                  '回到智体桌面 / 还原窗口 (Win + D)',
+                  'Show Agent Desktop / Restore Windows (Win + D)'
+                ),
+                subtitle: l(
+                  '最小化外部窗口回到智体桌面，再次触发按原样还原',
+                  'Minimize external windows to show desktop; press again to restore'
+                ),
                 iconKind: 'monitor' as const,
                 iconAccent: true,
                 run: () => {
@@ -428,9 +471,15 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           : []),
         {
           id: 'cmd:attach',
-          category: '指令',
-          title: '挂载 / 脱离系统壁纸层 (WorkerW)',
-          subtitle: '在独立桌面窗与壁纸层常驻模式间切换',
+          category: commandCategory,
+          title: l(
+            '挂载 / 脱离系统壁纸层 (WorkerW)',
+            'Attach / Detach Wallpaper Layer (WorkerW)'
+          ),
+          subtitle: l(
+            '在独立桌面窗与壁纸层常驻模式间切换',
+            'Switch between standalone window and pinned wallpaper layer'
+          ),
           iconKind: 'monitor',
           run: () => {
             actions.onAttachToggle()
@@ -441,9 +490,20 @@ export function createCommandsProvider(): SpotlightSearchProvider {
           ? [
               {
                 id: 'cmd:taskbar-toggle',
-                category: '指令',
-                title: '切换底栏模式：沉浸隐藏 (方案2) / 自动隐藏 (方案1)',
-                subtitle: `当前状态：${taskbarStatus?.message ?? (taskbarStatus?.mode === 'autohide' ? '自动隐藏' : taskbarStatus?.mode === 'native' ? '原生底栏' : '沉浸隐藏')}`,
+                category: commandCategory,
+                title: l(
+                  '切换底栏模式：沉浸隐藏 (方案2) / 自动隐藏 (方案1)',
+                  'Toggle Taskbar Mode: Immersive Hidden / Auto-Hide'
+                ),
+                subtitle: l('当前状态：{status}', 'Current status: {status}', {
+                  status:
+                    taskbarStatus?.message ??
+                    (taskbarStatus?.mode === 'autohide'
+                      ? l('自动隐藏', 'Auto-Hide')
+                      : taskbarStatus?.mode === 'native'
+                        ? l('原生底栏', 'Native Taskbar')
+                        : l('沉浸隐藏', 'Immersive Hidden')),
+                }),
                 iconKind: 'taskbar-hide' as const,
                 run: () => {
                   actions.onSetTaskbarMode?.(taskbarStatus?.mode === 'immersive' ? 'autohide' : 'immersive')
@@ -452,9 +512,12 @@ export function createCommandsProvider(): SpotlightSearchProvider {
               },
               {
                 id: 'cmd:taskbar-native',
-                category: '指令',
-                title: '恢复 Windows 原生底栏',
-                subtitle: '立即显示系统底栏并还原初始自动隐藏与工作区设置',
+                category: commandCategory,
+                title: l('恢复 Windows 原生底栏', 'Restore Native Windows Taskbar'),
+                subtitle: l(
+                  '立即显示系统底栏并还原初始自动隐藏与工作区设置',
+                  'Show the system taskbar immediately and restore original settings'
+                ),
                 iconKind: 'taskbar-show' as const,
                 run: () => {
                   actions.onSetTaskbarMode?.('native')
@@ -472,7 +535,8 @@ export function createCommandsProvider(): SpotlightSearchProvider {
   }
 }
 
-export function createWebSearchProvider(): SpotlightSearchProvider {
+export function createWebSearchProvider(locale: SupportedLocale = 'zh-CN'): SpotlightSearchProvider {
+  const { l } = createTranslator(locale)
   return {
     id: 'builtin.web-search',
     order: 100,
@@ -482,9 +546,11 @@ export function createWebSearchProvider(): SpotlightSearchProvider {
       return [
         {
           id: 'web:search',
-          category: '网页搜索',
-          title: `在浏览器中搜索「${ctx.trimmedQuery}」`,
-          subtitle: '使用默认浏览器打开搜索结果',
+          category: l('网页搜索', 'Web Search'),
+          title: l('在浏览器中搜索「{query}」', 'Search "{query}" in browser', {
+            query: ctx.trimmedQuery,
+          }),
+          subtitle: l('使用默认浏览器打开搜索结果', 'Open search results in default browser'),
           iconKind: 'globe',
           run: () => {
             ctx.actions.onOpenExternal?.(searchUrl)
@@ -496,15 +562,17 @@ export function createWebSearchProvider(): SpotlightSearchProvider {
   }
 }
 
-export function createDefaultSpotlightProviders(): SpotlightSearchProvider[] {
+export function createDefaultSpotlightProviders(
+  locale: SupportedLocale = 'zh-CN'
+): SpotlightSearchProvider[] {
   return [
-    createCalculatorProvider(),
-    createAppsProvider(),
-    createWindowsProvider(),
-    createFilesProvider(),
-    createDirectUrlProvider(),
-    createCommandsProvider(),
-    createWebSearchProvider(),
+    createCalculatorProvider(locale),
+    createAppsProvider(locale),
+    createWindowsProvider(locale),
+    createFilesProvider(locale),
+    createDirectUrlProvider(locale),
+    createCommandsProvider(locale),
+    createWebSearchProvider(locale),
   ]
 }
 

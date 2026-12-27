@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
+import { useI18n } from '../i18n'
 
 export type TableAlignment = 'left' | 'center' | 'right'
 
@@ -383,6 +384,7 @@ const CodeBlockView: React.FC<{
   body: string
   onCopyText?: (text: string) => Promise<void> | void
 }> = ({ lang, body, onCopyText }) => {
+  const { t, l } = useI18n()
   const [copied, setCopied] = useState(false)
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -445,10 +447,10 @@ const CodeBlockView: React.FC<{
           type="button"
           onClick={handleCopy}
           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:opacity-80 cursor-pointer"
-          aria-label="复制代码"
+          aria-label={l('复制代码', 'Copy code')}
         >
           {copied ? <Check size={11} style={{ color: 'var(--desk-success)' }} /> : <Copy size={11} />}
-          <span>{copied ? '已复制' : '复制'}</span>
+          <span>{copied ? t('common.copied') : t('common.copy')}</span>
         </button>
       </div>
       <pre

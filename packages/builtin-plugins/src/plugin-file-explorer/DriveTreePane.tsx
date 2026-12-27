@@ -17,6 +17,7 @@ import {
   type ExplorerDriveInfo,
   type ExplorerQuickPlace,
 } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 export interface DriveTreeNode {
   key: string
@@ -65,6 +66,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
   onResizeWidth,
   onResizeCommit,
 }) => {
+  const { l } = useI18n()
   const [cursorKey, setCursorKey] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
   const itemRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
@@ -237,7 +239,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
       <div className="flex-1 min-h-0 overflow-y-auto py-2 px-1.5 flex flex-col gap-0.5">
         {quickNodes.length > 0 && (
           <>
-            <div className="sa-explorer-section-label">快捷位置</div>
+            <div className="sa-explorer-section-label">{l('快捷位置', 'Quick Access')}</div>
             {quickNodes.map((node) => {
               const Icon = quickIcon(node.quickPlace!.iconKind)
               const isSelected = focused && activeKey === node.key
@@ -279,7 +281,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
           </>
         )}
 
-        <div className="sa-explorer-section-label">本地磁盘</div>
+        <div className="sa-explorer-section-label">{l('本地磁盘', 'Local Drives')}</div>
 
         {driveNodes.map((node) => {
           const nodePathKey = toFsPathKey(node.path)
@@ -345,7 +347,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
                     style={{ color: 'var(--desk-text-secondary)' }}
                   >
                     <span>{node.drive.fileSystem ?? ''}</span>
-                    <span>可用 {formatFileSize(node.drive.freeBytes ?? 0)}</span>
+                    <span>{l('可用 {size}', '{size} free', { size: formatFileSize(node.drive.freeBytes ?? 0) })}</span>
                   </div>
                 </div>
               )}
@@ -359,7 +361,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
         onPointerDown={beginResize}
         data-dragging={dragging}
         className="sa-explorer-resizer"
-        title="拖拽调整侧栏宽度"
+        title={l('拖拽调整侧栏宽度', 'Drag to resize sidebar')}
       />
     </aside>
   )

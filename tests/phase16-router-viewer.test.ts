@@ -711,6 +711,318 @@ describe('Phase 16.3: github.repo & git.local progress snapshots', () => {
     await provider.stopInstance(instance.id)
   })
 
+  it('isolates pre-trigger repo history, persists post-trigger CI runs across 304/restart, and collapses finished items', async () => {
+    let return304 = false
+    let workflowRuns: Array<{
+      id: number
+      name: string
+      head_branch: string
+      head_sha: string
+      status: string
+      conclusion: string | null
+      updated_at: string
+    }> = [
+      {
+        id: 103,
+        name: 'Release',
+        head_branch: 'main',
+        head_sha: 'aaa1111',
+        status: 'in_progress',
+        conclusion: null,
+        updated_at: '2026-12-27T09:00:00Z',
+      },
+      {
+        id: 102,
+        name: 'Release',
+        head_branch: 'main',
+        head_sha: 'bbb2222',
+        status: 'completed',
+        conclusion: 'success',
+        updated_at: '2026-12-27T08:00:00Z',
+      },
+      {
+        id: 101,
+        name: 'Release',
+        head_branch: 'main',
+        head_sha: 'ccc3333',
+        status: 'completed',
+        conclusion: 'failure',
+        updated_at: '2026-12-27T07:00:00Z',
+      },
+    ]
+    let latestSnap: TriggerProgressSnapshot | null = null
+    let state: Record<string, unknown> = {}
+
+    const makeProvider = () =>
+      createGithubRepoTriggerProvider({
+        tokenProvider: async () => 'mock-token',
+        fetchFn: async () => {
+          if (return304) {
+            return new Response(null, { status: 304 })
+          }
+          return new Response(JSON.stringify({ workflow_runs: workflowRuns }), {
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: 'W/"etag-1"' },
+          })
+        },
+      })
+    const instance = {
+      id: 'gh-trg-active-only',
+      routerId: DEFAULT_SEARCH_ROUTER_ID,
+      providerType: 'github.repo',
+      name: 'CI Only',
+      enabled: true,
+      events: ['workflow-failed'],
+      config: { owner: 'acme', repo: 'repo', authMode: 'token-env', pollIntervalMs: 60_000 },
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }
+    const helpers = {
+      getState: async () => state,
+      setState: async (next: Record<string, unknown>) => {
+        state = next
+      },
+      resolveWorkspacePath: async () => undefined,
+      reportError: () => undefined,
+      reportProgress: (s: TriggerProgressSnapshot) => {
+        latestSnap = s
+      },
+      isViewerActive: () => true,
+    }
+
+    const provider1 = makeProvider()
+    await provider1.startInstance(instance, async () => ({ ok: true }), helpers)
+    // Baseline: only active run 103 is shown; pre-trigger history 102/101 are excluded
+    expect(latestSnap).not.toBeNull()
+    expect(latestSnap!.items.map((it) => ({ id: it.id, group: it.group }))).toEqual([
+      { id: '103', group: 'active' },
+    ])
+    expect(latestSnap!.badges).toBeUndefined()
+    expect(state.baselineCompletedRunIds).toEqual(['102', '101'])
+    expect(state.baselineCutoffRunId).toBe(102)
+
+    // Run 103 finishes -> stays in trigger history under group: 'finished', while 102/101 remain hidden
+    workflowRuns = [
+      {
+        id: 103,
+        name: 'Release',
+        head_branch: 'main',
+        head_sha: 'aaa1111',
+        status: 'completed',
+        conclusion: 'success',
+        updated_at: '2026-12-27T09:05:00Z',
+      },
+      workflowRuns[1],
+      workflowRuns[2],
+    ]
+    await provider1.getProgressSnapshot?.(instance, helpers)
+    expect(latestSnap!.items.map((it) => ({ id: it.id, group: it.group }))).toEqual([
+      { id: '103', group: 'finished' },
+    ])
+    expect(latestSnap!.overallStatus).toBe('success')
+
+    // New post-baseline failed run 202 enters finished history ahead of 103
+    workflowRuns = [
+      {
+        id: 202,
+        name: 'Release',
+        head_branch: 'main',
+        head_sha: 'ddd4444',
+        status: 'completed',
+        conclusion: 'failure',
+        updated_at: '2026-12-27T09:10:00Z',
+      },
+      ...workflowRuns,
+    ]
+    await provider1.getProgressSnapshot?.(instance, helpers)
+    expect(latestSnap!.items.map((it) => ({ id: it.id, group: it.group }))).toEqual([
+      { id: '202', group: 'finished' },
+      { id: '103', group: 'finished' },
+    ])
+    expect(latestSnap!.overallStatus).toBe('failed')
+    expect(latestSnap!.headline).toContain('2 个已结束')
+    await provider1.stopInstance(instance.id)
+
+    // Restart new provider instance reusing persisted state + HTTP 304 preserves trigger history 202 & 103
+    return304 = true
+    const provider2 = makeProvider()
+    await provider2.startInstance(instance, async () => ({ ok: true }), helpers)
+    expect(latestSnap!.items.map((it) => ({ id: it.id, group: it.group }))).toEqual([
+      { id: '202', group: 'finished' },
+      { id: '103', group: 'finished' },
+    ])
+    await provider2.stopInstance(instance.id)
+
+    // Keyboard nav collapses finished items until progress-finished group is expanded
+    const navModPath: string =
+      '../packages/builtin-plugins/src/plugin-agent/router-viewer/keyboard-nav'
+    const { buildViewerCursorItems, reduceRouterViewerNav } = (await import(navModPath)) as {
+      buildViewerCursorItems: (
+        detail: unknown,
+        opts?: { expandedKeys?: string[] }
+      ) => Array<{ key: string; kind: string; id: string; triggerId?: string; itemId?: string }>
+      reduceRouterViewerNav: (
+        st: Record<string, unknown>,
+        ev: { key: string },
+        ctx: { pagerSide: 'right'; routerIds: string[]; items: unknown[] }
+      ) => { state: { expandedKeys: string[] }; effect: { type: string } }
+    }
+    const mockSnap: TriggerProgressSnapshot = {
+      ...latestSnap!,
+      items: [
+        {
+          id: '303',
+          title: 'Active Build',
+          subtitle: 'main · live303',
+          status: 'running',
+          group: 'active',
+          updatedAt: Date.now(),
+        },
+        {
+          id: '202',
+          title: 'Finished Fail',
+          subtitle: 'main · old202',
+          status: 'failed',
+          group: 'finished',
+          updatedAt: Date.now() - 1000,
+        },
+        {
+          id: '103',
+          title: 'Finished Pass',
+          subtitle: 'main · old103',
+          status: 'success',
+          group: 'finished',
+          updatedAt: Date.now() - 2000,
+        },
+      ],
+    }
+    const mockDetail = {
+      router: { id: DEFAULT_SEARCH_ROUTER_ID, name: '搜索总控路由', enabled: true },
+      hooks: [],
+      workspaces: [],
+      sessions: [],
+      dispatches: [],
+      unreadMailboxCount: 0,
+      triggers: [
+        {
+          config: instance,
+          runtime: { id: instance.id, routerId: instance.routerId, providerType: instance.providerType, status: 'active', hitCount: 0 },
+          providerLabel: 'GitHub 仓库',
+          snapshot: mockSnap,
+          pluginDetailViews: [],
+        },
+      ],
+      ts: Date.now(),
+    }
+    const collapsedItems = buildViewerCursorItems(mockDetail, { expandedKeys: [] })
+    expect(collapsedItems.map((it) => it.key)).toEqual([
+      `trigger:${instance.id}`,
+      `progress:${instance.id}:303`,
+      `progress-finished:${instance.id}`,
+    ])
+    const toggleRes = reduceRouterViewerNav(
+      {
+        zone: 'lanes',
+        selectedRouterId: DEFAULT_SEARCH_ROUTER_ID,
+        activeItemKey: `progress-finished:${instance.id}`,
+        expandedKeys: [],
+        drawerItem: null,
+      },
+      { key: 'Enter' },
+      { pagerSide: 'right', routerIds: [DEFAULT_SEARCH_ROUTER_ID], items: collapsedItems }
+    )
+    expect(toggleRes.effect.type).toBe('none')
+    expect(toggleRes.state.expandedKeys).toContain(`progress-finished:${instance.id}`)
+    const expandedItems = buildViewerCursorItems(mockDetail, {
+      expandedKeys: toggleRes.state.expandedKeys,
+    })
+    expect(expandedItems.map((it) => it.key)).toEqual([
+      `trigger:${instance.id}`,
+      `progress:${instance.id}:303`,
+      `progress-finished:${instance.id}`,
+      `progress:${instance.id}:202`,
+      `progress:${instance.id}:103`,
+    ])
+
+    // SSR renders active CI + collapsed finished group summary without finished item subtitles
+    const viewerModPath: string =
+      '../packages/builtin-plugins/src/plugin-agent/router-viewer/RouterViewerPanel'
+    const { RouterViewerPanel } = (await import(viewerModPath)) as {
+      RouterViewerPanel: React.FC<{
+        rpc: { invoke: () => Promise<unknown>; on: () => () => void }
+        pagerSide: 'right'
+        active: boolean
+        onReturnToChat: () => void
+        onOpenSession: () => void
+        initialOverview?: unknown
+        initialDetail?: unknown
+      }>
+    }
+    const viewerHtml = renderToStaticMarkup(
+      React.createElement(RouterViewerPanel, {
+        rpc: { invoke: async () => undefined, on: () => () => undefined },
+        pagerSide: 'right',
+        active: false,
+        onReturnToChat: () => undefined,
+        onOpenSession: () => undefined,
+        initialOverview: {
+          routers: [
+            {
+              id: DEFAULT_SEARCH_ROUTER_ID,
+              name: '搜索总控路由',
+              enabled: true,
+              runtimeId: 'builtin',
+              scopeMode: 'all',
+              workspaceCount: 0,
+              activeSessionCount: 0,
+              waitingApprovalCount: 0,
+              activeTriggerCount: 1,
+              errorTriggerCount: 0,
+              runningProgressCount: 1,
+              unreadMailboxCount: 0,
+              hasError: false,
+            },
+          ],
+          ts: Date.now(),
+        },
+        initialDetail: mockDetail,
+      })
+    )
+    expect(viewerHtml).toContain('live303')
+    expect(viewerHtml).toContain('已结束的 CI（2）')
+    expect(viewerHtml).not.toContain('old202')
+    expect(viewerHtml).not.toContain('old103')
+
+    // Fresh trigger whose baseline is all completed runs -> empty items & clean headline
+    return304 = false
+    state = {}
+    workflowRuns = [
+      {
+        id: 302,
+        name: 'Release',
+        head_branch: 'main',
+        head_sha: 'fff6666',
+        status: 'completed',
+        conclusion: 'success',
+        updated_at: '2026-12-27T09:00:00Z',
+      },
+      {
+        id: 301,
+        name: 'Release',
+        head_branch: 'main',
+        head_sha: '0007777',
+        status: 'completed',
+        conclusion: 'success',
+        updated_at: '2026-12-27T08:00:00Z',
+      },
+    ]
+    const provider3 = makeProvider()
+    await provider3.startInstance(instance, async () => ({ ok: true }), helpers)
+    expect(latestSnap!.items).toEqual([])
+    expect(latestSnap!.headline).toContain('当前无运行中 CI')
+    await provider3.stopInstance(instance.id)
+  })
+
   it('collects git.local progress snapshot with merged porcelain=v2 status and recent commits timeline', async () => {
     const repoDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p16-git-'))
     tempDirs.push(repoDir)
@@ -1036,7 +1348,7 @@ describe('Phase 16 review fixes regression coverage', () => {
       ),
       'utf8'
     )
-    expect(panelSrc).toContain("showToast('该路由暂无历史调度会话')")
+    expect(panelSrc).toContain("showToast(l('该路由暂无历史调度会话', 'No previous router session yet'))")
     expect(panelSrc).toContain('setFailedPluginViews({})')
   })
 

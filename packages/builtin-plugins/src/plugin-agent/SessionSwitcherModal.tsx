@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react'
 import { Loader2, MessageSquare, Route } from 'lucide-react'
 import type { AgentSessionMeta, AgentWorkspace } from '@superagent/shared'
+import { useI18n } from '../i18n'
 
 export interface SessionSwitcherModalProps {
   sessions: AgentSessionMeta[]
@@ -14,9 +15,9 @@ export interface SessionSwitcherModalProps {
   onCancel: () => void
 }
 
-function formatRelativeAge(ts: number): string {
+function formatRelativeAge(ts: number, justNowLabel: string): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000))
-  if (diffSec < 60) return '刚刚'
+  if (diffSec < 60) return justNowLabel
   const diffMin = Math.floor(diffSec / 60)
   if (diffMin < 60) return `${diffMin}m`
   const diffHr = Math.floor(diffMin / 60)
@@ -35,6 +36,7 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
   onSelect,
   onCancel,
 }) => {
+  const { l } = useI18n()
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
   const itemRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
 
@@ -69,7 +71,7 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="切换会话"
+        aria-label={l('切换会话', 'Switch Session')}
         data-session-switcher="open"
         className="w-full max-w-[520px] max-h-[min(70vh,480px)] rounded-2xl flex flex-col overflow-hidden desk-material-strong"
         style={{
@@ -84,15 +86,17 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <MessageSquare size={15} style={{ color: 'var(--desk-accent)' }} className="shrink-0" />
             <span className="font-semibold truncate" style={{ fontSize: 'var(--desk-fs-md)' }}>
-              切换会话
+              {l('切换会话', 'Switch Session')}
             </span>
-            <span className="desk-chip tabular-nums shrink-0">{sessions.length} 个最近对话</span>
+            <span className="desk-chip tabular-nums shrink-0">
+              {l('{count} 个最近对话', '{count} recent', { count: sessions.length })}
+            </span>
           </div>
           <span
             className="shrink-0"
             style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
           >
-            按最近对话排序
+            {l('按最近对话排序', 'Sorted by most recent')}
           </span>
         </div>
 
@@ -128,7 +132,7 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
                     <span
                       className="w-2.5 h-2.5 rounded-full"
                       style={{ background: 'var(--desk-warning)' }}
-                      title="待审批"
+                      title={l('待审批', 'Awaiting approval')}
                     />
                   ) : isRunning ? (
                     <Loader2 size={14} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
@@ -154,12 +158,12 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
                       className="font-medium truncate"
                       style={{ fontSize: 'var(--desk-fs-sm)', color: 'var(--desk-text-primary)' }}
                     >
-                      {ses.title || '新对话'}
+                      {ses.title || l('新对话', 'New Chat')}
                     </span>
                     {isActive && (
-                      <span className="desk-chip desk-chip-accent shrink-0">当前</span>
+                      <span className="desk-chip desk-chip-accent shrink-0">{l('当前', 'Active')}</span>
                     )}
-                    {isRouter && <span className="desk-chip shrink-0">路由</span>}
+                    {isRouter && <span className="desk-chip shrink-0">{l('路由', 'Router')}</span>}
                     {ws && (
                       <span className="desk-chip shrink-0 inline-flex items-center gap-1">
                         <span
@@ -187,7 +191,7 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
                   className="tabular-nums shrink-0 mt-0.5"
                   style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                 >
-                  {formatRelativeAge(ses.updatedAt)}
+                  {formatRelativeAge(ses.updatedAt, l('刚刚', 'just now'))}
                 </span>
               </button>
             )
@@ -202,7 +206,10 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
             color: 'var(--desk-text-secondary)',
           }}
         >
-          Ctrl+Tab 下一个 · Ctrl+Shift+Tab 上一个 · 松开 Ctrl / Enter 切换 · Esc 取消
+          {l(
+            'Ctrl+Tab 下一个 · Ctrl+Shift+Tab 上一个 · 松开 Ctrl / Enter 切换 · Esc 取消',
+            'Ctrl+Tab Next · Ctrl+Shift+Tab Prev · Release Ctrl / Enter Switch · Esc Cancel'
+          )}
         </div>
       </div>
     </div>

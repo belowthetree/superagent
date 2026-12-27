@@ -2,6 +2,7 @@ import React from 'react'
 import { AlertCircle, CheckCircle2, Clock, ExternalLink, Loader2, XCircle } from 'lucide-react'
 import type { ProgressStatus, TriggerDetailBlock } from '@superagent/shared'
 import { MarkdownMessage } from '../MarkdownMessage'
+import { useI18n } from '../../i18n'
 
 function isSafeHttpUrl(url?: string): url is string {
   return typeof url === 'string' && /^https?:\/\//i.test(url.trim())
@@ -30,6 +31,7 @@ function formatDuration(ms?: number): string | null {
 }
 
 export const ProgressDetailBlocks: React.FC<{ blocks: TriggerDetailBlock[] }> = ({ blocks }) => {
+  const { l, formatDateTime } = useI18n()
   if (!blocks || blocks.length === 0) return null
 
   return (
@@ -114,7 +116,7 @@ export const ProgressDetailBlocks: React.FC<{ blocks: TriggerDetailBlock[] }> = 
               }}
             >
               {block.lines.join('\n')}
-              {block.truncated ? '\n... (已截断)' : ''}
+              {block.truncated ? `\n... (${l('已截断', 'truncated')})` : ''}
             </pre>
           )}
 
@@ -144,7 +146,15 @@ export const ProgressDetailBlocks: React.FC<{ blocks: TriggerDetailBlock[] }> = 
                     </div>
                   </div>
                   <span className="shrink-0 tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
-                    {ev.ts > 0 ? new Date(ev.ts).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''}
+                    {ev.ts > 0
+                      ? formatDateTime(ev.ts, {
+                          hour12: false,
+                          month: '2-digit',
+                          day: '2-digit',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : ''}
                   </span>
                 </div>
               ))}

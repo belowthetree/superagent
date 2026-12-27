@@ -33,6 +33,12 @@ interface GithubTriggerState {
   seenEventIds?: string[]
   runsEtag?: string
   seenFailedRunIds?: string[]
+  /** 首次基线/迁移时仓库已结束的运行 ID（永不纳入触发历史） */
+  baselineCompletedRunIds?: string[]
+  /** 首次基线/迁移时仓库已结束运行的最大数字 ID（抗时钟偏差） */
+  baselineCutoffRunId?: number
+  /** 触发器建立后观测到的 CI 运行记录（重启与 304 时保留） */
+  trackedRuns?: GithubWorkflowRunItem[]
   /** 兼容旧字段读取 */
   seenRunIds?: string[]
   rateLimitResetAt?: number
@@ -260,6 +266,7 @@ export function createGithubRepoTriggerProvider(opts?: {
       stopped: boolean
       polling: boolean
       hasRunningRun: boolean
+      hasFetchedRuns: boolean
       instance: TriggerInstanceConfig
       emit: TriggerEmitFn
       helpers: TriggerRuntimeHelpers
@@ -306,6 +313,36 @@ export function createGithubRepoTriggerProvider(opts?: {
     return base
   }
 
+  function sortAndCapTrackedRuns(
+    runs: Iterable<GithubWorkflowRunItem>,
+    maxTotal = 30
+  ): GithubWorkflowRunItem[] {
+    const arr = Array.from(runs)
+    arr.sort((a, b) => {
+      const sa = mapGithubRunStatus(a.status, a.conclusion)
+      const sb = mapGithubRunStatus(b.status, b.conclusion)
+      const aa = sa === 'running' || sa === 'queued' ? 0 : 1
+      const ab = sb === 'running' || sb === 'queued' ? 0 : 1
+      if (aa !== ab) return aa - ab
+      const ta = Date.parse(a.updated_at ?? a.created_at ?? '') || 0
+      const tb = Date.parse(b.updated_at ?? b.created_at ?? '') || 0
+      if (ta !== tb) return tb - ta
+      const na = Number(a.id)
+      const nb = Number(b.id)
+      if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return nb - na
+      return String(b.id).localeCompare(String(a.id))
+    })
+    const active: GithubWorkflowRunItem[] = []
+    const finished: GithubWorkflowRunItem[] = []
+    for (const r of arr) {
+      const st = mapGithubRunStatus(r.status, r.conclusion)
+      if (st === 'running' || st === 'queued') active.push(r)
+      else finished.push(r)
+    }
+    const remaining = Math.max(0, maxTotal - active.length)
+    return [...active, ...finished.slice(0, remaining)]
+  }
+
   function buildProgressSnapshot(
     instance: TriggerInstanceConfig,
     cfg: { owner: string; repo: string; authMode: 'gh-cli' | 'token-env' | 'anonymous'; pollIntervalMs?: number },
@@ -313,10 +350,16 @@ export function createGithubRepoTriggerProvider(opts?: {
     eventStats: { push: number; pr: number; issue: number },
     nextPollAt?: number
   ): TriggerProgressSnapshot {
-    const items: TriggerProgressItem[] = runs.slice(0, 10).map((run) => {
+    // 保留触发器建立后观测到的全部活跃与已结束 CI，由查看器默认仅展示活跃项并折叠已结束项
+    const orderedRuns = sortAndCapTrackedRuns(runs, 20)
+    const items: TriggerProgressItem[] = orderedRuns.map((run) => {
       const idStr = String(run.id)
       const status = mapGithubRunStatus(run.status, run.conclusion)
-      const durationMs = computeIsoDurationMs(run.run_started_at ?? run.created_at, run.status === 'completed' ? run.updated_at : undefined)
+      const isActive = status === 'running' || status === 'queued'
+      const durationMs = computeIsoDurationMs(
+        run.run_started_at ?? run.created_at,
+        run.status === 'completed' ? run.updated_at : undefined
+      )
       const shortSha = run.head_sha ? run.head_sha.slice(0, 7) : ''
       const actions: NonNullable<TriggerProgressItem['actions']> = []
       if (run.html_url && /^https?:\/\//i.test(run.html_url)) {
@@ -340,6 +383,7 @@ export function createGithubRepoTriggerProvider(opts?: {
         title: run.name || run.display_title || `Workflow #${idStr}`,
         subtitle: [run.head_branch, shortSha].filter(Boolean).join(' · ') || undefined,
         status,
+        group: isActive ? 'active' : 'finished',
         metrics: durationMs !== undefined
           ? [{ label: '耗时', value: `${Math.max(1, Math.round(durationMs / 1000))}s`, tone: status === 'failed' ? 'danger' : 'neutral' }]
           : undefined,
@@ -350,35 +394,49 @@ export function createGithubRepoTriggerProvider(opts?: {
       }
     })
 
-    const hasFailed = items.some((it) => it.status === 'failed')
-    const hasRunning = items.some((it) => it.status === 'running' || it.status === 'queued')
-    const overallStatus: TriggerProgressSnapshot['overallStatus'] = hasFailed
-      ? 'failed'
-      : hasRunning
-        ? 'running'
-        : items.length > 0
-          ? 'success'
-          : 'idle'
-
-    const runningCount = items.filter((it) => it.status === 'running' || it.status === 'queued').length
-    const failedCount = items.filter((it) => it.status === 'failed').length
-    const headline =
+    const runningCount = items.filter((it) => it.group === 'active').length
+    const finishedItems = items.filter((it) => it.group === 'finished')
+    const finishedCount = finishedItems.length
+    const latestFinishedFailed = finishedItems[0]?.status === 'failed'
+    const overallStatus: TriggerProgressSnapshot['overallStatus'] =
       runningCount > 0
-        ? `${cfg.owner}/${cfg.repo} · ${runningCount} 个运行中`
-        : failedCount > 0
-          ? `${cfg.owner}/${cfg.repo} · ${failedCount} 个失败`
-          : `${cfg.owner}/${cfg.repo} · 最近 ${items.length} 条 CI`
+        ? 'running'
+        : latestFinishedFailed
+          ? 'failed'
+          : finishedCount > 0
+            ? 'success'
+            : 'idle'
+
+    const headline =
+      runningCount > 0 && finishedCount > 0
+        ? `${cfg.owner}/${cfg.repo} · ${runningCount} 个运行中 · ${finishedCount} 个已结束`
+        : runningCount > 0
+          ? `${cfg.owner}/${cfg.repo} · ${runningCount} 个运行中`
+          : latestFinishedFailed
+            ? `${cfg.owner}/${cfg.repo} · 最近 CI 失败（${finishedCount} 个已结束）`
+            : finishedCount > 0
+              ? `${cfg.owner}/${cfg.repo} · 当前无运行中 CI（${finishedCount} 个已结束）`
+              : `${cfg.owner}/${cfg.repo} · 当前无运行中 CI`
+
+    const subscribed = (name: string) =>
+      instance.events.includes('*') || instance.events.includes(name)
+    const badges: NonNullable<TriggerProgressSnapshot['badges']> = []
+    if (subscribed('push')) {
+      badges.push({ label: 'Push', value: String(eventStats.push), tone: 'neutral' })
+    }
+    if (subscribed('pr-opened') || subscribed('pr-updated')) {
+      badges.push({ label: 'PR', value: String(eventStats.pr), tone: 'accent' })
+    }
+    if (subscribed('issue-opened') || subscribed('issue-comment')) {
+      badges.push({ label: 'Issue', value: String(eventStats.issue), tone: 'neutral' })
+    }
 
     return {
       triggerId: instance.id,
       providerType: instance.providerType,
       overallStatus,
       headline,
-      badges: [
-        { label: 'Push', value: String(eventStats.push), tone: 'neutral' },
-        { label: 'PR', value: String(eventStats.pr), tone: 'accent' },
-        { label: 'Issue', value: String(eventStats.issue), tone: 'neutral' },
-      ],
+      ...(badges.length > 0 ? { badges } : {}),
       items,
       updatedAt: Date.now(),
       nextPollAt,
@@ -464,6 +522,7 @@ export function createGithubRepoTriggerProvider(opts?: {
       stopped: boolean
       polling: boolean
       hasRunningRun: boolean
+      hasFetchedRuns: boolean
       lastRuns: GithubWorkflowRunItem[]
       lastEventStats: { push: number; pr: number; issue: number }
     },
@@ -585,26 +644,86 @@ export function createGithubRepoTriggerProvider(opts?: {
       const viewerActive = Boolean(helpers.isViewerActive?.())
       const needsRuns =
         subscribed('workflow-failed') || viewerActive || Boolean(optsPoll?.forceRuns)
-      let runsForSnapshot = entry.lastRuns
+      const trackedMap = new Map<string, GithubWorkflowRunItem>()
+      if (Array.isArray(state.trackedRuns)) {
+        for (const r of state.trackedRuns) {
+          if (r?.id !== undefined) trackedMap.set(String(r.id), r)
+        }
+      }
+      const isRunsBaseline = state.baselineCompletedRunIds === undefined
+      const baselineCompletedSet = new Set<string>(
+        Array.isArray(state.baselineCompletedRunIds) ? state.baselineCompletedRunIds : []
+      )
+      let baselineCutoffRunId =
+        typeof state.baselineCutoffRunId === 'number' && Number.isFinite(state.baselineCutoffRunId)
+          ? state.baselineCutoffRunId
+          : 0
+      if (isRunsBaseline) {
+        for (const oldId of seenFailedRunIds) {
+          const n = Number(oldId)
+          if (Number.isFinite(n) && n > baselineCutoffRunId) baselineCutoffRunId = n
+        }
+      }
+      let runsForSnapshot =
+        trackedMap.size > 0
+          ? sortAndCapTrackedRuns(trackedMap.values(), 30)
+          : entry.lastRuns
+
       if (needsRuns) {
         const runsUrl = `${apiBase}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/actions/runs?per_page=10`
+        const etagToSend =
+          isRunsBaseline || (!entry.hasFetchedRuns && !Array.isArray(state.trackedRuns))
+            ? undefined
+            : state.runsEtag
         const res = await requestGithub(
           runsUrl,
           { authMode: cfg.authMode, tokenEnvVar: cfg.tokenEnvVar },
-          state.runsEtag
+          etagToSend
         )
         checkRateLimit(res, state)
         if (res.status === 304) {
-          // 命中缓存，保留上一批 runsForSnapshot
+          // 命中缓存，保留持久化触发历史 trackedMap
+          entry.hasFetchedRuns = true
+          runsForSnapshot = sortAndCapTrackedRuns(trackedMap.values(), 30)
+          entry.lastRuns = runsForSnapshot
         } else if (!res.ok) {
           throw new Error(`GitHub actions/runs API 返回 HTTP ${res.status}`)
         } else {
+          entry.hasFetchedRuns = true
           const nextEtag = res.headers?.get?.('etag')
           if (nextEtag) state.runsEtag = nextEtag
           const data = (await res.json()) as { workflow_runs?: GithubWorkflowRunItem[] }
           const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : []
-          runsForSnapshot = runs
-          entry.lastRuns = runs
+
+          for (const run of runs) {
+            if (run?.id === undefined) continue
+            const idStr = String(run.id)
+            const numId = Number(run.id)
+            const status = mapGithubRunStatus(run.status, run.conclusion)
+            const isActive = status === 'running' || status === 'queued'
+            if (isRunsBaseline) {
+              if (isActive) {
+                trackedMap.set(idStr, run)
+              } else {
+                baselineCompletedSet.add(idStr)
+                if (Number.isFinite(numId) && numId > baselineCutoffRunId) {
+                  baselineCutoffRunId = numId
+                }
+              }
+            } else {
+              const isPreTriggerHistory =
+                !isActive &&
+                !trackedMap.has(idStr) &&
+                (baselineCompletedSet.has(idStr) ||
+                  (baselineCutoffRunId > 0 && Number.isFinite(numId) && numId <= baselineCutoffRunId))
+              if (!isPreTriggerHistory) {
+                trackedMap.set(idStr, run)
+              }
+            }
+          }
+
+          runsForSnapshot = sortAndCapTrackedRuns(trackedMap.values(), 30)
+          entry.lastRuns = runsForSnapshot
 
           for (const run of [...runs].reverse()) {
             if (run?.id === undefined) continue
@@ -642,11 +761,15 @@ export function createGithubRepoTriggerProvider(opts?: {
             })
           }
         }
+        state.baselineCompletedRunIds = Array.from(baselineCompletedSet).slice(-100)
+        state.baselineCutoffRunId = baselineCutoffRunId
+        state.trackedRuns = runsForSnapshot
       }
 
-      entry.hasRunningRun = runsForSnapshot.some(
-        (r) => r.status === 'queued' || r.status === 'in_progress' || r.status === 'waiting'
-      )
+      entry.hasRunningRun = runsForSnapshot.some((r) => {
+        const st = mapGithubRunStatus(r.status, r.conclusion)
+        return st === 'running' || st === 'queued'
+      })
 
       state.initialized = true
       state.seenEventIds = Array.from(seenEventIds).slice(-200)
@@ -705,6 +828,7 @@ export function createGithubRepoTriggerProvider(opts?: {
         stopped: false,
         polling: false,
         hasRunningRun: false,
+        hasFetchedRuns: false,
         instance,
         emit,
         helpers,
@@ -733,7 +857,7 @@ export function createGithubRepoTriggerProvider(opts?: {
         ? cfgCheck.data
         : { authMode: 'gh-cli' as const, pollIntervalMs: 60_000 }
       if (active) {
-        if (entry.lastRuns.length === 0 && cfg.authMode !== 'anonymous' && !entry.polling) {
+        if (!entry.hasFetchedRuns && cfg.authMode !== 'anonymous' && !entry.polling) {
           if (entry.timer) clearTimeout(entry.timer)
           entry.timer = undefined
           entry.nextPollAt = undefined

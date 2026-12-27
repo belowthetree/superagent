@@ -7,6 +7,7 @@ import {
   DeckHudOverlay,
   FileExplorerWindow,
   FocusBorderOverlay,
+  I18nProvider,
   LauncherPlugin,
   LaunchpadPanel,
   MOTION_EXIT_MS,
@@ -14,15 +15,18 @@ import {
   StatusBarPlugin,
   WallpaperPlugin,
   WindowSwitcherPlugin,
+  useI18n,
   usePrefersReducedMotion,
   usePresence,
   type PluginDetailSlotRequest,
 } from '@superagent/builtin-plugins/client'
 import {
+  detectRuntimeSystemLocale,
   filterNodesForDisplay,
   formatDisplayBadge,
   resolveDisplayTopbarMode,
   resolveShellChromeTheme,
+  resolveSystemLocale,
 } from '@superagent/shared'
 import type {
   AgentOverlayContext,
@@ -46,6 +50,7 @@ import type {
   SceneNode,
   SecondaryTopbarMode,
   SnapPreviewState,
+  SupportedLocale,
   TaskbarStatus,
   ThemePresetId,
   ThemeTokens,
@@ -160,6 +165,7 @@ function releaseDragStyles(d: DragRuntime): void {
 }
 
 const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const { l } = useI18n()
   useAppearanceSync(rpc)
   const hashParams = useRef(parseWindowHashParams()).current
   const [displays, setDisplays] = useState<DisplayMetrics[]>([])
@@ -186,7 +192,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     supported: true,
     attached: false,
     mode: 'detached',
-    message: '未挂载至系统壁纸层',
+    message: l('未挂载至系统壁纸层', 'Not attached to system wallpaper layer'),
   })
   const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
   const [permissionQueue, setPermissionQueue] = useState<PermissionPromptRequest[]>([])
@@ -601,23 +607,23 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                         <button
                           type="button"
                           className="desk-light desk-light-close"
-                          title="从桌面移除"
-                          aria-label="从桌面移除"
+                          title={l('从桌面移除', 'Remove from desktop')}
+                          aria-label={l('从桌面移除', 'Remove from desktop')}
                           onClick={() => store.removeNode(node.id)}
                         />
                         <button
                           type="button"
                           className="desk-light desk-light-min"
                           data-on={node.locked || undefined}
-                          title={node.locked ? '解锁位置与尺寸' : '锁定位置与尺寸'}
-                          aria-label={node.locked ? '解锁' : '锁定'}
+                          title={node.locked ? l('解锁位置与尺寸', 'Unlock position & size') : l('锁定位置与尺寸', 'Lock position & size')}
+                          aria-label={node.locked ? l('解锁', 'Unlock') : l('锁定', 'Lock')}
                           onClick={() => store.updateNode(node.id, { locked: !node.locked })}
                         />
                         <button
                           type="button"
                           className="desk-light desk-light-zoom"
-                          title={node.frameless ? '恢复窗口边框' : '切换无边框'}
-                          aria-label={node.frameless ? '恢复窗口边框' : '切换无边框'}
+                          title={node.frameless ? l('恢复窗口边框', 'Restore window border') : l('切换无边框', 'Toggle frameless')}
+                          aria-label={node.frameless ? l('恢复窗口边框', 'Restore window border') : l('切换无边框', 'Toggle frameless')}
                           onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
                         />
                       </span>
@@ -632,7 +638,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       onMouseDown={(e) => e.stopPropagation()}
                     >
                       <button
-                        title="AI 局部魔改界面"
+                        title={l('AI 局部魔改界面', 'Modify widget with AI')}
                         onClick={() => openAgentModify(plugin.manifest.id)}
                         className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                         style={{ color: 'var(--desk-accent)' }}
@@ -641,7 +647,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       </button>
                       {!store.editMode && (
                         <button
-                          title="切换无边框"
+                          title={l('切换无边框', 'Toggle frameless')}
                           onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
                           className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                         >
@@ -651,14 +657,14 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       {store.editMode && (
                         <>
                           <button
-                            title="置顶"
+                            title={l('置顶', 'Bring to front')}
                             onClick={() => store.bringToFront(node.id)}
                             className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                           >
                             <ArrowUpToLine size={12} />
                           </button>
                           <button
-                            title="重启插件"
+                            title={l('重启插件', 'Restart plugin')}
                             onClick={() => void rpc.invoke('sandbox.restartPlugin', plugin.manifest.id)}
                             className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
                           >
@@ -685,7 +691,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       headerHeight={showHeader ? (isNeumorph ? 36 : 28) : 0}
                       displayId={currentDisplay?.id}
                       shouldPreserveOnUnmount={() => store.hasVisibleNode(node.id)}
-                      onAiRepair={(id) => openAgentRepair(id, plugin.lastError || '插件异常或熔断')}
+                      onAiRepair={(id) => openAgentRepair(id, plugin.lastError || l('插件异常或熔断', 'Plugin error or circuit-broken'))}
                       onRestart={(id) => void rpc.invoke('sandbox.restartPlugin', id)}
                       onDestroy={(id) => void rpc.invoke('sandbox.destroyPlugin', id)}
                     />
@@ -696,7 +702,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       theme={store.scene.theme}
                       rpc={rpc}
                       pointerEventsBlocked={Boolean(drag) || store.editMode}
-                      onAiRepair={(id) => openAgentRepair(id, plugin.lastError || '插件异常或熔断')}
+                      onAiRepair={(id) => openAgentRepair(id, plugin.lastError || l('插件异常或熔断', 'Plugin error or circuit-broken'))}
                       onRestart={(id) => void rpc.invoke('sandbox.restartPlugin', id)}
                       onDestroy={(id) => void rpc.invoke('sandbox.destroyPlugin', id)}
                     />
@@ -722,7 +728,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
               <div
                 key={`${node.id}-resize`}
                 onPointerDown={(e) => startDrag(node, 'resize', e)}
-                title="拖拽缩放"
+                title={l('拖拽缩放', 'Drag to resize')}
                 style={{
                   position: 'fixed',
                   left: node.x + node.w + 4,
@@ -825,6 +831,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const slots = useShellPluginSlots(rpc)
   const hashParams = useRef(parseWindowHashParams()).current
+  const { l } = useI18n()
   const [displays, setDisplays] = useState<DisplayMetrics[]>([])
   const [topbarModes, setTopbarModes] = useState<Record<string, SecondaryTopbarMode>>({})
   const [editMode, setEditMode] = useState(false)
@@ -837,7 +844,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     supported: true,
     attached: true,
     mode: 'bottom-lock',
-    message: '已锁定至桌面底层',
+    message: l('已锁定至桌面底层', 'Locked to desktop bottom layer'),
   })
   const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
   const [agentStatus, setAgentStatus] = useState<AgentStatusSummary | null>(null)
@@ -1504,6 +1511,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 }
 
 const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
+  const { l } = useI18n()
   const hashParams = useRef(parseWindowHashParams()).current
   const myDisplayId = hashParams.displayId
   const reducedMotion = usePrefersReducedMotion()
@@ -1596,7 +1604,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       if (!plugin || !plugin.enabled || plugin.status === 'error' || plugin.status === 'circuit-broken') {
         return (
           <div className="text-[11px] pt-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
-            插件详情视图已降级：插件未启用或不可用
+            {l('插件详情视图已降级：插件未启用或不可用', 'Plugin detail view degraded: plugin disabled or unavailable')}
           </div>
         )
       }
@@ -1604,7 +1612,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       if (!declaredView) {
         return (
           <div className="text-[11px] pt-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
-            {`插件详情视图已降级：插件未声明视图 ${req.viewId}`}
+            {l('插件详情视图已降级：插件未声明视图 {viewId}', 'Plugin detail view degraded: view {viewId} not declared', { viewId: req.viewId })}
           </div>
         )
       }
@@ -1630,7 +1638,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         />
       )
     },
-    [plugins, pluginsLoaded, themeTokens, rpc]
+    [plugins, pluginsLoaded, themeTokens, rpc, l]
   )
 
   const enterDir = deckState.pagerSide === 'left' ? 'l' : 'r'
@@ -1740,13 +1748,42 @@ const AgentSettingsApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 }
 
 export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
-  if (rpc.role === 'topbar') return <TopBarApp rpc={rpc} />
-  if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
-  if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
-  if (rpc.role === 'agent-settings') return <AgentSettingsApp rpc={rpc} />
-  if (rpc.role === 'explorer') return <ExplorerApp rpc={rpc} />
-  if (rpc.role === 'edge-dock') return <EdgeDockApp rpc={rpc} />
-  if (rpc.role === 'parked-window') return <ParkedWindowApp rpc={rpc} />
-  if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
-  return <DesktopApp rpc={rpc} />
+  const [locale, setLocale] = useState<SupportedLocale>(() =>
+    resolveSystemLocale(detectRuntimeSystemLocale())
+  )
+
+  useEffect(() => {
+    document.documentElement.lang = locale
+  }, [locale])
+
+  useEffect(() => {
+    let alive = true
+    const apply = (st?: AppearanceState | null) => {
+      if (!alive || !st?.effectiveLocale) return
+      setLocale(st.effectiveLocale)
+    }
+    void rpc
+      .invoke<AppearanceState>('shell.getAppearance')
+      .then(apply)
+      .catch(() => undefined)
+    const unsub = rpc.on<AppearanceState>('appearance:changed', apply)
+    return () => {
+      alive = false
+      unsub()
+    }
+  }, [rpc])
+
+  const content = (() => {
+    if (rpc.role === 'topbar') return <TopBarApp rpc={rpc} />
+    if (rpc.role === 'overlay') return <OverlayApp rpc={rpc} />
+    if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
+    if (rpc.role === 'agent-settings') return <AgentSettingsApp rpc={rpc} />
+    if (rpc.role === 'explorer') return <ExplorerApp rpc={rpc} />
+    if (rpc.role === 'edge-dock') return <EdgeDockApp rpc={rpc} />
+    if (rpc.role === 'parked-window') return <ParkedWindowApp rpc={rpc} />
+    if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
+    return <DesktopApp rpc={rpc} />
+  })()
+
+  return <I18nProvider locale={locale}>{content}</I18nProvider>
 }

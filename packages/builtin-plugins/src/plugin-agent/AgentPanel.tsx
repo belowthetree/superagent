@@ -60,6 +60,7 @@ import {
   type ToolRiskLevel,
 } from '@superagent/shared'
 import { motionClass } from '../motion'
+import { useI18n } from '../i18n'
 import { ComposerModelPicker, type ComposerTarget } from './ComposerModelPicker'
 import { WorkspaceSidebar } from './WorkspaceSidebar'
 import {
@@ -85,6 +86,7 @@ import {
   applySlashCommandSelection,
   detectSlashCommandQuery,
   filterSlashCommands,
+  getSlashCommandDescription,
   mergeAvailableSlashCommands,
   resolveDirectClientSlashCommand,
   resolveSlashNewTarget,
@@ -109,32 +111,6 @@ export interface AgentPanelProps {
 
 const DRAFT_NEW_KEY = '__new__'
 
-const STARTER_PROMPTS = [
-  '列出当前打开的窗口与所在屏幕',
-  '帮我创建一个剪贴板代码收藏挂件',
-  '把桌面切换为浅色主题并检查插件状态',
-  '检查当前工作区状态并总结最近修改',
-]
-
-const RISK_META: Record<ToolRiskLevel, { label: string; tone: string }> = {
-  read: { label: '只读', tone: 'desk-chip-success' },
-  mutate: { label: '变更', tone: '' },
-  dangerous: { label: '危险', tone: 'desk-chip-danger' },
-}
-
-const SOURCE_LABELS: Record<'builtin' | 'plugin' | 'mcp' | 'acp', string> = {
-  builtin: '内置',
-  plugin: '插件',
-  mcp: 'MCP',
-  acp: 'ACP',
-}
-
-const POLICY_OPTIONS: Array<{ id: AgentApprovalPolicy; label: string; desc: string }> = [
-  { id: 'strict', label: '严格', desc: '每次变更与危险操作都需确认' },
-  { id: 'balanced', label: '平衡', desc: '变更可按会话放行，危险始终确认' },
-  { id: 'trusted', label: '信任', desc: '变更自动放行，危险始终确认' },
-]
-
 function formatJson(value: unknown): string {
   if (typeof value === 'string') return value
   try {
@@ -155,6 +131,145 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   onSwitchToDeck,
   onClose,
 }) => {
+  const { l, t, locale, formatDateTime } = useI18n()
+  const starterPrompts = useMemo(
+    () => [
+      l('列出当前打开的窗口与所在屏幕', 'List currently open windows and their displays'),
+      l('帮我创建一个剪贴板代码收藏挂件', 'Create a clipboard code snippet widget for me'),
+      l(
+        '把桌面切换为浅色主题并检查插件状态',
+        'Switch desktop to light theme and check plugin status'
+      ),
+      l(
+        '检查当前工作区状态并总结最近修改',
+        'Check current workspace status and summarize recent changes'
+      ),
+    ],
+    [l]
+  )
+  const riskMeta = useMemo<Record<ToolRiskLevel, { label: string; tone: string }>>(
+    () => ({
+      read: { label: l('只读', 'Read-only'), tone: 'desk-chip-success' },
+      mutate: { label: l('变更', 'Mutate'), tone: '' },
+      dangerous: { label: l('危险', 'Dangerous'), tone: 'desk-chip-danger' },
+    }),
+    [l]
+  )
+  const sourceLabels = useMemo<Record<'builtin' | 'plugin' | 'mcp' | 'acp', string>>(
+    () => ({
+      builtin: l('内置', 'Built-in'),
+      plugin: l('插件', 'Plugin'),
+      mcp: 'MCP',
+      acp: 'ACP',
+    }),
+    [l]
+  )
+  const policyOptions = useMemo<
+    Array<{ id: AgentApprovalPolicy; label: string; desc: string }>
+  >(
+    () => [
+      {
+        id: 'strict',
+        label: l('严格', 'Strict'),
+        desc: l(
+          '每次变更与危险操作都需确认',
+          'Require approval for all mutations and dangerous actions'
+        ),
+      },
+      {
+        id: 'balanced',
+        label: l('平衡', 'Balanced'),
+        desc: l(
+          '变更可按会话放行，危险始终确认',
+          'Allow mutations per session; always confirm dangerous actions'
+        ),
+      },
+      {
+        id: 'trusted',
+        label: l('信任', 'Trusted'),
+        desc: l(
+          '变更自动放行，危险始终确认',
+          'Auto-allow mutations; always confirm dangerous actions'
+        ),
+      },
+    ],
+    [l]
+  )
+  const localizeReasoningOption = useCallback(
+    (opt: ReasoningOptionItem): ReasoningOptionItem => {
+      switch (opt.id) {
+        case 'default':
+          return opt.label === '默认'
+            ? {
+                ...opt,
+                label: l('默认', 'Default'),
+                desc:
+                  opt.desc === '跟随模型默认思考强度'
+                    ? l('跟随模型默认思考强度', 'Follow model default reasoning effort')
+                    : opt.desc,
+              }
+            : opt
+        case 'none':
+          return opt.label === '关闭'
+            ? {
+                ...opt,
+                label: l('关闭', 'Off'),
+                desc:
+                  opt.desc === '关闭扩展思考（如模型支持）'
+                    ? l('关闭扩展思考（如模型支持）', 'Disable extended thinking (if supported)')
+                    : opt.desc,
+              }
+            : opt
+        case 'low':
+          return opt.label === '低'
+            ? {
+                ...opt,
+                label: l('低', 'Low'),
+                desc:
+                  opt.desc === '轻度思考，响应更快'
+                    ? l('轻度思考，响应更快', 'Light reasoning for faster responses')
+                    : opt.desc,
+              }
+            : opt
+        case 'medium':
+          return opt.label === '中'
+            ? {
+                ...opt,
+                label: l('中', 'Medium'),
+                desc:
+                  opt.desc === '平衡速度与推理深度'
+                    ? l('平衡速度与推理深度', 'Balance speed and reasoning depth')
+                    : opt.desc,
+              }
+            : opt
+        case 'high':
+          return opt.label === '高'
+            ? {
+                ...opt,
+                label: l('高', 'High'),
+                desc:
+                  opt.desc === '深度推理，适合复杂任务'
+                    ? l('深度推理，适合复杂任务', 'Deep reasoning for complex tasks')
+                    : opt.desc,
+              }
+            : opt
+        case 'xhigh':
+          return opt.label === '极高'
+            ? {
+                ...opt,
+                label: l('极高', 'XHigh'),
+                desc:
+                  opt.desc === '最大思考深度（如模型支持）'
+                    ? l('最大思考深度（如模型支持）', 'Maximum reasoning depth (if supported)')
+                    : opt.desc,
+              }
+            : opt
+        default:
+          return opt
+      }
+    },
+    [l]
+  )
   const isHome = variant === 'home'
   const [sessions, setSessions] = useState<AgentSessionMeta[]>([])
   const [workspaces, setWorkspaces] = useState<AgentWorkspace[]>([])
@@ -742,16 +857,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               })
               .catch(() => null)
             if (!res) {
-              showNotice('开启路由新会话失败：目标路由不存在或未启用')
+              showNotice(
+                l(
+                  '开启路由新会话失败：目标路由不存在或未启用',
+                  'Failed to start new router session: target router not found or disabled'
+                )
+              )
               return
             }
             if (res.blocked || res.dropped) {
-              showNotice(res.message || '指令已被路由 Hook 拦截')
+              showNotice(res.message || l('指令已被路由 Hook 拦截', 'Command blocked by router hook'))
               return
             }
             const created = res.session
             if (!created) {
-              showNotice(res.message || '开启路由新会话失败')
+              showNotice(res.message || l('开启路由新会话失败', 'Failed to start new router session'))
               return
             }
             loadSessionSeqRef.current += 1
@@ -765,7 +885,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             setActiveSessionId(created.id)
             setActiveSession(created)
             await Promise.all([refreshSessions(), refreshRouters()])
-            showNotice(`已归档旧会话，并为路由「${created.title}」开启新会话`)
+            showNotice(
+              l(
+                '已归档旧会话，并为路由「{title}」开启新会话',
+                'Archived previous session and started a new session for router "{title}"',
+                { title: created.title }
+              )
+            )
             return
           }
 
@@ -802,13 +928,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             setActiveSessionId(created.id)
             setActiveSession(created)
             await refreshSessions()
-            showNotice(shouldArchivePrev ? '已归档旧会话并创建新会话' : '已创建新会话')
+            showNotice(
+              shouldArchivePrev
+                ? l('已归档旧会话并创建新会话', 'Archived previous session and created a new session')
+                : l('已创建新会话', 'Created a new session')
+            )
           }
           return
         }
         if (name === 'compact') {
           if (!activeSessionIdRef.current) {
-            showNotice('请先打开一个会话再压缩上下文')
+            showNotice(l('请先打开一个会话再压缩上下文', 'Open a session before compacting context'))
             return
           }
           if (
@@ -825,16 +955,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               })
               .catch(() => null)
             if (!res) {
-              showNotice('压缩上下文失败')
+              showNotice(l('压缩上下文失败', 'Failed to compact context'))
               return
             }
             if (res.blocked || res.dropped) {
-              showNotice(res.message || '指令已被路由 Hook 拦截')
+              showNotice(res.message || l('指令已被路由 Hook 拦截', 'Command blocked by router hook'))
               return
             }
             showNotice(
               res.message ||
-                (res.ok ? `已压缩 ${res.summarizedCount ?? 0} 条消息` : '无需压缩')
+                (res.ok
+                  ? l('已压缩 {count} 条消息', 'Compacted {count} messages', {
+                      count: res.summarizedCount ?? 0,
+                    })
+                  : l('无需压缩', 'Nothing to compact'))
             )
             if (res.ok && activeSessionIdRef.current) {
               void loadSession(activeSessionIdRef.current)
@@ -847,7 +981,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               activeSessionIdRef.current
             )
             .catch(() => null)
-          showNotice(res?.message || (res?.ok ? `已压缩 ${res.summarizedCount} 条消息` : '无需压缩'))
+          showNotice(
+            res?.message ||
+              (res?.ok
+                ? l('已压缩 {count} 条消息', 'Compacted {count} messages', {
+                    count: res.summarizedCount,
+                  })
+                : l('无需压缩', 'Nothing to compact'))
+          )
           if (res?.ok && activeSessionIdRef.current) {
             void loadSession(activeSessionIdRef.current)
           }
@@ -855,7 +996,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
         if (name === 'memory') {
           setRightTab((t) => (t === 'memory' ? 'none' : 'memory'))
-          showNotice('已切换长期记忆侧栏')
+          showNotice(l('已切换长期记忆侧栏', 'Toggled long-term memory sidebar'))
           return
         }
         if (name === 'tools') {
@@ -877,23 +1018,31 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               .invoke<AgentConfig>('agent.updateConfig', { approvalPolicy: arg })
               .catch(() => null)
             if (cfg) setAgentConfig(cfg)
-            const label = POLICY_OPTIONS.find((p) => p.id === arg)?.label ?? arg
-            showNotice(`已切换工具审批策略为：${label}`)
+            const label = policyOptions.find((p) => p.id === arg)?.label ?? arg
+            showNotice(
+              l('已切换工具审批策略为：{label}', 'Tool approval policy set to: {label}', { label })
+            )
           } else {
-            showNotice('用法：/policy <strict|balanced|trusted>')
+            showNotice(
+              l('用法：/policy <strict|balanced|trusted>', 'Usage: /policy <strict|balanced|trusted>')
+            )
           }
           return
         }
         if (name === 'help') {
           showNotice(
-            `可用指令：${CLIENT_SLASH_COMMANDS.map((c) => `/${c.name}`).join('  ')}`
+            l('可用指令：{cmds}', 'Available commands: {cmds}', {
+              cmds: CLIENT_SLASH_COMMANDS.map((c) => `/${c.name}`).join('  '),
+            })
           )
           return
         }
       }
 
       if (activeSessionRef.current?.archived) {
-        showNotice('该会话已归档，请先恢复后再发送消息')
+        showNotice(
+          l('该会话已归档，请先恢复后再发送消息', 'This session is archived. Restore it before sending messages')
+        )
         return
       }
 
@@ -1000,7 +1149,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setErrorBanner({ message: err instanceof Error ? err.message : String(err) })
       }
     },
-    [rpc, activeDisplayId, isSearchRoleSession, loadSession, refreshSessions, openAgentSettings, showNotice]
+    [rpc, activeDisplayId, isSearchRoleSession, loadSession, refreshSessions, refreshRouters, openAgentSettings, showNotice, l, policyOptions]
   )
 
   useEffect(() => {
@@ -1027,12 +1176,23 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
 
     if (initialContext.action === 'repair' && initialContext.targetPluginId) {
-      const repairPrompt = `请使用 widget.repair 修复挂件 ${initialContext.targetPluginId} 的故障：${initialContext.errorMessage ?? '插件异常或熔断'}`
+      const repairPrompt = l(
+        '请使用 widget.repair 修复挂件 {id} 的故障：{err}',
+        'Use widget.repair to fix widget {id}: {err}',
+        {
+          id: initialContext.targetPluginId,
+          err: initialContext.errorMessage ?? l('插件异常或熔断', 'Plugin error or circuit-broken'),
+        }
+      )
       void sendPrompt(repairPrompt, { forceNewSession: false })
       return
     }
     if (initialContext.action === 'modify' && initialContext.targetPluginId) {
-      setInput(`请使用 widget.modify 修改挂件 ${initialContext.targetPluginId}：`)
+      setInput(
+        l('请使用 widget.modify 修改挂件 {id}：', 'Use widget.modify to modify widget {id}: ', {
+          id: initialContext.targetPluginId,
+        })
+      )
       requestAnimationFrame(() => textareaRef.current?.focus())
       return
     }
@@ -1044,7 +1204,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         requestAnimationFrame(() => textareaRef.current?.focus())
       }
     }
-  }, [initialContext, sendPrompt, openAgentSettings])
+  }, [initialContext, sendPrompt, openAgentSettings, loadSession, refreshSessions, l])
 
   const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current
@@ -1161,12 +1321,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   const activeReasoningOptions: ReasoningOptionItem[] = useMemo(() => {
-    if (composerTarget.providerKind === 'acp') {
-      const acpOpts = acpReasoningById[composerTarget.providerId]?.options
-      if (acpOpts && acpOpts.length > 0) return acpOpts
-    }
-    return REASONING_EFFORT_OPTIONS
-  }, [composerTarget.providerKind, composerTarget.providerId, acpReasoningById])
+    const raw =
+      composerTarget.providerKind === 'acp' && acpReasoningById[composerTarget.providerId]?.options?.length
+        ? acpReasoningById[composerTarget.providerId].options
+        : REASONING_EFFORT_OPTIONS
+    return raw.map(localizeReasoningOption)
+  }, [composerTarget.providerKind, composerTarget.providerId, acpReasoningById, localizeReasoningOption])
 
   useEffect(() => {
     if (composerTarget.providerKind !== 'acp') return
@@ -1207,16 +1367,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const matched = activeReasoningOptions.find((o) => o.id === reasoningEffort)
     if (matched) return matched
     if (reasoningEffort === '') {
-      return { id: '', label: '默认（跟随提供方）' }
+      return { id: '', label: l('默认（跟随提供方）', 'Default (follow provider)') }
     }
     if (reasoningEffort && reasoningEffort !== 'default') {
       return { id: reasoningEffort, label: reasoningEffort }
     }
     return (
       activeReasoningOptions.find((o) => o.id === 'default') ??
-      REASONING_EFFORT_OPTIONS[0]
+      localizeReasoningOption(REASONING_EFFORT_OPTIONS[0])
     )
-  }, [activeReasoningOptions, reasoningEffort])
+  }, [activeReasoningOptions, reasoningEffort, l, localizeReasoningOption])
 
   const activeRouterIdForSkills = useMemo(() => {
     if (activeSession?.sessionKind === 'router' && activeSession.routerId) {
@@ -1543,9 +1703,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setActiveSession(null)
         }
       }
-      showNotice(`已归档「${archived.title}」`)
+      showNotice(l('已归档「{title}」', 'Archived "{title}"', { title: archived.title }))
     },
-    [rpc, refreshSessions, loadSession, showNotice]
+    [rpc, refreshSessions, loadSession, showNotice, l]
   )
 
   const handleRestoreSession = useCallback(
@@ -1555,7 +1715,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           .invoke<AgentSessionDetail | null>('router.restoreSession', ses.id)
           .catch(() => null)
         if (!restored) {
-          showNotice('恢复路由会话失败：目标路由不存在')
+          showNotice(
+            l(
+              '恢复路由会话失败：目标路由不存在',
+              'Failed to restore router session: target router not found'
+            )
+          )
           return
         }
         loadSessionSeqRef.current += 1
@@ -1568,7 +1733,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setActiveSessionId(restored.id)
         setActiveSession(restored)
         await Promise.all([refreshSessions(), refreshRouters()])
-        showNotice(`已恢复路由会话「${restored.title}」为当前活跃会话`)
+        showNotice(
+          l(
+            '已恢复路由会话「{title}」为当前活跃会话',
+            'Restored router session "{title}" as active session',
+            { title: restored.title }
+          )
+        )
       } else {
         const restored = await rpc
           .invoke<AgentSessionMeta | null>('agent.archiveSession', ses.id, false)
@@ -1576,11 +1747,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         if (!restored) return
         await refreshSessions()
         await loadSession(ses.id)
-        showNotice(`已恢复会话「${restored.title}」`)
+        showNotice(l('已恢复会话「{title}」', 'Restored session "{title}"', { title: restored.title }))
       }
       requestAnimationFrame(() => textareaRef.current?.focus())
     },
-    [rpc, refreshSessions, refreshRouters, loadSession, showNotice]
+    [rpc, refreshSessions, refreshRouters, loadSession, showNotice, l]
   )
 
   const handleResetPrimarySearchRouter = useCallback(async () => {
@@ -1588,7 +1759,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const targetRouterId =
       binding?.routerId === undefined ? DEFAULT_SEARCH_ROUTER_ID : binding.routerId.trim()
     if (!targetRouterId) {
-      showNotice('当前未启用搜索路由')
+      showNotice(l('当前未启用搜索路由', 'Search router is currently disabled'))
       return
     }
     const prevSameRouterId =
@@ -1605,16 +1776,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       })
       .catch(() => null)
     if (!res) {
-      showNotice('开启路由新会话失败：目标路由不存在或未启用')
+      showNotice(
+        l(
+          '开启路由新会话失败：目标路由不存在或未启用',
+          'Failed to start new router session: target router not found or disabled'
+        )
+      )
       return
     }
     if (res.blocked || res.dropped) {
-      showNotice(res.message || '指令已被路由 Hook 拦截')
+      showNotice(res.message || l('指令已被路由 Hook 拦截', 'Command blocked by router hook'))
       return
     }
     const created = res.session
     if (!created) {
-      showNotice(res.message || '开启路由新会话失败')
+      showNotice(res.message || l('开启路由新会话失败', 'Failed to start new router session'))
       return
     }
     loadSessionSeqRef.current += 1
@@ -1629,9 +1805,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     setActiveSessionId(created.id)
     setActiveSession(created)
     await Promise.all([refreshSessions(), refreshRouters()])
-    showNotice(`已归档旧会话，并为路由「${created.title}」开启新会话`)
+    showNotice(
+      l(
+        '已归档旧会话，并为路由「{title}」开启新会话',
+        'Archived previous session and started a new session for router "{title}"',
+        { title: created.title }
+      )
+    )
     requestAnimationFrame(() => textareaRef.current?.focus())
-  }, [rpc, refreshSessions, refreshRouters, showNotice])
+  }, [rpc, refreshSessions, refreshRouters, showNotice, l])
 
   const handleApproval = async (approvalId: string, decision: AgentApprovalDecision) => {
     setPendingApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId))
@@ -1748,14 +1930,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         <button
           onClick={() => setDrawerOpen((v) => !v)}
           className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-          title="切换会话列表"
-          aria-label="切换会话列表"
+          title={l('切换会话列表', 'Toggle session list')}
+          aria-label={l('切换会话列表', 'Toggle session list')}
         >
           <PanelLeft size={14} />
         </button>
 
         <Bot size={17} style={{ color: 'var(--desk-accent)' }} className="shrink-0" />
-        <span className="desk-title shrink-0">桌面智体</span>
+        <span className="desk-title shrink-0">{l('桌面智体', 'Desktop Agent')}</span>
         {activeWorkspace && (
           <span className="desk-chip shrink-0 flex items-center gap-1" title={activeWorkspace.rootPath || activeWorkspace.name}>
             <span
@@ -1769,7 +1951,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         {agentStatus.runningCount > 0 && (
           <span className="desk-chip shrink-0 flex items-center gap-1" style={{ color: 'var(--desk-accent)' }}>
             <Loader2 size={11} className="animate-spin" />
-            运行中 {agentStatus.runningCount}
+            {l('运行中 {count}', 'Running {count}', { count: agentStatus.runningCount })}
           </span>
         )}
         {agentStatus.waitingApprovalCount > 0 && (
@@ -1777,11 +1959,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             className="desk-chip shrink-0"
             style={{ background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }}
           >
-            待审批 {agentStatus.waitingApprovalCount}
+            {l('待审批 {count}', 'Awaiting approval {count}', {
+              count: agentStatus.waitingApprovalCount,
+            })}
           </span>
         )}
         {initialContext?.targetPluginId && (
-          <span className="desk-chip shrink-0" title="上下文目标挂件">
+          <span className="desk-chip shrink-0" title={l('上下文目标挂件', 'Target widget')}>
             <Sparkles size={10} />
             {initialContext.targetPluginId}
           </span>
@@ -1793,11 +1977,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           <button
             onClick={onSwitchToDeck}
             className="desk-btn desk-btn-sm desk-pressable"
-            title={`切换到窗口翻页 (${enterKeyLabel})`}
+            title={l('切换到窗口翻页 ({key})', 'Switch to Deck ({key})', { key: enterKeyLabel })}
           >
             {deckDirs.enterDir === 'l' && <ChevronLeft size={13} />}
             <Layers size={13} style={{ color: 'var(--desk-accent)' }} />
-            <span>翻页</span>
+            <span>{l('翻页', 'Deck')}</span>
             {deckState && deckState.pages.length > 0 && (
               <span className="desk-chip tabular-nums">{deckState.pages.length}</span>
             )}
@@ -1809,17 +1993,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         <button
           onClick={() => setRightTab((t) => (t === 'memory' ? 'none' : 'memory'))}
           className={`desk-btn desk-btn-sm desk-pressable ${rightTab === 'memory' ? 'desk-btn-primary' : 'desk-btn-ghost'}`}
-          title="管理长期记忆"
+          title={l('管理长期记忆', 'Manage long-term memory')}
         >
           <Brain size={13} />
-          <span>记忆</span>
+          <span>{l('记忆', 'Memory')}</span>
         </button>
 
         <button
           onClick={() => openAgentSettings()}
           className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-          title="打开独立智体设置窗口"
-          aria-label="智体设置"
+          title={l('打开独立智体设置窗口', 'Open Agent Settings window')}
+          aria-label={l('智体设置', 'Agent Settings')}
         >
           <Settings size={14} />
         </button>
@@ -1828,8 +2012,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           <button
             onClick={onClose}
             className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-            title="关闭 (Esc) · 后台运行不会中止"
-            aria-label="关闭"
+            title={l('关闭 (Esc) · 后台运行不会中止', 'Close (Esc) · Runs continue in the background')}
+            aria-label={t('common.close')}
           >
             <X size={14} />
           </button>
@@ -1952,8 +2136,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       <Brain size={12} style={{ color: 'var(--desk-accent)' }} />
                       <span>
                         {snap
-                          ? `已注入长期记忆（${count}/${maxLines} 行）`
-                          : `首轮对话将自动注入长期记忆（当前 ${count}/${maxLines} 行）`}
+                          ? l('已注入长期记忆（{count}/{max} 行）', 'Long-term memory injected ({count}/{max} lines)', {
+                              count,
+                              max: maxLines,
+                            })
+                          : l(
+                              '首轮对话将自动注入长期记忆（当前 {count}/{max} 行）',
+                              'Long-term memory will be injected on first turn ({count}/{max} lines)',
+                              { count, max: maxLines }
+                            )}
                       </span>
                       <ChevronDown
                         size={11}
@@ -1969,7 +2160,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       className="text-[10.5px] cursor-pointer hover:opacity-100 opacity-75"
                       style={{ color: 'var(--desk-accent)' }}
                     >
-                      编辑记忆
+                      {l('编辑记忆', 'Edit memory')}
                     </button>
                   </div>
                   {memoryBannerOpen && (
@@ -1982,7 +2173,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       }}
                     >
                       {displayLines.length === 0 ? (
-                        <span>当前暂无可注入的长期记忆</span>
+                        <span>
+                          {l('当前暂无可注入的长期记忆', 'No long-term memory entries to inject')}
+                        </span>
                       ) : (
                         displayLines.map((line, i) => (
                           <div key={`inj-${i}`} className="truncate" title={line}>
@@ -2002,7 +2195,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             draft={draft}
             pendingUserMessage={pendingUserMessage}
             workspaceCwd={activeWorkspace?.rootPath}
-            starterPrompts={STARTER_PROMPTS}
+            starterPrompts={starterPrompts}
             onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
             onRetryPrompt={(prompt) => void sendPrompt(prompt)}
             onCopyText={copyTextToClipboard}
@@ -2051,11 +2244,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         size={14}
                         style={{ color: isDanger ? 'var(--desk-danger)' : 'var(--desk-warning)' }}
                       />
-                      <span className="font-semibold">请求执行工具</span>
+                      <span className="font-semibold">{l('请求执行工具', 'Tool Approval Request')}</span>
                       <span className="font-mono">{apr.toolName}</span>
-                      <span className="desk-chip">{SOURCE_LABELS[apr.source] ?? apr.source}</span>
-                      <span className={`desk-chip ${RISK_META[apr.risk].tone}`}>
-                        {RISK_META[apr.risk].label}
+                      <span className="desk-chip">{sourceLabels[apr.source] ?? apr.source}</span>
+                      <span className={`desk-chip ${riskMeta[apr.risk].tone}`}>
+                        {riskMeta[apr.risk].label}
                       </span>
                     </div>
                     <pre
@@ -2069,21 +2262,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         onClick={() => void handleApproval(apr.approvalId, 'deny')}
                         className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
                       >
-                        拒绝
+                        {l('拒绝', 'Deny')}
                       </button>
                       {apr.allowSessionOption && (
                         <button
                           onClick={() => void handleApproval(apr.approvalId, 'allow-session')}
                           className="desk-btn desk-btn-sm desk-pressable"
                         >
-                          本会话同类放行
+                          {l('本会话同类放行', 'Allow for session')}
                         </button>
                       )}
                       <button
                         onClick={() => void handleApproval(apr.approvalId, 'allow-once')}
                         className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                       >
-                        允许本次
+                        {l('允许本次', 'Allow once')}
                       </button>
                     </div>
                   </div>
@@ -2152,7 +2345,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                   }))
                                 }
                               />
-                              <span>启用</span>
+                              <span>{l('启用', 'Enable')}</span>
                             </label>
                           ) : (
                             <input
@@ -2181,14 +2374,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           onClick={() => void handleQuestionRespond(q.questionId, 'decline')}
                           className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
                         >
-                          拒绝
+                          {l('拒绝', 'Decline')}
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleQuestionRespond(q.questionId, 'accept')}
                           className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                         >
-                          提交
+                          {l('提交', 'Submit')}
                         </button>
                       </div>
                     </div>
@@ -2208,13 +2401,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     background: 'var(--desk-bg-control)',
                     borderColor: 'var(--desk-separator)',
                   }}
-                  aria-label="待发送队列"
+                  aria-label={l('待发送队列', 'Queued messages')}
                 >
                   <div
                     className="flex items-center justify-between text-[11px] font-medium"
                     style={{ color: 'var(--desk-text-secondary)' }}
                   >
-                    <span>待发送队列 ({queuedMessages.length})</span>
+                    <span>
+                      {l('待发送队列 ({count})', 'Queued ({count})', {
+                        count: queuedMessages.length,
+                      })}
+                    </span>
                   </div>
                   <div className="flex flex-col gap-1">
                     {queuedMessages.map((item) => (
@@ -2231,30 +2428,30 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             type="button"
                             onClick={() => void handleSendQueuedNow(item)}
                             className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable inline-flex items-center gap-1"
-                            title="打断当前回复并立即发送"
-                            aria-label="立即发送"
+                            title={l('打断当前回复并立即发送', 'Interrupt current run and send now')}
+                            aria-label={l('立即发送', 'Send now')}
                           >
                             <Send size={10} />
-                            <span>立即发送</span>
+                            <span>{l('立即发送', 'Send now')}</span>
                           </button>
                           <button
                             type="button"
                             onClick={() => void handleEditQueuedMessage(item)}
                             className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
-                            title="移回输入框编辑"
-                            aria-label="编辑"
+                            title={l('移回输入框编辑', 'Move back to composer to edit')}
+                            aria-label={t('common.edit')}
                           >
-                            编辑
+                            {t('common.edit')}
                           </button>
                           <button
                             type="button"
                             onClick={() => void handleCancelQueuedMessage(item)}
                             className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
                             style={{ color: 'var(--desk-danger)' }}
-                            title="从队列取消"
-                            aria-label="取消"
+                            title={l('从队列取消', 'Remove from queue')}
+                            aria-label={t('common.cancel')}
                           >
-                            取消
+                            {t('common.cancel')}
                           </button>
                         </div>
                       </div>
@@ -2276,7 +2473,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       style={{ color: 'var(--desk-text-secondary)' }}
                       className="shrink-0"
                     />
-                    <span className="truncate">已归档会话（只读预览）</span>
+                    <span className="truncate">
+                      {l('已归档会话（只读预览）', 'Archived session (read-only preview)')}
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -2284,7 +2483,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     className="desk-btn desk-btn-sm desk-btn-primary desk-pressable inline-flex items-center gap-1 shrink-0"
                   >
                     <ArchiveRestore size={12} />
-                    <span>恢复此会话</span>
+                    <span>{l('恢复此会话', 'Restore Session')}</span>
                   </button>
                 </div>
               )}
@@ -2312,7 +2511,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               {slashMenuOpen && (
                 <div
                   role="listbox"
-                  aria-label="斜杠命令补全"
+                  aria-label={l('斜杠命令补全', 'Slash command suggestions')}
                   className="absolute bottom-full left-0 right-0 mb-2 max-h-60 overflow-y-auto rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
                   style={{
                     zIndex: 65,
@@ -2353,11 +2552,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             className="text-[11px] truncate"
                             style={{ color: 'var(--desk-text-secondary)' }}
                           >
-                            {cmd.description}
+                            {getSlashCommandDescription(cmd, locale)}
                           </span>
                         </div>
                         <span className="desk-chip shrink-0 text-[9.5px]">
-                          {cmd.source === 'client' ? '内置' : cmd.kind === 'skill' ? '技能' : 'ACP'}
+                          {cmd.source === 'client'
+                            ? l('内置', 'Built-in')
+                            : cmd.kind === 'skill'
+                              ? l('技能', 'Skill')
+                              : 'ACP'}
                         </span>
                       </button>
                     )
@@ -2444,8 +2647,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 disabled={Boolean(activeSession?.archived)}
                 placeholder={
                   activeSession?.archived
-                    ? '已归档会话（只读预览），恢复后可继续对话...'
-                    : '输入指令，或键入 / 查看可用命令...'
+                    ? l(
+                        '已归档会话（只读预览），恢复后可继续对话...',
+                        'Archived session (read-only preview). Restore to continue...'
+                      )
+                    : l('输入指令，或键入 / 查看可用命令...', 'Type a message, or / for commands...')
                 }
                 className="w-full bg-transparent border-0 outline-none resize-none leading-relaxed px-3.5 pt-3 pb-1 disabled:opacity-55 disabled:cursor-not-allowed"
                 style={{
@@ -2476,8 +2682,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     <button
                       type="button"
                       onClick={() => setReasoningPopoverOpen((v) => !v)}
-                      title={currentReasoningOption.desc || '思考强度'}
-                      aria-label={`切换思考强度：${currentReasoningOption.label}`}
+                      title={currentReasoningOption.desc || l('思考强度', 'Reasoning effort')}
+                      aria-label={l('切换思考强度：{label}', 'Reasoning effort: {label}', {
+                        label: currentReasoningOption.label,
+                      })}
                       aria-expanded={reasoningPopoverOpen}
                       className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
                       style={{
@@ -2581,10 +2789,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       type="button"
                       onClick={() => setPolicyPopoverOpen((v) => !v)}
                       title={
-                        POLICY_OPTIONS.find((p) => p.id === agentConfig?.approvalPolicy)?.desc ??
-                        '工具审批策略'
+                        policyOptions.find((p) => p.id === agentConfig?.approvalPolicy)?.desc ??
+                        l('工具审批策略', 'Tool approval policy')
                       }
-                      aria-label="切换工具审批策略"
+                      aria-label={l('切换工具审批策略', 'Switch tool approval policy')}
                       aria-expanded={policyPopoverOpen}
                       className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
                       style={{
@@ -2604,8 +2812,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     >
                       <Shield size={12} className="shrink-0 opacity-80" />
                       <span>
-                        {POLICY_OPTIONS.find((p) => p.id === agentConfig?.approvalPolicy)?.label ??
-                          '平衡'}
+                        {policyOptions.find((p) => p.id === agentConfig?.approvalPolicy)?.label ??
+                          l('平衡', 'Balanced')}
                       </span>
                       <ChevronDown size={11} className="shrink-0 opacity-70" />
                     </button>
@@ -2618,7 +2826,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
                         }}
                       >
-                        {POLICY_OPTIONS.map((opt) => {
+                        {policyOptions.map((opt) => {
                           const selected = (agentConfig?.approvalPolicy ?? 'balanced') === opt.id
                           return (
                             <button
@@ -2687,8 +2895,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           background: 'var(--desk-accent)',
                           color: 'var(--desk-text-on-accent)',
                         }}
-                        title="加入待发送队列 (Enter)"
-                        aria-label="加入队列"
+                        title={l('加入待发送队列 (Enter)', 'Add to queue (Enter)')}
+                        aria-label={l('加入队列', 'Add to queue')}
                       >
                         <ListPlus size={14} />
                       </button>
@@ -2698,8 +2906,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       onClick={() => void handleCancelActiveRun()}
                       className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable"
                       style={{ background: 'var(--desk-danger)', color: '#ffffff' }}
-                      title="停止生成"
-                      aria-label="停止生成"
+                      title={l('停止生成', 'Stop generating')}
+                      aria-label={l('停止生成', 'Stop generating')}
                     >
                       <Square size={11} fill="currentColor" />
                     </button>
@@ -2714,8 +2922,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       background: 'var(--desk-accent)',
                       color: 'var(--desk-text-on-accent)',
                     }}
-                    title="发送 (Enter)"
-                    aria-label="发送"
+                    title={l('发送 (Enter)', 'Send (Enter)')}
+                    aria-label={l('发送', 'Send')}
                   >
                     <ArrowUp size={15} strokeWidth={2.2} />
                   </button>
@@ -2727,9 +2935,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               className="flex items-center justify-between px-1 pt-1.5 text-[10.5px]"
               style={{ color: 'var(--desk-text-secondary)' }}
             >
-              <span>Enter 发送 · Shift+Enter 换行 · Ctrl+Tab 切换会话 · Esc 收起（后台运行不中断）</span>
               <span>
-                {composerTarget.providerKind === 'acp' ? 'ACP 外部智能体' : '内置桌面智体'}
+                {l(
+                  'Enter 发送 · Shift+Enter 换行 · Ctrl+Tab 切换会话 · Esc 收起（后台运行不中断）',
+                  'Enter Send · Shift+Enter Newline · Ctrl+Tab Switch Session · Esc Hide (runs continue)'
+                )}
+              </span>
+              <span>
+                {composerTarget.providerKind === 'acp'
+                  ? l('ACP 外部智能体', 'External ACP Agent')
+                  : l('内置桌面智体', 'Built-in Desktop Agent')}
               </span>
             </div>
             </div>
@@ -2747,19 +2962,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               style={{ borderBottom: '1px solid var(--desk-separator)' }}
             >
               <div className="flex items-center gap-1.5 min-w-0">
-                <span>透明长期记忆</span>
+                <span>{l('透明长期记忆', 'Long-Term Memory')}</span>
                 <span
                   className={`desk-chip text-[10px] tabular-nums ${
                     memories.length >= MAX_MEMORY_LINES ? 'desk-chip-warning' : ''
                   }`}
                 >
-                  {memories.length} / {MAX_MEMORY_LINES} 行
+                  {l('{count} / {max} 行', '{count} / {max} lines', {
+                    count: memories.length,
+                    max: MAX_MEMORY_LINES,
+                  })}
                 </span>
               </div>
               <button
                 onClick={() => setRightTab('none')}
                 className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost"
-                aria-label="收起侧栏"
+                aria-label={l('收起侧栏', 'Close sidebar')}
               >
                 <X size={12} />
               </button>
@@ -2774,8 +2992,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     border: '1px solid var(--desk-warning)',
                   }}
                 >
-                  当前 {memories.length}/{MAX_MEMORY_LINES} 行（超出上限，下次整理时将自动收敛至{' '}
-                  {MAX_MEMORY_LINES} 行）
+                  {l(
+                    '当前 {count}/{max} 行（超出上限，下次整理时将自动收敛至 {max} 行）',
+                    'Currently {count}/{max} lines (over limit; will auto-compact to {max} lines on next consolidation)',
+                    { count: memories.length, max: MAX_MEMORY_LINES }
+                  )}
                 </div>
               )}
               {memories.length === MAX_MEMORY_LINES && (
@@ -2787,7 +3008,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     border: '1px solid var(--desk-separator)',
                   }}
                 >
-                  已达 {MAX_MEMORY_LINES} 行上限，请先编辑合并或删除旧条目
+                  {l(
+                    '已达 {max} 行上限，请先编辑合并或删除旧条目',
+                    'Reached the {max}-line limit; edit, merge, or delete an entry first',
+                    { max: MAX_MEMORY_LINES }
+                  )}
                 </div>
               )}
               <div className="desk-card p-2.5 flex flex-col gap-1.5">
@@ -2800,14 +3025,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       void handleAddMemory()
                     }
                   }}
-                  placeholder="新增单行记忆（如：副屏默认放浏览器）"
+                  placeholder={l(
+                    '新增单行记忆（如：副屏默认放浏览器）',
+                    'Add a single-line memory (e.g. open browser on secondary display)'
+                  )}
                   className="desk-field h-7 text-[11.5px]"
                 />
                 <div className="flex gap-1.5">
                   <input
                     value={newMemoryTags}
                     onChange={(e) => setNewMemoryTags(e.target.value)}
-                    placeholder="标签（逗号分隔）"
+                    placeholder={l('标签（逗号分隔）', 'Tags (comma-separated)')}
                     className="desk-field h-7 text-[11px] flex-1"
                   />
                   <button
@@ -2815,14 +3043,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     disabled={!newMemoryText.trim() || memories.length >= MAX_MEMORY_LINES}
                     className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                   >
-                    添加
+                    {l('添加', 'Add')}
                   </button>
                 </div>
               </div>
 
               {memories.length === 0 ? (
                 <div className="text-center py-6" style={{ color: 'var(--desk-text-secondary)' }}>
-                  暂无长期记忆（userdata/agent/memory.json）
+                  {l(
+                    '暂无长期记忆（userdata/agent/memory.json）',
+                    'No long-term memories yet (userdata/agent/memory.json)'
+                  )}
                 </div>
               ) : (
                 memories.map((m) => (
@@ -2866,13 +3097,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 onClick={() => setEditingMemoryId(null)}
                                 className="desk-btn desk-btn-sm"
                               >
-                                取消
+                                {t('common.cancel')}
                               </button>
                               <button
                                 onClick={saveEditingMemory}
                                 className="desk-btn desk-btn-sm desk-btn-primary"
                               >
-                                <Check size={11} /> 保存
+                                <Check size={11} /> {t('common.save')}
                               </button>
                             </div>
                           </>
@@ -2889,7 +3120,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           </div>
                           <div className="flex items-center gap-1">
                             <button
-                              title="编辑"
+                              title={t('common.edit')}
                               onClick={() => {
                                 setEditingMemoryId(m.id)
                                 setEditingMemoryText(m.text)
@@ -2899,7 +3130,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                               <Edit3 size={11} />
                             </button>
                             <button
-                              title="删除"
+                              title={t('common.delete')}
                               onClick={() => {
                                 void rpc.invoke('agent.deleteMemory', m.id).then(async () => {
                                   const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
@@ -2914,8 +3145,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           </div>
                         </div>
                         <div className="text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                          {new Date(m.updatedAt).toLocaleString('zh-CN')}
-                          {m.sourceSessionId ? ` · 来源 ${m.sourceSessionId.slice(0, 10)}` : ''}
+                          {formatDateTime(m.updatedAt)}
+                          {m.sourceSessionId
+                            ? l(' · 来源 {id}', ' · source {id}', {
+                                id: m.sourceSessionId.slice(0, 10),
+                              })
+                            : ''}
                         </div>
                       </>
                     )}

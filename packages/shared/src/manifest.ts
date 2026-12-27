@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { SupportedLocale } from './i18n'
 import type { ToolRiskLevel } from './agent'
 import { EdgeDockConfigSchema, type EdgeDockConfig } from './edge-dock'
 
@@ -76,6 +77,24 @@ export const PERMISSION_LABELS: Record<PluginPermission, string> = {
   'router.trigger.emit': '向路由 Agent 发送触发事件',
   'router.read': '读取路由 Agent 与触发器状态',
   'router.manage': '管理路由 Agent 与触发器配置',
+}
+
+export const PERMISSION_LABELS_EN: Record<PluginPermission, string> = {
+  'fs.scoped': 'Scoped sandbox file access',
+  'clipboard.read': 'Read system clipboard',
+  'clipboard.write': 'Write system clipboard',
+  'shell.open': 'Open external apps or URLs',
+  'os.window': 'Inspect or control external windows',
+  'llm.chat': 'Call LLM router',
+  'bus.pub': 'Publish cross-plugin events',
+  'bus.sub': 'Subscribe to cross-plugin events',
+  'router.trigger.emit': 'Emit trigger events to Router Agent',
+  'router.read': 'Read Router Agent & trigger status',
+  'router.manage': 'Manage Router Agent & trigger config',
+}
+
+export function getPermissionLabel(perm: PluginPermission, locale: SupportedLocale = 'zh-CN'): string {
+  return locale === 'en-US' ? PERMISSION_LABELS_EN[perm] ?? perm : PERMISSION_LABELS[perm] ?? perm
 }
 
 export const PropSchemaFieldSchema = z.object({
