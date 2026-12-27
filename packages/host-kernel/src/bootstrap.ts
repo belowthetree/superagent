@@ -174,6 +174,7 @@ let lastRecoverySnapshot: RecoverySnapshot | null = null
 let activeOverlayDisplayId: string | null = null
 let activeOverlayView: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null = null
 let lastOutsideDismissAt = 0
+let nativeDialogOpenCount = 0
 let activeOverlayContext: AgentOverlayContext | null = null
 let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
@@ -1791,6 +1792,7 @@ const OUTSIDE_CLICK_CLOSABLE_VIEWS = new Set(['launcher', 'agent', 'health'])
  * 原生鼠标钩子（由 `armOverlayClickCatcher` 启用）负责上报此类点击。
  */
 function handleOverlayOutsideClick(): void {
+  if (nativeDialogOpenCount > 0) return
   if (!activeOverlayView) {
     if (hostCtx?.get('edgeDock')?.handleOutsideClick()) {
       lastOutsideDismissAt = Date.now()
@@ -2637,7 +2639,23 @@ function createHostDeps(): HostRuntimeDeps {
     isExplorerDeckOpen,
     isExplorerPluginEnabled: () => isShellPluginEnabled('plugin-file-explorer'),
     consumeExplorerPendingPath,
-    pickDirectory: () => hostCtx?.get('osBridge')?.pickDirectory() ?? Promise.resolve(null),
+    pickDirectory: async () => {
+      const overlayBundle =
+        (activeOverlayDisplayId ? shellBundles.get(activeOverlayDisplayId) : undefined) ??
+        getPrimaryBundle()
+      const parent =
+        BrowserWindow.getFocusedWindow() ??
+        (activeOverlayView === 'agent' ? overlayBundle?.overlayWindow : undefined) ??
+        overlayBundle?.agentHomeWindow ??
+        getPrimaryBundle()?.agentHomeWindow ??
+        null
+      nativeDialogOpenCount += 1
+      try {
+        return (await hostCtx?.get('osBridge')?.pickDirectory(parent)) ?? null
+      } finally {
+        nativeDialogOpenCount = Math.max(0, nativeDialogOpenCount - 1)
+      }
+    },
     getAllWindows,
     toggleOverlayView,
     getActiveOverlayView: () => activeOverlayView,

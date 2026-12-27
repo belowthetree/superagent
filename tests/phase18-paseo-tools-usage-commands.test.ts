@@ -12,6 +12,7 @@ import {
   InspectHostService,
   IpcGatewayService,
   JitCompilerService,
+  OSBridgeService,
   PluginProtocolService,
   SandboxHostService,
   type HostRuntimeDeps,
@@ -1546,5 +1547,135 @@ describe('Phase 18: Paseo-inspired tool usage, MCP server, usage monitor, slash 
     expect(sidebarHtml).toContain('aria-label="归档会话"')
     // Archived worker session is excluded from the workspace's active count (0)
     expect(sidebarHtml).toContain('暂无会话')
+    // Quick create workspace from directory buttons
+    expect(sidebarHtml).toContain('aria-label="选择目录新建工作区"')
+    expect(sidebarHtml).toContain('选择目录新建工作区')
+    expect(sidebarHtml).toContain('aria-label="手动添加工作区"')
+
+    const {
+      deriveWorkspaceNameFromPath,
+      normalizeWorkspaceDir,
+      resolveDefaultNewSessionWorkspaceId,
+    } = (await import(sidebarModPath)) as {
+      deriveWorkspaceNameFromPath: (p: string) => string
+      normalizeWorkspaceDir: (p: string) => string
+      resolveDefaultNewSessionWorkspaceId: (
+        sessions: ReadonlyArray<{ id: string; workspaceId?: string }>,
+        workspaces: ReadonlyArray<{ id: string }>,
+        activeSessionId: string | null,
+        preferredWorkspaceId?: string | null
+      ) => string | undefined
+    }
+    expect(deriveWorkspaceNameFromPath('E:\\Project\\superagent')).toBe('superagent')
+    expect(deriveWorkspaceNameFromPath('E:\\Project\\superagent\\')).toBe('superagent')
+    expect(deriveWorkspaceNameFromPath('/home/user/demo/')).toBe('demo')
+    expect(deriveWorkspaceNameFromPath('E:\\')).toBe('E:\\')
+    expect(normalizeWorkspaceDir('E:\\Project\\Demo\\')).toBe(
+      normalizeWorkspaceDir('e:/project/demo')
+    )
+    expect(normalizeWorkspaceDir('/home/user/Demo/')).toBe('/home/user/Demo')
+    expect(normalizeWorkspaceDir('e:/')).toBe('e:/')
+
+    // resolveDefaultNewSessionWorkspaceId covers all 5 cases + preferredWorkspaceId override/fallback
+    const testWs = [{ id: 'ws-1' }, { id: 'ws-2' }]
+    const testSessions = [
+      { id: 's-ws', workspaceId: 'ws-1' },
+      { id: 's-deleted-ws', workspaceId: 'ws-gone' },
+      { id: 's-ungrouped' },
+      { id: 's-router' },
+    ]
+    expect(resolveDefaultNewSessionWorkspaceId(testSessions, testWs, 's-ws')).toBe('ws-1')
+    expect(
+      resolveDefaultNewSessionWorkspaceId(testSessions, testWs, 's-ws', 'ws-2')
+    ).toBe('ws-2')
+    expect(
+      resolveDefaultNewSessionWorkspaceId(testSessions, testWs, 's-ws', 'ws-deleted')
+    ).toBe('ws-1')
+    expect(
+      resolveDefaultNewSessionWorkspaceId(testSessions, testWs, 's-deleted-ws')
+    ).toBeUndefined()
+    expect(
+      resolveDefaultNewSessionWorkspaceId(testSessions, testWs, 's-ungrouped')
+    ).toBeUndefined()
+    expect(resolveDefaultNewSessionWorkspaceId(testSessions, testWs, 's-router')).toBeUndefined()
+    expect(resolveDefaultNewSessionWorkspaceId(testSessions, testWs, null)).toBeUndefined()
+
+    // OSBridgeService.pickDirectory(parentWindow) passes valid visible parent and falls back otherwise
+    const dialogCalls: Array<{ arity: number; parent?: unknown; options?: unknown }> = []
+    let nextDialogResult: { canceled: boolean; filePaths: string[] } = {
+      canceled: false,
+      filePaths: ['E:\\Project\\picked'],
+    }
+    const osBridge = new OSBridgeService(ctx, {
+      dialog: {
+        showOpenDialog: async (...args: unknown[]) => {
+          if (args.length === 2) {
+            dialogCalls.push({ arity: 2, parent: args[0], options: args[1] })
+          } else {
+            dialogCalls.push({ arity: 1, options: args[0] })
+          }
+          return nextDialogResult
+        },
+      } as unknown as Electron.Dialog,
+    })
+    const visibleParent = {
+      isDestroyed: () => false,
+      isVisible: () => true,
+    } as unknown as Electron.BrowserWindow
+    const destroyedParent = {
+      isDestroyed: () => true,
+      isVisible: () => true,
+    } as unknown as Electron.BrowserWindow
+    const hiddenParent = {
+      isDestroyed: () => false,
+      isVisible: () => false,
+    } as unknown as Electron.BrowserWindow
+
+    expect(await osBridge.pickDirectory(visibleParent)).toBe('E:\\Project\\picked')
+    expect(dialogCalls[0]?.arity).toBe(2)
+    expect(dialogCalls[0]?.parent).toBe(visibleParent)
+
+    expect(await osBridge.pickDirectory(destroyedParent)).toBe('E:\\Project\\picked')
+    expect(dialogCalls[1]?.arity).toBe(1)
+
+    expect(await osBridge.pickDirectory(hiddenParent)).toBe('E:\\Project\\picked')
+    expect(dialogCalls[2]?.arity).toBe(1)
+
+    nextDialogResult = { canceled: true, filePaths: [] }
+    expect(await osBridge.pickDirectory(visibleParent)).toBeNull()
+
+    const wsSelectedSidebarHtml = renderToStaticMarkup(
+      React.createElement(WorkspaceSidebar, {
+        workspaces: [{ id: ws.id, name: ws.name, createdAt: 1, updatedAt: 1 }],
+        sessions: [
+          {
+            id: 'w-in-ws',
+            title: '工作区对话',
+            pinned: false,
+            runtimeId: 'builtin',
+            workspaceId: ws.id,
+            createdAt: 1,
+            updatedAt: 90,
+            messageCount: 1,
+          },
+        ],
+        activeSessionId: 'w-in-ws',
+        agentStatus: { runningCount: 0, waitingApprovalCount: 0, activeRuns: [] },
+        pendingApprovalSessionIds: new Set<string>(),
+        width: 260,
+        onResizeWidth: () => undefined,
+        onSelectSession: () => undefined,
+        onCreateSession: () => undefined,
+        onPinSession: () => undefined,
+        onRenameSession: () => undefined,
+        onMoveSession: () => undefined,
+        onDeleteSession: () => undefined,
+        onCreateWorkspace: async () => undefined,
+        onUpdateWorkspace: () => undefined,
+        onDeleteWorkspace: () => undefined,
+        onPickDirectory: async () => null,
+      })
+    )
+    expect(wsSelectedSidebarHtml).toContain(`title="在工作区「${ws.name}」新建会话"`)
   })
 })

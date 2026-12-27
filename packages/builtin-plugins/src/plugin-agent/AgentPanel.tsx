@@ -1559,8 +1559,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               })
             }}
             onCreateWorkspace={async (input) => {
-              await rpc.invoke('agent.createWorkspace', input)
+              const created = await rpc.invoke<AgentWorkspace>('agent.createWorkspace', input)
               await refreshSessions()
+              return created
             }}
             onUpdateWorkspace={(id, patch) => {
               void rpc.invoke('agent.updateWorkspace', id, patch).then(() => refreshSessions())
@@ -1572,6 +1573,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             onOpenPath={(dir) => {
               void rpc.invoke('os.openPath', dir).catch(() => undefined)
             }}
+            onNotify={showNotice}
           />
         )}
 

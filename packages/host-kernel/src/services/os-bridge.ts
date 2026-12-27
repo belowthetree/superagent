@@ -580,14 +580,21 @@ export class OSBridgeService extends Service {
     gw.expose('clipboard.writeText', (text: string) => this.writeClipboard(text))
   }
 
-  async pickDirectory(): Promise<string | null> {
+  async pickDirectory(parentWindow?: Electron.BrowserWindow | null): Promise<string | null> {
     const dlg = this.electronDeps.dialog
     if (!dlg) return null
     try {
-      const res = await dlg.showOpenDialog({
+      const options: Electron.OpenDialogOptions = {
         title: '选择工作区目录',
         properties: ['openDirectory', 'createDirectory'],
-      })
+      }
+      const validParent =
+        parentWindow && !parentWindow.isDestroyed() && parentWindow.isVisible()
+          ? parentWindow
+          : null
+      const res = validParent
+        ? await dlg.showOpenDialog(validParent, options)
+        : await dlg.showOpenDialog(options)
       if (res.canceled || res.filePaths.length === 0) return null
       return res.filePaths[0] ?? null
     } catch {
