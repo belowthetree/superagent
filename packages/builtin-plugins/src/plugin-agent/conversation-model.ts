@@ -131,7 +131,7 @@ function inferKindFromName(name: string): ToolCallKind {
   if (/(?:^|[._:/-])(delete|delete_file|remove|rm|unlink)$/.test(lower)) {
     return 'delete'
   }
-  if (/(?:^|[._:/-])(search|grep|glob|find|ripgrep|web_search|search_files)$/.test(lower)) {
+  if (/(?:^|[._:/-])(search|grep|glob|find|ripgrep|web_search|search_files|list_dir)$/.test(lower)) {
     return 'search'
   }
   if (/(?:^|[._:/-])(fetch|web_fetch|http_get|curl|browse)$/.test(lower)) {
@@ -178,7 +178,7 @@ export function deriveToolCallMeta(
       break
     }
     case 'search': {
-      const q = readString(rec, ['query', 'pattern', 'regex', 'keyword']) ?? cleanTitle
+      const q = readString(rec, ['query', 'pattern', 'regex', 'keyword', 'path']) ?? cleanTitle
       if (q) summary = normalizeSingleLine(q, 140)
       break
     }

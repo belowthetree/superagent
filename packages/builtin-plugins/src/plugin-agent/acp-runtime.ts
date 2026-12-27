@@ -697,6 +697,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private readonly questionBridge?: AcpQuestionBridge
   private readonly connectionFactory: AcpConnectionFactory
   private readonly sessionMap = new Map<string, string>() // localSessionId -> acpSessionId
+  private readonly sessionMcpTools = new Map<string, Set<string>>() // localSessionId -> exposed MCP tool names
   private readonly activeRunByAcpSession = new Map<
     string,
     { localSessionId: string; runId: string; emit: (ev: AgentEvent) => void }
@@ -1177,6 +1178,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           this.conn = null
           this.initInfo = null
           this.sessionMap.clear()
+          this.sessionMcpTools.clear()
           this.lastAppliedReasoningBySession.clear()
         }
       })
@@ -1406,6 +1408,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       workspaceCwd?: string
       attachments?: unknown[]
       mcpServers?: AcpHttpMcpServerDeclaration[]
+      mcpToolNames?: string[]
+      resumeContextSummary?: string
       systemPrompt?: string
       turnSystemHint?: string
     },
@@ -1455,6 +1459,23 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       }
 
       acpSessionId = this.sessionMap.get(req.sessionId)
+      let reopenedForTools = false
+      const prevMcpTools = this.sessionMcpTools.get(req.sessionId)
+      if (
+        acpSessionId &&
+        req.mcpToolNames?.includes('session__report_to_router') &&
+        prevMcpTools &&
+        !prevMcpTools.has('session__report_to_router')
+      ) {
+        if (supportsSessionCloseCap(this.initInfo)) {
+          await conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
+        }
+        this.sessionMap.delete(req.sessionId)
+        this.sessionMcpTools.delete(req.sessionId)
+        this.lastAppliedReasoningBySession.delete(acpSessionId)
+        acpSessionId = undefined
+        reopenedForTools = true
+      }
       if (!acpSessionId) {
         isNewSession = true
         const cwd = resolveAbsoluteCwd(
@@ -1481,6 +1502,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         }
         acpSessionId = created.sessionId
         this.sessionMap.set(req.sessionId, acpSessionId)
+        this.sessionMcpTools.set(
+          req.sessionId,
+          attachedHostMcp ? new Set(req.mcpToolNames ?? []) : new Set()
+        )
         this.rememberConfigOptions(created, undefined)
       }
 
@@ -1533,16 +1558,25 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
 
       const trimmedSystemPrompt = req.systemPrompt?.trim()
       const trimmedTurnHint = req.turnSystemHint?.trim()
-      const effectivePrompt =
-        isNewSession && trimmedSystemPrompt
-          ? `<host_instructions>\n${trimmedSystemPrompt}${
-              attachedHostMcp
-                ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list 或 mcp__${HOST_MCP_SERVER_NAME}__router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、router.skill.read -> router__skill__read、desktop.inspect -> desktop__inspect）。`
-                : ''
-            }\n</host_instructions>\n\n${req.prompt}`
-          : !isNewSession && trimmedTurnHint
-            ? `<host_turn_context>\n${trimmedTurnHint}\n</host_turn_context>\n\n${req.prompt}`
-            : req.prompt
+      const trimmedResume = req.resumeContextSummary?.trim()
+      let effectivePrompt: string
+      if (isNewSession && trimmedSystemPrompt) {
+        effectivePrompt = `<host_instructions>\n${trimmedSystemPrompt}${
+          attachedHostMcp
+            ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list 或 mcp__${HOST_MCP_SERVER_NAME}__router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、router.skill.read -> router__skill__read、desktop.inspect -> desktop__inspect）。`
+            : ''
+        }\n</host_instructions>\n\n${req.prompt}`
+      } else {
+        const prefixParts: string[] = []
+        if (reopenedForTools && trimmedResume) {
+          prefixParts.push(`<previous_session_context>\n${trimmedResume}\n</previous_session_context>`)
+        }
+        if (trimmedTurnHint) {
+          prefixParts.push(`<host_turn_context>\n${trimmedTurnHint}\n</host_turn_context>`)
+        }
+        effectivePrompt =
+          prefixParts.length > 0 ? `${prefixParts.join('\n\n')}\n\n${req.prompt}` : req.prompt
+      }
 
       const res = await conn.request<PromptResponse>('session/prompt', {
         sessionId: acpSessionId,
@@ -1649,6 +1683,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     const acpSessionId = this.sessionMap.get(localSessionId)
     if (!acpSessionId) return
     this.sessionMap.delete(localSessionId)
+    this.sessionMcpTools.delete(localSessionId)
     this.lastAppliedReasoningBySession.delete(acpSessionId)
     const conn = this.conn
     if (conn && supportsSessionCloseCap(this.initInfo)) {
@@ -1669,6 +1704,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.initInfo = null
     this.connectPromise = null
     this.sessionMap.clear()
+    this.sessionMcpTools.clear()
     this.lastAppliedReasoningBySession.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()

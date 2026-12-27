@@ -11,6 +11,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_mac:
+        description: '跳过 macOS 构建（当 GitHub macOS Runner 队列拥堵时加速发布）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -58,8 +63,6 @@ jobs:
         include:
           - os: windows-latest
             platform: win
-          - os: macos-latest
-            platform: mac
           - os: ubuntu-latest
             platform: linux
     runs-on: ${{ matrix.os }}
@@ -109,11 +112,59 @@ jobs:
           path: dist/superagent-*
           if-no-files-found: error
 
+  build-mac:
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true' && inputs.skip_mac != true
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.3.4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download Electron runtime binary
+        run: node node_modules/electron/install.js
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Package portable bundle
+        run: node scripts/package-release.mjs
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: superagent-mac
+          path: dist/superagent-*
+          if-no-files-found: error
+
   release:
     needs:
       - check-version
       - build
-    if: needs.check-version.outputs.should_release == 'true'
+      - build-mac
+    if: |
+      always() &&
+      needs.check-version.result == 'success' &&
+      needs.check-version.outputs.should_release == 'true' &&
+      needs.build.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -124,6 +175,15 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Verify downloaded artifacts
+        env:
+          MAC_RESULT: ${{ needs.build-mac.result }}
+        run: |
+          ls -la dist
+          if [ "${MAC_RESULT}" != "success" ]; then
+            echo "::warning::macOS build did not complete (result=${MAC_RESULT}); publishing available Windows/Linux artifacts."
+          fi
 
       - name: Create and push tag
         env:

@@ -234,6 +234,59 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     },
   })
 
+  // ---- Runtime Discovery Tools (1) ----
+
+  add({
+    name: 'router.runtime.list',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'read',
+    description: '列出可用的智体运行时（内置桌面智体与外部 ACP 编码代理）、启停状态与能力说明，便于为代码/终端任务选择合适运行时',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async (_input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const [runtimes, cfg] = await Promise.all([
+        deps.ctx.agent.listRuntimes(),
+        deps.ctx.agent.getConfig().catch(() => null),
+      ])
+      const enriched = runtimes.map((rt) => {
+        const isBuiltin = rt.kind === 'builtin'
+        return {
+          ...rt,
+          capabilities: isBuiltin
+            ? {
+                desktopTools: true,
+                fileRead: true,
+                dirList: true,
+                shellExec: true,
+                codeEdit: false,
+                hostMcp: false,
+              }
+            : {
+                desktopTools: true,
+                fileRead: true,
+                dirList: true,
+                shellExec: true,
+                codeEdit: true,
+                hostMcp: true,
+              },
+          recommendedFor: isBuiltin
+            ? '桌面窗口操控、插件挂件与轻量只读文件/单命令排查（受审批控制）'
+            : '仓库代码阅读与修改、Git/CI 诊断、多步终端命令与工程任务',
+        }
+      })
+      const firstCoding = enriched.find(
+        (rt) => rt.kind === 'external' && rt.enabled && rt.available
+      )
+      return {
+        defaultRuntimeId: cfg?.defaultRuntime || 'builtin',
+        recommendedCodingRuntimeId: firstCoding?.id ?? 'builtin',
+        runtimes: enriched,
+      }
+    },
+  })
+
   // ---- Session Tools (6) ----
 
   add<{ workspaceId?: string; status?: 'running' | 'waiting-approval' | 'idle'; limit?: number }>({
@@ -344,9 +397,11 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     execute: async (input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
+      let workspaceDefaultRuntimeId: string | undefined
       if (input.workspaceId) {
         const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
         if (!wsCheck.ok) return wsCheck
+        workspaceDefaultRuntimeId = wsCheck.value.defaultRuntimeId?.trim() || undefined
       } else if (r.router.scope.mode !== 'all' && !r.router.scope.includeUngrouped) {
         return {
           ok: false,
@@ -354,9 +409,50 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
           message: '当前路由无权创建未分组会话，请指定范围内 workspaceId',
         }
       }
+
+      const runtimes = await deps.ctx.agent.listRuntimes().catch(() => [])
+      const requestedRuntimeId = input.runtimeId?.trim() || undefined
+      let resolvedRuntimeId = requestedRuntimeId
+      if (requestedRuntimeId) {
+        const matched = runtimes.find((rt) => rt.id === requestedRuntimeId)
+        if (!matched) {
+          return {
+            ok: false,
+            code: 'RUNTIME_NOT_FOUND',
+            message: `未找到运行时: ${requestedRuntimeId}`,
+            availableRuntimes: runtimes.map((rt) => ({
+              id: rt.id,
+              label: rt.label,
+              kind: rt.kind,
+              enabled: rt.enabled,
+              available: rt.available,
+            })),
+          }
+        }
+        if (matched.kind === 'external' && (!matched.enabled || !matched.available)) {
+          return {
+            ok: false,
+            code: 'RUNTIME_UNAVAILABLE',
+            message: `运行时 ${requestedRuntimeId} 当前未启用或不可用${matched.reason ? `: ${matched.reason}` : ''}`,
+            availableRuntimes: runtimes.map((rt) => ({
+              id: rt.id,
+              label: rt.label,
+              kind: rt.kind,
+              enabled: rt.enabled,
+              available: rt.available,
+            })),
+          }
+        }
+      } else if (workspaceDefaultRuntimeId) {
+        const matched = runtimes.find((rt) => rt.id === workspaceDefaultRuntimeId)
+        if (matched && (matched.kind === 'builtin' || (matched.enabled && matched.available))) {
+          resolvedRuntimeId = matched.id
+        }
+      }
+
       const created = await deps.ctx.agent.createSession({
         title: input.title,
-        runtimeId: input.runtimeId,
+        runtimeId: resolvedRuntimeId,
         workspaceId: input.workspaceId,
         sessionKind: 'worker',
         parentRouterId: r.router.id,

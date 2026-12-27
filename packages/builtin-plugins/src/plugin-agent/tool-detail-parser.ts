@@ -538,6 +538,11 @@ export function buildToolCallDetail(input: {
         filePaths = resRec.filePaths.filter((p): p is string => typeof p === 'string')
       } else if (Array.isArray(resRec.files)) {
         filePaths = resRec.files.filter((p): p is string => typeof p === 'string')
+      } else if (Array.isArray(resRec.entries)) {
+        const entryPaths = resRec.entries
+          .map((e) => (isRecord(e) ? readStr(e, ['path', 'relativePath']) : undefined))
+          .filter((p): p is string => Boolean(p))
+        if (entryPaths.length > 0) filePaths = entryPaths
       }
       content = readStr(resRec, ['content', 'text', 'output'])
     } else if (typeof input.result === 'string') {

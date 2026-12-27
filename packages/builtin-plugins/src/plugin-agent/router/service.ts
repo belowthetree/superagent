@@ -1730,6 +1730,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     correlationId?: string
     traceId?: string
     trustLevel?: RouterTrustLevel
+    kind?: 'progress' | 'blocker' | 'question' | 'result'
     summary: string
     content: string
     urgent?: boolean

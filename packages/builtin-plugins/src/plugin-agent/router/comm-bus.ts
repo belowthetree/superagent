@@ -300,6 +300,11 @@ export class AgentCommBus {
       return { ok: false, code: scopeCheck.code, message: scopeCheck.message }
     }
 
+    // 持久化子会话与父路由的关联，确保后续 ACP 工具刷新与无 correlationId 回报均可定位
+    await this.deps.ctx.agent
+      .setSessionParentRouter(input.sessionId, router.id)
+      .catch(() => false)
+
     const before = await this.deps.hookEngine.runHooks('router:before-dispatch', {
       router,
       targetSessionId: input.sessionId,
@@ -889,14 +894,15 @@ export class AgentCommBus {
     correlationId?: string
     traceId?: string
     trustLevel?: RouterTrustLevel
+    kind?: 'progress' | 'blocker' | 'question' | 'result'
     summary: string
     content: string
     urgent?: boolean
   }): Promise<{ ok: boolean; messageId?: string; error?: string }> {
     let targetRouterId = input.routerId
     let targetRouterSessionId: string | undefined
+    const dispatches = await this.deps.store.listDispatches({ limit: 200 })
     if (input.correlationId) {
-      const dispatches = await this.deps.store.listDispatches({ limit: 200 })
       const matched = dispatches.find(
         (d) =>
           d.correlationId === input.correlationId &&
@@ -908,9 +914,40 @@ export class AgentCommBus {
         targetRouterSessionId = matched.fromRouterSessionId || undefined
       }
     }
+    if (targetRouterId && !targetRouterSessionId) {
+      const fallbackDispatch = dispatches.find(
+        (d) =>
+          d.fromRouterId === targetRouterId &&
+          d.targetKind === 'session' &&
+          d.targetId === input.sessionId &&
+          Boolean(d.fromRouterSessionId)
+      )
+      if (fallbackDispatch) {
+        targetRouterSessionId = fallbackDispatch.fromRouterSessionId || undefined
+      } else {
+        const routerCfg = await this.deps.getRouter(targetRouterId)
+        targetRouterSessionId = routerCfg?.persistentSessionId || undefined
+      }
+    }
     if (!targetRouterId) {
       return { ok: false, error: '当前会话未关联任何父路由 Agent' }
     }
+
+    const kindPrefixMap: Record<NonNullable<typeof input.kind>, string> = {
+      progress: '[进度]',
+      blocker: '[阻塞]',
+      question: '[请示]',
+      result: '[结果]',
+    }
+    const rawSummary = input.summary.trim()
+    const prefix = input.kind ? kindPrefixMap[input.kind] : ''
+    const hasExistingTag = /^\s*\[(?:进度|阻塞|请示|结果|progress|blocker|question|result)\]/i.test(
+      rawSummary
+    )
+    const formattedSummary = prefix && !hasExistingTag ? `${prefix} ${rawSummary}` : rawSummary
+    const shouldWake =
+      input.urgent ?? (input.kind === 'blocker' || input.kind === 'question')
+
     const msg = await this.deps.store.pushMailbox({
       routerId: targetRouterId,
       routerSessionId: targetRouterSessionId,
@@ -919,10 +956,10 @@ export class AgentCommBus {
       correlationId: input.correlationId,
       traceId: input.traceId,
       trustLevel: input.trustLevel ?? 'trusted-user',
-      summary: input.summary,
+      summary: formattedSummary,
       content: input.content,
     })
-    if (input.urgent) {
+    if (shouldWake) {
       this.deps.scheduleMailboxWakeup(targetRouterId, targetRouterSessionId)
     }
     return { ok: true, messageId: msg.id }

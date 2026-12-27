@@ -19,6 +19,7 @@ import {
 import type { AgentTool } from '@superagent/host-kernel'
 import type { AgentSessionStore } from './session-store'
 import type { WidgetPipelineEngine } from './widget-pipeline'
+import { registerBuiltinWorkspaceTools } from './workspace-tools'
 
 export interface ToolFilterOptions {
   callerKind?: 'worker' | 'router'
@@ -158,6 +159,10 @@ export class AgentToolRegistry {
           return false
         }
       }
+    }
+
+    if (tool.builtinRuntimeOnly && filter?.runtimeId && filter.runtimeId !== 'builtin') {
+      return false
     }
 
     const callerKind = filter?.callerKind ?? 'worker'
@@ -892,6 +897,8 @@ export function registerBuiltinDesktopTools(
       return { ok: true, pluginId: input.pluginId }
     },
   })
+
+  registerBuiltinWorkspaceTools(registry)
 }
 
 /**

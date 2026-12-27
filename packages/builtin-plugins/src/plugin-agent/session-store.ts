@@ -406,6 +406,20 @@ export class AgentSessionStore {
     })
   }
 
+  async setSessionParentRouter(sessionId: string, routerId: string): Promise<boolean> {
+    const cleanRouterId = routerId.trim()
+    if (!cleanRouterId) return false
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail || detail.sessionKind === 'router' || detail.parentRouterId) {
+        return false
+      }
+      detail.parentRouterId = cleanRouterId
+      await this.writeSessionUnlocked(detail)
+      return true
+    })
+  }
+
   async markSessionUnread(sessionId: string, unread: boolean): Promise<AgentSessionMeta | null> {
     return this.enqueue(async () => {
       const detail = await this.getSession(sessionId)

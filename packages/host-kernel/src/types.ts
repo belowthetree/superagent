@@ -125,6 +125,7 @@ export interface AgentToolContext {
   sessionId: string
   runId: string
   activeDisplayId?: string
+  workspaceRootPath?: string
   signal: AbortSignal
   emitProgress: (message: string) => void
   callerKind?: 'worker' | 'router'
@@ -143,6 +144,8 @@ export interface AgentTool<TInput = unknown, TOutput = unknown> {
   inputSchema: Record<string, unknown>
   risk: ToolRiskLevel
   visibility?: 'all' | 'worker' | 'router'
+  /** 仅在 `runtimeId` 为空或 `'builtin'` 时暴露，避免重复注入到外部 ACP 或 External MCP。 */
+  builtinRuntimeOnly?: boolean
   timeoutMs?: number
   pluginId?: string
   serverId?: string
@@ -172,6 +175,8 @@ export interface AgentRuntimeAdapter {
       workspaceCwd?: string
       attachments?: unknown[]
       mcpServers?: AcpHttpMcpServerDeclaration[]
+      mcpToolNames?: string[]
+      resumeContextSummary?: string
       systemPrompt?: string
       turnSystemHint?: string
     },
@@ -317,6 +322,7 @@ export interface AgentServiceContract {
   ): Promise<AgentWorkspace | null>
   deleteWorkspace(id: string, opts?: { deleteSessions?: boolean }): Promise<boolean>
   moveSessionToWorkspace(sessionId: string, workspaceId: string | null): Promise<AgentSessionMeta | null>
+  setSessionParentRouter(sessionId: string, routerId: string): Promise<boolean>
   pickDirectory(): Promise<string | null>
   listMemories(): Promise<AgentMemoryEntry[]>
   addMemory(text: string, tags?: string[], sourceSessionId?: string): Promise<AgentMemoryEntry>
@@ -725,6 +731,7 @@ export interface AgentRouterServiceContract {
     correlationId?: string
     traceId?: string
     trustLevel?: RouterTrustLevel
+    kind?: 'progress' | 'blocker' | 'question' | 'result'
     summary: string
     content: string
     urgent?: boolean

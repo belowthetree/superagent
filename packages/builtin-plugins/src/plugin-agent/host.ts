@@ -280,7 +280,17 @@ export class AgentService extends Service implements AgentServiceContract {
     this.usageStore = new AgentUsageStore(this.sessionStore.agentDir, true)
     this.externalMcpServer = new ExternalMcpServer({
       agentDir: this.sessionStore.agentDir,
-      listTools: () => this.toolRegistry.listAllowed({ callerKind: 'router', toolPolicy: { allow: ['*'], includeDesktopTools: true, includePluginTools: true, includeMcpTools: false } }),
+      listTools: () =>
+        this.toolRegistry.listAllowed({
+          callerKind: 'router',
+          runtimeId: 'external-mcp',
+          toolPolicy: {
+            allow: ['*'],
+            includeDesktopTools: true,
+            includePluginTools: true,
+            includeMcpTools: false,
+          },
+        }),
       executeTool: (tool, args) =>
         executeToolWithTimeout(
           tool,
@@ -313,11 +323,21 @@ export class AgentService extends Service implements AgentServiceContract {
         properties: {
           summary: { type: 'string', description: '简短摘要' },
           content: { type: 'string', description: '详细进展或阻塞说明' },
+          kind: {
+            type: 'string',
+            enum: ['progress', 'blocker', 'question', 'result'],
+            description: '可选上报类型（blocker/question 默认立即唤醒父路由）',
+          },
           urgent: { type: 'boolean', description: '是否立即唤醒父路由处理' },
         },
       },
       execute: async (rawInput, toolCtx) => {
-        const input = rawInput as { summary: string; content: string; urgent?: boolean }
+        const input = rawInput as {
+          summary: string
+          content: string
+          kind?: 'progress' | 'blocker' | 'question' | 'result'
+          urgent?: boolean
+        }
         const router = ctx.get('agentRouter')
         if (!router) {
           return { ok: false, error: 'agentRouter 服务当前不可用' }
@@ -328,6 +348,7 @@ export class AgentService extends Service implements AgentServiceContract {
           correlationId: toolCtx.correlationId,
           traceId: toolCtx.traceId,
           trustLevel: toolCtx.trustLevel,
+          kind: input.kind,
           summary: input.summary,
           content: input.content,
           urgent: input.urgent,
@@ -1142,6 +1163,10 @@ export class AgentService extends Service implements AgentServiceContract {
     return this.sessionStore.moveSessionToWorkspace(sessionId, workspaceId)
   }
 
+  setSessionParentRouter(sessionId: string, routerId: string): Promise<boolean> {
+    return this.sessionStore.setSessionParentRouter(sessionId, routerId)
+  }
+
   async pickDirectory(): Promise<string | null> {
     if (this.ownerCtx.hostDeps.pickDirectory) {
       return this.ownerCtx.hostDeps.pickDirectory()
@@ -1674,7 +1699,9 @@ export class AgentService extends Service implements AgentServiceContract {
     rawArgs: unknown,
     sessionParentRouterId: string | undefined,
     hostToolCalls: AgentToolCallRecord[],
-    emitEvent: (ev: AgentEvent) => void
+    emitEvent: (ev: AgentEvent) => void,
+    workspace?: AgentWorkspace | null,
+    opts?: { requestSignal?: AbortSignal }
   ): Promise<{ ok: boolean; serializedOutput: string }> {
     const routerSpec = req.internalRouterRun
     const toolCallId = `mcp-host-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
@@ -1706,9 +1733,9 @@ export class AgentService extends Service implements AgentServiceContract {
     let truncated = false
     let errText: string | undefined
 
-    if (run.controller.signal.aborted) {
+    if (run.controller.signal.aborted || opts?.requestSignal?.aborted) {
       record.status = 'cancelled'
-      errText = '当前运行已取消'
+      errText = opts?.requestSignal?.aborted ? 'MCP 客户端连接已断开' : '当前运行已取消'
       toolOutputPayload = { ok: false, cancelled: true, error: errText }
     } else if (!registered) {
       errText = `未找到工具: ${hostToolName}`
@@ -1733,11 +1760,14 @@ export class AgentService extends Service implements AgentServiceContract {
           cfg,
           toolCallId,
           registered,
-          check.value
+          check.value,
+          opts?.requestSignal
         )
-        if (decision === 'cancelled' || run.controller.signal.aborted) {
+        if (decision === 'cancelled' || run.controller.signal.aborted || opts?.requestSignal?.aborted) {
           record.status = 'cancelled'
-          errText = '当前运行已取消'
+          errText = opts?.requestSignal?.aborted && !run.controller.signal.aborted
+            ? 'MCP 客户端连接已断开，已取消审批/调用'
+            : '当前运行已取消'
           toolOutputPayload = { ok: false, cancelled: true, error: errText }
         } else if (decision === 'deny') {
           record.status = 'denied'
@@ -1750,6 +1780,27 @@ export class AgentService extends Service implements AgentServiceContract {
           }
         } else {
           record.status = 'running'
+          const combinedController = new AbortController()
+          const onRunAbort = () => {
+            if (!combinedController.signal.aborted) {
+              combinedController.abort(run.controller.signal.reason ?? new Error('Cancelled'))
+            }
+          }
+          const onMcpDisconnect = () => {
+            if (!combinedController.signal.aborted) {
+              const discErr = new Error('MCP 客户端连接已断开') as Error & {
+                code?: string
+                isToolTimeout?: boolean
+                isMcpDisconnect?: boolean
+              }
+              discErr.code = 'TOOL_TIMEOUT'
+              discErr.isToolTimeout = true
+              discErr.isMcpDisconnect = true
+              combinedController.abort(discErr)
+            }
+          }
+          run.controller.signal.addEventListener('abort', onRunAbort, { once: true })
+          opts?.requestSignal?.addEventListener('abort', onMcpDisconnect, { once: true })
           try {
             const rawResult = await executeToolWithTimeout(
               registered,
@@ -1758,7 +1809,8 @@ export class AgentService extends Service implements AgentServiceContract {
                 sessionId: run.sessionId,
                 runId: run.runId,
                 activeDisplayId: req.activeDisplayId,
-                signal: run.controller.signal,
+                workspaceRootPath: workspace?.rootPath,
+                signal: combinedController.signal,
                 callerKind: routerSpec ? 'router' : 'worker',
                 routerId:
                   routerSpec?.routerId ??
@@ -1795,9 +1847,11 @@ export class AgentService extends Service implements AgentServiceContract {
             record.result = trunc.value
             record.truncated = truncated
           } catch (err) {
-            if (run.controller.signal.aborted) {
+            if (run.controller.signal.aborted || opts?.requestSignal?.aborted) {
               record.status = 'cancelled'
-              errText = '当前运行已取消'
+              errText = opts?.requestSignal?.aborted && !run.controller.signal.aborted
+                ? 'MCP 客户端连接已断开'
+                : '当前运行已取消'
               toolOutputPayload = { ok: false, cancelled: true, error: errText }
             } else {
               errText = err instanceof Error ? err.message : String(err)
@@ -1805,6 +1859,9 @@ export class AgentService extends Service implements AgentServiceContract {
               record.status = 'error'
               record.error = errText
             }
+          } finally {
+            run.controller.signal.removeEventListener('abort', onRunAbort)
+            opts?.requestSignal?.removeEventListener('abort', onMcpDisconnect)
           }
         }
       }
@@ -1968,7 +2025,7 @@ export class AgentService extends Service implements AgentServiceContract {
                   this.toolRegistry
                     .listSummaries()
                     .find((t) => toMcpToolName(t.name) === mcpName)?.name,
-                executeTool: (hostToolName, args) =>
+                executeTool: (hostToolName, args, execOpts) =>
                   this.executeHostToolForExternalRun(
                     run,
                     req,
@@ -1978,7 +2035,9 @@ export class AgentService extends Service implements AgentServiceContract {
                     args,
                     sessionParentRouterId,
                     hostToolCalls,
-                    emit
+                    emit,
+                    workspace,
+                    execOpts
                   ),
               }),
             ]
@@ -1995,6 +2054,48 @@ export class AgentService extends Service implements AgentServiceContract {
         return
       }
 
+      const hasWorkerReportTool =
+        !req.internalRouterRun &&
+        allowedMcpToolNames.has('session__report_to_router') &&
+        Boolean(req.callerRouterId || req.correlationId || sessionParentRouterId)
+      const workerRouterHint = hasWorkerReportTool
+        ? [
+            `[父路由协作提示] 当前任务来自父路由 Agent（${req.provenance?.senderLabel || req.callerRouterId || sessionParentRouterId || 'parent-router'}）。`,
+            '- 你可以通过 MCP 工具 `session__report_to_router`（参数 `{ summary, content, kind?, urgent? }`）主动向父路由上报阶段进展（`progress`）、阻塞/缺少能力（`blocker`）、请示决策（`question`）或关键结果（`result`）。',
+            '- 遇到阻塞、缺少工具/权限或需要父路由介入时，请调用 `session__report_to_router` 并设 `kind: "blocker"` 或 `kind: "question"`（默认会立即唤醒父路由）。',
+            '- 正常完成任务时直接输出清晰最终结论即可。',
+          ].join('\n')
+        : undefined
+      let resumeContextSummary: string | undefined
+      if (hasWorkerReportTool) {
+        const detail = await this.sessionStore.getSession(run.sessionId).catch(() => null)
+        if (detail && detail.messages.length > 0) {
+          const msgs = detail.messages
+          const last = msgs[msgs.length - 1]
+          const prior =
+            last && last.role === 'user' && last.content.trim() === req.prompt.trim()
+              ? msgs.slice(0, -1)
+              : msgs
+          const relevant = prior
+            .filter(
+              (m) =>
+                m.kind !== 'summary' &&
+                m.kind !== 'error' &&
+                (m.role === 'user' || m.role === 'assistant') &&
+                m.content.trim().length > 0
+            )
+            .slice(-6)
+          if (relevant.length > 0) {
+            const lines = relevant.map(
+              (m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.trim().slice(0, 600)}`
+            )
+            const joined = lines.join('\n\n')
+            resumeContextSummary =
+              joined.length > 3000 ? `${joined.slice(0, 3000)}…` : joined
+          }
+        }
+      }
+
       await adapter.sendTurn(
         {
           sessionId: run.sessionId,
@@ -2006,8 +2107,10 @@ export class AgentService extends Service implements AgentServiceContract {
           workspaceCwd: workspace?.rootPath,
           attachments: req.attachments,
           mcpServers: mcpDecls,
+          mcpToolNames: Array.from(allowedMcpToolNames),
+          ...(resumeContextSummary ? { resumeContextSummary } : {}),
           systemPrompt: req.internalRouterRun?.systemPrompt,
-          turnSystemHint: req.internalRouterRun?.turnSystemHint,
+          turnSystemHint: req.internalRouterRun?.turnSystemHint ?? workerRouterHint,
         },
         emit,
         run.controller.signal
@@ -2054,7 +2157,13 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private buildSystemPrompt(
     activeDisplayId?: string,
-    workspace?: AgentWorkspace | null
+    workspace?: AgentWorkspace | null,
+    routerContext?: {
+      routerId?: string
+      routerLabel?: string
+      correlationId?: string
+      hasReportTool?: boolean
+    }
   ): string {
     const snap = this.ownerCtx.inspectHost.getSnapshot()
     const displays = this.ownerCtx.hostDeps.listDisplays?.() ?? []
@@ -2093,7 +2202,14 @@ export class AgentService extends Service implements AgentServiceContract {
           id: workspace.id,
           name: workspace.name,
           rootPath: workspace.rootPath,
-        })}`
+        })}`,
+        '工作区工具提示：内置智体可使用 `fs.list_dir`（默认含 `.github` 等隐藏目录）、`fs.read_file` 与 `shell.exec`（受审批策略管控）检查当前工作区文件与运行只读命令。'
+      )
+    }
+
+    if (routerContext?.hasReportTool) {
+      lines.push(
+        `父路由协作提示：当前会话由父路由 Agent（${routerContext.routerLabel || routerContext.routerId || 'parent-router'}）调度或关联。遇到阻塞、缺少工具/权限、需要跨工作区协助或需阶段回报时，请主动调用 \`session.report_to_router({ summary, content, kind?, urgent? })\`；其中 \`kind: "blocker" | "question"\` 或 \`urgent: true\` 会立即唤醒父路由介入。正常完工时直接输出清晰的最终结论即可。`
       )
     }
 
@@ -2105,9 +2221,11 @@ export class AgentService extends Service implements AgentServiceContract {
     cfg: AgentConfig,
     toolCallId: string,
     tool: AgentTool,
-    args: unknown
+    args: unknown,
+    extraAbortSignal?: AbortSignal
   ): Promise<AgentApprovalDecision | 'cancelled'> {
     if (tool.risk === 'read') return 'allow-once'
+    if (extraAbortSignal?.aborted || run.controller.signal.aborted) return 'cancelled'
 
     const isUntrusted = run.trustLevel === 'untrusted-trigger'
     let effectivePolicy: AgentApprovalPolicy = run.approvalPolicyOverride ?? cfg.approvalPolicy
@@ -2148,6 +2266,15 @@ export class AgentService extends Service implements AgentServiceContract {
     const decisionPromise = new Promise<AgentApprovalDecision | 'cancelled'>((resolve) => {
       this.state.pendingApprovals.set(approvalId, { req: approvalReq, resolve })
     })
+    const onExtraAbort = () => {
+      const pending = this.state.pendingApprovals.get(approvalId)
+      if (!pending) return
+      this.state.pendingApprovals.delete(approvalId)
+      pending.resolve('cancelled')
+    }
+    if (extraAbortSignal) {
+      extraAbortSignal.addEventListener('abort', onExtraAbort, { once: true })
+    }
     this.emitAgentEvent({
       type: 'approval-required',
       sessionId: run.sessionId,
@@ -2157,7 +2284,12 @@ export class AgentService extends Service implements AgentServiceContract {
     })
     this.broadcastStatus()
 
-    const decision = await decisionPromise
+    let decision: AgentApprovalDecision | 'cancelled'
+    try {
+      decision = await decisionPromise
+    } finally {
+      extraAbortSignal?.removeEventListener('abort', onExtraAbort)
+    }
 
     run.status = 'running'
     run.pendingApprovalId = undefined
@@ -2193,10 +2325,19 @@ export class AgentService extends Service implements AgentServiceContract {
   ): Promise<void> {
     const routerSpec = req.internalRouterRun
     const toolFilter = this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
+    const toolDefs = this.toolRegistry.toLlmToolDefinitions(toolFilter)
+    const hasReportTool =
+      !routerSpec &&
+      Boolean(sessionParentRouterId || req.callerRouterId || req.correlationId) &&
+      toolDefs.some((d) => d.function.name === 'session.report_to_router')
     const systemPrompt = routerSpec
       ? routerSpec.systemPrompt
-      : this.buildSystemPrompt(req.activeDisplayId, workspace)
-    const toolDefs = this.toolRegistry.toLlmToolDefinitions(toolFilter)
+      : this.buildSystemPrompt(req.activeDisplayId, workspace, {
+          routerId: req.callerRouterId ?? sessionParentRouterId,
+          routerLabel: req.provenance?.senderLabel,
+          correlationId: req.correlationId,
+          hasReportTool,
+        })
     const maxSteps = Math.max(1, routerSpec?.maxSteps ?? cfg.maxSteps ?? 12)
     const failureCounts = new Map<string, number>()
 
@@ -2490,6 +2631,7 @@ export class AgentService extends Service implements AgentServiceContract {
                     sessionId: run.sessionId,
                     runId: run.runId,
                     activeDisplayId: req.activeDisplayId,
+                    workspaceRootPath: workspace?.rootPath,
                     signal: run.controller.signal,
                     callerKind: routerSpec ? 'router' : 'worker',
                     routerId:

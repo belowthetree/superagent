@@ -1655,8 +1655,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, [])
 
   const handleCreateSession = async (workspaceId?: string) => {
-    const runtimeId =
-      composerTarget.providerKind === 'acp' ? composerTarget.providerId : 'builtin'
+    const targetWs = workspaceId ? workspaces.find((w) => w.id === workspaceId) : undefined
+    const wsDefaultRuntime = targetWs?.defaultRuntimeId?.trim()
+    const wsRuntimeUsable =
+      wsDefaultRuntime === 'builtin' ||
+      Boolean(wsDefaultRuntime && agentConfig?.externalRuntimes?.[wsDefaultRuntime]?.enabled)
+    const runtimeId = wsRuntimeUsable && wsDefaultRuntime
+      ? wsDefaultRuntime
+      : composerTarget.providerKind === 'acp'
+        ? composerTarget.providerId
+        : 'builtin'
     const created = await rpc
       .invoke<AgentSessionDetail>('agent.createSession', {
         runtimeId,

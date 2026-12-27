@@ -17,7 +17,11 @@ export interface HostMcpToolExecutionResult {
 export interface HostMcpSessionBindingInput {
   listTools: () => AgentTool[]
   resolveHostToolName?: (mcpName: string) => string | undefined
-  executeTool: (hostToolName: string, args: unknown) => Promise<HostMcpToolExecutionResult>
+  executeTool: (
+    hostToolName: string,
+    args: unknown,
+    opts?: { requestSignal?: AbortSignal }
+  ) => Promise<HostMcpToolExecutionResult>
 }
 
 interface SessionBinding {
@@ -26,7 +30,13 @@ interface SessionBinding {
   token: string
   listTools: () => AgentTool[]
   resolveHostToolName?: (mcpName: string) => string | undefined
-  executeTool: ((hostToolName: string, args: unknown) => Promise<HostMcpToolExecutionResult>) | null
+  executeTool:
+    | ((
+        hostToolName: string,
+        args: unknown,
+        opts?: { requestSignal?: AbortSignal }
+      ) => Promise<HostMcpToolExecutionResult>)
+    | null
   mcpToHostName: Map<string, string>
 }
 
@@ -356,45 +366,60 @@ export class HostToolMcpBridge {
       ? (parsed as JsonRpcRequest[])
       : [parsed as JsonRpcRequest]
 
+    // 监听 res.close 而非 req.close：Node 22 读取完请求体后 req.close 会立即触发
+    const httpAbortController = new AbortController()
+    const onResponseClose = () => {
+      if (!res.writableEnded && !httpAbortController.signal.aborted) {
+        httpAbortController.abort(new Error('MCP_CLIENT_DISCONNECTED'))
+      }
+    }
+    res.on('close', onResponseClose)
+
     let hasInitialize = false
     const responses: JsonRpcResponse[] = []
-    for (const msg of messages) {
-      if (!msg || typeof msg !== 'object') {
-        responses.push({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32600, message: 'Invalid Request' },
-        })
-        continue
+    try {
+      for (const msg of messages) {
+        if (!msg || typeof msg !== 'object') {
+          responses.push({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Invalid Request' },
+          })
+          continue
+        }
+        if (msg.method === 'initialize') {
+          hasInitialize = true
+        }
+        const rpcRes = await this.dispatchJsonRpc(binding, msg, httpAbortController.signal)
+        if (rpcRes) {
+          responses.push(rpcRes)
+        }
       }
-      if (msg.method === 'initialize') {
-        hasInitialize = true
-      }
-      const rpcRes = await this.dispatchJsonRpc(binding, msg)
-      if (rpcRes) {
-        responses.push(rpcRes)
-      }
-    }
 
-    if (responses.length === 0) {
-      res.writeHead(202)
-      res.end()
-      return
-    }
+      if (res.writableEnded || res.destroyed) return
+      if (responses.length === 0) {
+        res.writeHead(202)
+        res.end()
+        return
+      }
 
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json; charset=utf-8',
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json; charset=utf-8',
+      }
+      if (hasInitialize) {
+        headers['Mcp-Session-Id'] = binding.bindingId
+      }
+      res.writeHead(200, headers)
+      res.end(JSON.stringify(isBatch ? responses : responses[0]))
+    } finally {
+      res.off('close', onResponseClose)
     }
-    if (hasInitialize) {
-      headers['Mcp-Session-Id'] = binding.bindingId
-    }
-    res.writeHead(200, headers)
-    res.end(JSON.stringify(isBatch ? responses : responses[0]))
   }
 
   private async dispatchJsonRpc(
     binding: SessionBinding,
-    msg: JsonRpcRequest
+    msg: JsonRpcRequest,
+    requestSignal?: AbortSignal
   ): Promise<JsonRpcResponse | null> {
     const isNotification = msg.id === undefined
     if (isNotification) {
@@ -481,7 +506,7 @@ export class HostToolMcpBridge {
           }
         }
         try {
-          const execRes = await binding.executeTool(hostToolName, rawArgs)
+          const execRes = await binding.executeTool(hostToolName, rawArgs, { requestSignal })
           return {
             jsonrpc: '2.0',
             id,
