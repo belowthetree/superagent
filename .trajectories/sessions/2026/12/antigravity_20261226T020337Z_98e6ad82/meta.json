@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "98e6ad82-2ab4-4459-aa33-3da391cdd7f7",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-4-carbon-high"
+  ],
+  "started_at": "2026-12-26T02:03:37Z",
+  "updated_at": "2026-12-26T03:55:25Z",
+  "turn_count": 2,
+  "step_count": 28,
+  "token_summary": {
+    "input_tokens": 342417,
+    "cache_read_tokens": 2814093,
+    "output_tokens": 27167
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "944aa4593fa2c6d96df28168eab46cc89d71cc49",
+    "head_commit": "944aa4593fa2c6d96df28168eab46cc89d71cc49",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 16,
+      "insertions": 1845,
+      "deletions": 40
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 81,
+    "counts_by_category": {
+      "home_path": 24,
+      "workspace_path": 57
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm typecheck ; Write-Host \"=== TYPECHECK EXIT: $LASTEXITCODE ===\" ; pnpm build:native-hook ; Write-Host \"=== NATIVE HOOK EXIT: $LASTEXITCODE ===\" ; pnpm test ; Write-Host \"=== TEST EXIT: $LASTEXITCODE ===\""
+  }
+}

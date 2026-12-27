@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "18f04442-ee32-4ef1-9563-fff5b01f0490",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-25T12:51:37Z",
+  "updated_at": "2026-12-25T13:15:44Z",
+  "turn_count": 2,
+  "step_count": 32,
+  "token_summary": {
+    "input_tokens": 403465,
+    "cache_read_tokens": 3654441,
+    "output_tokens": 80678
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "e71a3dac6f9b44d6be49f73e2b0280d17170b2f5",
+    "head_commit": "e71a3dac6f9b44d6be49f73e2b0280d17170b2f5",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 28,
+      "insertions": 852,
+      "deletions": 233
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 151,
+    "counts_by_category": {
+      "home_path": 4,
+      "workspace_path": 147
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm typecheck && pnpm test && echo \"=== DIFF STAT ===\" && git diff --stat -- . ':!.trajectories'",
+    "last_test_exit_code": 0
+  }
+}

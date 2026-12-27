@@ -1,0 +1,111 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "f210b697-ac70-4f96-8b8a-8524f6163735",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-25T04:49:13Z",
+  "updated_at": "2026-12-27T16:55:53Z",
+  "turn_count": 115,
+  "step_count": 2083,
+  "token_summary": {
+    "input_tokens": 32871479,
+    "cache_read_tokens": 473018874,
+    "output_tokens": 3175940
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "aeeb111ad7056d0bf4d8587c429f962506335c9e",
+    "head_commit": "b95c48a93f8ecef003f15d63694187d056d2b347",
+    "commits_created": [
+      "b95c48a93f8ecef003f15d63694187d056d2b347",
+      "11722592413e97c77f778f1bf54904c3ca1bb50c",
+      "0d83f85c201d523bafbaba8326cb5c06b9958f5c",
+      "0088bbedbb8e007789deceefcae82b51d43eb22a",
+      "8f3a025c3ab2631cb458b723b4384143772f9003",
+      "d3cb276dad6d3b817d83cc9ad53e66edea0b75ad",
+      "43adf7168e7ce3b0ca468b45bbba2aa586dcf544",
+      "a0c8e0e6c55a1f0b553fab1d8b75dba5843ff3f2",
+      "14e258fab4b2fa95ee5ea0676dd285bc545be934",
+      "8b4ab40bd339cda4c160e8b79813ac5c6bd0237b",
+      "5e7de2393b35e5aeadc45bd4867580f194089d9c",
+      "ef3f5b0292adfdd47d331f2a6225bcf051a462d3",
+      "6446b0537ecb047d1521679b1b18e66fdd3cfbb8",
+      "3f0756033d96f1f18303ebda9e3e73cca8d50256",
+      "e7f2b8cba0c532b376e489b472215567d2762261",
+      "c439e23feeaa54591d1a92175d321a86ac11990e",
+      "f3a0dd3c76893bdf6e7b8ca498477578d8261e96",
+      "ba725a72b515e1636e5ba4b46a4280f5b8349664",
+      "f115e745d7d7d29751902dbebe7901b1c833b9b5",
+      "ad1f028cb569053de55191095974046c33d0dbe1",
+      "3b3e1209880ed507c467cd8896757cf2813e29cf",
+      "0dfe89fe07c74bf73dab54ac846600a1935655ec",
+      "1737dc6989d5f9985af4d49432d58e2ab7a801ef",
+      "0adbde9943a8fd4a2a7517300a2638e7bb823c7b",
+      "944aa4593fa2c6d96df28168eab46cc89d71cc49",
+      "b778e374c23e3e18d817a1eeb2ea88d1fe87646f",
+      "098d287d3217d9eb4de22d8d1f0940d07aed0028",
+      "27746262325dc59c66b142fd2360f7f439a4b705",
+      "c4680957447916a6c6b2b60d11de6b8d7e09dedb",
+      "e71a3dac6f9b44d6be49f73e2b0280d17170b2f5",
+      "5d013df29007d5babca5bb57bc53e77cfae33331",
+      "facd15b5b574ee623404fb67f913302b491baab9",
+      "2f7aadfd509565773901550c559d8aca4c2c8580"
+    ],
+    "diff_stat": {
+      "files_changed": 174,
+      "insertions": 70937,
+      "deletions": 6699
+    }
+  },
+  "subagents": [
+    {
+      "id": "57873884-fa5d-42de-bd74-9089422eb41f",
+      "parent_id": "f210b697-ac70-4f96-8b8a-8524f6163735",
+      "role": "Client Shell i18n Engineer",
+      "atif_file": "subagents/57873884-fa5d-42de-bd74-9089422eb41f.atif.jsonl"
+    },
+    {
+      "id": "eb5a0747-f0e5-4b47-8152-c44dd44dac81",
+      "parent_id": "f210b697-ac70-4f96-8b8a-8524f6163735",
+      "role": "Desktop Plugins i18n Engineer",
+      "atif_file": "subagents/eb5a0747-f0e5-4b47-8152-c44dd44dac81.atif.jsonl"
+    },
+    {
+      "id": "3f1ce1ca-3311-4c30-93a5-406fa7af3429",
+      "parent_id": "f210b697-ac70-4f96-8b8a-8524f6163735",
+      "role": "Agent Settings i18n Engineer",
+      "atif_file": "subagents/3f1ce1ca-3311-4c30-93a5-406fa7af3429.atif.jsonl"
+    },
+    {
+      "id": "6d5d61c8-c3da-4417-a010-fad95a6c9ae5",
+      "parent_id": "f210b697-ac70-4f96-8b8a-8524f6163735",
+      "role": "Agent Chat i18n Engineer",
+      "atif_file": "subagents/6d5d61c8-c3da-4417-a010-fad95a6c9ae5.atif.jsonl"
+    }
+  ],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 6916,
+    "counts_by_category": {
+      "api_key": 1,
+      "home_path": 725,
+      "workspace_path": 6190
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm typecheck && pnpm test",
+    "last_test_exit_code": 0,
+    "last_build_exit_code": 0
+  }
+}
