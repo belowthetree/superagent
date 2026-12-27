@@ -47,7 +47,7 @@ function defaultMcpClientFactory(
 ): { client: McpClientLike; transport: McpTransportLike } {
   const client = new Client({
     name: 'superagent-desktop',
-    version: '0.5.2',
+    version: '0.5.3',
   }) as unknown as McpClientLike
 
   if (config.transport === 'stdio') {
