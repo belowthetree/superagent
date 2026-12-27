@@ -2,8 +2,4 @@ node_modules
 out
 dist
 *.tmp
-userdata/storage
-userdata/fs
-userdata/permissions.json
-userdata/*.bak
-userdata/agent
+userdata/
