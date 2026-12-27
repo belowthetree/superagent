@@ -1,19 +1,15 @@
 import React, { useEffect, useState } from 'react'
 import {
-  Sparkles,
   Search,
   ShieldCheck,
   Monitor,
   MonitorOff,
   Cpu,
   RotateCcw,
-  Layers,
-  FolderOpen,
   Settings,
   Power,
   Sun,
   Moon,
-  Loader2,
 } from 'lucide-react'
 import type {
   AgentStatusSummary,
@@ -41,9 +37,9 @@ export interface StatusBarPluginProps {
   /** 多屏显示器角标，例如 `屏 1` / `屏 2`。 */
   displayBadge?: string
   onOpenLauncher: () => void
-  onOpenSwitcher: () => void
-  onOpenAgent: () => void
-  onOpenAgentSettings: () => void
+  onOpenSwitcher?: () => void
+  onOpenAgent?: () => void
+  onOpenAgentSettings?: () => void
   onToggleExplorer?: () => void
   onToggleEditMode: () => void
   onCycleTheme: () => void
@@ -60,22 +56,14 @@ export interface StatusBarPluginProps {
  */
 export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   editMode,
-  tilingActive = false,
-  showExplorerButton = false,
-  explorerOpen = false,
   themePreset,
   attachStatus,
   activeLlm,
-  agentStatus,
   brokenCount,
   pluginCount,
   variant = 'full',
   displayBadge,
   onOpenLauncher,
-  onOpenSwitcher,
-  onOpenAgent,
-  onOpenAgentSettings,
-  onToggleExplorer,
   onToggleEditMode,
   onCycleTheme,
   onToggleAttachDesktop,
@@ -162,28 +150,6 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             <Search size={13} style={{ color: 'var(--desk-accent)' }} />
             <span>{l('搜索', 'Search')}</span>
           </button>
-          {agentStatus && (agentStatus.runningCount > 0 || agentStatus.waitingApprovalCount > 0) && (
-            <button
-              onClick={onOpenAgent}
-              className="desk-menu-item desk-pressable"
-              title={l('打开桌面智体 (Alt + A)', 'Open Desktop Agent (Alt + A)')}
-            >
-              {agentStatus.runningCount > 0 ? (
-                <Loader2 size={12} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
-              ) : (
-                <Sparkles size={12} style={{ color: 'var(--desk-accent)' }} />
-              )}
-              <span>{l('智体', 'Agent')}</span>
-              {agentStatus.waitingApprovalCount > 0 && (
-                <span
-                  className="desk-chip tabular-nums"
-                  style={{ background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }}
-                >
-                  {agentStatus.waitingApprovalCount}
-                </span>
-              )}
-            </button>
-          )}
         </div>
 
         {/* 右侧：时钟 */}
@@ -229,72 +195,6 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           <span>{l('搜索', 'Search')}</span>
           <kbd className="desk-kbd hidden lg:inline">Alt+Space</kbd>
         </button>
-
-        <button
-          onClick={onOpenSwitcher}
-          disabled={tilingActive}
-          className="desk-menu-item desk-pressable disabled:opacity-45"
-          title={
-            tilingActive
-              ? l(
-                  '平铺模式下已禁用 Alt+Tab 窗口切换（请使用 Win+方向键、Win 键 Dock 或 Alt+Space 搜索）',
-                  'Alt+Tab switcher is disabled in tiling mode (use Win+Arrows, Win Launchpad Dock, or Alt+Space search)'
-                )
-              : l('窗口切换器 (Alt + Tab)', 'Window Switcher (Alt + Tab)')
-          }
-        >
-          <Layers size={13} />
-          <span>{l('窗口', 'Windows')}</span>
-        </button>
-
-        <button
-          onClick={onOpenAgent}
-          className="desk-menu-item desk-pressable"
-          title={l('桌面智体 (Alt + A) · 关闭窗口后仍可在后台续跑', 'Desktop Agent (Alt + A) · Keeps running in background when closed')}
-        >
-          {agentStatus && agentStatus.runningCount > 0 ? (
-            <Loader2 size={13} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
-          ) : (
-            <Sparkles size={13} style={{ color: 'var(--desk-accent)' }} />
-          )}
-          <span>{l('智体', 'Agent')}</span>
-          {agentStatus && agentStatus.waitingApprovalCount > 0 && (
-            <span
-              className="desk-chip tabular-nums"
-              style={{ background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }}
-              title={l('{count} 个工具调用待审批', '{count} tool call(s) awaiting approval', {
-                count: agentStatus.waitingApprovalCount,
-              })}
-            >
-              {agentStatus.waitingApprovalCount}
-            </span>
-          )}
-        </button>
-
-        <button
-          onClick={onOpenAgentSettings}
-          className="desk-menu-item desk-pressable"
-          title={l('智体设置（模型提供商与 ACP 智能体连接）', 'Agent Settings (Model providers & ACP agent connections)')}
-        >
-          <Settings size={13} />
-          <span className="hidden xl:inline">{l('智体设置', 'Agent Settings')}</span>
-        </button>
-
-        {showExplorerButton && onToggleExplorer && (
-          <button
-            onClick={onToggleExplorer}
-            data-on={explorerOpen}
-            className="desk-menu-item desk-pressable"
-            title={
-              explorerOpen
-                ? l('关闭独立文件浏览器牌堆 (Win + E)', 'Close File Explorer deck (Win + E)')
-                : l('打开独立文件浏览器牌堆 (Win + E)', 'Open File Explorer deck (Win + E)')
-            }
-          >
-            <FolderOpen size={13} style={{ color: explorerOpen ? 'var(--desk-accent)' : undefined }} />
-            <span>{l('文件', 'Files')}</span>
-          </button>
-        )}
 
         <button
           onClick={onToggleEditMode}

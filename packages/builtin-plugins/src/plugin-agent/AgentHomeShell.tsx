@@ -173,7 +173,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           <button
             type="button"
             onClick={onFocusHome}
-            title={l('返回对话 ({key} / 点击)', 'Back to Chat ({key} / click)', { key: backToChatLabel })}
+            title={l('返回对话 ({key} / Win+S / 点击)', 'Back to Chat ({key} / Win+S / click)', { key: backToChatLabel })}
             aria-label={l('返回对话', 'Back to Chat')}
             className="absolute top-0 bottom-0 flex flex-col items-center justify-between py-4 cursor-pointer select-none transition-colors hover:opacity-100"
             style={{
@@ -210,7 +210,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           <button
             type="button"
             onClick={onFocusHome}
-            title={l('展开智体主页 ({key} / 点击)', 'Expand Agent Home ({key} / click)', { key: returnLabel })}
+            title={l('展开智体主页 ({key} / Win+S / 点击)', 'Expand Agent Home ({key} / Win+S / click)', { key: returnLabel })}
             aria-label={l('展开智体主页', 'Expand Agent Home')}
             className="absolute top-0 bottom-0 flex flex-col items-center justify-between py-4 cursor-pointer select-none transition-colors hover:opacity-100"
             style={{

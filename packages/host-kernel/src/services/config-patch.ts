@@ -49,18 +49,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
   },
 }
 
-const DEFAULT_LLM_PROVIDERS: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>> = {
-  'mock-demo': {
-    id: 'mock-demo',
-    provider: 'mock-demo',
-    api: 'openai-completions',
-    label: '内置离线演示 AI（免 Key）',
-    baseUrl: 'mock://local',
-    model: 'superagent-demo-v1',
-    models: [{ id: 'superagent-demo-v1', label: 'Superagent Demo v1' }],
-    enabled: false,
-  },
-}
+const DEFAULT_LLM_PROVIDERS: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>> = {}
 
 export async function writeAtomic(filePath: string, content: string): Promise<void> {
   await fsp.mkdir(path.dirname(filePath), { recursive: true })
@@ -264,10 +253,17 @@ export class ConfigPatchService extends Service {
       }
     }
 
-    const llmProviders = deepMerge(
+    const rawLlmProviders = deepMerge(
       DEFAULT_LLM_PROVIDERS as unknown as Record<string, unknown>,
       (patch.llmProviders ?? {}) as Record<string, unknown>
     ) as Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
+    const llmProviders: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>> = {}
+    for (const [id, entry] of Object.entries(rawLlmProviders)) {
+      if (!entry || id === 'mock-demo' || (entry as { provider?: string }).provider === 'mock-demo') {
+        continue
+      }
+      llmProviders[id] = entry
+    }
 
     const monitors = deepMerge(
       deepMerge(
@@ -301,7 +297,34 @@ export class ConfigPatchService extends Service {
       ) {
         agent.agents.searchAgent.providerId = 'opencode'
       }
+      if (Array.isArray(agent.agents?.subagents)) {
+        agent.agents.subagents = agent.agents.subagents.map((s) =>
+          s && s.providerKind === 'acp' && s.providerId === 'opencode-acp'
+            ? { ...s, providerId: 'opencode' }
+            : s
+        )
+      }
     }
+
+    if (
+      agent.agents?.searchAgent?.providerKind === 'llm' &&
+      agent.agents.searchAgent.providerId === 'mock-demo'
+    ) {
+      agent.agents.searchAgent = {
+        ...agent.agents.searchAgent,
+        providerId: '',
+        modelId: '',
+      }
+    }
+
+    const patchActiveId =
+      patch.activeLlmProvider && patch.activeLlmProvider !== 'mock-demo'
+        ? patch.activeLlmProvider
+        : ''
+    const firstEnabledLlmId =
+      Object.values(llmProviders).find((p) => p.enabled !== false)?.id ?? ''
+    const activeLlmProvider =
+      patchActiveId && llmProviders[patchActiveId] ? patchActiveId : firstEnabledLlmId
 
     return {
       version: bundle.version ?? 1,
@@ -321,7 +344,7 @@ export class ConfigPatchService extends Service {
       altTabTakeover: patch.altTabTakeover ?? bundle.altTabTakeover ?? true,
       winDTakeover: patch.winDTakeover ?? bundle.winDTakeover ?? true,
       taskbarMode: patch.taskbarMode ?? bundle.taskbarMode ?? 'immersive',
-      activeLlmProvider: patch.activeLlmProvider ?? 'mock-demo',
+      activeLlmProvider,
       llmProviders,
       monitors,
       appearance: normalizeAppearanceConfig({

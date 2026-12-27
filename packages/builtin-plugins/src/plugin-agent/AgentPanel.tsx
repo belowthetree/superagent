@@ -29,6 +29,7 @@ import {
   MAX_MEMORY_LINES,
   REASONING_EFFORT_OPTIONS,
   getDeckDirections,
+  isLocalAgentRuntimeConfig,
   normalizeMemoryLine,
   type AgentActiveRunSnapshot,
   type AgentApprovalDecision,
@@ -75,6 +76,7 @@ import {
   buildRecentSwitchableSessions,
   getSelectedSwitcherSessionId,
   isCtrlTabEvent,
+  isFocusComposerShortcutEvent,
   moveSessionSwitcherIndex,
   openOrStepSessionSwitcher,
   type SessionSwitcherState,
@@ -291,14 +293,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [deckConfig, setDeckConfig] = useState<DeckConfig | null>(null)
 
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
-  const [activeProviderId, setActiveProviderId] = useState('mock-demo')
-  const [activeProviderModel, setActiveProviderModel] = useState('superagent-demo-v1')
+  const [activeProviderId, setActiveProviderId] = useState('')
+  const [activeProviderModel, setActiveProviderModel] = useState('')
   const [composerTarget, setComposerTarget] = useState<ComposerTarget>({
     providerKind: 'llm',
-    providerId: 'mock-demo',
-    modelId: 'superagent-demo-v1',
+    providerId: '',
+    modelId: '',
   })
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
+  const [composerFocused, setComposerFocused] = useState(false)
   const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false)
   const [policyPopoverOpen, setPolicyPopoverOpen] = useState(false)
   const [reasoningEffort, setReasoningEffort] = useState<string>('default')
@@ -493,12 +496,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         const lastAssistantModel = [...detail.messages]
           .reverse()
           .find((m) => m.role === 'assistant' && m.model)?.model
-        if (detail.runtimeId && detail.runtimeId !== 'builtin') {
+        if (detail.providerKind === 'acp' && detail.providerId) {
+          userSelectedTargetRef.current = true
+          setComposerTarget({
+            providerKind: 'acp',
+            providerId: detail.providerId,
+            modelId: lastAssistantModel || detail.modelId || 'default',
+          })
+          if (detail.reasoningEffort && detail.reasoningEffort !== 'default') {
+            setReasoningEffort(detail.reasoningEffort)
+          }
+        } else if (detail.providerKind === 'llm' && detail.providerId) {
+          userSelectedTargetRef.current = true
+          setComposerTarget({
+            providerKind: 'llm',
+            providerId: detail.providerId,
+            modelId: lastAssistantModel || detail.modelId || activeProviderModelRef.current,
+          })
+          if (detail.reasoningEffort && detail.reasoningEffort !== 'default') {
+            setReasoningEffort(detail.reasoningEffort)
+          }
+        } else if (detail.runtimeId && detail.runtimeId !== 'builtin') {
           userSelectedTargetRef.current = true
           setComposerTarget({
             providerKind: 'acp',
             providerId: detail.runtimeId,
-            modelId: lastAssistantModel || 'default',
+            modelId: lastAssistantModel || detail.modelId || 'default',
           })
         } else {
           setComposerTarget((prev) =>
@@ -519,7 +542,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const refreshMeta = useCallback(async () => {
     const [provList, activeProv, cfg, st, aprs, qs, mems, mergedCfg] = await Promise.all([
       rpc.invoke<LlmProviderConfig[]>('llm.listProviders').catch(() => []),
-      rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').catch(() => null),
+      rpc.invoke<LlmProviderConfig | null>('llm.getActiveProvider').catch(() => null),
       rpc.invoke<AgentConfig>('agent.getConfig').catch(() => null),
       rpc.invoke<AgentStatusSummary>('agent.getStatus').catch(() => null),
       rpc.invoke<AgentApprovalRequest[]>('agent.listPendingApprovals').catch(() => []),
@@ -532,6 +555,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (activeProv) {
       setActiveProviderId(activeProv.id)
       setActiveProviderModel(activeProv.model)
+    } else {
+      setActiveProviderId('')
+      setActiveProviderModel('')
     }
     if (cfg) {
       setAgentConfig(cfg)
@@ -543,7 +569,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
     const enabledLlms = (Array.isArray(provList) ? provList : []).filter((p) => p.enabled !== false)
     const enabledAcps = Object.entries(cfg?.externalRuntimes ?? {})
-      .filter(([, entry]) => entry.protocol === 'acp' && entry.enabled)
+      .filter(([, entry]) => isLocalAgentRuntimeConfig(entry) && entry.enabled)
       .sort(([a], [b]) => {
         const ai = BUILTIN_ACP_AGENT_IDS.indexOf(a as (typeof BUILTIN_ACP_AGENT_IDS)[number])
         const bi = BUILTIN_ACP_AGENT_IDS.indexOf(b as (typeof BUILTIN_ACP_AGENT_IDS)[number])
@@ -568,8 +594,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
       return {
         providerKind: 'llm',
-        providerId: 'mock-demo',
-        modelId: 'superagent-demo-v1',
+        providerId: '',
+        modelId: '',
       }
     }
     const cur = composerTargetRef.current
@@ -634,10 +660,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       rpc.on<AgentWorkspace[]>('agent:workspaces-updated', (wsList) => {
         if (Array.isArray(wsList)) setWorkspaces(wsList)
       }),
-      rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => {
+      rpc.on<LlmProviderConfig | null>('llm:provider-changed', (p) => {
         if (p) {
           setActiveProviderId(p.id)
           setActiveProviderModel(p.model)
+        } else {
+          setActiveProviderId('')
+          setActiveProviderModel('')
         }
       }),
       rpc.on<AgentConfig>('agent:config-changed', (cfg) => {
@@ -1287,7 +1316,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const acpRuntimeEntries = useMemo(
     () =>
       Object.entries(agentConfig?.externalRuntimes ?? {})
-        .filter(([, cfg]) => cfg.protocol === 'acp')
+        .filter(([, cfg]) => isLocalAgentRuntimeConfig(cfg))
         .map(([id, config]) => ({ id, config })),
     [agentConfig?.externalRuntimes]
   )
@@ -1446,6 +1475,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
   const slashMenuOpen = Boolean(slashQuery && !slashDismissed && filteredSlashCommands.length > 0)
   slashMenuOpenRef.current = slashMenuOpen
+  const showComposerShortcutHint = !composerFocused && !activeSession?.archived
 
   useEffect(() => {
     setSlashActiveIdx(0)
@@ -1557,17 +1587,52 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [updateSwitcherState, handleSelectSession]
   )
 
+  const focusComposerInput = useCallback(() => {
+    if (activeSessionRef.current?.archived) return
+    if (switcherStateRef.current.open) {
+      updateSwitcherState(CLOSED_SESSION_SWITCHER)
+    }
+    setModelPickerOpen(false)
+    setReasoningPopoverOpen(false)
+    setPolicyPopoverOpen(false)
+    setMemoryBannerOpen(false)
+    const el = textareaRef.current
+    if (!el || el.disabled) return
+    el.focus()
+    const len = el.value.length
+    try {
+      el.setSelectionRange(len, len)
+    } catch {
+      // ignore
+    }
+    setCursorPos(len)
+    setComposerFocused(true)
+  }, [updateSwitcherState])
+
   useEffect(() => {
     if (!active || exiting) {
       if (switcherStateRef.current.open) {
         updateSwitcherState(CLOSED_SESSION_SWITCHER)
       }
+      setComposerFocused(false)
     }
   }, [active, exiting, updateSwitcherState])
 
   useEffect(() => {
+    if (activeSession?.archived) {
+      setComposerFocused(false)
+    }
+  }, [activeSession?.archived])
+
+  useEffect(() => {
     if (!active || exiting) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isFocusComposerShortcutEvent(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        focusComposerInput()
+        return
+      }
       if (isCtrlTabEvent(e)) {
         e.preventDefault()
         e.stopPropagation()
@@ -1631,19 +1696,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
     }
     const onBlur = () => {
+      setComposerFocused(false)
       if (switcherStateRef.current.open) {
         cancelSessionSwitcher()
       }
     }
+    const onFocus = () => {
+      setComposerFocused(
+        typeof document !== 'undefined' && document.activeElement === textareaRef.current
+      )
+    }
     window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('keyup', onKeyUp, true)
     window.addEventListener('blur', onBlur)
+    window.addEventListener('focus', onFocus)
     return () => {
       window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('keyup', onKeyUp, true)
       window.removeEventListener('blur', onBlur)
+      window.removeEventListener('focus', onFocus)
     }
-  }, [active, exiting, updateSwitcherState, cancelSessionSwitcher, commitSessionSwitch])
+  }, [
+    active,
+    exiting,
+    updateSwitcherState,
+    cancelSessionSwitcher,
+    commitSessionSwitch,
+    focusComposerInput,
+  ])
 
   const handleResizeSidebar = useCallback((w: number) => {
     setSidebarWidth(w)
@@ -2010,8 +2090,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         <button
           onClick={() => openAgentSettings()}
           className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-          title={l('打开独立智体设置窗口', 'Open Agent Settings window')}
-          aria-label={l('智体设置', 'Agent Settings')}
+          title={l('打开独立设置窗口', 'Open Settings window')}
+          aria-label={l('设置', 'Settings')}
         >
           <Settings size={14} />
         </button>
@@ -2511,11 +2591,37 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 className="relative rounded-xl border transition-colors"
                 style={{
                   background: 'var(--desk-bg-control)',
-                  borderColor: modelPickerOpen || reasoningPopoverOpen || policyPopoverOpen || slashMenuOpen
-                    ? 'var(--desk-border-active)'
-                    : 'var(--desk-separator)',
+                  borderColor:
+                    composerFocused ||
+                    modelPickerOpen ||
+                    reasoningPopoverOpen ||
+                    policyPopoverOpen ||
+                    slashMenuOpen
+                      ? 'var(--desk-border-active)'
+                      : 'var(--desk-separator)',
                 }}
               >
+              {showComposerShortcutHint && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    focusComposerInput()
+                  }}
+                  aria-label={l('按 Ctrl+L 快速聚焦输入框', 'Press Ctrl+L to focus input')}
+                  title={l('按 Ctrl+L 快速聚焦输入框', 'Press Ctrl+L to focus input')}
+                  data-composer-shortcut-hint="ctrl-l"
+                  className="absolute top-2 right-2.5 z-10 inline-flex items-center px-1.5 py-0.5 rounded-md border font-mono text-[10.5px] leading-none select-none cursor-pointer transition-opacity opacity-70 hover:opacity-100"
+                  style={{
+                    background: 'var(--desk-bg-surface)',
+                    borderColor: 'var(--desk-separator)',
+                    color: 'var(--desk-text-secondary)',
+                  }}
+                >
+                  Ctrl+L
+                </button>
+              )}
               {slashMenuOpen && (
                 <div
                   role="listbox"
@@ -2592,15 +2698,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
                   }
                 }}
-                onFocus={(e) => {
-                  const card = e.currentTarget.parentElement
-                  if (card) card.style.borderColor = 'var(--desk-border-active)'
+                onFocus={() => {
+                  setComposerFocused(true)
                 }}
-                onBlur={(e) => {
-                  const card = e.currentTarget.parentElement
-                  if (card && !modelPickerOpen && !reasoningPopoverOpen && !policyPopoverOpen && !slashMenuOpen) {
-                    card.style.borderColor = 'var(--desk-separator)'
-                  }
+                onBlur={() => {
+                  setComposerFocused(false)
                 }}
                 onKeyDown={(e) => {
                   if (slashMenuOpen) {
@@ -2661,7 +2763,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       )
                     : l('输入指令，或键入 / 查看可用命令...', 'Type a message, or / for commands...')
                 }
-                className="w-full bg-transparent border-0 outline-none resize-none leading-relaxed px-3.5 pt-3 pb-1 disabled:opacity-55 disabled:cursor-not-allowed"
+                className={`w-full bg-transparent border-0 outline-none resize-none leading-relaxed pl-3.5 pt-3 pb-1 ${
+                  showComposerShortcutHint ? 'pr-16' : 'pr-3.5'
+                } disabled:opacity-55 disabled:cursor-not-allowed`}
                 style={{
                   fontSize: 'var(--desk-fs-base)',
                   color: 'var(--desk-text-primary)',

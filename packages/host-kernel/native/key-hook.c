@@ -75,7 +75,8 @@ enum HookEventType {
   EV_WIN_TAP = 37,
   EV_OUTSIDE_CLICK = 38,
   EV_WIN_E = 39,
-  EV_WIN_S = 40
+  EV_WIN_S = 40,
+  EV_WIN_W = 41
 };
 
 struct HookEvent {
@@ -103,6 +104,8 @@ static volatile LONG g_winEEnabled = 0;
 static volatile LONG g_winESwallowed = 0;
 static volatile LONG g_winSEnabled = 0;
 static volatile LONG g_winSSwallowed = 0;
+static volatile LONG g_winWEnabled = 0;
+static volatile LONG g_winWSwallowed = 0;
 static volatile LONG g_tilingWinEnabled = 0;
 static volatile LONG g_winArrowEnabled = 0;
 static volatile LONG g_winArrowSwallowed[4] = { 0, 0, 0, 0 };
@@ -362,6 +365,9 @@ static void write_event_json(const struct HookEvent* e) {
     case EV_WIN_S:
       fputs("{\"type\":\"win-s\"}\n", stdout);
       break;
+    case EV_WIN_W:
+      fputs("{\"type\":\"win-w\"}\n", stdout);
+      break;
     case EV_WIN_ARROW_LEFT:
       fputs("{\"type\":\"win-arrow\",\"dir\":\"l\"}\n", stdout);
       break;
@@ -493,6 +499,11 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
       InterlockedExchange(&g_winSSwallowed, 0);
     } else if (strcmp(buf, "wins-resume") == 0) {
       InterlockedExchange(&g_winSEnabled, 1);
+    } else if (strcmp(buf, "winw-pause") == 0) {
+      InterlockedExchange(&g_winWEnabled, 0);
+      InterlockedExchange(&g_winWSwallowed, 0);
+    } else if (strcmp(buf, "winw-resume") == 0) {
+      InterlockedExchange(&g_winWEnabled, 1);
     } else if (strcmp(buf, "wintap-pause") == 0) {
       InterlockedExchange(&g_winTapEnabled, 0);
       InterlockedExchange(&g_winKeyDown, 0);
@@ -684,7 +695,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* Win+S 挂起窗口聚焦切换（仅在智能优先模式下接管，保留 Win+Shift+S 系统截图） */
+    /* Win+S 快速切换到聊天界面（保留 Win+Shift+S 系统截图） */
     if (InterlockedCompareExchange(&g_winSEnabled, 0, 0) != 0) {
       if (kb->vkCode == 0x53 /* 'S' */) {
         if (isDown && winDown && !ctrlDown && !altDown && !shiftDown) {
@@ -701,6 +712,26 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
       if (isUp && isWinKey) {
         InterlockedExchange(&g_winSSwallowed, 0);
+      }
+    }
+
+    /* Win+W 挂起窗口聚焦切换（仅在智能优先模式下接管，避免触发系统小组件） */
+    if (InterlockedCompareExchange(&g_winWEnabled, 0, 0) != 0) {
+      if (kb->vkCode == 0x57 /* 'W' */) {
+        if (isDown && winDown && !ctrlDown && !altDown && !shiftDown) {
+          if (InterlockedCompareExchange(&g_winWSwallowed, 1, 0) == 0) {
+            InterlockedExchange(&g_winComboUsed, 1);
+            suppress_modifier_tap();
+            enqueue_event(EV_WIN_W);
+          }
+          return 1;
+        }
+        if (isUp && InterlockedExchange(&g_winWSwallowed, 0) != 0) {
+          return 1;
+        }
+      }
+      if (isUp && isWinKey) {
+        InterlockedExchange(&g_winWSwallowed, 0);
       }
     }
 
@@ -804,6 +835,7 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       InterlockedExchange(&g_winDSwallowed, 0);
       InterlockedExchange(&g_winESwallowed, 0);
       InterlockedExchange(&g_winSSwallowed, 0);
+      InterlockedExchange(&g_winWSwallowed, 0);
       for (int i = 0; i < 4; i++) {
         InterlockedExchange(&g_winArrowSwallowed[i], 0);
       }

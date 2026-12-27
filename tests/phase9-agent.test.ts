@@ -244,41 +244,16 @@ describe('Phase 9.1: Vercel AI SDK LLM router adapter', () => {
     await ctx.fiber.dispose()
   })
 
-  it('streams mock-demo text and emits deterministic tool calls without API keys', async () => {
+  it('throws clear configuration error when no LLM provider is configured', async () => {
     const { ctx, llm } = await createAgentEnv()
-    const chunks: string[] = []
-
-    const toolTurn = await llm.chatStream(
-      {
-        messages: [{ role: 'user', content: '帮我列出当前所有窗口' }],
-        tools: [
-          {
-            type: 'function',
-            function: {
-              name: 'os.list_windows',
-              description: 'list windows',
-              parameters: { type: 'object', properties: {} },
-            },
-          },
-        ],
-      },
-      { onDelta: (t) => chunks.push(t) }
+    expect(llm.listProviders()).toEqual([])
+    expect(llm.getActiveProvider()).toBeNull()
+    await expect(
+      llm.chatStream({ messages: [{ role: 'user', content: '帮我列出当前所有窗口' }] }, {})
+    ).rejects.toThrow(/尚未配置可用的模型提供商/)
+    await expect(llm.chat([{ role: 'user', content: 'hi' }])).rejects.toThrow(
+      /尚未配置可用的模型提供商/
     )
-    expect(toolTurn.toolCalls.length).toBe(1)
-    expect(toolTurn.toolCalls[0].function.name).toBe('os.list_windows')
-
-    const followUp = await llm.chatStream(
-      {
-        messages: [
-          { role: 'user', content: '帮我列出当前所有窗口' },
-          { role: 'assistant', content: null, toolCalls: toolTurn.toolCalls },
-          { role: 'tool', toolCallId: toolTurn.toolCalls[0].id, name: 'os.list_windows', content: '[{"title":"Chrome"}]' },
-        ],
-      },
-      { onDelta: (t) => chunks.push(t) }
-    )
-    expect(chunks.join('')).toContain('os.list_windows')
-    expect(followUp.content).toContain('Chrome')
     await ctx.fiber.dispose()
   })
 })
@@ -826,8 +801,9 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     await ctx.fiber.dispose()
   })
 
-  it('supports adding, activating, and deleting custom LLM providers with fallback to mock-demo', async () => {
+  it('supports adding, activating, and deleting custom LLM providers with fallback to remaining or null', async () => {
     const { ctx, llm } = await createAgentEnv()
+    expect(llm.getActiveProvider()).toBeNull()
     const created = await llm.upsertProvider({
       id: 'my-gateway',
       provider: 'custom',
@@ -839,17 +815,16 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(created.id).toBe('my-gateway')
     expect(created.hasApiKey).toBe(true)
     expect(llm.listProviders().some((p) => p.id === 'my-gateway')).toBe(true)
+    // 首个添加的提供商自动激活
+    expect(llm.getActiveProvider()?.id).toBe('my-gateway')
 
     await llm.setActiveProvider('my-gateway')
-    expect(llm.getActiveProvider().id).toBe('my-gateway')
+    expect(llm.getActiveProvider()?.id).toBe('my-gateway')
 
-    // 拒绝删除 mock-demo
-    await expect(llm.deleteProvider('mock-demo')).rejects.toThrow(/mock-demo/)
-
-    // 删除当前激活的自定义提供商时会干净地回退到 mock-demo
+    // 删除唯一提供商后回退为 null
     expect(await llm.deleteProvider('my-gateway')).toBe(true)
     expect(llm.listProviders().some((p) => p.id === 'my-gateway')).toBe(false)
-    expect(llm.getActiveProvider().id).toBe('mock-demo')
+    expect(llm.getActiveProvider()).toBeNull()
 
     await ctx.fiber.dispose()
   })
@@ -1380,11 +1355,10 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     await ctx.fiber.dispose()
   })
 
-  it('keeps only disabled mock-demo by default and forwards reasoningEffort to AI SDK and ACP', async () => {
+  it('starts with no LLM providers by default and forwards reasoningEffort to AI SDK and ACP', async () => {
     const { ctx, llm, agent } = await createAgentEnv()
-    const defaultProviders = llm.listProviders()
-    expect(defaultProviders.map((p) => p.id)).toEqual(['mock-demo'])
-    expect(defaultProviders[0].enabled).toBe(false)
+    expect(llm.listProviders()).toEqual([])
+    expect(llm.getActiveProvider()).toBeNull()
 
     // 1) 仅当显式指定 reasoningEffort（非 'default'）时，AI SDK streamText 才会收到 `reasoning`
     const observedReasoning: Array<unknown> = []

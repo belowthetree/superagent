@@ -80,7 +80,7 @@ export interface WindowLayoutManagerDeps {
   focusParkedWindow?: (displayId: string, hwnd: string) => void
   getParkedPreviousFocus?: () => ParkedPreviousFocus | null
   restoreParkedPreviousFocus?: (prev: ParkedPreviousFocus) => void
-  onWinSNeededChanged?: (enabled: boolean) => void
+  onWinWNeededChanged?: (enabled: boolean) => void
   dwindleConfig?: Partial<DwindleConfig>
   deckConfig?: Partial<DeckConfig>
   deckSlideDurationMs?: number
@@ -112,6 +112,8 @@ interface DisplayDeckRuntime {
   savedPreDeckRects: Map<string, SimpleRect>
   lastAppliedRects: Map<string, SimpleRect>
   metaByHwnd: Map<string, DeckPageInfo>
+  minimizedOrder: string[]
+  minimizedByHwnd: Map<string, DeckPageInfo>
   parkedOrder: string[]
   parkedByHwnd: Map<string, ParkedWindowRuntime>
   lastFocusedParkedHwnd: string | null
@@ -145,7 +147,7 @@ export class WindowLayoutManager {
     hwnd: string
     prevFocus: ParkedPreviousFocus
   } | null = null
-  private lastWinSNeeded = false
+  private lastWinWNeeded = false
   private managedCount = 0
   private lastAction = ''
   private suppressUntil = 0
@@ -255,6 +257,8 @@ export class WindowLayoutManager {
         savedPreDeckRects: new Map(),
         lastAppliedRects: new Map(),
         metaByHwnd: new Map(),
+        minimizedOrder: [],
+        minimizedByHwnd: new Map(),
         parkedOrder: [],
         parkedByHwnd: new Map(),
         lastFocusedParkedHwnd: null,
@@ -272,6 +276,13 @@ export class WindowLayoutManager {
   private findDeckDisplayForHwnd(hwnd: string): string | null {
     for (const [displayId, deck] of this.deckByDisplay) {
       if (deck.pageOrder.includes(hwnd)) return displayId
+    }
+    return null
+  }
+
+  private findMinimizedDeckDisplayForHwnd(hwnd: string): string | null {
+    for (const [displayId, deck] of this.deckByDisplay) {
+      if (deck.minimizedByHwnd.has(hwnd)) return displayId
     }
     return null
   }
@@ -342,6 +353,9 @@ export class WindowLayoutManager {
     const pages: DeckPageInfo[] = deck.pageOrder.map(
       (h) => deck.metaByHwnd.get(h) ?? { hwnd: h, title: h }
     )
+    const minimizedPages: DeckPageInfo[] = deck.minimizedOrder.map(
+      (h) => deck.minimizedByHwnd.get(h) ?? { hwnd: h, title: h }
+    )
     const peekWidthDip = hasHome
       ? deck.phase === 'desktop'
         ? this.deckConfig.desktopEdgePeekDip
@@ -355,12 +369,14 @@ export class WindowLayoutManager {
       pagerSide: this.deckConfig.pagerSide,
       peekWidthDip,
       pages,
+      minimizedPages,
       activeIndex: safeActive,
       activeHwnd: count > 0 ? deck.pageOrder[safeActive] : undefined,
       parkedWindows: this.getParkedWindows(displayId),
       parkedFocusHwnd:
         this.parkedFocusState?.displayId === displayId ? this.parkedFocusState.hwnd : null,
       showDeckHud: this.deckConfig.showDeckHud,
+      deckHudSize: this.deckConfig.deckHudSize,
       animating: animating || undefined,
     }
   }
@@ -411,11 +427,11 @@ export class WindowLayoutManager {
     return out
   }
 
-  private syncWinSNeeded(): void {
+  private syncWinWNeeded(): void {
     const needed = this.hasAnyParkedWindows()
-    if (needed === this.lastWinSNeeded) return
-    this.lastWinSNeeded = needed
-    this.deps.onWinSNeededChanged?.(needed)
+    if (needed === this.lastWinWNeeded) return
+    this.lastWinWNeeded = needed
+    this.deps.onWinWNeededChanged?.(needed)
   }
 
   private emitParkedChanged(displayId: string): void {
@@ -431,7 +447,7 @@ export class WindowLayoutManager {
         this.parkedFocusState = null
       }
       this.emitParkedChanged(displayId)
-      this.syncWinSNeeded()
+      this.syncWinWNeeded()
       return
     }
     const alive = new Set(
@@ -458,7 +474,7 @@ export class WindowLayoutManager {
       this.deps.applyBatch(placements)
     }
     this.emitParkedChanged(displayId)
-    this.syncWinSNeeded()
+    this.syncWinWNeeded()
   }
 
   private syncDeckWindows(
@@ -481,6 +497,7 @@ export class WindowLayoutManager {
     const keptSet = new Set(kept)
     const added: string[] = []
     for (const w of candidates) {
+      const prevMinMeta = deck.minimizedByHwnd.get(w.hwnd)
       if (!keptSet.has(w.hwnd)) {
         added.push(w.hwnd)
         if (!deck.savedPreDeckRects.has(w.hwnd)) {
@@ -491,8 +508,12 @@ export class WindowLayoutManager {
         hwnd: w.hwnd,
         title: w.title,
         processName: w.processName,
-        iconDataUrl: w.iconDataUrl,
+        iconDataUrl: w.iconDataUrl ?? prevMinMeta?.iconDataUrl,
       })
+      if (prevMinMeta) {
+        deck.minimizedByHwnd.delete(w.hwnd)
+        deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== w.hwnd)
+      }
     }
 
     for (const h of removed) {
@@ -518,6 +539,40 @@ export class WindowLayoutManager {
     }
 
     return { added, removed }
+  }
+
+  private syncDeckMinimizedWindows(
+    displayId: string,
+    minimizedCandidates: OsWindowInfo[]
+  ): void {
+    const deck = this.getOrCreateDeck(displayId)
+    const activeSet = new Set(deck.pageOrder)
+    const byHwnd = new Map<string, OsWindowInfo>()
+    for (const w of minimizedCandidates) {
+      if (activeSet.has(w.hwnd) || deck.parkedByHwnd.has(w.hwnd)) continue
+      byHwnd.set(w.hwnd, w)
+    }
+
+    const nextOrder: string[] = []
+    for (const h of deck.minimizedOrder) {
+      if (byHwnd.has(h)) nextOrder.push(h)
+      else deck.minimizedByHwnd.delete(h)
+    }
+    const existingSet = new Set(nextOrder)
+    for (const w of byHwnd.values()) {
+      if (!existingSet.has(w.hwnd)) {
+        nextOrder.push(w.hwnd)
+        existingSet.add(w.hwnd)
+      }
+      const prev = deck.minimizedByHwnd.get(w.hwnd)
+      deck.minimizedByHwnd.set(w.hwnd, {
+        hwnd: w.hwnd,
+        title: w.title || prev?.title || w.hwnd,
+        processName: w.processName ?? prev?.processName,
+        iconDataUrl: w.iconDataUrl ?? prev?.iconDataUrl,
+      })
+    }
+    deck.minimizedOrder = nextOrder
   }
 
   private applyDeckLayout(
@@ -762,6 +817,14 @@ export class WindowLayoutManager {
           changed = true
         }
       }
+      for (const hwnd of deck.minimizedOrder) {
+        const icon = iconByHwnd.get(hwnd)
+        const prev = deck.minimizedByHwnd.get(hwnd)
+        if (icon && prev && prev.iconDataUrl !== icon) {
+          deck.minimizedByHwnd.set(hwnd, { ...prev, iconDataUrl: icon })
+          changed = true
+        }
+      }
       let parkedChanged = false
       for (const hwnd of deck.parkedOrder) {
         const icon = iconByHwnd.get(hwnd)
@@ -807,6 +870,8 @@ export class WindowLayoutManager {
       deck.savedPreDeckRects.clear()
       deck.lastAppliedRects.clear()
     }
+    deck.minimizedOrder = []
+    deck.minimizedByHwnd.clear()
     deck.phase = resetPhase
     this.deps.emitDeckState?.(this.buildDeckState(displayId, false))
   }
@@ -1066,6 +1131,7 @@ export class WindowLayoutManager {
     )
     if (!res.changed) return this.buildDeckState(id, false)
     deck.phase = res.phase
+    deck.pageOrder = res.pageOrder
     deck.activeIndex = res.activeIndex
     deck.lastActiveIndex = res.lastActiveIndex
     if (res.phase === 'deck' || res.phase === 'expanded') deck.lastNonHomePhase = res.phase
@@ -1185,7 +1251,7 @@ export class WindowLayoutManager {
       emit: false,
     })
     this.emitParkedChanged(id)
-    this.syncWinSNeeded()
+    this.syncWinWNeeded()
     this.deps.emitDeckState?.(this.buildDeckState(id, false))
     this.deps.emitState(this.getState())
     return state
@@ -1404,13 +1470,16 @@ export class WindowLayoutManager {
       }
     )
     this.emitParkedChanged(targetDisplayId)
-    this.syncWinSNeeded()
+    this.syncWinWNeeded()
     this.deps.emitDeckState?.(this.buildDeckState(targetDisplayId, state.animating))
     this.deps.emitState(this.getState())
     return this.buildDeckState(targetDisplayId, state.animating)
   }
 
   deckFocusHome(_displayId?: string): DeckState {
+    if (this.parkedFocusState) {
+      this.deckBlurParkedFocus(false)
+    }
     const primaryId = this.getPrimaryDisplayId()
     if (this.getEffectiveMode(primaryId) !== 'agent-deck') {
       return this.buildDeckState(primaryId, false)
@@ -1531,7 +1600,10 @@ export class WindowLayoutManager {
     if (this.isWindowParked(hwnd)) {
       return this.deckUnpark(hwnd, displayId)
     }
-    const id = this.findDeckDisplayForHwnd(hwnd) ?? this.resolveNavDisplayId(displayId)
+    const id =
+      this.findDeckDisplayForHwnd(hwnd) ??
+      this.findMinimizedDeckDisplayForHwnd(hwnd) ??
+      this.resolveNavDisplayId(displayId)
     if (this.getEffectiveMode(id) !== 'agent-deck') return this.buildDeckState(id, false)
     const deck = this.getOrCreateDeck(id)
     const hasHome = this.isPrimaryDeckDisplay(id)
@@ -1539,21 +1611,39 @@ export class WindowLayoutManager {
     let idx = deck.pageOrder.indexOf(hwnd)
     if (idx < 0) {
       const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
+      const cachedMinMeta = deck.minimizedByHwnd.get(hwnd)
+      const isMinimizedTarget = Boolean(win?.isMinimized || cachedMinMeta)
       if (!win || win.windowRole !== 'managed' || win.isSuperagent || this.uipiRejected.has(hwnd)) {
+        deck.minimizedByHwnd.delete(hwnd)
+        deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== hwnd)
         this.deps.focusWindow?.(hwnd)
         return this.buildDeckState(id, false)
       }
-      if (!deck.savedPreDeckRects.has(hwnd)) {
+      if (isMinimizedTarget) {
+        deck.minimizedByHwnd.delete(hwnd)
+        deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== hwnd)
+        if (this.deps.restoreWindow) {
+          this.deps.restoreWindow(hwnd)
+        } else {
+          this.deps.focusWindow?.(hwnd)
+        }
+      }
+      if (!isMinimizedTarget && !deck.savedPreDeckRects.has(hwnd)) {
         deck.savedPreDeckRects.set(hwnd, { ...win.bounds })
       }
       deck.metaByHwnd.set(hwnd, {
         hwnd: win.hwnd,
         title: win.title,
         processName: win.processName,
-        iconDataUrl: win.iconDataUrl,
+        iconDataUrl: win.iconDataUrl ?? cachedMinMeta?.iconDataUrl,
       })
       deck.pageOrder.push(hwnd)
       idx = deck.pageOrder.length - 1
+    }
+    if (deck.phase === 'expanded' && idx > 0) {
+      const [targetHwnd] = deck.pageOrder.splice(idx, 1)
+      deck.pageOrder.unshift(targetHwnd)
+      idx = 0
     }
     deck.activeIndex = idx
     deck.lastActiveIndex = idx
@@ -2514,9 +2604,17 @@ export class WindowLayoutManager {
         })
         return true
       }
+      const prevMeta: DeckPageInfo = deck.metaByHwnd.get(targetHwnd) ?? {
+        hwnd: targetHwnd,
+        title: targetHwnd,
+      }
       deck.pageOrder.splice(deck.activeIndex, 1)
       deck.metaByHwnd.delete(targetHwnd)
       deck.lastAppliedRects.delete(targetHwnd)
+      deck.minimizedByHwnd.set(targetHwnd, prevMeta)
+      if (!deck.minimizedOrder.includes(targetHwnd)) {
+        deck.minimizedOrder.push(targetHwnd)
+      }
       this.deps.minimizeWindow?.(targetHwnd)
       if (deck.pageOrder.length === 0) {
         deck.activeIndex = 0
@@ -2715,8 +2813,21 @@ export class WindowLayoutManager {
         !this.uipiRejected.has(w.hwnd) &&
         !this.isWindowParked(w.hwnd)
     )
+    const minimizedCandidates = all.filter(
+      (w) =>
+        w.windowRole === 'managed' &&
+        w.isMinimized &&
+        !w.isSuperagent &&
+        !this.floatingOverrides.has(w.hwnd) &&
+        !this.uipiRejected.has(w.hwnd) &&
+        !this.isWindowParked(w.hwnd)
+    )
     const grouped = new Map<string, OsWindowInfo[]>()
-    for (const id of managedDisplayIds) grouped.set(id, [])
+    const minimizedGrouped = new Map<string, OsWindowInfo[]>()
+    for (const id of managedDisplayIds) {
+      grouped.set(id, [])
+      minimizedGrouped.set(id, [])
+    }
     for (const w of candidates) {
       const displayId = topology ? (w.displayId ?? primaryId) : primaryId
       if (topology && !managedIdSet.has(displayId)) continue
@@ -2724,6 +2835,16 @@ export class WindowLayoutManager {
       if (!list) {
         list = []
         grouped.set(displayId, list)
+      }
+      list.push(w)
+    }
+    for (const w of minimizedCandidates) {
+      const displayId = topology ? (w.displayId ?? primaryId) : primaryId
+      if (topology && !managedIdSet.has(displayId)) continue
+      let list = minimizedGrouped.get(displayId)
+      if (!list) {
+        list = []
+        minimizedGrouped.set(displayId, list)
       }
       list.push(w)
     }
@@ -2824,6 +2945,7 @@ export class WindowLayoutManager {
         const deck = this.getOrCreateDeck(displayId)
         const prevPhase = deck.phase
         const { added } = this.syncDeckWindows(displayId, displayManaged)
+        this.syncDeckMinimizedWindows(displayId, minimizedGrouped.get(displayId) ?? [])
         if (reason === 'win-show' && added.length > 0 && prevPhase === 'desktop') {
           deck.phase = 'deck'
           deck.lastNonHomePhase = 'deck'
@@ -2838,8 +2960,13 @@ export class WindowLayoutManager {
           } else if (this.deckConfig.onNewWindowInHome === 'enter-expanded') {
             deck.phase = 'expanded'
             deck.lastNonHomePhase = 'expanded'
-            deck.activeIndex = Math.max(0, deck.pageOrder.indexOf(added[0]))
-            deck.lastActiveIndex = deck.activeIndex
+            const newIdx = deck.pageOrder.indexOf(added[0])
+            if (newIdx > 0) {
+              const [newHwnd] = deck.pageOrder.splice(newIdx, 1)
+              deck.pageOrder.unshift(newHwnd)
+            }
+            deck.activeIndex = 0
+            deck.lastActiveIndex = 0
           }
         }
         const hasHome = this.isPrimaryDeckDisplay(displayId)
@@ -3064,7 +3191,14 @@ export class WindowLayoutManager {
               this.restoreParkedFocusFallback(prev)
             }
             this.emitParkedChanged(dId)
-            this.syncWinSNeeded()
+            this.syncWinWNeeded()
+            this.deps.emitDeckState?.(this.buildDeckState(dId, false))
+          }
+          if (deck.minimizedByHwnd.has(ev.hwnd)) {
+            deck.minimizedByHwnd.delete(ev.hwnd)
+            deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== ev.hwnd)
+            deck.savedPreDeckRects.delete(ev.hwnd)
+            removedFromDeck = true
             this.deps.emitDeckState?.(this.buildDeckState(dId, false))
           }
           const idx = deck.pageOrder.indexOf(ev.hwnd)
@@ -3175,15 +3309,23 @@ export class WindowLayoutManager {
               this.restoreParkedFocusFallback(prev)
             }
             this.emitParkedChanged(dId)
-            this.syncWinSNeeded()
+            this.syncWinWNeeded()
             this.deps.emitDeckState?.(this.buildDeckState(dId, false))
             removedFromDeck = true
           }
           const idx = deck.pageOrder.indexOf(ev.hwnd)
           if (idx >= 0) {
+            const prevMeta: DeckPageInfo = deck.metaByHwnd.get(ev.hwnd) ?? {
+              hwnd: ev.hwnd,
+              title: ev.hwnd,
+            }
             deck.pageOrder.splice(idx, 1)
             deck.metaByHwnd.delete(ev.hwnd)
             deck.lastAppliedRects.delete(ev.hwnd)
+            deck.minimizedByHwnd.set(ev.hwnd, prevMeta)
+            if (!deck.minimizedOrder.includes(ev.hwnd)) {
+              deck.minimizedOrder.push(ev.hwnd)
+            }
             removedFromDeck = true
             if (deck.pageOrder.length === 0) {
               deck.activeIndex = 0
@@ -3207,7 +3349,18 @@ export class WindowLayoutManager {
           return
         }
         if (eventMode === 'agent-deck' && !removedFromDeck) {
-          return
+          const cand = this.deps.listWindows().find(
+            (w) =>
+              w.hwnd === ev.hwnd &&
+              w.windowRole === 'managed' &&
+              !w.isSuperagent &&
+              !this.floatingOverrides.has(w.hwnd) &&
+              !this.uipiRejected.has(w.hwnd) &&
+              !this.isWindowParked(w.hwnd)
+          )
+          if (!cand) {
+            return
+          }
         }
       } else if (ev.type === 'win-hide') {
         if (eventMode === 'tiling' && !this.findDisplayForHwnd(ev.hwnd)) {

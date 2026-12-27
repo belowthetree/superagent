@@ -87,8 +87,8 @@ async function createEnv(opts?: { llmHandler?: MockLlmHandler }) {
     },
     listProviders: () => [
       {
-        id: 'mock-demo',
-        provider: 'mock-demo',
+        id: 'mock-test',
+        provider: 'custom',
         label: 'Mock',
         baseUrl: '',
         model: 'mock-v1',
@@ -97,15 +97,15 @@ async function createEnv(opts?: { llmHandler?: MockLlmHandler }) {
       },
     ],
     getActiveProvider: () => ({
-      id: 'mock-demo',
-      provider: 'mock-demo',
+      id: 'mock-test',
+      provider: 'custom',
       label: 'Mock',
       baseUrl: '',
       model: 'mock-v1',
       hasApiKey: false,
       enabled: true,
     }),
-    setActiveProvider: async () => mockLlm.getActiveProvider(),
+    setActiveProvider: async () => mockLlm.getActiveProvider()!,
     upsertProvider: async (cfg) => ({ ...cfg, hasApiKey: false }),
     deleteProvider: async () => true,
     discoverModels: async () => ({ models: [], source: 'catalog' }),
@@ -336,7 +336,7 @@ describe('Phase 21: Builtin workspace tools, router runtime selection & worker-r
     expect(term.type).toBe('run-done')
   })
 
-  it('exposes router.runtime.list and enforces/inherits workspace defaultRuntimeId in router.session.create', async () => {
+  it('exposes router.runtime.list and restricts router.session.create to configured subagent profiles', async () => {
     const { agent, wsDir } = await createEnv()
     const cfg = await agent.getConfig()
     await agent.updateConfig({
@@ -345,12 +345,35 @@ describe('Phase 21: Builtin workspace tools, router runtime selection & worker-r
         opencode: { ...cfg.externalRuntimes.opencode, enabled: true, command: 'opencode' },
         dsh: { ...cfg.externalRuntimes.dsh, enabled: false, command: 'dsh' },
       },
+      agents: {
+        subagents: [
+          {
+            id: 'sub-coder',
+            name: 'Code Worker',
+            description: 'Coding, Git and CI diagnostics',
+            providerKind: 'acp',
+            providerId: 'opencode',
+            modelId: 'default',
+            enabled: true,
+          },
+          {
+            id: 'sub-disabled-acp',
+            name: 'Disabled ACP Worker',
+            description: 'Points to disabled ACP runtime',
+            providerKind: 'acp',
+            providerId: 'dsh',
+            modelId: 'default',
+            enabled: true,
+          },
+        ],
+      },
     })
 
     const rtTool = agent.toolRegistry.get('router.runtime.list')!
     const rtRes = (await rtTool.execute({}, makeToolCtx())) as {
       defaultRuntimeId: string
       recommendedCodingRuntimeId: string
+      configuredSubagents: Array<{ id: string; available: boolean }>
       runtimes: Array<{
         id: string
         enabled: boolean
@@ -360,6 +383,7 @@ describe('Phase 21: Builtin workspace tools, router runtime selection & worker-r
     }
     expect(rtRes.defaultRuntimeId).toBe('builtin')
     expect(rtRes.recommendedCodingRuntimeId).toBe('opencode')
+    expect(rtRes.configuredSubagents.some((s) => s.id === 'sub-coder' && s.available)).toBe(true)
     const builtinRt = rtRes.runtimes.find((r) => r.id === 'builtin')!
     expect(builtinRt.capabilities.fileRead).toBe(true)
     expect(builtinRt.capabilities.dirList).toBe(true)
@@ -373,28 +397,32 @@ describe('Phase 21: Builtin workspace tools, router runtime selection & worker-r
     })
     const createSesTool = agent.toolRegistry.get('router.session.create')!
 
-    const inherited = (await createSesTool.execute(
-      { workspaceId: ws.id, title: 'Auto Runtime' },
+    const created = (await createSesTool.execute(
+      { workspaceId: ws.id, subagentId: 'sub-coder', title: 'Subagent Session' },
       makeToolCtx()
-    )) as { ok: boolean; session: { runtimeId: string; parentRouterId?: string } }
-    expect(inherited.ok).toBe(true)
-    expect(inherited.session.runtimeId).toBe('opencode')
-    expect(inherited.session.parentRouterId).toBe(DEFAULT_SEARCH_ROUTER_ID)
+    )) as {
+      ok: boolean
+      session: { runtimeId: string; parentRouterId?: string; subagentId?: string }
+    }
+    expect(created.ok).toBe(true)
+    expect(created.session.runtimeId).toBe('opencode')
+    expect(created.session.subagentId).toBe('sub-coder')
+    expect(created.session.parentRouterId).toBe(DEFAULT_SEARCH_ROUTER_ID)
 
     const unavailable = (await createSesTool.execute(
-      { workspaceId: ws.id, runtimeId: 'dsh' },
+      { workspaceId: ws.id, subagentId: 'sub-disabled-acp' },
       makeToolCtx()
-    )) as { ok: boolean; code: string; availableRuntimes: unknown[] }
+    )) as { ok: boolean; code: string; availableSubagents: unknown[] }
     expect(unavailable.ok).toBe(false)
-    expect(unavailable.code).toBe('RUNTIME_UNAVAILABLE')
-    expect(unavailable.availableRuntimes.length).toBeGreaterThan(0)
+    expect(unavailable.code).toBe('SUBAGENT_UNAVAILABLE')
+    expect(unavailable.availableSubagents.length).toBeGreaterThan(0)
 
     const missing = (await createSesTool.execute(
-      { workspaceId: ws.id, runtimeId: 'no-such-rt' },
+      { workspaceId: ws.id, subagentId: 'no-such-subagent' },
       makeToolCtx()
     )) as { ok: boolean; code: string }
     expect(missing.ok).toBe(false)
-    expect(missing.code).toBe('RUNTIME_NOT_FOUND')
+    expect(missing.code).toBe('SUBAGENT_NOT_FOUND')
   })
 
   it('persists parentRouterId on dispatch, injects router guidance in builtin system prompt, and auto-wakes router on blocker report without correlationId', async () => {

@@ -11,6 +11,7 @@ import {
   computeDeckParkedSlotsDip,
   computeDeckUnparkPlan,
   getDeckDirections,
+  normalizeDeckConfig,
   reduceDeckNavigation,
   type DeckState,
   type DisplayMetrics,
@@ -136,20 +137,24 @@ describe('Phase 10.1: computeDeckLayoutPx & reduceDeckNavigation', () => {
 
     const sExp = reduceDeckNavigation(s0, { type: 'expand' }, cfgDefault)
     expect(sExp.phase).toBe('expanded')
+    expect(sExp.pageOrder).toEqual(['b', 'a', 'c'])
+    expect(sExp.activeIndex).toBe(0)
 
-    // 默认一步操作：在展开态按右方向键会同时恢复并切到索引 2
+    // 默认一步操作：在展开态（已移至首位 0）按右方向键会同时恢复并切到索引 1（'a'）
     const sStep = reduceDeckNavigation(sExp, { type: 'nav', dir: 'r' }, cfgDefault)
     expect(sStep.phase).toBe('deck')
-    expect(sStep.activeIndex).toBe(2)
+    expect(sStep.pageOrder).toEqual(['b', 'a', 'c'])
+    expect(sStep.activeIndex).toBe(1)
 
-    // restore-only：在展开态按右方向键仅恢复到索引 1
+    // restore-only：在展开态按右方向键仅恢复到索引 0（'b'）
     const sOnly = reduceDeckNavigation(
       sExp,
       { type: 'nav', dir: 'r' },
       { ...DEFAULT_DECK_CONFIG, expandedArrowBehavior: 'restore-only' }
     )
     expect(sOnly.phase).toBe('deck')
-    expect(sOnly.activeIndex).toBe(1)
+    expect(sOnly.pageOrder).toEqual(['b', 'a', 'c'])
+    expect(sOnly.activeIndex).toBe(0)
 
     // 在索引 0 处按 returnDir 会干净地返回 home
     const atZero = { phase: 'deck' as const, pageOrder: ['a', 'b'], activeIndex: 0, lastActiveIndex: 0 }
@@ -280,14 +285,23 @@ describe('Phase 10.2: WindowLayoutManager agent-deck orchestration', () => {
     expect(wm.deckToggleDesktop().active).toBe(false)
     expect(wm.deckNavigate('r').activeHwnd).toBe('2')
 
-    // Win + Up 展开索引 1
-    expect(wm.deckExpandActive().phase).toBe('expanded')
+    // Win + Up 展开索引 1（'2'）后自动移至首位 0
+    const expanded = wm.deckExpandActive()
+    expect(expanded.phase).toBe('expanded')
+    expect(expanded.pages.map((p) => p.hwnd)).toEqual(['2', '1'])
+    expect(expanded.activeIndex).toBe(0)
     expect(stackCalls.at(-1)?.placements[0].rect).toEqual({ x: 0, y: 40, w: 1920, h: 1040 })
 
-    // 在展开态按 Win + Left 会恢复并切到索引 0
-    const afterExpLeft = wm.deckNavigate('l')
-    expect(afterExpLeft.phase).toBe('deck')
-    expect(afterExpLeft.activeIndex).toBe(0)
+    // 在展开态按 Win + Right 会恢复并步进到索引 1（'1'），再按 Win + Left 回到索引 0（'2'）
+    const afterExpRight = wm.deckNavigate('r')
+    expect(afterExpRight.phase).toBe('deck')
+    expect(afterExpRight.activeIndex).toBe(1)
+    expect(afterExpRight.activeHwnd).toBe('1')
+
+    const afterBackFirst = wm.deckNavigate('l')
+    expect(afterBackFirst.phase).toBe('deck')
+    expect(afterBackFirst.activeIndex).toBe(0)
+    expect(afterBackFirst.activeHwnd).toBe('2')
 
     // 在索引 0 处按 Win + Left 返回 home
     expect(wm.deckNavigate('l').phase).toBe('home')
@@ -1300,8 +1314,11 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     )
     const depth0 = laptopLayout.orderedPlacements.find((p) => p.hwnd === 'a')!
     const depth2 = laptopLayout.orderedPlacements.find((p) => p.hwnd === 'c')!
-    // 未缩放时 depth0 为 805px、depth2 仅约 637px；自适应收敛后两者可用高度均明显提升
-    expect(depth0.rectPx.h).toBeGreaterThan(805)
+    const unscaledDepth0H = Math.round(
+      laptopLayout.stagePx.h * DEFAULT_DECK_CONFIG.activePageHeightRatio
+    )
+    // 默认 md Dock 预留 64dip 下，未自适应高度为 779px；自适应提升后 depth0 / depth2 均应明显高于基准
+    expect(depth0.rectPx.h).toBeGreaterThan(unscaledDepth0H)
     expect(depth2.rectPx.h).toBeGreaterThan(655)
 
     wm.dispose()
@@ -1424,7 +1441,7 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
   })
 })
 
-describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, unpark rules)', () => {
+describe('Phase 10 Parked corner windows (Win+Up park, Win+W focus, >5 stack, unpark rules)', () => {
   it('computes non-overlapping slots up to 5 and overlapping stack beyond 5 within workArea', () => {
     const wa: SimpleRect = { x: 0, y: 40, w: 1920, h: 1040 }
     const five = computeDeckParkedSlotsDip(['1', '2', '3', '4', '5'], wa, { focusedHwnd: '3' })
@@ -1459,7 +1476,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
       restoreCurrentFirst: false,
     })
     expect(computeDeckUnparkPlan('expanded', 2, 4)).toEqual({
-      insertIndex: 2,
+      insertIndex: 0,
       nextPhase: 'expanded',
       restoreCurrentFirst: true,
     })
@@ -1497,7 +1514,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
     expect(computeAspectFitRectPx(box, null)).toEqual(box)
   })
 
-  it('parks expanded window on second moveFocus(u), keeps it out of relayout, toggles Win+S focus, cycles unlimited stack, and unparks per rules', () => {
+  it('parks expanded window on second moveFocus(u), keeps it out of relayout, toggles Win+W focus, cycles unlimited stack, and unparks per rules', () => {
     const makeW = (hwnd: string, x: number): OsWindowInfo => ({
       hwnd,
       title: `Win ${hwnd}`,
@@ -1555,7 +1572,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
       focusParkedWindow: (displayId, hwnd) => {
         focusParkedCalls.push({ displayId, hwnd })
       },
-      onWinSNeededChanged: (needed) => {
+      onWinWNeededChanged: (needed) => {
         winGFlags.push(needed)
       },
     })
@@ -1586,7 +1603,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
     expect(wm.getDeckState().parkedWindows?.map((p) => p.hwnd)).toEqual(['1', '2', '3', '4', '5', '6'])
     expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['7'])
 
-    // Win+S focuses latest parked window and records previous focus ('7'), second Win+S restores it
+    // Win+W focuses latest parked window and records previous focus ('7'), second Win+W restores it
     const foc1 = wm.deckToggleParkedFocus()
     expect(foc1).toEqual({ focused: true, displayId: 'primary', hwnd: '6' })
     expect(focusParkedCalls.at(-1)).toEqual({ displayId: 'primary', hwnd: '6' })
@@ -1597,7 +1614,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
     expect(wm.getDeckState().parkedFocusHwnd).toBe('1')
     expect(wm.deckStepParkedFocus(-1)).toBe('6')
 
-    // Second Win+S restores previous window '7'
+    // Second Win+W restores previous window '7'
     focusCalls.length = 0
     expect(wm.deckToggleParkedFocus().focused).toBe(false)
     expect(wm.getDeckState().parkedFocusHwnd).toBeNull()
@@ -1609,16 +1626,18 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
     expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['1', '7'])
     expect(wm.getDeckState().activeHwnd).toBe('1')
 
-    // Expand '7' (index 1), then unpark '2' -> restores '7' back to deck first, inserts '2' at index 1, expands '2'!
+    // Expand '7' (moves to front: ['7', '1']), then unpark '2' -> restores '7' first, inserts '2' at index 0, expands '2'!
     wm.deckNavigate('r')
     expect(wm.getDeckState().activeHwnd).toBe('7')
-    wm.deckExpandActive()
-    expect(wm.getDeckState().phase).toBe('expanded')
+    const expandedSeven = wm.deckExpandActive()
+    expect(expandedSeven.phase).toBe('expanded')
+    expect(expandedSeven.pages.map((p) => p.hwnd)).toEqual(['7', '1'])
+    expect(expandedSeven.activeIndex).toBe(0)
     stackEvents.length = 0
     wm.deckUnpark('2')
     expect(wm.getDeckState().phase).toBe('expanded')
-    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['1', '2', '7'])
-    expect(wm.getDeckState().activeIndex).toBe(1)
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['2', '7', '1'])
+    expect(wm.getDeckState().activeIndex).toBe(0)
     expect(wm.getDeckState().activeHwnd).toBe('2')
     // Verify '7' was restored to non-expanded card size before '2' expanded to workArea
     const restoredSeven = stackEvents.find((e) => e.hwnd === '7' && e.rect.w < 1920)
@@ -1632,7 +1651,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
     expect(wm.getDeckState().phase).toBe('home')
     wm.deckUnpark('3')
     expect(wm.getDeckState().phase).toBe('deck')
-    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['3', '1', '2', '7'])
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['3', '2', '7', '1'])
     expect(wm.getDeckState().activeIndex).toBe(0)
 
     // Destroy focused parked window clears focus and falls back
@@ -1648,7 +1667,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
     wm.handleWinEvent({ type: 'win-minimize', hwnd: toMin })
     expect(wm.getDeckState().parkedWindows?.some((p) => p.hwnd === toMin)).toBe(false)
 
-    // Leaving agent-deck restores all remaining parked windows and disables win-s
+    // Leaving agent-deck restores all remaining parked windows and disables win-w
     const remainingParked = wm.getDeckState().parkedWindows!.map((p) => p.hwnd)
     restoredBatches.length = 0
     wm.setMode('free')
@@ -1743,7 +1762,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
         win.displayId = 'left'
         return true
       },
-      onWinSNeededChanged: (enabled) => winGFlags.push(enabled),
+      onWinWNeededChanged: (enabled) => winGFlags.push(enabled),
     })
 
     wm.relayout('startup')
@@ -1797,7 +1816,7 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
       pinDesktopToBottom: () => undefined,
       getDesktopHwnd: () => null,
       parkWindowOffscreen: () => false,
-      onWinSNeededChanged: (enabled) => winGFlags.push(enabled),
+      onWinWNeededChanged: (enabled) => winGFlags.push(enabled),
     })
 
     wm.relayout('startup')
@@ -2037,5 +2056,325 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+S focus, >5 stack, un
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('clears parkedFocusHwnd without restoring previous external window when deckFocusHome is called', () => {
+    const windows: OsWindowInfo[] = [
+      {
+        hwnd: '60',
+        title: 'Editor',
+        processName: 'code',
+        bounds: { x: 10, y: 60, w: 900, h: 640 },
+        isMinimized: false,
+        isForeground: true,
+        isSuperagent: false,
+        windowRole: 'managed',
+      },
+      {
+        hwnd: '61',
+        title: 'Browser',
+        processName: 'chrome',
+        bounds: { x: 30, y: 80, w: 900, h: 640 },
+        isMinimized: false,
+        isForeground: false,
+        isSuperagent: false,
+        windowRole: 'managed',
+      },
+    ]
+    const focusWindowCalls: string[] = []
+    const focusHomeCalls: string[] = []
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listWindows: () => windows,
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      parkWindowOffscreen: () => true,
+      focusWindow: (hwnd) => {
+        focusWindowCalls.push(hwnd)
+        return true
+      },
+      focusAgentHome: (did) => {
+        focusHomeCalls.push(did ?? 'primary')
+      },
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r') // deck
+    wm.deckExpandActive() // expand '60'
+    wm.deckParkActive() // park '60', deck shows '61'
+    expect(wm.getDeckState().parkedWindows?.map((p) => p.hwnd)).toEqual(['60'])
+
+    // Focus parked window, then press Win+S (deckFocusHome)
+    expect(wm.deckToggleParkedFocus().focused).toBe(true)
+    expect(wm.getDeckState().parkedFocusHwnd).toBe('60')
+    focusWindowCalls.length = 0
+    focusHomeCalls.length = 0
+
+    const fromParked = wm.deckFocusHome()
+    expect(fromParked.phase).toBe('home')
+    expect(fromParked.parkedFocusHwnd).toBeNull()
+    expect(focusWindowCalls).toEqual([])
+    expect(focusHomeCalls).toEqual(['primary'])
+
+    // From router-viewer -> home
+    wm.deckNavigate('l', 'primary')
+    expect(wm.getDeckState().phase).toBe('router-viewer')
+    focusHomeCalls.length = 0
+    expect(wm.deckFocusHome().phase).toBe('home')
+    expect(focusHomeCalls).toEqual(['primary'])
+
+    // From desktop -> home
+    wm.deckToggleDesktop('primary')
+    expect(wm.getDeckState().phase).toBe('desktop')
+    focusHomeCalls.length = 0
+    expect(wm.deckFocusHome().phase).toBe('home')
+    expect(focusHomeCalls).toEqual(['primary'])
+
+    wm.dispose()
+  })
+
+  it('normalizes deckHudSize, reserves matching stage bottom clearance, and updates live via updateDeckConfig', () => {
+    expect(normalizeDeckConfig().deckHudSize).toBe(48)
+    expect(normalizeDeckConfig({ deckHudSize: 20 }).deckHudSize).toBe(32)
+    expect(normalizeDeckConfig({ deckHudSize: 99 }).deckHudSize).toBe(72)
+    expect(normalizeDeckConfig({ deckHudSize: 64 }).deckHudSize).toBe(64)
+    expect(normalizeDeckConfig({ deckHudSize: 'sm' as unknown as number }).deckHudSize).toBe(38)
+    expect(normalizeDeckConfig({ deckHudSize: 'md' as unknown as number }).deckHudSize).toBe(48)
+    expect(normalizeDeckConfig({ deckHudSize: 'lg' as unknown as number }).deckHudSize).toBe(58)
+    expect(normalizeDeckConfig({ deckHudSize: 'xl' as unknown as number }).deckHudSize).toBe(48)
+
+    const workArea: SimpleRect = { x: 0, y: 40, w: 1920, h: 1040 }
+    const stageGap = 12
+    const cases: Array<{ size: number; show: boolean; reserved: number }> = [
+      { size: 38, show: true, reserved: 52 },
+      { size: 48, show: true, reserved: 64 },
+      { size: 64, show: true, reserved: 82 },
+      { size: 64, show: false, reserved: 12 },
+    ]
+    for (const c of cases) {
+      const layout = computeDeckLayoutPx(['a', 'b'], 0, 'deck', workArea, 1, {
+        ...DEFAULT_DECK_CONFIG,
+        showDeckHud: c.show,
+        deckHudSize: c.size,
+      })
+      expect(layout.stagePx.h).toBe(workArea.h - stageGap - c.reserved)
+      for (const p of layout.orderedPlacements) {
+        expect(p.rectPx.y).toBeGreaterThanOrEqual(layout.stagePx.y)
+        expect(p.rectPx.y + p.rectPx.h).toBeLessThanOrEqual(layout.stagePx.y + layout.stagePx.h)
+      }
+    }
+
+    const emitted: DeckState[] = []
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listWindows: () => [makeWin('a', 'App A')],
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: () => workArea,
+      emitState: () => undefined,
+      emitDeckState: (st) => emitted.push(st),
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+    })
+    wm.relayout('startup')
+    expect(wm.getDeckState().deckHudSize).toBe(48)
+    const updated = wm.updateDeckConfig({ deckHudSize: 64 })
+    expect(updated.deckHudSize).toBe(64)
+    expect(wm.getDeckState().deckHudSize).toBe(64)
+    expect(emitted.at(-1)?.deckHudSize).toBe(64)
+    wm.dispose()
+  })
+
+  it('tracks minimized managed windows separately per display, hydrates icons, cleans up on destroy, and restores before layout on deckJumpToPage', () => {
+    const primaryDisplay: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const rightDisplay: DisplayMetrics = {
+      id: 'right',
+      displayKey: 'right-key',
+      label: 'Right',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    let windows: OsWindowInfo[] = [
+      makeWin('p1', 'Active P', { x: 20, y: 60, w: 900, h: 640 }, { displayId: 'primary' }),
+      makeWin('m1', 'Min P', { x: -32000, y: -32000, w: 160, h: 28 }, { displayId: 'primary', isMinimized: true }),
+      makeWin('m2', 'Min R', { x: -32000, y: -32000, w: 160, h: 28 }, { displayId: 'right', isMinimized: true }),
+    ]
+    const callOrder: string[] = []
+    const restoreBatches: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+    const emittedByDisplay = new Map<string, DeckState>()
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => [primaryDisplay, rightDisplay],
+      getManagedDisplays: () => [primaryDisplay, rightDisplay],
+      listWindows: () => windows,
+      applyBatch: (p) => {
+        callOrder.push(`batch:${p.map((x) => x.hwnd).join(',')}`)
+        restoreBatches.push(p)
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      applyStackBatch: (p) => {
+        callOrder.push(`stack:${p.map((x) => x.hwnd).join(',')}`)
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      restoreWindow: (hwnd) => {
+        callOrder.push(`restore:${hwnd}`)
+        const w = windows.find((x) => x.hwnd === hwnd)
+        if (w) {
+          w.isMinimized = false
+          w.bounds = { x: 100, y: 100, w: 800, h: 600 }
+        }
+        return true
+      },
+      minimizeWindow: (hwnd) => {
+        callOrder.push(`minimize:${hwnd}`)
+        const w = windows.find((x) => x.hwnd === hwnd)
+        if (w) {
+          w.isMinimized = true
+          w.bounds = { x: -32000, y: -32000, w: 160, h: 28 }
+        }
+        return true
+      },
+      getWorkArea: (did) =>
+        did === 'right' ? rightDisplay.workAreaPx : primaryDisplay.workAreaPx,
+      emitState: () => undefined,
+      emitDeckState: (st) => {
+        emittedByDisplay.set(st.displayId, st)
+      },
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+    })
+
+    wm.relayout('startup')
+    expect(wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['p1'])
+    expect(wm.getDeckState('primary').minimizedPages?.map((p) => p.hwnd)).toEqual(['m1'])
+    expect(wm.getDeckState('right').pages).toEqual([])
+    expect(wm.getDeckState('right').minimizedPages?.map((p) => p.hwnd)).toEqual(['m2'])
+
+    // 异步水合图标会同步刷新 minimizedPages
+    const refreshed = wm.refreshDeckWindowIcons([
+      { ...windows[1], iconDataUrl: 'data:image/png;base64,MIN1' },
+    ])
+    expect(refreshed.find((s) => s.displayId === 'primary')?.minimizedPages?.[0]?.iconDataUrl).toBe(
+      'data:image/png;base64,MIN1'
+    )
+
+    // minimizeActive 会立即把 p1 转入 minimizedPages（保留原 meta）
+    wm.deckNavigate('r', 'primary')
+    expect(wm.getDeckState('primary').phase).toBe('deck')
+    expect(wm.minimizeActive()).toBe(true)
+    expect(wm.getDeckState('primary').pages).toEqual([])
+    expect(wm.getDeckState('primary').minimizedPages?.map((p) => p.hwnd)).toEqual(['m1', 'p1'])
+
+    // 点击最小化窗口 m1 恢复：先 restoreWindow 再排版，且不将 {-32000,-32000} 写入 savedPreDeckRects
+    callOrder.length = 0
+    const jumped = wm.deckJumpToPage('m1', 'primary')
+    expect(jumped.pages.map((p) => p.hwnd)).toEqual(['m1'])
+    expect(jumped.minimizedPages?.map((p) => p.hwnd)).toEqual(['p1'])
+    expect(jumped.activeHwnd).toBe('m1')
+    expect(jumped.pages[0].iconDataUrl).toBe('data:image/png;base64,MIN1')
+    expect(callOrder[0]).toBe('restore:m1')
+    const layoutIdx = callOrder.findIndex((c) => c.startsWith('stack:') || c.startsWith('batch:'))
+    expect(layoutIdx).toBeGreaterThan(0)
+
+    // 外部 win-minimize 移入最小化集合，win-destroy 清理死图标
+    wm.handleWinEvent({ type: 'win-minimize', hwnd: 'm1' })
+    expect(wm.getDeckState('primary').pages).toEqual([])
+    expect(wm.getDeckState('primary').minimizedPages?.map((p) => p.hwnd)).toEqual(['p1', 'm1'])
+
+    windows = windows.filter((w) => w.hwnd !== 'm2')
+    wm.handleWinEvent({ type: 'win-destroy', hwnd: 'm2' })
+    expect(wm.getDeckState('right').minimizedPages).toEqual([])
+    expect(emittedByDisplay.get('right')?.minimizedPages).toEqual([])
+
+    // 切回 free 模式时，验证 m1 未把 {-32000,-32000} 写入 savedPreDeckRects 并还原出去
+    const m1Obj = windows.find((w) => w.hwnd === 'm1')!
+    m1Obj.isMinimized = false
+    restoreBatches.length = 0
+    wm.setMode('free')
+    const restoredM1 = restoreBatches.flat().find((p) => p.hwnd === 'm1')
+    expect(restoredM1).toBeUndefined()
+    wm.dispose()
+  })
+
+  it('moves expanded window to index 0 across deckExpandActive, enter-expanded, and deckJumpToPage while preserving relative order', () => {
+    let windows: OsWindowInfo[] = [
+      makeWin('a', 'A', { x: 20, y: 60, w: 800, h: 600 }),
+      makeWin('b', 'B', { x: 40, y: 80, w: 800, h: 600 }),
+      makeWin('c', 'C', { x: 60, y: 100, w: 800, h: 600 }),
+    ]
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      deckConfig: { onNewWindowInHome: 'enter-expanded' },
+      listWindows: () => windows,
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+    })
+
+    wm.relayout('startup')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['a', 'b', 'c'])
+
+    // 1) 从末尾 'c' 放大 -> 移至首位 0，其余保持 ['a', 'b']；恢复后仍在首位 0
+    wm.deckNavigate('r') // 'a'
+    wm.deckNavigate('r') // 'b'
+    wm.deckNavigate('r') // 'c'
+    const expC = wm.deckExpandActive()
+    expect(expC.phase).toBe('expanded')
+    expect(expC.pages.map((p) => p.hwnd)).toEqual(['c', 'a', 'b'])
+    expect(expC.activeIndex).toBe(0)
+    expect(expC.activeHwnd).toBe('c')
+
+    const restoredC = wm.deckRestoreFromExpanded()
+    expect(restoredC.phase).toBe('deck')
+    expect(restoredC.pages.map((p) => p.hwnd)).toEqual(['c', 'a', 'b'])
+    expect(restoredC.activeIndex).toBe(0)
+
+    // 2) 从中间 'a' 放大 -> 移至首位 0，其余保持 ['c', 'b']
+    wm.deckNavigate('r') // 'a'
+    const expA = wm.deckExpandActive()
+    expect(expA.phase).toBe('expanded')
+    expect(expA.pages.map((p) => p.hwnd)).toEqual(['a', 'c', 'b'])
+    expect(expA.activeIndex).toBe(0)
+
+    // 3) 放大态下 deckJumpToPage('b') -> 将 'b' 移至首位 0
+    const jumpedB = wm.deckJumpToPage('b')
+    expect(jumpedB.phase).toBe('expanded')
+    expect(jumpedB.pages.map((p) => p.hwnd)).toEqual(['b', 'a', 'c'])
+    expect(jumpedB.activeIndex).toBe(0)
+    expect(jumpedB.activeHwnd).toBe('b')
+
+    // 4) home 态新开窗口触发 onNewWindowInHome: 'enter-expanded' -> 新窗口移至首位 0
+    wm.deckFocusHome()
+    windows = [...windows, makeWin('d', 'D', { x: 80, y: 120, w: 800, h: 600 })]
+    wm.relayout('win-show')
+    const afterNew = wm.getDeckState()
+    expect(afterNew.phase).toBe('expanded')
+    expect(afterNew.pages.map((p) => p.hwnd)).toEqual(['d', 'b', 'a', 'c'])
+    expect(afterNew.activeIndex).toBe(0)
+    expect(afterNew.activeHwnd).toBe('d')
+
+    wm.dispose()
   })
 })

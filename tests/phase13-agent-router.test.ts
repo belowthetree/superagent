@@ -107,8 +107,8 @@ async function createRouterEnv(opts?: {
     },
     listProviders: () => [
       {
-        id: 'mock-demo',
-        provider: 'mock-demo',
+        id: 'mock-test',
+        provider: 'custom',
         label: 'Mock',
         baseUrl: '',
         model: 'mock-v1',
@@ -117,15 +117,15 @@ async function createRouterEnv(opts?: {
       },
     ],
     getActiveProvider: () => ({
-      id: 'mock-demo',
-      provider: 'mock-demo',
+      id: 'mock-test',
+      provider: 'custom',
       label: 'Mock',
       baseUrl: '',
       model: 'mock-v1',
       hasApiKey: false,
       enabled: true,
     }),
-    setActiveProvider: async () => mockLlm.getActiveProvider(),
+    setActiveProvider: async () => mockLlm.getActiveProvider()!,
     upsertProvider: async (cfg) => ({ ...cfg, hasApiKey: false }),
     deleteProvider: async () => true,
     discoverModels: async () => ({ models: [], source: 'catalog' }),
@@ -312,7 +312,7 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
       sessionId: first.sessionId,
       prompt: '继续追问',
       runtimeId: 'builtin',
-      providerId: 'mock-demo',
+      providerId: 'mock-test',
     })
     const secondDone = await waitForRunTerminal(ctx, second.runId)
     expect(secondDone.ev.type).toBe('run-done')
@@ -324,7 +324,7 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
       agents: {
         searchAgent: {
           providerKind: 'llm',
-          providerId: 'mock-demo',
+          providerId: 'mock-test',
           modelId: 'm1',
           routerId: DEFAULT_SEARCH_ROUTER_ID,
         },
@@ -334,7 +334,7 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
       agents: {
         searchAgent: {
           providerKind: 'llm',
-          providerId: 'mock-demo',
+          providerId: 'mock-test',
           modelId: 'm2',
         },
       },
@@ -348,7 +348,7 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
       agents: {
         searchAgent: {
           providerKind: 'llm',
-          providerId: 'mock-demo',
+          providerId: 'mock-test',
           modelId: 'm2',
           routerId: '',
         },
@@ -521,7 +521,10 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
                 type: 'function',
                 function: {
                   name: 'router.session.create',
-                  arguments: JSON.stringify({ title: 'from-untrusted-trigger' }),
+                  arguments: JSON.stringify({
+                    subagentId: 'sub-test-untrusted',
+                    title: 'from-untrusted-trigger',
+                  }),
                 },
               },
             ],
@@ -534,7 +537,22 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
     })
 
     // 全局开启最宽松 trusted 策略，验证 untrusted-trigger 仍必须钳制到 balanced 并触发审批
-    await agent.updateConfig({ approvalPolicy: 'trusted' })
+    await agent.updateConfig({
+      approvalPolicy: 'trusted',
+      agents: {
+        subagents: [
+          {
+            id: 'sub-test-untrusted',
+            name: 'Test Subagent',
+            description: 'General test worker',
+            providerKind: 'llm',
+            providerId: 'mock-test',
+            modelId: 'mock-v1',
+            enabled: true,
+          },
+        ],
+      },
+    })
 
     const unsubs = [
       agentRouter.registerHook({
@@ -1737,7 +1755,22 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
     expect(newSessionPayloads).toHaveLength(1)
     expect(newSessionPayloads[0].mcpServers).toEqual([])
 
-    // 2) 配置默认路由走 ACP，并通过外部不可信触发器派发
+    // 2) 配置默认路由走 ACP 与测试子智能体，并通过外部不可信触发器派发
+    await agent.updateConfig({
+      agents: {
+        subagents: [
+          {
+            id: 'sub-test-acp',
+            name: 'ACP Test Worker',
+            description: 'Worker for ACP MCP test',
+            providerKind: 'llm',
+            providerId: 'mock-test',
+            modelId: 'mock-v1',
+            enabled: true,
+          },
+        ],
+      },
+    })
     await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {
       runtime: { runtimeId: 'opencode', providerKind: 'acp', modelId: 'm-1' },
     })
@@ -1811,7 +1844,11 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
 
         createRes = (await client.callTool({
           name: 'router__session__create',
-          arguments: { workspaceId: ws.id, title: 'Created Via ACP MCP' },
+          arguments: {
+            subagentId: 'sub-test-acp',
+            workspaceId: ws.id,
+            title: 'Created Via ACP MCP',
+          },
         })) as { isError?: boolean; content?: Array<{ text?: string }> }
       } catch (err) {
         mcpError = err

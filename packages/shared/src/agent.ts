@@ -30,13 +30,19 @@ export interface AgentMcpServerConfig {
 
 export interface AgentExternalRuntimeConfig {
   enabled: boolean
-  protocol?: 'acp' | 'bridge'
+  protocol?: 'acp' | 'codex-app-server' | 'bridge'
   label?: string
   endpoint?: string
   command?: string
   args?: string[]
   cwd?: string
   env?: Record<string, string>
+}
+
+export function isLocalAgentRuntimeConfig(
+  cfg?: Pick<AgentExternalRuntimeConfig, 'protocol'> | null
+): boolean {
+  return cfg?.protocol === 'acp' || cfg?.protocol === 'codex-app-server'
 }
 
 export interface AcpTestResult {
@@ -123,11 +129,24 @@ export interface AgentRoleBinding {
   routerId?: string
 }
 
-export interface AgentRolesConfig {
-  searchAgent?: AgentRoleBinding
+export interface SubagentProfile {
+  id: string
+  name: string
+  /** 用途描述：供路由 Agent 依据任务场景匹配最合适的子智能体 */
+  description: string
+  providerKind: 'llm' | 'acp'
+  providerId: string
+  modelId: string
+  reasoningEffort?: string
+  enabled?: boolean
 }
 
-export const BUILTIN_ACP_AGENT_IDS = ['opencode', 'agy', 'dsh'] as const
+export interface AgentRolesConfig {
+  searchAgent?: AgentRoleBinding
+  subagents?: SubagentProfile[]
+}
+
+export const BUILTIN_ACP_AGENT_IDS = ['opencode', 'agy', 'dsh', 'codex'] as const
 
 export const AGENT_TOOL_GROUP_IDS = [
   'desktop',
@@ -374,13 +393,21 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
       command: 'dsh',
       args: ['--profile', 'acp'],
     },
+    codex: {
+      enabled: false,
+      protocol: 'codex-app-server',
+      label: 'Codex',
+      command: 'codex',
+      args: ['app-server'],
+    },
   },
   agents: {
     searchAgent: {
-      providerId: 'mock-demo',
+      providerId: '',
       providerKind: 'llm',
-      modelId: 'superagent-demo-v1',
+      modelId: '',
     },
+    subagents: [],
   },
   tools: {
     enabled: true,
@@ -625,6 +652,12 @@ export interface AgentSessionMeta {
   sessionKind?: 'worker' | 'router'
   routerId?: string
   parentRouterId?: string
+  subagentId?: string
+  subagentName?: string
+  providerKind?: 'llm' | 'acp'
+  providerId?: string
+  modelId?: string
+  reasoningEffort?: string
   tags?: string[]
   createdAt: number
   updatedAt: number

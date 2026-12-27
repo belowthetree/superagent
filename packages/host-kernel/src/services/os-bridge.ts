@@ -118,6 +118,7 @@ export type AltTabHookEvent =
   | { type: 'win-d' }
   | { type: 'win-e' }
   | { type: 'win-s' }
+  | { type: 'win-w' }
   | { type: 'win-arrow'; dir: HyprDirection }
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
   | { type: 'win-n' }
@@ -325,7 +326,8 @@ export class OSBridgeService extends Service {
   private readonly displaySnapshotState: { displays: DisplayMetrics[] } = { displays: [] }
   private readonly winDState: { enabled: boolean } = { enabled: true }
   private readonly winEState: { enabled: boolean } = { enabled: false }
-  private readonly winSState: { enabled: boolean } = { enabled: false }
+  private readonly winSState: { enabled: boolean } = { enabled: true }
+  private readonly winWState: { enabled: boolean } = { enabled: false }
   private readonly tilingWinState: { enabled: boolean } = { enabled: false }
   private readonly winArrowState: { enabled: boolean } = { enabled: false }
   private readonly mruState: { order: string[]; minimized: Set<string> } = {
@@ -3281,6 +3283,7 @@ export class OSBridgeService extends Service {
     this.sendHookCmd(this.winDState.enabled ? 'wind-resume' : 'wind-pause')
     this.sendHookCmd(this.winEState.enabled ? 'wine-resume' : 'wine-pause')
     this.sendHookCmd(this.winSState.enabled ? 'wins-resume' : 'wins-pause')
+    this.sendHookCmd(this.winWState.enabled ? 'winw-resume' : 'winw-pause')
     this.sendHookCmd(this.tilingWinState.enabled ? 'tiling-resume' : 'tiling-pause')
     this.sendHookCmd(this.winArrowState.enabled ? 'winarrow-resume' : 'winarrow-pause')
     this.sendHookCmd('appbar-clear')
@@ -3329,6 +3332,15 @@ export class OSBridgeService extends Service {
     this.sendHookCmd(enabled ? 'wins-resume' : 'wins-pause')
   }
 
+  isWinWHotkeysEnabled(): boolean {
+    return this.winWState.enabled
+  }
+
+  setWinWHotkeysEnabled(enabled: boolean): void {
+    this.winWState.enabled = enabled
+    this.sendHookCmd(enabled ? 'winw-resume' : 'winw-pause')
+  }
+
   isTilingWinHotkeysEnabled(): boolean {
     return this.tilingWinState.enabled
   }
@@ -3357,6 +3369,7 @@ export class OSBridgeService extends Service {
       enableWinArrow?: boolean
       enableWinE?: boolean
       enableWinS?: boolean
+      enableWinW?: boolean
     }
   ): AltTabHookStatus {
     this.hookState.binaryPath = binaryPath
@@ -3368,6 +3381,9 @@ export class OSBridgeService extends Service {
     }
     if (options?.enableWinS !== undefined) {
       this.winSState.enabled = Boolean(options.enableWinS)
+    }
+    if (options?.enableWinW !== undefined) {
+      this.winWState.enabled = Boolean(options.enableWinW)
     }
     if (options?.enableTilingWin !== undefined) {
       this.tilingWinState.enabled = Boolean(options.enableTilingWin)

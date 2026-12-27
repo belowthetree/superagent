@@ -12,6 +12,86 @@ export type DeckExpandedArrowBehavior = 'restore-and-step' | 'restore-only'
 
 export type DeckNewWindowBehavior = 'enter-deck' | 'enter-expanded' | 'stay-home'
 
+export const DECK_HUD_SIZE_MIN_DIP = 32
+export const DECK_HUD_SIZE_MAX_DIP = 72
+export const DECK_HUD_SIZE_DEFAULT_DIP = 48
+
+export type DeckHudSize = number
+
+export interface DeckHudMetrics {
+  size: number
+  barHeightDip: number
+  bottomOffsetDip: number
+  reservedBottomDip: number
+  itemHeightDip: number
+  iconSizeDip: number
+  iconRadiusDip: number
+  navIconSize: number
+  homeIconSize: number
+  fontSizePx: number
+  metaFontSizePx: number
+  monogramFontSizePx: number
+  barPaddingXDip: number
+  itemPaddingXDip: number
+  gapDip: number
+  separatorHeightDip: number
+  maxTitleChars: number
+}
+
+export function normalizeDeckHudSize(
+  value: unknown,
+  fallback: number = DECK_HUD_SIZE_DEFAULT_DIP
+): number {
+  const safeFallback = Math.round(
+    clamp(finiteOr(fallback, DECK_HUD_SIZE_DEFAULT_DIP), DECK_HUD_SIZE_MIN_DIP, DECK_HUD_SIZE_MAX_DIP)
+  )
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.round(clamp(value, DECK_HUD_SIZE_MIN_DIP, DECK_HUD_SIZE_MAX_DIP))
+  }
+  if (value === 'sm') return 38
+  if (value === 'md') return 48
+  if (value === 'lg') return 58
+  return safeFallback
+}
+
+export function getDeckHudMetrics(size?: DeckHudSize | string): DeckHudMetrics {
+  const barHeightDip = normalizeDeckHudSize(size)
+  const bottomOffsetDip = Math.round(clamp(barHeightDip * 0.16, 6, 12))
+  const reservedBottomDip = barHeightDip + bottomOffsetDip + 8
+  const itemHeightDip = Math.max(24, barHeightDip - Math.round(clamp(barHeightDip * 0.25, 8, 16)))
+  const iconSizeDip = Math.max(14, Math.round(itemHeightDip * 0.62))
+  const iconRadiusDip = Math.round(clamp(iconSizeDip * 0.24, 3, 8))
+  const navIconSize = Math.round(clamp(itemHeightDip * 0.44, 13, 22))
+  const homeIconSize = Math.round(clamp(itemHeightDip * 0.44, 13, 22))
+  const fontSizePx = Number(clamp(11 + (barHeightDip - 32) * 0.095, 11, 15).toFixed(1))
+  const metaFontSizePx = Number(Math.max(10, fontSizePx - 1).toFixed(1))
+  const monogramFontSizePx = Number(clamp(iconSizeDip * 0.5, 9.5, 16).toFixed(1))
+  const barPaddingXDip = Math.round(clamp(barHeightDip * 0.21, 7, 15))
+  const itemPaddingXDip = Math.round(clamp(barHeightDip * 0.21, 7, 15))
+  const gapDip = Math.round(clamp(barHeightDip * 0.16, 5, 12))
+  const separatorHeightDip = Math.round(clamp(barHeightDip * 0.42, 14, 30))
+  const maxTitleChars = Math.round(clamp(13 + (barHeightDip - 32) * 0.18, 13, 20))
+  return {
+    size: barHeightDip,
+    barHeightDip,
+    bottomOffsetDip,
+    reservedBottomDip,
+    itemHeightDip,
+    iconSizeDip,
+    iconRadiusDip,
+    navIconSize,
+    homeIconSize,
+    fontSizePx,
+    metaFontSizePx,
+    monogramFontSizePx,
+    barPaddingXDip,
+    itemPaddingXDip,
+    gapDip,
+    separatorHeightDip,
+    maxTitleChars,
+  }
+}
+
 export interface DeckConfig {
   pagerSide: DeckPagerSide
   peekWidthDip: number
@@ -26,6 +106,7 @@ export interface DeckConfig {
   rememberLastPage: boolean
   onNewWindowInHome: DeckNewWindowBehavior
   showDeckHud: boolean
+  deckHudSize: DeckHudSize
 }
 
 export const DEFAULT_DECK_CONFIG: DeckConfig = {
@@ -42,6 +123,7 @@ export const DEFAULT_DECK_CONFIG: DeckConfig = {
   rememberLastPage: true,
   onNewWindowInHome: 'enter-deck',
   showDeckHud: true,
+  deckHudSize: DECK_HUD_SIZE_DEFAULT_DIP,
 }
 
 export interface DeckPageInfo {
@@ -89,11 +171,13 @@ export interface DeckState {
   pagerSide: DeckPagerSide
   peekWidthDip: number
   pages: DeckPageInfo[]
+  minimizedPages?: DeckPageInfo[]
   activeIndex: number
   activeHwnd?: string
   parkedWindows?: DeckParkedWindowInfo[]
   parkedFocusHwnd?: string | null
   showDeckHud: boolean
+  deckHudSize?: DeckHudSize
   animating?: boolean
   workAreaDip?: SimpleRect
   windowOriginX?: number
@@ -168,6 +252,7 @@ export function normalizeDeckConfig(partial?: Partial<DeckConfig>): DeckConfig {
     onNewWindowInHome,
     showDeckHud:
       typeof src.showDeckHud === 'boolean' ? src.showDeckHud : DEFAULT_DECK_CONFIG.showDeckHud,
+    deckHudSize: normalizeDeckHudSize(src.deckHudSize, DEFAULT_DECK_CONFIG.deckHudSize),
   }
 }
 
@@ -202,7 +287,9 @@ export function computeDeckLayoutPx(
     ? Math.round((phase === 'desktop' ? cfg.desktopEdgePeekDip : cfg.peekWidthDip) * sf)
     : 0
   const stageGapPx = Math.round(12 * sf)
-  const hudBottomPx = cfg.showDeckHud ? Math.round(44 * sf) : Math.round(12 * sf)
+  const hudBottomPx = cfg.showDeckHud
+    ? Math.round(getDeckHudMetrics(cfg.deckHudSize).reservedBottomDip * sf)
+    : Math.round(12 * sf)
 
   const waX = Math.round(workAreaPx.x)
   const waY = Math.round(workAreaPx.y)
@@ -484,11 +571,16 @@ export function reduceDeckNavigation(
       if (count === 0) {
         return { ...input, phase, activeIndex: 0, lastActiveIndex: 0, changed: false }
       }
+      const nextOrder = [...input.pageOrder]
+      if (safeActive > 0) {
+        const [activeHwnd] = nextOrder.splice(safeActive, 1)
+        nextOrder.unshift(activeHwnd)
+      }
       return {
         phase: 'expanded',
-        pageOrder: [...input.pageOrder],
-        activeIndex: safeActive,
-        lastActiveIndex: safeActive,
+        pageOrder: nextOrder,
+        activeIndex: 0,
+        lastActiveIndex: 0,
         changed: true,
       }
     }
@@ -835,7 +927,7 @@ export function computeDeckParkedSlotsDip(
 
 /**
  * 计算挂起窗口插回堆叠卡片时的插入位置和目标阶段：
- * - expanded：先将当前放大卡片切回 deck，再插入到其前面并放大插回的卡片
+ * - expanded：先将当前放大卡片切回 deck，再插入到最前方（索引 0）并放大插回的卡片
  * - deck：插入到当前卡片前面，保持 deck 阶段
  * - home / desktop / 空牌堆：插入到最上方（索引 0），进入 deck 阶段
  */
@@ -846,7 +938,7 @@ export function computeDeckUnparkPlan(
 ): DeckUnparkPlan {
   if (phase === 'expanded' && pageCount > 0) {
     return {
-      insertIndex: clamp(Math.floor(activeIndex), 0, pageCount - 1),
+      insertIndex: 0,
       nextPhase: 'expanded',
       restoreCurrentFirst: true,
     }

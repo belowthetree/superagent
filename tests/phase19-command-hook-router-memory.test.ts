@@ -720,10 +720,10 @@ describe('Phase 19: Command Hooks & Main Router Long-Term Memory Strategy', () =
     llm.chat = origChat
   })
 
-  it('locks injectedMemorySnapshot across builtin turns, enforces 200ms barrier hit vs hung abort, and skips when only mock-demo exists', async () => {
+  it('locks injectedMemorySnapshot across builtin turns, enforces 200ms barrier hit vs hung abort, and skips when no LLM provider exists', async () => {
     const { ctx, agent, llm, router } = await createEnv()
 
-    // Only mock-demo exists initially -> distillation is skipped cleanly
+    // No LLM provider exists initially -> distillation is skipped cleanly
     const mockTurn = await router.dispatchFromSearch(DEFAULT_SEARCH_ROUTER_ID, {
       prompt: '测试无真实LLM',
     })

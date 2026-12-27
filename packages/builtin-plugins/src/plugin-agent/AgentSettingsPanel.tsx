@@ -33,6 +33,8 @@ import {
   APPEARANCE_FONT_SIZE_MAX,
   APPEARANCE_FONT_SIZE_MIN,
   BUILTIN_ACP_AGENT_IDS,
+  DECK_HUD_SIZE_MAX_DIP,
+  DECK_HUD_SIZE_MIN_DIP,
   DEFAULT_AGENT_TOOLS_POLICY,
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY,
@@ -46,6 +48,8 @@ import {
   THIRD_PARTY_PROVIDER_PRESETS,
   formatAcpModelDisplay,
   formatModelOptionLabel,
+  isLocalAgentRuntimeConfig,
+  normalizeDeckHudSize,
   resolveEffectiveLocale,
   resolveSystemLocale,
   type AcpTestResult,
@@ -77,6 +81,7 @@ import {
   type RouterSkillPolicy,
   type RouterStatusSummary,
   type RouterWorkspaceScopeMode,
+  type SubagentProfile,
   type ThemeMode,
   type TriggerInstanceConfig,
   type TriggerInstanceStatus,
@@ -92,6 +97,7 @@ import { MarkdownMessage } from './MarkdownMessage'
 export interface AgentSettingsPanelProps {
   rpc: AgentPanelRpcLike
   initialTab?: AgentSettingsTab
+  initialAgentConfig?: AgentConfig
   onClose: () => void
   onMinimize?: () => void
 }
@@ -347,6 +353,7 @@ const PillSwitch: React.FC<{
 export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   rpc,
   initialTab = 'appearance',
+  initialAgentConfig,
   onClose,
   onMinimize,
 }) => {
@@ -372,9 +379,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const [perMonitorModes, setPerMonitorModes] = useState<Record<string, LayoutMode>>({})
 
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
-  const [activeProviderId, setActiveProviderId] = useState('mock-demo')
-  const [activeProviderModel, setActiveProviderModel] = useState('superagent-demo-v1')
-  const [agentConfig, setAgentConfig] = useState<AgentConfig | null>(null)
+  const [activeProviderId, setActiveProviderId] = useState('')
+  const [activeProviderModel, setActiveProviderModel] = useState('')
+  const [agentConfig, setAgentConfig] = useState<AgentConfig | null>(initialAgentConfig ?? null)
   const [mcpHealth, setMcpHealth] = useState<McpServerHealth[]>([])
   const [registeredTools, setRegisteredTools] = useState<AgentToolSummary[]>([])
   const [toolsExpanded, setToolsExpanded] = useState(true)
@@ -411,6 +418,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   // ACP 智能体编辑器与测试结果状态
   const [acpDraft, setAcpDraft] = useState<{
     id: string
+    protocol?: AgentExternalRuntimeConfig['protocol']
     label: string
     command: string
     argsText: string
@@ -425,6 +433,20 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const [searchAgentModels, setSearchAgentModels] = useState<ProviderModelsResponse | null>(null)
   const [loadingSearchModels, setLoadingSearchModels] = useState(false)
   const [agentSavedMsg, setAgentSavedMsg] = useState('')
+
+  // 子智能体配置（路由创建的子会话只能从这里选择）
+  const [subagentDraft, setSubagentDraft] = useState<{
+    id?: string
+    name: string
+    description: string
+    providerEncoded: string
+    modelId: string
+    reasoningEffort: string
+    enabled: boolean
+  } | null>(null)
+  const [subagentDraftModels, setSubagentDraftModels] = useState<ProviderModelsResponse | null>(null)
+  const [loadingSubagentDraftModels, setLoadingSubagentDraftModels] = useState(false)
+  const subagentDraftModelsSeqRef = useRef(0)
 
   // 路由 Agent 与触发器管理状态
   const [routers, setRouters] = useState<RouterAgentConfig[]>([])
@@ -489,7 +511,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const refreshMeta = useCallback(async () => {
     const [provList, activeProv, cfg, mcp, toolsList, extStatus, extTokens, wmSt, mergedCfg, appSt] = await Promise.all([
       rpc.invoke<LlmProviderConfig[]>('llm.listProviders').catch(() => []),
-      rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').catch(() => null),
+      rpc.invoke<LlmProviderConfig | null>('llm.getActiveProvider').catch(() => null),
       rpc.invoke<AgentConfig>('agent.getConfig').catch(() => null),
       rpc.invoke<McpServerHealth[]>('agent.getMcpHealth').catch(() => []),
       rpc.invoke<AgentToolSummary[]>('agent.listTools').catch(() => []),
@@ -772,10 +794,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       rpc.on<AgentConfig>('agent:config-changed', (cfg) => {
         if (cfg) setAgentConfig(cfg)
       }),
-      rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => {
+      rpc.on<LlmProviderConfig | null>('llm:provider-changed', (p) => {
         if (p) {
           setActiveProviderId(p.id)
           setActiveProviderModel(p.model)
+        } else {
+          setActiveProviderId('')
+          setActiveProviderModel('')
         }
       }),
       rpc.on('config:patch-changed', () => {
@@ -1178,10 +1203,148 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     [rpc]
   )
 
+  const loadModelsForSubagentDraft = useCallback(
+    async (
+      encoded: string,
+      modelId?: string,
+      refresh = false,
+      silent = false
+    ): Promise<ProviderModelsResponse | null> => {
+      if (!encoded) {
+        subagentDraftModelsSeqRef.current += 1
+        setSubagentDraftModels(null)
+        return null
+      }
+      const sep = encoded.indexOf(':')
+      if (sep <= 0) return null
+      const kind = encoded.slice(0, sep) as 'llm' | 'acp'
+      const id = encoded.slice(sep + 1)
+      const cacheKey = makeModelsCacheKey(kind, id, modelId)
+      const baseKey = makeModelsCacheKey(kind, id)
+      if (!refresh) {
+        const cached =
+          providerModelsCache.get(cacheKey) ?? providerModelsCache.get(baseKey)
+        if (cached && cached.models.length > 0) {
+          setSubagentDraftModels(cached)
+          if (providerModelsCache.has(cacheKey)) return cached
+        }
+      }
+      const seq = ++subagentDraftModelsSeqRef.current
+      if (!silent) setLoadingSubagentDraftModels(true)
+      try {
+        const res = await rpc.invoke<ProviderModelsResponse>(
+          'agent.listModelsForProvider',
+          kind,
+          id,
+          {
+            ...(refresh ? { refresh: true } : {}),
+            ...(modelId ? { modelId } : {}),
+          }
+        )
+        if (seq !== subagentDraftModelsSeqRef.current) return null
+        const finalRes = res ?? { models: [], source: 'catalog' as const }
+        if (finalRes.models.length > 0) {
+          providerModelsCache.set(cacheKey, finalRes)
+          providerModelsCache.set(baseKey, finalRes)
+        }
+        setSubagentDraftModels(finalRes)
+        return finalRes
+      } catch (err) {
+        if (seq !== subagentDraftModelsSeqRef.current) return null
+        const fallback: ProviderModelsResponse = {
+          models: [],
+          source: 'catalog',
+          error: err instanceof Error ? err.message : String(err),
+        }
+        setSubagentDraftModels(fallback)
+        return fallback
+      } finally {
+        if (!silent && seq === subagentDraftModelsSeqRef.current) {
+          setLoadingSubagentDraftModels(false)
+        }
+      }
+    },
+    [rpc]
+  )
+
+  const subagentsList: SubagentProfile[] = agentConfig?.agents?.subagents ?? []
+
+  const handleSaveSubagentDraft = async () => {
+    if (!subagentDraft) return
+    const name = subagentDraft.name.trim()
+    const sep = subagentDraft.providerEncoded.indexOf(':')
+    if (!name || sep <= 0) return
+    const kind = subagentDraft.providerEncoded.slice(0, sep) as 'llm' | 'acp'
+    const providerId = subagentDraft.providerEncoded.slice(sep + 1).trim()
+    if (!providerId) return
+    const id =
+      subagentDraft.id ||
+      `sub-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+    const nextItem: SubagentProfile = {
+      id,
+      name,
+      description: subagentDraft.description.trim(),
+      providerKind: kind,
+      providerId,
+      modelId: subagentDraft.modelId.trim() || (kind === 'acp' ? 'default' : ''),
+      reasoningEffort: subagentDraft.reasoningEffort || 'default',
+      enabled: subagentDraft.enabled,
+    }
+    const curList = agentConfig?.agents?.subagents ?? []
+    const exists = curList.some((s) => s.id === id)
+    const nextList = exists
+      ? curList.map((s) => (s.id === id ? nextItem : s))
+      : [...curList, nextItem]
+    const updated = await rpc
+      .invoke<AgentConfig>('agent.updateConfig', { agents: { subagents: nextList } })
+      .catch(() => null)
+    if (updated) {
+      setAgentConfig(updated)
+      setSubagentDraft(null)
+      setSubagentDraftModels(null)
+      setAgentSavedMsg(l('已保存子智能体配置', 'Saved subagent profile'))
+      setTimeout(() => setAgentSavedMsg(''), 2000)
+    }
+  }
+
+  const handleToggleSubagent = async (id: string, enabled: boolean) => {
+    const curList = agentConfig?.agents?.subagents ?? []
+    const nextList = curList.map((s) => (s.id === id ? { ...s, enabled } : s))
+    const updated = await rpc
+      .invoke<AgentConfig>('agent.updateConfig', { agents: { subagents: nextList } })
+      .catch(() => null)
+    if (updated) {
+      setAgentConfig(updated)
+      setAgentSavedMsg(l('已更新子智能体状态', 'Updated subagent status'))
+      setTimeout(() => setAgentSavedMsg(''), 2000)
+    }
+  }
+
+  const handleDeleteSubagent = async (id: string) => {
+    const curList = agentConfig?.agents?.subagents ?? []
+    const nextList = curList.filter((s) => s.id !== id)
+    const updated = await rpc
+      .invoke<AgentConfig>('agent.updateConfig', { agents: { subagents: nextList } })
+      .catch(() => null)
+    if (updated) {
+      setAgentConfig(updated)
+      if (subagentDraft?.id === id) {
+        setSubagentDraft(null)
+        setSubagentDraftModels(null)
+      }
+      setAgentSavedMsg(l('已删除子智能体', 'Deleted subagent profile'))
+      setTimeout(() => setAgentSavedMsg(''), 2000)
+    }
+  }
+
   const searchAgentBinding = agentConfig?.agents?.searchAgent ?? null
 
   useEffect(() => {
-    if (settingsTab !== 'agents' || !searchAgentBinding?.providerId) {
+    if (
+      settingsTab !== 'agents' ||
+      searchAgentBinding?.routerId !== '' ||
+      !searchAgentBinding?.providerId
+    ) {
       return
     }
     const key = makeModelsCacheKey(
@@ -1200,6 +1363,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     void loadModelsForSearchBinding(searchAgentBinding, false, Boolean(searchAgentBinding.modelId))
   }, [
     settingsTab,
+    searchAgentBinding?.routerId,
     searchAgentBinding?.providerKind,
     searchAgentBinding?.providerId,
     searchAgentBinding?.modelId,
@@ -1322,8 +1486,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const handleChangeSearchRouter = async (routerId: string) => {
     const baseBinding: AgentRoleBinding = searchAgentBinding ?? {
       providerKind: 'llm',
-      providerId: activeProviderId || 'mock-demo',
-      modelId: activeProviderModel || 'superagent-demo-v1',
+      providerId: activeProviderId || '',
+      modelId: activeProviderModel || '',
     }
     const updated = await rpc
       .invoke<AgentConfig>('agent.updateConfig', {
@@ -1521,10 +1685,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         if (k) env[k] = v
       }
     }
+    const prevProto = agentConfig.externalRuntimes?.[id]?.protocol
     const entry: AgentExternalRuntimeConfig = {
       enabled: acpDraft.enabled,
-      protocol: 'acp',
-      label: acpDraft.label.trim() || `${id} (ACP)`,
+      protocol:
+        acpDraft.protocol ?? (prevProto === 'codex-app-server' ? 'codex-app-server' : 'acp'),
+      label: acpDraft.label.trim() || `${id}`,
       command,
       args,
       ...(acpDraft.cwd.trim() ? { cwd: acpDraft.cwd.trim() } : {}),
@@ -1671,7 +1837,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             onClick={onClose}
             className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
             title={l('关闭 (Esc)', 'Close (Esc)')}
-            aria-label={l('关闭智体设置', 'Close Agent Settings')}
+            aria-label={l('关闭设置', 'Close Settings')}
           >
             <X size={14} />
           </button>
@@ -1681,7 +1847,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       {/* 主体：左侧导航 + 右侧设置内容 */}
       <div className="flex-1 min-h-0 flex">
         <nav
-          aria-label={l('智体设置导航', 'Agent settings navigation')}
+          aria-label={l('设置导航', 'Settings navigation')}
           className="w-[184px] shrink-0 p-3 flex flex-col gap-1 overflow-y-auto"
           style={{
             borderRight: '1px solid var(--desk-separator)',
@@ -1907,7 +2073,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           {settingsTab === 'providers' && (() => {
             const builtinAcpSet = new Set<string>(BUILTIN_ACP_AGENT_IDS)
             const acpEntries = Object.entries(agentConfig?.externalRuntimes ?? {})
-              .filter(([, cfg]) => cfg.protocol === 'acp')
+              .filter(([, cfg]) => isLocalAgentRuntimeConfig(cfg))
               .sort(([a], [b]) => {
                 const ai = BUILTIN_ACP_AGENT_IDS.indexOf(a as (typeof BUILTIN_ACP_AGENT_IDS)[number])
                 const bi = BUILTIN_ACP_AGENT_IDS.indexOf(b as (typeof BUILTIN_ACP_AGENT_IDS)[number])
@@ -1926,8 +2092,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     </div>
                     <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
                       {l(
-                        '默认内置本地 ACP 智能体（opencode / agy / dsh）；DeepSeek、OpenAI、Claude、Gemini、Ollama 等请通过「添加自定义提供商」按预设或自定义 API 添加',
-                        'Local ACP agents (opencode / agy / dsh) are built in by default. Add DeepSeek, OpenAI, Claude, Gemini, Ollama, etc. via "Add Custom Provider".'
+                        '默认内置本地智能体（opencode / agy / dsh / codex）；DeepSeek、OpenAI、Claude、Gemini、Ollama 等请通过「添加自定义提供商」按预设或自定义 API 添加',
+                        'Local agents (opencode / agy / dsh / codex) are built in by default. Add DeepSeek, OpenAI, Claude, Gemini, Ollama, etc. via "Add Custom Provider".'
                       )}
                     </div>
                   </div>
@@ -1961,7 +2127,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-semibold truncate">{p.label}</span>
-                            <span className="desk-chip">{p.provider === 'mock-demo' ? l('内置演示', 'Built-in Demo') : p.api || p.provider}</span>
+                            <span className="desk-chip">{p.api || p.provider}</span>
                             <span className={`desk-chip ${p.enabled !== false ? 'desk-chip-success' : ''}`}>
                               {p.enabled !== false ? l('已开启', 'On') : l('已关闭', 'Off')}
                             </span>
@@ -1997,48 +2163,44 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               {l('设为当前', 'Set Active')}
                             </button>
                           )}
-                          {p.id !== 'mock-demo' && (
-                            <button
-                              onClick={() => {
-                                setProviderMsg('')
-                                setDiscoverMsg(null)
-                                setManualModelInput('')
-                                setShowApiKey(false)
-                                const existingModels =
-                                  p.models && p.models.length > 0
-                                    ? p.models.map((m) => ({ ...m }))
-                                    : p.model
-                                      ? [{ id: p.model, label: p.model }]
-                                      : []
-                                setDiscoveredIds(existingModels)
-                                setProviderDraft({
-                                  id: p.id,
-                                  provider: p.provider,
-                                  api: p.api ?? 'openai-completions',
-                                  label: p.label,
-                                  baseUrl: p.baseUrl,
-                                  model: p.model,
-                                  models: existingModels,
-                                  apiKey: '',
-                                  isNew: false,
-                                })
-                                setModalMode('custom-api')
-                              }}
-                              className="desk-btn desk-btn-sm desk-pressable"
-                            >
-                              {t('common.edit')}
-                            </button>
-                          )}
-                          {p.id !== 'mock-demo' && (
-                            <button
-                              onClick={() => void handleDeleteProvider(p.id)}
-                              className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
-                              title={l('删除提供商', 'Delete provider')}
-                              aria-label={l(`删除 ${p.label}`, `Delete ${p.label}`)}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          )}
+                          <button
+                            onClick={() => {
+                              setProviderMsg('')
+                              setDiscoverMsg(null)
+                              setManualModelInput('')
+                              setShowApiKey(false)
+                              const existingModels =
+                                p.models && p.models.length > 0
+                                  ? p.models.map((m) => ({ ...m }))
+                                  : p.model
+                                    ? [{ id: p.model, label: p.model }]
+                                    : []
+                              setDiscoveredIds(existingModels)
+                              setProviderDraft({
+                                id: p.id,
+                                provider: p.provider,
+                                api: p.api ?? 'openai-completions',
+                                label: p.label,
+                                baseUrl: p.baseUrl,
+                                model: p.model,
+                                models: existingModels,
+                                apiKey: '',
+                                isNew: false,
+                              })
+                              setModalMode('custom-api')
+                            }}
+                            className="desk-btn desk-btn-sm desk-pressable"
+                          >
+                            {t('common.edit')}
+                          </button>
+                          <button
+                            onClick={() => void handleDeleteProvider(p.id)}
+                            className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
+                            title={l('删除提供商', 'Delete provider')}
+                            aria-label={l(`删除 ${p.label}`, `Delete ${p.label}`)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
                         </div>
                       </div>
                     )
@@ -2056,7 +2218,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0 flex items-center gap-2 flex-wrap">
                             <span className="font-semibold truncate">{cfg.label || `${id} (ACP)`}</span>
-                            <span className="desk-chip">{l('ACP 本地智能体', 'Local ACP Agent')}</span>
+                            <span className="desk-chip">
+                              {cfg.protocol === 'codex-app-server'
+                                ? l('Codex 本地智能体', 'Codex Local Agent')
+                                : l('ACP 本地智能体', 'Local ACP Agent')}
+                            </span>
                             {isBuiltin && <span className="desk-chip">{l('默认内置', 'Built-in')}</span>}
                             <span className={`desk-chip ${cfg.enabled ? 'desk-chip-success' : ''}`}>
                               {cfg.enabled ? l('已开启', 'On') : l('已关闭', 'Off')}
@@ -2080,6 +2246,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 setProviderMsg('')
                                 setAcpDraft({
                                   id,
+                                  protocol: cfg.protocol,
                                   label: cfg.label ?? '',
                                   command: cfg.command ?? '',
                                   argsText: (cfg.args ?? []).join(' '),
@@ -2135,7 +2302,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
           {settingsTab === 'agents' && (() => {
             const acpEntries = Object.entries(agentConfig?.externalRuntimes ?? {}).filter(
-              ([, cfg]) => cfg.protocol === 'acp'
+              ([, cfg]) => isLocalAgentRuntimeConfig(cfg)
             )
             const selectedProviderValue = searchAgentBinding?.providerId
               ? `${searchAgentBinding.providerKind}:${searchAgentBinding.providerId}`
@@ -2150,6 +2317,39 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             const currentEffortValue = searchAgentBinding?.reasoningEffort ?? 'default'
             const hasEffortInList = effortOptions.some((o) => o.id === currentEffortValue)
 
+            const boundRouterId =
+              searchAgentBinding?.routerId === undefined
+                ? DEFAULT_SEARCH_ROUTER_ID
+                : searchAgentBinding.routerId
+            const isDirectSearchMode = boundRouterId === ''
+            const boundRouter = boundRouterId
+              ? routers.find((r) => r.id === boundRouterId)
+              : undefined
+            const boundRouterRuntimeText = (() => {
+              if (!boundRouter) return null
+              const enc = encodeRouterRuntime(boundRouter.runtime)
+              if (enc) {
+                const sep = enc.indexOf(':')
+                const kind = enc.slice(0, sep)
+                const pid = enc.slice(sep + 1)
+                const label =
+                  kind === 'acp'
+                    ? agentConfig?.externalRuntimes?.[pid]?.label || pid
+                    : providers.find((p) => p.id === pid)?.label || pid
+                return `${kind === 'acp' ? 'ACP' : 'LLM'} · ${label}${boundRouter.runtime.modelId ? ` / ${formatAcpModelDisplay(boundRouter.runtime.modelId)}` : ''}`
+              }
+              if (boundRouter.id === DEFAULT_SEARCH_ROUTER_ID && searchAgentBinding?.providerId) {
+                const label =
+                  searchAgentBinding.providerKind === 'acp'
+                    ? agentConfig?.externalRuntimes?.[searchAgentBinding.providerId]?.label ||
+                      searchAgentBinding.providerId
+                    : providers.find((p) => p.id === searchAgentBinding.providerId)?.label ||
+                      searchAgentBinding.providerId
+                return `${searchAgentBinding.providerKind === 'acp' ? 'ACP' : 'LLM'} · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`
+              }
+              return l('跟随全局默认模型', 'Follow global default model')
+            })()
+
             return (
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
@@ -2159,8 +2359,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     </div>
                     <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
                       {l(
-                        '为不同桌面入口指定使用的提供商（模型 API 或本地 ACP 智能体）、对应模型与思考强度',
-                        'Assign providers (model API or local ACP agent), models, and reasoning effort for each desktop entry point'
+                        '设置 Spotlight 搜索提问由路由 Agent 接管，或直接绑定模型运行',
+                        'Route Spotlight queries through a Router Agent or run directly with a selected model'
                       )}
                     </div>
                   </div>
@@ -2169,159 +2369,33 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   )}
                 </div>
 
-                <div className="desk-card px-4 py-3 flex flex-wrap items-center gap-x-4 gap-y-2.5">
-                  <div className="flex items-center gap-2.5 min-w-[220px] max-w-[320px] flex-1 basis-[240px]">
-                    <div
-                      className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
-                      style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
-                    >
-                      <Search size={15} />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="font-semibold text-[12.5px]">{l('搜索智能体', 'Search Agent')}</div>
-                      <div className="text-[11px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
-                        {l(
-                          'Spotlight (Alt + 空格) 中按 Ctrl + Enter 发起提问时使用',
-                          'Used when asking a question with Ctrl + Enter in Spotlight (Alt + Space)'
-                        )}
+                <div className="desk-card px-4 py-3 flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-[220px] flex-1 basis-[240px]">
+                      <div
+                        className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
+                        style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
+                      >
+                        <Search size={15} />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[12.5px]">
+                          {l('Spotlight 搜索入口', 'Spotlight Search Entry')}
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+                          {l(
+                            'Spotlight (Alt + 空格) 中按 Ctrl + Enter 发起提问时使用',
+                            'Used when asking a question with Ctrl + Enter in Spotlight (Alt + Space)'
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
 
-                  <div className="flex items-center gap-2 flex-1 min-w-[320px] flex-wrap">
                     <select
-                      aria-label={l('搜索智能体提供商', 'Search agent provider')}
-                      value={selectedProviderValue}
-                      onChange={(e) => void handleChangeSearchProvider(e.target.value)}
-                      className="desk-field h-8 text-[12px] py-0 px-2.5 w-[190px] shrink-0"
-                    >
-                      <option value="">{l('选择提供商...', 'Select provider...')}</option>
-                      <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
-                        {providers.map((p) => (
-                          <option key={`opt-llm-${p.id}`} value={`llm:${p.id}`}>
-                            {p.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                      {acpEntries.length > 0 && (
-                        <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
-                          {acpEntries.map(([id, cfg]) => (
-                            <option key={`opt-acp-${id}`} value={`acp:${id}`}>
-                              {cfg.label || `${id} (ACP)`}
-                              {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                    </select>
-
-                    {selectedProviderValue && (
-                      <>
-                        <select
-                          aria-label={l('搜索智能体模型', 'Search agent model')}
-                          value={currentModelValue}
-                          disabled={loadingSearchModels}
-                          onChange={(e) => void handleChangeSearchModel(e.target.value)}
-                          className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
-                        >
-                          {loadingSearchModels && (
-                            <option value={currentModelValue}>{l('正在加载模型...', 'Loading models...')}</option>
-                          )}
-                          {!loadingSearchModels && availableModels.length === 0 && !currentModelValue && (
-                            <option value="">{l('暂无可用模型', 'No models available')}</option>
-                          )}
-                          {!hasModelInList && currentModelValue && (
-                            <option value={currentModelValue}>
-                              {formatAcpModelDisplay(currentModelValue)}
-                            </option>
-                          )}
-                          {availableModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {formatModelOptionLabel(m)}
-                            </option>
-                          ))}
-                        </select>
-                        <span
-                          className="text-[11px] shrink-0 pl-1"
-                          style={{ color: 'var(--desk-text-secondary)' }}
-                        >
-                          {l('思考强度', 'Reasoning')}
-                        </span>
-                        <select
-                          aria-label={l('搜索智能体思考强度', 'Search agent reasoning effort')}
-                          title={l('思考强度', 'Reasoning effort')}
-                          value={currentEffortValue}
-                          onChange={(e) => void handleChangeSearchReasoning(e.target.value)}
-                          className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
-                        >
-                          {!hasEffortInList && (
-                            <option value={currentEffortValue}>
-                              {currentEffortValue === 'default' ? l('默认', 'Default') : currentEffortValue}
-                            </option>
-                          )}
-                          {effortOptions.map((o) => (
-                            <option key={o.id} value={o.id}>
-                              {getReasoningOptionLabel(o, l)}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          onClick={() =>
-                            searchAgentBinding &&
-                            void loadModelsForSearchBinding(searchAgentBinding, true)
-                          }
-                          disabled={loadingSearchModels}
-                          className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
-                          title={l('刷新模型列表', 'Refresh model list')}
-                          aria-label={l('刷新模型列表', 'Refresh model list')}
-                        >
-                          {loadingSearchModels ? (
-                            <Loader2 size={12} className="animate-spin" />
-                          ) : (
-                            <RefreshCw size={12} />
-                          )}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {searchAgentModels?.error && (
-                  <div className="text-[11px] px-2.5" style={{ color: 'var(--desk-warning)' }}>
-                    {l(`拉取模型提示：${searchAgentModels.error}`, `Model fetch notice: ${searchAgentModels.error}`)}
-                  </div>
-                )}
-                {selectedProviderValue && !loadingSearchModels && searchAgentModels && (
-                  <div className="text-[11px] px-1" style={{ color: 'var(--desk-text-secondary)' }}>
-                    {l('模型来源：', 'Model source: ')}
-                    {searchAgentModels.source === 'endpoint'
-                      ? l('API 实时获取', 'Live from API')
-                      : searchAgentModels.source === 'acp'
-                        ? l('ACP 智能体上报', 'Reported by ACP agent')
-                        : l('内置目录 / 默认值', 'Built-in catalog / default')}
-                  </div>
-                )}
-
-                <div className="desk-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-[200px]">
-                    <div className="text-[12.5px] font-semibold">{l('关联路由 Agent', 'Linked Router Agent')}</div>
-                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      {l(
-                        '控制 Spotlight 搜索提问是否先交给路由 Agent 统筹工作区与触发器',
-                        'Choose whether Spotlight queries are routed through a Router Agent to coordinate workspaces and triggers'
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <select
-                      aria-label={l('搜索入口关联路由 Agent', 'Router Agent for Search entry')}
-                      value={
-                        searchAgentBinding?.routerId === undefined
-                          ? DEFAULT_SEARCH_ROUTER_ID
-                          : searchAgentBinding.routerId
-                      }
+                      aria-label={l('Spotlight 搜索执行方式', 'Spotlight search target')}
+                      value={boundRouterId}
                       onChange={(e) => void handleChangeSearchRouter(e.target.value)}
-                      className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[220px]"
+                      className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[220px] shrink-0"
                     >
                       <option value="">{l('不使用路由（直连模型）', 'No router (direct model)')}</option>
                       {routers.map((r) => (
@@ -2331,77 +2405,554 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         </option>
                       ))}
                     </select>
-                    {(() => {
-                      const boundId =
-                        searchAgentBinding?.routerId === undefined
-                          ? DEFAULT_SEARCH_ROUTER_ID
-                          : searchAgentBinding.routerId
-                      const boundRouter = boundId
-                        ? routers.find((r) => r.id === boundId)
-                        : undefined
-                      if (!boundRouter) return null
+                  </div>
+
+                  {!isDirectSearchMode ? (
+                    <div
+                      className="text-[11px] flex flex-wrap items-center gap-x-2 gap-y-1 pt-2 border-t"
+                      style={{
+                        borderColor: 'var(--desk-border-subtle)',
+                        color: 'var(--desk-text-secondary)',
+                      }}
+                    >
+                      {boundRouterRuntimeText && (
+                        <span className="desk-chip">{boundRouterRuntimeText}</span>
+                      )}
+                      <span>
+                        {l(
+                          '可在下方「路由 Agent 管理」中直接编辑该路由配置。',
+                          'Edit this router directly in "Router Agent Management" below.'
+                        )}
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      className="flex flex-col gap-2 pt-2 border-t"
+                      style={{ borderColor: 'var(--desk-border-subtle)' }}
+                    >
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <select
+                          aria-label={l('搜索智能体提供商', 'Search agent provider')}
+                          value={selectedProviderValue}
+                          onChange={(e) => void handleChangeSearchProvider(e.target.value)}
+                          className="desk-field h-8 text-[12px] py-0 px-2.5 w-[190px] shrink-0"
+                        >
+                          <option value="">{l('选择提供商...', 'Select provider...')}</option>
+                          <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
+                            {providers.map((p) => (
+                              <option key={`opt-llm-${p.id}`} value={`llm:${p.id}`}>
+                                {p.label}
+                              </option>
+                            ))}
+                          </optgroup>
+                          {acpEntries.length > 0 && (
+                            <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
+                              {acpEntries.map(([id, cfg]) => (
+                                <option key={`opt-acp-${id}`} value={`acp:${id}`}>
+                                  {cfg.label || `${id} (ACP)`}
+                                  {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+
+                        {selectedProviderValue && (
+                          <>
+                            <select
+                              aria-label={l('搜索智能体模型', 'Search agent model')}
+                              value={currentModelValue}
+                              disabled={loadingSearchModels}
+                              onChange={(e) => void handleChangeSearchModel(e.target.value)}
+                              className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
+                            >
+                              {loadingSearchModels && (
+                                <option value={currentModelValue}>
+                                  {l('正在加载模型...', 'Loading models...')}
+                                </option>
+                              )}
+                              {!loadingSearchModels &&
+                                availableModels.length === 0 &&
+                                !currentModelValue && (
+                                  <option value="">{l('暂无可用模型', 'No models available')}</option>
+                                )}
+                              {!hasModelInList && currentModelValue && (
+                                <option value={currentModelValue}>
+                                  {formatAcpModelDisplay(currentModelValue)}
+                                </option>
+                              )}
+                              {availableModels.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {formatModelOptionLabel(m)}
+                                </option>
+                              ))}
+                            </select>
+                            <span
+                              className="text-[11px] shrink-0 pl-1"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                            >
+                              {l('思考强度', 'Reasoning')}
+                            </span>
+                            <select
+                              aria-label={l('搜索智能体思考强度', 'Search agent reasoning effort')}
+                              title={l('思考强度', 'Reasoning effort')}
+                              value={currentEffortValue}
+                              onChange={(e) => void handleChangeSearchReasoning(e.target.value)}
+                              className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
+                            >
+                              {!hasEffortInList && (
+                                <option value={currentEffortValue}>
+                                  {currentEffortValue === 'default'
+                                    ? l('默认', 'Default')
+                                    : currentEffortValue}
+                                </option>
+                              )}
+                              {effortOptions.map((o) => (
+                                <option key={o.id} value={o.id}>
+                                  {getReasoningOptionLabel(o, l)}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              onClick={() =>
+                                searchAgentBinding &&
+                                void loadModelsForSearchBinding(searchAgentBinding, true)
+                              }
+                              disabled={loadingSearchModels}
+                              className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
+                              title={l('刷新模型列表', 'Refresh model list')}
+                              aria-label={l('刷新模型列表', 'Refresh model list')}
+                            >
+                              {loadingSearchModels ? (
+                                <Loader2 size={12} className="animate-spin" />
+                              ) : (
+                                <RefreshCw size={12} />
+                              )}
+                            </button>
+                          </>
+                        )}
+                      </div>
+
+                      {searchAgentModels?.error && (
+                        <div className="text-[11px]" style={{ color: 'var(--desk-warning)' }}>
+                          {l(
+                            `拉取模型提示：${searchAgentModels.error}`,
+                            `Model fetch notice: ${searchAgentModels.error}`
+                          )}
+                        </div>
+                      )}
+                      {selectedProviderValue && !loadingSearchModels && searchAgentModels && (
+                        <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                          {l('模型来源：', 'Model source: ')}
+                          {searchAgentModels.source === 'endpoint'
+                            ? l('API 实时获取', 'Live from API')
+                            : searchAgentModels.source === 'acp'
+                              ? l('ACP 智能体上报', 'Reported by ACP agent')
+                              : l('内置目录 / 默认值', 'Built-in catalog / default')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-2">
+                  <div>
+                    <div className="font-semibold">{l('子智能体设置', 'Subagent Profiles')}</div>
+                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {l(
+                        '配置可被路由 Agent 创建和调度的子智能体（提供商、模型、思考强度与用途描述）；路由创建的子智能体只能从这里选择',
+                        'Configure subagents that Router Agents can create and dispatch (provider, model, reasoning effort, and purpose); routers can only pick from this list'
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="desk-btn desk-btn-sm desk-btn-primary desk-pressable shrink-0"
+                    onClick={() => {
+                      const defaultProvider =
+                        providers.find((p) => p.enabled !== false) ?? providers[0]
+                      const encoded = defaultProvider ? `llm:${defaultProvider.id}` : ''
+                      const defaultModel = defaultProvider?.model ?? ''
+                      setSubagentDraft({
+                        name: '',
+                        description: '',
+                        providerEncoded: encoded,
+                        modelId: defaultModel,
+                        reasoningEffort: 'default',
+                        enabled: true,
+                      })
+                      if (encoded) {
+                        void loadModelsForSubagentDraft(encoded, defaultModel, false)
+                      } else {
+                        setSubagentDraftModels(null)
+                      }
+                    }}
+                  >
+                    <Plus size={12} /> {l('新建子智能体', 'New Subagent')}
+                  </button>
+                </div>
+
+                {subagentsList.length === 0 && !subagentDraft && (
+                  <div
+                    className="desk-card px-4 py-3 text-[11.5px]"
+                    style={{ color: 'var(--desk-text-secondary)' }}
+                  >
+                    {l(
+                      '尚未配置任何子智能体。添加后，路由 Agent 将根据用途描述从中选择并创建子会话。',
+                      'No subagent profiles configured yet. Once added, Router Agents will pick from them by purpose when creating child sessions.'
+                    )}
+                  </div>
+                )}
+
+                {subagentsList.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {subagentsList.map((sub) => {
+                      const provLabel =
+                        sub.providerKind === 'acp'
+                          ? agentConfig?.externalRuntimes?.[sub.providerId]?.label || sub.providerId
+                          : providers.find((p) => p.id === sub.providerId)?.label || sub.providerId
+                      const effortLabel =
+                        sub.reasoningEffort && sub.reasoningEffort !== 'default'
+                          ? sub.reasoningEffort
+                          : l('默认', 'Default')
                       return (
-                        <button
-                          type="button"
-                          className="desk-btn desk-btn-sm desk-pressable"
-                          onClick={() => {
-                            const encoded = encodeRouterRuntime(boundRouter.runtime)
-                            setSelectedRouterId(boundRouter.id)
-                            setRouterDraft({
-                              id: boundRouter.id,
-                              name: boundRouter.name,
-                              description: boundRouter.description ?? '',
-                              enabled: boundRouter.enabled,
-                              priority: boundRouter.priority,
-                              providerEncoded: encoded,
-                              modelId: boundRouter.runtime?.modelId ?? '',
-                              reasoningEffort: boundRouter.runtime?.reasoningEffort ?? 'default',
-                              scopeMode: boundRouter.scope.mode,
-                              scopeTargets: (
-                                boundRouter.scope.workspaceIds ??
-                                boundRouter.scope.tags ??
-                                boundRouter.scope.pathPatterns ??
-                                []
-                              ).join(', '),
-                              allowCreateWorkspace: Boolean(boundRouter.scope.allowCreateWorkspace),
-                              sessionStrategy: boundRouter.sessionStrategy,
-                              toolAllow: (boundRouter.toolPolicy?.allow ?? ['router.*']).join(', '),
-                              includeDesktopTools: Boolean(boundRouter.toolPolicy?.includeDesktopTools),
-                              includePluginTools: Boolean(boundRouter.toolPolicy?.includePluginTools),
-                              includeMcpTools: Boolean(boundRouter.toolPolicy?.includeMcpTools),
-                              memoryPolicy: boundRouter.memoryPolicy
-                                ? { ...boundRouter.memoryPolicy }
-                                : boundRouter.id === DEFAULT_SEARCH_ROUTER_ID
-                                  ? { ...DEFAULT_SEARCH_ROUTER_MEMORY_POLICY }
-                                  : { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
-                              skillPolicy: boundRouter.skillPolicy
-                                ? {
-                                    ...DEFAULT_ROUTER_SKILL_POLICY,
-                                    ...boundRouter.skillPolicy,
-                                    ...(boundRouter.skillPolicy.allow ? { allow: [...boundRouter.skillPolicy.allow] } : {}),
-                                    ...(boundRouter.skillPolicy.deny ? { deny: [...boundRouter.skillPolicy.deny] } : {}),
-                                  }
-                                : { ...DEFAULT_ROUTER_SKILL_POLICY },
-                              systemPrompt: boundRouter.systemPrompt,
-                            })
-                            if (encoded) {
-                              void loadModelsForRouterDraft(
-                                encoded,
-                                boundRouter.runtime?.modelId,
-                                false,
-                                Boolean(boundRouter.runtime?.modelId)
-                              )
-                            } else {
-                              setRouterDraftModels(null)
-                            }
+                        <div
+                          key={sub.id}
+                          className="desk-card px-3.5 py-2.5 flex items-start justify-between gap-3"
+                          style={{
+                            borderColor:
+                              subagentDraft?.id === sub.id ? 'var(--desk-border-active)' : undefined,
                           }}
                         >
-                          {l('配置路由供应商', 'Configure Router Provider')}
-                        </button>
+                          <div className="min-w-0 flex-1 flex flex-col gap-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-semibold text-[12.5px] truncate">{sub.name}</span>
+                              <span className="desk-chip">
+                                {sub.providerKind === 'acp' ? 'ACP' : 'LLM'} · {provLabel}
+                              </span>
+                              {sub.modelId && (
+                                <span className="desk-chip">
+                                  {formatAcpModelDisplay(sub.modelId)}
+                                </span>
+                              )}
+                              <span className="desk-chip">
+                                {l('思考', 'Reasoning')}: {effortLabel}
+                              </span>
+                            </div>
+                            {sub.description && (
+                              <div
+                                className="text-[11px] leading-snug"
+                                style={{ color: 'var(--desk-text-secondary)' }}
+                              >
+                                {sub.description}
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <PillSwitch
+                              checked={sub.enabled !== false}
+                              ariaLabel={l(`启用子智能体 ${sub.name}`, `Enable subagent ${sub.name}`)}
+                              onChange={(next) => void handleToggleSubagent(sub.id, next)}
+                            />
+                            <button
+                              type="button"
+                              className="desk-btn desk-btn-sm desk-pressable"
+                              onClick={() => {
+                                const encoded = `${sub.providerKind}:${sub.providerId}`
+                                setSubagentDraft({
+                                  id: sub.id,
+                                  name: sub.name,
+                                  description: sub.description,
+                                  providerEncoded: encoded,
+                                  modelId: sub.modelId,
+                                  reasoningEffort: sub.reasoningEffort ?? 'default',
+                                  enabled: sub.enabled !== false,
+                                })
+                                void loadModelsForSubagentDraft(
+                                  encoded,
+                                  sub.modelId,
+                                  false,
+                                  Boolean(sub.modelId)
+                                )
+                              }}
+                            >
+                              {t('common.edit')}
+                            </button>
+                            <button
+                              type="button"
+                              className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
+                              aria-label={l(`删除子智能体 ${sub.name}`, `Delete subagent ${sub.name}`)}
+                              onClick={() => void handleDeleteSubagent(sub.id)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
                       )
-                    })()}
+                    })}
                   </div>
-                </div>
+                )}
+
+                {subagentDraft && (() => {
+                  const subModels = subagentDraftModels?.models ?? []
+                  const hasSubModel = subModels.some((m) => m.id === subagentDraft.modelId)
+                  const subEffortOpts =
+                    subagentDraftModels?.reasoningOptions &&
+                    subagentDraftModels.reasoningOptions.length > 0
+                      ? subagentDraftModels.reasoningOptions
+                      : REASONING_EFFORT_OPTIONS
+                  const hasSubEffort = subEffortOpts.some(
+                    (o) => o.id === subagentDraft.reasoningEffort
+                  )
+                  const canSaveSubagent = Boolean(
+                    subagentDraft.name.trim() && subagentDraft.providerEncoded.includes(':')
+                  )
+                  return (
+                    <div className="desk-card p-3.5 flex flex-col gap-2.5">
+                      <div className="font-semibold text-[12px]">
+                        {subagentDraft.id
+                          ? l('编辑子智能体', 'Edit Subagent')
+                          : l('新建子智能体', 'New Subagent')}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          aria-label={l('子智能体名称', 'Subagent name')}
+                          className="desk-field h-8 text-[12px]"
+                          placeholder={l('名称（如：代码诊断代理）', 'Name (e.g., Code Diagnostics)')}
+                          value={subagentDraft.name}
+                          onChange={(e) =>
+                            setSubagentDraft((d) => (d ? { ...d, name: e.target.value } : d))
+                          }
+                        />
+                        <select
+                          aria-label={l('子智能体提供商', 'Subagent provider')}
+                          className="desk-field h-8 text-[12px] py-0 px-2.5"
+                          value={subagentDraft.providerEncoded}
+                          onChange={(e) => {
+                            const encoded = e.target.value
+                            if (!encoded) {
+                              setSubagentDraft((d) =>
+                                d
+                                  ? {
+                                      ...d,
+                                      providerEncoded: '',
+                                      modelId: '',
+                                      reasoningEffort: 'default',
+                                    }
+                                  : d
+                              )
+                              setSubagentDraftModels(null)
+                              return
+                            }
+                            const sep = encoded.indexOf(':')
+                            const kind = encoded.slice(0, sep) as 'llm' | 'acp'
+                            const pid = encoded.slice(sep + 1)
+                            const fallbackModel =
+                              kind === 'llm'
+                                ? providers.find((p) => p.id === pid)?.model ?? ''
+                                : 'default'
+                            setSubagentDraft((d) =>
+                              d
+                                ? {
+                                    ...d,
+                                    providerEncoded: encoded,
+                                    modelId: fallbackModel,
+                                    reasoningEffort: 'default',
+                                  }
+                                : d
+                            )
+                            void loadModelsForSubagentDraft(encoded, fallbackModel, false).then(
+                              (res) => {
+                                if (!res || res.models.length === 0) return
+                                const resolved = res.models.some((m) => m.id === fallbackModel)
+                                  ? fallbackModel
+                                  : res.currentModel &&
+                                      res.models.some((m) => m.id === res.currentModel)
+                                    ? res.currentModel
+                                    : res.models[0].id
+                                setSubagentDraft((d) =>
+                                  d && d.providerEncoded === encoded
+                                    ? { ...d, modelId: resolved }
+                                    : d
+                                )
+                              }
+                            )
+                          }}
+                        >
+                          <option value="">{l('选择提供商...', 'Select provider...')}</option>
+                          <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
+                            {providers.map((p) => (
+                              <option key={`sub-llm-${p.id}`} value={`llm:${p.id}`}>
+                                {p.label}
+                              </option>
+                            ))}
+                          </optgroup>
+                          {acpEntries.length > 0 && (
+                            <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
+                              {acpEntries.map(([id, cfg]) => (
+                                <option key={`sub-acp-${id}`} value={`acp:${id}`}>
+                                  {cfg.label || `${id} (ACP)`}
+                                  {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+                      </div>
+
+                      {subagentDraft.providerEncoded && (
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <select
+                            aria-label={l('子智能体模型', 'Subagent model')}
+                            className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[160px] disabled:opacity-60"
+                            disabled={loadingSubagentDraftModels}
+                            value={subagentDraft.modelId}
+                            onChange={(e) => {
+                              const nextModel = e.target.value
+                              setSubagentDraft((d) => (d ? { ...d, modelId: nextModel } : d))
+                              void loadModelsForSubagentDraft(
+                                subagentDraft.providerEncoded,
+                                nextModel,
+                                false,
+                                true
+                              ).then((res) => {
+                                if (!res) return
+                                const nextOpts =
+                                  res.reasoningOptions && res.reasoningOptions.length > 0
+                                    ? res.reasoningOptions
+                                    : REASONING_EFFORT_OPTIONS
+                                setSubagentDraft((d) =>
+                                  d &&
+                                  d.modelId === nextModel &&
+                                  d.reasoningEffort !== 'default' &&
+                                  !nextOpts.some((o) => o.id === d.reasoningEffort)
+                                    ? { ...d, reasoningEffort: 'default' }
+                                    : d
+                                )
+                              })
+                            }}
+                          >
+                            {loadingSubagentDraftModels && (
+                              <option value={subagentDraft.modelId}>
+                                {l('正在加载模型...', 'Loading models...')}
+                              </option>
+                            )}
+                            {!loadingSubagentDraftModels &&
+                              subModels.length === 0 &&
+                              !subagentDraft.modelId && (
+                                <option value="">{l('暂无可用模型', 'No models available')}</option>
+                              )}
+                            {!hasSubModel && subagentDraft.modelId && (
+                              <option value={subagentDraft.modelId}>
+                                {formatAcpModelDisplay(subagentDraft.modelId)}
+                              </option>
+                            )}
+                            {subModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {formatModelOptionLabel(m)}
+                              </option>
+                            ))}
+                          </select>
+                          <span
+                            className="text-[11px] shrink-0 pl-1"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          >
+                            {l('思考强度', 'Reasoning')}
+                          </span>
+                          <select
+                            aria-label={l('子智能体思考强度', 'Subagent reasoning effort')}
+                            className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
+                            value={subagentDraft.reasoningEffort}
+                            onChange={(e) =>
+                              setSubagentDraft((d) =>
+                                d ? { ...d, reasoningEffort: e.target.value } : d
+                              )
+                            }
+                          >
+                            {!hasSubEffort && (
+                              <option value={subagentDraft.reasoningEffort}>
+                                {subagentDraft.reasoningEffort === 'default'
+                                  ? l('默认', 'Default')
+                                  : subagentDraft.reasoningEffort}
+                              </option>
+                            )}
+                            {subEffortOpts.map((o) => (
+                              <option key={o.id} value={o.id}>
+                                {getReasoningOptionLabel(o, l)}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={loadingSubagentDraftModels}
+                            onClick={() =>
+                              void loadModelsForSubagentDraft(
+                                subagentDraft.providerEncoded,
+                                subagentDraft.modelId,
+                                true
+                              )
+                            }
+                            className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
+                            title={l('刷新模型列表', 'Refresh model list')}
+                            aria-label={l('刷新子智能体模型列表', 'Refresh subagent model list')}
+                          >
+                            {loadingSubagentDraftModels ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : (
+                              <RefreshCw size={12} />
+                            )}
+                          </button>
+                        </div>
+                      )}
+
+                      <textarea
+                        aria-label={l('子智能体用途描述', 'Subagent purpose description')}
+                        className="desk-field text-[12px] py-1.5 min-h-[60px] resize-y"
+                        placeholder={l(
+                          '用途描述（告诉路由 Agent 何时选择该子智能体，例如：负责仓库代码修改、Git 与 CI 失败排查）',
+                          'Purpose description (guides Router Agents on when to pick this subagent, e.g., code editing, Git, and CI diagnostics)'
+                        )}
+                        value={subagentDraft.description}
+                        onChange={(e) =>
+                          setSubagentDraft((d) => (d ? { ...d, description: e.target.value } : d))
+                        }
+                      />
+
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <label className="flex items-center gap-2 text-[11.5px] cursor-pointer select-none">
+                          <PillSwitch
+                            checked={subagentDraft.enabled}
+                            ariaLabel={l('启用该子智能体', 'Enable this subagent')}
+                            onChange={(next) =>
+                              setSubagentDraft((d) => (d ? { ...d, enabled: next } : d))
+                            }
+                          />
+                          <span>{l('启用', 'Enabled')}</span>
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            className="desk-btn desk-btn-sm desk-pressable"
+                            onClick={() => {
+                              setSubagentDraft(null)
+                              setSubagentDraftModels(null)
+                            }}
+                          >
+                            {t('common.cancel')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!canSaveSubagent}
+                            className="desk-btn desk-btn-sm desk-btn-primary desk-pressable disabled:opacity-50"
+                            onClick={() => void handleSaveSubagentDraft()}
+                          >
+                            {t('common.save')}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })()}
 
                 <div className="flex items-center justify-between gap-2 pt-2">
                   <div>
@@ -2768,9 +3319,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               }}
                             >
                               <option value="">
-                                {routerDraft.id === DEFAULT_SEARCH_ROUTER_ID
-                                  ? l('跟随「搜索智能体」设置', 'Follow "Search Agent" setting')
-                                  : l('跟随全局默认模型', 'Follow global default model')}
+                                {l('跟随默认模型（无单独指定）', 'Follow default model (unassigned)')}
                               </option>
                               <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
                                 {providers.map((p) => (
@@ -4422,13 +4971,47 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 </div>
 
                 <div className="flex items-center justify-between">
-                  <span className="text-[12px]">{l('翻页态显示底部页码指示条', 'Show Bottom Deck HUD')}</span>
+                  <span className="text-[12px]">{l('翻页态显示底部 Dock 栏', 'Show Bottom Deck Dock')}</span>
                   <PillSwitch
                     checked={deckConfig?.showDeckHud !== false}
                     onChange={(v) => void handleUpdateDeckConfig({ showDeckHud: v })}
-                    ariaLabel={l('显示底部 Deck HUD', 'Show bottom Deck HUD')}
+                    ariaLabel={l('显示底部 Dock 栏', 'Show bottom Deck Dock')}
                   />
                 </div>
+
+                <label
+                  className={`flex items-center justify-between gap-3 ${
+                    deckConfig?.showDeckHud === false ? 'opacity-55' : ''
+                  }`}
+                >
+                  <div>
+                    <div className="text-[12px] font-medium">
+                      {l(
+                        `底部 Dock 大小 (${normalizeDeckHudSize(deckConfig?.deckHudSize)}px)`,
+                        `Deck Dock Size (${normalizeDeckHudSize(deckConfig?.deckHudSize)}px)`
+                      )}
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {l(
+                        '调整窗口堆叠界面底部 Dock 高度与图标尺寸，舞台底边距会自动适配',
+                        'Adjust bottom Dock height and icon size in the window deck; stage clearance adapts automatically'
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={DECK_HUD_SIZE_MIN_DIP}
+                    max={DECK_HUD_SIZE_MAX_DIP}
+                    step={2}
+                    value={normalizeDeckHudSize(deckConfig?.deckHudSize)}
+                    onChange={(e) =>
+                      void handleUpdateDeckConfig({ deckHudSize: Number(e.target.value) })
+                    }
+                    data-deck-hud-size-slider="true"
+                    aria-label={l('底部 Dock 大小', 'Deck Dock size')}
+                    className="w-44 shrink-0"
+                  />
+                </label>
               </div>
             </div>
           )}

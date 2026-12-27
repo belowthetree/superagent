@@ -201,6 +201,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const bundleImportPrompt = bundleImportQueue[0] ?? null
   const [healthOpen, setHealthOpen] = useState(false)
   const [overlayOpen, setOverlayOpen] = useState(false)
+  const [explorerOpen, setExplorerOpen] = useState(false)
   const [deckState, setDeckState] = useState<DeckState | null>(null)
   const [drag, setDrag] = useState<DragState | null>(null)
   const dragRef = useRef<DragRuntime | null>(null)
@@ -216,8 +217,12 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .then((s) => s && setAttachStatus(s))
       .catch(() => undefined)
     void rpc
-      .invoke<LlmProviderConfig>('llm.getActiveProvider')
-      .then((p) => p && setActiveLlm(p))
+      .invoke<LlmProviderConfig | null>('llm.getActiveProvider')
+      .then((p) => setActiveLlm(p ?? null))
+      .catch(() => undefined)
+    void rpc
+      .invoke<{ open: boolean }>('explorer.getState')
+      .then((st) => st && setExplorerOpen(Boolean(st.open)))
       .catch(() => undefined)
   }, [rpc])
 
@@ -255,7 +260,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<BundleImportPromptRequest>('bundle-import:prompt', (req) => {
         setBundleImportQueue((prev) => [...prev, req])
       }),
-      rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => setActiveLlm(p)),
+      rpc.on<LlmProviderConfig | null>('llm:provider-changed', (p) => setActiveLlm(p ?? null)),
+      rpc.on<ExplorerVisibilityEvent>('explorer:visibility-changed', (ev) => {
+        if (ev) setExplorerOpen(Boolean(ev.open))
+      }),
       rpc.on<{ view: string | null }>('overlay:view', (ev) => {
         const open = Boolean(ev.view)
         if (!open) lastOverlayClosedAtRef.current = Date.now()
@@ -820,6 +828,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             onToggleParkedFocus={() =>
               void rpc.invoke('wm.deckToggleParkedFocus', currentDisplay?.id ?? hashParams.displayId)
             }
+            onOpenSettings={() => void rpc.invoke('shell.openAgentSettings')}
+            onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
+            showExplorerButton={slots.isEnabled('file-explorer')}
+            explorerOpen={explorerOpen}
           />
         )}
       </div>
@@ -893,7 +905,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         .then((st) => st && setExplorerOpen(Boolean(st.open)))
         .catch(() => undefined)
       void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((s) => s && setAttachStatus(s)).catch(() => undefined)
-      void rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').then((p) => p && setActiveLlm(p)).catch(() => undefined)
+      void rpc.invoke<LlmProviderConfig | null>('llm.getActiveProvider').then((p) => setActiveLlm(p ?? null)).catch(() => undefined)
       void rpc.invoke<AgentStatusSummary>('agent.getStatus').then((s) => s && setAgentStatus(s)).catch(() => undefined)
       void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((list) => Array.isArray(list) && setPlugins(list)).catch(() => undefined)
     }
@@ -917,7 +929,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (ev) setExplorerOpen(Boolean(ev.open))
       }),
       rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (s) => s && setAttachStatus(s)),
-      rpc.on<LlmProviderConfig>('llm:provider-changed', (p) => p && setActiveLlm(p)),
+      rpc.on<LlmProviderConfig | null>('llm:provider-changed', (p) => setActiveLlm(p ?? null)),
       rpc.on<AgentStatusSummary>('agent:status', (s) => s && setAgentStatus(s)),
       rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => Array.isArray(list) && setPlugins(list)),
       rpc.on<{ displayId?: string } | undefined>('shell:toggle-edit', (ev) => {
@@ -989,22 +1001,14 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     <div className="w-full h-full bg-transparent">
       <StatusBarPlugin
         editMode={editMode}
-        tilingActive={tilingActive}
-        showExplorerButton={deckModeActive && slots.isEnabled('file-explorer')}
-        explorerOpen={explorerOpen}
         themePreset={themePreset}
         attachStatus={attachStatus}
         activeLlm={activeLlm}
-        agentStatus={agentStatus}
         brokenCount={brokenCount}
         pluginCount={plugins.length}
         variant={variant}
         displayBadge={displayBadge}
         onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
-        onOpenSwitcher={() => void rpc.invoke('switcher.open')}
-        onOpenAgent={() => void rpc.invoke('shell.toggleOverlay', 'agent')}
-        onOpenAgentSettings={() => void rpc.invoke('shell.openAgentSettings')}
-        onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
         onToggleEditMode={() =>
           void rpc.invoke('shell.toggleEditMode', currentDisplay?.id ?? hashParams.displayId)
         }
@@ -1530,6 +1534,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     pages: [],
     activeIndex: 0,
     showDeckHud: true,
+    deckHudSize: 48,
   })
 
   useEffect(() => {

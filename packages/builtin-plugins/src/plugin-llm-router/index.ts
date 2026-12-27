@@ -34,7 +34,6 @@ import {
   type ProviderModelsResponse,
 } from '@superagent/shared'
 import type { LlmServiceContract } from '@superagent/host-kernel'
-import { applyDemoModification, pickDemoWidget } from './mock-templates'
 
 export type LlmModelFactory = (
   provider: Omit<LlmProviderConfig, 'hasApiKey'>,
@@ -382,11 +381,6 @@ function serializeToolInput(input: unknown): string {
   }
 }
 
-function extractPluginIdFromText(text: string): string | undefined {
-  const match = text.match(/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)+)/i)
-  return match?.[1]
-}
-
 /**
  * 基于 Vercel AI SDK（`ai` + `@ai-sdk/openai-compatible`）的能力接缝 LLM 路由器（`ctx.llm`）。
  * 将第三方 SDK 类型完全封装在本服务内部，不对外泄漏。
@@ -403,22 +397,8 @@ export class LlmRouterService extends Service implements LlmServiceContract {
     syncSeq: number
     testModelFactory: LlmModelFactory | null
   } = {
-    activeId: 'mock-demo',
-    providers: new Map([
-      [
-        'mock-demo',
-        {
-          id: 'mock-demo',
-          provider: 'mock-demo',
-          api: 'openai-completions',
-          label: '内置离线演示 AI（免 Key）',
-          baseUrl: 'mock://local',
-          model: 'superagent-demo-v1',
-          models: [{ id: 'superagent-demo-v1', label: 'Superagent Demo v1' }],
-          enabled: false,
-        },
-      ],
-    ]),
+    activeId: '',
+    providers: new Map(),
     initPromise: Promise.resolve(),
     syncSeq: 0,
     testModelFactory: null,
@@ -464,13 +444,16 @@ export class LlmRouterService extends Service implements LlmServiceContract {
     if (seq !== this.state.syncSeq) return
     this.state.providers.clear()
     for (const [id, p] of Object.entries(merged.llmProviders)) {
-      if (p?.removed) continue
+      if (!p || p.removed || id === 'mock-demo' || (p as { provider?: string }).provider === 'mock-demo') {
+        continue
+      }
       this.state.providers.set(id, { ...p })
     }
-    if (this.state.providers.has(merged.activeLlmProvider)) {
+    if (merged.activeLlmProvider && this.state.providers.has(merged.activeLlmProvider)) {
       this.state.activeId = merged.activeLlmProvider
-    } else if (!this.state.providers.has(this.state.activeId)) {
-      this.state.activeId = 'mock-demo'
+    } else if (!this.state.activeId || !this.state.providers.has(this.state.activeId)) {
+      const firstEnabled = Array.from(this.state.providers.values()).find((p) => p.enabled !== false)
+      this.state.activeId = firstEnabled?.id ?? ''
     }
   }
 
@@ -484,7 +467,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       baseUrl: p.baseUrl,
       model: p.model,
       models: resolveCatalogModels(p),
-      enabled: p.enabled !== undefined ? Boolean(p.enabled) : p.id !== 'mock-demo',
+      enabled: p.enabled !== undefined ? Boolean(p.enabled) : true,
       hasApiKey: Boolean(key),
     }
   }
@@ -538,15 +521,9 @@ export class LlmRouterService extends Service implements LlmServiceContract {
     return Array.from(this.state.providers.values()).map((p) => this.maskProvider(p))
   }
 
-  getActiveProvider(): LlmProviderConfig {
-    const p = this.state.providers.get(this.state.activeId) ?? {
-      id: 'mock-demo',
-      provider: 'mock-demo' as const,
-      label: '内置离线演示 AI（免 Key）',
-      baseUrl: 'mock://local',
-      model: 'superagent-demo-v1',
-    }
-    return this.maskProvider(p)
+  getActiveProvider(): LlmProviderConfig | null {
+    const p = this.state.activeId ? this.state.providers.get(this.state.activeId) : undefined
+    return p ? this.maskProvider(p) : null
   }
 
   async setActiveProvider(id: string): Promise<LlmProviderConfig> {
@@ -562,7 +539,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
     })
     this.state.syncSeq += 1
     this.state.activeId = id
-    const masked = this.getActiveProvider()
+    const masked = this.getActiveProvider()!
     this.ownerCtx.emit('llm:provider-changed', masked)
     this.ownerCtx.gateway.broadcast('llm:provider-changed', masked)
     return masked
@@ -577,22 +554,29 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       api: inferApiProtocol(cfg),
       apiKey: cfg.apiKey !== undefined && cfg.apiKey !== '' ? cfg.apiKey : prev?.apiKey,
       models: cfg.models && cfg.models.length > 0 ? cfg.models : resolveCatalogModels(cfg),
-      enabled:
-        cfg.enabled !== undefined
-          ? Boolean(cfg.enabled)
-          : prev?.enabled ?? cfg.id !== 'mock-demo',
+      enabled: cfg.enabled !== undefined ? Boolean(cfg.enabled) : prev?.enabled ?? true,
       removed: false,
     }
+    const shouldAutoActivate = !this.state.activeId || !this.state.providers.has(this.state.activeId)
     this.state.providers.set(cfg.id, next)
+    if (shouldAutoActivate) {
+      this.state.activeId = cfg.id
+    }
     await this.ownerCtx.configPatch.applyPatch((p) => {
       p.llmProviders ??= {}
       p.llmProviders[cfg.id] = next
+      if (shouldAutoActivate) {
+        p.activeLlmProvider = cfg.id
+      }
       return p
     })
     this.state.syncSeq += 1
     this.state.providers.set(cfg.id, next)
+    if (shouldAutoActivate) {
+      this.state.activeId = cfg.id
+    }
     const masked = this.maskProvider(next)
-    if (this.state.activeId === cfg.id) {
+    if (this.state.activeId === cfg.id || shouldAutoActivate) {
       this.ownerCtx.emit('llm:provider-changed', masked)
       this.ownerCtx.get('gateway')?.broadcast('llm:provider-changed', masked)
     }
@@ -601,29 +585,31 @@ export class LlmRouterService extends Service implements LlmServiceContract {
 
   async deleteProvider(id: string): Promise<boolean> {
     await this.state.initPromise
-    if (id === 'mock-demo') {
-      throw new Error('不能删除内置离线演示提供商 mock-demo')
-    }
     const prev = this.state.providers.get(id)
     if (!prev) return false
     this.state.syncSeq += 1
     this.state.providers.delete(id)
     const wasActive = this.state.activeId === id
+    let nextActiveId = this.state.activeId
     if (wasActive) {
-      this.state.activeId = 'mock-demo'
+      const remaining = Array.from(this.state.providers.values())
+      const nextProv = remaining.find((p) => p.enabled !== false) ?? remaining[0]
+      nextActiveId = nextProv?.id ?? ''
+      this.state.activeId = nextActiveId
     }
     await this.ownerCtx.configPatch.applyPatch((p) => {
       if (p.llmProviders && id in p.llmProviders) {
         delete p.llmProviders[id]
       }
       if (wasActive) {
-        p.activeLlmProvider = 'mock-demo'
+        p.activeLlmProvider = nextActiveId || undefined
       }
       return p
     })
     this.state.syncSeq += 1
     this.state.providers.delete(id)
     if (wasActive) {
+      this.state.activeId = nextActiveId
       const masked = this.getActiveProvider()
       this.ownerCtx.emit('llm:provider-changed', masked)
       this.ownerCtx.get('gateway')?.broadcast('llm:provider-changed', masked)
@@ -641,12 +627,9 @@ export class LlmRouterService extends Service implements LlmServiceContract {
           return preset ? preset.models : []
         })()
     const baseUrl = req.baseUrl.trim().replace(/\/+$/, '')
-    if (!baseUrl || baseUrl.startsWith('mock://')) {
+    if (!baseUrl) {
       return {
-        models:
-          fallbackCatalog.length > 0
-            ? fallbackCatalog
-            : [{ id: 'superagent-demo-v1', label: 'Superagent Demo v1' }],
+        models: fallbackCatalog,
         source: 'catalog',
       }
     }
@@ -718,12 +701,6 @@ export class LlmRouterService extends Service implements LlmServiceContract {
 
   async listProviderModels(providerId: string): Promise<ProviderModelsResponse> {
     await this.state.initPromise
-    if (providerId === 'mock-demo') {
-      return {
-        models: [{ id: 'superagent-demo-v1', label: 'Superagent Demo v1' }],
-        source: 'catalog',
-      }
-    }
     const raw = this.state.providers.get(providerId)
     if (!raw) {
       return { models: [], source: 'catalog', error: `未找到提供商: ${providerId}` }
@@ -750,18 +727,18 @@ export class LlmRouterService extends Service implements LlmServiceContract {
     }
     await this.state.initPromise
     const targetId = options?.providerId || this.state.activeId
-    const raw = this.state.providers.get(targetId)
-    if ((!raw || raw.provider === 'mock-demo') && !this.state.testModelFactory) {
-      return this.runMockDemo(messages)
+    const raw = targetId ? this.state.providers.get(targetId) : undefined
+    if (!raw && !this.state.testModelFactory) {
+      throw new Error('尚未配置可用的模型提供商，请先在「设置 → 模型提供商」中添加并开启提供商或本地智能体')
     }
 
-    const effective = raw ?? {
-      id: 'mock-demo',
-      provider: 'mock-demo' as const,
-      api: 'openai-completions' as const,
-      label: '内置离线演示 AI（免 Key）',
-      baseUrl: 'mock://local',
-      model: 'superagent-demo-v1',
+    const effective: Omit<LlmProviderConfig, 'hasApiKey'> = raw ?? {
+      id: targetId || 'test',
+      provider: 'custom',
+      api: 'openai-completions',
+      label: 'Test',
+      baseUrl: 'https://test.local/v1',
+      model: options?.model || 'test-model',
     }
     const { instructions, modelMessages } = splitSystemAndModelMessages(messages)
     const result = await generateText({
@@ -788,18 +765,18 @@ export class LlmRouterService extends Service implements LlmServiceContract {
 
     await this.state.initPromise
     const targetId = req.providerId || this.state.activeId
-    const raw = this.state.providers.get(targetId)
-    if ((!raw || raw.provider === 'mock-demo') && !this.state.testModelFactory) {
-      return this.runMockDemoStream(req, callbacks, signal)
+    const raw = targetId ? this.state.providers.get(targetId) : undefined
+    if (!raw && !this.state.testModelFactory) {
+      throw new Error('尚未配置可用的模型提供商，请先在「设置 → 模型提供商」中添加并开启提供商或本地智能体')
     }
 
-    const effective = raw ?? {
-      id: 'mock-demo',
-      provider: 'mock-demo' as const,
-      api: 'openai-completions' as const,
-      label: '内置离线演示 AI（免 Key）',
-      baseUrl: 'mock://local',
-      model: 'superagent-demo-v1',
+    const effective: Omit<LlmProviderConfig, 'hasApiKey'> = raw ?? {
+      id: targetId || 'test',
+      provider: 'custom',
+      api: 'openai-completions',
+      label: 'Test',
+      baseUrl: 'https://test.local/v1',
+      model: req.model || 'test-model',
     }
     const model = this.resolveModel(effective, req.model)
     const codec = createToolNameCodec(req.tools, req.messages)
@@ -915,202 +892,4 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       usage,
     }
   }
-
-  private async runMockDemoStream(
-    req: LlmChatStreamRequest,
-    callbacks: LlmStreamCallbacks,
-    signal?: AbortSignal
-  ): Promise<LlmChatStreamResult> {
-    const emitChunks = async (text: string): Promise<string> => {
-      const chunkSize = 16
-      let out = ''
-      for (let i = 0; i < text.length; i += chunkSize) {
-        if (signal?.aborted) throw createAbortError(signal)
-        const chunk = text.slice(i, i + chunkSize)
-        out += chunk
-        callbacks.onDelta?.(chunk)
-        await new Promise((r) => setTimeout(r, 0))
-      }
-      return out
-    }
-
-    const availableTools = new Set((req.tools ?? []).map((t) => t.function.name))
-    const lastMsg = req.messages.at(-1)
-    const lastUserPrompt =
-      [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? ''
-
-    // 工具执行完成后的后续轮次
-    if (lastMsg?.role === 'tool') {
-      const recentToolResults: LlmMessage[] = []
-      for (let i = req.messages.length - 1; i >= 0; i--) {
-        if (req.messages[i].role === 'tool') recentToolResults.unshift(req.messages[i])
-        else break
-      }
-      const summary = recentToolResults
-        .map((m) => {
-          const name = m.name ?? 'tool'
-          const body = (m.content ?? '').slice(0, 600)
-          return `- **${name}**：${body}`
-        })
-        .join('\n')
-      const reply = `【离线演示 AI】已完成工具调用：\n${summary}\n\n如需真实多步推理，请在设置中切换 DeepSeek / OpenAI / Ollama。`
-      const content = await emitChunks(reply)
-      const usage: LlmUsage = {
-        promptTokens: Math.ceil(lastUserPrompt.length / 2),
-        completionTokens: Math.ceil(content.length / 2),
-        totalTokens: Math.ceil((lastUserPrompt.length + content.length) / 2),
-      }
-      callbacks.onUsage?.(usage)
-      return { content, toolCalls: [], finishReason: 'stop', usage }
-    }
-
-    // 已注册工具时返回确定性的工具调用
-    if (availableTools.size > 0) {
-      let chosen: { name: string; args: Record<string, unknown>; thought: string } | null = null
-      const lower = lastUserPrompt.toLowerCase()
-
-      if (
-        availableTools.has('widget.create') &&
-        (/创建|生成|新建|做个|做一个/.test(lastUserPrompt) && /挂件|插件|widget|组件/i.test(lastUserPrompt))
-      ) {
-        chosen = {
-          name: 'widget.create',
-          args: {
-            prompt: lastUserPrompt,
-            forceSelfHealDemo: /自愈|FORCE_SELF_HEAL_DEMO/i.test(lastUserPrompt),
-          },
-          thought: '检测到创建桌面挂件请求，将调用 widget.create 工具走 JIT 编译与试挂载自愈管线。',
-        }
-      } else if (
-        availableTools.has('widget.repair') &&
-        (/修复|修好|熔断|崩溃|repair/i.test(lastUserPrompt))
-      ) {
-        chosen = {
-          name: 'widget.repair',
-          args: {
-            pluginId: extractPluginIdFromText(lastUserPrompt) ?? 'builtin.clock-note',
-            errorMessage: lastUserPrompt,
-          },
-          thought: '检测到挂件修复请求，将调用 widget.repair 工具。',
-        }
-      } else if (
-        availableTools.has('widget.modify') &&
-        (/修改|魔改|改成|调整.*挂件|modify/i.test(lastUserPrompt))
-      ) {
-        chosen = {
-          name: 'widget.modify',
-          args: {
-            pluginId: extractPluginIdFromText(lastUserPrompt) ?? 'builtin.clock-note',
-            instruction: lastUserPrompt,
-          },
-          thought: '检测到挂件局部修改请求，将调用 widget.modify 工具。',
-        }
-      } else if (
-        availableTools.has('os.list_windows') &&
-        (lower.includes('窗口') || lower.includes('chrome') || lower.includes('list_windows') || lower.includes('列出'))
-      ) {
-        chosen = {
-          name: 'os.list_windows',
-          args: {},
-          thought: '先调用 os.list_windows 获取当前打开的窗口列表与所在屏幕。',
-        }
-      }
-
-      if (chosen) {
-        if (signal?.aborted) throw createAbortError(signal)
-        const effortNote =
-          req.reasoningEffort && req.reasoningEffort !== 'default'
-            ? `（思考强度: ${req.reasoningEffort}）`
-            : ''
-        const thought = req.reasoningEffort === 'none' ? undefined : `${chosen.thought}${effortNote}`
-        if (thought) callbacks.onReasoningDelta?.(thought)
-        const call: LlmToolCall = {
-          id: `mock-tc-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
-          type: 'function',
-          function: {
-            name: chosen.name,
-            arguments: JSON.stringify(chosen.args),
-          },
-        }
-        callbacks.onToolCallDelta?.(0, call)
-        return {
-          content: '',
-          reasoning: thought,
-          toolCalls: [call],
-          finishReason: 'tool-calls',
-        }
-      }
-    }
-
-    const fallbackReply = `【离线演示 AI 流式回复】已收到指令：${lastUserPrompt.slice(0, 120)}。你可以尝试说“列出当前窗口”或“创建一个剪贴板挂件”，也可以在 LLM 设置中切换 DeepSeek / OpenAI / Ollama 接入真实大模型。`
-    const effortNote =
-      req.reasoningEffort && req.reasoningEffort !== 'default'
-        ? `（当前思考强度: ${req.reasoningEffort}）`
-        : ''
-    const fallbackReasoning =
-      req.reasoningEffort === 'none'
-        ? undefined
-        : `当前处于免 Key 离线演示模式，正在生成流式响应。${effortNote}`
-    if (fallbackReasoning) callbacks.onReasoningDelta?.(fallbackReasoning)
-    const content = await emitChunks(fallbackReply)
-    const usage: LlmUsage = {
-      promptTokens: Math.ceil(lastUserPrompt.length / 2),
-      completionTokens: Math.ceil(content.length / 2),
-      totalTokens: Math.ceil((lastUserPrompt.length + content.length) / 2),
-    }
-    callbacks.onUsage?.(usage)
-    return {
-      content,
-      reasoning: fallbackReasoning,
-      toolCalls: [],
-      finishReason: 'stop',
-      usage,
-    }
-  }
-
-  private runMockDemo(messages: LlmMessage[]): string {
-    const joined = messages.map((m) => m.content ?? '').join('\n')
-    const userPrompt = messages.filter((m) => m.role === 'user').at(-1)?.content ?? ''
-
-    // 检测是否为修改请求
-    const modifyMatch = joined.match(
-      /CURRENT_MANIFEST_JSON:\s*(\{[\s\S]*?\})\s*CURRENT_SOURCE_TSX:\s*```tsx\n([\s\S]*?)\n```/
-    )
-    const instructionMatch = joined.match(/USER_INSTRUCTION:\s*(.+)/)
-
-    if (modifyMatch && instructionMatch && !joined.includes('FORCE_SELF_HEAL_DEMO')) {
-      const manifest = JSON.parse(modifyMatch[1])
-      const src = modifyMatch[2]
-      const modified = applyDemoModification(instructionMatch[1].trim(), src, manifest)
-      return JSON.stringify(modified)
-    }
-
-    // 若包含自愈重试消息，则返回修复后的正常挂件
-    if (joined.includes('SELF_HEAL_ERROR:')) {
-      const reqMatch = joined.match(/ORIGINAL_REQUEST:\s*(.+)/)
-      const prefMatch = joined.match(/PREFERRED_ID:\s*([^\s\n]+)/)
-      const widget = pickDemoWidget(reqMatch?.[1] ?? userPrompt, prefMatch?.[1])
-      return JSON.stringify(widget)
-    }
-
-    // 若用户刻意开启了“测试自愈”，则在第 1 次尝试返回损坏的 TSX！
-    if (joined.includes('FORCE_SELF_HEAL_DEMO')) {
-      return JSON.stringify({
-        manifest: pickDemoWidget('剪贴板代码收藏匣').manifest,
-        sourceTsx: `import React from 'react'; export default function BrokenDemo() { return (<div>语法错误演示 // missing closing tag`,
-      })
-    }
-
-    // 检查是否为常规生成提示词
-    if (joined.includes('ORIGINAL_REQUEST:')) {
-      const reqMatch = joined.match(/ORIGINAL_REQUEST:\s*(.+)/)
-      const prefMatch = joined.match(/PREFERRED_ID:\s*([^\s\n]+)/)
-      const widget = pickDemoWidget(reqMatch?.[1] ?? userPrompt, prefMatch?.[1])
-      return JSON.stringify(widget)
-    }
-
-    return `【离线演示 AI 回复】已收到指令：${userPrompt.slice(0, 120)}。你可以在 LLM 设置中切换 DeepSeek / OpenAI / Ollama 接入真实大模型。`
-  }
 }
-
-export * from './mock-templates'

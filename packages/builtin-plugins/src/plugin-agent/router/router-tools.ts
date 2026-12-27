@@ -234,21 +234,121 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     },
   })
 
-  // ---- Runtime Discovery Tools (1) ----
+  // ---- Runtime & Subagent Discovery Tools (2) ----
+
+  async function resolveConfiguredSubagents() {
+    const [cfg, runtimes] = await Promise.all([
+      deps.ctx.agent.getConfig().catch(() => null),
+      deps.ctx.agent.listRuntimes().catch(() => []),
+    ])
+    const llmSvc = deps.ctx.get('llm')
+    const llmProviders = llmSvc ? llmSvc.listProviders() : []
+    const profiles = Array.isArray(cfg?.agents?.subagents) ? cfg!.agents.subagents : []
+    return profiles.map((p) => {
+      const isAcp = p.providerKind === 'acp'
+      const runtimeId = isAcp ? p.providerId : 'builtin'
+      let available = p.enabled !== false
+      let unavailableReason: string | undefined
+      let providerLabel = p.providerId
+
+      if (isAcp) {
+        const rt = runtimes.find((item) => item.id === p.providerId)
+        if (!rt) {
+          available = false
+          unavailableReason = `未找到 ACP 运行时: ${p.providerId}`
+        } else {
+          providerLabel = rt.label
+          if (!rt.enabled || !rt.available) {
+            available = false
+            unavailableReason = rt.reason || `ACP 运行时 ${p.providerId} 当前未启用或不可用`
+          }
+        }
+      } else {
+        const prov = llmProviders.find((item) => item.id === p.providerId)
+        if (!prov) {
+          available = false
+          unavailableReason = `未找到模型 API 提供商: ${p.providerId}`
+        } else {
+          providerLabel = prov.label
+          if (prov.enabled === false) {
+            available = false
+            unavailableReason = `模型 API 提供商 ${prov.label} 已停用`
+          }
+        }
+      }
+
+      if (p.enabled === false) {
+        available = false
+        unavailableReason = '该子智能体已在设置中停用'
+      }
+
+      return {
+        id: p.id,
+        name: p.name,
+        description: p.description,
+        providerKind: p.providerKind,
+        providerId: p.providerId,
+        providerLabel,
+        modelId: p.modelId,
+        reasoningEffort: p.reasoningEffort ?? 'default',
+        runtimeId,
+        enabled: p.enabled !== false,
+        available,
+        ...(unavailableReason ? { unavailableReason } : {}),
+        capabilities: isAcp
+          ? {
+              desktopTools: true,
+              fileRead: true,
+              dirList: true,
+              shellExec: true,
+              codeEdit: true,
+              hostMcp: true,
+            }
+          : {
+              desktopTools: true,
+              fileRead: true,
+              dirList: true,
+              shellExec: true,
+              codeEdit: false,
+              hostMcp: false,
+            },
+      }
+    })
+  }
+
+  add({
+    name: 'router.subagent.list',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'read',
+    description: '列出「设置 → 智能体 → 子智能体设置」中已配置的子智能体（含用途描述、提供商、模型、思考强度与可用性）。创建子会话前必须先查看此列表并选择 subagentId',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async (_input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const subagents = await resolveConfiguredSubagents()
+      return {
+        count: subagents.length,
+        enabledCount: subagents.filter((s) => s.enabled && s.available).length,
+        subagents,
+      }
+    },
+  })
 
   add({
     name: 'router.runtime.list',
     source: 'builtin',
     visibility: 'router',
     risk: 'read',
-    description: '列出可用的智体运行时（内置桌面智体与外部 ACP 编码代理）、启停状态与能力说明，便于为代码/终端任务选择合适运行时',
+    description: '列出可用的智体运行时（内置桌面智体与外部 ACP 编码代理）、启停状态与能力说明（注意：路由创建子会话仅允许通过 router.session.create({ subagentId }) 从已配置子智能体中选择）',
     inputSchema: { type: 'object', properties: {} },
     execute: async (_input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
-      const [runtimes, cfg] = await Promise.all([
+      const [runtimes, cfg, configuredSubagents] = await Promise.all([
         deps.ctx.agent.listRuntimes(),
         deps.ctx.agent.getConfig().catch(() => null),
+        resolveConfiguredSubagents(),
       ])
       const enriched = runtimes.map((rt) => {
         const isBuiltin = rt.kind === 'builtin'
@@ -282,6 +382,8 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       return {
         defaultRuntimeId: cfg?.defaultRuntime || 'builtin',
         recommendedCodingRuntimeId: firstCoding?.id ?? 'builtin',
+        note: '创建子会话必须调用 router.session.create({ subagentId })，且只能从 configuredSubagents 中选择已启用且可用的 subagentId。',
+        configuredSubagents,
         runtimes: enriched,
       }
     },
@@ -371,6 +473,12 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
           title: detail.title,
           workspaceId: detail.workspaceId,
           runtimeId: detail.runtimeId,
+          ...(detail.subagentId ? { subagentId: detail.subagentId } : {}),
+          ...(detail.subagentName ? { subagentName: detail.subagentName } : {}),
+          ...(detail.providerKind ? { providerKind: detail.providerKind } : {}),
+          ...(detail.providerId ? { providerId: detail.providerId } : {}),
+          ...(detail.modelId ? { modelId: detail.modelId } : {}),
+          ...(detail.reasoningEffort ? { reasoningEffort: detail.reasoningEffort } : {}),
           messageCount: detail.messageCount,
           runStatus: deps.ctx.agent.getSessionRunStatus(detail.id),
         },
@@ -379,29 +487,32 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     },
   })
 
-  add<{ workspaceId?: string; title?: string; runtimeId?: string; tags?: string[] }>({
+  add<{ subagentId: string; workspaceId?: string; title?: string; tags?: string[] }>({
     name: 'router.session.create',
     source: 'builtin',
     visibility: 'router',
     risk: 'mutate',
-    description: '在范围内工作区新建普通工作区会话',
+    description:
+      '在范围内工作区新建普通工作区会话。必须传入已在「设置 → 智能体 → 子智能体设置」中配置并启用的 subagentId，不可自行指定其他运行时或模型。',
     inputSchema: {
       type: 'object',
+      required: ['subagentId'],
       properties: {
+        subagentId: {
+          type: 'string',
+          description: '子智能体 ID（来自 router.subagent.list 或 <available_subagents>）',
+        },
         workspaceId: { type: 'string' },
         title: { type: 'string' },
-        runtimeId: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
       },
     },
     execute: async (input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
-      let workspaceDefaultRuntimeId: string | undefined
       if (input.workspaceId) {
         const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
         if (!wsCheck.ok) return wsCheck
-        workspaceDefaultRuntimeId = wsCheck.value.defaultRuntimeId?.trim() || undefined
       } else if (r.router.scope.mode !== 'all' && !r.router.scope.includeUngrouped) {
         return {
           ok: false,
@@ -410,52 +521,81 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
         }
       }
 
-      const runtimes = await deps.ctx.agent.listRuntimes().catch(() => [])
-      const requestedRuntimeId = input.runtimeId?.trim() || undefined
-      let resolvedRuntimeId = requestedRuntimeId
-      if (requestedRuntimeId) {
-        const matched = runtimes.find((rt) => rt.id === requestedRuntimeId)
-        if (!matched) {
-          return {
-            ok: false,
-            code: 'RUNTIME_NOT_FOUND',
-            message: `未找到运行时: ${requestedRuntimeId}`,
-            availableRuntimes: runtimes.map((rt) => ({
-              id: rt.id,
-              label: rt.label,
-              kind: rt.kind,
-              enabled: rt.enabled,
-              available: rt.available,
-            })),
-          }
+      const subagents = await resolveConfiguredSubagents()
+      const enabledSubagents = subagents.filter((s) => s.enabled)
+      const availableSubagents = subagents.map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        providerKind: s.providerKind,
+        providerId: s.providerId,
+        modelId: s.modelId,
+        reasoningEffort: s.reasoningEffort,
+        enabled: s.enabled,
+        available: s.available,
+        ...(s.unavailableReason ? { unavailableReason: s.unavailableReason } : {}),
+      }))
+
+      if (enabledSubagents.length === 0) {
+        return {
+          ok: false,
+          code: 'NO_SUBAGENTS_CONFIGURED',
+          message:
+            '尚未在「设置 → 智能体 → 子智能体设置」中配置任何已启用的子智能体，无法创建子会话，请先通知用户在设置页添加。',
+          availableSubagents,
         }
-        if (matched.kind === 'external' && (!matched.enabled || !matched.available)) {
-          return {
-            ok: false,
-            code: 'RUNTIME_UNAVAILABLE',
-            message: `运行时 ${requestedRuntimeId} 当前未启用或不可用${matched.reason ? `: ${matched.reason}` : ''}`,
-            availableRuntimes: runtimes.map((rt) => ({
-              id: rt.id,
-              label: rt.label,
-              kind: rt.kind,
-              enabled: rt.enabled,
-              available: rt.available,
-            })),
-          }
+      }
+
+      const requestedId = String(input.subagentId ?? '').trim()
+      if (!requestedId) {
+        return {
+          ok: false,
+          code: 'SUBAGENT_REQUIRED',
+          message: '创建子会话必须指定已配置的 subagentId。',
+          availableSubagents,
         }
-      } else if (workspaceDefaultRuntimeId) {
-        const matched = runtimes.find((rt) => rt.id === workspaceDefaultRuntimeId)
-        if (matched && (matched.kind === 'builtin' || (matched.enabled && matched.available))) {
-          resolvedRuntimeId = matched.id
+      }
+
+      const matched = subagents.find((s) => s.id === requestedId)
+      if (!matched) {
+        return {
+          ok: false,
+          code: 'SUBAGENT_NOT_FOUND',
+          message: `未找到子智能体: ${requestedId}。仅允许从「设置 → 智能体 → 子智能体设置」中选择。`,
+          availableSubagents,
+        }
+      }
+
+      if (!matched.enabled) {
+        return {
+          ok: false,
+          code: 'SUBAGENT_DISABLED',
+          message: `子智能体「${matched.name}」(${matched.id}) 已停用，请改选其他已启用的子智能体或通知用户开启。`,
+          availableSubagents,
+        }
+      }
+
+      if (!matched.available) {
+        return {
+          ok: false,
+          code: 'SUBAGENT_UNAVAILABLE',
+          message: `子智能体「${matched.name}」(${matched.id}) 当前不可用：${matched.unavailableReason || '关联提供商或运行时不可用'}`,
+          availableSubagents,
         }
       }
 
       const created = await deps.ctx.agent.createSession({
-        title: input.title,
-        runtimeId: resolvedRuntimeId,
+        title: input.title?.trim() || matched.name,
+        runtimeId: matched.runtimeId,
         workspaceId: input.workspaceId,
         sessionKind: 'worker',
         parentRouterId: r.router.id,
+        subagentId: matched.id,
+        subagentName: matched.name,
+        providerKind: matched.providerKind,
+        providerId: matched.providerId,
+        modelId: matched.modelId,
+        ...(matched.reasoningEffort ? { reasoningEffort: matched.reasoningEffort } : {}),
         tags: input.tags,
       })
       return { ok: true, session: created }

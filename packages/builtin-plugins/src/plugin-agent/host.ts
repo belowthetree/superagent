@@ -6,6 +6,7 @@ import {
   DEFAULT_SEARCH_ROUTER_ID,
   canonicalizeToolArgs,
   estimateModelContextWindow,
+  isLocalAgentRuntimeConfig,
   truncateToolOutput,
   type AcpTestResult,
   type AgentActiveRunSnapshot,
@@ -37,6 +38,7 @@ import {
   type ProviderModelsResponse,
   type RouterTrustLevel,
   type SessionUsageSummary,
+  type SubagentProfile,
   type TrialMountResult,
   type UsageOverviewSnapshot,
 } from '@superagent/shared'
@@ -68,6 +70,10 @@ import {
   type AcpPermissionBridge,
   type AcpQuestionBridge,
 } from './acp-runtime'
+import {
+  CodexRuntimeAdapter,
+  type CodexConnectionFactory,
+} from './codex-runtime'
 import { buildToolCallDetail } from './tool-detail-parser'
 import { AgentUsageStore } from './usage-store'
 import { ExternalMcpServer } from './external-mcp-server'
@@ -248,8 +254,12 @@ export class AgentService extends Service implements AgentServiceContract {
     pendingQuestions: Map<string, PendingQuestionEntry>
     sessionAllowedMutateTools: Map<string, Set<string>>
     runtimes: Map<string, AgentRuntimeAdapter>
-    acpAdapters: Map<string, { adapter: AcpRuntimeAdapter; configJson: string }>
+    acpAdapters: Map<
+      string,
+      { adapter: AcpRuntimeAdapter | CodexRuntimeAdapter; configJson: string }
+    >
     acpConnectionFactory: AcpConnectionFactory | null
+    codexConnectionFactory: CodexConnectionFactory | null
     disposed: boolean
   } = {
     activeRuns: new Map(),
@@ -261,6 +271,7 @@ export class AgentService extends Service implements AgentServiceContract {
     runtimes: new Map(),
     acpAdapters: new Map(),
     acpConnectionFactory: null,
+    codexConnectionFactory: null,
     disposed: false,
   }
 
@@ -413,6 +424,18 @@ export class AgentService extends Service implements AgentServiceContract {
     this.state.acpConnectionFactory = factory
     // 强制重建现有的 ACP 适配器，使测试工厂立即生效。
     for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
+      if (!(entry.adapter instanceof AcpRuntimeAdapter)) continue
+      entry.adapter.dispose()
+      this.state.acpAdapters.delete(id)
+      this.state.runtimes.delete(id)
+    }
+    void this.getConfig().then((cfg) => this.syncExternalRuntimes(cfg)).catch(() => undefined)
+  }
+
+  setCodexConnectionFactoryForTesting(factory: CodexConnectionFactory | null): void {
+    this.state.codexConnectionFactory = factory
+    for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
+      if (!(entry.adapter instanceof CodexRuntimeAdapter)) continue
       entry.adapter.dispose()
       this.state.acpAdapters.delete(id)
       this.state.runtimes.delete(id)
@@ -513,26 +536,35 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private syncExternalRuntimes(cfg: AgentConfig): void {
     const external = cfg.externalRuntimes ?? {}
-    const activeAcpIds = new Set<string>()
+    const activeIds = new Set<string>()
     for (const [id, entry] of Object.entries(external)) {
-      if (!entry || entry.protocol !== 'acp') continue
-      activeAcpIds.add(id)
+      if (!entry || !isLocalAgentRuntimeConfig(entry)) continue
+      activeIds.add(id)
       const configJson = JSON.stringify(entry)
       const existing = this.state.acpAdapters.get(id)
       if (existing && existing.configJson === configJson) continue
       if (existing) existing.adapter.dispose()
-      const adapter = new AcpRuntimeAdapter({
-        id,
-        config: entry,
-        permissionBridge: this.createAcpPermissionBridge(),
-        questionBridge: this.createAcpQuestionBridge(),
-        connectionFactory: this.state.acpConnectionFactory ?? undefined,
-      })
+      const adapter =
+        entry.protocol === 'codex-app-server'
+          ? new CodexRuntimeAdapter({
+              id,
+              config: entry,
+              permissionBridge: this.createAcpPermissionBridge(),
+              questionBridge: this.createAcpQuestionBridge(),
+              connectionFactory: this.state.codexConnectionFactory ?? undefined,
+            })
+          : new AcpRuntimeAdapter({
+              id,
+              config: entry,
+              permissionBridge: this.createAcpPermissionBridge(),
+              questionBridge: this.createAcpQuestionBridge(),
+              connectionFactory: this.state.acpConnectionFactory ?? undefined,
+            })
       this.state.acpAdapters.set(id, { adapter, configJson })
       this.state.runtimes.set(id, adapter)
     }
     for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
-      if (!activeAcpIds.has(id)) {
+      if (!activeIds.has(id)) {
         entry.adapter.dispose()
         this.state.acpAdapters.delete(id)
         if (this.state.runtimes.get(id) === entry.adapter) {
@@ -615,6 +647,12 @@ export class AgentService extends Service implements AgentServiceContract {
         sessionKind?: 'worker' | 'router'
         routerId?: string
         parentRouterId?: string
+        subagentId?: string
+        subagentName?: string
+        providerKind?: 'llm' | 'acp'
+        providerId?: string
+        modelId?: string
+        reasoningEffort?: string
         tags?: string[]
       }) => this.createSession(opts)
     )
@@ -814,6 +852,35 @@ export class AgentService extends Service implements AgentServiceContract {
               ...patch.agents.searchAgent,
             } as NonNullable<AgentConfig['agents']['searchAgent']>
           }
+        }
+        if ('subagents' in patch.agents) {
+          const rawList = Array.isArray(patch.agents.subagents) ? patch.agents.subagents : []
+          const seenIds = new Set<string>()
+          const normalized: SubagentProfile[] = []
+          for (const item of rawList) {
+            if (!item || typeof item !== 'object') continue
+            const id = String(item.id ?? '').trim()
+            const name = String(item.name ?? '').trim()
+            const providerId = String(item.providerId ?? '').trim()
+            const providerKind = item.providerKind === 'acp' ? 'acp' : 'llm'
+            if (!id || !name || !providerId || seenIds.has(id)) continue
+            seenIds.add(id)
+            const reasoningEffort =
+              typeof item.reasoningEffort === 'string' && item.reasoningEffort.trim()
+                ? item.reasoningEffort.trim()
+                : undefined
+            normalized.push({
+              id,
+              name,
+              description: String(item.description ?? '').trim(),
+              providerKind,
+              providerId,
+              modelId: String(item.modelId ?? '').trim(),
+              ...(reasoningEffort ? { reasoningEffort } : {}),
+              enabled: item.enabled !== false,
+            })
+          }
+          nextAgents.subagents = normalized
         }
         nextAgent.agents = nextAgents
       }
@@ -1097,6 +1164,12 @@ export class AgentService extends Service implements AgentServiceContract {
     sessionKind?: 'worker' | 'router'
     routerId?: string
     parentRouterId?: string
+    subagentId?: string
+    subagentName?: string
+    providerKind?: 'llm' | 'acp'
+    providerId?: string
+    modelId?: string
+    reasoningEffort?: string
     tags?: string[]
   }): Promise<AgentSessionDetail> {
     return this.sessionStore.createSession(opts)
@@ -1467,8 +1540,52 @@ export class AgentService extends Service implements AgentServiceContract {
     const workspaceId = session.workspaceId ?? effectiveReq.workspaceId
     const workspace = workspaceId ? await this.sessionStore.getWorkspace(workspaceId) : null
 
-    const runtimeId =
-      effectiveReq.runtimeId || session.runtimeId || cfg.defaultRuntime || 'builtin'
+    const liveSubagent =
+      !req.internalRouterRun && session.sessionKind !== 'router' && session.subagentId
+        ? (cfg.agents?.subagents ?? []).find(
+            (s) => s.id === session.subagentId && s.enabled !== false
+          )
+        : undefined
+
+    const resolvedRuntimeId =
+      effectiveReq.runtimeId ||
+      (liveSubagent
+        ? liveSubagent.providerKind === 'acp'
+          ? liveSubagent.providerId
+          : 'builtin'
+        : session.providerKind === 'acp' && session.providerId
+          ? session.providerId
+          : session.runtimeId) ||
+      cfg.defaultRuntime ||
+      'builtin'
+
+    if (!req.internalRouterRun && session.sessionKind !== 'router') {
+      if (resolvedRuntimeId === 'builtin' && !effectiveReq.providerId) {
+        if (liveSubagent?.providerKind === 'llm' && liveSubagent.providerId) {
+          effectiveReq.providerId = liveSubagent.providerId
+        } else if (session.providerKind === 'llm' && session.providerId) {
+          effectiveReq.providerId = session.providerId
+        }
+      }
+      if (!effectiveReq.model) {
+        const boundModel = liveSubagent?.modelId?.trim() || session.modelId?.trim() || ''
+        if (boundModel && (resolvedRuntimeId === 'builtin' || boundModel !== 'default')) {
+          effectiveReq.model = boundModel
+        }
+      }
+      if (!effectiveReq.reasoningEffort) {
+        const boundEffort = (
+          liveSubagent?.reasoningEffort ??
+          session.reasoningEffort ??
+          ''
+        ).trim()
+        if (boundEffort && boundEffort !== 'default') {
+          effectiveReq.reasoningEffort = boundEffort
+        }
+      }
+    }
+
+    const runtimeId = resolvedRuntimeId
     const adapter = this.state.runtimes.get(runtimeId)
     const runId =
       effectiveReq.runId?.trim() ||
@@ -2363,7 +2480,7 @@ export class AgentService extends Service implements AgentServiceContract {
         (req.providerId
           ? this.ownerCtx.llm.listProviders().find((p) => p.id === req.providerId)
           : undefined) ?? this.ownerCtx.llm.getActiveProvider()
-      const effectiveModelLabel = req.model ?? effectiveProvider.model
+      const effectiveModelLabel = req.model ?? effectiveProvider?.model ?? ''
 
       const llmRes = await this.ownerCtx.llm.chatStream(
         {
@@ -2414,7 +2531,7 @@ export class AgentService extends Service implements AgentServiceContract {
           sessionId: run.sessionId,
           runId: run.runId,
           runtimeId: run.runtimeId,
-          providerId: effectiveProvider.id,
+          providerId: effectiveProvider?.id ?? req.providerId ?? '',
           model: effectiveModelLabel,
           usage: usagePayload,
           ts: Date.now(),
@@ -2424,8 +2541,8 @@ export class AgentService extends Service implements AgentServiceContract {
             sessionId: run.sessionId,
             runtimeId: run.runtimeId,
             providerKind: 'llm',
-            providerId: effectiveProvider.id,
-            providerLabel: effectiveProvider.label,
+            providerId: effectiveProvider?.id ?? req.providerId ?? '',
+            providerLabel: effectiveProvider?.label ?? req.providerId ?? '',
             model: effectiveModelLabel,
             inputTokens: promptTok,
             outputTokens: compTok,

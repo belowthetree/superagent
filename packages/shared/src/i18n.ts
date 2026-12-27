@@ -113,7 +113,7 @@ export const CORE_MESSAGES = {
     'taskbar.native': '原生底栏',
 
     // window titles
-    'window.agentSettings': '智体设置',
+    'window.agentSettings': '设置',
     'window.fileExplorer': '文件浏览器',
     'window.recovery': 'superagent 恢复控制台',
     'window.agentHome': '桌面智体',
@@ -126,7 +126,7 @@ export const CORE_MESSAGES = {
     'tray.launchpad': '应用面板与窗口 Dock (Win)',
     'tray.agent': '桌面智体 (Alt+A)',
     'tray.explorer': '文件浏览器 (Win+E)',
-    'tray.agentSettings': '智体设置 (外观 / 语言 / 提供商 / ACP)',
+    'tray.agentSettings': '设置 (外观 / 语言 / 提供商 / 本地智能体)',
     'tray.editLayout': '编辑桌面布局 (Alt+E)',
     'tray.restoreSmartFirst': '恢复智能优先模式',
     'tray.taskbarMode': 'Windows 底栏模式',
@@ -188,7 +188,7 @@ export const CORE_MESSAGES = {
     'taskbar.native': 'Native Taskbar',
 
     // window titles
-    'window.agentSettings': 'Agent Settings',
+    'window.agentSettings': 'Settings',
     'window.fileExplorer': 'File Explorer',
     'window.recovery': 'superagent Recovery Console',
     'window.agentHome': 'Desktop Agent',
@@ -201,7 +201,7 @@ export const CORE_MESSAGES = {
     'tray.launchpad': 'App Launchpad & Dock (Win)',
     'tray.agent': 'Desktop Agent (Alt+A)',
     'tray.explorer': 'File Explorer (Win+E)',
-    'tray.agentSettings': 'Agent Settings (Appearance / Language / Providers / ACP)',
+    'tray.agentSettings': 'Settings (Appearance / Language / Providers / Local Agents)',
     'tray.editLayout': 'Edit Desktop Layout (Alt+E)',
     'tray.restoreSmartFirst': 'Restore Smart-First Mode',
     'tray.taskbarMode': 'Windows Taskbar Mode',

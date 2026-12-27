@@ -1277,6 +1277,46 @@ function focusAgentHome(displayId?: string): void {
   if (!win.webContents.isDestroyed()) win.webContents.focus()
 }
 
+function switchToAgentChat(): void {
+  if (panicActive || isSmokeTest) return
+  if (isExplorerDeckOpen()) {
+    closeExplorerDeck({ immediate: true, restoreFocus: false })
+  }
+  hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: true })
+  const wm = hostCtx?.get('wm')
+  const primaryId = getPrimaryDisplayId()
+  const primaryDeckActive = Boolean(wm?.getDeckState(primaryId)?.active)
+  if (primaryDeckActive) {
+    if (activeOverlayView === 'switcher') {
+      hostCtx?.get('switcher')?.cancel()
+    } else if (activeOverlayView) {
+      toggleOverlayView(null)
+    }
+    wm?.deckBlurParkedFocus(false)
+    ensureAgentHomeWindow(primaryId)
+    wm?.deckFocusHome(primaryId)
+    return
+  }
+  if (activeOverlayView === 'agent') {
+    const bundle =
+      (activeOverlayDisplayId ? shellBundles.get(activeOverlayDisplayId) : undefined) ??
+      getPrimaryBundle()
+    const win = bundle?.overlayWindow
+    if (win && !win.isDestroyed() && bundle?.overlayInteractive && win.isVisible()) {
+      win.show()
+      win.focus()
+      if (process.platform === 'win32') {
+        const osb = hostCtx?.get('osBridge')
+        const hwnd = osb?.getWindowHandleString(win)
+        if (hwnd) osb?.focusWindow(hwnd)
+      }
+      if (!win.webContents.isDestroyed()) win.webContents.focus()
+      return
+    }
+  }
+  toggleOverlayView('agent')
+}
+
 function enrichDeckStateWithGeometry(state: DeckState): DeckState {
   const bundle = shellBundles.get(state.displayId)
   const waDip = getWorkAreaDip(state.displayId)
@@ -3100,6 +3140,11 @@ async function bootHostKernel(): Promise<Context> {
   osBridge.registerHotkey('Alt+A', () => {
     toggleOverlayView('agent')
   })
+  if (process.platform !== 'win32') {
+    osBridge.registerHotkey('Super+S', () => {
+      switchToAgentChat()
+    })
+  }
 
   // 挂载官方内置宿主插件（llm-router、agent、wm、switcher、clock-note、tier2-monitor）
   await registerBuiltinHostPlugins(ctx)
@@ -3179,6 +3224,8 @@ async function bootHostKernel(): Promise<Context> {
         } else if (ev.type === 'win-e') {
           toggleExplorerDeck()
         } else if (ev.type === 'win-s') {
+          switchToAgentChat()
+        } else if (ev.type === 'win-w') {
           wm?.deckToggleParkedFocus()
         } else if (ev.type === 'win-arrow') {
           if (isExplorerDeckOpen() && explorerWindow && !explorerWindow.isDestroyed()) {
@@ -3255,7 +3302,8 @@ async function bootHostKernel(): Promise<Context> {
         enableWinArrow: wmSvc?.getMode() === 'tiling' || wmSvc?.getMode() === 'agent-deck',
         enableWinE:
           hasAnyDeckDisplay() && isShellPluginEnabled('plugin-file-explorer'),
-        enableWinS: hasAnyDeckDisplay(),
+        enableWinS: true,
+        enableWinW: hasAnyDeckDisplay(),
       }
     )
   }

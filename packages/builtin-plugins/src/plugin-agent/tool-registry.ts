@@ -623,7 +623,7 @@ export function registerBuiltinDesktopTools(
     source: 'builtin',
     risk: 'mutate',
     description:
-      '调整智能优先模式翻页配置（pagerSide、peekWidthDip、maxVisibleStackDepth、activePageWidthRatio、expandedArrowBehavior、onNewWindowInHome、rememberLastPage、showDeckHud）',
+      '调整智能优先模式翻页配置（pagerSide、peekWidthDip、maxVisibleStackDepth、activePageWidthRatio、expandedArrowBehavior、onNewWindowInHome、rememberLastPage、showDeckHud、deckHudSize）',
     inputSchema: {
       type: 'object',
       properties: {
@@ -637,6 +637,7 @@ export function registerBuiltinDesktopTools(
         onNewWindowInHome: { type: 'string', enum: ['enter-deck', 'enter-expanded', 'stay-home'] },
         rememberLastPage: { type: 'boolean' },
         showDeckHud: { type: 'boolean' },
+        deckHudSize: { type: 'number' },
       },
     },
     execute: async (input) => requireWm().updateDeckConfig(input),

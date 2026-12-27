@@ -1,6 +1,6 @@
 import React from 'react'
-import { Bot, ChevronLeft, ChevronRight, Layers, Search } from 'lucide-react'
-import { getDeckDirections, type DeckState } from '@superagent/shared'
+import { Bot, ChevronLeft, ChevronRight, FolderOpen, Layers, Search, Settings } from 'lucide-react'
+import { getDeckDirections, getDeckHudMetrics, type DeckState } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
 export interface DeckHudOverlayProps {
@@ -10,11 +10,15 @@ export interface DeckHudOverlayProps {
   onJumpToPage: (hwnd: string) => void
   onOpenLauncher: () => void
   onToggleParkedFocus?: () => void
+  onOpenSettings?: () => void
+  onToggleExplorer?: () => void
+  showExplorerButton?: boolean
+  explorerOpen?: boolean
 }
 
 /**
  * 渲染在 DesktopApp 未被遮挡舞台底部的交互式 Deck 底栏 HUD
- * （处于 `deck` 阶段时，`showDeckHud` 会在 `stagePx` 底部预留 44px）。
+ * （处于 `deck` 阶段时，`showDeckHud` 会在 `stagePx` 底部按 `deckHudSize` 预留空间，默认 `48px` 栏高预留 `64px`）。
  */
 export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   deckState,
@@ -23,16 +27,25 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   onJumpToPage,
   onOpenLauncher,
   onToggleParkedFocus,
+  onOpenSettings,
+  onToggleExplorer,
+  showExplorerButton = false,
+  explorerOpen = false,
 }) => {
   const { l } = useI18n()
   const { enterDir, returnDir } = getDeckDirections(deckState.pagerSide)
+  const hud = getDeckHudMetrics(deckState.deckHudSize)
   const isRight = deckState.pagerSide === 'right'
   const peekOffset = deckState.hasHome ? deckState.peekWidthDip : 0
   const enterLabel = enterDir === 'r' ? 'Win+→' : 'Win+←'
   const returnLabel = returnDir === 'l' ? 'Win+←' : 'Win+→'
+  const minimizedPages = deckState.minimizedPages ?? []
+  const hasPinnedButtons = Boolean(onOpenSettings || (showExplorerButton && onToggleExplorer))
 
   if (!deckState.active || deckState.phase !== 'deck') return null
-  if (!deckState.hasHome && deckState.pages.length === 0) return null
+  if (!deckState.hasHome && deckState.pages.length === 0 && minimizedPages.length === 0 && !hasPinnedButtons) {
+    return null
+  }
 
   const offsetStyle: React.CSSProperties = isRight
     ? { left: `${peekOffset}px`, right: 0 }
@@ -42,8 +55,8 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
     <>
       {deckState.pages.length === 0 && (
         <div
-          className="fixed top-10 bottom-12 flex items-center justify-center pointer-events-none"
-          style={{ ...offsetStyle, zIndex: 25 }}
+          className="fixed top-10 flex items-center justify-center pointer-events-none"
+          style={{ ...offsetStyle, bottom: `${hud.reservedBottomDip + 8}px`, zIndex: 25 }}
         >
           <div
             className="desk-material-strong pointer-events-auto px-6 py-5 rounded-2xl flex flex-col items-center gap-3 text-center max-w-[380px]"
@@ -78,43 +91,131 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
 
       {deckState.showDeckHud && (
         <div
-          className="fixed bottom-1.5 h-9 flex items-center justify-center pointer-events-none"
-          style={{ ...offsetStyle, zIndex: 40 }}
+          data-deck-hud-size={hud.size}
+          className="fixed flex items-center justify-center pointer-events-none"
+          style={{
+            ...offsetStyle,
+            bottom: `${hud.bottomOffsetDip}px`,
+            height: `${hud.barHeightDip + 4}px`,
+            zIndex: 40,
+          }}
         >
           <div
-            className="desk-material-strong pointer-events-auto h-8 px-2 rounded-full flex items-center gap-1.5 max-w-[92%] overflow-hidden text-[11.5px]"
+            className="desk-material-strong pointer-events-auto rounded-full flex items-center max-w-[94%] overflow-hidden"
+            style={{
+              height: `${hud.barHeightDip}px`,
+              paddingLeft: `${hud.barPaddingXDip}px`,
+              paddingRight: `${hud.barPaddingXDip}px`,
+              gap: `${hud.gapDip}px`,
+              fontSize: `${hud.fontSizePx}px`,
+            }}
             onMouseDown={(e) => e.preventDefault()}
           >
+            {hasPinnedButtons && (
+              <>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    data-deck-hud-pinned="settings"
+                    onClick={onOpenSettings}
+                    className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill shrink-0 flex items-center gap-1.5 cursor-pointer"
+                    style={{
+                      height: `${hud.itemHeightDip}px`,
+                      paddingLeft: `${hud.itemPaddingXDip}px`,
+                      paddingRight: `${hud.itemPaddingXDip}px`,
+                      fontSize: `${hud.fontSizePx}px`,
+                    }}
+                    title={l('设置（外观 / 语言 / 提供商 / 本地智能体）', 'Settings (Appearance / Language / Providers / Local Agents)')}
+                  >
+                    <Settings size={hud.homeIconSize} />
+                    <span>{l('设置', 'Settings')}</span>
+                  </button>
+                )}
+
+                {showExplorerButton && onToggleExplorer && (
+                  <button
+                    type="button"
+                    data-deck-hud-pinned="files"
+                    data-on={explorerOpen}
+                    onClick={onToggleExplorer}
+                    className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill shrink-0 flex items-center gap-1.5 cursor-pointer"
+                    style={{
+                      height: `${hud.itemHeightDip}px`,
+                      paddingLeft: `${hud.itemPaddingXDip}px`,
+                      paddingRight: `${hud.itemPaddingXDip}px`,
+                      fontSize: `${hud.fontSizePx}px`,
+                    }}
+                    title={
+                      explorerOpen
+                        ? l('关闭独立文件浏览器牌堆 (Win + E)', 'Close File Explorer deck (Win + E)')
+                        : l('打开独立文件浏览器牌堆 (Win + E)', 'Open File Explorer deck (Win + E)')
+                    }
+                  >
+                    <FolderOpen
+                      size={hud.homeIconSize}
+                      style={{ color: explorerOpen ? 'var(--desk-accent)' : undefined }}
+                    />
+                    <span>{l('文件', 'Files')}</span>
+                  </button>
+                )}
+
+                <span
+                  data-deck-hud-pinned-separator="true"
+                  className="w-px shrink-0"
+                  style={{
+                    height: `${hud.separatorHeightDip}px`,
+                    background: 'var(--desk-separator)',
+                  }}
+                />
+              </>
+            )}
+
             {deckState.hasHome && (
               <>
                 <button
                   onClick={onFocusHome}
-                  className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill h-6 px-2 text-[11px] shrink-0"
+                  className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill shrink-0 flex items-center gap-1.5 cursor-pointer"
+                  style={{
+                    height: `${hud.itemHeightDip}px`,
+                    paddingLeft: `${hud.itemPaddingXDip}px`,
+                    paddingRight: `${hud.itemPaddingXDip}px`,
+                    fontSize: `${hud.fontSizePx}px`,
+                  }}
                   title={l('返回常驻智体主页 ({key})', 'Return to Agent Home ({key})', { key: returnLabel })}
                 >
-                  <Bot size={12} style={{ color: 'var(--desk-accent)' }} />
+                  <Bot size={hud.homeIconSize} style={{ color: 'var(--desk-accent)' }} />
                   <span>{l('主页', 'Home')}</span>
                 </button>
 
-                <span className="w-px h-3.5 shrink-0" style={{ background: 'var(--desk-separator)' }} />
+                <span
+                  className="w-px shrink-0"
+                  style={{
+                    height: `${hud.separatorHeightDip}px`,
+                    background: 'var(--desk-separator)',
+                  }}
+                />
               </>
             )}
 
             <button
               onClick={() => onNavigate('l')}
-              className="w-6 h-6 rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0"
+              className="rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0 transition-colors"
+              style={{ width: `${hud.itemHeightDip}px`, height: `${hud.itemHeightDip}px` }}
               title={l('向左翻页 (Win+←)', 'Previous page (Win+←)')}
               aria-label={l('向左翻页', 'Previous page')}
             >
-              <ChevronLeft size={13} />
+              <ChevronLeft size={hud.navIconSize} />
             </button>
 
-            <div className="flex items-center gap-1 min-w-0 overflow-x-auto">
+            <div
+              className="flex items-center min-w-0 overflow-x-auto"
+              style={{ gap: `${Math.max(4, Math.round(hud.gapDip * 0.75))}px` }}
+            >
               {deckState.pages.map((page, idx) => {
                 const isActive = idx === deckState.activeIndex
                 const shortTitle =
-                  page.title.length > 14
-                    ? `${page.title.slice(0, 13)}…`
+                  page.title.length > hud.maxTitleChars
+                    ? `${page.title.slice(0, hud.maxTitleChars - 1)}…`
                     : page.title || page.processName || l('页 {index}', 'Page {index}', { index: idx + 1 })
                 const monogram = (page.processName || page.title || `${idx + 1}`)
                   .trim()
@@ -125,19 +226,44 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                     key={page.hwnd}
                     type="button"
                     onClick={() => onJumpToPage(page.hwnd)}
-                    className="h-6 px-2 rounded-full flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                    className={`rounded-full flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition-colors ${
+                      isActive ? '' : 'hover:bg-[var(--desk-bg-hover)]'
+                    }`}
                     style={{
-                      background: isActive ? 'var(--desk-accent)' : 'transparent',
-                      color: isActive ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
+                      height: `${hud.itemHeightDip}px`,
+                      ...(isActive
+                        ? {
+                            paddingLeft: `${hud.itemPaddingXDip}px`,
+                            paddingRight: `${hud.itemPaddingXDip}px`,
+                            background: 'var(--desk-accent)',
+                            color: 'var(--desk-text-on-accent)',
+                          }
+                        : {
+                            width: `${hud.itemHeightDip}px`,
+                            color: 'var(--desk-text-secondary)',
+                          }),
                     }}
                     title={page.title}
                   >
                     {page.iconDataUrl ? (
-                      <img src={page.iconDataUrl} alt="" className="w-3.5 h-3.5 rounded-[3px] shrink-0" />
+                      <img
+                        src={page.iconDataUrl}
+                        alt=""
+                        className="shrink-0 object-contain"
+                        style={{
+                          width: `${hud.iconSizeDip}px`,
+                          height: `${hud.iconSizeDip}px`,
+                          borderRadius: `${hud.iconRadiusDip}px`,
+                        }}
+                      />
                     ) : (
                       <span
-                        className="w-3.5 h-3.5 rounded-[4px] flex items-center justify-center text-[9px] font-semibold shrink-0"
+                        className="flex items-center justify-center font-semibold shrink-0"
                         style={{
+                          width: `${hud.iconSizeDip}px`,
+                          height: `${hud.iconSizeDip}px`,
+                          borderRadius: `${hud.iconRadiusDip}px`,
+                          fontSize: `${hud.monogramFontSizePx}px`,
                           background: isActive
                             ? 'rgba(255, 255, 255, 0.22)'
                             : 'var(--desk-bg-control)',
@@ -149,7 +275,84 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                         {monogram}
                       </span>
                     )}
-                    {isActive && <span className="font-medium text-[11px]">{shortTitle}</span>}
+                    {isActive && (
+                      <span className="font-medium whitespace-nowrap" style={{ fontSize: `${hud.fontSizePx}px` }}>
+                        {shortTitle}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+
+              {deckState.pages.length > 0 && minimizedPages.length > 0 && (
+                <span
+                  data-deck-hud-minimized-separator="true"
+                  className="w-px shrink-0 mx-0.5"
+                  style={{
+                    height: `${hud.separatorHeightDip}px`,
+                    background: 'var(--desk-separator)',
+                  }}
+                />
+              )}
+
+              {minimizedPages.map((page, idx) => {
+                const title =
+                  page.title || page.processName || l('页 {index}', 'Page {index}', { index: idx + 1 })
+                const monogram = (page.processName || page.title || `${idx + 1}`)
+                  .trim()
+                  .slice(0, 1)
+                  .toUpperCase()
+                const label = l('{title}（已最小化 · 点击恢复）', '{title} (Minimized · click to restore)', {
+                  title,
+                })
+                return (
+                  <button
+                    key={`min-${page.hwnd}`}
+                    type="button"
+                    data-deck-hud-minimized-hwnd={page.hwnd}
+                    onClick={() => onJumpToPage(page.hwnd)}
+                    className="relative rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-all opacity-60 hover:opacity-100 hover:bg-[var(--desk-bg-hover)]"
+                    style={{
+                      width: `${hud.itemHeightDip}px`,
+                      height: `${hud.itemHeightDip}px`,
+                      color: 'var(--desk-text-secondary)',
+                    }}
+                    title={label}
+                    aria-label={label}
+                  >
+                    {page.iconDataUrl ? (
+                      <img
+                        src={page.iconDataUrl}
+                        alt=""
+                        className="shrink-0 object-contain"
+                        style={{
+                          width: `${hud.iconSizeDip}px`,
+                          height: `${hud.iconSizeDip}px`,
+                          borderRadius: `${hud.iconRadiusDip}px`,
+                        }}
+                      />
+                    ) : (
+                      <span
+                        className="flex items-center justify-center font-semibold shrink-0"
+                        style={{
+                          width: `${hud.iconSizeDip}px`,
+                          height: `${hud.iconSizeDip}px`,
+                          borderRadius: `${hud.iconRadiusDip}px`,
+                          fontSize: `${hud.monogramFontSizePx}px`,
+                          background: 'var(--desk-bg-control)',
+                          color: 'var(--desk-text-primary)',
+                        }}
+                      >
+                        {monogram}
+                      </span>
+                    )}
+                    <span
+                      className="absolute bottom-[3px] left-1/2 -translate-x-1/2 h-[2px] rounded-full"
+                      style={{
+                        width: `${Math.max(8, Math.round(hud.iconSizeDip * 0.45))}px`,
+                        background: 'var(--desk-text-secondary)',
+                      }}
+                    />
                   </button>
                 )
               })}
@@ -157,17 +360,18 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
 
             <button
               onClick={() => onNavigate('r')}
-              className="w-6 h-6 rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0"
+              className="rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0 transition-colors"
+              style={{ width: `${hud.itemHeightDip}px`, height: `${hud.itemHeightDip}px` }}
               title={l('向右翻页 (Win+→)', 'Next page (Win+→)')}
               aria-label={l('向右翻页', 'Next page')}
             >
-              <ChevronRight size={13} />
+              <ChevronRight size={hud.navIconSize} />
             </button>
 
             {deckState.pages.length > 0 && (
               <span
-                className="text-[10.5px] tabular-nums px-1 shrink-0"
-                style={{ color: 'var(--desk-text-secondary)' }}
+                className="tabular-nums px-1 shrink-0"
+                style={{ fontSize: `${hud.metaFontSizePx}px`, color: 'var(--desk-text-secondary)' }}
               >
                 {deckState.activeIndex + 1}/{deckState.pages.length}
               </span>
@@ -175,12 +379,22 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
 
             {(deckState.parkedWindows?.length ?? 0) > 0 && (
               <>
-                <span className="w-px h-3.5 shrink-0" style={{ background: 'var(--desk-separator)' }} />
+                <span
+                  className="w-px shrink-0"
+                  style={{
+                    height: `${hud.separatorHeightDip}px`,
+                    background: 'var(--desk-separator)',
+                  }}
+                />
                 <button
                   type="button"
                   onClick={onToggleParkedFocus}
-                  className="h-6 px-2 rounded-full flex items-center gap-1 text-[10.5px] font-medium shrink-0 cursor-pointer"
+                  className="rounded-full flex items-center gap-1.5 font-medium shrink-0 cursor-pointer"
                   style={{
+                    height: `${hud.itemHeightDip}px`,
+                    paddingLeft: `${hud.itemPaddingXDip}px`,
+                    paddingRight: `${hud.itemPaddingXDip}px`,
+                    fontSize: `${hud.metaFontSizePx}px`,
                     background: deckState.parkedFocusHwnd
                       ? 'rgba(96, 165, 250, 0.24)'
                       : 'var(--desk-bg-control)',
@@ -189,15 +403,21 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                       ? '1px solid #60a5fa'
                       : '1px solid var(--desk-border)',
                   }}
-                  title={l('聚焦右上角挂起窗口 (Win+S)', 'Focus top-right parked window (Win+S)')}
+                  title={l('聚焦右上角挂起窗口 (Win+W)', 'Focus top-right parked window (Win+W)')}
                 >
                   <span>{l('挂起 {count}', 'Parked {count}', { count: deckState.parkedWindows!.length })}</span>
-                  <span className="opacity-75">Win+S</span>
+                  <span className="opacity-75">Win+W</span>
                 </button>
               </>
             )}
 
-            <span className="hidden md:inline text-[10px] px-1 shrink-0" style={{ color: 'var(--desk-text-secondary)' }}>
+            <span
+              className="hidden md:inline px-1 shrink-0 whitespace-nowrap"
+              style={{
+                fontSize: `${Math.max(10, hud.metaFontSizePx - 0.5)}px`,
+                color: 'var(--desk-text-secondary)',
+              }}
+            >
               {l('{key} 翻页 · Win+↑ 放大/挂起', '{key} Page · Win+↑ Expand/Park', { key: enterLabel })}
             </span>
           </div>

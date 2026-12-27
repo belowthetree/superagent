@@ -212,6 +212,12 @@ export class AgentSessionStore {
       ...(detail.sessionKind ? { sessionKind: detail.sessionKind } : {}),
       ...(detail.routerId ? { routerId: detail.routerId } : {}),
       ...(detail.parentRouterId ? { parentRouterId: detail.parentRouterId } : {}),
+      ...(detail.subagentId ? { subagentId: detail.subagentId } : {}),
+      ...(detail.subagentName ? { subagentName: detail.subagentName } : {}),
+      ...(detail.providerKind ? { providerKind: detail.providerKind } : {}),
+      ...(detail.providerId ? { providerId: detail.providerId } : {}),
+      ...(detail.modelId ? { modelId: detail.modelId } : {}),
+      ...(detail.reasoningEffort ? { reasoningEffort: detail.reasoningEffort } : {}),
       ...(detail.tags && detail.tags.length > 0 ? { tags: detail.tags } : {}),
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
@@ -261,6 +267,12 @@ export class AgentSessionStore {
     sessionKind?: 'worker' | 'router'
     routerId?: string
     parentRouterId?: string
+    subagentId?: string
+    subagentName?: string
+    providerKind?: 'llm' | 'acp'
+    providerId?: string
+    modelId?: string
+    reasoningEffort?: string
     tags?: string[]
   }): Promise<AgentSessionDetail> {
     return this.enqueue(async () => {
@@ -278,6 +290,12 @@ export class AgentSessionStore {
         ...(opts?.sessionKind ? { sessionKind: opts.sessionKind } : {}),
         ...(opts?.routerId ? { routerId: opts.routerId } : {}),
         ...(opts?.parentRouterId ? { parentRouterId: opts.parentRouterId } : {}),
+        ...(opts?.subagentId ? { subagentId: opts.subagentId } : {}),
+        ...(opts?.subagentName ? { subagentName: opts.subagentName } : {}),
+        ...(opts?.providerKind ? { providerKind: opts.providerKind } : {}),
+        ...(opts?.providerId ? { providerId: opts.providerId } : {}),
+        ...(opts?.modelId ? { modelId: opts.modelId } : {}),
+        ...(opts?.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
         ...(tags && tags.length > 0 ? { tags } : {}),
         createdAt: now,
         updatedAt: now,

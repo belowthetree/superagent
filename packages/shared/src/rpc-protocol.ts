@@ -266,7 +266,6 @@ export type LlmApiProtocol =
   | 'google-generative-ai'
 
 export type LlmProviderType =
-  | 'mock-demo'
   | 'deepseek'
   | 'openai'
   | 'anthropic'
@@ -282,7 +281,7 @@ export interface LlmModelDescriptor {
 }
 
 export interface LlmProviderPreset {
-  id: Exclude<LlmProviderType, 'mock-demo' | 'custom'>
+  id: Exclude<LlmProviderType, 'custom'>
   label: string
   api: LlmApiProtocol
   baseUrl: string

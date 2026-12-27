@@ -7,7 +7,7 @@ const CLIENT_SLASH_COMMAND_DESCRIPTIONS_EN: Readonly<Record<string, string>> = {
   memory: 'Toggle the long-term memory sidebar',
   tools: 'Open tool control and external MCP settings',
   usage: 'Open usage and quota monitoring',
-  settings: 'Open the Agent Settings window',
+  settings: 'Open the Settings window',
   policy: 'Switch tool approval policy',
   help: 'Show all available slash commands',
 }
@@ -67,7 +67,7 @@ export const CLIENT_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
   },
   {
     name: 'settings',
-    description: '打开独立智体设置窗口',
+    description: '打开独立设置窗口',
     source: 'client',
     kind: 'command',
     execution: 'immediate',

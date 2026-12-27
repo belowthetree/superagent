@@ -113,7 +113,7 @@ export interface LlmServiceContract {
     signal?: AbortSignal
   ): Promise<LlmChatStreamResult>
   listProviders(): LlmProviderConfig[]
-  getActiveProvider(): LlmProviderConfig
+  getActiveProvider(): LlmProviderConfig | null
   setActiveProvider(id: string): Promise<LlmProviderConfig>
   upsertProvider(cfg: Omit<LlmProviderConfig, 'hasApiKey'>): Promise<LlmProviderConfig>
   deleteProvider(id: string): Promise<boolean>
@@ -284,6 +284,12 @@ export interface AgentServiceContract {
     sessionKind?: 'worker' | 'router'
     routerId?: string
     parentRouterId?: string
+    subagentId?: string
+    subagentName?: string
+    providerKind?: 'llm' | 'acp'
+    providerId?: string
+    modelId?: string
+    reasoningEffort?: string
     tags?: string[]
   }): Promise<AgentSessionDetail>
   renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null>
@@ -766,7 +772,7 @@ declare module '@deepseek-ai/cordis' {
     'bus:message': (topic: string, payload: unknown, sourcePluginId: string) => void
     'sandbox:status-changed': (pluginId: string) => void
     'host:rebooted': () => void
-    'llm:provider-changed': (provider: LlmProviderConfig) => void
+    'llm:provider-changed': (provider: LlmProviderConfig | null) => void
     'agent:event': (event: AgentEvent) => void
     'agent:status': (status: AgentStatusSummary) => void
     'agent:memories-updated': (entries: AgentMemoryEntry[]) => void

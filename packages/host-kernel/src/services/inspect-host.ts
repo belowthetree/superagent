@@ -151,11 +151,7 @@ export class InspectHostService extends Service {
     )
 
     const llm = this.ownerCtx.get('llm')
-    const activeLlm = llm?.getActiveProvider() ?? {
-      id: 'mock-demo',
-      provider: 'mock-demo' as const,
-      model: 'superagent-demo-v1',
-    }
+    const activeLlm = llm?.getActiveProvider() ?? null
 
     return {
       ts: Date.now(),
@@ -174,9 +170,9 @@ export class InspectHostService extends Service {
       })),
       sdkDts: PLUGIN_SDK_DTS,
       llmProvider: {
-        id: activeLlm.id,
-        provider: activeLlm.provider,
-        model: activeLlm.model,
+        id: activeLlm?.id ?? '',
+        provider: activeLlm?.provider ?? 'custom',
+        model: activeLlm?.model ?? '',
       },
     }
   }

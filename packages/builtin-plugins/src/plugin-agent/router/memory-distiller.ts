@@ -89,7 +89,6 @@ export function isLocalEndpoint(baseUrl?: string): boolean {
 
 export function isUsableDistillProvider(p?: LlmProviderConfig | null): p is LlmProviderConfig {
   if (!p) return false
-  if (p.id === 'mock-demo' || p.provider === 'mock-demo') return false
   if (p.enabled === false) return false
   return Boolean(p.hasApiKey || isLocalEndpoint(p.baseUrl))
 }

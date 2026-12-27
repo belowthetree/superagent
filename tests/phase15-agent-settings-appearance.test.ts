@@ -193,7 +193,7 @@ describe('Phase 15: Standalone Agent Settings Window & Appearance Settings', () 
       })
     )
 
-    expect(html).toContain('aria-label="智体设置"')
+    expect(html).toContain('aria-label="设置"')
     expect(html).not.toContain('窗口与翻页')
     expect(html).not.toContain('审批与 MCP')
     expect(html).not.toContain('实时效果预览')

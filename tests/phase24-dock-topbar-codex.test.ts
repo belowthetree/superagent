@@ -1,0 +1,482 @@
+import React from 'react'
+import fsp from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import {
+  ConfigPatchService,
+  InspectHostService,
+  IpcGatewayService,
+  JitCompilerService,
+  PluginProtocolService,
+  SandboxHostService,
+  type HostRuntimeDeps,
+} from '@superagent/host-kernel'
+import {
+  AgentService,
+  LlmRouterService,
+  type CodexConnectionHandlers,
+  type CodexConnectionLike,
+} from '@superagent/builtin-plugins/host'
+import {
+  DEFAULT_AGENT_CONFIG,
+  DEFAULT_DECK_CONFIG,
+  type AgentEvent,
+  type DeckState,
+} from '@superagent/shared'
+
+const tempDirs: string[] = []
+const activeContexts: Context[] = []
+
+afterEach(async () => {
+  while (activeContexts.length > 0) {
+    const ctx = activeContexts.pop()!
+    await ctx.fiber.dispose().catch(() => undefined)
+  }
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!
+    await fsp.rm(d, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+async function createHostEnv() {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p24-'))
+  tempDirs.push(dir)
+  const userdataDir = path.join(dir, 'userdata')
+  const sharedRuntimeDir = path.join(dir, 'shared-runtime')
+  await fsp.mkdir(sharedRuntimeDir, { recursive: true })
+
+  const ctx = new Context()
+  activeContexts.push(ctx)
+  const deps: HostRuntimeDeps = {
+    userdataDir,
+    repoRoot: dir,
+    sharedRuntimeDir,
+    autoGrantPermissions: true,
+    listDisplays: () => [],
+  }
+  ctx.provide('hostDeps', deps)
+  new IpcGatewayService(ctx)
+  const configPatch = new ConfigPatchService(ctx)
+  new PluginProtocolService(ctx)
+  new JitCompilerService(ctx)
+  new SandboxHostService(ctx)
+  new InspectHostService(ctx)
+  const llm = new LlmRouterService(ctx)
+  const agent = new AgentService(ctx)
+  return { dir, userdataDir, ctx, configPatch, llm, agent }
+}
+
+function waitForRunEnd(ctx: Context, runId: string, timeoutMs = 8000): Promise<AgentEvent[]> {
+  return new Promise((resolve, reject) => {
+    const events: AgentEvent[] = []
+    const timer = setTimeout(() => {
+      off()
+      reject(new Error(`Timed out waiting for run ${runId}`))
+    }, timeoutMs)
+    const off = ctx.on('agent:event', (ev) => {
+      if (ev.runId !== runId) return
+      events.push(ev)
+      if (ev.type === 'run-done' || ev.type === 'run-error' || ev.type === 'run-cancelled') {
+        clearTimeout(timer)
+        off()
+        resolve(events)
+      }
+    })
+  })
+}
+
+describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-demo removal', () => {
+  it('removes Windows, Agent, Agent Settings, and Files buttons from StatusBarPlugin (full & minimal)', async () => {
+    const statusModPath = '../packages/builtin-plugins/src/plugin-statusbar/StatusBarPlugin.tsx'
+    const i18nModPath = '../packages/builtin-plugins/src/i18n.tsx'
+    const { StatusBarPlugin } = (await import(statusModPath)) as {
+      StatusBarPlugin: React.FC<Record<string, unknown>>
+    }
+    const { I18nProvider } = (await import(i18nModPath)) as {
+      I18nProvider: React.FC<{ locale?: string; children?: React.ReactNode }>
+    }
+
+    const baseProps = {
+      editMode: false,
+      tilingActive: false,
+      showExplorerButton: true,
+      explorerOpen: false,
+      themePreset: 'neumorph-light',
+      attachStatus: { supported: true, attached: true, mode: 'bottom-lock', message: 'ok' },
+      activeLlm: null,
+      agentStatus: { runningCount: 1, waitingApprovalCount: 2, activeRuns: [] },
+      brokenCount: 0,
+      pluginCount: 3,
+      onOpenLauncher: () => undefined,
+      onToggleEditMode: () => undefined,
+      onCycleTheme: () => undefined,
+      onToggleAttachDesktop: () => undefined,
+      onOpenHealth: () => undefined,
+      onRebootHost: () => undefined,
+    }
+
+    const fullHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(StatusBarPlugin, { ...baseProps, variant: 'full' })
+      )
+    )
+    expect(fullHtml).toContain('搜索')
+    expect(fullHtml).toContain('编辑桌面')
+    expect(fullHtml).not.toContain('窗口切换器')
+    expect(fullHtml).not.toContain('>窗口<')
+    expect(fullHtml).not.toContain('>智体<')
+    expect(fullHtml).not.toContain('智体设置')
+    expect(fullHtml).not.toContain('>文件<')
+
+    const minHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(StatusBarPlugin, { ...baseProps, variant: 'minimal' })
+      )
+    )
+    expect(minHtml).toContain('搜索')
+    expect(minHtml).not.toContain('>智体<')
+  })
+
+  it('places Settings and Files buttons at the far left of DeckHudOverlay separated by a vertical divider', async () => {
+    const hudPath = '../packages/builtin-plugins/src/plugin-deck-hud/DeckHudOverlay.tsx'
+    const i18nModPath = '../packages/builtin-plugins/src/i18n.tsx'
+    const { DeckHudOverlay } = (await import(hudPath)) as {
+      DeckHudOverlay: React.FC<{
+        deckState: DeckState
+        onFocusHome: () => void
+        onNavigate: (dir: 'l' | 'r') => void
+        onJumpToPage: (hwnd: string) => void
+        onOpenLauncher: () => void
+        onOpenSettings?: () => void
+        onToggleExplorer?: () => void
+        showExplorerButton?: boolean
+        explorerOpen?: boolean
+      }>
+    }
+    const { I18nProvider } = (await import(i18nModPath)) as {
+      I18nProvider: React.FC<{ locale?: string; children?: React.ReactNode }>
+    }
+
+    const deckState: DeckState = {
+      displayId: 'primary',
+      active: true,
+      phase: 'deck',
+      pagerSide: DEFAULT_DECK_CONFIG.pagerSide,
+      peekWidthDip: DEFAULT_DECK_CONFIG.peekWidthDip,
+      hasHome: true,
+      pages: [{ hwnd: '10', title: 'Editor', processName: 'code' }],
+      activeIndex: 0,
+      activeHwnd: '10',
+      showDeckHud: true,
+      deckHudSize: 48,
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(DeckHudOverlay, {
+          deckState,
+          onFocusHome: () => undefined,
+          onNavigate: () => undefined,
+          onJumpToPage: () => undefined,
+          onOpenLauncher: () => undefined,
+          onOpenSettings: () => undefined,
+          onToggleExplorer: () => undefined,
+          showExplorerButton: true,
+          explorerOpen: false,
+        })
+      )
+    )
+    const settingsIdx = html.indexOf('data-deck-hud-pinned="settings"')
+    const filesIdx = html.indexOf('data-deck-hud-pinned="files"')
+    const sepIdx = html.indexOf('data-deck-hud-pinned-separator="true"')
+    const homeIdx = html.indexOf('>主页<')
+    const pageIdx = html.indexOf('title="Editor"')
+    expect(settingsIdx).toBeGreaterThan(-1)
+    expect(filesIdx).toBeGreaterThan(settingsIdx)
+    expect(sepIdx).toBeGreaterThan(filesIdx)
+    expect(homeIdx).toBeGreaterThan(sepIdx)
+    expect(pageIdx).toBeGreaterThan(homeIdx)
+    expect(html).toContain('>设置<')
+    expect(html).toContain('>文件<')
+  })
+
+  it('strips legacy mock-demo from configPatch, auto-activates first added provider, and falls back to null on delete', async () => {
+    const { configPatch, llm } = await createHostEnv()
+    await configPatch.applyPatch((p) => {
+      p.activeLlmProvider = 'mock-demo'
+      p.llmProviders = {
+        'mock-demo': {
+          id: 'mock-demo',
+          provider: 'mock-demo' as unknown as 'custom',
+          label: '内置离线演示 AI（免 Key）',
+          baseUrl: 'mock://local',
+          model: 'superagent-demo-v1',
+          enabled: true,
+        },
+      }
+      p.agent = {
+        ...p.agent,
+        agents: {
+          ...(p.agent?.agents ?? {}),
+          searchAgent: {
+            providerKind: 'llm',
+            providerId: 'mock-demo',
+            modelId: 'superagent-demo-v1',
+          },
+        },
+      }
+      return p
+    })
+
+    const merged = await configPatch.getMerged()
+    expect(merged.llmProviders['mock-demo']).toBeUndefined()
+    expect(merged.activeLlmProvider).toBe('')
+    expect(merged.agent.agents.searchAgent?.providerId).toBe('')
+
+    expect(llm.listProviders()).toEqual([])
+    expect(llm.getActiveProvider()).toBeNull()
+
+    const added = await llm.upsertProvider({
+      id: 'openai-main',
+      provider: 'openai',
+      api: 'openai-responses',
+      label: 'OpenAI',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-test',
+    })
+    expect(added.id).toBe('openai-main')
+    expect(llm.getActiveProvider()?.id).toBe('openai-main')
+
+    await llm.deleteProvider('openai-main')
+    expect(llm.getActiveProvider()).toBeNull()
+  })
+
+  it('renders built-in Codex runtime and omits mock-demo in AgentSettingsPanel providers tab', async () => {
+    const settingsPath = '../packages/builtin-plugins/src/plugin-agent/AgentSettingsPanel.tsx'
+    const i18nModPath = '../packages/builtin-plugins/src/i18n.tsx'
+    const { AgentSettingsPanel } = (await import(settingsPath)) as {
+      AgentSettingsPanel: React.FC<{
+        rpc: {
+          invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
+          on<T = unknown>(event: string, handler: (payload: T) => void): () => void
+        }
+        initialTab?: string
+        initialAgentConfig?: typeof DEFAULT_AGENT_CONFIG
+        onClose: () => void
+      }>
+    }
+    const { I18nProvider } = (await import(i18nModPath)) as {
+      I18nProvider: React.FC<{ locale?: string; children?: React.ReactNode }>
+    }
+
+    const mockRpc = {
+      invoke: async <T = unknown>() => null as T,
+      on: () => () => undefined,
+    }
+    const html = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(AgentSettingsPanel, {
+          rpc: mockRpc,
+          initialTab: 'providers',
+          initialAgentConfig: DEFAULT_AGENT_CONFIG,
+          onClose: () => undefined,
+        })
+      )
+    )
+    expect(html).toContain('Codex')
+    expect(html).toContain('Codex 本地智能体')
+    expect(html).toContain('codex app-server')
+    expect(html).not.toContain('内置离线演示')
+    expect(html).not.toContain('mock-demo')
+  })
+
+  it('supports Codex app-server testConnection, paginated model/list, streaming turn, MCP injection, approval bridge, and cancel', async () => {
+    const { ctx, agent } = await createHostEnv()
+    const requests: Array<{ method: string; params: unknown }> = []
+    const notified: string[] = []
+    let capturedHandlers: CodexConnectionHandlers | null = null
+    const closeSpy = vi.fn()
+
+    agent.setCodexConnectionFactoryForTesting(async (_id, _cfg, handlers) => {
+      capturedHandlers = handlers
+      const conn: CodexConnectionLike = {
+        pid: 4321,
+        request: async <T = unknown>(method: string, params?: unknown): Promise<T> => {
+          requests.push({ method, params })
+          if (method === 'initialize') {
+            return { userAgent: 'codex-cli 0.147.0' } as T
+          }
+          if (method === 'model/list') {
+            const p = (params ?? {}) as { cursor?: string }
+            if (!p.cursor) {
+              return {
+                data: [
+                  {
+                    id: 'gpt-5-codex',
+                    displayName: 'GPT-5 Codex',
+                    isDefault: true,
+                    defaultReasoningEffort: 'medium',
+                    supportedReasoningEfforts: [
+                      { reasoningEffort: 'low' },
+                      { reasoningEffort: 'medium' },
+                      { reasoningEffort: 'high' },
+                    ],
+                  },
+                ],
+                nextCursor: 'page-2',
+              } as T
+            }
+            return {
+              data: [
+                {
+                  id: 'gpt-5-mini',
+                  displayName: 'GPT-5 Mini',
+                  defaultReasoningEffort: 'low',
+                  supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+                },
+              ],
+            } as T
+          }
+          if (method === 'thread/start') {
+            return { thread: { id: 'thr-1' } } as T
+          }
+          if (method === 'turn/start') {
+            queueMicrotask(() => {
+              void (async () => {
+                handlers.onNotification('item/reasoning/summaryTextDelta', {
+                  threadId: 'thr-1',
+                  delta: 'thinking...',
+                })
+                handlers.onNotification('item/started', {
+                  threadId: 'thr-1',
+                  item: { id: 'cmd-1', type: 'commandExecution', command: 'echo hi' },
+                })
+                const approval = await handlers.onRequest(
+                  'item/commandExecution/requestApproval',
+                  {
+                    threadId: 'thr-1',
+                    turnId: 'turn-1',
+                    itemId: 'cmd-1',
+                    command: 'echo hi',
+                  },
+                  99
+                )
+                expect(approval).toEqual({ decision: 'acceptForSession' })
+                handlers.onNotification('item/completed', {
+                  threadId: 'thr-1',
+                  item: {
+                    id: 'cmd-1',
+                    type: 'commandExecution',
+                    command: 'echo hi',
+                    aggregatedOutput: 'hi\n',
+                    status: 'completed',
+                  },
+                })
+                handlers.onNotification('item/agentMessage/delta', {
+                  threadId: 'thr-1',
+                  delta: 'Done from Codex',
+                })
+                handlers.onNotification('thread/tokenUsage/updated', {
+                  threadId: 'thr-1',
+                  tokenUsage: {
+                    last: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+                    modelContextWindow: 200000,
+                  },
+                })
+                handlers.onNotification('turn/completed', {
+                  threadId: 'thr-1',
+                  turn: { id: 'turn-1', status: 'completed' },
+                })
+              })()
+            })
+            return { turn: { id: 'turn-1' } } as T
+          }
+          if (method === 'turn/interrupt') {
+            return {} as T
+          }
+          return {} as T
+        },
+        notify: (method) => {
+          notified.push(method)
+        },
+        close: closeSpy,
+      }
+      return conn
+    })
+
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...DEFAULT_AGENT_CONFIG.externalRuntimes,
+        codex: {
+          ...DEFAULT_AGENT_CONFIG.externalRuntimes.codex,
+          enabled: true,
+        },
+      },
+    })
+
+    const testRes = await agent.testAcpRuntime('codex')
+    expect(testRes).toEqual({ ok: true, agentName: 'codex-cli 0.147.0' })
+    expect(closeSpy).toHaveBeenCalled()
+
+    const models = await agent.listModelsForProvider('acp', 'codex', { modelId: 'gpt-5-codex' })
+    expect(models.models.map((m) => m.id)).toEqual(['gpt-5-codex', 'gpt-5-mini'])
+    expect(models.reasoningOptions?.map((o) => o.id)).toEqual(['low', 'medium', 'high'])
+    expect(models.currentModel).toBe('gpt-5-codex')
+
+    const miniModels = await agent.listModelsForProvider('acp', 'codex', { modelId: 'gpt-5-mini' })
+    expect(miniModels.reasoningOptions?.map((o) => o.id)).toEqual(['low'])
+
+    const approvalSeen = new Promise<void>((resolve) => {
+      const off = ctx.on('agent:event', (ev) => {
+        if (ev.type === 'approval-required') {
+          off()
+          agent.respondApproval(ev.approval.approvalId, 'allow-session')
+          resolve()
+        }
+      })
+    })
+
+    const sent = await agent.sendMessage({
+      runtimeId: 'codex',
+      model: 'gpt-5-codex',
+      reasoningEffort: 'high',
+      prompt: 'say hi',
+    })
+    const eventsPromise = waitForRunEnd(ctx, sent.runId)
+    await approvalSeen
+    const events = await eventsPromise
+
+    expect(notified).toContain('initialized')
+    const threadStartReq = requests.find((r) => r.method === 'thread/start')
+    expect(threadStartReq?.params).toMatchObject({ model: 'gpt-5-codex' })
+    const startCfg = (threadStartReq?.params as { config?: Record<string, unknown> })?.config
+    expect(startCfg && Object.keys(startCfg).some((k) => k.startsWith('mcp_servers.'))).toBe(true)
+
+    const turnStartReq = requests.find((r) => r.method === 'turn/start')
+    expect(turnStartReq?.params).toMatchObject({
+      threadId: 'thr-1',
+      model: 'gpt-5-codex',
+      effort: 'high',
+    })
+    expect(events.some((e) => e.type === 'reasoning-delta' && e.delta === 'thinking...')).toBe(true)
+    expect(events.some((e) => e.type === 'text-delta' && e.delta === 'Done from Codex')).toBe(true)
+    expect(events.some((e) => e.type === 'tool-call' && e.toolCall.name === 'shell')).toBe(true)
+    expect(events.some((e) => e.type === 'tool-result' && e.ok === true)).toBe(true)
+    const usageEv = events.find((e) => e.type === 'usage-updated')
+    expect(usageEv?.type === 'usage-updated' ? usageEv.usage.totalTokens : undefined).toBe(20)
+    expect(events.some((e) => e.type === 'run-done')).toBe(true)
+    expect(capturedHandlers).not.toBeNull()
+  })
+})

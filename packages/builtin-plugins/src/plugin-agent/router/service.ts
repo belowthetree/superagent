@@ -1205,11 +1205,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
     }
 
-    // 4) 兜底：优先选择非 mock-demo 且已启用的全局活跃/可用 LLM 提供商
+    // 4) 兜底：优先选择已启用的全局活跃/可用 LLM 提供商
     const llm = this.ownerCtx.get('llm')
     if (llm) {
       const active = llm.getActiveProvider()
-      if (active && active.id !== 'mock-demo' && active.enabled !== false) {
+      if (active && active.enabled !== false) {
         return {
           runtimeId: 'builtin',
           providerId: active.id,
@@ -1219,7 +1219,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
       const firstEnabled = llm
         .listProviders()
-        .find((p) => p.id !== 'mock-demo' && p.enabled !== false)
+        .find((p) => p.enabled !== false)
       if (firstEnabled) {
         return {
           runtimeId: 'builtin',
@@ -1336,6 +1336,22 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         effectiveSystemPrompt = effectiveSystemPrompt
           ? `${effectiveSystemPrompt}\n\n${skillsPromptBlock}`
           : skillsPromptBlock
+      }
+      const enabledSubagents = (cfg?.agents?.subagents ?? []).filter((s) => s.enabled !== false)
+      if (enabledSubagents.length > 0) {
+        const lines = enabledSubagents.map(
+          (s) =>
+            `- subagentId="${s.id}" | 名称: ${s.name} | 提供商: ${s.providerKind}:${s.providerId} | 模型: ${s.modelId || 'default'} | 思考强度: ${s.reasoningEffort || 'default'} | 用途: ${s.description || '通用任务'}`
+        )
+        const subagentBlock = [
+          '<available_subagents>',
+          '创建子智能体会话（router.session.create）时，必须且只能从以下已启用的子智能体中选择并传入 subagentId：',
+          ...lines,
+          '</available_subagents>',
+        ].join('\n')
+        effectiveSystemPrompt = effectiveSystemPrompt
+          ? `${effectiveSystemPrompt}\n\n${subagentBlock}`
+          : subagentBlock
       }
       let turnSystemHint: string | undefined
       if (turn.trustLevel === 'trusted-user') {

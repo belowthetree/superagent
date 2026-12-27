@@ -10,7 +10,7 @@ An **AI-native microkernel desktop shell** for Windows 11, uniting smart-first s
 
 ## Core Features
 
-- **Smart-First Spatial Desktop (`agent-deck`)**: Keeps Agent Home centered while external windows stack cleanly into a navigable card deck (`Win + ← / →`), supports floating parked thumbnails (`Win + ↑` / `Win + S`), neumorphic show-desktop (`Win + D`), Spotlight (`Alt + Space`), Launchpad (`Win`), a three-column parchment file explorer (`Win + E`), and edge pull-down drawers — backed by the native C hook `sa-key-hook.exe` and a hardware panic hatch (`Ctrl + Alt + Shift + Esc`).
+- **Smart-First Spatial Desktop (`agent-deck`)**: Keeps Agent Home centered while external windows stack cleanly into a navigable card deck (`Win + ← / →`), supports floating parked thumbnails (`Win + ↑` / `Win + W`), quick switch to chat (`Win + S`), neumorphic show-desktop (`Win + D`), Spotlight (`Alt + Space`), Launchpad (`Win`), a three-column parchment file explorer (`Win + E`), and edge pull-down drawers — backed by the native C hook `sa-key-hook.exe` and a hardware panic hatch (`Ctrl + Alt + Shift + Esc`).
 - **Unified Desktop Agent (Builtin LLM · ACP · MCP)**: Multi-workspace sessions with archive/restore, `Ctrl + Tab` recent session switcher, slash commands (`/new`, `/clear`, `/compact`, `/memory`, `/settings`), usage tracking, and tiered tool approvals. Connects DeepSeek / OpenAI / Anthropic / Google / Ollama, external ACP agents (`opencode` / `agy` / `dsh`), and bidirectional MCP (Loopback + Streamable HTTP Server).
 - **Multi-Router Agents, Triggers, Hooks & Memory**: Scoped router agents (`router.*` tools & skills), pluggable triggers (built-in `git.local`, `github.repo`, and sandboxed plugin triggers), 8-point & command hooks (distilling 20-line router long-term memory in the background on `/new`/`/clear` and locking snapshots per session), plus a three-lane Router Viewer (`Hook` · `Working Agent` · `Progress`) with collapsible finished CI runs.
 - **Dual Cordis Microkernel & Tiered Sandbox**: In-process hot-rebootable host/client kernels, Tier 1 widgets (`esbuild` JIT + `iframe` + `node:vm`), Tier 2 heavy widgets (`WebContentsView` + `utilityProcess`), `.deskp` v2 prebuilt bundles, and an AI widget creation / self-healing studio.
@@ -20,13 +20,15 @@ An **AI-native microkernel desktop shell** for Windows 11, uniting smart-first s
 | Shortcut | Action |
 | :--- | :--- |
 | `Win + ← / →` | Flip between Agent Home, Router Viewer, and Window Deck (tiling focus in `tiling` mode) |
-| `Win + ↑` / `Win + S` | Park active window to top-right / toggle focus on parked thumbnails |
+| `Win + ↑` / `Win + W` | Park active window to top-right / toggle focus on parked thumbnails |
+| `Win + S` | Quick switch to Agent chat interface |
 | `Win + D` | Show neumorphic desktop / restore external windows |
 | `Win + E` | Toggle independent parchment file explorer deck |
 | `Win` | Open Launchpad app panel |
 | `Alt + Space` | Toggle Spotlight search (`Ctrl + Enter` asks the search router) |
 | `Alt + A` / `Alt + E` | Open Agent overlay / toggle desktop edit mode |
 | `Ctrl + Tab` | Switch between recent Agent sessions |
+| `Ctrl + L` | Quick focus chat input box |
 | `Ctrl + Alt + Shift + Esc` | Emergency panic hatch (freeze sandboxes & restore native Windows desktop) |
 
 ## Quick Start

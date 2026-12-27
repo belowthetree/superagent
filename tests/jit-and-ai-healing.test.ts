@@ -153,7 +153,19 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     expect(merged.plugins['ai.widget.heal-test']?.enabled).toBe(true)
 
     // 恢复并验证 US-03 的 modifyPlugin 会保留插件 KV 存储
-    ;(ctx.llm as any).chat = origChat
+    ;(ctx.llm as any).chat = async () =>
+      JSON.stringify({
+        manifest: {
+          id: 'ai.widget.heal-test',
+          name: '自愈验证挂件',
+          version: '1.0.0',
+          tier: 1,
+          mountMode: 'canvas-widget',
+          defaultRect: { x: 40, y: 80, w: 320, h: 220 },
+          permissions: [],
+        },
+        sourceTsx: `import React from 'react'; export default function Healed() { return <div>环形模式</div>; }`,
+      })
     agent.setTrialRunner(async () => ({ ok: true }))
     await ctx.configPatch.storageSet('ai.widget.heal-test', 'note', 'keep-this-data')
 
@@ -164,14 +176,15 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
     expect(modRes.ok).toBe(true)
     expect(modRes.sourceTsx).toContain('环形模式')
     expect(await ctx.configPatch.storageGet('ai.widget.heal-test', 'note')).toBe('keep-this-data')
+    ;(ctx.llm as any).chat = origChat
 
     await ctx.fiber.dispose()
   })
 
   it('hot-swaps active LLM provider and updates dependents cleanly', async () => {
     const { ctx } = await createHostEnv()
-    const events: string[] = []
-    ctx.on('llm:provider-changed', (p) => events.push(p.id))
+    const events: Array<string | null> = []
+    ctx.on('llm:provider-changed', (p) => events.push(p?.id ?? null))
 
     await ctx.llm.upsertProvider({
       id: 'deepseek',
@@ -181,12 +194,20 @@ describe('Phase 3: esbuild JIT compiler & AI self-healing loop', () => {
       baseUrl: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
     })
-    const next = await ctx.llm.setActiveProvider('deepseek')
-    expect(next.id).toBe('deepseek')
-    expect(events).toEqual(['deepseek'])
+    await ctx.llm.upsertProvider({
+      id: 'openai',
+      provider: 'openai',
+      api: 'openai-responses',
+      label: 'OpenAI',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+    })
+    const next = await ctx.llm.setActiveProvider('openai')
+    expect(next.id).toBe('openai')
+    expect(events).toEqual(['deepseek', 'openai'])
 
-    await ctx.llm.setActiveProvider('mock-demo')
-    expect(ctx.llm.getActiveProvider().id).toBe('mock-demo')
+    await ctx.llm.setActiveProvider('deepseek')
+    expect(ctx.llm.getActiveProvider()?.id).toBe('deepseek')
     await ctx.fiber.dispose()
   })
 })
