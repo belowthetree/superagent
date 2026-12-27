@@ -88,6 +88,7 @@ export interface WindowLayoutManagerDeps {
   getDesktopHwnds?: () => string[]
   resolveDesktopDisplayId?: (hwnd: string) => string | null
   getFocusedShellDisplayId?: () => string | null
+  onDisplayActivity?: (displayId: string, reason: string) => void
   listDisplays?: () => DisplayMetrics[]
   getManagedDisplays?: () => DisplayMetrics[]
   getMonitorsConfig?: () => MonitorsConfig
@@ -1007,6 +1008,7 @@ export class WindowLayoutManager {
         deck.lastNonHomePhase = 'deck'
         deck.activeIndex = 0
         deck.lastActiveIndex = 0
+        this.deps.onDisplayActivity?.(targetId, 'deck-operation')
         this.applyDeckLayout(targetId, `deck:cross:${dir}`, { focusActive: true })
         return
       }
@@ -1015,6 +1017,7 @@ export class WindowLayoutManager {
         deck.lastNonHomePhase = 'deck'
         deck.activeIndex = deck.pageOrder.length - 1
         deck.lastActiveIndex = deck.activeIndex
+        this.deps.onDisplayActivity?.(targetId, 'deck-operation')
         this.applyDeckLayout(targetId, `deck:cross:${dir}`, { focusActive: true })
         return
       }
@@ -1036,6 +1039,7 @@ export class WindowLayoutManager {
       this.lastFocusedByDisplay.set(targetId, picked)
       this.activeDeckDisplayId = null
       this.lastAction = `focus:${dir}`
+      this.deps.onDisplayActivity?.(targetId, 'wm-operation')
       this.deps.focusWindow?.(picked)
       this.deps.emitState(this.getState())
       return
@@ -1062,6 +1066,7 @@ export class WindowLayoutManager {
     this.lastFocusedByDisplay.set(targetId, targetWin.hwnd)
     this.activeDeckDisplayId = null
     this.lastAction = `focus:${dir}`
+    this.deps.onDisplayActivity?.(targetId, 'wm-operation')
     this.deps.focusWindow?.(targetWin.hwnd)
     this.deps.emitState(this.getState())
   }
@@ -1104,6 +1109,7 @@ export class WindowLayoutManager {
     deck.lastActiveIndex = res.lastActiveIndex
     if (res.phase === 'deck' || res.phase === 'expanded') deck.lastNonHomePhase = res.phase
     this.activeDeckDisplayId = id
+    this.deps.onDisplayActivity?.(id, 'deck-operation')
     const animating = prevPhase === 'home' && res.phase === 'deck'
     return this.applyDeckLayout(id, `deck:nav:${dir}`, {
       animating,
@@ -1136,6 +1142,7 @@ export class WindowLayoutManager {
     deck.lastActiveIndex = res.lastActiveIndex
     if (res.phase === 'deck' || res.phase === 'expanded') deck.lastNonHomePhase = res.phase
     this.activeDeckDisplayId = id
+    this.deps.onDisplayActivity?.(id, 'deck-operation')
     return this.applyDeckLayout(id, res.phase === 'expanded' ? 'deck:expand' : 'deck:restore', {
       animateSlide: prevPhase === 'desktop',
       focusActive: !isHomeContainerPhase(res.phase) && res.phase !== 'desktop',
@@ -1162,6 +1169,7 @@ export class WindowLayoutManager {
     deck.phase = res.phase
     deck.lastNonHomePhase = 'deck'
     this.activeDeckDisplayId = id
+    this.deps.onDisplayActivity?.(id, 'deck-operation')
     return this.applyDeckLayout(id, 'deck:restore', { focusActive: true })
   }
 
@@ -1245,6 +1253,7 @@ export class WindowLayoutManager {
       deck.lastNonHomePhase = 'deck'
     }
     this.activeDeckDisplayId = id
+    this.deps.onDisplayActivity?.(id, 'deck-operation')
     const state = this.applyDeckLayout(id, 'deck:park', {
       focusActive: deck.phase === 'deck' && deck.pageOrder.length > 0,
       skipFocusHome: deck.phase !== 'home',
@@ -1355,6 +1364,7 @@ export class WindowLayoutManager {
         : deck.parkedOrder[deck.parkedOrder.length - 1]
     this.parkedFocusState = { displayId: targetId, hwnd: selectedHwnd, prevFocus }
     deck.lastFocusedParkedHwnd = selectedHwnd
+    this.deps.onDisplayActivity?.(targetId, 'deck-operation')
     this.emitParkedChanged(targetId)
     this.deps.emitDeckState?.(this.buildDeckState(targetId, false))
     this.deps.focusParkedWindow?.(targetId, selectedHwnd)
@@ -1379,6 +1389,7 @@ export class WindowLayoutManager {
       this.parkedFocusState?.prevFocus ?? this.captureParkedPreviousFocus(targetId)
     this.parkedFocusState = { displayId: targetId, hwnd: nextHwnd, prevFocus }
     deck.lastFocusedParkedHwnd = nextHwnd
+    this.deps.onDisplayActivity?.(targetId, 'deck-operation')
     this.emitParkedChanged(targetId)
     this.deps.emitDeckState?.(this.buildDeckState(targetId, false))
     this.deps.focusParkedWindow?.(targetId, nextHwnd)
@@ -1392,6 +1403,9 @@ export class WindowLayoutManager {
     this.emitParkedChanged(prev.displayId)
     this.deps.emitDeckState?.(this.buildDeckState(prev.displayId, false))
     if (restorePrev) {
+      if (prev.prevFocus.kind !== 'none' && prev.prevFocus.displayId) {
+        this.deps.onDisplayActivity?.(prev.prevFocus.displayId, 'deck-operation')
+      }
       this.restoreParkedFocusFallback(prev.prevFocus)
     }
   }
@@ -1458,6 +1472,7 @@ export class WindowLayoutManager {
     deck.phase = plan.nextPhase
     deck.lastNonHomePhase = plan.nextPhase
     this.activeDeckDisplayId = targetDisplayId
+    this.deps.onDisplayActivity?.(targetDisplayId, 'deck-operation')
 
     const state = this.applyDeckLayout(
       targetDisplayId,
@@ -1502,6 +1517,7 @@ export class WindowLayoutManager {
     deck.lastActiveIndex = res.lastActiveIndex
     this.focusedHwnd = null
     this.activeDeckDisplayId = primaryId
+    this.deps.onDisplayActivity?.(primaryId, 'deck-operation')
     return this.applyDeckLayout(primaryId, 'deck:home', {
       animateSlide: prevPhase === 'desktop',
       focusActive: false,
@@ -1526,6 +1542,14 @@ export class WindowLayoutManager {
       return { active: false, states: [] }
     }
 
+    const activeTarget = displayId && targetIds.includes(displayId)
+      ? displayId
+      : (() => {
+          const navId = this.resolveNavDisplayId(displayId)
+          return targetIds.includes(navId) ? navId : targetIds[0]
+        })()
+    this.deps.onDisplayActivity?.(activeTarget, 'deck-operation')
+
     const anyInDesktop = targetIds.some((id) => this.getOrCreateDeck(id).phase === 'desktop')
     const states: DeckState[] = []
 
@@ -1547,8 +1571,8 @@ export class WindowLayoutManager {
         }
         const st = this.applyDeckLayout(id, 'deck:desktop-restore', {
           animateSlide: true,
-          focusActive: !isHomeContainerPhase(targetPhase),
-          skipFocusHome: isHomeContainerPhase(targetPhase) && id !== this.getPrimaryDisplayId(),
+          focusActive: id === activeTarget && !isHomeContainerPhase(targetPhase),
+          skipFocusHome: id !== activeTarget || !isHomeContainerPhase(targetPhase),
         })
         states.push(st)
       }
@@ -1590,6 +1614,7 @@ export class WindowLayoutManager {
       deck.activeIndex = Math.max(0, Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1))
     }
     this.activeDeckDisplayId = id
+    this.deps.onDisplayActivity?.(id, 'deck-operation')
     return this.applyDeckLayout(id, 'deck:resume', {
       animating: deck.phase === 'deck',
       focusActive: true,
@@ -1652,6 +1677,7 @@ export class WindowLayoutManager {
       deck.lastNonHomePhase = 'deck'
     }
     this.activeDeckDisplayId = id
+    this.deps.onDisplayActivity?.(id, 'deck-operation')
     const animating = hasHome && isHomeContainerPhase(prevPhase) && deck.phase === 'deck'
     return this.applyDeckLayout(id, 'deck:jump', {
       animating,
@@ -1689,6 +1715,7 @@ export class WindowLayoutManager {
     deck.pageOrder = res.pageOrder
     deck.activeIndex = res.activeIndex
     deck.lastActiveIndex = res.lastActiveIndex
+    this.deps.onDisplayActivity?.(id, 'deck-operation')
     this.applyDeckLayout(id, `deck:reorder:${dir}`, { focusActive: true })
     return true
   }
@@ -1906,6 +1933,10 @@ export class WindowLayoutManager {
     this.clearRelayoutTimer()
   }
 
+  isSuppressingEvents(): boolean {
+    return Date.now() < this.suppressUntil
+  }
+
   private resolveFocusedDisplayId(): string | null {
     if (this.focusedHwnd) {
       const d = this.findDisplayForHwnd(this.focusedHwnd)
@@ -2081,6 +2112,9 @@ export class WindowLayoutManager {
   }
 
   toggleFloating(hwnd: string): WindowManagerState {
+    const activityDisplayId =
+      this.findDisplayForHwnd(hwnd) ??
+      this.deps.listWindows().find((w) => w.hwnd === hwnd)?.displayId
     if (this.floatingOverrides.has(hwnd)) {
       this.floatingOverrides.delete(hwnd)
       this.lastAction = `tile:${hwnd}`
@@ -2092,6 +2126,9 @@ export class WindowLayoutManager {
       }
       this.clearMaximizedForHwnd(hwnd)
       this.lastAction = `float:${hwnd}`
+    }
+    if (activityDisplayId) {
+      this.deps.onDisplayActivity?.(activityDisplayId, 'wm-operation')
     }
     if (this.hasActiveLayout()) {
       return this.relayout('toggle-floating')
@@ -2351,6 +2388,7 @@ export class WindowLayoutManager {
       this.lastFocusedByDisplay.set(tilingDisplayId, tilingActive)
     }
     this.lastAction = `focus:${dir}`
+    this.deps.onDisplayActivity?.(neighborDisplayId, 'wm-operation')
     this.deps.focusWindow?.(neighbor)
     this.deps.emitState(this.getState())
     return neighbor
@@ -2390,6 +2428,7 @@ export class WindowLayoutManager {
       }
       this.focusedHwnd = tilingActive
       this.lastFocusedByDisplay.set(tilingDisplayId, tilingActive)
+      this.deps.onDisplayActivity?.(tilingDisplayId, 'wm-operation')
       this.applyDwindleTree(`swap:${dir}`, tilingDisplayId)
       return true
     }
@@ -2494,6 +2533,7 @@ export class WindowLayoutManager {
       }
       this.focusedHwnd = hwnd
       this.lastFocusedByDisplay.set(targetDisplayId, hwnd)
+      this.deps.onDisplayActivity?.(targetDisplayId, 'wm-operation')
       this.deps.focusWindow?.(hwnd)
       return true
     }
@@ -2532,6 +2572,7 @@ export class WindowLayoutManager {
       }
     }
     this.focusedHwnd = hwnd
+    this.deps.onDisplayActivity?.(targetDisplayId, 'wm-operation')
     this.deps.focusWindow?.(hwnd)
     return true
   }
@@ -2566,6 +2607,7 @@ export class WindowLayoutManager {
     if (this.maximizedByDisplay.get(displayId)) {
       this.maximizedByDisplay.set(displayId, null)
     }
+    this.deps.onDisplayActivity?.(displayId, 'wm-operation')
     this.applyDwindleTree(`togglesplit:${target}`, displayId)
     return true
   }
@@ -2580,6 +2622,7 @@ export class WindowLayoutManager {
     if (this.maximizedByDisplay.get(displayId)) {
       this.maximizedByDisplay.set(displayId, null)
     }
+    this.deps.onDisplayActivity?.(displayId, 'wm-operation')
     this.applyDwindleTree(`resize:${delta >= 0 ? '+' : ''}${delta.toFixed(2)}`, displayId)
     return true
   }
@@ -2599,6 +2642,7 @@ export class WindowLayoutManager {
       if (deck.phase === 'expanded') {
         deck.phase = 'deck'
         deck.lastNonHomePhase = 'deck'
+        this.deps.onDisplayActivity?.(navDisplayId, 'deck-operation')
         this.applyDeckLayout(navDisplayId, 'deck:restore-before-minimize', {
           focusActive: true,
         })
@@ -2621,10 +2665,12 @@ export class WindowLayoutManager {
         deck.lastActiveIndex = 0
         deck.phase = this.isPrimaryDeckDisplay(navDisplayId) ? 'home' : 'deck'
         this.focusedHwnd = null
+        this.deps.onDisplayActivity?.(navDisplayId, 'deck-operation')
         this.applyDeckLayout(navDisplayId, 'deck:minimize', { focusActive: false })
       } else {
         deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
         deck.lastActiveIndex = deck.activeIndex
+        this.deps.onDisplayActivity?.(navDisplayId, 'deck-operation')
         this.applyDeckLayout(navDisplayId, 'deck:minimize', { focusActive: true })
       }
       return true
@@ -2644,6 +2690,7 @@ export class WindowLayoutManager {
       this.maximizedByDisplay.set(displayId, null)
       this.focusedHwnd = active
       this.lastFocusedByDisplay.set(displayId, active)
+      this.deps.onDisplayActivity?.(displayId, 'wm-operation')
       this.applyDwindleTree('unmaximize-from-minimize', displayId)
       this.deps.focusWindow?.(active)
       return true
@@ -2659,6 +2706,7 @@ export class WindowLayoutManager {
     this.deps.minimizeWindow?.(active)
     this.focusedHwnd = nextFocus
     this.lastFocusedByDisplay.set(displayId, nextFocus)
+    this.deps.onDisplayActivity?.(displayId, 'wm-operation')
     this.applyDwindleTree('minimize', displayId)
     if (nextFocus) {
       this.deps.focusWindow?.(nextFocus)
@@ -2675,6 +2723,7 @@ export class WindowLayoutManager {
       this.maximizedByDisplay.set(displayId, null)
       this.focusedHwnd = active
       this.lastFocusedByDisplay.set(displayId, active)
+      this.deps.onDisplayActivity?.(displayId, 'wm-operation')
       this.applyDwindleTree('unmaximize', displayId)
       this.deps.focusWindow?.(active)
       return true
@@ -2682,6 +2731,7 @@ export class WindowLayoutManager {
     this.maximizedByDisplay.set(displayId, active)
     this.focusedHwnd = active
     this.lastFocusedByDisplay.set(displayId, active)
+    this.deps.onDisplayActivity?.(displayId, 'wm-operation')
     this.applyDwindleTree('maximize', displayId)
     this.deps.focusWindow?.(active)
     return true
@@ -2725,6 +2775,7 @@ export class WindowLayoutManager {
       this.deckJumpToPage(hwnd, displayId)
       return true
     }
+    this.deps.onDisplayActivity?.(displayId, 'wm-operation')
     const curMaxOnDisplay = this.maximizedByDisplay.get(displayId)
     if (wasMinimized && opts?.joinTiling !== false && win?.windowRole !== 'ignored') {
       this.clearMaximizedForHwnd(hwnd)
@@ -3062,8 +3113,10 @@ export class WindowLayoutManager {
     this.deps.emitSnapPreview(this.getSnapPreview())
   }
 
-  handleWinEvent(ev: AltTabHookEvent): void {
+  handleWinEvent(ev: AltTabHookEvent, options?: { skipDisplayActivity?: boolean }): void {
     if (ev.type === 'win-foreground') {
+      const canReportActivity =
+        !options?.skipDisplayActivity && Date.now() >= this.suppressUntil
       const desktopHwnd = this.deps.getDesktopHwnd()
       const resolvedDesktopDisplayId = this.deps.resolveDesktopDisplayId?.(ev.hwnd) ?? null
       const desktopHwnds = this.deps.getDesktopHwnds?.() ?? []
@@ -3079,6 +3132,9 @@ export class WindowLayoutManager {
         }
       }
       if (isDesktop) {
+        if (canReportActivity && desktopDisplayId) {
+          this.deps.onDisplayActivity?.(desktopDisplayId, 'window-foreground')
+        }
         this.deps.pinDesktopToBottom(desktopDisplayId)
         return
       }
@@ -3096,6 +3152,9 @@ export class WindowLayoutManager {
           this.lastFocusedByDisplay.set(deckDisplayId, ev.hwnd)
           this.activeDeckDisplayId = deckDisplayId
           if (Date.now() < this.suppressUntil) return
+          if (canReportActivity) {
+            this.deps.onDisplayActivity?.(deckDisplayId, 'window-foreground')
+          }
           if (isHomeContainerPhase(deck.phase) || deck.phase === 'desktop') {
             const fromDesktop = deck.phase === 'desktop'
             deck.phase = 'deck'
@@ -3122,6 +3181,9 @@ export class WindowLayoutManager {
         this.focusedHwnd = ev.hwnd
         this.lastFocusedByDisplay.set(displayId, ev.hwnd)
         this.activeDeckDisplayId = null
+        if (canReportActivity) {
+          this.deps.onDisplayActivity?.(displayId, 'window-foreground')
+        }
         if (
           Date.now() >= this.suppressUntil &&
           this.getEffectiveMode(displayId) === 'tiling'
@@ -3138,6 +3200,9 @@ export class WindowLayoutManager {
           this.focusedHwnd = ev.hwnd
           if (win.displayId) {
             this.lastFocusedByDisplay.set(win.displayId, ev.hwnd)
+            if (canReportActivity) {
+              this.deps.onDisplayActivity?.(win.displayId, 'window-foreground')
+            }
             if (
               Date.now() >= this.suppressUntil &&
               this.getEffectiveMode(win.displayId) === 'tiling'

@@ -61,6 +61,7 @@ import { OSBridgeService } from './services/os-bridge'
 import { InspectHostService } from './services/inspect-host'
 import { EdgeDockManagerService } from './services/edge-dock-manager'
 import { ParkedWindowManager } from './services/parked-window-manager'
+import { DockActivityTracker, type DockActivityReason } from './services/dock-activity-tracker'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
 import type { ParkedPreviousFocus } from './services/window-layout-manager'
 import type { HostRuntimeDeps } from './types'
@@ -226,6 +227,31 @@ const parkedWindowManager = new ParkedWindowManager({
     hostCtx?.get('wm')?.deckBlurParkedFocus(false)
   },
   isDisabled: () => isSmokeTest || isLivenessTest || panicActive,
+})
+
+const dockActivityTracker = new DockActivityTracker({
+  getCursorPoint: () => {
+    try {
+      const pt = screen.getCursorScreenPoint()
+      return { x: pt.x, y: pt.y }
+    } catch {
+      return null
+    }
+  },
+  resolveDisplayIdForPoint: (pt) => {
+    try {
+      return String(screen.getDisplayNearestPoint(pt).id)
+    } catch {
+      return null
+    }
+  },
+  resolveFocusedDisplayId: () =>
+    getFocusedShellDisplayId() ?? hostCtx?.get('osBridge')?.getFocusedWindowDisplayId() ?? null,
+  listDisplayIds: () => displayRegistry.list().map((d) => d.id),
+  getPrimaryDisplayId: () => getPrimaryDisplayId(),
+  onActiveDisplayChanged: (displayId, reason) => {
+    hostCtx?.get('gateway')?.broadcast('shell:active-dock-display', { displayId, reason })
+  },
 })
 
 function getParkedPreviousFocus(): ParkedPreviousFocus | null {
@@ -1294,6 +1320,7 @@ function switchToAgentChat(): void {
     }
     wm?.deckBlurParkedFocus(false)
     ensureAgentHomeWindow(primaryId)
+    dockActivityTracker.notifyDisplayActivity(primaryId, 'shell-focus')
     wm?.deckFocusHome(primaryId)
     return
   }
@@ -1303,6 +1330,7 @@ function switchToAgentChat(): void {
       getPrimaryBundle()
     const win = bundle?.overlayWindow
     if (win && !win.isDestroyed() && bundle?.overlayInteractive && win.isVisible()) {
+      dockActivityTracker.notifyDisplayActivity(bundle?.displayId ?? getPrimaryDisplayId(), 'shell-focus')
       win.show()
       win.focus()
       if (process.platform === 'win32') {
@@ -1541,6 +1569,7 @@ function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
 
   const targetId =
     displayId && shellBundles.has(displayId) ? displayId : resolveActiveOverlayDisplayId()
+  dockActivityTracker.notifyDisplayActivity(targetId, 'explorer-operation')
   const waDip = getWorkAreaDip(targetId)
 
   if (explorerWindow && !explorerWindow.isDestroyed()) {
@@ -1668,27 +1697,61 @@ function toggleExplorerDeck(displayId?: string): boolean {
   return openExplorerDeck(undefined, displayId)
 }
 
-function getFocusedShellDisplayId(): string | null {
-  const focusedWin = BrowserWindow.getFocusedWindow()
-  if (!focusedWin || focusedWin.isDestroyed()) return null
-  if (explorerWindow === focusedWin) {
+function resolveDisplayIdForBrowserWindow(
+  win: BrowserWindow | null | undefined
+): string | null {
+  if (!win || win.isDestroyed()) return null
+  if (explorerWindow === win) {
     return explorerDisplayId ?? getPrimaryDisplayId()
   }
   for (const bundle of shellBundles.values()) {
     if (
-      bundle.desktopWindow === focusedWin ||
-      bundle.topbarWindow === focusedWin ||
-      bundle.overlayWindow === focusedWin ||
-      bundle.agentHomeWindow === focusedWin
+      bundle.desktopWindow === win ||
+      bundle.topbarWindow === win ||
+      bundle.overlayWindow === win ||
+      bundle.agentHomeWindow === win
     ) {
       return bundle.displayId
     }
   }
   try {
-    return String(screen.getDisplayMatching(focusedWin.getBounds()).id)
+    return String(screen.getDisplayMatching(win.getBounds()).id)
   } catch {
     return null
   }
+}
+
+function resolveShellDisplayIdByHwnd(hwnd: string): string | null {
+  const osb = hostCtx?.get('osBridge')
+  if (!osb || !hwnd) return null
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) continue
+    if (osb.getWindowHandleString(win) === hwnd) {
+      return resolveDisplayIdForBrowserWindow(win)
+    }
+  }
+  return null
+}
+
+function resolveDisplayIdForHwnd(
+  hwnd: string,
+  options?: { requireForeground?: boolean }
+): string | null {
+  const osb = hostCtx?.get('osBridge')
+  if (!hwnd) return null
+  if (options?.requireForeground) {
+    const fgHwnd = osb?.getForegroundHwnd() ?? null
+    if (fgHwnd && fgHwnd !== hwnd) return null
+  }
+  return (
+    resolveShellDisplayIdByHwnd(hwnd) ??
+    osb?.getWindowDisplayIdByHwnd(hwnd, options) ??
+    null
+  )
+}
+
+function getFocusedShellDisplayId(): string | null {
+  return resolveDisplayIdForBrowserWindow(BrowserWindow.getFocusedWindow())
 }
 
 function resolveActiveOverlayDisplayId(
@@ -1766,6 +1829,7 @@ function toggleOverlayView(
   if (!isOverlayViewAllowed(view)) return
   hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: true })
   const targetId = resolveActiveOverlayDisplayId()
+  dockActivityTracker.notifyDisplayActivity(targetId, 'overlay-operation')
   if (view === 'agent') {
     const normalizedCtx = normalizeOverlayContext(targetOrContext)
     if (normalizedCtx?.initialTab === 'settings') {
@@ -2046,6 +2110,7 @@ function reconcileDisplays(reason: string): void {
   })
   hostCtx?.get('edgeDock')?.reconcile()
   parkedWindowManager.repositionAll()
+  dockActivityTracker.reconcileDisplays()
   if (!panicActive) {
     hostCtx?.get('wm')?.relayout(reason)
   }
@@ -2073,6 +2138,9 @@ function initializeDisplayShells(): void {
     ensureOverlayWindow(primary.id)
   }
   hostCtx?.get('edgeDock')?.reconcile()
+  if (!isSmokeTest && !isLivenessTest) {
+    dockActivityTracker.start()
+  }
 }
 
 function getHostSystemLocale(): string {
@@ -2349,6 +2417,7 @@ function activatePanicHatch(): void {
     osb?.stopAltTabHook()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
     hostCtx?.get('edgeDock')?.suspendForPanic()
+    dockActivityTracker.setSuspended(true)
     parkedWindowManager.suspendForPanic()
     destroyExplorerWindowNow()
     destroyAgentSettingsWindow()
@@ -2413,6 +2482,7 @@ function performFullShutdownCleanup(): void {
     osb?.restoreTaskbarOnExit()
     hostCtx?.get('osBridge')?.stopAltTabHook()
     hostCtx?.get('edgeDock')?.dispose()
+    dockActivityTracker.dispose()
     parkedWindowManager.dispose()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
   } catch (err) {
@@ -2444,6 +2514,7 @@ function handleShowSuperagentDesktop(
   }
   const targetDisplayId =
     displayId && shellBundles.has(displayId) ? displayId : resolveActiveOverlayDisplayId()
+  dockActivityTracker.notifyDisplayActivity(targetDisplayId, 'deck-operation')
   const scope = monitorsConfig.showDesktopScope
   const managedDisplays = displayRegistry.list().filter((d) => isDisplayManaged(d, monitorsConfig))
   const allDeckStates = wm?.getAllDeckStates() ?? []
@@ -2542,6 +2613,7 @@ function exitPanicMode(): void {
     }
   }
   hostCtx?.get('edgeDock')?.resumeFromPanic()
+  dockActivityTracker.setSuspended(false)
   const hasTopbar = Boolean(
     primaryBundle?.topbarWindow && !primaryBundle.topbarWindow.isDestroyed()
   )
@@ -2841,6 +2913,12 @@ function createHostDeps(): HostRuntimeDeps {
       if (active) ensureOverlayWindow(bundle.displayId)
       syncPassiveOverlayVisibility(bundle)
     },
+    notifyDisplayActivity: (displayId: string, reason?: string) => {
+      dockActivityTracker.notifyDisplayActivity(
+        displayId,
+        (reason as DockActivityReason) || 'wm-operation'
+      )
+    },
     pinDesktopToBottom: (displayId?: string) => {
       if (desktopLayerMode !== 'bottom-lock' || isSmokeTest) return
       const bundle = displayId ? shellBundles.get(displayId) : getPrimaryBundle()
@@ -3117,6 +3195,19 @@ async function bootHostKernel(): Promise<Context> {
     (displayId?: string, options?: { source?: 'desktop-blank' }) =>
       handleShowSuperagentDesktop(displayId, options)
   )
+  gateway.expose('shell.getActiveDockDisplay', () => dockActivityTracker.getActiveDisplayId())
+  gateway.expose(
+    'shell.reportDisplayActivity',
+    (displayId?: string, reason?: string) => {
+      if (panicActive || isSmokeTest) return dockActivityTracker.getActiveDisplayId()
+      if (reason === 'cursor-move') {
+        dockActivityTracker.pollCursor()
+      } else if (typeof displayId === 'string' && displayId) {
+        dockActivityTracker.notifyDisplayActivity(displayId, 'pointer-activity')
+      }
+      return dockActivityTracker.getActiveDisplayId()
+    }
+  )
   gateway.expose('shell.quit', () => {
     isQuitting = true
     app.quit()
@@ -3268,6 +3359,12 @@ async function bootHostKernel(): Promise<Context> {
         } else if (ev.type.startsWith('win-')) {
           if (ev.type === 'win-foreground') {
             osBridge.recordWindowForeground(ev.hwnd)
+            if (!wm?.isSuppressingEvents()) {
+              const fgDisplayId = resolveDisplayIdForHwnd(ev.hwnd, { requireForeground: true })
+              if (fgDisplayId) {
+                dockActivityTracker.notifyDisplayActivity(fgDisplayId, 'window-foreground')
+              }
+            }
           } else if (ev.type === 'win-minimize') {
             osBridge.recordWindowMinimized(ev.hwnd)
           } else if (ev.type === 'win-restore') {
@@ -3276,10 +3373,26 @@ async function bootHostKernel(): Promise<Context> {
             osBridge.recordWindowDestroyed(ev.hwnd)
           } else if (ev.type === 'win-drag-start') {
             wm?.setExternalDragActive(true)
+            const dragDisplayId = resolveDisplayIdForHwnd(ev.hwnd)
+            if (dragDisplayId) {
+              dockActivityTracker.notifyDisplayActivity(dragDisplayId, 'wm-operation')
+            } else {
+              dockActivityTracker.pollCursor()
+            }
           } else if (ev.type === 'win-drag-end') {
             wm?.setExternalDragActive(false)
+            if (!dockActivityTracker.pollCursor()) {
+              const dragDisplayId = resolveDisplayIdForHwnd(ev.hwnd)
+              if (dragDisplayId) {
+                dockActivityTracker.notifyDisplayActivity(dragDisplayId, 'wm-operation')
+              }
+            }
           }
-          wm?.handleWinEvent(ev)
+          if (ev.type === 'win-foreground') {
+            wm?.handleWinEvent(ev, { skipDisplayActivity: true })
+          } else {
+            wm?.handleWinEvent(ev)
+          }
           wm?.refreshFocusBorder()
           if (ev.type !== 'win-drag-move') {
             wm?.scheduleFocusBorderSettle(80)
@@ -3360,6 +3473,10 @@ async function rebootHost(): Promise<void> {
       })
     }, 60)
   }
+  hostCtx.get('gateway')?.broadcast('shell:active-dock-display', {
+    displayId: dockActivityTracker.getActiveDisplayId(),
+    reason: 'init',
+  })
   hostCtx.get('gateway')?.broadcast('host:rebooted', { ts: Date.now() })
 }
 
@@ -3739,6 +3856,11 @@ app.whenReady().then(async () => {
   screen.on('display-added', () => scheduleDisplayReconcile('display-added'))
   screen.on('display-removed', () => scheduleDisplayReconcile('display-removed'))
   screen.on('display-metrics-changed', () => scheduleDisplayReconcile('display-metrics-changed'))
+  app.on('browser-window-focus', (_event, win) => {
+    if (panicActive || isSmokeTest) return
+    const id = resolveDisplayIdForBrowserWindow(win)
+    if (id) dockActivityTracker.notifyDisplayActivity(id, 'shell-focus')
+  })
 
   if (!isSmokeTest) {
     const primaryBundle = getPrimaryBundle()

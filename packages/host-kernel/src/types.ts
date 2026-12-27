@@ -417,13 +417,14 @@ export interface WindowManagerServiceContract {
   unregisterLayoutStrategy(id: string): boolean
   listLayoutStrategies(): Array<{ id: string; label: string }>
   suppressEventsFor(ms: number): void
+  isSuppressingEvents(): boolean
   beginShowDesktop(
     minimizedHwnds?: readonly string[],
     options?: { scope?: ShowDesktopScope; displayId?: string }
   ): void
   endShowDesktop(restoredHwnds?: readonly string[]): void
   handleDisplayRemoved(displayId: string): void
-  handleWinEvent(ev: AltTabHookEvent): void
+  handleWinEvent(ev: AltTabHookEvent, options?: { skipDisplayActivity?: boolean }): void
   syncTilingHotkeys(): void
   clearTilingHotkeys(): void
   refreshFocusBorder(): void
@@ -516,6 +517,7 @@ export interface HostRuntimeDeps {
   getOverlayPhysicalBounds?: (displayId?: string) => SimpleRect
   onSnapPreviewVisibility?: (active: boolean, displayId?: string) => void
   onFocusBorderVisibility?: (active: boolean, displayId?: string) => void
+  notifyDisplayActivity?: (displayId: string, reason?: string) => void
   pinDesktopToBottom?: (displayId?: string) => void
   getDisplayById?: (displayId: string) => DisplayMetrics | null
   getDisplayMetrics?: (displayId?: string) => { bounds: SimpleRect; scaleFactor: number } | null

@@ -146,6 +146,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
       getDesktopHwnds: () => ctx.hostDeps.getDesktopHwnds?.() ?? [],
       resolveDesktopDisplayId: (hwnd) => ctx.hostDeps.resolveDesktopDisplayId?.(hwnd) ?? null,
       getFocusedShellDisplayId: () => ctx.hostDeps.getFocusedShellDisplayId?.() ?? null,
+      onDisplayActivity: (displayId, reason) => {
+        ctx.hostDeps.notifyDisplayActivity?.(displayId, reason)
+      },
       getAgentHomeHwnd: (displayId?: string) => ctx.hostDeps.getAgentHomeHwnd?.(displayId) ?? null,
       focusAgentHome: (displayId?: string) => ctx.hostDeps.focusAgentHome?.(displayId),
       initialMode: init.initialMode ?? 'agent-deck',
@@ -623,6 +626,10 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.state.layoutManager.suppressEventsFor(ms)
   }
 
+  isSuppressingEvents(): boolean {
+    return this.state.layoutManager.isSuppressingEvents()
+  }
+
   beginShowDesktop(
     minimizedHwnds: readonly string[] = [],
     options?: { scope?: ShowDesktopScope; displayId?: string }
@@ -638,8 +645,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.state.layoutManager.handleDisplayRemoved(displayId)
   }
 
-  handleWinEvent(ev: AltTabHookEvent): void {
-    this.state.layoutManager.handleWinEvent(ev)
+  handleWinEvent(ev: AltTabHookEvent, options?: { skipDisplayActivity?: boolean }): void {
+    this.state.layoutManager.handleWinEvent(ev, options)
   }
 
   clearTilingHotkeys(): void {

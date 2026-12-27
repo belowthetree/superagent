@@ -203,11 +203,15 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [overlayOpen, setOverlayOpen] = useState(false)
   const [explorerOpen, setExplorerOpen] = useState(false)
   const [deckState, setDeckState] = useState<DeckState | null>(null)
+  const [activeDockDisplayId, setActiveDockDisplayId] = useState<string | null | undefined>(
+    undefined
+  )
   const [drag, setDrag] = useState<DragState | null>(null)
   const dragRef = useRef<DragRuntime | null>(null)
   const blankPressRef = useRef<BlankDesktopPressState | null>(null)
   const lastOverlayClosedAtRef = useRef<number>(0)
   const lastBlankShowDesktopAtRef = useRef<number>(0)
+  const lastPointerMoveReportAtRef = useRef<number>(0)
   const nodeElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const tier2Refs = useRef<Map<string, Tier2SlotHandle>>(new Map())
 
@@ -224,6 +228,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .invoke<{ open: boolean }>('explorer.getState')
       .then((st) => st && setExplorerOpen(Boolean(st.open)))
       .catch(() => undefined)
+    void rpc
+      .invoke<string | null>('shell.getActiveDockDisplay')
+      .then((id) => setActiveDockDisplayId(id ?? null))
+      .catch(() => setActiveDockDisplayId(null))
   }, [rpc])
 
   useEffect(() => {
@@ -273,6 +281,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (!ds) return
         if (currentDisplay && ds.displayId && ds.displayId !== currentDisplay.id) return
         setDeckState(ds)
+      }),
+      rpc.on<{ displayId: string | null }>('shell:active-dock-display', (ev) => {
+        if (ev && 'displayId' in ev) setActiveDockDisplayId(ev.displayId ?? null)
       }),
       rpc.on('shell:open-health', () => {
         setHealthOpen(true)
@@ -456,10 +467,44 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     permissionPresence.mounted ||
     bundleImportPresence.mounted ||
     overlayOpen
+  const myDisplayId = currentDisplay?.id ?? hashParams.displayId ?? null
+  const primaryDisplayId = displays.find((d) => d.isPrimary)?.id ?? displays[0]?.id ?? null
+  const resolvedActiveDockDisplayId =
+    activeDockDisplayId === undefined ? primaryDisplayId : activeDockDisplayId
+  const dockVisible =
+    displays.length <= 1 ||
+    !myDisplayId ||
+    !resolvedActiveDockDisplayId ||
+    resolvedActiveDockDisplayId === myDisplayId
 
   return (
     <div
       className="relative w-full h-full overflow-hidden"
+      onPointerDownCapture={() => {
+        if (displays.length > 1 && myDisplayId && !dockVisible) {
+          void rpc
+            .invoke('shell.reportDisplayActivity', myDisplayId, 'pointer-activity')
+            .catch(() => undefined)
+        }
+      }}
+      onWheelCapture={() => {
+        if (displays.length > 1 && myDisplayId && !dockVisible) {
+          void rpc
+            .invoke('shell.reportDisplayActivity', myDisplayId, 'pointer-activity')
+            .catch(() => undefined)
+        }
+      }}
+      onPointerMoveCapture={() => {
+        if (displays.length > 1 && myDisplayId && !dockVisible) {
+          const now = Date.now()
+          if (now - lastPointerMoveReportAtRef.current >= 40) {
+            lastPointerMoveReportAtRef.current = now
+            void rpc
+              .invoke('shell.reportDisplayActivity', myDisplayId, 'cursor-move')
+              .catch(() => undefined)
+          }
+        }
+      }}
       onMouseDown={(e) => {
         const activeTag = document.activeElement?.tagName
         const decision = evaluateBlankDesktopPress({
@@ -819,6 +864,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         {deckState && deckState.active && deckState.phase === 'deck' && (
           <DeckHudOverlay
             deckState={deckState}
+            dockVisible={dockVisible}
             onFocusHome={() => void rpc.invoke('wm.deckFocusHome', currentDisplay?.id ?? hashParams.displayId)}
             onNavigate={(dir) => void rpc.invoke('wm.deckNavigate', dir, currentDisplay?.id ?? hashParams.displayId)}
             onJumpToPage={(hwnd) =>

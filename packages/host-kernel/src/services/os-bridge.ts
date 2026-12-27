@@ -3071,15 +3071,8 @@ export class OSBridgeService extends Service {
     }
   }
 
-  /**
-   * 解析当前聚焦外部前台窗口所在的显示器，
-   * 包括 `getFocusedWindowFrame()` 会跳过的无边框全屏应用和模态对话框。
-   */
-  getFocusedWindowDisplayId(): string | null {
-    const w32 = this.loadWin32()
-    if (!w32) return null
+  private resolveExternalHwndDisplayId(w32: Win32Bindings, hwnd: bigint): string | null {
     try {
-      const hwnd = BigInt(w32.GetForegroundWindow())
       if (hwnd === 0n || !w32.IsWindow(hwnd) || !w32.IsWindowVisible(hwnd) || w32.IsIconic(hwnd)) {
         return null
       }
@@ -3108,7 +3101,12 @@ export class OSBridgeService extends Service {
           gotRect = true
         }
       }
-      if (!gotRect && w32.GetWindowRect(hwnd, rawRect) && rawRect.right > rawRect.left && rawRect.bottom > rawRect.top) {
+      if (
+        !gotRect &&
+        w32.GetWindowRect(hwnd, rawRect) &&
+        rawRect.right > rawRect.left &&
+        rawRect.bottom > rawRect.top
+      ) {
         gotRect = true
       }
 
@@ -3122,6 +3120,56 @@ export class OSBridgeService extends Service {
         : { x: 0, y: 0, w: 0, h: 0 }
 
       return this.resolveWindowDisplayInfo(w32, hwnd, false, rectPx).displayId ?? null
+    } catch {
+      return null
+    }
+  }
+
+  getForegroundHwnd(): string | null {
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const fg = BigInt(w32.GetForegroundWindow())
+      return fg !== 0n ? fg.toString() : null
+    } catch {
+      return null
+    }
+  }
+
+  getWindowDisplayIdByHwnd(
+    hwndStr: string,
+    options?: { requireForeground?: boolean }
+  ): string | null {
+    if (!hwndStr) return null
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    let hwnd: bigint
+    try {
+      hwnd = BigInt(hwndStr)
+    } catch {
+      return null
+    }
+    if (hwnd === 0n) return null
+    if (options?.requireForeground) {
+      try {
+        if (BigInt(w32.GetForegroundWindow()) !== hwnd) return null
+      } catch {
+        return null
+      }
+    }
+    return this.resolveExternalHwndDisplayId(w32, hwnd)
+  }
+
+  /**
+   * 解析当前聚焦外部前台窗口所在的显示器，
+   * 包括 `getFocusedWindowFrame()` 会跳过的无边框全屏应用和模态对话框。
+   */
+  getFocusedWindowDisplayId(): string | null {
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const hwnd = BigInt(w32.GetForegroundWindow())
+      return this.resolveExternalHwndDisplayId(w32, hwnd)
     } catch {
       return null
     }

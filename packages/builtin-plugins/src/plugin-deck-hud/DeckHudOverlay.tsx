@@ -5,6 +5,7 @@ import { useI18n } from '../i18n'
 
 export interface DeckHudOverlayProps {
   deckState: DeckState
+  dockVisible?: boolean
   onFocusHome: () => void
   onNavigate: (dir: 'l' | 'r') => void
   onJumpToPage: (hwnd: string) => void
@@ -22,6 +23,7 @@ export interface DeckHudOverlayProps {
  */
 export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   deckState,
+  dockVisible = true,
   onFocusHome,
   onNavigate,
   onJumpToPage,
@@ -92,6 +94,9 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
       {deckState.showDeckHud && (
         <div
           data-deck-hud-size={hud.size}
+          data-deck-hud-visible={dockVisible ? 'true' : 'false'}
+          aria-hidden={!dockVisible}
+          inert={!dockVisible}
           className="fixed flex items-center justify-center pointer-events-none"
           style={{
             ...offsetStyle,
@@ -101,13 +106,24 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
           }}
         >
           <div
-            className="desk-material-strong pointer-events-auto rounded-full flex items-center max-w-[94%] overflow-hidden"
+            data-deck-hud-pill="true"
+            className="desk-material-strong rounded-full flex items-center max-w-[94%] overflow-hidden"
             style={{
               height: `${hud.barHeightDip}px`,
               paddingLeft: `${hud.barPaddingXDip}px`,
               paddingRight: `${hud.barPaddingXDip}px`,
               gap: `${hud.gapDip}px`,
               fontSize: `${hud.fontSizePx}px`,
+              transform: dockVisible
+                ? 'translate3d(0, 0, 0)'
+                : `translate3d(0, ${hud.barHeightDip + hud.bottomOffsetDip + 16}px, 0)`,
+              opacity: dockVisible ? 1 : 0,
+              pointerEvents: dockVisible ? 'auto' : 'none',
+              visibility: dockVisible ? 'visible' : 'hidden',
+              transition: dockVisible
+                ? 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease, visibility 0ms linear 0ms'
+                : 'transform 180ms cubic-bezier(0.4, 0, 1, 1), opacity 140ms ease, visibility 0ms linear 180ms',
+              willChange: 'transform, opacity',
             }}
             onMouseDown={(e) => e.preventDefault()}
           >
