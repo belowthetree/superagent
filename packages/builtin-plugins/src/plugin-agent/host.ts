@@ -1267,7 +1267,10 @@ export class AgentService extends Service implements AgentServiceContract {
 
   async reloadMcpServers(): Promise<McpServerHealth[]> {
     const cfg = await this.getConfig()
-    return this.mcpManager.syncServers(cfg.mcpServers ?? {})
+    const health = await this.mcpManager.syncServers(cfg.mcpServers ?? {})
+    this.ownerCtx.emit('agent:tools-updated')
+    this.ownerCtx.get('gateway')?.broadcast('agent:tools-updated', {})
+    return health
   }
 
   respondApproval(approvalId: string, decision: AgentApprovalDecision): boolean {
@@ -1651,6 +1654,7 @@ export class AgentService extends Service implements AgentServiceContract {
           ...base,
           callerKind: 'router',
           toolPolicy: routerSpec.toolPolicy,
+          skillsEnabled: routerSpec.skillsEnabled,
         }
       : {
           ...base,

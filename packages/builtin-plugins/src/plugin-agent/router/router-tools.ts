@@ -1,5 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { RouterAgentConfig, TriggerInstanceConfig } from '@superagent/shared'
+import type {
+  RouterAgentConfig,
+  RouterSkillDetail,
+  RouterSkillMeta,
+  TriggerInstanceConfig,
+} from '@superagent/shared'
 import type { AgentTool, AgentToolContext } from '@superagent/host-kernel'
 import type { ScopeGuard } from './scope-guard'
 import type { AgentCommBus } from './comm-bus'
@@ -29,6 +34,14 @@ export interface RouterToolHostDeps {
     level?: 'info' | 'warning' | 'error'
     sessionId?: string
   }): void
+  listSkills(
+    routerId: string,
+    opts?: { includeDisabled?: boolean; query?: string; tag?: string }
+  ): Promise<RouterSkillMeta[]>
+  readSkill(
+    skillId: string,
+    routerId: string
+  ): Promise<{ ok: true; skill: RouterSkillDetail } | { ok: false; code: string; message: string }>
 }
 
 const COMM_LONG_TIMEOUT_MS = 300_000
@@ -915,6 +928,54 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
         sessionId: input.sessionId,
       })
       return { ok: true }
+    },
+  })
+
+  // ---- Skill Tools (2) ----
+
+  add<{ query?: string; tag?: string; includeDisabled?: boolean }>({
+    name: 'router.skill.list',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'read',
+    description: '列出当前路由可用（或含不可用原因）的技能与工具使用指引目录',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        tag: { type: 'string' },
+        includeDisabled: { type: 'boolean' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const skills = await deps.listSkills(r.router.id, {
+        includeDisabled: input.includeDisabled,
+        query: input.query,
+        tag: input.tag,
+      })
+      return { ok: true, count: skills.length, skills }
+    },
+  })
+
+  add<{ skillId: string }>({
+    name: 'router.skill.read',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'read',
+    description: '按 skillId（或名称）读取某项技能或工具使用指引的完整 Markdown 正文',
+    inputSchema: {
+      type: 'object',
+      required: ['skillId'],
+      properties: {
+        skillId: { type: 'string' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      return deps.readSkill(input.skillId, r.router.id)
     },
   })
 

@@ -23,6 +23,7 @@ import type { WidgetPipelineEngine } from './widget-pipeline'
 export interface ToolFilterOptions {
   callerKind?: 'worker' | 'router'
   toolPolicy?: RouterToolPolicy
+  skillsEnabled?: boolean
   hasParentRouter?: boolean
   toolsConfig?: AgentToolsPolicyConfig
   runtimeId?: string
@@ -51,16 +52,13 @@ export function isRouterToolSummaryAllowed(
   tool: Pick<AgentToolSummary, 'name' | 'source' | 'visibility'>,
   opts?: {
     toolPolicy?: RouterToolPolicy
+    skillsEnabled?: boolean
     toolsConfig?: AgentToolsPolicyConfig
     runtimeId?: string
   }
 ): boolean {
   if (opts?.toolsConfig) {
     if (opts.toolsConfig.enabled === false) return false
-    const group = classifyToolGroup(tool)
-    if (opts.toolsConfig.groups && opts.toolsConfig.groups[group] === false) {
-      return false
-    }
     if (opts.runtimeId && opts.toolsConfig.perRuntime) {
       const override = opts.toolsConfig.perRuntime[opts.runtimeId]
       if (override?.enabled === false) return false
@@ -76,6 +74,24 @@ export function isRouterToolSummaryAllowed(
   const visibility = tool.visibility ?? 'all'
   if (visibility === 'worker') return false
   const policy = opts?.toolPolicy ?? DEFAULT_ROUTER_TOOL_POLICY
+  if (policy.deny && policy.deny.some((pat) => matchToolPattern(pat, tool.name))) {
+    return false
+  }
+
+  if (
+    (tool.name === 'router.skill.list' || tool.name === 'router.skill.read') &&
+    opts?.skillsEnabled !== false
+  ) {
+    return true
+  }
+
+  if (opts?.toolsConfig) {
+    const group = classifyToolGroup(tool)
+    if (opts.toolsConfig.groups && opts.toolsConfig.groups[group] === false) {
+      return false
+    }
+  }
+
   const allowList =
     Array.isArray(policy.allow) && policy.allow.length > 0
       ? policy.allow
@@ -91,12 +107,7 @@ export function isRouterToolSummaryAllowed(
     return false
   }
 
-  const allowed = allowList.some((pat) => matchToolPattern(pat, tool.name))
-  if (!allowed) return false
-  if (policy.deny && policy.deny.some((pat) => matchToolPattern(pat, tool.name))) {
-    return false
-  }
-  return true
+  return allowList.some((pat) => matchToolPattern(pat, tool.name))
 }
 
 export class AgentToolRegistry {
@@ -163,6 +174,7 @@ export class AgentToolRegistry {
     // callerKind === 'router'
     return isRouterToolSummaryAllowed(tool, {
       toolPolicy: filter?.toolPolicy,
+      skillsEnabled: filter?.skillsEnabled,
       toolsConfig: filter?.toolsConfig,
       runtimeId: filter?.runtimeId,
     })

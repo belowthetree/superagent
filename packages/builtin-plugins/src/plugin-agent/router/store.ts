@@ -27,8 +27,8 @@ function normalizeStringList(raw?: string[]): string[] | undefined {
 
 function normalizeSkillPolicy(policy?: Partial<RouterSkillPolicy>): RouterSkillPolicy {
   const src = policy ?? DEFAULT_ROUTER_SKILL_POLICY
-  const allow = normalizeStringList(src.allow)
-  const deny = normalizeStringList(src.deny)
+  const allow = normalizeStringList(src.allow?.map((s) => s.toLowerCase()))
+  const deny = normalizeStringList(src.deny?.map((s) => s.toLowerCase()))
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_ROUTER_SKILL_POLICY.enabled,
     ...(allow ? { allow } : {}),

@@ -204,6 +204,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [sessionUsage, setSessionUsage] = useState<SessionUsageSummary | null>(null)
   const [providerCommands, setProviderCommands] = useState<AgentSlashCommand[]>([])
   const [routerSkillCommands, setRouterSkillCommands] = useState<AgentSlashCommand[]>([])
+  const [toolsRefreshTick, setToolsRefreshTick] = useState(0)
   const [cursorPos, setCursorPos] = useState(0)
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashActiveIdx, setSlashActiveIdx] = useState(0)
@@ -532,6 +533,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }),
       rpc.on('router:updated', () => {
         void refreshRouters()
+      }),
+      rpc.on('agent:tools-updated', () => {
+        setToolsRefreshTick((t) => t + 1)
       }),
       rpc.on<RouterEvent>('router:event', (ev) => {
         if (ev?.type === 'user-notify' && ev.message) {
@@ -1262,7 +1266,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return () => {
       cancelled = true
     }
-  }, [rpc, activeRouterIdForSkills, routers])
+  }, [rpc, activeRouterIdForSkills, routers, agentConfig, toolsRefreshTick])
 
   const availableSlashCommands = useMemo(
     () =>

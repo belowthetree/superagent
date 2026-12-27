@@ -67,6 +67,12 @@ export const CLIENT_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
   },
 ]
 
+export const RESERVED_CLIENT_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
+  CLIENT_SLASH_COMMANDS.flatMap((c) => [c.name, ...(c.aliases ?? [])]).map((n) =>
+    n.trim().toLowerCase()
+  )
+)
+
 export interface SlashCommandQuery {
   query: string
   start: number

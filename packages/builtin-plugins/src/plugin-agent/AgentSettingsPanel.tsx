@@ -292,6 +292,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const [selectedRouterId, setSelectedRouterId] = useState<string>(DEFAULT_SEARCH_ROUTER_ID)
   const [routerSkills, setRouterSkills] = useState<RouterSkillMeta[]>([])
   const [reloadingSkills, setReloadingSkills] = useState(false)
+  const [toolsRefreshTick, setToolsRefreshTick] = useState(0)
   const [routerMsg, setRouterMsg] = useState('')
   const [showDispatchHistory, setShowDispatchHistory] = useState(false)
   const [probeResults, setProbeResults] = useState<Record<string, TriggerProbeResult>>({})
@@ -309,6 +310,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     allowCreateWorkspace: boolean
     sessionStrategy: 'persistent' | 'per-trigger' | 'per-correlation'
     toolAllow: string
+    includeDesktopTools: boolean
+    includePluginTools: boolean
+    includeMcpTools: boolean
     memoryPolicy: RouterMemoryPolicy
     skillPolicy: RouterSkillPolicy
     systemPrompt: string
@@ -495,16 +499,37 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     if (Array.isArray(dList)) setRouterDispatches(dList)
   }, [rpc, selectedRouterId])
 
-  const skillsTargetRouterId = routerDraft ? (routerDraft.id ?? '') : selectedRouterId
+  const draftToolAllow = routerDraft?.toolAllow ?? ''
+  const draftIncludeDesktop = Boolean(routerDraft?.includeDesktopTools)
+  const draftIncludePlugin = Boolean(routerDraft?.includePluginTools)
+  const draftIncludeMcp = Boolean(routerDraft?.includeMcpTools)
+  const draftProviderEncoded = routerDraft?.providerEncoded ?? ''
+  const draftSkillAllowKey = (routerDraft?.skillPolicy.allow ?? []).join(',')
+  const draftSkillDenyKey = (routerDraft?.skillPolicy.deny ?? []).join(',')
+  const draftSkillMaxItems =
+    routerDraft?.skillPolicy.maxIndexItems ?? DEFAULT_ROUTER_SKILL_POLICY.maxIndexItems ?? 24
+  const isEditingRouterDraft = Boolean(routerDraft)
+  const skillsTargetRouterId = isEditingRouterDraft ? (routerDraft?.id ?? '') : selectedRouterId
 
   const refreshRouterSkills = useCallback(
-    async (targetRouterId?: string) => {
+    async (
+      targetRouterId: string | undefined,
+      draftOverride?: {
+        toolPolicy: {
+          allow: string[]
+          includeDesktopTools: boolean
+          includePluginTools: boolean
+          includeMcpTools: boolean
+        }
+        skillPolicy: RouterSkillPolicy
+        runtimeId?: string
+      }
+    ) => {
       const list = await rpc
-        .invoke<RouterSkillMeta[]>(
-          'router.listSkills',
-          targetRouterId || undefined,
-          { includeDisabled: true }
-        )
+        .invoke<RouterSkillMeta[]>('router.listSkills', targetRouterId, {
+          includeDisabled: true,
+          ...(draftOverride ? { draftOverride } : {}),
+        })
         .catch(() => [])
       if (Array.isArray(list)) setRouterSkills(list)
     },
@@ -512,14 +537,62 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   )
 
   useEffect(() => {
+    if (isEditingRouterDraft) {
+      const allow = draftToolAllow
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const allowSkills = draftSkillAllowKey
+        ? draftSkillAllowKey.split(',').filter(Boolean)
+        : undefined
+      const denySkills = draftSkillDenyKey
+        ? draftSkillDenyKey.split(',').filter(Boolean)
+        : undefined
+      const runtimeId = draftProviderEncoded.startsWith('acp:')
+        ? draftProviderEncoded.slice(4) || undefined
+        : draftProviderEncoded.startsWith('llm:')
+          ? 'builtin'
+          : undefined
+      void refreshRouterSkills(skillsTargetRouterId || undefined, {
+        toolPolicy: {
+          allow: allow.length > 0 ? allow : ['router.*'],
+          includeDesktopTools: draftIncludeDesktop,
+          includePluginTools: draftIncludePlugin,
+          includeMcpTools: draftIncludeMcp,
+        },
+        skillPolicy: {
+          enabled: true,
+          ...(allowSkills ? { allow: allowSkills } : {}),
+          ...(denySkills ? { deny: denySkills } : {}),
+          maxIndexItems: draftSkillMaxItems,
+        },
+        ...(runtimeId ? { runtimeId } : {}),
+      })
+      return
+    }
     void refreshRouterSkills(skillsTargetRouterId || undefined)
-  }, [skillsTargetRouterId, routers, refreshRouterSkills])
+  }, [
+    isEditingRouterDraft,
+    skillsTargetRouterId,
+    draftToolAllow,
+    draftIncludeDesktop,
+    draftIncludePlugin,
+    draftIncludeMcp,
+    draftProviderEncoded,
+    draftSkillAllowKey,
+    draftSkillDenyKey,
+    draftSkillMaxItems,
+    routers,
+    agentConfig,
+    toolsRefreshTick,
+    refreshRouterSkills,
+  ])
 
   const handleReloadRouterSkills = useCallback(async () => {
     setReloadingSkills(true)
     try {
       const res = await rpc.invoke<{ count: number; userCount: number }>('router.reloadSkills')
-      await refreshRouterSkills(skillsTargetRouterId || undefined)
+      setToolsRefreshTick((t) => t + 1)
       if (res) {
         setRouterMsg(`已重新扫描技能（共 ${res.count} 项，自定义 ${res.userCount} 项）`)
       }
@@ -528,7 +601,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     } finally {
       setReloadingSkills(false)
     }
-  }, [rpc, refreshRouterSkills, skillsTargetRouterId])
+  }, [rpc])
 
   useEffect(() => {
     void refreshMeta()
@@ -563,6 +636,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       }),
       rpc.on('router:updated', () => {
         void refreshRouters()
+      }),
+      rpc.on('agent:tools-updated', () => {
+        setToolsRefreshTick((t) => t + 1)
       }),
       rpc.on<RouterStatusSummary>('router:status', (st) => {
         if (st) setRouterStatus(st)
@@ -1170,9 +1246,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       toolPolicy: {
         ...(existing?.toolPolicy ?? {}),
         allow: toolAllow.length > 0 ? toolAllow : ['router.*'],
-        includeDesktopTools: existing?.toolPolicy?.includeDesktopTools ?? false,
-        includePluginTools: existing?.toolPolicy?.includePluginTools ?? false,
-        includeMcpTools: existing?.toolPolicy?.includeMcpTools ?? false,
+        includeDesktopTools: routerDraft.includeDesktopTools,
+        includePluginTools: routerDraft.includePluginTools,
+        includeMcpTools: routerDraft.includeMcpTools,
       },
       memoryPolicy: { ...routerDraft.memoryPolicy },
       skillPolicy: {
@@ -2007,11 +2083,22 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               allowCreateWorkspace: Boolean(boundRouter.scope.allowCreateWorkspace),
                               sessionStrategy: boundRouter.sessionStrategy,
                               toolAllow: (boundRouter.toolPolicy?.allow ?? ['router.*']).join(', '),
+                              includeDesktopTools: Boolean(boundRouter.toolPolicy?.includeDesktopTools),
+                              includePluginTools: Boolean(boundRouter.toolPolicy?.includePluginTools),
+                              includeMcpTools: Boolean(boundRouter.toolPolicy?.includeMcpTools),
                               memoryPolicy: boundRouter.memoryPolicy
                                 ? { ...boundRouter.memoryPolicy }
                                 : boundRouter.id === DEFAULT_SEARCH_ROUTER_ID
                                   ? { ...DEFAULT_SEARCH_ROUTER_MEMORY_POLICY }
                                   : { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
+                              skillPolicy: boundRouter.skillPolicy
+                                ? {
+                                    ...DEFAULT_ROUTER_SKILL_POLICY,
+                                    ...boundRouter.skillPolicy,
+                                    ...(boundRouter.skillPolicy.allow ? { allow: [...boundRouter.skillPolicy.allow] } : {}),
+                                    ...(boundRouter.skillPolicy.deny ? { deny: [...boundRouter.skillPolicy.deny] } : {}),
+                                  }
+                                : { ...DEFAULT_ROUTER_SKILL_POLICY },
                               systemPrompt: boundRouter.systemPrompt,
                             })
                             if (encoded) {
@@ -2064,6 +2151,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           allowCreateWorkspace: false,
                           sessionStrategy: 'persistent',
                           toolAllow: 'router.*',
+                          includeDesktopTools: false,
+                          includePluginTools: false,
+                          includeMcpTools: false,
                           memoryPolicy: { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
                           skillPolicy: { ...DEFAULT_ROUTER_SKILL_POLICY },
                           systemPrompt: '',
@@ -2169,6 +2259,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 allowCreateWorkspace: Boolean(r.scope.allowCreateWorkspace),
                                 sessionStrategy: r.sessionStrategy,
                                 toolAllow: (r.toolPolicy?.allow ?? ['router.*']).join(', '),
+                                includeDesktopTools: Boolean(r.toolPolicy?.includeDesktopTools),
+                                includePluginTools: Boolean(r.toolPolicy?.includePluginTools),
+                                includeMcpTools: Boolean(r.toolPolicy?.includeMcpTools),
                                 memoryPolicy: r.memoryPolicy
                                   ? { ...r.memoryPolicy }
                                   : r.id === DEFAULT_SEARCH_ROUTER_ID
@@ -2502,6 +2595,48 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         setRouterDraft((d) => (d ? { ...d, toolAllow: e.target.value } : d))
                       }
                     />
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11.5px]">
+                      <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={routerDraft.includeDesktopTools}
+                          onChange={(e) =>
+                            setRouterDraft((d) =>
+                              d ? { ...d, includeDesktopTools: e.target.checked } : d
+                            )
+                          }
+                        />
+                        <span>内置桌面/挂件/记忆工具 (includeDesktopTools)</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={routerDraft.includePluginTools}
+                          onChange={(e) =>
+                            setRouterDraft((d) =>
+                              d ? { ...d, includePluginTools: e.target.checked } : d
+                            )
+                          }
+                        />
+                        <span>插件工具 (includePluginTools)</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={routerDraft.includeMcpTools}
+                          onChange={(e) =>
+                            setRouterDraft((d) =>
+                              d ? { ...d, includeMcpTools: e.target.checked } : d
+                            )
+                          }
+                        />
+                        <span>外部 MCP 工具 (includeMcpTools)</span>
+                      </label>
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      提示：启用上述开关后，还需在上方工具白名单包含对应前缀（如{' '}
+                      <code>desktop.*, widget.*, memory.*, mcp.*</code> 或 <code>*</code>），对应工具与内置指引技能才会解锁。
+                    </div>
                     <label className="flex items-center gap-2 text-[11.5px] cursor-pointer select-none">
                       <input
                         type="checkbox"

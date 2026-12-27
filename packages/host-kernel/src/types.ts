@@ -66,6 +66,7 @@ import type {
   RouterHooksUpdatedEvent,
   RouterProgressUpdatedEvent,
   RouterSkillDetail,
+  RouterSkillListOptions,
   RouterSkillMeta,
   RouterStatusSummary,
   RouterToolPolicy,
@@ -188,6 +189,7 @@ export interface InternalRouterRunSpec {
   systemPrompt: string
   turnSystemHint?: string
   toolPolicy: RouterToolPolicy
+  skillsEnabled?: boolean
   maxSteps: number
   approvalPolicy?: AgentApprovalPolicy
   trustLevel: RouterTrustLevel
@@ -692,7 +694,7 @@ export interface AgentRouterServiceContract {
   }>
   listHooks(routerId?: string): Promise<{ builtin?: RouterBuiltinPipelineSummary; hooks: RouterHookRuntimeRecord[] }>
   setHookEnabled(hookId: string, enabled: boolean): Promise<{ ok: boolean; error?: string }>
-  listSkills(routerId?: string, opts?: { includeDisabled?: boolean }): Promise<RouterSkillMeta[]>
+  listSkills(routerId?: string, opts?: RouterSkillListOptions): Promise<RouterSkillMeta[]>
   readSkill(
     skillId: string,
     routerId?: string
@@ -761,6 +763,7 @@ declare module '@deepseek-ai/cordis' {
     'agent:event': (event: AgentEvent) => void
     'agent:status': (status: AgentStatusSummary) => void
     'agent:memories-updated': (entries: AgentMemoryEntry[]) => void
+    'agent:tools-updated': () => void
     'agent:emergency-stop': () => void
     'router:updated': () => void
     'router:event': (event: RouterEvent) => void

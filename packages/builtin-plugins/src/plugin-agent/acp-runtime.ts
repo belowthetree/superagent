@@ -1407,6 +1407,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       attachments?: unknown[]
       mcpServers?: AcpHttpMcpServerDeclaration[]
       systemPrompt?: string
+      turnSystemHint?: string
     },
     emit: (ev: AgentEvent) => void,
     signal: AbortSignal
@@ -1531,14 +1532,17 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       this.activeSessionByRun.set(req.runId, acpSessionId)
 
       const trimmedSystemPrompt = req.systemPrompt?.trim()
+      const trimmedTurnHint = req.turnSystemHint?.trim()
       const effectivePrompt =
         isNewSession && trimmedSystemPrompt
           ? `<host_instructions>\n${trimmedSystemPrompt}${
               attachedHostMcp
-                ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list 或 mcp__${HOST_MCP_SERVER_NAME}__router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、desktop.inspect -> desktop__inspect）。`
+                ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list 或 mcp__${HOST_MCP_SERVER_NAME}__router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、router.skill.read -> router__skill__read、desktop.inspect -> desktop__inspect）。`
                 : ''
             }\n</host_instructions>\n\n${req.prompt}`
-          : req.prompt
+          : !isNewSession && trimmedTurnHint
+            ? `<host_turn_context>\n${trimmedTurnHint}\n</host_turn_context>\n\n${req.prompt}`
+            : req.prompt
 
       const res = await conn.request<PromptResponse>('session/prompt', {
         sessionId: acpSessionId,

@@ -100,6 +100,17 @@ export interface RouterSkillDetail extends RouterSkillMeta {
   content: string
 }
 
+export interface RouterSkillListOptions {
+  includeDisabled?: boolean
+  query?: string
+  tag?: string
+  draftOverride?: {
+    toolPolicy?: RouterToolPolicy
+    skillPolicy?: RouterSkillPolicy
+    runtimeId?: string
+  }
+}
+
 export interface RouterMemoryPolicy {
   enabled: boolean
   injectOnNewSession: boolean

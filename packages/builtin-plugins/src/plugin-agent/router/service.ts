@@ -1,6 +1,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_ROUTER_LIMITS,
+  DEFAULT_ROUTER_SKILL_POLICY,
   DEFAULT_ROUTER_TOOL_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
   MAX_MEMORY_LINES,
@@ -26,6 +27,7 @@ import {
   type RouterExecuteCommandResult,
   type RouterHookRuntimeRecord,
   type RouterSkillDetail,
+  type RouterSkillListOptions,
   type RouterSkillMeta,
   type RouterStatusSummary,
   type RouterTrustLevel,
@@ -437,7 +439,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     gw.expose('router.setHookEnabled', (hookId: string, enabled: boolean) =>
       this.setHookEnabled(hookId, enabled)
     )
-    gw.expose('router.listSkills', (routerId?: string, opts?: { includeDisabled?: boolean }) =>
+    gw.expose('router.listSkills', (routerId?: string, opts?: RouterSkillListOptions) =>
       this.listSkills(routerId, opts)
     )
     gw.expose('router.readSkill', (skillId: string, routerId?: string) =>
@@ -1370,6 +1372,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
           systemPrompt: effectiveSystemPrompt,
           ...(turnSystemHint ? { turnSystemHint } : {}),
           toolPolicy,
+          skillsEnabled: router.skillPolicy?.enabled !== false,
           maxSteps: Math.max(1, router.limits?.maxStepsPerRun ?? DEFAULT_ROUTER_LIMITS.maxStepsPerRun),
           approvalPolicy: router.approvalPolicy,
           trustLevel: turn.trustLevel,
@@ -1808,6 +1811,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     return this.ownerCtx.agent.listTools().filter((tool) =>
       isRouterToolSummaryAllowed(tool, {
         toolPolicy,
+        skillsEnabled: router.skillPolicy?.enabled !== false,
         toolsConfig: cfg?.tools,
         runtimeId,
       })
@@ -1828,21 +1832,69 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
   async listSkills(
     routerId?: string,
-    opts?: { includeDisabled?: boolean; query?: string; tag?: string }
+    opts?: RouterSkillListOptions
   ): Promise<RouterSkillMeta[]> {
     await this.readyPromise
-    if (!routerId) {
-      return this.skillRegistry.listAllSkills()
+    const draftOverride = opts?.draftOverride
+    if (!routerId && !draftOverride) {
+      return this.skillRegistry.listAllSkills({ query: opts?.query, tag: opts?.tag })
     }
-    const router = await this.store.getRouter(routerId)
-    if (!router) return []
+    const baseRouter = routerId ? await this.store.getRouter(routerId) : null
+    if (!baseRouter && !draftOverride) return []
+
+    const now = Date.now()
+    const base: RouterAgentConfig = baseRouter ?? {
+      id: routerId || '__draft__',
+      name: '草稿路由',
+      enabled: true,
+      priority: 50,
+      runtime: { runtimeId: 'builtin' },
+      systemPrompt: '',
+      sessionStrategy: 'persistent',
+      scope: { mode: 'explicit' },
+      toolPolicy: { ...DEFAULT_ROUTER_TOOL_POLICY, allow: [...DEFAULT_ROUTER_TOOL_POLICY.allow] },
+      skillPolicy: { ...DEFAULT_ROUTER_SKILL_POLICY },
+      limits: { ...DEFAULT_ROUTER_LIMITS },
+      createdAt: now,
+      updatedAt: now,
+    }
+    const effectiveRouter: RouterAgentConfig = draftOverride
+      ? {
+          ...base,
+          toolPolicy: draftOverride.toolPolicy
+            ? {
+                ...base.toolPolicy,
+                ...draftOverride.toolPolicy,
+                allow:
+                  Array.isArray(draftOverride.toolPolicy.allow) &&
+                  draftOverride.toolPolicy.allow.length > 0
+                    ? [...draftOverride.toolPolicy.allow]
+                    : [...DEFAULT_ROUTER_TOOL_POLICY.allow],
+              }
+            : base.toolPolicy,
+          skillPolicy: draftOverride.skillPolicy
+            ? {
+                ...DEFAULT_ROUTER_SKILL_POLICY,
+                ...base.skillPolicy,
+                ...draftOverride.skillPolicy,
+              }
+            : base.skillPolicy,
+        }
+      : base
+
     const cfg = await this.ownerCtx.agent.getConfig().catch(() => null)
-    const target = await this.resolveRouterExecutionTarget(
-      router,
-      router.id === DEFAULT_SEARCH_ROUTER_ID
-    )
-    const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
-    return this.skillRegistry.listSkillsForRouter(router, allowedTools, opts)
+    const effectiveRuntimeId = draftOverride?.runtimeId
+      ? draftOverride.runtimeId
+      : (await this.resolveRouterExecutionTarget(
+          effectiveRouter,
+          effectiveRouter.id === DEFAULT_SEARCH_ROUTER_ID
+        )).runtimeId
+    const allowedTools = this.getAllowedToolsForRouter(effectiveRouter, cfg, effectiveRuntimeId)
+    return this.skillRegistry.listSkillsForRouter(effectiveRouter, allowedTools, {
+      includeDisabled: opts?.includeDisabled,
+      query: opts?.query,
+      tag: opts?.tag,
+    })
   }
 
   async readSkill(
