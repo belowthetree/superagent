@@ -18,6 +18,7 @@ import type {
   AgentRunStatus,
   AgentRuntimeInfo,
   AgentSessionDetail,
+  AgentSessionMemorySnapshot,
   AgentSessionMeta,
   AgentSlashCommand,
   AgentStatusSummary,
@@ -55,11 +56,17 @@ import type {
   RecoverySnapshot,
   RouterAgentConfig,
   RouterBuiltinPipelineSummary,
+  RouterCommandInvocation,
+  RouterCommandSource,
   RouterEvent,
+  RouterExecuteCommandRequest,
+  RouterExecuteCommandResult,
   RouterHookPoint,
   RouterHookRuntimeRecord,
   RouterHooksUpdatedEvent,
   RouterProgressUpdatedEvent,
+  RouterSkillDetail,
+  RouterSkillMeta,
   RouterStatusSummary,
   RouterToolPolicy,
   RouterTrustLevel,
@@ -97,7 +104,7 @@ import type { SwitcherNavDir } from './services/window-switcher'
 export interface LlmServiceContract {
   chat(
     messages: LlmMessage[],
-    options?: { temperature?: number; model?: string; providerId?: string }
+    options?: { temperature?: number; model?: string; providerId?: string; signal?: AbortSignal }
   ): Promise<string>
   chatStream(
     req: LlmChatStreamRequest,
@@ -165,6 +172,7 @@ export interface AgentRuntimeAdapter {
       attachments?: unknown[]
       mcpServers?: AcpHttpMcpServerDeclaration[]
       systemPrompt?: string
+      turnSystemHint?: string
     },
     emit: (ev: AgentEvent) => void,
     signal: AbortSignal
@@ -178,6 +186,7 @@ export interface AgentRuntimeAdapter {
 export interface InternalRouterRunSpec {
   routerId: string
   systemPrompt: string
+  turnSystemHint?: string
   toolPolicy: RouterToolPolicy
   maxSteps: number
   approvalPolicy?: AgentApprovalPolicy
@@ -311,6 +320,22 @@ export interface AgentServiceContract {
   addMemory(text: string, tags?: string[], sourceSessionId?: string): Promise<AgentMemoryEntry>
   updateMemory(id: string, patch: { text?: string; tags?: string[] }): Promise<AgentMemoryEntry | null>
   deleteMemory(id: string): Promise<boolean>
+  replaceMemories(
+    lines: Array<{ text: string; tags?: string[] }>,
+    opts?: {
+      sourceSessionId?: string
+      maxLines?: number
+      baseSnapshot?: Record<string, number>
+    }
+  ): Promise<AgentMemoryEntry[]>
+  updateSessionMemoryMeta(
+    sessionId: string,
+    patch: {
+      injectedMemorySnapshot?: AgentSessionMemorySnapshot
+      lastDistilledMessageId?: string
+      lastDistilledAt?: number
+    }
+  ): Promise<boolean>
   listTools(): AgentToolSummary[]
   registerTool(tool: AgentTool): () => void
   listRuntimes(): Promise<AgentRuntimeInfo[]>
@@ -603,6 +628,7 @@ export interface RouterHostHookContext {
   targetSessionId?: string
   prompt?: string
   envelope?: AgentCommEnvelope
+  command?: RouterCommandInvocation
   resultText?: string
   error?: string
 }
@@ -615,6 +641,7 @@ export type RouterHostHookResult =
   | { patchEvent?: Partial<TriggerEvent> }
   | { overrideRouterIds?: string[] }
   | { patchPrompt?: string }
+  | { patchCommandArg?: string }
 
 export interface RouterHostHook {
   id: string
@@ -625,6 +652,7 @@ export interface RouterHostHook {
   description?: string
   pluginId?: string
   routerIds?: string[]
+  commandNames?: string[]
   configurable?: boolean
   handler: (ctx: RouterHostHookContext) => Promise<RouterHostHookResult> | RouterHostHookResult
 }
@@ -664,11 +692,18 @@ export interface AgentRouterServiceContract {
   }>
   listHooks(routerId?: string): Promise<{ builtin?: RouterBuiltinPipelineSummary; hooks: RouterHookRuntimeRecord[] }>
   setHookEnabled(hookId: string, enabled: boolean): Promise<{ ok: boolean; error?: string }>
+  listSkills(routerId?: string, opts?: { includeDisabled?: boolean }): Promise<RouterSkillMeta[]>
+  readSkill(
+    skillId: string,
+    routerId?: string
+  ): Promise<{ ok: true; skill: RouterSkillDetail } | { ok: false; code: string; message: string }>
+  reloadSkills(): Promise<{ count: number; userCount: number }>
   dispatchFromSearch(routerId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
   dispatchToRouterSession(routerId: string, sessionId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
+  executeCommand(req: RouterExecuteCommandRequest): Promise<RouterExecuteCommandResult>
   resetRouterSession(
     routerId: string,
-    opts?: { previousSessionId?: string }
+    opts?: { previousSessionId?: string; command?: 'new' | 'clear'; source?: RouterCommandSource }
   ): Promise<AgentSessionDetail>
   restoreRouterSession(sessionId: string): Promise<AgentSessionDetail | null>
   registerHook(hook: RouterHostHook): () => void
@@ -725,6 +760,7 @@ declare module '@deepseek-ai/cordis' {
     'llm:provider-changed': (provider: LlmProviderConfig) => void
     'agent:event': (event: AgentEvent) => void
     'agent:status': (status: AgentStatusSummary) => void
+    'agent:memories-updated': (entries: AgentMemoryEntry[]) => void
     'agent:emergency-stop': () => void
     'router:updated': () => void
     'router:event': (event: RouterEvent) => void

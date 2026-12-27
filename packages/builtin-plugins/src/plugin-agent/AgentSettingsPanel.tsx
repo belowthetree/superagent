@@ -34,8 +34,11 @@ import {
   BUILTIN_ACP_AGENT_IDS,
   DEFAULT_AGENT_TOOLS_POLICY,
   DEFAULT_APPEARANCE_CONFIG,
+  DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY,
   DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
+  DEFAULT_ROUTER_SKILL_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
+  DEFAULT_SEARCH_ROUTER_MEMORY_POLICY,
   LLM_API_PROTOCOL_OPTIONS,
   REASONING_EFFORT_OPTIONS,
   THIRD_PARTY_PROVIDER_PRESETS,
@@ -64,6 +67,9 @@ import {
   type MergedDeskConfig,
   type ProviderModelsResponse,
   type RouterAgentConfig,
+  type RouterMemoryPolicy,
+  type RouterSkillMeta,
+  type RouterSkillPolicy,
   type RouterStatusSummary,
   type RouterWorkspaceScopeMode,
   type ThemeMode,
@@ -110,7 +116,7 @@ const NAV_ITEMS: Array<{ id: AgentSettingsTab; label: string; icon: React.Compon
 const TOOL_GROUP_META: Record<AgentToolGroupId, { title: string; hint: string }> = {
   desktop: { title: '桌面与窗口', hint: '窗口布局、主题、搜索文件、剪贴板与系统信息' },
   widgets: { title: '挂件开发', hint: '生成、修改、修复、移除或销毁桌面挂件' },
-  memory: { title: '长期记忆', hint: '检索、写入或删除用户长期记忆' },
+  memory: { title: '长期记忆', hint: '供路由检索、写入或删除长期记忆（普通会话不启用）' },
   orchestration: { title: '路由编排', hint: '工作区、会话、触发器管理与跨会话通信' },
   plugins: { title: '插件工具', hint: '已启用插件通过 manifest 声明的扩展工具' },
   externalMcp: { title: '外部 MCP 工具', hint: '从外部 MCP 服务器挂载的工具' },
@@ -284,6 +290,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const [routerStatus, setRouterStatus] = useState<RouterStatusSummary | null>(null)
   const [routerDispatches, setRouterDispatches] = useState<AgentCommEnvelope[]>([])
   const [selectedRouterId, setSelectedRouterId] = useState<string>(DEFAULT_SEARCH_ROUTER_ID)
+  const [routerSkills, setRouterSkills] = useState<RouterSkillMeta[]>([])
+  const [reloadingSkills, setReloadingSkills] = useState(false)
   const [routerMsg, setRouterMsg] = useState('')
   const [showDispatchHistory, setShowDispatchHistory] = useState(false)
   const [probeResults, setProbeResults] = useState<Record<string, TriggerProbeResult>>({})
@@ -301,6 +309,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     allowCreateWorkspace: boolean
     sessionStrategy: 'persistent' | 'per-trigger' | 'per-correlation'
     toolAllow: string
+    memoryPolicy: RouterMemoryPolicy
+    skillPolicy: RouterSkillPolicy
     systemPrompt: string
   } | null>(null)
   const [routerDraftModels, setRouterDraftModels] = useState<ProviderModelsResponse | null>(null)
@@ -484,6 +494,41 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     if (rSt) setRouterStatus(rSt)
     if (Array.isArray(dList)) setRouterDispatches(dList)
   }, [rpc, selectedRouterId])
+
+  const skillsTargetRouterId = routerDraft ? (routerDraft.id ?? '') : selectedRouterId
+
+  const refreshRouterSkills = useCallback(
+    async (targetRouterId?: string) => {
+      const list = await rpc
+        .invoke<RouterSkillMeta[]>(
+          'router.listSkills',
+          targetRouterId || undefined,
+          { includeDisabled: true }
+        )
+        .catch(() => [])
+      if (Array.isArray(list)) setRouterSkills(list)
+    },
+    [rpc]
+  )
+
+  useEffect(() => {
+    void refreshRouterSkills(skillsTargetRouterId || undefined)
+  }, [skillsTargetRouterId, routers, refreshRouterSkills])
+
+  const handleReloadRouterSkills = useCallback(async () => {
+    setReloadingSkills(true)
+    try {
+      const res = await rpc.invoke<{ count: number; userCount: number }>('router.reloadSkills')
+      await refreshRouterSkills(skillsTargetRouterId || undefined)
+      if (res) {
+        setRouterMsg(`已重新扫描技能（共 ${res.count} 项，自定义 ${res.userCount} 项）`)
+      }
+    } catch (err) {
+      setRouterMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setReloadingSkills(false)
+    }
+  }, [rpc, refreshRouterSkills, skillsTargetRouterId])
 
   useEffect(() => {
     void refreshMeta()
@@ -1128,6 +1173,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         includeDesktopTools: existing?.toolPolicy?.includeDesktopTools ?? false,
         includePluginTools: existing?.toolPolicy?.includePluginTools ?? false,
         includeMcpTools: existing?.toolPolicy?.includeMcpTools ?? false,
+      },
+      memoryPolicy: { ...routerDraft.memoryPolicy },
+      skillPolicy: {
+        enabled: routerDraft.skillPolicy.enabled,
+        ...(routerDraft.skillPolicy.allow ? { allow: [...routerDraft.skillPolicy.allow] } : {}),
+        deny: [...(routerDraft.skillPolicy.deny ?? [])],
+        maxIndexItems: routerDraft.skillPolicy.maxIndexItems ?? DEFAULT_ROUTER_SKILL_POLICY.maxIndexItems,
       },
       systemPrompt: routerDraft.systemPrompt,
     }
@@ -1955,6 +2007,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               allowCreateWorkspace: Boolean(boundRouter.scope.allowCreateWorkspace),
                               sessionStrategy: boundRouter.sessionStrategy,
                               toolAllow: (boundRouter.toolPolicy?.allow ?? ['router.*']).join(', '),
+                              memoryPolicy: boundRouter.memoryPolicy
+                                ? { ...boundRouter.memoryPolicy }
+                                : boundRouter.id === DEFAULT_SEARCH_ROUTER_ID
+                                  ? { ...DEFAULT_SEARCH_ROUTER_MEMORY_POLICY }
+                                  : { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
                               systemPrompt: boundRouter.systemPrompt,
                             })
                             if (encoded) {
@@ -2007,6 +2064,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           allowCreateWorkspace: false,
                           sessionStrategy: 'persistent',
                           toolAllow: 'router.*',
+                          memoryPolicy: { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
+                          skillPolicy: { ...DEFAULT_ROUTER_SKILL_POLICY },
                           systemPrompt: '',
                         })
                         setRouterDraftModels(null)
@@ -2110,6 +2169,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 allowCreateWorkspace: Boolean(r.scope.allowCreateWorkspace),
                                 sessionStrategy: r.sessionStrategy,
                                 toolAllow: (r.toolPolicy?.allow ?? ['router.*']).join(', '),
+                                memoryPolicy: r.memoryPolicy
+                                  ? { ...r.memoryPolicy }
+                                  : r.id === DEFAULT_SEARCH_ROUTER_ID
+                                    ? { ...DEFAULT_SEARCH_ROUTER_MEMORY_POLICY }
+                                    : { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
+                                skillPolicy: r.skillPolicy
+                                  ? {
+                                      ...DEFAULT_ROUTER_SKILL_POLICY,
+                                      ...r.skillPolicy,
+                                      ...(r.skillPolicy.allow ? { allow: [...r.skillPolicy.allow] } : {}),
+                                      ...(r.skillPolicy.deny ? { deny: [...r.skillPolicy.deny] } : {}),
+                                    }
+                                  : { ...DEFAULT_ROUTER_SKILL_POLICY },
                                 systemPrompt: r.systemPrompt,
                               })
                               if (encoded) {
@@ -2442,6 +2514,194 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       />
                       <span>允许该路由新建工作区</span>
                     </label>
+                    <div
+                      className="rounded-lg p-2.5 flex flex-col gap-1.5"
+                      style={{
+                        background: 'var(--desk-bg-control)',
+                        border: '1px solid var(--desk-separator)',
+                      }}
+                    >
+                      <label className="flex items-center gap-2 text-[11.5px] font-medium cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={routerDraft.memoryPolicy.enabled}
+                          onChange={(e) =>
+                            setRouterDraft((d) =>
+                              d
+                                ? {
+                                    ...d,
+                                    memoryPolicy: {
+                                      ...d.memoryPolicy,
+                                      enabled: e.target.checked,
+                                    },
+                                  }
+                                : d
+                            )
+                          }
+                        />
+                        <span>启用长期记忆策略（与右侧记忆抽屉共用，最多 20 行）</span>
+                      </label>
+                      {routerDraft.memoryPolicy.enabled && (
+                        <div className="pl-5 flex flex-col gap-1 text-[11px]">
+                          <label className="flex items-center gap-2 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={routerDraft.memoryPolicy.injectOnNewSession}
+                              onChange={(e) =>
+                                setRouterDraft((d) =>
+                                  d
+                                    ? {
+                                        ...d,
+                                        memoryPolicy: {
+                                          ...d.memoryPolicy,
+                                          injectOnNewSession: e.target.checked,
+                                        },
+                                      }
+                                    : d
+                                )
+                              }
+                            />
+                            <span>新建路由会话时自动注入并锁定记忆快照</span>
+                          </label>
+                          <label className="flex items-center gap-2 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={routerDraft.memoryPolicy.distillOnReset}
+                              onChange={(e) =>
+                                setRouterDraft((d) =>
+                                  d
+                                    ? {
+                                        ...d,
+                                        memoryPolicy: {
+                                          ...d.memoryPolicy,
+                                          distillOnReset: e.target.checked,
+                                        },
+                                      }
+                                    : d
+                                )
+                              }
+                            />
+                            <span>使用 /new、/clear 或新建路由会话时后台提炼更新记忆</span>
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                    <div
+                      className="rounded-lg p-2.5 flex flex-col gap-2"
+                      style={{
+                        background: 'var(--desk-bg-control)',
+                        border: '1px solid var(--desk-separator)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <label className="flex items-center gap-2 text-[11.5px] font-medium cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={routerDraft.skillPolicy.enabled}
+                            onChange={(e) =>
+                              setRouterDraft((d) =>
+                                d
+                                  ? {
+                                      ...d,
+                                      skillPolicy: {
+                                        ...d.skillPolicy,
+                                        enabled: e.target.checked,
+                                      },
+                                    }
+                                  : d
+                              )
+                            }
+                          />
+                          <span>启用路由技能系统（按需加载工具使用指引与自定义技能）</span>
+                        </label>
+                        <button
+                          type="button"
+                          disabled={reloadingSkills}
+                          onClick={() => void handleReloadRouterSkills()}
+                          className="desk-btn desk-btn-sm desk-pressable shrink-0"
+                        >
+                          <RefreshCw size={11} className={reloadingSkills ? 'animate-spin' : undefined} />
+                          <span>重新扫描</span>
+                        </button>
+                      </div>
+                      <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                        自定义技能目录：<code>userdata/agent/skills/&lt;skill-id&gt;/SKILL.md</code>
+                      </div>
+                      {routerDraft.skillPolicy.enabled && routerSkills.length > 0 && (
+                        <div className="flex flex-col gap-1 max-h-[200px] overflow-y-auto pr-0.5">
+                          {routerSkills.map((sk) => {
+                            const deniedSet = new Set(routerDraft.skillPolicy.deny ?? [])
+                            const checked = !deniedSet.has(sk.id)
+                            const reasonLabel =
+                              sk.disabledReason === 'tools-unavailable'
+                                ? '未放行对应工具'
+                                : sk.disabledReason === 'router-mismatch'
+                                  ? '不适用此路由'
+                                  : sk.disabledReason === 'not-allowed'
+                                    ? '不在白名单'
+                                    : sk.disabledReason === 'policy-disabled'
+                                      ? '策略已关闭'
+                                      : null
+                            return (
+                              <label
+                                key={sk.id}
+                                className="flex items-start gap-2 rounded-md px-2 py-1.5 cursor-pointer select-none"
+                                style={{
+                                  background: 'var(--desk-bg-raised)',
+                                  border: '1px solid var(--desk-border)',
+                                  opacity: sk.disabledReason === 'tools-unavailable' ? 0.72 : 1,
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  className="mt-0.5 shrink-0"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const nextDenied = new Set(routerDraft.skillPolicy.deny ?? [])
+                                    if (e.target.checked) nextDenied.delete(sk.id)
+                                    else nextDenied.add(sk.id)
+                                    setRouterDraft((d) =>
+                                      d
+                                        ? {
+                                            ...d,
+                                            skillPolicy: {
+                                              ...d.skillPolicy,
+                                              deny: Array.from(nextDenied),
+                                            },
+                                          }
+                                        : d
+                                    )
+                                  }}
+                                />
+                                <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-[11.5px] font-medium">{sk.name}</span>
+                                    <code
+                                      className="text-[10px]"
+                                      style={{ color: 'var(--desk-text-secondary)' }}
+                                    >
+                                      {sk.id}
+                                    </code>
+                                    <span className="desk-chip">
+                                      {sk.source === 'user' ? '自定义' : '内置'}
+                                    </span>
+                                    {reasonLabel && (
+                                      <span className="desk-chip desk-chip-warning">{reasonLabel}</span>
+                                    )}
+                                  </div>
+                                  <div
+                                    className="text-[10.5px] leading-snug"
+                                    style={{ color: 'var(--desk-text-secondary)' }}
+                                  >
+                                    {sk.description}
+                                  </div>
+                                </div>
+                              </label>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
                     <textarea
                       rows={3}
                       className="desk-field text-[12px]"
@@ -2887,7 +3147,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               </div>
 
               <label className="flex items-center justify-between cursor-pointer desk-card px-3 py-2.5">
-                <span>启用长期记忆自动召回</span>
+                <span>启用路由长期记忆（全局总开关）</span>
                 <input
                   type="checkbox"
                   checked={agentConfig?.memoryEnabled !== false}

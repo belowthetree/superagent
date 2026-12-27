@@ -3,8 +3,14 @@ import type { AgentSlashCommand } from '@superagent/shared'
 export const CLIENT_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
   {
     name: 'new',
-    aliases: ['clear'],
     description: '新建会话（路由中重置当前路由会话）',
+    source: 'client',
+    kind: 'command',
+    execution: 'immediate',
+  },
+  {
+    name: 'clear',
+    description: '清空当前对话并开启新会话（路由中触发 /clear 指令钩子）',
     source: 'client',
     kind: 'command',
     execution: 'immediate',
@@ -131,7 +137,7 @@ export function filterSlashCommands(
 
 export function resolveDirectClientSlashCommand(
   text: string
-): { command: AgentSlashCommand; arg: string } | null {
+): { command: AgentSlashCommand; rawName: string; arg: string } | null {
   const trimmed = text.trim()
   if (!trimmed.startsWith('/')) return null
   const rest = trimmed.slice(1)
@@ -145,7 +151,7 @@ export function resolveDirectClientSlashCommand(
       (c.aliases ?? []).some((a) => a.toLowerCase() === name)
   )
   if (!matched) return null
-  return { command: matched, arg }
+  return { command: matched, rawName: name, arg }
 }
 
 export function applySlashCommandSelection(

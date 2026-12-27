@@ -30,6 +30,7 @@ import {
   type DeckPagerSide,
   type ProgressStatus,
   type RouterEvent,
+  type RouterHookPoint,
   type RouterHooksUpdatedEvent,
   type RouterProgressUpdatedEvent,
   type RouterViewerDetail,
@@ -69,6 +70,8 @@ export interface RouterViewerPanelProps {
   onReturnToChat: () => void
   onOpenSession: (sessionId: string) => void
   renderPluginDetailSlot?: (req: PluginDetailSlotRequest) => React.ReactNode
+  initialOverview?: RouterViewerOverview | null
+  initialDetail?: RouterViewerDetail | null
 }
 
 function StatusDot({ status }: { status?: ProgressStatus | 'active' | 'paused' | 'stopped' | 'error' | 'idle' | 'waiting-approval' | 'queued' }) {
@@ -95,13 +98,15 @@ function toneBadgeStyle(tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'd
   return { background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }
 }
 
-const HOOK_POINT_LABELS: Record<string, string> = {
+const HOOK_POINT_LABELS: Record<RouterHookPoint, string> = {
   'router:before-trigger': '触发前',
   'router:before-route': '路由前',
   'router:before-dispatch': '派发前',
   'router:after-dispatch': '派发后',
   'router:after-run': '完成后',
   'router:on-error': '异常时',
+  'router:before-command': '指令前',
+  'router:after-command': '指令后',
 }
 
 const SESSION_STATUS_LABELS: Record<string, string> = {
@@ -130,14 +135,16 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
   onReturnToChat,
   onOpenSession,
   renderPluginDetailSlot,
+  initialOverview = null,
+  initialDetail = null,
 }) => {
   const isMirrored = pagerSide === 'left'
   const { enterDir } = getDeckDirections(pagerSide)
   const intoLanesLabel = isMirrored ? '→' : '←'
   const returnKeyLabel = enterDir === 'r' ? 'Win+→' : 'Win+←'
 
-  const [overview, setOverview] = useState<RouterViewerOverview | null>(null)
-  const [detail, setDetail] = useState<RouterViewerDetail | null>(null)
+  const [overview, setOverview] = useState<RouterViewerOverview | null>(initialOverview)
+  const [detail, setDetail] = useState<RouterViewerDetail | null>(initialDetail)
   const [loading, setLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
@@ -148,7 +155,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
 
   const [nav, setNav] = useState<RouterViewerNavState>({
     zone: 'routers',
-    selectedRouterId: null,
+    selectedRouterId: initialDetail?.router.id ?? initialOverview?.routers[0]?.id ?? null,
     activeItemKey: null,
     expandedKeys: [],
     drawerItem: null,
@@ -824,6 +831,11 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                 <span className="desk-chip">队列 {detail.builtinPipeline.queuePolicy}</span>
                 <span className="desk-chip">委托 ≤{detail.builtinPipeline.maxDelegationDepth}</span>
                 <span className="desk-chip">审批 {detail.builtinPipeline.approvalPolicy}</span>
+                {typeof detail.builtinPipeline.enabledSkillCount === 'number' && (
+                  <span className="desk-chip tabular-nums">
+                    技能 {detail.builtinPipeline.enabledSkillCount}
+                  </span>
+                )}
                 <span className="desk-chip" style={toneBadgeStyle('success')}>
                   污点降权已启用
                 </span>
@@ -862,6 +874,11 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                             {hook.label}
                           </span>
                           <span className="desk-chip">{HOOK_POINT_LABELS[hook.point] ?? hook.point}</span>
+                          {hook.commandNames && hook.commandNames.length > 0 && (
+                            <span className="desk-chip font-mono">
+                              {hook.commandNames.map((n) => `/${n.replace(/^\/+/, '')}`).join(', ')}
+                            </span>
+                          )}
                           {!hook.configurable && (
                             <span className="desk-chip" style={toneBadgeStyle('warning')}>不可禁用</span>
                           )}

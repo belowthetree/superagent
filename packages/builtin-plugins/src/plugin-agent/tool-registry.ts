@@ -39,12 +39,64 @@ export function classifyToolGroup(tool: Pick<AgentTool, 'name' | 'source'>): Age
   return 'desktop'
 }
 
-function matchToolPattern(pattern: string, toolName: string): boolean {
+export function matchToolPattern(pattern: string, toolName: string): boolean {
   if (pattern === '*') return true
   if (pattern === toolName) return true
   if (!pattern.includes('*')) return false
   const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
   return new RegExp(`^${escaped}$`).test(toolName)
+}
+
+export function isRouterToolSummaryAllowed(
+  tool: Pick<AgentToolSummary, 'name' | 'source' | 'visibility'>,
+  opts?: {
+    toolPolicy?: RouterToolPolicy
+    toolsConfig?: AgentToolsPolicyConfig
+    runtimeId?: string
+  }
+): boolean {
+  if (opts?.toolsConfig) {
+    if (opts.toolsConfig.enabled === false) return false
+    const group = classifyToolGroup(tool)
+    if (opts.toolsConfig.groups && opts.toolsConfig.groups[group] === false) {
+      return false
+    }
+    if (opts.runtimeId && opts.toolsConfig.perRuntime) {
+      const override = opts.toolsConfig.perRuntime[opts.runtimeId]
+      if (override?.enabled === false) return false
+      if (
+        Array.isArray(override?.disabledTools) &&
+        override.disabledTools.includes(tool.name)
+      ) {
+        return false
+      }
+    }
+  }
+
+  const visibility = tool.visibility ?? 'all'
+  if (visibility === 'worker') return false
+  const policy = opts?.toolPolicy ?? DEFAULT_ROUTER_TOOL_POLICY
+  const allowList =
+    Array.isArray(policy.allow) && policy.allow.length > 0
+      ? policy.allow
+      : DEFAULT_ROUTER_TOOL_POLICY.allow
+
+  if (tool.source === 'plugin' && !policy.includePluginTools) return false
+  if (tool.source === 'mcp' && !policy.includeMcpTools) return false
+  if (
+    tool.source === 'builtin' &&
+    !tool.name.startsWith('router.') &&
+    !policy.includeDesktopTools
+  ) {
+    return false
+  }
+
+  const allowed = allowList.some((pat) => matchToolPattern(pat, tool.name))
+  if (!allowed) return false
+  if (policy.deny && policy.deny.some((pat) => matchToolPattern(pat, tool.name))) {
+    return false
+  }
+  return true
 }
 
 export class AgentToolRegistry {
@@ -109,29 +161,11 @@ export class AgentToolRegistry {
     }
 
     // callerKind === 'router'
-    if (visibility === 'worker') return false
-    const policy = filter?.toolPolicy ?? DEFAULT_ROUTER_TOOL_POLICY
-    const allowList =
-      Array.isArray(policy.allow) && policy.allow.length > 0
-        ? policy.allow
-        : DEFAULT_ROUTER_TOOL_POLICY.allow
-
-    if (tool.source === 'plugin' && !policy.includePluginTools) return false
-    if (tool.source === 'mcp' && !policy.includeMcpTools) return false
-    if (
-      tool.source === 'builtin' &&
-      !tool.name.startsWith('router.') &&
-      !policy.includeDesktopTools
-    ) {
-      return false
-    }
-
-    const allowed = allowList.some((pat) => matchToolPattern(pat, tool.name))
-    if (!allowed) return false
-    if (policy.deny && policy.deny.some((pat) => matchToolPattern(pat, tool.name))) {
-      return false
-    }
-    return true
+    return isRouterToolSummaryAllowed(tool, {
+      toolPolicy: filter?.toolPolicy,
+      toolsConfig: filter?.toolsConfig,
+      runtimeId: filter?.runtimeId,
+    })
   }
 
   listSummaries(): AgentToolSummary[] {
@@ -339,6 +373,7 @@ export function registerBuiltinDesktopTools(
   add<{ query: string; limit?: number }>({
     name: 'memory.recall',
     source: 'builtin',
+    visibility: 'router',
     risk: 'read',
     description: '按关键词检索用户透明长期记忆（memory.json）',
     inputSchema: {
@@ -751,6 +786,7 @@ export function registerBuiltinDesktopTools(
   add<{ text: string; tags?: string[] }>({
     name: 'memory.remember',
     source: 'builtin',
+    visibility: 'router',
     risk: 'mutate',
     description: '将用户偏好或常用信息写入透明长期记忆（userdata/agent/memory.json）',
     inputSchema: {
@@ -768,6 +804,7 @@ export function registerBuiltinDesktopTools(
   add<{ id: string }>({
     name: 'memory.forget',
     source: 'builtin',
+    visibility: 'router',
     risk: 'mutate',
     description: '按 ID 删除一条长期记忆条目',
     inputSchema: {

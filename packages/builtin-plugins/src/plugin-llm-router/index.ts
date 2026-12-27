@@ -743,8 +743,11 @@ export class LlmRouterService extends Service implements LlmServiceContract {
 
   async chat(
     messages: LlmMessage[],
-    options?: { temperature?: number; model?: string; providerId?: string }
+    options?: { temperature?: number; model?: string; providerId?: string; signal?: AbortSignal }
   ): Promise<string> {
+    if (options?.signal?.aborted) {
+      throw createAbortError(options.signal)
+    }
     await this.state.initPromise
     const targetId = options?.providerId || this.state.activeId
     const raw = this.state.providers.get(targetId)
@@ -766,6 +769,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       instructions,
       messages: modelMessages,
       temperature: options?.temperature ?? 0.3,
+      abortSignal: options?.signal,
     })
     if (!result.text) {
       throw new Error('LLM returned empty content')

@@ -1,14 +1,17 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from '@superagent/host-kernel'
-import type {
-  AgentApprovalRecord,
-  AgentMemoryEntry,
-  AgentSessionDetail,
-  AgentSessionMessage,
-  AgentSessionMeta,
-  AgentWorkspace,
-  LlmMessage,
+import {
+  MAX_MEMORY_LINES,
+  normalizeMemoryLine,
+  type AgentApprovalRecord,
+  type AgentMemoryEntry,
+  type AgentSessionDetail,
+  type AgentSessionMemorySnapshot,
+  type AgentSessionMessage,
+  type AgentSessionMeta,
+  type AgentWorkspace,
+  type LlmMessage,
 } from '@superagent/shared'
 
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
@@ -151,6 +154,7 @@ export class AgentSessionStore {
   readonly workspacesPath: string
 
   private writeTail: Promise<unknown> = Promise.resolve()
+  private onMemoriesChanged: ((entries: AgentMemoryEntry[]) => void) | null = null
 
   constructor(userdataDir: string) {
     this.agentDir = path.join(userdataDir, 'agent')
@@ -744,6 +748,10 @@ export class AgentSessionStore {
 
   // ---- 透明长期记忆（`userdata/agent/memory.json`） ----
 
+  setOnMemoriesChanged(cb: ((entries: AgentMemoryEntry[]) => void) | null): void {
+    this.onMemoriesChanged = cb
+  }
+
   private async readMemoriesUnlocked(): Promise<AgentMemoryEntry[]> {
     try {
       const raw = await fsp.readFile(this.memoryPath, 'utf8')
@@ -754,8 +762,15 @@ export class AgentSessionStore {
     }
   }
 
-  private async writeMemoriesUnlocked(entries: AgentMemoryEntry[]): Promise<void> {
-    await writeAtomic(this.memoryPath, JSON.stringify(entries, null, 2))
+  private async writeMemoriesUnlocked(entries: AgentMemoryEntry[]): Promise<AgentMemoryEntry[]> {
+    const sorted = [...entries].sort((a, b) => b.updatedAt - a.updatedAt)
+    await writeAtomic(this.memoryPath, JSON.stringify(sorted, null, 2))
+    try {
+      this.onMemoriesChanged?.(sorted)
+    } catch {
+      // 忽略监听器异常
+    }
+    return sorted
   }
 
   async listMemories(): Promise<AgentMemoryEntry[]> {
@@ -769,14 +784,35 @@ export class AgentSessionStore {
     sourceSessionId?: string
   ): Promise<AgentMemoryEntry> {
     return this.enqueue(async () => {
-      const clean = text.trim()
+      const clean = normalizeMemoryLine(text)
       if (!clean) throw new Error('记忆内容不能为空')
+      const safeTags = Array.isArray(tags)
+        ? tags.filter((t): t is string => typeof t === 'string')
+        : []
+      const cleanTags = Array.from(new Set(safeTags.map((t) => t.trim()).filter(Boolean)))
       const entries = await this.readMemoriesUnlocked()
+      const key = clean.toLowerCase()
+      const existing = entries.find((e) => normalizeMemoryLine(e.text).toLowerCase() === key)
       const now = Date.now()
+      if (existing) {
+        existing.text = clean
+        existing.tags = Array.from(new Set([...existing.tags, ...cleanTags]))
+        if (!existing.sourceSessionId && sourceSessionId) {
+          existing.sourceSessionId = sourceSessionId
+        }
+        existing.updatedAt = now
+        await this.writeMemoriesUnlocked(entries)
+        return existing
+      }
+      if (entries.length >= MAX_MEMORY_LINES) {
+        throw new Error(
+          `MEMORY_LIMIT_REACHED: 长期记忆已达上限（最多 ${MAX_MEMORY_LINES} 行），请先编辑合并或删除旧条目`
+        )
+      }
       const entry: AgentMemoryEntry = {
         id: `mem-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
         text: clean,
-        tags: Array.from(new Set(tags.map((t) => t.trim()).filter(Boolean))),
+        tags: cleanTags,
         sourceSessionId,
         createdAt: now,
         updatedAt: now,
@@ -788,10 +824,17 @@ export class AgentSessionStore {
   }
 
   async recall(query: string, limit = 6): Promise<AgentMemoryEntry[]> {
-    const entries = await this.readMemoriesUnlocked()
+    const rawEntries = await this.readMemoriesUnlocked()
+    if (rawEntries.length === 0) return []
+    const entries = [...rawEntries]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((entry) => ({ ...entry, text: normalizeMemoryLine(entry.text) }))
+      .filter((entry) => entry.text.length > 0)
+      .slice(0, MAX_MEMORY_LINES)
     if (entries.length === 0) return []
+    const cap = Math.min(MAX_MEMORY_LINES, Math.max(1, Math.floor(limit || 6)))
     const q = query.trim().toLowerCase()
-    if (!q) return [...entries].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit)
+    if (!q) return entries.slice(0, cap)
     const tokens = q.split(/[\s,，。；;、]+/).filter((t) => t.length >= 1)
     const scored = entries.map((entry) => {
       const hay = `${entry.text} ${entry.tags.join(' ')}`.toLowerCase()
@@ -804,28 +847,142 @@ export class AgentSessionStore {
     })
     const matched = scored.filter((s) => s.score > 0)
     matched.sort((a, b) => b.score - a.score || b.entry.updatedAt - a.entry.updatedAt)
-    return matched.slice(0, limit).map((m) => m.entry)
+    return matched.slice(0, cap).map((m) => m.entry)
   }
 
   async updateMemory(
     id: string,
     patch: { text?: string; tags?: string[] }
   ): Promise<AgentMemoryEntry | null> {
+    if (!patch || typeof patch !== 'object') return null
     return this.enqueue(async () => {
       const entries = await this.readMemoriesUnlocked()
       const target = entries.find((m) => m.id === id)
       if (!target) return null
       if (patch.text !== undefined) {
-        const clean = patch.text.trim()
+        const clean = normalizeMemoryLine(patch.text)
         if (!clean) throw new Error('记忆内容不能为空')
+        const key = clean.toLowerCase()
+        const conflict = entries.find(
+          (m) => m.id !== id && normalizeMemoryLine(m.text).toLowerCase() === key
+        )
+        if (conflict) {
+          throw new Error('MEMORY_DUPLICATE: 已存在相同内容的记忆条目，请合并或删除重复项')
+        }
         target.text = clean
       }
-      if (patch.tags !== undefined) {
-        target.tags = Array.from(new Set(patch.tags.map((t) => t.trim()).filter(Boolean)))
+      if (Array.isArray(patch.tags)) {
+        target.tags = Array.from(
+          new Set(
+            patch.tags
+              .filter((t): t is string => typeof t === 'string')
+              .map((t) => t.trim())
+              .filter(Boolean)
+          )
+        )
       }
       target.updatedAt = Date.now()
       await this.writeMemoriesUnlocked(entries)
       return target
+    })
+  }
+
+  async replaceMemories(
+    lines: Array<{ text: string; tags?: string[] }>,
+    opts?: {
+      sourceSessionId?: string
+      maxLines?: number
+      baseSnapshot?: Record<string, number>
+    }
+  ): Promise<AgentMemoryEntry[]> {
+    if (!Array.isArray(lines)) {
+      throw new Error('lines 必须是数组')
+    }
+    const safeOpts = opts && typeof opts === 'object' ? opts : undefined
+    return this.enqueue(async () => {
+      const cap = Math.min(
+        MAX_MEMORY_LINES,
+        Math.max(1, Math.floor(safeOpts?.maxLines ?? MAX_MEMORY_LINES))
+      )
+      const currentEntries = await this.readMemoriesUnlocked()
+      const existingByKey = new Map<string, AgentMemoryEntry>()
+      for (const e of currentEntries) {
+        const k = normalizeMemoryLine(e.text).toLowerCase()
+        if (k && !existingByKey.has(k)) {
+          existingByKey.set(k, e)
+        }
+      }
+
+      const result: AgentMemoryEntry[] = []
+      const usedKeys = new Set<string>()
+      const now = Date.now()
+
+      // 保护蒸馏期间人工或工具并发新增/编辑的条目（置顶优先保留）
+      if (safeOpts?.baseSnapshot && typeof safeOpts.baseSnapshot === 'object') {
+        const snap = safeOpts.baseSnapshot
+        const concurrent = currentEntries
+          .filter((e) => {
+            const baseTs = snap[e.id]
+            return baseTs === undefined || e.updatedAt > baseTs
+          })
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+        for (const e of concurrent) {
+          const clean = normalizeMemoryLine(e.text)
+          const key = clean.toLowerCase()
+          if (!key || usedKeys.has(key)) continue
+          usedKeys.add(key)
+          result.push({ ...e, text: clean })
+          if (result.length >= cap) {
+            return this.writeMemoriesUnlocked(result)
+          }
+        }
+      }
+
+      for (let i = 0; i < lines.length; i += 1) {
+        if (result.length >= cap) break
+        const item = lines[i]
+        if (!item || typeof item !== 'object') continue
+        const clean = normalizeMemoryLine(typeof item.text === 'string' ? item.text : '')
+        const key = clean.toLowerCase()
+        if (!key || usedKeys.has(key)) continue
+        usedKeys.add(key)
+        const hasValidTags = Array.isArray(item.tags)
+        const parsedTags = hasValidTags
+          ? Array.from(
+              new Set(
+                item.tags!
+                  .filter((t): t is string => typeof t === 'string')
+                  .map((t) => t.trim())
+                  .filter(Boolean)
+              )
+            )
+          : undefined
+        const existing = existingByKey.get(key)
+        if (existing) {
+          const nextTags = parsedTags !== undefined ? parsedTags : existing.tags
+          const tagsChanged =
+            nextTags.length !== existing.tags.length ||
+            nextTags.some((t, idx) => t !== existing.tags[idx])
+          const textChanged = clean !== existing.text
+          result.push({
+            ...existing,
+            text: clean,
+            tags: nextTags,
+            updatedAt: textChanged || tagsChanged ? now : existing.updatedAt,
+          })
+        } else {
+          result.push({
+            id: `mem-${now.toString(36)}-${i.toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+            text: clean,
+            tags: parsedTags ?? [],
+            sourceSessionId: safeOpts?.sourceSessionId,
+            createdAt: now,
+            updatedAt: now,
+          })
+        }
+      }
+
+      return this.writeMemoriesUnlocked(result)
     })
   }
 
@@ -835,6 +992,32 @@ export class AgentSessionStore {
       const next = entries.filter((m) => m.id !== id)
       if (next.length === entries.length) return false
       await this.writeMemoriesUnlocked(next)
+      return true
+    })
+  }
+
+  async updateSessionMemoryMeta(
+    sessionId: string,
+    patch: {
+      injectedMemorySnapshot?: AgentSessionMemorySnapshot
+      lastDistilledMessageId?: string
+      lastDistilledAt?: number
+    }
+  ): Promise<boolean> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return false
+      if (patch.injectedMemorySnapshot !== undefined) {
+        detail.injectedMemorySnapshot = patch.injectedMemorySnapshot
+      }
+      if (patch.lastDistilledMessageId !== undefined) {
+        detail.lastDistilledMessageId = patch.lastDistilledMessageId
+      }
+      if (patch.lastDistilledAt !== undefined) {
+        detail.lastDistilledAt = patch.lastDistilledAt
+      }
+      // 直接写会话文件，不改变 updatedAt 与 index.json 排序
+      await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
       return true
     })
   }

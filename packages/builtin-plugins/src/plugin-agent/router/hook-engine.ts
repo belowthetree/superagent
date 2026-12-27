@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import type {
   RouterAgentConfig,
+  RouterCommandInvocation,
   RouterHookPoint,
   RouterHookRuntimeRecord,
   TriggerEvent,
@@ -241,6 +242,8 @@ export class RouterHookEngine {
       'router:after-dispatch': 3,
       'router:after-run': 4,
       'router:on-error': 5,
+      'router:before-command': 6,
+      'router:after-command': 7,
     }
     return filtered
       .sort((a, b) => order[a.point] - order[b.point] || (b.priority ?? 0) - (a.priority ?? 0))
@@ -256,6 +259,7 @@ export class RouterHookEngine {
           description: h.description,
           pluginId: h.pluginId,
           routerIds: h.routerIds ? [...h.routerIds] : undefined,
+          commandNames: h.commandNames ? [...h.commandNames] : undefined,
           configurable,
           enabled: configurable ? !this.disabledHookIds.has(h.id) : true,
           hitCount: st.hitCount,
@@ -283,18 +287,27 @@ export class RouterHookEngine {
     event?: TriggerEvent
     overrideRouterIds?: string[]
     prompt?: string
+    command?: RouterCommandInvocation
   }> {
     const list = this.hooksByPoint.get(point)
     if (!list || list.length === 0) {
-      return { dropped: false, blocked: false, event: baseCtx.event, prompt: baseCtx.prompt }
+      return {
+        dropped: false,
+        blocked: false,
+        event: baseCtx.event,
+        prompt: baseCtx.prompt,
+        command: baseCtx.command,
+      }
     }
 
     let event = baseCtx.event
     let prompt = baseCtx.prompt
+    let command = baseCtx.command
     let overrideRouterIds: string[] | undefined
     const targetRouterId =
-      baseCtx.router?.id ?? event?.routerId ?? baseCtx.trigger?.routerId
+      baseCtx.router?.id ?? event?.routerId ?? baseCtx.trigger?.routerId ?? command?.routerId
     let statsChanged = false
+    const isCommandPoint = point === 'router:before-command' || point === 'router:after-command'
 
     for (const hook of [...list]) {
       if (hook.configurable !== false && this.disabledHookIds.has(hook.id)) {
@@ -305,6 +318,14 @@ export class RouterHookEngine {
           continue
         }
       }
+      if (isCommandPoint && hook.commandNames && hook.commandNames.length > 0) {
+        const allowed = hook.commandNames.map((n) => n.trim().replace(/^\/+/, '').toLowerCase())
+        const cmdName = command?.command?.trim().replace(/^\/+/, '').toLowerCase()
+        const rawName = command?.rawCommand?.trim().replace(/^\/+/, '').toLowerCase()
+        if (!allowed.includes(cmdName ?? '') && !allowed.includes(rawName ?? '')) {
+          continue
+        }
+      }
       const st = this.ensureStats(hook.id)
       const startedAt = Date.now()
       st.hitCount += 1
@@ -312,7 +333,7 @@ export class RouterHookEngine {
       statsChanged = true
       try {
         const res = (await runWithTimeout(
-          () => hook.handler({ ...baseCtx, point, event, prompt }),
+          () => hook.handler({ ...baseCtx, point, event, prompt, command }),
           hook.timeoutMs ?? 3000
         )) as RouterHostHookResult
         st.lastDurationMs = Math.max(0, Date.now() - startedAt)
@@ -320,12 +341,12 @@ export class RouterHookEngine {
         if (res === 'drop') {
           st.dropCount += 1
           if (statsChanged) this.onChanged?.(false)
-          return { dropped: true, blocked: false, event, prompt }
+          return { dropped: true, blocked: false, event, prompt, command }
         }
         if (res === 'block') {
           st.blockCount += 1
           if (statsChanged) this.onChanged?.(false)
-          return { dropped: false, blocked: true, event, prompt }
+          return { dropped: false, blocked: true, event, prompt, command }
         }
         if (res && typeof res === 'object') {
           if ('patchEvent' in res && res.patchEvent && event) {
@@ -336,6 +357,14 @@ export class RouterHookEngine {
           }
           if ('patchPrompt' in res && typeof res.patchPrompt === 'string') {
             prompt = res.patchPrompt
+          }
+          if (
+            point === 'router:before-command' &&
+            'patchCommandArg' in res &&
+            typeof res.patchCommandArg === 'string' &&
+            command
+          ) {
+            command = { ...command, arg: res.patchCommandArg }
           }
         }
       } catch (err) {
@@ -349,6 +378,7 @@ export class RouterHookEngine {
             ...baseCtx,
             event,
             prompt,
+            command,
             error: `Hook ${hook.id} (${point}): ${msg}`,
           })
         }
@@ -356,7 +386,7 @@ export class RouterHookEngine {
     }
 
     if (statsChanged) this.onChanged?.(false)
-    return { dropped: false, blocked: false, event, overrideRouterIds, prompt }
+    return { dropped: false, blocked: false, event, overrideRouterIds, prompt, command }
   }
 
   private checkRateLimit(router: RouterAgentConfig): boolean {

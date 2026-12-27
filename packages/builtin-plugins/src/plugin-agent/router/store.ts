@@ -2,15 +2,64 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from '@superagent/host-kernel'
 import {
+  DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY,
   DEFAULT_ROUTER_LIMITS,
+  DEFAULT_ROUTER_SKILL_POLICY,
   DEFAULT_ROUTER_TOOL_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
+  DEFAULT_SEARCH_ROUTER_MEMORY_POLICY,
   type AgentCommEnvelope,
   type AgentCommStatus,
   type RouterAgentConfig,
   type RouterMailboxMessage,
+  type RouterMemoryPolicy,
+  type RouterSkillPolicy,
   type TriggerInstanceConfig,
 } from '@superagent/shared'
+
+function normalizeStringList(raw?: string[]): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const cleaned = Array.from(
+    new Set(raw.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean))
+  )
+  return cleaned.length > 0 ? cleaned : undefined
+}
+
+function normalizeSkillPolicy(policy?: Partial<RouterSkillPolicy>): RouterSkillPolicy {
+  const src = policy ?? DEFAULT_ROUTER_SKILL_POLICY
+  const allow = normalizeStringList(src.allow)
+  const deny = normalizeStringList(src.deny)
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_ROUTER_SKILL_POLICY.enabled,
+    ...(allow ? { allow } : {}),
+    ...(deny ? { deny } : {}),
+    maxIndexItems: Math.min(
+      64,
+      Math.max(1, Math.floor(src.maxIndexItems ?? DEFAULT_ROUTER_SKILL_POLICY.maxIndexItems ?? 24))
+    ),
+  }
+}
+
+function normalizeMemoryPolicy(
+  policy: Partial<RouterMemoryPolicy> | undefined,
+  fallback: RouterMemoryPolicy
+): RouterMemoryPolicy {
+  const src = policy ?? fallback
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : fallback.enabled,
+    injectOnNewSession:
+      typeof src.injectOnNewSession === 'boolean'
+        ? src.injectOnNewSession
+        : fallback.injectOnNewSession,
+    distillOnReset:
+      typeof src.distillOnReset === 'boolean' ? src.distillOnReset : fallback.distillOnReset,
+    maxLines: Math.min(20, Math.max(1, Math.floor(src.maxLines ?? fallback.maxLines ?? 20))),
+    minMessagesToDistill: Math.min(
+      20,
+      Math.max(1, Math.floor(src.minMessagesToDistill ?? fallback.minMessagesToDistill ?? 2))
+    ),
+  }
+}
 
 const TERMINAL_DISPATCH_STATUSES: ReadonlySet<AgentCommStatus> = new Set([
   'completed',
@@ -57,6 +106,8 @@ export function createDefaultSearchRouterConfig(now = Date.now()): RouterAgentCo
       allowCreateWorkspace: true,
     },
     toolPolicy: { ...DEFAULT_ROUTER_TOOL_POLICY, allow: [...DEFAULT_ROUTER_TOOL_POLICY.allow] },
+    memoryPolicy: { ...DEFAULT_SEARCH_ROUTER_MEMORY_POLICY },
+    skillPolicy: normalizeSkillPolicy(DEFAULT_ROUTER_SKILL_POLICY),
     limits: { ...DEFAULT_ROUTER_LIMITS },
     createdAt: now,
     updatedAt: now,
@@ -129,6 +180,13 @@ export class RouterStore {
             includePluginTools: Boolean(r.toolPolicy?.includePluginTools),
             includeMcpTools: Boolean(r.toolPolicy?.includeMcpTools),
           },
+          memoryPolicy: normalizeMemoryPolicy(
+            r.memoryPolicy,
+            r.id === DEFAULT_SEARCH_ROUTER_ID
+              ? DEFAULT_SEARCH_ROUTER_MEMORY_POLICY
+              : DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY
+          ),
+          skillPolicy: normalizeSkillPolicy(r.skillPolicy),
           limits: {
             ...DEFAULT_ROUTER_LIMITS,
             ...(r.limits ?? {}),
@@ -288,6 +346,13 @@ export class RouterStore {
               ? [...input.toolPolicy.allow]
               : [...DEFAULT_ROUTER_TOOL_POLICY.allow],
         },
+        memoryPolicy: normalizeMemoryPolicy(
+          input.memoryPolicy,
+          id === DEFAULT_SEARCH_ROUTER_ID
+            ? DEFAULT_SEARCH_ROUTER_MEMORY_POLICY
+            : DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY
+        ),
+        skillPolicy: normalizeSkillPolicy(input.skillPolicy),
         limits: {
           ...DEFAULT_ROUTER_LIMITS,
           ...(input.limits ?? {}),
@@ -339,6 +404,23 @@ export class RouterStore {
                     : [...DEFAULT_ROUTER_TOOL_POLICY.allow],
             }
           : cur.toolPolicy,
+        memoryPolicy: patch.memoryPolicy
+          ? normalizeMemoryPolicy(
+              { ...(cur.memoryPolicy ?? DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY), ...patch.memoryPolicy },
+              cur.id === DEFAULT_SEARCH_ROUTER_ID
+                ? DEFAULT_SEARCH_ROUTER_MEMORY_POLICY
+                : DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY
+            )
+          : cur.memoryPolicy ??
+            (cur.id === DEFAULT_SEARCH_ROUTER_ID
+              ? { ...DEFAULT_SEARCH_ROUTER_MEMORY_POLICY }
+              : { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY }),
+        skillPolicy: patch.skillPolicy
+          ? normalizeSkillPolicy({
+              ...(cur.skillPolicy ?? DEFAULT_ROUTER_SKILL_POLICY),
+              ...patch.skillPolicy,
+            })
+          : normalizeSkillPolicy(cur.skillPolicy),
         limits: patch.limits ? { ...cur.limits, ...patch.limits } : cur.limits,
         createdAt: cur.createdAt,
         updatedAt: Date.now(),

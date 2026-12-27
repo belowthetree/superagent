@@ -158,6 +158,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
             rpc={rpc}
             activeDisplayId={displayId}
             initialContext={effectiveContext}
+            active={!isPeek && !isRouterViewer}
             variant="home"
             deckState={deckState}
             onSwitchToDeck={onSwitchToDeck}

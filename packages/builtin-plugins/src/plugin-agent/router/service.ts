@@ -3,19 +3,30 @@ import {
   DEFAULT_ROUTER_LIMITS,
   DEFAULT_ROUTER_TOOL_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
+  MAX_MEMORY_LINES,
   RouterAgentConfigInputSchema,
   TriggerInstanceConfigInputSchema,
+  normalizeMemoryLine,
   sanitizeTriggerDetailBlocks,
   sanitizeTriggerProgressSnapshot,
   validateWithSchema,
   type AgentCommEnvelope,
+  type AgentConfig,
   type AgentEvent,
   type AgentMessageProvenance,
   type AgentSessionDetail,
+  type AgentSessionMemorySnapshot,
+  type AgentToolSummary,
   type RouterAgentConfig,
   type RouterBuiltinPipelineSummary,
+  type RouterCommandInvocation,
+  type RouterCommandSource,
   type RouterEvent,
+  type RouterExecuteCommandRequest,
+  type RouterExecuteCommandResult,
   type RouterHookRuntimeRecord,
+  type RouterSkillDetail,
+  type RouterSkillMeta,
   type RouterStatusSummary,
   type RouterTrustLevel,
   type RouterViewerDetail,
@@ -44,9 +55,17 @@ import type {
 import { RouterStore } from './store'
 import { ScopeGuard } from './scope-guard'
 import { RouterHookEngine, renderProgressActionPrompt } from './hook-engine'
+import {
+  DISTILL_BARRIER_TIMEOUT_MS,
+  RouterMemoryDistiller,
+  formatInjectedMemoryBlock,
+  hasEligibleHumanMessages,
+} from './memory-distiller'
 import { AgentCommBus } from './comm-bus'
 import { TriggerProviderRegistry } from './trigger-registry'
 import { registerRouterTools } from './router-tools'
+import { RouterSkillRegistry, formatInvokedSkillBlock } from './skill-registry'
+import { isRouterToolSummaryAllowed } from '../tool-registry'
 import { createGitLocalTriggerProvider, type GitCommandRunner } from './triggers/git-local'
 import {
   createGithubRepoTriggerProvider,
@@ -58,6 +77,7 @@ export interface AgentRouterServiceOptions {
   gitRunner?: GitCommandRunner
   githubFetchFn?: GithubFetchFn
   githubTokenProvider?: GithubTokenProvider
+  distillBarrierTimeoutMs?: number
 }
 
 interface QueuedTriggerTurn {
@@ -87,8 +107,10 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
   readonly store: RouterStore
   readonly scopeGuard: ScopeGuard
   readonly hookEngine: RouterHookEngine
+  readonly memoryDistiller: RouterMemoryDistiller
   readonly commBus: AgentCommBus
   readonly triggerRegistry: TriggerProviderRegistry
+  readonly skillRegistry: RouterSkillRegistry
 
   private readonly ownerCtx: Context
   private readonly triggerStatuses = new Map<string, TriggerInstanceStatus>()
@@ -115,13 +137,17 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     timer: NodeJS.Timeout | null
   } | null = null
   private readonly readyPromise: Promise<void>
+  private readonly distillBarrierTimeoutMs: number
+  private readonly pendingMemorySnapshots = new Map<string, Promise<AgentSessionMemorySnapshot>>()
   private disposed = false
   private unregisterTools: (() => void) | null = null
 
   constructor(ctx: Context, opts: AgentRouterServiceOptions = {}) {
     super(ctx, 'agentRouter')
     this.ownerCtx = ctx
+    this.distillBarrierTimeoutMs = opts.distillBarrierTimeoutMs ?? DISTILL_BARRIER_TIMEOUT_MS
     this.store = new RouterStore(ctx.hostDeps.userdataDir)
+    this.skillRegistry = new RouterSkillRegistry(ctx.hostDeps.userdataDir)
     this.scopeGuard = new ScopeGuard({
       getWorkspace: async (id) => {
         const list = await ctx.agent.listWorkspaces()
@@ -134,6 +160,57 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       },
     })
     this.hookEngine = new RouterHookEngine()
+    this.memoryDistiller = new RouterMemoryDistiller({
+      ctx,
+      getRouter: (routerId) => this.store.getRouter(routerId),
+      isDistillHookEnabled: () =>
+        !this.hookEngine.getDisabledHookIds().includes('builtin:router-memory-distill'),
+      onNotify: (routerId, title, message) => {
+        this.emitRouterEvent({
+          type: 'user-notify',
+          routerId,
+          title,
+          message,
+          level: 'info',
+          ts: Date.now(),
+        })
+      },
+    })
+    this.hookEngine.registerHook({
+      id: 'builtin:router-memory-distill',
+      point: 'router:after-command',
+      commandNames: ['new', 'clear'],
+      priority: 50,
+      configurable: true,
+      label: '总控路由记忆蒸馏',
+      description:
+        '在 /new、/clear 或新建路由会话时，后台提炼上一会话长期偏好并更新 memory.json（最多 20 行）',
+      handler: async (hookCtx) => {
+        const router = hookCtx.router
+        const policy = router?.memoryPolicy
+        if (!router || !policy?.enabled || !policy.distillOnReset) return 'continue' as const
+        const cfg = await ctx.agent.getConfig().catch(() => null)
+        if (!cfg?.memoryEnabled) return 'continue' as const
+        const previousSessionId = hookCtx.command?.previousSessionId
+        if (!previousSessionId) return 'continue' as const
+        const prev = await ctx.agent.getSession(previousSessionId).catch(() => null)
+        if (!prev || prev.sessionKind !== 'router' || prev.routerId !== router.id) {
+          return 'continue' as const
+        }
+        const eligibility = hasEligibleHumanMessages(prev, policy.minMessagesToDistill ?? 2)
+        if (!eligibility.eligible || !eligibility.lastValidMessageId) return 'continue' as const
+        if (prev.lastDistilledMessageId === eligibility.lastValidMessageId) {
+          return 'continue' as const
+        }
+        // 同步登记后台蒸馏任务与首轮就绪屏障，毫秒级返回不阻塞 UI
+        void this.memoryDistiller.scheduleDistill({
+          router,
+          previousSession: prev,
+          maxLines: policy.maxLines ?? MAX_MEMORY_LINES,
+        })
+        return 'continue' as const
+      },
+    })
     this.triggerRegistry = new TriggerProviderRegistry()
 
     this.triggerRegistry.register(
@@ -220,6 +297,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
           ts: Date.now(),
         })
       },
+      listSkills: (routerId, skillOpts) => this.listSkills(routerId, skillOpts),
+      readSkill: (skillId, routerId) => this.readSkill(skillId, routerId),
     })
 
     this.registerRpcs()
@@ -243,6 +322,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         this.disposed = true
         this.unregisterTools?.()
         this.unregisterTools = null
+        this.memoryDistiller.dispose()
         this.commBus.dispose()
         void this.emergencyStop()
       },
@@ -252,6 +332,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
   private async bootstrapAsync(): Promise<void> {
     await this.store.init()
+    await this.skillRegistry.reload()
     const disabledHooks = await this.store.getDisabledHookIds()
     this.hookEngine.setDisabledHookIds(disabledHooks)
     this.hookEngine.setOnChanged((structural) => this.scheduleHooksBroadcast(structural))
@@ -298,10 +379,15 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       this.updateRouter(id, patch)
     )
     gw.expose('router.delete', (id: string) => this.deleteRouter(id))
+    gw.expose('router.executeCommand', (req: RouterExecuteCommandRequest) =>
+      this.executeCommand(req)
+    )
     gw.expose(
       'router.resetSession',
-      (routerId: string, opts?: { previousSessionId?: string }) =>
-        this.resetRouterSession(routerId, opts)
+      (
+        routerId: string,
+        opts?: { previousSessionId?: string; command?: 'new' | 'clear'; source?: RouterCommandSource }
+      ) => this.resetRouterSession(routerId, opts)
     )
     gw.expose('router.restoreSession', (sessionId: string) =>
       this.restoreRouterSession(sessionId)
@@ -351,6 +437,13 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     gw.expose('router.setHookEnabled', (hookId: string, enabled: boolean) =>
       this.setHookEnabled(hookId, enabled)
     )
+    gw.expose('router.listSkills', (routerId?: string, opts?: { includeDisabled?: boolean }) =>
+      this.listSkills(routerId, opts)
+    )
+    gw.expose('router.readSkill', (skillId: string, routerId?: string) =>
+      this.readSkill(skillId, routerId)
+    )
+    gw.expose('router.reloadSkills', () => this.reloadSkills())
   }
 
   private emitRouterEvent(ev: RouterEvent): void {
@@ -1154,11 +1247,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       correlationId: turn.correlationId,
       title: turn.trigger ? `${router.name} · ${turn.trigger.name}` : undefined,
     })
-    const target = await this.resolveRouterExecutionTarget(router, isSearchEntry, rawReq)
-    const toolPolicy =
-      router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : DEFAULT_ROUTER_TOOL_POLICY
 
-    // P0-1：预生成 runId 并在调用 sendMessage 前注册 activeRunMeta / activeRunsByRouter / dispatch 映射
+    // P0-1 / P1-1：先预生成 runId 并占住 activeRunsByRouter，再进入首轮蒸馏屏障与 sendMessage
     const preRunId = makeId('run')
     const meta = {
       routerId: router.id,
@@ -1180,6 +1270,85 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
     let sendRes: AgentSendMessageResult
     try {
+      const cfg = await this.ownerCtx.agent.getConfig().catch(() => null)
+      const policy = router.memoryPolicy
+      let effectiveSystemPrompt = router.systemPrompt
+      if (cfg?.memoryEnabled && policy?.enabled && policy.injectOnNewSession) {
+        let snapshot = session.injectedMemorySnapshot
+        if (snapshot === undefined) {
+          let inFlight = this.pendingMemorySnapshots.get(session.id)
+          if (!inFlight) {
+            inFlight = (async () => {
+              await this.memoryDistiller.waitForRouterReady(
+                router.id,
+                this.distillBarrierTimeoutMs
+              )
+              const refreshed = await this.ownerCtx.agent.getSession(session.id).catch(() => null)
+              if (refreshed?.injectedMemorySnapshot !== undefined) {
+                return refreshed.injectedMemorySnapshot
+              }
+              const maxLines = Math.min(
+                MAX_MEMORY_LINES,
+                Math.max(1, Math.floor(policy.maxLines ?? MAX_MEMORY_LINES))
+              )
+              const mems = await this.ownerCtx.agent.listMemories().catch(() => [])
+              const lines = mems
+                .map((m) => normalizeMemoryLine(m.text))
+                .filter(Boolean)
+                .slice(0, maxLines)
+              const nextSnap: AgentSessionMemorySnapshot = {
+                lines,
+                maxLines,
+                injectedAt: Date.now(),
+              }
+              await this.ownerCtx.agent
+                .updateSessionMemoryMeta(session.id, { injectedMemorySnapshot: nextSnap })
+                .catch(() => false)
+              return nextSnap
+            })()
+            this.pendingMemorySnapshots.set(session.id, inFlight)
+            void inFlight.finally(() => {
+              if (this.pendingMemorySnapshots.get(session.id) === inFlight) {
+                this.pendingMemorySnapshots.delete(session.id)
+              }
+            })
+          }
+          snapshot = await inFlight
+        }
+        const memBlock = formatInjectedMemoryBlock(snapshot.lines, snapshot.maxLines)
+        if (memBlock) {
+          effectiveSystemPrompt = effectiveSystemPrompt
+            ? `${effectiveSystemPrompt}\n\n${memBlock}`
+            : memBlock
+        }
+      }
+      if (this.disposed || !this.activeRunMeta.has(preRunId)) {
+        throw new Error('Router run aborted')
+      }
+      const target = await this.resolveRouterExecutionTarget(router, isSearchEntry, rawReq)
+      const toolPolicy =
+        router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : DEFAULT_ROUTER_TOOL_POLICY
+      const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
+      const skillsPromptBlock = this.skillRegistry.formatPromptBlock(router, allowedTools)
+      if (skillsPromptBlock) {
+        effectiveSystemPrompt = effectiveSystemPrompt
+          ? `${effectiveSystemPrompt}\n\n${skillsPromptBlock}`
+          : skillsPromptBlock
+      }
+      let turnSystemHint: string | undefined
+      if (turn.trustLevel === 'trusted-user') {
+        const invoked = this.skillRegistry.resolveDirectInvocation(turn.prompt, router, allowedTools)
+        if (invoked) {
+          turnSystemHint = formatInvokedSkillBlock(invoked.skill)
+          effectiveSystemPrompt = effectiveSystemPrompt
+            ? `${effectiveSystemPrompt}\n\n${turnSystemHint}`
+            : turnSystemHint
+        }
+      }
+      if (this.disposed || !this.activeRunMeta.has(preRunId)) {
+        throw new Error('Router run aborted')
+      }
+
       sendRes = await this.ownerCtx.agent.sendMessage({
         runId: preRunId,
         sessionId: session.id,
@@ -1198,7 +1367,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         visitedRouterIds: turn.visitedRouterIds,
         internalRouterRun: {
           routerId: router.id,
-          systemPrompt: router.systemPrompt,
+          systemPrompt: effectiveSystemPrompt,
+          ...(turnSystemHint ? { turnSystemHint } : {}),
           toolPolicy,
           maxSteps: Math.max(1, router.limits?.maxStepsPerRun ?? DEFAULT_ROUTER_LIMITS.maxStepsPerRun),
           approvalPolicy: router.approvalPolicy,
@@ -1213,6 +1383,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       this.activeRunMeta.delete(preRunId)
       routerRunSet.delete(preRunId)
       if (routerRunSet.size === 0) this.activeRunsByRouter.delete(router.id)
+      if (!this.disposed) {
+        void this.drainRouterQueue(router.id)
+      }
       throw err
     }
 
@@ -1347,45 +1520,173 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     )
   }
 
+  async executeCommand(req: RouterExecuteCommandRequest): Promise<RouterExecuteCommandResult> {
+    await this.readyPromise
+    if (!req || typeof req !== 'object') {
+      return { ok: false, command: '', message: '无效的指令请求参数' }
+    }
+    const rawCommand = typeof req.command === 'string' ? req.command.trim() : ''
+    const cmdName = rawCommand.replace(/^\/+/, '').toLowerCase()
+    if (!cmdName) {
+      return { ok: false, command: '', message: '指令名称不能为空' }
+    }
+    const router = await this.store.getRouter(req.routerId)
+    if (!router || !router.enabled) {
+      throw new Error(`路由 Agent ${req.routerId} 不存在或未启用`)
+    }
+    if (cmdName !== 'new' && cmdName !== 'clear' && cmdName !== 'compact') {
+      return {
+        ok: false,
+        command: cmdName,
+        ...(req.arg !== undefined ? { arg: req.arg } : {}),
+        message: `未知路由指令: /${cmdName}`,
+      }
+    }
+
+    // 服务端权威解析归属本路由且未归档的会话：优先尊重显式传入的合法活跃会话，再回退 persistentSessionId
+    const toArchive = new Set<string>()
+    let canonicalPreviousSessionId: string | undefined
+    if (req.previousSessionId) {
+      const prev = await this.ownerCtx.agent.getSession(req.previousSessionId).catch(() => null)
+      if (prev && !prev.archived && prev.sessionKind === 'router' && prev.routerId === router.id) {
+        toArchive.add(prev.id)
+        canonicalPreviousSessionId = prev.id
+      }
+    }
+    if (router.sessionStrategy === 'persistent' && router.persistentSessionId) {
+      const pSes = await this.ownerCtx.agent.getSession(router.persistentSessionId).catch(() => null)
+      if (pSes && !pSes.archived && pSes.sessionKind === 'router' && pSes.routerId === router.id) {
+        toArchive.add(pSes.id)
+        if (!canonicalPreviousSessionId) canonicalPreviousSessionId = pSes.id
+      }
+    }
+
+    const invocation: RouterCommandInvocation = {
+      command: cmdName,
+      rawCommand,
+      ...(req.arg !== undefined ? { arg: req.arg } : {}),
+      source: req.source ?? 'rpc',
+      routerId: router.id,
+      ...(canonicalPreviousSessionId ? { previousSessionId: canonicalPreviousSessionId } : {}),
+      ts: Date.now(),
+    }
+
+    const before = await this.hookEngine.runHooks('router:before-command', {
+      router,
+      command: invocation,
+    })
+    if (before.blocked || before.dropped) {
+      return {
+        ok: false,
+        command: cmdName,
+        arg: before.command?.arg ?? invocation.arg,
+        blocked: before.blocked,
+        dropped: before.dropped,
+        message: '指令已被路由 Hook 拦截',
+      }
+    }
+    const activeInvocation = before.command ?? invocation
+
+    if (cmdName === 'new' || cmdName === 'clear') {
+      for (const prevId of toArchive) {
+        const runStatus = this.ownerCtx.agent.getSessionRunStatus(prevId)
+        if (runStatus.activeRunId) {
+          await this.ownerCtx.agent.cancelRun(runStatus.activeRunId).catch(() => undefined)
+        }
+        const queued = this.ownerCtx.agent.listSessionQueue(prevId)
+        for (const q of queued) {
+          await this.ownerCtx.agent.cancelQueuedMessage(prevId, q.runId).catch(() => undefined)
+        }
+      }
+
+      const target = await this.resolveRouterExecutionTarget(
+        router,
+        router.id === DEFAULT_SEARCH_ROUTER_ID
+      )
+      const created = await this.ownerCtx.agent.createSession({
+        title: router.name,
+        runtimeId: target.runtimeId || 'builtin',
+        sessionKind: 'router',
+        routerId: router.id,
+      })
+      if (router.sessionStrategy === 'persistent') {
+        await this.store.updateRouter(router.id, { persistentSessionId: created.id })
+      }
+      const archivedSessionIds: string[] = []
+      for (const prevId of toArchive) {
+        if (prevId !== created.id) {
+          await this.ownerCtx.agent.archiveSession(prevId, true)
+          archivedSessionIds.push(prevId)
+        }
+      }
+
+      const finalInvocation: RouterCommandInvocation = {
+        ...activeInvocation,
+        nextSessionId: created.id,
+      }
+      await this.hookEngine.runHooks('router:after-command', {
+        router,
+        command: finalInvocation,
+      })
+      this.broadcastUpdated()
+      return {
+        ok: true,
+        command: cmdName,
+        arg: finalInvocation.arg,
+        session: created,
+        archivedSessionIds,
+      }
+    }
+
+    if (cmdName === 'compact') {
+      if (!canonicalPreviousSessionId) {
+        return {
+          ok: false,
+          command: cmdName,
+          arg: activeInvocation.arg,
+          message: '当前路由暂无可压缩的活跃会话',
+        }
+      }
+      const compactRes = await this.ownerCtx.agent.compactSession(canonicalPreviousSessionId)
+      const finalInvocation: RouterCommandInvocation = {
+        ...activeInvocation,
+        nextSessionId: canonicalPreviousSessionId,
+      }
+      await this.hookEngine.runHooks('router:after-command', {
+        router,
+        command: finalInvocation,
+      })
+      return {
+        ok: compactRes.ok,
+        command: cmdName,
+        arg: finalInvocation.arg,
+        summarizedCount: compactRes.summarizedCount,
+        message: compactRes.message,
+      }
+    }
+
+    return {
+      ok: false,
+      command: cmdName,
+      arg: activeInvocation.arg,
+      message: `未知路由指令: /${cmdName}`,
+    }
+  }
+
   async resetRouterSession(
     routerId: string,
-    opts?: { previousSessionId?: string }
+    opts?: { previousSessionId?: string; command?: 'new' | 'clear'; source?: RouterCommandSource }
   ): Promise<AgentSessionDetail> {
-    await this.readyPromise
-    const router = await this.store.getRouter(routerId)
-    if (!router || !router.enabled) {
-      throw new Error(`路由 Agent ${routerId} 不存在或未启用`)
-    }
-    const toArchive = new Set<string>()
-    if (router.persistentSessionId) {
-      toArchive.add(router.persistentSessionId)
-    }
-    if (opts?.previousSessionId) {
-      const prev = await this.ownerCtx.agent.getSession(opts.previousSessionId)
-      if (prev && prev.sessionKind === 'router' && prev.routerId === router.id) {
-        toArchive.add(prev.id)
-      }
-    }
-    const runtimeId =
-      router.runtime.providerKind === 'acp'
-        ? router.runtime.providerId || router.runtime.runtimeId || 'builtin'
-        : router.runtime.runtimeId || 'builtin'
-    const created = await this.ownerCtx.agent.createSession({
-      title: router.name,
-      runtimeId,
-      sessionKind: 'router',
-      routerId: router.id,
+    const res = await this.executeCommand({
+      routerId,
+      command: opts?.command ?? 'new',
+      source: opts?.source ?? 'rpc',
+      previousSessionId: opts?.previousSessionId,
     })
-    if (router.sessionStrategy === 'persistent') {
-      await this.store.updateRouter(router.id, { persistentSessionId: created.id })
+    if (res.blocked || res.dropped || !res.session) {
+      throw new Error(`ROUTER_COMMAND_BLOCKED: ${res.message || '指令已被路由 Hook 拦截'}`)
     }
-    for (const prevId of toArchive) {
-      if (prevId !== created.id) {
-        await this.ownerCtx.agent.archiveSession(prevId, true)
-      }
-    }
-    this.broadcastUpdated()
-    return created
+    return res.session
   }
 
   async restoreRouterSession(sessionId: string): Promise<AgentSessionDetail | null> {
@@ -1497,7 +1798,83 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     return { ok: true, expiresAt }
   }
 
-  private buildBuiltinPipelineSummary(router: RouterAgentConfig): RouterBuiltinPipelineSummary {
+  private getAllowedToolsForRouter(
+    router: RouterAgentConfig,
+    cfg: AgentConfig | null,
+    runtimeId?: string
+  ): AgentToolSummary[] {
+    const toolPolicy =
+      router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : DEFAULT_ROUTER_TOOL_POLICY
+    return this.ownerCtx.agent.listTools().filter((tool) =>
+      isRouterToolSummaryAllowed(tool, {
+        toolPolicy,
+        toolsConfig: cfg?.tools,
+        runtimeId,
+      })
+    )
+  }
+
+  private async countEnabledSkillsForRouter(router: RouterAgentConfig): Promise<number> {
+    const cfg = await this.ownerCtx.agent.getConfig().catch(() => null)
+    const target = await this.resolveRouterExecutionTarget(
+      router,
+      router.id === DEFAULT_SEARCH_ROUTER_ID
+    )
+    const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
+    return this.skillRegistry.listSkillsForRouter(router, allowedTools, {
+      includeDisabled: false,
+    }).length
+  }
+
+  async listSkills(
+    routerId?: string,
+    opts?: { includeDisabled?: boolean; query?: string; tag?: string }
+  ): Promise<RouterSkillMeta[]> {
+    await this.readyPromise
+    if (!routerId) {
+      return this.skillRegistry.listAllSkills()
+    }
+    const router = await this.store.getRouter(routerId)
+    if (!router) return []
+    const cfg = await this.ownerCtx.agent.getConfig().catch(() => null)
+    const target = await this.resolveRouterExecutionTarget(
+      router,
+      router.id === DEFAULT_SEARCH_ROUTER_ID
+    )
+    const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
+    return this.skillRegistry.listSkillsForRouter(router, allowedTools, opts)
+  }
+
+  async readSkill(
+    skillId: string,
+    routerId?: string
+  ): Promise<{ ok: true; skill: RouterSkillDetail } | { ok: false; code: string; message: string }> {
+    await this.readyPromise
+    const targetRouterId = routerId || DEFAULT_SEARCH_ROUTER_ID
+    const router = await this.store.getRouter(targetRouterId)
+    if (!router) {
+      return { ok: false, code: 'ROUTER_NOT_FOUND', message: `未找到路由 ${targetRouterId}` }
+    }
+    const cfg = await this.ownerCtx.agent.getConfig().catch(() => null)
+    const target = await this.resolveRouterExecutionTarget(
+      router,
+      router.id === DEFAULT_SEARCH_ROUTER_ID
+    )
+    const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
+    return this.skillRegistry.readSkillForRouter(skillId, router, allowedTools)
+  }
+
+  async reloadSkills(): Promise<{ count: number; userCount: number }> {
+    await this.readyPromise
+    const res = await this.skillRegistry.reload()
+    this.broadcastUpdated()
+    return res
+  }
+
+  private buildBuiltinPipelineSummary(
+    router: RouterAgentConfig,
+    enabledSkillCount?: number
+  ): RouterBuiltinPipelineSummary {
     return {
       maxTriggersPerMinute: router.limits.maxTriggersPerMinute,
       maxConcurrentRuns: router.limits.maxConcurrentRuns,
@@ -1506,6 +1883,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       approvalPolicy: router.approvalPolicy ?? 'balanced',
       untrustedTaintClamped: true,
       scopeMode: router.scope.mode,
+      ...(enabledSkillCount !== undefined ? { enabledSkillCount } : {}),
     }
   }
 
@@ -1720,7 +2098,10 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     return {
       router,
       routerSession: routerOwnRaw ? mapSession(routerOwnRaw) : null,
-      builtinPipeline: this.buildBuiltinPipelineSummary(router),
+      builtinPipeline: this.buildBuiltinPipelineSummary(
+        router,
+        await this.countEnabledSkillsForRouter(router)
+      ),
       hooks: this.hookEngine.listHookRecords(router.id),
       workspaces: wsSummaries,
       sessions: workerSessions,
@@ -1971,7 +2352,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     await this.readyPromise
     const router = routerId ? await this.store.getRouter(routerId) : null
     return {
-      builtin: router ? this.buildBuiltinPipelineSummary(router) : undefined,
+      builtin: router
+        ? this.buildBuiltinPipelineSummary(router, await this.countEnabledSkillsForRouter(router))
+        : undefined,
       hooks: this.hookEngine.listHookRecords(routerId),
     }
   }
@@ -1990,6 +2373,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
   // ---- Panic Hatch / Shutdown Emergency Stop (P1-5) ----
 
   async emergencyStop(): Promise<void> {
+    this.memoryDistiller.abortAll()
     this.hookEngine.clearTimers()
     if (this.hooksBroadcastTimer) {
       clearTimeout(this.hooksBroadcastTimer)
@@ -2016,5 +2400,6 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     }
     this.activeRunMeta.clear()
     this.activeRunsByRouter.clear()
+    this.pendingMemorySnapshots.clear()
   }
 }

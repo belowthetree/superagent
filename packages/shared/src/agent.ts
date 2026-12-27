@@ -632,9 +632,32 @@ export interface AgentSessionMeta {
   lastPreview?: string
 }
 
+export interface AgentSessionMemorySnapshot {
+  lines: string[]
+  maxLines: number
+  injectedAt: number
+}
+
 export interface AgentSessionDetail extends AgentSessionMeta {
   messages: AgentSessionMessage[]
   approvals: AgentApprovalRecord[]
+  injectedMemorySnapshot?: AgentSessionMemorySnapshot
+  lastDistilledMessageId?: string
+  lastDistilledAt?: number
+}
+
+export const MAX_MEMORY_LINES = 20
+export const MAX_MEMORY_LINE_CHARS = 180
+
+export function normalizeMemoryLine(raw: string, maxChars = MAX_MEMORY_LINE_CHARS): string {
+  const collapsed = String(raw ?? '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(?:[-*•·]\s*|\d+(?:[.)]\s+|、\s*))/, '')
+    .trim()
+  if (!collapsed) return ''
+  return collapsed.length > maxChars ? `${collapsed.slice(0, maxChars - 1)}…` : collapsed
 }
 
 export interface AgentMemoryEntry {

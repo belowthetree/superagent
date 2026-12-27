@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { AgentSessionDetail } from './agent'
 
 export const DEFAULT_SEARCH_ROUTER_ID = 'router-search-default'
 
@@ -22,6 +23,106 @@ export type RouterHookPoint =
   | 'router:after-dispatch'
   | 'router:after-run'
   | 'router:on-error'
+  | 'router:before-command'
+  | 'router:after-command'
+
+export type RouterCommandSource = 'slash-command' | 'sidebar-button' | 'rpc'
+
+export interface RouterCommandInvocation {
+  command: string
+  rawCommand?: string
+  arg?: string
+  source: RouterCommandSource
+  routerId: string
+  previousSessionId?: string
+  nextSessionId?: string
+  ts: number
+}
+
+export interface RouterExecuteCommandRequest {
+  routerId: string
+  command: string
+  arg?: string
+  source?: RouterCommandSource
+  previousSessionId?: string
+}
+
+export interface RouterExecuteCommandResult {
+  ok: boolean
+  command: string
+  arg?: string
+  blocked?: boolean
+  dropped?: boolean
+  message?: string
+  session?: AgentSessionDetail
+  archivedSessionIds?: string[]
+  summarizedCount?: number
+}
+
+export type RouterSkillSource = 'builtin' | 'user'
+
+export type RouterSkillDisabledReason =
+  | 'policy-disabled'
+  | 'denied'
+  | 'not-allowed'
+  | 'router-mismatch'
+  | 'tools-unavailable'
+
+export interface RouterSkillPolicy {
+  enabled: boolean
+  allow?: string[]
+  deny?: string[]
+  maxIndexItems?: number
+}
+
+export const DEFAULT_ROUTER_SKILL_POLICY: RouterSkillPolicy = {
+  enabled: true,
+  maxIndexItems: 24,
+}
+
+export interface RouterSkillMeta {
+  id: string
+  name: string
+  description: string
+  source: RouterSkillSource
+  tags: string[]
+  requiredTools?: string[]
+  requiredSources?: Array<'mcp' | 'plugin'>
+  routerIds?: string[]
+  alwaysOn?: boolean
+  priority?: number
+  filePath?: string
+  enabled?: boolean
+  disabledReason?: RouterSkillDisabledReason
+}
+
+export interface RouterSkillDetail extends RouterSkillMeta {
+  content: string
+}
+
+export interface RouterMemoryPolicy {
+  enabled: boolean
+  injectOnNewSession: boolean
+  distillOnReset: boolean
+  maxLines: number
+  minMessagesToDistill?: number
+}
+
+export const DEFAULT_SEARCH_ROUTER_MEMORY_POLICY: RouterMemoryPolicy = {
+  enabled: true,
+  injectOnNewSession: true,
+  distillOnReset: true,
+  maxLines: 20,
+  minMessagesToDistill: 2,
+}
+
+export const DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY: RouterMemoryPolicy = {
+  enabled: false,
+  injectOnNewSession: false,
+  distillOnReset: false,
+  maxLines: 20,
+  minMessagesToDistill: 2,
+}
 
 export interface RouterWorkspaceScope {
   mode: RouterWorkspaceScopeMode
@@ -91,6 +192,8 @@ export interface RouterAgentConfig {
   scope: RouterWorkspaceScope
   toolPolicy: RouterToolPolicy
   approvalPolicy?: 'strict' | 'balanced' | 'trusted'
+  memoryPolicy?: RouterMemoryPolicy
+  skillPolicy?: RouterSkillPolicy
   limits: RouterLimits
   createdAt: number
   updatedAt: number
@@ -358,6 +461,7 @@ export interface RouterHookRuntimeRecord {
   description?: string
   pluginId?: string
   routerIds?: string[]
+  commandNames?: string[]
   configurable: boolean
   enabled: boolean
   hitCount: number
@@ -377,6 +481,7 @@ export interface RouterBuiltinPipelineSummary {
   approvalPolicy: 'strict' | 'balanced' | 'trusted'
   untrustedTaintClamped: boolean
   scopeMode: RouterWorkspaceScopeMode
+  enabledSkillCount?: number
 }
 
 export interface RouterViewerRouterSummary {
@@ -574,6 +679,21 @@ export const RouterRuntimeConfigSchema = z.object({
   reasoningEffort: z.string().trim().optional(),
 })
 
+export const RouterMemoryPolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  injectOnNewSession: z.boolean().default(false),
+  distillOnReset: z.boolean().default(false),
+  maxLines: z.number().int().min(1).max(20).default(20),
+  minMessagesToDistill: z.number().int().min(1).max(20).optional(),
+})
+
+export const RouterSkillPolicySchema = z.object({
+  enabled: z.boolean().default(true),
+  allow: z.array(z.string().trim().min(1)).optional(),
+  deny: z.array(z.string().trim().min(1)).optional(),
+  maxIndexItems: z.number().int().min(1).max(64).default(24),
+})
+
 export const RouterAgentConfigInputSchema = z.object({
   id: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/).optional(),
   name: z.string().trim().min(1, '路由名称不能为空').max(80),
@@ -592,6 +712,8 @@ export const RouterAgentConfigInputSchema = z.object({
     includeMcpTools: false,
   }),
   approvalPolicy: z.enum(['strict', 'balanced', 'trusted']).optional(),
+  memoryPolicy: RouterMemoryPolicySchema.optional(),
+  skillPolicy: RouterSkillPolicySchema.optional(),
   limits: RouterLimitsSchema.default({
     maxStepsPerRun: 12,
     maxConcurrentRuns: 1,

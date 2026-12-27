@@ -22,6 +22,7 @@ import {
   type AgentRunStatus,
   type AgentRuntimeInfo,
   type AgentSessionDetail,
+  type AgentSessionMemorySnapshot,
   type AgentSessionMeta,
   type AgentSlashCommand,
   type AgentStatusSummary,
@@ -267,6 +268,11 @@ export class AgentService extends Service implements AgentServiceContract {
     super(ctx, 'agent')
     this.ownerCtx = ctx
     this.sessionStore = new AgentSessionStore(ctx.hostDeps.userdataDir)
+    this.sessionStore.setOnMemoriesChanged((entries) => {
+      if (this.state.disposed) return
+      this.ownerCtx.emit('agent:memories-updated', entries)
+      this.ownerCtx.get('gateway')?.broadcast('agent:memories-updated', entries)
+    })
     this.toolRegistry = new AgentToolRegistry()
     this.widgetPipeline = new WidgetPipelineEngine(ctx)
     this.mcpManager = new McpClientManager(this.toolRegistry)
@@ -654,6 +660,23 @@ export class AgentService extends Service implements AgentServiceContract {
       this.updateMemory(id, patch)
     )
     gw.expose('agent.deleteMemory', (id: string) => this.deleteMemory(id))
+    gw.expose(
+      'agent.replaceMemories',
+      (
+        lines: Array<{ text: string; tags?: string[] }>,
+        opts?: {
+          sourceSessionId?: string
+          maxLines?: number
+          baseSnapshot?: Record<string, number>
+        }
+      ) => {
+        if (!Array.isArray(lines)) {
+          throw new Error('agent.replaceMemories: lines 必须是数组')
+        }
+        const safeOpts = opts && typeof opts === 'object' ? opts : undefined
+        return this.replaceMemories(lines, safeOpts)
+      }
+    )
     gw.expose('agent.listTools', () => this.listTools())
     gw.expose('agent.listRuntimes', () => this.listRuntimes())
     gw.expose('agent.getMcpHealth', () => this.getMcpHealth())
@@ -1174,6 +1197,32 @@ export class AgentService extends Service implements AgentServiceContract {
 
   deleteMemory(id: string): Promise<boolean> {
     return this.sessionStore.forget(id)
+  }
+
+  replaceMemories(
+    lines: Array<{ text: string; tags?: string[] }>,
+    opts?: {
+      sourceSessionId?: string
+      maxLines?: number
+      baseSnapshot?: Record<string, number>
+    }
+  ): Promise<AgentMemoryEntry[]> {
+    if (!Array.isArray(lines)) {
+      return Promise.reject(new Error('agent.replaceMemories: lines 必须是数组'))
+    }
+    const safeOpts = opts && typeof opts === 'object' ? opts : undefined
+    return this.sessionStore.replaceMemories(lines, safeOpts)
+  }
+
+  updateSessionMemoryMeta(
+    sessionId: string,
+    patch: {
+      injectedMemorySnapshot?: AgentSessionMemorySnapshot
+      lastDistilledMessageId?: string
+      lastDistilledAt?: number
+    }
+  ): Promise<boolean> {
+    return this.sessionStore.updateSessionMemoryMeta(sessionId, patch)
   }
 
   listTools(): AgentToolSummary[] {
@@ -1954,6 +2003,7 @@ export class AgentService extends Service implements AgentServiceContract {
           attachments: req.attachments,
           mcpServers: mcpDecls,
           systemPrompt: req.internalRouterRun?.systemPrompt,
+          turnSystemHint: req.internalRouterRun?.turnSystemHint,
         },
         emit,
         run.controller.signal
@@ -1999,8 +2049,6 @@ export class AgentService extends Service implements AgentServiceContract {
   }
 
   private buildSystemPrompt(
-    cfg: AgentConfig,
-    memories: AgentMemoryEntry[],
     activeDisplayId?: string,
     workspace?: AgentWorkspace | null
   ): string {
@@ -2022,7 +2070,7 @@ export class AgentService extends Service implements AgentServiceContract {
 
     const lines = [
       '你是 superagent 统一桌面智体（ctx.agent），运行于 Windows 桌面微内核宿主中。',
-      '请简洁、准确地用中文协助用户操控窗口、切换主题、创建/魔改/修复桌面挂件、管理记忆或调用已连接的 MCP 工具。',
+      '请简洁、准确地用中文协助用户操控窗口、切换主题、创建/魔改/修复桌面挂件或调用已连接的 MCP 工具。',
       '安全规则：',
       '- 对 mutate / dangerous 操作先说明意图；若工具返回 deniedByUser: true，不得重复强行调用，应说明替代方案或询问用户。',
       '- 连续以相同参数调用工具失败时，请更换策略或参数，不要机械重试。',
@@ -2042,12 +2090,6 @@ export class AgentService extends Service implements AgentServiceContract {
           name: workspace.name,
           rootPath: workspace.rootPath,
         })}`
-      )
-    }
-
-    if (cfg.memoryEnabled && memories.length > 0) {
-      lines.push(
-        `已召回用户长期记忆:\n${memories.map((m) => `- [${m.id}] ${m.text}`).join('\n')}`
       )
     }
 
@@ -2147,13 +2189,9 @@ export class AgentService extends Service implements AgentServiceContract {
   ): Promise<void> {
     const routerSpec = req.internalRouterRun
     const toolFilter = this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
-    const memories =
-      !routerSpec && cfg.memoryEnabled
-        ? await this.sessionStore.recall(req.prompt, 6)
-        : []
     const systemPrompt = routerSpec
       ? routerSpec.systemPrompt
-      : this.buildSystemPrompt(cfg, memories, req.activeDisplayId, workspace)
+      : this.buildSystemPrompt(req.activeDisplayId, workspace)
     const toolDefs = this.toolRegistry.toLlmToolDefinitions(toolFilter)
     const maxSteps = Math.max(1, routerSpec?.maxSteps ?? cfg.maxSteps ?? 12)
     const failureCounts = new Map<string, number>()

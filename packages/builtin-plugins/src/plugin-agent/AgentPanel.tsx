@@ -26,8 +26,10 @@ import {
 import {
   BUILTIN_ACP_AGENT_IDS,
   DEFAULT_SEARCH_ROUTER_ID,
+  MAX_MEMORY_LINES,
   REASONING_EFFORT_OPTIONS,
   getDeckDirections,
+  normalizeMemoryLine,
   type AgentActiveRunSnapshot,
   type AgentApprovalDecision,
   type AgentApprovalPolicy,
@@ -51,6 +53,9 @@ import {
   type ProviderModelsResponse,
   type ReasoningOptionItem,
   type RouterAgentConfig,
+  type RouterEvent,
+  type RouterExecuteCommandResult,
+  type RouterSkillMeta,
   type SessionUsageSummary,
   type ToolRiskLevel,
 } from '@superagent/shared'
@@ -63,6 +68,16 @@ import {
   type StreamingDraft,
 } from './ConversationStream'
 import { ContextWindowMeter } from './ContextWindowMeter'
+import { SessionSwitcherModal } from './SessionSwitcherModal'
+import {
+  CLOSED_SESSION_SWITCHER,
+  buildRecentSwitchableSessions,
+  getSelectedSwitcherSessionId,
+  isCtrlTabEvent,
+  moveSessionSwitcherIndex,
+  openOrStepSessionSwitcher,
+  type SessionSwitcherState,
+} from './session-switcher'
 import { applyAgentEventToBlocks } from './conversation-model'
 import { buildToolCallDetail } from './tool-detail-parser'
 import {
@@ -85,6 +100,7 @@ export interface AgentPanelProps {
   activeDisplayId?: string
   initialContext?: AgentOverlayContext | null
   exiting?: boolean
+  active?: boolean
   variant?: 'modal' | 'home'
   deckState?: DeckState | null
   onSwitchToDeck?: () => void
@@ -97,7 +113,7 @@ const STARTER_PROMPTS = [
   '列出当前打开的窗口与所在屏幕',
   '帮我创建一个剪贴板代码收藏挂件',
   '把桌面切换为浅色主题并检查插件状态',
-  '记住我偏好智能优先模式右侧翻页',
+  '检查当前工作区状态并总结最近修改',
 ]
 
 const RISK_META: Record<ToolRiskLevel, { label: string; tone: string }> = {
@@ -133,6 +149,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   activeDisplayId,
   initialContext,
   exiting = false,
+  active = true,
   variant = 'modal',
   deckState,
   onSwitchToDeck,
@@ -186,11 +203,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   >({})
   const [sessionUsage, setSessionUsage] = useState<SessionUsageSummary | null>(null)
   const [providerCommands, setProviderCommands] = useState<AgentSlashCommand[]>([])
+  const [routerSkillCommands, setRouterSkillCommands] = useState<AgentSlashCommand[]>([])
   const [cursorPos, setCursorPos] = useState(0)
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashActiveIdx, setSlashActiveIdx] = useState(0)
   const [inlineNotice, setInlineNotice] = useState<string | null>(null)
   const [memories, setMemories] = useState<AgentMemoryEntry[]>([])
+  const [memoryBannerOpen, setMemoryBannerOpen] = useState(false)
   const [newMemoryText, setNewMemoryText] = useState('')
   const [newMemoryTags, setNewMemoryTags] = useState('')
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null)
@@ -202,12 +221,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [pendingUserMessage, setPendingUserMessage] = useState<PendingUserMessage | null>(null)
   const [queuedMessages, setQueuedMessages] = useState<AgentQueuedPromptItem[]>([])
   const [errorBanner, setErrorBanner] = useState<{ message: string; fallbackRuntimeId?: string } | null>(null)
+  const [switcherState, setSwitcherState] = useState<SessionSwitcherState>(CLOSED_SESSION_SWITCHER)
 
   const activeSessionIdRef = useRef<string | null>(null)
   const activeSessionRef = useRef<AgentSessionDetail | null>(null)
+  const sessionsRef = useRef<AgentSessionMeta[]>(sessions)
+  const primarySearchRouterSessionIdRef = useRef<string | undefined>(undefined)
+  const sessionVisitTimesRef = useRef<Map<string, number>>(new Map())
+  const visitClockRef = useRef(0)
+  const prevVisitedSessionIdRef = useRef<string | null>(null)
+  const switcherStateRef = useRef<SessionSwitcherState>(switcherState)
   const agentConfigRef = useRef<AgentConfig | null>(null)
   const agentStatusRef = useRef<AgentStatusSummary>(agentStatus)
   const draftRef = useRef<StreamingDraft | null>(draft)
+  const pendingUserMessageRef = useRef<PendingUserMessage | null>(pendingUserMessage)
   const inputRef = useRef(input)
   const loadSessionSeqRef = useRef(0)
   const draftTextBySessionRef = useRef<Map<string, string>>(new Map())
@@ -227,14 +254,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   activeSessionIdRef.current = activeSessionId
   activeSessionRef.current = activeSession
+  sessionsRef.current = sessions
   agentConfigRef.current = agentConfig
   agentStatusRef.current = agentStatus
   draftRef.current = draft
+  pendingUserMessageRef.current = pendingUserMessage
   inputRef.current = input
   activeProviderIdRef.current = activeProviderId
   activeProviderModelRef.current = activeProviderModel
   composerTargetRef.current = composerTarget
   reasoningEffortRef.current = reasoningEffort
+
+  const updateSwitcherState = useCallback((next: SessionSwitcherState) => {
+    switcherStateRef.current = next
+    setSwitcherState(next)
+  }, [])
+
+  const touchSessionVisit = useCallback((sessionId: string) => {
+    const nextTs = Math.max(Date.now(), visitClockRef.current + 1)
+    visitClockRef.current = nextTs
+    sessionVisitTimesRef.current.set(sessionId, nextTs)
+  }, [])
+
+  useEffect(() => {
+    if (prevVisitedSessionIdRef.current === activeSessionId) return
+    if (prevVisitedSessionIdRef.current) touchSessionVisit(prevVisitedSessionIdRef.current)
+    if (activeSessionId) touchSessionVisit(activeSessionId)
+    prevVisitedSessionIdRef.current = activeSessionId
+  }, [activeSessionId, touchSessionVisit])
 
   const isSearchRoleSession = useCallback(
     () => initialContext?.role === 'search' && !userOverrodeSearchRoleRef.current,
@@ -486,6 +533,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       rpc.on('router:updated', () => {
         void refreshRouters()
       }),
+      rpc.on<RouterEvent>('router:event', (ev) => {
+        if (ev?.type === 'user-notify' && ev.message) {
+          showNotice(ev.message)
+        }
+      }),
+      rpc.on<AgentMemoryEntry[]>('agent:memories-updated', (list) => {
+        if (Array.isArray(list)) setMemories(list)
+      }),
       rpc.on<SessionUsageSummary>('agent:usage-updated', (summary) => {
         if (summary && summary.sessionId === activeSessionIdRef.current) {
           setSessionUsage(summary)
@@ -659,7 +714,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setInput('')
         setCursorPos(0)
         const name = clientCmd.command.name
-        if (name === 'new') {
+        if (name === 'new' || name === 'clear') {
           const newTarget = resolveSlashNewTarget({
             activeSession: activeSessionRef.current,
             isSearchRole: isSearchRoleSession(),
@@ -667,13 +722,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
           })
           if (newTarget.kind === 'router') {
-            const created = await rpc
-              .invoke<AgentSessionDetail>('router.resetSession', newTarget.routerId, {
-                previousSessionId: activeSessionRef.current?.id,
+            const prevSameRouterId =
+              activeSessionRef.current?.sessionKind === 'router' &&
+              activeSessionRef.current.routerId === newTarget.routerId
+                ? activeSessionRef.current.id
+                : undefined
+            const cmdName = name === 'clear' || clientCmd.rawName === 'clear' ? 'clear' : 'new'
+            const res = await rpc
+              .invoke<RouterExecuteCommandResult>('router.executeCommand', {
+                routerId: newTarget.routerId,
+                command: cmdName,
+                ...(clientCmd.arg ? { arg: clientCmd.arg } : {}),
+                source: 'slash-command',
+                ...(prevSameRouterId ? { previousSessionId: prevSameRouterId } : {}),
               })
               .catch(() => null)
-            if (!created) {
+            if (!res) {
               showNotice('开启路由新会话失败：目标路由不存在或未启用')
+              return
+            }
+            if (res.blocked || res.dropped) {
+              showNotice(res.message || '指令已被路由 Hook 拦截')
+              return
+            }
+            const created = res.session
+            if (!created) {
+              showNotice(res.message || '开启路由新会话失败')
               return
             }
             loadSessionSeqRef.current += 1
@@ -681,6 +755,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             setDraft(null)
             setPendingUserMessage(null)
             setQueuedMessages([])
+            setMemoryBannerOpen(false)
             activeSessionIdRef.current = created.id
             activeSessionRef.current = created
             setActiveSessionId(created.id)
@@ -730,6 +805,36 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         if (name === 'compact') {
           if (!activeSessionIdRef.current) {
             showNotice('请先打开一个会话再压缩上下文')
+            return
+          }
+          if (
+            activeSessionRef.current?.sessionKind === 'router' &&
+            activeSessionRef.current.routerId
+          ) {
+            const res = await rpc
+              .invoke<RouterExecuteCommandResult>('router.executeCommand', {
+                routerId: activeSessionRef.current.routerId,
+                command: 'compact',
+                ...(clientCmd.arg ? { arg: clientCmd.arg } : {}),
+                source: 'slash-command',
+                previousSessionId: activeSessionRef.current.id,
+              })
+              .catch(() => null)
+            if (!res) {
+              showNotice('压缩上下文失败')
+              return
+            }
+            if (res.blocked || res.dropped) {
+              showNotice(res.message || '指令已被路由 Hook 拦截')
+              return
+            }
+            showNotice(
+              res.message ||
+                (res.ok ? `已压缩 ${res.summarizedCount ?? 0} 条消息` : '无需压缩')
+            )
+            if (res.ok && activeSessionIdRef.current) {
+              void loadSession(activeSessionIdRef.current)
+            }
             return
           }
           const res = await rpc
@@ -821,18 +926,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
 
       const currentlyBusy =
-        Boolean(targetSessionId) &&
-        (agentStatusRef.current.activeRuns.some((r) => r.sessionId === targetSessionId) ||
-          draftRef.current?.sessionId === targetSessionId)
+        Boolean(pendingUserMessageRef.current) ||
+        (Boolean(targetSessionId) &&
+          (agentStatusRef.current.activeRuns.some((r) => r.sessionId === targetSessionId) ||
+            draftRef.current?.sessionId === targetSessionId))
       const shouldQueue =
-        opts?.queueMode === 'queue' || (currentlyBusy && !opts?.forceNewSession && !searchUsesRouter)
+        opts?.queueMode === 'queue' || (currentlyBusy && !opts?.forceNewSession)
 
       if (!shouldQueue) {
-        setPendingUserMessage({
+        const pendingMsg: PendingUserMessage = {
           id: `pending-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
           content: clean,
           createdAt: Date.now(),
-        })
+        }
+        pendingUserMessageRef.current = pendingMsg
+        setPendingUserMessage(pendingMsg)
       }
 
       const payload: Record<string, unknown> = {
@@ -866,7 +974,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           runtimeId: string
           queued?: boolean
         }>('agent.sendMessage', payload)
-        if (res?.queued) {
+        if (res?.queued && !shouldQueue) {
+          pendingUserMessageRef.current = null
           setPendingUserMessage(null)
         }
         if (res?.sessionId) {
@@ -876,7 +985,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           void refreshSessions()
         }
       } catch (err) {
-        setPendingUserMessage(null)
+        if (!shouldQueue) {
+          pendingUserMessageRef.current = null
+          setPendingUserMessage(null)
+        }
         setInput((cur) => {
           if (cur.trim().length > 0) return cur
           return clean
@@ -1102,9 +1214,63 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     )
   }, [activeReasoningOptions, reasoningEffort])
 
+  const activeRouterIdForSkills = useMemo(() => {
+    if (activeSession?.sessionKind === 'router' && activeSession.routerId) {
+      return activeSession.routerId
+    }
+    if (!activeSessionId && isSearchRoleSession()) {
+      const configured = agentConfig?.agents?.searchAgent?.routerId
+      if (configured === '') return null
+      return configured?.trim() || DEFAULT_SEARCH_ROUTER_ID
+    }
+    return null
+  }, [
+    activeSession?.sessionKind,
+    activeSession?.routerId,
+    activeSessionId,
+    isSearchRoleSession,
+    agentConfig?.agents?.searchAgent?.routerId,
+  ])
+
+  useEffect(() => {
+    if (!activeRouterIdForSkills) {
+      setRouterSkillCommands([])
+      return
+    }
+    let cancelled = false
+    void rpc
+      .invoke<RouterSkillMeta[]>('router.listSkills', activeRouterIdForSkills)
+      .then((skills) => {
+        if (cancelled) return
+        if (!Array.isArray(skills)) {
+          setRouterSkillCommands([])
+          return
+        }
+        setRouterSkillCommands(
+          skills.map((s) => ({
+            name: s.id,
+            description: `${s.name}：${s.description}`,
+            source: 'provider' as const,
+            kind: 'skill' as const,
+            execution: 'insert' as const,
+          }))
+        )
+      })
+      .catch(() => {
+        if (!cancelled) setRouterSkillCommands([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [rpc, activeRouterIdForSkills, routers])
+
   const availableSlashCommands = useMemo(
-    () => mergeAvailableSlashCommands(providerCommands, CLIENT_SLASH_COMMANDS),
-    [providerCommands]
+    () =>
+      mergeAvailableSlashCommands(
+        [...routerSkillCommands, ...providerCommands],
+        CLIENT_SLASH_COMMANDS
+      ),
+    [routerSkillCommands, providerCommands]
   )
   const slashQuery = useMemo(
     () => detectSlashCommandQuery(input, cursorPos),
@@ -1162,6 +1328,158 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     () => new Set(pendingApprovals.map((a) => a.sessionId)),
     [pendingApprovals]
   )
+  const sessionById = useMemo(() => {
+    const map = new Map<string, AgentSessionMeta>()
+    for (const s of sessions) map.set(s.id, s)
+    return map
+  }, [sessions])
+  const workspacesById = useMemo(() => {
+    const map = new Map<string, AgentWorkspace>()
+    for (const w of workspaces) map.set(w.id, w)
+    return map
+  }, [workspaces])
+  const runningSessionIds = useMemo(
+    () => new Set(agentStatus.activeRuns.map((r) => r.sessionId)),
+    [agentStatus.activeRuns]
+  )
+  const switcherSessions = useMemo(() => {
+    if (!switcherState.open) return []
+    const list: AgentSessionMeta[] = []
+    for (const id of switcherState.sessionIds) {
+      const s = sessionById.get(id)
+      if (s && !s.archived) list.push(s)
+    }
+    return list
+  }, [switcherState.open, switcherState.sessionIds, sessionById])
+  const clampedSwitcherIndex =
+    switcherSessions.length > 0
+      ? Math.min(switcherState.selectedIndex, switcherSessions.length - 1)
+      : 0
+
+  const handleSelectSession = useCallback(
+    (id: string, opts?: { focusComposer?: boolean }) => {
+      const picked = sessionsRef.current.find((s) => s.id === id)
+      if (picked?.sessionKind !== 'router') {
+        userOverrodeSearchRoleRef.current = true
+      }
+      setDraft(null)
+      setPendingUserMessage(null)
+      setQueuedMessages([])
+      setErrorBanner(null)
+      void loadSession(id)
+      if (opts?.focusComposer) {
+        requestAnimationFrame(() => textareaRef.current?.focus())
+      }
+    },
+    [loadSession]
+  )
+
+  const cancelSessionSwitcher = useCallback(() => {
+    updateSwitcherState(CLOSED_SESSION_SWITCHER)
+  }, [updateSwitcherState])
+
+  const commitSessionSwitch = useCallback(
+    (targetSessionId?: string | null) => {
+      updateSwitcherState(CLOSED_SESSION_SWITCHER)
+      if (!targetSessionId) return
+      if (targetSessionId === activeSessionIdRef.current) {
+        requestAnimationFrame(() => textareaRef.current?.focus())
+        return
+      }
+      if (sessionsRef.current.some((s) => s.id === targetSessionId && !s.archived)) {
+        handleSelectSession(targetSessionId, { focusComposer: true })
+      }
+    },
+    [updateSwitcherState, handleSelectSession]
+  )
+
+  useEffect(() => {
+    if (!active || exiting) {
+      if (switcherStateRef.current.open) {
+        updateSwitcherState(CLOSED_SESSION_SWITCHER)
+      }
+    }
+  }, [active, exiting, updateSwitcherState])
+
+  useEffect(() => {
+    if (!active || exiting) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isCtrlTabEvent(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!switcherStateRef.current.open) {
+          setModelPickerOpen(false)
+          setReasoningPopoverOpen(false)
+          setPolicyPopoverOpen(false)
+          setSlashDismissed(true)
+        }
+        const orderedSessionIds = switcherStateRef.current.open
+          ? switcherStateRef.current.sessionIds
+          : buildRecentSwitchableSessions({
+              sessions: sessionsRef.current,
+              activeSessionId: activeSessionIdRef.current,
+              primarySearchRouterSessionId: primarySearchRouterSessionIdRef.current,
+              visitTimes: sessionVisitTimesRef.current,
+            }).map((s) => s.id)
+        const next = openOrStepSessionSwitcher(switcherStateRef.current, {
+          orderedSessionIds,
+          activeSessionId: activeSessionIdRef.current,
+          direction: e.shiftKey ? 'prev' : 'next',
+        })
+        updateSwitcherState(next)
+        return
+      }
+
+      if (!switcherStateRef.current.open) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        cancelSessionSwitcher()
+      } else if (e.key === 'Enter') {
+        e.preventDefault()
+        e.stopPropagation()
+        commitSessionSwitch(getSelectedSwitcherSessionId(switcherStateRef.current))
+      } else if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) {
+        e.preventDefault()
+        e.stopPropagation()
+        updateSwitcherState(moveSessionSwitcherIndex(switcherStateRef.current, 'next'))
+      } else if (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) {
+        e.preventDefault()
+        e.stopPropagation()
+        updateSwitcherState(moveSessionSwitcherIndex(switcherStateRef.current, 'prev'))
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        e.stopPropagation()
+        updateSwitcherState(moveSessionSwitcherIndex(switcherStateRef.current, 'first'))
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        e.stopPropagation()
+        updateSwitcherState(moveSessionSwitcherIndex(switcherStateRef.current, 'last'))
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (
+        switcherStateRef.current.open &&
+        (e.key === 'Control' || (e.key === 'Tab' && !e.ctrlKey))
+      ) {
+        e.preventDefault()
+        commitSessionSwitch(getSelectedSwitcherSessionId(switcherStateRef.current))
+      }
+    }
+    const onBlur = () => {
+      if (switcherStateRef.current.open) {
+        cancelSessionSwitcher()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('keyup', onKeyUp, true)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('keyup', onKeyUp, true)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [active, exiting, updateSwitcherState, cancelSessionSwitcher, commitSessionSwitch])
 
   const handleResizeSidebar = useCallback((w: number) => {
     setSidebarWidth(w)
@@ -1269,13 +1587,30 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       showNotice('当前未启用搜索路由')
       return
     }
-    const created = await rpc
-      .invoke<AgentSessionDetail>('router.resetSession', targetRouterId, {
-        previousSessionId: activeSessionRef.current?.id,
+    const prevSameRouterId =
+      activeSessionRef.current?.sessionKind === 'router' &&
+      activeSessionRef.current.routerId === targetRouterId
+        ? activeSessionRef.current.id
+        : undefined
+    const res = await rpc
+      .invoke<RouterExecuteCommandResult>('router.executeCommand', {
+        routerId: targetRouterId,
+        command: 'new',
+        source: 'sidebar-button',
+        ...(prevSameRouterId ? { previousSessionId: prevSameRouterId } : {}),
       })
       .catch(() => null)
-    if (!created) {
+    if (!res) {
       showNotice('开启路由新会话失败：目标路由不存在或未启用')
+      return
+    }
+    if (res.blocked || res.dropped) {
+      showNotice(res.message || '指令已被路由 Hook 拦截')
+      return
+    }
+    const created = res.session
+    if (!created) {
+      showNotice(res.message || '开启路由新会话失败')
       return
     }
     loadSessionSeqRef.current += 1
@@ -1284,6 +1619,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     setPendingUserMessage(null)
     setQueuedMessages([])
     setErrorBanner(null)
+    setMemoryBannerOpen(false)
     activeSessionIdRef.current = created.id
     activeSessionRef.current = created
     setActiveSessionId(created.id)
@@ -1362,27 +1698,41 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   const handleAddMemory = async () => {
-    const text = newMemoryText.trim()
+    const text = normalizeMemoryLine(newMemoryText)
     if (!text) return
     const tags = newMemoryTags
       .split(/[,，\s]+/)
       .map((t) => t.trim())
       .filter(Boolean)
-    await rpc.invoke('agent.addMemory', text, tags, activeSessionId ?? undefined)
-    setNewMemoryText('')
-    setNewMemoryTags('')
-    const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
-    if (Array.isArray(next)) setMemories(next)
+    try {
+      await rpc.invoke('agent.addMemory', text, tags, activeSessionId ?? undefined)
+      setNewMemoryText('')
+      setNewMemoryTags('')
+      const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
+      if (Array.isArray(next)) setMemories(next)
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : String(err))
+    }
   }
 
   const renderedMessages = activeSession?.messages ?? []
-  const isBusy = Boolean(activeRunForSession || draft)
+  const isBusy = Boolean(activeRunForSession || draft || pendingUserMessage)
   const activeWorkspace = activeSession?.workspaceId
     ? workspaces.find((w) => w.id === activeSession.workspaceId) ?? null
     : null
   const deckDirs = getDeckDirections(deckState?.pagerSide ?? deckConfig?.pagerSide ?? 'right')
   const enterKeyLabel = deckDirs.enterDir === 'r' ? 'Win+→' : 'Win+←'
   const searchAgentBinding = agentConfig?.agents?.searchAgent ?? null
+  const primarySearchRouterSessionId = useMemo(() => {
+    const targetId =
+      searchAgentBinding?.routerId === undefined
+        ? DEFAULT_SEARCH_ROUTER_ID
+        : searchAgentBinding.routerId
+    return targetId
+      ? routers.find((r) => r.id === targetId)?.persistentSessionId
+      : undefined
+  }, [searchAgentBinding?.routerId, routers])
+  primarySearchRouterSessionIdRef.current = primarySearchRouterSessionId
 
   const panelBody = (
     <>
@@ -1489,30 +1839,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             workspaces={workspaces}
             sessions={sessions}
             activeSessionId={activeSessionId}
-            primarySearchRouterSessionId={(() => {
-              const targetId =
-                searchAgentBinding?.routerId === undefined
-                  ? DEFAULT_SEARCH_ROUTER_ID
-                  : searchAgentBinding.routerId
-              return targetId
-                ? routers.find((r) => r.id === targetId)?.persistentSessionId
-                : undefined
-            })()}
+            primarySearchRouterSessionId={primarySearchRouterSessionId}
             agentStatus={agentStatus}
             pendingApprovalSessionIds={pendingApprovalSessionIds}
             width={sidebarWidth}
             onResizeWidth={handleResizeSidebar}
-            onSelectSession={(id) => {
-              const picked = sessions.find((s) => s.id === id)
-              if (picked?.sessionKind !== 'router') {
-                userOverrodeSearchRoleRef.current = true
-              }
-              setDraft(null)
-              setPendingUserMessage(null)
-              setQueuedMessages([])
-              setErrorBanner(null)
-              void loadSession(id)
-            }}
+            onSelectSession={(id) => handleSelectSession(id)}
             onCreateSession={(wsId) => {
               userOverrodeSearchRoleRef.current = true
               void handleCreateSession(wsId)
@@ -1579,6 +1911,87 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
         {/* 对话 + 审批 + 输入框 */}
         <section className="flex-1 min-w-0 flex flex-col min-h-0">
+          {(() => {
+            if (activeSession?.sessionKind !== 'router' || !activeSession.routerId) return null
+            const activeRouter = routers.find((r) => r.id === activeSession.routerId)
+            const policy = activeRouter?.memoryPolicy
+            if (
+              !policy?.enabled ||
+              !policy.injectOnNewSession ||
+              agentConfig?.memoryEnabled === false
+            ) {
+              return null
+            }
+            const snap = activeSession.injectedMemorySnapshot
+            const maxLines = snap?.maxLines ?? policy.maxLines ?? MAX_MEMORY_LINES
+            const displayLines = (snap
+              ? snap.lines
+              : memories.map((m) => m.text)
+            )
+              .map((line) => normalizeMemoryLine(line))
+              .filter(Boolean)
+              .slice(0, maxLines)
+            const count = displayLines.length
+            return (
+              <div
+                className="px-4 py-1.5 shrink-0"
+                style={{ borderBottom: '1px solid var(--desk-separator)' }}
+              >
+                <div className="w-full max-w-[880px] mx-auto flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setMemoryBannerOpen((v) => !v)}
+                      className="flex items-center gap-1.5 cursor-pointer hover:opacity-100 opacity-85"
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                    >
+                      <Brain size={12} style={{ color: 'var(--desk-accent)' }} />
+                      <span>
+                        {snap
+                          ? `已注入长期记忆（${count}/${maxLines} 行）`
+                          : `首轮对话将自动注入长期记忆（当前 ${count}/${maxLines} 行）`}
+                      </span>
+                      <ChevronDown
+                        size={11}
+                        style={{
+                          transform: memoryBannerOpen ? 'rotate(180deg)' : undefined,
+                          transition: 'transform 150ms',
+                        }}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRightTab('memory')}
+                      className="text-[10.5px] cursor-pointer hover:opacity-100 opacity-75"
+                      style={{ color: 'var(--desk-accent)' }}
+                    >
+                      编辑记忆
+                    </button>
+                  </div>
+                  {memoryBannerOpen && (
+                    <div
+                      className="rounded-lg px-2.5 py-2 text-[11px] flex flex-col gap-1"
+                      style={{
+                        background: 'var(--desk-bg-control)',
+                        border: '1px solid var(--desk-separator)',
+                        color: 'var(--desk-text-secondary)',
+                      }}
+                    >
+                      {displayLines.length === 0 ? (
+                        <span>当前暂无可注入的长期记忆</span>
+                      ) : (
+                        displayLines.map((line, i) => (
+                          <div key={`inj-${i}`} className="truncate" title={line}>
+                            {i + 1}. {line}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )
+          })()}
           <ConversationStream
             activeSessionId={activeSessionId}
             messages={renderedMessages}
@@ -1986,7 +2399,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       setSlashActiveIdx((i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length)
                       return
                     }
-                    if (e.key === 'Tab') {
+                    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
                       e.preventDefault()
                       const picked = filteredSlashCommands[slashActiveIdx]
                       if (picked) handleApplySlashCommand(picked)
@@ -2310,7 +2723,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               className="flex items-center justify-between px-1 pt-1.5 text-[10.5px]"
               style={{ color: 'var(--desk-text-secondary)' }}
             >
-              <span>Enter 发送 · Shift+Enter 换行 · Esc 收起（后台运行不中断）</span>
+              <span>Enter 发送 · Shift+Enter 换行 · Ctrl+Tab 切换会话 · Esc 收起（后台运行不中断）</span>
               <span>
                 {composerTarget.providerKind === 'acp' ? 'ACP 外部智能体' : '内置桌面智体'}
               </span>
@@ -2329,7 +2742,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               className="px-3 py-2 flex items-center justify-between text-[12px] font-semibold"
               style={{ borderBottom: '1px solid var(--desk-separator)' }}
             >
-              <span>透明长期记忆</span>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span>透明长期记忆</span>
+                <span
+                  className={`desk-chip text-[10px] tabular-nums ${
+                    memories.length >= MAX_MEMORY_LINES ? 'desk-chip-warning' : ''
+                  }`}
+                >
+                  {memories.length} / {MAX_MEMORY_LINES} 行
+                </span>
+              </div>
               <button
                 onClick={() => setRightTab('none')}
                 className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost"
@@ -2339,13 +2761,43 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-2.5 text-[11.5px]">
+              {memories.length > MAX_MEMORY_LINES && (
+                <div
+                  className="text-[11px] px-2.5 py-1.5 rounded-lg"
+                  style={{
+                    background: 'var(--desk-warning-soft)',
+                    color: 'var(--desk-warning)',
+                    border: '1px solid var(--desk-warning)',
+                  }}
+                >
+                  当前 {memories.length}/{MAX_MEMORY_LINES} 行（超出上限，下次整理时将自动收敛至{' '}
+                  {MAX_MEMORY_LINES} 行）
+                </div>
+              )}
+              {memories.length === MAX_MEMORY_LINES && (
+                <div
+                  className="text-[11px] px-2.5 py-1.5 rounded-lg"
+                  style={{
+                    background: 'var(--desk-bg-control)',
+                    color: 'var(--desk-text-secondary)',
+                    border: '1px solid var(--desk-separator)',
+                  }}
+                >
+                  已达 {MAX_MEMORY_LINES} 行上限，请先编辑合并或删除旧条目
+                </div>
+              )}
               <div className="desk-card p-2.5 flex flex-col gap-1.5">
-                <textarea
+                <input
                   value={newMemoryText}
                   onChange={(e) => setNewMemoryText(e.target.value)}
-                  rows={2}
-                  placeholder="新增记忆（如：副屏默认放浏览器）"
-                  className="desk-field text-[11.5px] resize-none"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newMemoryText.trim() && memories.length < MAX_MEMORY_LINES) {
+                      e.preventDefault()
+                      void handleAddMemory()
+                    }
+                  }}
+                  placeholder="新增单行记忆（如：副屏默认放浏览器）"
+                  className="desk-field h-7 text-[11.5px]"
                 />
                 <div className="flex gap-1.5">
                   <input
@@ -2356,7 +2808,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   />
                   <button
                     onClick={() => void handleAddMemory()}
-                    disabled={!newMemoryText.trim()}
+                    disabled={!newMemoryText.trim() || memories.length >= MAX_MEMORY_LINES}
                     className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                   >
                     添加
@@ -2372,36 +2824,56 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 memories.map((m) => (
                   <div key={m.id} className="desk-card p-2.5 flex flex-col gap-1.5">
                     {editingMemoryId === m.id ? (
-                      <>
-                        <textarea
-                          value={editingMemoryText}
-                          onChange={(e) => setEditingMemoryText(e.target.value)}
-                          rows={2}
-                          className="desk-field text-[11.5px] resize-none"
-                        />
-                        <div className="flex justify-end gap-1">
-                          <button
-                            onClick={() => setEditingMemoryId(null)}
-                            className="desk-btn desk-btn-sm"
-                          >
-                            取消
-                          </button>
-                          <button
-                            onClick={() => {
-                              void rpc
-                                .invoke('agent.updateMemory', m.id, { text: editingMemoryText })
-                                .then(async () => {
+                      (() => {
+                        const saveEditingMemory = () => {
+                          const normalized = normalizeMemoryLine(editingMemoryText)
+                          if (!normalized) return
+                          void rpc
+                            .invoke('agent.updateMemory', m.id, { text: normalized })
+                            .then(async () => {
+                              setEditingMemoryId(null)
+                              const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
+                              if (Array.isArray(next)) setMemories(next)
+                            })
+                            .catch((err) => {
+                              showNotice(err instanceof Error ? err.message : String(err))
+                            })
+                        }
+                        return (
+                          <>
+                            <input
+                              autoFocus
+                              value={editingMemoryText}
+                              onChange={(e) => setEditingMemoryText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault()
+                                  saveEditingMemory()
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault()
+                                  e.stopPropagation()
                                   setEditingMemoryId(null)
-                                  const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
-                                  if (Array.isArray(next)) setMemories(next)
-                                })
-                            }}
-                            className="desk-btn desk-btn-sm desk-btn-primary"
-                          >
-                            <Check size={11} /> 保存
-                          </button>
-                        </div>
-                      </>
+                                }
+                              }}
+                              className="desk-field h-7 text-[11.5px]"
+                            />
+                            <div className="flex justify-end gap-1">
+                              <button
+                                onClick={() => setEditingMemoryId(null)}
+                                className="desk-btn desk-btn-sm"
+                              >
+                                取消
+                              </button>
+                              <button
+                                onClick={saveEditingMemory}
+                                className="desk-btn desk-btn-sm desk-btn-primary"
+                              >
+                                <Check size={11} /> 保存
+                              </button>
+                            </div>
+                          </>
+                        )
+                      })()
                     ) : (
                       <>
                         <div className="break-words">{m.text}</div>
@@ -2450,6 +2922,26 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           </aside>
         )}
       </div>
+      {switcherState.open && switcherSessions.length > 0 && (
+        <SessionSwitcherModal
+          sessions={switcherSessions}
+          selectedIndex={clampedSwitcherIndex}
+          activeSessionId={activeSessionId}
+          workspacesById={workspacesById}
+          runningSessionIds={runningSessionIds}
+          pendingApprovalSessionIds={pendingApprovalSessionIds}
+          onHover={(idx) => {
+            const target = switcherSessions[idx]
+            if (!target) return
+            const rawIdx = switcherStateRef.current.sessionIds.indexOf(target.id)
+            if (rawIdx >= 0) {
+              updateSwitcherState(moveSessionSwitcherIndex(switcherStateRef.current, rawIdx))
+            }
+          }}
+          onSelect={(sessionId) => commitSessionSwitch(sessionId)}
+          onCancel={cancelSessionSwitcher}
+        />
+      )}
     </>
   )
 
