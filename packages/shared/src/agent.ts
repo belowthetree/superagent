@@ -61,9 +61,49 @@ export interface ReasoningOptionItem {
 export interface ProviderModelsResponse {
   models: ProviderModelOption[]
   source: 'endpoint' | 'acp' | 'catalog'
+  currentModel?: string
   reasoningOptions?: ReasoningOptionItem[]
   currentReasoning?: string
   error?: string
+}
+
+/**
+ * 将 ACP 不透明模型 ID（例如 dsh 的 `["provider","model"]` JSON 元组）格式化为可读展示文本。
+ */
+export function formatAcpModelDisplay(modelId: string, modelLabel?: string): string {
+  const cleanLabel = modelLabel?.trim()
+  if (cleanLabel && cleanLabel !== modelId) return cleanLabel
+  const raw = modelId.trim()
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        typeof parsed[0] === 'string' &&
+        typeof parsed[1] === 'string' &&
+        parsed[0].trim() &&
+        parsed[1].trim()
+      ) {
+        return `${parsed[0].trim()}/${parsed[1].trim()}`
+      }
+    } catch {
+      // 非 JSON 元组，按原样回退
+    }
+  }
+  return modelId
+}
+
+/**
+ * 格式化下拉菜单中的模型选项文案，避免直接暴露原始 JSON 元组。
+ */
+export function formatModelOptionLabel(opt: ProviderModelOption): string {
+  const prettyId = formatAcpModelDisplay(opt.id)
+  const cleanLabel = opt.label?.trim()
+  if (cleanLabel && cleanLabel !== prettyId && cleanLabel !== opt.id) {
+    return `${cleanLabel} (${prettyId})`
+  }
+  return cleanLabel || prettyId
 }
 
 export interface AgentRoleBinding {
@@ -89,6 +129,204 @@ export interface AgentRolesConfig {
 
 export const BUILTIN_ACP_AGENT_IDS = ['opencode', 'agy', 'dsh'] as const
 
+export const AGENT_TOOL_GROUP_IDS = [
+  'desktop',
+  'widgets',
+  'memory',
+  'orchestration',
+  'plugins',
+  'externalMcp',
+] as const
+
+export type AgentToolGroupId = (typeof AGENT_TOOL_GROUP_IDS)[number]
+
+export interface AgentRuntimeToolOverride {
+  enabled?: boolean
+  disabledTools?: string[]
+}
+
+export interface AgentToolsPolicyConfig {
+  enabled: boolean
+  groups: Record<AgentToolGroupId, boolean>
+  perRuntime?: Record<string, AgentRuntimeToolOverride>
+}
+
+export const DEFAULT_AGENT_TOOLS_POLICY: AgentToolsPolicyConfig = {
+  enabled: true,
+  groups: {
+    desktop: true,
+    widgets: true,
+    memory: true,
+    orchestration: true,
+    plugins: true,
+    externalMcp: true,
+  },
+  perRuntime: {},
+}
+
+export type ExternalMcpAccessPreset = 'read' | 'orchestrate' | 'full'
+
+export type ExternalMcpPermission =
+  | 'desktop.read'
+  | 'desktop.write'
+  | 'widgets.manage'
+  | 'workspace.read'
+  | 'workspace.write'
+  | 'config.manage'
+
+export const EXTERNAL_MCP_PRESET_PERMISSIONS: Record<
+  ExternalMcpAccessPreset,
+  readonly ExternalMcpPermission[]
+> = {
+  read: ['desktop.read', 'workspace.read'],
+  orchestrate: ['desktop.read', 'desktop.write', 'workspace.read', 'workspace.write'],
+  full: [
+    'desktop.read',
+    'desktop.write',
+    'widgets.manage',
+    'workspace.read',
+    'workspace.write',
+    'config.manage',
+  ],
+}
+
+export interface ExternalMcpServerConfig {
+  enabled: boolean
+  host: string
+  port: number
+  requireAuth: boolean
+  defaultPreset: ExternalMcpAccessPreset
+}
+
+export const DEFAULT_EXTERNAL_MCP_SERVER_CONFIG: ExternalMcpServerConfig = {
+  enabled: false,
+  host: '127.0.0.1',
+  port: 19380,
+  requireAuth: true,
+  defaultPreset: 'read',
+}
+
+export interface ExternalMcpTokenMeta {
+  id: string
+  name: string
+  prefix: string
+  preset: ExternalMcpAccessPreset
+  permissions: ExternalMcpPermission[]
+  createdAt: number
+  lastUsedAt?: number
+}
+
+export interface ExternalMcpServerStatus {
+  enabled: boolean
+  running: boolean
+  host: string
+  port: number
+  url?: string
+  requireAuth: boolean
+  defaultPreset: ExternalMcpAccessPreset
+  tokenCount: number
+  lastError?: string
+}
+
+export interface ProviderQuotaConfig {
+  dailyTokenLimit?: number
+  monthlyTokenLimit?: number
+}
+
+export interface AgentUsageSnapshot {
+  inputTokens?: number
+  outputTokens?: number
+  cachedInputTokens?: number
+  totalTokens?: number
+  contextUsedTokens?: number
+  contextMaxTokens?: number
+  costUsd?: number
+  updatedAt?: number
+}
+
+export interface SessionUsageSummary {
+  sessionId: string
+  sessionTitle?: string
+  runtimeId: string
+  providerKind: 'llm' | 'acp'
+  providerId: string
+  providerLabel?: string
+  model?: string
+  turnCount: number
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  totalTokens: number
+  contextUsedTokens?: number
+  contextMaxTokens?: number
+  costUsd: number
+  updatedAt: number
+}
+
+export interface ProviderUsageSummary {
+  providerKey: string
+  providerKind: 'llm' | 'acp'
+  providerId: string
+  providerLabel?: string
+  turnCount: number
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  totalTokens: number
+  todayTokens: number
+  monthTokens: number
+  costUsd: number
+  models: string[]
+  quota?: ProviderQuotaConfig
+  updatedAt: number
+}
+
+export interface UsageOverviewSnapshot {
+  totals: {
+    sessionCount: number
+    turnCount: number
+    inputTokens: number
+    outputTokens: number
+    cachedInputTokens: number
+    totalTokens: number
+    costUsd: number
+  }
+  providers: ProviderUsageSummary[]
+  sessions: SessionUsageSummary[]
+  updatedAt: number
+}
+
+/**
+ * 依据模型 ID 估算默认上下文窗口大小（Token 数），用于尚未上报窗口上限的内置 LLM 运行时。
+ */
+export function estimateModelContextWindow(modelId?: string): number {
+  const lower = (modelId ?? '').trim().toLowerCase()
+  if (!lower) return 128_000
+  if (lower.includes('gemini')) return 1_000_000
+  if (lower.includes('claude')) return 200_000
+  if (lower.includes('gpt-5')) return 400_000
+  if (
+    lower.includes('deepseek') ||
+    lower.includes('qwen') ||
+    lower.includes('minimax') ||
+    lower.includes('gpt-4o') ||
+    /\bo[34]\b/.test(lower)
+  ) {
+    return 128_000
+  }
+  return 128_000
+}
+
+export interface AgentSlashCommand {
+  name: string
+  aliases?: string[]
+  description: string
+  argumentHint?: string
+  source: 'client' | 'provider'
+  kind?: 'command' | 'skill'
+  execution?: 'immediate' | 'insert' | 'send'
+}
+
 export interface AgentConfig {
   defaultRuntime: string
   defaultReasoningEffort?: string
@@ -100,6 +338,9 @@ export interface AgentConfig {
   mcpServers: Record<string, AgentMcpServerConfig>
   externalRuntimes: Record<string, AgentExternalRuntimeConfig>
   agents: AgentRolesConfig
+  tools: AgentToolsPolicyConfig
+  externalMcpServer: ExternalMcpServerConfig
+  quotas?: Record<string, ProviderQuotaConfig>
 }
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
@@ -141,6 +382,26 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
       modelId: 'superagent-demo-v1',
     },
   },
+  tools: {
+    enabled: true,
+    groups: {
+      desktop: true,
+      widgets: true,
+      memory: true,
+      orchestration: true,
+      plugins: true,
+      externalMcp: true,
+    },
+    perRuntime: {},
+  },
+  externalMcpServer: {
+    enabled: false,
+    host: '127.0.0.1',
+    port: 19380,
+    requireAuth: true,
+    defaultPreset: 'read',
+  },
+  quotas: {},
 }
 
 export interface AgentToolSummary {
@@ -169,6 +430,33 @@ export interface AgentApprovalRequest {
   createdAt: number
 }
 
+export interface AgentQuestionField {
+  key: string
+  label: string
+  description?: string
+  type: 'string' | 'number' | 'boolean' | 'select'
+  required?: boolean
+  defaultValue?: string | number | boolean
+  options?: Array<{ value: string; label: string }>
+}
+
+export interface AgentQuestionRequest {
+  questionId: string
+  sessionId: string
+  runId: string
+  runtimeId: string
+  message: string
+  mode?: 'form' | 'url'
+  url?: string
+  fields: AgentQuestionField[]
+  createdAt: number
+}
+
+export interface AgentQuestionResponse {
+  action: 'accept' | 'decline' | 'cancel'
+  content?: Record<string, string | number | boolean>
+}
+
 export type ToolCallKind =
   | 'read'
   | 'edit'
@@ -177,7 +465,67 @@ export type ToolCallKind =
   | 'search'
   | 'fetch'
   | 'think'
+  | 'todo'
+  | 'plan'
   | 'other'
+
+export type AgentToolDetail =
+  | {
+      type: 'shell'
+      command: string
+      cwd?: string
+      output?: string | null
+      exitCode?: number | null
+    }
+  | {
+      type: 'edit'
+      filePath?: string
+      oldString?: string
+      newString?: string
+      unifiedDiff?: string
+    }
+  | {
+      type: 'write'
+      filePath?: string
+      content?: string
+    }
+  | {
+      type: 'read'
+      filePath?: string
+      content?: string
+      offset?: number
+      limit?: number
+    }
+  | {
+      type: 'search'
+      query?: string
+      path?: string
+      filePaths?: string[]
+      content?: string
+      webResults?: Array<{ title: string; url: string }>
+    }
+  | {
+      type: 'fetch'
+      url: string
+      content?: string
+    }
+  | {
+      type: 'todo'
+      todos: Array<{
+        content: string
+        status: 'pending' | 'in_progress' | 'completed'
+        activeForm?: string
+      }>
+    }
+  | {
+      type: 'plan'
+      title?: string
+      steps: Array<{
+        title: string
+        status: 'pending' | 'in_progress' | 'completed' | 'failed'
+        priority?: 'low' | 'medium' | 'high'
+      }>
+    }
 
 export interface AgentToolCallRecord {
   id: string
@@ -187,6 +535,8 @@ export interface AgentToolCallRecord {
   kind?: ToolCallKind
   title?: string
   summary?: string
+  detail?: AgentToolDetail
+  locations?: Array<{ path?: string }>
   args: unknown
   status: 'pending' | 'waiting-approval' | 'running' | 'ok' | 'error' | 'denied' | 'cancelled'
   result?: unknown
@@ -206,7 +556,8 @@ export interface AgentSessionMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string
   reasoning?: string
-  kind?: 'message' | 'summary'
+  kind?: 'message' | 'summary' | 'error'
+  fallbackRuntimeId?: string
   toolCalls?: AgentToolCallRecord[]
   blocks?: AgentMessageBlock[]
   toolCallId?: string
@@ -217,6 +568,23 @@ export interface AgentSessionMessage {
   /** 当 `kind: 'summary'` 时，表示此检查点所覆盖的 `session.messages` 结束索引（含）。 */
   summarizedThroughIndex?: number
   provenance?: AgentMessageProvenance
+}
+
+export interface AgentQueuedPromptItem {
+  runId: string
+  sessionId: string
+  runtimeId: string
+  prompt: string
+  createdAt: number
+}
+
+export interface AgentActiveRunSnapshot {
+  runId: string
+  sessionId: string
+  runtimeId: string
+  startedAt: number
+  status: AgentRunStatus
+  blocks: AgentMessageBlock[]
 }
 
 export interface AgentApprovalRecord {
@@ -249,6 +617,8 @@ export interface AgentSessionMeta {
   id: string
   title: string
   pinned: boolean
+  archived?: boolean
+  archivedAt?: number
   runtimeId: string
   workspaceId?: string
   unread?: boolean
@@ -310,7 +680,13 @@ export interface AgentStatusSummary {
   }>
 }
 
-export type AgentSettingsTab = 'appearance' | 'providers' | 'agents' | 'policy' | 'deck'
+export type AgentSettingsTab =
+  | 'appearance'
+  | 'providers'
+  | 'agents'
+  | 'policy'
+  | 'usage'
+  | 'deck'
 
 export interface AgentOverlayContext {
   targetPluginId?: string
@@ -373,8 +749,42 @@ export type AgentEvent =
       ok: boolean
       result?: unknown
       error?: string
+      detail?: AgentToolDetail
       truncated?: boolean
       durationMs: number
+      ts: number
+    }
+  | {
+      type: 'question-required'
+      sessionId: string
+      runId: string
+      question: AgentQuestionRequest
+      ts: number
+    }
+  | {
+      type: 'question-resolved'
+      sessionId: string
+      runId: string
+      questionId: string
+      action: AgentQuestionResponse['action']
+      ts: number
+    }
+  | {
+      type: 'usage-updated'
+      sessionId: string
+      runId: string
+      runtimeId: string
+      providerId?: string
+      model?: string
+      usage: AgentUsageSnapshot
+      ts: number
+    }
+  | {
+      type: 'commands-updated'
+      sessionId: string
+      runId: string
+      runtimeId: string
+      commands: AgentSlashCommand[]
       ts: number
     }
   | { type: 'step-done'; sessionId: string; runId: string; step: number; finishReason?: string; ts: number }

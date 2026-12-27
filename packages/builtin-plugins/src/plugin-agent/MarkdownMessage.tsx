@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 
 export type TableAlignment = 'left' | 'center' | 'right'
@@ -378,15 +378,48 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
   return blocks
 }
 
-const CodeBlockView: React.FC<{ lang: string; body: string }> = ({ lang, body }) => {
+const CodeBlockView: React.FC<{
+  lang: string
+  body: string
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ lang, body, onCopyText }) => {
   const [copied, setCopied] = useState(false)
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        clearTimeout(resetTimerRef.current)
+        resetTimerRef.current = null
+      }
+    }
+  }, [])
 
   const handleCopy = () => {
-    void navigator.clipboard
-      ?.writeText(body)
-      .then(() => {
+    const runCopy = async () => {
+      if (onCopyText) {
+        try {
+          await onCopyText(body)
+          return true
+        } catch {
+          // 降级到浏览器剪贴板 API
+        }
+      }
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(body)
+        return true
+      }
+      return false
+    }
+    void runCopy()
+      .then((ok) => {
+        if (!ok) return
         setCopied(true)
-        setTimeout(() => setCopied(false), 1400)
+        if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current)
+        resetTimerRef.current = setTimeout(() => {
+          resetTimerRef.current = null
+          setCopied(false)
+        }, 1400)
       })
       .catch(() => undefined)
   }
@@ -400,7 +433,7 @@ const CodeBlockView: React.FC<{ lang: string; body: string }> = ({ lang, body })
       }}
     >
       <div
-        className="flex items-center justify-between gap-2 px-2.5 py-1 text-[10.5px]"
+        className="select-none flex items-center justify-between gap-2 px-2.5 py-1 text-[10.5px]"
         style={{
           background: 'var(--desk-bg-control)',
           borderBottom: '1px solid var(--desk-separator)',
@@ -419,7 +452,7 @@ const CodeBlockView: React.FC<{ lang: string; body: string }> = ({ lang, body })
         </button>
       </div>
       <pre
-        className="p-2.5 overflow-x-auto max-w-full font-mono leading-snug m-0"
+        className="desk-chat-selectable select-text cursor-text p-2.5 overflow-x-auto max-w-full font-mono leading-snug m-0"
         style={{ fontSize: 'var(--desk-fs-code)' }}
       >
         <code>{body}</code>
@@ -446,12 +479,16 @@ const HEADING_FONT_SIZES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
   6: 'calc(12px * var(--desk-font-scale, 1))',
 }
 
-function renderMarkdownBlocks(blocks: MarkdownBlock[], keyPrefix: string): React.ReactNode[] {
+function renderMarkdownBlocks(
+  blocks: MarkdownBlock[],
+  keyPrefix: string,
+  onCopyText?: (text: string) => Promise<void> | void
+): React.ReactNode[] {
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-b-${idx}`
     switch (block.type) {
       case 'code':
-        return <CodeBlockView key={key} lang={block.lang} body={block.body} />
+        return <CodeBlockView key={key} lang={block.lang} body={block.body} onCopyText={onCopyText} />
       case 'hr':
         return (
           <hr
@@ -530,7 +567,7 @@ function renderMarkdownBlocks(blocks: MarkdownBlock[], keyPrefix: string): React
               color: 'var(--desk-text-secondary)',
             }}
           >
-            {renderMarkdownBlocks(block.blocks, key)}
+            {renderMarkdownBlocks(block.blocks, key, onCopyText)}
           </blockquote>
         )
       case 'list': {
@@ -575,7 +612,7 @@ function renderMarkdownBlocks(blocks: MarkdownBlock[], keyPrefix: string): React
                   )}
                   {item.children && item.children.length > 0 && (
                     <div className="mt-1 pl-3 flex flex-col gap-1 min-w-0">
-                      {renderMarkdownBlocks(item.children, `${itemKey}-ch`)}
+                      {renderMarkdownBlocks(item.children, `${itemKey}-ch`, onCopyText)}
                     </div>
                   )}
                 </li>
@@ -601,17 +638,18 @@ function renderMarkdownBlocks(blocks: MarkdownBlock[], keyPrefix: string): React
   })
 }
 
-export const MarkdownMessage: React.FC<{ content: string; className?: string }> = ({
-  content,
-  className = '',
-}) => {
+export const MarkdownMessage: React.FC<{
+  content: string
+  className?: string
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ content, className = '', onCopyText }) => {
   const blocks = useMemo(() => parseMarkdownBlocks(content), [content])
   return (
     <div
-      className={`flex flex-col gap-2 leading-relaxed min-w-0 max-w-full ${className}`}
+      className={`desk-chat-selectable select-text cursor-text flex flex-col gap-2 leading-relaxed min-w-0 max-w-full ${className}`}
       style={{ fontSize: 'var(--desk-fs-base)' }}
     >
-      {renderMarkdownBlocks(blocks, 'md')}
+      {renderMarkdownBlocks(blocks, 'md', onCopyText)}
     </div>
   )
 }

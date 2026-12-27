@@ -31,6 +31,7 @@ export function parseWindowHashParams(
     rawTab === 'providers' ||
     rawTab === 'agents' ||
     rawTab === 'policy' ||
+    rawTab === 'usage' ||
     rawTab === 'deck'
       ? rawTab
       : undefined

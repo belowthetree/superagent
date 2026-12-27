@@ -45,26 +45,49 @@ function toSummaryLine(msg: AgentSessionMessage): string {
   return `- ${roleLabel}: ${clipped}`
 }
 
-function toLlmMessages(messages: AgentSessionMessage[]): LlmMessage[] {
+export function toLlmMessages(messages: AgentSessionMessage[]): LlmMessage[] {
   const out: LlmMessage[] = []
-  for (const msg of messages) {
+  let i = 0
+  while (i < messages.length) {
+    const msg = messages[i]
     if (msg.kind === 'summary') {
       out.push({
         role: 'system',
         content: `【历史对话摘要检查点】\n${msg.content}`,
       })
+      i += 1
       continue
     }
+    if (msg.kind === 'error') {
+      i += 1
+      continue
+    }
+    // 跳过没有紧邻前置匹配 assistant.toolCalls 的孤立 tool 消息（兼容旧版 ACP 提前写入或中断残留）
     if (msg.role === 'tool') {
-      out.push({
-        role: 'tool',
-        toolCallId: msg.toolCallId,
-        name: msg.toolName,
-        content: msg.content,
-      })
+      i += 1
       continue
     }
     if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+      const callIds = new Set(msg.toolCalls.map((tc) => tc.id))
+      const matchedById = new Map<string, AgentSessionMessage>()
+      let j = i + 1
+      while (j < messages.length && messages[j].role === 'tool') {
+        const tMsg = messages[j]
+        if (tMsg.toolCallId && callIds.has(tMsg.toolCallId) && !matchedById.has(tMsg.toolCallId)) {
+          matchedById.set(tMsg.toolCallId, tMsg)
+        }
+        j += 1
+      }
+      i = j
+
+      if (matchedById.size === 0) {
+        const text = msg.content?.trim()
+          ? msg.content
+          : `[已执行工具: ${msg.toolCalls.map((tc) => tc.name).join(', ')}]`
+        out.push({ role: 'assistant', content: text })
+        continue
+      }
+
       out.push({
         role: 'assistant',
         content: msg.content || null,
@@ -77,12 +100,41 @@ function toLlmMessages(messages: AgentSessionMessage[]): LlmMessage[] {
           },
         })),
       })
+      for (const tc of msg.toolCalls) {
+        const matched = matchedById.get(tc.id)
+        if (matched) {
+          out.push({
+            role: 'tool',
+            toolCallId: tc.id,
+            name: matched.toolName ?? tc.name,
+            content: matched.content,
+          })
+        } else {
+          const fallbackContent =
+            tc.result !== undefined
+              ? typeof tc.result === 'string'
+                ? tc.result
+                : JSON.stringify(tc.result)
+              : JSON.stringify({
+                  ok: false,
+                  interrupted: true,
+                  error: tc.error || '工具调用未完成或已取消',
+                })
+          out.push({
+            role: 'tool',
+            toolCallId: tc.id,
+            name: tc.name,
+            content: fallbackContent,
+          })
+        }
+      }
       continue
     }
     out.push({
       role: msg.role,
       content: msg.content,
     })
+    i += 1
   }
   return out
 }
@@ -148,6 +200,8 @@ export class AgentSessionStore {
       id: detail.id,
       title: detail.title,
       pinned: detail.pinned,
+      ...(detail.archived ? { archived: true } : {}),
+      ...(detail.archivedAt !== undefined ? { archivedAt: detail.archivedAt } : {}),
       runtimeId: detail.runtimeId,
       ...(detail.workspaceId ? { workspaceId: detail.workspaceId } : {}),
       ...(detail.unread ? { unread: true } : {}),
@@ -157,7 +211,7 @@ export class AgentSessionStore {
       ...(detail.tags && detail.tags.length > 0 ? { tags: detail.tags } : {}),
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
-      messageCount: detail.messages.filter((m) => m.kind !== 'summary').length,
+      messageCount: detail.messages.filter((m) => m.kind !== 'summary' && m.kind !== 'error').length,
       lastPreview: preview,
     }
   }
@@ -305,6 +359,25 @@ export class AgentSessionStore {
       const detail = await this.getSession(sessionId)
       if (!detail) return null
       detail.pinned = Boolean(pinned)
+      detail.updatedAt = Date.now()
+      await this.writeSessionUnlocked(detail)
+      return this.extractMeta(detail)
+    })
+  }
+
+  async archiveSession(sessionId: string, archived: boolean): Promise<AgentSessionMeta | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      if (archived) {
+        detail.archived = true
+        detail.archivedAt = Date.now()
+        detail.pinned = false
+        delete detail.unread
+      } else {
+        delete detail.archived
+        delete detail.archivedAt
+      }
       detail.updatedAt = Date.now()
       await this.writeSessionUnlocked(detail)
       return this.extractMeta(detail)
@@ -549,7 +622,7 @@ export class AgentSessionStore {
       let activeChars = 0
       for (let i = rawStartIdx; i < detail.messages.length; i++) {
         const msg = detail.messages[i]
-        if (msg.kind === 'summary') continue
+        if (msg.kind === 'summary' || msg.kind === 'error') continue
         activeRawEntries.push({ index: i, msg })
         activeChars += estimateMessageChars(msg)
       }
@@ -596,6 +669,76 @@ export class AgentSessionStore {
       if (lastSummary) modelSlice.push(lastSummary)
       for (const entry of activeRawEntries) modelSlice.push(entry.msg)
       return toLlmMessages(modelSlice)
+    })
+  }
+
+  /**
+   * 手动触发上下文压缩：保留最近 6 条活跃消息，将较早消息汇总写入 `kind: 'summary'` 检查点。
+   */
+  async compactSessionNow(
+    sessionId: string
+  ): Promise<{ ok: boolean; summarizedCount: number; message?: string }> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) {
+        return { ok: false, summarizedCount: 0, message: '未找到当前会话' }
+      }
+      let lastSummary: AgentSessionMessage | null = null
+      for (const m of detail.messages) {
+        if (m.kind === 'summary') lastSummary = m
+      }
+      const rawStartIdx = lastSummary ? (lastSummary.summarizedThroughIndex ?? -1) + 1 : 0
+      const activeRawEntries: Array<{ index: number; msg: AgentSessionMessage }> = []
+      for (let i = rawStartIdx; i < detail.messages.length; i++) {
+        const msg = detail.messages[i]
+        if (msg.kind === 'summary' || msg.kind === 'error') continue
+        activeRawEntries.push({ index: i, msg })
+      }
+      const keepRecentCount = 6
+      if (activeRawEntries.length <= keepRecentCount) {
+        return {
+          ok: false,
+          summarizedCount: 0,
+          message: '当前会话消息较少，无需压缩',
+        }
+      }
+      let splitPos = activeRawEntries.length - keepRecentCount
+      while (splitPos > 1 && activeRawEntries[splitPos].msg.role === 'tool') {
+        splitPos -= 1
+      }
+      if (splitPos < 1) {
+        return {
+          ok: false,
+          summarizedCount: 0,
+          message: '当前会话消息较少，无需压缩',
+        }
+      }
+      const toSummarize = activeRawEntries.slice(0, splitPos)
+      const summarizedThroughIndex = toSummarize[toSummarize.length - 1].index
+      const prevSummaryText = lastSummary?.content ? `${lastSummary.content}\n` : ''
+      const newLines = toSummarize.map((e) => toSummaryLine(e.msg)).join('\n')
+      const combined = `${prevSummaryText}${newLines}`
+      const maxSummaryChars = 12_000
+      const summaryContent =
+        combined.length > maxSummaryChars
+          ? combined.slice(combined.length - maxSummaryChars)
+          : combined
+      const checkpoint: AgentSessionMessage = {
+        id: `sum-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+        role: 'system',
+        kind: 'summary',
+        content: summaryContent,
+        summarizedThroughIndex,
+        createdAt: Date.now(),
+      }
+      detail.messages.push(checkpoint)
+      detail.updatedAt = Date.now()
+      await this.writeSessionUnlocked(detail)
+      return {
+        ok: true,
+        summarizedCount: toSummarize.length,
+        message: `已压缩 ${toSummarize.length} 条较早消息`,
+      }
     })
   }
 

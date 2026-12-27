@@ -70,10 +70,12 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       const sessions = await deps.ctx.agent.listSessions()
       return scoped.map((ws) => ({
         ...ws,
-        sessionCount: sessions.filter((s) => s.workspaceId === ws.id && s.sessionKind !== 'router')
-          .length,
+        sessionCount: sessions.filter(
+          (s) => !s.archived && s.workspaceId === ws.id && s.sessionKind !== 'router'
+        ).length,
         activeCount: sessions.filter(
           (s) =>
+            !s.archived &&
             s.workspaceId === ws.id &&
             s.sessionKind !== 'router' &&
             deps.ctx.agent.getSessionRunStatus(s.id).status !== 'idle'
@@ -99,7 +101,7 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
       if (!wsCheck.ok) return wsCheck
       const sessions = (await deps.ctx.agent.listSessions()).filter(
-        (s) => s.workspaceId === input.workspaceId && s.sessionKind !== 'router'
+        (s) => !s.archived && s.workspaceId === input.workspaceId && s.sessionKind !== 'router'
       )
       const approvals = deps.ctx.agent
         .listPendingApprovals()
@@ -249,7 +251,7 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       const sessions = await deps.ctx.agent.listSessions()
       const filtered = sessions
         .filter((s) => {
-          if (s.sessionKind === 'router') return false
+          if (s.archived || s.sessionKind === 'router') return false
           if (input.workspaceId && s.workspaceId !== input.workspaceId) return false
           if (s.workspaceId) return allowedWsIds.has(s.workspaceId)
           return r.router.scope.mode === 'all' || r.router.scope.includeUngrouped === true

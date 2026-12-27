@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  BarChart3,
   Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Eye,
   EyeOff,
+  KeyRound,
   Layers,
   Loader2,
   Minus,
@@ -13,21 +19,28 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Server,
   Settings,
   Shield,
   Sun,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react'
 import {
+  AGENT_TOOL_GROUP_IDS,
   APPEARANCE_FONT_SIZE_MAX,
   APPEARANCE_FONT_SIZE_MIN,
   BUILTIN_ACP_AGENT_IDS,
+  DEFAULT_AGENT_TOOLS_POLICY,
   DEFAULT_APPEARANCE_CONFIG,
+  DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
   DEFAULT_SEARCH_ROUTER_ID,
   LLM_API_PROTOCOL_OPTIONS,
   REASONING_EFFORT_OPTIONS,
   THIRD_PARTY_PROVIDER_PRESETS,
+  formatAcpModelDisplay,
+  formatModelOptionLabel,
   type AcpTestResult,
   type AgentApprovalPolicy,
   type AgentCommEnvelope,
@@ -35,8 +48,14 @@ import {
   type AgentExternalRuntimeConfig,
   type AgentRoleBinding,
   type AgentSettingsTab,
+  type AgentToolGroupId,
+  type AgentToolSummary,
   type AppearanceState,
   type DeckConfig,
+  type ExternalMcpAccessPreset,
+  type ExternalMcpServerConfig,
+  type ExternalMcpServerStatus,
+  type ExternalMcpTokenMeta,
   type LayoutMode,
   type LlmApiProtocol,
   type LlmModelDescriptor,
@@ -52,6 +71,7 @@ import {
   type TriggerInstanceStatus,
   type TriggerProbeResult,
   type TriggerProviderSpec,
+  type UsageOverviewSnapshot,
   type WindowManagerState,
 } from '@superagent/shared'
 import type { AgentPanelRpcLike } from './AgentPanel'
@@ -83,8 +103,42 @@ const NAV_ITEMS: Array<{ id: AgentSettingsTab; label: string; icon: React.Compon
   { id: 'providers', label: '模型提供商', icon: Settings },
   { id: 'agents', label: '智能体', icon: Bot },
   { id: 'policy', label: '审批与 MCP', icon: Shield },
+  { id: 'usage', label: '使用情况', icon: BarChart3 },
   { id: 'deck', label: '窗口与翻页', icon: Layers },
 ]
+
+const TOOL_GROUP_META: Record<AgentToolGroupId, { title: string; hint: string }> = {
+  desktop: { title: '桌面与窗口', hint: '窗口布局、主题、搜索文件、剪贴板与系统信息' },
+  widgets: { title: '挂件开发', hint: '生成、修改、修复、移除或销毁桌面挂件' },
+  memory: { title: '长期记忆', hint: '检索、写入或删除用户长期记忆' },
+  orchestration: { title: '路由编排', hint: '工作区、会话、触发器管理与跨会话通信' },
+  plugins: { title: '插件工具', hint: '已启用插件通过 manifest 声明的扩展工具' },
+  externalMcp: { title: '外部 MCP 工具', hint: '从外部 MCP 服务器挂载的工具' },
+}
+
+const MCP_PRESET_LABELS: Record<ExternalMcpAccessPreset, string> = {
+  read: '只读',
+  orchestrate: '编排',
+  full: '完全',
+}
+
+function classifySummaryToolGroup(tool: Pick<AgentToolSummary, 'name' | 'source'>): AgentToolGroupId {
+  if (tool.source === 'plugin') return 'plugins'
+  if (tool.source === 'mcp') return 'externalMcp'
+  if (tool.name.startsWith('widget.') || tool.name === 'plugin.destroy') return 'widgets'
+  if (tool.name.startsWith('memory.')) return 'memory'
+  if (tool.name.startsWith('router.') || tool.name === 'session.report_to_router') {
+    return 'orchestration'
+  }
+  return 'desktop'
+}
+
+function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(Math.round(n))
+}
 
 const PREVIEW_MARKDOWN = `### 排版预览
 正文会按当前字号等比例缩放，包含 **粗体**、\`inline code\` 与列表：
@@ -171,6 +225,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const [activeProviderModel, setActiveProviderModel] = useState('superagent-demo-v1')
   const [agentConfig, setAgentConfig] = useState<AgentConfig | null>(null)
   const [mcpHealth, setMcpHealth] = useState<McpServerHealth[]>([])
+  const [registeredTools, setRegisteredTools] = useState<AgentToolSummary[]>([])
+  const [toolsExpanded, setToolsExpanded] = useState(true)
+  const [extMcpStatus, setExtMcpStatus] = useState<ExternalMcpServerStatus | null>(null)
+  const [extMcpTokens, setExtMcpTokens] = useState<ExternalMcpTokenMeta[]>([])
+  const [newTokenName, setNewTokenName] = useState('')
+  const [newTokenPreset, setNewTokenPreset] = useState<ExternalMcpAccessPreset>('read')
+  const [createdTokenSecret, setCreatedTokenSecret] = useState<string | null>(null)
+  const [copiedFlag, setCopiedFlag] = useState<string | null>(null)
+  const [usageOverview, setUsageOverview] = useState<UsageOverviewSnapshot | null>(null)
+  const [loadingUsage, setLoadingUsage] = useState(false)
 
   // 统一的“添加/编辑提供商”弹窗状态（预设 / 自定义 API / 本地 ACP）
   const [modalMode, setModalMode] = useState<'preset' | 'custom-api' | 'acp' | null>(null)
@@ -264,11 +328,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   }, [initialTab])
 
   const refreshMeta = useCallback(async () => {
-    const [provList, activeProv, cfg, mcp, wmSt, mergedCfg, appSt] = await Promise.all([
+    const [provList, activeProv, cfg, mcp, toolsList, extStatus, extTokens, wmSt, mergedCfg, appSt] = await Promise.all([
       rpc.invoke<LlmProviderConfig[]>('llm.listProviders').catch(() => []),
       rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').catch(() => null),
       rpc.invoke<AgentConfig>('agent.getConfig').catch(() => null),
       rpc.invoke<McpServerHealth[]>('agent.getMcpHealth').catch(() => []),
+      rpc.invoke<AgentToolSummary[]>('agent.listTools').catch(() => []),
+      rpc.invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus').catch(() => null),
+      rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => []),
       rpc.invoke<WindowManagerState>('wm.getState').catch(() => null),
       rpc.invoke<MergedDeskConfig>('config.getMerged').catch(() => null),
       rpc.invoke<AppearanceState>('shell.getAppearance').catch(() => null),
@@ -291,11 +358,108 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     }
     if (cfg) setAgentConfig(cfg)
     if (Array.isArray(mcp)) setMcpHealth(mcp)
+    if (Array.isArray(toolsList)) setRegisteredTools(toolsList)
+    if (extStatus) setExtMcpStatus(extStatus)
+    if (Array.isArray(extTokens)) setExtMcpTokens(extTokens)
     if (appSt) {
       setAppearance(appSt)
       applyFontVarsLocally(appSt.fontSize)
     }
   }, [rpc])
+
+  const refreshUsage = useCallback(async () => {
+    setLoadingUsage(true)
+    try {
+      const snap = await rpc.invoke<UsageOverviewSnapshot>('agent.getUsageOverview').catch(() => null)
+      if (snap) setUsageOverview(snap)
+    } finally {
+      setLoadingUsage(false)
+    }
+  }, [rpc])
+
+  useEffect(() => {
+    if (settingsTab === 'usage') {
+      void refreshUsage()
+    }
+  }, [settingsTab, refreshUsage])
+
+  const copySecretText = useCallback(
+    async (text: string, flag: string) => {
+      try {
+        const ok = await rpc.invoke<boolean>('os.writeClipboard', text)
+        if (!ok && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text)
+        }
+      } catch {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text).catch(() => undefined)
+        }
+      }
+      setCopiedFlag(flag)
+      setTimeout(() => setCopiedFlag((cur) => (cur === flag ? null : cur)), 1500)
+    },
+    [rpc]
+  )
+
+  const handleUpdateToolsPolicy = async (patch: {
+    enabled?: boolean
+    groups?: Partial<Record<AgentToolGroupId, boolean>>
+    perRuntime?: AgentConfig['tools']['perRuntime']
+  }) => {
+    const cur = agentConfig?.tools ?? DEFAULT_AGENT_TOOLS_POLICY
+    const nextTools = {
+      enabled: patch.enabled ?? cur.enabled,
+      groups: { ...cur.groups, ...(patch.groups ?? {}) },
+      perRuntime: patch.perRuntime ?? cur.perRuntime ?? {},
+    }
+    const updated = await rpc
+      .invoke<AgentConfig>('agent.updateConfig', { tools: nextTools })
+      .catch(() => null)
+    if (updated) setAgentConfig(updated)
+  }
+
+  const handleUpdateExternalMcp = async (patch: Partial<ExternalMcpServerConfig>) => {
+    const cur = agentConfig?.externalMcpServer ?? DEFAULT_EXTERNAL_MCP_SERVER_CONFIG
+    const updated = await rpc
+      .invoke<AgentConfig>('agent.updateConfig', {
+        externalMcpServer: { ...cur, ...patch },
+      })
+      .catch(() => null)
+    if (updated) setAgentConfig(updated)
+    const st = await rpc.invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus').catch(() => null)
+    if (st) setExtMcpStatus(st)
+  }
+
+  const handleCreateMcpToken = async () => {
+    const name = newTokenName.trim()
+    if (!name) return
+    const res = await rpc
+      .invoke<{ token: string; record: ExternalMcpTokenMeta }>('agent.createExternalMcpToken', {
+        name,
+        preset: newTokenPreset,
+      })
+      .catch(() => null)
+    if (res) {
+      setNewTokenName('')
+      setCreatedTokenSecret(res.token)
+      const [tokens, st] = await Promise.all([
+        rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => []),
+        rpc.invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus').catch(() => null),
+      ])
+      if (Array.isArray(tokens)) setExtMcpTokens(tokens)
+      if (st) setExtMcpStatus(st)
+    }
+  }
+
+  const handleRevokeMcpToken = async (tokenId: string) => {
+    await rpc.invoke('agent.revokeExternalMcpToken', tokenId).catch(() => undefined)
+    const [tokens, st] = await Promise.all([
+      rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => []),
+      rpc.invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus').catch(() => null),
+    ])
+    if (Array.isArray(tokens)) setExtMcpTokens(tokens)
+    if (st) setExtMcpStatus(st)
+  }
 
   const refreshRouters = useCallback(async () => {
     const [rList, pList, tList, rSt, dList] = await Promise.all([
@@ -793,7 +957,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       res.models.length > 0
         ? res.models.some((m) => m.id === fallbackModel)
           ? fallbackModel
-          : res.models[0].id
+          : res.currentModel && res.models.some((m) => m.id === res.currentModel)
+            ? res.currentModel
+            : res.models[0].id
         : fallbackModel
     if (resolvedModel !== fallbackModel) {
       const finalBinding: AgentRoleBinding = { ...nextBinding, modelId: resolvedModel }
@@ -930,7 +1096,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 providerKind: 'acp',
                 providerId: id,
                 ...(routerDraft.modelId.trim() ? { modelId: routerDraft.modelId.trim() } : {}),
-                ...(routerDraft.reasoningEffort && routerDraft.reasoningEffort !== 'default'
+                ...(routerDraft.reasoningEffort !== undefined &&
+                routerDraft.reasoningEffort !== 'default'
                   ? { reasoningEffort: routerDraft.reasoningEffort }
                   : {}),
               }
@@ -939,7 +1106,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 providerKind: 'llm',
                 providerId: id,
                 ...(routerDraft.modelId.trim() ? { modelId: routerDraft.modelId.trim() } : {}),
-                ...(routerDraft.reasoningEffort && routerDraft.reasoningEffort !== 'default'
+                ...(routerDraft.reasoningEffort !== undefined &&
+                routerDraft.reasoningEffort !== 'default'
                   ? { reasoningEffort: routerDraft.reasoningEffort }
                   : {}),
               }
@@ -1655,11 +1823,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             <option value="">暂无可用模型</option>
                           )}
                           {!hasModelInList && currentModelValue && (
-                            <option value={currentModelValue}>{currentModelValue}</option>
+                            <option value={currentModelValue}>
+                              {formatAcpModelDisplay(currentModelValue)}
+                            </option>
                           )}
                           {availableModels.map((m) => (
                             <option key={m.id} value={m.id}>
-                              {m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                              {formatModelOptionLabel(m)}
                             </option>
                           ))}
                         </select>
@@ -1882,7 +2052,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                         searchAgentBinding.providerId
                                       : providers.find((p) => p.id === searchAgentBinding.providerId)?.label ||
                                         searchAgentBinding.providerId
-                                  return `跟随搜索智能体 · ${label}${searchAgentBinding.modelId ? ` / ${searchAgentBinding.modelId}` : ''}`
+                                  return `跟随搜索智能体 · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`
                                 }
                                 return '跟随全局默认模型'
                               }
@@ -1893,7 +2063,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 kind === 'acp'
                                   ? agentConfig?.externalRuntimes?.[pid]?.label || pid
                                   : providers.find((p) => p.id === pid)?.label || pid
-                              return `${kind === 'acp' ? 'ACP' : 'LLM'} · ${label}${r.runtime.modelId ? ` / ${r.runtime.modelId}` : ''}`
+                              return `${kind === 'acp' ? 'ACP' : 'LLM'} · ${label}${r.runtime.modelId ? ` / ${formatAcpModelDisplay(r.runtime.modelId)}` : ''}`
                             })()}
                           </span>
                           {st && (st.activeRuns > 0 || st.queuedCount > 0) && (
@@ -2122,7 +2292,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                     if (!res || res.models.length === 0) return
                                     const resolved = res.models.some((m) => m.id === fallbackModel)
                                       ? fallbackModel
-                                      : res.models[0].id
+                                      : res.currentModel &&
+                                          res.models.some((m) => m.id === res.currentModel)
+                                        ? res.currentModel
+                                        : res.models[0].id
                                     setRouterDraft((d) =>
                                       d && d.providerEncoded === encoded
                                         ? { ...d, modelId: resolved }
@@ -2186,14 +2359,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                     )}
                                   {!hasDraftModel && routerDraft.modelId && (
                                     <option value={routerDraft.modelId}>
-                                      {routerDraft.modelId}
+                                      {formatAcpModelDisplay(routerDraft.modelId)}
                                     </option>
                                   )}
                                   {draftModels.map((m) => (
                                     <option key={m.id} value={m.id}>
-                                      {m.label && m.label !== m.id
-                                        ? `${m.label} (${m.id})`
-                                        : m.id}
+                                      {formatModelOptionLabel(m)}
                                     </option>
                                   ))}
                                 </select>
@@ -2667,8 +2838,29 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             )
           })()}
 
-          {settingsTab === 'policy' && (
-            <div className="flex flex-col gap-3 max-w-[600px]">
+          {settingsTab === 'policy' && (() => {
+            const toolsPolicy = agentConfig?.tools ?? DEFAULT_AGENT_TOOLS_POLICY
+            const extCfg = agentConfig?.externalMcpServer ?? DEFAULT_EXTERNAL_MCP_SERVER_CONFIG
+            const groupCounts: Record<AgentToolGroupId, number> = {
+              desktop: 0,
+              widgets: 0,
+              memory: 0,
+              orchestration: 0,
+              plugins: 0,
+              externalMcp: 0,
+            }
+            for (const t of registeredTools) {
+              groupCounts[classifySummaryToolGroup(t)] += 1
+            }
+            const runtimeIds = [
+              { id: 'builtin', label: '内置桌面智体 (builtin)' },
+              ...Object.entries(agentConfig?.externalRuntimes ?? {}).map(([id, entry]) => ({
+                id,
+                label: `${entry.label || id} (${id})`,
+              })),
+            ]
+            return (
+            <div className="flex flex-col gap-4 max-w-[660px]">
               <div className="flex flex-col gap-1.5">
                 <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>工具审批策略</div>
                 <div className="desk-segmented w-full" role="group">
@@ -2707,9 +2899,330 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 />
               </label>
 
+              {/* Paseo 风格：智能体工具总开关与分组开关 */}
+              <div className="desk-card p-3 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setToolsExpanded((v) => !v)}
+                    className="flex items-center gap-1.5 text-left cursor-pointer min-w-0"
+                  >
+                    {toolsExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <Wrench size={14} style={{ color: 'var(--desk-accent)' }} />
+                    <span className="font-semibold text-[13px]">智能体工具</span>
+                    <span className="desk-chip tabular-nums">{registeredTools.length}</span>
+                  </button>
+                  <label className="flex items-center gap-2 text-[11.5px] cursor-pointer shrink-0">
+                    <span>启用工具</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={toolsPolicy.enabled}
+                      data-on={toolsPolicy.enabled}
+                      aria-label="启用工具"
+                      className="desk-switch"
+                      onClick={() => void handleUpdateToolsPolicy({ enabled: !toolsPolicy.enabled })}
+                    />
+                  </label>
+                </div>
+
+                {toolsExpanded && (
+                  <div className="flex flex-col gap-2 pt-1" style={{ borderTop: '1px solid var(--desk-separator)' }}>
+                    <div className="grid grid-cols-2 gap-2">
+                      {AGENT_TOOL_GROUP_IDS.map((gid) => {
+                        const meta = TOOL_GROUP_META[gid]
+                        const on = toolsPolicy.groups?.[gid] !== false
+                        return (
+                          <div
+                            key={gid}
+                            className="rounded-lg px-2.5 py-2 flex items-start justify-between gap-2"
+                            style={{ background: 'var(--desk-bg-surface)', border: '1px solid var(--desk-separator)' }}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 text-[11.5px] font-medium">
+                                <span>{meta.title}</span>
+                                <span className="desk-chip h-4 px-1.5 text-[9.5px] tabular-nums">
+                                  {groupCounts[gid]}
+                                </span>
+                              </div>
+                              <div className="text-[10px] leading-snug mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
+                                {meta.hint}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={on}
+                              data-on={on}
+                              disabled={!toolsPolicy.enabled}
+                              aria-label={`切换工具组：${meta.title}`}
+                              className="desk-switch shrink-0 mt-0.5"
+                              onClick={() => void handleUpdateToolsPolicy({ groups: { [gid]: !on } })}
+                            />
+                          </div>
+                        )
+                      })}
+                    </div>
+
+                    <div className="pt-2 flex flex-col gap-1.5" style={{ borderTop: '1px solid var(--desk-separator)' }}>
+                      <div className="text-[11px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+                        按运行时覆写（禁用指定工具或整组关闭）
+                      </div>
+                      {runtimeIds.map((rt) => {
+                        const override = toolsPolicy.perRuntime?.[rt.id] ?? {}
+                        const rtEnabled = override.enabled !== false
+                        return (
+                          <div
+                            key={rt.id}
+                            className="rounded-lg px-2.5 py-2 flex flex-col gap-1.5"
+                            style={{ background: 'var(--desk-bg-surface)', border: '1px solid var(--desk-separator)' }}
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                              <span className="font-medium truncate">{rt.label}</span>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={rtEnabled}
+                                data-on={rtEnabled}
+                                disabled={!toolsPolicy.enabled}
+                                aria-label={`为 ${rt.id} 启用宿主工具`}
+                                className="desk-switch"
+                                onClick={() =>
+                                  void handleUpdateToolsPolicy({
+                                    perRuntime: {
+                                      ...(toolsPolicy.perRuntime ?? {}),
+                                      [rt.id]: { ...override, enabled: !rtEnabled },
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                            <input
+                              type="text"
+                              value={(override.disabledTools ?? []).join(', ')}
+                              onChange={(e) => {
+                                const list = e.target.value
+                                  .split(',')
+                                  .map((s) => s.trim())
+                                  .filter(Boolean)
+                                void handleUpdateToolsPolicy({
+                                  perRuntime: {
+                                    ...(toolsPolicy.perRuntime ?? {}),
+                                    [rt.id]: { ...override, disabledTools: list },
+                                  },
+                                })
+                              }}
+                              placeholder="按工具名禁用（逗号分隔，如 os.close_window, config.patch）"
+                              className="desk-field h-7 text-[11px] font-mono"
+                            />
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Paseo 风格：外部 HTTP MCP 服务器 */}
+              <div className="desk-card p-3 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Server size={14} style={{ color: 'var(--desk-accent)' }} />
+                    <span className="font-semibold text-[13px]">外部 HTTP MCP 服务器</span>
+                    <span
+                      className={`desk-chip ${
+                        extMcpStatus?.running
+                          ? 'desk-chip-success'
+                          : extMcpStatus?.lastError
+                            ? 'desk-chip-danger'
+                            : ''
+                      }`}
+                    >
+                      {extMcpStatus?.running ? '运行中' : extMcpStatus?.lastError ? '异常' : '已关闭'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={extCfg.enabled}
+                    data-on={extCfg.enabled}
+                    aria-label="启用外部 HTTP MCP 服务器"
+                    className="desk-switch"
+                    onClick={() => void handleUpdateExternalMcp({ enabled: !extCfg.enabled })}
+                  />
+                </div>
+
+                <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  向外部客户端（Claude Code / Codex / 脚本）暴露受权限与 Token 管控的 HTTP MCP 端点。浏览器 Origin 请求一律拒绝 (403)。
+                </div>
+
+                {extMcpStatus?.url && (
+                  <div
+                    className="rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 font-mono text-[11px]"
+                    style={{ background: 'var(--desk-bg-surface)', border: '1px solid var(--desk-separator)' }}
+                  >
+                    <span className="truncate">{extMcpStatus.url}</span>
+                    <button
+                      type="button"
+                      onClick={() => void copySecretText(extMcpStatus.url!, 'mcp-url')}
+                      className="desk-btn desk-btn-sm desk-btn-ghost shrink-0"
+                    >
+                      {copiedFlag === 'mcp-url' ? <Check size={11} /> : <Copy size={11} />}
+                      <span>{copiedFlag === 'mcp-url' ? '已复制' : '复制'}</span>
+                    </button>
+                  </div>
+                )}
+
+                {extMcpStatus?.lastError && (
+                  <div className="text-[11px]" style={{ color: 'var(--desk-danger)' }}>
+                    {extMcpStatus.lastError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-3 gap-2 text-[11px]">
+                  <label className="flex flex-col gap-1">
+                    <span style={{ color: 'var(--desk-text-secondary)' }}>监听地址</span>
+                    <input
+                      type="text"
+                      value={extCfg.host}
+                      onChange={(e) => void handleUpdateExternalMcp({ host: e.target.value })}
+                      className="desk-field h-7 text-[11px] font-mono"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span style={{ color: 'var(--desk-text-secondary)' }}>端口</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={extCfg.port}
+                      onChange={(e) =>
+                        void handleUpdateExternalMcp({ port: Number(e.target.value) || 19380 })
+                      }
+                      className="desk-field h-7 text-[11px] font-mono"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span style={{ color: 'var(--desk-text-secondary)' }}>无鉴权默认预设</span>
+                    <select
+                      value={extCfg.defaultPreset}
+                      onChange={(e) =>
+                        void handleUpdateExternalMcp({
+                          defaultPreset: e.target.value as ExternalMcpAccessPreset,
+                        })
+                      }
+                      className="desk-field h-7 text-[11px]"
+                    >
+                      <option value="read">只读</option>
+                      <option value="orchestrate">编排</option>
+                      <option value="full">完全</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label className="flex items-center justify-between text-[11.5px] cursor-pointer">
+                  <span>强制 Bearer Token 鉴权</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={extCfg.requireAuth}
+                    data-on={extCfg.requireAuth}
+                    aria-label="强制 Bearer Token 鉴权"
+                    className="desk-switch"
+                    onClick={() => void handleUpdateExternalMcp({ requireAuth: !extCfg.requireAuth })}
+                  />
+                </label>
+
+                <div className="pt-2 flex flex-col gap-2" style={{ borderTop: '1px solid var(--desk-separator)' }}>
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-semibold">
+                    <KeyRound size={12} /> 访问令牌（仅存 SHA-256 哈希）
+                  </div>
+
+                  {createdTokenSecret && (
+                    <div
+                      className="rounded-lg p-2.5 flex flex-col gap-1.5 text-[11px]"
+                      style={{ background: 'var(--desk-success-soft)', border: '1px solid var(--desk-success)' }}
+                    >
+                      <div className="font-medium">新令牌已创建（仅显示一次，请立即复制保存）：</div>
+                      <div className="flex items-center gap-2">
+                        <code className="desk-chat-selectable select-text font-mono text-[10.5px] flex-1 truncate">
+                          {createdTokenSecret}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void copySecretText(createdTokenSecret, 'new-token')}
+                          className="desk-btn desk-btn-sm shrink-0"
+                        >
+                          {copiedFlag === 'new-token' ? <Check size={11} /> : <Copy size={11} />}
+                          <span>{copiedFlag === 'new-token' ? '已复制' : '复制'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newTokenName}
+                      onChange={(e) => setNewTokenName(e.target.value)}
+                      placeholder="令牌名称（如 Claude Code）"
+                      className="desk-field h-7 text-[11px] flex-1"
+                    />
+                    <select
+                      value={newTokenPreset}
+                      onChange={(e) => setNewTokenPreset(e.target.value as ExternalMcpAccessPreset)}
+                      className="desk-field h-7 text-[11px] w-[96px]"
+                    >
+                      <option value="read">只读</option>
+                      <option value="orchestrate">编排</option>
+                      <option value="full">完全</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!newTokenName.trim()}
+                      onClick={() => void handleCreateMcpToken()}
+                      className="desk-btn desk-btn-sm desk-btn-primary shrink-0"
+                    >
+                      <Plus size={12} /> 创建
+                    </button>
+                  </div>
+
+                  {extMcpTokens.length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      {extMcpTokens.map((tok) => (
+                        <div
+                          key={tok.id}
+                          className="rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                          style={{ background: 'var(--desk-bg-surface)', border: '1px solid var(--desk-separator)' }}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-medium truncate">{tok.name}</span>
+                              <span className="desk-chip h-4 px-1.5 text-[9.5px]">
+                                {MCP_PRESET_LABELS[tok.preset] ?? tok.preset}
+                              </span>
+                            </div>
+                            <div className="font-mono text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                              {tok.prefix}***
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleRevokeMcpToken(tok.id)}
+                            className="desk-btn desk-btn-sm desk-btn-danger shrink-0"
+                          >
+                            撤销
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold">MCP 外部工具服务</span>
+                  <span className="font-semibold">MCP 外部工具服务（客户端连接）</span>
                   <button
                     onClick={() => void handleReloadMcp()}
                     className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
@@ -2752,6 +3265,235 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   ))
                 )}
               </div>
+            </div>
+            )
+          })()}
+
+          {settingsTab === 'usage' && (
+            <div className="flex flex-col gap-4 max-w-[700px]">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>使用情况与配额</div>
+                  <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    统计各模型提供商与会话的 Token 消耗、上下文占用及配额进度
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void refreshUsage()}
+                    className="desk-btn desk-btn-sm desk-pressable"
+                  >
+                    <RefreshCw size={12} className={loadingUsage ? 'animate-spin' : ''} /> 刷新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void rpc
+                        .invoke<UsageOverviewSnapshot>('agent.resetUsage', 'all')
+                        .then((snap) => snap && setUsageOverview(snap))
+                        .catch(() => undefined)
+                    }}
+                    className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
+                  >
+                    重置统计
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-2.5">
+                {[
+                  { label: '总 Token', value: formatCompactTokens(usageOverview?.totals.totalTokens ?? 0) },
+                  {
+                    label: '输入 / 输出',
+                    value: `${formatCompactTokens(usageOverview?.totals.inputTokens ?? 0)} / ${formatCompactTokens(usageOverview?.totals.outputTokens ?? 0)}`,
+                  },
+                  { label: '对话轮次', value: String(usageOverview?.totals.turnCount ?? 0) },
+                  { label: '活跃会话', value: String(usageOverview?.totals.sessionCount ?? 0) },
+                ].map((kpi) => (
+                  <div key={kpi.label} className="desk-card p-3 flex flex-col gap-1">
+                    <span className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {kpi.label}
+                    </span>
+                    <span className="text-[16px] font-semibold tabular-nums">{kpi.value}</span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <div className="font-semibold text-[12.5px]">提供商用量与配额</div>
+                {(usageOverview?.providers ?? []).length === 0 ? (
+                  <div className="desk-card p-4 text-[11.5px] text-center" style={{ color: 'var(--desk-text-secondary)' }}>
+                    暂无用量记录，发送对话后会自动累计
+                  </div>
+                ) : (
+                  usageOverview!.providers.map((p) => {
+                    const dailyLimit = p.quota?.dailyTokenLimit ?? 0
+                    const monthlyLimit = p.quota?.monthlyTokenLimit ?? 0
+                    const dailyPct = dailyLimit > 0 ? Math.min(100, (p.todayTokens / dailyLimit) * 100) : null
+                    const monthlyPct = monthlyLimit > 0 ? Math.min(100, (p.monthTokens / monthlyLimit) * 100) : null
+                    return (
+                      <div key={p.providerKey} className="desk-card p-3 flex flex-col gap-2 text-[11.5px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-semibold truncate">{p.providerLabel || p.providerId}</span>
+                            <span className="desk-chip text-[9.5px]">{p.providerKind.toUpperCase()}</span>
+                            <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
+                              {p.turnCount} 轮 · {p.totalTokens.toLocaleString()} tokens
+                            </span>
+                          </div>
+                          {p.costUsd > 0 && (
+                            <span className="tabular-nums font-medium">
+                              ${p.costUsd < 0.01 ? p.costUsd.toFixed(4) : p.costUsd.toFixed(2)}
+                            </span>
+                          )}
+                        </div>
+                        {p.models.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {p.models.map((m) => (
+                              <span key={m} className="desk-chip font-mono text-[9.5px]">
+                                {formatAcpModelDisplay(m)}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-2 gap-3 pt-1">
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center justify-between text-[10.5px]">
+                              <span style={{ color: 'var(--desk-text-secondary)' }}>
+                                今日 {formatCompactTokens(p.todayTokens)}
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                value={dailyLimit || ''}
+                                onChange={(e) => {
+                                  const nextLimit = Math.max(0, Number(e.target.value) || 0)
+                                  const prevQuotas = agentConfig?.quotas ?? {}
+                                  void rpc
+                                    .invoke<AgentConfig>('agent.updateConfig', {
+                                      quotas: {
+                                        ...prevQuotas,
+                                        [p.providerKey]: {
+                                          ...(prevQuotas[p.providerKey] ?? {}),
+                                          dailyTokenLimit: nextLimit || undefined,
+                                        },
+                                      },
+                                    })
+                                    .then((cfg) => {
+                                      if (cfg) setAgentConfig(cfg)
+                                      void refreshUsage()
+                                    })
+                                }}
+                                placeholder="日配额"
+                                className="desk-field h-6 w-24 text-[10.5px] tabular-nums"
+                              />
+                            </div>
+                            {dailyPct !== null && (
+                              <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--desk-bg-surface)' }}>
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{
+                                    width: `${dailyPct}%`,
+                                    background: dailyPct > 90 ? 'var(--desk-danger)' : dailyPct > 70 ? 'var(--desk-warning)' : 'var(--desk-accent)',
+                                  }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center justify-between text-[10.5px]">
+                              <span style={{ color: 'var(--desk-text-secondary)' }}>
+                                本月 {formatCompactTokens(p.monthTokens)}
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                value={monthlyLimit || ''}
+                                onChange={(e) => {
+                                  const nextLimit = Math.max(0, Number(e.target.value) || 0)
+                                  const prevQuotas = agentConfig?.quotas ?? {}
+                                  void rpc
+                                    .invoke<AgentConfig>('agent.updateConfig', {
+                                      quotas: {
+                                        ...prevQuotas,
+                                        [p.providerKey]: {
+                                          ...(prevQuotas[p.providerKey] ?? {}),
+                                          monthlyTokenLimit: nextLimit || undefined,
+                                        },
+                                      },
+                                    })
+                                    .then((cfg) => {
+                                      if (cfg) setAgentConfig(cfg)
+                                      void refreshUsage()
+                                    })
+                                }}
+                                placeholder="月配额"
+                                className="desk-field h-6 w-24 text-[10.5px] tabular-nums"
+                              />
+                            </div>
+                            {monthlyPct !== null && (
+                              <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--desk-bg-surface)' }}>
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{
+                                    width: `${monthlyPct}%`,
+                                    background: monthlyPct > 90 ? 'var(--desk-danger)' : monthlyPct > 70 ? 'var(--desk-warning)' : 'var(--desk-accent)',
+                                  }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+
+              {(usageOverview?.sessions ?? []).length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <div className="font-semibold text-[12.5px]">会话上下文占用明细</div>
+                  <div className="desk-card overflow-hidden">
+                    <table className="w-full text-[11px] border-collapse tabular-nums">
+                      <thead style={{ background: 'var(--desk-bg-surface)' }}>
+                        <tr>
+                          <th className="text-left px-3 py-1.5 font-medium">会话</th>
+                          <th className="text-left px-2 py-1.5 font-medium">模型</th>
+                          <th className="text-right px-2 py-1.5 font-medium">轮次</th>
+                          <th className="text-right px-2 py-1.5 font-medium">累计 Token</th>
+                          <th className="text-right px-3 py-1.5 font-medium">上下文占用</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {usageOverview!.sessions.slice(0, 20).map((s) => {
+                          const pct =
+                            s.contextMaxTokens && s.contextMaxTokens > 0 && s.contextUsedTokens !== undefined
+                              ? Math.min(100, Math.round((s.contextUsedTokens / s.contextMaxTokens) * 100))
+                              : null
+                          return (
+                            <tr key={s.sessionId} style={{ borderTop: '1px solid var(--desk-separator)' }}>
+                              <td className="px-3 py-1.5 truncate max-w-[180px]">
+                                {s.sessionTitle || s.sessionId}
+                              </td>
+                              <td className="px-2 py-1.5 font-mono text-[10px] truncate max-w-[140px]">
+                                {s.model ? formatAcpModelDisplay(s.model) : s.runtimeId}
+                              </td>
+                              <td className="px-2 py-1.5 text-right">{s.turnCount}</td>
+                              <td className="px-2 py-1.5 text-right">{s.totalTokens.toLocaleString()}</td>
+                              <td className="px-3 py-1.5 text-right">
+                                {pct !== null
+                                  ? `${formatCompactTokens(s.contextUsedTokens ?? 0)} / ${formatCompactTokens(s.contextMaxTokens ?? 0)} (${pct}%)`
+                                  : '—'}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

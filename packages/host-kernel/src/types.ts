@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {
   ActiveOverlayTarget,
   AcpTestResult,
+  AgentActiveRunSnapshot,
   AgentApprovalDecision,
   AgentApprovalPolicy,
   AgentApprovalRequest,
@@ -11,10 +12,14 @@ import type {
   AgentMemoryEntry,
   AgentMessageProvenance,
   AgentOverlayContext,
+  AgentQuestionRequest,
+  AgentQuestionResponse,
+  AgentQueuedPromptItem,
   AgentRunStatus,
   AgentRuntimeInfo,
   AgentSessionDetail,
   AgentSessionMeta,
+  AgentSlashCommand,
   AgentStatusSummary,
   AgentToolSummary,
   AgentWorkspace,
@@ -31,6 +36,9 @@ import type {
   ExplorerDirListing,
   ExplorerDrivesResponse,
   ExplorerPreviewResult,
+  ExternalMcpAccessPreset,
+  ExternalMcpServerStatus,
+  ExternalMcpTokenMeta,
   FocusBorderState,
   HyprDirection,
   LayoutMode,
@@ -58,6 +66,7 @@ import type {
   RouterViewerDetail,
   RouterViewerOverview,
   SandboxEmitTriggerInput,
+  SessionUsageSummary,
   ShowDesktopScope,
   SimpleRect,
   SplitAxis,
@@ -71,6 +80,7 @@ import type {
   TriggerProbeResult,
   TriggerProgressSnapshot,
   TriggerProviderSpec,
+  UsageOverviewSnapshot,
   WindowManagerState,
   WindowSwitcherState,
 } from '@superagent/shared'
@@ -161,6 +171,7 @@ export interface AgentRuntimeAdapter {
   ): Promise<void>
   /** `modelId` 用于请求该模型上报的选项列表（例如思考级别）。 */
   listModels?(opts?: { refresh?: boolean; modelId?: string }): Promise<ProviderModelsResponse>
+  listSlashCommands?(sessionId?: string): AgentSlashCommand[]
   cancel?(runId: string): Promise<void>
 }
 
@@ -228,7 +239,26 @@ export interface AgentServiceContract {
   respondApproval(approvalId: string, decision: AgentApprovalDecision): boolean
   getStatus(): AgentStatusSummary
   getSessionRunStatus(sessionId: string): AgentSessionRunStatus
+  getActiveRunSnapshot(sessionId: string): AgentActiveRunSnapshot | null
+  listSessionQueue(sessionId: string): AgentQueuedPromptItem[]
+  cancelQueuedMessage(sessionId: string, runId: string): Promise<boolean>
+  editQueuedMessage(sessionId: string, runId: string): Promise<AgentQueuedPromptItem | null>
+  sendQueuedNow(sessionId: string, runId: string): Promise<boolean>
   listPendingApprovals(): AgentApprovalRequest[]
+  listPendingQuestions(): AgentQuestionRequest[]
+  respondQuestion(questionId: string, response: AgentQuestionResponse): boolean
+  listSlashCommands(runtimeId?: string, sessionId?: string): AgentSlashCommand[]
+  compactSession(sessionId: string): Promise<{ ok: boolean; summarizedCount: number; message?: string }>
+  getUsageOverview(): Promise<UsageOverviewSnapshot>
+  getSessionUsage(sessionId: string): Promise<SessionUsageSummary | null>
+  resetUsage(scope?: 'all' | { sessionId: string } | { providerKey: string }): Promise<UsageOverviewSnapshot>
+  getExternalMcpStatus(): ExternalMcpServerStatus
+  listExternalMcpTokens(): Promise<ExternalMcpTokenMeta[]>
+  createExternalMcpToken(input: {
+    name: string
+    preset: ExternalMcpAccessPreset
+  }): Promise<{ token: string; record: ExternalMcpTokenMeta }>
+  revokeExternalMcpToken(tokenId: string): Promise<boolean>
   listSessions(): Promise<AgentSessionMeta[]>
   getSession(sessionId: string): Promise<AgentSessionDetail | null>
   createSession(opts?: {
@@ -242,6 +272,7 @@ export interface AgentServiceContract {
   }): Promise<AgentSessionDetail>
   renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null>
   pinSession(sessionId: string, pinned: boolean): Promise<AgentSessionMeta | null>
+  archiveSession(sessionId: string, archived: boolean): Promise<AgentSessionMeta | null>
   setSessionUnread(sessionId: string, unread: boolean): Promise<AgentSessionMeta | null>
   deleteSession(sessionId: string): Promise<boolean>
   listWorkspaces(): Promise<AgentWorkspace[]>
@@ -635,6 +666,11 @@ export interface AgentRouterServiceContract {
   setHookEnabled(hookId: string, enabled: boolean): Promise<{ ok: boolean; error?: string }>
   dispatchFromSearch(routerId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
   dispatchToRouterSession(routerId: string, sessionId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
+  resetRouterSession(
+    routerId: string,
+    opts?: { previousSessionId?: string }
+  ): Promise<AgentSessionDetail>
+  restoreRouterSession(sessionId: string): Promise<AgentSessionDetail | null>
   registerHook(hook: RouterHostHook): () => void
   registerTriggerProvider(runtime: TriggerProviderRuntime): () => void
   ingestPluginTriggerEvent(

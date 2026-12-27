@@ -1,5 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react'
 import {
+  Archive,
+  ArchiveRestore,
   ChevronDown,
   ChevronRight,
   Folder,
@@ -41,6 +43,9 @@ export interface WorkspaceSidebarProps {
   onPinSession: (sessionId: string, pinned: boolean) => void
   onRenameSession: (sessionId: string, title: string) => void
   onMoveSession: (sessionId: string, workspaceId: string | null) => void
+  onArchiveSession?: (sessionId: string) => void
+  onRestoreSession?: (session: AgentSessionMeta) => void
+  onResetRouterSession?: () => void
   onDeleteSession: (sessionId: string) => void
   onCreateWorkspace: (input: { name: string; rootPath?: string; color?: string }) => Promise<void>
   onUpdateWorkspace: (
@@ -81,6 +86,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   onPinSession,
   onRenameSession,
   onMoveSession,
+  onArchiveSession,
+  onRestoreSession,
+  onResetRouterSession,
   onDeleteSession,
   onCreateWorkspace,
   onUpdateWorkspace,
@@ -92,6 +100,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   const [groupMode, setGroupMode] = useState<SidebarGroupMode>('workspace')
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false)
   const [ungroupedCollapsed, setUngroupedCollapsed] = useState(false)
+  const [archivedCollapsed, setArchivedCollapsed] = useState(true)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
@@ -116,9 +125,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     [agentStatus.activeRuns]
   )
 
-  // P1-2：后台触发产生的路由会话隔离出普通/未分组列表，仅提取主搜索路由会话单独展示
+  // P1-2：后台触发产生的路由会话隔离出普通/未分组列表，仅提取未归档的主搜索路由会话单独展示
   const primaryRouterSession = useMemo(() => {
-    const routers = sessions.filter((s) => s.sessionKind === 'router')
+    const routers = sessions.filter((s) => s.sessionKind === 'router' && !s.archived)
     if (primarySearchRouterSessionId) {
       const exact = routers.find((s) => s.id === primarySearchRouterSessionId)
       if (exact) return exact
@@ -127,7 +136,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   }, [sessions, primarySearchRouterSessionId])
 
   const filteredSessions = useMemo(() => {
-    const workerSessions = sessions.filter((s) => s.sessionKind !== 'router')
+    const workerSessions = sessions.filter((s) => s.sessionKind !== 'router' && !s.archived)
     const q = search.trim().toLowerCase()
     if (!q) return workerSessions
     return workerSessions.filter((s) => {
@@ -139,6 +148,29 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       )
     })
   }, [sessions, search, wsById])
+
+  const archivedSessions = useMemo(() => {
+    const allArchived = sessions
+      .filter((s) => Boolean(s.archived))
+      .sort((a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt))
+    const q = search.trim().toLowerCase()
+    if (!q) return allArchived
+    return allArchived.filter((s) => {
+      const wsName = s.workspaceId ? wsById.get(s.workspaceId)?.name ?? '' : ''
+      const routerText = s.sessionKind === 'router' ? '路由' : ''
+      return (
+        s.title.toLowerCase().includes(q) ||
+        (s.lastPreview ?? '').toLowerCase().includes(q) ||
+        wsName.toLowerCase().includes(q) ||
+        routerText.includes(q)
+      )
+    })
+  }, [sessions, search, wsById])
+
+  const archivedExpanded =
+    !archivedCollapsed ||
+    Boolean(search.trim()) ||
+    archivedSessions.some((s) => s.id === activeSessionId)
 
   const pinnedSessions = useMemo(
     () => filteredSessions.filter((s) => s.pinned),
@@ -320,6 +352,16 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                 <Layers size={10} />
               </button>
             )}
+            {onArchiveSession && ses.sessionKind !== 'router' && (
+              <button
+                title="归档会话"
+                aria-label="归档会话"
+                onClick={() => onArchiveSession(ses.id)}
+                className="p-0.5 rounded hover:opacity-100 opacity-75 cursor-pointer"
+              >
+                <Archive size={10} />
+              </button>
+            )}
             <button
               title="删除会话"
               onClick={() => onDeleteSession(ses.id)}
@@ -469,11 +511,22 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         {primaryRouterSession && (
           <div className="flex flex-col gap-0.5">
             <div
-              className="flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] font-semibold"
+              className="group flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] font-semibold"
               style={{ color: 'var(--desk-text-secondary)' }}
             >
               <Route size={11} style={{ color: 'var(--desk-accent)' }} />
-              <span>搜索路由</span>
+              <span className="flex-1 truncate">搜索路由</span>
+              {onResetRouterSession && (
+                <button
+                  type="button"
+                  title="新建路由会话（归档当前会话）"
+                  aria-label="新建路由会话"
+                  onClick={() => onResetRouterSession()}
+                  className="p-0.5 rounded hover:opacity-100 opacity-70 cursor-pointer"
+                >
+                  <Plus size={11} />
+                </button>
+              )}
             </div>
             {renderSessionRow(primaryRouterSession, false)}
           </div>
@@ -693,7 +746,112 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           </div>
         )}
 
-        {filteredSessions.length === 0 && (
+        {archivedSessions.length > 0 && (
+          <div className="flex flex-col gap-0.5 pt-1" style={{ borderTop: '1px solid var(--desk-separator)' }}>
+            <button
+              type="button"
+              onClick={() => setArchivedCollapsed((v) => !v)}
+              className="flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] font-semibold cursor-pointer"
+              style={{ color: 'var(--desk-text-secondary)' }}
+              aria-expanded={archivedExpanded}
+            >
+              {archivedExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+              <Archive size={11} className="opacity-75" />
+              <span>已归档</span>
+              <span className="opacity-70 tabular-nums">({archivedSessions.length})</span>
+            </button>
+            {archivedExpanded && (
+              <div className="flex flex-col gap-0.5 pl-1.5">
+                {archivedSessions.map((ses) => {
+                  const selected = ses.id === activeSessionId
+                  const ws = ses.workspaceId ? wsById.get(ses.workspaceId) : undefined
+                  return (
+                    <div
+                      key={ses.id}
+                      onClick={() => onSelectSession(ses.id)}
+                      className="group relative rounded-lg px-2 py-1.5 cursor-pointer flex flex-col gap-0.5 transition-colors opacity-85 hover:opacity-100"
+                      style={{
+                        fontSize: 'var(--desk-fs-sm)',
+                        background: selected ? 'var(--desk-accent-soft)' : 'transparent',
+                        border: selected
+                          ? '1px solid var(--desk-border-active)'
+                          : '1px solid transparent',
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Archive
+                          size={10}
+                          className="shrink-0 opacity-65"
+                          style={{ color: 'var(--desk-text-secondary)' }}
+                        />
+                        <span className="font-medium truncate flex-1">{ses.title}</span>
+                        <span
+                          className="text-[10px] tabular-nums shrink-0 group-hover:hidden"
+                          style={{ color: 'var(--desk-text-secondary)' }}
+                        >
+                          {formatRelativeAge(ses.archivedAt ?? ses.updatedAt)}
+                        </span>
+                        <div
+                          className="hidden group-hover:flex items-center gap-0.5 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {onRestoreSession && (
+                            <button
+                              type="button"
+                              title={
+                                ses.sessionKind === 'router'
+                                  ? '恢复为当前活跃路由会话'
+                                  : '恢复会话'
+                              }
+                              aria-label="恢复会话"
+                              onClick={() => onRestoreSession(ses)}
+                              className="p-0.5 rounded hover:opacity-100 opacity-80 cursor-pointer"
+                              style={{ color: 'var(--desk-accent)' }}
+                            >
+                              <ArchiveRestore size={10} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            title="删除会话"
+                            aria-label="删除会话"
+                            onClick={() => onDeleteSession(ses.id)}
+                            className="p-0.5 rounded hover:opacity-100 opacity-75 cursor-pointer"
+                            style={{ color: 'var(--desk-danger)' }}
+                          >
+                            <Trash2 size={10} />
+                          </button>
+                        </div>
+                      </div>
+                      <div
+                        className="pl-4 flex items-center gap-1.5 text-[10.5px] min-w-0"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        {ses.sessionKind === 'router' && (
+                          <span className="desk-chip h-4 px-1.5 text-[9.5px] shrink-0">路由</span>
+                        )}
+                        {ws && ses.sessionKind !== 'router' && (
+                          <span className="desk-chip h-4 px-1.5 text-[9.5px] shrink-0 flex items-center gap-1">
+                            <span
+                              className="w-1.5 h-1.5 rounded-full"
+                              style={{ background: ws.color || 'var(--desk-accent)' }}
+                            />
+                            {ws.name}
+                          </span>
+                        )}
+                        <span className="truncate">
+                          {ses.lastPreview || `${ses.messageCount} 条消息`}
+                        </span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {filteredSessions.length === 0 && !primaryRouterSession && archivedSessions.length === 0 && (
           <div
             className="text-[11px] text-center py-6 px-2"
             style={{ color: 'var(--desk-text-secondary)' }}

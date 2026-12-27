@@ -1,10 +1,14 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_AGENT_CONFIG,
+  DEFAULT_AGENT_TOOLS_POLICY,
+  DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
   DEFAULT_SEARCH_ROUTER_ID,
   canonicalizeToolArgs,
+  estimateModelContextWindow,
   truncateToolOutput,
   type AcpTestResult,
+  type AgentActiveRunSnapshot,
   type AgentApprovalDecision,
   type AgentApprovalPolicy,
   type AgentApprovalRequest,
@@ -12,19 +16,28 @@ import {
   type AgentEvent,
   type AgentMemoryEntry,
   type AgentMessageBlock,
+  type AgentQuestionRequest,
+  type AgentQuestionResponse,
+  type AgentQueuedPromptItem,
   type AgentRunStatus,
   type AgentRuntimeInfo,
   type AgentSessionDetail,
   type AgentSessionMeta,
+  type AgentSlashCommand,
   type AgentStatusSummary,
   type AgentToolCallRecord,
   type AgentToolSummary,
   type AgentWorkspace,
+  type ExternalMcpAccessPreset,
+  type ExternalMcpServerStatus,
+  type ExternalMcpTokenMeta,
   type LlmMessage,
   type McpServerHealth,
   type ProviderModelsResponse,
   type RouterTrustLevel,
+  type SessionUsageSummary,
   type TrialMountResult,
+  type UsageOverviewSnapshot,
 } from '@superagent/shared'
 import type {
   AgentRuntimeAdapter,
@@ -52,7 +65,11 @@ import {
   AcpRuntimeAdapter,
   type AcpConnectionFactory,
   type AcpPermissionBridge,
+  type AcpQuestionBridge,
 } from './acp-runtime'
+import { buildToolCallDetail } from './tool-detail-parser'
+import { AgentUsageStore } from './usage-store'
+import { ExternalMcpServer } from './external-mcp-server'
 
 interface ActiveRunState {
   runId: string
@@ -68,6 +85,8 @@ interface ActiveRunState {
   approvalPolicyOverride?: AgentApprovalPolicy
   pendingApprovalId?: string
   pendingApprovalSummary?: string
+  timelineBlocks: AgentMessageBlock[]
+  errorPersisted?: boolean
 }
 
 interface QueuedRunEntry {
@@ -78,11 +97,17 @@ interface QueuedRunEntry {
   workspace?: AgentWorkspace | null
   sessionParentRouterId?: string
   prompt: string
+  createdAt: number
 }
 
 interface PendingApprovalEntry {
   req: AgentApprovalRequest
   resolve: (decision: AgentApprovalDecision | 'cancelled') => void
+}
+
+interface PendingQuestionEntry {
+  req: AgentQuestionRequest
+  resolve: (response: AgentQuestionResponse) => void
 }
 
 function isLegacyOpenCodeAcpEntry(entry: unknown): boolean {
@@ -210,6 +235,8 @@ export class AgentService extends Service implements AgentServiceContract {
   readonly widgetPipeline: WidgetPipelineEngine
   readonly mcpManager: McpClientManager
   readonly loopbackMcp: HostToolMcpBridge
+  readonly usageStore: AgentUsageStore
+  readonly externalMcpServer: ExternalMcpServer
 
   private readonly ownerCtx: Context
   private readonly state: {
@@ -217,6 +244,7 @@ export class AgentService extends Service implements AgentServiceContract {
     activeRunBySession: Map<string, ActiveRunState>
     sessionQueues: Map<string, QueuedRunEntry[]>
     pendingApprovals: Map<string, PendingApprovalEntry>
+    pendingQuestions: Map<string, PendingQuestionEntry>
     sessionAllowedMutateTools: Map<string, Set<string>>
     runtimes: Map<string, AgentRuntimeAdapter>
     acpAdapters: Map<string, { adapter: AcpRuntimeAdapter; configJson: string }>
@@ -227,6 +255,7 @@ export class AgentService extends Service implements AgentServiceContract {
     activeRunBySession: new Map(),
     sessionQueues: new Map(),
     pendingApprovals: new Map(),
+    pendingQuestions: new Map(),
     sessionAllowedMutateTools: new Map(),
     runtimes: new Map(),
     acpAdapters: new Map(),
@@ -242,6 +271,25 @@ export class AgentService extends Service implements AgentServiceContract {
     this.widgetPipeline = new WidgetPipelineEngine(ctx)
     this.mcpManager = new McpClientManager(this.toolRegistry)
     this.loopbackMcp = new HostToolMcpBridge()
+    this.usageStore = new AgentUsageStore(this.sessionStore.agentDir, true)
+    this.externalMcpServer = new ExternalMcpServer({
+      agentDir: this.sessionStore.agentDir,
+      listTools: () => this.toolRegistry.listAllowed({ callerKind: 'router', toolPolicy: { allow: ['*'], includeDesktopTools: true, includePluginTools: true, includeMcpTools: false } }),
+      executeTool: (tool, args) =>
+        executeToolWithTimeout(
+          tool,
+          args,
+          {
+            sessionId: 'external-mcp',
+            runId: `ext-${Date.now().toString(36)}`,
+            signal: new AbortController().signal,
+            emitProgress: () => undefined,
+            callerKind: 'router',
+            trustLevel: 'trusted-user',
+          },
+          tool.timeoutMs ?? 30_000
+        ),
+    })
 
     registerBuiltinDesktopTools(ctx, this.toolRegistry, {
       sessionStore: this.sessionStore,
@@ -299,7 +347,12 @@ export class AgentService extends Service implements AgentServiceContract {
       })
     )
     this.syncExternalRuntimes(DEFAULT_AGENT_CONFIG)
-    void this.getConfig().then((cfg) => this.syncExternalRuntimes(cfg)).catch(() => undefined)
+    void this.getConfig()
+      .then((cfg) => {
+        this.syncExternalRuntimes(cfg)
+        return this.externalMcpServer.applyConfig(cfg.externalMcpServer)
+      })
+      .catch(() => undefined)
 
     ctx.on('config:patch-changed', () => {
       if (!this.state.disposed) {
@@ -394,6 +447,43 @@ export class AgentService extends Service implements AgentServiceContract {
     }
   }
 
+  private createAcpQuestionBridge(): AcpQuestionBridge {
+    return async (params) => {
+      const questionId = `q-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+      const req: AgentQuestionRequest = {
+        questionId,
+        sessionId: params.sessionId,
+        runId: params.runId,
+        runtimeId: params.runtimeId,
+        message: params.message,
+        mode: params.mode,
+        url: params.url,
+        fields: params.fields,
+        createdAt: Date.now(),
+      }
+      const responsePromise = new Promise<AgentQuestionResponse>((resolve) => {
+        this.state.pendingQuestions.set(questionId, { req, resolve })
+      })
+      this.emitAgentEvent({
+        type: 'question-required',
+        sessionId: params.sessionId,
+        runId: params.runId,
+        question: req,
+        ts: Date.now(),
+      })
+      const response = await responsePromise
+      this.emitAgentEvent({
+        type: 'question-resolved',
+        sessionId: params.sessionId,
+        runId: params.runId,
+        questionId,
+        action: response.action,
+        ts: Date.now(),
+      })
+      return response
+    }
+  }
+
   private syncExternalRuntimes(cfg: AgentConfig): void {
     const external = cfg.externalRuntimes ?? {}
     const activeAcpIds = new Set<string>()
@@ -408,6 +498,7 @@ export class AgentService extends Service implements AgentServiceContract {
         id,
         config: entry,
         permissionBridge: this.createAcpPermissionBridge(),
+        questionBridge: this.createAcpQuestionBridge(),
         connectionFactory: this.state.acpConnectionFactory ?? undefined,
       })
       this.state.acpAdapters.set(id, { adapter, configJson })
@@ -446,7 +537,46 @@ export class AgentService extends Service implements AgentServiceContract {
       this.respondApproval(approvalId, decision)
     )
     gw.expose('agent.getStatus', () => this.getStatus())
+    gw.expose('agent.getActiveRunSnapshot', (sessionId: string) =>
+      this.getActiveRunSnapshot(sessionId)
+    )
+    gw.expose('agent.listSessionQueue', (sessionId: string) =>
+      this.listSessionQueue(sessionId)
+    )
+    gw.expose('agent.cancelQueuedMessage', (sessionId: string, runId: string) =>
+      this.cancelQueuedMessage(sessionId, runId)
+    )
+    gw.expose('agent.editQueuedMessage', (sessionId: string, runId: string) =>
+      this.editQueuedMessage(sessionId, runId)
+    )
+    gw.expose('agent.sendQueuedNow', (sessionId: string, runId: string) =>
+      this.sendQueuedNow(sessionId, runId)
+    )
     gw.expose('agent.listPendingApprovals', () => this.listPendingApprovals())
+    gw.expose('agent.listPendingQuestions', () => this.listPendingQuestions())
+    gw.expose('agent.respondQuestion', (questionId: string, response: AgentQuestionResponse) =>
+      this.respondQuestion(questionId, response)
+    )
+    gw.expose('agent.listSlashCommands', (runtimeId?: string, sessionId?: string) =>
+      this.listSlashCommands(runtimeId, sessionId)
+    )
+    gw.expose('agent.compactSession', (sessionId: string) => this.compactSession(sessionId))
+    gw.expose('agent.getUsageOverview', () => this.getUsageOverview())
+    gw.expose('agent.getSessionUsage', (sessionId: string) => this.getSessionUsage(sessionId))
+    gw.expose(
+      'agent.resetUsage',
+      (scope?: 'all' | { sessionId: string } | { providerKey: string }) => this.resetUsage(scope)
+    )
+    gw.expose('agent.getExternalMcpStatus', () => this.getExternalMcpStatus())
+    gw.expose('agent.listExternalMcpTokens', () => this.listExternalMcpTokens())
+    gw.expose(
+      'agent.createExternalMcpToken',
+      (input: { name: string; preset: ExternalMcpAccessPreset }) =>
+        this.createExternalMcpToken(input)
+    )
+    gw.expose('agent.revokeExternalMcpToken', (tokenId: string) =>
+      this.revokeExternalMcpToken(tokenId)
+    )
     gw.expose('agent.listSessions', () => this.listSessions())
     gw.expose('agent.getSession', (sessionId: string) => this.getSession(sessionId))
     gw.expose(
@@ -466,6 +596,9 @@ export class AgentService extends Service implements AgentServiceContract {
     )
     gw.expose('agent.pinSession', (sessionId: string, pinned: boolean) =>
       this.pinSession(sessionId, pinned)
+    )
+    gw.expose('agent.archiveSession', (sessionId: string, archived: boolean) =>
+      this.archiveSession(sessionId, archived)
     )
     gw.expose('agent.setSessionUnread', (sessionId: string, unread: boolean) =>
       this.setSessionUnread(sessionId, unread)
@@ -543,6 +676,18 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private emitAgentEvent(ev: AgentEvent): void {
     if (this.state.disposed) return
+    if (
+      ev.type === 'text-delta' ||
+      ev.type === 'reasoning-delta' ||
+      ev.type === 'tool-call' ||
+      ev.type === 'tool-progress' ||
+      ev.type === 'tool-result'
+    ) {
+      const run = this.state.activeRuns.get(ev.runId)
+      if (run) {
+        run.timelineBlocks = applyAgentEventToBlocks(run.timelineBlocks, ev)
+      }
+    }
     this.ownerCtx.emit('agent:event', ev)
     this.ownerCtx.get('gateway')?.broadcast('agent:event', ev)
   }
@@ -552,6 +697,42 @@ export class AgentService extends Service implements AgentServiceContract {
     const status = this.getStatus()
     this.ownerCtx.emit('agent:status', status)
     this.ownerCtx.get('gateway')?.broadcast('agent:status', status)
+  }
+
+  private buildQueuedItems(sessionId: string): AgentQueuedPromptItem[] {
+    const queue = this.state.sessionQueues.get(sessionId)
+    if (!queue || queue.length === 0) return []
+    return queue.map((q) => ({
+      runId: q.runState.runId,
+      sessionId: q.runState.sessionId,
+      runtimeId: q.runState.runtimeId,
+      prompt: q.prompt,
+      createdAt: q.createdAt,
+    }))
+  }
+
+  private broadcastSessionQueue(sessionId: string): void {
+    if (this.state.disposed) return
+    const items = this.buildQueuedItems(sessionId)
+    this.ownerCtx.get('gateway')?.broadcast('agent:queue-updated', { sessionId, items })
+  }
+
+  private async persistRunError(
+    run: ActiveRunState,
+    error: string,
+    fallbackRuntimeId?: string
+  ): Promise<void> {
+    if (run.errorPersisted) return
+    run.errorPersisted = true
+    await this.sessionStore
+      .appendMessage(run.sessionId, {
+        role: 'system',
+        kind: 'error',
+        content: error,
+        runtimeId: run.runtimeId,
+        ...(fallbackRuntimeId ? { fallbackRuntimeId } : {}),
+      })
+      .catch(() => undefined)
   }
 
   async getConfig(): Promise<AgentConfig> {
@@ -592,11 +773,40 @@ export class AgentService extends Service implements AgentServiceContract {
         }
         nextAgent.agents = nextAgents
       }
+      if (patch.tools) {
+        const prevTools = prevAgent.tools ?? DEFAULT_AGENT_TOOLS_POLICY
+        nextAgent.tools = {
+          enabled: patch.tools.enabled ?? prevTools.enabled ?? true,
+          groups: {
+            ...DEFAULT_AGENT_TOOLS_POLICY.groups,
+            ...(prevTools.groups ?? {}),
+            ...(patch.tools.groups ?? {}),
+          },
+          perRuntime: {
+            ...(prevTools.perRuntime ?? {}),
+            ...(patch.tools.perRuntime ?? {}),
+          },
+        }
+      }
+      if (patch.externalMcpServer) {
+        nextAgent.externalMcpServer = {
+          ...DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
+          ...(prevAgent.externalMcpServer ?? {}),
+          ...patch.externalMcpServer,
+        }
+      }
+      if (patch.quotas) {
+        nextAgent.quotas = {
+          ...(prevAgent.quotas ?? {}),
+          ...patch.quotas,
+        }
+      }
       cur.agent = nextAgent
       return cur
     })
     const next = await this.getConfig()
     this.syncExternalRuntimes(next)
+    await this.externalMcpServer.applyConfig(next.externalMcpServer)
     this.ownerCtx.get('gateway')?.broadcast('agent:config-changed', next)
     return next
   }
@@ -652,6 +862,73 @@ export class AgentService extends Service implements AgentServiceContract {
     return Array.from(this.state.pendingApprovals.values()).map((p) => p.req)
   }
 
+  listPendingQuestions(): AgentQuestionRequest[] {
+    return Array.from(this.state.pendingQuestions.values()).map((p) => p.req)
+  }
+
+  respondQuestion(questionId: string, response: AgentQuestionResponse): boolean {
+    const entry = this.state.pendingQuestions.get(questionId)
+    if (!entry) return false
+    this.state.pendingQuestions.delete(questionId)
+    entry.resolve(response)
+    return true
+  }
+
+  listSlashCommands(runtimeId?: string, sessionId?: string): AgentSlashCommand[] {
+    if (!runtimeId || runtimeId === 'builtin') return []
+    const adapter = this.state.runtimes.get(runtimeId)
+    return adapter?.listSlashCommands?.(sessionId) ?? []
+  }
+
+  compactSession(
+    sessionId: string
+  ): Promise<{ ok: boolean; summarizedCount: number; message?: string }> {
+    return this.sessionStore.compactSessionNow(sessionId)
+  }
+
+  async getUsageOverview(): Promise<UsageOverviewSnapshot> {
+    const [cfg, sessions] = await Promise.all([
+      this.getConfig(),
+      this.sessionStore.listSessions().catch(() => []),
+    ])
+    const titles = new Map(sessions.map((s) => [s.id, s.title]))
+    return this.usageStore.getOverview({ quotas: cfg.quotas, sessionTitles: titles })
+  }
+
+  getSessionUsage(sessionId: string): Promise<SessionUsageSummary | null> {
+    return this.usageStore.getSessionUsage(sessionId)
+  }
+
+  async resetUsage(
+    scope?: 'all' | { sessionId: string } | { providerKey: string }
+  ): Promise<UsageOverviewSnapshot> {
+    const [cfg, sessions] = await Promise.all([
+      this.getConfig(),
+      this.sessionStore.listSessions().catch(() => []),
+    ])
+    const titles = new Map(sessions.map((s) => [s.id, s.title]))
+    return this.usageStore.reset(scope, { quotas: cfg.quotas, sessionTitles: titles })
+  }
+
+  getExternalMcpStatus(): ExternalMcpServerStatus {
+    return this.externalMcpServer.getStatus()
+  }
+
+  listExternalMcpTokens(): Promise<ExternalMcpTokenMeta[]> {
+    return this.externalMcpServer.listTokens()
+  }
+
+  createExternalMcpToken(input: {
+    name: string
+    preset: ExternalMcpAccessPreset
+  }): Promise<{ token: string; record: ExternalMcpTokenMeta }> {
+    return this.externalMcpServer.createToken(input)
+  }
+
+  revokeExternalMcpToken(tokenId: string): Promise<boolean> {
+    return this.externalMcpServer.revokeToken(tokenId)
+  }
+
   listSessions(): Promise<AgentSessionMeta[]> {
     return this.sessionStore.listSessions()
   }
@@ -673,6 +950,100 @@ export class AgentService extends Service implements AgentServiceContract {
       pendingApprovalSummary: active.pendingApprovalSummary,
       queueLength,
     }
+  }
+
+  getActiveRunSnapshot(sessionId: string): AgentActiveRunSnapshot | null {
+    const active = this.state.activeRunBySession.get(sessionId)
+    if (!active) return null
+    return {
+      runId: active.runId,
+      sessionId: active.sessionId,
+      runtimeId: active.runtimeId,
+      startedAt: active.startedAt,
+      status: active.status,
+      blocks: active.timelineBlocks,
+    }
+  }
+
+  listSessionQueue(sessionId: string): AgentQueuedPromptItem[] {
+    return this.buildQueuedItems(sessionId)
+  }
+
+  async cancelQueuedMessage(sessionId: string, runId: string): Promise<boolean> {
+    const queue = this.state.sessionQueues.get(sessionId)
+    if (!queue) return false
+    const idx = queue.findIndex((q) => q.runState.runId === runId)
+    if (idx < 0) return false
+    const [removed] = queue.splice(idx, 1)
+    if (queue.length === 0) this.state.sessionQueues.delete(sessionId)
+    removed.runState.controller.abort()
+    this.broadcastSessionQueue(sessionId)
+    this.emitAgentEvent({
+      type: 'run-cancelled',
+      sessionId,
+      runId,
+      runtimeId: removed.runState.runtimeId,
+      ts: Date.now(),
+    })
+    this.broadcastStatus()
+    return true
+  }
+
+  async editQueuedMessage(
+    sessionId: string,
+    runId: string
+  ): Promise<AgentQueuedPromptItem | null> {
+    const queue = this.state.sessionQueues.get(sessionId)
+    if (!queue) return null
+    const idx = queue.findIndex((q) => q.runState.runId === runId)
+    if (idx < 0) return null
+    const [removed] = queue.splice(idx, 1)
+    if (queue.length === 0) this.state.sessionQueues.delete(sessionId)
+    removed.runState.controller.abort()
+    this.broadcastSessionQueue(sessionId)
+    this.emitAgentEvent({
+      type: 'run-cancelled',
+      sessionId,
+      runId,
+      runtimeId: removed.runState.runtimeId,
+      ts: Date.now(),
+    })
+    this.broadcastStatus()
+    return {
+      runId: removed.runState.runId,
+      sessionId: removed.runState.sessionId,
+      runtimeId: removed.runState.runtimeId,
+      prompt: removed.prompt,
+      createdAt: removed.createdAt,
+    }
+  }
+
+  async sendQueuedNow(sessionId: string, runId: string): Promise<boolean> {
+    const queue = this.state.sessionQueues.get(sessionId)
+    if (!queue) return false
+    const idx = queue.findIndex((q) => q.runState.runId === runId)
+    if (idx < 0) return false
+    const entry = queue[idx]
+    const existingActive = this.state.activeRunBySession.get(sessionId)
+    if (existingActive) {
+      if (
+        existingActive.callerRouterId &&
+        entry.effectiveReq.callerRouterId &&
+        existingActive.callerRouterId !== entry.effectiveReq.callerRouterId
+      ) {
+        throw new Error('INTERRUPT_FORBIDDEN: 不能中断由其他路由发起的活跃运行')
+      }
+      queue.splice(idx, 1)
+      queue.unshift(entry)
+      this.broadcastSessionQueue(sessionId)
+      void this.cancelRun(existingActive.runId)
+      return true
+    }
+    queue.splice(idx, 1)
+    if (queue.length === 0) this.state.sessionQueues.delete(sessionId)
+    this.broadcastSessionQueue(sessionId)
+    await this.startPreparedRun(entry)
+    return true
   }
 
   createSession(opts?: {
@@ -767,6 +1138,10 @@ export class AgentService extends Service implements AgentServiceContract {
     return this.sessionStore.pinSession(sessionId, pinned)
   }
 
+  archiveSession(sessionId: string, archived: boolean): Promise<AgentSessionMeta | null> {
+    return this.sessionStore.archiveSession(sessionId, archived)
+  }
+
   setSessionUnread(sessionId: string, unread: boolean): Promise<AgentSessionMeta | null> {
     return this.sessionStore.markSessionUnread(sessionId, unread)
   }
@@ -774,6 +1149,11 @@ export class AgentService extends Service implements AgentServiceContract {
   async deleteSession(sessionId: string): Promise<boolean> {
     this.state.sessionAllowedMutateTools.delete(sessionId)
     this.loopbackMcp.unbindSession(sessionId)
+    await Promise.allSettled(
+      Array.from(this.state.acpAdapters.values()).map((entry) =>
+        entry.adapter.closeSession(sessionId)
+      )
+    )
     return this.sessionStore.deleteSession(sessionId)
   }
 
@@ -868,6 +1248,12 @@ export class AgentService extends Service implements AgentServiceContract {
           pending.resolve('cancelled')
         }
       }
+      for (const [id, q] of Array.from(this.state.pendingQuestions.entries())) {
+        if (q.req.runId === runId) {
+          this.state.pendingQuestions.delete(id)
+          q.resolve({ action: 'cancel' })
+        }
+      }
       if (run.externalAdapter?.cancel) {
         await run.externalAdapter.cancel(runId).catch(() => undefined)
       }
@@ -880,6 +1266,7 @@ export class AgentService extends Service implements AgentServiceContract {
         const [removed] = queue.splice(idx, 1)
         if (queue.length === 0) this.state.sessionQueues.delete(sessionId)
         removed.runState.controller.abort()
+        this.broadcastSessionQueue(sessionId)
         this.emitAgentEvent({
           type: 'run-cancelled',
           sessionId,
@@ -912,6 +1299,7 @@ export class AgentService extends Service implements AgentServiceContract {
         })
       }
       this.state.sessionQueues.delete(sessionId)
+      this.broadcastSessionQueue(sessionId)
     }
     const active = Array.from(this.state.activeRuns.values())
     for (const run of active) {
@@ -921,6 +1309,10 @@ export class AgentService extends Service implements AgentServiceContract {
       this.state.pendingApprovals.delete(id)
       pending.resolve('cancelled')
     }
+    for (const [id, q] of Array.from(this.state.pendingQuestions.entries())) {
+      this.state.pendingQuestions.delete(id)
+      q.resolve({ action: 'cancel' })
+    }
     this.widgetPipeline.disposePendingTrials('Emergency stop / shutdown')
     const externalCancels = active
       .filter((run) => Boolean(run.externalAdapter?.cancel))
@@ -929,6 +1321,7 @@ export class AgentService extends Service implements AgentServiceContract {
       ...externalCancels,
       this.mcpManager.disposeAll(),
       this.loopbackMcp.dispose(),
+      this.externalMcpServer.close(),
     ])
     for (const entry of this.state.acpAdapters.values()) {
       entry.adapter.dispose()
@@ -1020,6 +1413,7 @@ export class AgentService extends Service implements AgentServiceContract {
       callerRouterId: effectiveReq.callerRouterId ?? effectiveReq.internalRouterRun?.routerId,
       trustLevel,
       approvalPolicyOverride: effectiveReq.internalRouterRun?.approvalPolicy,
+      timelineBlocks: [],
     }
 
     // Per-Session Turn Queue & waiting-approval 短路
@@ -1057,6 +1451,7 @@ export class AgentService extends Service implements AgentServiceContract {
         workspace,
         sessionParentRouterId: session.parentRouterId,
         prompt,
+        createdAt: Date.now(),
       }
       if (busyPolicy === 'interrupt') {
         if (
@@ -1072,6 +1467,7 @@ export class AgentService extends Service implements AgentServiceContract {
           this.state.sessionQueues.set(session.id, q)
         }
         q.unshift(queuedEntry)
+        this.broadcastSessionQueue(session.id)
         void this.cancelRun(existingActive.runId)
         return { sessionId: session.id, runId, runtimeId, queued: true }
       }
@@ -1081,6 +1477,7 @@ export class AgentService extends Service implements AgentServiceContract {
         this.state.sessionQueues.set(session.id, q)
       }
       q.push(queuedEntry)
+      this.broadcastSessionQueue(session.id)
       return { sessionId: session.id, runId, runtimeId, queued: true }
     }
 
@@ -1092,6 +1489,7 @@ export class AgentService extends Service implements AgentServiceContract {
       workspace,
       sessionParentRouterId: session.parentRouterId,
       prompt,
+      createdAt: Date.now(),
     })
 
     return { sessionId: session.id, runId, runtimeId }
@@ -1156,12 +1554,14 @@ export class AgentService extends Service implements AgentServiceContract {
           ts: Date.now(),
         })
       } else {
+        const errorText = err instanceof Error ? err.message : String(err)
+        await this.persistRunError(run, errorText)
         this.emitAgentEvent({
           type: 'run-error',
           sessionId: run.sessionId,
           runId: run.runId,
           runtimeId: run.runtimeId,
-          error: err instanceof Error ? err.message : String(err),
+          error: errorText,
           ts: Date.now(),
         })
       }
@@ -1176,6 +1576,7 @@ export class AgentService extends Service implements AgentServiceContract {
       if (queue && queue.length > 0 && !this.state.disposed) {
         const next = queue.shift()!
         if (queue.length === 0) this.state.sessionQueues.delete(run.sessionId)
+        this.broadcastSessionQueue(run.sessionId)
         if (!next.runState.controller.signal.aborted) {
           void this.startPreparedRun(next).catch((err) => {
             console.error('[agent] queued run start failure:', err)
@@ -1187,15 +1588,23 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private buildToolFilter(
     req: AgentSendMessageRequest,
-    sessionParentRouterId?: string
+    sessionParentRouterId: string | undefined,
+    cfg: AgentConfig,
+    runtimeId: string
   ): ToolFilterOptions {
     const routerSpec = req.internalRouterRun
+    const base: ToolFilterOptions = {
+      toolsConfig: cfg.tools,
+      runtimeId,
+    }
     return routerSpec
       ? {
+          ...base,
           callerKind: 'router',
           toolPolicy: routerSpec.toolPolicy,
         }
       : {
+          ...base,
           callerKind: 'worker',
           hasParentRouter: Boolean(
             sessionParentRouterId || req.callerRouterId || req.correlationId
@@ -1350,20 +1759,17 @@ export class AgentService extends Service implements AgentServiceContract {
 
     const durationMs = Date.now() - startedAt
     record.durationMs = durationMs
+    const extDetail = buildToolCallDetail({
+      name: hostToolName,
+      kind: record.kind,
+      args: rawArgs,
+      result: ok ? toolOutputPayload : undefined,
+    })
+    if (extDetail) record.detail = extDetail
     const serializedOutput =
       typeof toolOutputPayload === 'string'
         ? toolOutputPayload
         : JSON.stringify(toolOutputPayload)
-
-    await this.sessionStore
-      .appendMessage(run.sessionId, {
-        role: 'tool',
-        toolCallId,
-        toolName: hostToolName,
-        content: serializedOutput,
-        runtimeId: run.runtimeId,
-      })
-      .catch(() => undefined)
 
     emitEvent({
       type: 'tool-result',
@@ -1375,6 +1781,7 @@ export class AgentService extends Service implements AgentServiceContract {
       ok,
       result: ok ? toolOutputPayload : undefined,
       error: errText,
+      ...(extDetail ? { detail: extDetail } : {}),
       truncated,
       durationMs,
       ts: Date.now(),
@@ -1396,11 +1803,14 @@ export class AgentService extends Service implements AgentServiceContract {
     let persisted = false
     let timelineBlocks: AgentMessageBlock[] = []
     const hostToolCalls: AgentToolCallRecord[] = []
-    const toolFilter = this.buildToolFilter(req, sessionParentRouterId)
-    const allowedMcpToolNames = new Set(
-      this.toolRegistry.listAllowed(toolFilter).map((t) => toMcpToolName(t.name))
-    )
+    const toolFilter = this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
+    const allowedToolsList = this.toolRegistry.listAllowed(toolFilter)
+    const allowedMcpToolNames = new Set(allowedToolsList.map((t) => toMcpToolName(t.name)))
     const suppressedAcpToolIds = new Set<string>()
+    let sessionTitleCache: string | undefined
+    void this.sessionStore.getSession(run.sessionId).then((s) => {
+      if (s) sessionTitleCache = s.title
+    }).catch(() => undefined)
 
     const emit = (ev: AgentEvent) => {
       if (ev.type === 'tool-call' && isMirroredHostMcpAcpTool(ev.toolCall, allowedMcpToolNames)) {
@@ -1414,8 +1824,42 @@ export class AgentService extends Service implements AgentServiceContract {
         return
       }
       if (ev.type === 'text-delta') textBuffer += ev.delta
+      if (ev.type === 'usage-updated') {
+        const isIncremental =
+          ev.usage.inputTokens === undefined &&
+          ev.usage.outputTokens === undefined &&
+          ev.usage.totalTokens === undefined
+        void this.usageStore
+          .recordTurnUsage({
+            sessionId: run.sessionId,
+            sessionTitle: sessionTitleCache,
+            runtimeId: run.runtimeId,
+            providerKind: 'acp',
+            providerId: run.runtimeId,
+            providerLabel: adapter.label,
+            model: req.model,
+            inputTokens: ev.usage.inputTokens,
+            outputTokens: ev.usage.outputTokens,
+            cachedInputTokens: ev.usage.cachedInputTokens,
+            totalTokens: ev.usage.totalTokens,
+            contextUsedTokens: ev.usage.contextUsedTokens,
+            contextMaxTokens: ev.usage.contextMaxTokens,
+            costUsd: ev.usage.costUsd,
+            isIncrementalUpdate: isIncremental,
+          })
+          .then((summary) => {
+            this.ownerCtx.get('gateway')?.broadcast('agent:usage-updated', summary)
+          })
+          .catch(() => undefined)
+      }
+      if (ev.type === 'commands-updated') {
+        this.ownerCtx.get('gateway')?.broadcast('agent:commands-updated', ev)
+      }
       if (ev.type === 'run-done' || ev.type === 'run-error' || ev.type === 'run-cancelled') {
         terminalEmitted = true
+      }
+      if (ev.type === 'run-error' && !run.errorPersisted) {
+        void this.persistRunError(run, ev.error, ev.fallbackRuntimeId)
       }
       timelineBlocks = applyAgentEventToBlocks(timelineBlocks, ev)
       this.emitAgentEvent(ev)
@@ -1462,23 +1906,30 @@ export class AgentService extends Service implements AgentServiceContract {
         return
       }
 
-      const mcpDecl = await this.loopbackMcp.bindSession(run.sessionId, {
-        listTools: () => this.toolRegistry.listAllowed(toolFilter),
-        resolveHostToolName: (mcpName) =>
-          this.toolRegistry.listSummaries().find((t) => toMcpToolName(t.name) === mcpName)?.name,
-        executeTool: (hostToolName, args) =>
-          this.executeHostToolForExternalRun(
-            run,
-            req,
-            cfg,
-            toolFilter,
-            hostToolName,
-            args,
-            sessionParentRouterId,
-            hostToolCalls,
-            emit
-          ),
-      })
+      const mcpDecls =
+        allowedToolsList.length > 0
+          ? [
+              await this.loopbackMcp.bindSession(run.sessionId, {
+                listTools: () => this.toolRegistry.listAllowed(toolFilter),
+                resolveHostToolName: (mcpName) =>
+                  this.toolRegistry
+                    .listSummaries()
+                    .find((t) => toMcpToolName(t.name) === mcpName)?.name,
+                executeTool: (hostToolName, args) =>
+                  this.executeHostToolForExternalRun(
+                    run,
+                    req,
+                    cfg,
+                    toolFilter,
+                    hostToolName,
+                    args,
+                    sessionParentRouterId,
+                    hostToolCalls,
+                    emit
+                  ),
+              }),
+            ]
+          : []
 
       if (run.controller.signal.aborted) {
         emit({
@@ -1501,7 +1952,7 @@ export class AgentService extends Service implements AgentServiceContract {
           activeDisplayId: req.activeDisplayId,
           workspaceCwd: workspace?.rootPath,
           attachments: req.attachments,
-          mcpServers: [mcpDecl],
+          mcpServers: mcpDecls,
           systemPrompt: req.internalRouterRun?.systemPrompt,
         },
         emit,
@@ -1531,12 +1982,14 @@ export class AgentService extends Service implements AgentServiceContract {
         })
         return
       }
+      const errorText = err instanceof Error ? err.message : String(err)
+      await this.persistRunError(run, errorText, 'builtin')
       emit({
         type: 'run-error',
         sessionId: run.sessionId,
         runId: run.runId,
         runtimeId: run.runtimeId,
-        error: err instanceof Error ? err.message : String(err),
+        error: errorText,
         fallbackRuntimeId: 'builtin',
         ts: Date.now(),
       })
@@ -1693,7 +2146,7 @@ export class AgentService extends Service implements AgentServiceContract {
     sessionParentRouterId?: string
   ): Promise<void> {
     const routerSpec = req.internalRouterRun
-    const toolFilter = this.buildToolFilter(req, sessionParentRouterId)
+    const toolFilter = this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
     const memories =
       !routerSpec && cfg.memoryEnabled
         ? await this.sessionStore.recall(req.prompt, 6)
@@ -1723,12 +2176,11 @@ export class AgentService extends Service implements AgentServiceContract {
       run.step = step
       this.broadcastStatus()
 
-      const effectiveModelLabel =
-        req.model ??
+      const effectiveProvider =
         (req.providerId
-          ? this.ownerCtx.llm.listProviders().find((p) => p.id === req.providerId)?.model
-          : undefined) ??
-        this.ownerCtx.llm.getActiveProvider().model
+          ? this.ownerCtx.llm.listProviders().find((p) => p.id === req.providerId)
+          : undefined) ?? this.ownerCtx.llm.getActiveProvider()
+      const effectiveModelLabel = req.model ?? effectiveProvider.model
 
       const llmRes = await this.ownerCtx.llm.chatStream(
         {
@@ -1760,6 +2212,49 @@ export class AgentService extends Service implements AgentServiceContract {
         },
         run.controller.signal
       )
+
+      if (llmRes.usage) {
+        const contextMax = estimateModelContextWindow(effectiveModelLabel)
+        const promptTok = llmRes.usage.promptTokens ?? 0
+        const compTok = llmRes.usage.completionTokens ?? 0
+        const totTok = llmRes.usage.totalTokens ?? promptTok + compTok
+        const usagePayload = {
+          inputTokens: promptTok,
+          outputTokens: compTok,
+          totalTokens: totTok,
+          contextUsedTokens: promptTok,
+          contextMaxTokens: contextMax,
+          updatedAt: Date.now(),
+        }
+        this.emitAgentEvent({
+          type: 'usage-updated',
+          sessionId: run.sessionId,
+          runId: run.runId,
+          runtimeId: run.runtimeId,
+          providerId: effectiveProvider.id,
+          model: effectiveModelLabel,
+          usage: usagePayload,
+          ts: Date.now(),
+        })
+        void this.usageStore
+          .recordTurnUsage({
+            sessionId: run.sessionId,
+            runtimeId: run.runtimeId,
+            providerKind: 'llm',
+            providerId: effectiveProvider.id,
+            providerLabel: effectiveProvider.label,
+            model: effectiveModelLabel,
+            inputTokens: promptTok,
+            outputTokens: compTok,
+            totalTokens: totTok,
+            contextUsedTokens: promptTok,
+            contextMaxTokens: contextMax,
+          })
+          .then((summary) => {
+            this.ownerCtx.get('gateway')?.broadcast('agent:usage-updated', summary)
+          })
+          .catch(() => undefined)
+      }
 
       if (llmRes.toolCalls.length === 0) {
         finalText = llmRes.content
@@ -1825,6 +2320,11 @@ export class AgentService extends Service implements AgentServiceContract {
         }
         const registered = this.toolRegistry.get(tc.function.name)
         const meta = deriveToolCallMeta(tc.function.name, parsed)
+        const initDetail = buildToolCallDetail({
+          name: tc.function.name,
+          kind: meta.kind,
+          args: parsed,
+        })
         const record: AgentToolCallRecord = {
           id: tc.id,
           name: tc.function.name,
@@ -1832,6 +2332,7 @@ export class AgentService extends Service implements AgentServiceContract {
           risk: registered?.risk ?? 'mutate',
           kind: meta.kind,
           ...(meta.summary ? { summary: meta.summary } : {}),
+          ...(initDetail ? { detail: initDetail } : {}),
           args: parsed,
           status: 'pending',
         }
@@ -1887,6 +2388,7 @@ export class AgentService extends Service implements AgentServiceContract {
         model: effectiveModelLabel,
       })
 
+      const persistedToolResultIds = new Set<string>()
       try {
       for (const item of parsedCalls) {
         if (run.controller.signal.aborted) {
@@ -2025,6 +2527,14 @@ export class AgentService extends Service implements AgentServiceContract {
           content: serializedOutput,
           runtimeId: run.runtimeId,
         })
+        persistedToolResultIds.add(item.id)
+        const resultDetail = buildToolCallDetail({
+          name: item.name,
+          kind: item.record.kind,
+          args: item.args,
+          result: ok ? toolOutputPayload : undefined,
+        })
+        if (resultDetail) item.record.detail = resultDetail
         this.emitAgentEvent({
           type: 'tool-result',
           sessionId: run.sessionId,
@@ -2035,12 +2545,22 @@ export class AgentService extends Service implements AgentServiceContract {
           ok,
           result: ok ? toolOutputPayload : undefined,
           error: errText,
+          ...(resultDetail ? { detail: resultDetail } : {}),
           truncated,
           durationMs,
           ts: Date.now(),
         })
       }
       } finally {
+        for (const item of parsedCalls) {
+          if (
+            !persistedToolResultIds.has(item.id) &&
+            (item.record.status === 'pending' || item.record.status === 'running')
+          ) {
+            item.record.status = 'cancelled'
+            item.record.error = item.record.error || '当前运行已取消'
+          }
+        }
         const updatedStepBlocks: AgentMessageBlock[] = stepBlocks.map((b) =>
           b.kind === 'tool-call'
             ? {
@@ -2055,6 +2575,22 @@ export class AgentService extends Service implements AgentServiceContract {
             blocks: updatedStepBlocks,
           })
           .catch(() => undefined)
+        for (const item of parsedCalls) {
+          if (persistedToolResultIds.has(item.id)) continue
+          await this.sessionStore
+            .appendMessage(run.sessionId, {
+              role: 'tool',
+              toolCallId: item.id,
+              toolName: item.name,
+              content: JSON.stringify({
+                ok: false,
+                cancelled: true,
+                error: item.record.error || '当前运行已取消',
+              }),
+              runtimeId: run.runtimeId,
+            })
+            .catch(() => undefined)
+        }
       }
 
       this.emitAgentEvent({

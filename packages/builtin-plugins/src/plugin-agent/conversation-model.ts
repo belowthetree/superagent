@@ -46,6 +46,7 @@ export interface ConversationTurn {
 
 export type ConversationEntry =
   | { entryKind: 'summary'; id: string; message: AgentSessionMessage }
+  | { entryKind: 'error'; id: string; message: AgentSessionMessage; retryPrompt?: string }
   | ConversationTurn
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -96,6 +97,10 @@ function normalizeAcpKind(rawKind: string | null | undefined): ToolCallKind | un
       return 'fetch'
     case 'think':
       return 'think'
+    case 'todo':
+      return 'todo'
+    case 'plan':
+      return 'plan'
     default:
       return undefined
   }
@@ -104,6 +109,12 @@ function normalizeAcpKind(rawKind: string | null | undefined): ToolCallKind | un
 function inferKindFromName(name: string): ToolCallKind {
   const lower = name.trim().toLowerCase()
   if (!lower) return 'other'
+  if (/(?:^|[._:/-])(todo|todos|todowrite|todo_write|update_steps)$/.test(lower)) {
+    return 'todo'
+  }
+  if (/(?:^|[._:/-])(plan|update_plan|exit_plan_mode)$/.test(lower)) {
+    return 'plan'
+  }
   if (/(?:^|[._:/-])(shell|bash|sh|zsh|powershell|pwsh|cmd|exec|execute|terminal|run_command)$/.test(lower)) {
     return 'execute'
   }
@@ -289,6 +300,18 @@ export function formatToolCallDisplay(
         displayName: '思考',
         ...(rawSummary ? { summary: rawSummary } : {}),
       }
+    case 'todo':
+      return {
+        kind,
+        displayName: '任务清单',
+        ...(rawSummary ? { summary: rawSummary } : {}),
+      }
+    case 'plan':
+      return {
+        kind,
+        displayName: '执行计划',
+        ...(rawSummary ? { summary: rawSummary } : {}),
+      }
     case 'other':
     default:
       return {
@@ -323,6 +346,9 @@ function mergeToolCallRecord(
       ? incoming.progressMessages
       : prev.progressMessages
 
+  const mergedLocations =
+    incoming.locations && incoming.locations.length > 0 ? incoming.locations : prev.locations
+
   return {
     ...prev,
     ...incoming,
@@ -330,6 +356,8 @@ function mergeToolCallRecord(
     kind: incoming.kind && incoming.kind !== 'other' ? incoming.kind : (prev.kind ?? incoming.kind),
     title: incoming.title || prev.title,
     summary: incoming.summary || prev.summary,
+    detail: incoming.detail ?? prev.detail,
+    ...(mergedLocations && mergedLocations.length > 0 ? { locations: mergedLocations } : {}),
     args: mergedArgs,
     ...(mergedProgress && mergedProgress.length > 0 ? { progressMessages: mergedProgress } : {}),
   }
@@ -425,6 +453,7 @@ export function applyAgentEventToBlocks(
           status: ev.ok ? 'ok' : ev.error?.includes('拒绝') ? 'denied' : 'error',
           result: ev.result,
           error: ev.error,
+          detail: ev.detail ?? existing.toolCall.detail,
           truncated: ev.truncated,
           durationMs: ev.durationMs,
         },
@@ -552,10 +581,22 @@ function flushTurn(
     }
   }
 
-  const workBlocks = lastTextIdx >= 0 ? allBlocks.slice(0, lastTextIdx) : allBlocks
+  let finalStartIdx = lastTextIdx
+  while (finalStartIdx > 0) {
+    const prev = allBlocks[finalStartIdx - 1]
+    if (prev.kind === 'text' && prev.text.trim().length > 0) {
+      finalStartIdx -= 1
+    } else {
+      break
+    }
+  }
+
+  const workBlocks = finalStartIdx >= 0 ? allBlocks.slice(0, finalStartIdx) : allBlocks
   const finalReplyBlocks =
-    lastTextIdx >= 0
-      ? [allBlocks[lastTextIdx] as Extract<AgentMessageBlock, { kind: 'text' }>]
+    finalStartIdx >= 0
+      ? (allBlocks.slice(finalStartIdx, lastTextIdx + 1) as Array<
+          Extract<AgentMessageBlock, { kind: 'text' }>
+        >)
       : []
   const trailingBlocks = lastTextIdx >= 0 ? allBlocks.slice(lastTextIdx + 1) : []
 
@@ -587,6 +628,7 @@ export function buildConversationTurns(
   const entries: ConversationEntry[] = []
   let currentUser: AgentSessionMessage | undefined
   let currentAssistants: AgentSessionMessage[] = []
+  let lastUserPrompt: string | undefined
   let turnSeq = 0
 
   const commit = () => {
@@ -603,12 +645,23 @@ export function buildConversationTurns(
       entries.push({ entryKind: 'summary', id: msg.id, message: msg })
       continue
     }
+    if (msg.kind === 'error') {
+      commit()
+      entries.push({
+        entryKind: 'error',
+        id: msg.id,
+        message: msg,
+        ...(lastUserPrompt ? { retryPrompt: lastUserPrompt } : {}),
+      })
+      continue
+    }
     if (msg.role === 'tool' || msg.role === 'system') {
       continue
     }
     if (msg.role === 'user') {
       commit()
       currentUser = msg
+      lastUserPrompt = msg.content
       continue
     }
     if (msg.role === 'assistant') {

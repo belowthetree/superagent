@@ -3,7 +3,9 @@ import {
   DEFAULT_ROUTER_TOOL_POLICY,
   THEME_PRESETS,
   getDeckDirections,
+  type AgentToolGroupId,
   type AgentToolSummary,
+  type AgentToolsPolicyConfig,
   type DeckConfig,
   type DeskPatchConfig,
   type HyprDirection,
@@ -22,6 +24,19 @@ export interface ToolFilterOptions {
   callerKind?: 'worker' | 'router'
   toolPolicy?: RouterToolPolicy
   hasParentRouter?: boolean
+  toolsConfig?: AgentToolsPolicyConfig
+  runtimeId?: string
+}
+
+export function classifyToolGroup(tool: Pick<AgentTool, 'name' | 'source'>): AgentToolGroupId {
+  if (tool.source === 'plugin') return 'plugins'
+  if (tool.source === 'mcp') return 'externalMcp'
+  if (tool.name.startsWith('widget.') || tool.name === 'plugin.destroy') return 'widgets'
+  if (tool.name.startsWith('memory.')) return 'memory'
+  if (tool.name.startsWith('router.') || tool.name === 'session.report_to_router') {
+    return 'orchestration'
+  }
+  return 'desktop'
 }
 
 function matchToolPattern(pattern: string, toolName: string): boolean {
@@ -64,6 +79,24 @@ export class AgentToolRegistry {
   }
 
   isToolAllowed(tool: AgentTool, filter?: ToolFilterOptions): boolean {
+    if (filter?.toolsConfig) {
+      if (filter.toolsConfig.enabled === false) return false
+      const group = classifyToolGroup(tool)
+      if (filter.toolsConfig.groups && filter.toolsConfig.groups[group] === false) {
+        return false
+      }
+      if (filter.runtimeId && filter.toolsConfig.perRuntime) {
+        const override = filter.toolsConfig.perRuntime[filter.runtimeId]
+        if (override?.enabled === false) return false
+        if (
+          Array.isArray(override?.disabledTools) &&
+          override.disabledTools.includes(tool.name)
+        ) {
+          return false
+        }
+      }
+    }
+
     const callerKind = filter?.callerKind ?? 'worker'
     const visibility = tool.visibility ?? 'all'
 

@@ -1,5 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  Archive,
+  ArchiveRestore,
   ArrowUp,
   Bot,
   Brain,
@@ -9,8 +11,10 @@ import {
   ChevronRight,
   Edit3,
   Layers,
+  ListPlus,
   Loader2,
   PanelLeft,
+  Send,
   Settings,
   Shield,
   ShieldAlert,
@@ -24,6 +28,7 @@ import {
   DEFAULT_SEARCH_ROUTER_ID,
   REASONING_EFFORT_OPTIONS,
   getDeckDirections,
+  type AgentActiveRunSnapshot,
   type AgentApprovalDecision,
   type AgentApprovalPolicy,
   type AgentApprovalRequest,
@@ -31,8 +36,12 @@ import {
   type AgentEvent,
   type AgentMemoryEntry,
   type AgentOverlayContext,
+  type AgentQuestionRequest,
+  type AgentQuestionResponse,
+  type AgentQueuedPromptItem,
   type AgentSessionDetail,
   type AgentSessionMeta,
+  type AgentSlashCommand,
   type AgentStatusSummary,
   type AgentWorkspace,
   type DeckConfig,
@@ -42,13 +51,29 @@ import {
   type ProviderModelsResponse,
   type ReasoningOptionItem,
   type RouterAgentConfig,
+  type SessionUsageSummary,
   type ToolRiskLevel,
 } from '@superagent/shared'
 import { motionClass } from '../motion'
 import { ComposerModelPicker, type ComposerTarget } from './ComposerModelPicker'
 import { WorkspaceSidebar } from './WorkspaceSidebar'
-import { ConversationStream, type StreamingDraft } from './ConversationStream'
+import {
+  ConversationStream,
+  type PendingUserMessage,
+  type StreamingDraft,
+} from './ConversationStream'
+import { ContextWindowMeter } from './ContextWindowMeter'
 import { applyAgentEventToBlocks } from './conversation-model'
+import { buildToolCallDetail } from './tool-detail-parser'
+import {
+  CLIENT_SLASH_COMMANDS,
+  applySlashCommandSelection,
+  detectSlashCommandQuery,
+  filterSlashCommands,
+  mergeAvailableSlashCommands,
+  resolveDirectClientSlashCommand,
+  resolveSlashNewTarget,
+} from './composer-commands'
 
 export interface AgentPanelRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -65,6 +90,8 @@ export interface AgentPanelProps {
   onSwitchToDeck?: () => void
   onClose: () => void
 }
+
+const DRAFT_NEW_KEY = '__new__'
 
 const STARTER_PROMPTS = [
   '列出当前打开的窗口与所在屏幕',
@@ -153,6 +180,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     activeRuns: [],
   })
   const [pendingApprovals, setPendingApprovals] = useState<AgentApprovalRequest[]>([])
+  const [pendingQuestions, setPendingQuestions] = useState<AgentQuestionRequest[]>([])
+  const [questionDrafts, setQuestionDrafts] = useState<
+    Record<string, Record<string, string | number | boolean>>
+  >({})
+  const [sessionUsage, setSessionUsage] = useState<SessionUsageSummary | null>(null)
+  const [providerCommands, setProviderCommands] = useState<AgentSlashCommand[]>([])
+  const [cursorPos, setCursorPos] = useState(0)
+  const [slashDismissed, setSlashDismissed] = useState(false)
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0)
+  const [inlineNotice, setInlineNotice] = useState<string | null>(null)
   const [memories, setMemories] = useState<AgentMemoryEntry[]>([])
   const [newMemoryText, setNewMemoryText] = useState('')
   const [newMemoryTags, setNewMemoryTags] = useState('')
@@ -162,11 +199,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const [input, setInput] = useState('')
   const [draft, setDraft] = useState<StreamingDraft | null>(null)
+  const [pendingUserMessage, setPendingUserMessage] = useState<PendingUserMessage | null>(null)
+  const [queuedMessages, setQueuedMessages] = useState<AgentQueuedPromptItem[]>([])
   const [errorBanner, setErrorBanner] = useState<{ message: string; fallbackRuntimeId?: string } | null>(null)
 
   const activeSessionIdRef = useRef<string | null>(null)
   const activeSessionRef = useRef<AgentSessionDetail | null>(null)
   const agentConfigRef = useRef<AgentConfig | null>(null)
+  const agentStatusRef = useRef<AgentStatusSummary>(agentStatus)
+  const draftRef = useRef<StreamingDraft | null>(draft)
+  const inputRef = useRef(input)
+  const loadSessionSeqRef = useRef(0)
+  const draftTextBySessionRef = useRef<Map<string, string>>(new Map())
   const autoSentContextKeyRef = useRef<string | null>(null)
   const userOverrodeSearchRoleRef = useRef(false)
   const userSelectedTargetRef = useRef(false)
@@ -177,12 +221,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const reasoningInitializedRef = useRef(false)
   const reasoningPopoverRef = useRef<HTMLDivElement>(null)
   const policyPopoverRef = useRef<HTMLDivElement>(null)
+  const slashMenuOpenRef = useRef(false)
   const scrollEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   activeSessionIdRef.current = activeSessionId
   activeSessionRef.current = activeSession
   agentConfigRef.current = agentConfig
+  agentStatusRef.current = agentStatus
+  draftRef.current = draft
+  inputRef.current = input
   activeProviderIdRef.current = activeProviderId
   activeProviderModelRef.current = activeProviderModel
   composerTargetRef.current = composerTarget
@@ -194,11 +242,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   const openAgentSettings = useCallback(
-    (tab?: 'appearance' | 'providers' | 'agents' | 'policy' | 'deck') => {
+    (tab?: 'appearance' | 'providers' | 'agents' | 'policy' | 'usage' | 'deck') => {
       void rpc.invoke('shell.openAgentSettings', tab ? { tab } : undefined).catch(() => undefined)
     },
     [rpc]
   )
+
+  const showNotice = useCallback((msg: string) => {
+    setInlineNotice(msg)
+  }, [])
+
+  useEffect(() => {
+    if (!inlineNotice) return
+    const timer = setTimeout(() => setInlineNotice(null), 3200)
+    return () => clearTimeout(timer)
+  }, [inlineNotice])
 
   const refreshSessions = useCallback(async () => {
     const [list, wsList] = await Promise.all([
@@ -210,12 +268,65 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return Array.isArray(list) ? list : []
   }, [rpc])
 
+  const switchDraftForSession = useCallback((nextSessionId: string | null) => {
+    const prevKey = activeSessionIdRef.current ?? DRAFT_NEW_KEY
+    const nextKey = nextSessionId ?? DRAFT_NEW_KEY
+    if (prevKey === nextKey) return
+    draftTextBySessionRef.current.set(prevKey, inputRef.current)
+    const restored = draftTextBySessionRef.current.get(nextKey) ?? ''
+    setInput(restored)
+    setCursorPos(restored.length)
+  }, [])
+
   const loadSession = useCallback(
     async (sessionId: string) => {
-      const detail = await rpc.invoke<AgentSessionDetail | null>('agent.getSession', sessionId).catch(() => null)
+      const seq = ++loadSessionSeqRef.current
+      const [detail, snap, queue] = await Promise.all([
+        rpc.invoke<AgentSessionDetail | null>('agent.getSession', sessionId).catch(() => null),
+        rpc
+          .invoke<AgentActiveRunSnapshot | null>('agent.getActiveRunSnapshot', sessionId)
+          .catch(() => null),
+        rpc
+          .invoke<AgentQueuedPromptItem[]>('agent.listSessionQueue', sessionId)
+          .catch(() => []),
+      ])
+      if (seq !== loadSessionSeqRef.current) return
       if (detail) {
+        if (detail.id !== activeSessionIdRef.current) {
+          switchDraftForSession(detail.id)
+          setPendingUserMessage(null)
+        }
         setActiveSessionId(detail.id)
+        activeSessionIdRef.current = detail.id
         setActiveSession(detail)
+        setQueuedMessages(Array.isArray(queue) ? queue : [])
+        if (snap) {
+          setDraft({
+            runId: snap.runId,
+            sessionId: snap.sessionId,
+            runtimeId: snap.runtimeId,
+            startedAt: snap.startedAt,
+            blocks: snap.blocks,
+          })
+        } else {
+          setDraft(null)
+        }
+        const lastMsg = detail.messages[detail.messages.length - 1]
+        if (lastMsg?.kind === 'error') {
+          setErrorBanner(null)
+        }
+        setPendingUserMessage((cur) => {
+          if (!cur) return null
+          const lastUser = [...detail.messages].reverse().find((m) => m.role === 'user')
+          if (
+            lastUser &&
+            lastUser.content.trim() === cur.content.trim() &&
+            lastUser.createdAt >= cur.createdAt - 5000
+          ) {
+            return null
+          }
+          return cur
+        })
         const lastAssistantModel = [...detail.messages]
           .reverse()
           .find((m) => m.role === 'assistant' && m.model)?.model
@@ -239,16 +350,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
       }
     },
-    [rpc]
+    [rpc, switchDraftForSession]
   )
 
   const refreshMeta = useCallback(async () => {
-    const [provList, activeProv, cfg, st, aprs, mems, mergedCfg] = await Promise.all([
+    const [provList, activeProv, cfg, st, aprs, qs, mems, mergedCfg] = await Promise.all([
       rpc.invoke<LlmProviderConfig[]>('llm.listProviders').catch(() => []),
       rpc.invoke<LlmProviderConfig>('llm.getActiveProvider').catch(() => null),
       rpc.invoke<AgentConfig>('agent.getConfig').catch(() => null),
       rpc.invoke<AgentStatusSummary>('agent.getStatus').catch(() => null),
       rpc.invoke<AgentApprovalRequest[]>('agent.listPendingApprovals').catch(() => []),
+      rpc.invoke<AgentQuestionRequest[]>('agent.listPendingQuestions').catch(() => []),
       rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => []),
       rpc.invoke<MergedDeskConfig>('config.getMerged').catch(() => null),
     ])
@@ -311,6 +423,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
     if (st) setAgentStatus(st)
     if (Array.isArray(aprs)) setPendingApprovals(aprs)
+    if (Array.isArray(qs)) setPendingQuestions(qs)
     if (Array.isArray(mems)) setMemories(mems)
   }, [rpc, isSearchRoleSession])
 
@@ -327,8 +440,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       const skipAutoSelect =
         initialContext?.role === 'search' && Boolean(initialContext.autoSend)
       if (!skipAutoSelect && list.length > 0 && !activeSessionIdRef.current) {
-        const preferred = list.find((s) => s.sessionKind !== 'router') ?? list[0]
-        await loadSession(preferred.id)
+        const preferred =
+          list.find((s) => !s.archived && s.sessionKind !== 'router') ??
+          list.find((s) => !s.archived)
+        if (preferred) await loadSession(preferred.id)
       }
     })()
     return () => {
@@ -341,6 +456,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       rpc.on<AgentStatusSummary>('agent:status', (st) => {
         if (st) setAgentStatus(st)
       }),
+      rpc.on<{ sessionId: string; items: AgentQueuedPromptItem[] }>(
+        'agent:queue-updated',
+        (payload) => {
+          if (
+            payload &&
+            payload.sessionId === activeSessionIdRef.current &&
+            Array.isArray(payload.items)
+          ) {
+            setQueuedMessages(payload.items)
+          }
+        }
+      ),
       rpc.on<AgentWorkspace[]>('agent:workspaces-updated', (wsList) => {
         if (Array.isArray(wsList)) setWorkspaces(wsList)
       }),
@@ -359,6 +486,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       rpc.on('router:updated', () => {
         void refreshRouters()
       }),
+      rpc.on<SessionUsageSummary>('agent:usage-updated', (summary) => {
+        if (summary && summary.sessionId === activeSessionIdRef.current) {
+          setSessionUsage(summary)
+        }
+      }),
+      rpc.on<{ runtimeId?: string; commands?: AgentSlashCommand[] }>(
+        'agent:commands-updated',
+        (ev) => {
+          if (!ev?.commands) return
+          const activeRuntime =
+            composerTargetRef.current.providerKind === 'acp'
+              ? composerTargetRef.current.providerId
+              : 'builtin'
+          if (!ev.runtimeId || ev.runtimeId === activeRuntime) {
+            setProviderCommands(ev.commands)
+          }
+        }
+      ),
       rpc.on<AgentEvent>('agent:event', (ev) => {
         if (!ev) return
         if (ev.type === 'approval-required') {
@@ -367,6 +512,31 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           )
         } else if (ev.type === 'approval-resolved') {
           setPendingApprovals((prev) => prev.filter((a) => a.approvalId !== ev.approvalId))
+        } else if (ev.type === 'question-required') {
+          setPendingQuestions((prev) =>
+            prev.some((q) => q.questionId === ev.question.questionId) ? prev : [...prev, ev.question]
+          )
+          setQuestionDrafts((prev) => {
+            if (prev[ev.question.questionId]) return prev
+            const init: Record<string, string | number | boolean> = {}
+            for (const f of ev.question.fields) {
+              if (f.defaultValue !== undefined) init[f.key] = f.defaultValue
+              else if (f.type === 'boolean') init[f.key] = false
+              else if (f.type === 'select' && f.options?.[0]) init[f.key] = f.options[0].value
+              else init[f.key] = ''
+            }
+            return { ...prev, [ev.question.questionId]: init }
+          })
+        } else if (ev.type === 'question-resolved') {
+          setPendingQuestions((prev) => prev.filter((q) => q.questionId !== ev.questionId))
+          setQuestionDrafts((prev) => {
+            if (!(ev.questionId in prev)) return prev
+            const next = { ...prev }
+            delete next[ev.questionId]
+            return next
+          })
+        } else if (ev.type === 'commands-updated') {
+          setProviderCommands(ev.commands)
         }
 
         if (ev.sessionId !== activeSessionIdRef.current) {
@@ -379,6 +549,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         switch (ev.type) {
           case 'run-start':
             setErrorBanner(null)
+            setPendingUserMessage(null)
             setDraft({
               runId: ev.runId,
               sessionId: ev.sessionId,
@@ -418,6 +589,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             break
           case 'run-error':
             setDraft(null)
+            setPendingUserMessage(null)
             setErrorBanner({ message: ev.error, fallbackRuntimeId: ev.fallbackRuntimeId })
             void loadSession(ev.sessionId)
             void refreshSessions()
@@ -437,12 +609,190 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   }, [rpc, loadSession, refreshSessions, refreshRouters, refreshMeta])
 
+  useEffect(() => {
+    if (!activeSessionId) {
+      setSessionUsage(null)
+      return
+    }
+    let cancelled = false
+    void rpc
+      .invoke<SessionUsageSummary | null>('agent.getSessionUsage', activeSessionId)
+      .then((u) => {
+        if (!cancelled) setSessionUsage(u ?? null)
+      })
+      .catch(() => {
+        if (!cancelled) setSessionUsage(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [rpc, activeSessionId])
+
+  useEffect(() => {
+    const rtId = composerTarget.providerKind === 'acp' ? composerTarget.providerId : 'builtin'
+    let cancelled = false
+    void rpc
+      .invoke<AgentSlashCommand[]>('agent.listSlashCommands', rtId, activeSessionId ?? undefined)
+      .then((cmds) => {
+        if (!cancelled) setProviderCommands(Array.isArray(cmds) ? cmds : [])
+      })
+      .catch(() => {
+        if (!cancelled) setProviderCommands([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [rpc, composerTarget.providerKind, composerTarget.providerId, activeSessionId])
+
   const sendPrompt = useCallback(
-    async (text: string, opts?: { forceNewSession?: boolean; runtimeId?: string }) => {
+    async (
+      text: string,
+      opts?: { forceNewSession?: boolean; runtimeId?: string; queueMode?: 'queue' }
+    ) => {
       const clean = text.trim()
       if (!clean) return
       setErrorBanner(null)
+      setSlashDismissed(false)
+
+      const clientCmd = resolveDirectClientSlashCommand(clean)
+      if (clientCmd) {
+        setInput('')
+        setCursorPos(0)
+        const name = clientCmd.command.name
+        if (name === 'new') {
+          const newTarget = resolveSlashNewTarget({
+            activeSession: activeSessionRef.current,
+            isSearchRole: isSearchRoleSession(),
+            configuredSearchRouterId: agentConfigRef.current?.agents?.searchAgent?.routerId,
+            defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
+          })
+          if (newTarget.kind === 'router') {
+            const created = await rpc
+              .invoke<AgentSessionDetail>('router.resetSession', newTarget.routerId, {
+                previousSessionId: activeSessionRef.current?.id,
+              })
+              .catch(() => null)
+            if (!created) {
+              showNotice('开启路由新会话失败：目标路由不存在或未启用')
+              return
+            }
+            loadSessionSeqRef.current += 1
+            draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
+            setDraft(null)
+            setPendingUserMessage(null)
+            setQueuedMessages([])
+            activeSessionIdRef.current = created.id
+            activeSessionRef.current = created
+            setActiveSessionId(created.id)
+            setActiveSession(created)
+            await Promise.all([refreshSessions(), refreshRouters()])
+            showNotice(`已归档旧会话，并为路由「${created.title}」开启新会话`)
+            return
+          }
+
+          userOverrodeSearchRoleRef.current = true
+          const prevSession = activeSessionRef.current
+          const runtimeId =
+            composerTargetRef.current.providerKind === 'acp'
+              ? composerTargetRef.current.providerId
+              : 'builtin'
+          const created = await rpc
+            .invoke<AgentSessionDetail>('agent.createSession', {
+              runtimeId,
+              ...(newTarget.workspaceId ? { workspaceId: newTarget.workspaceId } : {}),
+            })
+            .catch(() => null)
+          if (created) {
+            const shouldArchivePrev =
+              Boolean(prevSession) &&
+              !prevSession!.archived &&
+              prevSession!.sessionKind !== 'router' &&
+              prevSession!.id !== created.id
+            if (shouldArchivePrev) {
+              await rpc
+                .invoke('agent.archiveSession', prevSession!.id, true)
+                .catch(() => undefined)
+            }
+            loadSessionSeqRef.current += 1
+            draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
+            setDraft(null)
+            setPendingUserMessage(null)
+            setQueuedMessages([])
+            activeSessionIdRef.current = created.id
+            activeSessionRef.current = created
+            setActiveSessionId(created.id)
+            setActiveSession(created)
+            await refreshSessions()
+            showNotice(shouldArchivePrev ? '已归档旧会话并创建新会话' : '已创建新会话')
+          }
+          return
+        }
+        if (name === 'compact') {
+          if (!activeSessionIdRef.current) {
+            showNotice('请先打开一个会话再压缩上下文')
+            return
+          }
+          const res = await rpc
+            .invoke<{ ok: boolean; summarizedCount: number; message?: string }>(
+              'agent.compactSession',
+              activeSessionIdRef.current
+            )
+            .catch(() => null)
+          showNotice(res?.message || (res?.ok ? `已压缩 ${res.summarizedCount} 条消息` : '无需压缩'))
+          if (res?.ok && activeSessionIdRef.current) {
+            void loadSession(activeSessionIdRef.current)
+          }
+          return
+        }
+        if (name === 'memory') {
+          setRightTab((t) => (t === 'memory' ? 'none' : 'memory'))
+          showNotice('已切换长期记忆侧栏')
+          return
+        }
+        if (name === 'tools') {
+          openAgentSettings('policy')
+          return
+        }
+        if (name === 'usage') {
+          openAgentSettings('usage')
+          return
+        }
+        if (name === 'settings') {
+          openAgentSettings()
+          return
+        }
+        if (name === 'policy') {
+          const arg = clientCmd.arg.toLowerCase()
+          if (arg === 'strict' || arg === 'balanced' || arg === 'trusted') {
+            const cfg = await rpc
+              .invoke<AgentConfig>('agent.updateConfig', { approvalPolicy: arg })
+              .catch(() => null)
+            if (cfg) setAgentConfig(cfg)
+            const label = POLICY_OPTIONS.find((p) => p.id === arg)?.label ?? arg
+            showNotice(`已切换工具审批策略为：${label}`)
+          } else {
+            showNotice('用法：/policy <strict|balanced|trusted>')
+          }
+          return
+        }
+        if (name === 'help') {
+          showNotice(
+            `可用指令：${CLIENT_SLASH_COMMANDS.map((c) => `/${c.name}`).join('  ')}`
+          )
+          return
+        }
+      }
+
+      if (activeSessionRef.current?.archived) {
+        showNotice('该会话已归档，请先恢复后再发送消息')
+        return
+      }
+
+      const prevSessionKey = activeSessionIdRef.current ?? DRAFT_NEW_KEY
       setInput('')
+      setCursorPos(0)
+      draftTextBySessionRef.current.delete(prevSessionKey)
+
       const useSearchRole = isSearchRoleSession() && !opts?.runtimeId
       const target = composerTargetRef.current
       const sessionRuntimeId =
@@ -466,14 +816,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           activeSessionIdRef.current = created.id
           setActiveSessionId(created.id)
           setActiveSession(created)
+          setQueuedMessages([])
         }
       }
+
+      const currentlyBusy =
+        Boolean(targetSessionId) &&
+        (agentStatusRef.current.activeRuns.some((r) => r.sessionId === targetSessionId) ||
+          draftRef.current?.sessionId === targetSessionId)
+      const shouldQueue =
+        opts?.queueMode === 'queue' || (currentlyBusy && !opts?.forceNewSession && !searchUsesRouter)
+
+      if (!shouldQueue) {
+        setPendingUserMessage({
+          id: `pending-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+          content: clean,
+          createdAt: Date.now(),
+        })
+      }
+
       const payload: Record<string, unknown> = {
         sessionId: targetSessionId,
         prompt: clean,
         activeDisplayId,
       }
-      if (reasoningEffortRef.current && reasoningEffortRef.current !== 'default') {
+      if (shouldQueue) {
+        payload.busyPolicy = 'queue'
+      }
+      if (reasoningEffortRef.current !== undefined && reasoningEffortRef.current !== 'default') {
         payload.reasoningEffort = reasoningEffortRef.current
       }
       if (useSearchRole) {
@@ -488,18 +858,33 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         payload.providerId = target.providerId
         if (target.modelId) payload.model = target.modelId
       }
-      const res = await rpc.invoke<{ sessionId: string; runId: string; runtimeId: string }>(
-        'agent.sendMessage',
-        payload
-      )
-      if (res?.sessionId) {
-        activeSessionIdRef.current = res.sessionId
-        setActiveSessionId(res.sessionId)
-        void loadSession(res.sessionId)
-        void refreshSessions()
+
+      try {
+        const res = await rpc.invoke<{
+          sessionId: string
+          runId: string
+          runtimeId: string
+          queued?: boolean
+        }>('agent.sendMessage', payload)
+        if (res?.queued) {
+          setPendingUserMessage(null)
+        }
+        if (res?.sessionId) {
+          activeSessionIdRef.current = res.sessionId
+          setActiveSessionId(res.sessionId)
+          void loadSession(res.sessionId)
+          void refreshSessions()
+        }
+      } catch (err) {
+        setPendingUserMessage(null)
+        setInput((cur) => {
+          if (cur.trim().length > 0) return cur
+          return clean
+        })
+        setErrorBanner({ message: err instanceof Error ? err.message : String(err) })
       }
     },
-    [rpc, activeDisplayId, isSearchRoleSession, loadSession, refreshSessions]
+    [rpc, activeDisplayId, isSearchRoleSession, loadSession, refreshSessions, openAgentSettings, showNotice]
   )
 
   useEffect(() => {
@@ -545,16 +930,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   }, [initialContext, sendPrompt, openAgentSettings])
 
-  useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ block: 'end' })
-  }, [activeSession?.messages.length, draft?.blocks, pendingApprovals.length])
+  const syncTextareaHeight = useCallback(() => {
+    const el = textareaRef.current
+    if (!el) return
+    if (el.value.length === 0) {
+      el.style.height = '44px'
+      el.style.overflowY = 'hidden'
+      return
+    }
+    if (el.clientWidth === 0) return
+    el.style.height = 'auto'
+    const nextHeight = Math.min(160, Math.max(44, el.scrollHeight))
+    el.style.height = `${nextHeight}px`
+    el.style.overflowY = el.scrollHeight > 160 ? 'auto' : 'hidden'
+  }, [])
+
+  useLayoutEffect(() => {
+    syncTextareaHeight()
+  }, [input, syncTextareaHeight])
 
   useEffect(() => {
     const el = textareaRef.current
-    if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`
-  }, [input])
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      if (el.value.length > 0) syncTextareaHeight()
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [syncTextareaHeight])
 
   useEffect(() => {
     if (!reasoningPopoverOpen) return
@@ -589,6 +992,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (policyPopoverOpen) {
         e.preventDefault()
         setPolicyPopoverOpen(false)
+        return
+      }
+      if (slashMenuOpenRef.current) {
+        e.preventDefault()
+        setSlashDismissed(true)
         return
       }
       if (modelPickerOpen) return
@@ -682,6 +1090,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const currentReasoningOption: ReasoningOptionItem = useMemo(() => {
     const matched = activeReasoningOptions.find((o) => o.id === reasoningEffort)
     if (matched) return matched
+    if (reasoningEffort === '') {
+      return { id: '', label: '默认（跟随提供方）' }
+    }
     if (reasoningEffort && reasoningEffort !== 'default') {
       return { id: reasoningEffort, label: reasoningEffort }
     }
@@ -691,9 +1102,61 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     )
   }, [activeReasoningOptions, reasoningEffort])
 
+  const availableSlashCommands = useMemo(
+    () => mergeAvailableSlashCommands(providerCommands, CLIENT_SLASH_COMMANDS),
+    [providerCommands]
+  )
+  const slashQuery = useMemo(
+    () => detectSlashCommandQuery(input, cursorPos),
+    [input, cursorPos]
+  )
+  const filteredSlashCommands = useMemo(
+    () => (slashQuery ? filterSlashCommands(availableSlashCommands, slashQuery.query) : []),
+    [slashQuery, availableSlashCommands]
+  )
+  const slashMenuOpen = Boolean(slashQuery && !slashDismissed && filteredSlashCommands.length > 0)
+  slashMenuOpenRef.current = slashMenuOpen
+
+  useEffect(() => {
+    setSlashActiveIdx(0)
+  }, [slashQuery?.query])
+
+  const handleApplySlashCommand = useCallback(
+    (cmd: AgentSlashCommand) => {
+      if (!slashQuery) return
+      if (cmd.source === 'client' && cmd.execution === 'immediate') {
+        void sendPrompt(`/${cmd.name}`)
+        return
+      }
+      const next = applySlashCommandSelection(input, slashQuery, cmd)
+      setInput(next)
+      setCursorPos(next.length)
+      setSlashDismissed(false)
+      requestAnimationFrame(() => {
+        const el = textareaRef.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(next.length, next.length)
+      })
+    },
+    [slashQuery, input, sendPrompt]
+  )
+
+  const handleQuestionRespond = async (
+    questionId: string,
+    action: AgentQuestionResponse['action']
+  ) => {
+    const content = action === 'accept' ? questionDrafts[questionId] : undefined
+    setPendingQuestions((prev) => prev.filter((q) => q.questionId !== questionId))
+    await rpc.invoke('agent.respondQuestion', questionId, { action, content }).catch(() => undefined)
+  }
+
   const activeRunForSession = agentStatus.activeRuns.find((r) => r.sessionId === activeSessionId)
   const visibleApprovals = pendingApprovals.filter(
     (a) => !activeSessionId || a.sessionId === activeSessionId
+  )
+  const visibleQuestions = pendingQuestions.filter(
+    (q) => !activeSessionId || q.sessionId === activeSessionId
   )
   const pendingApprovalSessionIds = useMemo(
     () => new Set(pendingApprovals.map((a) => a.sessionId)),
@@ -719,14 +1182,116 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       })
       .catch(() => null)
     if (created) {
+      switchDraftForSession(created.id)
       setDraft(null)
+      setPendingUserMessage(null)
+      setQueuedMessages([])
       setErrorBanner(null)
+      activeSessionIdRef.current = created.id
+      activeSessionRef.current = created
       setActiveSessionId(created.id)
       setActiveSession(created)
       await refreshSessions()
       requestAnimationFrame(() => textareaRef.current?.focus())
     }
   }
+
+  const handleArchiveSession = useCallback(
+    async (sessionId: string) => {
+      const archived = await rpc
+        .invoke<AgentSessionMeta | null>('agent.archiveSession', sessionId, true)
+        .catch(() => null)
+      if (!archived) return
+      draftTextBySessionRef.current.delete(sessionId)
+      const rest = await refreshSessions()
+      if (activeSessionIdRef.current === sessionId) {
+        setPendingUserMessage(null)
+        setQueuedMessages([])
+        setDraft(null)
+        const fallback =
+          rest.find((s) => !s.archived && s.sessionKind !== 'router') ??
+          rest.find((s) => !s.archived)
+        if (fallback) {
+          await loadSession(fallback.id)
+        } else {
+          loadSessionSeqRef.current += 1
+          activeSessionIdRef.current = null
+          activeSessionRef.current = null
+          setActiveSessionId(null)
+          setActiveSession(null)
+        }
+      }
+      showNotice(`已归档「${archived.title}」`)
+    },
+    [rpc, refreshSessions, loadSession, showNotice]
+  )
+
+  const handleRestoreSession = useCallback(
+    async (ses: Pick<AgentSessionMeta, 'id' | 'title' | 'sessionKind'>) => {
+      if (ses.sessionKind === 'router') {
+        const restored = await rpc
+          .invoke<AgentSessionDetail | null>('router.restoreSession', ses.id)
+          .catch(() => null)
+        if (!restored) {
+          showNotice('恢复路由会话失败：目标路由不存在')
+          return
+        }
+        loadSessionSeqRef.current += 1
+        setDraft(null)
+        setPendingUserMessage(null)
+        setQueuedMessages([])
+        setErrorBanner(null)
+        activeSessionIdRef.current = restored.id
+        activeSessionRef.current = restored
+        setActiveSessionId(restored.id)
+        setActiveSession(restored)
+        await Promise.all([refreshSessions(), refreshRouters()])
+        showNotice(`已恢复路由会话「${restored.title}」为当前活跃会话`)
+      } else {
+        const restored = await rpc
+          .invoke<AgentSessionMeta | null>('agent.archiveSession', ses.id, false)
+          .catch(() => null)
+        if (!restored) return
+        await refreshSessions()
+        await loadSession(ses.id)
+        showNotice(`已恢复会话「${restored.title}」`)
+      }
+      requestAnimationFrame(() => textareaRef.current?.focus())
+    },
+    [rpc, refreshSessions, refreshRouters, loadSession, showNotice]
+  )
+
+  const handleResetPrimarySearchRouter = useCallback(async () => {
+    const binding = agentConfigRef.current?.agents?.searchAgent
+    const targetRouterId =
+      binding?.routerId === undefined ? DEFAULT_SEARCH_ROUTER_ID : binding.routerId.trim()
+    if (!targetRouterId) {
+      showNotice('当前未启用搜索路由')
+      return
+    }
+    const created = await rpc
+      .invoke<AgentSessionDetail>('router.resetSession', targetRouterId, {
+        previousSessionId: activeSessionRef.current?.id,
+      })
+      .catch(() => null)
+    if (!created) {
+      showNotice('开启路由新会话失败：目标路由不存在或未启用')
+      return
+    }
+    loadSessionSeqRef.current += 1
+    draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
+    setDraft(null)
+    setPendingUserMessage(null)
+    setQueuedMessages([])
+    setErrorBanner(null)
+    activeSessionIdRef.current = created.id
+    activeSessionRef.current = created
+    setActiveSessionId(created.id)
+    setActiveSession(created)
+    await Promise.all([refreshSessions(), refreshRouters()])
+    showNotice(`已归档旧会话，并为路由「${created.title}」开启新会话`)
+    requestAnimationFrame(() => textareaRef.current?.focus())
+  }, [rpc, refreshSessions, refreshRouters, showNotice])
 
   const handleApproval = async (approvalId: string, decision: AgentApprovalDecision) => {
     setPendingApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId))
@@ -738,6 +1303,63 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (!targetRunId) return
     await rpc.invoke('agent.cancelRun', targetRunId).catch(() => undefined)
   }
+
+  const handleCancelQueuedMessage = useCallback(
+    async (item: AgentQueuedPromptItem) => {
+      await rpc
+        .invoke('agent.cancelQueuedMessage', item.sessionId, item.runId)
+        .catch(() => undefined)
+    },
+    [rpc]
+  )
+
+  const handleEditQueuedMessage = useCallback(
+    async (item: AgentQueuedPromptItem) => {
+      const removed = await rpc
+        .invoke<AgentQueuedPromptItem | null>(
+          'agent.editQueuedMessage',
+          item.sessionId,
+          item.runId
+        )
+        .catch(() => null)
+      if (!removed) return
+      setInput(removed.prompt)
+      setCursorPos(removed.prompt.length)
+      requestAnimationFrame(() => {
+        const el = textareaRef.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(removed.prompt.length, removed.prompt.length)
+      })
+    },
+    [rpc]
+  )
+
+  const handleSendQueuedNow = useCallback(
+    async (item: AgentQueuedPromptItem) => {
+      await rpc
+        .invoke('agent.sendQueuedNow', item.sessionId, item.runId)
+        .catch((err) => {
+          setErrorBanner({ message: err instanceof Error ? err.message : String(err) })
+        })
+    },
+    [rpc]
+  )
+
+  const copyTextToClipboard = useCallback(
+    async (text: string) => {
+      try {
+        const ok = await rpc.invoke<boolean>('os.writeClipboard', text)
+        if (ok) return
+      } catch {
+        // 降级到浏览器剪贴板 API
+      }
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      }
+    },
+    [rpc]
+  )
 
   const handleAddMemory = async () => {
     const text = newMemoryText.trim()
@@ -886,6 +1508,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 userOverrodeSearchRoleRef.current = true
               }
               setDraft(null)
+              setPendingUserMessage(null)
+              setQueuedMessages([])
               setErrorBanner(null)
               void loadSession(id)
             }}
@@ -905,13 +1529,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 if (activeSessionId === id) await loadSession(id)
               })
             }}
+            onArchiveSession={(id) => {
+              void handleArchiveSession(id)
+            }}
+            onRestoreSession={(ses) => {
+              void handleRestoreSession(ses)
+            }}
+            onResetRouterSession={() => {
+              void handleResetPrimarySearchRouter()
+            }}
             onDeleteSession={(id) => {
               void rpc.invoke('agent.deleteSession', id).then(async () => {
+                draftTextBySessionRef.current.delete(id)
                 const rest = await refreshSessions()
                 if (activeSessionId === id) {
-                  const fallback = rest.find((s) => s.sessionKind !== 'router') ?? rest[0]
+                  setPendingUserMessage(null)
+                  setQueuedMessages([])
+                  const fallback =
+                    rest.find((s) => !s.archived && s.sessionKind !== 'router') ??
+                    rest.find((s) => !s.archived)
                   if (fallback) await loadSession(fallback.id)
                   else {
+                    activeSessionIdRef.current = null
+                    activeSessionRef.current = null
                     setActiveSessionId(null)
                     setActiveSession(null)
                   }
@@ -938,12 +1578,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         {/* 对话 + 审批 + 输入框 */}
         <section className="flex-1 min-w-0 flex flex-col min-h-0">
           <ConversationStream
+            activeSessionId={activeSessionId}
             messages={renderedMessages}
             draft={draft}
+            pendingUserMessage={pendingUserMessage}
             workspaceCwd={activeWorkspace?.rootPath}
             starterPrompts={STARTER_PROMPTS}
             onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
+            onRetryPrompt={(prompt) => void sendPrompt(prompt)}
+            onCopyText={copyTextToClipboard}
             errorBanner={errorBanner}
+            onDismissError={() => setErrorBanner(null)}
             onFallbackToBuiltin={() => {
               userOverrodeSearchRoleRef.current = true
               userSelectedTargetRef.current = true
@@ -959,9 +1604,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
           {/* 内联审批卡片 */}
           {visibleApprovals.length > 0 && (
-            <div className="px-4 pb-2 flex flex-col gap-2">
-              {visibleApprovals.map((apr) => {
+            <div className="px-4 pb-2 shrink-0">
+              <div className="w-full max-w-[880px] mx-auto flex flex-col gap-2">
+                {visibleApprovals.map((apr) => {
                 const isDanger = apr.risk === 'dangerous'
+                const detail = buildToolCallDetail({
+                  name: apr.toolName,
+                  args: apr.args,
+                })
+                const previewText =
+                  detail?.type === 'shell'
+                    ? `$ ${detail.command}`
+                    : detail?.type === 'edit' || detail?.type === 'write' || detail?.type === 'read'
+                      ? detail.filePath || apr.summary
+                      : formatJson(apr.args)
                 return (
                   <div
                     key={apr.approvalId}
@@ -984,10 +1640,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       </span>
                     </div>
                     <pre
-                      className="p-2 rounded font-mono text-[10.5px] overflow-x-auto max-h-24"
+                      className="desk-chat-selectable select-text p-2 rounded font-mono text-[10.5px] overflow-x-auto max-h-24 m-0"
                       style={{ background: 'var(--desk-bg-control)' }}
                     >
-                      {formatJson(apr.args)}
+                      {previewText}
                     </pre>
                     <div className="flex items-center gap-2 justify-end">
                       <button
@@ -1014,48 +1670,372 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   </div>
                 )
               })}
+              </div>
+            </div>
+          )}
+
+          {/* 内联交互提问卡片（ACP elicitation/create） */}
+          {visibleQuestions.length > 0 && (
+            <div className="px-4 pb-2 shrink-0">
+              <div className="w-full max-w-[880px] mx-auto flex flex-col gap-2">
+                {visibleQuestions.map((q) => {
+                  const vals = questionDrafts[q.questionId] ?? {}
+                  return (
+                    <div
+                      key={q.questionId}
+                      className="p-3 rounded-xl flex flex-col gap-2 text-[12px]"
+                      style={{
+                        background: 'var(--desk-accent-soft)',
+                        border: '1px solid var(--desk-border-active)',
+                      }}
+                    >
+                      <div className="font-semibold">{q.message}</div>
+                      {q.mode === 'url' && q.url && (
+                        <div className="font-mono text-[11px] break-all opacity-80">{q.url}</div>
+                      )}
+                      {q.fields.map((field) => (
+                        <div key={field.key} className="flex flex-col gap-1">
+                          <label className="text-[11px] font-medium">
+                            {field.label}
+                            {field.required && <span style={{ color: 'var(--desk-danger)' }}> *</span>}
+                          </label>
+                          {field.description && (
+                            <span className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                              {field.description}
+                            </span>
+                          )}
+                          {field.type === 'select' && field.options ? (
+                            <select
+                              value={String(vals[field.key] ?? '')}
+                              onChange={(e) =>
+                                setQuestionDrafts((prev) => ({
+                                  ...prev,
+                                  [q.questionId]: { ...vals, [field.key]: e.target.value },
+                                }))
+                              }
+                              className="desk-field h-8 text-[11.5px]"
+                            >
+                              {field.options.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : field.type === 'boolean' ? (
+                            <label className="inline-flex items-center gap-2 text-[11.5px] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(vals[field.key])}
+                                onChange={(e) =>
+                                  setQuestionDrafts((prev) => ({
+                                    ...prev,
+                                    [q.questionId]: { ...vals, [field.key]: e.target.checked },
+                                  }))
+                                }
+                              />
+                              <span>启用</span>
+                            </label>
+                          ) : (
+                            <input
+                              type={field.type === 'number' ? 'number' : 'text'}
+                              value={String(vals[field.key] ?? '')}
+                              onChange={(e) =>
+                                setQuestionDrafts((prev) => ({
+                                  ...prev,
+                                  [q.questionId]: {
+                                    ...vals,
+                                    [field.key]:
+                                      field.type === 'number'
+                                        ? Number(e.target.value)
+                                        : e.target.value,
+                                  },
+                                }))
+                              }
+                              className="desk-field h-8 text-[11.5px]"
+                            />
+                          )}
+                        </div>
+                      ))}
+                      <div className="flex items-center gap-2 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => void handleQuestionRespond(q.questionId, 'decline')}
+                          className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
+                        >
+                          拒绝
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleQuestionRespond(q.questionId, 'accept')}
+                          className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+                        >
+                          提交
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
             </div>
           )}
 
           {/* Paseo 风格的统一输入框 */}
           <div className="px-4 pb-3 pt-2 shrink-0">
-            <div
-              className="relative rounded-xl border transition-colors"
-              style={{
-                background: 'var(--desk-bg-control)',
-                borderColor: modelPickerOpen || reasoningPopoverOpen || policyPopoverOpen
-                  ? 'var(--desk-border-active)'
-                  : 'var(--desk-separator)',
-              }}
-            >
+            <div className="w-full max-w-[880px] mx-auto">
+              {queuedMessages.length > 0 && (
+                <div
+                  className="mb-2 rounded-xl border px-3 py-2 flex flex-col gap-1.5"
+                  style={{
+                    background: 'var(--desk-bg-control)',
+                    borderColor: 'var(--desk-separator)',
+                  }}
+                  aria-label="待发送队列"
+                >
+                  <div
+                    className="flex items-center justify-between text-[11px] font-medium"
+                    style={{ color: 'var(--desk-text-secondary)' }}
+                  >
+                    <span>待发送队列 ({queuedMessages.length})</span>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {queuedMessages.map((item) => (
+                      <div
+                        key={item.runId}
+                        className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px]"
+                        style={{ background: 'var(--desk-bg-hover)' }}
+                      >
+                        <span className="min-w-0 flex-1 truncate" title={item.prompt}>
+                          {item.prompt}
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleSendQueuedNow(item)}
+                            className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable inline-flex items-center gap-1"
+                            title="打断当前回复并立即发送"
+                            aria-label="立即发送"
+                          >
+                            <Send size={10} />
+                            <span>立即发送</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleEditQueuedMessage(item)}
+                            className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
+                            title="移回输入框编辑"
+                            aria-label="编辑"
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelQueuedMessage(item)}
+                            className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
+                            style={{ color: 'var(--desk-danger)' }}
+                            title="从队列取消"
+                            aria-label="取消"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {Boolean(activeSession?.archived) && activeSession && (
+                <div
+                  className="mb-2 rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
+                  style={{
+                    background: 'var(--desk-bg-control)',
+                    borderColor: 'var(--desk-separator)',
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Archive
+                      size={13}
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                      className="shrink-0"
+                    />
+                    <span className="truncate">已归档会话（只读预览）</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreSession(activeSession)}
+                    className="desk-btn desk-btn-sm desk-btn-primary desk-pressable inline-flex items-center gap-1 shrink-0"
+                  >
+                    <ArchiveRestore size={12} />
+                    <span>恢复此会话</span>
+                  </button>
+                </div>
+              )}
+              {inlineNotice && (
+                <div
+                  className="mb-1.5 px-3 py-1.5 rounded-lg text-[11.5px]"
+                  style={{
+                    background: 'var(--desk-accent-soft)',
+                    color: 'var(--desk-text-primary)',
+                    border: '1px solid var(--desk-separator)',
+                  }}
+                >
+                  {inlineNotice}
+                </div>
+              )}
+              <div
+                className="relative rounded-xl border transition-colors"
+                style={{
+                  background: 'var(--desk-bg-control)',
+                  borderColor: modelPickerOpen || reasoningPopoverOpen || policyPopoverOpen || slashMenuOpen
+                    ? 'var(--desk-border-active)'
+                    : 'var(--desk-separator)',
+                }}
+              >
+              {slashMenuOpen && (
+                <div
+                  role="listbox"
+                  aria-label="斜杠命令补全"
+                  className="absolute bottom-full left-0 right-0 mb-2 max-h-60 overflow-y-auto rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                  style={{
+                    zIndex: 65,
+                    boxShadow: '0 16px 40px rgba(0, 0, 0, 0.34)',
+                  }}
+                >
+                  {filteredSlashCommands.map((cmd, idx) => {
+                    const active = idx === slashActiveIdx
+                    return (
+                      <button
+                        key={`${cmd.source}-${cmd.name}`}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        onMouseEnter={() => setSlashActiveIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault()
+                          handleApplySlashCommand(cmd)
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-3 text-left cursor-pointer"
+                        style={{
+                          background: active ? 'var(--desk-accent-soft)' : 'transparent',
+                        }}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono text-[12px] font-semibold shrink-0">
+                            /{cmd.name}
+                          </span>
+                          {cmd.argumentHint && (
+                            <span
+                              className="font-mono text-[10.5px] opacity-65 shrink-0"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                            >
+                              {cmd.argumentHint}
+                            </span>
+                          )}
+                          <span
+                            className="text-[11px] truncate"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          >
+                            {cmd.description}
+                          </span>
+                        </div>
+                        <span className="desk-chip shrink-0 text-[9.5px]">
+                          {cmd.source === 'client' ? '内置' : cmd.kind === 'skill' ? '技能' : 'ACP'}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+
               <textarea
                 ref={textareaRef}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value)
+                  setCursorPos(e.target.selectionStart ?? e.target.value.length)
+                  setSlashDismissed(false)
+                }}
+                onClick={(e) => {
+                  setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
+                }}
+                onKeyUp={(e) => {
+                  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+                    setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
+                  }
+                }}
                 onFocus={(e) => {
                   const card = e.currentTarget.parentElement
                   if (card) card.style.borderColor = 'var(--desk-border-active)'
                 }}
                 onBlur={(e) => {
                   const card = e.currentTarget.parentElement
-                  if (card && !modelPickerOpen && !reasoningPopoverOpen && !policyPopoverOpen) {
+                  if (card && !modelPickerOpen && !reasoningPopoverOpen && !policyPopoverOpen && !slashMenuOpen) {
                     card.style.borderColor = 'var(--desk-separator)'
                   }
                 }}
                 onKeyDown={(e) => {
+                  if (slashMenuOpen) {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      setSlashActiveIdx((i) => (i + 1) % filteredSlashCommands.length)
+                      return
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      setSlashActiveIdx((i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length)
+                      return
+                    }
+                    if (e.key === 'Tab') {
+                      e.preventDefault()
+                      const picked = filteredSlashCommands[slashActiveIdx]
+                      if (picked) handleApplySlashCommand(picked)
+                      return
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setSlashDismissed(true)
+                      return
+                    }
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      const direct = resolveDirectClientSlashCommand(input)
+                      const picked = filteredSlashCommands[slashActiveIdx]
+                      if (!direct && picked) {
+                        e.preventDefault()
+                        handleApplySlashCommand(picked)
+                        return
+                      }
+                    }
+                  }
+                  if (!slashMenuOpen && e.key === 'ArrowUp' && input === '') {
+                    const lastUser = [...(activeSessionRef.current?.messages ?? [])]
+                      .reverse()
+                      .find((m) => m.role === 'user' && m.content.trim())
+                    if (lastUser) {
+                      e.preventDefault()
+                      setInput(lastUser.content)
+                      setCursorPos(lastUser.content.length)
+                      return
+                    }
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault()
                     if (input.trim()) void sendPrompt(input)
                   }
                 }}
                 rows={1}
-                placeholder="输入指令：操控窗口、切换主题、创建/魔改挂件或调用 MCP 工具..."
-                className="w-full bg-transparent border-0 outline-none resize-none leading-relaxed px-3.5 pt-3 pb-1"
+                disabled={Boolean(activeSession?.archived)}
+                placeholder={
+                  activeSession?.archived
+                    ? '已归档会话（只读预览），恢复后可继续对话...'
+                    : '输入指令，或键入 / 查看可用命令...'
+                }
+                className="w-full bg-transparent border-0 outline-none resize-none leading-relaxed px-3.5 pt-3 pb-1 disabled:opacity-55 disabled:cursor-not-allowed"
                 style={{
                   fontSize: 'var(--desk-fs-base)',
                   color: 'var(--desk-text-primary)',
+                  height: '44px',
                   minHeight: '44px',
                   maxHeight: '160px',
+                  overflowY: 'hidden',
                 }}
               />
 
@@ -1272,22 +2252,44 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   </div>
                 </div>
 
-                {isBusy ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleCancelActiveRun()}
-                    className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable"
-                    style={{ background: 'var(--desk-danger)', color: '#ffffff' }}
-                    title="停止生成"
-                    aria-label="停止生成"
-                  >
-                    <Square size={11} fill="currentColor" />
-                  </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <ContextWindowMeter
+                    usage={sessionUsage}
+                    onOpenUsageSettings={() => openAgentSettings('usage')}
+                  />
+                  {isBusy ? (
+                  <>
+                    {input.trim().length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void sendPrompt(input, { queueMode: 'queue' })}
+                        className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable"
+                        style={{
+                          background: 'var(--desk-accent)',
+                          color: 'var(--desk-text-on-accent)',
+                        }}
+                        title="加入待发送队列 (Enter)"
+                        aria-label="加入队列"
+                      >
+                        <ListPlus size={14} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelActiveRun()}
+                      className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable"
+                      style={{ background: 'var(--desk-danger)', color: '#ffffff' }}
+                      title="停止生成"
+                      aria-label="停止生成"
+                    >
+                      <Square size={11} fill="currentColor" />
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"
                     onClick={() => void sendPrompt(input)}
-                    disabled={!input.trim()}
+                    disabled={!input.trim() || Boolean(activeSession?.archived)}
                     className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable transition-opacity disabled:opacity-35 disabled:cursor-default"
                     style={{
                       background: 'var(--desk-accent)',
@@ -1299,6 +2301,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     <ArrowUp size={15} strokeWidth={2.2} />
                   </button>
                 )}
+                </div>
               </div>
             </div>
             <div
@@ -1309,6 +2312,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               <span>
                 {composerTarget.providerKind === 'acp' ? 'ACP 外部智能体' : '内置桌面智体'}
               </span>
+            </div>
             </div>
           </div>
         </section>

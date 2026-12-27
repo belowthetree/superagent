@@ -11,6 +11,7 @@ import {
   type AgentCommEnvelope,
   type AgentEvent,
   type AgentMessageProvenance,
+  type AgentSessionDetail,
   type RouterAgentConfig,
   type RouterBuiltinPipelineSummary,
   type RouterEvent,
@@ -297,6 +298,14 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       this.updateRouter(id, patch)
     )
     gw.expose('router.delete', (id: string) => this.deleteRouter(id))
+    gw.expose(
+      'router.resetSession',
+      (routerId: string, opts?: { previousSessionId?: string }) =>
+        this.resetRouterSession(routerId, opts)
+    )
+    gw.expose('router.restoreSession', (sessionId: string) =>
+      this.restoreRouterSession(sessionId)
+    )
     gw.expose('router.listTriggerProviders', () => this.listTriggerProviders())
     gw.expose('router.listTriggers', (routerId?: string) => this.listTriggers(routerId))
     gw.expose(
@@ -993,14 +1002,19 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
   ) {
     if (opts?.preferredSessionId) {
       const existing = await this.ownerCtx.agent.getSession(opts.preferredSessionId)
-      if (existing && existing.sessionKind === 'router' && existing.routerId === router.id) {
+      if (
+        existing &&
+        !existing.archived &&
+        existing.sessionKind === 'router' &&
+        existing.routerId === router.id
+      ) {
         return existing
       }
     }
     if (router.sessionStrategy === 'persistent') {
       if (router.persistentSessionId) {
         const existing = await this.ownerCtx.agent.getSession(router.persistentSessionId)
-        if (existing) return existing
+        if (existing && !existing.archived) return existing
       }
       const created = await this.ownerCtx.agent.createSession({
         title: router.name,
@@ -1040,7 +1054,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     isSearchEntry: boolean,
     req?: AgentSendMessageRequest
   ): Promise<{ runtimeId: string; providerId?: string; model?: string; reasoningEffort?: string }> {
-    const normalizeEffort = (v?: string) => (v && v !== 'default' ? v : undefined)
+    const normalizeEffort = (v?: string) => (typeof v === 'string' && v !== 'default' ? v : undefined)
 
     // 1) 路由显式绑定 ACP 运行时
     if (
@@ -1333,6 +1347,79 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     )
   }
 
+  async resetRouterSession(
+    routerId: string,
+    opts?: { previousSessionId?: string }
+  ): Promise<AgentSessionDetail> {
+    await this.readyPromise
+    const router = await this.store.getRouter(routerId)
+    if (!router || !router.enabled) {
+      throw new Error(`路由 Agent ${routerId} 不存在或未启用`)
+    }
+    const toArchive = new Set<string>()
+    if (router.persistentSessionId) {
+      toArchive.add(router.persistentSessionId)
+    }
+    if (opts?.previousSessionId) {
+      const prev = await this.ownerCtx.agent.getSession(opts.previousSessionId)
+      if (prev && prev.sessionKind === 'router' && prev.routerId === router.id) {
+        toArchive.add(prev.id)
+      }
+    }
+    const runtimeId =
+      router.runtime.providerKind === 'acp'
+        ? router.runtime.providerId || router.runtime.runtimeId || 'builtin'
+        : router.runtime.runtimeId || 'builtin'
+    const created = await this.ownerCtx.agent.createSession({
+      title: router.name,
+      runtimeId,
+      sessionKind: 'router',
+      routerId: router.id,
+    })
+    if (router.sessionStrategy === 'persistent') {
+      await this.store.updateRouter(router.id, { persistentSessionId: created.id })
+    }
+    for (const prevId of toArchive) {
+      if (prevId !== created.id) {
+        await this.ownerCtx.agent.archiveSession(prevId, true)
+      }
+    }
+    this.broadcastUpdated()
+    return created
+  }
+
+  async restoreRouterSession(sessionId: string): Promise<AgentSessionDetail | null> {
+    await this.readyPromise
+    const target = await this.ownerCtx.agent.getSession(sessionId)
+    if (!target || target.sessionKind !== 'router' || !target.routerId) {
+      return null
+    }
+    const router = await this.store.getRouter(target.routerId)
+    if (!router) return null
+    const displacedId =
+      router.sessionStrategy === 'persistent' &&
+      router.persistentSessionId &&
+      router.persistentSessionId !== target.id
+        ? router.persistentSessionId
+        : undefined
+    await this.ownerCtx.agent.archiveSession(target.id, false)
+    if (router.sessionStrategy === 'persistent') {
+      await this.store.updateRouter(router.id, { persistentSessionId: target.id })
+      if (displacedId) {
+        const displaced = await this.ownerCtx.agent.getSession(displacedId)
+        if (displaced && !displaced.archived) {
+          if (displaced.messages.length === 0) {
+            await this.ownerCtx.agent.deleteSession(displacedId)
+          } else {
+            await this.ownerCtx.agent.archiveSession(displacedId, true)
+          }
+        }
+      }
+    }
+    this.broadcastUpdated()
+    return this.ownerCtx.agent.getSession(target.id)
+  }
+
   reportFromWorker(input: {
     sessionId: string
     routerId?: string
@@ -1473,6 +1560,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
       const scopedWsIds = new Set(scopedWs.map((w) => w.id))
       const scopedSessions = sessions.filter((s) => {
+        if (s.archived) return false
         if (s.sessionKind === 'router') return s.routerId === router.id
         if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
         return Boolean(router.scope.includeUngrouped)
@@ -1579,15 +1667,15 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
     const routerOwnRaw =
       (router.persistentSessionId
-        ? sessions.find((s) => s.id === router.persistentSessionId)
+        ? sessions.find((s) => s.id === router.persistentSessionId && !s.archived)
         : undefined) ??
       sessions
-        .filter((s) => s.sessionKind === 'router' && s.routerId === router.id)
+        .filter((s) => !s.archived && s.sessionKind === 'router' && s.routerId === router.id)
         .sort((a, b) => b.updatedAt - a.updatedAt)[0]
 
     const workerSessions = sessions
       .filter((s) => {
-        if (s.sessionKind === 'router') return false
+        if (s.archived || s.sessionKind === 'router') return false
         if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
         return Boolean(router.scope.includeUngrouped)
       })
@@ -1601,7 +1689,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       .map(mapSession)
 
     const wsSummaries: RouterViewerWorkspaceSummary[] = scopedWs.map((ws) => {
-      const wsSessions = sessions.filter((s) => s.sessionKind !== 'router' && s.workspaceId === ws.id)
+      const wsSessions = sessions.filter(
+        (s) => !s.archived && s.sessionKind !== 'router' && s.workspaceId === ws.id
+      )
       const activeCount = wsSessions.filter((s) => activeBySession.has(s.id)).length
       return {
         id: ws.id,

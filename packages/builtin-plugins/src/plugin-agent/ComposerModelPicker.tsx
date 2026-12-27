@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import {
   BUILTIN_ACP_AGENT_IDS,
+  formatAcpModelDisplay,
   type AgentExternalRuntimeConfig,
   type LlmProviderConfig,
   type ProviderModelOption,
@@ -263,10 +264,18 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       const acp = enabledAcp.find((a) => a.id === value.providerId)
       const provLabel = acp?.config.label || value.providerId
       const hasExplicitModel = Boolean(value.modelId && value.modelId !== 'default')
+      const cachedMatch = modelsCache[makeRailKey('acp', value.providerId)]?.models.find(
+        (m) => m.id === value.modelId
+      )
+      const modelDisplay = hasExplicitModel
+        ? cachedMatch?.label || formatAcpModelDisplay(value.modelId)
+        : ''
       return {
         providerLabel: provLabel,
-        display: hasExplicitModel ? `${provLabel} · ${value.modelId}` : provLabel,
-        title: hasExplicitModel ? `${provLabel} · ${value.modelId} (ACP)` : `${provLabel} (ACP)`,
+        display: hasExplicitModel ? `${provLabel} · ${modelDisplay}` : provLabel,
+        title: hasExplicitModel
+          ? `${provLabel} · ${modelDisplay} (ACP)`
+          : `${provLabel} (ACP)`,
       }
     }
     const llm = enabledProviders.find((p) => p.id === value.providerId) ?? providers.find((p) => p.id === value.providerId)
@@ -545,7 +554,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                                 className="text-[10.5px] font-mono truncate"
                                 style={{ color: 'var(--desk-text-secondary)' }}
                               >
-                                {row.providerLabel} · {row.modelId}
+                                {row.providerLabel} · {formatAcpModelDisplay(row.modelId)}
                               </div>
                             </div>
                             {isSelected && (
@@ -592,7 +601,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                                 className="text-[10.5px] font-mono truncate"
                                 style={{ color: 'var(--desk-text-secondary)' }}
                               >
-                                {row.providerLabel} · {row.modelId}
+                                {row.providerLabel} · {formatAcpModelDisplay(row.modelId)}
                               </div>
                             </div>
                             {isSelected && (
@@ -758,15 +767,20 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                           }}
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="text-[12px] truncate">{m.label || m.id}</div>
-                            {m.label && m.label !== m.id && (
-                              <div
-                                className="text-[10.5px] font-mono truncate"
-                                style={{ color: 'var(--desk-text-secondary)' }}
-                              >
-                                {m.id}
-                              </div>
-                            )}
+                            <div className="text-[12px] truncate">
+                              {m.label || formatAcpModelDisplay(m.id)}
+                            </div>
+                            {(() => {
+                              const prettyId = formatAcpModelDisplay(m.id)
+                              return m.label && m.label !== prettyId ? (
+                                <div
+                                  className="text-[10.5px] font-mono truncate"
+                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                >
+                                  {prettyId}
+                                </div>
+                              ) : null
+                            })()}
                           </div>
                           {isSelected && (
                             <Check

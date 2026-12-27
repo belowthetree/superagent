@@ -1,28 +1,33 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowDown,
   Brain,
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
   Copy,
   FileEdit,
   FileText,
   Globe,
   ListChecks,
+  ListTodo,
   Loader2,
+  RotateCcw,
   Search,
   Sparkles,
   Terminal,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react'
-import type {
-  AgentMessageBlock,
-  AgentSessionMessage,
-  AgentToolCallRecord,
-  ToolCallKind,
-  ToolRiskLevel,
+import {
+  formatAcpModelDisplay,
+  type AgentMessageBlock,
+  type AgentSessionMessage,
+  type AgentToolCallRecord,
+  type ToolCallKind,
 } from '@superagent/shared'
 import {
   buildConversationTurns,
@@ -31,6 +36,7 @@ import {
   type ConversationTurn,
 } from './conversation-model'
 import { MarkdownMessage } from './MarkdownMessage'
+import { ToolCallDetailsView } from './ToolCallDetailsView'
 
 export interface StreamingDraft {
   runId: string
@@ -47,28 +53,26 @@ export interface ConversationErrorBanner {
   fallbackRuntimeId?: string
 }
 
+export interface PendingUserMessage {
+  id: string
+  content: string
+  createdAt: number
+}
+
 export interface ConversationStreamProps {
+  activeSessionId?: string | null
   messages: readonly AgentSessionMessage[]
   draft: StreamingDraft | null
+  pendingUserMessage?: PendingUserMessage | null
   workspaceCwd?: string
   starterPrompts: readonly string[]
   onSelectStarterPrompt: (prompt: string) => void
+  onRetryPrompt?: (prompt: string) => void
+  onCopyText?: (text: string) => Promise<void> | void
   errorBanner: ConversationErrorBanner | null
+  onDismissError?: () => void
   onFallbackToBuiltin: () => void
-  scrollEndRef: React.RefObject<HTMLDivElement | null>
-}
-
-const RISK_META: Record<ToolRiskLevel, { label: string; tone: string }> = {
-  read: { label: '只读', tone: 'desk-chip-success' },
-  mutate: { label: '变更', tone: '' },
-  dangerous: { label: '危险', tone: 'desk-chip-danger' },
-}
-
-const SOURCE_LABELS: Record<'builtin' | 'plugin' | 'mcp' | 'acp', string> = {
-  builtin: '内置',
-  plugin: '插件',
-  mcp: 'MCP',
-  acp: 'ACP',
+  scrollEndRef?: React.RefObject<HTMLDivElement | null>
 }
 
 function formatShortTime(ts: number): string {
@@ -81,40 +85,6 @@ function formatShortTime(ts: number): string {
   } catch {
     return ''
   }
-}
-
-function formatJson(value: unknown): string {
-  if (typeof value === 'string') return value
-  try {
-    return JSON.stringify(value, null, 2)
-  } catch {
-    return String(value)
-  }
-}
-
-function extractShellCommand(call: AgentToolCallRecord, fallbackSummary?: string): string {
-  if (call.args && typeof call.args === 'object' && !Array.isArray(call.args)) {
-    const rec = call.args as Record<string, unknown>
-    for (const key of ['command', 'cmd', 'script']) {
-      const val = rec[key]
-      if (typeof val === 'string' && val.trim()) return val.replace(/\n+$/, '')
-    }
-  }
-  return fallbackSummary || call.name
-}
-
-function extractShellOutput(result: unknown): string {
-  if (result === undefined || result === null) return ''
-  if (typeof result === 'string') return result.replace(/^\n+/, '')
-  if (typeof result === 'object' && !Array.isArray(result)) {
-    const rec = result as Record<string, unknown>
-    for (const key of ['output', 'stdout', 'text', 'content']) {
-      if (typeof rec[key] === 'string' && (rec[key] as string).length > 0) {
-        return (rec[key] as string).replace(/^\n+/, '')
-      }
-    }
-  }
-  return formatJson(result)
 }
 
 function renderKindIcon(kind: ToolCallKind, color: string) {
@@ -133,6 +103,10 @@ function renderKindIcon(kind: ToolCallKind, color: string) {
       return <Globe size={12} style={{ color }} />
     case 'think':
       return <Brain size={12} style={{ color }} />
+    case 'todo':
+      return <ListTodo size={12} style={{ color }} />
+    case 'plan':
+      return <ClipboardList size={12} style={{ color }} />
     default:
       return <Wrench size={12} style={{ color }} />
   }
@@ -156,27 +130,64 @@ const LiveElapsed: React.FC<{ startedAt: number }> = ({ startedAt }) => {
   return <span className="tabular-nums opacity-75">{elapsedSec}s</span>
 }
 
-const CopyIconButton: React.FC<{ text: string; label?: string }> = ({ text, label = '复制回复' }) => {
+const CopyIconButton: React.FC<{
+  text: string
+  label?: string
+  buttonText?: string
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ text, label = '复制回复', buttonText, onCopyText }) => {
   const [copied, setCopied] = useState(false)
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        clearTimeout(resetTimerRef.current)
+        resetTimerRef.current = null
+      }
+    }
+  }, [])
+
   const onCopy = () => {
-    void navigator.clipboard
-      ?.writeText(text)
-      .then(() => {
+    const runCopy = async () => {
+      if (onCopyText) {
+        try {
+          await onCopyText(text)
+          return true
+        } catch {
+          // 降级到浏览器剪贴板 API
+        }
+      }
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+        return true
+      }
+      return false
+    }
+    void runCopy()
+      .then((ok) => {
+        if (!ok) return
         setCopied(true)
-        setTimeout(() => setCopied(false), 1400)
+        if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current)
+        resetTimerRef.current = setTimeout(() => {
+          resetTimerRef.current = null
+          setCopied(false)
+        }, 1500)
       })
       .catch(() => undefined)
   }
+
   return (
     <button
       type="button"
       onClick={onCopy}
-      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:opacity-80 cursor-pointer"
-      style={{ color: 'var(--desk-text-secondary)' }}
+      className="select-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--desk-bg-hover)]"
+      style={{ color: copied ? 'var(--desk-success)' : 'var(--desk-text-secondary)' }}
       title={copied ? '已复制' : label}
       aria-label={label}
     >
       {copied ? <Check size={12} style={{ color: 'var(--desk-success)' }} /> : <Copy size={12} />}
+      {(copied || buttonText) && <span>{copied ? '已复制' : buttonText}</span>}
     </button>
   )
 }
@@ -217,7 +228,7 @@ const ExpandableBadge: React.FC<ExpandableBadgeProps> = ({
         type="button"
         onClick={onToggle}
         aria-expanded={expanded}
-        className="w-full min-w-0 max-w-full min-h-[28px] px-2 py-1 rounded-lg flex items-center gap-1.5 text-left cursor-pointer transition-colors"
+        className="select-none w-full min-w-0 max-w-full min-h-[28px] px-2 py-1 rounded-lg flex items-center gap-1.5 text-left cursor-pointer transition-colors"
         style={{
           background: hovered || expanded ? 'var(--desk-bg-hover)' : 'transparent',
           color: isError
@@ -271,11 +282,17 @@ const IndentRail: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   </div>
 )
 
-const ToolCallRow: React.FC<{ call: AgentToolCallRecord; cwd?: string }> = ({ call, cwd }) => {
-  const [expanded, setExpanded] = useState(false)
+const ToolCallRow: React.FC<{
+  call: AgentToolCallRecord
+  cwd?: string
+  defaultExpanded?: boolean
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ call, cwd, defaultExpanded = false, onCopyText }) => {
   const display = useMemo(() => formatToolCallDisplay(call, cwd), [call, cwd])
-  const riskMeta = RISK_META[call.risk] ?? RISK_META.mutate
+  const isStructuredChecklist = display.kind === 'todo' || display.kind === 'plan'
   const isRunning = call.status === 'running' || call.status === 'pending'
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null)
+  const expanded = manualOpen ?? (defaultExpanded || (isStructuredChecklist && isRunning))
   const isError = call.status === 'error' || call.status === 'denied' || call.status === 'cancelled'
   const iconColor = isError
     ? 'var(--desk-danger)'
@@ -300,9 +317,6 @@ const ToolCallRow: React.FC<{ call: AgentToolCallRecord; cwd?: string }> = ({ ca
                 ? '失败'
                 : '准备中'
 
-  const shellCmd = display.kind === 'execute' ? extractShellCommand(call, display.summary) : ''
-  const shellOut = display.kind === 'execute' ? extractShellOutput(call.result) : ''
-
   return (
     <ExpandableBadge
       icon={renderKindIcon(display.kind, iconColor)}
@@ -312,114 +326,9 @@ const ToolCallRow: React.FC<{ call: AgentToolCallRecord; cwd?: string }> = ({ ca
       expanded={expanded}
       isLoading={isRunning}
       isError={isError}
-      onToggle={() => setExpanded((v) => !v)}
+      onToggle={() => setManualOpen(!expanded)}
     >
-      <div
-        className="rounded-lg max-h-72 overflow-y-auto min-w-0 max-w-full flex flex-col"
-        style={{
-          fontSize: 'var(--desk-fs-sm)',
-          background: 'var(--desk-bg-control)',
-          border: '1px solid var(--desk-separator)',
-        }}
-      >
-        {/* 详情头部元信息 */}
-        <div
-          className="px-2.5 py-1.5 flex items-center gap-1.5 flex-wrap shrink-0"
-          style={{
-            borderBottom: '1px solid var(--desk-separator)',
-            color: 'var(--desk-text-secondary)',
-          }}
-        >
-          <span className="font-mono font-medium break-all" style={{ color: 'var(--desk-text-primary)' }}>
-            {call.name}
-          </span>
-          <span className="desk-chip">{SOURCE_LABELS[call.source] ?? call.source}</span>
-          <span className={`desk-chip ${riskMeta.tone}`}>{riskMeta.label}</span>
-          {call.truncated && <span className="desk-chip">已截断</span>}
-          {call.durationMs !== undefined && (
-            <span className="tabular-nums">{call.durationMs}ms</span>
-          )}
-        </div>
-
-        <div className="p-2.5 flex flex-col gap-2 min-w-0 max-w-full">
-          {display.kind === 'execute' ? (
-            <pre
-              className="p-2 rounded overflow-x-auto max-w-full font-mono leading-snug whitespace-pre m-0"
-              style={{
-                fontSize: 'var(--desk-fs-code)',
-                background: 'var(--desk-bg-surface)',
-                border: '1px solid var(--desk-separator)',
-              }}
-            >
-              <span style={{ color: 'var(--desk-accent)' }}>$ </span>
-              {shellCmd}
-              {shellOut ? `\n\n${shellOut}` : ''}
-            </pre>
-          ) : (
-            <div>
-              <div className="text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
-                参数
-              </div>
-              <pre
-                className="p-2 rounded overflow-x-auto max-w-full font-mono leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
-                style={{
-                  fontSize: 'var(--desk-fs-code)',
-                  background: 'var(--desk-bg-surface)',
-                  border: '1px solid var(--desk-separator)',
-                }}
-              >
-                {formatJson(call.args)}
-              </pre>
-            </div>
-          )}
-
-          {call.progressMessages && call.progressMessages.length > 0 && (
-            <div>
-              <div className="text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
-                进度
-              </div>
-              <div
-                className="flex flex-col gap-0.5 font-mono text-[10.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"
-                style={{ color: 'var(--desk-text-secondary)' }}
-              >
-                {call.progressMessages.map((line, i) => (
-                  <div key={i}>{line}</div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {display.kind !== 'execute' && (call.result !== undefined || call.error) && (
-            <div>
-              <div
-                className="text-[10px] mb-0.5"
-                style={{ color: call.error ? 'var(--desk-danger)' : 'var(--desk-text-secondary)' }}
-              >
-                {call.error ? '错误' : '结果'}
-              </div>
-              <pre
-                className="p-2 rounded overflow-x-auto max-w-full font-mono leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
-                style={{
-                  fontSize: 'var(--desk-fs-code)',
-                  background: call.error ? 'var(--desk-danger-soft)' : 'var(--desk-bg-surface)',
-                  border: '1px solid var(--desk-separator)',
-                }}
-              >
-                {call.error ? call.error : formatJson(call.result)}
-              </pre>
-            </div>
-          )}
-
-          {display.kind === 'execute' && call.error && (
-            <pre
-              className="p-2 rounded overflow-x-auto max-w-full font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
-              style={{ background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)' }}
-            >
-              {call.error}
-            </pre>
-          )}
-        </div>
-      </div>
+      <ToolCallDetailsView call={call} cwd={cwd} onCopyText={onCopyText} />
     </ExpandableBadge>
   )
 }
@@ -441,7 +350,7 @@ const ThoughtRow: React.FC<{ text: string; active?: boolean }> = ({ text, active
       onToggle={() => setManualOpen(!expanded)}
     >
       <div
-        className={`rounded-lg px-3 py-2 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full ${
+        className={`desk-chat-selectable select-text cursor-text rounded-lg px-3 py-2 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full ${
           active ? 'max-h-36 overflow-y-auto' : 'max-h-64 overflow-y-auto'
         }`}
         style={{
@@ -464,7 +373,7 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center gap-2 text-[10.5px] py-1 cursor-pointer"
+        className="select-none w-full flex items-center gap-2 text-[10.5px] py-1 cursor-pointer"
         style={{ color: 'var(--desk-text-secondary)' }}
       >
         <span className="flex-1 h-px" style={{ background: 'var(--desk-separator)' }} />
@@ -473,7 +382,7 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
       </button>
       {open && (
         <div
-          className="mt-1 p-2.5 rounded-lg text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full"
+          className="desk-chat-selectable select-text cursor-text mt-1 p-2.5 rounded-lg text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full"
           style={{
             background: 'var(--desk-bg-control)',
             color: 'var(--desk-text-secondary)',
@@ -490,29 +399,42 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
 const renderTimelineBlock = (
   block: AgentMessageBlock,
   cwd: string | undefined,
-  opts?: { activeThought?: boolean }
+  opts?: { activeThought?: boolean; onCopyText?: (text: string) => Promise<void> | void }
 ) => {
   if (block.kind === 'thought') {
     return <ThoughtRow key={block.id} text={block.text} active={opts?.activeThought} />
   }
   if (block.kind === 'tool-call') {
-    return <ToolCallRow key={block.toolCall.id} call={block.toolCall} cwd={cwd} />
+    const isChecklist = block.toolCall.kind === 'todo' || block.toolCall.kind === 'plan'
+    return (
+      <ToolCallRow
+        key={block.toolCall.id}
+        call={block.toolCall}
+        cwd={cwd}
+        defaultExpanded={Boolean(opts?.activeThought || isChecklist)}
+        onCopyText={opts?.onCopyText}
+      />
+    )
   }
   return (
     <div
       key={block.id}
-      className="w-full min-w-0 max-w-full px-3.5 py-2.5 rounded-xl"
+      className="desk-chat-selectable select-text cursor-text w-full min-w-0 max-w-full px-3.5 py-2.5 rounded-xl"
       style={{
         background: 'var(--desk-bg-control)',
         border: '1px solid var(--desk-separator)',
       }}
     >
-      <MarkdownMessage content={block.text} />
+      <MarkdownMessage content={block.text} onCopyText={opts?.onCopyText} />
     </div>
   )
 }
 
-const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cwd }) => {
+const TurnView: React.FC<{
+  turn: ConversationTurn
+  cwd?: string
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ turn, cwd, onCopyText }) => {
   const [workExpanded, setWorkExpanded] = useState(false)
   const hasWork = turn.workBlocks.length > 0
   const hasFinal = turn.finalReplyBlocks.length > 0
@@ -527,7 +449,7 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
       {userMsg && (
         <div className="w-full min-w-0 max-w-full flex flex-col items-end gap-1">
           <div
-            className="flex items-center gap-1.5"
+            className="select-none flex items-center gap-1.5"
             style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
           >
             <span>你</span>
@@ -543,7 +465,7 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
             <span>{formatShortTime(userMsg.createdAt)}</span>
           </div>
           <div
-            className="max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+            className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
             style={{
               fontSize: 'var(--desk-fs-base)',
               background: 'var(--desk-accent)',
@@ -552,6 +474,19 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
           >
             {userMsg.content}
           </div>
+          {userMsg.content.trim().length > 0 && (
+            <div
+              className="select-none flex items-center justify-end gap-1.5 px-1"
+              style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+            >
+              <CopyIconButton
+                text={userMsg.content}
+                label="复制用户消息"
+                buttonText="复制"
+                onCopyText={onCopyText}
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -566,39 +501,54 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
               onToggle={() => setWorkExpanded((v) => !v)}
             >
               <IndentRail>
-                {turn.workBlocks.map((b) => renderTimelineBlock(b, cwd))}
+                {turn.workBlocks.map((b) => renderTimelineBlock(b, cwd, { onCopyText }))}
               </IndentRail>
             </ExpandableBadge>
           )}
 
           {hasWork && !hasFinal && (
             <IndentRail>
-              {turn.workBlocks.map((b) => renderTimelineBlock(b, cwd))}
+              {turn.workBlocks.map((b) => renderTimelineBlock(b, cwd, { onCopyText }))}
             </IndentRail>
           )}
 
           {hasFinal && (
             <div className="w-full min-w-0 max-w-full flex flex-col gap-1">
               <div
-                className="w-full min-w-0 max-w-full px-3.5 py-2.5 rounded-xl"
+                className="desk-chat-selectable select-text cursor-text w-full min-w-0 max-w-full px-3.5 py-2.5 rounded-xl"
                 style={{
                   background: 'var(--desk-bg-control)',
                   border: '1px solid var(--desk-separator)',
                 }}
               >
                 {turn.finalReplyBlocks.map((b) => (
-                  <MarkdownMessage key={b.id} content={b.text} />
+                  <MarkdownMessage key={b.id} content={b.text} onCopyText={onCopyText} />
                 ))}
               </div>
-              {turn.assistantMeta && (
+              {(turn.assistantMeta || turn.copyText.trim().length > 0) && (
                 <div
-                  className="flex items-center gap-1.5 px-1"
+                  className="select-none flex items-center gap-1.5 px-1"
                   style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
                 >
-                  {turn.copyText && <CopyIconButton text={turn.copyText} />}
-                  <span>{turn.assistantMeta.model || turn.assistantMeta.runtimeId || '智体'}</span>
-                  <span>·</span>
-                  <span>{formatShortTime(turn.assistantMeta.createdAt)}</span>
+                  {turn.copyText.trim().length > 0 && (
+                    <CopyIconButton
+                      text={turn.copyText}
+                      label="复制最终回复"
+                      buttonText="复制"
+                      onCopyText={onCopyText}
+                    />
+                  )}
+                  {turn.assistantMeta && (
+                    <>
+                      <span>
+                        {turn.assistantMeta.model
+                          ? formatAcpModelDisplay(turn.assistantMeta.model)
+                          : turn.assistantMeta.runtimeId || '智体'}
+                      </span>
+                      <span>·</span>
+                      <span>{formatShortTime(turn.assistantMeta.createdAt)}</span>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -606,7 +556,7 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
 
           {turn.trailingBlocks.length > 0 && (
             <div className="w-full min-w-0 max-w-full flex flex-col gap-1">
-              {turn.trailingBlocks.map((b) => renderTimelineBlock(b, cwd))}
+              {turn.trailingBlocks.map((b) => renderTimelineBlock(b, cwd, { onCopyText }))}
             </div>
           )}
         </div>
@@ -615,17 +565,22 @@ const TurnView: React.FC<{ turn: ConversationTurn; cwd?: string }> = ({ turn, cw
   )
 }
 
-const LiveDraftView: React.FC<{ draft: StreamingDraft; cwd?: string }> = ({ draft, cwd }) => {
+const LiveDraftView: React.FC<{
+  draft: StreamingDraft
+  cwd?: string
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ draft, cwd, onCopyText }) => {
   const lastIdx = draft.blocks.length - 1
   return (
     <div className="w-full min-w-0 max-w-full flex flex-col gap-1.5">
       {draft.blocks.map((block, idx) =>
         renderTimelineBlock(block, cwd, {
           activeThought: block.kind === 'thought' && idx === lastIdx,
+          onCopyText,
         })
       )}
       <div
-        className="flex items-center gap-1.5 px-1 text-[11px]"
+        className="select-none flex items-center gap-1.5 px-1 text-[11px]"
         style={{ color: 'var(--desk-accent)' }}
       >
         <Loader2 size={11} className="animate-spin shrink-0" />
@@ -636,85 +591,317 @@ const LiveDraftView: React.FC<{ draft: StreamingDraft; cwd?: string }> = ({ draf
   )
 }
 
+const ErrorRow: React.FC<{
+  msg: AgentSessionMessage
+  retryPrompt?: string
+  onRetryPrompt?: (prompt: string) => void
+  onCopyText?: (text: string) => Promise<void> | void
+  onFallbackToBuiltin: () => void
+}> = ({ msg, retryPrompt, onRetryPrompt, onCopyText, onFallbackToBuiltin }) => (
+  <div
+    className="p-3 rounded-xl flex flex-col gap-2 min-w-0 max-w-full"
+    style={{
+      fontSize: 'var(--desk-fs-sm)',
+      background: 'var(--desk-danger-soft)',
+      border: '1px solid var(--desk-danger)',
+    }}
+  >
+    <div className="flex items-start gap-2 min-w-0">
+      <AlertTriangle
+        size={15}
+        style={{ color: 'var(--desk-danger)' }}
+        className="shrink-0 mt-0.5"
+      />
+      <div className="desk-chat-selectable select-text cursor-text min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed">
+        {msg.content}
+      </div>
+    </div>
+    <div
+      className="select-none flex items-center justify-between gap-2 flex-wrap pl-6"
+      style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+    >
+      <div className="flex items-center gap-1.5">
+        {msg.runtimeId && <span>{msg.runtimeId}</span>}
+        {msg.runtimeId && <span>·</span>}
+        <span>{formatShortTime(msg.createdAt)}</span>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <CopyIconButton
+          text={msg.content}
+          label="复制错误"
+          buttonText="复制错误"
+          onCopyText={onCopyText}
+        />
+        {retryPrompt && onRetryPrompt && (
+          <button
+            type="button"
+            onClick={() => onRetryPrompt(retryPrompt)}
+            className="desk-btn desk-btn-sm desk-pressable inline-flex items-center gap-1"
+          >
+            <RotateCcw size={11} />
+            <span>重试</span>
+          </button>
+        )}
+        {msg.fallbackRuntimeId === 'builtin' && (
+          <button
+            type="button"
+            onClick={onFallbackToBuiltin}
+            className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+          >
+            切回内置智体 (builtin)
+          </button>
+        )}
+      </div>
+    </div>
+  </div>
+)
+
+const PendingUserBubble: React.FC<{
+  pending: PendingUserMessage
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ pending, onCopyText }) => (
+  <div className="w-full min-w-0 max-w-full flex flex-col items-end gap-1 opacity-90">
+    <div
+      className="select-none flex items-center gap-1.5"
+      style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+    >
+      <span>你</span>
+      <span>{formatShortTime(pending.createdAt)}</span>
+    </div>
+    <div
+      className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+      style={{
+        fontSize: 'var(--desk-fs-base)',
+        background: 'var(--desk-accent)',
+        color: 'var(--desk-text-on-accent)',
+      }}
+    >
+      {pending.content}
+    </div>
+    <div
+      className="select-none flex items-center justify-end gap-1.5 px-1"
+      style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+    >
+      <CopyIconButton
+        text={pending.content}
+        label="复制用户消息"
+        buttonText="复制"
+        onCopyText={onCopyText}
+      />
+    </div>
+  </div>
+)
+
 export const ConversationStream: React.FC<ConversationStreamProps> = ({
+  activeSessionId,
   messages,
   draft,
+  pendingUserMessage,
   workspaceCwd,
   starterPrompts,
   onSelectStarterPrompt,
+  onRetryPrompt,
+  onCopyText,
   errorBanner,
+  onDismissError,
   onFallbackToBuiltin,
   scrollEndRef,
 }) => {
   const entries = useMemo(() => buildConversationTurns(messages), [messages])
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const isAtBottomRef = useRef(true)
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false)
+
+  const showPendingUser = useMemo(() => {
+    if (!pendingUserMessage) return false
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user')
+    if (
+      lastUser &&
+      lastUser.content.trim() === pendingUserMessage.content.trim() &&
+      lastUser.createdAt >= pendingUserMessage.createdAt - 5000
+    ) {
+      return false
+    }
+    return true
+  }, [messages, pendingUserMessage])
+
+  const scrollToBottom = (behavior: ScrollBehavior = 'auto') => {
+    const el = scrollContainerRef.current
+    isAtBottomRef.current = true
+    setShowScrollToBottom(false)
+    if (!el) return
+    if (typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: el.scrollHeight, behavior })
+    } else {
+      el.scrollTop = el.scrollHeight
+    }
+  }
+
+  const handleScroll = () => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    const nearBottom = distance <= 48
+    isAtBottomRef.current = nearBottom
+    setShowScrollToBottom(!nearBottom)
+  }
+
+  useEffect(() => {
+    isAtBottomRef.current = true
+    setShowScrollToBottom(false)
+    const raf =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => scrollToBottom('auto'))
+        : null
+    if (raf === null) scrollToBottom('auto')
+    return () => {
+      if (raf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(raf)
+      }
+    }
+  }, [activeSessionId, pendingUserMessage?.id])
+
+  useEffect(() => {
+    if (!isAtBottomRef.current) return
+    scrollToBottom('auto')
+  }, [messages.length, draft?.blocks, errorBanner?.message])
+
+  const hasContent = entries.length > 0 || Boolean(draft) || showPendingUser
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 py-4">
-      <div className="w-full max-w-[880px] mx-auto min-w-0 flex flex-col gap-4">
-        {entries.length === 0 && !draft ? (
-          <div className="flex-1 min-h-[280px] flex flex-col items-center justify-center gap-4 text-center px-6">
-            <div
-              className="w-11 h-11 rounded-2xl flex items-center justify-center"
-              style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
-            >
-              <Sparkles size={20} />
-            </div>
-            <div>
-              <div className="text-[14px] font-semibold">统一桌面智体</div>
-              <div className="text-[11.5px] mt-1" style={{ color: 'var(--desk-text-secondary)' }}>
-                对话操控窗口与主题、生成/魔改/修复桌面挂件、调用 MCP 工具，关闭窗口仍可在后台续跑
+    <div className="relative flex-1 min-h-0 flex flex-col">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 py-4"
+      >
+        <div className="w-full max-w-[880px] mx-auto min-w-0 flex flex-col gap-4">
+          {!hasContent ? (
+            <div className="flex-1 min-h-[280px] flex flex-col items-center justify-center gap-4 text-center px-6">
+              <div
+                className="w-11 h-11 rounded-2xl flex items-center justify-center"
+                style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
+              >
+                <Sparkles size={20} />
+              </div>
+              <div>
+                <div className="text-[14px] font-semibold">统一桌面智体</div>
+                <div className="text-[11.5px] mt-1" style={{ color: 'var(--desk-text-secondary)' }}>
+                  对话操控窗口与主题、生成/魔改/修复桌面挂件、调用 MCP 工具，关闭窗口仍可在后台续跑
+                </div>
+              </div>
+              <div className="flex flex-wrap justify-center gap-2 max-w-[560px]">
+                {starterPrompts.map((sample) => (
+                  <button
+                    key={sample}
+                    type="button"
+                    onClick={() => onSelectStarterPrompt(sample)}
+                    className="desk-btn desk-btn-sm desk-pressable"
+                  >
+                    {sample}
+                  </button>
+                ))}
               </div>
             </div>
-            <div className="flex flex-wrap justify-center gap-2 max-w-[560px]">
-              {starterPrompts.map((sample) => (
-                <button
-                  key={sample}
-                  type="button"
-                  onClick={() => onSelectStarterPrompt(sample)}
-                  className="desk-btn desk-btn-sm desk-pressable"
-                >
-                  {sample}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          entries.map((entry) =>
-            entry.entryKind === 'summary' ? (
-              <SummaryCheckpoint key={entry.id} msg={entry.message} />
-            ) : (
-              <TurnView key={entry.id} turn={entry} cwd={workspaceCwd} />
+          ) : (
+            entries.map((entry) =>
+              entry.entryKind === 'summary' ? (
+                <SummaryCheckpoint key={entry.id} msg={entry.message} />
+              ) : entry.entryKind === 'error' ? (
+                <ErrorRow
+                  key={entry.id}
+                  msg={entry.message}
+                  retryPrompt={entry.retryPrompt}
+                  onRetryPrompt={onRetryPrompt}
+                  onCopyText={onCopyText}
+                  onFallbackToBuiltin={onFallbackToBuiltin}
+                />
+              ) : (
+                <TurnView key={entry.id} turn={entry} cwd={workspaceCwd} onCopyText={onCopyText} />
+              )
             )
-          )
-        )}
+          )}
 
-        {draft && <LiveDraftView draft={draft} cwd={workspaceCwd} />}
+          {showPendingUser && pendingUserMessage && (
+            <PendingUserBubble pending={pendingUserMessage} onCopyText={onCopyText} />
+          )}
 
-        {errorBanner && (
-          <div
-            className="p-3 rounded-xl text-[12px] flex items-center justify-between gap-3 min-w-0 max-w-full"
-            style={{
-              background: 'var(--desk-danger-soft)',
-              border: '1px solid var(--desk-danger)',
-            }}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle size={15} style={{ color: 'var(--desk-danger)' }} className="shrink-0" />
-              <span className="truncate" title={errorBanner.message}>{errorBanner.message}</span>
+          {draft && <LiveDraftView draft={draft} cwd={workspaceCwd} onCopyText={onCopyText} />}
+
+          {errorBanner && (
+            <div
+              className="p-3 rounded-xl text-[12px] flex flex-col gap-2 min-w-0 max-w-full"
+              style={{
+                background: 'var(--desk-danger-soft)',
+                border: '1px solid var(--desk-danger)',
+              }}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle
+                  size={15}
+                  style={{ color: 'var(--desk-danger)' }}
+                  className="shrink-0 mt-0.5"
+                />
+                <span className="desk-chat-selectable select-text cursor-text min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed">
+                  {errorBanner.message}
+                </span>
+                {onDismissError && (
+                  <button
+                    type="button"
+                    onClick={onDismissError}
+                    className="select-none shrink-0 p-0.5 rounded opacity-70 hover:opacity-100 cursor-pointer"
+                    aria-label="关闭错误提示"
+                    title="关闭错误提示"
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+              <div className="select-none flex items-center justify-end gap-1.5 pl-6">
+                <CopyIconButton
+                  text={errorBanner.message}
+                  label="复制错误"
+                  buttonText="复制错误"
+                  onCopyText={onCopyText}
+                />
+                {errorBanner.fallbackRuntimeId === 'builtin' && (
+                  <button
+                    type="button"
+                    onClick={onFallbackToBuiltin}
+                    className="desk-btn desk-btn-sm desk-btn-primary shrink-0 desk-pressable"
+                  >
+                    切回内置智体 (builtin)
+                  </button>
+                )}
+              </div>
             </div>
-            {errorBanner.fallbackRuntimeId === 'builtin' && (
-              <button
-                type="button"
-                onClick={onFallbackToBuiltin}
-                className="desk-btn desk-btn-sm desk-btn-primary shrink-0 desk-pressable"
-              >
-                切回内置智体 (builtin)
-              </button>
-            )}
-          </div>
-        )}
-        <div ref={scrollEndRef} />
+          )}
+          <div ref={scrollEndRef} />
+        </div>
       </div>
+
+      {showScrollToBottom && (
+        <button
+          type="button"
+          onClick={() => scrollToBottom('smooth')}
+          aria-label="回到底部"
+          className="select-none absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer desk-surface-solid desk-pressable"
+          style={{
+            zIndex: 20,
+            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.2)',
+            color: 'var(--desk-text-primary)',
+          }}
+        >
+          {draft && (
+            <span
+              className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+              style={{ background: 'var(--desk-accent)' }}
+            />
+          )}
+          <ArrowDown size={12} />
+          <span>回到底部</span>
+        </button>
+      )}
     </div>
   )
 }

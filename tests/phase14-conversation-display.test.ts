@@ -4,6 +4,8 @@ import path from 'node:path'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it } from 'vitest'
+import { simulateReadableStream } from 'ai'
+import { MockLanguageModelV4 } from 'ai/test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Context } from '@deepseek-ai/cordis'
@@ -20,11 +22,14 @@ import {
 import {
   AgentRouterService,
   AgentService,
+  LlmRouterService,
   applyAgentEventToBlocks,
   buildConversationTurns,
   formatToolCallDisplay,
   stripWorkspaceCwdPrefix,
   summarizeWorkBlocks,
+  toAiSdkMessages,
+  toLlmMessages,
   type AcpHandlers,
 } from '@superagent/builtin-plugins/host'
 import {
@@ -615,5 +620,487 @@ describe('Phase 14: Conversation Timeline Model, Markdown & ACP Tool Display', (
       | Extract<AgentMessageBlock, { kind: 'tool-call' }>
       | undefined
     expect(tcBlock?.toolCall.status).toBe('ok')
+  })
+
+  it('heals out-of-order ACP mcp-host tool messages in legacy history before calling AI SDK streamText', async () => {
+    const legacyMessages: AgentSessionMessage[] = [
+      { id: 'm1', role: 'user', content: '现在有哪些工作区，哪些会话', createdAt: 1 },
+      {
+        id: 'm2',
+        role: 'tool',
+        toolCallId: 'mcp-host-1',
+        toolName: 'router.workspace.list',
+        content: '[]',
+        createdAt: 2,
+      },
+      {
+        id: 'm3',
+        role: 'tool',
+        toolCallId: 'mcp-host-2',
+        toolName: 'router.session.list',
+        content: '[{"id":"ses-1"}]',
+        createdAt: 3,
+      },
+      {
+        id: 'm4',
+        role: 'assistant',
+        content: '当前共 0 个工作区、1 个会话。',
+        toolCalls: [
+          {
+            id: 'mcp-host-1',
+            name: 'router.workspace.list',
+            source: 'builtin',
+            risk: 'read',
+            args: {},
+            status: 'ok',
+          },
+          {
+            id: 'mcp-host-2',
+            name: 'router.session.list',
+            source: 'builtin',
+            risk: 'read',
+            args: {},
+            status: 'ok',
+          },
+        ],
+        createdAt: 4,
+      },
+      { id: 'm5', role: 'user', content: '你能创建哪些触发器', createdAt: 5 },
+    ]
+
+    const rebuilt = toLlmMessages(legacyMessages)
+    expect(rebuilt.some((m) => m.role === 'tool')).toBe(false)
+    expect(rebuilt.some((m) => m.role === 'assistant' && m.toolCalls?.length)).toBe(false)
+    expect(rebuilt).toEqual([
+      { role: 'user', content: '现在有哪些工作区，哪些会话' },
+      { role: 'assistant', content: '当前共 0 个工作区、1 个会话。' },
+      { role: 'user', content: '你能创建哪些触发器' },
+    ])
+
+    // Direct toAiSdkMessages defense-in-depth on raw out-of-order LlmMessage[]
+    const directAiMsgs = toAiSdkMessages([
+      { role: 'user', content: 'hi' },
+      { role: 'tool', toolCallId: 'mcp-host-1', name: 't1', content: '{}' },
+      {
+        role: 'assistant',
+        content: 'done',
+        toolCalls: [
+          {
+            id: 'mcp-host-1',
+            type: 'function',
+            function: { name: 't1', arguments: '{}' },
+          },
+        ],
+      },
+      { role: 'user', content: 'next' },
+    ])
+    expect(directAiMsgs.some((m) => m.role === 'tool')).toBe(false)
+    expect(directAiMsgs[1]).toEqual({ role: 'assistant', content: 'done' })
+
+    // Pass directly through real LlmRouterService + Vercel AI SDK streamText
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p14-heal-'))
+    tempDirs.push(dir)
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      autoGrantPermissions: true,
+      listDisplays: () => [],
+    })
+    new IpcGatewayService(ctx)
+    new ConfigPatchService(ctx)
+    const llm = new LlmRouterService(ctx)
+    await llm.upsertProvider({
+      id: 'test-openai',
+      provider: 'openai',
+      api: 'openai-completions',
+      label: 'Test',
+      baseUrl: 'https://example.invalid/v1',
+      model: 'test-model',
+      apiKey: 'sk-test',
+      enabled: true,
+    })
+    await llm.setActiveProvider('test-openai')
+    llm.setModelFactoryForTesting(
+      () =>
+        new MockLanguageModelV4({
+          doStream: async () => ({
+            stream: simulateReadableStream({
+              chunks: [
+                { type: 'text-start', id: 't1' },
+                { type: 'text-delta', id: 't1', delta: '支持 git.local 与 github.repo' },
+                { type: 'text-end', id: 't1' },
+                {
+                  type: 'finish',
+                  finishReason: { unified: 'stop', raw: 'stop' },
+                  usage: {
+                    inputTokens: { total: 5, noCache: 5, cacheRead: 0, cacheWrite: 0 },
+                    outputTokens: { total: 5, text: 5, reasoning: 0 },
+                  },
+                },
+              ],
+            }),
+          }),
+        })
+    )
+
+    const streamRes = await llm.chatStream(
+      {
+        messages: [
+          { role: 'user', content: 'hi' },
+          { role: 'tool', toolCallId: 'mcp-host-1', name: 't1', content: '{}' },
+          {
+            role: 'assistant',
+            content: 'done',
+            toolCalls: [
+              { id: 'mcp-host-1', type: 'function', function: { name: 't1', arguments: '{}' } },
+            ],
+          },
+          { role: 'user', content: '你能创建哪些触发器' },
+        ],
+        providerId: 'test-openai',
+        model: 'test-model',
+      },
+      {}
+    )
+    expect(streamRes.content).toBe('支持 git.local 与 github.repo')
+  })
+
+  it('switches seamlessly from ACP (with Loopback MCP tool calls) to builtin LLM in the same session', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p14-switch-'))
+    tempDirs.push(dir)
+    await fsp.mkdir(path.join(dir, 'shared-runtime'), { recursive: true })
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      autoGrantPermissions: true,
+      listDisplays: () => [],
+    })
+    new IpcGatewayService(ctx)
+    new ConfigPatchService(ctx)
+    new PluginProtocolService(ctx)
+    new JitCompilerService(ctx)
+    new SandboxHostService(ctx)
+    new InspectHostService(ctx)
+    const llm = new LlmRouterService(ctx)
+    await llm.upsertProvider({
+      id: 'test-builtin',
+      provider: 'openai',
+      api: 'openai-completions',
+      label: 'Test Builtin',
+      baseUrl: 'https://example.invalid/v1',
+      model: 'test-model',
+      apiKey: 'sk-test',
+      enabled: true,
+    })
+    await llm.setActiveProvider('test-builtin')
+    llm.setModelFactoryForTesting(
+      () =>
+        new MockLanguageModelV4({
+          doStream: async () => ({
+            stream: simulateReadableStream({
+              chunks: [
+                { type: 'text-start', id: 't1' },
+                { type: 'text-delta', id: 't1', delta: 'Builtin follow-up ok.' },
+                { type: 'text-end', id: 't1' },
+                {
+                  type: 'finish',
+                  finishReason: { unified: 'stop', raw: 'stop' },
+                  usage: {
+                    inputTokens: { total: 5, noCache: 5, cacheRead: 0, cacheWrite: 0 },
+                    outputTokens: { total: 5, text: 5, reasoning: 0 },
+                  },
+                },
+              ],
+            }),
+          }),
+        })
+    )
+    const agent = new AgentService(ctx)
+    const agentRouter = new AgentRouterService(ctx)
+    await agentRouter.listRouters()
+    const cfg = await agent.getConfig()
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...cfg.externalRuntimes,
+        opencode: { ...cfg.externalRuntimes.opencode, enabled: true },
+      },
+    })
+
+    let capturedHandlers: AcpHandlers | null = null
+    let lastMcpDecl: { url: string; headers: Array<{ name: string; value: string }> } | null = null
+    agent.setAcpConnectionFactoryForTesting(async (_id, _cfg, handlers) => {
+      capturedHandlers = handlers
+      return {
+        pid: 9999,
+        async request(method: string, params: unknown) {
+          if (method === 'initialize') {
+            return {
+              protocolVersion: 1,
+              agentCapabilities: { mcpCapabilities: { http: true } },
+            } as never
+          }
+          if (method === 'session/new') {
+            const p = params as { mcpServers?: Array<{ url: string; headers: Array<{ name: string; value: string }> }> }
+            lastMcpDecl = p.mcpServers?.[0] ?? null
+            return { sessionId: 'acp-switch-1' } as never
+          }
+          if (method === 'session/prompt') {
+            const sid = 'acp-switch-1'
+            if (lastMcpDecl) {
+              const hdrs: Record<string, string> = {}
+              for (const h of lastMcpDecl.headers) hdrs[h.name] = h.value
+              const transport = new StreamableHTTPClientTransport(new URL(lastMcpDecl.url), {
+                requestInit: { headers: hdrs },
+              })
+              const client = new Client({ name: 'acp-switch-test', version: '1.0.0' })
+              await client.connect(transport)
+              try {
+                await client.callTool({ name: 'router__workspace__list', arguments: {} })
+              } finally {
+                await client.close().catch(() => undefined)
+              }
+            }
+            capturedHandlers?.onSessionUpdate({
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: 'ACP turn done.' },
+              },
+            } as never)
+            return { stopReason: 'end_turn' } as never
+          }
+          throw new Error(`Unexpected ${method}`)
+        },
+        notify: async () => undefined,
+        close: () => undefined,
+      }
+    })
+
+    const rCfg = (await agentRouter.getRouter(DEFAULT_SEARCH_ROUTER_ID))!
+    const rSes = await agent.createSession({
+      sessionKind: 'router',
+      routerId: rCfg.id,
+      title: 'ACP to Builtin',
+    })
+
+    const turn1 = await agent.sendMessage({
+      sessionId: rSes.id,
+      prompt: 'list workspaces',
+      runtimeId: 'opencode',
+      internalRouterRun: {
+        routerId: rCfg.id,
+        systemPrompt: 'router',
+        toolPolicy: rCfg.toolPolicy,
+        maxSteps: 4,
+        trustLevel: 'trusted-user',
+        traceId: 'trace-switch-1',
+        depth: 0,
+        visitedRouterIds: [rCfg.id],
+      },
+    })
+    const done1 = await waitForRunTerminal(ctx, turn1.runId)
+    expect(done1.ev.type).toBe('run-done')
+
+    const afterTurn1 = await agent.getSession(rSes.id)
+    expect(afterTurn1?.messages.some((m) => m.role === 'tool')).toBe(false)
+
+    // Follow-up turn using builtin LLM on the exact same session
+    const turn2 = await agent.sendMessage({
+      sessionId: rSes.id,
+      prompt: 'follow up question',
+      runtimeId: 'builtin',
+      providerId: 'test-builtin',
+      model: 'test-model',
+    })
+    const done2 = await waitForRunTerminal(ctx, turn2.runId)
+    expect(done2.ev.type).toBe('run-done')
+    if (done2.ev.type === 'run-done') {
+      expect(done2.ev.finalText).toBe('Builtin follow-up ok.')
+    }
+  })
+
+  it('synthesizes missing tool results for partial builtin ReAct history while preserving complete sequences', () => {
+    const partial: AgentSessionMessage[] = [
+      { id: 'u1', role: 'user', content: 'run two tools', createdAt: 1 },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: '',
+        toolCalls: [
+          { id: 'tc-1', name: 't1', source: 'builtin', risk: 'read', args: {}, status: 'ok' },
+          { id: 'tc-2', name: 't2', source: 'builtin', risk: 'read', args: {}, status: 'cancelled' },
+        ],
+        createdAt: 2,
+      },
+      { id: 'tr1', role: 'tool', toolCallId: 'tc-1', toolName: 't1', content: '{"ok":true}', createdAt: 3 },
+      { id: 'u2', role: 'user', content: 'continue', createdAt: 4 },
+    ]
+    const rebuiltPartial = toLlmMessages(partial)
+    expect(rebuiltPartial).toHaveLength(5)
+    expect(rebuiltPartial[2]).toEqual({
+      role: 'tool',
+      toolCallId: 'tc-1',
+      name: 't1',
+      content: '{"ok":true}',
+    })
+    expect(rebuiltPartial[3]).toMatchObject({
+      role: 'tool',
+      toolCallId: 'tc-2',
+      name: 't2',
+    })
+    expect(JSON.parse(rebuiltPartial[3].content ?? '{}')).toMatchObject({
+      ok: false,
+      interrupted: true,
+    })
+
+    const complete = toAiSdkMessages([
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: null,
+        toolCalls: [
+          { id: 'c1', type: 'function', function: { name: 't1', arguments: '{}' } },
+          { id: 'c2', type: 'function', function: { name: 't2', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', toolCallId: 'c1', name: 't1', content: '{"a":1}' },
+      { role: 'tool', toolCallId: 'c2', name: 't2', content: '{"b":2}' },
+    ])
+    expect(complete).toHaveLength(3)
+    expect(complete[2].role).toBe('tool')
+    if (complete[2].role === 'tool') {
+      expect(complete[2].content).toHaveLength(2)
+    }
+
+    // Direct toAiSdkMessages fills missing tc-2 when only tc-1 arrived
+    const partialAi = toAiSdkMessages([
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: null,
+        toolCalls: [
+          { id: 'c1', type: 'function', function: { name: 't1', arguments: '{}' } },
+          { id: 'c2', type: 'function', function: { name: 't2', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', toolCallId: 'c1', name: 't1', content: '{"a":1}' },
+    ])
+    expect(partialAi).toHaveLength(3)
+    if (partialAi[2].role === 'tool') {
+      expect(
+        partialAi[2].content.map((p) => (p.type === 'tool-result' ? p.toolCallId : ''))
+      ).toEqual(['c1', 'c2'])
+    }
+  })
+
+  it('enables text selection styles and renders copy buttons for user messages and agent final replies only', async () => {
+    const messages: AgentSessionMessage[] = [
+      { id: 'u1', role: 'user', content: '请总结当前进度', createdAt: 1000 },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { kind: 'thought', id: 'th1', text: '先思考一下步骤' },
+          { kind: 'text', id: 'mid1', text: '我先查一下日志。' },
+          {
+            kind: 'tool-call',
+            toolCall: {
+              id: 'tc1',
+              name: 'read_file',
+              source: 'builtin',
+              risk: 'read',
+              args: { filePath: 'README.md' },
+              result: { ok: true },
+              status: 'ok',
+            },
+          },
+          { kind: 'text', id: 'fin1', text: '第一段最终结论' },
+          { kind: 'text', id: 'fin2', text: '第二段最终建议' },
+        ],
+        createdAt: 2000,
+      },
+      { id: 'u2', role: 'user', content: '只思考不回复', createdAt: 3000 },
+      {
+        id: 'a2',
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { kind: 'thought', id: 'th2', text: '正在分析' },
+          {
+            kind: 'tool-call',
+            toolCall: {
+              id: 'tc2',
+              name: 'shell',
+              source: 'acp',
+              risk: 'mutate',
+              args: { command: 'ls' },
+              status: 'ok',
+            },
+          },
+        ],
+        createdAt: 4000,
+      },
+    ]
+
+    const turns = buildConversationTurns(messages)
+    expect(turns).toHaveLength(2)
+    expect(turns[0].entryKind).toBe('turn')
+    expect(turns[1].entryKind).toBe('turn')
+    if (turns[0].entryKind === 'turn') {
+      expect(turns[0].workBlocks.map((b) => b.kind)).toEqual(['thought', 'text', 'tool-call'])
+      expect(turns[0].finalReplyBlocks.map((b) => b.text)).toEqual(['第一段最终结论', '第二段最终建议'])
+      expect(turns[0].copyText).toBe('第一段最终结论\n\n第二段最终建议')
+    }
+    if (turns[1].entryKind === 'turn') {
+      expect(turns[1].finalReplyBlocks).toEqual([])
+      expect(turns[1].copyText).toBe('')
+    }
+
+    const streamModulePath: string = '../packages/builtin-plugins/src/plugin-agent/ConversationStream'
+    const { ConversationStream } = (await import(streamModulePath)) as {
+      ConversationStream: React.FC<{
+        messages: readonly AgentSessionMessage[]
+        draft: null
+        starterPrompts: readonly string[]
+        onSelectStarterPrompt: (prompt: string) => void
+        errorBanner: null
+        onFallbackToBuiltin: () => void
+        scrollEndRef: React.RefObject<HTMLDivElement | null>
+      }>
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(ConversationStream, {
+        messages,
+        draft: null,
+        starterPrompts: [],
+        onSelectStarterPrompt: () => undefined,
+        errorBanner: null,
+        onFallbackToBuiltin: () => undefined,
+        scrollEndRef: { current: null },
+      })
+    )
+
+    expect(html).toContain('desk-user-bubble')
+    expect(html).toContain('desk-chat-selectable')
+    expect(html).toContain('select-text')
+    expect(html.match(/aria-label="复制用户消息"/g)).toHaveLength(2)
+    expect(html.match(/aria-label="复制最终回复"/g)).toHaveLength(1)
+
+    const cssPath = path.resolve(process.cwd(), 'packages/client-shell/src/styles.css')
+    const css = await fsp.readFile(cssPath, 'utf8')
+    const globalSelMatch = css.match(/::selection\s*\{[^}]*\}/)
+    expect(globalSelMatch).not.toBeNull()
+    expect(globalSelMatch?.[0]).not.toContain('var(--desk-accent)')
+    expect(css).toContain('.desk-user-bubble::selection')
+    expect(css).toContain('.desk-chat-selectable')
+    expect(css).toContain('user-select: text')
   })
 })

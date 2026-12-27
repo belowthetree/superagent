@@ -1,0 +1,189 @@
+import type { AgentSlashCommand } from '@superagent/shared'
+
+export const CLIENT_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
+  {
+    name: 'new',
+    aliases: ['clear'],
+    description: '新建会话（路由中重置当前路由会话）',
+    source: 'client',
+    kind: 'command',
+    execution: 'immediate',
+  },
+  {
+    name: 'compact',
+    description: '压缩较早对话为摘要检查点',
+    source: 'client',
+    kind: 'command',
+    execution: 'immediate',
+  },
+  {
+    name: 'memory',
+    description: '打开或收起长期记忆侧栏',
+    source: 'client',
+    kind: 'command',
+    execution: 'immediate',
+  },
+  {
+    name: 'tools',
+    description: '打开工具管控与外部 MCP 设置',
+    source: 'client',
+    kind: 'command',
+    execution: 'immediate',
+  },
+  {
+    name: 'usage',
+    description: '打开使用情况与配额监控',
+    source: 'client',
+    kind: 'command',
+    execution: 'immediate',
+  },
+  {
+    name: 'settings',
+    description: '打开独立智体设置窗口',
+    source: 'client',
+    kind: 'command',
+    execution: 'immediate',
+  },
+  {
+    name: 'policy',
+    argumentHint: '<strict|balanced|trusted>',
+    description: '切换工具审批策略',
+    source: 'client',
+    kind: 'command',
+    execution: 'insert',
+  },
+  {
+    name: 'help',
+    description: '显示所有可用斜杠指令',
+    source: 'client',
+    kind: 'command',
+    execution: 'immediate',
+  },
+]
+
+export interface SlashCommandQuery {
+  query: string
+  start: number
+  end: number
+}
+
+export function mergeAvailableSlashCommands(
+  providerCommands: readonly AgentSlashCommand[],
+  clientCommands: readonly AgentSlashCommand[] = CLIENT_SLASH_COMMANDS
+): AgentSlashCommand[] {
+  const out: AgentSlashCommand[] = []
+  const seen = new Set<string>()
+  for (const cmd of clientCommands) {
+    out.push(cmd)
+    seen.add(cmd.name.toLowerCase())
+    for (const alias of cmd.aliases ?? []) {
+      seen.add(alias.toLowerCase())
+    }
+  }
+  for (const cmd of providerCommands) {
+    const key = cmd.name.trim().toLowerCase()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push(cmd)
+  }
+  return out
+}
+
+/**
+ * 仅在输入开头键入 `/xxx`（且不含换行）时触发斜杠命令补全菜单。
+ */
+export function detectSlashCommandQuery(
+  text: string,
+  cursorPos: number = text.length
+): SlashCommandQuery | null {
+  const clamped = Math.max(0, Math.min(text.length, cursorPos))
+  const before = text.slice(0, clamped)
+  if (!before.startsWith('/')) return null
+  if (/\s/.test(before)) return null
+  return {
+    query: before.slice(1),
+    start: 0,
+    end: clamped,
+  }
+}
+
+export function filterSlashCommands(
+  commands: readonly AgentSlashCommand[],
+  query: string
+): AgentSlashCommand[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return commands.slice()
+  const prefixMatches: AgentSlashCommand[] = []
+  const fuzzyMatches: AgentSlashCommand[] = []
+  for (const cmd of commands) {
+    const names = [cmd.name, ...(cmd.aliases ?? [])].map((n) => n.toLowerCase())
+    if (names.some((n) => n.startsWith(q))) {
+      prefixMatches.push(cmd)
+    } else if (
+      names.some((n) => n.includes(q)) ||
+      cmd.description.toLowerCase().includes(q)
+    ) {
+      fuzzyMatches.push(cmd)
+    }
+  }
+  return [...prefixMatches, ...fuzzyMatches]
+}
+
+export function resolveDirectClientSlashCommand(
+  text: string
+): { command: AgentSlashCommand; arg: string } | null {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('/')) return null
+  const rest = trimmed.slice(1)
+  if (!rest) return null
+  const spaceIdx = rest.search(/\s/)
+  const name = (spaceIdx >= 0 ? rest.slice(0, spaceIdx) : rest).toLowerCase()
+  const arg = spaceIdx >= 0 ? rest.slice(spaceIdx).trim() : ''
+  const matched = CLIENT_SLASH_COMMANDS.find(
+    (c) =>
+      c.name.toLowerCase() === name ||
+      (c.aliases ?? []).some((a) => a.toLowerCase() === name)
+  )
+  if (!matched) return null
+  return { command: matched, arg }
+}
+
+export function applySlashCommandSelection(
+  text: string,
+  query: SlashCommandQuery,
+  cmd: AgentSlashCommand
+): string {
+  const tail = text.slice(query.end)
+  const suffix = tail.startsWith(' ') ? '' : ' '
+  return `/${cmd.name}${suffix}${tail}`
+}
+
+export type SlashNewTarget =
+  | { kind: 'router'; routerId: string }
+  | { kind: 'worker'; workspaceId?: string }
+
+export function resolveSlashNewTarget(input: {
+  activeSession?: {
+    sessionKind?: 'worker' | 'router'
+    routerId?: string
+    workspaceId?: string
+  } | null
+  isSearchRole: boolean
+  configuredSearchRouterId?: string
+  defaultSearchRouterId: string
+}): SlashNewTarget {
+  const { activeSession, isSearchRole, configuredSearchRouterId, defaultSearchRouterId } = input
+  if (activeSession?.sessionKind === 'router' && activeSession.routerId) {
+    return { kind: 'router', routerId: activeSession.routerId }
+  }
+  if (isSearchRole) {
+    const rawRouterId = configuredSearchRouterId
+    const routerId = rawRouterId === undefined ? defaultSearchRouterId : rawRouterId.trim()
+    if (routerId) {
+      return { kind: 'router', routerId }
+    }
+  }
+  return activeSession?.workspaceId
+    ? { kind: 'worker', workspaceId: activeSession.workspaceId }
+    : { kind: 'worker' }
+}

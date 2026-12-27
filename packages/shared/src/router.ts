@@ -571,7 +571,7 @@ export const RouterRuntimeConfigSchema = z.object({
   providerKind: z.enum(['llm', 'acp']).optional(),
   providerId: z.string().trim().min(1).optional(),
   modelId: z.string().trim().min(1).optional(),
-  reasoningEffort: z.string().trim().min(1).optional(),
+  reasoningEffort: z.string().trim().optional(),
 })
 
 export const RouterAgentConfigInputSchema = z.object({

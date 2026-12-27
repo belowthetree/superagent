@@ -1,9 +1,13 @@
+import crypto from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import {
   ClientApp,
   PROTOCOL_VERSION,
   ndJsonStream,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   type InitializeResponse,
   type NewSessionResponse,
   type PromptResponse,
@@ -17,6 +21,9 @@ import {
   type AgentApprovalDecision,
   type AgentEvent,
   type AgentExternalRuntimeConfig,
+  type AgentQuestionField,
+  type AgentQuestionResponse,
+  type AgentSlashCommand,
   type AgentToolCallRecord,
   type ProviderModelOption,
   type ProviderModelsResponse,
@@ -30,6 +37,7 @@ import type {
 } from '@superagent/host-kernel'
 import { HOST_MCP_SERVER_NAME } from './loopback-mcp'
 import { deriveToolCallMeta } from './conversation-model'
+import { buildToolCallDetail, extractPlanSteps } from './tool-detail-parser'
 
 interface AcpToolSnapshot {
   toolCallId: string
@@ -44,11 +52,124 @@ interface AcpToolSnapshot {
 }
 
 function riskFromToolKind(kind: ToolCallKind): ToolRiskLevel {
-  if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
+  if (
+    kind === 'read' ||
+    kind === 'search' ||
+    kind === 'fetch' ||
+    kind === 'think' ||
+    kind === 'todo' ||
+    kind === 'plan'
+  ) {
     return 'read'
   }
   if (kind === 'delete') return 'dangerous'
   return 'mutate'
+}
+
+const ACP_CLIENT_CAPABILITIES = {
+  fs: { readTextFile: false, writeTextFile: false },
+  terminal: true,
+  elicitation: { form: {} },
+}
+
+const ACP_TERMINAL_MAX_OUTPUT_BYTES = 256 * 1024
+
+interface AcpTerminalEntry {
+  id: string
+  child: ChildProcessWithoutNullStreams | ReturnType<typeof spawn>
+  output: string
+  truncated: boolean
+  outputByteLimit: number
+  running: boolean
+  exitStatus: { exitCode?: number | null; signal?: string | null } | null
+  waitForExit: Promise<{ exitCode?: number | null; signal?: string | null }>
+}
+
+function killProcessTree(pid: number | undefined, proc: { kill: () => boolean }): void {
+  if (process.platform === 'win32' && pid) {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      })
+      killer.on('error', () => undefined)
+    } catch {
+      // 忽略进程树终止失败
+    }
+    return
+  }
+  try {
+    proc.kill()
+  } catch {
+    // 忽略进程已退出的情况
+  }
+}
+
+function appendTerminalChunk(entry: AcpTerminalEntry, text: string): void {
+  if (!text) return
+  entry.output += text
+  const byteLen = Buffer.byteLength(entry.output, 'utf8')
+  if (byteLen > entry.outputByteLimit) {
+    entry.truncated = true
+    const buf = Buffer.from(entry.output, 'utf8')
+    let start = Math.max(0, buf.byteLength - entry.outputByteLimit)
+    while (start < buf.byteLength && (buf[start] & 0xc0) === 0x80) start += 1
+    entry.output = buf.subarray(start).toString('utf8')
+  }
+}
+
+function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionField[] {
+  const fields: AgentQuestionField[] = []
+  const raw = req as { requestedSchema?: { properties?: Record<string, unknown>; required?: unknown } }
+  const props = raw.requestedSchema?.properties
+  const requiredSet = new Set<string>(
+    Array.isArray(raw.requestedSchema?.required)
+      ? raw.requestedSchema.required.filter((k): k is string => typeof k === 'string')
+      : []
+  )
+  if (!props || typeof props !== 'object') return fields
+  for (const [key, specRaw] of Object.entries(props)) {
+    if (!specRaw || typeof specRaw !== 'object') continue
+    const spec = specRaw as {
+      type?: string
+      title?: string
+      description?: string
+      enum?: unknown[]
+      oneOf?: Array<{ const?: unknown; title?: string }>
+      default?: unknown
+    }
+    let type: AgentQuestionField['type'] = 'string'
+    let options: AgentQuestionField['options']
+    if (Array.isArray(spec.oneOf) && spec.oneOf.length > 0) {
+      type = 'select'
+      options = spec.oneOf
+        .filter((o) => typeof o?.const === 'string')
+        .map((o) => ({ value: String(o.const), label: o.title || String(o.const) }))
+    } else if (Array.isArray(spec.enum) && spec.enum.length > 0) {
+      type = 'select'
+      options = spec.enum.map((v) => ({ value: String(v), label: String(v) }))
+    } else if (spec.type === 'boolean') {
+      type = 'boolean'
+    } else if (spec.type === 'number' || spec.type === 'integer') {
+      type = 'number'
+    }
+    const defaultValue =
+      typeof spec.default === 'string' ||
+      typeof spec.default === 'number' ||
+      typeof spec.default === 'boolean'
+        ? spec.default
+        : undefined
+    fields.push({
+      key,
+      label: spec.title || key,
+      ...(spec.description ? { description: spec.description } : {}),
+      type,
+      required: requiredSet.has(key),
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+      ...(options ? { options } : {}),
+    })
+  }
+  return fields
 }
 
 function isEmptyRecord(val: unknown): boolean {
@@ -65,11 +186,15 @@ export interface AcpConnectionLike {
   request<T = unknown>(method: string, params: unknown): Promise<T>
   notify(method: string, params: unknown): Promise<void>
   close(): void
+  getStderrTail?(): string
+  getTerminalOutput?(terminalId: string): { output: string; exitCode?: number | null } | undefined
+  onExit?(listener: (code: number | null, signal: NodeJS.Signals | null) => void): void
 }
 
 export interface AcpHandlers {
   onSessionUpdate: (notification: SessionNotification) => void
   onPermissionRequest: (req: RequestPermissionRequest) => Promise<RequestPermissionResponse>
+  onElicitationRequest?: (req: CreateElicitationRequest) => Promise<CreateElicitationResponse>
 }
 
 export type AcpConnectionFactory = (
@@ -88,10 +213,22 @@ export type AcpPermissionBridge = (params: {
   summary: string
 }) => Promise<AgentApprovalDecision | 'cancelled'>
 
+export type AcpQuestionBridge = (params: {
+  runtimeId: string
+  sessionId: string
+  runId: string
+  message: string
+  mode?: 'form' | 'url'
+  url?: string
+  fields: AgentQuestionField[]
+}) => Promise<AgentQuestionResponse>
+
 function extractChunkText(content: unknown): string {
   if (!content || typeof content !== 'object') return ''
-  const block = content as { type?: string; text?: string }
-  return block.type === 'text' && typeof block.text === 'string' ? block.text : ''
+  const block = content as { type?: string; text?: string; mimeType?: string }
+  if (block.type === 'text' && typeof block.text === 'string') return block.text
+  if (block.type === 'image') return `[图片: ${block.mimeType || 'image'}]`
+  return ''
 }
 
 function summarizeToolContent(content: unknown): string {
@@ -99,15 +236,50 @@ function summarizeToolContent(content: unknown): string {
   const lines: string[] = []
   for (const item of content) {
     if (!item || typeof item !== 'object') continue
-    const rec = item as { type?: string; content?: { type?: string; text?: string }; path?: string }
+    const rec = item as {
+      type?: string
+      content?: { type?: string; text?: string; mimeType?: string }
+      path?: string
+    }
     if (rec.type === 'content' && rec.content?.type === 'text' && rec.content.text) {
       lines.push(rec.content.text)
+    } else if (rec.type === 'content' && rec.content?.type === 'image') {
+      lines.push(`[图片: ${rec.content.mimeType || 'image'}]`)
     } else if (rec.type === 'diff' && rec.path) {
       lines.push(`diff: ${rec.path}`)
     }
   }
   return lines.join('\n')
 }
+
+function resolveAbsoluteCwd(rawCwd?: string): string {
+  const expanded = rawCwd?.trim() ? expandEnvPlaceholders(rawCwd.trim(), process.env) : process.cwd()
+  return path.resolve(expanded)
+}
+
+function supportsSessionCloseCap(init: InitializeResponse | null | undefined): boolean {
+  const caps = init?.agentCapabilities as
+    | {
+        sessionCapabilities?: { close?: unknown }
+        session_capabilities?: { close?: unknown }
+      }
+    | undefined
+  const sessCaps = caps?.sessionCapabilities ?? caps?.session_capabilities
+  return Boolean(sessCaps && sessCaps.close !== undefined && sessCaps.close !== null)
+}
+
+function attachStderrDetail(err: unknown, conn: AcpConnectionLike | null | undefined): Error {
+  const baseMsg = err instanceof Error ? err.message : String(err)
+  const tail = conn?.getStderrTail?.()?.trim()
+  if (!tail || baseMsg.includes(tail)) {
+    return err instanceof Error ? err : new Error(baseMsg)
+  }
+  const clipped = tail.length > 480 ? `…${tail.slice(-480)}` : tail
+  return new Error(`${baseMsg}（stderr: ${clipped}）`)
+}
+
+const ACP_HANDSHAKE_TIMEOUT_MS = 35_000
+const ACP_CLOSE_EOF_GRACE_MS = 2_000
 
 async function defaultAcpConnectionFactory(
   _runtimeId: string,
@@ -125,7 +297,7 @@ async function defaultAcpConnectionFactory(
   for (const [k, v] of Object.entries(config.env ?? {})) {
     env[k] = expandEnvPlaceholders(v, process.env)
   }
-  const cwd = config.cwd ? expandEnvPlaceholders(config.cwd, process.env) : process.cwd()
+  const cwd = resolveAbsoluteCwd(config.cwd)
 
   const proc: ChildProcessWithoutNullStreams = spawn(config.command.trim(), expandedArgs, {
     cwd,
@@ -135,10 +307,45 @@ async function defaultAcpConnectionFactory(
     windowsHide: true,
   })
 
-  // 防止未处理的流错误导致主进程崩溃
+  const terminals = new Map<string, AcpTerminalEntry>()
+  const cleanupTerminals = () => {
+    for (const entry of terminals.values()) {
+      if (entry.running) {
+        entry.running = false
+        killProcessTree(entry.child.pid, entry.child)
+      }
+    }
+    terminals.clear()
+  }
+
+  let stderrTail = ''
+  let exited = false
+  let forceKillTimer: NodeJS.Timeout | null = null
+  const exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = []
+
+  // 防止未处理的流错误导致主进程崩溃，同时保留 stderr 尾部用于诊断
   proc.stdin.on('error', () => undefined)
   proc.stdout.on('error', () => undefined)
-  proc.stderr.on('data', () => undefined)
+  proc.stderr.on('error', () => undefined)
+  proc.stderr.on('data', (chunk: Buffer | string) => {
+    const text = String(chunk)
+    stderrTail = (stderrTail + text).slice(-2048)
+  })
+  proc.once('exit', (code, signal) => {
+    exited = true
+    if (forceKillTimer) {
+      clearTimeout(forceKillTimer)
+      forceKillTimer = null
+    }
+    cleanupTerminals()
+    for (const listener of exitListeners) {
+      try {
+        listener(code, signal)
+      } catch {
+        // 忽略监听器异常
+      }
+    }
+  })
 
   const stream = ndJsonStream(
     Writable.toWeb(proc.stdin) as WritableStream<Uint8Array>,
@@ -152,6 +359,103 @@ async function defaultAcpConnectionFactory(
     .onRequest('session/request_permission', async (ctx) => {
       return handlers.onPermissionRequest(ctx.params)
     })
+    .onRequest('terminal/create', async (ctx) => {
+      const p = ctx.params
+      const termId = `term-${crypto.randomBytes(6).toString('hex')}`
+      const termEnv: Record<string, string> = { ...env }
+      if (Array.isArray(p.env)) {
+        for (const item of p.env) {
+          if (item?.name) termEnv[item.name] = item.value ?? ''
+        }
+      }
+      const termCwd = p.cwd?.trim() ? resolveAbsoluteCwd(p.cwd) : cwd
+      const args = Array.isArray(p.args) ? p.args : []
+      const child = spawn(p.command, args, {
+        cwd: termCwd,
+        env: termEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: args.length === 0 || process.platform === 'win32',
+        windowsHide: true,
+      })
+      const outputByteLimit =
+        typeof p.outputByteLimit === 'number' && Number.isFinite(p.outputByteLimit) && p.outputByteLimit > 0
+          ? Math.min(ACP_TERMINAL_MAX_OUTPUT_BYTES, Math.floor(p.outputByteLimit))
+          : ACP_TERMINAL_MAX_OUTPUT_BYTES
+      let resolveExit!: (st: { exitCode?: number | null; signal?: string | null }) => void
+      const waitForExit = new Promise<{ exitCode?: number | null; signal?: string | null }>((resolve) => {
+        resolveExit = resolve
+      })
+      const entry: AcpTerminalEntry = {
+        id: termId,
+        child,
+        output: '',
+        truncated: false,
+        outputByteLimit,
+        running: true,
+        exitStatus: null,
+        waitForExit,
+      }
+      child.stdout?.on('data', (chunk: Buffer | string) => appendTerminalChunk(entry, String(chunk)))
+      child.stderr?.on('data', (chunk: Buffer | string) => appendTerminalChunk(entry, String(chunk)))
+      child.once('error', (err) => {
+        appendTerminalChunk(entry, `${err.message}\n`)
+        if (child.pid === undefined) {
+          entry.running = false
+          const st = { exitCode: -1, signal: null }
+          entry.exitStatus = st
+          resolveExit(st)
+        }
+      })
+      child.once('exit', (code, signal) => {
+        entry.running = false
+        const st = { exitCode: code, signal }
+        entry.exitStatus = st
+        resolveExit(st)
+      })
+      terminals.set(termId, entry)
+      return { terminalId: termId }
+    })
+    .onRequest('terminal/output', async (ctx) => {
+      const entry = terminals.get(ctx.params.terminalId)
+      if (!entry) {
+        return { output: '', truncated: false }
+      }
+      return {
+        output: entry.output,
+        truncated: entry.truncated,
+        ...(entry.exitStatus ? { exitStatus: entry.exitStatus } : {}),
+      }
+    })
+    .onRequest('terminal/wait_for_exit', async (ctx) => {
+      const entry = terminals.get(ctx.params.terminalId)
+      if (!entry) return { exitCode: null, signal: null }
+      return entry.waitForExit
+    })
+    .onRequest('terminal/kill', async (ctx) => {
+      const entry = terminals.get(ctx.params.terminalId)
+      if (entry && entry.running) {
+        entry.running = false
+        killProcessTree(entry.child.pid, entry.child)
+      }
+      return {}
+    })
+    .onRequest('terminal/release', async (ctx) => {
+      const entry = terminals.get(ctx.params.terminalId)
+      if (entry) {
+        if (entry.running) {
+          entry.running = false
+          killProcessTree(entry.child.pid, entry.child)
+        }
+        terminals.delete(ctx.params.terminalId)
+      }
+      return {}
+    })
+    .onRequest('elicitation/create', async (ctx) => {
+      if (!handlers.onElicitationRequest) {
+        return { action: 'decline' }
+      }
+      return handlers.onElicitationRequest(ctx.params)
+    })
 
   const conn = app.connect(stream)
 
@@ -163,18 +467,40 @@ async function defaultAcpConnectionFactory(
     notify(method: string, params: unknown): Promise<void> {
       return conn.agent.notify(method as never, params as never)
     },
+    getStderrTail(): string {
+      return stderrTail.replace(/\s+/g, ' ').trim()
+    },
+    getTerminalOutput(terminalId: string) {
+      const entry = terminals.get(terminalId)
+      if (!entry) return undefined
+      return {
+        output: entry.output,
+        exitCode: entry.exitStatus?.exitCode ?? null,
+      }
+    },
+    onExit(listener) {
+      if (exited) return
+      exitListeners.push(listener)
+    },
     close() {
+      cleanupTerminals()
       try {
         conn.close()
       } catch {
         // 忽略关闭时的竞态错误
       }
-      if (!proc.killed) {
-        try {
-          proc.kill()
-        } catch {
-          // 忽略进程已退出的情况
-        }
+      try {
+        proc.stdin.end()
+      } catch {
+        // 忽略 stdin 已关闭
+      }
+      if (!exited && !proc.killed && !forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          forceKillTimer = null
+          if (exited || proc.killed) return
+          killProcessTree(proc.pid, proc)
+        }, ACP_CLOSE_EOF_GRACE_MS)
+        forceKillTimer.unref?.()
       }
     },
   }
@@ -187,6 +513,7 @@ const FALLBACK_ACP_MODELS: ProviderModelOption[] = [
 function extractAcpConfigOptions(resp: unknown): {
   models: ProviderModelOption[]
   modelConfigId: string
+  currentModel?: string
   reasoningOptions: ReasoningOptionItem[]
   reasoningConfigId: string
   currentReasoning?: string
@@ -194,6 +521,7 @@ function extractAcpConfigOptions(resp: unknown): {
   const models: ProviderModelOption[] = []
   const seenModels = new Set<string>()
   let modelConfigId = 'model'
+  let currentModel: string | undefined
 
   const reasoningOptions: ReasoningOptionItem[] = []
   const seenReasoning = new Set<string>()
@@ -218,7 +546,10 @@ function extractAcpConfigOptions(resp: unknown): {
     seenReasoning.add(trimmed)
     reasoningOptions.push({
       id: trimmed,
-      label: typeof label === 'string' && label.trim() ? label.trim() : trimmed || '默认',
+      label:
+        typeof label === 'string' && label.trim()
+          ? label.trim()
+          : trimmed || '默认（跟随提供方）',
       ...(typeof desc === 'string' && desc.trim() ? { desc: desc.trim() } : {}),
     })
   }
@@ -233,6 +564,7 @@ function extractAcpConfigOptions(resp: unknown): {
         options?: Array<Record<string, unknown>>
       }>
       models?: {
+        currentModelId?: string
         availableModels?: Array<{ modelId?: string; id?: string; name?: string }>
       }
     }
@@ -250,12 +582,36 @@ function extractAcpConfigOptions(resp: unknown): {
 
         if (isModelOpt) {
           modelConfigId = opt.id || opt.configId || 'model'
+          if (typeof opt.currentValue === 'string' && opt.currentValue.trim()) {
+            currentModel = opt.currentValue.trim()
+          }
           if (Array.isArray(opt.options)) {
+            const nonEmptyGroupCount = opt.options.filter(
+              (entry) =>
+                entry &&
+                typeof entry === 'object' &&
+                Array.isArray(entry.options) &&
+                entry.options.length > 0
+            ).length
             for (const entry of opt.options) {
               if (!entry || typeof entry !== 'object') continue
               if (Array.isArray(entry.options)) {
+                const groupName =
+                  typeof entry.name === 'string' && entry.name.trim()
+                    ? entry.name.trim()
+                    : undefined
                 for (const sub of entry.options as Array<{ value?: string; name?: string }>) {
-                  pushModel(sub?.value, sub?.name)
+                  const subName =
+                    typeof sub?.name === 'string' && sub.name.trim()
+                      ? sub.name.trim()
+                      : typeof sub?.value === 'string'
+                        ? sub.value.trim()
+                        : undefined
+                  const label =
+                    nonEmptyGroupCount > 1 && groupName && subName
+                      ? `${groupName} · ${subName}`
+                      : subName
+                  pushModel(sub?.value, label)
                 }
               } else {
                 pushModel(entry.value, entry.name)
@@ -288,6 +644,9 @@ function extractAcpConfigOptions(resp: unknown): {
     }
 
     if (Array.isArray(rec.models?.availableModels)) {
+      if (!currentModel && typeof rec.models.currentModelId === 'string' && rec.models.currentModelId.trim()) {
+        currentModel = rec.models.currentModelId.trim()
+      }
       for (const item of rec.models.availableModels) {
         pushModel(item?.modelId ?? item?.id, item?.name)
       }
@@ -297,6 +656,7 @@ function extractAcpConfigOptions(resp: unknown): {
   return {
     models,
     modelConfigId,
+    ...(currentModel !== undefined ? { currentModel } : {}),
     reasoningOptions,
     reasoningConfigId,
     currentReasoning,
@@ -334,6 +694,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
 
   private readonly config: AgentExternalRuntimeConfig
   private readonly permissionBridge?: AcpPermissionBridge
+  private readonly questionBridge?: AcpQuestionBridge
   private readonly connectionFactory: AcpConnectionFactory
   private readonly sessionMap = new Map<string, string>() // localSessionId -> acpSessionId
   private readonly activeRunByAcpSession = new Map<
@@ -342,10 +703,12 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   >()
   private readonly activeSessionByRun = new Map<string, string>() // runId -> acpSessionId
   private readonly toolSnapshots = new Map<string, AcpToolSnapshot>() // `${acpSessionId}:${toolCallId}` -> snapshot
+  private readonly lastAppliedReasoningBySession = new Map<string, string>() // acpSessionId -> last explicit reasoning value
   private conn: AcpConnectionLike | null = null
   private initInfo: InitializeResponse | null = null
   private connectPromise: Promise<AcpConnectionLike> | null = null
   private cachedModels: ProviderModelOption[] | null = null
+  private cachedCurrentModel: string | undefined = undefined
   private cachedModelConfigId = 'model'
   private cachedReasoningOptions: ReasoningOptionItem[] | null = null
   private cachedReasoningConfigId = 'reasoning_effort'
@@ -354,18 +717,25 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private cachedAppliedModelId: string | undefined = undefined
   /** 智能体是否上报过 `configOptions`（若无则模型列表不随 modelId 切换，可直接复用缓存）。 */
   private supportsConfigOptions = false
+  private cachedSlashCommands: AgentSlashCommand[] = []
 
   constructor(opts: {
     id: string
     config: AgentExternalRuntimeConfig
     permissionBridge?: AcpPermissionBridge
+    questionBridge?: AcpQuestionBridge
     connectionFactory?: AcpConnectionFactory
   }) {
     this.id = opts.id
     this.config = opts.config
     this.label = opts.config.label?.trim() || `${opts.id} (ACP)`
     this.permissionBridge = opts.permissionBridge
+    this.questionBridge = opts.questionBridge
     this.connectionFactory = opts.connectionFactory ?? defaultAcpConnectionFactory
+  }
+
+  listSlashCommands(): AgentSlashCommand[] {
+    return this.cachedSlashCommands.slice()
   }
 
   getConfig(): AgentExternalRuntimeConfig {
@@ -392,6 +762,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     if (extracted.models.length > 0) {
       this.cachedModels = extracted.models
       this.cachedModelConfigId = extracted.modelConfigId
+    }
+    if (extracted.currentModel !== undefined) {
+      this.cachedCurrentModel = extracted.currentModel
     }
     const rec = resp as { configOptions?: unknown } | null
     if (rec && Array.isArray(rec.configOptions)) {
@@ -471,6 +844,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           title: snapshot.title,
           locations: snapshot.locations,
         })
+        const detail = this.resolveSnapshotDetail(snapshot, meta.kind)
         const tc: AgentToolCallRecord = {
           id: snapshot.toolCallId,
           name: snapshot.name,
@@ -479,6 +853,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           kind: meta.kind,
           ...(snapshot.title ? { title: snapshot.title } : {}),
           ...(meta.summary ? { summary: meta.summary } : {}),
+          ...(detail ? { detail } : {}),
+          ...(snapshot.locations?.length ? { locations: snapshot.locations } : {}),
           args: snapshot.rawInput ?? (snapshot.title ? { title: snapshot.title } : {}),
           status: 'running',
         }
@@ -504,7 +880,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             update.title ||
             update.kind ||
             (Array.isArray(update.locations) && update.locations.length > 0) ||
-            (update.rawInput !== undefined && !isEmptyRecord(update.rawInput))
+            (update.rawInput !== undefined && !isEmptyRecord(update.rawInput)) ||
+            update.content !== undefined
         )
         const snapshot: AcpToolSnapshot = {
           toolCallId: update.toolCallId,
@@ -527,6 +904,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           title: snapshot.title,
           locations: snapshot.locations,
         })
+        const detail = this.resolveSnapshotDetail(snapshot, meta.kind)
         if (hasMetaUpdate) {
           active.emit({
             type: 'tool-call',
@@ -541,6 +919,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
               kind: meta.kind,
               ...(snapshot.title ? { title: snapshot.title } : {}),
               ...(meta.summary ? { summary: meta.summary } : {}),
+              ...(detail ? { detail } : {}),
+              ...(snapshot.locations?.length ? { locations: snapshot.locations } : {}),
               args: snapshot.rawInput ?? (snapshot.title ? { title: snapshot.title } : {}),
               status: 'running',
             },
@@ -564,6 +944,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             ok: status === 'completed',
             result: status === 'completed' ? (snapshot.rawOutput ?? (fullSummary || undefined)) : undefined,
             error: status === 'failed' ? (fullSummary || 'ACP 工具执行失败') : undefined,
+            ...(detail ? { detail } : {}),
             durationMs,
             ts,
           })
@@ -580,9 +961,144 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         }
         break
       }
+      case 'plan': {
+        const steps = extractPlanSteps(update)
+        if (steps.length > 0) {
+          active.emit({
+            type: 'tool-call',
+            sessionId: active.localSessionId,
+            runId: active.runId,
+            step: 1,
+            toolCall: {
+              id: `acp-plan-${active.runId}`,
+              name: 'plan',
+              source: 'acp',
+              risk: 'read',
+              kind: 'plan',
+              title: '执行计划',
+              detail: { type: 'plan', steps },
+              args: { entries: steps },
+              status: steps.every((s) => s.status === 'completed') ? 'ok' : 'running',
+            },
+            ts,
+          })
+        }
+        break
+      }
+      case 'usage_update': {
+        const u = update as unknown as {
+          used?: number
+          size?: number
+          cost?: { amount?: number } | null
+          inputTokens?: number
+          outputTokens?: number
+          cachedReadTokens?: number
+        }
+        active.emit({
+          type: 'usage-updated',
+          sessionId: active.localSessionId,
+          runId: active.runId,
+          runtimeId: this.id,
+          usage: {
+            ...(typeof u.used === 'number' ? { contextUsedTokens: u.used } : {}),
+            ...(typeof u.size === 'number' ? { contextMaxTokens: u.size } : {}),
+            ...(typeof u.cost?.amount === 'number' ? { costUsd: u.cost.amount } : {}),
+            ...(typeof u.inputTokens === 'number' ? { inputTokens: u.inputTokens } : {}),
+            ...(typeof u.outputTokens === 'number' ? { outputTokens: u.outputTokens } : {}),
+            ...(typeof u.cachedReadTokens === 'number' ? { cachedInputTokens: u.cachedReadTokens } : {}),
+            updatedAt: ts,
+          },
+          ts,
+        })
+        break
+      }
+      case 'available_commands_update': {
+        const rawCmds = Array.isArray(update.availableCommands) ? update.availableCommands : []
+        const parsed: AgentSlashCommand[] = rawCmds
+          .filter((c) => typeof c?.name === 'string' && c.name.trim().length > 0)
+          .map((c) => ({
+            name: c.name.trim(),
+            description: c.description || '',
+            argumentHint: c.input?.hint || '',
+            source: 'provider',
+            kind: 'command',
+            execution: 'insert',
+          }))
+        this.cachedSlashCommands = parsed
+        active.emit({
+          type: 'commands-updated',
+          runtimeId: this.id,
+          sessionId: active.localSessionId,
+          runId: active.runId,
+          commands: parsed,
+          ts,
+        })
+        break
+      }
       default:
         break
     }
+  }
+
+  private resolveSnapshotDetail(snapshot: AcpToolSnapshot, kind: ToolCallKind) {
+    let detail = buildToolCallDetail({
+      name: snapshot.name,
+      kind,
+      args: snapshot.rawInput,
+      result: snapshot.rawOutput,
+      content: snapshot.content,
+      locations: snapshot.locations,
+    })
+    if (Array.isArray(snapshot.content) && this.conn?.getTerminalOutput) {
+      for (const item of snapshot.content) {
+        if (item && typeof item === 'object' && (item as { type?: string }).type === 'terminal') {
+          const termId = (item as { terminalId?: string }).terminalId
+          const termInfo = termId ? this.conn.getTerminalOutput(termId) : undefined
+          if (termInfo) {
+            detail = {
+              type: 'shell',
+              command:
+                detail?.type === 'shell'
+                  ? detail.command
+                  : snapshot.title || snapshot.name,
+              output: termInfo.output,
+              exitCode: termInfo.exitCode ?? null,
+            }
+            break
+          }
+        }
+      }
+    }
+    return detail
+  }
+
+  private async handleElicitationRequest(
+    req: CreateElicitationRequest
+  ): Promise<CreateElicitationResponse> {
+    const sessionId = (req as { sessionId?: string }).sessionId
+    const active = sessionId ? this.activeRunByAcpSession.get(sessionId) : undefined
+    if (!active || !this.questionBridge) {
+      return { action: 'decline' }
+    }
+    const mode = req.mode === 'url' ? 'url' : 'form'
+    const url = mode === 'url' ? (req as { url?: string }).url : undefined
+    const fields = mode === 'form' ? parseElicitationFields(req) : []
+    const answer = await this.questionBridge({
+      runtimeId: this.id,
+      sessionId: active.localSessionId,
+      runId: active.runId,
+      message: req.message || '智能体需要你的输入以继续执行',
+      mode,
+      url,
+      fields,
+    })
+    if (answer.action === 'accept') {
+      return {
+        action: 'accept',
+        ...(answer.content ? { content: answer.content } : {}),
+      }
+    }
+    return { action: answer.action }
   }
 
   private async handlePermissionRequest(
@@ -592,14 +1108,37 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     if (!active || !this.permissionBridge) {
       return { outcome: { outcome: 'cancelled' } }
     }
+    // dsh-acp 仅在 permission 请求中传 { toolCall: { toolCallId } }，需回查先期 tool_call 快照
+    const snap = this.toolSnapshots.get(`${req.sessionId}:${req.toolCall.toolCallId}`)
+    const toolName =
+      req.toolCall.name ||
+      req.toolCall.title ||
+      snap?.name ||
+      snap?.title ||
+      'acp.permission'
+    const rawInput =
+      req.toolCall.rawInput !== undefined && !isEmptyRecord(req.toolCall.rawInput)
+        ? req.toolCall.rawInput
+        : (snap?.rawInput ??
+            (req.toolCall.title || snap?.title
+              ? { title: req.toolCall.title || snap?.title }
+              : {}))
+    const meta = deriveToolCallMeta(toolName, rawInput, {
+      acpKind: req.toolCall.kind ?? snap?.kind,
+      title: req.toolCall.title || snap?.title,
+      locations: req.toolCall.locations ?? snap?.locations,
+    })
+    const summary = meta.summary
+      ? `${toolName}: ${meta.summary}`
+      : (req.toolCall.title || snap?.title || toolName)
     const decision = await this.permissionBridge({
       runtimeId: this.id,
       sessionId: active.localSessionId,
       runId: active.runId,
       toolCallId: req.toolCall.toolCallId,
-      toolName: req.toolCall.name || req.toolCall.title || 'acp.permission',
-      args: req.toolCall.rawInput ?? { title: req.toolCall.title },
-      summary: req.toolCall.title || req.toolCall.name || 'ACP 工具权限请求',
+      toolName,
+      args: rawInput,
+      summary,
     })
     if (decision === 'cancelled') {
       return { outcome: { outcome: 'cancelled' } }
@@ -631,21 +1170,31 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       const conn = await this.connectionFactory(this.id, this.config, {
         onSessionUpdate: (n) => this.handleSessionUpdate(n),
         onPermissionRequest: (r) => this.handlePermissionRequest(r),
+        onElicitationRequest: (r) => this.handleElicitationRequest(r),
+      })
+      conn.onExit?.(() => {
+        if (this.conn === conn) {
+          this.conn = null
+          this.initInfo = null
+          this.sessionMap.clear()
+          this.lastAppliedReasoningBySession.clear()
+        }
       })
       try {
         this.initInfo = await withTimeout(
           conn.request<InitializeResponse>('initialize', {
             protocolVersion: PROTOCOL_VERSION,
-            clientCapabilities: {},
+            clientCapabilities: ACP_CLIENT_CAPABILITIES,
           }),
-          25000,
+          ACP_HANDSHAKE_TIMEOUT_MS,
           `ACP initialize (${this.id})`
         )
         this.conn = conn
         return conn
       } catch (err) {
+        const detailed = attachStderrDetail(err, conn)
         conn.close()
-        throw err
+        throw detailed
       } finally {
         this.connectPromise = null
       }
@@ -675,9 +1224,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       const init = await withTimeout(
         probe.request<InitializeResponse>('initialize', {
           protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: {},
+          clientCapabilities: ACP_CLIENT_CAPABILITIES,
         }),
-        25000,
+        ACP_HANDSHAKE_TIMEOUT_MS,
         `ACP 握手 (${this.id})`
       )
       return {
@@ -687,9 +1236,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         protocolVersion: Number(init.protocolVersion),
       }
     } catch (err) {
+      const detailed = attachStderrDetail(err, probe)
       return {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: detailed.message,
       }
     } finally {
       probe?.close()
@@ -715,6 +1265,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       return {
         models: this.cachedModels!,
         source: 'acp',
+        ...(this.cachedCurrentModel !== undefined ? { currentModel: this.cachedCurrentModel } : {}),
         ...(this.cachedReasoningOptions && this.cachedReasoningOptions.length > 0
           ? {
               reasoningOptions: this.cachedReasoningOptions,
@@ -731,22 +1282,25 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       }
     }
 
-    const cwd = this.config.cwd ? expandEnvPlaceholders(this.config.cwd, process.env) : process.cwd()
+    const cwd = resolveAbsoluteCwd(this.config.cwd)
     let probe: AcpConnectionLike | null = null
+    let probeInit: InitializeResponse | null = null
+    let targetConn: AcpConnectionLike | null = null
+    let createdSessionId: string | undefined
     try {
-      const targetConn = this.conn
+      targetConn = this.conn
         ? this.conn
         : (probe = await this.connectionFactory(this.id, this.config, {
             onSessionUpdate: () => undefined,
             onPermissionRequest: async () => ({ outcome: { outcome: 'cancelled' } }),
           }))
       if (probe) {
-        await withTimeout(
+        probeInit = await withTimeout(
           probe.request<InitializeResponse>('initialize', {
             protocolVersion: PROTOCOL_VERSION,
-            clientCapabilities: {},
+            clientCapabilities: ACP_CLIENT_CAPABILITIES,
           }),
-          25000,
+          ACP_HANDSHAKE_TIMEOUT_MS,
           `ACP initialize (${this.id})`
         )
       }
@@ -755,11 +1309,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           cwd,
           mcpServers: [],
         }),
-        25000,
+        ACP_HANDSHAKE_TIMEOUT_MS,
         `ACP session/new (${this.id})`
       )
+      createdSessionId = created.sessionId
       const initial = this.rememberConfigOptions(created, undefined)
       let models = initial.models.length > 0 ? initial.models : (this.cachedModels ?? [])
+      let currentModel = initial.currentModel ?? this.cachedCurrentModel
       let reasoningOptions = initial.reasoningOptions
       let currentReasoning = initial.currentReasoning
       if (wantedModel && models.length > 0) {
@@ -769,12 +1325,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             configId: initial.modelConfigId,
             value: wantedModel,
           }),
-          25000,
+          ACP_HANDSHAKE_TIMEOUT_MS,
           `ACP session/set_config_option (${this.id})`
         ).catch(() => null)
         if (updated) {
           const after = this.rememberConfigOptions(updated, wantedModel)
           if (after.models.length > 0) models = after.models
+          if (after.currentModel !== undefined) currentModel = after.currentModel
           if (Array.isArray((updated as { configOptions?: unknown }).configOptions)) {
             reasoningOptions = after.reasoningOptions
             currentReasoning = after.currentReasoning
@@ -791,22 +1348,37 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       if (models.length > 0) {
         // 即使智能体仅返回旧版 models.availableModels 或 set_config_option 返回空，也记录已探测的模型避免重复拉起进程
         this.cachedAppliedModelId = wantedModel
-        return { models, source: 'acp', ...reasoning }
+        return {
+          models,
+          source: 'acp',
+          ...(currentModel !== undefined ? { currentModel } : {}),
+          ...reasoning,
+        }
       }
       return { models: FALLBACK_ACP_MODELS, source: 'catalog', ...reasoning }
     } catch (err) {
+      const detailed = attachStderrDetail(err, probe ?? targetConn)
       return {
         models: this.cachedModels && this.cachedModels.length > 0 ? this.cachedModels : FALLBACK_ACP_MODELS,
         source: this.cachedModels && this.cachedModels.length > 0 ? 'acp' : 'catalog',
+        ...(this.cachedCurrentModel !== undefined ? { currentModel: this.cachedCurrentModel } : {}),
         ...(this.cachedReasoningOptions && this.cachedReasoningOptions.length > 0
           ? {
               reasoningOptions: this.cachedReasoningOptions,
               currentReasoning: this.cachedCurrentReasoning,
             }
           : {}),
-        error: err instanceof Error ? err.message : String(err),
+        error: detailed.message,
       }
     } finally {
+      if (createdSessionId && targetConn) {
+        const canClose = supportsSessionCloseCap(probe ? probeInit : this.initInfo)
+        if (canClose) {
+          await targetConn
+            .request('session/close', { sessionId: createdSessionId })
+            .catch(() => undefined)
+        }
+      }
       probe?.close()
     }
   }
@@ -856,6 +1428,11 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     let acpSessionId: string | undefined
     let isNewSession = false
     let attachedHostMcp = false
+    let emittedText = false
+    const emitTracked = (ev: AgentEvent) => {
+      if (ev.type === 'text-delta' && ev.delta) emittedText = true
+      emit(ev)
+    }
     const onAbort = () => {
       if (acpSessionId && this.conn) {
         void this.conn.notify('session/cancel', { sessionId: acpSessionId }).catch(() => undefined)
@@ -866,7 +1443,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     try {
       const conn = await this.ensureConnection()
       if (signal.aborted) {
-        emit({
+        emitTracked({
           type: 'run-cancelled',
           sessionId: req.sessionId,
           runId: req.runId,
@@ -879,11 +1456,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       acpSessionId = this.sessionMap.get(req.sessionId)
       if (!acpSessionId) {
         isNewSession = true
-        const cwd = req.workspaceCwd?.trim()
-          ? expandEnvPlaceholders(req.workspaceCwd.trim(), process.env)
-          : this.config.cwd
-            ? expandEnvPlaceholders(this.config.cwd, process.env)
-            : process.cwd()
+        const cwd = resolveAbsoluteCwd(
+          req.workspaceCwd?.trim() ? req.workspaceCwd : this.config.cwd
+        )
         const effectiveMcpServers =
           this.supportsHttpMcp() && req.mcpServers?.length ? req.mcpServers : []
         let created: NewSessionResponse
@@ -921,21 +1496,37 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         if (updated) this.rememberConfigOptions(updated, req.model)
       }
 
-      if (req.reasoningEffort && req.reasoningEffort !== 'default') {
+      const hasEmptyDefaultOption = Boolean(
+        this.cachedReasoningOptions?.some((o) => o.id === '')
+      )
+      const prevReasoning = this.lastAppliedReasoningBySession.get(acpSessionId)
+      const shouldSetExplicitReasoning =
+        req.reasoningEffort !== undefined && req.reasoningEffort !== 'default'
+      const shouldResetToEmptyDefault =
+        req.reasoningEffort === 'default' &&
+        hasEmptyDefaultOption &&
+        prevReasoning !== undefined &&
+        prevReasoning !== ''
+
+      if (shouldSetExplicitReasoning || shouldResetToEmptyDefault) {
+        const targetReasoning = shouldResetToEmptyDefault ? '' : req.reasoningEffort!
         const updated = await conn
           .request<unknown>('session/set_config_option', {
             sessionId: acpSessionId,
             configId: this.cachedReasoningConfigId,
-            value: req.reasoningEffort,
+            value: targetReasoning,
           })
           .catch(() => null)
-        if (updated) this.rememberConfigOptions(updated, this.cachedAppliedModelId)
+        if (updated) {
+          this.lastAppliedReasoningBySession.set(acpSessionId, targetReasoning)
+          this.rememberConfigOptions(updated, this.cachedAppliedModelId)
+        }
       }
 
       this.activeRunByAcpSession.set(acpSessionId, {
         localSessionId: req.sessionId,
         runId: req.runId,
-        emit,
+        emit: emitTracked,
       })
       this.activeSessionByRun.set(req.runId, acpSessionId)
 
@@ -944,7 +1535,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         isNewSession && trimmedSystemPrompt
           ? `<host_instructions>\n${trimmedSystemPrompt}${
               attachedHostMcp
-                ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、desktop.inspect -> desktop__inspect）。`
+                ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list 或 mcp__${HOST_MCP_SERVER_NAME}__router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、desktop.inspect -> desktop__inspect）。`
                 : ''
             }\n</host_instructions>\n\n${req.prompt}`
           : req.prompt
@@ -954,18 +1545,69 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         prompt: [{ type: 'text', text: effectivePrompt }],
       })
 
+      const promptUsage = (res as unknown as {
+        usage?: {
+          inputTokens?: number
+          outputTokens?: number
+          cachedReadTokens?: number
+          totalTokens?: number
+        } | null
+      })?.usage
+      if (promptUsage) {
+        const inputTokens = typeof promptUsage.inputTokens === 'number' ? promptUsage.inputTokens : undefined
+        const outputTokens = typeof promptUsage.outputTokens === 'number' ? promptUsage.outputTokens : undefined
+        const cachedInputTokens =
+          typeof promptUsage.cachedReadTokens === 'number' ? promptUsage.cachedReadTokens : undefined
+        const totalTokens =
+          typeof promptUsage.totalTokens === 'number'
+            ? promptUsage.totalTokens
+            : inputTokens !== undefined || outputTokens !== undefined
+              ? (inputTokens ?? 0) + (outputTokens ?? 0)
+              : undefined
+        emitTracked({
+          type: 'usage-updated',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          runtimeId: this.id,
+          usage: {
+            inputTokens,
+            outputTokens,
+            cachedInputTokens,
+            totalTokens,
+            updatedAt: Date.now(),
+          },
+          ts: Date.now(),
+        })
+      }
+
       if (signal.aborted || res?.stopReason === 'cancelled') {
-        emit({
+        emitTracked({
           type: 'run-cancelled',
           sessionId: req.sessionId,
           runId: req.runId,
           runtimeId: this.id,
           ts: Date.now(),
         })
+      } else if (!emittedText && res?.stopReason === 'max_turn_requests') {
+        emitTracked({
+          type: 'text-delta',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          delta: '（ACP 智能体已达到单轮最大请求步数上限，任务未完全结束。）',
+          ts: Date.now(),
+        })
+      } else if (!emittedText && res?.stopReason === 'refusal') {
+        emitTracked({
+          type: 'text-delta',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          delta: '（ACP 智能体拒绝了本次请求。）',
+          ts: Date.now(),
+        })
       }
     } catch (err) {
       if (signal.aborted) {
-        emit({
+        emitTracked({
           type: 'run-cancelled',
           sessionId: req.sessionId,
           runId: req.runId,
@@ -974,14 +1616,15 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         })
         return
       }
+      const detailed = attachStderrDetail(err, this.conn)
       // 重置失效连接，以便下次尝试时干净地重连。
       this.dispose()
-      emit({
+      emitTracked({
         type: 'run-error',
         sessionId: req.sessionId,
         runId: req.runId,
         runtimeId: this.id,
-        error: err instanceof Error ? err.message : String(err),
+        error: detailed.message,
         fallbackRuntimeId: 'builtin',
         ts: Date.now(),
       })
@@ -998,6 +1641,17 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
   }
 
+  async closeSession(localSessionId: string): Promise<void> {
+    const acpSessionId = this.sessionMap.get(localSessionId)
+    if (!acpSessionId) return
+    this.sessionMap.delete(localSessionId)
+    this.lastAppliedReasoningBySession.delete(acpSessionId)
+    const conn = this.conn
+    if (conn && supportsSessionCloseCap(this.initInfo)) {
+      await conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
+    }
+  }
+
   async cancel(runId: string): Promise<void> {
     const acpSessionId = this.activeSessionByRun.get(runId)
     if (acpSessionId && this.conn) {
@@ -1011,6 +1665,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.initInfo = null
     this.connectPromise = null
     this.sessionMap.clear()
+    this.lastAppliedReasoningBySession.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()
     this.toolSnapshots.clear()

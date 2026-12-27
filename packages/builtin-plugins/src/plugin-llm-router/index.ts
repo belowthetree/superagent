@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
   generateText,
@@ -138,7 +139,108 @@ function toToolResultOutput(content: string | null): ToolResultPart['output'] {
   return { type: 'text', value: raw }
 }
 
-export function splitSystemAndModelMessages(messages: LlmMessage[]): {
+export const VALID_LLM_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/
+
+export interface ToolNameCodec {
+  encode(hostName: string): string
+  decode(wireName: string): string
+}
+
+/**
+ * 将宿主工具名（如 `desktop.inspect`）规范化为 OpenAI 兼容协议要求的
+ * `/^[a-zA-Z0-9_-]{1,64}$/` 线协议名称。
+ */
+export function toWireToolName(hostName: string): string {
+  if (VALID_LLM_TOOL_NAME_RE.test(hostName)) return hostName
+  let normalized = hostName
+    .replace(/\./g, '__')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+  if (!normalized) normalized = 'tool'
+  if (normalized.length <= 64) return normalized
+  const hash = crypto.createHash('sha256').update(hostName).digest('hex').slice(0, 6)
+  return `${normalized.slice(0, 57)}_${hash}`
+}
+
+function makeUniqueWireName(base: string, used: Set<string>): string {
+  if (base.length <= 64 && !used.has(base)) return base
+  const initial = base.length > 64 ? base.slice(0, 64) : base
+  if (!used.has(initial)) return initial
+  let suffixNum = 2
+  while (true) {
+    const suffix = `_${suffixNum}`
+    const candidate = `${base.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`
+    if (!used.has(candidate)) return candidate
+    suffixNum += 1
+  }
+}
+
+/**
+ * 构建本次请求作用域内的双向无碰撞工具名编解码器：
+ * - 出站时把 `defs` 和历史 `messages` 中的所有工具名映射为合法线协议名；
+ * - 入站时把模型返回的线协议名还原为规范宿主工具名（未知名称原样透传以兼容直传测试）。
+ */
+export function createToolNameCodec(
+  defs?: LlmToolDefinition[],
+  messages?: LlmMessage[]
+): ToolNameCodec {
+  const uniqueHostNames: string[] = []
+  const seen = new Set<string>()
+  const collect = (name?: string) => {
+    if (!name || seen.has(name)) return
+    seen.add(name)
+    uniqueHostNames.push(name)
+  }
+
+  if (defs) {
+    for (const def of defs) collect(def.function.name)
+  }
+  if (messages) {
+    for (const msg of messages) {
+      if (msg.role === 'assistant' && msg.toolCalls) {
+        for (const tc of msg.toolCalls) collect(tc.function.name)
+      } else if (msg.role === 'tool' && msg.name) {
+        collect(msg.name)
+      }
+    }
+  }
+
+  const hostToWire = new Map<string, string>()
+  const wireToHost = new Map<string, string>()
+  const usedWires = new Set<string>()
+
+  // 优先让本身已合法的工具名保留原名，防止点号名称转换后抢占冲突
+  const ordered = [
+    ...uniqueHostNames.filter((n) => VALID_LLM_TOOL_NAME_RE.test(n)),
+    ...uniqueHostNames.filter((n) => !VALID_LLM_TOOL_NAME_RE.test(n)),
+  ]
+  for (const hostName of ordered) {
+    const base = toWireToolName(hostName)
+    const wire = makeUniqueWireName(base, usedWires)
+    usedWires.add(wire)
+    hostToWire.set(hostName, wire)
+    wireToHost.set(wire, hostName)
+  }
+
+  return {
+    encode(hostName: string): string {
+      const cached = hostToWire.get(hostName)
+      if (cached) return cached
+      const wire = makeUniqueWireName(toWireToolName(hostName), usedWires)
+      usedWires.add(wire)
+      hostToWire.set(hostName, wire)
+      wireToHost.set(wire, hostName)
+      return wire
+    },
+    decode(wireName: string): string {
+      return wireToHost.get(wireName) ?? wireName
+    },
+  }
+}
+
+export function splitSystemAndModelMessages(
+  messages: LlmMessage[],
+  encodeToolName?: (name: string) => string
+): {
   instructions?: string
   modelMessages: ModelMessage[]
 } {
@@ -154,7 +256,7 @@ export function splitSystemAndModelMessages(messages: LlmMessage[]): {
   }
   return {
     instructions: systemParts.length > 0 ? systemParts.join('\n\n') : undefined,
-    modelMessages: toAiSdkMessages(nonSystem),
+    modelMessages: toAiSdkMessages(nonSystem, encodeToolName),
   }
 }
 
@@ -162,11 +264,40 @@ export function splitSystemAndModelMessages(messages: LlmMessage[]): {
  * 将项目自有的 `LlmMessage[]` 转换为 AI SDK 的 `ModelMessage[]`，
  * 并将连续的 `tool` 消息合并为单个 `ToolModelMessage`。
  */
-export function toAiSdkMessages(messages: LlmMessage[]): ModelMessage[] {
+export function toAiSdkMessages(
+  messages: LlmMessage[],
+  encodeToolName?: (name: string) => string
+): ModelMessage[] {
+  const enc = encodeToolName ?? ((name: string) => name)
   const out: ModelMessage[] = []
   let pendingToolParts: ToolResultPart[] = []
+  let pendingCalls = new Map<string, LlmToolCall>()
+  let lastAssistantText: string | null = null
 
   const flushTools = () => {
+    if (pendingCalls.size > 0) {
+      if (pendingToolParts.length === 0 && lastAssistantText !== null) {
+        out[out.length - 1] = { role: 'assistant', content: lastAssistantText }
+      } else {
+        for (const tc of pendingCalls.values()) {
+          pendingToolParts.push({
+            type: 'tool-result',
+            toolCallId: tc.id,
+            toolName: enc(tc.function.name),
+            output: {
+              type: 'json',
+              value: {
+                ok: false,
+                missingResult: true,
+                error: '工具调用结果缺失或运行已中断',
+              },
+            },
+          })
+        }
+      }
+      pendingCalls.clear()
+      lastAssistantText = null
+    }
     if (pendingToolParts.length > 0) {
       out.push({ role: 'tool', content: pendingToolParts })
       pendingToolParts = []
@@ -175,12 +306,16 @@ export function toAiSdkMessages(messages: LlmMessage[]): ModelMessage[] {
 
   for (const msg of messages) {
     if (msg.role === 'tool') {
-      pendingToolParts.push({
-        type: 'tool-result',
-        toolCallId: msg.toolCallId ?? '',
-        toolName: msg.name ?? 'tool',
-        output: toToolResultOutput(msg.content),
-      })
+      if (msg.toolCallId && pendingCalls.has(msg.toolCallId)) {
+        const matched = pendingCalls.get(msg.toolCallId)!
+        pendingCalls.delete(msg.toolCallId)
+        pendingToolParts.push({
+          type: 'tool-result',
+          toolCallId: matched.id,
+          toolName: enc(msg.name ?? matched.function.name),
+          output: toToolResultOutput(msg.content),
+        })
+      }
       continue
     }
 
@@ -196,14 +331,17 @@ export function toAiSdkMessages(messages: LlmMessage[]): ModelMessage[] {
         if (msg.content) {
           parts.push({ type: 'text', text: msg.content })
         }
+        pendingCalls = new Map()
         for (const tc of msg.toolCalls) {
+          pendingCalls.set(tc.id, tc)
           parts.push({
             type: 'tool-call',
             toolCallId: tc.id,
-            toolName: tc.function.name,
+            toolName: enc(tc.function.name),
             input: safeParseJsonObject(tc.function.arguments),
           })
         }
+        lastAssistantText = msg.content?.trim() ? msg.content : null
         out.push({ role: 'assistant', content: parts })
       } else {
         out.push({ role: 'assistant', content: msg.content ?? '' })
@@ -219,11 +357,15 @@ export function toAiSdkMessages(messages: LlmMessage[]): ModelMessage[] {
  * 使用 AI SDK 的 `jsonSchema(...)` 包装原始 JSON Schema 工具定义，并刻意省略
  * `execute`，以便由 `ctx.agent` 统一负责校验、分级审批暂停与工具执行。
  */
-export function toAiSdkTools(defs?: LlmToolDefinition[]): ToolSet | undefined {
+export function toAiSdkTools(
+  defs?: LlmToolDefinition[],
+  encodeToolName?: (name: string) => string
+): ToolSet | undefined {
   if (!defs || defs.length === 0) return undefined
+  const enc = encodeToolName ?? toWireToolName
   const toolSet: ToolSet = {}
   for (const def of defs) {
-    toolSet[def.function.name] = tool({
+    toolSet[enc(def.function.name)] = tool({
       description: def.function.description,
       inputSchema: jsonSchema(def.function.parameters as JSONSchema7),
     })
@@ -656,9 +798,10 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       model: 'superagent-demo-v1',
     }
     const model = this.resolveModel(effective, req.model)
-    const tools = toAiSdkTools(req.tools)
+    const codec = createToolNameCodec(req.tools, req.messages)
+    const tools = toAiSdkTools(req.tools, codec.encode)
 
-    const { instructions, modelMessages } = splitSystemAndModelMessages(req.messages)
+    const { instructions, modelMessages } = splitSystemAndModelMessages(req.messages, codec.encode)
     const requestedReasoning = normalizeAiReasoningEffort(req.reasoningEffort)
     const result = streamText({
       model,
@@ -701,7 +844,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
           callbacks.onToolCallDelta?.(index, {
             id: part.id,
             type: 'function',
-            function: { name: part.toolName, arguments: '' },
+            function: { name: codec.decode(part.toolName), arguments: '' },
           })
           break
         }
@@ -723,7 +866,7 @@ export class LlmRouterService extends Service implements LlmServiceContract {
             id: part.toolCallId,
             type: 'function',
             function: {
-              name: part.toolName,
+              name: codec.decode(part.toolName),
               arguments: argsStr,
             },
           }

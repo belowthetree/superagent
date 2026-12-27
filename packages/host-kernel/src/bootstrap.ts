@@ -854,6 +854,7 @@ function ensureOverlayWindow(displayId: string): BrowserWindow | null {
   })
   win.setMenu(null)
   win.setMenuBarVisibility(false)
+  attachTextContextMenu(win)
   win.setAlwaysOnTop(true, 'screen-saver')
   win.setIgnoreMouseEvents(true, { forward: true })
   bundle.overlayWindow = win
@@ -1107,6 +1108,34 @@ function sendToWindow(win: BrowserWindow | null | undefined, event: string, payl
   }
 }
 
+function attachTextContextMenu(win: BrowserWindow): void {
+  win.webContents.on('context-menu', (_ev, params) => {
+    if (win.isDestroyed()) return
+    const hasSelection = Boolean(params.selectionText && params.selectionText.trim().length > 0)
+    const template: Electron.MenuItemConstructorOptions[] = []
+    if (params.isEditable) {
+      template.push(
+        { label: '撤销', role: 'undo', enabled: params.editFlags.canUndo },
+        { label: '重做', role: 'redo', enabled: params.editFlags.canRedo },
+        { type: 'separator' },
+        { label: '剪切', role: 'cut', enabled: params.editFlags.canCut },
+        { label: '复制', role: 'copy', enabled: params.editFlags.canCopy || hasSelection },
+        { label: '粘贴', role: 'paste', enabled: params.editFlags.canPaste },
+        { type: 'separator' },
+        { label: '全选', role: 'selectAll', enabled: params.editFlags.canSelectAll }
+      )
+    } else if (hasSelection) {
+      template.push(
+        { label: '复制', role: 'copy' },
+        { label: '全选', role: 'selectAll' }
+      )
+    }
+    if (template.length === 0) return
+    const menu = Menu.buildFromTemplate(template)
+    menu.popup({ window: win })
+  })
+}
+
 function destroyAgentHomeWindow(bundle: DisplayShellBundle): void {
   if (bundle.agentHomeSlideTimer) {
     clearTimeout(bundle.agentHomeSlideTimer)
@@ -1163,6 +1192,7 @@ function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
   })
   win.setMenu(null)
   win.setMenuBarVisibility(false)
+  attachTextContextMenu(win)
   bundle.agentHomeWindow = win
   bundle.agentHomeWaDip = waDip
   bundle.agentHomeBoundsMode = 'full'
@@ -1286,7 +1316,15 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
     bundle.pendingSlideDeckState = null
     deckState.windowOriginX = 0
     const wasFullAndVisible = bundle.agentHomeBoundsMode === 'full' && win.isVisible()
-    win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
+    const curBounds = win.getBounds()
+    if (
+      curBounds.x !== waDip.x ||
+      curBounds.y !== waDip.y ||
+      curBounds.width !== waDip.w ||
+      curBounds.height !== waDip.h
+    ) {
+      win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
+    }
     bundle.agentHomeBoundsMode = 'full'
     // 仅在真正切入 home / router-viewer 阶段（或窗口尚未显示）且文件浏览器未打开时抬升并聚焦，
     // 防止后台窗口关闭/配置同步等被动 relayout 压住 Win+E 文件牌堆或外部浮动窗口。
@@ -1294,6 +1332,7 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
       hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
       win.show()
       win.focus()
+      if (!win.webContents.isDestroyed()) win.webContents.focus()
     } else if (!win.isVisible()) {
       win.showInactive()
     }
@@ -2101,6 +2140,7 @@ function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
   })
   win.setMenu(null)
   win.setMenuBarVisibility(false)
+  attachTextContextMenu(win)
   agentSettingsWindow = win
 
   let shown = false

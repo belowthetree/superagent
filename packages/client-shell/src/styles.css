@@ -156,8 +156,42 @@ body,
 }
 
 ::selection {
-  background: var(--desk-accent);
-  color: var(--desk-text-on-accent);
+  background: rgba(37, 99, 235, 0.24);
+  color: inherit;
+}
+
+:root[data-desk-theme='glass-dark'] ::selection,
+:root[data-desk-theme='neumorph-dark'] ::selection {
+  background: rgba(96, 165, 250, 0.36);
+  color: inherit;
+}
+
+.desk-user-bubble::selection,
+.desk-user-bubble *::selection {
+  background: #3b82f6;
+  color: #ffffff;
+}
+
+:root[data-desk-theme='glass-dark'] .desk-user-bubble::selection,
+:root[data-desk-theme='glass-dark'] .desk-user-bubble *::selection,
+:root[data-desk-theme='neumorph-dark'] .desk-user-bubble::selection,
+:root[data-desk-theme='neumorph-dark'] .desk-user-bubble *::selection {
+  background: rgba(255, 255, 255, 0.88);
+  color: #0f172a;
+}
+
+.desk-chat-selectable {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+.desk-chat-selectable a {
+  cursor: pointer;
+}
+.desk-chat-selectable button {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: pointer;
 }
 
 /* macOS 悬浮滚动条：细长圆角，仅在悬停容器时显现。 */
