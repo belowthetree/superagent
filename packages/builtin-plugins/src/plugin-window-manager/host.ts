@@ -5,6 +5,7 @@ import {
   isDisplayManaged,
   resolveDisplayTopbarMode,
   type DeckConfig,
+  type DeckPhase,
   type DeckState,
   type DesktopLayerMode,
   type DwindleConfig,
@@ -582,8 +583,25 @@ export class WindowManagerService extends Service implements WindowManagerServic
     return this.state.layoutManager.getAllParkedHwnds()
   }
 
+  getParkedFocusState(): { displayId: string; hwnd: string } | null {
+    return this.state.layoutManager.getParkedFocusState()
+  }
+
+  deckFocusParkedWindow(hwnd: string, displayId?: string): boolean {
+    return this.state.layoutManager.deckFocusParkedWindow(hwnd, displayId)
+  }
+
   deckFocusHome(displayId?: string): DeckState {
     return this.state.layoutManager.deckFocusHome(displayId)
+  }
+
+  deckReturnFromHome(options?: {
+    displayId?: string
+    phase?: 'router-viewer' | 'deck' | 'expanded' | 'desktop'
+    hwnd?: string
+    focusActive?: boolean
+  }): { returned: boolean; phase: DeckPhase; state: DeckState } {
+    return this.state.layoutManager.deckReturnFromHome(options)
   }
 
   deckJumpToPage(hwnd: string, displayId?: string): DeckState {

@@ -835,4 +835,98 @@ describe('Phase 8.3 mixed-DPI per-display FocusBorderOverlay math', () => {
       vi.useRealTimers()
     }
   })
+
+  it('preserves Win+M maximized window when moving focus to another monitor while still unmaximizing on same-display sibling switch', () => {
+    const rects = new Map<string, SimpleRect>()
+    const focused: string[] = []
+    const windows: OsWindowInfo[] = [
+      makeWin('l1', LEFT_ID, { isForeground: true }),
+      makeWin('l2', LEFT_ID),
+      makeWin('p1', PRIMARY_ID),
+      makeWin('p2', PRIMARY_ID),
+    ]
+
+    // 1) tiling -> tiling：左屏最大化后切到主屏，左屏仍保持最大化；切回左屏聚焦最大化窗口
+    const wmTiling = new WindowLayoutManager({
+      initialMode: 'tiling',
+      listDisplays: () => makeDisplays(),
+      getManagedDisplays: () => makeDisplays(),
+      listWindows: () => windows,
+      applyBatch: (placements) => {
+        for (const p of placements) rects.set(p.hwnd, { ...p.rect })
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      getWorkArea: (id) => (id === LEFT_ID ? LEFT_AREA : PRIMARY_AREA),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: (hwnd) => {
+        focused.push(hwnd)
+        return true
+      },
+    })
+
+    wmTiling.relayout('startup')
+    const tiledL2 = { ...rects.get('l2')! }
+    wmTiling.handleWinEvent({ type: 'win-foreground', hwnd: 'l2' })
+    expect(wmTiling.toggleMaximizeActive()).toBe(true)
+    const maxL2 = { ...rects.get('l2')! }
+    expect(maxL2.w).toBeGreaterThan(tiledL2.w)
+
+    // 切到右侧主屏 -> 左屏 l2 保持最大化
+    const movedRight = wmTiling.moveFocus('r')
+    expect(movedRight === 'p1' || movedRight === 'p2').toBe(true)
+    expect(rects.get('l2')).toEqual(maxL2)
+
+    // 切回左屏 -> 聚焦并保留最大化窗口 l2
+    expect(wmTiling.moveFocus('l')).toBe('l2')
+    expect(rects.get('l2')).toEqual(maxL2)
+
+    // 同屏切换兄弟窗口 l1 -> 仍然自动取消最大化
+    expect(wmTiling.moveFocus('l')).toBe('l1')
+    expect(rects.get('l2')).toEqual(tiledL2)
+    wmTiling.dispose()
+
+    // 2) tiling -> agent-deck：左屏 tiling 最大化后跨到主屏 agent-deck，左屏保持最大化
+    const mixedRects = new Map<string, SimpleRect>()
+    const wmMixed = new WindowLayoutManager({
+      initialMode: 'tiling',
+      listDisplays: () => makeDisplays(),
+      getManagedDisplays: () => makeDisplays(),
+      getMonitorsConfig: () => ({
+        mode: 'all-managed',
+        activeOverlayTarget: 'focused-window',
+        showDesktopScope: 'all',
+        secondaryTopbar: 'minimal',
+        perMonitor: {
+          'key-primary': { windowLayoutMode: 'agent-deck' },
+        },
+      }),
+      listWindows: () => windows,
+      applyBatch: (placements) => {
+        for (const p of placements) mixedRects.set(p.hwnd, { ...p.rect })
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      getWorkArea: (id) => (id === LEFT_ID ? LEFT_AREA : PRIMARY_AREA),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: () => true,
+      focusAgentHome: () => undefined,
+    })
+
+    wmMixed.relayout('startup')
+    const mixedTiledL2 = { ...mixedRects.get('l2')! }
+    wmMixed.handleWinEvent({ type: 'win-foreground', hwnd: 'l2' })
+    expect(wmMixed.toggleMaximizeActive()).toBe(true)
+    const mixedMaxL2 = { ...mixedRects.get('l2')! }
+    expect(mixedMaxL2.w).toBeGreaterThan(mixedTiledL2.w)
+
+    // 切到主屏 agent-deck -> 左屏 l2 仍保持最大化
+    wmMixed.moveFocus('r')
+    expect(mixedRects.get('l2')).toEqual(mixedMaxL2)
+    wmMixed.dispose()
+  })
 })

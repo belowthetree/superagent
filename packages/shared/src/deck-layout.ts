@@ -276,7 +276,12 @@ export function computeDeckLayoutPx(
   workAreaPx: SimpleRect,
   scaleFactor: number,
   rawConfig?: Partial<DeckConfig>,
-  options?: { hasHome?: boolean; openLeftEdge?: boolean; openRightEdge?: boolean }
+  options?: {
+    hasHome?: boolean
+    openLeftEdge?: boolean
+    openRightEdge?: boolean
+    preserveExpanded?: boolean
+  }
 ): DeckLayoutResult {
   const cfg = normalizeDeckConfig(rawConfig)
   const hasHome = options?.hasHome !== false
@@ -343,7 +348,7 @@ export function computeDeckLayoutPx(
   const centerX = stageX + Math.round((stageW - cardW) / 2)
   const centerY = stageY + Math.round((stageH - cardH) / 2)
 
-  if (phase === 'expanded') {
+  if (phase === 'expanded' || (isHomeContainerPhase(phase) && options?.preserveExpanded)) {
     const gapPx = Math.round(cfg.expandedGapDip * sf)
     const expW = Math.max(240, waW - gapPx * 2)
     const expH = Math.max(180, waH - gapPx * 2)
@@ -534,7 +539,7 @@ export function reduceDeckNavigation(
   input: DeckNavState,
   action: DeckNavAction,
   rawConfig?: Partial<DeckConfig>,
-  options?: { hasHome?: boolean }
+  options?: { hasHome?: boolean; lastNonHomePhase?: 'deck' | 'expanded' }
 ): DeckNavResult {
   const cfg = normalizeDeckConfig(rawConfig)
   const hasHome = options?.hasHome !== false
@@ -654,9 +659,11 @@ export function reduceDeckNavigation(
           hitEdge: action.dir,
         }
       }
-      const targetIdx = cfg.rememberLastPage ? safeLast : 0
+      const nextPhase: 'deck' | 'expanded' =
+        options?.lastNonHomePhase === 'expanded' ? 'expanded' : 'deck'
+      const targetIdx = nextPhase === 'expanded' ? 0 : cfg.rememberLastPage ? safeLast : 0
       return {
-        phase: 'deck',
+        phase: nextPhase,
         pageOrder: [...input.pageOrder],
         activeIndex: targetIdx,
         lastActiveIndex: targetIdx,

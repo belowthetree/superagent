@@ -62,6 +62,7 @@ import { InspectHostService } from './services/inspect-host'
 import { EdgeDockManagerService } from './services/edge-dock-manager'
 import { ParkedWindowManager } from './services/parked-window-manager'
 import { DockActivityTracker, type DockActivityReason } from './services/dock-activity-tracker'
+import { ChatToggleController } from './services/chat-toggle-controller'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
 import type { ParkedPreviousFocus } from './services/window-layout-manager'
 import type { HostRuntimeDeps } from './types'
@@ -1308,46 +1309,208 @@ function focusAgentHome(displayId?: string): void {
   if (!win.webContents.isDestroyed()) win.webContents.focus()
 }
 
-function switchToAgentChat(): void {
-  if (panicActive || isSmokeTest) return
-  if (isExplorerDeckOpen()) {
-    closeExplorerDeck({ immediate: true, restoreFocus: false })
-  }
-  hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: true })
+function focusDesktopShellWindow(displayId: string): void {
   const wm = hostCtx?.get('wm')
-  const primaryId = getPrimaryDisplayId()
-  const primaryDeckActive = Boolean(wm?.getDeckState(primaryId)?.active)
-  if (primaryDeckActive) {
+  wm?.clearFocusBorderOverlay()
+  const primaryBundle = getPrimaryBundle()
+  const focusBundle = shellBundles.get(displayId) ?? primaryBundle
+  for (const bundle of shellBundles.values()) {
+    if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
+      if (bundle === focusBundle) {
+        bundle.desktopWindow.show()
+        bundle.desktopWindow.focus()
+      } else {
+        bundle.desktopWindow.showInactive()
+      }
+      schedulePinDesktopBottom(bundle, 30)
+    }
+    if (bundle.topbarWindow && !bundle.topbarWindow.isDestroyed() && !isSmokeTest) {
+      bundle.topbarWindow.showInactive()
+      scheduleEnforceTopbar(bundle, 50)
+    }
+  }
+}
+
+function isAgentHomeWindowFocused(primaryId: string): boolean {
+  const primaryBundle = shellBundles.get(primaryId)
+  const homeWin = primaryBundle?.agentHomeWindow
+  if (
+    !primaryBundle ||
+    !homeWin ||
+    homeWin.isDestroyed() ||
+    !homeWin.isVisible() ||
+    primaryBundle.agentHomeBoundsMode !== 'full'
+  ) {
+    return false
+  }
+  const focusedShellWin = BrowserWindow.getFocusedWindow()
+  if (focusedShellWin === homeWin || focusedShellWin === primaryBundle.topbarWindow) {
+    return true
+  }
+  const osb = hostCtx?.get('osBridge')
+  const fgHwnd = osb?.getForegroundHwnd() ?? null
+  if (!fgHwnd) return false
+  const homeHwnd = osb?.getWindowHandleString(homeWin) ?? null
+  const topbarHwnd =
+    primaryBundle.topbarWindow && !primaryBundle.topbarWindow.isDestroyed()
+      ? osb?.getWindowHandleString(primaryBundle.topbarWindow) ?? null
+      : null
+  return fgHwnd === homeHwnd || (topbarHwnd !== null && fgHwnd === topbarHwnd)
+}
+
+const chatToggleController = new ChatToggleController({
+  getSnapshot: () => {
+    const primaryId = getPrimaryDisplayId()
+    const wm = hostCtx?.get('wm')
+    const osb = hostCtx?.get('osBridge')
+    const primaryDeckState = wm?.getDeckState(primaryId)
+    const primaryDeckActive = Boolean(primaryDeckState?.active)
+    const overlayDisplayId = activeOverlayDisplayId ?? primaryId
+    const overlayBundle = shellBundles.get(overlayDisplayId)
+    const overlayWin = overlayBundle?.overlayWindow
+    const isAgentOverlayOpen = Boolean(
+      activeOverlayView === 'agent' &&
+        overlayWin &&
+        !overlayWin.isDestroyed() &&
+        overlayBundle?.overlayInteractive &&
+        overlayWin.isVisible()
+    )
+    const otherOverlayView =
+      activeOverlayView && activeOverlayView !== 'agent' ? activeOverlayView : null
+    const focusedShellWin = BrowserWindow.getFocusedWindow()
+    const isAgentSettingsFocused = Boolean(
+      agentSettingsWindow && !agentSettingsWindow.isDestroyed() && focusedShellWin === agentSettingsWindow
+    )
+    let focusedDesktopDisplayId: string | null = null
+    if (focusedShellWin && !focusedShellWin.isDestroyed()) {
+      for (const bundle of shellBundles.values()) {
+        if (bundle.desktopWindow === focusedShellWin) {
+          focusedDesktopDisplayId = bundle.displayId
+          break
+        }
+      }
+    }
+    let focusedExternalWindow: {
+      hwnd: string
+      displayId?: string
+      deckPhase?: 'deck' | 'expanded'
+    } | null = null
+    const fg = osb?.getFocusedWindowFrame()
+    if (fg?.hwnd) {
+      let deckPhase: 'deck' | 'expanded' | undefined
+      if (fg.displayId && wm) {
+        const ds = wm.getDeckState(fg.displayId)
+        if (
+          ds?.active &&
+          (ds.phase === 'deck' || ds.phase === 'expanded') &&
+          ds.pages.some((p) => p.hwnd === fg.hwnd)
+        ) {
+          deckPhase = ds.phase
+        }
+      }
+      focusedExternalWindow = {
+        hwnd: fg.hwnd,
+        ...(fg.displayId ? { displayId: fg.displayId } : {}),
+        ...(deckPhase ? { deckPhase } : {}),
+      }
+    }
+    return {
+      primaryDisplayId: primaryId,
+      primaryDeckActive,
+      primaryDeckPhase: primaryDeckActive ? (primaryDeckState?.phase ?? null) : null,
+      primaryDeckActiveHwnd: primaryDeckActive ? (primaryDeckState?.activeHwnd ?? null) : null,
+      isAgentHomeFocused: isAgentHomeWindowFocused(primaryId),
+      isAgentOverlayOpen,
+      otherOverlayView,
+      isExplorerOpen: isExplorerDeckOpen(),
+      explorerDisplayId,
+      parkedFocus: wm?.getParkedFocusState() ?? null,
+      isAgentSettingsFocused,
+      focusedDesktopDisplayId,
+      focusedExternalWindow,
+    }
+  },
+  isExternalWindowAlive: (hwnd) =>
+    Boolean(
+      hostCtx
+        ?.get('osBridge')
+        ?.listOpenWindowsFast()
+        .some((w) => w.hwnd === hwnd && !w.isMinimized && !w.isSuperagent)
+    ),
+  isParkedWindowAlive: (hwnd, displayId) => {
+    const wm = hostCtx?.get('wm')
+    if (!wm) return false
+    const onDisplay = wm.getDeckState(displayId)?.parkedWindows?.some((p) => p.hwnd === hwnd)
+    if (onDisplay) return true
+    return wm.getAllParkedHwnds().includes(hwnd)
+  },
+  isAgentSettingsAlive: () =>
+    Boolean(agentSettingsWindow && !agentSettingsWindow.isDestroyed() && agentSettingsWindow.isVisible()),
+  closeExplorerImmediate: () => {
+    closeExplorerDeck({ immediate: true, restoreFocus: false })
+  },
+  collapseUnpinnedEdgeDocks: () => {
+    hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: true })
+  },
+  dismissOtherOverlay: () => {
     if (activeOverlayView === 'switcher') {
       hostCtx?.get('switcher')?.cancel()
     } else if (activeOverlayView) {
       toggleOverlayView(null)
     }
-    wm?.deckBlurParkedFocus(false)
+  },
+  blurParkedFocus: () => {
+    hostCtx?.get('wm')?.deckBlurParkedFocus(false)
+  },
+  focusDeckHome: (primaryId) => {
     ensureAgentHomeWindow(primaryId)
     dockActivityTracker.notifyDisplayActivity(primaryId, 'shell-focus')
-    wm?.deckFocusHome(primaryId)
-    return
-  }
-  if (activeOverlayView === 'agent') {
-    const bundle =
-      (activeOverlayDisplayId ? shellBundles.get(activeOverlayDisplayId) : undefined) ??
-      getPrimaryBundle()
-    const win = bundle?.overlayWindow
-    if (win && !win.isDestroyed() && bundle?.overlayInteractive && win.isVisible()) {
-      dockActivityTracker.notifyDisplayActivity(bundle?.displayId ?? getPrimaryDisplayId(), 'shell-focus')
-      win.show()
-      win.focus()
-      if (process.platform === 'win32') {
-        const osb = hostCtx?.get('osBridge')
-        const hwnd = osb?.getWindowHandleString(win)
-        if (hwnd) osb?.focusWindow(hwnd)
-      }
-      if (!win.webContents.isDestroyed()) win.webContents.focus()
-      return
+    hostCtx?.get('wm')?.deckFocusHome(primaryId)
+  },
+  openAgentOverlay: () => {
+    toggleOverlayView('agent')
+  },
+  closeAgentOverlay: () => {
+    toggleOverlayView(null)
+  },
+  openExplorer: (displayId) => openExplorerDeck(undefined, displayId),
+  focusParkedWindow: (hwnd, displayId) =>
+    Boolean(hostCtx?.get('wm')?.deckFocusParkedWindow(hwnd, displayId)),
+  focusAgentSettings: () => {
+    if (!agentSettingsWindow || agentSettingsWindow.isDestroyed()) return false
+    agentSettingsWindow.show()
+    agentSettingsWindow.focus()
+    if (process.platform === 'win32') {
+      const osb = hostCtx?.get('osBridge')
+      const hwnd = osb?.getWindowHandleString(agentSettingsWindow)
+      if (hwnd) osb?.focusWindow(hwnd)
     }
-  }
-  toggleOverlayView('agent')
+    if (!agentSettingsWindow.webContents.isDestroyed()) agentSettingsWindow.webContents.focus()
+    return true
+  },
+  focusDesktopWindow: (displayId) => {
+    focusDesktopShellWindow(displayId)
+  },
+  focusExternalWindow: (hwnd) => Boolean(hostCtx?.get('osBridge')?.focusWindow(hwnd)),
+  returnPrimaryDeckFromHome: (opts) => {
+    const wm = hostCtx?.get('wm')
+    if (!wm) return { returned: false, phase: 'home' }
+    const res = wm.deckReturnFromHome(opts)
+    return { returned: res.returned, phase: res.phase }
+  },
+  jumpDeckPage: (hwnd, displayId) => {
+    const wm = hostCtx?.get('wm')
+    if (wm) {
+      wm.deckJumpToPage(hwnd, displayId)
+      return true
+    }
+    return Boolean(hostCtx?.get('osBridge')?.focusWindow(hwnd))
+  },
+})
+
+function switchToAgentChat(): void {
+  if (panicActive || isSmokeTest) return
+  chatToggleController.toggle()
 }
 
 function enrichDeckStateWithGeometry(state: DeckState): DeckState {
@@ -1376,8 +1539,13 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
     return
   }
   if (!deckState.active) {
+    chatToggleController.clearReturnTarget()
     destroyAgentHomeWindow(bundle)
     return
+  }
+
+  if (deckState.phase !== 'home') {
+    chatToggleController.clearReturnTarget()
   }
 
   const win = ensureAgentHomeWindow(deckState.displayId)
@@ -1459,7 +1627,12 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
         workAreaDip: curWa,
         windowOriginX: curPeek.x - curWa.x,
       })
-      if (latest.phase !== 'desktop' && latest.activeHwnd && !isExplorerDeckOpen()) {
+      if (
+        latest.phase !== 'desktop' &&
+        latest.activeHwnd &&
+        !isExplorerDeckOpen() &&
+        !hostCtx?.get('wm')?.getParkedFocusState()
+      ) {
         hostCtx?.get('osBridge')?.focusWindow(latest.activeHwnd)
       }
     }, 210)
@@ -1563,6 +1736,7 @@ function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
     return false
   }
   if (activeOverlayView) toggleOverlayView(null)
+  chatToggleController.clearReturnTarget()
 
   // 若旧窗口尚在 170ms 退出动画中，直接销毁重建，防止复用 exiting=true 的透明窗。
   if (explorerClosing) {
@@ -1809,6 +1983,9 @@ function toggleOverlayView(
   if (view === null) {
     const prevDisplayId = activeOverlayDisplayId
     if (activeOverlayView !== null) lastOutsideDismissAt = Date.now()
+    if (activeOverlayView === 'agent') {
+      chatToggleController.clearReturnTarget()
+    }
     activeOverlayView = null
     activeOverlayContext = null
     if (prevDisplayId) {
@@ -1877,6 +2054,11 @@ function toggleOverlayView(
       prevBundle.overlayWindow?.hide()
       resetOverlayWindowBounds(activeOverlayDisplayId)
     }
+  }
+  if (view === 'agent' && chatToggleController.getReturnTarget() === null) {
+    chatToggleController.captureOverlayReturnTarget()
+  } else if (view !== 'agent') {
+    chatToggleController.clearReturnTarget()
   }
   activeOverlayView = view
   activeOverlayDisplayId = targetId
@@ -2511,6 +2693,7 @@ function handleShowSuperagentDesktop(
   }
   const wm = hostCtx?.get('wm')
   const osb = hostCtx?.get('osBridge')
+  chatToggleController.clearReturnTarget()
   wm?.deckBlurParkedFocus(false)
   hostCtx?.get('switcher')?.cancel()
   toggleOverlayView(null)
@@ -3381,6 +3564,13 @@ async function bootHostKernel(): Promise<Context> {
           handleOverlayOutsideClick()
         } else if (ev.type.startsWith('win-')) {
           if (ev.type === 'win-foreground') {
+            if (
+              nativeDialogOpenCount === 0 &&
+              !wm?.isSuppressingEvents() &&
+              resolveShellDisplayIdByHwnd(ev.hwnd) === null
+            ) {
+              chatToggleController.clearReturnTarget({ source: 'external-foreground' })
+            }
             osBridge.recordWindowForeground(ev.hwnd)
             if (!wm?.isSuppressingEvents()) {
               const fgDisplayId = resolveDisplayIdForHwnd(ev.hwnd, { requireForeground: true })

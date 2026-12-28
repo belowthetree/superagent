@@ -628,8 +628,28 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     expect(layout.stagePx.x).toBe(1920 + 12)
     expect(layout.stagePx.w).toBe(1920 - 24)
 
-    const primary = makeDisplay('primary', true, 0)
-    const secondary = makeDisplay('secondary', false, 1920)
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'secondary-key',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
     const h = createMultiDeckHarness(
       [primary, secondary],
       [
@@ -651,8 +671,28 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
   })
 
   it('jumps seamlessly across [primary left, secondary right] and keeps focus accurate on return', () => {
-    const primary = makeDisplay('primary', true, 0)
-    const secondary = makeDisplay('secondary', false, 1920)
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'secondary-key',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
     const h = createMultiDeckHarness(
       [primary, secondary],
       [
@@ -741,7 +781,7 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     h.wm.dispose()
   })
 
-  it('supports vertical topology cyclic jump, restores expanded source, skips empty secondary, and jumps from empty primary', () => {
+  it('supports vertical topology cyclic jump, preserves expanded source, skips empty secondary, and jumps from empty primary', () => {
     // 垂直拓扑：副屏位于主屏上方
     const primary = makeDisplay('primary', true, 0, 0)
     const secondary = makeDisplay('secondary', false, 0, -1080)
@@ -759,13 +799,17 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
     expect(h.wm.deckNavigate('l').phase).toBe('router-viewer')
     expect(h.wm.deckNavigate('r').phase).toBe('home')
 
-    // 展开主屏最后一页 -> Win+Right 将主屏恢复为 deck 并跳转到副屏
+    // 展开主屏最后一页 -> Win+Right 跳转到副屏并保持主屏 expanded；再按 Win+Left 返回主屏仍保持 expanded 且聚焦 p1
     expect(h.wm.deckNavigate('r').activeHwnd).toBe('p1')
     expect(h.wm.deckExpandActive().phase).toBe('expanded')
     const afterExpJump = h.wm.deckNavigate('r')
     expect(afterExpJump.displayId).toBe('secondary')
     expect(afterExpJump.activeHwnd).toBe('s1')
-    expect(h.wm.getDeckState('primary').phase).toBe('deck')
+    expect(h.wm.getDeckState('primary').phase).toBe('expanded')
+    const backToPrimary = h.wm.deckNavigate('l')
+    expect(backToPrimary.displayId).toBe('primary')
+    expect(backToPrimary.phase).toBe('expanded')
+    expect(backToPrimary.activeHwnd).toBe('p1')
     h.wm.dispose()
 
     // 空副屏会被跳过；空主屏直接跳转到有窗口的第三块显示器
@@ -1095,8 +1139,28 @@ describe('Phase 10.5: primary-only home & cross-monitor Win+Arrow navigation', (
       if (node.kind === 'leaf') return [node.hwnd]
       return [...collectLeaves(node.first), ...collectLeaves(node.second)]
     }
-    const primary = makeDisplay('primary', true, 0)
-    const secondary = makeDisplay('secondary', false, 1920)
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'secondary-key',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
     let secMode: 'agent-deck' | 'tiling' = 'agent-deck'
     const windows: OsWindowInfo[] = [
       makeWin('p1', 'P1', { x: 100, y: 100, w: 800, h: 600 }, { displayId: 'primary' }),
@@ -2374,6 +2438,122 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+W focus, >5 stack, un
     expect(afterNew.pages.map((p) => p.hwnd)).toEqual(['d', 'b', 'a', 'c'])
     expect(afterNew.activeIndex).toBe(0)
     expect(afterNew.activeHwnd).toBe('d')
+
+    wm.dispose()
+  })
+
+  it('preserves expanded window full size when switching to chat or another monitor', () => {
+    const wa: SimpleRect = { x: 0, y: 40, w: 1920, h: 1040 }
+    const homePreserved = computeDeckLayoutPx(['w1', 'w2'], 0, 'home', wa, 1, DEFAULT_DECK_CONFIG, {
+      hasHome: true,
+      preserveExpanded: true,
+    })
+    expect(homePreserved.orderedPlacements[0].rectPx).toEqual(wa)
+
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'secondary-key',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const lastRectByHwnd = new Map<string, SimpleRect>()
+    const stackEvents: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => [primary, secondary],
+      getManagedDisplays: () => [primary, secondary],
+      listWindows: () => [
+        makeWin('p1', 'P1', { x: 20, y: 60, w: 800, h: 600 }, { displayId: 'primary' }),
+        makeWin('s1', 'S1', { x: 1940, y: 60, w: 800, h: 600 }, { displayId: 'secondary' }),
+      ],
+      applyBatch: (p) => {
+        for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      applyStackBatch: (p) => {
+        stackEvents.push(p.map((x) => ({ hwnd: x.hwnd, rect: { ...x.rect } })))
+        for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      getWorkArea: (did) => (did === 'secondary' ? secondary.workAreaPx : primary.workAreaPx),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: () => true,
+      focusAgentHome: () => undefined,
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r', 'primary')
+    expect(wm.deckExpandActive('primary').phase).toBe('expanded')
+    expect(lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+
+    // 1) expanded -> deckFocusHome (Win+S)：p1 保持 workAreaPx 不缩小
+    stackEvents.length = 0
+    wm.deckFocusHome('primary')
+    expect(wm.getDeckState('primary').phase).toBe('home')
+    expect(lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+
+    // 通过 deckNavigate('r') 返回保持 expanded
+    expect(wm.deckNavigate('r', 'primary').phase).toBe('expanded')
+
+    // 通过 deckReturnFromHome() 返回保持 expanded
+    wm.deckFocusHome('primary')
+    expect(lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+    expect(wm.deckReturnFromHome().phase).toBe('expanded')
+
+    // 通过 deckJumpToPage 返回保持 expanded
+    wm.deckFocusHome('primary')
+    expect(wm.deckJumpToPage('p1', 'primary').phase).toBe('expanded')
+
+    // 通过 win-foreground 返回保持 expanded
+    wm.deckFocusHome('primary')
+    vi.useFakeTimers()
+    try {
+      vi.advanceTimersByTime(350)
+      wm.handleWinEvent({ type: 'win-foreground', hwnd: 'p1' })
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(wm.getDeckState('primary').phase).toBe('expanded')
+
+    // 2) expanded -> Win+Left 回到 Chat -> p1 保持 full workArea -> Win+Right 回到 expanded
+    expect(wm.deckNavigate('l', 'primary').phase).toBe('home')
+    expect(lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+    expect(wm.deckNavigate('r', 'primary').phase).toBe('expanded')
+
+    // 3) 副屏 expanded -> 跨到主屏 -> 副屏保持 expanded -> 再跨回副屏仍为 expanded
+    wm.deckNavigate('r', 'primary') // 切到副屏 s1
+    expect(wm.deckExpandActive('secondary').phase).toBe('expanded')
+    expect(lastRectByHwnd.get('s1')).toEqual(secondary.workAreaPx)
+
+    const crossedToPrimary = wm.deckNavigate('l', 'secondary')
+    expect(crossedToPrimary.displayId).toBe('primary')
+    expect(wm.getDeckState('secondary').phase).toBe('expanded')
+    expect(lastRectByHwnd.get('s1')).toEqual(secondary.workAreaPx)
+
+    const backToSecondary = wm.deckNavigate('r', 'primary')
+    expect(backToSecondary.displayId).toBe('secondary')
+    expect(backToSecondary.phase).toBe('expanded')
+    expect(backToSecondary.activeHwnd).toBe('s1')
+    expect(lastRectByHwnd.get('s1')).toEqual(secondary.workAreaPx)
 
     wm.dispose()
   })

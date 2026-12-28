@@ -27,6 +27,7 @@ import type {
   AgentToolSummary,
   AgentWorkspace,
   DeckConfig,
+  DeckPhase,
   DeckState,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
@@ -440,6 +441,8 @@ export interface WindowManagerServiceContract {
   deckRestoreFromExpanded(displayId?: string): DeckState
   deckParkActive(displayId?: string): DeckState
   deckUnpark(hwnd?: string, displayId?: string): DeckState
+  getParkedFocusState(): { displayId: string; hwnd: string } | null
+  deckFocusParkedWindow(hwnd: string, displayId?: string): boolean
   deckToggleParkedFocus(displayId?: string): {
     focused: boolean
     displayId: string | null
@@ -450,6 +453,12 @@ export interface WindowManagerServiceContract {
   hasAnyParkedWindows(): boolean
   getAllParkedHwnds(): string[]
   deckFocusHome(displayId?: string): DeckState
+  deckReturnFromHome(options?: {
+    displayId?: string
+    phase?: 'router-viewer' | 'deck' | 'expanded' | 'desktop'
+    hwnd?: string
+    focusActive?: boolean
+  }): { returned: boolean; phase: DeckPhase; state: DeckState }
   deckJumpToPage(hwnd: string, displayId?: string): DeckState
   deckToggleHome(displayId?: string): DeckState
   deckToggleDesktop(
