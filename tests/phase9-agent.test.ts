@@ -1145,6 +1145,10 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
         { id: 'custom-model-a', label: 'custom-model-a' },
         { id: 'custom-model-b', label: 'Model B' },
       ],
+      reasoningByModel: {
+        'custom-model-a': { options: [] },
+        'custom-model-b': { options: [] },
+      },
     })
     expect(capturedCalls.at(-1)?.headers.Authorization).toBe('Bearer sk-oa')
     expect(capturedCalls.at(-1)?.url).toBe('https://proxy.example/v1/models')
@@ -1554,8 +1558,17 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(base.reasoningOptions).toEqual([{ id: 'low', label: 'Low' }])
     expect(base.currentReasoning).toBe('low')
 
-    // 已选模型：将其应用到探测会话后会返回该模型自身的选项列表。
-    const deep = await agent.listModelsForProvider('acp', 'opencode', { modelId: 'deep' })
+    // 未传 refresh 时切换 modelId 直接命中持久化缓存，不再拉起新探测进程。
+    const cachedDeepMiss = await agent.listModelsForProvider('acp', 'opencode', { modelId: 'deep' })
+    expect(setConfigCalls).toHaveLength(0)
+    expect(cachedDeepMiss.cached).toBe(true)
+    expect(cachedDeepMiss.reasoningOptions).toEqual([{ id: 'low', label: 'Low' }])
+
+    // 手动刷新（refresh: true）：应用选定模型到探测会话并缓存该模型自身的思考强度列表。
+    const deep = await agent.listModelsForProvider('acp', 'opencode', {
+      refresh: true,
+      modelId: 'deep',
+    })
     expect(setConfigCalls).toEqual([{ sessionId: 'acp-p-1', configId: 'model', value: 'deep' }])
     expect(deep.reasoningOptions).toEqual([
       { id: 'medium', label: 'Medium' },
@@ -1563,7 +1576,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     ])
     expect(deep.currentReasoning).toBe('high')
 
-    // 该模型的列表已缓存：再次查询不会访问 agent。
+    // 该模型的列表已持久化缓存：再次查询不会访问 agent。
     const cached = await agent.listModelsForProvider('acp', 'opencode', { modelId: 'deep' })
     expect(setConfigCalls).toHaveLength(1)
     expect(cached.reasoningOptions).toEqual(deep.reasoningOptions)
@@ -1574,6 +1587,7 @@ describe('Phase 9.5: MCP Client Manager & External Runtime Adapter', () => {
     expect(afterUpdate.reasoningOptions).toEqual([{ id: 'max', label: 'Max' }])
     expect(afterUpdate.currentReasoning).toBe('max')
 
+    await agent.providerCache.flush()
     await ctx.fiber.dispose()
   })
 

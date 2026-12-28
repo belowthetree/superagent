@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_AGENT_CONFIG,
@@ -15,6 +16,7 @@ import {
   type AgentApprovalRequest,
   type AgentConfig,
   type AgentEvent,
+  type AgentExternalRuntimeConfig,
   type AgentMemoryEntry,
   type AgentMessageBlock,
   type AgentQuestionRequest,
@@ -35,7 +37,9 @@ import {
   type ExternalMcpTokenMeta,
   type LlmMessage,
   type McpServerHealth,
+  type ProviderModeOption,
   type ProviderModelsResponse,
+  type ProviderReasoningSnapshot,
   type RouterTrustLevel,
   type SessionUsageSummary,
   type SubagentProfile,
@@ -74,6 +78,10 @@ import {
   CodexRuntimeAdapter,
   type CodexConnectionFactory,
 } from './codex-runtime'
+import {
+  ProviderDiscoveryCache,
+  type ProviderDiscoveryCacheEntry,
+} from './provider-discovery-cache'
 import { buildToolCallDetail } from './tool-detail-parser'
 import { AgentUsageStore } from './usage-store'
 import { ExternalMcpServer } from './external-mcp-server'
@@ -132,6 +140,43 @@ function isLegacyOpenCodeAcpEntry(entry: unknown): boolean {
     return false
   }
   return true
+}
+
+function sortStringRecord(obj?: Record<string, string>): Record<string, string> {
+  if (!obj) return {}
+  const out: Record<string, string> = {}
+  for (const k of Object.keys(obj).sort()) {
+    out[k] = obj[k]
+  }
+  return out
+}
+
+function buildLlmDiscoveryFingerprint(
+  p: Record<string, unknown> | undefined,
+  hasEffectiveApiKey?: boolean
+): string {
+  const rawKey = typeof p?.apiKey === 'string' ? p.apiKey.trim() : ''
+  const models = Array.isArray(p?.models) ? p.models : []
+  return JSON.stringify({
+    provider: typeof p?.provider === 'string' ? p.provider : '',
+    api: typeof p?.api === 'string' ? p.api : '',
+    baseUrl: typeof p?.baseUrl === 'string' ? p.baseUrl.trim().replace(/\/+$/, '') : '',
+    hasApiKey: Boolean(rawKey || hasEffectiveApiKey),
+    apiKeyHash: rawKey
+      ? crypto.createHash('sha256').update(rawKey).digest('hex').slice(0, 12)
+      : '',
+    models,
+  })
+}
+
+function buildAcpDiscoveryFingerprint(entry: AgentExternalRuntimeConfig): string {
+  return JSON.stringify({
+    protocol: entry.protocol ?? 'acp',
+    command: entry.command?.trim() ?? '',
+    args: Array.isArray(entry.args) ? entry.args : [],
+    cwd: entry.cwd?.trim() ?? '',
+    env: sortStringRecord(entry.env),
+  })
 }
 
 function summarizeArgs(args: unknown): string {
@@ -244,6 +289,7 @@ export class AgentService extends Service implements AgentServiceContract {
   readonly loopbackMcp: HostToolMcpBridge
   readonly usageStore: AgentUsageStore
   readonly externalMcpServer: ExternalMcpServer
+  readonly providerCache: ProviderDiscoveryCache
 
   private readonly ownerCtx: Context
   private readonly state: {
@@ -256,8 +302,14 @@ export class AgentService extends Service implements AgentServiceContract {
     runtimes: Map<string, AgentRuntimeAdapter>
     acpAdapters: Map<
       string,
-      { adapter: AcpRuntimeAdapter | CodexRuntimeAdapter; configJson: string }
+      {
+        adapter: AcpRuntimeAdapter | CodexRuntimeAdapter
+        configJson: string
+        discoveryFp: string
+      }
     >
+    llmDiscoveryFingerprints: Map<string, string>
+    inFlightDiscovery: Map<string, Promise<ProviderModelsResponse>>
     acpConnectionFactory: AcpConnectionFactory | null
     codexConnectionFactory: CodexConnectionFactory | null
     disposed: boolean
@@ -270,6 +322,8 @@ export class AgentService extends Service implements AgentServiceContract {
     sessionAllowedMutateTools: new Map(),
     runtimes: new Map(),
     acpAdapters: new Map(),
+    llmDiscoveryFingerprints: new Map(),
+    inFlightDiscovery: new Map(),
     acpConnectionFactory: null,
     codexConnectionFactory: null,
     disposed: false,
@@ -279,6 +333,7 @@ export class AgentService extends Service implements AgentServiceContract {
     super(ctx, 'agent')
     this.ownerCtx = ctx
     this.sessionStore = new AgentSessionStore(ctx.hostDeps.userdataDir)
+    this.providerCache = new ProviderDiscoveryCache(ctx.hostDeps.userdataDir)
     this.sessionStore.setOnMemoriesChanged((entries) => {
       if (this.state.disposed) return
       this.ownerCtx.emit('agent:memories-updated', entries)
@@ -385,8 +440,23 @@ export class AgentService extends Service implements AgentServiceContract {
       })
     )
     this.syncExternalRuntimes(DEFAULT_AGENT_CONFIG)
-    void this.getConfig()
-      .then((cfg) => {
+    void Promise.all([this.providerCache.load(), this.ownerCtx.configPatch.getMerged()])
+      .then(([, merged]) => {
+        const liveLlms = new Map(
+          this.ownerCtx.llm.listProviders().map((p) => [p.id, p.hasApiKey])
+        )
+        for (const [id, p] of Object.entries(merged.llmProviders ?? {})) {
+          if (!p || p.removed) continue
+          this.state.llmDiscoveryFingerprints.set(
+            id,
+            buildLlmDiscoveryFingerprint(
+              p as unknown as Record<string, unknown>,
+              liveLlms.get(id)
+            )
+          )
+        }
+        const cfg = merged.agent ?? DEFAULT_AGENT_CONFIG
+        this.hydrateAdaptersFromCache()
         this.syncExternalRuntimes(cfg)
         return this.externalMcpServer.applyConfig(cfg.externalMcpServer)
       })
@@ -394,7 +464,41 @@ export class AgentService extends Service implements AgentServiceContract {
 
     ctx.on('config:patch-changed', () => {
       if (!this.state.disposed) {
-        void this.getConfig().then((cfg) => this.syncExternalRuntimes(cfg)).catch(() => undefined)
+        void this.ownerCtx.configPatch
+          .getMerged()
+          .then((merged) => {
+            this.syncExternalRuntimes(merged.agent ?? DEFAULT_AGENT_CONFIG, { pruneCache: true })
+            if (merged.llmProviders) {
+              const liveLlms = new Map(
+                this.ownerCtx.llm.listProviders().map((p) => [p.id, p.hasApiKey])
+              )
+              const existingLlmIds = new Set<string>()
+              for (const [id, p] of Object.entries(merged.llmProviders)) {
+                if (!p || p.removed) continue
+                existingLlmIds.add(id)
+                const nextFp = buildLlmDiscoveryFingerprint(
+                  p as unknown as Record<string, unknown>,
+                  liveLlms.get(id)
+                )
+                const prevFp = this.state.llmDiscoveryFingerprints.get(id)
+                if (prevFp !== undefined && prevFp !== nextFp) {
+                  void this.providerCache.delete('llm', id).catch(() => undefined)
+                }
+                this.state.llmDiscoveryFingerprints.set(id, nextFp)
+              }
+              for (const trackedId of Array.from(this.state.llmDiscoveryFingerprints.keys())) {
+                if (!existingLlmIds.has(trackedId)) {
+                  this.state.llmDiscoveryFingerprints.delete(trackedId)
+                }
+              }
+              for (const cachedId of this.providerCache.listIds('llm')) {
+                if (!existingLlmIds.has(cachedId)) {
+                  void this.providerCache.delete('llm', cachedId).catch(() => undefined)
+                }
+              }
+            }
+          })
+          .catch(() => undefined)
       }
     })
     ctx.on('sandbox:status-changed', () => {
@@ -534,15 +638,100 @@ export class AgentService extends Service implements AgentServiceContract {
     }
   }
 
-  private syncExternalRuntimes(cfg: AgentConfig): void {
+  private hydrateAdaptersFromCache(): void {
+    for (const [id, entry] of this.state.acpAdapters.entries()) {
+      const cached = this.providerCache.getSync('acp', id)
+      if (cached && (!cached.configFingerprint || cached.configFingerprint === entry.discoveryFp)) {
+        entry.adapter.hydrateFromCache(cached)
+      }
+    }
+  }
+
+  private broadcastProviderDiscovery(
+    providerKind: 'llm' | 'acp',
+    providerId: string,
+    data: ProviderModelsResponse
+  ): void {
+    if (this.state.disposed) return
+    this.ownerCtx.get('gateway')?.broadcast('agent:provider-discovery-updated', {
+      providerKind,
+      providerId,
+      data,
+    })
+  }
+
+  private handleAdapterDiscoveryUpdate(snapshot: ProviderDiscoveryCacheEntry): void {
+    if (this.state.disposed) return
+    void this.providerCache
+      .patch(snapshot.providerKind, snapshot.providerId, (prev) => {
+        const mergedReasoningByModel =
+          snapshot.modeMechanism === 'codex-mode' && snapshot.reasoningByModel
+            ? { ...snapshot.reasoningByModel }
+            : {
+                ...(prev?.reasoningByModel ?? {}),
+                ...(snapshot.reasoningByModel ?? {}),
+              }
+        const resolvedFingerprint =
+          snapshot.configFingerprint ??
+          prev?.configFingerprint ??
+          this.state.acpAdapters.get(snapshot.providerId)?.discoveryFp
+        const next: ProviderDiscoveryCacheEntry = {
+          ...(prev ?? snapshot),
+          ...snapshot,
+          models: snapshot.models.length > 0 ? snapshot.models : (prev?.models ?? []),
+          modes:
+            snapshot.modes && snapshot.modes.length > 0
+              ? snapshot.modes
+              : prev?.modes,
+          ...(resolvedFingerprint ? { configFingerprint: resolvedFingerprint } : {}),
+          updatedAt: Date.now(),
+        }
+        if (snapshot.reasoningOptions && snapshot.reasoningOptions.length > 0) {
+          next.reasoningOptions = snapshot.reasoningOptions.map((r) => ({ ...r }))
+          if (snapshot.currentReasoning !== undefined) {
+            next.currentReasoning = snapshot.currentReasoning
+          } else {
+            delete next.currentReasoning
+          }
+        } else {
+          delete next.reasoningOptions
+          delete next.currentReasoning
+        }
+        if (Object.keys(mergedReasoningByModel).length > 0) {
+          next.reasoningByModel = mergedReasoningByModel
+        } else {
+          delete next.reasoningByModel
+        }
+        return next
+      })
+      .then((saved) => {
+        if (!saved) return
+        this.broadcastProviderDiscovery(
+          saved.providerKind,
+          saved.providerId,
+          this.providerCache.toResponse(saved)
+        )
+      })
+      .catch(() => undefined)
+  }
+
+  private handleAdapterModeEvent(ev: Extract<AgentEvent, { type: 'mode-updated' }>): void {
+    if (this.state.disposed) return
+    void this.sessionStore.updateSessionMode(ev.sessionId, ev.currentMode).catch(() => undefined)
+    this.emitAgentEvent(ev)
+  }
+
+  private syncExternalRuntimes(cfg: AgentConfig, opts?: { pruneCache?: boolean }): void {
     const external = cfg.externalRuntimes ?? {}
     const activeIds = new Set<string>()
     for (const [id, entry] of Object.entries(external)) {
       if (!entry || !isLocalAgentRuntimeConfig(entry)) continue
       activeIds.add(id)
       const configJson = JSON.stringify(entry)
+      const discoveryFp = buildAcpDiscoveryFingerprint(entry)
       const existing = this.state.acpAdapters.get(id)
       if (existing && existing.configJson === configJson) continue
+      const discoveryChanged = Boolean(existing && existing.discoveryFp !== discoveryFp)
       if (existing) existing.adapter.dispose()
       const adapter =
         entry.protocol === 'codex-app-server'
@@ -552,6 +741,8 @@ export class AgentService extends Service implements AgentServiceContract {
               permissionBridge: this.createAcpPermissionBridge(),
               questionBridge: this.createAcpQuestionBridge(),
               connectionFactory: this.state.codexConnectionFactory ?? undefined,
+              onDiscoveryUpdate: (snap) => this.handleAdapterDiscoveryUpdate(snap),
+              onModeEvent: (ev) => this.handleAdapterModeEvent(ev),
             })
           : new AcpRuntimeAdapter({
               id,
@@ -559,8 +750,21 @@ export class AgentService extends Service implements AgentServiceContract {
               permissionBridge: this.createAcpPermissionBridge(),
               questionBridge: this.createAcpQuestionBridge(),
               connectionFactory: this.state.acpConnectionFactory ?? undefined,
+              onDiscoveryUpdate: (snap) => this.handleAdapterDiscoveryUpdate(snap),
+              onModeEvent: (ev) => this.handleAdapterModeEvent(ev),
             })
-      this.state.acpAdapters.set(id, { adapter, configJson })
+      const cached = this.providerCache.getSync('acp', id)
+      const cachedMatchesTarget = Boolean(
+        cached &&
+          (cached.configFingerprint === discoveryFp ||
+            (!opts?.pruneCache && !cached.configFingerprint))
+      )
+      if (discoveryChanged && !cachedMatchesTarget) {
+        void this.providerCache.delete('acp', id).catch(() => undefined)
+      } else if (cached) {
+        adapter.hydrateFromCache(cached)
+      }
+      this.state.acpAdapters.set(id, { adapter, configJson, discoveryFp })
       this.state.runtimes.set(id, adapter)
     }
     for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
@@ -569,6 +773,9 @@ export class AgentService extends Service implements AgentServiceContract {
         this.state.acpAdapters.delete(id)
         if (this.state.runtimes.get(id) === entry.adapter) {
           this.state.runtimes.delete(id)
+        }
+        if (opts?.pruneCache) {
+          void this.providerCache.delete('acp', id).catch(() => undefined)
         }
       }
     }
@@ -746,6 +953,11 @@ export class AgentService extends Service implements AgentServiceContract {
       (providerKind: 'llm' | 'acp', providerId: string, opts?: { refresh?: boolean; modelId?: string }) =>
         this.listModelsForProvider(providerKind, providerId, opts)
     )
+    gw.expose(
+      'agent.setSessionMode',
+      (sessionId: string | undefined, runtimeId: string, modeId: string) =>
+        this.setSessionMode(sessionId, runtimeId, modeId)
+    )
     gw.expose('agent.getConfig', () => this.getConfig())
     gw.expose('agent.updateConfig', (patch: Partial<AgentConfig>) => this.updateConfig(patch))
     gw.expose('agent.getPluginSource', (pluginId: string) =>
@@ -912,11 +1124,17 @@ export class AgentService extends Service implements AgentServiceContract {
           ...patch.quotas,
         }
       }
+      if (patch.defaultModeByRuntime) {
+        nextAgent.defaultModeByRuntime = {
+          ...(prevAgent.defaultModeByRuntime ?? {}),
+          ...patch.defaultModeByRuntime,
+        }
+      }
       cur.agent = nextAgent
       return cur
     })
     const next = await this.getConfig()
-    this.syncExternalRuntimes(next)
+    this.syncExternalRuntimes(next, { pruneCache: true })
     await this.externalMcpServer.applyConfig(next.externalMcpServer)
     this.ownerCtx.get('gateway')?.broadcast('agent:config-changed', next)
     return next
@@ -937,20 +1155,271 @@ export class AgentService extends Service implements AgentServiceContract {
     providerId: string,
     opts?: { refresh?: boolean; modelId?: string }
   ): Promise<ProviderModelsResponse> {
+    await this.providerCache.load()
+    const cached = this.providerCache.getSync(providerKind, providerId)
+    let currentFingerprint: string | undefined
+    let liveLlmHasKey = false
     if (providerKind === 'llm') {
-      return this.ownerCtx.llm.listProviderModels(providerId)
+      const merged = await this.ownerCtx.configPatch.getMerged()
+      const rawProv = merged.llmProviders?.[providerId]
+      const liveProv = this.ownerCtx.llm.listProviders().find((p) => p.id === providerId)
+      liveLlmHasKey = Boolean(liveProv?.hasApiKey)
+      if (rawProv && !rawProv.removed) {
+        currentFingerprint = buildLlmDiscoveryFingerprint(
+          rawProv as unknown as Record<string, unknown>,
+          liveLlmHasKey
+        )
+        this.state.llmDiscoveryFingerprints.set(providerId, currentFingerprint)
+      }
+    } else {
+      const cfg = await this.getConfig()
+      this.syncExternalRuntimes(cfg)
+      const rawAcp = cfg.externalRuntimes?.[providerId]
+      if (rawAcp) currentFingerprint = buildAcpDiscoveryFingerprint(rawAcp)
+    }
+    const fingerprintMismatch = Boolean(
+      cached?.configFingerprint &&
+        currentFingerprint &&
+        cached.configFingerprint !== currentFingerprint
+    )
+    const catalogNowHasKey = Boolean(
+      providerKind === 'llm' &&
+        !cached?.configFingerprint &&
+        cached?.source === 'catalog' &&
+        liveLlmHasKey
+    )
+    if (
+      !opts?.refresh &&
+      cached &&
+      !fingerprintMismatch &&
+      !catalogNowHasKey &&
+      (cached.models.length > 0 || (cached.modes?.length ?? 0) > 0)
+    ) {
+      return this.providerCache.toResponse(cached, opts?.modelId)
+    }
+
+    const inFlightKey = `${providerKind}:${providerId}:${opts?.modelId ?? ''}:${opts?.refresh ? 'r' : 'c'}`
+    const existingFlight = this.state.inFlightDiscovery.get(inFlightKey)
+    if (existingFlight) return existingFlight
+
+    const task = (async (): Promise<ProviderModelsResponse> => {
+      let res: ProviderModelsResponse
+      let adapterSnap: ProviderDiscoveryCacheEntry | null = null
+      if (providerKind === 'llm') {
+        res = await this.ownerCtx.llm.listProviderModels(providerId)
+      } else {
+        const cfg = await this.getConfig()
+        this.syncExternalRuntimes(cfg)
+        const entry = this.state.acpAdapters.get(providerId)
+        if (!entry) {
+          return {
+            models: [{ id: 'default', label: '默认模型（跟随智能体）' }],
+            source: 'catalog',
+            error: `未找到 ACP 智能体配置: ${providerId}`,
+          }
+        }
+        res = await entry.adapter.listModels({ refresh: true, modelId: opts?.modelId })
+        adapterSnap = entry.adapter.getDiscoverySnapshot()
+      }
+
+      const hasUsefulData = res.models.length > 0 || (res.modes?.length ?? 0) > 0
+      if (res.error || !hasUsefulData) {
+        if (
+          cached &&
+          !fingerprintMismatch &&
+          (cached.models.length > 0 || (cached.modes?.length ?? 0) > 0)
+        ) {
+          return {
+            ...this.providerCache.toResponse(cached, opts?.modelId),
+            ...(res.error ? { error: res.error } : {}),
+          }
+        }
+        return res
+      }
+
+      const cleanModel =
+        opts?.modelId && opts.modelId !== 'default' ? opts.modelId.trim() : undefined
+      const now = Date.now()
+      const saved = await this.providerCache.patch(providerKind, providerId, (prev) => {
+        const isCodex = providerKind === 'acp' && adapterSnap?.modeMechanism === 'codex-mode'
+        const reasoningByModel: Record<string, ProviderReasoningSnapshot> =
+          providerKind === 'llm' && res.reasoningByModel
+            ? { ...res.reasoningByModel }
+            : isCodex && adapterSnap?.reasoningByModel
+              ? { ...adapterSnap.reasoningByModel }
+              : {
+                  ...(prev?.reasoningByModel ?? {}),
+                  ...(res.reasoningByModel ?? {}),
+                  ...(adapterSnap?.reasoningByModel ?? {}),
+                }
+        if (cleanModel && providerKind === 'acp' && !isCodex) {
+          if (res.reasoningOptions && res.reasoningOptions.length > 0) {
+            reasoningByModel[cleanModel] = {
+              options: res.reasoningOptions.map((r) => ({ ...r })),
+              ...(res.currentReasoning !== undefined ? { current: res.currentReasoning } : {}),
+            }
+          } else {
+            reasoningByModel[cleanModel] = { options: [] }
+          }
+        }
+        return {
+          providerKind,
+          providerId,
+          models: res.models.map((m) => ({ ...m })),
+          source: res.source,
+          currentModel: res.currentModel ?? adapterSnap?.currentModel ?? prev?.currentModel,
+          modes:
+            res.modes && res.modes.length > 0
+              ? res.modes.map((m) => ({ ...m }))
+              : (adapterSnap?.modes ?? prev?.modes),
+          currentMode: res.currentMode ?? adapterSnap?.currentMode ?? prev?.currentMode,
+          modeMechanism: adapterSnap?.modeMechanism ?? prev?.modeMechanism,
+          modeConfigId: adapterSnap?.modeConfigId ?? prev?.modeConfigId,
+          modelConfigId: adapterSnap?.modelConfigId ?? prev?.modelConfigId,
+          reasoningConfigId: adapterSnap?.reasoningConfigId ?? prev?.reasoningConfigId,
+          reasoningOptions:
+            providerKind === 'acp'
+              ? res.reasoningOptions !== undefined
+                ? res.reasoningOptions.length > 0
+                  ? res.reasoningOptions.map((r) => ({ ...r }))
+                  : undefined
+                : isCodex
+                  ? adapterSnap?.reasoningOptions
+                  : undefined
+              : res.reasoningOptions && res.reasoningOptions.length > 0
+                ? res.reasoningOptions.map((r) => ({ ...r }))
+                : undefined,
+          currentReasoning:
+            providerKind === 'acp'
+              ? res.currentReasoning !== undefined
+                ? res.currentReasoning
+                : isCodex
+                  ? adapterSnap?.currentReasoning
+                  : undefined
+              : res.reasoningOptions && res.reasoningOptions.length > 0
+                ? res.currentReasoning
+                : undefined,
+          ...(Object.keys(reasoningByModel).length > 0 ? { reasoningByModel } : {}),
+          ...(currentFingerprint ? { configFingerprint: currentFingerprint } : {}),
+          updatedAt: now,
+        }
+      })
+
+      const out: ProviderModelsResponse = saved
+        ? {
+            ...this.providerCache.toResponse(saved, opts?.modelId),
+            cached: false,
+          }
+        : { ...res, cached: false, updatedAt: now }
+      this.broadcastProviderDiscovery(providerKind, providerId, out)
+      return out
+    })()
+
+    this.state.inFlightDiscovery.set(inFlightKey, task)
+    try {
+      return await task
+    } finally {
+      if (this.state.inFlightDiscovery.get(inFlightKey) === task) {
+        this.state.inFlightDiscovery.delete(inFlightKey)
+      }
+    }
+  }
+
+  async setSessionMode(
+    sessionId: string | undefined,
+    runtimeId: string,
+    modeId: string
+  ): Promise<{
+    ok: boolean
+    currentMode?: string
+    modes?: ProviderModeOption[]
+    error?: string
+  }> {
+    const cleanRuntime = runtimeId.trim()
+    const cleanMode = modeId.trim()
+    if (!cleanRuntime || !cleanMode) {
+      return { ok: false, error: 'runtimeId 与 modeId 不能为空' }
     }
     const cfg = await this.getConfig()
     this.syncExternalRuntimes(cfg)
-    const entry = this.state.acpAdapters.get(providerId)
-    if (!entry) {
-      return {
-        models: [{ id: 'default', label: '默认模型（跟随智能体）' }],
-        source: 'catalog',
-        error: `未找到 ACP 智能体配置: ${providerId}`,
+    let matchedSessionId: string | undefined
+    if (sessionId) {
+      const ses = await this.sessionStore.getSession(sessionId).catch(() => null)
+      if (
+        ses &&
+        ((ses.providerKind === 'acp' && ses.providerId === cleanRuntime) ||
+          ses.runtimeId === cleanRuntime)
+      ) {
+        matchedSessionId = sessionId
       }
     }
-    return entry.adapter.listModels(opts)
+    const entry = this.state.acpAdapters.get(cleanRuntime)
+    let result: {
+      ok: boolean
+      currentMode?: string
+      modes?: ProviderModeOption[]
+      error?: string
+    } = { ok: true, currentMode: cleanMode }
+    if (entry?.adapter.setSessionMode) {
+      result = await entry.adapter.setSessionMode(matchedSessionId ?? '', cleanMode)
+      if (!result.ok) return result
+    }
+    const finalMode = result.currentMode ?? cleanMode
+    await this.updateConfig({
+      defaultModeByRuntime: {
+        [cleanRuntime]: finalMode,
+      },
+    })
+    if (matchedSessionId) {
+      await this.sessionStore.updateSessionMode(matchedSessionId, finalMode)
+    }
+    if (entry) {
+      const rawAcp = cfg.externalRuntimes?.[cleanRuntime]
+      const currentFp = rawAcp ? buildAcpDiscoveryFingerprint(rawAcp) : undefined
+      const saved = await this.providerCache.patch('acp', cleanRuntime, (prev) => {
+        if (!prev) {
+          const snap = entry.adapter.getDiscoverySnapshot()
+          return snap
+            ? {
+                ...snap,
+                currentMode: finalMode,
+                ...(currentFp ? { configFingerprint: currentFp } : {}),
+                updatedAt: Date.now(),
+              }
+            : null
+        }
+        return {
+          ...prev,
+          currentMode: finalMode,
+          ...(result.modes && result.modes.length > 0
+            ? { modes: result.modes.map((m) => ({ ...m })) }
+            : {}),
+          updatedAt: Date.now(),
+        }
+      })
+      if (saved) {
+        this.broadcastProviderDiscovery(
+          'acp',
+          cleanRuntime,
+          this.providerCache.toResponse(saved)
+        )
+      }
+    }
+    if (matchedSessionId) {
+      this.emitAgentEvent({
+        type: 'mode-updated',
+        sessionId: matchedSessionId,
+        runtimeId: cleanRuntime,
+        currentMode: finalMode,
+        ...(result.modes ? { modes: result.modes } : {}),
+        ts: Date.now(),
+      })
+    }
+    return {
+      ok: true,
+      currentMode: finalMode,
+      ...(result.modes ? { modes: result.modes } : {}),
+    }
   }
 
   getStatus(): AgentStatusSummary {
@@ -1472,6 +1941,7 @@ export class AgentService extends Service implements AgentServiceContract {
       this.mcpManager.disposeAll(),
       this.loopbackMcp.dispose(),
       this.externalMcpServer.close(),
+      this.providerCache.flush(),
     ])
     for (const entry of this.state.acpAdapters.values()) {
       entry.adapter.dispose()
@@ -1586,6 +2056,19 @@ export class AgentService extends Service implements AgentServiceContract {
     }
 
     const runtimeId = resolvedRuntimeId
+    if (runtimeId !== 'builtin') {
+      const resolvedModeId =
+        effectiveReq.modeId?.trim() ||
+        session.modeId?.trim() ||
+        cfg.defaultModeByRuntime?.[runtimeId]?.trim() ||
+        undefined
+      if (resolvedModeId) {
+        effectiveReq.modeId = resolvedModeId
+        if (resolvedModeId !== session.modeId) {
+          await this.sessionStore.updateSessionMode(session.id, resolvedModeId).catch(() => undefined)
+        }
+      }
+    }
     const adapter = this.state.runtimes.get(runtimeId)
     const runId =
       effectiveReq.runId?.trim() ||
@@ -2220,6 +2703,7 @@ export class AgentService extends Service implements AgentServiceContract {
           prompt: req.prompt,
           model: req.model,
           reasoningEffort: req.reasoningEffort,
+          modeId: req.modeId,
           activeDisplayId: req.activeDisplayId,
           workspaceCwd: workspace?.rootPath,
           attachments: req.attachments,

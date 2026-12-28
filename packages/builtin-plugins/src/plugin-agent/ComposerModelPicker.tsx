@@ -27,7 +27,10 @@ export interface ComposerTarget {
 }
 
 export interface ComposerModelPickerProps {
-  rpc: { invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T> }
+  rpc: {
+    invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
+    on?: <T = unknown>(event: string, handler: (payload: T) => void) => () => void
+  }
   providers: LlmProviderConfig[]
   acpRuntimes: Array<{ id: string; config: AgentExternalRuntimeConfig }>
   value: ComposerTarget
@@ -208,6 +211,25 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     },
     [rpc, onModelsLoaded, value.providerKind, value.providerId, value.modelId]
   )
+
+  // 同步其他窗口/弹层手动刷新后的模型与模式缓存
+  useEffect(() => {
+    if (!rpc.on) return
+    return rpc.on<{
+      providerKind: 'llm' | 'acp'
+      providerId: string
+      data: ProviderModelsResponse
+    }>('agent:provider-discovery-updated', (ev) => {
+      if (!ev?.providerId || !ev.data) return
+      const key = makeRailKey(ev.providerKind, ev.providerId)
+      fetchedKeysRef.current.add(key)
+      setModelsCache((prev) => ({
+        ...prev,
+        [key]: ev.data,
+      }))
+      onModelsLoaded?.(ev.providerKind, ev.providerId, ev.data)
+    })
+  }, [rpc, onModelsLoaded])
 
   // 弹层打开时，按需懒加载当前选中且已启用侧栏项的模型列表
   useEffect(() => {
@@ -717,8 +739,16 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                     disabled={isLoadingActive}
                     onClick={() => void fetchModelsFor(activeParsed.kind, activeParsed.id, true)}
                     className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
-                    title={l('刷新模型列表', 'Refresh models')}
-                    aria-label={l('刷新模型列表', 'Refresh models')}
+                    title={
+                      activeParsed.kind === 'acp'
+                        ? l('刷新模型、模式与思考强度', 'Refresh models, modes & reasoning')
+                        : l('刷新模型与思考强度', 'Refresh models & reasoning')
+                    }
+                    aria-label={
+                      activeParsed.kind === 'acp'
+                        ? l('刷新模型、模式与思考强度', 'Refresh models, modes & reasoning')
+                        : l('刷新模型与思考强度', 'Refresh models & reasoning')
+                    }
                   >
                     {isLoadingActive ? (
                       <Loader2 size={12} className="animate-spin" />

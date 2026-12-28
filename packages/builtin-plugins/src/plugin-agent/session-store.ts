@@ -218,6 +218,7 @@ export class AgentSessionStore {
       ...(detail.providerId ? { providerId: detail.providerId } : {}),
       ...(detail.modelId ? { modelId: detail.modelId } : {}),
       ...(detail.reasoningEffort ? { reasoningEffort: detail.reasoningEffort } : {}),
+      ...(detail.modeId ? { modeId: detail.modeId } : {}),
       ...(detail.tags && detail.tags.length > 0 ? { tags: detail.tags } : {}),
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
@@ -273,6 +274,7 @@ export class AgentSessionStore {
     providerId?: string
     modelId?: string
     reasoningEffort?: string
+    modeId?: string
     tags?: string[]
   }): Promise<AgentSessionDetail> {
     return this.enqueue(async () => {
@@ -296,6 +298,7 @@ export class AgentSessionStore {
         ...(opts?.providerId ? { providerId: opts.providerId } : {}),
         ...(opts?.modelId ? { modelId: opts.modelId } : {}),
         ...(opts?.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
+        ...(opts?.modeId ? { modeId: opts.modeId } : {}),
         ...(tags && tags.length > 0 ? { tags } : {}),
         createdAt: now,
         updatedAt: now,
@@ -444,6 +447,18 @@ export class AgentSessionStore {
       if (!detail) return null
       if (unread) detail.unread = true
       else delete detail.unread
+      await this.writeSessionUnlocked(detail)
+      return this.extractMeta(detail)
+    })
+  }
+
+  async updateSessionMode(sessionId: string, modeId?: string): Promise<AgentSessionMeta | null> {
+    const clean = modeId?.trim() || undefined
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      if (clean) detail.modeId = clean
+      else delete detail.modeId
       await this.writeSessionUnlocked(detail)
       return this.extractMeta(detail)
     })

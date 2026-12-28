@@ -44,13 +44,13 @@ import {
   DEFAULT_SEARCH_ROUTER_MEMORY_POLICY,
   LLM_API_PROTOCOL_OPTIONS,
   LOCALE_DISPLAY_NAMES,
-  REASONING_EFFORT_OPTIONS,
   THIRD_PARTY_PROVIDER_PRESETS,
   formatAcpModelDisplay,
   formatModelOptionLabel,
   isLocalAgentRuntimeConfig,
   normalizeDeckHudSize,
   resolveEffectiveLocale,
+  resolveReasoningForModel,
   resolveSystemLocale,
   type AcpTestResult,
   type AgentApprovalPolicy,
@@ -183,22 +183,60 @@ function getMcpPresetLabels(l: TranslateL): Record<ExternalMcpAccessPreset, stri
 }
 
 function getReasoningOptionLabel(opt: { id: string; label: string }, l: TranslateL): string {
+  const lowerLabel = opt.label.trim().toLowerCase()
   switch (opt.id) {
     case 'default':
-      return l('默认', 'Default')
+      return opt.label === '默认' || lowerLabel === 'default' ? l('默认', 'Default') : opt.label
     case 'none':
-      return l('关闭', 'Off')
+      return opt.label === '关闭' || lowerLabel === 'none' ? l('关闭', 'Off') : opt.label
+    case 'minimal':
+      return opt.label === '极低' || lowerLabel === 'minimal' ? l('极低', 'Minimal') : opt.label
     case 'low':
-      return l('低', 'Low')
+      return opt.label === '低' || lowerLabel === 'low' ? l('低', 'Low') : opt.label
     case 'medium':
-      return l('中', 'Medium')
+      return opt.label === '中' || lowerLabel === 'medium' ? l('中', 'Medium') : opt.label
     case 'high':
-      return l('高', 'High')
+      return opt.label === '高' || lowerLabel === 'high' ? l('高', 'High') : opt.label
     case 'xhigh':
-      return l('极高', 'X-High')
+      return opt.label === '极高' || lowerLabel === 'xhigh' ? l('极高', 'X-High') : opt.label
+    case 'max':
+      return opt.label === '最大' || lowerLabel === 'max' ? l('最大', 'Max') : opt.label
     default:
       return opt.label
   }
+}
+
+function buildSettingsReasoningOptions(
+  rawOptions: Array<{ id: string; label: string }>,
+  current: string | undefined,
+  l: TranslateL
+): Array<{ id: string; label: string }> {
+  if (rawOptions.length === 0) return []
+  if (rawOptions.some((o) => o.id === 'default' || o.id === '')) {
+    return rawOptions
+  }
+  const currentOpt =
+    current !== undefined ? rawOptions.find((o) => o.id === current) : undefined
+  return [
+    {
+      id: 'default',
+      label: currentOpt
+        ? l('默认（{current}）', 'Default ({current})', {
+            current: getReasoningOptionLabel(currentOpt, l),
+          })
+        : l('默认', 'Default'),
+    },
+    ...rawOptions,
+  ]
+}
+
+function resolveEffectiveSettingsEffort(
+  options: Array<{ id: string; label: string }>,
+  currentValue: string
+): string {
+  if (options.length === 0) return ''
+  if (options.some((o) => o.id === currentValue)) return currentValue
+  return (options.find((o) => o.id === 'default' || o.id === '') ?? options[0]).id
 }
 
 function getProtocolHint(value: LlmApiProtocol, fallback: string, l: TranslateL): string {
@@ -1280,6 +1318,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     const id =
       subagentDraft.id ||
       `sub-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+    const subResolvedForSave = resolveReasoningForModel(
+      subagentDraftModels,
+      subagentDraft.modelId
+    )
+    const nextSubEffort =
+      subagentDraftModels === null
+        ? subagentDraft.reasoningEffort || 'default'
+        : subResolvedForSave.options.length > 0
+          ? subResolvedForSave.options.some((o) => o.id === subagentDraft.reasoningEffort)
+            ? subagentDraft.reasoningEffort
+            : 'default'
+          : undefined
     const nextItem: SubagentProfile = {
       id,
       name,
@@ -1287,7 +1337,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       providerKind: kind,
       providerId,
       modelId: subagentDraft.modelId.trim() || (kind === 'acp' ? 'default' : ''),
-      reasoningEffort: subagentDraft.reasoningEffort || 'default',
+      ...(nextSubEffort !== undefined ? { reasoningEffort: nextSubEffort } : {}),
       enabled: subagentDraft.enabled,
     }
     const curList = agentConfig?.agents?.subagents ?? []
@@ -1338,6 +1388,46 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   }
 
   const searchAgentBinding = agentConfig?.agents?.searchAgent ?? null
+  const activeSettingsBindingsRef = useRef<{
+    search: AgentRoleBinding | null
+    routerRuntime: string
+    subagentProvider: string
+  }>({ search: null, routerRuntime: '', subagentProvider: '' })
+  activeSettingsBindingsRef.current = {
+    search: searchAgentBinding,
+    routerRuntime: routerDraft?.providerEncoded ?? '',
+    subagentProvider: subagentDraft?.providerEncoded ?? '',
+  }
+
+  useEffect(() => {
+    return rpc.on<{
+      providerKind: 'llm' | 'acp'
+      providerId: string
+      data: ProviderModelsResponse
+    }>('agent:provider-discovery-updated', (ev) => {
+      if (!ev?.providerId || !ev.data) return
+      const prefix = `${ev.providerKind}:${ev.providerId}:`
+      for (const key of Array.from(providerModelsCache.keys())) {
+        if (key.startsWith(prefix)) providerModelsCache.delete(key)
+      }
+      providerModelsCache.set(makeModelsCacheKey(ev.providerKind, ev.providerId), ev.data)
+      const encoded = `${ev.providerKind}:${ev.providerId}`
+      const bindings = activeSettingsBindingsRef.current
+      if (
+        bindings.search &&
+        bindings.search.providerKind === ev.providerKind &&
+        bindings.search.providerId === ev.providerId
+      ) {
+        setSearchAgentModels(ev.data)
+      }
+      if (bindings.routerRuntime === encoded) {
+        setRouterDraftModels(ev.data)
+      }
+      if (bindings.subagentProvider === encoded) {
+        setSubagentDraftModels(ev.data)
+      }
+    })
+  }, [rpc])
 
   useEffect(() => {
     if (
@@ -1455,10 +1545,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       const res = await loadModelsForSearchBinding(finalBinding, false, true)
       if (res) {
         const curEffort = finalBinding.reasoningEffort ?? 'default'
-        const nextEffortOptions =
-          res.reasoningOptions && res.reasoningOptions.length > 0
-            ? res.reasoningOptions
-            : REASONING_EFFORT_OPTIONS
+        const nextEffortOptions = resolveReasoningForModel(res, modelId).options
         if (curEffort !== 'default' && !nextEffortOptions.some((o) => o.id === curEffort)) {
           const resetBinding: AgentRoleBinding = { ...finalBinding, reasoningEffort: 'default' }
           const resetUpdated = await rpc
@@ -1550,6 +1637,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       if (sep > 0) {
         const kind = routerDraft.providerEncoded.slice(0, sep) as 'llm' | 'acp'
         const id = routerDraft.providerEncoded.slice(sep + 1)
+        const routerResolvedForSave = resolveReasoningForModel(
+          routerDraftModels,
+          routerDraft.modelId
+        )
+        const allowRouterEffort =
+          routerDraft.reasoningEffort !== undefined &&
+          routerDraft.reasoningEffort !== 'default' &&
+          (routerDraftModels === null ||
+            (routerResolvedForSave.options.length > 0 &&
+              routerResolvedForSave.options.some((o) => o.id === routerDraft.reasoningEffort)))
         runtime =
           kind === 'acp'
             ? {
@@ -1557,20 +1654,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 providerKind: 'acp',
                 providerId: id,
                 ...(routerDraft.modelId.trim() ? { modelId: routerDraft.modelId.trim() } : {}),
-                ...(routerDraft.reasoningEffort !== undefined &&
-                routerDraft.reasoningEffort !== 'default'
-                  ? { reasoningEffort: routerDraft.reasoningEffort }
-                  : {}),
+                ...(allowRouterEffort ? { reasoningEffort: routerDraft.reasoningEffort } : {}),
               }
             : {
                 runtimeId: 'builtin',
                 providerKind: 'llm',
                 providerId: id,
                 ...(routerDraft.modelId.trim() ? { modelId: routerDraft.modelId.trim() } : {}),
-                ...(routerDraft.reasoningEffort !== undefined &&
-                routerDraft.reasoningEffort !== 'default'
-                  ? { reasoningEffort: routerDraft.reasoningEffort }
-                  : {}),
+                ...(allowRouterEffort ? { reasoningEffort: routerDraft.reasoningEffort } : {}),
               }
       }
     }
@@ -2310,12 +2401,20 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             const availableModels = searchAgentModels?.models ?? []
             const currentModelValue = searchAgentBinding?.modelId ?? ''
             const hasModelInList = availableModels.some((m) => m.id === currentModelValue)
-            const effortOptions =
-              searchAgentModels?.reasoningOptions && searchAgentModels.reasoningOptions.length > 0
-                ? searchAgentModels.reasoningOptions
-                : REASONING_EFFORT_OPTIONS
+            const resolvedSearchReasoning = resolveReasoningForModel(
+              searchAgentModels,
+              currentModelValue
+            )
+            const effortOptions = buildSettingsReasoningOptions(
+              resolvedSearchReasoning.options,
+              resolvedSearchReasoning.current,
+              l
+            )
             const currentEffortValue = searchAgentBinding?.reasoningEffort ?? 'default'
-            const hasEffortInList = effortOptions.some((o) => o.id === currentEffortValue)
+            const effectiveEffortValue = resolveEffectiveSettingsEffort(
+              effortOptions,
+              currentEffortValue
+            )
 
             const boundRouterId =
               searchAgentBinding?.routerId === undefined
@@ -2487,32 +2586,29 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 </option>
                               ))}
                             </select>
-                            <span
-                              className="text-[11px] shrink-0 pl-1"
-                              style={{ color: 'var(--desk-text-secondary)' }}
-                            >
-                              {l('思考强度', 'Reasoning')}
-                            </span>
-                            <select
-                              aria-label={l('搜索智能体思考强度', 'Search agent reasoning effort')}
-                              title={l('思考强度', 'Reasoning effort')}
-                              value={currentEffortValue}
-                              onChange={(e) => void handleChangeSearchReasoning(e.target.value)}
-                              className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
-                            >
-                              {!hasEffortInList && (
-                                <option value={currentEffortValue}>
-                                  {currentEffortValue === 'default'
-                                    ? l('默认', 'Default')
-                                    : currentEffortValue}
-                                </option>
-                              )}
-                              {effortOptions.map((o) => (
-                                <option key={o.id} value={o.id}>
-                                  {getReasoningOptionLabel(o, l)}
-                                </option>
-                              ))}
-                            </select>
+                            {effortOptions.length > 0 && (
+                              <>
+                                <span
+                                  className="text-[11px] shrink-0 pl-1"
+                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                >
+                                  {l('思考强度', 'Reasoning')}
+                                </span>
+                                <select
+                                  aria-label={l('搜索智能体思考强度', 'Search agent reasoning effort')}
+                                  title={l('思考强度', 'Reasoning effort')}
+                                  value={effectiveEffortValue}
+                                  onChange={(e) => void handleChangeSearchReasoning(e.target.value)}
+                                  className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
+                                >
+                                  {effortOptions.map((o) => (
+                                    <option key={o.id} value={o.id}>
+                                      {getReasoningOptionLabel(o, l)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </>
+                            )}
                             <button
                               onClick={() =>
                                 searchAgentBinding &&
@@ -2635,9 +2731,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   {formatAcpModelDisplay(sub.modelId)}
                                 </span>
                               )}
-                              <span className="desk-chip">
-                                {l('思考', 'Reasoning')}: {effortLabel}
-                              </span>
+                              {sub.reasoningEffort && sub.reasoningEffort !== 'default' && (
+                                <span className="desk-chip">
+                                  {l('思考', 'Reasoning')}: {effortLabel}
+                                </span>
+                              )}
                             </div>
                             {sub.description && (
                               <div
@@ -2696,13 +2794,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 {subagentDraft && (() => {
                   const subModels = subagentDraftModels?.models ?? []
                   const hasSubModel = subModels.some((m) => m.id === subagentDraft.modelId)
-                  const subEffortOpts =
-                    subagentDraftModels?.reasoningOptions &&
-                    subagentDraftModels.reasoningOptions.length > 0
-                      ? subagentDraftModels.reasoningOptions
-                      : REASONING_EFFORT_OPTIONS
-                  const hasSubEffort = subEffortOpts.some(
-                    (o) => o.id === subagentDraft.reasoningEffort
+                  const resolvedSubReasoning = resolveReasoningForModel(
+                    subagentDraftModels,
+                    subagentDraft.modelId
+                  )
+                  const subEffortOpts = buildSettingsReasoningOptions(
+                    resolvedSubReasoning.options,
+                    resolvedSubReasoning.current,
+                    l
+                  )
+                  const effectiveSubEffort = resolveEffectiveSettingsEffort(
+                    subEffortOpts,
+                    subagentDraft.reasoningEffort
                   )
                   const canSaveSubagent = Boolean(
                     subagentDraft.name.trim() && subagentDraft.providerEncoded.includes(':')
@@ -2817,10 +2920,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 true
                               ).then((res) => {
                                 if (!res) return
-                                const nextOpts =
-                                  res.reasoningOptions && res.reasoningOptions.length > 0
-                                    ? res.reasoningOptions
-                                    : REASONING_EFFORT_OPTIONS
+                                const nextOpts = resolveReasoningForModel(res, nextModel).options
                                 setSubagentDraft((d) =>
                                   d &&
                                   d.modelId === nextModel &&
@@ -2853,35 +2953,32 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               </option>
                             ))}
                           </select>
-                          <span
-                            className="text-[11px] shrink-0 pl-1"
-                            style={{ color: 'var(--desk-text-secondary)' }}
-                          >
-                            {l('思考强度', 'Reasoning')}
-                          </span>
-                          <select
-                            aria-label={l('子智能体思考强度', 'Subagent reasoning effort')}
-                            className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
-                            value={subagentDraft.reasoningEffort}
-                            onChange={(e) =>
-                              setSubagentDraft((d) =>
-                                d ? { ...d, reasoningEffort: e.target.value } : d
-                              )
-                            }
-                          >
-                            {!hasSubEffort && (
-                              <option value={subagentDraft.reasoningEffort}>
-                                {subagentDraft.reasoningEffort === 'default'
-                                  ? l('默认', 'Default')
-                                  : subagentDraft.reasoningEffort}
-                              </option>
-                            )}
-                            {subEffortOpts.map((o) => (
-                              <option key={o.id} value={o.id}>
-                                {getReasoningOptionLabel(o, l)}
-                              </option>
-                            ))}
-                          </select>
+                          {subEffortOpts.length > 0 && (
+                            <>
+                              <span
+                                className="text-[11px] shrink-0 pl-1"
+                                style={{ color: 'var(--desk-text-secondary)' }}
+                              >
+                                {l('思考强度', 'Reasoning')}
+                              </span>
+                              <select
+                                aria-label={l('子智能体思考强度', 'Subagent reasoning effort')}
+                                className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
+                                value={effectiveSubEffort}
+                                onChange={(e) =>
+                                  setSubagentDraft((d) =>
+                                    d ? { ...d, reasoningEffort: e.target.value } : d
+                                  )
+                                }
+                              >
+                                {subEffortOpts.map((o) => (
+                                  <option key={o.id} value={o.id}>
+                                    {getReasoningOptionLabel(o, l)}
+                                  </option>
+                                ))}
+                              </select>
+                            </>
+                          )}
                           <button
                             type="button"
                             disabled={loadingSubagentDraftModels}
@@ -3244,13 +3341,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       const hasDraftModel = draftModels.some(
                         (m) => m.id === routerDraft.modelId
                       )
-                      const draftEffortOpts =
-                        routerDraftModels?.reasoningOptions &&
-                        routerDraftModels.reasoningOptions.length > 0
-                          ? routerDraftModels.reasoningOptions
-                          : REASONING_EFFORT_OPTIONS
-                      const hasDraftEffort = draftEffortOpts.some(
-                        (o) => o.id === routerDraft.reasoningEffort
+                      const resolvedDraftReasoning = resolveReasoningForModel(
+                        routerDraftModels,
+                        routerDraft.modelId
+                      )
+                      const draftEffortOpts = buildSettingsReasoningOptions(
+                        resolvedDraftReasoning.options,
+                        resolvedDraftReasoning.current,
+                        l
+                      )
+                      const effectiveDraftEffort = resolveEffectiveSettingsEffort(
+                        draftEffortOpts,
+                        routerDraft.reasoningEffort
                       )
                       const usesAcpDirect =
                         routerDraft.providerEncoded.startsWith('acp:') ||
@@ -3357,7 +3459,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                       nextModel,
                                       false,
                                       true
-                                    )
+                                    ).then((res) => {
+                                      if (!res) return
+                                      const nextOpts = resolveReasoningForModel(res, nextModel).options
+                                      setRouterDraft((d) =>
+                                        d &&
+                                        d.modelId === nextModel &&
+                                        d.reasoningEffort !== 'default' &&
+                                        !nextOpts.some((o) => o.id === d.reasoningEffort)
+                                          ? { ...d, reasoningEffort: 'default' }
+                                          : d
+                                      )
+                                    })
                                   }}
                                 >
                                   {loadingRouterDraftModels && (
@@ -3381,29 +3494,24 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                     </option>
                                   ))}
                                 </select>
-                                <select
-                                  aria-label={l('路由思考强度', 'Router reasoning effort')}
-                                  className="desk-field h-8 text-[12px] py-0 px-2.5 w-[108px] shrink-0"
-                                  value={routerDraft.reasoningEffort}
-                                  onChange={(e) =>
-                                    setRouterDraft((d) =>
-                                      d ? { ...d, reasoningEffort: e.target.value } : d
-                                    )
-                                  }
-                                >
-                                  {!hasDraftEffort && (
-                                    <option value={routerDraft.reasoningEffort}>
-                                      {routerDraft.reasoningEffort === 'default'
-                                        ? l('默认', 'Default')
-                                        : routerDraft.reasoningEffort}
-                                    </option>
-                                  )}
-                                  {draftEffortOpts.map((o) => (
-                                    <option key={o.id} value={o.id}>
-                                      {getReasoningOptionLabel(o, l)}
-                                    </option>
-                                  ))}
-                                </select>
+                                {draftEffortOpts.length > 0 && (
+                                  <select
+                                    aria-label={l('路由思考强度', 'Router reasoning effort')}
+                                    className="desk-field h-8 text-[12px] py-0 px-2.5 w-[108px] shrink-0"
+                                    value={effectiveDraftEffort}
+                                    onChange={(e) =>
+                                      setRouterDraft((d) =>
+                                        d ? { ...d, reasoningEffort: e.target.value } : d
+                                      )
+                                    }
+                                  >
+                                    {draftEffortOpts.map((o) => (
+                                      <option key={o.id} value={o.id}>
+                                        {getReasoningOptionLabel(o, l)}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
                                 <button
                                   type="button"
                                   disabled={loadingRouterDraftModels}

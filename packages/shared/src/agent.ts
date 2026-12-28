@@ -64,13 +64,60 @@ export interface ReasoningOptionItem {
   desc?: string
 }
 
+export interface ProviderModeOption {
+  id: string
+  label: string
+  desc?: string
+}
+
+export interface ProviderReasoningSnapshot {
+  options: ReasoningOptionItem[]
+  current?: string
+}
+
 export interface ProviderModelsResponse {
   models: ProviderModelOption[]
   source: 'endpoint' | 'acp' | 'catalog'
   currentModel?: string
+  modes?: ProviderModeOption[]
+  currentMode?: string
   reasoningOptions?: ReasoningOptionItem[]
   currentReasoning?: string
+  reasoningByModel?: Record<string, ProviderReasoningSnapshot>
+  cached?: boolean
+  updatedAt?: number
   error?: string
+}
+
+export function resolveReasoningForModel(
+  discovery: ProviderModelsResponse | null | undefined,
+  modelId?: string
+): { options: ReasoningOptionItem[]; current?: string } {
+  if (!discovery) return { options: [] }
+  const cleanModel = modelId && modelId !== 'default' ? modelId.trim() : undefined
+  if (
+    cleanModel &&
+    discovery.reasoningByModel &&
+    Object.prototype.hasOwnProperty.call(discovery.reasoningByModel, cleanModel)
+  ) {
+    const snap = discovery.reasoningByModel[cleanModel]
+    return {
+      options: Array.isArray(snap?.options) ? snap.options : [],
+      ...(snap?.current !== undefined ? { current: snap.current } : {}),
+    }
+  }
+  if (
+    cleanModel &&
+    discovery.source !== 'acp' &&
+    discovery.reasoningByModel &&
+    Object.keys(discovery.reasoningByModel).length > 0
+  ) {
+    return { options: [] }
+  }
+  return {
+    options: Array.isArray(discovery.reasoningOptions) ? discovery.reasoningOptions : [],
+    ...(discovery.currentReasoning !== undefined ? { current: discovery.currentReasoning } : {}),
+  }
 }
 
 /**
@@ -349,6 +396,7 @@ export interface AgentSlashCommand {
 export interface AgentConfig {
   defaultRuntime: string
   defaultReasoningEffort?: string
+  defaultModeByRuntime?: Record<string, string>
   maxSteps: number
   approvalPolicy: AgentApprovalPolicy
   memoryEnabled: boolean
@@ -365,6 +413,7 @@ export interface AgentConfig {
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   defaultRuntime: 'builtin',
   defaultReasoningEffort: 'default',
+  defaultModeByRuntime: {},
   maxSteps: 12,
   approvalPolicy: 'balanced',
   memoryEnabled: true,
@@ -658,6 +707,7 @@ export interface AgentSessionMeta {
   providerId?: string
   modelId?: string
   reasoningEffort?: string
+  modeId?: string
   tags?: string[]
   createdAt: number
   updatedAt: number
@@ -841,6 +891,15 @@ export type AgentEvent =
       runId: string
       runtimeId: string
       commands: AgentSlashCommand[]
+      ts: number
+    }
+  | {
+      type: 'mode-updated'
+      sessionId: string
+      runId?: string
+      runtimeId: string
+      currentMode: string
+      modes?: ProviderModeOption[]
       ts: number
     }
   | { type: 'step-done'; sessionId: string; runId: string; step: number; finishReason?: string; ts: number }

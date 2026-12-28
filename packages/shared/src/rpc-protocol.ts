@@ -4,7 +4,7 @@ import type { AppearanceConfig, LayoutMode, SimpleRect, SnapZone, ThemeTokens } 
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
-import type { AgentConfig } from './agent'
+import type { AgentConfig, ReasoningOptionItem } from './agent'
 import type { EdgeDockPluginState } from './edge-dock'
 import type {
   RouterStatusSummary,
@@ -278,6 +278,8 @@ export type LlmProviderType =
 export interface LlmModelDescriptor {
   id: string
   label?: string
+  reasoningOptions?: ReasoningOptionItem[]
+  defaultReasoning?: string
 }
 
 export interface LlmProviderPreset {
@@ -350,7 +352,13 @@ export const THIRD_PARTY_PROVIDER_PRESETS: LlmProviderPreset[] = [
       { id: 'gpt-4o', label: 'GPT-4o' },
       { id: 'gpt-4.1', label: 'GPT-4.1' },
       { id: 'gpt-4.1-mini', label: 'GPT-4.1 mini' },
-      { id: 'o3-mini', label: 'o3-mini' },
+      {
+        id: 'o3-mini',
+        label: 'o3-mini',
+        reasoningOptions: REASONING_EFFORT_OPTIONS.filter(
+          (o) => o.id === 'default' || o.id === 'low' || o.id === 'medium' || o.id === 'high'
+        ),
+      },
     ],
   },
   {
@@ -362,8 +370,16 @@ export const THIRD_PARTY_PROVIDER_PRESETS: LlmProviderPreset[] = [
     envVar: 'ANTHROPIC_API_KEY',
     desc: 'Claude Sonnet / Haiku 原生 Messages API',
     models: [
-      { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
-      { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet' },
+      {
+        id: 'claude-sonnet-4-20250514',
+        label: 'Claude Sonnet 4',
+        reasoningOptions: REASONING_EFFORT_OPTIONS,
+      },
+      {
+        id: 'claude-3-7-sonnet-latest',
+        label: 'Claude 3.7 Sonnet',
+        reasoningOptions: REASONING_EFFORT_OPTIONS,
+      },
       { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku' },
     ],
   },
@@ -376,8 +392,16 @@ export const THIRD_PARTY_PROVIDER_PRESETS: LlmProviderPreset[] = [
     envVar: 'GEMINI_API_KEY',
     desc: 'Gemini 2.5 Flash / Pro 原生协议',
     models: [
-      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      {
+        id: 'gemini-2.5-flash',
+        label: 'Gemini 2.5 Flash',
+        reasoningOptions: REASONING_EFFORT_OPTIONS,
+      },
+      {
+        id: 'gemini-2.5-pro',
+        label: 'Gemini 2.5 Pro',
+        reasoningOptions: REASONING_EFFORT_OPTIONS,
+      },
       { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
     ],
   },

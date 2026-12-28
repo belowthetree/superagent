@@ -18,6 +18,7 @@ import { createAnthropic } from '@ai-sdk/anthropic'
 import { createGoogleGenerativeAI } from '@ai-sdk/google'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import {
+  REASONING_EFFORT_OPTIONS,
   THIRD_PARTY_PROVIDER_PRESETS,
   type LlmApiProtocol,
   type LlmChatStreamRequest,
@@ -32,6 +33,8 @@ import {
   type LlmUsage,
   type ProviderModelOption,
   type ProviderModelsResponse,
+  type ProviderReasoningSnapshot,
+  type ReasoningOptionItem,
 } from '@superagent/shared'
 import type { LlmServiceContract } from '@superagent/host-kernel'
 
@@ -76,24 +79,214 @@ function inferApiProtocol(raw: Omit<LlmProviderConfig, 'hasApiKey'>): LlmApiProt
 }
 
 function resolveCatalogModels(raw: Omit<LlmProviderConfig, 'hasApiKey'>): LlmModelDescriptor[] {
+  const preset =
+    raw.provider !== 'custom'
+      ? THIRD_PARTY_PROVIDER_PRESETS.find((p) => p.id === raw.provider || p.id === raw.id)
+      : undefined
+  const presetModelById = new Map(
+    (preset?.models ?? []).map((m) => [m.id.trim(), m])
+  )
   const out: LlmModelDescriptor[] = []
   const seen = new Set<string>()
   const push = (item: LlmModelDescriptor) => {
     const id = item.id.trim()
     if (!id || seen.has(id)) return
     seen.add(id)
-    out.push({ id, ...(item.label ? { label: item.label } : {}) })
+    const presetMatch = presetModelById.get(id)
+    const effectiveReasoning =
+      item.reasoningOptions && item.reasoningOptions.length > 0
+        ? item.reasoningOptions
+        : presetMatch?.reasoningOptions
+    const effectiveDefaultReasoning =
+      item.defaultReasoning !== undefined
+        ? item.defaultReasoning
+        : presetMatch?.defaultReasoning
+    out.push({
+      id,
+      ...(item.label ? { label: item.label } : {}),
+      ...(effectiveReasoning && effectiveReasoning.length > 0
+        ? { reasoningOptions: effectiveReasoning.map((r) => ({ ...r })) }
+        : {}),
+      ...(effectiveDefaultReasoning !== undefined
+        ? { defaultReasoning: effectiveDefaultReasoning }
+        : {}),
+    })
   }
   if (Array.isArray(raw.models) && raw.models.length > 0) {
     for (const m of raw.models) push(m)
-  } else {
-    const preset = THIRD_PARTY_PROVIDER_PRESETS.find((p) => p.id === raw.provider || p.id === raw.id)
-    if (preset) {
-      for (const m of preset.models) push(m)
-    }
+  } else if (preset) {
+    for (const m of preset.models) push(m)
   }
   if (raw.model) push({ id: raw.model, label: raw.model })
   return out
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed || undefined
+}
+
+function parseReasoningEffortArray(raw: unknown): ReasoningOptionItem[] {
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  const out: ReasoningOptionItem[] = []
+  const seen = new Set<string>()
+  for (const el of raw) {
+    if (typeof el === 'string') {
+      const id = el.trim()
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      out.push({ id, label: id })
+      continue
+    }
+    const obj = asRecord(el)
+    if (!obj) continue
+    const id =
+      nonEmptyString(obj.reasoningEffort) ??
+      nonEmptyString(obj.reasoning_effort) ??
+      nonEmptyString(obj.id) ??
+      nonEmptyString(obj.value) ??
+      nonEmptyString(obj.level)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const label = nonEmptyString(obj.label) ?? nonEmptyString(obj.name) ?? id
+    const desc = nonEmptyString(obj.desc) ?? nonEmptyString(obj.description)
+    out.push({
+      id,
+      label,
+      ...(desc ? { desc } : {}),
+    })
+  }
+  return out
+}
+
+function extractModelReasoningSnapshot(item: Record<string, unknown>): ProviderReasoningSnapshot {
+  const capabilities = asRecord(item.capabilities)
+  const reasoningObj = asRecord(item.reasoning)
+  const thinkingObj = asRecord(item.thinking)
+  const capReasoning = asRecord(capabilities?.reasoning)
+  const capThinking = asRecord(capabilities?.thinking)
+
+  const current =
+    nonEmptyString(item.default_reasoning_effort) ??
+    nonEmptyString(item.defaultReasoningEffort) ??
+    nonEmptyString(item.default_thinking_level) ??
+    nonEmptyString(item.defaultThinkingLevel) ??
+    nonEmptyString(reasoningObj?.default) ??
+    nonEmptyString(thinkingObj?.default) ??
+    nonEmptyString(capReasoning?.default) ??
+    nonEmptyString(capThinking?.default)
+
+  const candidateArrays: unknown[] = [
+    item.supported_reasoning_efforts,
+    item.supportedReasoningEfforts,
+    item.reasoning_efforts,
+    item.reasoningEfforts,
+    item.reasoning_effort_options,
+    item.reasoningEffortOptions,
+    item.reasoning_options,
+    item.reasoningOptions,
+    item.thinking_levels,
+    item.thinkingLevels,
+    capabilities?.reasoning_efforts,
+    capabilities?.reasoningEfforts,
+    capabilities?.thinking_levels,
+    capabilities?.thinkingLevels,
+    capReasoning?.efforts,
+    capReasoning?.levels,
+    capReasoning?.options,
+    capThinking?.efforts,
+    capThinking?.levels,
+    capThinking?.options,
+    reasoningObj?.efforts,
+    reasoningObj?.levels,
+    reasoningObj?.options,
+    thinkingObj?.efforts,
+    thinkingObj?.levels,
+    thinkingObj?.options,
+  ]
+
+  for (const candidate of candidateArrays) {
+    const parsed = parseReasoningEffortArray(candidate)
+    if (parsed.length > 0) {
+      return {
+        options: parsed,
+        ...(current !== undefined ? { current } : {}),
+      }
+    }
+  }
+
+  const supportedParams = Array.isArray(item.supported_parameters)
+    ? item.supported_parameters
+    : []
+  const hasSupportedReasoningParam = supportedParams.some(
+    (p) => p === 'reasoning' || p === 'reasoning_effort' || p === 'thinking'
+  )
+
+  const supportsReasoning =
+    item.thinking === true ||
+    item.reasoning === true ||
+    item.supports_reasoning === true ||
+    item.supportsReasoning === true ||
+    capabilities?.thinking === true ||
+    capThinking?.supported === true ||
+    capabilities?.reasoning === true ||
+    capReasoning?.supported === true ||
+    reasoningObj?.supported === true ||
+    thinkingObj?.supported === true ||
+    hasSupportedReasoningParam
+
+  if (supportsReasoning) {
+    return {
+      options: REASONING_EFFORT_OPTIONS.map((o) => ({ ...o })),
+      ...(current !== undefined ? { current } : {}),
+    }
+  }
+
+  return { options: [] }
+}
+
+function buildCatalogReasoningByModel(
+  catalog: LlmModelDescriptor[]
+): Record<string, ProviderReasoningSnapshot> {
+  const out: Record<string, ProviderReasoningSnapshot> = {}
+  for (const m of catalog) {
+    const id = m.id.trim()
+    if (!id) continue
+    const options =
+      m.reasoningOptions && m.reasoningOptions.length > 0
+        ? m.reasoningOptions.map((r) => ({ ...r }))
+        : []
+    out[id] = {
+      options,
+      ...(m.defaultReasoning !== undefined ? { current: m.defaultReasoning } : {}),
+    }
+  }
+  return out
+}
+
+function buildCatalogReasoningResponse(
+  catalog: LlmModelDescriptor[],
+  defaultModelId?: string
+): Pick<ProviderModelsResponse, 'reasoningByModel' | 'reasoningOptions' | 'currentReasoning'> {
+  const reasoningByModel = buildCatalogReasoningByModel(catalog)
+  const cleanDefault = defaultModelId?.trim()
+  const defaultSnap = cleanDefault ? reasoningByModel[cleanDefault] : undefined
+  return {
+    ...(Object.keys(reasoningByModel).length > 0 ? { reasoningByModel } : {}),
+    ...(defaultSnap && defaultSnap.options.length > 0
+      ? {
+          reasoningOptions: defaultSnap.options.map((r) => ({ ...r })),
+          ...(defaultSnap.current !== undefined ? { currentReasoning: defaultSnap.current } : {}),
+        }
+      : {}),
+  }
 }
 
 function dedupeModelOptions(items: ProviderModelOption[]): ProviderModelOption[] {
@@ -626,11 +819,13 @@ export class LlmRouterService extends Service implements LlmServiceContract {
           const preset = THIRD_PARTY_PROVIDER_PRESETS.find((p) => p.id === req.providerId)
           return preset ? preset.models : []
         })()
+    const catalogReasoning = buildCatalogReasoningResponse(fallbackCatalog, stored?.model)
     const baseUrl = req.baseUrl.trim().replace(/\/+$/, '')
     if (!baseUrl) {
       return {
         models: fallbackCatalog,
         source: 'catalog',
+        ...catalogReasoning,
       }
     }
 
@@ -663,20 +858,72 @@ export class LlmRouterService extends Service implements LlmServiceContract {
         throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 120)}` : ''}`)
       }
       const json = (await res.json()) as {
-        data?: Array<{ id?: string; display_name?: string; name?: string }>
-        models?: Array<{ name?: string; displayName?: string }>
+        data?: Array<Record<string, unknown>>
+        models?: Array<Record<string, unknown>>
+      }
+      const catalogById = new Map(fallbackCatalog.map((m) => [m.id.trim(), m]))
+      const presetForStored =
+        stored && stored.provider !== 'custom'
+          ? THIRD_PARTY_PROVIDER_PRESETS.find((p) => p.id === stored.provider)
+          : undefined
+      if (presetForStored) {
+        for (const pm of presetForStored.models) {
+          const pmId = pm.id.trim()
+          if (!pmId || !pm.reasoningOptions?.length) continue
+          const existing = catalogById.get(pmId)
+          if (!existing) {
+            catalogById.set(pmId, {
+              ...pm,
+              reasoningOptions: pm.reasoningOptions.map((r) => ({ ...r })),
+            })
+          } else if (!existing.reasoningOptions?.length) {
+            catalogById.set(pmId, {
+              ...existing,
+              reasoningOptions: pm.reasoningOptions.map((r) => ({ ...r })),
+              ...(existing.defaultReasoning === undefined && pm.defaultReasoning !== undefined
+                ? { defaultReasoning: pm.defaultReasoning }
+                : {}),
+            })
+          }
+        }
       }
       const discovered: ProviderModelOption[] = []
+      const reasoningByModel: Record<string, ProviderReasoningSnapshot> = {}
+      const recordModelReasoning = (id: string, rawItem: Record<string, unknown>) => {
+        const snap = extractModelReasoningSnapshot(rawItem)
+        if (snap.options.length > 0) {
+          reasoningByModel[id] = snap
+          return
+        }
+        const catalogItem = catalogById.get(id)
+        if (catalogItem?.reasoningOptions && catalogItem.reasoningOptions.length > 0) {
+          reasoningByModel[id] = {
+            options: catalogItem.reasoningOptions.map((r) => ({ ...r })),
+            ...(catalogItem.defaultReasoning !== undefined
+              ? { current: catalogItem.defaultReasoning }
+              : {}),
+          }
+          return
+        }
+        reasoningByModel[id] = { options: [] }
+      }
       if (req.api === 'google-generative-ai' && Array.isArray(json.models)) {
         for (const item of json.models) {
-          if (!item?.name) continue
-          const id = item.name.replace(/^models\//, '')
-          discovered.push({ id, label: item.displayName || id })
+          const name = nonEmptyString(item?.name)
+          if (!name) continue
+          const id = name.replace(/^models\//, '')
+          discovered.push({ id, label: nonEmptyString(item.displayName) || id })
+          recordModelReasoning(id, item)
         }
       } else if (Array.isArray(json.data)) {
         for (const item of json.data) {
-          if (!item?.id) continue
-          discovered.push({ id: item.id, label: item.display_name || item.name || item.id })
+          const id = nonEmptyString(item?.id)
+          if (!id) continue
+          discovered.push({
+            id,
+            label: nonEmptyString(item.display_name) || nonEmptyString(item.name) || id,
+          })
+          recordModelReasoning(id, item)
         }
       }
       const models = dedupeModelOptions(discovered)
@@ -684,14 +931,29 @@ export class LlmRouterService extends Service implements LlmServiceContract {
         return {
           models: fallbackCatalog,
           source: 'catalog',
+          ...catalogReasoning,
           error: '接口未返回可用模型列表，已回退到内置目录',
         }
       }
-      return { models, source: 'endpoint' }
+      const defaultSnap = stored?.model ? reasoningByModel[stored.model] : undefined
+      return {
+        models,
+        source: 'endpoint',
+        reasoningByModel,
+        ...(defaultSnap && defaultSnap.options.length > 0
+          ? {
+              reasoningOptions: defaultSnap.options.map((r) => ({ ...r })),
+              ...(defaultSnap.current !== undefined
+                ? { currentReasoning: defaultSnap.current }
+                : {}),
+            }
+          : {}),
+      }
     } catch (err) {
       return {
         models: fallbackCatalog,
         source: 'catalog',
+        ...catalogReasoning,
         error: err instanceof Error ? err.message : String(err),
       }
     } finally {
@@ -709,7 +971,11 @@ export class LlmRouterService extends Service implements LlmServiceContract {
     const hasKey = Boolean(raw.apiKey || resolveEnvApiKey(raw.provider))
     const canProbeWithoutKey = raw.provider === 'ollama' || raw.baseUrl.includes('localhost') || raw.baseUrl.includes('127.0.0.1')
     if (!hasKey && !canProbeWithoutKey) {
-      return { models: catalog, source: 'catalog' }
+      return {
+        models: catalog,
+        source: 'catalog',
+        ...buildCatalogReasoningResponse(catalog, raw.model),
+      }
     }
     return this.discoverModels({
       api: inferApiProtocol(raw),

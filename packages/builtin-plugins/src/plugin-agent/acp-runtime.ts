@@ -25,12 +25,18 @@ import {
   type AgentQuestionResponse,
   type AgentSlashCommand,
   type AgentToolCallRecord,
+  type ProviderModeOption,
   type ProviderModelOption,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
   type ToolCallKind,
   type ToolRiskLevel,
 } from '@superagent/shared'
+import type {
+  ProviderDiscoveryCacheEntry,
+  ProviderModeMechanism,
+  ProviderReasoningSnapshot,
+} from './provider-discovery-cache'
 import type {
   AcpHttpMcpServerDeclaration,
   AgentRuntimeAdapter,
@@ -514,6 +520,10 @@ function extractAcpConfigOptions(resp: unknown): {
   models: ProviderModelOption[]
   modelConfigId: string
   currentModel?: string
+  modes: ProviderModeOption[]
+  modeConfigId: string
+  modeMechanism?: ProviderModeMechanism
+  currentMode?: string
   reasoningOptions: ReasoningOptionItem[]
   reasoningConfigId: string
   currentReasoning?: string
@@ -522,6 +532,12 @@ function extractAcpConfigOptions(resp: unknown): {
   const seenModels = new Set<string>()
   let modelConfigId = 'model'
   let currentModel: string | undefined
+
+  const modes: ProviderModeOption[] = []
+  const seenModes = new Set<string>()
+  let modeConfigId = 'mode'
+  let modeMechanism: ProviderModeMechanism | undefined
+  let currentMode: string | undefined
 
   const reasoningOptions: ReasoningOptionItem[] = []
   const seenReasoning = new Set<string>()
@@ -536,6 +552,18 @@ function extractAcpConfigOptions(resp: unknown): {
     models.push({
       id: trimmed,
       label: typeof label === 'string' && label.trim() ? label.trim() : trimmed,
+    })
+  }
+
+  const pushMode = (id: unknown, label?: unknown, desc?: unknown) => {
+    if (typeof id !== 'string') return
+    const trimmed = id.trim()
+    if (!trimmed || seenModes.has(trimmed)) return
+    seenModes.add(trimmed)
+    modes.push({
+      id: trimmed,
+      label: typeof label === 'string' && label.trim() ? label.trim() : trimmed,
+      ...(typeof desc === 'string' && desc.trim() ? { desc: desc.trim() } : {}),
     })
   }
 
@@ -556,6 +584,10 @@ function extractAcpConfigOptions(resp: unknown): {
 
   if (resp && typeof resp === 'object') {
     const rec = resp as {
+      modes?: {
+        currentModeId?: string
+        availableModes?: Array<{ id?: string; name?: string; description?: string | null }>
+      } | null
       configOptions?: Array<{
         id?: string
         configId?: string
@@ -569,12 +601,27 @@ function extractAcpConfigOptions(resp: unknown): {
       }
     }
 
+    if (Array.isArray(rec.modes?.availableModes) && rec.modes.availableModes.length > 0) {
+      modeMechanism = 'session-mode'
+      if (typeof rec.modes.currentModeId === 'string' && rec.modes.currentModeId.trim()) {
+        currentMode = rec.modes.currentModeId.trim()
+      }
+      for (const item of rec.modes.availableModes) {
+        pushMode(item?.id, item?.name, item?.description)
+      }
+    } else if (typeof rec.modes?.currentModeId === 'string' && rec.modes.currentModeId.trim()) {
+      currentMode = rec.modes.currentModeId.trim()
+    }
+
     if (Array.isArray(rec.configOptions)) {
       for (const opt of rec.configOptions) {
         const key = opt?.category || opt?.id || opt?.configId
         const isModelOpt = key === 'model' || opt?.id === 'model' || opt?.configId === 'model'
+        const isModeOpt =
+          opt?.category === 'mode' || opt?.id === 'mode' || opt?.configId === 'mode'
         const isReasoningOpt =
           opt?.category === 'thought_level' ||
+          opt?.category === 'reasoning_effort' ||
           opt?.id === 'reasoning_effort' ||
           opt?.id === 'thought_level' ||
           opt?.configId === 'reasoning_effort' ||
@@ -618,6 +665,33 @@ function extractAcpConfigOptions(resp: unknown): {
               }
             }
           }
+        } else if (isModeOpt) {
+          modeConfigId = opt.id || opt.configId || 'mode'
+          const hadSessionModes = modes.length > 0
+          if (
+            (!hadSessionModes || !currentMode) &&
+            typeof opt.currentValue === 'string' &&
+            opt.currentValue.trim()
+          ) {
+            currentMode = opt.currentValue.trim()
+          }
+          if (!hadSessionModes && Array.isArray(opt.options)) {
+            modeMechanism = 'config-option'
+            for (const entry of opt.options) {
+              if (!entry || typeof entry !== 'object') continue
+              if (Array.isArray(entry.options)) {
+                for (const sub of entry.options as Array<{
+                  value?: string
+                  name?: string
+                  description?: string
+                }>) {
+                  pushMode(sub?.value, sub?.name, sub?.description)
+                }
+              } else {
+                pushMode(entry.value, entry.name, entry.description)
+              }
+            }
+          }
         } else if (isReasoningOpt) {
           reasoningConfigId = opt.id || opt.configId || 'reasoning_effort'
           if (typeof opt.currentValue === 'string') {
@@ -657,6 +731,10 @@ function extractAcpConfigOptions(resp: unknown): {
     models,
     modelConfigId,
     ...(currentModel !== undefined ? { currentModel } : {}),
+    modes,
+    modeConfigId,
+    ...(modeMechanism ? { modeMechanism } : {}),
+    ...(currentMode !== undefined ? { currentMode } : {}),
     reasoningOptions,
     reasoningConfigId,
     currentReasoning,
@@ -697,6 +775,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private readonly questionBridge?: AcpQuestionBridge
   private readonly connectionFactory: AcpConnectionFactory
   private readonly sessionMap = new Map<string, string>() // localSessionId -> acpSessionId
+  private readonly localSessionByAcpSession = new Map<string, string>() // acpSessionId -> localSessionId
   private readonly sessionMcpTools = new Map<string, Set<string>>() // localSessionId -> exposed MCP tool names
   private readonly activeRunByAcpSession = new Map<
     string,
@@ -705,15 +784,23 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private readonly activeSessionByRun = new Map<string, string>() // runId -> acpSessionId
   private readonly toolSnapshots = new Map<string, AcpToolSnapshot>() // `${acpSessionId}:${toolCallId}` -> snapshot
   private readonly lastAppliedReasoningBySession = new Map<string, string>() // acpSessionId -> last explicit reasoning value
+  private readonly lastAppliedModeBySession = new Map<string, string>() // acpSessionId -> last applied modeId
+  private readonly onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
+  private readonly onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
   private conn: AcpConnectionLike | null = null
   private initInfo: InitializeResponse | null = null
   private connectPromise: Promise<AcpConnectionLike> | null = null
   private cachedModels: ProviderModelOption[] | null = null
   private cachedCurrentModel: string | undefined = undefined
   private cachedModelConfigId = 'model'
+  private cachedModes: ProviderModeOption[] | null = null
+  private cachedCurrentMode: string | undefined = undefined
+  private cachedModeConfigId = 'mode'
+  private cachedModeMechanism: ProviderModeMechanism | undefined = undefined
   private cachedReasoningOptions: ReasoningOptionItem[] | null = null
   private cachedReasoningConfigId = 'reasoning_effort'
   private cachedCurrentReasoning: string | undefined = undefined
+  private cachedReasoningByModel: Record<string, ProviderReasoningSnapshot> = {}
   /** 缓存的思考等级列表所属的模型（undefined 表示智能体的默认模型）。 */
   private cachedAppliedModelId: string | undefined = undefined
   /** 智能体是否上报过 `configOptions`（若无则模型列表不随 modelId 切换，可直接复用缓存）。 */
@@ -726,6 +813,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     permissionBridge?: AcpPermissionBridge
     questionBridge?: AcpQuestionBridge
     connectionFactory?: AcpConnectionFactory
+    onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
+    onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
   }) {
     this.id = opts.id
     this.config = opts.config
@@ -733,6 +822,81 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.permissionBridge = opts.permissionBridge
     this.questionBridge = opts.questionBridge
     this.connectionFactory = opts.connectionFactory ?? defaultAcpConnectionFactory
+    this.onDiscoveryUpdate = opts.onDiscoveryUpdate
+    this.onModeEvent = opts.onModeEvent
+  }
+
+  hydrateFromCache(entry: ProviderDiscoveryCacheEntry | null): void {
+    if (!entry) return
+    if (entry.models.length > 0) {
+      this.cachedModels = entry.models.map((m) => ({ ...m }))
+    }
+    if (entry.currentModel !== undefined) this.cachedCurrentModel = entry.currentModel
+    if (entry.modelConfigId) this.cachedModelConfigId = entry.modelConfigId
+    if (entry.modes && entry.modes.length > 0) {
+      this.cachedModes = entry.modes.map((m) => ({ ...m }))
+    }
+    if (entry.currentMode !== undefined) this.cachedCurrentMode = entry.currentMode
+    if (entry.modeConfigId) this.cachedModeConfigId = entry.modeConfigId
+    if (entry.modeMechanism) this.cachedModeMechanism = entry.modeMechanism
+    if (entry.reasoningOptions && entry.reasoningOptions.length > 0) {
+      this.cachedReasoningOptions = entry.reasoningOptions.map((r) => ({ ...r }))
+    }
+    if (entry.currentReasoning !== undefined) this.cachedCurrentReasoning = entry.currentReasoning
+    if (entry.reasoningConfigId) this.cachedReasoningConfigId = entry.reasoningConfigId
+    if (entry.reasoningByModel) {
+      this.cachedReasoningByModel = Object.fromEntries(
+        Object.entries(entry.reasoningByModel).map(([k, v]) => [
+          k,
+          {
+            options: v.options.map((r) => ({ ...r })),
+            ...(v.current !== undefined ? { current: v.current } : {}),
+          },
+        ])
+      )
+    }
+    if (entry.modelConfigId || entry.reasoningConfigId || entry.modeConfigId) {
+      this.supportsConfigOptions = true
+    }
+  }
+
+  getDiscoverySnapshot(): ProviderDiscoveryCacheEntry | null {
+    const hasModels = Boolean(this.cachedModels && this.cachedModels.length > 0)
+    const hasModes = Boolean(this.cachedModes && this.cachedModes.length > 0)
+    if (!hasModels && !hasModes) return null
+    return {
+      providerKind: 'acp',
+      providerId: this.id,
+      models: hasModels ? this.cachedModels!.map((m) => ({ ...m })) : [],
+      source: hasModels ? 'acp' : 'catalog',
+      ...(this.cachedCurrentModel !== undefined ? { currentModel: this.cachedCurrentModel } : {}),
+      ...(hasModes ? { modes: this.cachedModes!.map((m) => ({ ...m })) } : {}),
+      ...(this.cachedCurrentMode !== undefined ? { currentMode: this.cachedCurrentMode } : {}),
+      ...(this.cachedModeMechanism ? { modeMechanism: this.cachedModeMechanism } : {}),
+      ...(this.cachedModeConfigId ? { modeConfigId: this.cachedModeConfigId } : {}),
+      ...(this.cachedModelConfigId ? { modelConfigId: this.cachedModelConfigId } : {}),
+      ...(this.cachedReasoningConfigId ? { reasoningConfigId: this.cachedReasoningConfigId } : {}),
+      ...(this.cachedReasoningOptions && this.cachedReasoningOptions.length > 0
+        ? { reasoningOptions: this.cachedReasoningOptions.map((r) => ({ ...r })) }
+        : {}),
+      ...(this.cachedCurrentReasoning !== undefined
+        ? { currentReasoning: this.cachedCurrentReasoning }
+        : {}),
+      ...(Object.keys(this.cachedReasoningByModel).length > 0
+        ? {
+            reasoningByModel: Object.fromEntries(
+              Object.entries(this.cachedReasoningByModel).map(([k, v]) => [
+                k,
+                {
+                  options: v.options.map((r) => ({ ...r })),
+                  ...(v.current !== undefined ? { current: v.current } : {}),
+                },
+              ])
+            ),
+          }
+        : {}),
+      updatedAt: Date.now(),
+    }
   }
 
   listSlashCommands(): AgentSlashCommand[] {
@@ -754,11 +918,19 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   }
 
   /**
-   * 缓存智能体上报的 `configOptions` 列表中的模型与思考等级信息。
+   * 缓存智能体上报的 `configOptions` 与 `modes` 列表中的模型、模式与思考等级信息。
    * `appliedModel` 为该列表所适用的模型（undefined 表示智能体默认模型）。
    * 接受 `session/new` 响应、`session/set_config_option` 响应或 `config_option_update` 通知。
    */
-  private rememberConfigOptions(resp: unknown, appliedModel: string | undefined): ExtractedAcpConfig {
+  private rememberConfigOptions(
+    resp: unknown,
+    appliedModel: string | undefined,
+    opts?: { emitDiscovery?: boolean; sessionIdForEvent?: string; runIdForEvent?: string }
+  ): ExtractedAcpConfig {
+    const prevMode = this.cachedCurrentMode
+    const prevModesJson = JSON.stringify(this.cachedModes ?? [])
+    const prevModelsJson = JSON.stringify(this.cachedModels ?? [])
+    const prevReasoningJson = JSON.stringify(this.cachedReasoningOptions ?? [])
     const extracted = extractAcpConfigOptions(resp)
     if (extracted.models.length > 0) {
       this.cachedModels = extracted.models
@@ -767,7 +939,25 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     if (extracted.currentModel !== undefined) {
       this.cachedCurrentModel = extracted.currentModel
     }
+    if (extracted.modes.length > 0) {
+      this.cachedModes = extracted.modes
+      if (extracted.modeMechanism) this.cachedModeMechanism = extracted.modeMechanism
+      if (extracted.modeConfigId) this.cachedModeConfigId = extracted.modeConfigId
+    } else if (extracted.modeConfigId && extracted.modeConfigId !== 'mode') {
+      this.cachedModeConfigId = extracted.modeConfigId
+    }
+    if (extracted.currentMode !== undefined) {
+      this.cachedCurrentMode = extracted.currentMode
+    }
     const rec = resp as { configOptions?: unknown } | null
+    const cleanExtractedModel =
+      extracted.currentModel && extracted.currentModel !== 'default'
+        ? extracted.currentModel
+        : undefined
+    const cleanAppliedModel =
+      appliedModel && appliedModel !== 'default' ? appliedModel : undefined
+    const effectiveAppliedModel =
+      cleanExtractedModel ?? cleanAppliedModel ?? this.cachedCurrentModel
     if (rec && Array.isArray(rec.configOptions)) {
       this.supportsConfigOptions = true
       // 缺少思考等级选项表示当前模型不支持思考等级：丢弃过期缓存。
@@ -775,19 +965,81 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       this.cachedReasoningOptions = hasReasoning ? extracted.reasoningOptions : null
       this.cachedCurrentReasoning = hasReasoning ? extracted.currentReasoning : undefined
       if (hasReasoning) this.cachedReasoningConfigId = extracted.reasoningConfigId
-      this.cachedAppliedModelId = appliedModel
+      this.cachedAppliedModelId = cleanExtractedModel ?? appliedModel
+      if (effectiveAppliedModel && effectiveAppliedModel !== 'default') {
+        this.cachedReasoningByModel[effectiveAppliedModel] = {
+          options: hasReasoning ? extracted.reasoningOptions.map((r) => ({ ...r })) : [],
+          ...(hasReasoning && extracted.currentReasoning !== undefined
+            ? { current: extracted.currentReasoning }
+            : {}),
+        }
+      }
+    }
+    if (opts?.emitDiscovery) {
+      const modesChanged =
+        prevMode !== this.cachedCurrentMode ||
+        prevModesJson !== JSON.stringify(this.cachedModes ?? [])
+      const changed =
+        modesChanged ||
+        prevModelsJson !== JSON.stringify(this.cachedModels ?? []) ||
+        prevReasoningJson !== JSON.stringify(this.cachedReasoningOptions ?? [])
+      if (modesChanged && this.cachedCurrentMode && opts.sessionIdForEvent) {
+        this.onModeEvent?.({
+          type: 'mode-updated',
+          sessionId: opts.sessionIdForEvent,
+          ...(opts.runIdForEvent ? { runId: opts.runIdForEvent } : {}),
+          runtimeId: this.id,
+          currentMode: this.cachedCurrentMode,
+          ...(this.cachedModes && this.cachedModes.length > 0
+            ? { modes: this.cachedModes.map((m) => ({ ...m })) }
+            : {}),
+          ts: Date.now(),
+        })
+      }
+      if (changed) {
+        const snap = this.getDiscoverySnapshot()
+        if (snap) this.onDiscoveryUpdate?.(snap)
+      }
     }
     return extracted
   }
 
   private handleSessionUpdate(notification: SessionNotification): void {
     const update = notification.update
-    // 智能体随时可能替换整个选项列表（例如切换模型后），
-    // 包括没有活跃运行任务时。
-    if (update?.sessionUpdate === 'config_option_update') {
-      this.rememberConfigOptions(update, this.cachedAppliedModelId)
-    }
     const active = this.activeRunByAcpSession.get(notification.sessionId)
+    const localSessionId =
+      this.localSessionByAcpSession.get(notification.sessionId) ?? active?.localSessionId
+    // 智能体随时可能替换整个选项列表或切换模式（包括没有活跃运行任务时）。
+    if (update?.sessionUpdate === 'config_option_update') {
+      this.rememberConfigOptions(update, this.cachedAppliedModelId, {
+        emitDiscovery: true,
+        sessionIdForEvent: localSessionId,
+        runIdForEvent: active?.runId,
+      })
+    } else if (update?.sessionUpdate === 'current_mode_update') {
+      const rawModeId = (update as { currentModeId?: unknown }).currentModeId
+      const nextMode = typeof rawModeId === 'string' ? rawModeId.trim() : ''
+      if (nextMode) {
+        this.cachedCurrentMode = nextMode
+        this.lastAppliedModeBySession.set(notification.sessionId, nextMode)
+        if (localSessionId) {
+          this.onModeEvent?.({
+            type: 'mode-updated',
+            sessionId: localSessionId,
+            ...(active?.runId ? { runId: active.runId } : {}),
+            runtimeId: this.id,
+            currentMode: nextMode,
+            ...(this.cachedModes && this.cachedModes.length > 0
+              ? { modes: this.cachedModes.map((m) => ({ ...m })) }
+              : {}),
+            ts: Date.now(),
+          })
+        }
+        const snap = this.getDiscoverySnapshot()
+        if (snap) this.onDiscoveryUpdate?.(snap)
+      }
+      return
+    }
     if (!active) return
     const ts = Date.now()
 
@@ -1256,24 +1508,49 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   async listModels(opts?: { refresh?: boolean; modelId?: string }): Promise<ProviderModelsResponse> {
     const wantedModel = opts?.modelId && opts.modelId !== 'default' ? opts.modelId : undefined
     const cacheValid =
-      !opts?.refresh &&
-      this.cachedModels !== null &&
-      this.cachedModels.length > 0 &&
-      // 不关心具体模型，或智能体不上报按模型变化的 configOptions 时直接命中缓存。
-      (opts?.modelId === undefined ||
-        !this.supportsConfigOptions ||
-        wantedModel === this.cachedAppliedModelId)
+      !opts?.refresh && this.cachedModels !== null && this.cachedModels.length > 0
+    const cloneReasoningByModel = () =>
+      Object.keys(this.cachedReasoningByModel).length > 0
+        ? Object.fromEntries(
+            Object.entries(this.cachedReasoningByModel).map(([k, v]) => [
+              k,
+              {
+                options: v.options.map((r) => ({ ...r })),
+                ...(v.current !== undefined ? { current: v.current } : {}),
+              },
+            ])
+          )
+        : undefined
     if (cacheValid) {
+      const hasModelEntry = Boolean(
+        wantedModel && Object.prototype.hasOwnProperty.call(this.cachedReasoningByModel, wantedModel)
+      )
+      const modelReasoning = hasModelEntry ? this.cachedReasoningByModel[wantedModel!] : undefined
+      const reasoningOptions = hasModelEntry
+        ? modelReasoning!.options
+        : this.cachedReasoningOptions
+      const currentReasoning = hasModelEntry
+        ? modelReasoning!.current
+        : this.cachedCurrentReasoning
+      const reasoningByModel = cloneReasoningByModel()
       return {
         models: this.cachedModels!,
         source: 'acp',
         ...(this.cachedCurrentModel !== undefined ? { currentModel: this.cachedCurrentModel } : {}),
-        ...(this.cachedReasoningOptions && this.cachedReasoningOptions.length > 0
+        ...(this.cachedModes && this.cachedModes.length > 0
           ? {
-              reasoningOptions: this.cachedReasoningOptions,
-              currentReasoning: this.cachedCurrentReasoning,
+              modes: this.cachedModes,
+              ...(this.cachedCurrentMode !== undefined ? { currentMode: this.cachedCurrentMode } : {}),
             }
           : {}),
+        ...(reasoningOptions && reasoningOptions.length > 0
+          ? {
+              reasoningOptions,
+              currentReasoning,
+            }
+          : {}),
+        ...(reasoningByModel ? { reasoningByModel } : {}),
+        cached: true,
       }
     }
     if (!this.config.command?.trim()) {
@@ -1318,6 +1595,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       const initial = this.rememberConfigOptions(created, undefined)
       let models = initial.models.length > 0 ? initial.models : (this.cachedModels ?? [])
       let currentModel = initial.currentModel ?? this.cachedCurrentModel
+      let modes = initial.modes.length > 0 ? initial.modes : (this.cachedModes ?? [])
+      let currentMode = initial.currentMode ?? this.cachedCurrentMode
       let reasoningOptions = initial.reasoningOptions
       let currentReasoning = initial.currentReasoning
       if (wantedModel && models.length > 0) {
@@ -1334,6 +1613,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           const after = this.rememberConfigOptions(updated, wantedModel)
           if (after.models.length > 0) models = after.models
           if (after.currentModel !== undefined) currentModel = after.currentModel
+          if (after.modes.length > 0) modes = after.modes
+          if (after.currentMode !== undefined) currentMode = after.currentMode
           if (Array.isArray((updated as { configOptions?: unknown }).configOptions)) {
             reasoningOptions = after.reasoningOptions
             currentReasoning = after.currentReasoning
@@ -1347,23 +1628,45 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
               currentReasoning,
             }
           : {}
-      if (models.length > 0) {
+      const modePayload =
+        modes.length > 0
+          ? {
+              modes,
+              ...(currentMode !== undefined ? { currentMode } : {}),
+            }
+          : {}
+      const reasoningByModel = cloneReasoningByModel()
+      if (models.length > 0 || modes.length > 0) {
         // 即使智能体仅返回旧版 models.availableModels 或 set_config_option 返回空，也记录已探测的模型避免重复拉起进程
         this.cachedAppliedModelId = wantedModel
         return {
-          models,
-          source: 'acp',
+          models: models.length > 0 ? models : FALLBACK_ACP_MODELS,
+          source: models.length > 0 ? 'acp' : 'catalog',
           ...(currentModel !== undefined ? { currentModel } : {}),
+          ...modePayload,
           ...reasoning,
+          ...(reasoningByModel ? { reasoningByModel } : {}),
         }
       }
-      return { models: FALLBACK_ACP_MODELS, source: 'catalog', ...reasoning }
+      return {
+        models: FALLBACK_ACP_MODELS,
+        source: 'catalog',
+        ...modePayload,
+        ...reasoning,
+        ...(reasoningByModel ? { reasoningByModel } : {}),
+      }
     } catch (err) {
       const detailed = attachStderrDetail(err, probe ?? targetConn)
       return {
         models: this.cachedModels && this.cachedModels.length > 0 ? this.cachedModels : FALLBACK_ACP_MODELS,
         source: this.cachedModels && this.cachedModels.length > 0 ? 'acp' : 'catalog',
         ...(this.cachedCurrentModel !== undefined ? { currentModel: this.cachedCurrentModel } : {}),
+        ...(this.cachedModes && this.cachedModes.length > 0
+          ? {
+              modes: this.cachedModes,
+              ...(this.cachedCurrentMode !== undefined ? { currentMode: this.cachedCurrentMode } : {}),
+            }
+          : {}),
         ...(this.cachedReasoningOptions && this.cachedReasoningOptions.length > 0
           ? {
               reasoningOptions: this.cachedReasoningOptions,
@@ -1382,6 +1685,92 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         }
       }
       probe?.close()
+    }
+  }
+
+  private async applyModeToAcpSession(
+    conn: AcpConnectionLike,
+    acpSessionId: string,
+    modeId: string,
+    localSessionId?: string,
+    opts?: { emitDiscovery?: boolean }
+  ): Promise<{ ok: boolean; currentMode?: string; modes?: ProviderModeOption[]; error?: string }> {
+    const cleanMode = modeId.trim()
+    if (!cleanMode) return { ok: false, error: 'modeId 不能为空' }
+    const trySessionMode = async () =>
+      conn.request<unknown>('session/set_mode', {
+        sessionId: acpSessionId,
+        modeId: cleanMode,
+      })
+    const tryConfigOption = async () =>
+      conn.request<unknown>('session/set_config_option', {
+        sessionId: acpSessionId,
+        configId: this.cachedModeConfigId || 'mode',
+        value: cleanMode,
+      })
+    const attempts =
+      this.cachedModeMechanism === 'config-option'
+        ? [
+            { kind: 'config-option' as const, run: tryConfigOption },
+            { kind: 'session-mode' as const, run: trySessionMode },
+          ]
+        : [
+            { kind: 'session-mode' as const, run: trySessionMode },
+            { kind: 'config-option' as const, run: tryConfigOption },
+          ]
+    let lastError: unknown = null
+    for (const attempt of attempts) {
+      try {
+        const resp = await attempt.run()
+        this.cachedModeMechanism = attempt.kind
+        this.lastAppliedModeBySession.set(acpSessionId, cleanMode)
+        this.cachedCurrentMode = cleanMode
+        if (resp && typeof resp === 'object') {
+          this.rememberConfigOptions(resp, this.cachedAppliedModelId, {
+            emitDiscovery: false,
+            sessionIdForEvent: localSessionId,
+          })
+        }
+        if (opts?.emitDiscovery !== false) {
+          const snap = this.getDiscoverySnapshot()
+          if (snap) this.onDiscoveryUpdate?.(snap)
+        }
+        return {
+          ok: true,
+          currentMode: this.cachedCurrentMode ?? cleanMode,
+          ...(this.cachedModes && this.cachedModes.length > 0
+            ? { modes: this.cachedModes.map((m) => ({ ...m })) }
+            : {}),
+        }
+      } catch (err) {
+        lastError = err
+      }
+    }
+    return {
+      ok: false,
+      error: lastError instanceof Error ? lastError.message : String(lastError ?? '切换模式失败'),
+    }
+  }
+
+  async setSessionMode(
+    localSessionId: string,
+    modeId: string
+  ): Promise<{ ok: boolean; currentMode?: string; modes?: ProviderModeOption[]; error?: string }> {
+    const cleanMode = modeId.trim()
+    if (!cleanMode) return { ok: false, error: 'modeId 不能为空' }
+    const acpSessionId = localSessionId ? this.sessionMap.get(localSessionId) : undefined
+    if (this.conn && acpSessionId) {
+      return this.applyModeToAcpSession(this.conn, acpSessionId, cleanMode, localSessionId, {
+        emitDiscovery: false,
+      })
+    }
+    this.cachedCurrentMode = cleanMode
+    return {
+      ok: true,
+      currentMode: cleanMode,
+      ...(this.cachedModes && this.cachedModes.length > 0
+        ? { modes: this.cachedModes.map((m) => ({ ...m })) }
+        : {}),
     }
   }
 
@@ -1404,6 +1793,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       prompt: string
       model?: string
       reasoningEffort?: string
+      modeId?: string
       activeDisplayId?: string
       workspaceCwd?: string
       attachments?: unknown[]
@@ -1471,8 +1861,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           await conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
         }
         this.sessionMap.delete(req.sessionId)
+        this.localSessionByAcpSession.delete(acpSessionId)
         this.sessionMcpTools.delete(req.sessionId)
         this.lastAppliedReasoningBySession.delete(acpSessionId)
+        this.lastAppliedModeBySession.delete(acpSessionId)
         acpSessionId = undefined
         reopenedForTools = true
       }
@@ -1502,11 +1894,18 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         }
         acpSessionId = created.sessionId
         this.sessionMap.set(req.sessionId, acpSessionId)
+        this.localSessionByAcpSession.set(acpSessionId, req.sessionId)
         this.sessionMcpTools.set(
           req.sessionId,
           attachedHostMcp ? new Set(req.mcpToolNames ?? []) : new Set()
         )
-        this.rememberConfigOptions(created, undefined)
+        this.rememberConfigOptions(created, undefined, {
+          emitDiscovery: true,
+          sessionIdForEvent: req.sessionId,
+          runIdForEvent: req.runId,
+        })
+      } else {
+        this.localSessionByAcpSession.set(acpSessionId, req.sessionId)
       }
 
       // 这两次调用都会返回会话的完整选项列表，这也是智能体上报当前生效模型
@@ -1519,7 +1918,24 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             value: req.model,
           })
           .catch(() => null)
-        if (updated) this.rememberConfigOptions(updated, req.model)
+        if (updated) {
+          this.rememberConfigOptions(updated, req.model, {
+            emitDiscovery: true,
+            sessionIdForEvent: req.sessionId,
+            runIdForEvent: req.runId,
+          })
+        }
+      }
+
+      const targetMode = req.modeId?.trim()
+      if (
+        targetMode &&
+        targetMode !== 'default' &&
+        (isNewSession || this.lastAppliedModeBySession.get(acpSessionId) !== targetMode)
+      ) {
+        await this.applyModeToAcpSession(conn, acpSessionId, targetMode, req.sessionId).catch(
+          () => undefined
+        )
       }
 
       const hasEmptyDefaultOption = Boolean(
@@ -1545,7 +1961,11 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           .catch(() => null)
         if (updated) {
           this.lastAppliedReasoningBySession.set(acpSessionId, targetReasoning)
-          this.rememberConfigOptions(updated, this.cachedAppliedModelId)
+          this.rememberConfigOptions(updated, this.cachedAppliedModelId, {
+            emitDiscovery: true,
+            sessionIdForEvent: req.sessionId,
+            runIdForEvent: req.runId,
+          })
         }
       }
 
@@ -1683,8 +2103,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     const acpSessionId = this.sessionMap.get(localSessionId)
     if (!acpSessionId) return
     this.sessionMap.delete(localSessionId)
+    this.localSessionByAcpSession.delete(acpSessionId)
     this.sessionMcpTools.delete(localSessionId)
     this.lastAppliedReasoningBySession.delete(acpSessionId)
+    this.lastAppliedModeBySession.delete(acpSessionId)
     const conn = this.conn
     if (conn && supportsSessionCloseCap(this.initInfo)) {
       await conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
@@ -1704,8 +2126,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.initInfo = null
     this.connectPromise = null
     this.sessionMap.clear()
+    this.localSessionByAcpSession.clear()
     this.sessionMcpTools.clear()
     this.lastAppliedReasoningBySession.clear()
+    this.lastAppliedModeBySession.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()
     this.toolSnapshots.clear()

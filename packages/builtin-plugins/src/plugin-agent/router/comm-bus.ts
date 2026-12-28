@@ -85,6 +85,7 @@ export class AgentCommBus {
   }
 
   private async handleAgentEvent(ev: AgentEvent): Promise<void> {
+    if (!ev.runId) return
     const dispatchId = this.runIdToDispatchId.get(ev.runId)
     if (!dispatchId) return
     const env = await this.deps.store.getDispatch(dispatchId)

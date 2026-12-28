@@ -11,12 +11,17 @@ import {
   type AgentSlashCommand,
   type AgentToolCallRecord,
   type AgentUsageSnapshot,
+  type ProviderModeOption,
   type ProviderModelOption,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
   type ToolCallKind,
   type ToolRiskLevel,
 } from '@superagent/shared'
+import type {
+  ProviderDiscoveryCacheEntry,
+  ProviderReasoningSnapshot,
+} from './provider-discovery-cache'
 import type {
   AcpHttpMcpServerDeclaration,
   AgentRuntimeAdapter,
@@ -562,6 +567,53 @@ export const defaultCodexConnectionFactory: CodexConnectionFactory = async (
   }
 }
 
+export const CODEX_MODES: ProviderModeOption[] = [
+  {
+    id: 'read-only',
+    label: '只读模式',
+    desc: '仅允许读取分析工作区，修改与命令需审批确认',
+  },
+  {
+    id: 'auto',
+    label: '默认权限',
+    desc: '工作区内可编辑与运行命令，越界或高危操作需审批',
+  },
+  {
+    id: 'full-access',
+    label: '完全访问',
+    desc: '无审批限制执行文件修改、命令与网络操作',
+  },
+]
+
+const CODEX_MODE_PRESETS: Record<
+  string,
+  {
+    approvalPolicy: string
+    sandbox: string
+    sandboxPolicy: Record<string, unknown>
+  }
+> = {
+  'read-only': {
+    approvalPolicy: 'on-request',
+    sandbox: 'read-only',
+    sandboxPolicy: { type: 'readOnly' },
+  },
+  auto: {
+    approvalPolicy: 'on-request',
+    sandbox: 'workspace-write',
+    sandboxPolicy: {
+      type: 'workspaceWrite',
+      networkAccess: false,
+      writableRoots: [],
+    },
+  },
+  'full-access': {
+    approvalPolicy: 'never',
+    sandbox: 'danger-full-access',
+    sandboxPolicy: { type: 'dangerFullAccess' },
+  },
+}
+
 export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
   readonly id: string
   readonly label: string
@@ -571,8 +623,11 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
   private readonly permissionBridge?: AcpPermissionBridge
   private readonly questionBridge?: AcpQuestionBridge
   private readonly connectionFactory: CodexConnectionFactory
+  private readonly onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
+  private readonly onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
   private readonly threadMap = new Map<string, string>() // localSessionId -> threadId
   private readonly sessionMcpTools = new Map<string, Set<string>>() // localSessionId -> MCP tool names
+  private readonly pendingModeBySession = new Map<string, string>() // localSessionId -> modeId
   private readonly activeRunByThread = new Map<string, ActiveCodexRun>()
   private readonly activeThreadByRun = new Map<string, string>()
   private readonly toolStartedAt = new Map<string, number>()
@@ -580,6 +635,8 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
   private connectPromise: Promise<CodexConnectionLike> | null = null
   private cachedModels: CodexModelEntry[] | null = null
   private cachedDefaultModel: string | undefined
+  private cachedCurrentMode = 'auto'
+  private cachedReasoningByModel: Record<string, ProviderReasoningSnapshot> = {}
 
   constructor(opts: {
     id: string
@@ -587,6 +644,8 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     permissionBridge?: AcpPermissionBridge
     questionBridge?: AcpQuestionBridge
     connectionFactory?: CodexConnectionFactory
+    onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
+    onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
   }) {
     this.id = opts.id
     this.config = opts.config
@@ -594,6 +653,77 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     this.permissionBridge = opts.permissionBridge
     this.questionBridge = opts.questionBridge
     this.connectionFactory = opts.connectionFactory ?? defaultCodexConnectionFactory
+    this.onDiscoveryUpdate = opts.onDiscoveryUpdate
+    this.onModeEvent = opts.onModeEvent
+  }
+
+  hydrateFromCache(entry: ProviderDiscoveryCacheEntry | null): void {
+    if (!entry) return
+    if (entry.models.length > 0) {
+      this.cachedModels = entry.models.map((m) => {
+        const rs = entry.reasoningByModel?.[m.id]
+        return {
+          id: m.id,
+          displayName: m.label,
+          isDefault: entry.currentModel ? m.id === entry.currentModel : false,
+          defaultReasoningEffort: rs?.current,
+          supportedReasoningEfforts: rs?.options
+            .filter((r) => r.id !== 'default')
+            .map((r) => ({ reasoningEffort: r.id, description: r.desc })),
+        }
+      })
+    }
+    if (entry.currentModel) this.cachedDefaultModel = entry.currentModel
+    if (entry.currentMode && entry.currentMode in CODEX_MODE_PRESETS) {
+      this.cachedCurrentMode = entry.currentMode
+    }
+    if (entry.reasoningByModel) {
+      this.cachedReasoningByModel = Object.fromEntries(
+        Object.entries(entry.reasoningByModel).map(([k, v]) => [
+          k,
+          {
+            options: v.options.map((r) => ({ ...r })),
+            ...(v.current !== undefined ? { current: v.current } : {}),
+          },
+        ])
+      )
+    }
+  }
+
+  getDiscoverySnapshot(): ProviderDiscoveryCacheEntry | null {
+    const entries = this.cachedModels
+    if (!entries || entries.length === 0) return null
+    const reasoningByModel: Record<string, ProviderReasoningSnapshot> = {}
+    for (const m of entries) {
+      const options = buildCodexReasoningOptions(m)
+      reasoningByModel[m.id] = {
+        options,
+        ...(m.defaultReasoningEffort ? { current: m.defaultReasoningEffort } : {}),
+      }
+    }
+    const defaultModel =
+      this.cachedDefaultModel ?? entries.find((m) => m.isDefault)?.id ?? entries[0]?.id
+    const defaultReasoning = defaultModel ? reasoningByModel[defaultModel] : undefined
+    return {
+      providerKind: 'acp',
+      providerId: this.id,
+      models: entries.map((m) => ({ id: m.id, label: m.displayName || m.id })),
+      source: 'acp',
+      ...(defaultModel ? { currentModel: defaultModel } : {}),
+      modes: CODEX_MODES.map((m) => ({ ...m })),
+      currentMode: this.cachedCurrentMode,
+      modeMechanism: 'codex-mode',
+      ...(defaultReasoning && defaultReasoning.options.length > 0
+        ? {
+            reasoningOptions: defaultReasoning.options.map((r) => ({ ...r })),
+            ...(defaultReasoning.current !== undefined
+              ? { currentReasoning: defaultReasoning.current }
+              : {}),
+          }
+        : {}),
+      ...(Object.keys(reasoningByModel).length > 0 ? { reasoningByModel } : {}),
+      updatedAt: Date.now(),
+    }
   }
 
   listSlashCommands(): AgentSlashCommand[] {
@@ -960,6 +1090,15 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     const entries = Array.from(byId.values())
     this.cachedModels = entries
     this.cachedDefaultModel = entries.find((m) => m.isDefault)?.id ?? entries[0]?.id
+    const nextReasoningByModel: Record<string, ProviderReasoningSnapshot> = {}
+    for (const m of entries) {
+      const options = buildCodexReasoningOptions(m)
+      nextReasoningByModel[m.id] = {
+        options,
+        ...(m.defaultReasoningEffort ? { current: m.defaultReasoningEffort } : {}),
+      }
+    }
+    this.cachedReasoningByModel = nextReasoningByModel
     return entries
   }
 
@@ -1008,7 +1147,8 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     }
 
     try {
-      let entries = !opts?.refresh && this.cachedModels ? this.cachedModels : null
+      const fromCache = !opts?.refresh && Boolean(this.cachedModels && this.cachedModels.length > 0)
+      let entries = fromCache ? this.cachedModels : null
       if (!entries) {
         const conn = await this.ensureConnection()
         entries = await this.fetchModelEntries(conn)
@@ -1017,6 +1157,8 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
         return {
           models: [{ id: 'default', label: '默认模型（跟随 Codex 配置）' }],
           source: 'catalog',
+          modes: CODEX_MODES.map((m) => ({ ...m })),
+          currentMode: this.cachedCurrentMode,
         }
       }
       const models: ProviderModelOption[] = entries.map((m) => ({
@@ -1029,22 +1171,65 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
           : undefined) ??
         entries.find((m) => m.isDefault) ??
         entries[0]
-      const reasoningOptions = buildCodexReasoningOptions(targetModel)
+      const reasoningByModel: Record<string, ProviderReasoningSnapshot> = {}
+      for (const m of entries) {
+        const cached = Object.prototype.hasOwnProperty.call(this.cachedReasoningByModel, m.id)
+          ? this.cachedReasoningByModel[m.id]
+          : undefined
+        const options = cached
+          ? cached.options.map((r) => ({ ...r }))
+          : buildCodexReasoningOptions(m)
+        const current = cached ? cached.current : m.defaultReasoningEffort
+        reasoningByModel[m.id] = {
+          options,
+          ...(current !== undefined ? { current } : {}),
+        }
+      }
+      const targetSnap = targetModel ? reasoningByModel[targetModel.id] : undefined
+      const reasoningOptions = targetSnap?.options ?? []
+      const currentReasoning = targetSnap?.current
       return {
         models,
         source: 'acp',
         ...(this.cachedDefaultModel ? { currentModel: this.cachedDefaultModel } : {}),
-        ...(reasoningOptions.length > 0 ? { reasoningOptions } : {}),
-        ...(targetModel?.defaultReasoningEffort
-          ? { currentReasoning: targetModel.defaultReasoningEffort }
+        modes: CODEX_MODES.map((m) => ({ ...m })),
+        currentMode: this.cachedCurrentMode,
+        ...(reasoningOptions.length > 0
+          ? {
+              reasoningOptions,
+              ...(currentReasoning !== undefined ? { currentReasoning } : {}),
+            }
           : {}),
+        ...(Object.keys(reasoningByModel).length > 0 ? { reasoningByModel } : {}),
+        ...(fromCache ? { cached: true } : {}),
       }
     } catch (err) {
       return {
         models: [{ id: 'default', label: '默认模型（跟随 Codex 配置）' }],
         source: 'catalog',
+        modes: CODEX_MODES.map((m) => ({ ...m })),
+        currentMode: this.cachedCurrentMode,
         error: err instanceof Error ? err.message : String(err),
       }
+    }
+  }
+
+  async setSessionMode(
+    localSessionId: string,
+    modeId: string
+  ): Promise<{ ok: boolean; currentMode?: string; modes?: ProviderModeOption[]; error?: string }> {
+    const cleanMode = modeId.trim()
+    if (!(cleanMode in CODEX_MODE_PRESETS)) {
+      return { ok: false, error: `不支持的 Codex 模式: ${cleanMode}` }
+    }
+    this.cachedCurrentMode = cleanMode
+    if (localSessionId) {
+      this.pendingModeBySession.set(localSessionId, cleanMode)
+    }
+    return {
+      ok: true,
+      currentMode: cleanMode,
+      modes: CODEX_MODES.map((m) => ({ ...m })),
     }
   }
 
@@ -1055,6 +1240,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       prompt: string
       model?: string
       reasoningEffort?: string
+      modeId?: string
       activeDisplayId?: string
       workspaceCwd?: string
       attachments?: unknown[]
@@ -1139,6 +1325,15 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       const explicitModel = req.model && req.model !== 'default' ? req.model : undefined
       const explicitEffort =
         req.reasoningEffort && req.reasoningEffort !== 'default' ? req.reasoningEffort : undefined
+      const effectiveMode =
+        req.modeId && req.modeId !== 'default'
+          ? req.modeId.trim()
+          : this.pendingModeBySession.get(req.sessionId)
+      const modePreset = effectiveMode ? CODEX_MODE_PRESETS[effectiveMode] : undefined
+      if (effectiveMode && modePreset) {
+        this.pendingModeBySession.set(req.sessionId, effectiveMode)
+        this.cachedCurrentMode = effectiveMode
+      }
 
       if (!threadId) {
         isNewThread = true
@@ -1162,6 +1357,12 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
         const startParams: Record<string, unknown> = {
           cwd,
           ...(explicitModel ? { model: explicitModel } : {}),
+          ...(modePreset
+            ? {
+                approvalPolicy: modePreset.approvalPolicy,
+                sandbox: modePreset.sandbox,
+              }
+            : {}),
           ...(developerInstructions ? { developerInstructions } : {}),
           ...(Object.keys(innerConfig).length > 0 ? { config: innerConfig } : {}),
         }
@@ -1216,6 +1417,12 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
         cwd,
         ...(explicitModel ? { model: explicitModel } : {}),
         ...(explicitEffort ? { effort: explicitEffort } : {}),
+        ...(modePreset
+          ? {
+              approvalPolicy: modePreset.approvalPolicy,
+              sandboxPolicy: modePreset.sandboxPolicy,
+            }
+          : {}),
       })
       const turnRec = isRecord(turnResp) ? turnResp : {}
       const turnObj = isRecord(turnRec.turn) ? turnRec.turn : null
@@ -1274,6 +1481,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     const threadId = this.threadMap.get(localSessionId)
     this.threadMap.delete(localSessionId)
     this.sessionMcpTools.delete(localSessionId)
+    this.pendingModeBySession.delete(localSessionId)
     if (threadId && this.activeRunByThread.has(threadId)) {
       const active = this.activeRunByThread.get(threadId)
       if (active?.turnId && this.conn) {
@@ -1289,6 +1497,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     this.conn = null
     this.threadMap.clear()
     this.sessionMcpTools.clear()
+    this.pendingModeBySession.clear()
     for (const [threadId, active] of Array.from(this.activeRunByThread.entries())) {
       if (!active.settled) {
         active.settled = true

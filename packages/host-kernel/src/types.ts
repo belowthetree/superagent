@@ -171,6 +171,7 @@ export interface AgentRuntimeAdapter {
       prompt: string
       model?: string
       reasoningEffort?: string
+      modeId?: string
       activeDisplayId?: string
       workspaceCwd?: string
       attachments?: unknown[]
@@ -185,6 +186,15 @@ export interface AgentRuntimeAdapter {
   ): Promise<void>
   /** `modelId` 用于请求该模型上报的选项列表（例如思考级别）。 */
   listModels?(opts?: { refresh?: boolean; modelId?: string }): Promise<ProviderModelsResponse>
+  setSessionMode?(
+    sessionId: string,
+    modeId: string
+  ): Promise<{
+    ok: boolean
+    currentMode?: string
+    modes?: import('@superagent/shared').ProviderModeOption[]
+    error?: string
+  }>
   listSlashCommands?(sessionId?: string): AgentSlashCommand[]
   cancel?(runId: string): Promise<void>
 }
@@ -212,6 +222,7 @@ export interface AgentSendMessageRequest {
   providerId?: string
   model?: string
   reasoningEffort?: string
+  modeId?: string
   role?: 'default' | 'search'
   activeDisplayId?: string
   workspaceId?: string
@@ -264,6 +275,16 @@ export interface AgentServiceContract {
   listPendingQuestions(): AgentQuestionRequest[]
   respondQuestion(questionId: string, response: AgentQuestionResponse): boolean
   listSlashCommands(runtimeId?: string, sessionId?: string): AgentSlashCommand[]
+  setSessionMode(
+    sessionId: string | undefined,
+    runtimeId: string,
+    modeId: string
+  ): Promise<{
+    ok: boolean
+    currentMode?: string
+    modes?: import('@superagent/shared').ProviderModeOption[]
+    error?: string
+  }>
   compactSession(sessionId: string): Promise<{ ok: boolean; summarizedCount: number; message?: string }>
   getUsageOverview(): Promise<UsageOverviewSnapshot>
   getSessionUsage(sessionId: string): Promise<SessionUsageSummary | null>

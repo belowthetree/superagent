@@ -14,6 +14,7 @@ import {
   ListPlus,
   Loader2,
   PanelLeft,
+  RefreshCw,
   Send,
   Settings,
   Shield,
@@ -31,6 +32,7 @@ import {
   getDeckDirections,
   isLocalAgentRuntimeConfig,
   normalizeMemoryLine,
+  resolveReasoningForModel,
   type AgentActiveRunSnapshot,
   type AgentApprovalDecision,
   type AgentApprovalPolicy,
@@ -51,6 +53,7 @@ import {
   type DeckState,
   type LlmProviderConfig,
   type MergedDeskConfig,
+  type ProviderModeOption,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
   type RouterAgentConfig,
@@ -103,6 +106,8 @@ export interface AgentPanelProps {
   rpc: AgentPanelRpcLike
   activeDisplayId?: string
   initialContext?: AgentOverlayContext | null
+  initialDiscoveryByKey?: Record<string, ProviderModelsResponse>
+  initialComposerTarget?: ComposerTarget
   exiting?: boolean
   active?: boolean
   variant?: 'modal' | 'home'
@@ -122,10 +127,23 @@ function formatJson(value: unknown): string {
   }
 }
 
+function sessionMatchesAcpRuntime(
+  session: AgentSessionDetail | null | undefined,
+  runtimeId: string
+): boolean {
+  if (!session || !runtimeId) return false
+  return (
+    (session.providerKind === 'acp' && session.providerId === runtimeId) ||
+    session.runtimeId === runtimeId
+  )
+}
+
 export const AgentPanel: React.FC<AgentPanelProps> = ({
   rpc,
   activeDisplayId,
   initialContext,
+  initialDiscoveryByKey,
+  initialComposerTarget,
   exiting = false,
   active = true,
   variant = 'modal',
@@ -199,9 +217,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
   const localizeReasoningOption = useCallback(
     (opt: ReasoningOptionItem): ReasoningOptionItem => {
+      const lowerLabel = opt.label.trim().toLowerCase()
       switch (opt.id) {
         case 'default':
-          return opt.label === '默认'
+          return opt.label === '默认' || lowerLabel === 'default'
             ? {
                 ...opt,
                 label: l('默认', 'Default'),
@@ -212,7 +231,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               }
             : opt
         case 'none':
-          return opt.label === '关闭'
+          return opt.label === '关闭' || lowerLabel === 'none'
             ? {
                 ...opt,
                 label: l('关闭', 'Off'),
@@ -222,8 +241,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     : opt.desc,
               }
             : opt
+        case 'minimal':
+          return opt.label === '极低' || lowerLabel === 'minimal'
+            ? { ...opt, label: l('极低', 'Minimal') }
+            : opt
         case 'low':
-          return opt.label === '低'
+          return opt.label === '低' || lowerLabel === 'low'
             ? {
                 ...opt,
                 label: l('低', 'Low'),
@@ -234,7 +257,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               }
             : opt
         case 'medium':
-          return opt.label === '中'
+          return opt.label === '中' || lowerLabel === 'medium'
             ? {
                 ...opt,
                 label: l('中', 'Medium'),
@@ -245,7 +268,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               }
             : opt
         case 'high':
-          return opt.label === '高'
+          return opt.label === '高' || lowerLabel === 'high'
             ? {
                 ...opt,
                 label: l('高', 'High'),
@@ -256,7 +279,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               }
             : opt
         case 'xhigh':
-          return opt.label === '极高'
+          return opt.label === '极高' || lowerLabel === 'xhigh'
             ? {
                 ...opt,
                 label: l('极高', 'XHigh'),
@@ -265,6 +288,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     ? l('最大思考深度（如模型支持）', 'Maximum reasoning depth (if supported)')
                     : opt.desc,
               }
+            : opt
+        case 'max':
+          return opt.label === '最大' || lowerLabel === 'max'
+            ? { ...opt, label: l('最大', 'Max') }
             : opt
         default:
           return opt
@@ -295,19 +322,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
   const [activeProviderId, setActiveProviderId] = useState('')
   const [activeProviderModel, setActiveProviderModel] = useState('')
-  const [composerTarget, setComposerTarget] = useState<ComposerTarget>({
-    providerKind: 'llm',
-    providerId: '',
-    modelId: '',
-  })
+  const [composerTarget, setComposerTarget] = useState<ComposerTarget>(
+    () =>
+      initialComposerTarget ?? {
+        providerKind: 'llm',
+        providerId: '',
+        modelId: '',
+      }
+  )
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [composerFocused, setComposerFocused] = useState(false)
   const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false)
   const [policyPopoverOpen, setPolicyPopoverOpen] = useState(false)
   const [reasoningEffort, setReasoningEffort] = useState<string>('default')
-  const [acpReasoningById, setAcpReasoningById] = useState<
-    Record<string, { options: ReasoningOptionItem[]; current?: string }>
-  >({})
+  const [providerDiscoveryByKey, setProviderDiscoveryByKey] = useState<
+    Record<string, ProviderModelsResponse>
+  >(() => (initialDiscoveryByKey ? { ...initialDiscoveryByKey } : {}))
+  const [acpModeId, setAcpModeId] = useState<string>('')
+  const [refreshingDiscovery, setRefreshingDiscovery] = useState(false)
   const [agentConfig, setAgentConfig] = useState<AgentConfig | null>(null)
   const [agentStatus, setAgentStatus] = useState<AgentStatusSummary>({
     runningCount: 0,
@@ -364,6 +396,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const activeProviderModelRef = useRef(activeProviderModel)
   const composerTargetRef = useRef(composerTarget)
   const reasoningEffortRef = useRef(reasoningEffort)
+  const acpModeIdRef = useRef(acpModeId)
   const reasoningInitializedRef = useRef(false)
   const reasoningPopoverRef = useRef<HTMLDivElement>(null)
   const policyPopoverRef = useRef<HTMLDivElement>(null)
@@ -506,6 +539,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           if (detail.reasoningEffort && detail.reasoningEffort !== 'default') {
             setReasoningEffort(detail.reasoningEffort)
           }
+          setAcpModeId(detail.modeId ?? '')
         } else if (detail.providerKind === 'llm' && detail.providerId) {
           userSelectedTargetRef.current = true
           setComposerTarget({
@@ -516,6 +550,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           if (detail.reasoningEffort && detail.reasoningEffort !== 'default') {
             setReasoningEffort(detail.reasoningEffort)
           }
+          setAcpModeId('')
         } else if (detail.runtimeId && detail.runtimeId !== 'builtin') {
           userSelectedTargetRef.current = true
           setComposerTarget({
@@ -523,6 +558,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             providerId: detail.runtimeId,
             modelId: lastAssistantModel || detail.modelId || 'default',
           })
+          setAcpModeId(detail.modeId ?? '')
         } else {
           setComposerTarget((prev) =>
             prev.providerKind === 'llm'
@@ -533,6 +569,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   modelId: lastAssistantModel || activeProviderModelRef.current,
                 }
           )
+          setAcpModeId('')
         }
       }
     },
@@ -707,8 +744,40 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           }
         }
       ),
+      rpc.on<{
+        providerKind: 'llm' | 'acp'
+        providerId: string
+        data: ProviderModelsResponse
+      }>('agent:provider-discovery-updated', (ev) => {
+        if (!ev || !ev.providerId || !ev.data) return
+        const key = `${ev.providerKind}:${ev.providerId}`
+        setProviderDiscoveryByKey((prev) => ({
+          ...prev,
+          [key]: ev.data,
+        }))
+      }),
       rpc.on<AgentEvent>('agent:event', (ev) => {
         if (!ev) return
+        if (ev.type === 'mode-updated') {
+          if (ev.modes && ev.modes.length > 0) {
+            const key = `acp:${ev.runtimeId}`
+            setProviderDiscoveryByKey((prev) => ({
+              ...prev,
+              [key]: {
+                ...(prev[key] ?? { models: [], source: 'acp' as const }),
+                modes: ev.modes,
+                currentMode: ev.currentMode,
+              },
+            }))
+          }
+          if (ev.sessionId === activeSessionIdRef.current) {
+            setAcpModeId(ev.currentMode)
+            setActiveSession((cur) =>
+              cur && cur.id === ev.sessionId ? { ...cur, modeId: ev.currentMode } : cur
+            )
+          }
+          return
+        }
         if (ev.type === 'approval-required') {
           setPendingApprovals((prev) =>
             prev.some((a) => a.approvalId === ev.approval.approvalId) ? prev : [...prev, ev.approval]
@@ -1041,13 +1110,56 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           return
         }
         if (name === 'policy') {
-          const arg = clientCmd.arg.toLowerCase()
-          if (arg === 'strict' || arg === 'balanced' || arg === 'trusted') {
+          const arg = clientCmd.arg.trim()
+          const target = composerTargetRef.current
+          if (target.providerKind === 'acp') {
+            const modes = providerDiscoveryByKeyRef.current[`acp:${target.providerId}`]?.modes ?? []
+            if (modes.length > 0) {
+              const matched = modes.find(
+                (m) => m.id.toLowerCase() === arg.toLowerCase()
+              )
+              if (matched) {
+                setAcpModeId(matched.id)
+                const matchedSessionId = sessionMatchesAcpRuntime(
+                  activeSessionRef.current,
+                  target.providerId
+                )
+                  ? (activeSessionIdRef.current ?? undefined)
+                  : undefined
+                const res = await rpc
+                  .invoke<{ ok: boolean; currentMode?: string; error?: string }>(
+                    'agent.setSessionMode',
+                    matchedSessionId,
+                    target.providerId,
+                    matched.id
+                  )
+                  .catch(() => null)
+                if (res?.ok) {
+                  showNotice(
+                    l('已切换模式为：{label}', 'Switched mode to: {label}', {
+                      label: localizeAcpModeOption(matched).label,
+                    })
+                  )
+                } else {
+                  showNotice(res?.error || l('切换模式失败', 'Failed to switch mode'))
+                }
+              } else {
+                showNotice(
+                  l('用法：/policy <{modes}>', 'Usage: /policy <{modes}>', {
+                    modes: modes.map((m) => m.id).join('|'),
+                  })
+                )
+              }
+              return
+            }
+          }
+          const lowerArg = arg.toLowerCase()
+          if (lowerArg === 'strict' || lowerArg === 'balanced' || lowerArg === 'trusted') {
             const cfg = await rpc
-              .invoke<AgentConfig>('agent.updateConfig', { approvalPolicy: arg })
+              .invoke<AgentConfig>('agent.updateConfig', { approvalPolicy: lowerArg })
               .catch(() => null)
             if (cfg) setAgentConfig(cfg)
-            const label = policyOptions.find((p) => p.id === arg)?.label ?? arg
+            const label = policyOptions.find((p) => p.id === lowerArg)?.label ?? lowerArg
             showNotice(
               l('已切换工具审批策略为：{label}', 'Tool approval policy set to: {label}', { label })
             )
@@ -1133,8 +1245,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (shouldQueue) {
         payload.busyPolicy = 'queue'
       }
-      if (reasoningEffortRef.current !== undefined && reasoningEffortRef.current !== 'default') {
-        payload.reasoningEffort = reasoningEffortRef.current
+      const activeEffOpts = activeReasoningOptionsRef.current
+      const chosenEffort = reasoningEffortRef.current
+      if (
+        activeEffOpts.length > 0 &&
+        chosenEffort !== undefined &&
+        chosenEffort !== 'default' &&
+        activeEffOpts.some((o) => o.id === chosenEffort)
+      ) {
+        payload.reasoningEffort = chosenEffort
       }
       if (useSearchRole) {
         payload.role = 'search'
@@ -1143,6 +1262,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       } else if (target.providerKind === 'acp') {
         payload.runtimeId = target.providerId
         if (target.modelId) payload.model = target.modelId
+        if (acpModeIdRef.current) payload.modeId = acpModeIdRef.current
       } else {
         payload.runtimeId = 'builtin'
         payload.providerId = target.providerId
@@ -1325,6 +1445,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     (next: ComposerTarget) => {
       userOverrodeSearchRoleRef.current = true
       userSelectedTargetRef.current = true
+      if (
+        next.providerKind !== composerTargetRef.current.providerKind ||
+        next.providerId !== composerTargetRef.current.providerId
+      ) {
+        setAcpModeId('')
+      }
       setComposerTarget(next)
       if (next.providerKind === 'llm' && next.providerId !== activeProviderIdRef.current) {
         setActiveProviderId(next.providerId)
@@ -1338,74 +1464,235 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleModelsLoaded = useCallback(
     (kind: 'llm' | 'acp', id: string, res: ProviderModelsResponse) => {
-      if (kind !== 'acp') return
-      if (res.reasoningOptions && res.reasoningOptions.length > 0) {
-        setAcpReasoningById((prev) => ({
-          ...prev,
-          [id]: { options: res.reasoningOptions!, current: res.currentReasoning },
-        }))
-      }
+      const key = `${kind}:${id}`
+      setProviderDiscoveryByKey((prev) => ({
+        ...prev,
+        [key]:
+          kind === 'acp'
+            ? {
+                ...res,
+                modes:
+                  res.modes && res.modes.length > 0 ? res.modes : prev[key]?.modes,
+                currentMode: res.currentMode ?? prev[key]?.currentMode,
+              }
+            : res,
+      }))
     },
     []
   )
 
+  const localizeAcpModeOption = useCallback(
+    (opt: ProviderModeOption): ProviderModeOption => {
+      switch (opt.id) {
+        case 'read-only':
+          return {
+            ...opt,
+            label: opt.label === '只读模式' ? l('只读模式', 'Read-only') : opt.label,
+            desc:
+              opt.desc === '仅允许读取分析工作区，修改与命令需审批确认'
+                ? l(
+                    '仅允许读取分析工作区，修改与命令需审批确认',
+                    'Read and analyze only; edits and commands require approval'
+                  )
+                : opt.desc,
+          }
+        case 'auto':
+          return {
+            ...opt,
+            label: opt.label === '默认权限' ? l('默认权限', 'Default') : opt.label,
+            desc:
+              opt.desc === '工作区内可编辑与运行命令，越界或高危操作需审批'
+                ? l(
+                    '工作区内可编辑与运行命令，越界或高危操作需审批',
+                    'Edit and run commands inside workspace; approve risky actions'
+                  )
+                : opt.desc,
+          }
+        case 'full-access':
+          return {
+            ...opt,
+            label: opt.label === '完全访问' ? l('完全访问', 'Full Access') : opt.label,
+            desc:
+              opt.desc === '无审批限制执行文件修改、命令与网络操作'
+                ? l(
+                    '无审批限制执行文件修改、命令与网络操作',
+                    'Edit files, run commands, and access network without prompts'
+                  )
+                : opt.desc,
+          }
+        default:
+          return opt
+      }
+    },
+    [l]
+  )
+
+  const isAcpComposer = composerTarget.providerKind === 'acp'
+  const activeDiscoveryKey = composerTarget.providerId
+    ? `${composerTarget.providerKind}:${composerTarget.providerId}`
+    : ''
+  const activeDiscovery = activeDiscoveryKey
+    ? providerDiscoveryByKey[activeDiscoveryKey]
+    : undefined
+  const activeAcpDiscovery = isAcpComposer ? activeDiscovery : undefined
+  const activeAcpModes: ProviderModeOption[] = useMemo(
+    () => (activeAcpDiscovery?.modes ?? []).map(localizeAcpModeOption),
+    [activeAcpDiscovery?.modes, localizeAcpModeOption]
+  )
+  const useAcpModes = isAcpComposer && activeAcpModes.length > 0
+  const effectiveAcpModeId = useMemo(() => {
+    if (!useAcpModes) return ''
+    const hasId = (id?: string) => Boolean(id && activeAcpModes.some((m) => m.id === id))
+    if (hasId(acpModeId)) return acpModeId
+    if (sessionMatchesAcpRuntime(activeSession, composerTarget.providerId) && hasId(activeSession?.modeId)) {
+      return activeSession!.modeId!
+    }
+    const defaultForRuntime = agentConfig?.defaultModeByRuntime?.[composerTarget.providerId]
+    if (hasId(defaultForRuntime)) return defaultForRuntime!
+    if (hasId(activeAcpDiscovery?.currentMode)) return activeAcpDiscovery!.currentMode!
+    return activeAcpModes[0]?.id ?? ''
+  }, [
+    useAcpModes,
+    activeAcpModes,
+    acpModeId,
+    activeSession,
+    composerTarget.providerId,
+    agentConfig?.defaultModeByRuntime,
+    activeAcpDiscovery?.currentMode,
+  ])
+  acpModeIdRef.current = effectiveAcpModeId
+
+  const providerDiscoveryByKeyRef = useRef(providerDiscoveryByKey)
+  providerDiscoveryByKeyRef.current = providerDiscoveryByKey
+
+  const resolvedReasoning = useMemo(
+    () => resolveReasoningForModel(activeDiscovery, composerTarget.modelId),
+    [activeDiscovery, composerTarget.modelId]
+  )
   const activeReasoningOptions: ReasoningOptionItem[] = useMemo(() => {
-    const raw =
-      composerTarget.providerKind === 'acp' && acpReasoningById[composerTarget.providerId]?.options?.length
-        ? acpReasoningById[composerTarget.providerId].options
-        : REASONING_EFFORT_OPTIONS
-    return raw.map(localizeReasoningOption)
-  }, [composerTarget.providerKind, composerTarget.providerId, acpReasoningById, localizeReasoningOption])
+    if (resolvedReasoning.options.length === 0) return []
+    const localized = resolvedReasoning.options.map(localizeReasoningOption)
+    if (localized.some((o) => o.id === 'default' || o.id === '')) {
+      return localized
+    }
+    const currentOpt =
+      resolvedReasoning.current !== undefined
+        ? localized.find((o) => o.id === resolvedReasoning.current)
+        : undefined
+    return [
+      {
+        id: 'default',
+        label: currentOpt
+          ? l('默认（{current}）', 'Default ({current})', { current: currentOpt.label })
+          : l('默认', 'Default'),
+        desc: l('跟随模型默认思考强度', 'Follow model default reasoning effort'),
+      },
+      ...localized,
+    ]
+  }, [resolvedReasoning.options, resolvedReasoning.current, localizeReasoningOption, l])
+  const hasReasoningOptions = activeReasoningOptions.length > 0
+  const activeReasoningOptionsRef = useRef<ReasoningOptionItem[]>(activeReasoningOptions)
+  activeReasoningOptionsRef.current = activeReasoningOptions
 
   useEffect(() => {
-    if (composerTarget.providerKind !== 'acp') return
+    if (!hasReasoningOptions && reasoningPopoverOpen) {
+      setReasoningPopoverOpen(false)
+    }
+  }, [hasReasoningOptions, reasoningPopoverOpen])
+
+  const activeTargetEnabled = isAcpComposer
+    ? Boolean(agentConfig?.externalRuntimes?.[composerTarget.providerId]?.enabled)
+    : providers.some((p) => p.id === composerTarget.providerId && p.enabled !== false)
+
+  const handleRefreshActiveDiscovery = useCallback(async () => {
+    if (!composerTarget.providerId || refreshingDiscovery) return
+    const targetKind = composerTarget.providerKind
     const targetId = composerTarget.providerId
-    const cfg = agentConfig?.externalRuntimes?.[targetId]
-    if (!cfg?.enabled) return
     const targetModel = composerTarget.modelId
+    const key = `${targetKind}:${targetId}`
+    setRefreshingDiscovery(true)
+    try {
+      const res = await rpc.invoke<ProviderModelsResponse>(
+        'agent.listModelsForProvider',
+        targetKind,
+        targetId,
+        {
+          refresh: true,
+          ...(targetModel ? { modelId: targetModel } : {}),
+        }
+      )
+      if (res) {
+        setProviderDiscoveryByKey((prev) => ({
+          ...prev,
+          [key]:
+            targetKind === 'acp'
+              ? {
+                  ...res,
+                  modes: res.modes && res.modes.length > 0 ? res.modes : prev[key]?.modes,
+                  currentMode: res.currentMode ?? prev[key]?.currentMode,
+                }
+              : res,
+        }))
+        if (res.error) {
+          showNotice(res.error)
+        } else {
+          showNotice(
+            targetKind === 'acp'
+              ? l('已刷新模型、模式与思考强度', 'Refreshed models, modes and reasoning')
+              : l('已刷新模型与思考强度', 'Refreshed models and reasoning')
+          )
+        }
+      }
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRefreshingDiscovery(false)
+    }
+  }, [rpc, composerTarget.providerKind, composerTarget.providerId, composerTarget.modelId, refreshingDiscovery, showNotice, l])
+
+  useEffect(() => {
+    if (!composerTarget.providerId || !activeTargetEnabled) return
+    const targetKind = composerTarget.providerKind
+    const targetId = composerTarget.providerId
+    const targetModel = composerTarget.modelId
+    const key = `${targetKind}:${targetId}`
     let cancelled = false
     void rpc
       .invoke<ProviderModelsResponse>(
         'agent.listModelsForProvider',
-        'acp',
+        targetKind,
         targetId,
         targetModel ? { modelId: targetModel } : undefined
       )
       .then((res) => {
         if (cancelled || !res) return
-        setAcpReasoningById((prev) => {
-          if (res.reasoningOptions && res.reasoningOptions.length > 0) {
-            return {
-              ...prev,
-              [targetId]: { options: res.reasoningOptions, current: res.currentReasoning },
-            }
-          }
-          if (!(targetId in prev)) return prev
-          const next = { ...prev }
-          delete next[targetId]
-          return next
-        })
+        setProviderDiscoveryByKey((prev) => ({
+          ...prev,
+          [key]:
+            targetKind === 'acp'
+              ? {
+                  ...res,
+                  modes: res.modes && res.modes.length > 0 ? res.modes : prev[key]?.modes,
+                  currentMode: res.currentMode ?? prev[key]?.currentMode,
+                }
+              : res,
+        }))
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
-  }, [rpc, composerTarget.providerKind, composerTarget.providerId, composerTarget.modelId, agentConfig?.externalRuntimes])
+  }, [rpc, composerTarget.providerKind, composerTarget.providerId, composerTarget.modelId, activeTargetEnabled])
 
-  const currentReasoningOption: ReasoningOptionItem = useMemo(() => {
+  const currentReasoningOption: ReasoningOptionItem | null = useMemo(() => {
+    if (activeReasoningOptions.length === 0) return null
     const matched = activeReasoningOptions.find((o) => o.id === reasoningEffort)
     if (matched) return matched
-    if (reasoningEffort === '') {
-      return { id: '', label: l('默认（跟随提供方）', 'Default (follow provider)') }
-    }
-    if (reasoningEffort && reasoningEffort !== 'default') {
-      return { id: reasoningEffort, label: reasoningEffort }
-    }
     return (
-      activeReasoningOptions.find((o) => o.id === 'default') ??
-      localizeReasoningOption(REASONING_EFFORT_OPTIONS[0])
+      activeReasoningOptions.find((o) => o.id === 'default' || o.id === '') ??
+      activeReasoningOptions[0]
     )
-  }, [activeReasoningOptions, reasoningEffort, l, localizeReasoningOption])
+  }, [activeReasoningOptions, reasoningEffort])
 
   const activeRouterIdForSkills = useMemo(() => {
     if (activeSession?.sessionKind === 'router' && activeSession.routerId) {
@@ -2594,7 +2881,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   borderColor:
                     composerFocused ||
                     modelPickerOpen ||
-                    reasoningPopoverOpen ||
+                    (hasReasoningOptions && reasoningPopoverOpen) ||
                     policyPopoverOpen ||
                     slashMenuOpen
                       ? 'var(--desk-border-active)'
@@ -2790,204 +3077,379 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     disabled={isBusy}
                   />
 
-                  <div ref={reasoningPopoverRef} className="relative shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setReasoningPopoverOpen((v) => !v)}
-                      title={currentReasoningOption.desc || l('思考强度', 'Reasoning effort')}
-                      aria-label={l('切换思考强度：{label}', 'Reasoning effort: {label}', {
-                        label: currentReasoningOption.label,
-                      })}
-                      aria-expanded={reasoningPopoverOpen}
-                      className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
-                      style={{
-                        background: reasoningPopoverOpen ? 'var(--desk-bg-hover)' : 'transparent',
-                        color: 'var(--desk-text-secondary)',
-                      }}
-                      onMouseEnter={(e) => {
-                        if (!reasoningPopoverOpen) {
-                          e.currentTarget.style.background = 'var(--desk-bg-hover)'
-                        }
-                      }}
-                      onMouseLeave={(e) => {
-                        if (!reasoningPopoverOpen) {
-                          e.currentTarget.style.background = 'transparent'
-                        }
-                      }}
-                    >
-                      <Brain size={12} className="shrink-0 opacity-80" />
-                      <span>{currentReasoningOption.label}</span>
-                      <ChevronDown size={11} className="shrink-0 opacity-70" />
-                    </button>
-
-                    {reasoningPopoverOpen && (
-                      <div
-                        className="absolute bottom-full left-0 mb-2 w-[220px] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                  {hasReasoningOptions && currentReasoningOption && (
+                    <div ref={reasoningPopoverRef} className="relative shrink-0">
+                      <button
+                        type="button"
+                        data-composer-reasoning-picker="true"
+                        data-composer-reasoning-id={currentReasoningOption.id}
+                        onClick={() => setReasoningPopoverOpen((v) => !v)}
+                        title={currentReasoningOption.desc || l('思考强度', 'Reasoning effort')}
+                        aria-label={l('切换思考强度：{label}', 'Reasoning effort: {label}', {
+                          label: currentReasoningOption.label,
+                        })}
+                        aria-expanded={reasoningPopoverOpen}
+                        className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
                         style={{
-                          zIndex: 60,
-                          boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
+                          background: reasoningPopoverOpen ? 'var(--desk-bg-hover)' : 'transparent',
+                          color: 'var(--desk-text-secondary)',
+                        }}
+                        onMouseEnter={(e) => {
+                          if (!reasoningPopoverOpen) {
+                            e.currentTarget.style.background = 'var(--desk-bg-hover)'
+                          }
+                        }}
+                        onMouseLeave={(e) => {
+                          if (!reasoningPopoverOpen) {
+                            e.currentTarget.style.background = 'transparent'
+                          }
                         }}
                       >
-                        {activeReasoningOptions.map((opt) => {
-                          const selected = currentReasoningOption.id === opt.id
-                          return (
-                            <button
-                              key={`reason-${opt.id}`}
-                              type="button"
-                              onClick={() => {
-                                setReasoningPopoverOpen(false)
-                                setReasoningEffort(opt.id)
-                                const searchBinding = isSearchRoleSession()
-                                  ? agentConfig?.agents?.searchAgent
-                                  : undefined
-                                if (searchBinding?.providerId) {
-                                  void rpc
-                                    .invoke<AgentConfig>('agent.updateConfig', {
-                                      agents: {
-                                        searchAgent: { ...searchBinding, reasoningEffort: opt.id },
-                                      },
-                                    })
-                                    .then((cfg) => cfg && setAgentConfig(cfg))
-                                } else if (REASONING_EFFORT_OPTIONS.some((r) => r.id === opt.id)) {
-                                  void rpc
-                                    .invoke<AgentConfig>('agent.updateConfig', {
-                                      defaultReasoningEffort: opt.id,
-                                    })
-                                    .then((cfg) => cfg && setAgentConfig(cfg))
-                                }
-                              }}
-                              className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
-                              style={{
-                                background: selected ? 'var(--desk-accent-soft)' : 'transparent',
-                              }}
-                              onMouseEnter={(e) => {
-                                if (!selected) {
-                                  e.currentTarget.style.background = 'var(--desk-bg-hover)'
-                                }
-                              }}
-                              onMouseLeave={(e) => {
-                                if (!selected) {
-                                  e.currentTarget.style.background = 'transparent'
-                                }
-                              }}
+                        <Brain size={12} className="shrink-0 opacity-80" />
+                        <span>{currentReasoningOption.label}</span>
+                        <ChevronDown size={11} className="shrink-0 opacity-70" />
+                      </button>
+
+                      {reasoningPopoverOpen && (
+                        <div
+                          className="absolute bottom-full left-0 mb-2 w-[240px] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                          style={{
+                            zIndex: 60,
+                            boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
+                          }}
+                        >
+                          <div
+                            className="px-2 py-1 mb-0.5 flex items-center justify-between gap-2"
+                            style={{ borderBottom: '1px solid var(--desk-separator)' }}
+                          >
+                            <span
+                              className="text-[11px] font-medium truncate"
+                              style={{ color: 'var(--desk-text-secondary)' }}
                             >
-                              <div className="min-w-0 flex-1">
-                                <div className="text-[12px] font-medium">{opt.label}</div>
-                                {opt.desc && (
-                                  <div
-                                    className="text-[10.5px] leading-snug"
-                                    style={{ color: 'var(--desk-text-secondary)' }}
-                                  >
-                                    {opt.desc}
-                                  </div>
-                                )}
-                              </div>
-                              {selected && (
-                                <Check
-                                  size={13}
-                                  className="shrink-0 mt-0.5"
-                                  style={{ color: 'var(--desk-accent)' }}
-                                />
+                              {l('思考强度', 'Reasoning Effort')}
+                            </span>
+                            <button
+                              type="button"
+                              data-refresh-reasoning="true"
+                              disabled={refreshingDiscovery}
+                              onClick={() => void handleRefreshActiveDiscovery()}
+                              className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
+                              title={
+                                isAcpComposer
+                                  ? l('刷新模型、模式与思考强度', 'Refresh models, modes & reasoning')
+                                  : l('刷新模型与思考强度', 'Refresh models & reasoning')
+                              }
+                              aria-label={
+                                isAcpComposer
+                                  ? l('刷新模型、模式与思考强度', 'Refresh models, modes & reasoning')
+                                  : l('刷新模型与思考强度', 'Refresh models & reasoning')
+                              }
+                            >
+                              {refreshingDiscovery ? (
+                                <Loader2 size={11} className="animate-spin" />
+                              ) : (
+                                <RefreshCw size={11} />
                               )}
                             </button>
-                          )
-                        })}
-                      </div>
-                    )}
-                  </div>
+                          </div>
+                          {activeReasoningOptions.map((opt) => {
+                            const selected = currentReasoningOption.id === opt.id
+                            return (
+                              <button
+                                key={`reason-${opt.id}`}
+                                type="button"
+                                onClick={() => {
+                                  setReasoningPopoverOpen(false)
+                                  setReasoningEffort(opt.id)
+                                  const searchBinding = isSearchRoleSession()
+                                    ? agentConfig?.agents?.searchAgent
+                                    : undefined
+                                  if (searchBinding?.providerId) {
+                                    void rpc
+                                      .invoke<AgentConfig>('agent.updateConfig', {
+                                        agents: {
+                                          searchAgent: { ...searchBinding, reasoningEffort: opt.id },
+                                        },
+                                      })
+                                      .then((cfg) => cfg && setAgentConfig(cfg))
+                                  } else if (REASONING_EFFORT_OPTIONS.some((r) => r.id === opt.id)) {
+                                    void rpc
+                                      .invoke<AgentConfig>('agent.updateConfig', {
+                                        defaultReasoningEffort: opt.id,
+                                      })
+                                      .then((cfg) => cfg && setAgentConfig(cfg))
+                                  }
+                                }}
+                                className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
+                                style={{
+                                  background: selected ? 'var(--desk-accent-soft)' : 'transparent',
+                                }}
+                                onMouseEnter={(e) => {
+                                  if (!selected) {
+                                    e.currentTarget.style.background = 'var(--desk-bg-hover)'
+                                  }
+                                }}
+                                onMouseLeave={(e) => {
+                                  if (!selected) {
+                                    e.currentTarget.style.background = 'transparent'
+                                  }
+                                }}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[12px] font-medium">{opt.label}</div>
+                                  {opt.desc && (
+                                    <div
+                                      className="text-[10.5px] leading-snug"
+                                      style={{ color: 'var(--desk-text-secondary)' }}
+                                    >
+                                      {opt.desc}
+                                    </div>
+                                  )}
+                                </div>
+                                {selected && (
+                                  <Check
+                                    size={13}
+                                    className="shrink-0 mt-0.5"
+                                    style={{ color: 'var(--desk-accent)' }}
+                                  />
+                                )}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div ref={policyPopoverRef} className="relative shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setPolicyPopoverOpen((v) => !v)}
-                      title={
-                        policyOptions.find((p) => p.id === agentConfig?.approvalPolicy)?.desc ??
-                        l('工具审批策略', 'Tool approval policy')
-                      }
-                      aria-label={l('切换工具审批策略', 'Switch tool approval policy')}
-                      aria-expanded={policyPopoverOpen}
-                      className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
-                      style={{
-                        background: policyPopoverOpen ? 'var(--desk-bg-hover)' : 'transparent',
-                        color: 'var(--desk-text-secondary)',
-                      }}
-                      onMouseEnter={(e) => {
-                        if (!policyPopoverOpen) {
-                          e.currentTarget.style.background = 'var(--desk-bg-hover)'
-                        }
-                      }}
-                      onMouseLeave={(e) => {
-                        if (!policyPopoverOpen) {
-                          e.currentTarget.style.background = 'transparent'
-                        }
-                      }}
-                    >
-                      <Shield size={12} className="shrink-0 opacity-80" />
-                      <span>
-                        {policyOptions.find((p) => p.id === agentConfig?.approvalPolicy)?.label ??
-                          l('平衡', 'Balanced')}
-                      </span>
-                      <ChevronDown size={11} className="shrink-0 opacity-70" />
-                    </button>
+                    {(() => {
+                      const activeModeObj = useAcpModes
+                        ? activeAcpModes.find((m) => m.id === effectiveAcpModeId)
+                        : undefined
+                      const activePolicyObj = policyOptions.find(
+                        (p) => p.id === (agentConfig?.approvalPolicy ?? 'balanced')
+                      )
+                      const acpRuntimeLabel =
+                        agentConfig?.externalRuntimes?.[composerTarget.providerId]?.label ||
+                        composerTarget.providerId
+                      const buttonLabel = useAcpModes
+                        ? (activeModeObj?.label ?? effectiveAcpModeId)
+                        : (activePolicyObj?.label ?? l('平衡', 'Balanced'))
+                      const buttonTitle = useAcpModes
+                        ? (activeModeObj?.desc || l('{name} 模式', '{name} mode', { name: acpRuntimeLabel }))
+                        : (activePolicyObj?.desc ?? l('工具审批策略', 'Tool approval policy'))
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            data-composer-mode-source={useAcpModes ? 'acp' : 'policy'}
+                            data-composer-mode-id={
+                              useAcpModes
+                                ? effectiveAcpModeId
+                                : (agentConfig?.approvalPolicy ?? 'balanced')
+                            }
+                            onClick={() => setPolicyPopoverOpen((v) => !v)}
+                            title={buttonTitle}
+                            aria-label={
+                              useAcpModes
+                                ? l('切换模式：{label}', 'Switch mode: {label}', { label: buttonLabel })
+                                : l('切换工具审批策略', 'Switch tool approval policy')
+                            }
+                            aria-expanded={policyPopoverOpen}
+                            className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
+                            style={{
+                              background: policyPopoverOpen ? 'var(--desk-bg-hover)' : 'transparent',
+                              color: 'var(--desk-text-secondary)',
+                            }}
+                            onMouseEnter={(e) => {
+                              if (!policyPopoverOpen) {
+                                e.currentTarget.style.background = 'var(--desk-bg-hover)'
+                              }
+                            }}
+                            onMouseLeave={(e) => {
+                              if (!policyPopoverOpen) {
+                                e.currentTarget.style.background = 'transparent'
+                              }
+                            }}
+                          >
+                            <Shield size={12} className="shrink-0 opacity-80" />
+                            <span>{buttonLabel}</span>
+                            <ChevronDown size={11} className="shrink-0 opacity-70" />
+                          </button>
 
-                    {policyPopoverOpen && (
-                      <div
-                        className="absolute bottom-full left-0 mb-2 w-[240px] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
-                        style={{
-                          zIndex: 60,
-                          boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
-                        }}
-                      >
-                        {policyOptions.map((opt) => {
-                          const selected = (agentConfig?.approvalPolicy ?? 'balanced') === opt.id
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => {
-                                setPolicyPopoverOpen(false)
-                                void rpc
-                                  .invoke<AgentConfig>('agent.updateConfig', {
-                                    approvalPolicy: opt.id,
-                                  })
-                                  .then((cfg) => cfg && setAgentConfig(cfg))
-                              }}
-                              className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
+                          {policyPopoverOpen && (
+                            <div
+                              className="absolute bottom-full left-0 mb-2 w-[260px] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
                               style={{
-                                background: selected ? 'var(--desk-accent-soft)' : 'transparent',
-                              }}
-                              onMouseEnter={(e) => {
-                                if (!selected) {
-                                  e.currentTarget.style.background = 'var(--desk-bg-hover)'
-                                }
-                              }}
-                              onMouseLeave={(e) => {
-                                if (!selected) {
-                                  e.currentTarget.style.background = 'transparent'
-                                }
+                                zIndex: 60,
+                                boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
                               }}
                             >
-                              <div className="min-w-0 flex-1">
-                                <div className="text-[12px] font-medium">{opt.label}</div>
+                              {isAcpComposer && (
                                 <div
-                                  className="text-[10.5px] leading-snug"
-                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                  className="px-2 py-1 mb-0.5 flex items-center justify-between gap-2"
+                                  style={{ borderBottom: '1px solid var(--desk-separator)' }}
                                 >
-                                  {opt.desc}
+                                  <span
+                                    className="text-[11px] font-medium truncate"
+                                    style={{ color: 'var(--desk-text-secondary)' }}
+                                  >
+                                    {useAcpModes
+                                      ? l('{name} 模式', '{name} Modes', { name: acpRuntimeLabel })
+                                      : l('工具审批策略', 'Tool Approval Policy')}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    data-refresh-acp-modes="true"
+                                    disabled={refreshingDiscovery}
+                                    onClick={() => void handleRefreshActiveDiscovery()}
+                                    className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
+                                    title={l('刷新模型与模式', 'Refresh models & modes')}
+                                    aria-label={l('刷新模型与模式', 'Refresh models & modes')}
+                                  >
+                                    {refreshingDiscovery ? (
+                                      <Loader2 size={11} className="animate-spin" />
+                                    ) : (
+                                      <RefreshCw size={11} />
+                                    )}
+                                  </button>
                                 </div>
-                              </div>
-                              {selected && (
-                                <Check
-                                  size={13}
-                                  className="shrink-0 mt-0.5"
-                                  style={{ color: 'var(--desk-accent)' }}
-                                />
                               )}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    )}
+
+                              {useAcpModes
+                                ? activeAcpModes.map((opt) => {
+                                    const selected = effectiveAcpModeId === opt.id
+                                    return (
+                                      <button
+                                        key={`acp-mode-${opt.id}`}
+                                        type="button"
+                                        onClick={() => {
+                                          setPolicyPopoverOpen(false)
+                                          setAcpModeId(opt.id)
+                                          const matchedSessionId = sessionMatchesAcpRuntime(
+                                            activeSessionRef.current,
+                                            composerTarget.providerId
+                                          )
+                                            ? (activeSessionIdRef.current ?? undefined)
+                                            : undefined
+                                          void rpc
+                                            .invoke<{
+                                              ok: boolean
+                                              currentMode?: string
+                                              error?: string
+                                            }>(
+                                              'agent.setSessionMode',
+                                              matchedSessionId,
+                                              composerTarget.providerId,
+                                              opt.id
+                                            )
+                                            .then((res) => {
+                                              if (res && !res.ok && res.error) {
+                                                showNotice(res.error)
+                                              }
+                                            })
+                                            .catch((err) => {
+                                              showNotice(
+                                                err instanceof Error ? err.message : String(err)
+                                              )
+                                            })
+                                        }}
+                                        className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
+                                        style={{
+                                          background: selected
+                                            ? 'var(--desk-accent-soft)'
+                                            : 'transparent',
+                                        }}
+                                        onMouseEnter={(e) => {
+                                          if (!selected) {
+                                            e.currentTarget.style.background =
+                                              'var(--desk-bg-hover)'
+                                          }
+                                        }}
+                                        onMouseLeave={(e) => {
+                                          if (!selected) {
+                                            e.currentTarget.style.background = 'transparent'
+                                          }
+                                        }}
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="text-[12px] font-medium">{opt.label}</div>
+                                          {opt.desc && (
+                                            <div
+                                              className="text-[10.5px] leading-snug"
+                                              style={{ color: 'var(--desk-text-secondary)' }}
+                                            >
+                                              {opt.desc}
+                                            </div>
+                                          )}
+                                        </div>
+                                        {selected && (
+                                          <Check
+                                            size={13}
+                                            className="shrink-0 mt-0.5"
+                                            style={{ color: 'var(--desk-accent)' }}
+                                          />
+                                        )}
+                                      </button>
+                                    )
+                                  })
+                                : policyOptions.map((opt) => {
+                                    const selected =
+                                      (agentConfig?.approvalPolicy ?? 'balanced') === opt.id
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setPolicyPopoverOpen(false)
+                                          void rpc
+                                            .invoke<AgentConfig>('agent.updateConfig', {
+                                              approvalPolicy: opt.id,
+                                            })
+                                            .then((cfg) => cfg && setAgentConfig(cfg))
+                                        }}
+                                        className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
+                                        style={{
+                                          background: selected
+                                            ? 'var(--desk-accent-soft)'
+                                            : 'transparent',
+                                        }}
+                                        onMouseEnter={(e) => {
+                                          if (!selected) {
+                                            e.currentTarget.style.background =
+                                              'var(--desk-bg-hover)'
+                                          }
+                                        }}
+                                        onMouseLeave={(e) => {
+                                          if (!selected) {
+                                            e.currentTarget.style.background = 'transparent'
+                                          }
+                                        }}
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="text-[12px] font-medium">{opt.label}</div>
+                                          <div
+                                            className="text-[10.5px] leading-snug"
+                                            style={{ color: 'var(--desk-text-secondary)' }}
+                                          >
+                                            {opt.desc}
+                                          </div>
+                                        </div>
+                                        {selected && (
+                                          <Check
+                                            size={13}
+                                            className="shrink-0 mt-0.5"
+                                            style={{ color: 'var(--desk-accent)' }}
+                                          />
+                                        )}
+                                      </button>
+                                    )
+                                  })}
+                            </div>
+                          )}
+                        </>
+                      )
+                    })()}
                   </div>
                 </div>
 
