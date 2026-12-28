@@ -1,391 +1,180 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Copy } from 'lucide-react'
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import ReactMarkdown, { type Components } from 'react-markdown'
+import type { PluggableList } from 'unified'
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import remarkBreaks from 'remark-breaks'
+import rehypeKatex from 'rehype-katex'
+import rehypeHighlight from 'rehype-highlight'
+import { all as lowlightAll } from 'lowlight'
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  ImageOff,
+  Info,
+  Lightbulb,
+  MessageSquareWarning,
+  OctagonAlert,
+  WrapText,
+} from 'lucide-react'
 import { useI18n } from '../i18n'
+import {
+  isSafeMarkdownImageUrl,
+  isSafeMarkdownLinkUrl,
+  parseMarkdownBlocks,
+  preprocessMarkdown,
+  remarkGfmAlerts,
+  remarkSafeHtml,
+  safeMarkdownUrlTransform,
+  type MarkdownAlertType,
+  type MarkdownBlock,
+  type MarkdownListItem,
+  type TableAlignment,
+} from './markdown-plugins'
 
-export type TableAlignment = 'left' | 'center' | 'right'
+export {
+  isSafeMarkdownImageUrl,
+  isSafeMarkdownLinkUrl,
+  parseMarkdownBlocks,
+  preprocessMarkdown,
+  safeMarkdownUrlTransform,
+}
+export type { MarkdownAlertType, MarkdownBlock, MarkdownListItem, TableAlignment }
 
-export interface MarkdownListItem {
-  text: string
-  checked?: boolean
-  children?: MarkdownBlock[]
+export type MarkdownMessageVariant = 'default' | 'user' | 'compact'
+
+export interface MarkdownMessageProps {
+  content: string
+  className?: string
+  variant?: MarkdownMessageVariant
+  onCopyText?: (text: string) => Promise<void> | void
 }
 
-export type MarkdownBlock =
-  | { type: 'code'; lang: string; body: string }
-  | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; text: string }
-  | { type: 'hr' }
-  | { type: 'table'; headers: string[]; alignments: TableAlignment[]; rows: string[][] }
-  | { type: 'blockquote'; blocks: MarkdownBlock[] }
-  | { type: 'list'; ordered: boolean; start?: number; items: MarkdownListItem[] }
-  | { type: 'paragraph'; text: string }
+interface HastNode {
+  type?: string
+  tagName?: string
+  value?: string
+  properties?: Record<string, unknown>
+  children?: HastNode[]
+}
 
-function splitTableCells(line: string): string[] {
-  let trimmed = line.trim()
-  if (trimmed.startsWith('|')) {
-    trimmed = trimmed.slice(1)
-  }
-  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) {
-    trimmed = trimmed.slice(0, -1)
-  }
-  const cells: string[] = []
-  let cur = ''
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]
-    if (ch === '\\' && trimmed[i + 1] === '|') {
-      cur += '|'
-      i += 1
-      continue
+function trimTrailingNewlineFromLastTextNode(node: HastNode): void {
+  if (!Array.isArray(node.children) || node.children.length === 0) return
+  const last = node.children[node.children.length - 1]
+  if (last.type === 'text' && typeof last.value === 'string') {
+    if (last.value.endsWith('\n')) {
+      last.value = last.value.slice(0, -1)
     }
-    if (ch === '|') {
-      cells.push(cur.trim())
-      cur = ''
-      continue
-    }
-    cur += ch
+    return
   }
-  cells.push(cur.trim())
-  return cells
+  trimTrailingNewlineFromLastTextNode(last)
 }
 
-function parseTableAlignments(line: string): TableAlignment[] | null {
-  const trimmed = line.trim()
-  if (!trimmed.includes('-')) return null
-  if (!trimmed.includes('|') && !/^:?-{3,}:?$/.test(trimmed)) return null
-  const cells = splitTableCells(trimmed)
-  if (cells.length === 0) return null
-  const alignments: TableAlignment[] = []
-  for (const cell of cells) {
-    if (!/^:?-{1,}:?$/.test(cell)) return null
-    if (cell.startsWith(':') && cell.endsWith(':')) alignments.push('center')
-    else if (cell.endsWith(':')) alignments.push('right')
-    else alignments.push('left')
-  }
-  return alignments
-}
-
-function isHorizontalRule(line: string): boolean {
-  return /^\s{0,3}(?:(\*\s*){3,}|(-\s*){3,}|(_\s*){3,})\s*$/.test(line)
-}
-
-function matchHeading(line: string): { level: 1 | 2 | 3 | 4 | 5 | 6; text: string } | null {
-  const m = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line)
-  if (!m) return null
-  return {
-    level: m[1].length as 1 | 2 | 3 | 4 | 5 | 6,
-    text: m[2],
-  }
-}
-
-function matchFenceOpen(line: string): { char: '`' | '~'; count: number; lang: string } | null {
-  const m = /^\s{0,3}(`{3,}|~{3,})([^\n`]*)$/.exec(line)
-  if (!m) return null
-  return {
-    char: m[1][0] as '`' | '~',
-    count: m[1].length,
-    lang: m[2].trim().split(/\s+/)[0] ?? '',
-  }
-}
-
-function isFenceClose(line: string, char: '`' | '~', count: number): boolean {
-  const re = new RegExp(`^\\s{0,3}${char}{${count},}\\s*$`)
-  return re.test(line)
-}
-
-interface RawListMatch {
-  indent: number
-  ordered: boolean
-  start?: number
-  text: string
-  checked?: boolean
-}
-
-function matchListItem(line: string): RawListMatch | null {
-  const unordered = /^(\s*)([-*+])\s+(.*)$/.exec(line)
-  if (unordered) {
-    const indent = unordered[1].replace(/\t/g, '  ').length
-    const rest = unordered[3]
-    const task = /^\[([ xX])\]\s+(.*)$/.exec(rest)
-    if (task) {
-      return {
-        indent,
-        ordered: false,
-        checked: task[1].toLowerCase() === 'x',
-        text: task[2],
-      }
-    }
-    return { indent, ordered: false, text: rest }
-  }
-  const ordered = /^(\s*)(\d+)\.\s+(.*)$/.exec(line)
-  if (ordered) {
-    const indent = ordered[1].replace(/\t/g, '  ').length
-    return {
-      indent,
-      ordered: true,
-      start: Number(ordered[2]),
-      text: ordered[3],
-    }
-  }
-  return null
-}
-
-function isSafeLinkUrl(rawUrl: string): boolean {
-  return /^(?:https?:\/\/|mailto:)/i.test(rawUrl.trim())
-}
-
-function renderFormattedText(segment: string, keyPrefix: string): React.ReactNode[] {
-  const nodes: React.ReactNode[] = []
-  const re =
-    /(\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\n]+)\*|(?<![a-zA-Z0-9_])__([^_]+)__(?![a-zA-Z0-9_]))/g
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-  let seq = 0
-
-  while ((match = re.exec(segment)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(segment.slice(lastIndex, match.index))
-    }
-    const key = `${keyPrefix}-fmt-${seq++}`
-    if (match[2] !== undefined && match[3] !== undefined) {
-      const label = match[2]
-      const url = match[3]
-      if (isSafeLinkUrl(url)) {
-        nodes.push(
-          <a
-            key={key}
-            href={url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="underline decoration-dotted underline-offset-2 hover:opacity-80"
-            style={{ color: 'var(--desk-accent)' }}
-          >
-            {label}
-          </a>
-        )
-      } else {
-        // 拒绝 javascript: 等非安全协议，退化为纯文本
-        nodes.push(`${label} (${url})`)
-      }
-    } else if (match[4] !== undefined) {
-      nodes.push(<strong key={key} className="font-semibold">{match[4]}</strong>)
-    } else if (match[5] !== undefined) {
-      nodes.push(<del key={key} className="opacity-70">{match[5]}</del>)
-    } else if (match[6] !== undefined) {
-      nodes.push(<em key={key} className="italic">{match[6]}</em>)
-    } else if (match[7] !== undefined) {
-      nodes.push(<strong key={key} className="font-semibold">{match[7]}</strong>)
-    }
-    lastIndex = match.index + match[0].length
-  }
-
-  if (lastIndex < segment.length) {
-    nodes.push(segment.slice(lastIndex))
-  }
-  return nodes
-}
-
-export function renderInlineMarkdown(text: string, keyPrefix: string): React.ReactNode[] {
-  const out: React.ReactNode[] = []
-  let i = 0
-  let buf = ''
-  let seq = 0
-
-  const flushText = () => {
-    if (!buf) return
-    out.push(...renderFormattedText(buf, `${keyPrefix}-t-${seq++}`))
-    buf = ''
-  }
-
-  while (i < text.length) {
-    if (text[i] === '`') {
-      let tickLen = 1
-      while (text[i + tickLen] === '`') tickLen += 1
-      const closing = text.indexOf('`'.repeat(tickLen), i + tickLen)
-      if (closing >= 0) {
-        flushText()
-        const codeText = text.slice(i + tickLen, closing)
-        out.push(
-          <code
-            key={`${keyPrefix}-c-${seq++}`}
-            className="px-1 py-0.5 rounded font-mono break-all"
-            style={{
-              fontSize: 'var(--desk-fs-code)',
-              background: 'var(--desk-bg-control)',
-              border: '1px solid var(--desk-separator)',
-            }}
-          >
-            {codeText}
-          </code>
-        )
-        i = closing + tickLen
-        continue
-      }
-    }
-    buf += text[i]
-    i += 1
-  }
-  flushText()
-  return out
-}
-
-export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
-  const normalized = markdown.replace(/\r\n?/g, '\n')
-  const lines = normalized.split('\n')
-  const blocks: MarkdownBlock[] = []
-  let i = 0
-
-  while (i < lines.length) {
-    const line = lines[i]
-    if (!line.trim()) {
-      i += 1
-      continue
-    }
-
-    // 1) 围栏代码块（支持未闭合流式围栏）
-    const fence = matchFenceOpen(line)
-    if (fence) {
-      const codeLines: string[] = []
-      i += 1
-      while (i < lines.length && !isFenceClose(lines[i], fence.char, fence.count)) {
-        codeLines.push(lines[i])
-        i += 1
-      }
-      if (i < lines.length) i += 1
-      blocks.push({ type: 'code', lang: fence.lang, body: codeLines.join('\n') })
-      continue
-    }
-
-    // 2) 分割线
-    if (isHorizontalRule(line)) {
-      blocks.push({ type: 'hr' })
-      i += 1
-      continue
-    }
-
-    // 3) ATX 标题
-    const heading = matchHeading(line)
-    if (heading) {
-      blocks.push({ type: 'heading', level: heading.level, text: heading.text })
-      i += 1
-      continue
-    }
-
-    // 4) GFM 表格（表头行 + 对齐分隔行 + 数据行）
-    if (i + 1 < lines.length && line.includes('|')) {
-      const alignments = parseTableAlignments(lines[i + 1])
-      if (alignments) {
-        const headers = splitTableCells(line)
-        const colCount = Math.max(headers.length, alignments.length)
-        const normalizedHeaders = Array.from({ length: colCount }, (_, c) => headers[c] ?? '')
-        const normalizedAligns = Array.from({ length: colCount }, (_, c) => alignments[c] ?? 'left')
-        i += 2
-        const rows: string[][] = []
-        while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
-          const cells = splitTableCells(lines[i])
-          rows.push(Array.from({ length: colCount }, (_, c) => cells[c] ?? ''))
-          i += 1
+/**
+ * Marks every `<code>` whose direct parent is `<pre>` with `data-md-code-block="true"`
+ * so the custom `code` renderer never applies inline chip styling to block code fences
+ * (even when the language is unknown or omitted), and trims the single trailing newline
+ * emitted by remark-parse.
+ */
+function rehypeMarkBlockCode() {
+  const walk = (node: HastNode) => {
+    if (!Array.isArray(node.children)) return
+    const isPre = node.type === 'element' && node.tagName === 'pre'
+    for (const child of node.children) {
+      if (isPre && child.type === 'element' && child.tagName === 'code') {
+        child.properties = {
+          ...(child.properties ?? {}),
+          'data-md-code-block': 'true',
         }
-        blocks.push({
-          type: 'table',
-          headers: normalizedHeaders,
-          alignments: normalizedAligns,
-          rows,
-        })
-        continue
+        trimTrailingNewlineFromLastTextNode(child)
       }
+      walk(child)
     }
-
-    // 5) 引用块（递归解析内部块级结构）
-    if (/^\s{0,3}>\s?/.test(line)) {
-      const quoteLines: string[] = []
-      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
-        quoteLines.push(lines[i].replace(/^\s{0,3}>\s?/, ''))
-        i += 1
-      }
-      blocks.push({
-        type: 'blockquote',
-        blocks: parseMarkdownBlocks(quoteLines.join('\n')),
-      })
-      continue
-    }
-
-    // 6) 列表（无序 / 有序 / 任务列表，支持缩进子列表）
-    const firstItem = matchListItem(line)
-    if (firstItem) {
-      const baseIndent = firstItem.indent
-      const ordered = firstItem.ordered
-      const items: MarkdownListItem[] = []
-      while (i < lines.length) {
-        const cur = matchListItem(lines[i])
-        if (!cur || cur.indent < baseIndent) break
-        if (cur.indent === baseIndent) {
-          if (cur.ordered !== ordered) break
-          const item: MarkdownListItem = {
-            text: cur.text,
-            ...(cur.checked !== undefined ? { checked: cur.checked } : {}),
-          }
-          i += 1
-          const childLines: string[] = []
-          while (i < lines.length) {
-            if (!lines[i].trim()) {
-              const nextMatch = i + 1 < lines.length ? matchListItem(lines[i + 1]) : null
-              if (nextMatch && nextMatch.indent > baseIndent) {
-                childLines.push('')
-                i += 1
-                continue
-              }
-              break
-            }
-            const nextList = matchListItem(lines[i])
-            if (nextList && nextList.indent <= baseIndent) break
-            const stripped = lines[i].replace(
-              new RegExp(`^\\s{1,${Math.max(2, baseIndent + 2)}}`),
-              ''
-            )
-            childLines.push(stripped)
-            i += 1
-          }
-          if (childLines.some((l) => l.trim())) {
-            item.children = parseMarkdownBlocks(childLines.join('\n'))
-          }
-          items.push(item)
-        } else {
-          break
-        }
-      }
-      blocks.push({
-        type: 'list',
-        ordered,
-        ...(ordered && firstItem.start !== undefined ? { start: firstItem.start } : {}),
-        items,
-      })
-      continue
-    }
-
-    // 7) 段落（合并连续普通行）
-    const paraLines: string[] = [line]
-    i += 1
-    while (i < lines.length) {
-      const next = lines[i]
-      if (!next.trim()) break
-      if (matchFenceOpen(next) || isHorizontalRule(next) || matchHeading(next)) break
-      if (/^\s{0,3}>\s?/.test(next) || matchListItem(next)) break
-      if (i + 1 < lines.length && next.includes('|') && parseTableAlignments(lines[i + 1])) break
-      paraLines.push(next)
-      i += 1
-    }
-    blocks.push({ type: 'paragraph', text: paraLines.join('\n') })
   }
+  return (tree: HastNode) => walk(tree)
+}
 
-  return blocks
+const REMARK_PLUGINS: PluggableList = [
+  remarkGfm,
+  remarkMath,
+  remarkGfmAlerts,
+  remarkBreaks,
+  [remarkSafeHtml, { breaks: true }],
+]
+
+const INLINE_REMARK_PLUGINS: PluggableList = [
+  remarkGfm,
+  remarkMath,
+  remarkGfmAlerts,
+  [remarkSafeHtml, { breaks: false }],
+]
+
+const REHYPE_PLUGINS: PluggableList = [
+  [rehypeKatex, { strict: false, throwOnError: false, errorColor: 'var(--desk-danger)' }],
+  [
+    rehypeHighlight,
+    {
+      languages: lowlightAll,
+      detect: false,
+      ignoreMissing: true,
+      aliases: {
+        json: ['jsonc', 'json5'],
+        xml: ['svelte', 'astro'],
+        markdown: ['mdx'],
+      },
+    },
+  ],
+  rehypeMarkBlockCode,
+]
+
+function extractReactText(node: React.ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(extractReactText).join('')
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractReactText(node.props.children)
+  }
+  return ''
+}
+
+const HEADING_FONT_SIZES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
+  1: 'calc(15.5px * var(--desk-font-scale, 1))',
+  2: 'calc(14px * var(--desk-font-scale, 1))',
+  3: 'calc(13px * var(--desk-font-scale, 1))',
+  4: 'calc(12.5px * var(--desk-font-scale, 1))',
+  5: 'calc(12px * var(--desk-font-scale, 1))',
+  6: 'calc(12px * var(--desk-font-scale, 1))',
+}
+
+const COMPACT_HEADING_FONT_SIZES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
+  1: 'calc(13px * var(--desk-font-scale, 1))',
+  2: 'calc(12.5px * var(--desk-font-scale, 1))',
+  3: 'calc(12px * var(--desk-font-scale, 1))',
+  4: 'calc(11.5px * var(--desk-font-scale, 1))',
+  5: 'calc(11.5px * var(--desk-font-scale, 1))',
+  6: 'calc(11px * var(--desk-font-scale, 1))',
+}
+
+const ALERT_META: Record<
+  MarkdownAlertType,
+  { color: string; Icon: React.FC<{ size?: number; className?: string }> }
+> = {
+  note: { color: '#3b82f6', Icon: Info },
+  tip: { color: 'var(--desk-success)', Icon: Lightbulb },
+  important: { color: '#8b5cf6', Icon: MessageSquareWarning },
+  warning: { color: 'var(--desk-warning)', Icon: AlertTriangle },
+  caution: { color: 'var(--desk-danger)', Icon: OctagonAlert },
 }
 
 const CodeBlockView: React.FC<{
   lang: string
-  body: string
+  rawCode: string
+  children: React.ReactNode
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ lang, body, onCopyText }) => {
+}> = ({ lang, rawCode, children, onCopyText }) => {
   const { t, l } = useI18n()
   const [copied, setCopied] = useState(false)
+  const [wrapped, setWrapped] = useState(false)
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
@@ -401,14 +190,14 @@ const CodeBlockView: React.FC<{
     const runCopy = async () => {
       if (onCopyText) {
         try {
-          await onCopyText(body)
+          await onCopyText(rawCode)
           return true
         } catch {
           // 降级到浏览器剪贴板 API
         }
       }
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(body)
+        await navigator.clipboard.writeText(rawCode)
         return true
       }
       return false
@@ -428,9 +217,10 @@ const CodeBlockView: React.FC<{
 
   return (
     <div
-      className="rounded-lg overflow-hidden min-w-0 max-w-full"
+      className="desk-md-codeblock rounded-lg overflow-hidden min-w-0 max-w-full"
       style={{
         background: 'var(--desk-bg-surface)',
+        color: 'var(--desk-text-primary)',
         border: '1px solid var(--desk-separator)',
       }}
     >
@@ -442,216 +232,585 @@ const CodeBlockView: React.FC<{
           color: 'var(--desk-text-secondary)',
         }}
       >
-        <span className="font-mono uppercase tracking-wider">{lang || 'text'}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:opacity-80 cursor-pointer"
-          aria-label={l('复制代码', 'Copy code')}
-        >
-          {copied ? <Check size={11} style={{ color: 'var(--desk-success)' }} /> : <Copy size={11} />}
-          <span>{copied ? t('common.copied') : t('common.copy')}</span>
-        </button>
+        <span className="font-mono uppercase tracking-wider truncate">{lang || 'text'}</span>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setWrapped((prev) => !prev)}
+            aria-pressed={wrapped}
+            aria-label={l('切换自动换行', 'Toggle word wrap')}
+            title={wrapped ? l('取消自动换行', 'Disable word wrap') : l('开启自动换行', 'Enable word wrap')}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:opacity-80 cursor-pointer"
+            style={wrapped ? { color: 'var(--desk-accent)', background: 'var(--desk-accent-soft)' } : undefined}
+          >
+            <WrapText size={11} />
+          </button>
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:opacity-80 cursor-pointer"
+            aria-label={l('复制代码', 'Copy code')}
+          >
+            {copied ? <Check size={11} style={{ color: 'var(--desk-success)' }} /> : <Copy size={11} />}
+            <span>{copied ? t('common.copied') : t('common.copy')}</span>
+          </button>
+        </div>
       </div>
       <pre
-        className="desk-chat-selectable select-text cursor-text p-2.5 overflow-x-auto max-w-full font-mono leading-snug m-0"
+        className={`desk-chat-selectable select-text cursor-text p-2.5 max-w-full font-mono leading-snug m-0 ${
+          wrapped ? 'whitespace-pre-wrap break-words overflow-x-hidden' : 'whitespace-pre overflow-x-auto'
+        }`}
         style={{ fontSize: 'var(--desk-fs-code)' }}
       >
-        <code>{body}</code>
+        {children}
       </pre>
     </div>
   )
 }
 
-const HEADING_CLASSES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
-  1: 'font-semibold leading-snug mt-1.5',
-  2: 'font-semibold leading-snug mt-1',
-  3: 'font-semibold leading-snug mt-0.5',
-  4: 'font-semibold leading-snug',
-  5: 'font-semibold leading-snug',
-  6: 'font-semibold leading-snug opacity-80',
+const MarkdownImage: React.FC<{
+  src?: string
+  alt?: string
+  title?: string
+  isUser: boolean
+}> = ({ src, alt, title, isUser }) => {
+  const { l } = useI18n()
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setFailed(false)
+  }, [src])
+
+  if (!src || failed) {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] max-w-full align-middle"
+        style={{
+          background: isUser ? 'rgba(255,255,255,0.16)' : 'var(--desk-bg-control)',
+          border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+          color: isUser ? 'inherit' : 'var(--desk-text-secondary)',
+        }}
+      >
+        <ImageOff size={12} className="shrink-0" />
+        <span className="truncate">
+          {!src
+            ? alt || l('图片链接已拦截', 'Image URL blocked')
+            : alt || src}
+        </span>
+      </span>
+    )
+  }
+
+  return (
+    <img
+      src={src}
+      alt={alt ?? ''}
+      title={title}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className="max-w-full max-h-[420px] h-auto rounded-lg object-contain block my-1"
+      style={{
+        border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+      }}
+    />
+  )
 }
 
-const HEADING_FONT_SIZES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
-  1: 'calc(15.5px * var(--desk-font-scale, 1))',
-  2: 'calc(14px * var(--desk-font-scale, 1))',
-  3: 'calc(13px * var(--desk-font-scale, 1))',
-  4: 'calc(12.5px * var(--desk-font-scale, 1))',
-  5: 'calc(12px * var(--desk-font-scale, 1))',
-  6: 'calc(12px * var(--desk-font-scale, 1))',
+export function renderInlineMarkdown(text: string, keyPrefix: string): React.ReactNode[] {
+  const processed = preprocessMarkdown(text)
+  if (!processed) return []
+  return [
+    <React.Fragment key={`${keyPrefix}-inline`}>
+      <ReactMarkdown
+        remarkPlugins={INLINE_REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        urlTransform={safeMarkdownUrlTransform}
+        components={{
+          p: ({ children }) => <>{children}</>,
+          a: ({ href, children }) =>
+            href ? (
+              <a
+                href={href}
+                target={href.startsWith('#') ? undefined : '_blank'}
+                rel={href.startsWith('#') ? undefined : 'noopener noreferrer'}
+                className="underline decoration-dotted underline-offset-2 hover:opacity-80"
+                style={{ color: 'var(--desk-accent)' }}
+              >
+                {children}
+              </a>
+            ) : (
+              <span>{children}</span>
+            ),
+          code: ({ children, ...rest }) => {
+            const isBlock = Boolean((rest as Record<string, unknown>)['data-md-code-block'])
+            if (isBlock) return <code>{children}</code>
+            return (
+              <code
+                className="px-1 py-0.5 rounded font-mono break-all"
+                style={{
+                  fontSize: 'var(--desk-fs-code)',
+                  background: 'var(--desk-bg-control)',
+                  border: '1px solid var(--desk-separator)',
+                }}
+              >
+                {children}
+              </code>
+            )
+          },
+          strong: ({ children }) => <strong className="font-semibold">{children}</strong>,
+          em: ({ children }) => <em className="italic">{children}</em>,
+          del: ({ children }) => <del className="line-through opacity-70">{children}</del>,
+          img: ({ src, alt, title }) => (
+            <MarkdownImage src={typeof src === 'string' ? src : undefined} alt={alt} title={title} isUser={false} />
+          ),
+        }}
+      >
+        {processed}
+      </ReactMarkdown>
+    </React.Fragment>,
+  ]
 }
 
-function renderMarkdownBlocks(
-  blocks: MarkdownBlock[],
-  keyPrefix: string,
-  onCopyText?: (text: string) => Promise<void> | void
-): React.ReactNode[] {
-  return blocks.map((block, idx) => {
-    const key = `${keyPrefix}-b-${idx}`
-    switch (block.type) {
-      case 'code':
-        return <CodeBlockView key={key} lang={block.lang} body={block.body} onCopyText={onCopyText} />
-      case 'hr':
+const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
+  content,
+  className = '',
+  variant = 'default',
+  onCopyText,
+}) => {
+  const { l } = useI18n()
+  const containerRef = useRef<HTMLDivElement>(null)
+  const rawId = useId()
+  const scopePrefix = useMemo(
+    () => `md-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}-`,
+    [rawId]
+  )
+  const processedContent = useMemo(() => preprocessMarkdown(content), [content])
+
+  const remarkRehypeOptions = useMemo(
+    () => ({
+      clobberPrefix: scopePrefix,
+      footnoteLabel: l('脚注', 'Footnotes'),
+      footnoteBackLabel: l('返回正文', 'Back to content'),
+    }),
+    [scopePrefix, l]
+  )
+
+  const handleFragmentClick = useCallback((ev: React.MouseEvent<HTMLAnchorElement>, href: string) => {
+    ev.preventDefault()
+    const targetId = decodeURIComponent(href.slice(1))
+    if (!targetId) return
+    let targetEl: Element | null = null
+    if (containerRef.current) {
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(targetId)
+          : targetId.replace(/["\\]/g, '\\$&')
+      targetEl = containerRef.current.querySelector(`[id="${escaped}"]`)
+    }
+    if (!targetEl && typeof document !== 'undefined') {
+      targetEl = document.getElementById(targetId)
+    }
+    if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [])
+
+  const isUser = variant === 'user'
+  const isCompact = variant === 'compact'
+
+  const components = useMemo<Components>(() => {
+    const sizes = isCompact ? COMPACT_HEADING_FONT_SIZES : HEADING_FONT_SIZES
+    const makeHeading = (level: 1 | 2 | 3 | 4 | 5 | 6) => {
+      const Tag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6'
+      const withRule = !isUser && !isCompact && (level === 1 || level === 2)
+      const baseSpacing = isCompact
+        ? level <= 2
+          ? 'mt-1 first:mt-0'
+          : 'mt-0.5 first:mt-0'
+        : level === 1
+          ? 'mt-2 first:mt-0'
+          : level === 2
+            ? 'mt-1.5 first:mt-0'
+            : level === 3
+              ? 'mt-1 first:mt-0'
+              : 'mt-0.5 first:mt-0'
+      return ({ children, id }: { children?: React.ReactNode; id?: string }) => (
+        <Tag
+          id={id}
+          className={`font-semibold leading-snug [overflow-wrap:anywhere] min-w-0 ${baseSpacing} ${
+            withRule ? 'pb-1 border-b' : ''
+          } ${level === 6 ? 'opacity-80' : ''}`}
+          style={{
+            fontSize: sizes[level],
+            ...(withRule ? { borderColor: 'var(--desk-separator)' } : {}),
+          }}
+        >
+          {children}
+        </Tag>
+      )
+    }
+
+    const alertLabels: Record<MarkdownAlertType, string> = {
+      note: l('注', 'Note'),
+      tip: l('提示', 'Tip'),
+      important: l('重要', 'Important'),
+      warning: l('警告', 'Warning'),
+      caution: l('注意', 'Caution'),
+    }
+
+    return {
+      h1: makeHeading(1),
+      h2: makeHeading(2),
+      h3: makeHeading(3),
+      h4: makeHeading(4),
+      h5: makeHeading(5),
+      h6: makeHeading(6),
+      p: ({ children }) => <p className="m-0 [overflow-wrap:anywhere] min-w-0">{children}</p>,
+      hr: () => (
+        <hr
+          className="my-1.5 border-0 h-px w-full"
+          style={{
+            background: isUser ? 'rgba(255,255,255,0.28)' : 'var(--desk-separator)',
+          }}
+        />
+      ),
+      a: ({ href, children, id, className: aClass, ...rest }) => {
+        if (!href) {
+          return <span>{children}</span>
+        }
+        if (href.startsWith('#')) {
+          return (
+            <a
+              id={id}
+              href={href}
+              onClick={(ev) => handleFragmentClick(ev, href)}
+              className={`underline decoration-dotted underline-offset-2 hover:opacity-80 cursor-pointer ${aClass ?? ''}`}
+              style={{ color: isUser ? 'inherit' : 'var(--desk-accent)' }}
+              aria-label={rest['aria-label']}
+            >
+              {children}
+            </a>
+          )
+        }
         return (
-          <hr
-            key={key}
-            className="my-1 border-0 h-px w-full"
-            style={{ background: 'var(--desk-separator)' }}
-          />
-        )
-      case 'heading': {
-        const cls = `${HEADING_CLASSES[block.level]} [overflow-wrap:anywhere]`
-        const hStyle = { fontSize: HEADING_FONT_SIZES[block.level] }
-        const content = renderInlineMarkdown(block.text, key)
-        if (block.level === 1) return <h1 key={key} className={cls} style={hStyle}>{content}</h1>
-        if (block.level === 2) return <h2 key={key} className={cls} style={hStyle}>{content}</h2>
-        if (block.level === 3) return <h3 key={key} className={cls} style={hStyle}>{content}</h3>
-        if (block.level === 4) return <h4 key={key} className={cls} style={hStyle}>{content}</h4>
-        if (block.level === 5) return <h5 key={key} className={cls} style={hStyle}>{content}</h5>
-        return <h6 key={key} className={cls} style={hStyle}>{content}</h6>
-      }
-      case 'table':
-        return (
-          <div
-            key={key}
-            className="overflow-x-auto max-w-full rounded-lg min-w-0"
-            style={{ border: '1px solid var(--desk-separator)' }}
+          <a
+            id={id}
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`underline decoration-dotted underline-offset-2 hover:opacity-80 ${aClass ?? ''}`}
+            style={{ color: isUser ? 'inherit' : 'var(--desk-accent)' }}
           >
-            <table className="w-full border-collapse" style={{ fontSize: 'var(--desk-fs-sm)' }}>
-              <thead style={{ background: 'var(--desk-bg-control)' }}>
-                <tr>
-                  {block.headers.map((h, ci) => (
-                    <th
-                      key={`${key}-h-${ci}`}
-                      className="px-3 py-1.5 font-semibold whitespace-nowrap"
-                      style={{
-                        textAlign: block.alignments[ci] ?? 'left',
-                        borderBottom: '1px solid var(--desk-separator)',
-                      }}
-                    >
-                      {renderInlineMarkdown(h, `${key}-h-${ci}`)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {block.rows.map((row, ri) => (
-                  <tr
-                    key={`${key}-r-${ri}`}
-                    style={{
-                      background: ri % 2 === 1 ? 'var(--desk-bg-control)' : 'transparent',
-                      borderTop: ri > 0 ? '1px solid var(--desk-separator)' : undefined,
-                    }}
-                  >
-                    {row.map((cell, ci) => (
-                      <td
-                        key={`${key}-r-${ri}-c-${ci}`}
-                        className="px-3 py-1.5 align-top [overflow-wrap:anywhere]"
-                        style={{ textAlign: block.alignments[ci] ?? 'left' }}
-                      >
-                        {renderInlineMarkdown(cell, `${key}-r-${ri}-c-${ci}`)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+            {children}
+          </a>
         )
-      case 'blockquote':
+      },
+      img: ({ src, alt, title }) => (
+        <MarkdownImage
+          src={typeof src === 'string' ? src : undefined}
+          alt={alt}
+          title={title}
+          isUser={isUser}
+        />
+      ),
+      pre: ({ children }) => {
+        const arr = React.Children.toArray(children)
+        const only = arr.length === 1 ? arr[0] : null
+        if (
+          React.isValidElement<{
+            className?: string
+            children?: React.ReactNode
+          }>(only) &&
+          only.type !== undefined
+        ) {
+          const codeClassName = typeof only.props.className === 'string' ? only.props.className : ''
+          const langMatch = /language-([^\s]+)/.exec(codeClassName)
+          const lang = langMatch?.[1] ?? ''
+          const rawCode = extractReactText(only.props.children).replace(/\n$/, '')
+          return (
+            <CodeBlockView lang={lang} rawCode={rawCode} onCopyText={onCopyText}>
+              {only}
+            </CodeBlockView>
+          )
+        }
         return (
-          <blockquote
-            key={key}
-            className="pl-3 pr-2.5 py-1.5 rounded-r-lg flex flex-col gap-1.5 min-w-0 max-w-full"
+          <pre
+            className="desk-chat-selectable select-text cursor-text p-2.5 rounded-lg overflow-x-auto max-w-full font-mono leading-snug m-0"
             style={{
-              borderLeft: '3px solid var(--desk-accent)',
-              background: 'var(--desk-bg-control)',
-              color: 'var(--desk-text-secondary)',
+              fontSize: 'var(--desk-fs-code)',
+              background: 'var(--desk-bg-surface)',
+              color: 'var(--desk-text-primary)',
+              border: '1px solid var(--desk-separator)',
             }}
           >
-            {renderMarkdownBlocks(block.blocks, key, onCopyText)}
+            {children}
+          </pre>
+        )
+      },
+      code: ({ className: cClass, children, ...rest }) => {
+        const isBlock = Boolean((rest as Record<string, unknown>)['data-md-code-block'])
+        if (isBlock) {
+          return <code className={cClass}>{children}</code>
+        }
+        return (
+          <code
+            className="px-1 py-0.5 rounded font-mono break-all"
+            style={{
+              fontSize: 'var(--desk-fs-code)',
+              background: isUser ? 'rgba(255,255,255,0.16)' : 'var(--desk-bg-control)',
+              border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+            }}
+          >
+            {children}
+          </code>
+        )
+      },
+      blockquote: ({ children, ...rest }) => {
+        const rawAlert = (rest as Record<string, unknown>)['data-md-alert']
+        const alertType: MarkdownAlertType | null =
+          rawAlert === 'note' ||
+          rawAlert === 'tip' ||
+          rawAlert === 'important' ||
+          rawAlert === 'warning' ||
+          rawAlert === 'caution'
+            ? rawAlert
+            : null
+        if (alertType) {
+          const meta = ALERT_META[alertType]
+          const AlertIcon = meta.Icon
+          return (
+            <blockquote
+              data-md-alert={alertType}
+              className="m-0 pl-3 pr-2.5 py-2 rounded-r-lg flex flex-col gap-1.5 min-w-0 max-w-full"
+              style={
+                isUser
+                  ? {
+                      borderLeft: '3px solid rgba(255,255,255,0.72)',
+                      background: 'rgba(255,255,255,0.14)',
+                    }
+                  : {
+                      borderLeft: `3px solid ${meta.color}`,
+                      background: `color-mix(in srgb, ${meta.color} 10%, transparent)`,
+                    }
+              }
+            >
+              <div
+                className="select-none flex items-center gap-1.5 font-semibold leading-none"
+                style={{
+                  fontSize: 'var(--desk-fs-xs)',
+                  color: isUser ? 'inherit' : meta.color,
+                }}
+              >
+                <AlertIcon size={13} className="shrink-0" />
+                <span>{alertLabels[alertType]}</span>
+              </div>
+              <div className="flex flex-col gap-1.5 min-w-0">{children}</div>
+            </blockquote>
+          )
+        }
+        return (
+          <blockquote
+            className="m-0 pl-3 pr-2.5 py-1.5 rounded-r-lg flex flex-col gap-1.5 min-w-0 max-w-full"
+            style={
+              isUser
+                ? {
+                    borderLeft: '3px solid rgba(255,255,255,0.55)',
+                    background: 'rgba(255,255,255,0.12)',
+                  }
+                : {
+                    borderLeft: '3px solid var(--desk-accent)',
+                    background: 'var(--desk-bg-control)',
+                    color: 'var(--desk-text-secondary)',
+                  }
+            }
+          >
+            {children}
           </blockquote>
         )
-      case 'list': {
-        const ListTag = block.ordered ? 'ol' : 'ul'
+      },
+      table: ({ children }) => (
+        <div
+          className="overflow-x-auto max-w-full rounded-lg min-w-0"
+          style={{
+            border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+          }}
+        >
+          <table className="w-full border-collapse" style={{ fontSize: 'var(--desk-fs-sm)' }}>
+            {children}
+          </table>
+        </div>
+      ),
+      thead: ({ children }) => (
+        <thead
+          style={{
+            background: isUser ? 'rgba(255,255,255,0.14)' : 'var(--desk-bg-control)',
+          }}
+        >
+          {children}
+        </thead>
+      ),
+      tbody: ({ children }) => <tbody>{children}</tbody>,
+      tr: ({ children }) => <tr>{children}</tr>,
+      th: ({ children, style, align }) => {
+        const textAlign =
+          (style?.textAlign ?? (align as React.CSSProperties['textAlign'] | undefined)) || 'left'
         return (
-          <ListTag
-            key={key}
-            start={block.ordered ? block.start : undefined}
-            className={`flex flex-col gap-1 min-w-0 ${
-              block.ordered ? 'list-decimal pl-5' : 'list-none pl-1'
+          <th
+            className="px-3 py-1.5 font-semibold whitespace-nowrap"
+            style={{
+              ...style,
+              textAlign,
+              borderBottom: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+            }}
+          >
+            {children}
+          </th>
+        )
+      },
+      td: ({ children, style, align }) => {
+        const textAlign =
+          (style?.textAlign ?? (align as React.CSSProperties['textAlign'] | undefined)) || 'left'
+        return (
+          <td
+            className="px-3 py-1.5 align-top [overflow-wrap:anywhere]"
+            style={{
+              ...style,
+              textAlign,
+            }}
+          >
+            {children}
+          </td>
+        )
+      },
+      ul: ({ children, className: uClass }) => {
+        const isTaskList = Boolean(uClass?.includes('contains-task-list'))
+        return (
+          <ul
+            className={`m-0 flex flex-col gap-1 min-w-0 ${
+              isTaskList ? 'list-none pl-1 contains-task-list' : 'list-disc pl-5'
             }`}
           >
-            {block.items.map((item, ii) => {
-              const itemKey = `${key}-i-${ii}`
-              return (
-                <li key={itemKey} className="min-w-0 [overflow-wrap:anywhere]">
-                  {block.ordered ? (
-                    <div className="min-w-0">{renderInlineMarkdown(item.text, itemKey)}</div>
-                  ) : item.checked !== undefined ? (
-                    <div className="flex items-start gap-2 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={item.checked}
-                        readOnly
-                        tabIndex={-1}
-                        className="mt-1 shrink-0 pointer-events-none"
-                      />
-                      <span className={`min-w-0 flex-1 ${item.checked ? 'line-through opacity-70' : ''}`}>
-                        {renderInlineMarkdown(item.text, itemKey)}
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="flex items-start gap-2 min-w-0">
-                      <span
-                        className="shrink-0 select-none leading-relaxed"
-                        style={{ color: 'var(--desk-text-secondary)' }}
-                      >
-                        •
-                      </span>
-                      <span className="min-w-0 flex-1">{renderInlineMarkdown(item.text, itemKey)}</span>
-                    </div>
-                  )}
-                  {item.children && item.children.length > 0 && (
-                    <div className="mt-1 pl-3 flex flex-col gap-1 min-w-0">
-                      {renderMarkdownBlocks(item.children, `${itemKey}-ch`, onCopyText)}
-                    </div>
-                  )}
-                </li>
-              )
-            })}
-          </ListTag>
+            {children}
+          </ul>
         )
-      }
-      case 'paragraph': {
-        const lines = block.text.split('\n')
-        return (
-          <p key={key} className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0">
-            {lines.map((ln, li) => (
-              <React.Fragment key={`${key}-l-${li}`}>
-                {li > 0 && <br />}
-                {renderInlineMarkdown(ln, `${key}-l-${li}`)}
-              </React.Fragment>
-            ))}
-          </p>
-        )
-      }
+      },
+      ol: ({ children, start, className: oClass }) => (
+        <ol
+          start={start}
+          className={`m-0 flex flex-col gap-1 min-w-0 list-decimal pl-5 ${oClass ?? ''}`}
+        >
+          {children}
+        </ol>
+      ),
+      li: ({ children, className: liClass, id }) => (
+        <li id={id} className={`min-w-0 [overflow-wrap:anywhere] ${liClass ?? ''}`}>
+          {children}
+        </li>
+      ),
+      input: ({ type, checked }) => {
+        if (type === 'checkbox') {
+          return (
+            <input
+              type="checkbox"
+              checked={Boolean(checked)}
+              readOnly
+              tabIndex={-1}
+              className="mt-1 mr-1.5 shrink-0 pointer-events-none align-top"
+            />
+          )
+        }
+        return null
+      },
+      section: ({ children, className: sClass, ...rest }) => {
+        if ('data-footnotes' in rest) {
+          return (
+            <section
+              data-footnotes=""
+              className={`desk-md-footnotes mt-2 pt-2 border-t min-w-0 max-w-full ${sClass ?? ''}`}
+              style={{
+                borderColor: isUser ? 'rgba(255,255,255,0.22)' : 'var(--desk-separator)',
+                fontSize: 'var(--desk-fs-xs)',
+                color: isUser ? 'inherit' : 'var(--desk-text-secondary)',
+              }}
+            >
+              {children}
+            </section>
+          )
+        }
+        return <section className={sClass}>{children}</section>
+      },
+      details: ({ children, open }) => (
+        <details
+          open={open}
+          className="desk-md-details rounded-lg overflow-hidden min-w-0 max-w-full"
+          style={{
+            background: isUser ? 'rgba(255,255,255,0.1)' : 'var(--desk-bg-control)',
+            border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+          }}
+        >
+          {children}
+        </details>
+      ),
+      summary: ({ children }) => (
+        <summary className="select-none cursor-pointer font-medium px-3 py-1.5">
+          {children}
+        </summary>
+      ),
+      kbd: ({ children }) => (
+        <kbd
+          className="px-1.5 py-0.5 rounded font-mono"
+          style={{
+            fontSize: 'var(--desk-fs-xs)',
+            background: isUser ? 'rgba(255,255,255,0.18)' : 'var(--desk-bg-control)',
+            border: isUser ? '1px solid rgba(255,255,255,0.32)' : '1px solid var(--desk-separator)',
+            boxShadow: isUser ? undefined : '0 1px 0 var(--desk-separator)',
+          }}
+        >
+          {children}
+        </kbd>
+      ),
+      sub: ({ children }) => <sub className="text-[0.8em]">{children}</sub>,
+      sup: ({ children }) => <sup className="text-[0.8em]">{children}</sup>,
+      mark: ({ children }) => (
+        <mark
+          className="px-1 rounded-sm"
+          style={{
+            background: isUser ? 'rgba(255,255,255,0.28)' : 'var(--desk-warning-soft)',
+            color: 'inherit',
+          }}
+        >
+          {children}
+        </mark>
+      ),
+      strong: ({ children }) => <strong className="font-semibold">{children}</strong>,
+      em: ({ children }) => <em className="italic">{children}</em>,
+      del: ({ children }) => <del className="line-through opacity-70">{children}</del>,
     }
-  })
-}
+  }, [isUser, isCompact, l, onCopyText, handleFragmentClick])
 
-export const MarkdownMessage: React.FC<{
-  content: string
-  className?: string
-  onCopyText?: (text: string) => Promise<void> | void
-}> = ({ content, className = '', onCopyText }) => {
-  const blocks = useMemo(() => parseMarkdownBlocks(content), [content])
   return (
     <div
-      className={`desk-chat-selectable select-text cursor-text flex flex-col gap-2 leading-relaxed min-w-0 max-w-full ${className}`}
-      style={{ fontSize: 'var(--desk-fs-base)' }}
+      ref={containerRef}
+      className={`desk-md ${isUser ? 'desk-md-user' : ''} ${
+        isCompact ? 'desk-md-compact' : ''
+      } desk-chat-selectable select-text cursor-text flex flex-col ${
+        isCompact ? 'gap-1.5' : 'gap-2'
+      } leading-relaxed min-w-0 max-w-full ${className}`}
+      style={{ fontSize: isCompact ? 'inherit' : 'var(--desk-fs-base)' }}
     >
-      {renderMarkdownBlocks(blocks, 'md', onCopyText)}
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        remarkRehypeOptions={remarkRehypeOptions}
+        urlTransform={safeMarkdownUrlTransform}
+        components={components}
+      >
+        {processedContent}
+      </ReactMarkdown>
     </div>
   )
 }
+
+export const MarkdownMessage = React.memo(MarkdownMessageInner)

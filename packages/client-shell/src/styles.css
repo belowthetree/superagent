@@ -194,6 +194,282 @@ body,
   cursor: pointer;
 }
 
+/* ------------------------------------------------------------------ */
+/* Markdown 排版、KaTeX 公式与 highlight.js 代码高亮                   */
+/* ------------------------------------------------------------------ */
+
+.desk-md ul ul {
+  list-style-type: circle;
+}
+.desk-md ul ul ul {
+  list-style-type: square;
+}
+.desk-md ul.contains-task-list,
+.desk-md ul.contains-task-list ul.contains-task-list {
+  list-style-type: none;
+}
+.desk-md li > p {
+  margin: 0;
+}
+.desk-md li > ul,
+.desk-md li > ol {
+  margin-top: 0.25rem;
+}
+.desk-md li.task-list-item:has(> input[type='checkbox']:checked) {
+  opacity: 0.78;
+}
+
+.desk-md table tbody tr {
+  border-top: 1px solid var(--desk-separator);
+}
+.desk-md table tbody tr:nth-child(even) {
+  background: var(--desk-bg-control);
+}
+.desk-md-user table tbody tr {
+  border-top-color: rgba(255, 255, 255, 0.2);
+}
+.desk-md-user table tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.desk-md-footnotes .sr-only,
+.desk-md-footnotes h2 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.desk-md-footnotes ol {
+  gap: 0.25rem;
+}
+.desk-md-footnotes [data-footnote-backref] {
+  margin-left: 0.25rem;
+  text-decoration: none;
+}
+
+.desk-md-details > summary {
+  list-style: disclosure-closed inside;
+}
+.desk-md-details[open] > summary {
+  list-style: disclosure-open inside;
+  border-bottom: 1px solid var(--desk-separator);
+}
+.desk-md-user .desk-md-details[open] > summary {
+  border-bottom-color: rgba(255, 255, 255, 0.22);
+}
+.desk-md-details > :not(summary) {
+  margin: 0.5rem 0.75rem;
+}
+
+.desk-md .katex {
+  font-size: 1.05em;
+}
+.desk-md .katex-display {
+  margin: 0.25rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding: 0.25rem 0;
+}
+.desk-md-user .katex {
+  color: var(--desk-text-on-accent);
+}
+
+/* 代码语法高亮（浅色主题默认：GitHub Light 风格） */
+.desk-md .hljs {
+  color: #24292f;
+  background: transparent;
+}
+.desk-md .hljs-comment,
+.desk-md .hljs-quote {
+  color: #6e7781;
+  font-style: italic;
+}
+.desk-md .hljs-keyword,
+.desk-md .hljs-selector-tag,
+.desk-md .hljs-doctag,
+.desk-md .hljs-template-tag,
+.desk-md .hljs-meta .hljs-keyword {
+  color: #cf222e;
+}
+.desk-md .hljs-string,
+.desk-md .hljs-regexp,
+.desk-md .hljs-meta .hljs-string,
+.desk-md .hljs-template-variable {
+  color: #0a3069;
+}
+.desk-md .hljs-number,
+.desk-md .hljs-literal,
+.desk-md .hljs-variable,
+.desk-md .hljs-attr,
+.desk-md .hljs-attribute,
+.desk-md .hljs-symbol,
+.desk-md .hljs-bullet,
+.desk-md .hljs-operator {
+  color: #0550ae;
+}
+.desk-md .hljs-title,
+.desk-md .hljs-title.function_,
+.desk-md .hljs-section {
+  color: #8250df;
+}
+.desk-md .hljs-type,
+.desk-md .hljs-built_in,
+.desk-md .hljs-title.class_,
+.desk-md .hljs-params {
+  color: #953800;
+}
+.desk-md .hljs-name,
+.desk-md .hljs-tag,
+.desk-md .hljs-selector-class,
+.desk-md .hljs-selector-id {
+  color: #116329;
+}
+.desk-md .hljs-addition {
+  color: #116329;
+  background-color: #dafbe1;
+}
+.desk-md .hljs-deletion {
+  color: #82071e;
+  background-color: #ffebe9;
+}
+.desk-md .hljs-emphasis {
+  font-style: italic;
+}
+.desk-md .hljs-strong {
+  font-weight: 600;
+}
+
+/* 代码语法高亮（深色主题：GitHub Dark 风格） */
+:root[data-desk-theme='glass-dark'] .desk-md .hljs,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs {
+  color: #e6edf3;
+  background: transparent;
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-comment,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-quote,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-comment,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-quote,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-comment,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-quote {
+  color: #8b949e;
+  font-style: italic;
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-keyword,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-selector-tag,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-doctag,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-template-tag,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-meta .hljs-keyword,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-keyword,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-selector-tag,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-doctag,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-template-tag,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-meta .hljs-keyword,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-keyword,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-selector-tag,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-doctag,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-template-tag,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-meta .hljs-keyword {
+  color: #ff7b72;
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-string,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-regexp,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-meta .hljs-string,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-template-variable,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-string,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-regexp,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-meta .hljs-string,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-template-variable,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-string,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-regexp,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-meta .hljs-string,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-template-variable {
+  color: #a5d6ff;
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-number,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-literal,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-variable,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-attr,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-attribute,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-symbol,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-bullet,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-operator,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-number,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-literal,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-variable,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-attr,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-attribute,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-symbol,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-bullet,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-operator,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-number,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-literal,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-variable,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-attr,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-attribute,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-symbol,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-bullet,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-operator {
+  color: #79c0ff;
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-title,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-title.function_,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-section,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-title,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-title.function_,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-section,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-title,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-title.function_,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-section {
+  color: #d2a8ff;
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-type,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-built_in,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-title.class_,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-params,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-type,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-built_in,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-title.class_,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-params,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-type,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-built_in,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-title.class_,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-params {
+  color: #ffa657;
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-name,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-tag,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-selector-class,
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-selector-id,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-name,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-tag,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-selector-class,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-selector-id,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-name,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-tag,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-selector-class,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-selector-id {
+  color: #7ee787;
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-addition,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-addition,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-addition {
+  color: #aff5b4;
+  background-color: rgba(46, 160, 67, 0.2);
+}
+:root[data-desk-theme='glass-dark'] .desk-md .hljs-deletion,
+:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-deletion,
+.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-deletion {
+  color: #ffdcd7;
+  background-color: rgba(248, 81, 73, 0.2);
+}
+
 /* macOS 悬浮滚动条：细长圆角，仅在悬停容器时显现。 */
 ::-webkit-scrollbar {
   width: 10px;

@@ -387,7 +387,7 @@ describe('Phase 14: Conversation Timeline Model, Markdown & ACP Tool Display', (
     expect(html).not.toContain('href="javascript:')
     expect(html).not.toContain('<script>')
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
-    expect(html).toContain('const x = 1')
+    expect(html.replace(/<[^>]+>/g, '')).toContain('const x = 1')
   })
 
   it('merges ACP tool snapshots, deduplicates mirrored host MCP calls, persists ordered blocks, and updates builtin tool终态', async () => {

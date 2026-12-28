@@ -6,6 +6,7 @@
     "@deepseek-ai/cordis": "^4.2.1",
     "@superagent/builtin-plugins": "workspace:*",
     "@superagent/shared": "workspace:*",
+    "katex": "0.16.47",
     "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

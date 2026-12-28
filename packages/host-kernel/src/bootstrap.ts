@@ -887,6 +887,7 @@ function ensureOverlayWindow(displayId: string): BrowserWindow | null {
   win.setMenu(null)
   win.setMenuBarVisibility(false)
   attachTextContextMenu(win)
+  attachExternalLinkHandlers(win)
   win.setAlwaysOnTop(true, 'screen-saver')
   win.setIgnoreMouseEvents(true, { forward: true })
   bundle.overlayWindow = win
@@ -1168,6 +1169,23 @@ function attachTextContextMenu(win: BrowserWindow): void {
   })
 }
 
+function attachExternalLinkHandlers(win: BrowserWindow): void {
+  const isAllowedExternal = (url: string) => /^(?:https?:\/\/|mailto:)/i.test(url)
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedExternal(url)) {
+      void shell.openExternal(url).catch(() => undefined)
+    }
+    return { action: 'deny' }
+  })
+  win.webContents.on('will-navigate', (ev, url) => {
+    if (url === win.webContents.getURL()) return
+    ev.preventDefault()
+    if (isAllowedExternal(url)) {
+      void shell.openExternal(url).catch(() => undefined)
+    }
+  })
+}
+
 function destroyAgentHomeWindow(bundle: DisplayShellBundle): void {
   if (bundle.agentHomeSlideTimer) {
     clearTimeout(bundle.agentHomeSlideTimer)
@@ -1225,23 +1243,10 @@ function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
   win.setMenu(null)
   win.setMenuBarVisibility(false)
   attachTextContextMenu(win)
+  attachExternalLinkHandlers(win)
   bundle.agentHomeWindow = win
   bundle.agentHomeWaDip = waDip
   bundle.agentHomeBoundsMode = 'full'
-
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) {
-      void shell.openExternal(url).catch(() => undefined)
-    }
-    return { action: 'deny' }
-  })
-  win.webContents.on('will-navigate', (ev, url) => {
-    if (url === win.webContents.getURL()) return
-    ev.preventDefault()
-    if (/^https?:\/\//i.test(url)) {
-      void shell.openExternal(url).catch(() => undefined)
-    }
-  })
 
   win.on('closed', () => {
     if (bundle.agentHomeWindow === win) {
@@ -2298,6 +2303,7 @@ function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
   win.setMenu(null)
   win.setMenuBarVisibility(false)
   attachTextContextMenu(win)
+  attachExternalLinkHandlers(win)
   agentSettingsWindow = win
 
   let shown = false

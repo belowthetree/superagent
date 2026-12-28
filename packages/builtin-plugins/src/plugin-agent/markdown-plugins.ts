@@ -1,0 +1,947 @@
+import { unified } from 'unified'
+import remarkParse from 'remark-parse'
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import remarkBreaks from 'remark-breaks'
+
+export type TableAlignment = 'left' | 'center' | 'right'
+
+export type MarkdownAlertType = 'note' | 'tip' | 'important' | 'warning' | 'caution'
+
+export interface MarkdownListItem {
+  text: string
+  checked?: boolean
+  children?: MarkdownBlock[]
+}
+
+export type MarkdownBlock =
+  | { type: 'code'; lang: string; body: string }
+  | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; text: string }
+  | { type: 'hr' }
+  | { type: 'table'; headers: string[]; alignments: TableAlignment[]; rows: string[][] }
+  | { type: 'blockquote'; blocks: MarkdownBlock[]; alertType?: MarkdownAlertType }
+  | { type: 'list'; ordered: boolean; start?: number; items: MarkdownListItem[] }
+  | { type: 'math'; body: string }
+  | { type: 'details'; summary: string; open: boolean; blocks: MarkdownBlock[] }
+  | { type: 'footnoteDefinition'; identifier: string; blocks: MarkdownBlock[] }
+  | { type: 'paragraph'; text: string }
+
+interface MdastNode {
+  type: string
+  value?: string
+  lang?: string | null
+  depth?: number
+  ordered?: boolean | null
+  start?: number | null
+  checked?: boolean | null
+  identifier?: string
+  align?: Array<'left' | 'center' | 'right' | null> | null
+  children?: MdastNode[]
+  data?: {
+    hName?: string
+    hProperties?: Record<string, unknown>
+    [key: string]: unknown
+  }
+}
+
+export function isSafeMarkdownLinkUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith('#')) {
+    return trimmed.length >= 2 && !/\s/.test(trimmed)
+  }
+  return /^(?:https?:\/\/|mailto:)/i.test(trimmed)
+}
+
+export function isSafeMarkdownImageUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return false
+  if (/^https?:\/\//i.test(trimmed)) return true
+  return /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=\s]+$/i.test(trimmed)
+}
+
+export function safeMarkdownUrlTransform(url: string, key: string): string {
+  const trimmed = url.trim()
+  if (!trimmed) return ''
+  if (key === 'src') {
+    return isSafeMarkdownImageUrl(trimmed) ? trimmed : ''
+  }
+  return isSafeMarkdownLinkUrl(trimmed) ? trimmed : ''
+}
+
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) {
+    backslashes += 1
+  }
+  return backslashes % 2 === 1
+}
+
+function isWhitespaceChar(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
+}
+
+function isAsciiDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= '0' && ch <= '9'
+}
+
+function matchFenceOpenLine(
+  line: string
+): { prefix: string; char: '`' | '~'; count: number } | null {
+  const m = /^((?:[ \t]*>[ \t]?)*[ \t]{0,3})(`{3,}|~{3,})([^\n]*)$/.exec(line)
+  if (!m) return null
+  const char = m[2][0] as '`' | '~'
+  // CommonMark: backtick fence info strings cannot contain backticks
+  if (char === '`' && m[3].includes('`')) return null
+  return {
+    prefix: m[1],
+    char,
+    count: m[2].length,
+  }
+}
+
+function isFenceCloseLine(line: string, char: '`' | '~', count: number): boolean {
+  const re = new RegExp(`^(?:[ \\t]*>[ \\t]?)*[ \\t]{0,3}${char}{${count},}[ \\t]*$`)
+  return re.test(line)
+}
+
+function protectCurrencyDollars(segment: string): string {
+  if (!segment.includes('$')) return segment
+
+  const isOpener = (idx: number): boolean => {
+    const next = segment[idx + 1]
+    return next !== undefined && !isWhitespaceChar(next)
+  }
+
+  const isCloser = (idx: number): boolean => {
+    const prev = segment[idx - 1]
+    const next = segment[idx + 1]
+    return prev !== undefined && !isWhitespaceChar(prev) && !isAsciiDigit(next)
+  }
+
+  const dollarPositions: number[] = []
+  for (let i = 0; i < segment.length; i += 1) {
+    if (segment[i] !== '$') continue
+    if (isEscaped(segment, i)) continue
+    // Skip $$ runs here (handled before currency protection)
+    if (segment[i + 1] === '$' || (i > 0 && segment[i - 1] === '$' && !isEscaped(segment, i - 1))) {
+      continue
+    }
+    dollarPositions.push(i)
+  }
+
+  if (dollarPositions.length === 0) return segment
+
+  const keepIndices = new Set<number>()
+  let cursor = 0
+  while (cursor < dollarPositions.length) {
+    const openPos = dollarPositions[cursor]
+    if (!isOpener(openPos)) {
+      cursor += 1
+      continue
+    }
+    let foundCloseCursor = -1
+    for (let j = cursor + 1; j < dollarPositions.length; j += 1) {
+      if (isCloser(dollarPositions[j])) {
+        foundCloseCursor = j
+        break
+      }
+    }
+    if (foundCloseCursor >= 0) {
+      keepIndices.add(openPos)
+      keepIndices.add(dollarPositions[foundCloseCursor])
+      cursor = foundCloseCursor + 1
+    } else {
+      cursor += 1
+    }
+  }
+
+  const escapeIndices = new Set<number>()
+  for (const pos of dollarPositions) {
+    if (!keepIndices.has(pos)) escapeIndices.add(pos)
+  }
+  if (escapeIndices.size === 0) return segment
+
+  let out = ''
+  for (let i = 0; i < segment.length; i += 1) {
+    if (escapeIndices.has(i)) {
+      out += '\\$'
+    } else {
+      out += segment[i]
+    }
+  }
+  return out
+}
+
+/**
+ * Finds the matching closing backtick run of exact length `tickLen` starting at `fromIndex`,
+ * without crossing a blank line (`\n\n`).
+ */
+function findClosingCodeTicks(text: string, fromIndex: number, tickLen: number): number {
+  let i = fromIndex
+  while (i < text.length) {
+    if (text[i] === '\n' && text[i + 1] === '\n') {
+      return -1
+    }
+    if (text[i] === '`') {
+      let run = 1
+      while (text[i + run] === '`') run += 1
+      if (run === tickLen) return i
+      i += run
+      continue
+    }
+    i += 1
+  }
+  return -1
+}
+
+function findUnescapedDelimiter(text: string, delim: string, fromIndex: number): number {
+  let i = fromIndex
+  while (i <= text.length - delim.length) {
+    if (text[i] === '\n' && text[i + 1] === '\n') return -1
+    if (text.startsWith(delim, i) && !isEscaped(text, i)) return i
+    i += 1
+  }
+  return -1
+}
+
+function processParagraphLatexAndCurrency(paragraph: string): string {
+  let out = ''
+  let plainBuf = ''
+  let i = 0
+
+  const flushPlain = () => {
+    if (!plainBuf) return
+    out += protectCurrencyDollars(plainBuf)
+    plainBuf = ''
+  }
+
+  while (i < paragraph.length) {
+    // Preserve inline code spans verbatim
+    if (paragraph[i] === '`') {
+      let tickLen = 1
+      while (paragraph[i + tickLen] === '`') tickLen += 1
+      const closing = findClosingCodeTicks(paragraph, i + tickLen, tickLen)
+      if (closing >= 0) {
+        flushPlain()
+        out += paragraph.slice(i, closing + tickLen)
+        i = closing + tickLen
+        continue
+      }
+      plainBuf += paragraph.slice(i, i + tickLen)
+      i += tickLen
+      continue
+    }
+
+    // Preserve $$...$$ display math pairs verbatim (skip if unclosed)
+    if (paragraph[i] === '$' && paragraph[i + 1] === '$' && !isEscaped(paragraph, i)) {
+      const closing = findUnescapedDelimiter(paragraph, '$$', i + 2)
+      if (closing >= 0) {
+        flushPlain()
+        out += paragraph.slice(i, closing + 2)
+        i = closing + 2
+        continue
+      }
+      plainBuf += '$$'
+      i += 2
+      continue
+    }
+
+    // Convert unescaped inline \[ ... \] to $$ ... $$
+    if (paragraph[i] === '\\' && paragraph[i + 1] === '[' && !isEscaped(paragraph, i)) {
+      const closing = findUnescapedDelimiter(paragraph, '\\]', i + 2)
+      if (closing >= 0) {
+        const inner = paragraph.slice(i + 2, closing).trim()
+        if (inner.length > 0) {
+          flushPlain()
+          out += `$$${inner}$$`
+          i = closing + 2
+          continue
+        }
+      }
+    }
+
+    // Convert unescaped inline \( ... \) to $ ... $
+    if (paragraph[i] === '\\' && paragraph[i + 1] === '(' && !isEscaped(paragraph, i)) {
+      const closing = findUnescapedDelimiter(paragraph, '\\)', i + 2)
+      if (closing >= 0) {
+        const inner = paragraph.slice(i + 2, closing).trim()
+        if (inner.length > 0) {
+          flushPlain()
+          out += `$${inner}$`
+          i = closing + 2
+          continue
+        }
+      }
+    }
+
+    plainBuf += paragraph[i]
+    i += 1
+  }
+
+  flushPlain()
+  return out
+}
+
+function processNonFencedLines(lines: string[]): string[] {
+  const result: string[] = []
+  let i = 0
+
+  // First pass: convert sole-line and multi-line \[ ... \] blocks while preserving blockquote prefixes
+  while (i < lines.length) {
+    const line = lines[i]
+
+    // Single-line sole display math: optional blockquote prefix + \[ expr \]
+    const singleLineBlock = /^([ \t]*(?:>[ \t]?)*[ \t]*)\\\[([\s\S]*?)\\\][ \t]*$/.exec(line)
+    if (singleLineBlock && !isEscaped(line, singleLineBlock[1].length)) {
+      const prefix = singleLineBlock[1]
+      const body = singleLineBlock[2].trim()
+      if (body.length > 0) {
+        result.push(`${prefix}$$`)
+        result.push(`${prefix}${body}`)
+        result.push(`${prefix}$$`)
+        i += 1
+        continue
+      }
+    }
+
+    // Multi-line display math: optional blockquote prefix + \[ (optional rest) ... \]
+    const openMatch = /^([ \t]*(?:>[ \t]?)*[ \t]*)\\\[(.*)$/.exec(line)
+    if (
+      openMatch &&
+      !isEscaped(line, openMatch[1].length) &&
+      !openMatch[2].includes('\\]')
+    ) {
+      const prefix = openMatch[1]
+      let closeLineIdx = -1
+      let closeMatch: RegExpExecArray | null = null
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const m = /^([ \t]*(?:>[ \t]?)*[ \t]*)([\s\S]*?)\\\][ \t]*$/.exec(lines[j])
+        if (m) {
+          const backslashesBeforeClose = m[1].length + m[2].length
+          if (!isEscaped(lines[j], backslashesBeforeClose)) {
+            closeLineIdx = j
+            closeMatch = m
+            break
+          }
+        }
+      }
+      if (closeLineIdx > i && closeMatch) {
+        const openRest = openMatch[2].trim()
+        result.push(`${prefix}$$`)
+        if (openRest) result.push(`${prefix}${openRest}`)
+        for (let j = i + 1; j < closeLineIdx; j += 1) {
+          result.push(lines[j])
+        }
+        const closePrefix = closeMatch[1]
+        const closeBefore = closeMatch[2].trim()
+        if (closeBefore) result.push(`${closePrefix}${closeBefore}`)
+        result.push(`${closePrefix}$$`)
+        i = closeLineIdx + 1
+        continue
+      }
+    }
+
+    result.push(line)
+    i += 1
+  }
+
+  // Second pass: protect inline code spans, $$...$$ pairs, \(...\), inline \[...\], and currency $
+  const text = result.join('\n')
+  const parts: string[] = []
+  let buf = ''
+  let pos = 0
+
+  const flushBuf = () => {
+    if (!buf) return
+    const segments = buf.split(/(\n[ \t]*\n+)/)
+    for (const seg of segments) {
+      if (!seg) continue
+      if (/^\n[ \t]*\n+$/.test(seg)) {
+        parts.push(seg)
+      } else {
+        parts.push(processParagraphLatexAndCurrency(seg))
+      }
+    }
+    buf = ''
+  }
+
+  while (pos < text.length) {
+    // Handle multi-line $$...$$ blocks (including ones that may contain blank lines)
+    if (text[pos] === '$' && text[pos + 1] === '$' && !isEscaped(text, pos)) {
+      let closePos = -1
+      let scan = pos + 2
+      while (scan <= text.length - 2) {
+        if (text[scan] === '$' && text[scan + 1] === '$' && !isEscaped(text, scan)) {
+          closePos = scan
+          break
+        }
+        scan += 1
+      }
+      if (closePos >= 0) {
+        flushBuf()
+        parts.push(text.slice(pos, closePos + 2))
+        pos = closePos + 2
+        continue
+      }
+      buf += '$$'
+      pos += 2
+      continue
+    }
+    buf += text[pos]
+    pos += 1
+  }
+  flushBuf()
+
+  return parts.join('').split('\n')
+}
+
+/**
+ * Preprocesses raw Markdown before parsing:
+ * - Normalizes CRLF/CR line endings
+ * - Converts LaTeX `\[...\]` and `\(...\)` delimiters to `$$...$$` / `$...$`
+ * - Protects single currency `$` amounts (e.g. `$5 and $10`, `$5-$10`, `costs $50`)
+ * - Strictly skips fenced code blocks and inline code spans
+ */
+export function preprocessMarkdown(markdown: string): string {
+  if (!markdown) return ''
+  const normalized = markdown.replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  const outLines: string[] = []
+  let nonFencedBuf: string[] = []
+  let activeFence: { char: '`' | '~'; count: number } | null = null
+
+  const flushNonFenced = () => {
+    if (nonFencedBuf.length === 0) return
+    outLines.push(...processNonFencedLines(nonFencedBuf))
+    nonFencedBuf = []
+  }
+
+  for (const line of lines) {
+    if (activeFence) {
+      outLines.push(line)
+      if (isFenceCloseLine(line, activeFence.char, activeFence.count)) {
+        activeFence = null
+      }
+      continue
+    }
+    const fence = matchFenceOpenLine(line)
+    if (fence) {
+      flushNonFenced()
+      activeFence = { char: fence.char, count: fence.count }
+      outLines.push(line)
+      continue
+    }
+    nonFencedBuf.push(line)
+  }
+
+  flushNonFenced()
+  return outLines.join('\n')
+}
+
+function walkMdast(node: MdastNode, visitor: (node: MdastNode) => void): void {
+  visitor(node)
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      walkMdast(child, visitor)
+    }
+  }
+}
+
+const ALERT_MARKER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\r?\n|[ \t]*$)/i
+
+/**
+ * Remark plugin that detects GitHub-style blockquote alerts:
+ * `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`.
+ */
+export function remarkGfmAlerts() {
+  return (tree: MdastNode) => {
+    walkMdast(tree, (node) => {
+      if (node.type !== 'blockquote' || !Array.isArray(node.children) || node.children.length === 0) {
+        return
+      }
+      const firstChild = node.children[0]
+      if (
+        firstChild.type !== 'paragraph' ||
+        !Array.isArray(firstChild.children) ||
+        firstChild.children.length === 0
+      ) {
+        return
+      }
+      const firstInline = firstChild.children[0]
+      if (firstInline.type !== 'text' || typeof firstInline.value !== 'string') {
+        return
+      }
+      const match = ALERT_MARKER_RE.exec(firstInline.value)
+      if (!match) return
+
+      const alertType = match[1].toLowerCase() as MarkdownAlertType
+      const remainder = firstInline.value.slice(match[0].length)
+      const matchedNewline = match[0].includes('\n') || match[0].includes('\r')
+
+      if (remainder.length > 0) {
+        firstInline.value = remainder
+      } else {
+        firstChild.children.shift()
+        // Defensively drop a leading break node if remarkBreaks ran earlier
+        if (!matchedNewline && firstChild.children[0]?.type === 'break') {
+          firstChild.children.shift()
+        }
+      }
+
+      if (firstChild.children.length === 0) {
+        node.children.shift()
+      }
+
+      const prevProps = node.data?.hProperties ?? {}
+      node.data = {
+        ...(node.data ?? {}),
+        hProperties: {
+          ...prevProps,
+          'data-md-alert': alertType,
+        },
+      }
+    })
+  }
+}
+
+const FLOW_CONTAINER_TYPES = new Set([
+  'root',
+  'blockquote',
+  'listItem',
+  'footnoteDefinition',
+  'safeDetails',
+])
+
+const PHRASING_CONTAINER_TYPES = new Set([
+  'paragraph',
+  'heading',
+  'tableCell',
+  'emphasis',
+  'strong',
+  'delete',
+  'link',
+  'safeHtmlInline',
+  'safeSummary',
+])
+
+const BR_TAG_RE = /^<br\s*\/?>$/i
+const INLINE_OPEN_TAG_RE = /^<(kbd|sub|sup|mark)>$/i
+const INLINE_CLOSE_TAG_RE = /^<\/(kbd|sub|sup|mark)>$/i
+const DETAILS_OPEN_RE =
+  /^<details(\s+open(?:\s*=\s*(?:""|''|"open"|'open'|open))?)?\s*>(?:\s*<summary>([\s\S]*?)<\/summary>)?\s*$/i
+const DETAILS_SINGLE_BLOCK_RE =
+  /^<details(\s+open(?:\s*=\s*(?:""|''|"open"|'open'|open))?)?\s*>\s*<summary>([\s\S]*?)<\/summary>([\s\S]*?)<\/details>\s*$/i
+const DETAILS_SINGLE_NO_SUMMARY_RE =
+  /^<details(\s+open(?:\s*=\s*(?:""|''|"open"|'open'|open))?)?\s*>([\s\S]*?)<\/details>\s*$/i
+const DETAILS_CLOSE_RE = /^<\/details>\s*$/i
+const SUMMARY_ONLY_RE = /^<summary>([\s\S]*?)<\/summary>\s*$/i
+
+function parseFragmentNodes(source: string, breaks: boolean): MdastNode[] {
+  const trimmed = source.trim()
+  if (!trimmed) return []
+  const processor = unified().use(remarkParse).use(remarkGfm).use(remarkMath)
+  processor.use(remarkGfmAlerts)
+  if (breaks) {
+    processor.use(remarkBreaks)
+  }
+  processor.use(remarkSafeHtml, { breaks })
+  const parsed = processor.parse(trimmed) as MdastNode
+  const transformed = processor.runSync(parsed) as MdastNode
+  return Array.isArray(transformed.children) ? transformed.children : []
+}
+
+function parseSummaryInlineChildren(summaryHtmlText: string, breaks: boolean): MdastNode[] {
+  const nodes = parseFragmentNodes(summaryHtmlText, breaks)
+  if (nodes.length === 1 && nodes[0].type === 'paragraph' && Array.isArray(nodes[0].children)) {
+    return nodes[0].children
+  }
+  return summaryHtmlText.trim() ? [{ type: 'text', value: summaryHtmlText.trim() }] : []
+}
+
+function transformPhrasingChildren(children: MdastNode[], breaks: boolean): MdastNode[] {
+  const out: MdastNode[] = []
+  let i = 0
+
+  while (i < children.length) {
+    const child = children[i]
+
+    if (child.type === 'html' && typeof child.value === 'string') {
+      const trimmed = child.value.trim()
+
+      // Exact <br> / <br/>
+      if (BR_TAG_RE.test(trimmed)) {
+        out.push({ type: 'break' })
+        i += 1
+        continue
+      }
+
+      // Allowlisted paired inline tag without attributes: <kbd>, <sub>, <sup>, <mark>
+      const openMatch = INLINE_OPEN_TAG_RE.exec(trimmed)
+      if (openMatch) {
+        const tag = openMatch[1].toLowerCase()
+        let depth = 1
+        let closeIdx = -1
+        for (let j = i + 1; j < children.length; j += 1) {
+          const cand = children[j]
+          if (cand.type === 'html' && typeof cand.value === 'string') {
+            const cTrim = cand.value.trim()
+            const nestedOpen = INLINE_OPEN_TAG_RE.exec(cTrim)
+            if (nestedOpen && nestedOpen[1].toLowerCase() === tag) {
+              depth += 1
+              continue
+            }
+            const nestedClose = INLINE_CLOSE_TAG_RE.exec(cTrim)
+            if (nestedClose && nestedClose[1].toLowerCase() === tag) {
+              depth -= 1
+              if (depth === 0) {
+                closeIdx = j
+                break
+              }
+            }
+          }
+        }
+        if (closeIdx > i) {
+          const inner = transformPhrasingChildren(children.slice(i + 1, closeIdx), breaks)
+          out.push({
+            type: 'safeHtmlInline',
+            data: { hName: tag },
+            children: inner,
+          })
+          i = closeIdx + 1
+          continue
+        }
+      }
+
+      // Non-allowlisted or unmatched inline HTML -> literal escaped text
+      out.push({ type: 'text', value: child.value })
+      i += 1
+      continue
+    }
+
+    transformMdastSafeHtml(child, breaks)
+    out.push(child)
+    i += 1
+  }
+
+  return out
+}
+
+function buildSafeDetailsNode(
+  open: boolean,
+  summaryText: string | undefined,
+  bodyNodes: MdastNode[],
+  breaks: boolean
+): MdastNode {
+  const children: MdastNode[] = []
+  if (summaryText !== undefined) {
+    children.push({
+      type: 'safeSummary',
+      data: { hName: 'summary' },
+      children: parseSummaryInlineChildren(summaryText, breaks),
+    })
+  }
+  children.push(...bodyNodes)
+  return {
+    type: 'safeDetails',
+    data: {
+      hName: 'details',
+      hProperties: open ? { open: true } : {},
+    },
+    children,
+  }
+}
+
+function transformFlowChildren(children: MdastNode[], breaks: boolean): MdastNode[] {
+  const out: MdastNode[] = []
+  let i = 0
+
+  while (i < children.length) {
+    const child = children[i]
+
+    if (child.type === 'html' && typeof child.value === 'string') {
+      const trimmed = child.value.trim()
+
+      // Exact <br> / <br/> at block level
+      if (BR_TAG_RE.test(trimmed)) {
+        out.push({ type: 'paragraph', children: [{ type: 'break' }] })
+        i += 1
+        continue
+      }
+
+      // Case B: compact single-block <details><summary>...</summary>...</details>
+      const singleBlock = DETAILS_SINGLE_BLOCK_RE.exec(child.value)
+      if (singleBlock) {
+        const isOpen = Boolean(singleBlock[1])
+        const summaryText = singleBlock[2]
+        const bodyNodes = parseFragmentNodes(singleBlock[3], breaks)
+        out.push(buildSafeDetailsNode(isOpen, summaryText, bodyNodes, breaks))
+        i += 1
+        continue
+      }
+
+      const singleNoSummary = DETAILS_SINGLE_NO_SUMMARY_RE.exec(child.value)
+      if (singleNoSummary) {
+        const isOpen = Boolean(singleNoSummary[1])
+        const inner = singleNoSummary[2]
+        const summaryLead = /^\s*<summary>([\s\S]*?)<\/summary>([\s\S]*)$/i.exec(inner)
+        if (summaryLead) {
+          const bodyNodes = parseFragmentNodes(summaryLead[2], breaks)
+          out.push(buildSafeDetailsNode(isOpen, summaryLead[1], bodyNodes, breaks))
+        } else {
+          const bodyNodes = parseFragmentNodes(inner, breaks)
+          out.push(buildSafeDetailsNode(isOpen, undefined, bodyNodes, breaks))
+        }
+        i += 1
+        continue
+      }
+
+      // Case A: multi-block <details> ... </details>
+      const openDetails = DETAILS_OPEN_RE.exec(child.value)
+      if (openDetails) {
+        let depth = 1
+        let closeIdx = -1
+        for (let j = i + 1; j < children.length; j += 1) {
+          const cand = children[j]
+          if (cand.type === 'html' && typeof cand.value === 'string') {
+            const cVal = cand.value
+            if (
+              DETAILS_OPEN_RE.test(cVal) &&
+              !DETAILS_SINGLE_BLOCK_RE.test(cVal) &&
+              !DETAILS_SINGLE_NO_SUMMARY_RE.test(cVal)
+            ) {
+              depth += 1
+              continue
+            }
+            if (DETAILS_CLOSE_RE.test(cVal)) {
+              depth -= 1
+              if (depth === 0) {
+                closeIdx = j
+                break
+              }
+            }
+          }
+        }
+        if (closeIdx > i) {
+          const isOpen = Boolean(openDetails[1])
+          let summaryText: string | undefined = openDetails[2]
+          let bodyStart = i + 1
+          if (summaryText === undefined && bodyStart < closeIdx) {
+            const maybeSummary = children[bodyStart]
+            if (maybeSummary.type === 'html' && typeof maybeSummary.value === 'string') {
+              const sm = SUMMARY_ONLY_RE.exec(maybeSummary.value)
+              if (sm) {
+                summaryText = sm[1]
+                bodyStart += 1
+              }
+            }
+          }
+          const bodyNodes = transformFlowChildren(children.slice(bodyStart, closeIdx), breaks)
+          out.push(buildSafeDetailsNode(isOpen, summaryText, bodyNodes, breaks))
+          i = closeIdx + 1
+          continue
+        }
+      }
+
+      // Any non-allowlisted or unclosed block HTML -> literal escaped paragraph text
+      out.push({
+        type: 'paragraph',
+        children: [{ type: 'text', value: child.value }],
+      })
+      i += 1
+      continue
+    }
+
+    transformMdastSafeHtml(child, breaks)
+    out.push(child)
+    i += 1
+  }
+
+  return out
+}
+
+function transformMdastSafeHtml(node: MdastNode, breaks: boolean): void {
+  if (!Array.isArray(node.children)) return
+
+  if (FLOW_CONTAINER_TYPES.has(node.type)) {
+    node.children = transformFlowChildren(node.children, breaks)
+    return
+  }
+
+  if (PHRASING_CONTAINER_TYPES.has(node.type)) {
+    node.children = transformPhrasingChildren(node.children, breaks)
+    return
+  }
+
+  for (const child of node.children) {
+    transformMdastSafeHtml(child, breaks)
+  }
+}
+
+export interface RemarkSafeHtmlOptions {
+  breaks?: boolean
+}
+
+/**
+ * Remark plugin that implements a strict HTML allowlist without `rehype-raw`:
+ * - `<br>` / `<br/>` -> MDAST `break`
+ * - Paired `<kbd>`, `<sub>`, `<sup>`, `<mark>` (no attributes) -> safe inline elements
+ * - `<details [open]>` / `<summary>` -> safe collapsible disclosure elements
+ * - All other raw HTML (e.g. `<script>`, `<iframe>`, `<img onerror>`, `<MyComponent>`)
+ *   is converted into literal text nodes so React escapes and displays them safely.
+ */
+export function remarkSafeHtml(options?: RemarkSafeHtmlOptions) {
+  const breaks = Boolean(options?.breaks)
+  return (tree: MdastNode) => {
+    transformMdastSafeHtml(tree, breaks)
+  }
+}
+
+function mdastToPlainText(node: MdastNode): string {
+  if (node.type === 'text' || node.type === 'inlineCode' || node.type === 'inlineMath') {
+    return node.value ?? ''
+  }
+  if (node.type === 'break') return '\n'
+  if (node.type === 'image') return ''
+  if (!Array.isArray(node.children)) return ''
+  return node.children.map(mdastToPlainText).join('')
+}
+
+function mapMdastBlocks(nodes: MdastNode[]): MarkdownBlock[] {
+  const blocks: MarkdownBlock[] = []
+
+  for (const node of nodes) {
+    switch (node.type) {
+      case 'code':
+        blocks.push({
+          type: 'code',
+          lang: node.lang ?? '',
+          body: node.value ?? '',
+        })
+        break
+      case 'heading': {
+        const depth = node.depth ?? 1
+        const level = Math.min(6, Math.max(1, depth)) as 1 | 2 | 3 | 4 | 5 | 6
+        blocks.push({
+          type: 'heading',
+          level,
+          text: mdastToPlainText(node),
+        })
+        break
+      }
+      case 'thematicBreak':
+        blocks.push({ type: 'hr' })
+        break
+      case 'table': {
+        const rows = node.children ?? []
+        const headerCells = rows[0]?.children ?? []
+        const rawAlign = node.align ?? []
+        const colCount = Math.max(headerCells.length, rawAlign.length)
+        const headers = Array.from({ length: colCount }, (_, c) =>
+          headerCells[c] ? mdastToPlainText(headerCells[c]) : ''
+        )
+        const alignments: TableAlignment[] = Array.from({ length: colCount }, (_, c) => {
+          const a = rawAlign[c]
+          return a === 'center' || a === 'right' ? a : 'left'
+        })
+        const dataRows = rows.slice(1).map((row) => {
+          const cells = row.children ?? []
+          return Array.from({ length: colCount }, (_, c) =>
+            cells[c] ? mdastToPlainText(cells[c]) : ''
+          )
+        })
+        blocks.push({ type: 'table', headers, alignments, rows: dataRows })
+        break
+      }
+      case 'blockquote': {
+        const rawAlert = node.data?.hProperties?.['data-md-alert']
+        const alertType: MarkdownAlertType | undefined =
+          rawAlert === 'note' ||
+          rawAlert === 'tip' ||
+          rawAlert === 'important' ||
+          rawAlert === 'warning' ||
+          rawAlert === 'caution'
+            ? rawAlert
+            : undefined
+        blocks.push({
+          type: 'blockquote',
+          blocks: mapMdastBlocks(node.children ?? []),
+          ...(alertType ? { alertType } : {}),
+        })
+        break
+      }
+      case 'list': {
+        const ordered = Boolean(node.ordered)
+        const items: MarkdownListItem[] = (node.children ?? []).map((li) => {
+          const liChildren = li.children ?? []
+          let text = ''
+          let rest = liChildren
+          if (liChildren[0]?.type === 'paragraph') {
+            text = mdastToPlainText(liChildren[0])
+            rest = liChildren.slice(1)
+          }
+          const childBlocks = rest.length > 0 ? mapMdastBlocks(rest) : []
+          const item: MarkdownListItem = { text }
+          if (typeof li.checked === 'boolean') item.checked = li.checked
+          if (childBlocks.length > 0) item.children = childBlocks
+          return item
+        })
+        blocks.push({
+          type: 'list',
+          ordered,
+          ...(ordered && typeof node.start === 'number' ? { start: node.start } : {}),
+          items,
+        })
+        break
+      }
+      case 'math':
+        blocks.push({ type: 'math', body: node.value ?? '' })
+        break
+      case 'safeDetails': {
+        const children = node.children ?? []
+        let summary = ''
+        let bodyNodes = children
+        if (children[0]?.type === 'safeSummary') {
+          summary = mdastToPlainText(children[0])
+          bodyNodes = children.slice(1)
+        }
+        blocks.push({
+          type: 'details',
+          summary,
+          open: Boolean(node.data?.hProperties?.open),
+          blocks: mapMdastBlocks(bodyNodes),
+        })
+        break
+      }
+      case 'footnoteDefinition':
+        blocks.push({
+          type: 'footnoteDefinition',
+          identifier: node.identifier ?? '',
+          blocks: mapMdastBlocks(node.children ?? []),
+        })
+        break
+      case 'paragraph':
+        blocks.push({ type: 'paragraph', text: mdastToPlainText(node) })
+        break
+      default:
+        break
+    }
+  }
+
+  return blocks
+}
+
+const blockParser = unified()
+  .use(remarkParse)
+  .use(remarkGfm)
+  .use(remarkMath)
+  .use(remarkGfmAlerts)
+  .use(remarkSafeHtml)
+
+export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
+  const preprocessed = preprocessMarkdown(markdown)
+  if (!preprocessed.trim()) return []
+  const parsed = blockParser.parse(preprocessed) as MdastNode
+  const tree = blockParser.runSync(parsed) as MdastNode
+  return mapMdastBlocks(tree.children ?? [])
+}

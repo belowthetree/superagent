@@ -512,7 +512,8 @@ const ThoughtRow: React.FC<{
   standalone: boolean
   expanded: boolean
   onToggle: ToggleItemFn
-}> = ({ itemId, text, active = false, standalone, expanded, onToggle }) => {
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ itemId, text, active = false, standalone, expanded, onToggle, onCopyText }) => {
   const { l } = useI18n()
   const preview = useMemo(() => (expanded ? undefined : firstLinePreview(text)), [expanded, text])
   const contentRef = useRef<HTMLDivElement>(null)
@@ -555,7 +556,7 @@ const ThoughtRow: React.FC<{
         onScroll={handleScroll}
         data-thought-content="true"
         data-thought-active={active ? 'true' : 'false'}
-        className="desk-chat-selectable select-text cursor-text border-t px-3 py-2 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto overscroll-contain"
+        className="desk-chat-selectable select-text cursor-text border-t px-3 py-2 leading-relaxed [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto overscroll-contain"
         style={{
           maxHeight: `${maxHeightPx}px`,
           fontSize: 'var(--desk-fs-sm)',
@@ -563,13 +564,16 @@ const ThoughtRow: React.FC<{
           borderColor: 'var(--desk-separator)',
         }}
       >
-        {text}
+        <MarkdownMessage content={text} variant="compact" onCopyText={onCopyText} />
       </div>
     </ExpandableBadge>
   )
 }
 
-const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
+const SummaryCheckpoint: React.FC<{
+  msg: AgentSessionMessage
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({ msg, onCopyText }) => {
   const { l } = useI18n()
   const [open, setOpen] = useState(false)
   return (
@@ -590,7 +594,7 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
       </button>
       {open && (
         <div
-          className="desk-chat-selectable select-text cursor-text mt-1 p-2.5 rounded-lg text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto"
+          className="desk-chat-selectable select-text cursor-text mt-1 p-2.5 rounded-lg text-[11px] [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto"
           style={{
             maxHeight: `${SUMMARY_CHECKPOINT_MAX_HEIGHT_PX}px`,
             background: 'var(--desk-bg-control)',
@@ -598,7 +602,7 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
             border: '1px solid var(--desk-separator)',
           }}
         >
-          {msg.content}
+          <MarkdownMessage content={msg.content} variant="compact" onCopyText={onCopyText} />
         </div>
       )}
     </div>
@@ -636,6 +640,7 @@ const renderTimelineBlock = (
         standalone={opts.standalone}
         expanded={expanded}
         onToggle={opts.onToggleItem}
+        onCopyText={opts.onCopyText}
       />
     )
   }
@@ -865,14 +870,14 @@ const TurnView: React.FC<{
             <span>{formatShortTime(userMsg.createdAt)}</span>
           </div>
           <div
-            className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+            className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed [overflow-wrap:anywhere]"
             style={{
               fontSize: 'var(--desk-fs-base)',
               background: 'var(--desk-accent)',
               color: 'var(--desk-text-on-accent)',
             }}
           >
-            {userMsg.content}
+            <MarkdownMessage content={userMsg.content} variant="user" onCopyText={onCopyText} />
           </div>
           {userMsg.content.trim().length > 0 && (
             <div
@@ -942,7 +947,7 @@ const TurnView: React.FC<{
           {hasFinal && (
             <div className="w-full min-w-0 max-w-full flex flex-col gap-1">
               <div
-                className="desk-chat-selectable select-text cursor-text w-full min-w-0 max-w-full px-3.5 py-2.5 rounded-xl"
+                className="desk-chat-selectable select-text cursor-text w-full min-w-0 max-w-full px-3.5 py-2.5 rounded-xl flex flex-col gap-2"
                 style={{
                   background: 'var(--desk-bg-control)',
                   border: '1px solid var(--desk-separator)',
@@ -1137,14 +1142,14 @@ const PendingUserBubble: React.FC<{
       <span>{formatShortTime(pending.createdAt)}</span>
     </div>
     <div
-      className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+      className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed [overflow-wrap:anywhere]"
       style={{
         fontSize: 'var(--desk-fs-base)',
         background: 'var(--desk-accent)',
         color: 'var(--desk-text-on-accent)',
       }}
     >
-      {pending.content}
+      <MarkdownMessage content={pending.content} variant="user" onCopyText={onCopyText} />
     </div>
     <div
       className="select-none flex items-center justify-end gap-1.5 px-1"
@@ -1329,7 +1334,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
           ) : (
             entries.map((entry) =>
               entry.entryKind === 'summary' ? (
-                <SummaryCheckpoint key={entry.id} msg={entry.message} />
+                <SummaryCheckpoint key={entry.id} msg={entry.message} onCopyText={onCopyText} />
               ) : entry.entryKind === 'error' ? (
                 <ErrorRow
                   key={entry.id}
