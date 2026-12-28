@@ -218,7 +218,13 @@ visibility?: 'all' | 'worker' | 'router' // 默认 'all'
 | | `router.session.create` | `mutate` | 30s | 在范围内工作区新建会话（可指定 `runtimeId / model / title / tags`） |
 | | `router.session.update` | `mutate` | 30s | 重命名、置顶、在范围内跨工作区移动会话、标未读（禁止操作路由会话） |
 | | `router.session.cancel` | `mutate` | 30s | 中止指定普通会话的活跃 Run |
-| | `router.session.delete` | `dangerous` | 30s | 删除范围内普通会话（始终需人工审批） |
+| | `router.session.delete` | `dangerous` | 30s | 删除范围内普通会话（含多 Agent 会话组全部活跃与已归档页签，始终需人工审批） |
+| | `router.session.create_group` | `mutate` | 30s | 原子创建多 Agent 会话组（Phase 31 规划，详见 [`16-会话多Agent页签与路由协同管理.md`](./16-会话多Agent页签与路由协同管理.md)） |
+| | `router.session.add_agent` | `mutate` | 30s | 向已有普通会话添加 Agent 页签，单会话自动懒升级为组（Phase 31 规划） |
+| | `router.session.list_agents` | `read` | 30s | 列出指定会话组的活跃（及可选已归档）Agent 页签详情与运行态（Phase 31 规划） |
+| | `router.session.archive_agent` | `mutate` | 30s | 关闭/归档单个 Agent 页签，保留历史且禁止归档最后 1 个活跃页签（Phase 31 规划） |
+| | `router.session.restore_agent` | `mutate` | 30s | 恢复已归档的 Agent 页签回活跃页签栏（Phase 31 规划） |
+| | `router.session.relay` | `mutate` | **300s** | 将来源页签近期输出包裹隔离标签转交目标页签执行（Phase 31 规划） |
 | **Agent 通信** | `router.comm.ask` | `mutate` | **300s** | 同步派发任务给普通会话并等待回执；超时平滑降级返回 `{ ok: true, status: 'running-async', dispatchId }`，待审批短路返回 `waiting-approval` |
 | | `router.comm.send` | `mutate` | 30s | 异步派发任务，立即返回 `dispatchId`；支持 `deliverBackToRouter: true` 完成后回写源路由 Mailbox |
 | | `router.comm.broadcast` | `mutate` | **300s** | 并发向多个工作区/普通会话派发任务（支持 `concurrency` 与 `waitMode: 'all' \| 'any' \| 'none'`），超时部分降级为 `running-async` |
