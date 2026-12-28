@@ -576,6 +576,58 @@ export interface UsageOverviewSnapshot {
   updatedAt: number
 }
 
+export interface QuotaBucketItem {
+  id: string
+  label: string
+  group?: string
+  window?: string
+  remainingPercent?: number
+  remainingText?: string
+  description?: string
+  resetAt?: string
+}
+
+export interface ProviderRemainingQuota {
+  providerKey: string
+  providerKind: 'llm' | 'acp'
+  providerId: string
+  providerLabel: string
+  status: 'ok' | 'error' | 'unsupported'
+  planType?: string
+  summary?: string
+  buckets: QuotaBucketItem[]
+  balances?: Array<{
+    currency: string
+    total: string
+    granted?: string
+    toppedUp?: string
+  }>
+  error?: string
+  queriedAt: number
+}
+
+export interface RemainingQuotasSnapshot {
+  items: ProviderRemainingQuota[]
+  queriedAt: number | null
+  cached: boolean
+}
+
+export interface GetRemainingQuotasOptions {
+  refresh?: boolean
+  cacheOnly?: boolean
+  providerKey?: string
+}
+
+export interface LastComposerSelection {
+  providerKind: 'llm' | 'acp'
+  providerId: string
+  modelId: string
+  reasoningEffort?: string
+  modeId?: string
+  sessionId?: string
+  updatedAt?: number
+}
+
 /**
  * 依据模型 ID 估算默认上下文窗口大小（Token 数），用于尚未上报窗口上限的内置 LLM 运行时。
  */
@@ -607,10 +659,34 @@ export interface AgentSlashCommand {
   execution?: 'immediate' | 'insert' | 'send'
 }
 
+export type AgentFileSuggestionKind = 'file' | 'directory'
+
+export interface AgentFileSuggestionEntry {
+  path: string
+  kind: AgentFileSuggestionKind
+}
+
+export interface AgentFileSuggestionsRequest {
+  query: string
+  cwd?: string
+  sessionId?: string
+  limit?: number
+  includeFiles?: boolean
+  includeDirectories?: boolean
+}
+
+export interface AgentFileSuggestionsResponse {
+  entries: AgentFileSuggestionEntry[]
+  rootPath: string
+  pathFormat: 'relative' | 'absolute'
+  error?: string
+}
+
 export interface AgentConfig {
   defaultRuntime: string
   defaultReasoningEffort?: string
   defaultModeByRuntime?: Record<string, string>
+  lastComposerSelection?: LastComposerSelection
   maxSteps: number
   approvalPolicy: AgentApprovalPolicy
   memoryEnabled: boolean

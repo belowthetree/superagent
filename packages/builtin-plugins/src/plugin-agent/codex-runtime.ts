@@ -14,6 +14,8 @@ import {
   type ProviderModeOption,
   type ProviderModelOption,
   type ProviderModelsResponse,
+  type ProviderRemainingQuota,
+  type QuotaBucketItem,
   type ReasoningOptionItem,
   type ToolCallKind,
   type ToolRiskLevel,
@@ -647,6 +649,135 @@ const CODEX_MODE_PRESETS: Record<
     approvalsReviewer: 'user',
     sandboxPolicy: { type: 'dangerFullAccess' },
   },
+}
+
+export function parseCodexRateLimitsQuota(
+  resp: unknown,
+  meta: { id: string; label: string; queriedAt?: number }
+): ProviderRemainingQuota {
+  const queriedAt = meta.queriedAt ?? Date.now()
+  const base = {
+    providerKey: `acp:${meta.id}`,
+    providerKind: 'acp' as const,
+    providerId: meta.id,
+    providerLabel: meta.label,
+    queriedAt,
+  }
+  const rec = isRecord(resp) ? resp : {}
+  const byId = isRecord(rec.rateLimitsByLimitId) ? rec.rateLimitsByLimitId : null
+  const snapshots: Array<{ limitId: string; snap: Record<string, unknown> }> = []
+  if (byId) {
+    for (const [k, v] of Object.entries(byId)) {
+      if (isRecord(v)) snapshots.push({ limitId: k, snap: v })
+    }
+  } else if (isRecord(rec.rateLimits)) {
+    snapshots.push({
+      limitId: typeof rec.rateLimits.limitId === 'string' ? rec.rateLimits.limitId : 'codex',
+      snap: rec.rateLimits,
+    })
+  } else if (isRecord(rec.primary) || isRecord(rec.secondary)) {
+    snapshots.push({ limitId: 'codex', snap: rec })
+  }
+
+  const formatWindow = (mins?: number): string | undefined => {
+    if (typeof mins !== 'number' || !Number.isFinite(mins) || mins <= 0) return undefined
+    if (mins >= 10000 && mins % 10080 === 0) {
+      const w = mins / 10080
+      return w === 1 ? 'weekly' : `${w}w`
+    }
+    if (mins >= 1440 && mins % 1440 === 0) return `${mins / 1440}d`
+    if (mins >= 60 && mins % 60 === 0) return `${mins / 60}h`
+    return `${mins}m`
+  }
+
+  const buckets: QuotaBucketItem[] = []
+  let planType: string | undefined
+  for (const { limitId, snap } of snapshots) {
+    if (!planType && typeof snap.planType === 'string' && snap.planType.trim()) {
+      planType = snap.planType.trim()
+    }
+    const entries: Array<{ slot: 'primary' | 'secondary'; obj: unknown }> = [
+      { slot: 'primary', obj: snap.primary },
+      { slot: 'secondary', obj: snap.secondary },
+    ]
+    for (const { slot, obj } of entries) {
+      if (!isRecord(obj)) continue
+      const usedPct =
+        typeof obj.usedPercent === 'number' && Number.isFinite(obj.usedPercent)
+          ? obj.usedPercent
+          : undefined
+      const remainingPercent =
+        usedPct !== undefined ? Math.round(Math.max(0, Math.min(100, 100 - usedPct)) * 10) / 10 : undefined
+      const mins =
+        typeof obj.windowDurationMins === 'number' ? obj.windowDurationMins : undefined
+      const win = formatWindow(mins)
+      const resetAt =
+        typeof obj.resetsAt === 'number' && Number.isFinite(obj.resetsAt)
+          ? new Date(obj.resetsAt * 1000).toISOString()
+          : typeof obj.resetsAt === 'string' && obj.resetsAt.trim()
+            ? obj.resetsAt.trim()
+            : undefined
+      const label =
+        win === 'weekly'
+          ? 'Weekly Limit Remaining'
+          : win === '5h'
+            ? 'Five Hour Limit Remaining'
+            : win
+              ? `${win} Limit Remaining`
+              : `${slot === 'primary' ? 'Primary' : 'Secondary'} Limit Remaining`
+      buckets.push({
+        id: `${limitId}-${slot}`,
+        label,
+        group: limitId,
+        ...(win ? { window: win } : {}),
+        ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+        ...(resetAt ? { resetAt } : {}),
+      })
+    }
+
+    const credits = isRecord(snap.credits) ? snap.credits : null
+    if (credits) {
+      const unlimited = Boolean(credits.unlimited)
+      const balance =
+        typeof credits.balance === 'number'
+          ? String(credits.balance)
+          : typeof credits.balance === 'string' && credits.balance.trim()
+            ? credits.balance.trim()
+            : undefined
+      if (unlimited || balance !== undefined) {
+        buckets.push({
+          id: `${limitId}-credits`,
+          label: 'Credits',
+          group: limitId,
+          remainingText: unlimited ? 'Unlimited' : balance,
+        })
+      }
+    }
+  }
+
+  if (buckets.length === 0) {
+    return {
+      ...base,
+      status: 'error',
+      buckets: [],
+      ...(planType ? { planType } : {}),
+      error: '未返回可用额度窗口信息',
+    }
+  }
+
+  const pctParts = buckets
+    .filter((b) => b.remainingPercent !== undefined)
+    .map((b) => `${b.window || b.label} ${Math.round(b.remainingPercent!)}%`)
+  const creditPart = buckets.find((b) => b.remainingText)?.remainingText
+  const summary = [...pctParts, ...(creditPart ? [`Credits ${creditPart}`] : [])].join(' · ')
+
+  return {
+    ...base,
+    status: 'ok',
+    ...(planType ? { planType } : {}),
+    ...(summary ? { summary } : {}),
+    buckets,
+  }
 }
 
 export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
@@ -1504,6 +1635,81 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       }
     } finally {
       signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  async queryQuota(): Promise<ProviderRemainingQuota | null> {
+    if (!this.config.enabled || !this.config.command?.trim()) return null
+    const queriedAt = Date.now()
+    const deadlineMs = 12_000
+    const startedAt = Date.now()
+    let timer: NodeJS.Timeout | undefined
+    let ephemeralConn: CodexConnectionLike | null = null
+    try {
+      const withDeadline = <T>(promise: Promise<T>): Promise<T> => {
+        const remainingMs = Math.max(1, deadlineMs - (Date.now() - startedAt))
+        return new Promise<T>((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('查询 Codex 额度超时 (12000ms)')), remainingMs)
+          promise.then(
+            (val) => {
+              if (timer) {
+                clearTimeout(timer)
+                timer = undefined
+              }
+              resolve(val)
+            },
+            (err) => {
+              if (timer) {
+                clearTimeout(timer)
+                timer = undefined
+              }
+              reject(err)
+            }
+          )
+        })
+      }
+
+      let conn: CodexConnectionLike | null = this.conn
+      if (!conn && this.connectPromise) {
+        conn = await withDeadline(this.connectPromise)
+      }
+      if (!conn) {
+        ephemeralConn = await withDeadline(
+          this.connectionFactory(this.id, this.config, {
+            onNotification: () => undefined,
+            onRequest: async () => ({}),
+          })
+        )
+        await withDeadline(
+          ephemeralConn.request('initialize', {
+            clientInfo: CODEX_CLIENT_INFO,
+            capabilities: { experimentalApi: true },
+          })
+        )
+        await ephemeralConn.notify('initialized', {})
+        conn = ephemeralConn
+      }
+
+      const resp = await withDeadline(conn.request<unknown>('account/rateLimits/read', {}))
+      return parseCodexRateLimitsQuota(resp, {
+        id: this.id,
+        label: this.label,
+        queriedAt,
+      })
+    } catch (err) {
+      return {
+        providerKey: `acp:${this.id}`,
+        providerKind: 'acp',
+        providerId: this.id,
+        providerLabel: this.label,
+        status: 'error',
+        buckets: [],
+        error: err instanceof Error ? err.message : String(err),
+        queriedAt: Date.now(),
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+      ephemeralConn?.close()
     }
   }
 

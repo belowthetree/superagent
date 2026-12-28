@@ -80,6 +80,20 @@ function normalizeSingleLine(text: string, maxLen = 180): string {
   return `${compact.slice(0, maxLen - 1)}…`
 }
 
+const GENERIC_CHECKLIST_LABELS = new Set([
+  '执行计划',
+  '任务清单',
+  'execution plan',
+  'task list',
+  'plan',
+  'todo',
+  'todos',
+])
+
+function isGenericChecklistLabel(text: string): boolean {
+  return GENERIC_CHECKLIST_LABELS.has(text.trim().toLowerCase())
+}
+
 function normalizeAcpKind(rawKind: string | null | undefined): ToolCallKind | undefined {
   if (!rawKind) return undefined
   switch (rawKind.trim().toLowerCase()) {
@@ -185,6 +199,14 @@ export function deriveToolCallMeta(
     case 'fetch': {
       const url = readString(rec, ['url', 'uri']) ?? cleanTitle
       if (url) summary = normalizeSingleLine(url, 180)
+      break
+    }
+    case 'todo':
+    case 'plan': {
+      const titleCandidate = cleanTitle ?? readString(rec, ['title', 'name', 'summary'])
+      if (titleCandidate && !isGenericChecklistLabel(titleCandidate)) {
+        summary = normalizeSingleLine(titleCandidate, 120)
+      }
       break
     }
     case 'think':
@@ -300,18 +322,44 @@ export function formatToolCallDisplay(
         displayName: '思考',
         ...(rawSummary ? { summary: rawSummary } : {}),
       }
-    case 'todo':
+    case 'todo': {
+      const explicitSummary =
+        call.summary && !isGenericChecklistLabel(call.summary) ? call.summary : undefined
+      let summary = explicitSummary
+      if (!summary && call.detail?.type === 'todo' && call.detail.todos.length > 0) {
+        const done = call.detail.todos.filter((t) => t.status === 'completed').length
+        summary = `${done}/${call.detail.todos.length}`
+      }
+      if (!summary && rawSummary && !isGenericChecklistLabel(rawSummary)) {
+        summary = rawSummary
+      }
       return {
         kind,
         displayName: '任务清单',
-        ...(rawSummary ? { summary: rawSummary } : {}),
+        ...(summary ? { summary } : {}),
       }
-    case 'plan':
+    }
+    case 'plan': {
+      const explicitSummary =
+        call.summary && !isGenericChecklistLabel(call.summary) ? call.summary : undefined
+      let summary = explicitSummary
+      if (!summary && call.detail?.type === 'plan' && call.detail.steps.length > 0) {
+        const done = call.detail.steps.filter((s) => s.status === 'completed').length
+        const title = call.detail.title?.trim()
+        summary =
+          title && !isGenericChecklistLabel(title)
+            ? `${normalizeSingleLine(title, 80)} (${done}/${call.detail.steps.length})`
+            : `${done}/${call.detail.steps.length}`
+      }
+      if (!summary && rawSummary && !isGenericChecklistLabel(rawSummary)) {
+        summary = rawSummary
+      }
       return {
         kind,
         displayName: '执行计划',
-        ...(rawSummary ? { summary: rawSummary } : {}),
+        ...(summary ? { summary } : {}),
       }
+    }
     case 'other':
     default:
       return {

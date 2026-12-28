@@ -622,7 +622,7 @@ describe('Phase 18: Paseo-inspired tool usage, MCP server, usage monitor, slash 
     expect(bUsage?.contextMaxTokens).toBe(128000)
   })
 
-  it('parses/filters slash commands and renders rich tool details, initial 44px composer, usage tab & tool controls', async () => {
+  it('parses/filters slash commands and renders rich tool details, initial 64px composer, usage tab & tool controls', async () => {
     const cmdModPath: string = '../packages/builtin-plugins/src/plugin-agent/composer-commands'
     const {
       mergeAvailableSlashCommands,
@@ -723,6 +723,7 @@ describe('Phase 18: Paseo-inspired tool usage, MCP server, usage monitor, slash 
         errorBanner: null
         onFallbackToBuiltin: () => void
         scrollEndRef: React.RefObject<HTMLDivElement | null>
+        initialExpandedIds?: readonly string[]
       }>
     }
     const msgs: AgentSessionMessage[] = [
@@ -775,10 +776,30 @@ describe('Phase 18: Paseo-inspired tool usage, MCP server, usage monitor, slash 
         scrollEndRef: { current: null },
       })
     )
-    expect(streamHtml).toContain('完成计划')
-    expect(streamHtml).toContain('步骤A')
+    expect(streamHtml).toContain('任务清单')
+    expect(streamHtml).toContain('执行计划')
+    expect(streamHtml).toContain('0/1')
+    expect(streamHtml).not.toContain('完成计划')
+    expect(streamHtml).not.toContain('步骤A')
+    expect(streamHtml).not.toContain('data-tool-call-details="true"')
+    expect(streamHtml).not.toContain('aria-expanded="true"')
 
-    // SSR: AgentPanel composer starts at exact 44px height with overflow-y:hidden & meter button
+    const expandedStreamHtml = renderToStaticMarkup(
+      React.createElement(ConversationStream, {
+        messages: msgs,
+        draft: null,
+        starterPrompts: [],
+        onSelectStarterPrompt: () => undefined,
+        errorBanner: null,
+        onFallbackToBuiltin: () => undefined,
+        scrollEndRef: { current: null },
+        initialExpandedIds: ['t-todo', 't-plan'],
+      })
+    )
+    expect(expandedStreamHtml).toContain('完成计划')
+    expect(expandedStreamHtml).toContain('步骤A')
+
+    // SSR: AgentPanel composer starts at exact 64px height with larger font, overflow-y:hidden & meter button
     const panelModPath: string = '../packages/builtin-plugins/src/plugin-agent/AgentPanel'
     const { AgentPanel } = (await import(panelModPath)) as {
       AgentPanel: React.FC<{ rpc: ReturnType<typeof createMockRpc>; onClose: () => void }>
@@ -786,7 +807,8 @@ describe('Phase 18: Paseo-inspired tool usage, MCP server, usage monitor, slash 
     const panelHtml = renderToStaticMarkup(
       React.createElement(AgentPanel, { rpc: createMockRpc(), onClose: () => undefined })
     )
-    expect(panelHtml).toContain('height:44px')
+    expect(panelHtml).toContain('height:64px')
+    expect(panelHtml).toContain('font-size:var(--desk-fs-lg)')
     expect(panelHtml).toContain('overflow-y:hidden')
     expect(panelHtml).toContain('上下文窗口：暂无数据')
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -38,8 +38,31 @@ import {
   type ConversationTurn,
   type WorkBlocksSummary,
 } from './conversation-model'
+import {
+  createExpansionState,
+  getBlockDisclosureId,
+  groupWorkBlockRuns,
+  isGroupExpanded,
+  isItemExpanded,
+  isTurnExpanded,
+  resolveDraftTurnContinuity,
+  shouldFoldCompletedTurn,
+  toggleGroupExpanded,
+  toggleItemExpanded,
+  toggleTurnExpanded,
+  type ConversationExpansionState,
+  type TimelineRenderItem,
+  type WorkBlock,
+} from './conversation-folding'
 import { MarkdownMessage } from './MarkdownMessage'
 import { ToolCallDetailsView } from './ToolCallDetailsView'
+
+export const THOUGHT_ACTIVE_MAX_HEIGHT_PX = 180
+export const THOUGHT_MAX_HEIGHT_PX = 260
+export const TOOL_CALL_GROUP_MAX_HEIGHT_PX = 460
+export const WORK_GROUP_LIVE_MAX_HEIGHT_PX = TOOL_CALL_GROUP_MAX_HEIGHT_PX
+export const WORK_GROUP_MAX_HEIGHT_PX = TOOL_CALL_GROUP_MAX_HEIGHT_PX
+export const SUMMARY_CHECKPOINT_MAX_HEIGHT_PX = 240
 
 export interface StreamingDraft {
   runId: string
@@ -76,6 +99,7 @@ export interface ConversationStreamProps {
   onDismissError?: () => void
   onFallbackToBuiltin: () => void
   scrollEndRef?: React.RefObject<HTMLDivElement | null>
+  initialExpandedIds?: readonly string[]
 }
 
 function localizeToolKindLabel(
@@ -245,6 +269,8 @@ interface ExpandableBadgeProps {
   expanded: boolean
   isLoading?: boolean
   isError?: boolean
+  borderlessWhenExpanded?: boolean
+  dataAttr?: Record<string, string>
   onToggle: () => void
   children?: React.ReactNode
 }
@@ -257,15 +283,31 @@ const ExpandableBadge: React.FC<ExpandableBadgeProps> = ({
   expanded,
   isLoading = false,
   isError = false,
+  borderlessWhenExpanded = false,
+  dataAttr,
   onToggle,
   children,
 }) => {
   const [hovered, setHovered] = useState(false)
   const showChevron = hovered || expanded
+  const isAttachedCard = expanded && !borderlessWhenExpanded
 
   return (
     <div
-      className="w-full min-w-0 max-w-full overflow-hidden flex flex-col gap-1"
+      {...dataAttr}
+      className={
+        isAttachedCard
+          ? 'w-full min-w-0 max-w-full shrink-0 overflow-hidden flex flex-col rounded-lg border'
+          : 'w-full min-w-0 max-w-full shrink-0 overflow-hidden flex flex-col gap-1'
+      }
+      style={
+        isAttachedCard
+          ? {
+              borderColor: 'var(--desk-separator)',
+              background: 'var(--desk-bg-control)',
+            }
+          : undefined
+      }
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
     >
@@ -273,9 +315,14 @@ const ExpandableBadge: React.FC<ExpandableBadgeProps> = ({
         type="button"
         onClick={onToggle}
         aria-expanded={expanded}
-        className="select-none w-full min-w-0 max-w-full min-h-[28px] px-2 py-1 rounded-lg flex items-center gap-1.5 text-left cursor-pointer transition-colors"
+        className={`select-none w-full min-w-0 max-w-full min-h-[28px] px-2 py-1 flex items-center gap-1.5 text-left cursor-pointer transition-colors ${
+          isAttachedCard ? 'rounded-t-lg rounded-b-none' : 'rounded-lg'
+        }`}
         style={{
-          background: hovered || expanded ? 'var(--desk-bg-hover)' : 'transparent',
+          background:
+            hovered || (expanded && borderlessWhenExpanded)
+              ? 'var(--desk-bg-hover)'
+              : 'transparent',
           color: isError
             ? 'var(--desk-danger)'
             : hovered || expanded
@@ -318,27 +365,106 @@ const ExpandableBadge: React.FC<ExpandableBadgeProps> = ({
   )
 }
 
+interface WorkBlocksScrollerProps {
+  maxHeight: number
+  variant: 'live' | 'history'
+  autoScroll?: boolean
+  latestItemId?: string
+  hasExpandedEarlierItem?: boolean
+  scrollTrigger?: number | string
+  withRail?: boolean
+  children: React.ReactNode
+}
+
+const WorkBlocksScroller: React.FC<WorkBlocksScrollerProps> = ({
+  maxHeight,
+  variant,
+  autoScroll = false,
+  latestItemId,
+  hasExpandedEarlierItem = false,
+  scrollTrigger,
+  withRail = false,
+  children,
+}) => {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
+  const lastRevealedItemRef = useRef<string | undefined>(undefined)
+
+  const handleScroll = () => {
+    if (!autoScroll) return
+    const el = scrollRef.current
+    if (!el) return
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 32
+  }
+
+  useEffect(() => {
+    if (!autoScroll || hasExpandedEarlierItem) return
+    const el = scrollRef.current
+    if (!el) return
+    const itemChanged =
+      latestItemId !== undefined && lastRevealedItemRef.current !== latestItemId
+    if (itemChanged) {
+      lastRevealedItemRef.current = latestItemId
+      stickToBottomRef.current = true
+      el.scrollTop = el.scrollHeight
+      return
+    }
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [autoScroll, hasExpandedEarlierItem, latestItemId, scrollTrigger])
+
+  return (
+    <div
+      ref={scrollRef}
+      onScroll={autoScroll ? handleScroll : undefined}
+      data-work-blocks-scroller={variant}
+      className={
+        withRail
+          ? 'ml-2.5 pl-3.5 border-l overflow-y-auto overflow-x-hidden overscroll-contain min-w-0 max-w-full'
+          : 'overflow-y-auto overflow-x-hidden overscroll-contain min-w-0 max-w-full'
+      }
+      style={{
+        maxHeight: `${maxHeight}px`,
+        ...(withRail ? { borderColor: 'var(--desk-separator)' } : {}),
+      }}
+    >
+      <div
+        className={
+          withRail
+            ? 'flex flex-col gap-1 min-w-0 max-w-full'
+            : 'flex flex-col gap-1.5 min-w-0 max-w-full'
+        }
+      >
+        {children}
+      </div>
+    </div>
+  )
+}
+
 const IndentRail: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div
-    className="ml-2.5 pl-3.5 border-l flex flex-col gap-1 min-w-0 max-w-full"
-    style={{ borderColor: 'var(--desk-separator)' }}
-  >
+  <WorkBlocksScroller maxHeight={TOOL_CALL_GROUP_MAX_HEIGHT_PX} variant="history" withRail>
     {children}
-  </div>
+  </WorkBlocksScroller>
 )
+
+type ToggleItemFn = (input: {
+  itemId: string
+  standalone: boolean
+  defaultExpanded: boolean
+}) => void
 
 const ToolCallRow: React.FC<{
   call: AgentToolCallRecord
   cwd?: string
-  defaultExpanded?: boolean
+  standalone: boolean
+  expanded: boolean
+  onToggle: ToggleItemFn
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ call, cwd, defaultExpanded = false, onCopyText }) => {
+}> = ({ call, cwd, standalone, expanded, onToggle, onCopyText }) => {
   const { l } = useI18n()
   const display = useMemo(() => formatToolCallDisplay(call, cwd), [call, cwd])
-  const isStructuredChecklist = display.kind === 'todo' || display.kind === 'plan'
   const isRunning = call.status === 'running' || call.status === 'pending'
-  const [manualOpen, setManualOpen] = useState<boolean | null>(null)
-  const expanded = manualOpen ?? (defaultExpanded || (isStructuredChecklist && isRunning))
   const isError = call.status === 'error' || call.status === 'denied' || call.status === 'cancelled'
   const iconColor = isError
     ? 'var(--desk-danger)'
@@ -372,20 +498,48 @@ const ToolCallRow: React.FC<{
       expanded={expanded}
       isLoading={isRunning}
       isError={isError}
-      onToggle={() => setManualOpen(!expanded)}
+      onToggle={() => onToggle({ itemId: call.id, standalone, defaultExpanded: false })}
     >
-      <ToolCallDetailsView call={call} cwd={cwd} onCopyText={onCopyText} />
+      <ToolCallDetailsView call={call} cwd={cwd} borderless onCopyText={onCopyText} />
     </ExpandableBadge>
   )
 }
 
-const ThoughtRow: React.FC<{ text: string; active?: boolean }> = ({ text, active = false }) => {
+const ThoughtRow: React.FC<{
+  itemId: string
+  text: string
+  active?: boolean
+  standalone: boolean
+  expanded: boolean
+  onToggle: ToggleItemFn
+}> = ({ itemId, text, active = false, standalone, expanded, onToggle }) => {
   const { l } = useI18n()
-  const [manualOpen, setManualOpen] = useState<boolean | null>(null)
-  const expanded = manualOpen ?? active
   const preview = useMemo(() => (expanded ? undefined : firstLinePreview(text)), [expanded, text])
+  const contentRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
+
+  useEffect(() => {
+    if (active) {
+      stickToBottomRef.current = true
+    }
+  }, [active])
+
+  useEffect(() => {
+    if (!active || !expanded || !stickToBottomRef.current) return
+    const el = contentRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+  }, [active, expanded, text])
+
+  const handleScroll = () => {
+    const el = contentRef.current
+    if (!el) return
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+  }
 
   if (!text.trim()) return null
+
+  const maxHeightPx = active ? THOUGHT_ACTIVE_MAX_HEIGHT_PX : THOUGHT_MAX_HEIGHT_PX
 
   return (
     <ExpandableBadge
@@ -394,17 +548,19 @@ const ThoughtRow: React.FC<{ text: string; active?: boolean }> = ({ text, active
       secondaryLabel={preview}
       expanded={expanded}
       isLoading={active}
-      onToggle={() => setManualOpen(!expanded)}
+      onToggle={() => onToggle({ itemId, standalone, defaultExpanded: false })}
     >
       <div
-        className={`desk-chat-selectable select-text cursor-text rounded-lg px-3 py-2 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full ${
-          active ? 'max-h-36 overflow-y-auto' : 'max-h-64 overflow-y-auto'
-        }`}
+        ref={contentRef}
+        onScroll={handleScroll}
+        data-thought-content="true"
+        data-thought-active={active ? 'true' : 'false'}
+        className="desk-chat-selectable select-text cursor-text border-t px-3 py-2 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto overscroll-contain"
         style={{
+          maxHeight: `${maxHeightPx}px`,
           fontSize: 'var(--desk-fs-sm)',
-          background: 'var(--desk-bg-control)',
           color: 'var(--desk-text-secondary)',
-          border: '1px solid var(--desk-separator)',
+          borderColor: 'var(--desk-separator)',
         }}
       >
         {text}
@@ -434,8 +590,9 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
       </button>
       {open && (
         <div
-          className="desk-chat-selectable select-text cursor-text mt-1 p-2.5 rounded-lg text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full"
+          className="desk-chat-selectable select-text cursor-text mt-1 p-2.5 rounded-lg text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto"
           style={{
+            maxHeight: `${SUMMARY_CHECKPOINT_MAX_HEIGHT_PX}px`,
             background: 'var(--desk-bg-control)',
             color: 'var(--desk-text-secondary)',
             border: '1px solid var(--desk-separator)',
@@ -448,23 +605,51 @@ const SummaryCheckpoint: React.FC<{ msg: AgentSessionMessage }> = ({ msg }) => {
   )
 }
 
+function getWorkRunScrollTrigger(blocks: readonly WorkBlock[]): string {
+  const last = blocks[blocks.length - 1]
+  if (!last) return '0'
+  if (last.kind === 'thought') {
+    return `${blocks.length}:th:${last.text.length}`
+  }
+  return `${blocks.length}:tc:${last.toolCall.id}:${last.toolCall.status}:${last.toolCall.progressMessages?.length ?? 0}`
+}
+
 const renderTimelineBlock = (
   block: AgentMessageBlock,
   cwd: string | undefined,
-  opts?: { activeThought?: boolean; onCopyText?: (text: string) => Promise<void> | void }
+  opts: {
+    expansion: ConversationExpansionState
+    onToggleItem: ToggleItemFn
+    standalone: boolean
+    activeThought?: boolean
+    onCopyText?: (text: string) => Promise<void> | void
+  }
 ) => {
   if (block.kind === 'thought') {
-    return <ThoughtRow key={block.id} text={block.text} active={opts?.activeThought} />
+    const expanded = isItemExpanded(opts.expansion, block.id, false)
+    return (
+      <ThoughtRow
+        key={block.id}
+        itemId={block.id}
+        text={block.text}
+        active={opts.activeThought}
+        standalone={opts.standalone}
+        expanded={expanded}
+        onToggle={opts.onToggleItem}
+      />
+    )
   }
   if (block.kind === 'tool-call') {
-    const isChecklist = block.toolCall.kind === 'todo' || block.toolCall.kind === 'plan'
+    const expanded = isItemExpanded(opts.expansion, block.toolCall.id, false)
     return (
       <ToolCallRow
         key={block.toolCall.id}
         call={block.toolCall}
         cwd={cwd}
-        defaultExpanded={Boolean(opts?.activeThought || isChecklist)}
-        onCopyText={opts?.onCopyText}
+        standalone={opts.standalone}
+        expanded={expanded}
+        onToggle={opts.onToggleItem}
+        onCopyText={opts.onCopyText}
       />
     )
   }
@@ -477,18 +662,147 @@ const renderTimelineBlock = (
         border: '1px solid var(--desk-separator)',
       }}
     >
-      <MarkdownMessage content={block.text} onCopyText={opts?.onCopyText} />
+      <MarkdownMessage content={block.text} onCopyText={opts.onCopyText} />
     </div>
   )
 }
 
+const ToolCallRunRow: React.FC<{
+  run: Extract<TimelineRenderItem, { kind: 'work-run' }>
+  cwd?: string
+  isLive: boolean
+  lastLiveBlockIndex: number
+  expansion: ConversationExpansionState
+  onToggleItem: ToggleItemFn
+  onToggleGroup: (groupId: string) => void
+  onCopyText?: (text: string) => Promise<void> | void
+}> = ({
+  run,
+  cwd,
+  isLive,
+  lastLiveBlockIndex,
+  expansion,
+  onToggleItem,
+  onToggleGroup,
+  onCopyText,
+}) => {
+  const { isZh } = useI18n()
+  const summary = useMemo(
+    () => (run.isGroup ? summarizeWorkBlocks(run.blocks, cwd) : null),
+    [run.isGroup, run.blocks, cwd]
+  )
+
+  if (!run.isGroup) {
+    const blk = run.blocks[0]
+    const idx = run.indices[0]
+    return renderTimelineBlock(blk, cwd, {
+      expansion,
+      onToggleItem,
+      standalone: true,
+      activeThought: isLive && blk.kind === 'thought' && idx === lastLiveBlockIndex,
+      onCopyText,
+    })
+  }
+
+  const expanded = isGroupExpanded(expansion, run.id)
+  const label = summary ? formatWorkSummaryLabel(summary, isZh) : ''
+  const latestBlock = run.blocks[run.blocks.length - 1]
+  const latestItemId = latestBlock ? getBlockDisclosureId(latestBlock) : undefined
+  const hasExpandedEarlierItem = run.blocks
+    .slice(0, -1)
+    .some((blk) => isItemExpanded(expansion, getBlockDisclosureId(blk), false))
+
+  return (
+    <ExpandableBadge
+      icon={<Wrench size={12} />}
+      label={label}
+      expanded={expanded}
+      isLoading={run.isLoading}
+      borderlessWhenExpanded
+      dataAttr={{
+        'data-tool-call-group': 'true',
+        'data-tool-call-group-id': run.id,
+      }}
+      onToggle={() => onToggleGroup(run.id)}
+    >
+      <WorkBlocksScroller
+        maxHeight={TOOL_CALL_GROUP_MAX_HEIGHT_PX}
+        variant={isLive ? 'live' : 'history'}
+        withRail
+        autoScroll={isLive}
+        latestItemId={latestItemId}
+        hasExpandedEarlierItem={hasExpandedEarlierItem}
+        scrollTrigger={isLive ? getWorkRunScrollTrigger(run.blocks) : undefined}
+      >
+        {run.blocks.map((blk, i) => {
+          const origIdx = run.indices[i]
+          return renderTimelineBlock(blk, cwd, {
+            expansion,
+            onToggleItem,
+            standalone: false,
+            activeThought: isLive && blk.kind === 'thought' && origIdx === lastLiveBlockIndex,
+            onCopyText,
+          })
+        })}
+      </WorkBlocksScroller>
+    </ExpandableBadge>
+  )
+}
+
+const renderGroupedTimelineItems = (
+  items: readonly TimelineRenderItem[],
+  cwd: string | undefined,
+  opts: {
+    isLive: boolean
+    lastLiveBlockIndex: number
+    expansion: ConversationExpansionState
+    onToggleItem: ToggleItemFn
+    onToggleGroup: (groupId: string) => void
+    onCopyText?: (text: string) => Promise<void> | void
+  }
+) =>
+  items.map((item) => {
+    if (item.kind === 'work-run') {
+      return (
+        <ToolCallRunRow
+          key={item.id}
+          run={item}
+          cwd={cwd}
+          isLive={opts.isLive}
+          lastLiveBlockIndex={opts.lastLiveBlockIndex}
+          expansion={opts.expansion}
+          onToggleItem={opts.onToggleItem}
+          onToggleGroup={opts.onToggleGroup}
+          onCopyText={opts.onCopyText}
+        />
+      )
+    }
+    return renderTimelineBlock(item.block, cwd, {
+      expansion: opts.expansion,
+      onToggleItem: opts.onToggleItem,
+      standalone: false,
+      onCopyText: opts.onCopyText,
+    })
+  })
+
 const TurnView: React.FC<{
   turn: ConversationTurn
   cwd?: string
+  expansion: ConversationExpansionState
+  onToggleItem: ToggleItemFn
+  onToggleGroup: (groupId: string) => void
+  onToggleTurn: (turnId: string) => void
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ turn, cwd, onCopyText }) => {
+}> = ({
+  turn,
+  cwd,
+  expansion,
+  onToggleItem,
+  onToggleGroup,
+  onToggleTurn,
+  onCopyText,
+}) => {
   const { l, t, isZh, formatTime } = useI18n()
-  const [workExpanded, setWorkExpanded] = useState(false)
   const formatShortTime = (ts: number) => {
     try {
       return formatTime(ts, { hour: '2-digit', minute: '2-digit', hour12: false })
@@ -498,10 +812,30 @@ const TurnView: React.FC<{
   }
   const hasWork = turn.workBlocks.length > 0
   const hasFinal = turn.finalReplyBlocks.length > 0
-  const workSummary = useMemo(
-    () => (hasWork ? summarizeWorkBlocks(turn.workBlocks, cwd) : null),
-    [hasWork, turn.workBlocks, cwd]
+  const foldCompletedTurn = useMemo(
+    () => (hasWork && hasFinal ? shouldFoldCompletedTurn(turn.workBlocks) : false),
+    [hasWork, hasFinal, turn.workBlocks]
   )
+  const workSummary = useMemo(
+    () => (hasWork && hasFinal && foldCompletedTurn ? summarizeWorkBlocks(turn.workBlocks, cwd) : null),
+    [hasWork, hasFinal, foldCompletedTurn, turn.workBlocks, cwd]
+  )
+  const unfinalizedWorkItems = useMemo(
+    () => (hasWork && !hasFinal ? groupWorkBlockRuns(turn.workBlocks, { isLive: false }) : []),
+    [hasWork, hasFinal, turn.workBlocks]
+  )
+  const trailingItems = useMemo(
+    () =>
+      turn.trailingBlocks.length > 0
+        ? groupWorkBlockRuns(turn.trailingBlocks, { isLive: false })
+        : [],
+    [turn.trailingBlocks]
+  )
+  const loneThoughtBlock =
+    hasWork && hasFinal && !foldCompletedTurn
+      ? turn.workBlocks.find((b) => b.kind === 'thought' && b.text.trim().length > 0)
+      : undefined
+  const turnExpanded = isTurnExpanded(expansion, turn.id)
   const userMsg = turn.userMessage
 
   return (
@@ -556,26 +890,53 @@ const TurnView: React.FC<{
         </div>
       )}
 
-      {(hasWork || hasFinal || turn.trailingBlocks.length > 0) && (
+      {(hasWork || hasFinal || trailingItems.length > 0) && (
         <div className="w-full min-w-0 max-w-full flex flex-col gap-1.5">
           {/* 工作记录（思考、工具调用、中间输出）始终在最终回复上方 */}
-          {hasWork && hasFinal && workSummary && (
+          {hasWork && hasFinal && !foldCompletedTurn && loneThoughtBlock &&
+            renderTimelineBlock(loneThoughtBlock, cwd, {
+              expansion,
+              onToggleItem,
+              standalone: true,
+              onCopyText,
+            })}
+
+          {hasWork && hasFinal && foldCompletedTurn && workSummary && (
             <ExpandableBadge
               icon={<ListChecks size={12} />}
               label={formatWorkSummaryLabel(workSummary, isZh)}
-              expanded={workExpanded}
-              onToggle={() => setWorkExpanded((v) => !v)}
+              expanded={turnExpanded}
+              borderlessWhenExpanded
+              dataAttr={{
+                'data-turn-summary': 'true',
+                'data-turn-id': turn.id,
+              }}
+              onToggle={() => onToggleTurn(turn.id)}
             >
               <IndentRail>
-                {turn.workBlocks.map((b) => renderTimelineBlock(b, cwd, { onCopyText }))}
+                {turn.workBlocks.map((b) =>
+                  renderTimelineBlock(b, cwd, {
+                    expansion,
+                    onToggleItem,
+                    standalone: false,
+                    onCopyText,
+                  })
+                )}
               </IndentRail>
             </ExpandableBadge>
           )}
 
           {hasWork && !hasFinal && (
-            <IndentRail>
-              {turn.workBlocks.map((b) => renderTimelineBlock(b, cwd, { onCopyText }))}
-            </IndentRail>
+            <div className="w-full min-w-0 max-w-full flex flex-col gap-1.5">
+              {renderGroupedTimelineItems(unfinalizedWorkItems, cwd, {
+                isLive: false,
+                lastLiveBlockIndex: -1,
+                expansion,
+                onToggleItem,
+                onToggleGroup,
+                onCopyText,
+              })}
+            </div>
           )}
 
           {hasFinal && (
@@ -620,9 +981,16 @@ const TurnView: React.FC<{
             </div>
           )}
 
-          {turn.trailingBlocks.length > 0 && (
-            <div className="w-full min-w-0 max-w-full flex flex-col gap-1">
-              {turn.trailingBlocks.map((b) => renderTimelineBlock(b, cwd, { onCopyText }))}
+          {trailingItems.length > 0 && (
+            <div className="w-full min-w-0 max-w-full flex flex-col gap-1.5">
+              {renderGroupedTimelineItems(trailingItems, cwd, {
+                isLive: false,
+                lastLiveBlockIndex: -1,
+                expansion,
+                onToggleItem,
+                onToggleGroup,
+                onCopyText,
+              })}
             </div>
           )}
         </div>
@@ -634,18 +1002,28 @@ const TurnView: React.FC<{
 const LiveDraftView: React.FC<{
   draft: StreamingDraft
   cwd?: string
+  expansion: ConversationExpansionState
+  onToggleItem: ToggleItemFn
+  onToggleGroup: (groupId: string) => void
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ draft, cwd, onCopyText }) => {
+}> = ({ draft, cwd, expansion, onToggleItem, onToggleGroup, onCopyText }) => {
   const { l } = useI18n()
   const lastIdx = draft.blocks.length - 1
+  const items = useMemo(
+    () => groupWorkBlockRuns(draft.blocks, { isLive: true }),
+    [draft.blocks]
+  )
+
   return (
     <div className="w-full min-w-0 max-w-full flex flex-col gap-1.5">
-      {draft.blocks.map((block, idx) =>
-        renderTimelineBlock(block, cwd, {
-          activeThought: block.kind === 'thought' && idx === lastIdx,
-          onCopyText,
-        })
-      )}
+      {renderGroupedTimelineItems(items, cwd, {
+        isLive: true,
+        lastLiveBlockIndex: lastIdx,
+        expansion,
+        onToggleItem,
+        onToggleGroup,
+        onCopyText,
+      })}
       <div
         className="select-none flex items-center gap-1.5 px-1 text-[11px]"
         style={{ color: 'var(--desk-accent)' }}
@@ -797,12 +1175,60 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
   onDismissError,
   onFallbackToBuiltin,
   scrollEndRef,
+  initialExpandedIds,
 }) => {
   const { l } = useI18n()
   const entries = useMemo(() => buildConversationTurns(messages), [messages])
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const isAtBottomRef = useRef(true)
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
+  const [expansion, setExpansion] = useState<ConversationExpansionState>(() =>
+    createExpansionState(initialExpandedIds)
+  )
+  const expansionRef = useRef(expansion)
+  expansionRef.current = expansion
+  const prevSessionIdRef = useRef(activeSessionId)
+  const prevDraftIdsRef = useRef<string[]>([])
+
+  useEffect(() => {
+    if (prevSessionIdRef.current === activeSessionId) return
+    prevSessionIdRef.current = activeSessionId
+    prevDraftIdsRef.current = []
+    setExpansion(createExpansionState(initialExpandedIds))
+  }, [activeSessionId, initialExpandedIds])
+
+  // Paseo `unfoldedHostIds`: keep a completed turn expanded if the user had any disclosure open
+  // inside it while it was streaming.
+  useEffect(() => {
+    const { nextPendingDraftIds, turnIdToExpand } = resolveDraftTurnContinuity({
+      draftBlocks: draft ? draft.blocks : null,
+      pendingDraftIds: prevDraftIdsRef.current,
+      expansion: expansionRef.current,
+      turns: entries
+        .filter((entry): entry is ConversationTurn => entry.entryKind === 'turn')
+        .map((entry) => ({
+          id: entry.id,
+          blocks: [...entry.workBlocks, ...entry.trailingBlocks],
+        })),
+    })
+    prevDraftIdsRef.current = nextPendingDraftIds
+    if (!turnIdToExpand) return
+    setExpansion((prev) =>
+      isTurnExpanded(prev, turnIdToExpand) ? prev : toggleTurnExpanded(prev, turnIdToExpand)
+    )
+  }, [draft, entries])
+
+  const handleToggleItem = useCallback<ToggleItemFn>((input) => {
+    setExpansion((prev) => toggleItemExpanded(prev, input))
+  }, [])
+
+  const handleToggleGroup = useCallback((groupId: string) => {
+    setExpansion((prev) => toggleGroupExpanded(prev, groupId))
+  }, [])
+
+  const handleToggleTurn = useCallback((turnId: string) => {
+    setExpansion((prev) => toggleTurnExpanded(prev, turnId))
+  }, [])
 
   const showPendingUser = useMemo(() => {
     if (!pendingUserMessage) return false
@@ -914,7 +1340,16 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
                   onFallbackToBuiltin={onFallbackToBuiltin}
                 />
               ) : (
-                <TurnView key={entry.id} turn={entry} cwd={workspaceCwd} onCopyText={onCopyText} />
+                <TurnView
+                  key={entry.id}
+                  turn={entry}
+                  cwd={workspaceCwd}
+                  expansion={expansion}
+                  onToggleItem={handleToggleItem}
+                  onToggleGroup={handleToggleGroup}
+                  onToggleTurn={handleToggleTurn}
+                  onCopyText={onCopyText}
+                />
               )
             )
           )}
@@ -923,7 +1358,16 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
             <PendingUserBubble pending={pendingUserMessage} onCopyText={onCopyText} />
           )}
 
-          {draft && <LiveDraftView draft={draft} cwd={workspaceCwd} onCopyText={onCopyText} />}
+          {draft && (
+            <LiveDraftView
+              draft={draft}
+              cwd={workspaceCwd}
+              expansion={expansion}
+              onToggleItem={handleToggleItem}
+              onToggleGroup={handleToggleGroup}
+              onCopyText={onCopyText}
+            />
+          )}
 
           {errorBanner && (
             <div

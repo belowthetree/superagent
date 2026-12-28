@@ -34,6 +34,7 @@ import {
   type ProviderModelOption,
   type ProviderModelsResponse,
   type ProviderReasoningSnapshot,
+  type ProviderRemainingQuota,
   type ReasoningOptionItem,
 } from '@superagent/shared'
 import type { LlmServiceContract } from '@superagent/host-kernel'
@@ -982,6 +983,171 @@ export class LlmRouterService extends Service implements LlmServiceContract {
       baseUrl: raw.baseUrl,
       providerId: raw.id,
     })
+  }
+
+  async queryProviderQuota(providerId: string): Promise<ProviderRemainingQuota | null> {
+    await this.state.initPromise
+    const raw = this.state.providers.get(providerId)
+    if (!raw || raw.enabled === false) return null
+    const apiKey = raw.apiKey || resolveEnvApiKey(raw.provider)
+    const baseUrl = raw.baseUrl.trim().replace(/\/+$/, '')
+    const isDeepSeek = raw.provider === 'deepseek' || /api\.deepseek\.com/i.test(baseUrl)
+    const isMoonshot = raw.provider === 'moonshotai' || /api\.moonshot\.(cn|ai)/i.test(baseUrl)
+    const isOpenRouter = /openrouter\.ai/i.test(baseUrl)
+    if (!isDeepSeek && !isMoonshot && !isOpenRouter) return null
+    if (!apiKey) return null
+
+    const meta = {
+      providerKey: `llm:${raw.id}`,
+      providerKind: 'llm' as const,
+      providerId: raw.id,
+      providerLabel: raw.label || raw.id,
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10_000)
+    try {
+      const headers = { Authorization: `Bearer ${apiKey}` }
+      if (isDeepSeek) {
+        const root = baseUrl.replace(/\/v1$/i, '')
+        const res = await fetch(`${root}/user/balance`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        })
+        if (!res.ok) {
+          const text = await res.text().catch(() => '')
+          throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ''}`)
+        }
+        const json = (await res.json()) as {
+          balance_infos?: Array<{
+            currency?: string
+            total_balance?: string | number
+            granted_balance?: string | number
+            topped_up_balance?: string | number
+          }>
+        }
+        const infos = Array.isArray(json.balance_infos) ? json.balance_infos : []
+        const balances = infos
+          .filter((info) => info && info.total_balance !== undefined)
+          .map((info) => ({
+            currency: String(info.currency || 'CNY'),
+            total: String(info.total_balance),
+            ...(info.granted_balance !== undefined ? { granted: String(info.granted_balance) } : {}),
+            ...(info.topped_up_balance !== undefined ? { toppedUp: String(info.topped_up_balance) } : {}),
+          }))
+        const buckets = balances.map((b, idx) => ({
+          id: `balance-${b.currency}-${idx}`,
+          label: `${b.currency} 余额`,
+          remainingText: `${b.total} ${b.currency}`,
+        }))
+        const summary = balances.map((b) => `${b.total} ${b.currency}`).join(' · ')
+        return {
+          ...meta,
+          status: 'ok',
+          ...(summary ? { summary } : {}),
+          buckets,
+          balances,
+          queriedAt: Date.now(),
+        }
+      }
+
+      if (isMoonshot) {
+        const root = /\/v1$/i.test(baseUrl) ? baseUrl : `${baseUrl}/v1`
+        const res = await fetch(`${root}/users/me/balance`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        })
+        if (!res.ok) {
+          const text = await res.text().catch(() => '')
+          throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ''}`)
+        }
+        const json = (await res.json()) as {
+          data?: {
+            available_balance?: number | string
+            voucher_balance?: number | string
+            cash_balance?: number | string
+          }
+        }
+        const d = json.data ?? {}
+        const total = d.available_balance !== undefined ? String(d.available_balance) : '0'
+        const granted = d.voucher_balance !== undefined ? String(d.voucher_balance) : undefined
+        const toppedUp = d.cash_balance !== undefined ? String(d.cash_balance) : undefined
+        const balances = [
+          {
+            currency: 'CNY',
+            total,
+            ...(granted !== undefined ? { granted } : {}),
+            ...(toppedUp !== undefined ? { toppedUp } : {}),
+          },
+        ]
+        return {
+          ...meta,
+          status: 'ok',
+          summary: `${total} CNY`,
+          buckets: [
+            {
+              id: 'moonshot-balance',
+              label: '可用余额',
+              remainingText: `${total} CNY`,
+            },
+          ],
+          balances,
+          queriedAt: Date.now(),
+        }
+      }
+
+      // OpenRouter
+      const res = await fetch('https://openrouter.ai/api/v1/credits', {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      })
+      if (!res.ok) {
+        const text = await res.text().catch(() => '')
+        throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ''}`)
+      }
+      const json = (await res.json()) as {
+        data?: { total_credits?: number; total_usage?: number }
+      }
+      const totalCredits =
+        typeof json.data?.total_credits === 'number' && Number.isFinite(json.data.total_credits)
+          ? json.data.total_credits
+          : 0
+      const totalUsage =
+        typeof json.data?.total_usage === 'number' && Number.isFinite(json.data.total_usage)
+          ? json.data.total_usage
+          : 0
+      const remaining = Math.max(0, totalCredits - totalUsage)
+      const remainingPercent =
+        totalCredits > 0 ? Math.round((remaining / totalCredits) * 1000) / 10 : undefined
+      const remStr = `$${remaining.toFixed(2)}`
+      return {
+        ...meta,
+        status: 'ok',
+        summary: remStr,
+        buckets: [
+          {
+            id: 'openrouter-credits',
+            label: 'Credits Remaining',
+            ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+            remainingText: `${remStr} / $${totalCredits.toFixed(2)}`,
+          },
+        ],
+        balances: [{ currency: 'USD', total: remaining.toFixed(2) }],
+        queriedAt: Date.now(),
+      }
+    } catch (err) {
+      return {
+        ...meta,
+        status: 'error',
+        buckets: [],
+        error: err instanceof Error ? err.message : String(err),
+        queriedAt: Date.now(),
+      }
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   async chat(

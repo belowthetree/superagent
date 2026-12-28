@@ -604,6 +604,34 @@ export class OSBridgeService extends Service {
     }
   }
 
+  async pickFiles(
+    parentWindow?: Electron.BrowserWindow | null,
+    defaultPath?: string
+  ): Promise<string[]> {
+    const dlg = this.electronDeps.dialog
+    if (!dlg) return []
+    try {
+      const options: Electron.OpenDialogOptions = {
+        title: '选择要引用的文件',
+        ...(defaultPath ? { defaultPath } : {}),
+        properties: ['openFile', 'multiSelections'],
+      }
+      const validParent =
+        parentWindow && !parentWindow.isDestroyed() && parentWindow.isVisible()
+          ? parentWindow
+          : null
+      const res = validParent
+        ? await dlg.showOpenDialog(validParent, options)
+        : await dlg.showOpenDialog(options)
+      if (res.canceled || !Array.isArray(res.filePaths) || res.filePaths.length === 0) {
+        return []
+      }
+      return res.filePaths
+    } catch {
+      return []
+    }
+  }
+
   registerHotkey(accelerator: string, handler: () => void): () => void {
     const gs = this.electronDeps.globalShortcut
     if (!gs) return () => undefined

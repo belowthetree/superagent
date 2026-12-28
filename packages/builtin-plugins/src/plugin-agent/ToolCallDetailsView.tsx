@@ -201,17 +201,27 @@ const LineNumberCodeView: React.FC<{
   )
 }
 
+export const TOOL_CALL_DETAIL_MAX_HEIGHT_PX = 300
+
 export interface ToolCallDetailsViewProps {
   call: AgentToolCallRecord
   cwd?: string
+  maxHeight?: number
+  borderless?: boolean
   onCopyText?: (text: string) => Promise<void> | void
 }
 
 export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
   call,
   cwd,
+  maxHeight,
+  borderless = false,
   onCopyText,
 }) => {
+  const resolvedMaxHeight =
+    typeof maxHeight === 'number' && Number.isFinite(maxHeight) && maxHeight > 0
+      ? Math.round(maxHeight)
+      : TOOL_CALL_DETAIL_MAX_HEIGHT_PX
   const { l, t } = useI18n()
   const sourceLabels: Record<'builtin' | 'plugin' | 'mcp' | 'acp', string> = {
     builtin: l('内置', 'Built-in'),
@@ -387,7 +397,7 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
           )}
           {detail.filePaths && detail.filePaths.length > 0 && (
             <div
-              className="desk-chat-selectable select-text cursor-text rounded-md p-2 font-mono flex flex-col gap-0.5 max-h-48 overflow-y-auto"
+              className="desk-chat-selectable select-text cursor-text rounded-md p-2 font-mono flex flex-col gap-0.5 max-h-36 overflow-y-auto"
               style={{
                 fontSize: 'var(--desk-fs-code)',
                 background: 'var(--desk-bg-surface)',
@@ -608,11 +618,19 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
 
   return (
     <div
-      className="rounded-lg max-h-80 overflow-y-auto min-w-0 max-w-full flex flex-col"
+      data-tool-call-details="true"
+      className={
+        borderless
+          ? 'rounded-b-lg border-t overflow-hidden min-w-0 max-w-full flex flex-col'
+          : 'rounded-lg overflow-hidden min-w-0 max-w-full flex flex-col'
+      }
       style={{
+        maxHeight: `${resolvedMaxHeight}px`,
         fontSize: 'var(--desk-fs-sm)',
         background: 'var(--desk-bg-control)',
-        border: '1px solid var(--desk-separator)',
+        ...(borderless
+          ? { borderColor: 'var(--desk-separator)' }
+          : { border: '1px solid var(--desk-separator)' }),
       }}
     >
       {/* 详情头部元信息 */}
@@ -634,33 +652,39 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
         )}
       </div>
 
-      <div className="p-2.5 flex flex-col gap-2 min-w-0 max-w-full">
-        {renderBody()}
+      {/* Block 布局滚动视口包裹内部 flex 容器，防止子卡片被 flex 压缩而不触发滚动 */}
+      <div
+        data-tool-call-details-body="true"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain"
+      >
+        <div className="p-2.5 flex flex-col gap-2 min-w-0 max-w-full">
+          {renderBody()}
 
-        {call.progressMessages && call.progressMessages.length > 0 && (
-          <div>
-            <div className="select-none text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
-              {l('进度', 'Progress')}
+          {call.progressMessages && call.progressMessages.length > 0 && (
+            <div>
+              <div className="select-none text-[10px] mb-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
+                {l('进度', 'Progress')}
+              </div>
+              <div
+                className="desk-chat-selectable select-text cursor-text flex flex-col gap-0.5 font-mono text-[10.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"
+                style={{ color: 'var(--desk-text-secondary)' }}
+              >
+                {call.progressMessages.map((line, i) => (
+                  <div key={i}>{line}</div>
+                ))}
+              </div>
             </div>
-            <div
-              className="desk-chat-selectable select-text cursor-text flex flex-col gap-0.5 font-mono text-[10.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"
-              style={{ color: 'var(--desk-text-secondary)' }}
+          )}
+
+          {detail && detail.type !== 'todo' && detail.type !== 'plan' && call.error && (
+            <pre
+              className="desk-chat-selectable select-text cursor-text p-2 rounded overflow-x-auto max-w-full font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
+              style={{ background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)' }}
             >
-              {call.progressMessages.map((line, i) => (
-                <div key={i}>{line}</div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {detail && detail.type !== 'todo' && detail.type !== 'plan' && call.error && (
-          <pre
-            className="desk-chat-selectable select-text cursor-text p-2 rounded overflow-x-auto max-w-full font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] m-0"
-            style={{ background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)' }}
-          >
-            {call.error}
-          </pre>
-        )}
+              {call.error}
+            </pre>
+          )}
+        </div>
       </div>
     </div>
   )

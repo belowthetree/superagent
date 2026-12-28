@@ -9,6 +9,8 @@ import type {
   AgentCommEnvelope,
   AgentConfig,
   AgentEvent,
+  AgentFileSuggestionsRequest,
+  AgentFileSuggestionsResponse,
   AgentMemoryEntry,
   AgentMessageProvenance,
   AgentOverlayContext,
@@ -119,6 +121,7 @@ export interface LlmServiceContract {
   deleteProvider(id: string): Promise<boolean>
   discoverModels(req: LlmDiscoverModelsRequest): Promise<ProviderModelsResponse>
   listProviderModels(providerId: string): Promise<ProviderModelsResponse>
+  queryProviderQuota?(providerId: string): Promise<import('@superagent/shared').ProviderRemainingQuota | null>
 }
 
 export interface AgentToolContext {
@@ -194,9 +197,11 @@ export interface AgentRuntimeAdapter {
     ok: boolean
     currentMode?: string
     modes?: import('@superagent/shared').ProviderModeOption[]
+    autoApproveToolCallIds?: string[]
     error?: string
   }>
   listSlashCommands?(sessionId?: string): AgentSlashCommand[]
+  queryQuota?(): Promise<import('@superagent/shared').ProviderRemainingQuota | null>
   cancel?(runId: string): Promise<void>
 }
 
@@ -367,6 +372,8 @@ export interface AgentServiceContract {
   moveSessionToWorkspace(sessionId: string, workspaceId: string | null): Promise<AgentSessionMeta | null>
   setSessionParentRouter(sessionId: string, routerId: string): Promise<boolean>
   pickDirectory(): Promise<string | null>
+  pickFiles(defaultPath?: string): Promise<string[]>
+  suggestFiles(req: AgentFileSuggestionsRequest): Promise<AgentFileSuggestionsResponse>
   listMemories(): Promise<AgentMemoryEntry[]>
   addMemory(text: string, tags?: string[], sourceSessionId?: string): Promise<AgentMemoryEntry>
   updateMemory(id: string, patch: { text?: string; tags?: string[] }): Promise<AgentMemoryEntry | null>
@@ -530,6 +537,7 @@ export interface HostRuntimeDeps {
     prev: import('./services/window-layout-manager').ParkedPreviousFocus
   ) => void
   pickDirectory?: () => Promise<string | null>
+  pickFiles?: (defaultPath?: string) => Promise<string[]>
   getAllWindows?: () => Electron.BrowserWindow[]
   toggleOverlayView?: (
     view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,

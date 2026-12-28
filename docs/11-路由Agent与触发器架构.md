@@ -233,7 +233,9 @@ visibility?: 'all' | 'worker' | 'router' // 默认 'all'
 | | `router.trigger.delete` | `mutate` | 30s | 停止并移除指定触发器及其游标状态 |
 | | `router.trigger.probe` | `read` | 30s | 立即探测一次触发器连通性/当前状态（支持 `dryRun: true` 仅检测不触发路由） |
 | **审批与通知** | `router.approval.list` | `read` | 30s | 查询范围内子会话当前阻塞的待审批请求列表 |
-| | `router.notify.user` | `read` | 30s | 向桌面 UI 推送路由状态/汇总卡片或一键跳转目标会话 |
+| | `router.notify.user` | `read` | 30s | 向主屏顶部下拉通知窗推送或按 `dedupeKey` 原地更新路由通知（支持 `transient` / `persistent`、快捷动作与会话跳转，详见 [`15-路由通知中心与顶部下拉通知窗.md`](./15-路由通知中心与顶部下拉通知窗.md)） |
+| | `router.notify.list` | `read` | 30s | 查询当前路由自身发出的活跃或近期通知（严格按 `routerId` 隔离，Phase 30 规划） |
+| | `router.notify.dismiss` | `read` | 30s | 主动撤回或关闭当前路由自身挂出的长期/活跃通知（Phase 30 规划） |
 
 ### 4.3 工具超时取消联动（修复假失败与重复派发）
 在 `runBuiltinLoop`（`packages/builtin-plugins/src/plugin-agent/host.ts`）中重构 `withTimeout`：

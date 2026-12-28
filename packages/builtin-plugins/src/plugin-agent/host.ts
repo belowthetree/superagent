@@ -17,6 +17,8 @@ import {
   type AgentConfig,
   type AgentEvent,
   type AgentExternalRuntimeConfig,
+  type AgentFileSuggestionsRequest,
+  type AgentFileSuggestionsResponse,
   type AgentMemoryEntry,
   type AgentMessageBlock,
   type AgentQuestionRequest,
@@ -35,11 +37,14 @@ import {
   type ExternalMcpAccessPreset,
   type ExternalMcpServerStatus,
   type ExternalMcpTokenMeta,
+  type GetRemainingQuotasOptions,
   type LlmMessage,
   type McpServerHealth,
   type ProviderModeOption,
   type ProviderModelsResponse,
   type ProviderReasoningSnapshot,
+  type ProviderRemainingQuota,
+  type RemainingQuotasSnapshot,
   type RouterTrustLevel,
   type SessionUsageSummary,
   type SubagentProfile,
@@ -73,6 +78,7 @@ import {
   type AcpConnectionFactory,
   type AcpPermissionBridge,
   type AcpQuestionBridge,
+  type AcpQuotaCommandRunner,
 } from './acp-runtime'
 import {
   CodexRuntimeAdapter,
@@ -85,6 +91,7 @@ import {
 import { buildToolCallDetail } from './tool-detail-parser'
 import { AgentUsageStore } from './usage-store'
 import { ExternalMcpServer } from './external-mcp-server'
+import { searchWorkspaceFileSuggestions } from './workspace-file-search'
 
 interface ActiveRunState {
   runId: string
@@ -310,7 +317,11 @@ export class AgentService extends Service implements AgentServiceContract {
     >
     llmDiscoveryFingerprints: Map<string, string>
     inFlightDiscovery: Map<string, Promise<ProviderModelsResponse>>
+    remainingQuotasCache: RemainingQuotasSnapshot | null
+    remainingQuotasFullQueried: boolean
+    inFlightQuotaQuery: Promise<RemainingQuotasSnapshot> | null
     acpConnectionFactory: AcpConnectionFactory | null
+    acpQuotaRunner: AcpQuotaCommandRunner | null
     codexConnectionFactory: CodexConnectionFactory | null
     disposed: boolean
   } = {
@@ -324,7 +335,11 @@ export class AgentService extends Service implements AgentServiceContract {
     acpAdapters: new Map(),
     llmDiscoveryFingerprints: new Map(),
     inFlightDiscovery: new Map(),
+    remainingQuotasCache: null,
+    remainingQuotasFullQueried: false,
+    inFlightQuotaQuery: null,
     acpConnectionFactory: null,
+    acpQuotaRunner: null,
     codexConnectionFactory: null,
     disposed: false,
   }
@@ -527,6 +542,17 @@ export class AgentService extends Service implements AgentServiceContract {
   setAcpConnectionFactoryForTesting(factory: AcpConnectionFactory | null): void {
     this.state.acpConnectionFactory = factory
     // 强制重建现有的 ACP 适配器，使测试工厂立即生效。
+    for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
+      if (!(entry.adapter instanceof AcpRuntimeAdapter)) continue
+      entry.adapter.dispose()
+      this.state.acpAdapters.delete(id)
+      this.state.runtimes.delete(id)
+    }
+    void this.getConfig().then((cfg) => this.syncExternalRuntimes(cfg)).catch(() => undefined)
+  }
+
+  setAcpQuotaRunnerForTesting(runner: AcpQuotaCommandRunner | null): void {
+    this.state.acpQuotaRunner = runner
     for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
       if (!(entry.adapter instanceof AcpRuntimeAdapter)) continue
       entry.adapter.dispose()
@@ -750,6 +776,7 @@ export class AgentService extends Service implements AgentServiceContract {
               permissionBridge: this.createAcpPermissionBridge(),
               questionBridge: this.createAcpQuestionBridge(),
               connectionFactory: this.state.acpConnectionFactory ?? undefined,
+              quotaRunner: this.state.acpQuotaRunner ?? undefined,
               onDiscoveryUpdate: (snap) => this.handleAdapterDiscoveryUpdate(snap),
               onModeEvent: (ev) => this.handleAdapterModeEvent(ev),
             })
@@ -828,6 +855,9 @@ export class AgentService extends Service implements AgentServiceContract {
     )
     gw.expose('agent.compactSession', (sessionId: string) => this.compactSession(sessionId))
     gw.expose('agent.getUsageOverview', () => this.getUsageOverview())
+    gw.expose('agent.getRemainingQuotas', (opts?: GetRemainingQuotasOptions) =>
+      this.getRemainingQuotas(opts)
+    )
     gw.expose('agent.getSessionUsage', (sessionId: string) => this.getSessionUsage(sessionId))
     gw.expose(
       'agent.resetUsage',
@@ -919,6 +949,10 @@ export class AgentService extends Service implements AgentServiceContract {
       this.moveSessionToWorkspace(sessionId, workspaceId)
     )
     gw.expose('agent.pickDirectory', () => this.pickDirectory())
+    gw.expose('agent.pickFiles', (defaultPath?: string) => this.pickFiles(defaultPath))
+    gw.expose('agent.suggestFiles', (req: AgentFileSuggestionsRequest) =>
+      this.suggestFiles(req)
+    )
     gw.expose('agent.listMemories', () => this.listMemories())
     gw.expose('agent.addMemory', (text: string, tags?: string[], sourceSessionId?: string) =>
       this.addMemory(text, tags, sourceSessionId)
@@ -1129,6 +1163,11 @@ export class AgentService extends Service implements AgentServiceContract {
         nextAgent.defaultModeByRuntime = {
           ...(prevAgent.defaultModeByRuntime ?? {}),
           ...patch.defaultModeByRuntime,
+        }
+      }
+      if (patch.lastComposerSelection) {
+        nextAgent.lastComposerSelection = {
+          ...patch.lastComposerSelection,
         }
       }
       cur.agent = nextAgent
@@ -1368,18 +1407,47 @@ export class AgentService extends Service implements AgentServiceContract {
       ok: boolean
       currentMode?: string
       modes?: ProviderModeOption[]
+      autoApproveToolCallIds?: string[]
       error?: string
     } = { ok: true, currentMode: cleanMode }
     if (entry?.adapter.setSessionMode) {
       result = await entry.adapter.setSessionMode(matchedSessionId ?? '', cleanMode)
-      if (!result.ok) return result
+      if (!result.ok) return { ok: false, error: result.error }
     }
     const finalMode = result.currentMode ?? cleanMode
-    await this.updateConfig({
+    if (matchedSessionId && result.autoApproveToolCallIds && result.autoApproveToolCallIds.length > 0) {
+      const allowedToolCallIds = new Set(result.autoApproveToolCallIds)
+      for (const [approvalId, pending] of Array.from(this.state.pendingApprovals.entries())) {
+        if (
+          pending.req.sessionId !== matchedSessionId ||
+          pending.req.source !== 'acp' ||
+          !pending.req.toolCallId ||
+          !allowedToolCallIds.has(pending.req.toolCallId)
+        ) {
+          continue
+        }
+        const pendingRun = this.state.activeRuns.get(pending.req.runId)
+        if (pendingRun?.trustLevel === 'untrusted-trigger') continue
+        this.respondApproval(approvalId, 'allow-once')
+      }
+    }
+    const modeConfigPatch: Partial<AgentConfig> = {
       defaultModeByRuntime: {
         [cleanRuntime]: finalMode,
       },
-    })
+    }
+    if (
+      cfg.lastComposerSelection?.providerKind === 'acp' &&
+      cfg.lastComposerSelection.providerId === cleanRuntime
+    ) {
+      modeConfigPatch.lastComposerSelection = {
+        ...cfg.lastComposerSelection,
+        modeId: finalMode,
+        ...(matchedSessionId ? { sessionId: matchedSessionId } : {}),
+        updatedAt: Date.now(),
+      }
+    }
+    await this.updateConfig(modeConfigPatch)
     if (matchedSessionId) {
       await this.sessionStore.updateSessionMode(matchedSessionId, finalMode)
     }
@@ -1483,6 +1551,185 @@ export class AgentService extends Service implements AgentServiceContract {
     ])
     const titles = new Map(sessions.map((s) => [s.id, s.title]))
     return this.usageStore.getOverview({ quotas: cfg.quotas, sessionTitles: titles })
+  }
+
+  private async querySingleProviderQuota(
+    providerKey: string,
+    cfg: AgentConfig
+  ): Promise<ProviderRemainingQuota | null> {
+    const colonIdx = providerKey.indexOf(':')
+    if (colonIdx <= 0) return null
+    const kind = providerKey.slice(0, colonIdx)
+    const id = providerKey.slice(colonIdx + 1)
+    if (kind === 'acp') {
+      this.syncExternalRuntimes(cfg)
+      const entry = this.state.acpAdapters.get(id)
+      if (!entry?.adapter.queryQuota) return null
+      return entry.adapter.queryQuota().catch((err) => ({
+        providerKey,
+        providerKind: 'acp' as const,
+        providerId: id,
+        providerLabel: entry.adapter.label,
+        status: 'error' as const,
+        buckets: [],
+        error: err instanceof Error ? err.message : String(err),
+        queriedAt: Date.now(),
+      }))
+    }
+    if (kind === 'llm') {
+      const llmSvc = this.ownerCtx.llm
+      if (!llmSvc.queryProviderQuota) return null
+      return llmSvc.queryProviderQuota(id).catch((err) => ({
+        providerKey,
+        providerKind: 'llm' as const,
+        providerId: id,
+        providerLabel: id,
+        status: 'error' as const,
+        buckets: [],
+        error: err instanceof Error ? err.message : String(err),
+        queriedAt: Date.now(),
+      }))
+    }
+    return null
+  }
+
+  private broadcastRemainingQuotas(snapshot: RemainingQuotasSnapshot): void {
+    if (this.state.disposed) return
+    this.ownerCtx.get('gateway')?.broadcast('agent:quotas-updated', snapshot)
+  }
+
+  async getRemainingQuotas(opts?: GetRemainingQuotasOptions): Promise<RemainingQuotasSnapshot> {
+    if (opts?.cacheOnly) {
+      return this.state.remainingQuotasCache
+        ? {
+            items: this.state.remainingQuotasCache.items.map((i) => ({ ...i })),
+            queriedAt: this.state.remainingQuotasCache.queriedAt,
+            cached: true,
+          }
+        : { items: [], queriedAt: null, cached: true }
+    }
+
+    if (!opts?.refresh && opts?.providerKey) {
+      const cachedSnap = this.state.remainingQuotasCache
+      if (
+        cachedSnap &&
+        (this.state.remainingQuotasFullQueried ||
+          cachedSnap.items.some((item) => item.providerKey === opts.providerKey))
+      ) {
+        return {
+          items: cachedSnap.items.map((i) => ({ ...i })),
+          queriedAt: cachedSnap.queriedAt,
+          cached: true,
+        }
+      }
+    } else if (!opts?.refresh && this.state.remainingQuotasCache && this.state.remainingQuotasFullQueried) {
+      return {
+        items: this.state.remainingQuotasCache.items.map((i) => ({ ...i })),
+        queriedAt: this.state.remainingQuotasCache.queriedAt,
+        cached: true,
+      }
+    }
+
+    if (opts?.providerKey) {
+      const cfg = await this.getConfig()
+      const single = await this.querySingleProviderQuota(opts.providerKey, cfg)
+      const now = Date.now()
+      const prevItems = this.state.remainingQuotasCache?.items ?? []
+      const existingIdx = prevItems.findIndex((item) => item.providerKey === opts.providerKey)
+      const nextItems = prevItems.map((item) => ({ ...item }))
+      if (single) {
+        if (existingIdx >= 0) {
+          nextItems[existingIdx] = single
+        } else {
+          nextItems.push(single)
+        }
+      } else if (existingIdx >= 0) {
+        nextItems.splice(existingIdx, 1)
+      }
+      const nextSnap: RemainingQuotasSnapshot = {
+        items: nextItems,
+        queriedAt: now,
+        cached: false,
+      }
+      this.state.remainingQuotasCache = nextSnap
+      this.broadcastRemainingQuotas(nextSnap)
+      return {
+        items: nextSnap.items.map((i) => ({ ...i })),
+        queriedAt: nextSnap.queriedAt,
+        cached: false,
+      }
+    }
+
+    if (this.state.inFlightQuotaQuery) {
+      return this.state.inFlightQuotaQuery
+    }
+
+    const task = (async (): Promise<RemainingQuotasSnapshot> => {
+      const cfg = await this.getConfig()
+      this.syncExternalRuntimes(cfg)
+      const tasks: Array<Promise<ProviderRemainingQuota | null>> = []
+
+      for (const [id, entry] of this.state.acpAdapters.entries()) {
+        if (!cfg.externalRuntimes?.[id]?.enabled) continue
+        if (!entry.adapter.queryQuota) continue
+        tasks.push(
+          entry.adapter.queryQuota().catch((err) => ({
+            providerKey: `acp:${id}`,
+            providerKind: 'acp' as const,
+            providerId: id,
+            providerLabel: entry.adapter.label,
+            status: 'error' as const,
+            buckets: [],
+            error: err instanceof Error ? err.message : String(err),
+            queriedAt: Date.now(),
+          }))
+        )
+      }
+
+      const llmSvc = this.ownerCtx.llm
+      if (llmSvc.queryProviderQuota) {
+        for (const p of llmSvc.listProviders()) {
+          if (p.enabled === false) continue
+          tasks.push(
+            llmSvc.queryProviderQuota(p.id).catch((err) => ({
+              providerKey: `llm:${p.id}`,
+              providerKind: 'llm' as const,
+              providerId: p.id,
+              providerLabel: p.label || p.id,
+              status: 'error' as const,
+              buckets: [],
+              error: err instanceof Error ? err.message : String(err),
+              queriedAt: Date.now(),
+            }))
+          )
+        }
+      }
+
+      const settled = await Promise.all(tasks)
+      const items = settled.filter((x): x is ProviderRemainingQuota => x !== null)
+      const snap: RemainingQuotasSnapshot = {
+        items,
+        queriedAt: Date.now(),
+        cached: false,
+      }
+      this.state.remainingQuotasCache = snap
+      this.state.remainingQuotasFullQueried = true
+      this.broadcastRemainingQuotas(snap)
+      return {
+        items: snap.items.map((i) => ({ ...i })),
+        queriedAt: snap.queriedAt,
+        cached: false,
+      }
+    })()
+
+    this.state.inFlightQuotaQuery = task
+    try {
+      return await task
+    } finally {
+      if (this.state.inFlightQuotaQuery === task) {
+        this.state.inFlightQuotaQuery = null
+      }
+    }
   }
 
   getSessionUsage(sessionId: string): Promise<SessionUsageSummary | null> {
@@ -1746,6 +1993,38 @@ export class AgentService extends Service implements AgentServiceContract {
       return osb.pickDirectory()
     }
     return null
+  }
+
+  async pickFiles(defaultPath?: string): Promise<string[]> {
+    if (this.ownerCtx.hostDeps.pickFiles) {
+      return this.ownerCtx.hostDeps.pickFiles(defaultPath)
+    }
+    const osb = this.ownerCtx.get('osBridge')
+    if (osb && 'pickFiles' in osb && typeof osb.pickFiles === 'function') {
+      return osb.pickFiles(null, defaultPath)
+    }
+    return []
+  }
+
+  async suggestFiles(req: AgentFileSuggestionsRequest): Promise<AgentFileSuggestionsResponse> {
+    const query = typeof req?.query === 'string' ? req.query : ''
+    let cwd = typeof req?.cwd === 'string' && req.cwd.trim() ? req.cwd.trim() : undefined
+    if (!cwd && typeof req?.sessionId === 'string' && req.sessionId.trim()) {
+      const session = await this.sessionStore.getSession(req.sessionId.trim()).catch(() => null)
+      if (session?.workspaceId) {
+        const ws = await this.sessionStore.getWorkspace(session.workspaceId).catch(() => null)
+        if (ws?.rootPath?.trim()) {
+          cwd = ws.rootPath.trim()
+        }
+      }
+    }
+    return searchWorkspaceFileSuggestions({
+      cwd,
+      query,
+      limit: req?.limit,
+      includeFiles: req?.includeFiles ?? true,
+      includeDirectories: req?.includeDirectories ?? true,
+    })
   }
 
   renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null> {
@@ -2100,7 +2379,7 @@ export class AgentService extends Service implements AgentServiceContract {
           effectiveReq.model = boundModel
         }
       }
-      if (!effectiveReq.reasoningEffort && !providerChanged) {
+      if (effectiveReq.reasoningEffort === undefined && !providerChanged) {
         const boundEffort = (
           liveSubagent?.reasoningEffort ??
           session.reasoningEffort ??
@@ -2184,11 +2463,12 @@ export class AgentService extends Service implements AgentServiceContract {
         : runtimeId
     const nextModelId = effectiveReq.model?.trim() || undefined
     const clearModelId = providerChanged && !nextModelId
+    const explicitDefaultReasoning = effectiveReq.reasoningEffort === 'default'
     const nextReasoningEffort =
       effectiveReq.reasoningEffort && effectiveReq.reasoningEffort !== 'default'
         ? effectiveReq.reasoningEffort.trim()
         : undefined
-    const clearReasoningEffort = providerChanged && !nextReasoningEffort
+    const clearReasoningEffort = explicitDefaultReasoning || (providerChanged && !nextReasoningEffort)
     const nextModeId = runtimeId !== 'builtin' ? effectiveReq.modeId?.trim() || undefined : undefined
     const clearModeId = runtimeId === 'builtin' || (runtimeChanged && !nextModeId)
     const targetDirty =
@@ -2214,6 +2494,53 @@ export class AgentService extends Service implements AgentServiceContract {
           clearModeId,
         })
         .catch(() => undefined)
+    }
+
+    if (
+      !req.internalRouterRun &&
+      session.sessionKind !== 'router' &&
+      req.role !== 'search' &&
+      trustLevel === 'trusted-user'
+    ) {
+      const desiredReasoning =
+        effectiveReq.reasoningEffort !== undefined
+          ? effectiveReq.reasoningEffort.trim() || 'default'
+          : (cfg.lastComposerSelection?.reasoningEffort ?? cfg.defaultReasoningEffort ?? 'default')
+      const desiredModel = nextModelId ?? (clearModelId ? '' : (session.modelId ?? ''))
+      const prevSel = cfg.lastComposerSelection
+      const nextModePatch =
+        runtimeId !== 'builtin' && nextModeId && cfg.defaultModeByRuntime?.[runtimeId] !== nextModeId
+          ? { [runtimeId]: nextModeId }
+          : undefined
+      const selChanged =
+        !prevSel ||
+        prevSel.providerKind !== nextProviderKind ||
+        prevSel.providerId !== (nextProviderId ?? '') ||
+        prevSel.modelId !== desiredModel ||
+        (prevSel.reasoningEffort ?? 'default') !== desiredReasoning ||
+        (prevSel.modeId ?? '') !== (nextModeId ?? '') ||
+        (prevSel.sessionId ?? '') !== session.id
+      if (nextModePatch || selChanged) {
+        const configPatch: Partial<AgentConfig> = {}
+        if (nextModePatch) {
+          configPatch.defaultModeByRuntime = nextModePatch
+        }
+        if (selChanged) {
+          configPatch.lastComposerSelection = {
+            providerKind: nextProviderKind,
+            providerId: nextProviderId ?? '',
+            modelId: desiredModel,
+            reasoningEffort: desiredReasoning,
+            ...(nextModeId ? { modeId: nextModeId } : {}),
+            sessionId: session.id,
+            updatedAt: Date.now(),
+          }
+          if (effectiveReq.reasoningEffort !== undefined) {
+            configPatch.defaultReasoningEffort = desiredReasoning
+          }
+        }
+        await this.updateConfig(configPatch).catch(() => undefined)
+      }
     }
 
     if (existingActive) {
@@ -2895,6 +3222,10 @@ export class AgentService extends Service implements AgentServiceContract {
         plugins: compactPlugins,
       })}`,
     ]
+
+    lines.push(
+      '文件引用说明：用户消息中可能使用 `@"path"` 引用文件或目录（绑定工作区时通常为相对工作区根目录路径，否则为绝对路径）。如需查看内容，请优先使用 `fs.read_file` / `fs.list_dir` 按需读取。'
+    )
 
     if (workspace) {
       lines.push(

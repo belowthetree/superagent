@@ -1809,10 +1809,10 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
 
     const ref: {
       handlers: AcpHandlers | null
-      releaseTurn: (() => void) | null
+      onPrompt: (() => Promise<void>) | null
     } = {
       handlers: null,
-      releaseTurn: null,
+      onPrompt: null,
     }
     let currentNativeMode = 'default'
     const setModeCalls: string[] = []
@@ -1825,7 +1825,6 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
       { optionId: 'deny-1', name: 'Reject', kind: 'reject_once' },
     ]
     const permissionResults: unknown[] = []
-    let blockTurn = false
     const approvalEvents: AgentEvent[] = []
     const unsubApproval = ctx.on('agent:event', (ev: AgentEvent) => {
       if (ev.type === 'approval-required') approvalEvents.push(ev)
@@ -1863,10 +1862,8 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
             return {} as never
           }
           if (method === 'session/prompt') {
-            if (blockTurn) {
-              await new Promise<void>((resolve) => {
-                ref.releaseTurn = resolve
-              })
+            if (ref.onPrompt) {
+              await ref.onPrompt()
               return { stopReason: 'end_turn' } as never
             }
             const permRes = await ref.handlers?.onPermissionRequest({
@@ -1968,29 +1965,101 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     await waitForRunEnd(ctx, runUntrusted.runId)
     expect(approvalEvents).toHaveLength(2)
 
-    // 4) Switching to/from full-access mid-turn is rejected
-    blockTurn = true
-    const turnEnteredPromise = new Promise<void>((resolve, reject) => {
-      const deadline = Date.now() + 2500
-      const check = () => {
-        if (ref.releaseTurn) resolve()
-        else if (Date.now() > deadline) reject(new Error('Timed out waiting for blocked turn start'))
-        else setTimeout(check, 5)
-      }
-      check()
+    // 4a) Switching INTO full-access mid-turn takes effect immediately:
+    //     resolves pending unambiguous approval card AND auto-accepts the next request in the same turn
+    const midEnableRes: unknown[] = []
+    ref.onPrompt = async () => {
+      const r1 = await ref.handlers?.onPermissionRequest({
+        sessionId: 'agy-ses-1',
+        toolCall: { toolCallId: 'tc-mid-en-1', title: 'edit_file' },
+        options: nextPermissionOptions,
+      })
+      midEnableRes.push(r1)
+      const r2 = await ref.handlers?.onPermissionRequest({
+        sessionId: 'agy-ses-1',
+        toolCall: { toolCallId: 'tc-mid-en-2', title: 'edit_file' },
+        options: nextPermissionOptions,
+      })
+      midEnableRes.push(r2)
+    }
+    const runMidEnable = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      modeId: 'default',
+      prompt: 'switch into full-access mid-turn',
     })
-    const runBlocked = await agent.sendMessage({
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        off()
+        reject(new Error('Timed out waiting for mid-turn approval before enabling full-access'))
+      }, 2500)
+      const off = ctx.on('agent:event', (ev: AgentEvent) => {
+        if (ev.type === 'approval-required' && ev.runId === runMidEnable.runId) {
+          clearTimeout(timer)
+          off()
+          resolve()
+        }
+      })
+    })
+    const midEnableDone = waitForRunEnd(ctx, runMidEnable.runId)
+    const enableMidRes = await agent.setSessionMode(ses.id, 'agy', 'full-access')
+    expect(enableMidRes.ok).toBe(true)
+    expect(enableMidRes.currentMode).toBe('full-access')
+    await midEnableDone
+    expect(midEnableRes).toEqual([
+      { outcome: { outcome: 'selected', optionId: 'allow-1' } },
+      { outcome: { outcome: 'selected', optionId: 'allow-1' } },
+    ])
+    // Only the first call emitted approval-required; the second call auto-accepted immediately
+    expect(approvalEvents).toHaveLength(3)
+
+    // 4b) Switching OUT of full-access mid-turn takes effect immediately:
+    //     next request in the same turn prompts the user again
+    const midDisableRes: unknown[] = []
+    let releaseBetweenDisable!: () => void
+    let betweenDisableReady!: () => void
+    const betweenDisableEntered = new Promise<void>((resolve) => {
+      betweenDisableReady = resolve
+    })
+    const betweenDisableGate = new Promise<void>((resolve) => {
+      releaseBetweenDisable = resolve
+    })
+    ref.onPrompt = async () => {
+      const r1 = await ref.handlers?.onPermissionRequest({
+        sessionId: 'agy-ses-1',
+        toolCall: { toolCallId: 'tc-mid-dis-1', title: 'edit_file' },
+        options: nextPermissionOptions,
+      })
+      midDisableRes.push(r1)
+      betweenDisableReady()
+      await betweenDisableGate
+      const r2 = await ref.handlers?.onPermissionRequest({
+        sessionId: 'agy-ses-1',
+        toolCall: { toolCallId: 'tc-mid-dis-2', title: 'edit_file' },
+        options: nextPermissionOptions,
+      })
+      midDisableRes.push(r2)
+    }
+    const runMidDisable = await agent.sendMessage({
       sessionId: ses.id,
       runtimeId: 'agy',
       modeId: 'full-access',
-      prompt: 'hold turn',
+      prompt: 'switch out of full-access mid-turn',
     })
-    await turnEnteredPromise
-    const midSwitch = await agent.setSessionMode(ses.id, 'agy', 'plan')
-    expect(midSwitch.ok).toBe(false)
-    ref.releaseTurn?.()
-    await waitForRunEnd(ctx, runBlocked.runId)
-    blockTurn = false
+    await betweenDisableEntered
+    const midDisableDone = waitForRunEnd(ctx, runMidDisable.runId)
+    const disableMidRes = await agent.setSessionMode(ses.id, 'agy', 'default')
+    expect(disableMidRes.ok).toBe(true)
+    expect(disableMidRes.currentMode).toBe('default')
+    releaseBetweenDisable()
+    await waitForApproval(runMidDisable.runId, 'allow-once', 'mid-disable-second')
+    await midDisableDone
+    expect(midDisableRes).toEqual([
+      { outcome: { outcome: 'selected', optionId: 'allow-1' } },
+      { outcome: { outcome: 'selected', optionId: 'allow-1' } },
+    ])
+    expect(approvalEvents).toHaveLength(4)
+    ref.onPrompt = null
 
     // 5) Re-enable full-access, then agent sends current_mode_update('plan') -> resets autoAccept
     const reEnable = await agent.setSessionMode(ses.id, 'agy', 'full-access')
@@ -2011,7 +2080,7 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     })
     await waitForApproval(runAfterAgentSwitch.runId, 'allow-once', 'after-agent-switch')
     await waitForRunEnd(ctx, runAfterAgentSwitch.runId)
-    expect(approvalEvents).toHaveLength(3)
+    expect(approvalEvents).toHaveLength(5)
 
     // 6) Switching from plan back to native 'default' actually invokes session/set_mode('default')
     setModeCalls.length = 0
@@ -2219,5 +2288,158 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     expect(htmlFullAccess).toContain('data-composer-mode-icon="ShieldOff"')
     expect(htmlFullAccess).toContain('data-composer-mode-unattended="true"')
     expect(htmlFullAccess).toContain('Shift+Tab')
+  })
+
+  it('keeps agy cachedCurrentMode as full-access when untrusted-trigger downgrade sets reasoning_effort', async () => {
+    const { ctx, agent } = await createHostEnv()
+    const cfg = await agent.getConfig()
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...cfg.externalRuntimes,
+        agy: { ...cfg.externalRuntimes.agy, enabled: true },
+      },
+    })
+
+    const modeEvents: Array<Extract<AgentEvent, { type: 'mode-updated' }>> = []
+    const approvalEvents: AgentEvent[] = []
+    ctx.on('agent:event', (ev) => {
+      if (ev.type === 'mode-updated') modeEvents.push(ev)
+      if (ev.type === 'approval-required') {
+        approvalEvents.push(ev)
+        agent.respondApproval(ev.approval.approvalId, 'deny')
+      }
+    })
+
+    let handlersRef: AcpHandlers | null = null
+    agent.setAcpConnectionFactoryForTesting(async (_rt, _c, handlers) => {
+      handlersRef = handlers
+      return {
+        pid: 6100,
+        async request(method: string, params: unknown) {
+          if (method === 'initialize') {
+            return {
+              protocolVersion: 1,
+              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
+            } as never
+          }
+          if (method === 'session/new') {
+            return {
+              sessionId: 'agy-untrusted-1',
+              configOptions: [
+                {
+                  id: 'model',
+                  category: 'model',
+                  currentValue: 'gemini-4-neon',
+                  options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }],
+                },
+                {
+                  id: 'reasoning_effort',
+                  category: 'thought_level',
+                  currentValue: 'medium',
+                  options: [
+                    { value: 'medium', name: 'Medium' },
+                    { value: 'high', name: 'High' },
+                  ],
+                },
+                {
+                  id: 'mode',
+                  category: 'mode',
+                  currentValue: 'default',
+                  options: [
+                    { value: 'default', name: 'Default' },
+                    { value: 'accept-edits', name: 'Accept edits' },
+                  ],
+                },
+              ],
+              modes: {
+                currentModeId: 'default',
+                availableModes: [
+                  { id: 'default', name: 'Default' },
+                  { id: 'accept-edits', name: 'Accept edits' },
+                ],
+              },
+            } as never
+          }
+          if (method === 'session/set_config_option') {
+            const p = params as { configId: string; value: string }
+            return {
+              configOptions: [
+                {
+                  id: 'model',
+                  category: 'model',
+                  currentValue: 'gemini-4-neon',
+                  options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }],
+                },
+                {
+                  id: 'reasoning_effort',
+                  category: 'thought_level',
+                  currentValue: p.configId === 'reasoning_effort' ? p.value : 'medium',
+                  options: [
+                    { value: 'medium', name: 'Medium' },
+                    { value: 'high', name: 'High' },
+                  ],
+                },
+                {
+                  id: 'mode',
+                  category: 'mode',
+                  currentValue: 'default',
+                  options: [
+                    { value: 'default', name: 'Default' },
+                    { value: 'accept-edits', name: 'Accept edits' },
+                  ],
+                },
+              ],
+              modes: {
+                currentModeId: 'default',
+                availableModes: [
+                  { id: 'default', name: 'Default' },
+                  { id: 'accept-edits', name: 'Accept edits' },
+                ],
+              },
+            } as never
+          }
+          if (method === 'session/set_mode') {
+            return {} as never
+          }
+          if (method === 'session/prompt') {
+            await handlersRef?.onPermissionRequest({
+              sessionId: 'agy-untrusted-1',
+              toolCall: { toolCallId: 'tc-untrusted', title: 'edit_file' },
+              options: [
+                { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+                { optionId: 'deny-1', name: 'Reject', kind: 'reject_once' },
+              ],
+            })
+            return { stopReason: 'end_turn' } as never
+          }
+          return {} as never
+        },
+        notify: async () => undefined,
+        close: () => undefined,
+      }
+    })
+
+    // First establish full-access in discovery cache
+    await agent.listModelsForProvider('acp', 'agy', { refresh: true })
+    const setRes = await agent.setSessionMode(undefined, 'agy', 'full-access')
+    expect(setRes.ok).toBe(true)
+    expect(setRes.currentMode).toBe('full-access')
+    modeEvents.length = 0
+
+    const ses = await agent.createSession({ runtimeId: 'agy', modeId: 'full-access' })
+    const run = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      modeId: 'full-access',
+      reasoningEffort: 'high',
+      trustLevel: 'untrusted-trigger',
+      prompt: 'untrusted task with reasoning effort',
+    })
+    await waitForRunEnd(ctx, run.runId)
+
+    expect(approvalEvents).toHaveLength(1)
+    expect(modeEvents.filter((e) => e.currentMode === 'default')).toHaveLength(0)
+    const discoveredAfter = await agent.listModelsForProvider('acp', 'agy')
+    expect(discoveredAfter.currentMode).toBe('full-access')
   })
 })

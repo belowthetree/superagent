@@ -75,6 +75,7 @@ import {
   type McpServerHealth,
   type MergedDeskConfig,
   type ProviderModelsResponse,
+  type RemainingQuotasSnapshot,
   type RouterAgentConfig,
   type RouterMemoryPolicy,
   type RouterSkillMeta,
@@ -98,8 +99,42 @@ export interface AgentSettingsPanelProps {
   rpc: AgentPanelRpcLike
   initialTab?: AgentSettingsTab
   initialAgentConfig?: AgentConfig
+  initialRemainingQuotas?: RemainingQuotasSnapshot
   onClose: () => void
   onMinimize?: () => void
+}
+
+let lastUsageOverviewCache: UsageOverviewSnapshot | null = null
+let lastRemainingQuotasCache: RemainingQuotasSnapshot | null = null
+
+function formatQuotaTimestamp(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    })
+  } catch {
+    return ''
+  }
+}
+
+function formatQuotaResetTime(iso?: string): string {
+  if (!iso) return ''
+  try {
+    const d = new Date(iso)
+    if (Number.isNaN(d.getTime())) return iso
+    return d.toLocaleString([], {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+  } catch {
+    return iso
+  }
 }
 
 type TranslateL = ReturnType<typeof useI18n>['l']
@@ -392,6 +427,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   rpc,
   initialTab = 'appearance',
   initialAgentConfig,
+  initialRemainingQuotas,
   onClose,
   onMinimize,
 }) => {
@@ -429,8 +465,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const [newTokenPreset, setNewTokenPreset] = useState<ExternalMcpAccessPreset>('read')
   const [createdTokenSecret, setCreatedTokenSecret] = useState<string | null>(null)
   const [copiedFlag, setCopiedFlag] = useState<string | null>(null)
-  const [usageOverview, setUsageOverview] = useState<UsageOverviewSnapshot | null>(null)
+  const [usageOverview, setUsageOverview] = useState<UsageOverviewSnapshot | null>(
+    () => lastUsageOverviewCache
+  )
   const [loadingUsage, setLoadingUsage] = useState(false)
+  const [remainingQuotas, setRemainingQuotas] = useState<RemainingQuotasSnapshot | null>(
+    () => initialRemainingQuotas ?? lastRemainingQuotasCache
+  )
+  const [loadingQuotas, setLoadingQuotas] = useState(false)
+  const [refreshingQuotaKey, setRefreshingQuotaKey] = useState<string | null>(null)
 
   // 统一的“添加/编辑提供商”弹窗状态（预设 / 自定义 API / 本地 ACP）
   const [modalMode, setModalMode] = useState<'preset' | 'custom-api' | 'acp' | null>(null)
@@ -590,17 +633,53 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     setLoadingUsage(true)
     try {
       const snap = await rpc.invoke<UsageOverviewSnapshot>('agent.getUsageOverview').catch(() => null)
-      if (snap) setUsageOverview(snap)
+      if (snap) {
+        lastUsageOverviewCache = snap
+        setUsageOverview(snap)
+      }
     } finally {
       setLoadingUsage(false)
     }
   }, [rpc])
 
+  const refreshRemainingQuotas = useCallback(
+    async (opts?: { refresh?: boolean; providerKey?: string }) => {
+      if (opts?.providerKey) setRefreshingQuotaKey(opts.providerKey)
+      else setLoadingQuotas(true)
+      try {
+        const snap = await rpc
+          .invoke<RemainingQuotasSnapshot>('agent.getRemainingQuotas', {
+            refresh: Boolean(opts?.refresh),
+            ...(opts?.providerKey ? { providerKey: opts.providerKey } : {}),
+          })
+          .catch(() => null)
+        if (snap) {
+          lastRemainingQuotasCache = snap
+          setRemainingQuotas(snap)
+        }
+      } finally {
+        if (opts?.providerKey) setRefreshingQuotaKey(null)
+        else setLoadingQuotas(false)
+      }
+    },
+    [rpc]
+  )
+
+  useEffect(() => {
+    const off = rpc.on<RemainingQuotasSnapshot>('agent:quotas-updated', (snap) => {
+      if (!snap) return
+      lastRemainingQuotasCache = snap
+      setRemainingQuotas(snap)
+    })
+    return off
+  }, [rpc])
+
   useEffect(() => {
     if (settingsTab === 'usage') {
       void refreshUsage()
+      void refreshRemainingQuotas({ refresh: false })
     }
-  }, [settingsTab, refreshUsage])
+  }, [settingsTab, refreshUsage, refreshRemainingQuotas])
 
   const copySecretText = useCallback(
     async (text: string, flag: string) => {
@@ -4673,17 +4752,24 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => void refreshUsage()}
+                    onClick={() => {
+                      void refreshUsage()
+                      void refreshRemainingQuotas({ refresh: true })
+                    }}
                     className="desk-btn desk-btn-sm desk-pressable"
                   >
-                    <RefreshCw size={12} className={loadingUsage ? 'animate-spin' : ''} /> {t('common.refresh')}
+                    <RefreshCw size={12} className={loadingUsage || loadingQuotas ? 'animate-spin' : ''} /> {t('common.refresh')}
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       void rpc
                         .invoke<UsageOverviewSnapshot>('agent.resetUsage', 'all')
-                        .then((snap) => snap && setUsageOverview(snap))
+                        .then((snap) => {
+                          if (!snap) return
+                          lastUsageOverviewCache = snap
+                          setUsageOverview(snap)
+                        })
                         .catch(() => undefined)
                     }}
                     className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
@@ -4712,6 +4798,203 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 ))}
               </div>
 
+              <div className="flex flex-col gap-2" data-remaining-quotas-section="true">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-semibold text-[12.5px]">
+                      {l('剩余额度', 'Remaining Quota')}
+                    </span>
+                    {remainingQuotas?.queriedAt && (
+                      <span
+                        className="text-[10.5px] tabular-nums"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        {l('上次查询 {time}', 'Last queried {time}', {
+                          time: formatQuotaTimestamp(remainingQuotas.queriedAt),
+                        })}
+                        {remainingQuotas.cached ? ` · ${l('内存缓存', 'In-memory cache')}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    data-refresh-quotas="true"
+                    disabled={loadingQuotas}
+                    onClick={() => void refreshRemainingQuotas({ refresh: true })}
+                    className="desk-btn desk-btn-sm desk-pressable shrink-0"
+                  >
+                    <RefreshCw size={11} className={loadingQuotas ? 'animate-spin' : ''} />{' '}
+                    {l('刷新额度', 'Refresh Quota')}
+                  </button>
+                </div>
+
+                {loadingQuotas && !(remainingQuotas?.items.length) ? (
+                  <div
+                    className="desk-card p-4 text-[11.5px] flex items-center justify-center gap-2"
+                    style={{ color: 'var(--desk-text-secondary)' }}
+                  >
+                    <Loader2 size={13} className="animate-spin" />
+                    <span>{l('正在查询各提供商剩余额度...', 'Querying remaining quotas...')}</span>
+                  </div>
+                ) : !(remainingQuotas?.items.length) ? (
+                  <div
+                    className="desk-card p-3.5 text-[11.5px]"
+                    style={{ color: 'var(--desk-text-secondary)' }}
+                  >
+                    {l(
+                      '当前已启用的提供商暂未返回实时余额或额度接口（支持 agy / Codex / DeepSeek / Moonshot / OpenRouter）；可在下方为各提供商配置日/月 Token 配额以计算本地剩余额度。',
+                      'No enabled provider returned live quota/balance data (supports agy / Codex / DeepSeek / Moonshot / OpenRouter). You can configure daily/monthly token limits below.'
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    {remainingQuotas.items.map((item) => {
+                      const isItemLoading = refreshingQuotaKey === item.providerKey
+                      return (
+                        <div
+                          key={item.providerKey}
+                          className="desk-card p-3 flex flex-col gap-2 text-[11.5px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-semibold truncate">{item.providerLabel}</span>
+                              <span className="desk-chip text-[9.5px]">
+                                {item.providerKind.toUpperCase()}
+                              </span>
+                              {item.planType && (
+                                <span className="desk-chip text-[9.5px]">{item.planType}</span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isItemLoading}
+                              onClick={() =>
+                                void refreshRemainingQuotas({
+                                  refresh: true,
+                                  providerKey: item.providerKey,
+                                })
+                              }
+                              className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
+                              title={l('刷新该提供商额度', 'Refresh this provider quota')}
+                              aria-label={l('刷新 {name} 额度', 'Refresh {name} quota', {
+                                name: item.providerLabel,
+                              })}
+                            >
+                              <RefreshCw size={11} className={isItemLoading ? 'animate-spin' : ''} />
+                            </button>
+                          </div>
+
+                          {item.status === 'error' ? (
+                            <div className="text-[11px] break-words" style={{ color: 'var(--desk-danger)' }}>
+                              {item.error || l('额度查询失败', 'Failed to query quota')}
+                            </div>
+                          ) : (
+                            <>
+                              {item.buckets.length > 0 && (
+                                <div className="grid grid-cols-2 gap-2.5">
+                                  {item.buckets.map((b) => {
+                                    const pctVal = b.remainingPercent
+                                    const barColor =
+                                      pctVal === undefined
+                                        ? 'var(--desk-accent)'
+                                        : pctVal <= 15
+                                          ? 'var(--desk-danger)'
+                                          : pctVal <= 30
+                                            ? 'var(--desk-warning)'
+                                            : 'var(--desk-accent)'
+                                    const bucketLabel =
+                                      b.window === '5h'
+                                        ? l('5 小时剩余额度', '5-Hour Limit Remaining')
+                                        : b.window === 'weekly'
+                                          ? l('周剩余额度', 'Weekly Limit Remaining')
+                                          : b.label
+                                    const resetLabel = formatQuotaResetTime(b.resetAt)
+                                    return (
+                                      <div
+                                        key={b.id}
+                                        className="rounded-lg p-2 flex flex-col gap-1"
+                                        style={{
+                                          background: 'var(--desk-bg-surface)',
+                                          border: '1px solid var(--desk-separator)',
+                                        }}
+                                      >
+                                        <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                                          <span
+                                            className="truncate"
+                                            style={{ color: 'var(--desk-text-secondary)' }}
+                                            title={b.group ? `${b.group} · ${b.label}` : b.label}
+                                          >
+                                            {b.group ? `${b.group} · ` : ''}
+                                            {bucketLabel}
+                                          </span>
+                                          <span
+                                            className="tabular-nums font-semibold shrink-0"
+                                            style={{
+                                              color:
+                                                pctVal !== undefined
+                                                  ? barColor
+                                                  : 'var(--desk-text-primary)',
+                                            }}
+                                          >
+                                            {b.remainingText ??
+                                              (pctVal !== undefined ? `${pctVal}%` : '—')}
+                                          </span>
+                                        </div>
+                                        {pctVal !== undefined && (
+                                          <div
+                                            className="h-1.5 rounded-full overflow-hidden"
+                                            style={{ background: 'var(--desk-bg-control)' }}
+                                          >
+                                            <div
+                                              className="h-full rounded-full"
+                                              style={{
+                                                width: `${Math.max(0, Math.min(100, pctVal))}%`,
+                                                background: barColor,
+                                              }}
+                                            />
+                                          </div>
+                                        )}
+                                        {resetLabel && (
+                                          <div
+                                            className="text-[9.5px] tabular-nums"
+                                            style={{ color: 'var(--desk-text-secondary)' }}
+                                          >
+                                            {l('重置：{time}', 'Resets: {time}', { time: resetLabel })}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                              )}
+
+                              {item.balances && item.balances.length > 0 && (
+                                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10.5px] tabular-nums">
+                                  {item.balances.map((bal, idx) => (
+                                    <span key={`${bal.currency}-${idx}`} style={{ color: 'var(--desk-text-secondary)' }}>
+                                      {l('总额', 'Total')}{' '}
+                                      <strong style={{ color: 'var(--desk-text-primary)' }}>
+                                        {bal.total} {bal.currency}
+                                      </strong>
+                                      {bal.granted !== undefined
+                                        ? ` · ${l('赠送', 'Granted')} ${bal.granted}`
+                                        : ''}
+                                      {bal.toppedUp !== undefined
+                                        ? ` · ${l('充值', 'Topped up')} ${bal.toppedUp}`
+                                        : ''}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
               <div className="flex flex-col gap-2">
                 <div className="font-semibold text-[12.5px]">{l('提供商用量与配额', 'Provider Usage & Quotas')}</div>
                 {(usageOverview?.providers ?? []).length === 0 ? (
@@ -4724,6 +5007,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     const monthlyLimit = p.quota?.monthlyTokenLimit ?? 0
                     const dailyPct = dailyLimit > 0 ? Math.min(100, (p.todayTokens / dailyLimit) * 100) : null
                     const monthlyPct = monthlyLimit > 0 ? Math.min(100, (p.monthTokens / monthlyLimit) * 100) : null
+                    const dailyRemaining = dailyLimit > 0 ? dailyLimit - p.todayTokens : null
+                    const dailyRemainPct =
+                      dailyLimit > 0 ? Math.max(0, ((dailyLimit - p.todayTokens) / dailyLimit) * 100) : null
+                    const monthlyRemaining = monthlyLimit > 0 ? monthlyLimit - p.monthTokens : null
+                    const monthlyRemainPct =
+                      monthlyLimit > 0
+                        ? Math.max(0, ((monthlyLimit - p.monthTokens) / monthlyLimit) * 100)
+                        : null
                     return (
                       <div key={p.providerKey} className="desk-card p-3 flex flex-col gap-2 text-[11.5px]">
                         <div className="flex items-center justify-between gap-2">
@@ -4785,15 +5076,38 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               />
                             </div>
                             {dailyPct !== null && (
-                              <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--desk-bg-surface)' }}>
-                                <div
-                                  className="h-full rounded-full"
-                                  style={{
-                                    width: `${dailyPct}%`,
-                                    background: dailyPct > 90 ? 'var(--desk-danger)' : dailyPct > 70 ? 'var(--desk-warning)' : 'var(--desk-accent)',
-                                  }}
-                                />
-                              </div>
+                              <>
+                                <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--desk-bg-surface)' }}>
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${dailyPct}%`,
+                                      background: dailyPct > 90 ? 'var(--desk-danger)' : dailyPct > 70 ? 'var(--desk-warning)' : 'var(--desk-accent)',
+                                    }}
+                                  />
+                                </div>
+                                {dailyRemaining !== null && dailyRemainPct !== null && (
+                                  <div
+                                    className="text-[10px] tabular-nums"
+                                    style={{
+                                      color:
+                                        dailyRemaining < 0
+                                          ? 'var(--desk-danger)'
+                                          : 'var(--desk-text-secondary)',
+                                    }}
+                                  >
+                                    {dailyRemaining < 0
+                                      ? l(
+                                          `已超额 ${formatCompactTokens(p.todayTokens - dailyLimit)}`,
+                                          `Over by ${formatCompactTokens(p.todayTokens - dailyLimit)}`
+                                        )
+                                      : l(
+                                          `剩余 ${formatCompactTokens(dailyRemaining)} (${Math.round(dailyRemainPct)}%)`,
+                                          `Remaining ${formatCompactTokens(dailyRemaining)} (${Math.round(dailyRemainPct)}%)`
+                                        )}
+                                  </div>
+                                )}
+                              </>
                             )}
                           </div>
                           <div className="flex flex-col gap-1">
@@ -4828,15 +5142,38 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               />
                             </div>
                             {monthlyPct !== null && (
-                              <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--desk-bg-surface)' }}>
-                                <div
-                                  className="h-full rounded-full"
-                                  style={{
-                                    width: `${monthlyPct}%`,
-                                    background: monthlyPct > 90 ? 'var(--desk-danger)' : monthlyPct > 70 ? 'var(--desk-warning)' : 'var(--desk-accent)',
-                                  }}
-                                />
-                              </div>
+                              <>
+                                <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--desk-bg-surface)' }}>
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${monthlyPct}%`,
+                                      background: monthlyPct > 90 ? 'var(--desk-danger)' : monthlyPct > 70 ? 'var(--desk-warning)' : 'var(--desk-accent)',
+                                    }}
+                                  />
+                                </div>
+                                {monthlyRemaining !== null && monthlyRemainPct !== null && (
+                                  <div
+                                    className="text-[10px] tabular-nums"
+                                    style={{
+                                      color:
+                                        monthlyRemaining < 0
+                                          ? 'var(--desk-danger)'
+                                          : 'var(--desk-text-secondary)',
+                                    }}
+                                  >
+                                    {monthlyRemaining < 0
+                                      ? l(
+                                          `已超额 ${formatCompactTokens(p.monthTokens - monthlyLimit)}`,
+                                          `Over by ${formatCompactTokens(p.monthTokens - monthlyLimit)}`
+                                        )
+                                      : l(
+                                          `剩余 ${formatCompactTokens(monthlyRemaining)} (${Math.round(monthlyRemainPct)}%)`,
+                                          `Remaining ${formatCompactTokens(monthlyRemaining)} (${Math.round(monthlyRemainPct)}%)`
+                                        )}
+                                  </div>
+                                )}
+                              </>
                             )}
                           </div>
                         </div>

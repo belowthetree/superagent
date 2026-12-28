@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import {
@@ -29,6 +30,8 @@ import {
   type ProviderModeOption,
   type ProviderModelOption,
   type ProviderModelsResponse,
+  type ProviderRemainingQuota,
+  type QuotaBucketItem,
   type ReasoningOptionItem,
   type ToolCallKind,
   type ToolRiskLevel,
@@ -259,9 +262,134 @@ function summarizeToolContent(content: unknown): string {
   return lines.join('\n')
 }
 
-function resolveAbsoluteCwd(rawCwd?: string): string {
-  const expanded = rawCwd?.trim() ? expandEnvPlaceholders(rawCwd.trim(), process.env) : process.cwd()
-  return path.resolve(expanded)
+function resolveAbsoluteCwd(
+  rawCwd?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const expanded = rawCwd?.trim() ? expandEnvPlaceholders(rawCwd.trim(), env).trim() : ''
+  return path.resolve(expanded || process.cwd())
+}
+
+function stripOuterQuotes(raw: string): string {
+  if (raw.length >= 2) {
+    const first = raw[0]
+    const last = raw[raw.length - 1]
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return raw.slice(1, -1)
+    }
+  }
+  return raw
+}
+
+export function quoteWinCmdArg(arg: string): string {
+  if (arg === '') return '""'
+  if (!/[\s"&|<>()^%!,;=]/.test(arg)) return arg
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`
+}
+
+function isExistingRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function resolveWindowsExecutableOnPath(cmd: string, env: NodeJS.ProcessEnv): string | null {
+  const pathextRaw = env.PATHEXT ?? env.Pathext ?? '.COM;.EXE;.BAT;.CMD'
+  const pathexts = pathextRaw
+    .split(';')
+    .map((e) => e.trim())
+    .filter(Boolean)
+  const hasSep = cmd.includes('/') || cmd.includes('\\')
+  const hasExt = path.extname(cmd).length > 0
+
+  if (hasSep) {
+    if (hasExt) {
+      return isExistingRegularFile(cmd) ? cmd : null
+    }
+    for (const ext of pathexts) {
+      const candidate = `${cmd}${ext}`
+      if (isExistingRegularFile(candidate)) return candidate
+    }
+    return isExistingRegularFile(cmd) ? cmd : null
+  }
+
+  const pathDirs = (env.PATH ?? env.Path ?? '')
+    .split(';')
+    .map((d) => stripOuterQuotes(d.trim()))
+    .filter(Boolean)
+  for (const dir of pathDirs) {
+    if (hasExt) {
+      const candidate = path.join(dir, cmd)
+      if (isExistingRegularFile(candidate)) return candidate
+    } else {
+      for (const ext of pathexts) {
+        const candidate = path.join(dir, `${cmd}${ext}`)
+        if (isExistingRegularFile(candidate)) return candidate
+      }
+    }
+  }
+  return null
+}
+
+export function buildCrossPlatformSpawnSpec(
+  cmd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform
+): { file: string; args: string[]; windowsVerbatimArguments: boolean } {
+  const cleanCmd = stripOuterQuotes(cmd.trim())
+  if (platform !== 'win32') {
+    return { file: cleanCmd, args, windowsVerbatimArguments: false }
+  }
+  const ext = path.extname(cleanCmd).toLowerCase()
+  if (ext === '.exe' || ext === '.com') {
+    return { file: cleanCmd, args, windowsVerbatimArguments: false }
+  }
+  let resolved: string | null = null
+  if (ext !== '.cmd' && ext !== '.bat') {
+    resolved = resolveWindowsExecutableOnPath(cleanCmd, env)
+    if (resolved) {
+      const resolvedExt = path.extname(resolved).toLowerCase()
+      if (resolvedExt === '.exe' || resolvedExt === '.com') {
+        return { file: resolved, args, windowsVerbatimArguments: false }
+      }
+    } else if (cleanCmd.includes('/') || cleanCmd.includes('\\')) {
+      return { file: cleanCmd, args, windowsVerbatimArguments: false }
+    }
+  }
+  const target = resolved ?? cleanCmd
+  const inner = [quoteWinCmdArg(target), ...args.map(quoteWinCmdArg)].join(' ')
+  const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe'
+  return {
+    file: comspec,
+    args: ['/d', '/s', '/c', `"${inner}"`],
+    windowsVerbatimArguments: true,
+  }
+}
+
+export function resolveAgyQuotaInvocation(
+  config: AgentExternalRuntimeConfig,
+  env: NodeJS.ProcessEnv
+): { command: string; args: string[] } | null {
+  const rawCmd = config.command?.trim() ?? ''
+  if (!rawCmd) return null
+  const cmd = stripOuterQuotes(expandEnvPlaceholders(rawCmd, env).trim())
+  if (!cmd) return null
+  const expandedArgs = (config.args ?? []).map((a) => expandEnvPlaceholders(a, env))
+  const acpIdx = expandedArgs.findIndex((a) => a === 'acp' || a === '--acp')
+  let prefixArgs: string[]
+  if (acpIdx >= 0) {
+    prefixArgs = expandedArgs.slice(0, acpIdx)
+  } else {
+    const base = path.basename(cmd).replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase()
+    prefixArgs = base === 'agy' ? [] : expandedArgs
+  }
+  return {
+    command: cmd,
+    args: [...prefixArgs, 'usage', '--json'],
+  }
 }
 
 function supportsSessionCloseCap(init: InitializeResponse | null | undefined): boolean {
@@ -296,21 +424,27 @@ async function defaultAcpConnectionFactory(
   if (!config.command?.trim()) {
     throw new Error('ACP 智能体缺少 command 启动命令配置')
   }
-  const expandedArgs = (config.args ?? []).map((a) => expandEnvPlaceholders(a, process.env))
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined) env[k] = v
   }
   for (const [k, v] of Object.entries(config.env ?? {})) {
-    env[k] = expandEnvPlaceholders(v, process.env)
+    env[k] = expandEnvPlaceholders(v, env)
   }
-  const cwd = resolveAbsoluteCwd(config.cwd)
+  const expandedCmd = stripOuterQuotes(expandEnvPlaceholders(config.command.trim(), env).trim())
+  if (!expandedCmd) {
+    throw new Error('ACP 智能体缺少 command 启动命令配置')
+  }
+  const expandedArgs = (config.args ?? []).map((a) => expandEnvPlaceholders(a, env))
+  const cwd = resolveAbsoluteCwd(config.cwd, env)
+  const spawnSpec = buildCrossPlatformSpawnSpec(expandedCmd, expandedArgs, env)
 
-  const proc: ChildProcessWithoutNullStreams = spawn(config.command.trim(), expandedArgs, {
+  const proc: ChildProcessWithoutNullStreams = spawn(spawnSpec.file, spawnSpec.args, {
     cwd,
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
-    shell: process.platform === 'win32',
+    shell: false,
+    windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
     windowsHide: true,
   })
 
@@ -531,6 +665,20 @@ export const ACP_SYNTHETIC_FULL_ACCESS_MODE: ProviderModeOption = {
 const MAX_PER_MODEL_REASONING_PROBE = 24
 const PER_MODEL_PROBE_BUDGET_MS = 15_000
 const PER_MODEL_PROBE_STEP_TIMEOUT_MS = 5_000
+
+function findUnambiguousAllowOnce(
+  options: RequestPermissionRequest['options']
+): RequestPermissionRequest['options'][number] | null {
+  const allowOptions = options.filter((o) => o.kind.startsWith('allow'))
+  const allowOnce = allowOptions.find((o) => o.kind === 'allow_once')
+  if (
+    allowOnce &&
+    new Set(allowOptions.map((o) => o.kind)).size === allowOptions.length
+  ) {
+    return allowOnce
+  }
+  return null
+}
 
 function extractAcpConfigOptions(resp: unknown): {
   models: ProviderModelOption[]
@@ -781,6 +929,252 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
  * 将外部编程智能体（如 OpenCode、Claude Code ACP、自定义 stdio ACP 智能体）
  * 直接桥接到 `ctx.agent` 的流式事件日志与内联权限审批卡片中。
  */
+const ACP_QUOTA_TIMEOUT_MS = 30_000
+
+export type AcpQuotaCommandRunner = (
+  cmd: string,
+  args: string[],
+  opts: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number }
+) => Promise<string>
+
+function defaultAcpQuotaCommandRunner(
+  cmd: string,
+  args: string[],
+  opts: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number }
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const spec = buildCrossPlatformSpawnSpec(cmd, args, opts.env)
+    const child = spawn(spec.file, spec.args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
+      windowsHide: true,
+    })
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      killProcessTree(child.pid, child)
+      reject(new Error(`查询额度超时 (${opts.timeoutMs}ms)`))
+    }, opts.timeoutMs)
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      stdout += String(chunk)
+    })
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      stderr += String(chunk)
+    })
+    child.once('error', (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.once('exit', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (code !== 0 && !stdout.trim()) {
+        reject(new Error(stderr.trim() || `命令退出码 ${code ?? 'unknown'}`))
+        return
+      }
+      resolve(stdout)
+    })
+  })
+}
+
+export function parseAgyUsageQuota(
+  rawOutput: string,
+  meta: { id: string; label: string; queriedAt?: number }
+): ProviderRemainingQuota {
+  const queriedAt = meta.queriedAt ?? Date.now()
+  const base = {
+    providerKey: `acp:${meta.id}`,
+    providerKind: 'acp' as const,
+    providerId: meta.id,
+    providerLabel: meta.label,
+    queriedAt,
+  }
+  const buckets: QuotaBucketItem[] = []
+  const groupSummaryParts: string[] = []
+  const trimmed = rawOutput.trim()
+  if (!trimmed) {
+    return {
+      ...base,
+      status: 'error',
+      buckets: [],
+      error: 'agy usage 返回空输出',
+    }
+  }
+
+  let parsedJson: unknown = null
+  try {
+    parsedJson = JSON.parse(trimmed)
+  } catch {
+    const start = trimmed.indexOf('{')
+    const end = trimmed.lastIndexOf('}')
+    if (start >= 0 && end > start) {
+      try {
+        parsedJson = JSON.parse(trimmed.slice(start, end + 1))
+      } catch {
+        parsedJson = null
+      }
+    }
+  }
+
+  if (parsedJson && typeof parsedJson === 'object') {
+    const root = parsedJson as {
+      status?: unknown
+      response?: unknown
+      command?: {
+        data?: {
+          groups?: Array<{
+            name?: unknown
+            buckets?: Array<{
+              id?: unknown
+              name?: unknown
+              description?: unknown
+              window?: unknown
+              remaining_fraction?: unknown
+              reset_time?: unknown
+            }>
+          }>
+        }
+      }
+    }
+    const groups = root.command?.data?.groups
+    if (Array.isArray(groups) && groups.length > 0) {
+      for (const group of groups) {
+        const groupName = typeof group?.name === 'string' ? group.name.trim() : ''
+        const pctList: string[] = []
+        const rawBuckets = Array.isArray(group?.buckets) ? group.buckets : []
+        for (const b of rawBuckets) {
+          const frac =
+            typeof b?.remaining_fraction === 'number' && Number.isFinite(b.remaining_fraction)
+              ? Math.max(0, Math.min(1, b.remaining_fraction))
+              : undefined
+          const remainingPercent =
+            frac !== undefined ? Math.round(frac * 1000) / 10 : undefined
+          const win = typeof b?.window === 'string' && b.window.trim() ? b.window.trim() : undefined
+          const label =
+            typeof b?.name === 'string' && b.name.trim()
+              ? b.name.trim()
+              : win || 'Remaining'
+          const id =
+            typeof b?.id === 'string' && b.id.trim()
+              ? b.id.trim()
+              : `${groupName || 'group'}-${win || buckets.length}`
+          const resetAt =
+            typeof b?.reset_time === 'string' && b.reset_time.trim()
+              ? b.reset_time.trim()
+              : undefined
+          const description =
+            typeof b?.description === 'string' && b.description.trim()
+              ? b.description.trim()
+              : undefined
+          buckets.push({
+            id,
+            label,
+            ...(groupName ? { group: groupName } : {}),
+            ...(win ? { window: win } : {}),
+            ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+            ...(description ? { description } : {}),
+            ...(resetAt ? { resetAt } : {}),
+          })
+          if (remainingPercent !== undefined) {
+            pctList.push(`${Math.round(remainingPercent)}%`)
+          }
+        }
+        if (groupName && pctList.length > 0) {
+          groupSummaryParts.push(`${groupName} ${pctList.join(' / ')}`)
+        }
+      }
+    }
+    if (buckets.length === 0 && typeof root.response === 'string' && root.response.trim()) {
+      for (const line of root.response.split(/\r?\n/)) {
+        const parts = line.split('\t').map((p) => p.trim())
+        if (parts.length < 3) continue
+        const [groupName, label, pctRaw, resetRaw] = parts
+        const m = /^(\d+(?:\.\d+)?)%$/.exec(pctRaw)
+        const remainingPercent = m ? Math.max(0, Math.min(100, Number(m[1]))) : undefined
+        const lowerLabel = label.toLowerCase()
+        const win = lowerLabel.includes('week')
+          ? 'weekly'
+          : lowerLabel.includes('five hour') || lowerLabel.includes('5h')
+            ? '5h'
+            : undefined
+        buckets.push({
+          id: `${groupName}-${win || buckets.length}`.toLowerCase().replace(/\s+/g, '-'),
+          label,
+          ...(groupName ? { group: groupName } : {}),
+          ...(win ? { window: win } : {}),
+          ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+          ...(resetRaw ? { resetAt: resetRaw } : {}),
+        })
+      }
+    }
+  }
+
+  if (buckets.length === 0) {
+    for (const line of trimmed.split(/\r?\n/)) {
+      const parts = line.split('\t').map((p) => p.trim())
+      if (parts.length < 3) continue
+      const [groupName, label, pctRaw, resetRaw] = parts
+      const m = /^(\d+(?:\.\d+)?)%$/.exec(pctRaw)
+      if (!m) continue
+      const remainingPercent = Math.max(0, Math.min(100, Number(m[1])))
+      const lowerLabel = label.toLowerCase()
+      const win = lowerLabel.includes('week')
+        ? 'weekly'
+        : lowerLabel.includes('five hour') || lowerLabel.includes('5h')
+          ? '5h'
+          : undefined
+      buckets.push({
+        id: `${groupName}-${win || buckets.length}`.toLowerCase().replace(/\s+/g, '-'),
+        label,
+        ...(groupName ? { group: groupName } : {}),
+        ...(win ? { window: win } : {}),
+        remainingPercent,
+        ...(resetRaw ? { resetAt: resetRaw } : {}),
+      })
+    }
+  }
+
+  if (buckets.length === 0) {
+    return {
+      ...base,
+      status: 'error',
+      buckets: [],
+      error: '无法解析 agy usage 输出',
+    }
+  }
+
+  let summary = groupSummaryParts.join(' · ')
+  if (!summary) {
+    const byGroup = new Map<string, string[]>()
+    for (const b of buckets) {
+      if (b.remainingPercent === undefined) continue
+      const g = b.group || 'Quota'
+      const arr = byGroup.get(g) ?? []
+      arr.push(`${Math.round(b.remainingPercent)}%`)
+      byGroup.set(g, arr)
+    }
+    summary = Array.from(byGroup.entries())
+      .map(([g, pcts]) => `${g} ${pcts.join(' / ')}`)
+      .join(' · ')
+  }
+
+  return {
+    ...base,
+    status: 'ok',
+    ...(summary ? { summary } : {}),
+    buckets,
+  }
+}
+
 export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   readonly id: string
   readonly label: string
@@ -808,6 +1202,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private readonly lastAppliedModeBySession = new Map<string, string>() // acpSessionId -> last applied modeId
   private readonly autoAcceptByAcpSession = new Map<string, boolean>() // acpSessionId -> synthetic full-access enabled
   private readonly nativeModeByAcpSession = new Map<string, string>() // acpSessionId -> last reported native modeId
+  private readonly pendingAutoApprovableToolCalls = new Map<string, Set<string>>() // acpSessionId -> unambiguous waiting toolCallIds
+  private readonly suppressingModeUpdates = new Set<string>() // acpSessionId currently applying/restoring target mode
+  private readonly quotaRunner: AcpQuotaCommandRunner
   private readonly onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
   private readonly onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
   private conn: AcpConnectionLike | null = null
@@ -836,6 +1233,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     permissionBridge?: AcpPermissionBridge
     questionBridge?: AcpQuestionBridge
     connectionFactory?: AcpConnectionFactory
+    quotaRunner?: AcpQuotaCommandRunner
     onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
     onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
   }) {
@@ -845,6 +1243,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.permissionBridge = opts.permissionBridge
     this.questionBridge = opts.questionBridge
     this.connectionFactory = opts.connectionFactory ?? defaultAcpConnectionFactory
+    this.quotaRunner = opts.quotaRunner ?? defaultAcpQuotaCommandRunner
     this.onDiscoveryUpdate = opts.onDiscoveryUpdate
     this.onModeEvent = opts.onModeEvent
   }
@@ -852,9 +1251,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private isAntigravityRuntime(initInfo?: InitializeResponse | null): boolean {
     const idLower = this.id.toLowerCase()
     if (idLower === 'agy' || idLower.includes('antigravity')) return true
-    const cmd = this.config.command?.trim() ?? ''
-    if (cmd) {
-      const base = path.basename(cmd).replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
+    const cmdRaw = this.config.command?.trim() ?? ''
+    if (cmdRaw) {
+      const expanded = stripOuterQuotes(expandEnvPlaceholders(cmdRaw, process.env).trim())
+      const base = path.basename(expanded).replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
       if (base === 'agy') return true
     }
     return (initInfo ?? this.initInfo)?.agentInfo?.name === 'Antigravity ACP Server'
@@ -1012,23 +1412,28 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     } else if (extracted.modeConfigId && extracted.modeConfigId !== 'mode') {
       this.cachedModeConfigId = extracted.modeConfigId
     }
+    const modeSuppressed = Boolean(
+      opts?.acpSessionId && this.suppressingModeUpdates.has(opts.acpSessionId)
+    )
     if (extracted.currentMode !== undefined) {
       if (opts?.acpSessionId) {
         this.nativeModeByAcpSession.set(opts.acpSessionId, extracted.currentMode)
       }
-      if (
-        opts?.acpSessionId &&
-        autoAcceptCfg &&
-        this.autoAcceptByAcpSession.get(opts.acpSessionId) === true
-      ) {
-        if (extracted.currentMode !== autoAcceptCfg.nativeMode) {
-          this.autoAcceptByAcpSession.set(opts.acpSessionId, false)
-          this.cachedCurrentMode = extracted.currentMode
+      if (!modeSuppressed) {
+        if (
+          opts?.acpSessionId &&
+          autoAcceptCfg &&
+          this.autoAcceptByAcpSession.get(opts.acpSessionId) === true
+        ) {
+          if (extracted.currentMode !== autoAcceptCfg.nativeMode) {
+            this.autoAcceptByAcpSession.set(opts.acpSessionId, false)
+            this.cachedCurrentMode = extracted.currentMode
+          } else {
+            this.cachedCurrentMode = autoAcceptCfg.mode.id
+          }
         } else {
-          this.cachedCurrentMode = autoAcceptCfg.mode.id
+          this.cachedCurrentMode = extracted.currentMode
         }
-      } else {
-        this.cachedCurrentMode = extracted.currentMode
       }
     }
     const rec = resp as { configOptions?: unknown } | null
@@ -1059,8 +1464,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
     if (opts?.emitDiscovery) {
       const modesChanged =
-        prevMode !== this.cachedCurrentMode ||
-        prevModesJson !== JSON.stringify(this.cachedModes ?? [])
+        !modeSuppressed &&
+        (prevMode !== this.cachedCurrentMode ||
+          prevModesJson !== JSON.stringify(this.cachedModes ?? []))
       const changed =
         modesChanged ||
         prevModelsJson !== JSON.stringify(this.cachedModels ?? []) ||
@@ -1104,6 +1510,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       const nextMode = typeof rawModeId === 'string' ? rawModeId.trim() : ''
       if (nextMode) {
         this.nativeModeByAcpSession.set(notification.sessionId, nextMode)
+        if (this.suppressingModeUpdates.has(notification.sessionId)) {
+          return
+        }
         const autoAcceptCfg = this.getAutoAcceptConfig()
         let effectiveMode = nextMode
         if (autoAcceptCfg && this.autoAcceptByAcpSession.get(notification.sessionId) === true) {
@@ -1456,20 +1865,15 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       return { outcome: { outcome: 'cancelled' } }
     }
     const autoAcceptCfg = this.getAutoAcceptConfig()
+    const unambiguousAllowOnce = findUnambiguousAllowOnce(req.options)
     if (
       autoAcceptCfg &&
       !active.disallowUnattendedMode &&
       this.autoAcceptByAcpSession.get(req.sessionId) === true &&
-      this.nativeModeByAcpSession.get(req.sessionId) === autoAcceptCfg.nativeMode
+      this.nativeModeByAcpSession.get(req.sessionId) === autoAcceptCfg.nativeMode &&
+      unambiguousAllowOnce
     ) {
-      const allowOptions = req.options.filter((o) => o.kind.startsWith('allow'))
-      const allowOnce = allowOptions.find((o) => o.kind === 'allow_once')
-      if (
-        allowOnce &&
-        new Set(allowOptions.map((o) => o.kind)).size === allowOptions.length
-      ) {
-        return { outcome: { outcome: 'selected', optionId: allowOnce.optionId } }
-      }
+      return { outcome: { outcome: 'selected', optionId: unambiguousAllowOnce.optionId } }
     }
     if (!this.permissionBridge) {
       return { outcome: { outcome: 'cancelled' } }
@@ -1497,15 +1901,35 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     const summary = meta.summary
       ? `${toolName}: ${meta.summary}`
       : (req.toolCall.title || snap?.title || toolName)
-    const decision = await this.permissionBridge({
-      runtimeId: this.id,
-      sessionId: active.localSessionId,
-      runId: active.runId,
-      toolCallId: req.toolCall.toolCallId,
-      toolName,
-      args: rawInput,
-      summary,
-    })
+    let pendingSet: Set<string> | undefined
+    const toolCallId = req.toolCall.toolCallId
+    if (unambiguousAllowOnce && toolCallId) {
+      pendingSet = this.pendingAutoApprovableToolCalls.get(req.sessionId)
+      if (!pendingSet) {
+        pendingSet = new Set<string>()
+        this.pendingAutoApprovableToolCalls.set(req.sessionId, pendingSet)
+      }
+      pendingSet.add(toolCallId)
+    }
+    let decision: AgentApprovalDecision | 'cancelled'
+    try {
+      decision = await this.permissionBridge({
+        runtimeId: this.id,
+        sessionId: active.localSessionId,
+        runId: active.runId,
+        toolCallId,
+        toolName,
+        args: rawInput,
+        summary,
+      })
+    } finally {
+      if (pendingSet && toolCallId) {
+        pendingSet.delete(toolCallId)
+        if (pendingSet.size === 0 && this.pendingAutoApprovableToolCalls.get(req.sessionId) === pendingSet) {
+          this.pendingAutoApprovableToolCalls.delete(req.sessionId)
+        }
+      }
+    }
     if (decision === 'cancelled') {
       return { outcome: { outcome: 'cancelled' } }
     }
@@ -1675,6 +2099,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
 
     const cwd = resolveAbsoluteCwd(this.config.cwd)
+    const prevCachedMode = this.cachedCurrentMode
     let probe: AcpConnectionLike | null = null
     let probeInit: InitializeResponse | null = null
     let targetConn: AcpConnectionLike | null = null
@@ -1793,6 +2218,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           alignedSnap.options.length > 0 ? alignedSnap.current : undefined
         this.cachedAppliedModelId = alignModel
         if (!wantedModel) currentModel = alignModel
+      }
+      if (prevCachedMode && modes.some((m) => m.id === prevCachedMode)) {
+        this.cachedCurrentMode = prevCachedMode
+        currentMode = prevCachedMode
       }
       const reasoning =
         reasoningOptions.length > 0
@@ -1922,49 +2351,70 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     acpSessionId: string,
     modeId: string,
     localSessionId?: string,
-    opts?: { emitDiscovery?: boolean }
-  ): Promise<{ ok: boolean; currentMode?: string; modes?: ProviderModeOption[]; error?: string }> {
+    opts?: { emitDiscovery?: boolean; preserveCachedMode?: boolean }
+  ): Promise<{
+    ok: boolean
+    currentMode?: string
+    modes?: ProviderModeOption[]
+    autoApproveToolCallIds?: string[]
+    error?: string
+  }> {
     const cleanMode = modeId.trim()
     if (!cleanMode) return { ok: false, error: 'modeId 不能为空' }
     const autoAcceptCfg = this.getAutoAcceptConfig()
     const currentlyAutoAccept = this.autoAcceptByAcpSession.get(acpSessionId) === true
     if (autoAcceptCfg && (cleanMode === autoAcceptCfg.mode.id || currentlyAutoAccept)) {
-      if (this.activeRunByAcpSession.has(acpSessionId)) {
-        return {
-          ok: false,
-          error: '当前轮次正在执行，请等待完成或停止后再切换完全访问模式',
-        }
-      }
+      const prevAutoAccept = currentlyAutoAccept
       const enableAutoAccept = cleanMode === autoAcceptCfg.mode.id
       const targetNativeMode = enableAutoAccept ? autoAcceptCfg.nativeMode : cleanMode
-      this.autoAcceptByAcpSession.set(acpSessionId, false)
-      if (this.nativeModeByAcpSession.get(acpSessionId) !== targetNativeMode) {
-        const res = await this.applyNativeModeToAcpSession(
-          conn,
-          acpSessionId,
-          targetNativeMode,
-          localSessionId
-        )
-        if (!res.ok) {
-          return { ok: false, error: res.error }
+      const alreadySuppressed = this.suppressingModeUpdates.has(acpSessionId)
+      this.suppressingModeUpdates.add(acpSessionId)
+      try {
+        this.autoAcceptByAcpSession.set(acpSessionId, false)
+        if (this.nativeModeByAcpSession.get(acpSessionId) !== targetNativeMode) {
+          const res = await this.applyNativeModeToAcpSession(
+            conn,
+            acpSessionId,
+            targetNativeMode,
+            localSessionId
+          )
+          if (!res.ok) {
+            this.autoAcceptByAcpSession.set(acpSessionId, prevAutoAccept)
+            return { ok: false, error: res.error }
+          }
+        }
+        if (this.nativeModeByAcpSession.get(acpSessionId) !== targetNativeMode) {
+          this.autoAcceptByAcpSession.set(acpSessionId, prevAutoAccept)
+          return {
+            ok: false,
+            error: `ACP 智能体未能切换到原生模式 '${targetNativeMode}'`,
+          }
+        }
+        this.autoAcceptByAcpSession.set(acpSessionId, enableAutoAccept)
+        this.lastAppliedModeBySession.set(acpSessionId, cleanMode)
+        if (!opts?.preserveCachedMode) {
+          this.cachedCurrentMode = cleanMode
+        }
+      } finally {
+        if (!alreadySuppressed) {
+          this.suppressingModeUpdates.delete(acpSessionId)
         }
       }
-      if (this.nativeModeByAcpSession.get(acpSessionId) !== targetNativeMode) {
-        return {
-          ok: false,
-          error: `ACP 智能体未能切换到原生模式 '${targetNativeMode}'`,
-        }
-      }
-      this.autoAcceptByAcpSession.set(acpSessionId, enableAutoAccept)
-      this.lastAppliedModeBySession.set(acpSessionId, cleanMode)
-      this.cachedCurrentMode = cleanMode
       if (opts?.emitDiscovery !== false) {
         const snap = this.getDiscoverySnapshot()
         if (snap) this.onDiscoveryUpdate?.(snap)
       }
+      const activeRun = this.activeRunByAcpSession.get(acpSessionId)
+      const autoApproveToolCallIds =
+        enableAutoAccept && !activeRun?.disallowUnattendedMode
+          ? Array.from(this.pendingAutoApprovableToolCalls.get(acpSessionId) ?? [])
+          : undefined
       return {
         ok: true,
         currentMode: cleanMode,
+        ...(autoApproveToolCallIds && autoApproveToolCallIds.length > 0
+          ? { autoApproveToolCallIds }
+          : {}),
         ...(this.cachedModes && this.cachedModes.length > 0
           ? { modes: this.cachedModes.map((m) => ({ ...m })) }
           : {}),
@@ -1982,7 +2432,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
     const finalMode = nativeRes.nativeMode ?? cleanMode
     this.lastAppliedModeBySession.set(acpSessionId, finalMode)
-    this.cachedCurrentMode = finalMode
+    if (!opts?.preserveCachedMode) {
+      this.cachedCurrentMode = finalMode
+    }
     if (opts?.emitDiscovery !== false) {
       const snap = this.getDiscoverySnapshot()
       if (snap) this.onDiscoveryUpdate?.(snap)
@@ -1999,7 +2451,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   async setSessionMode(
     localSessionId: string,
     modeId: string
-  ): Promise<{ ok: boolean; currentMode?: string; modes?: ProviderModeOption[]; error?: string }> {
+  ): Promise<{
+    ok: boolean
+    currentMode?: string
+    modes?: ProviderModeOption[]
+    autoApproveToolCallIds?: string[]
+    error?: string
+  }> {
     const cleanMode = modeId.trim()
     if (!cleanMode) return { ok: false, error: 'modeId 不能为空' }
     const acpSessionId = localSessionId ? this.sessionMap.get(localSessionId) : undefined
@@ -2093,6 +2551,15 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         return
       }
 
+      const autoAcceptCfg = this.getAutoAcceptConfig()
+      const requestedMode = req.modeId?.trim()
+      const downgradedFromUnattended = Boolean(
+        req.disallowUnattendedMode &&
+          autoAcceptCfg &&
+          requestedMode === autoAcceptCfg.mode.id
+      )
+      const targetMode = downgradedFromUnattended ? autoAcceptCfg!.nativeMode : requestedMode
+
       acpSessionId = this.sessionMap.get(req.sessionId)
       let reopenedForTools = false
       const prevMcpTools = this.sessionMcpTools.get(req.sessionId)
@@ -2112,117 +2579,144 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         this.lastAppliedModeBySession.delete(acpSessionId)
         this.autoAcceptByAcpSession.delete(acpSessionId)
         this.nativeModeByAcpSession.delete(acpSessionId)
+        this.pendingAutoApprovableToolCalls.delete(acpSessionId)
+        this.suppressingModeUpdates.delete(acpSessionId)
         acpSessionId = undefined
         reopenedForTools = true
       }
-      if (!acpSessionId) {
-        isNewSession = true
-        const cwd = resolveAbsoluteCwd(
-          req.workspaceCwd?.trim() ? req.workspaceCwd : this.config.cwd
-        )
-        const effectiveMcpServers =
-          this.supportsHttpMcp() && req.mcpServers?.length ? req.mcpServers : []
-        let created: NewSessionResponse
-        try {
-          created = await conn.request<NewSessionResponse>('session/new', {
-            cwd,
-            mcpServers: effectiveMcpServers,
-          })
-          attachedHostMcp = effectiveMcpServers.some((s) => s.name === HOST_MCP_SERVER_NAME)
-        } catch (err) {
-          if (effectiveMcpServers.length === 0 || signal.aborted || this.conn !== conn) {
-            throw err
-          }
-          created = await conn.request<NewSessionResponse>('session/new', {
-            cwd,
-            mcpServers: [],
-          })
-          attachedHostMcp = false
-        }
-        acpSessionId = created.sessionId
-        this.sessionMap.set(req.sessionId, acpSessionId)
-        this.localSessionByAcpSession.set(acpSessionId, req.sessionId)
-        this.sessionMcpTools.set(
-          req.sessionId,
-          attachedHostMcp ? new Set(req.mcpToolNames ?? []) : new Set()
-        )
-        this.rememberConfigOptions(created, undefined, {
-          emitDiscovery: true,
-          sessionIdForEvent: req.sessionId,
-          runIdForEvent: req.runId,
-          acpSessionId,
-        })
-      } else {
-        this.localSessionByAcpSession.set(acpSessionId, req.sessionId)
-      }
-
-      // 这两次调用都会返回会话的完整选项列表，这也是智能体上报当前生效模型
-      // 思考等级的唯一来源。
-      if (req.model && req.model !== 'default') {
-        const updated = await conn
-          .request<unknown>('session/set_config_option', {
-            sessionId: acpSessionId,
-            configId: this.cachedModelConfigId,
-            value: req.model,
-          })
-          .catch(() => null)
-        if (updated) {
-          this.rememberConfigOptions(updated, req.model, {
-            emitDiscovery: true,
-            sessionIdForEvent: req.sessionId,
-            runIdForEvent: req.runId,
-            acpSessionId,
-          })
-        }
-      }
-
-      const autoAcceptCfg = this.getAutoAcceptConfig()
-      let targetMode = req.modeId?.trim()
-      if (req.disallowUnattendedMode && autoAcceptCfg && targetMode === autoAcceptCfg.mode.id) {
-        targetMode = autoAcceptCfg.nativeMode
-      }
-      const hasDefaultMode = Boolean(this.cachedModes?.some((m) => m.id === 'default'))
-      if (targetMode && (targetMode !== 'default' || hasDefaultMode)) {
-        const shouldApplyMode = isNewSession
-          ? targetMode !== this.nativeModeByAcpSession.get(acpSessionId) ||
-            targetMode === autoAcceptCfg?.mode.id
-          : this.lastAppliedModeBySession.get(acpSessionId) !== targetMode
-        if (shouldApplyMode) {
-          await this.applyModeToAcpSession(conn, acpSessionId, targetMode, req.sessionId).catch(
-            () => undefined
+      let shouldSuppressModeUpdates = false
+      let setupAcpSessionId: string | undefined
+      try {
+        if (!acpSessionId) {
+          isNewSession = true
+          const cwd = resolveAbsoluteCwd(
+            req.workspaceCwd?.trim() ? req.workspaceCwd : this.config.cwd
           )
-        }
-      }
-
-      const hasEmptyDefaultOption = Boolean(
-        this.cachedReasoningOptions?.some((o) => o.id === '')
-      )
-      const prevReasoning = this.lastAppliedReasoningBySession.get(acpSessionId)
-      const shouldSetExplicitReasoning =
-        req.reasoningEffort !== undefined && req.reasoningEffort !== 'default'
-      const shouldResetToEmptyDefault =
-        req.reasoningEffort === 'default' &&
-        hasEmptyDefaultOption &&
-        prevReasoning !== undefined &&
-        prevReasoning !== ''
-
-      if (shouldSetExplicitReasoning || shouldResetToEmptyDefault) {
-        const targetReasoning = shouldResetToEmptyDefault ? '' : req.reasoningEffort!
-        const updated = await conn
-          .request<unknown>('session/set_config_option', {
-            sessionId: acpSessionId,
-            configId: this.cachedReasoningConfigId,
-            value: targetReasoning,
-          })
-          .catch(() => null)
-        if (updated) {
-          this.lastAppliedReasoningBySession.set(acpSessionId, targetReasoning)
-          this.rememberConfigOptions(updated, this.cachedAppliedModelId, {
+          const effectiveMcpServers =
+            this.supportsHttpMcp() && req.mcpServers?.length ? req.mcpServers : []
+          let created: NewSessionResponse
+          try {
+            created = await conn.request<NewSessionResponse>('session/new', {
+              cwd,
+              mcpServers: effectiveMcpServers,
+            })
+            attachedHostMcp = effectiveMcpServers.some((s) => s.name === HOST_MCP_SERVER_NAME)
+          } catch (err) {
+            if (effectiveMcpServers.length === 0 || signal.aborted || this.conn !== conn) {
+              throw err
+            }
+            created = await conn.request<NewSessionResponse>('session/new', {
+              cwd,
+              mcpServers: [],
+            })
+            attachedHostMcp = false
+          }
+          acpSessionId = created.sessionId
+          setupAcpSessionId = acpSessionId
+          shouldSuppressModeUpdates = Boolean(targetMode || downgradedFromUnattended)
+          if (shouldSuppressModeUpdates) {
+            this.suppressingModeUpdates.add(acpSessionId)
+          }
+          this.sessionMap.set(req.sessionId, acpSessionId)
+          this.localSessionByAcpSession.set(acpSessionId, req.sessionId)
+          this.sessionMcpTools.set(
+            req.sessionId,
+            attachedHostMcp ? new Set(req.mcpToolNames ?? []) : new Set()
+          )
+          this.rememberConfigOptions(created, undefined, {
             emitDiscovery: true,
             sessionIdForEvent: req.sessionId,
             runIdForEvent: req.runId,
             acpSessionId,
           })
+        } else {
+          setupAcpSessionId = acpSessionId
+          shouldSuppressModeUpdates = Boolean(
+            downgradedFromUnattended ||
+              (targetMode && this.lastAppliedModeBySession.get(acpSessionId) !== targetMode)
+          )
+          if (shouldSuppressModeUpdates) {
+            this.suppressingModeUpdates.add(acpSessionId)
+          }
+          this.localSessionByAcpSession.set(acpSessionId, req.sessionId)
+        }
+
+        // 这两次调用都会返回会话的完整选项列表，这也是智能体上报当前生效模型
+        // 思考等级的唯一来源。
+        if (req.model && req.model !== 'default') {
+          const updated = await conn
+            .request<unknown>('session/set_config_option', {
+              sessionId: acpSessionId,
+              configId: this.cachedModelConfigId,
+              value: req.model,
+            })
+            .catch(() => null)
+          if (updated) {
+            this.rememberConfigOptions(updated, req.model, {
+              emitDiscovery: true,
+              sessionIdForEvent: req.sessionId,
+              runIdForEvent: req.runId,
+              acpSessionId,
+            })
+          }
+        }
+
+        const hasEmptyDefaultOption = Boolean(
+          this.cachedReasoningOptions?.some((o) => o.id === '')
+        )
+        const prevReasoning = this.lastAppliedReasoningBySession.get(acpSessionId)
+        const shouldSetExplicitReasoning =
+          req.reasoningEffort !== undefined && req.reasoningEffort !== 'default'
+        const shouldResetToEmptyDefault =
+          req.reasoningEffort === 'default' &&
+          hasEmptyDefaultOption &&
+          prevReasoning !== undefined &&
+          prevReasoning !== ''
+
+        if (shouldSetExplicitReasoning || shouldResetToEmptyDefault) {
+          const targetReasoning = shouldResetToEmptyDefault ? '' : req.reasoningEffort!
+          const updated = await conn
+            .request<unknown>('session/set_config_option', {
+              sessionId: acpSessionId,
+              configId: this.cachedReasoningConfigId,
+              value: targetReasoning,
+            })
+            .catch(() => null)
+          if (updated) {
+            this.lastAppliedReasoningBySession.set(acpSessionId, targetReasoning)
+            this.rememberConfigOptions(updated, this.cachedAppliedModelId, {
+              emitDiscovery: true,
+              sessionIdForEvent: req.sessionId,
+              runIdForEvent: req.runId,
+              acpSessionId,
+            })
+          }
+        }
+
+        const hasDefaultMode = Boolean(this.cachedModes?.some((m) => m.id === 'default'))
+        if (targetMode && (targetMode !== 'default' || hasDefaultMode)) {
+          const shouldApplyMode = isNewSession
+            ? targetMode !== this.nativeModeByAcpSession.get(acpSessionId) ||
+              targetMode === autoAcceptCfg?.mode.id
+            : this.lastAppliedModeBySession.get(acpSessionId) !== targetMode
+          if (shouldApplyMode) {
+            await this.applyModeToAcpSession(
+              conn,
+              acpSessionId,
+              targetMode,
+              req.sessionId,
+              downgradedFromUnattended
+                ? { emitDiscovery: false, preserveCachedMode: true }
+                : undefined
+            ).catch(() => undefined)
+          } else if (isNewSession && !downgradedFromUnattended) {
+            this.lastAppliedModeBySession.set(acpSessionId, targetMode)
+            this.cachedCurrentMode = targetMode
+          }
+        }
+      } finally {
+        if (setupAcpSessionId && shouldSuppressModeUpdates) {
+          this.suppressingModeUpdates.delete(setupAcpSessionId)
         }
       }
 
@@ -2357,6 +2851,43 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
   }
 
+  async queryQuota(): Promise<ProviderRemainingQuota | null> {
+    if (!this.isAntigravityRuntime() || !this.config.enabled || !this.config.command?.trim()) {
+      return null
+    }
+    const queriedAt = Date.now()
+    try {
+      const env: NodeJS.ProcessEnv = { ...process.env }
+      for (const [k, v] of Object.entries(this.config.env ?? {})) {
+        env[k] = expandEnvPlaceholders(v, env)
+      }
+      const invocation = resolveAgyQuotaInvocation(this.config, env)
+      if (!invocation) return null
+      const cwd = resolveAbsoluteCwd(this.config.cwd, env)
+      const output = await this.quotaRunner(invocation.command, invocation.args, {
+        cwd,
+        env,
+        timeoutMs: ACP_QUOTA_TIMEOUT_MS,
+      })
+      return parseAgyUsageQuota(output, {
+        id: this.id,
+        label: this.label,
+        queriedAt,
+      })
+    } catch (err) {
+      return {
+        providerKey: `acp:${this.id}`,
+        providerKind: 'acp',
+        providerId: this.id,
+        providerLabel: this.label,
+        status: 'error',
+        buckets: [],
+        error: err instanceof Error ? err.message : String(err),
+        queriedAt: Date.now(),
+      }
+    }
+  }
+
   async closeSession(localSessionId: string): Promise<void> {
     const acpSessionId = this.sessionMap.get(localSessionId)
     if (!acpSessionId) return
@@ -2367,6 +2898,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.lastAppliedModeBySession.delete(acpSessionId)
     this.autoAcceptByAcpSession.delete(acpSessionId)
     this.nativeModeByAcpSession.delete(acpSessionId)
+    this.pendingAutoApprovableToolCalls.delete(acpSessionId)
+    this.suppressingModeUpdates.delete(acpSessionId)
     const conn = this.conn
     if (conn && supportsSessionCloseCap(this.initInfo)) {
       await conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
@@ -2392,6 +2925,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.lastAppliedModeBySession.clear()
     this.autoAcceptByAcpSession.clear()
     this.nativeModeByAcpSession.clear()
+    this.pendingAutoApprovableToolCalls.clear()
+    this.suppressingModeUpdates.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()
     this.toolSnapshots.clear()

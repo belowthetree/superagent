@@ -3,6 +3,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowUp,
+  AtSign,
   Bot,
   Brain,
   Check,
@@ -45,6 +46,9 @@ import {
   type AgentApprovalRequest,
   type AgentConfig,
   type AgentEvent,
+  type AgentExternalRuntimeConfig,
+  type AgentFileSuggestionEntry,
+  type AgentFileSuggestionsResponse,
   type AgentMemoryEntry,
   type AgentOverlayContext,
   type AgentQuestionRequest,
@@ -57,12 +61,14 @@ import {
   type AgentWorkspace,
   type DeckConfig,
   type DeckState,
+  type LastComposerSelection,
   type LlmProviderConfig,
   type MergedDeskConfig,
   type ProviderModeIcon,
   type ProviderModeOption,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
+  type RemainingQuotasSnapshot,
   type RouterAgentConfig,
   type RouterEvent,
   type RouterExecuteCommandResult,
@@ -103,6 +109,21 @@ import {
   resolveDirectClientSlashCommand,
   resolveSlashNewTarget,
 } from './composer-commands'
+import {
+  applyFileMentionSelection,
+  extractFileMentionTokens,
+  findActiveFileMention,
+  insertAtTrigger,
+  insertMultipleFileMentions,
+  removeFileMentionToken,
+  resolveFileMentionKeyAction,
+  toMentionPath,
+  type ParsedFileMentionToken,
+} from './composer-file-mentions'
+import {
+  ComposerFileMentionMenu,
+  ComposerMentionChips,
+} from './ComposerFileMentionMenu'
 
 export interface AgentPanelRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -123,7 +144,113 @@ export interface AgentPanelProps {
   onClose: () => void
 }
 
+export const COMPOSER_MIN_HEIGHT_PX = 64
+export const COMPOSER_MAX_HEIGHT_PX = 200
 const DRAFT_NEW_KEY = '__new__'
+const LAST_COMPOSER_SELECTION_STORAGE_KEY = 'sa.agent.lastComposerSelection'
+
+function readStoredComposerSelection(): LastComposerSelection | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(LAST_COMPOSER_SELECTION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<LastComposerSelection>
+    if (
+      (parsed.providerKind !== 'llm' && parsed.providerKind !== 'acp') ||
+      typeof parsed.providerId !== 'string' ||
+      !parsed.providerId.trim()
+    ) {
+      return null
+    }
+    return {
+      providerKind: parsed.providerKind,
+      providerId: parsed.providerId.trim(),
+      modelId: typeof parsed.modelId === 'string' ? parsed.modelId : '',
+      ...(typeof parsed.reasoningEffort === 'string' && parsed.reasoningEffort
+        ? { reasoningEffort: parsed.reasoningEffort }
+        : {}),
+      ...(typeof parsed.modeId === 'string' && parsed.modeId ? { modeId: parsed.modeId } : {}),
+      ...(typeof parsed.sessionId === 'string' && parsed.sessionId.trim()
+        ? { sessionId: parsed.sessionId.trim() }
+        : {}),
+      ...(typeof parsed.updatedAt === 'number' ? { updatedAt: parsed.updatedAt } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeStoredComposerSelection(sel: LastComposerSelection): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(LAST_COMPOSER_SELECTION_STORAGE_KEY, JSON.stringify(sel))
+  } catch {
+    // 忽略存储错误
+  }
+}
+
+export function resolveEnabledSavedComposerTarget(
+  saved: LastComposerSelection | null | undefined,
+  enabledLlms: readonly LlmProviderConfig[],
+  enabledAcps: readonly [string, AgentExternalRuntimeConfig][]
+): ComposerTarget | null {
+  if (!saved?.providerId) return null
+  if (saved.providerKind === 'llm') {
+    const matchedLlm = enabledLlms.find((p) => p.id === saved.providerId)
+    if (!matchedLlm) return null
+    return {
+      providerKind: 'llm',
+      providerId: matchedLlm.id,
+      modelId: saved.modelId || matchedLlm.model,
+    }
+  }
+  if (saved.providerKind === 'acp') {
+    if (!enabledAcps.some(([id]) => id === saved.providerId)) return null
+    return {
+      providerKind: 'acp',
+      providerId: saved.providerId,
+      modelId: saved.modelId || 'default',
+    }
+  }
+  return null
+}
+
+export function isUnboundEmptySession(
+  session: Pick<AgentSessionMeta, 'messageCount' | 'providerId' | 'runtimeId' | 'modelId'>
+): boolean {
+  if (session.messageCount > 0) return false
+  if (session.providerId) return false
+  if (session.modelId) return false
+  if (session.runtimeId && session.runtimeId !== 'builtin') return false
+  return true
+}
+
+export function resolveStartupSavedComposerOverride(params: {
+  saved: LastComposerSelection | null | undefined
+  preferred: AgentSessionMeta
+  enabledLlms: readonly LlmProviderConfig[]
+  enabledAcps: readonly [string, AgentExternalRuntimeConfig][]
+  defaultModeByRuntime?: Record<string, string>
+}): {
+  target: ComposerTarget
+  reasoningEffort: string
+  modeId: string
+} | null {
+  const { saved, preferred, enabledLlms, enabledAcps, defaultModeByRuntime } = params
+  if (!saved?.providerId) return null
+  if (preferred.sessionKind === 'router') return null
+  if (typeof saved.updatedAt !== 'number' || saved.updatedAt <= preferred.updatedAt) return null
+  const matchesSession = Boolean(saved.sessionId && saved.sessionId === preferred.id)
+  if (!matchesSession && !isUnboundEmptySession(preferred)) return null
+  const target = resolveEnabledSavedComposerTarget(saved, enabledLlms, enabledAcps)
+  if (!target) return null
+  const reasoningEffort = saved.reasoningEffort || 'default'
+  const modeId =
+    target.providerKind === 'acp'
+      ? (saved.modeId || defaultModeByRuntime?.[target.providerId] || '')
+      : ''
+  return { target, reasoningEffort, modeId }
+}
 
 function formatJson(value: unknown): string {
   if (typeof value === 'string') return value
@@ -419,23 +546,38 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
   const [activeProviderId, setActiveProviderId] = useState('')
   const [activeProviderModel, setActiveProviderModel] = useState('')
+  const initialStoredSelection = useMemo(
+    () => (initialComposerTarget ? null : readStoredComposerSelection()),
+    [initialComposerTarget]
+  )
   const [composerTarget, setComposerTarget] = useState<ComposerTarget>(
     () =>
-      initialComposerTarget ?? {
-        providerKind: 'llm',
-        providerId: '',
-        modelId: '',
-      }
+      initialComposerTarget ??
+      (initialStoredSelection
+        ? {
+            providerKind: initialStoredSelection.providerKind,
+            providerId: initialStoredSelection.providerId,
+            modelId: initialStoredSelection.modelId,
+          }
+        : {
+            providerKind: 'llm',
+            providerId: '',
+            modelId: '',
+          })
   )
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [composerFocused, setComposerFocused] = useState(false)
   const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false)
   const [policyPopoverOpen, setPolicyPopoverOpen] = useState(false)
-  const [reasoningEffort, setReasoningEffort] = useState<string>('default')
+  const [reasoningEffort, setReasoningEffort] = useState<string>(
+    () => initialStoredSelection?.reasoningEffort ?? 'default'
+  )
   const [providerDiscoveryByKey, setProviderDiscoveryByKey] = useState<
     Record<string, ProviderModelsResponse>
   >(() => (initialDiscoveryByKey ? { ...initialDiscoveryByKey } : {}))
-  const [acpModeId, setAcpModeId] = useState<string>('')
+  const [acpModeId, setAcpModeId] = useState<string>(() =>
+    initialStoredSelection?.providerKind === 'acp' ? (initialStoredSelection.modeId ?? '') : ''
+  )
   const [refreshingDiscovery, setRefreshingDiscovery] = useState(false)
   const [agentConfig, setAgentConfig] = useState<AgentConfig | null>(null)
   const [agentStatus, setAgentStatus] = useState<AgentStatusSummary>({
@@ -449,12 +591,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     Record<string, Record<string, string | number | boolean>>
   >({})
   const [sessionUsage, setSessionUsage] = useState<SessionUsageSummary | null>(null)
+  const [remainingQuotas, setRemainingQuotas] = useState<RemainingQuotasSnapshot | null>(null)
+  const [loadingQuotas, setLoadingQuotas] = useState(false)
   const [providerCommands, setProviderCommands] = useState<AgentSlashCommand[]>([])
   const [routerSkillCommands, setRouterSkillCommands] = useState<AgentSlashCommand[]>([])
   const [toolsRefreshTick, setToolsRefreshTick] = useState(0)
   const [cursorPos, setCursorPos] = useState(0)
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashActiveIdx, setSlashActiveIdx] = useState(0)
+  const [fileMentionDismissed, setFileMentionDismissed] = useState(false)
+  const [fileMentionActiveIdx, setFileMentionActiveIdx] = useState(0)
+  const [fileSuggestions, setFileSuggestions] = useState<AgentFileSuggestionEntry[]>([])
+  const [fileSuggestResolved, setFileSuggestResolved] = useState<{
+    query: string
+    cwd: string
+  } | null>(null)
+  const [fileSuggestLoading, setFileSuggestLoading] = useState(false)
+  const [fileSuggestError, setFileSuggestError] = useState<string | null>(null)
+  const [fileSuggestRootPath, setFileSuggestRootPath] = useState('')
+  const [fileSuggestRetryTick, setFileSuggestRetryTick] = useState(0)
   const [inlineNotice, setInlineNotice] = useState<string | null>(null)
   const [memories, setMemories] = useState<AgentMemoryEntry[]>([])
   const [memoryBannerOpen, setMemoryBannerOpen] = useState(false)
@@ -502,6 +657,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const reasoningPopoverRef = useRef<HTMLDivElement>(null)
   const policyPopoverRef = useRef<HTMLDivElement>(null)
   const slashMenuOpenRef = useRef(false)
+  const fileMentionMenuOpenRef = useRef(false)
+  const fileSuggestSeqRef = useRef(0)
+  const fileSuggestRootRef = useRef('')
+  const composerBoxRef = useRef<HTMLDivElement>(null)
   const scrollEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -576,7 +735,47 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const restored = draftTextBySessionRef.current.get(nextKey) ?? ''
     setInput(restored)
     setCursorPos(restored.length)
+    setSlashDismissed(false)
+    setFileMentionDismissed(false)
   }, [])
+
+  const persistComposerSelection = useCallback(
+    (sel: LastComposerSelection) => {
+      const normalized: LastComposerSelection = {
+        ...sel,
+        updatedAt: sel.updatedAt ?? Date.now(),
+      }
+      writeStoredComposerSelection(normalized)
+      void rpc
+        .invoke<AgentConfig>('agent.updateConfig', {
+          lastComposerSelection: normalized,
+          ...(normalized.reasoningEffort ? { defaultReasoningEffort: normalized.reasoningEffort } : {}),
+        })
+        .then((cfg) => {
+          if (cfg) setAgentConfig(cfg)
+        })
+        .catch(() => undefined)
+    },
+    [rpc]
+  )
+
+  const handleRefreshRemainingQuota = useCallback(async () => {
+    if (loadingQuotas) return
+    const target = composerTargetRef.current
+    const targetKey = target.providerId ? `${target.providerKind}:${target.providerId}` : undefined
+    setLoadingQuotas(true)
+    try {
+      const snap = await rpc
+        .invoke<RemainingQuotasSnapshot>('agent.getRemainingQuotas', {
+          refresh: true,
+          ...(targetKey ? { providerKey: targetKey } : {}),
+        })
+        .catch(() => null)
+      if (snap) setRemainingQuotas(snap)
+    } finally {
+      setLoadingQuotas(false)
+    }
+  }, [rpc, loadingQuotas])
 
   const loadSession = useCallback(
     async (sessionId: string) => {
@@ -592,8 +791,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       ])
       if (seq !== loadSessionSeqRef.current) return
       if (detail) {
-        userChangedTargetForSessionRef.current = false
-        if (detail.id !== activeSessionIdRef.current) {
+        const isSameSession = detail.id === activeSessionIdRef.current
+        const preserveUserSelection = isSameSession && userChangedTargetForSessionRef.current
+        if (!isSameSession) {
+          userChangedTargetForSessionRef.current = false
           switchDraftForSession(detail.id)
           setPendingUserMessage(null)
         }
@@ -628,57 +829,81 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           }
           return cur
         })
-        const lastSameRuntimeModel = [...detail.messages]
-          .reverse()
-          .find(
-            (m) =>
-              m.role === 'assistant' &&
-              m.model &&
-              (m.runtimeId
-                ? m.runtimeId === detail.runtimeId
-                : detail.runtimeId === 'builtin')
-          )?.model
-        if (detail.providerKind === 'acp' && detail.providerId) {
-          userSelectedTargetRef.current = true
-          setComposerTarget({
-            providerKind: 'acp',
-            providerId: detail.providerId,
-            modelId: detail.modelId || lastSameRuntimeModel || 'default',
-          })
-          if (detail.reasoningEffort && detail.reasoningEffort !== 'default') {
-            setReasoningEffort(detail.reasoningEffort)
+        if (!preserveUserSelection) {
+          const lastSameRuntimeModel = [...detail.messages]
+            .reverse()
+            .find(
+              (m) =>
+                m.role === 'assistant' &&
+                m.model &&
+                (m.runtimeId
+                  ? m.runtimeId === detail.runtimeId
+                  : detail.runtimeId === 'builtin')
+            )?.model
+          const defaultEffort =
+            agentConfigRef.current?.lastComposerSelection?.reasoningEffort ??
+            agentConfigRef.current?.defaultReasoningEffort ??
+            'default'
+          if (detail.providerKind === 'acp' && detail.providerId) {
+            userSelectedTargetRef.current = true
+            setComposerTarget({
+              providerKind: 'acp',
+              providerId: detail.providerId,
+              modelId: detail.modelId || lastSameRuntimeModel || 'default',
+            })
+            const nextEffort = detail.reasoningEffort || defaultEffort
+            reasoningEffortRef.current = nextEffort
+            setReasoningEffort(nextEffort)
+            const nextMode =
+              detail.modeId ||
+              agentConfigRef.current?.defaultModeByRuntime?.[detail.providerId] ||
+              ''
+            acpModeIdRef.current = nextMode
+            setAcpModeId(nextMode)
+          } else if (detail.providerKind === 'llm' && detail.providerId) {
+            userSelectedTargetRef.current = true
+            setComposerTarget({
+              providerKind: 'llm',
+              providerId: detail.providerId,
+              modelId: detail.modelId || lastSameRuntimeModel || activeProviderModelRef.current,
+            })
+            const nextEffort = detail.reasoningEffort || defaultEffort
+            reasoningEffortRef.current = nextEffort
+            setReasoningEffort(nextEffort)
+            acpModeIdRef.current = ''
+            setAcpModeId('')
+          } else if (detail.runtimeId && detail.runtimeId !== 'builtin') {
+            userSelectedTargetRef.current = true
+            setComposerTarget({
+              providerKind: 'acp',
+              providerId: detail.runtimeId,
+              modelId: detail.modelId || lastSameRuntimeModel || 'default',
+            })
+            const nextEffort = detail.reasoningEffort || defaultEffort
+            reasoningEffortRef.current = nextEffort
+            setReasoningEffort(nextEffort)
+            const nextMode =
+              detail.modeId ||
+              agentConfigRef.current?.defaultModeByRuntime?.[detail.runtimeId] ||
+              ''
+            acpModeIdRef.current = nextMode
+            setAcpModeId(nextMode)
+          } else {
+            setComposerTarget((prev) =>
+              prev.providerKind === 'llm'
+                ? { ...prev, modelId: detail.modelId || lastSameRuntimeModel || prev.modelId }
+                : {
+                    providerKind: 'llm',
+                    providerId: activeProviderIdRef.current,
+                    modelId: detail.modelId || lastSameRuntimeModel || activeProviderModelRef.current,
+                  }
+            )
+            const nextEffort = detail.reasoningEffort || defaultEffort
+            reasoningEffortRef.current = nextEffort
+            setReasoningEffort(nextEffort)
+            acpModeIdRef.current = ''
+            setAcpModeId('')
           }
-          setAcpModeId(detail.modeId ?? '')
-        } else if (detail.providerKind === 'llm' && detail.providerId) {
-          userSelectedTargetRef.current = true
-          setComposerTarget({
-            providerKind: 'llm',
-            providerId: detail.providerId,
-            modelId: detail.modelId || lastSameRuntimeModel || activeProviderModelRef.current,
-          })
-          if (detail.reasoningEffort && detail.reasoningEffort !== 'default') {
-            setReasoningEffort(detail.reasoningEffort)
-          }
-          setAcpModeId('')
-        } else if (detail.runtimeId && detail.runtimeId !== 'builtin') {
-          userSelectedTargetRef.current = true
-          setComposerTarget({
-            providerKind: 'acp',
-            providerId: detail.runtimeId,
-            modelId: detail.modelId || lastSameRuntimeModel || 'default',
-          })
-          setAcpModeId(detail.modeId ?? '')
-        } else {
-          setComposerTarget((prev) =>
-            prev.providerKind === 'llm'
-              ? { ...prev, modelId: detail.modelId || lastSameRuntimeModel || prev.modelId }
-              : {
-                  providerKind: 'llm',
-                  providerId: activeProviderIdRef.current,
-                  modelId: detail.modelId || lastSameRuntimeModel || activeProviderModelRef.current,
-                }
-          )
-          setAcpModeId('')
         }
       }
     },
@@ -707,9 +932,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
     if (cfg) {
       setAgentConfig(cfg)
-      if (!reasoningInitializedRef.current && cfg.defaultReasoningEffort) {
+      agentConfigRef.current = cfg
+      if (!reasoningInitializedRef.current) {
         reasoningInitializedRef.current = true
-        setReasoningEffort(cfg.defaultReasoningEffort)
+        const restoredEffort =
+          cfg.lastComposerSelection?.reasoningEffort ||
+          cfg.defaultReasoningEffort ||
+          'default'
+        reasoningEffortRef.current = restoredEffort
+        setReasoningEffort(restoredEffort)
       }
     }
 
@@ -725,6 +956,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         return a.localeCompare(b)
       })
     const pickFallbackTarget = (): ComposerTarget => {
+      const savedTarget = resolveEnabledSavedComposerTarget(
+        cfg?.lastComposerSelection,
+        enabledLlms,
+        enabledAcps
+      )
+      if (savedTarget) return savedTarget
       if (activeProv && activeProv.enabled !== false) {
         return { providerKind: 'llm', providerId: activeProv.id, modelId: activeProv.model }
       }
@@ -754,12 +991,26 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setComposerTarget(cfg.agents.searchAgent)
       setReasoningEffort(cfg.agents.searchAgent.reasoningEffort ?? 'default')
     } else if (!userSelectedTargetRef.current || !isCurEnabled) {
-      setComposerTarget(pickFallbackTarget())
+      const fallback = pickFallbackTarget()
+      setComposerTarget(fallback)
+      if (fallback.providerKind === 'acp' && !acpModeIdRef.current) {
+        const nextMode =
+          cfg?.defaultModeByRuntime?.[fallback.providerId] ||
+          (cfg?.lastComposerSelection?.providerKind === 'acp' &&
+          cfg.lastComposerSelection.providerId === fallback.providerId
+            ? (cfg.lastComposerSelection.modeId ?? '')
+            : '')
+        if (nextMode) {
+          acpModeIdRef.current = nextMode
+          setAcpModeId(nextMode)
+        }
+      }
     }
     if (st) setAgentStatus(st)
     if (Array.isArray(aprs)) setPendingApprovals(aprs)
     if (Array.isArray(qs)) setPendingQuestions(qs)
     if (Array.isArray(mems)) setMemories(mems)
+    return { enabledLlms, enabledAcps }
   }, [rpc, isSearchRoleSession])
 
   const refreshRouters = useCallback(async () => {
@@ -770,7 +1021,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   useEffect(() => {
     let cancelled = false
     void (async () => {
-      const [list] = await Promise.all([refreshSessions(), refreshMeta(), refreshRouters()])
+      const [list, meta] = await Promise.all([
+        refreshSessions(),
+        refreshMeta(),
+        refreshRouters(),
+        rpc
+          .invoke<RemainingQuotasSnapshot>('agent.getRemainingQuotas', { cacheOnly: true })
+          .then((snap) => {
+            if (!cancelled && snap) setRemainingQuotas(snap)
+          })
+          .catch(() => undefined),
+      ])
       if (cancelled) return
       const skipAutoSelect =
         initialContext?.role === 'search' && Boolean(initialContext.autoSend)
@@ -778,13 +1039,33 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         const preferred =
           list.find((s) => !s.archived && s.sessionKind !== 'router') ??
           list.find((s) => !s.archived)
-        if (preferred) await loadSession(preferred.id)
+        if (preferred) {
+          await loadSession(preferred.id)
+          if (cancelled) return
+          const override = resolveStartupSavedComposerOverride({
+            saved: agentConfigRef.current?.lastComposerSelection,
+            preferred,
+            enabledLlms: meta.enabledLlms,
+            enabledAcps: meta.enabledAcps,
+            defaultModeByRuntime: agentConfigRef.current?.defaultModeByRuntime,
+          })
+          if (override) {
+            userChangedTargetForSessionRef.current = true
+            userSelectedTargetRef.current = true
+            composerTargetRef.current = override.target
+            setComposerTarget(override.target)
+            reasoningEffortRef.current = override.reasoningEffort
+            setReasoningEffort(override.reasoningEffort)
+            acpModeIdRef.current = override.modeId
+            setAcpModeId(override.modeId)
+          }
+        }
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [refreshSessions, refreshMeta, refreshRouters, loadSession, initialContext?.role, initialContext?.autoSend])
+  }, [rpc, refreshSessions, refreshMeta, refreshRouters, loadSession, initialContext?.role, initialContext?.autoSend])
 
   useEffect(() => {
     const unsubs = [
@@ -846,6 +1127,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         if (summary && summary.sessionId === activeSessionIdRef.current) {
           setSessionUsage(summary)
         }
+      }),
+      rpc.on<RemainingQuotasSnapshot>('agent:quotas-updated', (snap) => {
+        if (snap) setRemainingQuotas(snap)
       }),
       rpc.on<{ runtimeId?: string; commands?: AgentSlashCommand[] }>(
         'agent:commands-updated',
@@ -1041,6 +1325,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (!clean) return
       setErrorBanner(null)
       setSlashDismissed(false)
+      setFileMentionDismissed(false)
 
       const clientCmd = resolveDirectClientSlashCommand(clean)
       if (clientCmd) {
@@ -1115,6 +1400,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             composerTargetRef.current.providerKind === 'acp'
               ? composerTargetRef.current.providerId
               : 'builtin'
+          const createModeId =
+            composerTargetRef.current.providerKind === 'acp'
+              ? (acpModeIdRef.current ||
+                agentConfigRef.current?.defaultModeByRuntime?.[runtimeId] ||
+                undefined)
+              : undefined
+          const createEffort =
+            reasoningEffortRef.current && reasoningEffortRef.current !== 'default'
+              ? reasoningEffortRef.current
+              : undefined
           const created = await rpc
             .invoke<AgentSessionDetail>('agent.createSession', {
               runtimeId,
@@ -1126,9 +1421,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               ...(composerTargetRef.current.modelId
                 ? { modelId: composerTargetRef.current.modelId }
                 : {}),
-              ...(composerTargetRef.current.providerKind === 'acp' && acpModeIdRef.current
-                ? { modeId: acpModeIdRef.current }
-                : {}),
+              ...(createEffort ? { reasoningEffort: createEffort } : {}),
+              ...(createModeId ? { modeId: createModeId } : {}),
               ...(newTarget.workspaceId ? { workspaceId: newTarget.workspaceId } : {}),
             })
             .catch(() => null)
@@ -1321,6 +1615,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             ? activeSessionRef.current.id
             : undefined
       } else if (!targetSessionId) {
+        const createModeId =
+          target.providerKind === 'acp'
+            ? (acpModeIdRef.current ||
+              agentConfigRef.current?.defaultModeByRuntime?.[target.providerId] ||
+              undefined)
+            : undefined
+        const createEffort =
+          reasoningEffortRef.current && reasoningEffortRef.current !== 'default'
+            ? reasoningEffortRef.current
+            : undefined
         const created = await rpc
           .invoke<AgentSessionDetail>('agent.createSession', {
             runtimeId: useSearchRole ? 'builtin' : sessionRuntimeId,
@@ -1332,9 +1636,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       ? target.providerId
                       : target.providerId || undefined,
                   ...(target.modelId ? { modelId: target.modelId } : {}),
-                  ...(target.providerKind === 'acp' && acpModeIdRef.current
-                    ? { modeId: acpModeIdRef.current }
-                    : {}),
+                  ...(createEffort ? { reasoningEffort: createEffort } : {}),
+                  ...(createModeId ? { modeId: createModeId } : {}),
                 }
               : {}),
           })
@@ -1380,7 +1683,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (
         activeEffOpts.length > 0 &&
         chosenEffort !== undefined &&
-        chosenEffort !== 'default' &&
         activeEffOpts.some((o) => o.id === chosenEffort)
       ) {
         payload.reasoningEffort = chosenEffort
@@ -1405,6 +1707,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         if (target.modelId) payload.model = target.modelId
       }
 
+      userChangedTargetForSessionRef.current = false
       try {
         const res = await rpc.invoke<{
           sessionId: string
@@ -1495,15 +1798,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const el = textareaRef.current
     if (!el) return
     if (el.value.length === 0) {
-      el.style.height = '44px'
+      el.style.height = `${COMPOSER_MIN_HEIGHT_PX}px`
       el.style.overflowY = 'hidden'
       return
     }
     if (el.clientWidth === 0) return
     el.style.height = 'auto'
-    const nextHeight = Math.min(160, Math.max(44, el.scrollHeight))
+    const nextHeight = Math.min(
+      COMPOSER_MAX_HEIGHT_PX,
+      Math.max(COMPOSER_MIN_HEIGHT_PX, el.scrollHeight)
+    )
     el.style.height = `${nextHeight}px`
-    el.style.overflowY = el.scrollHeight > 160 ? 'auto' : 'hidden'
+    el.style.overflowY = el.scrollHeight > COMPOSER_MAX_HEIGHT_PX ? 'auto' : 'hidden'
   }, [])
 
   useLayoutEffect(() => {
@@ -1560,6 +1866,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setSlashDismissed(true)
         return
       }
+      if (fileMentionMenuOpenRef.current) {
+        e.preventDefault()
+        setFileMentionDismissed(true)
+        return
+      }
       if (modelPickerOpen) return
       if (isHome) return
       e.preventDefault()
@@ -1582,13 +1893,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       userOverrodeSearchRoleRef.current = true
       userSelectedTargetRef.current = true
       userChangedTargetForSessionRef.current = true
+      const nextMode =
+        next.providerKind === 'acp'
+          ? (agentConfigRef.current?.defaultModeByRuntime?.[next.providerId] ?? '')
+          : ''
       if (
         next.providerKind !== composerTargetRef.current.providerKind ||
         next.providerId !== composerTargetRef.current.providerId
       ) {
-        setAcpModeId('')
+        acpModeIdRef.current = nextMode
+        setAcpModeId(nextMode)
       }
+      composerTargetRef.current = next
       setComposerTarget(next)
+      const effectiveMode =
+        next.providerKind === 'acp'
+          ? (acpModeIdRef.current || nextMode || undefined)
+          : undefined
+      persistComposerSelection({
+        providerKind: next.providerKind,
+        providerId: next.providerId,
+        modelId: next.modelId,
+        reasoningEffort: reasoningEffortRef.current,
+        ...(effectiveMode ? { modeId: effectiveMode } : {}),
+        ...(activeSessionIdRef.current ? { sessionId: activeSessionIdRef.current } : {}),
+        updatedAt: Date.now(),
+      })
       if (next.providerKind === 'llm' && next.providerId !== activeProviderIdRef.current) {
         setActiveProviderId(next.providerId)
         const matched = providers.find((p) => p.id === next.providerId)
@@ -1596,7 +1926,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         void rpc.invoke('llm.setActiveProvider', next.providerId).then(() => refreshMeta())
       }
     },
-    [rpc, providers, refreshMeta]
+    [rpc, providers, refreshMeta, persistComposerSelection]
   )
 
   const handleModelsLoaded = useCallback(
@@ -1660,7 +1990,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     agentConfig?.defaultModeByRuntime,
     activeAcpDiscovery?.currentMode,
   ])
-  acpModeIdRef.current = effectiveAcpModeId
+  acpModeIdRef.current =
+    effectiveAcpModeId ||
+    acpModeId ||
+    (isAcpComposer ? (agentConfig?.defaultModeByRuntime?.[composerTarget.providerId] ?? '') : '')
 
   const providerDiscoveryByKeyRef = useRef(providerDiscoveryByKey)
   providerDiscoveryByKeyRef.current = providerDiscoveryByKey
@@ -1694,10 +2027,44 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           if (res.error) showNotice(res.error)
           return
         }
+        const finalMode = res?.currentMode ?? modeId
+        acpModeIdRef.current = finalMode
+        setAcpModeId(finalMode)
+        const selectionSessionId = matchedSessionId ?? activeSessionIdRef.current ?? undefined
+        setAgentConfig((prev) =>
+          prev
+            ? {
+                ...prev,
+                defaultModeByRuntime: {
+                  ...(prev.defaultModeByRuntime ?? {}),
+                  [target.providerId]: finalMode,
+                },
+                lastComposerSelection:
+                  prev.lastComposerSelection?.providerKind === 'acp' &&
+                  prev.lastComposerSelection.providerId === target.providerId
+                    ? {
+                        ...prev.lastComposerSelection,
+                        modeId: finalMode,
+                        ...(selectionSessionId ? { sessionId: selectionSessionId } : {}),
+                        updatedAt: Date.now(),
+                      }
+                    : prev.lastComposerSelection,
+              }
+            : prev
+        )
+        writeStoredComposerSelection({
+          providerKind: target.providerKind,
+          providerId: target.providerId,
+          modelId: target.modelId,
+          reasoningEffort: reasoningEffortRef.current,
+          modeId: finalMode,
+          ...(selectionSessionId ? { sessionId: selectionSessionId } : {}),
+          updatedAt: Date.now(),
+        })
         if (opts?.announce) {
           showNotice(
             l('已切换模式为：{label}', 'Switched mode to: {label}', {
-              label: matched?.label ?? modeId,
+              label: matched?.label ?? finalMode,
             })
           )
         }
@@ -1898,21 +2265,210 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       ),
     [routerSkillCommands, providerCommands]
   )
-  const slashQuery = useMemo(
-    () => detectSlashCommandQuery(input, cursorPos),
+  const activeWorkspaceRootPath = activeSession?.workspaceId
+    ? workspaces.find((w) => w.id === activeSession.workspaceId)?.rootPath?.trim() ?? ''
+    : ''
+  const fileSearchCwd =
+    activeWorkspaceRootPath ||
+    (composerTarget.providerKind === 'acp'
+      ? agentConfig?.externalRuntimes?.[composerTarget.providerId]?.cwd?.trim() || ''
+      : '')
+  const parsedFileMentions = useMemo(() => extractFileMentionTokens(input), [input])
+  const activeFileMention = useMemo(
+    () => findActiveFileMention(input, cursorPos),
     [input, cursorPos]
+  )
+  const slashQuery = useMemo(
+    () => (activeFileMention ? null : detectSlashCommandQuery(input, cursorPos)),
+    [input, cursorPos, activeFileMention]
   )
   const filteredSlashCommands = useMemo(
     () => (slashQuery ? filterSlashCommands(availableSlashCommands, slashQuery.query) : []),
     [slashQuery, availableSlashCommands]
   )
-  const slashMenuOpen = Boolean(slashQuery && !slashDismissed && filteredSlashCommands.length > 0)
+  const fileMentionMenuOpen = Boolean(
+    activeFileMention && !fileMentionDismissed && !activeSession?.archived
+  )
+  const slashMenuOpen = Boolean(
+    !fileMentionMenuOpen && slashQuery && !slashDismissed && filteredSlashCommands.length > 0
+  )
   slashMenuOpenRef.current = slashMenuOpen
+  fileMentionMenuOpenRef.current = fileMentionMenuOpen
   const showComposerShortcutHint = !composerFocused && !activeSession?.archived
 
   useEffect(() => {
     setSlashActiveIdx(0)
   }, [slashQuery?.query])
+
+  useEffect(() => {
+    setFileMentionActiveIdx(0)
+  }, [activeFileMention?.query, fileSearchCwd])
+
+  useEffect(() => {
+    if (!fileMentionMenuOpen && !slashMenuOpen) return
+    const onMouseDown = (e: MouseEvent) => {
+      if (composerBoxRef.current && !composerBoxRef.current.contains(e.target as Node)) {
+        setFileMentionDismissed(true)
+        setSlashDismissed(true)
+      }
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    return () => document.removeEventListener('mousedown', onMouseDown)
+  }, [fileMentionMenuOpen, slashMenuOpen])
+
+  const fileMentionQueryText = activeFileMention?.query ?? ''
+  const fileSuggestIsStale =
+    fileMentionMenuOpen &&
+    (fileSuggestResolved === null ||
+      fileSuggestResolved.query !== fileMentionQueryText ||
+      fileSuggestResolved.cwd !== fileSearchCwd)
+  const effectiveFileSuggestLoading =
+    fileMentionMenuOpen && (fileSuggestLoading || fileSuggestIsStale)
+  const visibleFileSuggestions = fileSuggestIsStale ? [] : fileSuggestions
+
+  useEffect(() => {
+    if (!fileMentionMenuOpen) {
+      setFileSuggestLoading(false)
+      setFileSuggestResolved(null)
+      return
+    }
+    if (fileSuggestRootRef.current !== fileSearchCwd) {
+      fileSuggestRootRef.current = fileSearchCwd
+      setFileSuggestions([])
+      setFileSuggestResolved(null)
+      setFileSuggestRootPath(fileSearchCwd)
+    }
+    const seq = ++fileSuggestSeqRef.current
+    setFileSuggestLoading(true)
+    setFileSuggestError(null)
+    let cancelled = false
+    const delayMs = fileMentionQueryText === '' ? 0 : 120
+    const timer = setTimeout(() => {
+      void rpc
+        .invoke<AgentFileSuggestionsResponse>('agent.suggestFiles', {
+          cwd: fileSearchCwd || undefined,
+          sessionId: activeSessionId ?? undefined,
+          query: fileMentionQueryText,
+          limit: 50,
+          includeFiles: true,
+          includeDirectories: true,
+        })
+        .then((res) => {
+          if (cancelled || seq !== fileSuggestSeqRef.current) return
+          const entries = Array.isArray(res?.entries) ? res.entries : []
+          setFileSuggestions(entries)
+          setFileSuggestResolved({ query: fileMentionQueryText, cwd: fileSearchCwd })
+          setFileSuggestRootPath(res?.rootPath ?? fileSearchCwd)
+          setFileSuggestError(res?.error ?? null)
+          setFileMentionActiveIdx((idx) =>
+            entries.length === 0 ? 0 : Math.min(idx, entries.length - 1)
+          )
+          setFileSuggestLoading(false)
+        })
+        .catch((err) => {
+          if (cancelled || seq !== fileSuggestSeqRef.current) return
+          setFileSuggestions([])
+          setFileSuggestResolved({ query: fileMentionQueryText, cwd: fileSearchCwd })
+          setFileSuggestError(err instanceof Error ? err.message : String(err))
+          setFileSuggestLoading(false)
+        })
+    }, delayMs)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [rpc, fileMentionMenuOpen, fileMentionQueryText, fileSearchCwd, activeSessionId, fileSuggestRetryTick])
+
+  const handleSelectFileMention = useCallback(
+    (entry: AgentFileSuggestionEntry) => {
+      const liveText = inputRef.current
+      const liveCursor = textareaRef.current?.selectionStart ?? cursorPos
+      const liveMention = findActiveFileMention(liveText, liveCursor) ?? activeFileMention
+      if (!liveMention) return
+      const next = applyFileMentionSelection(liveText, liveMention, entry.path)
+      setInput(next.text)
+      setCursorPos(next.cursorPos)
+      setFileMentionDismissed(false)
+      requestAnimationFrame(() => {
+        const el = textareaRef.current
+        if (!el) return
+        el.focus()
+        try {
+          el.setSelectionRange(next.cursorPos, next.cursorPos)
+        } catch {
+          // ignore
+        }
+      })
+    },
+    [cursorPos, activeFileMention]
+  )
+
+  const handleBrowseLocalFiles = useCallback(async () => {
+    const picked = await rpc
+      .invoke<string[]>('agent.pickFiles', fileSearchCwd || undefined)
+      .catch(() => [])
+    if (!Array.isArray(picked) || picked.length === 0) return
+    const mentionPaths = picked
+      .map((p) => toMentionPath(p, fileSearchCwd))
+      .filter((p) => p.length > 0)
+    if (mentionPaths.length === 0) return
+    const liveText = inputRef.current
+    const liveCursor = textareaRef.current?.selectionStart ?? cursorPos
+    const liveMention = findActiveFileMention(liveText, liveCursor)
+    const next = insertMultipleFileMentions(liveText, liveMention, liveCursor, mentionPaths)
+    setInput(next.text)
+    setCursorPos(next.cursorPos)
+    setFileMentionDismissed(false)
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      try {
+        el.setSelectionRange(next.cursorPos, next.cursorPos)
+      } catch {
+        // ignore
+      }
+    })
+  }, [rpc, fileSearchCwd, cursorPos])
+
+  const handleTriggerAtButton = useCallback(() => {
+    if (activeSessionRef.current?.archived) return
+    const liveText = inputRef.current
+    const liveCursor = textareaRef.current?.selectionStart ?? cursorPos
+    const next = insertAtTrigger(liveText, liveCursor)
+    setInput(next.text)
+    setCursorPos(next.cursorPos)
+    setSlashDismissed(true)
+    setFileMentionDismissed(false)
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      try {
+        el.setSelectionRange(next.cursorPos, next.cursorPos)
+      } catch {
+        // ignore
+      }
+    })
+  }, [cursorPos])
+
+  const handleRemoveFileMentionChip = useCallback((token: ParsedFileMentionToken) => {
+    const liveText = inputRef.current
+    const nextText = removeFileMentionToken(liveText, token)
+    const nextCursor = Math.min(token.start, nextText.length)
+    setInput(nextText)
+    setCursorPos(nextCursor)
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      try {
+        el.setSelectionRange(nextCursor, nextCursor)
+      } catch {
+        // ignore
+      }
+    })
+  }, [])
 
   const handleApplySlashCommand = useCallback(
     (cmd: AgentSlashCommand) => {
@@ -2074,6 +2630,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setReasoningPopoverOpen(false)
           setPolicyPopoverOpen(false)
           setSlashDismissed(true)
+          setFileMentionDismissed(true)
         }
         const orderedSessionIds = switcherStateRef.current.open
           ? switcherStateRef.current.sessionIds
@@ -2184,6 +2741,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       (runtimeId === 'builtin'
         ? composerTarget.providerKind === 'llm'
         : composerTarget.providerKind === 'acp' && composerTarget.providerId === runtimeId)
+    const createModeId =
+      runtimeId !== 'builtin' && matchComposer
+        ? (acpModeIdRef.current ||
+          agentConfigRef.current?.defaultModeByRuntime?.[runtimeId] ||
+          undefined)
+        : undefined
+    const createEffort =
+      matchComposer && reasoningEffortRef.current && reasoningEffortRef.current !== 'default'
+        ? reasoningEffortRef.current
+        : undefined
     const created = await rpc
       .invoke<AgentSessionDetail>('agent.createSession', {
         runtimeId,
@@ -2194,9 +2761,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             : {}
           : { providerId: runtimeId }),
         ...(matchComposer && composerTarget.modelId ? { modelId: composerTarget.modelId } : {}),
-        ...(matchComposer && runtimeId !== 'builtin' && acpModeIdRef.current
-          ? { modeId: acpModeIdRef.current }
-          : {}),
+        ...(createEffort ? { reasoningEffort: createEffort } : {}),
+        ...(createModeId ? { modeId: createModeId } : {}),
         ...(workspaceId ? { workspaceId } : {}),
       })
       .catch(() => null)
@@ -2793,7 +3359,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       </span>
                     </div>
                     <pre
-                      className="desk-chat-selectable select-text p-2 rounded font-mono text-[10.5px] overflow-x-auto max-h-24 m-0"
+                      className="desk-chat-selectable select-text p-2 rounded font-mono text-[10.5px] overflow-auto max-h-28 m-0"
                       style={{ background: 'var(--desk-bg-control)' }}
                     >
                       {previewText}
@@ -2933,7 +3499,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           )}
 
           {/* Paseo 风格的统一输入框 */}
-          <div className="px-4 pb-3 pt-2 shrink-0">
+          <div className="px-4 pb-6 pt-1.5 shrink-0">
             <div className="w-full max-w-[880px] mx-auto">
               {queuedMessages.length > 0 && (
                 <div
@@ -3041,6 +3607,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 </div>
               )}
               <div
+                ref={composerBoxRef}
                 className="relative rounded-xl border transition-colors"
                 style={{
                   background: 'var(--desk-bg-control)',
@@ -3049,7 +3616,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     modelPickerOpen ||
                     (hasReasoningOptions && reasoningPopoverOpen) ||
                     policyPopoverOpen ||
-                    slashMenuOpen
+                    slashMenuOpen ||
+                    fileMentionMenuOpen
                       ? 'var(--desk-border-active)'
                       : 'var(--desk-separator)',
                 }}
@@ -3065,7 +3633,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   aria-label={l('按 Ctrl+L 快速聚焦输入框', 'Press Ctrl+L to focus input')}
                   title={l('按 Ctrl+L 快速聚焦输入框', 'Press Ctrl+L to focus input')}
                   data-composer-shortcut-hint="ctrl-l"
-                  className="absolute top-2 right-2.5 z-10 inline-flex items-center px-1.5 py-0.5 rounded-md border font-mono text-[10.5px] leading-none select-none cursor-pointer transition-opacity opacity-70 hover:opacity-100"
+                  className="absolute top-2.5 right-3 z-10 inline-flex items-center px-1.5 py-0.5 rounded-md border font-mono text-[10.5px] leading-none select-none cursor-pointer transition-opacity opacity-70 hover:opacity-100"
                   style={{
                     background: 'var(--desk-bg-surface)',
                     borderColor: 'var(--desk-separator)',
@@ -3075,6 +3643,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   Ctrl+L
                 </button>
               )}
+              <ComposerFileMentionMenu
+                open={fileMentionMenuOpen}
+                query={fileMentionQueryText}
+                entries={visibleFileSuggestions}
+                activeIndex={fileMentionActiveIdx}
+                loading={effectiveFileSuggestLoading}
+                error={fileSuggestIsStale ? null : fileSuggestError}
+                rootPath={fileSuggestRootPath || fileSearchCwd}
+                isWorkspaceScoped={Boolean(fileSearchCwd)}
+                workspaceName={activeWorkspace?.name}
+                onHoverIndex={setFileMentionActiveIdx}
+                onSelectEntry={handleSelectFileMention}
+                onBrowseLocalFiles={() => void handleBrowseLocalFiles()}
+                onRetry={() => setFileSuggestRetryTick((t) => t + 1)}
+              />
+
               {slashMenuOpen && (
                 <div
                   role="listbox"
@@ -3135,6 +3719,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 </div>
               )}
 
+              <ComposerMentionChips
+                tokens={parsedFileMentions}
+                disabled={Boolean(activeSession?.archived)}
+                onRemove={handleRemoveFileMentionChip}
+              />
+
               <textarea
                 ref={textareaRef}
                 value={input}
@@ -3142,6 +3732,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   setInput(e.target.value)
                   setCursorPos(e.target.selectionStart ?? e.target.value.length)
                   setSlashDismissed(false)
+                  setFileMentionDismissed(false)
+                }}
+                onSelect={(e) => {
+                  setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
                 }}
                 onClick={(e) => {
                   setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
@@ -3158,6 +3752,45 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   setComposerFocused(false)
                 }}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                    return
+                  }
+                  if (fileMentionMenuOpen) {
+                    const action = resolveFileMentionKeyAction({
+                      menuOpen: fileMentionMenuOpen,
+                      query: fileMentionQueryText,
+                      cwd: fileSearchCwd,
+                      resolvedQuery: fileSuggestResolved?.query ?? null,
+                      resolvedCwd: fileSuggestResolved?.cwd ?? null,
+                      loading: fileSuggestLoading,
+                      entries: visibleFileSuggestions,
+                      activeIndex: fileMentionActiveIdx,
+                      key: e.key,
+                      shiftKey: e.shiftKey,
+                      ctrlKey: e.ctrlKey,
+                      metaKey: e.metaKey,
+                      altKey: e.altKey,
+                    })
+                    if (action.type === 'dismiss') {
+                      e.preventDefault()
+                      setFileMentionDismissed(true)
+                      return
+                    }
+                    if (action.type === 'prevent-only') {
+                      e.preventDefault()
+                      return
+                    }
+                    if (action.type === 'move') {
+                      e.preventDefault()
+                      setFileMentionActiveIdx(action.nextIndex)
+                      return
+                    }
+                    if (action.type === 'select') {
+                      e.preventDefault()
+                      handleSelectFileMention(action.entry)
+                      return
+                    }
+                  }
                   if (slashMenuOpen) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault()
@@ -3192,6 +3825,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   }
                   if (
                     !slashMenuOpen &&
+                    !fileMentionMenuOpen &&
                     e.key === 'Tab' &&
                     e.shiftKey &&
                     !e.ctrlKey &&
@@ -3235,7 +3869,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     }
                     return
                   }
-                  if (!slashMenuOpen && e.key === 'ArrowUp' && input === '') {
+                  if (!slashMenuOpen && !fileMentionMenuOpen && e.key === 'ArrowUp' && input === '') {
                     const lastUser = [...(activeSessionRef.current?.messages ?? [])]
                       .reverse()
                       .find((m) => m.role === 'user' && m.content.trim())
@@ -3259,22 +3893,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         '已归档会话（只读预览），恢复后可继续对话...',
                         'Archived session (read-only preview). Restore to continue...'
                       )
-                    : l('输入指令，或键入 / 查看可用命令...', 'Type a message, or / for commands...')
+                    : l(
+                        '输入指令，键入 @ 引用文件，或 / 查看可用命令...',
+                        'Type a message, @ to mention files, or / for commands...'
+                      )
                 }
-                className={`w-full bg-transparent border-0 outline-none resize-none leading-relaxed pl-3.5 pt-3 pb-1 ${
-                  showComposerShortcutHint ? 'pr-16' : 'pr-3.5'
+                className={`w-full bg-transparent border-0 outline-none resize-none leading-relaxed pl-4 pt-3.5 pb-1.5 ${
+                  showComposerShortcutHint ? 'pr-16' : 'pr-4'
                 } disabled:opacity-55 disabled:cursor-not-allowed`}
                 style={{
-                  fontSize: 'var(--desk-fs-base)',
+                  fontSize: 'var(--desk-fs-lg)',
                   color: 'var(--desk-text-primary)',
-                  height: '44px',
-                  minHeight: '44px',
-                  maxHeight: '160px',
+                  height: `${COMPOSER_MIN_HEIGHT_PX}px`,
+                  minHeight: `${COMPOSER_MIN_HEIGHT_PX}px`,
+                  maxHeight: `${COMPOSER_MAX_HEIGHT_PX}px`,
                   overflowY: 'hidden',
                 }}
               />
 
-              <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
+              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1.5">
                 <div className="flex items-center gap-1 min-w-0">
                   <ComposerModelPicker
                     rpc={rpc}
@@ -3371,7 +4008,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 type="button"
                                 onClick={() => {
                                   setReasoningPopoverOpen(false)
+                                  reasoningInitializedRef.current = true
+                                  reasoningEffortRef.current = opt.id
                                   setReasoningEffort(opt.id)
+                                  userChangedTargetForSessionRef.current = true
                                   const searchBinding = isSearchRoleSession()
                                     ? agentConfig?.agents?.searchAgent
                                     : undefined
@@ -3383,12 +4023,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         },
                                       })
                                       .then((cfg) => cfg && setAgentConfig(cfg))
-                                  } else if (REASONING_EFFORT_OPTIONS.some((r) => r.id === opt.id)) {
-                                    void rpc
-                                      .invoke<AgentConfig>('agent.updateConfig', {
-                                        defaultReasoningEffort: opt.id,
-                                      })
-                                      .then((cfg) => cfg && setAgentConfig(cfg))
+                                  } else {
+                                    const target = composerTargetRef.current
+                                    persistComposerSelection({
+                                      providerKind: target.providerKind,
+                                      providerId: target.providerId,
+                                      modelId: target.modelId,
+                                      reasoningEffort: opt.id,
+                                      ...(target.providerKind === 'acp' && acpModeIdRef.current
+                                        ? { modeId: acpModeIdRef.current }
+                                        : {}),
+                                      ...(activeSessionIdRef.current
+                                        ? { sessionId: activeSessionIdRef.current }
+                                        : {}),
+                                      updatedAt: Date.now(),
+                                    })
                                   }
                                 }}
                                 className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
@@ -3707,8 +4356,39 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-composer-at-trigger="true"
+                    disabled={Boolean(activeSession?.archived)}
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      handleTriggerAtButton()
+                    }}
+                    className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--desk-bg-hover)]"
+                    style={{
+                      color: fileMentionMenuOpen
+                        ? 'var(--desk-accent)'
+                        : 'var(--desk-text-secondary)',
+                      background: fileMentionMenuOpen ? 'var(--desk-accent-soft)' : 'transparent',
+                    }}
+                    title={l('引用文件 (@)', 'Mention file (@)')}
+                    aria-label={l('引用文件 (@)', 'Mention file (@)')}
+                  >
+                    <AtSign size={13} />
+                  </button>
                   <ContextWindowMeter
                     usage={sessionUsage}
+                    remainingQuota={
+                      composerTarget.providerId
+                        ? (remainingQuotas?.items.find(
+                            (i) =>
+                              i.providerKey ===
+                              `${composerTarget.providerKind}:${composerTarget.providerId}`
+                          ) ?? null)
+                        : null
+                    }
+                    loadingQuota={loadingQuotas}
+                    onRefreshQuota={() => void handleRefreshRemainingQuota()}
                     onOpenUsageSettings={() => openAgentSettings('usage')}
                   />
                   {isBusy ? (
