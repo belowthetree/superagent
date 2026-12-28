@@ -1,11 +1,12 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import type {
-  ProviderModeOption,
-  ProviderModelOption,
-  ProviderModelsResponse,
-  ProviderReasoningSnapshot,
-  ReasoningOptionItem,
+import {
+  enrichProviderModeOption,
+  type ProviderModeOption,
+  type ProviderModelOption,
+  type ProviderModelsResponse,
+  type ProviderReasoningSnapshot,
+  type ReasoningOptionItem,
 } from '@superagent/shared'
 
 export type { ProviderReasoningSnapshot }
@@ -228,7 +229,7 @@ export class ProviderDiscoveryCache {
       ...(entry.currentModel !== undefined ? { currentModel: entry.currentModel } : {}),
       ...(entry.modes && entry.modes.length > 0
         ? {
-            modes: entry.modes.map((m) => ({ ...m })),
+            modes: entry.modes.map((m) => enrichProviderModeOption({ ...m }, entry.providerId)),
             ...(entry.currentMode !== undefined ? { currentMode: entry.currentMode } : {}),
           }
         : {}),

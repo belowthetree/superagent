@@ -572,16 +572,37 @@ export const CODEX_MODES: ProviderModeOption[] = [
     id: 'read-only',
     label: '只读模式',
     desc: '仅允许读取分析工作区，修改与命令需审批确认',
+    icon: 'Shield',
+    colorTier: 'safe',
+    permissionTier: 'safe',
+    isUnattended: false,
   },
   {
     id: 'auto',
     label: '默认权限',
     desc: '工作区内可编辑与运行命令，越界或高危操作需审批',
+    icon: 'Shield',
+    colorTier: 'moderate',
+    permissionTier: 'moderate',
+    isUnattended: false,
+  },
+  {
+    id: 'auto-review',
+    label: '自动审核',
+    desc: '工作区可写权限，常规审批交由自动审核子智能体评估',
+    icon: 'ShieldCheck',
+    colorTier: 'moderate',
+    permissionTier: 'moderate',
+    isUnattended: false,
   },
   {
     id: 'full-access',
     label: '完全访问',
     desc: '无审批限制执行文件修改、命令与网络操作',
+    icon: 'ShieldOff',
+    colorTier: 'dangerous',
+    permissionTier: 'dangerous',
+    isUnattended: true,
   },
 ]
 
@@ -590,17 +611,30 @@ const CODEX_MODE_PRESETS: Record<
   {
     approvalPolicy: string
     sandbox: string
+    approvalsReviewer: 'user' | 'auto_review'
     sandboxPolicy: Record<string, unknown>
   }
 > = {
   'read-only': {
     approvalPolicy: 'on-request',
     sandbox: 'read-only',
+    approvalsReviewer: 'user',
     sandboxPolicy: { type: 'readOnly' },
   },
   auto: {
     approvalPolicy: 'on-request',
     sandbox: 'workspace-write',
+    approvalsReviewer: 'user',
+    sandboxPolicy: {
+      type: 'workspaceWrite',
+      networkAccess: false,
+      writableRoots: [],
+    },
+  },
+  'auto-review': {
+    approvalPolicy: 'on-request',
+    sandbox: 'workspace-write',
+    approvalsReviewer: 'auto_review',
     sandboxPolicy: {
       type: 'workspaceWrite',
       networkAccess: false,
@@ -610,6 +644,7 @@ const CODEX_MODE_PRESETS: Record<
   'full-access': {
     approvalPolicy: 'never',
     sandbox: 'danger-full-access',
+    approvalsReviewer: 'user',
     sandboxPolicy: { type: 'dangerFullAccess' },
   },
 }
@@ -1241,6 +1276,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       model?: string
       reasoningEffort?: string
       modeId?: string
+      disallowUnattendedMode?: boolean
       activeDisplayId?: string
       workspaceCwd?: string
       attachments?: unknown[]
@@ -1325,12 +1361,15 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       const explicitModel = req.model && req.model !== 'default' ? req.model : undefined
       const explicitEffort =
         req.reasoningEffort && req.reasoningEffort !== 'default' ? req.reasoningEffort : undefined
-      const effectiveMode =
+      let effectiveMode =
         req.modeId && req.modeId !== 'default'
           ? req.modeId.trim()
           : this.pendingModeBySession.get(req.sessionId)
+      if (req.disallowUnattendedMode && effectiveMode === 'full-access') {
+        effectiveMode = 'auto'
+      }
       const modePreset = effectiveMode ? CODEX_MODE_PRESETS[effectiveMode] : undefined
-      if (effectiveMode && modePreset) {
+      if (effectiveMode && modePreset && !req.disallowUnattendedMode) {
         this.pendingModeBySession.set(req.sessionId, effectiveMode)
         this.cachedCurrentMode = effectiveMode
       }
@@ -1361,6 +1400,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
             ? {
                 approvalPolicy: modePreset.approvalPolicy,
                 sandbox: modePreset.sandbox,
+                approvalsReviewer: modePreset.approvalsReviewer,
               }
             : {}),
           ...(developerInstructions ? { developerInstructions } : {}),
@@ -1421,6 +1461,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
           ? {
               approvalPolicy: modePreset.approvalPolicy,
               sandboxPolicy: modePreset.sandboxPolicy,
+              approvalsReviewer: modePreset.approvalsReviewer,
             }
           : {}),
       })

@@ -464,6 +464,48 @@ export class AgentSessionStore {
     })
   }
 
+  async updateSessionTarget(
+    sessionId: string,
+    patch: {
+      runtimeId: string
+      providerKind?: 'llm' | 'acp'
+      providerId?: string
+      modelId?: string
+      clearModelId?: boolean
+      reasoningEffort?: string
+      clearReasoningEffort?: boolean
+      modeId?: string
+      clearModeId?: boolean
+    }
+  ): Promise<AgentSessionMeta | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      detail.runtimeId = patch.runtimeId
+      if (patch.providerKind) detail.providerKind = patch.providerKind
+      else delete detail.providerKind
+      if (patch.providerId) detail.providerId = patch.providerId
+      else delete detail.providerId
+      if (patch.modelId !== undefined && patch.modelId.trim()) {
+        detail.modelId = patch.modelId.trim()
+      } else if (patch.clearModelId) {
+        delete detail.modelId
+      }
+      if (patch.reasoningEffort !== undefined && patch.reasoningEffort.trim()) {
+        detail.reasoningEffort = patch.reasoningEffort.trim()
+      } else if (patch.clearReasoningEffort) {
+        delete detail.reasoningEffort
+      }
+      if (patch.modeId !== undefined && patch.modeId.trim()) {
+        detail.modeId = patch.modeId.trim()
+      } else if (patch.clearModeId) {
+        delete detail.modeId
+      }
+      await this.writeSessionUnlocked(detail)
+      return this.extractMeta(detail)
+    })
+  }
+
   // ---- 本地工作区（`userdata/agent/workspaces.json`） ----
 
   private async readWorkspacesUnlocked(): Promise<AgentWorkspace[]> {

@@ -8,7 +8,7 @@ const CLIENT_SLASH_COMMAND_DESCRIPTIONS_EN: Readonly<Record<string, string>> = {
   tools: 'Open tool control and external MCP settings',
   usage: 'Open usage and quota monitoring',
   settings: 'Open the Settings window',
-  policy: 'Switch tool approval policy',
+  policy: 'Switch agent mode or tool approval policy',
   help: 'Show all available slash commands',
 }
 
@@ -74,8 +74,9 @@ export const CLIENT_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
   },
   {
     name: 'policy',
+    aliases: ['mode'],
     argumentHint: '<strict|balanced|trusted>',
-    description: '切换工具审批策略',
+    description: '切换模式 / 工具审批策略',
     source: 'client',
     kind: 'command',
     execution: 'insert',

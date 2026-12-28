@@ -64,10 +64,224 @@ export interface ReasoningOptionItem {
   desc?: string
 }
 
+export type ProviderModeIcon =
+  | 'Shield'
+  | 'ShieldEllipsis'
+  | 'ShieldPlus'
+  | 'ShieldCheck'
+  | 'ShieldAlert'
+  | 'ShieldOff'
+
+export type ProviderModeColorTier = 'safe' | 'moderate' | 'dangerous' | 'planning'
+
+export type ProviderModePermissionTier = 'planning' | 'safe' | 'moderate' | 'dangerous'
+
 export interface ProviderModeOption {
   id: string
   label: string
   desc?: string
+  icon?: ProviderModeIcon
+  colorTier?: ProviderModeColorTier
+  permissionTier?: ProviderModePermissionTier
+  isUnattended?: boolean
+}
+
+export type ProviderModeMetadata = Pick<
+  ProviderModeOption,
+  'icon' | 'colorTier' | 'permissionTier' | 'isUnattended'
+>
+
+function extractModeKey(modeId: string): string {
+  const raw = modeId.trim()
+  const hashIdx = raw.lastIndexOf('#')
+  const short = hashIdx >= 0 ? raw.slice(hashIdx + 1) : raw
+  return short
+    .replace(/([a-z])([A-Z])/g, '$1-$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
+    .replace(/[\s_]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .toLowerCase()
+}
+
+export function formatAgentModeLabel(mode: { id: string; label?: string | null }): string {
+  const rawId = mode.id.trim()
+  const rawLabel = typeof mode.label === 'string' ? mode.label.trim() : ''
+  if (rawLabel && rawLabel !== rawId && !rawLabel.includes('_')) {
+    return rawLabel
+  }
+  const source = rawLabel || rawId
+  const hashIdx = source.lastIndexOf('#')
+  const short = hashIdx >= 0 ? source.slice(hashIdx + 1) : source
+  const cleaned = short
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return source
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase()
+}
+
+export function inferModeMetadata(modeId: string, runtimeHint?: string): ProviderModeMetadata {
+  const key = extractModeKey(modeId)
+  const hint = runtimeHint ?? ''
+  const isAgy = /(^|[^a-z])(agy|antigravity)([^a-z]|$)/i.test(hint)
+  const isCodex = /codex/i.test(hint)
+
+  if (isAgy) {
+    switch (key) {
+      case 'default':
+        return { icon: 'Shield', colorTier: 'safe', permissionTier: 'safe', isUnattended: false }
+      case 'plan':
+        return {
+          icon: 'ShieldEllipsis',
+          colorTier: 'safe',
+          permissionTier: 'safe',
+          isUnattended: false,
+        }
+      case 'accept-edits':
+        return {
+          icon: 'ShieldPlus',
+          colorTier: 'moderate',
+          permissionTier: 'moderate',
+          isUnattended: false,
+        }
+      case 'auto':
+        return {
+          icon: 'ShieldAlert',
+          colorTier: 'moderate',
+          permissionTier: 'dangerous',
+          isUnattended: false,
+        }
+      case 'full-access':
+        return {
+          icon: 'ShieldOff',
+          colorTier: 'dangerous',
+          permissionTier: 'dangerous',
+          isUnattended: true,
+        }
+    }
+  }
+
+  if (isCodex) {
+    switch (key) {
+      case 'read-only':
+        return { icon: 'Shield', colorTier: 'safe', permissionTier: 'safe', isUnattended: false }
+      case 'auto':
+        return {
+          icon: 'Shield',
+          colorTier: 'moderate',
+          permissionTier: 'moderate',
+          isUnattended: false,
+        }
+      case 'auto-review':
+        return {
+          icon: 'ShieldCheck',
+          colorTier: 'moderate',
+          permissionTier: 'moderate',
+          isUnattended: false,
+        }
+      case 'full-access':
+        return {
+          icon: 'ShieldOff',
+          colorTier: 'dangerous',
+          permissionTier: 'dangerous',
+          isUnattended: true,
+        }
+    }
+  }
+
+  switch (key) {
+    case 'plan':
+    case 'planning':
+    case 'architect':
+      return {
+        icon: 'ShieldEllipsis',
+        colorTier: 'planning',
+        permissionTier: 'planning',
+        isUnattended: false,
+      }
+    case 'read-only':
+    case 'readonly':
+    case 'default':
+    case 'ask':
+    case 'strict':
+      return { icon: 'Shield', colorTier: 'safe', permissionTier: 'safe', isUnattended: false }
+    case 'accept-edits':
+    case 'accept-file-edits':
+      return {
+        icon: 'ShieldPlus',
+        colorTier: 'moderate',
+        permissionTier: 'moderate',
+        isUnattended: false,
+      }
+    case 'auto-review':
+    case 'auto':
+    case 'smart-approve':
+      return {
+        icon: 'ShieldCheck',
+        colorTier: 'moderate',
+        permissionTier: 'moderate',
+        isUnattended: false,
+      }
+    case 'build':
+    case 'agent':
+    case 'code':
+    case 'edit':
+    case 'balanced':
+      return {
+        icon: 'Shield',
+        colorTier: 'moderate',
+        permissionTier: 'moderate',
+        isUnattended: false,
+      }
+    case 'full-access':
+    case 'bypass-permissions':
+    case 'bypass':
+    case 'allow-all':
+    case 'yolo':
+    case 'danger-full-access':
+    case 'unattended':
+      return {
+        icon: 'ShieldOff',
+        colorTier: 'dangerous',
+        permissionTier: 'dangerous',
+        isUnattended: true,
+      }
+    default:
+      return {
+        icon: 'Shield',
+        colorTier: 'moderate',
+        permissionTier: 'moderate',
+        isUnattended: false,
+      }
+  }
+}
+
+export function enrichProviderModeOption(
+  mode: ProviderModeOption,
+  runtimeHint?: string
+): ProviderModeOption {
+  const inferred = inferModeMetadata(mode.id, runtimeHint)
+  return {
+    ...mode,
+    label: formatAgentModeLabel(mode),
+    icon: mode.icon ?? inferred.icon,
+    colorTier: mode.colorTier ?? inferred.colorTier,
+    permissionTier: mode.permissionTier ?? inferred.permissionTier,
+    isUnattended: mode.isUnattended ?? inferred.isUnattended,
+  }
+}
+
+export function resolveNextModeId(
+  modes: readonly { id: string }[],
+  currentModeId: string | null | undefined
+): string | null {
+  if (modes.length < 2) return null
+  const idx = currentModeId ? modes.findIndex((m) => m.id === currentModeId) : -1
+  if (idx < 0) return modes[0].id
+  return modes[(idx + 1) % modes.length].id
 }
 
 export interface ProviderReasoningSnapshot {

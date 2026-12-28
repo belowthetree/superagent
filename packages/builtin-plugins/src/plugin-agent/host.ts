@@ -860,6 +860,7 @@ export class AgentService extends Service implements AgentServiceContract {
         providerId?: string
         modelId?: string
         reasoningEffort?: string
+        modeId?: string
         tags?: string[]
       }) => this.createSession(opts)
     )
@@ -1247,11 +1248,20 @@ export class AgentService extends Service implements AgentServiceContract {
             ? { ...res.reasoningByModel }
             : isCodex && adapterSnap?.reasoningByModel
               ? { ...adapterSnap.reasoningByModel }
-              : {
-                  ...(prev?.reasoningByModel ?? {}),
-                  ...(res.reasoningByModel ?? {}),
-                  ...(adapterSnap?.reasoningByModel ?? {}),
-                }
+              : opts?.refresh &&
+                  providerKind === 'acp' &&
+                  ((res.reasoningByModel && Object.keys(res.reasoningByModel).length > 0) ||
+                    (adapterSnap?.reasoningByModel &&
+                      Object.keys(adapterSnap.reasoningByModel).length > 0))
+                ? {
+                    ...(res.reasoningByModel ?? {}),
+                    ...(adapterSnap?.reasoningByModel ?? {}),
+                  }
+                : {
+                    ...(prev?.reasoningByModel ?? {}),
+                    ...(res.reasoningByModel ?? {}),
+                    ...(adapterSnap?.reasoningByModel ?? {}),
+                  }
         if (cleanModel && providerKind === 'acp' && !isCodex) {
           if (res.reasoningOptions && res.reasoningOptions.length > 0) {
             reasoningByModel[cleanModel] = {
@@ -1639,9 +1649,27 @@ export class AgentService extends Service implements AgentServiceContract {
     providerId?: string
     modelId?: string
     reasoningEffort?: string
+    modeId?: string
     tags?: string[]
   }): Promise<AgentSessionDetail> {
     return this.sessionStore.createSession(opts)
+  }
+
+  updateSessionTarget(
+    sessionId: string,
+    patch: {
+      runtimeId: string
+      providerKind?: 'llm' | 'acp'
+      providerId?: string
+      modelId?: string
+      clearModelId?: boolean
+      reasoningEffort?: string
+      clearReasoningEffort?: boolean
+      modeId?: string
+      clearModeId?: boolean
+    }
+  ): Promise<AgentSessionMeta | null> {
+    return this.sessionStore.updateSessionTarget(sessionId, patch)
   }
 
   private async broadcastWorkspaces(): Promise<void> {
@@ -2002,48 +2030,77 @@ export class AgentService extends Service implements AgentServiceContract {
       ? await this.sessionStore.getSession(effectiveReq.sessionId)
       : null
     if (!session) {
+      const initRuntime = effectiveReq.runtimeId || cfg.defaultRuntime || 'builtin'
       session = await this.sessionStore.createSession({
-        runtimeId: effectiveReq.runtimeId || cfg.defaultRuntime || 'builtin',
+        runtimeId: initRuntime,
         workspaceId: effectiveReq.workspaceId,
+        providerKind: initRuntime === 'builtin' ? 'llm' : 'acp',
+        providerId:
+          initRuntime === 'builtin' ? effectiveReq.providerId : initRuntime,
+        ...(effectiveReq.model?.trim() ? { modelId: effectiveReq.model.trim() } : {}),
+        ...(effectiveReq.reasoningEffort && effectiveReq.reasoningEffort !== 'default'
+          ? { reasoningEffort: effectiveReq.reasoningEffort.trim() }
+          : {}),
+        ...(initRuntime !== 'builtin' && effectiveReq.modeId?.trim()
+          ? { modeId: effectiveReq.modeId.trim() }
+          : {}),
       })
     }
     const workspaceId = session.workspaceId ?? effectiveReq.workspaceId
     const workspace = workspaceId ? await this.sessionStore.getWorkspace(workspaceId) : null
 
-    const liveSubagent =
+    const rawLiveSubagent =
       !req.internalRouterRun && session.sessionKind !== 'router' && session.subagentId
         ? (cfg.agents?.subagents ?? []).find(
             (s) => s.id === session.subagentId && s.enabled !== false
           )
         : undefined
+    const liveSubagent =
+      rawLiveSubagent &&
+      (!effectiveReq.runtimeId ||
+        (rawLiveSubagent.providerKind === 'acp'
+          ? effectiveReq.runtimeId === rawLiveSubagent.providerId
+          : effectiveReq.runtimeId === 'builtin' &&
+            (!effectiveReq.providerId || effectiveReq.providerId === rawLiveSubagent.providerId)))
+        ? rawLiveSubagent
+        : undefined
 
+    const prevSessionRuntimeId =
+      session.providerKind === 'acp' && session.providerId
+        ? session.providerId
+        : session.runtimeId
     const resolvedRuntimeId =
       effectiveReq.runtimeId ||
       (liveSubagent
         ? liveSubagent.providerKind === 'acp'
           ? liveSubagent.providerId
           : 'builtin'
-        : session.providerKind === 'acp' && session.providerId
-          ? session.providerId
-          : session.runtimeId) ||
+        : prevSessionRuntimeId) ||
       cfg.defaultRuntime ||
       'builtin'
+
+    const runtimeChanged = Boolean(prevSessionRuntimeId && prevSessionRuntimeId !== resolvedRuntimeId)
+    const providerChanged =
+      runtimeChanged ||
+      (resolvedRuntimeId === 'builtin' &&
+        Boolean(effectiveReq.providerId) &&
+        effectiveReq.providerId !== session.providerId)
 
     if (!req.internalRouterRun && session.sessionKind !== 'router') {
       if (resolvedRuntimeId === 'builtin' && !effectiveReq.providerId) {
         if (liveSubagent?.providerKind === 'llm' && liveSubagent.providerId) {
           effectiveReq.providerId = liveSubagent.providerId
-        } else if (session.providerKind === 'llm' && session.providerId) {
+        } else if (!runtimeChanged && session.providerKind === 'llm' && session.providerId) {
           effectiveReq.providerId = session.providerId
         }
       }
-      if (!effectiveReq.model) {
+      if (!effectiveReq.model && !providerChanged) {
         const boundModel = liveSubagent?.modelId?.trim() || session.modelId?.trim() || ''
         if (boundModel && (resolvedRuntimeId === 'builtin' || boundModel !== 'default')) {
           effectiveReq.model = boundModel
         }
       }
-      if (!effectiveReq.reasoningEffort) {
+      if (!effectiveReq.reasoningEffort && !providerChanged) {
         const boundEffort = (
           liveSubagent?.reasoningEffort ??
           session.reasoningEffort ??
@@ -2059,14 +2116,11 @@ export class AgentService extends Service implements AgentServiceContract {
     if (runtimeId !== 'builtin') {
       const resolvedModeId =
         effectiveReq.modeId?.trim() ||
-        session.modeId?.trim() ||
+        (!runtimeChanged ? session.modeId?.trim() : undefined) ||
         cfg.defaultModeByRuntime?.[runtimeId]?.trim() ||
         undefined
       if (resolvedModeId) {
         effectiveReq.modeId = resolvedModeId
-        if (resolvedModeId !== session.modeId) {
-          await this.sessionStore.updateSessionMode(session.id, resolvedModeId).catch(() => undefined)
-        }
       }
     }
     const adapter = this.state.runtimes.get(runtimeId)
@@ -2120,6 +2174,50 @@ export class AgentService extends Service implements AgentServiceContract {
           activeRunId: existingActive.runId,
         }
       }
+    }
+
+    // 在实际入队或启动前持久化本次生效的运行时/提供商/模型/思考强度/模式，避免重载会话回退到旧智体
+    const nextProviderKind: 'llm' | 'acp' = runtimeId === 'builtin' ? 'llm' : 'acp'
+    const nextProviderId =
+      runtimeId === 'builtin'
+        ? (effectiveReq.providerId?.trim() || (!runtimeChanged ? session.providerId : undefined))
+        : runtimeId
+    const nextModelId = effectiveReq.model?.trim() || undefined
+    const clearModelId = providerChanged && !nextModelId
+    const nextReasoningEffort =
+      effectiveReq.reasoningEffort && effectiveReq.reasoningEffort !== 'default'
+        ? effectiveReq.reasoningEffort.trim()
+        : undefined
+    const clearReasoningEffort = providerChanged && !nextReasoningEffort
+    const nextModeId = runtimeId !== 'builtin' ? effectiveReq.modeId?.trim() || undefined : undefined
+    const clearModeId = runtimeId === 'builtin' || (runtimeChanged && !nextModeId)
+    const targetDirty =
+      session.runtimeId !== runtimeId ||
+      session.providerKind !== nextProviderKind ||
+      session.providerId !== nextProviderId ||
+      (nextModelId !== undefined ? session.modelId !== nextModelId : clearModelId && Boolean(session.modelId)) ||
+      (nextReasoningEffort !== undefined
+        ? session.reasoningEffort !== nextReasoningEffort
+        : clearReasoningEffort && Boolean(session.reasoningEffort)) ||
+      (nextModeId !== undefined ? session.modeId !== nextModeId : clearModeId && Boolean(session.modeId))
+    if (targetDirty) {
+      await this.sessionStore
+        .updateSessionTarget(session.id, {
+          runtimeId,
+          providerKind: nextProviderKind,
+          providerId: nextProviderId,
+          modelId: nextModelId,
+          clearModelId,
+          reasoningEffort: nextReasoningEffort,
+          clearReasoningEffort,
+          modeId: nextModeId,
+          clearModeId,
+        })
+        .catch(() => undefined)
+    }
+
+    if (existingActive) {
+      const busyPolicy = effectiveReq.busyPolicy ?? 'queue'
       const queuedEntry: QueuedRunEntry = {
         runState,
         effectiveReq,
@@ -2704,6 +2802,7 @@ export class AgentService extends Service implements AgentServiceContract {
           model: req.model,
           reasoningEffort: req.reasoningEffort,
           modeId: req.modeId,
+          disallowUnattendedMode: run.trustLevel === 'untrusted-trigger',
           activeDisplayId: req.activeDisplayId,
           workspaceCwd: workspace?.rootPath,
           attachments: req.attachments,

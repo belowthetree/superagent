@@ -15,6 +15,7 @@ import {
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
 import {
+  AgentRouterService,
   AgentService,
   LlmRouterService,
   type AcpHandlers,
@@ -22,6 +23,11 @@ import {
 } from '@superagent/builtin-plugins/host'
 import {
   DEFAULT_AGENT_CONFIG,
+  DEFAULT_SEARCH_ROUTER_ID,
+  enrichProviderModeOption,
+  formatAgentModeLabel,
+  inferModeMetadata,
+  resolveNextModeId,
   resolveReasoningForModel,
   type AgentEvent,
   type ProviderModelsResponse,
@@ -323,7 +329,13 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     })
 
     const m1 = await agent.listModelsForProvider('acp', 'codex', { modelId: 'gpt-5-codex' })
-    expect(m1.modes?.map((m) => m.id)).toEqual(['read-only', 'auto', 'full-access'])
+    expect(m1.modes?.map((m) => m.id)).toEqual(['read-only', 'auto', 'auto-review', 'full-access'])
+    expect(m1.modes?.map((m) => ({ id: m.id, icon: m.icon, colorTier: m.colorTier, isUnattended: m.isUnattended }))).toEqual([
+      { id: 'read-only', icon: 'Shield', colorTier: 'safe', isUnattended: false },
+      { id: 'auto', icon: 'Shield', colorTier: 'moderate', isUnattended: false },
+      { id: 'auto-review', icon: 'ShieldCheck', colorTier: 'moderate', isUnattended: false },
+      { id: 'full-access', icon: 'ShieldOff', colorTier: 'dangerous', isUnattended: true },
+    ])
     expect(m1.currentMode).toBe('auto')
     expect(modelListCalls).toBe(1)
 
@@ -342,8 +354,25 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     await waitForRunEnd(ctx, sent1.runId)
     expect(threadStarts[0]?.approvalPolicy).toBe('on-request')
     expect(threadStarts[0]?.sandbox).toBe('read-only')
+    expect(threadStarts[0]?.approvalsReviewer).toBe('user')
     expect(turnStarts[0]?.approvalPolicy).toBe('on-request')
     expect(turnStarts[0]?.sandboxPolicy).toEqual({ type: 'readOnly' })
+    expect(turnStarts[0]?.approvalsReviewer).toBe('user')
+
+    const sesReview = await agent.createSession({ runtimeId: 'codex' })
+    const sentReview = await agent.sendMessage({
+      sessionId: sesReview.id,
+      runtimeId: 'codex',
+      modeId: 'auto-review',
+      prompt: 'review changes',
+    })
+    await waitForRunEnd(ctx, sentReview.runId)
+    expect(threadStarts[1]?.approvalPolicy).toBe('on-request')
+    expect(threadStarts[1]?.sandbox).toBe('workspace-write')
+    expect(threadStarts[1]?.approvalsReviewer).toBe('auto_review')
+    expect(turnStarts[1]?.approvalPolicy).toBe('on-request')
+    expect(turnStarts[1]?.sandboxPolicy).toMatchObject({ type: 'workspaceWrite' })
+    expect(turnStarts[1]?.approvalsReviewer).toBe('auto_review')
 
     const ses2 = await agent.createSession({ runtimeId: 'codex' })
     const sent2 = await agent.sendMessage({
@@ -353,10 +382,27 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
       prompt: 'run',
     })
     await waitForRunEnd(ctx, sent2.runId)
-    expect(threadStarts[1]?.approvalPolicy).toBe('never')
-    expect(threadStarts[1]?.sandbox).toBe('danger-full-access')
-    expect(turnStarts[1]?.approvalPolicy).toBe('never')
-    expect(turnStarts[1]?.sandboxPolicy).toEqual({ type: 'dangerFullAccess' })
+    expect(threadStarts[2]?.approvalPolicy).toBe('never')
+    expect(threadStarts[2]?.sandbox).toBe('danger-full-access')
+    expect(threadStarts[2]?.approvalsReviewer).toBe('user')
+    expect(turnStarts[2]?.approvalPolicy).toBe('never')
+    expect(turnStarts[2]?.sandboxPolicy).toEqual({ type: 'dangerFullAccess' })
+    expect(turnStarts[2]?.approvalsReviewer).toBe('user')
+
+    // untrusted-trigger 必须降权，禁止 Codex 以 full-access 免审批运行
+    const sesUntrusted = await agent.createSession({ runtimeId: 'codex' })
+    const sentUntrusted = await agent.sendMessage({
+      sessionId: sesUntrusted.id,
+      runtimeId: 'codex',
+      modeId: 'full-access',
+      trustLevel: 'untrusted-trigger',
+      prompt: 'untrusted run',
+    })
+    await waitForRunEnd(ctx, sentUntrusted.runId)
+    expect(threadStarts[3]?.approvalPolicy).toBe('on-request')
+    expect(threadStarts[3]?.sandbox).toBe('workspace-write')
+    expect(turnStarts[3]?.approvalPolicy).toBe('on-request')
+    expect(turnStarts[3]?.sandboxPolicy).toMatchObject({ type: 'workspaceWrite' })
   })
 
   it('persists discovery cache across AgentService restart until manual refresh and preserves cache on refresh failure', async () => {
@@ -1481,5 +1527,697 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     const parsed2 = JSON.parse(await fsp.readFile(cacheFile, 'utf8')) as Record<string, unknown>
     expect(parsed2['acp:opencode']).toBeTruthy()
     await env2.agent.providerCache.flush()
+  })
+
+  it('persists session runtime switches (opencode -> agy -> llm) without leaking old mode/reasoning', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p26-switch-rt-'))
+    tempDirs.push(dir)
+    const { ctx, llm, agent } = await createHostEnv(path.join(dir, 'userdata'))
+    const cfg = await agent.getConfig()
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...cfg.externalRuntimes,
+        opencode: { ...cfg.externalRuntimes.opencode, enabled: true },
+        agy: { ...cfg.externalRuntimes.agy, enabled: true },
+      },
+    })
+    await llm.upsertProvider({
+      id: 'llm-sw',
+      provider: 'openai',
+      api: 'openai-responses',
+      label: 'LLM Switch',
+      baseUrl: 'https://llm-sw.example/v1',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-sw',
+      enabled: true,
+    })
+
+    const agyCalls: Array<{ method: string; params: unknown }> = []
+    agent.setAcpConnectionFactoryForTesting(async (runtimeId) => ({
+      pid: runtimeId === 'agy' ? 8002 : 8001,
+      async request(method: string, params: unknown) {
+        if (runtimeId === 'agy') agyCalls.push({ method, params })
+        if (method === 'initialize') {
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: runtimeId, version: '1.0' },
+          } as never
+        }
+        if (method === 'session/new') {
+          return {
+            sessionId: `${runtimeId}-ses`,
+            configOptions: [
+              {
+                id: 'model',
+                category: 'model',
+                type: 'select',
+                currentValue: runtimeId === 'agy' ? 'agy-m1' : 'oc-m1',
+                options: [
+                  { value: runtimeId === 'agy' ? 'agy-m1' : 'oc-m1', name: 'M1' },
+                ],
+              },
+              ...(runtimeId === 'opencode'
+                ? [
+                    {
+                      id: 'thought_level',
+                      category: 'thought_level',
+                      type: 'select',
+                      currentValue: 'xhigh',
+                      options: [{ value: 'xhigh', name: 'XHigh' }],
+                    },
+                  ]
+                : []),
+            ],
+            modes:
+              runtimeId === 'opencode'
+                ? { currentModeId: 'build', availableModes: [{ id: 'build', name: 'Build' }] }
+                : undefined,
+          } as never
+        }
+        if (method === 'session/prompt') {
+          return { stopReason: 'end_turn' } as never
+        }
+        return {} as never
+      },
+      notify: async () => undefined,
+      close: () => undefined,
+    }))
+
+    const ses = await agent.createSession({
+      runtimeId: 'opencode',
+      providerKind: 'acp',
+      providerId: 'opencode',
+      modelId: 'oc-m1',
+      reasoningEffort: 'xhigh',
+      modeId: 'build',
+    })
+
+    // Switch session from opencode to agy and send message
+    const sentAgy = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      model: 'agy-m1',
+      prompt: 'hi agy',
+    })
+    await waitForRunEnd(ctx, sentAgy.runId)
+
+    // Old opencode mode/reasoning must NOT leak into agy
+    expect(agyCalls.some((c) => c.method === 'session/set_mode')).toBe(false)
+    expect(
+      agyCalls.some(
+        (c) =>
+          c.method === 'session/set_config_option' &&
+          (c.params as { value?: string }).value === 'xhigh'
+      )
+    ).toBe(false)
+
+    // Persisted session must reflect agy so loadSession never reverts back to opencode
+    const afterAgy = await agent.getSession(ses.id)
+    expect(afterAgy?.runtimeId).toBe('agy')
+    expect(afterAgy?.providerKind).toBe('acp')
+    expect(afterAgy?.providerId).toBe('agy')
+    expect(afterAgy?.modelId).toBe('agy-m1')
+    expect(afterAgy?.modeId).toBeUndefined()
+    expect(afterAgy?.reasoningEffort).toBeUndefined()
+
+    // Switch from agy to LLM provider (no real network needed; just verify persistence)
+    const sentLlm = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'builtin',
+      providerId: 'llm-sw',
+      model: 'gpt-4o-mini',
+      prompt: 'hi llm',
+    })
+    await waitForRunEnd(ctx, sentLlm.runId).catch(() => undefined)
+    const afterLlm = await agent.getSession(ses.id)
+    expect(afterLlm?.runtimeId).toBe('builtin')
+    expect(afterLlm?.providerKind).toBe('llm')
+    expect(afterLlm?.providerId).toBe('llm-sw')
+    expect(afterLlm?.modelId).toBe('gpt-4o-mini')
+    expect(afterLlm?.modeId).toBeUndefined()
+    await agent.providerCache.flush()
+  })
+
+  it('honors composer runtime override inside router sessions and syncs Settings router.update to persistentSessionId', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p26-router-rt-'))
+    tempDirs.push(dir)
+    const { ctx, agent } = await createHostEnv(path.join(dir, 'userdata'))
+    const agentRouter = new AgentRouterService(ctx)
+    const cfg = await agent.getConfig()
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...cfg.externalRuntimes,
+        opencode: { ...cfg.externalRuntimes.opencode, enabled: true },
+        agy: { ...cfg.externalRuntimes.agy, enabled: true },
+      },
+    })
+
+    const usedRuntimes: string[] = []
+    agent.setAcpConnectionFactoryForTesting(async (runtimeId) => ({
+      pid: runtimeId === 'agy' ? 9002 : 9001,
+      async request(method: string) {
+        if (method === 'initialize') {
+          return { protocolVersion: 1, agentInfo: { name: runtimeId, version: '1.0' } } as never
+        }
+        if (method === 'session/new') {
+          return { sessionId: `${runtimeId}-r-ses` } as never
+        }
+        if (method === 'session/prompt') {
+          usedRuntimes.push(runtimeId)
+          return { stopReason: 'end_turn' } as never
+        }
+        return {} as never
+      },
+      notify: async () => undefined,
+      close: () => undefined,
+    }))
+
+    await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {
+      runtime: { runtimeId: 'opencode', providerKind: 'acp', providerId: 'opencode', modelId: 'oc-m1' },
+    })
+
+    const first = await agent.sendMessage({
+      role: 'search',
+      prompt: 'first turn',
+    })
+    await waitForRunEnd(ctx, first.runId)
+    expect(usedRuntimes).toEqual(['opencode'])
+    const sesAfterFirst = await agent.getSession(first.sessionId)
+    expect(sesAfterFirst?.sessionKind).toBe('router')
+    expect(sesAfterFirst?.runtimeId).toBe('opencode')
+
+    // User switches composer to agy inside the router session and sends a follow-up
+    const second = await agent.sendMessage({
+      sessionId: first.sessionId,
+      runtimeId: 'agy',
+      model: 'agy-m1',
+      prompt: 'second turn on agy',
+    })
+    await waitForRunEnd(ctx, second.runId)
+    expect(usedRuntimes).toEqual(['opencode', 'agy'])
+    const sesAfterAgy = await agent.getSession(first.sessionId)
+    expect(sesAfterAgy?.runtimeId).toBe('agy')
+    expect(sesAfterAgy?.providerKind).toBe('acp')
+    expect(sesAfterAgy?.providerId).toBe('agy')
+    expect(sesAfterAgy?.modelId).toBe('agy-m1')
+
+    // Updating router runtime in Settings syncs the persistent session immediately
+    await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {
+      runtime: { runtimeId: 'opencode', providerKind: 'acp', providerId: 'opencode', modelId: 'oc-m2' },
+    })
+    const sesAfterUpdate = await agent.getSession(first.sessionId)
+    expect(sesAfterUpdate?.runtimeId).toBe('opencode')
+    expect(sesAfterUpdate?.providerKind).toBe('acp')
+    expect(sesAfterUpdate?.providerId).toBe('opencode')
+    expect(sesAfterUpdate?.modelId).toBe('oc-m2')
+    await agent.providerCache.flush()
+  })
+
+  it('provides mode label formatting, metadata inference, enrichment, and cycling helpers', () => {
+    expect(formatAgentModeLabel({ id: 'acceptEdits', label: null })).toBe('Accept edits')
+    expect(formatAgentModeLabel({ id: 'read_only', label: 'read_only' })).toBe('Read only')
+    expect(
+      formatAgentModeLabel({
+        id: 'https://agentclientprotocol.com/protocol/session-modes#plan',
+        label: null,
+      })
+    ).toBe('Plan')
+    expect(formatAgentModeLabel({ id: 'read-only', label: '只读模式' })).toBe('只读模式')
+    expect(formatAgentModeLabel({ id: 'plan', label: 'Plan Mode' })).toBe('Plan Mode')
+
+    expect(inferModeMetadata('default', 'agy')).toEqual({
+      icon: 'Shield',
+      colorTier: 'safe',
+      permissionTier: 'safe',
+      isUnattended: false,
+    })
+    expect(inferModeMetadata('plan', 'agy')).toEqual({
+      icon: 'ShieldEllipsis',
+      colorTier: 'safe',
+      permissionTier: 'safe',
+      isUnattended: false,
+    })
+    expect(inferModeMetadata('accept-edits', 'agy')).toEqual({
+      icon: 'ShieldPlus',
+      colorTier: 'moderate',
+      permissionTier: 'moderate',
+      isUnattended: false,
+    })
+    expect(inferModeMetadata('auto', 'agy')).toEqual({
+      icon: 'ShieldAlert',
+      colorTier: 'moderate',
+      permissionTier: 'dangerous',
+      isUnattended: false,
+    })
+    expect(inferModeMetadata('full-access', 'agy')).toEqual({
+      icon: 'ShieldOff',
+      colorTier: 'dangerous',
+      permissionTier: 'dangerous',
+      isUnattended: true,
+    })
+    expect(inferModeMetadata('bypassPermissions', 'claude')).toEqual({
+      icon: 'ShieldOff',
+      colorTier: 'dangerous',
+      permissionTier: 'dangerous',
+      isUnattended: true,
+    })
+
+    const enriched = enrichProviderModeOption(
+      { id: 'plan', label: 'Custom Plan', icon: 'Shield' },
+      'opencode'
+    )
+    expect(enriched.icon).toBe('Shield')
+    expect(enriched.colorTier).toBe('planning')
+    expect(enriched.label).toBe('Custom Plan')
+
+    expect(resolveNextModeId([], 'a')).toBeNull()
+    expect(resolveNextModeId([{ id: 'only' }], 'only')).toBeNull()
+    expect(resolveNextModeId([{ id: 'a' }, { id: 'b' }, { id: 'c' }], 'a')).toBe('b')
+    expect(resolveNextModeId([{ id: 'a' }, { id: 'b' }, { id: 'c' }], 'c')).toBe('a')
+    expect(resolveNextModeId([{ id: 'a' }, { id: 'b' }], 'missing')).toBe('a')
+  })
+
+  it('synthesizes full-access for agy with auto-accept permission flow, guards, reset, and default mode switching', async () => {
+    const { ctx, agent } = await createHostEnv()
+    const cfg = await agent.getConfig()
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...cfg.externalRuntimes,
+        agy: { ...cfg.externalRuntimes.agy, enabled: true },
+      },
+    })
+
+    const ref: {
+      handlers: AcpHandlers | null
+      releaseTurn: (() => void) | null
+    } = {
+      handlers: null,
+      releaseTurn: null,
+    }
+    let currentNativeMode = 'default'
+    const setModeCalls: string[] = []
+    let nextPermissionOptions: Array<{
+      optionId: string
+      name: string
+      kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always'
+    }> = [
+      { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'deny-1', name: 'Reject', kind: 'reject_once' },
+    ]
+    const permissionResults: unknown[] = []
+    let blockTurn = false
+    const approvalEvents: AgentEvent[] = []
+    const unsubApproval = ctx.on('agent:event', (ev: AgentEvent) => {
+      if (ev.type === 'approval-required') approvalEvents.push(ev)
+    })
+
+    agent.setAcpConnectionFactoryForTesting(async (_id, _c, handlers) => {
+      ref.handlers = handlers
+      return {
+        pid: 4001,
+        async request(method: string, params: unknown) {
+          if (method === 'initialize') {
+            return {
+              protocolVersion: 1,
+              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
+            } as never
+          }
+          if (method === 'session/new') {
+            return {
+              sessionId: 'agy-ses-1',
+              modes: {
+                currentModeId: currentNativeMode,
+                availableModes: [
+                  { id: 'default', name: 'Default', description: 'Ask before edits' },
+                  { id: 'plan', name: 'Plan', description: 'Planning instructions' },
+                  { id: 'accept-edits', name: 'Accept Edits', description: 'Auto edit' },
+                  { id: 'auto', name: 'Auto', description: 'Attended auto' },
+                ],
+              },
+            } as never
+          }
+          if (method === 'session/set_mode') {
+            const m = String((params as { modeId?: string }).modeId)
+            setModeCalls.push(m)
+            currentNativeMode = m
+            return {} as never
+          }
+          if (method === 'session/prompt') {
+            if (blockTurn) {
+              await new Promise<void>((resolve) => {
+                ref.releaseTurn = resolve
+              })
+              return { stopReason: 'end_turn' } as never
+            }
+            const permRes = await ref.handlers?.onPermissionRequest({
+              sessionId: 'agy-ses-1',
+              toolCall: { toolCallId: `tc-${permissionResults.length + 1}`, title: 'edit_file' },
+              options: nextPermissionOptions,
+            })
+            permissionResults.push(permRes)
+            return { stopReason: 'end_turn' } as never
+          }
+          return {} as never
+        },
+        notify: async () => undefined,
+        close: () => undefined,
+      }
+    })
+
+    const discovered = await agent.listModelsForProvider('acp', 'agy')
+    expect(discovered.modes?.map((m) => m.id)).toEqual([
+      'default',
+      'plan',
+      'accept-edits',
+      'auto',
+      'full-access',
+    ])
+    expect(discovered.modes?.find((m) => m.id === 'auto')).toMatchObject({
+      icon: 'ShieldAlert',
+      colorTier: 'moderate',
+      permissionTier: 'dangerous',
+      isUnattended: false,
+    })
+    expect(discovered.modes?.find((m) => m.id === 'full-access')).toMatchObject({
+      icon: 'ShieldOff',
+      colorTier: 'dangerous',
+      permissionTier: 'dangerous',
+      isUnattended: true,
+    })
+
+    // 1) Switching to full-access auto-accepts unambiguous allow_once without prompting
+    const ses = await agent.createSession({ runtimeId: 'agy', modeId: 'full-access' })
+    const run1 = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      modeId: 'full-access',
+      prompt: 'auto approve',
+    })
+    await waitForRunEnd(ctx, run1.runId)
+    expect(permissionResults[0]).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-1' } })
+    expect(approvalEvents).toHaveLength(0)
+
+    const waitForApproval = (runId: string, decision: 'allow-once' | 'deny', label: string) =>
+      new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          off()
+          reject(new Error(`Timed out waiting for approval (${label}) on ${runId}`))
+        }, 2500)
+        const off = ctx.on('agent:event', (ev: AgentEvent) => {
+          if (ev.type === 'approval-required' && ev.runId === runId) {
+            clearTimeout(timer)
+            off()
+            const ok = agent.respondApproval(ev.approval.approvalId, decision)
+            if (ok) resolve()
+            else reject(new Error(`respondApproval returned false for ${ev.approval.approvalId}`))
+          }
+        })
+      })
+
+    // 2) Ambiguous duplicate allow_once options fall back to approval prompt
+    nextPermissionOptions = [
+      { optionId: 'allow-a', name: 'Allow A', kind: 'allow_once' },
+      { optionId: 'allow-b', name: 'Allow B', kind: 'allow_once' },
+      { optionId: 'deny-1', name: 'Reject', kind: 'reject_once' },
+    ]
+    const runAmb = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      modeId: 'full-access',
+      prompt: 'ambiguous allow',
+    })
+    await waitForApproval(runAmb.runId, 'allow-once', 'ambiguous')
+    await waitForRunEnd(ctx, runAmb.runId)
+    expect(approvalEvents).toHaveLength(1)
+
+    // Restore unambiguous options
+    nextPermissionOptions = [
+      { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'deny-1', name: 'Reject', kind: 'reject_once' },
+    ]
+
+    // 3) untrusted-trigger disallows unattended auto-accept and prompts user
+    const runUntrusted = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      modeId: 'full-access',
+      trustLevel: 'untrusted-trigger',
+      prompt: 'untrusted turn',
+    })
+    await waitForApproval(runUntrusted.runId, 'deny', 'untrusted')
+    await waitForRunEnd(ctx, runUntrusted.runId)
+    expect(approvalEvents).toHaveLength(2)
+
+    // 4) Switching to/from full-access mid-turn is rejected
+    blockTurn = true
+    const turnEnteredPromise = new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 2500
+      const check = () => {
+        if (ref.releaseTurn) resolve()
+        else if (Date.now() > deadline) reject(new Error('Timed out waiting for blocked turn start'))
+        else setTimeout(check, 5)
+      }
+      check()
+    })
+    const runBlocked = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      modeId: 'full-access',
+      prompt: 'hold turn',
+    })
+    await turnEnteredPromise
+    const midSwitch = await agent.setSessionMode(ses.id, 'agy', 'plan')
+    expect(midSwitch.ok).toBe(false)
+    ref.releaseTurn?.()
+    await waitForRunEnd(ctx, runBlocked.runId)
+    blockTurn = false
+
+    // 5) Re-enable full-access, then agent sends current_mode_update('plan') -> resets autoAccept
+    const reEnable = await agent.setSessionMode(ses.id, 'agy', 'full-access')
+    expect(reEnable.ok).toBe(true)
+    ref.handlers?.onSessionUpdate({
+      sessionId: 'agy-ses-1',
+      update: { sessionUpdate: 'current_mode_update', currentModeId: 'plan' },
+    } as never)
+    for (let i = 0; i < 40; i += 1) {
+      if ((await agent.getSession(ses.id))?.modeId === 'plan') break
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect((await agent.getSession(ses.id))?.modeId).toBe('plan')
+    const runAfterAgentSwitch = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      prompt: 'should prompt after agent switch',
+    })
+    await waitForApproval(runAfterAgentSwitch.runId, 'allow-once', 'after-agent-switch')
+    await waitForRunEnd(ctx, runAfterAgentSwitch.runId)
+    expect(approvalEvents).toHaveLength(3)
+
+    // 6) Switching from plan back to native 'default' actually invokes session/set_mode('default')
+    setModeCalls.length = 0
+    currentNativeMode = 'plan'
+    const runBackDefault = await agent.sendMessage({
+      sessionId: ses.id,
+      runtimeId: 'agy',
+      modeId: 'default',
+      prompt: 'back to default',
+    })
+    await waitForApproval(runBackDefault.runId, 'allow-once', 'back-default')
+    await waitForRunEnd(ctx, runBackDefault.runId)
+    expect(setModeCalls).toContain('default')
+
+    unsubApproval()
+  })
+
+  it('probes per-model thinking options for agy in one refresh pass and restores initial model reasoning', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p26-agy-probe-'))
+    tempDirs.push(dir)
+    const userdataDir = path.join(dir, 'userdata')
+
+    const setModelHistory: string[] = []
+    const buildConfigOptions = (modelId: string) => {
+      const base: Array<Record<string, unknown>> = [
+        {
+          id: 'model',
+          category: 'model',
+          currentValue: modelId,
+          options: [
+            { value: 'gemini-pro', name: 'Gemini Pro' },
+            { value: 'claude-sonnet', name: 'Claude Sonnet' },
+            { value: 'orchestrator', name: 'Orchestrator' },
+          ],
+        },
+      ]
+      if (modelId === 'gemini-pro') {
+        base.push({
+          id: 'thought_level',
+          category: 'thought_level',
+          currentValue: 'medium',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+          ],
+        })
+      } else if (modelId === 'claude-sonnet') {
+        base.push({
+          id: 'thought_level',
+          category: 'thought_level',
+          currentValue: 'high',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+          ],
+        })
+      }
+      return base
+    }
+
+    const factory = async () => ({
+      pid: 4010,
+      async request(method: string, params: unknown) {
+        if (method === 'initialize') {
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
+          } as never
+        }
+        if (method === 'session/new') {
+          return {
+            sessionId: 'agy-probe-1',
+            configOptions: buildConfigOptions('gemini-pro'),
+            modes: {
+              currentModeId: 'default',
+              availableModes: [{ id: 'default', name: 'Default' }],
+            },
+          } as never
+        }
+        if (method === 'session/set_config_option') {
+          const modelId = String((params as { value?: string }).value)
+          setModelHistory.push(modelId)
+          return { configOptions: buildConfigOptions(modelId) } as never
+        }
+        return {} as never
+      },
+      notify: async () => undefined,
+      close: () => undefined,
+    })
+
+    const env1 = await createHostEnv(userdataDir)
+    const cfg1 = await env1.agent.getConfig()
+    await env1.agent.updateConfig({
+      externalRuntimes: {
+        ...cfg1.externalRuntimes,
+        agy: { ...cfg1.externalRuntimes.agy, enabled: true },
+      },
+    })
+    env1.agent.setAcpConnectionFactoryForTesting(factory)
+
+    const refreshed = await env1.agent.listModelsForProvider('acp', 'agy', { refresh: true })
+    expect(refreshed.currentModel).toBe('gemini-pro')
+    expect(refreshed.reasoningOptions?.map((r) => r.id)).toEqual(['low', 'medium', 'high'])
+    expect(refreshed.currentReasoning).toBe('medium')
+    expect(resolveReasoningForModel(refreshed, 'gemini-pro').options.map((r) => r.id)).toEqual([
+      'low',
+      'medium',
+      'high',
+    ])
+    expect(resolveReasoningForModel(refreshed, 'claude-sonnet').options.map((r) => r.id)).toEqual([
+      'low',
+      'high',
+    ])
+    expect(resolveReasoningForModel(refreshed, 'orchestrator').options).toEqual([])
+    expect(setModelHistory).toEqual(['claude-sonnet', 'orchestrator', 'gemini-pro'])
+    await env1.agent.providerCache.flush()
+
+    // Restart and verify persisted cache retains per-model reasoning including empty orchestrator
+    await env1.ctx.fiber.dispose()
+    activeContexts.pop()
+
+    const env2 = await createHostEnv(userdataDir)
+    await env2.agent.providerCache.load()
+    const afterRestart = await env2.agent.listModelsForProvider('acp', 'agy')
+    expect(afterRestart.cached).toBe(true)
+    expect(resolveReasoningForModel(afterRestart, 'claude-sonnet').options.map((r) => r.id)).toEqual([
+      'low',
+      'high',
+    ])
+    expect(resolveReasoningForModel(afterRestart, 'orchestrator').options).toEqual([])
+    expect(afterRestart.modes?.map((m) => m.id)).toEqual(['default', 'full-access'])
+  })
+
+  it('hides mode control for ACP with no modes and renders icon + unattended styling + Shift+Tab hint for agy full-access', async () => {
+    const agentPanelPath = '../packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx'
+    const i18nModPath = '../packages/builtin-plugins/src/i18n.tsx'
+    const { AgentPanel } = (await import(agentPanelPath)) as {
+      AgentPanel: React.FC<Record<string, unknown>>
+    }
+    const { I18nProvider } = (await import(i18nModPath)) as {
+      I18nProvider: React.FC<{ locale?: string; children?: React.ReactNode }>
+    }
+    const mockRpc = { invoke: async () => null, on: () => () => undefined }
+
+    const htmlNoModes = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(AgentPanel, {
+          rpc: mockRpc,
+          active: true,
+          exiting: false,
+          initialComposerTarget: { providerKind: 'acp', providerId: 'agy', modelId: 'm1' },
+          initialDiscoveryByKey: {
+            'acp:agy': { models: [{ id: 'm1', label: 'M1' }], source: 'acp', modes: [] },
+          },
+          onClose: () => undefined,
+        })
+      )
+    )
+    expect(htmlNoModes).not.toContain('data-composer-mode-source=')
+
+    const htmlFullAccess = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(AgentPanel, {
+          rpc: mockRpc,
+          active: true,
+          exiting: false,
+          initialComposerTarget: { providerKind: 'acp', providerId: 'agy', modelId: 'm1' },
+          initialDiscoveryByKey: {
+            'acp:agy': {
+              models: [{ id: 'm1', label: 'M1' }],
+              source: 'acp',
+              modes: [
+                {
+                  id: 'default',
+                  label: 'Default',
+                  icon: 'Shield',
+                  colorTier: 'safe',
+                  permissionTier: 'safe',
+                  isUnattended: false,
+                },
+                {
+                  id: 'full-access',
+                  label: '完全访问',
+                  desc: '自动批准工具权限请求，不再逐次弹窗确认',
+                  icon: 'ShieldOff',
+                  colorTier: 'dangerous',
+                  permissionTier: 'dangerous',
+                  isUnattended: true,
+                },
+              ],
+              currentMode: 'full-access',
+            },
+          },
+          onClose: () => undefined,
+        })
+      )
+    )
+    expect(htmlFullAccess).toContain('data-composer-mode-source="acp"')
+    expect(htmlFullAccess).toContain('data-composer-mode-id="full-access"')
+    expect(htmlFullAccess).toContain('data-composer-mode-icon="ShieldOff"')
+    expect(htmlFullAccess).toContain('data-composer-mode-unattended="true"')
+    expect(htmlFullAccess).toContain('Shift+Tab')
   })
 })

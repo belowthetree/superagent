@@ -11,7 +11,7 @@
 ## 核心特性
 
 - **智能优先空间桌面（`agent-deck`）**：智体主页居中，外部窗口卡片化堆叠翻页（`Win + ← / →`），支持右上角窗口挂起小窗（`Win + ↑` / `Win + W`）、快速切换到聊天界面（`Win + S`）、轻拟物显桌面（`Win + D`）、Spotlight 搜索（`Alt + Space`）、启动台（`Win`）、三栏羊皮纸文件浏览器（`Win + E`）与边缘下拉抽屉；配合独立 C 钩子 `sa-key-hook.exe` 与硬件级逃生舱（`Ctrl + Alt + Shift + Esc`）。
-- **统一桌面智体（Builtin LLM · ACP · MCP）**：支持工作区与会话归档/恢复、`Ctrl + Tab` 最近会话切换、斜杠指令（`/new`、`/clear`、`/compact`、`/memory`、`/settings`）、用量监控与分层审批；兼容 DeepSeek / OpenAI / Anthropic / Google / Ollama、外部 ACP 智能体（`opencode` / `agy` / `dsh`）及双向 MCP（Loopback + Streamable HTTP Server）。
+- **统一桌面智体（Builtin LLM · ACP · MCP）**：支持工作区与会话归档/恢复、`Ctrl + Tab` 最近会话切换、斜杠指令（`/new`、`/clear`、`/compact`、`/memory`、`/settings`）、用量监控与分层审批；兼容 DeepSeek / OpenAI / Anthropic / Google / Ollama、外部 ACP 智能体（`opencode` / `agy` / `dsh` / `codex`）及双向 MCP（Loopback + Streamable HTTP Server）。
 - **多路由 Agent、触发器、Hook 与长期记忆**：作用域受控的路由 Agent（`router.*` 工具与技能指引）、可插拔触发器（内置 `git.local`、`github.repo` 与插件扩展）、8 埋点及指令 Hook（`/new`、`/clear` 后台蒸馏 20 行路由长期记忆并在新会话锁定注入），以及三轨路由查看器（`Hook` · `Working Agent` · `Progress`，已结束 CI 默认折叠）。
 - **双端 Cordis 微内核与分级沙箱**：支持进程内热重启宿主/渲染双核；Tier 1（`esbuild` JIT + `iframe` + `node:vm`）与 Tier 2（`WebContentsView` + `utilityProcess`）分级隔离；支持 `.deskp` v2 预构建插件包与 AI 造物自愈工作台。
 
@@ -29,6 +29,7 @@
 | `Alt + A` / `Alt + E` | 呼出智体浮层 / 切换桌面编辑模式 |
 | `Ctrl + Tab` | 在最近会话间快速切换 |
 | `Ctrl + L` | 聊天界面快速聚焦到输入框 |
+| `Shift + Tab` | 聊天输入框内快速循环切换智能体模式 / 审批策略 |
 | `Ctrl + Alt + Shift + Esc` | 硬件级紧急逃生舱（冻结沙箱并退回原生桌面） |
 
 ## 快速开始
@@ -63,6 +64,11 @@ superagent/
 ```
 
 提升 `package.json` 的 `version` 并推送到 `main` 后，`.github/workflows/release.yml` 会自动构建并发布 Windows / macOS / Linux 三端便携包（也支持在 Actions 中勾选 `force` 手动重发）。
+
+## 借鉴与致谢
+
+- **[Paseo](https://github.com/getpaseo/paseo)**：借鉴了对话时间线展示（工具调用分组、diff / 终端 / 计划卡片、实时运行快照与消息队列）、斜杠指令交互、用量与上下文窗口监控，以及动态智能体模式设计（语义盾牌图标、客户端合成 `full-access` 免审批模式与警示色、Codex `auto-review`、`Shift + Tab` 模式循环切换与按模型思考强度探测）。
+- **[DeepSeek Harness（`dsh`）](https://github.com/deepseek-harness/deepseek-harness)**：借鉴了基于 [Cordis](https://github.com/cordiverse/cordis)（`@deepseek-ai/cordis`）的「一切皆插件」微内核架构，并参考了其 ACP（`--profile acp`）协议适配实现（配置选项与模型元组解析、权限审批快照关联，以及 terminal / elicitation 桥接）。
 
 ## 许可协议
 

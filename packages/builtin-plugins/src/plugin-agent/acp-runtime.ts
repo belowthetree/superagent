@@ -16,6 +16,7 @@ import {
   type SessionNotification,
 } from '@agentclientprotocol/sdk'
 import {
+  enrichProviderModeOption,
   expandEnvPlaceholders,
   type AcpTestResult,
   type AgentApprovalDecision,
@@ -516,6 +517,21 @@ const FALLBACK_ACP_MODELS: ProviderModelOption[] = [
   { id: 'default', label: '默认模型（跟随智能体）' },
 ]
 
+export const ACP_SYNTHETIC_FULL_ACCESS_MODE_ID = 'full-access'
+export const ACP_SYNTHETIC_FULL_ACCESS_MODE: ProviderModeOption = {
+  id: ACP_SYNTHETIC_FULL_ACCESS_MODE_ID,
+  label: '完全访问',
+  desc: '自动批准工具权限请求，不再逐次弹窗确认',
+  icon: 'ShieldOff',
+  colorTier: 'dangerous',
+  permissionTier: 'dangerous',
+  isUnattended: true,
+}
+
+const MAX_PER_MODEL_REASONING_PROBE = 24
+const PER_MODEL_PROBE_BUDGET_MS = 15_000
+const PER_MODEL_PROBE_STEP_TIMEOUT_MS = 5_000
+
 function extractAcpConfigOptions(resp: unknown): {
   models: ProviderModelOption[]
   modelConfigId: string
@@ -779,12 +795,19 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private readonly sessionMcpTools = new Map<string, Set<string>>() // localSessionId -> exposed MCP tool names
   private readonly activeRunByAcpSession = new Map<
     string,
-    { localSessionId: string; runId: string; emit: (ev: AgentEvent) => void }
+    {
+      localSessionId: string
+      runId: string
+      disallowUnattendedMode?: boolean
+      emit: (ev: AgentEvent) => void
+    }
   >()
   private readonly activeSessionByRun = new Map<string, string>() // runId -> acpSessionId
   private readonly toolSnapshots = new Map<string, AcpToolSnapshot>() // `${acpSessionId}:${toolCallId}` -> snapshot
   private readonly lastAppliedReasoningBySession = new Map<string, string>() // acpSessionId -> last explicit reasoning value
   private readonly lastAppliedModeBySession = new Map<string, string>() // acpSessionId -> last applied modeId
+  private readonly autoAcceptByAcpSession = new Map<string, boolean>() // acpSessionId -> synthetic full-access enabled
+  private readonly nativeModeByAcpSession = new Map<string, string>() // acpSessionId -> last reported native modeId
   private readonly onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
   private readonly onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
   private conn: AcpConnectionLike | null = null
@@ -826,6 +849,42 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.onModeEvent = opts.onModeEvent
   }
 
+  private isAntigravityRuntime(initInfo?: InitializeResponse | null): boolean {
+    const idLower = this.id.toLowerCase()
+    if (idLower === 'agy' || idLower.includes('antigravity')) return true
+    const cmd = this.config.command?.trim() ?? ''
+    if (cmd) {
+      const base = path.basename(cmd).replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
+      if (base === 'agy') return true
+    }
+    return (initInfo ?? this.initInfo)?.agentInfo?.name === 'Antigravity ACP Server'
+  }
+
+  private getAutoAcceptConfig(
+    initInfo?: InitializeResponse | null
+  ): { mode: ProviderModeOption; nativeMode: string } | null {
+    if (!this.isAntigravityRuntime(initInfo)) return null
+    return { mode: ACP_SYNTHETIC_FULL_ACCESS_MODE, nativeMode: 'default' }
+  }
+
+  private decorateModes(
+    nativeModes: ProviderModeOption[],
+    initInfo?: InitializeResponse | null
+  ): ProviderModeOption[] {
+    const hint = this.isAntigravityRuntime(initInfo) ? 'agy' : this.id
+    const decorated = nativeModes.map((m) => enrichProviderModeOption({ ...m }, hint))
+    const autoAcceptCfg = this.getAutoAcceptConfig(initInfo)
+    if (
+      autoAcceptCfg &&
+      decorated.length > 0 &&
+      decorated.some((m) => m.id === autoAcceptCfg.nativeMode) &&
+      !decorated.some((m) => m.id === autoAcceptCfg.mode.id || m.isUnattended === true)
+    ) {
+      decorated.push({ ...autoAcceptCfg.mode })
+    }
+    return decorated
+  }
+
   hydrateFromCache(entry: ProviderDiscoveryCacheEntry | null): void {
     if (!entry) return
     if (entry.models.length > 0) {
@@ -834,7 +893,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     if (entry.currentModel !== undefined) this.cachedCurrentModel = entry.currentModel
     if (entry.modelConfigId) this.cachedModelConfigId = entry.modelConfigId
     if (entry.modes && entry.modes.length > 0) {
-      this.cachedModes = entry.modes.map((m) => ({ ...m }))
+      this.cachedModes = this.decorateModes(entry.modes)
     }
     if (entry.currentMode !== undefined) this.cachedCurrentMode = entry.currentMode
     if (entry.modeConfigId) this.cachedModeConfigId = entry.modeConfigId
@@ -925,13 +984,20 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private rememberConfigOptions(
     resp: unknown,
     appliedModel: string | undefined,
-    opts?: { emitDiscovery?: boolean; sessionIdForEvent?: string; runIdForEvent?: string }
+    opts?: {
+      emitDiscovery?: boolean
+      sessionIdForEvent?: string
+      runIdForEvent?: string
+      acpSessionId?: string
+      initInfo?: InitializeResponse | null
+    }
   ): ExtractedAcpConfig {
     const prevMode = this.cachedCurrentMode
     const prevModesJson = JSON.stringify(this.cachedModes ?? [])
     const prevModelsJson = JSON.stringify(this.cachedModels ?? [])
     const prevReasoningJson = JSON.stringify(this.cachedReasoningOptions ?? [])
     const extracted = extractAcpConfigOptions(resp)
+    const autoAcceptCfg = this.getAutoAcceptConfig(opts?.initInfo)
     if (extracted.models.length > 0) {
       this.cachedModels = extracted.models
       this.cachedModelConfigId = extracted.modelConfigId
@@ -940,14 +1006,30 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       this.cachedCurrentModel = extracted.currentModel
     }
     if (extracted.modes.length > 0) {
-      this.cachedModes = extracted.modes
+      this.cachedModes = this.decorateModes(extracted.modes, opts?.initInfo)
       if (extracted.modeMechanism) this.cachedModeMechanism = extracted.modeMechanism
       if (extracted.modeConfigId) this.cachedModeConfigId = extracted.modeConfigId
     } else if (extracted.modeConfigId && extracted.modeConfigId !== 'mode') {
       this.cachedModeConfigId = extracted.modeConfigId
     }
     if (extracted.currentMode !== undefined) {
-      this.cachedCurrentMode = extracted.currentMode
+      if (opts?.acpSessionId) {
+        this.nativeModeByAcpSession.set(opts.acpSessionId, extracted.currentMode)
+      }
+      if (
+        opts?.acpSessionId &&
+        autoAcceptCfg &&
+        this.autoAcceptByAcpSession.get(opts.acpSessionId) === true
+      ) {
+        if (extracted.currentMode !== autoAcceptCfg.nativeMode) {
+          this.autoAcceptByAcpSession.set(opts.acpSessionId, false)
+          this.cachedCurrentMode = extracted.currentMode
+        } else {
+          this.cachedCurrentMode = autoAcceptCfg.mode.id
+        }
+      } else {
+        this.cachedCurrentMode = extracted.currentMode
+      }
     }
     const rec = resp as { configOptions?: unknown } | null
     const cleanExtractedModel =
@@ -1015,20 +1097,32 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         emitDiscovery: true,
         sessionIdForEvent: localSessionId,
         runIdForEvent: active?.runId,
+        acpSessionId: notification.sessionId,
       })
     } else if (update?.sessionUpdate === 'current_mode_update') {
       const rawModeId = (update as { currentModeId?: unknown }).currentModeId
       const nextMode = typeof rawModeId === 'string' ? rawModeId.trim() : ''
       if (nextMode) {
-        this.cachedCurrentMode = nextMode
-        this.lastAppliedModeBySession.set(notification.sessionId, nextMode)
+        this.nativeModeByAcpSession.set(notification.sessionId, nextMode)
+        const autoAcceptCfg = this.getAutoAcceptConfig()
+        let effectiveMode = nextMode
+        if (autoAcceptCfg && this.autoAcceptByAcpSession.get(notification.sessionId) === true) {
+          if (nextMode !== autoAcceptCfg.nativeMode) {
+            this.autoAcceptByAcpSession.set(notification.sessionId, false)
+            effectiveMode = nextMode
+          } else {
+            effectiveMode = autoAcceptCfg.mode.id
+          }
+        }
+        this.cachedCurrentMode = effectiveMode
+        this.lastAppliedModeBySession.set(notification.sessionId, effectiveMode)
         if (localSessionId) {
           this.onModeEvent?.({
             type: 'mode-updated',
             sessionId: localSessionId,
             ...(active?.runId ? { runId: active.runId } : {}),
             runtimeId: this.id,
-            currentMode: nextMode,
+            currentMode: effectiveMode,
             ...(this.cachedModes && this.cachedModes.length > 0
               ? { modes: this.cachedModes.map((m) => ({ ...m })) }
               : {}),
@@ -1358,7 +1452,26 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     req: RequestPermissionRequest
   ): Promise<RequestPermissionResponse> {
     const active = this.activeRunByAcpSession.get(req.sessionId)
-    if (!active || !this.permissionBridge) {
+    if (!active) {
+      return { outcome: { outcome: 'cancelled' } }
+    }
+    const autoAcceptCfg = this.getAutoAcceptConfig()
+    if (
+      autoAcceptCfg &&
+      !active.disallowUnattendedMode &&
+      this.autoAcceptByAcpSession.get(req.sessionId) === true &&
+      this.nativeModeByAcpSession.get(req.sessionId) === autoAcceptCfg.nativeMode
+    ) {
+      const allowOptions = req.options.filter((o) => o.kind.startsWith('allow'))
+      const allowOnce = allowOptions.find((o) => o.kind === 'allow_once')
+      if (
+        allowOnce &&
+        new Set(allowOptions.map((o) => o.kind)).size === allowOptions.length
+      ) {
+        return { outcome: { outcome: 'selected', optionId: allowOnce.optionId } }
+      }
+    }
+    if (!this.permissionBridge) {
       return { outcome: { outcome: 'cancelled' } }
     }
     // dsh-acp 仅在 permission 请求中传 { toolCall: { toolCallId } }，需回查先期 tool_call 快照
@@ -1591,35 +1704,95 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         ACP_HANDSHAKE_TIMEOUT_MS,
         `ACP session/new (${this.id})`
       )
+      const activeInit = probe ? probeInit : this.initInfo
       createdSessionId = created.sessionId
-      const initial = this.rememberConfigOptions(created, undefined)
+      const initial = this.rememberConfigOptions(created, undefined, { initInfo: activeInit })
       let models = initial.models.length > 0 ? initial.models : (this.cachedModels ?? [])
       let currentModel = initial.currentModel ?? this.cachedCurrentModel
-      let modes = initial.modes.length > 0 ? initial.modes : (this.cachedModes ?? [])
-      let currentMode = initial.currentMode ?? this.cachedCurrentMode
+      let modes = this.cachedModes ?? initial.modes
+      let currentMode = this.cachedCurrentMode ?? initial.currentMode
       let reasoningOptions = initial.reasoningOptions
       let currentReasoning = initial.currentReasoning
-      if (wantedModel && models.length > 0) {
+
+      const shouldProbeAllModels =
+        this.isAntigravityRuntime(activeInit) &&
+        this.supportsConfigOptions &&
+        models.length > 1 &&
+        (!wantedModel || Boolean(opts?.refresh))
+      let lastProbedModel = initial.currentModel
+      if (shouldProbeAllModels) {
+        const deadline = Date.now() + PER_MODEL_PROBE_BUDGET_MS
+        for (const candidate of models.slice(0, MAX_PER_MODEL_REASONING_PROBE)) {
+          if (candidate.id === initial.currentModel) continue
+          const remainingMs = deadline - Date.now()
+          if (remainingMs <= 0) break
+          const stepTimeout = Math.min(PER_MODEL_PROBE_STEP_TIMEOUT_MS, Math.max(1000, remainingMs))
+          const updated = await withTimeout(
+            targetConn.request<unknown>('session/set_config_option', {
+              sessionId: created.sessionId,
+              configId: initial.modelConfigId,
+              value: candidate.id,
+            }),
+            stepTimeout,
+            `ACP session/set_config_option (${this.id}:${candidate.id})`
+          ).catch(() => null)
+          if (updated) {
+            lastProbedModel = candidate.id
+            const after = this.rememberConfigOptions(updated, candidate.id, { initInfo: activeInit })
+            if (after.models.length > 0) models = after.models
+            if (this.cachedModes && this.cachedModes.length > 0) modes = this.cachedModes
+          }
+        }
+      }
+
+      const alignModel = wantedModel ?? initial.currentModel
+      const needSingleProbe = Boolean(
+        wantedModel &&
+          models.length > 0 &&
+          (!shouldProbeAllModels ||
+            !Object.prototype.hasOwnProperty.call(this.cachedReasoningByModel, wantedModel))
+      )
+      const needRestoreModel = Boolean(
+        shouldProbeAllModels && alignModel && lastProbedModel && lastProbedModel !== alignModel
+      )
+      if (needSingleProbe || needRestoreModel) {
+        const targetModelId = needSingleProbe ? wantedModel! : alignModel!
         const updated = await withTimeout(
           targetConn.request<unknown>('session/set_config_option', {
             sessionId: created.sessionId,
             configId: initial.modelConfigId,
-            value: wantedModel,
+            value: targetModelId,
           }),
-          ACP_HANDSHAKE_TIMEOUT_MS,
+          needSingleProbe ? ACP_HANDSHAKE_TIMEOUT_MS : PER_MODEL_PROBE_STEP_TIMEOUT_MS,
           `ACP session/set_config_option (${this.id})`
         ).catch(() => null)
         if (updated) {
-          const after = this.rememberConfigOptions(updated, wantedModel)
+          const after = this.rememberConfigOptions(updated, targetModelId, { initInfo: activeInit })
           if (after.models.length > 0) models = after.models
           if (after.currentModel !== undefined) currentModel = after.currentModel
-          if (after.modes.length > 0) modes = after.modes
-          if (after.currentMode !== undefined) currentMode = after.currentMode
+          if (this.cachedModes && this.cachedModes.length > 0) modes = this.cachedModes
+          if (this.cachedCurrentMode !== undefined) currentMode = this.cachedCurrentMode
           if (Array.isArray((updated as { configOptions?: unknown }).configOptions)) {
             reasoningOptions = after.reasoningOptions
             currentReasoning = after.currentReasoning
           }
         }
+      }
+
+      if (
+        shouldProbeAllModels &&
+        alignModel &&
+        Object.prototype.hasOwnProperty.call(this.cachedReasoningByModel, alignModel)
+      ) {
+        const alignedSnap = this.cachedReasoningByModel[alignModel]
+        reasoningOptions = alignedSnap.options.map((r) => ({ ...r }))
+        currentReasoning = alignedSnap.current
+        this.cachedReasoningOptions =
+          alignedSnap.options.length > 0 ? alignedSnap.options.map((r) => ({ ...r })) : null
+        this.cachedCurrentReasoning =
+          alignedSnap.options.length > 0 ? alignedSnap.current : undefined
+        this.cachedAppliedModelId = alignModel
+        if (!wantedModel) currentModel = alignModel
       }
       const reasoning =
         reasoningOptions.length > 0
@@ -1638,7 +1811,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       const reasoningByModel = cloneReasoningByModel()
       if (models.length > 0 || modes.length > 0) {
         // 即使智能体仅返回旧版 models.availableModels 或 set_config_option 返回空，也记录已探测的模型避免重复拉起进程
-        this.cachedAppliedModelId = wantedModel
+        this.cachedAppliedModelId = shouldProbeAllModels ? alignModel : wantedModel
         return {
           models: models.length > 0 ? models : FALLBACK_ACP_MODELS,
           source: models.length > 0 ? 'acp' : 'catalog',
@@ -1688,14 +1861,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
   }
 
-  private async applyModeToAcpSession(
+  private async applyNativeModeToAcpSession(
     conn: AcpConnectionLike,
     acpSessionId: string,
-    modeId: string,
-    localSessionId?: string,
-    opts?: { emitDiscovery?: boolean }
-  ): Promise<{ ok: boolean; currentMode?: string; modes?: ProviderModeOption[]; error?: string }> {
-    const cleanMode = modeId.trim()
+    nativeModeId: string,
+    localSessionId?: string
+  ): Promise<{ ok: boolean; nativeMode?: string; error?: string }> {
+    const cleanMode = nativeModeId.trim()
     if (!cleanMode) return { ok: false, error: 'modeId 不能为空' }
     const trySessionMode = async () =>
       conn.request<unknown>('session/set_mode', {
@@ -1723,25 +1895,18 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       try {
         const resp = await attempt.run()
         this.cachedModeMechanism = attempt.kind
-        this.lastAppliedModeBySession.set(acpSessionId, cleanMode)
-        this.cachedCurrentMode = cleanMode
+        let reportedNativeMode: string | undefined
         if (resp && typeof resp === 'object') {
-          this.rememberConfigOptions(resp, this.cachedAppliedModelId, {
+          const extracted = this.rememberConfigOptions(resp, this.cachedAppliedModelId, {
             emitDiscovery: false,
             sessionIdForEvent: localSessionId,
+            acpSessionId,
           })
+          reportedNativeMode = extracted.currentMode
         }
-        if (opts?.emitDiscovery !== false) {
-          const snap = this.getDiscoverySnapshot()
-          if (snap) this.onDiscoveryUpdate?.(snap)
-        }
-        return {
-          ok: true,
-          currentMode: this.cachedCurrentMode ?? cleanMode,
-          ...(this.cachedModes && this.cachedModes.length > 0
-            ? { modes: this.cachedModes.map((m) => ({ ...m })) }
-            : {}),
-        }
+        const finalNative = reportedNativeMode ?? cleanMode
+        this.nativeModeByAcpSession.set(acpSessionId, finalNative)
+        return { ok: true, nativeMode: finalNative }
       } catch (err) {
         lastError = err
       }
@@ -1749,6 +1914,85 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     return {
       ok: false,
       error: lastError instanceof Error ? lastError.message : String(lastError ?? '切换模式失败'),
+    }
+  }
+
+  private async applyModeToAcpSession(
+    conn: AcpConnectionLike,
+    acpSessionId: string,
+    modeId: string,
+    localSessionId?: string,
+    opts?: { emitDiscovery?: boolean }
+  ): Promise<{ ok: boolean; currentMode?: string; modes?: ProviderModeOption[]; error?: string }> {
+    const cleanMode = modeId.trim()
+    if (!cleanMode) return { ok: false, error: 'modeId 不能为空' }
+    const autoAcceptCfg = this.getAutoAcceptConfig()
+    const currentlyAutoAccept = this.autoAcceptByAcpSession.get(acpSessionId) === true
+    if (autoAcceptCfg && (cleanMode === autoAcceptCfg.mode.id || currentlyAutoAccept)) {
+      if (this.activeRunByAcpSession.has(acpSessionId)) {
+        return {
+          ok: false,
+          error: '当前轮次正在执行，请等待完成或停止后再切换完全访问模式',
+        }
+      }
+      const enableAutoAccept = cleanMode === autoAcceptCfg.mode.id
+      const targetNativeMode = enableAutoAccept ? autoAcceptCfg.nativeMode : cleanMode
+      this.autoAcceptByAcpSession.set(acpSessionId, false)
+      if (this.nativeModeByAcpSession.get(acpSessionId) !== targetNativeMode) {
+        const res = await this.applyNativeModeToAcpSession(
+          conn,
+          acpSessionId,
+          targetNativeMode,
+          localSessionId
+        )
+        if (!res.ok) {
+          return { ok: false, error: res.error }
+        }
+      }
+      if (this.nativeModeByAcpSession.get(acpSessionId) !== targetNativeMode) {
+        return {
+          ok: false,
+          error: `ACP 智能体未能切换到原生模式 '${targetNativeMode}'`,
+        }
+      }
+      this.autoAcceptByAcpSession.set(acpSessionId, enableAutoAccept)
+      this.lastAppliedModeBySession.set(acpSessionId, cleanMode)
+      this.cachedCurrentMode = cleanMode
+      if (opts?.emitDiscovery !== false) {
+        const snap = this.getDiscoverySnapshot()
+        if (snap) this.onDiscoveryUpdate?.(snap)
+      }
+      return {
+        ok: true,
+        currentMode: cleanMode,
+        ...(this.cachedModes && this.cachedModes.length > 0
+          ? { modes: this.cachedModes.map((m) => ({ ...m })) }
+          : {}),
+      }
+    }
+
+    const nativeRes = await this.applyNativeModeToAcpSession(
+      conn,
+      acpSessionId,
+      cleanMode,
+      localSessionId
+    )
+    if (!nativeRes.ok) {
+      return { ok: false, error: nativeRes.error }
+    }
+    const finalMode = nativeRes.nativeMode ?? cleanMode
+    this.lastAppliedModeBySession.set(acpSessionId, finalMode)
+    this.cachedCurrentMode = finalMode
+    if (opts?.emitDiscovery !== false) {
+      const snap = this.getDiscoverySnapshot()
+      if (snap) this.onDiscoveryUpdate?.(snap)
+    }
+    return {
+      ok: true,
+      currentMode: finalMode,
+      ...(this.cachedModes && this.cachedModes.length > 0
+        ? { modes: this.cachedModes.map((m) => ({ ...m })) }
+        : {}),
     }
   }
 
@@ -1794,6 +2038,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       model?: string
       reasoningEffort?: string
       modeId?: string
+      disallowUnattendedMode?: boolean
       activeDisplayId?: string
       workspaceCwd?: string
       attachments?: unknown[]
@@ -1865,6 +2110,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         this.sessionMcpTools.delete(req.sessionId)
         this.lastAppliedReasoningBySession.delete(acpSessionId)
         this.lastAppliedModeBySession.delete(acpSessionId)
+        this.autoAcceptByAcpSession.delete(acpSessionId)
+        this.nativeModeByAcpSession.delete(acpSessionId)
         acpSessionId = undefined
         reopenedForTools = true
       }
@@ -1903,6 +2150,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           emitDiscovery: true,
           sessionIdForEvent: req.sessionId,
           runIdForEvent: req.runId,
+          acpSessionId,
         })
       } else {
         this.localSessionByAcpSession.set(acpSessionId, req.sessionId)
@@ -1923,19 +2171,27 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             emitDiscovery: true,
             sessionIdForEvent: req.sessionId,
             runIdForEvent: req.runId,
+            acpSessionId,
           })
         }
       }
 
-      const targetMode = req.modeId?.trim()
-      if (
-        targetMode &&
-        targetMode !== 'default' &&
-        (isNewSession || this.lastAppliedModeBySession.get(acpSessionId) !== targetMode)
-      ) {
-        await this.applyModeToAcpSession(conn, acpSessionId, targetMode, req.sessionId).catch(
-          () => undefined
-        )
+      const autoAcceptCfg = this.getAutoAcceptConfig()
+      let targetMode = req.modeId?.trim()
+      if (req.disallowUnattendedMode && autoAcceptCfg && targetMode === autoAcceptCfg.mode.id) {
+        targetMode = autoAcceptCfg.nativeMode
+      }
+      const hasDefaultMode = Boolean(this.cachedModes?.some((m) => m.id === 'default'))
+      if (targetMode && (targetMode !== 'default' || hasDefaultMode)) {
+        const shouldApplyMode = isNewSession
+          ? targetMode !== this.nativeModeByAcpSession.get(acpSessionId) ||
+            targetMode === autoAcceptCfg?.mode.id
+          : this.lastAppliedModeBySession.get(acpSessionId) !== targetMode
+        if (shouldApplyMode) {
+          await this.applyModeToAcpSession(conn, acpSessionId, targetMode, req.sessionId).catch(
+            () => undefined
+          )
+        }
       }
 
       const hasEmptyDefaultOption = Boolean(
@@ -1965,6 +2221,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             emitDiscovery: true,
             sessionIdForEvent: req.sessionId,
             runIdForEvent: req.runId,
+            acpSessionId,
           })
         }
       }
@@ -1972,6 +2229,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       this.activeRunByAcpSession.set(acpSessionId, {
         localSessionId: req.sessionId,
         runId: req.runId,
+        disallowUnattendedMode: req.disallowUnattendedMode,
         emit: emitTracked,
       })
       this.activeSessionByRun.set(req.runId, acpSessionId)
@@ -2107,6 +2365,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.sessionMcpTools.delete(localSessionId)
     this.lastAppliedReasoningBySession.delete(acpSessionId)
     this.lastAppliedModeBySession.delete(acpSessionId)
+    this.autoAcceptByAcpSession.delete(acpSessionId)
+    this.nativeModeByAcpSession.delete(acpSessionId)
     const conn = this.conn
     if (conn && supportsSessionCloseCap(this.initInfo)) {
       await conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
@@ -2130,6 +2390,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.sessionMcpTools.clear()
     this.lastAppliedReasoningBySession.clear()
     this.lastAppliedModeBySession.clear()
+    this.autoAcceptByAcpSession.clear()
+    this.nativeModeByAcpSession.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()
     this.toolSnapshots.clear()

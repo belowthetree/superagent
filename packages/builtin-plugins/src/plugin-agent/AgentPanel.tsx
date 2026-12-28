@@ -19,6 +19,10 @@ import {
   Settings,
   Shield,
   ShieldAlert,
+  ShieldCheck,
+  ShieldEllipsis,
+  ShieldOff,
+  ShieldPlus,
   Sparkles,
   Square,
   Trash2,
@@ -29,9 +33,11 @@ import {
   DEFAULT_SEARCH_ROUTER_ID,
   MAX_MEMORY_LINES,
   REASONING_EFFORT_OPTIONS,
+  enrichProviderModeOption,
   getDeckDirections,
   isLocalAgentRuntimeConfig,
   normalizeMemoryLine,
+  resolveNextModeId,
   resolveReasoningForModel,
   type AgentActiveRunSnapshot,
   type AgentApprovalDecision,
@@ -53,6 +59,7 @@ import {
   type DeckState,
   type LlmProviderConfig,
   type MergedDeskConfig,
+  type ProviderModeIcon,
   type ProviderModeOption,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
@@ -138,6 +145,93 @@ function sessionMatchesAcpRuntime(
   )
 }
 
+function renderModeIcon(
+  icon?: ProviderModeIcon,
+  size = 12,
+  className = 'shrink-0 opacity-80',
+  style?: React.CSSProperties
+): React.ReactElement {
+  switch (icon) {
+    case 'ShieldEllipsis':
+      return <ShieldEllipsis size={size} className={className} style={style} />
+    case 'ShieldPlus':
+      return <ShieldPlus size={size} className={className} style={style} />
+    case 'ShieldCheck':
+      return <ShieldCheck size={size} className={className} style={style} />
+    case 'ShieldAlert':
+      return <ShieldAlert size={size} className={className} style={style} />
+    case 'ShieldOff':
+      return <ShieldOff size={size} className={className} style={style} />
+    default:
+      return <Shield size={size} className={className} style={style} />
+  }
+}
+
+function localizeModeOptionWith(
+  opt: ProviderModeOption,
+  runtimeHint: string,
+  l: (zh: string, en: string, vars?: Record<string, string | number>) => string
+): ProviderModeOption {
+  const enriched = enrichProviderModeOption(opt, runtimeHint)
+  switch (enriched.id) {
+    case 'read-only':
+      return {
+        ...enriched,
+        label: enriched.label === '只读模式' ? l('只读模式', 'Read-only') : enriched.label,
+        desc:
+          enriched.desc === '仅允许读取分析工作区，修改与命令需审批确认'
+            ? l(
+                '仅允许读取分析工作区，修改与命令需审批确认',
+                'Read and analyze only; edits and commands require approval'
+              )
+            : enriched.desc,
+      }
+    case 'auto':
+      return {
+        ...enriched,
+        label: enriched.label === '默认权限' ? l('默认权限', 'Default') : enriched.label,
+        desc:
+          enriched.desc === '工作区内可编辑与运行命令，越界或高危操作需审批'
+            ? l(
+                '工作区内可编辑与运行命令，越界或高危操作需审批',
+                'Edit and run commands inside workspace; approve risky actions'
+              )
+            : enriched.desc,
+      }
+    case 'auto-review':
+      return {
+        ...enriched,
+        label: enriched.label === '自动审核' ? l('自动审核', 'Auto-review') : enriched.label,
+        desc:
+          enriched.desc === '工作区可写权限，常规审批交由自动审核子智能体评估'
+            ? l(
+                '工作区可写权限，常规审批交由自动审核子智能体评估',
+                'Workspace write permissions; eligible approvals routed to auto-reviewer'
+              )
+            : enriched.desc,
+      }
+    case 'full-access':
+      return {
+        ...enriched,
+        label: enriched.label === '完全访问' ? l('完全访问', 'Full Access') : enriched.label,
+        desc:
+          enriched.desc === '无审批限制执行文件修改、命令与网络操作'
+            ? l(
+                '无审批限制执行文件修改、命令与网络操作',
+                'Edit files, run commands, and access network without prompts'
+              )
+            : enriched.desc === '自动批准工具权限请求，不再逐次弹窗确认'
+              ? l(
+                  '自动批准工具权限请求，不再逐次弹窗确认',
+                  'Approve tool permission requests automatically without asking'
+                )
+              : enriched.desc,
+      }
+    default:
+      return enriched
+  }
+}
+
 export const AgentPanel: React.FC<AgentPanelProps> = ({
   rpc,
   activeDisplayId,
@@ -185,7 +279,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [l]
   )
   const policyOptions = useMemo<
-    Array<{ id: AgentApprovalPolicy; label: string; desc: string }>
+    Array<{ id: AgentApprovalPolicy; label: string; desc: string; icon: ProviderModeIcon }>
   >(
     () => [
       {
@@ -195,6 +289,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           '每次变更与危险操作都需确认',
           'Require approval for all mutations and dangerous actions'
         ),
+        icon: 'Shield',
       },
       {
         id: 'balanced',
@@ -203,6 +298,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           '变更可按会话放行，危险始终确认',
           'Allow mutations per session; always confirm dangerous actions'
         ),
+        icon: 'ShieldCheck',
       },
       {
         id: 'trusted',
@@ -211,6 +307,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           '变更自动放行，危险始终确认',
           'Auto-allow mutations; always confirm dangerous actions'
         ),
+        icon: 'ShieldAlert',
       },
     ],
     [l]
@@ -392,11 +489,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const autoSentContextKeyRef = useRef<string | null>(null)
   const userOverrodeSearchRoleRef = useRef(false)
   const userSelectedTargetRef = useRef(false)
+  const userChangedTargetForSessionRef = useRef(false)
   const activeProviderIdRef = useRef(activeProviderId)
   const activeProviderModelRef = useRef(activeProviderModel)
   const composerTargetRef = useRef(composerTarget)
   const reasoningEffortRef = useRef(reasoningEffort)
   const acpModeIdRef = useRef(acpModeId)
+  const applyAcpModeSelectionRef = useRef<
+    (modeId: string, opts?: { announce?: boolean }) => Promise<void>
+  >(async () => undefined)
   const reasoningInitializedRef = useRef(false)
   const reasoningPopoverRef = useRef<HTMLDivElement>(null)
   const policyPopoverRef = useRef<HTMLDivElement>(null)
@@ -491,6 +592,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       ])
       if (seq !== loadSessionSeqRef.current) return
       if (detail) {
+        userChangedTargetForSessionRef.current = false
         if (detail.id !== activeSessionIdRef.current) {
           switchDraftForSession(detail.id)
           setPendingUserMessage(null)
@@ -526,15 +628,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           }
           return cur
         })
-        const lastAssistantModel = [...detail.messages]
+        const lastSameRuntimeModel = [...detail.messages]
           .reverse()
-          .find((m) => m.role === 'assistant' && m.model)?.model
+          .find(
+            (m) =>
+              m.role === 'assistant' &&
+              m.model &&
+              (m.runtimeId
+                ? m.runtimeId === detail.runtimeId
+                : detail.runtimeId === 'builtin')
+          )?.model
         if (detail.providerKind === 'acp' && detail.providerId) {
           userSelectedTargetRef.current = true
           setComposerTarget({
             providerKind: 'acp',
             providerId: detail.providerId,
-            modelId: lastAssistantModel || detail.modelId || 'default',
+            modelId: detail.modelId || lastSameRuntimeModel || 'default',
           })
           if (detail.reasoningEffort && detail.reasoningEffort !== 'default') {
             setReasoningEffort(detail.reasoningEffort)
@@ -545,7 +654,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setComposerTarget({
             providerKind: 'llm',
             providerId: detail.providerId,
-            modelId: lastAssistantModel || detail.modelId || activeProviderModelRef.current,
+            modelId: detail.modelId || lastSameRuntimeModel || activeProviderModelRef.current,
           })
           if (detail.reasoningEffort && detail.reasoningEffort !== 'default') {
             setReasoningEffort(detail.reasoningEffort)
@@ -556,17 +665,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setComposerTarget({
             providerKind: 'acp',
             providerId: detail.runtimeId,
-            modelId: lastAssistantModel || detail.modelId || 'default',
+            modelId: detail.modelId || lastSameRuntimeModel || 'default',
           })
           setAcpModeId(detail.modeId ?? '')
         } else {
           setComposerTarget((prev) =>
             prev.providerKind === 'llm'
-              ? { ...prev, modelId: lastAssistantModel || prev.modelId }
+              ? { ...prev, modelId: detail.modelId || lastSameRuntimeModel || prev.modelId }
               : {
                   providerKind: 'llm',
                   providerId: activeProviderIdRef.current,
-                  modelId: lastAssistantModel || activeProviderModelRef.current,
+                  modelId: detail.modelId || lastSameRuntimeModel || activeProviderModelRef.current,
                 }
           )
           setAcpModeId('')
@@ -714,6 +823,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }),
       rpc.on('router:updated', () => {
         void refreshRouters()
+        if (
+          activeSessionRef.current?.sessionKind === 'router' &&
+          activeSessionRef.current.id &&
+          !userChangedTargetForSessionRef.current
+        ) {
+          void loadSession(activeSessionRef.current.id)
+        }
       }),
       rpc.on('agent:tools-updated', () => {
         setToolsRefreshTick((t) => t + 1)
@@ -1002,10 +1118,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           const created = await rpc
             .invoke<AgentSessionDetail>('agent.createSession', {
               runtimeId,
+              providerKind: composerTargetRef.current.providerKind,
+              providerId:
+                composerTargetRef.current.providerKind === 'acp'
+                  ? runtimeId
+                  : composerTargetRef.current.providerId || undefined,
+              ...(composerTargetRef.current.modelId
+                ? { modelId: composerTargetRef.current.modelId }
+                : {}),
+              ...(composerTargetRef.current.providerKind === 'acp' && acpModeIdRef.current
+                ? { modeId: acpModeIdRef.current }
+                : {}),
               ...(newTarget.workspaceId ? { workspaceId: newTarget.workspaceId } : {}),
             })
             .catch(() => null)
           if (created) {
+            userChangedTargetForSessionRef.current = false
             const shouldArchivePrev =
               Boolean(prevSession) &&
               !prevSession!.archived &&
@@ -1113,45 +1241,33 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           const arg = clientCmd.arg.trim()
           const target = composerTargetRef.current
           if (target.providerKind === 'acp') {
-            const modes = providerDiscoveryByKeyRef.current[`acp:${target.providerId}`]?.modes ?? []
-            if (modes.length > 0) {
-              const matched = modes.find(
-                (m) => m.id.toLowerCase() === arg.toLowerCase()
+            const modes = (
+              providerDiscoveryByKeyRef.current[`acp:${target.providerId}`]?.modes ?? []
+            ).map((m) => localizeModeOptionWith(m, target.providerId, l))
+            if (modes.length === 0) {
+              showNotice(
+                l(
+                  '当前 ACP 智能体未上报可切换模式',
+                  'The active ACP agent has not reported switchable modes'
+                )
               )
-              if (matched) {
-                setAcpModeId(matched.id)
-                const matchedSessionId = sessionMatchesAcpRuntime(
-                  activeSessionRef.current,
-                  target.providerId
-                )
-                  ? (activeSessionIdRef.current ?? undefined)
-                  : undefined
-                const res = await rpc
-                  .invoke<{ ok: boolean; currentMode?: string; error?: string }>(
-                    'agent.setSessionMode',
-                    matchedSessionId,
-                    target.providerId,
-                    matched.id
-                  )
-                  .catch(() => null)
-                if (res?.ok) {
-                  showNotice(
-                    l('已切换模式为：{label}', 'Switched mode to: {label}', {
-                      label: localizeAcpModeOption(matched).label,
-                    })
-                  )
-                } else {
-                  showNotice(res?.error || l('切换模式失败', 'Failed to switch mode'))
-                }
-              } else {
-                showNotice(
-                  l('用法：/policy <{modes}>', 'Usage: /policy <{modes}>', {
-                    modes: modes.map((m) => m.id).join('|'),
-                  })
-                )
-              }
               return
             }
+            const lowerArg = arg.toLowerCase()
+            const matched = modes.find(
+              (m) =>
+                m.id.toLowerCase() === lowerArg || m.label.toLowerCase() === lowerArg
+            )
+            if (matched) {
+              await applyAcpModeSelectionRef.current(matched.id, { announce: true })
+            } else {
+              showNotice(
+                l('用法：/policy <{modes}>', 'Usage: /policy <{modes}>', {
+                  modes: modes.map((m) => m.id).join('|'),
+                })
+              )
+            }
+            return
           }
           const lowerArg = arg.toLowerCase()
           if (lowerArg === 'strict' || lowerArg === 'balanced' || lowerArg === 'trusted') {
@@ -1208,9 +1324,23 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         const created = await rpc
           .invoke<AgentSessionDetail>('agent.createSession', {
             runtimeId: useSearchRole ? 'builtin' : sessionRuntimeId,
+            ...(!useSearchRole
+              ? {
+                  providerKind: target.providerKind,
+                  providerId:
+                    target.providerKind === 'acp'
+                      ? target.providerId
+                      : target.providerId || undefined,
+                  ...(target.modelId ? { modelId: target.modelId } : {}),
+                  ...(target.providerKind === 'acp' && acpModeIdRef.current
+                    ? { modeId: acpModeIdRef.current }
+                    : {}),
+                }
+              : {}),
           })
           .catch(() => null)
         if (created) {
+          userChangedTargetForSessionRef.current = false
           targetSessionId = created.id
           activeSessionIdRef.current = created.id
           setActiveSessionId(created.id)
@@ -1255,10 +1385,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       ) {
         payload.reasoningEffort = chosenEffort
       }
+      const isExistingRouterSession =
+        Boolean(targetSessionId) && activeSessionRef.current?.sessionKind === 'router'
       if (useSearchRole) {
         payload.role = 'search'
       } else if (opts?.runtimeId) {
         payload.runtimeId = opts.runtimeId
+      } else if (isExistingRouterSession && !userChangedTargetForSessionRef.current) {
+        if (target.providerKind === 'acp' && acpModeIdRef.current) {
+          payload.modeId = acpModeIdRef.current
+        }
       } else if (target.providerKind === 'acp') {
         payload.runtimeId = target.providerId
         if (target.modelId) payload.model = target.modelId
@@ -1445,6 +1581,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     (next: ComposerTarget) => {
       userOverrodeSearchRoleRef.current = true
       userSelectedTargetRef.current = true
+      userChangedTargetForSessionRef.current = true
       if (
         next.providerKind !== composerTargetRef.current.providerKind ||
         next.providerId !== composerTargetRef.current.providerId
@@ -1482,49 +1619,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   const localizeAcpModeOption = useCallback(
-    (opt: ProviderModeOption): ProviderModeOption => {
-      switch (opt.id) {
-        case 'read-only':
-          return {
-            ...opt,
-            label: opt.label === '只读模式' ? l('只读模式', 'Read-only') : opt.label,
-            desc:
-              opt.desc === '仅允许读取分析工作区，修改与命令需审批确认'
-                ? l(
-                    '仅允许读取分析工作区，修改与命令需审批确认',
-                    'Read and analyze only; edits and commands require approval'
-                  )
-                : opt.desc,
-          }
-        case 'auto':
-          return {
-            ...opt,
-            label: opt.label === '默认权限' ? l('默认权限', 'Default') : opt.label,
-            desc:
-              opt.desc === '工作区内可编辑与运行命令，越界或高危操作需审批'
-                ? l(
-                    '工作区内可编辑与运行命令，越界或高危操作需审批',
-                    'Edit and run commands inside workspace; approve risky actions'
-                  )
-                : opt.desc,
-          }
-        case 'full-access':
-          return {
-            ...opt,
-            label: opt.label === '完全访问' ? l('完全访问', 'Full Access') : opt.label,
-            desc:
-              opt.desc === '无审批限制执行文件修改、命令与网络操作'
-                ? l(
-                    '无审批限制执行文件修改、命令与网络操作',
-                    'Edit files, run commands, and access network without prompts'
-                  )
-                : opt.desc,
-          }
-        default:
-          return opt
-      }
-    },
-    [l]
+    (opt: ProviderModeOption): ProviderModeOption =>
+      localizeModeOptionWith(opt, composerTarget.providerId, l),
+    [composerTarget.providerId, l]
   )
 
   const isAcpComposer = composerTarget.providerKind === 'acp'
@@ -1540,6 +1637,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [activeAcpDiscovery?.modes, localizeAcpModeOption]
   )
   const useAcpModes = isAcpComposer && activeAcpModes.length > 0
+  const showModeControl = !isAcpComposer || activeAcpModes.length > 0
+  const canCycleMode =
+    (!isAcpComposer && policyOptions.length > 1) || (useAcpModes && activeAcpModes.length > 1)
   const effectiveAcpModeId = useMemo(() => {
     if (!useAcpModes) return ''
     const hasId = (id?: string) => Boolean(id && activeAcpModes.some((m) => m.id === id))
@@ -1564,6 +1664,52 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const providerDiscoveryByKeyRef = useRef(providerDiscoveryByKey)
   providerDiscoveryByKeyRef.current = providerDiscoveryByKey
+
+  const applyAcpModeSelection = useCallback(
+    async (modeId: string, opts?: { announce?: boolean }) => {
+      const target = composerTargetRef.current
+      if (target.providerKind !== 'acp' || !target.providerId) return
+      const prevModeId = acpModeIdRef.current
+      const modes = (
+        providerDiscoveryByKeyRef.current[`acp:${target.providerId}`]?.modes ?? []
+      ).map((m) => localizeModeOptionWith(m, target.providerId, l))
+      const matched = modes.find((m) => m.id === modeId)
+      acpModeIdRef.current = modeId
+      setAcpModeId(modeId)
+      const matchedSessionId = sessionMatchesAcpRuntime(
+        activeSessionRef.current,
+        target.providerId
+      )
+        ? (activeSessionIdRef.current ?? undefined)
+        : undefined
+      try {
+        const res = await rpc.invoke<{
+          ok: boolean
+          currentMode?: string
+          error?: string
+        }>('agent.setSessionMode', matchedSessionId, target.providerId, modeId)
+        if (res && !res.ok) {
+          acpModeIdRef.current = prevModeId
+          setAcpModeId(prevModeId)
+          if (res.error) showNotice(res.error)
+          return
+        }
+        if (opts?.announce) {
+          showNotice(
+            l('已切换模式为：{label}', 'Switched mode to: {label}', {
+              label: matched?.label ?? modeId,
+            })
+          )
+        }
+      } catch (err) {
+        acpModeIdRef.current = prevModeId
+        setAcpModeId(prevModeId)
+        showNotice(err instanceof Error ? err.message : String(err))
+      }
+    },
+    [rpc, l, showNotice]
+  )
+  applyAcpModeSelectionRef.current = applyAcpModeSelection
 
   const resolvedReasoning = useMemo(
     () => resolveReasoningForModel(activeDiscovery, composerTarget.modelId),
@@ -2027,18 +2173,35 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const wsRuntimeUsable =
       wsDefaultRuntime === 'builtin' ||
       Boolean(wsDefaultRuntime && agentConfig?.externalRuntimes?.[wsDefaultRuntime]?.enabled)
-    const runtimeId = wsRuntimeUsable && wsDefaultRuntime
-      ? wsDefaultRuntime
+    const useWsRuntime = Boolean(wsRuntimeUsable && wsDefaultRuntime)
+    const runtimeId = useWsRuntime
+      ? wsDefaultRuntime!
       : composerTarget.providerKind === 'acp'
         ? composerTarget.providerId
         : 'builtin'
+    const matchComposer =
+      !useWsRuntime ||
+      (runtimeId === 'builtin'
+        ? composerTarget.providerKind === 'llm'
+        : composerTarget.providerKind === 'acp' && composerTarget.providerId === runtimeId)
     const created = await rpc
       .invoke<AgentSessionDetail>('agent.createSession', {
         runtimeId,
+        providerKind: runtimeId === 'builtin' ? 'llm' : 'acp',
+        ...(runtimeId === 'builtin'
+          ? matchComposer && composerTarget.providerId
+            ? { providerId: composerTarget.providerId }
+            : {}
+          : { providerId: runtimeId }),
+        ...(matchComposer && composerTarget.modelId ? { modelId: composerTarget.modelId } : {}),
+        ...(matchComposer && runtimeId !== 'builtin' && acpModeIdRef.current
+          ? { modeId: acpModeIdRef.current }
+          : {}),
         ...(workspaceId ? { workspaceId } : {}),
       })
       .catch(() => null)
     if (created) {
+      userChangedTargetForSessionRef.current = false
       switchDraftForSession(created.id)
       setDraft(null)
       setPendingUserMessage(null)
@@ -2099,6 +2262,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           return
         }
         loadSessionSeqRef.current += 1
+        userChangedTargetForSessionRef.current = false
         setDraft(null)
         setPendingUserMessage(null)
         setQueuedMessages([])
@@ -2169,6 +2333,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return
     }
     loadSessionSeqRef.current += 1
+    userChangedTargetForSessionRef.current = false
     draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
     setDraft(null)
     setPendingUserMessage(null)
@@ -2579,6 +2744,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             onFallbackToBuiltin={() => {
               userOverrodeSearchRoleRef.current = true
               userSelectedTargetRef.current = true
+              userChangedTargetForSessionRef.current = true
               setComposerTarget({
                 providerKind: 'llm',
                 providerId: activeProviderId,
@@ -3003,7 +3169,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       setSlashActiveIdx((i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length)
                       return
                     }
-                    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
                       e.preventDefault()
                       const picked = filteredSlashCommands[slashActiveIdx]
                       if (picked) handleApplySlashCommand(picked)
@@ -3023,6 +3189,51 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         return
                       }
                     }
+                  }
+                  if (
+                    !slashMenuOpen &&
+                    e.key === 'Tab' &&
+                    e.shiftKey &&
+                    !e.ctrlKey &&
+                    !e.metaKey &&
+                    !e.altKey &&
+                    canCycleMode &&
+                    !activeSession?.archived
+                  ) {
+                    e.preventDefault()
+                    if (e.repeat) return
+                    if (useAcpModes) {
+                      const nextId = resolveNextModeId(activeAcpModes, effectiveAcpModeId)
+                      if (nextId) void applyAcpModeSelection(nextId, { announce: true })
+                    } else {
+                      const currentPolicy = agentConfig?.approvalPolicy ?? 'balanced'
+                      const nextPolicy = resolveNextModeId(
+                        policyOptions,
+                        currentPolicy
+                      ) as AgentApprovalPolicy | null
+                      if (nextPolicy) {
+                        const nextLabel =
+                          policyOptions.find((p) => p.id === nextPolicy)?.label ?? nextPolicy
+                        void rpc
+                          .invoke<AgentConfig>('agent.updateConfig', {
+                            approvalPolicy: nextPolicy,
+                          })
+                          .then((cfg) => {
+                            if (cfg) setAgentConfig(cfg)
+                            showNotice(
+                              l(
+                                '已切换工具审批策略为：{label}',
+                                'Tool approval policy set to: {label}',
+                                { label: nextLabel }
+                              )
+                            )
+                          })
+                          .catch((err) => {
+                            showNotice(err instanceof Error ? err.message : String(err))
+                          })
+                      }
+                    }
+                    return
                   }
                   if (!slashMenuOpen && e.key === 'ArrowUp' && input === '') {
                     const lastUser = [...(activeSessionRef.current?.messages ?? [])]
@@ -3221,236 +3432,278 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     </div>
                   )}
 
-                  <div ref={policyPopoverRef} className="relative shrink-0">
-                    {(() => {
-                      const activeModeObj = useAcpModes
-                        ? activeAcpModes.find((m) => m.id === effectiveAcpModeId)
-                        : undefined
-                      const activePolicyObj = policyOptions.find(
-                        (p) => p.id === (agentConfig?.approvalPolicy ?? 'balanced')
-                      )
-                      const acpRuntimeLabel =
-                        agentConfig?.externalRuntimes?.[composerTarget.providerId]?.label ||
-                        composerTarget.providerId
-                      const buttonLabel = useAcpModes
-                        ? (activeModeObj?.label ?? effectiveAcpModeId)
-                        : (activePolicyObj?.label ?? l('平衡', 'Balanced'))
-                      const buttonTitle = useAcpModes
-                        ? (activeModeObj?.desc || l('{name} 模式', '{name} mode', { name: acpRuntimeLabel }))
-                        : (activePolicyObj?.desc ?? l('工具审批策略', 'Tool approval policy'))
-                      return (
-                        <>
-                          <button
-                            type="button"
-                            data-composer-mode-source={useAcpModes ? 'acp' : 'policy'}
-                            data-composer-mode-id={
-                              useAcpModes
-                                ? effectiveAcpModeId
-                                : (agentConfig?.approvalPolicy ?? 'balanced')
-                            }
-                            onClick={() => setPolicyPopoverOpen((v) => !v)}
-                            title={buttonTitle}
-                            aria-label={
-                              useAcpModes
-                                ? l('切换模式：{label}', 'Switch mode: {label}', { label: buttonLabel })
-                                : l('切换工具审批策略', 'Switch tool approval policy')
-                            }
-                            aria-expanded={policyPopoverOpen}
-                            className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
-                            style={{
-                              background: policyPopoverOpen ? 'var(--desk-bg-hover)' : 'transparent',
-                              color: 'var(--desk-text-secondary)',
-                            }}
-                            onMouseEnter={(e) => {
-                              if (!policyPopoverOpen) {
-                                e.currentTarget.style.background = 'var(--desk-bg-hover)'
+                  {showModeControl && (
+                    <div ref={policyPopoverRef} className="relative shrink-0">
+                      {(() => {
+                        const activeModeObj = useAcpModes
+                          ? activeAcpModes.find((m) => m.id === effectiveAcpModeId)
+                          : undefined
+                        const activePolicyObj = policyOptions.find(
+                          (p) => p.id === (agentConfig?.approvalPolicy ?? 'balanced')
+                        )
+                        const acpRuntimeLabel =
+                          agentConfig?.externalRuntimes?.[composerTarget.providerId]?.label ||
+                          composerTarget.providerId
+                        const activeIcon: ProviderModeIcon = useAcpModes
+                          ? (activeModeObj?.icon ?? 'Shield')
+                          : (activePolicyObj?.icon ?? 'ShieldCheck')
+                        const isUnattendedActive = Boolean(
+                          useAcpModes &&
+                            (activeModeObj?.isUnattended ||
+                              activeModeObj?.colorTier === 'dangerous')
+                        )
+                        const buttonLabel = useAcpModes
+                          ? (activeModeObj?.label ?? effectiveAcpModeId)
+                          : (activePolicyObj?.label ?? l('平衡', 'Balanced'))
+                        const baseTitle = useAcpModes
+                          ? (activeModeObj?.desc ||
+                            l('{name} 模式', '{name} mode', { name: acpRuntimeLabel }))
+                          : (activePolicyObj?.desc ?? l('工具审批策略', 'Tool approval policy'))
+                        const buttonTitle = canCycleMode
+                          ? `${baseTitle} (Shift+Tab)`
+                          : baseTitle
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              data-composer-mode-source={useAcpModes ? 'acp' : 'policy'}
+                              data-composer-mode-id={
+                                useAcpModes
+                                  ? effectiveAcpModeId
+                                  : (agentConfig?.approvalPolicy ?? 'balanced')
                               }
-                            }}
-                            onMouseLeave={(e) => {
-                              if (!policyPopoverOpen) {
-                                e.currentTarget.style.background = 'transparent'
+                              data-composer-mode-icon={activeIcon}
+                              data-composer-mode-unattended={isUnattendedActive ? 'true' : 'false'}
+                              onClick={() => setPolicyPopoverOpen((v) => !v)}
+                              title={buttonTitle}
+                              aria-label={
+                                useAcpModes
+                                  ? l('切换模式：{label}', 'Switch mode: {label}', {
+                                      label: buttonLabel,
+                                    })
+                                  : l('切换工具审批策略', 'Switch tool approval policy')
                               }
-                            }}
-                          >
-                            <Shield size={12} className="shrink-0 opacity-80" />
-                            <span>{buttonLabel}</span>
-                            <ChevronDown size={11} className="shrink-0 opacity-70" />
-                          </button>
-
-                          {policyPopoverOpen && (
-                            <div
-                              className="absolute bottom-full left-0 mb-2 w-[260px] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                              aria-expanded={policyPopoverOpen}
+                              className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
                               style={{
-                                zIndex: 60,
-                                boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
+                                background: isUnattendedActive
+                                  ? 'var(--desk-danger-soft)'
+                                  : policyPopoverOpen
+                                    ? 'var(--desk-bg-hover)'
+                                    : 'transparent',
+                                color: isUnattendedActive
+                                  ? 'var(--desk-danger)'
+                                  : 'var(--desk-text-secondary)',
+                              }}
+                              onMouseEnter={(e) => {
+                                if (!policyPopoverOpen && !isUnattendedActive) {
+                                  e.currentTarget.style.background = 'var(--desk-bg-hover)'
+                                }
+                              }}
+                              onMouseLeave={(e) => {
+                                if (!policyPopoverOpen && !isUnattendedActive) {
+                                  e.currentTarget.style.background = 'transparent'
+                                }
                               }}
                             >
-                              {isAcpComposer && (
-                                <div
-                                  className="px-2 py-1 mb-0.5 flex items-center justify-between gap-2"
-                                  style={{ borderBottom: '1px solid var(--desk-separator)' }}
-                                >
-                                  <span
-                                    className="text-[11px] font-medium truncate"
-                                    style={{ color: 'var(--desk-text-secondary)' }}
-                                  >
-                                    {useAcpModes
-                                      ? l('{name} 模式', '{name} Modes', { name: acpRuntimeLabel })
-                                      : l('工具审批策略', 'Tool Approval Policy')}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    data-refresh-acp-modes="true"
-                                    disabled={refreshingDiscovery}
-                                    onClick={() => void handleRefreshActiveDiscovery()}
-                                    className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
-                                    title={l('刷新模型与模式', 'Refresh models & modes')}
-                                    aria-label={l('刷新模型与模式', 'Refresh models & modes')}
-                                  >
-                                    {refreshingDiscovery ? (
-                                      <Loader2 size={11} className="animate-spin" />
-                                    ) : (
-                                      <RefreshCw size={11} />
-                                    )}
-                                  </button>
-                                </div>
+                              {renderModeIcon(
+                                activeIcon,
+                                12,
+                                isUnattendedActive ? 'shrink-0' : 'shrink-0 opacity-80',
+                                isUnattendedActive ? { color: 'var(--desk-danger)' } : undefined
                               )}
+                              <span>{buttonLabel}</span>
+                              <ChevronDown size={11} className="shrink-0 opacity-70" />
+                            </button>
 
-                              {useAcpModes
-                                ? activeAcpModes.map((opt) => {
-                                    const selected = effectiveAcpModeId === opt.id
-                                    return (
-                                      <button
-                                        key={`acp-mode-${opt.id}`}
-                                        type="button"
-                                        onClick={() => {
-                                          setPolicyPopoverOpen(false)
-                                          setAcpModeId(opt.id)
-                                          const matchedSessionId = sessionMatchesAcpRuntime(
-                                            activeSessionRef.current,
-                                            composerTarget.providerId
-                                          )
-                                            ? (activeSessionIdRef.current ?? undefined)
-                                            : undefined
-                                          void rpc
-                                            .invoke<{
-                                              ok: boolean
-                                              currentMode?: string
-                                              error?: string
-                                            }>(
-                                              'agent.setSessionMode',
-                                              matchedSessionId,
-                                              composerTarget.providerId,
-                                              opt.id
-                                            )
-                                            .then((res) => {
-                                              if (res && !res.ok && res.error) {
-                                                showNotice(res.error)
+                            {policyPopoverOpen && (
+                              <div
+                                className="absolute bottom-full left-0 mb-2 w-[276px] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                                style={{
+                                  zIndex: 60,
+                                  boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
+                                }}
+                              >
+                                {isAcpComposer && (
+                                  <div
+                                    className="px-2 py-1 mb-0.5 flex items-center justify-between gap-2"
+                                    style={{ borderBottom: '1px solid var(--desk-separator)' }}
+                                  >
+                                    <span
+                                      className="text-[11px] font-medium truncate"
+                                      style={{ color: 'var(--desk-text-secondary)' }}
+                                    >
+                                      {l('{name} 模式', '{name} Modes', { name: acpRuntimeLabel })}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      data-refresh-acp-modes="true"
+                                      disabled={refreshingDiscovery}
+                                      onClick={() => void handleRefreshActiveDiscovery()}
+                                      className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
+                                      title={l('刷新模型与模式', 'Refresh models & modes')}
+                                      aria-label={l('刷新模型与模式', 'Refresh models & modes')}
+                                    >
+                                      {refreshingDiscovery ? (
+                                        <Loader2 size={11} className="animate-spin" />
+                                      ) : (
+                                        <RefreshCw size={11} />
+                                      )}
+                                    </button>
+                                  </div>
+                                )}
+
+                                {useAcpModes
+                                  ? activeAcpModes.map((opt) => {
+                                      const selected = effectiveAcpModeId === opt.id
+                                      const isUnattended = Boolean(
+                                        opt.isUnattended || opt.colorTier === 'dangerous'
+                                      )
+                                      return (
+                                        <button
+                                          key={`acp-mode-${opt.id}`}
+                                          type="button"
+                                          onClick={() => {
+                                            setPolicyPopoverOpen(false)
+                                            void applyAcpModeSelection(opt.id)
+                                          }}
+                                          className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
+                                          style={{
+                                            background: selected
+                                              ? isUnattended
+                                                ? 'var(--desk-danger-soft)'
+                                                : 'var(--desk-accent-soft)'
+                                              : 'transparent',
+                                          }}
+                                          onMouseEnter={(e) => {
+                                            if (!selected) {
+                                              e.currentTarget.style.background =
+                                                'var(--desk-bg-hover)'
+                                            }
+                                          }}
+                                          onMouseLeave={(e) => {
+                                            if (!selected) {
+                                              e.currentTarget.style.background = 'transparent'
+                                            }
+                                          }}
+                                        >
+                                          {renderModeIcon(
+                                            opt.icon,
+                                            13,
+                                            'shrink-0 mt-0.5',
+                                            isUnattended
+                                              ? { color: 'var(--desk-danger)' }
+                                              : { color: 'var(--desk-text-secondary)' }
+                                          )}
+                                          <div className="min-w-0 flex-1">
+                                            <div
+                                              className="text-[12px] font-medium flex items-center gap-1.5"
+                                              style={
+                                                isUnattended
+                                                  ? { color: 'var(--desk-danger)' }
+                                                  : undefined
                                               }
-                                            })
-                                            .catch((err) => {
-                                              showNotice(
-                                                err instanceof Error ? err.message : String(err)
-                                              )
-                                            })
-                                        }}
-                                        className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
-                                        style={{
-                                          background: selected
-                                            ? 'var(--desk-accent-soft)'
-                                            : 'transparent',
-                                        }}
-                                        onMouseEnter={(e) => {
-                                          if (!selected) {
-                                            e.currentTarget.style.background =
-                                              'var(--desk-bg-hover)'
-                                          }
-                                        }}
-                                        onMouseLeave={(e) => {
-                                          if (!selected) {
-                                            e.currentTarget.style.background = 'transparent'
-                                          }
-                                        }}
-                                      >
-                                        <div className="min-w-0 flex-1">
-                                          <div className="text-[12px] font-medium">{opt.label}</div>
-                                          {opt.desc && (
+                                            >
+                                              <span className="truncate">{opt.label}</span>
+                                              {opt.isUnattended && (
+                                                <span
+                                                  className="desk-chip text-[9.5px] px-1.5 py-0 leading-4 shrink-0"
+                                                  style={{
+                                                    background: 'var(--desk-danger-soft)',
+                                                    color: 'var(--desk-danger)',
+                                                  }}
+                                                >
+                                                  {l('免审批', 'Unattended')}
+                                                </span>
+                                              )}
+                                            </div>
+                                            {opt.desc && (
+                                              <div
+                                                className="text-[10.5px] leading-snug"
+                                                style={{ color: 'var(--desk-text-secondary)' }}
+                                              >
+                                                {opt.desc}
+                                              </div>
+                                            )}
+                                          </div>
+                                          {selected && (
+                                            <Check
+                                              size={13}
+                                              className="shrink-0 mt-0.5"
+                                              style={{
+                                                color: isUnattended
+                                                  ? 'var(--desk-danger)'
+                                                  : 'var(--desk-accent)',
+                                              }}
+                                            />
+                                          )}
+                                        </button>
+                                      )
+                                    })
+                                  : policyOptions.map((opt) => {
+                                      const selected =
+                                        (agentConfig?.approvalPolicy ?? 'balanced') === opt.id
+                                      return (
+                                        <button
+                                          key={opt.id}
+                                          type="button"
+                                          onClick={() => {
+                                            setPolicyPopoverOpen(false)
+                                            void rpc
+                                              .invoke<AgentConfig>('agent.updateConfig', {
+                                                approvalPolicy: opt.id,
+                                              })
+                                              .then((cfg) => cfg && setAgentConfig(cfg))
+                                          }}
+                                          className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
+                                          style={{
+                                            background: selected
+                                              ? 'var(--desk-accent-soft)'
+                                              : 'transparent',
+                                          }}
+                                          onMouseEnter={(e) => {
+                                            if (!selected) {
+                                              e.currentTarget.style.background =
+                                                'var(--desk-bg-hover)'
+                                            }
+                                          }}
+                                          onMouseLeave={(e) => {
+                                            if (!selected) {
+                                              e.currentTarget.style.background = 'transparent'
+                                            }
+                                          }}
+                                        >
+                                          {renderModeIcon(opt.icon, 13, 'shrink-0 mt-0.5', {
+                                            color: 'var(--desk-text-secondary)',
+                                          })}
+                                          <div className="min-w-0 flex-1">
+                                            <div className="text-[12px] font-medium">
+                                              {opt.label}
+                                            </div>
                                             <div
                                               className="text-[10.5px] leading-snug"
                                               style={{ color: 'var(--desk-text-secondary)' }}
                                             >
                                               {opt.desc}
                                             </div>
-                                          )}
-                                        </div>
-                                        {selected && (
-                                          <Check
-                                            size={13}
-                                            className="shrink-0 mt-0.5"
-                                            style={{ color: 'var(--desk-accent)' }}
-                                          />
-                                        )}
-                                      </button>
-                                    )
-                                  })
-                                : policyOptions.map((opt) => {
-                                    const selected =
-                                      (agentConfig?.approvalPolicy ?? 'balanced') === opt.id
-                                    return (
-                                      <button
-                                        key={opt.id}
-                                        type="button"
-                                        onClick={() => {
-                                          setPolicyPopoverOpen(false)
-                                          void rpc
-                                            .invoke<AgentConfig>('agent.updateConfig', {
-                                              approvalPolicy: opt.id,
-                                            })
-                                            .then((cfg) => cfg && setAgentConfig(cfg))
-                                        }}
-                                        className="w-full px-2.5 py-2 rounded-lg flex items-start gap-2 text-left cursor-pointer transition-colors"
-                                        style={{
-                                          background: selected
-                                            ? 'var(--desk-accent-soft)'
-                                            : 'transparent',
-                                        }}
-                                        onMouseEnter={(e) => {
-                                          if (!selected) {
-                                            e.currentTarget.style.background =
-                                              'var(--desk-bg-hover)'
-                                          }
-                                        }}
-                                        onMouseLeave={(e) => {
-                                          if (!selected) {
-                                            e.currentTarget.style.background = 'transparent'
-                                          }
-                                        }}
-                                      >
-                                        <div className="min-w-0 flex-1">
-                                          <div className="text-[12px] font-medium">{opt.label}</div>
-                                          <div
-                                            className="text-[10.5px] leading-snug"
-                                            style={{ color: 'var(--desk-text-secondary)' }}
-                                          >
-                                            {opt.desc}
                                           </div>
-                                        </div>
-                                        {selected && (
-                                          <Check
-                                            size={13}
-                                            className="shrink-0 mt-0.5"
-                                            style={{ color: 'var(--desk-accent)' }}
-                                          />
-                                        )}
-                                      </button>
-                                    )
-                                  })}
-                            </div>
-                          )}
-                        </>
-                      )
-                    })()}
-                  </div>
+                                          {selected && (
+                                            <Check
+                                              size={13}
+                                              className="shrink-0 mt-0.5"
+                                              style={{ color: 'var(--desk-accent)' }}
+                                            />
+                                          )}
+                                        </button>
+                                      )
+                                    })}
+                              </div>
+                            )}
+                          </>
+                        )
+                      })()}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">

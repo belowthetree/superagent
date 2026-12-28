@@ -172,6 +172,7 @@ export interface AgentRuntimeAdapter {
       model?: string
       reasoningEffort?: string
       modeId?: string
+      disallowUnattendedMode?: boolean
       activeDisplayId?: string
       workspaceCwd?: string
       attachments?: unknown[]
@@ -311,8 +312,23 @@ export interface AgentServiceContract {
     providerId?: string
     modelId?: string
     reasoningEffort?: string
+    modeId?: string
     tags?: string[]
   }): Promise<AgentSessionDetail>
+  updateSessionTarget(
+    sessionId: string,
+    patch: {
+      runtimeId: string
+      providerKind?: 'llm' | 'acp'
+      providerId?: string
+      modelId?: string
+      clearModelId?: boolean
+      reasoningEffort?: string
+      clearReasoningEffort?: boolean
+      modeId?: string
+      clearModeId?: boolean
+    }
+  ): Promise<AgentSessionMeta | null>
   renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null>
   pinSession(sessionId: string, pinned: boolean): Promise<AgentSessionMeta | null>
   archiveSession(sessionId: string, archived: boolean): Promise<AgentSessionMeta | null>

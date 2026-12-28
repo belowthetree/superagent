@@ -516,6 +516,33 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     await this.readyPromise
     const updated = await this.store.updateRouter(id, patch)
     if (!updated) return null
+    if (patch.runtime && updated.persistentSessionId && this.ownerCtx.get('agent')) {
+      const target = await this.resolveRouterExecutionTarget(
+        updated,
+        updated.id === DEFAULT_SEARCH_ROUTER_ID
+      ).catch(() => null)
+      if (target) {
+        const existingSes = await this.ownerCtx.agent
+          .getSession(updated.persistentSessionId)
+          .catch(() => null)
+        if (existingSes) {
+          const nextRuntime = target.runtimeId || 'builtin'
+          const runtimeChanged = existingSes.runtimeId !== nextRuntime
+          await this.ownerCtx.agent
+            .updateSessionTarget(existingSes.id, {
+              runtimeId: nextRuntime,
+              providerKind: nextRuntime === 'builtin' ? 'llm' : 'acp',
+              providerId: nextRuntime === 'builtin' ? target.providerId : nextRuntime,
+              modelId: target.model,
+              clearModelId: !target.model,
+              reasoningEffort: target.reasoningEffort,
+              clearReasoningEffort: !target.reasoningEffort,
+              clearModeId: nextRuntime === 'builtin' || runtimeChanged,
+            })
+            .catch(() => undefined)
+        }
+      }
+    }
     const triggers = await this.store.listTriggers(id)
     if (!updated.enabled) {
       for (const t of triggers) {
@@ -1106,6 +1133,24 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         return existing
       }
     }
+    const buildRouterSessionTarget = (routerCfg: RouterAgentConfig) => {
+      const rt = routerCfg.runtime.runtimeId || 'builtin'
+      const isAcp = routerCfg.runtime.providerKind === 'acp' || rt !== 'builtin'
+      const resolvedRt = isAcp ? (routerCfg.runtime.providerId || rt) : 'builtin'
+      return {
+        runtimeId: resolvedRt,
+        providerKind: isAcp ? ('acp' as const) : ('llm' as const),
+        ...(isAcp
+          ? { providerId: resolvedRt }
+          : routerCfg.runtime.providerId
+            ? { providerId: routerCfg.runtime.providerId }
+            : {}),
+        ...(routerCfg.runtime.modelId ? { modelId: routerCfg.runtime.modelId } : {}),
+        ...(routerCfg.runtime.reasoningEffort && routerCfg.runtime.reasoningEffort !== 'default'
+          ? { reasoningEffort: routerCfg.runtime.reasoningEffort }
+          : {}),
+      }
+    }
     if (router.sessionStrategy === 'persistent') {
       if (router.persistentSessionId) {
         const existing = await this.ownerCtx.agent.getSession(router.persistentSessionId)
@@ -1113,7 +1158,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
       const created = await this.ownerCtx.agent.createSession({
         title: router.name,
-        runtimeId: router.runtime.runtimeId || 'builtin',
+        ...buildRouterSessionTarget(router),
         sessionKind: 'router',
         routerId: router.id,
       })
@@ -1129,7 +1174,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
       const created = await this.ownerCtx.agent.createSession({
         title: opts.title || `${router.name} · ${opts.correlationId.slice(-6)}`,
-        runtimeId: router.runtime.runtimeId || 'builtin',
+        ...buildRouterSessionTarget(router),
         sessionKind: 'router',
         routerId: router.id,
       })
@@ -1138,7 +1183,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     }
     return this.ownerCtx.agent.createSession({
       title: opts?.title || `${router.name} · 触发`,
-      runtimeId: router.runtime.runtimeId || 'builtin',
+      ...buildRouterSessionTarget(router),
       sessionKind: 'router',
       routerId: router.id,
     })
@@ -1147,9 +1192,37 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
   private async resolveRouterExecutionTarget(
     router: RouterAgentConfig,
     isSearchEntry: boolean,
-    req?: AgentSendMessageRequest
-  ): Promise<{ runtimeId: string; providerId?: string; model?: string; reasoningEffort?: string }> {
+    req?: AgentSendMessageRequest,
+    opts?: { allowRequestTargetOverride?: boolean }
+  ): Promise<{
+    runtimeId: string
+    providerId?: string
+    model?: string
+    reasoningEffort?: string
+    modeId?: string
+  }> {
     const normalizeEffort = (v?: string) => (typeof v === 'string' && v !== 'default' ? v : undefined)
+    const reqMode = req?.modeId?.trim() || undefined
+
+    // 0) 路由会话内用户显式在输入框切换了运行目标
+    if (opts?.allowRequestTargetOverride && req?.runtimeId) {
+      if (req.runtimeId !== 'builtin') {
+        return {
+          runtimeId: req.runtimeId,
+          model: req.model && req.model !== 'default' ? req.model : undefined,
+          reasoningEffort: normalizeEffort(req.reasoningEffort),
+          ...(reqMode ? { modeId: reqMode } : {}),
+        }
+      }
+      if (req.providerId) {
+        return {
+          runtimeId: 'builtin',
+          providerId: req.providerId,
+          model: req.model || undefined,
+          reasoningEffort: normalizeEffort(req.reasoningEffort),
+        }
+      }
+    }
 
     // 1) 路由显式绑定 ACP 运行时
     if (
@@ -1162,6 +1235,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         reasoningEffort:
           normalizeEffort(router.runtime.reasoningEffort) ??
           normalizeEffort(req?.reasoningEffort),
+        ...(reqMode ? { modeId: reqMode } : {}),
       }
     }
 
@@ -1200,6 +1274,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
             runtimeId: binding.providerId,
             model: binding.modelId || undefined,
             reasoningEffort: bindingEffort,
+            ...(reqMode ? { modeId: reqMode } : {}),
           }
         }
       }
@@ -1242,7 +1317,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     router: RouterAgentConfig,
     turn: QueuedTriggerTurn,
     rawReq?: AgentSendMessageRequest,
-    isSearchEntry = false
+    isSearchEntry = false,
+    allowRequestTargetOverride = false
   ): Promise<AgentSendMessageResult> {
     const session = await this.resolveRouterSession(router, {
       preferredSessionId: turn.sessionId,
@@ -1327,7 +1403,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       if (this.disposed || !this.activeRunMeta.has(preRunId)) {
         throw new Error('Router run aborted')
       }
-      const target = await this.resolveRouterExecutionTarget(router, isSearchEntry, rawReq)
+      const target = await this.resolveRouterExecutionTarget(router, isSearchEntry, rawReq, {
+        allowRequestTargetOverride,
+      })
       const toolPolicy =
         router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : DEFAULT_ROUTER_TOOL_POLICY
       const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
@@ -1375,6 +1453,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         providerId: target.providerId,
         model: target.model,
         reasoningEffort: target.reasoningEffort,
+        ...(target.modeId ? { modeId: target.modeId } : {}),
         activeDisplayId: rawReq?.activeDisplayId,
         attachments: rawReq?.attachments,
         provenance: turn.provenance,
@@ -1535,7 +1614,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         visitedRouterIds: [router.id],
       },
       req,
-      router.id === DEFAULT_SEARCH_ROUTER_ID
+      router.id === DEFAULT_SEARCH_ROUTER_ID,
+      true
     )
   }
 
@@ -1622,9 +1702,18 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         router,
         router.id === DEFAULT_SEARCH_ROUTER_ID
       )
+      const isAcpTarget = target.runtimeId !== 'builtin'
       const created = await this.ownerCtx.agent.createSession({
         title: router.name,
         runtimeId: target.runtimeId || 'builtin',
+        providerKind: isAcpTarget ? 'acp' : 'llm',
+        ...(isAcpTarget
+          ? { providerId: target.runtimeId }
+          : target.providerId
+            ? { providerId: target.providerId }
+            : {}),
+        ...(target.model ? { modelId: target.model } : {}),
+        ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
         sessionKind: 'router',
         routerId: router.id,
       })
