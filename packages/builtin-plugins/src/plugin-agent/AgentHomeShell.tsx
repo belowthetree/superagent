@@ -189,7 +189,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           >
             <div
               className={`${isCompactPeek ? 'w-7 h-7' : 'w-8 h-8'} rounded-xl flex items-center justify-center`}
-              style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
+              style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#10b981' }}
             >
               <Bot size={isCompactPeek ? 13 : 15} />
             </div>
@@ -226,7 +226,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
             <div className="flex flex-col items-center gap-2">
               <div
                 className={`${isCompactPeek ? 'w-7 h-7' : 'w-8 h-8'} rounded-xl flex items-center justify-center`}
-                style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
+                style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#10b981' }}
               >
                 {agentStatus.runningCount > 0 ? (
                   <Loader2 size={isCompactPeek ? 13 : 15} className="animate-spin" />

@@ -337,6 +337,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   const groupedByStatus = useMemo(() => {
     const running: AgentSessionMeta[] = []
     const waiting: AgentSessionMeta[] = []
+    const completed: AgentSessionMeta[] = []
     const idle: AgentSessionMeta[] = []
     for (const s of regularSessions) {
       const item = sidebarItemByRepId.get(s.id)
@@ -345,6 +346,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         waiting.push(s)
       } else if (status === 'running' || (!status && runningSessionIds.has(s.id))) {
         running.push(s)
+      } else if (status === 'unread' || (!status && Boolean(s.unread))) {
+        completed.push(s)
       } else {
         idle.push(s)
       }
@@ -352,9 +355,10 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     return [
       { key: 'waiting', label: l('待审批', 'Awaiting approval'), items: waiting, dotColor: 'var(--desk-warning)' },
       { key: 'running', label: l('运行中', 'Running'), items: running, dotColor: 'var(--desk-accent)' },
+      { key: 'unread', label: l('已完成', 'Completed'), items: completed, dotColor: 'var(--desk-success)' },
       { key: 'idle', label: l('空闲', 'Idle'), items: idle, dotColor: 'var(--desk-text-secondary)' },
     ].filter((g) => g.items.length > 0)
-  }, [regularSessions, runningSessionIds, pendingApprovalSessionIds, l])
+  }, [regularSessions, sidebarItemByRepId, runningSessionIds, pendingApprovalSessionIds, l])
 
   const visibleSessionIds = useMemo(() => {
     const ids = new Set<string>()
@@ -654,11 +658,12 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               />
             ) : isRunning ? (
               <Loader2 size={11} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
-            ) : hasUnread && !selected ? (
+            ) : hasUnread ? (
               <span
+                data-unread-dot="true"
                 className="w-2 h-2 rounded-full"
-                style={{ background: 'var(--desk-accent)' }}
-                title={l('有新回复', 'Unread reply')}
+                style={{ background: 'var(--desk-success)' }}
+                title={l('输出已完成（未读）', 'Output finished (unread)')}
               />
             ) : (
               <span

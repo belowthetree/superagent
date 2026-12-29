@@ -87,8 +87,8 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
           : 'var(--desk-text-secondary)'
 
   const size = 16
-  const stroke = 2
-  const r = (size - stroke) / 2
+  const stroke = 1.75
+  const r = 6
   const circumference = 2 * Math.PI * r
   const dashOffset = pct === null ? circumference : circumference * (1 - pct / 100)
   const costText = usage ? formatUsd(usage.costUsd) : null
@@ -113,10 +113,16 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
               })
             : l('查看用量与上下文窗口', 'View usage and context window')
         }
-        className="select-none h-7 px-1.5 rounded-full inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--desk-bg-hover)]"
-        style={{ color: 'var(--desk-text-secondary)' }}
+        className="select-none h-8 px-2 rounded-full inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors hover:bg-[var(--desk-bg-hover)]"
+        style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-md)' }}
       >
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden="true">
+        <svg
+          width={size}
+          height={size}
+          viewBox={`0 0 ${size} ${size}`}
+          className="w-4 h-4 shrink-0"
+          aria-hidden="true"
+        >
           <circle
             cx={size / 2}
             cy={size / 2}
@@ -141,7 +147,7 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
           )}
         </svg>
         {pct !== null && (
-          <span className="tabular-nums text-[10.5px] font-medium" style={{ color: ringColor }}>
+          <span className="tabular-nums font-medium" style={{ color: ringColor }}>
             {Math.round(pct)}%
           </span>
         )}

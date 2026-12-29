@@ -11,6 +11,7 @@ import {
   FileEdit,
   FileText,
   Globe,
+  Image as ImageIcon,
   ListChecks,
   ListTodo,
   Loader2,
@@ -25,6 +26,7 @@ import {
 import {
   formatAcpModelDisplay,
   type AgentMessageBlock,
+  type AgentSessionAttachment,
   type AgentSessionMessage,
   type AgentToolCallRecord,
   type ToolCallKind,
@@ -79,10 +81,26 @@ export interface ConversationErrorBanner {
   fallbackRuntimeId?: string
 }
 
+export interface PendingUserImagePreview {
+  id: string
+  name: string
+  dataUrl: string
+  width?: number
+  height?: number
+}
+
 export interface PendingUserMessage {
   id: string
   content: string
+  attachments?: PendingUserImagePreview[]
   createdAt: number
+}
+
+export interface ConversationImagePreviewItem {
+  url: string
+  name: string
+  width?: number
+  height?: number
 }
 
 export interface ConversationStreamProps {
@@ -95,11 +113,176 @@ export interface ConversationStreamProps {
   onSelectStarterPrompt: (prompt: string) => void
   onRetryPrompt?: (prompt: string) => void
   onCopyText?: (text: string) => Promise<void> | void
+  getCachedAttachmentUrl?: (sessionId: string, attachmentId: string) => string | undefined
+  loadAttachmentUrl?: (sessionId: string, attachmentId: string) => Promise<string | null>
+  onPreviewImage?: (img: ConversationImagePreviewItem) => void
   errorBanner: ConversationErrorBanner | null
   onDismissError?: () => void
   onFallbackToBuiltin: () => void
   scrollEndRef?: React.RefObject<HTMLDivElement | null>
   initialExpandedIds?: readonly string[]
+}
+
+const SessionImageTile: React.FC<{
+  sessionId: string
+  attachment: AgentSessionAttachment
+  getCachedAttachmentUrl?: (sessionId: string, attachmentId: string) => string | undefined
+  loadAttachmentUrl?: (sessionId: string, attachmentId: string) => Promise<string | null>
+  onPreviewImage?: (img: ConversationImagePreviewItem) => void
+}> = ({ sessionId, attachment, getCachedAttachmentUrl, loadAttachmentUrl, onPreviewImage }) => {
+  const { l } = useI18n()
+  const [url, setUrl] = useState<string | null>(
+    () => getCachedAttachmentUrl?.(sessionId, attachment.id) ?? null
+  )
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    const cached = getCachedAttachmentUrl?.(sessionId, attachment.id)
+    if (cached) {
+      setUrl(cached)
+      setFailed(false)
+      return
+    }
+    if (!loadAttachmentUrl) return
+    let alive = true
+    void loadAttachmentUrl(sessionId, attachment.id)
+      .then((res) => {
+        if (!alive) return
+        if (res) {
+          setUrl(res)
+          setFailed(false)
+        } else {
+          setFailed(true)
+        }
+      })
+      .catch(() => {
+        if (alive) setFailed(true)
+      })
+    return () => {
+      alive = false
+    }
+  }, [sessionId, attachment.id, getCachedAttachmentUrl, loadAttachmentUrl])
+
+  if (url && !failed) {
+    return (
+      <button
+        type="button"
+        data-message-image-id={attachment.id}
+        onClick={() =>
+          onPreviewImage?.({
+            url,
+            name: attachment.name,
+            width: attachment.width,
+            height: attachment.height,
+          })
+        }
+        title={attachment.name}
+        className="group relative rounded-xl overflow-hidden border cursor-zoom-in shrink-0 transition-transform hover:scale-[1.02]"
+        style={{
+          width: 148,
+          height: 112,
+          borderColor: 'var(--desk-border)',
+          background: 'var(--desk-bg-control)',
+        }}
+      >
+        <img
+          src={url}
+          alt={attachment.name}
+          onError={() => setFailed(true)}
+          className="w-full h-full object-cover"
+        />
+      </button>
+    )
+  }
+
+  return (
+    <div
+      data-message-image-id={attachment.id}
+      title={attachment.name}
+      className="flex flex-col items-center justify-center gap-1 rounded-xl border px-2 shrink-0 text-[10.5px]"
+      style={{
+        width: 120,
+        height: 84,
+        borderColor: 'var(--desk-border)',
+        background: 'var(--desk-bg-control)',
+        color: 'var(--desk-text-secondary)',
+      }}
+    >
+      <ImageIcon size={16} className="opacity-65" />
+      <span className="max-w-full truncate">
+        {failed ? l('图片不可用', 'Image unavailable') : attachment.name}
+      </span>
+    </div>
+  )
+}
+
+const UserMessageAttachments: React.FC<{
+  sessionId?: string | null
+  attachments?: readonly AgentSessionAttachment[]
+  previews?: readonly PendingUserImagePreview[]
+  getCachedAttachmentUrl?: (sessionId: string, attachmentId: string) => string | undefined
+  loadAttachmentUrl?: (sessionId: string, attachmentId: string) => Promise<string | null>
+  onPreviewImage?: (img: ConversationImagePreviewItem) => void
+}> = ({
+  sessionId,
+  attachments,
+  previews,
+  getCachedAttachmentUrl,
+  loadAttachmentUrl,
+  onPreviewImage,
+}) => {
+  if (previews && previews.length > 0) {
+    return (
+      <div
+        data-message-image-grid="true"
+        className="flex flex-wrap justify-end gap-1.5 max-w-[82%]"
+      >
+        {previews.map((img) => (
+          <button
+            key={img.id}
+            type="button"
+            data-message-image-id={img.id}
+            onClick={() =>
+              onPreviewImage?.({
+                url: img.dataUrl,
+                name: img.name,
+                width: img.width,
+                height: img.height,
+              })
+            }
+            title={img.name}
+            className="rounded-xl overflow-hidden border cursor-zoom-in shrink-0 transition-transform hover:scale-[1.02]"
+            style={{
+              width: 148,
+              height: 112,
+              borderColor: 'var(--desk-border)',
+              background: 'var(--desk-bg-control)',
+            }}
+          >
+            <img src={img.dataUrl} alt={img.name} className="w-full h-full object-cover" />
+          </button>
+        ))}
+      </div>
+    )
+  }
+  if (!attachments || attachments.length === 0) return null
+  return (
+    <div
+      data-message-image-grid="true"
+      className="flex flex-wrap justify-end gap-1.5 max-w-[82%]"
+    >
+      {attachments.map((att) => (
+        <SessionImageTile
+          key={att.id}
+          sessionId={sessionId ?? ''}
+          attachment={att}
+          getCachedAttachmentUrl={getCachedAttachmentUrl}
+          loadAttachmentUrl={loadAttachmentUrl}
+          onPreviewImage={onPreviewImage}
+        />
+      ))}
+    </div>
+  )
 }
 
 function localizeToolKindLabel(
@@ -792,20 +975,28 @@ const renderGroupedTimelineItems = (
 
 const TurnView: React.FC<{
   turn: ConversationTurn
+  activeSessionId?: string | null
   cwd?: string
   expansion: ConversationExpansionState
   onToggleItem: ToggleItemFn
   onToggleGroup: (groupId: string) => void
   onToggleTurn: (turnId: string) => void
   onCopyText?: (text: string) => Promise<void> | void
+  getCachedAttachmentUrl?: (sessionId: string, attachmentId: string) => string | undefined
+  loadAttachmentUrl?: (sessionId: string, attachmentId: string) => Promise<string | null>
+  onPreviewImage?: (img: ConversationImagePreviewItem) => void
 }> = ({
   turn,
+  activeSessionId,
   cwd,
   expansion,
   onToggleItem,
   onToggleGroup,
   onToggleTurn,
   onCopyText,
+  getCachedAttachmentUrl,
+  loadAttachmentUrl,
+  onPreviewImage,
 }) => {
   const { l, t, isZh, formatTime } = useI18n()
   const formatShortTime = (ts: number) => {
@@ -878,16 +1069,25 @@ const TurnView: React.FC<{
               )}
             <span>{formatShortTime(userMsg.createdAt)}</span>
           </div>
-          <div
-            className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed [overflow-wrap:anywhere]"
-            style={{
-              fontSize: 'var(--desk-fs-base)',
-              background: 'var(--desk-accent)',
-              color: 'var(--desk-text-on-accent)',
-            }}
-          >
-            <MarkdownMessage content={userMsg.content} variant="user" onCopyText={onCopyText} />
-          </div>
+          <UserMessageAttachments
+            sessionId={activeSessionId}
+            attachments={userMsg.attachments}
+            getCachedAttachmentUrl={getCachedAttachmentUrl}
+            loadAttachmentUrl={loadAttachmentUrl}
+            onPreviewImage={onPreviewImage}
+          />
+          {userMsg.content.trim().length > 0 && (
+            <div
+              className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed [overflow-wrap:anywhere]"
+              style={{
+                fontSize: 'var(--desk-fs-base)',
+                background: 'var(--desk-accent)',
+                color: 'var(--desk-text-on-accent)',
+              }}
+            >
+              <MarkdownMessage content={userMsg.content} variant="user" onCopyText={onCopyText} />
+            </div>
+          )}
           {userMsg.content.trim().length > 0 && (
             <div
               className="select-none flex items-center justify-end gap-1.5 px-1"
@@ -1132,7 +1332,8 @@ const ErrorRow: React.FC<{
 const PendingUserBubble: React.FC<{
   pending: PendingUserMessage
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ pending, onCopyText }) => {
+  onPreviewImage?: (img: ConversationImagePreviewItem) => void
+}> = ({ pending, onCopyText, onPreviewImage }) => {
   const { l, t, formatTime } = useI18n()
   const formatShortTime = (ts: number) => {
     try {
@@ -1150,27 +1351,32 @@ const PendingUserBubble: React.FC<{
       <span>{l('你', 'You')}</span>
       <span>{formatShortTime(pending.createdAt)}</span>
     </div>
-    <div
-      className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed [overflow-wrap:anywhere]"
-      style={{
-        fontSize: 'var(--desk-fs-base)',
-        background: 'var(--desk-accent)',
-        color: 'var(--desk-text-on-accent)',
-      }}
-    >
-      <MarkdownMessage content={pending.content} variant="user" onCopyText={onCopyText} />
-    </div>
-    <div
-      className="select-none flex items-center justify-end gap-1.5 px-1"
-      style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
-    >
-      <CopyIconButton
-        text={pending.content}
-        label={l('复制用户消息', 'Copy user message')}
-        buttonText={t('common.copy')}
-        onCopyText={onCopyText}
-      />
-    </div>
+    <UserMessageAttachments previews={pending.attachments} onPreviewImage={onPreviewImage} />
+    {pending.content.trim().length > 0 && (
+      <div
+        className="desk-user-bubble desk-chat-selectable select-text cursor-text max-w-[82%] min-w-0 px-3.5 py-2 rounded-2xl rounded-tr-sm leading-relaxed [overflow-wrap:anywhere]"
+        style={{
+          fontSize: 'var(--desk-fs-base)',
+          background: 'var(--desk-accent)',
+          color: 'var(--desk-text-on-accent)',
+        }}
+      >
+        <MarkdownMessage content={pending.content} variant="user" onCopyText={onCopyText} />
+      </div>
+    )}
+    {pending.content.trim().length > 0 && (
+      <div
+        className="select-none flex items-center justify-end gap-1.5 px-1"
+        style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+      >
+        <CopyIconButton
+          text={pending.content}
+          label={l('复制用户消息', 'Copy user message')}
+          buttonText={t('common.copy')}
+          onCopyText={onCopyText}
+        />
+      </div>
+    )}
   </div>
   )
 }
@@ -1185,6 +1391,9 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
   onSelectStarterPrompt,
   onRetryPrompt,
   onCopyText,
+  getCachedAttachmentUrl,
+  loadAttachmentUrl,
+  onPreviewImage,
   errorBanner,
   onDismissError,
   onFallbackToBuiltin,
@@ -1247,9 +1456,16 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
   const showPendingUser = useMemo(() => {
     if (!pendingUserMessage) return false
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')
+    if (!lastUser) return true
+    const sameText = lastUser.content.trim() === pendingUserMessage.content.trim()
+    const pendingAttIds = (pendingUserMessage.attachments ?? []).map((a) => a.id)
+    const lastAttIds = (lastUser.attachments ?? []).map((a) => a.id)
+    const sameAttachments =
+      pendingAttIds.length === lastAttIds.length &&
+      pendingAttIds.every((id) => lastAttIds.includes(id))
     if (
-      lastUser &&
-      lastUser.content.trim() === pendingUserMessage.content.trim() &&
+      sameText &&
+      sameAttachments &&
       lastUser.createdAt >= pendingUserMessage.createdAt - 5000
     ) {
       return false
@@ -1357,19 +1573,27 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
                 <TurnView
                   key={entry.id}
                   turn={entry}
+                  activeSessionId={activeSessionId}
                   cwd={workspaceCwd}
                   expansion={expansion}
                   onToggleItem={handleToggleItem}
                   onToggleGroup={handleToggleGroup}
                   onToggleTurn={handleToggleTurn}
                   onCopyText={onCopyText}
+                  getCachedAttachmentUrl={getCachedAttachmentUrl}
+                  loadAttachmentUrl={loadAttachmentUrl}
+                  onPreviewImage={onPreviewImage}
                 />
               )
             )
           )}
 
           {showPendingUser && pendingUserMessage && (
-            <PendingUserBubble pending={pendingUserMessage} onCopyText={onCopyText} />
+            <PendingUserBubble
+              pending={pendingUserMessage}
+              onCopyText={onCopyText}
+              onPreviewImage={onPreviewImage}
+            />
           )}
 
           {draft && (

@@ -188,9 +188,16 @@ export interface LlmToolCall {
   }
 }
 
+export interface LlmImagePart {
+  mimeType: string
+  dataBase64: string
+  name?: string
+}
+
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string | null
+  images?: LlmImagePart[]
   toolCalls?: LlmToolCall[]
   toolCallId?: string
   name?: string

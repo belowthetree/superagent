@@ -326,11 +326,12 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                     className="animate-spin"
                     style={{ color: 'var(--desk-accent)' }}
                   />
-                ) : tab.unread && !isActive ? (
+                ) : tab.unread ? (
                   <span
+                    data-unread-dot="true"
                     className="w-2 h-2 rounded-full"
-                    style={{ background: 'var(--desk-accent)' }}
-                    title={l('未读回复', 'Unread reply')}
+                    style={{ background: 'var(--desk-success)' }}
+                    title={l('输出已完成（未读）', 'Output finished (unread)')}
                   />
                 ) : (
                   <Bot size={10} className="opacity-65" />

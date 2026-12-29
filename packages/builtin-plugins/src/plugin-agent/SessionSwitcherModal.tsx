@@ -148,8 +148,10 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
                   )}
                   {ses.unread && !isWaiting && !isRunning && (
                     <span
+                      data-unread-dot="true"
                       className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full"
-                      style={{ background: 'var(--desk-accent)' }}
+                      style={{ background: 'var(--desk-success)' }}
+                      title={l('输出已完成（未读）', 'Output finished (unread)')}
                     />
                   )}
                 </div>

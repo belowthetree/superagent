@@ -441,7 +441,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
   const isSearching = query.trim().length > 0
 
   return (
-    <div ref={rootRef} className="relative min-w-0">
+    <div ref={rootRef} className="relative min-w-0 max-w-[22rem]">
       <button
         type="button"
         disabled={disabled}
@@ -451,10 +451,11 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           title: triggerMeta.title,
         })}
         aria-expanded={open}
-        className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] max-w-[260px] min-w-0 cursor-pointer transition-colors disabled:opacity-50"
+        className="h-8 px-2.5 rounded-full flex items-center gap-1.5 max-w-full min-w-0 font-medium cursor-pointer transition-colors disabled:opacity-50"
         style={{
           background: open ? 'var(--desk-bg-hover)' : 'transparent',
           color: 'var(--desk-text-secondary)',
+          fontSize: 'var(--desk-fs-md)',
         }}
         onMouseEnter={(e) => {
           if (!disabled && !open) {
@@ -468,19 +469,19 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         }}
       >
         {value.providerKind === 'acp' ? (
-          <Terminal size={13} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+          <Terminal size={16} className="w-4 h-4 shrink-0" style={{ color: 'var(--desk-accent)' }} />
         ) : (
-          <Cpu size={13} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+          <Cpu size={16} className="w-4 h-4 shrink-0" style={{ color: 'var(--desk-accent)' }} />
         )}
         <span className="truncate" style={{ color: 'var(--desk-text-primary)' }}>
           {triggerMeta.display}
         </span>
-        <ChevronDown size={12} className="shrink-0 opacity-70" />
+        <ChevronDown size={14} className="w-3.5 h-3.5 shrink-0 opacity-70" />
       </button>
 
       {open && (
         <div
-          className="absolute bottom-full left-0 mb-2 w-[520px] max-w-[calc(100vw-80px)] h-[340px] rounded-xl flex flex-col overflow-hidden desk-surface-solid"
+          className="absolute bottom-full left-0 mb-2 w-[35rem] max-w-[calc(100vw-5rem)] h-[23rem] rounded-xl flex flex-col overflow-hidden desk-surface-solid"
           style={{
             zIndex: 60,
             boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
@@ -491,15 +492,15 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             className="h-11 shrink-0 px-3 flex items-center gap-2"
             style={{ borderBottom: '1px solid var(--desk-separator)' }}
           >
-            <Search size={13} className="shrink-0 opacity-60" />
+            <Search size={16} className="w-4 h-4 shrink-0 opacity-60" />
             <input
               ref={searchInputRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleSearchKeyDown}
               placeholder={l('搜索提供商或模型...', 'Search providers or models...')}
-              className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[12px]"
-              style={{ color: 'var(--desk-text-primary)' }}
+              className="flex-1 min-w-0 bg-transparent border-0 outline-none"
+              style={{ color: 'var(--desk-text-primary)', fontSize: 'var(--desk-fs-md)' }}
             />
             {query && (
               <button
@@ -511,7 +512,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                 className="p-0.5 rounded opacity-60 hover:opacity-100 cursor-pointer"
                 aria-label={l('清空搜索', 'Clear search')}
               >
-                <X size={12} />
+                <X size={14} className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
@@ -519,11 +520,11 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           {/* 主体：空状态 或 统一搜索列表 或 Paseo 风格双栏浏览器 */}
           {!hasAnyEnabled ? (
             <div className="flex-1 flex flex-col items-center justify-center gap-2.5 p-6 text-center">
-              <Cpu size={22} style={{ color: 'var(--desk-text-secondary)' }} />
-              <div className="text-[12.5px] font-medium">
+              <Cpu size={24} className="w-6 h-6" style={{ color: 'var(--desk-text-secondary)' }} />
+              <div className="font-medium" style={{ fontSize: 'var(--desk-fs-md)' }}>
                 {l('暂无已启用的提供商', 'No enabled providers')}
               </div>
-              <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+              <div style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}>
                 {l(
                   '请在设置中开启 ACP 智能体，或通过「添加自定义提供商」添加模型 API',
                   'Enable an ACP agent in Settings or add a model API via "Add Custom Provider"'
@@ -538,7 +539,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                   }}
                   className="desk-btn desk-btn-sm desk-btn-primary desk-pressable mt-1"
                 >
-                  <Settings size={11} /> {l('前往设置', 'Open Settings')}
+                  <Settings size={14} className="w-3.5 h-3.5" /> {l('前往设置', 'Open Settings')}
                 </button>
               )}
             </div>
@@ -546,8 +547,8 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             <div className="flex-1 min-h-0 overflow-y-auto py-1.5 px-1.5">
               {orderedSearchRows.length === 0 ? (
                 <div
-                  className="h-full flex items-center justify-center text-[12px]"
-                  style={{ color: 'var(--desk-text-secondary)' }}
+                  className="h-full flex items-center justify-center"
+                  style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-base)' }}
                 >
                   {l('未找到匹配的提供商或模型', 'No matching providers or models')}
                 </div>
@@ -556,8 +557,8 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                   {llmSearchRows.length > 0 && (
                     <div className="mb-1.5">
                       <div
-                        className="px-2.5 py-1 text-[10.5px] font-medium"
-                        style={{ color: 'var(--desk-text-secondary)' }}
+                        className="px-2.5 py-1 font-medium"
+                        style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                       >
                         {l('模型 API 提供商', 'Model API Providers')}
                       </div>
@@ -576,23 +577,25 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                             onClick={() =>
                               handleSelectModel(row.providerKind, row.providerId, row.modelId)
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer"
+                            className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left cursor-pointer"
                             style={{
                               background: isActive ? 'var(--desk-bg-hover)' : 'transparent',
                             }}
                           >
-                            <Cpu size={12} className="shrink-0 opacity-70" />
+                            <Cpu size={16} className="w-4 h-4 shrink-0 opacity-75" />
                             <div className="min-w-0 flex-1">
-                              <div className="text-[12px] truncate">{row.modelLabel}</div>
+                              <div className="font-medium truncate" style={{ fontSize: 'var(--desk-fs-md)' }}>
+                                {row.modelLabel}
+                              </div>
                               <div
-                                className="text-[10.5px] font-mono truncate"
-                                style={{ color: 'var(--desk-text-secondary)' }}
+                                className="font-mono truncate"
+                                style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                               >
                                 {row.providerLabel} · {formatAcpModelDisplay(row.modelId)}
                               </div>
                             </div>
                             {isSelected && (
-                              <Check size={13} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+                              <Check size={16} className="w-4 h-4 shrink-0" style={{ color: 'var(--desk-accent)' }} />
                             )}
                           </button>
                         )
@@ -603,8 +606,8 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                   {acpSearchRows.length > 0 && (
                     <div>
                       <div
-                        className="px-2.5 py-1 text-[10.5px] font-medium"
-                        style={{ color: 'var(--desk-text-secondary)' }}
+                        className="px-2.5 py-1 font-medium"
+                        style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                       >
                         {l('本地 ACP 智能体', 'Local ACP Agents')}
                       </div>
@@ -623,23 +626,25 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                             onClick={() =>
                               handleSelectModel(row.providerKind, row.providerId, row.modelId)
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer"
+                            className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left cursor-pointer"
                             style={{
                               background: isActive ? 'var(--desk-bg-hover)' : 'transparent',
                             }}
                           >
-                            <Terminal size={12} className="shrink-0 opacity-70" />
+                            <Terminal size={16} className="w-4 h-4 shrink-0 opacity-75" />
                             <div className="min-w-0 flex-1">
-                              <div className="text-[12px] truncate">{row.modelLabel}</div>
+                              <div className="font-medium truncate" style={{ fontSize: 'var(--desk-fs-md)' }}>
+                                {row.modelLabel}
+                              </div>
                               <div
-                                className="text-[10.5px] font-mono truncate"
-                                style={{ color: 'var(--desk-text-secondary)' }}
+                                className="font-mono truncate"
+                                style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                               >
                                 {row.providerLabel} · {formatAcpModelDisplay(row.modelId)}
                               </div>
                             </div>
                             {isSelected && (
-                              <Check size={13} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+                              <Check size={16} className="w-4 h-4 shrink-0" style={{ color: 'var(--desk-accent)' }} />
                             )}
                           </button>
                         )
@@ -653,7 +658,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             <div className="flex-1 min-h-0 flex">
               {/* 左栏：已启用的模型 API 提供商 + 可选分隔线 + 已启用的本地 ACP 智能体 */}
               <div
-                className="w-[176px] shrink-0 overflow-y-auto p-1.5 flex flex-col gap-0.5"
+                className="w-[12.5rem] shrink-0 overflow-y-auto p-1.5 flex flex-col gap-0.5"
                 style={{ borderRight: '1px solid var(--desk-separator)' }}
               >
                 {enabledProviders.map((p) => {
@@ -668,19 +673,20 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                         setActiveRailKey(key)
                         requestAnimationFrame(() => searchInputRef.current?.focus())
                       }}
-                      className="w-full px-2 py-1.5 rounded-lg flex items-center gap-2 text-left text-[11.5px] cursor-pointer transition-colors"
+                      className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left font-medium cursor-pointer transition-colors"
                       style={{
                         background: isRailActive ? 'var(--desk-bg-hover)' : 'transparent',
                         color: 'var(--desk-text-primary)',
+                        fontSize: 'var(--desk-fs-md)',
                       }}
                     >
                       <Cpu
-                        size={12}
-                        className="shrink-0"
+                        size={16}
+                        className="w-4 h-4 shrink-0"
                         style={{ color: isCurrent ? 'var(--desk-accent)' : 'var(--desk-text-secondary)' }}
                       />
                       <span className="truncate flex-1">{p.label}</span>
-                      {loadingKeys[key] && <Loader2 size={11} className="animate-spin shrink-0 opacity-70" />}
+                      {loadingKeys[key] && <Loader2 size={14} className="w-3.5 h-3.5 animate-spin shrink-0 opacity-70" />}
                     </button>
                   )
                 })}
@@ -702,19 +708,20 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                         setActiveRailKey(key)
                         requestAnimationFrame(() => searchInputRef.current?.focus())
                       }}
-                      className="w-full px-2 py-1.5 rounded-lg flex items-center gap-1.5 text-left text-[11.5px] cursor-pointer transition-colors"
+                      className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left font-medium cursor-pointer transition-colors"
                       style={{
                         background: isRailActive ? 'var(--desk-bg-hover)' : 'transparent',
                         color: 'var(--desk-text-primary)',
+                        fontSize: 'var(--desk-fs-md)',
                       }}
                     >
                       <Terminal
-                        size={12}
-                        className="shrink-0"
+                        size={16}
+                        className="w-4 h-4 shrink-0"
                         style={{ color: isCurrent ? 'var(--desk-accent)' : 'var(--desk-text-secondary)' }}
                       />
                       <span className="truncate flex-1">{label}</span>
-                      {loadingKeys[key] && <Loader2 size={11} className="animate-spin shrink-0 opacity-70" />}
+                      {loadingKeys[key] && <Loader2 size={14} className="w-3.5 h-3.5 animate-spin shrink-0 opacity-70" />}
                     </button>
                   )
                 })}
@@ -723,11 +730,11 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
               {/* 右侧列表面板 */}
               <div className="flex-1 min-w-0 flex flex-col min-h-0">
                 <div
-                  className="h-9 shrink-0 px-3 flex items-center justify-between gap-2"
+                  className="h-10 shrink-0 px-3 flex items-center justify-between gap-2"
                   style={{ borderBottom: '1px solid var(--desk-separator)' }}
                 >
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-[12px] font-semibold truncate">
+                    <span className="font-semibold truncate" style={{ fontSize: 'var(--desk-fs-md)' }}>
                       {activeLlm?.label || activeAcp?.config.label || activeParsed.id}
                     </span>
                     <span className="desk-chip shrink-0">
@@ -751,9 +758,9 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                     }
                   >
                     {isLoadingActive ? (
-                      <Loader2 size={12} className="animate-spin" />
+                      <Loader2 size={14} className="w-3.5 h-3.5 animate-spin" />
                     ) : (
-                      <RefreshCw size={12} />
+                      <RefreshCw size={14} className="w-3.5 h-3.5" />
                     )}
                   </button>
                 </div>
@@ -761,20 +768,21 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                 <div className="flex-1 min-h-0 overflow-y-auto p-1.5 flex flex-col gap-0.5">
                     {isLoadingActive && activeEntry.models.length === 0 && (
                       <div
-                        className="h-full flex items-center justify-center gap-2 text-[12px]"
-                        style={{ color: 'var(--desk-text-secondary)' }}
+                        className="h-full flex items-center justify-center gap-2"
+                        style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-base)' }}
                       >
-                        <Loader2 size={14} className="animate-spin" />
+                        <Loader2 size={16} className="w-4 h-4 animate-spin" />
                         <span>{l('正在加载模型...', 'Loading models...')}</span>
                       </div>
                     )}
 
                     {activeEntry.error && (
                       <div
-                        className="mx-1 mb-1 px-2.5 py-1.5 rounded-lg text-[10.5px]"
+                        className="mx-1 mb-1 px-2.5 py-1.5 rounded-lg"
                         style={{
                           background: 'var(--desk-warning-soft)',
                           color: 'var(--desk-warning)',
+                          fontSize: 'var(--desk-fs-sm)',
                         }}
                       >
                         {activeEntry.error}
@@ -793,7 +801,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                           onClick={() =>
                             handleSelectModel(activeParsed.kind, activeParsed.id, m.id)
                           }
-                          className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors hover:opacity-95"
+                          className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors hover:opacity-95"
                           style={{
                             background: isSelected ? 'var(--desk-accent-soft)' : 'transparent',
                           }}
@@ -809,15 +817,15 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                           }}
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="text-[12px] truncate">
+                            <div className="font-medium truncate" style={{ fontSize: 'var(--desk-fs-md)' }}>
                               {m.label || formatAcpModelDisplay(m.id)}
                             </div>
                             {(() => {
                               const prettyId = formatAcpModelDisplay(m.id)
                               return m.label && m.label !== prettyId ? (
                                 <div
-                                  className="text-[10.5px] font-mono truncate"
-                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                  className="font-mono truncate"
+                                  style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                                 >
                                   {prettyId}
                                 </div>
@@ -826,8 +834,8 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                           </div>
                           {isSelected && (
                             <Check
-                              size={13}
-                              className="shrink-0"
+                              size={16}
+                              className="w-4 h-4 shrink-0"
                               style={{ color: 'var(--desk-accent)' }}
                             />
                           )}
@@ -837,8 +845,8 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
 
                     {!isLoadingActive && activeEntry.models.length === 0 && (
                       <div
-                        className="h-full flex items-center justify-center text-[11.5px]"
-                        style={{ color: 'var(--desk-text-secondary)' }}
+                        className="h-full flex items-center justify-center"
+                        style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-base)' }}
                       >
                         {l('暂无可用模型', 'No available models')}
                       </div>

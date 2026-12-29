@@ -3006,7 +3006,10 @@ function createHostDeps(): HostRuntimeDeps {
         nativeDialogOpenCount = Math.max(0, nativeDialogOpenCount - 1)
       }
     },
-    pickFiles: async (defaultPath?: string) => {
+    pickFiles: async (
+      defaultPath?: string,
+      opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }
+    ) => {
       const overlayBundle =
         (activeOverlayDisplayId ? shellBundles.get(activeOverlayDisplayId) : undefined) ??
         getPrimaryBundle()
@@ -3018,7 +3021,7 @@ function createHostDeps(): HostRuntimeDeps {
         null
       nativeDialogOpenCount += 1
       try {
-        return (await hostCtx?.get('osBridge')?.pickFiles(parent, defaultPath)) ?? []
+        return (await hostCtx?.get('osBridge')?.pickFiles(parent, defaultPath, opts)) ?? []
       } finally {
         nativeDialogOpenCount = Math.max(0, nativeDialogOpenCount - 1)
       }

@@ -3,6 +3,10 @@ import { Bot, ChevronLeft, ChevronRight, FolderOpen, Layers, Search, Settings } 
 import { getDeckDirections, getDeckHudMetrics, type DeckState } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
+const ICON_COLOR_SETTINGS = '#7c6ef6'
+const ICON_COLOR_FILES = '#0ea5e9'
+const ICON_COLOR_HOME = '#10b981'
+
 export interface DeckHudOverlayProps {
   deckState: DeckState
   dockVisible?: boolean
@@ -84,7 +88,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                 <Search size={12} /> {l('启动应用', 'Launch App')}
               </button>
               <button onClick={onFocusHome} className="desk-btn desk-btn-sm desk-pressable">
-                <Bot size={12} /> {l('返回智体 ({key})', 'Back to Agent ({key})', { key: returnLabel })}
+                <Bot size={12} style={{ color: ICON_COLOR_HOME }} /> {l('返回智体 ({key})', 'Back to Agent ({key})', { key: returnLabel })}
               </button>
             </div>
           </div>
@@ -143,7 +147,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                     }}
                     title={l('设置（外观 / 语言 / 提供商 / 本地智能体）', 'Settings (Appearance / Language / Providers / Local Agents)')}
                   >
-                    <Settings size={hud.homeIconSize} />
+                    <Settings size={hud.homeIconSize} style={{ color: ICON_COLOR_SETTINGS }} />
                     <span>{l('设置', 'Settings')}</span>
                   </button>
                 )}
@@ -160,6 +164,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                       paddingLeft: `${hud.itemPaddingXDip}px`,
                       paddingRight: `${hud.itemPaddingXDip}px`,
                       fontSize: `${hud.fontSizePx}px`,
+                      background: explorerOpen ? 'rgba(14, 165, 233, 0.14)' : undefined,
                     }}
                     title={
                       explorerOpen
@@ -169,7 +174,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                   >
                     <FolderOpen
                       size={hud.homeIconSize}
-                      style={{ color: explorerOpen ? 'var(--desk-accent)' : undefined }}
+                      style={{ color: ICON_COLOR_FILES }}
                     />
                     <span>{l('文件', 'Files')}</span>
                   </button>
@@ -199,7 +204,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                   }}
                   title={l('返回常驻智体主页 ({key})', 'Return to Agent Home ({key})', { key: returnLabel })}
                 >
-                  <Bot size={hud.homeIconSize} style={{ color: 'var(--desk-accent)' }} />
+                  <Bot size={hud.homeIconSize} style={{ color: ICON_COLOR_HOME }} />
                   <span>{l('主页', 'Home')}</span>
                 </button>
 

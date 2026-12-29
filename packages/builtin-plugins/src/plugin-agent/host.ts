@@ -1,6 +1,11 @@
 import crypto from 'node:crypto'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
+  AGENT_IMAGE_MAX_BYTES,
+  AGENT_IMAGE_MAX_COUNT_PER_MESSAGE,
+  AGENT_IMAGE_MAX_TOTAL_BYTES,
   DEFAULT_AGENT_CONFIG,
   DEFAULT_AGENT_TOOLS_POLICY,
   DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
@@ -22,13 +27,18 @@ import {
   type AgentExternalRuntimeConfig,
   type AgentFileSuggestionsRequest,
   type AgentFileSuggestionsResponse,
+  type AgentImageAttachment,
+  type AgentImageAttachmentData,
+  type AgentImageAttachmentInput,
   type AgentMemoryEntry,
   type AgentMessageBlock,
   type AgentQuestionRequest,
   type AgentQuestionResponse,
   type AgentQueuedPromptItem,
+  type AgentResolvedImageAttachment,
   type AgentRunStatus,
   type AgentRuntimeInfo,
+  type AgentSessionAttachment,
   type AgentSessionDetail,
   type AgentSessionGroupSummary,
   type AgentSessionMemorySnapshot,
@@ -72,7 +82,7 @@ import type {
   AgentTool,
   AgentToolContext,
 } from '@superagent/host-kernel'
-import { AgentSessionStore } from './session-store'
+import { AgentSessionStore, detectImageFormatFromBuffer, sanitizeAttachmentName } from './session-store'
 import {
   AgentToolRegistry,
   registerBuiltinDesktopTools,
@@ -134,7 +144,21 @@ interface QueuedRunEntry {
   workspace?: AgentWorkspace | null
   sessionParentRouterId?: string
   prompt: string
+  resolvedAttachments?: AgentResolvedImageAttachment[]
   createdAt: number
+}
+
+function stripResolvedAttachment(att: AgentResolvedImageAttachment): AgentImageAttachment {
+  return {
+    id: att.id,
+    kind: att.kind,
+    name: att.name,
+    mimeType: att.mimeType,
+    sizeBytes: att.sizeBytes,
+    ...(att.width !== undefined ? { width: att.width } : {}),
+    ...(att.height !== undefined ? { height: att.height } : {}),
+    relativePath: att.relativePath,
+  }
 }
 
 interface PendingApprovalEntry {
@@ -1016,7 +1040,17 @@ export class AgentService extends Service implements AgentServiceContract {
       this.moveSessionToWorkspace(sessionId, workspaceId)
     )
     gw.expose('agent.pickDirectory', () => this.pickDirectory())
-    gw.expose('agent.pickFiles', (defaultPath?: string) => this.pickFiles(defaultPath))
+    gw.expose(
+      'agent.pickFiles',
+      (
+        defaultPath?: string,
+        opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }
+      ) => this.pickFiles(defaultPath, opts)
+    )
+    gw.expose('agent.pickImages', (defaultPath?: string) => this.pickImages(defaultPath))
+    gw.expose('agent.readImageAttachment', (sessionId: string, attachmentId: string) =>
+      this.readImageAttachment(sessionId, attachmentId)
+    )
     gw.expose('agent.suggestFiles', (req: AgentFileSuggestionsRequest) =>
       this.suggestFiles(req)
     )
@@ -1112,10 +1146,9 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private async maybeMarkUnreadAfterRunDone(run: ActiveRunState): Promise<void> {
     if (this.state.disposed || this.state.tearingDownSessions.has(run.sessionId)) return
-    if (run.isRouterRun) return
     if (this.state.focusedSessionId === run.sessionId) return
     const detail = await this.sessionStore.getSession(run.sessionId).catch(() => null)
-    if (!detail || detail.sessionKind === 'router' || detail.archived || detail.tabArchived) return
+    if (!detail || detail.archived || detail.tabArchived) return
     await this.setSessionUnread(run.sessionId, true).catch(() => null)
   }
 
@@ -1219,6 +1252,9 @@ export class AgentService extends Service implements AgentServiceContract {
       sessionId: q.runState.sessionId,
       runtimeId: q.runState.runtimeId,
       prompt: q.prompt,
+      ...(q.resolvedAttachments?.length
+        ? { attachments: q.resolvedAttachments.map(stripResolvedAttachment) }
+        : {}),
       createdAt: q.createdAt,
     }))
   }
@@ -2034,6 +2070,9 @@ export class AgentService extends Service implements AgentServiceContract {
       sessionId: removed.runState.sessionId,
       runtimeId: removed.runState.runtimeId,
       prompt: removed.prompt,
+      ...(removed.resolvedAttachments?.length
+        ? { attachments: removed.resolvedAttachments.map(stripResolvedAttachment) }
+        : {}),
       createdAt: removed.createdAt,
     }
   }
@@ -2209,15 +2248,68 @@ export class AgentService extends Service implements AgentServiceContract {
     return null
   }
 
-  async pickFiles(defaultPath?: string): Promise<string[]> {
+  async pickFiles(
+    defaultPath?: string,
+    opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }
+  ): Promise<string[]> {
     if (this.ownerCtx.hostDeps.pickFiles) {
-      return this.ownerCtx.hostDeps.pickFiles(defaultPath)
+      return this.ownerCtx.hostDeps.pickFiles(defaultPath, opts)
     }
     const osb = this.ownerCtx.get('osBridge')
     if (osb && 'pickFiles' in osb && typeof osb.pickFiles === 'function') {
-      return osb.pickFiles(null, defaultPath)
+      return osb.pickFiles(null, defaultPath, opts)
     }
     return []
+  }
+
+  async pickImages(defaultPath?: string): Promise<AgentImageAttachmentInput[]> {
+    const paths = await this.pickFiles(defaultPath, {
+      title: '选择要发送的图片',
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+    })
+    if (!Array.isArray(paths) || paths.length === 0) return []
+    const out: AgentImageAttachmentInput[] = []
+    let totalBytes = 0
+    for (const filePath of paths.slice(0, AGENT_IMAGE_MAX_COUNT_PER_MESSAGE)) {
+      if (typeof filePath !== 'string' || !filePath.trim()) continue
+      try {
+        const stat = await fsp.stat(filePath)
+        if (!stat.isFile() || stat.size <= 0 || stat.size > AGENT_IMAGE_MAX_BYTES) continue
+        if (totalBytes + stat.size > AGENT_IMAGE_MAX_TOTAL_BYTES) continue
+        const buf = await fsp.readFile(filePath)
+        const detected = detectImageFormatFromBuffer(buf)
+        if (!detected) continue
+        totalBytes += buf.length
+        out.push({
+          kind: 'image',
+          id: `img-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}-${out.length}`,
+          name: sanitizeAttachmentName(path.basename(filePath), detected.ext),
+          mimeType: detected.mimeType,
+          dataBase64: buf.toString('base64'),
+          ...(detected.width !== undefined ? { width: detected.width } : {}),
+          ...(detected.height !== undefined ? { height: detected.height } : {}),
+        })
+      } catch {
+        // 忽略不可读文件
+      }
+    }
+    return out
+  }
+
+  async readImageAttachment(
+    sessionId: string,
+    attachmentId: string
+  ): Promise<AgentImageAttachmentData | null> {
+    const found = await this.sessionStore.readImageAttachment(sessionId, attachmentId)
+    if (!found) return null
+    return {
+      dataUrl: found.dataUrl,
+      mimeType: found.attachment.mimeType,
+      sizeBytes: found.attachment.sizeBytes,
+      ...(found.attachment.width !== undefined ? { width: found.attachment.width } : {}),
+      ...(found.attachment.height !== undefined ? { height: found.attachment.height } : {}),
+      name: found.attachment.name,
+    }
   }
 
   async suggestFiles(req: AgentFileSuggestionsRequest): Promise<AgentFileSuggestionsResponse> {
@@ -2759,7 +2851,8 @@ export class AgentService extends Service implements AgentServiceContract {
 
   async sendMessage(req: AgentSendMessageRequest): Promise<AgentSendMessageResult> {
     const prompt = req.prompt.trim()
-    if (!prompt) throw new Error('消息内容不能为空')
+    const hasIncomingAttachments = Array.isArray(req.attachments) && req.attachments.length > 0
+    if (!prompt && !hasIncomingAttachments) throw new Error('消息内容不能为空')
 
     const cfg = await this.getConfig()
 
@@ -2829,6 +2922,10 @@ export class AgentService extends Service implements AgentServiceContract {
     if (session.tabArchived) {
       throw new Error('AGENT_TAB_ARCHIVED: 目标 Agent 页签已归档，请先恢复后再发送消息')
     }
+    const resolvedAttachments: AgentResolvedImageAttachment[] | undefined =
+      Array.isArray(effectiveReq.attachments) && effectiveReq.attachments.length > 0
+        ? await this.sessionStore.saveImageAttachments(session.id, effectiveReq.attachments)
+        : undefined
     const workspaceId = session.workspaceId ?? effectiveReq.workspaceId
     const workspace = workspaceId ? await this.sessionStore.getWorkspace(workspaceId) : null
 
@@ -3070,6 +3167,7 @@ export class AgentService extends Service implements AgentServiceContract {
         workspace,
         sessionParentRouterId: session.parentRouterId,
         prompt,
+        ...(resolvedAttachments?.length ? { resolvedAttachments } : {}),
         createdAt: Date.now(),
       }
       if (busyPolicy === 'interrupt') {
@@ -3108,6 +3206,7 @@ export class AgentService extends Service implements AgentServiceContract {
       workspace,
       sessionParentRouterId: session.parentRouterId,
       prompt,
+      ...(resolvedAttachments?.length ? { resolvedAttachments } : {}),
       createdAt: Date.now(),
     })
 
@@ -3115,11 +3214,15 @@ export class AgentService extends Service implements AgentServiceContract {
   }
 
   private async startPreparedRun(entry: QueuedRunEntry): Promise<void> {
-    const { runState, effectiveReq, cfg, adapter, workspace, prompt } = entry
+    const { runState, effectiveReq, cfg, adapter, workspace, prompt, resolvedAttachments } = entry
+    const persistedAttachments: AgentSessionAttachment[] | undefined = resolvedAttachments?.length
+      ? resolvedAttachments.map(stripResolvedAttachment)
+      : undefined
     await this.sessionStore.appendMessage(runState.sessionId, {
       role: 'user',
       content: prompt,
       runtimeId: runState.runtimeId,
+      ...(persistedAttachments ? { attachments: persistedAttachments } : {}),
       ...(runState.trustLevel === 'untrusted-trigger' ? { trustLevel: 'untrusted-trigger' as const } : {}),
       ...(effectiveReq.provenance ? { provenance: effectiveReq.provenance } : {}),
     })
@@ -3143,7 +3246,8 @@ export class AgentService extends Service implements AgentServiceContract {
         cfg,
         adapter,
         workspace,
-        entry.sessionParentRouterId
+        entry.sessionParentRouterId,
+        resolvedAttachments
       ).catch((err) => {
         console.error('[agent] unexpected run failure:', err)
       })
@@ -3156,11 +3260,20 @@ export class AgentService extends Service implements AgentServiceContract {
     cfg: AgentConfig,
     adapter?: AgentRuntimeAdapter,
     workspace?: AgentWorkspace | null,
-    sessionParentRouterId?: string
+    sessionParentRouterId?: string,
+    resolvedAttachments?: AgentResolvedImageAttachment[]
   ): Promise<void> {
     try {
       if (adapter && adapter.kind === 'external') {
-        await this.runExternalAdapter(run, req, cfg, adapter, workspace, sessionParentRouterId)
+        await this.runExternalAdapter(
+          run,
+          req,
+          cfg,
+          adapter,
+          workspace,
+          sessionParentRouterId,
+          resolvedAttachments
+        )
       } else {
         await this.runBuiltinLoop(run, req, cfg, workspace, sessionParentRouterId)
       }
@@ -3452,7 +3565,8 @@ export class AgentService extends Service implements AgentServiceContract {
     cfg: AgentConfig,
     adapter: AgentRuntimeAdapter,
     workspace?: AgentWorkspace | null,
-    sessionParentRouterId?: string
+    sessionParentRouterId?: string,
+    resolvedAttachments?: AgentResolvedImageAttachment[]
   ): Promise<void> {
     let textBuffer = ''
     let terminalEmitted = false
@@ -3648,13 +3762,15 @@ export class AgentService extends Service implements AgentServiceContract {
               m.kind !== 'summary' &&
               m.kind !== 'error' &&
               (m.role === 'user' || m.role === 'assistant') &&
-              m.content.trim().length > 0
+              (m.content.trim().length > 0 || Boolean(m.attachments?.length))
           )
           .slice(-6)
         if (relevant.length > 0) {
-          const lines = relevant.map(
-            (m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.trim().slice(0, 600)}`
-          )
+          const lines = relevant.map((m) => {
+            const roleLabel = m.role === 'user' ? 'User' : 'Assistant'
+            const attNote = m.attachments?.length ? ` [附带 ${m.attachments.length} 张图片]` : ''
+            return `${roleLabel}: ${m.content.trim().slice(0, 600)}${attNote}`
+          })
           const joined = lines.join('\n\n').replace(
             /<\/previous_session_context>/gi,
             '&lt;/previous_session_context&gt;'
@@ -3674,7 +3790,7 @@ export class AgentService extends Service implements AgentServiceContract {
           disallowUnattendedMode: run.trustLevel === 'untrusted-trigger' || sessionTainted,
           activeDisplayId: req.activeDisplayId,
           workspaceCwd: workspace?.rootPath,
-          attachments: req.attachments,
+          attachments: resolvedAttachments,
           mcpServers: mcpDecls,
           mcpToolNames: Array.from(allowedMcpToolNames),
           ...(resumeContextSummary ? { resumeContextSummary } : {}),

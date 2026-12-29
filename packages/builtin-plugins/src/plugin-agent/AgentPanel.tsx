@@ -11,6 +11,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Edit3,
+  ImagePlus,
   Layers,
   ListPlus,
   Loader2,
@@ -50,6 +51,8 @@ import {
   type AgentExternalRuntimeConfig,
   type AgentFileSuggestionEntry,
   type AgentFileSuggestionsResponse,
+  type AgentImageAttachmentData,
+  type AgentImageAttachmentInput,
   type AgentMemoryEntry,
   type AgentOverlayContext,
   type AgentQuestionRequest,
@@ -94,6 +97,7 @@ import {
 } from './session-groups'
 import {
   ConversationStream,
+  type ConversationImagePreviewItem,
   type PendingUserMessage,
   type StreamingDraft,
 } from './ConversationStream'
@@ -136,6 +140,16 @@ import {
   ComposerFileMentionMenu,
   ComposerMentionChips,
 } from './ComposerFileMentionMenu'
+import {
+  attachmentInputToPending,
+  extractClipboardImageFiles,
+  formatImageByteSize,
+  inferImageMimeType,
+  pendingImagesToInputs,
+  readImageFileToPending,
+  validateAndMergePendingImages,
+  type ComposerPendingImage,
+} from './composer-image-attachments'
 
 export interface AgentPanelRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -372,6 +386,12 @@ function localizeModeOptionWith(
       return enriched
   }
 }
+
+const COMPOSER_DANGER_RED = '#ef1d2f'
+const COMPOSER_DANGER_BG = 'rgba(239, 29, 47, 0.16)'
+const COMPOSER_DANGER_BG_HOVER = 'rgba(239, 29, 47, 0.24)'
+const COMPOSER_DANGER_BORDER = 'rgba(239, 29, 47, 0.42)'
+const HEADER_SETTINGS_ICON_COLOR = '#7c6ef6'
 
 export const AgentPanel: React.FC<AgentPanelProps> = ({
   rpc,
@@ -642,6 +662,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [routers, setRouters] = useState<RouterAgentConfig[]>([])
 
   const [input, setInput] = useState('')
+  const [pendingImages, setPendingImages] = useState<ComposerPendingImage[]>([])
+  const [composerDragOver, setComposerDragOver] = useState(false)
+  const [lightboxImage, setLightboxImage] = useState<ConversationImagePreviewItem | null>(null)
   const [draft, setDraft] = useState<StreamingDraft | null>(null)
   const [pendingUserMessage, setPendingUserMessage] = useState<PendingUserMessage | null>(null)
   const [queuedMessages, setQueuedMessages] = useState<AgentQueuedPromptItem[]>([])
@@ -664,8 +687,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const draftRef = useRef<StreamingDraft | null>(draft)
   const pendingUserMessageRef = useRef<PendingUserMessage | null>(pendingUserMessage)
   const inputRef = useRef(input)
+  const pendingImagesRef = useRef<ComposerPendingImage[]>(pendingImages)
   const loadSessionSeqRef = useRef(0)
   const draftTextBySessionRef = useRef<Map<string, string>>(new Map())
+  const draftImagesBySessionRef = useRef<Map<string, ComposerPendingImage[]>>(new Map())
+  const attachmentUrlCacheRef = useRef<Map<string, string>>(new Map())
+  const dragDepthRef = useRef(0)
   const autoSentContextKeyRef = useRef<string | null>(null)
   const userOverrodeSearchRoleRef = useRef(false)
   const userSelectedTargetRef = useRef(false)
@@ -698,6 +725,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   draftRef.current = draft
   pendingUserMessageRef.current = pendingUserMessage
   inputRef.current = input
+  pendingImagesRef.current = pendingImages
   activeProviderIdRef.current = activeProviderId
   activeProviderModelRef.current = activeProviderModel
   composerTargetRef.current = composerTarget
@@ -756,13 +784,81 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return Array.isArray(list) ? list : []
   }, [rpc])
 
+  const getCachedAttachmentUrl = useCallback((sessionId: string, attachmentId: string) => {
+    if (!sessionId || !attachmentId) return undefined
+    return attachmentUrlCacheRef.current.get(`${sessionId}:${attachmentId}`)
+  }, [])
+
+  const loadAttachmentUrl = useCallback(
+    async (sessionId: string, attachmentId: string): Promise<string | null> => {
+      if (!sessionId || !attachmentId) return null
+      const key = `${sessionId}:${attachmentId}`
+      const cached = attachmentUrlCacheRef.current.get(key)
+      if (cached) return cached
+      const res = await rpc
+        .invoke<AgentImageAttachmentData | null>(
+          'agent.readImageAttachment',
+          sessionId,
+          attachmentId
+        )
+        .catch(() => null)
+      if (res?.dataUrl) {
+        attachmentUrlCacheRef.current.set(key, res.dataUrl)
+        return res.dataUrl
+      }
+      return null
+    },
+    [rpc]
+  )
+
+  const mergeIncomingImages = useCallback(
+    (items: ComposerPendingImage[]) => {
+      if (items.length === 0) return
+      const res = validateAndMergePendingImages(pendingImagesRef.current, items)
+      pendingImagesRef.current = res.next
+      setPendingImages(res.next)
+      if (res.error) showNotice(res.error)
+    },
+    [showNotice]
+  )
+
+  const handleRemovePendingImage = useCallback((id: string) => {
+    setPendingImages((prev) => {
+      const next = prev.filter((img) => img.id !== id)
+      pendingImagesRef.current = next
+      return next
+    })
+  }, [])
+
+  const ingestImageFiles = useCallback(
+    async (files: readonly File[]) => {
+      const accepted: ComposerPendingImage[] = []
+      const errors: string[] = []
+      for (const file of files) {
+        if (!inferImageMimeType(file.name || '', file.type)) continue
+        try {
+          accepted.push(await readImageFileToPending(file))
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : String(err))
+        }
+      }
+      if (accepted.length > 0) mergeIncomingImages(accepted)
+      if (errors.length > 0) showNotice(errors[0])
+    },
+    [mergeIncomingImages, showNotice]
+  )
+
   const switchDraftForSession = useCallback((nextSessionId: string | null) => {
     const prevKey = activeSessionIdRef.current ?? DRAFT_NEW_KEY
     const nextKey = nextSessionId ?? DRAFT_NEW_KEY
     if (prevKey === nextKey) return
     draftTextBySessionRef.current.set(prevKey, inputRef.current)
+    draftImagesBySessionRef.current.set(prevKey, pendingImagesRef.current)
     const restored = draftTextBySessionRef.current.get(nextKey) ?? ''
+    const restoredImgs = draftImagesBySessionRef.current.get(nextKey) ?? []
     setInput(restored)
+    setPendingImages(restoredImgs)
+    pendingImagesRef.current = restoredImgs
     setCursorPos(restored.length)
     setSlashDismissed(false)
     setFileMentionDismissed(false)
@@ -829,11 +925,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
         setActiveSessionId(detail.id)
         activeSessionIdRef.current = detail.id
-        setActiveSession(detail)
+        const canClearUnread =
+          active &&
+          !exiting &&
+          Boolean(detail.unread) &&
+          (!isSameSession || typeof document === 'undefined' || document.hasFocus())
+        setActiveSession(canClearUnread ? { ...detail, unread: undefined } : detail)
         if (detail.groupId && !detail.tabArchived) {
           activeTabByGroupRef.current.set(detail.groupId, detail.id)
         }
-        if (active && !exiting && detail.unread) {
+        if (canClearUnread) {
           void rpc.invoke('agent.markSessionRead', detail.id).catch(() => undefined)
           setSessions((prev) =>
             prev.map((s) => (s.id === detail.id ? { ...s, unread: undefined } : s))
@@ -858,11 +959,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setPendingUserMessage((cur) => {
           if (!cur) return null
           const lastUser = [...detail.messages].reverse().find((m) => m.role === 'user')
-          if (
-            lastUser &&
-            lastUser.content.trim() === cur.content.trim() &&
-            lastUser.createdAt >= cur.createdAt - 5000
-          ) {
+          if (!lastUser) return cur
+          const sameText = lastUser.content.trim() === cur.content.trim()
+          const curAttIds = (cur.attachments ?? []).map((a) => a.id)
+          const lastAttIds = (lastUser.attachments ?? []).map((a) => a.id)
+          const sameAttachments =
+            curAttIds.length === lastAttIds.length &&
+            curAttIds.every((id) => lastAttIds.includes(id))
+          if (sameText && sameAttachments && lastUser.createdAt >= cur.createdAt - 5000) {
             return null
           }
           return cur
@@ -1423,15 +1527,23 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const sendPrompt = useCallback(
     async (
       text: string,
-      opts?: { forceNewSession?: boolean; runtimeId?: string; queueMode?: 'queue' }
+      opts?: {
+        forceNewSession?: boolean
+        runtimeId?: string
+        queueMode?: 'queue'
+        attachments?: ComposerPendingImage[]
+      }
     ) => {
       const clean = text.trim()
-      if (!clean) return
+      const attachedImages =
+        opts?.attachments !== undefined ? [...opts.attachments] : [...pendingImagesRef.current]
+      const hasImages = attachedImages.length > 0
+      if (!clean && !hasImages) return
       setErrorBanner(null)
       setSlashDismissed(false)
       setFileMentionDismissed(false)
 
-      const clientCmd = resolveDirectClientSlashCommand(clean)
+      const clientCmd = !hasImages ? resolveDirectClientSlashCommand(clean) : null
       if (clientCmd) {
         setInput('')
         setCursorPos(0)
@@ -1754,6 +1866,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setInput('')
       setCursorPos(0)
       draftTextBySessionRef.current.delete(prevSessionKey)
+      if (opts?.attachments === undefined && attachedImages.length > 0) {
+        pendingImagesRef.current = []
+        setPendingImages([])
+        draftImagesBySessionRef.current.delete(prevSessionKey)
+      }
 
       const useSearchRole = isSearchRoleSession() && !opts?.runtimeId
       const target = composerTargetRef.current
@@ -1817,6 +1934,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         const pendingMsg: PendingUserMessage = {
           id: `pending-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
           content: clean,
+          ...(attachedImages.length > 0
+            ? {
+                attachments: attachedImages.map((img) => ({
+                  id: img.id,
+                  name: img.name,
+                  dataUrl: img.dataUrl,
+                  width: img.width,
+                  height: img.height,
+                })),
+              }
+            : {}),
           createdAt: Date.now(),
         }
         pendingUserMessageRef.current = pendingMsg
@@ -1827,6 +1955,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         sessionId: targetSessionId,
         prompt: clean,
         activeDisplayId,
+      }
+      if (attachedImages.length > 0) {
+        payload.attachments = pendingImagesToInputs(attachedImages)
       }
       if (shouldQueue) {
         payload.busyPolicy = 'queue'
@@ -1873,6 +2004,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setPendingUserMessage(null)
         }
         if (res?.sessionId) {
+          for (const img of attachedImages) {
+            attachmentUrlCacheRef.current.set(`${res.sessionId}:${img.id}`, img.dataUrl)
+          }
           activeSessionIdRef.current = res.sessionId
           setActiveSessionId(res.sessionId)
           void loadSession(res.sessionId)
@@ -1887,6 +2021,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           if (cur.trim().length > 0) return cur
           return clean
         })
+        if (opts?.attachments === undefined && attachedImages.length > 0) {
+          setPendingImages((cur) => {
+            if (cur.length > 0) return cur
+            pendingImagesRef.current = attachedImages
+            return attachedImages
+          })
+        }
         setErrorBanner({ message: err instanceof Error ? err.message : String(err) })
       }
     },
@@ -2004,6 +2145,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (lightboxImage) {
+        e.preventDefault()
+        setLightboxImage(null)
+        return
+      }
       if (reasoningPopoverOpen) {
         e.preventDefault()
         setReasoningPopoverOpen(false)
@@ -2031,7 +2177,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose, isHome, reasoningPopoverOpen, policyPopoverOpen, modelPickerOpen])
+  }, [onClose, isHome, lightboxImage, reasoningPopoverOpen, policyPopoverOpen, modelPickerOpen])
 
   const acpRuntimeEntries = useMemo(
     () =>
@@ -2778,8 +2924,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return
     }
     void rpc.invoke('agent.setFocusedSession', activeSessionId).catch(() => undefined)
-    if (activeSessionId && activeSessionRef.current?.unread) {
+    const hasUnread = Boolean(
+      activeSessionId &&
+        ((activeSessionRef.current?.id === activeSessionId && activeSessionRef.current?.unread) ||
+          sessionsRef.current.some((s) => s.id === activeSessionId && s.unread))
+    )
+    if (activeSessionId && hasUnread) {
       void rpc.invoke('agent.markSessionRead', activeSessionId).catch(() => undefined)
+      setSessions((prev) =>
+        prev.map((s) => (s.id === activeSessionId ? { ...s, unread: undefined } : s))
+      )
+      setActiveSession((cur) =>
+        cur && cur.id === activeSessionId && cur.unread ? { ...cur, unread: undefined } : cur
+      )
     }
     return () => {
       void rpc.invoke('agent.setFocusedSession', null).catch(() => undefined)
@@ -2908,10 +3065,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setComposerFocused(
         typeof document !== 'undefined' && document.activeElement === textareaRef.current
       )
-      if (activeSessionIdRef.current) {
-        void rpc
-          .invoke('agent.setFocusedSession', activeSessionIdRef.current)
-          .catch(() => undefined)
+      const sid = activeSessionIdRef.current
+      if (sid) {
+        void rpc.invoke('agent.setFocusedSession', sid).catch(() => undefined)
+        const hasUnread =
+          (activeSessionRef.current?.id === sid && Boolean(activeSessionRef.current?.unread)) ||
+          sessionsRef.current.some((s) => s.id === sid && Boolean(s.unread))
+        if (hasUnread) {
+          void rpc.invoke('agent.markSessionRead', sid).catch(() => undefined)
+          setSessions((prev) =>
+            prev.map((s) => (s.id === sid ? { ...s, unread: undefined } : s))
+          )
+          setActiveSession((cur) =>
+            cur && cur.id === sid && cur.unread ? { ...cur, unread: undefined } : cur
+          )
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
@@ -3011,9 +3179,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         .catch(() => null)
       if (!archived) return
       draftTextBySessionRef.current.delete(sessionId)
+      draftImagesBySessionRef.current.delete(sessionId)
       if (targetGroupId) {
         for (const s of sessionsRef.current) {
-          if (s.groupId === targetGroupId) draftTextBySessionRef.current.delete(s.id)
+          if (s.groupId === targetGroupId) {
+            draftTextBySessionRef.current.delete(s.id)
+            draftImagesBySessionRef.current.delete(s.id)
+          }
         }
       }
       const rest = await refreshSessions()
@@ -3328,6 +3500,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [rpc]
   )
 
+  const handlePickImages = useCallback(async () => {
+    const picked = await rpc
+      .invoke<AgentImageAttachmentInput[]>('agent.pickImages', fileSearchCwd || undefined)
+      .catch(() => [])
+    if (!Array.isArray(picked) || picked.length === 0) return
+    const converted = picked
+      .map((item) => attachmentInputToPending(item))
+      .filter((x): x is ComposerPendingImage => Boolean(x))
+    if (converted.length > 0) mergeIncomingImages(converted)
+  }, [rpc, fileSearchCwd, mergeIncomingImages])
+
   const handleEditQueuedMessage = useCallback(
     async (item: AgentQueuedPromptItem) => {
       const removed = await rpc
@@ -3340,6 +3523,30 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (!removed) return
       setInput(removed.prompt)
       setCursorPos(removed.prompt.length)
+      if (removed.attachments && removed.attachments.length > 0) {
+        const restored: ComposerPendingImage[] = []
+        for (const att of removed.attachments) {
+          const data = await rpc
+            .invoke<AgentImageAttachmentData | null>(
+              'agent.readImageAttachment',
+              removed.sessionId,
+              att.id
+            )
+            .catch(() => null)
+          if (!data?.dataUrl) continue
+          const pending = attachmentInputToPending({
+            kind: 'image',
+            id: att.id,
+            name: att.name,
+            mimeType: att.mimeType,
+            dataBase64: data.dataUrl,
+            width: att.width,
+            height: att.height,
+          })
+          if (pending) restored.push(pending)
+        }
+        if (restored.length > 0) mergeIncomingImages(restored)
+      }
       requestAnimationFrame(() => {
         const el = textareaRef.current
         if (!el) return
@@ -3347,7 +3554,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         el.setSelectionRange(removed.prompt.length, removed.prompt.length)
       })
     },
-    [rpc]
+    [rpc, mergeIncomingImages]
   )
 
   const handleSendQueuedNow = useCallback(
@@ -3521,7 +3728,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           title={l('打开独立设置窗口', 'Open Settings window')}
           aria-label={l('设置', 'Settings')}
         >
-          <Settings size={14} />
+          <Settings size={14} style={{ color: HEADER_SETTINGS_ICON_COLOR }} />
         </button>
 
         {!isHome && (
@@ -3756,6 +3963,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
             onRetryPrompt={(prompt) => void sendPrompt(prompt)}
             onCopyText={copyTextToClipboard}
+            getCachedAttachmentUrl={getCachedAttachmentUrl}
+            loadAttachmentUrl={loadAttachmentUrl}
+            onPreviewImage={(img) => setLightboxImage(img)}
             errorBanner={errorBanner}
             onDismissError={() => setErrorBanner(null)}
             onFallbackToBuiltin={() => {
@@ -3978,8 +4188,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px]"
                         style={{ background: 'var(--desk-bg-hover)' }}
                       >
-                        <span className="min-w-0 flex-1 truncate" title={item.prompt}>
-                          {item.prompt}
+                        <span className="min-w-0 flex-1 truncate flex items-center gap-1.5" title={item.prompt}>
+                          {item.attachments && item.attachments.length > 0 && (
+                            <span className="desk-chip h-4 px-1.5 text-[9.5px] shrink-0">
+                              {l('图片 ×{count}', 'Images ×{count}', {
+                                count: item.attachments.length,
+                              })}
+                            </span>
+                          )}
+                          <span className="truncate">
+                            {item.prompt || l('（仅图片）', '(Image only)')}
+                          </span>
                         </span>
                         <div className="flex items-center gap-1 shrink-0">
                           <button
@@ -4087,10 +4306,40 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               )}
               <div
                 ref={composerBoxRef}
+                onDragEnter={(e) => {
+                  if (isCurrentSessionReadOnly) return
+                  if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return
+                  e.preventDefault()
+                  dragDepthRef.current += 1
+                  setComposerDragOver(true)
+                }}
+                onDragOver={(e) => {
+                  if (isCurrentSessionReadOnly) return
+                  if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return
+                  e.preventDefault()
+                  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+                  if (!composerDragOver) setComposerDragOver(true)
+                }}
+                onDragLeave={() => {
+                  dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+                  if (dragDepthRef.current === 0) setComposerDragOver(false)
+                }}
+                onDrop={(e) => {
+                  if (isCurrentSessionReadOnly) return
+                  dragDepthRef.current = 0
+                  setComposerDragOver(false)
+                  const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
+                    Boolean(inferImageMimeType(f.name || '', f.type))
+                  )
+                  if (files.length === 0) return
+                  e.preventDefault()
+                  void ingestImageFiles(files)
+                }}
                 className="relative rounded-xl border transition-colors"
                 style={{
                   background: 'var(--desk-bg-control)',
                   borderColor:
+                    composerDragOver ||
                     composerFocused ||
                     modelPickerOpen ||
                     (hasReasoningOptions && reasoningPopoverOpen) ||
@@ -4099,8 +4348,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     fileMentionMenuOpen
                       ? 'var(--desk-border-active)'
                       : 'var(--desk-separator)',
+                  borderStyle: composerDragOver ? 'dashed' : 'solid',
                 }}
               >
+              {composerDragOver && (
+                <div
+                  className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-xl text-[12px] font-medium"
+                  style={{
+                    background: 'var(--desk-accent-soft)',
+                    color: 'var(--desk-accent)',
+                  }}
+                >
+                  {l('释放以添加图片', 'Drop images to attach')}
+                </div>
+              )}
               {showComposerShortcutHint && (
                 <button
                   type="button"
@@ -4198,6 +4459,60 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 </div>
               )}
 
+              {pendingImages.length > 0 && (
+                <div
+                  data-composer-image-strip="true"
+                  className="flex items-center gap-2 px-3 pt-2.5 pb-1 overflow-x-auto"
+                >
+                  {pendingImages.map((img) => (
+                    <div
+                      key={img.id}
+                      data-composer-image-id={img.id}
+                      className="relative group shrink-0 rounded-lg overflow-hidden border"
+                      style={{
+                        width: 56,
+                        height: 56,
+                        borderColor: 'var(--desk-border)',
+                        background: 'var(--desk-bg-surface)',
+                      }}
+                      title={`${img.name} (${formatImageByteSize(img.sizeBytes)})`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLightboxImage({
+                            url: img.dataUrl,
+                            name: img.name,
+                            width: img.width,
+                            height: img.height,
+                          })
+                        }
+                        className="w-full h-full block cursor-zoom-in"
+                      >
+                        <img
+                          src={img.dataUrl}
+                          alt={img.name}
+                          className="w-full h-full object-cover"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePendingImage(img.id)}
+                        title={l('移除图片', 'Remove image')}
+                        aria-label={l('移除图片', 'Remove image')}
+                        className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full flex items-center justify-center cursor-pointer transition-opacity opacity-85 hover:opacity-100"
+                        style={{
+                          background: 'rgba(0, 0, 0, 0.62)',
+                          color: '#ffffff',
+                        }}
+                      >
+                        <X size={10} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <ComposerMentionChips
                 tokens={parsedFileMentions}
                 disabled={isCurrentSessionReadOnly}
@@ -4223,6 +4538,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
                     setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
                   }
+                }}
+                onPaste={(e) => {
+                  if (isCurrentSessionReadOnly) return
+                  const files = extractClipboardImageFiles(e.clipboardData)
+                  if (files.length === 0) return
+                  const plainText = e.clipboardData?.getData('text/plain') ?? ''
+                  if (!plainText) {
+                    e.preventDefault()
+                  }
+                  void ingestImageFiles(files)
                 }}
                 onFocus={() => {
                   setComposerFocused(true)
@@ -4361,7 +4686,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault()
-                    if (input.trim()) void sendPrompt(input)
+                    if (input.trim() || pendingImages.length > 0) void sendPrompt(input)
                   }
                 }}
                 rows={1}
@@ -4396,7 +4721,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               />
 
               <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1.5">
-                <div className="flex items-center gap-1 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <ComposerModelPicker
                     rpc={rpc}
                     providers={providers}
@@ -4421,10 +4746,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           label: currentReasoningOption.label,
                         })}
                         aria-expanded={reasoningPopoverOpen}
-                        className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
+                        className="h-8 px-2.5 rounded-full flex items-center gap-1.5 font-medium whitespace-nowrap cursor-pointer transition-colors"
                         style={{
                           background: reasoningPopoverOpen ? 'var(--desk-bg-hover)' : 'transparent',
                           color: 'var(--desk-text-secondary)',
+                          fontSize: 'var(--desk-fs-md)',
                         }}
                         onMouseEnter={(e) => {
                           if (!reasoningPopoverOpen) {
@@ -4437,14 +4763,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           }
                         }}
                       >
-                        <Brain size={12} className="shrink-0 opacity-80" />
+                        <Brain size={16} className="w-4 h-4 shrink-0 opacity-80" />
                         <span>{currentReasoningOption.label}</span>
-                        <ChevronDown size={11} className="shrink-0 opacity-70" />
+                        <ChevronDown size={14} className="w-3.5 h-3.5 shrink-0 opacity-70" />
                       </button>
 
                       {reasoningPopoverOpen && (
                         <div
-                          className="absolute bottom-full left-0 mb-2 w-[240px] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                          className="absolute bottom-full left-0 mb-2 w-[16.5rem] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
                           style={{
                             zIndex: 60,
                             boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
@@ -4455,8 +4781,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             style={{ borderBottom: '1px solid var(--desk-separator)' }}
                           >
                             <span
-                              className="text-[11px] font-medium truncate"
-                              style={{ color: 'var(--desk-text-secondary)' }}
+                              className="font-medium truncate"
+                              style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                             >
                               {l('思考强度', 'Reasoning Effort')}
                             </span>
@@ -4478,9 +4804,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                               }
                             >
                               {refreshingDiscovery ? (
-                                <Loader2 size={11} className="animate-spin" />
+                                <Loader2 size={14} className="w-3.5 h-3.5 animate-spin" />
                               ) : (
-                                <RefreshCw size={11} />
+                                <RefreshCw size={14} className="w-3.5 h-3.5" />
                               )}
                             </button>
                           </div>
@@ -4540,11 +4866,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 }}
                               >
                                 <div className="min-w-0 flex-1">
-                                  <div className="text-[12px] font-medium">{opt.label}</div>
+                                  <div className="font-medium" style={{ fontSize: 'var(--desk-fs-md)' }}>
+                                    {opt.label}
+                                  </div>
                                   {opt.desc && (
                                     <div
-                                      className="text-[10.5px] leading-snug"
-                                      style={{ color: 'var(--desk-text-secondary)' }}
+                                      className="leading-snug"
+                                      style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                                     >
                                       {opt.desc}
                                     </div>
@@ -4552,8 +4880,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 </div>
                                 {selected && (
                                   <Check
-                                    size={13}
-                                    className="shrink-0 mt-0.5"
+                                    size={16}
+                                    className="w-4 h-4 shrink-0 mt-0.5"
                                     style={{ color: 'var(--desk-accent)' }}
                                   />
                                 )}
@@ -4617,41 +4945,50 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                   : l('切换工具审批策略', 'Switch tool approval policy')
                               }
                               aria-expanded={policyPopoverOpen}
-                              className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] cursor-pointer transition-colors"
+                              className="h-8 px-2.5 rounded-full flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                               style={{
                                 background: isUnattendedActive
-                                  ? 'var(--desk-danger-soft)'
+                                  ? COMPOSER_DANGER_BG
                                   : policyPopoverOpen
                                     ? 'var(--desk-bg-hover)'
                                     : 'transparent',
                                 color: isUnattendedActive
-                                  ? 'var(--desk-danger)'
+                                  ? COMPOSER_DANGER_RED
                                   : 'var(--desk-text-secondary)',
+                                border: isUnattendedActive
+                                  ? `1px solid ${COMPOSER_DANGER_BORDER}`
+                                  : '1px solid transparent',
+                                fontSize: 'var(--desk-fs-md)',
+                                fontWeight: isUnattendedActive ? 600 : 500,
                               }}
                               onMouseEnter={(e) => {
-                                if (!policyPopoverOpen && !isUnattendedActive) {
+                                if (isUnattendedActive) {
+                                  e.currentTarget.style.background = COMPOSER_DANGER_BG_HOVER
+                                } else if (!policyPopoverOpen) {
                                   e.currentTarget.style.background = 'var(--desk-bg-hover)'
                                 }
                               }}
                               onMouseLeave={(e) => {
-                                if (!policyPopoverOpen && !isUnattendedActive) {
+                                if (isUnattendedActive) {
+                                  e.currentTarget.style.background = COMPOSER_DANGER_BG
+                                } else if (!policyPopoverOpen) {
                                   e.currentTarget.style.background = 'transparent'
                                 }
                               }}
                             >
                               {renderModeIcon(
                                 activeIcon,
-                                12,
-                                isUnattendedActive ? 'shrink-0' : 'shrink-0 opacity-80',
-                                isUnattendedActive ? { color: 'var(--desk-danger)' } : undefined
+                                16,
+                                isUnattendedActive ? 'w-4 h-4 shrink-0' : 'w-4 h-4 shrink-0 opacity-80',
+                                isUnattendedActive ? { color: COMPOSER_DANGER_RED } : undefined
                               )}
                               <span>{buttonLabel}</span>
-                              <ChevronDown size={11} className="shrink-0 opacity-70" />
+                              <ChevronDown size={14} className="w-3.5 h-3.5 shrink-0 opacity-70" />
                             </button>
 
                             {policyPopoverOpen && (
                               <div
-                                className="absolute bottom-full left-0 mb-2 w-[276px] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                                className="absolute bottom-full left-0 mb-2 w-[18.5rem] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
                                 style={{
                                   zIndex: 60,
                                   boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
@@ -4663,8 +5000,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                     style={{ borderBottom: '1px solid var(--desk-separator)' }}
                                   >
                                     <span
-                                      className="text-[11px] font-medium truncate"
-                                      style={{ color: 'var(--desk-text-secondary)' }}
+                                      className="font-medium truncate"
+                                      style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                                     >
                                       {l('{name} 模式', '{name} Modes', { name: acpRuntimeLabel })}
                                     </span>
@@ -4678,9 +5015,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                       aria-label={l('刷新模型与模式', 'Refresh models & modes')}
                                     >
                                       {refreshingDiscovery ? (
-                                        <Loader2 size={11} className="animate-spin" />
+                                        <Loader2 size={14} className="w-3.5 h-3.5 animate-spin" />
                                       ) : (
-                                        <RefreshCw size={11} />
+                                        <RefreshCw size={14} className="w-3.5 h-3.5" />
                                       )}
                                     </button>
                                   </div>
@@ -4704,7 +5041,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                           style={{
                                             background: selected
                                               ? isUnattended
-                                                ? 'var(--desk-danger-soft)'
+                                                ? COMPOSER_DANGER_BG
                                                 : 'var(--desk-accent-soft)'
                                               : 'transparent',
                                           }}
@@ -4722,28 +5059,30 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         >
                                           {renderModeIcon(
                                             opt.icon,
-                                            13,
-                                            'shrink-0 mt-0.5',
+                                            16,
+                                            'w-4 h-4 shrink-0 mt-0.5',
                                             isUnattended
-                                              ? { color: 'var(--desk-danger)' }
+                                              ? { color: COMPOSER_DANGER_RED }
                                               : { color: 'var(--desk-text-secondary)' }
                                           )}
                                           <div className="min-w-0 flex-1">
                                             <div
-                                              className="text-[12px] font-medium flex items-center gap-1.5"
+                                              className="font-medium flex items-center gap-1.5"
                                               style={
                                                 isUnattended
-                                                  ? { color: 'var(--desk-danger)' }
-                                                  : undefined
+                                                  ? { color: COMPOSER_DANGER_RED, fontSize: 'var(--desk-fs-md)' }
+                                                  : { fontSize: 'var(--desk-fs-md)' }
                                               }
                                             >
                                               <span className="truncate">{opt.label}</span>
                                               {opt.isUnattended && (
                                                 <span
-                                                  className="desk-chip text-[9.5px] px-1.5 py-0 leading-4 shrink-0"
+                                                  className="desk-chip px-1.5 py-0 leading-4 shrink-0"
                                                   style={{
-                                                    background: 'var(--desk-danger-soft)',
-                                                    color: 'var(--desk-danger)',
+                                                    background: COMPOSER_DANGER_BG,
+                                                    color: COMPOSER_DANGER_RED,
+                                                    border: `1px solid ${COMPOSER_DANGER_BORDER}`,
+                                                    fontSize: 'var(--desk-fs-xs)',
                                                   }}
                                                 >
                                                   {l('免审批', 'Unattended')}
@@ -4752,8 +5091,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                             </div>
                                             {opt.desc && (
                                               <div
-                                                className="text-[10.5px] leading-snug"
-                                                style={{ color: 'var(--desk-text-secondary)' }}
+                                                className="leading-snug"
+                                                style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                                               >
                                                 {opt.desc}
                                               </div>
@@ -4761,11 +5100,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                           </div>
                                           {selected && (
                                             <Check
-                                              size={13}
-                                              className="shrink-0 mt-0.5"
+                                              size={16}
+                                              className="w-4 h-4 shrink-0 mt-0.5"
                                               style={{
                                                 color: isUnattended
-                                                  ? 'var(--desk-danger)'
+                                                  ? COMPOSER_DANGER_RED
                                                   : 'var(--desk-accent)',
                                               }}
                                             />
@@ -4806,24 +5145,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                             }
                                           }}
                                         >
-                                          {renderModeIcon(opt.icon, 13, 'shrink-0 mt-0.5', {
+                                          {renderModeIcon(opt.icon, 16, 'w-4 h-4 shrink-0 mt-0.5', {
                                             color: 'var(--desk-text-secondary)',
                                           })}
                                           <div className="min-w-0 flex-1">
-                                            <div className="text-[12px] font-medium">
+                                            <div className="font-medium" style={{ fontSize: 'var(--desk-fs-md)' }}>
                                               {opt.label}
                                             </div>
                                             <div
-                                              className="text-[10.5px] leading-snug"
-                                              style={{ color: 'var(--desk-text-secondary)' }}
+                                              className="leading-snug"
+                                              style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-sm)' }}
                                             >
                                               {opt.desc}
                                             </div>
                                           </div>
                                           {selected && (
                                             <Check
-                                              size={13}
-                                              className="shrink-0 mt-0.5"
+                                              size={16}
+                                              className="w-4 h-4 shrink-0 mt-0.5"
                                               style={{ color: 'var(--desk-accent)' }}
                                             />
                                           )}
@@ -4842,13 +5181,35 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
+                    data-composer-image-trigger="true"
+                    disabled={isCurrentSessionReadOnly}
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      void handlePickImages()
+                    }}
+                    className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--desk-bg-hover)]"
+                    style={{
+                      color:
+                        pendingImages.length > 0
+                          ? 'var(--desk-accent)'
+                          : 'var(--desk-text-secondary)',
+                      background:
+                        pendingImages.length > 0 ? 'var(--desk-accent-soft)' : 'transparent',
+                    }}
+                    title={l('添加图片（粘贴 / 拖放 / 选择）', 'Attach images (paste / drop / pick)')}
+                    aria-label={l('添加图片', 'Attach images')}
+                  >
+                    <ImagePlus size={16} className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
                     data-composer-at-trigger="true"
                     disabled={isCurrentSessionReadOnly}
                     onMouseDown={(e) => {
                       e.preventDefault()
                       handleTriggerAtButton()
                     }}
-                    className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--desk-bg-hover)]"
+                    className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--desk-bg-hover)]"
                     style={{
                       color: fileMentionMenuOpen
                         ? 'var(--desk-accent)'
@@ -4858,7 +5219,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     title={l('引用文件 (@)', 'Mention file (@)')}
                     aria-label={l('引用文件 (@)', 'Mention file (@)')}
                   >
-                    <AtSign size={13} />
+                    <AtSign size={16} className="w-4 h-4" />
                   </button>
                   <ContextWindowMeter
                     usage={sessionUsage}
@@ -4877,7 +5238,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   />
                   {isBusy ? (
                   <>
-                    {input.trim().length > 0 && (
+                    {(input.trim().length > 0 || pendingImages.length > 0) && (
                       <button
                         type="button"
                         onClick={() => void sendPrompt(input, { queueMode: 'queue' })}
@@ -4889,25 +5250,30 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         title={l('加入待发送队列 (Enter)', 'Add to queue (Enter)')}
                         aria-label={l('加入队列', 'Add to queue')}
                       >
-                        <ListPlus size={14} />
+                        <ListPlus size={16} className="w-4 h-4" />
                       </button>
                     )}
                     <button
                       type="button"
+                      data-composer-stop-run="true"
                       onClick={() => void handleCancelActiveRun()}
                       className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable"
-                      style={{ background: 'var(--desk-danger)', color: '#ffffff' }}
+                      style={{
+                        background: COMPOSER_DANGER_RED,
+                        color: '#ffffff',
+                        boxShadow: '0 2px 8px rgba(239, 29, 47, 0.36)',
+                      }}
                       title={l('停止生成', 'Stop generating')}
                       aria-label={l('停止生成', 'Stop generating')}
                     >
-                      <Square size={11} fill="currentColor" />
+                      <Square size={12} className="w-3 h-3" fill="currentColor" />
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
                     onClick={() => void sendPrompt(input)}
-                    disabled={!input.trim() || isCurrentSessionReadOnly}
+                    disabled={(!input.trim() && pendingImages.length === 0) || isCurrentSessionReadOnly}
                     className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable transition-opacity disabled:opacity-35 disabled:cursor-default"
                     style={{
                       background: 'var(--desk-accent)',
@@ -4916,15 +5282,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     title={l('发送 (Enter)', 'Send (Enter)')}
                     aria-label={l('发送', 'Send')}
                   >
-                    <ArrowUp size={15} strokeWidth={2.2} />
+                    <ArrowUp size={16} className="w-4 h-4" strokeWidth={2.2} />
                   </button>
                 )}
                 </div>
               </div>
             </div>
             <div
-              className="flex items-center justify-between px-1 pt-1.5 text-[10.5px]"
-              style={{ color: 'var(--desk-text-secondary)' }}
+              className="flex items-center justify-between px-1 pt-1.5"
+              style={{ color: 'var(--desk-text-secondary)', fontSize: 'var(--desk-fs-xs)' }}
             >
               <span>
                 {l(
@@ -5172,6 +5538,45 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           onSelect={(sessionId) => commitSessionSwitch(sessionId)}
           onCancel={cancelSessionSwitcher}
         />
+      )}
+      {lightboxImage && (
+        <div
+          data-image-lightbox="true"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxImage.name}
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 flex items-center justify-center p-6"
+          style={{ zIndex: 1300, background: 'rgba(0, 0, 0, 0.78)' }}
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImage(null)}
+            title={l('关闭预览 (Esc)', 'Close preview (Esc)')}
+            aria-label={l('关闭预览', 'Close preview')}
+            className="absolute top-4 right-4 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer"
+            style={{ background: 'rgba(255, 255, 255, 0.16)', color: '#ffffff' }}
+          >
+            <X size={16} />
+          </button>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-[90vw] max-h-[86vh] flex flex-col items-center gap-2"
+          >
+            <img
+              src={lightboxImage.url}
+              alt={lightboxImage.name}
+              className="max-w-[90vw] max-h-[78vh] rounded-xl object-contain"
+              style={{ boxShadow: '0 20px 60px rgba(0, 0, 0, 0.5)' }}
+            />
+            <div className="text-[12px] px-3 py-1 rounded-full" style={{ background: 'rgba(0,0,0,0.55)', color: '#f5f5f7' }}>
+              {lightboxImage.name}
+              {lightboxImage.width && lightboxImage.height
+                ? ` · ${lightboxImage.width}×${lightboxImage.height}`
+                : ''}
+            </div>
+          </div>
+        </div>
       )}
     </>
   )

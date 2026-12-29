@@ -937,6 +937,58 @@ export interface AgentSessionMessageSeedMeta {
   syncedToExternal?: boolean
 }
 
+export const AGENT_IMAGE_ALLOWED_MIME_TYPES = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+] as const
+
+export type AgentImageMimeType = (typeof AGENT_IMAGE_ALLOWED_MIME_TYPES)[number]
+
+export const AGENT_IMAGE_MAX_COUNT_PER_MESSAGE = 6
+export const AGENT_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+export const AGENT_IMAGE_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+
+export interface AgentImageAttachmentInput {
+  kind: 'image'
+  id?: string
+  name: string
+  mimeType: AgentImageMimeType
+  dataBase64: string
+  width?: number
+  height?: number
+}
+
+export type AgentAttachmentInput = AgentImageAttachmentInput
+
+export interface AgentImageAttachment {
+  id: string
+  kind: 'image'
+  name: string
+  mimeType: AgentImageMimeType
+  sizeBytes: number
+  width?: number
+  height?: number
+  relativePath: string
+}
+
+export type AgentSessionAttachment = AgentImageAttachment
+
+export interface AgentResolvedImageAttachment extends AgentImageAttachment {
+  absolutePath: string
+  dataBase64: string
+}
+
+export interface AgentImageAttachmentData {
+  dataUrl: string
+  mimeType: AgentImageMimeType
+  sizeBytes: number
+  width?: number
+  height?: number
+  name: string
+}
+
 export interface AgentSessionMessage {
   id: string
   role: 'system' | 'user' | 'assistant' | 'tool'
@@ -946,6 +998,7 @@ export interface AgentSessionMessage {
   fallbackRuntimeId?: string
   toolCalls?: AgentToolCallRecord[]
   blocks?: AgentMessageBlock[]
+  attachments?: AgentSessionAttachment[]
   toolCallId?: string
   toolName?: string
   runtimeId?: string
@@ -977,6 +1030,7 @@ export interface AgentQueuedPromptItem {
   sessionId: string
   runtimeId: string
   prompt: string
+  attachments?: AgentSessionAttachment[]
   createdAt: number
 }
 

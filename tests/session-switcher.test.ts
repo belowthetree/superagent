@@ -230,6 +230,24 @@ describe('Ctrl+Tab recent session switcher', () => {
     expect(html.indexOf('当前对话')).toBeLessThan(html.indexOf('上一个对话'))
     expect(html).toContain('data-session-id="s1" data-selected="false"')
     expect(html).toContain('data-session-id="s2" data-selected="true"')
+
+    const unreadHtml = renderToStaticMarkup(
+      React.createElement(SessionSwitcherModal, {
+        sessions: [
+          makeSession({ id: 's-unread', title: '后台已完成', unread: true, updatedAt: now - 500 }),
+        ],
+        selectedIndex: 0,
+        activeSessionId: null,
+        workspacesById: new Map(),
+        runningSessionIds: new Set<string>(),
+        pendingApprovalSessionIds: new Set<string>(),
+        onHover: () => undefined,
+        onSelect: () => undefined,
+        onCancel: () => undefined,
+      })
+    )
+    expect(unreadHtml).toContain('data-unread-dot="true"')
+    expect(unreadHtml).toContain('background:var(--desk-success)')
   })
 
   it('passes active={!isPeek && !isRouterViewer} to AgentPanel in AgentHomeShell', async () => {

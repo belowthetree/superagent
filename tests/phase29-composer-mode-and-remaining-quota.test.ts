@@ -182,6 +182,73 @@ describe('Phase 29: Composer sizing, mode/selection persistence, and remaining q
     expect(html).toContain('font-size:var(--desk-fs-lg)')
   })
 
+  it('unifies composer bottom toolbar text sizes, icon sizes, and control heights', async () => {
+    const panelModPath = '../packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx'
+    const { AgentPanel } = (await import(panelModPath)) as {
+      AgentPanel: React.FC<{
+        rpc: { invoke: () => Promise<null>; on: () => () => void }
+        onClose: () => void
+      }>
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(AgentPanel, {
+        rpc: { invoke: async () => null, on: () => () => undefined },
+        onClose: () => undefined,
+      })
+    )
+    expect(html).toContain('height:64px')
+    expect(html).toContain('font-size:var(--desk-fs-lg)')
+    const toolbarStart = html.indexOf('flex items-center justify-between gap-2 px-3 pb-2.5 pt-1.5')
+    expect(toolbarStart).toBeGreaterThan(-1)
+    const toolbarHtml = html.slice(toolbarStart)
+    expect(toolbarHtml).toContain('font-size:var(--desk-fs-md)')
+    expect(toolbarHtml).toContain('font-size:var(--desk-fs-xs)')
+    expect(toolbarHtml).toContain('h-8 px-2.5 rounded-full')
+    expect(toolbarHtml).toContain('w-8 h-8 rounded-full')
+    expect(toolbarHtml).toContain('w-4 h-4')
+    expect(toolbarHtml).toContain('w-3.5 h-3.5')
+    expect(toolbarHtml).not.toContain('h-7 px-2.5 rounded-full')
+    expect(toolbarHtml).not.toContain('w-7 h-7 rounded-full')
+    expect(toolbarHtml).not.toContain('text-[11.5px]')
+    expect(toolbarHtml).not.toContain('text-[10.5px]')
+
+    const meterModPath = '../packages/builtin-plugins/src/plugin-agent/ContextWindowMeter.tsx'
+    const { ContextWindowMeter } = (await import(meterModPath)) as {
+      ContextWindowMeter: React.FC<{
+        usage: {
+          inputTokens: number
+          outputTokens: number
+          cachedInputTokens: number
+          totalTokens: number
+          turnCount: number
+          costUsd: number
+          contextUsedTokens: number
+          contextMaxTokens: number
+        }
+      }>
+    }
+    const meterHtml = renderToStaticMarkup(
+      React.createElement(ContextWindowMeter, {
+        usage: {
+          inputTokens: 4000,
+          outputTokens: 2000,
+          cachedInputTokens: 0,
+          totalTokens: 6000,
+          turnCount: 1,
+          costUsd: 0,
+          contextUsedTokens: 6000,
+          contextMaxTokens: 100000,
+        },
+      })
+    )
+    expect(meterHtml).toContain('6%')
+    expect(meterHtml).toContain('h-8 px-2 rounded-full')
+    expect(meterHtml).toContain('font-size:var(--desk-fs-md)')
+    expect(meterHtml).toContain('class="w-4 h-4 shrink-0"')
+    expect(meterHtml).not.toContain('text-[10.5px]')
+  })
+
   it('keeps agy full-access mode across session/new, mid-request updates, model changes, and follow-up turns', async () => {
     const { ctx, agent } = await createHostEnv()
     const cfg = await agent.getConfig()

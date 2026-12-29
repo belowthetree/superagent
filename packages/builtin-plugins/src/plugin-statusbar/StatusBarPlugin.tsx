@@ -246,7 +246,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             className="desk-menu-item desk-menu-icon desk-pressable"
             title={l('打开 Windows 系统设置', 'Open Windows Settings')}
           >
-            <Settings size={13} />
+            <Settings size={13} style={{ color: '#7c6ef6' }} />
           </button>
         )}
 

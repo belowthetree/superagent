@@ -2,6 +2,9 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from '@superagent/host-kernel'
 import {
+  AGENT_IMAGE_MAX_BYTES,
+  AGENT_IMAGE_MAX_COUNT_PER_MESSAGE,
+  AGENT_IMAGE_MAX_TOTAL_BYTES,
   MAX_ACTIVE_AGENTS_PER_SESSION,
   MAX_MEMORY_LINES,
   MAX_TOTAL_AGENTS_PER_SESSION,
@@ -13,7 +16,12 @@ import {
   type AddAgentToSessionOptions,
   type AddAgentToSessionResult,
   type AgentApprovalRecord,
+  type AgentAttachmentInput,
+  type AgentImageAttachment,
+  type AgentImageMimeType,
   type AgentMemoryEntry,
+  type AgentResolvedImageAttachment,
+  type AgentSessionAttachment,
   type AgentSessionDetail,
   type AgentSessionGroupSummary,
   type AgentSessionMemorySnapshot,
@@ -24,15 +32,168 @@ import {
   type CreateSessionGroupOptions,
   type CreateSessionGroupResult,
   type DeleteSessionGroupResult,
+  type LlmImagePart,
   type LlmMessage,
   type ReplaceAgentTabResult,
   type RestoreAgentTabResult,
 } from '@superagent/shared'
 
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
+const ATTACHMENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
+const MAX_CONTEXT_IMAGES = 8
 
 function isValidSessionId(id: string): boolean {
   return SESSION_ID_RE.test(id) && !id.includes('..') && !id.includes('/') && !id.includes('\\')
+}
+
+export function stripDataUrlPrefix(raw: string): { base64: string; declaredMime?: string } {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('data:')) {
+    const match = /^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,([\s\S]*)$/i.exec(trimmed)
+    if (match) {
+      return {
+        declaredMime: match[1]?.trim().toLowerCase(),
+        base64: match[2].replace(/\s+/g, ''),
+      }
+    }
+    const commaIdx = trimmed.indexOf(',')
+    if (commaIdx >= 0) {
+      return { base64: trimmed.slice(commaIdx + 1).replace(/\s+/g, '') }
+    }
+  }
+  return { base64: trimmed.replace(/\s+/g, '') }
+}
+
+function parseJpegDimensions(buf: Buffer): { width?: number; height?: number } {
+  let offset = 2
+  while (offset + 9 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset += 1
+      continue
+    }
+    const marker = buf[offset + 1]
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2
+      continue
+    }
+    if (marker === 0xd9 || marker === 0xda) break
+    const segLen = buf.readUInt16BE(offset + 2)
+    if (segLen < 2) break
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      if (offset + 9 <= buf.length) {
+        return {
+          height: buf.readUInt16BE(offset + 5),
+          width: buf.readUInt16BE(offset + 7),
+        }
+      }
+      break
+    }
+    offset += 2 + segLen
+  }
+  return {}
+}
+
+function parseWebpDimensions(buf: Buffer): { width?: number; height?: number } {
+  if (buf.length < 30) return {}
+  const chunk = buf.toString('ascii', 12, 16)
+  if (chunk === 'VP8X' && buf.length >= 30) {
+    const width = 1 + buf.readUIntLE(24, 3)
+    const height = 1 + buf.readUIntLE(27, 3)
+    return { width, height }
+  }
+  if (chunk === 'VP8 ' && buf.length >= 30) {
+    const width = buf.readUInt16LE(26) & 0x3fff
+    const height = buf.readUInt16LE(28) & 0x3fff
+    return { width, height }
+  }
+  if (chunk === 'VP8L' && buf.length >= 25) {
+    const bits = buf.readUInt32LE(21)
+    const width = (bits & 0x3fff) + 1
+    const height = ((bits >> 14) & 0x3fff) + 1
+    return { width, height }
+  }
+  return {}
+}
+
+export function detectImageFormatFromBuffer(buf: Buffer): {
+  mimeType: AgentImageMimeType
+  ext: 'png' | 'jpg' | 'webp' | 'gif'
+  width?: number
+  height?: number
+} | null {
+  if (!buf || buf.length < 8) return null
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    if (buf.length >= 24 && buf.toString('ascii', 12, 16) === 'IHDR') {
+      return {
+        mimeType: 'image/png',
+        ext: 'png',
+        width: buf.readUInt32BE(16),
+        height: buf.readUInt32BE(20),
+      }
+    }
+    return { mimeType: 'image/png', ext: 'png' }
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: 'jpg', ...parseJpegDimensions(buf) }
+  }
+  // GIF: GIF87a / GIF89a
+  if (buf.length >= 10) {
+    const sig = buf.toString('ascii', 0, 6)
+    if (sig === 'GIF87a' || sig === 'GIF89a') {
+      return {
+        mimeType: 'image/gif',
+        ext: 'gif',
+        width: buf.readUInt16LE(6),
+        height: buf.readUInt16LE(8),
+      }
+    }
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp', ext: 'webp', ...parseWebpDimensions(buf) }
+  }
+  return null
+}
+
+export function sanitizeAttachmentName(name: string, ext: string): string {
+  const base = path
+    .basename(name || `image.${ext}`)
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
+    .trim()
+  if (!base) return `image.${ext}`
+  return base.length > 80 ? base.slice(0, 80) : base
+}
+
+async function writeAtomicBinary(filePath: string, data: Buffer): Promise<void> {
+  await fsp.mkdir(path.dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+  await fsp.writeFile(tmpPath, data)
+  try {
+    await fsp.rename(tmpPath, filePath)
+  } catch (err) {
+    await fsp.unlink(tmpPath).catch(() => undefined)
+    throw err
+  }
 }
 
 function makeTitleFromPrompt(prompt: string): string {
@@ -118,6 +279,9 @@ function buildSeedSummaryMessage(source: AgentSessionDetail): AgentSessionMessag
 
 function estimateMessageChars(msg: AgentSessionMessage): number {
   let n = (msg.content ?? '').length + (msg.reasoning ?? '').length
+  if (msg.attachments?.length) {
+    n += msg.attachments.length * 400
+  }
   if (msg.toolCalls) {
     for (const tc of msg.toolCalls) {
       n += tc.name.length + JSON.stringify(tc.args ?? {}).length + JSON.stringify(tc.result ?? '').length
@@ -131,14 +295,18 @@ function toSummaryLine(msg: AgentSessionMessage): string {
     msg.role === 'user' ? '用户' : msg.role === 'assistant' ? '智体' : msg.role === 'tool' ? `工具(${msg.toolName ?? 'tool'})` : '系统'
   const text = (msg.content ?? '').replace(/\s+/g, ' ').trim()
   const clipped = text.length > 180 ? `${text.slice(0, 180)}…` : text
+  const attSuffix = msg.attachments?.length ? ` [附带 ${msg.attachments.length} 张图片]` : ''
   if (msg.role === 'assistant' && msg.toolCalls?.length) {
     const names = msg.toolCalls.map((tc) => tc.name).join(', ')
-    return `- ${roleLabel}: ${clipped || '[调用工具]'} [tools: ${names}]`
+    return `- ${roleLabel}: ${clipped || '[调用工具]'} [tools: ${names}]${attSuffix}`
   }
-  return `- ${roleLabel}: ${clipped}`
+  return `- ${roleLabel}: ${clipped}${attSuffix}`
 }
 
-export function toLlmMessages(messages: AgentSessionMessage[]): LlmMessage[] {
+export function toLlmMessages(
+  messages: AgentSessionMessage[],
+  imagesByMessageId?: ReadonlyMap<string, LlmImagePart[]>
+): LlmMessage[] {
   const out: LlmMessage[] = []
   let i = 0
   while (i < messages.length) {
@@ -223,6 +391,30 @@ export function toLlmMessages(messages: AgentSessionMessage[]): LlmMessage[] {
       }
       continue
     }
+    if (msg.role === 'user') {
+      const hydrated = imagesByMessageId?.get(msg.id)
+      if (hydrated && hydrated.length > 0) {
+        out.push({
+          role: 'user',
+          content: msg.content,
+          images: hydrated,
+        })
+      } else if (msg.attachments && msg.attachments.length > 0) {
+        const names = msg.attachments.map((a) => a.name).join(', ')
+        const placeholder = `[已附带图片: ${names}]`
+        out.push({
+          role: 'user',
+          content: msg.content.trim() ? `${msg.content}\n\n${placeholder}` : placeholder,
+        })
+      } else {
+        out.push({
+          role: 'user',
+          content: msg.content,
+        })
+      }
+      i += 1
+      continue
+    }
     out.push({
       role: msg.role,
       content: msg.content,
@@ -238,6 +430,7 @@ export function toLlmMessages(messages: AgentSessionMessage[]): LlmMessage[] {
  */
 export class AgentSessionStore {
   readonly agentDir: string
+  readonly attachmentsDir: string
   readonly sessionsDir: string
   readonly indexPath: string
   readonly memoryPath: string
@@ -248,6 +441,7 @@ export class AgentSessionStore {
 
   constructor(userdataDir: string) {
     this.agentDir = path.join(userdataDir, 'agent')
+    this.attachmentsDir = path.join(this.agentDir, 'attachments')
     this.sessionsDir = path.join(this.agentDir, 'sessions')
     this.indexPath = path.join(this.sessionsDir, 'index.json')
     this.memoryPath = path.join(this.agentDir, 'memory.json')
@@ -265,6 +459,156 @@ export class AgentSessionStore {
       throw new Error(`Invalid sessionId: ${sessionId}`)
     }
     return path.join(this.sessionsDir, `${sessionId}.json`)
+  }
+
+  private sessionAttachmentsDir(sessionId: string): string {
+    if (!isValidSessionId(sessionId)) {
+      throw new Error(`Invalid sessionId: ${sessionId}`)
+    }
+    return path.join(this.attachmentsDir, sessionId)
+  }
+
+  async saveImageAttachments(
+    sessionId: string,
+    inputs: readonly AgentAttachmentInput[]
+  ): Promise<AgentResolvedImageAttachment[]> {
+    if (!isValidSessionId(sessionId)) {
+      throw new Error(`Invalid sessionId: ${sessionId}`)
+    }
+    if (!Array.isArray(inputs) || inputs.length === 0) return []
+    if (inputs.length > AGENT_IMAGE_MAX_COUNT_PER_MESSAGE) {
+      throw new Error(`单条消息最多支持 ${AGENT_IMAGE_MAX_COUNT_PER_MESSAGE} 张图片`)
+    }
+    const dir = this.sessionAttachmentsDir(sessionId)
+    const prepared: Array<{
+      att: AgentResolvedImageAttachment
+      buf: Buffer
+    }> = []
+    let totalBytes = 0
+
+    for (let idx = 0; idx < inputs.length; idx += 1) {
+      const raw = inputs[idx]
+      if (!raw || raw.kind !== 'image' || typeof raw.dataBase64 !== 'string') {
+        throw new Error(`第 ${idx + 1} 个附件格式无效`)
+      }
+      const { base64 } = stripDataUrlPrefix(raw.dataBase64)
+      if (!base64) {
+        throw new Error(`第 ${idx + 1} 张图片内容为空`)
+      }
+      const buf = Buffer.from(base64, 'base64')
+      if (buf.length === 0) {
+        throw new Error(`第 ${idx + 1} 张图片解码后为空`)
+      }
+      if (buf.length > AGENT_IMAGE_MAX_BYTES) {
+        throw new Error(`图片「${raw.name || idx + 1}」超过单张上限 10 MB`)
+      }
+      totalBytes += buf.length
+      if (totalBytes > AGENT_IMAGE_MAX_TOTAL_BYTES) {
+        throw new Error('单条消息图片总大小超过上限 24 MB')
+      }
+      const detected = detectImageFormatFromBuffer(buf)
+      if (!detected) {
+        throw new Error(`不支持或已损坏的图片格式：${raw.name || idx + 1}`)
+      }
+      const attId =
+        raw.id && ATTACHMENT_ID_RE.test(raw.id.trim())
+          ? raw.id.trim()
+          : `img-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}-${idx}`
+      const fileName = `${attId}.${detected.ext}`
+      const relativePath = `attachments/${sessionId}/${fileName}`
+      const absolutePath = path.join(dir, fileName)
+      const resolvedDir = path.resolve(dir)
+      const resolvedAbs = path.resolve(absolutePath)
+      if (!resolvedAbs.startsWith(`${resolvedDir}${path.sep}`)) {
+        throw new Error('非法附件路径')
+      }
+      const att: AgentResolvedImageAttachment = {
+        id: attId,
+        kind: 'image',
+        name: sanitizeAttachmentName(raw.name, detected.ext),
+        mimeType: detected.mimeType,
+        sizeBytes: buf.length,
+        ...(detected.width ?? raw.width ? { width: detected.width ?? raw.width } : {}),
+        ...(detected.height ?? raw.height ? { height: detected.height ?? raw.height } : {}),
+        relativePath,
+        absolutePath: resolvedAbs,
+        dataBase64: buf.toString('base64'),
+      }
+      prepared.push({ att, buf })
+    }
+
+    for (const item of prepared) {
+      await writeAtomicBinary(item.att.absolutePath, item.buf)
+    }
+    return prepared.map((item) => item.att)
+  }
+
+  async readImageAttachment(
+    sessionId: string,
+    attachmentId: string
+  ): Promise<{
+    attachment: AgentImageAttachment
+    absolutePath: string
+    buffer: Buffer
+    dataBase64: string
+    dataUrl: string
+  } | null> {
+    if (!isValidSessionId(sessionId)) return null
+    const cleanId = attachmentId.trim()
+    if (!ATTACHMENT_ID_RE.test(cleanId)) return null
+    const detail = await this.getSession(sessionId).catch(() => null)
+    if (!detail) return null
+    let matched: AgentSessionAttachment | undefined
+    for (const msg of detail.messages) {
+      const found = msg.attachments?.find((a) => a.id === cleanId)
+      if (found) {
+        matched = found
+        break
+      }
+    }
+    if (!matched) return null
+    const dir = path.resolve(this.sessionAttachmentsDir(sessionId))
+    const absPath = path.resolve(this.agentDir, matched.relativePath)
+    if (!absPath.startsWith(`${dir}${path.sep}`)) return null
+    try {
+      const buffer = await fsp.readFile(absPath)
+      const dataBase64 = buffer.toString('base64')
+      return {
+        attachment: matched,
+        absolutePath: absPath,
+        buffer,
+        dataBase64,
+        dataUrl: `data:${matched.mimeType};base64,${dataBase64}`,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async resolveMessageAttachments(
+    sessionId: string,
+    attachments?: readonly AgentSessionAttachment[]
+  ): Promise<AgentResolvedImageAttachment[]> {
+    if (!attachments || attachments.length === 0) return []
+    if (!isValidSessionId(sessionId)) return []
+    const dir = path.resolve(this.sessionAttachmentsDir(sessionId))
+    const out: AgentResolvedImageAttachment[] = []
+    for (const att of attachments) {
+      if (att.kind !== 'image') continue
+      const absPath = path.resolve(this.agentDir, att.relativePath)
+      if (!absPath.startsWith(`${dir}${path.sep}`)) continue
+      try {
+        const buffer = await fsp.readFile(absPath)
+        out.push({
+          ...att,
+          absolutePath: absPath,
+          dataBase64: buffer.toString('base64'),
+        })
+      } catch {
+        // 磁盘附件被外部清理时跳过
+      }
+    }
+    return out
   }
 
   private async readIndex(): Promise<AgentSessionMeta[]> {
@@ -288,8 +632,19 @@ export class AgentSessionStore {
   private extractMeta(detail: AgentSessionDetail): AgentSessionMeta {
     const lastVisible = [...detail.messages]
       .reverse()
-      .find((m) => m.kind !== 'summary' && (m.role === 'user' || m.role === 'assistant') && m.content.trim())
-    const preview = lastVisible?.content.trim().replace(/\s+/g, ' ').slice(0, 80)
+      .find(
+        (m) =>
+          m.kind !== 'summary' &&
+          (m.role === 'user' || m.role === 'assistant') &&
+          (m.content.trim().length > 0 || Boolean(m.attachments?.length))
+      )
+    const preview = lastVisible?.content.trim()
+      ? lastVisible.content.trim().replace(/\s+/g, ' ').slice(0, 80)
+      : lastVisible?.attachments?.length
+        ? lastVisible.attachments.length === 1
+          ? `[图片] ${lastVisible.attachments[0].name}`
+          : `[图片 ×${lastVisible.attachments.length}]`
+        : undefined
     return {
       id: detail.id,
       title: detail.title,
@@ -547,7 +902,13 @@ export class AgentSessionStore {
       }
       detail.messages.push(entry)
       detail.updatedAt = Date.now()
-      if (entry.role === 'user' && entry.content.trim().length > 0) {
+      if (
+        entry.role === 'user' &&
+        (entry.content.trim().length > 0 || Boolean(entry.attachments?.length))
+      ) {
+        const titleSource = entry.content.trim().length > 0
+          ? entry.content
+          : `图片 · ${entry.attachments![0].name}`
         if (detail.groupId) {
           const index = await this.readIndex()
           const { details } = await this.resolveGroupMembersUnlocked(detail.groupId, index)
@@ -557,7 +918,7 @@ export class AgentSessionStore {
             (m) => m.groupTitle !== undefined && !isDefaultSessionTitle(m.groupTitle)
           )
           if (isDefaultSessionTitle(currentGroupTitle) && !anyNonDefaultGroupTitle) {
-            const nextTitle = makeTitleFromPrompt(entry.content)
+            const nextTitle = makeTitleFromPrompt(titleSource)
             for (const m of allMembers) {
               m.groupTitle = nextTitle
               if (isDefaultSessionTitle(m.title)) {
@@ -568,7 +929,7 @@ export class AgentSessionStore {
             return entry
           }
         } else if (isDefaultSessionTitle(detail.title)) {
-          detail.title = makeTitleFromPrompt(entry.content)
+          detail.title = makeTitleFromPrompt(titleSource)
         }
       }
       await this.writeSessionUnlocked(detail)
@@ -1387,6 +1748,7 @@ export class AgentSessionStore {
       const deleteSet = new Set(idsToDelete)
       for (const id of idsToDelete) {
         await fsp.rm(this.sessionFile(id), { force: true }).catch(() => undefined)
+        await fsp.rm(this.sessionAttachmentsDir(id), { recursive: true, force: true }).catch(() => undefined)
       }
       const nextIndex = index.filter((m) => !deleteSet.has(m.id))
       await this.writeIndex(nextIndex)
@@ -1658,6 +2020,7 @@ export class AgentSessionStore {
         const deleteSet = new Set(groupMembers.map((m) => m.id))
         for (const id of deleteSet) {
           await fsp.rm(this.sessionFile(id), { force: true }).catch(() => undefined)
+          await fsp.rm(this.sessionAttachmentsDir(id), { recursive: true, force: true }).catch(() => undefined)
         }
         await this.writeIndex(index.filter((item) => !deleteSet.has(item.id)))
         return true
@@ -1666,6 +2029,7 @@ export class AgentSessionStore {
       const next = index.filter((item) => item.id !== sessionId)
       const existed = next.length !== index.length
       await fsp.rm(file, { force: true }).catch(() => undefined)
+      await fsp.rm(this.sessionAttachmentsDir(sessionId), { recursive: true, force: true }).catch(() => undefined)
       await this.writeIndex(next)
       return existed
     })
@@ -1695,6 +2059,28 @@ export class AgentSessionStore {
         if (msg.kind === 'summary' || msg.kind === 'error') continue
         activeRawEntries.push({ index: i, msg })
         activeChars += estimateMessageChars(msg)
+      }
+
+      const hydrateContextImages = async (slice: AgentSessionMessage[]) => {
+        const imagesByMessageId = new Map<string, LlmImagePart[]>()
+        let remaining = MAX_CONTEXT_IMAGES
+        for (let i = slice.length - 1; i >= 0 && remaining > 0; i -= 1) {
+          const msg = slice[i]
+          if (msg.role !== 'user' || !msg.attachments || msg.attachments.length === 0) continue
+          const resolved = await this.resolveMessageAttachments(sessionId, msg.attachments)
+          if (resolved.length === 0) continue
+          const picked = resolved.slice(-remaining)
+          remaining -= picked.length
+          imagesByMessageId.set(
+            msg.id,
+            picked.map((img) => ({
+              mimeType: img.mimeType,
+              dataBase64: img.dataBase64,
+              name: img.name,
+            }))
+          )
+        }
+        return imagesByMessageId
       }
 
       const keepRecentCount = 4
@@ -1731,14 +2117,15 @@ export class AgentSessionStore {
           lastSummary = checkpoint
 
           const tailMessages = activeRawEntries.slice(splitPos).map((e) => e.msg)
-          return toLlmMessages([checkpoint, ...tailMessages])
+          const modelSlice = [checkpoint, ...tailMessages]
+          return toLlmMessages(modelSlice, await hydrateContextImages(modelSlice))
         }
       }
 
       const modelSlice: AgentSessionMessage[] = []
       if (lastSummary) modelSlice.push(lastSummary)
       for (const entry of activeRawEntries) modelSlice.push(entry.msg)
-      return toLlmMessages(modelSlice)
+      return toLlmMessages(modelSlice, await hydrateContextImages(modelSlice))
     })
   }
 

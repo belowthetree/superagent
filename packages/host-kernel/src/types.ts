@@ -195,7 +195,7 @@ export interface AgentRuntimeAdapter {
       disallowUnattendedMode?: boolean
       activeDisplayId?: string
       workspaceCwd?: string
-      attachments?: unknown[]
+      attachments?: import('@superagent/shared').AgentResolvedImageAttachment[]
       mcpServers?: AcpHttpMcpServerDeclaration[]
       mcpToolNames?: string[]
       resumeContextSummary?: string
@@ -249,7 +249,7 @@ export interface AgentSendMessageRequest {
   role?: 'default' | 'search'
   activeDisplayId?: string
   workspaceId?: string
-  attachments?: unknown[]
+  attachments?: import('@superagent/shared').AgentAttachmentInput[]
   provenance?: AgentMessageProvenance
   busyPolicy?: 'queue' | 'reject' | 'interrupt'
   onApproval?: 'return-pending' | 'wait'
@@ -431,7 +431,15 @@ export interface AgentServiceContract {
   moveSessionToWorkspace(sessionId: string, workspaceId: string | null): Promise<AgentSessionMeta | null>
   setSessionParentRouter(sessionId: string, routerId: string): Promise<boolean>
   pickDirectory(): Promise<string | null>
-  pickFiles(defaultPath?: string): Promise<string[]>
+  pickFiles(
+    defaultPath?: string,
+    opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }
+  ): Promise<string[]>
+  pickImages(defaultPath?: string): Promise<import('@superagent/shared').AgentImageAttachmentInput[]>
+  readImageAttachment(
+    sessionId: string,
+    attachmentId: string
+  ): Promise<import('@superagent/shared').AgentImageAttachmentData | null>
   suggestFiles(req: AgentFileSuggestionsRequest): Promise<AgentFileSuggestionsResponse>
   listMemories(): Promise<AgentMemoryEntry[]>
   addMemory(text: string, tags?: string[], sourceSessionId?: string): Promise<AgentMemoryEntry>
@@ -604,7 +612,10 @@ export interface HostRuntimeDeps {
     prev: import('./services/window-layout-manager').ParkedPreviousFocus
   ) => void
   pickDirectory?: () => Promise<string | null>
-  pickFiles?: (defaultPath?: string) => Promise<string[]>
+  pickFiles?: (
+    defaultPath?: string,
+    opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }
+  ) => Promise<string[]>
   getAllWindows?: () => Electron.BrowserWindow[]
   toggleOverlayView?: (
     view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,

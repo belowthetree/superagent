@@ -606,14 +606,19 @@ export class OSBridgeService extends Service {
 
   async pickFiles(
     parentWindow?: Electron.BrowserWindow | null,
-    defaultPath?: string
+    defaultPath?: string,
+    opts?: {
+      title?: string
+      filters?: Array<{ name: string; extensions: string[] }>
+    }
   ): Promise<string[]> {
     const dlg = this.electronDeps.dialog
     if (!dlg) return []
     try {
       const options: Electron.OpenDialogOptions = {
-        title: '选择要引用的文件',
+        title: opts?.title ?? '选择要引用的文件',
         ...(defaultPath ? { defaultPath } : {}),
+        ...(opts?.filters && opts.filters.length > 0 ? { filters: opts.filters } : {}),
         properties: ['openFile', 'multiSelections'],
       }
       const validParent =

@@ -207,6 +207,9 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
     expect(pageIdx).toBeGreaterThan(homeIdx)
     expect(html).toContain('>设置<')
     expect(html).toContain('>文件<')
+    expect(html).toContain('#7c6ef6')
+    expect(html).toContain('#0ea5e9')
+    expect(html).toContain('#10b981')
   })
 
   it('strips legacy mock-demo from configPatch, auto-activates first added provider, and falls back to null on delete', async () => {

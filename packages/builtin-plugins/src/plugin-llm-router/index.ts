@@ -12,6 +12,7 @@ import {
   type ModelMessage,
   type ToolResultPart,
   type ToolSet,
+  type UserContent,
 } from 'ai'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createAnthropic } from '@ai-sdk/anthropic'
@@ -517,7 +518,23 @@ export function toAiSdkMessages(
     if (msg.role === 'system') {
       out.push({ role: 'system', content: msg.content ?? '' })
     } else if (msg.role === 'user') {
-      out.push({ role: 'user', content: msg.content ?? '' })
+      if (msg.images && msg.images.length > 0) {
+        const parts: Exclude<UserContent, string> = [
+          {
+            type: 'text',
+            text: msg.content && msg.content.trim().length > 0 ? msg.content : '请查看附带的图片。',
+          },
+          ...msg.images.map((img) => ({
+            type: 'file' as const,
+            data: img.dataBase64,
+            mediaType: img.mimeType,
+            ...(img.name ? { filename: img.name } : {}),
+          })),
+        ]
+        out.push({ role: 'user', content: parts })
+      } else {
+        out.push({ role: 'user', content: msg.content ?? '' })
+      }
     } else if (msg.role === 'assistant') {
       if (msg.toolCalls && msg.toolCalls.length > 0) {
         const parts: Exclude<AssistantContent, string> = []

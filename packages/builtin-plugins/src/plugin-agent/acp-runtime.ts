@@ -3,6 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
+import { pathToFileURL } from 'node:url'
 import {
   ClientApp,
   PROTOCOL_VERSION,
@@ -25,6 +26,7 @@ import {
   type AgentExternalRuntimeConfig,
   type AgentQuestionField,
   type AgentQuestionResponse,
+  type AgentResolvedImageAttachment,
   type AgentSlashCommand,
   type AgentToolCallRecord,
   type ProviderModeOption,
@@ -2488,6 +2490,14 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     return mcpCaps.http !== false
   }
 
+  private supportsImagePrompt(): boolean {
+    const caps = this.initInfo?.agentCapabilities as
+      | { promptCapabilities?: { image?: boolean | null } | null }
+      | null
+      | undefined
+    return Boolean(caps?.promptCapabilities?.image)
+  }
+
   async sendTurn(
     req: {
       sessionId: string
@@ -2499,7 +2509,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       disallowUnattendedMode?: boolean
       activeDisplayId?: string
       workspaceCwd?: string
-      attachments?: unknown[]
+      attachments?: AgentResolvedImageAttachment[]
       mcpServers?: AcpHttpMcpServerDeclaration[]
       mcpToolNames?: string[]
       resumeContextSummary?: string
@@ -2749,10 +2759,43 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       }
       const effectivePrompt =
         prefixParts.length > 0 ? `${prefixParts.join('\n\n')}\n\n${req.prompt}` : req.prompt
+      const imageAttachments = (req.attachments ?? []).filter(
+        (a): a is AgentResolvedImageAttachment =>
+          Boolean(a && a.kind === 'image' && a.dataBase64 && a.mimeType)
+      )
+      const promptBlocks: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; data: string; mimeType: string; uri?: string }
+      > = []
+      if (imageAttachments.length > 0 && this.supportsImagePrompt()) {
+        promptBlocks.push({
+          type: 'text',
+          text: effectivePrompt.trim().length > 0 ? effectivePrompt : '请查看附带的图片。',
+        })
+        for (const img of imageAttachments) {
+          promptBlocks.push({
+            type: 'image',
+            data: img.dataBase64,
+            mimeType: img.mimeType,
+            ...(img.absolutePath ? { uri: pathToFileURL(img.absolutePath).href } : {}),
+          })
+        }
+      } else if (imageAttachments.length > 0) {
+        const fallbackLines = imageAttachments.map(
+          (img) => `[附带图片: ${img.name} (${img.mimeType}) -> ${img.absolutePath}]`
+        )
+        const baseText = effectivePrompt.trim().length > 0 ? `${effectivePrompt}\n\n` : ''
+        promptBlocks.push({
+          type: 'text',
+          text: `${baseText}${fallbackLines.join('\n')}`,
+        })
+      } else {
+        promptBlocks.push({ type: 'text', text: effectivePrompt })
+      }
 
       const res = await conn.request<PromptResponse>('session/prompt', {
         sessionId: acpSessionId,
-        prompt: [{ type: 'text', text: effectivePrompt }],
+        prompt: promptBlocks,
       })
 
       const promptUsage = (res as unknown as {

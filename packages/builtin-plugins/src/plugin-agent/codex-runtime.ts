@@ -8,6 +8,7 @@ import {
   type AgentExternalRuntimeConfig,
   type AgentQuestionField,
   type AgentQuestionResponse,
+  type AgentResolvedImageAttachment,
   type AgentSlashCommand,
   type AgentToolCallRecord,
   type AgentUsageSnapshot,
@@ -1410,7 +1411,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       disallowUnattendedMode?: boolean
       activeDisplayId?: string
       workspaceCwd?: string
-      attachments?: unknown[]
+      attachments?: AgentResolvedImageAttachment[]
       mcpServers?: AcpHttpMcpServerDeclaration[]
       mcpToolNames?: string[]
       resumeContextSummary?: string
@@ -1565,6 +1566,33 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       }
       const effectivePrompt =
         prefixParts.length > 0 ? `${prefixParts.join('\n\n')}\n\n${req.prompt}` : req.prompt
+      const imageAttachments = (req.attachments ?? []).filter(
+        (a): a is AgentResolvedImageAttachment =>
+          Boolean(a && a.kind === 'image' && (a.absolutePath || a.dataBase64))
+      )
+      const turnInput: Array<
+        | { type: 'text'; text: string }
+        | { type: 'localImage'; path: string }
+        | { type: 'image'; url: string }
+      > = [
+        {
+          type: 'text',
+          text:
+            effectivePrompt.trim().length > 0 || imageAttachments.length === 0
+              ? effectivePrompt
+              : '请查看附带的图片。',
+        },
+      ]
+      for (const img of imageAttachments) {
+        if (img.absolutePath) {
+          turnInput.push({ type: 'localImage', path: img.absolutePath })
+        } else if (img.dataBase64) {
+          turnInput.push({
+            type: 'image',
+            url: `data:${img.mimeType};base64,${img.dataBase64}`,
+          })
+        }
+      }
 
       let resolveDone!: () => void
       const donePromise = new Promise<void>((resolve) => {
@@ -1584,7 +1612,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
 
       const turnResp = await conn.request<unknown>('turn/start', {
         threadId,
-        input: [{ type: 'text', text: effectivePrompt }],
+        input: turnInput,
         cwd,
         ...(explicitModel ? { model: explicitModel } : {}),
         ...(explicitEffort ? { effort: explicitEffort } : {}),

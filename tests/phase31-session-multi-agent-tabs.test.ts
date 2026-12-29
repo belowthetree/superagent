@@ -792,6 +792,25 @@ describe('Phase 31: Session multi-agent tabs & router group management', () => {
 
     await agent.markSessionRead(t2.id)
     expect((await agent.getSession(t2.id))?.unread).toBeUndefined()
+
+    // Router sessions (including Search Router) also receive unread on background run-done
+    const routerSes = await agent.createSession({
+      sessionKind: 'router',
+      routerId: DEFAULT_SEARCH_ROUTER_ID,
+      title: '搜索路由未读测试',
+    })
+    agent.setFocusedSession(t1.id)
+    const rUnfocused = await agent.sendMessage({ sessionId: routerSes.id, prompt: 'bg-router' })
+    await waitForRunTerminal(ctx, rUnfocused.runId)
+    expect((await agent.getSession(routerSes.id))?.unread).toBe(true)
+
+    await agent.markSessionRead(routerSes.id)
+    expect((await agent.getSession(routerSes.id))?.unread).toBeUndefined()
+
+    agent.setFocusedSession(routerSes.id)
+    const rFocused = await agent.sendMessage({ sessionId: routerSes.id, prompt: 'fg-router' })
+    await waitForRunTerminal(ctx, rFocused.runId)
+    expect((await agent.getSession(routerSes.id))?.unread).toBeUndefined()
   })
 
   it('9) replaces only target tab on /clear (replaceAgentTab) leaving sibling tabs running and preserves order', async () => {
@@ -1249,6 +1268,83 @@ describe('Phase 31: Session multi-agent tabs & router group management', () => {
     )
     expect(sbHtml).toContain('协同会话')
     expect(sbHtml).not.toContain('已归档')
+    expect(sbHtml).not.toContain('data-unread-dot="true"')
+
+    // Unread green dots in SessionAgentTabBar (including active tab if still unread) and WorkspaceSidebar (group sibling + Search Router)
+    const unreadSessions: AgentSessionMeta[] = [
+      makeMeta({
+        id: 'router-unread',
+        sessionKind: 'router',
+        routerId: DEFAULT_SEARCH_ROUTER_ID,
+        title: '搜索路由',
+        unread: true,
+        updatedAt: 400,
+      }),
+      makeMeta({
+        id: 'g2-t0',
+        groupId: 'grp-2',
+        groupTitle: '已读加未读组',
+        tabOrder: 0,
+        tabLabel: 'Active',
+        unread: true,
+        updatedAt: 300,
+      }),
+      makeMeta({
+        id: 'g2-t1',
+        groupId: 'grp-2',
+        groupTitle: '已读加未读组',
+        tabOrder: 1,
+        tabLabel: 'Done',
+        unread: true,
+        updatedAt: 350,
+      }),
+    ]
+    const unreadBarHtml = renderToStaticMarkup(
+      React.createElement(SessionAgentTabBar, {
+        groupId: 'grp-2',
+        activeTabs: unreadSessions.filter((s) => s.groupId === 'grp-2'),
+        archivedTabs: [],
+        activeSessionId: 'g2-t0',
+        runningSessionIds: new Set<string>(),
+        pendingApprovalSessionIds: new Set<string>(),
+        subagents: [],
+        enabledLlms: [],
+        enabledAcps: [],
+        onSelectTab: () => undefined,
+        onAddAgent: () => undefined,
+        onRenameTab: () => undefined,
+        onArchiveTab: () => undefined,
+        onRestoreTab: () => undefined,
+        onReorderTabs: () => undefined,
+      })
+    )
+    expect(unreadBarHtml.match(/data-unread-dot="true"/g)).toHaveLength(2)
+    expect(unreadBarHtml).toContain('background:var(--desk-success)')
+
+    const unreadSbHtml = renderToStaticMarkup(
+      React.createElement(WorkspaceSidebar, {
+        workspaces: [],
+        sessions: unreadSessions,
+        activeSessionId: 'g2-t0',
+        primarySearchRouterSessionId: 'router-unread',
+        agentStatus: { runningCount: 0, waitingApprovalCount: 0, activeRuns: [] },
+        pendingApprovalSessionIds: new Set<string>(),
+        width: 260,
+        onResizeWidth: () => undefined,
+        onSelectSession: () => undefined,
+        onCreateSession: () => undefined,
+        onPinSession: () => undefined,
+        onRenameSession: () => undefined,
+        onMoveSession: () => undefined,
+        onDeleteSession: () => undefined,
+        onCreateWorkspace: async () => undefined,
+        onUpdateWorkspace: () => undefined,
+        onDeleteWorkspace: () => undefined,
+        onPickDirectory: async () => null,
+      })
+    )
+    expect(unreadSbHtml.match(/data-unread-dot="true"/g)).toHaveLength(2)
+    expect(unreadSbHtml).toContain('background:var(--desk-success)')
   })
 
   it('13) blocks AgentService.sendMessage on tabArchived sessions with AGENT_TAB_ARCHIVED', async () => {
