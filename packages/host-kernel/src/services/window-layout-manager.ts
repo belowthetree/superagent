@@ -271,6 +271,90 @@ export class WindowLayoutManager {
     return deck
   }
 
+  private isExpandedActiveIndex(deck: DisplayDeckRuntime, idx: number): boolean {
+    if (idx < 0 || deck.pageOrder.length === 0) return false
+    const hasExpanded =
+      deck.phase === 'expanded' ||
+      (isHomeContainerPhase(deck.phase) && deck.lastNonHomePhase === 'expanded')
+    if (!hasExpanded) return false
+    const activeIdx = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
+    return idx === activeIdx
+  }
+
+  private captureDeckSelectionSnapshot(deck: DisplayDeckRuntime): {
+    prevActiveHwnd: string | undefined
+    prevLastActiveHwnd: string | undefined
+    prevActiveIdx: number
+    prevWasExpanded: boolean
+  } {
+    const prevActiveIdx =
+      deck.pageOrder.length > 0
+        ? Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
+        : -1
+    const prevLastActiveIdx =
+      deck.pageOrder.length > 0
+        ? Math.max(0, Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1))
+        : -1
+    return {
+      prevActiveHwnd: prevActiveIdx >= 0 ? deck.pageOrder[prevActiveIdx] : undefined,
+      prevLastActiveHwnd: prevLastActiveIdx >= 0 ? deck.pageOrder[prevLastActiveIdx] : undefined,
+      prevActiveIdx,
+      prevWasExpanded: prevActiveIdx >= 0 && this.isExpandedActiveIndex(deck, prevActiveIdx),
+    }
+  }
+
+  private reconcileDeckAfterPageOrderMutation(
+    deck: DisplayDeckRuntime,
+    displayId: string,
+    snap: {
+      prevActiveHwnd: string | undefined
+      prevLastActiveHwnd: string | undefined
+      prevActiveIdx: number
+      prevWasExpanded: boolean
+    },
+    opts?: { preserveDesktopPhase?: boolean; syncLastActiveToActive?: boolean }
+  ): void {
+    if (deck.pageOrder.length === 0) {
+      deck.activeIndex = 0
+      deck.lastActiveIndex = 0
+      deck.lastNonHomePhase = 'deck'
+      const preserveDesktop = opts?.preserveDesktopPhase !== false
+      if (deck.phase !== 'router-viewer' && (!preserveDesktop || deck.phase !== 'desktop')) {
+        deck.phase = this.isPrimaryDeckDisplay(displayId) ? 'home' : 'deck'
+      }
+      return
+    }
+    const nextActiveIdx = snap.prevActiveHwnd ? deck.pageOrder.indexOf(snap.prevActiveHwnd) : -1
+    if (nextActiveIdx >= 0) {
+      deck.activeIndex = nextActiveIdx
+    } else {
+      deck.activeIndex = Math.max(0, Math.min(snap.prevActiveIdx, deck.pageOrder.length - 1))
+      this.resetExpandedIfActiveRemoved(deck, snap.prevWasExpanded)
+    }
+    if (opts?.syncLastActiveToActive) {
+      deck.lastActiveIndex = deck.activeIndex
+    } else {
+      const nextLastActiveIdx = snap.prevLastActiveHwnd
+        ? deck.pageOrder.indexOf(snap.prevLastActiveHwnd)
+        : -1
+      deck.lastActiveIndex =
+        nextLastActiveIdx >= 0
+          ? nextLastActiveIdx
+          : Math.max(0, Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1))
+    }
+  }
+
+  private resetExpandedIfActiveRemoved(
+    deck: DisplayDeckRuntime,
+    removedWasActiveExpanded: boolean
+  ): void {
+    if (!removedWasActiveExpanded) return
+    deck.lastNonHomePhase = 'deck'
+    if (deck.phase === 'expanded') {
+      deck.phase = 'deck'
+    }
+  }
+
   private getDisplayScaleFactor(displayId: string): number {
     const d = this.getDisplayById(displayId)
     return d?.scaleFactor && d.scaleFactor > 0 && Number.isFinite(d.scaleFactor) ? d.scaleFactor : 1
@@ -524,22 +608,17 @@ export class WindowLayoutManager {
       deck.lastAppliedRects.delete(h)
     }
 
+    const snap = this.captureDeckSelectionSnapshot(deck)
+
     if (added.length > 0) {
-      const insertAt = kept.length > 0 ? Math.min(kept.length, Math.max(0, deck.activeIndex + 1)) : 0
+      const anchorIdx = snap.prevActiveHwnd ? kept.indexOf(snap.prevActiveHwnd) : -1
+      const baseIdx = anchorIdx >= 0 ? anchorIdx : deck.activeIndex
+      const insertAt = kept.length > 0 ? Math.min(kept.length, Math.max(0, baseIdx + 1)) : 0
       kept.splice(insertAt, 0, ...added)
     }
 
     deck.pageOrder = kept
-    if (kept.length === 0) {
-      deck.activeIndex = 0
-      deck.lastActiveIndex = 0
-      if (deck.phase !== 'desktop' && deck.phase !== 'router-viewer') {
-        deck.phase = this.isPrimaryDeckDisplay(displayId) ? 'home' : 'deck'
-      }
-    } else {
-      deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, kept.length - 1))
-      deck.lastActiveIndex = Math.max(0, Math.min(deck.lastActiveIndex, kept.length - 1))
-    }
+    this.reconcileDeckAfterPageOrderMutation(deck, displayId, snap)
 
     return { added, removed }
   }
@@ -634,11 +713,20 @@ export class WindowLayoutManager {
         if (appliedCount === 0 && failed.length === totalCount && totalCount > 1) {
           return
         }
+        const snap = this.captureDeckSelectionSnapshot(deck)
+        let removedAnyFailed = false
         for (const badHwnd of failed) {
           this.uipiRejected.add(badHwnd)
+          const prevLen = deck.pageOrder.length
           deck.pageOrder = deck.pageOrder.filter((h) => h !== badHwnd)
+          if (deck.pageOrder.length !== prevLen) {
+            removedAnyFailed = true
+          }
           deck.metaByHwnd.delete(badHwnd)
           deck.lastAppliedRects.delete(badHwnd)
+        }
+        if (removedAnyFailed) {
+          this.reconcileDeckAfterPageOrderMutation(deck, displayId, snap)
         }
       }
 
@@ -734,18 +822,18 @@ export class WindowLayoutManager {
           }
         }
       }
+    }
 
-      if (deck.pageOrder.length === 0) {
-        deck.activeIndex = 0
-        deck.lastActiveIndex = 0
-        deck.lastNonHomePhase = 'deck'
-        if (deck.phase !== 'desktop' && deck.phase !== 'router-viewer') {
-          deck.phase = hasHome ? 'home' : 'deck'
-        }
-      } else {
-        deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
-        deck.lastActiveIndex = Math.max(0, Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1))
+    if (deck.pageOrder.length === 0) {
+      deck.activeIndex = 0
+      deck.lastActiveIndex = 0
+      deck.lastNonHomePhase = 'deck'
+      if (deck.phase !== 'desktop' && deck.phase !== 'router-viewer') {
+        deck.phase = hasHome ? 'home' : 'deck'
       }
+    } else {
+      deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
+      deck.lastActiveIndex = Math.max(0, Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1))
     }
 
     this.managedCountByDisplay.set(displayId, deck.pageOrder.length)
@@ -1026,6 +1114,11 @@ export class WindowLayoutManager {
         this.applyDeckLayout(targetId, `deck:cross:${dir}`, { focusActive: true })
         return
       }
+      if (hasHome && isHomeContainerPhase(deck.phase)) {
+        this.deps.onDisplayActivity?.(targetId, 'deck-operation')
+        this.applyDeckLayout(targetId, `deck:cross:${dir}`, { focusActive: false })
+        return
+      }
       if (deck.pageOrder.length > 0) {
         deck.phase = 'deck'
         deck.lastNonHomePhase = 'deck'
@@ -1116,6 +1209,9 @@ export class WindowLayoutManager {
     if (!res.changed) return this.buildDeckState(id, false)
     if (prevPhase !== 'home' && res.phase === 'home') {
       deck.lastPreHomePhase = prevPhase
+      if (prevPhase === 'deck' || prevPhase === 'expanded') {
+        deck.lastNonHomePhase = prevPhase
+      }
     }
     deck.phase = res.phase
     deck.pageOrder = res.pageOrder
@@ -1864,6 +1960,9 @@ export class WindowLayoutManager {
     deck.pageOrder = res.pageOrder
     deck.activeIndex = res.activeIndex
     deck.lastActiveIndex = res.lastActiveIndex
+    if (res.phase === 'deck' || res.phase === 'expanded') {
+      deck.lastNonHomePhase = res.phase
+    }
     this.deps.onDisplayActivity?.(id, 'deck-operation')
     this.applyDeckLayout(id, `deck:reorder:${dir}`, { focusActive: true })
     return true
@@ -2603,19 +2702,14 @@ export class WindowLayoutManager {
       const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
       if (srcMode === 'agent-deck') {
         const srcDeck = this.getOrCreateDeck(srcDisplayId)
+        const snap = this.captureDeckSelectionSnapshot(srcDeck)
         srcDeck.pageOrder = srcDeck.pageOrder.filter((h) => h !== hwnd)
         srcDeck.metaByHwnd.delete(hwnd)
         srcDeck.lastAppliedRects.delete(hwnd)
-        if (srcDeck.pageOrder.length === 0) {
-          srcDeck.activeIndex = 0
-          srcDeck.lastActiveIndex = 0
-          if (srcDeck.phase !== 'router-viewer') {
-            srcDeck.phase = this.isPrimaryDeckDisplay(srcDisplayId) ? 'home' : 'deck'
-          }
-        } else {
-          srcDeck.activeIndex = Math.max(0, Math.min(srcDeck.activeIndex, srcDeck.pageOrder.length - 1))
-          srcDeck.lastActiveIndex = srcDeck.activeIndex
-        }
+        this.reconcileDeckAfterPageOrderMutation(srcDeck, srcDisplayId, snap, {
+          preserveDesktopPhase: false,
+          syncLastActiveToActive: true,
+        })
         if (this.lastFocusedByDisplay.get(srcDisplayId) === hwnd) {
           this.lastFocusedByDisplay.set(
             srcDisplayId,
@@ -2809,6 +2903,7 @@ export class WindowLayoutManager {
       if (deck.pageOrder.length === 0) {
         deck.activeIndex = 0
         deck.lastActiveIndex = 0
+        deck.lastNonHomePhase = 'deck'
         deck.phase = this.isPrimaryDeckDisplay(navDisplayId) ? 'home' : 'deck'
         this.focusedHwnd = null
         this.deps.onDisplayActivity?.(navDisplayId, 'deck-operation')
@@ -3421,22 +3516,13 @@ export class WindowLayoutManager {
           }
           const idx = deck.pageOrder.indexOf(ev.hwnd)
           if (idx >= 0) {
+            const snap = this.captureDeckSelectionSnapshot(deck)
             deck.pageOrder.splice(idx, 1)
             deck.metaByHwnd.delete(ev.hwnd)
             deck.savedPreDeckRects.delete(ev.hwnd)
             deck.lastAppliedRects.delete(ev.hwnd)
             removedFromDeck = true
-            if (deck.pageOrder.length === 0) {
-              deck.activeIndex = 0
-              deck.lastActiveIndex = 0
-              deck.lastNonHomePhase = 'deck'
-              if (deck.phase !== 'desktop' && deck.phase !== 'router-viewer') {
-                deck.phase = this.isPrimaryDeckDisplay(dId) ? 'home' : 'deck'
-              }
-            } else if (deck.activeIndex >= deck.pageOrder.length) {
-              deck.activeIndex = deck.pageOrder.length - 1
-              deck.lastActiveIndex = deck.activeIndex
-            }
+            this.reconcileDeckAfterPageOrderMutation(deck, dId, snap)
           }
         }
         if (this.focusedHwnd === ev.hwnd) {
@@ -3534,6 +3620,7 @@ export class WindowLayoutManager {
           }
           const idx = deck.pageOrder.indexOf(ev.hwnd)
           if (idx >= 0) {
+            const snap = this.captureDeckSelectionSnapshot(deck)
             const prevMeta: DeckPageInfo = deck.metaByHwnd.get(ev.hwnd) ?? {
               hwnd: ev.hwnd,
               title: ev.hwnd,
@@ -3546,20 +3633,7 @@ export class WindowLayoutManager {
               deck.minimizedOrder.push(ev.hwnd)
             }
             removedFromDeck = true
-            if (deck.pageOrder.length === 0) {
-              deck.activeIndex = 0
-              deck.lastActiveIndex = 0
-              deck.lastNonHomePhase = 'deck'
-              if (deck.phase !== 'desktop' && deck.phase !== 'router-viewer') {
-                deck.phase = this.isPrimaryDeckDisplay(dId) ? 'home' : 'deck'
-              }
-            } else {
-              deck.activeIndex = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
-              deck.lastActiveIndex = Math.max(
-                0,
-                Math.min(deck.lastActiveIndex, deck.pageOrder.length - 1)
-              )
-            }
+            this.reconcileDeckAfterPageOrderMutation(deck, dId, snap)
           }
         }
         if (removedFromDeck && this.focusedHwnd === ev.hwnd) {

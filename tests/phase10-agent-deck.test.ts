@@ -2557,4 +2557,547 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+W focus, >5 stack, un
 
     wm.dispose()
   })
+
+  it('resets lastNonHomePhase to deck when pageOrder is pre-emptied via moveWindowToDisplay or syncDeckWindows', () => {
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'secondary-key',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    let windows: OsWindowInfo[] = [
+      makeWin('p1', 'P1', { x: 20, y: 60, w: 800, h: 600 }, { displayId: 'primary' }),
+    ]
+    const lastRectByHwnd = new Map<string, SimpleRect>()
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      deckConfig: { onNewWindowInHome: 'stay-home' },
+      listDisplays: () => [primary, secondary],
+      getManagedDisplays: () => [primary, secondary],
+      listWindows: () => windows,
+      applyBatch: (p) => {
+        for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      applyStackBatch: (p) => {
+        for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      getWorkArea: (did) => (did === 'secondary' ? secondary.workAreaPx : primary.workAreaPx),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: () => true,
+      focusAgentHome: () => undefined,
+    })
+
+    // 1) moveWindowToDisplay 移走唯一放大窗口后，home 下新开窗口（stay-home）再切回不得误入 expanded
+    wm.relayout('startup')
+    wm.deckNavigate('r', 'primary')
+    expect(wm.deckExpandActive('primary').phase).toBe('expanded')
+
+    expect(wm.moveWindowToDisplay('p1', 'secondary')).toBe(true)
+    windows = [{ ...windows[0], displayId: 'secondary' }]
+    expect(wm.getDeckState('primary').pages).toEqual([])
+    expect(wm.getDeckState('primary').phase).toBe('home')
+
+    windows = [
+      ...windows,
+      makeWin('p2', 'P2', { x: 40, y: 80, w: 800, h: 600 }, { displayId: 'primary' }),
+    ]
+    wm.relayout('win-show')
+    expect(wm.getDeckState('primary').phase).toBe('home')
+    expect(lastRectByHwnd.get('p2')?.w).toBeLessThan(primary.workAreaPx.w)
+    expect(wm.deckNavigate('r', 'primary').phase).toBe('deck')
+
+    // 2) syncDeckWindows 清空唯一放大窗口后，同样必须重置 lastNonHomePhase 为 deck
+    expect(wm.deckExpandActive('primary').phase).toBe('expanded')
+    windows = windows.filter((w) => w.hwnd !== 'p2')
+    wm.relayout('manual')
+    expect(wm.getDeckState('primary').pages).toEqual([])
+    expect(wm.getDeckState('primary').phase).toBe('home')
+
+    windows = [
+      ...windows,
+      makeWin('p3', 'P3', { x: 40, y: 80, w: 800, h: 600 }, { displayId: 'primary' }),
+    ]
+    wm.relayout('win-show')
+    expect(wm.getDeckState('primary').phase).toBe('home')
+    expect(lastRectByHwnd.get('p3')?.w).toBeLessThan(primary.workAreaPx.w)
+    expect(wm.deckNavigate('r', 'primary').phase).toBe('deck')
+
+    wm.dispose()
+  })
+
+  it('syncs lastNonHomePhase when deckReorderActive exits expanded back to deck', () => {
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const lastRectByHwnd = new Map<string, SimpleRect>()
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => [primary],
+      getManagedDisplays: () => [primary],
+      listWindows: () => [
+        makeWin('p1', 'P1', { x: 20, y: 60, w: 800, h: 600 }, { displayId: 'primary' }),
+        makeWin('p2', 'P2', { x: 40, y: 80, w: 800, h: 600 }, { displayId: 'primary' }),
+      ],
+      applyBatch: (p) => {
+        for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      applyStackBatch: (p) => {
+        for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      getWorkArea: () => primary.workAreaPx,
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: () => true,
+      focusAgentHome: () => undefined,
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r', 'primary')
+    expect(wm.deckExpandActive('primary').phase).toBe('expanded')
+
+    expect(wm.deckReorderActive('r', 'primary')).toBe(true)
+    const afterReorder = wm.getDeckState('primary')
+    expect(afterReorder.phase).toBe('deck')
+    expect(afterReorder.pages.map((p) => p.hwnd)).toEqual(['p2', 'p1'])
+    expect(afterReorder.activeIndex).toBe(1)
+
+    expect(wm.deckNavigate('l', 'primary').activeIndex).toBe(0)
+    expect(wm.deckNavigate('l', 'primary').phase).toBe('home')
+    expect(lastRectByHwnd.get('p2')?.w).toBeLessThan(primary.workAreaPx.w)
+    expect(lastRectByHwnd.get('p1')?.w).toBeLessThan(primary.workAreaPx.w)
+    expect(wm.deckNavigate('r', 'primary').phase).toBe('deck')
+
+    wm.dispose()
+  })
+
+  it('keeps home and preserved expanded state when crossing back onto primary via returnDir', () => {
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'secondary-key',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const lastRectByHwnd = new Map<string, SimpleRect>()
+    let focusHomeCount = 0
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => [primary, secondary],
+      getManagedDisplays: () => [primary, secondary],
+      listWindows: () => [
+        makeWin('p1', 'P1', { x: 20, y: 60, w: 800, h: 600 }, { displayId: 'primary' }),
+        makeWin('s1', 'S1', { x: 1940, y: 60, w: 800, h: 600 }, { displayId: 'secondary' }),
+      ],
+      applyBatch: (p) => {
+        for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      applyStackBatch: (p) => {
+        for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      getWorkArea: (did) => (did === 'secondary' ? secondary.workAreaPx : primary.workAreaPx),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusWindow: () => true,
+      focusAgentHome: () => {
+        focusHomeCount += 1
+      },
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r', 'primary')
+    expect(wm.deckExpandActive('primary').phase).toBe('expanded')
+    wm.deckFocusHome('primary')
+    expect(wm.getDeckState('primary').phase).toBe('home')
+    expect(lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+
+    const beforeCross = focusHomeCount
+    const crossed = wm.deckNavigate('l', 'secondary')
+    expect(crossed.displayId).toBe('primary')
+    expect(crossed.phase).toBe('home')
+    expect(focusHomeCount).toBe(beforeCross + 1)
+    expect(lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+
+    const returned = wm.deckNavigate('r', 'primary')
+    expect(returned.phase).toBe('expanded')
+    expect(returned.activeHwnd).toBe('p1')
+    expect(lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+
+    wm.dispose()
+  })
+
+  it('drops remaining cards to deck only when the active expanded window is removed or minimized', () => {
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'secondary-key',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+
+    const createHarness = (initial: OsWindowInfo[]) => {
+      let windows = initial.map((w) => ({ ...w }))
+      const lastRectByHwnd = new Map<string, SimpleRect>()
+      const wm = new WindowLayoutManager({
+        initialMode: 'agent-deck',
+        listDisplays: () => [primary, secondary],
+        getManagedDisplays: () => [primary, secondary],
+        listWindows: () => windows,
+        applyBatch: (p) => {
+          for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+          return { applied: p.map((x) => x.hwnd), failed: [] }
+        },
+        applyStackBatch: (p) => {
+          for (const item of p) lastRectByHwnd.set(item.hwnd, { ...item.rect })
+          return { applied: p.map((x) => x.hwnd), failed: [] }
+        },
+        getWorkArea: (did) => (did === 'secondary' ? secondary.workAreaPx : primary.workAreaPx),
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        focusWindow: () => true,
+        focusAgentHome: () => undefined,
+      })
+      wm.relayout('startup')
+      wm.deckNavigate('r', 'primary')
+      expect(wm.deckExpandActive('primary').phase).toBe('expanded')
+      return {
+        wm,
+        lastRectByHwnd,
+        setWindows: (next: OsWindowInfo[]) => {
+          windows = next
+        },
+        getWindows: () => windows,
+      }
+    }
+
+    const baseWins = (): OsWindowInfo[] => [
+      makeWin('p1', 'P1', { x: 20, y: 60, w: 800, h: 600 }, { displayId: 'primary' }),
+      makeWin('p2', 'P2', { x: 40, y: 80, w: 800, h: 600 }, { displayId: 'primary' }),
+    ]
+
+    vi.useFakeTimers()
+    try {
+      // 1) 直接 expanded 下关闭 / 最小化后台卡 p2 保持 expanded
+      for (const evType of ['win-destroy', 'win-minimize'] as const) {
+        const h = createHarness(baseWins())
+        vi.advanceTimersByTime(350)
+        h.setWindows(
+          evType === 'win-destroy'
+            ? h.getWindows().filter((w) => w.hwnd !== 'p2')
+            : h.getWindows().map((w) => (w.hwnd === 'p2' ? { ...w, isMinimized: true } : w))
+        )
+        h.wm.handleWinEvent({ type: evType, hwnd: 'p2' })
+        vi.advanceTimersByTime(350)
+        expect(h.wm.getDeckState('primary').phase).toBe('expanded')
+        expect(h.wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['p1'])
+        expect(h.lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+        h.wm.dispose()
+      }
+
+      // 2) 直接 expanded 下关闭 / 最小化当前放大卡 p1，剩余 p2 退回 deck
+      for (const evType of ['win-destroy', 'win-minimize'] as const) {
+        const h = createHarness(baseWins())
+        vi.advanceTimersByTime(350)
+        h.setWindows(
+          evType === 'win-destroy'
+            ? h.getWindows().filter((w) => w.hwnd !== 'p1')
+            : h.getWindows().map((w) => (w.hwnd === 'p1' ? { ...w, isMinimized: true } : w))
+        )
+        h.wm.handleWinEvent({ type: evType, hwnd: 'p1' })
+        vi.advanceTimersByTime(350)
+        expect(h.wm.getDeckState('primary').phase).toBe('deck')
+        expect(h.wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['p2'])
+        expect(h.lastRectByHwnd.get('p2')?.w).toBeLessThan(primary.workAreaPx.w)
+        h.wm.dispose()
+      }
+
+      // 3) home 下保留 lastNonHomePhase === 'expanded'：移除后台卡保持 expanded，移除放大卡重置为 deck
+      for (const evType of ['win-destroy', 'win-minimize'] as const) {
+        const hBg = createHarness(baseWins())
+        hBg.wm.deckFocusHome('primary')
+        vi.advanceTimersByTime(350)
+        hBg.setWindows(
+          evType === 'win-destroy'
+            ? hBg.getWindows().filter((w) => w.hwnd !== 'p2')
+            : hBg.getWindows().map((w) => (w.hwnd === 'p2' ? { ...w, isMinimized: true } : w))
+        )
+        hBg.wm.handleWinEvent({ type: evType, hwnd: 'p2' })
+        vi.advanceTimersByTime(350)
+        expect(hBg.wm.deckNavigate('r', 'primary').phase).toBe('expanded')
+        expect(hBg.lastRectByHwnd.get('p1')).toEqual(primary.workAreaPx)
+        hBg.wm.dispose()
+
+        const hActive = createHarness(baseWins())
+        hActive.wm.deckFocusHome('primary')
+        vi.advanceTimersByTime(350)
+        hActive.setWindows(
+          evType === 'win-destroy'
+            ? hActive.getWindows().filter((w) => w.hwnd !== 'p1')
+            : hActive.getWindows().map((w) => (w.hwnd === 'p1' ? { ...w, isMinimized: true } : w))
+        )
+        hActive.wm.handleWinEvent({ type: evType, hwnd: 'p1' })
+        vi.advanceTimersByTime(350)
+        expect(hActive.wm.deckNavigate('r', 'primary').phase).toBe('deck')
+        expect(hActive.lastRectByHwnd.get('p2')?.w).toBeLessThan(primary.workAreaPx.w)
+        hActive.wm.dispose()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 4) moveWindowToDisplay 移走当前放大卡 p1，剩余 p2 退回 deck
+    const hMove = createHarness(baseWins())
+    expect(hMove.wm.moveWindowToDisplay('p1', 'secondary')).toBe(true)
+    hMove.setWindows(
+      hMove.getWindows().map((w) => (w.hwnd === 'p1' ? { ...w, displayId: 'secondary' } : w))
+    )
+    expect(hMove.wm.getDeckState('primary').phase).toBe('deck')
+    expect(hMove.wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['p2'])
+    expect(hMove.lastRectByHwnd.get('p2')?.w).toBeLessThan(primary.workAreaPx.w)
+    hMove.wm.dispose()
+
+    // 5) syncDeckWindows 脱离当前放大卡 p1，剩余 p2 退回 deck
+    const hSync = createHarness(baseWins())
+    hSync.setWindows(hSync.getWindows().filter((w) => w.hwnd !== 'p1'))
+    hSync.wm.relayout('manual')
+    expect(hSync.wm.getDeckState('primary').phase).toBe('deck')
+    expect(hSync.wm.getDeckState('primary').pages.map((p) => p.hwnd)).toEqual(['p2'])
+    expect(hSync.lastRectByHwnd.get('p2')?.w).toBeLessThan(primary.workAreaPx.w)
+    hSync.wm.dispose()
+  })
+
+  it('keeps expanded card pinned when a preceding background card is removed across 3 cards and handles UIPI recordFailed', () => {
+    const primary: DisplayMetrics = {
+      id: 'primary',
+      displayKey: 'primary-key',
+      label: 'Primary',
+      isPrimary: true,
+      boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+    const secondary: DisplayMetrics = {
+      id: 'secondary',
+      displayKey: 'secondary-key',
+      label: 'Secondary',
+      isPrimary: false,
+      boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
+      boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
+      scaleFactor: 1,
+    }
+
+    const createHarness3 = () => {
+      let windows: OsWindowInfo[] = [
+        makeWin('p1', 'P1', { x: 20, y: 60, w: 800, h: 600 }, { displayId: 'primary' }),
+        makeWin('p2', 'P2', { x: 40, y: 80, w: 800, h: 600 }, { displayId: 'primary' }),
+        makeWin('p3', 'P3', { x: 60, y: 100, w: 800, h: 600 }, { displayId: 'primary' }),
+      ]
+      const failOnce = new Set<string>()
+      const lastRectByHwnd = new Map<string, SimpleRect>()
+      const runBatch = (p: Array<{ hwnd: string; rect: SimpleRect }>) => {
+        const applied: string[] = []
+        const failed: string[] = []
+        for (const item of p) {
+          if (failOnce.delete(item.hwnd)) {
+            failed.push(item.hwnd)
+          } else {
+            lastRectByHwnd.set(item.hwnd, { ...item.rect })
+            applied.push(item.hwnd)
+          }
+        }
+        return { applied, failed }
+      }
+      const wm = new WindowLayoutManager({
+        initialMode: 'agent-deck',
+        listDisplays: () => [primary, secondary],
+        getManagedDisplays: () => [primary, secondary],
+        listWindows: () => windows,
+        applyBatch: runBatch,
+        applyStackBatch: runBatch,
+        getWorkArea: (did) => (did === 'secondary' ? secondary.workAreaPx : primary.workAreaPx),
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        focusWindow: () => true,
+        focusAgentHome: () => undefined,
+      })
+      wm.relayout('startup')
+      wm.deckNavigate('r', 'primary')
+      const deck = (
+        wm as unknown as {
+          deckByDisplay: Map<
+            string,
+            {
+              pageOrder: string[]
+              activeIndex: number
+              lastActiveIndex: number
+              phase: string
+              lastNonHomePhase: string
+            }
+          >
+        }
+      ).deckByDisplay.get('primary')!
+      deck.pageOrder = ['p1', 'p2', 'p3']
+      deck.activeIndex = 1
+      deck.lastActiveIndex = 1
+      deck.phase = 'expanded'
+      deck.lastNonHomePhase = 'expanded'
+      wm.relayout('manual')
+      const expanded = wm.getDeckState('primary')
+      expect(expanded.phase).toBe('expanded')
+      expect(expanded.activeIndex).toBe(1)
+      expect(expanded.activeHwnd).toBe('p2')
+      return {
+        wm,
+        lastRectByHwnd,
+        failOnce,
+        setWindows: (next: OsWindowInfo[]) => {
+          windows = next
+        },
+        getWindows: () => windows,
+      }
+    }
+
+    vi.useFakeTimers()
+    try {
+      for (const evType of ['win-destroy', 'win-minimize'] as const) {
+        const h = createHarness3()
+        vi.advanceTimersByTime(350)
+        h.setWindows(
+          evType === 'win-destroy'
+            ? h.getWindows().filter((w) => w.hwnd !== 'p1')
+            : h.getWindows().map((w) => (w.hwnd === 'p1' ? { ...w, isMinimized: true } : w))
+        )
+        h.wm.handleWinEvent({ type: evType, hwnd: 'p1' })
+        vi.advanceTimersByTime(350)
+        const st = h.wm.getDeckState('primary')
+        expect(st.phase).toBe('expanded')
+        expect(st.activeIndex).toBe(0)
+        expect(st.activeHwnd).toBe('p2')
+        expect(st.pages.map((p) => p.hwnd)).toEqual(['p2', 'p3'])
+        expect(h.lastRectByHwnd.get('p2')).toEqual(primary.workAreaPx)
+        h.wm.dispose()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // moveWindowToDisplay removes preceding background card p1
+    const hMove = createHarness3()
+    expect(hMove.wm.moveWindowToDisplay('p1', 'secondary')).toBe(true)
+    const stMove = hMove.wm.getDeckState('primary')
+    expect(stMove.phase).toBe('expanded')
+    expect(stMove.activeIndex).toBe(0)
+    expect(stMove.activeHwnd).toBe('p2')
+    expect(stMove.pages.map((p) => p.hwnd)).toEqual(['p2', 'p3'])
+    expect(hMove.lastRectByHwnd.get('p2')).toEqual(primary.workAreaPx)
+    hMove.wm.dispose()
+
+    // syncDeckWindows removes preceding background card p1
+    const hSync = createHarness3()
+    hSync.setWindows(hSync.getWindows().filter((w) => w.hwnd !== 'p1'))
+    hSync.wm.relayout('manual')
+    const stSync = hSync.wm.getDeckState('primary')
+    expect(stSync.phase).toBe('expanded')
+    expect(stSync.activeIndex).toBe(0)
+    expect(stSync.activeHwnd).toBe('p2')
+    expect(stSync.pages.map((p) => p.hwnd)).toEqual(['p2', 'p3'])
+    expect(hSync.lastRectByHwnd.get('p2')).toEqual(primary.workAreaPx)
+    hSync.wm.dispose()
+
+    // UIPI recordFailed removes preceding background card p1
+    const hFailBg = createHarness3()
+    hFailBg.failOnce.add('p1')
+    hFailBg.wm.relayout('manual')
+    const stFailBg = hFailBg.wm.getDeckState('primary')
+    expect(stFailBg.phase).toBe('expanded')
+    expect(stFailBg.activeIndex).toBe(0)
+    expect(stFailBg.activeHwnd).toBe('p2')
+    expect(stFailBg.pages.map((p) => p.hwnd)).toEqual(['p2', 'p3'])
+    expect(hFailBg.lastRectByHwnd.get('p2')).toEqual(primary.workAreaPx)
+    hFailBg.wm.dispose()
+
+    // UIPI recordFailed removes active expanded card p2 -> drops to deck
+    const hFailActive = createHarness3()
+    hFailActive.failOnce.add('p2')
+    hFailActive.wm.relayout('manual')
+    const stFailActive = hFailActive.wm.getDeckState('primary')
+    expect(stFailActive.phase).toBe('deck')
+    expect(stFailActive.pages.map((p) => p.hwnd)).toEqual(['p1', 'p3'])
+    expect(hFailActive.lastRectByHwnd.get('p1')?.w).toBeLessThan(primary.workAreaPx.w)
+    hFailActive.wm.dispose()
+  })
 })
