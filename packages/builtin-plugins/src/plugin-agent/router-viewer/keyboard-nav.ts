@@ -12,18 +12,21 @@ export function isWorkingViewerSession(ses: Pick<RouterViewerSessionSummary, 'st
 }
 
 export function resolveWorkingSessionFilter(
-  sessions: readonly Pick<RouterViewerSessionSummary, 'status'>[],
+  sessions: readonly (Pick<RouterViewerSessionSummary, 'status'> & { tabArchived?: boolean })[],
   manualOverride: WorkingSessionFilterMode | null
 ): WorkingSessionFilterMode {
   if (manualOverride !== null) return manualOverride
-  return sessions.some(isWorkingViewerSession) ? 'working' : 'all'
+  return sessions.some((s) => !s.tabArchived && isWorkingViewerSession(s)) ? 'working' : 'all'
 }
 
-export function filterViewerSessions<T extends Pick<RouterViewerSessionSummary, 'status'>>(
+export function filterViewerSessions<
+  T extends Pick<RouterViewerSessionSummary, 'status'> & { tabArchived?: boolean },
+>(
   sessions: readonly T[],
   mode: WorkingSessionFilterMode
 ): T[] {
-  return mode === 'working' ? sessions.filter(isWorkingViewerSession) : [...sessions]
+  const nonArchived = sessions.filter((s) => !s.tabArchived)
+  return mode === 'working' ? nonArchived.filter(isWorkingViewerSession) : nonArchived
 }
 
 export interface ViewerCursorItem {

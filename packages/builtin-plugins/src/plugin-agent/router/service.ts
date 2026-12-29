@@ -160,6 +160,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         const list = await ctx.agent.listSessions()
         return list.find((s) => s.id === id) ?? null
       },
+      listSessions: () => ctx.agent.listSessions(),
     })
     this.hookEngine = new RouterHookEngine()
     this.memoryDistiller = new RouterMemoryDistiller({
@@ -1083,10 +1084,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       if (this.disposed || !this.ownerCtx.get('agent')) return
       if (unread.length > 0) {
         const hasUntrusted = unread.some((m) => m.trustLevel === 'untrusted-trigger')
-        const lines = unread.map(
-          (m, idx) =>
-            `${idx + 1}. [${m.fromKind}:${m.fromId}] ${m.summary}\n${m.content}`
-        )
+        const lines = unread.map((m, idx) => {
+          const tabTag = m.tabLabel
+            ? ` (${m.tabLabel}${m.tabOrder !== undefined ? `#${m.tabOrder + 1}` : ''})`
+            : ''
+          return `${idx + 1}. [${m.fromKind}:${m.fromId}${tabTag}] ${m.summary}\n${m.content}`
+        })
         const prompt = `收到 ${unread.length} 条子会话/委托回执（Mailbox）：\n\n${lines.join('\n\n')}\n\n请基于以上结果向用户或后续步骤汇总处理。`
         await this.executeRouterTurn(router, {
           routerId: router.id,
@@ -2096,7 +2099,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
       const scopedWsIds = new Set(scopedWs.map((w) => w.id))
       const scopedSessions = sessions.filter((s) => {
-        if (s.archived) return false
+        if (s.archived || s.tabArchived) return false
         if (s.sessionKind === 'router') return s.routerId === router.id
         if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
         return Boolean(router.scope.includeUngrouped)
@@ -2195,6 +2198,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         status,
         activeRunId: run?.runId,
         runtimeId: run?.runtimeId ?? s.runtimeId,
+        ...(s.modelId ? { model: s.modelId } : {}),
+        ...(s.groupId ? { groupId: s.groupId } : {}),
+        ...(s.groupTitle !== undefined ? { groupTitle: s.groupTitle } : {}),
+        ...(s.tabOrder !== undefined ? { tabOrder: s.tabOrder } : {}),
+        ...(s.tabLabel ? { tabLabel: s.tabLabel } : {}),
+        ...(s.tabArchived ? { tabArchived: true } : {}),
         currentStepSummary: run ? `第 ${run.step} 步` : undefined,
         startedAt: run?.startedAt,
         updatedAt: s.updatedAt,
@@ -2211,7 +2220,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
     const workerSessions = sessions
       .filter((s) => {
-        if (s.archived || s.sessionKind === 'router') return false
+        if (s.archived || s.tabArchived || s.sessionKind === 'router') return false
         if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
         return Boolean(router.scope.includeUngrouped)
       })
@@ -2226,7 +2235,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
     const wsSummaries: RouterViewerWorkspaceSummary[] = scopedWs.map((ws) => {
       const wsSessions = sessions.filter(
-        (s) => !s.archived && s.sessionKind !== 'router' && s.workspaceId === ws.id
+        (s) => !s.archived && !s.tabArchived && s.sessionKind !== 'router' && s.workspaceId === ws.id
       )
       const activeCount = wsSessions.filter((s) => activeBySession.has(s.id)).length
       return {

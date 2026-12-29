@@ -40,6 +40,7 @@ import {
   normalizeMemoryLine,
   resolveNextModeId,
   resolveReasoningForModel,
+  type AddAgentToSessionOptions,
   type AgentActiveRunSnapshot,
   type AgentApprovalDecision,
   type AgentApprovalPolicy,
@@ -56,9 +57,11 @@ import {
   type AgentQueuedPromptItem,
   type AgentSessionDetail,
   type AgentSessionMeta,
+  type AgentSessionsUpdatedEvent,
   type AgentSlashCommand,
   type AgentStatusSummary,
   type AgentWorkspace,
+  type ArchiveAgentTabResult,
   type DeckConfig,
   type DeckState,
   type LastComposerSelection,
@@ -69,6 +72,8 @@ import {
   type ProviderModelsResponse,
   type ReasoningOptionItem,
   type RemainingQuotasSnapshot,
+  type ReplaceAgentTabResult,
+  type RestoreAgentTabResult,
   type RouterAgentConfig,
   type RouterEvent,
   type RouterExecuteCommandResult,
@@ -80,6 +85,13 @@ import { motionClass } from '../motion'
 import { useI18n } from '../i18n'
 import { ComposerModelPicker, type ComposerTarget } from './ComposerModelPicker'
 import { WorkspaceSidebar } from './WorkspaceSidebar'
+import { SessionAgentTabBar } from './SessionAgentTabBar'
+import {
+  getGroupTabs,
+  resolveAltDigitTabIndex,
+  resolveNextTabAfterArchive,
+  shouldAutoArchivePrevOnSlashNew,
+} from './session-groups'
 import {
   ConversationStream,
   type PendingUserMessage,
@@ -134,6 +146,8 @@ export interface AgentPanelProps {
   rpc: AgentPanelRpcLike
   activeDisplayId?: string
   initialContext?: AgentOverlayContext | null
+  initialSessions?: AgentSessionMeta[]
+  initialActiveSession?: AgentSessionDetail | null
   initialDiscoveryByKey?: Record<string, ProviderModelsResponse>
   initialComposerTarget?: ComposerTarget
   exiting?: boolean
@@ -363,6 +377,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   rpc,
   activeDisplayId,
   initialContext,
+  initialSessions,
+  initialActiveSession,
   initialDiscoveryByKey,
   initialComposerTarget,
   exiting = false,
@@ -524,10 +540,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [l]
   )
   const isHome = variant === 'home'
-  const [sessions, setSessions] = useState<AgentSessionMeta[]>([])
+  const [sessions, setSessions] = useState<AgentSessionMeta[]>(() => initialSessions ?? [])
   const [workspaces, setWorkspaces] = useState<AgentWorkspace[]>([])
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
-  const [activeSession, setActiveSession] = useState<AgentSessionDetail | null>(null)
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(
+    () => initialActiveSession?.id ?? null
+  )
+  const [activeSession, setActiveSession] = useState<AgentSessionDetail | null>(
+    () => initialActiveSession ?? null
+  )
+  const [altKeyHeld, setAltKeyHeld] = useState(false)
+  const [busyArchiveSessionId, setBusyArchiveSessionId] = useState<string | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(true)
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
@@ -626,9 +648,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [errorBanner, setErrorBanner] = useState<{ message: string; fallbackRuntimeId?: string } | null>(null)
   const [switcherState, setSwitcherState] = useState<SessionSwitcherState>(CLOSED_SESSION_SWITCHER)
 
-  const activeSessionIdRef = useRef<string | null>(null)
-  const activeSessionRef = useRef<AgentSessionDetail | null>(null)
+  const activeSessionIdRef = useRef<string | null>(activeSessionId)
+  const activeSessionRef = useRef<AgentSessionDetail | null>(activeSession)
   const sessionsRef = useRef<AgentSessionMeta[]>(sessions)
+  const activeTabByGroupRef = useRef<Map<string, string>>(new Map())
+  const activeGroupTabsRef = useRef<AgentSessionMeta[]>([])
+  const pendingApprovalsRef = useRef<AgentApprovalRequest[]>(pendingApprovals)
   const primarySearchRouterSessionIdRef = useRef<string | undefined>(undefined)
   const sessionVisitTimesRef = useRef<Map<string, number>>(new Map())
   const visitClockRef = useRef(0)
@@ -667,6 +692,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   activeSessionIdRef.current = activeSessionId
   activeSessionRef.current = activeSession
   sessionsRef.current = sessions
+  pendingApprovalsRef.current = pendingApprovals
   agentConfigRef.current = agentConfig
   agentStatusRef.current = agentStatus
   draftRef.current = draft
@@ -676,6 +702,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   activeProviderModelRef.current = activeProviderModel
   composerTargetRef.current = composerTarget
   reasoningEffortRef.current = reasoningEffort
+  if (activeSession?.groupId && !activeSession.tabArchived) {
+    activeTabByGroupRef.current.set(activeSession.groupId, activeSession.id)
+  }
 
   const updateSwitcherState = useCallback((next: SessionSwitcherState) => {
     switcherStateRef.current = next
@@ -801,6 +830,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setActiveSessionId(detail.id)
         activeSessionIdRef.current = detail.id
         setActiveSession(detail)
+        if (detail.groupId && !detail.tabArchived) {
+          activeTabByGroupRef.current.set(detail.groupId, detail.id)
+        }
+        if (active && !exiting && detail.unread) {
+          void rpc.invoke('agent.markSessionRead', detail.id).catch(() => undefined)
+          setSessions((prev) =>
+            prev.map((s) => (s.id === detail.id ? { ...s, unread: undefined } : s))
+          )
+        }
         setQueuedMessages(Array.isArray(queue) ? queue : [])
         if (snap) {
           setDraft({
@@ -1037,8 +1075,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         initialContext?.role === 'search' && Boolean(initialContext.autoSend)
       if (!skipAutoSelect && list.length > 0 && !activeSessionIdRef.current) {
         const preferred =
-          list.find((s) => !s.archived && s.sessionKind !== 'router') ??
-          list.find((s) => !s.archived)
+          list.find((s) => !s.archived && !s.tabArchived && s.sessionKind !== 'router') ??
+          list.find((s) => !s.archived && !s.tabArchived)
         if (preferred) {
           await loadSession(preferred.id)
           if (cancelled) return
@@ -1086,6 +1124,72 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       ),
       rpc.on<AgentWorkspace[]>('agent:workspaces-updated', (wsList) => {
         if (Array.isArray(wsList)) setWorkspaces(wsList)
+      }),
+      rpc.on<AgentSessionsUpdatedEvent>('agent:sessions-updated', (ev) => {
+        void refreshSessions().then((latest) => {
+          const curId = activeSessionIdRef.current
+          if (!curId) return
+          const curMeta = latest.find((s) => s.id === curId)
+          if (!curMeta || (ev?.reason === 'tab-archived' && ev.sessionId === curId && curMeta.tabArchived)) {
+            if (!curMeta) {
+              const fallback =
+                latest.find((s) => !s.archived && !s.tabArchived && s.sessionKind !== 'router') ??
+                latest.find((s) => !s.archived && !s.tabArchived)
+              if (fallback) {
+                void loadSession(fallback.id)
+              } else {
+                loadSessionSeqRef.current += 1
+                activeSessionIdRef.current = null
+                activeSessionRef.current = null
+                setActiveSessionId(null)
+                setActiveSession(null)
+              }
+            } else if (curMeta.tabArchived && ev?.reason === 'tab-archived' && ev.sessionId === curId) {
+              const tabs = getGroupTabs(
+                sessionsRef.current.length > 0 ? sessionsRef.current : latest,
+                curMeta.groupId ?? curId,
+                curMeta
+              )
+              const nextId =
+                resolveNextTabAfterArchive(tabs.activeTabs, curId) ??
+                latest.find(
+                  (s) =>
+                    s.groupId === curMeta.groupId && !s.archived && !s.tabArchived && s.id !== curId
+                )?.id
+              if (nextId) void loadSession(nextId)
+            }
+            return
+          }
+          // 不抢夺焦点，仅同步当前会话/组元信息字段
+          setActiveSession((cur) => {
+            if (!cur || cur.id !== curMeta.id) return cur
+            const changed =
+              cur.title !== curMeta.title ||
+              cur.groupId !== curMeta.groupId ||
+              cur.groupTitle !== curMeta.groupTitle ||
+              cur.tabOrder !== curMeta.tabOrder ||
+              cur.tabLabel !== curMeta.tabLabel ||
+              cur.tabArchived !== curMeta.tabArchived ||
+              cur.archived !== curMeta.archived ||
+              cur.pinned !== curMeta.pinned ||
+              cur.unread !== curMeta.unread ||
+              cur.workspaceId !== curMeta.workspaceId
+            if (!changed) return cur
+            return {
+              ...cur,
+              title: curMeta.title,
+              groupId: curMeta.groupId,
+              groupTitle: curMeta.groupTitle,
+              tabOrder: curMeta.tabOrder,
+              tabLabel: curMeta.tabLabel,
+              tabArchived: curMeta.tabArchived,
+              archived: curMeta.archived,
+              pinned: curMeta.pinned,
+              unread: curMeta.unread,
+              workspaceId: curMeta.workspaceId,
+            }
+          })
+        })
       }),
       rpc.on<LlmProviderConfig | null>('llm:provider-changed', (p) => {
         if (p) {
@@ -1396,6 +1500,47 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
           userOverrodeSearchRoleRef.current = true
           const prevSession = activeSessionRef.current
+          if (name === 'clear' || clientCmd.rawName === 'clear') {
+            if (!prevSession || !activeSessionIdRef.current) {
+              showNotice(l('请先打开一个会话再重置', 'Open a session before clearing'))
+              return
+            }
+            const res = await rpc
+              .invoke<ReplaceAgentTabResult>('agent.replaceAgentTab', activeSessionIdRef.current)
+              .catch(() => null)
+            if (!res || !res.ok || !res.session) {
+              if (res?.errorCode === 'AGENT_TAB_BUSY') {
+                showNotice(
+                  l(
+                    '当前页签正在运行中，请先停止后再执行 /clear',
+                    'Active tab is busy; stop it before running /clear'
+                  )
+                )
+              } else {
+                showNotice(res?.error || l('重置当前页签失败', 'Failed to reset current tab'))
+              }
+              return
+            }
+            loadSessionSeqRef.current += 1
+            userChangedTargetForSessionRef.current = false
+            draftTextBySessionRef.current.delete(prevSession.id)
+            setDraft(null)
+            setPendingUserMessage(null)
+            setQueuedMessages([])
+            setErrorBanner(null)
+            activeSessionIdRef.current = res.session.id
+            activeSessionRef.current = res.session
+            setActiveSessionId(res.session.id)
+            setActiveSession(res.session)
+            await refreshSessions()
+            showNotice(
+              l(
+                '已重置当前页签并归档旧记录（兄弟页签不受影响）',
+                'Reset current tab and archived previous history (sibling tabs untouched)'
+              )
+            )
+            return
+          }
           const runtimeId =
             composerTargetRef.current.providerKind === 'acp'
               ? composerTargetRef.current.providerId
@@ -1428,11 +1573,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             .catch(() => null)
           if (created) {
             userChangedTargetForSessionRef.current = false
-            const shouldArchivePrev =
-              Boolean(prevSession) &&
-              !prevSession!.archived &&
-              prevSession!.sessionKind !== 'router' &&
-              prevSession!.id !== created.id
+            const shouldArchivePrev = shouldAutoArchivePrevOnSlashNew({
+              prevSession,
+              createdSessionId: created.id,
+              sessions: sessionsRef.current,
+              runningSessionIds: new Set(agentStatusRef.current.activeRuns.map((r) => r.sessionId)),
+              pendingApprovalSessionIds: new Set(pendingApprovalsRef.current.map((a) => a.sessionId)),
+            })
             if (shouldArchivePrev) {
               await rpc
                 .invoke('agent.archiveSession', prevSession!.id, true)
@@ -1593,6 +1740,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (activeSessionRef.current?.archived) {
         showNotice(
           l('该会话已归档，请先恢复后再发送消息', 'This session is archived. Restore it before sending messages')
+        )
+        return
+      }
+      if (activeSessionRef.current?.tabArchived) {
+        showNotice(
+          l('该 Agent 页签已归档，请先恢复后再发送消息', 'This agent tab is archived. Restore it before sending messages')
         )
         return
       }
@@ -2286,15 +2439,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     () => (slashQuery ? filterSlashCommands(availableSlashCommands, slashQuery.query) : []),
     [slashQuery, availableSlashCommands]
   )
+  const isCurrentSessionReadOnly = Boolean(activeSession?.archived || activeSession?.tabArchived)
+
   const fileMentionMenuOpen = Boolean(
-    activeFileMention && !fileMentionDismissed && !activeSession?.archived
+    activeFileMention && !fileMentionDismissed && !isCurrentSessionReadOnly
   )
   const slashMenuOpen = Boolean(
     !fileMentionMenuOpen && slashQuery && !slashDismissed && filteredSlashCommands.length > 0
   )
   slashMenuOpenRef.current = slashMenuOpen
   fileMentionMenuOpenRef.current = fileMentionMenuOpen
-  const showComposerShortcutHint = !composerFocused && !activeSession?.archived
+  const showComposerShortcutHint = !composerFocused && !isCurrentSessionReadOnly
 
   useEffect(() => {
     setSlashActiveIdx(0)
@@ -2432,7 +2587,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, [rpc, fileSearchCwd, cursorPos])
 
   const handleTriggerAtButton = useCallback(() => {
-    if (activeSessionRef.current?.archived) return
+    if (activeSessionRef.current?.archived || activeSessionRef.current?.tabArchived) return
     const liveText = inputRef.current
     const liveCursor = textareaRef.current?.selectionStart ?? cursorPos
     const next = insertAtTrigger(liveText, liveCursor)
@@ -2530,10 +2685,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const list: AgentSessionMeta[] = []
     for (const id of switcherState.sessionIds) {
       const s = sessionById.get(id)
-      if (s && !s.archived) list.push(s)
+      if (s && !s.archived && !s.tabArchived) list.push(s)
     }
     return list
   }, [switcherState.open, switcherState.sessionIds, sessionById])
+  const groupTabCountBySessionId = useMemo(() => {
+    const map = new Map<string, number>()
+    const counts = new Map<string, number>()
+    for (const s of sessions) {
+      if (s.archived || s.tabArchived || s.sessionKind === 'router') continue
+      const gid = s.groupId ?? s.id
+      counts.set(gid, (counts.get(gid) ?? 0) + 1)
+    }
+    for (const s of switcherSessions) {
+      const gid = s.groupId ?? s.id
+      map.set(s.id, counts.get(gid) ?? 1)
+    }
+    return map
+  }, [sessions, switcherSessions])
   const clampedSwitcherIndex =
     switcherSessions.length > 0
       ? Math.min(switcherState.selectedIndex, switcherSessions.length - 1)
@@ -2569,7 +2738,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         requestAnimationFrame(() => textareaRef.current?.focus())
         return
       }
-      if (sessionsRef.current.some((s) => s.id === targetSessionId && !s.archived)) {
+      if (sessionsRef.current.some((s) => s.id === targetSessionId && !s.archived && !s.tabArchived)) {
         handleSelectSession(targetSessionId, { focusComposer: true })
       }
     },
@@ -2577,7 +2746,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   const focusComposerInput = useCallback(() => {
-    if (activeSessionRef.current?.archived) return
+    if (activeSessionRef.current?.archived || activeSessionRef.current?.tabArchived) return
     if (switcherStateRef.current.open) {
       updateSwitcherState(CLOSED_SESSION_SWITCHER)
     }
@@ -2604,23 +2773,61 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         updateSwitcherState(CLOSED_SESSION_SWITCHER)
       }
       setComposerFocused(false)
+      setAltKeyHeld(false)
+      void rpc.invoke('agent.setFocusedSession', null).catch(() => undefined)
+      return
     }
-  }, [active, exiting, updateSwitcherState])
+    void rpc.invoke('agent.setFocusedSession', activeSessionId).catch(() => undefined)
+    if (activeSessionId && activeSessionRef.current?.unread) {
+      void rpc.invoke('agent.markSessionRead', activeSessionId).catch(() => undefined)
+    }
+    return () => {
+      void rpc.invoke('agent.setFocusedSession', null).catch(() => undefined)
+    }
+  }, [rpc, active, exiting, activeSessionId, updateSwitcherState])
 
   useEffect(() => {
-    if (activeSession?.archived) {
+    if (activeSession?.archived || activeSession?.tabArchived) {
       setComposerFocused(false)
     }
-  }, [activeSession?.archived])
+  }, [activeSession?.archived, activeSession?.tabArchived])
 
   useEffect(() => {
     if (!active || exiting) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') {
+        setAltKeyHeld(true)
+      }
       if (isFocusComposerShortcutEvent(e)) {
         e.preventDefault()
         e.stopPropagation()
         focusComposerInput()
         return
+      }
+      if (
+        !switcherStateRef.current.open &&
+        !e.isComposing &&
+        !e.repeat &&
+        activeSessionRef.current?.sessionKind !== 'router'
+      ) {
+        const tabs = activeGroupTabsRef.current
+        const targetIdx = resolveAltDigitTabIndex(e, tabs.length)
+        if (targetIdx !== null) {
+          e.preventDefault()
+          e.stopPropagation()
+          setModelPickerOpen(false)
+          setReasoningPopoverOpen(false)
+          setPolicyPopoverOpen(false)
+          setSlashDismissed(true)
+          setFileMentionDismissed(true)
+          const targetTab = tabs[targetIdx]
+          if (targetTab && targetTab.id !== activeSessionIdRef.current) {
+            const wasFocused =
+              typeof document !== 'undefined' && document.activeElement === textareaRef.current
+            handleSelectSession(targetTab.id, { focusComposer: wasFocused })
+          }
+          return
+        }
       }
       if (isCtrlTabEvent(e)) {
         e.preventDefault()
@@ -2639,6 +2846,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               activeSessionId: activeSessionIdRef.current,
               primarySearchRouterSessionId: primarySearchRouterSessionIdRef.current,
               visitTimes: sessionVisitTimesRef.current,
+              activeTabByGroup: activeTabByGroupRef.current,
             }).map((s) => s.id)
         const next = openOrStepSessionSwitcher(switcherStateRef.current, {
           orderedSessionIds,
@@ -2677,6 +2885,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
     }
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') {
+        setAltKeyHeld(false)
+      }
       if (
         switcherStateRef.current.open &&
         (e.key === 'Control' || (e.key === 'Tab' && !e.ctrlKey))
@@ -2687,6 +2898,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
     const onBlur = () => {
       setComposerFocused(false)
+      setAltKeyHeld(false)
+      void rpc.invoke('agent.setFocusedSession', null).catch(() => undefined)
       if (switcherStateRef.current.open) {
         cancelSessionSwitcher()
       }
@@ -2695,6 +2908,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setComposerFocused(
         typeof document !== 'undefined' && document.activeElement === textareaRef.current
       )
+      if (activeSessionIdRef.current) {
+        void rpc
+          .invoke('agent.setFocusedSession', activeSessionIdRef.current)
+          .catch(() => undefined)
+      }
     }
     window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('keyup', onKeyUp, true)
@@ -2707,8 +2925,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       window.removeEventListener('focus', onFocus)
     }
   }, [
+    rpc,
     active,
     exiting,
+    handleSelectSession,
     updateSwitcherState,
     cancelSessionSwitcher,
     commitSessionSwitch,
@@ -2784,19 +3004,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleArchiveSession = useCallback(
     async (sessionId: string) => {
+      const targetMeta = sessionsRef.current.find((s) => s.id === sessionId)
+      const targetGroupId = targetMeta?.groupId
       const archived = await rpc
         .invoke<AgentSessionMeta | null>('agent.archiveSession', sessionId, true)
         .catch(() => null)
       if (!archived) return
       draftTextBySessionRef.current.delete(sessionId)
+      if (targetGroupId) {
+        for (const s of sessionsRef.current) {
+          if (s.groupId === targetGroupId) draftTextBySessionRef.current.delete(s.id)
+        }
+      }
       const rest = await refreshSessions()
-      if (activeSessionIdRef.current === sessionId) {
+      const activeWasInGroup =
+        activeSessionIdRef.current === sessionId ||
+        Boolean(targetGroupId && activeSessionRef.current?.groupId === targetGroupId)
+      if (activeWasInGroup) {
         setPendingUserMessage(null)
         setQueuedMessages([])
         setDraft(null)
         const fallback =
-          rest.find((s) => !s.archived && s.sessionKind !== 'router') ??
-          rest.find((s) => !s.archived)
+          rest.find((s) => !s.archived && !s.tabArchived && s.sessionKind !== 'router') ??
+          rest.find((s) => !s.archived && !s.tabArchived)
         if (fallback) {
           await loadSession(fallback.id)
         } else {
@@ -2807,9 +3037,166 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setActiveSession(null)
         }
       }
-      showNotice(l('已归档「{title}」', 'Archived "{title}"', { title: archived.title }))
+      showNotice(l('已归档「{title}」', 'Archived "{title}"', { title: archived.groupTitle ?? archived.title }))
     },
     [rpc, refreshSessions, loadSession, showNotice, l]
+  )
+
+  const handleAddAgentToTab = useCallback(
+    async (opts: AddAgentToSessionOptions & { seedFromCurrent?: boolean }) => {
+      const targetId = activeSessionRef.current?.groupId ?? activeSessionIdRef.current
+      if (!targetId) return
+      const { seedFromCurrent, ...rest } = opts
+      const res = await rpc
+        .invoke<{
+          ok: boolean
+          groupId?: string
+          session?: AgentSessionDetail
+          error?: string
+        }>('agent.addAgentToSession', targetId, {
+          ...rest,
+          ...(seedFromCurrent && activeSessionIdRef.current
+            ? { seedFromSessionId: activeSessionIdRef.current }
+            : {}),
+        })
+        .catch(() => null)
+      if (!res?.ok || !res.session) {
+        showNotice(res?.error || l('添加 Agent 页签失败', 'Failed to add Agent tab'))
+        return
+      }
+      await refreshSessions()
+      await loadSession(res.session.id)
+      requestAnimationFrame(() => textareaRef.current?.focus())
+    },
+    [rpc, refreshSessions, loadSession, showNotice, l]
+  )
+
+  const handleRenameAgentTab = useCallback(
+    async (sessionId: string, tabLabel: string) => {
+      await rpc
+        .invoke<AgentSessionMeta | null>('agent.updateSessionTab', sessionId, { tabLabel })
+        .catch(() => null)
+      await refreshSessions()
+      if (activeSessionIdRef.current === sessionId) {
+        setActiveSession((cur) => (cur && cur.id === sessionId ? { ...cur, tabLabel } : cur))
+      }
+    },
+    [rpc, refreshSessions]
+  )
+
+  const handleArchiveAgentTab = useCallback(
+    async (sessionId: string, opts?: { forceCancel?: boolean }) => {
+      const res = await rpc
+        .invoke<ArchiveAgentTabResult>('agent.archiveAgentTab', sessionId, opts)
+        .catch(() => null)
+      if (!res) return
+      if (!res.ok) {
+        if (res.errorCode === 'AGENT_TAB_BUSY') {
+          setBusyArchiveSessionId(sessionId)
+          return
+        }
+        showNotice(res.error || l('归档页签失败', 'Failed to archive tab'))
+        return
+      }
+      draftTextBySessionRef.current.delete(sessionId)
+      const rest = await refreshSessions()
+      if (activeSessionIdRef.current === sessionId) {
+        const nextId =
+          res.nextActiveSessionId ??
+          rest.find(
+            (s) =>
+              s.groupId === res.groupId && !s.archived && !s.tabArchived && s.id !== sessionId
+          )?.id
+        if (nextId) {
+          await loadSession(nextId)
+        }
+      }
+      showNotice(
+        l('已归档页签（可在已归档页签中恢复）', 'Archived tab (restore anytime from Archived Tabs)')
+      )
+    },
+    [rpc, refreshSessions, loadSession, showNotice, l]
+  )
+
+  const handleRestoreAgentTab = useCallback(
+    async (sessionId: string) => {
+      const res = await rpc
+        .invoke<RestoreAgentTabResult>('agent.restoreAgentTab', sessionId)
+        .catch(() => null)
+      if (!res?.ok) {
+        showNotice(res?.error || l('恢复页签失败', 'Failed to restore tab'))
+        return
+      }
+      await refreshSessions()
+      await loadSession(sessionId)
+      showNotice(l('已恢复 Agent 页签', 'Restored Agent tab'))
+      requestAnimationFrame(() => textareaRef.current?.focus())
+    },
+    [rpc, refreshSessions, loadSession, showNotice, l]
+  )
+
+  const handleReorderAgentTabs = useCallback(
+    async (orderedSessionIds: string[]) => {
+      const gid = activeSessionRef.current?.groupId
+      if (!gid) return
+      await rpc.invoke('agent.reorderSessionTabs', gid, orderedSessionIds).catch(() => undefined)
+      await refreshSessions()
+    },
+    [rpc, refreshSessions]
+  )
+
+  const handleArchiveOtherTabs = useCallback(
+    async (keepSessionId: string) => {
+      const tabs = activeGroupTabsRef.current.filter((t) => t.id !== keepSessionId)
+      for (const tab of tabs) {
+        await handleArchiveAgentTab(tab.id)
+      }
+    },
+    [handleArchiveAgentTab]
+  )
+
+  const handleDuplicateAgentTab = useCallback(
+    async (tab: AgentSessionMeta) => {
+      await handleAddAgentToTab({
+        runtimeId: tab.runtimeId,
+        providerKind: tab.providerKind,
+        providerId: tab.providerId,
+        modelId: tab.modelId,
+        reasoningEffort: tab.reasoningEffort,
+        modeId: tab.modeId,
+        subagentId: tab.subagentId,
+        subagentName: tab.subagentName,
+        tabLabel: tab.tabLabel ? `${tab.tabLabel} (2)`.slice(0, 32) : undefined,
+      })
+    },
+    [handleAddAgentToTab]
+  )
+
+  const handleCancelTabRun = useCallback(
+    async (sessionId: string) => {
+      const activeRun = agentStatusRef.current.activeRuns.find((r) => r.sessionId === sessionId)
+      if (activeRun) {
+        await rpc.invoke('agent.cancelRun', activeRun.runId).catch(() => undefined)
+      }
+    },
+    [rpc]
+  )
+
+  const handleRelayFromTab = useCallback(
+    async (sourceSessionId: string) => {
+      const src = sessionsRef.current.find((s) => s.id === sourceSessionId)
+      if (!src) return
+      await handleAddAgentToTab({
+        runtimeId: src.runtimeId,
+        providerKind: src.providerKind,
+        providerId: src.providerId,
+        modelId: src.modelId,
+        reasoningEffort: src.reasoningEffort,
+        modeId: src.modeId,
+        seedFromSessionId: sourceSessionId,
+      })
+    },
+    [handleAddAgentToTab]
   )
 
   const handleRestoreSession = useCallback(
@@ -3012,6 +3399,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const activeWorkspace = activeSession?.workspaceId
     ? workspaces.find((w) => w.id === activeSession.workspaceId) ?? null
     : null
+  const activeGroupTabs = useMemo(
+    () =>
+      getGroupTabs(
+        sessions,
+        activeSession?.groupId ?? activeSession?.id ?? activeSessionId,
+        activeSession
+      ),
+    [sessions, activeSession, activeSessionId]
+  )
+  activeGroupTabsRef.current = activeGroupTabs.activeTabs
+  const tabBarEnabledLlms = useMemo(
+    () => providers.filter((p) => p.enabled !== false),
+    [providers]
+  )
+  const tabBarEnabledAcps = useMemo(
+    () =>
+      Object.entries(agentConfig?.externalRuntimes ?? {}).filter(
+        ([id, c]) =>
+          c.enabled &&
+          ((BUILTIN_ACP_AGENT_IDS as readonly string[]).includes(id) || isLocalAgentRuntimeConfig(c))
+      ) as Array<[string, AgentExternalRuntimeConfig]>,
+    [agentConfig?.externalRuntimes]
+  )
   const deckDirs = getDeckDirections(deckState?.pagerSide ?? deckConfig?.pagerSide ?? 'right')
   const enterKeyLabel = deckDirs.enterDir === 'r' ? 'Win+→' : 'Win+←'
   const searchAgentBinding = agentConfig?.agents?.searchAgent ?? null
@@ -3134,6 +3544,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             sessions={sessions}
             activeSessionId={activeSessionId}
             primarySearchRouterSessionId={primarySearchRouterSessionId}
+            activeTabByGroup={activeTabByGroupRef.current}
             agentStatus={agentStatus}
             pendingApprovalSessionIds={pendingApprovalSessionIds}
             width={sidebarWidth}
@@ -3165,15 +3576,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               void handleResetPrimarySearchRouter()
             }}
             onDeleteSession={(id) => {
+              const targetMeta = sessionsRef.current.find((s) => s.id === id)
+              const targetGroupId = targetMeta?.groupId
               void rpc.invoke('agent.deleteSession', id).then(async () => {
                 draftTextBySessionRef.current.delete(id)
+                if (targetGroupId) {
+                  for (const s of sessionsRef.current) {
+                    if (s.groupId === targetGroupId) draftTextBySessionRef.current.delete(s.id)
+                  }
+                }
                 const rest = await refreshSessions()
-                if (activeSessionId === id) {
+                const activeDeleted =
+                  activeSessionIdRef.current === id ||
+                  Boolean(targetGroupId && activeSessionRef.current?.groupId === targetGroupId)
+                if (activeDeleted) {
                   setPendingUserMessage(null)
                   setQueuedMessages([])
                   const fallback =
-                    rest.find((s) => !s.archived && s.sessionKind !== 'router') ??
-                    rest.find((s) => !s.archived)
+                    rest.find((s) => !s.archived && !s.tabArchived && s.sessionKind !== 'router') ??
+                    rest.find((s) => !s.archived && !s.tabArchived)
                   if (fallback) await loadSession(fallback.id)
                   else {
                     activeSessionIdRef.current = null
@@ -3205,6 +3626,36 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
         {/* 对话 + 审批 + 输入框 */}
         <section className="flex-1 min-w-0 flex flex-col min-h-0">
+          {activeSession && activeSession.sessionKind !== 'router' && (
+            <SessionAgentTabBar
+              groupId={activeGroupTabs.groupId}
+              activeTabs={
+                activeGroupTabs.activeTabs.length > 0 || activeSession.tabArchived
+                  ? activeGroupTabs.activeTabs
+                  : [activeSession]
+              }
+              archivedTabs={activeGroupTabs.archivedTabs}
+              activeSessionId={activeSessionId}
+              runningSessionIds={runningSessionIds}
+              pendingApprovalSessionIds={pendingApprovalSessionIds}
+              subagents={agentConfig?.agents?.subagents ?? []}
+              enabledLlms={tabBarEnabledLlms}
+              enabledAcps={tabBarEnabledAcps}
+              altKeyHeld={altKeyHeld}
+              busyArchiveSessionId={busyArchiveSessionId}
+              onSelectTab={(id) => handleSelectSession(id, { focusComposer: true })}
+              onAddAgent={handleAddAgentToTab}
+              onRenameTab={handleRenameAgentTab}
+              onArchiveTab={handleArchiveAgentTab}
+              onArchiveOtherTabs={handleArchiveOtherTabs}
+              onRestoreTab={handleRestoreAgentTab}
+              onReorderTabs={handleReorderAgentTabs}
+              onDuplicateTab={handleDuplicateAgentTab}
+              onCancelTabRun={handleCancelTabRun}
+              onDismissBusyArchive={() => setBusyArchiveSessionId(null)}
+              onRelayFromTab={handleRelayFromTab}
+            />
+          )}
           {(() => {
             if (activeSession?.sessionKind !== 'router' || !activeSession.routerId) return null
             const activeRouter = routers.find((r) => r.id === activeSession.routerId)
@@ -3566,6 +4017,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   </div>
                 </div>
               )}
+              {Boolean(activeSession?.tabArchived && !activeSession?.archived) && activeSession && (
+                <div
+                  className="mb-2 rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
+                  style={{
+                    background: 'var(--desk-bg-control)',
+                    borderColor: 'var(--desk-separator)',
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Archive
+                      size={13}
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                      className="shrink-0"
+                    />
+                    <span className="truncate">
+                      {l('该 Agent 页签已归档（只读预览）', 'This Agent tab is archived (read-only preview)')}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreAgentTab(activeSession.id)}
+                    className="desk-btn desk-btn-sm desk-btn-primary desk-pressable inline-flex items-center gap-1 shrink-0"
+                  >
+                    <ArchiveRestore size={12} />
+                    <span>{l('恢复此页签', 'Restore Tab')}</span>
+                  </button>
+                </div>
+              )}
               {Boolean(activeSession?.archived) && activeSession && (
                 <div
                   className="mb-2 rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
@@ -3721,7 +4200,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
               <ComposerMentionChips
                 tokens={parsedFileMentions}
-                disabled={Boolean(activeSession?.archived)}
+                disabled={isCurrentSessionReadOnly}
                 onRemove={handleRemoveFileMentionChip}
               />
 
@@ -3832,7 +4311,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     !e.metaKey &&
                     !e.altKey &&
                     canCycleMode &&
-                    !activeSession?.archived
+                    !isCurrentSessionReadOnly
                   ) {
                     e.preventDefault()
                     if (e.repeat) return
@@ -3886,13 +4365,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   }
                 }}
                 rows={1}
-                disabled={Boolean(activeSession?.archived)}
+                disabled={isCurrentSessionReadOnly}
                 placeholder={
-                  activeSession?.archived
-                    ? l(
-                        '已归档会话（只读预览），恢复后可继续对话...',
-                        'Archived session (read-only preview). Restore to continue...'
-                      )
+                  isCurrentSessionReadOnly
+                    ? activeSession?.tabArchived && !activeSession?.archived
+                      ? l(
+                          '该 Agent 页签已归档（只读预览），恢复后可继续对话...',
+                          'This Agent tab is archived (read-only preview). Restore to continue...'
+                        )
+                      : l(
+                          '已归档会话（只读预览），恢复后可继续对话...',
+                          'Archived session (read-only preview). Restore to continue...'
+                        )
                     : l(
                         '输入指令，键入 @ 引用文件，或 / 查看可用命令...',
                         'Type a message, @ to mention files, or / for commands...'
@@ -4359,7 +4843,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   <button
                     type="button"
                     data-composer-at-trigger="true"
-                    disabled={Boolean(activeSession?.archived)}
+                    disabled={isCurrentSessionReadOnly}
                     onMouseDown={(e) => {
                       e.preventDefault()
                       handleTriggerAtButton()
@@ -4423,7 +4907,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => void sendPrompt(input)}
-                    disabled={!input.trim() || Boolean(activeSession?.archived)}
+                    disabled={!input.trim() || isCurrentSessionReadOnly}
                     className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable transition-opacity disabled:opacity-35 disabled:cursor-default"
                     style={{
                       background: 'var(--desk-accent)',
@@ -4676,6 +5160,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           workspacesById={workspacesById}
           runningSessionIds={runningSessionIds}
           pendingApprovalSessionIds={pendingApprovalSessionIds}
+          groupTabCountBySessionId={groupTabCountBySessionId}
           onHover={(idx) => {
             const target = switcherSessions[idx]
             if (!target) return

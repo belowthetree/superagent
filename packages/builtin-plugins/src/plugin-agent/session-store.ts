@@ -2,16 +2,31 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from '@superagent/host-kernel'
 import {
+  MAX_ACTIVE_AGENTS_PER_SESSION,
   MAX_MEMORY_LINES,
+  MAX_TOTAL_AGENTS_PER_SESSION,
+  SessionTabLabelSchema,
+  formatAcpModelDisplay,
+  isDefaultSessionTitle,
+  isSessionUntrustedTainted,
   normalizeMemoryLine,
+  type AddAgentToSessionOptions,
+  type AddAgentToSessionResult,
   type AgentApprovalRecord,
   type AgentMemoryEntry,
   type AgentSessionDetail,
+  type AgentSessionGroupSummary,
   type AgentSessionMemorySnapshot,
   type AgentSessionMessage,
   type AgentSessionMeta,
   type AgentWorkspace,
+  type ArchiveAgentTabResult,
+  type CreateSessionGroupOptions,
+  type CreateSessionGroupResult,
+  type DeleteSessionGroupResult,
   type LlmMessage,
+  type ReplaceAgentTabResult,
+  type RestoreAgentTabResult,
 } from '@superagent/shared'
 
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
@@ -24,6 +39,81 @@ function makeTitleFromPrompt(prompt: string): string {
   const clean = prompt.trim().replace(/\s+/g, ' ')
   if (!clean) return '新对话'
   return clean.length > 28 ? `${clean.slice(0, 28)}…` : clean
+}
+
+function makeGroupId(): string {
+  return `grp-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+}
+
+function makeSessionId(): string {
+  return `ses-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+}
+
+const MAX_SEED_SUMMARY_CHARS = 8000
+
+function deriveTabLabelFromDetail(meta: Partial<AgentSessionMeta>): string {
+  const explicit = meta.tabLabel?.trim()
+  if (explicit) return explicit
+  const sub = meta.subagentName?.trim()
+  if (sub) return sub
+  if (meta.modelId && meta.modelId !== 'default') {
+    const formatted = formatAcpModelDisplay(meta.modelId)
+    const slashIdx = formatted.lastIndexOf('/')
+    const short = slashIdx >= 0 ? formatted.slice(slashIdx + 1) : formatted
+    if (short.trim()) return short.trim().slice(0, 32)
+  }
+  const rt = meta.runtimeId?.trim()
+  if (rt && rt !== 'builtin') return rt.slice(0, 32)
+  return 'Agent'
+}
+
+function escapeResumeContextTag(text: string): string {
+  return text.replace(/<\/previous_session_context>/gi, '&lt;/previous_session_context&gt;')
+}
+
+function buildSeedSummaryMessage(source: AgentSessionDetail): AgentSessionMessage | null {
+  const hasUntrusted = isSessionUntrustedTainted(source.messages)
+  const relevant = source.messages
+    .filter(
+      (m) =>
+        m.kind !== 'summary' &&
+        m.kind !== 'error' &&
+        (m.role === 'user' || m.role === 'assistant') &&
+        m.content.trim().length > 0
+    )
+    .slice(-6)
+  if (relevant.length === 0 && !hasUntrusted) return null
+  const lines = relevant.map(
+    (m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.trim().slice(0, 1500)}`
+  )
+  const priorSeedContent = hasUntrusted
+    ? source.messages
+        .find((m) => m.kind === 'summary' && m.seedMeta?.trustLevel === 'untrusted-trigger')
+        ?.content.trim()
+    : undefined
+  const rawJoined =
+    lines.length > 0
+      ? lines.join('\n\n')
+      : priorSeedContent ?? (hasUntrusted ? '[历史会话含来自外部不可信触发器的数据]' : '')
+  const joined = escapeResumeContextTag(rawJoined)
+  const content =
+    joined.length > MAX_SEED_SUMMARY_CHARS
+      ? `${joined.slice(0, MAX_SEED_SUMMARY_CHARS)}…`
+      : joined
+  if (!content) return null
+  return {
+    id: `sum-seed-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+    role: 'system',
+    kind: 'summary',
+    content,
+    summarizedThroughIndex: 0,
+    createdAt: Date.now(),
+    seedMeta: {
+      fromSessionId: source.id,
+      ...(hasUntrusted ? { trustLevel: 'untrusted-trigger' as const } : {}),
+      syncedToExternal: false,
+    },
+  }
 }
 
 function estimateMessageChars(msg: AgentSessionMessage): number {
@@ -220,6 +310,14 @@ export class AgentSessionStore {
       ...(detail.reasoningEffort ? { reasoningEffort: detail.reasoningEffort } : {}),
       ...(detail.modeId ? { modeId: detail.modeId } : {}),
       ...(detail.tags && detail.tags.length > 0 ? { tags: detail.tags } : {}),
+      ...(detail.groupId ? { groupId: detail.groupId } : {}),
+      ...(detail.groupTitle !== undefined ? { groupTitle: detail.groupTitle } : {}),
+      ...(!detail.tabArchived && detail.tabOrder !== undefined ? { tabOrder: detail.tabOrder } : {}),
+      ...(detail.tabLabel ? { tabLabel: detail.tabLabel } : {}),
+      ...(detail.tabArchived ? { tabArchived: true } : {}),
+      ...(detail.tabArchived && detail.tabArchivedAt !== undefined
+        ? { tabArchivedAt: detail.tabArchivedAt }
+        : {}),
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
       messageCount: detail.messages.filter((m) => m.kind !== 'summary' && m.kind !== 'error').length,
@@ -237,6 +335,130 @@ export class AgentSessionStore {
     if (pos >= 0) index[pos] = meta
     else index.push(meta)
     await this.writeIndex(index)
+  }
+
+  private async batchWriteDetailsUnlocked(
+    details: AgentSessionDetail[],
+    existingIndex?: AgentSessionMeta[]
+  ): Promise<void> {
+    const index = existingIndex ? [...existingIndex] : await this.readIndex()
+    const byId = new Map<string, AgentSessionMeta>()
+    for (const detail of details) {
+      const meta = this.extractMeta(detail)
+      detail.messageCount = meta.messageCount
+      detail.lastPreview = meta.lastPreview
+      await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+      byId.set(detail.id, meta)
+    }
+    const updatedIndex = index.map((item) => {
+      const next = byId.get(item.id)
+      if (next) {
+        byId.delete(item.id)
+        return next
+      }
+      return item
+    })
+    for (const added of byId.values()) {
+      updatedIndex.push(added)
+    }
+    await this.writeIndex(updatedIndex)
+  }
+
+  private compactActiveTabOrders(details: AgentSessionDetail[]): void {
+    const active = details
+      .filter((d) => !d.tabArchived)
+      .sort((a, b) => {
+        const ao = a.tabOrder ?? Number.MAX_SAFE_INTEGER
+        const bo = b.tabOrder ?? Number.MAX_SAFE_INTEGER
+        if (ao !== bo) return ao - bo
+        if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+        return a.id.localeCompare(b.id)
+      })
+    active.forEach((d, idx) => {
+      d.tabOrder = idx
+    })
+    for (const d of details) {
+      if (d.tabArchived) {
+        delete d.tabOrder
+      }
+    }
+  }
+
+  private buildGroupSummaryFromMetas(
+    groupId: string,
+    metas: AgentSessionMeta[]
+  ): AgentSessionGroupSummary | null {
+    if (metas.length === 0) return null
+    const activeTabs = metas
+      .filter((m) => !m.tabArchived)
+      .sort((a, b) => {
+        const ao = a.tabOrder ?? Number.MAX_SAFE_INTEGER
+        const bo = b.tabOrder ?? Number.MAX_SAFE_INTEGER
+        if (ao !== bo) return ao - bo
+        if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+        return a.id.localeCompare(b.id)
+      })
+    const archivedTabs = metas
+      .filter((m) => Boolean(m.tabArchived))
+      .sort((a, b) => (b.tabArchivedAt ?? b.updatedAt) - (a.tabArchivedAt ?? a.updatedAt))
+    const primary = activeTabs[0] ?? archivedTabs[0] ?? metas[0]
+    const updatedAt = Math.max(...metas.map((m) => m.updatedAt))
+    const archived = metas.every((m) => Boolean(m.archived))
+    const archivedAtCandidates = metas
+      .map((m) => m.archivedAt)
+      .filter((v): v is number => typeof v === 'number')
+    return {
+      groupId,
+      title: primary.groupTitle ?? primary.title,
+      ...(primary.workspaceId ? { workspaceId: primary.workspaceId } : {}),
+      pinned: metas.some((m) => m.pinned),
+      archived,
+      ...(archived && archivedAtCandidates.length > 0
+        ? { archivedAt: Math.max(...archivedAtCandidates) }
+        : {}),
+      updatedAt,
+      activeTabs,
+      archivedTabs,
+    }
+  }
+
+  private async resolveGroupMembersUnlocked(
+    targetId: string,
+    index: AgentSessionMeta[]
+  ): Promise<{ groupId: string | undefined; details: AgentSessionDetail[] }> {
+    const byGroup = index.filter((m) => m.groupId === targetId)
+    if (byGroup.length > 0) {
+      const details: AgentSessionDetail[] = []
+      for (const m of byGroup) {
+        const d = await this.getSession(m.id)
+        if (d) details.push(d)
+      }
+      return { groupId: targetId, details }
+    }
+    const singleMeta = index.find((m) => m.id === targetId)
+    if (!singleMeta) {
+      const direct = await this.getSession(targetId)
+      if (!direct) return { groupId: undefined, details: [] }
+      if (!direct.groupId) return { groupId: undefined, details: [direct] }
+      const siblings = index.filter((m) => m.groupId === direct.groupId && m.id !== direct.id)
+      const details: AgentSessionDetail[] = [direct]
+      for (const m of siblings) {
+        const d = await this.getSession(m.id)
+        if (d) details.push(d)
+      }
+      return { groupId: direct.groupId, details }
+    }
+    if (singleMeta.groupId) {
+      const groupMetas = index.filter((m) => m.groupId === singleMeta.groupId)
+      const details: AgentSessionDetail[] = []
+      for (const m of groupMetas) {
+        const d = await this.getSession(m.id)
+        if (d) details.push(d)
+      }
+      return { groupId: singleMeta.groupId, details }
+    }
+    const single = await this.getSession(singleMeta.id)
+    return { groupId: undefined, details: single ? [single] : [] }
   }
 
   async listSessions(): Promise<AgentSessionMeta[]> {
@@ -279,7 +501,7 @@ export class AgentSessionStore {
   }): Promise<AgentSessionDetail> {
     return this.enqueue(async () => {
       const now = Date.now()
-      const id = `ses-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+      const id = makeSessionId()
       const tags = opts?.tags
         ? Array.from(new Set(opts.tags.map((t) => t.trim()).filter(Boolean)))
         : undefined
@@ -325,12 +547,29 @@ export class AgentSessionStore {
       }
       detail.messages.push(entry)
       detail.updatedAt = Date.now()
-      if (
-        entry.role === 'user' &&
-        detail.title === '新对话' &&
-        entry.content.trim().length > 0
-      ) {
-        detail.title = makeTitleFromPrompt(entry.content)
+      if (entry.role === 'user' && entry.content.trim().length > 0) {
+        if (detail.groupId) {
+          const index = await this.readIndex()
+          const { details } = await this.resolveGroupMembersUnlocked(detail.groupId, index)
+          const allMembers = details.map((d) => (d.id === detail.id ? detail : d))
+          const currentGroupTitle = detail.groupTitle ?? detail.title
+          const anyNonDefaultGroupTitle = allMembers.some(
+            (m) => m.groupTitle !== undefined && !isDefaultSessionTitle(m.groupTitle)
+          )
+          if (isDefaultSessionTitle(currentGroupTitle) && !anyNonDefaultGroupTitle) {
+            const nextTitle = makeTitleFromPrompt(entry.content)
+            for (const m of allMembers) {
+              m.groupTitle = nextTitle
+              if (isDefaultSessionTitle(m.title)) {
+                m.title = nextTitle
+              }
+            }
+            await this.batchWriteDetailsUnlocked(allMembers, index)
+            return entry
+          }
+        } else if (isDefaultSessionTitle(detail.title)) {
+          detail.title = makeTitleFromPrompt(entry.content)
+        }
       }
       await this.writeSessionUnlocked(detail)
       return entry
@@ -370,42 +609,89 @@ export class AgentSessionStore {
 
   async renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return null
-      detail.title = title.trim() || detail.title
-      detail.updatedAt = Date.now()
-      await this.writeSessionUnlocked(detail)
-      return this.extractMeta(detail)
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(sessionId, index)
+      if (details.length === 0) return null
+      const clean = title.trim()
+      const now = Date.now()
+      if (groupId && !details.some((d) => d.sessionKind === 'router')) {
+        for (const d of details) {
+          const next = clean || d.groupTitle || d.title
+          d.groupTitle = next
+          d.title = next
+          d.updatedAt = now
+        }
+        await this.batchWriteDetailsUnlocked(details, index)
+        const target = details.find((d) => d.id === sessionId) ?? details[0]
+        return this.extractMeta(target)
+      }
+      const target = details[0]
+      target.title = clean || target.title
+      target.updatedAt = now
+      await this.writeSessionUnlocked(target)
+      return this.extractMeta(target)
     })
   }
 
   async pinSession(sessionId: string, pinned: boolean): Promise<AgentSessionMeta | null> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return null
-      detail.pinned = Boolean(pinned)
-      detail.updatedAt = Date.now()
-      await this.writeSessionUnlocked(detail)
-      return this.extractMeta(detail)
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(sessionId, index)
+      if (details.length === 0) return null
+      const now = Date.now()
+      if (groupId && !details.some((d) => d.sessionKind === 'router')) {
+        for (const d of details) {
+          d.pinned = Boolean(pinned)
+          d.updatedAt = now
+        }
+        await this.batchWriteDetailsUnlocked(details, index)
+        const target = details.find((d) => d.id === sessionId) ?? details[0]
+        return this.extractMeta(target)
+      }
+      const target = details[0]
+      target.pinned = Boolean(pinned)
+      target.updatedAt = now
+      await this.writeSessionUnlocked(target)
+      return this.extractMeta(target)
     })
   }
 
   async archiveSession(sessionId: string, archived: boolean): Promise<AgentSessionMeta | null> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return null
-      if (archived) {
-        detail.archived = true
-        detail.archivedAt = Date.now()
-        detail.pinned = false
-        delete detail.unread
-      } else {
-        delete detail.archived
-        delete detail.archivedAt
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(sessionId, index)
+      if (details.length === 0) return null
+      const now = Date.now()
+      if (groupId && !details.some((d) => d.sessionKind === 'router')) {
+        for (const d of details) {
+          if (archived) {
+            d.archived = true
+            d.archivedAt = now
+            d.pinned = false
+            delete d.unread
+          } else {
+            delete d.archived
+            delete d.archivedAt
+          }
+          d.updatedAt = now
+        }
+        await this.batchWriteDetailsUnlocked(details, index)
+        const target = details.find((d) => d.id === sessionId) ?? details[0]
+        return this.extractMeta(target)
       }
-      detail.updatedAt = Date.now()
-      await this.writeSessionUnlocked(detail)
-      return this.extractMeta(detail)
+      const target = details[0]
+      if (archived) {
+        target.archived = true
+        target.archivedAt = now
+        target.pinned = false
+        delete target.unread
+      } else {
+        delete target.archived
+        delete target.archivedAt
+      }
+      target.updatedAt = now
+      await this.writeSessionUnlocked(target)
+      return this.extractMeta(target)
     })
   }
 
@@ -414,16 +700,697 @@ export class AgentSessionStore {
     workspaceId: string | null
   ): Promise<AgentSessionMeta | null> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return null
-      if (workspaceId && workspaceId.trim()) {
-        detail.workspaceId = workspaceId.trim()
-      } else {
-        delete detail.workspaceId
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(sessionId, index)
+      if (details.length === 0) return null
+      const now = Date.now()
+      const cleanWs = workspaceId && workspaceId.trim() ? workspaceId.trim() : null
+      if (groupId && !details.some((d) => d.sessionKind === 'router')) {
+        for (const d of details) {
+          if (cleanWs) d.workspaceId = cleanWs
+          else delete d.workspaceId
+          d.updatedAt = now
+        }
+        await this.batchWriteDetailsUnlocked(details, index)
+        const target = details.find((d) => d.id === sessionId) ?? details[0]
+        return this.extractMeta(target)
       }
+      const target = details[0]
+      if (cleanWs) target.workspaceId = cleanWs
+      else delete target.workspaceId
+      target.updatedAt = now
+      await this.writeSessionUnlocked(target)
+      return this.extractMeta(target)
+    })
+  }
+
+  // ---- 多 Agent 会话组与页签管理（6 条原子不变量） ----
+
+  async getSessionGroupSummary(targetId: string): Promise<AgentSessionGroupSummary | null> {
+    const index = await this.readIndex()
+    const byGroup = index.filter((m) => m.groupId === targetId)
+    if (byGroup.length > 0) {
+      return this.buildGroupSummaryFromMetas(targetId, byGroup)
+    }
+    const single = index.find((m) => m.id === targetId)
+    if (!single) return null
+    if (single.groupId) {
+      const members = index.filter((m) => m.groupId === single.groupId)
+      return this.buildGroupSummaryFromMetas(single.groupId, members)
+    }
+    return this.buildGroupSummaryFromMetas(single.id, [single])
+  }
+
+  async getGroupMemberIds(targetId: string): Promise<string[]> {
+    const index = await this.readIndex()
+    const byGroup = index.filter((m) => m.groupId === targetId)
+    if (byGroup.length > 0) return byGroup.map((m) => m.id)
+    const single = index.find((m) => m.id === targetId)
+    if (!single) return []
+    if (single.groupId && single.sessionKind !== 'router') {
+      return index.filter((m) => m.groupId === single.groupId).map((m) => m.id)
+    }
+    return [single.id]
+  }
+
+  async renameSessionGroup(
+    targetId: string,
+    title: string
+  ): Promise<AgentSessionGroupSummary | null> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(targetId, index)
+      if (details.length === 0) return null
+      const clean = title.trim()
+      const now = Date.now()
+      const isGroup = Boolean(groupId) && !details.some((d) => d.sessionKind === 'router')
+      for (const d of details) {
+        const next = clean || d.groupTitle || d.title
+        if (isGroup) d.groupTitle = next
+        d.title = next
+        d.updatedAt = now
+      }
+      await this.batchWriteDetailsUnlocked(details, index)
+      return this.buildGroupSummaryFromMetas(
+        groupId ?? details[0].id,
+        details.map((d) => this.extractMeta(d))
+      )
+    })
+  }
+
+  async pinSessionGroup(
+    targetId: string,
+    pinned: boolean
+  ): Promise<AgentSessionGroupSummary | null> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(targetId, index)
+      if (details.length === 0) return null
+      const now = Date.now()
+      for (const d of details) {
+        d.pinned = Boolean(pinned)
+        d.updatedAt = now
+      }
+      await this.batchWriteDetailsUnlocked(details, index)
+      return this.buildGroupSummaryFromMetas(
+        groupId ?? details[0].id,
+        details.map((d) => this.extractMeta(d))
+      )
+    })
+  }
+
+  async moveSessionGroupToWorkspace(
+    targetId: string,
+    workspaceId: string | null
+  ): Promise<AgentSessionGroupSummary | null> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(targetId, index)
+      if (details.length === 0) return null
+      const now = Date.now()
+      const cleanWs = workspaceId && workspaceId.trim() ? workspaceId.trim() : null
+      for (const d of details) {
+        if (cleanWs) d.workspaceId = cleanWs
+        else delete d.workspaceId
+        d.updatedAt = now
+      }
+      await this.batchWriteDetailsUnlocked(details, index)
+      return this.buildGroupSummaryFromMetas(
+        groupId ?? details[0].id,
+        details.map((d) => this.extractMeta(d))
+      )
+    })
+  }
+
+  async archiveSessionGroup(
+    targetId: string,
+    archived: boolean
+  ): Promise<AgentSessionGroupSummary | null> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(targetId, index)
+      if (details.length === 0) return null
+      const now = Date.now()
+      for (const d of details) {
+        if (archived) {
+          d.archived = true
+          d.archivedAt = now
+          d.pinned = false
+          delete d.unread
+        } else {
+          delete d.archived
+          delete d.archivedAt
+        }
+        d.updatedAt = now
+      }
+      await this.batchWriteDetailsUnlocked(details, index)
+      return this.buildGroupSummaryFromMetas(
+        groupId ?? details[0].id,
+        details.map((d) => this.extractMeta(d))
+      )
+    })
+  }
+
+  async addAgentToSession(
+    targetId: string,
+    opts: AddAgentToSessionOptions
+  ): Promise<AddAgentToSessionResult> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const resolved = await this.resolveGroupMembersUnlocked(targetId, index)
+      if (resolved.details.length === 0) {
+        return { ok: false, errorCode: 'NOT_FOUND', error: `未找到会话或会话组: ${targetId}` }
+      }
+      if (resolved.details.some((d) => d.sessionKind === 'router')) {
+        return {
+          ok: false,
+          errorCode: 'ROUTER_SESSION_FORBIDDEN',
+          error: '路由自身会话不支持添加多 Agent 页签',
+        }
+      }
+
+      const activeMembers = resolved.details.filter((d) => !d.tabArchived)
+      if (activeMembers.length >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+        return {
+          ok: false,
+          errorCode: 'MAX_ACTIVE_TABS_REACHED',
+          error: `单会话活跃 Agent 页签已达上限（最多 ${MAX_ACTIVE_AGENTS_PER_SESSION} 个）`,
+        }
+      }
+      if (resolved.details.length >= MAX_TOTAL_AGENTS_PER_SESSION) {
+        return {
+          ok: false,
+          errorCode: 'MAX_TOTAL_TABS_REACHED',
+          error: `单会话 Agent 页签总数（含已归档）已达上限（最多 ${MAX_TOTAL_AGENTS_PER_SESSION} 个）`,
+        }
+      }
+
+      // 强制校验种子同组边界
+      let seedMessage: AgentSessionMessage | null = null
+      if (opts.seedFromSessionId?.trim()) {
+        const seedId = opts.seedFromSessionId.trim()
+        const seedSource = resolved.details.find((d) => d.id === seedId)
+        if (!seedSource) {
+          return {
+            ok: false,
+            errorCode: 'OUT_OF_SCOPE',
+            error: `seedFromSessionId (${seedId}) 不属于当前会话组，禁止跨组读取历史`,
+          }
+        }
+        seedMessage = buildSeedSummaryMessage(seedSource)
+      }
+
+      let validatedLabel: string | undefined
+      if (opts.tabLabel !== undefined && opts.tabLabel.trim().length > 0) {
+        const parsedLabel = SessionTabLabelSchema.safeParse(opts.tabLabel)
+        if (!parsedLabel.success) {
+          return {
+            ok: false,
+            errorCode: 'INVALID_INPUT',
+            error: parsedLabel.error.issues[0]?.message ?? '页签名称不合法',
+          }
+        }
+        validatedLabel = parsedLabel.data
+      }
+
+      const now = Date.now()
+      const groupId = resolved.groupId ?? makeGroupId()
+      const anchor = activeMembers[0] ?? resolved.details[0]
+      const groupTitle = anchor.groupTitle ?? anchor.title
+      const inheritedParentRouterId =
+        opts.parentRouterId?.trim() ||
+        resolved.details.find((d) => Boolean(d.parentRouterId))?.parentRouterId
+
+      // 懒升级单会话：回填原成员组信息、序号与默认标签
+      if (!resolved.groupId) {
+        for (const d of resolved.details) {
+          d.groupId = groupId
+          d.groupTitle = groupTitle
+          if (d.tabOrder === undefined && !d.tabArchived) d.tabOrder = 0
+          if (!d.tabLabel) d.tabLabel = deriveTabLabelFromDetail(d)
+        }
+      }
+
+      const runtimeId = opts.runtimeId?.trim() || 'builtin'
+      const providerKind = opts.providerKind ?? (runtimeId === 'builtin' ? 'llm' : 'acp')
+      const providerId =
+        opts.providerId?.trim() || (runtimeId !== 'builtin' ? runtimeId : undefined)
+      const tags = opts.tags
+        ? Array.from(new Set(opts.tags.map((t) => t.trim()).filter(Boolean)))
+        : undefined
+      const insertOrder =
+        opts.insertAtOrder !== undefined && Number.isFinite(opts.insertAtOrder)
+          ? Math.max(0, Math.min(activeMembers.length, Math.floor(opts.insertAtOrder)))
+          : activeMembers.length
+
+      const newSession: AgentSessionDetail = {
+        id: makeSessionId(),
+        title: groupTitle,
+        pinned: resolved.details.some((d) => d.pinned),
+        ...(anchor.archived ? { archived: true, archivedAt: anchor.archivedAt ?? now } : {}),
+        runtimeId,
+        ...(anchor.workspaceId ? { workspaceId: anchor.workspaceId } : {}),
+        sessionKind: 'worker',
+        ...(inheritedParentRouterId ? { parentRouterId: inheritedParentRouterId } : {}),
+        ...(opts.subagentId?.trim() ? { subagentId: opts.subagentId.trim() } : {}),
+        ...(opts.subagentName?.trim() ? { subagentName: opts.subagentName.trim() } : {}),
+        providerKind,
+        ...(providerId ? { providerId } : {}),
+        ...(opts.modelId?.trim() ? { modelId: opts.modelId.trim() } : {}),
+        ...(opts.reasoningEffort?.trim() && opts.reasoningEffort.trim() !== 'default'
+          ? { reasoningEffort: opts.reasoningEffort.trim() }
+          : {}),
+        ...(opts.modeId?.trim() ? { modeId: opts.modeId.trim() } : {}),
+        ...(tags && tags.length > 0 ? { tags } : {}),
+        groupId,
+        groupTitle,
+        tabOrder: insertOrder,
+        tabLabel:
+          validatedLabel ??
+          deriveTabLabelFromDetail({
+            subagentName: opts.subagentName,
+            modelId: opts.modelId,
+            runtimeId,
+          }),
+        createdAt: now,
+        updatedAt: now,
+        messageCount: 0,
+        messages: seedMessage ? [seedMessage] : [],
+        approvals: [],
+      }
+
+      // 将既有活跃成员插入点之后序号顺延后统一紧缩
+      const sortedActive = [...activeMembers].sort(
+        (a, b) => (a.tabOrder ?? 0) - (b.tabOrder ?? 0)
+      )
+      sortedActive.splice(insertOrder, 0, newSession)
+      sortedActive.forEach((d, idx) => {
+        d.tabOrder = idx
+      })
+      const allDetails = [...resolved.details, newSession]
+      this.compactActiveTabOrders(allDetails)
+      await this.batchWriteDetailsUnlocked(allDetails, index)
+
+      const tabs = sortedActive.map((d) => this.extractMeta(d))
+      return {
+        ok: true,
+        groupId,
+        session: newSession,
+        tabs,
+      }
+    })
+  }
+
+  async createSessionGroup(opts: CreateSessionGroupOptions): Promise<CreateSessionGroupResult> {
+    return this.enqueue(async () => {
+      if (!Array.isArray(opts.agents) || opts.agents.length === 0) {
+        return { ok: false, errorCode: 'INVALID_INPUT', error: '至少需要 1 个 Agent 配置' }
+      }
+      if (opts.agents.length > MAX_ACTIVE_AGENTS_PER_SESSION) {
+        return {
+          ok: false,
+          errorCode: 'MAX_ACTIVE_TABS_REACHED',
+          error: `单会话活跃 Agent 页签最多 ${MAX_ACTIVE_AGENTS_PER_SESSION} 个`,
+        }
+      }
+      const now = Date.now()
+      const groupId = makeGroupId()
+      const groupTitle = opts.title?.trim() || '新对话'
+      const workspaceId = opts.workspaceId?.trim() || undefined
+      const baseTags = opts.tags
+        ? Array.from(new Set(opts.tags.map((t) => t.trim()).filter(Boolean)))
+        : []
+      const details: AgentSessionDetail[] = []
+
+      for (let i = 0; i < opts.agents.length; i++) {
+        const spec = opts.agents[i]
+        let validatedLabel: string | undefined
+        if (spec.tabLabel !== undefined && spec.tabLabel.trim().length > 0) {
+          const parsedLabel = SessionTabLabelSchema.safeParse(spec.tabLabel)
+          if (!parsedLabel.success) {
+            return {
+              ok: false,
+              errorCode: 'INVALID_INPUT',
+              error: parsedLabel.error.issues[0]?.message ?? '页签名称不合法',
+            }
+          }
+          validatedLabel = parsedLabel.data
+        }
+        if (spec.seedFromSessionId?.trim()) {
+          const seedId = spec.seedFromSessionId.trim()
+          const seedSource = details.find((d) => d.id === seedId)
+          if (!seedSource) {
+            return {
+              ok: false,
+              errorCode: 'OUT_OF_SCOPE',
+              error: `seedFromSessionId (${seedId}) 不属于新建会话组，禁止跨组读取历史`,
+            }
+          }
+        }
+        const runtimeId = spec.runtimeId?.trim() || 'builtin'
+        const providerKind = spec.providerKind ?? (runtimeId === 'builtin' ? 'llm' : 'acp')
+        const providerId =
+          spec.providerId?.trim() || (runtimeId !== 'builtin' ? runtimeId : undefined)
+        const tags = Array.from(
+          new Set([
+            ...baseTags,
+            ...(spec.tags ?? []).map((t) => t.trim()).filter(Boolean),
+          ])
+        )
+        const parentRouterId = spec.parentRouterId?.trim() || opts.parentRouterId?.trim()
+        details.push({
+          id: makeSessionId(),
+          title: groupTitle,
+          pinned: false,
+          runtimeId,
+          ...(workspaceId ? { workspaceId } : {}),
+          sessionKind: 'worker',
+          ...(parentRouterId ? { parentRouterId } : {}),
+          ...(spec.subagentId?.trim() ? { subagentId: spec.subagentId.trim() } : {}),
+          ...(spec.subagentName?.trim() ? { subagentName: spec.subagentName.trim() } : {}),
+          providerKind,
+          ...(providerId ? { providerId } : {}),
+          ...(spec.modelId?.trim() ? { modelId: spec.modelId.trim() } : {}),
+          ...(spec.reasoningEffort?.trim() && spec.reasoningEffort.trim() !== 'default'
+            ? { reasoningEffort: spec.reasoningEffort.trim() }
+            : {}),
+          ...(spec.modeId?.trim() ? { modeId: spec.modeId.trim() } : {}),
+          ...(tags.length > 0 ? { tags } : {}),
+          groupId,
+          groupTitle,
+          tabOrder: i,
+          tabLabel:
+            validatedLabel ??
+            deriveTabLabelFromDetail({
+              subagentName: spec.subagentName,
+              modelId: spec.modelId,
+              runtimeId,
+            }),
+          createdAt: now + i,
+          updatedAt: now + i,
+          messageCount: 0,
+          messages: [],
+          approvals: [],
+        })
+      }
+
+      const index = await this.readIndex()
+      await this.batchWriteDetailsUnlocked(details, index)
+      const metas = details.map((d) => this.extractMeta(d))
+      const group = this.buildGroupSummaryFromMetas(groupId, metas)!
+      return { ok: true, groupId, group, sessions: details }
+    })
+  }
+
+  async updateSessionTab(
+    sessionId: string,
+    patch: { tabLabel: string }
+  ): Promise<AgentSessionMeta | null> {
+    const parsed = SessionTabLabelSchema.safeParse(patch.tabLabel)
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues[0]?.message ?? '页签名称不合法')
+    }
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail || detail.sessionKind === 'router') return null
+      detail.tabLabel = parsed.data
       detail.updatedAt = Date.now()
       await this.writeSessionUnlocked(detail)
       return this.extractMeta(detail)
+    })
+  }
+
+  async reorderSessionTabs(
+    targetId: string,
+    orderedSessionIds: string[]
+  ): Promise<AgentSessionMeta[]> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const { details } = await this.resolveGroupMembersUnlocked(targetId, index)
+      if (details.length === 0) {
+        throw new Error('NOT_FOUND: 未找到会话组')
+      }
+      if (details.some((d) => d.sessionKind === 'router')) {
+        throw new Error('ROUTER_SESSION_FORBIDDEN: 路由会话不支持重排页签')
+      }
+      const active = details.filter((d) => !d.tabArchived)
+      const uniqueInput = Array.from(new Set(orderedSessionIds))
+      const activeIds = new Set(active.map((d) => d.id))
+      if (
+        uniqueInput.length !== active.length ||
+        orderedSessionIds.length !== active.length ||
+        !uniqueInput.every((id) => activeIds.has(id))
+      ) {
+        throw new Error('INVALID_TAB_ORDER: 排序列表必须与组内全部活跃页签完全一致')
+      }
+      const byId = new Map(active.map((d) => [d.id, d]))
+      const ordered = uniqueInput.map((id, idx) => {
+        const d = byId.get(id)!
+        d.tabOrder = idx
+        return d
+      })
+      for (const d of details) {
+        if (d.tabArchived) delete d.tabOrder
+      }
+      await this.batchWriteDetailsUnlocked(details, index)
+      return ordered.map((d) => this.extractMeta(d))
+    })
+  }
+
+  async archiveAgentTab(sessionId: string): Promise<ArchiveAgentTabResult> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(sessionId, index)
+      const target = details.find((d) => d.id === sessionId)
+      if (!target) {
+        return { ok: false, errorCode: 'NOT_FOUND', error: `未找到页签会话: ${sessionId}` }
+      }
+      if (details.some((d) => d.sessionKind === 'router')) {
+        return {
+          ok: false,
+          errorCode: 'ROUTER_SESSION_FORBIDDEN',
+          error: '路由自身会话不支持页签级归档',
+        }
+      }
+      const activeSorted = details
+        .filter((d) => !d.tabArchived)
+        .sort((a, b) => {
+          const ao = a.tabOrder ?? Number.MAX_SAFE_INTEGER
+          const bo = b.tabOrder ?? Number.MAX_SAFE_INTEGER
+          if (ao !== bo) return ao - bo
+          return a.createdAt - b.createdAt
+        })
+      if (target.tabArchived) {
+        return {
+          ok: true,
+          groupId,
+          archivedSession: this.extractMeta(target),
+          nextActiveSessionId: activeSorted[0]?.id,
+        }
+      }
+      if (activeSorted.length <= 1) {
+        return {
+          ok: false,
+          errorCode: 'LAST_ACTIVE_TAB_FORBIDDEN',
+          error: '至少保留一个活跃页签',
+        }
+      }
+      const curIdx = activeSorted.findIndex((d) => d.id === sessionId)
+      const nextActiveSessionId =
+        activeSorted[curIdx + 1]?.id ?? activeSorted[curIdx - 1]?.id
+      const now = Date.now()
+      target.tabArchived = true
+      target.tabArchivedAt = now
+      delete target.tabOrder
+      delete target.unread
+      target.updatedAt = now
+      this.compactActiveTabOrders(details)
+      await this.batchWriteDetailsUnlocked(details, index)
+      return {
+        ok: true,
+        groupId,
+        archivedSession: this.extractMeta(target),
+        nextActiveSessionId,
+      }
+    })
+  }
+
+  async restoreAgentTab(sessionId: string): Promise<RestoreAgentTabResult> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const { groupId, details } = await this.resolveGroupMembersUnlocked(sessionId, index)
+      const target = details.find((d) => d.id === sessionId)
+      if (!target) {
+        return { ok: false, errorCode: 'NOT_FOUND', error: `未找到页签会话: ${sessionId}` }
+      }
+      if (details.some((d) => d.sessionKind === 'router')) {
+        return {
+          ok: false,
+          errorCode: 'ROUTER_SESSION_FORBIDDEN',
+          error: '路由自身会话不支持页签级恢复',
+        }
+      }
+      if (!target.tabArchived) {
+        return { ok: true, groupId, session: this.extractMeta(target) }
+      }
+      const activeCount = details.filter((d) => !d.tabArchived).length
+      if (activeCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+        return {
+          ok: false,
+          errorCode: 'MAX_ACTIVE_TABS_REACHED',
+          error: `单会话活跃 Agent 页签已达上限（最多 ${MAX_ACTIVE_AGENTS_PER_SESSION} 个）`,
+        }
+      }
+      delete target.tabArchived
+      delete target.tabArchivedAt
+      target.tabOrder = activeCount
+      target.updatedAt = Date.now()
+      this.compactActiveTabOrders(details)
+      await this.batchWriteDetailsUnlocked(details, index)
+      return { ok: true, groupId, session: this.extractMeta(target) }
+    })
+  }
+
+  async replaceAgentTab(sessionId: string): Promise<ReplaceAgentTabResult> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const { groupId: existingGroupId, details } = await this.resolveGroupMembersUnlocked(
+        sessionId,
+        index
+      )
+      const target = details.find((d) => d.id === sessionId)
+      if (!target) {
+        return { ok: false, errorCode: 'NOT_FOUND', error: `未找到页签会话: ${sessionId}` }
+      }
+      if (details.some((d) => d.sessionKind === 'router')) {
+        return {
+          ok: false,
+          errorCode: 'ROUTER_SESSION_FORBIDDEN',
+          error: '路由自身会话不支持页签替换',
+        }
+      }
+      if (details.length >= MAX_TOTAL_AGENTS_PER_SESSION) {
+        return {
+          ok: false,
+          errorCode: 'MAX_TOTAL_TABS_REACHED',
+          error: `单会话 Agent 页签总数（含已归档）已达上限（最多 ${MAX_TOTAL_AGENTS_PER_SESSION} 个）`,
+        }
+      }
+
+      const now = Date.now()
+      const groupId = existingGroupId ?? makeGroupId()
+      const groupTitle = target.groupTitle ?? target.title
+      if (!existingGroupId) {
+        for (const d of details) {
+          d.groupId = groupId
+          d.groupTitle = groupTitle
+          if (d.tabOrder === undefined && !d.tabArchived) d.tabOrder = 0
+          if (!d.tabLabel) d.tabLabel = deriveTabLabelFromDetail(d)
+        }
+      }
+
+      const activeSorted = details
+        .filter((d) => !d.tabArchived)
+        .sort((a, b) => (a.tabOrder ?? 0) - (b.tabOrder ?? 0))
+      const targetIdx = activeSorted.findIndex((d) => d.id === target.id)
+      const replaceOrder = targetIdx >= 0 ? targetIdx : activeSorted.length
+
+      const inheritedParentRouterId =
+        target.parentRouterId ||
+        details.find((d) => Boolean(d.parentRouterId))?.parentRouterId
+
+      const replacement: AgentSessionDetail = {
+        id: makeSessionId(),
+        title: groupTitle,
+        pinned: target.pinned,
+        ...(target.archived ? { archived: true, archivedAt: target.archivedAt ?? now } : {}),
+        runtimeId: target.runtimeId,
+        ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
+        sessionKind: 'worker',
+        ...(inheritedParentRouterId ? { parentRouterId: inheritedParentRouterId } : {}),
+        ...(target.subagentId ? { subagentId: target.subagentId } : {}),
+        ...(target.subagentName ? { subagentName: target.subagentName } : {}),
+        ...(target.providerKind ? { providerKind: target.providerKind } : {}),
+        ...(target.providerId ? { providerId: target.providerId } : {}),
+        ...(target.modelId ? { modelId: target.modelId } : {}),
+        ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+        ...(target.modeId ? { modeId: target.modeId } : {}),
+        ...(target.tags && target.tags.length > 0 ? { tags: [...target.tags] } : {}),
+        groupId,
+        groupTitle,
+        tabOrder: replaceOrder,
+        tabLabel: target.tabLabel ?? deriveTabLabelFromDetail(target),
+        createdAt: now,
+        updatedAt: now,
+        messageCount: 0,
+        messages: [],
+        approvals: [],
+      }
+
+      target.tabArchived = true
+      target.tabArchivedAt = now
+      delete target.tabOrder
+      delete target.unread
+      target.updatedAt = now
+
+      const nextActive = activeSorted.filter((d) => d.id !== target.id)
+      nextActive.splice(replaceOrder, 0, replacement)
+      nextActive.forEach((d, idx) => {
+        d.tabOrder = idx
+      })
+      const allDetails = [...details, replacement]
+      this.compactActiveTabOrders(allDetails)
+      await this.batchWriteDetailsUnlocked(allDetails, index)
+
+      return {
+        ok: true,
+        groupId,
+        session: replacement,
+        archivedSession: this.extractMeta(target),
+      }
+    })
+  }
+
+  async markSeedSyncedToExternal(sessionId: string, messageId: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return false
+      const msg = detail.messages.find((m) => m.id === messageId)
+      if (!msg?.seedMeta) return false
+      msg.seedMeta = { ...msg.seedMeta, syncedToExternal: true }
+      await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+      return true
+    })
+  }
+
+  async deleteSessionGroup(targetId: string): Promise<DeleteSessionGroupResult> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const byGroup = index.filter((m) => m.groupId === targetId)
+      let idsToDelete: string[] = []
+      let resolvedGroupId: string | undefined
+      if (byGroup.length > 0) {
+        resolvedGroupId = targetId
+        idsToDelete = byGroup.map((m) => m.id)
+      } else {
+        const single = index.find((m) => m.id === targetId)
+        if (!single) {
+          return { ok: false, deletedSessionIds: [], errorCode: 'NOT_FOUND', error: `未找到会话或会话组: ${targetId}` }
+        }
+        if (single.groupId && single.sessionKind !== 'router') {
+          resolvedGroupId = single.groupId
+          idsToDelete = index.filter((m) => m.groupId === single.groupId).map((m) => m.id)
+        } else {
+          idsToDelete = [single.id]
+        }
+      }
+      const deleteSet = new Set(idsToDelete)
+      for (const id of idsToDelete) {
+        await fsp.rm(this.sessionFile(id), { force: true }).catch(() => undefined)
+      }
+      const nextIndex = index.filter((m) => !deleteSet.has(m.id))
+      await this.writeIndex(nextIndex)
+      return { ok: true, groupId: resolvedGroupId, deletedSessionIds: idsToDelete }
     })
   }
 
@@ -684,8 +1651,18 @@ export class AgentSessionStore {
 
   async deleteSession(sessionId: string): Promise<boolean> {
     return this.enqueue(async () => {
-      const file = this.sessionFile(sessionId)
       const index = await this.readIndex()
+      const single = index.find((item) => item.id === sessionId)
+      if (single?.groupId && single.sessionKind !== 'router') {
+        const groupMembers = index.filter((item) => item.groupId === single.groupId)
+        const deleteSet = new Set(groupMembers.map((m) => m.id))
+        for (const id of deleteSet) {
+          await fsp.rm(this.sessionFile(id), { force: true }).catch(() => undefined)
+        }
+        await this.writeIndex(index.filter((item) => !deleteSet.has(item.id)))
+        return true
+      }
+      const file = this.sessionFile(sessionId)
       const next = index.filter((item) => item.id !== sessionId)
       const existed = next.length !== index.length
       await fsp.rm(file, { force: true }).catch(() => undefined)

@@ -1553,7 +1553,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       }
 
       const prefixParts: string[] = []
-      if (reopenedForTools && req.resumeContextSummary?.trim()) {
+      if ((isNewThread || reopenedForTools) && req.resumeContextSummary?.trim()) {
         prefixParts.push(
           `<previous_session_context>\n${req.resumeContextSummary.trim()}\n</previous_session_context>`
         )

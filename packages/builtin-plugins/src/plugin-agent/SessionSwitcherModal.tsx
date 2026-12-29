@@ -10,6 +10,7 @@ export interface SessionSwitcherModalProps {
   workspacesById: ReadonlyMap<string, AgentWorkspace>
   runningSessionIds: ReadonlySet<string>
   pendingApprovalSessionIds: ReadonlySet<string>
+  groupTabCountBySessionId?: ReadonlyMap<string, number>
   onHover: (index: number) => void
   onSelect: (sessionId: string) => void
   onCancel: () => void
@@ -32,6 +33,7 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
   workspacesById,
   runningSessionIds,
   pendingApprovalSessionIds,
+  groupTabCountBySessionId,
   onHover,
   onSelect,
   onCancel,
@@ -158,8 +160,16 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
                       className="font-medium truncate"
                       style={{ fontSize: 'var(--desk-fs-sm)', color: 'var(--desk-text-primary)' }}
                     >
-                      {ses.title || l('新对话', 'New Chat')}
+                      {ses.groupTitle || ses.title || l('新对话', 'New Chat')}
                     </span>
+                    {(() => {
+                      const tabCnt = groupTabCountBySessionId?.get(ses.id) ?? 1
+                      return tabCnt > 1 ? (
+                        <span className="desk-chip tabular-nums shrink-0" title={l('{count} 个 Agent 页签', '{count} Agent tabs', { count: tabCnt })}>
+                          {tabCnt}
+                        </span>
+                      ) : null
+                    })()}
                     {isActive && (
                       <span className="desk-chip desk-chip-accent shrink-0">{l('当前', 'Active')}</span>
                     )}

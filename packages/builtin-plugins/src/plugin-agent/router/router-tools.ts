@@ -1,9 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type {
-  RouterAgentConfig,
-  RouterSkillDetail,
-  RouterSkillMeta,
-  TriggerInstanceConfig,
+import {
+  SessionTabLabelSchema,
+  isSessionUntrustedTainted,
+  type RouterAgentConfig,
+  type RouterSkillDetail,
+  type RouterSkillMeta,
+  type TriggerInstanceConfig,
 } from '@superagent/shared'
 import type { AgentTool, AgentToolContext } from '@superagent/host-kernel'
 import type { ScopeGuard } from './scope-guard'
@@ -81,19 +83,24 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       const all = await deps.ctx.agent.listWorkspaces()
       const scoped = await deps.scopeGuard.filterWorkspacesInScope(r.router, all)
       const sessions = await deps.ctx.agent.listSessions()
-      return scoped.map((ws) => ({
-        ...ws,
-        sessionCount: sessions.filter(
-          (s) => !s.archived && s.workspaceId === ws.id && s.sessionKind !== 'router'
-        ).length,
-        activeCount: sessions.filter(
+      return scoped.map((ws) => {
+        const wsActive = sessions.filter(
           (s) =>
             !s.archived &&
+            !s.tabArchived &&
             s.workspaceId === ws.id &&
-            s.sessionKind !== 'router' &&
-            deps.ctx.agent.getSessionRunStatus(s.id).status !== 'idle'
-        ).length,
-      }))
+            s.sessionKind !== 'router'
+        )
+        const groupCount = new Set(wsActive.map((s) => s.groupId ?? s.id)).size
+        return {
+          ...ws,
+          sessionCount: wsActive.length,
+          groupCount,
+          activeCount: wsActive.filter(
+            (s) => deps.ctx.agent.getSessionRunStatus(s.id).status !== 'idle'
+          ).length,
+        }
+      })
     },
   })
 
@@ -114,7 +121,11 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
       if (!wsCheck.ok) return wsCheck
       const sessions = (await deps.ctx.agent.listSessions()).filter(
-        (s) => !s.archived && s.workspaceId === input.workspaceId && s.sessionKind !== 'router'
+        (s) =>
+          !s.archived &&
+          !s.tabArchived &&
+          s.workspaceId === input.workspaceId &&
+          s.sessionKind !== 'router'
       )
       const approvals = deps.ctx.agent
         .listPendingApprovals()
@@ -123,6 +134,9 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
         workspace: wsCheck.value,
         sessions: sessions.map((s) => ({
           ...s,
+          ...(s.groupId ? { groupId: s.groupId } : {}),
+          ...(s.tabOrder !== undefined ? { tabOrder: s.tabOrder } : {}),
+          ...(s.tabLabel ? { tabLabel: s.tabLabel } : {}),
           runStatus: deps.ctx.agent.getSessionRunStatus(s.id),
         })),
         pendingApprovalCount: approvals.length,
@@ -389,20 +403,112 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     },
   })
 
-  // ---- Session Tools (6) ----
+  // ---- Session Tools (12) ----
 
-  add<{ workspaceId?: string; status?: 'running' | 'waiting-approval' | 'idle'; limit?: number }>({
+  async function resolveValidatedSubagent(requestedIdRaw: string) {
+    const subagents = await resolveConfiguredSubagents()
+    const enabledSubagents = subagents.filter((s) => s.enabled)
+    const availableSubagents = subagents.map((s) => ({
+      id: s.id,
+      name: s.name,
+      description: s.description,
+      providerKind: s.providerKind,
+      providerId: s.providerId,
+      modelId: s.modelId,
+      reasoningEffort: s.reasoningEffort,
+      enabled: s.enabled,
+      available: s.available,
+      ...(s.unavailableReason ? { unavailableReason: s.unavailableReason } : {}),
+    }))
+
+    if (enabledSubagents.length === 0) {
+      return {
+        ok: false as const,
+        code: 'NO_SUBAGENTS_CONFIGURED',
+        message:
+          '尚未在「设置 → 智能体 → 子智能体设置」中配置任何已启用的子智能体，无法创建子会话，请先通知用户在设置页添加。',
+        availableSubagents,
+      }
+    }
+
+    const requestedId = String(requestedIdRaw ?? '').trim()
+    if (!requestedId) {
+      return {
+        ok: false as const,
+        code: 'SUBAGENT_REQUIRED',
+        message: '创建子会话必须指定已配置的 subagentId。',
+        availableSubagents,
+      }
+    }
+
+    const matched = subagents.find((s) => s.id === requestedId)
+    if (!matched) {
+      return {
+        ok: false as const,
+        code: 'SUBAGENT_NOT_FOUND',
+        message: `未找到子智能体: ${requestedId}。仅允许从「设置 → 智能体 → 子智能体设置」中选择。`,
+        availableSubagents,
+      }
+    }
+
+    if (!matched.enabled) {
+      return {
+        ok: false as const,
+        code: 'SUBAGENT_DISABLED',
+        message: `子智能体「${matched.name}」(${matched.id}) 已停用，请改选其他已启用的子智能体或通知用户开启。`,
+        availableSubagents,
+      }
+    }
+
+    if (!matched.available) {
+      return {
+        ok: false as const,
+        code: 'SUBAGENT_UNAVAILABLE',
+        message: `子智能体「${matched.name}」(${matched.id}) 当前不可用：${matched.unavailableReason || '关联提供商或运行时不可用'}`,
+        availableSubagents,
+      }
+    }
+
+    return { ok: true as const, subagent: matched }
+  }
+
+  function normalizeTabOpResult<T extends { ok: boolean; errorCode?: string; error?: string }>(
+    res: T
+  ): T | (T & { code: string; message: string }) {
+    if (res.ok) return res
+    return {
+      ...res,
+      code: res.errorCode ?? 'ERROR',
+      message: res.error ?? '操作失败',
+    }
+  }
+
+  function escapePeerAttr(raw: string): string {
+    return raw.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  }
+
+  add<{
+    workspaceId?: string
+    status?: 'running' | 'waiting-approval' | 'idle'
+    limit?: number
+    groupId?: string
+    groupByGroup?: boolean
+    includeArchivedTabs?: boolean
+  }>({
     name: 'router.session.list',
     source: 'builtin',
     visibility: 'router',
     risk: 'read',
-    description: '列出当前路由范围内的普通工作区会话（自动过滤路由自身会话）',
+    description: '列出当前路由范围内的普通工作区会话（默认过滤已归档页签与路由自身会话；支持按 groupId 过滤或 groupByGroup 折叠）',
     inputSchema: {
       type: 'object',
       properties: {
         workspaceId: { type: 'string' },
         status: { type: 'string', enum: ['running', 'waiting-approval', 'idle'] },
         limit: { type: 'number' },
+        groupId: { type: 'string' },
+        groupByGroup: { type: 'boolean' },
+        includeArchivedTabs: { type: 'boolean' },
       },
     },
     execute: async (input, toolCtx) => {
@@ -412,24 +518,78 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
         const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
         if (!wsCheck.ok) return wsCheck
       }
+      let groupMemberIds: Set<string> | null = null
+      if (input.groupId) {
+        const grpCheck = await deps.scopeGuard.assertGroupInScope(r.router, input.groupId)
+        if (!grpCheck.ok) return grpCheck
+        groupMemberIds = new Set(grpCheck.value.map((m) => m.id))
+      }
       const allWs = await deps.ctx.agent.listWorkspaces()
       const allowedWsIds = new Set(
         (await deps.scopeGuard.filterWorkspacesInScope(r.router, allWs)).map((w) => w.id)
       )
       const sessions = await deps.ctx.agent.listSessions()
+      const countsByGroup = new Map<string, { active: number; archived: number }>()
+      for (const s of sessions) {
+        if (s.archived || s.sessionKind === 'router') continue
+        const gid = s.groupId ?? s.id
+        const cur = countsByGroup.get(gid) ?? { active: 0, archived: 0 }
+        if (s.tabArchived) cur.archived += 1
+        else cur.active += 1
+        countsByGroup.set(gid, cur)
+      }
       const filtered = sessions
         .filter((s) => {
           if (s.archived || s.sessionKind === 'router') return false
+          if (!input.includeArchivedTabs && s.tabArchived) return false
+          if (groupMemberIds && !groupMemberIds.has(s.id)) return false
           if (input.workspaceId && s.workspaceId !== input.workspaceId) return false
           if (s.workspaceId) return allowedWsIds.has(s.workspaceId)
           return r.router.scope.mode === 'all' || r.router.scope.includeUngrouped === true
         })
-        .map((s) => ({
-          ...s,
-          runStatus: deps.ctx.agent.getSessionRunStatus(s.id),
-        }))
+        .map((s) => {
+          const cnt = countsByGroup.get(s.groupId ?? s.id) ?? { active: 1, archived: 0 }
+          return {
+            ...s,
+            activeTabCount: cnt.active,
+            archivedTabCount: cnt.archived,
+            runStatus: deps.ctx.agent.getSessionRunStatus(s.id),
+          }
+        })
         .filter((s) => !input.status || s.runStatus.status === input.status)
       const limit = input.limit && input.limit > 0 ? Math.min(200, input.limit) : 50
+      if (input.groupByGroup) {
+        const grouped = new Map<
+          string,
+          {
+            groupId: string
+            title: string
+            workspaceId?: string
+            pinned: boolean
+            activeTabCount: number
+            archivedTabCount: number
+            tabs: typeof filtered
+          }
+        >()
+        for (const s of filtered) {
+          const gid = s.groupId ?? s.id
+          let bucket = grouped.get(gid)
+          if (!bucket) {
+            bucket = {
+              groupId: gid,
+              title: s.groupTitle ?? s.title,
+              ...(s.workspaceId ? { workspaceId: s.workspaceId } : {}),
+              pinned: s.pinned,
+              activeTabCount: s.activeTabCount,
+              archivedTabCount: s.archivedTabCount,
+              tabs: [],
+            }
+            grouped.set(gid, bucket)
+          }
+          bucket.tabs.push(s)
+        }
+        return { groups: Array.from(grouped.values()).slice(0, limit) }
+      }
       return filtered.slice(0, limit)
     },
   })
@@ -439,7 +599,7 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     source: 'builtin',
     visibility: 'router',
     risk: 'read',
-    description: '读取范围内普通会话的近期消息摘要或详情',
+    description: '读取范围内普通会话的近期消息摘要或详情（含同组 siblingTabs 索引）',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
@@ -456,6 +616,20 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       if (!sesCheck.ok) return sesCheck
       const detail = await deps.ctx.agent.getSession(input.sessionId)
       if (!detail) return { ok: false, code: 'NOT_FOUND', message: '会话不存在' }
+      const groupSummary = detail.groupId
+        ? await deps.ctx.agent.getSessionGroupSummary(detail.groupId).catch(() => null)
+        : null
+      const siblingTabs = (groupSummary?.activeTabs ?? [])
+        .filter((t) => t.id !== detail.id)
+        .map((t) => ({
+          sessionId: t.id,
+          tabOrder: t.tabOrder,
+          tabLabel: t.tabLabel,
+          subagentId: t.subagentId,
+          runtimeId: t.runtimeId,
+          modelId: t.modelId,
+          runStatus: deps.ctx.agent.getSessionRunStatus(t.id),
+        }))
       const limit = Math.max(1, Math.min(50, input.limit ?? 10))
       const recent = detail.messages
         .filter((m) => m.kind !== 'summary' && m.role !== 'tool')
@@ -473,6 +647,13 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
           title: detail.title,
           workspaceId: detail.workspaceId,
           runtimeId: detail.runtimeId,
+          ...(detail.groupId ? { groupId: detail.groupId } : {}),
+          ...(detail.groupTitle !== undefined ? { groupTitle: detail.groupTitle } : {}),
+          ...(detail.tabOrder !== undefined ? { tabOrder: detail.tabOrder } : {}),
+          ...(detail.tabLabel ? { tabLabel: detail.tabLabel } : {}),
+          ...(detail.tabArchived ? { tabArchived: true } : {}),
+          siblingTabs,
+          archivedTabCount: groupSummary?.archivedTabs.length ?? 0,
           ...(detail.subagentId ? { subagentId: detail.subagentId } : {}),
           ...(detail.subagentName ? { subagentName: detail.subagentName } : {}),
           ...(detail.providerKind ? { providerKind: detail.providerKind } : {}),
@@ -487,13 +668,21 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     },
   })
 
-  add<{ subagentId: string; workspaceId?: string; title?: string; tags?: string[] }>({
+  add<{
+    subagentId: string
+    workspaceId?: string
+    title?: string
+    tags?: string[]
+    groupId?: string
+    tabLabel?: string
+    seedFromSessionId?: string
+  }>({
     name: 'router.session.create',
     source: 'builtin',
     visibility: 'router',
     risk: 'mutate',
     description:
-      '在范围内工作区新建普通工作区会话。必须传入已在「设置 → 智能体 → 子智能体设置」中配置并启用的 subagentId，不可自行指定其他运行时或模型。',
+      '在范围内工作区新建普通工作区会话（传 groupId 时复用 add_agent 在目标组内追加页签）。必须传入已在「设置 → 智能体 → 子智能体设置」中配置并启用的 subagentId。',
     inputSchema: {
       type: 'object',
       required: ['subagentId'],
@@ -505,11 +694,38 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
         workspaceId: { type: 'string' },
         title: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
+        groupId: { type: 'string' },
+        tabLabel: { type: 'string' },
+        seedFromSessionId: { type: 'string' },
       },
     },
     execute: async (input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
+      const subRes = await resolveValidatedSubagent(input.subagentId)
+      if (!subRes.ok) return subRes
+      const matched = subRes.subagent
+
+      if (input.groupId?.trim()) {
+        const grpCheck = await deps.scopeGuard.assertGroupInScope(r.router, input.groupId.trim())
+        if (!grpCheck.ok) return grpCheck
+        return normalizeTabOpResult(
+          await deps.ctx.agent.addAgentToSession(input.groupId.trim(), {
+            runtimeId: matched.runtimeId,
+            providerKind: matched.providerKind,
+            providerId: matched.providerId,
+            modelId: matched.modelId,
+            ...(matched.reasoningEffort ? { reasoningEffort: matched.reasoningEffort } : {}),
+            subagentId: matched.id,
+            subagentName: matched.name,
+            parentRouterId: r.router.id,
+            ...(input.tabLabel ? { tabLabel: input.tabLabel } : {}),
+            ...(input.seedFromSessionId ? { seedFromSessionId: input.seedFromSessionId } : {}),
+            ...(input.tags ? { tags: input.tags } : {}),
+          })
+        )
+      }
+
       if (input.workspaceId) {
         const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
         if (!wsCheck.ok) return wsCheck
@@ -518,69 +734,6 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
           ok: false,
           code: 'OUT_OF_SCOPE',
           message: '当前路由无权创建未分组会话，请指定范围内 workspaceId',
-        }
-      }
-
-      const subagents = await resolveConfiguredSubagents()
-      const enabledSubagents = subagents.filter((s) => s.enabled)
-      const availableSubagents = subagents.map((s) => ({
-        id: s.id,
-        name: s.name,
-        description: s.description,
-        providerKind: s.providerKind,
-        providerId: s.providerId,
-        modelId: s.modelId,
-        reasoningEffort: s.reasoningEffort,
-        enabled: s.enabled,
-        available: s.available,
-        ...(s.unavailableReason ? { unavailableReason: s.unavailableReason } : {}),
-      }))
-
-      if (enabledSubagents.length === 0) {
-        return {
-          ok: false,
-          code: 'NO_SUBAGENTS_CONFIGURED',
-          message:
-            '尚未在「设置 → 智能体 → 子智能体设置」中配置任何已启用的子智能体，无法创建子会话，请先通知用户在设置页添加。',
-          availableSubagents,
-        }
-      }
-
-      const requestedId = String(input.subagentId ?? '').trim()
-      if (!requestedId) {
-        return {
-          ok: false,
-          code: 'SUBAGENT_REQUIRED',
-          message: '创建子会话必须指定已配置的 subagentId。',
-          availableSubagents,
-        }
-      }
-
-      const matched = subagents.find((s) => s.id === requestedId)
-      if (!matched) {
-        return {
-          ok: false,
-          code: 'SUBAGENT_NOT_FOUND',
-          message: `未找到子智能体: ${requestedId}。仅允许从「设置 → 智能体 → 子智能体设置」中选择。`,
-          availableSubagents,
-        }
-      }
-
-      if (!matched.enabled) {
-        return {
-          ok: false,
-          code: 'SUBAGENT_DISABLED',
-          message: `子智能体「${matched.name}」(${matched.id}) 已停用，请改选其他已启用的子智能体或通知用户开启。`,
-          availableSubagents,
-        }
-      }
-
-      if (!matched.available) {
-        return {
-          ok: false,
-          code: 'SUBAGENT_UNAVAILABLE',
-          message: `子智能体「${matched.name}」(${matched.id}) 当前不可用：${matched.unavailableReason || '关联提供商或运行时不可用'}`,
-          availableSubagents,
         }
       }
 
@@ -605,6 +758,9 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
   add<{
     sessionId: string
     title?: string
+    groupTitle?: string
+    tabLabel?: string
+    tabOrder?: number
     pinned?: boolean
     unread?: boolean
     workspaceId?: string | null
@@ -613,13 +769,16 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     source: 'builtin',
     visibility: 'router',
     risk: 'mutate',
-    description: '重命名、置顶、标未读或跨范围内工作区移动普通会话（禁止操作路由会话）',
+    description: '重命名、置顶、标未读、调整页签标签/顺序或跨范围内工作区移动普通会话（禁止操作路由会话）',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
         title: { type: 'string' },
+        groupTitle: { type: 'string' },
+        tabLabel: { type: 'string' },
+        tabOrder: { type: 'number' },
         pinned: { type: 'boolean' },
         unread: { type: 'boolean' },
         workspaceId: { type: 'string' },
@@ -643,7 +802,30 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
         }
         await deps.ctx.agent.moveSessionToWorkspace(input.sessionId, input.workspaceId || null)
       }
-      if (input.title !== undefined) await deps.ctx.agent.renameSession(input.sessionId, input.title)
+      const nextGroupTitle = input.groupTitle ?? input.title
+      if (nextGroupTitle !== undefined) {
+        await deps.ctx.agent.renameSession(input.sessionId, nextGroupTitle)
+      }
+      if (input.tabLabel !== undefined) {
+        const parsedLabel = SessionTabLabelSchema.safeParse(input.tabLabel)
+        if (!parsedLabel.success) {
+          return {
+            ok: false,
+            code: 'INVALID_INPUT',
+            message: parsedLabel.error.issues[0]?.message ?? '页签名称不合法',
+          }
+        }
+        await deps.ctx.agent.updateSessionTab(input.sessionId, { tabLabel: parsedLabel.data })
+      }
+      if (input.tabOrder !== undefined && Number.isFinite(input.tabOrder)) {
+        const grp = await deps.ctx.agent.getSessionGroupSummary(input.sessionId)
+        if (grp && grp.activeTabs.some((t) => t.id === input.sessionId)) {
+          const without = grp.activeTabs.filter((t) => t.id !== input.sessionId).map((t) => t.id)
+          const idx = Math.max(0, Math.min(without.length, Math.floor(input.tabOrder)))
+          without.splice(idx, 0, input.sessionId)
+          await deps.ctx.agent.reorderSessionTabs(grp.groupId, without)
+        }
+      }
       if (input.pinned !== undefined) await deps.ctx.agent.pinSession(input.sessionId, input.pinned)
       if (input.unread !== undefined) {
         await deps.ctx.agent.setSessionUnread(input.sessionId, input.unread)
@@ -678,12 +860,250 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     },
   })
 
-  add<{ sessionId: string }>({
+  add<{ sessionId?: string; groupId?: string }>({
     name: 'router.session.delete',
     source: 'builtin',
     visibility: 'router',
     risk: 'dangerous',
-    description: '删除指定普通会话（危险操作，始终需要人工审批）',
+    description: '物理删除整个会话（整组含全部活跃与已归档页签；危险操作，始终需要人工审批。仅隐藏单个页签请改用 router.session.archive_agent）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        groupId: { type: 'string' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const targetId = input.groupId?.trim() || input.sessionId?.trim() || ''
+      if (!targetId) {
+        return { ok: false, code: 'INVALID_INPUT', message: '必须提供 sessionId 或 groupId' }
+      }
+      const grpCheck = await deps.scopeGuard.assertGroupInScope(r.router, targetId)
+      if (!grpCheck.ok) return grpCheck
+      const res = await deps.ctx.agent.deleteSessionGroup(targetId)
+      return { ...normalizeTabOpResult(res), sessionId: input.sessionId ?? targetId }
+    },
+  })
+
+  // ---- Multi-Agent Session Group Tools (6) ----
+
+  add<{
+    title?: string
+    workspaceId?: string
+    tags?: string[]
+    agents: Array<{ subagentId: string; tabLabel?: string }>
+  }>({
+    name: 'router.session.create_group',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'mutate',
+    description: '原子创建包含 1..12 个已配置子智能体页签的多 Agent 会话组',
+    inputSchema: {
+      type: 'object',
+      required: ['agents'],
+      properties: {
+        title: { type: 'string' },
+        workspaceId: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        agents: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 12,
+          items: {
+            type: 'object',
+            required: ['subagentId'],
+            properties: {
+              subagentId: { type: 'string' },
+              tabLabel: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      if (input.workspaceId) {
+        const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
+        if (!wsCheck.ok) return wsCheck
+      } else if (r.router.scope.mode !== 'all' && !r.router.scope.includeUngrouped) {
+        return {
+          ok: false,
+          code: 'OUT_OF_SCOPE',
+          message: '当前路由无权创建未分组会话组，请指定范围内 workspaceId',
+        }
+      }
+      if (!Array.isArray(input.agents) || input.agents.length === 0) {
+        return { ok: false, code: 'INVALID_INPUT', message: 'agents 至少包含 1 项' }
+      }
+      if (input.agents.length > 12) {
+        return { ok: false, code: 'MAX_ACTIVE_TABS_REACHED', message: '单会话活跃页签最多 12 个' }
+      }
+      const specs = []
+      for (const item of input.agents) {
+        const subRes = await resolveValidatedSubagent(item.subagentId)
+        if (!subRes.ok) return subRes
+        const m = subRes.subagent
+        specs.push({
+          runtimeId: m.runtimeId,
+          providerKind: m.providerKind,
+          providerId: m.providerId,
+          modelId: m.modelId,
+          ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
+          subagentId: m.id,
+          subagentName: m.name,
+          parentRouterId: r.router.id,
+          ...(item.tabLabel ? { tabLabel: item.tabLabel } : {}),
+        })
+      }
+      const created = await deps.ctx.agent.createSessionGroup({
+        title: input.title,
+        workspaceId: input.workspaceId,
+        tags: input.tags,
+        parentRouterId: r.router.id,
+        agents: specs,
+      })
+      if (!created.ok || !created.group) return normalizeTabOpResult(created)
+      return {
+        ok: true,
+        groupId: created.groupId,
+        title: created.group.title,
+        workspaceId: created.group.workspaceId,
+        tabs: created.group.activeTabs,
+      }
+    },
+  })
+
+  add<{
+    targetId: string
+    subagentId: string
+    tabLabel?: string
+    seedFromSessionId?: string
+  }>({
+    name: 'router.session.add_agent',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'mutate',
+    description: '向已有普通会话（传 sessionId 或 groupId）追加新的已配置子智能体页签；单会话自动懒升级为组',
+    inputSchema: {
+      type: 'object',
+      required: ['targetId', 'subagentId'],
+      properties: {
+        targetId: { type: 'string' },
+        subagentId: { type: 'string' },
+        tabLabel: { type: 'string' },
+        seedFromSessionId: { type: 'string' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const grpCheck = await deps.scopeGuard.assertGroupInScope(r.router, input.targetId)
+      if (!grpCheck.ok) return grpCheck
+      const subRes = await resolveValidatedSubagent(input.subagentId)
+      if (!subRes.ok) return subRes
+      const m = subRes.subagent
+      return normalizeTabOpResult(
+        await deps.ctx.agent.addAgentToSession(input.targetId, {
+          runtimeId: m.runtimeId,
+          providerKind: m.providerKind,
+          providerId: m.providerId,
+          modelId: m.modelId,
+          ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
+          subagentId: m.id,
+          subagentName: m.name,
+          parentRouterId: r.router.id,
+          ...(input.tabLabel ? { tabLabel: input.tabLabel } : {}),
+          ...(input.seedFromSessionId ? { seedFromSessionId: input.seedFromSessionId } : {}),
+        })
+      )
+    },
+  })
+
+  add<{ targetId: string; includeArchivedTabs?: boolean }>({
+    name: 'router.session.list_agents',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'read',
+    description: '列出指定会话组的全部活跃 Agent 页签（可选含已归档页签）及各自运行态与待审批数',
+    inputSchema: {
+      type: 'object',
+      required: ['targetId'],
+      properties: {
+        targetId: { type: 'string' },
+        includeArchivedTabs: { type: 'boolean' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const grpCheck = await deps.scopeGuard.assertGroupInScope(r.router, input.targetId)
+      if (!grpCheck.ok) return grpCheck
+      const summary = await deps.ctx.agent.getSessionGroupSummary(input.targetId)
+      if (!summary) return { ok: false, code: 'NOT_FOUND', message: '未找到会话组' }
+      const approvals = deps.ctx.agent.listPendingApprovals()
+      const formatTab = (t: (typeof summary.activeTabs)[number]) => ({
+        sessionId: t.id,
+        tabOrder: t.tabOrder,
+        tabLabel: t.tabLabel,
+        subagentId: t.subagentId,
+        subagentName: t.subagentName,
+        runtimeId: t.runtimeId,
+        modelId: t.modelId,
+        runStatus: deps.ctx.agent.getSessionRunStatus(t.id),
+        messageCount: t.messageCount,
+        pendingApprovalCount: approvals.filter((a) => a.sessionId === t.id).length,
+        lastPreview: t.lastPreview,
+        ...(t.tabArchived ? { tabArchived: true, tabArchivedAt: t.tabArchivedAt } : {}),
+      })
+      return {
+        ok: true,
+        groupId: summary.groupId,
+        title: summary.title,
+        workspaceId: summary.workspaceId,
+        pinned: summary.pinned,
+        archived: summary.archived,
+        activeTabs: summary.activeTabs.map(formatTab),
+        ...(input.includeArchivedTabs
+          ? { archivedTabs: summary.archivedTabs.map(formatTab) }
+          : {}),
+      }
+    },
+  })
+
+  add<{ sessionId: string; forceCancel?: boolean }>({
+    name: 'router.session.archive_agent',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'mutate',
+    description: '归档单个 Agent 页签（保留历史、可恢复；禁止归档路由会话与最后 1 个活跃页签）',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        forceCancel: { type: 'boolean' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const sesCheck = await deps.scopeGuard.assertSessionInScope(r.router, input.sessionId)
+      if (!sesCheck.ok) return sesCheck
+      return normalizeTabOpResult(
+        await deps.ctx.agent.archiveAgentTab(input.sessionId, { forceCancel: input.forceCancel })
+      )
+    },
+  })
+
+  add<{ sessionId: string }>({
+    name: 'router.session.restore_agent',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'mutate',
+    description: '恢复已归档的 Agent 页签至所属会话组的活跃页签栏',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
@@ -694,15 +1114,147 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       if (!r.ok) return r
       const sesCheck = await deps.scopeGuard.assertSessionInScope(r.router, input.sessionId)
       if (!sesCheck.ok) return sesCheck
-      const ok = await deps.ctx.agent.deleteSession(input.sessionId)
-      return { ok, sessionId: input.sessionId }
+      return normalizeTabOpResult(await deps.ctx.agent.restoreAgentTab(input.sessionId))
+    },
+  })
+
+  add<{
+    fromSessionId: string
+    toSessionId: string
+    instruction: string
+    includeLastTurns?: number
+    mode?: 'sync-ask' | 'async-send'
+    busyPolicy?: 'queue' | 'reject' | 'interrupt'
+    onApproval?: 'return-pending' | 'wait'
+    waitTimeoutMs?: number
+  }>({
+    name: 'router.session.relay',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'mutate',
+    timeoutMs: COMM_LONG_TIMEOUT_MS,
+    description:
+      '从源页签提取最近 1–5 轮文本摘要（允许同作用域已归档源只读提取），安全包裹后交接给目标活跃页签执行；强制保持 untrusted-trigger 污点不洗白',
+    inputSchema: {
+      type: 'object',
+      required: ['fromSessionId', 'toSessionId', 'instruction'],
+      properties: {
+        fromSessionId: { type: 'string' },
+        toSessionId: { type: 'string' },
+        instruction: { type: 'string' },
+        includeLastTurns: { type: 'number' },
+        mode: { type: 'string', enum: ['sync-ask', 'async-send'] },
+        busyPolicy: { type: 'string', enum: ['queue', 'reject', 'interrupt'] },
+        onApproval: { type: 'string', enum: ['return-pending', 'wait'] },
+        waitTimeoutMs: { type: 'number' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const fromId = input.fromSessionId?.trim()
+      const toId = input.toSessionId?.trim()
+      if (!fromId || !toId) {
+        return { ok: false, code: 'INVALID_INPUT', message: 'fromSessionId 与 toSessionId 必填' }
+      }
+      if (fromId === toId) {
+        return { ok: false, code: 'SELF_RELAY_FORBIDDEN', message: '禁止向自身会话中继' }
+      }
+      const fromCheck = await deps.scopeGuard.assertSessionInScope(r.router, fromId)
+      if (!fromCheck.ok) return fromCheck
+      const toCheck = await deps.scopeGuard.assertSessionInScope(r.router, toId)
+      if (!toCheck.ok) return toCheck
+      if (toCheck.value.tabArchived) {
+        return {
+          ok: false,
+          code: 'AGENT_TAB_ARCHIVED',
+          message: '目标 Agent 页签已归档，请先调用 router.session.restore_agent 恢复',
+        }
+      }
+
+      const fromDetail = await deps.ctx.agent.getSession(fromId)
+      if (!fromDetail) return { ok: false, code: 'NOT_FOUND', message: `未找到源会话: ${fromId}` }
+
+      const turns = Math.max(1, Math.min(5, Math.floor(input.includeLastTurns ?? 1)))
+      const eligible = fromDetail.messages.filter(
+        (m) =>
+          m.kind !== 'summary' &&
+          m.kind !== 'error' &&
+          (m.role === 'user' || m.role === 'assistant') &&
+          m.content.trim().length > 0
+      )
+      const groupedTurns: (typeof eligible)[] = []
+      let currentTurn: typeof eligible = []
+      for (const m of eligible) {
+        if (m.role === 'user') {
+          if (currentTurn.length > 0) groupedTurns.push(currentTurn)
+          currentTurn = [m]
+        } else {
+          currentTurn.push(m)
+        }
+      }
+      if (currentTurn.length > 0) groupedTurns.push(currentTurn)
+      const selected = groupedTurns.slice(-turns).flat()
+
+      const extractedUntrusted = isSessionUntrustedTainted(fromDetail.messages)
+      const effectiveTrustLevel =
+        toolCtx.trustLevel === 'untrusted-trigger' || extractedUntrusted
+          ? ('untrusted-trigger' as const)
+          : ('trusted-user' as const)
+
+      const rawText = selected
+        .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.trim()}`)
+        .join('\n\n')
+      const MAX_RELAY_CHARS = 8000
+      const clipped =
+        rawText.length > MAX_RELAY_CHARS
+          ? `${rawText.slice(0, MAX_RELAY_CHARS)}\n...[已截断: 原文超过 ${MAX_RELAY_CHARS} 字符]`
+          : rawText
+      const escaped = clipped.replace(/<\/peer_agent_context>/gi, '&lt;/peer_agent_context&gt;')
+      const attrs = [
+        `from="${escapePeerAttr(fromDetail.id)}"`,
+        `tabLabel="${escapePeerAttr(fromDetail.tabLabel || fromDetail.title)}"`,
+        ...(fromDetail.tabArchived ? ['archived="true"'] : []),
+        ...(effectiveTrustLevel === 'untrusted-trigger' ? ['trust="untrusted-trigger"'] : []),
+      ].join(' ')
+      const wrappedPrompt = `<peer_agent_context ${attrs}>\n${escaped}\n</peer_agent_context>\n\n${input.instruction}`
+      const effectiveToolCtx: AgentToolContext = {
+        ...toolCtx,
+        trustLevel: effectiveTrustLevel,
+      }
+      if (input.mode === 'async-send') {
+        return deps.commBus.send(
+          r.router,
+          toolCtx.sessionId,
+          {
+            sessionId: toId,
+            prompt: wrappedPrompt,
+            busyPolicy: input.busyPolicy,
+          },
+          effectiveToolCtx
+        )
+      }
+      return deps.commBus.ask(
+        r.router,
+        toolCtx.sessionId,
+        {
+          sessionId: toId,
+          prompt: wrappedPrompt,
+          busyPolicy: input.busyPolicy,
+          onApproval: input.onApproval,
+          waitTimeoutMs: input.waitTimeoutMs,
+        },
+        effectiveToolCtx
+      )
     },
   })
 
   // ---- Communication Tools (6) ----
 
   add<{
-    sessionId: string
+    sessionId?: string
+    groupId?: string
+    tabIndex?: number
     prompt: string
     busyPolicy?: 'queue' | 'reject' | 'interrupt'
     onApproval?: 'return-pending' | 'wait'
@@ -714,12 +1266,14 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     visibility: 'router',
     risk: 'mutate',
     timeoutMs: COMM_LONG_TIMEOUT_MS,
-    description: '同步派发任务给普通会话并等待结果；超时平滑降级为 running-async 不抛错，待审批按 onApproval 短路',
+    description: '同步派发任务给普通会话（支持 sessionId 或 { groupId, tabIndex(1-based) }）并等待结果；超时平滑降级为 running-async 不抛错，待审批按 onApproval 短路',
     inputSchema: {
       type: 'object',
-      required: ['sessionId', 'prompt'],
+      required: ['prompt'],
       properties: {
         sessionId: { type: 'string' },
+        groupId: { type: 'string' },
+        tabIndex: { type: 'number' },
         prompt: { type: 'string' },
         busyPolicy: { type: 'string', enum: ['queue', 'reject', 'interrupt'] },
         onApproval: { type: 'string', enum: ['return-pending', 'wait'] },
@@ -735,7 +1289,9 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
   })
 
   add<{
-    sessionId: string
+    sessionId?: string
+    groupId?: string
+    tabIndex?: number
     prompt: string
     busyPolicy?: 'queue' | 'reject' | 'interrupt'
     deliverBackToRouter?: boolean
@@ -745,12 +1301,14 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     source: 'builtin',
     visibility: 'router',
     risk: 'mutate',
-    description: '异步派发任务给普通会话并立即返回 dispatchId；完成后回执投递至源路由 Mailbox',
+    description: '异步派发任务给普通会话（支持 sessionId 或 { groupId, tabIndex(1-based) }）并立即返回 dispatchId；完成后回执投递至源路由 Mailbox',
     inputSchema: {
       type: 'object',
-      required: ['sessionId', 'prompt'],
+      required: ['prompt'],
       properties: {
         sessionId: { type: 'string' },
+        groupId: { type: 'string' },
+        tabIndex: { type: 'number' },
         prompt: { type: 'string' },
         busyPolicy: { type: 'string', enum: ['queue', 'reject', 'interrupt'] },
         deliverBackToRouter: { type: 'boolean' },
@@ -765,7 +1323,9 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
   })
 
   add<{
-    sessionIds: string[]
+    sessionIds?: string[]
+    groupId?: string
+    excludeSessionIds?: string[]
     prompt: string
     waitMode?: 'all' | 'any' | 'none'
     concurrency?: number
@@ -777,12 +1337,14 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     visibility: 'router',
     risk: 'mutate',
     timeoutMs: COMM_LONG_TIMEOUT_MS,
-    description: '并发向多个普通会话广播派发任务，超时部分平滑降级为 running-async',
+    description: '并发向多个普通会话或整个会话组（groupId 自动展开全部活跃页签，可用 excludeSessionIds 排除）广播派发任务，超时部分平滑降级为 running-async',
     inputSchema: {
       type: 'object',
-      required: ['sessionIds', 'prompt'],
+      required: ['prompt'],
       properties: {
         sessionIds: { type: 'array', items: { type: 'string' } },
+        groupId: { type: 'string' },
+        excludeSessionIds: { type: 'array', items: { type: 'string' } },
         prompt: { type: 'string' },
         waitMode: { type: 'string', enum: ['all', 'any', 'none'] },
         concurrency: { type: 'number' },
@@ -1128,10 +1690,21 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
       const all = deps.ctx.agent.listPendingApprovals()
+      const sessionsById = new Map(
+        (await deps.ctx.agent.listSessions().catch(() => [])).map((s) => [s.id, s])
+      )
       const scoped = []
       for (const a of all) {
         const check = await deps.scopeGuard.assertSessionInScope(r.router, a.sessionId)
-        if (check.ok) scoped.push(a)
+        if (!check.ok) continue
+        const s = sessionsById.get(a.sessionId)
+        scoped.push({
+          ...a,
+          ...(s?.groupId ? { groupId: s.groupId } : {}),
+          ...(s?.groupTitle !== undefined ? { groupTitle: s.groupTitle } : {}),
+          ...(s?.tabOrder !== undefined ? { tabOrder: s.tabOrder } : {}),
+          ...(s?.tabLabel ? { tabLabel: s.tabLabel } : {}),
+        })
       }
       return scoped
     },

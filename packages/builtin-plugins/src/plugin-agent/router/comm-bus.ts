@@ -269,6 +269,38 @@ export class AgentCommBus {
     })
   }
 
+  private async resolveTargetSessionId(
+    router: RouterAgentConfig,
+    input: { sessionId?: string; groupId?: string; tabIndex?: number }
+  ): Promise<{ ok: true; sessionId: string } | { ok: false; code: string; message: string }> {
+    const direct = input.sessionId?.trim()
+    if (direct) return { ok: true, sessionId: direct }
+    const gid = input.groupId?.trim()
+    if (!gid) {
+      return { ok: false, code: 'INVALID_INPUT', message: '必须提供 sessionId 或 groupId' }
+    }
+    const grpCheck = await this.deps.scopeGuard.assertGroupInScope(router, gid)
+    if (!grpCheck.ok) return { ok: false, code: grpCheck.code, message: grpCheck.message }
+    const active = grpCheck.value
+      .filter((s) => !s.archived && !s.tabArchived)
+      .sort((a, b) => {
+        const ao = a.tabOrder ?? Number.MAX_SAFE_INTEGER
+        const bo = b.tabOrder ?? Number.MAX_SAFE_INTEGER
+        if (ao !== bo) return ao - bo
+        if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+        return a.id.localeCompare(b.id)
+      })
+    const idx1 = input.tabIndex !== undefined ? Math.floor(input.tabIndex) : 1
+    if (!Number.isFinite(idx1) || idx1 < 1 || idx1 > active.length) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        message: `会话组 ${gid} 中不存在第 ${idx1} 个活跃页签（当前活跃数: ${active.length}）`,
+      }
+    }
+    return { ok: true, sessionId: active[idx1 - 1].id }
+  }
+
   private async dispatchToSession(
     router: RouterAgentConfig,
     routerSessionId: string,
@@ -299,6 +331,20 @@ export class AgentCommBus {
     const scopeCheck = await this.deps.scopeGuard.assertSessionInScope(router, input.sessionId)
     if (!scopeCheck.ok) {
       return { ok: false, code: scopeCheck.code, message: scopeCheck.message }
+    }
+    if (scopeCheck.value.archived) {
+      return {
+        ok: false,
+        code: 'SESSION_ARCHIVED',
+        message: '目标会话已归档，请先恢复后再派发',
+      }
+    }
+    if (scopeCheck.value.tabArchived) {
+      return {
+        ok: false,
+        code: 'AGENT_TAB_ARCHIVED',
+        message: '目标 Agent 页签已归档，请先调用 router.session.restore_agent 恢复',
+      }
     }
 
     // 持久化子会话与父路由的关联，确保后续 ACP 工具刷新与无 correlationId 回报均可定位
@@ -450,7 +496,9 @@ export class AgentCommBus {
     router: RouterAgentConfig,
     routerSessionId: string,
     input: {
-      sessionId: string
+      sessionId?: string
+      groupId?: string
+      tabIndex?: number
       prompt: string
       busyPolicy?: 'queue' | 'reject' | 'interrupt'
       onApproval?: 'return-pending' | 'wait'
@@ -459,7 +507,15 @@ export class AgentCommBus {
     },
     toolCtx: AgentToolContext
   ): Promise<Record<string, unknown>> {
-    const res = await this.dispatchToSession(router, routerSessionId, 'sync-ask', input, toolCtx)
+    const resolved = await this.resolveTargetSessionId(router, input)
+    if (!resolved.ok) return resolved
+    const res = await this.dispatchToSession(
+      router,
+      routerSessionId,
+      'sync-ask',
+      { ...input, sessionId: resolved.sessionId },
+      toolCtx
+    )
     if (!res.ok) return res
     if (res.waitingApproval) {
       return {
@@ -546,7 +602,9 @@ export class AgentCommBus {
     router: RouterAgentConfig,
     routerSessionId: string,
     input: {
-      sessionId: string
+      sessionId?: string
+      groupId?: string
+      tabIndex?: number
       prompt: string
       busyPolicy?: 'queue' | 'reject' | 'interrupt'
       deliverBackToRouter?: boolean
@@ -554,12 +612,15 @@ export class AgentCommBus {
     },
     toolCtx: AgentToolContext
   ): Promise<Record<string, unknown>> {
+    const resolved = await this.resolveTargetSessionId(router, input)
+    if (!resolved.ok) return resolved
     const res = await this.dispatchToSession(
       router,
       routerSessionId,
       'async-send',
       {
         ...input,
+        sessionId: resolved.sessionId,
         deliverBackToRouter: input.deliverBackToRouter ?? true,
       },
       toolCtx
@@ -589,7 +650,9 @@ export class AgentCommBus {
     router: RouterAgentConfig,
     routerSessionId: string,
     input: {
-      sessionIds: string[]
+      sessionIds?: string[]
+      groupId?: string
+      excludeSessionIds?: string[]
       prompt: string
       waitMode?: 'all' | 'any' | 'none'
       concurrency?: number
@@ -598,7 +661,35 @@ export class AgentCommBus {
     },
     toolCtx: AgentToolContext
   ): Promise<Record<string, unknown>> {
-    const uniqueIds = Array.from(new Set(input.sessionIds.filter(Boolean)))
+    if (
+      !input.groupId?.trim() &&
+      (!Array.isArray(input.sessionIds) || input.sessionIds.filter(Boolean).length === 0)
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: '必须提供 sessionIds 或 groupId',
+      }
+    }
+    const collected: string[] = [...(input.sessionIds ?? [])]
+    if (input.groupId?.trim()) {
+      const grpCheck = await this.deps.scopeGuard.assertGroupInScope(router, input.groupId.trim())
+      if (!grpCheck.ok) return grpCheck
+      const activeIds = grpCheck.value
+        .filter((s) => !s.archived && !s.tabArchived)
+        .sort((a, b) => {
+          const ao = a.tabOrder ?? Number.MAX_SAFE_INTEGER
+          const bo = b.tabOrder ?? Number.MAX_SAFE_INTEGER
+          if (ao !== bo) return ao - bo
+          return a.createdAt - b.createdAt
+        })
+        .map((s) => s.id)
+      collected.push(...activeIds)
+    }
+    const excluded = new Set((input.excludeSessionIds ?? []).filter(Boolean))
+    const uniqueIds = Array.from(new Set(collected.filter(Boolean))).filter(
+      (id) => !excluded.has(id)
+    )
     const limit = Math.max(1, Math.min(8, input.concurrency ?? 3))
     const dispatched: Array<{ sessionId: string; dispatchId?: string; runId?: string; status: string; error?: string }> = []
     let cursor = 0
@@ -948,6 +1039,10 @@ export class AgentCommBus {
     const formattedSummary = prefix && !hasExistingTag ? `${prefix} ${rawSummary}` : rawSummary
     const shouldWake =
       input.urgent ?? (input.kind === 'blocker' || input.kind === 'question')
+    const sessionMeta = await this.deps.ctx.agent
+      .listSessions()
+      .then((list) => list.find((s) => s.id === input.sessionId) ?? null)
+      .catch(() => null)
 
     const msg = await this.deps.store.pushMailbox({
       routerId: targetRouterId,
@@ -959,6 +1054,9 @@ export class AgentCommBus {
       trustLevel: input.trustLevel ?? 'trusted-user',
       summary: formattedSummary,
       content: input.content,
+      ...(sessionMeta?.groupId ? { groupId: sessionMeta.groupId } : {}),
+      ...(sessionMeta?.tabOrder !== undefined ? { tabOrder: sessionMeta.tabOrder } : {}),
+      ...(sessionMeta?.tabLabel ? { tabLabel: sessionMeta.tabLabel } : {}),
     })
     if (shouldWake) {
       this.deps.scheduleMailboxWakeup(targetRouterId, targetRouterSessionId)

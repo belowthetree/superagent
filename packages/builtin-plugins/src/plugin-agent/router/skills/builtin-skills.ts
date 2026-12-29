@@ -11,13 +11,17 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
     priority: 90,
     content: `# 工作区与会话管理工具指引
 
-适用工具：\`router.workspace.list\` / \`inspect\` / \`create\` / \`update\` / \`delete\`，以及 \`router.session.list\` / \`inspect\` / \`create\` / \`update\` / \`cancel\` / \`delete\`。
+适用工具：\`router.workspace.list\` / \`inspect\` / \`create\` / \`update\` / \`delete\`，以及 \`router.session.list\` / \`inspect\` / \`create\` / \`update\` / \`cancel\` / \`delete\` / \`create_group\` / \`add_agent\` / \`list_agents\` / \`archive_agent\` / \`restore_agent\` / \`relay\`。
 
 ## 核心原则
 1. **先查后改，严禁编造 ID**：执行 \`inspect\`、\`update\`、\`delete\` 或向会话派发前，先调用 \`router.workspace.list\` 或 \`router.session.list\` 获取真实的 \`workspaceId\` / \`sessionId\`。
 2. **复用优先于新建**：为某个工作区执行任务前，先用 \`router.session.list({ workspaceId })\` 检查是否已有空闲或相关的普通会话；仅在无合适会话、任务需隔离或用户明确要求时调用 \`router.session.create\`。
-3. **严格隔离路由自身会话**：\`router.session.*\` 仅操作普通子会话（\`worker\`），不可修改、归档或删除路由会话（\`router\`）。
-4. **作用域与路径边界**：
+3. **多 Agent 页签协同边界**：
+   - 同任务多角色协作或多模型对比优先使用 \`router.session.create_group\` 或 \`router.session.add_agent\` 在同一会话组内挂载多个 Agent 页签；
+   - 不相关或跨工作区的任务应新建独立会话；
+   - 不再使用的单个页签优先用 \`router.session.archive_agent\` 归档（保留历史、可恢复），**严禁误用 \`router.session.delete\`**——\`delete\` 会经人工审批物理删除整组全部活跃与已归档页签。
+4. **严格隔离路由自身会话**：\`router.session.*\` 仅操作普通子会话（\`worker\`），不可修改、归档、挂载页签或删除路由会话（\`router\`）。
+5. **作用域与路径边界**：
    - \`router.workspace.create\` 仅在路由开启 \`allowCreateWorkspace\` 且 \`rootPath\` 符合 \`allowedRootPaths\` 时允许创建，并会自动标记 \`ownerRouterId\`。
    - 若路由 \`scope.mode !== 'all'\` 且未开启 \`includeUngrouped\`，\`router.session.create\` / \`update\` 必须指定作用域内的 \`workspaceId\`。
 
@@ -47,8 +51,9 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
 | 场景 | 推荐工具 | 关键参数与说明 |
 | :--- | :--- | :--- |
 | 单子会话，需立即拿到结果再汇总 | \`router.comm.ask\` | 同步等待，超时会平滑降级为 \`running-async\`（不抛错）；审批默认 \`onApproval: 'return-pending'\` 避免死等 |
-| 单子会话，长耗时后台任务 | \`router.comm.send\` | 立即返回 \`dispatchId\`；默认 \`deliverBackToRouter: true\`，完成后回执自动投递至路由 Mailbox |
-| 多子会话并行处理同一任务 | \`router.comm.broadcast\` | 支持 \`waitMode: 'all' \\| 'any' \\| 'none'\` 与 \`concurrency\`；超时部分同样降级为 \`running-async\` |
+| 单子会话，长耗时后台任务 | \`router.comm.send\` | 立即返回 \`dispatchId\`；默认 \`deliverBackToRouter: true\`，完成后回执自动投递至路由 Mailbox；支持 \`{ groupId, tabIndex }\`（1-based）快捷定位 |
+| 多子会话 / 整组并行处理同一任务 | \`router.comm.broadcast\` | 传入 \`sessionIds\` 或 \`groupId\`（自动展开为全部活跃页签，可用 \`excludeSessionIds\` 排除）；支持 \`waitMode: 'all' \\| 'any' \\| 'none'\` |
+| 跨页签交接已有结论 | \`router.session.relay\` | 由宿主直接从 \`fromSessionId\`（允许同范围已归档源只读提取）截取最近 1–5 轮文本并转交给目标页签，避免模型复述超长输出浪费 Token |
 | 跟进之前异步派发的任务 | \`router.comm.wait\` | 传入 \`dispatchIds\` 收集终态回执 |
 | 汇总异步完成通知 / 回执 | \`router.comm.read_mailbox\` | 默认 \`consume: true\` 读取并消费未读消息；仅探查时传 \`consume: false\` |
 | 跨路由协作（如专业域路由） | \`router.comm.delegate_router\` | 受 \`delegateToRouterIds\` 白名单与 \`maxDelegationDepth\` 防环保护；支持 \`waitMode: 'sync' \\| 'async'\` |

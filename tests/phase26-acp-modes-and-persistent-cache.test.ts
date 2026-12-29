@@ -1809,12 +1809,15 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
 
     const ref: {
       handlers: AcpHandlers | null
-      onPrompt: (() => Promise<void>) | null
+      onPrompt: ((acpSessionId: string) => Promise<void>) | null
     } = {
       handlers: null,
       onPrompt: null,
     }
     let currentNativeMode = 'default'
+    let acpNewSeq = 0
+    let lastAcpSesId = 'agy-ses-1'
+    let mainAcpSesId = 'agy-ses-1'
     const setModeCalls: string[] = []
     let nextPermissionOptions: Array<{
       optionId: string
@@ -1842,8 +1845,10 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
             } as never
           }
           if (method === 'session/new') {
+            acpNewSeq += 1
+            lastAcpSesId = `agy-ses-${acpNewSeq}`
             return {
-              sessionId: 'agy-ses-1',
+              sessionId: lastAcpSesId,
               modes: {
                 currentModeId: currentNativeMode,
                 availableModes: [
@@ -1862,12 +1867,13 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
             return {} as never
           }
           if (method === 'session/prompt') {
+            const promptSesId = String((params as { sessionId?: string } | undefined)?.sessionId ?? lastAcpSesId)
             if (ref.onPrompt) {
-              await ref.onPrompt()
+              await ref.onPrompt(promptSesId)
               return { stopReason: 'end_turn' } as never
             }
             const permRes = await ref.handlers?.onPermissionRequest({
-              sessionId: 'agy-ses-1',
+              sessionId: promptSesId,
               toolCall: { toolCallId: `tc-${permissionResults.length + 1}`, title: 'edit_file' },
               options: nextPermissionOptions,
             })
@@ -1911,6 +1917,7 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
       prompt: 'auto approve',
     })
     await waitForRunEnd(ctx, run1.runId)
+    mainAcpSesId = lastAcpSesId
     expect(permissionResults[0]).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-1' } })
     expect(approvalEvents).toHaveLength(0)
 
@@ -1954,8 +1961,10 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     ]
 
     // 3) untrusted-trigger disallows unattended auto-accept and prompts user
+    //    Use an isolated session so session-level taint persistence does not affect step 4a.
+    const untrustedSes = await agent.createSession({ runtimeId: 'agy', modeId: 'full-access' })
     const runUntrusted = await agent.sendMessage({
-      sessionId: ses.id,
+      sessionId: untrustedSes.id,
       runtimeId: 'agy',
       modeId: 'full-access',
       trustLevel: 'untrusted-trigger',
@@ -1968,15 +1977,15 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     // 4a) Switching INTO full-access mid-turn takes effect immediately:
     //     resolves pending unambiguous approval card AND auto-accepts the next request in the same turn
     const midEnableRes: unknown[] = []
-    ref.onPrompt = async () => {
+    ref.onPrompt = async (promptSesId) => {
       const r1 = await ref.handlers?.onPermissionRequest({
-        sessionId: 'agy-ses-1',
+        sessionId: promptSesId,
         toolCall: { toolCallId: 'tc-mid-en-1', title: 'edit_file' },
         options: nextPermissionOptions,
       })
       midEnableRes.push(r1)
       const r2 = await ref.handlers?.onPermissionRequest({
-        sessionId: 'agy-ses-1',
+        sessionId: promptSesId,
         toolCall: { toolCallId: 'tc-mid-en-2', title: 'edit_file' },
         options: nextPermissionOptions,
       })
@@ -2024,9 +2033,9 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     const betweenDisableGate = new Promise<void>((resolve) => {
       releaseBetweenDisable = resolve
     })
-    ref.onPrompt = async () => {
+    ref.onPrompt = async (promptSesId) => {
       const r1 = await ref.handlers?.onPermissionRequest({
-        sessionId: 'agy-ses-1',
+        sessionId: promptSesId,
         toolCall: { toolCallId: 'tc-mid-dis-1', title: 'edit_file' },
         options: nextPermissionOptions,
       })
@@ -2034,7 +2043,7 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
       betweenDisableReady()
       await betweenDisableGate
       const r2 = await ref.handlers?.onPermissionRequest({
-        sessionId: 'agy-ses-1',
+        sessionId: promptSesId,
         toolCall: { toolCallId: 'tc-mid-dis-2', title: 'edit_file' },
         options: nextPermissionOptions,
       })
@@ -2065,7 +2074,7 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     const reEnable = await agent.setSessionMode(ses.id, 'agy', 'full-access')
     expect(reEnable.ok).toBe(true)
     ref.handlers?.onSessionUpdate({
-      sessionId: 'agy-ses-1',
+      sessionId: mainAcpSesId,
       update: { sessionUpdate: 'current_mode_update', currentModeId: 'plan' },
     } as never)
     for (let i = 0; i < 40; i += 1) {

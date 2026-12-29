@@ -266,6 +266,9 @@ export interface RouterMailboxMessage {
   summary: string
   content: string
   status?: AgentCommStatus
+  groupId?: string
+  tabOrder?: number
+  tabLabel?: string
   read: boolean
   createdAt: number
 }
@@ -546,6 +549,11 @@ export interface RouterViewerSessionSummary {
   startedAt?: number
   updatedAt: number
   unreadCount?: number
+  groupId?: string
+  groupTitle?: string
+  tabOrder?: number
+  tabLabel?: string
+  tabArchived?: boolean
 }
 
 export interface RouterViewerPluginDetailViewMatch {

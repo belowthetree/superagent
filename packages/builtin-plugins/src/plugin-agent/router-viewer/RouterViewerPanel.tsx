@@ -1074,7 +1074,9 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                         <StatusDot status={ses.status} />
                         <div className="min-w-0 flex-1">
                           <div className="font-medium truncate" style={{ fontSize: 'var(--desk-fs-sm)' }}>
-                            {ses.title || ses.id}
+                            {ses.groupTitle && ses.tabLabel
+                              ? `${ses.groupTitle} · ${ses.tabLabel}`
+                              : ses.title || ses.id}
                           </div>
                           <div
                             className="flex items-center gap-2 truncate"
@@ -1136,6 +1138,15 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                 {detail.dispatches.slice(0, MAX_VISIBLE_VIEWER_DISPATCHES).map((disp) => {
                   const key = `dispatch:${disp.dispatchId}`
                   const isFocused = nav.zone === 'lanes' && nav.activeItemKey === key
+                  const targetSes =
+                    disp.targetKind === 'session'
+                      ? allSessions.find((s) => s.id === disp.targetId)
+                      : undefined
+                  const targetLabel = targetSes
+                    ? targetSes.groupTitle && targetSes.tabLabel
+                      ? `${targetSes.groupTitle} · ${targetSes.tabLabel}`
+                      : targetSes.title || disp.targetId
+                    : disp.targetId
                   return (
                     <div
                       key={disp.dispatchId}
@@ -1143,7 +1154,12 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                         if (el) itemElsRef.current.set(key, el)
                         else itemElsRef.current.delete(key)
                       }}
-                      onClick={() => setNav((prev) => ({ ...prev, zone: 'lanes', activeItemKey: key }))}
+                      onClick={() => {
+                        setNav((prev) => ({ ...prev, zone: 'lanes', activeItemKey: key }))
+                        if (disp.targetKind === 'session') {
+                          onOpenSession(disp.targetId)
+                        }
+                      }}
                       className="rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer"
                       style={{
                         background: 'var(--desk-bg-solid)',
@@ -1152,7 +1168,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                       }}
                     >
                       <span className="truncate">
-                        [{disp.mode}] → {disp.targetId}
+                        [{disp.mode}] → {targetLabel}
                       </span>
                       <span className="desk-chip shrink-0">{disp.status}</span>
                     </div>

@@ -24,6 +24,11 @@ import {
   type AgentWorkspace,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
+import {
+  buildSidebarSessionItems,
+  resolveSidebarGroupTargetSessionId,
+  type SidebarSessionItem,
+} from './session-groups'
 
 export type SidebarGroupMode = 'workspace' | 'status' | 'timeline'
 
@@ -35,6 +40,7 @@ export interface WorkspaceSidebarProps {
   sessions: AgentSessionMeta[]
   activeSessionId: string | null
   primarySearchRouterSessionId?: string
+  activeTabByGroup?: ReadonlyMap<string, string>
   agentStatus: AgentStatusSummary
   pendingApprovalSessionIds: ReadonlySet<string>
   width: number
@@ -122,6 +128,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   sessions,
   activeSessionId,
   primarySearchRouterSessionId,
+  activeTabByGroup,
   agentStatus,
   pendingApprovalSessionIds,
   width,
@@ -225,42 +232,83 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     return routers.find((s) => s.routerId === DEFAULT_SEARCH_ROUTER_ID) ?? null
   }, [sessions, primarySearchRouterSessionId])
 
+  const sidebarGrouped = useMemo(
+    () =>
+      buildSidebarSessionItems(sessions, {
+        runningSessionIds,
+        pendingApprovalSessionIds,
+      }),
+    [sessions, runningSessionIds, pendingApprovalSessionIds]
+  )
+
+  const sidebarItemByRepId = useMemo(() => {
+    const map = new Map<string, SidebarSessionItem>()
+    for (const item of sidebarGrouped.activeItems) {
+      map.set(item.representative.id, item)
+    }
+    for (const item of sidebarGrouped.archivedItems) {
+      map.set(item.representative.id, item)
+    }
+    return map
+  }, [sidebarGrouped])
+
   const filteredSessions = useMemo(() => {
-    const workerSessions = sessions.filter((s) => s.sessionKind !== 'router' && !s.archived)
+    const workerReps = sidebarGrouped.activeItems.map((it) => it.representative)
     const q = search.trim().toLowerCase()
-    if (!q) return workerSessions
-    return workerSessions.filter((s) => {
+    if (!q) return workerReps
+    return workerReps.filter((s) => {
+      const item = sidebarItemByRepId.get(s.id)
       const wsName = s.workspaceId ? wsById.get(s.workspaceId)?.name ?? '' : ''
+      const titleText = (item?.title ?? s.groupTitle ?? s.title).toLowerCase()
+      const anyTabMatch = item?.activeTabs.some(
+        (t) =>
+          (t.tabLabel ?? '').toLowerCase().includes(q) ||
+          (t.lastPreview ?? '').toLowerCase().includes(q)
+      )
       return (
-        s.title.toLowerCase().includes(q) ||
+        titleText.includes(q) ||
+        Boolean(anyTabMatch) ||
         (s.lastPreview ?? '').toLowerCase().includes(q) ||
         wsName.toLowerCase().includes(q)
       )
     })
-  }, [sessions, search, wsById])
+  }, [sidebarGrouped.activeItems, sidebarItemByRepId, search, wsById])
 
   const archivedSessions = useMemo(() => {
-    const allArchived = sessions
-      .filter((s) => Boolean(s.archived))
-      .sort((a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt))
+    const archivedRouters = sessions.filter(
+      (s) => Boolean(s.archived) && s.sessionKind === 'router'
+    )
+    const archivedWorkerReps = sidebarGrouped.archivedItems.map((it) => it.representative)
+    const allArchived = [...archivedRouters, ...archivedWorkerReps].sort(
+      (a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt)
+    )
     const q = search.trim().toLowerCase()
     if (!q) return allArchived
     return allArchived.filter((s) => {
       const wsName = s.workspaceId ? wsById.get(s.workspaceId)?.name ?? '' : ''
       const routerText = s.sessionKind === 'router' ? l('路由', 'router') : ''
+      const titleText = (s.groupTitle ?? s.title).toLowerCase()
       return (
-        s.title.toLowerCase().includes(q) ||
+        titleText.includes(q) ||
         (s.lastPreview ?? '').toLowerCase().includes(q) ||
         wsName.toLowerCase().includes(q) ||
         routerText.toLowerCase().includes(q)
       )
     })
-  }, [sessions, search, wsById, l])
+  }, [sessions, sidebarGrouped.archivedItems, search, wsById, l])
 
   const archivedExpanded =
     !archivedCollapsed ||
     Boolean(search.trim()) ||
-    archivedSessions.some((s) => s.id === activeSessionId)
+    archivedSessions.some((s) => {
+      if (s.id === activeSessionId) return true
+      const item = sidebarItemByRepId.get(s.id)
+      return Boolean(
+        item &&
+          (item.activeTabs.some((t) => t.id === activeSessionId) ||
+            item.archivedTabs.some((t) => t.id === activeSessionId))
+      )
+    })
 
   const pinnedSessions = useMemo(
     () => filteredSessions.filter((s) => s.pinned),
@@ -291,9 +339,15 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     const waiting: AgentSessionMeta[] = []
     const idle: AgentSessionMeta[] = []
     for (const s of regularSessions) {
-      if (pendingApprovalSessionIds.has(s.id)) waiting.push(s)
-      else if (runningSessionIds.has(s.id)) running.push(s)
-      else idle.push(s)
+      const item = sidebarItemByRepId.get(s.id)
+      const status = item?.status
+      if (status === 'waiting-approval' || (!status && pendingApprovalSessionIds.has(s.id))) {
+        waiting.push(s)
+      } else if (status === 'running' || (!status && runningSessionIds.has(s.id))) {
+        running.push(s)
+      } else {
+        idle.push(s)
+      }
     }
     return [
       { key: 'waiting', label: l('待审批', 'Awaiting approval'), items: waiting, dotColor: 'var(--desk-warning)' },
@@ -514,7 +568,12 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       <span className="truncate font-medium" style={{ color: 'var(--desk-danger)' }}>
         {ses.sessionKind === 'router'
           ? l('确认永久删除路由会话？', 'Permanently delete this router session?')
-          : l('确认删除此会话？', 'Delete this session?')}
+          : ses.groupId
+            ? l(
+                '确认删除整组会话（含全部活跃与已归档页签）？',
+                'Delete entire group (all active & archived tabs)?'
+              )
+            : l('确认删除此会话？', 'Delete this session?')}
       </span>
       <div className="flex items-center gap-1 shrink-0">
         <button
@@ -541,21 +600,41 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   )
 
   const renderSessionRow = (ses: AgentSessionMeta, showWsBadge = false) => {
-    const selected = ses.id === activeSessionId
-    const isRunning = runningSessionIds.has(ses.id)
-    const isWaiting = pendingApprovalSessionIds.has(ses.id)
+    const groupItem = sidebarItemByRepId.get(ses.id)
+    const selected =
+      ses.id === activeSessionId ||
+      Boolean(
+        groupItem &&
+          (groupItem.activeTabs.some((t) => t.id === activeSessionId) ||
+            groupItem.archivedTabs.some((t) => t.id === activeSessionId))
+      )
+    const isRunning = groupItem
+      ? groupItem.status === 'running'
+      : runningSessionIds.has(ses.id)
+    const isWaiting = groupItem
+      ? groupItem.status === 'waiting-approval'
+      : pendingApprovalSessionIds.has(ses.id)
+    const hasUnread = groupItem ? groupItem.hasUnread : Boolean(ses.unread)
+    const displayTitle = groupItem?.title ?? ses.groupTitle ?? ses.title
+    const tabCount = groupItem?.activeTabCount ?? 1
     const isEditing = editingSessionId === ses.id
     const ws = ses.workspaceId ? wsById.get(ses.workspaceId) : undefined
 
     return (
       <div
-        key={ses.id}
+        key={groupItem?.key ?? ses.id}
         onClick={() => {
           if (!isEditing) {
             setMoveMenuSessionId(null)
             setConfirmDeleteSessionId(null)
             setPreferredWorkspaceId(null)
-            onSelectSession(ses.id)
+            const targetId = groupItem
+              ? resolveSidebarGroupTargetSessionId(groupItem, {
+                  pendingApprovalSessionIds,
+                  activeTabByGroup,
+                })
+              : ses.id
+            onSelectSession(targetId)
           }
         }}
         className="group relative rounded-lg px-2 py-1.5 cursor-pointer flex flex-col gap-0.5 transition-colors"
@@ -567,15 +646,15 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center">
-            {isRunning ? (
-              <Loader2 size={11} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
-            ) : isWaiting ? (
+            {isWaiting ? (
               <span
                 className="w-2 h-2 rounded-full"
                 style={{ background: 'var(--desk-warning)' }}
                 title={l('待审批', 'Awaiting approval')}
               />
-            ) : ses.unread && !selected ? (
+            ) : isRunning ? (
+              <Loader2 size={11} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />
+            ) : hasUnread && !selected ? (
               <span
                 className="w-2 h-2 rounded-full"
                 style={{ background: 'var(--desk-accent)' }}
@@ -613,13 +692,23 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               className="desk-field h-5 text-[11px] flex-1 min-w-0 px-1"
             />
           ) : (
-            <span className="font-medium truncate flex-1">{ses.title}</span>
+            <span className="font-medium truncate flex-1">{displayTitle}</span>
+          )}
+          {!isEditing && tabCount > 1 && (
+            <span
+              className="desk-chip h-4 px-1 text-[9.5px] tabular-nums shrink-0"
+              title={l('{count} 个活跃 Agent 页签', '{count} active Agent tabs', {
+                count: tabCount,
+              })}
+            >
+              {tabCount}
+            </span>
           )}
           <span
             className="text-[10px] tabular-nums shrink-0 group-hover:hidden"
             style={{ color: 'var(--desk-text-secondary)' }}
           >
-            {formatRelativeAge(ses.updatedAt, l('刚刚', 'just now'))}
+            {formatRelativeAge(groupItem?.updatedAt ?? ses.updatedAt, l('刚刚', 'just now'))}
           </span>
           <div
             className="hidden group-hover:flex items-center gap-0.5 shrink-0"
@@ -640,7 +729,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               onClick={() => {
                 setConfirmDeleteSessionId(null)
                 setEditingSessionId(ses.id)
-                setEditingTitle(ses.title)
+                setEditingTitle(displayTitle)
               }}
               className="p-0.5 rounded hover:opacity-100 opacity-75 cursor-pointer"
             >
@@ -1123,11 +1212,19 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             {archivedExpanded && (
               <div className="flex flex-col gap-0.5 pl-1.5">
                 {archivedSessions.map((ses) => {
-                  const selected = ses.id === activeSessionId
+                  const groupItem = sidebarItemByRepId.get(ses.id)
+                  const selected =
+                    ses.id === activeSessionId ||
+                    Boolean(
+                      groupItem &&
+                        (groupItem.activeTabs.some((t) => t.id === activeSessionId) ||
+                          groupItem.archivedTabs.some((t) => t.id === activeSessionId))
+                    )
+                  const displayTitle = groupItem?.title ?? ses.groupTitle ?? ses.title
                   const ws = ses.workspaceId ? wsById.get(ses.workspaceId) : undefined
                   return (
                     <div
-                      key={ses.id}
+                      key={groupItem?.key ?? ses.id}
                       onClick={() => {
                         setConfirmDeleteSessionId(null)
                         setPreferredWorkspaceId(null)
@@ -1148,7 +1245,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                           className="shrink-0 opacity-65"
                           style={{ color: 'var(--desk-text-secondary)' }}
                         />
-                        <span className="font-medium truncate flex-1">{ses.title}</span>
+                        <span className="font-medium truncate flex-1">{displayTitle}</span>
                         <span
                           className="text-[10px] tabular-nums shrink-0 group-hover:hidden"
                           style={{ color: 'var(--desk-text-secondary)' }}

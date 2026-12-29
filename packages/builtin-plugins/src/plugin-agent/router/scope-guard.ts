@@ -108,6 +108,7 @@ export interface ScopeGuardDeps {
   getWorkspace(id: string): Promise<AgentWorkspace | null>
   listWorkspaces(): Promise<AgentWorkspace[]>
   getSession(id: string): Promise<AgentSessionMeta | null>
+  listSessions(): Promise<AgentSessionMeta[]>
 }
 
 export class ScopeGuard {
@@ -209,6 +210,47 @@ export class ScopeGuard {
       ok: false,
       code: 'OUT_OF_SCOPE',
       message: `路由「${router.name}」无权访问未分组会话 ${sessionId}`,
+    }
+  }
+
+  async assertGroupInScope(
+    router: RouterAgentConfig,
+    targetId: string
+  ): Promise<ScopeGuardResult<AgentSessionMeta[]>> {
+    const cleanTarget = targetId.trim()
+    if (!cleanTarget) {
+      return { ok: false, code: 'NOT_FOUND', message: '目标会话或会话组 ID 不能为空' }
+    }
+    const all = await this.deps.listSessions()
+    let members = all.filter((s) => s.groupId === cleanTarget)
+    if (members.length === 0) {
+      const single = all.find((s) => s.id === cleanTarget) ?? (await this.deps.getSession(cleanTarget))
+      if (!single) {
+        return { ok: false, code: 'NOT_FOUND', message: `未找到会话或会话组: ${cleanTarget}` }
+      }
+      members = single.groupId ? all.filter((s) => s.groupId === single.groupId) : [single]
+      if (members.length === 0) members = [single]
+    }
+    if (members.some((m) => m.sessionKind === 'router')) {
+      return {
+        ok: false,
+        code: 'ROUTER_SESSION_FORBIDDEN',
+        message: '禁止直接操作路由会话；跨路由协作请使用 router.comm.delegate_router',
+      }
+    }
+    const wsId = members.find((m) => Boolean(m.workspaceId))?.workspaceId
+    if (wsId) {
+      const wsRes = await this.assertWorkspaceInScope(router, wsId)
+      if (!wsRes.ok) return wsRes
+      return { ok: true, value: members }
+    }
+    if (router.scope.mode === 'all' || router.scope.includeUngrouped === true) {
+      return { ok: true, value: members }
+    }
+    return {
+      ok: false,
+      code: 'OUT_OF_SCOPE',
+      message: `路由「${router.name}」无权访问未分组会话组 ${cleanTarget}`,
     }
   }
 

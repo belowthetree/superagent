@@ -2,6 +2,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {
   ActiveOverlayTarget,
   AcpTestResult,
+  AddAgentToSessionOptions,
+  AddAgentToSessionResult,
   AgentActiveRunSnapshot,
   AgentApprovalDecision,
   AgentApprovalPolicy,
@@ -20,15 +22,21 @@ import type {
   AgentRunStatus,
   AgentRuntimeInfo,
   AgentSessionDetail,
+  AgentSessionGroupSummary,
   AgentSessionMemorySnapshot,
   AgentSessionMeta,
+  AgentSessionsUpdatedEvent,
   AgentSlashCommand,
   AgentStatusSummary,
   AgentToolSummary,
   AgentWorkspace,
+  ArchiveAgentTabResult,
+  CreateSessionGroupOptions,
+  CreateSessionGroupResult,
   DeckConfig,
   DeckPhase,
   DeckState,
+  DeleteSessionGroupResult,
   DesktopAttachStatus,
   DesktopInspectSnapshot,
   DesktopLayerMode,
@@ -57,6 +65,8 @@ import type {
   PluginRect,
   ProviderModelsResponse,
   RecoverySnapshot,
+  ReplaceAgentTabResult,
+  RestoreAgentTabResult,
   RouterAgentConfig,
   RouterBuiltinPipelineSummary,
   RouterCommandInvocation,
@@ -340,6 +350,48 @@ export interface AgentServiceContract {
   archiveSession(sessionId: string, archived: boolean): Promise<AgentSessionMeta | null>
   setSessionUnread(sessionId: string, unread: boolean): Promise<AgentSessionMeta | null>
   deleteSession(sessionId: string): Promise<boolean>
+  addAgentToSession(
+    targetId: string,
+    opts: AddAgentToSessionOptions
+  ): Promise<AddAgentToSessionResult>
+  createSessionGroup(opts: CreateSessionGroupOptions): Promise<CreateSessionGroupResult>
+  getSessionGroupSummary(targetId: string): Promise<AgentSessionGroupSummary | null>
+  updateSessionTab(
+    sessionId: string,
+    patch: { tabLabel: string }
+  ): Promise<AgentSessionMeta | null>
+  reorderSessionTabs(
+    groupId: string,
+    orderedSessionIds: string[]
+  ): Promise<AgentSessionMeta[]>
+  replaceAgentTab(
+    sessionId: string,
+    opts?: { forceCancel?: boolean }
+  ): Promise<ReplaceAgentTabResult>
+  archiveAgentTab(
+    sessionId: string,
+    opts?: { forceCancel?: boolean }
+  ): Promise<ArchiveAgentTabResult>
+  restoreAgentTab(sessionId: string): Promise<RestoreAgentTabResult>
+  setFocusedSession(sessionId: string | null): boolean
+  markSessionRead(sessionId: string): Promise<AgentSessionMeta | null>
+  renameSessionGroup(
+    targetId: string,
+    title: string
+  ): Promise<AgentSessionGroupSummary | null>
+  pinSessionGroup(
+    targetId: string,
+    pinned: boolean
+  ): Promise<AgentSessionGroupSummary | null>
+  moveSessionGroupToWorkspace(
+    targetId: string,
+    workspaceId: string | null
+  ): Promise<AgentSessionGroupSummary | null>
+  archiveSessionGroup(
+    targetId: string,
+    archived: boolean
+  ): Promise<AgentSessionGroupSummary | null>
+  deleteSessionGroup(targetId: string): Promise<DeleteSessionGroupResult>
   listWorkspaces(): Promise<AgentWorkspace[]>
   createWorkspace(input: {
     name: string
@@ -831,6 +883,7 @@ declare module '@deepseek-ai/cordis' {
     'llm:provider-changed': (provider: LlmProviderConfig | null) => void
     'agent:event': (event: AgentEvent) => void
     'agent:status': (status: AgentStatusSummary) => void
+    'agent:sessions-updated': (event: AgentSessionsUpdatedEvent) => void
     'agent:memories-updated': (entries: AgentMemoryEntry[]) => void
     'agent:tools-updated': () => void
     'agent:emergency-stop': () => void

@@ -2731,24 +2731,24 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       const trimmedSystemPrompt = req.systemPrompt?.trim()
       const trimmedTurnHint = req.turnSystemHint?.trim()
       const trimmedResume = req.resumeContextSummary?.trim()
-      let effectivePrompt: string
+      const prefixParts: string[] = []
       if (isNewSession && trimmedSystemPrompt) {
-        effectivePrompt = `<host_instructions>\n${trimmedSystemPrompt}${
-          attachedHostMcp
-            ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list 或 mcp__${HOST_MCP_SERVER_NAME}__router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、router.skill.read -> router__skill__read、desktop.inspect -> desktop__inspect）。`
-            : ''
-        }\n</host_instructions>\n\n${req.prompt}`
-      } else {
-        const prefixParts: string[] = []
-        if (reopenedForTools && trimmedResume) {
-          prefixParts.push(`<previous_session_context>\n${trimmedResume}\n</previous_session_context>`)
-        }
-        if (trimmedTurnHint) {
-          prefixParts.push(`<host_turn_context>\n${trimmedTurnHint}\n</host_turn_context>`)
-        }
-        effectivePrompt =
-          prefixParts.length > 0 ? `${prefixParts.join('\n\n')}\n\n${req.prompt}` : req.prompt
+        prefixParts.push(
+          `<host_instructions>\n${trimmedSystemPrompt}${
+            attachedHostMcp
+              ? `\n\n[MCP 工具名映射] 宿主已通过 ${HOST_MCP_SERVER_NAME} MCP 服务注入允许的宿主工具。因工具名限制，宿主工具名中的 "." 已映射为 "__"（例如 router.workspace.list -> router__workspace__list 或 mcp__${HOST_MCP_SERVER_NAME}__router__workspace__list、router.comm.ask -> router__comm__ask、router.trigger.create -> router__trigger__create、router.skill.read -> router__skill__read、desktop.inspect -> desktop__inspect）。`
+              : ''
+          }\n</host_instructions>`
+        )
       }
+      if ((isNewSession || reopenedForTools) && trimmedResume) {
+        prefixParts.push(`<previous_session_context>\n${trimmedResume}\n</previous_session_context>`)
+      }
+      if (!(isNewSession && trimmedSystemPrompt) && trimmedTurnHint) {
+        prefixParts.push(`<host_turn_context>\n${trimmedTurnHint}\n</host_turn_context>`)
+      }
+      const effectivePrompt =
+        prefixParts.length > 0 ? `${prefixParts.join('\n\n')}\n\n${req.prompt}` : req.prompt
 
       const res = await conn.request<PromptResponse>('session/prompt', {
         sessionId: acpSessionId,

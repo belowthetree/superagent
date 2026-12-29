@@ -17,12 +17,19 @@ export interface BuildRecentSessionsOptions {
   activeSessionId: string | null
   primarySearchRouterSessionId?: string
   visitTimes?: ReadonlyMap<string, number>
+  activeTabByGroup?: ReadonlyMap<string, string>
 }
 
 export function buildRecentSwitchableSessions(
   opts: BuildRecentSessionsOptions
 ): AgentSessionMeta[] {
-  const { sessions, activeSessionId, primarySearchRouterSessionId, visitTimes } = opts
+  const {
+    sessions,
+    activeSessionId,
+    primarySearchRouterSessionId,
+    visitTimes,
+    activeTabByGroup,
+  } = opts
 
   const routerSessions = sessions.filter((s) => !s.archived && s.sessionKind === 'router')
   const primaryRouter =
@@ -33,22 +40,62 @@ export function buildRecentSwitchableSessions(
     null
   const primaryRouterId = primaryRouter?.id ?? null
 
-  const eligible = sessions.filter((s) => {
-    if (s.archived) return false
-    if (s.sessionKind !== 'router') return true
+  const activeRouters = routerSessions.filter((s) => {
     if (primaryRouterId && s.id === primaryRouterId) return true
     if (activeSessionId && s.id === activeSessionId) return true
     return false
   })
 
-  return [...eligible].sort((a, b) => {
+  // 普通会话过滤 archived || tabArchived 后按 groupId ?? id 聚合
+  const workerGroups = new Map<string, AgentSessionMeta[]>()
+  for (const s of sessions) {
+    if (s.archived || s.tabArchived || s.sessionKind === 'router') continue
+    const key = s.groupId ?? s.id
+    let list = workerGroups.get(key)
+    if (!list) {
+      list = []
+      workerGroups.set(key, list)
+    }
+    list.push(s)
+  }
+
+  const groupRecencyByRepId = new Map<string, number>()
+  const workerRepresentatives: AgentSessionMeta[] = []
+  for (const [key, members] of workerGroups.entries()) {
+    const sortedMembers = [...members].sort((a, b) => {
+      const ao = a.tabOrder ?? Number.MAX_SAFE_INTEGER
+      const bo = b.tabOrder ?? Number.MAX_SAFE_INTEGER
+      if (ao !== bo) return ao - bo
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+      return a.id.localeCompare(b.id)
+    })
+    // 当前激活所在组的代表 sessionId 恒取 activeSessionId 本身，兼容 openOrStepSessionSwitcher
+    let rep =
+      (activeSessionId ? sortedMembers.find((m) => m.id === activeSessionId) : undefined) ??
+      (activeTabByGroup?.get(key)
+        ? sortedMembers.find((m) => m.id === activeTabByGroup.get(key))
+        : undefined) ??
+      sortedMembers[0]
+    if (!rep) continue
+    const groupRecency = Math.max(
+      ...sortedMembers.map((m) => Math.max(m.updatedAt, visitTimes?.get(m.id) ?? 0))
+    )
+    groupRecencyByRepId.set(rep.id, groupRecency)
+    workerRepresentatives.push(rep)
+  }
+
+  const eligible = [...workerRepresentatives, ...activeRouters]
+
+  return eligible.sort((a, b) => {
     if (activeSessionId) {
       const aActive = a.id === activeSessionId
       const bActive = b.id === activeSessionId
       if (aActive !== bActive) return aActive ? -1 : 1
     }
-    const aRecency = Math.max(a.updatedAt, visitTimes?.get(a.id) ?? 0)
-    const bRecency = Math.max(b.updatedAt, visitTimes?.get(b.id) ?? 0)
+    const aRecency =
+      groupRecencyByRepId.get(a.id) ?? Math.max(a.updatedAt, visitTimes?.get(a.id) ?? 0)
+    const bRecency =
+      groupRecencyByRepId.get(b.id) ?? Math.max(b.updatedAt, visitTimes?.get(b.id) ?? 0)
     if (aRecency !== bRecency) return bRecency - aRecency
     if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt
     if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt

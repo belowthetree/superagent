@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import type { AgentMessageProvenance } from './router'
 
 export type ToolRiskLevel = 'read' | 'mutate' | 'dangerous'
@@ -917,6 +918,25 @@ export type AgentMessageBlock =
   | { kind: 'tool-call'; toolCall: AgentToolCallRecord }
   | { kind: 'text'; id: string; text: string }
 
+export const MAX_ACTIVE_AGENTS_PER_SESSION = 12
+export const MAX_TOTAL_AGENTS_PER_SESSION = 36
+
+export const DEFAULT_SESSION_PLACEHOLDER_TITLES: ReadonlySet<string> = new Set([
+  '',
+  '新对话',
+  'New Chat',
+])
+
+export function isDefaultSessionTitle(title?: string | null): boolean {
+  return DEFAULT_SESSION_PLACEHOLDER_TITLES.has((title ?? '').trim())
+}
+
+export interface AgentSessionMessageSeedMeta {
+  fromSessionId: string
+  trustLevel?: 'trusted-user' | 'untrusted-trigger'
+  syncedToExternal?: boolean
+}
+
 export interface AgentSessionMessage {
   id: string
   role: 'system' | 'user' | 'assistant' | 'tool'
@@ -933,7 +953,23 @@ export interface AgentSessionMessage {
   createdAt: number
   /** 当 `kind: 'summary'` 时，表示此检查点所覆盖的 `session.messages` 结束索引（含）。 */
   summarizedThroughIndex?: number
+  /** 仅初始种子检查点消息携带（kind: 'summary'），标记来源与外部运行时同步状态 */
+  seedMeta?: AgentSessionMessageSeedMeta
+  /** 可选消息级信任等级（用于不可信来源污点持久化与 Relay 传播） */
+  trustLevel?: 'trusted-user' | 'untrusted-trigger'
   provenance?: AgentMessageProvenance
+}
+
+export function isSessionUntrustedTainted(
+  messages?: readonly Pick<AgentSessionMessage, 'trustLevel' | 'provenance' | 'seedMeta'>[] | null
+): boolean {
+  if (!messages || messages.length === 0) return false
+  return messages.some(
+    (m) =>
+      m.trustLevel === 'untrusted-trigger' ||
+      m.provenance?.senderKind === 'trigger' ||
+      m.seedMeta?.trustLevel === 'untrusted-trigger'
+  )
 }
 
 export interface AgentQueuedPromptItem {
@@ -999,10 +1035,198 @@ export interface AgentSessionMeta {
   reasoningEffort?: string
   modeId?: string
   tags?: string[]
+  /** 多 Agent 会话组 ID（形如 `grp-...`）；尚未添加过第 2 个 Agent 的单会话可为 undefined */
+  groupId?: string
+  /** 会话组统一标题（侧栏与顶栏展示，同步至组内所有成员） */
+  groupTitle?: string
+  /** 活跃页签排序序号（0-based，连续紧缩；决定横向顺序与 Alt+1..9 映射） */
+  tabOrder?: number
+  /** 页签显示名（未显式设置时按 subagentName / 模型短名派生） */
+  tabLabel?: string
+  /** 页签级归档标记（关闭单页签置为 true；与整会话 archived 严格区分） */
+  tabArchived?: boolean
+  /** 页签归档时间戳 */
+  tabArchivedAt?: number
   createdAt: number
   updatedAt: number
   messageCount: number
   lastPreview?: string
+}
+
+/** 供前端侧栏、页签栏、Ctrl+Tab 切换器及路由工具复用的只读聚合视图 */
+export interface AgentSessionGroupSummary {
+  groupId: string
+  title: string
+  workspaceId?: string
+  pinned: boolean
+  archived: boolean
+  archivedAt?: number
+  updatedAt: number
+  /** 按 tabOrder 升序排列的活跃页签 */
+  activeTabs: AgentSessionMeta[]
+  /** 按 tabArchivedAt 降序排列的已归档页签 */
+  archivedTabs: AgentSessionMeta[]
+}
+
+export type SessionGroupErrorCode =
+  | 'NOT_FOUND'
+  | 'OUT_OF_SCOPE'
+  | 'ROUTER_SESSION_FORBIDDEN'
+  | 'LAST_ACTIVE_TAB_FORBIDDEN'
+  | 'MAX_ACTIVE_TABS_REACHED'
+  | 'MAX_TOTAL_TABS_REACHED'
+  | 'AGENT_TAB_BUSY'
+  | 'AGENT_TAB_ARCHIVED'
+  | 'SELF_RELAY_FORBIDDEN'
+  | 'INVALID_TAB_ORDER'
+  | 'INVALID_INPUT'
+
+export type AgentSessionsUpdatedReason =
+  | 'created'
+  | 'updated'
+  | 'tab-added'
+  | 'tab-archived'
+  | 'tab-restored'
+  | 'tab-reordered'
+  | 'tab-replaced'
+  | 'unread-changed'
+  | 'group-archived'
+  | 'group-deleted'
+
+export interface AgentSessionsUpdatedEvent {
+  reason: AgentSessionsUpdatedReason
+  groupId?: string
+  sessionId?: string
+  ts: number
+}
+
+export const SessionTabLabelSchema = z
+  .string()
+  .trim()
+  .min(1, '页签名称不能为空')
+  .max(32, '页签名称最多 32 个字符')
+
+export const SessionGroupAgentSpecSchema = z
+  .object({
+    subagentId: z.string().trim().min(1).optional(),
+    subagentName: z.string().trim().min(1).optional(),
+    runtimeId: z.string().trim().min(1).optional(),
+    providerKind: z.enum(['llm', 'acp']).optional(),
+    providerId: z.string().trim().min(1).optional(),
+    modelId: z.string().trim().min(1).optional(),
+    reasoningEffort: z.string().trim().min(1).optional(),
+    modeId: z.string().trim().min(1).optional(),
+    tabLabel: SessionTabLabelSchema.optional(),
+    seedFromSessionId: z.string().trim().min(1).optional(),
+    parentRouterId: z.string().trim().min(1).optional(),
+    tags: z.array(z.string().trim().min(1)).optional(),
+  })
+  .refine(
+    (v) => Boolean(v.subagentId || v.runtimeId || v.providerId),
+    { message: '必须指定 subagentId 或显式 runtimeId / providerId' }
+  )
+
+export type SessionGroupAgentSpec = z.infer<typeof SessionGroupAgentSpecSchema>
+
+export const CreateSessionGroupInputSchema = z.object({
+  title: z.string().trim().max(120).optional(),
+  workspaceId: z.string().trim().min(1).optional(),
+  tags: z.array(z.string().trim().min(1)).optional(),
+  agents: z
+    .array(SessionGroupAgentSpecSchema)
+    .min(1, '至少需要 1 个 Agent')
+    .max(MAX_ACTIVE_AGENTS_PER_SESSION, `单会话活跃页签最多 ${MAX_ACTIVE_AGENTS_PER_SESSION} 个`),
+})
+
+export type CreateSessionGroupInput = z.infer<typeof CreateSessionGroupInputSchema>
+
+export interface AddAgentToSessionOptions {
+  runtimeId?: string
+  providerKind?: 'llm' | 'acp'
+  providerId?: string
+  modelId?: string
+  reasoningEffort?: string
+  modeId?: string
+  subagentId?: string
+  subagentName?: string
+  parentRouterId?: string
+  tabLabel?: string
+  seedFromSessionId?: string
+  insertAtOrder?: number
+  tags?: string[]
+}
+
+export interface AddAgentToSessionResult {
+  ok: boolean
+  groupId?: string
+  session?: AgentSessionDetail
+  tabs?: AgentSessionMeta[]
+  errorCode?: SessionGroupErrorCode
+  error?: string
+}
+
+export interface CreateSessionGroupOptions {
+  title?: string
+  workspaceId?: string
+  tags?: string[]
+  parentRouterId?: string
+  agents: Array<{
+    runtimeId?: string
+    providerKind?: 'llm' | 'acp'
+    providerId?: string
+    modelId?: string
+    reasoningEffort?: string
+    modeId?: string
+    subagentId?: string
+    subagentName?: string
+    tabLabel?: string
+    seedFromSessionId?: string
+    parentRouterId?: string
+    tags?: string[]
+  }>
+}
+
+export interface CreateSessionGroupResult {
+  ok: boolean
+  groupId?: string
+  group?: AgentSessionGroupSummary
+  sessions?: AgentSessionDetail[]
+  errorCode?: SessionGroupErrorCode
+  error?: string
+}
+
+export interface ArchiveAgentTabResult {
+  ok: boolean
+  groupId?: string
+  archivedSession?: AgentSessionMeta
+  nextActiveSessionId?: string
+  errorCode?: SessionGroupErrorCode
+  error?: string
+}
+
+export interface RestoreAgentTabResult {
+  ok: boolean
+  groupId?: string
+  session?: AgentSessionMeta
+  errorCode?: SessionGroupErrorCode
+  error?: string
+}
+
+export interface ReplaceAgentTabResult {
+  ok: boolean
+  groupId?: string
+  session?: AgentSessionDetail
+  archivedSession?: AgentSessionMeta
+  errorCode?: SessionGroupErrorCode
+  error?: string
+}
+
+export interface DeleteSessionGroupResult {
+  ok: boolean
+  groupId?: string
+  deletedSessionIds: string[]
+  errorCode?: SessionGroupErrorCode
+  error?: string
 }
 
 export interface AgentSessionMemorySnapshot {
