@@ -60,6 +60,7 @@ import { SandboxHostService } from './services/sandbox-host'
 import { OSBridgeService } from './services/os-bridge'
 import { InspectHostService } from './services/inspect-host'
 import { EdgeDockManagerService } from './services/edge-dock-manager'
+import { NotificationCenterService } from './services/notification-center'
 import { ParkedWindowManager } from './services/parked-window-manager'
 import { DockActivityTracker, type DockActivityReason } from './services/dock-activity-tracker'
 import { ChatToggleController } from './services/chat-toggle-controller'
@@ -2669,6 +2670,7 @@ function performFullShutdownCleanup(): void {
     }
     osb?.restoreTaskbarOnExit()
     hostCtx?.get('osBridge')?.stopAltTabHook()
+    hostCtx?.get('notifications')?.dispose()
     hostCtx?.get('edgeDock')?.dispose()
     dockActivityTracker.dispose()
     parkedWindowManager.dispose()
@@ -3023,6 +3025,44 @@ function createHostDeps(): HostRuntimeDeps {
     },
     getAllWindows,
     toggleOverlayView,
+    openRouterViewer: (routerId?: string) => {
+      if (panicActive) return false
+      if (explorerWindow && !explorerWindow.isDestroyed()) {
+        closeExplorerDeck({ immediate: true, restoreFocus: false })
+      }
+      if (activeOverlayView) toggleOverlayView(null)
+      const primaryId = getPrimaryDisplayId()
+      const wm = hostCtx?.get('wm')
+      const primaryDeckActive = Boolean(wm?.getDeckState(primaryId)?.active)
+      if (primaryDeckActive && !isSmokeTest) {
+        const bundle = shellBundles.get(primaryId)
+        if (bundle) {
+          const win = ensureAgentHomeWindow(primaryId)
+          wm?.deckReturnFromHome({
+            displayId: primaryId,
+            phase: 'router-viewer',
+            focusActive: true,
+          })
+          if (routerId) {
+            const ctxPayload: AgentOverlayContext = {
+              focusRouterId: routerId,
+              nonce: Date.now(),
+            }
+            if (win && !win.isDestroyed() && !win.webContents.isLoading()) {
+              sendToWindow(win, 'agent-home:context', {
+                displayId: primaryId,
+                context: ctxPayload,
+              })
+            } else {
+              bundle.pendingAgentHomeContext = ctxPayload
+            }
+          }
+          return true
+        }
+      }
+      toggleOverlayView('agent', { role: 'search', nonce: Date.now() }, { focus: true })
+      return true
+    },
     getActiveOverlayView: () => activeOverlayView,
     toggleEditMode: (displayId?: string) => {
       broadcastToggleEditMode(displayId)
@@ -3172,6 +3212,8 @@ async function bootHostKernel(): Promise<Context> {
     shellPreloadPath,
   })
   void edgeDock
+  const notifications = new NotificationCenterService(ctx)
+  void notifications
 
   deps.getOverlayPhysicalBounds = (displayId?: string) =>
     getOverlayPhysicalBounds(osBridge, displayId)

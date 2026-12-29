@@ -48,6 +48,15 @@ export interface NormalizedEdgeDockConfig {
 }
 
 export type EdgeDockPhase = 'peek' | 'open' | 'pinned' | 'closing'
+export type EdgeDockSlotKind = 'plugin' | 'builtin-notifications'
+export type EdgeDockIdleVisibility = 'peek' | 'hidden'
+export type EdgeDockPresentMode = 'hover' | 'transient' | 'persistent'
+
+export interface EdgeDockBadge {
+  count: number
+  level: 'info' | 'success' | 'warning' | 'error'
+  text?: string
+}
 
 export interface EdgeDockSlotLayout {
   pluginId: string
@@ -66,6 +75,10 @@ export interface EdgeDockSlotLayout {
 export interface EdgeDockPluginState {
   pluginId: string
   displayId: string
+  slotKind: EdgeDockSlotKind
+  idleVisibility: EdgeDockIdleVisibility
+  presentMode: EdgeDockPresentMode
+  badge?: EdgeDockBadge
   phase: EdgeDockPhase
   pinned: boolean
   autoHidePaused: boolean
@@ -162,7 +175,7 @@ export function computeTopEdgeDockLayout(
     }
 
     const panelW = Math.min(item.config.width, Math.max(220, displayBoundsDip.w - 16))
-    const panelH = Math.min(item.config.height, Math.max(140, displayBoundsDip.h - 24))
+    const panelH = Math.min(item.config.height, Math.max(72, displayBoundsDip.h - 24))
     const earCenterX = slotX + slotPeekW / 2
     const panelX = clamp(
       Math.round(earCenterX - panelW / 2),

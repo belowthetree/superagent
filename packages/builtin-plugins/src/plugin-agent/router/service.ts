@@ -56,7 +56,11 @@ import type {
 } from '@superagent/host-kernel'
 import { RouterStore } from './store'
 import { ScopeGuard } from './scope-guard'
-import { RouterHookEngine, renderProgressActionPrompt } from './hook-engine'
+import {
+  RouterHookEngine,
+  renderProgressActionPrompt,
+  renderUntrustedNotificationActionPrompt,
+} from './hook-engine'
 import {
   DISTILL_BARRIER_TIMEOUT_MS,
   RouterMemoryDistiller,
@@ -168,15 +172,31 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       getRouter: (routerId) => this.store.getRouter(routerId),
       isDistillHookEnabled: () =>
         !this.hookEngine.getDisabledHookIds().includes('builtin:router-memory-distill'),
-      onNotify: (routerId, title, message) => {
-        this.emitRouterEvent({
-          type: 'user-notify',
+      onNotify: (routerId, title, message, routerName) => {
+        const nc = ctx.get('notifications')
+        const res = nc?.notify({
           routerId,
+          ...(routerName ? { routerName } : {}),
           title,
           message,
           level: 'info',
-          ts: Date.now(),
+          displayMode: 'transient',
+          durationMs: 5000,
+          trustLevel: 'trusted-user',
         })
+        if (!res?.suppressedReason) {
+          this.emitRouterEvent({
+            type: 'user-notify',
+            routerId,
+            title,
+            message,
+            level: 'info',
+            displayMode: 'transient',
+            ...(res?.notificationId ? { notificationId: res.notificationId } : {}),
+            handledByNotificationCenter: Boolean(nc),
+            ts: Date.now(),
+          })
+        }
       },
     })
     this.hookEngine.registerHook({
@@ -290,16 +310,39 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       deleteTrigger: (id) => this.deleteTrigger(id),
       probeTrigger: (id, probeOpts) => this.probeTrigger(id, probeOpts),
       notifyUser: (args) => {
-        this.emitRouterEvent({
-          type: 'user-notify',
-          routerId: args.routerId,
-          title: args.title,
-          message: args.message,
-          level: args.level,
-          sessionId: args.sessionId,
-          ts: Date.now(),
-        })
+        const nc = ctx.get('notifications')
+        const res = nc?.notify(args)
+        if (!res?.suppressedReason) {
+          this.emitRouterEvent({
+            type: 'user-notify',
+            routerId: args.routerId,
+            title: args.title,
+            message: args.message,
+            level: args.level,
+            displayMode: args.displayMode ?? 'transient',
+            ...(res?.notificationId ? { notificationId: res.notificationId } : {}),
+            sessionId: args.sessionId,
+            handledByNotificationCenter: Boolean(nc),
+            ts: Date.now(),
+          })
+        }
+        return (
+          res ?? {
+            ok: true,
+            notificationId: '',
+            updated: false,
+            displayMode: args.displayMode ?? 'transient',
+          }
+        )
       },
+      listNotifications: (routerId, listOpts) =>
+        ctx.get('notifications')?.listForRouter(routerId, listOpts) ?? [],
+      dismissNotifications: (routerId, dismissOpts) =>
+        ctx.get('notifications')?.dismissForRouter(routerId, dismissOpts) ?? {
+          ok: true,
+          dismissedCount: 0,
+          dismissedIds: [],
+        },
       listSkills: (routerId, skillOpts) => this.listSkills(routerId, skillOpts),
       readSkill: (skillId, routerId) => this.readSkill(skillId, routerId),
     })
@@ -1620,6 +1663,59 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       router.id === DEFAULT_SEARCH_ROUTER_ID,
       true
     )
+  }
+
+  async dispatchFromNotification(
+    routerId: string,
+    input: {
+      prompt: string
+      notificationId?: string
+      trustLevel?: RouterTrustLevel
+      title?: string
+      actionLabel?: string
+    }
+  ): Promise<{ sessionId: string; runId?: string; queued?: boolean }> {
+    await this.readyPromise
+    const router = await this.store.getRouter(routerId)
+    if (!router || !router.enabled) {
+      throw new Error(`路由 Agent ${routerId} 不存在或未启用`)
+    }
+    const trustLevel: RouterTrustLevel = input.trustLevel ?? 'trusted-user'
+    const isUntrusted = trustLevel === 'untrusted-trigger'
+    const effectivePrompt = isUntrusted
+      ? renderUntrustedNotificationActionPrompt({
+          notificationId: input.notificationId,
+          title: input.title,
+          actionLabel: input.actionLabel,
+          prompt: input.prompt,
+        })
+      : input.prompt
+    const turn: QueuedTriggerTurn = {
+      routerId: router.id,
+      prompt: effectivePrompt,
+      provenance: {
+        senderKind: isUntrusted ? 'trigger' : 'user',
+        senderId: input.notificationId ? `notification:${input.notificationId}` : 'notification-action',
+        senderLabel: isUntrusted
+          ? input.actionLabel
+            ? `触发器通知动作 · ${input.actionLabel}`
+            : '触发器通知动作'
+          : input.actionLabel || '桌面通知快捷动作',
+      },
+      trustLevel,
+      traceId: makeId('trc'),
+      depth: 0,
+      visitedRouterIds: [router.id],
+    }
+    const activeCount = this.activeRunsByRouter.get(router.id)?.size ?? 0
+    if (activeCount >= Math.max(1, router.limits.maxConcurrentRuns)) {
+      const session = await this.resolveRouterSession(router)
+      turn.sessionId = session.id
+      this.enqueueExternalTurn(router.id, turn, 'queue')
+      return { sessionId: session.id, queued: true }
+    }
+    const started = await this.executeRouterTurn(router, turn)
+    return { sessionId: started.sessionId, runId: started.runId }
   }
 
   async executeCommand(req: RouterExecuteCommandRequest): Promise<RouterExecuteCommandResult> {

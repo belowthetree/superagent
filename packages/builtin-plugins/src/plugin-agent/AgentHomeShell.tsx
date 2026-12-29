@@ -115,6 +115,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
             pagerSide={deckState.pagerSide}
             active={isRouterViewer}
             reducedMotion={reducedMotion}
+            preferredRouterId={effectiveContext?.focusRouterId}
             onReturnToChat={onFocusHome}
             onOpenSession={handleOpenSessionFromViewer}
             renderPluginDetailSlot={renderPluginDetailSlot}

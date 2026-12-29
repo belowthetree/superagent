@@ -373,7 +373,18 @@ export type RouterEvent =
   | { type: 'router-run-started'; routerId: string; sessionId: string; runId: string; trustLevel: RouterTrustLevel; ts: number }
   | { type: 'router-run-finished'; routerId: string; sessionId: string; runId: string; status: 'completed' | 'error' | 'cancelled'; ts: number }
   | { type: 'dispatch-updated'; envelope: AgentCommEnvelope; ts: number }
-  | { type: 'user-notify'; routerId: string; title: string; message: string; level?: 'info' | 'warning' | 'error'; sessionId?: string; ts: number }
+  | {
+      type: 'user-notify'
+      routerId: string
+      title: string
+      message: string
+      level?: 'info' | 'success' | 'warning' | 'error'
+      displayMode?: 'transient' | 'persistent'
+      notificationId?: string
+      sessionId?: string
+      handledByNotificationCenter?: boolean
+      ts: number
+    }
 
 export type ProgressStatus =
   | 'idle'

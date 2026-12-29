@@ -1220,7 +1220,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setToolsRefreshTick((t) => t + 1)
       }),
       rpc.on<RouterEvent>('router:event', (ev) => {
-        if (ev?.type === 'user-notify' && ev.message) {
+        if (ev?.type === 'user-notify' && ev.message && !ev.handledByNotificationCenter) {
           showNotice(ev.message)
         }
       }),

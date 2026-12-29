@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronUp, Pin, PinOff, RotateCcw } from 'lucide-react'
 import {
+  NOTIFICATION_SLOT_ID,
   THEME_PRESETS,
   extractDefaultProps,
   resolveShellChromeTheme,
@@ -15,6 +16,7 @@ import { parseWindowHashParams } from '../window-hash'
 import { applyAppearanceToDocument, applyThemeToDocument } from './theme-engine'
 import { IframeSlot } from './iframe-slot'
 import { Tier2Slot } from './tier2-slot'
+import { NotificationEdgeDrawer } from './notification-edge-drawer'
 
 export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const { l } = useI18n()
@@ -85,11 +87,13 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   const phase = dockState?.phase ?? 'peek'
   const displayId = dockState?.displayId ?? hashParams.displayId
+  const isBuiltinNotifications =
+    dockState?.slotKind === 'builtin-notifications' || pluginId === NOTIFICATION_SLOT_ID
   const isDrawerVisible = phase === 'open' || phase === 'pinned'
   const layoutState = dockState?.layout
 
   useEffect(() => {
-    if (!pluginId) return
+    if (!pluginId || isBuiltinNotifications) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && (phase === 'open' || phase === 'pinned')) {
         void rpc.invoke('edgeDock.collapse', pluginId, { forceUnpin: true })
@@ -97,7 +101,7 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [pluginId, phase, rpc])
+  }, [pluginId, phase, isBuiltinNotifications, rpc])
 
   useEffect(() => {
     if (!pluginId || !isDrawerVisible || !layoutState) {
@@ -149,7 +153,15 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     [plugin?.manifest.propsSchema]
   )
 
-  if (!pluginId || !dockState || !plugin) {
+  if (!pluginId || !dockState) {
+    return null
+  }
+
+  if (isBuiltinNotifications) {
+    return <NotificationEdgeDrawer rpc={rpc} dockState={dockState} theme={theme} />
+  }
+
+  if (!plugin) {
     return null
   }
 

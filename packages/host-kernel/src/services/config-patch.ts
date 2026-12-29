@@ -44,7 +44,6 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
     'plugin-agent': { enabled: true },
     'plugin-file-explorer': { enabled: true },
     'builtin.clock-note': { enabled: true },
-    'builtin.edge-drawer-demo': { enabled: true },
     'builtin.tier2-monitor': { enabled: true },
   },
 }

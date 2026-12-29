@@ -1,7 +1,14 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  RouterNotifyDismissInputSchema,
+  RouterNotifyListInputSchema,
+  RouterNotifyUserInputSchema,
   SessionTabLabelSchema,
   isSessionUntrustedTainted,
+  type DesktopNotification,
+  type NotificationDisplayMode,
+  type NotificationNotifyInput,
+  type NotificationNotifyResult,
   type RouterAgentConfig,
   type RouterSkillDetail,
   type RouterSkillMeta,
@@ -29,13 +36,15 @@ export interface RouterToolHostDeps {
   toggleTrigger(id: string, enabled: boolean): Promise<TriggerInstanceConfig | null>
   deleteTrigger(id: string): Promise<boolean>
   probeTrigger(id: string, opts?: { dryRun?: boolean }): Promise<unknown>
-  notifyUser(args: {
-    routerId: string
-    title: string
-    message: string
-    level?: 'info' | 'warning' | 'error'
-    sessionId?: string
-  }): void
+  notifyUser(args: NotificationNotifyInput): NotificationNotifyResult
+  listNotifications(
+    routerId: string,
+    opts?: { status?: 'active' | 'all'; displayMode?: NotificationDisplayMode; limit?: number }
+  ): DesktopNotification[]
+  dismissNotifications(
+    routerId: string,
+    opts: { notificationId?: string; dedupeKey?: string; all?: boolean }
+  ): { ok: true; dismissedCount: number; dismissedIds: string[] }
   listSkills(
     routerId: string,
     opts?: { includeDisabled?: boolean; query?: string; tag?: string }
@@ -1710,33 +1719,183 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     },
   })
 
-  add<{ title: string; message: string; level?: 'info' | 'warning' | 'error'; sessionId?: string }>({
+  add<Record<string, unknown>>({
     name: 'router.notify.user',
     source: 'builtin',
     visibility: 'router',
     risk: 'read',
-    description: '向桌面 UI 推送路由状态或汇总通知',
+    description:
+      '向桌面顶部下拉通知窗推送或按 dedupeKey 原地更新通知（支持短暂 transient 与长期常驻 persistent 模式）',
     inputSchema: {
       type: 'object',
       required: ['title', 'message'],
       properties: {
-        title: { type: 'string' },
-        message: { type: 'string' },
-        level: { type: 'string', enum: ['info', 'warning', 'error'] },
-        sessionId: { type: 'string' },
+        title: { type: 'string', description: '通知标题（1~80 字）' },
+        message: { type: 'string', description: '通知正文（1~1000 字，支持换行）' },
+        level: { type: 'string', enum: ['info', 'success', 'warning', 'error'] },
+        displayMode: {
+          type: 'string',
+          enum: ['transient', 'persistent'],
+          description: 'transient 短暂弹出后自动收起；persistent 长期常驻直至关闭或消警',
+        },
+        durationMs: {
+          type: 'number',
+          description: 'transient 专用展示时长（1500~30000ms，默认 6000）',
+        },
+        expiresAt: {
+          type: 'number',
+          description: '可选绝对过期毫秒时间戳（persistent 亦可设置防永久遗忘）',
+        },
+        dedupeKey: {
+          type: 'string',
+          description: '同路由去重键；命中活跃条目时原地更新（含模式降级），不新建重复卡片',
+        },
+        sessionId: { type: 'string', description: '关联会话 ID（须在作用域内或为路由自身会话）' },
+        workspaceId: { type: 'string', description: '关联工作区 ID（须在作用域内）' },
+        actions: {
+          type: 'array',
+          maxItems: 2,
+          description: '最多 2 个快捷动作按钮',
+          items: {
+            type: 'object',
+            required: ['label', 'kind'],
+            properties: {
+              id: { type: 'string' },
+              label: { type: 'string' },
+              kind: {
+                type: 'string',
+                enum: ['focus-session', 'open-router-viewer', 'open-url', 'copy', 'send-to-router'],
+              },
+              sessionId: { type: 'string' },
+              url: { type: 'string' },
+              copyText: { type: 'string' },
+              prompt: { type: 'string' },
+            },
+          },
+        },
       },
     },
     execute: async (input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
-      deps.notifyUser({
+      const parsed = RouterNotifyUserInputSchema.safeParse(input)
+      if (!parsed.success) {
+        return {
+          ok: false,
+          code: 'INVALID_INPUT',
+          message: parsed.error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; '),
+        }
+      }
+      const data = parsed.data
+
+      const assertNotifySessionAllowed = async (
+        sid: string
+      ): Promise<{ ok: true } | { ok: false; code: string; message: string }> => {
+        if (sid === r.router.persistentSessionId) return { ok: true }
+        const target = await deps.ctx.agent.getSession(sid).catch(() => null)
+        if (target && target.sessionKind === 'router' && target.routerId === r.router.id) {
+          return { ok: true }
+        }
+        const checked = await deps.scopeGuard.assertSessionInScope(r.router, sid)
+        if (!checked.ok) return { ok: false, code: checked.code, message: checked.message }
+        return { ok: true }
+      }
+
+      if (data.sessionId) {
+        const sRes = await assertNotifySessionAllowed(data.sessionId)
+        if (!sRes.ok) return sRes
+      }
+      if (data.actions) {
+        for (const act of data.actions) {
+          if (act.sessionId) {
+            const aRes = await assertNotifySessionAllowed(act.sessionId)
+            if (!aRes.ok) return aRes
+          }
+        }
+      }
+
+      let workspaceName: string | undefined
+      if (data.workspaceId) {
+        const wsRes = await deps.scopeGuard.assertWorkspaceInScope(r.router, data.workspaceId)
+        if (!wsRes.ok) return wsRes
+        workspaceName = wsRes.value.name
+      }
+
+      return deps.notifyUser({
         routerId: r.router.id,
-        title: input.title,
-        message: input.message,
-        level: input.level,
-        sessionId: input.sessionId,
+        routerName: r.router.name,
+        title: data.title,
+        message: data.message,
+        level: data.level,
+        displayMode: data.displayMode,
+        durationMs: data.durationMs,
+        expiresAt: data.expiresAt,
+        dedupeKey: data.dedupeKey,
+        sessionId: data.sessionId,
+        workspaceId: data.workspaceId,
+        workspaceName,
+        trustLevel: toolCtx.trustLevel,
+        actions: data.actions,
       })
-      return { ok: true }
+    },
+  })
+
+  add<Record<string, unknown>>({
+    name: 'router.notify.list',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'read',
+    description: '查询当前路由自身发出的活跃或近期桌面通知（严格隔离跨路由记录）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['active', 'all'] },
+        displayMode: { type: 'string', enum: ['transient', 'persistent'] },
+        limit: { type: 'number', description: '返回条数上限（默认 20，最高 50）' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const parsed = RouterNotifyListInputSchema.safeParse(input ?? {})
+      if (!parsed.success) {
+        return {
+          ok: false,
+          code: 'INVALID_INPUT',
+          message: parsed.error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; '),
+        }
+      }
+      const notifications = deps.listNotifications(r.router.id, parsed.data)
+      return { ok: true, count: notifications.length, notifications }
+    },
+  })
+
+  add<Record<string, unknown>>({
+    name: 'router.notify.dismiss',
+    source: 'builtin',
+    visibility: 'router',
+    risk: 'read',
+    description: '主动撤回或关闭当前路由自身挂出的长期或活跃桌面通知（禁止跨路由操作）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        notificationId: { type: 'string' },
+        dedupeKey: { type: 'string' },
+        all: { type: 'boolean' },
+      },
+    },
+    execute: async (input, toolCtx) => {
+      const r = await requireRouter(toolCtx)
+      if (!r.ok) return r
+      const parsed = RouterNotifyDismissInputSchema.safeParse(input ?? {})
+      if (!parsed.success) {
+        return {
+          ok: false,
+          code: 'INVALID_INPUT',
+          message: parsed.error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; '),
+        }
+      }
+      return deps.dismissNotifications(r.router.id, parsed.data)
     },
   })
 

@@ -24,6 +24,7 @@ import {
   detectRuntimeSystemLocale,
   filterNodesForDisplay,
   formatDisplayBadge,
+  getHighestNotificationLevel,
   resolveDisplayTopbarMode,
   resolveShellChromeTheme,
   resolveSystemLocale,
@@ -41,6 +42,7 @@ import type {
   ExplorerVisibilityEvent,
   FocusBorderState,
   LlmProviderConfig,
+  NotificationCenterState,
   OsAppInfo,
   OsFileInfo,
   OsWindowInfo,
@@ -907,6 +909,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
   const [agentStatus, setAgentStatus] = useState<AgentStatusSummary | null>(null)
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
+  const [notifState, setNotifState] = useState<NotificationCenterState | null>(null)
 
   useEffect(() => {
     void rpc
@@ -1036,9 +1039,42 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         ? topbarModes[currentDisplay.id]
         : hashParams.topbarMode
   const variant: 'full' | 'minimal' = resolvedTopbarMode === 'minimal' ? 'minimal' : 'full'
+  const isPrimaryTopbar = variant === 'full' && (!currentDisplay || currentDisplay.isPrimary)
   const displayBadge = formatDisplayBadge(
     currentDisplay?.id ?? hashParams.displayId,
     displays
+  )
+
+  useEffect(() => {
+    if (!isPrimaryTopbar) {
+      setNotifState(null)
+      return
+    }
+    let alive = true
+    const load = () => {
+      void rpc
+        .invoke<NotificationCenterState>('notifications.getState')
+        .then((st) => {
+          if (alive && st) setNotifState(st)
+        })
+        .catch(() => undefined)
+    }
+    load()
+    const unsubs = [
+      rpc.on<NotificationCenterState>('notifications:state', (st) => {
+        if (alive && st) setNotifState(st)
+      }),
+      rpc.on('host:rebooted', load),
+    ]
+    return () => {
+      alive = false
+      for (const u of unsubs) u()
+    }
+  }, [rpc, isPrimaryTopbar])
+
+  const notificationHighestLevel = useMemo(
+    () => (notifState ? getHighestNotificationLevel(notifState.active) : 'info'),
+    [notifState]
   )
 
   if (!slots.isEnabled('statusbar')) return null
@@ -1054,6 +1090,12 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         pluginCount={plugins.length}
         variant={variant}
         displayBadge={displayBadge}
+        notificationUnreadCount={isPrimaryTopbar ? (notifState?.unreadCount ?? 0) : 0}
+        notificationPersistentCount={isPrimaryTopbar ? (notifState?.persistentCount ?? 0) : 0}
+        notificationHighestLevel={notificationHighestLevel}
+        onToggleNotifications={
+          isPrimaryTopbar ? () => void rpc.invoke('notifications.toggleDrawer') : undefined
+        }
         onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
         onToggleEditMode={() =>
           void rpc.invoke('shell.toggleEditMode', currentDisplay?.id ?? hashParams.displayId)

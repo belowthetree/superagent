@@ -24,10 +24,39 @@ import {
   buildPluginIndexHtml,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
-import {
-  EDGE_DRAWER_DEMO_MANIFEST,
-  EDGE_DRAWER_DEMO_SOURCE_TSX,
-} from '@superagent/builtin-plugins'
+
+const INLINE_DOCK_DRAWER_MANIFEST = {
+  id: 'test.dock-drawer-fixture',
+  name: 'Dock Drawer Fixture',
+  version: '1.0.0',
+  tier: 1 as const,
+  mountMode: 'edge-dock' as const,
+  edgeDock: {
+    edge: 'top' as const,
+    width: 360,
+    height: 240,
+    peekWidth: 112,
+    peekHeight: 10,
+    peekLabel: 'Fixture',
+    order: 0,
+    hoverDelayMs: 110,
+    hideDelayMs: 280,
+    pinnable: true,
+  },
+  defaultRect: { x: 0, y: 0, w: 360, h: 240 },
+  permissions: [],
+}
+
+const INLINE_DOCK_DRAWER_TSX = `import React, { useEffect, useState } from 'react';
+import { Pin } from 'lucide-react';
+export default function DockDrawerFixture() {
+  const [pinned, setPinned] = useState(false);
+  useEffect(() => {
+    const sdk = (window as unknown as { superagent?: { dock?: { onStateChange?: (cb: (s: { pinned?: boolean }) => void) => () => void } } }).superagent;
+    return sdk?.dock?.onStateChange?.((s) => setPinned(Boolean(s?.pinned)));
+  }, []);
+  return <div><Pin size={12} />{pinned ? 'pinned' : 'unpinned'}</div>;
+}`
 
 const tempDirs: string[] = []
 
@@ -292,7 +321,7 @@ describe('Phase 12: edge-dock shared schema & layout engine', () => {
     expect(EdgeDockConfigSchema.safeParse({ edge: 'top', peekHeight: 40 }).success).toBe(false)
     expect(EdgeDockConfigSchema.safeParse({ edge: 'top', peekWidth: 20 }).success).toBe(false)
 
-    expect(DeskPluginManifestSchema.safeParse(EDGE_DRAWER_DEMO_MANIFEST).success).toBe(true)
+    expect(DeskPluginManifestSchema.safeParse(INLINE_DOCK_DRAWER_MANIFEST).success).toBe(true)
     expect(
       DeskPluginManifestSchema.safeParse(makeDockManifest('test.dock-ok')).success
     ).toBe(true)
@@ -663,19 +692,19 @@ describe('Phase 12: EdgeDockManagerService lifecycle & state machine', () => {
   })
 })
 
-describe('Phase 12: builtin.edge-drawer-demo & protocol dock bridge', () => {
-  it('compiles builtin.edge-drawer-demo cleanly via JitCompilerService and injects dock bridge', async () => {
+describe('Phase 12: inline edge-dock fixture & protocol dock bridge', () => {
+  it('compiles inline edge-dock Tier 1 fixture cleanly via JitCompilerService and injects dock bridge', async () => {
     const { ctx } = await createEdgeDockEnv()
     const res = await ctx.jitCompiler.compilePlugin(
-      EDGE_DRAWER_DEMO_MANIFEST.id,
-      EDGE_DRAWER_DEMO_SOURCE_TSX
+      INLINE_DOCK_DRAWER_MANIFEST.id,
+      INLINE_DOCK_DRAWER_TSX
     )
     expect(res.ok).toBe(true)
     expect(res.code).toContain('plugin://shared-runtime/react.js')
     expect(res.code).toContain('plugin://shared-runtime/lucide-react.js')
-    expect(EDGE_DRAWER_DEMO_SOURCE_TSX).toContain('onStateChange')
+    expect(INLINE_DOCK_DRAWER_TSX).toContain('onStateChange')
 
-    const html = buildPluginIndexHtml(EDGE_DRAWER_DEMO_MANIFEST.id)
+    const html = buildPluginIndexHtml(INLINE_DOCK_DRAWER_MANIFEST.id)
     expect(html).toContain("dock: {")
     expect(html).toContain("rpcCall('dock.getState')")
     expect(html).toContain("rpcCall('dock.setPinned', pinned)")

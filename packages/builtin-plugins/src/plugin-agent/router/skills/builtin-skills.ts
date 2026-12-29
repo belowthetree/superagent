@@ -40,11 +40,11 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
     description: '选择 ask/send/broadcast/wait/read_mailbox/delegate_router 的决策矩阵、busyPolicy、审批排查与防重派规则',
     source: 'builtin',
     tags: ['router', 'comm', 'dispatch', 'delegation', 'guide'],
-    requiredTools: ['router.comm.*', 'router.approval.list', 'router.notify.user'],
+    requiredTools: ['router.comm.*', 'router.approval.list', 'router.notify.*'],
     priority: 85,
     content: `# 子会话派发、协作与路由委托指引
 
-适用工具：\`router.comm.ask\` / \`send\` / \`broadcast\` / \`wait\` / \`read_mailbox\` / \`delegate_router\`、\`router.approval.list\`、\`router.notify.user\`。
+适用工具：\`router.comm.ask\` / \`send\` / \`broadcast\` / \`wait\` / \`read_mailbox\` / \`delegate_router\`、\`router.approval.list\`、\`router.notify.user\` / \`list\` / \`dismiss\`。
 
 ## 决策矩阵
 
@@ -58,7 +58,8 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
 | 汇总异步完成通知 / 回执 | \`router.comm.read_mailbox\` | 默认 \`consume: true\` 读取并消费未读消息；仅探查时传 \`consume: false\` |
 | 跨路由协作（如专业域路由） | \`router.comm.delegate_router\` | 受 \`delegateToRouterIds\` 白名单与 \`maxDelegationDepth\` 防环保护；支持 \`waitMode: 'sync' \\| 'async'\` |
 | 排查阻塞原因 | \`router.approval.list\` | 列出当前路由范围内待人工审批的请求，向用户清晰说明风险与目标会话 |
-| 仅向桌面推送状态汇总 | \`router.notify.user\` | \`level: 'info' \\| 'warning' \\| 'error'\`，不打断当前对话 |
+| 推送桌面下拉通知 | \`router.notify.user\` | 普通进度/完成用 \`displayMode: 'transient'\`（默认，自动收起）；需人工介入或持续告警才用 \`'persistent'\`；支持 \`dedupeKey\` 原地更新、\`sessionId\` 与最多 2 个 \`actions\` |
+| 查看或撤回自身通知 | \`router.notify.list\` / \`dismiss\` | 仅操作当前路由自身发出的通知；问题恢复后务必用同一 \`dedupeKey\` 降级为 \`transient\`/\`success\` 或调用 \`dismiss\` 消警 |
 
 ## 并发与防重派规则
 1. **禁止重复派发**：工具返回 \`status: "running-async"\` 或 \`"waiting-approval"\` 时，任务已在执行或等待审批。记录 \`dispatchId\`，向用户说明状态或改用 \`router.comm.wait\` / \`router.approval.list\`，不要再次调用 \`ask\`/\`send\`。

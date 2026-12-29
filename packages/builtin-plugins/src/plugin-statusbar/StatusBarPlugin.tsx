@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import {
+  Bell,
   Search,
   ShieldCheck,
   Monitor,
@@ -15,6 +16,7 @@ import type {
   AgentStatusSummary,
   DesktopAttachStatus,
   LlmProviderConfig,
+  NotificationLevel,
   ThemePresetId,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
@@ -49,6 +51,11 @@ export interface StatusBarPluginProps {
   onOpenHealth: () => void
   onRebootHost: () => void
   onQuit?: () => void
+  /** 仅主屏完整顶栏使用：通知中心未读计数、常驻提醒计数、最高级别与切换回调。 */
+  notificationUnreadCount?: number
+  notificationPersistentCount?: number
+  notificationHighestLevel?: NotificationLevel
+  onToggleNotifications?: () => void
 }
 
 /**
@@ -72,6 +79,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   onOpenHealth,
   onRebootHost,
   onQuit,
+  notificationUnreadCount = 0,
+  notificationPersistentCount = 0,
+  notificationHighestLevel = 'info',
+  onToggleNotifications,
 }) => {
   const { l, locale } = useI18n()
   const [clock, setClock] = useState(() => new Date())
@@ -276,6 +287,43 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         </button>
 
         <span className="pl-2 ml-0.5 font-medium tabular-nums">{timeStr}</span>
+
+        {onToggleNotifications && (() => {
+          const hasAlert = notificationUnreadCount > 0 || notificationPersistentCount > 0
+          const isUrgent =
+            notificationHighestLevel === 'error' || notificationHighestLevel === 'warning'
+          const tooltip = hasAlert
+            ? l(
+                '通知中心（未读 {unread}，常驻 {pinned}）',
+                'Notifications ({unread} unread, {pinned} pinned)',
+                { unread: notificationUnreadCount, pinned: notificationPersistentCount }
+              )
+            : l('通知中心（点击查看历史通知）', 'Notifications (click to view history)')
+          return (
+            <button
+              type="button"
+              onClick={onToggleNotifications}
+              className="desk-menu-item desk-menu-icon desk-pressable relative"
+              style={{
+                color: hasAlert ? 'var(--desk-text-primary)' : 'var(--desk-text-secondary)',
+                opacity: hasAlert ? 1 : 0.6,
+              }}
+              title={tooltip}
+              aria-label={tooltip}
+            >
+              <Bell size={13} />
+              {hasAlert && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-[5px] right-[5px] w-[6px] h-[6px] rounded-full"
+                  style={{
+                    background: isUrgent ? 'var(--desk-danger)' : 'var(--desk-accent)',
+                  }}
+                />
+              )}
+            </button>
+          )
+        })()}
 
         {onQuit && (
           <button

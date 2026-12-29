@@ -62,6 +62,12 @@ import type {
   LlmStreamCallbacks,
   McpServerHealth,
   MonitorsConfig,
+  NotificationActionResult,
+  NotificationCenterState,
+  NotificationDisplayMode,
+  NotificationNotifyInput,
+  NotificationNotifyResult,
+  DesktopNotification,
   PluginRect,
   ProviderModelsResponse,
   RecoverySnapshot,
@@ -605,6 +611,7 @@ export interface HostRuntimeDeps {
     targetOrContext?: string | AgentOverlayContext,
     opts?: { focus?: boolean }
   ) => void
+  openRouterViewer?: (routerId?: string) => boolean
   getActiveOverlayView?: () => 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
   toggleEditMode?: (displayId?: string) => void
   openRecovery?: (snapshot: RecoverySnapshot) => void
@@ -671,6 +678,11 @@ export interface EdgeDockServiceContract {
   reconcile(): void
   list(): EdgeDockPluginState[]
   getState(pluginId: string): EdgeDockPluginState | null
+  registerBuiltinSlot(spec: import('./services/edge-dock-manager').BuiltinEdgeDockSlotSpec): void
+  unregisterBuiltinSlot(slotId: string): void
+  updateBuiltinSlot(slotId: string, patch: import('./services/edge-dock-manager').BuiltinEdgeDockSlotPatch): boolean
+  presentSlot(slotId: string, opts: import('./services/edge-dock-manager').EdgeDockPresentOptions): boolean
+  setDynamicHeight(slotId: string, heightDip: number): boolean
   open(pluginId: string, opts?: { focus?: boolean }): boolean
   collapse(pluginId: string, opts?: { immediate?: boolean; forceUnpin?: boolean }): boolean
   setPinned(pluginId: string, pinned: boolean): boolean
@@ -689,6 +701,29 @@ export interface EdgeDockServiceContract {
   getWindows(): Electron.BrowserWindow[]
   suspendForPanic(): void
   resumeFromPanic(): void
+  dispose(): void
+}
+
+export interface NotificationCenterServiceContract {
+  getState(): NotificationCenterState
+  notify(input: NotificationNotifyInput): NotificationNotifyResult
+  dismiss(id: string): boolean
+  dismissAll(opts?: { includePersistent?: boolean }): { dismissedCount: number }
+  clearHistory(): boolean
+  setFolded(folded: boolean): NotificationCenterState
+  setHoverPaused(paused: boolean): NotificationCenterState
+  toggleDrawer(): NotificationCenterState
+  openHistory(): NotificationCenterState
+  listForRouter(
+    routerId: string,
+    opts?: { status?: 'active' | 'all'; displayMode?: NotificationDisplayMode; limit?: number }
+  ): DesktopNotification[]
+  dismissForRouter(
+    routerId: string,
+    opts: { notificationId?: string; dedupeKey?: string; all?: boolean }
+  ): { ok: true; dismissedCount: number; dismissedIds: string[] }
+  triggerAction(notificationId: string, actionId: string): Promise<NotificationActionResult>
+  flushPersist(): Promise<void>
   dispose(): void
 }
 
@@ -822,6 +857,16 @@ export interface AgentRouterServiceContract {
   reloadSkills(): Promise<{ count: number; userCount: number }>
   dispatchFromSearch(routerId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
   dispatchToRouterSession(routerId: string, sessionId: string, req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
+  dispatchFromNotification(
+    routerId: string,
+    input: {
+      prompt: string
+      notificationId?: string
+      trustLevel?: RouterTrustLevel
+      title?: string
+      actionLabel?: string
+    }
+  ): Promise<{ sessionId: string; runId?: string; queued?: boolean }>
   executeCommand(req: RouterExecuteCommandRequest): Promise<RouterExecuteCommandResult>
   resetRouterSession(
     routerId: string,
@@ -866,6 +911,7 @@ declare module '@deepseek-ai/cordis' {
     osBridge: OSBridgeService
     inspectHost: InspectHostService
     edgeDock: EdgeDockServiceContract
+    notifications: NotificationCenterServiceContract
     llm: LlmServiceContract
     agent: AgentServiceContract
     agentRouter: AgentRouterServiceContract
@@ -892,6 +938,7 @@ declare module '@deepseek-ai/cordis' {
     'router:status': (status: RouterStatusSummary) => void
     'router:progress-updated': (event: RouterProgressUpdatedEvent) => void
     'router:hooks-updated': (event: RouterHooksUpdatedEvent) => void
+    'notifications:state': (state: NotificationCenterState) => void
   }
 }
 

@@ -157,7 +157,10 @@ export function hasEligibleHumanMessages(
       m.kind !== 'error'
   )
   const humanCount = valid.filter(
-    (m) => m.role === 'user' && (!m.provenance || m.provenance.senderKind === 'user')
+    (m) =>
+      m.role === 'user' &&
+      m.trustLevel !== 'untrusted-trigger' &&
+      (!m.provenance || m.provenance.senderKind === 'user')
   ).length
   const threshold = Math.max(1, Math.floor(minMessages))
   return {
@@ -185,7 +188,7 @@ export function buildDistillTranscript(
     if (msg.kind === 'error' || msg.role === 'tool' || msg.role === 'system') {
       continue
     }
-    if (msg.provenance?.senderKind === 'trigger') {
+    if (msg.provenance?.senderKind === 'trigger' || msg.trustLevel === 'untrusted-trigger') {
       const safe = clipText(stripTriggerEventPayloads(msg.content), 200)
       entries.push(`[外部触发事件摘要 - 不可作为用户偏好来源]: ${safe}`)
       continue
@@ -261,7 +264,7 @@ export interface RouterMemoryDistillerOptions {
   llmTimeoutMs?: number
   getRouter?: (routerId: string) => Promise<RouterAgentConfig | null>
   isDistillHookEnabled?: () => boolean
-  onNotify?: (routerId: string, title: string, message: string) => void
+  onNotify?: (routerId: string, title: string, message: string, routerName?: string) => void
 }
 
 export class RouterMemoryDistiller {
@@ -269,7 +272,12 @@ export class RouterMemoryDistiller {
   private readonly llmTimeoutMs: number
   private readonly getRouter?: (routerId: string) => Promise<RouterAgentConfig | null>
   private readonly isDistillHookEnabled?: () => boolean
-  private readonly onNotify?: (routerId: string, title: string, message: string) => void
+  private readonly onNotify?: (
+    routerId: string,
+    title: string,
+    message: string,
+    routerName?: string
+  ) => void
   private distillTail: Promise<void> = Promise.resolve()
   private readonly activeControllers = new Set<AbortController>()
   private readonly pendingByRouter = new Map<string, Promise<void>>()
@@ -510,7 +518,8 @@ export class RouterMemoryDistiller {
         this.onNotify?.(
           router.id,
           '长期记忆已更新',
-          `已根据上一会话更新长期记忆（${updatedCount}/${maxLines} 行）`
+          `已根据上一会话更新长期记忆（${updatedCount}/${maxLines} 行）`,
+          router.name
         )
       }
     } catch (err) {

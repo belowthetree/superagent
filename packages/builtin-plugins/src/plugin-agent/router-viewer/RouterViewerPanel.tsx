@@ -71,6 +71,7 @@ export interface RouterViewerPanelProps {
   onReturnToChat: () => void
   onOpenSession: (sessionId: string) => void
   renderPluginDetailSlot?: (req: PluginDetailSlotRequest) => React.ReactNode
+  preferredRouterId?: string | null
   initialOverview?: RouterViewerOverview | null
   initialDetail?: RouterViewerDetail | null
 }
@@ -136,6 +137,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
   onReturnToChat,
   onOpenSession,
   renderPluginDetailSlot,
+  preferredRouterId = null,
   initialOverview = null,
   initialDetail = null,
 }) => {
@@ -271,6 +273,15 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
   useEffect(() => {
     setSessionFilterOverride(null)
   }, [nav.selectedRouterId, active])
+
+  useEffect(() => {
+    if (!preferredRouterId) return
+    setNav((prev) =>
+      prev.selectedRouterId === preferredRouterId
+        ? prev
+        : { ...prev, selectedRouterId: preferredRouterId, activeItemKey: null }
+    )
+  }, [preferredRouterId])
 
   // 90s TTL 查看器活跃租约：每 30s 续租，失焦/隐藏/离开即刻释放
   useEffect(() => {

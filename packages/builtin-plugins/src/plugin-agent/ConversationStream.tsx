@@ -852,21 +852,30 @@ const TurnView: React.FC<{
             style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
           >
             <span>{l('你', 'You')}</span>
-            {userMsg.provenance && userMsg.provenance.senderKind !== 'user' && (
-              <span className="desk-chip h-4 px-1.5 text-[9.5px]">
-                {userMsg.provenance.senderKind === 'router'
-                  ? l('来自路由 · {sender}', 'From router · {sender}', {
-                      sender: userMsg.provenance.senderLabel || userMsg.provenance.senderId,
-                    })
-                  : userMsg.provenance.senderKind === 'trigger'
-                    ? l('来自触发器 · {sender}', 'From trigger · {sender}', {
+            {userMsg.provenance &&
+              (userMsg.provenance.senderKind !== 'user' ||
+                userMsg.provenance.senderId === 'notification-action' ||
+                userMsg.provenance.senderId.startsWith('notification:')) && (
+                <span className="desk-chip h-4 px-1.5 text-[9.5px]">
+                  {userMsg.provenance.senderKind === 'router'
+                    ? l('来自路由 · {sender}', 'From router · {sender}', {
                         sender: userMsg.provenance.senderLabel || userMsg.provenance.senderId,
                       })
-                    : l('来自插件 · {sender}', 'From plugin · {sender}', {
-                        sender: userMsg.provenance.senderLabel || userMsg.provenance.senderId,
-                      })}
-              </span>
-            )}
+                    : userMsg.provenance.senderKind === 'trigger'
+                      ? l('来自触发器 · {sender}', 'From trigger · {sender}', {
+                          sender: userMsg.provenance.senderLabel || userMsg.provenance.senderId,
+                        })
+                      : userMsg.provenance.senderKind === 'user'
+                        ? l('来自通知 · {sender}', 'From notification · {sender}', {
+                            sender:
+                              userMsg.provenance.senderLabel ||
+                              l('桌面通知快捷动作', 'Notification action'),
+                          })
+                        : l('来自插件 · {sender}', 'From plugin · {sender}', {
+                            sender: userMsg.provenance.senderLabel || userMsg.provenance.senderId,
+                          })}
+                </span>
+              )}
             <span>{formatShortTime(userMsg.createdAt)}</span>
           </div>
           <div
