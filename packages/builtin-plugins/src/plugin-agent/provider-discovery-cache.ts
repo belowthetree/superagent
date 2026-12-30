@@ -28,6 +28,8 @@ export interface ProviderDiscoveryCacheEntry {
   reasoningOptions?: ReasoningOptionItem[]
   currentReasoning?: string
   reasoningByModel?: Record<string, ProviderReasoningSnapshot>
+  supportsFork?: boolean
+  supportsRewind?: boolean
   configFingerprint?: string
   updatedAt: number
 }

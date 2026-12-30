@@ -34,6 +34,7 @@ import {
   type CreateSessionGroupOptions,
   type CreateSessionGroupResult,
   type DeleteSessionGroupResult,
+  type ForkSessionTurnResult,
   type LlmImagePart,
   type LlmMessage,
   type ReplaceAgentTabResult,
@@ -259,6 +260,18 @@ function deriveTabLabelFromDetail(meta: Partial<AgentSessionMeta>): string {
   const rt = meta.runtimeId?.trim()
   if (rt && rt !== 'builtin') return rt.slice(0, 32)
   return 'Agent'
+}
+
+function deriveBranchTabLabel(sourceLabel: string, existingLabels: readonly string[]): string {
+  const taken = new Set(existingLabels.map((s) => s.trim()))
+  const cleanBase = sourceLabel.trim() || 'Agent'
+  for (let n = 1; n <= 99; n += 1) {
+    const suffix = n === 1 ? ' · 分支' : ` · 分支 ${n}`
+    const maxBase = Math.max(1, 32 - suffix.length)
+    const candidate = `${cleanBase.slice(0, maxBase).trim()}${suffix}`
+    if (!taken.has(candidate)) return candidate
+  }
+  return `分支 ${Date.now().toString(36).slice(-4)}`.slice(0, 32)
 }
 
 function escapeResumeContextTag(text: string): string {
@@ -1967,6 +1980,247 @@ export class AgentSessionStore {
     })
   }
 
+  async forkSessionToNewTab(
+    sourceSessionId: string,
+    opts: { throughMessageIndex: number; tabLabel?: string }
+  ): Promise<ForkSessionTurnResult> {
+    return this.enqueue(async () => {
+      const index = await this.readIndex()
+      const resolved = await this.resolveGroupMembersUnlocked(sourceSessionId, index)
+      const source = resolved.details.find((d) => d.id === sourceSessionId)
+      if (!source) {
+        return { ok: false, errorCode: 'NOT_FOUND', error: `未找到会话: ${sourceSessionId}` }
+      }
+      if (resolved.details.some((d) => d.sessionKind === 'router')) {
+        return {
+          ok: false,
+          errorCode: 'ROUTER_SESSION_FORBIDDEN',
+          error: '路由自身会话不支持分支页签',
+        }
+      }
+      const activeMembers = resolved.details.filter((d) => !d.tabArchived)
+      if (activeMembers.length >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+        return {
+          ok: false,
+          errorCode: 'MAX_ACTIVE_TABS_REACHED',
+          error: `单会话活跃 Agent 页签已达上限（最多 ${MAX_ACTIVE_AGENTS_PER_SESSION} 个）`,
+        }
+      }
+      if (resolved.details.length >= MAX_TOTAL_AGENTS_PER_SESSION) {
+        return {
+          ok: false,
+          errorCode: 'MAX_TOTAL_TABS_REACHED',
+          error: `单会话 Agent 页签总数（含已归档）已达上限（最多 ${MAX_TOTAL_AGENTS_PER_SESSION} 个）`,
+        }
+      }
+      const throughIdx = opts.throughMessageIndex
+      if (!Number.isInteger(throughIdx) || throughIdx < 0 || throughIdx >= source.messages.length) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_INPUT',
+          error: `无效的分支消息位置: ${throughIdx}`,
+        }
+      }
+
+      let validatedLabel: string
+      if (opts.tabLabel !== undefined && opts.tabLabel.trim().length > 0) {
+        const parsedLabel = SessionTabLabelSchema.safeParse(opts.tabLabel)
+        if (!parsedLabel.success) {
+          return {
+            ok: false,
+            errorCode: 'INVALID_INPUT',
+            error: parsedLabel.error.issues[0]?.message ?? '页签名称不合法',
+          }
+        }
+        validatedLabel = parsedLabel.data
+      } else {
+        validatedLabel = deriveBranchTabLabel(
+          source.tabLabel ?? deriveTabLabelFromDetail(source),
+          resolved.details.map((d) => d.tabLabel ?? deriveTabLabelFromDetail(d))
+        )
+      }
+
+      const now = Date.now()
+      const groupId = resolved.groupId ?? makeGroupId()
+      const anchor = activeMembers[0] ?? resolved.details[0]
+      const groupTitle = anchor.groupTitle ?? anchor.title
+      const inheritedParentRouterId =
+        source.parentRouterId ||
+        resolved.details.find((d) => Boolean(d.parentRouterId))?.parentRouterId
+
+      if (!resolved.groupId) {
+        for (const d of resolved.details) {
+          d.groupId = groupId
+          d.groupTitle = groupTitle
+          if (d.tabOrder === undefined && !d.tabArchived) d.tabOrder = 0
+          if (!d.tabLabel) d.tabLabel = deriveTabLabelFromDetail(d)
+        }
+      }
+
+      const newSessionId = makeSessionId()
+      const srcAttDir = path.resolve(this.sessionAttachmentsDir(source.id))
+      const dstAttDir = path.resolve(this.sessionAttachmentsDir(newSessionId))
+      const copiedRelPathMap = new Map<string, string>()
+      let createdDstAttDir = false
+
+      const slice = source.messages.slice(0, throughIdx + 1)
+      const clonedMessages: AgentSessionMessage[] = []
+      try {
+        for (let i = 0; i < slice.length; i += 1) {
+          const cloned = structuredClone(slice[i])
+          cloned.id = `msg-${now.toString(36)}-${i}-${Math.random().toString(16).slice(2, 6)}`
+          if (cloned.attachments && cloned.attachments.length > 0) {
+            const nextAtts: AgentSessionAttachment[] = []
+            for (const att of cloned.attachments) {
+              if (att.kind !== 'image') {
+                nextAtts.push(att)
+                continue
+              }
+              const cachedRel = copiedRelPathMap.get(att.relativePath)
+              if (cachedRel) {
+                nextAtts.push({ ...att, relativePath: cachedRel })
+                continue
+              }
+              const srcAbs = path.resolve(this.agentDir, att.relativePath)
+              if (!srcAbs.startsWith(`${srcAttDir}${path.sep}`)) continue
+              const fileName = path.basename(srcAbs)
+              if (!createdDstAttDir) {
+                await fsp.mkdir(dstAttDir, { recursive: true })
+                createdDstAttDir = true
+              }
+              const dstAbs = path.join(dstAttDir, fileName)
+              try {
+                await fsp.copyFile(srcAbs, dstAbs)
+              } catch {
+                continue
+              }
+              const nextRel = path.posix.join('attachments', newSessionId, fileName)
+              copiedRelPathMap.set(att.relativePath, nextRel)
+              nextAtts.push({ ...att, relativePath: nextRel })
+            }
+            if (nextAtts.length > 0) cloned.attachments = nextAtts
+            else delete cloned.attachments
+          }
+          clonedMessages.push(cloned)
+        }
+
+        const sortedActive = [...activeMembers].sort(
+          (a, b) => (a.tabOrder ?? 0) - (b.tabOrder ?? 0)
+        )
+        const sourceIdx = sortedActive.findIndex((d) => d.id === source.id)
+        const insertOrder = sourceIdx >= 0 ? sourceIdx + 1 : sortedActive.length
+
+        const newSession: AgentSessionDetail = {
+          id: newSessionId,
+          title: groupTitle,
+          pinned: resolved.details.some((d) => d.pinned),
+          ...(anchor.archived ? { archived: true, archivedAt: anchor.archivedAt ?? now } : {}),
+          runtimeId: source.runtimeId,
+          ...(source.workspaceId ? { workspaceId: source.workspaceId } : {}),
+          sessionKind: 'worker',
+          ...(inheritedParentRouterId ? { parentRouterId: inheritedParentRouterId } : {}),
+          ...(source.subagentId ? { subagentId: source.subagentId } : {}),
+          ...(source.subagentName ? { subagentName: source.subagentName } : {}),
+          ...(source.providerKind ? { providerKind: source.providerKind } : {}),
+          ...(source.providerId ? { providerId: source.providerId } : {}),
+          ...(source.modelId ? { modelId: source.modelId } : {}),
+          ...(source.reasoningEffort ? { reasoningEffort: source.reasoningEffort } : {}),
+          ...(source.modeId ? { modeId: source.modeId } : {}),
+          ...(source.tags && source.tags.length > 0 ? { tags: [...source.tags] } : {}),
+          groupId,
+          groupTitle,
+          tabOrder: insertOrder,
+          tabLabel: validatedLabel,
+          tabLabelCustom: true,
+          createdAt: now,
+          updatedAt: now,
+          messageCount: 0,
+          messages: clonedMessages,
+          approvals: [],
+        }
+
+        sortedActive.splice(insertOrder, 0, newSession)
+        sortedActive.forEach((d, idx) => {
+          d.tabOrder = idx
+        })
+        const allDetails = [...resolved.details, newSession]
+        this.compactActiveTabOrders(allDetails)
+        await this.batchWriteDetailsUnlocked(allDetails, index)
+
+        return {
+          ok: true,
+          groupId,
+          session: newSession,
+          tabs: sortedActive.map((d) => this.extractMeta(d)),
+        }
+      } catch (err) {
+        if (createdDstAttDir) {
+          await fsp.rm(dstAttDir, { recursive: true, force: true }).catch(() => undefined)
+        }
+        throw err
+      }
+    })
+  }
+
+  async truncateMessagesBefore(
+    sessionId: string,
+    userMessageId: string
+  ): Promise<{ detail: AgentSessionDetail; removedCount: number } | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      const idx = detail.messages.findIndex((m) => m.id === userMessageId)
+      if (idx < 0) return null
+      const removedCount = detail.messages.length - idx
+      detail.messages = detail.messages.slice(0, idx)
+      detail.updatedAt = Date.now()
+      if (
+        detail.lastDistilledMessageId &&
+        !detail.messages.some((m) => m.id === detail.lastDistilledMessageId)
+      ) {
+        delete detail.lastDistilledMessageId
+        delete detail.lastDistilledAt
+      }
+      await this.writeSessionUnlocked(detail)
+      return { detail, removedCount }
+    })
+  }
+
+  async truncateMessagesAfterTurn(
+    sessionId: string,
+    userMessageId: string
+  ): Promise<{ detail: AgentSessionDetail; removedCount: number } | null> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return null
+      const userIdx = detail.messages.findIndex((m) => m.id === userMessageId)
+      if (userIdx < 0) return null
+      let nextUserIdx = -1
+      for (let i = userIdx + 1; i < detail.messages.length; i += 1) {
+        const m = detail.messages[i]
+        if (m.role === 'user' && m.kind !== 'summary' && m.kind !== 'error') {
+          nextUserIdx = i
+          break
+        }
+      }
+      const cutIdx = nextUserIdx >= 0 ? nextUserIdx : detail.messages.length
+      const removedCount = detail.messages.length - cutIdx
+      if (removedCount > 0) {
+        detail.messages = detail.messages.slice(0, cutIdx)
+        detail.updatedAt = Date.now()
+        if (
+          detail.lastDistilledMessageId &&
+          !detail.messages.some((m) => m.id === detail.lastDistilledMessageId)
+        ) {
+          delete detail.lastDistilledMessageId
+          delete detail.lastDistilledAt
+        }
+        await this.writeSessionUnlocked(detail)
+      }
+      return { detail, removedCount }
+    })
+  }
+
   async markSeedSyncedToExternal(sessionId: string, messageId: string): Promise<boolean> {
     return this.enqueue(async () => {
       const detail = await this.getSession(sessionId)
@@ -2093,8 +2347,35 @@ export class AgentSessionStore {
       } else if (patch.routerTargetOverridden === false) {
         delete detail.routerTargetOverridden
       }
+      if (detail.acpSessionRuntimeId && detail.acpSessionRuntimeId !== patch.runtimeId) {
+        delete detail.acpSessionId
+        delete detail.acpSessionCwd
+        delete detail.acpSessionRuntimeId
+      }
       await this.writeSessionUnlocked(detail)
       return this.extractMeta(detail)
+    })
+  }
+
+  async setSessionAcpBinding(
+    sessionId: string,
+    binding: { acpSessionId: string; cwd?: string; runtimeId: string } | null
+  ): Promise<boolean> {
+    return this.enqueue(async () => {
+      const detail = await this.getSession(sessionId)
+      if (!detail) return false
+      if (binding === null) {
+        delete detail.acpSessionId
+        delete detail.acpSessionCwd
+        delete detail.acpSessionRuntimeId
+      } else {
+        detail.acpSessionId = binding.acpSessionId
+        detail.acpSessionRuntimeId = binding.runtimeId
+        if (binding.cwd && binding.cwd.trim()) detail.acpSessionCwd = binding.cwd.trim()
+        else delete detail.acpSessionCwd
+      }
+      await this.writeSessionUnlocked(detail, { skipIndexIfMetaUnchanged: true })
+      return true
     })
   }
 

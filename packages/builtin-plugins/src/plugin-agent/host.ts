@@ -12,6 +12,8 @@ import {
   DEFAULT_AGENT_TOOLS_POLICY,
   DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
   DEFAULT_SEARCH_ROUTER_ID,
+  MAX_ACTIVE_AGENTS_PER_SESSION,
+  MAX_TOTAL_AGENTS_PER_SESSION,
   canonicalizeToolArgs,
   estimateModelContextWindow,
   isDefaultSessionTitle,
@@ -41,6 +43,7 @@ import {
   type AgentResolvedImageAttachment,
   type AgentRunStatus,
   type AgentRuntimeInfo,
+  type AgentSessionActionsState,
   type AgentSessionAttachment,
   type AgentSessionDetail,
   type AgentSessionGroupSummary,
@@ -61,6 +64,7 @@ import {
   type ExternalMcpAccessPreset,
   type ExternalMcpServerStatus,
   type ExternalMcpTokenMeta,
+  type ForkSessionTurnResult,
   type GetRemainingQuotasOptions,
   type LlmMessage,
   type McpServerHealth,
@@ -68,6 +72,7 @@ import {
   type ProviderModelsResponse,
   type ProviderReasoningSnapshot,
   type ProviderRemainingQuota,
+  type RegenerateSessionTurnResult,
   type RemainingQuotasSnapshot,
   type ReplaceAgentTabResult,
   type RestoreAgentTabResult,
@@ -101,6 +106,7 @@ import { applyAgentEventToBlocks, deriveToolCallMeta } from './conversation-mode
 import { createExternalRuntimeBridge } from './external-runtimes'
 import {
   AcpRuntimeAdapter,
+  computeSessionActionsState,
   type AcpBackgroundContinuationHandle,
   type AcpConnectionFactory,
   type AcpPermissionBridge,
@@ -137,6 +143,7 @@ interface ActiveRunState {
   runId: string
   sessionId: string
   runtimeId: string
+  userMessageId?: string
   status: AgentRunStatus
   step: number
   startedAt: number
@@ -1060,6 +1067,16 @@ export class AgentService extends Service implements AgentServiceContract {
             snapshot.modes && snapshot.modes.length > 0
               ? snapshot.modes
               : prev?.modes,
+          ...(snapshot.supportsFork !== undefined
+            ? { supportsFork: snapshot.supportsFork }
+            : prev?.supportsFork !== undefined
+              ? { supportsFork: prev.supportsFork }
+              : {}),
+          ...(snapshot.supportsRewind !== undefined
+            ? { supportsRewind: snapshot.supportsRewind }
+            : prev?.supportsRewind !== undefined
+              ? { supportsRewind: prev.supportsRewind }
+              : {}),
           ...(resolvedFingerprint ? { configFingerprint: resolvedFingerprint } : {}),
           updatedAt: Date.now(),
         }
@@ -1130,6 +1147,21 @@ export class AgentService extends Service implements AgentServiceContract {
               quotaRunner: this.state.acpQuotaRunner ?? undefined,
               onDiscoveryUpdate: (snap) => this.handleAdapterDiscoveryUpdate(snap),
               onModeEvent: (ev) => this.handleAdapterModeEvent(ev),
+              onSessionCursorsChanged: (info) => {
+                void this.broadcastSessionActionsState(info.localSessionId)
+              },
+              onAgentInitiatedRewind: (info) => {
+                void this.handleAgentInitiatedRewind(info)
+              },
+              onSessionBound: (info) => {
+                void this.sessionStore
+                  .setSessionAcpBinding(info.localSessionId, {
+                    acpSessionId: info.acpSessionId,
+                    cwd: info.cwd,
+                    runtimeId: info.runtimeId,
+                  })
+                  .catch(() => undefined)
+              },
               onBackgroundSessionActivity: (info) => this.attachBackgroundAcpContinuation(info),
               ...(this.acpCancelGraceMs !== undefined
                 ? { cancelGraceMs: this.acpCancelGraceMs }
@@ -1430,6 +1462,15 @@ export class AgentService extends Service implements AgentServiceContract {
       'agent.setSessionMode',
       (sessionId: string | undefined, runtimeId: string, modeId: string) =>
         this.setSessionMode(sessionId, runtimeId, modeId)
+    )
+    gw.expose('agent.getSessionActionsState', (sessionId: string) =>
+      this.getSessionActionsState(sessionId)
+    )
+    gw.expose('agent.forkSessionTurn', (sessionId: string, userMessageId: string) =>
+      this.forkSessionTurn(sessionId, userMessageId)
+    )
+    gw.expose('agent.regenerateSessionTurn', (sessionId: string, userMessageId: string) =>
+      this.regenerateSessionTurn(sessionId, userMessageId)
     )
     gw.expose('agent.getConfig', () => this.getConfig())
     gw.expose('agent.updateConfig', (patch: Partial<AgentConfig>) => this.updateConfig(patch))
@@ -3131,6 +3172,327 @@ export class AgentService extends Service implements AgentServiceContract {
     return st.status === 'running' || st.status === 'waiting-approval' || st.queueLength > 0
   }
 
+  private async broadcastSessionActionsState(sessionId: string): Promise<void> {
+    if (!sessionId || this.state.disposed) return
+    const state = await this.getSessionActionsState(sessionId).catch(() => null)
+    if (!state || this.state.disposed) return
+    this.ownerCtx.get('gateway')?.broadcast('agent:session-actions-updated', state)
+    this.ownerCtx.emit('agent:session-actions-updated', state)
+  }
+
+  private async handleAgentInitiatedRewind(info: {
+    runtimeId: string
+    localSessionId: string
+    acpSessionId: string
+    cursorId: string
+    localUserMessageId?: string
+    anchorType?: string
+    anchorPosition?: string
+  }): Promise<void> {
+    if (this.state.disposed || !info.localUserMessageId) return
+    const useBefore =
+      (info.anchorType === 'user_message' && info.anchorPosition === 'before') ||
+      (info.anchorType !== 'agent_message' &&
+        info.anchorType !== 'user_message' &&
+        info.anchorPosition === 'before')
+    const truncated = useBefore
+      ? await this.sessionStore
+          .truncateMessagesBefore(info.localSessionId, info.localUserMessageId)
+          .catch(() => null)
+      : await this.sessionStore
+          .truncateMessagesAfterTurn(info.localSessionId, info.localUserMessageId)
+          .catch(() => null)
+    if (truncated && truncated.removedCount > 0) {
+      this.broadcastSessionsUpdated('updated', {
+        sessionId: info.localSessionId,
+        ...(truncated.detail.groupId ? { groupId: truncated.detail.groupId } : {}),
+      })
+    }
+    void this.broadcastSessionActionsState(info.localSessionId)
+  }
+
+  async getSessionActionsState(sessionId: string): Promise<AgentSessionActionsState> {
+    const cleanId = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (!cleanId) {
+      return { sessionId: '', runtimeId: '', supportsFork: false, supportsRewind: false, turns: {} }
+    }
+    const session = await this.sessionStore.getSession(cleanId).catch(() => null)
+    if (!session || session.sessionKind === 'router' || session.tabArchived) {
+      return {
+        sessionId: session?.id ?? cleanId,
+        runtimeId: session?.runtimeId ?? '',
+        supportsFork: false,
+        supportsRewind: false,
+        turns: {},
+      }
+    }
+    const entry = this.state.acpAdapters.get(session.runtimeId)
+    if (!entry || !(entry.adapter instanceof AcpRuntimeAdapter)) {
+      return {
+        sessionId: session.id,
+        runtimeId: session.runtimeId,
+        supportsFork: false,
+        supportsRewind: false,
+        turns: {},
+      }
+    }
+    const persistedBinding =
+      session.acpSessionId && session.acpSessionRuntimeId === session.runtimeId
+        ? { acpSessionId: session.acpSessionId, runtimeId: session.acpSessionRuntimeId }
+        : undefined
+    if (persistedBinding && !entry.adapter.hasKnownSessionActionCaps()) {
+      void entry.adapter
+        .probeCapabilitiesIfUnknown()
+        .then(() => this.broadcastSessionActionsState(session.id))
+        .catch(() => undefined)
+    }
+    const cap = entry.adapter.getSessionActionsCapabilitySnapshot(session.id, persistedBinding)
+    return computeSessionActionsState({
+      session,
+      ...cap,
+    })
+  }
+
+  async forkSessionTurn(sessionId: string, userMessageId: string): Promise<ForkSessionTurnResult> {
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : ''
+    const cleanMsgId = typeof userMessageId === 'string' ? userMessageId.trim() : ''
+    if (!cleanSessionId || !cleanMsgId) {
+      return { ok: false, errorCode: 'INVALID_INPUT', error: '缺少会话或消息标识' }
+    }
+    if (this.isSessionBusy(cleanSessionId)) {
+      return {
+        ok: false,
+        errorCode: 'AGENT_TAB_BUSY',
+        error: '当前页签正在执行任务，请等待完成或取消后再创建分支',
+      }
+    }
+    const session = await this.sessionStore.getSession(cleanSessionId)
+    if (!session) {
+      return { ok: false, errorCode: 'NOT_FOUND', error: `未找到会话: ${cleanSessionId}` }
+    }
+    if (session.sessionKind === 'router') {
+      return {
+        ok: false,
+        errorCode: 'ROUTER_SESSION_FORBIDDEN',
+        error: '路由自身会话不支持分支页签',
+      }
+    }
+    const allSessions = await this.sessionStore.listSessions()
+    const groupMembers = session.groupId
+      ? allSessions.filter((m) => m.groupId === session.groupId)
+      : [session]
+    const activeMembers = groupMembers.filter((m) => !m.tabArchived)
+    if (activeMembers.length >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+      return {
+        ok: false,
+        errorCode: 'MAX_ACTIVE_TABS_REACHED',
+        error: `单会话活跃 Agent 页签已达上限（最多 ${MAX_ACTIVE_AGENTS_PER_SESSION} 个）`,
+      }
+    }
+    if (groupMembers.length >= MAX_TOTAL_AGENTS_PER_SESSION) {
+      return {
+        ok: false,
+        errorCode: 'MAX_TOTAL_TABS_REACHED',
+        error: `单会话 Agent 页签总数（含已归档）已达上限（最多 ${MAX_TOTAL_AGENTS_PER_SESSION} 个）`,
+      }
+    }
+
+    const userIdx = session.messages.findIndex(
+      (m) => m.id === cleanMsgId && m.role === 'user' && m.kind !== 'summary' && m.kind !== 'error'
+    )
+    if (userIdx < 0) {
+      return { ok: false, errorCode: 'INVALID_INPUT', error: '未找到对应的用户消息' }
+    }
+    let nextUserIdx = -1
+    for (let i = userIdx + 1; i < session.messages.length; i += 1) {
+      const m = session.messages[i]
+      if (m.role === 'user' && m.kind !== 'summary' && m.kind !== 'error') {
+        nextUserIdx = i
+        break
+      }
+    }
+    const throughMessageIndex = (nextUserIdx >= 0 ? nextUserIdx : session.messages.length) - 1
+
+    const entry = this.state.acpAdapters.get(session.runtimeId)
+    if (!entry || !(entry.adapter instanceof AcpRuntimeAdapter)) {
+      return { ok: false, errorCode: 'UNSUPPORTED', error: '当前运行时不支持创建分支' }
+    }
+    const persistedBinding =
+      session.acpSessionId && session.acpSessionRuntimeId === session.runtimeId
+        ? { acpSessionId: session.acpSessionId, runtimeId: session.acpSessionRuntimeId }
+        : undefined
+    const capSnapshot = entry.adapter.getSessionActionsCapabilitySnapshot(
+      cleanSessionId,
+      persistedBinding
+    )
+    const actions = computeSessionActionsState({
+      session,
+      ...capSnapshot,
+    })
+    const turnAction = actions.turns[cleanMsgId]
+    if (!turnAction?.canFork) {
+      return {
+        ok: false,
+        errorCode: actions.supportsFork ? 'SESSION_UNAVAILABLE' : 'UNSUPPORTED',
+        error: actions.supportsFork ? '该轮对话暂无可用分支游标' : '当前 ACP 智能体不支持 session/fork',
+      }
+    }
+    const matchedForkCursor = turnAction.forkCursorId
+      ? capSnapshot.cursors.find((c) => c.cursorId === turnAction.forkCursorId)
+      : undefined
+    const effectiveThroughMessageIndex =
+      matchedForkCursor?.anchor?.type === 'user_message' &&
+      matchedForkCursor.anchor.position === 'after'
+        ? userIdx
+        : throughMessageIndex
+
+    const workspace = session.workspaceId
+      ? await this.sessionStore.getWorkspace(session.workspaceId).catch(() => null)
+      : null
+    const forkRes = await entry.adapter.forkSession({
+      sourceLocalSessionId: cleanSessionId,
+      ...(turnAction.forkCursorId ? { cursorId: turnAction.forkCursorId } : {}),
+      workspaceCwd: workspace?.rootPath,
+      ...(persistedBinding?.acpSessionId
+        ? { fallbackAcpSessionId: persistedBinding.acpSessionId }
+        : {}),
+      ...(session.acpSessionCwd ? { fallbackCwd: session.acpSessionCwd } : {}),
+    })
+    if (!forkRes.ok) {
+      if (forkRes.staleSession) {
+        await this.sessionStore.setSessionAcpBinding(cleanSessionId, null).catch(() => false)
+        void this.broadcastSessionActionsState(cleanSessionId)
+      } else if (forkRes.invalidCursor) {
+        void this.broadcastSessionActionsState(cleanSessionId)
+      }
+      return { ok: false, errorCode: 'SESSION_UNAVAILABLE', error: forkRes.error }
+    }
+
+    const storeRes = await this.sessionStore.forkSessionToNewTab(cleanSessionId, {
+      throughMessageIndex: effectiveThroughMessageIndex,
+    })
+    if (!storeRes.ok || !storeRes.session) {
+      await entry.adapter.closeDetachedAcpSession(forkRes.acpSessionId)
+      return storeRes
+    }
+
+    entry.adapter.bindForkedSession(storeRes.session.id, forkRes.acpSessionId, forkRes.cwd)
+    await this.sessionStore
+      .setSessionAcpBinding(storeRes.session.id, {
+        acpSessionId: forkRes.acpSessionId,
+        cwd: forkRes.cwd,
+        runtimeId: session.runtimeId,
+      })
+      .catch(() => false)
+    this.broadcastSessionsUpdated('tab-added', {
+      groupId: storeRes.groupId,
+      sessionId: storeRes.session.id,
+    })
+    void this.broadcastSessionActionsState(cleanSessionId)
+    void this.broadcastSessionActionsState(storeRes.session.id)
+    return storeRes
+  }
+
+  async regenerateSessionTurn(
+    sessionId: string,
+    userMessageId: string
+  ): Promise<RegenerateSessionTurnResult> {
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : ''
+    const cleanMsgId = typeof userMessageId === 'string' ? userMessageId.trim() : ''
+    if (!cleanSessionId || !cleanMsgId) {
+      return { ok: false, errorCode: 'INVALID_INPUT', error: '缺少会话或消息标识' }
+    }
+    if (this.isSessionBusy(cleanSessionId)) {
+      return {
+        ok: false,
+        errorCode: 'AGENT_TAB_BUSY',
+        error: '当前页签正在执行任务，请等待完成或取消后再重新生成',
+      }
+    }
+    const session = await this.sessionStore.getSession(cleanSessionId)
+    if (!session) {
+      return { ok: false, errorCode: 'NOT_FOUND', error: `未找到会话: ${cleanSessionId}` }
+    }
+    if (session.sessionKind === 'router') {
+      return {
+        ok: false,
+        errorCode: 'ROUTER_SESSION_FORBIDDEN',
+        error: '路由自身会话不支持重新生成',
+      }
+    }
+    const targetMsg = session.messages.find(
+      (m) => m.id === cleanMsgId && m.role === 'user' && m.kind !== 'summary' && m.kind !== 'error'
+    )
+    if (!targetMsg) {
+      return { ok: false, errorCode: 'INVALID_INPUT', error: '未找到对应的用户消息' }
+    }
+
+    const entry = this.state.acpAdapters.get(session.runtimeId)
+    if (!entry || !(entry.adapter instanceof AcpRuntimeAdapter)) {
+      return { ok: false, errorCode: 'UNSUPPORTED', error: '当前运行时不支持重新生成' }
+    }
+    const actions = computeSessionActionsState({
+      session,
+      ...entry.adapter.getSessionActionsCapabilitySnapshot(cleanSessionId),
+    })
+    const turnAction = actions.turns[cleanMsgId]
+    if (!turnAction?.canRewind || !turnAction.rewindCursorId) {
+      return {
+        ok: false,
+        errorCode: actions.supportsRewind ? 'SESSION_UNAVAILABLE' : 'UNSUPPORTED',
+        error: actions.supportsRewind ? '该轮对话暂无可用回退游标' : '当前 ACP 智能体不支持 session/rewind',
+      }
+    }
+
+    const resolvedImgs = await this.sessionStore.resolveMessageAttachments(
+      cleanSessionId,
+      targetMsg.attachments
+    )
+    const attachmentInputs: AgentImageAttachmentInput[] = resolvedImgs.map((img) => ({
+      kind: 'image',
+      id: img.id,
+      name: img.name,
+      mimeType: img.mimeType,
+      dataBase64: img.dataBase64,
+      ...(img.width !== undefined ? { width: img.width } : {}),
+      ...(img.height !== undefined ? { height: img.height } : {}),
+    }))
+
+    const rewindRes = await entry.adapter.rewindSession({
+      localSessionId: cleanSessionId,
+      cursorId: turnAction.rewindCursorId,
+    })
+    if (!rewindRes.ok) {
+      void this.broadcastSessionActionsState(cleanSessionId)
+      return { ok: false, errorCode: 'SESSION_UNAVAILABLE', error: rewindRes.error }
+    }
+
+    const truncated = await this.sessionStore.truncateMessagesBefore(cleanSessionId, cleanMsgId)
+    if (!truncated) {
+      return { ok: false, errorCode: 'INVALID_INPUT', error: '未能定位要重新生成的消息' }
+    }
+    this.broadcastSessionsUpdated('updated', {
+      sessionId: cleanSessionId,
+      ...(session.groupId ? { groupId: session.groupId } : {}),
+    })
+    const sendRes = await this.sendMessage({
+      sessionId: cleanSessionId,
+      prompt: targetMsg.content,
+      runtimeId: session.runtimeId,
+      ...(session.modelId ? { model: session.modelId } : {}),
+      ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
+      ...(session.modeId ? { modeId: session.modeId } : {}),
+      ...(session.workspaceId ? { workspaceId: session.workspaceId } : {}),
+      ...(attachmentInputs.length > 0 ? { attachments: attachmentInputs } : {}),
+      ...(targetMsg.provenance ? { provenance: targetMsg.provenance } : {}),
+    })
+    return {
+      ok: true,
+      sessionId: sendRes.sessionId,
+      runId: sendRes.runId,
+    }
+  }
+
   async archiveAgentTab(
     sessionId: string,
     opts?: { forceCancel?: boolean }
@@ -4132,6 +4494,7 @@ export class AgentService extends Service implements AgentServiceContract {
       return
     }
 
+    runState.userMessageId = persistedUserMessage.id
     this.emitAgentEvent({
       type: 'run-start',
       sessionId: runState.sessionId,
@@ -4659,6 +5022,7 @@ export class AgentService extends Service implements AgentServiceContract {
         {
           sessionId: run.sessionId,
           runId: run.runId,
+          ...(run.userMessageId ? { userMessageId: run.userMessageId } : {}),
           prompt: req.prompt,
           model: req.model,
           reasoningEffort: req.reasoningEffort,
@@ -4670,6 +5034,14 @@ export class AgentService extends Service implements AgentServiceContract {
           mcpServers: mcpDecls,
           mcpToolNames: Array.from(allowedMcpToolNames),
           ...(resumeContextSummary ? { resumeContextSummary } : {}),
+          ...(detailForSeed?.acpSessionId && detailForSeed.acpSessionRuntimeId === run.runtimeId
+            ? {
+                persistedAcpSessionId: detailForSeed.acpSessionId,
+                ...(detailForSeed.acpSessionCwd
+                  ? { persistedAcpSessionCwd: detailForSeed.acpSessionCwd }
+                  : {}),
+              }
+            : {}),
           systemPrompt: req.internalRouterRun?.systemPrompt,
           turnSystemHint: req.internalRouterRun?.turnSystemHint ?? workerRouterHint,
         },
@@ -4683,6 +5055,7 @@ export class AgentService extends Service implements AgentServiceContract {
           .catch(() => false)
       }
       await persistAssistantMessage()
+      void this.broadcastSessionActionsState(run.sessionId)
       if (run.settled) return
       if (this.state.tearingDownSessions.has(run.sessionId)) {
         this.emitAgentEvent({

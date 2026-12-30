@@ -58,6 +58,7 @@ import {
   type AgentQuestionResponse,
   type AgentQuestionValue,
   type AgentQueuedPromptItem,
+  type AgentSessionActionsState,
   type AgentSessionDetail,
   type AgentSessionMeta,
   type AgentSessionsUpdatedEvent,
@@ -68,6 +69,7 @@ import {
   type ArchiveAgentTabResult,
   type DeckConfig,
   type DeckState,
+  type ForkSessionTurnResult,
   type LastComposerSelection,
   type LlmProviderConfig,
   type MergedDeskConfig,
@@ -75,6 +77,7 @@ import {
   type ProviderModeOption,
   type ProviderModelsResponse,
   type ReasoningOptionItem,
+  type RegenerateSessionTurnResult,
   type RemainingQuotasSnapshot,
   type ReplaceAgentTabResult,
   type RestoreAgentTabResult,
@@ -682,6 +685,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     Record<string, Record<string, AgentQuestionValue>>
   >({})
   const [sessionUsage, setSessionUsage] = useState<SessionUsageSummary | null>(null)
+  const [sessionActionsState, setSessionActionsState] = useState<AgentSessionActionsState | null>(null)
+  const [forkingUserMessageId, setForkingUserMessageId] = useState<string | null>(null)
+  const [rewindingUserMessageId, setRewindingUserMessageId] = useState<string | null>(null)
   const [remainingQuotas, setRemainingQuotas] = useState<RemainingQuotasSnapshot | null>(null)
   const [loadingQuotas, setLoadingQuotas] = useState(false)
   const [providerCommands, setProviderCommands] = useState<AgentSlashCommand[]>([])
@@ -716,6 +722,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [switcherState, setSwitcherState] = useState<SessionSwitcherState>(CLOSED_SESSION_SWITCHER)
 
   const activeSessionIdRef = useRef<string | null>(activeSessionId)
+  const refreshSessionActionsState = useCallback(
+    async (sessionId: string | null | undefined) => {
+      if (!sessionId) {
+        setSessionActionsState(null)
+        return
+      }
+      const next = await rpc
+        .invoke<AgentSessionActionsState>('agent.getSessionActionsState', sessionId)
+        .catch(() => null)
+      if (activeSessionIdRef.current === sessionId) {
+        setSessionActionsState(next ?? null)
+      }
+    },
+    [rpc]
+  )
   const activeSessionRef = useRef<AgentSessionDetail | null>(activeSession)
   const sessionsRef = useRef<AgentSessionMeta[]>(sessions)
   const activeTabByGroupRef = useRef<Map<string, string>>(new Map())
@@ -1527,6 +1548,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             }
             return
           }
+          if (
+            activeSessionRef.current?.id === curMeta.id &&
+            curMeta.messageCount < activeSessionRef.current.messageCount &&
+            !pendingDraftRef.current
+          ) {
+            void loadSession(curMeta.id)
+            return
+          }
           // 不抢夺焦点，仅同步当前会话/组元信息字段
           setActiveSession((cur) => {
             if (!cur || cur.id !== curMeta.id) return cur
@@ -1630,6 +1659,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           ...prev,
           [key]: ev.data,
         }))
+      }),
+      rpc.on<AgentSessionActionsState>('agent:session-actions-updated', (st) => {
+        if (st && st.sessionId === activeSessionIdRef.current) {
+          setSessionActionsState(st)
+        }
       }),
       rpc.on<AgentEvent>('agent:event', (ev) => {
         if (!ev) return
@@ -1767,6 +1801,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             }
             void loadSession(ev.sessionId)
             void refreshSessions()
+            void refreshSessionActionsState(ev.sessionId)
             break
           case 'run-error':
             if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
@@ -1776,6 +1811,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             setErrorBanner({ message: ev.error, fallbackRuntimeId: ev.fallbackRuntimeId })
             void loadSession(ev.sessionId)
             void refreshSessions()
+            void refreshSessionActionsState(ev.sessionId)
             break
           case 'run-cancelled':
             if (pendingDraftRef.current && pendingDraftRef.current.runId !== ev.runId) {
@@ -1784,6 +1820,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             flushDraftImmediate(null)
             void loadSession(ev.sessionId)
             void refreshSessions()
+            void refreshSessionActionsState(ev.sessionId)
             break
           default:
             break
@@ -1793,11 +1830,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return () => {
       for (const u of unsubs) u()
     }
-  }, [rpc, loadSession, refreshSessions, refreshRouters, refreshMeta])
+  }, [rpc, loadSession, refreshSessions, refreshRouters, refreshMeta, refreshSessionActionsState])
 
   useEffect(() => {
     if (!activeSessionId) {
       setSessionUsage(null)
+      setSessionActionsState(null)
       return
     }
     let cancelled = false
@@ -1809,10 +1847,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       .catch(() => {
         if (!cancelled) setSessionUsage(null)
       })
+    void refreshSessionActionsState(activeSessionId)
     return () => {
       cancelled = true
     }
-  }, [rpc, activeSessionId])
+  }, [rpc, activeSessionId, refreshSessionActionsState])
 
   useEffect(() => {
     const rtId = composerTarget.providerKind === 'acp' ? composerTarget.providerId : 'builtin'
@@ -3620,6 +3659,81 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [rpc, refreshSessions, loadSession, showNotice, l]
   )
 
+  const handleForkTurn = useCallback(
+    async (userMessageId: string) => {
+      const sessionId = activeSessionIdRef.current
+      if (!sessionId || forkingUserMessageId || rewindingUserMessageId) return
+      setForkingUserMessageId(userMessageId)
+      try {
+        const res = await rpc
+          .invoke<ForkSessionTurnResult>('agent.forkSessionTurn', sessionId, userMessageId)
+          .catch(() => null)
+        if (!res?.ok || !res.session) {
+          showNotice(res?.error || l('创建分支失败', 'Failed to fork conversation'))
+          void refreshSessionActionsState(sessionId)
+          return
+        }
+        await refreshSessions()
+        await loadSession(res.session.id)
+        requestAnimationFrame(() => textareaRef.current?.focus())
+        showNotice(
+          l('已创建分支页签「{label}」', 'Created branch tab "{label}"', {
+            label: res.session.tabLabel || l('分支', 'Branch'),
+          })
+        )
+      } finally {
+        setForkingUserMessageId(null)
+      }
+    },
+    [
+      rpc,
+      forkingUserMessageId,
+      rewindingUserMessageId,
+      refreshSessions,
+      loadSession,
+      refreshSessionActionsState,
+      showNotice,
+      l,
+    ]
+  )
+
+  const handleRegenerateTurn = useCallback(
+    async (userMessageId: string) => {
+      const sessionId = activeSessionIdRef.current
+      if (!sessionId || forkingUserMessageId || rewindingUserMessageId) return
+      setErrorBanner(null)
+      setRewindingUserMessageId(userMessageId)
+      try {
+        const res = await rpc
+          .invoke<RegenerateSessionTurnResult>(
+            'agent.regenerateSessionTurn',
+            sessionId,
+            userMessageId
+          )
+          .catch(() => null)
+        if (!res?.ok) {
+          showNotice(res?.error || l('重新生成失败', 'Failed to regenerate'))
+          void refreshSessionActionsState(sessionId)
+          return
+        }
+        await loadSession(sessionId)
+        await refreshSessions()
+      } finally {
+        setRewindingUserMessageId(null)
+      }
+    },
+    [
+      rpc,
+      forkingUserMessageId,
+      rewindingUserMessageId,
+      loadSession,
+      refreshSessions,
+      refreshSessionActionsState,
+      showNotice,
+      l,
+    ]
+  )
+
   const handleRenameAgentTab = useCallback(
     async (sessionId: string, tabLabel: string) => {
       await rpc
@@ -4365,6 +4479,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               setErrorBanner(null)
             }}
             scrollEndRef={scrollEndRef}
+            turnActionsByUserMessageId={
+              sessionActionsState?.sessionId === activeSessionId
+                ? sessionActionsState?.turns
+                : undefined
+            }
+            turnActionsDisabled={isBusy}
+            forkingUserMessageId={forkingUserMessageId}
+            rewindingUserMessageId={rewindingUserMessageId}
+            onForkTurn={(msgId) => void handleForkTurn(msgId)}
+            onRegenerateTurn={(msgId) => void handleRegenerateTurn(msgId)}
           />
 
           {/* 内联审批卡片 */}

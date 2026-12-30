@@ -21,6 +21,7 @@ import type {
   AgentQueuedPromptItem,
   AgentRunStatus,
   AgentRuntimeInfo,
+  AgentSessionActionsState,
   AgentSessionDetail,
   AgentSessionGroupSummary,
   AgentSessionMemorySnapshot,
@@ -44,6 +45,7 @@ import type {
   DwindleConfig,
   DwindleSnapshot,
   EdgeDockPluginState,
+  ForkSessionTurnResult,
   ExplorerConfig,
   ExplorerDirListing,
   ExplorerDrivesResponse,
@@ -72,6 +74,7 @@ import type {
   PluginRect,
   ProviderModelsResponse,
   RecoverySnapshot,
+  RegenerateSessionTurnResult,
   RemainingQuotasSnapshot,
   RemoteAdvertisedEndpoint,
   RemoteBridgeConfig,
@@ -198,6 +201,7 @@ export interface AgentRuntimeAdapter {
     req: {
       sessionId: string
       runId: string
+      userMessageId?: string
       prompt: string
       model?: string
       reasoningEffort?: string
@@ -209,6 +213,8 @@ export interface AgentRuntimeAdapter {
       mcpServers?: AcpHttpMcpServerDeclaration[]
       mcpToolNames?: string[]
       resumeContextSummary?: string
+      persistedAcpSessionId?: string
+      persistedAcpSessionCwd?: string
       systemPrompt?: string
       turnSystemHint?: string
     },
@@ -392,6 +398,12 @@ export interface AgentServiceContract {
     opts?: { forceCancel?: boolean }
   ): Promise<ArchiveAgentTabResult>
   restoreAgentTab(sessionId: string): Promise<RestoreAgentTabResult>
+  getSessionActionsState(sessionId: string): Promise<AgentSessionActionsState>
+  forkSessionTurn(sessionId: string, userMessageId: string): Promise<ForkSessionTurnResult>
+  regenerateSessionTurn(
+    sessionId: string,
+    userMessageId: string
+  ): Promise<RegenerateSessionTurnResult>
   setFocusedSession(
     sessionId: string | null,
     opts?: { chatActive?: boolean; sourceId?: string }
@@ -987,6 +999,7 @@ declare module '@deepseek-ai/cordis' {
     'agent:event': (event: AgentEvent) => void
     'agent:status': (status: AgentStatusSummary) => void
     'agent:sessions-updated': (event: AgentSessionsUpdatedEvent) => void
+    'agent:session-actions-updated': (state: AgentSessionActionsState) => void
     'agent:memories-updated': (entries: AgentMemoryEntry[]) => void
     'agent:tools-updated': () => void
     'agent:emergency-stop': () => void

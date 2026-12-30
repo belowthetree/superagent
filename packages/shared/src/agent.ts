@@ -1559,6 +1559,38 @@ export interface DeleteSessionGroupResult {
   error?: string
 }
 
+export interface AgentTurnActionsAvailability {
+  canFork: boolean
+  forkCursorId?: string
+  canRewind: boolean
+  rewindCursorId?: string
+}
+
+export interface AgentSessionActionsState {
+  sessionId: string
+  runtimeId: string
+  supportsFork: boolean
+  supportsRewind: boolean
+  turns: Record<string, AgentTurnActionsAvailability>
+}
+
+export interface ForkSessionTurnResult {
+  ok: boolean
+  groupId?: string
+  session?: AgentSessionDetail
+  tabs?: AgentSessionMeta[]
+  errorCode?: SessionGroupErrorCode | 'UNSUPPORTED' | 'SESSION_UNAVAILABLE'
+  error?: string
+}
+
+export interface RegenerateSessionTurnResult {
+  ok: boolean
+  sessionId?: string
+  runId?: string
+  errorCode?: SessionGroupErrorCode | 'UNSUPPORTED' | 'SESSION_UNAVAILABLE'
+  error?: string
+}
+
 export interface AgentSessionMemorySnapshot {
   lines: string[]
   maxLines: number
@@ -1571,6 +1603,9 @@ export interface AgentSessionDetail extends AgentSessionMeta {
   injectedMemorySnapshot?: AgentSessionMemorySnapshot
   lastDistilledMessageId?: string
   lastDistilledAt?: number
+  acpSessionId?: string
+  acpSessionCwd?: string
+  acpSessionRuntimeId?: string
 }
 
 export const MAX_MEMORY_LINES = 20

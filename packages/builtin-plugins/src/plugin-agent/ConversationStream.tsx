@@ -10,6 +10,7 @@ import {
   Copy,
   FileEdit,
   FileText,
+  GitBranch,
   Globe,
   Image as ImageIcon,
   ListChecks,
@@ -29,6 +30,7 @@ import {
   type AgentSessionAttachment,
   type AgentSessionMessage,
   type AgentToolCallRecord,
+  type AgentTurnActionsAvailability,
   type ToolCallKind,
   type Translator,
 } from '@superagent/shared'
@@ -121,6 +123,12 @@ export interface ConversationStreamProps {
   onFallbackToBuiltin: () => void
   scrollEndRef?: React.RefObject<HTMLDivElement | null>
   initialExpandedIds?: readonly string[]
+  turnActionsByUserMessageId?: Readonly<Record<string, AgentTurnActionsAvailability>>
+  turnActionsDisabled?: boolean
+  forkingUserMessageId?: string | null
+  rewindingUserMessageId?: string | null
+  onForkTurn?: (userMessageId: string) => void
+  onRegenerateTurn?: (userMessageId: string) => void
 }
 
 const SessionImageTile: React.FC<{
@@ -991,6 +999,12 @@ const TurnViewInner: React.FC<{
   getCachedAttachmentUrl?: (sessionId: string, attachmentId: string) => string | undefined
   loadAttachmentUrl?: (sessionId: string, attachmentId: string) => Promise<string | null>
   onPreviewImage?: (img: ConversationImagePreviewItem) => void
+  turnActions?: AgentTurnActionsAvailability
+  turnActionsDisabled?: boolean
+  forkingUserMessageId?: string | null
+  rewindingUserMessageId?: string | null
+  onForkTurn?: (userMessageId: string) => void
+  onRegenerateTurn?: (userMessageId: string) => void
 }> = ({
   turn,
   activeSessionId,
@@ -1003,6 +1017,12 @@ const TurnViewInner: React.FC<{
   getCachedAttachmentUrl,
   loadAttachmentUrl,
   onPreviewImage,
+  turnActions,
+  turnActionsDisabled,
+  forkingUserMessageId,
+  rewindingUserMessageId,
+  onForkTurn,
+  onRegenerateTurn,
 }) => {
   const { l, t, isZh, formatTime } = useI18n()
   const formatShortTime = (ts: number) => {
@@ -1039,6 +1059,55 @@ const TurnViewInner: React.FC<{
       : undefined
   const turnExpanded = isTurnExpanded(expansion, turn.id)
   const userMsg = turn.userMessage
+  const canForkTurn = Boolean(userMsg && turnActions?.canFork && onForkTurn)
+  const canRegenerateTurn = Boolean(userMsg && turnActions?.canRewind && onRegenerateTurn)
+  const isForkingThis = Boolean(userMsg && forkingUserMessageId === userMsg.id)
+  const isRewindingThis = Boolean(userMsg && rewindingUserMessageId === userMsg.id)
+  const actionDisabled = Boolean(
+    turnActionsDisabled || forkingUserMessageId || rewindingUserMessageId
+  )
+  const renderTurnActionButtons = () =>
+    userMsg && (canForkTurn || canRegenerateTurn) ? (
+      <>
+        {canRegenerateTurn && (
+          <button
+            type="button"
+            data-turn-regenerate-btn="true"
+            data-user-message-id={userMsg.id}
+            disabled={actionDisabled}
+            onClick={() => onRegenerateTurn?.(userMsg.id)}
+            title={l('从此处重新生成', 'Regenerate from here')}
+            aria-label={l('从此处重新生成', 'Regenerate from here')}
+            className="select-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md transition-colors hover:bg-[var(--desk-bg-hover)] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          >
+            {isRewindingThis ? (
+              <Loader2 size={12} className="animate-spin shrink-0" />
+            ) : (
+              <RotateCcw size={12} className="shrink-0" />
+            )}
+            <span>{l('重新生成', 'Regenerate')}</span>
+          </button>
+        )}
+        {canForkTurn && (
+          <button
+            type="button"
+            data-turn-fork-btn="true"
+            data-user-message-id={userMsg.id}
+            disabled={actionDisabled}
+            onClick={() => onForkTurn?.(userMsg.id)}
+            title={l('从此处创建分支（新页签）', 'Fork from here (new tab)')}
+            aria-label={l('从此处创建分支', 'Fork from here')}
+            className="select-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md transition-colors hover:bg-[var(--desk-bg-hover)] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          >
+            {isForkingThis ? (
+              <Loader2 size={12} className="animate-spin shrink-0" />
+            ) : (
+              <GitBranch size={12} className="shrink-0" />
+            )}
+          </button>
+        )}
+      </>
+    ) : null
 
   return (
     <div
@@ -1175,7 +1244,10 @@ const TurnViewInner: React.FC<{
                   <MarkdownMessage key={b.id} content={b.text} onCopyText={onCopyText} />
                 ))}
               </div>
-              {(turn.assistantMeta || turn.copyText.trim().length > 0) && (
+              {(turn.assistantMeta ||
+                turn.copyText.trim().length > 0 ||
+                canForkTurn ||
+                canRegenerateTurn) && (
                 <div
                   className="select-none flex items-center gap-1.5 px-1"
                   style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
@@ -1188,6 +1260,7 @@ const TurnViewInner: React.FC<{
                       onCopyText={onCopyText}
                     />
                   )}
+                  {renderTurnActionButtons()}
                   {turn.assistantMeta && (
                     <>
                       <span>
@@ -1216,6 +1289,15 @@ const TurnViewInner: React.FC<{
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {!hasFinal && (canForkTurn || canRegenerateTurn) && (
+        <div
+          className="select-none flex items-center gap-1.5 px-1"
+          style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+        >
+          {renderTurnActionButtons()}
         </div>
       )}
     </div>
@@ -1410,6 +1492,12 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
   onFallbackToBuiltin,
   scrollEndRef,
   initialExpandedIds,
+  turnActionsByUserMessageId,
+  turnActionsDisabled,
+  forkingUserMessageId,
+  rewindingUserMessageId,
+  onForkTurn,
+  onRegenerateTurn,
 }) => {
   const { l } = useI18n()
   const entries = useMemo(() => buildConversationTurns(messages), [messages])
@@ -1598,6 +1686,16 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
                   getCachedAttachmentUrl={getCachedAttachmentUrl}
                   loadAttachmentUrl={loadAttachmentUrl}
                   onPreviewImage={onPreviewImage}
+                  turnActions={
+                    entry.userMessage
+                      ? turnActionsByUserMessageId?.[entry.userMessage.id]
+                      : undefined
+                  }
+                  turnActionsDisabled={turnActionsDisabled}
+                  forkingUserMessageId={forkingUserMessageId}
+                  rewindingUserMessageId={rewindingUserMessageId}
+                  onForkTurn={onForkTurn}
+                  onRegenerateTurn={onRegenerateTurn}
                 />
               )
             )

@@ -16,7 +16,7 @@ import {
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification,
-} from '@agentclientprotocol/sdk'
+} from '@agentclientprotocol/sdk/unstable'
 import {
   enrichProviderModeOption,
   expandEnvPlaceholders,
@@ -29,8 +29,11 @@ import {
   type AgentQuestionOption,
   type AgentQuestionResponse,
   type AgentResolvedImageAttachment,
+  type AgentSessionActionsState,
+  type AgentSessionDetail,
   type AgentSlashCommand,
   type AgentToolCallRecord,
+  type AgentTurnActionsAvailability,
   type ProviderModeOption,
   type ProviderModelOption,
   type ProviderModelsResponse,
@@ -94,7 +97,137 @@ const ACP_CLIENT_CAPABILITIES = {
   fs: { readTextFile: false, writeTextFile: false },
   terminal: true,
   elicitation: { form: {} },
+  session: { cursors: {}, rewind: {} },
   _meta: { [OPENCODE_CHILD_UPDATES_CAP]: true },
+}
+
+export interface AcpSessionCursorRecord {
+  cursorId: string
+  seq: number
+  anchor?: {
+    type: string
+    messageId?: string
+    toolCallId?: string
+    position: 'before' | 'after' | string
+  }
+  canFork: boolean
+  canRewind: boolean
+  localUserMessageId?: string
+}
+
+function maxSeqCursor(
+  candidates: readonly AcpSessionCursorRecord[]
+): AcpSessionCursorRecord | undefined {
+  let best: AcpSessionCursorRecord | undefined
+  for (const c of candidates) {
+    if (!best || c.seq > best.seq) best = c
+  }
+  return best
+}
+
+export function computeSessionActionsState(opts: {
+  session: Pick<AgentSessionDetail, 'id' | 'runtimeId' | 'sessionKind' | 'tabArchived' | 'messages'> | null
+  activeAcpSessionId?: string
+  supportsFork: boolean
+  supportsRewind: boolean
+  cursors: readonly AcpSessionCursorRecord[]
+}): AgentSessionActionsState {
+  const { session, activeAcpSessionId, supportsFork, supportsRewind, cursors } = opts
+  if (!session || session.sessionKind === 'router' || session.tabArchived || !activeAcpSessionId) {
+    return {
+      sessionId: session?.id ?? '',
+      runtimeId: session?.runtimeId ?? '',
+      supportsFork: false,
+      supportsRewind: false,
+      turns: {},
+    }
+  }
+
+  const effectiveSupportsFork = supportsFork || cursors.some((c) => c.canFork)
+  const effectiveSupportsRewind = supportsRewind || cursors.some((c) => c.canRewind)
+  const turns: Record<string, AgentTurnActionsAvailability> = {}
+
+  const userTurns = session.messages.filter(
+    (m) => m.role === 'user' && m.kind !== 'summary' && m.kind !== 'error'
+  )
+
+  for (let i = 0; i < userTurns.length; i += 1) {
+    const userMsg = userTurns[i]
+    const prevUserMsg = i > 0 ? userTurns[i - 1] : undefined
+    const nextUserMsg = i + 1 < userTurns.length ? userTurns[i + 1] : undefined
+
+    const forkCursor =
+      maxSeqCursor(
+        cursors.filter(
+          (c) =>
+            c.canFork &&
+            c.localUserMessageId === userMsg.id &&
+            c.anchor?.type === 'agent_message' &&
+            c.anchor.position === 'after'
+        )
+      ) ??
+      (nextUserMsg
+        ? maxSeqCursor(
+            cursors.filter(
+              (c) =>
+                c.canFork &&
+                c.localUserMessageId === nextUserMsg.id &&
+                c.anchor?.type === 'user_message' &&
+                c.anchor.position === 'before'
+            )
+          )
+        : undefined) ??
+      maxSeqCursor(
+        cursors.filter(
+          (c) =>
+            c.canFork &&
+            c.localUserMessageId === userMsg.id &&
+            c.anchor?.type === 'user_message' &&
+            c.anchor.position === 'after'
+        )
+      )
+
+    const rewindCursor =
+      maxSeqCursor(
+        cursors.filter(
+          (c) =>
+            c.canRewind &&
+            c.localUserMessageId === userMsg.id &&
+            c.anchor?.type === 'user_message' &&
+            c.anchor.position === 'before'
+        )
+      ) ??
+      (prevUserMsg
+        ? maxSeqCursor(
+            cursors.filter(
+              (c) =>
+                c.canRewind &&
+                c.localUserMessageId === prevUserMsg.id &&
+                c.anchor?.type === 'agent_message' &&
+                c.anchor.position === 'after'
+            )
+          )
+        : undefined)
+
+    const canFork = Boolean(forkCursor) || (supportsFork && i === userTurns.length - 1)
+    const canRewind = Boolean(rewindCursor)
+    if (canFork || canRewind) {
+      turns[userMsg.id] = {
+        canFork,
+        ...(forkCursor ? { forkCursorId: forkCursor.cursorId } : {}),
+        canRewind,
+        ...(rewindCursor ? { rewindCursorId: rewindCursor.cursorId } : {}),
+      }
+    }
+  }
+
+  return {
+    sessionId: session.id,
+    runtimeId: session.runtimeId,
+    supportsFork: effectiveSupportsFork,
+    supportsRewind: effectiveSupportsRewind,
+    turns,
+  }
 }
 
 export interface OpenCodeChildSessionUpdate {
@@ -804,6 +937,52 @@ function supportsSessionResumeCap(init: InitializeResponse | null | undefined): 
   return Boolean(sessCaps && sessCaps.resume !== undefined && sessCaps.resume !== null)
 }
 
+function isCapEnabled(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== false
+}
+
+function getInitSessionCaps(init: InitializeResponse | null | undefined): Record<string, unknown> | null {
+  const rec = init as
+    | {
+        agentCapabilities?: {
+          sessionCapabilities?: unknown
+          session_capabilities?: unknown
+        }
+        capabilities?: {
+          session?: unknown
+        }
+      }
+    | null
+    | undefined
+  const v1 = rec?.agentCapabilities?.sessionCapabilities ?? rec?.agentCapabilities?.session_capabilities
+  if (v1 && typeof v1 === 'object' && !Array.isArray(v1)) {
+    return v1 as Record<string, unknown>
+  }
+  const v2 = rec?.capabilities?.session
+  if (v2 && typeof v2 === 'object' && !Array.isArray(v2)) {
+    return v2 as Record<string, unknown>
+  }
+  return null
+}
+
+function supportsSessionForkCap(init: InitializeResponse | null | undefined): boolean {
+  const sessCaps = getInitSessionCaps(init)
+  return Boolean(sessCaps && isCapEnabled(sessCaps.fork))
+}
+
+function supportsSessionRewindCap(init: InitializeResponse | null | undefined): boolean {
+  const sessCaps = getInitSessionCaps(init)
+  return Boolean(sessCaps && isCapEnabled(sessCaps.rewind))
+}
+
+function isJsonRpcInvalidParamsError(err: unknown): boolean {
+  if (err && typeof err === 'object' && (err as { code?: unknown }).code === -32602) {
+    return true
+  }
+  const msg = err instanceof Error ? err.message : String(err)
+  return msg.includes('-32602')
+}
+
 function attachStderrDetail(err: unknown, conn: AcpConnectionLike | null | undefined): Error {
   const baseMsg = err instanceof Error ? err.message : String(err)
   const tail = conn?.getStderrTail?.()?.trim()
@@ -1030,9 +1209,20 @@ async function defaultAcpConnectionFactory(
   )
 
   const app = new ClientApp()
-    .onNotification('session/update', (ctx) => {
-      handlers.onSessionUpdate(ctx.params)
-    })
+    .onNotification<SessionNotification | null>(
+      'session/update',
+      (raw) => {
+        if (!raw || typeof raw !== 'object') return null
+        const rec = raw as { sessionId?: unknown; update?: unknown }
+        if (typeof rec.sessionId !== 'string' || !rec.update || typeof rec.update !== 'object') {
+          return null
+        }
+        return raw as SessionNotification
+      },
+      (ctx) => {
+        if (ctx.params) handlers.onSessionUpdate(ctx.params)
+      }
+    )
     .onNotification<OpenCodeChildSessionUpdate | null>(
       OPENCODE_CHILD_UPDATE_METHOD,
       (raw) => parseOpenCodeChildSessionUpdate(raw),
@@ -1739,6 +1929,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     {
       localSessionId: string
       runId: string
+      localUserMessageId?: string
       phase: 'prompt' | 'background-wait' | 'unsolicited-background'
       disallowUnattendedMode?: boolean
       needsParagraphBreakBeforeNextText?: boolean
@@ -1749,6 +1940,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       emit: (ev: AgentEvent) => void
     }
   >()
+  private readonly cursorsByAcpSession = new Map<string, Map<string, AcpSessionCursorRecord>>()
+  private readonly entityToLocalUserMsgByAcpSession = new Map<string, Map<string, string>>()
+  private readonly pendingClientRewindByAcpSession = new Map<
+    string,
+    { cursorId: string; sawNotification: boolean }
+  >()
+  private cursorSeq = 0
   private readonly activeSessionByRun = new Map<string, string>() // runId -> acpSessionId
   private readonly activeConnByRun = new Map<string, AcpConnectionLike>() // runId -> conn
   private readonly childSessionsByAcpSession = new Map<
@@ -1780,9 +1978,32 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private readonly quotaRunner: AcpQuotaCommandRunner
   private readonly onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
   private readonly onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
+  private readonly onSessionCursorsChanged?: (info: {
+    runtimeId: string
+    localSessionId: string
+    acpSessionId: string
+  }) => void
+  private readonly onAgentInitiatedRewind?: (info: {
+    runtimeId: string
+    localSessionId: string
+    acpSessionId: string
+    cursorId: string
+    localUserMessageId?: string
+    anchorType?: string
+    anchorPosition?: string
+  }) => void
+  private readonly onSessionBound?: (info: {
+    runtimeId: string
+    localSessionId: string
+    acpSessionId: string
+    cwd: string
+  }) => void
   private conn: AcpConnectionLike | null = null
   private initInfo: InitializeResponse | null = null
   private connectPromise: Promise<AcpConnectionLike> | null = null
+  private capProbePromise: Promise<void> | null = null
+  private cachedSupportsFork?: boolean
+  private cachedSupportsRewind?: boolean
   private cachedModels: ProviderModelOption[] | null = null
   private cachedCurrentModel: string | undefined = undefined
   private cachedModelConfigId = 'model'
@@ -1809,6 +2030,26 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     quotaRunner?: AcpQuotaCommandRunner
     onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
     onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
+    onSessionCursorsChanged?: (info: {
+      runtimeId: string
+      localSessionId: string
+      acpSessionId: string
+    }) => void
+    onAgentInitiatedRewind?: (info: {
+      runtimeId: string
+      localSessionId: string
+      acpSessionId: string
+      cursorId: string
+      localUserMessageId?: string
+      anchorType?: string
+      anchorPosition?: string
+    }) => void
+    onSessionBound?: (info: {
+      runtimeId: string
+      localSessionId: string
+      acpSessionId: string
+      cwd: string
+    }) => void
     onBackgroundSessionActivity?: (info: {
       runtimeId: string
       localSessionId: string
@@ -1828,6 +2069,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.quotaRunner = opts.quotaRunner ?? defaultAcpQuotaCommandRunner
     this.onDiscoveryUpdate = opts.onDiscoveryUpdate
     this.onModeEvent = opts.onModeEvent
+    this.onSessionCursorsChanged = opts.onSessionCursorsChanged
+    this.onAgentInitiatedRewind = opts.onAgentInitiatedRewind
+    this.onSessionBound = opts.onSessionBound
     this.onBackgroundSessionActivity = opts.onBackgroundSessionActivity
     this.cancelGraceMs = opts.cancelGraceMs ?? ACP_CANCEL_GRACE_MS
     this.exitGraceMs = opts.exitGraceMs ?? ACP_EXIT_STREAM_DRAIN_MS
@@ -1904,12 +2148,15 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     if (entry.modelConfigId || entry.reasoningConfigId || entry.modeConfigId) {
       this.supportsConfigOptions = true
     }
+    if (entry.supportsFork !== undefined) this.cachedSupportsFork = entry.supportsFork
+    if (entry.supportsRewind !== undefined) this.cachedSupportsRewind = entry.supportsRewind
   }
 
   getDiscoverySnapshot(): ProviderDiscoveryCacheEntry | null {
     const hasModels = Boolean(this.cachedModels && this.cachedModels.length > 0)
     const hasModes = Boolean(this.cachedModes && this.cachedModes.length > 0)
-    if (!hasModels && !hasModes) return null
+    const hasCaps = this.cachedSupportsFork !== undefined || this.cachedSupportsRewind !== undefined
+    if (!hasModels && !hasModes && !hasCaps) return null
     return {
       providerKind: 'acp',
       providerId: this.id,
@@ -1941,8 +2188,47 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             ),
           }
         : {}),
+      ...(this.cachedSupportsFork !== undefined ? { supportsFork: this.cachedSupportsFork } : {}),
+      ...(this.cachedSupportsRewind !== undefined ? { supportsRewind: this.cachedSupportsRewind } : {}),
       updatedAt: Date.now(),
     }
+  }
+
+  private recordInitCapabilities(init: InitializeResponse | null | undefined): void {
+    if (!init) return
+    const nextFork = supportsSessionForkCap(init)
+    const nextRewind = supportsSessionRewindCap(init)
+    const changed =
+      this.cachedSupportsFork !== nextFork || this.cachedSupportsRewind !== nextRewind
+    this.cachedSupportsFork = nextFork
+    this.cachedSupportsRewind = nextRewind
+    if (changed) {
+      const snap = this.getDiscoverySnapshot()
+      if (snap) this.onDiscoveryUpdate?.(snap)
+    }
+  }
+
+  hasKnownSessionActionCaps(): boolean {
+    return (
+      Boolean(this.initInfo) ||
+      this.cachedSupportsFork !== undefined ||
+      this.cachedSupportsRewind !== undefined
+    )
+  }
+
+  async probeCapabilitiesIfUnknown(): Promise<void> {
+    if (this.hasKnownSessionActionCaps()) return
+    if (this.capProbePromise) return this.capProbePromise
+    this.capProbePromise = (async () => {
+      try {
+        await this.testConnection()
+      } catch {
+        // 探测失败不抛错，留待后续交互重试
+      } finally {
+        this.capProbePromise = null
+      }
+    })()
+    return this.capProbePromise
   }
 
   listSlashCommands(): AgentSlashCommand[] {
@@ -2482,11 +2768,176 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
   }
 
+  private recordEntityMapping(
+    acpSessionId: string,
+    entityId: string | undefined,
+    localUserMessageId: string | undefined
+  ): void {
+    const cleanEntity = typeof entityId === 'string' ? entityId.trim() : ''
+    const cleanLocal = typeof localUserMessageId === 'string' ? localUserMessageId.trim() : ''
+    if (!cleanEntity || !cleanLocal) return
+    let entityMap = this.entityToLocalUserMsgByAcpSession.get(acpSessionId)
+    if (!entityMap) {
+      entityMap = new Map<string, string>()
+      this.entityToLocalUserMsgByAcpSession.set(acpSessionId, entityMap)
+    }
+    entityMap.set(cleanEntity, cleanLocal)
+    const cursorMap = this.cursorsByAcpSession.get(acpSessionId)
+    if (!cursorMap) return
+    let changed = false
+    for (const rec of cursorMap.values()) {
+      const anchorEntityId = rec.anchor?.messageId ?? rec.anchor?.toolCallId
+      if (anchorEntityId === cleanEntity && rec.localUserMessageId !== cleanLocal) {
+        rec.localUserMessageId = cleanLocal
+        changed = true
+      }
+    }
+    if (changed) {
+      const localSessionId = this.localSessionByAcpSession.get(acpSessionId)
+      if (localSessionId) {
+        this.onSessionCursorsChanged?.({ runtimeId: this.id, localSessionId, acpSessionId })
+      }
+    }
+  }
+
+  private pruneCursorsFrom(acpSessionId: string, cursorId: string): AcpSessionCursorRecord | undefined {
+    const cursorMap = this.cursorsByAcpSession.get(acpSessionId)
+    if (!cursorMap) return undefined
+    const target = cursorMap.get(cursorId)
+    if (!target) return undefined
+    const inclusive = target.anchor?.position === 'before'
+    for (const [id, rec] of Array.from(cursorMap.entries())) {
+      if (inclusive ? rec.seq >= target.seq : rec.seq > target.seq) {
+        cursorMap.delete(id)
+      }
+    }
+    return target
+  }
+
+  private handleCursorUpdate(
+    acpSessionId: string,
+    rawUpdate: Record<string, unknown>,
+    localSessionId?: string,
+    activeLocalUserMessageId?: string
+  ): void {
+    const cursorId = typeof rawUpdate.cursorId === 'string' ? rawUpdate.cursorId.trim() : ''
+    if (!cursorId) return
+    let cursorMap = this.cursorsByAcpSession.get(acpSessionId)
+    if (!cursorMap) {
+      cursorMap = new Map<string, AcpSessionCursorRecord>()
+      this.cursorsByAcpSession.set(acpSessionId, cursorMap)
+    }
+    const existing = cursorMap.get(cursorId)
+    const rawAnchor =
+      rawUpdate.anchor && typeof rawUpdate.anchor === 'object' && !Array.isArray(rawUpdate.anchor)
+        ? (rawUpdate.anchor as Record<string, unknown>)
+        : null
+
+    let anchor = existing?.anchor
+    if (!existing) {
+      if (!rawAnchor || typeof rawAnchor.type !== 'string' || typeof rawAnchor.position !== 'string') {
+        return
+      }
+      anchor = {
+        type: rawAnchor.type,
+        position: rawAnchor.position,
+        ...(typeof rawAnchor.messageId === 'string' && rawAnchor.messageId.trim()
+          ? { messageId: rawAnchor.messageId.trim() }
+          : {}),
+        ...(typeof rawAnchor.toolCallId === 'string' && rawAnchor.toolCallId.trim()
+          ? { toolCallId: rawAnchor.toolCallId.trim() }
+          : {}),
+      }
+    }
+
+    let canFork = existing?.canFork ?? false
+    let canRewind = existing?.canRewind ?? false
+    if (Object.prototype.hasOwnProperty.call(rawUpdate, 'capabilities')) {
+      const rawCaps = rawUpdate.capabilities
+      if (rawCaps === null) {
+        canFork = false
+        canRewind = false
+      } else if (rawCaps && typeof rawCaps === 'object' && !Array.isArray(rawCaps)) {
+        const capRec = rawCaps as Record<string, unknown>
+        canFork = isCapEnabled(capRec.fork)
+        canRewind = isCapEnabled(capRec.rewind)
+      }
+    }
+
+    const anchorEntityId = anchor?.messageId ?? anchor?.toolCallId
+    const mappedLocalUserMsgId = anchorEntityId
+      ? this.entityToLocalUserMsgByAcpSession.get(acpSessionId)?.get(anchorEntityId)
+      : undefined
+    const localUserMessageId =
+      mappedLocalUserMsgId ?? existing?.localUserMessageId ?? (!existing ? activeLocalUserMessageId : undefined)
+
+    const next: AcpSessionCursorRecord = {
+      cursorId,
+      seq: existing ? existing.seq : ++this.cursorSeq,
+      ...(anchor ? { anchor } : {}),
+      canFork,
+      canRewind,
+      ...(localUserMessageId ? { localUserMessageId } : {}),
+    }
+    cursorMap.set(cursorId, next)
+    if (localSessionId) {
+      this.onSessionCursorsChanged?.({ runtimeId: this.id, localSessionId, acpSessionId })
+    }
+  }
+
+  private handleSessionRewound(
+    acpSessionId: string,
+    rawUpdate: Record<string, unknown>,
+    localSessionId?: string
+  ): void {
+    const cursorId = typeof rawUpdate.cursorId === 'string' ? rawUpdate.cursorId.trim() : ''
+    if (!cursorId) return
+    const rewound = this.pruneCursorsFrom(acpSessionId, cursorId)
+    const pending = this.pendingClientRewindByAcpSession.get(acpSessionId)
+    if (pending && pending.cursorId === cursorId) {
+      pending.sawNotification = true
+      if (localSessionId) {
+        this.onSessionCursorsChanged?.({ runtimeId: this.id, localSessionId, acpSessionId })
+      }
+      return
+    }
+    if (localSessionId) {
+      this.onAgentInitiatedRewind?.({
+        runtimeId: this.id,
+        localSessionId,
+        acpSessionId,
+        cursorId,
+        ...(rewound?.localUserMessageId ? { localUserMessageId: rewound.localUserMessageId } : {}),
+        ...(rewound?.anchor?.type ? { anchorType: rewound.anchor.type } : {}),
+        ...(rewound?.anchor?.position ? { anchorPosition: rewound.anchor.position } : {}),
+      })
+      this.onSessionCursorsChanged?.({ runtimeId: this.id, localSessionId, acpSessionId })
+    }
+  }
+
   private handleSessionUpdate(notification: SessionNotification): void {
     const update = notification.update
     let active = this.activeRunByAcpSession.get(notification.sessionId)
     const localSessionId =
       this.localSessionByAcpSession.get(notification.sessionId) ?? active?.localSessionId
+    const updateKind = (update as { sessionUpdate?: unknown } | undefined)?.sessionUpdate
+    if (updateKind === 'cursor_update') {
+      this.handleCursorUpdate(
+        notification.sessionId,
+        update as unknown as Record<string, unknown>,
+        localSessionId,
+        active?.localUserMessageId
+      )
+      return
+    }
+    if (updateKind === 'session_rewound') {
+      this.handleSessionRewound(
+        notification.sessionId,
+        update as unknown as Record<string, unknown>,
+        localSessionId
+      )
+      return
+    }
     // 智能体随时可能替换整个选项列表或切换模式（包括没有活跃运行任务时）。
     if (update?.sessionUpdate === 'config_option_update') {
       this.rememberConfigOptions(update, this.cachedAppliedModelId, {
@@ -2597,7 +3048,18 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     const ts = Date.now()
 
     switch (update.sessionUpdate) {
+      case 'user_message_chunk': {
+        const msgId = (update as { messageId?: unknown }).messageId
+        if (typeof msgId === 'string') {
+          this.recordEntityMapping(notification.sessionId, msgId, active.localUserMessageId)
+        }
+        break
+      }
       case 'agent_message_chunk': {
+        const msgId = (update as { messageId?: unknown }).messageId
+        if (typeof msgId === 'string') {
+          this.recordEntityMapping(notification.sessionId, msgId, active.localUserMessageId)
+        }
         let text = extractChunkText(update.content)
         if (text) {
           const bg = this.getOrCreateBackgroundState(notification.sessionId)
@@ -2620,6 +3082,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         break
       }
       case 'agent_thought_chunk': {
+        const msgId = (update as { messageId?: unknown }).messageId
+        if (typeof msgId === 'string') {
+          this.recordEntityMapping(notification.sessionId, msgId, active.localUserMessageId)
+        }
         const text = extractChunkText(update.content)
         if (text) {
           const bg = this.getOrCreateBackgroundState(notification.sessionId)
@@ -2637,6 +3103,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         break
       }
       case 'tool_call': {
+        this.recordEntityMapping(notification.sessionId, update.toolCallId, active.localUserMessageId)
         const bg = this.getOrCreateBackgroundState(notification.sessionId)
         bg.retryScheduled = false
         active.needsParagraphBreakBeforeNextText = false
@@ -2693,6 +3160,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         break
       }
       case 'tool_call_update': {
+        this.recordEntityMapping(notification.sessionId, update.toolCallId, active.localUserMessageId)
         const snapKey = `${notification.sessionId}:${update.toolCallId}`
         const prev = this.toolSnapshots.get(snapKey)
         const nextRawInput =
@@ -3083,6 +3551,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.sessionBackgroundStates.delete(acpSessionId)
     this.childSessionsByAcpSession.delete(acpSessionId)
     this.sessionCwdByAcpSession.delete(acpSessionId)
+    this.cursorsByAcpSession.delete(acpSessionId)
+    this.entityToLocalUserMsgByAcpSession.delete(acpSessionId)
+    this.pendingClientRewindByAcpSession.delete(acpSessionId)
   }
 
   private handleConnectionExited(
@@ -3109,6 +3580,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       this.childSessionsByAcpSession.clear()
       this.sessionCwdByAcpSession.clear()
       this.resumableAcpSessionByLocal.clear()
+      this.cursorsByAcpSession.clear()
+      this.entityToLocalUserMsgByAcpSession.clear()
+      this.pendingClientRewindByAcpSession.clear()
     }
     const affectedRuns = Array.from(this.activeRunByAcpSession.entries()).filter(
       ([, entry]) => entry.conn === conn
@@ -3155,6 +3629,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           ACP_HANDSHAKE_TIMEOUT_MS,
           `ACP initialize (${this.id})`
         )
+        this.recordInitCapabilities(this.initInfo)
         this.conn = conn
         return conn
       } catch (err) {
@@ -3195,6 +3670,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         ACP_HANDSHAKE_TIMEOUT_MS,
         `ACP 握手 (${this.id})`
       )
+      this.recordInitCapabilities(init)
       return {
         ok: true,
         agentName: init.agentInfo?.name ?? this.label,
@@ -3295,6 +3771,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           ACP_HANDSHAKE_TIMEOUT_MS,
           `ACP initialize (${this.id})`
         )
+        this.recordInitCapabilities(probeInit)
       }
       const created = await withTimeout(
         targetConn.request<NewSessionResponse>('session/new', {
@@ -3678,6 +4155,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     req: {
       sessionId: string
       runId: string
+      userMessageId?: string
       prompt: string
       model?: string
       reasoningEffort?: string
@@ -3689,6 +4167,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       mcpServers?: AcpHttpMcpServerDeclaration[]
       mcpToolNames?: string[]
       resumeContextSummary?: string
+      persistedAcpSessionId?: string
+      persistedAcpSessionCwd?: string
       systemPrompt?: string
       turnSystemHint?: string
     },
@@ -3787,7 +4267,16 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           )
           const effectiveMcpServers =
             this.supportsHttpMcp() && req.mcpServers?.length ? req.mcpServers : []
-          const resumable = this.resumableAcpSessionByLocal.get(req.sessionId)
+          const resumable =
+            this.resumableAcpSessionByLocal.get(req.sessionId) ??
+            (req.persistedAcpSessionId?.trim()
+              ? {
+                  acpSessionId: req.persistedAcpSessionId.trim(),
+                  cwd: req.persistedAcpSessionCwd?.trim()
+                    ? resolveAbsoluteCwd(req.persistedAcpSessionCwd)
+                    : cwd,
+                }
+              : undefined)
           let resumedResp: unknown = null
           if (resumable && resumable.cwd === cwd && supportsSessionResumeCap(this.initInfo)) {
             this.resumableAcpSessionByLocal.delete(req.sessionId)
@@ -3855,6 +4344,12 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           }
           this.sessionMap.set(req.sessionId, acpSessionId)
           this.localSessionByAcpSession.set(acpSessionId, req.sessionId)
+          this.onSessionBound?.({
+            runtimeId: this.id,
+            localSessionId: req.sessionId,
+            acpSessionId,
+            cwd,
+          })
           this.sessionMcpTools.set(
             req.sessionId,
             attachedHostMcp ? new Set(req.mcpToolNames ?? []) : new Set()
@@ -4005,6 +4500,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       this.activeRunByAcpSession.set(acpSessionId, {
         localSessionId: req.sessionId,
         runId: req.runId,
+        ...(req.userMessageId ? { localUserMessageId: req.userMessageId } : {}),
         phase: 'prompt',
         disallowUnattendedMode: req.disallowUnattendedMode,
         conn,
@@ -4118,6 +4614,17 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           signal.removeEventListener('abort', onCancelGraceAbort)
           onCancelGraceAbort = null
         }
+      }
+
+      const promptRespRec = res as unknown as { messageId?: unknown; userMessageId?: unknown } | null
+      const echoedUserMsgId =
+        typeof promptRespRec?.messageId === 'string'
+          ? promptRespRec.messageId
+          : typeof promptRespRec?.userMessageId === 'string'
+            ? promptRespRec.userMessageId
+            : undefined
+      if (echoedUserMsgId && req.userMessageId) {
+        this.recordEntityMapping(acpSessionId, echoedUserMsgId, req.userMessageId)
       }
 
       const promptUsage = (res as unknown as {
@@ -4327,6 +4834,191 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
   }
 
+  getSessionActionsCapabilitySnapshot(
+    localSessionId: string,
+    persistedBinding?: { acpSessionId?: string; runtimeId?: string }
+  ): {
+    activeAcpSessionId?: string
+    supportsFork: boolean
+    supportsRewind: boolean
+    cursors: AcpSessionCursorRecord[]
+  } {
+    const liveAcpSessionId = this.conn ? this.sessionMap.get(localSessionId) : undefined
+    const persistedAcpSessionId =
+      persistedBinding?.acpSessionId && persistedBinding.runtimeId === this.id
+        ? persistedBinding.acpSessionId
+        : undefined
+    const activeAcpSessionId = liveAcpSessionId ?? persistedAcpSessionId
+    if (!activeAcpSessionId) {
+      return {
+        supportsFork: false,
+        supportsRewind: false,
+        cursors: [],
+      }
+    }
+    const cursorMap = liveAcpSessionId ? this.cursorsByAcpSession.get(liveAcpSessionId) : undefined
+    return {
+      activeAcpSessionId,
+      supportsFork: this.initInfo
+        ? supportsSessionForkCap(this.initInfo)
+        : Boolean(this.cachedSupportsFork),
+      supportsRewind: this.initInfo
+        ? supportsSessionRewindCap(this.initInfo)
+        : Boolean(this.cachedSupportsRewind),
+      cursors: cursorMap
+        ? Array.from(cursorMap.values()).map((c) => ({
+            ...c,
+            ...(c.anchor ? { anchor: { ...c.anchor } } : {}),
+          }))
+        : [],
+    }
+  }
+
+  async forkSession(opts: {
+    sourceLocalSessionId: string
+    cursorId?: string
+    workspaceCwd?: string
+    fallbackAcpSessionId?: string
+    fallbackCwd?: string
+  }): Promise<
+    | { ok: true; acpSessionId: string; cwd: string }
+    | { ok: false; invalidCursor?: boolean; staleSession?: boolean; error: string }
+  > {
+    let conn = this.conn
+    if (!conn) {
+      try {
+        conn = await this.ensureConnection()
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+    const isLiveMapped = this.sessionMap.has(opts.sourceLocalSessionId)
+    const sourceAcpSessionId =
+      this.sessionMap.get(opts.sourceLocalSessionId) ?? opts.fallbackAcpSessionId
+    if (!sourceAcpSessionId) {
+      return { ok: false, error: '当前 ACP 会话尚未建立或已断开连接' }
+    }
+    const cursorMap = this.cursorsByAcpSession.get(sourceAcpSessionId)
+    const hasForkCursor = Boolean(
+      cursorMap && Array.from(cursorMap.values()).some((c) => c.canFork)
+    )
+    if (!supportsSessionForkCap(this.initInfo) && !hasForkCursor) {
+      return { ok: false, error: '当前 ACP 智能体不支持 session/fork' }
+    }
+    if (opts.cursorId) {
+      const target = cursorMap?.get(opts.cursorId)
+      if (!target || !target.canFork) {
+        return { ok: false, invalidCursor: true, error: '指定的分支游标已失效或不支持 fork' }
+      }
+    }
+    const cwd = resolveAbsoluteCwd(
+      opts.workspaceCwd?.trim()
+        ? opts.workspaceCwd
+        : (this.sessionCwdByAcpSession.get(sourceAcpSessionId) ?? opts.fallbackCwd ?? this.config.cwd)
+    )
+    try {
+      const res = await conn.request<{ sessionId?: string }>('session/fork', {
+        sessionId: sourceAcpSessionId,
+        cwd,
+        mcpServers: [],
+        ...(opts.cursorId ? { cursorId: opts.cursorId } : {}),
+      })
+      if (!res?.sessionId || typeof res.sessionId !== 'string') {
+        return { ok: false, error: 'ACP session/fork 未返回有效 sessionId' }
+      }
+      return { ok: true, acpSessionId: res.sessionId, cwd }
+    } catch (err) {
+      const isInvalidParams = isJsonRpcInvalidParamsError(err)
+      const invalidCursor = Boolean(opts.cursorId && isInvalidParams)
+      const staleSession = Boolean(!opts.cursorId && !isLiveMapped && isInvalidParams)
+      if (invalidCursor && opts.cursorId && cursorMap) {
+        cursorMap.delete(opts.cursorId)
+        this.onSessionCursorsChanged?.({
+          runtimeId: this.id,
+          localSessionId: opts.sourceLocalSessionId,
+          acpSessionId: sourceAcpSessionId,
+        })
+      }
+      return {
+        ok: false,
+        ...(invalidCursor ? { invalidCursor: true } : {}),
+        ...(staleSession ? { staleSession: true } : {}),
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  bindForkedSession(newLocalSessionId: string, acpSessionId: string, cwd: string): void {
+    this.sessionMap.set(newLocalSessionId, acpSessionId)
+    this.localSessionByAcpSession.set(acpSessionId, newLocalSessionId)
+    this.sessionCwdByAcpSession.set(acpSessionId, cwd)
+    this.sessionMcpTools.delete(newLocalSessionId)
+    this.onSessionBound?.({
+      runtimeId: this.id,
+      localSessionId: newLocalSessionId,
+      acpSessionId,
+      cwd,
+    })
+  }
+
+  async closeDetachedAcpSession(acpSessionId: string): Promise<void> {
+    if (this.conn && supportsSessionCloseCap(this.initInfo)) {
+      await this.conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
+    }
+  }
+
+  async rewindSession(opts: {
+    localSessionId: string
+    cursorId: string
+  }): Promise<{ ok: true } | { ok: false; invalidCursor?: boolean; error: string }> {
+    const conn = this.conn
+    const acpSessionId = this.sessionMap.get(opts.localSessionId)
+    if (!conn || !acpSessionId) {
+      return { ok: false, error: '当前 ACP 会话尚未建立或已断开连接' }
+    }
+    const cursorMap = this.cursorsByAcpSession.get(acpSessionId)
+    const target = cursorMap?.get(opts.cursorId)
+    if (!target || !target.canRewind) {
+      return { ok: false, invalidCursor: true, error: '指定的回退游标已失效或不支持 rewind' }
+    }
+    const pending = { cursorId: opts.cursorId, sawNotification: false }
+    this.pendingClientRewindByAcpSession.set(acpSessionId, pending)
+    try {
+      await conn.request('session/rewind', {
+        sessionId: acpSessionId,
+        cursorId: opts.cursorId,
+      })
+      if (!pending.sawNotification) {
+        this.pruneCursorsFrom(acpSessionId, opts.cursorId)
+        this.onSessionCursorsChanged?.({
+          runtimeId: this.id,
+          localSessionId: opts.localSessionId,
+          acpSessionId,
+        })
+      }
+      return { ok: true }
+    } catch (err) {
+      const invalidCursor = isJsonRpcInvalidParamsError(err)
+      if (invalidCursor && cursorMap) {
+        cursorMap.delete(opts.cursorId)
+        this.onSessionCursorsChanged?.({
+          runtimeId: this.id,
+          localSessionId: opts.localSessionId,
+          acpSessionId,
+        })
+      }
+      return {
+        ok: false,
+        ...(invalidCursor ? { invalidCursor: true } : {}),
+        error: err instanceof Error ? err.message : String(err),
+      }
+    } finally {
+      if (this.pendingClientRewindByAcpSession.get(acpSessionId) === pending) {
+        this.pendingClientRewindByAcpSession.delete(acpSessionId)
+      }
+    }
+  }
+
   async closeSession(localSessionId: string): Promise<void> {
     this.resumableAcpSessionByLocal.delete(localSessionId)
     const acpSessionId = this.sessionMap.get(localSessionId)
@@ -4383,6 +5075,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.childSessionsByAcpSession.clear()
     this.sessionCwdByAcpSession.clear()
     this.resumableAcpSessionByLocal.clear()
+    this.cursorsByAcpSession.clear()
+    this.entityToLocalUserMsgByAcpSession.clear()
+    this.pendingClientRewindByAcpSession.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()
     this.activeConnByRun.clear()
