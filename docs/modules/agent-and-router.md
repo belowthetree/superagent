@@ -1,0 +1,182 @@
+# 智体与多路由模块参考（`plugin-llm-router` / `plugin-agent`）
+
+[← 返回架构总览](../README.md)
+
+## 一、模块定位与四层协作架构
+
+`packages/builtin-plugins/src/plugin-llm-router` 与 `packages/builtin-plugins/src/plugin-agent` 构成 superagent 的 **AI 智体与多路由编排核心**，由 `src/host.ts` 在 `ctx.llm` 就绪后依次装配，并在渲染端按 `agent-home`、`agent-panel`、`agent-settings` 三个分包按需加载。
+
+```mermaid
+flowchart TB
+  llm["plugin-llm-router (ctx.llm)"]
+  agent["plugin-agent (ctx.agent)"]
+  router["plugin-agent/router (ctx.agentRouter)"]
+  viewer["plugin-agent/router-viewer (三轨查看器)"]
+  ui["AgentHomeShell / AgentPanel / AgentSettingsPanel"]
+  mcp["双向 MCP (McpClientManager / Loopback / External)"]
+  rt["多运行时 (Builtin / ACP / Codex / External)"]
+
+  llm --> agent
+  rt --> agent
+  mcp --> agent
+  agent --> router
+  router --> viewer
+  agent --> ui
+  router --> ui
+```
+
+---
+
+## 二、目录结构
+
+```text
+packages/builtin-plugins/src/
+├── plugin-llm-router/
+│   └── index.ts                      # LlmRouterService（ctx.llm + llm.* RPC）
+└── plugin-agent/
+    ├── host.ts                       # AgentService（ctx.agent + agent.* RPC + ReAct 环）
+    ├── acp-runtime.ts                # ACP 外部运行时适配（含合成 full-access 模式与 agy 额度解析）
+    ├── codex-runtime.ts              # Codex 外部运行时适配与速率限制解析
+    ├── external-runtimes.ts          # 外部运行时桥接工厂
+    ├── mcp-manager.ts                # McpClientManager（连接外部 MCP Server）
+    ├── loopback-mcp.ts               # HostToolMcpBridge（superagent-host 环回 MCP）
+    ├── external-mcp-server.ts        # ExternalMcpServer（Streamable HTTP 对外暴露 + Token 预设）
+    ├── tool-registry.ts              # 桌面 / 窗口 / 挂件 / 记忆 / 配置内置工具（32 项）
+    ├── workspace-tools.ts            # 工作区工具（fs.read_file / fs.list_dir / shell.exec）
+    ├── widget-pipeline.ts            # WidgetPipelineEngine（AI 造挂件 + 1500ms 试挂载自愈）
+    ├── session-store.ts              # 会话原子持久化与附件存储
+    ├── session-groups.ts             # grp-... 多 Agent 页签组聚合、归档与 Alt+1..9 切换逻辑
+    ├── session-switcher.ts           # 最近会话快速切换纯逻辑
+    ├── usage-store.ts                # Token 用量与成本统计存储
+    ├── provider-discovery-cache.ts   # 模型发现结果持久化缓存
+    ├── workspace-file-search.ts      # 工作区文件检索（支撑 @ 文件引用）
+    ├── conversation-model.ts         # 对话时间线数据模型
+    ├── conversation-folding.ts       # 思考与工具调用折叠逻辑
+    ├── tool-detail-parser.ts         # 工具调用 diff / 终端 / 计划详情解析
+    ├── composer-commands.ts          # 斜杠指令解析（/new /clear /compact /memory /settings 等）
+    ├── composer-file-mentions.ts     # @ 文件引用解析
+    ├── composer-image-attachments.ts # 图片附件处理与校验
+    ├── markdown-plugins.ts           # Remark/Rehype 管线配置（GFM / Math / Highlight）
+    ├── AgentHomeShell.tsx            # 智能优先模式智体主页壳
+    ├── AgentPanel.tsx                # 浮层对话面板（Alt + A）
+    ├── AgentSettingsPanel.tsx        # 独立设置窗口（外观 / 模型 / 智能体 / 策略 / 用量 / Deck / 远程）
+    ├── WorkspaceSidebar.tsx          # 工作区与会话组侧栏
+    ├── SessionAgentTabBar.tsx        # 普通会话多 Agent 页签栏
+    ├── SessionSwitcherModal.tsx      # Ctrl + Tab 最近会话切换弹窗
+    ├── ConversationStream.tsx        # 流式对话时间线视图
+    ├── AgentQuestionPanel.tsx        # 提问卡片与交互回答面板
+    ├── ComposerModelPicker.tsx       # 输入框模型与思考强度选择器
+    ├── ComposerFileMentionMenu.tsx   # 输入框 @ 文件联想菜单
+    ├── ContextWindowMeter.tsx        # 上下文窗口用量表
+    ├── ToolCallDetailsView.tsx       # 工具调用详情展示
+    ├── MarkdownMessage.tsx           # Markdown / KaTeX / 代码高亮消息渲染
+    ├── router/
+    │   ├── service.ts                # AgentRouterService（ctx.agentRouter + router.* RPC）
+    │   ├── store.ts                  # RouterStore（routers / triggers / dispatches 持久化）
+    │   ├── scope-guard.ts            # ScopeGuard（Realpath 工作区边界硬校验）
+    │   ├── comm-bus.ts               # AgentCommBus（跨会话/跨路由防死锁通信总线）
+    │   ├── hook-engine.ts            # RouterHookEngine（8 个 RouterHookPoint 与启停控制）
+    │   ├── memory-distiller.ts       # 路由长期记忆蒸馏器与 4000ms 首轮注入屏障
+    │   ├── router-tools.ts           # 38 项 router.* 智体工具注册
+    │   ├── skill-registry.ts         # RouterSkillRegistry（渐进式技能热加载）
+    │   ├── trigger-registry.ts       # TriggerProviderRegistry
+    │   ├── skills/
+    │   │   └── builtin-skills.ts     # 内置工具使用指引技能（BUILTIN_ROUTER_SKILLS）
+    │   └── triggers/
+    │       ├── git-local.ts          # 内置 git.local 触发器（含仓库状态时间线）
+    │       └── github-repo.ts        # 内置 github.repo 触发器（CI Runs / 懒加载 Jobs）
+    └── router-viewer/
+        ├── RouterViewerPanel.tsx     # 三轨查看器主面板（Hook / Working Agent / Progress）
+        ├── RouterConnectors.tsx      # SVG 动态贝塞尔连线
+        ├── ProgressDetailBlocks.tsx  # L1 声明式进度详情块渲染
+        ├── detail-renderer-registry.ts # L1/L2 自定义详情槽位解析与注册表
+        └── keyboard-nav.ts           # 跨区/跨轨纯键盘上下左右导航状态机
+```
+
+---
+
+## 三、LLM 能力层（`plugin-llm-router`）
+
+`LlmRouterService`（提供 `ctx.llm`）基于 Vercel AI SDK（`ai` + `@ai-sdk/openai` / `@ai-sdk/anthropic` / `@ai-sdk/google` / `@ai-sdk/openai-compatible`）统一多厂商接入：
+
+- **协议推断**：支持 `anthropic-messages`、`google-generative-ai`、`openai-responses`、`openai-completions` 与环境变量 API Key 回退（`DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`、`MOONSHOT_API_KEY`、`ZHIPU_API_KEY`）。
+- **核心能力**：流式对话与 Tool Calling（`chat` / `chatStream`）、推理强度归一化（`none | minimal | low | medium | high | xhigh | max`）、模型发现（`discoverModels` / `listProviderModels`）与厂商剩余额度查询（`queryProviderQuota`）。
+- **RPC 命名空间**：`llm.*`（`listProviders`、`getActiveProvider`、`setActiveProvider`、`upsertProvider`、`deleteProvider`、`discoverModels`、`listProviderModels`、`queryProviderQuota` 等）。
+
+---
+
+## 四、统一桌面智体（`plugin-agent/*`）
+
+### 1. 宿主服务与多运行时
+
+`AgentService`（提供 `ctx.agent` 与 `agent.*` RPC）统一管理会话运行态、消息队列（`queue` / `reject` / `interrupt`）、分级审批（`allow-once` / `allow-session` / `deny`）、提问交互（`agent.respondQuestion`）与紧急停机清理：
+
+- **Builtin 运行时**：直接消费 `ctx.llm` 执行 ReAct Tool Calling 循环。
+- **ACP 运行时（`acp-runtime.ts`）**：接入外部 ACP CLI 智能体（如 `opencode` / `agy` / `dsh`），提供跨平台命令转义（`quoteWinCmdArg`、`buildCrossPlatformSpawnSpec`）、客户端合成无审批模式 `ACP_SYNTHETIC_FULL_ACCESS_MODE_ID = 'full-access'` 与 `agy` 额度解析（`parseAgyUsageQuota`）。
+- **Codex 运行时（`codex-runtime.ts`）**：提供 `CODEX_MODES` 与速率限制解析（`parseCodexRateLimitsQuota`）。
+- **外部运行时桥接（`external-runtimes.ts`）**：统一工厂 `createExternalRuntimeBridge()`。
+
+### 2. 双向 MCP 集成
+
+- **`mcp-manager.ts`（`McpClientManager`）**：作为 MCP Client 连接外部 MCP Server，将远端工具动态注册至宿主工具表并提供健康检查与重载。
+- **`loopback-mcp.ts`（`HostToolMcpBridge`）**：提供名为 `superagent-host` 的环回 HTTP MCP 服务，使外部 ACP 运行时能够回调宿主桌面/路由工具并关联会话身份。
+- **`external-mcp-server.ts`（`ExternalMcpServer`）**：对外暴露 Streamable HTTP MCP Server，基于 Token 与权限预设（`requiredExternalMcpPermission`）按工具风险等级鉴权。
+
+### 3. 内置工具与 AI 造挂件自愈管线
+
+- **`tool-registry.ts`**：注册 32 项宿主工具，覆盖只读自省（`desktop.inspect`、`os.list_windows/list_displays/search_files/scan_apps`、`clipboard.read`、`widget.list/get_source`、`memory.recall`）、交互操控（`os.focus_window/launch_app/open_external/close_window/set_taskbar_mode`、`explorer.open`、`wm.*`、`deck.*`、`desktop.set_theme`）、挂件生命周期（`widget.create/modify/repair/remove`、`plugin.destroy`）、记忆与配置（`memory.remember/forget`、`config.patch`）。
+- **`workspace-tools.ts`**：提供 `fs.read_file`、`fs.list_dir`、`shell.exec` 三项工作区工具。
+- **`widget-pipeline.ts`（`WidgetPipelineEngine`）**：编排「`inspectHost` 自省 → LLM 生成 JSON `{ manifest, sourceTsx }` → `jitCompiler` 内存编译 → `1500ms` 隐藏试挂载（`TRIAL_TIMEOUT_MS = 1500`）→ 最多 `3` 轮错误回填自愈（`MAX_HEAL_ATTEMPTS = 3`）→ 落盘至 `userdata/dynamic-plugins/` 并热挂载」。
+
+### 4. 多 Agent 会话组（`session-groups.ts`）
+
+- 普通会话支持 `grp-...` 逻辑组聚合，多个不同运行时/模型的成员共享同一侧栏条目，单页签支持独立归档（`tabArchived`）与恢复，仅整组删除才物理移除全部成员。
+- `buildSidebarSessionItems` 聚合状态优先级为 `waiting-approval > running > unread > idle`。
+- `resolveAltDigitTabSwitch` 实现 `Alt + 1..9` 快捷切换（超 9 个页签时 `Alt + 9` 直达末项）。
+- `shouldAutoArchivePrevOnSlashNew` 约束普通会话 `/new` 仅在原组仅剩 `<= 1` 个活跃页签且无运行/待审批任务时自动归档原会话。
+
+---
+
+## 五、多路由编排层（`plugin-agent/router/*`）
+
+`AgentRouterService`（提供 `ctx.agentRouter` 与 `router.*` RPC）叠加在 `ctx.agent` 之上，使多个路由 Agent 按隔离作用域协作：
+
+| 模块 | 职责与关键机制 |
+| :--- | :--- |
+| `service.ts` / `store.ts` | 管理路由配置（含默认搜索路由 `router-search-default`）、触发器实例与跨会话派发记录持久化；支持从搜索入口、通知中心、斜杠指令或外部 RPC 派发。 |
+| `scope-guard.ts`（`ScopeGuard`） | 基于 `realpath` 进行工作区根目录与路径包含硬校验（`isPathWithinBase`），防止符号链接越界访问。 |
+| `comm-bus.ts`（`AgentCommBus`） | 跨会话/跨路由通信总线，支持 `ask` / `send` / `broadcast`（可展开 `groupId`）/ `wait`（最高超时 `295_000ms`）/ `read_mailbox` / `delegate_router`，内置深度与 `visitedRouterIds` 防环机制。 |
+| `hook-engine.ts`（`RouterHookEngine`） | 统一执行 **8 个 `RouterHookPoint`**（`router:before-trigger`、`router:before-route`、`router:before-dispatch`、`router:after-dispatch`、`router:after-run`、`router:on-error`、`router:before-command`、`router:after-command`），支持返回 `'continue' \| 'drop' \| 'block'` 或补丁对象，并在查看器内动态启停。 |
+| `memory-distiller.ts` | 在 `/new`、`/clear` 或侧栏新建路由会话时后台异步蒸馏路由长期记忆（LLM 超时 `15_000ms`，转录上限 `12_000` 字符，摘要上限 `2_000` 字符），新会话首轮发送前经 `4_000ms` 就绪屏障（`DISTILL_BARRIER_TIMEOUT_MS`）自动注入最新记忆。 |
+| `skill-registry.ts` + `skills/builtin-skills.ts` | 渐进式技能系统，合并内置 `BUILTIN_ROUTER_SKILLS`（如 `guide-router-workspace`、`guide-router-comm` 等）与 `userdata/agent/skills/` 自定义 `SKILL.md` 热加载（单文件上限 `64 KiB`、常驻上限 `8000` 字符）。 |
+| `trigger-registry.ts` + `triggers/*` | 管理内置 `git.local`（`git-local.ts`）与 `github.repo`（`github-repo.ts`）触发器，并对接 `SandboxHostService` 支持沙箱插件通过 `router.emitTrigger` / `reportTriggerProgress` / `onTriggerCommand` 双向接入。 |
+| `router-tools.ts` | 注册 38 项 `router.*` 工具：`router.workspace.*`（5）、`router.subagent.list`、`router.runtime.list`、`router.session.*`（12，含 `create_group`/`add_agent`/`list_agents`/`archive_agent`/`restore_agent`/`relay`）、`router.comm.*`（6）、`router.trigger.*`（7）、`router.approval.list`、`router.notify.*`（3）、`router.skill.*`（2）。 |
+
+---
+
+## 六、路由查看器（`plugin-agent/router-viewer/*`）
+
+对应智能优先模式中的 `DeckPhase: 'router-viewer'`：
+
+- **`RouterViewerPanel.tsx`**：展示右侧路由队列与左侧三轨视图（`Hook` · `Working Agent` · `Progress`），随 `pagerSide` 自动镜像。
+- **`RouterConnectors.tsx`**：绘制路由节点与三轨条目的动态 SVG 贝塞尔连线。
+- **`keyboard-nav.ts`**：纯状态机驱动 `routers` 与 `lanes` 两区之间的上下左右、展开与抽屉键盘导航，默认工作会话过滤优先展示 `running` / `waiting-approval` / `queued`。
+- **`detail-renderer-registry.ts` & `ProgressDetailBlocks.tsx`**：支持 **L1** 声明式 `TriggerDetailBlock` 与 **L2** `IframeSlot` 插件自定义详情槽位（`resolveProgressCustomViewSpec`）。
+
+---
+
+## 七、相关设计文档与测试
+
+- [`../07-智体Agent架构.md`](../07-智体Agent架构.md)
+- [`../11-路由Agent与触发器架构.md`](../11-路由Agent与触发器架构.md)
+- [`../12-路由Agent查看器与进度扩展架构.md`](../12-路由Agent查看器与进度扩展架构.md)
+- [`../13-指令Hook与总控路由长期记忆策略.md`](../13-指令Hook与总控路由长期记忆策略.md)
+- [`../14-路由Agent技能系统与工具使用指引.md`](../14-路由Agent技能系统与工具使用指引.md)
+- [`../16-会话多Agent页签与路由协同管理.md`](../16-会话多Agent页签与路由协同管理.md)
+- [`../../tests/phase9-agent.test.ts`](../../tests/phase9-agent.test.ts)
+- [`../../tests/phase13-agent-router.test.ts`](../../tests/phase13-agent-router.test.ts)
+- [`../../tests/phase16-router-viewer.test.ts`](../../tests/phase16-router-viewer.test.ts)
+- [`../../tests/phase17-dsh-acp.test.ts`](../../tests/phase17-dsh-acp.test.ts)
+- [`../../tests/phase19-command-hook-router-memory.test.ts`](../../tests/phase19-command-hook-router-memory.test.ts)
+- [`../../tests/phase31-session-multi-agent-tabs.test.ts`](../../tests/phase31-session-multi-agent-tabs.test.ts)
+- [`../../tests/router-skills.test.ts`](../../tests/router-skills.test.ts)

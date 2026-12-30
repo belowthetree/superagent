@@ -1,0 +1,103 @@
+# 远程客户端 SDK 与移动端 APK 模块参考
+
+[← 返回架构总览](../README.md)
+
+## 一、模块定位与依赖
+
+远程消费端由无 UI 的连接 SDK 与 Android APK 壳应用两层构成：
+
+- **`packages/remote-client`（`@superagent/remote-client`）**：纯 TypeScript 远程连接客户端 SDK（依赖 `@superagent/shared`、`@superagent/remote-protocol`），可运行于 Browser、Capacitor WebView 或 Node.js 测试环境。
+- **`packages/mobile-app`（`@superagent/mobile-app`）**：基于 Capacitor 7 + React 19 + Vite + Tailwind CSS v4 的 Android 优先客户端（依赖 `@superagent/shared`、`@superagent/remote-protocol`、`@superagent/remote-client`）。
+
+---
+
+## 二、`@superagent/remote-client`
+
+```text
+packages/remote-client/src/
+├── index.ts              # 聚合导出
+├── client.ts             # RemoteClient 状态机、重连、订阅管理与统一 RPC 调用
+├── connection-race.ts    # 直连与中继错峰竞速建连（RemoteAuthError / buildRelayClientUrl）
+├── transport.ts          # WebSocketLike 适配、端点分类与 RawTransport 包装
+├── heartbeat.ts          # HeartbeatMonitor（心跳保活与前台唤醒探测）
+├── directory-store.ts    # DirectoryStore（远端目录快照与增量同步）
+├── timeline-store.ts     # TimelineStore（按会话维护消息流、运行快照与游标）
+└── storage.ts            # StoredHostProfile 与可插拔 RemoteClientStorage 接口
+```
+
+### 核心建连与保活参数
+
+| 模块 | 关键常量 / 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `connection-race.ts` | `DEFAULT_DIRECT_TIMEOUT_MS = 2500` | 局域网 / Tailscale 直连探测超时 |
+| `connection-race.ts` | `DEFAULT_RELAY_STAGGER_MS = 400` | 直连启动 400ms 后错峰拉起中继候选连接 |
+| `connection-race.ts` | `DEFAULT_RELAY_TIMEOUT_MS = 8000` | 中继连接建立超时 |
+| `heartbeat.ts` | `DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000` | 常态心跳间隔 |
+| `heartbeat.ts` | `DEFAULT_HEARTBEAT_TIMEOUT_MS = 5_000` | 心跳超时阈值 |
+| `heartbeat.ts` | `DEFAULT_FOREGROUND_PROBE_WINDOW_MS = 5_000` / `ATTEMPTS = 2` | 切回前台时的快速探测窗口与重试次数 |
+
+---
+
+## 三、`@superagent/mobile-app`
+
+```text
+packages/mobile-app/
+├── package.json
+├── capacitor.config.ts               # appId: com.superagent.mobile, webDir: dist, androidScheme: https
+├── vite.config.ts
+├── tsconfig.json
+├── index.html
+├── src/
+│   ├── main.tsx
+│   ├── styles.css
+│   ├── App.tsx                       # 主壳（4 大 Tab + ChatScreen / RouterDetailScreen + DeepLink）
+│   ├── components/
+│   │   ├── WorkspacesTab.tsx         # 工作区与多 Agent 会话组列表
+│   │   ├── RoutersTab.tsx            # 路由 Agent 列表与状态摘要
+│   │   ├── ActivityTab.tsx           # 待审批、待提问与通知活动中心
+│   │   ├── HostsTab.tsx              # 已配对主机管理、通道状态与诊断日志
+│   │   ├── ChatScreen.tsx            # 移动端会话流、输入框与图片发送
+│   │   ├── RouterDetailScreen.tsx    # 移动端路由查看器（Hook / Working Agent / Progress）
+│   │   ├── QrScannerModal.tsx        # 基于 jsqr 的扫码配对弹窗
+│   │   ├── ApprovalQuestionCards.tsx # 离座工具审批与提问响应卡片
+│   │   ├── ToolCallCard.tsx          # 工具调用摘要卡片
+│   │   └── MobileMarkdown.tsx        # Markdown / GFM / KaTeX / 高亮渲染
+│   └── lib/
+│       ├── host-manager.ts           # HostManager：多主机管理、日志脱敏与生命周期串联
+│       ├── chat-view-model.ts        # 会话时间线视图模型
+│       ├── workspace-view-model.ts   # 工作区与会话组视图模型
+│       ├── router-view-model.ts      # 路由详情视图模型
+│       ├── network-policy.ts         # 明文 ws:// / http:// 私有 CIDR 白名单校验
+│       ├── secure-storage.ts         # KeystoreBackedRemoteStorage（对接 Android Keystore）
+│       ├── native-bridge.ts          # 前后台、网络变化、DeepLink、通知与保活服务桥接
+│       ├── image-compress.ts         # 移动端图片上传前压缩
+│       └── version-code.ts           # 与 build.gradle 对齐的 versionCode 计算辅助
+└── android/app/src/main/java/com/superagent/mobile/
+    ├── MainActivity.kt               # 注册原生插件、安装明文策略 WebViewClient、捕获 DeepLink
+    ├── SuperagentKeystorePlugin.kt   # 硬件级 Android Keystore AES-256-GCM 私钥保险箱
+    ├── SuperagentForegroundBridgePlugin.kt # 本地高优通知、网络状态监听、权限与 DeepLink 桥接
+    ├── SuperagentKeepAliveService.kt # Android 14+ dataSync 前台保活服务
+    └── SuperagentNetworkPolicy.kt    # 与 TS network-policy.ts 镜像的 CIDR 安全策略
+```
+
+### 安全与原生集成要点
+
+1. **硬件密钥隔离（`SuperagentKeystorePlugin.kt`）**：使用 Android Keystore 生成的 AES-256-GCM 密钥加密存储每台主机的 Ed25519 设备私钥，完全隔离于 WebView `localStorage`。
+2. **日志脱敏（`host-manager.ts`）**：`redactSensitiveText()` 自动掩码 `invite=`、`pk=`、`Bearer` 令牌、`apiKey` / `secretKey` / `routeSecret` / `joinToken` / `X-Relay-Join-Token` 等敏感字段。
+3. **明文网络围栏（`network-policy.ts` & `SuperagentNetworkPolicy.kt`）**：仅对 `localhost`、`::1`、`.local` / `.lan` / `.home.arpa` / `.ts.net`、RFC1918 局域网与 Tailscale CGNAT 等私有地址放行 `ws://` / `http://`（应用层载荷始终经 Noise `NK` 端到端加密）。
+4. **本地保活与通知（`SuperagentKeepAliveService.kt` / `SuperagentForegroundBridgePlugin.kt`）**：不依赖 FCM，通过可选前台 `dataSync` 服务与本地高优通知支持离座审批提醒；`MainActivity.kt` 同时支持扫码或 `superagent://` DeepLink 直达配对/会话。
+
+---
+
+## 四、与上下游模块交互
+
+- **协议层**：[`./remote-bridge-and-protocol.md`](./remote-bridge-and-protocol.md)（共享 `@superagent/remote-protocol` 加密帧与 `plugin-remote-bridge` RPC 契约）。
+- **构建与 APK 打包**：[`./build-and-testing.md`](./build-and-testing.md)（`pnpm build:mobile`、`pnpm build:apk*` 与 `.github/workflows/android-apk.yml`）。
+
+---
+
+## 五、相关设计文档与测试
+
+- [`../17-移动端远程连接与APK客户端架构.md`](../17-移动端远程连接与APK客户端架构.md)
+- [`../../tests/phase32-remote-client.test.ts`](../../tests/phase32-remote-client.test.ts)
+- [`../../tests/phase32-mobile-app.test.ts`](../../tests/phase32-mobile-app.test.ts)

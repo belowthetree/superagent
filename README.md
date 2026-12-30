@@ -49,19 +49,25 @@ pnpm test       # Run Vitest suite
 
 ## Architecture, Structure & Release
 
-Full design docs (14 topic guides, in Chinese): [`docs/设计方案.md`](./docs/设计方案.md)
+Architecture & module reference index: [`docs/README.md`](./docs/README.md) (structure, dependency graphs, runtime topology & 9 module docs, in Chinese)
+
+Topic design docs index (18 guides, in Chinese): [`docs/设计方案.md`](./docs/设计方案.md)
 
 ```text
 superagent/
-├── docs/              # Architecture docs & schematic poster (docs/assets/poster.png)
+├── docs/                # Architecture/module docs (README.md, modules/), design guides (01~18) & poster
 ├── packages/
-│   ├── shared/        # Schemas, RPC protocol, layout math & router contracts
-│   ├── host-kernel/   # Cordis host kernel, IPC, JIT, sandbox host, OSBridge & key-hook.c
-│   ├── preload/       # Shell & sandbox preload scripts
-│   ├── client-shell/  # Compositor canvas, overlays, parked previews & recovery UI
-│   └── builtin-plugins/ # Agent, router/viewer/triggers, Spotlight, WM, explorer, widgets
-├── scripts/           # Build, .deskp packager & smoke test scripts
-└── tests/             # Vitest unit & integration tests
+│   ├── shared/          # Schemas, RPC protocol, layout math & router/remote contracts
+│   ├── host-kernel/     # Cordis host kernel, IPC, JIT, sandbox host, OSBridge & key-hook.c
+│   ├── preload/         # Shell & sandbox preload scripts
+│   ├── client-shell/    # Compositor canvas, overlays, parked previews & recovery UI
+│   ├── builtin-plugins/ # Agent, router/viewer/triggers, remote bridge, Spotlight, WM, explorer, widgets
+│   ├── remote-protocol/ # Noise NK E2EE, Ed25519 device auth & frame protocol
+│   ├── remote-relay/    # Zero-knowledge blind relay (Node.js / Docker & Cloudflare Durable Object)
+│   ├── remote-client/   # Headless remote client SDK (connection race, heartbeat & stores)
+│   └── mobile-app/      # Android APK client (Capacitor 7 + React 19 + Kotlin plugins)
+├── scripts/             # Build, .deskp packager, APK builder & smoke test scripts
+└── tests/               # Vitest unit & integration tests
 ```
 
 Pushing a bumped `version` in `package.json` to `main` triggers `.github/workflows/release.yml` to build and publish portable archives for Windows, macOS, and Linux (manual `force` rebuild is also supported).

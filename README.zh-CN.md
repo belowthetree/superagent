@@ -49,18 +49,24 @@ pnpm test       # 运行 Vitest 测试
 
 ## 架构文档、目录与发版
 
-完整设计文档（14 篇专题索引）：[`docs/设计方案.md`](./docs/设计方案.md)
+架构与模块文档总入口：[`docs/README.md`](./docs/README.md)（含目录结构、模块依赖图、运行时拓扑与 9 篇模块参考文档）
+
+专题设计文档索引（18 篇专题）：[`docs/设计方案.md`](./docs/设计方案.md)
 
 ```text
 superagent/
-├── docs/                # 专题设计文档与示意海报（docs/assets/poster.png）
+├── docs/                # 架构与模块文档（README.md、modules/）、专题设计（01~18）与海报
 ├── packages/
-│   ├── shared/          # 共享 Schema、RPC 协议、布局算法与路由契约
+│   ├── shared/          # 共享 Schema、RPC 协议、布局算法与路由/远程契约
 │   ├── host-kernel/     # Cordis 宿主微内核、IPC、JIT、沙箱宿主、OSBridge 与 key-hook.c
 │   ├── preload/         # 主壳与沙箱 preload 脚本
 │   ├── client-shell/    # 合成器画布、浮层、挂起小窗与恢复界面
-│   └── builtin-plugins/ # 智体、路由/查看器/触发器、Spotlight、窗口管理、文件浏览器与挂件
-├── scripts/             # 构建、.deskp 打包与冒烟测试脚本
+│   ├── builtin-plugins/ # 智体、路由/查看器/触发器、远程网桥、Spotlight、WM、文件浏览器与挂件
+│   ├── remote-protocol/ # Noise NK 端到端加密、Ed25519 设备鉴权与帧协议
+│   ├── remote-relay/    # 零知识盲转发中继（Node.js / Docker & Cloudflare Durable Object）
+│   ├── remote-client/   # 无 UI 远程连接 SDK（竞速建连、心跳、目录与时间线状态库）
+│   └── mobile-app/      # Android APK 客户端（Capacitor 7 + React 19 + Kotlin 原生插件）
+├── scripts/             # 构建、.deskp 打包、APK 打包与冒烟测试脚本
 └── tests/               # Vitest 单元与集成测试
 ```
 
