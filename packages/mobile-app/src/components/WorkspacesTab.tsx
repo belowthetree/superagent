@@ -40,7 +40,13 @@ export interface WorkspacesTabProps {
 
 const StatusDot: React.FC<{ status: RemoteSessionGroupSummary['status'] }> = ({ status }) => {
   if (status === 'waiting-approval') {
-    return <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: 'var(--desk-warning)' }} />
+    return (
+      <span
+        data-waiting-dot="true"
+        className="w-2.5 h-2.5 rounded-full shrink-0"
+        style={{ background: 'var(--desk-warning)' }}
+      />
+    )
   }
   if (status === 'running') {
     return <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--desk-info)' }} />
@@ -84,7 +90,10 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
   }
 
   const renderGroupRow = (grp: RemoteSessionGroupSummary) => {
-    const rep = grp.activeTabs[0] ?? grp.archivedTabs[0]
+    const rep =
+      grp.activeTabs.find((t) => t.status === 'waiting-approval') ??
+      grp.activeTabs[0] ??
+      grp.archivedTabs[0]
     if (!rep) return null
     const agentCount = grp.activeTabs.length
     return (
@@ -237,7 +246,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
                       )}
                     </button>
                     {sec.waitingApprovalCount > 0 && (
-                      <span className="m-chip m-chip-warning shrink-0">{sec.waitingApprovalCount} 待审</span>
+                      <span className="m-chip m-chip-warning shrink-0">{sec.waitingApprovalCount} 待处理</span>
                     )}
                     {sec.runningCount > 0 && (
                       <span className="m-chip m-chip-running shrink-0">{sec.runningCount} 运行</span>

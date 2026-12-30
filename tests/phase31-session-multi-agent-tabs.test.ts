@@ -1876,7 +1876,7 @@ describe('Phase 31: Session multi-agent tabs & router group management', () => {
     const barHtml = renderToStaticMarkup(
       React.createElement(SessionAgentTabBar, {
         groupId: grp.groupId,
-        activeTabs: [reloadedA, renamedB, reloadedC],
+        activeTabs: [{ ...reloadedA, modelId: 'google/gemini-pro-2.5' }, renamedB, reloadedC],
         archivedTabs: [],
         activeSessionId: reloadedA.id,
         runningSessionIds: new Set<string>(),
@@ -1900,5 +1900,6 @@ describe('Phase 31: Session multi-agent tabs & router group management', () => {
     expect(barHtml).toContain(expectedTruncated)
     expect(barHtml).toContain('自定义支付排查')
     expect(barHtml).toContain('空页签子体')
+    expect(barHtml).not.toContain('>gemini-pro-2.5<')
   })
 })

@@ -17,6 +17,7 @@ type QuestionPanelModule = {
   AgentQuestionPanel: React.FC<{
     questions: readonly AgentQuestionRequest[]
     drafts: Record<string, Record<string, AgentQuestionValue>>
+    initialFieldIndex?: number
     onChangeField: (questionId: string, key: string, value: AgentQuestionValue) => void
     onRespond: (
       questionId: string,
@@ -34,6 +35,12 @@ type QuestionPanelModule = {
     field: AgentQuestionField,
     value: AgentQuestionValue | undefined,
     allValues?: Record<string, AgentQuestionValue>
+  ) => boolean
+  shouldAutoAdvanceQuestionField: (
+    field: Pick<AgentQuestionField, 'type'>,
+    value: AgentQuestionValue,
+    activeFieldIndex: number,
+    totalFields: number
   ) => boolean
   findMissingOtherFieldIndex: (
     fields: readonly AgentQuestionField[],
@@ -55,6 +62,7 @@ type MobileCardsModule = {
     onRespond: (questionId: string, response: AgentQuestionResponse) => Promise<void>
     draftValues?: Record<string, AgentQuestionValue>
     onChangeDraft?: (key: string, value: AgentQuestionValue) => void
+    initialFieldIndex?: number
   }>
   QuestionTabsGroup: React.FC<{
     questions: readonly AgentQuestionRequest[]
@@ -1530,5 +1538,688 @@ describe('Agent interactive questions: option buttons & multi-question tabs', ()
     } finally {
       adapter.dispose()
     }
+  })
+
+  it('determines single-choice auto-advance eligibility correctly', async () => {
+    const { QUESTION_OTHER_OPTION_VALUE, shouldAutoAdvanceQuestionField } =
+      await loadDesktopPanel()
+
+    expect(shouldAutoAdvanceQuestionField({ type: 'select' }, 'a', 0, 3)).toBe(true)
+    expect(shouldAutoAdvanceQuestionField({ type: 'select' }, 'a', 1, 3)).toBe(true)
+    expect(shouldAutoAdvanceQuestionField({ type: 'select' }, 'a', 2, 3)).toBe(false)
+    expect(shouldAutoAdvanceQuestionField({ type: 'select' }, 'a', 0, 1)).toBe(false)
+    expect(
+      shouldAutoAdvanceQuestionField({ type: 'select' }, QUESTION_OTHER_OPTION_VALUE, 0, 3)
+    ).toBe(false)
+
+    expect(shouldAutoAdvanceQuestionField({ type: 'boolean' }, true, 0, 2)).toBe(true)
+    expect(shouldAutoAdvanceQuestionField({ type: 'boolean' }, false, 0, 2)).toBe(true)
+    expect(shouldAutoAdvanceQuestionField({ type: 'boolean' }, true, 1, 2)).toBe(false)
+
+    expect(shouldAutoAdvanceQuestionField({ type: 'multiselect' }, ['a'], 0, 3)).toBe(false)
+    expect(shouldAutoAdvanceQuestionField({ type: 'string' }, 'hello', 0, 3)).toBe(false)
+    expect(shouldAutoAdvanceQuestionField({ type: 'number' }, 42, 0, 3)).toBe(false)
+    expect(shouldAutoAdvanceQuestionField({ type: 'select' }, 'a', -1, 3)).toBe(false)
+  })
+
+  it('renders prev/next in bottom-right footer, morphs next into submit on last page, on desktop and mobile', async () => {
+    const { AgentQuestionPanel } = await loadDesktopPanel()
+    const { QuestionCard } = await loadMobileCards()
+
+    const multiQuestion = makeQuestion({
+      questionId: 'q-nav-multi',
+      message: '多题导航测试',
+      fields: [
+        {
+          key: 'q1',
+          header: '框架',
+          label: '选择框架',
+          type: 'select',
+          options: [
+            { value: 'react', label: 'React' },
+            { value: 'vue', label: 'Vue' },
+          ],
+        },
+        {
+          key: 'q2',
+          header: '严格模式',
+          label: '是否启用严格模式？',
+          type: 'boolean',
+        },
+        {
+          key: 'q3',
+          header: '名称',
+          label: '应用名称',
+          type: 'string',
+        },
+      ],
+    })
+
+    const singleQuestion = makeQuestion({
+      questionId: 'q-nav-single',
+      message: '单题导航测试',
+      fields: [
+        {
+          key: 'only',
+          label: '选择模式',
+          type: 'select',
+          options: [
+            { value: 'a', label: 'A' },
+            { value: 'b', label: 'B' },
+          ],
+        },
+      ],
+    })
+
+    const extractButtonTag = (html: string, attr: string) =>
+      html.match(new RegExp(`<button[^>]*${attr}[^>]*>[\\s\\S]*?</button>`))?.[0]
+
+    const assertFooter = (
+      html: string,
+      opts: {
+        platform: 'desktop' | 'mobile'
+        primaryClass: string
+        expectPrev: boolean
+        expectPrevDisabled?: boolean
+        expectNext: boolean
+        expectSubmit: boolean
+      }
+    ) => {
+      const leftIdx = html.indexOf('data-question-footer-left="true"')
+      const actionsIdx = html.indexOf('data-question-footer-actions="true"')
+      expect(leftIdx).toBeGreaterThan(-1)
+      expect(actionsIdx).toBeGreaterThan(leftIdx)
+
+      const actionsHtml = html.slice(actionsIdx)
+      const prevBtn = extractButtonTag(actionsHtml, 'data-question-prev="true"')
+      const nextBtn = extractButtonTag(actionsHtml, 'data-question-next="true"')
+      const submitBtn = extractButtonTag(actionsHtml, 'data-question-submit="true"')
+
+      if (opts.expectPrev) {
+        expect(prevBtn).toBeTruthy()
+        expect(prevBtn).toContain('上一题')
+        if (opts.expectPrevDisabled) {
+          expect(prevBtn).toMatch(/\bdisabled(?:=|(?:\s|>))/)
+        } else {
+          expect(prevBtn).not.toMatch(/\bdisabled(?:=|(?:\s|>))/)
+        }
+      } else {
+        expect(prevBtn).toBeUndefined()
+      }
+
+      if (opts.expectNext) {
+        expect(nextBtn).toBeTruthy()
+        expect(nextBtn).toContain('下一题')
+        expect(nextBtn).toContain(opts.primaryClass)
+      } else {
+        expect(nextBtn).toBeUndefined()
+        expect(actionsHtml).not.toContain('下一题')
+      }
+
+      if (opts.expectSubmit) {
+        expect(submitBtn).toBeTruthy()
+        expect(submitBtn).toContain('提交')
+        expect(submitBtn).toContain(opts.primaryClass)
+      } else {
+        expect(submitBtn).toBeUndefined()
+        expect(actionsHtml).not.toContain('提交')
+      }
+    }
+
+    // 桌面端：第 0 / 1 / 2 页 + 单题
+    assertFooter(
+      renderToStaticMarkup(
+        React.createElement(AgentQuestionPanel, {
+          questions: [multiQuestion],
+          drafts: {},
+          initialFieldIndex: 0,
+          onChangeField: () => undefined,
+          onRespond: () => undefined,
+        })
+      ),
+      {
+        platform: 'desktop',
+        primaryClass: 'desk-btn-primary',
+        expectPrev: true,
+        expectPrevDisabled: true,
+        expectNext: true,
+        expectSubmit: false,
+      }
+    )
+    assertFooter(
+      renderToStaticMarkup(
+        React.createElement(AgentQuestionPanel, {
+          questions: [multiQuestion],
+          drafts: {},
+          initialFieldIndex: 1,
+          onChangeField: () => undefined,
+          onRespond: () => undefined,
+        })
+      ),
+      {
+        platform: 'desktop',
+        primaryClass: 'desk-btn-primary',
+        expectPrev: true,
+        expectPrevDisabled: false,
+        expectNext: true,
+        expectSubmit: false,
+      }
+    )
+    assertFooter(
+      renderToStaticMarkup(
+        React.createElement(AgentQuestionPanel, {
+          questions: [multiQuestion],
+          drafts: {},
+          initialFieldIndex: 2,
+          onChangeField: () => undefined,
+          onRespond: () => undefined,
+        })
+      ),
+      {
+        platform: 'desktop',
+        primaryClass: 'desk-btn-primary',
+        expectPrev: true,
+        expectPrevDisabled: false,
+        expectNext: false,
+        expectSubmit: true,
+      }
+    )
+    assertFooter(
+      renderToStaticMarkup(
+        React.createElement(AgentQuestionPanel, {
+          questions: [singleQuestion],
+          drafts: {},
+          onChangeField: () => undefined,
+          onRespond: () => undefined,
+        })
+      ),
+      {
+        platform: 'desktop',
+        primaryClass: 'desk-btn-primary',
+        expectPrev: false,
+        expectNext: false,
+        expectSubmit: true,
+      }
+    )
+
+    // 移动端：第 0 / 1 / 2 页 + 单题
+    assertFooter(
+      renderToStaticMarkup(
+        React.createElement(QuestionCard, {
+          question: multiQuestion,
+          initialFieldIndex: 0,
+          onRespond: async () => undefined,
+        })
+      ),
+      {
+        platform: 'mobile',
+        primaryClass: 'm-btn-primary',
+        expectPrev: true,
+        expectPrevDisabled: true,
+        expectNext: true,
+        expectSubmit: false,
+      }
+    )
+    assertFooter(
+      renderToStaticMarkup(
+        React.createElement(QuestionCard, {
+          question: multiQuestion,
+          initialFieldIndex: 1,
+          onRespond: async () => undefined,
+        })
+      ),
+      {
+        platform: 'mobile',
+        primaryClass: 'm-btn-primary',
+        expectPrev: true,
+        expectPrevDisabled: false,
+        expectNext: true,
+        expectSubmit: false,
+      }
+    )
+    assertFooter(
+      renderToStaticMarkup(
+        React.createElement(QuestionCard, {
+          question: multiQuestion,
+          initialFieldIndex: 2,
+          onRespond: async () => undefined,
+        })
+      ),
+      {
+        platform: 'mobile',
+        primaryClass: 'm-btn-primary',
+        expectPrev: true,
+        expectPrevDisabled: false,
+        expectNext: false,
+        expectSubmit: true,
+      }
+    )
+    assertFooter(
+      renderToStaticMarkup(
+        React.createElement(QuestionCard, {
+          question: singleQuestion,
+          onRespond: async () => undefined,
+        })
+      ),
+      {
+        platform: 'mobile',
+        primaryClass: 'm-btn-primary',
+        expectPrev: false,
+        expectNext: false,
+        expectSubmit: true,
+      }
+    )
+  })
+
+  it('propagates pending questions to session-groups aggregation, desktop sidebar/tabbar/switcher, remote snapshot, and mobile UI with yellow dots', async () => {
+    const groupsModPath: string = '../packages/builtin-plugins/src/plugin-agent/session-groups'
+    const sidebarModPath: string = '../packages/builtin-plugins/src/plugin-agent/WorkspaceSidebar'
+    const tabBarModPath: string = '../packages/builtin-plugins/src/plugin-agent/SessionAgentTabBar'
+    const switcherModPath: string = '../packages/builtin-plugins/src/plugin-agent/SessionSwitcherModal'
+    const dirAggModPath: string =
+      '../packages/builtin-plugins/src/plugin-remote-bridge/directory-aggregator'
+    const workspacesTabModPath: string = '../packages/mobile-app/src/components/WorkspacesTab'
+    const chatScreenModPath: string = '../packages/mobile-app/src/components/ChatScreen'
+
+    const {
+      buildSidebarSessionItems,
+      resolveSidebarGroupTargetSessionId,
+      shouldAutoArchivePrevOnSlashNew,
+    } = (await import(groupsModPath)) as {
+      buildSidebarSessionItems: (
+        sessions: readonly Record<string, unknown>[],
+        opts?: {
+          runningSessionIds?: ReadonlySet<string>
+          pendingApprovalSessionIds?: ReadonlySet<string>
+          pendingQuestionSessionIds?: ReadonlySet<string>
+        }
+      ) => {
+        activeItems: Array<{
+          key: string
+          groupId?: string
+          status: string
+          hasPendingApproval: boolean
+          hasPendingQuestion: boolean
+          representative: Record<string, unknown>
+          activeTabs: Record<string, unknown>[]
+        }>
+      }
+      resolveSidebarGroupTargetSessionId: (
+        item: unknown,
+        opts?: {
+          pendingApprovalSessionIds?: ReadonlySet<string>
+          pendingQuestionSessionIds?: ReadonlySet<string>
+          activeTabByGroup?: ReadonlyMap<string, string>
+        }
+      ) => string
+      shouldAutoArchivePrevOnSlashNew: (params: {
+        prevSession: Record<string, unknown> | null
+        createdSessionId: string
+        sessions: readonly Record<string, unknown>[]
+        runningSessionIds: ReadonlySet<string>
+        pendingApprovalSessionIds: ReadonlySet<string>
+        pendingQuestionSessionIds?: ReadonlySet<string>
+      }) => boolean
+    }
+    const { WorkspaceSidebar } = (await import(sidebarModPath)) as {
+      WorkspaceSidebar: React.FC<Record<string, unknown>>
+    }
+    const { SessionAgentTabBar } = (await import(tabBarModPath)) as {
+      SessionAgentTabBar: React.FC<Record<string, unknown>>
+    }
+    const { SessionSwitcherModal } = (await import(switcherModPath)) as {
+      SessionSwitcherModal: React.FC<Record<string, unknown>>
+    }
+    const { buildRemoteDirectorySnapshot } = (await import(dirAggModPath)) as {
+      buildRemoteDirectorySnapshot: (
+        ctx: unknown,
+        perms: ReadonlySet<string>,
+        revision: number
+      ) => Promise<{
+        sessionGroups: Array<{
+          key: string
+          status: string
+          activeTabs: Array<{ id: string; status: string }>
+        }>
+        pendingQuestions: AgentQuestionRequest[]
+      }>
+    }
+    const { WorkspacesTab } = (await import(workspacesTabModPath)) as {
+      WorkspacesTab: React.FC<Record<string, unknown>>
+    }
+    const { ChatScreen } = (await import(chatScreenModPath)) as {
+      ChatScreen: React.FC<Record<string, unknown>>
+    }
+
+    const baseSession = (overrides: Record<string, unknown>): Record<string, unknown> => ({
+      title: '测试会话',
+      runtimeId: 'codex',
+      pinned: false,
+      archived: false,
+      unread: false,
+      messageCount: 2,
+      createdAt: 100,
+      updatedAt: 200,
+      ...overrides,
+    })
+
+    const sessions = [
+      baseSession({
+        id: 'router-q',
+        sessionKind: 'router',
+        routerId: 'search-router',
+        title: '搜索路由',
+        unread: true,
+        updatedAt: 500,
+      }),
+      baseSession({
+        id: 'g1-t0',
+        groupId: 'grp-q',
+        groupTitle: '待回答组',
+        tabOrder: 0,
+        tabLabel: 'TabA',
+        unread: true,
+        updatedAt: 300,
+      }),
+      baseSession({
+        id: 'g1-t1',
+        groupId: 'grp-q',
+        groupTitle: '待回答组',
+        tabOrder: 1,
+        tabLabel: 'TabB',
+        unread: true,
+        updatedAt: 350,
+      }),
+      baseSession({
+        id: 's-both',
+        title: '双待处理会话',
+        updatedAt: 400,
+      }),
+      baseSession({
+        id: 's-solo',
+        title: '单页签待回答',
+        updatedAt: 250,
+      }),
+    ]
+
+    const runningSessionIds = new Set(['g1-t0', 'g1-t1', 's-both', 's-solo'])
+    const pendingApprovalSessionIds = new Set(['s-both'])
+    const pendingQuestionSessionIds = new Set(['g1-t1', 's-both', 'router-q', 's-solo'])
+
+    // 1) session-groups aggregation & target routing & /new archive guard
+    const built = buildSidebarSessionItems(sessions, {
+      runningSessionIds,
+      pendingApprovalSessionIds,
+      pendingQuestionSessionIds,
+    })
+    const grpItem = built.activeItems.find((i) => i.groupId === 'grp-q')!
+    expect(grpItem.status).toBe('waiting-approval')
+    expect(grpItem.hasPendingApproval).toBe(false)
+    expect(grpItem.hasPendingQuestion).toBe(true)
+    expect(
+      resolveSidebarGroupTargetSessionId(grpItem, {
+        pendingApprovalSessionIds,
+        pendingQuestionSessionIds,
+        activeTabByGroup: new Map([['grp-q', 'g1-t0']]),
+      })
+    ).toBe('g1-t1')
+
+    const bothItem = built.activeItems.find((i) => i.key === 's-both')!
+    expect(bothItem.hasPendingApproval).toBe(true)
+    expect(bothItem.hasPendingQuestion).toBe(true)
+
+    expect(
+      shouldAutoArchivePrevOnSlashNew({
+        prevSession: sessions.find((s) => s.id === 's-solo')!,
+        createdSessionId: 's-new',
+        sessions,
+        runningSessionIds: new Set(),
+        pendingApprovalSessionIds: new Set(),
+        pendingQuestionSessionIds: new Set(['s-solo']),
+      })
+    ).toBe(false)
+
+    // 2) Desktop WorkspaceSidebar SSR
+    const sidebarHtml = renderToStaticMarkup(
+      React.createElement(WorkspaceSidebar, {
+        workspaces: [],
+        sessions,
+        activeSessionId: 'g1-t0',
+        primarySearchRouterSessionId: 'router-q',
+        agentStatus: { runningCount: 3, waitingApprovalCount: 1, activeRuns: [] },
+        pendingApprovalSessionIds,
+        pendingQuestionSessionIds,
+        width: 260,
+        onResizeWidth: () => undefined,
+        onSelectSession: () => undefined,
+        onCreateSession: () => undefined,
+        onPinSession: () => undefined,
+        onRenameSession: () => undefined,
+        onMoveSession: () => undefined,
+        onDeleteSession: () => undefined,
+        onCreateWorkspace: async () => undefined,
+        onUpdateWorkspace: () => undefined,
+        onDeleteWorkspace: () => undefined,
+        onPickDirectory: async () => null,
+      })
+    )
+    expect(sidebarHtml.match(/data-waiting-dot="question"/g)).toHaveLength(3) // router-q, grp-q, s-solo
+    expect(sidebarHtml.match(/data-waiting-dot="both"/g)).toHaveLength(1) // s-both
+    expect(sidebarHtml).toContain('background:var(--desk-warning)')
+    expect(sidebarHtml).toContain('title="待回答"')
+    expect(sidebarHtml).toContain('title="待审批 / 待回答"')
+    expect(sidebarHtml).not.toContain('data-unread-dot="true"')
+
+    // 3) Desktop SessionAgentTabBar SSR: g1-t1 shows question yellow dot; sibling g1-t0 stays running spinner (no yellow dot, no unread dot)
+    const tabBarHtml = renderToStaticMarkup(
+      React.createElement(SessionAgentTabBar, {
+        groupId: 'grp-q',
+        activeTabs: sessions.filter((s) => s.groupId === 'grp-q'),
+        archivedTabs: [],
+        activeSessionId: 'g1-t0',
+        runningSessionIds,
+        pendingApprovalSessionIds,
+        pendingQuestionSessionIds,
+        subagents: [],
+        enabledLlms: [],
+        enabledAcps: [],
+        onSelectTab: () => undefined,
+        onAddAgent: () => undefined,
+        onRenameTab: () => undefined,
+        onArchiveTab: () => undefined,
+        onRestoreTab: () => undefined,
+        onReorderTabs: () => undefined,
+      })
+    )
+    const tab0Html = tabBarHtml.match(/data-agent-tab-id="g1-t0"[\s\S]*?<\/div>/)?.[0] ?? ''
+    const tab1Html = tabBarHtml.match(/data-agent-tab-id="g1-t1"[\s\S]*?<\/div>/)?.[0] ?? ''
+    expect(tab0Html).not.toContain('data-waiting-dot=')
+    expect(tab0Html).toContain('lucide-loader-circle')
+    expect(tab1Html).toContain('data-waiting-dot="question"')
+    expect(tab1Html).toContain('background:var(--desk-warning)')
+    expect(tab1Html).toContain('title="待回答"')
+    expect(tab1Html).not.toContain('data-unread-dot="true"')
+
+    // 4) Desktop SessionSwitcherModal SSR
+    const switcherHtml = renderToStaticMarkup(
+      React.createElement(SessionSwitcherModal, {
+        sessions: [
+          sessions.find((s) => s.id === 'g1-t1')!,
+          sessions.find((s) => s.id === 's-both')!,
+        ],
+        selectedIndex: 0,
+        activeSessionId: 'g1-t0',
+        workspacesById: new Map(),
+        runningSessionIds,
+        pendingApprovalSessionIds,
+        pendingQuestionSessionIds,
+        onHover: () => undefined,
+        onSelect: () => undefined,
+        onCancel: () => undefined,
+      })
+    )
+    expect(switcherHtml).toContain('data-waiting-dot="question"')
+    expect(switcherHtml).toContain('data-waiting-dot="both"')
+    expect(switcherHtml).toContain('title="待回答"')
+    expect(switcherHtml).toContain('title="待审批 / 待回答"')
+    expect(switcherHtml).not.toContain('data-unread-dot="true"')
+
+    // 5) Remote bridge directory snapshot
+    const qReq = makeQuestion({
+      questionId: 'q-remote-1',
+      sessionId: 'g1-t1',
+      message: '请确认',
+      fields: [{ key: 'k', label: '问题', type: 'string' }],
+    })
+    const snapshot = await buildRemoteDirectorySnapshot(
+      {
+        agent: {
+          listSessions: async () => sessions,
+          listWorkspaces: async () => [],
+          listPendingApprovals: () => [],
+          listPendingQuestions: () => [qReq],
+          getStatus: () => ({
+            runningCount: 2,
+            waitingApprovalCount: 0,
+            activeRuns: [
+              { runId: 'r0', sessionId: 'g1-t0', runtimeId: 'codex', status: 'running', startedAt: 1 },
+              { runId: 'r1', sessionId: 'g1-t1', runtimeId: 'codex', status: 'running', startedAt: 1 },
+            ],
+          }),
+        },
+        get: () => undefined,
+      },
+      new Set(['sessions.read']),
+      7
+    )
+    const remoteGrp = snapshot.sessionGroups.find((g) => g.key === 'grp-q')!
+    expect(remoteGrp.status).toBe('waiting-approval')
+    expect(remoteGrp.activeTabs.find((t) => t.id === 'g1-t0')?.status).toBe('running')
+    expect(remoteGrp.activeTabs.find((t) => t.id === 'g1-t1')?.status).toBe('waiting-approval')
+    expect(snapshot.pendingQuestions).toHaveLength(1)
+
+    // 6) Mobile WorkspacesTab SSR
+    const mobileWsHtml = renderToStaticMarkup(
+      React.createElement(WorkspacesTab, {
+        snapshot: {
+          ...snapshot,
+          workspaces: [],
+          routers: [],
+          pendingApprovals: [],
+          notifications: null,
+        },
+        permissions: ['sessions.read'],
+        connected: true,
+        onOpenSession: () => undefined,
+        onCreateSession: async () => undefined,
+        onPinGroup: async () => undefined,
+        onRenameGroup: async () => undefined,
+        onMoveGroup: async () => undefined,
+        onArchiveGroup: async () => undefined,
+        onDeleteGroup: async () => undefined,
+      })
+    )
+    expect(mobileWsHtml).toContain('data-waiting-dot="true"')
+    expect(mobileWsHtml).toContain('background:var(--desk-warning)')
+
+    // 7) Mobile ChatScreen SSR: multi-tab (via snapshot.pendingQuestions) and single-tab fallback (via timeline.pendingQuestions)
+    const mobileMultiTabHtml = renderToStaticMarkup(
+      React.createElement(ChatScreen, {
+        sessionId: 'g1-t0',
+        snapshot: {
+          ...snapshot,
+          workspaces: [],
+          routers: [],
+          pendingApprovals: [],
+          notifications: null,
+        },
+        timeline: {
+          sessionId: 'g1-t0',
+          sessionMeta: {
+            id: 'g1-t0',
+            title: 'TabA',
+            runtimeId: 'codex',
+            groupId: 'grp-q',
+            sessionKind: 'worker',
+          },
+          messages: [],
+          activeRun: null,
+          queuedMessages: [],
+          pendingApprovals: [],
+          pendingQuestions: [],
+          usage: null,
+          hasMoreOlder: false,
+        },
+        invoke: async () => undefined,
+        onBack: () => undefined,
+        onSelectSession: () => undefined,
+        onSubscribeTimeline: async () => {
+          throw new Error('unused')
+        },
+        onUnsubscribeTimeline: async () => undefined,
+        onFetchOlder: async () => undefined,
+        onSendMessage: async () => undefined,
+        onCancelRun: async () => false,
+        onRespondApproval: async () => undefined,
+        onRespondQuestion: async () => undefined,
+        onMarkRead: async () => undefined,
+      })
+    )
+    expect(mobileMultiTabHtml).toContain('data-waiting-dot="true"')
+    expect(mobileMultiTabHtml).toContain('background:var(--desk-warning)')
+
+    const mobileSingleTabHtml = renderToStaticMarkup(
+      React.createElement(ChatScreen, {
+        sessionId: 's-solo',
+        snapshot: {
+          revision: 1,
+          ts: 1,
+          workspaces: [],
+          sessionGroups: [],
+          routers: [],
+          pendingApprovals: [],
+          pendingQuestions: [],
+          notifications: null,
+        },
+        timeline: {
+          sessionId: 's-solo',
+          sessionMeta: {
+            id: 's-solo',
+            title: '单页签',
+            runtimeId: 'codex',
+            sessionKind: 'worker',
+          },
+          messages: [],
+          activeRun: null,
+          queuedMessages: [],
+          pendingApprovals: [],
+          pendingQuestions: [
+            makeQuestion({
+              questionId: 'q-solo',
+              sessionId: 's-solo',
+              message: '问题',
+              fields: [{ key: 'a', label: 'A', type: 'string' }],
+            }),
+          ],
+          usage: null,
+          hasMoreOlder: false,
+        },
+        invoke: async () => undefined,
+        onBack: () => undefined,
+        onSelectSession: () => undefined,
+        onSubscribeTimeline: async () => {
+          throw new Error('unused')
+        },
+        onUnsubscribeTimeline: async () => undefined,
+        onFetchOlder: async () => undefined,
+        onSendMessage: async () => undefined,
+        onCancelRun: async () => false,
+        onRespondApproval: async () => undefined,
+        onRespondQuestion: async () => undefined,
+        onMarkRead: async () => undefined,
+      })
+    )
+    expect(mobileSingleTabHtml).toContain('data-waiting-dot="true"')
+    expect(mobileSingleTabHtml).toContain('background:var(--desk-warning)')
   })
 })

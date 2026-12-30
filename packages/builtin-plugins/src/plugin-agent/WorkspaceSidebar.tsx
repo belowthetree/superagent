@@ -55,6 +55,7 @@ export interface WorkspaceSidebarProps {
   activeTabByGroup?: ReadonlyMap<string, string>
   agentStatus: AgentStatusSummary
   pendingApprovalSessionIds: ReadonlySet<string>
+  pendingQuestionSessionIds?: ReadonlySet<string>
   width: number
   onResizeWidth: (w: number) => void
   onSelectSession: (sessionId: string) => void
@@ -143,6 +144,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   activeTabByGroup,
   agentStatus,
   pendingApprovalSessionIds,
+  pendingQuestionSessionIds,
   width,
   onResizeWidth,
   onSelectSession,
@@ -249,8 +251,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       buildSidebarSessionItems(sessions, {
         runningSessionIds,
         pendingApprovalSessionIds,
+        pendingQuestionSessionIds,
       }),
-    [sessions, runningSessionIds, pendingApprovalSessionIds]
+    [sessions, runningSessionIds, pendingApprovalSessionIds, pendingQuestionSessionIds]
   )
 
   const sidebarItemByRepId = useMemo(() => {
@@ -352,11 +355,21 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     const waiting: AgentSessionMeta[] = []
     const completed: AgentSessionMeta[] = []
     const idle: AgentSessionMeta[] = []
+    let hasWaitingApproval = false
+    let hasWaitingQuestion = false
     for (const s of regularSessions) {
       const item = sidebarItemByRepId.get(s.id)
       const status = item?.status
-      if (status === 'waiting-approval' || (!status && pendingApprovalSessionIds.has(s.id))) {
+      const rowHasApproval = item
+        ? item.hasPendingApproval
+        : pendingApprovalSessionIds.has(s.id)
+      const rowHasQuestion = item
+        ? item.hasPendingQuestion
+        : Boolean(pendingQuestionSessionIds?.has(s.id))
+      if (status === 'waiting-approval' || (!status && (rowHasApproval || rowHasQuestion))) {
         waiting.push(s)
+        if (rowHasApproval) hasWaitingApproval = true
+        if (rowHasQuestion) hasWaitingQuestion = true
       } else if (status === 'running' || (!status && runningSessionIds.has(s.id))) {
         running.push(s)
       } else if (status === 'unread' || (!status && Boolean(s.unread))) {
@@ -365,13 +378,19 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         idle.push(s)
       }
     }
+    const waitingLabel =
+      hasWaitingApproval && hasWaitingQuestion
+        ? l('待审批 / 待回答', 'Awaiting approval / answer')
+        : hasWaitingQuestion
+          ? l('待回答', 'Awaiting answer')
+          : l('待审批', 'Awaiting approval')
     return [
-      { key: 'waiting', label: l('待审批', 'Awaiting approval'), items: waiting, dotColor: 'var(--desk-warning)' },
+      { key: 'waiting', label: waitingLabel, items: waiting, dotColor: 'var(--desk-warning)' },
       { key: 'running', label: l('运行中', 'Running'), items: running, dotColor: 'var(--desk-accent)' },
       { key: 'unread', label: l('已完成', 'Completed'), items: completed, dotColor: 'var(--desk-success)' },
       { key: 'idle', label: l('空闲', 'Idle'), items: idle, dotColor: 'var(--desk-text-secondary)' },
     ].filter((g) => g.items.length > 0)
-  }, [regularSessions, sidebarItemByRepId, runningSessionIds, pendingApprovalSessionIds, l])
+  }, [regularSessions, sidebarItemByRepId, runningSessionIds, pendingApprovalSessionIds, pendingQuestionSessionIds, l])
 
   const visibleSessionIds = useMemo(() => {
     const ids = new Set<string>()
@@ -628,9 +647,27 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     const isRunning = groupItem
       ? groupItem.status === 'running'
       : runningSessionIds.has(ses.id)
+    const hasPendingApproval = groupItem
+      ? groupItem.hasPendingApproval
+      : pendingApprovalSessionIds.has(ses.id)
+    const hasPendingQuestion = groupItem
+      ? groupItem.hasPendingQuestion
+      : Boolean(pendingQuestionSessionIds?.has(ses.id))
     const isWaiting = groupItem
       ? groupItem.status === 'waiting-approval'
-      : pendingApprovalSessionIds.has(ses.id)
+      : hasPendingApproval || hasPendingQuestion
+    const waitingKind: 'both' | 'question' | 'approval' =
+      hasPendingApproval && hasPendingQuestion
+        ? 'both'
+        : hasPendingQuestion
+          ? 'question'
+          : 'approval'
+    const waitingTitle =
+      waitingKind === 'both'
+        ? l('待审批 / 待回答', 'Awaiting approval / answer')
+        : waitingKind === 'question'
+          ? l('待回答', 'Awaiting answer')
+          : l('待审批', 'Awaiting approval')
     const hasUnread = groupItem ? groupItem.hasUnread : Boolean(ses.unread)
     const displayTitle = groupItem?.title ?? ses.groupTitle ?? ses.title
     const tabCount = groupItem?.activeTabCount ?? 1
@@ -648,6 +685,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             const targetId = groupItem
               ? resolveSidebarGroupTargetSessionId(groupItem, {
                   pendingApprovalSessionIds,
+                  pendingQuestionSessionIds,
                   activeTabByGroup,
                 })
               : ses.id
@@ -665,9 +703,10 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center">
             {isWaiting ? (
               <span
+                data-waiting-dot={waitingKind}
                 className="w-2 h-2 rounded-full"
                 style={{ background: 'var(--desk-warning)' }}
-                title={l('待审批', 'Awaiting approval')}
+                title={waitingTitle}
               />
             ) : isRunning ? (
               <Loader2 size={11} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />

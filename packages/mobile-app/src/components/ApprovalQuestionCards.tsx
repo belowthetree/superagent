@@ -8,6 +8,7 @@ import {
   getQuestionOtherTextDraftKey,
   isQuestionFieldAnswered,
   normalizeQuestionValuesForSubmit,
+  shouldAutoAdvanceQuestionField,
   type AgentApprovalDecision,
   type AgentApprovalRequest,
   type AgentQuestionField,
@@ -103,12 +104,13 @@ export const QuestionCard: React.FC<{
   onRespond: (questionId: string, response: AgentQuestionResponse) => Promise<void>
   draftValues?: Record<string, AgentQuestionValue>
   onChangeDraft?: (key: string, value: AgentQuestionValue) => void
-}> = ({ question, onRespond, draftValues, onChangeDraft }) => {
+  initialFieldIndex?: number
+}> = ({ question, onRespond, draftValues, onChangeDraft, initialFieldIndex }) => {
   const [busy, setBusy] = useState(false)
   const [localValues, setLocalValues] = useState<Record<string, AgentQuestionValue>>(() =>
     buildDefaultQuestionValues(question)
   )
-  const [activeFieldIdx, setActiveFieldIdx] = useState(0)
+  const [activeFieldIdx, setActiveFieldIdx] = useState(() => initialFieldIndex ?? 0)
   const [otherErrorKey, setOtherErrorKey] = useState<string | null>(null)
   const [multiselectErrorKey, setMultiselectErrorKey] = useState<string | null>(null)
   const otherInputRef = useRef<HTMLInputElement | null>(null)
@@ -161,6 +163,8 @@ export const QuestionCard: React.FC<{
   const safeFieldIdx =
     fields.length > 0 ? Math.max(0, Math.min(activeFieldIdx, fields.length - 1)) : 0
   const activeField = fields[safeFieldIdx]
+  const hasMultipleFields = fields.length > 1
+  const isLastField = fields.length <= 1 || safeFieldIdx >= fields.length - 1
   const showGroupMessage =
     Boolean(question.message?.trim()) &&
     (fields.length !== 1 || question.message.trim() !== fields[0].label.trim())
@@ -471,6 +475,17 @@ export const QuestionCard: React.FC<{
                     onClick={() => {
                       updateField(activeField.key, opt.value)
                       setOtherErrorKey(null)
+                      if (
+                        !busy &&
+                        shouldAutoAdvanceQuestionField(
+                          activeField,
+                          opt.value,
+                          safeFieldIdx,
+                          fields.length
+                        )
+                      ) {
+                        setActiveFieldIdx(safeFieldIdx + 1)
+                      }
                     }}
                     className="m-option w-full text-left px-3 py-2 flex items-start gap-2.5"
                     data-active={selected}
@@ -593,7 +608,20 @@ export const QuestionCard: React.FC<{
                     role="radio"
                     aria-checked={selected}
                     data-question-option-value={String(opt.value)}
-                    onClick={() => updateField(activeField.key, opt.value)}
+                    onClick={() => {
+                      updateField(activeField.key, opt.value)
+                      if (
+                        !busy &&
+                        shouldAutoAdvanceQuestionField(
+                          activeField,
+                          opt.value,
+                          safeFieldIdx,
+                          fields.length
+                        )
+                      ) {
+                        setActiveFieldIdx(safeFieldIdx + 1)
+                      }
+                    }}
                     className="m-option px-3 py-2 flex items-center gap-2"
                     data-active={selected}
                   >
@@ -639,54 +667,69 @@ export const QuestionCard: React.FC<{
         </div>
       )}
 
-      {fields.length > 1 && (
-        <div className="flex items-center gap-2">
+      <div
+        className="flex items-center justify-between gap-2 flex-wrap"
+        data-question-footer="true"
+      >
+        <div className="flex items-center gap-1.5" data-question-footer-left="true">
           <button
             type="button"
-            disabled={safeFieldIdx === 0}
-            onClick={() => setActiveFieldIdx(Math.max(0, safeFieldIdx - 1))}
-            className="m-btn text-[length:var(--desk-fs-xs)] py-1 flex items-center gap-1"
+            disabled={busy}
+            data-question-decline="true"
+            onClick={() => void submit('decline')}
+            className="m-btn text-[length:var(--desk-fs-sm)] px-2.5"
           >
-            <ChevronLeft size={13} />
-            上一题
+            跳过
           </button>
           <button
             type="button"
-            disabled={safeFieldIdx >= fields.length - 1}
-            onClick={() => setActiveFieldIdx(Math.min(fields.length - 1, safeFieldIdx + 1))}
-            className="m-btn text-[length:var(--desk-fs-xs)] py-1 flex items-center gap-1"
+            disabled={busy}
+            data-question-cancel="true"
+            onClick={() => void submit('cancel')}
+            className="m-btn text-[length:var(--desk-fs-sm)] px-2.5"
           >
-            下一题
-            <ChevronRight size={13} />
+            取消
           </button>
         </div>
-      )}
-
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void submit('accept')}
-          className="m-btn m-btn-primary text-[length:var(--desk-fs-sm)] flex-1"
+        <div
+          className="flex items-center gap-1.5 ml-auto"
+          data-question-footer-actions="true"
         >
-          确认
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void submit('decline')}
-          className="m-btn text-[length:var(--desk-fs-sm)] flex-1"
-        >
-          跳过
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void submit('cancel')}
-          className="m-btn text-[length:var(--desk-fs-sm)]"
-        >
-          取消
-        </button>
+          {hasMultipleFields && (
+            <button
+              type="button"
+              data-question-prev="true"
+              disabled={busy || safeFieldIdx === 0}
+              onClick={() => setActiveFieldIdx(Math.max(0, safeFieldIdx - 1))}
+              className="m-btn text-[length:var(--desk-fs-sm)] px-2.5 flex items-center gap-1"
+            >
+              <ChevronLeft size={13} />
+              上一题
+            </button>
+          )}
+          {isLastField ? (
+            <button
+              type="button"
+              data-question-submit="true"
+              disabled={busy}
+              onClick={() => void submit('accept')}
+              className="m-btn m-btn-primary text-[length:var(--desk-fs-sm)] px-3"
+            >
+              提交
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-question-next="true"
+              disabled={busy}
+              onClick={() => setActiveFieldIdx(Math.min(fields.length - 1, safeFieldIdx + 1))}
+              className="m-btn m-btn-primary text-[length:var(--desk-fs-sm)] px-3 flex items-center gap-1"
+            >
+              下一题
+              <ChevronRight size={13} />
+            </button>
+          )}
+        </div>
       </div>
     </div>
   )

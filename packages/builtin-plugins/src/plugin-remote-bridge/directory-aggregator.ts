@@ -14,15 +14,17 @@ import { buildSidebarSessionItems } from '../plugin-agent/session-groups'
 function mapSessionSummary(
   meta: AgentSessionMeta,
   runningSessionIds: ReadonlySet<string>,
-  pendingApprovalSessionIds: ReadonlySet<string>
+  pendingApprovalSessionIds: ReadonlySet<string>,
+  pendingQuestionSessionIds: ReadonlySet<string>
 ): RemoteSessionSummary {
-  const status: RemoteSessionSummary['status'] = pendingApprovalSessionIds.has(meta.id)
-    ? 'waiting-approval'
-    : runningSessionIds.has(meta.id)
-      ? 'running'
-      : meta.unread
-        ? 'unread'
-        : 'idle'
+  const status: RemoteSessionSummary['status'] =
+    pendingApprovalSessionIds.has(meta.id) || pendingQuestionSessionIds.has(meta.id)
+      ? 'waiting-approval'
+      : runningSessionIds.has(meta.id)
+        ? 'running'
+        : meta.unread
+          ? 'unread'
+          : 'idle'
 
   return {
     id: meta.id,
@@ -77,6 +79,9 @@ export async function buildRemoteDirectorySnapshot(
   const pendingApprovalSessionIds = new Set(
     pendingApprovalsAll.map((a) => a.sessionId)
   )
+  const pendingQuestionSessionIds = new Set(
+    pendingQuestionsAll.map((q) => q.sessionId)
+  )
   for (const r of agentStatus.activeRuns) {
     if (r.status === 'waiting-approval') {
       pendingApprovalSessionIds.add(r.sessionId)
@@ -93,6 +98,7 @@ export async function buildRemoteDirectorySnapshot(
     const built = buildSidebarSessionItems(sessions, {
       runningSessionIds,
       pendingApprovalSessionIds,
+      pendingQuestionSessionIds,
     })
     const convert = (item: (typeof built.activeItems)[number]): RemoteSessionGroupSummary => ({
       key: item.key,
@@ -106,10 +112,20 @@ export async function buildRemoteDirectorySnapshot(
       status: item.status,
       hasUnread: item.hasUnread,
       activeTabs: item.activeTabs.map((t) =>
-        mapSessionSummary(t, runningSessionIds, pendingApprovalSessionIds)
+        mapSessionSummary(
+          t,
+          runningSessionIds,
+          pendingApprovalSessionIds,
+          pendingQuestionSessionIds
+        )
       ),
       archivedTabs: item.archivedTabs.map((t) =>
-        mapSessionSummary(t, runningSessionIds, pendingApprovalSessionIds)
+        mapSessionSummary(
+          t,
+          runningSessionIds,
+          pendingApprovalSessionIds,
+          pendingQuestionSessionIds
+        )
       ),
     })
     sessionGroups = [
@@ -148,10 +164,20 @@ export async function buildRemoteDirectorySnapshot(
       routers.push({
         summary,
         primarySession: primaryMeta
-          ? mapSessionSummary(primaryMeta, runningSessionIds, pendingApprovalSessionIds)
+          ? mapSessionSummary(
+              primaryMeta,
+              runningSessionIds,
+              pendingApprovalSessionIds,
+              pendingQuestionSessionIds
+            )
           : null,
         routerRunSessions: routerRunMetas.map((m) =>
-          mapSessionSummary(m, runningSessionIds, pendingApprovalSessionIds)
+          mapSessionSummary(
+            m,
+            runningSessionIds,
+            pendingApprovalSessionIds,
+            pendingQuestionSessionIds
+          )
         ),
         managedWorkspaceIds: detail ? detail.workspaces.map((w) => w.id) : [],
         recentDispatches,

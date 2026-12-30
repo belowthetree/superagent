@@ -8,6 +8,7 @@ import {
   getQuestionOtherTextDraftKey,
   isQuestionFieldAnswered,
   normalizeQuestionValuesForSubmit,
+  shouldAutoAdvanceQuestionField,
   type AgentQuestionField,
   type AgentQuestionRequest,
   type AgentQuestionResponse,
@@ -23,6 +24,7 @@ export {
   getQuestionOtherTextDraftKey,
   isQuestionFieldAnswered,
   normalizeQuestionValuesForSubmit,
+  shouldAutoAdvanceQuestionField,
 }
 
 export function getQuestionFieldTabLabel(field: AgentQuestionField, index: number): string {
@@ -36,6 +38,7 @@ export function getQuestionFieldTabLabel(field: AgentQuestionField, index: numbe
 export interface AgentQuestionPanelProps {
   questions: readonly AgentQuestionRequest[]
   drafts: Record<string, Record<string, AgentQuestionValue>>
+  initialFieldIndex?: number
   onChangeField: (questionId: string, key: string, value: AgentQuestionValue) => void
   onRespond: (
     questionId: string,
@@ -47,6 +50,7 @@ export interface AgentQuestionPanelProps {
 export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
   questions,
   drafts,
+  initialFieldIndex,
   onChangeField,
   onRespond,
 }) => {
@@ -64,10 +68,13 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
   const activeQuestion =
     questions.find((q) => q.questionId === activeRequestId) ?? questions[0]
   const fields = activeQuestion.fields
-  const rawFieldIdx = activeFieldIndexByQuestion[activeQuestion.questionId] ?? 0
+  const rawFieldIdx =
+    activeFieldIndexByQuestion[activeQuestion.questionId] ?? initialFieldIndex ?? 0
   const activeFieldIdx =
     fields.length > 0 ? Math.max(0, Math.min(rawFieldIdx, fields.length - 1)) : 0
   const activeField = fields[activeFieldIdx]
+  const hasMultipleFields = fields.length > 1
+  const isLastField = fields.length <= 1 || activeFieldIdx >= fields.length - 1
 
   const mergedVals: Record<string, AgentQuestionValue> = {
     ...buildDefaultQuestionValues(activeQuestion),
@@ -79,10 +86,34 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
     (fields.length !== 1 || activeQuestion.message.trim() !== fields[0].label.trim())
 
   const setActiveFieldIdx = (nextIdx: number) => {
+    const clamped = fields.length > 0 ? Math.max(0, Math.min(nextIdx, fields.length - 1)) : 0
     setActiveFieldIndexByQuestion((prev) => ({
       ...prev,
-      [activeQuestion.questionId]: nextIdx,
+      [activeQuestion.questionId]: clamped,
     }))
+  }
+
+  const handleSubmit = () => {
+    const missingOtherIdx = findMissingOtherFieldIndex(fields, mergedVals)
+    if (missingOtherIdx !== -1) {
+      setActiveFieldIdx(missingOtherIdx)
+      setOtherErrorKey(`${activeQuestion.questionId}:${fields[missingOtherIdx].key}`)
+      requestAnimationFrame(() => otherInputRef.current?.focus())
+      return
+    }
+    const invalidMultiIdx = findInvalidMultiselectFieldIndex(fields, mergedVals)
+    if (invalidMultiIdx !== -1) {
+      setActiveFieldIdx(invalidMultiIdx)
+      setMultiselectErrorKey(`${activeQuestion.questionId}:${fields[invalidMultiIdx].key}`)
+      return
+    }
+    setOtherErrorKey(null)
+    setMultiselectErrorKey(null)
+    void onRespond(
+      activeQuestion.questionId,
+      'accept',
+      normalizeQuestionValuesForSubmit(fields, mergedVals)
+    )
   }
 
   const truncatedRequestLabel = (q: AgentQuestionRequest, idx: number) => {
@@ -528,6 +559,16 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
                         onClick={() => {
                           onChangeField(activeQuestion.questionId, activeField.key, opt.value)
                           setOtherErrorKey(null)
+                          if (
+                            shouldAutoAdvanceQuestionField(
+                              activeField,
+                              opt.value,
+                              activeFieldIdx,
+                              fields.length
+                            )
+                          ) {
+                            setActiveFieldIdx(activeFieldIdx + 1)
+                          }
                         }}
                         className="w-full text-left rounded-lg px-3 py-2 flex items-start gap-2.5 cursor-pointer transition-colors"
                         style={{
@@ -701,9 +742,19 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
                         role="radio"
                         aria-checked={selected}
                         data-question-option-value={String(opt.value)}
-                        onClick={() =>
+                        onClick={() => {
                           onChangeField(activeQuestion.questionId, activeField.key, opt.value)
-                        }
+                          if (
+                            shouldAutoAdvanceQuestionField(
+                              activeField,
+                              opt.value,
+                              activeFieldIdx,
+                              fields.length
+                            )
+                          ) {
+                            setActiveFieldIdx(activeFieldIdx + 1)
+                          }
+                        }}
                         className="rounded-lg px-3 py-2 flex items-center gap-2 cursor-pointer transition-colors"
                         style={{
                           background: selected
@@ -768,75 +819,56 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
           )}
 
           {/* 底部操作栏 */}
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <div className="flex items-center gap-1.5">
-              {fields.length > 1 && (
-                <>
-                  <button
-                    type="button"
-                    disabled={activeFieldIdx === 0}
-                    onClick={() => setActiveFieldIdx(Math.max(0, activeFieldIdx - 1))}
-                    className="desk-btn desk-btn-sm desk-pressable flex items-center gap-1"
-                    style={{ opacity: activeFieldIdx === 0 ? 0.45 : 1 }}
-                  >
-                    <ChevronLeft size={12} />
-                    <span>{l('上一题', 'Prev')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={activeFieldIdx >= fields.length - 1}
-                    onClick={() =>
-                      setActiveFieldIdx(Math.min(fields.length - 1, activeFieldIdx + 1))
-                    }
-                    className="desk-btn desk-btn-sm desk-pressable flex items-center gap-1"
-                    style={{ opacity: activeFieldIdx >= fields.length - 1 ? 0.45 : 1 }}
-                  >
-                    <span>{l('下一题', 'Next')}</span>
-                    <ChevronRight size={12} />
-                  </button>
-                </>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
+          <div
+            className="flex items-center justify-between gap-2 pt-0.5"
+            data-question-footer="true"
+          >
+            <div className="flex items-center gap-2" data-question-footer-left="true">
               <button
                 type="button"
+                data-question-decline="true"
                 onClick={() => void onRespond(activeQuestion.questionId, 'decline')}
                 className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
               >
                 {l('拒绝', 'Decline')}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const missingOtherIdx = findMissingOtherFieldIndex(fields, mergedVals)
-                  if (missingOtherIdx !== -1) {
-                    setActiveFieldIdx(missingOtherIdx)
-                    setOtherErrorKey(
-                      `${activeQuestion.questionId}:${fields[missingOtherIdx].key}`
-                    )
-                    requestAnimationFrame(() => otherInputRef.current?.focus())
-                    return
+            </div>
+            <div className="flex items-center gap-1.5" data-question-footer-actions="true">
+              {hasMultipleFields && (
+                <button
+                  type="button"
+                  data-question-prev="true"
+                  disabled={activeFieldIdx === 0}
+                  onClick={() => setActiveFieldIdx(Math.max(0, activeFieldIdx - 1))}
+                  className="desk-btn desk-btn-sm desk-pressable flex items-center gap-1"
+                  style={{ opacity: activeFieldIdx === 0 ? 0.45 : 1 }}
+                >
+                  <ChevronLeft size={12} />
+                  <span>{l('上一题', 'Prev')}</span>
+                </button>
+              )}
+              {isLastField ? (
+                <button
+                  type="button"
+                  data-question-submit="true"
+                  onClick={handleSubmit}
+                  className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+                >
+                  {l('提交', 'Submit')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-question-next="true"
+                  onClick={() =>
+                    setActiveFieldIdx(Math.min(fields.length - 1, activeFieldIdx + 1))
                   }
-                  const invalidMultiIdx = findInvalidMultiselectFieldIndex(fields, mergedVals)
-                  if (invalidMultiIdx !== -1) {
-                    setActiveFieldIdx(invalidMultiIdx)
-                    setMultiselectErrorKey(
-                      `${activeQuestion.questionId}:${fields[invalidMultiIdx].key}`
-                    )
-                    return
-                  }
-                  setOtherErrorKey(null)
-                  setMultiselectErrorKey(null)
-                  void onRespond(
-                    activeQuestion.questionId,
-                    'accept',
-                    normalizeQuestionValuesForSubmit(fields, mergedVals)
-                  )
-                }}
-                className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
-              >
-                {l('提交', 'Submit')}
-              </button>
+                  className="desk-btn desk-btn-sm desk-btn-primary desk-pressable flex items-center gap-1"
+                >
+                  <span>{l('下一题', 'Next')}</span>
+                  <ChevronRight size={12} />
+                </button>
+              )}
             </div>
           </div>
         </div>

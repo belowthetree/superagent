@@ -742,6 +742,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const activeTabByGroupRef = useRef<Map<string, string>>(new Map())
   const activeGroupTabsRef = useRef<AgentSessionMeta[]>([])
   const pendingApprovalsRef = useRef<AgentApprovalRequest[]>(pendingApprovals)
+  const pendingQuestionsRef = useRef<AgentQuestionRequest[]>(pendingQuestions)
   const primarySearchRouterSessionIdRef = useRef<string | undefined>(undefined)
   const sessionVisitTimesRef = useRef<Map<string, number>>(new Map())
   const visitClockRef = useRef(0)
@@ -792,6 +793,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   activeSessionRef.current = activeSession
   sessionsRef.current = sessions
   pendingApprovalsRef.current = pendingApprovals
+  pendingQuestionsRef.current = pendingQuestions
   agentConfigRef.current = agentConfig
   agentStatusRef.current = agentStatus
   const flushDraftImmediate = useCallback((next: StreamingDraft | null) => {
@@ -2037,6 +2039,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               sessions: sessionsRef.current,
               runningSessionIds: new Set(agentStatusRef.current.activeRuns.map((r) => r.sessionId)),
               pendingApprovalSessionIds: new Set(pendingApprovalsRef.current.map((a) => a.sessionId)),
+              pendingQuestionSessionIds: new Set(pendingQuestionsRef.current.map((q) => q.sessionId)),
             })
             if (shouldArchivePrev) {
               await rpc
@@ -3202,6 +3205,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     () => new Set(pendingApprovals.map((a) => a.sessionId)),
     [pendingApprovals]
   )
+  const pendingQuestionSessionIds = useMemo(
+    () => new Set(pendingQuestions.map((q) => q.sessionId)),
+    [pendingQuestions]
+  )
   const sessionById = useMemo(() => {
     const map = new Map<string, AgentSessionMeta>()
     for (const s of sessions) map.set(s.id, s)
@@ -4285,6 +4292,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             activeTabByGroup={activeTabByGroupRef.current}
             agentStatus={agentStatus}
             pendingApprovalSessionIds={pendingApprovalSessionIds}
+            pendingQuestionSessionIds={pendingQuestionSessionIds}
             width={sidebarWidth}
             onResizeWidth={handleResizeSidebar}
             onSelectSession={(id) => handleSelectSession(id)}
@@ -4376,6 +4384,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               activeSessionId={activeSessionId}
               runningSessionIds={runningSessionIds}
               pendingApprovalSessionIds={pendingApprovalSessionIds}
+              pendingQuestionSessionIds={pendingQuestionSessionIds}
               subagents={agentConfig?.agents?.subagents ?? []}
               enabledLlms={tabBarEnabledLlms}
               enabledAcps={tabBarEnabledAcps}
@@ -5766,6 +5775,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           workspacesById={workspacesById}
           runningSessionIds={runningSessionIds}
           pendingApprovalSessionIds={pendingApprovalSessionIds}
+          pendingQuestionSessionIds={pendingQuestionSessionIds}
           groupTabCountBySessionId={groupTabCountBySessionId}
           onHover={(idx) => {
             const target = switcherSessions[idx]

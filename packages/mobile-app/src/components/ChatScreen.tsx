@@ -178,6 +178,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   const meta = timeline?.sessionMeta ?? null
   const isRunActive = Boolean(timeline?.activeRun && !timeline.activeRun.finishing)
+  const snapshotQuestionSessionIds = useMemo(
+    () => new Set((snapshot?.pendingQuestions ?? []).map((q) => q.sessionId)),
+    [snapshot?.pendingQuestions]
+  )
+  const currentTabHasPendingQuestion = (timeline?.pendingQuestions?.length ?? 0) > 0
+  const currentTabHasPendingApproval = (timeline?.pendingApprovals?.length ?? 0) > 0
   const showTabBar = shouldShowMultiAgentTabBar(meta)
   const siblingTabs = useMemo(
     () => resolveSessionSiblingTabs(snapshot, sessionId),
@@ -481,11 +487,22 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   tabLabel: meta.tabLabel,
                   tabLabelCustom: meta.tabLabelCustom,
                   firstUserPrompt: meta.firstUserPrompt,
-                  status: 'idle' as const,
+                  status:
+                    currentTabHasPendingApproval ||
+                    currentTabHasPendingQuestion ||
+                    snapshotQuestionSessionIds.has(meta.id)
+                      ? ('waiting-approval' as const)
+                      : isRunActive
+                        ? ('running' as const)
+                        : ('idle' as const),
                 }]
               : []
           ).map((t) => {
             const active = t.id === sessionId
+            const isWaiting =
+              t.status === 'waiting-approval' ||
+              snapshotQuestionSessionIds.has(t.id) ||
+              (active && (currentTabHasPendingApproval || currentTabHasPendingQuestion))
             return (
               <button
                 key={t.id}
@@ -498,16 +515,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 }}
               >
                 <span
+                  data-waiting-dot={isWaiting ? 'true' : undefined}
                   className="w-1.5 h-1.5 rounded-full shrink-0"
                   style={{
-                    background:
-                      t.status === 'waiting-approval'
-                        ? 'var(--desk-warning)'
-                        : t.status === 'running'
-                          ? 'var(--desk-info)'
-                          : active
-                            ? 'currentColor'
-                            : 'var(--desk-text-secondary)',
+                    background: isWaiting
+                      ? 'var(--desk-warning)'
+                      : t.status === 'running'
+                        ? 'var(--desk-info)'
+                        : active
+                          ? 'currentColor'
+                          : 'var(--desk-text-secondary)',
                   }}
                 />
                 <span className="truncate">

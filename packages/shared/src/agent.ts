@@ -956,6 +956,31 @@ export function isQuestionFieldAnswered(
   return typeof value === 'string' && value.trim().length > 0
 }
 
+/**
+ * 判断点击某道题的选项后是否应自动切到下一题：
+ * - 仅多题且当前不是最后一题时自动翻页；
+ * - 仅单选题（select 的预设选项与 boolean 的是/否）自动翻页；
+ * - 点击 select 的「其他」自定义选项（QUESTION_OTHER_OPTION_VALUE）时停留当前页等待输入；
+ * - 多选（multiselect）与文本/数字输入不自动翻页。
+ */
+export function shouldAutoAdvanceQuestionField(
+  field: Pick<AgentQuestionField, 'type'>,
+  value: AgentQuestionValue,
+  activeFieldIndex: number,
+  totalFields: number
+): boolean {
+  if (totalFields <= 1 || activeFieldIndex < 0 || activeFieldIndex >= totalFields - 1) {
+    return false
+  }
+  if (field.type === 'select') {
+    return typeof value === 'string' && value !== QUESTION_OTHER_OPTION_VALUE
+  }
+  if (field.type === 'boolean') {
+    return typeof value === 'boolean'
+  }
+  return false
+}
+
 export function findMissingOtherFieldIndex(
   fields: readonly AgentQuestionField[],
   values: Record<string, AgentQuestionValue>

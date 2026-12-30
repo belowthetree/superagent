@@ -875,6 +875,14 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
       const ev = frame.payload as AgentEvent | undefined
       if (ev && typeof ev === 'object' && typeof ev.sessionId === 'string') {
         this.streamCoalescer.push(ev)
+        if (
+          ev.type === 'question-required' ||
+          ev.type === 'question-resolved' ||
+          ev.type === 'approval-required' ||
+          ev.type === 'approval-resolved'
+        ) {
+          this.scheduleDirectoryBroadcast()
+        }
       }
       return
     }

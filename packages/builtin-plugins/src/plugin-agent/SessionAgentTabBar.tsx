@@ -30,6 +30,7 @@ export interface SessionAgentTabBarProps {
   activeSessionId: string | null
   runningSessionIds: ReadonlySet<string>
   pendingApprovalSessionIds: ReadonlySet<string>
+  pendingQuestionSessionIds?: ReadonlySet<string>
   subagents: readonly SubagentProfile[]
   enabledLlms: readonly LlmProviderConfig[]
   enabledAcps: readonly [string, AgentExternalRuntimeConfig][]
@@ -48,17 +49,6 @@ export interface SessionAgentTabBarProps {
   onRelayFromTab?: (sourceSessionId: string) => void
 }
 
-function getModelShortLabel(tab: AgentSessionMeta): string {
-  if (tab.modelId && tab.modelId !== 'default') {
-    const pretty = formatAcpModelDisplay(tab.modelId)
-    const slash = pretty.lastIndexOf('/')
-    return slash >= 0 ? pretty.slice(slash + 1) : pretty
-  }
-  if (tab.runtimeId && tab.runtimeId !== 'builtin') return tab.runtimeId
-  if (tab.providerId) return tab.providerId
-  return 'LLM'
-}
-
 function getTabBadgeLabel(index: number, total: number): { label: string; titleHint?: string } | null {
   if (index < 8) return { label: String(index + 1), titleHint: `Alt+${index + 1}` }
   if (total <= 9 && index === 8) return { label: '9', titleHint: 'Alt+9' }
@@ -72,6 +62,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
   activeSessionId,
   runningSessionIds,
   pendingApprovalSessionIds,
+  pendingQuestionSessionIds,
   subagents,
   enabledLlms,
   enabledAcps,
@@ -227,12 +218,25 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
       >
         {activeTabs.map((tab, idx) => {
           const isActive = tab.id === activeSessionId
-          const isWaiting = pendingApprovalSessionIds.has(tab.id)
+          const hasPendingApproval = pendingApprovalSessionIds.has(tab.id)
+          const hasPendingQuestion = Boolean(pendingQuestionSessionIds?.has(tab.id))
+          const isWaiting = hasPendingApproval || hasPendingQuestion
+          const waitingKind: 'both' | 'question' | 'approval' =
+            hasPendingApproval && hasPendingQuestion
+              ? 'both'
+              : hasPendingQuestion
+                ? 'question'
+                : 'approval'
+          const waitingTitle =
+            waitingKind === 'both'
+              ? l('待审批 / 待回答', 'Awaiting approval / answer')
+              : waitingKind === 'question'
+                ? l('待回答', 'Awaiting answer')
+                : l('待审批', 'Awaiting approval')
           const isRunning = runningSessionIds.has(tab.id)
           const isEditing = editingTabId === tab.id
           const badge = getTabBadgeLabel(idx, activeTabs.length)
           const displayLabel = resolveSessionTabTitle(tab)
-          const shortModel = getModelShortLabel(tab)
           const hoverTitle = [
             displayLabel,
             tab.providerId || tab.runtimeId,
@@ -317,9 +321,10 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
               <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center">
                 {isWaiting ? (
                   <span
+                    data-waiting-dot={waitingKind}
                     className="w-2 h-2 rounded-full"
                     style={{ background: 'var(--desk-warning)' }}
-                    title={l('待审批', 'Awaiting approval')}
+                    title={waitingTitle}
                   />
                 ) : isRunning ? (
                   <Loader2
@@ -365,15 +370,6 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                   className="min-w-0 flex-1 font-medium truncate"
                 >
                   {displayLabel}
-                </span>
-              )}
-
-              {!isEditing && shortModel && shortModel !== displayLabel && (
-                <span
-                  className="text-[10.5px] opacity-60 truncate max-w-[64px] shrink-0"
-                  style={{ color: 'var(--desk-text-secondary)' }}
-                >
-                  {shortModel}
                 </span>
               )}
 

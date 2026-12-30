@@ -10,6 +10,7 @@ export interface SessionSwitcherModalProps {
   workspacesById: ReadonlyMap<string, AgentWorkspace>
   runningSessionIds: ReadonlySet<string>
   pendingApprovalSessionIds: ReadonlySet<string>
+  pendingQuestionSessionIds?: ReadonlySet<string>
   groupTabCountBySessionId?: ReadonlyMap<string, number>
   onHover: (index: number) => void
   onSelect: (sessionId: string) => void
@@ -33,6 +34,7 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
   workspacesById,
   runningSessionIds,
   pendingApprovalSessionIds,
+  pendingQuestionSessionIds,
   groupTabCountBySessionId,
   onHover,
   onSelect,
@@ -101,7 +103,21 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
           {sessions.map((ses, idx) => {
             const isSelected = idx === selectedIndex
             const isActive = ses.id === activeSessionId
-            const isWaiting = pendingApprovalSessionIds.has(ses.id)
+            const hasPendingApproval = pendingApprovalSessionIds.has(ses.id)
+            const hasPendingQuestion = Boolean(pendingQuestionSessionIds?.has(ses.id))
+            const isWaiting = hasPendingApproval || hasPendingQuestion
+            const waitingKind: 'both' | 'question' | 'approval' =
+              hasPendingApproval && hasPendingQuestion
+                ? 'both'
+                : hasPendingQuestion
+                  ? 'question'
+                  : 'approval'
+            const waitingTitle =
+              waitingKind === 'both'
+                ? l('待审批 / 待回答', 'Awaiting approval / answer')
+                : waitingKind === 'question'
+                  ? l('待回答', 'Awaiting answer')
+                  : l('待审批', 'Awaiting approval')
             const isRunning = runningSessionIds.has(ses.id)
             const isRouter = ses.sessionKind === 'router'
             const ws = ses.workspaceId ? workspacesById.get(ses.workspaceId) : undefined
@@ -127,9 +143,10 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
                 <div className="relative w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
                   {isWaiting ? (
                     <span
+                      data-waiting-dot={waitingKind}
                       className="w-2.5 h-2.5 rounded-full"
                       style={{ background: 'var(--desk-warning)' }}
-                      title={l('待审批', 'Awaiting approval')}
+                      title={waitingTitle}
                     />
                   ) : isRunning ? (
                     <Loader2 size={14} className="animate-spin" style={{ color: 'var(--desk-accent)' }} />

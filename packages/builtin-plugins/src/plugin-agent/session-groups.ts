@@ -29,6 +29,8 @@ export interface SidebarSessionItem {
   archivedTabCount: number
   status: SidebarAggregatedStatus
   hasUnread: boolean
+  hasPendingApproval: boolean
+  hasPendingQuestion: boolean
 }
 
 export interface GroupTabsResult {
@@ -158,33 +160,64 @@ export function aggregateTabStatus(
   opts?: {
     runningSessionIds?: ReadonlySet<string>
     pendingApprovalSessionIds?: ReadonlySet<string>
+    pendingQuestionSessionIds?: ReadonlySet<string>
   }
-): { status: SidebarAggregatedStatus; hasUnread: boolean } {
+): {
+  status: SidebarAggregatedStatus
+  hasUnread: boolean
+  hasPendingApproval: boolean
+  hasPendingQuestion: boolean
+} {
   const running = opts?.runningSessionIds
-  const waiting = opts?.pendingApprovalSessionIds
-  if (waiting && tabs.some((t) => waiting.has(t.id))) {
-    return { status: 'waiting-approval', hasUnread: tabs.some((t) => Boolean(t.unread)) }
+  const approvals = opts?.pendingApprovalSessionIds
+  const questions = opts?.pendingQuestionSessionIds
+  const hasPendingApproval = Boolean(approvals && tabs.some((t) => approvals.has(t.id)))
+  const hasPendingQuestion = Boolean(questions && tabs.some((t) => questions.has(t.id)))
+  const hasUnread = tabs.some((t) => Boolean(t.unread))
+  if (hasPendingApproval || hasPendingQuestion) {
+    return {
+      status: 'waiting-approval',
+      hasUnread,
+      hasPendingApproval,
+      hasPendingQuestion,
+    }
   }
   if (running && tabs.some((t) => running.has(t.id))) {
-    return { status: 'running', hasUnread: tabs.some((t) => Boolean(t.unread)) }
+    return {
+      status: 'running',
+      hasUnread,
+      hasPendingApproval: false,
+      hasPendingQuestion: false,
+    }
   }
-  if (tabs.some((t) => Boolean(t.unread))) {
-    return { status: 'unread', hasUnread: true }
+  if (hasUnread) {
+    return {
+      status: 'unread',
+      hasUnread: true,
+      hasPendingApproval: false,
+      hasPendingQuestion: false,
+    }
   }
-  return { status: 'idle', hasUnread: false }
+  return {
+    status: 'idle',
+    hasUnread: false,
+    hasPendingApproval: false,
+    hasPendingQuestion: false,
+  }
 }
 
 /**
  * 将普通会话按 `groupId` 聚合为侧栏条目：
  * - 非整组归档下的 `tabArchived` 成员绝不出现在侧栏主列表或「已归档会话」区；
  * - 整组归档（`archived: true`）折叠为 1 条已归档条目；
- * - 聚合状态优先级：`waiting-approval > running > unread > idle`。
+ * - 聚合状态优先级：`waiting-approval(含待审批/待回答) > running > unread > idle`。
  */
 export function buildSidebarSessionItems(
   sessions: readonly AgentSessionMeta[],
   opts?: {
     runningSessionIds?: ReadonlySet<string>
     pendingApprovalSessionIds?: ReadonlySet<string>
+    pendingQuestionSessionIds?: ReadonlySet<string>
   }
 ): { activeItems: SidebarSessionItem[]; archivedItems: SidebarSessionItem[] } {
   const workerSessions = sessions.filter((s) => s.sessionKind !== 'router')
@@ -216,7 +249,8 @@ export function buildSidebarSessionItems(
     const archivedAtValues = members
       .map((m) => m.archivedAt)
       .filter((v): v is number => typeof v === 'number')
-    const { status, hasUnread } = aggregateTabStatus(activeTabs, opts)
+    const { status, hasUnread, hasPendingApproval, hasPendingQuestion } =
+      aggregateTabStatus(activeTabs, opts)
 
     const item: SidebarSessionItem = {
       key,
@@ -238,6 +272,8 @@ export function buildSidebarSessionItems(
       archivedTabCount: archivedTabs.length,
       status,
       hasUnread,
+      hasPendingApproval,
+      hasPendingQuestion,
     }
 
     if (allArchived) {
@@ -267,12 +303,17 @@ export function resolveSidebarGroupTargetSessionId(
   item: Pick<SidebarSessionItem, 'groupId' | 'representative' | 'activeTabs'>,
   opts?: {
     pendingApprovalSessionIds?: ReadonlySet<string>
+    pendingQuestionSessionIds?: ReadonlySet<string>
     activeTabByGroup?: ReadonlyMap<string, string>
   }
 ): string {
   if (item.activeTabs.length === 0) return item.representative.id
-  if (opts?.pendingApprovalSessionIds) {
-    const waitingTab = item.activeTabs.find((t) => opts.pendingApprovalSessionIds!.has(t.id))
+  if (opts?.pendingApprovalSessionIds || opts?.pendingQuestionSessionIds) {
+    const waitingTab = item.activeTabs.find(
+      (t) =>
+        Boolean(opts.pendingApprovalSessionIds?.has(t.id)) ||
+        Boolean(opts.pendingQuestionSessionIds?.has(t.id))
+    )
     if (waitingTab) return waitingTab.id
   }
   if (item.groupId && opts?.activeTabByGroup) {
@@ -339,7 +380,7 @@ export function resolveNextTabAfterArchive(
 
 /**
  * 判定普通会话执行 `/new` 时是否允许自动归档原会话：
- * 仅当原会话为未归档普通会话、且所属组仅有 <= 1 个活跃页签并且组内无运行/待审批任务时返回 true。
+ * 仅当原会话为未归档普通会话、且所属组仅有 <= 1 个活跃页签并且组内无运行/待审批/待回答任务时返回 true。
  */
 export function shouldAutoArchivePrevOnSlashNew(params: {
   prevSession: AgentSessionMeta | null
@@ -347,9 +388,16 @@ export function shouldAutoArchivePrevOnSlashNew(params: {
   sessions: readonly AgentSessionMeta[]
   runningSessionIds: ReadonlySet<string>
   pendingApprovalSessionIds: ReadonlySet<string>
+  pendingQuestionSessionIds?: ReadonlySet<string>
 }): boolean {
-  const { prevSession, createdSessionId, sessions, runningSessionIds, pendingApprovalSessionIds } =
-    params
+  const {
+    prevSession,
+    createdSessionId,
+    sessions,
+    runningSessionIds,
+    pendingApprovalSessionIds,
+    pendingQuestionSessionIds,
+  } = params
   if (!prevSession) return false
   if (prevSession.archived || prevSession.sessionKind === 'router') return false
   if (prevSession.id === createdSessionId) return false
@@ -360,7 +408,10 @@ export function shouldAutoArchivePrevOnSlashNew(params: {
   )
   if (prevGroupTabs.activeTabs.length > 1) return false
   const hasBusy = prevGroupTabs.activeTabs.some(
-    (t) => runningSessionIds.has(t.id) || pendingApprovalSessionIds.has(t.id)
+    (t) =>
+      runningSessionIds.has(t.id) ||
+      pendingApprovalSessionIds.has(t.id) ||
+      Boolean(pendingQuestionSessionIds?.has(t.id))
   )
   return !hasBusy
 }
