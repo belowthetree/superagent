@@ -24,6 +24,7 @@ export interface Win32Bindings {
   GetClassNameW: any
   GetWindowRect: any
   GetWindowLongPtrW: any
+  SetWindowLongPtrW?: any
   GetWindow: any
   GetAncestor: any
   GetLastActivePopup: any
@@ -73,6 +74,9 @@ export interface Win32Bindings {
   shfiSize: number
   monitorInfoExSize: number
   windowPlacementSize: number
+  windowPosSize?: number
+  windowPosInsertAfterOffset?: number
+  windowPosFlagsOffset?: number
   EnumDisplayMonitors: any
   MonitorEnumProc: any
   GetMonitorInfoW: any
@@ -101,6 +105,7 @@ export const SW_MINIMIZE = 6
 export const SW_SHOWMINNOACTIVE = 7
 export const SW_RESTORE = 9
 export const WM_CLOSE = 0x0010
+export const WM_WINDOWPOSCHANGING = 0x0046
 export const GWL_STYLE = -16
 export const GWL_EXSTYLE = -20
 export const WS_THICKFRAME = 0x00040000
@@ -115,6 +120,7 @@ export const WS_EX_NOACTIVATE = 0x08000000
 export const GW_OWNER = 4
 export const GA_ROOTOWNER = 3
 export const ASFW_ANY = 0xffffffff
+export const DWMWA_TRANSITIONS_FORCEDISABLED = 3
 export const DWMWA_EXTENDED_FRAME_BOUNDS = 9
 export const DWMWA_CLOAKED = 14
 export const DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -433,6 +439,15 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
       ptMaxPosition: 'SA_POINT',
       rcNormalPosition: 'SA_RECT',
     })
+    const WINDOWPOS = koffi.struct('SA_WINDOWPOS', {
+      hwnd: 'uintptr_t',
+      hwndInsertAfter: 'intptr_t',
+      x: 'int32',
+      y: 'int32',
+      cx: 'int32',
+      cy: 'int32',
+      flags: 'uint32',
+    })
     const APPBARDATA = koffi.struct('SA_APPBARDATA', {
       cbSize: 'uint32',
       hWnd: 'uintptr_t',
@@ -544,6 +559,21 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
       GetClassNameW: user32.func('int __stdcall GetClassNameW(uintptr_t hWnd, uint16* lpClassName, int nMaxCount)'),
       GetWindowRect: user32.func('bool __stdcall GetWindowRect(uintptr_t hWnd, _Out_ SA_RECT* lpRect)'),
       GetWindowLongPtrW: user32.func('intptr_t __stdcall GetWindowLongPtrW(uintptr_t hWnd, int nIndex)'),
+      SetWindowLongPtrW: (() => {
+        try {
+          return user32.func(
+            'intptr_t __stdcall SetWindowLongPtrW(uintptr_t hWnd, int nIndex, intptr_t dwNewLong)'
+          )
+        } catch {
+          try {
+            return user32.func(
+              'intptr_t __stdcall SetWindowLongW(uintptr_t hWnd, int nIndex, intptr_t dwNewLong)'
+            )
+          } catch {
+            return null
+          }
+        }
+      })(),
       GetWindow: user32.func('uintptr_t __stdcall GetWindow(uintptr_t hWnd, uint32 uCmd)'),
       GetAncestor: user32.func('uintptr_t __stdcall GetAncestor(uintptr_t hWnd, uint32 gaFlags)'),
       GetLastActivePopup: user32.func('uintptr_t __stdcall GetLastActivePopup(uintptr_t hWnd)'),
@@ -682,6 +712,9 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
       shfiSize: koffi.sizeof(SHFILEINFOW),
       monitorInfoExSize: koffi.sizeof(MONITORINFOEXW),
       windowPlacementSize: koffi.sizeof(WINDOWPLACEMENT),
+      windowPosSize: koffi.sizeof(WINDOWPOS),
+      windowPosInsertAfterOffset: koffi.offsetof(WINDOWPOS, 'hwndInsertAfter'),
+      windowPosFlagsOffset: koffi.offsetof(WINDOWPOS, 'flags'),
       EnumDisplayMonitors: user32.func(
         'bool __stdcall EnumDisplayMonitors(uintptr_t hdc, SA_RECT* lprcClip, MonitorEnumProc* lpfnEnum, intptr_t dwData)'
       ),
@@ -709,6 +742,7 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
     void SIZE
     void MONITORINFOEXW
     void WINDOWPLACEMENT
+    void WINDOWPOS
     void APPBARDATA
     void ICONINFO
     void BITMAP

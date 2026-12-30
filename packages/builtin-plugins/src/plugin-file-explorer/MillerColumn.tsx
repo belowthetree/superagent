@@ -54,11 +54,14 @@ export interface MillerColumnProps {
   totalCount?: number
   loading?: boolean
   showSize?: boolean
+  cutPathKeys?: ReadonlySet<string>
   className?: string
   style?: React.CSSProperties
   onFocus?: () => void
   onSelect: (entry: ExplorerEntry) => void
   onOpen: (entry: ExplorerEntry) => void
+  onEntryContextMenu?: (e: React.MouseEvent, entry: ExplorerEntry) => void
+  onBackgroundContextMenu?: (e: React.MouseEvent) => void
 }
 
 export const MillerColumn: React.FC<MillerColumnProps> = ({
@@ -73,11 +76,14 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
   totalCount,
   loading,
   showSize = false,
+  cutPathKeys,
   className = '',
   style,
   onFocus,
   onSelect,
   onOpen,
+  onEntryContextMenu,
+  onBackgroundContextMenu,
 }) => {
   const { l } = useI18n()
   const resolvedEmptyText = emptyText ?? l('此目录为空', 'This folder is empty')
@@ -149,6 +155,13 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
       <div
         ref={scrollRef}
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onContextMenu={(e) => {
+          if (!onBackgroundContextMenu) return
+          e.preventDefault()
+          e.stopPropagation()
+          onFocus?.()
+          onBackgroundContextMenu(e)
+        }}
         className="flex-1 min-h-0 overflow-y-auto"
       >
         {errorText ? (
@@ -178,9 +191,9 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
               }}
             >
               {visibleSlice.map((entry) => {
-                const isSelected = Boolean(
-                  selectedPath && toFsPathKey(entry.path) === toFsPathKey(selectedPath)
-                )
+                const entryKey = toFsPathKey(entry.path)
+                const isSelected = Boolean(selectedPath && entryKey === toFsPathKey(selectedPath))
+                const isCut = Boolean(cutPathKeys?.has(entryKey))
                 const Icon = pickEntryIcon(entry)
                 // 单色图标层级：选中项 > 目录 > 文件；失焦参考栏统一降为次级色。
                 const iconColor = isSelected
@@ -198,12 +211,19 @@ export const MillerColumn: React.FC<MillerColumnProps> = ({
                       onSelect(entry)
                     }}
                     onDoubleClick={() => onOpen(entry)}
+                    onContextMenu={(e) => {
+                      if (!onEntryContextMenu) return
+                      e.preventDefault()
+                      e.stopPropagation()
+                      onFocus?.()
+                      onEntryContextMenu(e, entry)
+                    }}
                     className="sa-explorer-row"
                     data-selected={isSelected}
                     data-dim={dimmed && !isSelected}
                     style={{
                       height: `${ROW_HEIGHT}px`,
-                      opacity: entry.isHidden ? 0.55 : 1,
+                      opacity: isCut ? 0.48 : entry.isHidden ? 0.55 : 1,
                     }}
                     title={entry.path}
                   >

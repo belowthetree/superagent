@@ -687,10 +687,12 @@ export interface HostRuntimeDeps {
   getActiveDisplayId?: (target?: ActiveOverlayTarget) => string | null
   getMonitorsConfig?: () => MonitorsConfig
   refreshTrayMenu?: () => void
+  getEffectiveLocale?: () => import('@superagent/shared').SupportedLocale
   autoGrantPermissions?: boolean
   openExplorerDeck?: (targetPath?: string, displayId?: string) => boolean
   closeExplorerDeck?: (opts?: { immediate?: boolean; restoreFocus?: boolean }) => void
   toggleExplorerDeck?: (displayId?: string) => boolean
+  notifyExplorerReady?: () => boolean
   isExplorerDeckOpen?: () => boolean
   isExplorerPluginEnabled?: () => boolean
   consumeExplorerPendingPath?: () => string | null
@@ -701,6 +703,7 @@ export interface FileExplorerServiceContract {
   toggle(displayId?: string): boolean
   open(targetPath?: string, displayId?: string): boolean
   close(opts?: { immediate?: boolean; restoreFocus?: boolean }): void
+  notifyReady?(): boolean
   getState(opts?: { consumePending?: boolean }): {
     open: boolean
     config: ExplorerConfig
@@ -717,8 +720,26 @@ export interface FileExplorerServiceContract {
   openFile(targetPath: string): Promise<boolean>
   revealInSystem(targetPath: string): boolean
   mkdir(parentDir: string, name: string): Promise<{ ok: boolean; path?: string; error?: string }>
+  createFile(parentDir: string, name: string): Promise<{ ok: boolean; path?: string; error?: string }>
   rename(oldPath: string, newName: string): Promise<{ ok: boolean; path?: string; error?: string }>
   trash(targetPath: string): Promise<{ ok: boolean; error?: string }>
+  setFileClipboard(
+    effect: 'copy' | 'cut',
+    paths: string[]
+  ): Promise<{ ok: boolean; effect: 'copy' | 'cut' | 'none'; paths: string[] }>
+  getFileClipboard(): Promise<{ effect: 'copy' | 'cut' | 'none'; paths: string[] }>
+  pasteFiles(targetDir: string): Promise<{ ok: boolean; paths: string[]; error?: string }>
+  openWith(targetPath: string): { ok: boolean; error?: string }
+  openInTerminal(dirPath: string): Promise<{ ok: boolean; error?: string }>
+  compressToZip(targetPaths: string[]): Promise<{ ok: boolean; path?: string; error?: string }>
+  extractZip(zipPath: string): Promise<{ ok: boolean; path?: string; error?: string }>
+  showProperties(targetPath: string): { ok: boolean; error?: string }
+  showNativeContextMenu(opts: {
+    kind: 'entry' | 'background'
+    path: string
+    screenX: number
+    screenY: number
+  }): Promise<{ ok: boolean; invoked: boolean; error?: string }>
   invalidateCache(dirPath?: string): void
 }
 

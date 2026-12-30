@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowLeft,
@@ -24,6 +24,7 @@ import {
   getParentDirPath,
   getPathBaseName,
   getPathBreadcrumbs,
+  isWindowsStylePath,
   normalizeFsPath,
   reduceExplorerDeck,
   resolveVisibleSelectedEntry,
@@ -42,8 +43,12 @@ import {
 import { DriveTreePane } from './DriveTreePane'
 import { MillerColumn } from './MillerColumn'
 import { FilePreviewPane } from './FilePreviewPane'
+import { ExplorerContextMenu, type ExplorerContextTarget } from './ExplorerContextMenu'
 import { useI18n } from '../i18n'
 import './explorer.css'
+
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 export interface FileExplorerRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -52,9 +57,17 @@ export interface FileExplorerRpcLike {
 
 export interface FileExplorerWindowProps {
   rpc: FileExplorerRpcLike
+  /** 为 true 时在首屏状态与目录预水合完成前暂不挂载 DOM，消除独立窗口首帧 C:\ / 空目录跳变闪烁；默认 false 以保持同步 SSR 单测兼容。 */
+  deferUntilInitialized?: boolean
+  /** 首帧真实内容提交并完成首轮绘制时机回调（供宿主窗口揭幕）。 */
+  onReady?: () => void
 }
 
-export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) => {
+export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({
+  rpc,
+  deferUntilInitialized = false,
+  onReady,
+}) => {
   const { l } = useI18n()
   const [initialized, setInitialized] = useState(false)
   const [exiting, setExiting] = useState(false)
@@ -74,11 +87,23 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
   const [editingPath, setEditingPath] = useState(false)
   const [pathDraft, setPathDraft] = useState('')
   const [promptMode, setPromptMode] = useState<
-    | { kind: 'mkdir'; value: string }
+    | { kind: 'mkdir'; dirPath: string; value: string }
+    | { kind: 'mkfile'; dirPath: string; value: string }
     | { kind: 'rename'; target: ExplorerEntry; value: string }
     | { kind: 'trash'; target: ExplorerEntry }
     | null
   >(null)
+  const [contextMenu, setContextMenu] = useState<{
+    target: ExplorerContextTarget
+    x: number
+    y: number
+    screenX: number
+    screenY: number
+  } | null>(null)
+  const [clipboardState, setClipboardState] = useState<{
+    effect: 'copy' | 'cut' | 'none'
+    paths: string[]
+  }>({ effect: 'none', paths: [] })
   const [toast, setToast] = useState<string | null>(null)
   const [reloadTick, setReloadTick] = useState(0)
 
@@ -88,6 +113,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
   const lastCurReloadTickRef = useRef(0)
   const lastRightReloadTickRef = useRef(0)
   const initializedRef = useRef(false)
+  const readyNotifiedRef = useRef(false)
   const queuedOpenPathRef = useRef<string | null>(null)
   const filterInputRef = useRef<HTMLInputElement>(null)
   const pathInputRef = useRef<HTMLInputElement>(null)
@@ -102,10 +128,16 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
   parentListingRef.current = parentListing
   const childListingRef = useRef<ExplorerDirListing | null>(null)
   childListingRef.current = childListing
+  const previewRef = useRef<ExplorerPreviewResult | null>(null)
+  previewRef.current = preview
   const lastShowHiddenRef = useRef<boolean | null>(null)
   const lastRememberedDirRef = useRef<string>('')
 
   const activePage = deck.pages[deck.activePageIndex] ?? deck.pages[0]
+
+  useEffect(() => {
+    setContextMenu(null)
+  }, [activePage?.id, activePage?.currentPath])
 
   useEffect(() => {
     return () => {
@@ -143,24 +175,57 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
   )
 
   const resolveOpenTarget = useCallback(
-    async (rawPath: string): Promise<{ dirPath: string; selectedPath: string | null }> => {
+    async (
+      rawPath: string,
+      showHidden?: boolean
+    ): Promise<{
+      dirPath: string
+      selectedPath: string | null
+      listing?: ExplorerDirListing | null
+    }> => {
       const norm = normalizeFsPath(rawPath)
       const parent = getParentDirPath(norm)
       try {
-        const res = await listDirRpc(norm)
-        if (!res.error) return { dirPath: norm, selectedPath: null }
+        const res = await listDirRpc(
+          norm,
+          showHidden === undefined ? undefined : { showHidden }
+        )
+        if (!res.error) return { dirPath: norm, selectedPath: null, listing: res }
       } catch {
         // 视作文件路径回退到父目录
       }
-      if (parent) return { dirPath: parent, selectedPath: norm }
-      return { dirPath: norm, selectedPath: null }
+      if (parent) return { dirPath: parent, selectedPath: norm, listing: null }
+      return { dirPath: norm, selectedPath: null, listing: null }
     },
     [listDirRpc]
   )
 
-  // 初始化磁盘、快捷位置与上次停留目录（并原子消费 pendingOpenPath）
+  // 初始化磁盘、快捷位置与首屏目录树（并原子消费 pendingOpenPath，预水合完成后再提交首帧）
   useEffect(() => {
     let cancelled = false
+    const raceWithTimeout = <T,>(promise: Promise<T>, ms: number): Promise<{ timedOut: boolean; value: T | null }> =>
+      new Promise((resolve) => {
+        let settled = false
+        const timer = window.setTimeout(() => {
+          if (settled) return
+          settled = true
+          resolve({ timedOut: true, value: null })
+        }, ms)
+        promise
+          .then((value) => {
+            if (settled) return
+            settled = true
+            window.clearTimeout(timer)
+            resolve({ timedOut: false, value })
+          })
+          .catch(() => {
+            if (settled) return
+            settled = true
+            window.clearTimeout(timer)
+            resolve({ timedOut: false, value: null })
+          })
+      })
+
     void (async () => {
       const [stateRes, drivesRes] = await Promise.all([
         rpc
@@ -177,13 +242,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
           .catch(() => null),
       ])
       if (cancelled) return
-      if (drivesRes) {
-        setQuickPlaces(drivesRes.quickPlaces)
-        setDrives(drivesRes.drives)
-      }
       const cfg = stateRes?.config ?? DEFAULT_EXPLORER_CONFIG
       lastRememberedDirRef.current = cfg.lastDirPath || ''
-      setTreeWidth(cfg.treeWidthPx || DEFAULT_EXPLORER_CONFIG.treeWidthPx)
       const queuedPath = queuedOpenPathRef.current ?? stateRes?.pendingOpenPath ?? null
       queuedOpenPathRef.current = null
       let initDir =
@@ -192,26 +252,143 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
         drivesRes?.drives?.[0]?.rootPath ||
         'C:\\'
       let initSelected: string | null = null
+      let preloadedCurrentListing: ExplorerDirListing | null = null
       if (queuedPath) {
-        const resolved = await resolveOpenTarget(queuedPath)
+        const resolved = await resolveOpenTarget(queuedPath, cfg.showHidden)
         if (cancelled) return
         initDir = resolved.dirPath || initDir
         initSelected = resolved.selectedPath
+        if (
+          resolved.listing &&
+          !resolved.listing.error &&
+          toFsPathKey(resolved.listing.path) === toFsPathKey(initDir)
+        ) {
+          preloadedCurrentListing = resolved.listing
+        }
       }
+
+      const parentDir = getParentDirPath(initDir)
+      const [initCurrentListing, initParentListing] = await Promise.all([
+        preloadedCurrentListing
+          ? Promise.resolve(preloadedCurrentListing)
+          : listDirRpc(initDir, { showHidden: cfg.showHidden }).catch(() => null),
+        parentDir
+          ? listDirRpc(parentDir, { showHidden: cfg.showHidden }).catch(() => null)
+          : Promise.resolve(null),
+      ])
+      if (cancelled) return
+
+      const initSorted =
+        initCurrentListing && !initCurrentListing.error
+          ? sortAndFilterExplorerEntries(initCurrentListing.entries, {
+              filterQuery: '',
+              sortBy: 'name',
+              sortDir: 'asc',
+              showHidden: cfg.showHidden,
+            })
+          : []
+      const effectiveSelectedEntry =
+        resolveVisibleSelectedEntry(initSorted, initSelected) ?? initSorted[0] ?? null
+      const effectiveSelectedPath = effectiveSelectedEntry?.path ?? initSelected
+
+      let initChildListing: ExplorerDirListing | null = null
+      let initPreview: ExplorerPreviewResult | null = null
+      let initChildLoading = false
+      let initPreviewLoading = false
+      if (effectiveSelectedEntry) {
+        if (effectiveSelectedEntry.isDir) {
+          const raced = await raceWithTimeout(
+            listDirRpc(effectiveSelectedEntry.path, { showHidden: cfg.showHidden }).catch(() => null),
+            120
+          )
+          if (cancelled) return
+          if (raced.timedOut) {
+            initChildLoading = true
+          } else {
+            initChildListing = raced.value
+          }
+        } else {
+          const raced = await raceWithTimeout(
+            rpc
+              .invoke<ExplorerPreviewResult>('explorer.previewFile', effectiveSelectedEntry.path)
+              .catch(() => null),
+            120
+          )
+          if (cancelled) return
+          if (raced.timedOut) {
+            initPreviewLoading = true
+          } else {
+            initPreview = raced.value
+          }
+        }
+      }
+
       const initDeck = createInitialExplorerDeck(initDir, {
-        selectedPath: initSelected,
+        selectedPath: effectiveSelectedPath,
         showHidden: cfg.showHidden,
       })
+
+      if (drivesRes) {
+        setQuickPlaces(drivesRes.quickPlaces)
+        setDrives(drivesRes.drives)
+      }
+      setTreeWidth(cfg.treeWidthPx || DEFAULT_EXPLORER_CONFIG.treeWidthPx)
+      currentListingRef.current = initCurrentListing
+      parentListingRef.current = initParentListing
+      childListingRef.current = initChildListing
+      previewRef.current = initPreview
+      lastShowHiddenRef.current = cfg.showHidden
       deckRef.current = initDeck
-      setDeck(initDeck)
       initializedRef.current = true
+      setCurrentListing(initCurrentListing)
+      setParentListing(initParentListing)
+      setChildListing(initChildListing)
+      setPreview(initPreview)
+      setCurrentLoading(false)
+      setChildLoading(initChildLoading)
+      setPreviewLoading(initPreviewLoading)
+      setDeck(initDeck)
       setInitialized(true)
+
+      const latePath = queuedOpenPathRef.current
+      if (latePath) {
+        queuedOpenPathRef.current = null
+        void resolveOpenTarget(latePath, cfg.showHidden).then((resolved) => {
+          if (cancelled) return
+          dispatch({
+            type: 'open-path',
+            dirPath: resolved.dirPath,
+            selectedPath: resolved.selectedPath ?? undefined,
+          })
+        })
+      }
     })()
 
     return () => {
       cancelled = true
     }
-  }, [rpc, resolveOpenTarget])
+  }, [rpc, resolveOpenTarget, listDirRpc, dispatch])
+
+  useIsomorphicLayoutEffect(() => {
+    if (!initialized || readyNotifiedRef.current) return
+    readyNotifiedRef.current = true
+    if (!onReady) return
+    let settled = false
+    const fire = () => {
+      if (settled) return
+      settled = true
+      onReady()
+    }
+    const raf =
+      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame(fire)
+        : null
+    const timer = typeof window !== 'undefined' ? window.setTimeout(fire, 48) : null
+    return () => {
+      if (raf !== null && typeof window !== 'undefined') window.cancelAnimationFrame(raf)
+      if (timer !== null && typeof window !== 'undefined') window.clearTimeout(timer)
+    }
+  }, [initialized, onReady])
 
   // 订阅宿主转发的独立牌堆事件（Win+方向键、定位路径、关闭动画）
   useEffect(() => {
@@ -294,11 +471,13 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     const dirKey = toFsPathKey(dir)
     const reusableCurrent =
       !bypass && !showHiddenChanged
-        ? prevChild && !prevChild.error && toFsPathKey(prevChild.path) === dirKey
-          ? prevChild
-          : prevParent && !prevParent.error && toFsPathKey(prevParent.path) === dirKey
-            ? prevParent
-            : null
+        ? prevCurrent && !prevCurrent.error && toFsPathKey(prevCurrent.path) === dirKey
+          ? prevCurrent
+          : prevChild && !prevChild.error && toFsPathKey(prevChild.path) === dirKey
+            ? prevChild
+            : prevParent && !prevParent.error && toFsPathKey(prevParent.path) === dirKey
+              ? prevParent
+              : null
         : null
 
     if (reusableCurrent) {
@@ -394,6 +573,30 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     const seq = ++rightSeqRef.current
     const bypass = reloadTick !== lastRightReloadTickRef.current
     lastRightReloadTickRef.current = reloadTick
+    const selectedKey = toFsPathKey(selectedEntry.path)
+    if (!bypass) {
+      if (
+        selectedEntry.isDir &&
+        childListingRef.current &&
+        !childListingRef.current.error &&
+        toFsPathKey(childListingRef.current.path) === selectedKey
+      ) {
+        setPreview(null)
+        setChildLoading(false)
+        setPreviewLoading(false)
+        return
+      }
+      if (
+        !selectedEntry.isDir &&
+        previewRef.current &&
+        toFsPathKey(previewRef.current.path) === selectedKey
+      ) {
+        setChildListing(null)
+        setPreviewLoading(false)
+        setChildLoading(false)
+        return
+      }
+    }
     const timer = window.setTimeout(() => {
       if (selectedEntry.isDir) {
         setPreview(null)
@@ -470,6 +673,189 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     [rpc, l]
   )
 
+  const refreshClipboard = useCallback(async () => {
+    try {
+      const res = await rpc.invoke<{ effect: 'copy' | 'cut' | 'none'; paths: string[] }>(
+        'explorer.getFileClipboard'
+      )
+      if (res && Array.isArray(res.paths)) {
+        setClipboardState(res)
+      }
+    } catch {
+      // 忽略剪贴板探测异常
+    }
+  }, [rpc])
+
+  const cutPathKeys = useMemo(() => {
+    if (clipboardState.effect !== 'cut') return new Set<string>()
+    return new Set(clipboardState.paths.map((p) => toFsPathKey(p)))
+  }, [clipboardState])
+
+  const openContextMenu = useCallback(
+    (e: React.MouseEvent, target: ExplorerContextTarget) => {
+      setContextMenu({
+        target,
+        x: e.clientX,
+        y: e.clientY,
+        screenX: e.screenX,
+        screenY: e.screenY,
+      })
+      void refreshClipboard()
+    },
+    [refreshClipboard]
+  )
+
+  const handleCut = useCallback(
+    async (entry: ExplorerEntry) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; effect: 'copy' | 'cut' | 'none'; paths: string[] }>(
+          'explorer.setFileClipboard',
+          'cut',
+          [entry.path]
+        )
+        .catch(() => null)
+      if (res?.ok) {
+        setClipboardState({ effect: res.effect, paths: res.paths })
+        showToast(l('已剪切', 'Cut'))
+      }
+    },
+    [rpc, showToast, l]
+  )
+
+  const handleCopy = useCallback(
+    async (entry: ExplorerEntry) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; effect: 'copy' | 'cut' | 'none'; paths: string[] }>(
+          'explorer.setFileClipboard',
+          'copy',
+          [entry.path]
+        )
+        .catch(() => null)
+      if (res?.ok) {
+        setClipboardState({ effect: res.effect, paths: res.paths })
+        showToast(l('已复制', 'Copied'))
+      }
+    },
+    [rpc, showToast, l]
+  )
+
+  const handlePaste = useCallback(
+    async (dirPath: string) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; paths?: string[]; error?: string }>('explorer.pasteFiles', dirPath)
+        .catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }))
+      void refreshClipboard()
+      if (res.ok) {
+        setReloadTick((v) => v + 1)
+        const firstPath = 'paths' in res ? res.paths?.[0] : undefined
+        if (firstPath && toFsPathKey(dirPath) === toFsPathKey(activePage?.currentPath ?? '')) {
+          dispatch({ type: 'select-entry', path: firstPath })
+        }
+        showToast(l('已粘贴', 'Pasted'))
+      } else {
+        showToast(res.error ?? l('粘贴失败', 'Paste failed'))
+      }
+    },
+    [rpc, refreshClipboard, activePage?.currentPath, dispatch, showToast, l]
+  )
+
+  const handleOpenWith = useCallback(
+    async (entry: ExplorerEntry) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; error?: string }>('explorer.openWith', entry.path)
+        .catch(() => null)
+      if (res && !res.ok) {
+        showToast(res.error ?? l('无法打开选择程序对话框', 'Cannot open Open With dialog'))
+      }
+    },
+    [rpc, showToast, l]
+  )
+
+  const handleOpenInTerminal = useCallback(
+    async (dirPath: string) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; error?: string }>('explorer.openInTerminal', dirPath)
+        .catch(() => null)
+      if (res && !res.ok) {
+        showToast(res.error ?? l('无法打开终端', 'Cannot open Terminal'))
+      }
+    },
+    [rpc, showToast, l]
+  )
+
+  const handleCompress = useCallback(
+    async (entry: ExplorerEntry) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; path?: string; error?: string }>('explorer.compressToZip', [
+          entry.path,
+        ])
+        .catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }))
+      if (res.ok) {
+        setReloadTick((v) => v + 1)
+        if ('path' in res && res.path) dispatch({ type: 'select-entry', path: res.path })
+        showToast(l('已压缩为 ZIP 文件', 'Compressed to ZIP'))
+      } else {
+        showToast(res.error ?? l('压缩失败', 'Compression failed'))
+      }
+    },
+    [rpc, dispatch, showToast, l]
+  )
+
+  const handleExtract = useCallback(
+    async (entry: ExplorerEntry) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; path?: string; error?: string }>('explorer.extractZip', entry.path)
+        .catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }))
+      if (res.ok) {
+        setReloadTick((v) => v + 1)
+        if ('path' in res && res.path) dispatch({ type: 'select-entry', path: res.path })
+        showToast(l('已解压缩', 'Extracted'))
+      } else {
+        showToast(res.error ?? l('解压失败', 'Extraction failed'))
+      }
+    },
+    [rpc, dispatch, showToast, l]
+  )
+
+  const handleProperties = useCallback(
+    async (targetPath: string) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; error?: string }>('explorer.showProperties', targetPath)
+        .catch(() => null)
+      if (res && !res.ok) {
+        showToast(res.error ?? l('无法打开属性对话框', 'Cannot open Properties'))
+      }
+    },
+    [rpc, showToast, l]
+  )
+
+  const handleShowNativeMenu = useCallback(
+    async (target: ExplorerContextTarget, screenX: number, screenY: number) => {
+      const targetPath = target.kind === 'entry' ? target.entry.path : target.dirPath
+      const res = await rpc
+        .invoke<{ ok: boolean; invoked: boolean; error?: string }>(
+          'explorer.showNativeContextMenu',
+          {
+            kind: target.kind,
+            path: targetPath,
+            screenX,
+            screenY,
+          }
+        )
+        .catch(() => null)
+      if (!res) return
+      if (!res.ok) {
+        showToast(res.error ?? l('原生菜单不可用', 'Native context menu unavailable'))
+        return
+      }
+      if (res.invoked) {
+        setReloadTick((v) => v + 1)
+        void refreshClipboard()
+      }
+    },
+    [rpc, refreshClipboard, showToast, l]
+  )
+
   const submitPrompt = useCallback(async () => {
     if (!promptMode || !activePage) return
     if (promptMode.kind === 'mkdir') {
@@ -477,14 +863,36 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
       if (!name) return
       const res = await rpc.invoke<{ ok: boolean; path?: string; error?: string }>(
         'explorer.mkdir',
-        activePage.currentPath,
+        promptMode.dirPath,
         name
       )
       if (res.ok && res.path) {
         setPromptMode(null)
         setReloadTick((v) => v + 1)
-        dispatch({ type: 'select-entry', path: res.path })
+        if (toFsPathKey(promptMode.dirPath) === toFsPathKey(activePage.currentPath)) {
+          dispatch({ type: 'select-entry', path: res.path })
+        }
         showToast(l('已创建文件夹', 'Folder created'))
+      } else {
+        showToast(res.error ?? l('创建失败', 'Create failed'))
+      }
+      return
+    }
+    if (promptMode.kind === 'mkfile') {
+      const name = promptMode.value.trim()
+      if (!name) return
+      const res = await rpc.invoke<{ ok: boolean; path?: string; error?: string }>(
+        'explorer.createFile',
+        promptMode.dirPath,
+        name
+      )
+      if (res.ok && res.path) {
+        setPromptMode(null)
+        setReloadTick((v) => v + 1)
+        if (toFsPathKey(promptMode.dirPath) === toFsPathKey(activePage.currentPath)) {
+          dispatch({ type: 'select-entry', path: res.path })
+        }
+        showToast(l('已创建文件', 'File created'))
       } else {
         showToast(res.error ?? l('创建失败', 'Create failed'))
       }
@@ -501,7 +909,23 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
       if (res.ok && res.path) {
         setPromptMode(null)
         setReloadTick((v) => v + 1)
-        dispatch({ type: 'select-entry', path: res.path })
+        const targetNorm = normalizeFsPath(promptMode.target.path)
+        const curNorm = normalizeFsPath(activePage.currentPath)
+        const targetKey = toFsPathKey(targetNorm)
+        const curKey = toFsPathKey(curNorm)
+        const sep = targetKey.endsWith('\\') || targetKey.endsWith('/') ? '' : isWindowsStylePath(targetNorm) ? '\\' : '/'
+        if (curKey === targetKey) {
+          dispatch({ type: 'navigate-dir', dirPath: res.path, focusPane: 'current' })
+        } else if (targetKey && curKey.startsWith(`${targetKey}${sep}`)) {
+          const suffix = curNorm.slice(targetNorm.length)
+          const nextDir = normalizeFsPath(`${res.path}${suffix}`)
+          dispatch({ type: 'navigate-dir', dirPath: nextDir, focusPane: 'current' })
+        } else {
+          const parentOfTarget = getParentDirPath(targetNorm)
+          if (parentOfTarget && toFsPathKey(parentOfTarget) === curKey) {
+            dispatch({ type: 'select-entry', path: res.path })
+          }
+        }
         showToast(l('已重命名', 'Renamed'))
       } else {
         showToast(res.error ?? l('重命名失败', 'Rename failed'))
@@ -516,6 +940,16 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
       if (res.ok) {
         setPromptMode(null)
         setReloadTick((v) => v + 1)
+        const targetNorm = normalizeFsPath(promptMode.target.path)
+        const targetKey = toFsPathKey(targetNorm)
+        const curKey = toFsPathKey(activePage.currentPath)
+        const sep = targetKey.endsWith('\\') || targetKey.endsWith('/') ? '' : isWindowsStylePath(targetNorm) ? '\\' : '/'
+        if (targetKey && (curKey === targetKey || curKey.startsWith(`${targetKey}${sep}`))) {
+          const parentDir = getParentDirPath(targetNorm)
+          if (parentDir) {
+            dispatch({ type: 'navigate-dir', dirPath: parentDir, focusPane: 'current' })
+          }
+        }
         showToast(l('已移至回收站', 'Moved to Recycle Bin'))
       } else {
         showToast(res.error ?? l('删除失败', 'Delete failed'))
@@ -559,6 +993,11 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
       )
 
       if (e.key === 'Escape') {
+        if (contextMenu) {
+          e.preventDefault()
+          setContextMenu(null)
+          return
+        }
         if (promptMode) {
           e.preventDefault()
           setPromptMode(null)
@@ -582,6 +1021,40 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
         }
         return
       }
+
+      const getKeyboardMenuAnchor = () => {
+        const selector =
+          activePage.focusPane === 'tree'
+            ? '.sa-explorer-tree-item[data-selected="true"]'
+            : '.sa-explorer-row[data-selected="true"]'
+        const el =
+          document.querySelector<HTMLElement>(selector) ??
+          document.querySelector<HTMLElement>('.sa-explorer-row[data-selected="true"]')
+        if (el) {
+          const rect = el.getBoundingClientRect()
+          if (rect.width > 0 && rect.height > 0) {
+            const x = Math.round(rect.left + Math.min(48, rect.width / 2))
+            const y = Math.round(rect.bottom - 4)
+            return { x, y, screenX: window.screenX + x, screenY: window.screenY + y }
+          }
+        }
+        const x = Math.round(window.innerWidth / 2)
+        const y = Math.round(window.innerHeight / 2)
+        return { x, y, screenX: window.screenX + x, screenY: window.screenY + y }
+      }
+
+      if (e.shiftKey && e.key === 'F10' && !promptMode && !inInput) {
+        e.preventDefault()
+        const target: ExplorerContextTarget = selectedEntry
+          ? { kind: 'entry', entry: selectedEntry, parentDir: activePage.currentPath }
+          : { kind: 'background', dirPath: activePage.currentPath }
+        const anchor = getKeyboardMenuAnchor()
+        if (contextMenu) setContextMenu(null)
+        void handleShowNativeMenu(target, anchor.screenX, anchor.screenY)
+        return
+      }
+
+      if (contextMenu) return
 
       if (promptMode) {
         if (
@@ -619,7 +1092,49 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
       }
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'n') {
         e.preventDefault()
-        setPromptMode({ kind: 'mkdir', value: l('新建文件夹', 'New Folder') })
+        setPromptMode({
+          kind: 'mkdir',
+          dirPath: activePage.currentPath,
+          value: l('新建文件夹', 'New Folder'),
+        })
+        return
+      }
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c' && selectedEntry) {
+        e.preventDefault()
+        handleCopyPath(selectedEntry.path)
+        return
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'x' && selectedEntry) {
+        e.preventDefault()
+        void handleCut(selectedEntry)
+        return
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && selectedEntry) {
+        const selText = window.getSelection()?.toString() ?? ''
+        if (!selText) {
+          e.preventDefault()
+          void handleCopy(selectedEntry)
+          return
+        }
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+        e.preventDefault()
+        void handlePaste(activePage.currentPath)
+        return
+      }
+      if (e.altKey && e.key === 'Enter') {
+        e.preventDefault()
+        void handleProperties(selectedEntry?.path ?? activePage.currentPath)
+        return
+      }
+      if (e.key === 'ContextMenu') {
+        e.preventDefault()
+        const target: ExplorerContextTarget = selectedEntry
+          ? { kind: 'entry', entry: selectedEntry, parentDir: activePage.currentPath }
+          : { kind: 'background', dirPath: activePage.currentPath }
+        const anchor = getKeyboardMenuAnchor()
+        setContextMenu({ target, ...anchor })
+        void refreshClipboard()
         return
       }
       if (e.ctrlKey && e.key === 'Enter') {
@@ -724,6 +1239,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
     activePage,
+    contextMenu,
     promptMode,
     editingPath,
     filterOpen,
@@ -732,6 +1248,13 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     selectedEntry,
     dispatch,
     handleOpenFile,
+    handleCopyPath,
+    handleCut,
+    handleCopy,
+    handlePaste,
+    refreshClipboard,
+    handleProperties,
+    handleShowNativeMenu,
     handleSendToAgent,
     submitPrompt,
     l,
@@ -757,6 +1280,10 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
 
   const isExpanded = deck.phase === 'expanded'
   const pageCount = deck.pages.length
+
+  if (deferUntilInitialized && !initialized) {
+    return null
+  }
 
   return (
     <div className="sa-explorer-root fixed inset-0 overflow-hidden select-none">
@@ -1014,7 +1541,13 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                   <button
                     type="button"
                     className="sa-explorer-icon-btn"
-                    onClick={() => setPromptMode({ kind: 'mkdir', value: l('新建文件夹', 'New Folder') })}
+                    onClick={() =>
+                      setPromptMode({
+                        kind: 'mkdir',
+                        dirPath: page.currentPath,
+                        value: l('新建文件夹', 'New Folder'),
+                      })
+                    }
                     title={l('新建文件夹 (Ctrl+Shift+N)', 'New folder (Ctrl+Shift+N)')}
                   >
                     <FolderPlus size={13.5} />
@@ -1115,7 +1648,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                         <span className="shrink-0 font-medium">
                           {promptMode.kind === 'mkdir'
                             ? l('新建文件夹：', 'New folder: ')
-                            : l('重命名：', 'Rename: ')}
+                            : promptMode.kind === 'mkfile'
+                              ? l('新建文件：', 'New file: ')
+                              : l('重命名：', 'Rename: ')}
                         </span>
                         <input
                           ref={promptInputRef}
@@ -1165,6 +1700,9 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           }
                           onResizeWidth={setTreeWidth}
                           onResizeCommit={handleCommitTreeWidth}
+                          onPathContextMenu={(e, dirPath) =>
+                            openContextMenu(e, { kind: 'background', dirPath })
+                          }
                         />
 
                         {/* 左栏：上一级目录（磁盘根目录不显示空占位栏） */}
@@ -1175,6 +1713,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                             loading={!parentListing}
                             selectedPath={page.currentPath}
                             dimmed
+                            cutPathKeys={cutPathKeys}
                             className="sa-explorer-sep-r shrink-0"
                             style={{ width: '21%' }}
                             emptyText={l('无上级项', 'No parent items')}
@@ -1190,6 +1729,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                                 handleOpenFile(entry.path)
                               }
                             }}
+                            onEntryContextMenu={(e, entry) => {
+                              const pDir = getParentDirPath(page.currentPath)
+                              if (pDir) openContextMenu(e, { kind: 'entry', entry, parentDir: pDir })
+                            }}
+                            onBackgroundContextMenu={(e) => {
+                              const pDir = getParentDirPath(page.currentPath)
+                              if (pDir) openContextMenu(e, { kind: 'background', dirPath: pDir })
+                            }}
                           />
                         )}
 
@@ -1204,6 +1751,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                           truncated={currentListing?.truncated}
                           totalCount={currentListing?.totalCount}
                           showSize
+                          cutPathKeys={cutPathKeys}
                           emptyText={
                             page.filterQuery
                               ? l('无匹配项', 'No matching items')
@@ -1220,6 +1768,13 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                               handleOpenFile(entry.path)
                             }
                           }}
+                          onEntryContextMenu={(e, entry) => {
+                            dispatch({ type: 'select-entry', path: entry.path })
+                            openContextMenu(e, { kind: 'entry', entry, parentDir: page.currentPath })
+                          }}
+                          onBackgroundContextMenu={(e) =>
+                            openContextMenu(e, { kind: 'background', dirPath: page.currentPath })
+                          }
                         />
                       </>
                     )
@@ -1235,6 +1790,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     currentDrive={currentDrive}
                     focused={page.focusPane === 'preview'}
                     zoomed={previewZoomed}
+                    cutPathKeys={cutPathKeys}
                     onToggleZoom={() => setPreviewZoomed((v) => !v)}
                     onFocus={() => dispatch({ type: 'set-focus-pane', pane: 'preview' })}
                     onEnterChild={(entry) => {
@@ -1255,6 +1811,14 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                     onReveal={handleReveal}
                     onCopyPath={handleCopyPath}
                     onSendToAgent={handleSendToAgent}
+                    onEntryContextMenu={(e, entry) =>
+                      selectedEntry?.isDir &&
+                      openContextMenu(e, { kind: 'entry', entry, parentDir: selectedEntry.path })
+                    }
+                    onBackgroundContextMenu={(e) =>
+                      selectedEntry?.isDir &&
+                      openContextMenu(e, { kind: 'background', dirPath: selectedEntry.path })
+                    }
                   />
                 </div>
 
@@ -1369,6 +1933,67 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
           </div>
         )}
       </div>
+
+      {contextMenu && activePage && (
+        <ExplorerContextMenu
+          target={contextMenu.target}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          screenX={contextMenu.screenX}
+          screenY={contextMenu.screenY}
+          canPaste={clipboardState.effect !== 'none' && clipboardState.paths.length > 0}
+          sortBy={activePage.sortBy}
+          sortDir={activePage.sortDir}
+          showHidden={activePage.showHidden}
+          onClose={() => setContextMenu(null)}
+          onOpen={(entry) => {
+            if (entry.isDir) {
+              dispatch({ type: 'navigate-dir', dirPath: entry.path, focusPane: 'current' })
+            } else {
+              handleOpenFile(entry.path)
+            }
+          }}
+          onOpenInNewTab={(dirPath) => dispatch({ type: 'add-page', initialPath: dirPath })}
+          onOpenWith={(entry) => void handleOpenWith(entry)}
+          onOpenInTerminal={(dirPath) => void handleOpenInTerminal(dirPath)}
+          onReveal={handleReveal}
+          onCut={(entry) => void handleCut(entry)}
+          onCopy={(entry) => void handleCopy(entry)}
+          onCopyPath={handleCopyPath}
+          onPaste={(dirPath) => void handlePaste(dirPath)}
+          onRename={(entry) =>
+            setPromptMode({ kind: 'rename', target: entry, value: entry.name })
+          }
+          onDelete={(entry) => setPromptMode({ kind: 'trash', target: entry })}
+          onCompress={(entry) => void handleCompress(entry)}
+          onExtract={(entry) => void handleExtract(entry)}
+          onProperties={(targetPath) => void handleProperties(targetPath)}
+          onShowNativeMenu={(target, sx, sy) => void handleShowNativeMenu(target, sx, sy)}
+          onSort={(sortBy, sortDir) => dispatch({ type: 'set-sort', sortBy, sortDir })}
+          onToggleHidden={() => {
+            dispatch({ type: 'toggle-hidden' })
+            void rpc
+              .invoke('explorer.updateConfig', { showHidden: !activePage.showHidden })
+              .catch(() => undefined)
+          }}
+          onRefresh={() => setReloadTick((v) => v + 1)}
+          onNewFolder={(dirPath) =>
+            setPromptMode({
+              kind: 'mkdir',
+              dirPath,
+              value: l('新建文件夹', 'New Folder'),
+            })
+          }
+          onNewTextFile={(dirPath) =>
+            setPromptMode({
+              kind: 'mkfile',
+              dirPath,
+              value: l('新建文本文档.txt', 'New Text Document.txt'),
+            })
+          }
+          onSendToAgent={handleSendToAgent}
+        />
+      )}
     </div>
   )
 }

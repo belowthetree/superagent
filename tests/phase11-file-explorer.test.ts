@@ -1,6 +1,8 @@
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -476,5 +478,361 @@ describe('Phase 11.1/11.2: FileExplorerService & Win+E mode gating', () => {
     expect(
       provider.search(makeCtx('tiling', true)).some((i) => i.id === 'cmd:file-explorer')
     ).toBe(false)
+  })
+
+  it('supports createFile, clipboard copy/cut/paste with collision & self-descendant guards, and zip round-trip under isSmokeTest', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p11-ops-'))
+    tempDirs.push(dir)
+    const root = path.join(dir, 'fs-root')
+    const subDir = path.join(root, 'sub')
+    const nestedDir = path.join(subDir, 'nested')
+    await fsp.mkdir(nestedDir, { recursive: true })
+
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: dir,
+      isSmokeTest: true,
+      isLivenessTest: false,
+    })
+    new IpcGatewayService(ctx)
+    new ConfigPatchService(ctx)
+    new OSBridgeService(ctx)
+    const explorer = new FileExplorerService(ctx)
+
+    // createFile
+    const badFile = await explorer.createFile(root, 'a/b.txt')
+    expect(badFile.ok).toBe(false)
+    const created = await explorer.createFile(root, 'notes.txt')
+    expect(created.ok).toBe(true)
+    const dup = await explorer.createFile(root, 'notes.txt')
+    expect(dup.ok).toBe(false)
+    await fsp.writeFile(created.path!, 'hello zip & paste', 'utf8')
+
+    // copy + paste same folder -> collision suffix
+    await explorer.setFileClipboard('copy', [created.path!])
+    expect((await explorer.getFileClipboard()).effect).toBe('copy')
+    const copy1 = await explorer.pasteFiles(root)
+    expect(copy1.ok).toBe(true)
+    expect(path.basename(copy1.paths[0])).toBe('notes - 副本.txt')
+    const copy2 = await explorer.pasteFiles(root)
+    expect(copy2.ok).toBe(true)
+    expect(path.basename(copy2.paths[0])).toBe('notes - 副本 (2).txt')
+
+    // copy + paste into subfolder -> keeps original name
+    const copySub = await explorer.pasteFiles(subDir)
+    expect(copySub.ok).toBe(true)
+    expect(path.basename(copySub.paths[0])).toBe('notes.txt')
+
+    // cut folder into self / descendant -> rejected
+    await explorer.setFileClipboard('cut', [subDir])
+    const intoSelf = await explorer.pasteFiles(subDir)
+    expect(intoSelf.ok).toBe(false)
+    const intoDesc = await explorer.pasteFiles(nestedDir)
+    expect(intoDesc.ok).toBe(false)
+
+    // cut file into same dir -> no-op success; then cut into nested -> moves & clears clipboard
+    await explorer.setFileClipboard('cut', [copy2.paths[0]])
+    const sameDirCut = await explorer.pasteFiles(root)
+    expect(sameDirCut.ok).toBe(true)
+    expect((await explorer.getFileClipboard()).effect).toBe('none')
+
+    await explorer.setFileClipboard('cut', [copy2.paths[0]])
+    const moved = await explorer.pasteFiles(nestedDir)
+    expect(moved.ok).toBe(true)
+    expect(moved.paths[0]).toBe(normalizeFsPath(path.join(nestedDir, 'notes - 副本 (2).txt')))
+    expect((await explorer.getFileClipboard()).effect).toBe('none')
+    await expect(fsp.access(copy2.paths[0])).rejects.toThrow()
+    expect(await fsp.readFile(moved.paths[0], 'utf8')).toBe('hello zip & paste')
+
+    // zip round-trip via tar.exe / fallback
+    const zipped = await explorer.compressToZip([created.path!])
+    expect(zipped.ok).toBe(true)
+    expect(zipped.path?.toLowerCase().endsWith('.zip')).toBe(true)
+    const extracted = await explorer.extractZip(zipped.path!)
+    expect(extracted.ok).toBe(true)
+    expect(await fsp.readFile(path.join(extracted.path!, 'notes.txt'), 'utf8')).toBe(
+      'hello zip & paste'
+    )
+  })
+
+  it('renders Windows 11 ExplorerContextMenu for file, zip, folder, and background in zh-CN and en-US', async () => {
+    const ctxModPath: string = '../packages/builtin-plugins/src/plugin-file-explorer/ExplorerContextMenu'
+    const i18nModPath: string = '../packages/builtin-plugins/src/i18n'
+    const [{ ExplorerContextMenu }, { I18nProvider }] = await Promise.all([
+      import(ctxModPath) as Promise<{ ExplorerContextMenu: React.FC<Record<string, unknown>> }>,
+      import(i18nModPath) as Promise<{
+        I18nProvider: React.FC<{ locale: 'zh-CN' | 'en-US'; children?: React.ReactNode }>
+      }>,
+    ])
+    const noop = () => undefined
+    const baseProps = {
+      x: 100,
+      y: 120,
+      screenX: 200,
+      screenY: 220,
+      canPaste: true,
+      sortBy: 'name' as const,
+      sortDir: 'asc' as const,
+      showHidden: false,
+      onClose: noop,
+      onOpen: noop,
+      onOpenInNewTab: noop,
+      onOpenWith: noop,
+      onOpenInTerminal: noop,
+      onReveal: noop,
+      onCut: noop,
+      onCopy: noop,
+      onCopyPath: noop,
+      onPaste: noop,
+      onRename: noop,
+      onDelete: noop,
+      onCompress: noop,
+      onExtract: noop,
+      onProperties: noop,
+      onShowNativeMenu: noop,
+      onSort: noop,
+      onToggleHidden: noop,
+      onRefresh: noop,
+      onNewFolder: noop,
+      onNewTextFile: noop,
+      onSendToAgent: noop,
+    }
+    const render = (
+      locale: 'zh-CN' | 'en-US',
+      target:
+        | { kind: 'entry'; entry: ExplorerEntry; parentDir: string }
+        | { kind: 'background'; dirPath: string }
+    ) =>
+      renderToStaticMarkup(
+        React.createElement(
+          I18nProvider,
+          { locale },
+          React.createElement(ExplorerContextMenu, { ...baseProps, target })
+        )
+      )
+
+    const fileEntry: ExplorerEntry = {
+      name: 'notes.txt',
+      path: 'C:\\Demo\\notes.txt',
+      isDir: false,
+      isHidden: false,
+      size: 12,
+      mtimeMs: 1,
+      ext: '.txt',
+    }
+    const zipEntry: ExplorerEntry = {
+      ...fileEntry,
+      name: 'bundle.zip',
+      path: 'C:\\Demo\\bundle.zip',
+      ext: '.zip',
+    }
+    const dirEntry: ExplorerEntry = {
+      ...fileEntry,
+      name: 'docs',
+      path: 'C:\\Demo\\docs',
+      isDir: true,
+      ext: '',
+    }
+
+    const fileZh = render('zh-CN', { kind: 'entry', entry: fileEntry, parentDir: 'C:\\Demo' })
+    expect(fileZh).toContain('打开方式…')
+    expect(fileZh).toContain('剪切')
+    expect(fileZh).toContain('复制文件地址')
+    expect(fileZh).toContain('压缩为 ZIP 文件')
+    expect(fileZh).not.toContain('全部解压缩')
+    expect(fileZh).toContain('属性')
+    expect(fileZh).toContain('显示更多选项')
+
+    const zipZh = render('zh-CN', { kind: 'entry', entry: zipEntry, parentDir: 'C:\\Demo' })
+    expect(zipZh).toContain('全部解压缩')
+
+    const dirEn = render('en-US', { kind: 'entry', entry: dirEntry, parentDir: 'C:\\Demo' })
+    expect(dirEn).toContain('Open in new tab')
+    expect(dirEn).toContain('Open in Terminal')
+    expect(dirEn).toContain('Paste into folder')
+    expect(dirEn).toContain('Show more options')
+
+    const bgZh = render('zh-CN', { kind: 'background', dirPath: 'C:\\Demo' })
+    expect(bgZh).toContain('排序方式')
+    expect(bgZh).toContain('刷新')
+    expect(bgZh).toContain('新建')
+    expect(bgZh).toContain('显示隐藏文件')
+    expect(bgZh).toContain('显示更多选项')
+
+    const bgEn = render('en-US', { kind: 'background', dirPath: 'C:\\Demo' })
+    expect(bgEn).toContain('Sort by')
+    expect(bgEn).toContain('Refresh')
+    expect(bgEn).toContain('New')
+    expect(bgEn).toContain('Show hidden items')
+    expect(bgEn).toContain('Properties')
+  })
+
+  it('handles curly quotes and leading-dash filenames in zip round-trip, directory junction guards, en-US copy suffix, and default Vitest Win32 safety gate', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p11-sec-'))
+    tempDirs.push(dir)
+    const root = path.join(dir, 'fs-root')
+    const realDir = path.join(root, 'target-dir')
+    const realChild = path.join(realDir, 'child')
+    const linkDir = path.join(root, 'link.v1')
+    await fsp.mkdir(realChild, { recursive: true })
+    await fsp.symlink(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+
+    // Vitest default safety gate blocks real native shell mutations even with isSmokeTest: false & real repoRoot
+    const ctxGuard = new Context()
+    ctxGuard.provide('hostDeps', {
+      userdataDir: path.join(dir, 'ud-guard'),
+      repoRoot: process.cwd(),
+      sharedRuntimeDir: dir,
+      isSmokeTest: false,
+      isLivenessTest: false,
+    })
+    new IpcGatewayService(ctxGuard)
+    new ConfigPatchService(ctxGuard)
+    new OSBridgeService(ctxGuard)
+    const guardExplorer = new FileExplorerService(ctxGuard)
+
+    expect(guardExplorer.openWith(path.join(root, 'a.txt')).ok).toBe(false)
+    expect((await guardExplorer.openInTerminal(root)).ok).toBe(false)
+    expect(guardExplorer.showProperties(root).ok).toBe(false)
+    expect(
+      (await guardExplorer.showNativeContextMenu({ kind: 'background', path: root, screenX: 10, screenY: 10 })).ok
+    ).toBe(false)
+
+    // Unicode curly single quote + leading dash filenames survive zip round-trip safely
+    const curlyName = 'John’s Notes;(echo).txt'
+    const dashName = '-dash-notes.txt'
+    const curlyRes = await guardExplorer.createFile(root, curlyName)
+    const dashRes = await guardExplorer.createFile(root, dashName)
+    expect(curlyRes.ok).toBe(true)
+    expect(dashRes.ok).toBe(true)
+    await fsp.writeFile(curlyRes.path!, 'curly payload', 'utf8')
+    await fsp.writeFile(dashRes.path!, 'dash payload', 'utf8')
+
+    const zipped = await guardExplorer.compressToZip([curlyRes.path!, dashRes.path!])
+    expect(zipped.ok).toBe(true)
+    const extracted = await guardExplorer.extractZip(zipped.path!)
+    expect(extracted.ok).toBe(true)
+    expect(await fsp.readFile(path.join(extracted.path!, curlyName), 'utf8')).toBe('curly payload')
+    expect(await fsp.readFile(path.join(extracted.path!, dashName), 'utf8')).toBe('dash payload')
+
+    // Directory symlink/junction guards against self/descendant paste and keeps dotted dir name intact
+    await guardExplorer.setFileClipboard('copy', [linkDir])
+    const intoSelfViaLink = await guardExplorer.pasteFiles(linkDir)
+    expect(intoSelfViaLink.ok).toBe(false)
+    const intoRealDesc = await guardExplorer.pasteFiles(realChild)
+    expect(intoRealDesc.ok).toBe(false)
+
+    const copyLink = await guardExplorer.pasteFiles(root)
+    expect(copyLink.ok).toBe(true)
+    expect(path.basename(copyLink.paths[0])).toBe('link.v1 - 副本')
+
+    // en-US localized duplicate copy suffix
+    const ctxEn = new Context()
+    ctxEn.provide('hostDeps', {
+      userdataDir: path.join(dir, 'ud-en'),
+      repoRoot: dir,
+      sharedRuntimeDir: dir,
+      isSmokeTest: true,
+      isLivenessTest: false,
+      getEffectiveLocale: () => 'en-US',
+    })
+    new IpcGatewayService(ctxEn)
+    new ConfigPatchService(ctxEn)
+    new OSBridgeService(ctxEn)
+    const enExplorer = new FileExplorerService(ctxEn)
+    const noteRes = await enExplorer.createFile(root, 'notes.txt')
+    expect(noteRes.ok).toBe(true)
+    await enExplorer.setFileClipboard('copy', [noteRes.path!])
+    const enCopy1 = await enExplorer.pasteFiles(root)
+    const enCopy2 = await enExplorer.pasteFiles(root)
+    expect(path.basename(enCopy1.paths[0])).toBe('notes - Copy.txt')
+    expect(path.basename(enCopy2.paths[0])).toBe('notes - Copy (2).txt')
+  })
+
+  it('exposes explorer.notifyReady RPC and gates FileExplorerWindow SSR markup when deferUntilInitialized is enabled', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-explorer-ready-'))
+    tempDirs.push(dir)
+
+    const createMockIpcMain = () => {
+      let rpcHandler:
+        | ((event: unknown, method: string, args: unknown[]) => Promise<unknown>)
+        | null = null
+      return {
+        ipcMain: {
+          handle: (
+            _channel: string,
+            listener: (event: unknown, method: string, args: unknown[]) => Promise<unknown>
+          ) => {
+            rpcHandler = listener
+          },
+          removeHandler: () => {
+            rpcHandler = null
+          },
+        },
+        call: (method: string, args: unknown[] = []) => {
+          if (!rpcHandler) throw new Error('RPC handler not registered')
+          return rpcHandler({}, method, args)
+        },
+      }
+    }
+
+    const wiredIpc = createMockIpcMain()
+    const notifyExplorerReady = vi.fn(() => true)
+    const ctxWired = new Context()
+    ctxWired.provide('hostDeps', {
+      userdataDir: path.join(dir, 'ud-wired'),
+      repoRoot: dir,
+      sharedRuntimeDir: dir,
+      isSmokeTest: true,
+      isLivenessTest: false,
+      notifyExplorerReady,
+    })
+    new IpcGatewayService(ctxWired, wiredIpc.ipcMain)
+    new ConfigPatchService(ctxWired)
+    new OSBridgeService(ctxWired)
+    const wiredExplorer = new FileExplorerService(ctxWired)
+
+    expect(wiredExplorer.notifyReady()).toBe(true)
+    expect(await wiredIpc.call('explorer.notifyReady')).toBe(true)
+    expect(notifyExplorerReady).toHaveBeenCalledTimes(2)
+
+    const unwiredIpc = createMockIpcMain()
+    const ctxUnwired = new Context()
+    ctxUnwired.provide('hostDeps', {
+      userdataDir: path.join(dir, 'ud-unwired'),
+      repoRoot: dir,
+      sharedRuntimeDir: dir,
+      isSmokeTest: true,
+      isLivenessTest: false,
+    })
+    new IpcGatewayService(ctxUnwired, unwiredIpc.ipcMain)
+    new ConfigPatchService(ctxUnwired)
+    new OSBridgeService(ctxUnwired)
+    const unwiredExplorer = new FileExplorerService(ctxUnwired)
+
+    expect(unwiredExplorer.notifyReady()).toBe(false)
+    expect(await unwiredIpc.call('explorer.notifyReady')).toBe(false)
+
+    const explorerModPath: string =
+      '../packages/builtin-plugins/src/plugin-file-explorer/FileExplorerWindow'
+    const { FileExplorerWindow } = (await import(explorerModPath)) as {
+      FileExplorerWindow: React.FC<Record<string, unknown>>
+    }
+    const mockRpc = {
+      invoke: vi.fn(async () => undefined),
+      on: vi.fn(() => () => undefined),
+    }
+
+    const deferredHtml = renderToStaticMarkup(
+      React.createElement(FileExplorerWindow, { rpc: mockRpc, deferUntilInitialized: true })
+    )
+    expect(deferredHtml).toBe('')
+
+    const defaultHtml = renderToStaticMarkup(
+      React.createElement(FileExplorerWindow, { rpc: mockRpc })
+    )
+    expect(defaultHtml).toContain('sa-explorer-root')
   })
 })

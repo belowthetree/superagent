@@ -10,6 +10,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '..')
 const defaultKeyHookSrc = path.join(rootDir, 'packages', 'host-kernel', 'native', 'key-hook.c')
 const defaultLauncherSrc = path.join(rootDir, 'packages', 'host-kernel', 'native', 'win-launcher.c')
+const defaultShellContextSrc = path.join(rootDir, 'packages', 'host-kernel', 'native', 'shell-context.c')
 const defaultOutDir = path.join(rootDir, 'out', 'native')
 const defaultIconPath = path.join(rootDir, 'assets', 'chuan-oracle.ico')
 
@@ -464,6 +465,61 @@ async function compileWinLauncherWithMsvc(toolchain, { launcherSrc, launcherExe,
   }
 }
 
+async function compileShellContextWithGcc(toolchain, { shellContextSrc, shellContextExe }) {
+  await execFileAsync(
+    toolchain.gccPath,
+    [
+      '-O2',
+      '-Wall',
+      '-Wextra',
+      '-mwindows',
+      '-municode',
+      '-static-libgcc',
+      '-o',
+      shellContextExe,
+      shellContextSrc,
+      '-luser32',
+      '-lkernel32',
+      '-lshell32',
+      '-lole32',
+      '-loleaut32',
+    ],
+    { env: toolchain.env, windowsHide: true }
+  )
+}
+
+async function compileShellContextWithMsvc(toolchain, { shellContextSrc, shellContextExe, outDir }) {
+  const objPath = path.join(outDir, 'shell-context.obj')
+  try {
+    await execFileAsync(
+      toolchain.clPath,
+      [
+        '/nologo',
+        '/O2',
+        '/W3',
+        '/utf-8',
+        '/MT',
+        '/DUNICODE',
+        '/D_UNICODE',
+        '/D_CRT_SECURE_NO_WARNINGS',
+        `/Fo${objPath}`,
+        `/Fe${shellContextExe}`,
+        shellContextSrc,
+        'user32.lib',
+        'kernel32.lib',
+        'shell32.lib',
+        'ole32.lib',
+        'oleaut32.lib',
+        '/link',
+        '/SUBSYSTEM:WINDOWS',
+      ],
+      { env: toolchain.env, cwd: outDir, windowsHide: true }
+    )
+  } finally {
+    await fs.rm(objPath, { force: true })
+  }
+}
+
 export async function buildNativeBinaries(options = {}) {
   const platform = options.platform ?? process.platform
   if (platform !== 'win32') {
@@ -474,9 +530,11 @@ export async function buildNativeBinaries(options = {}) {
   const outDir = options.outDir ?? defaultOutDir
   const srcPath = options.keyHookSrc ?? defaultKeyHookSrc
   const launcherSrc = options.launcherSrc ?? defaultLauncherSrc
+  const shellContextSrc = options.shellContextSrc ?? defaultShellContextSrc
   const appIconPath = options.appIconPath !== undefined ? options.appIconPath : defaultIconPath
   const outExe = path.join(outDir, 'sa-key-hook.exe')
   const launcherExe = path.join(outDir, 'sa-win-launcher.exe')
+  const shellContextExe = path.join(outDir, 'sa-shell-context.exe')
 
   const toolchain = options.toolchain ?? resolveNativeCompiler(options)
   if (toolchain.kind === 'none') {
@@ -491,6 +549,7 @@ export async function buildNativeBinaries(options = {}) {
   await fs.mkdir(outDir, { recursive: true })
   let builtKeyHook = false
   let builtLauncher = false
+  let builtShellContext = false
 
   try {
     if (toolchain.kind === 'gcc') {
@@ -522,7 +581,22 @@ export async function buildNativeBinaries(options = {}) {
     )
   }
 
-  return { compiler: toolchain.kind, builtKeyHook, builtLauncher }
+  try {
+    if (toolchain.kind === 'gcc') {
+      await compileShellContextWithGcc(toolchain, { shellContextSrc, shellContextExe })
+    } else {
+      await compileShellContextWithMsvc(toolchain, { shellContextSrc, shellContextExe, outDir })
+    }
+    builtShellContext = true
+    console.log(`[shell-context] Built successfully (${toolchain.kind}):`, shellContextExe)
+  } catch (err) {
+    console.warn(
+      `[shell-context] Warning: failed to compile sa-shell-context.exe with ${toolchain.kind}:`,
+      err instanceof Error ? err.message : String(err)
+    )
+  }
+
+  return { compiler: toolchain.kind, builtKeyHook, builtLauncher, builtShellContext }
 }
 
 async function main() {

@@ -431,3 +431,110 @@
   border-left: 2px solid var(--desk-border-active);
   color: var(--desk-text-secondary);
 }
+
+/* ------------------------------------------------------------------ */
+/* 右键上下文菜单（Windows 11 扁平纯色风格，仅消费 --desk-* Token）      */
+/* ------------------------------------------------------------------ */
+
+.sa-explorer-ctx-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 224px;
+  max-width: 280px;
+  padding: 4px;
+  background: var(--desk-bg-surface-strong);
+  border: 1px solid var(--desk-border);
+  border-radius: var(--desk-radius);
+  box-shadow: var(--desk-shadow-2);
+  color: var(--desk-text-primary);
+  font-family: var(--desk-font-family);
+  font-size: 12px;
+}
+
+.sa-explorer-ctx-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 29px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--desk-radius-sm);
+  background: transparent;
+  color: var(--desk-text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--desk-duration-fast) var(--desk-ease-out);
+}
+
+.sa-explorer-ctx-item:hover:not(:disabled) {
+  background: var(--desk-bg-hover);
+}
+
+.sa-explorer-ctx-item:active:not(:disabled) {
+  background: var(--desk-bg-active);
+}
+
+.sa-explorer-ctx-item:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.sa-explorer-ctx-item[data-danger='true'] {
+  color: var(--desk-danger);
+}
+
+.sa-explorer-ctx-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  color: var(--desk-text-secondary);
+}
+
+.sa-explorer-ctx-item[data-danger='true'] .sa-explorer-ctx-icon {
+  color: var(--desk-danger);
+}
+
+.sa-explorer-ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sa-explorer-ctx-shortcut {
+  flex: none;
+  color: var(--desk-text-secondary);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sa-explorer-ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--desk-separator);
+}
+
+.sa-explorer-ctx-submenu {
+  position: absolute;
+  top: -4px;
+  left: calc(100% + 4px);
+  min-width: 184px;
+  padding: 4px;
+  background: var(--desk-bg-surface-strong);
+  border: 1px solid var(--desk-border);
+  border-radius: var(--desk-radius);
+  box-shadow: var(--desk-shadow-2);
+  color: var(--desk-text-primary);
+  z-index: 95;
+}
+
+.sa-explorer-ctx-submenu[data-flip-left='true'] {
+  left: auto;
+  right: calc(100% + 4px);
+}

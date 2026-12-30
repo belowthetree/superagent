@@ -1,4 +1,4 @@
-import type { AgentSlashCommand, SupportedLocale } from '@superagent/shared'
+import { fuzzyMatchScore, type AgentSlashCommand, type SupportedLocale } from '@superagent/shared'
 
 const CLIENT_SLASH_COMMAND_DESCRIPTIONS_EN: Readonly<Record<string, string>> = {
   new: 'Start a new session (resets the current router session in router mode)',
@@ -146,22 +146,34 @@ export function filterSlashCommands(
   commands: readonly AgentSlashCommand[],
   query: string
 ): AgentSlashCommand[] {
-  const q = query.trim().toLowerCase()
+  const q = query.trim()
   if (!q) return commands.slice()
-  const prefixMatches: AgentSlashCommand[] = []
-  const fuzzyMatches: AgentSlashCommand[] = []
-  for (const cmd of commands) {
-    const names = [cmd.name, ...(cmd.aliases ?? [])].map((n) => n.toLowerCase())
-    if (names.some((n) => n.startsWith(q))) {
-      prefixMatches.push(cmd)
-    } else if (
-      names.some((n) => n.includes(q)) ||
-      cmd.description.toLowerCase().includes(q)
-    ) {
-      fuzzyMatches.push(cmd)
+  const scored: Array<{ cmd: AgentSlashCommand; score: number; idx: number }> = []
+  for (let i = 0; i < commands.length; i++) {
+    const cmd = commands[i]
+    let bestName = -1
+    for (const n of [cmd.name, ...(cmd.aliases ?? [])]) {
+      const s = fuzzyMatchScore(n, q)
+      if (s >= 0 && (bestName < 0 || s < bestName)) bestName = s
     }
+    let score = bestName
+    if (bestName < 0 || bestName > 15) {
+      const rawDesc = fuzzyMatchScore(cmd.description, q, {
+        allowTypo: false,
+        strictTightness: true,
+      })
+      const descScore = rawDesc >= 0 ? rawDesc + 15 : -1
+      score =
+        bestName >= 0 && descScore >= 0
+          ? Math.min(bestName, descScore)
+          : bestName >= 0
+            ? bestName
+            : descScore
+    }
+    if (score >= 0) scored.push({ cmd, score, idx: i })
   }
-  return [...prefixMatches, ...fuzzyMatches]
+  scored.sort((a, b) => a.score - b.score || a.idx - b.idx)
+  return scored.map((item) => item.cmd)
 }
 
 export function resolveDirectClientSlashCommand(

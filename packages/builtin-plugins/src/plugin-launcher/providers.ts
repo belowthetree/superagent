@@ -2,6 +2,7 @@ import {
   createTranslator,
   evaluateSpotlightMath,
   formatDisplayBadge,
+  fuzzyMatchScore,
   type DisplayMetrics,
   type LayoutMode,
   type OsAppInfo,
@@ -149,21 +150,29 @@ export function resolveDirectUrl(raw: string): string | null {
 }
 
 export function rankSpotlightText(text: string, q: string): number {
-  const lower = text.toLowerCase()
-  if (lower === q) return 0
-  if (lower.startsWith(q)) return 1
-  if (lower.includes(q)) return 2
-  return -1
+  return fuzzyMatchScore(text, q)
 }
 
 export function matchSpotlightApps(apps: OsAppInfo[], trimmedQuery: string, limit = 8): OsAppInfo[] {
-  const q = trimmedQuery.toLowerCase()
+  const q = trimmedQuery.trim()
   if (!q) return []
   const scored: Array<{ app: OsAppInfo; score: number }> = []
   for (const app of apps) {
     const nameRank = rankSpotlightText(app.name, q)
-    const pathRank = app.path.toLowerCase().includes(q) ? 3 : -1
-    const score = nameRank >= 0 ? nameRank : pathRank
+    let score = nameRank
+    if (nameRank < 0 || nameRank > 15) {
+      const rawPathRank = fuzzyMatchScore(app.path, q, {
+        allowTypo: false,
+        strictTightness: true,
+      })
+      const pathRank = rawPathRank >= 0 ? rawPathRank + 15 : -1
+      score =
+        nameRank >= 0 && pathRank >= 0
+          ? Math.min(nameRank, pathRank)
+          : nameRank >= 0
+            ? nameRank
+            : pathRank
+    }
     if (score >= 0) scored.push({ app, score })
   }
   scored.sort((a, b) => a.score - b.score || a.app.name.length - b.app.name.length)
@@ -236,12 +245,21 @@ export function createWindowsProvider(locale: SupportedLocale = 'zh-CN'): Spotli
     id: 'builtin.windows',
     order: 30,
     search(ctx) {
-      const q = ctx.lowerQuery
+      const q = ctx.trimmedQuery
       const matchedWins: Array<{ win: OsWindowInfo; score: number }> = []
       for (const w of ctx.windows) {
         const titleRank = rankSpotlightText(w.title, q)
-        const procRank = w.processName ? rankSpotlightText(w.processName, q) : -1
-        const score = titleRank >= 0 ? titleRank : procRank >= 0 ? procRank + 1 : -1
+        let score = titleRank
+        if (w.processName && (titleRank < 0 || titleRank > 1)) {
+          const rawProcRank = rankSpotlightText(w.processName, q)
+          const procRank = rawProcRank >= 0 ? rawProcRank + 1 : -1
+          score =
+            titleRank >= 0 && procRank >= 0
+              ? Math.min(titleRank, procRank)
+              : titleRank >= 0
+                ? titleRank
+                : procRank
+        }
         if (score >= 0) matchedWins.push({ win: w, score })
       }
       matchedWins.sort((a, b) => a.score - b.score)
@@ -322,7 +340,7 @@ export function createCommandsProvider(locale: SupportedLocale = 'zh-CN'): Spotl
     id: 'builtin.commands',
     order: 60,
     search(ctx) {
-      const { actions, lowerQuery: q, plugins, layoutMode, taskbarStatus } = ctx
+      const { actions, trimmedQuery: q, plugins, layoutMode, taskbarStatus } = ctx
       const commandCategory = l('指令', 'Command')
       const commands: SpotlightItem[] = [
         {
@@ -528,9 +546,28 @@ export function createCommandsProvider(locale: SupportedLocale = 'zh-CN'): Spotl
           : []),
       ]
 
-      return commands.filter(
-        (c) => c.title.toLowerCase().includes(q) || c.subtitle.toLowerCase().includes(q)
-      )
+      const scored: Array<{ cmd: SpotlightItem; score: number; idx: number }> = []
+      for (let i = 0; i < commands.length; i++) {
+        const c = commands[i]
+        const titleScore = fuzzyMatchScore(c.title, q)
+        let score = titleScore
+        if (titleScore < 0 || titleScore > 15) {
+          const rawSubScore = fuzzyMatchScore(c.subtitle, q, {
+            allowTypo: false,
+            strictTightness: true,
+          })
+          const subScore = rawSubScore >= 0 ? rawSubScore + 15 : -1
+          score =
+            titleScore >= 0 && subScore >= 0
+              ? Math.min(titleScore, subScore)
+              : titleScore >= 0
+                ? titleScore
+                : subScore
+        }
+        if (score >= 0) scored.push({ cmd: c, score, idx: i })
+      }
+      scored.sort((a, b) => a.score - b.score || a.idx - b.idx)
+      return scored.map((item) => item.cmd)
     },
   }
 }

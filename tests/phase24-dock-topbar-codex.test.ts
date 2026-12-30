@@ -13,9 +13,19 @@ import {
   OSBridgeService,
   PluginProtocolService,
   SandboxHostService,
+  clampWindowPosLParamToBottom,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
-import { IGNORED_WINDOW_CLASSES } from '../packages/host-kernel/src/services/os-win32-ffi'
+import {
+  GWL_EXSTYLE,
+  HWND_BOTTOM,
+  HWND_TOP,
+  IGNORED_WINDOW_CLASSES,
+  SWP_NOZORDER,
+  WM_WINDOWPOSCHANGING,
+  WS_EX_NOACTIVATE,
+  loadCachedWin32Bindings,
+} from '../packages/host-kernel/src/services/os-win32-ffi'
 import {
   AgentService,
   LlmRouterService,
@@ -604,6 +614,118 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
     } else {
       expect(res.ok).toBe(false)
       expect(res.supported).toBe(false)
+    }
+  })
+
+  it('clamps WM_WINDOWPOSCHANGING lParam to HWND_BOTTOM and toggles WS_EX_NOACTIVATE safely', () => {
+    expect(WM_WINDOWPOSCHANGING).toBe(0x0046)
+
+    // 1) clampWindowPosLParamToBottom
+    const w32 = process.platform === 'win32' ? loadCachedWin32Bindings() : null
+    if (w32 && w32.windowPosSize && w32.windowPosInsertAfterOffset !== undefined && w32.windowPosFlagsOffset !== undefined) {
+      const wpBuf = Buffer.alloc(w32.windowPosSize, 0)
+      const hwndInsertAfterOff = w32.windowPosInsertAfterOffset
+      const flagsOff = w32.windowPosFlagsOffset
+      // Write hwnd, hwndInsertAfter=HWND_TOP(0), x=10, y=20, cx=1920, cy=1080, flags=0x0010
+      wpBuf.writeBigUInt64LE(0x1234n, 0)
+      wpBuf.writeBigInt64LE(BigInt(HWND_TOP), hwndInsertAfterOff)
+      wpBuf.writeInt32LE(10, 16)
+      wpBuf.writeInt32LE(20, 20)
+      wpBuf.writeInt32LE(1920, 24)
+      wpBuf.writeInt32LE(1080, 28)
+      wpBuf.writeUInt32LE(0x0010, flagsOff)
+
+      const lParam = Buffer.alloc(8)
+      lParam.writeBigUInt64LE(BigInt(w32.koffi.address(wpBuf)), 0)
+
+      expect(clampWindowPosLParamToBottom(lParam, w32)).toBe(true)
+      expect(wpBuf.readBigInt64LE(hwndInsertAfterOff)).toBe(BigInt(HWND_BOTTOM))
+      expect(wpBuf.readInt32LE(16)).toBe(10)
+      expect(wpBuf.readInt32LE(20)).toBe(20)
+      expect(wpBuf.readInt32LE(24)).toBe(1920)
+      expect(wpBuf.readInt32LE(28)).toBe(1080)
+      expect(wpBuf.readUInt32LE(flagsOff)).toBe(0x0010)
+
+      // Already HWND_BOTTOM -> no-op returns false
+      expect(clampWindowPosLParamToBottom(lParam, w32)).toBe(false)
+
+      // SWP_NOZORDER set -> untouched returns false
+      wpBuf.writeBigInt64LE(BigInt(HWND_TOP), hwndInsertAfterOff)
+      wpBuf.writeUInt32LE(SWP_NOZORDER | 0x0010, flagsOff)
+      expect(clampWindowPosLParamToBottom(lParam, w32)).toBe(false)
+      expect(wpBuf.readBigInt64LE(hwndInsertAfterOff)).toBe(BigInt(HWND_TOP))
+
+      // Null pointer -> returns false
+      const zeroPtr = Buffer.alloc(8, 0)
+      expect(clampWindowPosLParamToBottom(zeroPtr, w32)).toBe(false)
+    } else {
+      const mem = new Map<string, bigint | number>()
+      const fakeW32 = {
+        koffi: {
+          decode: (_addr: bigint, off: number, type: string) => mem.get(`${off}:${type}`) ?? 0,
+          encode: (_addr: bigint, off: number, type: string, val: number) => {
+            mem.set(`${off}:${type}`, val)
+          },
+        },
+        windowPosInsertAfterOffset: 8,
+        windowPosFlagsOffset: 32,
+      }
+      const lParam = Buffer.alloc(8)
+      lParam.writeBigUInt64LE(0x2000n, 0)
+      mem.set('8:intptr_t', BigInt(HWND_TOP))
+      mem.set('32:uint32', 0x0010)
+      expect(clampWindowPosLParamToBottom(lParam, fakeW32)).toBe(true)
+      expect(mem.get('8:intptr_t')).toBe(HWND_BOTTOM)
+      expect(clampWindowPosLParamToBottom(lParam, fakeW32)).toBe(false)
+      mem.set('8:intptr_t', BigInt(HWND_TOP))
+      mem.set('32:uint32', SWP_NOZORDER)
+      expect(clampWindowPosLParamToBottom(lParam, fakeW32)).toBe(false)
+      expect(clampWindowPosLParamToBottom(Buffer.alloc(8, 0), fakeW32)).toBe(false)
+    }
+
+    // 2) OSBridgeService.setWindowNoActivate with stubbed Win32 bindings
+    let exStyle = 0x8000000000000080n // preserve existing flags including high sign bit
+    const getSpy = vi.fn((_h: bigint, idx: number) => (idx === GWL_EXSTYLE ? exStyle : 0n))
+    const setSpy = vi.fn((_h: bigint, idx: number, next: bigint) => {
+      if (idx === GWL_EXSTYLE) exStyle = BigInt.asUintN(64, next)
+      return 0n
+    })
+    const fakeBridge = Object.create(OSBridgeService.prototype) as OSBridgeService
+    ;(fakeBridge as unknown as {
+      ownerCtx: { hostDeps: { disableWin32Mutations: boolean; allowWin32Mutations: boolean } }
+      loadWin32: () => unknown
+    }).ownerCtx = { hostDeps: { disableWin32Mutations: false, allowWin32Mutations: true } }
+    ;(fakeBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => ({
+      GetWindowLongPtrW: getSpy,
+      SetWindowLongPtrW: setSpy,
+    })
+
+    const hwndBuf = Buffer.alloc(8)
+    hwndBuf.writeBigUInt64LE(0x5555n, 0)
+    const fakeWin = {
+      getNativeWindowHandle: () => hwndBuf,
+    } as unknown as Electron.BrowserWindow
+
+    if (process.platform === 'win32') {
+      expect(fakeBridge.setWindowNoActivate(fakeWin, true)).toBe(true)
+      expect(setSpy).toHaveBeenCalledTimes(1)
+      expect((exStyle & BigInt(WS_EX_NOACTIVATE)) !== 0n).toBe(true)
+      expect((exStyle & 0x80n) !== 0n).toBe(true)
+      expect((exStyle & 0x8000000000000000n) !== 0n).toBe(true)
+      expect(setSpy.mock.calls[0]?.[2]).toBe(BigInt.asIntN(64, exStyle))
+
+      // Idempotent second call skips SetWindowLongPtrW
+      expect(fakeBridge.setWindowNoActivate(fakeWin, true)).toBe(true)
+      expect(setSpy).toHaveBeenCalledTimes(1)
+
+      // Clear WS_EX_NOACTIVATE while keeping all other bits intact
+      expect(fakeBridge.setWindowNoActivate(fakeWin, false)).toBe(true)
+      expect(setSpy).toHaveBeenCalledTimes(2)
+      expect((exStyle & BigInt(WS_EX_NOACTIVATE)) !== 0n).toBe(false)
+      expect((exStyle & 0x80n) !== 0n).toBe(true)
+      expect((exStyle & 0x8000000000000000n) !== 0n).toBe(true)
+    } else {
+      expect(fakeBridge.setWindowNoActivate(fakeWin, true)).toBe(false)
     }
   })
 })

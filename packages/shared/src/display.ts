@@ -247,6 +247,50 @@ export function computeDisplayWorkAreaPx(
   }
 }
 
+export function dipToPhysicalPoint(
+  displays: readonly DisplayMetrics[],
+  dipX: number,
+  dipY: number
+): { x: number; y: number } {
+  const safeX = Number.isFinite(dipX) ? dipX : 0
+  const safeY = Number.isFinite(dipY) ? dipY : 0
+  if (displays.length === 0) {
+    return { x: Math.round(safeX), y: Math.round(safeY) }
+  }
+
+  let matched: DisplayMetrics | null = null
+  for (const d of displays) {
+    const b = d.boundsDip
+    if (safeX >= b.x && safeX < b.x + b.w && safeY >= b.y && safeY < b.y + b.h) {
+      matched = d
+      break
+    }
+  }
+
+  if (!matched) {
+    let bestDist = Number.POSITIVE_INFINITY
+    for (const d of displays) {
+      const b = d.boundsDip
+      const clampedX = Math.max(b.x, Math.min(safeX, b.x + b.w))
+      const clampedY = Math.max(b.y, Math.min(safeY, b.y + b.h))
+      const dx = safeX - clampedX
+      const dy = safeY - clampedY
+      const dist = dx * dx + dy * dy
+      if (dist < bestDist) {
+        bestDist = dist
+        matched = d
+      }
+    }
+  }
+
+  const target = matched ?? displays[0]
+  const sf = target.scaleFactor > 0 && Number.isFinite(target.scaleFactor) ? target.scaleFactor : 1
+  return {
+    x: Math.round(target.boundsPx.x + (safeX - target.boundsDip.x) * sf),
+    y: Math.round(target.boundsPx.y + (safeY - target.boundsDip.y) * sf),
+  }
+}
+
 export function toWorkerWLocalRectPx(rectPx: SimpleRect, virtualBoundsPx: SimpleRect): SimpleRect {
   return {
     x: Math.round(rectPx.x - virtualBoundsPx.x),

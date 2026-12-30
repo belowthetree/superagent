@@ -37,6 +37,7 @@ packages/shared/
     ├── edge-dock.ts          # 顶部贴边自动隐藏槽位尺寸常量与几何布局函数
     ├── notification.ts       # 通知中心常量、限流、状态结构与最高等级计算
     ├── explorer.ts           # 文件浏览器磁盘、目录项、排序与预览数据结构
+    ├── fuzzy-match.ts        # 零依赖统一模糊匹配评分（精确/前缀/边界/子串/DP子序列/单拼写容错）
     ├── spotlight-math.ts     # Spotlight 安全数学表达式求值器
     ├── agent.ts              # 统一智体运行时、会话、会话组、工具风险、审批、图片附件与用量契约
     ├── router.ts             # 多路由 Agent、8 埋点 Hook、作用域、触发器、技能与查看器契约
@@ -69,7 +70,7 @@ packages/shared/
 | :--- | :--- |
 | `dwindle-tree.ts` | 实现纯逻辑 `DwindleTree` 二叉空间分割树（支持水平/垂直分割、旋转、比例调整与方向焦点导航），并导出网格/单窗/吸附区域计算函数。 |
 | `deck-layout.ts` | 智能优先模式（`agent-deck`）核心算法：5 阶段 `DeckPhase`（`'home' \| 'router-viewer' \| 'deck' \| 'expanded' \| 'desktop'`）、`DeckPagerSide`（`'right' \| 'left'` 方向镜像）、`reduceDeckNavigation` 状态转移、`computeDeckLayoutPx` 阶梯牌堆坐标及 `computeDeckParkedSlotsDip` 右上角挂起小窗槽位布局。 |
-| `display.ts` | 定义 `DisplayMetrics`（同时保存 DIP 与物理 px 边界、缩放因子与稳定 `displayKey`）、`MonitorMode`（`'all-managed' \| 'primary-only' \| 'custom'`）、`SecondaryTopbarMode`、`ShowDesktopScope`、跨屏相邻查找与坐标换算函数。 |
+| `display.ts` | 定义 `DisplayMetrics`（同时保存 DIP 与物理 px 边界、缩放因子与稳定 `displayKey`）、`MonitorMode`（`'all-managed' \| 'primary-only' \| 'custom'`）、`SecondaryTopbarMode`、`ShowDesktopScope`、跨屏相邻查找与坐标换算函数（含 `dipToPhysicalPoint`）。 |
 | `focus-border.ts` | `computeFocusBorderOverlayLayout` 与 `computeFocusBorderDipRect`，用于将 Win32 物理焦点窗口框映射为覆盖层 DIP 坐标及顶栏裁切值。 |
 | `window-rules.ts` | 定义 `WindowRule`、`DEFAULT_WINDOW_RULES`、`matchWindowRule`，并提供多窗口应用主从进程组归并函数 `resolveProcessGroupKey` 与 leader 评分 `scoreProcessGroupLeader`。 |
 
@@ -80,6 +81,7 @@ packages/shared/
 | `edge-dock.ts` | 定义顶部贴边自动隐藏槽位尺寸常量（如 `EDGE_DOCK_DEFAULT_WIDTH = 400`、`EDGE_DOCK_DEFAULT_PEEK_WIDTH = 112`、`EDGE_DOCK_SLOT_GAP = 8`）、`normalizeEdgeDockConfig`、`computeTopEdgeDockLayout` 与 `isPointInRect`。 |
 | `notification.ts` | 定义 `NOTIFICATION_SLOT_ID = 'builtin.router-notifications'`、`AGENT_SESSION_NOTIFICATION_ROUTER_ID = 'builtin:agent-session'`、默认/最小/最大倒计时、悬停宽限与历史上限（`50`）等常量及 `getHighestNotificationLevel`。 |
 | `explorer.ts` | 定义 `ExplorerDriveInfo`、`ExplorerQuickPlace`、`ExplorerEntry`、`ExplorerDirListing`、`ExplorerSortBy` / `ExplorerSortDir` 与 `ExplorerPreviewResult`。 |
+| `fuzzy-match.ts` | `fuzzyMatchScore` / `fuzzyMatchBestScore` / `fuzzyMatches` 纯算法模糊匹配与排序（含 `O(n)` 子序列预筛、词首/连续长间距兜底与受限单编辑距离拼写容错），供渲染端与主进程共享。 |
 | `spotlight-math.ts` | `evaluateSpotlightMath` 纯安全表达式解析求值（不依赖 `eval` / `Function`）。 |
 
 ### 5. 智体、多路由与远程契约
@@ -107,5 +109,6 @@ packages/shared/
 - [`../08-智能优先模式.md`](../08-智能优先模式.md)
 - [`../18-界面视觉统一与扁平化改造方案.md`](../18-界面视觉统一与扁平化改造方案.md)
 - [`../../tests/shared-scene.test.ts`](../../tests/shared-scene.test.ts)
+- [`../../tests/fuzzy-search.test.ts`](../../tests/fuzzy-search.test.ts)
 - [`../../tests/multi-monitor-foundation.test.ts`](../../tests/multi-monitor-foundation.test.ts)
 - [`../../tests/multi-window-process-groups.test.ts`](../../tests/multi-window-process-groups.test.ts)

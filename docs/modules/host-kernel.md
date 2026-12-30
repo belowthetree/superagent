@@ -19,6 +19,7 @@ packages/host-kernel/
 ├── package.json
 ├── native/
 │   ├── key-hook.c                # 独立高优先级低级键鼠 + WinEvent C 钩子进程（sa-key-hook.exe）
+│   ├── shell-context.c           # Windows 原生 Shell 剪贴板、属性与右键菜单辅助进程（sa-shell-context.exe）
 │   └── win-launcher.c            # Windows 启动包装器（sa-win-launcher.exe）
 └── src/
     ├── index.ts                  # 包导出入口（types + 全部 19 个 services/* 模块）
@@ -137,6 +138,12 @@ packages/host-kernel/
 
 - Windows 便携包入口启动器，负责定位并拉起同目录下的 `superagent-runtime.exe`。
 - 通过命名事件 `Local\SuperagentLauncherReady_<pid>_<tick>` 等待主进程就绪；若发生断点/非法指令异常退出则自动带 `--no-sandbox` 重试一次，并在异常时写出启动日志并弹窗提示。
+
+### 4. `native/shell-context.c`（`sa-shell-context.exe`）
+
+- 面向文件浏览器的 Windows 原生 Shell 辅助进程（启用 Per-Monitor DPI v2），供 `FileExplorerService` 按需调用。
+- 子命令：`clip-set <copy|cut> <paths...>` / `clip-get` / `clip-clear`（读写 `CF_HDROP` 与 `CFSTR_PREFERREDDROPEFFECT`）、`properties <path>`（弹出原生属性窗）、`menu <x> <y> <path>` / `bgmenu <x> <y> <dir>`（`IContextMenu2/3` 物理像素坐标原生右键菜单）。
+- `menu` / `bgmenu` 在 `InvokeCommand` 后立即向 stdout 输出结果 JSON 并关闭管道，随后通过 `MsgWaitForMultipleObjects` 非阻塞托管非模态子窗口，避免宿主 RPC 阻塞或强杀属性对话框。
 
 ---
 

@@ -13,6 +13,7 @@ import {
 import {
   BUILTIN_ACP_AGENT_IDS,
   formatAcpModelDisplay,
+  fuzzyMatchScore,
   type AgentExternalRuntimeConfig,
   type LlmProviderConfig,
   type ProviderModelOption,
@@ -352,9 +353,26 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
 
   // 仅基于已启用提供商与已知/缓存模型构建统一搜索结果行
   const searchRows = useMemo<SearchRow[]>(() => {
-    const q = query.trim().toLowerCase()
+    const q = query.trim()
     if (!q) return []
-    const rows: SearchRow[] = []
+    const scoreModelRow = (id: string, label: string, combined: string): number => {
+      const idScore = fuzzyMatchScore(id, q)
+      const labelScore = fuzzyMatchScore(label, q)
+      let primaryBest = -1
+      for (const s of [idScore, labelScore]) {
+        if (s >= 0 && (primaryBest < 0 || s < primaryBest)) primaryBest = s
+      }
+      if (primaryBest >= 0 && primaryBest <= 10) return primaryBest
+      const rawCombined = fuzzyMatchScore(combined, q, {
+        allowTypo: false,
+        strictTightness: true,
+      })
+      const combinedScore = rawCombined >= 0 ? rawCombined + 10 : -1
+      if (combinedScore < 0) return primaryBest
+      return primaryBest < 0 ? combinedScore : Math.min(primaryBest, combinedScore)
+    }
+    const rows: Array<{ row: SearchRow; score: number; idx: number }> = []
+    let idx = 0
 
     for (const p of enabledProviders) {
       const key = makeRailKey('llm', p.id)
@@ -364,17 +382,21 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           : seedLlmModels(p)
       for (const m of list) {
         const label = m.label || m.id
-        const haystack = `${p.label} ${p.id} ${m.id} ${label}`.toLowerCase()
-        if (!haystack.includes(q)) continue
+        const score = scoreModelRow(m.id, label, `${p.label} ${p.id} ${m.id} ${label}`)
+        if (score < 0) continue
         rows.push({
-          key: `s-${key}-${m.id}`,
-          group: 'llm',
-          providerKind: 'llm',
-          providerId: p.id,
-          providerLabel: p.label,
-          modelId: m.id,
-          modelLabel: label,
-          enabled: true,
+          score,
+          idx: idx++,
+          row: {
+            key: `s-${key}-${m.id}`,
+            group: 'llm',
+            providerKind: 'llm',
+            providerId: p.id,
+            providerLabel: p.label,
+            modelId: m.id,
+            modelLabel: label,
+            enabled: true,
+          },
         })
       }
     }
@@ -388,22 +410,30 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           : [{ id: 'default', label: l('默认模型（跟随智能体）', 'Default model (follow agent)') }]
       for (const m of list) {
         const label = m.label || m.id
-        const haystack = `${provLabel} ${a.id} ${m.id} ${label} acp`.toLowerCase()
-        if (!haystack.includes(q)) continue
+        const score = scoreModelRow(m.id, label, `${provLabel} ${a.id} ${m.id} ${label} acp`)
+        if (score < 0) continue
         rows.push({
-          key: `s-${key}-${m.id}`,
-          group: 'acp',
-          providerKind: 'acp',
-          providerId: a.id,
-          providerLabel: provLabel,
-          modelId: m.id,
-          modelLabel: label,
-          enabled: true,
+          score,
+          idx: idx++,
+          row: {
+            key: `s-${key}-${m.id}`,
+            group: 'acp',
+            providerKind: 'acp',
+            providerId: a.id,
+            providerLabel: provLabel,
+            modelId: m.id,
+            modelLabel: label,
+            enabled: true,
+          },
         })
       }
     }
 
-    return rows
+    rows.sort((a, b) => {
+      if (a.row.group !== b.row.group) return a.row.group === 'llm' ? -1 : 1
+      return a.score - b.score || a.idx - b.idx
+    })
+    return rows.map((item) => item.row)
   }, [query, enabledProviders, enabledAcp, modelsCache, l])
 
   const llmSearchRows = useMemo(() => searchRows.filter((r) => r.group === 'llm'), [searchRows])

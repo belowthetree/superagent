@@ -4,7 +4,7 @@ import type {
   RemoteSessionSummary,
 } from '@superagent/remote-protocol'
 import { resolveSessionTabTitle } from '@superagent/agent-core/session-groups'
-import type { AgentWorkspace, RemotePermission } from '@superagent/shared'
+import { fuzzyMatches, type AgentWorkspace, type RemotePermission } from '@superagent/shared'
 
 export type WorkspacesViewMode = 'workspace' | 'status' | 'time'
 
@@ -58,19 +58,24 @@ export function formatTabShortLabel(tab: RemoteSessionSummary): string {
 
 function matchesSearch(
   group: RemoteSessionGroupSummary,
-  queryLower: string,
+  query: string,
   workspaceNameById: ReadonlyMap<string, string>
 ): boolean {
-  if (!queryLower) return true
-  if (group.title.toLowerCase().includes(queryLower)) return true
+  if (!query) return true
+  if (fuzzyMatches(group.title, query)) return true
   const wsName = group.workspaceId ? workspaceNameById.get(group.workspaceId) : undefined
-  if (wsName && wsName.toLowerCase().includes(queryLower)) return true
+  if (wsName && fuzzyMatches(wsName, query)) return true
   for (const tab of [...group.activeTabs, ...group.archivedTabs]) {
-    if (tab.title.toLowerCase().includes(queryLower)) return true
-    if ((tab.tabLabel ?? '').toLowerCase().includes(queryLower)) return true
-    if ((tab.firstUserPrompt ?? '').toLowerCase().includes(queryLower)) return true
-    if (formatTabShortLabel(tab).toLowerCase().includes(queryLower)) return true
-    if (tab.lastPreview && tab.lastPreview.toLowerCase().includes(queryLower)) return true
+    if (fuzzyMatches(tab.title, query)) return true
+    if (fuzzyMatches(tab.tabLabel ?? '', query)) return true
+    if (fuzzyMatches(tab.firstUserPrompt ?? '', query)) return true
+    if (fuzzyMatches(formatTabShortLabel(tab), query)) return true
+    if (
+      tab.lastPreview &&
+      fuzzyMatches(tab.lastPreview, query, { allowTypo: false, strictTightness: true })
+    ) {
+      return true
+    }
   }
   return false
 }
@@ -91,10 +96,10 @@ export function buildWorkspacesViewModel(
     }
   }
 
-  const queryLower = searchQuery.trim().toLowerCase()
+  const trimmedQuery = searchQuery.trim()
   const workspaceNameById = new Map(snapshot.workspaces.map((w) => [w.id, w.name]))
   const matched = snapshot.sessionGroups.filter((g) =>
-    matchesSearch(g, queryLower, workspaceNameById)
+    matchesSearch(g, trimmedQuery, workspaceNameById)
   )
 
   const activeGroups = matched.filter((g) => !g.archived)
@@ -128,8 +133,8 @@ export function buildWorkspacesViewModel(
       }
     })
     .filter((sec) => {
-      if (!queryLower) return true
-      return sec.groups.length > 0 || sec.workspace.name.toLowerCase().includes(queryLower)
+      if (!trimmedQuery) return true
+      return sec.groups.length > 0 || fuzzyMatches(sec.workspace.name, trimmedQuery)
     })
 
   const ungrouped = nonPinned

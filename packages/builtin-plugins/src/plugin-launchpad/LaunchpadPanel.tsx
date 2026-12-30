@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import {
   formatDisplayBadge,
+  fuzzyMatchScore,
   type DisplayMetrics,
   type LayoutMode,
   type OsAppInfo,
@@ -100,23 +101,34 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
 
   const indexedApps = useMemo(() => {
     const sorted = [...apps].sort((a, b) => collator.compare(a.name, b.name))
-    return sorted.map((app) => ({
-      app,
-      lowerName: app.name.toLowerCase(),
-      lowerPath: app.path.toLowerCase(),
-    }))
+    return sorted
   }, [apps, collator])
 
   const filteredApps = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q) return indexedApps.map((item) => item.app)
-    const out: OsAppInfo[] = []
-    for (const item of indexedApps) {
-      if (item.lowerName.includes(q) || item.lowerPath.includes(q)) {
-        out.push(item.app)
+    const q = query.trim()
+    if (!q) return indexedApps
+    const scored: Array<{ app: OsAppInfo; score: number; idx: number }> = []
+    for (let i = 0; i < indexedApps.length; i++) {
+      const app = indexedApps[i]
+      const nameScore = fuzzyMatchScore(app.name, q)
+      let score = nameScore
+      if (nameScore < 0 || nameScore > 15) {
+        const rawPathScore = fuzzyMatchScore(app.path, q, {
+          allowTypo: false,
+          strictTightness: true,
+        })
+        const pathScore = rawPathScore >= 0 ? rawPathScore + 15 : -1
+        score =
+          nameScore >= 0 && pathScore >= 0
+            ? Math.min(nameScore, pathScore)
+            : nameScore >= 0
+              ? nameScore
+              : pathScore
       }
+      if (score >= 0) scored.push({ app, score, idx: i })
     }
-    return out
+    scored.sort((a, b) => a.score - b.score || a.idx - b.idx)
+    return scored.map((item) => item.app)
   }, [indexedApps, query])
 
   const pageCount = Math.max(1, Math.ceil(filteredApps.length / LAUNCHPAD_APPS_PER_PAGE))

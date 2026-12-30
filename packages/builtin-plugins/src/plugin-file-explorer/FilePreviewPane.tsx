@@ -37,6 +37,9 @@ export interface FilePreviewPaneProps {
   onReveal: (targetPath: string) => void
   onCopyPath: (targetPath: string) => void
   onSendToAgent: (targetPath: string) => void
+  cutPathKeys?: ReadonlySet<string>
+  onEntryContextMenu?: (e: React.MouseEvent, entry: ExplorerEntry) => void
+  onBackgroundContextMenu?: (e: React.MouseEvent) => void
 }
 
 /** 极简安全 Markdown 渲染器（纯 React 节点，无 dangerouslySetInnerHTML） */
@@ -227,6 +230,9 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   onReveal,
   onCopyPath,
   onSendToAgent,
+  cutPathKeys,
+  onEntryContextMenu,
+  onBackgroundContextMenu,
 }) => {
   const { l, formatDateTime } = useI18n()
   const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null)
@@ -330,10 +336,13 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           truncated={activeChildListing?.truncated}
           totalCount={activeChildListing?.totalCount}
           showSize
+          cutPathKeys={cutPathKeys}
           emptyText={l('此文件夹为空', 'This folder is empty')}
           className="flex-1"
           onSelect={(entry) => onEnterChild(entry)}
           onOpen={(entry) => onEnterChild(entry)}
+          onEntryContextMenu={onEntryContextMenu}
+          onBackgroundContextMenu={onBackgroundContextMenu}
         />
         <div
           className="px-3 py-2 flex items-center justify-between gap-2 text-[11px] shrink-0"

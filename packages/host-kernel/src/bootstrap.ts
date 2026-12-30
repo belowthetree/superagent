@@ -69,7 +69,7 @@ import { DockActivityTracker, type DockActivityReason } from './services/dock-ac
 import { ChatToggleController } from './services/chat-toggle-controller'
 import { OverlayFocusController } from './services/overlay-focus-controller'
 import { TopbarFullscreenController } from './services/topbar-fullscreen-controller'
-import { WM_USER_APPBAR } from './services/os-win32-ffi'
+import { WM_USER_APPBAR, WM_WINDOWPOSCHANGING } from './services/os-win32-ffi'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
 import type { ParkedPreviousFocus } from './services/window-layout-manager'
 import type { HostRuntimeDeps } from './types'
@@ -164,6 +164,7 @@ interface DisplayShellBundle {
   pinDesktopTimer: NodeJS.Timeout | null
   enforceTopbarTimer: NodeJS.Timeout | null
   topbarSuppressedByFullscreen: boolean
+  desktopCanvasInteractive: boolean
 }
 
 interface DisplayShellSnapshot {
@@ -236,6 +237,8 @@ let pendingAgentSettingsTab: AgentSettingsTab | null = null
 let explorerWindow: BrowserWindow | null = null
 let explorerDisplayId: string | null = null
 let explorerCloseTimer: NodeJS.Timeout | null = null
+let explorerReadyTimer: NodeJS.Timeout | null = null
+let revealPendingExplorerWindow: (() => void) | null = null
 let explorerClosing = false
 let pendingExplorerOpenPath: string | null = null
 let prevFocusBeforeExplorer:
@@ -739,6 +742,32 @@ function pinAllDesktopsBottom(): void {
   }
 }
 
+function syncDesktopActivationPolicy(
+  bundle: DisplayShellBundle,
+  explicitDeckState?: DeckState | null
+): void {
+  const win = bundle.desktopWindow
+  if (!win || win.isDestroyed() || isSmokeTest) return
+  const osb = hostCtx?.get('osBridge')
+  if (!osb) return
+  const ds =
+    explicitDeckState !== undefined
+      ? explicitDeckState
+      : (hostCtx?.get('wm')?.getDeckState(bundle.displayId) ?? null)
+  const shouldNoActivate =
+    !panicActive &&
+    desktopLayerMode === 'bottom-lock' &&
+    !bundle.desktopCanvasInteractive &&
+    Boolean(ds?.active && ds.phase === 'deck')
+  osb.setWindowNoActivate(win, shouldNoActivate)
+}
+
+function syncAllDesktopActivationPolicies(): void {
+  for (const bundle of shellBundles.values()) {
+    syncDesktopActivationPolicy(bundle)
+  }
+}
+
 function applyDesktopLayerForBundle(bundle: DisplayShellBundle, display: DisplayMetrics): void {
   if (isSmokeTest || panicActive) return
   const osb = hostCtx?.get('osBridge')
@@ -751,6 +780,7 @@ function applyDesktopLayerForBundle(bundle: DisplayShellBundle, display: Display
   } else {
     osb.detachFromDesktop(win)
   }
+  syncDesktopActivationPolicy(bundle)
 }
 
 function createDesktopWindow(display: DisplayMetrics, bundle: DisplayShellBundle): BrowserWindow {
@@ -786,6 +816,19 @@ function createDesktopWindow(display: DisplayMetrics, bundle: DisplayShellBundle
   win.setMenuBarVisibility(false)
   win.setBounds({ x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h })
 
+  if (process.platform === 'win32' && typeof win.hookWindowMessage === 'function') {
+    try {
+      win.hookWindowMessage(WM_WINDOWPOSCHANGING, (_wParam, lParam) => {
+        if (isSmokeTest || panicActive || win.isDestroyed()) return
+        if (shellBundles.get(bundle.displayId) !== bundle) return
+        if (desktopLayerMode !== 'bottom-lock') return
+        hostCtx?.get('osBridge')?.clampWindowPosToBottom(lParam)
+      })
+    } catch {
+      // 忽略旧环境/模拟对象上的消息钩子失败
+    }
+  }
+
   // 将 Win32 SetWindowPos 延迟到 Chromium 同步 WndProc 之外执行，防止 uxtheme.dll 栈重入
   const keepBottom = () => {
     if (isSmokeTest || panicActive || win.isDestroyed()) return
@@ -800,6 +843,7 @@ function createDesktopWindow(display: DisplayMetrics, bundle: DisplayShellBundle
       if (win.isDestroyed() || shellBundles.get(bundle.displayId) !== bundle) return
       win.showInactive()
       keepBottom()
+      syncDesktopActivationPolicy(bundle)
     })
     win.on('focus', keepBottom)
     win.on('show', keepBottom)
@@ -1442,6 +1486,7 @@ function focusDesktopShellWindow(displayId: string, tier2PluginId?: string): boo
   for (const bundle of shellBundles.values()) {
     if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
       if (bundle === focusBundle) {
+        hostCtx?.get('osBridge')?.setWindowNoActivate(bundle.desktopWindow, false)
         bundle.desktopWindow.show()
         bundle.desktopWindow.focus()
         if (process.platform === 'win32' && osb) {
@@ -1892,6 +1937,7 @@ function syncAgentHomeForDeckState(
 ): void {
   const bundle = shellBundles.get(deckState.displayId)
   if (!bundle) return
+  syncDesktopActivationPolicy(bundle, deckState)
   if (deckState.displayId !== getPrimaryDisplayId() || deckState.hasHome === false) {
     if (bundle.agentHomeWindow) destroyAgentHomeWindow(bundle)
     return
@@ -2083,7 +2129,27 @@ function restoreFocusAfterExplorer(): void {
   }
 }
 
+function clearExplorerReadyHandshake(): void {
+  if (explorerReadyTimer) {
+    clearTimeout(explorerReadyTimer)
+    explorerReadyTimer = null
+  }
+  revealPendingExplorerWindow = null
+}
+
+function notifyExplorerReady(): boolean {
+  if (!explorerWindow || explorerWindow.isDestroyed() || explorerClosing || panicActive) {
+    return false
+  }
+  if (revealPendingExplorerWindow) {
+    revealPendingExplorerWindow()
+    return true
+  }
+  return explorerWindow.isVisible()
+}
+
 function destroyExplorerWindowNow(): void {
+  clearExplorerReadyHandshake()
   if (explorerCloseTimer) {
     clearTimeout(explorerCloseTimer)
     explorerCloseTimer = null
@@ -2165,15 +2231,17 @@ function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
-      backgroundThrottling: !isSmokeTest,
+      backgroundThrottling: false,
     },
   })
   win.setMenu(null)
   win.setMenuBarVisibility(false)
+  hostCtx?.get('osBridge')?.disableDwmTransitions(win)
   explorerWindow = win
 
   win.on('closed', () => {
     if (explorerWindow === win) {
+      clearExplorerReadyHandshake()
       if (explorerCloseTimer) {
         clearTimeout(explorerCloseTimer)
         explorerCloseTimer = null
@@ -2189,13 +2257,33 @@ function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
     }
   })
 
-  win.once('ready-to-show', () => {
-    if (win.isDestroyed() || explorerWindow !== win || explorerClosing || panicActive) return
-    hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
+  clearExplorerReadyHandshake()
+  let electronReady = false
+  let rendererReady = false
+  let revealed = false
+  const tryReveal = (force = false) => {
+    if (revealed || win.isDestroyed() || explorerWindow !== win || explorerClosing || panicActive) {
+      return
+    }
+    if (!force && (!electronReady || !rendererReady)) return
+    revealed = true
+    clearExplorerReadyHandshake()
     win.show()
     win.focus()
     if (!win.webContents.isDestroyed()) win.webContents.focus()
+    topbarFullscreenController.sync()
+  }
+  revealPendingExplorerWindow = () => {
+    rendererReady = true
+    tryReveal(false)
+  }
+  win.once('ready-to-show', () => {
+    electronReady = true
+    tryReveal(false)
   })
+  explorerReadyTimer = setTimeout(() => {
+    tryReveal(true)
+  }, 420)
 
   loadWindowUrl(win, 'explorer', { displayId: targetId })
   hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
@@ -2213,18 +2301,20 @@ function closeExplorerDeck(opts?: { immediate?: boolean; restoreFocus?: boolean 
     return
   }
   const shouldRestore = opts?.restoreFocus !== false
-  if (opts?.immediate) {
+  if (opts?.immediate || !explorerWindow.isVisible()) {
+    const wasVisible = explorerWindow.isVisible()
     destroyExplorerWindowNow()
     hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
       open: false,
       displayId: null,
     })
-    if (shouldRestore) restoreFocusAfterExplorer()
+    if (shouldRestore && wasVisible) restoreFocusAfterExplorer()
     else prevFocusBeforeExplorer = null
     topbarFullscreenController.sync()
     return
   }
   if (explorerClosing) return
+  clearExplorerReadyHandshake()
   explorerClosing = true
   lastOutsideDismissAt = Date.now()
   hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
@@ -2539,6 +2629,7 @@ function createShellForDisplay(display: DisplayMetrics): DisplayShellBundle {
     pinDesktopTimer: null,
     enforceTopbarTimer: null,
     topbarSuppressedByFullscreen: false,
+    desktopCanvasInteractive: false,
   }
   shellBundles.set(display.id, bundle)
   bundle.desktopWindow = createDesktopWindow(display, bundle)
@@ -3030,6 +3121,7 @@ function activatePanicHatch(): void {
     destroyAgentSettingsWindow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
+        osb?.setWindowNoActivate(bundle.desktopWindow, false)
         osb?.detachFromDesktop(bundle.desktopWindow)
         bundle.desktopWindow.hide()
       }
@@ -3234,6 +3326,7 @@ function exitPanicMode(): void {
       if (desktopLayerMode === 'bottom-lock') {
         pinDesktopBottom(bundle)
       }
+      syncDesktopActivationPolicy(bundle)
     }
   }
   hostCtx?.get('edgeDock')?.resumeFromPanic()
@@ -3365,6 +3458,7 @@ function createHostDeps(): HostRuntimeDeps {
     isSmokeTest,
     isLivenessTest,
     isPanicActive: () => panicActive,
+    getEffectiveLocale: () => getEffectiveLocale(),
     topbarHeight: TOPBAR_HEIGHT,
     hostVersion: DEFAULT_HOST_VERSION,
     sdkProtocolVersion: HOST_SDK_PROTOCOL_VERSION,
@@ -3422,6 +3516,7 @@ function createHostDeps(): HostRuntimeDeps {
     openExplorerDeck,
     closeExplorerDeck,
     toggleExplorerDeck,
+    notifyExplorerReady,
     isExplorerDeckOpen,
     isExplorerPluginEnabled: () => isShellPluginEnabled('plugin-file-explorer'),
     consumeExplorerPendingPath,
@@ -3728,6 +3823,7 @@ async function bootHostKernel(): Promise<Context> {
         captured = true
       }
     }
+    syncAllDesktopActivationPolicies()
     gateway.broadcast('os:desktop-layer-changed', status)
     return status
   }
@@ -3907,6 +4003,18 @@ async function bootHostKernel(): Promise<Context> {
     app.quit()
     return true
   })
+  gateway.expose(
+    'shell.setDesktopCanvasInteractive',
+    (displayId: string | undefined, interactive: boolean) => {
+      const targetId =
+        displayId && shellBundles.has(displayId) ? displayId : getPrimaryDisplayId()
+      const bundle = shellBundles.get(targetId)
+      if (!bundle) return false
+      bundle.desktopCanvasInteractive = Boolean(interactive)
+      syncDesktopActivationPolicy(bundle)
+      return true
+    }
+  )
 
   // 在 Cordis fiber 内注册全局快捷键，以便重启时干净注销。
   // 在启用 sa-key-hook.exe 的 Windows 上，Alt+Space 和单按 Win 由 WH_KEYBOARD_LL 拦截。

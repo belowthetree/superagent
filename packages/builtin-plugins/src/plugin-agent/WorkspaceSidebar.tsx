@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import {
   DEFAULT_SEARCH_ROUTER_ID,
+  fuzzyMatches,
   type AgentSessionMeta,
   type AgentStatusSummary,
   type AgentWorkspace,
@@ -269,23 +270,23 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
 
   const filteredSessions = useMemo(() => {
     const workerReps = sidebarGrouped.activeItems.map((it) => it.representative)
-    const q = search.trim().toLowerCase()
+    const q = search.trim()
     if (!q) return workerReps
     return workerReps.filter((s) => {
       const item = sidebarItemByRepId.get(s.id)
       const wsName = s.workspaceId ? wsById.get(s.workspaceId)?.name ?? '' : ''
-      const titleText = (item?.title ?? s.groupTitle ?? s.title).toLowerCase()
+      const titleText = item?.title ?? s.groupTitle ?? s.title
       const anyTabMatch = item?.activeTabs.some(
         (t) =>
-          (t.tabLabel ?? '').toLowerCase().includes(q) ||
-          (t.firstUserPrompt ?? '').toLowerCase().includes(q) ||
-          (t.lastPreview ?? '').toLowerCase().includes(q)
+          fuzzyMatches(t.tabLabel ?? '', q) ||
+          fuzzyMatches(t.firstUserPrompt ?? '', q) ||
+          fuzzyMatches(t.lastPreview ?? '', q, { allowTypo: false, strictTightness: true })
       )
       return (
-        titleText.includes(q) ||
+        fuzzyMatches(titleText, q) ||
         Boolean(anyTabMatch) ||
-        (s.lastPreview ?? '').toLowerCase().includes(q) ||
-        wsName.toLowerCase().includes(q)
+        fuzzyMatches(s.lastPreview ?? '', q, { allowTypo: false, strictTightness: true }) ||
+        fuzzyMatches(wsName, q)
       )
     })
   }, [sidebarGrouped.activeItems, sidebarItemByRepId, search, wsById])
@@ -298,17 +299,17 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     const allArchived = [...archivedRouters, ...archivedWorkerReps].sort(
       (a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt)
     )
-    const q = search.trim().toLowerCase()
+    const q = search.trim()
     if (!q) return allArchived
     return allArchived.filter((s) => {
       const wsName = s.workspaceId ? wsById.get(s.workspaceId)?.name ?? '' : ''
       const routerText = s.sessionKind === 'router' ? l('路由', 'router') : ''
-      const titleText = (s.groupTitle ?? s.title).toLowerCase()
+      const titleText = s.groupTitle ?? s.title
       return (
-        titleText.includes(q) ||
-        (s.lastPreview ?? '').toLowerCase().includes(q) ||
-        wsName.toLowerCase().includes(q) ||
-        routerText.toLowerCase().includes(q)
+        fuzzyMatches(titleText, q) ||
+        fuzzyMatches(s.lastPreview ?? '', q, { allowTypo: false, strictTightness: true }) ||
+        fuzzyMatches(wsName, q) ||
+        fuzzyMatches(routerText, q)
       )
     })
   }, [sessions, sidebarGrouped.archivedItems, search, wsById, l])

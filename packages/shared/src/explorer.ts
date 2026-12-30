@@ -1,3 +1,5 @@
+import { fuzzyMatchScore } from './fuzzy-match'
+
 export type ExplorerDriveType = 'fixed' | 'removable' | 'network' | 'cdrom' | 'ram' | 'unknown'
 
 export interface ExplorerDriveInfo {
@@ -617,14 +619,9 @@ export function sortAndFilterExplorerEntries(
     showHidden: boolean
   }
 ): ExplorerEntry[] {
-  const q = opts.filterQuery.trim().toLowerCase()
-  const out = entries.filter((e) => {
-    if (!opts.showHidden && e.isHidden) return false
-    if (q && !e.name.toLowerCase().includes(q)) return false
-    return true
-  })
+  const q = opts.filterQuery.trim()
   const sign = opts.sortDir === 'asc' ? 1 : -1
-  out.sort((a, b) => {
+  const compareBase = (a: ExplorerEntry, b: ExplorerEntry): number => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
     if (opts.sortBy === 'size') {
       return (a.size - b.size) * sign || explorerCollator.compare(a.name, b.name)
@@ -633,8 +630,25 @@ export function sortAndFilterExplorerEntries(
       return (a.mtimeMs - b.mtimeMs) * sign || explorerCollator.compare(a.name, b.name)
     }
     return explorerCollator.compare(a.name, b.name) * sign
-  })
-  return out
+  }
+  if (!q) {
+    const out = entries.filter((e) => opts.showHidden || !e.isHidden)
+    out.sort(compareBase)
+    return out
+  }
+  const scored: Array<{ entry: ExplorerEntry; score: number }> = []
+  for (const e of entries) {
+    if (!opts.showHidden && e.isHidden) continue
+    const score = fuzzyMatchScore(e.name, q)
+    if (score >= 0) scored.push({ entry: e, score })
+  }
+  const useRelevanceFirst = opts.sortBy === 'name' && opts.sortDir === 'asc'
+  if (useRelevanceFirst) {
+    scored.sort((a, b) => a.score - b.score || compareBase(a.entry, b.entry))
+  } else {
+    scored.sort((a, b) => compareBase(a.entry, b.entry) || a.score - b.score)
+  }
+  return scored.map((item) => item.entry)
 }
 
 export function resolveVisibleSelectedEntry(

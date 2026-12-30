@@ -77,9 +77,9 @@ const LazySnapPreviewOverlay = React.lazy(
 const LazyFocusBorderOverlay = React.lazy(
   () => import('@superagent/builtin-plugins/client/focus-border')
 )
-const LazyFileExplorerWindow = React.lazy(
-  () => import('@superagent/builtin-plugins/client/file-explorer')
-)
+const loadFileExplorerWindowModule = () =>
+  import('@superagent/builtin-plugins/client/file-explorer')
+const LazyFileExplorerWindow = React.lazy(loadFileExplorerWindowModule)
 const LazyAgentPanel = React.lazy(() => import('@superagent/builtin-plugins/client/agent-panel'))
 const LazyAgentHomeShell = React.lazy(() => import('@superagent/builtin-plugins/client/agent-home'))
 const LazyAgentSettingsPanel = React.lazy(
@@ -600,6 +600,18 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     bundleImportPresence.mounted ||
     overlayOpen
   const myDisplayId = currentDisplay?.id ?? hashParams.displayId ?? null
+  const desktopCanvasInteractive =
+    store.editMode ||
+    healthPresence.mounted ||
+    permissionPresence.mounted ||
+    bundleImportPresence.mounted
+
+  useEffect(() => {
+    void rpc
+      .invoke('shell.setDesktopCanvasInteractive', myDisplayId ?? undefined, desktopCanvasInteractive)
+      .catch(() => undefined)
+  }, [rpc, myDisplayId, desktopCanvasInteractive])
+
   const primaryDisplayId = displays.find((d) => d.isPrimary)?.id ?? displays[0]?.id ?? null
   const resolvedActiveDockDisplayId =
     activeDockDisplayId === undefined ? primaryDisplayId : activeDockDisplayId
@@ -1909,40 +1921,56 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
  * 因此文件浏览器的极简扁平外观会随主题（浅色 / 深色）自动切换。
  */
 const ExplorerApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
-  useAppearanceSync(rpc)
-  const [themeReady, setThemeReady] = useState(false)
+  const [ready, setReady] = useState(false)
 
   useEffect(() => {
     let settled = false
     const settle = () => {
       if (settled) return
       settled = true
-      setThemeReady(true)
+      setReady(true)
     }
-    // 兜底：主题读取异常或超时也照常渲染，避免文件牌堆永久空白。
+    // 兜底：主题/外观读取或 chunk 预热异常、超时也照常渲染，避免文件牌堆永久空白。
     const timer = window.setTimeout(settle, 400)
-    void rpc
-      .invoke<{ theme?: ThemeTokens }>('scene.load')
-      .then((s) => {
-        if (s?.theme) applyThemeToDocument(s.theme, { animate: false })
-      })
-      .catch(() => undefined)
-      .finally(settle)
+    void Promise.all([
+      loadFileExplorerWindowModule().catch(() => undefined),
+      rpc
+        .invoke<{ theme?: ThemeTokens }>('scene.load')
+        .then((s) => {
+          if (s?.theme) applyThemeToDocument(s.theme, { animate: false })
+        })
+        .catch(() => undefined),
+      rpc
+        .invoke<AppearanceState>('shell.getAppearance')
+        .then((st) => {
+          if (st) applyAppearanceToDocument(st)
+        })
+        .catch(() => undefined),
+    ]).finally(settle)
 
-    const unsub = rpc.on<ThemeTokens>('theme:changed', (t) => {
-      if (t) applyThemeToDocument(t)
-    })
+    const unsubs = [
+      rpc.on<ThemeTokens>('theme:changed', (t) => {
+        if (t) applyThemeToDocument(t)
+      }),
+      rpc.on<AppearanceState>('appearance:changed', (st) => {
+        if (st) applyAppearanceToDocument(st)
+      }),
+    ]
     return () => {
       window.clearTimeout(timer)
-      unsub()
+      for (const u of unsubs) u()
     }
   }, [rpc])
 
-  // 主题就绪前不渲染，避免深色主题下首帧闪白。
-  return themeReady ? (
+  const handleReady = useCallback(() => {
+    void rpc.invoke('explorer.notifyReady').catch(() => undefined)
+  }, [rpc])
+
+  // 主题、外观与懒加载分包就绪前不渲染，避免深色主题下首帧闪白或序列化等待。
+  return ready ? (
     <LazyChunkErrorBoundary>
       <Suspense fallback={null}>
-        <LazyFileExplorerWindow rpc={rpc} />
+        <LazyFileExplorerWindow rpc={rpc} deferUntilInitialized onReady={handleReady} />
       </Suspense>
     </LazyChunkErrorBoundary>
   ) : null

@@ -38,6 +38,7 @@ export interface DriveTreePaneProps {
   onSelectPath: (dirPath: string, moveFocusToCurrent: boolean) => void
   onResizeWidth: (nextWidth: number) => void
   onResizeCommit?: (finalWidth: number) => void
+  onPathContextMenu?: (e: React.MouseEvent, dirPath: string) => void
 }
 
 function driveIcon(drive: ExplorerDriveInfo) {
@@ -65,6 +66,7 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
   onSelectPath,
   onResizeWidth,
   onResizeCommit,
+  onPathContextMenu,
 }) => {
   const { l } = useI18n()
   const [cursorKey, setCursorKey] = useState<string | null>(null)
@@ -259,6 +261,13 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
                     onSelectPath(node.path, false)
                   }}
                   onDoubleClick={() => onSelectPath(node.path, true)}
+                  onContextMenu={(e) => {
+                    if (!onPathContextMenu) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    onFocusPane()
+                    onPathContextMenu(e, node.path)
+                  }}
                   className="sa-explorer-tree-item"
                   data-selected={isSelected}
                   data-current={isCurrent}
@@ -315,6 +324,13 @@ export const DriveTreePane: React.FC<DriveTreePaneProps> = ({
                   onSelectPath(node.path, false)
                 }}
                 onDoubleClick={() => onSelectPath(node.path, true)}
+                onContextMenu={(e) => {
+                  if (!onPathContextMenu) return
+                  e.preventDefault()
+                  e.stopPropagation()
+                  onFocusPane()
+                  onPathContextMenu(e, node.path)
+                }}
                 className="sa-explorer-tree-item"
                 data-selected={isSelected}
                 data-current={isCurrent}

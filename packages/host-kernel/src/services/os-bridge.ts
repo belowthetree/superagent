@@ -27,6 +27,7 @@ import type { WindowRuleTargetInfo } from './window-layout-manager'
 import {
   computeAspectFitRectPx,
   findDisplayForRectPx,
+  fuzzyMatchScore,
   toWorkerWLocalRectPx,
 } from '@superagent/shared'
 import {
@@ -48,6 +49,7 @@ import {
   DWMWA_BORDER_COLOR,
   DWMWA_COLOR_DEFAULT,
   DWMWA_EXTENDED_FRAME_BOUNDS,
+  DWMWA_TRANSITIONS_FORCEDISABLED,
   DWMWA_WINDOW_CORNER_PREFERENCE,
   DWMWCP_ROUND,
   GA_ROOTOWNER,
@@ -277,6 +279,32 @@ interface AppBarEntry {
   heightDip: number
   rectPx: SimpleRect
   inEnforce: boolean
+}
+
+export function clampWindowPosLParamToBottom(
+  lParam: Buffer | null | undefined,
+  w32:
+    | Pick<Win32Bindings, 'koffi' | 'windowPosInsertAfterOffset' | 'windowPosFlagsOffset'>
+    | null
+    | undefined
+): boolean {
+  if (!w32?.koffi || !Buffer.isBuffer(lParam) || lParam.length < 4) return false
+  const insertAfterOffset = w32.windowPosInsertAfterOffset
+  const flagsOffset = w32.windowPosFlagsOffset
+  if (typeof insertAfterOffset !== 'number' || typeof flagsOffset !== 'number') return false
+  try {
+    const addr =
+      lParam.length >= 8 ? lParam.readBigUInt64LE(0) : BigInt(lParam.readUInt32LE(0))
+    if (addr === 0n) return false
+    const flags = Number(w32.koffi.decode(addr, flagsOffset, 'uint32')) >>> 0
+    if ((flags & SWP_NOZORDER) !== 0) return false
+    const curInsertAfter = BigInt(w32.koffi.decode(addr, insertAfterOffset, 'intptr_t'))
+    if (curInsertAfter === BigInt(HWND_BOTTOM)) return false
+    w32.koffi.encode(addr, insertAfterOffset, 'intptr_t', HWND_BOTTOM)
+    return true
+  } catch {
+    return false
+  }
 }
 
 export class OSBridgeService extends Service {
@@ -2524,6 +2552,32 @@ export class OSBridgeService extends Service {
     return this.getDesktopAttachStatus()
   }
 
+  clampWindowPosToBottom(lParam: Buffer | null | undefined): boolean {
+    if (process.platform !== 'win32') return false
+    const w32 = this.loadWin32ForMutation()
+    return clampWindowPosLParamToBottom(lParam, w32)
+  }
+
+  setWindowNoActivate(win: Electron.BrowserWindow, noActivate: boolean): boolean {
+    if (process.platform !== 'win32') return false
+    const w32 = this.loadWin32ForMutation()
+    if (!w32?.GetWindowLongPtrW || !w32?.SetWindowLongPtrW) return false
+    try {
+      const hwnd = this.readHwnd(win)
+      if (hwnd === 0n) return false
+      const curEx = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+      const flag = BigInt(WS_EX_NOACTIVATE)
+      const hasFlag = (curEx & flag) !== 0n
+      if (hasFlag === noActivate) return true
+      const rawNext = noActivate ? curEx | flag : curEx & ~flag
+      const signedNext = BigInt.asIntN(64, rawNext)
+      w32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, signedNext)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private classifyWindow(
     w32: Win32Bindings,
     pid: number | undefined,
@@ -2908,6 +2962,17 @@ export class OSBridgeService extends Service {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
       )
+    } catch {
+      return false
+    }
+  }
+
+  disableDwmTransitions(win: Electron.BrowserWindow): boolean {
+    const w32 = this.loadWin32ForMutation()
+    if (!w32?.DwmSetWindowAttribute || win.isDestroyed()) return false
+    try {
+      const hwnd = this.readHwnd(win)
+      return w32.DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, [1], 4) === 0
     } catch {
       return false
     }
@@ -4790,7 +4855,7 @@ export class OSBridgeService extends Service {
   }
 
   async searchFiles(query: string, limit = 10): Promise<OsFileInfo[]> {
-    const q = query.trim().toLowerCase()
+    const q = query.trim()
     if (!q) return []
 
     const maxItems = Math.max(1, Math.min(30, limit))
@@ -4832,13 +4897,21 @@ export class OSBridgeService extends Service {
 
     const scored: Array<{ file: OsFileInfo; score: number }> = []
     for (const file of this.fileCache.files) {
-      const nameLower = file.name.toLowerCase()
-      const pathLower = file.path.toLowerCase()
-      let score = -1
-      if (nameLower === q) score = 0
-      else if (nameLower.startsWith(q)) score = 1
-      else if (nameLower.includes(q)) score = 2
-      else if (pathLower.includes(q)) score = 3
+      const nameScore = fuzzyMatchScore(file.name, q)
+      let score = nameScore
+      if (nameScore < 0 || nameScore > 15) {
+        const rawPathScore = fuzzyMatchScore(file.path, q, {
+          allowTypo: false,
+          strictTightness: true,
+        })
+        const pathScore = rawPathScore >= 0 ? rawPathScore + 15 : -1
+        score =
+          nameScore >= 0 && pathScore >= 0
+            ? Math.min(nameScore, pathScore)
+            : nameScore >= 0
+              ? nameScore
+              : pathScore
+      }
       if (score >= 0) scored.push({ file, score })
     }
 
