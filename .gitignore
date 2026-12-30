@@ -3,3 +3,4 @@ out
 dist
 *.tmp
 userdata/
+packages/mobile-app/android/app/src/main/assets/public/

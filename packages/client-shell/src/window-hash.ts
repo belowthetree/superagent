@@ -32,7 +32,8 @@ export function parseWindowHashParams(
     rawTab === 'agents' ||
     rawTab === 'policy' ||
     rawTab === 'usage' ||
-    rawTab === 'deck'
+    rawTab === 'deck' ||
+    rawTab === 'remote'
       ? rawTab
       : undefined
   return { displayId, topbarMode, pluginId, tab }

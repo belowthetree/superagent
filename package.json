@@ -9,8 +9,12 @@
     "dev": "pnpm build:shared-runtime && pnpm build:native-hook && electron-vite dev",
     "build:shared-runtime": "node scripts/build-shared-runtime.mjs",
     "build:native-hook": "node scripts/build-native-hook.mjs",
-    "build": "pnpm build:shared-runtime && pnpm build:native-hook && electron-vite build",
-    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "build:mobile": "pnpm --filter @superagent/mobile-app build",
+    "build:apk:arm64": "node scripts/build-apk.mjs arm64",
+    "build:apk": "node scripts/build-apk.mjs universal",
+    "build:apk:debug": "node scripts/build-apk.mjs debug",
+    "build": "pnpm build:shared-runtime && pnpm build:native-hook && electron-vite build && pnpm build:mobile",
+    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit && tsc -p packages/mobile-app/tsconfig.json --noEmit",
     "test": "vitest run",
     "smoke": "node scripts/run-smoke.mjs",
     "pack:plugin": "node scripts/superagent-pack.mjs",
@@ -38,12 +42,14 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.4.0",
     "electron": "^45.8.2",
     "electron-vite": "^6.0.0",
     "tailwindcss": "^4.3.5",
     "typescript": "~5.9.3",
     "vite": "^8.4.5",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "ws": "^8.23.4"
   }
 }

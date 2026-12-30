@@ -52,6 +52,7 @@ import type {
   ExternalMcpServerStatus,
   ExternalMcpTokenMeta,
   FocusBorderState,
+  GetRemainingQuotasOptions,
   HyprDirection,
   LayoutMode,
   LlmChatStreamRequest,
@@ -71,6 +72,14 @@ import type {
   PluginRect,
   ProviderModelsResponse,
   RecoverySnapshot,
+  RemainingQuotasSnapshot,
+  RemoteAdvertisedEndpoint,
+  RemoteBridgeConfig,
+  RemoteBridgeStatus,
+  RemoteDeviceSummary,
+  RemotePairingInviteSummary,
+  RemotePermission,
+  RemotePermissionPreset,
   ReplaceAgentTabResult,
   RestoreAgentTabResult,
   RouterAgentConfig,
@@ -311,6 +320,7 @@ export interface AgentServiceContract {
   }>
   compactSession(sessionId: string): Promise<{ ok: boolean; summarizedCount: number; message?: string }>
   getUsageOverview(): Promise<UsageOverviewSnapshot>
+  getRemainingQuotas?(opts?: GetRemainingQuotasOptions): Promise<RemainingQuotasSnapshot>
   getSessionUsage(sessionId: string): Promise<SessionUsageSummary | null>
   resetUsage(scope?: 'all' | { sessionId: string } | { providerKey: string }): Promise<UsageOverviewSnapshot>
   getExternalMcpStatus(): ExternalMcpServerStatus
@@ -913,6 +923,27 @@ export interface AgentRouterServiceContract {
   emergencyStop(): Promise<void>
 }
 
+export interface RemoteBridgeServiceContract {
+  getConfig(): Promise<RemoteBridgeConfig>
+  getStatus(): Promise<RemoteBridgeStatus>
+  updateConfig(patch: Partial<RemoteBridgeConfig>): Promise<RemoteBridgeStatus>
+  createPairingInvite(input?: {
+    preset?: RemotePermissionPreset
+    permissions?: RemotePermission[]
+    ttlSec?: number
+  }): Promise<RemotePairingInviteSummary>
+  cancelPairingInvite(inviteId: string): boolean
+  listDevices(): Promise<RemoteDeviceSummary[]>
+  updateDevicePermissions(
+    deviceId: string,
+    permissions: RemotePermission[]
+  ): Promise<RemoteDeviceSummary | null>
+  revokeDevice(deviceId: string): Promise<boolean>
+  rotateRelayRoute(): Promise<RemoteBridgeStatus>
+  listAdvertisedEndpoints(): RemoteAdvertisedEndpoint[]
+  emergencyStop(): Promise<void>
+}
+
 export const HOST_RUNTIME_DEPS_SERVICE = 'hostDeps'
 
 declare module '@deepseek-ai/cordis' {
@@ -930,6 +961,7 @@ declare module '@deepseek-ai/cordis' {
     llm: LlmServiceContract
     agent: AgentServiceContract
     agentRouter: AgentRouterServiceContract
+    remoteBridge: RemoteBridgeServiceContract
     wm: WindowManagerServiceContract
     switcher: WindowSwitcherServiceContract
     explorer: FileExplorerServiceContract
@@ -954,6 +986,8 @@ declare module '@deepseek-ai/cordis' {
     'router:progress-updated': (event: RouterProgressUpdatedEvent) => void
     'router:hooks-updated': (event: RouterHooksUpdatedEvent) => void
     'notifications:state': (state: NotificationCenterState) => void
+    'remoteBridge:status': (status: RemoteBridgeStatus) => void
+    'remoteBridge:devices-updated': (devices: RemoteDeviceSummary[]) => void
   }
 }
 

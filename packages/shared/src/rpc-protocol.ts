@@ -4,6 +4,7 @@ import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
 import type { AgentConfig, ReasoningOptionItem } from './agent'
+import type { RemoteBridgeConfig } from './remote'
 import type { EdgeDockPluginState } from './edge-dock'
 import type {
   RouterStatusSummary,
@@ -705,6 +706,7 @@ export interface DeskBundleConfig {
   monitors?: Partial<MonitorsConfig>
   appearance?: Partial<AppearanceConfig>
   agent?: Partial<AgentConfig>
+  remoteBridge?: Partial<RemoteBridgeConfig>
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown> }>
 }
 
@@ -723,6 +725,7 @@ export interface DeskPatchConfig {
   monitors?: Partial<MonitorsConfig>
   appearance?: Partial<AppearanceConfig>
   agent?: Partial<AgentConfig>
+  remoteBridge?: Partial<RemoteBridgeConfig>
   plugins?: Record<string, { enabled?: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }
 
@@ -742,5 +745,6 @@ export interface MergedDeskConfig {
   monitors: MonitorsConfig
   appearance: AppearanceConfig
   agent: AgentConfig
+  remoteBridge: RemoteBridgeConfig
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }

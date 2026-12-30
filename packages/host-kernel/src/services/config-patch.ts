@@ -7,6 +7,7 @@ import {
   DEFAULT_AGENT_CONFIG,
   DEFAULT_DWINDLE_CONFIG,
   DEFAULT_MONITORS_CONFIG,
+  DEFAULT_REMOTE_BRIDGE_CONFIG,
   DEFAULT_SCENE_GRAPH,
   SceneGraphSchema,
   isValidPluginId,
@@ -19,6 +20,7 @@ import {
   type MergedDeskConfig,
   type MonitorsConfig,
   type PluginPermission,
+  type RemoteBridgeConfig,
   type SceneGraph,
 } from '@superagent/shared'
 import '../types'
@@ -341,6 +343,14 @@ export class ConfigPatchService extends Service {
       (patch.agent ?? {}) as Record<string, unknown>
     ) as unknown as AgentConfig
 
+    const remoteBridge = deepMerge(
+      deepMerge(
+        structuredClone(DEFAULT_REMOTE_BRIDGE_CONFIG) as unknown as Record<string, unknown>,
+        (bundle.remoteBridge ?? {}) as Record<string, unknown>
+      ),
+      (patch.remoteBridge ?? {}) as Record<string, unknown>
+    ) as unknown as RemoteBridgeConfig
+
     const legacyOpenCode = agent.externalRuntimes?.['opencode-acp']
     if (legacyOpenCode && isLegacyOpenCodeAcpEntry(legacyOpenCode) && agent.externalRuntimes?.opencode) {
       const patchOpencode = (patch.agent?.externalRuntimes as Record<string, unknown> | undefined)?.opencode
@@ -409,6 +419,7 @@ export class ConfigPatchService extends Service {
         ...(patch.appearance ?? {}),
       }),
       agent,
+      remoteBridge,
       plugins: pluginsMerged,
     }
     if (this.bundleCache && this.patchCache) {

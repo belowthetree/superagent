@@ -3,6 +3,7 @@ import '@superagent/host-kernel'
 import { LlmRouterService } from './plugin-llm-router'
 import { AgentService } from './plugin-agent/host'
 import { AgentRouterService } from './plugin-agent/router/service'
+import { RemoteBridgeService } from './plugin-remote-bridge/service'
 import { WindowManagerService } from './plugin-window-manager/host'
 import { WindowSwitcherService } from './plugin-window-switcher/host'
 import { FileExplorerService } from './plugin-file-explorer/host'
@@ -36,6 +37,7 @@ export * from './plugin-agent/external-runtimes'
 export * from './plugin-agent/acp-runtime'
 export * from './plugin-agent/codex-runtime'
 export * from './plugin-agent/provider-discovery-cache'
+export * from './plugin-remote-bridge'
 export * from './plugin-window-manager/host'
 export * from './plugin-window-switcher/host'
 export * from './plugin-file-explorer/host'
@@ -62,6 +64,9 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
     // 路由 Agent 编排层：ctx.agentRouter（依赖 ctx.agent）
     const agentRouter = new AgentRouterService(ctx)
     void agentRouter
+    // 移动端远程连接网桥：ctx.remoteBridge（默认关闭，用户主动启用）
+    const remoteBridge = new RemoteBridgeService(ctx)
+    void remoteBridge
   }
 
   // 窗口管理器插件：ctx.wm（依赖 ctx.osBridge）

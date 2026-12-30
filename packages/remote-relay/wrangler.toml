@@ -1,0 +1,17 @@
+name = "superagent-remote-relay"
+main = "src/cloudflare-worker.ts"
+compatibility_date = "2025-05-01"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "RelayDurableObject"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["RelayDurableObject"]
+
+[vars]
+RELAY_MAX_CLIENTS_PER_ROUTE = "16"
+
+# Optional secret (set via `wrangler secret put RELAY_JOIN_TOKEN`):
+# RELAY_JOIN_TOKEN

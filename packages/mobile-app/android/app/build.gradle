@@ -1,0 +1,96 @@
+import groovy.json.JsonSlurper
+
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+def rootPkgFile = file('../../../package.json')
+def rootPkg = new JsonSlurper().parse(rootPkgFile)
+def appSemver = (rootPkg.version ?: '0.8.0').toString()
+def cleanSemver = appSemver.replaceFirst(/^v/, '').split('-')[0].split('\\+')[0]
+def verParts = cleanSemver.tokenize('.')
+def verMajor = (verParts.size() > 0 ? verParts[0] : '0') as int
+def verMinor = (verParts.size() > 1 ? verParts[1] : '0') as int
+def verPatch = (verParts.size() > 2 ? verParts[2] : '0') as int
+def deterministicVersionCode = verMajor * 1_000_000 + verMinor * 1_000 + verPatch
+
+def abiProp = project.findProperty('superagentAbi')?.toString()?.trim()
+def keystorePath = System.getenv('SUPERAGENT_KEYSTORE_PATH')
+def hasReleaseSigning = keystorePath != null && !keystorePath.isEmpty() && file(keystorePath).exists()
+def requireReleaseSigning = 'true'.equalsIgnoreCase((System.getenv('SUPERAGENT_REQUIRE_RELEASE_SIGNING') ?: '').trim())
+
+if (requireReleaseSigning && !hasReleaseSigning) {
+    throw new GradleException('SUPERAGENT_REQUIRE_RELEASE_SIGNING=true requires valid release keystore environment variables.')
+}
+
+android {
+    namespace 'com.superagent.mobile'
+    compileSdk rootProject.ext.compileSdkVersion
+
+    defaultConfig {
+        applicationId 'com.superagent.mobile'
+        minSdk rootProject.ext.minSdkVersion
+        targetSdk rootProject.ext.targetSdkVersion
+        versionCode deterministicVersionCode
+        versionName appSemver
+        resValue 'string', 'app_name', 'superagent'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+
+        if (abiProp) {
+            ndk {
+                abiFilters abiProp.split(',').collect { it.trim() }.findAll { !it.isEmpty() }
+            }
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(keystorePath)
+                storePassword System.getenv('SUPERAGENT_KEYSTORE_PASSWORD') ?: ''
+                keyAlias System.getenv('SUPERAGENT_KEY_ALIAS') ?: ''
+                keyPassword System.getenv('SUPERAGENT_KEY_PASSWORD') ?: ''
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+            resValue 'string', 'app_name', 'superagent Debug'
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            } else {
+                logger.lifecycle('[superagent] No release keystore provided; falling back to debug signingConfig so local APK is installable.')
+                signingConfig signingConfigs.debug
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+
+    kotlinOptions {
+        jvmTarget = '21'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-ktx:$androidxCoreVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    implementation project(':capacitor-cordova-android-plugins')
+    // Zero Google FCM / GMS dependencies for domestic Android direct APK installs.
+}
+
+apply from: 'capacitor.build.gradle'

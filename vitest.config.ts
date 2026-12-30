@@ -28,6 +28,34 @@ export default defineConfig({
         replacement: path.resolve(__dirname, 'packages/host-kernel/src/index.ts'),
       },
       {
+        find: /^@superagent\/remote-protocol\/(.+)$/,
+        replacement: path.resolve(__dirname, 'packages/remote-protocol/src/$1.ts'),
+      },
+      {
+        find: '@superagent/remote-protocol',
+        replacement: path.resolve(__dirname, 'packages/remote-protocol/src/index.ts'),
+      },
+      {
+        find: /^@superagent\/remote-relay\/(.+)$/,
+        replacement: path.resolve(__dirname, 'packages/remote-relay/src/$1.ts'),
+      },
+      {
+        find: '@superagent/remote-relay',
+        replacement: path.resolve(__dirname, 'packages/remote-relay/src/index.ts'),
+      },
+      {
+        find: /^@superagent\/remote-client\/(.+)$/,
+        replacement: path.resolve(__dirname, 'packages/remote-client/src/$1.ts'),
+      },
+      {
+        find: '@superagent/remote-client',
+        replacement: path.resolve(__dirname, 'packages/remote-client/src/index.ts'),
+      },
+      {
+        find: /^@superagent\/agent-core\/(.+)$/,
+        replacement: path.resolve(__dirname, 'packages/builtin-plugins/src/plugin-agent/$1.ts'),
+      },
+      {
         find: /^@superagent\/shared\/(.+)$/,
         replacement: path.resolve(__dirname, 'packages/shared/src/$1.ts'),
       },

@@ -1328,6 +1328,7 @@ export type AgentSettingsTab =
   | 'policy'
   | 'usage'
   | 'deck'
+  | 'remote'
 
 export interface AgentOverlayContext {
   targetPluginId?: string

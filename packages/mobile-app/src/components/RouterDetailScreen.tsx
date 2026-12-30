@@ -1,0 +1,579 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Activity,
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  ChevronRight,
+  FolderOpen,
+  GitBranch,
+  Loader2,
+  MessageSquare,
+  RefreshCw,
+  Send,
+  Webhook,
+  Zap,
+} from 'lucide-react'
+import type { RemoteDirectorySnapshot } from '@superagent/remote-protocol'
+import type {
+  RouterViewerDetail,
+  TriggerDetailBlock,
+  TriggerProgressItem,
+} from '@superagent/shared'
+import {
+  buildFailureAnalysisPrompt,
+  buildRouterSessionsViewModel,
+  findRouterEntry,
+  partitionProgressItems,
+} from '../lib/router-view-model'
+import { formatRelativeTimestamp } from '../lib/workspace-view-model'
+
+type DetailTab = 'sessions' | 'progress' | 'hooks' | 'triggers'
+
+export interface RouterDetailScreenProps {
+  routerId: string
+  snapshot: RemoteDirectorySnapshot | null
+  invoke: <T = unknown>(method: string, params?: unknown) => Promise<T>
+  onBack: () => void
+  onOpenSession: (sessionId: string) => void
+  onSendToRouter: (routerId: string, prompt: string) => Promise<void>
+}
+
+export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
+  routerId,
+  snapshot,
+  invoke,
+  onBack,
+  onOpenSession,
+  onSendToRouter,
+}) => {
+  const [tab, setTab] = useState<DetailTab>('sessions')
+  const [detail, setDetail] = useState<RouterViewerDetail | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [lazyDetails, setLazyDetails] = useState<Record<string, TriggerDetailBlock[]>>({})
+  const [loadingItemId, setLoadingItemId] = useState<string | null>(null)
+  const [probeMsg, setProbeMsg] = useState<Record<string, string>>({})
+  const [error, setError] = useState<string | null>(null)
+
+  const entry = useMemo(() => findRouterEntry(snapshot, routerId), [snapshot, routerId])
+  const sessionsVm = useMemo(
+    () => (entry && snapshot ? buildRouterSessionsViewModel(entry, snapshot.workspaces) : null),
+    [entry, snapshot]
+  )
+
+  const refreshDetail = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const res = await invoke<RouterViewerDetail | null>('router.getViewerDetail', { routerId })
+      setDetail(res)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
+    }
+  }, [invoke, routerId])
+
+  useEffect(() => {
+    void refreshDetail()
+    void invoke('router.setViewerActive', { active: true, routerId }).catch(() => undefined)
+    return () => {
+      void invoke('router.setViewerActive', { active: false, routerId }).catch(() => undefined)
+    }
+  }, [invoke, routerId, refreshDetail])
+
+  const loadLazyItem = async (triggerId: string, item: TriggerProgressItem) => {
+    const key = `${triggerId}:${item.id}`
+    if (lazyDetails[key]) return
+    setLoadingItemId(key)
+    try {
+      const blocks = await invoke<TriggerDetailBlock[] | null>('router.fetchTriggerItemDetail', {
+        triggerId,
+        itemId: item.id,
+      })
+      if (blocks) {
+        setLazyDetails((prev) => ({ ...prev, [key]: blocks }))
+      }
+    } finally {
+      setLoadingItemId(null)
+    }
+  }
+
+  const renderBlocks = (blocks: readonly TriggerDetailBlock[]) => (
+    <div className="flex flex-col gap-1.5 mt-2">
+      {blocks.map((block, idx) => {
+        if (block.type === 'kv') {
+          return (
+            <div key={idx} className="rounded-lg p-2 text-[11px] font-mono" style={{ background: 'var(--desk-code-bg)' }}>
+              {block.title && <div className="font-semibold mb-1">{block.title}</div>}
+              {block.rows.map((r, ri) => (
+                <div key={ri} className="flex justify-between gap-2">
+                  <span style={{ color: 'var(--desk-text-secondary)' }}>{r.label}</span>
+                  <span className="truncate">{r.value}</span>
+                </div>
+              ))}
+            </div>
+          )
+        }
+        if (block.type === 'steps') {
+          return (
+            <div key={idx} className="rounded-lg p-2 text-[11px] flex flex-col gap-1" style={{ background: 'var(--desk-code-bg)' }}>
+              {block.title && <div className="font-semibold">{block.title}</div>}
+              {block.steps.map((st) => (
+                <div key={st.id} className="flex items-center justify-between gap-2">
+                  <span className="truncate">{st.label}</span>
+                  <span className={`m-chip ${st.status === 'failed' ? 'm-chip-danger' : st.status === 'success' ? 'm-chip-success' : ''}`}>
+                    {st.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )
+        }
+        if (block.type === 'log-tail') {
+          return (
+            <pre key={idx} className="rounded-lg p-2 text-[10.5px] font-mono m-0 overflow-x-auto max-h-[160px]" style={{ background: 'var(--desk-code-bg)' }}>
+              {block.lines.join('\n')}
+            </pre>
+          )
+        }
+        if (block.type === 'markdown') {
+          return (
+            <div key={idx} className="rounded-lg p-2 text-[11.5px]" style={{ background: 'var(--desk-code-bg)' }}>
+              {block.content}
+            </div>
+          )
+        }
+        return null
+      })}
+    </div>
+  )
+
+  return (
+    <div className="flex flex-col h-full" style={{ background: 'var(--desk-bg-solid)' }}>
+      {/* Top header */}
+      <div
+        className="px-3 pt-2.5 pb-2 flex items-center gap-2 shrink-0 safe-top"
+        style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
+      >
+        <button type="button" onClick={onBack} className="m-btn p-1.5" aria-label="返回">
+          <ArrowLeft size={16} />
+        </button>
+        <div className="flex-1 min-w-0">
+          <div className="font-semibold text-[15px] truncate">
+            {entry?.summary.name ?? detail?.router.name ?? routerId}
+          </div>
+          <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            作用域：{entry?.summary.scopeMode ?? detail?.router.scope.mode ?? '—'}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshDetail()}
+          className="m-btn p-1.5"
+          aria-label="刷新"
+        >
+          <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+        </button>
+      </div>
+
+      {/* 4 segmented tabs */}
+      <div className="px-3 py-2 shrink-0" style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}>
+        <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg" style={{ background: 'var(--desk-bg-control)' }}>
+          {([
+            { id: 'sessions', label: '会话', icon: MessageSquare },
+            { id: 'progress', label: '进度', icon: Activity },
+            { id: 'hooks', label: '钩子', icon: Webhook },
+            { id: 'triggers', label: '触发器', icon: Zap },
+          ] as const).map((it) => {
+            const Icon = it.icon
+            const active = tab === it.id
+            return (
+              <button
+                key={it.id}
+                type="button"
+                onClick={() => setTab(it.id)}
+                className="flex items-center justify-center gap-1 py-1.5 rounded-md text-[12px] font-medium"
+                style={{
+                  background: active ? 'var(--desk-bg-surface)' : 'transparent',
+                  color: active ? 'var(--desk-text-primary)' : 'var(--desk-text-secondary)',
+                }}
+              >
+                <Icon size={12} />
+                <span>{it.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-3">
+        {error && (
+          <div className="m-card p-2.5 text-[12px]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
+            {error}
+          </div>
+        )}
+
+        {/* Segment 1: 3-category Sessions */}
+        {tab === 'sessions' && sessionsVm && (
+          <>
+            <div className="m-card p-3 flex flex-col gap-2">
+              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+                ① 主路由会话
+              </div>
+              {sessionsVm.primarySession ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenSession(sessionsVm.primarySession!.id)}
+                  className="flex items-center justify-between gap-2 text-left rounded-xl p-2.5"
+                  style={{ background: 'var(--desk-accent-soft)' }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-[13.5px] truncate">
+                      {sessionsVm.primarySession.title}
+                    </div>
+                    {sessionsVm.primarySession.lastPreview && (
+                      <div className="text-[11.5px] truncate mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
+                        {sessionsVm.primarySession.lastPreview}
+                      </div>
+                    )}
+                  </div>
+                  <ChevronRight size={16} />
+                </button>
+              ) : (
+                <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  尚未初始化主路由会话
+                </div>
+              )}
+            </div>
+
+            <div className="m-card p-3 flex flex-col gap-2">
+              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+                ② 后台触发与历史路由会话 ({sessionsVm.backgroundActiveSessions.length + sessionsVm.backgroundArchivedSessions.length})
+              </div>
+              {sessionsVm.backgroundActiveSessions.map((s) => (
+                <div key={s.id} className="flex items-center gap-2 py-1.5" style={{ borderBottom: '1px solid var(--desk-separator)' }}>
+                  <button
+                    type="button"
+                    onClick={() => onOpenSession(s.id)}
+                    className="flex-1 min-w-0 text-left"
+                  >
+                    <div className="text-[13px] font-medium truncate">{s.title}</div>
+                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {formatRelativeTimestamp(s.updatedAt)} · {s.messageCount} 条消息
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="m-btn p-1.5"
+                    aria-label="归档"
+                    onClick={() => void invoke('router.archiveSession', { sessionId: s.id, archived: true }).then(() => refreshDetail())}
+                  >
+                    <Archive size={13} />
+                  </button>
+                </div>
+              ))}
+              {sessionsVm.backgroundArchivedSessions.map((s) => (
+                <div key={s.id} className="flex items-center gap-2 py-1.5 opacity-70" style={{ borderBottom: '1px solid var(--desk-separator)' }}>
+                  <button
+                    type="button"
+                    onClick={() => onOpenSession(s.id)}
+                    className="flex-1 min-w-0 text-left"
+                  >
+                    <div className="text-[13px] truncate">{s.title}（已归档）</div>
+                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {formatRelativeTimestamp(s.updatedAt)}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="m-btn p-1.5"
+                    aria-label="恢复"
+                    onClick={() => void invoke('router.restoreSession', { sessionId: s.id }).then(() => refreshDetail())}
+                  >
+                    <ArchiveRestore size={13} />
+                  </button>
+                </div>
+              ))}
+              {sessionsVm.backgroundActiveSessions.length === 0 &&
+                sessionsVm.backgroundArchivedSessions.length === 0 && (
+                  <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    暂无后台触发会话
+                  </div>
+                )}
+            </div>
+
+            <div className="m-card p-3 flex flex-col gap-2">
+              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+                ③ 受管工作区与近期派发链
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {sessionsVm.managedWorkspaces.map((w) => (
+                  <span key={w.id} className="m-chip">
+                    <FolderOpen size={11} />
+                    {w.name}
+                  </span>
+                ))}
+                {sessionsVm.managedWorkspaces.length === 0 && (
+                  <span className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    无受管工作区
+                  </span>
+                )}
+              </div>
+              {sessionsVm.recentDispatches.map((d) => (
+                <button
+                  key={d.dispatchId}
+                  type="button"
+                  onClick={() => d.targetKind === 'session' && onOpenSession(d.targetId)}
+                  className="rounded-lg p-2 flex items-center gap-2 text-left"
+                  style={{ background: 'var(--desk-bg-control)' }}
+                >
+                  <Send size={12} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[12px] truncate">{d.prompt}</div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {d.targetKind} · {d.status} · {formatRelativeTimestamp(d.updatedAt)}
+                    </div>
+                  </div>
+                  <ChevronRight size={14} />
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+
+        {/* Segment 2: Progress (git.local / github.repo + lazy Jobs/Steps) */}
+        {tab === 'progress' && (
+          <>
+            {(detail?.triggers ?? []).map((trg) => {
+              const snap = trg.snapshot
+              const { activeItems, finishedItems } = partitionProgressItems(snap)
+              const renderItem = (item: TriggerProgressItem) => {
+                const key = `${trg.config.id}:${item.id}`
+                const loaded = lazyDetails[key]
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-xl p-2.5 flex flex-col gap-1.5"
+                    style={{ background: 'var(--desk-bg-control)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12.5px] font-medium truncate">{item.title}</span>
+                      <span
+                        className={`m-chip shrink-0 ${
+                          item.status === 'failed'
+                            ? 'm-chip-danger'
+                            : item.status === 'success'
+                              ? 'm-chip-success'
+                              : item.status === 'running'
+                                ? 'm-chip-running'
+                                : ''
+                        }`}
+                      >
+                        {item.status}
+                      </span>
+                    </div>
+                    {item.subtitle && (
+                      <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                        {item.subtitle}
+                      </div>
+                    )}
+                    {item.metrics && item.metrics.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {item.metrics.map((m, mi) => (
+                          <span key={mi} className="m-chip font-mono text-[10px]">
+                            {m.label}: {m.value}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {item.hasLazyDetail && (
+                        <button
+                          type="button"
+                          onClick={() => void loadLazyItem(trg.config.id, item)}
+                          className="m-btn text-[11px] py-1 px-2"
+                        >
+                          {loadingItemId === key && <Loader2 size={11} className="animate-spin" />}
+                          {loaded ? '已加载详情' : '查看 Jobs / Steps'}
+                        </button>
+                      )}
+                      {item.status === 'failed' && (
+                        <button
+                          type="button"
+                          className="m-btn m-btn-danger text-[11px] py-1 px-2"
+                          onClick={() =>
+                            void onSendToRouter(
+                              routerId,
+                              buildFailureAnalysisPrompt(trg.config.name, item)
+                            )
+                          }
+                        >
+                          让路由分析失败原因
+                        </button>
+                      )}
+                    </div>
+                    {item.detailBlocks && renderBlocks(item.detailBlocks)}
+                    {loaded && renderBlocks(loaded)}
+                  </div>
+                )
+              }
+
+              return (
+                <div key={trg.config.id} className="m-card p-3 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <GitBranch size={14} style={{ color: 'var(--desk-accent)' }} />
+                      <span className="font-semibold text-[13px] truncate">{trg.config.name}</span>
+                      <span className="m-chip text-[10px]">{trg.config.providerType}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="m-btn p-1.5"
+                      onClick={() =>
+                        void invoke('router.refreshTriggerProgress', { triggerId: trg.config.id }).then(() =>
+                          refreshDetail()
+                        )
+                      }
+                    >
+                      <RefreshCw size={12} />
+                    </button>
+                  </div>
+                  {snap?.headline && (
+                    <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {snap.headline}
+                    </div>
+                  )}
+                  {snap?.badges && snap.badges.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {snap.badges.map((b, bi) => (
+                        <span key={bi} className="m-chip font-mono text-[10.5px]">
+                          {b.label}: {b.value}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {activeItems.map(renderItem)}
+                  {finishedItems.map(renderItem)}
+                  {activeItems.length === 0 && finishedItems.length === 0 && (
+                    <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      暂无进度条目
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            {(detail?.triggers ?? []).length === 0 && (
+              <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                该路由暂无配置触发器
+              </div>
+            )}
+          </>
+        )}
+
+        {/* Segment 3: Hooks */}
+        {tab === 'hooks' && (
+          <div className="flex flex-col gap-2">
+            {(detail?.hooks ?? []).map((hook) => (
+              <div key={hook.id} className="m-card p-3 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-[13px] truncate">{hook.label}</div>
+                    <div className="text-[11px] font-mono" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {hook.point}
+                    </div>
+                  </div>
+                  {hook.configurable && (
+                    <input
+                      type="checkbox"
+                      checked={hook.enabled}
+                      onChange={() =>
+                        void invoke('router.setHookEnabled', {
+                          hookId: hook.id,
+                          enabled: !hook.enabled,
+                        }).then(() => refreshDetail())
+                      }
+                    />
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5 text-[10.5px] font-mono">
+                  <span className="m-chip">命中 {hook.hitCount}</span>
+                  <span className="m-chip">丢弃 {hook.dropCount}</span>
+                  <span className="m-chip m-chip-warning">拦截 {hook.blockCount}</span>
+                  <span className="m-chip m-chip-danger">报错 {hook.errorCount}</span>
+                </div>
+              </div>
+            ))}
+            {(detail?.hooks ?? []).length === 0 && (
+              <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                暂无注册钩子
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Segment 4: Triggers */}
+        {tab === 'triggers' && (
+          <div className="flex flex-col gap-2">
+            {(detail?.triggers ?? []).map((trg) => (
+              <div key={trg.config.id} className="m-card p-3 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-[13px] truncate">{trg.config.name}</div>
+                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {trg.providerLabel} · 命中 {trg.runtime.hitCount} 次
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={trg.config.enabled}
+                    onChange={() =>
+                      void invoke('router.toggleTrigger', {
+                        id: trg.config.id,
+                        enabled: !trg.config.enabled,
+                      }).then(() => refreshDetail())
+                    }
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`m-chip ${
+                      trg.runtime.status === 'active'
+                        ? 'm-chip-success'
+                        : trg.runtime.status === 'error'
+                          ? 'm-chip-danger'
+                          : ''
+                    }`}
+                  >
+                    {trg.runtime.status}
+                  </span>
+                  <button
+                    type="button"
+                    className="m-btn text-[11px] py-1 px-2"
+                    onClick={() =>
+                      void invoke<{ ok: boolean; summary?: string; error?: string }>('router.probeTrigger', {
+                        id: trg.config.id,
+                      }).then((res) => {
+                        setProbeMsg((prev) => ({
+                          ...prev,
+                          [trg.config.id]: res.ok ? `探测正常：${res.summary ?? 'OK'}` : `失败：${res.error ?? 'Error'}`,
+                        }))
+                      })
+                    }
+                  >
+                    手动 Probe
+                  </button>
+                </div>
+                {probeMsg[trg.config.id] && (
+                  <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    {probeMsg[trg.config.id]}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

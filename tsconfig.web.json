@@ -10,7 +10,11 @@
       "@superagent/shared/*": ["./packages/shared/src/*"],
       "@superagent/builtin-plugins": ["./packages/builtin-plugins/src/index.ts"],
       "@superagent/builtin-plugins/client": ["./packages/builtin-plugins/src/client.ts"],
-      "@superagent/builtin-plugins/client/*": ["./packages/builtin-plugins/src/client/*.ts"]
+      "@superagent/builtin-plugins/client/*": ["./packages/builtin-plugins/src/client/*.ts"],
+      "@superagent/remote-protocol": ["./packages/remote-protocol/src/index.ts"],
+      "@superagent/remote-protocol/*": ["./packages/remote-protocol/src/*"],
+      "@superagent/remote-client": ["./packages/remote-client/src/index.ts"],
+      "@superagent/remote-client/*": ["./packages/remote-client/src/*"]
     }
   },
   "include": [
@@ -29,6 +33,10 @@
     "packages/builtin-plugins/src/plugin-window-switcher/**/*.tsx",
     "packages/builtin-plugins/src/plugin-snap-preview/**/*.tsx",
     "packages/builtin-plugins/src/plugin-focus-border/**/*.tsx",
-    "packages/builtin-plugins/src/plugin-agent/**/*.tsx"
+    "packages/builtin-plugins/src/plugin-agent/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-remote-bridge/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-remote-bridge/qr-svg.ts",
+    "packages/remote-protocol/src/**/*.ts",
+    "packages/remote-client/src/**/*.ts"
   ]
 }

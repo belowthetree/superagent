@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Network security policy for superagent Android client (defense in depth).
+
+  Android's XML `<domain-config>` does not support IP CIDR ranges (such as
+  192.168.0.0/16 or Tailscale CGNAT 100.64.0.0/10), so blocking cleartext at XML
+  base-config level breaks direct LAN / Tailscale connections (`ERR_CLEARTEXT_NOT_PERMITTED`).
+
+  Defense-in-depth enforcement:
+  1) XML allows cleartext transport sockets while trusting ONLY system root CAs.
+  2) `MainActivity.kt` installs a custom `BridgeWebViewClient` calling
+     `SuperagentNetworkPolicy.isCleartextAllowed(uri)` to block any non-private `http://`
+     request with HTTP 403 / navigation cancel.
+  3) `src/lib/network-policy.ts` gates ALL WebSocket connections and pairing imports:
+     public direct endpoints and ALL relay URLs MUST use `wss://`; only RFC1918,
+     Tailscale `100.64.0.0/10`, loopback, and `10.0.2.2` may use `ws://`.
+  4) Application payloads on every channel remain unconditionally encrypted with
+     Noise_NK_25519_ChaChaPoly_SHA256 E2EE.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,103 @@
+import React from 'react'
+import { AlertTriangle, ChevronRight, Mail, Play, Route } from 'lucide-react'
+import type { RemoteDirectorySnapshot } from '@superagent/remote-protocol'
+
+export interface RoutersTabProps {
+  snapshot: RemoteDirectorySnapshot | null
+  connected: boolean
+  onSelectRouter: (routerId: string) => void
+}
+
+export const RoutersTab: React.FC<RoutersTabProps> = ({
+  snapshot,
+  connected,
+  onSelectRouter,
+}) => {
+  const routers = snapshot?.routers ?? []
+
+  return (
+    <div className="flex flex-col h-full">
+      <div
+        className="px-3 pt-3 pb-2.5 shrink-0 safe-top"
+        style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
+      >
+        <div className="font-semibold text-[16px]">路由 Agent</div>
+        <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          管理主路由会话、后台触发会话、进度与钩子
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-2.5">
+        {!connected && routers.length === 0 && (
+          <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            尚未连接电脑主机。
+          </div>
+        )}
+
+        {connected && routers.length === 0 && (
+          <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            暂无路由或当前设备无 router.read 权限。
+          </div>
+        )}
+
+        {routers.map((entry) => {
+          const s = entry.summary
+          return (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => onSelectRouter(s.id)}
+              className="m-card p-3 flex flex-col gap-2 text-left active:opacity-85"
+            >
+              <div className="flex items-center gap-2">
+                <Route size={15} style={{ color: 'var(--desk-accent)' }} />
+                <span className="font-semibold text-[14px] flex-1 truncate">{s.name}</span>
+                <span className={`m-chip ${s.enabled ? 'm-chip-success' : ''}`}>
+                  {s.enabled ? '启用' : '停用'}
+                </span>
+                <span className="m-chip">{s.scopeMode}</span>
+                <ChevronRight size={15} style={{ color: 'var(--desk-text-secondary)' }} />
+              </div>
+
+              {s.description && (
+                <div className="text-[12px] line-clamp-2" style={{ color: 'var(--desk-text-secondary)' }}>
+                  {s.description}
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {s.activeSessionCount > 0 && (
+                  <span className="m-chip m-chip-running">
+                    <Play size={10} />
+                    {s.activeSessionCount} 运行
+                  </span>
+                )}
+                {s.waitingApprovalCount > 0 && (
+                  <span className="m-chip m-chip-warning">{s.waitingApprovalCount} 待审</span>
+                )}
+                {s.errorTriggerCount > 0 && (
+                  <span className="m-chip m-chip-danger">
+                    <AlertTriangle size={10} />
+                    {s.errorTriggerCount} 异常触发器
+                  </span>
+                )}
+                {s.unreadMailboxCount > 0 && (
+                  <span className="m-chip m-chip-accent">
+                    <Mail size={10} />
+                    {s.unreadMailboxCount} 未读回执
+                  </span>
+                )}
+                <span className="m-chip">
+                  {entry.routerRunSessions.length} 路由会话
+                </span>
+                <span className="m-chip">
+                  {entry.managedWorkspaceIds.length} 工作区
+                </span>
+              </div>
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}

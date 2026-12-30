@@ -1,0 +1,17 @@
+{
+  "name": "@superagent/remote-protocol",
+  "version": "0.8.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
+    "@superagent/shared": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}

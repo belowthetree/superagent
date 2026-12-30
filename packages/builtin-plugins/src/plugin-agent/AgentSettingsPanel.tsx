@@ -23,6 +23,7 @@ import {
   Server,
   Settings,
   Shield,
+  Smartphone,
   Sun,
   Trash2,
   Wrench,
@@ -94,6 +95,7 @@ import {
 import { useI18n } from '../i18n'
 import type { AgentPanelRpcLike } from './AgentPanel'
 import { MarkdownMessage } from './MarkdownMessage'
+import { RemoteBridgeSettingsTab } from '../plugin-remote-bridge/RemoteBridgeSettingsTab'
 
 export interface AgentSettingsPanelProps {
   rpc: AgentPanelRpcLike
@@ -177,6 +179,7 @@ function getNavItems(l: TranslateL): Array<{ id: AgentSettingsTab; label: string
     { id: 'policy', label: l('审批与 MCP', 'Approval & MCP'), icon: Shield },
     { id: 'usage', label: l('使用情况', 'Usage'), icon: BarChart3 },
     { id: 'deck', label: l('窗口与翻页', 'Window & Pager'), icon: Layers },
+    { id: 'remote', label: l('移动端连接', 'Mobile Remote'), icon: Smartphone },
   ]
 }
 
@@ -5229,6 +5232,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             </div>
           )}
 
+          {settingsTab === 'remote' && <RemoteBridgeSettingsTab rpc={rpc} />}
           {settingsTab === 'deck' && (
             <div className="flex flex-col gap-3 max-w-[640px]">
               {(wmMode !== 'agent-deck' || Object.keys(perMonitorModes).length > 0) && (

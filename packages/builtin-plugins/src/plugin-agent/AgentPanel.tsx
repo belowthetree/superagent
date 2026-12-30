@@ -61,6 +61,7 @@ import {
   type AgentSessionDetail,
   type AgentSessionMeta,
   type AgentSessionsUpdatedEvent,
+  type AgentSettingsTab,
   type AgentSlashCommand,
   type AgentStatusSummary,
   type AgentWorkspace,
@@ -834,7 +835,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   const openAgentSettings = useCallback(
-    (tab?: 'appearance' | 'providers' | 'agents' | 'policy' | 'usage' | 'deck') => {
+    (tab?: AgentSettingsTab) => {
       void rpc.invoke('shell.openAgentSettings', tab ? { tab } : undefined).catch(() => undefined)
     },
     [rpc]

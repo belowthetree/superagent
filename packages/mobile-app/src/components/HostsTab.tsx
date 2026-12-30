@@ -1,0 +1,322 @@
+import React, { useEffect, useState } from 'react'
+import {
+  BatteryCharging,
+  Check,
+  Copy,
+  Download,
+  Monitor,
+  Moon,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Sun,
+  Trash2,
+} from 'lucide-react'
+import type { RemoteClientStatus, StoredHostProfile } from '@superagent/remote-client'
+import type {
+  RemainingQuotasSnapshot,
+  ThemeMode,
+  UsageOverviewSnapshot,
+} from '@superagent/shared'
+import { formatChannelLabel } from '../lib/host-manager'
+import {
+  checkIgnoringBatteryOptimizations,
+  requestAppNotificationPermission,
+  requestBatteryOptimizationWhitelist,
+} from '../lib/native-bridge'
+
+export interface HostsTabProps {
+  hosts: StoredHostProfile[]
+  activeHostId: string | null
+  status: RemoteClientStatus
+  themeMode: ThemeMode
+  keepAliveEnabled: boolean
+  notificationsEnabled: boolean
+  hardwareKeystore: boolean
+  onOpenPairModal: () => void
+  onSelectHost: (hostId: string) => Promise<void>
+  onRemoveHost: (hostId: string) => Promise<{ onlineRevoked: boolean }>
+  onChangeTheme: (mode: ThemeMode) => void
+  onToggleKeepAlive: (enabled: boolean) => Promise<void>
+  onToggleNotifications: (enabled: boolean) => void
+  invoke: <T = unknown>(method: string, params?: unknown) => Promise<T>
+  exportDiagnostics: () => string
+}
+
+export const HostsTab: React.FC<HostsTabProps> = ({
+  hosts,
+  activeHostId,
+  status,
+  themeMode,
+  keepAliveEnabled,
+  notificationsEnabled,
+  hardwareKeystore,
+  onOpenPairModal,
+  onSelectHost,
+  onRemoveHost,
+  onChangeTheme,
+  onToggleKeepAlive,
+  onToggleNotifications,
+  invoke,
+  exportDiagnostics,
+}) => {
+  const [usage, setUsage] = useState<UsageOverviewSnapshot | null>(null)
+  const [quotas, setQuotas] = useState<RemainingQuotasSnapshot | null>(null)
+  const [batteryOk, setBatteryOk] = useState(false)
+  const [copiedDiag, setCopiedDiag] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  useEffect(() => {
+    void checkIgnoringBatteryOptimizations().then(setBatteryOk)
+  }, [])
+
+  const loadUsageAndQuotas = async () => {
+    if (status.state !== 'connected') return
+    try {
+      const [u, q] = await Promise.all([
+        invoke<UsageOverviewSnapshot>('agent.getUsageOverview'),
+        invoke<RemainingQuotasSnapshot>('agent.getRemainingQuotas', { refresh: false }),
+      ])
+      setUsage(u)
+      setQuotas(q)
+    } catch {
+      // ignore if permission denied
+    }
+  }
+
+  useEffect(() => {
+    if (status.state === 'connected') void loadUsageAndQuotas()
+  }, [status.state])
+
+  const handleExportDiagnostics = async () => {
+    const text = exportDiagnostics()
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedDiag(true)
+      setNotice('已复制脱敏诊断日志到剪贴板')
+      window.setTimeout(() => setCopiedDiag(false), 1800)
+    } catch {
+      const blob = new Blob([text], { type: 'application/json;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `superagent-mobile-diagnostics-${Date.now()}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+    }
+  }
+
+  return (
+    <div className="flex flex-col h-full">
+      <div
+        className="px-3 pt-3 pb-2.5 flex items-center justify-between shrink-0 safe-top"
+        style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
+      >
+        <div>
+          <div className="font-semibold text-[16px]">主机与设置</div>
+          <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            多 PC 切换、E2EE 通道、保活与诊断
+          </div>
+        </div>
+        <button type="button" onClick={onOpenPairModal} className="m-btn m-btn-primary text-[12px]">
+          <Plus size={14} />
+          <span>配对</span>
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-3">
+        {notice && (
+          <div className="m-card px-3 py-2 text-[12px]" style={{ color: 'var(--desk-success)' }}>
+            {notice}
+          </div>
+        )}
+
+        {/* Active connection card */}
+        <div className="m-card p-3 flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-[13px]">当前通道状态</span>
+            <span
+              className={`m-chip ${
+                status.state === 'connected'
+                  ? 'm-chip-success'
+                  : status.state === 'revoked' || status.state === 'error'
+                    ? 'm-chip-danger'
+                    : status.state === 'reconnecting'
+                      ? 'm-chip-warning'
+                      : ''
+              }`}
+            >
+              {status.state === 'connected'
+                ? `${formatChannelLabel(status.channelKind)}${status.rttMs !== null ? ` · ${status.rttMs}ms` : ''}`
+                : status.state}
+            </span>
+          </div>
+          <div className="text-[11px] flex items-center gap-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
+            <ShieldCheck size={13} />
+            <span>
+              设备私钥存储：{hardwareKeystore ? 'Android Keystore 硬件隔离' : '隔离内存态（未写入 localStorage）'}
+            </span>
+          </div>
+          {status.lastError && (
+            <div className="text-[11.5px]" style={{ color: 'var(--desk-danger)' }}>
+              {status.lastError}
+            </div>
+          )}
+        </div>
+
+        {/* Paired hosts list */}
+        <div className="m-card p-3 flex flex-col gap-2">
+          <div className="font-semibold text-[13px]">已配对电脑 ({hosts.length})</div>
+          {hosts.length === 0 ? (
+            <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+              暂无已配对主机，点击右上角「配对」扫码或粘贴链接。
+            </div>
+          ) : (
+            hosts.map((h) => {
+              const active = h.hostId === activeHostId
+              return (
+                <div
+                  key={h.hostId}
+                  className="rounded-xl p-2.5 flex items-center gap-2"
+                  style={{
+                    background: active ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => void onSelectHost(h.hostId)}
+                    className="flex-1 min-w-0 text-left"
+                  >
+                    <div className="font-medium text-[13px] truncate">{h.name}</div>
+                    <div className="text-[10.5px] font-mono truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {h.deviceId} · {h.directEndpoints.length} 直连{h.relay ? ' + 中继' : ''}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="m-btn p-1.5"
+                    aria-label="移除主机"
+                    onClick={() => {
+                      void onRemoveHost(h.hostId).then((res) => {
+                        setNotice(
+                          res.onlineRevoked
+                            ? '已向电脑端自吊销并删除本地密钥'
+                            : '已离线删除本地密钥（请在电脑端确认吊销该设备）'
+                        )
+                      })
+                    }}
+                  >
+                    <Trash2 size={14} style={{ color: 'var(--desk-danger)' }} />
+                  </button>
+                </div>
+              )
+            })
+          )}
+        </div>
+
+        {/* Theme */}
+        <div className="m-card p-3 flex flex-col gap-2">
+          <div className="font-semibold text-[13px]">外观主题</div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {([
+              { id: 'light', label: '浅色', icon: Sun },
+              { id: 'dark', label: '深色', icon: Moon },
+              { id: 'system', label: '跟随系统', icon: Monitor },
+            ] as const).map((it) => {
+              const Icon = it.icon
+              const active = themeMode === it.id
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  onClick={() => onChangeTheme(it.id)}
+                  className={`m-btn text-[12px] ${active ? 'm-btn-primary' : ''}`}
+                >
+                  <Icon size={13} />
+                  <span>{it.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Keepalive & local notifications (no FCM) */}
+        <div className="m-card p-3 flex flex-col gap-2.5">
+          <div className="font-semibold text-[13px]">保活与本地提醒（免 Google FCM）</div>
+          <label className="flex items-center justify-between text-[12.5px]">
+            <span>Android 14+ 前台保活服务 (dataSync)</span>
+            <input
+              type="checkbox"
+              checked={keepAliveEnabled}
+              onChange={(e) => void onToggleKeepAlive(e.target.checked)}
+            />
+          </label>
+          <label className="flex items-center justify-between text-[12.5px]">
+            <span>高优本地审批与常驻告警通知</span>
+            <input
+              type="checkbox"
+              checked={notificationsEnabled}
+              onChange={(e) => {
+                const next = e.target.checked
+                if (next) void requestAppNotificationPermission()
+                onToggleNotifications(next)
+              }}
+            />
+          </label>
+          <button
+            type="button"
+            className="m-btn text-[12px]"
+            onClick={() =>
+              void requestBatteryOptimizationWhitelist().then((ok) => {
+                setBatteryOk(ok)
+                if (ok) setNotice('已申请电池优化白名单')
+              })
+            }
+          >
+            <BatteryCharging size={14} />
+            <span>{batteryOk ? '已加入电池优化白名单' : '引导关闭电池优化'}</span>
+          </button>
+        </div>
+
+        {/* Usage & remaining quotas */}
+        {status.state === 'connected' && (
+          <div className="m-card p-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-[13px]">用量与剩余额度</span>
+              <button type="button" onClick={() => void loadUsageAndQuotas()} className="m-btn p-1">
+                <RefreshCw size={12} />
+              </button>
+            </div>
+            {usage && (
+              <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+                <div className="rounded-lg p-2" style={{ background: 'var(--desk-bg-control)' }}>
+                  <div style={{ color: 'var(--desk-text-secondary)' }}>总 Token</div>
+                  <div className="font-semibold font-mono">{usage.totals.totalTokens.toLocaleString()}</div>
+                </div>
+                <div className="rounded-lg p-2" style={{ background: 'var(--desk-bg-control)' }}>
+                  <div style={{ color: 'var(--desk-text-secondary)' }}>估算费用</div>
+                  <div className="font-semibold font-mono">${usage.totals.costUsd.toFixed(4)}</div>
+                </div>
+              </div>
+            )}
+            {(quotas?.items ?? []).map((q) => (
+              <div key={q.providerKey} className="rounded-lg p-2 text-[11.5px]" style={{ background: 'var(--desk-bg-control)' }}>
+                <div className="flex justify-between">
+                  <span className="font-medium">{q.providerLabel}</span>
+                  <span className="m-chip text-[10px]">{q.status}</span>
+                </div>
+                {q.summary && <div className="mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>{q.summary}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Sanitized diagnostic log export */}
+        <button type="button" onClick={() => void handleExportDiagnostics()} className="m-btn">
+          {copiedDiag ? <Check size={14} /> : <Download size={14} />}
+          <span>{copiedDiag ? '已复制脱敏诊断日志' : '导出脱敏诊断日志'}</span>
+        </button>
+      </div>
+    </div>
+  )
+}

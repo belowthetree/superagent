@@ -2615,6 +2615,7 @@ function activatePanicHatch(): void {
     hostCtx?.get('wm')?.suspend()
     hostCtx?.get('switcher')?.cancel()
     hostCtx?.get('osBridge')?.setOverlayClickCatcher(null)
+    void hostCtx?.get('remoteBridge')?.emergencyStop()
     void hostCtx?.get('agentRouter')?.emergencyStop()
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')
@@ -2673,6 +2674,7 @@ function performFullShutdownCleanup(): void {
     }
     hostCtx?.get('wm')?.dispose()
     hostCtx?.get('switcher')?.cancel()
+    void hostCtx?.get('remoteBridge')?.emergencyStop()
     void hostCtx?.get('agentRouter')?.emergencyStop()
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')

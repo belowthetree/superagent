@@ -20,7 +20,14 @@
       "@superagent/builtin-plugins/host": ["./packages/builtin-plugins/src/host.ts"],
       "@superagent/builtin-plugins/client": ["./packages/builtin-plugins/src/client.ts"],
       "@superagent/builtin-plugins/client/*": ["./packages/builtin-plugins/src/client/*.ts"],
-      "@superagent/host-kernel": ["./packages/host-kernel/src/index.ts"]
+      "@superagent/host-kernel": ["./packages/host-kernel/src/index.ts"],
+      "@superagent/remote-protocol": ["./packages/remote-protocol/src/index.ts"],
+      "@superagent/remote-protocol/*": ["./packages/remote-protocol/src/*"],
+      "@superagent/remote-relay": ["./packages/remote-relay/src/index.ts"],
+      "@superagent/remote-relay/*": ["./packages/remote-relay/src/*"],
+      "@superagent/remote-client": ["./packages/remote-client/src/index.ts"],
+      "@superagent/remote-client/*": ["./packages/remote-client/src/*"],
+      "@superagent/agent-core/*": ["./packages/builtin-plugins/src/plugin-agent/*"]
     }
   }
 }

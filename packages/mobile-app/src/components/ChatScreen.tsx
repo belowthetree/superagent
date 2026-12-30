@@ -1,0 +1,981 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArchiveRestore,
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  ImagePlus,
+  Loader2,
+  Plus,
+  Send,
+  Shield,
+  ShieldOff,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react'
+import {
+  detectSlashCommandQuery,
+} from '@superagent/agent-core/composer-commands'
+import {
+  applyFileMentionSelection,
+  findActiveFileMention,
+} from '@superagent/agent-core/composer-file-mentions'
+import { buildConversationTurns } from '@superagent/agent-core/conversation-model'
+import type { RemoteDirectorySnapshot } from '@superagent/remote-protocol'
+import type { TimelineSessionState } from '@superagent/remote-client'
+import {
+  type AgentApprovalDecision,
+  type AgentFileSuggestionEntry,
+  type AgentFileSuggestionsResponse,
+  type AgentImageAttachmentData,
+  type AgentImageAttachmentInput,
+  type AgentQuestionResponse,
+  type AgentSlashCommand,
+  type LlmProviderConfig,
+  type ProviderModelsResponse,
+  type ReplaceAgentTabResult,
+  type RouterExecuteCommandResult,
+} from '@superagent/shared'
+import {
+  decorateModeOptions,
+  filterMobileSlashCommands,
+  resolveMobileSessionComposerState,
+  resolveMobileSlashAction,
+  resolveSessionSiblingTabs,
+  shouldShowMultiAgentTabBar,
+} from '../lib/chat-view-model'
+import { compressImageFile } from '../lib/image-compress'
+import { formatTabShortLabel } from '../lib/workspace-view-model'
+import { ApprovalCard, QuestionCard } from './ApprovalQuestionCards'
+import { MobileMarkdown } from './MobileMarkdown'
+import { ToolCallCard } from './ToolCallCard'
+
+export interface ChatScreenProps {
+  sessionId: string
+  snapshot: RemoteDirectorySnapshot | null
+  timeline: TimelineSessionState | null
+  invoke: <T = unknown>(method: string, params?: unknown) => Promise<T>
+  onBack: () => void
+  onSelectSession: (sessionId: string) => void
+  onSubscribeTimeline: (sessionId: string) => Promise<TimelineSessionState>
+  onUnsubscribeTimeline: (sessionId: string) => Promise<void>
+  onFetchOlder: (sessionId: string, beforeMessageId: string) => Promise<void>
+  onSendMessage: (params: {
+    sessionId: string
+    prompt: string
+    model?: string
+    reasoningEffort?: string
+    modeId?: string
+    attachments?: AgentImageAttachmentInput[]
+  }) => Promise<unknown>
+  onCancelRun: (runId: string) => Promise<boolean>
+  onSendQueuedNow?: (sessionId: string, runId: string) => Promise<boolean>
+  onEditQueuedMessage?: (sessionId: string, runId: string) => Promise<{ prompt?: string } | null>
+  onCancelQueuedMessage?: (sessionId: string, runId: string) => Promise<boolean>
+  onRefreshDirectory?: () => Promise<unknown>
+  onRefreshTimeline?: (sessionId: string) => Promise<unknown>
+  onRespondApproval: (approvalId: string, decision: AgentApprovalDecision) => Promise<void>
+  onRespondQuestion: (questionId: string, response: AgentQuestionResponse) => Promise<void>
+  onMarkRead: (sessionId: string) => Promise<void>
+}
+
+export const ChatScreen: React.FC<ChatScreenProps> = ({
+  sessionId,
+  snapshot,
+  timeline,
+  invoke,
+  onBack,
+  onSelectSession,
+  onSubscribeTimeline,
+  onUnsubscribeTimeline,
+  onFetchOlder,
+  onSendMessage,
+  onCancelRun,
+  onSendQueuedNow,
+  onEditQueuedMessage,
+  onCancelQueuedMessage,
+  onRefreshDirectory,
+  onRefreshTimeline,
+  onRespondApproval,
+  onRespondQuestion,
+  onMarkRead,
+}) => {
+  const [input, setInput] = useState('')
+  const [sending, setSending] = useState(false)
+  const [pendingImages, setPendingImages] = useState<AgentImageAttachmentInput[]>([])
+  const [lazyImages, setLazyImages] = useState<Record<string, AgentImageAttachmentData>>({})
+  const [expandedThoughts, setExpandedThoughts] = useState<Set<string>>(() => new Set())
+  const [providerCommands, setProviderCommands] = useState<AgentSlashCommand[]>([])
+  const [fileSuggestions, setFileSuggestions] = useState<AgentFileSuggestionEntry[]>([])
+  const [providers, setProviders] = useState<LlmProviderConfig[]>([])
+  const [discovery, setDiscovery] = useState<ProviderModelsResponse | null>(null)
+  const [selectedModel, setSelectedModel] = useState<string>('')
+  const [selectedMode, setSelectedMode] = useState<string>('')
+  const [selectedEffort, setSelectedEffort] = useState<string>('')
+  const [showArchivedTabs, setShowArchivedTabs] = useState(false)
+  const [keyboardInset, setKeyboardInset] = useState(0)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const bottomRef = useRef<HTMLDivElement | null>(null)
+  const draftsBySessionRef = useRef<Map<string, string>>(new Map())
+  const userEditedComposerRef = useRef({ model: false, mode: false, effort: false })
+  const metaRef = useRef(timeline?.sessionMeta ?? null)
+  metaRef.current = timeline?.sessionMeta ?? null
+
+  const updateInput = useCallback(
+    (value: string) => {
+      draftsBySessionRef.current.set(sessionId, value)
+      setInput(value)
+    },
+    [sessionId]
+  )
+
+  // Reset composer state & restore per-session draft immediately when switching tabs/sessions.
+  useEffect(() => {
+    const initial = resolveMobileSessionComposerState(
+      metaRef.current?.id === sessionId ? metaRef.current : null
+    )
+    userEditedComposerRef.current = { model: false, mode: false, effort: false }
+    setSelectedModel(initial.model)
+    setSelectedMode(initial.mode)
+    setSelectedEffort(initial.effort)
+    setDiscovery(null)
+    setPendingImages([])
+    setFileSuggestions([])
+    setError(null)
+    setNotice(null)
+    setInput(draftsBySessionRef.current.get(sessionId) ?? '')
+  }, [sessionId])
+
+  useEffect(() => {
+    void onSubscribeTimeline(sessionId).catch((err) => {
+      setError(err instanceof Error ? err.message : String(err))
+    })
+    void onMarkRead(sessionId).catch(() => undefined)
+    return () => {
+      void onUnsubscribeTimeline(sessionId).catch(() => undefined)
+    }
+  }, [sessionId, onSubscribeTimeline, onUnsubscribeTimeline, onMarkRead])
+
+  // Track mobile soft keyboard height via visualViewport
+  useEffect(() => {
+    const vv = window.visualViewport
+    if (!vv) return
+    const update = () => {
+      const diff = Math.max(0, window.innerHeight - vv.height - vv.offsetTop)
+      setKeyboardInset(diff)
+    }
+    vv.addEventListener('resize', update)
+    vv.addEventListener('scroll', update)
+    return () => {
+      vv.removeEventListener('resize', update)
+      vv.removeEventListener('scroll', update)
+    }
+  }, [])
+
+  const meta = timeline?.sessionMeta ?? null
+  const isRunActive = Boolean(timeline?.activeRun && !timeline.activeRun.finishing)
+  const showTabBar = shouldShowMultiAgentTabBar(meta)
+  const siblingTabs = useMemo(
+    () => resolveSessionSiblingTabs(snapshot, sessionId),
+    [snapshot, sessionId]
+  )
+  const workspaceName = useMemo(() => {
+    if (!meta?.workspaceId || !snapshot) return undefined
+    return snapshot.workspaces.find((w) => w.id === meta.workspaceId)?.name
+  }, [meta?.workspaceId, snapshot])
+
+  // Sync target session metadata once it arrives unless the user already edited this tab's selector.
+  useEffect(() => {
+    if (!meta || meta.id !== sessionId) return
+    const next = resolveMobileSessionComposerState(meta)
+    if (!userEditedComposerRef.current.model) setSelectedModel(next.model)
+    if (!userEditedComposerRef.current.mode) setSelectedMode(next.mode)
+    if (!userEditedComposerRef.current.effort) setSelectedEffort(next.effort)
+  }, [sessionId, meta?.id, meta?.modelId, meta?.modeId, meta?.reasoningEffort])
+
+  useEffect(() => {
+    let cancelled = false
+    void invoke<LlmProviderConfig[]>('agent.listProviders')
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setProviders(list)
+      })
+      .catch(() => undefined)
+    void invoke<AgentSlashCommand[]>('agent.listSlashCommands', {
+      runtimeId: meta?.runtimeId,
+      sessionId,
+    })
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setProviderCommands(list)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [invoke, meta?.runtimeId, sessionId])
+
+  useEffect(() => {
+    const activeMeta = meta && meta.id === sessionId ? meta : null
+    const providerId = activeMeta?.providerId ?? providers[0]?.id
+    if (!providerId) return
+    let cancelled = false
+    const providerKind = activeMeta?.providerKind === 'acp' ? 'acp' : 'llm'
+    void invoke<ProviderModelsResponse>('agent.listModelsForProvider', {
+      providerKind,
+      providerId,
+    })
+      .then((res) => {
+        if (cancelled) return
+        setDiscovery(res)
+        if (!userEditedComposerRef.current.model && !activeMeta?.modelId && res.currentModel) {
+          setSelectedModel(res.currentModel)
+        }
+        if (!userEditedComposerRef.current.mode && !activeMeta?.modeId && res.currentMode) {
+          setSelectedMode(res.currentMode)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [invoke, sessionId, meta?.id, meta?.providerId, meta?.providerKind, meta?.modelId, meta?.modeId, providers])
+
+  const slashQuery = useMemo(() => detectSlashCommandQuery(input, input.length), [input])
+  const slashMatches = useMemo(() => {
+    if (!slashQuery) return []
+    return filterMobileSlashCommands(providerCommands, slashQuery.query).slice(0, 6)
+  }, [slashQuery, providerCommands])
+
+  const mentionQuery = useMemo(() => findActiveFileMention(input, input.length), [input])
+  useEffect(() => {
+    if (!mentionQuery) {
+      setFileSuggestions([])
+      return
+    }
+    const timer = window.setTimeout(() => {
+      void invoke<AgentFileSuggestionsResponse>('agent.suggestFiles', {
+        query: mentionQuery.query,
+        sessionId,
+        limit: 8,
+      })
+        .then((res) => setFileSuggestions(res.entries ?? []))
+        .catch(() => setFileSuggestions([]))
+    }, 150)
+    return () => window.clearTimeout(timer)
+  }, [invoke, mentionQuery?.query, sessionId])
+
+  const turns = useMemo(
+    () => buildConversationTurns(timeline?.messages ?? []),
+    [timeline?.messages]
+  )
+
+  const decoratedModes = useMemo(
+    () => decorateModeOptions(discovery?.modes, meta?.runtimeId),
+    [discovery?.modes, meta?.runtimeId]
+  )
+  const activeModeObj = decoratedModes.find((m) => m.id === selectedMode)
+
+  const handleImagePick = async (files: FileList | null) => {
+    if (!files || files.length === 0) return
+    const added: AgentImageAttachmentInput[] = []
+    for (const file of Array.from(files).slice(0, 6 - pendingImages.length)) {
+      try {
+        added.push(await compressImageFile(file))
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    }
+    if (added.length > 0) {
+      setPendingImages((prev) => [...prev, ...added])
+    }
+  }
+
+  const handleLoadAttachment = useCallback(
+    async (attachmentId: string) => {
+      if (lazyImages[attachmentId]) return
+      try {
+        const data = await invoke<AgentImageAttachmentData | null>('agent.readImageAttachment', {
+          sessionId,
+          attachmentId,
+        })
+        if (data) setLazyImages((prev) => ({ ...prev, [attachmentId]: data }))
+      } catch {
+        // ignore
+      }
+    },
+    [invoke, sessionId, lazyImages]
+  )
+
+  const handleSend = async () => {
+    const text = input.trim()
+    if (!text && pendingImages.length === 0) return
+    setSending(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const slashAction = resolveMobileSlashAction({
+        text,
+        hasImages: pendingImages.length > 0,
+        sessionId,
+        meta,
+      })
+      if (slashAction) {
+        if (slashAction.kind === 'unsupported') {
+          setNotice(`指令 /${slashAction.commandName} 仅桌面端支持`)
+          return
+        }
+        if (slashAction.kind === 'help') {
+          setNotice('可用指令：/new 新建会话 · /clear 清空重置 · /compact 压缩上下文 · /help 帮助')
+          updateInput('')
+          return
+        }
+        if (slashAction.kind === 'router-command') {
+          const res = await invoke<RouterExecuteCommandResult>('router.executeCommand', {
+            routerId: slashAction.routerId,
+            command: slashAction.command,
+            ...(slashAction.arg ? { arg: slashAction.arg } : {}),
+            source: 'slash-command',
+            previousSessionId: slashAction.previousSessionId,
+          })
+          updateInput('')
+          if (res?.blocked || res?.dropped) {
+            setNotice(res.message || '指令已被路由 Hook 拦截')
+            return
+          }
+          await onRefreshDirectory?.().catch(() => undefined)
+          if (res?.session?.id) {
+            onSelectSession(res.session.id)
+          } else {
+            await onRefreshTimeline?.(sessionId).catch(() => undefined)
+            setNotice(res?.message || `已执行路由指令 /${slashAction.command}`)
+          }
+          return
+        }
+        if (slashAction.kind === 'replace-tab') {
+          const res = await invoke<ReplaceAgentTabResult>('agent.replaceAgentTab', {
+            sessionId: slashAction.sessionId,
+          })
+          if (!res?.ok || !res.session?.id) {
+            setError(res?.error || '重置当前页签失败（若正在运行请先中止）')
+            return
+          }
+          draftsBySessionRef.current.delete(slashAction.sessionId)
+          setInput('')
+          await onRefreshDirectory?.().catch(() => undefined)
+          onSelectSession(res.session.id)
+          return
+        }
+        if (slashAction.kind === 'compact-session') {
+          const res = await invoke<{ ok: boolean; summarizedCount: number; message?: string }>(
+            'agent.compactSession',
+            { sessionId: slashAction.sessionId }
+          )
+          updateInput('')
+          await onRefreshTimeline?.(slashAction.sessionId).catch(() => undefined)
+          setNotice(res?.message || (res?.ok ? `已压缩 ${res.summarizedCount} 条消息` : '无可压缩消息'))
+          return
+        }
+        if (slashAction.kind === 'create-session') {
+          const created = await invoke<{ id: string }>('agent.createSession', {
+            ...(slashAction.workspaceId ? { workspaceId: slashAction.workspaceId } : {}),
+          })
+          updateInput('')
+          await onRefreshDirectory?.().catch(() => undefined)
+          if (created?.id) onSelectSession(created.id)
+          return
+        }
+      }
+
+      await onSendMessage({
+        sessionId,
+        prompt: text,
+        ...(selectedModel ? { model: selectedModel } : {}),
+        ...(selectedEffort ? { reasoningEffort: selectedEffort } : {}),
+        ...(selectedMode ? { modeId: selectedMode } : {}),
+        ...(pendingImages.length > 0 ? { attachments: pendingImages } : {}),
+      })
+      updateInput('')
+      setPendingImages([])
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const handleAddAgentTab = async () => {
+    try {
+      const res = await invoke<{ ok: boolean; session?: { id: string } }>('agent.addAgentToSession', {
+        targetId: siblingTabs.groupId ?? sessionId,
+        opts: { runtimeId: meta?.runtimeId || 'builtin' },
+      })
+      if (res.ok && res.session?.id) {
+        onSelectSession(res.session.id)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const usage = timeline?.usage
+  const contextPercent =
+    usage?.contextUsedTokens && usage?.contextMaxTokens
+      ? Math.min(100, Math.round((usage.contextUsedTokens / usage.contextMaxTokens) * 100))
+      : null
+
+  return (
+    <div
+      className="flex flex-col h-full w-full"
+      style={{
+        background: 'var(--desk-bg-solid)',
+        paddingBottom: keyboardInset > 0 ? `${keyboardInset}px` : undefined,
+      }}
+    >
+      {/* Top bar */}
+      <div
+        className="px-2.5 pt-2 pb-2 flex items-center gap-2 shrink-0 safe-top"
+        style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
+      >
+        <button type="button" onClick={onBack} className="m-btn p-1.5" aria-label="返回">
+          <ArrowLeft size={16} />
+        </button>
+        <div className="flex-1 min-w-0">
+          <div className="font-semibold text-[14.5px] truncate">{meta?.title ?? '对话'}</div>
+          <div className="flex items-center gap-1.5 text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            {workspaceName && <span className="truncate">{workspaceName}</span>}
+            {contextPercent !== null && <span className="font-mono">CTX {contextPercent}%</span>}
+          </div>
+        </div>
+        {isRunActive && (
+          <button
+            type="button"
+            onClick={() => void onCancelRun(timeline!.activeRun!.runId)}
+            className="m-btn m-btn-danger py-1 px-2 text-[11.5px]"
+          >
+            <Square size={11} />
+            <span>中止</span>
+          </button>
+        )}
+      </div>
+
+      {/* Horizontal multi-agent tab bar: ALWAYS visible for worker sessions, HIDDEN for router sessions */}
+      {showTabBar && (
+        <div
+          className="px-2.5 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0"
+          style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
+        >
+          {(siblingTabs.activeTabs.length > 0
+            ? siblingTabs.activeTabs
+            : meta
+              ? [{
+                  id: meta.id,
+                  title: meta.title,
+                  runtimeId: meta.runtimeId,
+                  modelId: meta.modelId,
+                  subagentName: meta.subagentName,
+                  tabLabel: meta.tabLabel,
+                  status: 'idle' as const,
+                }]
+              : []
+          ).map((t) => {
+            const active = t.id === sessionId
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => onSelectSession(t.id)}
+                className="px-2.5 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 shrink-0"
+                style={{
+                  background: active ? 'var(--desk-accent)' : 'var(--desk-bg-control)',
+                  color: active ? 'var(--desk-text-on-accent)' : 'var(--desk-text-primary)',
+                }}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{
+                    background:
+                      t.status === 'waiting-approval'
+                        ? 'var(--desk-warning)'
+                        : t.status === 'running'
+                          ? 'var(--desk-running)'
+                          : active
+                            ? 'currentColor'
+                            : 'var(--desk-text-secondary)',
+                  }}
+                />
+                <span>
+                  {formatTabShortLabel({
+                    ...t,
+                    sessionKind: 'worker',
+                    pinned: false,
+                    archived: false,
+                    unread: false,
+                    messageCount: 0,
+                    updatedAt: 0,
+                  })}
+                </span>
+              </button>
+            )
+          })}
+          <button
+            type="button"
+            onClick={() => void handleAddAgentTab()}
+            className="px-2 py-1 rounded-full text-[11.5px] flex items-center gap-1 shrink-0"
+            style={{ background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }}
+          >
+            <Plus size={12} />
+            <span>添加 Agent</span>
+          </button>
+          {siblingTabs.archivedTabs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowArchivedTabs((v) => !v)}
+              className="px-2 py-1 rounded-full text-[11.5px] flex items-center gap-1 shrink-0"
+              style={{ background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }}
+            >
+              <ArchiveRestore size={12} />
+              <span>已归档 ({siblingTabs.archivedTabs.length})</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {showArchivedTabs && siblingTabs.archivedTabs.length > 0 && (
+        <div
+          className="px-3 py-2 flex flex-wrap gap-1.5 shrink-0"
+          style={{ background: 'var(--desk-bg-control)', borderBottom: '1px solid var(--desk-separator)' }}
+        >
+          {siblingTabs.archivedTabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className="m-btn text-[11px] py-1 px-2"
+              onClick={() =>
+                void invoke('agent.restoreAgentTab', { sessionId: t.id }).then(() => {
+                  setShowArchivedTabs(false)
+                  onSelectSession(t.id)
+                })
+              }
+            >
+              <ArchiveRestore size={11} />
+              <span>恢复 {formatTabShortLabel(t)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Conversation stream */}
+      <div className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-3">
+        {timeline?.hasOlder && timeline.nextBeforeMessageId && (
+          <button
+            type="button"
+            className="m-btn self-center text-[11.5px]"
+            onClick={() => void onFetchOlder(sessionId, timeline.nextBeforeMessageId!)}
+          >
+            加载更早消息
+          </button>
+        )}
+
+        {turns.map((entry) => {
+          if (entry.entryKind === 'summary') {
+            return (
+              <div key={entry.id} className="m-card p-2.5 text-[11.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                {entry.message.content}
+              </div>
+            )
+          }
+          if (entry.entryKind === 'error') {
+            return (
+              <div key={entry.id} className="m-card p-2.5 text-[12px]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
+                {entry.message.content}
+              </div>
+            )
+          }
+
+          return (
+            <div key={entry.id} className="flex flex-col gap-2">
+              {entry.userMessage && (
+                <div className="self-end max-w-[88%] flex flex-col items-end gap-1">
+                  {entry.userMessage.provenance && entry.userMessage.provenance.senderKind !== 'user' && (
+                    <span className="m-chip m-chip-warning text-[10px]">
+                      来源：{entry.userMessage.provenance.senderKind}
+                    </span>
+                  )}
+                  <div
+                    className="rounded-2xl rounded-tr-sm px-3 py-2 text-[13.5px] whitespace-pre-wrap break-words"
+                    style={{ background: 'var(--desk-accent)', color: 'var(--desk-text-on-accent)' }}
+                  >
+                    {entry.userMessage.content}
+                  </div>
+                  {(entry.userMessage.attachments ?? []).map((att) => {
+                    const loaded = lazyImages[att.id]
+                    return loaded ? (
+                      <img key={att.id} src={loaded.dataUrl} alt={att.name} className="max-w-[220px] rounded-xl" />
+                    ) : (
+                      <button
+                        key={att.id}
+                        type="button"
+                        onClick={() => void handleLoadAttachment(att.id)}
+                        className="m-btn text-[11px] py-1 px-2"
+                      >
+                        加载图片：{att.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+
+              {entry.workBlocks.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  {entry.workBlocks.map((b, bi) => {
+                    if (b.kind === 'thought') {
+                      const open = expandedThoughts.has(b.id)
+                      return (
+                        <div key={b.id || bi} className="rounded-xl px-2.5 py-1.5 text-[11.5px]" style={{ background: 'var(--desk-bg-control)' }}>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedThoughts((prev) => {
+                                const next = new Set(prev)
+                                if (next.has(b.id)) next.delete(b.id)
+                                else next.add(b.id)
+                                return next
+                              })
+                            }
+                            className="flex items-center gap-1 w-full text-left font-medium"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          >
+                            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                            <span>思考过程</span>
+                          </button>
+                          {open && (
+                            <div className="mt-1 whitespace-pre-wrap opacity-80">{b.text}</div>
+                          )}
+                        </div>
+                      )
+                    }
+                    if (b.kind === 'tool-call') {
+                      return <ToolCallCard key={b.toolCall.id} toolCall={b.toolCall} />
+                    }
+                    return null
+                  })}
+                </div>
+              )}
+
+              {entry.finalReplyBlocks.length > 0 && (
+                <div className="m-card px-3 py-2.5">
+                  {entry.finalReplyBlocks.map((b) => (
+                    <MobileMarkdown key={b.id} content={b.text} />
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        })}
+
+        {/* Active streaming run */}
+        {timeline?.activeRun && (
+          <div className="flex flex-col gap-2">
+            {timeline.activeRun.blocks.map((b, bi) => {
+              if (b.kind === 'thought') {
+                const open = expandedThoughts.has(b.id)
+                return (
+                  <div key={b.id || bi} className="rounded-xl px-2.5 py-1.5 text-[11.5px]" style={{ background: 'var(--desk-bg-control)' }}>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedThoughts((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(b.id)) next.delete(b.id)
+                          else next.add(b.id)
+                          return next
+                        })
+                      }
+                      className="flex items-center gap-1 w-full text-left font-medium"
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                    >
+                      {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      <span>思考中…</span>
+                    </button>
+                    {open && <div className="mt-1 whitespace-pre-wrap opacity-80">{b.text}</div>}
+                  </div>
+                )
+              }
+              if (b.kind === 'tool-call') {
+                return <ToolCallCard key={b.toolCall.id} toolCall={b.toolCall} />
+              }
+              return (
+                <div key={b.id || bi} className="m-card px-3 py-2.5">
+                  <MobileMarkdown content={b.text} />
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {/* Inline pending approvals & questions */}
+        {(timeline?.pendingApprovals ?? []).map((a) => (
+          <ApprovalCard key={a.approvalId} approval={a} onRespond={onRespondApproval} />
+        ))}
+        {(timeline?.pendingQuestions ?? []).map((q) => (
+          <QuestionCard key={q.questionId} question={q} onRespond={onRespondQuestion} />
+        ))}
+
+        {/* Queued messages tray */}
+        {(timeline?.queue ?? []).length > 0 && (
+          <div className="m-card p-2.5 flex flex-col gap-1.5">
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+              排队消息 ({timeline!.queue.length})
+            </div>
+            {timeline!.queue.map((q) => (
+              <div key={q.runId} className="rounded-lg p-2 flex items-center gap-2 text-[12px]" style={{ background: 'var(--desk-bg-control)' }}>
+                <span className="flex-1 truncate">{q.prompt}</span>
+                <button
+                  type="button"
+                  className="m-btn text-[10.5px] py-1 px-1.5"
+                  onClick={() =>
+                    void (onSendQueuedNow
+                      ? onSendQueuedNow(sessionId, q.runId)
+                      : invoke('agent.sendQueuedNow', { sessionId, runId: q.runId }))
+                  }
+                >
+                  立即发
+                </button>
+                <button
+                  type="button"
+                  className="m-btn text-[10.5px] py-1 px-1.5"
+                  onClick={() =>
+                    void (onEditQueuedMessage
+                      ? onEditQueuedMessage(sessionId, q.runId)
+                      : invoke<{ prompt?: string } | null>('agent.editQueuedMessage', {
+                          sessionId,
+                          runId: q.runId,
+                        })
+                    ).then((item) => item?.prompt && updateInput(item.prompt))
+                  }
+                >
+                  编辑
+                </button>
+                <button
+                  type="button"
+                  className="p-1"
+                  aria-label="取消排队"
+                  onClick={() =>
+                    void (onCancelQueuedMessage
+                      ? onCancelQueuedMessage(sessionId, q.runId)
+                      : invoke('agent.cancelQueuedMessage', { sessionId, runId: q.runId }))
+                  }
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Composer */}
+      <div
+        className="px-3 pt-2 pb-2.5 shrink-0 safe-bottom flex flex-col gap-1.5"
+        style={{ background: 'var(--desk-bg-surface)', borderTop: '1px solid var(--desk-separator)' }}
+      >
+        {error && (
+          <div className="text-[11.5px] px-2 py-1 rounded-lg" style={{ background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)' }}>
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div className="text-[11.5px] px-2 py-1 rounded-lg" style={{ background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }}>
+            {notice}
+          </div>
+        )}
+
+        {/* Slash command popup */}
+        {slashMatches.length > 0 && (
+          <div className="m-card overflow-hidden max-h-[160px] overflow-y-auto">
+            {slashMatches.map((cmd) => (
+              <button
+                key={cmd.name}
+                type="button"
+                onClick={() => updateInput(`/${cmd.name} `)}
+                className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-[12px]"
+                style={{ borderBottom: '1px solid var(--desk-separator)' }}
+              >
+                <span className="font-mono font-medium">/{cmd.name}</span>
+                <span className="truncate text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  {cmd.description}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* @ file mention popup */}
+        {mentionQuery && fileSuggestions.length > 0 && (
+          <div className="m-card overflow-hidden max-h-[160px] overflow-y-auto">
+            {fileSuggestions.map((entry) => (
+              <button
+                key={entry.path}
+                type="button"
+                onClick={() => {
+                  const res = applyFileMentionSelection(input, mentionQuery, entry.path)
+                  updateInput(res.text)
+                  setFileSuggestions([])
+                }}
+                className="w-full px-3 py-1.5 text-left text-[11.5px] font-mono truncate"
+                style={{ borderBottom: '1px solid var(--desk-separator)' }}
+              >
+                {entry.kind === 'directory' ? '📁 ' : '📄 '}
+                {entry.path}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Pending image thumbnails */}
+        {pendingImages.length > 0 && (
+          <div className="flex gap-2 overflow-x-auto no-scrollbar">
+            {pendingImages.map((img, i) => (
+              <div key={i} className="relative shrink-0">
+                <img
+                  src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                  alt={img.name}
+                  className="w-12 h-12 object-cover rounded-lg border"
+                  style={{ borderColor: 'var(--desk-border)' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setPendingImages((prev) => prev.filter((_, idx) => idx !== i))}
+                  className="absolute -top-1 -right-1 w-4 h-4 rounded-full flex items-center justify-center text-white"
+                  style={{ background: 'var(--desk-danger)' }}
+                >
+                  <X size={10} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Model / Mode / Reasoning selectors */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          {discovery && discovery.models.length > 0 && (
+            <select
+              value={selectedModel}
+              onChange={(e) => {
+                userEditedComposerRef.current.model = true
+                setSelectedModel(e.target.value)
+              }}
+              className="m-field py-1 px-2 text-[11px] w-auto shrink-0"
+            >
+              {discovery.models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label || m.id}
+                </option>
+              ))}
+            </select>
+          )}
+          {decoratedModes.length > 0 && (
+            <div className="flex items-center gap-1 shrink-0">
+              {activeModeObj?.isDangerous ? (
+                <ShieldOff size={12} style={{ color: 'var(--desk-danger)' }} />
+              ) : (
+                <Shield size={12} style={{ color: 'var(--desk-text-secondary)' }} />
+              )}
+              <select
+                value={selectedMode}
+                onChange={(e) => {
+                  userEditedComposerRef.current.mode = true
+                  setSelectedMode(e.target.value)
+                }}
+                className="m-field py-1 px-2 text-[11px] w-auto"
+                style={{
+                  color: activeModeObj?.isDangerous ? 'var(--desk-danger)' : undefined,
+                  borderColor: activeModeObj?.isDangerous ? 'var(--desk-danger)' : undefined,
+                }}
+              >
+                {decoratedModes.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}{m.isDangerous ? ' ⚠' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          {(discovery?.reasoningOptions ?? []).length > 0 && (
+            <select
+              value={selectedEffort}
+              onChange={(e) => {
+                userEditedComposerRef.current.effort = true
+                setSelectedEffort(e.target.value)
+              }}
+              className="m-field py-1 px-2 text-[11px] w-auto shrink-0"
+            >
+              <option value="">思考：默认</option>
+              {discovery!.reasoningOptions!.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        {/* Input row */}
+        <div className="flex items-end gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              void handleImagePick(e.target.files)
+              e.target.value = ''
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="m-btn p-2.5 shrink-0"
+            aria-label="选择图片"
+          >
+            <ImagePlus size={16} />
+          </button>
+          <textarea
+            rows={1}
+            value={input}
+            onChange={(e) => updateInput(e.target.value)}
+            placeholder="发送消息（/ 指令，@ 文件）…"
+            className="m-field flex-1 max-h-[120px] resize-none py-2"
+          />
+          {isRunActive && timeline?.activeRun && !input.trim() && pendingImages.length === 0 ? (
+            <button
+              type="button"
+              onClick={() => void onCancelRun(timeline.activeRun!.runId)}
+              className="m-btn m-btn-danger p-2.5 shrink-0"
+              aria-label="中止"
+            >
+              <Square size={16} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={sending || (!input.trim() && pendingImages.length === 0)}
+              onClick={() => void handleSend()}
+              className="m-btn m-btn-primary p-2.5 shrink-0"
+              aria-label="发送"
+            >
+              {sending ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

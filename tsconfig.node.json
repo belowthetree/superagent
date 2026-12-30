@@ -19,6 +19,10 @@
     "packages/builtin-plugins/src/plugin-launcher/**/*.ts",
     "packages/builtin-plugins/src/plugin-clock-note/**/*.ts",
     "packages/builtin-plugins/src/plugin-tier2-demo/**/*.ts",
+    "packages/builtin-plugins/src/plugin-remote-bridge/**/*.ts",
+    "packages/remote-protocol/src/**/*.ts",
+    "packages/remote-relay/src/**/*.ts",
+    "packages/remote-client/src/**/*.ts",
     "tests/**/*.ts",
     "electron.vite.config.ts",
     "vitest.config.ts"
