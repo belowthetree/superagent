@@ -9,10 +9,11 @@ export interface WallpaperProps {
   intensity?: number
   /**
    * 极光光斑仅使用 transform 的缓慢漂移效果。
-   * 壁纸移动时桌面上每个模糊面板都需要重新模糊，在性能较弱的 GPU 上建议关闭。
    * 当操作系统请求减少动态效果时会自动禁用。
    */
   motion?: boolean
+  /** 桌面被智体主舞台或牌堆窗口遮挡时暂停动画，降为零 GPU 重绘。 */
+  paused?: boolean
 }
 
 export const WallpaperPlugin: React.FC<WallpaperProps> = ({
@@ -22,6 +23,7 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
   showGridLines = false,
   intensity = 0.7,
   motion = true,
+  paused = false,
 }) => {
   const isLight = theme.presetId === 'glass-light' || theme.presetId === 'neumorph-light'
   const isNeumorph = theme.presetId === 'neumorph-light' || theme.presetId === 'neumorph-dark'
@@ -82,28 +84,31 @@ export const WallpaperPlugin: React.FC<WallpaperProps> = ({
         </>
       )}
 
-      {/* 极光光斑：深色为强调色 + 靛蓝 + 紫色，浅色为白色 + 灰阶。 */}
+      {/* 极光光斑：使用零滤镜开销的径向渐变层替代超大高斯模糊，遮挡时暂停动画。 */}
       {!renderNeumorphRelief && style === 'aurora' && (
         <>
           <div
-            className={`absolute -top-32 -left-24 w-[640px] h-[640px] rounded-full blur-[120px] ${drift('a')}`}
+            className={`absolute -top-44 -left-36 w-[880px] h-[880px] rounded-full ${drift('a')}`}
             style={{
-              background: blobs.a,
-              opacity: (isLight ? 0.3 : 0.26) * intensity,
+              background: `radial-gradient(circle, ${blobs.a} 0%, transparent 70%)`,
+              opacity: (isLight ? 0.34 : 0.3) * intensity,
+              animationPlayState: paused ? 'paused' : 'running',
             }}
           />
           <div
-            className={`absolute top-[28%] right-[-8%] w-[560px] h-[560px] rounded-full blur-[130px] ${drift('b')}`}
+            className={`absolute top-[18%] right-[-14%] w-[780px] h-[780px] rounded-full ${drift('b')}`}
             style={{
-              background: blobs.b,
+              background: `radial-gradient(circle, ${blobs.b} 0%, transparent 70%)`,
+              opacity: (isLight ? 0.3 : 0.28) * intensity,
+              animationPlayState: paused ? 'paused' : 'running',
+            }}
+          />
+          <div
+            className={`absolute bottom-[-24%] left-[24%] w-[860px] h-[620px] rounded-full ${drift('c')}`}
+            style={{
+              background: `radial-gradient(ellipse at center, ${blobs.c} 0%, transparent 70%)`,
               opacity: (isLight ? 0.26 : 0.24) * intensity,
-            }}
-          />
-          <div
-            className={`absolute bottom-[-16%] left-[32%] w-[620px] h-[420px] rounded-full blur-[140px] ${drift('c')}`}
-            style={{
-              background: blobs.c,
-              opacity: (isLight ? 0.22 : 0.2) * intensity,
+              animationPlayState: paused ? 'paused' : 'running',
             }}
           />
         </>

@@ -1,4 +1,3 @@
-import { z } from 'zod'
 import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifest'
 import type { AppearanceConfig, LayoutMode, SimpleRect, SnapZone, ThemeTokens } from './scene-schema'
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
@@ -42,6 +41,7 @@ export interface DeskHostBridge {
   sendHeartbeat(): void
   getWindowRole(): WindowRole
   setOverlayInteractive(interactive: boolean): Promise<void>
+  setSubscribedEvents?(events: string[]): void
 }
 
 export interface SandboxBridge {
@@ -680,16 +680,6 @@ export interface RecoverySnapshot {
   lastError?: string
   failedPlugins: Array<{ id: string; name: string; status: PluginStatus; error?: string }>
 }
-
-export const DeskpPackageSchema = z.object({
-  format: z.literal('superagent-deskp-v1'),
-  exportedAt: z.number(),
-  manifest: z.record(z.string(), z.unknown()),
-  sourceTsx: z.string(),
-  hostJs: z.string().optional(),
-  bundleJs: z.string().optional(),
-  sha256: z.string(),
-})
 
 export interface DeskpPackage {
   format: 'superagent-deskp-v1'

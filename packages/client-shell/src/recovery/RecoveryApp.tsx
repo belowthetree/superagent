@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { AlertTriangle, RotateCcw, Undo2, Play, Trash2, Power } from 'lucide-react'
 import type { PluginRuntimeState, RecoverySnapshot } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { useI18n } from '@superagent/builtin-plugins/client'
+import { useI18n } from '@superagent/builtin-plugins/client/core'
 
 export const RecoveryApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const { l } = useI18n()

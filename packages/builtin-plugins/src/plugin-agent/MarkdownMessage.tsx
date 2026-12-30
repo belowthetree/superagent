@@ -6,7 +6,7 @@ import remarkMath from 'remark-math'
 import remarkBreaks from 'remark-breaks'
 import rehypeKatex from 'rehype-katex'
 import rehypeHighlight from 'rehype-highlight'
-import { all as lowlightAll } from 'lowlight'
+import { common as lowlightCommon } from 'lowlight'
 import {
   AlertTriangle,
   Check,
@@ -48,6 +48,7 @@ export interface MarkdownMessageProps {
   content: string
   className?: string
   variant?: MarkdownMessageVariant
+  streaming?: boolean
   onCopyText?: (text: string) => Promise<void> | void
 }
 
@@ -71,11 +72,20 @@ function trimTrailingNewlineFromLastTextNode(node: HastNode): void {
   trimTrailingNewlineFromLastTextNode(last)
 }
 
+function extractHastText(node: HastNode): string {
+  if (node.type === 'text' && typeof node.value === 'string') return node.value
+  if (!Array.isArray(node.children) || node.children.length === 0) return ''
+  let out = ''
+  for (const child of node.children) {
+    out += extractHastText(child)
+  }
+  return out
+}
+
 /**
  * Marks every `<code>` whose direct parent is `<pre>` with `data-md-code-block="true"`
- * so the custom `code` renderer never applies inline chip styling to block code fences
- * (even when the language is unknown or omitted), and trims the single trailing newline
- * emitted by remark-parse.
+ * and precomputes `data-raw-code` on the AST node (eliminating recursive VDOM text walks),
+ * while trimming the single trailing newline emitted by remark-parse.
  */
 function rehypeMarkBlockCode() {
   const walk = (node: HastNode) => {
@@ -83,11 +93,12 @@ function rehypeMarkBlockCode() {
     const isPre = node.type === 'element' && node.tagName === 'pre'
     for (const child of node.children) {
       if (isPre && child.type === 'element' && child.tagName === 'code') {
+        trimTrailingNewlineFromLastTextNode(child)
         child.properties = {
           ...(child.properties ?? {}),
           'data-md-code-block': 'true',
+          'data-raw-code': extractHastText(child),
         }
-        trimTrailingNewlineFromLastTextNode(child)
       }
       walk(child)
     }
@@ -115,7 +126,7 @@ const REHYPE_PLUGINS: PluggableList = [
   [
     rehypeHighlight,
     {
-      languages: lowlightAll,
+      languages: lowlightCommon,
       detect: false,
       ignoreMissing: true,
       aliases: {
@@ -528,7 +539,11 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
           const codeClassName = typeof only.props.className === 'string' ? only.props.className : ''
           const langMatch = /language-([^\s]+)/.exec(codeClassName)
           const lang = langMatch?.[1] ?? ''
-          const rawCode = extractReactText(only.props.children).replace(/\n$/, '')
+          const astRaw = (only.props as Record<string, unknown>)['data-raw-code']
+          const rawCode =
+            typeof astRaw === 'string'
+              ? astRaw
+              : extractReactText(only.props.children).replace(/\n$/, '')
           return (
             <CodeBlockView lang={lang} rawCode={rawCode} onCopyText={onCopyText}>
               {only}
@@ -813,4 +828,105 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
   )
 }
 
-export const MarkdownMessage = React.memo(MarkdownMessageInner)
+export const MarkdownMessageBlock = React.memo(MarkdownMessageInner)
+
+/**
+ * 在流式生成长文本期间，将位于顶层闭合边界（非代码块、非公式块、非折叠块、非列表/表格延续行）
+ * 之前的已完成段落切分为稳定块交由 `React.memo` 缓存，仅对末尾活跃块做增量重解析，
+ * 将流式 Markdown 复杂度从 O(N^2) 降至 O(N)。一旦流式结束（`streaming=false`），自动退回完整单文档渲染。
+ */
+function splitStreamingMarkdownChunks(raw: string): string[] | null {
+  if (raw.length < 360) return null
+  // 若包含引用式链接定义或脚注语法，保持单文档解析以确保跨段引用完整
+  if (raw.includes('[^') || /^\[[^\]\n]+\]:[ \t]/m.test(raw)) return null
+
+  const lines = raw.split('\n')
+  const chunks: string[] = []
+  let chunkStartLine = 0
+  let fenceChar: '`' | '~' | null = null
+  let fenceLen = 0
+  let inMathBlock = false
+  let detailsDepth = 0
+
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const line = lines[i]
+    const trimmed = line.trim()
+
+    if (fenceChar !== null) {
+      const closeMatch = /^([ \t]{0,3})(`{3,}|~{3,})[ \t]*$/.exec(line)
+      if (closeMatch && closeMatch[2][0] === fenceChar && closeMatch[2].length >= fenceLen) {
+        fenceChar = null
+        fenceLen = 0
+      }
+      continue
+    }
+
+    const openMatch = /^([ \t]{0,3})(`{3,}|~{3,})([^\n]*)$/.exec(line)
+    if (openMatch && !(openMatch[2][0] === '`' && openMatch[3].includes('`'))) {
+      fenceChar = openMatch[2][0] as '`' | '~'
+      fenceLen = openMatch[2].length
+      continue
+    }
+
+    if (trimmed === '$$') {
+      inMathBlock = !inMathBlock
+      continue
+    }
+    if (inMathBlock) continue
+
+    if (/^<details\b/i.test(trimmed)) detailsDepth += 1
+    if (/<\/details>\s*$/i.test(trimmed)) detailsDepth = Math.max(0, detailsDepth - 1)
+    if (detailsDepth > 0) continue
+
+    if (trimmed === '' && i > chunkStartLine) {
+      const nextTrimmed = (lines[i + 1] ?? '').trim()
+      // 不在列表缩进延续或有序列表/引用块紧邻空行处切分
+      if (
+        nextTrimmed !== '' &&
+        !/^(?:[ \t]{2,}|\t|>|[-*+][ \t]|\d+[.)][ \t]|\|)/.test(lines[i + 1] ?? '')
+      ) {
+        const prevLine = (lines[i - 1] ?? '').trim()
+        if (!/^(?:>|[-*+][ \t]|\d+[.)][ \t]|\|)/.test(prevLine)) {
+          const piece = lines.slice(chunkStartLine, i).join('\n').trim()
+          if (piece.length >= 120) {
+            chunks.push(piece)
+            chunkStartLine = i + 1
+          }
+        }
+      }
+    }
+  }
+
+  if (chunks.length === 0) return null
+  const tail = lines.slice(chunkStartLine).join('\n')
+  if (tail.trim().length > 0) {
+    chunks.push(tail)
+  }
+  return chunks.length > 1 ? chunks : null
+}
+
+const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) => {
+  const { content, streaming, className = '', variant = 'default', onCopyText } = props
+  const chunks = useMemo(
+    () => (streaming ? splitStreamingMarkdownChunks(content) : null),
+    [streaming, content]
+  )
+  if (!chunks) {
+    return <MarkdownMessageBlock {...props} />
+  }
+  const isCompact = variant === 'compact'
+  return (
+    <div className={`flex flex-col ${isCompact ? 'gap-1.5' : 'gap-2'} min-w-0 max-w-full ${className}`}>
+      {chunks.map((chunk, idx) => (
+        <MarkdownMessageBlock
+          key={idx}
+          content={chunk}
+          variant={variant}
+          onCopyText={onCopyText}
+        />
+      ))}
+    </div>
+  )
+}
+
+export const MarkdownMessage = React.memo(StreamingAwareMarkdownMessage)

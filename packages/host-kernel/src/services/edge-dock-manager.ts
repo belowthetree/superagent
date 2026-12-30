@@ -1031,6 +1031,7 @@ export class EdgeDockManagerService extends Service {
     this.broadcastState(entry)
     this.syncClickCatcher()
     this.syncCursorPoll()
+    this.syncFullscreenPoll()
     return true
   }
 
@@ -1083,6 +1084,7 @@ export class EdgeDockManagerService extends Service {
       }
       this.syncClickCatcher()
       this.syncCursorPoll()
+      this.syncFullscreenPoll()
       return true
     }
 
@@ -1118,6 +1120,7 @@ export class EdgeDockManagerService extends Service {
       }
       this.syncClickCatcher()
       this.syncCursorPoll()
+      this.syncFullscreenPoll()
     }, EDGE_DOCK_CLOSE_ANIM_MS)
 
     return true
@@ -1145,6 +1148,7 @@ export class EdgeDockManagerService extends Service {
     this.broadcastState(entry)
     this.syncClickCatcher()
     this.syncCursorPoll()
+    this.syncFullscreenPoll()
     return true
   }
 
@@ -1392,10 +1396,17 @@ export class EdgeDockManagerService extends Service {
   }
 
   private syncFullscreenPoll(): void {
+    let hasVisibleOrSuppressed = false
+    for (const entry of this.entries.values()) {
+      if (!this.isEntryHiddenIdle(entry) || entry.suppressedByFullscreen) {
+        hasVisibleOrSuppressed = true
+        break
+      }
+    }
     const needPoll =
       !this.disposed &&
       !this.isPanicActive() &&
-      this.entries.size > 0 &&
+      hasVisibleOrSuppressed &&
       this.canCreateNativeWindow() &&
       Boolean(this.ownerCtx.get('osBridge'))
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bot,
   Copy,
@@ -10,6 +10,7 @@ import {
   HardDrive,
 } from 'lucide-react'
 import {
+  computeVirtualWindow,
   formatFileSize,
   toFsPathKey,
   type ExplorerDirListing,
@@ -39,7 +40,7 @@ export interface FilePreviewPaneProps {
 }
 
 /** 极简安全 Markdown 渲染器（纯 React 节点，无 dangerouslySetInnerHTML） */
-const FlatMarkdown: React.FC<{ content: string }> = ({ content }) => {
+const FlatMarkdown: React.FC<{ content: string }> = React.memo(({ content }) => {
   const lines = content.split(/\r?\n/)
   const nodes: React.ReactNode[] = []
   let inCode = false
@@ -108,7 +109,107 @@ const FlatMarkdown: React.FC<{ content: string }> = ({ content }) => {
   if (inCode) flushCode('code-end')
 
   return <div className="sa-explorer-md">{nodes}</div>
-}
+})
+
+const CODE_LINE_HEIGHT = 20
+const CODE_VIRTUAL_THRESHOLD = 200
+const CODE_VIRTUAL_OVERSCAN = 16
+const MAX_SINGLE_LINE_CHARS = 4096
+
+const VirtualizedCodePreview: React.FC<{ fileKey: string; content: string }> = React.memo(
+  ({ fileKey, content }) => {
+    const lines = useMemo(() => content.split(/\r?\n/), [content])
+    const scrollRef = useRef<HTMLDivElement>(null)
+    const [scrollTop, setScrollTop] = useState(0)
+    const [viewportH, setViewportH] = useState(480)
+
+    useEffect(() => {
+      const el = scrollRef.current
+      if (!el) return
+      setViewportH(el.clientHeight || 480)
+      const ro = new ResizeObserver(() => {
+        setViewportH(el.clientHeight || 480)
+      })
+      ro.observe(el)
+      return () => ro.disconnect()
+    }, [])
+
+    useEffect(() => {
+      setScrollTop(0)
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = 0
+        scrollRef.current.scrollLeft = 0
+      }
+    }, [fileKey])
+
+    if (lines.length <= CODE_VIRTUAL_THRESHOLD) {
+      return (
+        <div ref={scrollRef} className="w-full h-full overflow-auto">
+          <div className="sa-explorer-code">
+            {lines.map((line, i) => {
+              const displayLine =
+                line.length > MAX_SINGLE_LINE_CHARS
+                  ? `${line.slice(0, MAX_SINGLE_LINE_CHARS)} …`
+                  : line
+              return (
+                <div key={i} className="sa-explorer-code-line">
+                  <span className="sa-explorer-code-no">{i + 1}</span>
+                  <span className="flex-1 min-w-0 whitespace-pre-wrap break-all">
+                    {displayLine || ' '}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )
+    }
+
+    const { totalHeight, startIdx, endIdx } = computeVirtualWindow(
+      lines.length,
+      CODE_LINE_HEIGHT,
+      viewportH,
+      scrollTop,
+      CODE_VIRTUAL_OVERSCAN
+    )
+    const visibleLines = lines.slice(startIdx, endIdx)
+
+    return (
+      <div
+        ref={scrollRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        className="w-full h-full overflow-auto"
+      >
+        <div className="sa-explorer-code">
+          <div style={{ position: 'relative', height: totalHeight }}>
+            {visibleLines.map((line, offset) => {
+              const idx = startIdx + offset
+              const displayLine =
+                line.length > MAX_SINGLE_LINE_CHARS
+                  ? `${line.slice(0, MAX_SINGLE_LINE_CHARS)} …`
+                  : line
+              return (
+                <div
+                  key={idx}
+                  className="sa-explorer-code-line"
+                  style={{
+                    position: 'absolute',
+                    top: idx * CODE_LINE_HEIGHT,
+                    left: 0,
+                    height: CODE_LINE_HEIGHT,
+                  }}
+                >
+                  <span className="sa-explorer-code-no">{idx + 1}</span>
+                  <span className="whitespace-pre pr-4">{displayLine || ' '}</span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+    )
+  }
+)
 
 export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   selectedEntry,
@@ -149,7 +250,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
 
   useEffect(() => {
     setImgDims(null)
-  }, [preview?.path])
+  }, [preview?.path, preview?.previewUrl, preview?.mtimeMs, preview?.size])
 
   useEffect(() => {
     return () => {
@@ -335,19 +436,15 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         ) : activePreview.kind === 'markdown' ? (
           <FlatMarkdown content={activePreview.content ?? ''} />
         ) : activePreview.kind === 'text' ? (
-          <div className="sa-explorer-code">
-            {(activePreview.content ?? '').split(/\r?\n/).map((line, i) => (
-              <div key={i} className="sa-explorer-code-line">
-                <span className="sa-explorer-code-no">{i + 1}</span>
-                <span className="flex-1 min-w-0 whitespace-pre-wrap break-all">{line || ' '}</span>
-              </div>
-            ))}
-          </div>
+          <VirtualizedCodePreview
+            fileKey={activePreview.path}
+            content={activePreview.content ?? ''}
+          />
         ) : activePreview.kind === 'image' ? (
           <div className="w-full h-full flex flex-col items-center justify-center p-4 gap-2">
             {/* SVG 严格通过 <img> 隔离渲染，绝不内联 HTML/DOM */}
             <img
-              src={activePreview.dataUrl}
+              src={activePreview.previewUrl ?? activePreview.dataUrl}
               alt={activePreview.name}
               onLoad={(e) => {
                 const img = e.currentTarget
@@ -370,14 +467,19 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           <div className="w-full h-full flex flex-col items-center justify-center p-6 gap-4">
             <FileIcon size={32} style={{ color: 'var(--desk-text-secondary)' }} />
             <div className="text-[13px] font-medium">{activePreview.name}</div>
-            <audio key={activePreview.path} controls src={activePreview.dataUrl} className="w-full max-w-[360px]" />
+            <audio
+              key={activePreview.previewUrl ?? `${activePreview.path}:${activePreview.mtimeMs}:${activePreview.size}`}
+              controls
+              src={activePreview.previewUrl ?? activePreview.dataUrl}
+              className="w-full max-w-[360px]"
+            />
           </div>
         ) : activePreview.kind === 'video' ? (
           <div className="w-full h-full flex flex-col items-center justify-center p-4 gap-2">
             <video
-              key={activePreview.path}
+              key={activePreview.previewUrl ?? `${activePreview.path}:${activePreview.mtimeMs}:${activePreview.size}`}
               controls
-              src={activePreview.dataUrl}
+              src={activePreview.previewUrl ?? activePreview.dataUrl}
               className="max-w-full max-h-full"
               style={{ borderRadius: 'var(--desk-radius-sm)' }}
             />

@@ -26,7 +26,7 @@ import {
   type NotificationLevel,
   type ThemeTokens,
 } from '@superagent/shared'
-import { useI18n } from '@superagent/builtin-plugins/client'
+import { useI18n } from '@superagent/builtin-plugins/client/core'
 import type { HostRpcService } from '../client-kernel'
 
 export interface NotificationEdgeDrawerProps {
@@ -62,23 +62,26 @@ function actionIcon(kind: NotificationAction['kind']): React.ReactNode {
   return <MessageSquare size={11} />
 }
 
-function computeCountdownFraction(
+function computeCountdownTiming(
   item: DesktopNotification,
   hoverPaused: boolean,
-  nowMs: number
-): number {
-  if (item.displayMode !== 'transient') return 0
+  baseNowMs: number
+): { fraction: number; remainingMs: number } {
+  if (item.displayMode !== 'transient') return { fraction: 0, remainingMs: 0 }
   const total = Math.max(1, item.durationMs ?? NOTIFICATION_DEFAULT_DURATION_MS)
   if (hoverPaused && item.remainingMs !== undefined) {
-    return Math.max(0, Math.min(1, item.remainingMs / total))
+    const rem = Math.max(0, item.remainingMs)
+    return { fraction: Math.max(0, Math.min(1, rem / total)), remainingMs: rem }
   }
   if (item.expiresAt !== undefined) {
-    return Math.max(0, Math.min(1, (item.expiresAt - nowMs) / total))
+    const rem = Math.max(0, item.expiresAt - baseNowMs)
+    return { fraction: Math.max(0, Math.min(1, rem / total)), remainingMs: rem }
   }
   if (item.remainingMs !== undefined) {
-    return Math.max(0, Math.min(1, item.remainingMs / total))
+    const rem = Math.max(0, item.remainingMs)
+    return { fraction: Math.max(0, Math.min(1, rem / total)), remainingMs: rem }
   }
-  return 1
+  return { fraction: 1, remainingMs: total }
 }
 
 export function computeNotificationDrawerHeightDip(
@@ -130,7 +133,6 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
   const [state, setState] = useState<NotificationCenterState | null>(initialState)
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
-  const [nowMs, setNowMs] = useState(() => Date.now())
   const headerRef = useRef<HTMLDivElement | null>(null)
   const listInnerRef = useRef<HTMLDivElement | null>(null)
   const lastReportedHeightRef = useRef<number>(0)
@@ -162,22 +164,6 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
       }
     }
   }, [])
-
-  const hasActiveTransient = Boolean(
-    state &&
-      !state.historyOpen &&
-      !state.hoverPaused &&
-      state.active.some((n) => n.displayMode === 'transient')
-  )
-
-  useEffect(() => {
-    if (!hasActiveTransient) return
-    setNowMs(Date.now())
-    const id = window.setInterval(() => {
-      setNowMs(Date.now())
-    }, 80)
-    return () => window.clearInterval(id)
-  }, [hasActiveTransient, state?.ts])
 
   const phase = dockState.phase
   const isDrawerVisible = phase === 'open' || phase === 'pinned'
@@ -235,14 +221,15 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
     rpc,
   ])
 
+  const baseNowMs = state?.ts ?? Date.now()
   const formatTimeLabel = useMemo(() => {
     return (ts: number): string => {
-      const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000))
+      const diffSec = Math.max(0, Math.floor((baseNowMs - ts) / 1000))
       if (diffSec < 60) return l('刚刚', 'Just now')
       if (diffSec < 3600) return l('{m} 分钟前', '{m}m ago', { m: Math.floor(diffSec / 60) })
       return formatDateTime(ts)
     }
-  }, [nowMs, l, formatDateTime])
+  }, [baseNowMs, l, formatDateTime])
 
   const handleAction = async (notif: DesktopNotification, action: NotificationAction) => {
     try {
@@ -293,9 +280,9 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
     const canExpand = shouldOfferExpand(item.message)
     const isPersistent = item.displayMode === 'persistent' && !isHistory
     const isTransient = item.displayMode === 'transient' && !isHistory
-    const progress = isTransient
-      ? computeCountdownFraction(item, Boolean(state?.hoverPaused), nowMs)
-      : 0
+    const timing = isTransient
+      ? computeCountdownTiming(item, Boolean(state?.hoverPaused), state?.ts ?? Date.now())
+      : { fraction: 0, remainingMs: 0 }
 
     return (
       <div
@@ -448,20 +435,29 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
           )}
         </div>
 
-        {/* transient 底部 2px 倒计时条（悬停暂停） */}
+        {/* transient 底部 2px 倒计时条（纯合成器 CSS scaleX 动画，悬停暂停，零 JS 定时器重绘） */}
         {isTransient && (
           <div
             className="absolute left-0 right-0 bottom-0 h-[2px] overflow-hidden"
             style={{ background: 'var(--desk-separator)' }}
           >
             <div
+              key={`${item.id}:${item.updatedAt}:${item.expiresAt ?? ''}:${Boolean(state?.hoverPaused)}`}
               className="h-full origin-left"
-              style={{
-                background: color,
-                transform: `scaleX(${progress.toFixed(4)})`,
-                opacity: state?.hoverPaused ? 0.55 : 0.9,
-                transition: state?.hoverPaused ? 'none' : 'transform 80ms linear',
-              }}
+              style={
+                state?.hoverPaused
+                  ? {
+                      background: color,
+                      opacity: 0.55,
+                      transform: `scaleX(${timing.fraction.toFixed(4)})`,
+                    }
+                  : ({
+                      background: color,
+                      opacity: 0.9,
+                      '--desk-countdown-from': timing.fraction.toFixed(4),
+                      animation: `desk-notif-countdown ${Math.max(1, Math.round(timing.remainingMs))}ms linear forwards`,
+                    } as React.CSSProperties)
+              }
             />
           </div>
         )}

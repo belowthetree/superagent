@@ -224,22 +224,29 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
 
   useEffect(() => {
     if (!onResolveAppIcons || matchedApps.length === 0) return
-    const missing: string[] = []
+    const candidates: string[] = []
     for (const app of matchedApps) {
       if (app.icon || resolvedIcons[app.path] || requestedIconsRef.current.has(app.path)) continue
-      requestedIconsRef.current.add(app.path)
-      missing.push(app.path)
+      candidates.push(app.path)
     }
-    if (missing.length === 0) return
+    if (candidates.length === 0) return
     let cancelled = false
-    void onResolveAppIcons(missing)
-      .then((map) => {
-        if (cancelled || !map || Object.keys(map).length === 0) return
-        setResolvedIcons((prev) => ({ ...prev, ...map }))
-      })
-      .catch(() => undefined)
+    const timer = window.setTimeout(() => {
+      const missing = candidates.filter((p) => !requestedIconsRef.current.has(p))
+      if (missing.length === 0) return
+      for (const p of missing) {
+        requestedIconsRef.current.add(p)
+      }
+      void onResolveAppIcons(missing)
+        .then((map) => {
+          if (cancelled || !map || Object.keys(map).length === 0) return
+          setResolvedIcons((prev) => ({ ...prev, ...map }))
+        })
+        .catch(() => undefined)
+    }, 100)
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
     }
   }, [matchedApps, onResolveAppIcons, resolvedIcons])
 

@@ -715,19 +715,64 @@ async function resolveChild(directory: string, dirent: Dirent): Promise<ChildEnt
   return null
 }
 
+const DIR_CHILDREN_CACHE_TTL_MS = 8_000
+const DIR_CHILDREN_CACHE_MAX = 2_048
+const childNameCollator = new Intl.Collator(undefined, { numeric: false, sensitivity: 'variant' })
+const dirChildrenCache = new Map<
+  string,
+  { expiresAt: number; entries: ChildEntry[] | Promise<ChildEntry[]> }
+>()
+const resolvedDirCache = new Map<string, { expiresAt: number; resolved: string | null }>()
+
+function pruneDirChildrenCache(now: number): void {
+  if (dirChildrenCache.size <= DIR_CHILDREN_CACHE_MAX) return
+  for (const [k, v] of dirChildrenCache) {
+    if (v.expiresAt <= now || dirChildrenCache.size > DIR_CHILDREN_CACHE_MAX) {
+      dirChildrenCache.delete(k)
+    }
+    if (dirChildrenCache.size <= DIR_CHILDREN_CACHE_MAX) break
+  }
+}
+
+async function loadDirectoryChildren(directory: string): Promise<ChildEntry[]> {
+  const now = Date.now()
+  const cached = dirChildrenCache.get(directory)
+  if (cached && cached.expiresAt > now) {
+    return cached.entries
+  }
+  const loadPromise = (async (): Promise<ChildEntry[]> => {
+    let dirents: Dirent[]
+    try {
+      dirents = await fsp.readdir(directory, { withFileTypes: true })
+    } catch {
+      return []
+    }
+    dirents.sort((a, b) => childNameCollator.compare(a.name, b.name))
+    const resolvedList: ChildEntry[] = []
+    for (const dirent of dirents) {
+      const child = await resolveChild(directory, dirent)
+      if (child) resolvedList.push(child)
+    }
+    dirChildrenCache.set(directory, {
+      expiresAt: Date.now() + DIR_CHILDREN_CACHE_TTL_MS,
+      entries: resolvedList,
+    })
+    pruneDirChildrenCache(Date.now())
+    return resolvedList
+  })()
+  dirChildrenCache.set(directory, {
+    expiresAt: now + DIR_CHILDREN_CACHE_TTL_MS,
+    entries: loadPromise,
+  })
+  return loadPromise
+}
+
 async function* readChildren(directory: string, input: SearchInput): AsyncGenerator<ChildEntry> {
   if (input.signal.aborted) return
-  let dirents: Dirent[]
-  try {
-    dirents = await fsp.readdir(directory, { withFileTypes: true })
-  } catch {
-    return
-  }
-  dirents.sort((a, b) => a.name.localeCompare(b.name))
-  for (const dirent of dirents) {
+  const children = await loadDirectoryChildren(directory)
+  for (const child of children) {
     if (input.signal.aborted) return
-    const child = await resolveChild(directory, dirent)
-    if (child) yield child
+    yield child
   }
 }
 
@@ -883,10 +928,25 @@ function normalizeLimit(limit: number | undefined): number {
 }
 
 async function resolveDirectory(inputPath: string): Promise<string | null> {
-  const resolved = await fsp.realpath(path.resolve(inputPath)).catch(() => null)
-  if (!resolved) return null
+  const key = path.resolve(inputPath)
+  const now = Date.now()
+  const hit = resolvedDirCache.get(key)
+  if (hit && hit.expiresAt > now) {
+    return hit.resolved
+  }
+  const resolved = await fsp.realpath(key).catch(() => null)
+  if (!resolved) {
+    resolvedDirCache.set(key, { expiresAt: now + 2_000, resolved: null })
+    return null
+  }
   const st = await fsp.stat(resolved).catch(() => null)
-  return st?.isDirectory() ? resolved : null
+  const val = st?.isDirectory() ? resolved : null
+  if (resolvedDirCache.size >= 256) {
+    const oldest = resolvedDirCache.keys().next().value
+    if (oldest !== undefined) resolvedDirCache.delete(oldest)
+  }
+  resolvedDirCache.set(key, { expiresAt: now + DIR_CHILDREN_CACHE_TTL_MS, resolved: val })
+  return val
 }
 
 /**
@@ -894,9 +954,14 @@ async function resolveDirectory(inputPath: string): Promise<string | null> {
  * `.gitignore` filtering, exact retrieval, and Paseo-style tiered ranking.
  */
 export async function searchDirectoryEntries(
-  options: SearchDirectoryEntriesOptions
+  options: SearchDirectoryEntriesOptions & { signal?: AbortSignal }
 ): Promise<AgentFileSuggestionEntry[]> {
   const deadline = new AbortController()
+  const onExternalAbort = () => deadline.abort()
+  if (options.signal) {
+    if (options.signal.aborted) return []
+    options.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
   const deadlineTimer = setTimeout(
     () => deadline.abort(),
     options.deadlineMs ?? DEFAULT_SEARCH_DEADLINE_MS
@@ -999,6 +1064,9 @@ export async function searchDirectoryEntries(
   try {
     return (await Promise.race([searchPromise, expired])) ?? collectResults(activeInput, exactEntry)
   } finally {
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort)
+    }
     clearTimeout(deadlineTimer)
     deadline.abort()
     searchPromise.catch(() => undefined)
@@ -1015,6 +1083,7 @@ export async function searchWorkspaceFileSuggestions(input: {
   includeFiles?: boolean
   includeDirectories?: boolean
   deadlineMs?: number
+  signal?: AbortSignal
 }): Promise<AgentFileSuggestionsResponse> {
   const trimmedCwd = input.cwd?.trim()
   const envExpandedCwd = trimmedCwd ? expandEnvPlaceholders(trimmedCwd, process.env).trim() : ''
@@ -1036,6 +1105,7 @@ export async function searchWorkspaceFileSuggestions(input: {
         includeDirectories: input.includeDirectories ?? true,
         limit: input.limit,
         deadlineMs: input.deadlineMs,
+        signal: input.signal,
       })
       return {
         entries,
@@ -1073,6 +1143,7 @@ export async function searchWorkspaceFileSuggestions(input: {
       includeDirectories: input.includeDirectories ?? true,
       limit: input.limit,
       deadlineMs: input.deadlineMs,
+      signal: input.signal,
     })
     return {
       entries,

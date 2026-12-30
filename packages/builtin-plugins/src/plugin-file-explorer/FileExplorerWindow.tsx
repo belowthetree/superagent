@@ -98,6 +98,12 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
   deckRef.current = deck
   const currentListingRef = useRef<ExplorerDirListing | null>(null)
   currentListingRef.current = currentListing
+  const parentListingRef = useRef<ExplorerDirListing | null>(null)
+  parentListingRef.current = parentListing
+  const childListingRef = useRef<ExplorerDirListing | null>(null)
+  childListingRef.current = childListing
+  const lastShowHiddenRef = useRef<boolean | null>(null)
+  const lastRememberedDirRef = useRef<string>('')
 
   const activePage = deck.pages[deck.activePageIndex] ?? deck.pages[0]
 
@@ -176,6 +182,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
         setDrives(drivesRes.drives)
       }
       const cfg = stateRes?.config ?? DEFAULT_EXPLORER_CONFIG
+      lastRememberedDirRef.current = cfg.lastDirPath || ''
       setTreeWidth(cfg.treeWidthPx || DEFAULT_EXPLORER_CONFIG.treeWidthPx)
       const queuedPath = queuedOpenPathRef.current ?? stateRes?.pendingOpenPath ?? null
       queuedOpenPathRef.current = null
@@ -238,18 +245,19 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     }
   }, [rpc, dispatch, resolveOpenTarget])
 
-  // 轻量记忆当前所在目录（仅初始化完成后防抖持久化，避免启动期覆盖 lastDirPath）
+  // 轻量记忆当前所在目录（写入插件独立 KV 存储，不污染 desk.patch.yml 全局配置广播）
   useEffect(() => {
     if (!initialized || !activePage?.currentPath) return
+    const targetPath = activePage.currentPath
+    if (toFsPathKey(targetPath) === toFsPathKey(lastRememberedDirRef.current)) return
     const timer = window.setTimeout(() => {
-      void rpc
-        .invoke('explorer.updateConfig', { lastDirPath: activePage.currentPath })
-        .catch(() => undefined)
+      lastRememberedDirRef.current = targetPath
+      void rpc.invoke('explorer.rememberDir', targetPath).catch(() => undefined)
     }, 350)
     return () => window.clearTimeout(timer)
   }, [rpc, initialized, activePage?.currentPath])
 
-  // 加载当前目录与上级目录（仅当次 reloadTick 变更时绕过 LRU 缓存）
+  // 加载当前目录与上级目录（优先复用右栏子目录或左栏父目录已加载快照，仅 reloadTick 变更时绕过缓存）
   useEffect(() => {
     if (!initialized || !activePage?.currentPath) return
     const curSeq = ++curSeqRef.current
@@ -258,48 +266,83 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
     const parentDir = getParentDirPath(dir)
     const bypass = reloadTick !== lastCurReloadTickRef.current
     lastCurReloadTickRef.current = reloadTick
+    const showHiddenChanged =
+      lastShowHiddenRef.current !== null && lastShowHiddenRef.current !== activePage.showHidden
+    lastShowHiddenRef.current = activePage.showHidden
+    const prevCurrent = currentListingRef.current
+    const prevParent = parentListingRef.current
+    const prevChild = childListingRef.current
 
-    setCurrentLoading(true)
-    void listDirRpc(dir, { bypassCache: bypass, showHidden: activePage.showHidden })
-      .then((res) => {
-        if (curSeq !== curSeqRef.current) return
-        setCurrentListing(res)
-        setCurrentLoading(false)
-        const curPage = deckRef.current.pages[deckRef.current.activePageIndex]
-        const sorted = curPage
-          ? sortAndFilterExplorerEntries(res.entries, {
-              filterQuery: curPage.filterQuery,
-              sortBy: curPage.sortBy,
-              sortDir: curPage.sortDir,
-              showHidden: curPage.showHidden,
-            })
-          : res.entries
-        const exists = Boolean(resolveVisibleSelectedEntry(sorted, curPage?.selectedPath ?? null))
-        if (!exists) {
-          dispatch({ type: 'select-entry', path: sorted[0]?.path ?? null })
-        }
-      })
-      .catch(() => {
-        if (curSeq === curSeqRef.current) setCurrentLoading(false)
-      })
+    const applyResolvedCurrent = (res: ExplorerDirListing) => {
+      setCurrentListing(res)
+      setCurrentLoading(false)
+      const curPage = deckRef.current.pages[deckRef.current.activePageIndex]
+      const sorted = curPage
+        ? sortAndFilterExplorerEntries(res.entries, {
+            filterQuery: curPage.filterQuery,
+            sortBy: curPage.sortBy,
+            sortDir: curPage.sortDir,
+            showHidden: curPage.showHidden,
+          })
+        : res.entries
+      const exists = Boolean(resolveVisibleSelectedEntry(sorted, curPage?.selectedPath ?? null))
+      if (!exists) {
+        dispatch({ type: 'select-entry', path: sorted[0]?.path ?? null })
+      }
+    }
+
+    const dirKey = toFsPathKey(dir)
+    const reusableCurrent =
+      !bypass && !showHiddenChanged
+        ? prevChild && !prevChild.error && toFsPathKey(prevChild.path) === dirKey
+          ? prevChild
+          : prevParent && !prevParent.error && toFsPathKey(prevParent.path) === dirKey
+            ? prevParent
+            : null
+        : null
+
+    if (reusableCurrent) {
+      applyResolvedCurrent(reusableCurrent)
+    } else {
+      setCurrentLoading(true)
+      void listDirRpc(dir, { bypassCache: bypass, showHidden: activePage.showHidden })
+        .then((res) => {
+          if (curSeq !== curSeqRef.current) return
+          applyResolvedCurrent(res)
+        })
+        .catch(() => {
+          if (curSeq === curSeqRef.current) setCurrentLoading(false)
+        })
+    }
 
     if (!parentDir) {
       setParentListing(null)
     } else {
-      if (
-        currentListingRef.current &&
-        toFsPathKey(currentListingRef.current.path) === toFsPathKey(parentDir)
-      ) {
-        setParentListing(currentListingRef.current)
+      const parentKey = toFsPathKey(parentDir)
+      const reusableParent =
+        !bypass && !showHiddenChanged
+          ? prevCurrent && !prevCurrent.error && toFsPathKey(prevCurrent.path) === parentKey
+            ? prevCurrent
+            : prevParent && !prevParent.error && toFsPathKey(prevParent.path) === parentKey
+              ? prevParent
+              : null
+          : null
+
+      if (reusableParent) {
+        setParentListing(reusableParent)
+      } else {
+        if (prevCurrent && toFsPathKey(prevCurrent.path) === parentKey) {
+          setParentListing(prevCurrent)
+        }
+        void listDirRpc(parentDir, { bypassCache: bypass, showHidden: activePage.showHidden })
+          .then((res) => {
+            if (parentSeq !== parentSeqRef.current) return
+            setParentListing(res)
+          })
+          .catch(() => {
+            if (parentSeq === parentSeqRef.current) setParentListing(null)
+          })
       }
-      void listDirRpc(parentDir, { bypassCache: bypass, showHidden: activePage.showHidden })
-        .then((res) => {
-          if (parentSeq !== parentSeqRef.current) return
-          setParentListing(res)
-        })
-        .catch(() => {
-          if (parentSeq === parentSeqRef.current) setParentListing(null)
-        })
     }
   }, [initialized, activePage?.currentPath, activePage?.showHidden, reloadTick, listDirRpc, dispatch])
 

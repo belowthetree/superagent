@@ -295,9 +295,14 @@ export class OSBridgeService extends Service {
     originalParent: null,
     originalParents: new Map<bigint, bigint>(),
   }
-  private readonly clipboardState: { timer: NodeJS.Timeout | null; lastText: string } = {
+  private readonly clipboardState: {
+    timer: NodeJS.Timeout | null
+    lastText: string
+    lastSeq: number | null
+  } = {
     timer: null,
     lastText: '',
+    lastSeq: null,
   }
   private readonly appCache: { ts: number; apps: OsAppInfo[] } = { ts: 0, apps: [] }
   private readonly fileCache: { ts: number; files: OsFileInfo[] } = { ts: 0, files: [] }
@@ -413,6 +418,25 @@ export class OSBridgeService extends Service {
     string,
     { reqW: number; reqH: number; actualW: number; actualH: number }
   >()
+  private readonly lastRequestedSizes = new Map<string, { reqW: number; reqH: number }>()
+  private readonly pidExeCache = new Map<
+    number,
+    { ts: number; exePath: string | undefined; processName: string | undefined }
+  >()
+  private readonly monitorInfoCache = new Map<
+    bigint,
+    { ts: number; boundsPx: SimpleRect; deviceName: string }
+  >()
+  private fastWindowsCache: { ts: number; wins: OsWindowInfo[] } | null = null
+  private readonly enumWindowsState: {
+    cb: any
+    w32: Win32Bindings | null
+    activeFn: ((hwndRaw: number | bigint) => boolean) | null
+  } = {
+    cb: null,
+    w32: null,
+    activeFn: null,
+  }
 
   constructor(ctx: Context, electronDeps: ElectronOsDeps = {}) {
     super(ctx, 'osBridge')
@@ -430,11 +454,103 @@ export class OSBridgeService extends Service {
       this.clearWindowSettleTimer()
       this.dwmFramePadCache.clear()
       this.minSizeClampCache.clear()
+      this.lastRequestedSizes.clear()
+      this.pidExeCache.clear()
+      this.monitorInfoCache.clear()
+      this.fastWindowsCache = null
+      if (this.enumWindowsState.cb && this.enumWindowsState.w32) {
+        try {
+          this.enumWindowsState.w32.koffi.unregister(this.enumWindowsState.cb)
+        } catch {
+          // 忽略注销失败
+        }
+        this.enumWindowsState.cb = null
+        this.enumWindowsState.w32 = null
+        this.enumWindowsState.activeFn = null
+      }
       this.unregisterTopAppBar()
       this.restoreTaskbarOnExit()
       this.stopAltTabHook()
       this.closeTaskbarGuardEvent()
     }, 'os-bridge:cleanup')
+  }
+
+  private invalidateFastWindowsCache(): void {
+    this.fastWindowsCache = null
+  }
+
+  private rememberIconCache(key: string, value: string | null): void {
+    if (this.iconCache.has(key)) {
+      this.iconCache.delete(key)
+    } else if (this.iconCache.size >= ICON_CACHE_MAX) {
+      const oldest = this.iconCache.keys().next().value
+      if (oldest !== undefined) {
+        this.iconCache.delete(oldest)
+      }
+    }
+    this.iconCache.set(key, value)
+  }
+
+  private runEnumWindows(w32: Win32Bindings, fn: (hwndRaw: number | bigint) => boolean): void {
+    if (!this.enumWindowsState.cb || this.enumWindowsState.w32 !== w32) {
+      if (this.enumWindowsState.cb && this.enumWindowsState.w32) {
+        try {
+          this.enumWindowsState.w32.koffi.unregister(this.enumWindowsState.cb)
+        } catch {
+          // 忽略
+        }
+      }
+      this.enumWindowsState.w32 = w32
+      this.enumWindowsState.cb = w32.koffi.register(
+        (hwndRaw: number | bigint) => {
+          const active = this.enumWindowsState.activeFn
+          return active ? active(hwndRaw) : false
+        },
+        w32.koffi.pointer(w32.EnumWindowsProto)
+      )
+    }
+
+    if (this.enumWindowsState.activeFn !== null) {
+      // 防御极罕见的重入调用
+      const tempCb = w32.koffi.register(fn, w32.koffi.pointer(w32.EnumWindowsProto))
+      try {
+        w32.EnumWindows(tempCb, 0)
+      } finally {
+        w32.koffi.unregister(tempCb)
+      }
+      return
+    }
+
+    this.enumWindowsState.activeFn = fn
+    try {
+      w32.EnumWindows(this.enumWindowsState.cb, 0)
+    } finally {
+      this.enumWindowsState.activeFn = null
+    }
+  }
+
+  signalLauncherReady(): boolean {
+    const evName = process.env.SUPERAGENT_LAUNCHER_READY_EVENT
+    if (!evName) return false
+    delete process.env.SUPERAGENT_LAUNCHER_READY_EVENT
+    const w32 = this.loadWin32()
+    if (!w32?.CreateEventW || !w32.SetEvent || !w32.CloseHandle) return false
+    let handle = 0n
+    try {
+      handle = BigInt(w32.CreateEventW(0n, true, false, evName))
+      if (handle === 0n) return false
+      return Boolean(w32.SetEvent(handle))
+    } catch {
+      return false
+    } finally {
+      if (handle !== 0n) {
+        try {
+          w32.CloseHandle(handle)
+        } catch {
+          // 忽略
+        }
+      }
+    }
   }
 
   private clearWindowSettleTimer(hwndStr?: string): void {
@@ -657,9 +773,20 @@ export class OSBridgeService extends Service {
     }
   }
 
+  private readClipboardSequenceNumber(): number | null {
+    const w32 = this.loadWin32()
+    if (!w32?.GetClipboardSequenceNumber) return null
+    try {
+      return Number(w32.GetClipboardSequenceNumber())
+    } catch {
+      return null
+    }
+  }
+
   private startClipboardWatcher(): void {
     const cb = this.electronDeps.clipboard
     if (!cb) return
+    this.clipboardState.lastSeq = this.readClipboardSequenceNumber()
     void Promise.resolve(cb.readText())
       .then((t) => {
         this.clipboardState.lastText = typeof t === 'string' ? t : ''
@@ -668,6 +795,11 @@ export class OSBridgeService extends Service {
         this.clipboardState.lastText = ''
       })
     this.clipboardState.timer = setInterval(() => {
+      const seq = this.readClipboardSequenceNumber()
+      if (seq !== null && this.clipboardState.lastSeq !== null && seq === this.clipboardState.lastSeq) {
+        return
+      }
+      this.clipboardState.lastSeq = seq
       void Promise.resolve(cb.readText())
         .then((text) => {
           if (typeof text === 'string' && text && text !== this.clipboardState.lastText) {
@@ -697,6 +829,7 @@ export class OSBridgeService extends Service {
       this.electronDeps.clipboard.writeText(text)
     }
     this.clipboardState.lastText = text
+    this.clipboardState.lastSeq = this.readClipboardSequenceNumber()
     return true
   }
 
@@ -709,6 +842,8 @@ export class OSBridgeService extends Service {
   }
 
   setDisplaySnapshot(displays: readonly DisplayMetrics[]): void {
+    this.monitorInfoCache.clear()
+    this.invalidateFastWindowsCache()
     this.displaySnapshotState.displays = displays.map((d) => ({
       ...d,
       boundsDip: { ...d.boundsDip },
@@ -814,6 +949,11 @@ export class OSBridgeService extends Service {
     hMonitor: bigint
   ): { boundsPx: SimpleRect; deviceName: string } | null {
     if (hMonitor === 0n || !w32.GetMonitorInfoW) return null
+    const now = Date.now()
+    const cached = this.monitorInfoCache.get(hMonitor)
+    if (cached && now - cached.ts < 5000) {
+      return { boundsPx: cached.boundsPx, deviceName: cached.deviceName }
+    }
     try {
       const info = {
         cbSize: w32.monitorInfoExSize,
@@ -831,7 +971,9 @@ export class OSBridgeService extends Service {
         h: Math.max(0, Number(rc.bottom) - Number(rc.top)),
       }
       if (boundsPx.w <= 0 || boundsPx.h <= 0) return null
-      return { boundsPx, deviceName: decodeUtf16Array(info.szDevice) }
+      const deviceName = decodeUtf16Array(info.szDevice)
+      this.monitorInfoCache.set(hMonitor, { ts: now, boundsPx, deviceName })
+      return { boundsPx, deviceName }
     } catch {
       return null
     }
@@ -1002,7 +1144,8 @@ export class OSBridgeService extends Service {
     let mode: DesktopAttachStatus['mode'] = 'workerw-sibling'
 
     // 经典 Win10 / Win11 23H2 模式：位于 SHELLDLL_DefView 后方的同级 WorkerW
-    const cb = w32.koffi.register((hwnd: number) => {
+    this.runEnumWindows(w32, (hwndRaw: number | bigint) => {
+      const hwnd = Number(hwndRaw)
       const shellView = w32.FindWindowExW(hwnd, 0, 'SHELLDLL_DefView', null)
       if (shellView) {
         const nextWorker = w32.FindWindowExW(0, hwnd, 'WorkerW', null)
@@ -1012,13 +1155,7 @@ export class OSBridgeService extends Service {
         }
       }
       return true
-    }, w32.koffi.pointer(w32.EnumWindowsProto))
-
-    try {
-      w32.EnumWindows(cb, 0)
-    } finally {
-      w32.koffi.unregister(cb)
-    }
+    })
 
     // Win11 24H2 兜底：WorkerW 可能是 Progman 的直接子窗口
     if (!workerW) {
@@ -1138,20 +1275,32 @@ export class OSBridgeService extends Service {
     return this.getDesktopAttachStatus()
   }
 
-  private getProcessExePath(w32: Win32Bindings, pid: number): string | undefined {
-    if (!pid) return undefined
+  private getProcessExeInfo(
+    w32: Win32Bindings,
+    pid: number
+  ): { exePath: string | undefined; processName: string | undefined } {
+    if (!pid) return { exePath: undefined, processName: undefined }
+    const now = Date.now()
+    const cached = this.pidExeCache.get(pid)
+    if (cached && now - cached.ts < 60_000) {
+      return { exePath: cached.exePath, processName: cached.processName }
+    }
     let hProc = 0n
+    let exePath: string | undefined
     try {
       hProc = BigInt(w32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
-      if (!hProc) return undefined
-      const pathBuf = new Uint16Array(512)
-      const lenPtr = [pathBuf.length]
-      if (!w32.QueryFullProcessImageNameW(hProc, 0, pathBuf, lenPtr)) return undefined
-      const len = lenPtr[0]
-      if (len <= 0) return undefined
-      return Buffer.from(pathBuf.buffer, 0, len * 2).toString('utf16le')
+      if (hProc) {
+        const pathBuf = new Uint16Array(512)
+        const lenPtr = [pathBuf.length]
+        if (w32.QueryFullProcessImageNameW(hProc, 0, pathBuf, lenPtr)) {
+          const len = lenPtr[0]
+          if (len > 0) {
+            exePath = Buffer.from(pathBuf.buffer, 0, len * 2).toString('utf16le')
+          }
+        }
+      }
     } catch {
-      return undefined
+      exePath = undefined
     } finally {
       if (hProc) {
         try {
@@ -1161,6 +1310,17 @@ export class OSBridgeService extends Service {
         }
       }
     }
+    const processName = exePath ? path.basename(exePath, path.extname(exePath)) : undefined
+    if (this.pidExeCache.size >= 512) {
+      const oldest = this.pidExeCache.keys().next().value
+      if (oldest !== undefined) this.pidExeCache.delete(oldest)
+    }
+    this.pidExeCache.set(pid, { ts: now, exePath, processName })
+    return { exePath, processName }
+  }
+
+  private getProcessExePath(w32: Win32Bindings, pid: number): string | undefined {
+    return this.getProcessExeInfo(w32, pid).exePath
   }
 
   isAppBarSupported(): boolean {
@@ -2350,6 +2510,7 @@ export class OSBridgeService extends Service {
   applyWindowRectsBatch(
     placements: Array<{ hwnd: string; rect: SimpleRect }>
   ): { applied: string[]; failed: string[] } {
+    this.invalidateFastWindowsCache()
     const applied: string[] = []
     const failed: string[] = []
     const w32 = this.loadWin32ForMutation()
@@ -2366,7 +2527,11 @@ export class OSBridgeService extends Service {
         let wasZoomed = false
         try {
           if (w32.IsZoomed(hwnd)) {
-            w32.ShowWindow(hwnd, SW_RESTORE)
+            if (w32.ShowWindowAsync) {
+              w32.ShowWindowAsync(hwnd, SW_RESTORE)
+            } else {
+              w32.ShowWindow(hwnd, SW_RESTORE)
+            }
             this.dwmFramePadCache.delete(p.hwnd)
             wasZoomed = true
           }
@@ -2378,6 +2543,19 @@ export class OSBridgeService extends Service {
         const hasCur = Boolean(w32.GetWindowRect(hwnd, cur))
         const curW = cur.right - cur.left
         const curH = cur.bottom - cur.top
+        const prevReq = this.lastRequestedSizes.get(p.hwnd)
+        if (!wasZoomed && hasCur && prevReq) {
+          if (curW !== prevReq.reqW || curH !== prevReq.reqH) {
+            this.minSizeClampCache.set(p.hwnd, {
+              reqW: prevReq.reqW,
+              reqH: prevReq.reqH,
+              actualW: curW,
+              actualH: curH,
+            })
+          } else {
+            this.minSizeClampCache.delete(p.hwnd)
+          }
+        }
         const prevClamp = this.minSizeClampCache.get(p.hwnd)
         const clampedUnchanged =
           !wasZoomed &&
@@ -2394,30 +2572,18 @@ export class OSBridgeService extends Service {
           SWP_NOZORDER |
           SWP_NOACTIVATE |
           SWP_NOOWNERZORDER |
+          SWP_ASYNCWINDOWPOS |
           (!sizeChanged ? SWP_NOSIZE : SWP_FRAMECHANGED) |
           (!posChanged ? SWP_NOMOVE : 0)
         const ok = Boolean(w32.SetWindowPos(hwnd, 0n, rect.x, rect.y, rect.w, rect.h, flags))
         if (ok) {
           applied.push(p.hwnd)
           if (sizeChanged && !wasZoomed) {
-            const post = { left: 0, top: 0, right: 0, bottom: 0 }
-            if (w32.GetWindowRect(hwnd, post)) {
-              const postW = post.right - post.left
-              const postH = post.bottom - post.top
-              if (postW !== rect.w || postH !== rect.h) {
-                this.minSizeClampCache.set(p.hwnd, {
-                  reqW: rect.w,
-                  reqH: rect.h,
-                  actualW: postW,
-                  actualH: postH,
-                })
-              } else {
-                this.minSizeClampCache.delete(p.hwnd)
-              }
-            }
+            this.lastRequestedSizes.set(p.hwnd, { reqW: rect.w, reqH: rect.h })
           }
           if (wasZoomed) {
             this.minSizeClampCache.delete(p.hwnd)
+            this.lastRequestedSizes.delete(p.hwnd)
             this.scheduleWindowSettle(p.hwnd, p.rect)
           }
         } else {
@@ -2441,6 +2607,7 @@ export class OSBridgeService extends Service {
     orderedPlacements: Array<{ hwnd: string; rect: SimpleRect }>,
     insertAfterHwnd?: string | null
   ): { applied: string[]; failed: string[] } {
+    this.invalidateFastWindowsCache()
     const applied: string[] = []
     const failed: string[] = []
     const w32 = this.loadWin32ForMutation()
@@ -2474,7 +2641,11 @@ export class OSBridgeService extends Service {
         let wasZoomed = false
         try {
           if (w32.IsZoomed(hwnd)) {
-            w32.ShowWindow(hwnd, SW_RESTORE)
+            if (w32.ShowWindowAsync) {
+              w32.ShowWindowAsync(hwnd, SW_RESTORE)
+            } else {
+              w32.ShowWindow(hwnd, SW_RESTORE)
+            }
             this.dwmFramePadCache.delete(p.hwnd)
             wasZoomed = true
           }
@@ -2486,6 +2657,19 @@ export class OSBridgeService extends Service {
         const hasCur = Boolean(w32.GetWindowRect(hwnd, cur))
         const curW = cur.right - cur.left
         const curH = cur.bottom - cur.top
+        const prevReq = this.lastRequestedSizes.get(p.hwnd)
+        if (!wasZoomed && hasCur && prevReq) {
+          if (curW !== prevReq.reqW || curH !== prevReq.reqH) {
+            this.minSizeClampCache.set(p.hwnd, {
+              reqW: prevReq.reqW,
+              reqH: prevReq.reqH,
+              actualW: curW,
+              actualH: curH,
+            })
+          } else {
+            this.minSizeClampCache.delete(p.hwnd)
+          }
+        }
         const prevClamp = this.minSizeClampCache.get(p.hwnd)
         const clampedUnchanged =
           !wasZoomed &&
@@ -2501,6 +2685,7 @@ export class OSBridgeService extends Service {
         const baseFlags =
           SWP_NOACTIVATE |
           SWP_NOOWNERZORDER |
+          SWP_ASYNCWINDOWPOS |
           (!sizeChanged ? SWP_NOSIZE : SWP_FRAMECHANGED) |
           (!posChanged ? SWP_NOMOVE : 0)
 
@@ -2524,24 +2709,11 @@ export class OSBridgeService extends Service {
             prevAfter = hwnd
           }
           if (sizeChanged && !wasZoomed) {
-            const post = { left: 0, top: 0, right: 0, bottom: 0 }
-            if (w32.GetWindowRect(hwnd, post)) {
-              const postW = post.right - post.left
-              const postH = post.bottom - post.top
-              if (postW !== rect.w || postH !== rect.h) {
-                this.minSizeClampCache.set(p.hwnd, {
-                  reqW: rect.w,
-                  reqH: rect.h,
-                  actualW: postW,
-                  actualH: postH,
-                })
-              } else {
-                this.minSizeClampCache.delete(p.hwnd)
-              }
-            }
+            this.lastRequestedSizes.set(p.hwnd, { reqW: rect.w, reqH: rect.h })
           }
           if (wasZoomed) {
             this.minSizeClampCache.delete(p.hwnd)
+            this.lastRequestedSizes.delete(p.hwnd)
             this.scheduleWindowSettle(p.hwnd, p.rect)
           }
         } else {
@@ -2857,17 +3029,47 @@ export class OSBridgeService extends Service {
 
   recordWindowRestored(hwndStr: string): void {
     if (!hwndStr || hwndStr === '0') return
+    this.invalidateFastWindowsCache()
     this.mruState.minimized.delete(hwndStr)
   }
 
   recordWindowDestroyed(hwndStr: string): void {
     if (!hwndStr || hwndStr === '0') return
+    this.invalidateFastWindowsCache()
     this.clearWindowSettleTimer(hwndStr)
     this.dwmFramePadCache.delete(hwndStr)
     this.minSizeClampCache.delete(hwndStr)
+    this.lastRequestedSizes.delete(hwndStr)
     this.mruState.minimized.delete(hwndStr)
     const idx = this.mruState.order.indexOf(hwndStr)
     if (idx >= 0) this.mruState.order.splice(idx, 1)
+  }
+
+  isExternalWindowAlive(hwndStr: string): boolean {
+    if (!hwndStr || hwndStr === '0') return false
+    const w32 = this.loadWin32()
+    if (!w32) {
+      return this.listOpenWindowsFast().some(
+        (w) => w.hwnd === hwndStr && !w.isMinimized && !w.isSuperagent
+      )
+    }
+    try {
+      const hwnd = BigInt(hwndStr)
+      if (hwnd === 0n || !w32.IsWindow(hwnd) || !w32.IsWindowVisible(hwnd) || w32.IsIconic(hwnd)) {
+        return false
+      }
+      const pidPtr = [0]
+      w32.GetWindowThreadProcessId(hwnd, pidPtr)
+      if (pidPtr[0] === process.pid) return false
+      if (w32.DwmGetWindowAttribute) {
+        const cloakedPtr = [0]
+        const hr = w32.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, cloakedPtr, 4)
+        if (hr === 0 && cloakedPtr[0] !== 0) return false
+      }
+      return true
+    } catch {
+      return false
+    }
   }
 
   listOpenWindows(options?: { includeSuperagent?: boolean }): OsWindowInfo[] {
@@ -2889,7 +3091,7 @@ export class OSBridgeService extends Service {
       fgHwnd = 0n
     }
 
-    const cb = w32.koffi.register((hwndRaw: number | bigint) => {
+    this.runEnumWindows(w32, (hwndRaw: number | bigint) => {
       try {
         const hwnd = BigInt(hwndRaw)
         if (!w32.IsWindowVisible(hwnd)) return true
@@ -2934,8 +3136,9 @@ export class OSBridgeService extends Service {
         const h = Math.max(0, rect.bottom - rect.top)
         if (!isMinimized && (w < 80 || h < 60)) return true
 
-        const exePath = pid ? this.getProcessExePath(w32, pid) : undefined
-        const processName = exePath ? path.basename(exePath, path.extname(exePath)) : undefined
+        const procInfo = pid ? this.getProcessExeInfo(w32, pid) : { exePath: undefined, processName: undefined }
+        const exePath = procInfo.exePath
+        const processName = procInfo.processName
         const bounds = { x: rect.left, y: rect.top, w, h }
         const displayInfo = this.resolveWindowDisplayInfo(w32, hwnd, isMinimized, bounds)
         const windowRole = this.classifyWindow(
@@ -2974,37 +3177,54 @@ export class OSBridgeService extends Service {
         // 忽略单个窗口探测错误
       }
       return windows.length < 48
-    }, w32.koffi.pointer(w32.EnumWindowsProto))
+    })
 
-    try {
-      w32.EnumWindows(cb, 0)
-    } finally {
-      w32.koffi.unregister(cb)
-    }
     return sortWindowsByMru(windows, this.mruState.order, topmostHwnds)
   }
 
   listOpenWindowsFast(): OsWindowInfo[] {
-    const wins = this.listOpenWindows()
-    for (const win of wins) {
-      if (win.exePath && this.iconCache.has(win.exePath)) {
-        win.iconDataUrl = this.iconCache.get(win.exePath) ?? undefined
-      }
+    const now = Date.now()
+    let baseWins: OsWindowInfo[]
+    if (this.fastWindowsCache && now - this.fastWindowsCache.ts < 25) {
+      baseWins = this.fastWindowsCache.wins
+    } else {
+      baseWins = this.listOpenWindows()
+      this.fastWindowsCache = { ts: now, wins: baseWins }
     }
-    return wins
+    return baseWins.map((win) => {
+      const cachedIcon =
+        win.exePath && this.iconCache.has(win.exePath)
+          ? (this.iconCache.get(win.exePath) ?? undefined)
+          : win.iconDataUrl
+      return {
+        ...win,
+        bounds: { ...win.bounds },
+        ...(cachedIcon ? { iconDataUrl: cachedIcon } : {}),
+      }
+    })
   }
 
   async hydrateWindowIcons(wins: OsWindowInfo[]): Promise<boolean> {
-    const missing = wins.filter((w) => w.exePath && !this.iconCache.has(w.exePath))
-    if (missing.length === 0) return false
+    const byExe = new Map<string, OsWindowInfo[]>()
+    for (const w of wins) {
+      if (!w.exePath || this.iconCache.has(w.exePath)) continue
+      let list = byExe.get(w.exePath)
+      if (!list) {
+        list = []
+        byExe.set(w.exePath, list)
+      }
+      list.push(w)
+    }
+    if (byExe.size === 0) return false
     let updated = false
     await Promise.all(
-      missing.map(async (win) => {
-        if (!win.exePath) return
-        const url = await this.tryExtractFileIcon(win.exePath, 0)
-        this.iconCache.set(win.exePath, url)
+      Array.from(byExe.entries()).map(async ([exePath, group]) => {
+        const url = await this.tryExtractFileIcon(exePath, 0)
+        this.rememberIconCache(exePath, url)
         if (url) {
-          win.iconDataUrl = url
+          for (const win of group) {
+            win.iconDataUrl = url
+          }
           updated = true
         }
       })
@@ -3209,15 +3429,21 @@ export class OSBridgeService extends Service {
   }
 
   focusWindow(hwndStr: string): boolean {
+    this.invalidateFastWindowsCache()
     const w32 = this.loadWin32ForMutation()
     if (!w32) return false
     try {
       const hwnd = BigInt(hwndStr)
+      const targetHung = Boolean(w32.IsHungAppWindow?.(hwnd))
       if (w32.IsIconic(hwnd)) {
-        w32.ShowWindow(hwnd, SW_RESTORE)
+        if (targetHung && w32.ShowWindowAsync) {
+          w32.ShowWindowAsync(hwnd, SW_RESTORE)
+        } else {
+          w32.ShowWindow(hwnd, SW_RESTORE)
+        }
       }
       let target = hwnd
-      if (w32.GetLastActivePopup) {
+      if (!targetHung && w32.GetLastActivePopup) {
         try {
           const popup = BigInt(w32.GetLastActivePopup(hwnd))
           if (popup !== 0n && w32.IsWindowVisible(popup)) {
@@ -3229,9 +3455,16 @@ export class OSBridgeService extends Service {
       }
       const curTid = Number(w32.GetCurrentThreadId())
       const fgHwnd = BigInt(w32.GetForegroundWindow())
+      const fgHung = fgHwnd !== 0n && Boolean(w32.IsHungAppWindow?.(fgHwnd))
       const pidPtr = [0]
-      const fgTid = fgHwnd ? Number(w32.GetWindowThreadProcessId(fgHwnd, pidPtr)) : 0
-      const attached = fgTid !== 0 && fgTid !== curTid ? Boolean(w32.AttachThreadInput(curTid, fgTid, true)) : false
+      const fgTid =
+        !targetHung && !fgHung && fgHwnd
+          ? Number(w32.GetWindowThreadProcessId(fgHwnd, pidPtr))
+          : 0
+      const attached =
+        fgTid !== 0 && fgTid !== curTid
+          ? Boolean(w32.AttachThreadInput(curTid, fgTid, true))
+          : false
       let ok = false
       try {
         try {
@@ -3241,7 +3474,7 @@ export class OSBridgeService extends Service {
         }
         w32.BringWindowToTop(target)
         ok = Boolean(w32.SetForegroundWindow(target))
-        if (BigInt(w32.GetForegroundWindow()) !== target) {
+        if (!targetHung && BigInt(w32.GetForegroundWindow()) !== target) {
           w32.SwitchToThisWindow(target, true)
           const nowFg = BigInt(w32.GetForegroundWindow())
           ok = ok || nowFg === target || nowFg === hwnd
@@ -3265,6 +3498,7 @@ export class OSBridgeService extends Service {
   }
 
   closeWindow(hwndStr: string): boolean {
+    this.invalidateFastWindowsCache()
     const w32 = this.loadWin32ForMutation()
     if (!w32) return false
     try {
@@ -3276,6 +3510,7 @@ export class OSBridgeService extends Service {
   }
 
   minimizeWindow(hwndStr: string): boolean {
+    this.invalidateFastWindowsCache()
     const w32 = this.loadWin32ForMutation()
     if (!w32) return false
     try {
@@ -3283,7 +3518,11 @@ export class OSBridgeService extends Service {
       this.dwmFramePadCache.delete(hwndStr)
       const hwnd = BigInt(hwndStr)
       if (!w32.IsWindow(hwnd)) return false
-      const ok = Boolean(w32.ShowWindow(hwnd, SW_MINIMIZE))
+      const ok = Boolean(
+        w32.IsHungAppWindow?.(hwnd) && w32.ShowWindowAsync
+          ? w32.ShowWindowAsync(hwnd, SW_MINIMIZE)
+          : w32.ShowWindow(hwnd, SW_MINIMIZE)
+      )
       this.recordWindowMinimized(hwndStr)
       return ok || Boolean(w32.IsIconic(hwnd))
     } catch {
@@ -3292,6 +3531,7 @@ export class OSBridgeService extends Service {
   }
 
   maximizeWindow(hwndStr: string): boolean {
+    this.invalidateFastWindowsCache()
     const w32 = this.loadWin32ForMutation()
     if (!w32) return false
     try {
@@ -3299,7 +3539,11 @@ export class OSBridgeService extends Service {
       this.dwmFramePadCache.delete(hwndStr)
       const hwnd = BigInt(hwndStr)
       if (!w32.IsWindow(hwnd)) return false
-      w32.ShowWindow(hwnd, SW_MAXIMIZE)
+      if (w32.IsHungAppWindow?.(hwnd) && w32.ShowWindowAsync) {
+        w32.ShowWindowAsync(hwnd, SW_MAXIMIZE)
+      } else {
+        w32.ShowWindow(hwnd, SW_MAXIMIZE)
+      }
       this.focusWindow(hwndStr)
       return Boolean(w32.IsZoomed(hwnd))
     } catch {
@@ -3308,6 +3552,7 @@ export class OSBridgeService extends Service {
   }
 
   restoreWindow(hwndStr: string): boolean {
+    this.invalidateFastWindowsCache()
     const w32 = this.loadWin32ForMutation()
     if (!w32) return false
     try {
@@ -3315,7 +3560,11 @@ export class OSBridgeService extends Service {
       this.dwmFramePadCache.delete(hwndStr)
       const hwnd = BigInt(hwndStr)
       if (!w32.IsWindow(hwnd)) return false
-      const ok = Boolean(w32.ShowWindow(hwnd, SW_RESTORE))
+      const ok = Boolean(
+        w32.IsHungAppWindow?.(hwnd) && w32.ShowWindowAsync
+          ? w32.ShowWindowAsync(hwnd, SW_RESTORE)
+          : w32.ShowWindow(hwnd, SW_RESTORE)
+      )
       this.recordWindowRestored(hwndStr)
       return ok
     } catch {
@@ -4066,9 +4315,17 @@ export class OSBridgeService extends Service {
         }
       }
       if (letters.length === 0) {
-        for (let i = 0; i < 26; i++) {
-          const letter = String.fromCharCode(65 + i)
-          if (fs.existsSync(`${letter}:\\`)) letters.push(letter)
+        const candidates = Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i))
+        const probes = await Promise.all(
+          candidates.map((letter) =>
+            fsp
+              .access(`${letter}:\\`)
+              .then(() => letter)
+              .catch(() => null)
+          )
+        )
+        for (const letter of probes) {
+          if (letter) letters.push(letter)
         }
       }
 
@@ -4102,7 +4359,8 @@ export class OSBridgeService extends Service {
               driveType = 'unknown'
             }
           }
-          if (w32?.GetVolumeInformationW) {
+          // 跳过网络映射盘的同步 GetVolumeInformationW，避免断连 SMB 卷阻塞主进程数十秒
+          if (w32?.GetVolumeInformationW && driveType !== 'network') {
             try {
               const volBuf = new Uint16Array(261)
               const fsBuf = new Uint16Array(65)

@@ -110,6 +110,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
     }
     if (Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 4) return
     lastPointerRef.current = { x: e.clientX, y: e.clientY }
+    if (idx === state.selectedIndex) return
     onHover(idx)
   }
 

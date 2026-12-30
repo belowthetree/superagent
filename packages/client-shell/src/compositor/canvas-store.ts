@@ -107,6 +107,7 @@ export function useCompositorStore(
     (updater: (prev: SceneGraph) => SceneGraph) => {
       setScene((prev) => {
         const next = updater(prev)
+        if (next === prev) return prev
         // 在 updater 内同步更新 ref，使同一提交周期触发的卸载清理逻辑
         // 能够看到新场景（例如从画布移除了某个节点）。
         sceneRef.current = next
@@ -271,7 +272,22 @@ export function useCompositorStore(
   const bringToFront = useCallback(
     (nodeId: string) => {
       mutateScene((prev) => {
-        const maxZ = prev.nodes.reduce((m, n) => Math.max(m, n.zIndex), 0)
+        const target = prev.nodes.find((n) => n.id === nodeId)
+        if (!target) return prev
+        let maxZ = 0
+        let maxCount = 0
+        for (const n of prev.nodes) {
+          if (n.zIndex > maxZ) {
+            maxZ = n.zIndex
+            maxCount = 1
+          } else if (n.zIndex === maxZ) {
+            maxCount += 1
+          }
+        }
+        // 已是唯一最高层级时短路返回，避免普通点击重绘所有挂件并触发落盘
+        if (target.zIndex === maxZ && maxCount === 1) {
+          return prev
+        }
         return {
           ...prev,
           nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, zIndex: maxZ + 1 } : n)),
@@ -283,20 +299,18 @@ export function useCompositorStore(
 
   const updateNodeProp = useCallback(
     (nodeId: string, key: string, value: unknown) => {
-      mutateScene((prev) => ({
-        ...prev,
-        nodes: prev.nodes.map((n) =>
-          n.id === nodeId ? { ...n, props: { ...n.props, [key]: value } } : n
-        ),
-      }))
-      const node = sceneRef.current.nodes.find((n) => n.id === nodeId)
-      if (node) {
-        void rpc
-          .invoke('sandbox.tier2.pushProps', node.pluginId, { ...node.props, [key]: value })
-          .catch(() => undefined)
-      }
+      mutateScene((prev) => {
+        const target = prev.nodes.find((n) => n.id === nodeId)
+        if (!target || Object.is(target.props[key], value)) return prev
+        return {
+          ...prev,
+          nodes: prev.nodes.map((n) =>
+            n.id === nodeId ? { ...n, props: { ...n.props, [key]: value } } : n
+          ),
+        }
+      })
     },
-    [mutateScene, rpc]
+    [mutateScene]
   )
 
   const removeNode = useCallback(

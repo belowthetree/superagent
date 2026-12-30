@@ -20,7 +20,7 @@ export const CLOCK_NOTE_MANIFEST: DeskPluginManifest = {
   },
 }
 
-export const CLOCK_NOTE_SOURCE_TSX = `import React, { useEffect, useState } from 'react';
+export const CLOCK_NOTE_SOURCE_TSX = `import React, { useEffect, useRef, useState } from 'react';
 import { Clock, StickyNote, Save } from 'lucide-react';
 
 export default function ClockNoteWidget({ props, sdk }: { props: Record<string, any>; sdk: any }) {
@@ -33,10 +33,16 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
   const [now, setNow] = useState(new Date());
   const [note, setNote] = useState('');
   const [savedTip, setSavedTip] = useState(false);
+  const saveTimerRef = useRef<any>(null);
+  const tipTimerRef = useRef<any>(null);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (tipTimerRef.current) clearTimeout(tipTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
@@ -47,10 +53,15 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
 
   const persistNote = (value: string) => {
     setNote(value);
-    sdk.storage.set('note', value).then(() => {
-      setSavedTip(true);
-      setTimeout(() => setSavedTip(false), 900);
-    }).catch(() => {});
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      sdk.storage.set('note', value).then(() => {
+        setSavedTip(true);
+        if (tipTimerRef.current) clearTimeout(tipTimerRef.current);
+        tipTimerRef.current = setTimeout(() => setSavedTip(false), 900);
+      }).catch(() => {});
+    }, 400);
   };
 
   const hoursRaw = now.getHours();

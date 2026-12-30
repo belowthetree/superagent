@@ -1,25 +1,14 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React from 'react'
 import { Wand2, Frame, ArrowUpToLine, RotateCcw } from 'lucide-react'
 import {
-  AgentHomeShell,
-  AgentPanel,
-  AgentSettingsPanel,
-  DeckHudOverlay,
-  FileExplorerWindow,
-  FocusBorderOverlay,
   I18nProvider,
-  LauncherPlugin,
-  LaunchpadPanel,
   MOTION_EXIT_MS,
-  SnapPreviewOverlay,
-  StatusBarPlugin,
-  WallpaperPlugin,
-  WindowSwitcherPlugin,
   useI18n,
   usePrefersReducedMotion,
   usePresence,
-  type PluginDetailSlotRequest,
-} from '@superagent/builtin-plugins/client'
+} from '@superagent/builtin-plugins/client/core'
+import type { PluginDetailSlotRequest } from '@superagent/builtin-plugins/client/agent-home'
 import {
   detectRuntimeSystemLocale,
   filterNodesForDisplay,
@@ -31,7 +20,6 @@ import {
 } from '@superagent/shared'
 import type {
   AgentOverlayContext,
-  AgentStatusSummary,
   AltTabHookStatus,
   AppearanceState,
   BundleImportDecision,
@@ -69,19 +57,149 @@ import { useCompositorStore } from './compositor/canvas-store'
 import { useShellPluginSlots } from './compositor/shell-slots'
 import { IframeSlot } from './compositor/iframe-slot'
 import { Tier2Slot, type Tier2SlotHandle } from './compositor/tier2-slot'
-import { EdgeDockApp } from './compositor/edge-dock-app'
-import { ParkedWindowApp } from './compositor/parked-window-app'
-import { EditInspector } from './compositor/edit-overlay'
 import { BundleImportModal, PermissionModal } from './compositor/permission-modal'
-import { HealthMonitor } from './compositor/health-monitor'
-import { TrialSandboxRunner } from './compositor/trial-sandbox-runner'
-import { RecoveryApp } from './recovery/RecoveryApp'
 import {
   applyAppearanceToDocument,
   applyThemeToDocument,
   themeTokensToCssVars,
 } from './compositor/theme-engine'
 import { parseWindowHashParams } from './window-hash'
+
+const LazyWallpaperPlugin = React.lazy(() => import('@superagent/builtin-plugins/client/wallpaper'))
+const LazyStatusBarPlugin = React.lazy(() => import('@superagent/builtin-plugins/client/statusbar'))
+const LazyDeckHudOverlay = React.lazy(() => import('@superagent/builtin-plugins/client/deck-hud'))
+const LazyLauncherPlugin = React.lazy(() => import('@superagent/builtin-plugins/client/launcher'))
+const LazyLaunchpadPanel = React.lazy(() => import('@superagent/builtin-plugins/client/launchpad'))
+const LazyWindowSwitcherPlugin = React.lazy(
+  () => import('@superagent/builtin-plugins/client/window-switcher')
+)
+const LazySnapPreviewOverlay = React.lazy(
+  () => import('@superagent/builtin-plugins/client/snap-preview')
+)
+const LazyFocusBorderOverlay = React.lazy(
+  () => import('@superagent/builtin-plugins/client/focus-border')
+)
+const LazyFileExplorerWindow = React.lazy(
+  () => import('@superagent/builtin-plugins/client/file-explorer')
+)
+const LazyAgentPanel = React.lazy(() => import('@superagent/builtin-plugins/client/agent-panel'))
+const LazyAgentHomeShell = React.lazy(() => import('@superagent/builtin-plugins/client/agent-home'))
+const LazyAgentSettingsPanel = React.lazy(
+  () => import('@superagent/builtin-plugins/client/agent-settings')
+)
+const LazyEdgeDockApp = React.lazy(() =>
+  import('./compositor/edge-dock-app').then((m) => ({ default: m.EdgeDockApp }))
+)
+const LazyParkedWindowApp = React.lazy(() =>
+  import('./compositor/parked-window-app').then((m) => ({ default: m.ParkedWindowApp }))
+)
+const LazyRecoveryApp = React.lazy(() =>
+  import('./recovery/RecoveryApp').then((m) => ({ default: m.RecoveryApp }))
+)
+const LazyEditInspector = React.lazy(() =>
+  import('./compositor/edit-overlay').then((m) => ({ default: m.EditInspector }))
+)
+const LazyHealthMonitor = React.lazy(() =>
+  import('./compositor/health-monitor').then((m) => ({ default: m.HealthMonitor }))
+)
+const LazyTrialSandboxRunner = React.lazy(() =>
+  import('./compositor/trial-sandbox-runner').then((m) => ({ default: m.TrialSandboxRunner }))
+)
+
+const SuspenseMountProbe: React.FC<{ onMounted: () => void }> = ({ onMounted }) => {
+  useLayoutEffect(() => {
+    onMounted()
+  }, [onMounted])
+  return null
+}
+
+export interface LazyChunkErrorBoundaryProps {
+  resetKey?: string
+  silent?: boolean
+  children: React.ReactNode
+}
+
+interface LazyChunkErrorBoundaryState {
+  hasError: boolean
+  message: string
+}
+
+export class LazyChunkErrorBoundary extends React.Component<
+  LazyChunkErrorBoundaryProps,
+  LazyChunkErrorBoundaryState
+> {
+  state: LazyChunkErrorBoundaryState = { hasError: false, message: '' }
+
+  static getDerivedStateFromError(error: unknown): LazyChunkErrorBoundaryState {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : String(error),
+    }
+  }
+
+  componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    console.error('[client-shell] Lazy chunk render failed:', error, info)
+  }
+
+  componentDidUpdate(prevProps: LazyChunkErrorBoundaryProps): void {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, message: '' })
+    }
+  }
+
+  private handleRetry = (): void => {
+    this.setState({ hasError: false, message: '' })
+  }
+
+  render(): React.ReactNode {
+    if (this.state.hasError) {
+      if (this.props.silent) {
+        return null
+      }
+      return (
+        <div
+          role="alert"
+          className="fixed inset-0 flex items-center justify-center p-4"
+          style={{ pointerEvents: 'auto' }}
+        >
+          <div
+            className="max-w-sm rounded-xl px-4 py-3 text-xs flex flex-col gap-2"
+            style={{
+              background: 'var(--desk-bg-surface, rgba(24, 24, 27, 0.92))',
+              color: 'var(--desk-text-primary, #f4f4f5)',
+              border: '1px solid var(--desk-border, rgba(255, 255, 255, 0.14))',
+            }}
+          >
+            <div className="font-semibold">组件加载异常 / Module failed to load</div>
+            {this.state.message && (
+              <div className="opacity-75 break-words">{this.state.message}</div>
+            )}
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={this.handleRetry}
+                className="px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer"
+                style={{
+                  background: 'var(--desk-bg-control, rgba(255, 255, 255, 0.12))',
+                }}
+              >
+                重试 / Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="px-2.5 py-1 rounded-md text-xs opacity-80 cursor-pointer"
+              >
+                刷新 / Reload
+              </button>
+            </div>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 
 interface DragState {
   nodeId: string
@@ -98,6 +216,8 @@ interface DragRuntime {
   startX: number
   startY: number
   origin: { x: number; y: number; w: number; h: number }
+  headerHeight: number
+  borderPx: number
   el: HTMLDivElement | null
   frame: number
   dx: number
@@ -144,8 +264,18 @@ function applyDragFrame(d: DragRuntime, tier2: Map<string, Tier2SlotHandle>): vo
     el.style.width = `${next.w}px`
     el.style.height = `${next.h}px`
   }
-  // 原生 Tier 2 视图不会响应 CSS transform；这里显式同步移动后的矩形。
-  tier2.get(d.nodeId)?.syncBounds()
+  // 原生 Tier 2 视图不会响应 CSS transform；直接传入计算几何跳过 getBoundingClientRect() 强制同步重排。
+  const slot = tier2.get(d.nodeId)
+  if (slot) {
+    const b = d.borderPx
+    const hh = d.headerHeight
+    slot.syncBounds({
+      x: next.x + b,
+      y: next.y + b + hh,
+      width: Math.max(0, next.w - b * 2),
+      height: Math.max(0, next.h - b * 2 - hh),
+    })
+  }
 }
 
 /**
@@ -258,6 +388,10 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   }, [rpc])
 
+  const currentDisplayId = currentDisplay?.id
+  const currentDisplayIdRef = useRef<string | undefined>(currentDisplayId)
+  currentDisplayIdRef.current = currentDisplayId
+
   useEffect(() => {
     // 通知宿主看门狗 client-shell 内核运行正常！
     rpc.sendHeartbeat()
@@ -281,7 +415,8 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       }),
       rpc.on<DeckState>('wm:deck-state', (ds) => {
         if (!ds) return
-        if (currentDisplay && ds.displayId && ds.displayId !== currentDisplay.id) return
+        const targetId = currentDisplayIdRef.current ?? hashParams.displayId
+        if (targetId && ds.displayId && ds.displayId !== targetId) return
         setDeckState(ds)
       }),
       rpc.on<{ displayId: string | null }>('shell:active-dock-display', (ev) => {
@@ -302,14 +437,17 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         refreshHostMeta()
       }),
     ]
-    void rpc
-      .invoke<DeckState>('wm.getDeckState', currentDisplay?.id ?? hashParams.displayId)
-      .then((ds) => ds && setDeckState(ds))
-      .catch(() => undefined)
     return () => {
       for (const u of unsubs) u()
     }
-  }, [rpc, refreshHostMeta, currentDisplay?.id, hashParams.displayId])
+  }, [rpc, refreshHostMeta, hashParams.displayId, store.cycleTheme])
+
+  useEffect(() => {
+    void rpc
+      .invoke<DeckState>('wm.getDeckState', currentDisplayId ?? hashParams.displayId)
+      .then((ds) => ds && setDeckState(ds))
+      .catch(() => undefined)
+  }, [rpc, currentDisplayId, hashParams.displayId])
 
   // 窗口聚焦时的全局键盘兜底快捷键
   useEffect(() => {
@@ -384,12 +522,17 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     store.bringToFront(node.id)
     const el = nodeElsRef.current.get(node.id) ?? null
     if (el) el.style.willChange = mode === 'move' ? 'transform' : 'width, height'
+    const showHeader = store.editMode || !node.frameless
+    const headerHeight = showHeader ? (isNeumorph ? 36 : 28) : 0
+    const borderPx = store.editMode ? 2 : 1
     dragRef.current = {
       nodeId: node.id,
       mode,
       startX: e.clientX,
       startY: e.clientY,
       origin: { x: node.x, y: node.y, w: node.w, h: node.h },
+      headerHeight,
+      borderPx,
       el,
       frame: 0,
       dx: 0,
@@ -562,14 +705,19 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       }}
     >
       {slots.isEnabled('wallpaper') && (
-        <WallpaperPlugin
-          theme={store.scene.theme}
-          editMode={store.editMode}
-          style={(effectiveWallpaperProps.style as 'neumorph' | 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'neumorph'}
-          showGridLines={Boolean(effectiveWallpaperProps.showGridLines)}
-          intensity={Number(effectiveWallpaperProps.intensity ?? 0.7)}
-          motion={effectiveWallpaperProps.motion !== false}
-        />
+        <LazyChunkErrorBoundary silent>
+          <Suspense fallback={null}>
+            <LazyWallpaperPlugin
+              theme={store.scene.theme}
+              editMode={store.editMode}
+              style={(effectiveWallpaperProps.style as 'neumorph' | 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'neumorph'}
+              showGridLines={Boolean(effectiveWallpaperProps.showGridLines)}
+              intensity={Number(effectiveWallpaperProps.intensity ?? 0.7)}
+              motion={effectiveWallpaperProps.motion !== false}
+              paused={Boolean(deckState?.active && deckState.phase !== 'desktop')}
+            />
+          </Suspense>
+        </LazyChunkErrorBoundary>
       )}
 
       {/* 场景图画布挂件（TopBar 运行在独立常驻置顶的 topbarWindow 中） */}
@@ -810,40 +958,44 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         style={isNeumorph ? (themeTokensToCssVars(chromeTheme) as React.CSSProperties) : undefined}
       >
         {inspectorPresence.mounted && (
-          <EditInspector
-            exiting={inspectorPresence.exiting}
-            scene={{ ...store.scene, wallpaperProps: effectiveWallpaperProps }}
-            plugins={store.plugins}
-            selectedNode={selectedNode}
-            selectedPlugin={selectedPlugin}
-            rpc={rpc}
-            displays={displays}
-            onMoveNodeToDisplay={moveNodeToDisplay}
-            onClose={() => store.setEditMode(false)}
-            onChangeLayoutMode={(mode) => {
-              // 画布挂件拥有独立的布局模式；窗口管理器（顶栏）的模式不再驱动它们。
-              if (mode === 'free' || mode === 'tiling' || mode === 'grid' || mode === 'monocle') {
-                store.setLayoutMode(mode)
-              }
-            }}
-            onSetThemePreset={store.setThemePreset}
-            onUpdateThemeToken={store.updateThemeToken}
-            onUpdateNodeProp={store.updateNodeProp}
-            onUpdateNode={store.updateNode}
-            onUpdateWallpaperProps={(patch) => {
-              store.updateWallpaperProps(patch)
-              void rpc.invoke('config.updatePluginConfig', 'plugin-wallpaper', patch).catch(() => undefined)
-            }}
-            onMountPlugin={(p) => {
-              if (p.manifest.mountMode === 'edge-dock') {
-                void rpc.invoke('edgeDock.open', p.manifest.id, { focus: true })
-                return
-              }
-              store.mountPluginOnCanvas(p.manifest)
-            }}
-            onOpenAiModify={openAgentModify}
-            onRefreshPlugins={() => void store.reload()}
-          />
+          <LazyChunkErrorBoundary silent>
+            <Suspense fallback={null}>
+              <LazyEditInspector
+              exiting={inspectorPresence.exiting}
+              scene={{ ...store.scene, wallpaperProps: effectiveWallpaperProps }}
+              plugins={store.plugins}
+              selectedNode={selectedNode}
+              selectedPlugin={selectedPlugin}
+              rpc={rpc}
+              displays={displays}
+              onMoveNodeToDisplay={moveNodeToDisplay}
+              onClose={() => store.setEditMode(false)}
+              onChangeLayoutMode={(mode) => {
+                // 画布挂件拥有独立的布局模式；窗口管理器（顶栏）的模式不再驱动它们。
+                if (mode === 'free' || mode === 'tiling' || mode === 'grid' || mode === 'monocle') {
+                  store.setLayoutMode(mode)
+                }
+              }}
+              onSetThemePreset={store.setThemePreset}
+              onUpdateThemeToken={store.updateThemeToken}
+              onUpdateNodeProp={store.updateNodeProp}
+              onUpdateNode={store.updateNode}
+              onUpdateWallpaperProps={(patch) => {
+                store.updateWallpaperProps(patch)
+                void rpc.invoke('config.updatePluginConfig', 'plugin-wallpaper', patch).catch(() => undefined)
+              }}
+              onMountPlugin={(p) => {
+                if (p.manifest.mountMode === 'edge-dock') {
+                  void rpc.invoke('edgeDock.open', p.manifest.id, { focus: true })
+                  return
+                }
+                store.mountPluginOnCanvas(p.manifest)
+              }}
+              onOpenAiModify={openAgentModify}
+              onRefreshPlugins={() => void store.reload()}
+            />
+            </Suspense>
+          </LazyChunkErrorBoundary>
         )}
 
         <PermissionModal
@@ -856,34 +1008,50 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           exiting={bundleImportPresence.exiting}
           onDecision={(id, d) => void handleBundleImportDecision(id, d)}
         />
-        <HealthMonitor
-          open={healthPresence.mounted}
-          exiting={healthPresence.exiting}
-          rpc={rpc}
-          onClose={() => setHealthOpen(false)}
-          onAiRepair={(id, err) => openAgentRepair(id, err)}
-        />
+        {healthPresence.mounted && (
+          <LazyChunkErrorBoundary silent>
+            <Suspense fallback={null}>
+              <LazyHealthMonitor
+                open={healthPresence.mounted}
+                exiting={healthPresence.exiting}
+                rpc={rpc}
+                onClose={() => setHealthOpen(false)}
+                onAiRepair={(id, err) => openAgentRepair(id, err)}
+              />
+            </Suspense>
+          </LazyChunkErrorBoundary>
+        )}
         {deckState && deckState.active && deckState.phase === 'deck' && (
-          <DeckHudOverlay
-            deckState={deckState}
-            dockVisible={dockVisible}
-            onFocusHome={() => void rpc.invoke('wm.deckFocusHome', currentDisplay?.id ?? hashParams.displayId)}
-            onNavigate={(dir) => void rpc.invoke('wm.deckNavigate', dir, currentDisplay?.id ?? hashParams.displayId)}
-            onJumpToPage={(hwnd) =>
-              void rpc.invoke('wm.deckJumpToPage', hwnd, currentDisplay?.id ?? hashParams.displayId)
-            }
-            onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
-            onToggleParkedFocus={() =>
-              void rpc.invoke('wm.deckToggleParkedFocus', currentDisplay?.id ?? hashParams.displayId)
-            }
-            onOpenSettings={() => void rpc.invoke('shell.openAgentSettings')}
-            onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
-            showExplorerButton={slots.isEnabled('file-explorer')}
-            explorerOpen={explorerOpen}
-          />
+          <LazyChunkErrorBoundary silent>
+            <Suspense fallback={null}>
+              <LazyDeckHudOverlay
+                deckState={deckState}
+                dockVisible={dockVisible}
+                onFocusHome={() => void rpc.invoke('wm.deckFocusHome', currentDisplay?.id ?? hashParams.displayId)}
+                onNavigate={(dir) => void rpc.invoke('wm.deckNavigate', dir, currentDisplay?.id ?? hashParams.displayId)}
+                onJumpToPage={(hwnd) =>
+                  void rpc.invoke('wm.deckJumpToPage', hwnd, currentDisplay?.id ?? hashParams.displayId)
+                }
+                onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+                onToggleParkedFocus={() =>
+                  void rpc.invoke('wm.deckToggleParkedFocus', currentDisplay?.id ?? hashParams.displayId)
+                }
+                onOpenSettings={() => void rpc.invoke('shell.openAgentSettings')}
+                onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
+                showExplorerButton={slots.isEnabled('file-explorer')}
+                explorerOpen={explorerOpen}
+              />
+            </Suspense>
+          </LazyChunkErrorBoundary>
         )}
       </div>
-      <TrialSandboxRunner rpc={rpc} />
+      {isPrimaryDesktop && (
+        <LazyChunkErrorBoundary silent>
+          <Suspense fallback={null}>
+            <LazyTrialSandboxRunner rpc={rpc} />
+          </Suspense>
+        </LazyChunkErrorBoundary>
+      )}
     </div>
   )
 }
@@ -895,9 +1063,6 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [displays, setDisplays] = useState<DisplayMetrics[]>([])
   const [topbarModes, setTopbarModes] = useState<Record<string, SecondaryTopbarMode>>({})
   const [editMode, setEditMode] = useState(false)
-  const [tilingActive, setTilingActive] = useState(false)
-  const [deckModeActive, setDeckModeActive] = useState(false)
-  const [explorerOpen, setExplorerOpen] = useState(false)
   const [themePreset, setThemePreset] = useState<ThemePresetId>('neumorph-light')
   useAppearanceSync(rpc, { scaleRootRem: false })
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
@@ -907,7 +1072,6 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     message: l('已锁定至桌面底层', 'Locked to desktop bottom layer'),
   })
   const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
-  const [agentStatus, setAgentStatus] = useState<AgentStatusSummary | null>(null)
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
   const [notifState, setNotifState] = useState<NotificationCenterState | null>(null)
 
@@ -921,41 +1085,9 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         }
       })
       .catch(() => undefined)
-    const syncDeckModeActive = (fallbackMode?: string) => {
-      void rpc
-        .invoke<DeckState[]>('wm.getAllDeckStates')
-        .then((states) => {
-          if (Array.isArray(states) && states.some((ds) => ds?.active)) {
-            setDeckModeActive(true)
-          } else if (fallbackMode !== undefined) {
-            setDeckModeActive(fallbackMode === 'agent-deck')
-          } else {
-            setDeckModeActive(false)
-          }
-        })
-        .catch(() => {
-          if (fallbackMode !== undefined) setDeckModeActive(fallbackMode === 'agent-deck')
-        })
-    }
     const refreshTopBarMeta = () => {
-      void rpc
-        .invoke<WindowManagerState>('wm.getState')
-        .then((w) => {
-          if (w) {
-            setTilingActive(w.mode === 'tiling')
-            syncDeckModeActive(w.mode)
-          } else {
-            syncDeckModeActive()
-          }
-        })
-        .catch(() => syncDeckModeActive())
-      void rpc
-        .invoke<{ open: boolean }>('explorer.getState')
-        .then((st) => st && setExplorerOpen(Boolean(st.open)))
-        .catch(() => undefined)
       void rpc.invoke<DesktopAttachStatus>('os.getDesktopAttachStatus').then((s) => s && setAttachStatus(s)).catch(() => undefined)
       void rpc.invoke<LlmProviderConfig | null>('llm.getActiveProvider').then((p) => setActiveLlm(p ?? null)).catch(() => undefined)
-      void rpc.invoke<AgentStatusSummary>('agent.getStatus').then((s) => s && setAgentStatus(s)).catch(() => undefined)
       void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((list) => Array.isArray(list) && setPlugins(list)).catch(() => undefined)
     }
     refreshTopBarMeta()
@@ -965,21 +1097,8 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         applyThemeToDocument(resolveShellChromeTheme(t))
         setThemePreset(t.presetId)
       }),
-      rpc.on<WindowManagerState>('wm:state', (w) => {
-        if (w) {
-          setTilingActive(w.mode === 'tiling')
-          syncDeckModeActive(w.mode)
-        }
-      }),
-      rpc.on<DeckState>('wm:deck-state', () => {
-        syncDeckModeActive()
-      }),
-      rpc.on<ExplorerVisibilityEvent>('explorer:visibility-changed', (ev) => {
-        if (ev) setExplorerOpen(Boolean(ev.open))
-      }),
       rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (s) => s && setAttachStatus(s)),
       rpc.on<LlmProviderConfig | null>('llm:provider-changed', (p) => setActiveLlm(p ?? null)),
-      rpc.on<AgentStatusSummary>('agent:status', (s) => s && setAgentStatus(s)),
       rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => Array.isArray(list) && setPlugins(list)),
       rpc.on<{ displayId?: string } | undefined>('shell:toggle-edit', (ev) => {
         if (ev?.displayId && hashParams.displayId && ev.displayId !== hashParams.displayId) {
@@ -993,7 +1112,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     return () => {
       for (const u of unsubs) u()
     }
-  }, [rpc])
+  }, [rpc, hashParams.displayId])
 
   useEffect(() => {
     const loadDisplays = () => {
@@ -1015,7 +1134,6 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (ev?.topbarModes) setTopbarModes(ev.topbarModes)
         slots.refresh()
       }),
-      rpc.on('config:patch-changed', () => slots.refresh()),
       rpc.on('host:rebooted', loadDisplays),
     ]
     return () => {
@@ -1081,37 +1199,41 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   return (
     <div className="w-full h-full bg-transparent">
-      <StatusBarPlugin
-        editMode={editMode}
-        themePreset={themePreset}
-        attachStatus={attachStatus}
-        activeLlm={activeLlm}
-        brokenCount={brokenCount}
-        pluginCount={plugins.length}
-        variant={variant}
-        displayBadge={displayBadge}
-        notificationUnreadCount={isPrimaryTopbar ? (notifState?.unreadCount ?? 0) : 0}
-        notificationPersistentCount={isPrimaryTopbar ? (notifState?.persistentCount ?? 0) : 0}
-        notificationHighestLevel={notificationHighestLevel}
-        onToggleNotifications={
-          isPrimaryTopbar ? () => void rpc.invoke('notifications.toggleDrawer') : undefined
-        }
-        onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
-        onToggleEditMode={() =>
-          void rpc.invoke('shell.toggleEditMode', currentDisplay?.id ?? hashParams.displayId)
-        }
-        onCycleTheme={() => void rpc.invoke('shell.cycleTheme')}
-        onToggleAttachDesktop={() => {
-          void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer').then((s) => s && setAttachStatus(s))
-        }}
-        onOpenSystemSettings={() => void rpc.invoke('os.launchApp', 'ms-settings:')}
-        onShowDesktop={() =>
-          void rpc.invoke('shell.showDesktop', currentDisplay?.id ?? hashParams.displayId)
-        }
-        onOpenHealth={() => void rpc.invoke('shell.openHealth')}
-        onRebootHost={() => void rpc.invoke('shell.rebootHost')}
-        onQuit={() => void rpc.invoke('shell.quit')}
-      />
+      <LazyChunkErrorBoundary silent>
+        <Suspense fallback={null}>
+          <LazyStatusBarPlugin
+          editMode={editMode}
+          themePreset={themePreset}
+          attachStatus={attachStatus}
+          activeLlm={activeLlm}
+          brokenCount={brokenCount}
+          pluginCount={plugins.length}
+          variant={variant}
+          displayBadge={displayBadge}
+          notificationUnreadCount={isPrimaryTopbar ? (notifState?.unreadCount ?? 0) : 0}
+          notificationPersistentCount={isPrimaryTopbar ? (notifState?.persistentCount ?? 0) : 0}
+          notificationHighestLevel={notificationHighestLevel}
+          onToggleNotifications={
+            isPrimaryTopbar ? () => void rpc.invoke('notifications.toggleDrawer') : undefined
+          }
+          onOpenLauncher={() => void rpc.invoke('shell.toggleOverlay', 'launcher')}
+          onToggleEditMode={() =>
+            void rpc.invoke('shell.toggleEditMode', currentDisplay?.id ?? hashParams.displayId)
+          }
+          onCycleTheme={() => void rpc.invoke('shell.cycleTheme')}
+          onToggleAttachDesktop={() => {
+            void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer').then((s) => s && setAttachStatus(s))
+          }}
+          onOpenSystemSettings={() => void rpc.invoke('os.launchApp', 'ms-settings:')}
+          onShowDesktop={() =>
+            void rpc.invoke('shell.showDesktop', currentDisplay?.id ?? hashParams.displayId)
+          }
+          onOpenHealth={() => void rpc.invoke('shell.openHealth')}
+          onRebootHost={() => void rpc.invoke('shell.rebootHost')}
+          onQuit={() => void rpc.invoke('shell.quit')}
+        />
+        </Suspense>
+      </LazyChunkErrorBoundary>
     </div>
   )
 }
@@ -1148,7 +1270,11 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const reducedMotion = usePrefersReducedMotion()
   const [overlayOrigin, setOverlayOrigin] = useState({ x: 0, y: 0 })
   const [panelReady, setPanelReady] = useState(true)
+  const [panelMountTick, setPanelMountTick] = useState(0)
   const overlayRootRef = useRef<HTMLDivElement>(null)
+  const handleSuspenseMounted = useCallback(() => {
+    setPanelMountTick((n) => n + 1)
+  }, [])
 
   const cancelPendingClose = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -1374,13 +1500,15 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           : Boolean(view && view !== 'launchpad')
 
   useLayoutEffect(() => {
-    const panel =
-      view && view !== 'launchpad' && isPanelViewEnabled
-        ? overlayRootRef.current?.querySelector<HTMLElement>('[data-desk-panel]')
-        : null
+    const needsPanelShrink = Boolean(view && view !== 'launchpad' && isPanelViewEnabled)
+    const panel = needsPanelShrink
+      ? overlayRootRef.current?.querySelector<HTMLElement>('[data-desk-panel]')
+      : null
     // 当前视图不需要收缩窗口；确保上一视图尚未完成的汇报不会把根节点一直隐藏。
     if (!panel) {
-      setPanelReady(true)
+      if (!needsPanelShrink) {
+        setPanelReady(true)
+      }
       return
     }
     let cancelled = false
@@ -1424,19 +1552,19 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       observer.disconnect()
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [view, isPanelViewEnabled, rpc, myDisplayId, overlaySize.w, overlaySize.h])
+  }, [view, isPanelViewEnabled, panelMountTick, rpc, myDisplayId, overlaySize.w, overlaySize.h])
 
   let content: React.ReactNode = null
 
   if (!view) {
     if (snapPreview.active && slots.isEnabled('snap-preview')) {
-      content = <SnapPreviewOverlay state={snapPreview} />
+      content = <LazySnapPreviewOverlay state={snapPreview} />
     } else if (focusBorder.active && slots.isEnabled('focus-border')) {
-      content = <FocusBorderOverlay state={focusBorder} />
+      content = <LazyFocusBorderOverlay state={focusBorder} />
     }
   } else if (view === 'health') {
     content = (
-      <HealthMonitor
+      <LazyHealthMonitor
         open={true}
         exiting={closing}
         rpc={rpc}
@@ -1450,7 +1578,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   } else if (view === 'switcher') {
     if (slots.isEnabled('window-switcher')) {
       content = (
-        <WindowSwitcherPlugin
+        <LazyWindowSwitcherPlugin
           state={switcherState}
           exiting={closing}
           hookStatus={hookStatus}
@@ -1470,7 +1598,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   } else if (view === 'launchpad') {
     content = (
-      <LaunchpadPanel
+      <LazyLaunchpadPanel
         apps={apps}
         windows={windows}
         displays={displays}
@@ -1500,7 +1628,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   } else if (view === 'launcher') {
     if (slots.isEnabled('launcher')) {
       content = (
-        <LauncherPlugin
+        <LazyLauncherPlugin
           apps={apps}
           windows={windows}
           plugins={plugins}
@@ -1566,7 +1694,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
   } else if (slots.isEnabled('agent')) {
     content = (
-      <AgentPanel
+      <LazyAgentPanel
         rpc={rpc}
         activeDisplayId={myDisplayId}
         initialContext={agentContext}
@@ -1577,6 +1705,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }
 
   if (!content) return null
+
+  const suspenseProbeKey = `${view ?? 'passive'}:${snapPreview.active}:${focusBorder.active}`
 
   return (
     <div
@@ -1597,7 +1727,12 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         } as React.CSSProperties
       }
     >
-      {content}
+      <LazyChunkErrorBoundary resetKey={suspenseProbeKey} silent={!view}>
+        <Suspense fallback={null}>
+          {content}
+          <SuspenseMountProbe key={suspenseProbeKey} onMounted={handleSuspenseMounted} />
+        </Suspense>
+      </LazyChunkErrorBoundary>
     </div>
   )
 }
@@ -1737,16 +1872,20 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const enterDir = deckState.pagerSide === 'left' ? 'l' : 'r'
 
   return (
-    <AgentHomeShell
-      rpc={rpc}
-      displayId={myDisplayId}
-      deckState={deckState}
-      initialContext={context}
-      reducedMotion={reducedMotion}
-      onSwitchToDeck={() => void rpc.invoke('wm.deckNavigate', enterDir, myDisplayId)}
-      onFocusHome={() => void rpc.invoke('wm.deckFocusHome', myDisplayId)}
-      renderPluginDetailSlot={renderPluginDetailSlot}
-    />
+    <LazyChunkErrorBoundary>
+      <Suspense fallback={null}>
+        <LazyAgentHomeShell
+          rpc={rpc}
+          displayId={myDisplayId}
+          deckState={deckState}
+          initialContext={context}
+          reducedMotion={reducedMotion}
+          onSwitchToDeck={() => void rpc.invoke('wm.deckNavigate', enterDir, myDisplayId)}
+          onFocusHome={() => void rpc.invoke('wm.deckFocusHome', myDisplayId)}
+          renderPluginDetailSlot={renderPluginDetailSlot}
+        />
+      </Suspense>
+    </LazyChunkErrorBoundary>
   )
 }
 
@@ -1785,7 +1924,13 @@ const ExplorerApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }, [rpc])
 
   // 主题就绪前不渲染，避免深色主题下首帧闪白。
-  return themeReady ? <FileExplorerWindow rpc={rpc} /> : null
+  return themeReady ? (
+    <LazyChunkErrorBoundary>
+      <Suspense fallback={null}>
+        <LazyFileExplorerWindow rpc={rpc} />
+      </Suspense>
+    </LazyChunkErrorBoundary>
+  ) : null
 }
 
 const AgentSettingsApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
@@ -1831,12 +1976,16 @@ const AgentSettingsApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   if (!ready) return null
   return (
-    <AgentSettingsPanel
-      rpc={rpc}
-      initialTab={hashParams.tab ?? 'appearance'}
-      onClose={() => void rpc.invoke('shell.closeAgentSettings')}
-      onMinimize={() => void rpc.invoke('shell.minimizeAgentSettings')}
-    />
+    <LazyChunkErrorBoundary>
+      <Suspense fallback={null}>
+        <LazyAgentSettingsPanel
+          rpc={rpc}
+          initialTab={hashParams.tab ?? 'appearance'}
+          onClose={() => void rpc.invoke('shell.closeAgentSettings')}
+          onMinimize={() => void rpc.invoke('shell.minimizeAgentSettings')}
+        />
+      </Suspense>
+    </LazyChunkErrorBoundary>
   )
 }
 
@@ -1872,9 +2021,33 @@ export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     if (rpc.role === 'agent-home') return <AgentHomeApp rpc={rpc} />
     if (rpc.role === 'agent-settings') return <AgentSettingsApp rpc={rpc} />
     if (rpc.role === 'explorer') return <ExplorerApp rpc={rpc} />
-    if (rpc.role === 'edge-dock') return <EdgeDockApp rpc={rpc} />
-    if (rpc.role === 'parked-window') return <ParkedWindowApp rpc={rpc} />
-    if (rpc.role === 'recovery') return <RecoveryApp rpc={rpc} />
+    if (rpc.role === 'edge-dock') {
+      return (
+        <LazyChunkErrorBoundary silent>
+          <Suspense fallback={null}>
+            <LazyEdgeDockApp rpc={rpc} />
+          </Suspense>
+        </LazyChunkErrorBoundary>
+      )
+    }
+    if (rpc.role === 'parked-window') {
+      return (
+        <LazyChunkErrorBoundary silent>
+          <Suspense fallback={null}>
+            <LazyParkedWindowApp rpc={rpc} />
+          </Suspense>
+        </LazyChunkErrorBoundary>
+      )
+    }
+    if (rpc.role === 'recovery') {
+      return (
+        <LazyChunkErrorBoundary>
+          <Suspense fallback={null}>
+            <LazyRecoveryApp rpc={rpc} />
+          </Suspense>
+        </LazyChunkErrorBoundary>
+      )
+    }
     return <DesktopApp rpc={rpc} />
   })()
 

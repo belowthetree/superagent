@@ -480,6 +480,8 @@ export function createGithubRepoTriggerProvider(opts?: {
     cfg: { authMode: 'gh-cli' | 'token-env' | 'anonymous'; tokenEnvVar: string },
     etag?: string
   ): Promise<Response> {
+    const useTimeoutSignal =
+      fetchFn === globalThis.fetch && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
     const doFetch = async (forceRefresh: boolean) => {
       const headers: Record<string, string> = {
         Accept: 'application/vnd.github+json',
@@ -492,7 +494,9 @@ export function createGithubRepoTriggerProvider(opts?: {
         forceRefresh,
       })
       if (token) headers.Authorization = `Bearer ${token}`
-      return fetchFn(url, { headers })
+      return useTimeoutSignal
+        ? fetchFn(url, { headers, signal: AbortSignal.timeout(15_000) })
+        : fetchFn(url, { headers })
     }
 
     const res = await doFetch(false)
@@ -536,6 +540,7 @@ export function createGithubRepoTriggerProvider(opts?: {
       const cfg = cfgCheck.data
       const apiBase = (cfg.apiBaseUrl ?? 'https://api.github.com').replace(/\/+$/, '')
       const state = ((await helpers.getState()) ?? {}) as GithubTriggerState
+      const prevStateJson = state.initialized ? JSON.stringify(state) : ''
       const now = Date.now()
       if (state.rateLimitResetAt && now < state.rateLimitResetAt) {
         return null
@@ -775,7 +780,10 @@ export function createGithubRepoTriggerProvider(opts?: {
       state.seenEventIds = Array.from(seenEventIds).slice(-200)
       state.seenFailedRunIds = Array.from(seenFailedRunIds).slice(-100)
       delete state.seenRunIds
-      await helpers.setState(state as unknown as Record<string, unknown>)
+      // HTTP 304 且状态完全未变时跳过 trigger-state.json 磁盘原子重写
+      if (!prevStateJson || JSON.stringify(state) !== prevStateJson) {
+        await helpers.setState(state as unknown as Record<string, unknown>)
+      }
 
       const nextPollMs = computeNextPollMs(cfg, viewerActive, entry.hasRunningRun)
       const snapshot = buildProgressSnapshot(

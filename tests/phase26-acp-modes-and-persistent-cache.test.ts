@@ -1720,8 +1720,98 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     expect(sesAfterAgy?.providerKind).toBe('acp')
     expect(sesAfterAgy?.providerId).toBe('agy')
     expect(sesAfterAgy?.modelId).toBe('agy-m1')
+    expect(sesAfterAgy?.routerTargetOverridden).toBe(true)
 
-    // Updating router runtime in Settings syncs the persistent session immediately
+    // Follow-up turns WITHOUT re-sending runtimeId/model keep running on agy
+    const third = await agent.sendMessage({
+      sessionId: first.sessionId,
+      prompt: 'third turn without override fields',
+    })
+    await waitForRunEnd(ctx, third.runId)
+    expect(usedRuntimes).toEqual(['opencode', 'agy', 'agy'])
+
+    // Spotlight search turn into the overridden persistent router session also keeps agy
+    const fourth = await agent.sendMessage({
+      role: 'search',
+      prompt: 'fourth turn via search entry',
+    })
+    await waitForRunEnd(ctx, fourth.runId)
+    expect(fourth.sessionId).toBe(first.sessionId)
+    expect(usedRuntimes).toEqual(['opencode', 'agy', 'agy', 'agy'])
+    expect((await agent.getSession(first.sessionId))?.runtimeId).toBe('agy')
+    expect((await agent.getSession(first.sessionId))?.routerTargetOverridden).toBe(true)
+
+    // Switching ACP router target to explicit 'default' model and clearing reasoning effort pre-send
+    await agent.updateSessionTarget(first.sessionId, {
+      runtimeId: 'agy',
+      providerKind: 'acp',
+      providerId: 'agy',
+      modelId: 'agy-m1',
+      reasoningEffort: 'high',
+      routerTargetOverridden: true,
+    })
+    const fifth = await agent.sendMessage({
+      sessionId: first.sessionId,
+      runtimeId: 'agy',
+      model: 'default',
+      reasoningEffort: 'default',
+      prompt: 'reset model and effort to default',
+    })
+    await waitForRunEnd(ctx, fifth.runId)
+    const sesAfterDefault = await agent.getSession(first.sessionId)
+    expect(sesAfterDefault?.runtimeId).toBe('agy')
+    expect(sesAfterDefault?.modelId).toBe('default')
+    expect(sesAfterDefault?.reasoningEffort).toBeUndefined()
+    expect(sesAfterDefault?.routerTargetOverridden).toBe(true)
+
+    // Assistant message must not record literal 'default' as its model
+    const lastAssistant = [...(sesAfterDefault?.messages ?? [])]
+      .reverse()
+      .find((m) => m.role === 'assistant')
+    expect(lastAssistant?.model).not.toBe('default')
+
+    // Pre-send updateSessionTarget back to opencode is persisted & honored on follow-up turn
+    await agent.updateSessionTarget(first.sessionId, {
+      runtimeId: 'opencode',
+      providerKind: 'acp',
+      providerId: 'opencode',
+      modelId: 'oc-pre',
+      routerTargetOverridden: true,
+    })
+    const sixth = await agent.sendMessage({
+      sessionId: first.sessionId,
+      prompt: 'sixth turn after pre-send switch',
+    })
+    await waitForRunEnd(ctx, sixth.runId)
+    expect(usedRuntimes[usedRuntimes.length - 1]).toBe('opencode')
+    expect((await agent.getSession(first.sessionId))?.modelId).toBe('oc-pre')
+
+    // Disabling the overridden runtime gracefully falls back to the router default
+    await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {
+      runtime: { runtimeId: 'opencode', providerKind: 'acp', providerId: 'opencode', modelId: 'oc-m1' },
+    })
+    await agent.updateSessionTarget(first.sessionId, {
+      runtimeId: 'agy',
+      providerKind: 'acp',
+      providerId: 'agy',
+      modelId: 'agy-m9',
+      routerTargetOverridden: true,
+    })
+    const latestCfg = await agent.getConfig()
+    await agent.updateConfig({
+      externalRuntimes: {
+        ...latestCfg.externalRuntimes,
+        agy: { ...latestCfg.externalRuntimes.agy, enabled: false },
+      },
+    })
+    const seventh = await agent.sendMessage({
+      sessionId: first.sessionId,
+      prompt: 'seventh turn after disabling agy',
+    })
+    await waitForRunEnd(ctx, seventh.runId)
+    expect(usedRuntimes[usedRuntimes.length - 1]).toBe('opencode')
+
+    // Updating router runtime in Settings clears routerTargetOverridden & syncs the persistent session immediately
     await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {
       runtime: { runtimeId: 'opencode', providerKind: 'acp', providerId: 'opencode', modelId: 'oc-m2' },
     })
@@ -1730,6 +1820,89 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     expect(sesAfterUpdate?.providerKind).toBe('acp')
     expect(sesAfterUpdate?.providerId).toBe('opencode')
     expect(sesAfterUpdate?.modelId).toBe('oc-m2')
+    expect(sesAfterUpdate?.routerTargetOverridden).toBeUndefined()
+
+    // Clearing ACP router model in Settings persists modelId: 'default'
+    await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {
+      runtime: { runtimeId: 'opencode', providerKind: 'acp', providerId: 'opencode' },
+    })
+    expect((await agent.getSession(first.sessionId))?.modelId).toBe('default')
+
+    // Re-check frontend pure guard helpers exported from AgentPanel
+    const panelModPath = '../packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx'
+    const panelMod = (await import(panelModPath)) as {
+      shouldApplySearchAgentInRefreshMeta: (params: {
+        isSearchRole: boolean
+        hasSearchAgentProvider: boolean
+        searchRouterId?: string
+        activeSession: { sessionKind?: 'worker' | 'router' } | null
+        userChangedTarget: boolean
+      }) => boolean
+      shouldSendExplicitComposerTargetForSession: (params: {
+        session: { sessionKind?: 'worker' | 'router'; routerTargetOverridden?: boolean } | null
+        userChangedTarget: boolean
+      }) => boolean
+    }
+    expect(
+      panelMod.shouldApplySearchAgentInRefreshMeta({
+        isSearchRole: true,
+        hasSearchAgentProvider: true,
+        searchRouterId: undefined,
+        activeSession: { sessionKind: 'router' },
+        userChangedTarget: false,
+      })
+    ).toBe(false)
+    expect(
+      panelMod.shouldApplySearchAgentInRefreshMeta({
+        isSearchRole: true,
+        hasSearchAgentProvider: true,
+        searchRouterId: '',
+        activeSession: { sessionKind: 'worker' },
+        userChangedTarget: false,
+      })
+    ).toBe(true)
+    expect(
+      panelMod.shouldApplySearchAgentInRefreshMeta({
+        isSearchRole: true,
+        hasSearchAgentProvider: true,
+        searchRouterId: undefined,
+        activeSession: null,
+        userChangedTarget: false,
+      })
+    ).toBe(true)
+    expect(
+      panelMod.shouldApplySearchAgentInRefreshMeta({
+        isSearchRole: true,
+        hasSearchAgentProvider: true,
+        searchRouterId: '',
+        activeSession: { sessionKind: 'worker' },
+        userChangedTarget: true,
+      })
+    ).toBe(false)
+    expect(
+      panelMod.shouldSendExplicitComposerTargetForSession({
+        session: { sessionKind: 'router', routerTargetOverridden: true },
+        userChangedTarget: false,
+      })
+    ).toBe(true)
+    expect(
+      panelMod.shouldSendExplicitComposerTargetForSession({
+        session: { sessionKind: 'router', routerTargetOverridden: false },
+        userChangedTarget: false,
+      })
+    ).toBe(false)
+    expect(
+      panelMod.shouldSendExplicitComposerTargetForSession({
+        session: { sessionKind: 'router', routerTargetOverridden: false },
+        userChangedTarget: true,
+      })
+    ).toBe(true)
+    expect(
+      panelMod.shouldSendExplicitComposerTargetForSession({
+        session: { sessionKind: 'worker' },
+        userChangedTarget: false,
+      })
+    ).toBe(true)
     await agent.providerCache.flush()
   })
 

@@ -88,8 +88,19 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   const [clock, setClock] = useState(() => new Date())
 
   useEffect(() => {
-    const t = setInterval(() => setClock(new Date()), 1000)
-    return () => clearInterval(t)
+    let timerId: ReturnType<typeof setTimeout> | null = null
+    const scheduleNextMinute = () => {
+      const now = Date.now()
+      const delayMs = 60_000 - (now % 60_000) + 50
+      timerId = setTimeout(() => {
+        setClock(new Date())
+        scheduleNextMinute()
+      }, delayMs)
+    }
+    scheduleNextMinute()
+    return () => {
+      if (timerId !== null) clearTimeout(timerId)
+    }
   }, [])
 
   const timeStr = clock.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })

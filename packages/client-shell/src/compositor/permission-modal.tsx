@@ -7,7 +7,7 @@ import {
   type PermissionDecision,
   type PermissionPromptRequest,
 } from '@superagent/shared'
-import { motionClass, useI18n } from '@superagent/builtin-plugins/client'
+import { motionClass, useI18n } from '@superagent/builtin-plugins/client/core'
 
 interface PermissionModalProps {
   request: PermissionPromptRequest | null

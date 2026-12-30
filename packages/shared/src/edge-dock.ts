@@ -1,5 +1,6 @@
-import { z } from 'zod'
+import type { z } from 'zod'
 import type { SimpleRect } from './scene-schema'
+import type { DockEdgeSchema, EdgeDockConfigSchema } from './schemas'
 
 export const EDGE_DOCK_DEFAULT_WIDTH = 400
 export const EDGE_DOCK_DEFAULT_HEIGHT = 280
@@ -14,22 +15,7 @@ export const EDGE_DOCK_DEFAULT_HOVER_DELAY_MS = 110
 export const EDGE_DOCK_DEFAULT_HIDE_DELAY_MS = 280
 export const EDGE_DOCK_CLOSE_ANIM_MS = 190
 
-export const DockEdgeSchema = z.enum(['top'])
 export type DockEdge = z.infer<typeof DockEdgeSchema>
-
-export const EdgeDockConfigSchema = z.object({
-  edge: DockEdgeSchema.default('top'),
-  width: z.number().finite().min(220).max(1200).optional(),
-  height: z.number().finite().min(140).max(800).optional(),
-  peekWidth: z.number().finite().min(56).max(260).optional(),
-  peekHeight: z.number().finite().min(6).max(24).optional(),
-  peekLabel: z.string().min(1).max(32).optional(),
-  accentColor: z.string().max(64).optional(),
-  order: z.number().finite().optional(),
-  hoverDelayMs: z.number().int().min(0).max(2000).optional(),
-  hideDelayMs: z.number().int().min(0).max(5000).optional(),
-  pinnable: z.boolean().optional(),
-})
 
 export type EdgeDockConfig = z.infer<typeof EdgeDockConfigSchema>
 

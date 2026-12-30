@@ -2,10 +2,14 @@
   "name": "@superagent/builtin-plugins",
   "version": "0.8.0",
   "private": true,
+  "sideEffects": [
+    "**/*.css"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./host": "./src/host.ts",
-    "./client": "./src/client.ts"
+    "./client": "./src/client.ts",
+    "./client/*": "./src/client/*.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.16.0",

@@ -77,6 +77,9 @@ function toFiniteNonNeg(val: number | undefined): number {
 export class AgentUsageStore {
   readonly usagePath: string
   private writeTail: Promise<unknown> = Promise.resolve()
+  private cachedData: UsageStoreFile | null = null
+  private incrementalFlushTimer: NodeJS.Timeout | null = null
+  private dirty = false
 
   constructor(agentDirOrUserdataDir: string, isAgentDir = false) {
     this.usagePath = isAgentDir
@@ -90,27 +93,73 @@ export class AgentUsageStore {
     return task
   }
 
-  private async readUnlocked(): Promise<UsageStoreFile> {
+  private async ensureLoadedUnlocked(): Promise<UsageStoreFile> {
+    if (this.cachedData) return this.cachedData
     try {
       const raw = await fsp.readFile(this.usagePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<UsageStoreFile>
-      return {
+      this.cachedData = {
         version: 1,
         sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
         providers: parsed.providers && typeof parsed.providers === 'object' ? parsed.providers : {},
       }
     } catch {
-      return emptyFile()
+      this.cachedData = emptyFile()
     }
+    return this.cachedData
   }
 
   private async writeUnlocked(data: UsageStoreFile): Promise<void> {
-    await writeAtomic(this.usagePath, JSON.stringify(data, null, 2))
+    this.cachedData = data
+    this.dirty = false
+    if (this.incrementalFlushTimer) {
+      clearTimeout(this.incrementalFlushTimer)
+      this.incrementalFlushTimer = null
+    }
+    await writeAtomic(this.usagePath, JSON.stringify(data))
+  }
+
+  private scheduleIncrementalFlush(): void {
+    this.dirty = true
+    if (this.incrementalFlushTimer) return
+    this.incrementalFlushTimer = setTimeout(() => {
+      this.incrementalFlushTimer = null
+      void this.flush().catch(() => undefined)
+    }, 300)
+    this.incrementalFlushTimer.unref?.()
+  }
+
+  async flush(): Promise<void> {
+    await this.enqueue(async () => {
+      if (this.incrementalFlushTimer) {
+        clearTimeout(this.incrementalFlushTimer)
+        this.incrementalFlushTimer = null
+      }
+      if (!this.dirty || !this.cachedData) return
+      this.dirty = false
+      await writeAtomic(this.usagePath, JSON.stringify(this.cachedData))
+    })
+  }
+
+  async deleteSessions(sessionIds: Iterable<string>): Promise<void> {
+    await this.enqueue(async () => {
+      const data = await this.ensureLoadedUnlocked()
+      let removed = false
+      for (const id of sessionIds) {
+        if (id && Object.prototype.hasOwnProperty.call(data.sessions, id)) {
+          delete data.sessions[id]
+          removed = true
+        }
+      }
+      if (removed) {
+        await this.writeUnlocked(data)
+      }
+    })
   }
 
   async recordTurnUsage(entry: RecordTurnUsageInput): Promise<SessionUsageSummary> {
     return this.enqueue(async () => {
-      const data = await this.readUnlocked()
+      const data = await this.ensureLoadedUnlocked()
       const now = Date.now()
       const inputTokens = toFiniteNonNeg(entry.inputTokens)
       const outputTokens = toFiniteNonNeg(entry.outputTokens)
@@ -197,21 +246,26 @@ export class AgentUsageStore {
         updatedAt: now,
       }
 
-      await this.writeUnlocked(data)
-      return nextSes
+      if (entry.isIncrementalUpdate) {
+        this.scheduleIncrementalFlush()
+      } else {
+        await this.writeUnlocked(data)
+      }
+      return { ...nextSes }
     })
   }
 
   async getSessionUsage(sessionId: string): Promise<SessionUsageSummary | null> {
-    const data = await this.readUnlocked()
-    return data.sessions[sessionId] ?? null
+    const data = await this.enqueue(() => this.ensureLoadedUnlocked())
+    const found = data.sessions[sessionId]
+    return found ? { ...found } : null
   }
 
   async getOverview(opts?: {
     quotas?: Record<string, ProviderQuotaConfig>
     sessionTitles?: Map<string, string>
   }): Promise<UsageOverviewSnapshot> {
-    const data = await this.readUnlocked()
+    const data = await this.enqueue(() => this.ensureLoadedUnlocked())
     const now = Date.now()
     const today = dateKey(now)
     const thisMonth = monthKey(now)
@@ -267,7 +321,7 @@ export class AgentUsageStore {
     opts?: { quotas?: Record<string, ProviderQuotaConfig>; sessionTitles?: Map<string, string> }
   ): Promise<UsageOverviewSnapshot> {
     await this.enqueue(async () => {
-      const data = await this.readUnlocked()
+      const data = await this.ensureLoadedUnlocked()
       if (!scope || scope === 'all') {
         await this.writeUnlocked(emptyFile())
         return

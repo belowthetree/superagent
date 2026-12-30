@@ -1657,12 +1657,18 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         }
         this.toolSnapshots.set(snapKey, snapshot)
 
+        const status = update.status
+        const isTerminalStatus = status === 'completed' || status === 'failed'
         const meta = deriveToolCallMeta(snapshot.name, snapshot.rawInput, {
           acpKind: snapshot.kind,
           title: snapshot.title,
           locations: snapshot.locations,
         })
-        const detail = this.resolveSnapshotDetail(snapshot, meta.kind)
+        // 仅在存在元数据更新或到达终态时才计算 detail，避免流式中间帧反复重算并广播大型快照
+        const detail =
+          hasMetaUpdate || isTerminalStatus
+            ? this.resolveSnapshotDetail(snapshot, meta.kind)
+            : undefined
         if (hasMetaUpdate) {
           active.emit({
             type: 'tool-call',
@@ -1686,12 +1692,16 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           })
         }
 
-        const status = update.status
         const updateSummary = summarizeToolContent(update.content)
-        const fullSummary = summarizeToolContent(snapshot.content)
-        if (status === 'completed' || status === 'failed') {
+        if (isTerminalStatus) {
+          const fullSummary = summarizeToolContent(snapshot.content)
           const durationMs = Math.max(0, ts - snapshot.startedAt)
           this.toolSnapshots.delete(snapKey)
+          let finalResult: unknown =
+            status === 'completed' ? (snapshot.rawOutput ?? (fullSummary || undefined)) : undefined
+          if (typeof finalResult === 'string' && finalResult.length > 32_768) {
+            finalResult = `${finalResult.slice(0, 32_768)}\n…[ACP 工具输出已截断，共 ${finalResult.length} 字符]`
+          }
           active.emit({
             type: 'tool-result',
             sessionId: active.localSessionId,
@@ -1700,7 +1710,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             toolCallId: update.toolCallId,
             toolName: snapshot.name,
             ok: status === 'completed',
-            result: status === 'completed' ? (snapshot.rawOutput ?? (fullSummary || undefined)) : undefined,
+            result: finalResult,
             error: status === 'failed' ? (fullSummary || 'ACP 工具执行失败') : undefined,
             ...(detail ? { detail } : {}),
             durationMs,
@@ -2141,11 +2151,14 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       let reasoningOptions = initial.reasoningOptions
       let currentReasoning = initial.currentReasoning
 
+      // 默认仅按需惰性探测当前/目标单个模型，避免启动时对全部 ~24 个模型串行调用 set_config_option；
+      // 仅在用户显式点击刷新（opts.refresh === true）且未指定单模型时才执行全量探测。
       const shouldProbeAllModels =
+        Boolean(opts?.refresh) &&
         this.isAntigravityRuntime(activeInit) &&
         this.supportsConfigOptions &&
         models.length > 1 &&
-        (!wantedModel || Boolean(opts?.refresh))
+        !wantedModel
       let lastProbedModel = initial.currentModel
       if (shouldProbeAllModels) {
         const deadline = Date.now() + PER_MODEL_PROBE_BUDGET_MS

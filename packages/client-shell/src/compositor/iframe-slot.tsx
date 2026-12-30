@@ -9,7 +9,7 @@ import type {
   ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { useI18n } from '@superagent/builtin-plugins/client'
+import { useI18n } from '@superagent/builtin-plugins/client/core'
 import { subscribeThemeBroadcast } from './theme-engine'
 
 interface IframeSlotProps {
@@ -25,6 +25,28 @@ interface IframeSlotProps {
   onAiRepair: (pluginId: string, errorMessage: string) => void
   onRestart: (pluginId: string) => void
   onDestroy: (pluginId: string) => void
+}
+
+const iframeWindowDispatchMap = new WeakMap<Window, (event: MessageEvent) => void>()
+const fallbackIframeHandlers = new Set<(event: MessageEvent) => void>()
+let globalMessageListenerBound = false
+
+function ensureGlobalIframeMessageDispatcher(): void {
+  if (globalMessageListenerBound || typeof window === 'undefined') return
+  globalMessageListenerBound = true
+  window.addEventListener('message', (event: MessageEvent) => {
+    const src = event.source
+    if (src && typeof (src as Window).postMessage === 'function') {
+      const direct = iframeWindowDispatchMap.get(src as Window)
+      if (direct) {
+        direct(event)
+        return
+      }
+    }
+    for (const fn of fallbackIframeHandlers) {
+      fn(event)
+    }
+  })
 }
 
 export const IframeSlot: React.FC<IframeSlotProps> = ({
@@ -46,13 +68,17 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const propsRef = useRef(props)
   const themeRef = useRef(theme)
+  const permissionsRef = useRef(plugin.manifest.permissions)
   const dockStateRef = useRef<EdgeDockPluginState | null>(dockState)
   const onDetailErrorRef = useRef(onDetailError)
   const lRef = useRef(l)
   const busUnsubsRef = useRef<Map<string, () => void>>(new Map())
+  const lastPostedThemeJsonRef = useRef<string>('')
+  const bindContentWindowRef = useRef<(() => void) | null>(null)
 
   propsRef.current = props
   themeRef.current = theme
+  permissionsRef.current = plugin.manifest.permissions
   dockStateRef.current = dockState
   onDetailErrorRef.current = onDetailError
   lRef.current = l
@@ -65,12 +91,19 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
     }
   }
 
+  const postThemeOnce = (tokens: ThemeTokens, force = false) => {
+    const nextJson = JSON.stringify(tokens)
+    if (!force && nextJson === lastPostedThemeJsonRef.current) return
+    lastPostedThemeJsonRef.current = nextJson
+    postToFrame({ source: 'superagent-host', type: 'theme:update', tokens })
+  }
+
   useEffect(() => {
     postToFrame({ source: 'superagent-host', type: 'props:update', props })
   }, [props])
 
   useEffect(() => {
-    postToFrame({ source: 'superagent-host', type: 'theme:update', tokens: theme })
+    postThemeOnce(theme)
   }, [theme])
 
   useEffect(() => {
@@ -81,13 +114,15 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
 
   useEffect(() => {
     return subscribeThemeBroadcast((tokens) => {
-      postToFrame({ source: 'superagent-host', type: 'theme:update', tokens })
+      postThemeOnce(tokens)
     })
   }, [])
 
   useEffect(() => {
+    ensureGlobalIframeMessageDispatcher()
     const pluginId = plugin.manifest.id
     let mountedOk = false
+    let boundWin: Window | null = null
     const mountTimer = isDetailMode
       ? window.setTimeout(() => {
           if (!mountedOk) {
@@ -105,7 +140,7 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
       if (data.type === 'plugin:mounted') {
         mountedOk = true
         if (mountTimer) window.clearTimeout(mountTimer)
-        postToFrame({ source: 'superagent-host', type: 'theme:update', tokens: themeRef.current })
+        postThemeOnce(themeRef.current, true)
         postToFrame({ source: 'superagent-host', type: 'props:update', props: propsRef.current })
         if (!isDetailMode && dockStateRef.current) {
           postToFrame({ source: 'superagent-host', type: 'dock:state', state: dockStateRef.current })
@@ -133,7 +168,7 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
       }
 
       if (data.type === 'bus:subscribe') {
-        if (!plugin.manifest.permissions.includes('bus.sub')) return
+        if (!permissionsRef.current.includes('bus.sub')) return
         if (busUnsubsRef.current.has(data.topic)) return
         const unsub = rpc.on<{ topic: string; payload: unknown }>('bus:event', (ev) => {
           if (ev.topic === data.topic) {
@@ -182,7 +217,22 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
       }
     }
 
-    window.addEventListener('message', handler)
+    const bindContentWindow = () => {
+      const cw = iframeRef.current?.contentWindow ?? null
+      if (cw) {
+        if (boundWin && boundWin !== cw) {
+          iframeWindowDispatchMap.delete(boundWin)
+        }
+        boundWin = cw
+        iframeWindowDispatchMap.set(cw, handler)
+        fallbackIframeHandlers.delete(handler)
+      } else {
+        fallbackIframeHandlers.add(handler)
+      }
+    }
+    bindContentWindowRef.current = bindContentWindow
+    bindContentWindow()
+
     const unsubTriggerCmd = isDetailMode
       ? () => undefined
       : rpc.on<{ pluginId: string; command: SandboxTriggerCommand }>(
@@ -199,14 +249,19 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
         )
     return () => {
       if (mountTimer) window.clearTimeout(mountTimer)
-      window.removeEventListener('message', handler)
+      bindContentWindowRef.current = null
+      if (boundWin) {
+        iframeWindowDispatchMap.delete(boundWin)
+        boundWin = null
+      }
+      fallbackIframeHandlers.delete(handler)
       unsubTriggerCmd()
       for (const unsub of busUnsubsRef.current.values()) {
         unsub()
       }
       busUnsubsRef.current.clear()
     }
-  }, [plugin.manifest.id, plugin.manifest.permissions, rpc, isDetailMode])
+  }, [plugin.manifest.id, rpc, isDetailMode])
 
   if (plugin.status === 'error' || plugin.status === 'circuit-broken') {
     return (
@@ -260,6 +315,7 @@ export const IframeSlot: React.FC<IframeSlotProps> = ({
   return (
     <iframe
       ref={iframeRef}
+      onLoad={() => bindContentWindowRef.current?.()}
       title={plugin.manifest.name}
       sandbox="allow-scripts"
       src={`plugin://${plugin.manifest.id}/index.html?v=${plugin.bundleNonce}${extraQuery}`}

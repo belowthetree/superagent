@@ -71,6 +71,8 @@ export class DwindleTree {
   private root: DwindleNode | null = null
   private config: DwindleConfig
   private preselect: SplitAxis | null = null
+  private readonly leafSet = new Set<string>()
+  private leafOrderCache: string[] | null = null
 
   constructor(config?: Partial<DwindleConfig>) {
     this.config = { ...DEFAULT_DWINDLE_CONFIG, ...(config ?? {}) }
@@ -104,9 +106,14 @@ export class DwindleTree {
   clear(): void {
     this.root = null
     this.preselect = null
+    this.leafSet.clear()
+    this.leafOrderCache = null
   }
 
   getLeafOrder(): string[] {
+    if (this.leafOrderCache) {
+      return [...this.leafOrderCache]
+    }
     const out: string[] = []
     const walk = (node: DwindleNode | null): void => {
       if (!node) return
@@ -118,31 +125,29 @@ export class DwindleTree {
       walk(node.second)
     }
     walk(this.root)
-    return out
+    this.leafOrderCache = out
+    return [...out]
   }
 
   has(hwnd: string): boolean {
-    const find = (node: DwindleNode | null): boolean => {
-      if (!node) return false
-      if (node.kind === 'leaf') return node.hwnd === hwnd
-      return find(node.first) || find(node.second)
-    }
-    return find(this.root)
+    return this.leafSet.has(hwnd)
   }
 
   size(): number {
-    return this.getLeafOrder().length
+    return this.leafSet.size
   }
 
   insert(hwnd: string, focusHwnd: string | null, area: SimpleRect): boolean {
-    if (!hwnd || this.has(hwnd)) return false
+    if (!hwnd || this.leafSet.has(hwnd)) return false
     if (!this.root) {
       this.root = { kind: 'leaf', hwnd }
+      this.leafSet.add(hwnd)
+      this.leafOrderCache = [hwnd]
       return true
     }
 
     const leaves = this.getLeafOrder()
-    const targetHwnd = focusHwnd && leaves.includes(focusHwnd) ? focusHwnd : leaves[leaves.length - 1]
+    const targetHwnd = focusHwnd && this.leafSet.has(focusHwnd) ? focusHwnd : leaves[leaves.length - 1]
     const rects = this.computeRects(area)
     const targetRect = rects[targetHwnd] ?? area
     const axis: SplitAxis =
@@ -159,22 +164,30 @@ export class DwindleTree {
           ? { kind: 'split', axis, ratio, first: newLeaf, second: node }
           : { kind: 'split', axis, ratio, first: node, second: newLeaf }
       }
-      return {
-        ...node,
-        first: replace(node.first),
-        second: replace(node.second),
+      const nextFirst = replace(node.first)
+      if (nextFirst !== node.first) {
+        return { ...node, first: nextFirst }
       }
+      const nextSecond = replace(node.second)
+      if (nextSecond !== node.second) {
+        return { ...node, second: nextSecond }
+      }
+      return node
     }
 
     this.root = replace(this.root)
+    this.leafSet.add(hwnd)
+    this.leafOrderCache = null
     return true
   }
 
   remove(hwnd: string): boolean {
-    if (!this.root || !this.has(hwnd)) return false
+    if (!this.root || !this.leafSet.has(hwnd)) return false
     if (this.root.kind === 'leaf') {
       if (this.root.hwnd === hwnd) {
         this.root = null
+        this.leafSet.clear()
+        this.leafOrderCache = null
         return true
       }
       return false
@@ -191,12 +204,22 @@ export class DwindleTree {
       }
       const nextFirst = prune(node.first)
       if (!nextFirst) return node.second
+      if (nextFirst !== node.first) {
+        return { ...node, first: nextFirst }
+      }
       const nextSecond = prune(node.second)
-      if (!nextSecond) return nextFirst
-      return { ...node, first: nextFirst, second: nextSecond }
+      if (!nextSecond) return node.first
+      if (nextSecond !== node.second) {
+        return { ...node, second: nextSecond }
+      }
+      return node
     }
 
     this.root = prune(this.root)
+    if (removed) {
+      this.leafSet.delete(hwnd)
+      this.leafOrderCache = null
+    }
     return removed
   }
 
@@ -336,7 +359,7 @@ export class DwindleTree {
 
   replaceLeaf(oldHwnd: string, newHwnd: string): boolean {
     if (!this.root || !oldHwnd || !newHwnd || oldHwnd === newHwnd) return false
-    if (this.has(newHwnd) || !this.has(oldHwnd)) return false
+    if (this.leafSet.has(newHwnd) || !this.leafSet.has(oldHwnd)) return false
     const replace = (node: DwindleNode): boolean => {
       if (node.kind === 'leaf') {
         if (node.hwnd !== oldHwnd) return false
@@ -345,11 +368,18 @@ export class DwindleTree {
       }
       return replace(node.first) || replace(node.second)
     }
-    return replace(this.root)
+    const ok = replace(this.root)
+    if (ok) {
+      this.leafSet.delete(oldHwnd)
+      this.leafSet.add(newHwnd)
+      this.leafOrderCache = null
+    }
+    return ok
   }
 
   swapLeaves(hwndA: string, hwndB: string): boolean {
     if (hwndA === hwndB || !this.root) return false
+    if (!this.leafSet.has(hwndA) || !this.leafSet.has(hwndB)) return false
     const findLeaf = (node: DwindleNode | null, target: string): DwindleLeaf | null => {
       if (!node) return null
       if (node.kind === 'leaf') return node.hwnd === target ? node : null
@@ -360,6 +390,7 @@ export class DwindleTree {
     if (!leafA || !leafB) return false
     leafA.hwnd = hwndB
     leafB.hwnd = hwndA
+    this.leafOrderCache = null
     return true
   }
 

@@ -732,8 +732,10 @@ export class WindowLayoutManager {
 
       if (options?.animateSlide && durationMs > 0) {
         const winBounds = new Map<string, SimpleRect>()
-        for (const w of this.deps.listWindows()) {
-          winBounds.set(w.hwnd, w.bounds)
+        if (batch.some((item) => !deck.lastAppliedRects.has(item.hwnd))) {
+          for (const w of this.deps.listWindows()) {
+            winBounds.set(w.hwnd, w.bounds)
+          }
         }
         const startItems = batch.map((item) => ({
           hwnd: item.hwnd,

@@ -180,20 +180,23 @@ function tokenizeJs(source: string): TokenizeResult {
       continue
     }
 
-    // 字符串字面量
+    // 字符串字面量（按连续切片拼接，避免逐字符字符串拷贝）
     if (ch === "'" || ch === '"') {
       const quote = ch
       i += 1
       let val = ''
+      let runStart = i
       while (i < len && source[i] !== quote) {
         if (source[i] === '\\' && i + 1 < len) {
+          if (i > runStart) val += source.slice(runStart, i)
           val += decodeEscape(source[i + 1])
           i += 2
+          runStart = i
         } else {
-          val += source[i]
           i += 1
         }
       }
+      if (i > runStart) val += source.slice(runStart, i)
       if (i < len) i += 1
       tokens.push({ kind: 'string', value: val })
       lastClosedParenWasCond = false
@@ -205,13 +208,17 @@ function tokenizeJs(source: string): TokenizeResult {
       i += 1
       let val = ''
       let hasExpr = false
+      let runStart = i
       while (i < len && source[i] !== '`') {
         if (source[i] === '\\' && i + 1 < len) {
+          if (i > runStart) val += source.slice(runStart, i)
           val += decodeEscape(source[i + 1])
           i += 2
+          runStart = i
           continue
         }
         if (source[i] === '$' && source[i + 1] === '{') {
+          if (i > runStart) val += source.slice(runStart, i)
           hasExpr = true
           i += 2
           const exprStart = i
@@ -260,13 +267,14 @@ function tokenizeJs(source: string): TokenizeResult {
           }
           const exprSrc = source.slice(exprStart, i)
           if (i < len) i += 1 // 消耗 '}'
+          runStart = i
           const sub = tokenizeJs(exprSrc)
           nested.push(sub.tokens, ...sub.nested)
           continue
         }
-        val += source[i]
         i += 1
       }
+      if (i > runStart) val += source.slice(runStart, i)
       if (i < len) i += 1
       tokens.push({ kind: 'template', value: val, hasExpr })
       lastClosedParenWasCond = false

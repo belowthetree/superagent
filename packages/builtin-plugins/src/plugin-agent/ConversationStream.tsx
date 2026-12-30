@@ -809,6 +809,7 @@ const renderTimelineBlock = (
     onToggleItem: ToggleItemFn
     standalone: boolean
     activeThought?: boolean
+    streamingText?: boolean
     onCopyText?: (text: string) => Promise<void> | void
   }
 ) => {
@@ -850,7 +851,11 @@ const renderTimelineBlock = (
         border: '1px solid var(--desk-separator)',
       }}
     >
-      <MarkdownMessage content={block.text} onCopyText={opts.onCopyText} />
+      <MarkdownMessage
+        content={block.text}
+        streaming={opts.streamingText}
+        onCopyText={opts.onCopyText}
+      />
     </div>
   )
 }
@@ -969,11 +974,12 @@ const renderGroupedTimelineItems = (
       expansion: opts.expansion,
       onToggleItem: opts.onToggleItem,
       standalone: false,
+      streamingText: opts.isLive && item.index === opts.lastLiveBlockIndex,
       onCopyText: opts.onCopyText,
     })
   })
 
-const TurnView: React.FC<{
+const TurnViewInner: React.FC<{
   turn: ConversationTurn
   activeSessionId?: string | null
   cwd?: string
@@ -1035,7 +1041,10 @@ const TurnView: React.FC<{
   const userMsg = turn.userMessage
 
   return (
-    <div className="w-full min-w-0 max-w-full flex flex-col gap-2">
+    <div
+      className="w-full min-w-0 max-w-full flex flex-col gap-2"
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 160px' }}
+    >
       {userMsg && (
         <div className="w-full min-w-0 max-w-full flex flex-col items-end gap-1">
           <div
@@ -1212,6 +1221,8 @@ const TurnView: React.FC<{
     </div>
   )
 }
+
+const TurnView = React.memo(TurnViewInner)
 
 const LiveDraftView: React.FC<{
   draft: StreamingDraft
@@ -1423,16 +1434,19 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
   // Paseo `unfoldedHostIds`: keep a completed turn expanded if the user had any disclosure open
   // inside it while it was streaming.
   useEffect(() => {
+    // 正在流式输出期间（draft !== null）无需遍历和克隆全部历史轮次数组
     const { nextPendingDraftIds, turnIdToExpand } = resolveDraftTurnContinuity({
       draftBlocks: draft ? draft.blocks : null,
       pendingDraftIds: prevDraftIdsRef.current,
       expansion: expansionRef.current,
-      turns: entries
-        .filter((entry): entry is ConversationTurn => entry.entryKind === 'turn')
-        .map((entry) => ({
-          id: entry.id,
-          blocks: [...entry.workBlocks, ...entry.trailingBlocks],
-        })),
+      turns: draft
+        ? []
+        : entries
+            .filter((entry): entry is ConversationTurn => entry.entryKind === 'turn')
+            .map((entry) => ({
+              id: entry.id,
+              blocks: [...entry.workBlocks, ...entry.trailingBlocks],
+            })),
     })
     prevDraftIdsRef.current = nextPendingDraftIds
     if (!turnIdToExpand) return

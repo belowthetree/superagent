@@ -207,6 +207,19 @@ static wchar_t* join_path(const wchar_t* dir, const wchar_t* leaf) {
 }
 
 static wchar_t* resolve_default_user_data_dir(const wchar_t* exeDir) {
+  /* 优先读取 APPDATA 环境变量，跳过 SHGetKnownFolderPath / OLE COM 初始化开销 */
+  wchar_t* appData = get_env_dup(L"APPDATA");
+  if (appData && appData[0] != L'\0') {
+    wchar_t* result = join_path(appData, L"superagent");
+    free(appData);
+    if (result) {
+      CreateDirectoryW(result, NULL);
+      return result;
+    }
+  } else {
+    free(appData);
+  }
+
   PWSTR roaming = NULL;
   HRESULT hr = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_CREATE, NULL, &roaming);
   if (SUCCEEDED(hr) && roaming && roaming[0] != L'\0') {
@@ -220,17 +233,6 @@ static wchar_t* resolve_default_user_data_dir(const wchar_t* exeDir) {
   if (roaming) {
     CoTaskMemFree(roaming);
   }
-
-  wchar_t* appData = get_env_dup(L"APPDATA");
-  if (appData && appData[0] != L'\0') {
-    wchar_t* result = join_path(appData, L"superagent");
-    free(appData);
-    if (result) {
-      CreateDirectoryW(result, NULL);
-      return result;
-    }
-  }
-  free(appData);
 
   wchar_t* fallback = join_path(exeDir, L"userdata-runtime");
   if (fallback) {
@@ -345,6 +347,7 @@ static BOOL launch_runtime(
     const wchar_t* runtimeExe,
     wchar_t* cmdLine,
     DWORD waitMs,
+    BOOL useReadyHandshake,
     BOOL* stillRunning,
     DWORD* exitCode,
     DWORD* lastErr) {
@@ -358,6 +361,22 @@ static BOOL launch_runtime(
   *exitCode = 1;
   *lastErr = 0;
 
+  HANDLE hReadyEvent = NULL;
+  if (useReadyHandshake) {
+    wchar_t readyEventName[96];
+    _snwprintf(
+        readyEventName,
+        sizeof(readyEventName) / sizeof(readyEventName[0]),
+        L"Local\\SuperagentLauncherReady_%lu_%lu",
+        (unsigned long)GetCurrentProcessId(),
+        (unsigned long)GetTickCount());
+    readyEventName[(sizeof(readyEventName) / sizeof(readyEventName[0])) - 1] = L'\0';
+    hReadyEvent = CreateEventW(NULL, TRUE, FALSE, readyEventName);
+    if (hReadyEvent) {
+      SetEnvironmentVariableW(L"SUPERAGENT_LAUNCHER_READY_EVENT", readyEventName);
+    }
+  }
+
   BOOL ok = CreateProcessW(
       runtimeExe,
       cmdLine,
@@ -369,15 +388,21 @@ static BOOL launch_runtime(
       NULL,
       &si,
       &pi);
+  if (hReadyEvent) {
+    SetEnvironmentVariableW(L"SUPERAGENT_LAUNCHER_READY_EVENT", NULL);
+  }
   if (!ok) {
     *lastErr = GetLastError();
+    if (hReadyEvent) CloseHandle(hReadyEvent);
     return FALSE;
   }
 
   CloseHandle(pi.hThread);
 
-  DWORD waitRes = WaitForSingleObject(pi.hProcess, waitMs);
-  if (waitRes == WAIT_TIMEOUT) {
+  HANDLE waitHandles[2] = { pi.hProcess, hReadyEvent };
+  DWORD handleCount = hReadyEvent ? 2 : 1;
+  DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, waitMs);
+  if (waitRes == WAIT_TIMEOUT || (hReadyEvent && waitRes == WAIT_OBJECT_0 + 1)) {
     *stillRunning = TRUE;
     *exitCode = 0;
   } else if (waitRes == WAIT_OBJECT_0) {
@@ -392,6 +417,7 @@ static BOOL launch_runtime(
     *exitCode = 1;
   }
 
+  if (hReadyEvent) CloseHandle(hReadyEvent);
   CloseHandle(pi.hProcess);
   return TRUE;
 }
@@ -489,7 +515,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     BOOL stillRunning = FALSE;
     DWORD exitCode = 1;
     DWORD lastErr = 0;
-    BOOL started = launch_runtime(runtimeExe, cmdLine, INFINITE, &stillRunning, &exitCode, &lastErr);
+    BOOL started = launch_runtime(runtimeExe, cmdLine, INFINITE, FALSE, &stillRunning, &exitCode, &lastErr);
     free(cmdLine);
     if (!started) {
       char errBuf[128];
@@ -517,6 +543,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
   const wchar_t* userDataArg = hasUserDataDir ? NULL : defaultUserDataDir;
   DWORD watchMs = waitForever ? INFINITE : DEFAULT_WATCH_MS;
+  BOOL useReadyHandshake = !waitForever;
 
   wchar_t* cmdLine = build_command_line(runtimeExe, argc, argv, FALSE, FALSE, userDataArg);
   if (!cmdLine) {
@@ -533,7 +560,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
   BOOL stillRunning = FALSE;
   DWORD exitCode = 1;
   DWORD lastErr = 0;
-  BOOL started = launch_runtime(runtimeExe, cmdLine, watchMs, &stillRunning, &exitCode, &lastErr);
+  BOOL started = launch_runtime(runtimeExe, cmdLine, watchMs, useReadyHandshake, &stillRunning, &exitCode, &lastErr);
   free(cmdLine);
 
   if (!started) {
@@ -578,7 +605,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
     wchar_t* retryCmd = build_command_line(runtimeExe, argc, argv, FALSE, TRUE, userDataArg);
     if (retryCmd) {
-      started = launch_runtime(runtimeExe, retryCmd, watchMs, &stillRunning, &exitCode, &lastErr);
+      started = launch_runtime(runtimeExe, retryCmd, watchMs, useReadyHandshake, &stillRunning, &exitCode, &lastErr);
       free(retryCmd);
       if (!started) {
         char errBuf[128];

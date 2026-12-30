@@ -304,6 +304,10 @@ export class DisplayRegistry {
     return this.displays.map(cloneDisplay)
   }
 
+  listIds(): string[] {
+    return this.displays.map((d) => d.id)
+  }
+
   getPrimary(): DisplayMetrics | null {
     const primary = this.displays.find((d) => d.isPrimary) ?? this.displays[0] ?? null
     return primary ? cloneDisplay(primary) : null

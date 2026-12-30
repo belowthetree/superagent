@@ -18,6 +18,8 @@ export interface Win32Bindings {
   IsWindowVisible: any
   IsIconic: any
   IsZoomed: any
+  IsHungAppWindow?: any
+  GetClipboardSequenceNumber?: any
   GetWindowTextW: any
   GetClassNameW: any
   GetWindowRect: any
@@ -212,6 +214,9 @@ export function decodeUtf16Array(input: unknown): string {
 }
 
 function pngCrc32(buf: Buffer): number {
+  if (typeof zlib.crc32 === 'function') {
+    return zlib.crc32(buf) >>> 0
+  }
   let c = 0xffffffff
   for (let i = 0; i < buf.length; i++) {
     c ^= buf[i]
@@ -516,6 +521,20 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
       IsWindowVisible: user32.func('bool __stdcall IsWindowVisible(uintptr_t hWnd)'),
       IsIconic: user32.func('bool __stdcall IsIconic(uintptr_t hWnd)'),
       IsZoomed: user32.func('bool __stdcall IsZoomed(uintptr_t hWnd)'),
+      IsHungAppWindow: (() => {
+        try {
+          return user32.func('bool __stdcall IsHungAppWindow(uintptr_t hWnd)')
+        } catch {
+          return null
+        }
+      })(),
+      GetClipboardSequenceNumber: (() => {
+        try {
+          return user32.func('uint32 __stdcall GetClipboardSequenceNumber()')
+        } catch {
+          return null
+        }
+      })(),
       GetWindowTextW: user32.func('int __stdcall GetWindowTextW(uintptr_t hWnd, uint16* lpString, int nMaxCount)'),
       GetClassNameW: user32.func('int __stdcall GetClassNameW(uintptr_t hWnd, uint16* lpClassName, int nMaxCount)'),
       GetWindowRect: user32.func('bool __stdcall GetWindowRect(uintptr_t hWnd, _Out_ SA_RECT* lpRect)'),

@@ -567,49 +567,58 @@ body,
   }
 }
 
-/* 缓慢的极光漂移。仅使用 transform，让模糊层只需光栅化一次。 */
+@keyframes desk-notif-countdown {
+  from {
+    transform: scaleX(var(--desk-countdown-from, 1));
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* 缓慢的极光漂移。仅使用纯 translate3d（不触发 scale 重光栅化），让渐变层零重绘合成。 */
 @keyframes desk-aurora-drift-a {
   0% {
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
   33% {
-    transform: translate3d(48px, 28px, 0) scale(1.06);
+    transform: translate3d(48px, 28px, 0);
   }
   66% {
-    transform: translate3d(-24px, 52px, 0) scale(0.96);
+    transform: translate3d(-24px, 52px, 0);
   }
   100% {
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes desk-aurora-drift-b {
   0% {
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
   33% {
-    transform: translate3d(-52px, 30px, 0) scale(1.05);
+    transform: translate3d(-52px, 30px, 0);
   }
   66% {
-    transform: translate3d(-20px, -36px, 0) scale(0.95);
+    transform: translate3d(-20px, -36px, 0);
   }
   100% {
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes desk-aurora-drift-c {
   0% {
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
   33% {
-    transform: translate3d(40px, -30px, 0) scale(1.07);
+    transform: translate3d(40px, -30px, 0);
   }
   66% {
-    transform: translate3d(-44px, -12px, 0) scale(0.97);
+    transform: translate3d(-44px, -12px, 0);
   }
   100% {
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 

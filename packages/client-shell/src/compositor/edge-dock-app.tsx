@@ -11,7 +11,7 @@ import {
   type ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { useI18n } from '@superagent/builtin-plugins/client'
+import { useI18n } from '@superagent/builtin-plugins/client/core'
 import { parseWindowHashParams } from '../window-hash'
 import { applyAppearanceToDocument, applyThemeToDocument } from './theme-engine'
 import { IframeSlot } from './iframe-slot'
@@ -26,7 +26,8 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [dockState, setDockState] = useState<EdgeDockPluginState | null>(null)
   const [plugin, setPlugin] = useState<PluginRuntimeState | null>(null)
   const [theme, setTheme] = useState<ThemeTokens>(THEME_PRESETS['glass-light'])
-  const passthroughRef = useRef(false)
+  const passthroughRef = useRef<boolean | null>(null)
+  const passthroughSeqRef = useRef(0)
 
   useEffect(() => {
     applyThemeToDocument(THEME_PRESETS['glass-light'], { animate: false })
@@ -105,19 +106,26 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   useEffect(() => {
     if (!pluginId || !isDrawerVisible || !layoutState) {
-      passthroughRef.current = false
+      passthroughRef.current = null
       return
     }
     const updatePassthrough = (ignore: boolean) => {
       if (passthroughRef.current === ignore) return
+      // 发起 IPC 前同步锁定目标态与请求序号，消除高回报率鼠标跨边界时的并发重复 IPC 与乱序覆盖
+      passthroughRef.current = ignore
+      const seq = ++passthroughSeqRef.current
       void rpc
         .invoke<boolean>('edgeDock.setMousePassthrough', pluginId, ignore)
         .then((applied) => {
-          if (applied) {
-            passthroughRef.current = ignore
+          if (!applied && seq === passthroughSeqRef.current) {
+            passthroughRef.current = !ignore
           }
         })
-        .catch(() => undefined)
+        .catch(() => {
+          if (seq === passthroughSeqRef.current) {
+            passthroughRef.current = null
+          }
+        })
     }
     const isInPanel = (x: number, y: number) =>
       x >= layoutState.panelOffsetX &&
@@ -137,7 +145,7 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     return () => {
       window.removeEventListener('mousemove', onMouseMove, true)
       document.documentElement.removeEventListener('mouseleave', onMouseLeave)
-      passthroughRef.current = false
+      passthroughRef.current = null
     }
   }, [
     pluginId,

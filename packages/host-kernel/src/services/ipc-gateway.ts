@@ -14,10 +14,20 @@ interface HandlerRecord {
   meta?: RpcHandlerMeta
 }
 
+export interface IpcSenderLike {
+  id: number
+  isDestroyed?: () => boolean
+  once?: (event: 'destroyed', listener: () => void) => void
+}
+
 export interface IpcMainLike {
   handle(channel: string, listener: (event: unknown, method: string, args: unknown[]) => Promise<unknown>): void
   removeHandler(channel: string): void
+  on?(channel: string, listener: (event: { sender?: IpcSenderLike }, ...args: any[]) => void): void
+  removeListener?(channel: string, listener: (...args: any[]) => void): void
 }
+
+const ALWAYS_BROADCAST_EVENTS = new Set<string>(['host:rebooted'])
 
 /**
  * 统一的薄层 RPC 网关 + 跨插件事件总线。
@@ -32,6 +42,8 @@ export class IpcGatewayService extends Service {
   private readonly busSubscribers = new Map<string, Set<(payload: unknown, sourcePluginId: string) => void>>()
   private readonly knownTopics = new Set<string>(['clipboard:changed', 'theme:changed', 'system:metrics'])
   private readonly eventSinks = new Set<(frame: RpcEventFrame) => void>()
+  private readonly subscribedEventsByWcId = new Map<number, Set<string>>()
+  private readonly trackedDestroyWcIds = new Set<number>()
 
   constructor(ctx: Context, ipcMain?: IpcMainLike) {
     super(ctx, 'gateway')
@@ -42,8 +54,35 @@ export class IpcGatewayService extends Service {
       ipcMain.handle(channel, async (_event, method: string, args: unknown[]) => {
         return this.invokeLocal(method, Array.isArray(args) ? args : [])
       })
+      const subChannel = 'cordis:set-subs'
+      const onSetSubs = (ev: { sender?: IpcSenderLike }, rawEvents: unknown) => {
+        const sender = ev?.sender
+        if (!sender || typeof sender.id !== 'number') return
+        if (sender.isDestroyed?.()) return
+        const nextSet = new Set<string>()
+        if (Array.isArray(rawEvents)) {
+          for (const item of rawEvents) {
+            if (typeof item === 'string' && item.length > 0) {
+              nextSet.add(item)
+            }
+          }
+        }
+        this.subscribedEventsByWcId.set(sender.id, nextSet)
+        if (!this.trackedDestroyWcIds.has(sender.id) && typeof sender.once === 'function') {
+          const wcId = sender.id
+          this.trackedDestroyWcIds.add(wcId)
+          sender.once('destroyed', () => {
+            this.subscribedEventsByWcId.delete(wcId)
+            this.trackedDestroyWcIds.delete(wcId)
+          })
+        }
+      }
+      ipcMain.on?.(subChannel, onSetSubs)
       ctx.effect(() => () => {
         ipcMain.removeHandler(channel)
+        ipcMain.removeListener?.(subChannel, onSetSubs)
+        this.subscribedEventsByWcId.clear()
+        this.trackedDestroyWcIds.clear()
       }, 'ipc-gateway:main-handle')
     }
 
@@ -133,6 +172,13 @@ export class IpcGatewayService extends Service {
     const windows = deps?.getAllWindows?.() ?? []
     for (const win of windows) {
       if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        const wcId = (win.webContents as { id?: number }).id
+        if (typeof wcId === 'number' && !ALWAYS_BROADCAST_EVENTS.has(event)) {
+          const subs = this.subscribedEventsByWcId.get(wcId)
+          if (subs !== undefined && !subs.has(event)) {
+            continue
+          }
+        }
         try {
           win.webContents.send('cordis:event', frame)
         } catch {

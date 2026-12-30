@@ -51,6 +51,7 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null)
   const itemsRef = useRef(items)
   itemsRef.current = items
+  const scheduleRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     let rafId = 0
@@ -62,10 +63,12 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
       const routerEl = selectedRouterElRef.current
       if (!container || !svg) return
 
+      // 先统一读取所有几何矩形，再统一写入 SVG DOM，消除读-写-读交替强制同步布局
       const cRect = container.getBoundingClientRect()
-      svg.setAttribute('viewBox', `0 0 ${Math.max(1, Math.round(cRect.width))} ${Math.max(1, Math.round(cRect.height))}`)
+      const viewBoxStr = `0 0 ${Math.max(1, Math.round(cRect.width))} ${Math.max(1, Math.round(cRect.height))}`
 
       if (!routerEl) {
+        svg.setAttribute('viewBox', viewBoxStr)
         for (const item of itemsRef.current) {
           pathRefs.current[item.id]?.setAttribute('d', '')
         }
@@ -74,8 +77,15 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
 
       const lanesRect = lanesScrollRef.current?.getBoundingClientRect() ?? cRect
       const routersRect = routersScrollRef.current?.getBoundingClientRect() ?? cRect
-
       const rRect = routerEl.getBoundingClientRect()
+      const laneMeasurements = itemsRef.current.map((item) => ({
+        id: item.id,
+        pathEl: pathRefs.current[item.id] ?? null,
+        lRect: laneRefs.current[item.id]?.getBoundingClientRect() ?? null,
+      }))
+
+      svg.setAttribute('viewBox', viewBoxStr)
+
       const rRawY = rRect.top + rRect.height / 2
       const rClampedY = clamp(rRawY, routersRect.top + 8, routersRect.bottom - 8)
       const rOutOfView = rRawY < routersRect.top || rRawY > routersRect.bottom
@@ -85,21 +95,18 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
           : rRect.left - cRect.left
       const rAnchorY = rClampedY - cRect.top
 
-      for (const item of itemsRef.current) {
-        const pathEl = pathRefs.current[item.id]
-        const laneEl = laneRefs.current[item.id]
-        if (!pathEl || !laneEl) {
-          pathEl?.setAttribute('d', '')
+      for (const m of laneMeasurements) {
+        if (!m.pathEl || !m.lRect) {
+          m.pathEl?.setAttribute('d', '')
           continue
         }
-        const lRect = laneEl.getBoundingClientRect()
-        const lRawY = lRect.top + lRect.height / 2
+        const lRawY = m.lRect.top + m.lRect.height / 2
         const lClampedY = clamp(lRawY, lanesRect.top + 8, lanesRect.bottom - 8)
         const lOutOfView = lRawY < lanesRect.top || lRawY > lanesRect.bottom
         const lAnchorX =
           pagerSide === 'left'
-            ? lRect.left - cRect.left
-            : lRect.right - cRect.left
+            ? m.lRect.left - cRect.left
+            : m.lRect.right - cRect.left
         const lAnchorY = lClampedY - cRect.top
 
         const dx = Math.abs(rAnchorX - lAnchorX)
@@ -107,8 +114,8 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
         const cp1x = pagerSide === 'left' ? lAnchorX - cpOffset : lAnchorX + cpOffset
         const cp2x = pagerSide === 'left' ? rAnchorX + cpOffset : rAnchorX - cpOffset
         const d = `M ${lAnchorX.toFixed(1)} ${lAnchorY.toFixed(1)} C ${cp1x.toFixed(1)} ${lAnchorY.toFixed(1)}, ${cp2x.toFixed(1)} ${rAnchorY.toFixed(1)}, ${rAnchorX.toFixed(1)} ${rAnchorY.toFixed(1)}`
-        pathEl.setAttribute('d', d)
-        pathEl.style.opacity = lOutOfView || rOutOfView ? '0.35' : '1'
+        m.pathEl.setAttribute('d', d)
+        m.pathEl.style.opacity = lOutOfView || rOutOfView ? '0.35' : '1'
       }
     }
 
@@ -116,6 +123,7 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
       if (rafId) return
       rafId = requestAnimationFrame(updatePaths)
     }
+    scheduleRef.current = schedule
 
     schedule()
     const lanesScroll = lanesScrollRef.current
@@ -136,12 +144,17 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
     }
 
     return () => {
+      scheduleRef.current = null
       if (rafId) cancelAnimationFrame(rafId)
       lanesScroll?.removeEventListener('scroll', schedule)
       routersScroll?.removeEventListener('scroll', schedule)
       ro?.disconnect()
     }
-  }, [containerRef, lanesScrollRef, routersScrollRef, laneRefs, selectedRouterElRef, pagerSide, selectedRouterId, items])
+  }, [containerRef, lanesScrollRef, routersScrollRef, laneRefs, selectedRouterElRef, pagerSide, selectedRouterId])
+
+  useEffect(() => {
+    scheduleRef.current?.()
+  }, [items])
 
   return (
     <svg

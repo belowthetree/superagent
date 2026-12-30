@@ -44,7 +44,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
     'plugin-agent': { enabled: true },
     'plugin-file-explorer': { enabled: true },
     'builtin.clock-note': { enabled: true },
-    'builtin.tier2-monitor': { enabled: true },
+    'builtin.tier2-monitor': { enabled: false },
   },
 }
 
@@ -114,6 +114,26 @@ export class ConfigPatchService extends Service {
   }
   private readonly patchQueue: { tail: Promise<unknown> } = { tail: Promise.resolve() }
   private readonly sceneQueue: { tail: Promise<unknown> } = { tail: Promise.resolve() }
+  private bundleCache: { mtimeMs: number; size: number; data: DeskBundleConfig } | null = null
+  private patchCache: { mtimeMs: number; size: number; raw: string; data: DeskPatchConfig } | null = null
+  private mergedCache: {
+    bundleMtimeMs: number
+    bundleSize: number
+    patchMtimeMs: number
+    patchSize: number
+    data: MergedDeskConfig
+  } | null = null
+  private permissionsCache: {
+    mtimeMs: number
+    size: number
+    exists: boolean
+    data: Record<string, PluginPermission[]>
+  } | null = null
+  private readonly storageCache = new Map<string, Record<string, unknown>>()
+  private readonly storageWriteStates = new Map<
+    string,
+    { dirty: boolean; inFlight: Promise<void> | null }
+  >()
 
   constructor(ctx: Context) {
     super(ctx, 'configPatch')
@@ -208,22 +228,49 @@ export class ConfigPatchService extends Service {
 
   async getBundle(): Promise<DeskBundleConfig> {
     try {
+      const st = await fsp.stat(this.bundlePath)
+      if (
+        this.bundleCache &&
+        this.bundleCache.mtimeMs === st.mtimeMs &&
+        this.bundleCache.size === st.size
+      ) {
+        return structuredClone(this.bundleCache.data)
+      }
       const raw = await fsp.readFile(this.bundlePath, 'utf8')
       const parsed = YAML.parse(raw)
-      if (!isPlainObject(parsed)) return { ...DEFAULT_BUNDLE }
-      return deepMerge(DEFAULT_BUNDLE as unknown as Record<string, unknown>, parsed) as unknown as DeskBundleConfig
+      const data = !isPlainObject(parsed)
+        ? { ...DEFAULT_BUNDLE }
+        : (deepMerge(
+            DEFAULT_BUNDLE as unknown as Record<string, unknown>,
+            parsed
+          ) as unknown as DeskBundleConfig)
+      this.bundleCache = { mtimeMs: st.mtimeMs, size: st.size, data }
+      return structuredClone(data)
     } catch {
+      this.bundleCache = null
+      this.mergedCache = null
       return { ...DEFAULT_BUNDLE }
     }
   }
 
   async getPatch(): Promise<DeskPatchConfig> {
     try {
+      const st = await fsp.stat(this.patchPath)
+      if (
+        this.patchCache &&
+        this.patchCache.mtimeMs === st.mtimeMs &&
+        this.patchCache.size === st.size
+      ) {
+        return structuredClone(this.patchCache.data)
+      }
       const raw = await fsp.readFile(this.patchPath, 'utf8')
       const parsed = YAML.parse(raw)
-      if (!isPlainObject(parsed)) return { plugins: {} }
-      return parsed as DeskPatchConfig
+      const data = isPlainObject(parsed) ? (parsed as DeskPatchConfig) : { plugins: {} }
+      this.patchCache = { mtimeMs: st.mtimeMs, size: st.size, raw, data }
+      return structuredClone(data)
     } catch {
+      this.patchCache = null
+      this.mergedCache = null
       return { plugins: {} }
     }
   }
@@ -231,6 +278,17 @@ export class ConfigPatchService extends Service {
   async getMerged(): Promise<MergedDeskConfig> {
     const bundle = await this.getBundle()
     const patch = await this.getPatch()
+    if (
+      this.mergedCache &&
+      this.bundleCache &&
+      this.patchCache &&
+      this.mergedCache.bundleMtimeMs === this.bundleCache.mtimeMs &&
+      this.mergedCache.bundleSize === this.bundleCache.size &&
+      this.mergedCache.patchMtimeMs === this.patchCache.mtimeMs &&
+      this.mergedCache.patchSize === this.patchCache.size
+    ) {
+      return structuredClone(this.mergedCache.data)
+    }
     const pluginsMerged: MergedDeskConfig['plugins'] = {}
 
     for (const [id, entry] of Object.entries(bundle.plugins ?? {})) {
@@ -325,7 +383,7 @@ export class ConfigPatchService extends Service {
     const activeLlmProvider =
       patchActiveId && llmProviders[patchActiveId] ? patchActiveId : firstEnabledLlmId
 
-    return {
+    const merged: MergedDeskConfig = {
       version: bundle.version ?? 1,
       desktopAttach: patch.desktopAttach ?? bundle.desktopAttach ?? 'manual',
       desktopLayerMode: patch.desktopLayerMode ?? bundle.desktopLayerMode ?? 'bottom-lock',
@@ -353,13 +411,25 @@ export class ConfigPatchService extends Service {
       agent,
       plugins: pluginsMerged,
     }
+    if (this.bundleCache && this.patchCache) {
+      this.mergedCache = {
+        bundleMtimeMs: this.bundleCache.mtimeMs,
+        bundleSize: this.bundleCache.size,
+        patchMtimeMs: this.patchCache.mtimeMs,
+        patchSize: this.patchCache.size,
+        data: merged,
+      }
+    }
+    return structuredClone(merged)
   }
 
   async applyPatch(updater: (current: DeskPatchConfig) => DeskPatchConfig): Promise<DeskPatchConfig> {
     const run = async (): Promise<DeskPatchConfig> => {
       const current = await this.getPatch()
-      // 覆盖前先备份上一个 patch
-      if (fs.existsSync(this.patchPath)) {
+      // 覆盖前先备份上一个 patch（优先复用内存中的原始文本，避免二次读盘）
+      if (this.patchCache?.raw !== undefined) {
+        await writeAtomic(this.patchBakPath, this.patchCache.raw)
+      } else if (fs.existsSync(this.patchPath)) {
         const prevRaw = await fsp.readFile(this.patchPath, 'utf8')
         await writeAtomic(this.patchBakPath, prevRaw)
       }
@@ -367,6 +437,18 @@ export class ConfigPatchService extends Service {
       const yamlText = `# superagent incremental config patch\n${YAML.stringify(next)}`
       this.watchState.ignoreSelfUntil = Date.now() + 500
       await writeAtomic(this.patchPath, yamlText)
+      this.mergedCache = null
+      try {
+        const st = await fsp.stat(this.patchPath)
+        this.patchCache = {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          raw: yamlText,
+          data: structuredClone(next),
+        }
+      } catch {
+        this.patchCache = null
+      }
       this.ownerCtx.emit('config:patch-changed', next)
       this.ownerCtx.gateway.broadcast('config:patch-changed', next)
       return next
@@ -381,6 +463,8 @@ export class ConfigPatchService extends Service {
     const bakRaw = await fsp.readFile(this.patchBakPath, 'utf8')
     this.watchState.ignoreSelfUntil = Date.now() + 500
     await writeAtomic(this.patchPath, bakRaw)
+    this.patchCache = null
+    this.mergedCache = null
     const restored = await this.getPatch()
     this.ownerCtx.emit('config:patch-changed', restored)
     this.ownerCtx.gateway.broadcast('config:patch-changed', restored)
@@ -453,30 +537,71 @@ export class ConfigPatchService extends Service {
 
   private async readStorageMap(pluginId: string): Promise<Record<string, unknown>> {
     const file = this.getStorageFile(pluginId)
+    const cached = this.storageCache.get(pluginId)
+    if (cached) return cached
     try {
       const raw = await fsp.readFile(file, 'utf8')
       const data = JSON.parse(raw)
-      return isPlainObject(data) ? data : {}
+      const map = isPlainObject(data) ? data : {}
+      this.storageCache.set(pluginId, map)
+      return map
     } catch {
-      return {}
+      const empty: Record<string, unknown> = {}
+      this.storageCache.set(pluginId, empty)
+      return empty
+    }
+  }
+
+  private flushStorageMap(pluginId: string): Promise<void> {
+    const file = this.getStorageFile(pluginId)
+    let state = this.storageWriteStates.get(pluginId)
+    if (!state) {
+      state = { dirty: false, inFlight: null }
+      this.storageWriteStates.set(pluginId, state)
+    }
+    state.dirty = true
+    if (state.inFlight) {
+      return state.inFlight
+    }
+    const drain = (async () => {
+      while (state!.dirty) {
+        state!.dirty = false
+        const current = this.storageCache.get(pluginId) ?? {}
+        await writeAtomic(file, JSON.stringify(current, null, 2))
+      }
+    })().finally(() => {
+      if (state!.inFlight === drain) {
+        state!.inFlight = null
+      }
+    })
+    state.inFlight = drain
+    return drain
+  }
+
+  private cloneStorageValue<T>(value: T): T {
+    if (value === null || typeof value !== 'object') return value
+    try {
+      return structuredClone(value)
+    } catch {
+      return JSON.parse(JSON.stringify(value)) as T
     }
   }
 
   async storageGet(pluginId: string, key: string): Promise<unknown> {
     const map = await this.readStorageMap(pluginId)
-    return map[key]
+    return this.cloneStorageValue(map[key])
   }
 
   async storageSet(pluginId: string, key: string, value: unknown): Promise<void> {
     const map = await this.readStorageMap(pluginId)
-    map[key] = value
-    await writeAtomic(this.getStorageFile(pluginId), JSON.stringify(map, null, 2))
+    map[key] = this.cloneStorageValue(value)
+    await this.flushStorageMap(pluginId)
   }
 
   async storageRemove(pluginId: string, key: string): Promise<void> {
     const map = await this.readStorageMap(pluginId)
     delete map[key]
-    await writeAtomic(this.getStorageFile(pluginId), JSON.stringify(map, null, 2))
+    await this.flushStorageMap(pluginId)
   }
 
   async storageList(pluginId: string): Promise<string[]> {
@@ -514,10 +639,22 @@ export class ConfigPatchService extends Service {
   // ---- 持久化权限授权 ----
   async getGrantedPermissions(): Promise<Record<string, PluginPermission[]>> {
     try {
+      const st = await fsp.stat(this.permissionsPath)
+      if (
+        this.permissionsCache &&
+        this.permissionsCache.exists &&
+        this.permissionsCache.mtimeMs === st.mtimeMs &&
+        this.permissionsCache.size === st.size
+      ) {
+        return structuredClone(this.permissionsCache.data)
+      }
       const raw = await fsp.readFile(this.permissionsPath, 'utf8')
-      const data = JSON.parse(raw)
-      return isPlainObject(data) ? (data as Record<string, PluginPermission[]>) : {}
+      const parsed = JSON.parse(raw)
+      const data = isPlainObject(parsed) ? (parsed as Record<string, PluginPermission[]>) : {}
+      this.permissionsCache = { exists: true, mtimeMs: st.mtimeMs, size: st.size, data }
+      return structuredClone(data)
     } catch {
+      this.permissionsCache = { exists: false, mtimeMs: 0, size: 0, data: {} }
       return {}
     }
   }
@@ -528,9 +665,34 @@ export class ConfigPatchService extends Service {
     list.add(permission)
     map[pluginId] = Array.from(list)
     await writeAtomic(this.permissionsPath, JSON.stringify(map, null, 2))
+    try {
+      const st = await fsp.stat(this.permissionsPath)
+      this.permissionsCache = {
+        exists: true,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        data: structuredClone(map),
+      }
+    } catch {
+      this.permissionsCache = null
+    }
   }
 
   async hasPermissionGrant(pluginId: string, permission: PluginPermission): Promise<boolean> {
+    if (this.permissionsCache) {
+      try {
+        const st = await fsp.stat(this.permissionsPath)
+        if (
+          this.permissionsCache.exists &&
+          this.permissionsCache.mtimeMs === st.mtimeMs &&
+          this.permissionsCache.size === st.size
+        ) {
+          return Boolean(this.permissionsCache.data[pluginId]?.includes(permission))
+        }
+      } catch {
+        if (!this.permissionsCache.exists) return false
+      }
+    }
     const map = await this.getGrantedPermissions()
     return Boolean(map[pluginId]?.includes(permission))
   }

@@ -2,15 +2,15 @@ import React, { useCallback, useEffect, useImperativeHandle, useRef } from 'reac
 import { ShieldAlert, ShieldCheck, RotateCcw, Trash2, Wand2 } from 'lucide-react'
 import type { PluginRuntimeState } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { useI18n } from '@superagent/builtin-plugins/client'
+import { useI18n } from '@superagent/builtin-plugins/client/core'
 
 export interface Tier2SlotHandle {
   /**
-   * 重新读取容器矩形并同步给原生视图。
+   * 重新读取容器矩形（或直接使用传入的计算矩形跳过强制同步布局）并同步给原生视图。
    * ResizeObserver 不会响应仅由 transform 引起的位移，因此合成器在拖拽
    * Tier 2 节点时会主动调用该方法。
    */
-  syncBounds: () => void
+  syncBounds: (overrideBounds?: { x: number; y: number; width: number; height: number }) => void
 }
 
 interface Tier2SlotProps {
@@ -57,80 +57,155 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
     const containerRef = useRef<HTMLDivElement>(null)
     const mountedRef = useRef(false)
     const mountedDisplayIdRef = useRef<string | undefined>(undefined)
+    const lastSentRef = useRef<{
+      displayId?: string
+      x: number
+      y: number
+      width: number
+      height: number
+      visible: boolean
+    } | null>(null)
     const shouldPreserveOnUnmountRef = useRef(shouldPreserveOnUnmount)
     shouldPreserveOnUnmountRef.current = shouldPreserveOnUnmount
     const isBroken = plugin.status === 'circuit-broken' || plugin.status === 'error'
 
-    const syncBounds = useCallback(() => {
-      let bounds: { x: number; y: number; width: number; height: number }
-      if (explicitBounds) {
-        bounds = {
-          x: Math.round(explicitBounds.x),
-          y: Math.round(explicitBounds.y),
-          width: Math.max(0, Math.round(explicitBounds.width)),
-          height: Math.max(0, Math.round(explicitBounds.height)),
+    const syncBounds = useCallback(
+      (overrideBounds?: { x: number; y: number; width: number; height: number }) => {
+        let bounds: { x: number; y: number; width: number; height: number }
+        if (
+          overrideBounds &&
+          typeof overrideBounds.x === 'number' &&
+          typeof overrideBounds.width === 'number'
+        ) {
+          bounds = {
+            x: Math.round(overrideBounds.x),
+            y: Math.round(overrideBounds.y),
+            width: Math.max(0, Math.round(overrideBounds.width)),
+            height: Math.max(0, Math.round(overrideBounds.height)),
+          }
+        } else if (explicitBounds) {
+          bounds = {
+            x: Math.round(explicitBounds.x),
+            y: Math.round(explicitBounds.y),
+            width: Math.max(0, Math.round(explicitBounds.width)),
+            height: Math.max(0, Math.round(explicitBounds.height)),
+          }
+        } else {
+          const el = containerRef.current
+          if (!el) return
+          const b = el.getBoundingClientRect()
+          bounds = {
+            x: Math.round(b.left),
+            y: Math.round(b.top),
+            width: Math.max(0, Math.round(b.width)),
+            height: Math.max(0, Math.round(b.height)),
+          }
         }
-      } else {
-        const el = containerRef.current
-        if (!el) return
-        const b = el.getBoundingClientRect()
-        bounds = {
-          x: Math.round(b.left),
-          y: Math.round(b.top),
-          width: Math.max(0, Math.round(b.width)),
-          height: Math.max(0, Math.round(b.height)),
+        const visible = !occluded
+        if (!mountedRef.current || mountedDisplayIdRef.current !== displayId) {
+          mountedRef.current = true
+          mountedDisplayIdRef.current = displayId
+          const mountedSnap = {
+            displayId,
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+            visible,
+          }
+          lastSentRef.current = mountedSnap
+          void rpc
+            .invoke('sandbox.tier2.mount', plugin.manifest.id, bounds, displayId, visible)
+            .then(() => {
+              const latest = lastSentRef.current
+              if (
+                latest &&
+                (latest.x !== mountedSnap.x ||
+                  latest.y !== mountedSnap.y ||
+                  latest.width !== mountedSnap.width ||
+                  latest.height !== mountedSnap.height ||
+                  latest.visible !== mountedSnap.visible)
+              ) {
+                return rpc
+                  .invoke(
+                    'sandbox.tier2.setBounds',
+                    plugin.manifest.id,
+                    { x: latest.x, y: latest.y, width: latest.width, height: latest.height },
+                    latest.visible
+                  )
+                  .catch(() => undefined)
+              }
+              return undefined
+            })
+            .catch(() => undefined)
+          return
         }
-      }
-      if (!mountedRef.current || mountedDisplayIdRef.current !== displayId) {
-        mountedRef.current = true
-        mountedDisplayIdRef.current = displayId
+
+        const prev = lastSentRef.current
+        if (
+          prev &&
+          prev.displayId === displayId &&
+          prev.x === bounds.x &&
+          prev.y === bounds.y &&
+          prev.width === bounds.width &&
+          prev.height === bounds.height &&
+          prev.visible === visible
+        ) {
+          return
+        }
+        lastSentRef.current = {
+          displayId,
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+          visible,
+        }
         void rpc
-          .invoke('sandbox.tier2.mount', plugin.manifest.id, bounds, displayId, !occluded)
-          .then(() =>
-            rpc
-              .invoke('sandbox.tier2.setBounds', plugin.manifest.id, bounds, !occluded)
-              .catch(() => undefined)
-          )
+          .invoke('sandbox.tier2.setBounds', plugin.manifest.id, bounds, visible)
           .catch(() => undefined)
-      } else {
-        void rpc
-          .invoke('sandbox.tier2.setBounds', plugin.manifest.id, bounds, !occluded)
-          .catch(() => undefined)
-      }
-    }, [
-      plugin.manifest.id,
-      occluded,
-      rpc,
-      displayId,
-      explicitBounds?.x,
-      explicitBounds?.y,
-      explicitBounds?.width,
-      explicitBounds?.height,
-    ])
+      },
+      [
+        plugin.manifest.id,
+        occluded,
+        rpc,
+        displayId,
+        explicitBounds?.x,
+        explicitBounds?.y,
+        explicitBounds?.width,
+        explicitBounds?.height,
+      ]
+    )
+
+    const syncBoundsRef = useRef(syncBounds)
+    syncBoundsRef.current = syncBounds
 
     useImperativeHandle(ref, () => ({ syncBounds }), [syncBounds])
+
+    // ResizeObserver 与窗口 resize 生命周期同几何变化解耦，避免每次拖拽/遮挡都销毁重建观察器
+    useEffect(() => {
+      if (isBroken) return
+      const handleResize = () => syncBoundsRef.current()
+      const ro = new ResizeObserver(handleResize)
+      if (containerRef.current) ro.observe(containerRef.current)
+      window.addEventListener('resize', handleResize)
+      return () => {
+        ro.disconnect()
+        window.removeEventListener('resize', handleResize)
+      }
+    }, [plugin.manifest.id, isBroken])
 
     useEffect(() => {
       if (isBroken) {
         if (mountedRef.current) {
           mountedRef.current = false
           mountedDisplayIdRef.current = undefined
+          lastSentRef.current = null
           void rpc.invoke('sandbox.tier2.unmount', plugin.manifest.id).catch(() => undefined)
         }
         return
       }
-
       syncBounds()
-      const ro = new ResizeObserver(syncBounds)
-      if (containerRef.current) ro.observe(containerRef.current)
-      window.addEventListener('resize', syncBounds)
-
-      return () => {
-        ro.disconnect()
-        window.removeEventListener('resize', syncBounds)
-      }
-      // rect.* / headerHeight / displayId 是提交触发器：一旦 React 应用了新布局，
-      // 测量得到的矩形才是权威值，因此需要重新执行测量。
     }, [
       plugin.manifest.id,
       isBroken,
@@ -155,6 +230,7 @@ export const Tier2Slot = React.forwardRef<Tier2SlotHandle, Tier2SlotProps>(
           const mountedDisplayId = mountedDisplayIdRef.current
           mountedRef.current = false
           mountedDisplayIdRef.current = undefined
+          lastSentRef.current = null
           const preserve = shouldPreserveOnUnmountRef.current?.() ?? false
           if (!preserve) {
             void rpc

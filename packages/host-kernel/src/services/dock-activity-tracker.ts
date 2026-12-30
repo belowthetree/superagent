@@ -24,6 +24,8 @@ export interface DockActivityTrackerDeps {
   onActiveDisplayChanged: (displayId: string, reason: DockActivityReason) => void
   moveThresholdDip?: number
   pollIntervalMs?: number
+  idleBackoffMs?: number
+  idleAfterMs?: number
 }
 
 const DEFAULT_MOVE_THRESHOLD_DIP = 4
@@ -33,8 +35,13 @@ export class DockActivityTracker {
   private readonly deps: DockActivityTrackerDeps
   private readonly moveThresholdDip: number
   private readonly pollIntervalMs: number
+  private readonly idleBackoffMs: number | null
+  private readonly idleAfterMs: number
   private activeDisplayId: string | null = null
   private anchorCursorPoint: CursorPoint | null = null
+  private lastRawCursorPoint: CursorPoint | null = null
+  private lastCursorMoveTs = 0
+  private currentTimerIntervalMs = 0
   private lastCursorDisplayId: string | null = null
   private pollTimer: NodeJS.Timeout | null = null
   private started = false
@@ -55,6 +62,18 @@ export class DockActivityTracker {
       deps.pollIntervalMs > 0
         ? deps.pollIntervalMs
         : DEFAULT_POLL_INTERVAL_MS
+    this.idleBackoffMs =
+      typeof deps.idleBackoffMs === 'number' &&
+      Number.isFinite(deps.idleBackoffMs) &&
+      deps.idleBackoffMs > this.pollIntervalMs
+        ? deps.idleBackoffMs
+        : null
+    this.idleAfterMs =
+      typeof deps.idleAfterMs === 'number' &&
+      Number.isFinite(deps.idleAfterMs) &&
+      deps.idleAfterMs > 0
+        ? deps.idleAfterMs
+        : 2000
   }
 
   getActiveDisplayId(): string | null {
@@ -104,6 +123,34 @@ export class DockActivityTracker {
     }
     const pt = this.deps.getCursorPoint()
     if (!pt) return false
+    const now = Date.now()
+    if (
+      this.lastRawCursorPoint &&
+      pt.x === this.lastRawCursorPoint.x &&
+      pt.y === this.lastRawCursorPoint.y &&
+      this.activeDisplayId !== null &&
+      displayIds.includes(this.activeDisplayId)
+    ) {
+      if (
+        this.idleBackoffMs !== null &&
+        this.lastCursorMoveTs > 0 &&
+        now - this.lastCursorMoveTs >= this.idleAfterMs &&
+        this.currentTimerIntervalMs !== this.idleBackoffMs
+      ) {
+        this.restartTimerWithInterval(this.idleBackoffMs)
+      }
+      return false
+    }
+    this.lastRawCursorPoint = { x: pt.x, y: pt.y }
+    this.lastCursorMoveTs = now
+    if (
+      this.idleBackoffMs !== null &&
+      this.pollTimer &&
+      this.currentTimerIntervalMs !== this.pollIntervalMs
+    ) {
+      this.restartTimerWithInterval(this.pollIntervalMs)
+    }
+
     const cursorDisplayId = this.deps.resolveDisplayIdForPoint(pt)
     if (!cursorDisplayId) return false
     if (displayIds.length > 0 && !displayIds.includes(cursorDisplayId)) return false
@@ -183,9 +230,12 @@ export class DockActivityTracker {
   }
 
   private snapshotCursorAnchor(): void {
+    this.lastRawCursorPoint = null
+    this.lastCursorMoveTs = Date.now()
     const pt = this.deps.getCursorPoint()
     if (!pt) return
     this.anchorCursorPoint = { x: pt.x, y: pt.y }
+    this.lastRawCursorPoint = { x: pt.x, y: pt.y }
     this.lastCursorDisplayId = this.deps.resolveDisplayIdForPoint(pt)
   }
 
@@ -201,6 +251,16 @@ export class DockActivityTracker {
       clearInterval(this.pollTimer)
       this.pollTimer = null
     }
+    this.currentTimerIntervalMs = 0
+  }
+
+  private restartTimerWithInterval(intervalMs: number): void {
+    this.stopPolling()
+    this.currentTimerIntervalMs = intervalMs
+    this.pollTimer = setInterval(() => {
+      this.pollCursor()
+    }, intervalMs)
+    this.pollTimer.unref?.()
   }
 
   private syncPolling(): void {
@@ -214,9 +274,7 @@ export class DockActivityTracker {
       return
     }
     if (this.pollTimer) return
-    this.pollTimer = setInterval(() => {
-      this.pollCursor()
-    }, this.pollIntervalMs)
-    this.pollTimer.unref?.()
+    this.lastCursorMoveTs = Date.now()
+    this.restartTimerWithInterval(this.pollIntervalMs)
   }
 }

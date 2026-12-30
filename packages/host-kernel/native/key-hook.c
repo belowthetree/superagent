@@ -20,9 +20,9 @@
 #endif
 
 /*
- * superagent 底层 Win32 钩子辅助进程（WH_KEYBOARD_LL + SetWinEventHook）。
- * 运行在 Electron 的 JS 线程之外，因此回调可在微秒级内完成，
- * 不会触发 Windows 的 LowLevelHooksTimeout（约 200-300ms）。
+ * superagent 底层 Win32 钩子辅助进程（独立高优先级键鼠钩子线程 + WinEvent 线程）。
+ * 运行在 Electron 的 JS 线程之外，且低级键鼠钩子与 WinEvent/任务栏 IPC 线程物理隔离，
+ * 因此回调可在纳秒～微秒级内完成，绝不会因 explorer.exe 卡顿触发 LowLevelHooksTimeout。
  *
  * stdout 输出换行分隔的 JSON 事件。
  * stdin 接受按行输入以下命令："pause"、"resume"、"reset"、
@@ -87,16 +87,31 @@ struct HookEvent {
   int shift;
 };
 
-#define RING_CAP 128
+#define RING_CAP 256
+
+#define MOD_BIT_LCTRL  0x01
+#define MOD_BIT_RCTRL  0x02
+#define MOD_BIT_LSHIFT 0x04
+#define MOD_BIT_RSHIFT 0x08
+#define MOD_BIT_LALT   0x10
+#define MOD_BIT_RALT   0x20
+#define MOD_BIT_LWIN   0x40
+#define MOD_BIT_RWIN   0x80
 
 static CRITICAL_SECTION g_cs;
 static HANDLE g_evt = NULL;
 static HHOOK g_hook = NULL;
 static HHOOK g_mouseHook = NULL;
 static HWINEVENTHOOK g_winHooks[4] = { NULL, NULL, NULL, NULL };
+static HWINEVENTHOOK g_dragLocHook = NULL;
+static DWORD g_weFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
 static DWORD g_mainThreadId = 0;
+static DWORD g_inputThreadId = 0;
+static HANDLE g_inputReadyEvt = NULL;
+static volatile LONG g_inputInitOk = 0;
 static DWORD g_parentPid = 0;
 
+static volatile LONG g_modMask = 0;
 static volatile LONG g_enabled = 1;
 static volatile LONG g_winDEnabled = 1;
 static volatile LONG g_winDSwallowed = 0;
@@ -116,11 +131,17 @@ static volatile LONG g_winTapEnabled = 1;
 static volatile LONG g_winKeyDown = 0;
 static volatile LONG g_winComboUsed = 0;
 static volatile LONG g_altSpaceSwallowed = 0;
-static volatile LONG g_overlayArmed = 0;
-static HWND g_overlayHwnd = NULL;
+
 #define MAX_OVERLAY_KEEP_HWNDS 8
-static HWND g_overlayKeepHwnds[MAX_OVERLAY_KEEP_HWNDS];
-static int g_overlayKeepCount = 0;
+struct OverlayTargetSnap {
+  HWND overlayHwnd;
+  int keepCount;
+  HWND keepHwnds[MAX_OVERLAY_KEEP_HWNDS];
+};
+static volatile LONG g_overlayArmed = 0;
+static volatile LONG g_overlaySeq = 0;
+static struct OverlayTargetSnap g_overlaySnap;
+
 static volatile LONG g_altTabActive = 0;
 static volatile LONG g_stopping = 0;
 #define WM_APP_TASKBAR_HIDE     (WM_APP + 1)
@@ -141,7 +162,7 @@ static UINT_PTR g_trayTimerId = 0;
 static unsigned long long g_draggingHwnd = 0;
 static ULONGLONG g_lastDragEmit = 0;
 
-static void show_all_taskbars(int cmdShow) {
+static void show_all_taskbars_sync(int cmdShow) {
   HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
   if (tray) {
     ShowWindow(tray, cmdShow);
@@ -149,6 +170,17 @@ static void show_all_taskbars(int cmdShow) {
   HWND sec = NULL;
   while ((sec = FindWindowExW(NULL, sec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
     ShowWindow(sec, cmdShow);
+  }
+}
+
+static void show_all_taskbars_async(int cmdShow) {
+  HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+  if (tray) {
+    ShowWindowAsync(tray, cmdShow);
+  }
+  HWND sec = NULL;
+  while ((sec = FindWindowExW(NULL, sec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
+    ShowWindowAsync(sec, cmdShow);
   }
 }
 
@@ -223,7 +255,7 @@ static void clear_appbar_hwnds(void) {
   LeaveCriticalSection(&g_cs);
 }
 
-static void perform_taskbar_and_appbar_restore(int removeAppBar) {
+static void perform_taskbar_and_appbar_restore(int removeAppBar, int syncShow) {
   if (g_trayTimerId) {
     KillTimer(NULL, g_trayTimerId);
     g_trayTimerId = 0;
@@ -256,7 +288,11 @@ static void perform_taskbar_and_appbar_restore(int removeAppBar) {
   }
 
   if (wasHidden != 0) {
-    show_all_taskbars(SW_SHOW);
+    if (syncShow) {
+      show_all_taskbars_sync(SW_SHOW);
+    } else {
+      show_all_taskbars_async(SW_SHOW);
+    }
   }
 
   if (InterlockedExchange(&g_autoHideModified, 0) != 0) {
@@ -281,7 +317,7 @@ static void restore_taskbar_if_needed(void) {
   if (!dirty && !hasAppBar) {
     return;
   }
-  perform_taskbar_and_appbar_restore(1);
+  perform_taskbar_and_appbar_restore(1, 1);
 }
 
 static struct HookEvent g_ring[RING_CAP];
@@ -445,7 +481,6 @@ static void write_event_json(const struct HookEvent* e) {
 static DWORD WINAPI writer_thread(LPVOID unused) {
   (void)unused;
   for (;;) {
-    WaitForSingleObject(g_evt, 100);
     for (;;) {
       struct HookEvent ev;
       ev.type = 0;
@@ -461,6 +496,7 @@ static DWORD WINAPI writer_thread(LPVOID unused) {
     if (InterlockedCompareExchange(&g_stopping, 0, 0) != 0) {
       break;
     }
+    WaitForSingleObject(g_evt, INFINITE);
   }
   return 0;
 }
@@ -568,21 +604,25 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
         if (h != 0) keep[count++] = (HWND)(ULONG_PTR)h;
       }
       if (overlay != NULL) {
-        EnterCriticalSection(&g_cs);
-        g_overlayHwnd = overlay;
+        InterlockedIncrement(&g_overlaySeq);
+        MemoryBarrier();
+        g_overlaySnap.overlayHwnd = overlay;
+        g_overlaySnap.keepCount = count;
         for (int i = 0; i < count; i++) {
-          g_overlayKeepHwnds[i] = keep[i];
+          g_overlaySnap.keepHwnds[i] = keep[i];
         }
-        g_overlayKeepCount = count;
+        MemoryBarrier();
+        InterlockedIncrement(&g_overlaySeq);
         InterlockedExchange(&g_overlayArmed, 1);
-        LeaveCriticalSection(&g_cs);
       }
     } else if (strcmp(buf, "overlay-disarm") == 0) {
-      EnterCriticalSection(&g_cs);
       InterlockedExchange(&g_overlayArmed, 0);
-      g_overlayHwnd = NULL;
-      g_overlayKeepCount = 0;
-      LeaveCriticalSection(&g_cs);
+      InterlockedIncrement(&g_overlaySeq);
+      MemoryBarrier();
+      g_overlaySnap.overlayHwnd = NULL;
+      g_overlaySnap.keepCount = 0;
+      MemoryBarrier();
+      InterlockedIncrement(&g_overlaySeq);
     }
   }
   /* 父进程关闭了 stdin 管道 -> 自动退出，避免留下孤立钩子 */
@@ -629,6 +669,51 @@ static BOOL WINAPI console_ctrl_handler(DWORD ctrlType) {
   return FALSE;
 }
 
+static LONG modifier_bit_for_vk(DWORD vk) {
+  switch (vk) {
+    case VK_LCONTROL: return MOD_BIT_LCTRL;
+    case VK_RCONTROL: return MOD_BIT_RCTRL;
+    case VK_CONTROL:  return (MOD_BIT_LCTRL | MOD_BIT_RCTRL);
+    case VK_LSHIFT:   return MOD_BIT_LSHIFT;
+    case VK_RSHIFT:   return MOD_BIT_RSHIFT;
+    case VK_SHIFT:    return (MOD_BIT_LSHIFT | MOD_BIT_RSHIFT);
+    case VK_LMENU:    return MOD_BIT_LALT;
+    case VK_RMENU:    return MOD_BIT_RALT;
+    case VK_MENU:     return (MOD_BIT_LALT | MOD_BIT_RALT);
+    case VK_LWIN:     return MOD_BIT_LWIN;
+    case VK_RWIN:     return MOD_BIT_RWIN;
+    default:          return 0;
+  }
+}
+
+static void init_modifier_mask_from_os(void) {
+  LONG mask = 0;
+  if (GetAsyncKeyState(VK_LCONTROL) & 0x8000) mask |= MOD_BIT_LCTRL;
+  if (GetAsyncKeyState(VK_RCONTROL) & 0x8000) mask |= MOD_BIT_RCTRL;
+  if (GetAsyncKeyState(VK_LSHIFT) & 0x8000)   mask |= MOD_BIT_LSHIFT;
+  if (GetAsyncKeyState(VK_RSHIFT) & 0x8000)   mask |= MOD_BIT_RSHIFT;
+  if (GetAsyncKeyState(VK_LMENU) & 0x8000)    mask |= MOD_BIT_LALT;
+  if (GetAsyncKeyState(VK_RMENU) & 0x8000)    mask |= MOD_BIT_RALT;
+  if (GetAsyncKeyState(VK_LWIN) & 0x8000)     mask |= MOD_BIT_LWIN;
+  if (GetAsyncKeyState(VK_RWIN) & 0x8000)     mask |= MOD_BIT_RWIN;
+  InterlockedExchange(&g_modMask, mask);
+}
+
+static int has_any_swallowed_key(void) {
+  if (InterlockedCompareExchange(&g_winDSwallowed, 0, 0) != 0) return 1;
+  if (InterlockedCompareExchange(&g_winESwallowed, 0, 0) != 0) return 1;
+  if (InterlockedCompareExchange(&g_winSSwallowed, 0, 0) != 0) return 1;
+  if (InterlockedCompareExchange(&g_winWSwallowed, 0, 0) != 0) return 1;
+  if (InterlockedCompareExchange(&g_altSpaceSwallowed, 0, 0) != 0) return 1;
+  if (InterlockedCompareExchange(&g_tilingAltTabSwallowed, 0, 0) != 0) return 1;
+  if (InterlockedCompareExchange(&g_winNSwallowed, 0, 0) != 0) return 1;
+  if (InterlockedCompareExchange(&g_winMSwallowed, 0, 0) != 0) return 1;
+  for (int i = 0; i < 4; i++) {
+    if (InterlockedCompareExchange(&g_winArrowSwallowed[i], 0, 0) != 0) return 1;
+  }
+  return 0;
+}
+
 static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
   if (nCode == HC_ACTION) {
     const KBDLLHOOKSTRUCT* kb = (const KBDLLHOOKSTRUCT*)lParam;
@@ -637,10 +722,46 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
     }
     int isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     int isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+    LONG modBit = modifier_bit_for_vk(kb->vkCode);
+    if (modBit != 0) {
+      if (isDown) {
+        InterlockedOr(&g_modMask, modBit);
+      } else if (isUp) {
+        InterlockedAnd(&g_modMask, ~modBit);
+      }
+    }
+
+    /*
+     * 零系统调用快速路径：无任何修饰键按下、Alt+Tab 未激活且无已吞按键等待抬起时，
+     * 普通字符输入直接放行，避免每次击键触发 5 次 NtUserGetAsyncKeyState 内核态切换。
+     */
+    if (modBit == 0 &&
+        (kb->flags & LLKHF_ALTDOWN) == 0 &&
+        InterlockedCompareExchange(&g_modMask, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_winKeyDown, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_altTabActive, 0, 0) == 0 &&
+        !has_any_swallowed_key()) {
+      return CallNextHookEx(g_hook, nCode, wParam, lParam);
+    }
+
     int ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     int shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     int altDown = ((kb->flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
     int winDown = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+
+    /* 自愈修饰键位图：防止 UAC 或 Win+L 锁屏吞掉修饰键抬起事件后出现长期误判（保护修饰键按下当帧） */
+    if (!ctrlDown && !(isDown && (modBit & (MOD_BIT_LCTRL | MOD_BIT_RCTRL)))) {
+      InterlockedAnd(&g_modMask, ~(MOD_BIT_LCTRL | MOD_BIT_RCTRL));
+    }
+    if (!shiftDown && !(isDown && (modBit & (MOD_BIT_LSHIFT | MOD_BIT_RSHIFT)))) {
+      InterlockedAnd(&g_modMask, ~(MOD_BIT_LSHIFT | MOD_BIT_RSHIFT));
+    }
+    if (!altDown && !(isDown && (modBit & (MOD_BIT_LALT | MOD_BIT_RALT)))) {
+      InterlockedAnd(&g_modMask, ~(MOD_BIT_LALT | MOD_BIT_RALT));
+    }
+    if (!winDown && !(isDown && (modBit & (MOD_BIT_LWIN | MOD_BIT_RWIN)))) {
+      InterlockedAnd(&g_modMask, ~(MOD_BIT_LWIN | MOD_BIT_RWIN));
+    }
 
     /* 跟踪独立的 Win 键轻按，同时不吞掉 Win 按下事件，以便原生 Win 组合键继续生效 */
     int isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
@@ -928,40 +1049,40 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
 }
 
 /*
- * 在通过 `overlay-arm <overlayHwnd> [keepHwnd ...]` 布防期间，上报落在 overlay 窗口
- * 以及其他列出的窗口（如顶栏）之外的鼠标按键点击事件。宿主用它在用户点击面板外部时
- * 关闭面板：overlay 窗口会收缩到面板大小，因此这类点击不会到达其渲染进程。光标位置与
- * 窗口矩形均在本进程内读取，不涉及命中测试或跨进程坐标转换。该点击永远不会被吞掉。
+ * 在通过 `overlay-arm <overlayHwnd> [keepHwnd ...]` 布防期间，通过无锁 SeqLock 快照
+ * 上报落在 overlay 及保留窗口之外的鼠标点击事件，彻底避免在鼠标钩子中争用 g_cs。
  */
 static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lParam) {
   if (nCode == HC_ACTION &&
       (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN) &&
       InterlockedCompareExchange(&g_overlayArmed, 0, 0) != 0) {
-    HWND overlayHwnd = NULL;
-    HWND keepHwnds[MAX_OVERLAY_KEEP_HWNDS];
-    int keepCount = 0;
-    int armed = 0;
-    EnterCriticalSection(&g_cs);
-    if (InterlockedCompareExchange(&g_overlayArmed, 0, 0) != 0) {
-      armed = 1;
-      overlayHwnd = g_overlayHwnd;
-      keepCount = g_overlayKeepCount;
-      for (int i = 0; i < keepCount; i++) {
-        keepHwnds[i] = g_overlayKeepHwnds[i];
+    struct OverlayTargetSnap snap;
+    memset(&snap, 0, sizeof(snap));
+    int snapOk = 0;
+    for (int tries = 0; tries < 8; tries++) {
+      if (tries > 0) {
+        YieldProcessor();
+      }
+      LONG s1 = InterlockedCompareExchange(&g_overlaySeq, 0, 0);
+      if ((s1 & 1) != 0) continue;
+      snap = g_overlaySnap;
+      MemoryBarrier();
+      LONG s2 = InterlockedCompareExchange(&g_overlaySeq, 0, 0);
+      if ((s1 & 1) == 0 && s1 == s2) {
+        snapOk = 1;
+        break;
       }
     }
-    LeaveCriticalSection(&g_cs);
-    if (armed) {
+    if (snapOk && InterlockedCompareExchange(&g_overlayArmed, 0, 0) != 0 && snap.overlayHwnd != NULL) {
       const MSLLHOOKSTRUCT* ms = (const MSLLHOOKSTRUCT*)lParam;
       RECT rc;
       int inside = 0;
-      if (overlayHwnd && IsWindow(overlayHwnd) && GetWindowRect(overlayHwnd, &rc) &&
-          PtInRect(&rc, ms->pt)) {
+      if (GetWindowRect(snap.overlayHwnd, &rc) && PtInRect(&rc, ms->pt)) {
         inside = 1;
       }
-      for (int i = 0; !inside && i < keepCount; i++) {
-        HWND h = keepHwnds[i];
-        if (h && IsWindow(h) && GetWindowRect(h, &rc) && PtInRect(&rc, ms->pt)) {
+      for (int i = 0; !inside && i < snap.keepCount; i++) {
+        HWND h = snap.keepHwnds[i];
+        if (h && GetWindowRect(h, &rc) && PtInRect(&rc, ms->pt)) {
           inside = 1;
         }
       }
@@ -971,6 +1092,78 @@ static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lP
     }
   }
   return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+}
+
+static DWORD WINAPI input_hook_thread(LPVOID unused) {
+  (void)unused;
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  g_inputThreadId = GetCurrentThreadId();
+
+  /* 预先创建消息队列，避免退出时 PostThreadMessageW 丢失 */
+  MSG msg;
+  PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+
+  init_modifier_mask_from_os();
+
+  g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, GetModuleHandleW(NULL), 0);
+  if (!g_hook) {
+    InterlockedExchange(&g_inputInitOk, 0);
+    if (g_inputReadyEvt) SetEvent(g_inputReadyEvt);
+    return 2;
+  }
+
+  /* 尽力而为：缺少该钩子时，宿主只是无法感知面板外部的点击。 */
+  g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, low_level_mouse_proc, GetModuleHandleW(NULL), 0);
+
+  InterlockedExchange(&g_inputInitOk, 1);
+  if (g_inputReadyEvt) SetEvent(g_inputReadyEvt);
+
+  while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+
+  if (g_hook) {
+    UnhookWindowsHookEx(g_hook);
+    g_hook = NULL;
+  }
+  if (g_mouseHook) {
+    UnhookWindowsHookEx(g_mouseHook);
+    g_mouseHook = NULL;
+  }
+  return 0;
+}
+
+static void unhook_drag_location_if_needed(void) {
+  if (g_dragLocHook) {
+    UnhookWinEvent(g_dragLocHook);
+    g_dragLocHook = NULL;
+  }
+}
+
+static int is_ignorable_popup_window(HWND hwnd) {
+  LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+  if ((style & WS_CHILD) != 0) return 1;
+
+  LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  if (((exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) &&
+      ((exStyle & WS_EX_APPWINDOW) == 0)) {
+    return 1;
+  }
+
+  wchar_t cls[64];
+  int clen = GetClassNameW(hwnd, cls, 64);
+  if (clen > 0) {
+    if (wcscmp(cls, L"#32768") == 0 ||
+        wcscmp(cls, L"tooltips_class32") == 0 ||
+        wcscmp(cls, L"IME") == 0 ||
+        wcscmp(cls, L"MSCTFIME UI") == 0 ||
+        wcscmp(cls, L"SysShadow") == 0 ||
+        wcscmp(cls, L"NarratorHelperWindow") == 0) {
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static void CALLBACK win_event_proc(
@@ -995,13 +1188,28 @@ static void CALLBACK win_event_proc(
   }
 
   if (event == EVENT_SYSTEM_MOVESIZESTART) {
+    unhook_drag_location_if_needed();
     g_draggingHwnd = h;
     g_lastDragEmit = 0;
+    DWORD dragPid = 0;
+    DWORD dragTid = GetWindowThreadProcessId(hwnd, &dragPid);
+    if (dragPid != 0 && dragTid != 0) {
+      g_dragLocHook = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_OBJECT_LOCATIONCHANGE,
+        NULL,
+        win_event_proc,
+        dragPid,
+        dragTid,
+        g_weFlags
+      );
+    }
     enqueue_event_ex(EV_WIN_DRAG_START, h, 0, 0, 0);
     return;
   }
 
   if (event == EVENT_SYSTEM_MOVESIZEEND) {
+    unhook_drag_location_if_needed();
     POINT pt = { 0, 0 };
     GetCursorPos(&pt);
     int shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -1043,9 +1251,14 @@ static void CALLBACK win_event_proc(
   }
 
   if (event == EVENT_OBJECT_DESTROY) {
+    if (g_draggingHwnd != 0 && h == g_draggingHwnd) {
+      unhook_drag_location_if_needed();
+      g_draggingHwnd = 0;
+    }
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (g_parentPid != 0 && pid == g_parentPid) return;
+    if (IsWindow(hwnd) && is_ignorable_popup_window(hwnd)) return;
     enqueue_event_ex(EV_WIN_DESTROY, h, 0, 0, 0);
     return;
   }
@@ -1068,20 +1281,17 @@ static void CALLBACK win_event_proc(
         return;
       }
     }
+    if (is_ignorable_popup_window(hwnd)) return;
     enqueue_event_ex(EV_WIN_SHOW, h, 0, 0, 0);
   } else if (event == EVENT_OBJECT_HIDE) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (g_parentPid != 0 && pid == g_parentPid) return;
+    if (is_ignorable_popup_window(hwnd)) return;
     enqueue_event_ex(EV_WIN_HIDE, h, 0, 0, 0);
   }
 }
 
-/*
- * 如果没有 DPI manifest，进程默认是 DPI 非感知的，Windows 会虚拟化其读取到的坐标，
- * 而底层钩子结构体携带的是物理像素。启用按显示器 DPI 感知，使光标位置与窗口矩形
- * 处于宿主使用的同一物理坐标空间（宿主会将它们与物理显示器边界比较）。
- */
 static void enable_per_monitor_dpi_awareness(void) {
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
   if (!user32) return;
@@ -1098,17 +1308,54 @@ static void enable_per_monitor_dpi_awareness(void) {
 int main(int argc, char** argv) {
   enable_per_monitor_dpi_awareness();
   g_mainThreadId = GetCurrentThreadId();
+
+  /* 预初始化主线程消息队列，防止父进程已死时 parent_watch_thread 早发 WM_QUIT 丢失 */
+  MSG initMsg;
+  PeekMessageW(&initMsg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+
   InitializeCriticalSection(&g_cs);
   SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
   g_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
-  if (!g_evt) {
+  g_inputReadyEvt = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!g_evt || !g_inputReadyEvt) {
+    if (g_evt) CloseHandle(g_evt);
+    if (g_inputReadyEvt) CloseHandle(g_inputReadyEvt);
     DeleteCriticalSection(&g_cs);
     return 1;
   }
 
   HANDLE hWriter = CreateThread(NULL, 0, writer_thread, NULL, 0, NULL);
+  HANDLE hInput = CreateThread(NULL, 0, input_hook_thread, NULL, 0, NULL);
+  if (hInput) {
+    WaitForSingleObject(g_inputReadyEvt, 3000);
+  }
+
+  if (!hInput || InterlockedCompareExchange(&g_inputInitOk, 0, 0) == 0) {
+    fputs("{\"type\":\"error\",\"message\":\"SetWindowsHookExW failed\"}\n", stdout);
+    fflush(stdout);
+    if (hInput) {
+      if (g_inputThreadId) PostThreadMessageW(g_inputThreadId, WM_QUIT, 0, 0);
+      WaitForSingleObject(hInput, 500);
+      CloseHandle(hInput);
+    }
+    InterlockedExchange(&g_stopping, 1);
+    SetEvent(g_evt);
+    if (hWriter) {
+      WaitForSingleObject(hWriter, 500);
+      CloseHandle(hWriter);
+    }
+    if (g_guardEvent) {
+      CloseHandle(g_guardEvent);
+      g_guardEvent = NULL;
+    }
+    CloseHandle(g_inputReadyEvt);
+    CloseHandle(g_evt);
+    DeleteCriticalSection(&g_cs);
+    return 2;
+  }
+
   HANDLE hStdin = CreateThread(NULL, 0, stdin_thread, NULL, 0, NULL);
-  (void)hStdin;
+  if (hStdin) CloseHandle(hStdin);
 
   if (argc >= 2) {
     DWORD parentPid = (DWORD)strtoul(argv[1], NULL, 10);
@@ -1119,33 +1366,14 @@ int main(int argc, char** argv) {
     }
   }
 
-  g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, GetModuleHandleW(NULL), 0);
-  if (!g_hook) {
-    fputs("{\"type\":\"error\",\"message\":\"SetWindowsHookExW failed\"}\n", stdout);
-    fflush(stdout);
-    InterlockedExchange(&g_stopping, 1);
-    SetEvent(g_evt);
-    if (hWriter) {
-      WaitForSingleObject(hWriter, 500);
-      CloseHandle(hWriter);
-    }
-    if (g_guardEvent) {
-    CloseHandle(g_guardEvent);
-    g_guardEvent = NULL;
-  }
-  CloseHandle(g_evt);
-    DeleteCriticalSection(&g_cs);
-    return 2;
-  }
-
-  DWORD weFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-  g_winHooks[0] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, win_event_proc, 0, 0, weFlags);
-  g_winHooks[1] = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, NULL, win_event_proc, 0, 0, weFlags);
-  g_winHooks[2] = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, NULL, win_event_proc, 0, 0, weFlags);
-  g_winHooks[3] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, NULL, win_event_proc, 0, 0, weFlags);
-
-  /* 尽力而为：缺少该钩子时，宿主只是无法感知面板外部的点击。 */
-  g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, low_level_mouse_proc, GetModuleHandleW(NULL), 0);
+  /*
+   * 仅订阅 DESTROY..HIDE (0x8001..0x8003)，不再全系统常驻订阅 0x8004..0x800B；
+   * EVENT_OBJECT_LOCATIONCHANGE 仅在 MOVESIZESTART..MOVESIZEEND 期间按拖拽窗口 pid/tid 动态挂载。
+   */
+  g_winHooks[0] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, win_event_proc, 0, 0, g_weFlags);
+  g_winHooks[1] = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, NULL, win_event_proc, 0, 0, g_weFlags);
+  g_winHooks[2] = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, NULL, win_event_proc, 0, 0, g_weFlags);
+  g_winHooks[3] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, NULL, win_event_proc, 0, 0, g_weFlags);
 
   enqueue_event(EV_READY);
 
@@ -1165,9 +1393,10 @@ int main(int argc, char** argv) {
       InterlockedExchange(&g_taskbarHiddenByUs, 1);
       InterlockedExchange(&g_taskbarDirty, 1);
       InterlockedExchange(&g_hideTaskbarGuard, 1);
-      show_all_taskbars(SW_HIDE);
+      show_all_taskbars_async(SW_HIDE);
       if (!g_trayTimerId) {
-        g_trayTimerId = SetTimer(NULL, 0, 250, NULL);
+        /* EVENT_OBJECT_SHOW 已实时拦截任务栏重现，此处仅保留 4s 低频兜底 */
+        g_trayTimerId = SetTimer(NULL, 0, 4000, NULL);
       }
       continue;
     }
@@ -1188,13 +1417,13 @@ int main(int argc, char** argv) {
         InterlockedExchange(&g_taskbarDirty, 0);
       }
       if (wasHidden != 0) {
-        show_all_taskbars(SW_SHOW);
+        show_all_taskbars_async(SW_SHOW);
       }
       continue;
     }
     if (msg.message == WM_APP_TASKBAR_RESTORE) {
       InterlockedExchange(&g_taskbarDirty, 0);
-      perform_taskbar_and_appbar_restore(0);
+      perform_taskbar_and_appbar_restore(0, 0);
       continue;
     }
     if (msg.message == WM_TIMER && msg.hwnd == NULL && msg.wParam == g_trayTimerId) {
@@ -1205,22 +1434,26 @@ int main(int argc, char** argv) {
     DispatchMessageW(&msg);
   }
 
+  /* 优先摘除低级键鼠钩子线程，避免退出期同步 SHAppBarMessage 阻塞系统键鼠 */
+  if (g_inputThreadId) {
+    PostThreadMessageW(g_inputThreadId, WM_QUIT, 0, 0);
+  }
+  if (hInput) {
+    WaitForSingleObject(hInput, 500);
+    CloseHandle(hInput);
+  }
+
   if (g_trayTimerId) {
     KillTimer(NULL, g_trayTimerId);
     g_trayTimerId = 0;
   }
 
+  unhook_drag_location_if_needed();
   for (int i = 0; i < 4; i++) {
     if (g_winHooks[i]) {
       UnhookWinEvent(g_winHooks[i]);
       g_winHooks[i] = NULL;
     }
-  }
-  UnhookWindowsHookEx(g_hook);
-  g_hook = NULL;
-  if (g_mouseHook) {
-    UnhookWindowsHookEx(g_mouseHook);
-    g_mouseHook = NULL;
   }
 
   restore_taskbar_if_needed();
@@ -1235,6 +1468,7 @@ int main(int argc, char** argv) {
     CloseHandle(g_guardEvent);
     g_guardEvent = NULL;
   }
+  CloseHandle(g_inputReadyEvt);
   CloseHandle(g_evt);
   DeleteCriticalSection(&g_cs);
   return 0;

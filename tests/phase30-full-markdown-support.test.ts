@@ -426,6 +426,7 @@ describe('Phase 30: Full Markdown support for chat messages', () => {
       'utf8'
     )
     expect(indexHtml).toContain("font-src 'self' data:")
-    expect(indexHtml).toContain('img-src \'self\' data: blob: https: http:')
+    expect(indexHtml).toContain("img-src 'self' data: blob: sa-preview: https: http:")
+    expect(indexHtml).toContain("media-src 'self' data: blob: sa-preview:")
   })
 })

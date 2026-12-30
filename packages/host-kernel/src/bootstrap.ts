@@ -12,6 +12,7 @@ import {
   ipcMain,
   nativeImage,
   nativeTheme,
+  net,
   protocol,
   screen,
   shell,
@@ -55,7 +56,9 @@ import { registerBuiltinHostPlugins } from '@superagent/builtin-plugins/host'
 import { IpcGatewayService } from './services/ipc-gateway'
 import { ConfigPatchService } from './services/config-patch'
 import { PluginProtocolService } from './services/protocol'
-import { JitCompilerService } from './services/jit-compiler'
+import { resolveUnpackedPath } from './services/asar-path'
+import { createExplorerPreviewRegistry } from './services/explorer-preview'
+import { JitCompilerService, ensureEsbuildBinaryPath } from './services/jit-compiler'
 import { SandboxHostService } from './services/sandbox-host'
 import { OSBridgeService } from './services/os-bridge'
 import { InspectHostService } from './services/inspect-host'
@@ -68,7 +71,7 @@ import { DisplayRegistry, type ElectronDisplayInput } from './services/display-r
 import type { ParkedPreviousFocus } from './services/window-layout-manager'
 import type { HostRuntimeDeps } from './types'
 
-// 在 app.whenReady() 之前将自定义 `plugin://` 协议注册为特权协议并启用 CORS
+// 在 app.whenReady() 之前将自定义 `plugin://` 与只读预览流 `sa-preview://` 注册为特权协议
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'plugin',
@@ -80,25 +83,44 @@ protocol.registerSchemesAsPrivileged([
       stream: true,
     },
   },
+  {
+    scheme: 'sa-preview',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+    },
+  },
 ])
+
+ensureEsbuildBinaryPath()
+
+const explorerPreviewRegistry = createExplorerPreviewRegistry(64)
+
+function registerExplorerPreviewFile(filePath: string, mimeType: string): string {
+  return explorerPreviewRegistry.registerFile(filePath, mimeType)
+}
 
 const isSmokeTest = process.env.SUPERAGENT_SMOKE_TEST === '1'
 const isLivenessTest = process.env.SUPERAGENT_LIVENESS_TEST === '1'
 const repoRoot = path.resolve(__dirname, '..', '..')
+
 const sharedRuntimeDir = path.join(repoRoot, 'out', 'shared-runtime')
 const shellPreloadPath = path.join(repoRoot, 'out', 'preload', 'shell-preload.cjs')
 const sandboxPreloadPath = path.join(repoRoot, 'out', 'preload', 'sandbox-preload.cjs')
-const tier2WorkerPath = path.join(repoRoot, 'out', 'main', 'tier2-worker.js')
-const nativeHookPath = path.join(repoRoot, 'out', 'native', 'sa-key-hook.exe')
-const appIconPath = path.join(repoRoot, 'assets', 'chuan-oracle.ico')
-const trayIconPath = path.join(repoRoot, 'assets', 'chuan-oracle-tray.png')
+const tier2WorkerPath = resolveUnpackedPath(path.join(repoRoot, 'out', 'worker', 'tier2-worker.js'))
+const nativeHookPath = resolveUnpackedPath(path.join(repoRoot, 'out', 'native', 'sa-key-hook.exe'))
+const appIconPath = resolveUnpackedPath(path.join(repoRoot, 'assets', 'chuan-oracle.ico'))
+const trayIconPath = resolveUnpackedPath(path.join(repoRoot, 'assets', 'chuan-oracle-tray.png'))
 
 function resolveUserdataDir(): string {
   if (process.env.SUPERAGENT_USERDATA_DIR) {
     return path.resolve(process.env.SUPERAGENT_USERDATA_DIR)
   }
+  const isAsarRoot = repoRoot.toLowerCase().endsWith('.asar')
   const devDir = path.join(repoRoot, 'userdata')
-  if (fs.existsSync(devDir) || !app.isPackaged) {
+  if (!isAsarRoot && (fs.existsSync(devDir) || !app.isPackaged)) {
     fs.mkdirSync(devDir, { recursive: true })
     return devDir
   }
@@ -249,11 +271,13 @@ const dockActivityTracker = new DockActivityTracker({
   },
   resolveFocusedDisplayId: () =>
     getFocusedShellDisplayId() ?? hostCtx?.get('osBridge')?.getFocusedWindowDisplayId() ?? null,
-  listDisplayIds: () => displayRegistry.list().map((d) => d.id),
+  listDisplayIds: () => displayRegistry.listIds(),
   getPrimaryDisplayId: () => getPrimaryDisplayId(),
   onActiveDisplayChanged: (displayId, reason) => {
     hostCtx?.get('gateway')?.broadcast('shell:active-dock-display', { displayId, reason })
   },
+  idleBackoffMs: 250,
+  idleAfterMs: 2000,
 })
 
 function getParkedPreviousFocus(): ParkedPreviousFocus | null {
@@ -298,9 +322,7 @@ function restoreParkedPreviousFocus(prev: ParkedPreviousFocus): void {
   }
   if (prev.kind === 'window') {
     const osb = hostCtx?.get('osBridge')
-    const alive = osb
-      ?.listOpenWindowsFast()
-      .some((w) => w.hwnd === prev.hwnd && !w.isMinimized && !w.isSuperagent)
+    const alive = osb?.isExternalWindowAlive(prev.hwnd) ?? false
     if (alive) {
       osb?.focusWindow(prev.hwnd)
       return
@@ -1432,12 +1454,7 @@ const chatToggleController = new ChatToggleController({
     }
   },
   isExternalWindowAlive: (hwnd) =>
-    Boolean(
-      hostCtx
-        ?.get('osBridge')
-        ?.listOpenWindowsFast()
-        .some((w) => w.hwnd === hwnd && !w.isMinimized && !w.isSuperagent)
-    ),
+    Boolean(hostCtx?.get('osBridge')?.isExternalWindowAlive(hwnd)),
   isParkedWindowAlive: (hwnd, displayId) => {
     const wm = hostCtx?.get('wm')
     if (!wm) return false
@@ -3174,6 +3191,7 @@ function createHostDeps(): HostRuntimeDeps {
       if (bundle) pinDesktopBottom(bundle)
     },
     refreshTrayMenu,
+    registerExplorerPreviewFile,
   }
 }
 
@@ -3580,20 +3598,20 @@ async function bootHostKernel(): Promise<Context> {
             sendToWindow(explorerWindow, 'explorer:deck-action', action)
           } else {
             wm?.moveFocus(ev.dir)
-            wm?.refreshFocusBorder()
+            wm?.refreshFocusBorder({ skipIfNoTiling: true })
             wm?.scheduleFocusBorderSettle(70)
           }
         } else if (ev.type === 'ctrl-win-arrow') {
           wm?.swapWindow(ev.dir)
-          wm?.refreshFocusBorder()
+          wm?.refreshFocusBorder({ skipIfNoTiling: true })
           wm?.scheduleFocusBorderSettle(70)
         } else if (ev.type === 'win-n') {
           wm?.minimizeActive()
-          wm?.refreshFocusBorder()
+          wm?.refreshFocusBorder({ skipIfNoTiling: true })
           wm?.scheduleFocusBorderSettle(70)
         } else if (ev.type === 'win-m') {
           wm?.toggleMaximizeActive()
-          wm?.refreshFocusBorder()
+          wm?.refreshFocusBorder({ skipIfNoTiling: true })
           wm?.scheduleFocusBorderSettle(70)
         } else if (ev.type === 'nav') {
           switcher?.onNav(ev.dir)
@@ -3651,8 +3669,8 @@ async function bootHostKernel(): Promise<Context> {
           } else {
             wm?.handleWinEvent(ev)
           }
-          wm?.refreshFocusBorder()
           if (ev.type !== 'win-drag-move') {
+            wm?.refreshFocusBorder({ skipIfNoTiling: true })
             wm?.scheduleFocusBorderSettle(80)
           }
           if (
@@ -4104,6 +4122,10 @@ app.whenReady().then(async () => {
     setOverlayInteractive(activeOverlayDisplayId ?? getPrimaryDisplayId(), Boolean(interactive))
   })
 
+  protocol.handle('sa-preview', (request) =>
+    explorerPreviewRegistry.handleRequest(request, (url, init) => net.fetch(url, init))
+  )
+
   // 先启动宿主 Cordis 内核，确保桌面/浮层渲染进程执行首次挂载请求前
   // `plugin://` 协议和 `cordis:rpc` 已就绪。
   hostCtx = await bootHostKernel()
@@ -4133,6 +4155,7 @@ app.whenReady().then(async () => {
     createTray()
   }
   startHeartbeatWatchdog('initial boot')
+  hostCtx?.get('osBridge')?.signalLauncherReady()
 
   if (isSmokeTest) {
     await runSmokeVerification()

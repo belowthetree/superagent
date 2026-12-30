@@ -11,7 +11,7 @@ import {
   type ThemeTokens,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { useI18n } from '@superagent/builtin-plugins/client'
+import { useI18n } from '@superagent/builtin-plugins/client/core'
 import { applyAppearanceToDocument, applyThemeToDocument } from './theme-engine'
 
 interface ParkedPreviewState {

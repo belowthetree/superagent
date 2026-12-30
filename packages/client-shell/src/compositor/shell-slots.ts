@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { MergedDeskConfig } from '@superagent/shared'
 
 export interface ShellSlotsRpcLike {
@@ -90,5 +90,8 @@ export function useShellPluginSlots(rpc: ShellSlotsRpcLike): ShellPluginSlotsHan
     [merged]
   )
 
-  return { merged, isEnabled, getConfig, refresh }
+  return useMemo(
+    () => ({ merged, isEnabled, getConfig, refresh }),
+    [merged, isEnabled, getConfig, refresh]
+  )
 }

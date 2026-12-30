@@ -280,6 +280,36 @@ export function resolveStartupSavedComposerOverride(params: {
   return { target, reasoningEffort, modeId }
 }
 
+export function shouldApplySearchAgentInRefreshMeta(params: {
+  isSearchRole: boolean
+  hasSearchAgentProvider: boolean
+  searchRouterId?: string
+  activeSession: Pick<AgentSessionMeta, 'sessionKind'> | null
+  userChangedTarget: boolean
+}): boolean {
+  const { isSearchRole, hasSearchAgentProvider, searchRouterId, activeSession, userChangedTarget } =
+    params
+  return (
+    isSearchRole &&
+    hasSearchAgentProvider &&
+    !userChangedTarget &&
+    (searchRouterId === '' || !activeSession)
+  )
+}
+
+export function shouldSendExplicitComposerTargetForSession(params: {
+  session: Pick<AgentSessionMeta, 'sessionKind' | 'routerTargetOverridden'> | null
+  userChangedTarget: boolean
+}): boolean {
+  const { session, userChangedTarget } = params
+  return (
+    !session ||
+    session.sessionKind !== 'router' ||
+    userChangedTarget ||
+    Boolean(session.routerTargetOverridden)
+  )
+}
+
 function formatJson(value: unknown): string {
   if (typeof value === 'string') return value
   try {
@@ -685,6 +715,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const agentConfigRef = useRef<AgentConfig | null>(null)
   const agentStatusRef = useRef<AgentStatusSummary>(agentStatus)
   const draftRef = useRef<StreamingDraft | null>(draft)
+  const pendingDraftRef = useRef<StreamingDraft | null>(draft)
+  const draftRafRef = useRef<number | null>(null)
+  const activePropRef = useRef(active)
+  activePropRef.current = active
   const pendingUserMessageRef = useRef<PendingUserMessage | null>(pendingUserMessage)
   const inputRef = useRef(input)
   const pendingImagesRef = useRef<ComposerPendingImage[]>(pendingImages)
@@ -697,6 +731,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const userOverrodeSearchRoleRef = useRef(false)
   const userSelectedTargetRef = useRef(false)
   const userChangedTargetForSessionRef = useRef(false)
+  const composerTargetChangeSeqRef = useRef(0)
   const activeProviderIdRef = useRef(activeProviderId)
   const activeProviderModelRef = useRef(activeProviderModel)
   const composerTargetRef = useRef(composerTarget)
@@ -722,7 +757,48 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   pendingApprovalsRef.current = pendingApprovals
   agentConfigRef.current = agentConfig
   agentStatusRef.current = agentStatus
-  draftRef.current = draft
+  const flushDraftImmediate = useCallback((next: StreamingDraft | null) => {
+    if (draftRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(draftRafRef.current)
+      draftRafRef.current = null
+    }
+    pendingDraftRef.current = next
+    draftRef.current = next
+    setDraft(next)
+  }, [])
+
+  const scheduleStreamingDraftCommit = useCallback((next: StreamingDraft | null) => {
+    pendingDraftRef.current = next
+    draftRef.current = next
+    // 面板隐藏在后台（deck 露边态或 router-viewer 态）时暂停高频 UI 重绘，重新激活时从快照同步
+    if (!activePropRef.current) return
+    if (typeof requestAnimationFrame !== 'function') {
+      setDraft(next)
+      return
+    }
+    if (draftRafRef.current !== null) return
+    draftRafRef.current = requestAnimationFrame(() => {
+      draftRafRef.current = null
+      if (activePropRef.current) {
+        setDraft(pendingDraftRef.current)
+      }
+    })
+  }, [])
+
+  useEffect(() => {
+    if (active && draft !== pendingDraftRef.current) {
+      setDraft(pendingDraftRef.current)
+    }
+  }, [active, draft])
+
+  useEffect(() => {
+    return () => {
+      if (draftRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(draftRafRef.current)
+        draftRafRef.current = null
+      }
+    }
+  }, [])
   pendingUserMessageRef.current = pendingUserMessage
   inputRef.current = input
   pendingImagesRef.current = pendingImages
@@ -884,6 +960,120 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [rpc]
   )
 
+  const persistRouterSessionTarget = useCallback(
+    (
+      target: ComposerTarget,
+      opts?: { modeId?: string; reasoningEffort?: string; explicitReasoningChange?: boolean }
+    ) => {
+      const curSession = activeSessionRef.current
+      if (
+        !curSession ||
+        curSession.sessionKind !== 'router' ||
+        curSession.archived ||
+        curSession.tabArchived
+      ) {
+        return false
+      }
+      const targetSessionId = curSession.id
+      const prevRuntimeId =
+        curSession.providerKind === 'acp' && curSession.providerId
+          ? curSession.providerId
+          : curSession.runtimeId
+      const runtimeId = target.providerKind === 'acp' ? target.providerId : 'builtin'
+      const providerKind: 'llm' | 'acp' = runtimeId === 'builtin' ? 'llm' : 'acp'
+      const providerId =
+        runtimeId === 'builtin' ? (target.providerId?.trim() || undefined) : runtimeId
+      const runtimeChanged = Boolean(prevRuntimeId && prevRuntimeId !== runtimeId)
+      const providerChanged =
+        runtimeChanged || (runtimeId === 'builtin' && providerId !== curSession.providerId)
+      const modelId =
+        target.providerKind === 'acp'
+          ? (target.modelId?.trim() || 'default')
+          : (target.modelId?.trim() || undefined)
+      const clearModelId = target.providerKind === 'llm' && providerChanged && !modelId
+
+      let reasoningEffortPatch: string | undefined
+      let clearReasoningEffort = false
+      if (opts?.explicitReasoningChange) {
+        if (opts.reasoningEffort && opts.reasoningEffort !== 'default') {
+          reasoningEffortPatch = opts.reasoningEffort.trim()
+        } else {
+          clearReasoningEffort = true
+        }
+      } else if (providerChanged) {
+        clearReasoningEffort = true
+        reasoningEffortRef.current = 'default'
+        setReasoningEffort('default')
+      }
+
+      const modeId =
+        runtimeId === 'builtin'
+          ? undefined
+          : runtimeChanged
+            ? (opts?.modeId?.trim() || undefined)
+            : (opts?.modeId?.trim() || curSession.modeId?.trim() || undefined)
+      const clearModeId = runtimeId === 'builtin' || (runtimeChanged && !modeId)
+
+      const seq = ++composerTargetChangeSeqRef.current
+      const applyOptimistic = <T extends AgentSessionMeta>(base: T): T => {
+        const next: T = {
+          ...base,
+          runtimeId,
+          providerKind,
+          routerTargetOverridden: true,
+        }
+        if (providerId) next.providerId = providerId
+        else delete next.providerId
+        if (modelId !== undefined) next.modelId = modelId
+        else if (clearModelId) delete next.modelId
+        if (reasoningEffortPatch !== undefined) next.reasoningEffort = reasoningEffortPatch
+        else if (clearReasoningEffort) delete next.reasoningEffort
+        if (modeId !== undefined) next.modeId = modeId
+        else if (clearModeId) delete next.modeId
+        return next
+      }
+
+      const optimisticDetail = applyOptimistic(curSession)
+      activeSessionRef.current = optimisticDetail
+      setActiveSession(optimisticDetail)
+      setSessions((prev) =>
+        prev.map((s) => (s.id === targetSessionId ? applyOptimistic(s) : s))
+      )
+
+      const patch = {
+        runtimeId,
+        providerKind,
+        providerId,
+        ...(modelId !== undefined ? { modelId } : {}),
+        clearModelId,
+        ...(reasoningEffortPatch !== undefined ? { reasoningEffort: reasoningEffortPatch } : {}),
+        clearReasoningEffort,
+        ...(modeId !== undefined ? { modeId } : {}),
+        clearModeId,
+        routerTargetOverridden: true,
+      }
+      void rpc
+        .invoke<AgentSessionMeta | null>('agent.updateSessionTarget', targetSessionId, patch)
+        .then((updatedMeta) => {
+          if (
+            updatedMeta &&
+            composerTargetChangeSeqRef.current === seq &&
+            activeSessionIdRef.current === targetSessionId
+          ) {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === targetSessionId ? { ...s, ...updatedMeta } : s))
+            )
+            userChangedTargetForSessionRef.current = false
+          }
+        })
+        .catch(() => {
+          // 保持 userChangedTargetForSessionRef.current = true，以便后续重试与防回退
+        })
+      return true
+    },
+    [rpc]
+  )
+
   const handleRefreshRemainingQuota = useCallback(async () => {
     if (loadingQuotas) return
     const target = composerTargetRef.current
@@ -942,7 +1132,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
         setQueuedMessages(Array.isArray(queue) ? queue : [])
         if (snap) {
-          setDraft({
+          flushDraftImmediate({
             runId: snap.runId,
             sessionId: snap.sessionId,
             runtimeId: snap.runtimeId,
@@ -950,7 +1140,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             blocks: snap.blocks,
           })
         } else {
-          setDraft(null)
+          flushDraftImmediate(null)
         }
         const lastMsg = detail.messages[detail.messages.length - 1]
         if (lastMsg?.kind === 'error') {
@@ -983,9 +1173,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   : detail.runtimeId === 'builtin')
             )?.model
           const defaultEffort =
-            agentConfigRef.current?.lastComposerSelection?.reasoningEffort ??
-            agentConfigRef.current?.defaultReasoningEffort ??
-            'default'
+            detail.sessionKind === 'router'
+              ? 'default'
+              : (agentConfigRef.current?.lastComposerSelection?.reasoningEffort ??
+                agentConfigRef.current?.defaultReasoningEffort ??
+                'default')
           if (detail.providerKind === 'acp' && detail.providerId) {
             userSelectedTargetRef.current = true
             setComposerTarget({
@@ -1129,9 +1321,31 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         ? enabledLlms.some((p) => p.id === cur.providerId)
         : enabledAcps.some(([id]) => id === cur.providerId)
 
-    if (isSearchRoleSession() && cfg?.agents?.searchAgent?.providerId) {
-      setComposerTarget(cfg.agents.searchAgent)
-      setReasoningEffort(cfg.agents.searchAgent.reasoningEffort ?? 'default')
+    const searchBinding = cfg?.agents?.searchAgent
+    const isSearchBindingEnabled = Boolean(
+      searchBinding?.providerId &&
+        (searchBinding.providerKind === 'llm'
+          ? enabledLlms.some((p) => p.id === searchBinding.providerId)
+          : enabledAcps.some(([id]) => id === searchBinding.providerId))
+    )
+    if (
+      shouldApplySearchAgentInRefreshMeta({
+        isSearchRole: isSearchRoleSession(),
+        hasSearchAgentProvider: isSearchBindingEnabled,
+        searchRouterId: searchBinding?.routerId,
+        activeSession: activeSessionRef.current,
+        userChangedTarget: userChangedTargetForSessionRef.current,
+      }) &&
+      searchBinding
+    ) {
+      const nextTarget: ComposerTarget = {
+        providerKind: searchBinding.providerKind,
+        providerId: searchBinding.providerId,
+        modelId: searchBinding.modelId || (searchBinding.providerKind === 'acp' ? 'default' : ''),
+      }
+      composerTargetRef.current = nextTarget
+      setComposerTarget(nextTarget)
+      setReasoningEffort(searchBinding.reasoningEffort ?? 'default')
     } else if (!userSelectedTargetRef.current || !isCurEnabled) {
       const fallback = pickFallbackTarget()
       setComposerTarget(fallback)
@@ -1430,7 +1644,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           case 'run-start':
             setErrorBanner(null)
             setPendingUserMessage(null)
-            setDraft({
+            flushDraftImmediate({
               runId: ev.runId,
               sessionId: ev.sessionId,
               runtimeId: ev.runtimeId,
@@ -1440,42 +1654,63 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             break
           case 'text-delta':
           case 'reasoning-delta':
-          case 'tool-call':
-          case 'tool-progress':
-          case 'tool-result':
-            setDraft((cur) => {
-              if (cur && cur.runId === ev.runId) {
-                return { ...cur, blocks: applyAgentEventToBlocks(cur.blocks, ev) }
+          case 'tool-progress': {
+            const cur = pendingDraftRef.current
+            let nextDraft: StreamingDraft | null = cur
+            if (cur && cur.runId === ev.runId) {
+              nextDraft = { ...cur, blocks: applyAgentEventToBlocks(cur.blocks, ev) }
+            } else if (ev.type === 'text-delta' || ev.type === 'reasoning-delta') {
+              nextDraft = {
+                runId: ev.runId,
+                sessionId: ev.sessionId,
+                runtimeId:
+                  composerTargetRef.current.providerKind === 'acp'
+                    ? composerTargetRef.current.providerId
+                    : 'builtin',
+                startedAt: ev.ts,
+                blocks: applyAgentEventToBlocks([], ev),
               }
-              if (ev.type === 'text-delta' || ev.type === 'reasoning-delta' || ev.type === 'tool-call') {
-                return {
-                  runId: ev.runId,
-                  sessionId: ev.sessionId,
-                  runtimeId:
-                    composerTargetRef.current.providerKind === 'acp'
-                      ? composerTargetRef.current.providerId
-                      : 'builtin',
-                  startedAt: ev.ts,
-                  blocks: applyAgentEventToBlocks([], ev),
-                }
-              }
-              return cur
-            })
+            }
+            if (nextDraft !== cur) {
+              scheduleStreamingDraftCommit(nextDraft)
+            }
             break
+          }
+          case 'tool-call':
+          case 'tool-result': {
+            const cur = pendingDraftRef.current
+            let nextDraft: StreamingDraft | null = cur
+            if (cur && cur.runId === ev.runId) {
+              nextDraft = { ...cur, blocks: applyAgentEventToBlocks(cur.blocks, ev) }
+            } else if (ev.type === 'tool-call') {
+              nextDraft = {
+                runId: ev.runId,
+                sessionId: ev.sessionId,
+                runtimeId:
+                  composerTargetRef.current.providerKind === 'acp'
+                    ? composerTargetRef.current.providerId
+                    : 'builtin',
+                startedAt: ev.ts,
+                blocks: applyAgentEventToBlocks([], ev),
+              }
+            }
+            flushDraftImmediate(nextDraft)
+            break
+          }
           case 'run-done':
-            setDraft(null)
+            flushDraftImmediate(null)
             void loadSession(ev.sessionId)
             void refreshSessions()
             break
           case 'run-error':
-            setDraft(null)
+            flushDraftImmediate(null)
             setPendingUserMessage(null)
             setErrorBanner({ message: ev.error, fallbackRuntimeId: ev.fallbackRuntimeId })
             void loadSession(ev.sessionId)
             void refreshSessions()
             break
           case 'run-cancelled':
-            setDraft(null)
+            flushDraftImmediate(null)
             void loadSession(ev.sessionId)
             void refreshSessions()
             break
@@ -1590,8 +1825,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               return
             }
             loadSessionSeqRef.current += 1
+            userChangedTargetForSessionRef.current = false
             draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
-            setDraft(null)
+            flushDraftImmediate(null)
             setPendingUserMessage(null)
             setQueuedMessages([])
             setMemoryBannerOpen(false)
@@ -1599,6 +1835,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             activeSessionRef.current = created
             setActiveSessionId(created.id)
             setActiveSession(created)
+            void loadSession(created.id)
             await Promise.all([refreshSessions(), refreshRouters()])
             showNotice(
               l(
@@ -1636,7 +1873,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             loadSessionSeqRef.current += 1
             userChangedTargetForSessionRef.current = false
             draftTextBySessionRef.current.delete(prevSession.id)
-            setDraft(null)
+            flushDraftImmediate(null)
             setPendingUserMessage(null)
             setQueuedMessages([])
             setErrorBanner(null)
@@ -1699,7 +1936,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             }
             loadSessionSeqRef.current += 1
             draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
-            setDraft(null)
+            flushDraftImmediate(null)
             setPendingUserMessage(null)
             setQueuedMessages([])
             activeSessionIdRef.current = created.id
@@ -1973,11 +2210,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
       const isExistingRouterSession =
         Boolean(targetSessionId) && activeSessionRef.current?.sessionKind === 'router'
-      if (useSearchRole) {
-        payload.role = 'search'
-      } else if (opts?.runtimeId) {
+      const useExplicitRouterTarget =
+        isExistingRouterSession &&
+        shouldSendExplicitComposerTargetForSession({
+          session: activeSessionRef.current,
+          userChangedTarget: userChangedTargetForSessionRef.current,
+        })
+      if (opts?.runtimeId) {
         payload.runtimeId = opts.runtimeId
-      } else if (isExistingRouterSession && !userChangedTargetForSessionRef.current) {
+      } else if (useExplicitRouterTarget) {
+        if (target.providerKind === 'acp') {
+          payload.runtimeId = target.providerId
+          payload.model = target.modelId || 'default'
+          if (acpModeIdRef.current) payload.modeId = acpModeIdRef.current
+        } else {
+          payload.runtimeId = 'builtin'
+          payload.providerId = target.providerId
+          if (target.modelId) payload.model = target.modelId
+        }
+      } else if (useSearchRole) {
+        payload.role = 'search'
+      } else if (isExistingRouterSession) {
         if (target.providerKind === 'acp' && acpModeIdRef.current) {
           payload.modeId = acpModeIdRef.current
         }
@@ -1991,7 +2244,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         if (target.modelId) payload.model = target.modelId
       }
 
-      userChangedTargetForSessionRef.current = false
+      const changeSeqAtSend = composerTargetChangeSeqRef.current
       try {
         const res = await rpc.invoke<{
           sessionId: string
@@ -1999,6 +2252,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           runtimeId: string
           queued?: boolean
         }>('agent.sendMessage', payload)
+        if (composerTargetChangeSeqRef.current === changeSeqAtSend) {
+          userChangedTargetForSessionRef.current = false
+        }
         if (res?.queued && !shouldQueue) {
           pendingUserMessageRef.current = null
           setPendingUserMessage(null)
@@ -2209,6 +2465,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         next.providerKind === 'acp'
           ? (acpModeIdRef.current || nextMode || undefined)
           : undefined
+      if (persistRouterSessionTarget(next, { modeId: effectiveMode })) {
+        return
+      }
+      composerTargetChangeSeqRef.current += 1
       persistComposerSelection({
         providerKind: next.providerKind,
         providerId: next.providerId,
@@ -2225,7 +2485,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         void rpc.invoke('llm.setActiveProvider', next.providerId).then(() => refreshMeta())
       }
     },
-    [rpc, providers, refreshMeta, persistComposerSelection]
+    [rpc, providers, refreshMeta, persistComposerSelection, persistRouterSessionTarget]
   )
 
   const handleModelsLoaded = useCallback(
@@ -2860,7 +3120,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (picked?.sessionKind !== 'router') {
         userOverrodeSearchRoleRef.current = true
       }
-      setDraft(null)
+      flushDraftImmediate(null)
       setPendingUserMessage(null)
       setQueuedMessages([])
       setErrorBanner(null)
@@ -2869,7 +3129,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         requestAnimationFrame(() => textareaRef.current?.focus())
       }
     },
-    [loadSession]
+    [loadSession, flushDraftImmediate]
   )
 
   const cancelSessionSwitcher = useCallback(() => {
@@ -3157,7 +3417,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (created) {
       userChangedTargetForSessionRef.current = false
       switchDraftForSession(created.id)
-      setDraft(null)
+      flushDraftImmediate(null)
       setPendingUserMessage(null)
       setQueuedMessages([])
       setErrorBanner(null)
@@ -3195,7 +3455,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (activeWasInGroup) {
         setPendingUserMessage(null)
         setQueuedMessages([])
-        setDraft(null)
+        flushDraftImmediate(null)
         const fallback =
           rest.find((s) => !s.archived && !s.tabArchived && s.sessionKind !== 'router') ??
           rest.find((s) => !s.archived && !s.tabArchived)
@@ -3211,7 +3471,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
       showNotice(l('已归档「{title}」', 'Archived "{title}"', { title: archived.groupTitle ?? archived.title }))
     },
-    [rpc, refreshSessions, loadSession, showNotice, l]
+    [rpc, refreshSessions, loadSession, flushDraftImmediate, showNotice, l]
   )
 
   const handleAddAgentToTab = useCallback(
@@ -3388,7 +3648,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
         loadSessionSeqRef.current += 1
         userChangedTargetForSessionRef.current = false
-        setDraft(null)
+        flushDraftImmediate(null)
         setPendingUserMessage(null)
         setQueuedMessages([])
         setErrorBanner(null)
@@ -3396,6 +3656,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         activeSessionRef.current = restored
         setActiveSessionId(restored.id)
         setActiveSession(restored)
+        void loadSession(restored.id)
         await Promise.all([refreshSessions(), refreshRouters()])
         showNotice(
           l(
@@ -3415,7 +3676,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
       requestAnimationFrame(() => textareaRef.current?.focus())
     },
-    [rpc, refreshSessions, refreshRouters, loadSession, showNotice, l]
+    [rpc, refreshSessions, refreshRouters, loadSession, flushDraftImmediate, showNotice, l]
   )
 
   const handleResetPrimarySearchRouter = useCallback(async () => {
@@ -3460,7 +3721,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     loadSessionSeqRef.current += 1
     userChangedTargetForSessionRef.current = false
     draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
-    setDraft(null)
+    flushDraftImmediate(null)
     setPendingUserMessage(null)
     setQueuedMessages([])
     setErrorBanner(null)
@@ -3469,6 +3730,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     activeSessionRef.current = created
     setActiveSessionId(created.id)
     setActiveSession(created)
+    void loadSession(created.id)
     await Promise.all([refreshSessions(), refreshRouters()])
     showNotice(
       l(
@@ -3478,7 +3740,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       )
     )
     requestAnimationFrame(() => textareaRef.current?.focus())
-  }, [rpc, refreshSessions, refreshRouters, showNotice, l])
+  }, [rpc, loadSession, flushDraftImmediate, refreshSessions, refreshRouters, showNotice, l])
 
   const handleApproval = async (approvalId: string, decision: AgentApprovalDecision) => {
     setPendingApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId))
@@ -3969,10 +4231,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             errorBanner={errorBanner}
             onDismissError={() => setErrorBanner(null)}
             onFallbackToBuiltin={() => {
-              userOverrodeSearchRoleRef.current = true
-              userSelectedTargetRef.current = true
-              userChangedTargetForSessionRef.current = true
-              setComposerTarget({
+              handleComposerTargetChange({
                 providerKind: 'llm',
                 providerId: activeProviderId,
                 modelId: activeProviderModel,
@@ -4529,14 +4788,26 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   setFileMentionDismissed(false)
                 }}
                 onSelect={(e) => {
-                  setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
+                  const val = e.currentTarget.value
+                  if (val.includes('@') || val.trimStart().startsWith('/')) {
+                    const nextPos = e.currentTarget.selectionStart ?? val.length
+                    setCursorPos((prev) => (prev === nextPos ? prev : nextPos))
+                  }
                 }}
                 onClick={(e) => {
-                  setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
+                  const val = e.currentTarget.value
+                  if (val.includes('@') || val.trimStart().startsWith('/')) {
+                    const nextPos = e.currentTarget.selectionStart ?? val.length
+                    setCursorPos((prev) => (prev === nextPos ? prev : nextPos))
+                  }
                 }}
                 onKeyUp={(e) => {
                   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
-                    setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)
+                    const val = e.currentTarget.value
+                    if (val.includes('@') || val.trimStart().startsWith('/')) {
+                      const nextPos = e.currentTarget.selectionStart ?? val.length
+                      setCursorPos((prev) => (prev === nextPos ? prev : nextPos))
+                    }
                   }
                 }}
                 onPaste={(e) => {
@@ -4822,6 +5093,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                   reasoningEffortRef.current = opt.id
                                   setReasoningEffort(opt.id)
                                   userChangedTargetForSessionRef.current = true
+                                  if (activeSessionRef.current?.sessionKind === 'router') {
+                                    userOverrodeSearchRoleRef.current = true
+                                    persistRouterSessionTarget(composerTargetRef.current, {
+                                      reasoningEffort: opt.id,
+                                      explicitReasoningChange: true,
+                                    })
+                                    return
+                                  }
+                                  composerTargetChangeSeqRef.current += 1
                                   const searchBinding = isSearchRoleSession()
                                     ? agentConfig?.agents?.searchAgent
                                     : undefined

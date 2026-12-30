@@ -1,4 +1,6 @@
 export * from './types'
+export * from './services/asar-path'
+export * from './services/explorer-preview'
 export * from './services/ipc-gateway'
 export * from './services/config-patch'
 export * from './services/protocol'

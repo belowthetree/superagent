@@ -37,6 +37,9 @@ const bridge: DeskHostBridge = {
   setOverlayInteractive(interactive: boolean): Promise<void> {
     return ipcRenderer.invoke('overlay:set-interactive', interactive)
   },
+  setSubscribedEvents(events: string[]): void {
+    ipcRenderer.send('cordis:set-subs', events)
+  },
 }
 
 contextBridge.exposeInMainWorld('deskHost', bridge)

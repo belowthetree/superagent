@@ -383,6 +383,7 @@ export class PluginProtocolService extends Service {
 
   private readonly ownerCtx: Context
   private readonly virtualAssets = new Map<string, Map<string, VirtualAsset>>()
+  private readonly sharedRuntimeCache = new Map<string, { body: Uint8Array; mimeType: string }>()
   private readonly sharedRuntimeDir: string
   private readonly dynamicPluginsDir: string
   private readonly encoder = new TextEncoder()
@@ -396,25 +397,31 @@ export class PluginProtocolService extends Service {
     if (electronProtocol) {
       electronProtocol.handle('plugin', async (request) => {
         const resolved = await this.resolveRequest(request.url)
-        return new Response(Buffer.from(resolved.body), {
+        const zeroCopyBuf = Buffer.from(
+          resolved.body.buffer,
+          resolved.body.byteOffset,
+          resolved.body.byteLength
+        )
+        return new Response(zeroCopyBuf, {
           status: resolved.status,
           headers: resolved.headers,
         })
       })
       ctx.effect(() => () => {
         electronProtocol.unhandle?.('plugin')
+        this.sharedRuntimeCache.clear()
       }, 'protocol:plugin-handle')
     }
   }
 
-  private makeHeaders(mimeType: string): Record<string, string> {
+  private makeHeaders(mimeType: string, immutable = false): Record<string, string> {
     return {
       'Content-Type': mimeType,
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, OPTIONS',
       'Access-Control-Allow-Headers': '*',
       'Content-Security-Policy': BASE_CSP,
-      'Cache-Control': 'no-store',
+      'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-store',
     }
   }
 
@@ -646,8 +653,18 @@ export class PluginProtocolService extends Service {
       }
     }
 
-    // 1) 共享运行时模块（plugin://shared-runtime/*）
+    const hasVersionNonce = parsed.searchParams.has('v') && parsed.searchParams.get('v') !== ''
+
+    // 1) 共享运行时模块（plugin://shared-runtime/*）：内存常驻缓存 + immutable 头以启用 V8 字节码缓存
     if (host === 'shared-runtime') {
+      const cached = this.sharedRuntimeCache.get(relPath)
+      if (cached) {
+        return {
+          status: 200,
+          headers: this.makeHeaders(cached.mimeType, true),
+          body: cached.body,
+        }
+      }
       const root = path.resolve(this.sharedRuntimeDir)
       const target = path.resolve(root, relPath)
       if (!target.startsWith(root + path.sep)) {
@@ -657,13 +674,21 @@ export class PluginProtocolService extends Service {
           body: this.toBytes('Forbidden'),
         }
       }
-      if (fs.existsSync(target) && fs.statSync(target).isFile()) {
-        const bytes = await fsp.readFile(target)
-        return {
-          status: 200,
-          headers: this.makeHeaders(guessMime(target)),
-          body: new Uint8Array(bytes),
+      try {
+        const st = await fsp.stat(target)
+        if (st.isFile()) {
+          const bytes = await fsp.readFile(target)
+          const body = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          const mimeType = guessMime(target)
+          this.sharedRuntimeCache.set(relPath, { body, mimeType })
+          return {
+            status: 200,
+            headers: this.makeHeaders(mimeType, true),
+            body,
+          }
         }
+      } catch {
+        // 文件不存在则向下走 404
       }
       return {
         status: 404,
@@ -680,14 +705,18 @@ export class PluginProtocolService extends Service {
       }
     }
 
-    // 2) 内存优先查找
+    // 2) 内存优先查找（带 ?v= 版本号的资源启用 immutable 缓存）
     const virtualBucket = this.virtualAssets.get(host)
     if (virtualBucket?.has(relPath)) {
       const asset = virtualBucket.get(relPath)!
+      const body = this.toBytes(asset.data)
+      if (typeof asset.data === 'string') {
+        asset.data = body
+      }
       return {
         status: 200,
-        headers: this.makeHeaders(asset.mimeType),
-        body: this.toBytes(asset.data),
+        headers: this.makeHeaders(asset.mimeType, hasVersionNonce),
+        body,
       }
     }
 
@@ -701,13 +730,18 @@ export class PluginProtocolService extends Service {
         body: this.toBytes('Forbidden'),
       }
     }
-    if (fs.existsSync(diskTarget) && fs.statSync(diskTarget).isFile()) {
-      const bytes = await fsp.readFile(diskTarget)
-      return {
-        status: 200,
-        headers: this.makeHeaders(guessMime(diskTarget)),
-        body: new Uint8Array(bytes),
+    try {
+      const st = await fsp.stat(diskTarget)
+      if (st.isFile()) {
+        const bytes = await fsp.readFile(diskTarget)
+        return {
+          status: 200,
+          headers: this.makeHeaders(guessMime(diskTarget), hasVersionNonce),
+          body: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        }
       }
+    } catch {
+      // 文件不存在则尝试 index.html 兜底
     }
 
     // 当插件存在于磁盘（含有 bundle.js）时，动态生成 index.html 兜底

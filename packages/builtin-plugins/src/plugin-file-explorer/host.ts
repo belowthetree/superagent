@@ -23,7 +23,7 @@ const PLUGIN_ID = 'plugin-file-explorer'
 const DIR_CACHE_MAX = 64
 const DIR_CACHE_TTL_MS = 5_000
 const MAX_DIR_ENTRIES = 1_500
-const STAT_CONCURRENCY = 24
+const STAT_CONCURRENCY = 4
 const TEXT_PREVIEW_BYTES = 64 * 1024
 const BINARY_SNIFF_BYTES = 4 * 1024
 const MAX_UNKNOWN_TEXT_SIZE = 512 * 1024
@@ -163,6 +163,21 @@ export class FileExplorerService extends Service {
     this.ownerCtx = ctx
     this.state.config = normalizeExplorerConfig(initialConfig)
     this.registerRpcs()
+    void this.hydrateRememberedDir(Boolean(initialConfig?.lastDirPath))
+  }
+
+  private async hydrateRememberedDir(hasExplicitInitialDir: boolean): Promise<void> {
+    try {
+      const saved = await this.ownerCtx.configPatch.storageGet(PLUGIN_ID, 'lastDirPath')
+      if (typeof saved !== 'string' || !saved.trim()) return
+      const norm = normalizeFsPath(saved)
+      if (!norm) return
+      if (!hasExplicitInitialDir || !this.state.config.lastDirPath) {
+        this.state.config = { ...this.state.config, lastDirPath: norm }
+      }
+    } catch {
+      // 忽略首次读取异常
+    }
   }
 
   private registerRpcs(): void {
@@ -176,6 +191,7 @@ export class FileExplorerService extends Service {
       return { ok: true }
     })
     gw.expose('explorer.getState', (opts?: { consumePending?: boolean }) => this.getState(opts))
+    gw.expose('explorer.rememberDir', (dirPath: string) => this.rememberDir(dirPath))
     gw.expose('explorer.updateConfig', (partial: Partial<ExplorerConfig>) =>
       this.updateConfig(partial)
     )
@@ -203,7 +219,7 @@ export class FileExplorerService extends Service {
     if (targetPath && typeof targetPath === 'string') {
       const norm = normalizeFsPath(targetPath)
       if (norm) {
-        void this.rememberLastDir(norm)
+        void this.rememberDir(norm)
       }
     }
     return this.ownerCtx.hostDeps.openExplorerDeck?.(targetPath, displayId) ?? false
@@ -231,7 +247,7 @@ export class FileExplorerService extends Service {
     return base
   }
 
-  private async rememberLastDir(dirPath: string): Promise<void> {
+  async rememberDir(dirPath: string): Promise<void> {
     if (!dirPath) return
     let resolved = normalizeFsPath(dirPath)
     try {
@@ -244,6 +260,9 @@ export class FileExplorerService extends Service {
     }
     if (!resolved || resolved === this.state.config.lastDirPath) return
     this.state.config = { ...this.state.config, lastDirPath: resolved }
+    await this.ownerCtx.configPatch
+      .storageSet(PLUGIN_ID, 'lastDirPath', resolved)
+      .catch(() => undefined)
   }
 
   async updateConfig(partial: Partial<ExplorerConfig>): Promise<ExplorerConfig> {
@@ -274,14 +293,18 @@ export class FileExplorerService extends Service {
       { id: 'pictures', label: '图片', path: path.join(home, 'Pictures'), iconKind: 'pictures' },
       { id: 'home', label: '主目录', path: home, iconKind: 'home' },
     ]
-    const quickPlaces = candidatePlaces.filter((qp) => {
-      try {
-        return fs.existsSync(qp.path)
-      } catch {
-        return false
-      }
-    })
-    const drives = await this.ownerCtx.osBridge.listLogicalDrives()
+    const [accessResults, drives] = await Promise.all([
+      Promise.all(
+        candidatePlaces.map((qp) =>
+          fsp
+            .access(qp.path)
+            .then(() => true)
+            .catch(() => false)
+        )
+      ),
+      this.ownerCtx.osBridge.listLogicalDrives(),
+    ])
+    const quickPlaces = candidatePlaces.filter((_, idx) => accessResults[idx])
     return {
       quickPlaces: quickPlaces.map((qp) => ({ ...qp, path: normalizeFsPath(qp.path) })),
       drives,
@@ -379,6 +402,7 @@ export class FileExplorerService extends Service {
 
     const entries: ExplorerEntry[] = new Array(slice.length)
     let cursor = 0
+    let sawSymlink = false
     const workerCount = Math.min(STAT_CONCURRENCY, slice.length)
     const workers: Promise<void>[] = []
     for (let w = 0; w < workerCount; w++) {
@@ -390,6 +414,7 @@ export class FileExplorerService extends Service {
             const d = slice[idx]
             const fullPath = normalizeFsPath(path.join(normPath, d.name))
             const isSymlink = d.isSymbolicLink()
+            if (isSymlink) sawSymlink = true
             let isDir = d.isDirectory()
             let size = 0
             let mtimeMs = 0
@@ -417,10 +442,13 @@ export class FileExplorerService extends Service {
     }
     await Promise.all(workers)
 
-    entries.sort((a, b) => {
-      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
-      return collator.compare(a.name, b.name)
-    })
+    // 仅当存在符号链接（目标可能是目录导致 isDir 改变）时才需二次排序
+    if (sawSymlink) {
+      entries.sort((a, b) => {
+        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+        return collator.compare(a.name, b.name)
+      })
+    }
 
     const listing: ExplorerDirListing = {
       path: normPath,
@@ -500,6 +528,23 @@ export class FileExplorerService extends Service {
           note: `图片体积超过 8 MB 预览上限，请使用系统默认程序打开`,
         }
       }
+      const registerPreview = this.ownerCtx.hostDeps.registerExplorerPreviewFile
+      if (registerPreview) {
+        try {
+          await fsp.access(normPath, fs.constants.R_OK)
+          const rawUrl = registerPreview(normPath, imageMime)
+          const previewUrl = `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}v=${Math.trunc(st.mtimeMs)}-${st.size}`
+          return {
+            ...baseMeta,
+            kind: 'image',
+            mimeType: imageMime,
+            previewUrl,
+            dataUrl: previewUrl,
+          }
+        } catch (err) {
+          return { ...baseMeta, kind: 'error', error: friendlyFsError(err) }
+        }
+      }
       try {
         const buf = await fsp.readFile(normPath)
         return {
@@ -513,7 +558,7 @@ export class FileExplorerService extends Service {
       }
     }
 
-    // 2. 音视频（仅小文件提供按需播放 dataUrl，大文件降级为档案卡）
+    // 2. 音视频（优先走 sa-preview:// 原生流式协议避免 Base64 膨胀；单测环境回退 dataUrl）
     const audioMime = AUDIO_MIME[ext]
     if (audioMime) {
       if (st.size > MAX_MEDIA_BYTES) {
@@ -524,6 +569,23 @@ export class FileExplorerService extends Service {
           mimeType: audioMime,
           iconDataUrl,
           note: '音频体积超过 12 MB 预览上限，请使用系统播放器打开',
+        }
+      }
+      const registerPreview = this.ownerCtx.hostDeps.registerExplorerPreviewFile
+      if (registerPreview) {
+        try {
+          await fsp.access(normPath, fs.constants.R_OK)
+          const rawUrl = registerPreview(normPath, audioMime)
+          const previewUrl = `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}v=${Math.trunc(st.mtimeMs)}-${st.size}`
+          return {
+            ...baseMeta,
+            kind: 'audio',
+            mimeType: audioMime,
+            previewUrl,
+            dataUrl: previewUrl,
+          }
+        } catch (err) {
+          return { ...baseMeta, kind: 'error', error: friendlyFsError(err) }
         }
       }
       try {
@@ -549,6 +611,23 @@ export class FileExplorerService extends Service {
           mimeType: videoMime,
           iconDataUrl,
           note: '视频体积超过 12 MB 预览上限，请使用系统播放器打开',
+        }
+      }
+      const registerPreview = this.ownerCtx.hostDeps.registerExplorerPreviewFile
+      if (registerPreview) {
+        try {
+          await fsp.access(normPath, fs.constants.R_OK)
+          const rawUrl = registerPreview(normPath, videoMime)
+          const previewUrl = `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}v=${Math.trunc(st.mtimeMs)}-${st.size}`
+          return {
+            ...baseMeta,
+            kind: 'video',
+            mimeType: videoMime,
+            previewUrl,
+            dataUrl: previewUrl,
+          }
+        } catch (err) {
+          return { ...baseMeta, kind: 'error', error: friendlyFsError(err) }
         }
       }
       try {
@@ -647,7 +726,11 @@ export class FileExplorerService extends Service {
     const target = normalizeFsPath(path.join(parent, newName))
     if (target === normOld) return { ok: true, path: target }
     try {
-      if (fs.existsSync(target) && target.toLowerCase() !== normOld.toLowerCase()) {
+      const targetExists = await fsp
+        .access(target)
+        .then(() => true)
+        .catch(() => false)
+      if (targetExists && target.toLowerCase() !== normOld.toLowerCase()) {
         return { ok: false, error: '同目录下已存在同名项' }
       }
       await fsp.rename(normOld, target)

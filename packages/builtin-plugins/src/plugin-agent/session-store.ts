@@ -20,6 +20,7 @@ import {
   type AgentImageAttachment,
   type AgentImageMimeType,
   type AgentMemoryEntry,
+  type AgentMessageBlock,
   type AgentResolvedImageAttachment,
   type AgentSessionAttachment,
   type AgentSessionDetail,
@@ -27,6 +28,7 @@ import {
   type AgentSessionMemorySnapshot,
   type AgentSessionMessage,
   type AgentSessionMeta,
+  type AgentToolCallRecord,
   type AgentWorkspace,
   type ArchiveAgentTabResult,
   type CreateSessionGroupOptions,
@@ -37,6 +39,7 @@ import {
   type ReplaceAgentTabResult,
   type RestoreAgentTabResult,
 } from '@superagent/shared'
+import { buildToolCallDetail } from './tool-detail-parser'
 
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
 const ATTACHMENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
@@ -428,6 +431,157 @@ export function toLlmMessages(
  * 面向智体多会话（`userdata/agent/sessions/`）、自动上下文压缩检查点（保留原始历史）
  * 与透明长期记忆（`userdata/agent/memory.json`）的原子化文件持久化存储。
  */
+const SESSION_CACHE_LRU_MAX = 48
+
+function canRebuildToolDetail(tc: AgentToolCallRecord): boolean {
+  return tc.source === 'builtin' || tc.source === 'mcp'
+}
+
+/**
+ * 落盘瘦身视图：消除单条工具调用在 `msg.toolCalls`、`msg.blocks[].toolCall` 与 `role: 'tool'`
+ * 消息之间 3～5 倍的重复 `result` / `detail` 字段，不修改内存对象引用。
+ */
+function serializeSessionForDisk(detail: AgentSessionDetail): string {
+  const toolContentByCallId = new Map<string, string>()
+  for (const m of detail.messages) {
+    if (m.role === 'tool' && m.toolCallId && typeof m.content === 'string') {
+      toolContentByCallId.set(m.toolCallId, m.content)
+    }
+  }
+
+  let anyChanged = false
+  const slimMessages = detail.messages.map((msg) => {
+    if (msg.role !== 'assistant' || (!msg.toolCalls?.length && !msg.blocks?.length)) {
+      return msg
+    }
+    const blockToolIds = new Set<string>()
+    let slimBlocks: AgentMessageBlock[] | undefined = msg.blocks
+    if (msg.blocks && msg.blocks.length > 0) {
+      let blocksChanged = false
+      const nextBlocks = msg.blocks.map((blk) => {
+        if (blk.kind !== 'tool-call') return blk
+        const tc = blk.toolCall
+        blockToolIds.add(tc.id)
+        const omitDetail = tc.detail !== undefined && canRebuildToolDetail(tc)
+        const omitResult =
+          tc.status === 'ok' &&
+          typeof tc.result === 'string' &&
+          toolContentByCallId.get(tc.id) === tc.result
+        if (!omitDetail && !omitResult) return blk
+        blocksChanged = true
+        const slimTc: AgentToolCallRecord = { ...tc }
+        if (omitDetail) delete slimTc.detail
+        if (omitResult) delete slimTc.result
+        return { ...blk, toolCall: slimTc }
+      })
+      if (blocksChanged) {
+        slimBlocks = nextBlocks
+      }
+    }
+
+    let slimToolCalls: AgentToolCallRecord[] | undefined = msg.toolCalls
+    if (msg.toolCalls && msg.toolCalls.length > 0) {
+      let tcChanged = false
+      const nextCalls = msg.toolCalls.map((tc) => {
+        const inBlocks = blockToolIds.has(tc.id)
+        const omitDetail = tc.detail !== undefined && (inBlocks || canRebuildToolDetail(tc))
+        const omitResult =
+          tc.status === 'ok' &&
+          tc.result !== undefined &&
+          (inBlocks || (typeof tc.result === 'string' && toolContentByCallId.get(tc.id) === tc.result))
+        if (!omitDetail && !omitResult) return tc
+        tcChanged = true
+        const slimTc: AgentToolCallRecord = { ...tc }
+        if (omitDetail) delete slimTc.detail
+        if (omitResult) delete slimTc.result
+        return slimTc
+      })
+      if (tcChanged) {
+        slimToolCalls = nextCalls
+      }
+    }
+
+    if (slimBlocks === msg.blocks && slimToolCalls === msg.toolCalls) {
+      return msg
+    }
+    anyChanged = true
+    return {
+      ...msg,
+      ...(slimToolCalls ? { toolCalls: slimToolCalls } : {}),
+      ...(slimBlocks ? { blocks: slimBlocks } : {}),
+    }
+  })
+
+  return JSON.stringify(anyChanged ? { ...detail, messages: slimMessages } : detail)
+}
+
+/**
+ * 向前兼容还原：同时支持旧版完整冗余 JSON 与新版去重 JSON，在内存中恢复 `result` 与 `detail`。
+ */
+function hydrateSessionFromDisk(detail: AgentSessionDetail): AgentSessionDetail {
+  detail.approvals ??= []
+  if (!Array.isArray(detail.messages) || detail.messages.length === 0) return detail
+
+  const toolContentByCallId = new Map<string, string>()
+  for (const m of detail.messages) {
+    if (m.role === 'tool' && m.toolCallId && typeof m.content === 'string') {
+      toolContentByCallId.set(m.toolCallId, m.content)
+    }
+  }
+
+  for (const msg of detail.messages) {
+    if (msg.role !== 'assistant' || (!msg.toolCalls?.length && !msg.blocks?.length)) continue
+    const blockToolById = new Map<string, AgentToolCallRecord>()
+    if (msg.blocks) {
+      for (const blk of msg.blocks) {
+        if (blk.kind !== 'tool-call') continue
+        const tc = blk.toolCall
+        if (tc.result === undefined && tc.status === 'ok' && toolContentByCallId.has(tc.id)) {
+          tc.result = toolContentByCallId.get(tc.id)
+        }
+        if (tc.detail === undefined && canRebuildToolDetail(tc)) {
+          const rebuilt = buildToolCallDetail({
+            name: tc.name,
+            kind: tc.kind,
+            args: tc.args,
+            result: tc.status === 'ok' ? tc.result : undefined,
+          })
+          if (rebuilt) tc.detail = rebuilt
+        }
+        blockToolById.set(tc.id, tc)
+      }
+    }
+    if (msg.toolCalls) {
+      for (let i = 0; i < msg.toolCalls.length; i += 1) {
+        const tc = msg.toolCalls[i]
+        const fromBlock = blockToolById.get(tc.id)
+        if (fromBlock) {
+          if (tc.result === undefined && fromBlock.result !== undefined) {
+            tc.result = fromBlock.result
+          }
+          if (tc.detail === undefined && fromBlock.detail !== undefined) {
+            tc.detail = fromBlock.detail
+          }
+        } else {
+          if (tc.result === undefined && tc.status === 'ok' && toolContentByCallId.has(tc.id)) {
+            tc.result = toolContentByCallId.get(tc.id)
+          }
+          if (tc.detail === undefined && canRebuildToolDetail(tc)) {
+            const rebuilt = buildToolCallDetail({
+              name: tc.name,
+              kind: tc.kind,
+              args: tc.args,
+              result: tc.status === 'ok' ? tc.result : undefined,
+            })
+            if (rebuilt) tc.detail = rebuilt
+          }
+        }
+      }
+    }
+  }
+  return detail
+}
+
 export class AgentSessionStore {
   readonly agentDir: string
   readonly attachmentsDir: string
@@ -438,6 +592,10 @@ export class AgentSessionStore {
 
   private writeTail: Promise<unknown> = Promise.resolve()
   private onMemoriesChanged: ((entries: AgentMemoryEntry[]) => void) | null = null
+  private indexCache: AgentSessionMeta[] | null = null
+  private workspacesCache: AgentWorkspace[] | null = null
+  private memoriesCache: { mtimeMs: number; size: number; entries: AgentMemoryEntry[] } | null = null
+  private readonly sessionCache = new Map<string, AgentSessionDetail>()
 
   constructor(userdataDir: string) {
     this.agentDir = path.join(userdataDir, 'agent')
@@ -446,6 +604,16 @@ export class AgentSessionStore {
     this.indexPath = path.join(this.sessionsDir, 'index.json')
     this.memoryPath = path.join(this.agentDir, 'memory.json')
     this.workspacesPath = path.join(this.agentDir, 'workspaces.json')
+  }
+
+  private rememberSessionCache(detail: AgentSessionDetail): void {
+    if (this.sessionCache.has(detail.id)) {
+      this.sessionCache.delete(detail.id)
+    } else if (this.sessionCache.size >= SESSION_CACHE_LRU_MAX) {
+      const oldest = this.sessionCache.keys().next().value
+      if (oldest !== undefined) this.sessionCache.delete(oldest)
+    }
+    this.sessionCache.set(detail.id, detail)
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -612,10 +780,15 @@ export class AgentSessionStore {
   }
 
   private async readIndex(): Promise<AgentSessionMeta[]> {
+    if (this.indexCache) {
+      return this.indexCache.map((m) => ({ ...m }))
+    }
     try {
       const raw = await fsp.readFile(this.indexPath, 'utf8')
       const parsed = JSON.parse(raw)
-      return Array.isArray(parsed) ? (parsed as AgentSessionMeta[]) : []
+      const list = Array.isArray(parsed) ? (parsed as AgentSessionMeta[]) : []
+      this.indexCache = list
+      return list.map((m) => ({ ...m }))
     } catch {
       return []
     }
@@ -626,7 +799,8 @@ export class AgentSessionStore {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
       return b.updatedAt - a.updatedAt
     })
-    await writeAtomic(this.indexPath, JSON.stringify(sorted, null, 2))
+    this.indexCache = sorted.map((m) => ({ ...m }))
+    await writeAtomic(this.indexPath, JSON.stringify(sorted))
   }
 
   private extractMeta(detail: AgentSessionDetail): AgentSessionMeta {
@@ -664,6 +838,7 @@ export class AgentSessionStore {
       ...(detail.modelId ? { modelId: detail.modelId } : {}),
       ...(detail.reasoningEffort ? { reasoningEffort: detail.reasoningEffort } : {}),
       ...(detail.modeId ? { modeId: detail.modeId } : {}),
+      ...(detail.routerTargetOverridden ? { routerTargetOverridden: true } : {}),
       ...(detail.tags && detail.tags.length > 0 ? { tags: detail.tags } : {}),
       ...(detail.groupId ? { groupId: detail.groupId } : {}),
       ...(detail.groupTitle !== undefined ? { groupTitle: detail.groupTitle } : {}),
@@ -680,15 +855,37 @@ export class AgentSessionStore {
     }
   }
 
-  private async writeSessionUnlocked(detail: AgentSessionDetail): Promise<void> {
+  private async writeSessionUnlocked(
+    detail: AgentSessionDetail,
+    opts?: { skipIndexIfMetaUnchanged?: boolean }
+  ): Promise<void> {
     const meta = this.extractMeta(detail)
     detail.messageCount = meta.messageCount
     detail.lastPreview = meta.lastPreview
-    await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+    this.rememberSessionCache(detail)
+    await writeAtomic(this.sessionFile(detail.id), serializeSessionForDisk(detail))
     const index = await this.readIndex()
     const pos = index.findIndex((item) => item.id === detail.id)
-    if (pos >= 0) index[pos] = meta
-    else index.push(meta)
+    if (pos >= 0) {
+      const prev = index[pos]
+      if (
+        opts?.skipIndexIfMetaUnchanged &&
+        prev.title === meta.title &&
+        prev.messageCount === meta.messageCount &&
+        prev.lastPreview === meta.lastPreview &&
+        prev.pinned === meta.pinned &&
+        prev.unread === meta.unread &&
+        prev.archived === meta.archived &&
+        prev.tabArchived === meta.tabArchived
+      ) {
+        index[pos] = meta
+        this.indexCache = index
+        return
+      }
+      index[pos] = meta
+    } else {
+      index.push(meta)
+    }
     await this.writeIndex(index)
   }
 
@@ -702,7 +899,8 @@ export class AgentSessionStore {
       const meta = this.extractMeta(detail)
       detail.messageCount = meta.messageCount
       detail.lastPreview = meta.lastPreview
-      await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+      this.rememberSessionCache(detail)
+      await writeAtomic(this.sessionFile(detail.id), serializeSessionForDisk(detail))
       byId.set(detail.id, meta)
     }
     const updatedIndex = index.map((item) => {
@@ -825,14 +1023,26 @@ export class AgentSessionStore {
   }
 
   async getSession(sessionId: string): Promise<AgentSessionDetail | null> {
+    let targetPath: string
     try {
-      const raw = await fsp.readFile(this.sessionFile(sessionId), 'utf8')
+      targetPath = this.sessionFile(sessionId)
+    } catch {
+      return null
+    }
+    const cached = this.sessionCache.get(sessionId)
+    if (cached) {
+      this.rememberSessionCache(cached)
+      return structuredClone(cached)
+    }
+    try {
+      const raw = await fsp.readFile(targetPath, 'utf8')
       const parsed = JSON.parse(raw) as AgentSessionDetail
       if (!parsed || typeof parsed.id !== 'string' || !Array.isArray(parsed.messages)) {
         return null
       }
-      parsed.approvals ??= []
-      return parsed
+      const hydrated = hydrateSessionFromDisk(parsed)
+      this.rememberSessionCache(hydrated)
+      return structuredClone(hydrated)
     } catch {
       return null
     }
@@ -953,7 +1163,7 @@ export class AgentSessionStore {
       }
       detail.messages[idx] = updated
       detail.updatedAt = Date.now()
-      await this.writeSessionUnlocked(detail)
+      await this.writeSessionUnlocked(detail, { skipIndexIfMetaUnchanged: true })
       return updated
     })
   }
@@ -1719,7 +1929,8 @@ export class AgentSessionStore {
       const msg = detail.messages.find((m) => m.id === messageId)
       if (!msg?.seedMeta) return false
       msg.seedMeta = { ...msg.seedMeta, syncedToExternal: true }
-      await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+      this.rememberSessionCache(detail)
+      await writeAtomic(this.sessionFile(detail.id), serializeSessionForDisk(detail))
       return true
     })
   }
@@ -1747,6 +1958,7 @@ export class AgentSessionStore {
       }
       const deleteSet = new Set(idsToDelete)
       for (const id of idsToDelete) {
+        this.sessionCache.delete(id)
         await fsp.rm(this.sessionFile(id), { force: true }).catch(() => undefined)
         await fsp.rm(this.sessionAttachmentsDir(id), { recursive: true, force: true }).catch(() => undefined)
       }
@@ -1805,6 +2017,7 @@ export class AgentSessionStore {
       clearReasoningEffort?: boolean
       modeId?: string
       clearModeId?: boolean
+      routerTargetOverridden?: boolean
     }
   ): Promise<AgentSessionMeta | null> {
     return this.enqueue(async () => {
@@ -1830,6 +2043,11 @@ export class AgentSessionStore {
       } else if (patch.clearModeId) {
         delete detail.modeId
       }
+      if (patch.routerTargetOverridden === true) {
+        detail.routerTargetOverridden = true
+      } else if (patch.routerTargetOverridden === false) {
+        delete detail.routerTargetOverridden
+      }
       await this.writeSessionUnlocked(detail)
       return this.extractMeta(detail)
     })
@@ -1838,10 +2056,15 @@ export class AgentSessionStore {
   // ---- 本地工作区（`userdata/agent/workspaces.json`） ----
 
   private async readWorkspacesUnlocked(): Promise<AgentWorkspace[]> {
+    if (this.workspacesCache) {
+      return this.workspacesCache.map((w) => ({ ...w, ...(w.tags ? { tags: [...w.tags] } : {}) }))
+    }
     try {
       const raw = await fsp.readFile(this.workspacesPath, 'utf8')
       const parsed = JSON.parse(raw)
-      return Array.isArray(parsed) ? (parsed as AgentWorkspace[]) : []
+      const list = Array.isArray(parsed) ? (parsed as AgentWorkspace[]) : []
+      this.workspacesCache = list
+      return list.map((w) => ({ ...w, ...(w.tags ? { tags: [...w.tags] } : {}) }))
     } catch {
       return []
     }
@@ -1854,7 +2077,8 @@ export class AgentSessionStore {
       if (ao !== bo) return ao - bo
       return a.createdAt - b.createdAt
     })
-    await writeAtomic(this.workspacesPath, JSON.stringify(sorted, null, 2))
+    this.workspacesCache = sorted.map((w) => ({ ...w, ...(w.tags ? { tags: [...w.tags] } : {}) }))
+    await writeAtomic(this.workspacesPath, JSON.stringify(sorted))
   }
 
   async listWorkspaces(): Promise<AgentWorkspace[]> {
@@ -1994,12 +2218,14 @@ export class AgentSessionStore {
         }
         indexChanged = true
         if (opts?.deleteSessions) {
+          this.sessionCache.delete(meta.id)
           await fsp.rm(this.sessionFile(meta.id), { force: true }).catch(() => undefined)
         } else {
           const detail = await this.getSession(meta.id)
           if (detail) {
             delete detail.workspaceId
-            await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+            this.rememberSessionCache(detail)
+            await writeAtomic(this.sessionFile(detail.id), serializeSessionForDisk(detail))
             nextIndex.push(this.extractMeta(detail))
           }
         }
@@ -2019,6 +2245,7 @@ export class AgentSessionStore {
         const groupMembers = index.filter((item) => item.groupId === single.groupId)
         const deleteSet = new Set(groupMembers.map((m) => m.id))
         for (const id of deleteSet) {
+          this.sessionCache.delete(id)
           await fsp.rm(this.sessionFile(id), { force: true }).catch(() => undefined)
           await fsp.rm(this.sessionAttachmentsDir(id), { recursive: true, force: true }).catch(() => undefined)
         }
@@ -2028,6 +2255,7 @@ export class AgentSessionStore {
       const file = this.sessionFile(sessionId)
       const next = index.filter((item) => item.id !== sessionId)
       const existed = next.length !== index.length
+      this.sessionCache.delete(sessionId)
       await fsp.rm(file, { force: true }).catch(() => undefined)
       await fsp.rm(this.sessionAttachmentsDir(sessionId), { recursive: true, force: true }).catch(() => undefined)
       await this.writeIndex(next)
@@ -2207,17 +2435,41 @@ export class AgentSessionStore {
 
   private async readMemoriesUnlocked(): Promise<AgentMemoryEntry[]> {
     try {
+      const st = await fsp.stat(this.memoryPath)
+      if (
+        this.memoriesCache &&
+        this.memoriesCache.mtimeMs === st.mtimeMs &&
+        this.memoriesCache.size === st.size
+      ) {
+        return this.memoriesCache.entries.map((m) => ({ ...m, tags: [...m.tags] }))
+      }
       const raw = await fsp.readFile(this.memoryPath, 'utf8')
       const parsed = JSON.parse(raw)
-      return Array.isArray(parsed) ? (parsed as AgentMemoryEntry[]) : []
+      const list = Array.isArray(parsed) ? (parsed as AgentMemoryEntry[]) : []
+      this.memoriesCache = {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        entries: list,
+      }
+      return list.map((m) => ({ ...m, tags: [...m.tags] }))
     } catch {
+      this.memoriesCache = null
       return []
     }
   }
 
   private async writeMemoriesUnlocked(entries: AgentMemoryEntry[]): Promise<AgentMemoryEntry[]> {
     const sorted = [...entries].sort((a, b) => b.updatedAt - a.updatedAt)
-    await writeAtomic(this.memoryPath, JSON.stringify(sorted, null, 2))
+    const serialized = JSON.stringify(sorted)
+    await writeAtomic(this.memoryPath, serialized)
+    const st = await fsp.stat(this.memoryPath).catch(() => null)
+    this.memoriesCache = st
+      ? {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          entries: sorted.map((m) => ({ ...m, tags: [...m.tags] })),
+        }
+      : null
     try {
       this.onMemoriesChanged?.(sorted)
     } catch {
@@ -2469,8 +2721,9 @@ export class AgentSessionStore {
       if (patch.lastDistilledAt !== undefined) {
         detail.lastDistilledAt = patch.lastDistilledAt
       }
-      // 直接写会话文件，不改变 updatedAt 与 index.json 排序
-      await writeAtomic(this.sessionFile(detail.id), JSON.stringify(detail, null, 2))
+      // 直接写会话文件并更新内存缓存，不改变 updatedAt 与 index.json 排序
+      this.rememberSessionCache(detail)
+      await writeAtomic(this.sessionFile(detail.id), serializeSessionForDisk(detail))
       return true
     })
   }

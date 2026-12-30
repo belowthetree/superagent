@@ -108,14 +108,26 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
 
   const collator = useMemo(() => new Intl.Collator(locale), [locale])
 
+  const indexedApps = useMemo(() => {
+    const sorted = [...apps].sort((a, b) => collator.compare(a.name, b.name))
+    return sorted.map((app) => ({
+      app,
+      lowerName: app.name.toLowerCase(),
+      lowerPath: app.path.toLowerCase(),
+    }))
+  }, [apps, collator])
+
   const filteredApps = useMemo(() => {
     const q = query.trim().toLowerCase()
-    const base = [...apps].sort((a, b) => collator.compare(a.name, b.name))
-    if (!q) return base
-    return base.filter(
-      (a) => a.name.toLowerCase().includes(q) || a.path.toLowerCase().includes(q)
-    )
-  }, [apps, query, collator])
+    if (!q) return indexedApps.map((item) => item.app)
+    const out: OsAppInfo[] = []
+    for (const item of indexedApps) {
+      if (item.lowerName.includes(q) || item.lowerPath.includes(q)) {
+        out.push(item.app)
+      }
+    }
+    return out
+  }, [indexedApps, query])
 
   const pageCount = Math.max(1, Math.ceil(filteredApps.length / LAUNCHPAD_APPS_PER_PAGE))
   const safePage = Math.min(page, pageCount - 1)

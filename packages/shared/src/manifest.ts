@@ -1,7 +1,14 @@
-import { z } from 'zod'
+import type { z } from 'zod'
 import type { SupportedLocale } from './i18n'
 import type { ToolRiskLevel } from './agent'
-import { EdgeDockConfigSchema, type EdgeDockConfig } from './edge-dock'
+import type { EdgeDockConfig } from './edge-dock'
+import type {
+  NativeAddonDeclarationSchema,
+  PluginEnginesSchema,
+  PluginRectSchema,
+  PropSchemaFieldSchema,
+  PropsSchema,
+} from './schemas'
 
 export type PluginTier = 0 | 1 | 2
 
@@ -20,20 +27,7 @@ export const SHARED_RUNTIME_EXTERNALS: Record<string, string> = {
   'lucide-react': 'plugin://shared-runtime/lucide-react.js',
 }
 
-export const PluginEnginesSchema = z.object({
-  superagent: z.string().min(1).max(64),
-  sdkProtocol: z.number().int().positive(),
-})
-
 export type PluginEngines = z.infer<typeof PluginEnginesSchema>
-
-export const NativeAddonDeclarationSchema = z.object({
-  kind: z.enum(['sidecar', 'node-addon']),
-  name: z.string().min(1).max(120),
-  platform: z.array(z.enum(['win32', 'darwin', 'linux'])).min(1),
-  arch: z.array(z.enum(['x64', 'arm64'])).min(1),
-  sha256: z.string().regex(/^[a-fA-F0-9]{64}$/, 'nativeAddon sha256 must be 64 hex chars'),
-})
 
 export type NativeAddonDeclaration = z.infer<typeof NativeAddonDeclarationSchema>
 
@@ -97,44 +91,11 @@ export function getPermissionLabel(perm: PluginPermission, locale: SupportedLoca
   return locale === 'en-US' ? PERMISSION_LABELS_EN[perm] ?? perm : PERMISSION_LABELS[perm] ?? perm
 }
 
-export const PropSchemaFieldSchema = z.object({
-  type: z.enum(['string', 'number', 'boolean', 'color', 'select']),
-  default: z.unknown(),
-  label: z.string().min(1),
-  options: z.array(z.string()).optional(),
-  min: z.number().optional(),
-  max: z.number().optional(),
-  step: z.number().optional(),
-  description: z.string().optional(),
-})
-
 export type PropSchemaField = z.infer<typeof PropSchemaFieldSchema>
-
-export const PropsSchema = z.record(z.string(), PropSchemaFieldSchema)
 export type PropsSchemaType = z.infer<typeof PropsSchema>
-
-export const PluginRectSchema = z.object({
-  x: z.number().finite(),
-  y: z.number().finite(),
-  w: z.number().positive(),
-  h: z.number().positive(),
-  minW: z.number().positive().optional(),
-  minH: z.number().positive().optional(),
-  frameless: z.boolean().optional(),
-})
-
 export type PluginRect = z.infer<typeof PluginRectSchema>
 
 export const PLUGIN_ID_REGEX = /^[a-z0-9][a-z0-9._-]{1,63}$/
-
-export const PluginAgentToolDeclarationSchema = z.object({
-  name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, 'Tool name must be alphanumeric with ._-'),
-  description: z.string().min(1).max(400),
-  inputSchema: z.record(z.string(), z.unknown()).default({ type: 'object', properties: {} }),
-  risk: z.enum(['read', 'mutate', 'dangerous']).default('mutate'),
-  visibility: z.enum(['all', 'worker', 'router']).optional(),
-  timeoutMs: z.number().int().positive().max(300000).optional(),
-})
 
 export interface PluginAgentToolDeclaration {
   name: string
@@ -145,21 +106,6 @@ export interface PluginAgentToolDeclaration {
   timeoutMs?: number
 }
 
-export const PluginRouterTriggerEventSchema = z.object({
-  name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, 'Trigger event name must be alphanumeric with ._-'),
-  label: z.string().min(1).max(80),
-  description: z.string().max(300).optional(),
-})
-
-export const PluginRouterTriggerDeclarationSchema = z.object({
-  name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, 'Trigger name must be alphanumeric with ._-'),
-  label: z.string().min(1).max(80),
-  description: z.string().min(1).max(400),
-  events: z.array(PluginRouterTriggerEventSchema).min(1),
-  configSchema: z.record(z.string(), z.unknown()).default({ type: 'object', properties: {} }),
-  payloadSchema: z.record(z.string(), z.unknown()).optional(),
-})
-
 export interface PluginRouterTriggerDeclaration {
   name: string
   label: string
@@ -169,14 +115,6 @@ export interface PluginRouterTriggerDeclaration {
   payloadSchema?: Record<string, unknown>
 }
 
-export const PluginRouterDetailViewDeclarationSchema = z.object({
-  id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/, 'Detail view id must be alphanumeric with ._-'),
-  target: z.enum(['trigger', 'hook', 'workspace', 'router']),
-  providerTypes: z.array(z.string().min(1)).optional(),
-  title: z.string().min(1).max(80),
-  defaultHeightDip: z.number().int().min(120).max(720).optional(),
-})
-
 export interface PluginRouterDetailViewDeclaration {
   id: string
   target: 'trigger' | 'hook' | 'workspace' | 'router'
@@ -184,31 +122,6 @@ export interface PluginRouterDetailViewDeclaration {
   title: string
   defaultHeightDip?: number
 }
-
-export const DeskPluginManifestSchema = z.object({
-  id: z.string().regex(PLUGIN_ID_REGEX, 'Plugin id must match /^[a-z0-9][a-z0-9._-]{1,63}$/'),
-  name: z.string().min(1).max(80),
-  version: z.string().min(1).max(32),
-  description: z.string().max(400).optional(),
-  author: z.string().max(80).optional(),
-  tier: z.union([z.literal(0), z.literal(1), z.literal(2)]),
-  mountMode: z.enum(['canvas-widget', 'edge-dock', 'floating-window', 'overlay', 'headless']),
-  edgeDock: EdgeDockConfigSchema.optional(),
-  defaultRect: PluginRectSchema,
-  permissions: z.array(z.enum(PLUGIN_PERMISSIONS)).default([]),
-  propsSchema: PropsSchema.optional(),
-  hasHostScript: z.boolean().optional(),
-  builtin: z.boolean().optional(),
-  buildMode: z.enum(['source-jit', 'prebuilt-bundle']).optional(),
-  engines: PluginEnginesSchema.optional(),
-  externals: z.array(z.string().min(1)).optional(),
-  bundledDependencies: z.record(z.string(), z.string()).optional(),
-  requires: z.record(z.string(), z.string()).optional(),
-  nativeAddons: z.array(NativeAddonDeclarationSchema).optional(),
-  agentTools: z.array(PluginAgentToolDeclarationSchema).optional(),
-  routerTriggers: z.array(PluginRouterTriggerDeclarationSchema).optional(),
-  routerDetailViews: z.array(PluginRouterDetailViewDeclarationSchema).optional(),
-})
 
 export interface DeskPluginManifest {
   id: string

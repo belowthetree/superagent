@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { X, ShieldCheck, ZapOff, RotateCcw, Trash2, Wand2, RefreshCw, Plug } from 'lucide-react'
 import type { McpServerHealth, ProcessHealthInfo } from '@superagent/shared'
-import { motionClass, useI18n } from '@superagent/builtin-plugins/client'
+import { motionClass, useI18n } from '@superagent/builtin-plugins/client/core'
 import type { HostRpcService } from '../client-kernel'
 
 interface HealthMonitorProps {

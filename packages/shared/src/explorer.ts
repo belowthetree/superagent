@@ -59,6 +59,7 @@ export interface ExplorerPreviewResult {
   mimeType?: string
   language?: string
   content?: string
+  previewUrl?: string
   dataUrl?: string
   truncated?: boolean
   iconDataUrl?: string | null

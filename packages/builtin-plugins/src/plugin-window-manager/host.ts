@@ -57,6 +57,31 @@ function focusBorderEquals(a: FocusBorderState, b: FocusBorderState): boolean {
   return ar.x === br.x && ar.y === br.y && ar.w === br.w && ar.h === br.h
 }
 
+function snapPreviewEquals(a: SnapPreviewState | null, b: SnapPreviewState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.active !== b.active || a.hoveredIndex !== b.hoveredIndex || a.displayId !== b.displayId) {
+    return false
+  }
+  if (!a.active && !b.active) return true
+  if (a.zones.length !== b.zones.length) return false
+  for (let i = 0; i < a.zones.length; i++) {
+    const az = a.zones[i]
+    const bz = b.zones[i]
+    if (
+      az.id !== bz.id ||
+      az.label !== bz.label ||
+      az.rect.x !== bz.rect.x ||
+      az.rect.y !== bz.rect.y ||
+      az.rect.w !== bz.rect.w ||
+      az.rect.h !== bz.rect.h
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 /**
  * 提供 `ctx.wm` 的内置宿主插件：
  * 负责管理 WindowLayoutManager、可插拔布局策略、平铺热键、
@@ -76,7 +101,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
     explorerEnabled: boolean
     currentSnapActive: boolean
     currentSnapDisplayId: string | null
+    lastSnapPreview: SnapPreviewState | null
     externalDragActive: boolean
+    focusBorderWatchRequested: boolean
     focusBorderPollTimer: NodeJS.Timeout | null
     focusBorderSettleTimer: NodeJS.Timeout | null
     attemptedDeckIconPaths: Set<string>
@@ -126,7 +153,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       emitState: (wmState) => {
         ctx.gateway.broadcast('wm:state', wmState)
         this.scheduleFocusBorderSettle(60)
-        this.refreshFocusBorder()
+        this.refreshFocusBorder({ skipIfNoTiling: true })
       },
       emitDeckState: (deckState) => {
         ctx.hostDeps.syncAgentHomeForDeckState?.(deckState)
@@ -136,7 +163,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
         ctx.gateway.broadcast('wm:deck-state', enriched)
         this.scheduleDeckIconHydration()
         this.scheduleFocusBorderSettle(60)
-        this.refreshFocusBorder()
+        this.refreshFocusBorder({ skipIfNoTiling: true })
       },
       emitSnapPreview: (snap) => this.handleSnapPreview(snap),
       pinDesktopToBottom: (displayId?: string) => ctx.hostDeps.pinDesktopToBottom?.(displayId),
@@ -164,7 +191,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
       explorerEnabled: true,
       currentSnapActive: false,
       currentSnapDisplayId: null,
+      lastSnapPreview: null,
       externalDragActive: false,
+      focusBorderWatchRequested: false,
       focusBorderPollTimer: null,
       focusBorderSettleTimer: null,
       attemptedDeckIconPaths: new Set<string>(),
@@ -204,13 +233,16 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.state.explorerEnabled = nextExplorerEnabled
     if (!nextFocusBorder) {
       this.emitFocusBorder({ active: false })
+      this.syncFocusBorderWatch()
     } else {
-      this.refreshFocusBorder()
+      this.syncFocusBorderWatch()
+      this.refreshFocusBorder({ skipIfNoTiling: true })
     }
     if (!nextSnapPreview && this.state.currentSnapActive) {
       const prevDisplayId = this.state.currentSnapDisplayId ?? undefined
       this.state.currentSnapActive = false
       this.state.currentSnapDisplayId = null
+      this.state.lastSnapPreview = null
       deps?.onSnapPreviewVisibility?.(false, prevDisplayId)
       this.ownerCtx.get('gateway')?.broadcast('snap:preview', {
         active: false,
@@ -233,6 +265,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
         const prevDisplayId = this.state.currentSnapDisplayId ?? undefined
         this.state.currentSnapActive = false
         this.state.currentSnapDisplayId = null
+        this.state.lastSnapPreview = null
         this.ownerCtx.hostDeps.onSnapPreviewVisibility?.(false, prevDisplayId)
         this.ownerCtx.gateway.broadcast('snap:preview', {
           active: false,
@@ -260,10 +293,13 @@ export class WindowManagerService extends Service implements WindowManagerServic
       if (prevActive && prevDisplayId && prevDisplayId !== targetDisplayId) {
         deps.onSnapPreviewVisibility?.(false, prevDisplayId)
       }
+      const nextDisplayId = targetDisplayId ?? null
       this.state.currentSnapActive = true
-      this.state.currentSnapDisplayId = targetDisplayId ?? null
+      this.state.currentSnapDisplayId = nextDisplayId
       this.emitFocusBorder({ active: false })
-      deps.onSnapPreviewVisibility?.(true, targetDisplayId)
+      if (!prevActive || prevDisplayId !== nextDisplayId) {
+        deps.onSnapPreviewVisibility?.(true, targetDisplayId)
+      }
     }
 
     const metrics =
@@ -289,6 +325,10 @@ export class WindowManagerService extends Service implements WindowManagerServic
         },
       })),
     }
+    if (snapPreviewEquals(this.state.lastSnapPreview, dipSnap)) {
+      return
+    }
+    this.state.lastSnapPreview = snap.active ? dipSnap : null
     this.ownerCtx.gateway.broadcast('snap:preview', dipSnap)
   }
 
@@ -380,6 +420,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
           return p
         })
         this.syncTilingHotkeys()
+        this.syncFocusBorderWatch()
         this.ownerCtx.hostDeps.refreshTrayMenu?.()
         return this.relayout('per-monitor-mode')
       }
@@ -413,6 +454,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     }
     const st = this.state.layoutManager.setMode(safeMode)
     this.syncTilingHotkeys()
+    this.syncFocusBorderWatch()
     this.ownerCtx.hostDeps.refreshTrayMenu?.()
     if (isPersistedLayoutMode(safeMode)) {
       await this.ownerCtx.configPatch.applyPatch((p) => {
@@ -470,7 +512,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
   ): boolean {
     this.ownerCtx.osBridge.recordWindowRestored(hwnd)
     const ok = this.state.layoutManager.activateWindow(hwnd, opts)
-    this.refreshFocusBorder()
+    this.refreshFocusBorder({ skipIfNoTiling: true })
     this.scheduleFocusBorderSettle(160)
     return ok
   }
@@ -759,7 +801,42 @@ export class WindowManagerService extends Service implements WindowManagerServic
     }
   }
 
-  refreshFocusBorder(): void {
+  private hasAnyTilingDisplay(): boolean {
+    const wm = this.state.layoutManager
+    const managedIds = wm.getManagedDisplayIds()
+    if (managedIds.length > 0) {
+      return managedIds.some((id) => wm.getEffectiveMode(id) === 'tiling')
+    }
+    return wm.getMode() === 'tiling'
+  }
+
+  private syncFocusBorderWatch(): void {
+    const deps = this.ownerCtx.get('hostDeps')
+    const shouldPoll =
+      !this.state.disposed &&
+      this.state.focusBorderWatchRequested &&
+      this.state.focusBorderEnabled &&
+      process.platform === 'win32' &&
+      !deps?.isSmokeTest &&
+      !deps?.isLivenessTest &&
+      !deps?.isPanicActive?.() &&
+      this.hasAnyTilingDisplay()
+    if (!shouldPoll) {
+      if (this.state.focusBorderPollTimer) {
+        clearInterval(this.state.focusBorderPollTimer)
+        this.state.focusBorderPollTimer = null
+      }
+      return
+    }
+    if (!this.state.focusBorderPollTimer) {
+      this.state.focusBorderPollTimer = setInterval(() => {
+        this.refreshFocusBorder({ skipIfNoTiling: true })
+      }, 200)
+      this.state.focusBorderPollTimer.unref?.()
+    }
+  }
+
+  refreshFocusBorder(opts?: { skipIfNoTiling?: boolean }): void {
     if (this.state.disposed) return
     const deps = this.ownerCtx.get('hostDeps')
     if (!deps) return
@@ -773,6 +850,11 @@ export class WindowManagerService extends Service implements WindowManagerServic
       process.platform !== 'win32'
     ) {
       this.emitFocusBorder({ active: false })
+      return
+    }
+    if (opts?.skipIfNoTiling && !this.hasAnyTilingDisplay()) {
+      this.emitFocusBorder({ active: false })
+      this.syncFocusBorderWatch()
       return
     }
     const frame = this.ownerCtx.osBridge.getFocusedWindowFrame()
@@ -866,16 +948,20 @@ export class WindowManagerService extends Service implements WindowManagerServic
   }
 
   scheduleFocusBorderSettle(delayMs = 70): void {
+    if (this.state.disposed || !this.state.focusBorderEnabled || !this.hasAnyTilingDisplay()) {
+      return
+    }
     if (this.state.focusBorderSettleTimer) {
       clearTimeout(this.state.focusBorderSettleTimer)
     }
     this.state.focusBorderSettleTimer = setTimeout(() => {
       this.state.focusBorderSettleTimer = null
-      this.refreshFocusBorder()
+      this.refreshFocusBorder({ skipIfNoTiling: true })
     }, delayMs)
   }
 
   clearFocusBorderWatch(): void {
+    this.state.focusBorderWatchRequested = false
     if (this.state.focusBorderPollTimer) {
       clearInterval(this.state.focusBorderPollTimer)
       this.state.focusBorderPollTimer = null
@@ -899,14 +985,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
     if (process.platform !== 'win32' || deps.isSmokeTest || deps.isLivenessTest || deps.isPanicActive?.()) {
       return
     }
-    if (this.state.focusBorderPollTimer) {
-      clearInterval(this.state.focusBorderPollTimer)
-    }
-    this.state.focusBorderPollTimer = setInterval(() => {
-      this.refreshFocusBorder()
-    }, 200)
-    this.state.focusBorderPollTimer.unref?.()
-    this.refreshFocusBorder()
+    this.state.focusBorderWatchRequested = true
+    this.syncFocusBorderWatch()
+    this.refreshFocusBorder({ skipIfNoTiling: true })
   }
 
   setExternalDragActive(active: boolean): void {

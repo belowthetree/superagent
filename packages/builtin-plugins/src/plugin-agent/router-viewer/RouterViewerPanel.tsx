@@ -185,38 +185,61 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
     }, 2600)
   }, [])
 
+  const overviewInFlightRef = useRef<Promise<void> | null>(null)
+  const detailInFlightRef = useRef<{ routerId: string; promise: Promise<void> } | null>(null)
+
   const loadOverview = useCallback(async () => {
-    try {
-      const ov = await rpc.invoke<RouterViewerOverview>('router.getViewerOverview')
-      if (!ov || !Array.isArray(ov.routers)) return
-      setOverview(ov)
-      setNav((prev) => {
-        if (prev.selectedRouterId && ov.routers.some((r) => r.id === prev.selectedRouterId)) {
-          return prev
-        }
-        return {
-          ...prev,
-          selectedRouterId: ov.routers[0]?.id ?? null,
-        }
-      })
-    } catch {
-      // 忽略瞬时 RPC 异常
-    }
+    if (overviewInFlightRef.current) return overviewInFlightRef.current
+    const task = (async () => {
+      try {
+        const ov = await rpc.invoke<RouterViewerOverview>('router.getViewerOverview')
+        if (!ov || !Array.isArray(ov.routers)) return
+        setOverview(ov)
+        setNav((prev) => {
+          if (prev.selectedRouterId && ov.routers.some((r) => r.id === prev.selectedRouterId)) {
+            return prev
+          }
+          return {
+            ...prev,
+            selectedRouterId: ov.routers[0]?.id ?? null,
+          }
+        })
+      } catch {
+        // 忽略瞬时 RPC 异常
+      }
+    })().finally(() => {
+      if (overviewInFlightRef.current === task) {
+        overviewInFlightRef.current = null
+      }
+    })
+    overviewInFlightRef.current = task
+    return task
   }, [rpc])
 
   const loadDetail = useCallback(
     async (routerId: string) => {
-      setLoading((prev) => (detailRef.current?.router.id === routerId ? prev : true))
-      try {
-        const res = await rpc.invoke<RouterViewerDetail | null>('router.getViewerDetail', routerId)
-        if (res && navRef.current.selectedRouterId === routerId) {
-          setDetail(res)
-        }
-      } catch {
-        // 忽略
-      } finally {
-        setLoading(false)
+      if (detailInFlightRef.current?.routerId === routerId) {
+        return detailInFlightRef.current.promise
       }
+      setLoading((prev) => (detailRef.current?.router.id === routerId ? prev : true))
+      const task = (async () => {
+        try {
+          const res = await rpc.invoke<RouterViewerDetail | null>('router.getViewerDetail', routerId)
+          if (res && navRef.current.selectedRouterId === routerId) {
+            setDetail(res)
+          }
+        } catch {
+          // 忽略
+        } finally {
+          setLoading(false)
+        }
+      })().finally(() => {
+        if (detailInFlightRef.current?.promise === task) {
+          detailInFlightRef.current = null
+        }
+      })
+      detailInFlightRef.current = { routerId, promise: task }
+      return task
     },
     [rpc]
   )
@@ -319,9 +342,31 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
     }
   }, [active, nav.selectedRouterId, rpc])
 
-  // 增量事件订阅
+  // 增量事件订阅（120ms 尾部合并防抖，消除高频广播引发的并发 RPC 风暴）
   useEffect(() => {
     if (!active) return
+    let debounceTimer: number | null = null
+    let pendingOverview = false
+    let pendingDetail = false
+
+    const scheduleRefresh = (opts: { overview?: boolean; detail?: boolean }) => {
+      if (opts.overview) pendingOverview = true
+      if (opts.detail) pendingDetail = true
+      if (debounceTimer !== null) return
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null
+        const needOv = pendingOverview
+        const needDet = pendingDetail
+        pendingOverview = false
+        pendingDetail = false
+        if (needOv) void loadOverview()
+        if (needDet) {
+          const rid = navRef.current.selectedRouterId
+          if (rid) void loadDetail(rid)
+        }
+      }, 120)
+    }
+
     const unsubs = [
       rpc.on<RouterProgressUpdatedEvent>('router:progress-updated', (ev) => {
         if (!ev?.triggerId || !ev.snapshot) return
@@ -333,34 +378,27 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
           nextTriggers[idx] = { ...nextTriggers[idx], snapshot: ev.snapshot }
           return { ...prev, triggers: nextTriggers, ts: ev.ts }
         })
-        void loadOverview()
+        scheduleRefresh({ overview: true })
       }),
       rpc.on<RouterHooksUpdatedEvent>('router:hooks-updated', () => {
-        const rid = navRef.current.selectedRouterId
-        if (rid) void loadDetail(rid)
+        scheduleRefresh({ detail: true })
       }),
       rpc.on<RouterEvent>('router:event', () => {
-        void loadOverview()
-        const rid = navRef.current.selectedRouterId
-        if (rid) void loadDetail(rid)
+        scheduleRefresh({ overview: true, detail: true })
       }),
       rpc.on('router:updated', () => {
-        void loadOverview()
-        const rid = navRef.current.selectedRouterId
-        if (rid) void loadDetail(rid)
+        scheduleRefresh({ overview: true, detail: true })
       }),
       rpc.on<AgentStatusSummary>('agent:status', () => {
-        void loadOverview()
-        const rid = navRef.current.selectedRouterId
-        if (rid) void loadDetail(rid)
+        scheduleRefresh({ overview: true, detail: true })
       }),
       rpc.on('sandbox:plugins-updated', () => {
         setFailedPluginViews({})
-        const rid = navRef.current.selectedRouterId
-        if (rid) void loadDetail(rid)
+        scheduleRefresh({ detail: true })
       }),
     ]
     return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer)
       for (const u of unsubs) u()
     }
   }, [active, rpc, loadOverview, loadDetail])

@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import vm from 'node:vm'
 import { Service, type Context } from '@deepseek-ai/cordis'
+import { resolveUnpackedPath } from './asar-path'
 import {
   DEFAULT_HOST_VERSION,
   DeskPluginManifestSchema,
@@ -235,12 +236,38 @@ export class SandboxHostService extends Service {
     }, 'sandbox-host:ipc')
   }
 
-  private startWatchdog(): void {
-    if (this.watchdogState.timer) clearInterval(this.watchdogState.timer)
+  private hasActiveTier2(): boolean {
+    for (const entry of this.plugins.values()) {
+      const t2 = entry.tier2
+      if (!t2 || entry.state.status === 'circuit-broken') continue
+      const hasView = Boolean(t2.view && !t2.view.webContents.isDestroyed())
+      const hasWorker = Boolean(t2.worker)
+      if (hasView || hasWorker) return true
+    }
+    return false
+  }
+
+  private syncWatchdog(): void {
+    if (!this.hasActiveTier2()) {
+      if (this.watchdogState.timer) {
+        clearInterval(this.watchdogState.timer)
+        this.watchdogState.timer = null
+      }
+      return
+    }
+    if (this.watchdogState.timer) return
     this.watchdogState.timer = setInterval(() => {
+      if (!this.hasActiveTier2()) {
+        this.syncWatchdog()
+        return
+      }
       this.tickWatchdog()
     }, 1000)
     this.watchdogState.timer.unref?.()
+  }
+
+  private startWatchdog(): void {
+    this.syncWatchdog()
   }
 
   tickWatchdog(): void {
@@ -916,8 +943,9 @@ export class SandboxHostService extends Service {
     const workerFormat: 'cjs' | 'script' = entry.hostCjs ? 'cjs' : 'script'
     if (workerCode && !t2.worker && this.electronDeps.utilityProcess && this.ownerCtx.hostDeps.tier2WorkerPath) {
       try {
-        const workerDir = path.dirname(this.ownerCtx.hostDeps.tier2WorkerPath)
-        const worker = this.electronDeps.utilityProcess.fork(this.ownerCtx.hostDeps.tier2WorkerPath, [], {
+        const resolvedWorkerPath = resolveUnpackedPath(this.ownerCtx.hostDeps.tier2WorkerPath)
+        const workerDir = path.dirname(resolvedWorkerPath)
+        const worker = this.electronDeps.utilityProcess.fork(resolvedWorkerPath, [], {
           serviceName: `superagent-plugin-${pluginId}`,
           execArgv: ['--permission', `--allow-fs-read=${workerDir}`],
         })
@@ -977,7 +1005,11 @@ export class SandboxHostService extends Service {
           }
         )
         worker.on('exit', (code) => {
-          if (t2.worker === worker) t2.worker = null
+          if (t2.worker === worker) {
+            t2.worker = null
+            entry.state.workerPid = undefined
+          }
+          this.syncWatchdog()
           if (entry.state.status === 'active' && code !== 0) {
             this.circuitBreak(pluginId, `Tier 2 后端子进程异常退出 (exit ${code})`)
           }
@@ -987,6 +1019,7 @@ export class SandboxHostService extends Service {
       }
     }
 
+    this.syncWatchdog()
     this.setTier2Bounds(pluginId, bounds, visible)
     return true
   }
@@ -1041,6 +1074,21 @@ export class SandboxHostService extends Service {
       }
       entry.tier2.view = null
     }
+    if (entry.tier2.worker) {
+      try {
+        entry.tier2.worker.kill()
+      } catch {
+        // 忽略子进程清理错误
+      }
+      entry.tier2.worker = null
+      entry.state.workerPid = undefined
+    }
+    entry.tier2.displayId = undefined
+    for (const unsub of entry.busUnsubs.values()) {
+      unsub()
+    }
+    entry.busUnsubs.clear()
+    this.syncWatchdog()
   }
 
   /**
@@ -1095,6 +1143,7 @@ export class SandboxHostService extends Service {
       unsub()
     }
     entry.busUnsubs.clear()
+    this.syncWatchdog()
   }
 
   terminateAllTier2(): void {

@@ -378,12 +378,16 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
   private async bootstrapAsync(): Promise<void> {
     await this.store.init()
+    if (this.disposed) return
     await this.skillRegistry.reload()
+    if (this.disposed) return
     const disabledHooks = await this.store.getDisabledHookIds()
+    if (this.disposed) return
     this.hookEngine.setDisabledHookIds(disabledHooks)
     this.hookEngine.setOnChanged((structural) => this.scheduleHooksBroadcast(structural))
     this.triggerRegistry.syncPluginProviders(this.ownerCtx)
     const triggers = await this.store.listTriggers()
+    if (this.disposed) return
     for (const trg of triggers) {
       this.ensureTriggerStatus(trg)
       if (trg.enabled) {
@@ -577,11 +581,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
               runtimeId: nextRuntime,
               providerKind: nextRuntime === 'builtin' ? 'llm' : 'acp',
               providerId: nextRuntime === 'builtin' ? target.providerId : nextRuntime,
-              modelId: target.model,
-              clearModelId: !target.model,
+              modelId: target.model ?? (nextRuntime !== 'builtin' ? 'default' : undefined),
+              clearModelId: nextRuntime === 'builtin' && !target.model,
               reasoningEffort: target.reasoningEffort,
               clearReasoningEffort: !target.reasoningEffort,
               clearModeId: nextRuntime === 'builtin' || runtimeChanged,
+              routerTargetOverridden: false,
             })
             .catch(() => undefined)
         }
@@ -1239,33 +1244,107 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     router: RouterAgentConfig,
     isSearchEntry: boolean,
     req?: AgentSendMessageRequest,
-    opts?: { allowRequestTargetOverride?: boolean }
+    opts?: { allowRequestTargetOverride?: boolean; session?: AgentSessionDetail | null }
   ): Promise<{
     runtimeId: string
     providerId?: string
     model?: string
     reasoningEffort?: string
     modeId?: string
+    routerTargetOverridden?: boolean
   }> {
     const normalizeEffort = (v?: string) => (typeof v === 'string' && v !== 'default' ? v : undefined)
+    const preserveExplicitEffort = (v?: string) => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
     const reqMode = req?.modeId?.trim() || undefined
+    const ses = opts?.session
 
     // 0) 路由会话内用户显式在输入框切换了运行目标
     if (opts?.allowRequestTargetOverride && req?.runtimeId) {
       if (req.runtimeId !== 'builtin') {
+        const sameAcpRuntime = Boolean(
+          ses &&
+            (ses.providerKind === 'acp' || (Boolean(ses.runtimeId) && ses.runtimeId !== 'builtin')) &&
+            (ses.providerKind === 'acp' && ses.providerId ? ses.providerId : ses.runtimeId) === req.runtimeId
+        )
+        const nextEffort =
+          req.reasoningEffort !== undefined
+            ? preserveExplicitEffort(req.reasoningEffort)
+            : sameAcpRuntime
+              ? normalizeEffort(ses?.reasoningEffort)
+              : undefined
+        const nextMode = reqMode || (sameAcpRuntime ? ses?.modeId?.trim() || undefined : undefined)
         return {
           runtimeId: req.runtimeId,
-          model: req.model && req.model !== 'default' ? req.model : undefined,
-          reasoningEffort: normalizeEffort(req.reasoningEffort),
-          ...(reqMode ? { modeId: reqMode } : {}),
+          model: req.model?.trim() || undefined,
+          reasoningEffort: nextEffort,
+          ...(nextMode ? { modeId: nextMode } : {}),
+          routerTargetOverridden: true,
         }
       }
       if (req.providerId) {
+        const sameLlmProvider = Boolean(
+          ses &&
+            ses.runtimeId === 'builtin' &&
+            ses.providerKind !== 'acp' &&
+            ses.providerId === req.providerId
+        )
+        const nextEffort =
+          req.reasoningEffort !== undefined
+            ? preserveExplicitEffort(req.reasoningEffort)
+            : sameLlmProvider
+              ? normalizeEffort(ses?.reasoningEffort)
+              : undefined
         return {
           runtimeId: 'builtin',
           providerId: req.providerId,
-          model: req.model || undefined,
-          reasoningEffort: normalizeEffort(req.reasoningEffort),
+          model: req.model?.trim() || undefined,
+          reasoningEffort: nextEffort,
+          routerTargetOverridden: true,
+        }
+      }
+    }
+
+    // 0.5) 路由会话已持久化用户显式切换的运行目标（直到设置页更新路由配置时重置）
+    if (ses?.routerTargetOverridden) {
+      const isSesAcp =
+        ses.providerKind === 'acp' || (Boolean(ses.runtimeId) && ses.runtimeId !== 'builtin')
+      if (isSesAcp) {
+        const rtId =
+          ses.providerKind === 'acp' && ses.providerId ? ses.providerId : ses.runtimeId
+        const cfg = await this.ownerCtx.agent.getConfig().catch(() => null)
+        const extCfg = cfg?.externalRuntimes?.[rtId]
+        const isEnabled = extCfg
+          ? extCfg.enabled !== false
+          : (await this.ownerCtx.agent.listRuntimes().catch(() => [])).some((r) => r.id === rtId)
+        if (rtId && rtId !== 'builtin' && isEnabled) {
+          const nextMode = reqMode || ses.modeId?.trim() || undefined
+          return {
+            runtimeId: rtId,
+            model: ses.modelId?.trim() || undefined,
+            reasoningEffort:
+              req?.reasoningEffort !== undefined
+                ? preserveExplicitEffort(req.reasoningEffort)
+                : normalizeEffort(ses.reasoningEffort),
+            ...(nextMode ? { modeId: nextMode } : {}),
+            routerTargetOverridden: true,
+          }
+        }
+      } else if (ses.providerId) {
+        const matchedLlm = this.ownerCtx
+          .get('llm')
+          ?.listProviders()
+          .find((p) => p.id === ses.providerId && p.enabled !== false)
+        if (matchedLlm) {
+          return {
+            runtimeId: 'builtin',
+            providerId: ses.providerId,
+            model: ses.modelId?.trim() || matchedLlm.model || undefined,
+            reasoningEffort:
+              req?.reasoningEffort !== undefined
+                ? preserveExplicitEffort(req.reasoningEffort)
+                : normalizeEffort(ses.reasoningEffort),
+            routerTargetOverridden: true,
+          }
         }
       }
     }
@@ -1451,6 +1530,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
       const target = await this.resolveRouterExecutionTarget(router, isSearchEntry, rawReq, {
         allowRequestTargetOverride,
+        session,
       })
       const toolPolicy =
         router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : DEFAULT_ROUTER_TOOL_POLICY
@@ -1521,6 +1601,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
           correlationId: turn.correlationId,
           depth: turn.depth,
           visitedRouterIds: turn.visitedRouterIds,
+          ...(target.routerTargetOverridden ? { routerTargetOverridden: true } : {}),
         },
       })
     } catch (err) {

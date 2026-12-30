@@ -107,10 +107,42 @@ export class McpClientManager {
     return Array.from(this.healthMap.values()).map((h) => ({ ...h }))
   }
 
-  async syncServers(servers: Record<string, AgentMcpServerConfig>): Promise<McpServerHealth[]> {
-    await this.disposeAll()
+  private readonly connectedConfigJson = new Map<string, string>()
 
-    for (const [serverId, cfg] of Object.entries(servers ?? {})) {
+  async syncServers(servers: Record<string, AgentMcpServerConfig>): Promise<McpServerHealth[]> {
+    const incoming = servers ?? {}
+    const incomingIds = new Set(Object.keys(incoming))
+
+    // 1) 断开已移除或已禁用或配置发生变化的现有连接（未变化的健康连接保持复用）
+    const toDisconnect: string[] = []
+    for (const [serverId] of this.connections) {
+      const nextCfg = incoming[serverId]
+      const nextJson = nextCfg ? JSON.stringify(nextCfg) : ''
+      const prevJson = this.connectedConfigJson.get(serverId)
+      const health = this.healthMap.get(serverId)
+      if (!nextCfg || !nextCfg.enabled || nextJson !== prevJson || health?.status !== 'connected') {
+        toDisconnect.push(serverId)
+      }
+    }
+    for (const serverId of toDisconnect) {
+      const conn = this.connections.get(serverId)
+      this.connections.delete(serverId)
+      this.connectedConfigJson.delete(serverId)
+      this.registry.unregisterByPrefix(`mcp.${serverId}.`)
+      if (conn) {
+        await conn.client.close().catch(() => undefined)
+        await conn.transport.close().catch(() => undefined)
+      }
+    }
+    for (const serverId of Array.from(this.healthMap.keys())) {
+      if (!incomingIds.has(serverId)) {
+        this.healthMap.delete(serverId)
+      }
+    }
+
+    // 2) 并发建立新增或变更的已启用服务器连接
+    const connectTasks: Promise<void>[] = []
+    for (const [serverId, cfg] of Object.entries(incoming)) {
       if (!cfg.enabled) {
         this.healthMap.set(serverId, {
           serverId,
@@ -122,7 +154,20 @@ export class McpClientManager {
         })
         continue
       }
-      await this.connectServer(serverId, cfg)
+      if (this.connections.has(serverId)) {
+        continue
+      }
+      const cfgJson = JSON.stringify(cfg)
+      connectTasks.push(
+        this.connectServer(serverId, cfg).then(() => {
+          if (this.connections.has(serverId)) {
+            this.connectedConfigJson.set(serverId, cfgJson)
+          }
+        })
+      )
+    }
+    if (connectTasks.length > 0) {
+      await Promise.allSettled(connectTasks)
     }
 
     return this.getHealthList()
@@ -209,6 +254,7 @@ export class McpClientManager {
   async disposeAll(): Promise<void> {
     const entries = Array.from(this.connections.values())
     this.connections.clear()
+    this.connectedConfigJson.clear()
     this.registry.unregisterByPrefix('mcp.')
 
     await Promise.all(

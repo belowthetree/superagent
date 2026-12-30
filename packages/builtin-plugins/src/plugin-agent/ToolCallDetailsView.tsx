@@ -102,8 +102,11 @@ const InlineCopyBtn: React.FC<{
   )
 }
 
+const MAX_DEFAULT_DIFF_LINES = 200
+
 const DiffViewer: React.FC<{ lines: DiffLine[] }> = ({ lines }) => {
   const { l } = useI18n()
+  const [showAll, setShowAll] = useState(false)
   if (lines.length === 0) {
     return (
       <div className="px-2.5 py-2 text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -112,12 +115,16 @@ const DiffViewer: React.FC<{ lines: DiffLine[] }> = ({ lines }) => {
     )
   }
 
+  const truncated = !showAll && lines.length > MAX_DEFAULT_DIFF_LINES
+  const visibleLines = truncated ? lines.slice(0, MAX_DEFAULT_DIFF_LINES) : lines
+  const hiddenCount = lines.length - visibleLines.length
+
   return (
     <div
       className="desk-chat-selectable select-text cursor-text overflow-x-auto max-w-full font-mono leading-snug"
       style={{ fontSize: 'var(--desk-fs-code)' }}
     >
-      {lines.map((line, idx) => {
+      {visibleLines.map((line, idx) => {
         const bg =
           line.type === 'add'
             ? 'rgba(34, 197, 94, 0.14)'
@@ -164,6 +171,32 @@ const DiffViewer: React.FC<{ lines: DiffLine[] }> = ({ lines }) => {
           </div>
         )
       })}
+      {truncated && (
+        <div
+          className="select-none px-2.5 py-1.5 flex items-center justify-between text-[11px]"
+          style={{
+            background: 'var(--desk-bg-control)',
+            borderTop: '1px solid var(--desk-separator)',
+            color: 'var(--desk-text-secondary)',
+          }}
+        >
+          <span>
+            {l(
+              '已折叠剩余 {count} 行差异',
+              '{count} more diff lines collapsed',
+              { count: hiddenCount }
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowAll(true)}
+            className="desk-pressable font-medium cursor-pointer px-1.5 py-0.5 rounded"
+            style={{ color: 'var(--desk-accent)' }}
+          >
+            {l('展开全部', 'Show all')}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
@@ -211,7 +244,7 @@ export interface ToolCallDetailsViewProps {
   onCopyText?: (text: string) => Promise<void> | void
 }
 
-export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
+const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
   call,
   cwd,
   maxHeight,
@@ -689,3 +722,5 @@ export const ToolCallDetailsView: React.FC<ToolCallDetailsViewProps> = ({
     </div>
   )
 }
+
+export const ToolCallDetailsView = React.memo(ToolCallDetailsViewInner)

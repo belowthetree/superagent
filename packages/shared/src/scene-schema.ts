@@ -1,5 +1,6 @@
-import { z } from 'zod'
+import type { z } from 'zod'
 import type { DisplayMetrics } from './display'
+import type { GridConfigSchema, SceneGraphSchema, SceneNodeSchema } from './schemas'
 import {
   DEFAULT_LOCALE_MODE,
   normalizeLocaleMode,
@@ -288,62 +289,7 @@ const LEGACY_GLASS_LIGHT_TOKENS: ThemeTokens = {
     '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
 }
 
-export const ThemeTokensSchema = z.object({
-  presetId: z.enum(['neumorph-light', 'neumorph-dark', 'glass-dark', 'glass-light']),
-  '--desk-bg-wallpaper': z.string(),
-  '--desk-bg-surface': z.string(),
-  '--desk-bg-surface-strong': z.string(),
-  '--desk-bg-control': z.string(),
-  '--desk-bg-hover': z.string(),
-  '--desk-bg-active': z.string(),
-  '--desk-bg-raised': z.string(),
-  '--desk-scrim': z.string(),
-  '--desk-blur': z.string(),
-  '--desk-radius': z.string(),
-  '--desk-radius-sm': z.string(),
-  '--desk-border': z.string(),
-  '--desk-border-active': z.string(),
-  '--desk-separator': z.string(),
-  '--desk-text-primary': z.string(),
-  '--desk-text-secondary': z.string(),
-  '--desk-text-on-accent': z.string(),
-  '--desk-accent': z.string(),
-  '--desk-accent-soft': z.string(),
-  '--desk-danger': z.string(),
-  '--desk-danger-soft': z.string(),
-  '--desk-warning': z.string(),
-  '--desk-warning-soft': z.string(),
-  '--desk-success': z.string(),
-  '--desk-success-soft': z.string(),
-  '--desk-shadow': z.string(),
-  '--desk-font-family': z.string(),
-})
-
-export const GridConfigSchema = z.object({
-  columns: z.union([z.literal(12), z.literal(24)]).default(12),
-  rowHeight: z.number().positive().default(64),
-  gap: z.number().nonnegative().default(14),
-  topInset: z.number().nonnegative().default(52),
-  marginX: z.number().nonnegative().default(20),
-})
-
 export type GridConfig = z.infer<typeof GridConfigSchema>
-
-export const SceneNodeSchema = z.object({
-  id: z.string().min(1),
-  pluginId: z.string().min(1),
-  x: z.number().finite(),
-  y: z.number().finite(),
-  w: z.number().positive(),
-  h: z.number().positive(),
-  zIndex: z.number().int().default(1),
-  frameless: z.boolean().default(false),
-  locked: z.boolean().default(false),
-  visible: z.boolean().default(true),
-  props: z.record(z.string(), z.unknown()).default({}),
-  /** 稳定的显示器指纹（`DisplayMetrics.displayKey`）。省略时表示默认主显示器。 */
-  displayKey: z.string().min(1).optional(),
-})
 
 export type SceneNode = z.infer<typeof SceneNodeSchema>
 
@@ -438,7 +384,7 @@ function upgradeToNeumorphTheme(scene: Record<string, unknown>): unknown {
  * v2+ 场景保持原版本号不变：v2 → v3 迁移（恢复曾被窗口管理器平铺模式拉伸的小组件）
  * 需要插件 manifest，因此由客户端负责执行。
  */
-function migrateScene(raw: unknown): unknown {
+export function migrateScene(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
   const scene = raw as Record<string, unknown>
   const version = typeof scene.version === 'number' ? scene.version : 1
@@ -451,22 +397,6 @@ function migrateScene(raw: unknown): unknown {
   )
   return { ...scene, version: THEME_MIGRATED_VERSION, theme: { ...THEME_PRESETS[presetId] } }
 }
-
-const SceneGraphShape = z.object({
-  version: z.number().int().default(SCENE_VERSION),
-  layoutMode: z.enum(['grid', 'free', 'tiling', 'monocle']).default('grid'),
-  grid: GridConfigSchema.default({ columns: 12, rowHeight: 64, gap: 14, topInset: 52, marginX: 20 }),
-  // 主题配置损坏或被手动改坏时，不应导致用户布局丢失。
-  theme: ThemeTokensSchema.catch(THEME_PRESETS['neumorph-light']),
-  wallpaperProps: z.record(z.string(), z.unknown()).default({
-    style: 'neumorph',
-    showGridLines: false,
-    intensity: 0.7,
-  }),
-  nodes: z.array(SceneNodeSchema).default([]),
-})
-
-export const SceneGraphSchema = z.unknown().transform(migrateScene).pipe(SceneGraphShape)
 
 export type SceneGraph = z.infer<typeof SceneGraphSchema>
 

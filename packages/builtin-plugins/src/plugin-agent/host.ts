@@ -938,6 +938,24 @@ export class AgentService extends Service implements AgentServiceContract {
         tags?: string[]
       }) => this.createSession(opts)
     )
+    gw.expose(
+      'agent.updateSessionTarget',
+      (
+        sessionId: string,
+        patch: {
+          runtimeId: string
+          providerKind?: 'llm' | 'acp'
+          providerId?: string
+          modelId?: string
+          clearModelId?: boolean
+          reasoningEffort?: string
+          clearReasoningEffort?: boolean
+          modeId?: string
+          clearModeId?: boolean
+          routerTargetOverridden?: boolean
+        }
+      ) => this.updateSessionTarget(sessionId, patch)
+    )
     gw.expose('agent.renameSession', (sessionId: string, title: string) =>
       this.renameSession(sessionId, title)
     )
@@ -1104,7 +1122,22 @@ export class AgentService extends Service implements AgentServiceContract {
     )
   }
 
-  private emitAgentEvent(ev: AgentEvent): void {
+  private readonly pendingDeltaFrames = new Map<
+    string,
+    {
+      timer: NodeJS.Timeout
+      sessionId: string
+      runId: string
+      step: number
+      textDelta: string
+      textTs: number
+      reasoningDelta: string
+      reasoningTs: number
+    }
+  >()
+  private readonly inFlightFileSearchAborts = new Map<string, AbortController>()
+
+  private dispatchAgentEventImmediate(ev: AgentEvent): void {
     if (this.state.disposed) return
     if (
       ev.type === 'text-delta' ||
@@ -1120,6 +1153,87 @@ export class AgentService extends Service implements AgentServiceContract {
     }
     this.ownerCtx.emit('agent:event', ev)
     this.ownerCtx.get('gateway')?.broadcast('agent:event', ev)
+  }
+
+  private flushPendingDeltas(runId?: string): void {
+    if (runId !== undefined) {
+      const pending = this.pendingDeltaFrames.get(runId)
+      if (!pending) return
+      clearTimeout(pending.timer)
+      this.pendingDeltaFrames.delete(runId)
+      if (pending.reasoningDelta) {
+        this.dispatchAgentEventImmediate({
+          type: 'reasoning-delta',
+          sessionId: pending.sessionId,
+          runId: pending.runId,
+          ...(pending.step > 0 ? { step: pending.step } : {}),
+          delta: pending.reasoningDelta,
+          ts: pending.reasoningTs,
+        })
+      }
+      if (pending.textDelta) {
+        this.dispatchAgentEventImmediate({
+          type: 'text-delta',
+          sessionId: pending.sessionId,
+          runId: pending.runId,
+          ...(pending.step > 0 ? { step: pending.step } : {}),
+          delta: pending.textDelta,
+          ts: pending.textTs,
+        })
+      }
+      return
+    }
+    for (const id of Array.from(this.pendingDeltaFrames.keys())) {
+      this.flushPendingDeltas(id)
+    }
+  }
+
+  private emitAgentEvent(ev: AgentEvent): void {
+    if (this.state.disposed) return
+    if (ev.type === 'text-delta' || ev.type === 'reasoning-delta') {
+      if (!ev.delta) return
+      let frame = this.pendingDeltaFrames.get(ev.runId)
+      if (frame && 'step' in ev && ev.step !== undefined && frame.step > 0 && ev.step !== frame.step) {
+        this.flushPendingDeltas(ev.runId)
+        frame = undefined
+      }
+      if (!frame) {
+        const timer = setTimeout(() => {
+          this.flushPendingDeltas(ev.runId)
+        }, 16)
+        timer.unref?.()
+        frame = {
+          timer,
+          sessionId: ev.sessionId,
+          runId: ev.runId,
+          step: ('step' in ev && typeof ev.step === 'number' ? ev.step : 0),
+          textDelta: '',
+          textTs: ev.ts,
+          reasoningDelta: '',
+          reasoningTs: ev.ts,
+        }
+        this.pendingDeltaFrames.set(ev.runId, frame)
+      }
+      // 若思考分片跟在已有正文分片之后，先按序刷出正文分片以严格保持块顺序
+      if (ev.type === 'reasoning-delta' && frame.textDelta) {
+        this.flushPendingDeltas(ev.runId)
+        this.emitAgentEvent(ev)
+        return
+      }
+      if (ev.type === 'text-delta') {
+        frame.textDelta += ev.delta
+        frame.textTs = ev.ts
+      } else {
+        frame.reasoningDelta += ev.delta
+        frame.reasoningTs = ev.ts
+      }
+      return
+    }
+
+    if ('runId' in ev && typeof ev.runId === 'string' && ev.runId) {
+      this.flushPendingDeltas(ev.runId)
+    }
+    this.dispatchAgentEventImmediate(ev)
   }
 
   private broadcastStatus(): void {
@@ -2141,6 +2255,7 @@ export class AgentService extends Service implements AgentServiceContract {
       clearReasoningEffort?: boolean
       modeId?: string
       clearModeId?: boolean
+      routerTargetOverridden?: boolean
     }
   ): Promise<AgentSessionMeta | null> {
     return this.sessionStore.updateSessionTarget(sessionId, patch)
@@ -2206,6 +2321,9 @@ export class AgentService extends Service implements AgentServiceContract {
     try {
       const ok = await this.sessionStore.deleteWorkspace(id, opts)
       if (ok) {
+        if (opts?.deleteSessions && targetSessionIds.length > 0) {
+          await this.usageStore.deleteSessions(targetSessionIds).catch(() => undefined)
+        }
         await this.broadcastWorkspaces()
         if (opts?.deleteSessions && targetSessionIds.length > 0) {
           this.broadcastSessionsUpdated('group-deleted')
@@ -2314,9 +2432,10 @@ export class AgentService extends Service implements AgentServiceContract {
 
   async suggestFiles(req: AgentFileSuggestionsRequest): Promise<AgentFileSuggestionsResponse> {
     const query = typeof req?.query === 'string' ? req.query : ''
+    const cleanSessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : ''
     let cwd = typeof req?.cwd === 'string' && req.cwd.trim() ? req.cwd.trim() : undefined
-    if (!cwd && typeof req?.sessionId === 'string' && req.sessionId.trim()) {
-      const session = await this.sessionStore.getSession(req.sessionId.trim()).catch(() => null)
+    if (!cwd && cleanSessionId) {
+      const session = await this.sessionStore.getSession(cleanSessionId).catch(() => null)
       if (session?.workspaceId) {
         const ws = await this.sessionStore.getWorkspace(session.workspaceId).catch(() => null)
         if (ws?.rootPath?.trim()) {
@@ -2324,13 +2443,27 @@ export class AgentService extends Service implements AgentServiceContract {
         }
       }
     }
-    return searchWorkspaceFileSuggestions({
-      cwd,
-      query,
-      limit: req?.limit,
-      includeFiles: req?.includeFiles ?? true,
-      includeDirectories: req?.includeDirectories ?? true,
-    })
+    const cancelScopeKey = cleanSessionId || cwd || '__global__'
+    const prevAbort = this.inFlightFileSearchAborts.get(cancelScopeKey)
+    if (prevAbort) {
+      prevAbort.abort()
+    }
+    const controller = new AbortController()
+    this.inFlightFileSearchAborts.set(cancelScopeKey, controller)
+    try {
+      return await searchWorkspaceFileSuggestions({
+        cwd,
+        query,
+        limit: req?.limit,
+        includeFiles: req?.includeFiles ?? true,
+        includeDirectories: req?.includeDirectories ?? true,
+        signal: controller.signal,
+      })
+    } finally {
+      if (this.inFlightFileSearchAborts.get(cancelScopeKey) === controller) {
+        this.inFlightFileSearchAborts.delete(cancelScopeKey)
+      }
+    }
   }
 
   async renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null> {
@@ -2414,6 +2547,7 @@ export class AgentService extends Service implements AgentServiceContract {
       try {
         const ok = await this.sessionStore.deleteSession(sessionId)
         if (ok) {
+          await this.usageStore.deleteSessions(idsToTeardown).catch(() => undefined)
           this.broadcastSessionsUpdated('group-deleted', { sessionId })
         }
         return ok
@@ -2636,6 +2770,7 @@ export class AgentService extends Service implements AgentServiceContract {
       try {
         const res = await this.sessionStore.deleteSessionGroup(targetId)
         if (res.ok) {
+          await this.usageStore.deleteSessions(memberIds).catch(() => undefined)
           this.broadcastSessionsUpdated('group-deleted', { groupId: res.groupId })
         }
         return res
@@ -2833,6 +2968,14 @@ export class AgentService extends Service implements AgentServiceContract {
       q.resolve({ action: 'cancel' })
     }
     this.widgetPipeline.disposePendingTrials('Emergency stop / shutdown')
+    for (const pending of this.pendingDeltaFrames.values()) {
+      clearTimeout(pending.timer)
+    }
+    this.pendingDeltaFrames.clear()
+    for (const ctrl of this.inFlightFileSearchAborts.values()) {
+      ctrl.abort()
+    }
+    this.inFlightFileSearchAborts.clear()
     const externalCancels = active
       .filter((run) => Boolean(run.externalAdapter?.cancel))
       .map((run) => run.externalAdapter!.cancel!(run.runId).catch(() => undefined))
@@ -2842,6 +2985,7 @@ export class AgentService extends Service implements AgentServiceContract {
       this.loopbackMcp.dispose(),
       this.externalMcpServer.close(),
       this.providerCache.flush(),
+      this.usageStore.flush(),
     ])
     for (const entry of this.state.acpAdapters.values()) {
       entry.adapter.dispose()
@@ -3085,6 +3229,7 @@ export class AgentService extends Service implements AgentServiceContract {
     const clearReasoningEffort = explicitDefaultReasoning || (providerChanged && !nextReasoningEffort)
     const nextModeId = runtimeId !== 'builtin' ? effectiveReq.modeId?.trim() || undefined : undefined
     const clearModeId = runtimeId === 'builtin' || (runtimeChanged && !nextModeId)
+    const nextRouterTargetOverridden = effectiveReq.internalRouterRun?.routerTargetOverridden
     const targetDirty =
       session.runtimeId !== runtimeId ||
       session.providerKind !== nextProviderKind ||
@@ -3093,7 +3238,9 @@ export class AgentService extends Service implements AgentServiceContract {
       (nextReasoningEffort !== undefined
         ? session.reasoningEffort !== nextReasoningEffort
         : clearReasoningEffort && Boolean(session.reasoningEffort)) ||
-      (nextModeId !== undefined ? session.modeId !== nextModeId : clearModeId && Boolean(session.modeId))
+      (nextModeId !== undefined ? session.modeId !== nextModeId : clearModeId && Boolean(session.modeId)) ||
+      (nextRouterTargetOverridden !== undefined &&
+        Boolean(session.routerTargetOverridden) !== nextRouterTargetOverridden)
     if (targetDirty) {
       await this.sessionStore
         .updateSessionTarget(session.id, {
@@ -3106,6 +3253,9 @@ export class AgentService extends Service implements AgentServiceContract {
           clearReasoningEffort,
           modeId: nextModeId,
           clearModeId,
+          ...(nextRouterTargetOverridden !== undefined
+            ? { routerTargetOverridden: nextRouterTargetOverridden }
+            : {}),
         })
         .catch(() => undefined)
     }
@@ -3572,8 +3722,8 @@ export class AgentService extends Service implements AgentServiceContract {
     let terminalEmitted = false
     let deferredRunDone: Extract<AgentEvent, { type: 'run-done' }> | null = null
     let persisted = false
-    let timelineBlocks: AgentMessageBlock[] = []
     const hostToolCalls: AgentToolCallRecord[] = []
+    const explicitExternalModel = req.model && req.model !== 'default' ? req.model : undefined
     const toolFilter = this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
     const allowedToolsList = this.toolRegistry.listAllowed(toolFilter)
     const allowedMcpToolNames = new Set(allowedToolsList.map((t) => toMcpToolName(t.name)))
@@ -3608,7 +3758,7 @@ export class AgentService extends Service implements AgentServiceContract {
             providerKind: 'acp',
             providerId: run.runtimeId,
             providerLabel: adapter.label,
-            model: req.model,
+            model: explicitExternalModel,
             inputTokens: ev.usage.inputTokens,
             outputTokens: ev.usage.outputTokens,
             cachedInputTokens: ev.usage.cachedInputTokens,
@@ -3637,12 +3787,13 @@ export class AgentService extends Service implements AgentServiceContract {
       if (ev.type === 'run-error' && !run.errorPersisted) {
         void this.persistRunError(run, ev.error, ev.fallbackRuntimeId)
       }
-      timelineBlocks = applyAgentEventToBlocks(timelineBlocks, ev)
       this.emitAgentEvent(ev)
     }
 
     const persistAssistantMessage = async () => {
       if (persisted || this.state.tearingDownSessions.has(run.sessionId)) return
+      this.flushPendingDeltas(run.runId)
+      const timelineBlocks = run.timelineBlocks
       const textContent =
         timelineBlocks
           .filter((b): b is Extract<AgentMessageBlock, { kind: 'text' }> => b.kind === 'text')
@@ -3666,7 +3817,7 @@ export class AgentService extends Service implements AgentServiceContract {
         ...(allToolCalls.length > 0 ? { toolCalls: allToolCalls } : {}),
         ...(timelineBlocks.length > 0 ? { blocks: timelineBlocks } : {}),
         runtimeId: run.runtimeId,
-        ...(req.model ? { model: req.model } : {}),
+        ...(explicitExternalModel ? { model: explicitExternalModel } : {}),
       })
     }
 

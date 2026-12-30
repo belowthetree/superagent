@@ -1,5 +1,6 @@
-import { z } from 'zod'
+import type { z } from 'zod'
 import type { AgentMessageProvenance } from './router'
+import type { CreateSessionGroupInputSchema, SessionGroupAgentSpecSchema } from './schemas'
 
 export type ToolRiskLevel = 'read' | 'mutate' | 'dangerous'
 
@@ -1088,6 +1089,8 @@ export interface AgentSessionMeta {
   modelId?: string
   reasoningEffort?: string
   modeId?: string
+  /** 标记用户在路由会话内显式切换过运行目标，后续轮次/搜索入口/触发器将保留该选择，直到在设置中更新路由配置时重置 */
+  routerTargetOverridden?: boolean
   tags?: string[]
   /** 多 Agent 会话组 ID（形如 `grp-...`）；尚未添加过第 2 个 Agent 的单会话可为 undefined */
   groupId?: string
@@ -1154,43 +1157,7 @@ export interface AgentSessionsUpdatedEvent {
   ts: number
 }
 
-export const SessionTabLabelSchema = z
-  .string()
-  .trim()
-  .min(1, '页签名称不能为空')
-  .max(32, '页签名称最多 32 个字符')
-
-export const SessionGroupAgentSpecSchema = z
-  .object({
-    subagentId: z.string().trim().min(1).optional(),
-    subagentName: z.string().trim().min(1).optional(),
-    runtimeId: z.string().trim().min(1).optional(),
-    providerKind: z.enum(['llm', 'acp']).optional(),
-    providerId: z.string().trim().min(1).optional(),
-    modelId: z.string().trim().min(1).optional(),
-    reasoningEffort: z.string().trim().min(1).optional(),
-    modeId: z.string().trim().min(1).optional(),
-    tabLabel: SessionTabLabelSchema.optional(),
-    seedFromSessionId: z.string().trim().min(1).optional(),
-    parentRouterId: z.string().trim().min(1).optional(),
-    tags: z.array(z.string().trim().min(1)).optional(),
-  })
-  .refine(
-    (v) => Boolean(v.subagentId || v.runtimeId || v.providerId),
-    { message: '必须指定 subagentId 或显式 runtimeId / providerId' }
-  )
-
 export type SessionGroupAgentSpec = z.infer<typeof SessionGroupAgentSpecSchema>
-
-export const CreateSessionGroupInputSchema = z.object({
-  title: z.string().trim().max(120).optional(),
-  workspaceId: z.string().trim().min(1).optional(),
-  tags: z.array(z.string().trim().min(1)).optional(),
-  agents: z
-    .array(SessionGroupAgentSpecSchema)
-    .min(1, '至少需要 1 个 Agent')
-    .max(MAX_ACTIVE_AGENTS_PER_SESSION, `单会话活跃页签最多 ${MAX_ACTIVE_AGENTS_PER_SESSION} 个`),
-})
 
 export type CreateSessionGroupInput = z.infer<typeof CreateSessionGroupInputSchema>
 

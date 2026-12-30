@@ -1,6 +1,81 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import * as esbuild from 'esbuild'
+import type * as EsbuildTypes from 'esbuild'
+import { isInsideAsarArchivePath, rewriteAsarToUnpackedPath } from './asar-path'
 import '../types'
+
+const hostRequire = createRequire(
+  typeof __filename === 'string' && __filename ? __filename : import.meta.url
+)
+
+export interface ResolveEsbuildBinaryOptions {
+  platform?: NodeJS.Platform
+  arch?: string
+  env?: NodeJS.ProcessEnv
+  resolveEsbuildEntry?: () => string
+  createRequireFn?: (filename: string) => NodeRequire
+  existsSyncFn?: (filePath: string) => boolean
+}
+
+export function resolveEsbuildBinaryPath(options: ResolveEsbuildBinaryOptions = {}): string | null {
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  const resolveEntry = options.resolveEsbuildEntry ?? (() => hostRequire.resolve('esbuild'))
+  const makeRequire = options.createRequireFn ?? createRequire
+  const existsSyncFn = options.existsSyncFn ?? fs.existsSync
+
+  try {
+    const esbuildEntry = resolveEntry()
+    const esbuildRequire = makeRequire(esbuildEntry)
+    const pkg = `@esbuild/${platform}-${arch}`
+    const subpath = platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild'
+    let rawBinPath: string
+    try {
+      rawBinPath = esbuildRequire.resolve(`${pkg}/${subpath}`)
+    } catch {
+      rawBinPath = path.join(
+        path.dirname(esbuildEntry),
+        `downloaded-${pkg.replace('/', '-')}-${path.posix.basename(subpath)}`
+      )
+    }
+    const candidate = rewriteAsarToUnpackedPath(rawBinPath)
+    if (!isInsideAsarArchivePath(candidate) && existsSyncFn(candidate)) {
+      return candidate
+    }
+  } catch {
+    // 忽略平台二进制探测异常，交由 esbuild 自身回退处理
+  }
+  return null
+}
+
+export function ensureEsbuildBinaryPath(options: ResolveEsbuildBinaryOptions = {}): string | null {
+  const env = options.env ?? process.env
+  if (env.ESBUILD_BINARY_PATH) {
+    return env.ESBUILD_BINARY_PATH
+  }
+  const resolved = resolveEsbuildBinaryPath(options)
+  if (resolved) {
+    env.ESBUILD_BINARY_PATH = resolved
+    return resolved
+  }
+  return null
+}
+
+let cachedEsbuild: typeof EsbuildTypes | null = null
+
+function getEsbuild(): typeof EsbuildTypes {
+  if (!cachedEsbuild) {
+    ensureEsbuildBinaryPath()
+    cachedEsbuild = hostRequire('esbuild') as typeof EsbuildTypes
+  }
+  return cachedEsbuild
+}
+
+ensureEsbuildBinaryPath()
 
 export interface CompileDiagnostic {
   message: string
@@ -155,18 +230,41 @@ if (!rootEl) {
  * 将 React / Lucide 导入重写为 `plugin://shared-runtime/*.js`，
  * 并拒绝被禁止的宿主/Node 导入。
  */
+const JIT_CACHE_SCHEMA_VERSION = 'v1'
+const JIT_MEM_CACHE_MAX = 128
+
 export class JitCompilerService extends Service {
   static readonly provide = 'jitCompiler'
 
+  private readonly ownerCtx: Context
+  private readonly memCache = new Map<string, string>()
+
   constructor(ctx: Context) {
     super(ctx, 'jitCompiler')
+    this.ownerCtx = ctx
+  }
+
+  private rememberMemCache(key: string, code: string): void {
+    if (this.memCache.has(key)) {
+      this.memCache.delete(key)
+    } else if (this.memCache.size >= JIT_MEM_CACHE_MAX) {
+      const oldest = this.memCache.keys().next().value
+      if (oldest !== undefined) this.memCache.delete(oldest)
+    }
+    this.memCache.set(key, code)
+  }
+
+  private resolveDiskCacheFile(hash: string): string | null {
+    const userdataDir = this.ownerCtx.get('hostDeps')?.userdataDir
+    if (!userdataDir) return null
+    return path.join(userdataDir, '.jit-cache', `${hash}.js`)
   }
 
   async compilePlugin(pluginId: string, sourceTsx: string): Promise<CompileResult> {
     const start = performance.now()
-    // 预扫描导入语句，即使 TypeScript 移除了未使用的导入，也能拒绝禁用模块
+    // 预扫描导入语句，使用无灾难性回溯的线性正则拒绝禁用模块
     const importMatches = [
-      ...sourceTsx.matchAll(/(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g),
+      ...sourceTsx.matchAll(/\b(?:import|export)\s+(?:[^'"`;]*?\bfrom\s+)?['"]([^'"]+)['"]/g),
       ...sourceTsx.matchAll(/\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g),
     ]
     for (const m of importMatches) {
@@ -184,7 +282,42 @@ export class JitCompilerService extends Service {
       }
     }
 
-    const virtualPlugin: esbuild.Plugin = {
+    const cacheKey = crypto
+      .createHash('sha256')
+      .update(`${JIT_CACHE_SCHEMA_VERSION}\0${pluginId}\0`)
+      .update(sourceTsx)
+      .digest('hex')
+
+    const memHit = this.memCache.get(cacheKey)
+    if (memHit !== undefined) {
+      this.rememberMemCache(cacheKey, memHit)
+      return {
+        ok: true,
+        code: memHit,
+        durationMs: Math.round(performance.now() - start),
+        errors: [],
+      }
+    }
+
+    const diskCacheFile = this.resolveDiskCacheFile(cacheKey)
+    if (diskCacheFile) {
+      try {
+        const diskHit = await fsp.readFile(diskCacheFile, 'utf8')
+        if (diskHit.length > 0) {
+          this.rememberMemCache(cacheKey, diskHit)
+          return {
+            ok: true,
+            code: diskHit,
+            durationMs: Math.round(performance.now() - start),
+            errors: [],
+          }
+        }
+      } catch {
+        // 磁盘缓存未命中，继续执行 esbuild 编译
+      }
+    }
+
+    const virtualPlugin: EsbuildTypes.Plugin = {
       name: 'superagent-virtual-plugin',
       setup(build) {
         build.onResolve({ filter: /^virtual:entry$/ }, () => ({
@@ -240,7 +373,7 @@ export class JitCompilerService extends Service {
     }
 
     try {
-      const result = await esbuild.build({
+      const result = await getEsbuild().build({
         entryPoints: ['virtual:entry'],
         bundle: true,
         write: false,
@@ -256,6 +389,15 @@ export class JitCompilerService extends Service {
       })
       const durationMs = Math.round(performance.now() - start)
       const output = result.outputFiles?.[0]?.text ?? ''
+      if (output.length > 0) {
+        this.rememberMemCache(cacheKey, output)
+        if (diskCacheFile) {
+          void fsp
+            .mkdir(path.dirname(diskCacheFile), { recursive: true })
+            .then(() => fsp.writeFile(diskCacheFile, output, 'utf8'))
+            .catch(() => undefined)
+        }
+      }
       return {
         ok: true,
         code: output,
@@ -284,7 +426,7 @@ export class JitCompilerService extends Service {
   async compileHostScript(pluginId: string, sourceJs: string): Promise<CompileResult> {
     const start = performance.now()
     try {
-      const res = await esbuild.transform(sourceJs, {
+      const res = await getEsbuild().transform(sourceJs, {
         loader: 'ts',
         format: 'cjs',
         target: 'node20',

@@ -26,7 +26,7 @@ import {
   type Translator,
 } from '@superagent/shared'
 import type { HostRpcService } from '../client-kernel'
-import { motionClass, useI18n } from '@superagent/builtin-plugins/client'
+import { motionClass, useI18n } from '@superagent/builtin-plugins/client/core'
 
 interface EditInspectorProps {
   scene: SceneGraph

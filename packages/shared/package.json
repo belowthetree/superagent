@@ -2,8 +2,11 @@
   "name": "@superagent/shared",
   "version": "0.8.0",
   "private": true,
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./client": "./src/client.ts",
+    "./schemas": "./src/schemas.ts",
     "./*": "./src/*.ts"
   },
   "dependencies": {

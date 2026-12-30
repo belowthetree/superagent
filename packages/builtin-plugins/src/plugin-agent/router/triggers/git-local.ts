@@ -60,6 +60,9 @@ interface ActiveGitWatcher {
   branches?: string[]
   emit: TriggerEmitFn
   helpers: TriggerRuntimeHelpers
+  cachedLogHeadSha?: string
+  cachedRecentCommits?: GitCommitEntry[]
+  cachedCommitSubject?: string
 }
 
 const defaultGitRunner: GitCommandRunner = async (args, cwd) => {
@@ -331,9 +334,10 @@ export function createGitLocalTriggerProvider(opts?: {
     repoPath: string,
     gitDir: string,
     includeUntracked: boolean,
-    includeTags: boolean
+    includeTags: boolean,
+    cacheHolder?: ActiveGitWatcher
   ): Promise<GitSnapshot> {
-    // 合并采集：1) git status --porcelain=v2 --branch  2) git log -5（tag --list 仅在订阅 tag-created 时按需执行）
+    // 合并采集：1) git status --porcelain=v2 --branch  2) git log -5（headSha 未变时直接复用缓存跳过子进程）
     let parsed = {
       headSha: '',
       branch: 'HEAD',
@@ -360,15 +364,30 @@ export function createGitLocalTriggerProvider(opts?: {
 
     let recentCommits: GitCommitEntry[] = []
     let commitSubject = ''
-    try {
-      const logRes = await runner(['log', '-5', '--format=%H%x1f%ct%x1f%an%x1f%s'], repoPath)
-      recentCommits = parseRecentCommits(logRes.stdout)
-      commitSubject = recentCommits[0]?.subject ?? ''
-      if (!parsed.headSha && recentCommits[0]?.sha) {
-        parsed.headSha = recentCommits[0].sha
+    if (
+      cacheHolder &&
+      parsed.headSha &&
+      cacheHolder.cachedLogHeadSha === parsed.headSha &&
+      cacheHolder.cachedRecentCommits
+    ) {
+      recentCommits = cacheHolder.cachedRecentCommits
+      commitSubject = cacheHolder.cachedCommitSubject ?? ''
+    } else {
+      try {
+        const logRes = await runner(['log', '-5', '--format=%H%x1f%ct%x1f%an%x1f%s'], repoPath)
+        recentCommits = parseRecentCommits(logRes.stdout)
+        commitSubject = recentCommits[0]?.subject ?? ''
+        if (!parsed.headSha && recentCommits[0]?.sha) {
+          parsed.headSha = recentCommits[0].sha
+        }
+        if (cacheHolder && parsed.headSha) {
+          cacheHolder.cachedLogHeadSha = parsed.headSha
+          cacheHolder.cachedRecentCommits = recentCommits
+          cacheHolder.cachedCommitSubject = commitSubject
+        }
+      } catch {
+        // 空仓库尚无提交
       }
-    } catch {
-      // 空仓库尚无提交
     }
 
     let tags: string[] = []
@@ -424,7 +443,7 @@ export function createGitLocalTriggerProvider(opts?: {
       const includeUntracked =
         subscribed('status-dirty') || Boolean(helpers.isViewerActive?.())
       const includeTags = subscribed('tag-created')
-      const snap = await collectSnapshot(repoPath, gitDir, includeUntracked, includeTags)
+      const snap = await collectSnapshot(repoPath, gitDir, includeUntracked, includeTags, entry)
       const progressSnap = buildGitProgressSnapshot(instance, repoPath, snap)
       helpers.reportProgress?.(progressSnap)
 
@@ -524,7 +543,25 @@ export function createGitLocalTriggerProvider(opts?: {
         })
       }
 
-      await helpers.setState({ ...snap, initialized: true })
+      const tagsUnchanged =
+        Array.isArray(prev.tags) &&
+        prev.tags.length === snap.tags.length &&
+        prev.tags.every((t, idx) => t === snap.tags[idx])
+      const stateUnchanged =
+        prev.headSha === snap.headSha &&
+        prev.branch === snap.branch &&
+        prev.ahead === snap.ahead &&
+        prev.behind === snap.behind &&
+        prev.stagedCount === snap.stagedCount &&
+        prev.modifiedCount === snap.modifiedCount &&
+        prev.untrackedCount === snap.untrackedCount &&
+        prev.unmergedCount === snap.unmergedCount &&
+        prev.hasConflict === snap.hasConflict &&
+        prev.isDirty === snap.isDirty &&
+        tagsUnchanged
+      if (!stateUnchanged) {
+        await helpers.setState({ ...snap, initialized: true })
+      }
       return progressSnap
     } catch (err) {
       helpers.reportError(err instanceof Error ? err.message : String(err))

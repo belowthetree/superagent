@@ -44,7 +44,7 @@ export class TriggerProviderRegistry {
   syncPluginProviders(ctx: Context): {
     removedProviders: Array<{ providerType: string; runtime: TriggerProviderRuntime }>
   } {
-    const plugins = ctx.sandboxHost.listPlugins()
+    const plugins = ctx.get('sandboxHost')?.listPlugins() ?? []
     const nextPluginTypes = new Map<string, Set<string>>()
     const removedProviders: Array<{ providerType: string; runtime: TriggerProviderRuntime }> = []
 

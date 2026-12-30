@@ -1,13 +1,12 @@
-import { z } from 'zod'
-import {
-  DeskPluginManifestSchema,
-  PluginEnginesSchema,
-  type DeskPluginManifest,
-  type NativeAddonDeclaration,
-  type PluginBuildMode,
-  type PluginEngines,
+import type { z } from 'zod'
+import type {
+  DeskPluginManifest,
+  NativeAddonDeclaration,
+  PluginBuildMode,
+  PluginEngines,
 } from './manifest'
 import type { DeskpPackage } from './rpc-protocol'
+import type { DeskpSignatureSchema } from './schemas'
 
 export const SAFE_TIER2_HOST_BUILTINS: readonly string[] = [
   'buffer',
@@ -22,30 +21,7 @@ export const SAFE_TIER2_HOST_BUILTINS: readonly string[] = [
   'path',
 ] as const
 
-export const DeskpSignatureSchema = z.object({
-  alg: z.literal('ed25519'),
-  keyId: z.string().min(1).max(120),
-  sig: z.string().min(1),
-})
-
 export type DeskpSignature = z.infer<typeof DeskpSignatureSchema>
-
-export const DeskpBundleV2ManifestSchema = DeskPluginManifestSchema.extend({
-  buildMode: z.enum(['source-jit', 'prebuilt-bundle']),
-  engines: PluginEnginesSchema,
-})
-
-export const DeskpBundleV2Schema = z.object({
-  format: z.literal('superagent-deskp-v2'),
-  exportedAt: z.number(),
-  manifest: DeskpBundleV2ManifestSchema,
-  bundleJs: z.string().min(1),
-  hostCjs: z.string().optional(),
-  assets: z.record(z.string(), z.string()).optional(),
-  sourceTsx: z.string().optional(),
-  sha256: z.string().regex(/^[a-fA-F0-9]{64}$/, 'sha256 must be 64 hex chars'),
-  signature: DeskpSignatureSchema.optional(),
-})
 
 export interface DeskpBundleV2 {
   format: 'superagent-deskp-v2'

@@ -235,6 +235,7 @@ export interface InternalRouterRunSpec {
   correlationId?: string
   depth: number
   visitedRouterIds: string[]
+  routerTargetOverridden?: boolean
 }
 
 export interface AgentSendMessageRequest {
@@ -349,6 +350,7 @@ export interface AgentServiceContract {
       clearReasoningEffort?: boolean
       modeId?: string
       clearModeId?: boolean
+      routerTargetOverridden?: boolean
     }
   ): Promise<AgentSessionMeta | null>
   renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null>
@@ -546,7 +548,7 @@ export interface WindowManagerServiceContract {
   handleWinEvent(ev: AltTabHookEvent, options?: { skipDisplayActivity?: boolean }): void
   syncTilingHotkeys(): void
   clearTilingHotkeys(): void
-  refreshFocusBorder(): void
+  refreshFocusBorder(opts?: { skipIfNoTiling?: boolean }): void
   scheduleFocusBorderSettle(delayMs?: number): void
   startFocusBorderWatch(): void
   clearFocusBorderWatch(): void
@@ -659,6 +661,7 @@ export interface HostRuntimeDeps {
   isExplorerDeckOpen?: () => boolean
   isExplorerPluginEnabled?: () => boolean
   consumeExplorerPendingPath?: () => string | null
+  registerExplorerPreviewFile?: (filePath: string, mimeType: string) => string
 }
 
 export interface FileExplorerServiceContract {
@@ -670,6 +673,7 @@ export interface FileExplorerServiceContract {
     config: ExplorerConfig
     pendingOpenPath?: string | null
   }
+  rememberDir?(dirPath: string): Promise<void>
   updateConfig(partial: Partial<ExplorerConfig>): Promise<ExplorerConfig>
   listDrives(): Promise<ExplorerDrivesResponse>
   listDir(

@@ -101,8 +101,38 @@ function matchFenceOpenLine(
 }
 
 function isFenceCloseLine(line: string, char: '`' | '~', count: number): boolean {
-  const re = new RegExp(`^(?:[ \\t]*>[ \\t]?)*[ \\t]{0,3}${char}{${count},}[ \\t]*$`)
-  return re.test(line)
+  const len = line.length
+  let i = 0
+  // 允许零个或多个前导引用前缀 `[ \t]*>[ \t]?`
+  while (i < len) {
+    let j = i
+    while (j < len && (line[j] === ' ' || line[j] === '\t')) j += 1
+    if (j < len && line[j] === '>') {
+      j += 1
+      if (j < len && (line[j] === ' ' || line[j] === '\t')) j += 1
+      i = j
+    } else {
+      break
+    }
+  }
+  // 最多 3 个前导空白字符
+  let spaces = 0
+  while (i < len && (line[i] === ' ' || line[i] === '\t') && spaces < 3) {
+    i += 1
+    spaces += 1
+  }
+  let fenceRun = 0
+  while (i < len && line[i] === char) {
+    i += 1
+    fenceRun += 1
+  }
+  if (fenceRun < count) return false
+  while (i < len) {
+    const ch = line[i]
+    if (ch !== ' ' && ch !== '\t') return false
+    i += 1
+  }
+  return true
 }
 
 function protectCurrencyDollars(segment: string): string {
@@ -537,15 +567,42 @@ const DETAILS_SINGLE_NO_SUMMARY_RE =
 const DETAILS_CLOSE_RE = /^<\/details>\s*$/i
 const SUMMARY_ONLY_RE = /^<summary>([\s\S]*?)<\/summary>\s*$/i
 
+type FragmentProcessorLike = {
+  parse: (input: string) => unknown
+  runSync: (node: unknown) => unknown
+}
+
+let cachedFragmentProcessorBreaks: FragmentProcessorLike | null = null
+let cachedFragmentProcessorNoBreaks: FragmentProcessorLike | null = null
+
+function getFragmentProcessor(breaks: boolean): FragmentProcessorLike {
+  if (breaks) {
+    if (!cachedFragmentProcessorBreaks) {
+      cachedFragmentProcessorBreaks = unified()
+        .use(remarkParse)
+        .use(remarkGfm)
+        .use(remarkMath)
+        .use(remarkGfmAlerts)
+        .use(remarkBreaks)
+        .use(remarkSafeHtml, { breaks: true }) as unknown as FragmentProcessorLike
+    }
+    return cachedFragmentProcessorBreaks
+  }
+  if (!cachedFragmentProcessorNoBreaks) {
+    cachedFragmentProcessorNoBreaks = unified()
+      .use(remarkParse)
+      .use(remarkGfm)
+      .use(remarkMath)
+      .use(remarkGfmAlerts)
+      .use(remarkSafeHtml, { breaks: false }) as unknown as FragmentProcessorLike
+  }
+  return cachedFragmentProcessorNoBreaks
+}
+
 function parseFragmentNodes(source: string, breaks: boolean): MdastNode[] {
   const trimmed = source.trim()
   if (!trimmed) return []
-  const processor = unified().use(remarkParse).use(remarkGfm).use(remarkMath)
-  processor.use(remarkGfmAlerts)
-  if (breaks) {
-    processor.use(remarkBreaks)
-  }
-  processor.use(remarkSafeHtml, { breaks })
+  const processor = getFragmentProcessor(breaks)
   const parsed = processor.parse(trimmed) as MdastNode
   const transformed = processor.runSync(parsed) as MdastNode
   return Array.isArray(transformed.children) ? transformed.children : []

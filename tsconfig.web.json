@@ -4,13 +4,23 @@
     "composite": false,
     "noEmit": true,
     "jsx": "react-jsx",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "paths": {
+      "@superagent/shared": ["./packages/shared/src/client.ts"],
+      "@superagent/shared/*": ["./packages/shared/src/*"],
+      "@superagent/builtin-plugins": ["./packages/builtin-plugins/src/index.ts"],
+      "@superagent/builtin-plugins/client": ["./packages/builtin-plugins/src/client.ts"],
+      "@superagent/builtin-plugins/client/*": ["./packages/builtin-plugins/src/client/*.ts"]
+    }
   },
   "include": [
     "packages/shared/src/**/*.ts",
     "packages/client-shell/src/**/*.ts",
     "packages/client-shell/src/**/*.tsx",
     "packages/builtin-plugins/src/client.ts",
+    "packages/builtin-plugins/src/client/**/*.ts",
+    "packages/builtin-plugins/src/plugin-deck-hud/**/*.tsx",
+    "packages/builtin-plugins/src/plugin-file-explorer/**/*.tsx",
     "packages/builtin-plugins/src/plugin-wallpaper/**/*.tsx",
     "packages/builtin-plugins/src/plugin-statusbar/**/*.tsx",
     "packages/builtin-plugins/src/plugin-launcher/**/*.ts",
