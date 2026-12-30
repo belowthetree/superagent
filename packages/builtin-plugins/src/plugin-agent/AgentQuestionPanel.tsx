@@ -1,24 +1,25 @@
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 import { Check, ChevronLeft, ChevronRight, HelpCircle } from 'lucide-react'
-import type {
-  AgentQuestionField,
-  AgentQuestionRequest,
-  AgentQuestionResponse,
+import {
+  QUESTION_OTHER_OPTION_VALUE,
+  buildDefaultQuestionValues,
+  findMissingOtherFieldIndex,
+  getQuestionOtherTextDraftKey,
+  isQuestionFieldAnswered,
+  normalizeQuestionValuesForSubmit,
+  type AgentQuestionField,
+  type AgentQuestionRequest,
+  type AgentQuestionResponse,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
-export function buildDefaultQuestionValues(
-  question: Pick<AgentQuestionRequest, 'fields'>
-): Record<string, string | number | boolean> {
-  const init: Record<string, string | number | boolean> = {}
-  for (const f of question.fields) {
-    if (f.defaultValue !== undefined) init[f.key] = f.defaultValue
-    else if (f.type === 'boolean') init[f.key] = false
-    else if (f.type === 'number') init[f.key] = 0
-    else if (f.type === 'select' && f.options?.[0]) init[f.key] = f.options[0].value
-    else init[f.key] = ''
-  }
-  return init
+export {
+  QUESTION_OTHER_OPTION_VALUE,
+  buildDefaultQuestionValues,
+  findMissingOtherFieldIndex,
+  getQuestionOtherTextDraftKey,
+  isQuestionFieldAnswered,
+  normalizeQuestionValuesForSubmit,
 }
 
 export function getQuestionFieldTabLabel(field: AgentQuestionField, index: number): string {
@@ -27,44 +28,6 @@ export function getQuestionFieldTabLabel(field: AgentQuestionField, index: numbe
     ' '
   )
   return raw.length > 16 ? `${raw.slice(0, 16)}…` : raw
-}
-
-export function isQuestionFieldAnswered(
-  field: AgentQuestionField,
-  value: string | number | boolean | undefined
-): boolean {
-  if (field.type === 'boolean') return typeof value === 'boolean'
-  if (field.type === 'number') {
-    if (typeof value === 'number') return Number.isFinite(value)
-    if (typeof value === 'string') {
-      const trimmed = value.trim()
-      return trimmed.length > 0 && Number.isFinite(Number(trimmed))
-    }
-    return false
-  }
-  if (field.type === 'select') return typeof value === 'string' && value.length > 0
-  return typeof value === 'string' && value.trim().length > 0
-}
-
-export function normalizeQuestionValuesForSubmit(
-  fields: readonly AgentQuestionField[],
-  values: Record<string, string | number | boolean>
-): Record<string, string | number | boolean> {
-  const normalized: Record<string, string | number | boolean> = { ...values }
-  for (const field of fields) {
-    if (field.type !== 'number') continue
-    const raw = normalized[field.key]
-    if (typeof raw === 'number' && Number.isFinite(raw)) continue
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      const parsed = Number(raw.trim())
-      if (Number.isFinite(parsed)) {
-        normalized[field.key] = parsed
-        continue
-      }
-    }
-    normalized[field.key] = typeof field.defaultValue === 'number' ? field.defaultValue : 0
-  }
-  return normalized
 }
 
 export interface AgentQuestionPanelProps {
@@ -89,6 +52,8 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
   const [activeFieldIndexByQuestion, setActiveFieldIndexByQuestion] = useState<
     Record<string, number>
   >({})
+  const [otherErrorKey, setOtherErrorKey] = useState<string | null>(null)
+  const otherInputRef = useRef<HTMLInputElement | null>(null)
 
   if (questions.length === 0) return null
 
@@ -215,7 +180,7 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
             >
               {fields.map((field, idx) => {
                 const selected = idx === activeFieldIdx
-                const answered = isQuestionFieldAnswered(field, mergedVals[field.key])
+                const answered = isQuestionFieldAnswered(field, mergedVals[field.key], mergedVals)
                 return (
                   <button
                     key={field.key}
@@ -285,15 +250,14 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
               </div>
 
               {activeField.type === 'select' &&
-              activeField.options &&
-              activeField.options.length > 0 ? (
+              ((activeField.options && activeField.options.length > 0) || activeField.allowOther) ? (
                 <div
                   role="radiogroup"
                   aria-label={activeField.label}
                   data-question-options={activeField.key}
                   className="flex flex-col gap-1.5"
                 >
-                  {activeField.options.map((opt) => {
+                  {(activeField.options ?? []).map((opt) => {
                     const selected = String(mergedVals[activeField.key] ?? '') === opt.value
                     return (
                       <button
@@ -302,9 +266,10 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
                         role="radio"
                         aria-checked={selected}
                         data-question-option-value={opt.value}
-                        onClick={() =>
+                        onClick={() => {
                           onChangeField(activeQuestion.questionId, activeField.key, opt.value)
-                        }
+                          setOtherErrorKey(null)
+                        }}
                         className="w-full text-left rounded-lg px-3 py-2 flex items-start gap-2.5 cursor-pointer transition-colors"
                         style={{
                           background: selected
@@ -347,6 +312,116 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
                       </button>
                     )
                   })}
+                  {activeField.allowOther &&
+                    (() => {
+                      const otherSelected =
+                        String(mergedVals[activeField.key] ?? '') === QUESTION_OTHER_OPTION_VALUE
+                      const otherDraftKey = getQuestionOtherTextDraftKey(activeField.key)
+                      const otherText = String(mergedVals[otherDraftKey] ?? '')
+                      const showOtherError =
+                        otherErrorKey === `${activeQuestion.questionId}:${activeField.key}`
+                      const otherLabel = activeField.otherLabel?.trim() || l('其他', 'Other')
+                      return (
+                        <div
+                          className="w-full rounded-lg transition-colors"
+                          style={{
+                            background: otherSelected
+                              ? 'var(--desk-bg-surface)'
+                              : 'var(--desk-bg-control)',
+                            border: showOtherError
+                              ? '1px solid var(--desk-danger)'
+                              : otherSelected
+                                ? '1px solid var(--desk-accent)'
+                                : '1px solid var(--desk-separator)',
+                            color: 'var(--desk-text-primary)',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={otherSelected}
+                            data-question-option-value={QUESTION_OTHER_OPTION_VALUE}
+                            data-question-other-option="true"
+                            onClick={() => {
+                              onChangeField(
+                                activeQuestion.questionId,
+                                activeField.key,
+                                QUESTION_OTHER_OPTION_VALUE
+                              )
+                              setOtherErrorKey(null)
+                              requestAnimationFrame(() => otherInputRef.current?.focus())
+                            }}
+                            className="w-full text-left px-3 py-2 flex items-start gap-2.5 cursor-pointer"
+                          >
+                            <span
+                              className="mt-0.5 w-4 h-4 rounded-full shrink-0 flex items-center justify-center"
+                              style={{
+                                border: otherSelected
+                                  ? '2px solid var(--desk-accent)'
+                                  : '1.5px solid var(--desk-text-secondary)',
+                              }}
+                            >
+                              {otherSelected && (
+                                <span
+                                  className="w-2 h-2 rounded-full"
+                                  style={{ background: 'var(--desk-accent)' }}
+                                />
+                              )}
+                            </span>
+                            <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+                              <span className="text-[12px] font-medium break-words">
+                                {otherLabel}
+                              </span>
+                              {!otherSelected && (
+                                <span
+                                  className="text-[11px] break-words"
+                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                >
+                                  {activeField.otherPlaceholder ||
+                                    l('输入自定义回答', 'Type a custom answer')}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                          {otherSelected && (
+                            <div className="px-3 pb-2.5 pl-[38px] flex flex-col gap-1">
+                              <input
+                                ref={otherInputRef}
+                                key={activeField.key}
+                                type="text"
+                                data-question-other-input={activeField.key}
+                                aria-label={otherLabel}
+                                value={otherText}
+                                placeholder={
+                                  activeField.otherPlaceholder ||
+                                  l('请输入自定义回答…', 'Enter your answer…')
+                                }
+                                onChange={(e) => {
+                                  const nextVal = e.target.value
+                                  onChangeField(activeQuestion.questionId, otherDraftKey, nextVal)
+                                  if (showOtherError && nextVal.trim().length > 0) {
+                                    setOtherErrorKey(null)
+                                  }
+                                }}
+                                className="desk-field w-full h-8 text-[12px]"
+                              />
+                              {showOtherError && (
+                                <span
+                                  className="text-[11px]"
+                                  style={{ color: 'var(--desk-danger)' }}
+                                  data-question-other-error={activeField.key}
+                                >
+                                  {l(
+                                    '请输入自定义回答，或选择其他选项',
+                                    'Please enter a custom answer or choose another option'
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })()}
                 </div>
               ) : activeField.type === 'boolean' ? (
                 <div
@@ -473,13 +548,23 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const missingOtherIdx = findMissingOtherFieldIndex(fields, mergedVals)
+                  if (missingOtherIdx !== -1) {
+                    setActiveFieldIdx(missingOtherIdx)
+                    setOtherErrorKey(
+                      `${activeQuestion.questionId}:${fields[missingOtherIdx].key}`
+                    )
+                    requestAnimationFrame(() => otherInputRef.current?.focus())
+                    return
+                  }
+                  setOtherErrorKey(null)
                   void onRespond(
                     activeQuestion.questionId,
                     'accept',
                     normalizeQuestionValuesForSubmit(fields, mergedVals)
                   )
-                }
+                }}
                 className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
               >
                 {l('提交', 'Submit')}

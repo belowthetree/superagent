@@ -1,27 +1,19 @@
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 import { Check, ChevronLeft, ChevronRight, ExternalLink, HelpCircle, ShieldAlert } from 'lucide-react'
-import type {
-  AgentApprovalDecision,
-  AgentApprovalRequest,
-  AgentQuestionField,
-  AgentQuestionRequest,
-  AgentQuestionResponse,
+import {
+  QUESTION_OTHER_OPTION_VALUE,
+  buildDefaultQuestionValues,
+  findMissingOtherFieldIndex,
+  getQuestionOtherTextDraftKey,
+  isQuestionFieldAnswered,
+  normalizeQuestionValuesForSubmit,
+  type AgentApprovalDecision,
+  type AgentApprovalRequest,
+  type AgentQuestionField,
+  type AgentQuestionRequest,
+  type AgentQuestionResponse,
 } from '@superagent/shared'
 import { isSafeExternalHttpUrl } from '../lib/network-policy'
-
-function buildDefaultValues(
-  question: Pick<AgentQuestionRequest, 'fields'>
-): Record<string, string | number | boolean> {
-  const init: Record<string, string | number | boolean> = {}
-  for (const f of question.fields) {
-    if (f.defaultValue !== undefined) init[f.key] = f.defaultValue
-    else if (f.type === 'boolean') init[f.key] = false
-    else if (f.type === 'number') init[f.key] = 0
-    else if (f.type === 'select' && f.options?.[0]) init[f.key] = f.options[0].value
-    else init[f.key] = ''
-  }
-  return init
-}
 
 function getFieldTabLabel(field: AgentQuestionField, index: number): string {
   const raw = (field.header?.trim() || field.label.trim() || field.key || `Q${index + 1}`).replace(
@@ -29,44 +21,6 @@ function getFieldTabLabel(field: AgentQuestionField, index: number): string {
     ' '
   )
   return raw.length > 14 ? `${raw.slice(0, 14)}…` : raw
-}
-
-function isFieldAnswered(
-  field: AgentQuestionField,
-  value: string | number | boolean | undefined
-): boolean {
-  if (field.type === 'boolean') return typeof value === 'boolean'
-  if (field.type === 'number') {
-    if (typeof value === 'number') return Number.isFinite(value)
-    if (typeof value === 'string') {
-      const trimmed = value.trim()
-      return trimmed.length > 0 && Number.isFinite(Number(trimmed))
-    }
-    return false
-  }
-  if (field.type === 'select') return typeof value === 'string' && value.length > 0
-  return typeof value === 'string' && value.trim().length > 0
-}
-
-function normalizeValuesForSubmit(
-  fields: readonly AgentQuestionField[],
-  values: Record<string, string | number | boolean>
-): Record<string, string | number | boolean> {
-  const normalized: Record<string, string | number | boolean> = { ...values }
-  for (const field of fields) {
-    if (field.type !== 'number') continue
-    const raw = normalized[field.key]
-    if (typeof raw === 'number' && Number.isFinite(raw)) continue
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      const parsed = Number(raw.trim())
-      if (Number.isFinite(parsed)) {
-        normalized[field.key] = parsed
-        continue
-      }
-    }
-    normalized[field.key] = typeof field.defaultValue === 'number' ? field.defaultValue : 0
-  }
-  return normalized
 }
 
 export const ApprovalCard: React.FC<{
@@ -151,12 +105,14 @@ export const QuestionCard: React.FC<{
 }> = ({ question, onRespond, draftValues, onChangeDraft }) => {
   const [busy, setBusy] = useState(false)
   const [localValues, setLocalValues] = useState<Record<string, string | number | boolean>>(() =>
-    buildDefaultValues(question)
+    buildDefaultQuestionValues(question)
   )
   const [activeFieldIdx, setActiveFieldIdx] = useState(0)
+  const [otherErrorKey, setOtherErrorKey] = useState<string | null>(null)
+  const otherInputRef = useRef<HTMLInputElement | null>(null)
 
   const values: Record<string, string | number | boolean> = {
-    ...buildDefaultValues(question),
+    ...buildDefaultQuestionValues(question),
     ...(draftValues ?? localValues),
   }
 
@@ -169,12 +125,22 @@ export const QuestionCard: React.FC<{
   }
 
   const submit = async (action: AgentQuestionResponse['action']) => {
+    if (action === 'accept') {
+      const missingOtherIdx = findMissingOtherFieldIndex(question.fields, values)
+      if (missingOtherIdx !== -1) {
+        setActiveFieldIdx(missingOtherIdx)
+        setOtherErrorKey(`${question.questionId}:${question.fields[missingOtherIdx].key}`)
+        requestAnimationFrame(() => otherInputRef.current?.focus())
+        return
+      }
+      setOtherErrorKey(null)
+    }
     setBusy(true)
     try {
       await onRespond(
         question.questionId,
         action === 'accept'
-          ? { action, content: normalizeValuesForSubmit(question.fields, values) }
+          ? { action, content: normalizeQuestionValuesForSubmit(question.fields, values) }
           : { action }
       )
     } finally {
@@ -240,7 +206,7 @@ export const QuestionCard: React.FC<{
         >
           {fields.map((field, idx) => {
             const selected = idx === safeFieldIdx
-            const answered = isFieldAnswered(field, values[field.key])
+            const answered = isQuestionFieldAnswered(field, values[field.key], values)
             return (
               <button
                 key={field.key}
@@ -282,15 +248,14 @@ export const QuestionCard: React.FC<{
             </span>
           )}
           {activeField.type === 'select' &&
-          activeField.options &&
-          activeField.options.length > 0 ? (
+          ((activeField.options && activeField.options.length > 0) || activeField.allowOther) ? (
             <div
               role="radiogroup"
               aria-label={activeField.label}
               data-question-options={activeField.key}
               className="flex flex-col gap-1.5"
             >
-              {activeField.options.map((opt) => {
+              {(activeField.options ?? []).map((opt) => {
                 const selected = String(values[activeField.key] ?? '') === opt.value
                 return (
                   <button
@@ -299,7 +264,10 @@ export const QuestionCard: React.FC<{
                     role="radio"
                     aria-checked={selected}
                     data-question-option-value={opt.value}
-                    onClick={() => updateField(activeField.key, opt.value)}
+                    onClick={() => {
+                      updateField(activeField.key, opt.value)
+                      setOtherErrorKey(null)
+                    }}
                     className="w-full text-left rounded-lg px-3 py-2 flex items-start gap-2.5"
                     style={{
                       background: selected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
@@ -335,6 +303,105 @@ export const QuestionCard: React.FC<{
                   </button>
                 )
               })}
+              {activeField.allowOther &&
+                (() => {
+                  const otherSelected =
+                    String(values[activeField.key] ?? '') === QUESTION_OTHER_OPTION_VALUE
+                  const otherDraftKey = getQuestionOtherTextDraftKey(activeField.key)
+                  const otherText = String(values[otherDraftKey] ?? '')
+                  const showOtherError =
+                    otherErrorKey === `${question.questionId}:${activeField.key}`
+                  const otherLabel = activeField.otherLabel?.trim() || '其他'
+                  return (
+                    <div
+                      className="w-full rounded-lg"
+                      style={{
+                        background: otherSelected
+                          ? 'var(--desk-bg-surface)'
+                          : 'var(--desk-bg-control)',
+                        border: showOtherError
+                          ? '1px solid var(--desk-danger)'
+                          : otherSelected
+                            ? '1px solid var(--desk-accent)'
+                            : '1px solid var(--desk-separator)',
+                        color: 'var(--desk-text-primary)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={otherSelected}
+                        data-question-option-value={QUESTION_OTHER_OPTION_VALUE}
+                        data-question-other-option="true"
+                        onClick={() => {
+                          updateField(activeField.key, QUESTION_OTHER_OPTION_VALUE)
+                          setOtherErrorKey(null)
+                          requestAnimationFrame(() => otherInputRef.current?.focus())
+                        }}
+                        className="w-full text-left px-3 py-2 flex items-start gap-2.5"
+                      >
+                        <span
+                          className="mt-0.5 w-4 h-4 rounded-full shrink-0 flex items-center justify-center"
+                          style={{
+                            border: otherSelected
+                              ? '2px solid var(--desk-accent)'
+                              : '1.5px solid var(--desk-text-secondary)',
+                          }}
+                        >
+                          {otherSelected && (
+                            <span
+                              className="w-2 h-2 rounded-full"
+                              style={{ background: 'var(--desk-accent)' }}
+                            />
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+                          <span className="text-[12px] font-medium break-words">
+                            {otherLabel}
+                          </span>
+                          {!otherSelected && (
+                            <span
+                              className="text-[11px] break-words"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                            >
+                              {activeField.otherPlaceholder || '输入自定义回答'}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                      {otherSelected && (
+                        <div className="px-3 pb-2.5 pl-[38px] flex flex-col gap-1">
+                          <input
+                            ref={otherInputRef}
+                            key={activeField.key}
+                            type="text"
+                            data-question-other-input={activeField.key}
+                            aria-label={otherLabel}
+                            value={otherText}
+                            placeholder={activeField.otherPlaceholder || '请输入自定义回答…'}
+                            onChange={(e) => {
+                              const nextVal = e.target.value
+                              updateField(otherDraftKey, nextVal)
+                              if (showOtherError && nextVal.trim().length > 0) {
+                                setOtherErrorKey(null)
+                              }
+                            }}
+                            className="m-field w-full"
+                          />
+                          {showOtherError && (
+                            <span
+                              className="text-[11px]"
+                              style={{ color: 'var(--desk-danger)' }}
+                              data-question-other-error={activeField.key}
+                            >
+                              请输入自定义回答，或选择其他选项
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })()}
             </div>
           ) : activeField.type === 'boolean' ? (
             <div
@@ -540,7 +607,7 @@ export const QuestionTabsGroup: React.FC<{
           setDraftsById((prev) => ({
             ...prev,
             [activeQuestion.questionId]: {
-              ...buildDefaultValues(activeQuestion),
+              ...buildDefaultQuestionValues(activeQuestion),
               ...(prev[activeQuestion.questionId] ?? {}),
               [key]: value,
             },

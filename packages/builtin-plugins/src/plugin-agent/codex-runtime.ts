@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import path from 'node:path'
 import {
   expandEnvPlaceholders,
+  normalizeQuestionValuesForSubmit,
   type AcpTestResult,
   type AgentApprovalDecision,
   type AgentEvent,
@@ -313,6 +314,12 @@ function buildQuestionFieldsFromCodex(rawQuestions: unknown): AgentQuestionField
         return null
       })
       .filter((x): x is AgentQuestionOption => x !== null)
+    const allowOther =
+      options.length > 0 &&
+      (q.isOther === true ||
+        q.is_other === true ||
+        q.allowOther === true ||
+        q.allow_other === true)
     fields.push({
       key,
       ...(header ? { header } : {}),
@@ -320,6 +327,7 @@ function buildQuestionFieldsFromCodex(rawQuestions: unknown): AgentQuestionField
       type: options.length > 0 ? 'select' : 'string',
       required: true,
       ...(options.length > 0 ? { options } : {}),
+      ...(allowOther ? { allowOther: true } : {}),
     })
   }
   return fields
@@ -331,7 +339,7 @@ function mapCodexAnswers(
 ): Record<string, { answers: string[] }> {
   const out: Record<string, { answers: string[] }> = {}
   if (response.action !== 'accept') return out
-  const content = response.content ?? {}
+  const content = normalizeQuestionValuesForSubmit(fields, response.content ?? {})
   for (const field of fields) {
     const val = content[field.key]
     if (val !== undefined && val !== null && String(val).length > 0) {

@@ -20,6 +20,7 @@ import {
 import {
   enrichProviderModeOption,
   expandEnvPlaceholders,
+  normalizeQuestionValuesForSubmit,
   type AcpTestResult,
   type AgentApprovalDecision,
   type AgentEvent,
@@ -277,8 +278,51 @@ function appendTerminalChunk(entry: AcpTerminalEntry, text: string): void {
   }
 }
 
-function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionField[] {
-  const fields: AgentQuestionField[] = []
+const OTHER_SUFFIX_TEXT_RE =
+  /\s*(?:\(\s*(?:other|custom|其他|其它|自定义)\s*\)|（\s*(?:other|custom|其他|其它|自定义)\s*）|[-–—:]\s*(?:other|custom|其他|其它|自定义))$/i
+const OTHER_SEPARATOR_KEY_RE = /^(.*?)(?:[_.:-]+|\s+)(?:other|custom)$/i
+const OTHER_CAMEL_KEY_RE = /^(.+?)(?:Other|Custom)$/
+const INDEXED_OTHER_KEY_RE = /^(?:other|custom)[_-]?(\d+)$/i
+const INDEXED_QUESTION_KEY_RE = /^(?:q|question|field|answer|item)[_-]?(\d+)$/i
+const GENERIC_OTHER_KEY_RE = /^(?:other|custom|other[_-]?(?:text|input|answer|value))$/i
+const GENERIC_OTHER_LABEL_RE = /^(?:other|custom|其他|其它|自定义)$/i
+const EXPLICIT_OTHER_OPTION_RE = /^(?:other|其他|其它)$/i
+
+function extractOtherBaseKey(key: string): string | null {
+  const trimmed = key.trim()
+  if (!trimmed) return null
+  if (OTHER_SUFFIX_TEXT_RE.test(trimmed)) {
+    const base = trimmed.replace(OTHER_SUFFIX_TEXT_RE, '').trim()
+    return base.length > 0 ? base : null
+  }
+  const sepMatch = OTHER_SEPARATOR_KEY_RE.exec(trimmed)
+  if (sepMatch) {
+    const base = sepMatch[1].trim()
+    return base.length > 0 ? base : null
+  }
+  const camelMatch = OTHER_CAMEL_KEY_RE.exec(trimmed)
+  if (camelMatch) {
+    const base = camelMatch[1].trim()
+    return base.length > 0 ? base : null
+  }
+  return null
+}
+
+function pickNearestEligibleIndex(indices: number[], candIdx: number): number {
+  let bestPreceding = -1
+  let bestFollowing = -1
+  for (const idx of indices) {
+    if (idx < candIdx && idx > bestPreceding) {
+      bestPreceding = idx
+    } else if (idx > candIdx && (bestFollowing === -1 || idx < bestFollowing)) {
+      bestFollowing = idx
+    }
+  }
+  return bestPreceding !== -1 ? bestPreceding : bestFollowing
+}
+
+export function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionField[] {
+  const rawFields: AgentQuestionField[] = []
   const raw = req as { requestedSchema?: { properties?: Record<string, unknown>; required?: unknown } }
   const props = raw.requestedSchema?.properties
   const requiredSet = new Set<string>(
@@ -286,7 +330,7 @@ function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionFie
       ? raw.requestedSchema.required.filter((k): k is string => typeof k === 'string')
       : []
   )
-  if (!props || typeof props !== 'object') return fields
+  if (!props || typeof props !== 'object') return rawFields
   for (const [key, specRaw] of Object.entries(props)) {
     if (!specRaw || typeof specRaw !== 'object') continue
     const spec = specRaw as {
@@ -324,7 +368,7 @@ function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionFie
       typeof spec.default === 'boolean'
         ? spec.default
         : undefined
-    fields.push({
+    rawFields.push({
       key,
       label: spec.title || key,
       ...(spec.description ? { description: spec.description } : {}),
@@ -334,7 +378,128 @@ function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionFie
       ...(options ? { options } : {}),
     })
   }
-  return fields
+
+  const selectIndices: number[] = []
+  for (let i = 0; i < rawFields.length; i += 1) {
+    const f = rawFields[i]
+    if (f.type === 'select' && Array.isArray(f.options) && f.options.length > 0) {
+      selectIndices.push(i)
+    }
+  }
+  const mergedIndices = new Set<number>()
+
+  const isEligibleParent = (idx: number): boolean => {
+    const sel = rawFields[idx]
+    return (
+      sel.type === 'select' &&
+      Array.isArray(sel.options) &&
+      sel.options.length > 0 &&
+      !sel.allowOther
+    )
+  }
+
+  for (let candIdx = 0; candIdx < rawFields.length; candIdx += 1) {
+    const cand = rawFields[candIdx]
+    if (cand.type !== 'string' || cand.required) continue
+
+    let matchedParentIdx = -1
+
+    // 1. Key match (suffix or indexed key pair)
+    const baseKey = extractOtherBaseKey(cand.key)
+    if (baseKey) {
+      const keyMatches = selectIndices.filter(
+        (selIdx) => isEligibleParent(selIdx) && rawFields[selIdx].key === baseKey
+      )
+      if (keyMatches.length > 0) {
+        matchedParentIdx = pickNearestEligibleIndex(keyMatches, candIdx)
+      }
+    }
+    if (matchedParentIdx === -1) {
+      const indexedOther = INDEXED_OTHER_KEY_RE.exec(cand.key.trim())
+      if (indexedOther) {
+        const idxNum = indexedOther[1]
+        const indexedMatches = selectIndices.filter((selIdx) => {
+          if (!isEligibleParent(selIdx)) return false
+          const qMatch = INDEXED_QUESTION_KEY_RE.exec(rawFields[selIdx].key.trim())
+          return Boolean(qMatch && qMatch[1] === idxNum)
+        })
+        if (indexedMatches.length > 0) {
+          matchedParentIdx = pickNearestEligibleIndex(indexedMatches, candIdx)
+        }
+      }
+    }
+
+    // 2. Label / title base match
+    if (matchedParentIdx === -1) {
+      const trimmedLabel = cand.label.trim()
+      if (OTHER_SUFFIX_TEXT_RE.test(trimmedLabel)) {
+        const baseLabel = trimmedLabel.replace(OTHER_SUFFIX_TEXT_RE, '').trim()
+        if (baseLabel.length > 0) {
+          const labelMatches = selectIndices.filter((selIdx) => {
+            if (!isEligibleParent(selIdx)) return false
+            const sel = rawFields[selIdx]
+            return (
+              sel.label.trim() === baseLabel ||
+              sel.header?.trim() === baseLabel ||
+              sel.key === baseLabel
+            )
+          })
+          if (labelMatches.length > 0) {
+            matchedParentIdx = pickNearestEligibleIndex(labelMatches, candIdx)
+          }
+        }
+      }
+    }
+
+    // 3. Single-select generic adjacency fallback
+    if (
+      matchedParentIdx === -1 &&
+      selectIndices.length === 1 &&
+      candIdx === selectIndices[0] + 1 &&
+      isEligibleParent(selectIndices[0]) &&
+      (GENERIC_OTHER_KEY_RE.test(cand.key.trim()) ||
+        GENERIC_OTHER_LABEL_RE.test(cand.label.trim()))
+    ) {
+      matchedParentIdx = selectIndices[0]
+    }
+
+    if (matchedParentIdx === -1) continue
+
+    const sel = rawFields[matchedParentIdx]
+    sel.allowOther = true
+    sel.otherKey = cand.key
+
+    const candDesc = cand.description?.trim()
+    if (candDesc && candDesc !== sel.description?.trim()) {
+      sel.otherPlaceholder = candDesc
+    }
+    if (
+      sel.defaultValue === undefined &&
+      typeof cand.defaultValue === 'string' &&
+      cand.defaultValue.trim().length > 0
+    ) {
+      sel.defaultValue = cand.defaultValue.trim()
+    }
+    if (sel.options && sel.options.length > 1) {
+      const existingOtherIdx = sel.options.findIndex(
+        (opt) =>
+          EXPLICIT_OTHER_OPTION_RE.test(opt.value.trim()) ||
+          EXPLICIT_OTHER_OPTION_RE.test(opt.label.trim())
+      )
+      if (existingOtherIdx !== -1) {
+        const [removed] = sel.options.splice(existingOtherIdx, 1)
+        sel.otherOptionValue = removed.value
+        sel.otherLabel = removed.label
+        if (!sel.otherPlaceholder && removed.description) {
+          sel.otherPlaceholder = removed.description
+        }
+      }
+    }
+
+    mergedIndices.add(candIdx)
+  }
+
+  return rawFields.filter((_f, idx) => !mergedIndices.has(idx))
 }
 
 function isEmptyRecord(val: unknown): boolean {
@@ -2721,7 +2886,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     if (answer.action === 'accept') {
       return {
         action: 'accept',
-        ...(answer.content ? { content: answer.content } : {}),
+        ...(answer.content
+          ? { content: normalizeQuestionValuesForSubmit(fields, answer.content) }
+          : {}),
       }
     }
     return { action: answer.action }

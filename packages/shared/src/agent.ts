@@ -814,6 +814,155 @@ export interface AgentQuestionField {
   required?: boolean
   defaultValue?: string | number | boolean
   options?: AgentQuestionOption[]
+  /** 是否在单选选项末尾提供「其他」自定义输入选项 */
+  allowOther?: boolean
+  /** 「其他」选项展示文案（未指定时由 UI 按语言回退为「其他」/「Other」） */
+  otherLabel?: string
+  /** 「其他」自定义输入框占位提示 */
+  otherPlaceholder?: string
+  /** 当底层协议将「其他」拆分为独立属性字段时记录其 key（如 ACP `*_other`） */
+  otherKey?: string
+  /** 当原枚举选项已包含「other/其他」并折叠进内置「其他」选项时记录其原值 */
+  otherOptionValue?: string
+}
+
+export const QUESTION_OTHER_OPTION_VALUE = '__superagent_question_other__'
+
+export function getQuestionOtherTextDraftKey(fieldKey: string): string {
+  return `__superagent_question_other_text__:${fieldKey}`
+}
+
+export function buildDefaultQuestionValues(
+  question: Pick<AgentQuestionRequest, 'fields'>
+): Record<string, string | number | boolean> {
+  const init: Record<string, string | number | boolean> = {}
+  for (const f of question.fields) {
+    if (f.defaultValue !== undefined) {
+      if (f.type === 'select' && f.allowOther) {
+        const defStr = String(f.defaultValue)
+        const matchesOption = (f.options ?? []).some((opt) => opt.value === defStr)
+        if (!matchesOption && defStr.length > 0) {
+          init[f.key] = QUESTION_OTHER_OPTION_VALUE
+          init[getQuestionOtherTextDraftKey(f.key)] = defStr
+        } else {
+          init[f.key] = f.defaultValue
+        }
+      } else {
+        init[f.key] = f.defaultValue
+      }
+    } else if (f.type === 'boolean') {
+      init[f.key] = false
+    } else if (f.type === 'number') {
+      init[f.key] = 0
+    } else if (f.type === 'select' && f.options?.[0]) {
+      init[f.key] = f.options[0].value
+    } else if (f.type === 'select' && f.allowOther) {
+      init[f.key] = QUESTION_OTHER_OPTION_VALUE
+      init[getQuestionOtherTextDraftKey(f.key)] = ''
+    } else {
+      init[f.key] = ''
+    }
+  }
+  return init
+}
+
+export function isQuestionFieldAnswered(
+  field: AgentQuestionField,
+  value: string | number | boolean | undefined,
+  allValues?: Record<string, string | number | boolean>
+): boolean {
+  if (field.type === 'boolean') return typeof value === 'boolean'
+  if (field.type === 'number') {
+    if (typeof value === 'number') return Number.isFinite(value)
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      return trimmed.length > 0 && Number.isFinite(Number(trimmed))
+    }
+    return false
+  }
+  if (field.type === 'select') {
+    if (typeof value !== 'string' || value.length === 0) return false
+    if (field.allowOther && value === QUESTION_OTHER_OPTION_VALUE) {
+      const rawOther = allValues?.[getQuestionOtherTextDraftKey(field.key)]
+      return typeof rawOther === 'string' && rawOther.trim().length > 0
+    }
+    return true
+  }
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+export function findMissingOtherFieldIndex(
+  fields: readonly AgentQuestionField[],
+  values: Record<string, string | number | boolean>
+): number {
+  for (let i = 0; i < fields.length; i += 1) {
+    const field = fields[i]
+    if (
+      field.type === 'select' &&
+      field.allowOther &&
+      values[field.key] === QUESTION_OTHER_OPTION_VALUE
+    ) {
+      const rawOther = values[getQuestionOtherTextDraftKey(field.key)]
+      if (typeof rawOther !== 'string' || rawOther.trim().length === 0) {
+        return i
+      }
+    }
+  }
+  return -1
+}
+
+export function normalizeQuestionValuesForSubmit(
+  fields: readonly AgentQuestionField[],
+  values: Record<string, string | number | boolean>
+): Record<string, string | number | boolean> {
+  const normalized: Record<string, string | number | boolean> = { ...values }
+  for (const field of fields) {
+    const otherDraftKey = getQuestionOtherTextDraftKey(field.key)
+    const rawOtherText = normalized[otherDraftKey]
+    delete normalized[otherDraftKey]
+
+    if (field.type === 'select' && field.allowOther) {
+      const selected = normalized[field.key]
+      if (selected === QUESTION_OTHER_OPTION_VALUE) {
+        const customText = typeof rawOtherText === 'string' ? rawOtherText.trim() : ''
+        if (field.otherKey) {
+          if (field.otherOptionValue !== undefined) {
+            normalized[field.key] = field.otherOptionValue
+          } else {
+            delete normalized[field.key]
+          }
+          if (customText.length > 0) {
+            normalized[field.otherKey] = customText
+          } else {
+            delete normalized[field.otherKey]
+          }
+        } else {
+          normalized[field.key] = customText
+        }
+      } else if (
+        field.otherKey &&
+        typeof selected === 'string' &&
+        selected.length > 0 &&
+        selected !== field.otherOptionValue
+      ) {
+        delete normalized[field.otherKey]
+      }
+      continue
+    }
+
+    if (field.type !== 'number') continue
+    const raw = normalized[field.key]
+    if (typeof raw === 'number' && Number.isFinite(raw)) continue
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const parsed = Number(raw.trim())
+      if (Number.isFinite(parsed)) {
+        normalized[field.key] = parsed
+        continue
+      }
+    }
+    normalized[field.key] = typeof field.defaultValue === 'number' ? field.defaultValue : 0
+  }
+  return normalized
 }
 
 export interface AgentQuestionRequest {
