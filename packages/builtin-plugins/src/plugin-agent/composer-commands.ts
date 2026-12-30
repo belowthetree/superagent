@@ -4,7 +4,7 @@ const CLIENT_SLASH_COMMAND_DESCRIPTIONS_EN: Readonly<Record<string, string>> = {
   new: 'Start a new session (resets the current router session in router mode)',
   clear: 'Clear current chat and start a new session (triggers /clear hook in router mode)',
   compact: 'Compact earlier messages into a summary checkpoint',
-  memory: 'Toggle the long-term memory sidebar',
+  memory: 'Open or close the long-term memory dialog',
   tools: 'Open tool control and external MCP settings',
   usage: 'Open usage and quota monitoring',
   settings: 'Open the Settings window',
@@ -46,7 +46,7 @@ export const CLIENT_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
   },
   {
     name: 'memory',
-    description: '打开或收起长期记忆侧栏',
+    description: '打开或关闭长期记忆弹窗',
     source: 'client',
     kind: 'command',
     execution: 'immediate',

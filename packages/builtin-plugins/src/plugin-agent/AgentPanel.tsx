@@ -10,7 +10,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Edit3,
   ImagePlus,
   Layers,
   ListPlus,
@@ -27,7 +26,6 @@ import {
   ShieldPlus,
   Sparkles,
   Square,
-  Trash2,
   X,
 } from 'lucide-react'
 import {
@@ -106,6 +104,7 @@ import {
 } from './ConversationStream'
 import { ContextWindowMeter } from './ContextWindowMeter'
 import { SessionSwitcherModal } from './SessionSwitcherModal'
+import { LongTermMemoryModal } from './LongTermMemoryModal'
 import {
   CLOSED_SESSION_SWITCHER,
   buildRecentSwitchableSessions,
@@ -455,7 +454,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   onSwitchToDeck,
   onClose,
 }) => {
-  const { l, t, locale, formatDateTime } = useI18n()
+  const { l, t, locale } = useI18n()
   const starterPrompts = useMemo(
     () => [
       l('列出当前打开的窗口与所在屏幕', 'List currently open windows and their displays'),
@@ -627,9 +626,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
     return 252
   })
-  const [rightTab, setRightTab] = useState<'none' | 'memory'>(
-    initialContext?.initialTab === 'memory' ? 'memory' : 'none'
+  const [memoryModalOpen, setMemoryModalOpen] = useState<boolean>(
+    initialContext?.initialTab === 'memory'
   )
+  const [memoryModalSaving, setMemoryModalSaving] = useState(false)
+  const [memoryModalError, setMemoryModalError] = useState<string | null>(null)
   const [deckConfig, setDeckConfig] = useState<DeckConfig | null>(null)
 
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
@@ -701,11 +702,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [fileSuggestRetryTick, setFileSuggestRetryTick] = useState(0)
   const [inlineNotice, setInlineNotice] = useState<string | null>(null)
   const [memories, setMemories] = useState<AgentMemoryEntry[]>([])
-  const [memoryBannerOpen, setMemoryBannerOpen] = useState(false)
-  const [newMemoryText, setNewMemoryText] = useState('')
-  const [newMemoryTags, setNewMemoryTags] = useState('')
-  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null)
-  const [editingMemoryText, setEditingMemoryText] = useState('')
   const [routers, setRouters] = useState<RouterAgentConfig[]>([])
 
   const [input, setInput] = useState('')
@@ -1904,7 +1900,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             flushDraftImmediate(null)
             setPendingUserMessage(null)
             setQueuedMessages([])
-            setMemoryBannerOpen(false)
             activeSessionIdRef.current = created.id
             activeSessionRef.current = created
             setActiveSessionId(created.id)
@@ -2085,8 +2080,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           return
         }
         if (name === 'memory') {
-          setRightTab((t) => (t === 'memory' ? 'none' : 'memory'))
-          showNotice(l('已切换长期记忆侧栏', 'Toggled long-term memory sidebar'))
+          setMemoryModalError(null)
+          setMemoryModalOpen((open) => !open)
+          showNotice(l('已切换长期记忆弹窗', 'Toggled long-term memory dialog'))
           return
         }
         if (name === 'tools') {
@@ -2376,7 +2372,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return
     }
     if (initialContext.initialTab === 'memory') {
-      setRightTab('memory')
+      openMemoryModal()
       return
     }
     if (initialContext.focusSessionId) {
@@ -2480,6 +2476,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setLightboxImage(null)
         return
       }
+      if (memoryModalOpen) {
+        e.preventDefault()
+        closeMemoryModal()
+        return
+      }
       if (reasoningPopoverOpen) {
         e.preventDefault()
         setReasoningPopoverOpen(false)
@@ -2507,7 +2508,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose, isHome, lightboxImage, reasoningPopoverOpen, policyPopoverOpen, modelPickerOpen])
+  }, [
+    onClose,
+    isHome,
+    lightboxImage,
+    memoryModalOpen,
+    reasoningPopoverOpen,
+    policyPopoverOpen,
+    modelPickerOpen,
+  ])
 
   const acpRuntimeEntries = useMemo(
     () =>
@@ -3240,7 +3249,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     setModelPickerOpen(false)
     setReasoningPopoverOpen(false)
     setPolicyPopoverOpen(false)
-    setMemoryBannerOpen(false)
     const el = textareaRef.current
     if (!el || el.disabled) return
     el.focus()
@@ -3835,7 +3843,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     setPendingUserMessage(null)
     setQueuedMessages([])
     setErrorBanner(null)
-    setMemoryBannerOpen(false)
     activeSessionIdRef.current = created.id
     activeSessionRef.current = created
     setActiveSessionId(created.id)
@@ -3978,21 +3985,35 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [rpc]
   )
 
-  const handleAddMemory = async () => {
-    const text = normalizeMemoryLine(newMemoryText)
-    if (!text) return
-    const tags = newMemoryTags
-      .split(/[,，\s]+/)
-      .map((t) => t.trim())
-      .filter(Boolean)
+  const openMemoryModal = useCallback(() => {
+    setMemoryModalError(null)
+    setMemoryModalOpen(true)
+  }, [])
+
+  const closeMemoryModal = useCallback(() => {
+    setMemoryModalOpen(false)
+    setMemoryModalError(null)
+  }, [])
+
+  const handleSaveMemories = async (lines: Array<{ text: string }>) => {
+    setMemoryModalSaving(true)
+    setMemoryModalError(null)
     try {
-      await rpc.invoke('agent.addMemory', text, tags, activeSessionId ?? undefined)
-      setNewMemoryText('')
-      setNewMemoryTags('')
-      const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
-      if (Array.isArray(next)) setMemories(next)
+      const saved = await rpc.invoke<AgentMemoryEntry[]>('agent.replaceMemories', lines, {
+        sourceSessionId: activeSessionId ?? undefined,
+      })
+      if (Array.isArray(saved)) {
+        setMemories(saved)
+      } else {
+        const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
+        if (Array.isArray(next)) setMemories(next)
+      }
+      setMemoryModalOpen(false)
+      showNotice(l('长期记忆已保存', 'Long-term memory saved'))
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : String(err))
+      setMemoryModalError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setMemoryModalSaving(false)
     }
   }
 
@@ -4109,9 +4130,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         )}
 
         <button
-          onClick={() => setRightTab((t) => (t === 'memory' ? 'none' : 'memory'))}
-          className={`desk-btn desk-btn-sm desk-pressable ${rightTab === 'memory' ? 'desk-btn-primary' : 'desk-btn-ghost'}`}
-          title={l('管理长期记忆', 'Manage long-term memory')}
+          onClick={() => (memoryModalOpen ? closeMemoryModal() : openMemoryModal())}
+          className={`desk-btn desk-btn-sm desk-pressable ${memoryModalOpen ? 'desk-btn-primary' : 'desk-btn-ghost'}`}
+          title={l('查看与编辑长期记忆', 'View and edit long-term memory')}
         >
           <Brain size={13} />
           <span>{l('记忆', 'Memory')}</span>
@@ -4288,7 +4309,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <button
                       type="button"
-                      onClick={() => setMemoryBannerOpen((v) => !v)}
+                      onClick={openMemoryModal}
                       className="flex items-center gap-1.5 cursor-pointer hover:opacity-100 opacity-85"
                       style={{ color: 'var(--desk-text-secondary)' }}
                     >
@@ -4305,45 +4326,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                               { count, max: maxLines }
                             )}
                       </span>
-                      <ChevronDown
-                        size={11}
-                        style={{
-                          transform: memoryBannerOpen ? 'rotate(180deg)' : undefined,
-                          transition: 'transform 150ms',
-                        }}
-                      />
                     </button>
                     <button
                       type="button"
-                      onClick={() => setRightTab('memory')}
+                      onClick={openMemoryModal}
                       className="text-[10.5px] cursor-pointer hover:opacity-100 opacity-75"
                       style={{ color: 'var(--desk-accent)' }}
                     >
-                      {l('编辑记忆', 'Edit memory')}
+                      {l('查看与编辑', 'View & edit')}
                     </button>
                   </div>
-                  {memoryBannerOpen && (
-                    <div
-                      className="rounded-lg px-2.5 py-2 text-[11px] flex flex-col gap-1"
-                      style={{
-                        background: 'var(--desk-bg-control)',
-                        border: '1px solid var(--desk-separator)',
-                        color: 'var(--desk-text-secondary)',
-                      }}
-                    >
-                      {displayLines.length === 0 ? (
-                        <span>
-                          {l('当前暂无可注入的长期记忆', 'No long-term memory entries to inject')}
-                        </span>
-                      ) : (
-                        displayLines.map((line, i) => (
-                          <div key={`inj-${i}`} className="truncate" title={line}>
-                            {i + 1}. {line}
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  )}
                 </div>
               </div>
             )
@@ -5632,217 +5624,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </div>
           </div>
         </section>
-
-        {/* 右侧：透明记忆抽屉 */}
-        {rightTab === 'memory' && (
-          <aside
-            className="w-[290px] shrink-0 flex flex-col min-h-0"
-            style={{ borderLeft: '1px solid var(--desk-separator)' }}
-          >
-            <div
-              className="px-3 py-2 flex items-center justify-between text-[12px] font-semibold"
-              style={{ borderBottom: '1px solid var(--desk-separator)' }}
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span>{l('透明长期记忆', 'Long-Term Memory')}</span>
-                <span
-                  className={`desk-chip text-[10px] tabular-nums ${
-                    memories.length >= MAX_MEMORY_LINES ? 'desk-chip-warning' : ''
-                  }`}
-                >
-                  {l('{count} / {max} 行', '{count} / {max} lines', {
-                    count: memories.length,
-                    max: MAX_MEMORY_LINES,
-                  })}
-                </span>
-              </div>
-              <button
-                onClick={() => setRightTab('none')}
-                className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost"
-                aria-label={l('收起侧栏', 'Close sidebar')}
-              >
-                <X size={12} />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-2.5 text-[11.5px]">
-              {memories.length > MAX_MEMORY_LINES && (
-                <div
-                  className="text-[11px] px-2.5 py-1.5 rounded-lg"
-                  style={{
-                    background: 'var(--desk-warning-soft)',
-                    color: 'var(--desk-warning)',
-                    border: '1px solid var(--desk-warning)',
-                  }}
-                >
-                  {l(
-                    '当前 {count}/{max} 行（超出上限，下次整理时将自动收敛至 {max} 行）',
-                    'Currently {count}/{max} lines (over limit; will auto-compact to {max} lines on next consolidation)',
-                    { count: memories.length, max: MAX_MEMORY_LINES }
-                  )}
-                </div>
-              )}
-              {memories.length === MAX_MEMORY_LINES && (
-                <div
-                  className="text-[11px] px-2.5 py-1.5 rounded-lg"
-                  style={{
-                    background: 'var(--desk-bg-control)',
-                    color: 'var(--desk-text-secondary)',
-                    border: '1px solid var(--desk-separator)',
-                  }}
-                >
-                  {l(
-                    '已达 {max} 行上限，请先编辑合并或删除旧条目',
-                    'Reached the {max}-line limit; edit, merge, or delete an entry first',
-                    { max: MAX_MEMORY_LINES }
-                  )}
-                </div>
-              )}
-              <div className="desk-card p-2.5 flex flex-col gap-1.5">
-                <input
-                  value={newMemoryText}
-                  onChange={(e) => setNewMemoryText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && newMemoryText.trim() && memories.length < MAX_MEMORY_LINES) {
-                      e.preventDefault()
-                      void handleAddMemory()
-                    }
-                  }}
-                  placeholder={l(
-                    '新增单行记忆（如：副屏默认放浏览器）',
-                    'Add a single-line memory (e.g. open browser on secondary display)'
-                  )}
-                  className="desk-field h-7 text-[11.5px]"
-                />
-                <div className="flex gap-1.5">
-                  <input
-                    value={newMemoryTags}
-                    onChange={(e) => setNewMemoryTags(e.target.value)}
-                    placeholder={l('标签（逗号分隔）', 'Tags (comma-separated)')}
-                    className="desk-field h-7 text-[11px] flex-1"
-                  />
-                  <button
-                    onClick={() => void handleAddMemory()}
-                    disabled={!newMemoryText.trim() || memories.length >= MAX_MEMORY_LINES}
-                    className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
-                  >
-                    {l('添加', 'Add')}
-                  </button>
-                </div>
-              </div>
-
-              {memories.length === 0 ? (
-                <div className="text-center py-6" style={{ color: 'var(--desk-text-secondary)' }}>
-                  {l(
-                    '暂无长期记忆（userdata/agent/memory.json）',
-                    'No long-term memories yet (userdata/agent/memory.json)'
-                  )}
-                </div>
-              ) : (
-                memories.map((m) => (
-                  <div key={m.id} className="desk-card p-2.5 flex flex-col gap-1.5">
-                    {editingMemoryId === m.id ? (
-                      (() => {
-                        const saveEditingMemory = () => {
-                          const normalized = normalizeMemoryLine(editingMemoryText)
-                          if (!normalized) return
-                          void rpc
-                            .invoke('agent.updateMemory', m.id, { text: normalized })
-                            .then(async () => {
-                              setEditingMemoryId(null)
-                              const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
-                              if (Array.isArray(next)) setMemories(next)
-                            })
-                            .catch((err) => {
-                              showNotice(err instanceof Error ? err.message : String(err))
-                            })
-                        }
-                        return (
-                          <>
-                            <input
-                              autoFocus
-                              value={editingMemoryText}
-                              onChange={(e) => setEditingMemoryText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault()
-                                  saveEditingMemory()
-                                } else if (e.key === 'Escape') {
-                                  e.preventDefault()
-                                  e.stopPropagation()
-                                  setEditingMemoryId(null)
-                                }
-                              }}
-                              className="desk-field h-7 text-[11.5px]"
-                            />
-                            <div className="flex justify-end gap-1">
-                              <button
-                                onClick={() => setEditingMemoryId(null)}
-                                className="desk-btn desk-btn-sm"
-                              >
-                                {t('common.cancel')}
-                              </button>
-                              <button
-                                onClick={saveEditingMemory}
-                                className="desk-btn desk-btn-sm desk-btn-primary"
-                              >
-                                <Check size={11} /> {t('common.save')}
-                              </button>
-                            </div>
-                          </>
-                        )
-                      })()
-                    ) : (
-                      <>
-                        <div className="break-words">{m.text}</div>
-                        <div className="flex items-center justify-between gap-1 flex-wrap">
-                          <div className="flex gap-1 flex-wrap">
-                            {m.tags.map((t) => (
-                              <span key={t} className="desk-chip">{t}</span>
-                            ))}
-                          </div>
-                          <div className="flex items-center gap-1">
-                            <button
-                              title={t('common.edit')}
-                              onClick={() => {
-                                setEditingMemoryId(m.id)
-                                setEditingMemoryText(m.text)
-                              }}
-                              className="opacity-70 hover:opacity-100 cursor-pointer"
-                            >
-                              <Edit3 size={11} />
-                            </button>
-                            <button
-                              title={t('common.delete')}
-                              onClick={() => {
-                                void rpc.invoke('agent.deleteMemory', m.id).then(async () => {
-                                  const next = await rpc.invoke<AgentMemoryEntry[]>('agent.listMemories').catch(() => [])
-                                  if (Array.isArray(next)) setMemories(next)
-                                })
-                              }}
-                              className="opacity-70 hover:opacity-100 cursor-pointer"
-                              style={{ color: 'var(--desk-danger)' }}
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          </div>
-                        </div>
-                        <div className="text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                          {formatDateTime(m.updatedAt)}
-                          {m.sourceSessionId
-                            ? l(' · 来源 {id}', ' · source {id}', {
-                                id: m.sourceSessionId.slice(0, 10),
-                              })
-                            : ''}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-          </aside>
-        )}
       </div>
+      {memoryModalOpen && (
+        <LongTermMemoryModal
+          memories={memories}
+          maxLines={MAX_MEMORY_LINES}
+          saving={memoryModalSaving}
+          error={memoryModalError}
+          onCopyText={copyTextToClipboard}
+          onSave={handleSaveMemories}
+          onClose={closeMemoryModal}
+        />
+      )}
       {switcherState.open && switcherSessions.length > 0 && (
         <SessionSwitcherModal
           sessions={switcherSessions}
