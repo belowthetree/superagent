@@ -550,6 +550,7 @@ describe('Phase 18: Paseo-inspired tool usage, MCP server, usage monitor, slash 
       fs: { readTextFile: false, writeTextFile: false },
       terminal: true,
       elicitation: { form: {} },
+      _meta: { 'opencode/child-session-updates': true },
     })
     expect(elicitationAnswer).toEqual({ action: 'accept', content: { env: 'dev' } })
     expect(agent.listSlashCommands('opencode')).toEqual([

@@ -238,6 +238,16 @@ export class HostToolMcpBridge {
     }
   }
 
+  attachActiveRun(
+    sessionId: string,
+    executeTool: HostMcpSessionBindingInput['executeTool']
+  ): boolean {
+    const binding = this.bindingsBySession.get(sessionId)
+    if (!binding) return false
+    binding.executeTool = executeTool
+    return true
+  }
+
   clearActiveRun(sessionId: string): void {
     const binding = this.bindingsBySession.get(sessionId)
     if (binding) {

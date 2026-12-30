@@ -78,10 +78,157 @@ function riskFromToolKind(kind: ToolCallKind): ToolRiskLevel {
   return 'mutate'
 }
 
+const OPENCODE_CHILD_UPDATES_CAP = 'opencode/child-session-updates'
+const OPENCODE_CHILD_UPDATE_METHOD = 'opencode/session/child_update'
+const OPENCODE_CHILD_META_KEY = 'opencode/child-session'
+const OPENCODE_RETRY_META_KEY = 'opencode/retry'
+const OPENCODE_COMPACTION_META_KEY = 'opencode/compaction'
+const ACP_BG_TEXT_IDLE_MS = 4_000
+const ACP_BG_STEP_IDLE_MS = 60_000
+const ACP_CHILD_PROGRESS_THROTTLE_MS = 250
+const ACP_CHILD_LAST_TEXT_LIMIT = 8_192
+
 const ACP_CLIENT_CAPABILITIES = {
   fs: { readTextFile: false, writeTextFile: false },
   terminal: true,
   elicitation: { form: {} },
+  _meta: { [OPENCODE_CHILD_UPDATES_CAP]: true },
+}
+
+export interface OpenCodeChildSessionUpdate {
+  rootSessionId: string
+  childSessionId: string
+  parentSessionId?: string
+  depth?: number
+  title?: string
+  type: 'status' | 'update'
+  status?: 'created' | 'running' | 'completed' | 'interrupted' | 'failed'
+  error?: unknown
+  update?: SessionNotification['update']
+}
+
+export interface AcpBackgroundContinuationHandle {
+  runId: string
+  disallowUnattendedMode?: boolean
+  emit: (ev: AgentEvent) => void
+  finish: (
+    reason: 'idle' | 'yielded' | 'cancelled' | 'error',
+    error?: string
+  ) => void | Promise<void>
+}
+
+interface AcpChildSessionRecord {
+  rootSessionId: string
+  childSessionId: string
+  parentSessionId?: string
+  depth?: number
+  title?: string
+  status: 'created' | 'running' | 'completed' | 'interrupted' | 'failed'
+  trackedLifecycle: boolean
+  startedAt: number
+  emittedRunId?: string
+  toolCount: number
+  lastText: string
+  lastProgressMessage?: string
+  lastProgressTs: number
+}
+
+type AcpBackgroundActivityKind =
+  | 'none'
+  | 'child'
+  | 'thought'
+  | 'tool-start'
+  | 'tool-end'
+  | 'text'
+  | 'info'
+
+interface AcpSessionBackgroundState {
+  inFlightParentToolIds: Set<string>
+  pendingInteractions: number
+  retryScheduled: boolean
+  compacting: boolean
+  lastActivityKind: AcpBackgroundActivityKind
+  lastActivityTs: number
+  settleTimer: NodeJS.Timeout | null
+  onIdleSettled?: () => void
+}
+
+const VALID_CHILD_STATUSES = new Set([
+  'created',
+  'running',
+  'completed',
+  'interrupted',
+  'failed',
+])
+
+export function parseOpenCodeChildSessionUpdate(raw: unknown): OpenCodeChildSessionUpdate | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const rootSessionId = typeof rec.rootSessionId === 'string' ? rec.rootSessionId.trim() : ''
+  const childSessionId = typeof rec.childSessionId === 'string' ? rec.childSessionId.trim() : ''
+  const type = rec.type
+  if (!rootSessionId || !childSessionId) return null
+  if (type !== 'status' && type !== 'update') return null
+  const status =
+    typeof rec.status === 'string' && VALID_CHILD_STATUSES.has(rec.status)
+      ? (rec.status as OpenCodeChildSessionUpdate['status'])
+      : undefined
+  const parentSessionId =
+    typeof rec.parentSessionId === 'string' && rec.parentSessionId.trim()
+      ? rec.parentSessionId.trim()
+      : undefined
+  const depth = typeof rec.depth === 'number' && Number.isFinite(rec.depth) ? rec.depth : undefined
+  const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : undefined
+  const update =
+    rec.update && typeof rec.update === 'object' && !Array.isArray(rec.update)
+      ? (rec.update as SessionNotification['update'])
+      : undefined
+  return {
+    rootSessionId,
+    childSessionId,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(depth !== undefined ? { depth } : {}),
+    ...(title ? { title } : {}),
+    type,
+    ...(status ? { status } : {}),
+    ...(rec.error !== undefined ? { error: rec.error } : {}),
+    ...(update ? { update } : {}),
+  }
+}
+
+function extractOpenCodeChildMeta(update: unknown): {
+  id: string
+  parentID?: string
+  depth?: number
+  title?: string
+} | null {
+  if (!update || typeof update !== 'object') return null
+  const meta = (update as { _meta?: unknown })._meta
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null
+  const raw = (meta as Record<string, unknown>)[OPENCODE_CHILD_META_KEY]
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+  if (!id) return null
+  const parentID =
+    typeof rec.parentID === 'string' && rec.parentID.trim() ? rec.parentID.trim() : undefined
+  const depth = typeof rec.depth === 'number' && Number.isFinite(rec.depth) ? rec.depth : undefined
+  const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : undefined
+  return {
+    id,
+    ...(parentID ? { parentID } : {}),
+    ...(depth !== undefined ? { depth } : {}),
+    ...(title ? { title } : {}),
+  }
+}
+
+function formatChildErrorText(error: unknown): string {
+  if (typeof error === 'string' && error.trim()) return error.trim()
+  if (error && typeof error === 'object') {
+    const msg = (error as { message?: unknown }).message
+    if (typeof msg === 'string' && msg.trim()) return msg.trim()
+  }
+  return '子代理执行失败'
 }
 
 const ACP_TERMINAL_MAX_OUTPUT_BYTES = 256 * 1024
@@ -211,6 +358,7 @@ export interface AcpConnectionLike {
 
 export interface AcpHandlers {
   onSessionUpdate: (notification: SessionNotification) => void
+  onChildSessionUpdate?: (notification: OpenCodeChildSessionUpdate) => void
   onPermissionRequest: (req: RequestPermissionRequest) => Promise<RequestPermissionResponse>
   onElicitationRequest?: (req: CreateElicitationRequest) => Promise<CreateElicitationResponse>
 }
@@ -409,6 +557,17 @@ function supportsSessionCloseCap(init: InitializeResponse | null | undefined): b
     | undefined
   const sessCaps = caps?.sessionCapabilities ?? caps?.session_capabilities
   return Boolean(sessCaps && sessCaps.close !== undefined && sessCaps.close !== null)
+}
+
+function supportsSessionResumeCap(init: InitializeResponse | null | undefined): boolean {
+  const caps = init?.agentCapabilities as
+    | {
+        sessionCapabilities?: { resume?: unknown }
+        session_capabilities?: { resume?: unknown }
+      }
+    | undefined
+  const sessCaps = caps?.sessionCapabilities ?? caps?.session_capabilities
+  return Boolean(sessCaps && sessCaps.resume !== undefined && sessCaps.resume !== null)
 }
 
 function attachStderrDetail(err: unknown, conn: AcpConnectionLike | null | undefined): Error {
@@ -640,6 +799,13 @@ async function defaultAcpConnectionFactory(
     .onNotification('session/update', (ctx) => {
       handlers.onSessionUpdate(ctx.params)
     })
+    .onNotification<OpenCodeChildSessionUpdate | null>(
+      OPENCODE_CHILD_UPDATE_METHOD,
+      (raw) => parseOpenCodeChildSessionUpdate(raw),
+      (ctx) => {
+        if (ctx.params) handlers.onChildSessionUpdate?.(ctx.params)
+      }
+    )
     .onRequest('session/request_permission', async (ctx) => {
       return handlers.onPermissionRequest(ctx.params)
     })
@@ -1339,7 +1505,11 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     {
       localSessionId: string
       runId: string
+      phase: 'prompt' | 'background-wait' | 'unsolicited-background'
       disallowUnattendedMode?: boolean
+      needsParagraphBreakBeforeNextText?: boolean
+      finishBackground?: AcpBackgroundContinuationHandle['finish']
+      interruptedBackground?: boolean
       conn: AcpConnectionLike
       onConnExit?: (err: Error) => void
       emit: (ev: AgentEvent) => void
@@ -1347,8 +1517,25 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   >()
   private readonly activeSessionByRun = new Map<string, string>() // runId -> acpSessionId
   private readonly activeConnByRun = new Map<string, AcpConnectionLike>() // runId -> conn
+  private readonly childSessionsByAcpSession = new Map<
+    string,
+    Map<string, AcpChildSessionRecord>
+  >()
+  private readonly sessionBackgroundStates = new Map<string, AcpSessionBackgroundState>()
+  private readonly sessionCwdByAcpSession = new Map<string, string>()
+  private readonly resumableAcpSessionByLocal = new Map<
+    string,
+    { acpSessionId: string; cwd: string }
+  >()
   private readonly cancelGraceMs: number
   private readonly exitGraceMs: number
+  private readonly backgroundTextIdleMs: number
+  private readonly backgroundStepIdleMs: number
+  private readonly onBackgroundSessionActivity?: (info: {
+    runtimeId: string
+    localSessionId: string
+    acpSessionId: string
+  }) => AcpBackgroundContinuationHandle | null
   private readonly toolSnapshots = new Map<string, AcpToolSnapshot>() // `${acpSessionId}:${toolCallId}` -> snapshot
   private readonly lastAppliedReasoningBySession = new Map<string, string>() // acpSessionId -> last explicit reasoning value
   private readonly lastAppliedModeBySession = new Map<string, string>() // acpSessionId -> last applied modeId
@@ -1388,8 +1575,15 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     quotaRunner?: AcpQuotaCommandRunner
     onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
     onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
+    onBackgroundSessionActivity?: (info: {
+      runtimeId: string
+      localSessionId: string
+      acpSessionId: string
+    }) => AcpBackgroundContinuationHandle | null
     cancelGraceMs?: number
     exitGraceMs?: number
+    backgroundTextIdleMs?: number
+    backgroundStepIdleMs?: number
   }) {
     this.id = opts.id
     this.config = opts.config
@@ -1400,8 +1594,11 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.quotaRunner = opts.quotaRunner ?? defaultAcpQuotaCommandRunner
     this.onDiscoveryUpdate = opts.onDiscoveryUpdate
     this.onModeEvent = opts.onModeEvent
+    this.onBackgroundSessionActivity = opts.onBackgroundSessionActivity
     this.cancelGraceMs = opts.cancelGraceMs ?? ACP_CANCEL_GRACE_MS
     this.exitGraceMs = opts.exitGraceMs ?? ACP_EXIT_STREAM_DRAIN_MS
+    this.backgroundTextIdleMs = opts.backgroundTextIdleMs ?? ACP_BG_TEXT_IDLE_MS
+    this.backgroundStepIdleMs = opts.backgroundStepIdleMs ?? ACP_BG_STEP_IDLE_MS
   }
 
   private isAntigravityRuntime(initInfo?: InitializeResponse | null): boolean {
@@ -1648,9 +1845,412 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     return extracted
   }
 
+  private getOrCreateBackgroundState(acpSessionId: string): AcpSessionBackgroundState {
+    let st = this.sessionBackgroundStates.get(acpSessionId)
+    if (!st) {
+      st = {
+        inFlightParentToolIds: new Set(),
+        pendingInteractions: 0,
+        retryScheduled: false,
+        compacting: false,
+        lastActivityKind: 'none',
+        lastActivityTs: Date.now(),
+        settleTimer: null,
+      }
+      this.sessionBackgroundStates.set(acpSessionId, st)
+    }
+    return st
+  }
+
+  private clearBackgroundSettleTimer(acpSessionId: string): void {
+    const st = this.sessionBackgroundStates.get(acpSessionId)
+    if (st?.settleTimer) {
+      clearTimeout(st.settleTimer)
+      st.settleTimer = null
+    }
+  }
+
+  private getTrackedOpenChildCount(acpSessionId: string): number {
+    const map = this.childSessionsByAcpSession.get(acpSessionId)
+    if (!map) return 0
+    let count = 0
+    for (const rec of map.values()) {
+      if (rec.trackedLifecycle && (rec.status === 'created' || rec.status === 'running')) {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  private canBackgroundSettle(acpSessionId: string): boolean {
+    if (this.getTrackedOpenChildCount(acpSessionId) > 0) return false
+    const st = this.sessionBackgroundStates.get(acpSessionId)
+    if (!st) return true
+    if (st.inFlightParentToolIds.size > 0) return false
+    if (st.pendingInteractions > 0) return false
+    if (st.retryScheduled) return false
+    if (st.compacting) return false
+    return true
+  }
+
+  private scheduleBackgroundSettleIfEligible(acpSessionId: string): void {
+    const active = this.activeRunByAcpSession.get(acpSessionId)
+    if (
+      !active ||
+      (active.phase !== 'background-wait' && active.phase !== 'unsolicited-background')
+    ) {
+      return
+    }
+    this.clearBackgroundSettleTimer(acpSessionId)
+    if (!this.canBackgroundSettle(acpSessionId)) {
+      return
+    }
+    const st = this.getOrCreateBackgroundState(acpSessionId)
+    const delayMs =
+      st.lastActivityKind === 'text' ? this.backgroundTextIdleMs : this.backgroundStepIdleMs
+    st.settleTimer = setTimeout(() => {
+      st.settleTimer = null
+      if (!this.canBackgroundSettle(acpSessionId)) return
+      const current = this.activeRunByAcpSession.get(acpSessionId)
+      if (!current) return
+      if (current.phase === 'background-wait') {
+        const settleCb = st.onIdleSettled
+        st.onIdleSettled = undefined
+        settleCb?.()
+      } else if (current.phase === 'unsolicited-background') {
+        this.finishUnsolicitedBackgroundRun(acpSessionId, 'idle')
+      }
+    }, Math.max(0, delayMs))
+    st.settleTimer.unref?.()
+  }
+
+  private touchBackgroundActivity(acpSessionId: string, kind: AcpBackgroundActivityKind): void {
+    const st = this.getOrCreateBackgroundState(acpSessionId)
+    st.lastActivityKind = kind
+    st.lastActivityTs = Date.now()
+    this.scheduleBackgroundSettleIfEligible(acpSessionId)
+  }
+
+  private tryAttachUnsolicitedBackgroundRun(acpSessionId: string) {
+    const existing = this.activeRunByAcpSession.get(acpSessionId)
+    if (existing) return existing
+    if (!this.onBackgroundSessionActivity) return undefined
+    const conn = this.conn
+    const localSessionId = this.localSessionByAcpSession.get(acpSessionId)
+    if (!conn || !localSessionId) return undefined
+    const handle = this.onBackgroundSessionActivity({
+      runtimeId: this.id,
+      localSessionId,
+      acpSessionId,
+    })
+    if (!handle) return undefined
+    const st = this.getOrCreateBackgroundState(acpSessionId)
+    st.inFlightParentToolIds.clear()
+    st.retryScheduled = false
+    st.compacting = false
+    st.onIdleSettled = undefined
+    this.clearBackgroundSettleTimer(acpSessionId)
+    const entry = {
+      localSessionId,
+      runId: handle.runId,
+      phase: 'unsolicited-background' as const,
+      disallowUnattendedMode: handle.disallowUnattendedMode,
+      finishBackground: handle.finish,
+      conn,
+      emit: handle.emit,
+    }
+    this.activeRunByAcpSession.set(acpSessionId, entry)
+    this.activeSessionByRun.set(handle.runId, acpSessionId)
+    this.activeConnByRun.set(handle.runId, conn)
+    return entry
+  }
+
+  private finishUnsolicitedBackgroundRun(
+    acpSessionId: string,
+    reason: 'idle' | 'yielded' | 'cancelled' | 'error',
+    error?: string
+  ): void {
+    const entry = this.activeRunByAcpSession.get(acpSessionId)
+    if (!entry || entry.phase !== 'unsolicited-background') return
+    this.clearBackgroundSettleTimer(acpSessionId)
+    this.activeRunByAcpSession.delete(acpSessionId)
+    this.activeSessionByRun.delete(entry.runId)
+    this.activeConnByRun.delete(entry.runId)
+    const prefix = `${acpSessionId}:`
+    for (const key of Array.from(this.toolSnapshots.keys())) {
+      if (key.startsWith(prefix)) this.toolSnapshots.delete(key)
+    }
+    const bg = this.sessionBackgroundStates.get(acpSessionId)
+    if (bg) {
+      bg.inFlightParentToolIds.clear()
+      bg.retryScheduled = false
+      bg.compacting = false
+      bg.onIdleSettled = undefined
+    }
+    try {
+      const maybePromise = entry.finishBackground?.(reason, error)
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        void maybePromise.catch(() => undefined)
+      }
+    } catch {
+      // 忽略收尾回调异常
+    }
+  }
+
+  private closeUntrackedChildRecordsForRun(acpSessionId: string, runId: string): void {
+    const map = this.childSessionsByAcpSession.get(acpSessionId)
+    const active = this.activeRunByAcpSession.get(acpSessionId)
+    if (!map || !active) return
+    const ts = Date.now()
+    for (const rec of map.values()) {
+      if (
+        !rec.trackedLifecycle &&
+        rec.emittedRunId === runId &&
+        (rec.status === 'created' || rec.status === 'running')
+      ) {
+        rec.status = 'completed'
+        active.emit({
+          type: 'tool-result',
+          sessionId: active.localSessionId,
+          runId,
+          step: 1,
+          toolCallId: `acp-subagent:${rec.childSessionId}`,
+          toolName: 'subagent',
+          ok: true,
+          result: rec.lastText.trim() || undefined,
+          durationMs: Math.max(0, ts - rec.startedAt),
+          ts,
+        })
+      }
+    }
+  }
+
+  private async interruptBackgroundSession(
+    acpSessionId: string,
+    localSessionId: string,
+    targetConn: AcpConnectionLike
+  ): Promise<void> {
+    const active = this.activeRunByAcpSession.get(acpSessionId)
+    if (active) {
+      if (active.interruptedBackground) return
+      active.interruptedBackground = true
+    }
+    this.clearBackgroundSettleTimer(acpSessionId)
+    const cwd = this.sessionCwdByAcpSession.get(acpSessionId)
+    this.childSessionsByAcpSession.delete(acpSessionId)
+    const bg = this.sessionBackgroundStates.get(acpSessionId)
+    if (bg) {
+      bg.inFlightParentToolIds.clear()
+      bg.retryScheduled = false
+      bg.compacting = false
+      bg.onIdleSettled = undefined
+    }
+    if (supportsSessionCloseCap(this.initInfo)) {
+      if (supportsSessionResumeCap(this.initInfo) && cwd) {
+        this.resumableAcpSessionByLocal.set(localSessionId, { acpSessionId, cwd })
+      }
+      this.clearAcpSessionState(acpSessionId, localSessionId)
+      await withTimeout(
+        targetConn.request('session/close', { sessionId: acpSessionId }),
+        ACP_CANCEL_NOTIFY_TIMEOUT_MS,
+        'ACP session/close'
+      ).catch(() => undefined)
+      return
+    }
+    await withTimeout(
+      targetConn.notify('session/cancel', { sessionId: acpSessionId }),
+      ACP_CANCEL_NOTIFY_TIMEOUT_MS,
+      'ACP session/cancel'
+    ).catch(() => undefined)
+  }
+
+  yieldBackgroundContinuation(localSessionId: string): boolean {
+    const acpSessionId = this.sessionMap.get(localSessionId)
+    if (!acpSessionId) return false
+    const active = this.activeRunByAcpSession.get(acpSessionId)
+    if (!active || active.phase !== 'unsolicited-background') return false
+    this.finishUnsolicitedBackgroundRun(acpSessionId, 'yielded')
+    return true
+  }
+
+  private handleChildSessionUpdate(
+    notification: OpenCodeChildSessionUpdate,
+    fromDedicatedChannel = true
+  ): void {
+    const acpSessionId = notification.rootSessionId
+    const childId = notification.childSessionId
+    const isTerminalStatus =
+      notification.type === 'status' &&
+      (notification.status === 'completed' ||
+        notification.status === 'interrupted' ||
+        notification.status === 'failed')
+
+    let active = this.activeRunByAcpSession.get(acpSessionId)
+    if (!active && !isTerminalStatus) {
+      active = this.tryAttachUnsolicitedBackgroundRun(acpSessionId)
+    }
+
+    let childMap = this.childSessionsByAcpSession.get(acpSessionId)
+    if (!childMap) {
+      childMap = new Map()
+      this.childSessionsByAcpSession.set(acpSessionId, childMap)
+    }
+
+    const ts = Date.now()
+    let rec = childMap.get(childId)
+    if (!rec) {
+      rec = {
+        rootSessionId: acpSessionId,
+        childSessionId: childId,
+        parentSessionId: notification.parentSessionId,
+        depth: notification.depth,
+        title: notification.title,
+        status: notification.status ?? 'running',
+        trackedLifecycle: fromDedicatedChannel && notification.type === 'status',
+        startedAt: ts,
+        toolCount: 0,
+        lastText: '',
+        lastProgressTs: 0,
+      }
+      childMap.set(childId, rec)
+    } else {
+      if (notification.title) rec.title = notification.title
+      if (notification.parentSessionId) rec.parentSessionId = notification.parentSessionId
+      if (notification.depth !== undefined) rec.depth = notification.depth
+      if (fromDedicatedChannel && notification.type === 'status') {
+        rec.trackedLifecycle = true
+      }
+      if (notification.type === 'status' && notification.status) {
+        rec.status = notification.status
+      }
+    }
+
+    if (!active) {
+      if (isTerminalStatus) {
+        this.scheduleBackgroundSettleIfEligible(acpSessionId)
+      }
+      return
+    }
+
+    const toolCallId = `acp-subagent:${childId}`
+    const title = rec.title || `子代理 ${childId.slice(-6)}`
+    if (rec.emittedRunId !== active.runId) {
+      rec.emittedRunId = active.runId
+      active.emit({
+        type: 'tool-call',
+        sessionId: active.localSessionId,
+        runId: active.runId,
+        step: 1,
+        toolCall: {
+          id: toolCallId,
+          name: 'subagent',
+          source: 'acp',
+          risk: 'read',
+          kind: 'think',
+          title,
+          summary: title,
+          args: {
+            childSessionId: childId,
+            title,
+            ...(rec.depth !== undefined ? { depth: rec.depth } : {}),
+          },
+          status: 'running',
+        },
+        ts,
+      })
+    }
+
+    if (notification.type === 'status' && notification.status) {
+      if (
+        notification.status === 'completed' ||
+        notification.status === 'interrupted' ||
+        notification.status === 'failed'
+      ) {
+        const ok = notification.status === 'completed'
+        const clippedResult = rec.lastText.trim()
+        const finalResult = ok
+          ? clippedResult.length > 4000
+            ? `${clippedResult.slice(0, 4000)}…`
+            : clippedResult || undefined
+          : undefined
+        const errorText = ok
+          ? undefined
+          : notification.status === 'interrupted'
+            ? '子代理已中断'
+            : formatChildErrorText(notification.error)
+        active.emit({
+          type: 'tool-result',
+          sessionId: active.localSessionId,
+          runId: active.runId,
+          step: 1,
+          toolCallId,
+          toolName: 'subagent',
+          ok,
+          ...(finalResult !== undefined ? { result: finalResult } : {}),
+          ...(errorText !== undefined ? { error: errorText } : {}),
+          durationMs: Math.max(0, ts - rec.startedAt),
+          ts,
+        })
+      }
+      this.touchBackgroundActivity(acpSessionId, 'child')
+      return
+    }
+
+    if (notification.type === 'update' && notification.update) {
+      const sub = notification.update
+      if (sub.sessionUpdate === 'agent_message_chunk') {
+        const text = extractChunkText(sub.content)
+        if (text) {
+          const combined = rec.lastText + text
+          rec.lastText =
+            combined.length > ACP_CHILD_LAST_TEXT_LIMIT
+              ? combined.slice(-ACP_CHILD_LAST_TEXT_LIMIT)
+              : combined
+        }
+      } else if (sub.sessionUpdate === 'tool_call' || sub.sessionUpdate === 'tool_call_update') {
+        const isNewTool = sub.sessionUpdate === 'tool_call'
+        if (isNewTool) rec.toolCount += 1
+        const subStatus = (sub as { status?: string }).status
+        if (isNewTool || subStatus === 'in_progress') {
+          const subRec = sub as {
+            name?: string
+            title?: string
+            kind?: string | null
+            locations?: Array<{ path?: string }> | null
+            rawInput?: unknown
+          }
+          const subName = subRec.name || subRec.title || 'tool'
+          const meta = deriveToolCallMeta(subName, subRec.rawInput, {
+            acpKind: subRec.kind,
+            title: subRec.title,
+            locations: subRec.locations,
+          })
+          const progressMsg = meta.summary ? `${subName}: ${meta.summary}` : subName
+          const canEmit =
+            progressMsg !== rec.lastProgressMessage &&
+            (isNewTool || ts - rec.lastProgressTs >= ACP_CHILD_PROGRESS_THROTTLE_MS)
+          if (canEmit) {
+            rec.lastProgressMessage = progressMsg
+            rec.lastProgressTs = ts
+            active.emit({
+              type: 'tool-progress',
+              sessionId: active.localSessionId,
+              runId: active.runId,
+              toolCallId,
+              toolName: 'subagent',
+              message: progressMsg,
+              ts,
+            })
+          }
+        }
+      }
+      this.touchBackgroundActivity(acpSessionId, 'child')
+    }
+  }
+
   private handleSessionUpdate(notification: SessionNotification): void {
     const update = notification.update
-    const active = this.activeRunByAcpSession.get(notification.sessionId)
+    let active = this.activeRunByAcpSession.get(notification.sessionId)
     const localSessionId =
       this.localSessionByAcpSession.get(notification.sessionId) ?? active?.localSessionId
     // 智能体随时可能替换整个选项列表或切换模式（包括没有活跃运行任务时）。
@@ -1698,14 +2298,82 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         if (snap) this.onDiscoveryUpdate?.(snap)
       }
       return
+    } else if (update?.sessionUpdate === 'session_info_update') {
+      const meta = (update as { _meta?: unknown })._meta
+      if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+        const metaRec = meta as Record<string, unknown>
+        if (Object.prototype.hasOwnProperty.call(metaRec, OPENCODE_RETRY_META_KEY)) {
+          const retryVal = metaRec[OPENCODE_RETRY_META_KEY]
+          const bg = this.getOrCreateBackgroundState(notification.sessionId)
+          if (retryVal && typeof retryVal === 'object') {
+            bg.retryScheduled = true
+            this.touchBackgroundActivity(notification.sessionId, 'info')
+          } else if (retryVal === null) {
+            bg.retryScheduled = false
+            this.scheduleBackgroundSettleIfEligible(notification.sessionId)
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(metaRec, OPENCODE_COMPACTION_META_KEY)) {
+          const compVal = metaRec[OPENCODE_COMPACTION_META_KEY]
+          if (compVal && typeof compVal === 'object') {
+            const status = (compVal as { status?: unknown }).status
+            const bg = this.getOrCreateBackgroundState(notification.sessionId)
+            if (status === 'started') {
+              bg.compacting = true
+              this.touchBackgroundActivity(notification.sessionId, 'info')
+            } else if (status === 'completed' || status === 'failed') {
+              bg.compacting = false
+              this.scheduleBackgroundSettleIfEligible(notification.sessionId)
+            }
+          }
+        }
+      }
+      return
     }
-    if (!active) return
+
+    const childMeta = extractOpenCodeChildMeta(update)
+    if (childMeta) {
+      this.handleChildSessionUpdate(
+        {
+          rootSessionId: notification.sessionId,
+          childSessionId: childMeta.id,
+          parentSessionId: childMeta.parentID,
+          depth: childMeta.depth,
+          title: childMeta.title,
+          type: 'update',
+          update,
+        },
+        false
+      )
+      return
+    }
+
+    if (!active) {
+      if (
+        update?.sessionUpdate === 'agent_message_chunk' ||
+        update?.sessionUpdate === 'agent_thought_chunk' ||
+        update?.sessionUpdate === 'tool_call' ||
+        update?.sessionUpdate === 'tool_call_update' ||
+        update?.sessionUpdate === 'plan'
+      ) {
+        active = this.tryAttachUnsolicitedBackgroundRun(notification.sessionId)
+      }
+      if (!active) return
+    }
     const ts = Date.now()
 
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {
-        const text = extractChunkText(update.content)
+        let text = extractChunkText(update.content)
         if (text) {
+          const bg = this.getOrCreateBackgroundState(notification.sessionId)
+          bg.retryScheduled = false
+          if (active.needsParagraphBreakBeforeNextText) {
+            active.needsParagraphBreakBeforeNextText = false
+            if (!text.startsWith('\n')) {
+              text = `\n\n${text}`
+            }
+          }
           active.emit({
             type: 'text-delta',
             sessionId: active.localSessionId,
@@ -1713,12 +2381,16 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             delta: text,
             ts,
           })
+          this.touchBackgroundActivity(notification.sessionId, 'text')
         }
         break
       }
       case 'agent_thought_chunk': {
         const text = extractChunkText(update.content)
         if (text) {
+          const bg = this.getOrCreateBackgroundState(notification.sessionId)
+          bg.retryScheduled = false
+          active.needsParagraphBreakBeforeNextText = false
           active.emit({
             type: 'reasoning-delta',
             sessionId: active.localSessionId,
@@ -1726,10 +2398,15 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             delta: text,
             ts,
           })
+          this.touchBackgroundActivity(notification.sessionId, 'thought')
         }
         break
       }
       case 'tool_call': {
+        const bg = this.getOrCreateBackgroundState(notification.sessionId)
+        bg.retryScheduled = false
+        active.needsParagraphBreakBeforeNextText = false
+        bg.inFlightParentToolIds.add(update.toolCallId)
         const snapKey = `${notification.sessionId}:${update.toolCallId}`
         const prev = this.toolSnapshots.get(snapKey)
         const nextRawInput =
@@ -1778,6 +2455,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           toolCall: tc,
           ts,
         })
+        this.touchBackgroundActivity(notification.sessionId, 'tool-start')
         break
       }
       case 'tool_call_update': {
@@ -1813,6 +2491,12 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
 
         const status = update.status
         const isTerminalStatus = status === 'completed' || status === 'failed'
+        const bg = this.getOrCreateBackgroundState(notification.sessionId)
+        if (isTerminalStatus) {
+          bg.inFlightParentToolIds.delete(update.toolCallId)
+        } else {
+          bg.inFlightParentToolIds.add(update.toolCallId)
+        }
         const meta = deriveToolCallMeta(snapshot.name, snapshot.rawInput, {
           acpKind: snapshot.kind,
           title: snapshot.title,
@@ -1870,16 +2554,20 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             durationMs,
             ts,
           })
-        } else if (updateSummary) {
-          active.emit({
-            type: 'tool-progress',
-            sessionId: active.localSessionId,
-            runId: active.runId,
-            toolCallId: update.toolCallId,
-            toolName: snapshot.name,
-            message: updateSummary,
-            ts,
-          })
+          this.touchBackgroundActivity(notification.sessionId, 'tool-end')
+        } else {
+          if (updateSummary) {
+            active.emit({
+              type: 'tool-progress',
+              sessionId: active.localSessionId,
+              runId: active.runId,
+              toolCallId: update.toolCallId,
+              toolName: snapshot.name,
+              message: updateSummary,
+              ts,
+            })
+          }
+          this.touchBackgroundActivity(notification.sessionId, 'tool-start')
         }
         break
       }
@@ -1998,22 +2686,38 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     req: CreateElicitationRequest
   ): Promise<CreateElicitationResponse> {
     const sessionId = (req as { sessionId?: string }).sessionId
-    const active = sessionId ? this.activeRunByAcpSession.get(sessionId) : undefined
+    let active = sessionId ? this.activeRunByAcpSession.get(sessionId) : undefined
+    if (!active && sessionId) {
+      active = this.tryAttachUnsolicitedBackgroundRun(sessionId)
+    }
     if (!active || !this.questionBridge) {
       return { action: 'decline' }
     }
     const mode = req.mode === 'url' ? 'url' : 'form'
     const url = mode === 'url' ? (req as { url?: string }).url : undefined
     const fields = mode === 'form' ? parseElicitationFields(req) : []
-    const answer = await this.questionBridge({
-      runtimeId: this.id,
-      sessionId: active.localSessionId,
-      runId: active.runId,
-      message: req.message || '智能体需要你的输入以继续执行',
-      mode,
-      url,
-      fields,
-    })
+    const bg = sessionId ? this.getOrCreateBackgroundState(sessionId) : null
+    if (bg && sessionId) {
+      bg.pendingInteractions += 1
+      this.clearBackgroundSettleTimer(sessionId)
+    }
+    let answer: AgentQuestionResponse
+    try {
+      answer = await this.questionBridge({
+        runtimeId: this.id,
+        sessionId: active.localSessionId,
+        runId: active.runId,
+        message: req.message || '智能体需要你的输入以继续执行',
+        mode,
+        url,
+        fields,
+      })
+    } finally {
+      if (bg && sessionId) {
+        bg.pendingInteractions = Math.max(0, bg.pendingInteractions - 1)
+        this.scheduleBackgroundSettleIfEligible(sessionId)
+      }
+    }
     if (answer.action === 'accept') {
       return {
         action: 'accept',
@@ -2026,7 +2730,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   private async handlePermissionRequest(
     req: RequestPermissionRequest
   ): Promise<RequestPermissionResponse> {
-    const active = this.activeRunByAcpSession.get(req.sessionId)
+    let active = this.activeRunByAcpSession.get(req.sessionId)
+    if (!active) {
+      active = this.tryAttachUnsolicitedBackgroundRun(req.sessionId)
+    }
     if (!active) {
       return { outcome: { outcome: 'cancelled' } }
     }
@@ -2077,6 +2784,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       }
       pendingSet.add(toolCallId)
     }
+    const bg = this.getOrCreateBackgroundState(req.sessionId)
+    bg.pendingInteractions += 1
+    this.clearBackgroundSettleTimer(req.sessionId)
     let decision: AgentApprovalDecision | 'cancelled'
     try {
       decision = await this.permissionBridge({
@@ -2089,6 +2799,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         summary,
       })
     } finally {
+      bg.pendingInteractions = Math.max(0, bg.pendingInteractions - 1)
+      this.scheduleBackgroundSettleIfEligible(req.sessionId)
       if (pendingSet && toolCallId) {
         pendingSet.delete(toolCallId)
         if (pendingSet.size === 0 && this.pendingAutoApprovableToolCalls.get(req.sessionId) === pendingSet) {
@@ -2131,6 +2843,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.nativeModeByAcpSession.delete(acpSessionId)
     this.pendingAutoApprovableToolCalls.delete(acpSessionId)
     this.suppressingModeUpdates.delete(acpSessionId)
+    this.clearBackgroundSettleTimer(acpSessionId)
+    this.sessionBackgroundStates.delete(acpSessionId)
+    this.childSessionsByAcpSession.delete(acpSessionId)
+    this.sessionCwdByAcpSession.delete(acpSessionId)
   }
 
   private handleConnectionExited(
@@ -2139,6 +2855,9 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     signal: NodeJS.Signals | null
   ): void {
     if (this.conn === conn) {
+      for (const acpId of this.sessionBackgroundStates.keys()) {
+        this.clearBackgroundSettleTimer(acpId)
+      }
       this.conn = null
       this.initInfo = null
       this.sessionMap.clear()
@@ -2150,6 +2869,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       this.nativeModeByAcpSession.clear()
       this.pendingAutoApprovableToolCalls.clear()
       this.suppressingModeUpdates.clear()
+      this.sessionBackgroundStates.clear()
+      this.childSessionsByAcpSession.clear()
+      this.sessionCwdByAcpSession.clear()
+      this.resumableAcpSessionByLocal.clear()
     }
     const affectedRuns = Array.from(this.activeRunByAcpSession.entries()).filter(
       ([, entry]) => entry.conn === conn
@@ -2161,7 +2884,11 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       const timer = setTimeout(() => {
         for (const [acpSessionId, entry] of affectedRuns) {
           if (this.activeRunByAcpSession.get(acpSessionId) === entry) {
-            entry.onConnExit?.(exitErr)
+            if (entry.phase === 'unsolicited-background') {
+              this.finishUnsolicitedBackgroundRun(acpSessionId, 'error', exitErr.message)
+            } else {
+              entry.onConnExit?.(exitErr)
+            }
           }
         }
       }, this.exitGraceMs)
@@ -2176,6 +2903,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.connectPromise = (async () => {
       const conn = await this.connectionFactory(this.id, this.config, {
         onSessionUpdate: (n) => this.handleSessionUpdate(n),
+        onChildSessionUpdate: (n) => this.handleChildSessionUpdate(n, true),
         onPermissionRequest: (r) => this.handlePermissionRequest(r),
         onElicitationRequest: (r) => this.handleElicitationRequest(r),
       })
@@ -2758,7 +3486,19 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     const onAbort = () => {
       const targetConn = activeConn ?? this.conn
       if (acpSessionId && targetConn) {
-        void targetConn.notify('session/cancel', { sessionId: acpSessionId }).catch(() => undefined)
+        const active = this.activeRunByAcpSession.get(acpSessionId)
+        if (
+          active &&
+          (active.phase === 'background-wait' || active.phase === 'unsolicited-background')
+        ) {
+          void this.interruptBackgroundSession(acpSessionId, req.sessionId, targetConn).catch(
+            () => undefined
+          )
+        } else {
+          void targetConn
+            .notify('session/cancel', { sessionId: acpSessionId })
+            .catch(() => undefined)
+        }
       }
     }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -2806,41 +3546,73 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       let setupAcpSessionId: string | undefined
       try {
         if (!acpSessionId) {
-          isNewSession = true
           const cwd = resolveAbsoluteCwd(
             req.workspaceCwd?.trim() ? req.workspaceCwd : this.config.cwd
           )
           const effectiveMcpServers =
             this.supportsHttpMcp() && req.mcpServers?.length ? req.mcpServers : []
-          let created: NewSessionResponse
-          try {
-            created = await raceWithAbort(
-              conn.request<NewSessionResponse>('session/new', {
-                cwd,
-                mcpServers: effectiveMcpServers,
-              }),
-              signal,
-              ACP_HANDSHAKE_TIMEOUT_MS,
-              `ACP session/new (${this.id})`
-            )
-            attachedHostMcp = effectiveMcpServers.some((s) => s.name === HOST_MCP_SERVER_NAME)
-          } catch (err) {
-            if (effectiveMcpServers.length === 0 || signal.aborted || this.conn !== conn) {
-              throw err
+          const resumable = this.resumableAcpSessionByLocal.get(req.sessionId)
+          let resumedResp: unknown = null
+          if (resumable && resumable.cwd === cwd && supportsSessionResumeCap(this.initInfo)) {
+            this.resumableAcpSessionByLocal.delete(req.sessionId)
+            try {
+              resumedResp = await raceWithAbort(
+                conn.request<unknown>('session/resume', {
+                  sessionId: resumable.acpSessionId,
+                  cwd,
+                  mcpServers: effectiveMcpServers,
+                }),
+                signal,
+                ACP_HANDSHAKE_TIMEOUT_MS,
+                `ACP session/resume (${this.id})`
+              )
+              acpSessionId = resumable.acpSessionId
+              isNewSession = false
+              attachedHostMcp = effectiveMcpServers.some((s) => s.name === HOST_MCP_SERVER_NAME)
+            } catch (err) {
+              if (signal.aborted || this.conn !== conn) {
+                throw err
+              }
+              resumedResp = null
             }
-            created = await raceWithAbort(
-              conn.request<NewSessionResponse>('session/new', {
-                cwd,
-                mcpServers: [],
-              }),
-              signal,
-              ACP_HANDSHAKE_TIMEOUT_MS,
-              `ACP session/new (${this.id})`
-            )
-            attachedHostMcp = false
           }
-          acpSessionId = created.sessionId
+
+          let sessionSetupResp: unknown = resumedResp
+          if (!acpSessionId) {
+            isNewSession = true
+            let created: NewSessionResponse
+            try {
+              created = await raceWithAbort(
+                conn.request<NewSessionResponse>('session/new', {
+                  cwd,
+                  mcpServers: effectiveMcpServers,
+                }),
+                signal,
+                ACP_HANDSHAKE_TIMEOUT_MS,
+                `ACP session/new (${this.id})`
+              )
+              attachedHostMcp = effectiveMcpServers.some((s) => s.name === HOST_MCP_SERVER_NAME)
+            } catch (err) {
+              if (effectiveMcpServers.length === 0 || signal.aborted || this.conn !== conn) {
+                throw err
+              }
+              created = await raceWithAbort(
+                conn.request<NewSessionResponse>('session/new', {
+                  cwd,
+                  mcpServers: [],
+                }),
+                signal,
+                ACP_HANDSHAKE_TIMEOUT_MS,
+                `ACP session/new (${this.id})`
+              )
+              attachedHostMcp = false
+            }
+            acpSessionId = created.sessionId
+            sessionSetupResp = created
+          }
+
           setupAcpSessionId = acpSessionId
+          this.sessionCwdByAcpSession.set(acpSessionId, cwd)
           shouldSuppressModeUpdates = Boolean(targetMode || downgradedFromUnattended)
           if (shouldSuppressModeUpdates) {
             this.suppressingModeUpdates.add(acpSessionId)
@@ -2851,7 +3623,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             req.sessionId,
             attachedHostMcp ? new Set(req.mcpToolNames ?? []) : new Set()
           )
-          this.rememberConfigOptions(created, undefined, {
+          this.rememberConfigOptions(sessionSetupResp, undefined, {
             emitDiscovery: true,
             sessionIdForEvent: req.sessionId,
             runIdForEvent: req.runId,
@@ -2985,9 +3757,19 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       })
       void connExitPromise.catch(() => undefined)
 
+      const bgState = this.getOrCreateBackgroundState(acpSessionId)
+      bgState.inFlightParentToolIds.clear()
+      bgState.retryScheduled = false
+      bgState.compacting = false
+      bgState.onIdleSettled = undefined
+      bgState.lastActivityKind = 'none'
+      bgState.lastActivityTs = Date.now()
+      this.clearBackgroundSettleTimer(acpSessionId)
+
       this.activeRunByAcpSession.set(acpSessionId, {
         localSessionId: req.sessionId,
         runId: req.runId,
+        phase: 'prompt',
         disallowUnattendedMode: req.disallowUnattendedMode,
         conn,
         onConnExit: rejectConnExit,
@@ -3161,6 +3943,56 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           delta: '（ACP 智能体拒绝了本次请求。）',
           ts: Date.now(),
         })
+      } else {
+        const currentAcpSessionId = acpSessionId!
+        if (this.getTrackedOpenChildCount(currentAcpSessionId) > 0) {
+          const active = this.activeRunByAcpSession.get(currentAcpSessionId)
+          if (active && active.runId === req.runId) {
+            active.phase = 'background-wait'
+            active.needsParagraphBreakBeforeNextText = emittedText
+          }
+          const bg = this.getOrCreateBackgroundState(currentAcpSessionId)
+          let onBgAbort: (() => void) | null = null
+          const bgWaitPromise = new Promise<void>((resolve) => {
+            bg.onIdleSettled = () => {
+              bg.onIdleSettled = undefined
+              resolve()
+            }
+            if (signal.aborted) {
+              bg.onIdleSettled = undefined
+              resolve()
+            } else {
+              onBgAbort = () => {
+                bg.onIdleSettled = undefined
+                this.clearBackgroundSettleTimer(currentAcpSessionId)
+                resolve()
+              }
+              signal.addEventListener('abort', onBgAbort, { once: true })
+            }
+          })
+          this.scheduleBackgroundSettleIfEligible(currentAcpSessionId)
+          try {
+            await Promise.race([bgWaitPromise, connExitPromise])
+          } finally {
+            bg.onIdleSettled = undefined
+            this.clearBackgroundSettleTimer(currentAcpSessionId)
+            if (onBgAbort) {
+              signal.removeEventListener('abort', onBgAbort)
+              onBgAbort = null
+            }
+          }
+          if (signal.aborted) {
+            emitTracked({
+              type: 'run-cancelled',
+              sessionId: req.sessionId,
+              runId: req.runId,
+              runtimeId: this.id,
+              ts: Date.now(),
+            })
+            return
+          }
+        }
+        this.closeUntrackedChildRecordsForRun(currentAcpSessionId, req.runId)
       }
     } catch (err) {
       if (signal.aborted) {
@@ -3191,6 +4023,16 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       signal.removeEventListener('abort', onAbort)
       this.activeSessionByRun.delete(req.runId)
       this.activeConnByRun.delete(req.runId)
+      if (acpSessionId) {
+        this.clearBackgroundSettleTimer(acpSessionId)
+        const bg = this.sessionBackgroundStates.get(acpSessionId)
+        if (bg) {
+          bg.onIdleSettled = undefined
+          bg.inFlightParentToolIds.clear()
+          bg.retryScheduled = false
+          bg.compacting = false
+        }
+      }
       if (acpSessionId && this.activeRunByAcpSession.get(acpSessionId)?.runId === req.runId) {
         this.activeRunByAcpSession.delete(acpSessionId)
         const prefix = `${acpSessionId}:`
@@ -3250,18 +4092,11 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   }
 
   async closeSession(localSessionId: string): Promise<void> {
+    this.resumableAcpSessionByLocal.delete(localSessionId)
     const acpSessionId = this.sessionMap.get(localSessionId)
     if (!acpSessionId) return
-    this.sessionMap.delete(localSessionId)
-    this.localSessionByAcpSession.delete(acpSessionId)
-    this.sessionMcpTools.delete(localSessionId)
-    this.lastAppliedReasoningBySession.delete(acpSessionId)
-    this.lastAppliedModeBySession.delete(acpSessionId)
-    this.autoAcceptByAcpSession.delete(acpSessionId)
-    this.nativeModeByAcpSession.delete(acpSessionId)
-    this.pendingAutoApprovableToolCalls.delete(acpSessionId)
-    this.suppressingModeUpdates.delete(acpSessionId)
     const conn = this.conn
+    this.clearAcpSessionState(acpSessionId, localSessionId)
     if (conn && supportsSessionCloseCap(this.initInfo)) {
       await conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
     }
@@ -3270,17 +4105,32 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   async cancel(runId: string): Promise<void> {
     const acpSessionId = this.activeSessionByRun.get(runId)
     const conn = this.activeConnByRun.get(runId) ?? this.conn
-    if (acpSessionId && conn) {
-      await withTimeout(
-        conn.notify('session/cancel', { sessionId: acpSessionId }),
-        ACP_CANCEL_NOTIFY_TIMEOUT_MS,
-        'ACP session/cancel'
-      ).catch(() => undefined)
+    if (!acpSessionId || !conn) return
+    const active = this.activeRunByAcpSession.get(acpSessionId)
+    if (
+      active &&
+      (active.phase === 'background-wait' || active.phase === 'unsolicited-background')
+    ) {
+      const localSessionId = active.localSessionId
+      const isUnsolicited = active.phase === 'unsolicited-background'
+      await this.interruptBackgroundSession(acpSessionId, localSessionId, conn)
+      if (isUnsolicited && this.activeRunByAcpSession.get(acpSessionId) === active) {
+        this.finishUnsolicitedBackgroundRun(acpSessionId, 'cancelled')
+      }
+      return
     }
+    await withTimeout(
+      conn.notify('session/cancel', { sessionId: acpSessionId }),
+      ACP_CANCEL_NOTIFY_TIMEOUT_MS,
+      'ACP session/cancel'
+    ).catch(() => undefined)
   }
 
   dispose(): void {
     const conn = this.conn
+    for (const acpId of this.sessionBackgroundStates.keys()) {
+      this.clearBackgroundSettleTimer(acpId)
+    }
     this.conn = null
     this.initInfo = null
     this.connectPromise = null
@@ -3293,6 +4143,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.nativeModeByAcpSession.clear()
     this.pendingAutoApprovableToolCalls.clear()
     this.suppressingModeUpdates.clear()
+    this.sessionBackgroundStates.clear()
+    this.childSessionsByAcpSession.clear()
+    this.sessionCwdByAcpSession.clear()
+    this.resumableAcpSessionByLocal.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()
     this.activeConnByRun.clear()

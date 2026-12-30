@@ -101,6 +101,7 @@ import { applyAgentEventToBlocks, deriveToolCallMeta } from './conversation-mode
 import { createExternalRuntimeBridge } from './external-runtimes'
 import {
   AcpRuntimeAdapter,
+  type AcpBackgroundContinuationHandle,
   type AcpConnectionFactory,
   type AcpPermissionBridge,
   type AcpQuestionBridge,
@@ -141,6 +142,7 @@ interface ActiveRunState {
   startedAt: number
   controller: AbortController
   externalAdapter?: AgentRuntimeAdapter
+  isBackgroundContinuation?: boolean
   callerRouterId?: string
   isRouterRun?: boolean
   trustLevel: RouterTrustLevel
@@ -362,6 +364,7 @@ export class AgentService extends Service implements AgentServiceContract {
   private readonly groupLifecycleLocks = new Map<string, Promise<unknown>>()
   private runCancelForceSettleMs = RUN_CANCEL_FORCE_SETTLE_MS
   private acpCancelGraceMs: number | undefined
+  private acpBackgroundIdleMs: { textIdleMs?: number; stepIdleMs?: number } | undefined
   private readonly state: {
     activeRuns: Map<string, ActiveRunState>
     activeRunBySession: Map<string, ActiveRunState>
@@ -373,6 +376,18 @@ export class AgentService extends Service implements AgentServiceContract {
     chatViewFocused: boolean
     chatFocusOwnerId: string | null
     tearingDownSessions: Set<string>
+    yieldingBackgroundSessions: Set<string>
+    lastExternalRunContextBySession: Map<
+      string,
+      {
+        req: AgentSendMessageRequest
+        cfg: AgentConfig
+        workspace?: AgentWorkspace | null
+        sessionParentRouterId?: string
+        explicitModelLabel?: string
+        disallowUnattendedMode?: boolean
+      }
+    >
     runtimes: Map<string, AgentRuntimeAdapter>
     acpAdapters: Map<
       string,
@@ -402,6 +417,8 @@ export class AgentService extends Service implements AgentServiceContract {
     chatViewFocused: false,
     chatFocusOwnerId: null,
     tearingDownSessions: new Set(),
+    yieldingBackgroundSessions: new Set(),
+    lastExternalRunContextBySession: new Map(),
     runtimes: new Map(),
     acpAdapters: new Map(),
     llmDiscoveryFingerprints: new Map(),
@@ -659,6 +676,223 @@ export class AgentService extends Service implements AgentServiceContract {
     void this.getConfig().then((cfg) => this.syncExternalRuntimes(cfg)).catch(() => undefined)
   }
 
+  setAcpBackgroundIdleMsForTesting(
+    opts: { textIdleMs?: number; stepIdleMs?: number } | null
+  ): void {
+    this.acpBackgroundIdleMs = opts ?? undefined
+    for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
+      if (!(entry.adapter instanceof AcpRuntimeAdapter)) continue
+      entry.adapter.dispose()
+      this.state.acpAdapters.delete(id)
+      this.state.runtimes.delete(id)
+    }
+    void this.getConfig().then((cfg) => this.syncExternalRuntimes(cfg)).catch(() => undefined)
+  }
+
+  private attachBackgroundAcpContinuation(info: {
+    runtimeId: string
+    localSessionId: string
+    acpSessionId: string
+  }): AcpBackgroundContinuationHandle | null {
+    if (
+      this.state.disposed ||
+      this.state.tearingDownSessions.has(info.localSessionId) ||
+      this.state.yieldingBackgroundSessions.has(info.localSessionId) ||
+      this.state.activeRunBySession.has(info.localSessionId)
+    ) {
+      return null
+    }
+    const adapterEntry = this.state.acpAdapters.get(info.runtimeId)
+    if (!adapterEntry || !(adapterEntry.adapter instanceof AcpRuntimeAdapter)) {
+      return null
+    }
+    const adapter = adapterEntry.adapter
+    const lastCtx = this.state.lastExternalRunContextBySession.get(info.localSessionId)
+    const runId = `run-bg-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
+    let resolveDone!: () => void
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+    const run: ActiveRunState = {
+      runId,
+      sessionId: info.localSessionId,
+      runtimeId: info.runtimeId,
+      status: 'running',
+      step: 1,
+      startedAt: Date.now(),
+      controller: new AbortController(),
+      externalAdapter: adapter,
+      isBackgroundContinuation: true,
+      trustLevel: lastCtx?.disallowUnattendedMode ? 'untrusted-trigger' : 'trusted-user',
+      ...(lastCtx?.explicitModelLabel ? { explicitModelLabel: lastCtx.explicitModelLabel } : {}),
+      timelineBlocks: [],
+      donePromise,
+      resolveDone,
+    }
+    this.state.activeRuns.set(runId, run)
+    this.state.activeRunBySession.set(info.localSessionId, run)
+
+    let textBuffer = ''
+    const hostToolCalls: AgentToolCallRecord[] = []
+    const toolFilter = lastCtx
+      ? this.buildToolFilter(
+          lastCtx.req,
+          lastCtx.sessionParentRouterId,
+          lastCtx.cfg,
+          run.runtimeId
+        )
+      : null
+    const allowedToolsList = toolFilter ? this.toolRegistry.listAllowed(toolFilter) : []
+    const allowedMcpToolNames = new Set(allowedToolsList.map((t) => toMcpToolName(t.name)))
+    const suppressedAcpToolIds = new Set<string>()
+    let sessionTitleCache: string | undefined
+    void this.sessionStore
+      .getSession(run.sessionId)
+      .then((s) => {
+        if (s) sessionTitleCache = s.title
+      })
+      .catch(() => undefined)
+
+    const emit = (ev: AgentEvent) => {
+      if (run.settled) return
+      if (ev.type === 'tool-call' && isMirroredHostMcpAcpTool(ev.toolCall, allowedMcpToolNames)) {
+        suppressedAcpToolIds.add(ev.toolCall.id)
+        return
+      }
+      if (
+        (ev.type === 'tool-progress' || ev.type === 'tool-result') &&
+        suppressedAcpToolIds.has(ev.toolCallId)
+      ) {
+        return
+      }
+      if (ev.type === 'text-delta') textBuffer += ev.delta
+      if (ev.type === 'usage-updated') {
+        const isIncremental =
+          ev.usage.inputTokens === undefined &&
+          ev.usage.outputTokens === undefined &&
+          ev.usage.totalTokens === undefined
+        void this.usageStore
+          .recordTurnUsage({
+            sessionId: run.sessionId,
+            sessionTitle: sessionTitleCache,
+            runtimeId: run.runtimeId,
+            providerKind: 'acp',
+            providerId: run.runtimeId,
+            providerLabel: adapter.label,
+            model: lastCtx?.explicitModelLabel,
+            inputTokens: ev.usage.inputTokens,
+            outputTokens: ev.usage.outputTokens,
+            cachedInputTokens: ev.usage.cachedInputTokens,
+            totalTokens: ev.usage.totalTokens,
+            contextUsedTokens: ev.usage.contextUsedTokens,
+            contextMaxTokens: ev.usage.contextMaxTokens,
+            costUsd: ev.usage.costUsd,
+            isIncrementalUpdate: isIncremental,
+          })
+          .then((summary) => {
+            this.ownerCtx.get('gateway')?.broadcast('agent:usage-updated', summary)
+          })
+          .catch(() => undefined)
+      }
+      if (ev.type === 'commands-updated') {
+        this.ownerCtx.get('gateway')?.broadcast('agent:commands-updated', ev)
+      }
+      this.emitAgentEvent(ev)
+    }
+
+    if (lastCtx && toolFilter) {
+      this.loopbackMcp.attachActiveRun(info.localSessionId, (hostToolName, args, execOpts) =>
+        this.executeHostToolForExternalRun(
+          run,
+          lastCtx.req,
+          lastCtx.cfg,
+          toolFilter,
+          hostToolName,
+          args,
+          lastCtx.sessionParentRouterId,
+          hostToolCalls,
+          emit,
+          lastCtx.workspace,
+          execOpts
+        )
+      )
+    }
+
+    this.emitAgentEvent({
+      type: 'run-start',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      runtimeId: run.runtimeId,
+      ts: run.startedAt,
+    })
+    this.broadcastStatus()
+
+    let finishPromise: Promise<void> | null = null
+    const finish: AcpBackgroundContinuationHandle['finish'] = (reason, error) => {
+      if (finishPromise) return finishPromise
+      finishPromise = (async () => {
+        if (run.settled) return
+        if (reason === 'error') {
+          const errorText = error || 'ACP 后台任务连接断开'
+          await this.persistRunAssistantBlocks(run, textBuffer).catch(() => undefined)
+          if (run.settled) return
+          await this.persistRunError(run, errorText, 'builtin').catch(() => undefined)
+          if (run.settled) return
+          this.emitAgentEvent({
+            type: 'run-error',
+            sessionId: run.sessionId,
+            runId: run.runId,
+            runtimeId: run.runtimeId,
+            error: errorText,
+            fallbackRuntimeId: 'builtin',
+            ts: Date.now(),
+          })
+          this.finalizeRun(run)
+          return
+        }
+        await this.persistRunAssistantBlocks(run, textBuffer).catch(() => undefined)
+        if (run.settled) return
+        if (
+          reason === 'cancelled' ||
+          run.controller.signal.aborted ||
+          this.state.tearingDownSessions.has(run.sessionId)
+        ) {
+          this.emitAgentEvent({
+            type: 'run-cancelled',
+            sessionId: run.sessionId,
+            runId: run.runId,
+            runtimeId: run.runtimeId,
+            ts: Date.now(),
+          })
+          this.finalizeRun(run)
+          return
+        }
+        if (reason === 'idle') {
+          await this.maybeMarkUnreadAfterRunDone(run).catch(() => undefined)
+          if (run.settled) return
+        }
+        this.emitAgentEvent({
+          type: 'run-done',
+          sessionId: run.sessionId,
+          runId: run.runId,
+          runtimeId: run.runtimeId,
+          finalText: textBuffer,
+          steps: 1,
+          ts: Date.now(),
+        })
+        this.finalizeRun(run)
+      })()
+      return finishPromise
+    }
+
+    return {
+      runId,
+      disallowUnattendedMode: lastCtx?.disallowUnattendedMode,
+      emit,
+      finish,
+    }
+  }
+
   private createAcpPermissionBridge(): AcpPermissionBridge {
     return async (params) => {
       const run = this.state.activeRuns.get(params.runId)
@@ -896,8 +1130,15 @@ export class AgentService extends Service implements AgentServiceContract {
               quotaRunner: this.state.acpQuotaRunner ?? undefined,
               onDiscoveryUpdate: (snap) => this.handleAdapterDiscoveryUpdate(snap),
               onModeEvent: (ev) => this.handleAdapterModeEvent(ev),
+              onBackgroundSessionActivity: (info) => this.attachBackgroundAcpContinuation(info),
               ...(this.acpCancelGraceMs !== undefined
                 ? { cancelGraceMs: this.acpCancelGraceMs }
+                : {}),
+              ...(this.acpBackgroundIdleMs?.textIdleMs !== undefined
+                ? { backgroundTextIdleMs: this.acpBackgroundIdleMs.textIdleMs }
+                : {}),
+              ...(this.acpBackgroundIdleMs?.stepIdleMs !== undefined
+                ? { backgroundStepIdleMs: this.acpBackgroundIdleMs.stepIdleMs }
                 : {}),
             })
       const cached = this.providerCache.getSync('acp', id)
@@ -1603,6 +1844,7 @@ export class AgentService extends Service implements AgentServiceContract {
 
     // 4. 释放适配器与会话权限
     this.state.sessionAllowedMutateTools.delete(sessionId)
+    this.state.lastExternalRunContextBySession.delete(sessionId)
     this.loopbackMcp.unbindSession(sessionId)
     await Promise.allSettled(
       Array.from(this.state.acpAdapters.values()).map((entry) =>
@@ -3285,6 +3527,8 @@ export class AgentService extends Service implements AgentServiceContract {
     for (const entry of this.state.acpAdapters.values()) {
       entry.adapter.dispose()
     }
+    this.state.lastExternalRunContextBySession.clear()
+    this.state.yieldingBackgroundSessions.clear()
     this.broadcastStatus()
   }
 
@@ -3603,7 +3847,7 @@ export class AgentService extends Service implements AgentServiceContract {
     }
 
     // 在所有异步配置/会话落盘完成后重新读取活跃状态，避免跨 await 产生竞态孤儿队列或并发双跑。
-    const currentActive = this.state.activeRunBySession.get(session.id)
+    let currentActive = this.state.activeRunBySession.get(session.id)
     const preparedEntry: QueuedRunEntry = {
       runState,
       effectiveReq,
@@ -3616,72 +3860,88 @@ export class AgentService extends Service implements AgentServiceContract {
       createdAt: Date.now(),
     }
     const busyPolicy = effectiveReq.busyPolicy ?? 'queue'
-    if (currentActive) {
-      if (
-        currentActive.status === 'waiting-approval' &&
-        effectiveReq.onApproval === 'return-pending'
-      ) {
-        return {
-          sessionId: session.id,
-          runId: currentActive.runId,
-          runtimeId: currentActive.runtimeId,
-          status: 'waiting-approval',
-          activeRunId: currentActive.runId,
-          pendingApprovalId: currentActive.pendingApprovalId,
-          pendingApprovalSummary: currentActive.pendingApprovalSummary,
-        }
+    let holdingYieldGuard = false
+    if (currentActive?.isBackgroundContinuation && busyPolicy !== 'reject') {
+      holdingYieldGuard = true
+      this.state.yieldingBackgroundSessions.add(session.id)
+      if (currentActive.externalAdapter instanceof AcpRuntimeAdapter) {
+        currentActive.externalAdapter.yieldBackgroundContinuation(session.id)
       }
-      if (busyPolicy === 'reject') {
-        return {
-          sessionId: session.id,
-          runId: currentActive.runId,
-          runtimeId: currentActive.runtimeId,
-          rejectedBusy: true,
-          activeRunId: currentActive.runId,
-        }
-      }
-      if (busyPolicy === 'interrupt') {
+      await currentActive.donePromise
+      currentActive = this.state.activeRunBySession.get(session.id)
+    }
+    try {
+      if (currentActive) {
         if (
-          currentActive.callerRouterId &&
-          effectiveReq.callerRouterId &&
-          currentActive.callerRouterId !== effectiveReq.callerRouterId
+          currentActive.status === 'waiting-approval' &&
+          effectiveReq.onApproval === 'return-pending'
         ) {
-          throw new Error('INTERRUPT_FORBIDDEN: 不能中断由其他路由发起的活跃运行')
+          return {
+            sessionId: session.id,
+            runId: currentActive.runId,
+            runtimeId: currentActive.runtimeId,
+            status: 'waiting-approval',
+            activeRunId: currentActive.runId,
+            pendingApprovalId: currentActive.pendingApprovalId,
+            pendingApprovalSummary: currentActive.pendingApprovalSummary,
+          }
+        }
+        if (busyPolicy === 'reject') {
+          return {
+            sessionId: session.id,
+            runId: currentActive.runId,
+            runtimeId: currentActive.runtimeId,
+            rejectedBusy: true,
+            activeRunId: currentActive.runId,
+          }
+        }
+        if (busyPolicy === 'interrupt') {
+          if (
+            currentActive.callerRouterId &&
+            effectiveReq.callerRouterId &&
+            currentActive.callerRouterId !== effectiveReq.callerRouterId
+          ) {
+            throw new Error('INTERRUPT_FORBIDDEN: 不能中断由其他路由发起的活跃运行')
+          }
+          let q = this.state.sessionQueues.get(session.id)
+          if (!q) {
+            q = []
+            this.state.sessionQueues.set(session.id, q)
+          }
+          q.unshift(preparedEntry)
+          this.broadcastSessionQueue(session.id)
+          void this.cancelRun(currentActive.runId)
+          return { sessionId: session.id, runId, runtimeId, queued: true }
         }
         let q = this.state.sessionQueues.get(session.id)
         if (!q) {
           q = []
           this.state.sessionQueues.set(session.id, q)
         }
-        q.unshift(preparedEntry)
+        q.push(preparedEntry)
         this.broadcastSessionQueue(session.id)
-        void this.cancelRun(currentActive.runId)
         return { sessionId: session.id, runId, runtimeId, queued: true }
       }
-      let q = this.state.sessionQueues.get(session.id)
-      if (!q) {
-        q = []
-        this.state.sessionQueues.set(session.id, q)
-      }
-      q.push(preparedEntry)
-      this.broadcastSessionQueue(session.id)
-      return { sessionId: session.id, runId, runtimeId, queued: true }
-    }
 
-    const existingQueue = this.state.sessionQueues.get(session.id)
-    if (existingQueue && existingQueue.length > 0) {
-      if (busyPolicy === 'interrupt') {
-        await this.startPreparedRun(preparedEntry)
-        return { sessionId: session.id, runId, runtimeId }
+      const existingQueue = this.state.sessionQueues.get(session.id)
+      if (existingQueue && existingQueue.length > 0) {
+        if (busyPolicy === 'interrupt') {
+          await this.startPreparedRun(preparedEntry)
+          return { sessionId: session.id, runId, runtimeId }
+        }
+        existingQueue.push(preparedEntry)
+        this.broadcastSessionQueue(session.id)
+        this.drainSessionQueue(session.id)
+        return { sessionId: session.id, runId, runtimeId, queued: true }
       }
-      existingQueue.push(preparedEntry)
-      this.broadcastSessionQueue(session.id)
-      this.drainSessionQueue(session.id)
-      return { sessionId: session.id, runId, runtimeId, queued: true }
-    }
 
-    await this.startPreparedRun(preparedEntry)
-    return { sessionId: session.id, runId, runtimeId }
+      await this.startPreparedRun(preparedEntry)
+      return { sessionId: session.id, runId, runtimeId }
+    } finally {
+      if (holdingYieldGuard) {
+        this.state.yieldingBackgroundSessions.delete(session.id)
+      }
+    }
   }
 
   private async persistRunAssistantBlocks(
@@ -4386,6 +4646,15 @@ export class AgentService extends Service implements AgentServiceContract {
         }
       }
 
+      this.state.lastExternalRunContextBySession.set(run.sessionId, {
+        req,
+        cfg,
+        workspace,
+        sessionParentRouterId,
+        explicitModelLabel: run.explicitModelLabel,
+        disallowUnattendedMode: run.trustLevel === 'untrusted-trigger' || sessionTainted,
+      })
+
       await adapter.sendTurn(
         {
           sessionId: run.sessionId,
@@ -4431,8 +4700,10 @@ export class AgentService extends Service implements AgentServiceContract {
       if (run.settled) return
       if (deferredRunCancelled) {
         this.emitAgentEvent(deferredRunCancelled)
+        this.finalizeRun(run)
       } else if (deferredRunDone) {
         this.emitAgentEvent(deferredRunDone)
+        this.finalizeRun(run)
       } else if (!terminalEmitted) {
         this.emitAgentEvent({
           type: 'run-done',
@@ -4443,6 +4714,7 @@ export class AgentService extends Service implements AgentServiceContract {
           steps: 1,
           ts: Date.now(),
         })
+        this.finalizeRun(run)
       }
     } catch (err) {
       if (run.settled) return
