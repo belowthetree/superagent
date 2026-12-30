@@ -153,13 +153,18 @@ export function buildPluginIndexHtml(pluginId: string): string {
     ::-webkit-scrollbar { width: 10px; height: 10px; }
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb {
-      background-color: transparent;
-      border: 3px solid transparent;
+      min-height: 28px;
+      min-width: 28px;
+      background-color: color-mix(in srgb, var(--desk-text-primary) 22%, transparent);
+      border: 2px solid transparent;
       border-radius: 999px;
       background-clip: content-box;
     }
     *:hover::-webkit-scrollbar-thumb {
-      background-color: color-mix(in srgb, var(--desk-text-secondary) 45%, transparent);
+      background-color: color-mix(in srgb, var(--desk-text-primary) 34%, transparent);
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background-color: color-mix(in srgb, var(--desk-text-primary) 50%, transparent);
     }
   </style>
   <script>

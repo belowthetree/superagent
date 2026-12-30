@@ -430,7 +430,7 @@ const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
           )}
           {detail.filePaths && detail.filePaths.length > 0 && (
             <div
-              className="desk-chat-selectable select-text cursor-text rounded-md p-2 font-mono flex flex-col gap-0.5 max-h-36 overflow-y-auto"
+              className="desk-chat-selectable select-text cursor-text rounded-md p-2 font-mono flex flex-col gap-0.5 max-h-36 overflow-y-auto desk-reply-scroll"
               style={{
                 fontSize: 'var(--desk-fs-code)',
                 background: 'var(--desk-bg-surface)',
@@ -688,7 +688,7 @@ const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
       {/* Block 布局滚动视口包裹内部 flex 容器，防止子卡片被 flex 压缩而不触发滚动 */}
       <div
         data-tool-call-details-body="true"
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain desk-reply-scroll"
       >
         <div className="p-2.5 flex flex-col gap-2 min-w-0 max-w-full">
           {renderBody()}

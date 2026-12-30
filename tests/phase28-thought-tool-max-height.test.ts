@@ -716,4 +716,73 @@ describe('Phase 28: Paseo-style folding and max display heights for thoughts and
       turnIdToExpand: null,
     })
   })
+
+  it('keeps scrollbars visible for overflowing reply containers and preserves .no-scrollbar opt-out', async () => {
+    const fsp = await import('node:fs/promises')
+    const path = await import('node:path')
+    const streamModPath = '../packages/builtin-plugins/src/plugin-agent/ConversationStream.tsx'
+    const { ConversationStream } = (await import(streamModPath)) as {
+      ConversationStream: React.FC<{
+        messages: AgentSessionMessage[]
+        draft: null
+        starterPrompts: string[]
+        onSelectStarterPrompt: (prompt: string) => void
+        errorBanner: null
+        onFallbackToBuiltin: () => void
+        initialExpandedIds?: string[]
+      }>
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(ConversationStream, {
+        messages: [
+          { id: 'u-sb', role: 'user', content: 'show scroll', createdAt: 1 },
+          {
+            id: 'a-sb',
+            role: 'assistant',
+            content: '',
+            createdAt: 2,
+            blocks: [
+              { kind: 'thought', id: 'th-sb', text: 'Long thought process' },
+              {
+                kind: 'tool-call',
+                toolCall: {
+                  id: 'tc-sb',
+                  name: 'read_file',
+                  source: 'builtin',
+                  risk: 'read',
+                  kind: 'read',
+                  args: { path: 'a.ts' },
+                  status: 'ok',
+                },
+              },
+              { kind: 'text', id: 'tx-sb', text: 'Final answer' },
+            ],
+          },
+        ],
+        draft: null,
+        starterPrompts: [],
+        onSelectStarterPrompt: () => undefined,
+        errorBanner: null,
+        onFallbackToBuiltin: () => undefined,
+        initialExpandedIds: ['u-sb', 'th-sb'],
+      })
+    )
+
+    expect(html).toContain('data-conversation-scroller="true"')
+    expect(html).toMatch(/data-conversation-scroller="true"[^>]*desk-reply-scroll/)
+    expect(html).toMatch(/data-work-blocks-scroller="history"[^>]*pr-1\.5[^>]*desk-reply-scroll/)
+    expect(html).toMatch(/data-thought-content="true"[^>]*desk-reply-scroll/)
+
+    const css = await fsp.readFile(
+      path.join(process.cwd(), 'packages/client-shell/src/styles.css'),
+      'utf8'
+    )
+    const thumbBlock = css.match(/::-webkit-scrollbar-thumb\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(thumbBlock).toBeTruthy()
+    expect(thumbBlock).not.toContain('background-color: transparent')
+    expect(css).toContain('.desk-reply-scroll::-webkit-scrollbar-track')
+    expect(css).toContain('.desk-reply-scroll::-webkit-scrollbar-thumb')
+    expect(css).toContain('.no-scrollbar::-webkit-scrollbar')
+  })
 })

@@ -604,8 +604,8 @@ const WorkBlocksScroller: React.FC<WorkBlocksScrollerProps> = ({
       data-work-blocks-scroller={variant}
       className={
         withRail
-          ? 'ml-2.5 pl-3.5 border-l overflow-y-auto overflow-x-hidden overscroll-contain min-w-0 max-w-full'
-          : 'overflow-y-auto overflow-x-hidden overscroll-contain min-w-0 max-w-full'
+          ? 'ml-2.5 pl-3.5 pr-1.5 border-l overflow-y-auto overflow-x-hidden overscroll-contain min-w-0 max-w-full desk-reply-scroll'
+          : 'pr-1.5 overflow-y-auto overflow-x-hidden overscroll-contain min-w-0 max-w-full desk-reply-scroll'
       }
       style={{
         maxHeight: `${maxHeight}px`,
@@ -739,7 +739,7 @@ const ThoughtRow: React.FC<{
         onScroll={handleScroll}
         data-thought-content="true"
         data-thought-active={active ? 'true' : 'false'}
-        className="desk-chat-selectable select-text cursor-text border-t px-3 py-2 leading-relaxed [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto overscroll-contain"
+        className="desk-chat-selectable select-text cursor-text border-t px-3 py-2 leading-relaxed [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto overscroll-contain desk-reply-scroll"
         style={{
           maxHeight: `${maxHeightPx}px`,
           fontSize: 'var(--desk-fs-sm)',
@@ -777,7 +777,7 @@ const SummaryCheckpoint: React.FC<{
       </button>
       {open && (
         <div
-          className="desk-chat-selectable select-text cursor-text mt-1 p-2.5 rounded-lg text-[11px] [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto"
+          className="desk-chat-selectable select-text cursor-text mt-1 p-2.5 rounded-lg text-[11px] [overflow-wrap:anywhere] min-w-0 max-w-full overflow-y-auto desk-reply-scroll"
           style={{
             maxHeight: `${SUMMARY_CHECKPOINT_MAX_HEIGHT_PX}px`,
             background: 'var(--desk-bg-control)',
@@ -1535,7 +1535,8 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 py-4"
+        data-conversation-scroller="true"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 py-4 desk-reply-scroll"
       >
         <div className="w-full max-w-[880px] mx-auto min-w-0 flex flex-col gap-4">
           {!hasContent ? (
