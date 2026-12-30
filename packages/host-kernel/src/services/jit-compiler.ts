@@ -165,13 +165,17 @@ class PluginErrorBoundary extends React.Component {
             flexDirection: 'column',
             gap: '8px',
             justifyContent: 'center',
-            color: '#fecaca',
-            background: 'rgba(127, 29, 29, 0.35)',
-            fontSize: '12px',
+            color: 'var(--desk-danger)',
+            background: 'var(--desk-danger-soft)',
+            fontSize: 'var(--desk-fs-sm)',
             lineHeight: 1.5,
           },
         },
-        React.createElement('strong', { style: { fontSize: '13px', color: '#fca5a5' } }, '插件渲染异常'),
+        React.createElement(
+          'strong',
+          { style: { fontSize: 'var(--desk-fs-base)', color: 'var(--desk-danger)' } },
+          '插件渲染异常'
+        ),
         React.createElement('div', { style: { opacity: 0.9, wordBreak: 'break-word' } }, this.state.message)
       );
     }

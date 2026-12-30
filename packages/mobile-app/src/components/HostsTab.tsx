@@ -113,12 +113,12 @@ export const HostsTab: React.FC<HostsTabProps> = ({
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
         <div>
-          <div className="font-semibold text-[16px]">主机与设置</div>
-          <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="font-semibold text-[length:var(--desk-fs-lg)]">主机与设置</div>
+          <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
             多 PC 切换、E2EE 通道、保活与诊断
           </div>
         </div>
-        <button type="button" onClick={onOpenPairModal} className="m-btn m-btn-primary text-[12px]">
+        <button type="button" onClick={onOpenPairModal} className="m-btn m-btn-primary text-[length:var(--desk-fs-sm)]">
           <Plus size={14} />
           <span>配对</span>
         </button>
@@ -126,7 +126,7 @@ export const HostsTab: React.FC<HostsTabProps> = ({
 
       <div className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-3">
         {notice && (
-          <div className="m-card px-3 py-2 text-[12px]" style={{ color: 'var(--desk-success)' }}>
+          <div className="m-card px-3 py-2 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-success)' }}>
             {notice}
           </div>
         )}
@@ -134,7 +134,7 @@ export const HostsTab: React.FC<HostsTabProps> = ({
         {/* Active connection card */}
         <div className="m-card p-3 flex flex-col gap-2">
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-[13px]">当前通道状态</span>
+            <span className="font-semibold text-[length:var(--desk-fs-base)]">当前通道状态</span>
             <span
               className={`m-chip ${
                 status.state === 'connected'
@@ -151,14 +151,14 @@ export const HostsTab: React.FC<HostsTabProps> = ({
                 : status.state}
             </span>
           </div>
-          <div className="text-[11px] flex items-center gap-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="text-[length:var(--desk-fs-xs)] flex items-center gap-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
             <ShieldCheck size={13} />
             <span>
               设备私钥存储：{hardwareKeystore ? 'Android Keystore 硬件隔离' : '隔离内存态（未写入 localStorage）'}
             </span>
           </div>
           {status.lastError && (
-            <div className="text-[11.5px]" style={{ color: 'var(--desk-danger)' }}>
+            <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-danger)' }}>
               {status.lastError}
             </div>
           )}
@@ -166,9 +166,9 @@ export const HostsTab: React.FC<HostsTabProps> = ({
 
         {/* Paired hosts list */}
         <div className="m-card p-3 flex flex-col gap-2">
-          <div className="font-semibold text-[13px]">已配对电脑 ({hosts.length})</div>
+          <div className="font-semibold text-[length:var(--desk-fs-base)]">已配对电脑 ({hosts.length})</div>
           {hosts.length === 0 ? (
-            <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
               暂无已配对主机，点击右上角「配对」扫码或粘贴链接。
             </div>
           ) : (
@@ -177,18 +177,20 @@ export const HostsTab: React.FC<HostsTabProps> = ({
               return (
                 <div
                   key={h.hostId}
-                  className="rounded-xl p-2.5 flex items-center gap-2"
-                  style={{
-                    background: active ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
-                  }}
+                  className="m-card p-2.5 flex items-center gap-2"
+                  style={
+                    active
+                      ? { background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }
+                      : undefined
+                  }
                 >
                   <button
                     type="button"
                     onClick={() => void onSelectHost(h.hostId)}
                     className="flex-1 min-w-0 text-left"
                   >
-                    <div className="font-medium text-[13px] truncate">{h.name}</div>
-                    <div className="text-[10.5px] font-mono truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+                    <div className="font-medium text-[length:var(--desk-fs-base)] truncate">{h.name}</div>
+                    <div className="text-[length:var(--desk-fs-xs)] font-mono truncate" style={{ color: 'var(--desk-text-secondary)' }}>
                       {h.deviceId} · {h.directEndpoints.length} 直连{h.relay ? ' + 中继' : ''}
                     </div>
                   </button>
@@ -216,7 +218,7 @@ export const HostsTab: React.FC<HostsTabProps> = ({
 
         {/* Theme */}
         <div className="m-card p-3 flex flex-col gap-2">
-          <div className="font-semibold text-[13px]">外观主题</div>
+          <div className="font-semibold text-[length:var(--desk-fs-base)]">外观主题</div>
           <div className="grid grid-cols-3 gap-1.5">
             {([
               { id: 'light', label: '浅色', icon: Sun },
@@ -230,7 +232,7 @@ export const HostsTab: React.FC<HostsTabProps> = ({
                   key={it.id}
                   type="button"
                   onClick={() => onChangeTheme(it.id)}
-                  className={`m-btn text-[12px] ${active ? 'm-btn-primary' : ''}`}
+                  className={`m-btn text-[length:var(--desk-fs-sm)] ${active ? 'm-btn-primary' : ''}`}
                 >
                   <Icon size={13} />
                   <span>{it.label}</span>
@@ -242,8 +244,8 @@ export const HostsTab: React.FC<HostsTabProps> = ({
 
         {/* Keepalive & local notifications (no FCM) */}
         <div className="m-card p-3 flex flex-col gap-2.5">
-          <div className="font-semibold text-[13px]">保活与本地提醒（免 Google FCM）</div>
-          <label className="flex items-center justify-between text-[12.5px]">
+          <div className="font-semibold text-[length:var(--desk-fs-base)]">保活与本地提醒（免 Google FCM）</div>
+          <label className="flex items-center justify-between text-[length:var(--desk-fs-sm)]">
             <span>Android 14+ 前台保活服务 (dataSync)</span>
             <input
               type="checkbox"
@@ -251,7 +253,7 @@ export const HostsTab: React.FC<HostsTabProps> = ({
               onChange={(e) => void onToggleKeepAlive(e.target.checked)}
             />
           </label>
-          <label className="flex items-center justify-between text-[12.5px]">
+          <label className="flex items-center justify-between text-[length:var(--desk-fs-sm)]">
             <span>高优本地审批与常驻告警通知</span>
             <input
               type="checkbox"
@@ -265,7 +267,7 @@ export const HostsTab: React.FC<HostsTabProps> = ({
           </label>
           <button
             type="button"
-            className="m-btn text-[12px]"
+            className="m-btn text-[length:var(--desk-fs-sm)]"
             onClick={() =>
               void requestBatteryOptimizationWhitelist().then((ok) => {
                 setBatteryOk(ok)
@@ -282,28 +284,28 @@ export const HostsTab: React.FC<HostsTabProps> = ({
         {status.state === 'connected' && (
           <div className="m-card p-3 flex flex-col gap-2">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-[13px]">用量与剩余额度</span>
+              <span className="font-semibold text-[length:var(--desk-fs-base)]">用量与剩余额度</span>
               <button type="button" onClick={() => void loadUsageAndQuotas()} className="m-btn p-1">
                 <RefreshCw size={12} />
               </button>
             </div>
             {usage && (
-              <div className="grid grid-cols-2 gap-2 text-[11.5px]">
-                <div className="rounded-lg p-2" style={{ background: 'var(--desk-bg-control)' }}>
+              <div className="grid grid-cols-2 gap-2 text-[length:var(--desk-fs-xs)]">
+                <div className="m-card p-2">
                   <div style={{ color: 'var(--desk-text-secondary)' }}>总 Token</div>
                   <div className="font-semibold font-mono">{usage.totals.totalTokens.toLocaleString()}</div>
                 </div>
-                <div className="rounded-lg p-2" style={{ background: 'var(--desk-bg-control)' }}>
+                <div className="m-card p-2">
                   <div style={{ color: 'var(--desk-text-secondary)' }}>估算费用</div>
                   <div className="font-semibold font-mono">${usage.totals.costUsd.toFixed(4)}</div>
                 </div>
               </div>
             )}
             {(quotas?.items ?? []).map((q) => (
-              <div key={q.providerKey} className="rounded-lg p-2 text-[11.5px]" style={{ background: 'var(--desk-bg-control)' }}>
+              <div key={q.providerKey} className="m-card p-2 text-[length:var(--desk-fs-xs)]">
                 <div className="flex justify-between">
                   <span className="font-medium">{q.providerLabel}</span>
-                  <span className="m-chip text-[10px]">{q.status}</span>
+                  <span className="m-chip text-[length:var(--desk-fs-xs)]">{q.status}</span>
                 </div>
                 {q.summary && <div className="mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>{q.summary}</div>}
               </div>

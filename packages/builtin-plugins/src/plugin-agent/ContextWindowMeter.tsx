@@ -155,10 +155,9 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
 
       {open && (
         <div
-          className="select-none absolute bottom-full right-0 mb-2 w-[276px] rounded-xl p-3 flex flex-col gap-2.5 desk-surface-solid"
+          className="select-none absolute bottom-full right-0 mb-2 w-[276px] rounded-xl p-3 flex flex-col gap-2.5 desk-popover"
           style={{
             zIndex: 60,
-            boxShadow: '0 16px 40px rgba(0, 0, 0, 0.34)',
             fontSize: 'var(--desk-fs-xs)',
           }}
         >

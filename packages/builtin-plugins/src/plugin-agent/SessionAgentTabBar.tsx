@@ -307,7 +307,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                     display: 'inline-flex',
                     alignItems: 'center',
                     background: altKeyHeld ? 'var(--desk-accent)' : 'var(--desk-bg-hover)',
-                    color: altKeyHeld ? '#fff' : 'var(--desk-text-secondary)',
+                    color: altKeyHeld ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
                   }}
                 >
                   {badge.label}
@@ -439,11 +439,9 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
         {addMenuOpen && (
           <div
             data-add-agent-popover="true"
-            className="absolute right-0 top-full mt-1 w-72 rounded-xl p-2 flex flex-col gap-2 desk-surface-solid"
+            className="absolute right-0 top-full mt-1 w-72 rounded-xl p-2 flex flex-col gap-2 desk-popover"
             style={{
               zIndex: 90,
-              boxShadow: '0 14px 36px rgba(0,0,0,0.32)',
-              border: '1px solid var(--desk-border)',
             }}
           >
             <div
@@ -591,11 +589,9 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
         {archiveMenuOpen && (
           <div
             data-archived-agent-tabs-popover="true"
-            className="absolute right-0 top-full mt-1 w-72 rounded-xl p-2 flex flex-col gap-1 desk-surface-solid"
+            className="absolute right-0 top-full mt-1 w-72 rounded-xl p-2 flex flex-col gap-1 desk-popover"
             style={{
               zIndex: 90,
-              boxShadow: '0 14px 36px rgba(0,0,0,0.32)',
-              border: '1px solid var(--desk-border)',
             }}
           >
             <div
@@ -665,11 +661,10 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
       {/* 忙态归档确认条 */}
       {busyArchiveTab && (
         <div
-          className="absolute right-2 top-full mt-1 rounded-xl px-3 py-2 flex items-center gap-2 text-[11.5px] desk-surface-solid"
+          className="absolute right-2 top-full mt-1 rounded-xl px-3 py-2 flex items-center gap-2 text-[11.5px] desk-popover"
           style={{
             zIndex: 95,
             border: '1px solid var(--desk-warning)',
-            boxShadow: '0 10px 28px rgba(0,0,0,0.32)',
           }}
         >
           <span>
@@ -704,13 +699,11 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
       {contextMenu && contextTab && (
         <div
           ref={contextMenuRef}
-          className="fixed rounded-xl p-1 flex flex-col gap-0.5 text-[11.5px] min-w-[168px] desk-surface-solid"
+          className="fixed rounded-xl p-1 flex flex-col gap-0.5 text-[11.5px] min-w-[168px] desk-popover"
           style={{
             left: contextMenu.x,
             top: contextMenu.y,
             zIndex: 1200,
-            border: '1px solid var(--desk-border)',
-            boxShadow: '0 14px 36px rgba(0,0,0,0.35)',
           }}
         >
           <button

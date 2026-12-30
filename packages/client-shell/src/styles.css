@@ -2,43 +2,32 @@
 @source "../../builtin-plugins/src";
 
 /*
- * 主题 Token。这些默认值镜像了 `@superagent/shared` 中的 `glass-light`（扁平白色）预设；
- * 运行时由 `applyThemeToDocument()` 覆盖。
+ * Tailwind 圆角档位桥接到主题 Token。
+ *
+ * 这是扁平化改造中收益最高的单点改动：现有 280+ 处 `rounded-*` 无需逐文件替换，
+ * 全部收敛到 4 档（控件 6 / 输入·按钮 8 / 卡片·面板 10 / 浮层 14）。
+ * `rounded-full` 不受影响，仍然只用于 chip / 开关 / 头像 / 状态点。
+ */
+@theme {
+  --radius-xs: var(--desk-radius-xs);
+  --radius-sm: var(--desk-radius-xs);
+  --radius-md: var(--desk-radius-sm);
+  --radius-lg: var(--desk-radius);
+  --radius-xl: var(--desk-radius-lg);
+  --radius-2xl: var(--desk-radius-lg);
+  --radius-3xl: var(--desk-radius-lg);
+  --radius-4xl: var(--desk-radius-lg);
+}
+
+/*
+ * 派生与静态 Token。
+ *
+ * 外观 Token（表面 / 描边 / 文字 / 语义色 / 阴影 / 圆角 / 字体）由
+ * `applyThemeToDocument()` 在运行时从 `@superagent/shared` 的 `THEME_PRESETS` 写入，
+ * 因此这里不再维护第二份预设副本——新增或调整主题色只需改 shared 一处。
+ * `main.tsx` 会在首帧前同步应用默认预设，避免无 Token 的 FOUC。
  */
 :root {
-  --desk-bg-wallpaper: radial-gradient(120% 90% at 12% 8%, #ffffff 0%, rgba(255, 255, 255, 0) 55%),
-    radial-gradient(100% 80% at 88% 14%, #d6d6db 0%, rgba(214, 214, 219, 0) 60%),
-    radial-gradient(120% 100% at 50% 112%, #c9c9ce 0%, rgba(201, 201, 206, 0) 62%), #ececee;
-  --desk-bg-surface: #ffffff;
-  --desk-bg-surface-strong: #ffffff;
-  --desk-bg-solid: #ffffff;
-  --desk-bg-card-solid: #f7f8fa;
-  --desk-bg-field-solid: #f4f5f7;
-  --desk-bg-control: #f4f5f7;
-  --desk-bg-hover: rgba(15, 23, 42, 0.045);
-  --desk-bg-active: rgba(15, 23, 42, 0.085);
-  --desk-bg-raised: #ffffff;
-  --desk-scrim: rgba(15, 23, 42, 0.16);
-  --desk-blur: 0px;
-  --desk-radius: 12px;
-  --desk-radius-sm: 7px;
-  --desk-border: rgba(15, 23, 42, 0.07);
-  --desk-border-active: rgba(29, 29, 31, 0.75);
-  --desk-separator: rgba(15, 23, 42, 0.07);
-  --desk-text-primary: #1d1d1f;
-  --desk-text-secondary: rgba(60, 60, 67, 0.6);
-  --desk-text-on-accent: #ffffff;
-  --desk-accent: #1d1d1f;
-  --desk-accent-soft: rgba(0, 0, 0, 0.07);
-  --desk-danger: #ff3b30;
-  --desk-danger-soft: rgba(255, 59, 48, 0.12);
-  --desk-warning: #ff9f0a;
-  --desk-warning-soft: rgba(255, 159, 10, 0.14);
-  --desk-success: #34c759;
-  --desk-success-soft: rgba(52, 199, 89, 0.14);
-  --desk-shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 2px 8px rgba(15, 23, 42, 0.04);
-  --desk-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue",
-    "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --desk-font-size: 13px;
   --desk-font-scale: 1;
   --desk-fs-xs: calc(10.5px * var(--desk-font-scale, 1));
@@ -46,14 +35,41 @@
   --desk-fs-base: calc(12.5px * var(--desk-font-scale, 1));
   --desk-fs-md: calc(13.5px * var(--desk-font-scale, 1));
   --desk-fs-lg: calc(15px * var(--desk-font-scale, 1));
+  --desk-fs-xl: calc(18px * var(--desk-font-scale, 1));
   --desk-fs-code: calc(11.5px * var(--desk-font-scale, 1));
 
-  /* 由主题 Token 派生（不持久化）。 */
-  --desk-material: none;
-  --desk-shadow-lifted: 0 18px 44px rgba(15, 23, 42, 0.12), 0 4px 12px rgba(15, 23, 42, 0.06);
+  --desk-lh-tight: 1.25;
+  --desk-lh-base: 1.5;
+  --desk-lh-relaxed: 1.7;
+
+  --desk-fw-regular: 400;
+  --desk-fw-medium: 500;
+  --desk-fw-semibold: 600;
+
+  --desk-space-1: 4px;
+  --desk-space-2: 8px;
+  --desk-space-3: 12px;
+  --desk-space-4: 16px;
+  --desk-space-5: 24px;
+  --desk-space-6: 32px;
+
+  --desk-shadow-none: none;
   --desk-focus-ring: 0 0 0 3px color-mix(in srgb, var(--desk-accent) 50%, transparent);
-  /* 当前聚焦外部窗口的边框环（FocusBorderOverlay）；固定色值，不随主题变化。 */
-  --desk-focus-border: #ff9f0a;
+  /* 聚焦外部窗口的边框环（FocusBorderOverlay）：跟随主题警告色，不再固定橙色。 */
+  --desk-focus-border: var(--desk-warning);
+
+  /*
+   * 已废弃 Token 的兼容别名（与 shared 的 `THEME_COMPAT_ALIASES` 保持一致）。
+   * 第三方 `.deskp` 插件可能仍在读取新拟物材质变量；扁平化后它们统一解析为扁平值或 `none`。
+   */
+  --desk-shadow: var(--desk-shadow-1);
+  --desk-shadow-lifted: var(--desk-shadow-2);
+  --desk-material: none;
+  --desk-shadow-sm: none;
+  --desk-shadow-inset: none;
+  --desk-shadow-inset-sm: none;
+  --desk-surface-convex: initial;
+  --desk-blur: 0px;
 
   /*
    * 动效 Token。有意不放入 ThemeTokens：它们描述的是时间曲线而非外观，
@@ -65,74 +81,6 @@
   --desk-duration-fast: 120ms;
   --desk-duration-base: 180ms;
   --desk-duration-slow: 260ms;
-}
-
-:root[data-desk-theme='glass-light'] {
-  --desk-bg-solid: #ffffff;
-  --desk-bg-card-solid: #f7f8fa;
-  --desk-bg-field-solid: #f4f5f7;
-  --desk-material: none;
-  --desk-shadow-lifted: 0 18px 44px rgba(15, 23, 42, 0.12), 0 4px 12px rgba(15, 23, 42, 0.06);
-}
-
-:root[data-desk-theme='glass-dark'] {
-  --desk-bg-solid: #1b1c22;
-  --desk-bg-card-solid: #23252d;
-  --desk-bg-field-solid: #292b33;
-  --desk-material: none;
-  --desk-shadow-lifted: 0 20px 48px rgba(0, 0, 0, 0.44), 0 4px 14px rgba(0, 0, 0, 0.24);
-}
-
-:root[data-desk-theme='neumorph-light'] {
-  --desk-bg-solid: #e6ebf2;
-  --desk-bg-card-solid: #e6ebf2;
-  --desk-bg-field-solid: #e3e8f0;
-  --desk-material: none;
-  --desk-surface-convex: linear-gradient(145deg, #f0f4fa 0%, #e1e7f0 100%);
-  --desk-shadow-lifted: 16px 16px 34px rgba(154, 169, 192, 0.65), -16px -16px 34px rgba(255, 255, 255, 0.94);
-  --desk-shadow-sm: 4px 4px 9px rgba(163, 177, 198, 0.55), -4px -4px 9px rgba(255, 255, 255, 0.88);
-  --desk-shadow-inset: inset 6px 6px 12px rgba(163, 177, 198, 0.52), inset -6px -6px 12px rgba(255, 255, 255, 0.88);
-  --desk-shadow-inset-sm: inset 3px 3px 6px rgba(163, 177, 198, 0.5), inset -3px -3px 6px rgba(255, 255, 255, 0.85);
-  --desk-topbar-shadow: 0 4px 14px rgba(163, 177, 198, 0.35);
-}
-
-:root[data-desk-theme='neumorph-dark'] {
-  --desk-bg-solid: #232730;
-  --desk-bg-card-solid: #232730;
-  --desk-bg-field-solid: #1f232b;
-  --desk-material: none;
-  --desk-surface-convex: linear-gradient(145deg, #282d38 0%, #1f232b 100%);
-  --desk-shadow-lifted: 16px 16px 34px rgba(9, 11, 16, 0.78), -14px -14px 28px rgba(54, 62, 78, 0.5);
-  --desk-shadow-sm: 4px 4px 9px rgba(11, 13, 18, 0.68), -4px -4px 8px rgba(52, 59, 74, 0.45);
-  --desk-shadow-inset: inset 6px 6px 12px rgba(11, 13, 18, 0.68), inset -5px -5px 10px rgba(52, 59, 74, 0.42);
-  --desk-shadow-inset-sm: inset 3px 3px 6px rgba(11, 13, 18, 0.65), inset -3px -3px 6px rgba(52, 59, 74, 0.38);
-  --desk-topbar-shadow: 0 6px 18px rgba(9, 11, 16, 0.5);
-}
-
-.desk-chrome-surface[data-desk-chrome-theme='glass-light'] {
-  --desk-bg-solid: #ffffff;
-  --desk-bg-card-solid: #f7f8fa;
-  --desk-bg-field-solid: #f4f5f7;
-  --desk-material: none;
-  --desk-surface-convex: initial;
-  --desk-shadow-lifted: 0 18px 44px rgba(15, 23, 42, 0.12), 0 4px 12px rgba(15, 23, 42, 0.06);
-  --desk-shadow-sm: initial;
-  --desk-shadow-inset: initial;
-  --desk-shadow-inset-sm: initial;
-  color: var(--desk-text-primary);
-}
-
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] {
-  --desk-bg-solid: #1b1c22;
-  --desk-bg-card-solid: #23252d;
-  --desk-bg-field-solid: #292b33;
-  --desk-material: none;
-  --desk-surface-convex: initial;
-  --desk-shadow-lifted: 0 20px 48px rgba(0, 0, 0, 0.44), 0 4px 14px rgba(0, 0, 0, 0.24);
-  --desk-shadow-sm: initial;
-  --desk-shadow-inset: initial;
-  --desk-shadow-inset-sm: initial;
-  color: var(--desk-text-primary);
 }
 
 html,
@@ -156,28 +104,14 @@ body,
 }
 
 ::selection {
-  background: rgba(37, 99, 235, 0.24);
-  color: inherit;
-}
-
-:root[data-desk-theme='glass-dark'] ::selection,
-:root[data-desk-theme='neumorph-dark'] ::selection {
-  background: rgba(96, 165, 250, 0.36);
+  background: color-mix(in srgb, var(--desk-accent) 22%, transparent);
   color: inherit;
 }
 
 .desk-user-bubble::selection,
 .desk-user-bubble *::selection {
-  background: #3b82f6;
-  color: #ffffff;
-}
-
-:root[data-desk-theme='glass-dark'] .desk-user-bubble::selection,
-:root[data-desk-theme='glass-dark'] .desk-user-bubble *::selection,
-:root[data-desk-theme='neumorph-dark'] .desk-user-bubble::selection,
-:root[data-desk-theme='neumorph-dark'] .desk-user-bubble *::selection {
-  background: rgba(255, 255, 255, 0.88);
-  color: #0f172a;
+  background: color-mix(in srgb, var(--desk-text-on-accent) 32%, transparent);
+  color: inherit;
 }
 
 .desk-chat-selectable {
@@ -226,10 +160,10 @@ body,
   background: var(--desk-bg-control);
 }
 .desk-md-user table tbody tr {
-  border-top-color: rgba(255, 255, 255, 0.2);
+  border-top-color: color-mix(in srgb, var(--desk-text-on-accent) 20%, transparent);
 }
 .desk-md-user table tbody tr:nth-child(even) {
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--desk-text-on-accent) 8%, transparent);
 }
 
 .desk-md-footnotes .sr-only,
@@ -260,10 +194,21 @@ body,
   border-bottom: 1px solid var(--desk-separator);
 }
 .desk-md-user .desk-md-details[open] > summary {
-  border-bottom-color: rgba(255, 255, 255, 0.22);
+  border-bottom-color: color-mix(in srgb, var(--desk-text-on-accent) 22%, transparent);
 }
 .desk-md-details > :not(summary) {
   margin: 0.5rem 0.75rem;
+}
+
+.desk-md pre {
+  border-radius: var(--desk-radius-sm);
+  background: var(--desk-code-bg);
+  border: 1px solid var(--desk-border);
+}
+.desk-md :not(pre) > code {
+  padding: 1px 5px;
+  border-radius: var(--desk-radius-xs);
+  background: var(--desk-bg-control);
 }
 
 .desk-md .katex {
@@ -280,14 +225,17 @@ body,
   color: var(--desk-text-on-accent);
 }
 
-/* 代码语法高亮（浅色主题默认：GitHub Light 风格） */
+/*
+ * 代码语法高亮：一套低饱和「素雅」配色，浅色 / 深色各一组。
+ * 刻意不使用高饱和的 GitHub 原色，避免代码块在扁平界面里过于抢眼。
+ */
 .desk-md .hljs {
-  color: #24292f;
+  color: var(--desk-text-primary);
   background: transparent;
 }
 .desk-md .hljs-comment,
 .desk-md .hljs-quote {
-  color: #6e7781;
+  color: var(--desk-text-tertiary);
   font-style: italic;
 }
 .desk-md .hljs-keyword,
@@ -295,13 +243,13 @@ body,
 .desk-md .hljs-doctag,
 .desk-md .hljs-template-tag,
 .desk-md .hljs-meta .hljs-keyword {
-  color: #cf222e;
+  color: #a64d5e;
 }
 .desk-md .hljs-string,
 .desk-md .hljs-regexp,
 .desk-md .hljs-meta .hljs-string,
 .desk-md .hljs-template-variable {
-  color: #0a3069;
+  color: #3d7a5a;
 }
 .desk-md .hljs-number,
 .desk-md .hljs-literal,
@@ -311,32 +259,32 @@ body,
 .desk-md .hljs-symbol,
 .desk-md .hljs-bullet,
 .desk-md .hljs-operator {
-  color: #0550ae;
+  color: #4a6fa5;
 }
 .desk-md .hljs-title,
 .desk-md .hljs-title.function_,
 .desk-md .hljs-section {
-  color: #8250df;
+  color: #6b5ca5;
 }
 .desk-md .hljs-type,
 .desk-md .hljs-built_in,
 .desk-md .hljs-title.class_,
 .desk-md .hljs-params {
-  color: #953800;
+  color: #8a6a3d;
 }
 .desk-md .hljs-name,
 .desk-md .hljs-tag,
 .desk-md .hljs-selector-class,
 .desk-md .hljs-selector-id {
-  color: #116329;
+  color: #3d7a5a;
 }
 .desk-md .hljs-addition {
-  color: #116329;
-  background-color: #dafbe1;
+  color: var(--desk-success);
+  background-color: var(--desk-success-soft);
 }
 .desk-md .hljs-deletion {
-  color: #82071e;
-  background-color: #ffebe9;
+  color: var(--desk-danger);
+  background-color: var(--desk-danger-soft);
 }
 .desk-md .hljs-emphasis {
   font-style: italic;
@@ -345,129 +293,45 @@ body,
   font-weight: 600;
 }
 
-/* 代码语法高亮（深色主题：GitHub Dark 风格） */
-:root[data-desk-theme='glass-dark'] .desk-md .hljs,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs {
-  color: #e6edf3;
-  background: transparent;
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-keyword,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-selector-tag,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-doctag,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-template-tag,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-meta .hljs-keyword {
+  color: #d98b96;
 }
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-comment,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-quote,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-comment,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-quote,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-comment,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-quote {
-  color: #8b949e;
-  font-style: italic;
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-string,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-regexp,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-meta .hljs-string,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-template-variable {
+  color: #86c7a4;
 }
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-keyword,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-selector-tag,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-doctag,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-template-tag,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-meta .hljs-keyword,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-keyword,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-selector-tag,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-doctag,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-template-tag,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-meta .hljs-keyword,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-keyword,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-selector-tag,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-doctag,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-template-tag,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-meta .hljs-keyword {
-  color: #ff7b72;
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-number,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-literal,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-variable,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-attr,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-attribute,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-symbol,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-bullet,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-operator {
+  color: #8fb0e8;
 }
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-string,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-regexp,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-meta .hljs-string,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-template-variable,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-string,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-regexp,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-meta .hljs-string,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-template-variable,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-string,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-regexp,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-meta .hljs-string,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-template-variable {
-  color: #a5d6ff;
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-title,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-title.function_,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-section {
+  color: #b3a6e0;
 }
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-number,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-literal,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-variable,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-attr,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-attribute,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-symbol,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-bullet,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-operator,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-number,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-literal,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-variable,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-attr,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-attribute,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-symbol,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-bullet,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-operator,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-number,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-literal,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-variable,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-attr,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-attribute,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-symbol,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-bullet,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-operator {
-  color: #79c0ff;
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-type,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-built_in,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-title.class_,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-params {
+  color: #d9b981;
 }
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-title,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-title.function_,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-section,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-title,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-title.function_,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-section,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-title,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-title.function_,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-section {
-  color: #d2a8ff;
-}
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-type,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-built_in,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-title.class_,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-params,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-type,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-built_in,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-title.class_,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-params,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-type,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-built_in,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-title.class_,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-params {
-  color: #ffa657;
-}
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-name,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-tag,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-selector-class,
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-selector-id,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-name,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-tag,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-selector-class,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-selector-id,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-name,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-tag,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-selector-class,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-selector-id {
-  color: #7ee787;
-}
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-addition,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-addition,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-addition {
-  color: #aff5b4;
-  background-color: rgba(46, 160, 67, 0.2);
-}
-:root[data-desk-theme='glass-dark'] .desk-md .hljs-deletion,
-:root[data-desk-theme='neumorph-dark'] .desk-md .hljs-deletion,
-.desk-chrome-surface[data-desk-chrome-theme='glass-dark'] .desk-md .hljs-deletion {
-  color: #ffdcd7;
-  background-color: rgba(248, 81, 73, 0.2);
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-name,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-tag,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-selector-class,
+:root[data-desk-theme='flat-dark'] .desk-md .hljs-selector-id {
+  color: #86c7a4;
 }
 
 /* 细长圆角滚动条：内容溢出时始终可见，悬停/拖拽时加深。 */
@@ -609,52 +473,6 @@ body,
   }
 }
 
-/* 缓慢的极光漂移。仅使用纯 translate3d（不触发 scale 重光栅化），让渐变层零重绘合成。 */
-@keyframes desk-aurora-drift-a {
-  0% {
-    transform: translate3d(0, 0, 0);
-  }
-  33% {
-    transform: translate3d(48px, 28px, 0);
-  }
-  66% {
-    transform: translate3d(-24px, 52px, 0);
-  }
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes desk-aurora-drift-b {
-  0% {
-    transform: translate3d(0, 0, 0);
-  }
-  33% {
-    transform: translate3d(-52px, 30px, 0);
-  }
-  66% {
-    transform: translate3d(-20px, -36px, 0);
-  }
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes desk-aurora-drift-c {
-  0% {
-    transform: translate3d(0, 0, 0);
-  }
-  33% {
-    transform: translate3d(40px, -30px, 0);
-  }
-  66% {
-    transform: translate3d(-44px, -12px, 0);
-  }
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-}
-
 /* ------------------------------------------------------------------ */
 /* 动效工具类                                                          */
 /* ------------------------------------------------------------------ */
@@ -696,8 +514,7 @@ body,
       color var(--desk-duration-fast) var(--desk-ease-out),
       background-color var(--desk-duration-fast) var(--desk-ease-out),
       border-color var(--desk-duration-fast) var(--desk-ease-out),
-      opacity var(--desk-duration-fast) var(--desk-ease-out),
-      box-shadow var(--desk-duration-fast) var(--desk-ease-out);
+      opacity var(--desk-duration-fast) var(--desk-ease-out);
   }
   .desk-pressable::after,
   .desk-item::after {
@@ -732,51 +549,31 @@ body,
     outline-offset: 1px;
   }
 
-  .desk-aurora-blob {
-    will-change: transform;
-  }
-  .desk-aurora-blob-a {
-    animation: desk-aurora-drift-a 42s var(--desk-ease-standard) infinite;
-  }
-  .desk-aurora-blob-b {
-    animation: desk-aurora-drift-b 54s var(--desk-ease-standard) infinite;
-  }
-  .desk-aurora-blob-c {
-    animation: desk-aurora-drift-c 66s var(--desk-ease-standard) infinite;
-  }
-
   /* ---------------------------------------------------------------- */
-  /* macOS 材质与控件                                                  */
+  /* 表面与层级（扁平：底色差 + 1px 描边；阴影只给浮层）                 */
   /* ---------------------------------------------------------------- */
 
-  /* 窗口材质（扁平纯色表面 + 柔和阴影）。 */
+  /* 面板 / 窗口表面：elevation 0，靠描边与底色差表达层级。 */
   .desk-material {
     background: var(--desk-bg-surface);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     border: 1px solid var(--desk-border);
-    border-radius: var(--desk-radius);
-    box-shadow: var(--desk-shadow);
+    border-radius: var(--desk-radius-lg);
     color: var(--desk-text-primary);
   }
-  /* 弹出框 / 面板材质（扁平纯色表面 + 柔和阴影）。 */
+  /* 浮层表面（popover / modal）：elevation 1。 */
   .desk-material-strong {
-    background: var(--desk-bg-surface-strong);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
+    background: var(--desk-bg-overlay);
     border: 1px solid var(--desk-border);
-    border-radius: var(--desk-radius);
-    box-shadow: var(--desk-shadow);
+    border-radius: var(--desk-radius-lg);
+    box-shadow: var(--desk-shadow-1);
     color: var(--desk-text-primary);
   }
-  /* 用于设置对话框的完全不透明表面，避免任何背景透出。 */
+  /* 用于设置对话框的完全不透明表面，避免任何背景透出：elevation 2。 */
   .desk-surface-solid {
     background: var(--desk-bg-solid);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     border: 1px solid var(--desk-border);
-    border-radius: var(--desk-radius);
-    box-shadow: var(--desk-shadow);
+    border-radius: var(--desk-radius-lg);
+    box-shadow: var(--desk-shadow-2);
     color: var(--desk-text-primary);
   }
   .desk-surface-solid .desk-card {
@@ -791,22 +588,28 @@ body,
   }
   .desk-scrim {
     background: var(--desk-scrim);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
   }
 
-  /*
-   * overlay 窗口本身是透明的，`backdrop-filter` 只能模糊页面自身（空白）的背景：
-   * 既无视觉效果，又会在每次重绘时对整个元素执行一次滤镜通道。因此在 overlay 根节点内禁用它。
-   */
-  .desk-overlay-root .desk-scrim,
-  .desk-overlay-root .desk-material,
-  .desk-overlay-root .desk-material-strong {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
+  /* 通用浮层类：替换组件里散落的内联 boxShadow。 */
+  .desk-popover {
+    background: var(--desk-bg-overlay);
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius-lg);
+    box-shadow: var(--desk-shadow-1);
+    color: var(--desk-text-primary);
+  }
+  .desk-modal {
+    background: var(--desk-bg-overlay);
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius-lg);
+    box-shadow: var(--desk-shadow-2);
+    color: var(--desk-text-primary);
   }
 
-  /* 按压按钮。 */
+  /* ---------------------------------------------------------------- */
+  /* 按钮                                                              */
+  /* ---------------------------------------------------------------- */
+
   .desk-btn {
     display: inline-flex;
     align-items: center;
@@ -817,10 +620,9 @@ body,
     border: 1px solid var(--desk-border);
     border-radius: var(--desk-radius-sm);
     background: var(--desk-bg-control);
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
     color: var(--desk-text-primary);
     font-size: 13px;
-    font-weight: 500;
+    font-weight: var(--desk-fw-medium);
     line-height: 1;
     white-space: nowrap;
     cursor: pointer;
@@ -842,15 +644,49 @@ body,
     border-color: transparent;
     color: var(--desk-text-on-accent);
   }
+  .desk-btn-subtle {
+    background: transparent;
+    border-color: var(--desk-border);
+    color: var(--desk-text-secondary);
+  }
   .desk-btn-danger {
     background: var(--desk-danger-soft);
+    border-color: transparent;
+    color: var(--desk-danger);
+  }
+  .desk-btn-danger-ghost {
+    background: transparent;
     border-color: transparent;
     color: var(--desk-danger);
   }
   .desk-btn-ghost {
     background: transparent;
     border-color: transparent;
-    box-shadow: none;
+  }
+
+  /* 图标按钮：统一替换各文件里重复的「固定宽高 + 任意圆角」写法。 */
+  .desk-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--desk-radius-xs);
+    background: transparent;
+    color: var(--desk-text-secondary);
+    cursor: pointer;
+  }
+  /* 紧凑工具栏里的图标按钮尺寸档。 */
+  .desk-icon-btn-sm {
+    width: 22px;
+    height: 22px;
+  }
+  .desk-icon-btn-xs {
+    width: 20px;
+    height: 20px;
   }
 
   /* 菜单栏项：纯文本，悬停时显示圆角高亮。 */
@@ -860,10 +696,10 @@ body,
     gap: 6px;
     height: 28px;
     padding: 0 10px;
-    border-radius: 6px;
+    border-radius: var(--desk-radius-xs);
     color: var(--desk-text-primary);
     font-size: 13px;
-    font-weight: 500;
+    font-weight: var(--desk-fw-medium);
     white-space: nowrap;
     cursor: pointer;
   }
@@ -883,7 +719,7 @@ body,
     gap: 2px;
     height: 28px;
     padding: 2px;
-    border-radius: 8px;
+    border-radius: var(--desk-radius-sm);
     background: var(--desk-bg-control);
   }
   .desk-segmented-item {
@@ -894,21 +730,22 @@ body,
     height: 24px;
     min-width: 30px;
     padding: 0 8px;
-    border-radius: 6px;
+    border: 1px solid transparent;
+    border-radius: var(--desk-radius-xs);
     color: var(--desk-text-secondary);
     font-size: 12px;
-    font-weight: 500;
+    font-weight: var(--desk-fw-medium);
     white-space: nowrap;
     cursor: pointer;
   }
   .desk-segmented-item[data-active='true'] {
     background: var(--desk-bg-raised);
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    border-color: var(--desk-border);
     color: var(--desk-text-primary);
   }
 
   /*
-   * 胶囊开关：开启时为强调色轨道与白色滑块，关闭时为半透明灰色。
+   * 胶囊开关：开启时为强调色轨道与纯色滑块，关闭时为半透明灰色。
    * 由 `data-on` 驱动，标记只需写成 `<button role="switch" data-on>`。
    */
   .desk-switch {
@@ -919,7 +756,7 @@ body,
     padding: 0;
     border: 0;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--desk-text-secondary) 35%, transparent);
+    background: color-mix(in srgb, var(--desk-text-tertiary) 55%, transparent);
     cursor: pointer;
     transition: background-color var(--desk-duration-fast) var(--desk-ease-out);
   }
@@ -934,8 +771,7 @@ body,
     width: 16px;
     height: 16px;
     border-radius: 999px;
-    background: #ffffff;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    background: var(--desk-bg-raised);
     transition: transform var(--desk-duration-fast) var(--desk-ease-out);
   }
   .desk-switch[data-on='true']::after {
@@ -962,7 +798,10 @@ body,
     outline: none;
   }
   .desk-field::placeholder {
-    color: var(--desk-text-secondary);
+    color: var(--desk-text-tertiary);
+  }
+  .desk-field:hover {
+    border-color: var(--desk-border-strong);
   }
   .desk-field:focus {
     border-color: var(--desk-border-active);
@@ -980,7 +819,7 @@ body,
     background: var(--desk-bg-control);
     color: var(--desk-text-secondary);
     font-size: 10px;
-    font-weight: 500;
+    font-weight: var(--desk-fw-medium);
     white-space: nowrap;
   }
   .desk-chip-accent {
@@ -999,28 +838,120 @@ body,
     background: var(--desk-success-soft);
     color: var(--desk-success);
   }
+  .desk-chip-info {
+    background: var(--desk-info-soft);
+    color: var(--desk-info);
+  }
 
-  /* 卡片 / 分组行表面。 */
+  /* 卡片 / 分组行表面：底色 + 1px 描边，无阴影。 */
   .desk-card {
     border: 1px solid var(--desk-border);
     border-radius: var(--desk-radius);
-    background: var(--desk-bg-control);
+    background: var(--desk-bg-card-solid);
+  }
+
+  /* 列表行：统一高度与内边距，悬停 / 选中走叠加层。 */
+  .desk-list-row {
+    display: flex;
+    align-items: center;
+    gap: var(--desk-space-2);
+    min-height: 32px;
+    padding: 0 var(--desk-space-2);
+    border-radius: var(--desk-radius-sm);
+    color: var(--desk-text-primary);
+    cursor: pointer;
+  }
+  .desk-list-row[data-active='true'] {
+    background: var(--desk-accent-soft);
+    color: var(--desk-accent);
+  }
+
+  /* 面板头：固定高度 + 底部分隔线。 */
+  .desk-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--desk-space-2);
+    height: 40px;
+    padding: 0 var(--desk-space-3);
+    border-bottom: 1px solid var(--desk-separator);
+    color: var(--desk-text-primary);
+    font-size: 13px;
+    font-weight: var(--desk-fw-semibold);
+  }
+
+  /* 分组小标题。 */
+  .desk-section-label {
+    color: var(--desk-text-tertiary);
+    font-size: 11px;
+    font-weight: var(--desk-fw-semibold);
+    letter-spacing: 0.02em;
+  }
+
+  /* 1px 分隔线。 */
+  .desk-divider {
+    height: 1px;
+    border: 0;
+    background: var(--desk-separator);
+  }
+
+  /* 空态：居中图标 + 弱化文案，无边框无底色。 */
+  .desk-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--desk-space-2);
+    padding: var(--desk-space-5) var(--desk-space-4);
+    color: var(--desk-text-tertiary);
+    font-size: 13px;
+    text-align: center;
+  }
+
+  /* 徽标：状态点或数字胶囊。 */
+  .desk-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--desk-text-tertiary);
+  }
+  .desk-badge-danger {
+    background: var(--desk-danger);
+  }
+  .desk-badge-warning {
+    background: var(--desk-warning);
+  }
+  .desk-badge-success {
+    background: var(--desk-success);
+  }
+  .desk-badge-info {
+    background: var(--desk-info);
+  }
+
+  /* 可滚动区域：细滚动条 + 溢出裁剪。 */
+  .desk-scroll {
+    overflow-y: auto;
+    overflow-x: hidden;
+    min-height: 0;
   }
 
   /* 窗口标题栏文本。 */
   .desk-title {
     color: var(--desk-text-primary);
     font-size: var(--desk-font-size);
-    font-weight: 600;
+    font-weight: var(--desk-fw-semibold);
   }
   .desk-label {
     color: var(--desk-text-secondary);
     font-size: 11px;
-    font-weight: 600;
+    font-weight: var(--desk-fw-semibold);
   }
   .desk-kbd {
     padding: 1px 5px;
-    border-radius: 4px;
+    border-radius: var(--desk-radius-xs);
     background: var(--desk-bg-control);
     color: var(--desk-text-secondary);
     font-family: inherit;
@@ -1046,12 +977,10 @@ body,
     border: 0;
     border-radius: 999px;
     cursor: pointer;
-    background: color-mix(in srgb, var(--desk-text-secondary) 35%, transparent);
-    box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.2);
+    background: color-mix(in srgb, var(--desk-text-tertiary) 55%, transparent);
     transition:
       background-color var(--desk-duration-fast) var(--desk-ease-out),
-      transform var(--desk-duration-fast) var(--desk-ease-out),
-      box-shadow var(--desk-duration-fast) var(--desk-ease-out);
+      transform var(--desk-duration-fast) var(--desk-ease-out);
   }
   .desk-light:hover {
     filter: brightness(0.92);
@@ -1079,66 +1008,6 @@ body,
   .desk-lights:focus-within .desk-light-zoom {
     background: #28c840;
   }
-
-  /* ---------------------------------------------------------------- */
-  /* 新拟物风格（Neumorphism）立体凸凹材质覆盖（仅限桌面画布）           */
-  /* ---------------------------------------------------------------- */
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-material,
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-material-strong {
-    background: var(--desk-surface-convex, var(--desk-bg-surface));
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    border: 1px solid var(--desk-border);
-    box-shadow: var(--desk-shadow);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-btn {
-    background: var(--desk-surface-convex, var(--desk-bg-control));
-    border-color: var(--desk-border);
-    box-shadow: var(--desk-shadow-sm);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-btn:active {
-    box-shadow: var(--desk-shadow-inset-sm);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-btn-primary {
-    background: var(--desk-accent);
-    border-color: transparent;
-    box-shadow: 4px 4px 10px color-mix(in srgb, var(--desk-accent) 34%, transparent),
-      -3px -3px 8px color-mix(in srgb, #ffffff 30%, transparent);
-    color: var(--desk-text-on-accent);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-btn-primary:active {
-    box-shadow: inset 3px 3px 6px rgba(0, 0, 0, 0.25);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-btn-ghost {
-    background: transparent;
-    border-color: transparent;
-    box-shadow: none;
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-btn-ghost:hover {
-    box-shadow: var(--desk-shadow-sm);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-btn-ghost:active {
-    box-shadow: var(--desk-shadow-inset-sm);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-chip {
-    background: var(--desk-bg-control);
-    box-shadow: var(--desk-shadow-inset-sm);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-card {
-    background: var(--desk-surface-convex, var(--desk-bg-control));
-    border-color: var(--desk-border);
-    box-shadow: var(--desk-shadow-sm);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-light {
-    box-shadow: var(--desk-shadow-sm);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-light:active {
-    box-shadow: var(--desk-shadow-inset-sm);
-  }
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-pressable::after,
-  :root[data-desk-theme^='neumorph'] .desk-desktop-canvas .desk-item::after {
-    opacity: 0;
-  }
 }
 
 /* 主题切换：旧快照在底层保持完全不透明，新快照在其上淡入。 */
@@ -1164,11 +1033,6 @@ body,
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
-  }
-
-  .desk-aurora-blob {
-    animation: none !important;
-    will-change: auto;
   }
 
   ::view-transition-group(*),

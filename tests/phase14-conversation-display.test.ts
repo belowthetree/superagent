@@ -1098,7 +1098,10 @@ describe('Phase 14: Conversation Timeline Model, Markdown & ACP Tool Display', (
     const css = await fsp.readFile(cssPath, 'utf8')
     const globalSelMatch = css.match(/::selection\s*\{[^}]*\}/)
     expect(globalSelMatch).not.toBeNull()
-    expect(globalSelMatch?.[0]).not.toContain('var(--desk-accent)')
+    // 全局选区不再硬编码蓝色：改由 `--desk-accent` 派生的低透明度叠加，
+    // 因此浅色石墨强调色下选中文字依然可读。
+    expect(globalSelMatch?.[0]).not.toMatch(/#[0-9a-fA-F]{3,8}/)
+    expect(globalSelMatch?.[0]).toContain('color-mix')
     expect(css).toContain('.desk-user-bubble::selection')
     expect(css).toContain('.desk-chat-selectable')
     expect(css).toContain('user-select: text')

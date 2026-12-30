@@ -17,7 +17,6 @@ import {
   isValidAssetRelPath,
   isValidPluginId,
   normalizeAssetRelPath,
-  resolveShellChromeTheme,
   satisfiesSemverRange,
   type BundleImportDecision,
   type BundleImportPromptRequest,
@@ -903,7 +902,7 @@ export class SandboxHostService extends Service {
         entry.state.pid = wc.getOSProcessId()
         const theme = this.ownerCtx.hostDeps.getCurrentTheme?.()
         if (theme) {
-          wc.send('sandbox:theme', isEdgeDock ? resolveShellChromeTheme(theme) : theme)
+          wc.send('sandbox:theme', theme)
         }
         if (isEdgeDock) {
           const st = this.ownerCtx.get('edgeDock')?.getState(pluginId)
@@ -1247,13 +1246,10 @@ export class SandboxHostService extends Service {
   }
 
   broadcastThemeToTier2(tokens: ThemeTokens): void {
-    const chromeTokens = resolveShellChromeTheme(tokens)
     for (const entry of this.plugins.values()) {
       const wc = entry.tier2?.view?.webContents
       if (wc && !wc.isDestroyed()) {
-        const nextTokens =
-          entry.state.manifest.mountMode === 'edge-dock' ? chromeTokens : tokens
-        wc.send('sandbox:theme', nextTokens)
+        wc.send('sandbox:theme', tokens)
       }
     }
   }

@@ -12,7 +12,13 @@ export type CanvasLayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
 
 export type LayoutMode = CanvasLayoutMode | 'agent-deck'
 
-export type ThemePresetId = 'neumorph-light' | 'neumorph-dark' | 'glass-dark' | 'glass-light'
+export type ThemePresetId = 'flat-light' | 'flat-dark'
+
+/**
+ * v6 及更早场景使用的预设 id。
+ * 仅用于场景迁移（逐键 diff 出用户自定义值），不再对外暴露为可选主题。
+ */
+export type LegacyThemePresetId = 'neumorph-light' | 'neumorph-dark' | 'glass-dark' | 'glass-light'
 
 export type ThemeMode = 'light' | 'dark' | 'system'
 
@@ -39,7 +45,7 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
 }
 
 export function isDarkThemePreset(presetId: ThemePresetId): boolean {
-  return presetId === 'neumorph-dark' || presetId === 'glass-dark'
+  return presetId === 'flat-dark'
 }
 
 export function normalizeAppearanceConfig(
@@ -59,37 +65,51 @@ export function normalizeAppearanceConfig(
   return { themeMode, fontSize, locale }
 }
 
+/**
+ * 把「跟随系统 / 浅色 / 深色」的外观模式解析为具体预设。
+ *
+ * 扁平化改造后只剩两套预设，因此 `currentPreset` 不再影响结果；
+ * 保留该参数以兼容既有调用方。
+ */
 export function resolveThemePresetForMode(
   mode: ThemeMode,
   systemPrefersDark: boolean,
   currentPreset?: ThemePresetId
 ): ThemePresetId {
+  void currentPreset
   const wantDark = mode === 'dark' || (mode === 'system' && systemPrefersDark)
-  if (currentPreset === 'glass-light' || currentPreset === 'glass-dark') {
-    return wantDark ? 'glass-dark' : 'glass-light'
-  }
-  return wantDark ? 'neumorph-dark' : 'neumorph-light'
+  return wantDark ? 'flat-dark' : 'flat-light'
 }
 
 export interface ThemeTokens {
   presetId: ThemePresetId
   '--desk-bg-wallpaper': string
+  '--desk-bg-sunken': string
   '--desk-bg-surface': string
   '--desk-bg-surface-strong': string
+  '--desk-bg-solid': string
+  '--desk-bg-card-solid': string
+  '--desk-bg-field-solid': string
   '--desk-bg-control': string
+  '--desk-bg-raised': string
+  '--desk-bg-overlay': string
   '--desk-bg-hover': string
   '--desk-bg-active': string
-  '--desk-bg-raised': string
   '--desk-scrim': string
-  '--desk-blur': string
   '--desk-radius': string
+  '--desk-radius-xs': string
   '--desk-radius-sm': string
+  '--desk-radius-lg': string
   '--desk-border': string
+  '--desk-border-strong': string
   '--desk-border-active': string
   '--desk-separator': string
   '--desk-text-primary': string
   '--desk-text-secondary': string
+  '--desk-text-tertiary': string
+  '--desk-text-disabled': string
   '--desk-text-on-accent': string
+  '--desk-text-on-danger': string
   '--desk-accent': string
   '--desk-accent-soft': string
   '--desk-danger': string
@@ -98,19 +118,189 @@ export interface ThemeTokens {
   '--desk-warning-soft': string
   '--desk-success': string
   '--desk-success-soft': string
-  '--desk-shadow': string
+  '--desk-info': string
+  '--desk-info-soft': string
+  '--desk-shadow-1': string
+  '--desk-shadow-2': string
+  '--desk-code-bg': string
   '--desk-font-family': string
 }
 
 /**
- * 桌面主题预设：
+ * 桌面主题预设（扁平化改造后仅保留两套）。
  *
- * - `neumorph-light` / `neumorph-dark`（默认新拟物风格）：同色哑光陶瓷/石墨表面 + 双光源内外凹立体投影（仅用于桌面表面与桌面挂件）。
- * - `glass-dark`：扁平纯色深色表面 + 柔和阴影（保留 presetId 兼容已有场景）。
- * - `glass-light`：扁平纯白极简风格——不透明 `#ffffff` 表面 + 极细描边 + 柔和阴影（保留 presetId 兼容已有场景）。
- *   状态色（danger / warning / success）刻意保留彩色，确保插件异常或待审批状态仍能一眼识别。
+ * 设计语言：纯色不透明表面 + 1px 描边表达层级，阴影只给真正悬浮的浮层（3 档 elevation），
+ * 界面 90% 无彩色，彩色仅用于语义状态（danger / warning / success / info）。
+ * 强调色为石墨近黑（浅色 `#16181d` / 深色 `#eceef2`），深色下 `--desk-text-on-accent` 反转。
  */
 export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
+  'flat-light': {
+    presetId: 'flat-light',
+    '--desk-bg-wallpaper': '#f6f7f9',
+    '--desk-bg-sunken': '#f6f7f9',
+    '--desk-bg-surface': '#ffffff',
+    '--desk-bg-surface-strong': '#ffffff',
+    '--desk-bg-solid': '#ffffff',
+    '--desk-bg-card-solid': '#fafbfc',
+    '--desk-bg-field-solid': '#f2f3f5',
+    '--desk-bg-control': '#f2f3f5',
+    '--desk-bg-raised': '#ffffff',
+    '--desk-bg-overlay': '#ffffff',
+    '--desk-bg-hover': 'rgba(15, 23, 42, 0.04)',
+    '--desk-bg-active': 'rgba(15, 23, 42, 0.08)',
+    '--desk-scrim': 'rgba(15, 23, 42, 0.24)',
+    '--desk-radius': '10px',
+    '--desk-radius-xs': '6px',
+    '--desk-radius-sm': '8px',
+    '--desk-radius-lg': '14px',
+    '--desk-border': 'rgba(15, 23, 42, 0.08)',
+    '--desk-border-strong': 'rgba(15, 23, 42, 0.16)',
+    '--desk-border-active': 'rgba(22, 24, 29, 0.72)',
+    '--desk-separator': 'rgba(15, 23, 42, 0.06)',
+    '--desk-text-primary': '#16181d',
+    '--desk-text-secondary': 'rgba(22, 24, 29, 0.62)',
+    '--desk-text-tertiary': 'rgba(22, 24, 29, 0.42)',
+    '--desk-text-disabled': 'rgba(22, 24, 29, 0.28)',
+    '--desk-text-on-accent': '#ffffff',
+    '--desk-text-on-danger': '#ffffff',
+    '--desk-accent': '#16181d',
+    '--desk-accent-soft': 'rgba(22, 24, 29, 0.06)',
+    '--desk-danger': '#e5484d',
+    '--desk-danger-soft': 'rgba(229, 72, 77, 0.10)',
+    '--desk-warning': '#d97706',
+    '--desk-warning-soft': 'rgba(217, 119, 6, 0.12)',
+    '--desk-success': '#1f9d55',
+    '--desk-success-soft': 'rgba(31, 157, 85, 0.12)',
+    '--desk-info': '#2f6fed',
+    '--desk-info-soft': 'rgba(47, 111, 237, 0.10)',
+    '--desk-shadow-1': '0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.06)',
+    '--desk-shadow-2': '0 2px 4px rgba(15, 23, 42, 0.04), 0 24px 60px rgba(15, 23, 42, 0.12)',
+    '--desk-code-bg': '#f6f7f9',
+    '--desk-font-family':
+      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+  },
+  'flat-dark': {
+    presetId: 'flat-dark',
+    '--desk-bg-wallpaper': '#0f1115',
+    '--desk-bg-sunken': '#0f1115',
+    '--desk-bg-surface': '#17191e',
+    '--desk-bg-surface-strong': '#1c1f25',
+    '--desk-bg-solid': '#17191e',
+    '--desk-bg-card-solid': '#1c1f25',
+    '--desk-bg-field-solid': '#23262d',
+    '--desk-bg-control': '#23262d',
+    '--desk-bg-raised': '#1c1f25',
+    '--desk-bg-overlay': '#1c1f25',
+    '--desk-bg-hover': 'rgba(255, 255, 255, 0.05)',
+    '--desk-bg-active': 'rgba(255, 255, 255, 0.10)',
+    '--desk-scrim': 'rgba(0, 0, 0, 0.5)',
+    '--desk-radius': '10px',
+    '--desk-radius-xs': '6px',
+    '--desk-radius-sm': '8px',
+    '--desk-radius-lg': '14px',
+    '--desk-border': 'rgba(255, 255, 255, 0.08)',
+    '--desk-border-strong': 'rgba(255, 255, 255, 0.16)',
+    '--desk-border-active': 'rgba(236, 238, 242, 0.7)',
+    '--desk-separator': 'rgba(255, 255, 255, 0.06)',
+    '--desk-text-primary': '#eceef2',
+    '--desk-text-secondary': 'rgba(236, 238, 242, 0.62)',
+    '--desk-text-tertiary': 'rgba(236, 238, 242, 0.40)',
+    '--desk-text-disabled': 'rgba(236, 238, 242, 0.26)',
+    '--desk-text-on-accent': '#16181d',
+    '--desk-text-on-danger': '#16181d',
+    '--desk-accent': '#eceef2',
+    '--desk-accent-soft': 'rgba(236, 238, 242, 0.08)',
+    '--desk-danger': '#f2555a',
+    '--desk-danger-soft': 'rgba(242, 85, 90, 0.14)',
+    '--desk-warning': '#f0b429',
+    '--desk-warning-soft': 'rgba(240, 180, 41, 0.14)',
+    '--desk-success': '#3ecf8e',
+    '--desk-success-soft': 'rgba(62, 207, 142, 0.14)',
+    '--desk-info': '#5b8dff',
+    '--desk-info-soft': 'rgba(91, 141, 255, 0.16)',
+    '--desk-shadow-1': '0 1px 2px rgba(0, 0, 0, 0.30), 0 8px 24px rgba(0, 0, 0, 0.28)',
+    '--desk-shadow-2': '0 2px 4px rgba(0, 0, 0, 0.30), 0 24px 60px rgba(0, 0, 0, 0.45)',
+    '--desk-code-bg': '#15171e',
+    '--desk-font-family':
+      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+  },
+}
+
+type LegacyTokenMap = Record<string, string>
+
+/**
+ * 已废弃 Token 的兼容别名。
+ *
+ * 第三方 `.deskp` 插件可能仍在读取新拟物材质变量；扁平化后它们统一解析为扁平值或 `none`，
+ * 保证旧插件不至于渲染出空白或报错。计划在下个大版本移除。
+ */
+export const THEME_COMPAT_ALIASES: Record<string, string> = {
+  '--desk-shadow': 'var(--desk-shadow-1)',
+  '--desk-shadow-lifted': 'var(--desk-shadow-2)',
+  '--desk-material': 'none',
+  '--desk-shadow-sm': 'none',
+  '--desk-shadow-inset': 'none',
+  '--desk-shadow-inset-sm': 'none',
+  '--desk-surface-convex': 'initial',
+  '--desk-blur': '0px',
+}
+
+/**
+ * 与外观无关的静态 Token（排版 / 间距 / 动效 / 焦点环）。
+ *
+ * 有意不放进 `ThemeTokens`：它们描述的是节奏与尺度而非外观，切换主题时绝不应改变。
+ *
+ * 存在的原因：沙箱插件（Tier 1 / Tier 2 iframe）拿不到宿主的 `styles.css`，
+ * 只能拿到 `protocol.ts` 注入的 `:root` 变量。若不注入这些静态 Token，
+ * AI 生成的挂件一旦引用 `var(--desk-fs-*)` / `var(--desk-duration-*)` 等就会**静默失效**（不报错）。
+ *
+ * 取值与 `packages/client-shell/src/styles.css` 的 `:root` 保持一致，
+ * 由 `tests/flat-ui-guard.test.ts` 断言防止漂移；移动端字号档位有意更大，不在此列。
+ */
+export const THEME_STATIC_TOKENS: Record<string, string> = {
+  '--desk-font-size': '13px',
+  '--desk-font-scale': '1',
+  '--desk-fs-xs': 'calc(10.5px * var(--desk-font-scale, 1))',
+  '--desk-fs-sm': 'calc(11.5px * var(--desk-font-scale, 1))',
+  '--desk-fs-base': 'calc(12.5px * var(--desk-font-scale, 1))',
+  '--desk-fs-md': 'calc(13.5px * var(--desk-font-scale, 1))',
+  '--desk-fs-lg': 'calc(15px * var(--desk-font-scale, 1))',
+  '--desk-fs-xl': 'calc(18px * var(--desk-font-scale, 1))',
+  '--desk-fs-code': 'calc(11.5px * var(--desk-font-scale, 1))',
+
+  '--desk-lh-tight': '1.25',
+  '--desk-lh-base': '1.5',
+  '--desk-lh-relaxed': '1.7',
+
+  '--desk-fw-regular': '400',
+  '--desk-fw-medium': '500',
+  '--desk-fw-semibold': '600',
+
+  '--desk-space-1': '4px',
+  '--desk-space-2': '8px',
+  '--desk-space-3': '12px',
+  '--desk-space-4': '16px',
+  '--desk-space-5': '24px',
+  '--desk-space-6': '32px',
+
+  '--desk-shadow-none': 'none',
+  '--desk-focus-ring': '0 0 0 3px color-mix(in srgb, var(--desk-accent) 50%, transparent)',
+  '--desk-focus-border': 'var(--desk-warning)',
+
+  '--desk-ease-out': 'cubic-bezier(0.2, 0.9, 0.2, 1)',
+  '--desk-ease-in': 'cubic-bezier(0.4, 0, 1, 1)',
+  '--desk-ease-standard': 'cubic-bezier(0.2, 0, 0, 1)',
+  '--desk-duration-fast': '120ms',
+  '--desk-duration-base': '180ms',
+  '--desk-duration-slow': '260ms',
+}
+
+/**
+ * v6 及更早的四套预设，冻结为只读常量。
+ * 仅供 `upgradeToFlatTheme()` 逐键 diff 使用：存储值等于这里的默认值即视为「用户未改动」，
+ * 可安全替换为新预设值；否则保留用户自定义值。
+ */
+const LEGACY_PRESET_TOKENS: Record<LegacyThemePresetId, LegacyTokenMap> = {
   'neumorph-light': {
     presetId: 'neumorph-light',
     '--desk-bg-wallpaper': 'linear-gradient(145deg, #f1f5fa 0%, #e6ebf2 52%, #d5dde8 100%)',
@@ -242,21 +432,11 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemeTokens> = {
 }
 
 /**
- * 轻拟物（Neumorphism）仅用于桌面表面与桌面挂件；
- * 顶栏、浮层、下拉抽屉、智体主页等非桌面壳层 UI 统一回退到对应的扁平纯色主题（`glass-light` / `glass-dark`），
- * 若用户本身已处于扁平主题则原样保留（支持用户微调的自定义 Token）。
- */
-export function resolveShellChromeTheme(tokens: ThemeTokens): ThemeTokens {
-  if (tokens.presetId === 'neumorph-light') return THEME_PRESETS['glass-light']
-  if (tokens.presetId === 'neumorph-dark') return THEME_PRESETS['glass-dark']
-  return tokens
-}
-
-/**
  * 黑白灰改版前的 `glass-light` 原始配色（场景 v4 及更早版本）。
- * 已保存的场景会存储完整的 token 集合，仍保留这些旧值的场景不会自动切换到新配色——见 `restyleLightTheme`。
+ * 已保存的场景会存储完整的 token 集合，仍保留这些旧值的场景不会自动切换到新配色——
+ * 由 `upgradeToFlatTheme()` 逐键 diff 处理。
  */
-const LEGACY_GLASS_LIGHT_TOKENS: ThemeTokens = {
+const LEGACY_GLASS_LIGHT_TOKENS: LegacyTokenMap = {
   presetId: 'glass-light',
   '--desk-bg-wallpaper':
     'radial-gradient(120% 90% at 12% 8%, #a8ccff 0%, rgba(168,204,255,0) 55%), radial-gradient(100% 80% at 88% 14%, #dcc2ff 0%, rgba(220,194,255,0) 60%), radial-gradient(120% 100% at 50% 112%, #ffd0b5 0%, rgba(255,208,181,0) 62%), #e8edfb',
@@ -300,8 +480,10 @@ export type SceneNode = z.infer<typeof SceneNodeSchema>
  * v4：多显示器画布——节点支持可选的 `displayKey` 归属及热插拔兜底。
  * v5：`glass-light` 改版为极简黑白灰配色。
  * v6：新增新拟物（Neumorphism）默认主题 `neumorph-light` / `neumorph-dark` 与浮雕壁纸。
+ * v7：扁平化改造——移除新拟物与毛玻璃预设，收敛为 `flat-light` / `flat-dark`，
+ *     补齐语义化 Token（sunken / overlay / border-strong / text-tertiary / info / shadow-1/2 …）。
  */
-export const SCENE_VERSION = 6
+export const SCENE_VERSION = 7
 
 /** v1 存储了完整的 token 集合，因此 v1 主题无法通过当前的严格 schema 校验。 */
 const THEME_MIGRATED_VERSION = 2
@@ -309,54 +491,53 @@ const THEME_MIGRATED_VERSION = 2
 /** 首个将默认桌面样式升级为新拟物风格的场景版本。 */
 const THEME_NEUMORPH_VERSION = 6
 
-const LEGACY_PRESET_IDS: Record<string, ThemePresetId> = {
-  'pixel-retro': 'glass-dark',
-  'cyber-neon': 'glass-dark',
+/** 扁平化改造后的场景版本（`SCENE_VERSION`）。 */
+const THEME_FLAT_VERSION = SCENE_VERSION
+
+/** 旧预设 id → 扁平预设 id。 */
+const FLAT_PRESET_BY_ID: Record<string, ThemePresetId> = {
+  'neumorph-light': 'flat-light',
+  'neumorph-dark': 'flat-dark',
+  'glass-light': 'flat-light',
+  'glass-dark': 'flat-dark',
+  'flat-light': 'flat-light',
+  'flat-dark': 'flat-dark',
+  'pixel-retro': 'flat-dark',
+  'cyber-neon': 'flat-dark',
 }
 
-function resolvePresetId(value: unknown): ThemePresetId {
-  if (typeof value !== 'string') return 'neumorph-light'
-  if (
-    value === 'neumorph-light' ||
-    value === 'neumorph-dark' ||
-    value === 'glass-dark' ||
-    value === 'glass-light'
-  ) {
-    return value
+/** 已废弃、不再写入场景的 token 键。 */
+const OBSOLETE_THEME_KEYS = ['--desk-blur', '--desk-shadow', '--desk-material']
+
+function resolveFlatPresetId(value: unknown): ThemePresetId {
+  if (typeof value === 'string' && value in FLAT_PRESET_BY_ID) {
+    return FLAT_PRESET_BY_ID[value]
   }
-  return LEGACY_PRESET_IDS[value] ?? 'neumorph-light'
+  return 'flat-light'
 }
 
 /**
  * v2–v5 → v6：将旧版 `glass-light` / `glass-dark` 预设升级为对应的
  * `neumorph-light` / `neumorph-dark`，保留用户手动调整过的单个 token，
  * 并将默认 `'aurora'` 壁纸切换为 `'neumorph'` 浮雕壁纸。
+ *
+ * 保留为历史迁移步骤：其产物（v6）随后由 `upgradeToFlatTheme()` 接管。
  */
 function upgradeToNeumorphTheme(scene: Record<string, unknown>): unknown {
-  let nextScene: Record<string, unknown> = { ...scene }
+  const nextScene: Record<string, unknown> = { ...scene }
   const theme = scene.theme
   if (theme && typeof theme === 'object' && !Array.isArray(theme)) {
     const stored = theme as Record<string, unknown>
-    if (stored.presetId === 'glass-light') {
-      const target = THEME_PRESETS['neumorph-light']
-      const prevDefault = THEME_PRESETS['glass-light']
-      const next: Record<string, unknown> = { ...stored, presetId: 'neumorph-light' }
+    if (stored.presetId === 'glass-light' || stored.presetId === 'glass-dark') {
+      const targetId: LegacyThemePresetId =
+        stored.presetId === 'glass-light' ? 'neumorph-light' : 'neumorph-dark'
+      const target = LEGACY_PRESET_TOKENS[targetId]
+      const prevDefault = LEGACY_PRESET_TOKENS[stored.presetId]
+      const next: Record<string, unknown> = { ...stored, presetId: targetId }
       for (const [key, targetVal] of Object.entries(target)) {
         if (key === 'presetId') continue
-        const k = key as keyof ThemeTokens
-        if (stored[key] === prevDefault[k] || stored[key] === LEGACY_GLASS_LIGHT_TOKENS[k]) {
-          next[key] = targetVal
-        }
-      }
-      nextScene.theme = next
-    } else if (stored.presetId === 'glass-dark') {
-      const target = THEME_PRESETS['neumorph-dark']
-      const prevDefault = THEME_PRESETS['glass-dark']
-      const next: Record<string, unknown> = { ...stored, presetId: 'neumorph-dark' }
-      for (const [key, targetVal] of Object.entries(target)) {
-        if (key === 'presetId') continue
-        const k = key as keyof ThemeTokens
-        if (stored[key] === prevDefault[k]) {
+        const matchesLegacyLight = stored[key] === LEGACY_GLASS_LIGHT_TOKENS[key]
+        if (stored[key] === prevDefault[key] || matchesLegacyLight) {
           next[key] = targetVal
         }
       }
@@ -378,6 +559,66 @@ function upgradeToNeumorphTheme(scene: Record<string, unknown>): unknown {
 }
 
 /**
+ * v6 → v7（扁平化改造）：把四套旧预设收敛为 `flat-light` / `flat-dark`。
+ *
+ * - 逐键 diff：存储值等于旧预设默认值（用户未改动）时替换为新预设值；
+ *   用户手动调整过的 token 一律保留。
+ * - 补齐新预设新增的 token 键（存储中不存在时取新预设值）。
+ * - 移除已废弃的 token 键（`--desk-blur` / `--desk-shadow` / `--desk-material`）。
+ * - 壁纸样式从 `neumorph` / `aurora` / `mesh` / `grid` 收敛为 `flat`。
+ *
+ * 该函数对已是扁平预设的场景是幂等的，因此 `migrateScene()` 每次解析都会执行它，
+ * 以保证主题对象始终满足当前 schema 的全量键要求。
+ */
+function upgradeToFlatTheme(scene: Record<string, unknown>): unknown {
+  const nextScene: Record<string, unknown> = { ...scene }
+  const theme = scene.theme
+
+  if (theme && typeof theme === 'object' && !Array.isArray(theme)) {
+    const stored = theme as Record<string, unknown>
+    const presetId = resolveFlatPresetId(stored.presetId)
+    const target = THEME_PRESETS[presetId]
+    const isLegacyPreset = typeof stored.presetId === 'string' && stored.presetId in LEGACY_PRESET_TOKENS
+    const legacyDefaults = isLegacyPreset
+      ? LEGACY_PRESET_TOKENS[stored.presetId as LegacyThemePresetId]
+      : null
+
+    const next: Record<string, unknown> = { ...stored, presetId }
+    for (const [key, targetVal] of Object.entries(target)) {
+      if (key === 'presetId') continue
+      const storedVal = stored[key]
+      const isLegacyDefault =
+        legacyDefaults != null &&
+        (storedVal === legacyDefaults[key] || storedVal === LEGACY_GLASS_LIGHT_TOKENS[key])
+      if (typeof storedVal !== 'string' || isLegacyDefault) {
+        next[key] = targetVal
+      }
+    }
+    for (const key of OBSOLETE_THEME_KEYS) {
+      delete next[key]
+    }
+    nextScene.theme = next
+  }
+
+  const wp = scene.wallpaperProps
+  if (wp && typeof wp === 'object' && !Array.isArray(wp)) {
+    const wpObj = wp as Record<string, unknown>
+    const style = wpObj.style
+    if (
+      style === 'neumorph' ||
+      style === 'aurora' ||
+      style === 'mesh' ||
+      style === 'grid' ||
+      style === undefined
+    ) {
+      nextScene.wallpaperProps = { ...wpObj, style: 'flat', showGridLines: false }
+    }
+  }
+
+  return nextScene
+}
+
+/**
  * v1 场景存储了完整的 token 集合，因此 v1 主题无法通过当前的严格 schema 校验。
  * 这里将其重写为对应的预设主题，避免整个场景回退为默认值（否则会丢失用户布局）。
  *
@@ -388,14 +629,24 @@ export function migrateScene(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
   const scene = raw as Record<string, unknown>
   const version = typeof scene.version === 'number' ? scene.version : 1
+
+  let next: Record<string, unknown>
   if (version >= THEME_MIGRATED_VERSION) {
-    return version < THEME_NEUMORPH_VERSION ? upgradeToNeumorphTheme(scene) : scene
+    next =
+      version < THEME_NEUMORPH_VERSION
+        ? (upgradeToNeumorphTheme(scene) as Record<string, unknown>)
+        : scene
+  } else {
+    const theme = scene.theme
+    const presetId = resolveFlatPresetId(
+      theme && typeof theme === 'object' ? (theme as Record<string, unknown>).presetId : undefined
+    )
+    next = { ...scene, version: THEME_MIGRATED_VERSION, theme: { ...THEME_PRESETS[presetId] } }
   }
-  const theme = scene.theme
-  const presetId = resolvePresetId(
-    theme && typeof theme === 'object' ? (theme as Record<string, unknown>).presetId : undefined
-  )
-  return { ...scene, version: THEME_MIGRATED_VERSION, theme: { ...THEME_PRESETS[presetId] } }
+
+  // 扁平化归一始终执行（幂等）：补齐新增 token、清理废弃 token，且不改动用户自定义值。
+  // 之所以不按版本号跳过，是为了保证任何历史场景解析后都满足当前 schema 的全量键要求。
+  return upgradeToFlatTheme(next)
 }
 
 export type SceneGraph = z.infer<typeof SceneGraphSchema>
@@ -410,9 +661,9 @@ export const DEFAULT_SCENE_GRAPH: SceneGraph = {
     topInset: 52,
     marginX: 20,
   },
-  theme: THEME_PRESETS['neumorph-light'],
+  theme: THEME_PRESETS['flat-light'],
   wallpaperProps: {
-    style: 'neumorph',
+    style: 'flat',
     showGridLines: false,
     intensity: 0.7,
   },

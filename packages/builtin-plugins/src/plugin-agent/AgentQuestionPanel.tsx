@@ -127,7 +127,7 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
                     className="shrink-0 h-7 px-2.5 rounded-lg flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer transition-colors"
                     style={{
                       background: selected ? 'var(--desk-accent)' : 'var(--desk-bg-control)',
-                      color: selected ? '#fff' : 'var(--desk-text-secondary)',
+                      color: selected ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
                       border: selected
                         ? '1px solid var(--desk-accent)'
                         : '1px solid var(--desk-separator)',
@@ -212,7 +212,7 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
                         background: selected
                           ? 'var(--desk-accent)'
                           : 'var(--desk-bg-hover)',
-                        color: selected ? '#fff' : 'var(--desk-text-secondary)',
+                        color: selected ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
                       }}
                     >
                       {idx + 1}

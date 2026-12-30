@@ -30,7 +30,7 @@ const HighlightedRuns: React.FC<{ segments: readonly HighlightSegment[] }> = ({ 
       seg.marked ? (
         <span
           key={seg.start}
-          className="font-semibold rounded-[2px]"
+          className="font-semibold rounded-[var(--desk-radius-xs)]"
           style={{
             color: 'var(--desk-accent)',
             background: 'var(--desk-accent-soft)',
@@ -82,10 +82,9 @@ export const ComposerFileMentionMenu: React.FC<ComposerFileMentionMenuProps> = (
       role="listbox"
       aria-label={l('文件引用补全', 'File mention suggestions')}
       data-composer-file-mention-menu="true"
-      className="absolute bottom-full left-0 right-0 mb-2 rounded-xl overflow-hidden flex flex-col desk-surface-solid"
+      className="absolute bottom-full left-0 right-0 mb-2 rounded-xl overflow-hidden flex flex-col desk-popover"
       style={{
         zIndex: 65,
-        boxShadow: '0 16px 40px rgba(0, 0, 0, 0.34)',
       }}
     >
       <div

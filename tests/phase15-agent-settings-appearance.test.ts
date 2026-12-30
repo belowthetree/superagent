@@ -71,18 +71,18 @@ describe('Phase 15: Standalone Agent Settings Window & Appearance Settings', () 
     })
   })
 
-  it('resolves theme presets for light, dark, and system modes while preserving material family', () => {
-    // neumorph family (default / unset)
-    expect(resolveThemePresetForMode('light', true)).toBe('neumorph-light')
-    expect(resolveThemePresetForMode('dark', false)).toBe('neumorph-dark')
-    expect(resolveThemePresetForMode('system', true, 'neumorph-light')).toBe('neumorph-dark')
-    expect(resolveThemePresetForMode('system', false, 'neumorph-dark')).toBe('neumorph-light')
+  it('resolves theme presets for light, dark, and system modes', () => {
+    // 扁平化后只剩两套预设，`currentPreset` 不再影响结果。
+    expect(resolveThemePresetForMode('light', true)).toBe('flat-light')
+    expect(resolveThemePresetForMode('dark', false)).toBe('flat-dark')
+    expect(resolveThemePresetForMode('system', true, 'flat-light')).toBe('flat-dark')
+    expect(resolveThemePresetForMode('system', false, 'flat-dark')).toBe('flat-light')
 
-    // glass family preserved
-    expect(resolveThemePresetForMode('light', true, 'glass-dark')).toBe('glass-light')
-    expect(resolveThemePresetForMode('dark', false, 'glass-light')).toBe('glass-dark')
-    expect(resolveThemePresetForMode('system', true, 'glass-light')).toBe('glass-dark')
-    expect(resolveThemePresetForMode('system', false, 'glass-dark')).toBe('glass-light')
+    // 传入任意当前预设都不改变解析结果。
+    expect(resolveThemePresetForMode('light', true, 'flat-dark')).toBe('flat-light')
+    expect(resolveThemePresetForMode('dark', false, 'flat-light')).toBe('flat-dark')
+    expect(resolveThemePresetForMode('system', true, 'flat-light')).toBe('flat-dark')
+    expect(resolveThemePresetForMode('system', false, 'flat-dark')).toBe('flat-light')
   })
 
   it('merges and persists appearance config through ConfigPatchService', async () => {

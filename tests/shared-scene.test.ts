@@ -13,7 +13,6 @@ import {
   formatDisplayBadge,
   isValidPluginId,
   resolveNodeEffectiveDisplay,
-  resolveShellChromeTheme,
   snapRectToGrid,
   type DisplayMetrics,
   type SceneNode,
@@ -49,7 +48,7 @@ describe('shared contracts & scene layout algorithms', () => {
     expect(parsed.success).toBe(true)
   })
 
-  it('migrates v1 scenes to the macOS light/dark themes without losing the layout', () => {
+  it('migrates v1 scenes to the flat themes without losing the layout', () => {
     const v1 = {
       version: 1,
       layoutMode: 'tiling',
@@ -59,27 +58,27 @@ describe('shared contracts & scene layout algorithms', () => {
     const migrated = SceneGraphSchema.safeParse(v1)
     expect(migrated.success).toBe(true)
     if (migrated.success) {
-      // v1 → v2（主题）。v2 → v3 步骤依赖插件清单，位于客户端执行。
+      // v1 → v2（主题重置为扁平预设）。v2 → v3 步骤依赖插件清单，位于客户端执行。
       expect(migrated.data.version).toBe(2)
-      expect(migrated.data.theme).toEqual(THEME_PRESETS['glass-dark'])
+      expect(migrated.data.theme).toEqual(THEME_PRESETS['flat-dark'])
       expect(migrated.data.layoutMode).toBe('tiling')
       expect(migrated.data.nodes).toHaveLength(1)
     }
 
     const v1Light = SceneGraphSchema.safeParse({ version: 1, theme: { presetId: 'glass-light' } })
-    expect(v1Light.success && v1Light.data.theme).toEqual(THEME_PRESETS['glass-light'])
+    expect(v1Light.success && v1Light.data.theme).toEqual(THEME_PRESETS['flat-light'])
 
-    // v2 场景原样透传，以便客户端对其执行自身迁移。
+    // v2 场景保持原版本号，以便客户端对其执行自身迁移。
     const v2 = SceneGraphSchema.safeParse({
       version: 2,
       layoutMode: 'tiling',
-      theme: THEME_PRESETS['glass-light'],
+      theme: { presetId: 'glass-light' },
     })
     expect(v2.success && v2.data.version).toBe(2)
     expect(v2.success && v2.data.layoutMode).toBe('tiling')
     expect(SCENE_VERSION).toBeGreaterThan(2)
 
-    // 损坏的主题回退到默认新拟物预设，同时保留场景的其余部分。
+    // 损坏的主题回退到默认扁平预设，同时保留场景的其余部分。
     const corrupt = SceneGraphSchema.safeParse({
       version: SCENE_VERSION,
       layoutMode: 'grid',
@@ -87,7 +86,7 @@ describe('shared contracts & scene layout algorithms', () => {
     })
     expect(corrupt.success).toBe(true)
     if (corrupt.success) {
-      expect(corrupt.data.theme).toEqual(THEME_PRESETS['neumorph-light'])
+      expect(corrupt.data.theme).toEqual(THEME_PRESETS['flat-light'])
       expect(corrupt.data.layoutMode).toBe('grid')
     }
   })
@@ -112,12 +111,12 @@ describe('shared contracts & scene layout algorithms', () => {
   })
 
   it('parses v3 -> v4 scenes preserving optional displayKey and keeping v1/v2 migrations intact', () => {
-    expect(SCENE_VERSION).toBe(6)
+    expect(SCENE_VERSION).toBe(7)
 
     const v3 = SceneGraphSchema.safeParse({
       version: 3,
       layoutMode: 'tiling',
-      theme: THEME_PRESETS['glass-light'],
+      theme: THEME_PRESETS['flat-light'],
       nodes: [
         { id: 'n-primary', pluginId: 'builtin.clock-note', x: 10, y: 60, w: 300, h: 200 },
         {
@@ -149,7 +148,7 @@ describe('shared contracts & scene layout algorithms', () => {
     expect(invalid.success).toBe(false)
   })
 
-  it('upgrades saved v4/v5 glass scenes to neumorph presets while preserving hand-tuned tokens and v6 choices', () => {
+  it('upgrades saved v4/v5/v6 scenes to flat presets while preserving hand-tuned tokens', () => {
     // 场景 v4 发布时的原始 glass-light 令牌（彩色壁纸、蓝色强调色）。
     const legacyLight = {
       presetId: 'glass-light',
@@ -189,46 +188,54 @@ describe('shared contracts & scene layout algorithms', () => {
       theme: legacyLight,
       wallpaperProps: { style: 'aurora', showGridLines: true, intensity: 0.7 },
     })
-    expect(v4Untouched.success && v4Untouched.data.theme).toEqual(THEME_PRESETS['neumorph-light'])
-    expect(v4Untouched.success && v4Untouched.data.wallpaperProps.style).toBe('neumorph')
+    expect(v4Untouched.success && v4Untouched.data.theme).toEqual(THEME_PRESETS['flat-light'])
+    expect(v4Untouched.success && v4Untouched.data.wallpaperProps.style).toBe('flat')
     expect(v4Untouched.success && v4Untouched.data.wallpaperProps.showGridLines).toBe(false)
     // 版本号留给客户端自身的迁移去递增并持久化。
     expect(v4Untouched.success && v4Untouched.data.version).toBe(4)
 
     const v5Light = SceneGraphSchema.safeParse({
       version: 5,
-      theme: THEME_PRESETS['glass-light'],
+      theme: { presetId: 'glass-light' },
       wallpaperProps: { style: 'aurora', showGridLines: true },
     })
-    expect(v5Light.success && v5Light.data.theme).toEqual(THEME_PRESETS['neumorph-light'])
-    expect(v5Light.success && v5Light.data.wallpaperProps.style).toBe('neumorph')
+    expect(v5Light.success && v5Light.data.theme).toEqual(THEME_PRESETS['flat-light'])
+    expect(v5Light.success && v5Light.data.wallpaperProps.style).toBe('flat')
 
-    // 手动调整的强调色得以保留；其余仍为旧预设值的令牌会被升级为新拟物样式。
+    // 手动调整的强调色得以保留；其余仍为旧预设值的令牌会被升级为扁平样式。
     const tuned = SceneGraphSchema.safeParse({
       version: 4,
       theme: { ...legacyLight, '--desk-accent': '#ff2d55' },
     })
-    expect(tuned.success && tuned.data.theme.presetId).toBe('neumorph-light')
+    expect(tuned.success && tuned.data.theme.presetId).toBe('flat-light')
     expect(tuned.success && tuned.data.theme['--desk-accent']).toBe('#ff2d55')
     expect(tuned.success && tuned.data.theme['--desk-bg-surface']).toBe(
-      THEME_PRESETS['neumorph-light']['--desk-bg-surface']
+      THEME_PRESETS['flat-light']['--desk-bg-surface']
     )
 
-    // v5 glass-dark 自动升级为 neumorph-dark。
-    const dark = SceneGraphSchema.safeParse({ version: 5, theme: THEME_PRESETS['glass-dark'] })
-    expect(dark.success && dark.data.theme).toEqual(THEME_PRESETS['neumorph-dark'])
+    // v5 glass-dark 自动收敛为 flat-dark。
+    const dark = SceneGraphSchema.safeParse({ version: 5, theme: { presetId: 'glass-dark' } })
+    expect(dark.success && dark.data.theme).toEqual(THEME_PRESETS['flat-dark'])
 
-    // v6 中显式选择的 glass-light / glass-dark 原样保留。
+    // v6 中显式选择的 glass-light / glass-dark 同样收敛为对应的扁平预设。
     const v6GlassLight = SceneGraphSchema.safeParse({
-      version: SCENE_VERSION,
-      theme: THEME_PRESETS['glass-light'],
+      version: 6,
+      theme: { presetId: 'glass-light' },
     })
-    expect(v6GlassLight.success && v6GlassLight.data.theme).toEqual(THEME_PRESETS['glass-light'])
+    expect(v6GlassLight.success && v6GlassLight.data.theme).toEqual(THEME_PRESETS['flat-light'])
     const v6GlassDark = SceneGraphSchema.safeParse({
-      version: SCENE_VERSION,
-      theme: THEME_PRESETS['glass-dark'],
+      version: 6,
+      theme: { presetId: 'glass-dark' },
     })
-    expect(v6GlassDark.success && v6GlassDark.data.theme).toEqual(THEME_PRESETS['glass-dark'])
+    expect(v6GlassDark.success && v6GlassDark.data.theme).toEqual(THEME_PRESETS['flat-dark'])
+
+    // v7 场景原样保留（含用户自定义 token）。
+    const v7Custom = SceneGraphSchema.safeParse({
+      version: 7,
+      theme: { ...THEME_PRESETS['flat-light'], '--desk-accent': '#123456' },
+    })
+    expect(v7Custom.success && v7Custom.data.theme['--desk-accent']).toBe('#123456')
+    expect(v7Custom.success && v7Custom.data.theme['--desk-bg-surface']).toBe('#ffffff')
   })
 
   it('resolves display ownership with hot-unplug fallback and re-plug restoration', () => {
@@ -439,32 +446,36 @@ describe('shared contracts & scene layout algorithms', () => {
     expect(griddedSecondary.nodes.find((n) => n.id === 's-1')).not.toEqual(initialScene.nodes[2])
   })
 
-  it('maps neumorph themes to glass chrome themes and passes glass themes through unchanged', () => {
-    expect(resolveShellChromeTheme(THEME_PRESETS['neumorph-light'])).toEqual(
-      THEME_PRESETS['glass-light']
-    )
-    expect(resolveShellChromeTheme(THEME_PRESETS['neumorph-dark'])).toEqual(
-      THEME_PRESETS['glass-dark']
-    )
+  it('exposes only flat presets with opaque surfaces and token-based elevation', () => {
+    expect(Object.keys(THEME_PRESETS)).toEqual(['flat-light', 'flat-dark'])
 
-    const customGlassLight = {
-      ...THEME_PRESETS['glass-light'],
-      '--desk-accent': '#123456',
-    }
-    const customGlassDark = {
-      ...THEME_PRESETS['glass-dark'],
-      '--desk-accent': '#abcdef',
-    }
-    expect(resolveShellChromeTheme(customGlassLight)).toBe(customGlassLight)
-    expect(resolveShellChromeTheme(customGlassDark)).toBe(customGlassDark)
+    // 表面必须是不透明纯色：无 rgba、无渐变。
+    expect(THEME_PRESETS['flat-light']['--desk-bg-surface']).toBe('#ffffff')
+    expect(THEME_PRESETS['flat-light']['--desk-bg-surface-strong']).toBe('#ffffff')
+    expect(THEME_PRESETS['flat-light']['--desk-bg-wallpaper'].startsWith('#')).toBe(true)
+    expect(THEME_PRESETS['flat-dark']['--desk-bg-surface'].startsWith('rgba(')).toBe(false)
+    expect(THEME_PRESETS['flat-dark']['--desk-bg-surface-strong'].startsWith('rgba(')).toBe(false)
 
-    // 扁平浅色/深色预设均须使用不透明纯色表面与 0px 模糊
-    expect(THEME_PRESETS['glass-light']['--desk-bg-surface']).toBe('#ffffff')
-    expect(THEME_PRESETS['glass-light']['--desk-bg-surface-strong']).toBe('#ffffff')
-    expect(THEME_PRESETS['glass-light']['--desk-blur']).toBe('0px')
-    expect(THEME_PRESETS['glass-light']['--desk-shadow']).toBeTruthy()
-    expect(THEME_PRESETS['glass-dark']['--desk-blur']).toBe('0px')
-    expect(THEME_PRESETS['glass-dark']['--desk-bg-surface'].startsWith('rgba(')).toBe(false)
-    expect(THEME_PRESETS['glass-dark']['--desk-bg-surface-strong'].startsWith('rgba(')).toBe(false)
+    // 3 档 elevation：浮层与模态各一档，贴面元素无阴影。
+    expect(THEME_PRESETS['flat-light']['--desk-shadow-1']).toBeTruthy()
+    expect(THEME_PRESETS['flat-light']['--desk-shadow-2']).toBeTruthy()
+    expect(THEME_PRESETS['flat-dark']['--desk-shadow-1']).toBeTruthy()
+
+    // 扁平预设不再携带新拟物 / 毛玻璃专用 token。
+    expect('--desk-blur' in THEME_PRESETS['flat-light']).toBe(false)
+    expect('--desk-shadow' in THEME_PRESETS['flat-light']).toBe(false)
+    expect('--desk-material' in THEME_PRESETS['flat-dark']).toBe(false)
+
+    // 强调色为石墨近黑，深色下反转。
+    expect(THEME_PRESETS['flat-light']['--desk-accent']).toBe('#16181d')
+    expect(THEME_PRESETS['flat-dark']['--desk-accent']).toBe('#eceef2')
+    expect(THEME_PRESETS['flat-light']['--desk-text-on-accent']).toBe('#ffffff')
+    expect(THEME_PRESETS['flat-dark']['--desk-text-on-accent']).toBe('#16181d')
+
+    // 圆角 4 档。
+    expect(THEME_PRESETS['flat-light']['--desk-radius-xs']).toBe('6px')
+    expect(THEME_PRESETS['flat-light']['--desk-radius-sm']).toBe('8px')
+    expect(THEME_PRESETS['flat-light']['--desk-radius']).toBe('10px')
+    expect(THEME_PRESETS['flat-light']['--desk-radius-lg']).toBe('14px')
   })
 })

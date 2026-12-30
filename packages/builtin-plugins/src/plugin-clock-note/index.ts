@@ -82,8 +82,7 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
           <span style={{
             width: 34, height: 34, borderRadius: 999, display: 'inline-flex',
             alignItems: 'center', justifyContent: 'center',
-            background: 'var(--desk-surface-convex, var(--desk-bg-control))',
-            boxShadow: 'var(--desk-shadow-sm, none)',
+            background: 'var(--desk-bg-control)',
           }}>
             <Clock size={16} style={{ color: accent }} />
           </span>
@@ -116,7 +115,6 @@ export default function ClockNoteWidget({ props, sdk }: { props: Record<string, 
             flex: 1, resize: 'none', borderRadius: 'var(--desk-radius-sm)', padding: 10,
             border: '1px solid var(--desk-border)',
             background: 'var(--desk-bg-control)',
-            boxShadow: 'var(--desk-shadow-inset-sm, none)',
             color: 'var(--desk-text-primary)',
             fontSize, lineHeight: 1.55, outline: 'none',
           }}

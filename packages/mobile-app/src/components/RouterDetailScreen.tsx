@@ -104,7 +104,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
       {blocks.map((block, idx) => {
         if (block.type === 'kv') {
           return (
-            <div key={idx} className="rounded-lg p-2 text-[11px] font-mono" style={{ background: 'var(--desk-code-bg)' }}>
+            <div key={idx} className="m-card p-2 text-[length:var(--desk-fs-xs)] font-mono">
               {block.title && <div className="font-semibold mb-1">{block.title}</div>}
               {block.rows.map((r, ri) => (
                 <div key={ri} className="flex justify-between gap-2">
@@ -117,7 +117,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
         }
         if (block.type === 'steps') {
           return (
-            <div key={idx} className="rounded-lg p-2 text-[11px] flex flex-col gap-1" style={{ background: 'var(--desk-code-bg)' }}>
+            <div key={idx} className="m-card p-2 text-[length:var(--desk-fs-xs)] flex flex-col gap-1">
               {block.title && <div className="font-semibold">{block.title}</div>}
               {block.steps.map((st) => (
                 <div key={st.id} className="flex items-center justify-between gap-2">
@@ -132,14 +132,14 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
         }
         if (block.type === 'log-tail') {
           return (
-            <pre key={idx} className="rounded-lg p-2 text-[10.5px] font-mono m-0 overflow-x-auto max-h-[160px]" style={{ background: 'var(--desk-code-bg)' }}>
+            <pre key={idx} className="m-card p-2 text-[length:var(--desk-fs-xs)] font-mono m-0 overflow-x-auto max-h-[160px]">
               {block.lines.join('\n')}
             </pre>
           )
         }
         if (block.type === 'markdown') {
           return (
-            <div key={idx} className="rounded-lg p-2 text-[11.5px]" style={{ background: 'var(--desk-code-bg)' }}>
+            <div key={idx} className="m-card p-2 text-[length:var(--desk-fs-xs)]">
               {block.content}
             </div>
           )
@@ -160,10 +160,10 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
           <ArrowLeft size={16} />
         </button>
         <div className="flex-1 min-w-0">
-          <div className="font-semibold text-[15px] truncate">
+          <div className="font-semibold text-[length:var(--desk-fs-lg)] truncate">
             {entry?.summary.name ?? detail?.router.name ?? routerId}
           </div>
-          <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
             作用域：{entry?.summary.scopeMode ?? detail?.router.scope.mode ?? '—'}
           </div>
         </div>
@@ -179,7 +179,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
 
       {/* 4 segmented tabs */}
       <div className="px-3 py-2 shrink-0" style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}>
-        <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg" style={{ background: 'var(--desk-bg-control)' }}>
+        <div className="m-segmented grid-cols-4">
           {([
             { id: 'sessions', label: '会话', icon: MessageSquare },
             { id: 'progress', label: '进度', icon: Activity },
@@ -192,12 +192,9 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
               <button
                 key={it.id}
                 type="button"
+                data-active={active}
                 onClick={() => setTab(it.id)}
-                className="flex items-center justify-center gap-1 py-1.5 rounded-md text-[12px] font-medium"
-                style={{
-                  background: active ? 'var(--desk-bg-surface)' : 'transparent',
-                  color: active ? 'var(--desk-text-primary)' : 'var(--desk-text-secondary)',
-                }}
+                className="m-segmented-item"
               >
                 <Icon size={12} />
                 <span>{it.label}</span>
@@ -209,7 +206,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
 
       <div className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-3">
         {error && (
-          <div className="m-card p-2.5 text-[12px]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
+          <div className="m-card p-2.5 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
             {error}
           </div>
         )}
@@ -218,7 +215,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
         {tab === 'sessions' && sessionsVm && (
           <>
             <div className="m-card p-3 flex flex-col gap-2">
-              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+              <div className="text-[length:var(--desk-fs-xs)] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
                 ① 主路由会话
               </div>
               {sessionsVm.primarySession ? (
@@ -229,11 +226,11 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   style={{ background: 'var(--desk-accent-soft)' }}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="font-semibold text-[13.5px] truncate">
+                    <div className="font-semibold text-[length:var(--desk-fs-base)] truncate">
                       {sessionsVm.primarySession.title}
                     </div>
                     {sessionsVm.primarySession.lastPreview && (
-                      <div className="text-[11.5px] truncate mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
+                      <div className="text-[length:var(--desk-fs-xs)] truncate mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
                         {sessionsVm.primarySession.lastPreview}
                       </div>
                     )}
@@ -241,14 +238,14 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   <ChevronRight size={16} />
                 </button>
               ) : (
-                <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
                   尚未初始化主路由会话
                 </div>
               )}
             </div>
 
             <div className="m-card p-3 flex flex-col gap-2">
-              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+              <div className="text-[length:var(--desk-fs-xs)] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
                 ② 后台触发与历史路由会话 ({sessionsVm.backgroundActiveSessions.length + sessionsVm.backgroundArchivedSessions.length})
               </div>
               {sessionsVm.backgroundActiveSessions.map((s) => (
@@ -258,8 +255,8 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                     onClick={() => onOpenSession(s.id)}
                     className="flex-1 min-w-0 text-left"
                   >
-                    <div className="text-[13px] font-medium truncate">{s.title}</div>
-                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    <div className="text-[length:var(--desk-fs-base)] font-medium truncate">{s.title}</div>
+                    <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
                       {formatRelativeTimestamp(s.updatedAt)} · {s.messageCount} 条消息
                     </div>
                   </button>
@@ -274,14 +271,14 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                 </div>
               ))}
               {sessionsVm.backgroundArchivedSessions.map((s) => (
-                <div key={s.id} className="flex items-center gap-2 py-1.5 opacity-70" style={{ borderBottom: '1px solid var(--desk-separator)' }}>
+                <div key={s.id} className="flex items-center gap-2 py-1.5" style={{ borderBottom: '1px solid var(--desk-separator)', color: 'var(--desk-text-secondary)' }}>
                   <button
                     type="button"
                     onClick={() => onOpenSession(s.id)}
                     className="flex-1 min-w-0 text-left"
                   >
-                    <div className="text-[13px] truncate">{s.title}（已归档）</div>
-                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    <div className="text-[length:var(--desk-fs-base)] truncate">{s.title}（已归档）</div>
+                    <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
                       {formatRelativeTimestamp(s.updatedAt)}
                     </div>
                   </button>
@@ -297,14 +294,14 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
               ))}
               {sessionsVm.backgroundActiveSessions.length === 0 &&
                 sessionsVm.backgroundArchivedSessions.length === 0 && (
-                  <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
                     暂无后台触发会话
                   </div>
                 )}
             </div>
 
             <div className="m-card p-3 flex flex-col gap-2">
-              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+              <div className="text-[length:var(--desk-fs-xs)] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
                 ③ 受管工作区与近期派发链
               </div>
               <div className="flex flex-wrap gap-1.5">
@@ -315,7 +312,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   </span>
                 ))}
                 {sessionsVm.managedWorkspaces.length === 0 && (
-                  <span className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  <span className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
                     无受管工作区
                   </span>
                 )}
@@ -325,13 +322,12 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   key={d.dispatchId}
                   type="button"
                   onClick={() => d.targetKind === 'session' && onOpenSession(d.targetId)}
-                  className="rounded-lg p-2 flex items-center gap-2 text-left"
-                  style={{ background: 'var(--desk-bg-control)' }}
+                  className="m-card p-2 flex items-center gap-2 text-left"
                 >
                   <Send size={12} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />
                   <div className="flex-1 min-w-0">
-                    <div className="text-[12px] truncate">{d.prompt}</div>
-                    <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    <div className="text-[length:var(--desk-fs-sm)] truncate">{d.prompt}</div>
+                    <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
                       {d.targetKind} · {d.status} · {formatRelativeTimestamp(d.updatedAt)}
                     </div>
                   </div>
@@ -354,11 +350,10 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                 return (
                   <div
                     key={item.id}
-                    className="rounded-xl p-2.5 flex flex-col gap-1.5"
-                    style={{ background: 'var(--desk-bg-control)' }}
+                    className="m-card p-2.5 flex flex-col gap-1.5"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12.5px] font-medium truncate">{item.title}</span>
+                      <span className="text-[length:var(--desk-fs-sm)] font-medium truncate">{item.title}</span>
                       <span
                         className={`m-chip shrink-0 ${
                           item.status === 'failed'
@@ -374,14 +369,14 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                       </span>
                     </div>
                     {item.subtitle && (
-                      <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
                         {item.subtitle}
                       </div>
                     )}
                     {item.metrics && item.metrics.length > 0 && (
                       <div className="flex flex-wrap gap-1">
                         {item.metrics.map((m, mi) => (
-                          <span key={mi} className="m-chip font-mono text-[10px]">
+                          <span key={mi} className="m-chip font-mono text-[length:var(--desk-fs-xs)]">
                             {m.label}: {m.value}
                           </span>
                         ))}
@@ -392,7 +387,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                         <button
                           type="button"
                           onClick={() => void loadLazyItem(trg.config.id, item)}
-                          className="m-btn text-[11px] py-1 px-2"
+                          className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-2"
                         >
                           {loadingItemId === key && <Loader2 size={11} className="animate-spin" />}
                           {loaded ? '已加载详情' : '查看 Jobs / Steps'}
@@ -401,7 +396,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                       {item.status === 'failed' && (
                         <button
                           type="button"
-                          className="m-btn m-btn-danger text-[11px] py-1 px-2"
+                          className="m-btn m-btn-danger text-[length:var(--desk-fs-xs)] py-1 px-2"
                           onClick={() =>
                             void onSendToRouter(
                               routerId,
@@ -424,8 +419,8 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <GitBranch size={14} style={{ color: 'var(--desk-accent)' }} />
-                      <span className="font-semibold text-[13px] truncate">{trg.config.name}</span>
-                      <span className="m-chip text-[10px]">{trg.config.providerType}</span>
+                      <span className="font-semibold text-[length:var(--desk-fs-base)] truncate">{trg.config.name}</span>
+                      <span className="m-chip text-[length:var(--desk-fs-xs)]">{trg.config.providerType}</span>
                     </div>
                     <button
                       type="button"
@@ -440,14 +435,14 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                     </button>
                   </div>
                   {snap?.headline && (
-                    <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
                       {snap.headline}
                     </div>
                   )}
                   {snap?.badges && snap.badges.length > 0 && (
                     <div className="flex flex-wrap gap-1">
                       {snap.badges.map((b, bi) => (
-                        <span key={bi} className="m-chip font-mono text-[10.5px]">
+                        <span key={bi} className="m-chip font-mono text-[length:var(--desk-fs-xs)]">
                           {b.label}: {b.value}
                         </span>
                       ))}
@@ -456,7 +451,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   {activeItems.map(renderItem)}
                   {finishedItems.map(renderItem)}
                   {activeItems.length === 0 && finishedItems.length === 0 && (
-                    <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
                       暂无进度条目
                     </div>
                   )}
@@ -464,7 +459,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
               )
             })}
             {(detail?.triggers ?? []).length === 0 && (
-              <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+              <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
                 该路由暂无配置触发器
               </div>
             )}
@@ -478,8 +473,8 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
               <div key={hook.id} className="m-card p-3 flex flex-col gap-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
-                    <div className="font-medium text-[13px] truncate">{hook.label}</div>
-                    <div className="text-[11px] font-mono" style={{ color: 'var(--desk-text-secondary)' }}>
+                    <div className="font-medium text-[length:var(--desk-fs-base)] truncate">{hook.label}</div>
+                    <div className="text-[length:var(--desk-fs-xs)] font-mono" style={{ color: 'var(--desk-text-secondary)' }}>
                       {hook.point}
                     </div>
                   </div>
@@ -496,7 +491,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                     />
                   )}
                 </div>
-                <div className="flex flex-wrap gap-1.5 text-[10.5px] font-mono">
+                <div className="flex flex-wrap gap-1.5 text-[length:var(--desk-fs-xs)] font-mono">
                   <span className="m-chip">命中 {hook.hitCount}</span>
                   <span className="m-chip">丢弃 {hook.dropCount}</span>
                   <span className="m-chip m-chip-warning">拦截 {hook.blockCount}</span>
@@ -505,7 +500,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
               </div>
             ))}
             {(detail?.hooks ?? []).length === 0 && (
-              <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+              <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
                 暂无注册钩子
               </div>
             )}
@@ -519,8 +514,8 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
               <div key={trg.config.id} className="m-card p-3 flex flex-col gap-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
-                    <div className="font-semibold text-[13px] truncate">{trg.config.name}</div>
-                    <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    <div className="font-semibold text-[length:var(--desk-fs-base)] truncate">{trg.config.name}</div>
+                    <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
                       {trg.providerLabel} · 命中 {trg.runtime.hitCount} 次
                     </div>
                   </div>
@@ -549,7 +544,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   </span>
                   <button
                     type="button"
-                    className="m-btn text-[11px] py-1 px-2"
+                    className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-2"
                     onClick={() =>
                       void invoke<{ ok: boolean; summary?: string; error?: string }>('router.probeTrigger', {
                         id: trg.config.id,
@@ -565,7 +560,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   </button>
                 </div>
                 {probeMsg[trg.config.id] && (
-                  <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
                     {probeMsg[trg.config.id]}
                   </div>
                 )}

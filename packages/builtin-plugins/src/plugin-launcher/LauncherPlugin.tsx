@@ -446,7 +446,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                     chatMessages.map((msg, i) => (
                       <div
                         key={i}
-                        className={`max-w-[85%] px-3 py-2 rounded-[10px] text-xs whitespace-pre-wrap break-words ${
+                        className={`max-w-[85%] px-3 py-2 rounded-[var(--desk-radius)] text-xs whitespace-pre-wrap break-words ${
                           msg.role === 'user' ? 'self-end' : 'self-start'
                         }`}
                         style={
@@ -497,7 +497,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
               <div className="px-6 py-10 flex flex-col items-center justify-center gap-3 text-center">
                 {chatPrompt && (
                   <div
-                    className="max-w-full px-3.5 py-2 rounded-[10px] text-xs break-words"
+                    className="max-w-full px-3.5 py-2 rounded-[var(--desk-radius)] text-xs break-words"
                     style={{
                       background: 'var(--desk-accent)',
                       color: 'var(--desk-text-on-accent)',
@@ -573,7 +573,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                         }}
                         onMouseEnter={() => setActiveIndex(idx)}
                         onClick={item.run}
-                        className="desk-item w-full flex items-center gap-3 px-2.5 py-1.5 text-left cursor-pointer rounded-[7px]"
+                        className="desk-item w-full flex items-center gap-3 px-2.5 py-1.5 text-left cursor-pointer rounded-[var(--desk-radius-xs)]"
                         style={
                           selected
                             ? { background: 'var(--desk-accent)', color: onAccent }
@@ -581,7 +581,7 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                         }
                       >
                         <div
-                          className="w-7 h-7 rounded-[7px] flex items-center justify-center shrink-0"
+                          className="w-7 h-7 rounded-[var(--desk-radius-xs)] flex items-center justify-center shrink-0"
                           style={
                             hasImageIcon
                               ? undefined

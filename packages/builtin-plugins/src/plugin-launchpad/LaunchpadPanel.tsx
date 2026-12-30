@@ -43,23 +43,6 @@ export interface LaunchpadPanelProps {
 const ICON_CHUNK_SIZE = 7
 const WHEEL_COOLDOWN_MS = 220
 
-const SQUIRCLE_GRADIENTS = [
-  'linear-gradient(145deg, #0a84ff, #5e5ce6)',
-  'linear-gradient(145deg, #30d158, #00c7be)',
-  'linear-gradient(145deg, #ff9f0a, #ff375f)',
-  'linear-gradient(145deg, #bf5af2, #5e5ce6)',
-  'linear-gradient(145deg, #64d2ff, #0a84ff)',
-  'linear-gradient(145deg, #ff453a, #ff9f0a)',
-]
-
-function pickGradient(seed: string): string {
-  let hash = 0
-  for (let i = 0; i < seed.length; i++) {
-    hash = (hash * 31 + seed.charCodeAt(i)) | 0
-  }
-  return SQUIRCLE_GRADIENTS[Math.abs(hash) % SQUIRCLE_GRADIENTS.length]
-}
-
 /**
  * 由轻按 Win 键触发的 macOS Launchpad 风格全屏应用网格，
  * 底部搭配悬浮窗口 Dock 栏，展示所有已打开窗口（包括已最小化的窗口）。
@@ -326,13 +309,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
       >
         {isHovered && (
           <div
-            className="absolute bottom-[calc(100%+12px)] px-2.5 py-1.5 rounded-lg text-[11px] whitespace-nowrap pointer-events-none flex flex-col items-center gap-0.5 z-20"
-            style={{
-              background: 'var(--desk-bg-surface-strong)',
-              border: '1px solid var(--desk-border)',
-              boxShadow: 'var(--desk-shadow)',
-              color: 'var(--desk-text-primary)',
-            }}
+            className="absolute bottom-[calc(100%+12px)] px-2.5 py-1.5 text-[11px] whitespace-nowrap pointer-events-none flex flex-col items-center gap-0.5 z-20 desk-popover"
           >
             <div className="font-medium max-w-[240px] truncate flex items-center gap-1.5">
               <span>{win.title || win.processName || l('未命名窗口', 'Untitled window')}</span>
@@ -352,8 +329,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
           className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full hidden group-hover:flex items-center justify-center z-10 cursor-pointer"
           style={{
             background: 'var(--desk-danger)',
-            color: '#fff',
-            boxShadow: '0 2px 6px rgba(0,0,0,0.35)',
+            color: 'var(--desk-text-on-accent)',
           }}
         >
           <X size={10} />
@@ -364,7 +340,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
             onActivateWindow(win.hwnd, Boolean(win.isMinimized))
             onClose()
           }}
-          className="relative w-12 h-12 rounded-[14px] flex items-center justify-center cursor-pointer transition-transform duration-150"
+          className="relative w-12 h-12 rounded-[var(--desk-radius-lg)] flex items-center justify-center cursor-pointer transition-transform duration-[var(--desk-duration-base)]"
           style={{
             transform: isHovered ? 'translateY(-8px) scale(1.16)' : 'translateY(0) scale(1)',
             background: 'var(--desk-bg-control)',
@@ -372,9 +348,6 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
               ? '1.5px solid var(--desk-accent)'
               : '1px solid var(--desk-border)',
             opacity: win.isMinimized ? 0.78 : 1,
-            boxShadow: isHovered
-              ? '0 8px 20px rgba(15, 23, 42, 0.14)'
-              : '0 2px 6px rgba(15, 23, 42, 0.06)',
           }}
         >
           {win.iconDataUrl ? (
@@ -393,8 +366,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
               className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full flex items-center justify-center"
               style={{
                 background: 'var(--desk-warning)',
-                color: '#111',
-                boxShadow: '0 1px 4px rgba(0,0,0,0.4)',
+                color: 'var(--desk-text-on-accent)',
               }}
               title={l('已最小化', 'Minimized')}
             >
@@ -404,7 +376,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
         </button>
 
         <span
-          className="mt-1 rounded-full transition-all"
+          className="mt-1 rounded-full transition-all duration-[var(--desk-duration-fast)]"
           style={{
             width: win.isForeground ? 14 : 4,
             height: 4,
@@ -434,7 +406,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     >
       {/* 居中扁平白色卡片：承载搜索栏、分页应用网格与页码指示器 */}
       <div
-        className={`w-full max-w-[960px] flex-1 max-h-[calc(100vh-170px)] flex flex-col items-center justify-between px-6 py-5 rounded-[20px] desk-material-strong ${motionClass(exiting, 'pop')}`}
+        className={`w-full max-w-[960px] flex-1 max-h-[calc(100vh-170px)] flex flex-col items-center justify-between px-6 py-5 desk-modal ${motionClass(exiting, 'pop')}`}
         onMouseDown={(e) => {
           if (e.target === e.currentTarget) e.stopPropagation()
         }}
@@ -528,7 +500,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
                       onLaunchApp(app.path)
                       onClose()
                     }}
-                    className="group w-[112px] flex flex-col items-center gap-2 py-2 px-1 rounded-2xl cursor-pointer transition-transform duration-150"
+                    className="group w-[112px] flex flex-col items-center gap-2 py-2 px-1 rounded-[var(--desk-radius-lg)] cursor-pointer transition-transform duration-[var(--desk-duration-base)]"
                     style={{
                       background: selected ? 'var(--desk-bg-hover)' : 'transparent',
                       transform: selected ? 'scale(1.04)' : 'scale(1)',
@@ -536,24 +508,19 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
                     title={app.path}
                   >
                     <div
-                      className="w-16 h-16 rounded-[18px] flex items-center justify-center overflow-hidden transition-transform duration-150 group-hover:scale-105"
-                      style={
+                      className={`w-16 h-16 rounded-[var(--desk-radius-lg)] flex items-center justify-center overflow-hidden transition-transform duration-[var(--desk-duration-base)] group-hover:scale-105 ${
                         iconUrl
-                          ? {
-                              background: 'var(--desk-bg-surface)',
-                              border: '1px solid var(--desk-border)',
-                              boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
-                            }
-                          : {
-                              background: pickGradient(app.name),
-                              boxShadow: '0 4px 12px rgba(15, 23, 42, 0.14)',
-                            }
-                      }
+                          ? 'bg-[var(--desk-bg-surface)] border border-[var(--desk-border)]'
+                          : 'bg-[var(--desk-bg-control)] border border-[var(--desk-border)] group-hover:bg-[var(--desk-accent)]'
+                      }`}
                     >
                       {iconUrl ? (
                         <img src={iconUrl} alt="" className="w-12 h-12 object-contain" draggable={false} />
                       ) : (
-                        <Terminal size={26} color="#fff" />
+                        <Terminal
+                          size={26}
+                          className="text-[var(--desk-text-secondary)] group-hover:text-[var(--desk-text-on-accent)]"
+                        />
                       )}
                     </div>
                     <span
@@ -576,7 +543,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => jumpToPage(idx, false)}
                   aria-label={l('第 {page} 页', 'Page {page}', { page: idx + 1 })}
-                  className="w-2 h-2 rounded-full cursor-pointer transition-all"
+                  className="w-2 h-2 rounded-full cursor-pointer transition-all duration-[var(--desk-duration-fast)]"
                   style={{
                     background: idx === safePage ? 'var(--desk-accent)' : 'var(--desk-separator)',
                     transform: idx === safePage ? 'scale(1.25)' : 'scale(1)',
@@ -591,7 +558,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
       {/* 底部扁平白色悬浮窗口 Dock（包含最小化在内的所有已打开窗口） */}
       <div className="flex flex-col items-center gap-1.5 max-w-full mt-3">
         <div
-          className={`flex items-end gap-2.5 px-4 pt-2.5 pb-2 rounded-[22px] max-w-[92vw] overflow-x-auto desk-material-strong ${motionClass(exiting, 'pop')}`}
+          className={`flex items-end gap-2.5 px-4 pt-2.5 pb-2 max-w-[92vw] overflow-x-auto desk-popover ${motionClass(exiting, 'pop')}`}
         >
           {openWindows.length === 0 ? (
             <div className="px-4 py-2.5 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -617,7 +584,6 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
             background: 'var(--desk-bg-surface-strong)',
             color: 'var(--desk-text-secondary)',
             border: '1px solid var(--desk-border)',
-            boxShadow: '0 2px 8px rgba(15, 23, 42, 0.06)',
           }}
         >
           {l(

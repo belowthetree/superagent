@@ -104,7 +104,7 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
       tilingActive: false,
       showExplorerButton: true,
       explorerOpen: false,
-      themePreset: 'neumorph-light',
+      themePreset: 'flat-light',
       attachStatus: { supported: true, attached: true, mode: 'bottom-lock', message: 'ok' },
       activeLlm: null,
       agentStatus: { runningCount: 1, waitingApprovalCount: 2, activeRuns: [] },
@@ -207,9 +207,13 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
     expect(pageIdx).toBeGreaterThan(homeIdx)
     expect(html).toContain('>设置<')
     expect(html).toContain('>文件<')
-    expect(html).toContain('#7c6ef6')
-    expect(html).toContain('#0ea5e9')
-    expect(html).toContain('#10b981')
+    // 图标颜色已 token 化：设置 / 文件使用次级文字色，主页使用强调色（不再有硬编码 hex）。
+    expect(html.slice(settingsIdx, filesIdx)).toContain('color:var(--desk-text-secondary)')
+    expect(html.slice(filesIdx, sepIdx)).toContain('color:var(--desk-text-secondary)')
+    expect(html.slice(sepIdx, homeIdx)).toContain('color:var(--desk-accent)')
+    expect(html).not.toContain('#7c6ef6')
+    expect(html).not.toContain('#0ea5e9')
+    expect(html).not.toContain('#10b981')
   })
 
   it('strips legacy mock-demo from configPatch, auto-activates first added provider, and falls back to null on delete', async () => {

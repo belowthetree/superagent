@@ -19,6 +19,7 @@ import type {
   NotificationLevel,
   ThemePresetId,
 } from '@superagent/shared'
+import { isDarkThemePreset } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
 export interface StatusBarPluginProps {
@@ -104,13 +105,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   }, [])
 
   const timeStr = clock.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
-  const isLightTheme = themePreset === 'glass-light' || themePreset === 'neumorph-light'
 
   const themeLabels: Record<ThemePresetId, string> = {
-    'neumorph-light': l('新拟物浅色', 'Neumorph Light'),
-    'neumorph-dark': l('新拟物深色', 'Neumorph Dark'),
-    'glass-dark': l('扁平深色', 'Flat Dark'),
-    'glass-light': l('扁平浅色', 'Flat Light'),
+    'flat-light': l('扁平浅色', 'Flat Light'),
+    'flat-dark': l('扁平深色', 'Flat Dark'),
   }
 
   const layerLabel =
@@ -123,13 +121,10 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   const brand = (
     <>
       <span
-        className="w-3.5 h-3.5 rounded-[4px] shrink-0"
+        className="w-3.5 h-3.5 rounded-[var(--desk-radius-xs)] shrink-0"
         style={{
-          // 浅色预设为单色风格：将强调色渐变过渡到灰色而非靛蓝色。
-          background: isLightTheme
-            ? 'linear-gradient(145deg, var(--desk-accent), color-mix(in srgb, var(--desk-accent) 55%, #8e8e93))'
-            : 'linear-gradient(145deg, var(--desk-accent), color-mix(in srgb, var(--desk-accent) 55%, #5e5ce6))',
-          boxShadow: 'inset 0 0 0 0.5px rgba(255, 255, 255, 0.35)',
+          // 扁平品牌标识：纯强调色方块，不使用渐变与内高光。
+          background: 'var(--desk-accent)',
         }}
       />
       <span className="font-bold tracking-tight">superagent</span>
@@ -237,7 +232,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             theme: themeLabels[themePreset],
           })}
         >
-          {isLightTheme ? <Moon size={13} /> : <Sun size={13} />}
+          {isDarkThemePreset(themePreset) ? <Sun size={13} /> : <Moon size={13} />}
           <span className="hidden lg:inline">{themeLabels[themePreset]}</span>
         </button>
 
@@ -257,7 +252,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             className="desk-menu-item desk-menu-icon desk-pressable"
             title={l('打开 Windows 系统设置', 'Open Windows Settings')}
           >
-            <Settings size={13} style={{ color: '#7c6ef6' }} />
+            <Settings size={13} style={{ color: 'var(--desk-text-secondary)' }} />
           </button>
         )}
 

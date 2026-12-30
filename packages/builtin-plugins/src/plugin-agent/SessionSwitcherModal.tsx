@@ -61,10 +61,9 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
 
   return (
     <div
-      className="absolute inset-0 flex items-center justify-center p-5 select-none"
+      className="absolute inset-0 flex items-center justify-center p-5 select-none desk-scrim"
       style={{
         zIndex: 80,
-        background: 'rgba(15, 23, 42, 0.22)',
       }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onCancel()
@@ -75,11 +74,7 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
         aria-modal="true"
         aria-label={l('切换会话', 'Switch Session')}
         data-session-switcher="open"
-        className="w-full max-w-[520px] max-h-[min(70vh,480px)] rounded-2xl flex flex-col overflow-hidden desk-material-strong"
-        style={{
-          boxShadow: '0 22px 56px rgba(15, 23, 42, 0.28)',
-          border: '1px solid var(--desk-border)',
-        }}
+        className="w-full max-w-[520px] max-h-[min(70vh,480px)] rounded-2xl flex flex-col overflow-hidden desk-modal"
       >
         <div
           className="px-4 py-2.5 flex items-center justify-between gap-2 shrink-0"

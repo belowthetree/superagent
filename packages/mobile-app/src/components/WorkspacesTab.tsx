@@ -43,7 +43,7 @@ const StatusDot: React.FC<{ status: RemoteSessionGroupSummary['status'] }> = ({ 
     return <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: 'var(--desk-warning)' }} />
   }
   if (status === 'running') {
-    return <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--desk-running)' }} />
+    return <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--desk-info)' }} />
   }
   if (status === 'unread') {
     return <span className="w-2 h-2 rounded-full shrink-0" style={{ background: 'var(--desk-accent)' }} />
@@ -90,7 +90,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
     return (
       <div
         key={grp.key}
-        className="flex items-center gap-2.5 px-3 py-2.5 active:opacity-80"
+        className="flex items-center gap-2.5 px-3 py-2.5 active:bg-[var(--desk-bg-active)]"
         style={{ borderBottom: '1px solid var(--desk-separator)' }}
       >
         <button
@@ -104,21 +104,21 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               {grp.pinned && <Pin size={11} className="shrink-0" style={{ color: 'var(--desk-accent)' }} />}
-              <span className="font-medium text-[13.5px] truncate">{grp.title}</span>
+              <span className="font-medium text-[length:var(--desk-fs-base)] truncate">{grp.title}</span>
               {agentCount > 1 && (
                 <span className="m-chip m-chip-accent shrink-0">{agentCount} Agents</span>
               )}
             </div>
             {rep.lastPreview && (
               <div
-                className="text-[11.5px] truncate mt-0.5"
+                className="text-[length:var(--desk-fs-xs)] truncate mt-0.5"
                 style={{ color: 'var(--desk-text-secondary)' }}
               >
                 {rep.lastPreview}
               </div>
             )}
           </div>
-          <span className="text-[11px] shrink-0 pt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
+          <span className="text-[length:var(--desk-fs-xs)] shrink-0 pt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
             {formatRelativeTimestamp(grp.updatedAt)}
           </span>
         </button>
@@ -146,14 +146,14 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
         <div className="flex items-center gap-2">
-          <div className="flex-1 flex items-center gap-2 px-2.5 h-9 rounded-xl" style={{ background: 'var(--desk-bg-control)' }}>
+          <div className="m-card flex-1 flex items-center gap-2 px-2.5 h-9">
             <Search size={14} style={{ color: 'var(--desk-text-secondary)' }} />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索会话、页签、预览或工作区…"
-              className="flex-1 bg-transparent outline-none text-[13px]"
+              className="flex-1 bg-transparent outline-none text-[length:var(--desk-fs-base)]"
             />
           </div>
           <button
@@ -167,7 +167,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg" style={{ background: 'var(--desk-bg-control)' }}>
+        <div className="m-segmented grid-cols-3">
           {([
             { id: 'workspace', label: '按工作区', icon: FolderOpen },
             { id: 'status', label: '按状态', icon: Layers },
@@ -179,12 +179,9 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
               <button
                 key={item.id}
                 type="button"
+                data-active={active}
                 onClick={() => setMode(item.id)}
-                className="flex items-center justify-center gap-1 py-1.5 rounded-md text-[12px] font-medium"
-                style={{
-                  background: active ? 'var(--desk-bg-surface)' : 'transparent',
-                  color: active ? 'var(--desk-text-primary)' : 'var(--desk-text-secondary)',
-                }}
+                className="m-segmented-item"
               >
                 <Icon size={12} />
                 <span>{item.label}</span>
@@ -197,7 +194,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
       {/* Main list */}
       <div className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-3">
         {!snapshot && (
-          <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
             {connected ? '正在加载工作区与会话…' : '尚未连接电脑主机，请先前往「主机」页配对或连接。'}
           </div>
         )}
@@ -206,7 +203,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
           <>
             {vm.pinned.length > 0 && (
               <div className="m-card overflow-hidden">
-                <div className="px-3 py-2 text-[11.5px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--desk-text-secondary)', borderBottom: '1px solid var(--desk-separator)' }}>
+                <div className="px-3 py-2 text-[length:var(--desk-fs-xs)] font-semibold flex items-center gap-1.5" style={{ color: 'var(--desk-text-secondary)', borderBottom: '1px solid var(--desk-separator)' }}>
                   <Pin size={12} />
                   <span>置顶 ({vm.pinned.length})</span>
                 </div>
@@ -232,9 +229,9 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ background: sec.workspace.color || 'var(--desk-accent)' }}
                       />
-                      <span className="font-semibold text-[13px] truncate">{sec.workspace.name}</span>
+                      <span className="font-semibold text-[length:var(--desk-fs-base)] truncate">{sec.workspace.name}</span>
                       {sec.pathTail && (
-                        <span className="text-[11px] font-mono truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+                        <span className="text-[length:var(--desk-fs-xs)] font-mono truncate" style={{ color: 'var(--desk-text-secondary)' }}>
                           {sec.pathTail}
                         </span>
                       )}
@@ -260,7 +257,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
                     (sec.groups.length > 0 ? (
                       sec.groups.map(renderGroupRow)
                     ) : (
-                      <div className="px-3 py-3 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      <div className="px-3 py-3 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
                         暂无活跃会话
                       </div>
                     ))}
@@ -270,7 +267,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
 
             {vm.ungrouped.length > 0 && (
               <div className="m-card overflow-hidden">
-                <div className="px-3 py-2 text-[11.5px] font-semibold" style={{ color: 'var(--desk-text-secondary)', borderBottom: '1px solid var(--desk-separator)' }}>
+                <div className="px-3 py-2 text-[length:var(--desk-fs-xs)] font-semibold" style={{ color: 'var(--desk-text-secondary)', borderBottom: '1px solid var(--desk-separator)' }}>
                   未分组 ({vm.ungrouped.length})
                 </div>
                 {vm.ungrouped.map(renderGroupRow)}
@@ -282,7 +279,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
                 <button
                   type="button"
                   onClick={() => setArchivedOpen((v) => !v)}
-                  className="w-full px-3 py-2.5 flex items-center gap-2 text-[12px] font-medium"
+                  className="w-full px-3 py-2.5 flex items-center gap-2 text-[length:var(--desk-fs-sm)] font-medium"
                   style={{ color: 'var(--desk-text-secondary)' }}
                 >
                   {archivedOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -299,14 +296,14 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
           vm.statusSections.length > 0 ? (
             vm.statusSections.map((sec) => (
               <div key={sec.status} className="m-card overflow-hidden">
-                <div className="px-3 py-2 text-[11.5px] font-semibold" style={{ color: 'var(--desk-text-secondary)', borderBottom: '1px solid var(--desk-separator)' }}>
+                <div className="px-3 py-2 text-[length:var(--desk-fs-xs)] font-semibold" style={{ color: 'var(--desk-text-secondary)', borderBottom: '1px solid var(--desk-separator)' }}>
                   {sec.labelZh} ({sec.groups.length})
                 </div>
                 {sec.groups.map(renderGroupRow)}
               </div>
             ))
           ) : (
-            <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
               暂无匹配会话
             </div>
           )
@@ -317,7 +314,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
             {vm.timeSorted.length > 0 ? (
               vm.timeSorted.map(renderGroupRow)
             ) : (
-              <div className="p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+              <div className="p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
                 暂无匹配会话
               </div>
             )}
@@ -333,7 +330,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
           onClick={() => setMenuGroup(null)}
         >
           <div className="m-card w-full max-w-[440px] p-4 flex flex-col gap-2.5" onClick={(e) => e.stopPropagation()}>
-            <div className="font-semibold text-[14px] truncate">{menuGroup.title}</div>
+            <div className="font-semibold text-[length:var(--desk-fs-md)] truncate">{menuGroup.title}</div>
             <div className="flex gap-2">
               <input
                 type="text"
@@ -384,7 +381,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
             </div>
 
             {snapshot && snapshot.workspaces.length > 0 && (
-              <label className="flex flex-col gap-1 text-[11.5px]">
+              <label className="flex flex-col gap-1 text-[length:var(--desk-fs-xs)]">
                 <span style={{ color: 'var(--desk-text-secondary)' }}>移动至工作区</span>
                 <select
                   className="m-field"
@@ -431,10 +428,10 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
           style={{ background: 'var(--desk-scrim)' }}
         >
           <div className="m-card w-full max-w-[360px] p-4 flex flex-col gap-3">
-            <div className="font-semibold text-[15px]" style={{ color: 'var(--desk-danger)' }}>
+            <div className="font-semibold text-[length:var(--desk-fs-lg)]" style={{ color: 'var(--desk-danger)' }}>
               确认物理删除？
             </div>
-            <div className="text-[12.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
               即将永久删除「{confirmDeleteTarget.title}」及其全部 Agent 页签与历史消息，此操作不可撤销。
             </div>
             <div className="flex gap-2">

@@ -403,7 +403,7 @@ export interface RemoteBridgeConfig {
 | **对话流与工具解析** | [`conversation-model.ts`](../packages/builtin-plugins/src/plugin-agent/conversation-model.ts)、[`tool-detail-parser.ts`](../packages/builtin-plugins/src/plugin-agent/tool-detail-parser.ts) | 零依赖直接复用（轮次规约、思考/工具/回复分组、Diff / Shell 格式化） |
 | **输入指令与补全** | [`composer-commands.ts`](../packages/builtin-plugins/src/plugin-agent/composer-commands.ts)、[`composer-file-mentions.ts`](../packages/builtin-plugins/src/plugin-agent/composer-file-mentions.ts) | 直接复用 `/` 指令解析与 `@` 文件补全触发逻辑 |
 | **Markdown / 数学 / 高亮** | `react-markdown` + `remark-gfm` + `remark-math` + `rehype-katex` + `rehype-highlight` | 与主仓同版本打包进 Vite，渲染体验与桌面端完全一致 |
-| **设计 Token** | [`scene-schema.ts`](../packages/shared/src/scene-schema.ts)（`glass-light` / `glass-dark`） | 沿用桌面扁平纯色 `--desk-*` 语义 CSS 变量，自动适配浅/深色主题与系统 `prefers-color-scheme` |
+| **设计 Token** | [`scene-schema.ts`](../packages/shared/src/scene-schema.ts)（`flat-light` / `flat-dark`） | 运行时由 [`src/theme.ts`](../packages/mobile-app/src/theme.ts) 注入桌面同款扁平 `--desk-*` 语义 CSS 变量，自动适配浅/深色主题与系统 `prefers-color-scheme` |
 
 ### 7.2 4 底部主 Tab + 全屏对话页
 

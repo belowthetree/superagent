@@ -717,7 +717,7 @@ describe('Phase 12: inline edge-dock fixture & protocol dock bridge', () => {
     expect(html).toContain("focusout")
   })
 
-  it('sends glass chrome theme to edge-dock Tier 2 views while keeping desktop canvas Tier 2 theme', async () => {
+  it('sends the current flat theme to both edge-dock and desktop canvas Tier 2 views', async () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p12-t2-theme-'))
     tempDirs.push(dir)
     const userdataDir = path.join(dir, 'userdata')
@@ -772,7 +772,7 @@ describe('Phase 12: inline edge-dock fixture & protocol dock bridge', () => {
       repoRoot: dir,
       sharedRuntimeDir,
       autoGrantPermissions: true,
-      getCurrentTheme: () => THEME_PRESETS['neumorph-light'],
+      getCurrentTheme: () => THEME_PRESETS['flat-light'],
       getDesktopWindow: () => desktopWin as never,
       getEdgeDockWindow: () => dockWin as never,
     }
@@ -814,20 +814,20 @@ describe('Phase 12: inline edge-dock fixture & protocol dock bridge', () => {
     dockWc.emit('did-finish-load')
     deskWc.emit('did-finish-load')
     expect(dockWc.sent.find((m) => m.channel === 'sandbox:theme')?.payload).toEqual(
-      THEME_PRESETS['glass-light']
+      THEME_PRESETS['flat-light']
     )
     expect(deskWc.sent.find((m) => m.channel === 'sandbox:theme')?.payload).toEqual(
-      THEME_PRESETS['neumorph-light']
+      THEME_PRESETS['flat-light']
     )
 
     dockWc.sent = []
     deskWc.sent = []
-    sandbox.broadcastThemeToTier2(THEME_PRESETS['neumorph-dark'])
+    sandbox.broadcastThemeToTier2(THEME_PRESETS['flat-dark'])
     expect(dockWc.sent).toEqual([
-      { channel: 'sandbox:theme', payload: THEME_PRESETS['glass-dark'] },
+      { channel: 'sandbox:theme', payload: THEME_PRESETS['flat-dark'] },
     ])
     expect(deskWc.sent).toEqual([
-      { channel: 'sandbox:theme', payload: THEME_PRESETS['neumorph-dark'] },
+      { channel: 'sandbox:theme', payload: THEME_PRESETS['flat-dark'] },
     ])
   })
 

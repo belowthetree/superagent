@@ -2592,7 +2592,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     <div
                       className="text-[11px] flex flex-wrap items-center gap-x-2 gap-y-1 pt-2 border-t"
                       style={{
-                        borderColor: 'var(--desk-border-subtle)',
+                        borderColor: 'var(--desk-separator)',
                         color: 'var(--desk-text-secondary)',
                       }}
                     >
@@ -2609,7 +2609,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   ) : (
                     <div
                       className="flex flex-col gap-2 pt-2 border-t"
-                      style={{ borderColor: 'var(--desk-border-subtle)' }}
+                      style={{ borderColor: 'var(--desk-separator)' }}
                     >
                       <div className="flex items-center gap-2 flex-wrap">
                         <select
@@ -5470,13 +5470,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       {/* 不透明实色“添加/编辑提供商”弹窗 */}
       {modalMode && (
         <div
-          className="absolute inset-0 flex items-center justify-center p-6"
-          style={{ zIndex: 1100, background: 'var(--desk-scrim)' }}
+          className="absolute inset-0 flex items-center justify-center p-6 desk-scrim"
+          style={{ zIndex: 1100 }}
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) closeProviderModal()
           }}
         >
-          <div className="w-full max-w-[640px] max-h-full flex flex-col overflow-hidden desk-surface-solid rounded-2xl">
+          <div className="w-full max-w-[640px] max-h-full flex flex-col overflow-hidden desk-surface-solid desk-modal rounded-2xl">
             <div
               className="px-5 py-3.5 flex items-center justify-between gap-3 shrink-0"
               style={{ borderBottom: '1px solid var(--desk-separator)' }}

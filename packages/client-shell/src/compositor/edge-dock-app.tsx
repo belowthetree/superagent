@@ -4,7 +4,6 @@ import {
   NOTIFICATION_SLOT_ID,
   THEME_PRESETS,
   extractDefaultProps,
-  resolveShellChromeTheme,
   type AppearanceState,
   type EdgeDockPluginState,
   type PluginRuntimeState,
@@ -25,19 +24,18 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
   const [dockState, setDockState] = useState<EdgeDockPluginState | null>(null)
   const [plugin, setPlugin] = useState<PluginRuntimeState | null>(null)
-  const [theme, setTheme] = useState<ThemeTokens>(THEME_PRESETS['glass-light'])
+  const [theme, setTheme] = useState<ThemeTokens>(THEME_PRESETS['flat-light'])
   const passthroughRef = useRef<boolean | null>(null)
   const passthroughSeqRef = useRef(0)
 
   useEffect(() => {
-    applyThemeToDocument(THEME_PRESETS['glass-light'], { animate: false })
+    applyThemeToDocument(THEME_PRESETS['flat-light'], { animate: false })
     void rpc
       .invoke<{ theme?: ThemeTokens }>('scene.load')
       .then((s) => {
         if (s?.theme) {
-          const chromeTheme = resolveShellChromeTheme(s.theme)
-          setTheme(chromeTheme)
-          applyThemeToDocument(chromeTheme, { animate: false })
+          setTheme(s.theme)
+          applyThemeToDocument(s.theme, { animate: false })
         }
       })
       .catch(() => undefined)
@@ -65,9 +63,8 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => {
         if (!t) return
-        const chromeTheme = resolveShellChromeTheme(t)
-        setTheme(chromeTheme)
-        applyThemeToDocument(chromeTheme)
+        setTheme(t)
+        applyThemeToDocument(t)
       }),
       rpc.on<AppearanceState>('appearance:changed', (st) => {
         if (st) applyAppearanceToDocument(st, { scaleRootRem: false })
@@ -176,7 +173,6 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const { layout, config } = dockState
   const isExpandedWindow = phase !== 'peek'
   const accent = config.accentColor || 'var(--desk-accent)'
-  const isLight = theme.presetId === 'glass-light'
   const earLeft = isExpandedWindow ? layout.peekOffsetX : 0
   const headerHeight = 28
 
@@ -207,20 +203,18 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         onMouseEnter={() => void rpc.invoke('edgeDock.pointerEnter', pluginId)}
         onMouseLeave={() => void rpc.invoke('edgeDock.pointerLeave', pluginId)}
         onClick={() => void rpc.invoke('edgeDock.open', pluginId, { focus: true })}
-        className="fixed top-0 flex items-center justify-center border-0 cursor-pointer outline-none"
+        className="fixed top-0 flex items-center justify-center border-0 cursor-pointer outline-none desk-popover"
         style={{
           left: earLeft,
           width: layout.peekWidth,
           height: layout.peekHeight,
-          borderRadius: '0 0 8px 8px',
-          background: 'var(--desk-bg-surface-strong)',
+          borderRadius: '0 0 var(--desk-radius-sm) var(--desk-radius-sm)',
           borderLeft: '1px solid var(--desk-border)',
           borderRight: '1px solid var(--desk-border)',
           borderBottom: '1px solid var(--desk-border)',
-          boxShadow: isLight ? '0 3px 10px rgba(15, 23, 42, 0.09)' : '0 3px 10px rgba(0, 0, 0, 0.34)',
           opacity: isDrawerVisible ? 0 : 1,
           pointerEvents: isDrawerVisible ? 'none' : 'auto',
-          transition: 'opacity 140ms ease',
+          transition: 'opacity var(--desk-duration-fast) var(--desk-ease-out)',
           zIndex: 20,
         }}
       >
@@ -239,20 +233,15 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       <div
         onMouseEnter={() => void rpc.invoke('edgeDock.pointerEnter', pluginId)}
         onMouseLeave={() => void rpc.invoke('edgeDock.pointerLeave', pluginId)}
-        className="fixed top-0 flex flex-col overflow-hidden"
+        className="fixed top-0 flex flex-col overflow-hidden desk-popover"
         style={{
           left: layout.panelOffsetX,
           width: layout.panelWidth,
           height: layout.panelHeight,
-          borderRadius: '0 0 var(--desk-radius) var(--desk-radius)',
-          background: 'var(--desk-bg-surface-strong)',
+          borderRadius: '0 0 var(--desk-radius-lg) var(--desk-radius-lg)',
           borderLeft: '1px solid var(--desk-border)',
           borderRight: '1px solid var(--desk-border)',
           borderBottom: '1px solid var(--desk-border)',
-          boxShadow: isLight
-            ? '0 10px 26px rgba(15, 23, 42, 0.10), 0 2px 8px rgba(15, 23, 42, 0.05)'
-            : '0 14px 30px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.24)',
-          color: 'var(--desk-text-primary)',
           transform: isDrawerVisible
             ? 'translate3d(0, 0, 0)'
             : 'translate3d(0, calc(-100% - 16px), 0)',
@@ -260,8 +249,8 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           pointerEvents: isDrawerVisible ? 'auto' : 'none',
           visibility: phase === 'peek' ? 'hidden' : 'visible',
           transition: isDrawerVisible
-            ? 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease'
-            : 'transform 180ms cubic-bezier(0.4, 0, 1, 1), opacity 140ms ease',
+            ? 'transform var(--desk-duration-base) var(--desk-ease-out), opacity var(--desk-duration-fast) var(--desk-ease-out)'
+            : 'transform var(--desk-duration-base) var(--desk-ease-in), opacity var(--desk-duration-fast) var(--desk-ease-in)',
           zIndex: 10,
         }}
       >
@@ -311,7 +300,7 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 }
                 aria-label={dockState.pinned ? l('取消钉住', 'Unpin') : l('钉住抽屉', 'Pin drawer')}
                 onClick={() => void rpc.invoke('edgeDock.setPinned', pluginId, !dockState.pinned)}
-                className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                className="desk-icon-btn desk-icon-btn-sm desk-pressable"
                 style={{
                   color: dockState.pinned ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
                 }}
@@ -324,7 +313,7 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
               title={l('重启插件', 'Restart plugin')}
               aria-label={l('重启插件', 'Restart plugin')}
               onClick={() => handleRestart(pluginId)}
-              className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+              className="desk-icon-btn desk-icon-btn-sm desk-pressable"
               style={{ color: 'var(--desk-text-secondary)' }}
             >
               <RotateCcw size={12} />
@@ -334,7 +323,7 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
               title={l('收起抽屉 (Esc)', 'Collapse drawer (Esc)')}
               aria-label={l('收起抽屉', 'Collapse drawer')}
               onClick={() => void rpc.invoke('edgeDock.collapse', pluginId, { forceUnpin: true })}
-              className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+              className="desk-icon-btn desk-icon-btn-sm desk-pressable"
               style={{ color: 'var(--desk-text-secondary)' }}
             >
               <ChevronUp size={13} />

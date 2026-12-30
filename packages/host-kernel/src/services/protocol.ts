@@ -3,6 +3,9 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
+  THEME_COMPAT_ALIASES,
+  THEME_PRESETS,
+  THEME_STATIC_TOKENS,
   isValidAssetRelPath,
   isValidPluginId,
   normalizeAssetRelPath,
@@ -84,6 +87,23 @@ function guessMime(filePath: string): string {
   return MIME_BY_EXT[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream'
 }
 
+/**
+ * 由主题预设生成插件沙箱 HTML 的初始 `:root` 变量块。
+ * 真源是 `@superagent/shared` 的 `THEME_PRESETS` + `THEME_STATIC_TOKENS`，避免在模板里维护第二份 Token 副本；
+ * 运行时再由 `sandbox:theme` 消息覆盖为当前主题（只覆盖外观 Token，静态 Token 保持不变）。
+ */
+function buildThemeRootCss(): string {
+  const entries = {
+    ...THEME_PRESETS['flat-light'],
+    ...THEME_STATIC_TOKENS,
+    ...THEME_COMPAT_ALIASES,
+  }
+  const lines = Object.entries(entries)
+    .filter(([key, value]) => key.startsWith('--desk-') && typeof value === 'string')
+    .map(([key, value]) => `      ${key}: ${value};`)
+  return `    :root {\n${lines.join('\n')}\n    }`
+}
+
 export function buildPluginIndexHtml(pluginId: string): string {
   const escapedId = JSON.stringify(pluginId)
   return `<!doctype html>
@@ -94,46 +114,7 @@ export function buildPluginIndexHtml(pluginId: string): string {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${pluginId}</title>
   <style>
-    :root {
-      --desk-bg-surface: #ffffff;
-      --desk-bg-surface-strong: #ffffff;
-      --desk-bg-control: #f4f5f7;
-      --desk-bg-hover: rgba(15, 23, 42, 0.045);
-      --desk-bg-active: rgba(15, 23, 42, 0.085);
-      --desk-bg-raised: #ffffff;
-      --desk-scrim: rgba(15, 23, 42, 0.16);
-      --desk-blur: 0px;
-      --desk-radius: 12px;
-      --desk-radius-sm: 7px;
-      --desk-border: rgba(15, 23, 42, 0.07);
-      --desk-border-active: rgba(29, 29, 31, 0.75);
-      --desk-separator: rgba(15, 23, 42, 0.07);
-      --desk-text-primary: #1d1d1f;
-      --desk-text-secondary: rgba(60, 60, 67, 0.6);
-      --desk-text-on-accent: #ffffff;
-      --desk-accent: #1d1d1f;
-      --desk-accent-soft: rgba(0, 0, 0, 0.07);
-      --desk-danger: #ff3b30;
-      --desk-danger-soft: rgba(255, 59, 48, 0.12);
-      --desk-warning: #ff9f0a;
-      --desk-warning-soft: rgba(255, 159, 10, 0.14);
-      --desk-success: #34c759;
-      --desk-success-soft: rgba(52, 199, 89, 0.14);
-      --desk-shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 2px 8px rgba(15, 23, 42, 0.04);
-      --desk-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-    }
-    :root[data-desk-theme='neumorph-light'] {
-      --desk-surface-convex: linear-gradient(145deg, #f0f4fa 0%, #e1e7f0 100%);
-      --desk-shadow-sm: 4px 4px 9px rgba(163, 177, 198, 0.55), -4px -4px 9px rgba(255, 255, 255, 0.88);
-      --desk-shadow-inset: inset 6px 6px 12px rgba(163, 177, 198, 0.52), inset -6px -6px 12px rgba(255, 255, 255, 0.88);
-      --desk-shadow-inset-sm: inset 3px 3px 6px rgba(163, 177, 198, 0.5), inset -3px -3px 6px rgba(255, 255, 255, 0.85);
-    }
-    :root[data-desk-theme='neumorph-dark'] {
-      --desk-surface-convex: linear-gradient(145deg, #282d38 0%, #1f232b 100%);
-      --desk-shadow-sm: 4px 4px 9px rgba(11, 13, 18, 0.68), -4px -4px 8px rgba(52, 59, 74, 0.45);
-      --desk-shadow-inset: inset 6px 6px 12px rgba(11, 13, 18, 0.68), inset -5px -5px 10px rgba(52, 59, 74, 0.42);
-      --desk-shadow-inset-sm: inset 3px 3px 6px rgba(11, 13, 18, 0.65), inset -3px -3px 6px rgba(52, 59, 74, 0.38);
-    }
+${buildThemeRootCss()}
     * { box-sizing: border-box; }
     html, body, #root {
       margin: 0;

@@ -404,7 +404,7 @@ describe('Phase 20: Multi-language (i18n) core & system-default locale', () => {
     // StatusBarPlugin, LauncherPlugin, LaunchpadPanel, FileExplorerWindow, RecoveryApp switch cleanly
     const statusProps = {
       editMode: false,
-      themePreset: 'neumorph-light',
+      themePreset: 'flat-light',
       attachStatus: { supported: true, attached: true, mode: 'bottom-lock', message: 'ok' },
       activeLlm: null,
       brokenCount: 0,

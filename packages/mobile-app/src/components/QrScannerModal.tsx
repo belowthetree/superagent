@@ -142,7 +142,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
     >
       <div className="m-card w-full max-w-[420px] p-4 flex flex-col gap-3">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 font-semibold text-[15px]">
+          <div className="flex items-center gap-2 font-semibold text-[length:var(--desk-fs-lg)]">
             <QrCode size={18} style={{ color: 'var(--desk-accent)' }} />
             <span>配对电脑主机</span>
           </div>
@@ -161,13 +161,16 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
         </button>
 
         {cameraActive && (
-          <div className="relative rounded-xl overflow-hidden bg-black aspect-square max-h-[240px]">
+          <div
+            className="relative rounded-xl overflow-hidden aspect-square max-h-[240px]"
+            style={{ background: 'var(--desk-scrim)' }}
+          >
             <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
             <canvas ref={canvasRef} className="hidden" />
           </div>
         )}
 
-        <label className="flex flex-col gap-1 text-[12px]">
+        <label className="flex flex-col gap-1 text-[length:var(--desk-fs-sm)]">
           <span style={{ color: 'var(--desk-text-secondary)' }}>设备名称</span>
           <input
             type="text"
@@ -177,7 +180,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
           />
         </label>
 
-        <label className="flex flex-col gap-1 text-[12px]">
+        <label className="flex flex-col gap-1 text-[length:var(--desk-fs-sm)]">
           <span style={{ color: 'var(--desk-text-secondary)' }}>
             配对链接（superagent://pair#...）
           </span>
@@ -186,12 +189,12 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
             value={uri}
             onChange={(e) => setUri(e.target.value)}
             placeholder="superagent://pair#v=1&hostId=..."
-            className="m-field font-mono text-[11px] resize-none"
+            className="m-field font-mono text-[length:var(--desk-fs-xs)] resize-none"
           />
         </label>
 
         {error && (
-          <div className="text-[12px] rounded-lg px-2.5 py-1.5" style={{ background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)' }}>
+          <div className="m-notice m-notice-danger text-[length:var(--desk-fs-sm)] px-2.5 py-1.5">
             {error}
           </div>
         )}

@@ -88,12 +88,12 @@
   background: var(--desk-bg-surface-strong);
   border: 1px solid var(--desk-border);
   border-radius: var(--desk-radius);
-  box-shadow: var(--desk-shadow-lifted);
+  box-shadow: var(--desk-shadow-2);
   color: var(--desk-text-primary);
 }
 
 .sa-explorer-card[data-inactive='true'] {
-  box-shadow: var(--desk-shadow);
+  box-shadow: var(--desk-shadow-1);
 }
 
 /* 放大态铺满工作区：去掉圆角与描边，仅保留纯色表面。 */
@@ -328,7 +328,7 @@
   background: var(--desk-bg-surface-strong);
   border: 1px solid var(--desk-border);
   border-radius: 999px;
-  box-shadow: var(--desk-shadow);
+  box-shadow: var(--desk-shadow-1);
 }
 
 .sa-explorer-hud-tab {

@@ -40,7 +40,7 @@ export const PermissionModal: React.FC<PermissionModalProps> = ({
       >
         <div className="flex items-start gap-3">
           <div
-            className="w-10 h-10 rounded-[10px] flex items-center justify-center shrink-0"
+            className="w-10 h-10 rounded-[var(--desk-radius)] flex items-center justify-center shrink-0"
             style={{ background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }}
           >
             <ShieldAlert size={20} />
@@ -128,7 +128,7 @@ export const BundleImportModal: React.FC<BundleImportModalProps> = ({
       >
         <div className="flex items-start gap-3">
           <div
-            className="w-10 h-10 rounded-[10px] flex items-center justify-center shrink-0"
+            className="w-10 h-10 rounded-[var(--desk-radius)] flex items-center justify-center shrink-0"
             style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
           >
             <PackageCheck size={20} />

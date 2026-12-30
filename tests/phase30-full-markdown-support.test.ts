@@ -418,7 +418,7 @@ describe('Phase 30: Full Markdown support for chat messages', () => {
     )
     expect(css).toContain('.desk-md')
     expect(css).toContain('.hljs-keyword')
-    expect(css).toContain(":root[data-desk-theme='glass-dark'] .desk-md .hljs-keyword")
+    expect(css).toContain(":root[data-desk-theme='flat-dark'] .desk-md .hljs-keyword")
     expect(css).toContain('.katex-display')
 
     const indexHtml = await fsp.readFile(

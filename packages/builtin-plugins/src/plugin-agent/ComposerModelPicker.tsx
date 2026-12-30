@@ -481,10 +481,9 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
 
       {open && (
         <div
-          className="absolute bottom-full left-0 mb-2 w-[35rem] max-w-[calc(100vw-5rem)] h-[23rem] rounded-xl flex flex-col overflow-hidden desk-surface-solid"
+          className="absolute bottom-full left-0 mb-2 w-[35rem] max-w-[calc(100vw-5rem)] h-[23rem] rounded-xl flex flex-col overflow-hidden desk-popover"
           style={{
             zIndex: 60,
-            boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
           }}
         >
           {/* 顶部搜索栏 */}

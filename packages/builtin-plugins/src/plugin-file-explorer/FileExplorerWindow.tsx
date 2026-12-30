@@ -801,7 +801,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({ rpc }) =
                   opacity: isActive ? 1 : Math.max(0.45, 0.85 - depth * 0.2),
                   zIndex: 20 - depth,
                   pointerEvents: 'auto',
-                  transition: 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease',
+                  transition:
+                    'transform var(--desk-duration-slow) var(--desk-ease-out), opacity var(--desk-duration-base) var(--desk-ease-out)',
                 }
 
             if (!isActive) {

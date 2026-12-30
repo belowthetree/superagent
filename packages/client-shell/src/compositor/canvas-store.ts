@@ -22,7 +22,7 @@ import {
 import type { HostRpcService } from '../client-kernel'
 import { applyThemeToDocument, type ApplyThemeOptions } from './theme-engine'
 
-const THEME_ORDER: ThemePresetId[] = ['neumorph-light', 'neumorph-dark', 'glass-light', 'glass-dark']
+const THEME_ORDER: ThemePresetId[] = ['flat-light', 'flat-dark']
 
 /**
  * v2 → v3：在 v2 之前画布一直跟随窗口管理器的模式，因此 `tiling` 场景总是由该耦合

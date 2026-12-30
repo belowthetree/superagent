@@ -1,69 +1,73 @@
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
 
-:root,
-:root[data-mobile-theme='glass-light'] {
-  --desk-bg-surface: #ffffff;
-  --desk-bg-surface-strong: #ffffff;
-  --desk-bg-solid: #f4f5f7;
-  --desk-bg-card-solid: #ffffff;
-  --desk-bg-control: #f0f1f4;
-  --desk-bg-hover: rgba(15, 23, 42, 0.045);
-  --desk-bg-active: rgba(15, 23, 42, 0.085);
-  --desk-bg-raised: #ffffff;
-  --desk-scrim: rgba(15, 23, 42, 0.36);
-  --desk-radius: 14px;
-  --desk-radius-sm: 9px;
-  --desk-border: rgba(15, 23, 42, 0.09);
-  --desk-border-active: rgba(29, 29, 31, 0.72);
-  --desk-separator: rgba(15, 23, 42, 0.08);
-  --desk-text-primary: #1d1d1f;
-  --desk-text-secondary: rgba(60, 60, 67, 0.68);
-  --desk-text-on-accent: #ffffff;
-  --desk-accent: #1d1d1f;
-  --desk-accent-soft: rgba(0, 0, 0, 0.07);
-  --desk-danger: #e5484d;
-  --desk-danger-soft: rgba(229, 72, 77, 0.12);
-  --desk-warning: #d97706;
-  --desk-warning-soft: rgba(217, 119, 6, 0.14);
-  --desk-success: #1f9d55;
-  --desk-success-soft: rgba(31, 157, 85, 0.14);
-  --desk-running: #2563eb;
-  --desk-running-soft: rgba(37, 99, 235, 0.14);
-  --desk-code-bg: #f6f8fa;
-  color-scheme: light;
+/*
+ * Tailwind 圆角档位桥接到主题 Token（与桌面端一致）。
+ * 现有 `rounded-*` 无需逐文件替换即可收敛到 4 档。
+ */
+@theme {
+  --radius-xs: var(--desk-radius-xs);
+  --radius-sm: var(--desk-radius-xs);
+  --radius-md: var(--desk-radius-sm);
+  --radius-lg: var(--desk-radius);
+  --radius-xl: var(--desk-radius-lg);
+  --radius-2xl: var(--desk-radius-lg);
+  --radius-3xl: var(--desk-radius-lg);
+  --radius-4xl: var(--desk-radius-lg);
 }
 
-:root[data-mobile-theme='glass-dark'] {
-  --desk-bg-surface: #1f2026;
-  --desk-bg-surface-strong: #1b1c22;
-  --desk-bg-solid: #121318;
-  --desk-bg-card-solid: #1b1c22;
-  --desk-bg-control: #272932;
-  --desk-bg-hover: rgba(255, 255, 255, 0.07);
-  --desk-bg-active: rgba(255, 255, 255, 0.13);
-  --desk-bg-raised: #292b35;
-  --desk-scrim: rgba(0, 0, 0, 0.56);
-  --desk-radius: 14px;
-  --desk-radius-sm: 9px;
-  --desk-border: rgba(255, 255, 255, 0.1);
-  --desk-border-active: rgba(10, 132, 255, 0.9);
-  --desk-separator: rgba(255, 255, 255, 0.08);
-  --desk-text-primary: #f5f5f7;
-  --desk-text-secondary: rgba(235, 235, 245, 0.62);
-  --desk-text-on-accent: #ffffff;
-  --desk-accent: #0a84ff;
-  --desk-accent-soft: rgba(10, 132, 255, 0.2);
-  --desk-danger: #ff453a;
-  --desk-danger-soft: rgba(255, 69, 58, 0.18);
-  --desk-warning: #ffd60a;
-  --desk-warning-soft: rgba(255, 214, 10, 0.16);
-  --desk-success: #30d158;
-  --desk-success-soft: rgba(48, 209, 88, 0.16);
-  --desk-running: #38bdf8;
-  --desk-running-soft: rgba(56, 189, 248, 0.18);
-  --desk-code-bg: #15171e;
-  color-scheme: dark;
+/*
+ * 派生与静态 Token。
+ *
+ * 外观 Token（表面 / 描边 / 文字 / 语义色 / 阴影 / 圆角 / 字体）由 `src/theme.ts`
+ * 在运行时从 `@superagent/shared` 的 `THEME_PRESETS` 写入，与桌面端共享同一真源，
+ * 因此这里不再维护第二份预设副本。
+ */
+:root {
+  --desk-font-size: 14px;
+  --desk-font-scale: 1;
+  --desk-fs-xs: calc(11px * var(--desk-font-scale, 1));
+  --desk-fs-sm: calc(12px * var(--desk-font-scale, 1));
+  --desk-fs-base: calc(13px * var(--desk-font-scale, 1));
+  --desk-fs-md: calc(14px * var(--desk-font-scale, 1));
+  --desk-fs-lg: calc(15px * var(--desk-font-scale, 1));
+  --desk-fs-xl: calc(18px * var(--desk-font-scale, 1));
+  --desk-fs-code: calc(12px * var(--desk-font-scale, 1));
+
+  --desk-lh-tight: 1.25;
+  --desk-lh-base: 1.5;
+  --desk-lh-relaxed: 1.7;
+
+  --desk-fw-regular: 400;
+  --desk-fw-medium: 500;
+  --desk-fw-semibold: 600;
+
+  --desk-space-1: 4px;
+  --desk-space-2: 8px;
+  --desk-space-3: 12px;
+  --desk-space-4: 16px;
+  --desk-space-5: 24px;
+  --desk-space-6: 32px;
+
+  --desk-shadow-none: none;
+  --desk-focus-ring: 0 0 0 3px color-mix(in srgb, var(--desk-accent) 50%, transparent);
+
+  /* 已废弃 Token 的兼容别名（与 shared 的 `THEME_COMPAT_ALIASES` 保持一致）。 */
+  --desk-shadow: var(--desk-shadow-1);
+  --desk-shadow-lifted: var(--desk-shadow-2);
+  --desk-material: none;
+  --desk-shadow-sm: none;
+  --desk-shadow-inset: none;
+  --desk-shadow-inset-sm: none;
+  --desk-surface-convex: initial;
+  --desk-blur: 0px;
+
+  --desk-ease-out: cubic-bezier(0.2, 0.9, 0.2, 1);
+  --desk-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --desk-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --desk-duration-fast: 120ms;
+  --desk-duration-base: 180ms;
+  --desk-duration-slow: 260ms;
 }
 
 * {
@@ -79,10 +83,17 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--desk-bg-solid);
+  background: var(--desk-bg-sunken);
   color: var(--desk-text-primary);
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Roboto", system-ui, sans-serif;
-  font-size: 14px;
+  font-size: var(--desk-font-size);
+  -webkit-font-smoothing: antialiased;
+  accent-color: var(--desk-accent);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--desk-accent) 22%, transparent);
+  color: inherit;
 }
 
 .safe-top {
@@ -93,112 +104,323 @@ body,
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-.m-card {
-  background: var(--desk-bg-card-solid);
-  border: 1px solid var(--desk-border);
-  border-radius: var(--desk-radius);
+/* ------------------------------------------------------------------ */
+/* 组件类（与桌面端 desk-* 同一套规格）                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 必须放在 `@layer components`：未分层的 CSS 优先级高于 Tailwind 的 `@layer utilities`，
+ * 会让 `m-btn h-9` / `m-btn text-[length:var(--desk-fs-sm)]` 这类工具类覆盖静默失效。
+ */
+@layer components {
+  .m-card {
+    background: var(--desk-bg-card-solid);
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius);
+  }
+
+  /* 用户消息气泡：强调色底 + 反色字，与助手消息区分（扁平，无渐变）。 */
+  .m-bubble-user {
+    background: var(--desk-accent);
+    border-color: transparent;
+    color: var(--desk-text-on-accent);
+  }
+
+  /* 分段控件：控件底色 + 紧凑内边距；选中项走 accent-soft 底 + accent 字。 */
+  .m-segmented {
+    display: grid;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--desk-radius-sm);
+    background: var(--desk-bg-control);
+  }
+
+  .m-segmented-item {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: var(--desk-radius-xs);
+    background: transparent;
+    color: var(--desk-text-secondary);
+    font-size: var(--desk-fs-sm);
+    font-weight: var(--desk-fw-medium);
+    cursor: pointer;
+    transition:
+      background-color var(--desk-duration-fast) var(--desk-ease-out),
+      color var(--desk-duration-fast) var(--desk-ease-out);
+  }
+
+  .m-segmented-item[data-active='true'] {
+    background: var(--desk-accent-soft);
+    color: var(--desk-accent);
+  }
+
+  .m-list-row {
+    display: flex;
+    align-items: center;
+    gap: var(--desk-space-2);
+    min-height: 40px;
+    padding: 0 var(--desk-space-3);
+    border-radius: var(--desk-radius-sm);
+    color: var(--desk-text-primary);
+  }
+
+  .m-list-row[data-active='true'] {
+    background: var(--desk-accent-soft);
+    color: var(--desk-accent);
+  }
+
+  .m-divider {
+    height: 1px;
+    border: 0;
+    background: var(--desk-separator);
+  }
+
+  .m-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--desk-space-2);
+    padding: var(--desk-space-5) var(--desk-space-4);
+    color: var(--desk-text-tertiary);
+    font-size: var(--desk-fs-base);
+    text-align: center;
+  }
+
+  .m-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: var(--desk-fs-xs);
+    line-height: 1.3;
+    background: var(--desk-bg-control);
+    color: var(--desk-text-secondary);
+  }
+
+  .m-chip-accent {
+    background: var(--desk-accent-soft);
+    color: var(--desk-accent);
+  }
+
+  .m-chip-success {
+    background: var(--desk-success-soft);
+    color: var(--desk-success);
+  }
+
+  .m-chip-warning {
+    background: var(--desk-warning-soft);
+    color: var(--desk-warning);
+  }
+
+  .m-chip-danger {
+    background: var(--desk-danger-soft);
+    color: var(--desk-danger);
+  }
+
+  /* 「运行中」统一走 `--desk-info`，不再单独维护 `--desk-running`。 */
+  .m-chip-running {
+    background: var(--desk-info-soft);
+    color: var(--desk-info);
+  }
+
+  .m-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 12px;
+    border-radius: var(--desk-radius-sm);
+    border: 1px solid var(--desk-border);
+    background: var(--desk-bg-control);
+    color: var(--desk-text-primary);
+    font-size: var(--desk-fs-base);
+    font-weight: var(--desk-fw-medium);
+    cursor: pointer;
+    transition:
+      background-color var(--desk-duration-fast) var(--desk-ease-out),
+      border-color var(--desk-duration-fast) var(--desk-ease-out),
+      opacity var(--desk-duration-fast) var(--desk-ease-out);
+  }
+
+  .m-btn:active {
+    background: var(--desk-bg-active);
+  }
+
+  .m-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .m-btn-primary {
+    background: var(--desk-accent);
+    color: var(--desk-text-on-accent);
+    border-color: transparent;
+  }
+
+  .m-btn-primary:active {
+    background: var(--desk-accent);
+    opacity: 0.88;
+  }
+
+  /* 危险按钮：soft 底 + 语义深字，不带彩色描边（与桌面端一致）。 */
+  .m-btn-danger {
+    background: var(--desk-danger-soft);
+    color: var(--desk-danger);
+    border-color: transparent;
+  }
+
+  .m-btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--desk-text-secondary);
+  }
+
+  .m-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--desk-radius-xs);
+    background: transparent;
+    color: var(--desk-text-secondary);
+    cursor: pointer;
+  }
+
+  .m-popover {
+    background: var(--desk-bg-overlay);
+    border: 1px solid var(--desk-border);
+    border-radius: var(--desk-radius-lg);
+    box-shadow: var(--desk-shadow-1);
+    color: var(--desk-text-primary);
+  }
+
+  /* 通知条：内联在输入区 / 弹窗 / 卡片里的提示块（只管表面，尺寸仍走工具类）。 */
+  .m-notice {
+    border-radius: var(--desk-radius);
+    background: var(--desk-bg-control);
+    color: var(--desk-text-secondary);
+  }
+
+  .m-notice-danger {
+    background: var(--desk-danger-soft);
+    color: var(--desk-danger);
+  }
+
+  /* 代码 / 原文预览块：代码底 + 次要字（等宽与字号仍走工具类）。 */
+  .m-code {
+    border-radius: var(--desk-radius);
+    background: var(--desk-code-bg);
+    color: var(--desk-text-secondary);
+  }
+
+  /* 单选 / 多选选项块：控件底 + 1px 分隔描边；选中态统一 accent-soft 底 + accent 描边与字。 */
+  .m-option {
+    border: 1px solid var(--desk-separator);
+    border-radius: var(--desk-radius);
+    background: var(--desk-bg-control);
+    color: var(--desk-text-primary);
+  }
+
+  .m-option[data-active='true'] {
+    border-color: var(--desk-accent);
+    background: var(--desk-accent-soft);
+    color: var(--desk-accent);
+  }
+
+  /* 校验失败等异常态优先于选中态（与原先的内联优先级一致）。 */
+  .m-option[data-danger='true'] {
+    border-color: var(--desk-danger);
+  }
+
+  /* 选项前的单选圆点：未选中 1.5px 次要描边，选中 2px 强调描边 + 强调色内点。 */
+  .m-option-dot {
+    border: 1.5px solid var(--desk-text-secondary);
+    border-radius: 999px;
+  }
+
+  .m-option-dot[data-active='true'] {
+    border-width: 2px;
+    border-color: var(--desk-accent);
+  }
+
+  .m-option-dot-fill {
+    border-radius: 999px;
+    background: var(--desk-accent);
+  }
+
+  /* 选项前的多选方框：未选中 1.5px 次要描边，选中强调底 + 强调描边 + 反色勾号。 */
+  .m-option-check {
+    border: 1.5px solid var(--desk-text-secondary);
+    border-radius: var(--desk-radius-xs);
+    background: transparent;
+    color: var(--desk-text-on-accent);
+  }
+
+  .m-option-check[data-active='true'] {
+    border-color: var(--desk-accent);
+    background: var(--desk-accent);
+  }
+
+  /* 底部导航栏：页面底 + 顶部分隔线。 */
+  .m-tabbar {
+    background: var(--desk-bg-surface);
+    border-top: 1px solid var(--desk-separator);
+  }
+
+  /* 底部导航项：透明底 + 次要字；选中态统一 accent-soft 底 + accent 字。 */
+  .m-tabbar-item {
+    border: 0;
+    background: transparent;
+    color: var(--desk-text-secondary);
+    font-weight: var(--desk-fw-regular);
+  }
+
+  .m-tabbar-item[data-active='true'] {
+    background: var(--desk-accent-soft);
+    color: var(--desk-accent);
+    font-weight: var(--desk-fw-semibold);
+  }
+
+  .m-field {
+    width: 100%;
+    border-radius: var(--desk-radius-sm);
+    border: 1px solid var(--desk-border);
+    background: var(--desk-bg-field-solid);
+    color: var(--desk-text-primary);
+    padding: 8px 10px;
+    font-size: var(--desk-fs-base);
+    outline: none;
+    transition: border-color var(--desk-duration-fast) var(--desk-ease-out);
+  }
+
+  .m-field:focus {
+    border-color: var(--desk-border-active);
+  }
+
+  /* 原生控件统一外观：勾选/单选跟随强调色，下拉沿用系统箭头（不额外绘制渐变三角）。 */
+  input[type='checkbox'],
+  input[type='radio'] {
+    accent-color: var(--desk-accent);
+  }
 }
 
-.m-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 1.3;
-  background: var(--desk-bg-control);
-  color: var(--desk-text-secondary);
-}
+/* ------------------------------------------------------------------ */
+/* Mobile Markdown & highlight.js                                      */
+/* ------------------------------------------------------------------ */
 
-.m-chip-accent {
-  background: var(--desk-accent-soft);
-  color: var(--desk-accent);
-}
-
-.m-chip-success {
-  background: var(--desk-success-soft);
-  color: var(--desk-success);
-}
-
-.m-chip-warning {
-  background: var(--desk-warning-soft);
-  color: var(--desk-warning);
-}
-
-.m-chip-danger {
-  background: var(--desk-danger-soft);
-  color: var(--desk-danger);
-}
-
-.m-chip-running {
-  background: var(--desk-running-soft);
-  color: var(--desk-running);
-}
-
-.m-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border-radius: var(--desk-radius-sm);
-  border: 1px solid var(--desk-border);
-  background: var(--desk-bg-control);
-  color: var(--desk-text-primary);
-  font-size: 13px;
-  font-weight: 500;
-  padding: 7px 12px;
-  cursor: pointer;
-}
-
-.m-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.m-btn-primary {
-  background: var(--desk-accent);
-  color: var(--desk-text-on-accent);
-  border-color: transparent;
-}
-
-.m-btn-danger {
-  background: var(--desk-danger-soft);
-  color: var(--desk-danger);
-  border-color: var(--desk-danger);
-}
-
-.m-field {
-  width: 100%;
-  border-radius: var(--desk-radius-sm);
-  border: 1px solid var(--desk-border);
-  background: var(--desk-bg-control);
-  color: var(--desk-text-primary);
-  padding: 8px 10px;
-  font-size: 13px;
-  outline: none;
-}
-
-.m-field:focus {
-  border-color: var(--desk-border-active);
-}
-
-/* 选项前的多选方框：未选中 1.5px 次要描边，选中强调底 + 强调描边 + 反色勾号。 */
-.m-option-check {
-  border: 1.5px solid var(--desk-text-secondary);
-  border-radius: var(--desk-radius-xs, 4px);
-  background: transparent;
-  color: var(--desk-text-on-accent);
-}
-
-.m-option-check[data-active='true'] {
-  border-color: var(--desk-accent);
-  background: var(--desk-accent);
-}
-
-/* Mobile Markdown & highlight.js */
 .mobile-md {
-  line-height: 1.55;
+  line-height: var(--desk-lh-base);
   word-break: break-word;
 }
 .mobile-md p {
@@ -213,11 +435,11 @@ body,
 .mobile-md pre {
   margin: 0.55em 0;
   padding: 10px 12px;
-  border-radius: 10px;
+  border-radius: var(--desk-radius-sm);
   background: var(--desk-code-bg);
   border: 1px solid var(--desk-border);
   overflow-x: auto;
-  font-size: 12px;
+  font-size: var(--desk-fs-code);
   line-height: 1.45;
 }
 .mobile-md code {
@@ -226,7 +448,7 @@ body,
 }
 .mobile-md :not(pre) > code {
   padding: 1px 5px;
-  border-radius: 5px;
+  border-radius: var(--desk-radius-xs);
   background: var(--desk-bg-control);
 }
 .mobile-md ul,
@@ -237,15 +459,15 @@ body,
 .mobile-md blockquote {
   margin: 0.5em 0;
   padding: 4px 10px;
-  border-left: 3px solid var(--desk-accent);
+  border-left: 3px solid var(--desk-border-strong);
   background: var(--desk-bg-hover);
-  border-radius: 0 6px 6px 0;
+  border-radius: 0 var(--desk-radius-xs) var(--desk-radius-xs) 0;
 }
 .mobile-md table {
   border-collapse: collapse;
   width: 100%;
   margin: 0.5em 0;
-  font-size: 12px;
+  font-size: var(--desk-fs-sm);
   display: block;
   overflow-x: auto;
 }
@@ -255,44 +477,74 @@ body,
   padding: 5px 8px;
 }
 .mobile-md a {
-  color: var(--desk-accent);
+  color: var(--desk-info);
   text-decoration: underline;
+}
+
+/* 与桌面端同一套低饱和「素雅」代码配色。 */
+.mobile-md .hljs {
+  color: var(--desk-text-primary);
+  background: transparent;
+}
+.mobile-md .hljs-comment,
+.mobile-md .hljs-quote {
+  color: var(--desk-text-tertiary);
+  font-style: italic;
 }
 .mobile-md .hljs-keyword,
 .mobile-md .hljs-selector-tag {
-  color: #cf222e;
-}
-:root[data-mobile-theme='glass-dark'] .mobile-md .hljs-keyword,
-:root[data-mobile-theme='glass-dark'] .mobile-md .hljs-selector-tag {
-  color: #ff7b72;
+  color: #a64d5e;
 }
 .mobile-md .hljs-string,
 .mobile-md .hljs-attr {
-  color: #0a3069;
-}
-:root[data-mobile-theme='glass-dark'] .mobile-md .hljs-string,
-:root[data-mobile-theme='glass-dark'] .mobile-md .hljs-attr {
-  color: #a5d6ff;
-}
-.mobile-md .hljs-comment {
-  color: #6e7781;
+  color: #3d7a5a;
 }
 .mobile-md .hljs-number,
 .mobile-md .hljs-literal {
-  color: #0550ae;
-}
-:root[data-mobile-theme='glass-dark'] .mobile-md .hljs-number,
-:root[data-mobile-theme='glass-dark'] .mobile-md .hljs-literal {
-  color: #79c0ff;
+  color: #4a6fa5;
 }
 .mobile-md .hljs-title,
 .mobile-md .hljs-function {
-  color: #8250df;
+  color: #6b5ca5;
 }
-:root[data-mobile-theme='glass-dark'] .mobile-md .hljs-title,
-:root[data-mobile-theme='glass-dark'] .mobile-md .hljs-function {
-  color: #d2a8ff;
+.mobile-md .hljs-type,
+.mobile-md .hljs-built_in,
+.mobile-md .hljs-name,
+.mobile-md .hljs-tag {
+  color: #8a6a3d;
 }
+.mobile-md .hljs-addition {
+  color: var(--desk-success);
+  background-color: var(--desk-success-soft);
+}
+.mobile-md .hljs-deletion {
+  color: var(--desk-danger);
+  background-color: var(--desk-danger-soft);
+}
+
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-keyword,
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-selector-tag {
+  color: #d98b96;
+}
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-string,
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-attr {
+  color: #86c7a4;
+}
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-number,
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-literal {
+  color: #8fb0e8;
+}
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-title,
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-function {
+  color: #b3a6e0;
+}
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-type,
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-built_in,
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-name,
+:root[data-desk-theme='flat-dark'] .mobile-md .hljs-tag {
+  color: #d9b981;
+}
+
 .mobile-md .katex-display {
   overflow-x: auto;
   overflow-y: hidden;
@@ -305,4 +557,15 @@ body,
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

@@ -171,7 +171,6 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
   const isExpandedWindow = phase !== 'peek'
   const { layout } = dockState
   const earLeft = isExpandedWindow ? layout.peekOffsetX : 0
-  const isLight = theme.presetId === 'glass-light'
 
   const activeItems = state?.active ?? []
   const historyItems = state?.history ?? []
@@ -287,7 +286,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
     return (
       <div
         key={item.id}
-        className="relative overflow-hidden rounded-[8px]"
+        className="relative overflow-hidden rounded-[var(--desk-radius-sm)]"
         style={{
           background: 'var(--desk-bg-card-solid)',
           border: '1px solid var(--desk-border)',
@@ -323,7 +322,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
               )}
               {item.trustLevel === 'untrusted-trigger' && (
                 <span
-                  className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded-[5px] shrink-0"
+                  className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded-[var(--desk-radius-xs)] shrink-0"
                   style={{
                     background: 'var(--desk-warning-soft)',
                     color: 'var(--desk-warning)',
@@ -348,7 +347,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                   aria-label={l('关闭通知', 'Dismiss notification')}
                   title={l('关闭通知', 'Dismiss notification')}
                   onClick={() => void rpc.invoke('notifications.dismiss', item.id)}
-                  className="desk-pressable w-[20px] h-[20px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                  className="desk-icon-btn desk-icon-btn-xs desk-pressable"
                   style={{ color: 'var(--desk-text-secondary)' }}
                 >
                   <X size={12} />
@@ -397,7 +396,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                       type="button"
                       title={tooltip}
                       onClick={() => void handleAction(item, act)}
-                      className="desk-pressable inline-flex items-center gap-1 px-2 h-[22px] rounded-[6px] text-[11px] font-medium cursor-pointer"
+                      className="desk-pressable inline-flex items-center gap-1 px-2 h-[22px] rounded-[var(--desk-radius-xs)] text-[11px] font-medium cursor-pointer"
                       style={{
                         background: isCopied ? 'var(--desk-success-soft)' : levelSoftBg(item.level),
                         color: isCopied ? 'var(--desk-success)' : color,
@@ -425,7 +424,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                   onClick={() =>
                     setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
                   }
-                  className="desk-pressable text-[11px] font-medium cursor-pointer px-1 rounded-[4px]"
+                  className="desk-pressable text-[11px] font-medium cursor-pointer px-1 rounded-[var(--desk-radius-xs)]"
                   style={{ color: 'var(--desk-accent)' }}
                 >
                   {isExpanded ? l('收起', 'Collapse') : l('展开全文', 'Show more')}
@@ -482,20 +481,15 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
           onMouseEnter={() => void rpc.invoke('edgeDock.pointerEnter', dockState.pluginId)}
           onMouseLeave={() => void rpc.invoke('edgeDock.pointerLeave', dockState.pluginId)}
           onClick={() => void rpc.invoke('notifications.setFolded', false)}
-          className="fixed top-0 flex items-center justify-center gap-1.5 px-2.5 border-0 cursor-pointer outline-none"
+          className="fixed top-0 flex items-center justify-center gap-1.5 px-2.5 border-0 cursor-pointer outline-none desk-popover"
           style={{
             left: earLeft,
             width: layout.peekWidth,
             height: layout.peekHeight,
-            borderRadius: '0 0 10px 10px',
-            background: 'var(--desk-bg-surface-strong)',
+            borderRadius: '0 0 var(--desk-radius-sm) var(--desk-radius-sm)',
             borderLeft: '1px solid var(--desk-border)',
             borderRight: '1px solid var(--desk-border)',
             borderBottom: '1px solid var(--desk-border)',
-            boxShadow: isLight
-              ? '0 4px 12px rgba(15, 23, 42, 0.12)'
-              : '0 4px 14px rgba(0, 0, 0, 0.4)',
-            color: 'var(--desk-text-primary)',
             pointerEvents: 'auto',
             zIndex: 20,
           }}
@@ -514,20 +508,15 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
       <div
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
-        className="fixed top-0 flex flex-col overflow-hidden"
+        className="fixed top-0 flex flex-col overflow-hidden desk-popover"
         style={{
           left: layout.panelOffsetX,
           width: layout.panelWidth,
           height: layout.panelHeight,
-          borderRadius: '0 0 var(--desk-radius) var(--desk-radius)',
-          background: 'var(--desk-bg-surface-strong)',
+          borderRadius: '0 0 var(--desk-radius-lg) var(--desk-radius-lg)',
           borderLeft: '1px solid var(--desk-border)',
           borderRight: '1px solid var(--desk-border)',
           borderBottom: '1px solid var(--desk-border)',
-          boxShadow: isLight
-            ? '0 10px 28px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.06)'
-            : '0 14px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.24)',
-          color: 'var(--desk-text-primary)',
           transform: isDrawerVisible
             ? 'translate3d(0, 0, 0)'
             : 'translate3d(0, calc(-100% - 16px), 0)',
@@ -535,8 +524,8 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
           pointerEvents: isDrawerVisible ? 'auto' : 'none',
           visibility: phase === 'peek' ? 'hidden' : 'visible',
           transition: isDrawerVisible
-            ? 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease'
-            : 'transform 180ms cubic-bezier(0.4, 0, 1, 1), opacity 140ms ease',
+            ? 'transform var(--desk-duration-base) var(--desk-ease-out), opacity var(--desk-duration-fast) var(--desk-ease-out)'
+            : 'transform var(--desk-duration-base) var(--desk-ease-in), opacity var(--desk-duration-fast) var(--desk-ease-in)',
           zIndex: 10,
         }}
       >
@@ -567,7 +556,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                   title={l('查看历史通知', 'View notification history')}
                   aria-label={l('查看历史通知', 'View notification history')}
                   onClick={() => void rpc.invoke('notifications.openHistory')}
-                  className="desk-pressable w-[20px] h-[20px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                  className="desk-icon-btn desk-icon-btn-xs desk-pressable"
                   style={{ color: 'var(--desk-text-secondary)' }}
                 >
                   <History size={12} />
@@ -585,7 +574,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                       : l('收起', 'Close')
                   }
                   onClick={handleFoldOrClose}
-                  className="desk-pressable w-[20px] h-[20px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                  className="desk-icon-btn desk-icon-btn-xs desk-pressable"
                   style={{ color: 'var(--desk-text-secondary)' }}
                 >
                   <ChevronUp size={13} />
@@ -606,7 +595,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => void rpc.invoke('notifications.setFolded', false)}
-                  className="desk-pressable px-2 h-[22px] rounded-[5px] text-[11.5px] font-medium cursor-pointer"
+                  className="desk-pressable px-2 h-[22px] rounded-[var(--desk-radius-xs)] text-[11.5px] font-medium cursor-pointer"
                   style={{
                     background: !historyOpen ? 'var(--desk-accent-soft)' : 'transparent',
                     color: !historyOpen ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
@@ -617,7 +606,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => void rpc.invoke('notifications.openHistory')}
-                  className="desk-pressable px-2 h-[22px] rounded-[5px] text-[11.5px] font-medium cursor-pointer"
+                  className="desk-pressable px-2 h-[22px] rounded-[var(--desk-radius-xs)] text-[11.5px] font-medium cursor-pointer"
                   style={{
                     background: historyOpen ? 'var(--desk-accent-soft)' : 'transparent',
                     color: historyOpen ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
@@ -633,7 +622,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                     <button
                       type="button"
                       onClick={() => void rpc.invoke('notifications.clearHistory')}
-                      className="desk-pressable inline-flex items-center gap-1 px-1.5 h-[22px] rounded-[5px] text-[11px] cursor-pointer"
+                      className="desk-pressable inline-flex items-center gap-1 px-1.5 h-[22px] rounded-[var(--desk-radius-xs)] text-[11px] cursor-pointer"
                       style={{ color: 'var(--desk-text-secondary)' }}
                     >
                       <Trash2 size={11} />
@@ -647,7 +636,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                       onClick={() =>
                         void rpc.invoke('notifications.dismissAll', { includePersistent: true })
                       }
-                      className="desk-pressable px-1.5 h-[22px] rounded-[5px] text-[11px] cursor-pointer"
+                      className="desk-pressable px-1.5 h-[22px] rounded-[var(--desk-radius-xs)] text-[11px] cursor-pointer"
                       style={{ color: 'var(--desk-text-secondary)' }}
                     >
                       {l('全部关闭', 'Dismiss all')}
@@ -667,7 +656,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
                       : l('收起', 'Close')
                   }
                   onClick={handleFoldOrClose}
-                  className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                  className="desk-icon-btn desk-icon-btn-sm desk-pressable"
                   style={{ color: 'var(--desk-text-secondary)' }}
                 >
                   <ChevronUp size={13} />

@@ -30,7 +30,7 @@ export const TIER2_DEMO_SOURCE_TSX = `import React, { useEffect, useState } from
 import { ShieldCheck, Activity, ZapOff } from 'lucide-react';
 
 export default function Tier2MonitorWidget({ props, sdk }: { props: Record<string, any>; sdk: any }) {
-  const accent = props.accentColor || '#a78bfa';
+  const accent = props.accentColor || 'var(--desk-accent)';
   const refreshMs = Math.max(250, Number(props.refreshMs || 1000));
   const [ticks, setTicks] = useState(0);
   const [workerBeat, setWorkerBeat] = useState<number>(0);
@@ -65,18 +65,17 @@ export default function Tier2MonitorWidget({ props, sdk }: { props: Record<strin
         <span style={{
           fontSize: 10, fontWeight: 700, padding: '3px 8px', borderRadius: 99,
           background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)',
-          boxShadow: 'var(--desk-shadow-sm, none)',
         }}>独立进程</span>
       </div>
 
       <div style={{
         display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8,
       }}>
-        <div style={{ border: '1px solid var(--desk-border)', borderRadius: 'var(--desk-radius-sm)', padding: 10, background: 'var(--desk-bg-control)', boxShadow: 'var(--desk-shadow-inset-sm, none)' }}>
+        <div style={{ border: '1px solid var(--desk-border)', borderRadius: 'var(--desk-radius-sm)', padding: 10, background: 'var(--desk-bg-control)' }}>
           <div style={{ fontSize: 10, color: 'var(--desk-text-secondary)' }}>渲染进程心跳</div>
           <div style={{ fontSize: 22, fontWeight: 700, fontVariantNumeric: 'tabular-nums', marginTop: 2 }}>{ticks}</div>
         </div>
-        <div style={{ border: '1px solid var(--desk-border)', borderRadius: 'var(--desk-radius-sm)', padding: 10, background: 'var(--desk-bg-control)', boxShadow: 'var(--desk-shadow-inset-sm, none)' }}>
+        <div style={{ border: '1px solid var(--desk-border)', borderRadius: 'var(--desk-radius-sm)', padding: 10, background: 'var(--desk-bg-control)' }}>
           <div style={{ fontSize: 10, color: 'var(--desk-text-secondary)' }}>Worker 子进程</div>
           <div style={{ fontSize: 22, fontWeight: 700, fontVariantNumeric: 'tabular-nums', marginTop: 2 }}>{workerBeat}</div>
         </div>
@@ -92,7 +91,6 @@ export default function Tier2MonitorWidget({ props, sdk }: { props: Record<strin
         style={{
           marginTop: 'auto', border: '1px solid transparent',
           background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)',
-          boxShadow: 'var(--desk-shadow-sm, none)',
           borderRadius: 'var(--desk-radius-sm)', padding: '8px 12px', cursor: 'pointer',
           display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, fontWeight: 600,
         }}

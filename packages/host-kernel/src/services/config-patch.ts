@@ -9,6 +9,7 @@ import {
   DEFAULT_MONITORS_CONFIG,
   DEFAULT_REMOTE_BRIDGE_CONFIG,
   DEFAULT_SCENE_GRAPH,
+  SCENE_VERSION,
   SceneGraphSchema,
   isValidPluginId,
   normalizeAppearanceConfig,
@@ -36,7 +37,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
   winDTakeover: true,
   taskbarMode: 'immersive',
   plugins: {
-    'plugin-wallpaper': { enabled: true, config: { style: 'neumorph', showGridLines: false } },
+    'plugin-wallpaper': { enabled: true, config: { style: 'flat', showGridLines: false } },
     'plugin-statusbar': { enabled: true },
     'plugin-launcher': { enabled: true },
     'plugin-window-manager': { enabled: true },
@@ -517,15 +518,46 @@ export class ConfigPatchService extends Service {
     })
   }
 
-  async loadScene(): Promise<SceneGraph> {
+  /**
+   * 场景迁移是单向的（`SCENE_VERSION` 只升不降）：`loadScene()` 在内存里完成迁移后，
+   * 下一次 `saveScene()` 就会把迁移结果写回磁盘，旧版本文件随之不可恢复。
+   * 因此首次读入「旧版本 / 校验失败」的场景时，先把磁盘原文留一份备份，供人工回滚
+   * （docs/18-界面视觉统一与扁平化改造方案.md §7）。
+   */
+  private async backupSceneOnce(suffix: string, raw: string): Promise<void> {
+    const backupPath = path.join(this.userdataDir, `layout.scene.${suffix}.bak.json`)
     try {
-      const raw = await fsp.readFile(this.scenePath, 'utf8')
-      const parsed = JSON.parse(raw)
-      const checked = SceneGraphSchema.safeParse(parsed)
-      if (checked.success) return checked.data
+      if (fs.existsSync(backupPath)) return
+      await writeAtomic(backupPath, raw)
     } catch {
-      // 兜底回退到默认配置
+      // 备份失败不应阻塞启动
     }
+  }
+
+  async loadScene(): Promise<SceneGraph> {
+    let raw: string
+    let parsed: unknown
+    try {
+      raw = await fsp.readFile(this.scenePath, 'utf8')
+      parsed = JSON.parse(raw)
+    } catch {
+      // 读取或解析失败：兜底回退到默认配置
+      return structuredClone(DEFAULT_SCENE_GRAPH)
+    }
+
+    const version = isPlainObject(parsed) && typeof parsed.version === 'number' ? parsed.version : 1
+    let backedUp = false
+    if (version < SCENE_VERSION) {
+      await this.backupSceneOnce(`v${version}`, raw)
+      backedUp = true
+    }
+
+    const checked = SceneGraphSchema.safeParse(parsed)
+    if (checked.success) return checked.data
+
+    // 校验失败会回退到默认场景并可能在后续保存时覆盖用户文件，同样先留一份原文备份
+    // （已经按旧版本号备份过就不再重复留底）。
+    if (!backedUp) await this.backupSceneOnce('invalid', raw)
     return structuredClone(DEFAULT_SCENE_GRAPH)
   }
 

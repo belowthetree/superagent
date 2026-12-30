@@ -32,7 +32,19 @@ import {
 
 export type SidebarGroupMode = 'workspace' | 'status' | 'timeline'
 
-const WORKSPACE_COLORS = ['#0a84ff', '#30d158', '#ff9f0a', '#bf5af2', '#ff453a', '#64d2ff']
+/**
+ * 工作区标识色：只从语义 token + 中性灰中取色，不引入 macOS 系统色。
+ * `value` 会持久化进 `workspace.color`（旧工作区可能仍是 hex，渲染无碍），
+ * `zh` / `en` 供颜色选择器的无障碍名称使用——不能把 `var(--desk-*)` 直接朗读给用户。
+ */
+const WORKSPACE_COLORS: Array<{ value: string; zh: string; en: string }> = [
+  { value: 'var(--desk-info)', zh: '蓝', en: 'Blue' },
+  { value: 'var(--desk-success)', zh: '绿', en: 'Green' },
+  { value: 'var(--desk-warning)', zh: '橙', en: 'Orange' },
+  { value: 'var(--desk-danger)', zh: '红', en: 'Red' },
+  { value: 'var(--desk-text-secondary)', zh: '深灰', en: 'Dark gray' },
+  { value: 'var(--desk-text-tertiary)', zh: '浅灰', en: 'Light gray' },
+]
 const MAX_VISIBLE_PER_GROUP = 5
 
 export interface WorkspaceSidebarProps {
@@ -168,7 +180,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   const prevActiveSessionIdRef = useRef<string | null>(activeSessionId)
   const [newWsName, setNewWsName] = useState('')
   const [newWsPath, setNewWsPath] = useState('')
-  const [newWsColor, setNewWsColor] = useState(WORKSPACE_COLORS[0])
+  const [newWsColor, setNewWsColor] = useState(WORKSPACE_COLORS[0].value)
   const [editingWsId, setEditingWsId] = useState<string | null>(null)
   const [editingWsName, setEditingWsName] = useState('')
   const resizeRef = useRef<{ startX: number; startW: number } | null>(null)
@@ -521,7 +533,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       return
     }
     const name = deriveWorkspaceNameFromPath(trimmedDir) || l('新工作区', 'New Workspace')
-    const color = WORKSPACE_COLORS[workspaces.length % WORKSPACE_COLORS.length]
+    const color = WORKSPACE_COLORS[workspaces.length % WORKSPACE_COLORS.length].value
     try {
       const created = await onCreateWorkspace({ name, rootPath: trimmedDir, color })
       if (created?.id) {
@@ -801,8 +813,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         {moveMenuSessionId === ses.id && ses.sessionKind !== 'router' && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="absolute right-1 top-full mt-1 w-44 rounded-lg p-1 flex flex-col gap-0.5 desk-surface-solid"
-            style={{ zIndex: 80, boxShadow: '0 10px 28px rgba(0,0,0,0.35)' }}
+            className="absolute right-1 top-full mt-1 w-44 rounded-lg p-1 flex flex-col gap-0.5 desk-popover"
+            style={{ zIndex: 80 }}
           >
             <div className="px-2 py-0.5 text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
               {l('移动到工作区', 'Move to workspace')}
@@ -1082,8 +1094,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                   {wsMenuId === ws.id && (
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="absolute right-1 top-6 w-40 rounded-lg p-1 flex flex-col gap-0.5 desk-surface-solid"
-                      style={{ zIndex: 80, boxShadow: '0 10px 28px rgba(0,0,0,0.35)' }}
+                      className="absolute right-1 top-6 w-40 rounded-lg p-1 flex flex-col gap-0.5 desk-popover"
+                      style={{ zIndex: 80 }}
                     >
                       <button
                         onClick={() => {
@@ -1396,16 +1408,18 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
               <div className="flex items-center gap-1">
                 {WORKSPACE_COLORS.map((c) => (
                   <button
-                    key={c}
+                    key={c.value}
                     type="button"
-                    onClick={() => setNewWsColor(c)}
+                    onClick={() => setNewWsColor(c.value)}
                     className="w-3.5 h-3.5 rounded-full cursor-pointer"
                     style={{
-                      background: c,
-                      outline: newWsColor === c ? '2px solid var(--desk-text-primary)' : 'none',
+                      background: c.value,
+                      outline: newWsColor === c.value ? '2px solid var(--desk-text-primary)' : 'none',
                       outlineOffset: 1,
                     }}
-                    aria-label={l('选择颜色 {color}', 'Select color {color}', { color: c })}
+                    aria-label={l('选择颜色 {color}', 'Select color {color}', {
+                      color: l(c.zh, c.en),
+                    })}
                   />
                 ))}
               </div>

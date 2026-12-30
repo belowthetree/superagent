@@ -38,7 +38,7 @@ export const MobileMarkdown: React.FC<MobileMarkdownProps> = React.memo(
   ({ content, className }) => {
     const processed = useMemo(() => preprocessMarkdown(content || ''), [content])
     return (
-      <div className={`mobile-md text-[13.5px] ${className ?? ''}`}>
+      <div className={`mobile-md text-[length:var(--desk-fs-base)] ${className ?? ''}`}>
         <ReactMarkdown
           remarkPlugins={REMARK_PLUGINS}
           rehypePlugins={REHYPE_PLUGINS}

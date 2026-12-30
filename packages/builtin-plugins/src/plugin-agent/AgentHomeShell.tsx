@@ -104,7 +104,9 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
               : isRight
                 ? `translate3d(-${viewerW}px, 0, 0)`
                 : `translate3d(${viewerW}px, 0, 0)`,
-            transition: reducedMotion ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+            transition: reducedMotion
+              ? 'none'
+              : 'transform var(--desk-duration-slow) var(--desk-ease-out)',
             pointerEvents: isRouterViewer ? 'auto' : 'none',
             zIndex: isRouterViewer ? 2 : 0,
           }}
@@ -137,15 +139,12 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
               ? `translate3d(${viewerW}px, 0, 0)`
               : `translate3d(-${viewerW}px, 0, 0)`
             : `translate3d(${slideOffsetX}px, 0, 0)`,
-          transition: reducedMotion ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+          transition: reducedMotion
+            ? 'none'
+            : 'transform var(--desk-duration-slow) var(--desk-ease-out)',
           background: 'var(--desk-bg-solid)',
           borderRight: isRight ? '1px solid var(--desk-border)' : undefined,
           borderLeft: !isRight ? '1px solid var(--desk-border)' : undefined,
-          boxShadow: isPeek || isRouterViewer
-            ? isRight
-              ? '10px 0 32px rgba(15, 23, 42, 0.12)'
-              : '-10px 0 32px rgba(15, 23, 42, 0.12)'
-            : undefined,
           zIndex: isRouterViewer ? 3 : 1,
         }}
       >
@@ -154,7 +153,9 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           style={{
             pointerEvents: isPeek || isRouterViewer ? 'none' : 'auto',
             opacity: isPeek || isRouterViewer ? 0.35 : 1,
-            transition: reducedMotion ? 'none' : 'opacity 180ms ease',
+            transition: reducedMotion
+              ? 'none'
+              : 'opacity var(--desk-duration-base) var(--desk-ease-out)',
           }}
         >
           <AgentPanel
@@ -189,7 +190,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
           >
             <div
               className={`${isCompactPeek ? 'w-7 h-7' : 'w-8 h-8'} rounded-xl flex items-center justify-center`}
-              style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#10b981' }}
+              style={{ background: 'var(--desk-success-soft)', color: 'var(--desk-success)' }}
             >
               <Bot size={isCompactPeek ? 13 : 15} />
             </div>
@@ -226,7 +227,7 @@ export const AgentHomeShell: React.FC<AgentHomeShellProps> = ({
             <div className="flex flex-col items-center gap-2">
               <div
                 className={`${isCompactPeek ? 'w-7 h-7' : 'w-8 h-8'} rounded-xl flex items-center justify-center`}
-                style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#10b981' }}
+                style={{ background: 'var(--desk-success-soft)', color: 'var(--desk-success)' }}
               >
                 {agentStatus.runningCount > 0 ? (
                   <Loader2 size={isCompactPeek ? 13 : 15} className="animate-spin" />

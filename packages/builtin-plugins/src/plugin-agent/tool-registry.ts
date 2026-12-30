@@ -680,13 +680,13 @@ export function registerBuiltinDesktopTools(
     name: 'desktop.set_theme',
     source: 'builtin',
     risk: 'mutate',
-    description: '切换桌面主题 Preset（neumorph-light / neumorph-dark / glass-dark / glass-light）或微调语义化主题 Token',
+    description: '切换桌面主题 Preset（flat-light / flat-dark）或微调语义化主题 Token',
     inputSchema: {
       type: 'object',
       properties: {
         presetId: {
           type: 'string',
-          enum: ['neumorph-light', 'neumorph-dark', 'glass-dark', 'glass-light'],
+          enum: ['flat-light', 'flat-dark'],
         },
         tokens: { type: 'object' },
       },

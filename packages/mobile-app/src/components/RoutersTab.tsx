@@ -21,21 +21,21 @@ export const RoutersTab: React.FC<RoutersTabProps> = ({
         className="px-3 pt-3 pb-2.5 shrink-0 safe-top"
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
-        <div className="font-semibold text-[16px]">路由 Agent</div>
-        <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+        <div className="font-semibold text-[length:var(--desk-fs-lg)]">路由 Agent</div>
+        <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
           管理主路由会话、后台触发会话、进度与钩子
         </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-2.5">
         {!connected && routers.length === 0 && (
-          <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
             尚未连接电脑主机。
           </div>
         )}
 
         {connected && routers.length === 0 && (
-          <div className="m-card p-6 text-center text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
             暂无路由或当前设备无 router.read 权限。
           </div>
         )}
@@ -47,11 +47,11 @@ export const RoutersTab: React.FC<RoutersTabProps> = ({
               key={s.id}
               type="button"
               onClick={() => onSelectRouter(s.id)}
-              className="m-card p-3 flex flex-col gap-2 text-left active:opacity-85"
+              className="m-card p-3 flex flex-col gap-2 text-left active:bg-[var(--desk-bg-active)]!"
             >
               <div className="flex items-center gap-2">
                 <Route size={15} style={{ color: 'var(--desk-accent)' }} />
-                <span className="font-semibold text-[14px] flex-1 truncate">{s.name}</span>
+                <span className="font-semibold text-[length:var(--desk-fs-md)] flex-1 truncate">{s.name}</span>
                 <span className={`m-chip ${s.enabled ? 'm-chip-success' : ''}`}>
                   {s.enabled ? '启用' : '停用'}
                 </span>
@@ -60,7 +60,7 @@ export const RoutersTab: React.FC<RoutersTabProps> = ({
               </div>
 
               {s.description && (
-                <div className="text-[12px] line-clamp-2" style={{ color: 'var(--desk-text-secondary)' }}>
+                <div className="text-[length:var(--desk-fs-sm)] line-clamp-2" style={{ color: 'var(--desk-text-secondary)' }}>
                   {s.description}
                 </div>
               )}

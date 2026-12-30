@@ -2469,7 +2469,9 @@ describe('Phase 26: ACP/Codex dynamic modes & persistent discovery cache', () =>
     expect(htmlFullAccess).toContain('data-composer-mode-id="full-access"')
     expect(htmlFullAccess).toContain('data-composer-mode-icon="ShieldOff"')
     expect(htmlFullAccess).toContain('data-composer-mode-unattended="true"')
-    expect(htmlFullAccess).toContain('#ef1d2f')
+    // 免审批态的配色已 Token 化：不再断言旧的硬编码 #ef1d2f。
+    expect(htmlFullAccess).toContain('var(--desk-danger)')
+    expect(htmlFullAccess).toContain('var(--desk-danger-soft)')
     expect(htmlFullAccess).toContain('Shift+Tab')
   })
 

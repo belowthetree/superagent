@@ -53,10 +53,8 @@ interface EditInspectorProps {
 }
 
 const PRESET_LIST: Array<{ id: ThemePresetId; zh: string; en: string }> = [
-  { id: 'neumorph-light', zh: '新拟物浅', en: 'Neumorph Light' },
-  { id: 'neumorph-dark', zh: '新拟物深', en: 'Neumorph Dark' },
-  { id: 'glass-light', zh: '扁平浅', en: 'Flat Light' },
-  { id: 'glass-dark', zh: '扁平深', en: 'Flat Dark' },
+  { id: 'flat-light', zh: '扁平浅', en: 'Flat Light' },
+  { id: 'flat-dark', zh: '扁平深', en: 'Flat Dark' },
 ]
 
 const DEFAULT_LAYOUT_MODES: Array<{ id: string; label: string }> = [
@@ -482,7 +480,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                         {field.type === 'color' && (
                           <input
                             type="color"
-                            value={String(value || '#38bdf8')}
+                            value={String(value || THEME_PRESETS[scene.theme.presetId]['--desk-info'])}
                             onChange={(e) => onUpdateNodeProp(selectedNode.id, key, e.target.value)}
                             className="w-full h-7 rounded cursor-pointer bg-transparent border-0"
                           />
@@ -531,7 +529,7 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                     onClick={() => onSetThemePreset(p.id)}
                     className="desk-item p-2 rounded-xl text-left cursor-pointer"
                     style={{
-                      border: `1.5px solid ${active ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
+                      border: `1px solid ${active ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
                       background: 'var(--desk-bg-control)',
                     }}
                   >
@@ -541,15 +539,10 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                       style={{ background: preset['--desk-bg-wallpaper'] }}
                     >
                       <div
-                        className="absolute left-2 right-2 bottom-2 h-6 rounded-[5px]"
+                        className="absolute left-2 right-2 bottom-2 h-6 rounded-[var(--desk-radius-xs)]"
                         style={{
                           background: preset['--desk-bg-surface-strong'],
-                          boxShadow:
-                            p.id === 'neumorph-light'
-                              ? '4px 4px 8px rgba(163, 177, 198, 0.55), -4px -4px 8px rgba(255, 255, 255, 0.85)'
-                              : p.id === 'neumorph-dark'
-                                ? '4px 4px 8px rgba(11, 13, 18, 0.65), -4px -4px 8px rgba(52, 59, 74, 0.45)'
-                                : `0 0 0 0.5px ${preset['--desk-border']}`,
+                          boxShadow: `0 0 0 1px ${preset['--desk-border']}`,
                         }}
                       />
                       <div
@@ -571,7 +564,11 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                 <span className="text-[11px]">{l('强调色 (--desk-accent)', 'Accent color (--desk-accent)')}</span>
                 <input
                   type="color"
-                  value={scene.theme['--desk-accent'].startsWith('#') ? scene.theme['--desk-accent'] : '#0a84ff'}
+                  value={
+                    scene.theme['--desk-accent'].startsWith('#')
+                      ? scene.theme['--desk-accent']
+                      : THEME_PRESETS[scene.theme.presetId]['--desk-accent']
+                  }
                   onChange={(e) => onUpdateThemeToken('--desk-accent', e.target.value)}
                   className="w-full h-7 rounded cursor-pointer bg-transparent border-0"
                 />
@@ -595,23 +592,17 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
             </div>
 
             <div className="flex flex-col gap-2">
-              <div className="desk-label">{l('动态壁纸', 'Dynamic Wallpaper')}</div>
+              <div className="desk-label">{l('壁纸', 'Wallpaper')}</div>
               <select
-                value={String(scene.wallpaperProps.style ?? 'neumorph')}
+                value={String(scene.wallpaperProps.style ?? 'flat')}
                 onChange={(e) => onUpdateWallpaperProps({ style: e.target.value })}
                 className="desk-field"
               >
-                <option value="neumorph" style={optionStyle}>
-                  {l('新拟物浮雕 (Neumorph)', 'Neumorph')}
-                </option>
-                <option value="aurora" style={optionStyle}>
-                  {l('极光流动 (Aurora)', 'Aurora')}
-                </option>
-                <option value="mesh" style={optionStyle}>
-                  {l('柔和渐变 (Mesh)', 'Mesh')}
+                <option value="flat" style={optionStyle}>
+                  {l('画布底色 (Flat)', 'Flat')}
                 </option>
                 <option value="solid" style={optionStyle}>
-                  {l('纯净底色 (Solid)', 'Solid')}
+                  {l('下沉底色 (Solid)', 'Solid')}
                 </option>
               </select>
               <div className="px-3 py-1.5 rounded-lg desk-card flex flex-col">
@@ -620,14 +611,6 @@ export const EditInspector: React.FC<EditInspectorProps> = ({
                     type="checkbox"
                     checked={Boolean(scene.wallpaperProps.showGridLines)}
                     onChange={(e) => onUpdateWallpaperProps({ showGridLines: e.target.checked })}
-                  />
-                </Row>
-                <div className="h-px my-1" style={{ background: 'var(--desk-separator)' }} />
-                <Row label={l('极光缓慢漂移（关闭可降低 GPU 占用）', 'Slow aurora drift (disable to reduce GPU usage)')}>
-                  <input
-                    type="checkbox"
-                    checked={scene.wallpaperProps.motion !== false}
-                    onChange={(e) => onUpdateWallpaperProps({ motion: e.target.checked })}
                   />
                 </Row>
               </div>

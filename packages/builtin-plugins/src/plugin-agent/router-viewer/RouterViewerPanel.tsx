@@ -867,7 +867,6 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             style={{
               background: 'var(--desk-bg-card-solid)',
               border: `1px solid ${nav.zone === 'lanes' && cursorItems.find((it) => it.key === nav.activeItemKey)?.lane === 'hook' ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
-              boxShadow: 'var(--desk-shadow)',
             }}
           >
             <div className="flex items-center justify-between gap-2">
@@ -1001,7 +1000,6 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             style={{
               background: 'var(--desk-bg-card-solid)',
               border: `1px solid ${nav.zone === 'lanes' && cursorItems.find((it) => it.key === nav.activeItemKey)?.lane === 'working' ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
-              boxShadow: 'var(--desk-shadow)',
             }}
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1236,7 +1234,6 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             style={{
               background: 'var(--desk-bg-card-solid)',
               border: `1px solid ${nav.zone === 'lanes' && cursorItems.find((it) => it.key === nav.activeItemKey)?.lane === 'progress' ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
-              boxShadow: 'var(--desk-shadow)',
             }}
           >
             <div className="flex items-center justify-between gap-2">
@@ -1612,11 +1609,10 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                       drawerItem: null,
                     }))
                   }}
-                  className="rounded-xl p-3 cursor-pointer flex flex-col gap-1.5 transition-shadow"
+                  className="rounded-xl p-3 cursor-pointer flex flex-col gap-1.5"
                   style={{
                     background: 'var(--desk-bg-card-solid)',
                     border: `${selected ? '2px' : '1px'} solid ${selected ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
-                    boxShadow: selected ? 'var(--desk-shadow-lifted, var(--desk-shadow))' : 'var(--desk-shadow)',
                     opacity: r.enabled ? 1 : 0.65,
                   }}
                 >

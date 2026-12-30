@@ -10,7 +10,9 @@ const config: CapacitorConfig = {
   },
   android: {
     allowMixedContent: true,
-    backgroundColor: '#1b1c22',
+    // 原生窗口底色：与 flat-light 预设的 `--desk-bg-sunken` 保持一致，
+    // 避免 WebView 首帧前出现与主题不符的闪色（深色由 `src/theme.ts` 在首帧同步注入）。
+    backgroundColor: '#f6f7f9',
   },
   plugins: {
     App: {},

@@ -3,9 +3,9 @@ import { Bot, ChevronLeft, ChevronRight, FolderOpen, Layers, Search, Settings } 
 import { getDeckDirections, getDeckHudMetrics, type DeckState } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
-const ICON_COLOR_SETTINGS = '#7c6ef6'
-const ICON_COLOR_FILES = '#0ea5e9'
-const ICON_COLOR_HOME = '#10b981'
+const ICON_COLOR_SETTINGS = 'var(--desk-text-secondary)'
+const ICON_COLOR_FILES = 'var(--desk-text-secondary)'
+const ICON_COLOR_HOME = 'var(--desk-accent)'
 
 export interface DeckHudOverlayProps {
   deckState: DeckState
@@ -65,11 +65,11 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
           style={{ ...offsetStyle, bottom: `${hud.reservedBottomDip + 8}px`, zIndex: 25 }}
         >
           <div
-            className="desk-material-strong pointer-events-auto px-6 py-5 rounded-2xl flex flex-col items-center gap-3 text-center max-w-[380px]"
+            className="desk-popover pointer-events-auto px-6 py-5 flex flex-col items-center gap-3 text-center max-w-[380px]"
             onMouseDown={(e) => e.preventDefault()}
           >
             <div
-              className="w-10 h-10 rounded-xl flex items-center justify-center"
+              className="w-10 h-10 rounded-[var(--desk-radius)] flex items-center justify-center"
               style={{ background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }}
             >
               <Layers size={18} />
@@ -111,7 +111,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
         >
           <div
             data-deck-hud-pill="true"
-            className="desk-material-strong rounded-full flex items-center max-w-[94%] overflow-hidden"
+            className="desk-popover rounded-full flex items-center max-w-[94%] overflow-hidden"
             style={{
               height: `${hud.barHeightDip}px`,
               paddingLeft: `${hud.barPaddingXDip}px`,
@@ -125,8 +125,8 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
               pointerEvents: dockVisible ? 'auto' : 'none',
               visibility: dockVisible ? 'visible' : 'hidden',
               transition: dockVisible
-                ? 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease, visibility 0ms linear 0ms'
-                : 'transform 180ms cubic-bezier(0.4, 0, 1, 1), opacity 140ms ease, visibility 0ms linear 180ms',
+                ? 'transform var(--desk-duration-base) var(--desk-ease-out), opacity var(--desk-duration-fast) var(--desk-ease-out), visibility 0ms linear 0ms'
+                : 'transform var(--desk-duration-base) var(--desk-ease-in), opacity var(--desk-duration-fast) var(--desk-ease-in), visibility 0ms linear var(--desk-duration-base)',
               willChange: 'transform, opacity',
             }}
             onMouseDown={(e) => e.preventDefault()}
@@ -164,7 +164,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                       paddingLeft: `${hud.itemPaddingXDip}px`,
                       paddingRight: `${hud.itemPaddingXDip}px`,
                       fontSize: `${hud.fontSizePx}px`,
-                      background: explorerOpen ? 'rgba(14, 165, 233, 0.14)' : undefined,
+                      background: explorerOpen ? 'var(--desk-bg-active)' : undefined,
                     }}
                     title={
                       explorerOpen
@@ -286,7 +286,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                           borderRadius: `${hud.iconRadiusDip}px`,
                           fontSize: `${hud.monogramFontSizePx}px`,
                           background: isActive
-                            ? 'rgba(255, 255, 255, 0.22)'
+                            ? 'color-mix(in srgb, var(--desk-text-on-accent) 22%, transparent)'
                             : 'var(--desk-bg-control)',
                           color: isActive
                             ? 'var(--desk-text-on-accent)'
@@ -417,11 +417,11 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                     paddingRight: `${hud.itemPaddingXDip}px`,
                     fontSize: `${hud.metaFontSizePx}px`,
                     background: deckState.parkedFocusHwnd
-                      ? 'rgba(96, 165, 250, 0.24)'
+                      ? 'var(--desk-info-soft)'
                       : 'var(--desk-bg-control)',
-                    color: deckState.parkedFocusHwnd ? '#1d4ed8' : 'var(--desk-text-secondary)',
+                    color: deckState.parkedFocusHwnd ? 'var(--desk-info)' : 'var(--desk-text-secondary)',
                     border: deckState.parkedFocusHwnd
-                      ? '1px solid #60a5fa'
+                      ? '1px solid var(--desk-info)'
                       : '1px solid var(--desk-border)',
                   }}
                   title={l('聚焦右上角挂起窗口 (Win+W)', 'Focus top-right parked window (Win+W)')}

@@ -1777,11 +1777,9 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
           type="button"
           onClick={() => scrollToBottom('smooth')}
           aria-label={l('回到底部', 'Scroll to bottom')}
-          className="select-none absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer desk-surface-solid desk-pressable"
+          className="select-none absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer desk-popover desk-pressable"
           style={{
             zIndex: 20,
-            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.2)',
-            color: 'var(--desk-text-primary)',
           }}
         >
           {draft && (

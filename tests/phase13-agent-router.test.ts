@@ -381,7 +381,7 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
               {
                 id: 'tc-mut-1',
                 type: 'function',
-                function: { name: 'desktop.set_theme', arguments: JSON.stringify({ presetId: 'glass-light' }) },
+                function: { name: 'desktop.set_theme', arguments: JSON.stringify({ presetId: 'flat-light' }) },
               },
             ],
             finishReason: 'tool-calls',

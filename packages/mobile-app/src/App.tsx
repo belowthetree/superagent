@@ -4,6 +4,7 @@ import type { TimelineSessionState } from '@superagent/remote-client'
 import type { ThemeMode } from '@superagent/shared'
 import { HostManager, type HostManagerSnapshot } from './lib/host-manager'
 import { parseDeepLink, subscribeAppLifecycle } from './lib/native-bridge'
+import { applyMobileTheme } from './theme'
 import { ActivityTab } from './components/ActivityTab'
 import { ChatScreen } from './components/ChatScreen'
 import { HostsTab } from './components/HostsTab'
@@ -13,15 +14,6 @@ import { RoutersTab } from './components/RoutersTab'
 import { WorkspacesTab } from './components/WorkspacesTab'
 
 type MainTab = 'workspaces' | 'routers' | 'activity' | 'hosts'
-
-function resolveEffectiveMobileTheme(mode: ThemeMode): 'glass-light' | 'glass-dark' {
-  if (mode === 'light') return 'glass-light'
-  if (mode === 'dark') return 'glass-dark'
-  const prefersDark =
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(prefers-color-scheme: dark)').matches
-  return prefersDark ? 'glass-dark' : 'glass-light'
-}
 
 export const App: React.FC = () => {
   const managerRef = useRef<HostManager | null>(null)
@@ -41,7 +33,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const apply = () => {
-      document.documentElement.dataset.mobileTheme = resolveEffectiveMobileTheme(themeMode)
+      applyMobileTheme(themeMode)
     }
     apply()
     if (themeMode !== 'system' || !window.matchMedia) return
@@ -271,13 +263,7 @@ export const App: React.FC = () => {
           </div>
 
           {/* 4-tab bottom navigation bar */}
-          <nav
-            className="grid grid-cols-4 shrink-0 safe-bottom"
-            style={{
-              background: 'var(--desk-bg-surface)',
-              borderTop: '1px solid var(--desk-separator)',
-            }}
-          >
+          <nav className="m-tabbar grid grid-cols-4 shrink-0 safe-bottom">
             {([
               { id: 'workspaces', label: '工作区', icon: FolderKanban },
               { id: 'routers', label: '路由', icon: Route },
@@ -291,18 +277,15 @@ export const App: React.FC = () => {
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
-                  className="relative flex flex-col items-center justify-center py-2 gap-0.5 text-[11px]"
-                  style={{
-                    color: active ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
-                    fontWeight: active ? 600 : 400,
-                  }}
+                  data-active={active}
+                  className="m-tabbar-item relative flex flex-col items-center justify-center gap-0.5 py-2 text-[length:var(--desk-fs-xs)] active:bg-[var(--desk-bg-active)]!"
                 >
                   <div className="relative">
                     <Icon size={19} />
                     {'badge' in item && item.badge > 0 && (
                       <span
-                        className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full text-[10px] font-bold flex items-center justify-center text-white"
-                        style={{ background: 'var(--desk-danger)' }}
+                        className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full text-[length:var(--desk-fs-xs)] font-bold flex items-center justify-center"
+                        style={{ background: 'var(--desk-danger)', color: 'var(--desk-text-on-accent)' }}
                       >
                         {item.badge > 99 ? '99+' : item.badge}
                       </span>

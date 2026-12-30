@@ -199,7 +199,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                     }}
                     onMouseMove={(e) => handleCardPointerMove(idx, e)}
                     onClick={() => onSelect(win.hwnd)}
-                    className="desk-item group relative flex flex-col gap-2.5 p-3 rounded-[10px] cursor-pointer"
+                    className="desk-item group relative flex flex-col gap-2.5 p-3 rounded-[var(--desk-radius)] cursor-pointer"
                     style={{
                       background: isSelected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
                       border: `1.5px solid ${isSelected ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
@@ -252,7 +252,7 @@ export const WindowSwitcherPlugin: React.FC<WindowSwitcherPluginProps> = ({
                     {/* 顶部图标、应用名称与徽标 */}
                     <div className="flex items-center gap-2.5 min-w-0 pr-12">
                       <div
-                        className="w-9 h-9 rounded-[9px] flex items-center justify-center shrink-0 overflow-hidden"
+                        className="w-9 h-9 rounded-[var(--desk-radius-sm)] flex items-center justify-center shrink-0 overflow-hidden"
                         style={{ background: 'var(--desk-bg-raised)' }}
                       >
                         {win.iconDataUrl ? (

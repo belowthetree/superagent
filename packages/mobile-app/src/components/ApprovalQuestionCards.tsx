@@ -47,7 +47,7 @@ export const ApprovalCard: React.FC<{
     >
       <div className="flex items-center gap-2">
         <ShieldAlert size={15} style={{ color: 'var(--desk-warning)' }} />
-        <span className="font-semibold text-[13px] truncate flex-1">
+        <span className="font-semibold text-[length:var(--desk-fs-base)] truncate flex-1">
           审批请求：{approval.toolName}
         </span>
         <span
@@ -58,12 +58,11 @@ export const ApprovalCard: React.FC<{
           {approval.risk}
         </span>
       </div>
-      <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+      <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
         {approval.summary}
       </div>
       <pre
-        className="text-[11px] font-mono rounded-lg p-2 m-0 overflow-x-auto max-h-[120px]"
-        style={{ background: 'var(--desk-code-bg)' }}
+        className="m-code text-[color:var(--desk-text-primary)] text-[length:var(--desk-fs-xs)] font-mono p-2 m-0 overflow-x-auto max-h-[120px]"
       >
         {JSON.stringify(approval.args, null, 2)}
       </pre>
@@ -72,7 +71,7 @@ export const ApprovalCard: React.FC<{
           type="button"
           disabled={busy}
           onClick={() => void handle('allow-once')}
-          className="m-btn m-btn-primary text-[12px] flex-1"
+          className="m-btn m-btn-primary text-[length:var(--desk-fs-sm)] flex-1"
         >
           允许本次
         </button>
@@ -81,7 +80,7 @@ export const ApprovalCard: React.FC<{
             type="button"
             disabled={busy}
             onClick={() => void handle('allow-session')}
-            className="m-btn text-[12px] flex-1"
+            className="m-btn text-[length:var(--desk-fs-sm)] flex-1"
           >
             本会话放行
           </button>
@@ -90,7 +89,7 @@ export const ApprovalCard: React.FC<{
           type="button"
           disabled={busy}
           onClick={() => void handle('deny')}
-          className="m-btn m-btn-danger text-[12px] flex-1"
+          className="m-btn m-btn-danger text-[length:var(--desk-fs-sm)] flex-1"
         >
           拒绝
         </button>
@@ -171,11 +170,11 @@ export const QuestionCard: React.FC<{
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <HelpCircle size={15} style={{ color: 'var(--desk-accent)' }} />
-          <span className="font-semibold text-[13px]">Agent 提问</span>
+          <span className="font-semibold text-[length:var(--desk-fs-base)]">Agent 提问</span>
         </div>
         {fields.length > 1 && (
           <span
-            className="tabular-nums text-[10.5px] px-2 py-0.5 rounded-full"
+            className="tabular-nums text-[length:var(--desk-fs-xs)] px-2 py-0.5 rounded-full"
             style={{ background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }}
           >
             {safeFieldIdx + 1} / {fields.length}
@@ -184,7 +183,7 @@ export const QuestionCard: React.FC<{
       </div>
 
       {showGroupMessage && (
-        <div className="text-[12.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+        <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
           {question.message}
         </div>
       )}
@@ -195,13 +194,13 @@ export const QuestionCard: React.FC<{
             href={question.url}
             target="_blank"
             rel="noopener noreferrer"
-            className="m-btn text-[12px]"
+            className="m-btn text-[length:var(--desk-fs-sm)]"
           >
             <ExternalLink size={13} />
             打开链接
           </a>
         ) : (
-          <div className="text-[11.5px] px-2 py-1 rounded-lg" style={{ background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)' }}>
+          <div className="m-notice m-notice-danger text-[length:var(--desk-fs-xs)] px-2 py-1">
             已拦截不安全链接协议
           </div>
         )
@@ -225,10 +224,10 @@ export const QuestionCard: React.FC<{
                 aria-selected={selected}
                 data-question-field-tab={field.key}
                 onClick={() => setActiveFieldIdx(idx)}
-                className="shrink-0 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5"
+                className="shrink-0 px-2.5 py-1.5 rounded-lg text-[length:var(--desk-fs-xs)] font-medium flex items-center gap-1.5"
                 style={{
                   background: selected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
-                  color: selected ? 'var(--desk-text-primary)' : 'var(--desk-text-secondary)',
+                  color: selected ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
                   border: selected
                     ? '1px solid var(--desk-accent)'
                     : '1px solid var(--desk-separator)',
@@ -247,7 +246,7 @@ export const QuestionCard: React.FC<{
       )}
 
       {activeField && (
-        <div className="flex flex-col gap-1.5 text-[12px]">
+        <div className="flex flex-col gap-1.5 text-[length:var(--desk-fs-sm)]">
           <div className="flex items-center gap-2 flex-wrap">
             <div className="font-medium">
               {activeField.label}
@@ -264,7 +263,7 @@ export const QuestionCard: React.FC<{
                     <span className="m-chip">多选</span>
                     {selectedCount > 0 && (
                       <span
-                        className="tabular-nums text-[11px]"
+                        className="tabular-nums text-[length:var(--desk-fs-xs)]"
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
                         {activeField.maxItems !== undefined
@@ -277,7 +276,7 @@ export const QuestionCard: React.FC<{
               })()}
           </div>
           {activeField.description && (
-            <span className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            <span className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
               {activeField.description}
             </span>
           )}
@@ -331,17 +330,9 @@ export const QuestionCard: React.FC<{
                           disabled={disabled}
                           data-question-option-value={opt.value}
                           onClick={() => toggleValue(opt.value)}
-                          className="w-full text-left rounded-lg px-3 py-2 flex items-start gap-2.5"
-                          style={{
-                            background: selected
-                              ? 'var(--desk-accent-soft)'
-                              : 'var(--desk-bg-control)',
-                            border: selected
-                              ? '1px solid var(--desk-accent)'
-                              : '1px solid var(--desk-separator)',
-                            color: 'var(--desk-text-primary)',
-                            ...(disabled ? { opacity: 0.5 } : {}),
-                          }}
+                          className="m-option w-full text-left px-3 py-2 flex items-start gap-2.5"
+                          data-active={selected}
+                          style={disabled ? { opacity: 0.5 } : undefined}
                         >
                           <span
                             className="m-option-check mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center"
@@ -350,12 +341,12 @@ export const QuestionCard: React.FC<{
                             {selected && <Check size={11} strokeWidth={2.75} />}
                           </span>
                           <span className="min-w-0 flex-1 flex flex-col gap-0.5">
-                            <span className="text-[12px] font-medium break-words">
+                            <span className="text-[length:var(--desk-fs-sm)] font-medium break-words">
                               {opt.label}
                             </span>
                             {opt.description && (
                               <span
-                                className="text-[11px] break-words"
+                                className="text-[length:var(--desk-fs-xs)] break-words"
                                 style={{ color: 'var(--desk-text-secondary)' }}
                               >
                                 {opt.description}
@@ -376,19 +367,10 @@ export const QuestionCard: React.FC<{
                         const otherLabel = activeField.otherLabel?.trim() || '其他'
                         return (
                           <div
-                            className="w-full rounded-lg"
-                            style={{
-                              background: otherSelected
-                                ? 'var(--desk-bg-surface)'
-                                : 'var(--desk-bg-control)',
-                              border: showOtherError
-                                ? '1px solid var(--desk-danger)'
-                                : otherSelected
-                                  ? '1px solid var(--desk-accent)'
-                                  : '1px solid var(--desk-separator)',
-                              color: 'var(--desk-text-primary)',
-                              ...(otherDisabled ? { opacity: 0.5 } : {}),
-                            }}
+                            className="m-option w-full"
+                            data-active={otherSelected}
+                            data-danger={showOtherError}
+                            style={otherDisabled ? { opacity: 0.5 } : undefined}
                           >
                             <button
                               type="button"
@@ -407,12 +389,12 @@ export const QuestionCard: React.FC<{
                                 {otherSelected && <Check size={11} strokeWidth={2.75} />}
                               </span>
                               <span className="min-w-0 flex-1 flex flex-col gap-0.5">
-                                <span className="text-[12px] font-medium break-words">
+                                <span className="text-[length:var(--desk-fs-sm)] font-medium break-words">
                                   {otherLabel}
                                 </span>
                                 {!otherSelected && (
                                   <span
-                                    className="text-[11px] break-words"
+                                    className="text-[length:var(--desk-fs-xs)] break-words"
                                     style={{ color: 'var(--desk-text-secondary)' }}
                                   >
                                     {activeField.otherPlaceholder || '添加自定义回答'}
@@ -444,7 +426,7 @@ export const QuestionCard: React.FC<{
                                 />
                                 {showOtherError && (
                                   <span
-                                    className="text-[11px]"
+                                    className="text-[length:var(--desk-fs-xs)]"
                                     style={{ color: 'var(--desk-danger)' }}
                                     data-question-other-error={activeField.key}
                                   >
@@ -459,7 +441,7 @@ export const QuestionCard: React.FC<{
                   </div>
                   {showMultiselectError && (
                     <span
-                      className="text-[11px]"
+                      className="text-[length:var(--desk-fs-xs)]"
                       style={{ color: 'var(--desk-danger)' }}
                       data-question-multiselect-error={activeField.key}
                     >
@@ -490,34 +472,19 @@ export const QuestionCard: React.FC<{
                       updateField(activeField.key, opt.value)
                       setOtherErrorKey(null)
                     }}
-                    className="w-full text-left rounded-lg px-3 py-2 flex items-start gap-2.5"
-                    style={{
-                      background: selected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
-                      border: selected
-                        ? '1px solid var(--desk-accent)'
-                        : '1px solid var(--desk-separator)',
-                      color: 'var(--desk-text-primary)',
-                    }}
+                    className="m-option w-full text-left px-3 py-2 flex items-start gap-2.5"
+                    data-active={selected}
                   >
                     <span
-                      className="mt-0.5 w-4 h-4 rounded-full shrink-0 flex items-center justify-center"
-                      style={{
-                        border: selected
-                          ? '2px solid var(--desk-accent)'
-                          : '1.5px solid var(--desk-text-secondary)',
-                      }}
+                      className="m-option-dot mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center"
+                      data-active={selected}
                     >
-                      {selected && (
-                        <span
-                          className="w-2 h-2 rounded-full"
-                          style={{ background: 'var(--desk-accent)' }}
-                        />
-                      )}
+                      {selected && <span className="m-option-dot-fill w-2 h-2" />}
                     </span>
                     <span className="min-w-0 flex-1 flex flex-col gap-0.5">
-                      <span className="text-[12px] font-medium break-words">{opt.label}</span>
+                      <span className="text-[length:var(--desk-fs-sm)] font-medium break-words">{opt.label}</span>
                       {opt.description && (
-                        <span className="text-[11px] break-words" style={{ color: 'var(--desk-text-secondary)' }}>
+                        <span className="text-[length:var(--desk-fs-xs)] break-words" style={{ color: 'var(--desk-text-secondary)' }}>
                           {opt.description}
                         </span>
                       )}
@@ -536,18 +503,9 @@ export const QuestionCard: React.FC<{
                   const otherLabel = activeField.otherLabel?.trim() || '其他'
                   return (
                     <div
-                      className="w-full rounded-lg"
-                      style={{
-                        background: otherSelected
-                          ? 'var(--desk-bg-surface)'
-                          : 'var(--desk-bg-control)',
-                        border: showOtherError
-                          ? '1px solid var(--desk-danger)'
-                          : otherSelected
-                            ? '1px solid var(--desk-accent)'
-                            : '1px solid var(--desk-separator)',
-                        color: 'var(--desk-text-primary)',
-                      }}
+                      className="m-option w-full"
+                      data-active={otherSelected}
+                      data-danger={showOtherError}
                     >
                       <button
                         type="button"
@@ -563,27 +521,18 @@ export const QuestionCard: React.FC<{
                         className="w-full text-left px-3 py-2 flex items-start gap-2.5"
                       >
                         <span
-                          className="mt-0.5 w-4 h-4 rounded-full shrink-0 flex items-center justify-center"
-                          style={{
-                            border: otherSelected
-                              ? '2px solid var(--desk-accent)'
-                              : '1.5px solid var(--desk-text-secondary)',
-                          }}
+                          className="m-option-dot mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center"
+                          data-active={otherSelected}
                         >
-                          {otherSelected && (
-                            <span
-                              className="w-2 h-2 rounded-full"
-                              style={{ background: 'var(--desk-accent)' }}
-                            />
-                          )}
+                          {otherSelected && <span className="m-option-dot-fill w-2 h-2" />}
                         </span>
                         <span className="min-w-0 flex-1 flex flex-col gap-0.5">
-                          <span className="text-[12px] font-medium break-words">
+                          <span className="text-[length:var(--desk-fs-sm)] font-medium break-words">
                             {otherLabel}
                           </span>
                           {!otherSelected && (
                             <span
-                              className="text-[11px] break-words"
+                              className="text-[length:var(--desk-fs-xs)] break-words"
                               style={{ color: 'var(--desk-text-secondary)' }}
                             >
                               {activeField.otherPlaceholder || '输入自定义回答'}
@@ -612,7 +561,7 @@ export const QuestionCard: React.FC<{
                           />
                           {showOtherError && (
                             <span
-                              className="text-[11px]"
+                              className="text-[length:var(--desk-fs-xs)]"
                               style={{ color: 'var(--desk-danger)' }}
                               data-question-other-error={activeField.key}
                             >
@@ -645,31 +594,16 @@ export const QuestionCard: React.FC<{
                     aria-checked={selected}
                     data-question-option-value={String(opt.value)}
                     onClick={() => updateField(activeField.key, opt.value)}
-                    className="rounded-lg px-3 py-2 flex items-center gap-2"
-                    style={{
-                      background: selected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
-                      border: selected
-                        ? '1px solid var(--desk-accent)'
-                        : '1px solid var(--desk-separator)',
-                      color: 'var(--desk-text-primary)',
-                    }}
+                    className="m-option px-3 py-2 flex items-center gap-2"
+                    data-active={selected}
                   >
                     <span
-                      className="w-4 h-4 rounded-full shrink-0 flex items-center justify-center"
-                      style={{
-                        border: selected
-                          ? '2px solid var(--desk-accent)'
-                          : '1.5px solid var(--desk-text-secondary)',
-                      }}
+                      className="m-option-dot w-4 h-4 shrink-0 flex items-center justify-center"
+                      data-active={selected}
                     >
-                      {selected && (
-                        <span
-                          className="w-2 h-2 rounded-full"
-                          style={{ background: 'var(--desk-accent)' }}
-                        />
-                      )}
+                      {selected && <span className="m-option-dot-fill w-2 h-2" />}
                     </span>
-                    <span className="text-[12px] font-medium">{opt.label}</span>
+                    <span className="text-[length:var(--desk-fs-sm)] font-medium">{opt.label}</span>
                   </button>
                 )
               })}
@@ -711,8 +645,7 @@ export const QuestionCard: React.FC<{
             type="button"
             disabled={safeFieldIdx === 0}
             onClick={() => setActiveFieldIdx(Math.max(0, safeFieldIdx - 1))}
-            className="m-btn text-[11.5px] py-1 flex items-center gap-1"
-            style={{ opacity: safeFieldIdx === 0 ? 0.45 : 1 }}
+            className="m-btn text-[length:var(--desk-fs-xs)] py-1 flex items-center gap-1"
           >
             <ChevronLeft size={13} />
             上一题
@@ -721,8 +654,7 @@ export const QuestionCard: React.FC<{
             type="button"
             disabled={safeFieldIdx >= fields.length - 1}
             onClick={() => setActiveFieldIdx(Math.min(fields.length - 1, safeFieldIdx + 1))}
-            className="m-btn text-[11.5px] py-1 flex items-center gap-1"
-            style={{ opacity: safeFieldIdx >= fields.length - 1 ? 0.45 : 1 }}
+            className="m-btn text-[length:var(--desk-fs-xs)] py-1 flex items-center gap-1"
           >
             下一题
             <ChevronRight size={13} />
@@ -735,7 +667,7 @@ export const QuestionCard: React.FC<{
           type="button"
           disabled={busy}
           onClick={() => void submit('accept')}
-          className="m-btn m-btn-primary text-[12px] flex-1"
+          className="m-btn m-btn-primary text-[length:var(--desk-fs-sm)] flex-1"
         >
           确认
         </button>
@@ -743,7 +675,7 @@ export const QuestionCard: React.FC<{
           type="button"
           disabled={busy}
           onClick={() => void submit('decline')}
-          className="m-btn text-[12px] flex-1"
+          className="m-btn text-[length:var(--desk-fs-sm)] flex-1"
         >
           跳过
         </button>
@@ -751,7 +683,7 @@ export const QuestionCard: React.FC<{
           type="button"
           disabled={busy}
           onClick={() => void submit('cancel')}
-          className="m-btn text-[12px]"
+          className="m-btn text-[length:var(--desk-fs-sm)]"
         >
           取消
         </button>
@@ -805,10 +737,10 @@ export const QuestionTabsGroup: React.FC<{
                 aria-selected={selected}
                 data-question-request-tab={q.questionId}
                 onClick={() => setActiveRequestId(q.questionId)}
-                className="shrink-0 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5"
+                className="shrink-0 px-2.5 py-1.5 rounded-lg text-[length:var(--desk-fs-xs)] font-medium flex items-center gap-1.5"
                 style={{
-                  background: selected ? 'var(--desk-accent)' : 'var(--desk-bg-control)',
-                  color: selected ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
+                  background: selected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
+                  color: selected ? 'var(--desk-accent)' : 'var(--desk-text-secondary)',
                   border: selected
                     ? '1px solid var(--desk-accent)'
                     : '1px solid var(--desk-separator)',

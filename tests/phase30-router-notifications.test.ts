@@ -928,7 +928,7 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
       React.createElement(NotificationEdgeDrawer, {
         rpc: mockRpc,
         dockState: baseDockState,
-        theme: THEME_PRESETS['glass-light'],
+        theme: THEME_PRESETS['flat-light'],
         initialState: sampleState,
       })
     )
@@ -939,7 +939,7 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
       React.createElement(NotificationEdgeDrawer, {
         rpc: mockRpc,
         dockState: baseDockState,
-        theme: THEME_PRESETS['glass-light'],
+        theme: THEME_PRESETS['flat-light'],
         initialState: sampleState,
       })
     )
@@ -950,7 +950,7 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
       React.createElement(NotificationEdgeDrawer, {
         rpc: mockRpc,
         dockState: { ...baseDockState, phase: 'open', presentMode: 'persistent' },
-        theme: THEME_PRESETS['glass-dark'],
+        theme: THEME_PRESETS['flat-dark'],
         initialState: { ...sampleState, folded: false },
       })
     )
@@ -963,7 +963,7 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
       React.createElement(NotificationEdgeDrawer, {
         rpc: mockRpc,
         dockState: { ...baseDockState, phase: 'open', presentMode: 'transient' },
-        theme: THEME_PRESETS['glass-light'],
+        theme: THEME_PRESETS['flat-light'],
         initialState: { ...sampleState, active: [], historyOpen: true },
       })
     )
@@ -973,7 +973,7 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
     // StatusBarPlugin bell button only on full variant
     const statusProps = {
       editMode: false,
-      themePreset: 'neumorph-light',
+      themePreset: 'flat-light',
       attachStatus: { supported: true, attached: true, mode: 'bottom-lock', message: 'ok' },
       activeLlm: null,
       brokenCount: 0,
@@ -1138,7 +1138,7 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
               peekHeight: 22,
             },
           },
-          theme: THEME_PRESETS['glass-light'],
+          theme: THEME_PRESETS['flat-light'],
           initialState: {
             active: [],
             history: [],
@@ -1575,7 +1575,7 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
               peekHeight: 22,
             },
           },
-          theme: THEME_PRESETS['glass-light'],
+          theme: THEME_PRESETS['flat-light'],
           initialState: {
             active: [],
             history: [histItem],

@@ -251,7 +251,7 @@ let taskbarResyncTimer: NodeJS.Timeout | null = null
 let displayReconcileTimer: NodeJS.Timeout | null = null
 let heartbeatReceived = false
 let panicActive = false
-let currentTheme: ThemeTokens = THEME_PRESETS['neumorph-light']
+let currentTheme: ThemeTokens = THEME_PRESETS['flat-light']
 let currentAppearance: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG }
 let nativeThemeListenerAttached = false
 let occupiedRects: Array<{ id: string; rect: PluginRect }> = []
@@ -269,6 +269,15 @@ let isQuitting = false
 let shellPluginEnabled: Record<string, boolean> = {}
 let shellConfigSyncSeq = 0
 let overlayContextSeq = 0
+
+/**
+ * 由主题 Token 派生 Electron 窗口底色，避免窗口创建与主题切换时闪色。
+ * 窗口底色不再硬编码，统一跟随 `--desk-bg-solid`。
+ */
+function themeWindowBackgroundColor(tokens: ThemeTokens = currentTheme): string {
+  const raw = tokens['--desk-bg-solid']
+  return /^#[0-9a-fA-F]{3,8}$/.test(raw) ? raw : '#ffffff'
+}
 
 function getParkedWorkAreaDip(displayId: string): SimpleRect {
   const display = getDisplayOrFallback(displayId)
@@ -755,7 +764,7 @@ function createDesktopWindow(display: DisplayMetrics, bundle: DisplayShellBundle
     thickFrame: false,
     roundedCorners: false,
     transparent: false,
-    backgroundColor: '#0b1120',
+    backgroundColor: themeWindowBackgroundColor(),
     show: false,
     movable: false,
     minimizable: false,
@@ -2804,7 +2813,7 @@ async function applyAppearanceTheme(
   currentTheme = { ...THEME_PRESETS[targetPreset] }
 
   if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
-    agentSettingsWindow.setBackgroundColor(isDarkThemePreset(targetPreset) ? '#1b1c22' : '#ffffff')
+    agentSettingsWindow.setBackgroundColor(themeWindowBackgroundColor(currentTheme))
   }
 
   if (opts?.persistScene && presetChanged) {
@@ -2858,7 +2867,6 @@ function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
   const y = Math.round(wa.y + (wa.h - height) / 2)
 
   pendingAgentSettingsTab = opts?.tab ?? null
-  const isDark = isDarkThemePreset(currentTheme.presetId)
   const win = new BrowserWindow({
     x,
     y,
@@ -2877,7 +2885,7 @@ function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
     show: false,
     title: getHostTranslator().t('window.agentSettings'),
     icon: appIconPath,
-    backgroundColor: isDark ? '#1b1c22' : '#ffffff',
+    backgroundColor: themeWindowBackgroundColor(currentTheme),
     webPreferences: {
       preload: shellPreloadPath,
       contextIsolation: true,
@@ -2936,7 +2944,7 @@ function openRecoveryWindow(snapshot?: RecoverySnapshot): void {
     height: 540,
     title: getHostTranslator().t('window.recovery'),
     icon: appIconPath,
-    backgroundColor: '#0f172a',
+    backgroundColor: themeWindowBackgroundColor(currentTheme),
     webPreferences: {
       preload: shellPreloadPath,
       contextIsolation: true,
@@ -3745,7 +3753,7 @@ async function bootHostKernel(): Promise<Context> {
     const nextDark = isDarkThemePreset(tokens.presetId)
     currentTheme = tokens
     if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
-      agentSettingsWindow.setBackgroundColor(nextDark ? '#1b1c22' : '#ffffff')
+      agentSettingsWindow.setBackgroundColor(themeWindowBackgroundColor(tokens))
     }
     ctx.emit('theme:changed', tokens)
     sandboxHost.broadcastThemeToTier2(tokens)

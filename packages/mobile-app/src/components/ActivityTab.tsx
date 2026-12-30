@@ -85,22 +85,26 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
   }
 
   const renderNotifCard = (n: DesktopNotification, isHistory = false) => (
-    <div key={n.id} className="m-card p-3 flex flex-col gap-1.5" style={{ opacity: isHistory ? 0.72 : 1 }}>
+    <div
+      key={n.id}
+      className="m-card p-3 flex flex-col gap-1.5"
+      style={isHistory ? { color: 'var(--desk-text-secondary)' } : undefined}
+    >
       <div className="flex items-start gap-2">
         {n.displayMode === 'persistent' && (
           <Pin size={12} className="mt-1 shrink-0" style={{ color: 'var(--desk-warning)' }} />
         )}
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="font-semibold text-[13px] truncate">{n.title}</span>
+            <span className="font-semibold text-[length:var(--desk-fs-base)] truncate">{n.title}</span>
             {n.trustLevel === 'untrusted-trigger' && (
-              <span className="m-chip m-chip-warning text-[10px]">
+              <span className="m-chip m-chip-warning text-[length:var(--desk-fs-xs)]">
                 <AlertTriangle size={10} />
                 untrusted-trigger
               </span>
             )}
           </div>
-          <div className="text-[12px] mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="text-[length:var(--desk-fs-sm)] mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>
             {n.message}
           </div>
         </div>
@@ -121,17 +125,14 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
           {n.actions.map((act) => (
             <div key={act.id} className="flex flex-col gap-1">
               {act.kind === 'send-to-router' && act.prompt && (
-                <div
-                  className="rounded-lg px-2 py-1 text-[10.5px] font-mono break-words"
-                  style={{ background: 'var(--desk-code-bg)', color: 'var(--desk-text-secondary)' }}
-                >
+                <div className="m-code px-2 py-1 text-[length:var(--desk-fs-xs)] font-mono break-words">
                   Prompt 预览：{act.prompt}
                 </div>
               )}
               <button
                 type="button"
                 onClick={() => void handleAction(n, act.id)}
-                className="m-btn text-[12px] py-1.5 self-start"
+                className="m-btn text-[length:var(--desk-fs-sm)] py-1.5 self-start"
               >
                 {act.label}
               </button>
@@ -140,7 +141,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
         </div>
       )}
 
-      <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+      <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
         {n.routerName ?? n.routerId} · {formatRelativeTimestamp(n.updatedAt)}
       </div>
     </div>
@@ -153,8 +154,8 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
         <div>
-          <div className="font-semibold text-[16px]">动态收件箱</div>
-          <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="font-semibold text-[length:var(--desk-fs-lg)]">动态收件箱</div>
+          <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
             审批、提问、路由通知与运行总览
           </div>
         </div>
@@ -180,8 +181,8 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
 
         {runningSessions.length > 0 && (
           <div className="m-card p-3 flex flex-col gap-2">
-            <div className="text-[11.5px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
-              <Loader2 size={12} className="animate-spin" style={{ color: 'var(--desk-running)' }} />
+            <div className="text-[length:var(--desk-fs-xs)] font-semibold flex items-center gap-1.5" style={{ color: 'var(--desk-text-secondary)' }}>
+              <Loader2 size={12} className="animate-spin" style={{ color: 'var(--desk-info)' }} />
               运行中 ({runningSessions.length})
             </div>
             {runningSessions.map((rs) => (
@@ -189,7 +190,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
                 key={rs.id}
                 type="button"
                 onClick={() => onOpenSession(rs.id)}
-                className="rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium truncate"
+                className="rounded-lg px-2.5 py-2 text-left text-[length:var(--desk-fs-sm)] font-medium truncate"
                 style={{ background: 'var(--desk-bg-control)' }}
               >
                 {rs.title}
@@ -200,7 +201,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
 
         {persistentNotifs.length > 0 && (
           <div className="flex flex-col gap-2">
-            <div className="text-[11.5px] font-semibold px-1" style={{ color: 'var(--desk-warning)' }}>
+            <div className="text-[length:var(--desk-fs-xs)] font-semibold px-1" style={{ color: 'var(--desk-warning)' }}>
               常驻告警 ({persistentNotifs.length})
             </div>
             {persistentNotifs.map((n) => renderNotifCard(n))}
@@ -209,7 +210,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
 
         {transientNotifs.length > 0 && (
           <div className="flex flex-col gap-2">
-            <div className="text-[11.5px] font-semibold px-1" style={{ color: 'var(--desk-text-secondary)' }}>
+            <div className="text-[length:var(--desk-fs-xs)] font-semibold px-1" style={{ color: 'var(--desk-text-secondary)' }}>
               最新通知 ({transientNotifs.length})
             </div>
             {transientNotifs.map((n) => renderNotifCard(n))}
@@ -218,7 +219,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
 
         {historyNotifs.length > 0 && (
           <div className="flex flex-col gap-2">
-            <div className="text-[11.5px] font-semibold px-1" style={{ color: 'var(--desk-text-secondary)' }}>
+            <div className="text-[length:var(--desk-fs-xs)] font-semibold px-1" style={{ color: 'var(--desk-text-secondary)' }}>
               历史记录 ({historyNotifs.length})
             </div>
             {historyNotifs.map((n) => renderNotifCard(n, true))}
@@ -230,7 +231,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
           activeNotifs.length === 0 &&
           historyNotifs.length === 0 &&
           runningSessions.length === 0 && (
-            <div className="m-card p-8 flex flex-col items-center gap-2 text-[13px]" style={{ color: 'var(--desk-text-secondary)' }}>
+            <div className="m-card p-8 flex flex-col items-center gap-2 text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
               <Bell size={22} className="opacity-40" />
               <span>一切安静，暂无待处理动态。</span>
             </div>

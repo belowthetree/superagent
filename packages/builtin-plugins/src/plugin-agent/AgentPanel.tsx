@@ -437,11 +437,11 @@ function localizeModeOptionWith(
   }
 }
 
-const COMPOSER_DANGER_RED = '#ef1d2f'
-const COMPOSER_DANGER_BG = 'rgba(239, 29, 47, 0.16)'
-const COMPOSER_DANGER_BG_HOVER = 'rgba(239, 29, 47, 0.24)'
-const COMPOSER_DANGER_BORDER = 'rgba(239, 29, 47, 0.42)'
-const HEADER_SETTINGS_ICON_COLOR = '#7c6ef6'
+const COMPOSER_DANGER_RED = 'var(--desk-danger)'
+const COMPOSER_DANGER_BG = 'var(--desk-danger-soft)'
+const COMPOSER_DANGER_BG_HOVER = 'color-mix(in srgb, var(--desk-danger) 24%, transparent)'
+const COMPOSER_DANGER_BORDER = 'color-mix(in srgb, var(--desk-danger) 42%, transparent)'
+const HEADER_SETTINGS_ICON_COLOR = 'var(--desk-text-secondary)'
 
 export const AgentPanel: React.FC<AgentPanelProps> = ({
   rpc,
@@ -4824,10 +4824,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 <div
                   role="listbox"
                   aria-label={l('斜杠命令补全', 'Slash command suggestions')}
-                  className="absolute bottom-full left-0 right-0 mb-2 max-h-60 overflow-y-auto rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                  className="absolute bottom-full left-0 right-0 mb-2 max-h-60 overflow-y-auto rounded-xl p-1.5 flex flex-col gap-0.5 desk-popover"
                   style={{
                     zIndex: 65,
-                    boxShadow: '0 16px 40px rgba(0, 0, 0, 0.34)',
                   }}
                 >
                   {filteredSlashCommands.map((cmd, idx) => {
@@ -4923,8 +4922,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         aria-label={l('移除图片', 'Remove image')}
                         className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full flex items-center justify-center cursor-pointer transition-opacity opacity-85 hover:opacity-100"
                         style={{
-                          background: 'rgba(0, 0, 0, 0.62)',
-                          color: '#ffffff',
+                          background: 'var(--desk-bg-overlay)',
+                          color: 'var(--desk-text-primary)',
+                          border: '1px solid var(--desk-border)',
                         }}
                       >
                         <X size={10} />
@@ -5203,10 +5203,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
                       {reasoningPopoverOpen && (
                         <div
-                          className="absolute bottom-full left-0 mb-2 w-[16.5rem] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                          className="absolute bottom-full left-0 mb-2 w-[16.5rem] rounded-xl p-1.5 flex flex-col gap-0.5 desk-popover"
                           style={{
                             zIndex: 60,
-                            boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
                           }}
                         >
                           <div
@@ -5430,10 +5429,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
                             {policyPopoverOpen && (
                               <div
-                                className="absolute bottom-full left-0 mb-2 w-[18.5rem] rounded-xl p-1.5 flex flex-col gap-0.5 desk-surface-solid"
+                                className="absolute bottom-full left-0 mb-2 w-[18.5rem] rounded-xl p-1.5 flex flex-col gap-0.5 desk-popover"
                                 style={{
                                   zIndex: 60,
-                                  boxShadow: '0 16px 40px rgba(0, 0, 0, 0.38)',
                                 }}
                               >
                                 {isAcpComposer && (
@@ -5702,8 +5700,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer desk-pressable"
                       style={{
                         background: COMPOSER_DANGER_RED,
-                        color: '#ffffff',
-                        boxShadow: '0 2px 8px rgba(239, 29, 47, 0.36)',
+                        color: 'var(--desk-text-on-danger)',
                       }}
                       title={l('停止生成', 'Stop generating')}
                       aria-label={l('停止生成', 'Stop generating')}
@@ -5789,16 +5786,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           aria-modal="true"
           aria-label={lightboxImage.name}
           onClick={() => setLightboxImage(null)}
-          className="fixed inset-0 flex items-center justify-center p-6"
-          style={{ zIndex: 1300, background: 'rgba(0, 0, 0, 0.78)' }}
+          className="fixed inset-0 flex items-center justify-center p-6 desk-scrim"
+          style={{ zIndex: 1300 }}
         >
           <button
             type="button"
             onClick={() => setLightboxImage(null)}
             title={l('关闭预览 (Esc)', 'Close preview (Esc)')}
             aria-label={l('关闭预览', 'Close preview')}
-            className="absolute top-4 right-4 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer"
-            style={{ background: 'rgba(255, 255, 255, 0.16)', color: '#ffffff' }}
+            className="absolute top-4 right-4 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer desk-popover"
           >
             <X size={16} />
           </button>
@@ -5809,10 +5805,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             <img
               src={lightboxImage.url}
               alt={lightboxImage.name}
-              className="max-w-[90vw] max-h-[78vh] rounded-xl object-contain"
-              style={{ boxShadow: '0 20px 60px rgba(0, 0, 0, 0.5)' }}
+              className="max-w-[90vw] max-h-[78vh] rounded-xl object-contain desk-modal"
             />
-            <div className="text-[12px] px-3 py-1 rounded-full" style={{ background: 'rgba(0,0,0,0.55)', color: '#f5f5f7' }}>
+            <div className="text-[12px] px-3 py-1 rounded-full desk-popover">
               {lightboxImage.name}
               {lightboxImage.width && lightboxImage.height
                 ? ` · ${lightboxImage.width}×${lightboxImage.height}`
@@ -5842,7 +5837,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     >
       <div
         data-desk-panel
-        className={`relative w-full max-w-[1060px] h-[min(calc(var(--desk-overlay-vh,100vh)_*_0.82),760px)] flex flex-col overflow-hidden desk-material-strong ${motionClass(exiting, 'pop')}`}
+        className={`relative w-full max-w-[1060px] h-[min(calc(var(--desk-overlay-vh,100vh)_*_0.82),760px)] flex flex-col overflow-hidden desk-modal ${motionClass(exiting, 'pop')}`}
       >
         {panelBody}
       </div>

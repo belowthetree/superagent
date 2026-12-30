@@ -78,17 +78,11 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
     ) : toolCall.status === 'error' || toolCall.status === 'denied' ? (
       <XCircle size={13} style={{ color: 'var(--desk-danger)' }} />
     ) : toolCall.status === 'running' || toolCall.status === 'pending' ? (
-      <Loader2 size={13} className="animate-spin" style={{ color: 'var(--desk-running)' }} />
+      <Loader2 size={13} className="animate-spin" style={{ color: 'var(--desk-info)' }} />
     ) : null
 
   return (
-    <div
-      className="rounded-xl overflow-hidden text-[12px]"
-      style={{
-        background: 'var(--desk-bg-control)',
-        border: '1px solid var(--desk-border)',
-      }}
-    >
+    <div className="m-card overflow-hidden text-[length:var(--desk-fs-sm)]">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
@@ -98,7 +92,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
         <span className="font-medium shrink-0">{display.displayName}</span>
         {display.summary && (
           <span
-            className="truncate flex-1 font-mono text-[11px]"
+            className="truncate flex-1 font-mono text-[length:var(--desk-fs-xs)]"
             style={{ color: 'var(--desk-text-secondary)' }}
           >
             {display.summary}
@@ -113,7 +107,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
 
       {expanded && (
         <div
-          className="px-2.5 py-2 flex flex-col gap-1.5 font-mono text-[11px] max-h-[240px] overflow-auto"
+          className="px-2.5 py-2 flex flex-col gap-1.5 font-mono text-[length:var(--desk-fs-xs)] max-h-[240px] overflow-auto"
           style={{ borderTop: '1px solid var(--desk-separator)', background: 'var(--desk-code-bg)' }}
         >
           {detail?.type === 'shell' && (
@@ -137,7 +131,9 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
             return (
               <div className="flex flex-col">
                 {detail.filePath && (
-                  <div className="mb-1 opacity-75">{detail.filePath}</div>
+                  <div className="mb-1" style={{ color: 'var(--desk-text-secondary)' }}>
+                    {detail.filePath}
+                  </div>
                 )}
                 {lines.slice(0, 80).map((line, i) => (
                   <div
@@ -162,7 +158,9 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
 
           {detail?.type === 'read' && (
             <>
-              {detail.filePath && <div className="opacity-75">{detail.filePath}</div>}
+              {detail.filePath && (
+                <div style={{ color: 'var(--desk-text-secondary)' }}>{detail.filePath}</div>
+              )}
               {detail.content && (
                 <pre className="whitespace-pre-wrap m-0">{detail.content.slice(0, 4000)}</pre>
               )}
@@ -171,7 +169,9 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
 
           {detail?.type === 'write' && (
             <>
-              {detail.filePath && <div className="opacity-75">{detail.filePath}</div>}
+              {detail.filePath && (
+                <div style={{ color: 'var(--desk-text-secondary)' }}>{detail.filePath}</div>
+              )}
               {detail.content && (
                 <pre className="whitespace-pre-wrap m-0">{detail.content.slice(0, 4000)}</pre>
               )}

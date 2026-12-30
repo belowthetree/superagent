@@ -127,22 +127,24 @@ const DiffViewer: React.FC<{ lines: DiffLine[] }> = ({ lines }) => {
       {visibleLines.map((line, idx) => {
         const bg =
           line.type === 'add'
-            ? 'rgba(34, 197, 94, 0.14)'
+            ? 'var(--desk-success-soft)'
             : line.type === 'remove'
-              ? 'rgba(239, 68, 68, 0.14)'
+              ? 'var(--desk-danger-soft)'
               : line.type === 'header'
                 ? 'var(--desk-bg-control)'
                 : 'transparent'
         const color =
           line.type === 'add'
-            ? '#15803d'
+            ? 'var(--desk-success)'
             : line.type === 'remove'
-              ? '#b91c1c'
+              ? 'var(--desk-danger)'
               : line.type === 'header'
                 ? 'var(--desk-text-secondary)'
                 : 'var(--desk-text-primary)'
         const highlightBg =
-          line.type === 'add' ? 'rgba(34, 197, 94, 0.30)' : 'rgba(239, 68, 68, 0.28)'
+          line.type === 'add'
+            ? 'color-mix(in srgb, var(--desk-success) 30%, transparent)'
+            : 'color-mix(in srgb, var(--desk-danger) 28%, transparent)'
         return (
           <div
             key={`${idx}-${line.type}`}
@@ -157,7 +159,10 @@ const DiffViewer: React.FC<{ lines: DiffLine[] }> = ({ lines }) => {
                     key={si}
                     style={
                       seg.changed
-                        ? { background: highlightBg, borderRadius: '2px' }
+                        ? {
+                            background: highlightBg,
+                            borderRadius: 'var(--desk-radius-xs)',
+                          }
                         : undefined
                     }
                   >

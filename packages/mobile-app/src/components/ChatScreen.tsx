@@ -444,8 +444,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <ArrowLeft size={16} />
         </button>
         <div className="flex-1 min-w-0">
-          <div className="font-semibold text-[14.5px] truncate">{meta?.title ?? '对话'}</div>
-          <div className="flex items-center gap-1.5 text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          <div className="font-semibold text-[length:var(--desk-fs-md)] truncate">{meta?.title ?? '对话'}</div>
+          <div className="flex items-center gap-1.5 text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
             {workspaceName && <span className="truncate">{workspaceName}</span>}
             {contextPercent !== null && <span className="font-mono">CTX {contextPercent}%</span>}
           </div>
@@ -454,7 +454,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <button
             type="button"
             onClick={() => void onCancelRun(timeline!.activeRun!.runId)}
-            className="m-btn m-btn-danger py-1 px-2 text-[11.5px]"
+            className="m-btn m-btn-danger py-1 px-2 text-[length:var(--desk-fs-xs)]"
           >
             <Square size={11} />
             <span>中止</span>
@@ -491,10 +491,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 key={t.id}
                 type="button"
                 onClick={() => onSelectSession(t.id)}
-                className="min-h-[34px] max-w-[190px] px-2.5 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 shrink-0"
+                className="min-h-[34px] max-w-[190px] px-2.5 py-1.5 rounded-full text-[length:var(--desk-fs-xs)] font-medium flex items-center gap-1.5 shrink-0"
                 style={{
-                  background: active ? 'var(--desk-accent)' : 'var(--desk-bg-control)',
-                  color: active ? 'var(--desk-text-on-accent)' : 'var(--desk-text-primary)',
+                  background: active ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
+                  color: active ? 'var(--desk-accent)' : 'var(--desk-text-primary)',
                 }}
               >
                 <span
@@ -504,7 +504,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                       t.status === 'waiting-approval'
                         ? 'var(--desk-warning)'
                         : t.status === 'running'
-                          ? 'var(--desk-running)'
+                          ? 'var(--desk-info)'
                           : active
                             ? 'currentColor'
                             : 'var(--desk-text-secondary)',
@@ -527,7 +527,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <button
             type="button"
             onClick={() => void handleAddAgentTab()}
-            className="px-2 py-1 rounded-full text-[11.5px] flex items-center gap-1 shrink-0"
+            className="px-2 py-1 rounded-full text-[length:var(--desk-fs-xs)] flex items-center gap-1 shrink-0"
             style={{ background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }}
           >
             <Plus size={12} />
@@ -537,7 +537,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <button
               type="button"
               onClick={() => setShowArchivedTabs((v) => !v)}
-              className="px-2 py-1 rounded-full text-[11.5px] flex items-center gap-1 shrink-0"
+              className="px-2 py-1 rounded-full text-[length:var(--desk-fs-xs)] flex items-center gap-1 shrink-0"
               style={{ background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }}
             >
               <ArchiveRestore size={12} />
@@ -556,7 +556,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <button
               key={t.id}
               type="button"
-              className="m-btn text-[11px] py-1 px-2"
+              className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-2"
               onClick={() =>
                 void invoke('agent.restoreAgentTab', { sessionId: t.id }).then(() => {
                   setShowArchivedTabs(false)
@@ -576,7 +576,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         {timeline?.hasOlder && timeline.nextBeforeMessageId && (
           <button
             type="button"
-            className="m-btn self-center text-[11.5px]"
+            className="m-btn self-center text-[length:var(--desk-fs-xs)]"
             onClick={() => void onFetchOlder(sessionId, timeline.nextBeforeMessageId!)}
           >
             加载更早消息
@@ -586,14 +586,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         {turns.map((entry) => {
           if (entry.entryKind === 'summary') {
             return (
-              <div key={entry.id} className="m-card p-2.5 text-[11.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+              <div key={entry.id} className="m-card p-2.5 text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
                 {entry.message.content}
               </div>
             )
           }
           if (entry.entryKind === 'error') {
             return (
-              <div key={entry.id} className="m-card p-2.5 text-[12px]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
+              <div key={entry.id} className="m-card p-2.5 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
                 {entry.message.content}
               </div>
             )
@@ -604,14 +604,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               {entry.userMessage && (
                 <div className="self-end max-w-[88%] flex flex-col items-end gap-1">
                   {entry.userMessage.provenance && entry.userMessage.provenance.senderKind !== 'user' && (
-                    <span className="m-chip m-chip-warning text-[10px]">
+                    <span className="m-chip m-chip-warning text-[length:var(--desk-fs-xs)]">
                       来源：{entry.userMessage.provenance.senderKind}
                     </span>
                   )}
-                  <div
-                    className="rounded-2xl rounded-tr-sm px-3 py-2 text-[13.5px] whitespace-pre-wrap break-words"
-                    style={{ background: 'var(--desk-accent)', color: 'var(--desk-text-on-accent)' }}
-                  >
+                  <div className="m-card m-bubble-user px-3 py-2 text-[length:var(--desk-fs-base)] whitespace-pre-wrap break-words">
                     {entry.userMessage.content}
                   </div>
                   {(entry.userMessage.attachments ?? []).map((att) => {
@@ -623,7 +620,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                         key={att.id}
                         type="button"
                         onClick={() => void handleLoadAttachment(att.id)}
-                        className="m-btn text-[11px] py-1 px-2"
+                        className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-2"
                       >
                         加载图片：{att.name}
                       </button>
@@ -638,7 +635,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     if (b.kind === 'thought') {
                       const open = expandedThoughts.has(b.id)
                       return (
-                        <div key={b.id || bi} className="rounded-xl px-2.5 py-1.5 text-[11.5px]" style={{ background: 'var(--desk-bg-control)' }}>
+                        <div key={b.id || bi} className="m-card px-2.5 py-1.5 text-[length:var(--desk-fs-xs)]">
                           <button
                             type="button"
                             onClick={() =>
@@ -656,7 +653,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                             <span>思考过程</span>
                           </button>
                           {open && (
-                            <div className="mt-1 whitespace-pre-wrap opacity-80">{b.text}</div>
+                            <div
+                              className="mt-1 whitespace-pre-wrap"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                            >
+                              {b.text}
+                            </div>
                           )}
                         </div>
                       )
@@ -687,7 +689,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               if (b.kind === 'thought') {
                 const open = expandedThoughts.has(b.id)
                 return (
-                  <div key={b.id || bi} className="rounded-xl px-2.5 py-1.5 text-[11.5px]" style={{ background: 'var(--desk-bg-control)' }}>
+                  <div key={b.id || bi} className="m-card px-2.5 py-1.5 text-[length:var(--desk-fs-xs)]">
                     <button
                       type="button"
                       onClick={() =>
@@ -704,7 +706,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                       {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                       <span>思考中…</span>
                     </button>
-                    {open && <div className="mt-1 whitespace-pre-wrap opacity-80">{b.text}</div>}
+                    {open && (
+                      <div
+                        className="mt-1 whitespace-pre-wrap"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        {b.text}
+                      </div>
+                    )}
                   </div>
                 )
               }
@@ -732,15 +741,15 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         {/* Queued messages tray */}
         {(timeline?.queue ?? []).length > 0 && (
           <div className="m-card p-2.5 flex flex-col gap-1.5">
-            <div className="text-[11px] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
+            <div className="text-[length:var(--desk-fs-xs)] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
               排队消息 ({timeline!.queue.length})
             </div>
             {timeline!.queue.map((q) => (
-              <div key={q.runId} className="rounded-lg p-2 flex items-center gap-2 text-[12px]" style={{ background: 'var(--desk-bg-control)' }}>
+              <div key={q.runId} className="m-card p-2 flex items-center gap-2 text-[length:var(--desk-fs-sm)]">
                 <span className="flex-1 truncate">{q.prompt}</span>
                 <button
                   type="button"
-                  className="m-btn text-[10.5px] py-1 px-1.5"
+                  className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-1.5"
                   onClick={() =>
                     void (onSendQueuedNow
                       ? onSendQueuedNow(sessionId, q.runId)
@@ -751,7 +760,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 </button>
                 <button
                   type="button"
-                  className="m-btn text-[10.5px] py-1 px-1.5"
+                  className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-1.5"
                   onClick={() =>
                     void (onEditQueuedMessage
                       ? onEditQueuedMessage(sessionId, q.runId)
@@ -790,12 +799,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         style={{ background: 'var(--desk-bg-surface)', borderTop: '1px solid var(--desk-separator)' }}
       >
         {error && (
-          <div className="text-[11.5px] px-2 py-1 rounded-lg" style={{ background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)' }}>
+          <div className="m-notice m-notice-danger text-[length:var(--desk-fs-xs)] px-2 py-1">
             {error}
           </div>
         )}
         {notice && (
-          <div className="text-[11.5px] px-2 py-1 rounded-lg" style={{ background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }}>
+          <div className="m-notice text-[length:var(--desk-fs-xs)] px-2 py-1">
             {notice}
           </div>
         )}
@@ -808,11 +817,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 key={cmd.name}
                 type="button"
                 onClick={() => updateInput(`/${cmd.name} `)}
-                className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-[12px]"
+                className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-[length:var(--desk-fs-sm)]"
                 style={{ borderBottom: '1px solid var(--desk-separator)' }}
               >
                 <span className="font-mono font-medium">/{cmd.name}</span>
-                <span className="truncate text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                <span className="truncate text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
                   {cmd.description}
                 </span>
               </button>
@@ -832,7 +841,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   updateInput(res.text)
                   setFileSuggestions([])
                 }}
-                className="w-full px-3 py-1.5 text-left text-[11.5px] font-mono truncate"
+                className="w-full px-3 py-1.5 text-left text-[length:var(--desk-fs-xs)] font-mono truncate"
                 style={{ borderBottom: '1px solid var(--desk-separator)' }}
               >
                 {entry.kind === 'directory' ? '📁 ' : '📄 '}
@@ -856,8 +865,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 <button
                   type="button"
                   onClick={() => setPendingImages((prev) => prev.filter((_, idx) => idx !== i))}
-                  className="absolute -top-1 -right-1 w-4 h-4 rounded-full flex items-center justify-center text-white"
-                  style={{ background: 'var(--desk-danger)' }}
+                  className="absolute -top-1 -right-1 w-4 h-4 rounded-full flex items-center justify-center"
+                  style={{ background: 'var(--desk-danger)', color: 'var(--desk-text-on-accent)' }}
                 >
                   <X size={10} />
                 </button>
@@ -875,7 +884,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 userEditedComposerRef.current.model = true
                 setSelectedModel(e.target.value)
               }}
-              className="m-field py-1 px-2 text-[11px] w-auto shrink-0"
+              className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto shrink-0"
             >
               {discovery.models.map((m) => (
                 <option key={m.id} value={m.id}>
@@ -897,7 +906,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   userEditedComposerRef.current.mode = true
                   setSelectedMode(e.target.value)
                 }}
-                className="m-field py-1 px-2 text-[11px] w-auto"
+                className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto"
                 style={{
                   color: activeModeObj?.isDangerous ? 'var(--desk-danger)' : undefined,
                   borderColor: activeModeObj?.isDangerous ? 'var(--desk-danger)' : undefined,
@@ -918,7 +927,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 userEditedComposerRef.current.effort = true
                 setSelectedEffort(e.target.value)
               }}
-              className="m-field py-1 px-2 text-[11px] w-auto shrink-0"
+              className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto shrink-0"
             >
               <option value="">思考：默认</option>
               {discovery!.reasoningOptions!.map((o) => (

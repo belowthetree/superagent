@@ -674,7 +674,10 @@ export const RemoteBridgeSettingsTab: React.FC<RemoteBridgeSettingsTabProps> = (
             className="rounded-xl p-3 flex flex-col sm:flex-row gap-3 items-center"
             style={{ background: 'var(--desk-bg-surface)', border: '1px solid var(--desk-separator)' }}
           >
-            <div className="bg-white p-2 rounded-lg shrink-0">
+            <div
+              className="p-2 rounded-[var(--desk-radius-sm)] shrink-0"
+              style={{ background: 'var(--desk-bg-surface)' }}
+            >
               <svg
                 width={148}
                 height={148}
@@ -683,8 +686,8 @@ export const RemoteBridgeSettingsTab: React.FC<RemoteBridgeSettingsTabProps> = (
                 aria-label={l('移动端配对二维码', 'Mobile pairing QR code')}
                 shapeRendering="crispEdges"
               >
-                <rect width={qrSvg.size} height={qrSvg.size} fill="#ffffff" />
-                <path d={qrSvg.pathD} fill="#111827" />
+                <rect width={qrSvg.size} height={qrSvg.size} fill="var(--desk-bg-surface)" />
+                <path d={qrSvg.pathD} fill="var(--desk-text-primary)" />
               </svg>
             </div>
             <div className="min-w-0 flex-1 flex flex-col gap-2">

@@ -4,7 +4,6 @@ import {
   DECK_PARKED_HEADER_H_DIP,
   DECK_PARKED_OUTER_PAD_DIP,
   DECK_PARKED_PREVIEW_INSET_DIP,
-  resolveShellChromeTheme,
   type AppearanceState,
   type DeckParkedWindowInfo,
   type DeckState,
@@ -35,8 +34,9 @@ function parseHashParams(): { displayId?: string; hwnd?: string } {
   return { displayId, hwnd }
 }
 
-const FOCUSED_RING_SHADOW = 'inset 0 0 0 1px rgba(96, 165, 250, 0.45)'
-const UNFOCUSED_CARD_SHADOW = 'none'
+/** 聚焦态统一走 `--desk-info`，不再自造蓝色。 */
+const FOCUSED_BORDER = '2px solid var(--desk-info)'
+const UNFOCUSED_BORDER = '1px solid var(--desk-border)'
 
 export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const { l } = useI18n()
@@ -46,7 +46,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   useEffect(() => {
     void rpc
       .invoke<{ theme?: ThemeTokens }>('scene.load')
-      .then((s) => s?.theme && applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false }))
+      .then((s) => s?.theme && applyThemeToDocument(s.theme, { animate: false }))
       .catch(() => undefined)
 
     void rpc
@@ -79,7 +79,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     }
 
     const unsubs = [
-      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(resolveShellChromeTheme(t))),
+      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
       rpc.on<AppearanceState>('appearance:changed', (st) => {
         if (st) applyAppearanceToDocument(st, { scaleRootRem: false })
       }),
@@ -167,7 +167,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       className="fixed inset-0 select-none overflow-hidden"
       style={{
         padding: `${DECK_PARKED_OUTER_PAD_DIP}px`,
-        background: 'var(--desk-bg-surface-strong, #ffffff)',
+        background: 'var(--desk-bg-surface-strong)',
       }}
     >
       <div
@@ -175,33 +175,28 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         tabIndex={0}
         onClick={handleUnpark}
         title={l('{title} · 点击或按 Enter 插回堆叠卡片', '{title} · Click or press Enter to restore', { title })}
-        className="w-full h-full flex flex-col overflow-hidden rounded-[8px] cursor-pointer outline-none"
+        className="w-full h-full flex flex-col overflow-hidden rounded-[var(--desk-radius-sm)] cursor-pointer outline-none"
         style={{
-          background: 'var(--desk-bg-surface-strong, #ffffff)',
-          border: focused
-            ? '3px solid #60a5fa'
-            : '1px solid var(--desk-border, rgba(15, 23, 42, 0.12))',
-          boxShadow: focused ? FOCUSED_RING_SHADOW : UNFOCUSED_CARD_SHADOW,
+          background: 'var(--desk-bg-surface-strong)',
+          border: focused ? FOCUSED_BORDER : UNFOCUSED_BORDER,
         }}
       >
         <div
           className="flex items-center gap-1.5 px-2.5 shrink-0"
           style={{
             height: `${DECK_PARKED_HEADER_H_DIP}px`,
-            borderBottom: '1px solid var(--desk-border, rgba(15, 23, 42, 0.08))',
-            background: focused
-              ? 'rgba(96, 165, 250, 0.18)'
-              : 'var(--desk-bg-surface-strong, #ffffff)',
+            borderBottom: '1px solid var(--desk-border)',
+            background: focused ? 'var(--desk-info-soft)' : 'var(--desk-bg-surface-strong)',
           }}
         >
           {meta?.iconDataUrl ? (
-            <img src={meta.iconDataUrl} alt="" className="w-3.5 h-3.5 rounded-[3px] shrink-0" draggable={false} />
+            <img src={meta.iconDataUrl} alt="" className="w-3.5 h-3.5 rounded-[var(--desk-radius-xs)] shrink-0" draggable={false} />
           ) : (
             <span
-              className="w-3.5 h-3.5 rounded-[4px] flex items-center justify-center text-[9px] font-semibold shrink-0"
+              className="w-3.5 h-3.5 rounded-[var(--desk-radius-xs)] flex items-center justify-center text-[9px] font-semibold shrink-0"
               style={{
-                background: focused ? 'rgba(96, 165, 250, 0.24)' : 'var(--desk-bg-control, #f1f5f9)',
-                color: focused ? 'var(--desk-accent, #2563eb)' : 'var(--desk-text-primary, #0f172a)',
+                background: focused ? 'var(--desk-info-soft)' : 'var(--desk-bg-control)',
+                color: focused ? 'var(--desk-info)' : 'var(--desk-text-primary)',
               }}
             >
               {monogram}
@@ -209,7 +204,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           )}
           <span
             className="flex-1 min-w-0 truncate text-[11px] font-medium"
-            style={{ color: 'var(--desk-text-primary, #0f172a)' }}
+            style={{ color: 'var(--desk-text-primary)' }}
           >
             {title}
           </span>
@@ -217,8 +212,8 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             <span
               className="text-[10px] tabular-nums px-1.5 py-0.5 rounded-full shrink-0"
               style={{
-                background: focused ? 'rgba(96, 165, 250, 0.22)' : 'var(--desk-bg-control, #f1f5f9)',
-                color: focused ? 'var(--desk-accent, #2563eb)' : 'var(--desk-text-secondary, #64748b)',
+                background: focused ? 'var(--desk-info-soft)' : 'var(--desk-bg-control)',
+                color: focused ? 'var(--desk-info)' : 'var(--desk-text-secondary)',
               }}
             >
               {state.index + 1}/{state.total}
@@ -227,7 +222,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           {focused ? (
             <span
               className="flex items-center gap-0.5 text-[10px] font-medium shrink-0"
-              style={{ color: 'var(--desk-accent, #2563eb)' }}
+              style={{ color: 'var(--desk-info)' }}
             >
               <CornerDownLeft size={10} />
               {l('插回', 'Restore')}
@@ -236,7 +231,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             <CornerDownLeft
               size={11}
               className="shrink-0 opacity-50"
-              style={{ color: 'var(--desk-text-secondary, #64748b)' }}
+              style={{ color: 'var(--desk-text-secondary)' }}
             />
           )}
         </div>
@@ -245,7 +240,7 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           className="flex-1 min-h-0 flex items-center justify-center overflow-hidden"
           style={{
             padding: `${DECK_PARKED_PREVIEW_INSET_DIP}px`,
-            background: 'var(--desk-bg-control, #f8fafc)',
+            background: 'var(--desk-bg-control)',
           }}
         >
           {!hasLiveThumbnail && (
@@ -256,8 +251,8 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 <div
                   className="w-8 h-8 rounded-lg flex items-center justify-center text-[13px] font-semibold"
                   style={{
-                    background: 'var(--desk-bg-surface, #e2e8f0)',
-                    color: 'var(--desk-text-primary, #0f172a)',
+                    background: 'var(--desk-bg-surface)',
+                    color: 'var(--desk-text-primary)',
                   }}
                 >
                   {monogram}
@@ -265,13 +260,13 @@ export const ParkedWindowApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
               )}
               <div
                 className="text-[11px] font-medium max-w-full truncate"
-                style={{ color: 'var(--desk-text-primary, #0f172a)' }}
+                style={{ color: 'var(--desk-text-primary)' }}
               >
                 {title}
               </div>
               <div
                 className="text-[9.5px]"
-                style={{ color: 'var(--desk-text-secondary, #64748b)' }}
+                style={{ color: 'var(--desk-text-secondary)' }}
               >
                 {l('点击或 Enter 插回', 'Click or Enter to restore')}
               </div>

@@ -170,9 +170,9 @@ const ALERT_META: Record<
   MarkdownAlertType,
   { color: string; Icon: React.FC<{ size?: number; className?: string }> }
 > = {
-  note: { color: '#3b82f6', Icon: Info },
+  note: { color: 'var(--desk-info)', Icon: Info },
   tip: { color: 'var(--desk-success)', Icon: Lightbulb },
-  important: { color: '#8b5cf6', Icon: MessageSquareWarning },
+  important: { color: 'var(--desk-accent)', Icon: MessageSquareWarning },
   warning: { color: 'var(--desk-warning)', Icon: AlertTriangle },
   caution: { color: 'var(--desk-danger)', Icon: OctagonAlert },
 }
@@ -297,8 +297,12 @@ const MarkdownImage: React.FC<{
       <span
         className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] max-w-full align-middle"
         style={{
-          background: isUser ? 'rgba(255,255,255,0.16)' : 'var(--desk-bg-control)',
-          border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+          background: isUser
+            ? 'color-mix(in srgb, var(--desk-text-on-accent) 16%, transparent)'
+            : 'var(--desk-bg-control)',
+          border: isUser
+            ? '1px solid color-mix(in srgb, var(--desk-text-on-accent) 24%, transparent)'
+            : '1px solid var(--desk-separator)',
           color: isUser ? 'inherit' : 'var(--desk-text-secondary)',
         }}
       >
@@ -323,7 +327,9 @@ const MarkdownImage: React.FC<{
       onError={() => setFailed(true)}
       className="max-w-full max-h-[420px] h-auto rounded-lg object-contain block my-1"
       style={{
-        border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+        border: isUser
+          ? '1px solid color-mix(in srgb, var(--desk-text-on-accent) 24%, transparent)'
+          : '1px solid var(--desk-separator)',
       }}
     />
   )
@@ -483,7 +489,9 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
         <hr
           className="my-1.5 border-0 h-px w-full"
           style={{
-            background: isUser ? 'rgba(255,255,255,0.28)' : 'var(--desk-separator)',
+            background: isUser
+              ? 'color-mix(in srgb, var(--desk-text-on-accent) 28%, transparent)'
+              : 'var(--desk-separator)',
           }}
         />
       ),
@@ -574,8 +582,12 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
             className="px-1 py-0.5 rounded font-mono break-all"
             style={{
               fontSize: 'var(--desk-fs-code)',
-              background: isUser ? 'rgba(255,255,255,0.16)' : 'var(--desk-bg-control)',
-              border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+              background: isUser
+                ? 'color-mix(in srgb, var(--desk-text-on-accent) 16%, transparent)'
+                : 'var(--desk-bg-control)',
+              border: isUser
+                ? '1px solid color-mix(in srgb, var(--desk-text-on-accent) 24%, transparent)'
+                : '1px solid var(--desk-separator)',
             }}
           >
             {children}
@@ -602,8 +614,10 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
               style={
                 isUser
                   ? {
-                      borderLeft: '3px solid rgba(255,255,255,0.72)',
-                      background: 'rgba(255,255,255,0.14)',
+                      borderLeft:
+                        '3px solid color-mix(in srgb, var(--desk-text-on-accent) 72%, transparent)',
+                      background:
+                        'color-mix(in srgb, var(--desk-text-on-accent) 14%, transparent)',
                     }
                   : {
                       borderLeft: `3px solid ${meta.color}`,
@@ -631,8 +645,9 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
             style={
               isUser
                 ? {
-                    borderLeft: '3px solid rgba(255,255,255,0.55)',
-                    background: 'rgba(255,255,255,0.12)',
+                    borderLeft:
+                      '3px solid color-mix(in srgb, var(--desk-text-on-accent) 55%, transparent)',
+                    background: 'color-mix(in srgb, var(--desk-text-on-accent) 12%, transparent)',
                   }
                 : {
                     borderLeft: '3px solid var(--desk-accent)',
@@ -649,7 +664,9 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
         <div
           className="overflow-x-auto max-w-full rounded-lg min-w-0"
           style={{
-            border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+            border: isUser
+              ? '1px solid color-mix(in srgb, var(--desk-text-on-accent) 24%, transparent)'
+              : '1px solid var(--desk-separator)',
           }}
         >
           <table className="w-full border-collapse" style={{ fontSize: 'var(--desk-fs-sm)' }}>
@@ -660,7 +677,9 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
       thead: ({ children }) => (
         <thead
           style={{
-            background: isUser ? 'rgba(255,255,255,0.14)' : 'var(--desk-bg-control)',
+            background: isUser
+              ? 'color-mix(in srgb, var(--desk-text-on-accent) 14%, transparent)'
+              : 'var(--desk-bg-control)',
           }}
         >
           {children}
@@ -677,7 +696,9 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
             style={{
               ...style,
               textAlign,
-              borderBottom: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+              borderBottom: isUser
+                ? '1px solid color-mix(in srgb, var(--desk-text-on-accent) 24%, transparent)'
+                : '1px solid var(--desk-separator)',
             }}
           >
             {children}
@@ -745,7 +766,9 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
               data-footnotes=""
               className={`desk-md-footnotes mt-2 pt-2 border-t min-w-0 max-w-full ${sClass ?? ''}`}
               style={{
-                borderColor: isUser ? 'rgba(255,255,255,0.22)' : 'var(--desk-separator)',
+                borderColor: isUser
+                  ? 'color-mix(in srgb, var(--desk-text-on-accent) 22%, transparent)'
+                  : 'var(--desk-separator)',
                 fontSize: 'var(--desk-fs-xs)',
                 color: isUser ? 'inherit' : 'var(--desk-text-secondary)',
               }}
@@ -761,8 +784,12 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
           open={open}
           className="desk-md-details rounded-lg overflow-hidden min-w-0 max-w-full"
           style={{
-            background: isUser ? 'rgba(255,255,255,0.1)' : 'var(--desk-bg-control)',
-            border: isUser ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--desk-separator)',
+            background: isUser
+              ? 'color-mix(in srgb, var(--desk-text-on-accent) 10%, transparent)'
+              : 'var(--desk-bg-control)',
+            border: isUser
+              ? '1px solid color-mix(in srgb, var(--desk-text-on-accent) 24%, transparent)'
+              : '1px solid var(--desk-separator)',
           }}
         >
           {children}
@@ -778,9 +805,12 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
           className="px-1.5 py-0.5 rounded font-mono"
           style={{
             fontSize: 'var(--desk-fs-xs)',
-            background: isUser ? 'rgba(255,255,255,0.18)' : 'var(--desk-bg-control)',
-            border: isUser ? '1px solid rgba(255,255,255,0.32)' : '1px solid var(--desk-separator)',
-            boxShadow: isUser ? undefined : '0 1px 0 var(--desk-separator)',
+            background: isUser
+              ? 'color-mix(in srgb, var(--desk-text-on-accent) 18%, transparent)'
+              : 'var(--desk-bg-control)',
+            border: isUser
+              ? '1px solid color-mix(in srgb, var(--desk-text-on-accent) 32%, transparent)'
+              : '1px solid var(--desk-separator)',
           }}
         >
           {children}
@@ -792,7 +822,9 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
         <mark
           className="px-1 rounded-sm"
           style={{
-            background: isUser ? 'rgba(255,255,255,0.28)' : 'var(--desk-warning-soft)',
+            background: isUser
+              ? 'color-mix(in srgb, var(--desk-text-on-accent) 28%, transparent)'
+              : 'var(--desk-warning-soft)',
             color: 'inherit',
           }}
         >

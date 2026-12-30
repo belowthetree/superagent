@@ -15,7 +15,6 @@ import {
   formatDisplayBadge,
   getHighestNotificationLevel,
   resolveDisplayTopbarMode,
-  resolveShellChromeTheme,
   resolveSystemLocale,
 } from '@superagent/shared'
 import type {
@@ -61,7 +60,6 @@ import { BundleImportModal, PermissionModal } from './compositor/permission-moda
 import {
   applyAppearanceToDocument,
   applyThemeToDocument,
-  themeTokensToCssVars,
 } from './compositor/theme-engine'
 import { parseWindowHashParams } from './window-hash'
 
@@ -163,32 +161,26 @@ export class LazyChunkErrorBoundary extends React.Component<
           style={{ pointerEvents: 'auto' }}
         >
           <div
-            className="max-w-sm rounded-xl px-4 py-3 text-xs flex flex-col gap-2"
-            style={{
-              background: 'var(--desk-bg-surface, rgba(24, 24, 27, 0.92))',
-              color: 'var(--desk-text-primary, #f4f4f5)',
-              border: '1px solid var(--desk-border, rgba(255, 255, 255, 0.14))',
-            }}
+            className="max-w-sm rounded-[var(--desk-radius-lg)] px-4 py-3 text-xs flex flex-col gap-2 desk-modal"
           >
             <div className="font-semibold">组件加载异常 / Module failed to load</div>
             {this.state.message && (
-              <div className="opacity-75 break-words">{this.state.message}</div>
+              <div style={{ color: 'var(--desk-text-secondary)' }} className="break-words">
+                {this.state.message}
+              </div>
             )}
             <div className="flex items-center gap-2 pt-1">
               <button
                 type="button"
                 onClick={this.handleRetry}
-                className="px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer"
-                style={{
-                  background: 'var(--desk-bg-control, rgba(255, 255, 255, 0.12))',
-                }}
+                className="desk-btn desk-btn-sm desk-pressable"
               >
                 重试 / Retry
               </button>
               <button
                 type="button"
                 onClick={() => window.location.reload()}
-                className="px-2.5 py-1 rounded-md text-xs opacity-80 cursor-pointer"
+                className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
               >
                 刷新 / Reload
               </button>
@@ -225,7 +217,6 @@ interface DragRuntime {
 }
 
 const DRAG_MIN = { x: 8, y: 50, w: 200, h: 150 }
-const SELECTION_GLOW = '0 0 0 7px color-mix(in srgb, var(--desk-accent) 26%, transparent)'
 
 function useAppearanceSync(rpc: HostRpcService, opts?: { scaleRootRem?: boolean }): void {
   const scaleRootRem = opts?.scaleRootRem
@@ -523,7 +514,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     const el = nodeElsRef.current.get(node.id) ?? null
     if (el) el.style.willChange = mode === 'move' ? 'transform' : 'width, height'
     const showHeader = store.editMode || !node.frameless
-    const headerHeight = showHeader ? (isNeumorph ? 36 : 28) : 0
+    const headerHeight = showHeader ? 28 : 0
     const borderPx = store.editMode ? 2 : 1
     dragRef.current = {
       nodeId: node.id,
@@ -596,10 +587,6 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     ...wallpaperCfg,
     ...store.scene.wallpaperProps,
   }
-  const isNeumorph =
-    store.scene.theme.presetId === 'neumorph-light' ||
-    store.scene.theme.presetId === 'neumorph-dark'
-  const chromeTheme = resolveShellChromeTheme(store.scene.theme)
   // 浮层在退出动画期间仍会保持挂载；原生 Tier 2 视图必须等到动画结束后再恢复显示，
   // 因此遮挡状态依据 `mounted` 而非开关布尔值。
   const inspectorPresence = usePresence(store.editMode)
@@ -710,7 +697,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             <LazyWallpaperPlugin
               theme={store.scene.theme}
               editMode={store.editMode}
-              style={(effectiveWallpaperProps.style as 'neumorph' | 'aurora' | 'mesh' | 'grid' | 'solid') ?? 'neumorph'}
+              style={(effectiveWallpaperProps.style as 'flat' | 'solid') ?? 'flat'}
               showGridLines={Boolean(effectiveWallpaperProps.showGridLines)}
               intensity={Number(effectiveWallpaperProps.intensity ?? 0.7)}
               motion={effectiveWallpaperProps.motion !== false}
@@ -769,17 +756,16 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   flexDirection: 'column',
                   overflow: 'hidden',
                   contain: 'layout paint style',
-                  borderRadius: isFrameless ? 0 : 'var(--desk-radius)',
-                  background: isFrameless ? 'transparent' : 'var(--desk-surface-convex, var(--desk-bg-surface))',
+                  borderRadius: isFrameless ? 0 : 'var(--desk-radius-lg)',
+                  background: isFrameless ? 'transparent' : 'var(--desk-bg-surface)',
                   border:
                     store.editMode && isSelected
                       ? '2px solid var(--desk-border-active)'
                       : isFrameless
                         ? '1px solid transparent'
                         : '1px solid var(--desk-border)',
-                  boxShadow: isFrameless
-                    ? 'none'
-                    : `${isDragging ? 'var(--desk-shadow-lifted)' : 'var(--desk-shadow)'}${isSelected ? `, ${SELECTION_GLOW}` : ''}`,
+                  // 画布挂件为 elevation 0（靠描边与底色差）；仅拖拽中抬起为浮层。
+                  boxShadow: isFrameless || !isDragging ? 'none' : 'var(--desk-shadow-1)',
                   // 选中高亮环绘制在 border box 之外，这样粗细变化不会导致挂件重排。
                   outline: isSelected ? `${store.editMode ? 3 : 2}px solid var(--desk-accent)` : 'none',
                   outlineOffset: 1,
@@ -791,7 +777,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 {showHeader && (
                   <div
                     onPointerDown={(e) => startDrag(node, 'move', e)}
-                    className={`${isNeumorph ? 'h-9' : 'h-7'} shrink-0 flex items-center justify-between px-3 gap-2 select-none`}
+                    className={`h-7 shrink-0 flex items-center justify-between px-3 gap-2 select-none`}
                     style={{
                       cursor: node.locked ? 'default' : isDragging ? 'grabbing' : 'grab',
                       borderBottom: '1px solid var(--desk-separator)',
@@ -843,7 +829,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       <button
                         title={l('AI 局部魔改界面', 'Modify widget with AI')}
                         onClick={() => openAgentModify(plugin.manifest.id)}
-                        className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                        className="desk-icon-btn desk-icon-btn-sm desk-pressable"
                         style={{ color: 'var(--desk-accent)' }}
                       >
                         <Wand2 size={12} />
@@ -852,7 +838,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                         <button
                           title={l('切换无边框', 'Toggle frameless')}
                           onClick={() => store.updateNode(node.id, { frameless: !node.frameless })}
-                          className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                          className="desk-icon-btn desk-icon-btn-sm desk-pressable"
                         >
                           <Frame size={12} />
                         </button>
@@ -862,14 +848,14 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                           <button
                             title={l('置顶', 'Bring to front')}
                             onClick={() => store.bringToFront(node.id)}
-                            className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                            className="desk-icon-btn desk-icon-btn-sm desk-pressable"
                           >
                             <ArrowUpToLine size={12} />
                           </button>
                           <button
                             title={l('重启插件', 'Restart plugin')}
                             onClick={() => void rpc.invoke('sandbox.restartPlugin', plugin.manifest.id)}
-                            className="desk-pressable w-[22px] h-[22px] flex items-center justify-center rounded-[5px] cursor-pointer"
+                            className="desk-icon-btn desk-icon-btn-sm desk-pressable"
                           >
                             <RotateCcw size={12} />
                           </button>
@@ -891,7 +877,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                       rpc={rpc}
                       occluded={tier2Occluded}
                       rect={{ x: node.x, y: node.y, w: node.w, h: node.h }}
-                      headerHeight={showHeader ? (isNeumorph ? 36 : 28) : 0}
+                      headerHeight={showHeader ? 28 : 0}
                       displayId={currentDisplay?.id}
                       shouldPreserveOnUnmount={() => store.hasVisibleNode(node.id)}
                       onAiRepair={(id) => openAgentRepair(id, plugin.lastError || l('插件异常或熔断', 'Plugin error or circuit-broken'))}
@@ -943,20 +929,14 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                   cursor: 'nwse-resize',
                   borderRadius: 999,
                   background: 'var(--desk-accent)',
-                  boxShadow: isNeumorph
-                    ? 'var(--desk-shadow-sm)'
-                    : '0 0 0 2px var(--desk-bg-surface-strong), 0 2px 6px rgba(0, 0, 0, 0.28)',
+                  boxShadow: '0 0 0 2px var(--desk-bg-surface-strong)',
                 }}
               />
             )
           })}
       </main>
 
-      <div
-        className="desk-chrome-surface"
-        data-desk-chrome-theme={isNeumorph ? chromeTheme.presetId : undefined}
-        style={isNeumorph ? (themeTokensToCssVars(chromeTheme) as React.CSSProperties) : undefined}
-      >
+      <div>
         {inspectorPresence.mounted && (
           <LazyChunkErrorBoundary silent>
             <Suspense fallback={null}>
@@ -1063,7 +1043,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [displays, setDisplays] = useState<DisplayMetrics[]>([])
   const [topbarModes, setTopbarModes] = useState<Record<string, SecondaryTopbarMode>>({})
   const [editMode, setEditMode] = useState(false)
-  const [themePreset, setThemePreset] = useState<ThemePresetId>('neumorph-light')
+  const [themePreset, setThemePreset] = useState<ThemePresetId>('flat-light')
   useAppearanceSync(rpc, { scaleRootRem: false })
   const [attachStatus, setAttachStatus] = useState<DesktopAttachStatus>({
     supported: true,
@@ -1080,7 +1060,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .invoke<{ theme?: ThemeTokens }>('scene.load')
       .then((s) => {
         if (s?.theme) {
-          applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false })
+          applyThemeToDocument(s.theme, { animate: false })
           setThemePreset(s.theme.presetId)
         }
       })
@@ -1094,7 +1074,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => {
-        applyThemeToDocument(resolveShellChromeTheme(t))
+        applyThemeToDocument(t)
         setThemePreset(t.presetId)
       }),
       rpc.on<DesktopAttachStatus>('os:desktop-layer-changed', (s) => s && setAttachStatus(s)),
@@ -1385,7 +1365,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   useEffect(() => {
     void rpc
       .invoke<{ theme?: ThemeTokens }>('scene.load')
-      .then((s) => s?.theme && applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false }))
+      .then((s) => s?.theme && applyThemeToDocument(s.theme, { animate: false }))
       .catch(() => undefined)
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
     void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
@@ -1417,7 +1397,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .catch(() => undefined)
 
     const unsubs = [
-      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(resolveShellChromeTheme(t))),
+      rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
       rpc.on<{
         view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
         context?: AgentOverlayContext | null
@@ -1799,7 +1779,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .invoke<{ theme?: ThemeTokens }>('scene.load')
       .then((s) => {
         if (!s?.theme) return
-        const resolved = resolveShellChromeTheme(s.theme)
+        const resolved = s.theme
         setThemeTokens(resolved)
         applyThemeToDocument(resolved, { animate: false })
       })
@@ -1825,7 +1805,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => {
-        const resolved = resolveShellChromeTheme(t)
+        const resolved = t
         setThemeTokens(resolved)
         applyThemeToDocument(resolved)
       }),
@@ -1924,7 +1904,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 }
 
 /**
- * 独立文件牌堆窗口：与顶栏 / 浮层 / 智体主页一致消费壳层扁平主题（`resolveShellChromeTheme`），
+ * 独立文件牌堆窗口：与顶栏 / 浮层 / 智体主页一致消费场景主题，
  * 因此文件浏览器的极简扁平外观会随主题（浅色 / 深色）自动切换。
  */
 const ExplorerApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
@@ -1943,13 +1923,13 @@ const ExplorerApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc
       .invoke<{ theme?: ThemeTokens }>('scene.load')
       .then((s) => {
-        if (s?.theme) applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false })
+        if (s?.theme) applyThemeToDocument(s.theme, { animate: false })
       })
       .catch(() => undefined)
       .finally(settle)
 
     const unsub = rpc.on<ThemeTokens>('theme:changed', (t) => {
-      if (t) applyThemeToDocument(resolveShellChromeTheme(t))
+      if (t) applyThemeToDocument(t)
     })
     return () => {
       window.clearTimeout(timer)
@@ -1983,7 +1963,7 @@ const AgentSettingsApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc
         .invoke<{ theme?: ThemeTokens }>('scene.load')
         .then((s) => {
-          if (s?.theme) applyThemeToDocument(resolveShellChromeTheme(s.theme), { animate: false })
+          if (s?.theme) applyThemeToDocument(s.theme, { animate: false })
         })
         .catch(() => undefined),
       rpc
@@ -1996,7 +1976,7 @@ const AgentSettingsApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => {
-        if (t) applyThemeToDocument(resolveShellChromeTheme(t))
+        if (t) applyThemeToDocument(t)
       }),
       rpc.on<AppearanceState>('appearance:changed', (st) => {
         if (st) applyAppearanceToDocument(st)

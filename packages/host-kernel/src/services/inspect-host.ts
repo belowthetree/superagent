@@ -136,7 +136,7 @@ export class InspectHostService extends Service {
       .filter((k) => reflectProps[k]?.type === 'service')
       .sort()
 
-    const themeTokens = this.ownerCtx.hostDeps.getCurrentTheme?.() ?? THEME_PRESETS['neumorph-light']
+    const themeTokens = this.ownerCtx.hostDeps.getCurrentTheme?.() ?? THEME_PRESETS['flat-light']
     const occupiedRects =
       opts?.occupiedRects ?? this.ownerCtx.hostDeps.getOccupiedRects?.() ?? []
     const viewport = opts?.viewport ?? { w: 1280, h: 800 }

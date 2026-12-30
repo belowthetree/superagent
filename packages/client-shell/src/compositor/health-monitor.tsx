@@ -50,7 +50,7 @@ export const HealthMonitor: React.FC<HealthMonitorProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 flex items-center justify-center p-4 ${motionClass(exiting, 'fade')}`}
+      className={`fixed inset-0 flex items-center justify-center p-4 desk-scrim ${motionClass(exiting, 'fade')}`}
       style={{ zIndex: 1100, pointerEvents: exiting ? 'none' : undefined }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
