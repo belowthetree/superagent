@@ -295,11 +295,76 @@ async function archive(stageParent, bundleName, zipPath) {
   run('tar', ['-a', '-c', '-f', zipPath, '-C', stageParent, bundleName])
 }
 
-async function main() {
+export function parseReleaseArgs(argv = process.argv.slice(2)) {
+  let includeVersion = true
+  let bundleName = null
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--no-version') {
+      includeVersion = false
+      continue
+    }
+    if (arg === '--bundle-name') {
+      const value = argv[i + 1]
+      if (!value || value.trim() === '' || value.startsWith('-')) {
+        throw new Error('Missing or invalid value for --bundle-name.')
+      }
+      bundleName = value.trim()
+      i += 1
+      continue
+    }
+    if (arg.startsWith('--bundle-name=')) {
+      const value = arg.slice('--bundle-name='.length)
+      if (!value || value.trim() === '' || value.startsWith('-')) {
+        throw new Error('Missing or invalid value for --bundle-name.')
+      }
+      bundleName = value.trim()
+      continue
+    }
+    throw new Error(`Unknown argument: ${arg}`)
+  }
+
+  return { includeVersion, bundleName }
+}
+
+export function resolveBundleName({
+  version,
+  platform: targetPlatform = platform,
+  arch: targetArch = arch,
+  includeVersion = true,
+  bundleName = null,
+} = {}) {
+  if (bundleName !== null && bundleName !== undefined) {
+    const trimmedName = String(bundleName).trim()
+    if (!trimmedName || trimmedName === '.' || trimmedName === '..' || /[\\/:*?"<>|]/.test(trimmedName)) {
+      throw new Error(`Invalid bundle name: "${bundleName}"`)
+    }
+    return trimmedName
+  }
+
+  const platformLabel = PLATFORM_LABELS[targetPlatform]
+  if (!platformLabel) {
+    throw new Error(`Unsupported platform: ${targetPlatform}`)
+  }
+
+  if (!includeVersion) {
+    return `superagent-${platformLabel}-${targetArch}`
+  }
+
+  const trimmedVersion = String(version ?? '').trim()
+  if (!trimmedVersion) {
+    throw new Error('package.json is missing a version.')
+  }
+  return `superagent-${trimmedVersion}-${platformLabel}-${targetArch}`
+}
+
+async function main(argv = process.argv.slice(2)) {
   if (!isWindows && !isMac && !isLinux) {
     throw new Error(`Unsupported platform: ${platform}`)
   }
 
+  const options = parseReleaseArgs(argv)
   const pkg = JSON.parse(await fs.readFile(path.join(rootDir, 'package.json'), 'utf8'))
   const version = String(pkg.version ?? '').trim()
   if (!version) throw new Error('package.json is missing a version.')
@@ -310,8 +375,13 @@ async function main() {
     throw new Error('Build output not found in out/. Run `pnpm build` first.')
   }
 
-  const platformLabel = PLATFORM_LABELS[platform]
-  const bundleName = `superagent-${version}-${platformLabel}-${arch}`
+  const bundleName = resolveBundleName({
+    version,
+    platform,
+    arch,
+    includeVersion: options.includeVersion,
+    bundleName: options.bundleName,
+  })
   const distDir = path.join(rootDir, 'dist')
   const extension = isLinux ? 'tar.gz' : 'zip'
   const archivePath = path.join(distDir, `${bundleName}.${extension}`)
