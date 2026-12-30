@@ -75,6 +75,7 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
       initialMode: merged.windowLayoutMode,
       dwindleConfig: merged.dwindle,
       deckConfig: merged.deck,
+      windowRules: merged.windowRules,
       focusBorderEnabled: merged.plugins['plugin-focus-border']?.enabled !== false,
       snapPreviewEnabled: merged.plugins['plugin-snap-preview']?.enabled !== false,
     })

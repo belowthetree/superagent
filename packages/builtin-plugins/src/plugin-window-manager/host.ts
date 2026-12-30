@@ -1,6 +1,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_MONITORS_CONFIG,
+  WindowRuleListSchema,
   computeFocusBorderOverlayLayout,
   isDisplayManaged,
   resolveDisplayTopbarMode,
@@ -18,6 +19,7 @@ import {
   type SnapPreviewState,
   type SplitAxis,
   type WindowManagerState,
+  type WindowRule,
 } from '@superagent/shared'
 import {
   WindowLayoutManager,
@@ -30,6 +32,7 @@ export interface WindowManagerPluginInit {
   initialMode?: LayoutMode
   dwindleConfig?: Partial<DwindleConfig>
   deckConfig?: Partial<DeckConfig>
+  windowRules?: readonly WindowRule[]
   focusBorderEnabled?: boolean
   snapPreviewEnabled?: boolean
 }
@@ -142,6 +145,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
       },
       dwindleConfig: init.dwindleConfig,
       deckConfig: init.deckConfig,
+      windowRules: init.windowRules,
+      getForegroundHwnd: () => ctx.osBridge.getForegroundHwnd(),
+      resolveWindowRuleTarget: (hwnd) => ctx.osBridge.resolveWindowRuleTarget(hwnd),
       deckSlideDurationMs:
         process.platform === 'win32' && !ctx.hostDeps.isSmokeTest && !ctx.hostDeps.isLivenessTest
           ? 180
@@ -223,6 +229,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
     const seq = ++this.state.configSyncSeq
     const merged = await this.ownerCtx.configPatch.getMerged()
     if (this.state.disposed || seq !== this.state.configSyncSeq) return
+    this.ownerCtx.osBridge.setFloatingProcesses(merged.floatingProcesses ?? [])
+    this.state.layoutManager.setWindowRules(merged.windowRules)
     const deps = this.ownerCtx.get('hostDeps')
     const nextFocusBorder = merged.plugins['plugin-focus-border']?.enabled !== false
     const nextSnapPreview = merged.plugins['plugin-snap-preview']?.enabled !== false
@@ -429,6 +437,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
       }
     )
     gw.expose('wm.listStrategies', () => this.listLayoutStrategies())
+    gw.expose('wm.getWindowRules', () => this.getWindowRules())
     gw.expose('wm.getDesktopLayerMode', () => deps.getDesktopLayerMode?.() ?? 'bottom-lock')
     gw.expose('wm.setDesktopLayerMode', (mode: DesktopLayerMode) =>
       deps.setDesktopLayerMode ? deps.setDesktopLayerMode(mode) : this.ownerCtx.osBridge.getDesktopAttachStatus()
@@ -689,12 +698,33 @@ export class WindowManagerService extends Service implements WindowManagerServic
     return this.state.layoutManager.listStrategies()
   }
 
+  setWindowRules(rules: readonly WindowRule[]): WindowManagerState {
+    const parsed = WindowRuleListSchema.safeParse(rules)
+    return this.state.layoutManager.setWindowRules(parsed.success ? parsed.data : rules)
+  }
+
+  getWindowRules(): WindowRule[] {
+    return this.state.layoutManager.getWindowRules()
+  }
+
+  getProcessGroupLeader(hwnd: string): string {
+    return this.state.layoutManager.getProcessGroupLeader(hwnd)
+  }
+
+  getProcessGroupFollowers(leaderHwnd: string): string[] {
+    return this.state.layoutManager.getProcessGroupFollowers(leaderHwnd)
+  }
+
   suppressEventsFor(ms: number): void {
     this.state.layoutManager.suppressEventsFor(ms)
   }
 
   isSuppressingEvents(): boolean {
     return this.state.layoutManager.isSuppressingEvents()
+  }
+
+  isForegroundDeferring(): boolean {
+    return this.state.layoutManager.isForegroundDeferring()
   }
 
   beginShowDesktop(

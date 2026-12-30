@@ -230,6 +230,32 @@ const SceneGraphShape = z.object({
 
 export const SceneGraphSchema = z.unknown().transform(migrateScene).pipe(SceneGraphShape)
 
+// ---- Window Rule Schemas ----
+
+const StringOrStringArraySchema = z.union([
+  z.string().trim().min(1).max(160),
+  z.array(z.string().trim().min(1).max(160)).max(32),
+])
+
+export const WindowRuleMatchSchema = z.object({
+  process: StringOrStringArraySchema.optional(),
+  windowClass: StringOrStringArraySchema.optional(),
+  titleIncludes: StringOrStringArraySchema.optional(),
+})
+
+export const WindowRuleSchema = z.object({
+  id: z.string().trim().min(1).max(120),
+  enabled: z.boolean().optional(),
+  match: WindowRuleMatchSchema.optional(),
+  groupByProcess: z.boolean().optional(),
+  suppressHomeFocusSteal: z.boolean().optional(),
+  foregroundSettleMs: z.number().int().min(0).max(500).optional(),
+  leaderTitleHint: StringOrStringArraySchema.optional(),
+  followerTitleHint: StringOrStringArraySchema.optional(),
+})
+
+export const WindowRuleListSchema = z.array(WindowRuleSchema).max(128)
+
 // ---- Agent Session Group Schemas ----
 
 export const SessionTabLabelSchema = z

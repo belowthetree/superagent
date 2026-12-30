@@ -118,6 +118,7 @@ import type {
   TriggerProviderSpec,
   UsageOverviewSnapshot,
   WindowManagerState,
+  WindowRule,
   WindowSwitcherState,
 } from '@superagent/shared'
 import type { IpcGatewayService } from './services/ipc-gateway'
@@ -551,8 +552,13 @@ export interface WindowManagerServiceContract {
   registerLayoutStrategy(strategy: LayoutStrategy): void
   unregisterLayoutStrategy(id: string): boolean
   listLayoutStrategies(): Array<{ id: string; label: string }>
+  setWindowRules(rules: readonly WindowRule[]): WindowManagerState
+  getWindowRules(): WindowRule[]
+  getProcessGroupLeader(hwnd: string): string
+  getProcessGroupFollowers(leaderHwnd: string): string[]
   suppressEventsFor(ms: number): void
   isSuppressingEvents(): boolean
+  isForegroundDeferring(): boolean
   beginShowDesktop(
     minimizedHwnds?: readonly string[],
     options?: { scope?: ShowDesktopScope; displayId?: string }

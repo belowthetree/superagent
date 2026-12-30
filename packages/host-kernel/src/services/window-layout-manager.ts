@@ -11,8 +11,12 @@ import {
   getDeckDirections,
   isDisplayManaged,
   isHomeContainerPhase,
+  matchWindowRule,
   normalizeDeckConfig,
+  normalizeWindowRules,
   reduceDeckNavigation,
+  resolveProcessGroupKey,
+  scoreProcessGroupLeader,
   type DeckConfig,
   type DeckPageInfo,
   type DeckParkedWindowInfo,
@@ -31,6 +35,7 @@ import {
   type SnapZone,
   type SplitAxis,
   type WindowManagerState,
+  type WindowRule,
 } from '@superagent/shared'
 import type { AltTabHookEvent } from './os-bridge'
 
@@ -50,6 +55,16 @@ export type ParkedPreviousFocus =
   | { kind: 'desktop'; displayId: string }
   | { kind: 'explorer'; displayId?: string }
   | { kind: 'none' }
+
+export interface WindowRuleTargetInfo {
+  hwnd: string
+  rootOwnerHwnd?: string
+  pid?: number
+  processName?: string
+  windowClass?: string
+  title?: string
+  displayId?: string
+}
 
 export interface WindowLayoutManagerDeps {
   listWindows: () => OsWindowInfo[]
@@ -83,6 +98,10 @@ export interface WindowLayoutManagerDeps {
   onWinWNeededChanged?: (enabled: boolean) => void
   dwindleConfig?: Partial<DwindleConfig>
   deckConfig?: Partial<DeckConfig>
+  windowRules?: readonly WindowRule[]
+  foregroundSettleMs?: number
+  getForegroundHwnd?: () => string | null
+  resolveWindowRuleTarget?: (hwnd: string) => WindowRuleTargetInfo | null
   deckSlideDurationMs?: number
   initialMode?: LayoutMode
   getDesktopHwnds?: () => string[]
@@ -133,6 +152,7 @@ export class WindowLayoutManager {
   private mode: LayoutMode | string
   private dwindleConfig: Partial<DwindleConfig>
   private deckConfig: DeckConfig
+  private windowRules: WindowRule[]
   private readonly trees = new Map<string, DwindleTree>()
   private readonly deckByDisplay = new Map<string, DisplayDeckRuntime>()
   private readonly deckSlideTimers = new Map<string, NodeJS.Timeout>()
@@ -142,6 +162,26 @@ export class WindowLayoutManager {
   private readonly floatingOverrides = new Set<string>()
   private readonly uipiRejected = new Set<string>()
   private readonly dragTitles = new Map<string, string>()
+  private readonly groupLeaderByDisplayKey = new Map<string, string>()
+  private readonly followerToLeader = new Map<string, string>()
+  private readonly followersByLeader = new Map<string, string[]>()
+  private readonly lastFocusedMemberByLeader = new Map<string, string>()
+  private readonly preDesktopFollowerRects = new Map<string, SimpleRect>()
+  private readonly savedPreTilingRects = new Map<string, SimpleRect>()
+  private readonly pendingFollowerRestoreRects = new Map<string, SimpleRect>()
+  private readonly parkedFollowersByLeader = new Map<
+    string,
+    Array<{ hwnd: string; restoreRectPx: SimpleRect }>
+  >()
+  private readonly parkedFollowerToLeader = new Map<string, string>()
+  private readonly minimizedFollowersByLeader = new Map<string, string[]>()
+  private readonly minimizedFollowerToLeader = new Map<string, string>()
+  private readonly homeSuppressedHwnds = new Set<string>()
+  private foregroundSettleTimer: NodeJS.Timeout | null = null
+  private pendingForegroundEvent: {
+    ev: Extract<AltTabHookEvent, { type: 'win-foreground' }>
+    options?: { skipDisplayActivity?: boolean }
+  } | null = null
   private focusedHwnd: string | null = null
   private activeDeckDisplayId: string | null = null
   private parkedFocusState: {
@@ -177,6 +217,7 @@ export class WindowLayoutManager {
     this.mode = deps.initialMode ?? 'free'
     this.dwindleConfig = { ...(deps.dwindleConfig ?? {}) }
     this.deckConfig = normalizeDeckConfig(deps.deckConfig)
+    this.windowRules = normalizeWindowRules(deps.windowRules)
     this.strategies.set('grid', {
       id: 'grid',
       label: '网格布局',
@@ -413,6 +454,31 @@ export class WindowLayoutManager {
     return { openLeftEdge, openRightEdge }
   }
 
+  private restorePreDesktopFollowers(displayId?: string): void {
+    if (this.preDesktopFollowerRects.size === 0) return
+    const allWins = this.deps.listWindows()
+    const winMap = new Map<string, OsWindowInfo>()
+    for (const w of allWins) winMap.set(w.hwnd, w)
+    const primaryId = this.getPrimaryDisplayId()
+    const placements: Array<{ hwnd: string; rect: SimpleRect }> = []
+    for (const [fHwnd, rect] of Array.from(this.preDesktopFollowerRects.entries())) {
+      const w = winMap.get(fHwnd)
+      const ownerDisplay =
+        this.findDisplayForHwndOrLeader(fHwnd) ??
+        (this.hasDisplayTopology() ? (w?.displayId ?? primaryId) : primaryId)
+      if (displayId && ownerDisplay !== displayId) continue
+      this.preDesktopFollowerRects.delete(fHwnd)
+      if (w && !w.isMinimized && !w.isSuperagent && !this.uipiRejected.has(fHwnd)) {
+        placements.push({ hwnd: fHwnd, rect: { ...rect } })
+      }
+    }
+    if (placements.length > 0) {
+      this.suppressUntil = Date.now() + 250
+      const res = this.deps.applyBatch(placements)
+      for (const bad of res.failed) this.uipiRejected.add(bad)
+    }
+  }
+
   private restoreDesktopPartedWindows(): void {
     this.cancelDeckSlide()
     for (const [id, deck] of this.deckByDisplay) {
@@ -430,6 +496,7 @@ export class WindowLayoutManager {
         })
       }
     }
+    this.restorePreDesktopFollowers()
   }
 
   private buildDeckState(displayId: string, animating = false): DeckState {
@@ -469,7 +536,7 @@ export class WindowLayoutManager {
   }
 
   isWindowParked(hwnd: string): boolean {
-    return this.findParkedDisplayForHwnd(hwnd) !== null
+    return this.findParkedDisplayForHwnd(hwnd) !== null || this.parkedFollowerToLeader.has(hwnd)
   }
 
   private findParkedDisplayForHwnd(hwnd: string): string | null {
@@ -548,6 +615,16 @@ export class WindowLayoutManager {
       const entry = deck.parkedByHwnd.get(h)
       if (entry && alive.has(h)) {
         placements.push({ hwnd: h, rect: entry.restoreRectPx })
+      }
+      const parkedFollowers = this.parkedFollowersByLeader.get(h)
+      if (parkedFollowers) {
+        this.parkedFollowersByLeader.delete(h)
+        for (const pf of parkedFollowers) {
+          this.parkedFollowerToLeader.delete(pf.hwnd)
+          if (alive.has(pf.hwnd)) {
+            placements.push({ hwnd: pf.hwnd, rect: pf.restoreRectPx })
+          }
+        }
       }
     }
     deck.parkedOrder = []
@@ -692,11 +769,18 @@ export class WindowLayoutManager {
     this.lastAction = reason
 
     if (layout.orderedPlacements.length > 0) {
-      const batch = layout.orderedPlacements.map((p) => ({
+      const cardBatch = layout.orderedPlacements.map((p) => ({
         hwnd: p.hwnd,
         rect: p.rectPx,
         visibleInStack: p.visibleInStack,
       }))
+      const cardSet = new Set(deck.pageOrder)
+      const batch = this.expandDeckBatchWithFollowers(deck, cardBatch, area, sf)
+      if (deck.phase !== 'desktop') {
+        for (const h of Array.from(deck.lastAppliedRects.keys())) {
+          if (!cardSet.has(h)) deck.lastAppliedRects.delete(h)
+        }
+      }
       const insertAfter =
         hasHome && (isHomeContainerPhase(deck.phase) || deck.phase === 'desktop')
           ? (this.deps.getAgentHomeHwnd?.(displayId) ?? null)
@@ -842,17 +926,27 @@ export class WindowLayoutManager {
     this.recomputeManagedCount()
 
     const state = this.buildDeckState(displayId, Boolean(options?.animating))
+    if (!isHomeContainerPhase(deck.phase) && deck.phase !== 'desktop' && state.activeHwnd) {
+      this.homeSuppressedHwnds.delete(state.activeHwnd)
+    }
     if (
       options?.focusActive &&
       !isHomeContainerPhase(deck.phase) &&
       deck.phase !== 'desktop' &&
       state.activeHwnd
     ) {
-      this.focusedHwnd = state.activeHwnd
+      const preferredMember = this.lastFocusedMemberByLeader.get(state.activeHwnd)
+      const targetFocusHwnd =
+        preferredMember &&
+        preferredMember !== state.activeHwnd &&
+        this.followerToLeader.get(preferredMember) === state.activeHwnd
+          ? preferredMember
+          : state.activeHwnd
+      this.focusedHwnd = targetFocusHwnd
       this.lastFocusedByDisplay.set(displayId, state.activeHwnd)
       this.activeDeckDisplayId = displayId
       if (!options?.animating) {
-        this.deps.focusWindow?.(state.activeHwnd)
+        this.deps.focusWindow?.(targetFocusHwnd)
       }
     } else if (hasHome && isHomeContainerPhase(deck.phase) && !options?.skipFocusHome) {
       this.focusedHwnd = null
@@ -869,7 +963,10 @@ export class WindowLayoutManager {
 
   private restorePreDeckRects(displayId: string): void {
     const deck = this.deckByDisplay.get(displayId)
-    if (!deck || deck.savedPreDeckRects.size === 0) return
+    if (!deck || deck.savedPreDeckRects.size === 0) {
+      this.restorePreDesktopFollowers(displayId)
+      return
+    }
     const alive = new Set(
       this.deps
         .listWindows()
@@ -886,6 +983,7 @@ export class WindowLayoutManager {
       this.suppressUntil = Date.now() + 250
       this.deps.applyBatch(placements)
     }
+    this.restorePreDesktopFollowers(displayId)
   }
 
   getDeckState(displayId?: string): DeckState {
@@ -963,8 +1061,10 @@ export class WindowLayoutManager {
           focusActive: false,
           skipFocusHome: true,
         })
+        this.restorePreDesktopFollowers(displayId)
       }
     } else {
+      this.restorePreDesktopFollowers(displayId)
       deck.savedPreDeckRects.clear()
       deck.lastAppliedRects.clear()
     }
@@ -1007,7 +1107,7 @@ export class WindowLayoutManager {
     if (isManaged(this.activeDeckDisplayId)) return this.activeDeckDisplayId
 
     if (this.focusedHwnd) {
-      const fromTree = this.findDisplayForHwnd(this.focusedHwnd)
+      const fromTree = this.findDisplayForHwndOrLeader(this.focusedHwnd)
       if (isManaged(fromTree)) return fromTree
       const focusedWin = this.deps.listWindows().find((w) => w.hwnd === this.focusedHwnd)
       if (isManaged(focusedWin?.displayId)) return focusedWin!.displayId!
@@ -1019,10 +1119,10 @@ export class WindowLayoutManager {
         (w) =>
           w.isForeground &&
           !w.isSuperagent &&
-          w.windowRole === 'managed' &&
+          (w.windowRole === 'managed' || this.followerToLeader.has(w.hwnd)) &&
           !this.isWindowParked(w.hwnd)
       )
-    const fgDisplay = fg ? (fg.displayId ?? this.findDisplayForHwnd(fg.hwnd)) : null
+    const fgDisplay = fg ? (fg.displayId ?? this.findDisplayForHwndOrLeader(fg.hwnd)) : null
     if (isManaged(fgDisplay)) return fgDisplay
 
     return this.getPrimaryDisplayId()
@@ -1223,6 +1323,7 @@ export class WindowLayoutManager {
   }
 
   deckNavigate(dir: 'l' | 'r', displayId?: string): DeckState {
+    this.clearForegroundSettleTimer()
     const id = this.resolveNavDisplayId(displayId)
     if (this.getEffectiveMode(id) !== 'agent-deck') return this.buildDeckState(id, false)
     const deck = this.getOrCreateDeck(id)
@@ -1355,7 +1456,8 @@ export class WindowLayoutManager {
       w: Math.max(480, Math.round(area.w * 0.7)),
       h: Math.max(360, Math.round(area.h * 0.8)),
     }
-    const winInfo = this.deps.listWindows().find((w) => w.hwnd === targetHwnd)
+    const allWinsForPark = this.deps.listWindows()
+    const winInfo = allWinsForPark.find((w) => w.hwnd === targetHwnd)
     const meta: DeckPageInfo = deck.metaByHwnd.get(targetHwnd) ?? {
       hwnd: targetHwnd,
       title: winInfo?.title ?? targetHwnd,
@@ -1375,6 +1477,35 @@ export class WindowLayoutManager {
       const parkedOk = this.deps.parkWindowOffscreen(targetHwnd, parkedSizePx)
       if (!parkedOk) {
         return this.buildDeckState(id, false)
+      }
+    }
+
+    const attachedFollowers = this.followersByLeader.get(targetHwnd) ?? []
+    if (attachedFollowers.length > 0) {
+      const parkedFollowerEntries: Array<{ hwnd: string; restoreRectPx: SimpleRect }> = []
+      for (const fHwnd of attachedFollowers) {
+        const fw = allWinsForPark.find((w) => w.hwnd === fHwnd)
+        const savedFollowerRect =
+          this.preDesktopFollowerRects.get(fHwnd) ??
+          this.pendingFollowerRestoreRects.get(fHwnd) ??
+          fw?.bounds
+        this.preDesktopFollowerRects.delete(fHwnd)
+        this.pendingFollowerRestoreRects.delete(fHwnd)
+        this.followerToLeader.delete(fHwnd)
+        if (savedFollowerRect) {
+          parkedFollowerEntries.push({ hwnd: fHwnd, restoreRectPx: { ...savedFollowerRect } })
+          this.parkedFollowerToLeader.set(fHwnd, targetHwnd)
+          if (this.deps.parkWindowOffscreen && fw && !fw.isMinimized) {
+            this.deps.parkWindowOffscreen(fHwnd, {
+              w: Math.max(200, Math.round(savedFollowerRect.w)),
+              h: Math.max(150, Math.round(savedFollowerRect.h)),
+            })
+          }
+        }
+      }
+      this.followersByLeader.delete(targetHwnd)
+      if (parkedFollowerEntries.length > 0) {
+        this.parkedFollowersByLeader.set(targetHwnd, parkedFollowerEntries)
       }
     }
 
@@ -1444,7 +1575,7 @@ export class WindowLayoutManager {
       return {
         kind: 'window',
         hwnd: this.focusedHwnd,
-        displayId: this.findDisplayForHwnd(this.focusedHwnd) ?? targetDisplayId,
+        displayId: this.findDisplayForHwndOrLeader(this.focusedHwnd) ?? targetDisplayId,
       }
     }
     const activeHwnd = deck.pageOrder[deck.activeIndex]
@@ -1599,6 +1730,11 @@ export class WindowLayoutManager {
   deckUnpark(hwnd?: string, displayId?: string): DeckState {
     let targetDisplayId: string | null = null
     let targetHwnd: string | null = hwnd ?? null
+    if (targetHwnd && this.parkedFollowerToLeader.has(targetHwnd)) {
+      const parkedLeader = this.parkedFollowerToLeader.get(targetHwnd)!
+      this.lastFocusedMemberByLeader.set(parkedLeader, targetHwnd)
+      targetHwnd = parkedLeader
+    }
     if (targetHwnd) {
       targetDisplayId = this.findParkedDisplayForHwnd(targetHwnd)
     } else if (this.parkedFocusState) {
@@ -1653,6 +1789,31 @@ export class WindowLayoutManager {
     deck.pageOrder.splice(plan.insertIndex, 0, targetHwnd)
     deck.metaByHwnd.set(targetHwnd, entry.meta)
     deck.savedPreDeckRects.set(targetHwnd, { ...entry.restoreRectPx })
+    const parkedFollowers = this.parkedFollowersByLeader.get(targetHwnd)
+    if (parkedFollowers) {
+      this.parkedFollowersByLeader.delete(targetHwnd)
+      const aliveIds = new Set(
+        this.deps
+          .listWindows()
+          .filter((w) => !w.isMinimized && !w.isSuperagent && !this.uipiRejected.has(w.hwnd))
+          .map((w) => w.hwnd)
+      )
+      const restoredFollowerIds: string[] = []
+      for (const pf of parkedFollowers) {
+        this.parkedFollowerToLeader.delete(pf.hwnd)
+        if (!aliveIds.has(pf.hwnd)) continue
+        this.followerToLeader.set(pf.hwnd, targetHwnd)
+        this.pendingFollowerRestoreRects.set(pf.hwnd, { ...pf.restoreRectPx })
+        restoredFollowerIds.push(pf.hwnd)
+      }
+      if (restoredFollowerIds.length > 0) {
+        const existing = this.followersByLeader.get(targetHwnd) ?? []
+        for (const fId of restoredFollowerIds) {
+          if (!existing.includes(fId)) existing.push(fId)
+        }
+        this.followersByLeader.set(targetHwnd, existing)
+      }
+    }
     deck.activeIndex = plan.insertIndex
     deck.lastActiveIndex = plan.insertIndex
     deck.phase = plan.nextPhase
@@ -1678,6 +1839,7 @@ export class WindowLayoutManager {
   }
 
   deckFocusHome(_displayId?: string): DeckState {
+    this.clearForegroundSettleTimer()
     if (this.parkedFocusState) {
       this.deckBlurParkedFocus(false)
     }
@@ -1722,6 +1884,7 @@ export class WindowLayoutManager {
     hwnd?: string
     focusActive?: boolean
   }): { returned: boolean; phase: DeckPhase; state: DeckState } {
+    this.clearForegroundSettleTimer()
     const primaryId = this.getPrimaryDisplayId()
     if (this.getEffectiveMode(primaryId) !== 'agent-deck') {
       return { returned: false, phase: 'home', state: this.buildDeckState(primaryId, false) }
@@ -1767,7 +1930,12 @@ export class WindowLayoutManager {
           : deck.lastNonHomePhase
 
     if (options?.hwnd) {
-      let idx = deck.pageOrder.indexOf(options.hwnd)
+      const leaderForFollower = this.followerToLeader.get(options.hwnd)
+      if (leaderForFollower) {
+        this.lastFocusedMemberByLeader.set(leaderForFollower, options.hwnd)
+      }
+      const cardHwnd = leaderForFollower ?? options.hwnd
+      let idx = deck.pageOrder.indexOf(cardHwnd)
       if (idx >= 0) {
         if (desiredDeckPhase === 'expanded' && idx > 0) {
           const [targetHwnd] = deck.pageOrder.splice(idx, 1)
@@ -1811,6 +1979,7 @@ export class WindowLayoutManager {
     displayId?: string,
     options?: { scope?: ShowDesktopScope }
   ): { active: boolean; states: DeckState[] } {
+    this.clearForegroundSettleTimer()
     const scope = options?.scope ?? 'all'
     const targetIds =
       scope === 'active-monitor'
@@ -1907,47 +2076,85 @@ export class WindowLayoutManager {
   }
 
   deckJumpToPage(hwnd: string, displayId?: string): DeckState {
+    this.clearForegroundSettleTimer()
     if (this.isWindowParked(hwnd)) {
       return this.deckUnpark(hwnd, displayId)
     }
+    const leaderForFollower =
+      this.followerToLeader.get(hwnd) ?? this.minimizedFollowerToLeader.get(hwnd)
+    if (leaderForFollower) {
+      this.lastFocusedMemberByLeader.set(leaderForFollower, hwnd)
+    }
+    let cardHwnd = leaderForFollower ?? hwnd
     const id =
-      this.findDeckDisplayForHwnd(hwnd) ??
-      this.findMinimizedDeckDisplayForHwnd(hwnd) ??
+      this.findDeckDisplayForHwnd(cardHwnd) ??
+      this.findMinimizedDeckDisplayForHwnd(cardHwnd) ??
       this.resolveNavDisplayId(displayId)
     if (this.getEffectiveMode(id) !== 'agent-deck') return this.buildDeckState(id, false)
     const deck = this.getOrCreateDeck(id)
     const hasHome = this.isPrimaryDeckDisplay(id)
     const prevPhase = !hasHome && isHomeContainerPhase(deck.phase) ? 'deck' : deck.phase
-    let idx = deck.pageOrder.indexOf(hwnd)
+    let idx = deck.pageOrder.indexOf(cardHwnd)
+    if (idx < 0 && !leaderForFollower) {
+      const rawWin = this.deps.listWindows().find((w) => w.hwnd === hwnd)
+      if (rawWin && !rawWin.isSuperagent && !this.uipiRejected.has(hwnd)) {
+        const matchedRule = matchWindowRule(rawWin, this.windowRules)
+        const groupKey = resolveProcessGroupKey(rawWin, matchedRule)
+        const existingGroupLeader = groupKey
+          ? this.groupLeaderByDisplayKey.get(`${id}::${groupKey}`)
+          : undefined
+        if (
+          existingGroupLeader &&
+          existingGroupLeader !== hwnd &&
+          deck.pageOrder.includes(existingGroupLeader)
+        ) {
+          deck.minimizedByHwnd.delete(hwnd)
+          deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== hwnd)
+          if (rawWin.isMinimized) {
+            this.deps.restoreWindow?.(hwnd)
+          }
+          this.followerToLeader.set(hwnd, existingGroupLeader)
+          const curFollowers = this.followersByLeader.get(existingGroupLeader) ?? []
+          if (!curFollowers.includes(hwnd)) {
+            curFollowers.push(hwnd)
+            this.followersByLeader.set(existingGroupLeader, curFollowers)
+          }
+          this.lastFocusedMemberByLeader.set(existingGroupLeader, hwnd)
+          cardHwnd = existingGroupLeader
+          idx = deck.pageOrder.indexOf(existingGroupLeader)
+        }
+      }
+    }
     if (idx < 0) {
-      const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
-      const cachedMinMeta = deck.minimizedByHwnd.get(hwnd)
+      const win = this.deps.listWindows().find((w) => w.hwnd === cardHwnd)
+      const cachedMinMeta = deck.minimizedByHwnd.get(cardHwnd)
       const isMinimizedTarget = Boolean(win?.isMinimized || cachedMinMeta)
-      if (!win || win.windowRole !== 'managed' || win.isSuperagent || this.uipiRejected.has(hwnd)) {
-        deck.minimizedByHwnd.delete(hwnd)
-        deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== hwnd)
+      if (!win || win.windowRole !== 'managed' || win.isSuperagent || this.uipiRejected.has(cardHwnd)) {
+        deck.minimizedByHwnd.delete(cardHwnd)
+        deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== cardHwnd)
         this.deps.focusWindow?.(hwnd)
         return this.buildDeckState(id, false)
       }
       if (isMinimizedTarget) {
-        deck.minimizedByHwnd.delete(hwnd)
-        deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== hwnd)
+        deck.minimizedByHwnd.delete(cardHwnd)
+        deck.minimizedOrder = deck.minimizedOrder.filter((h) => h !== cardHwnd)
         if (this.deps.restoreWindow) {
-          this.deps.restoreWindow(hwnd)
+          this.deps.restoreWindow(cardHwnd)
         } else {
-          this.deps.focusWindow?.(hwnd)
+          this.deps.focusWindow?.(cardHwnd)
         }
+        this.restoreMinimizedFollowersForLeader(cardHwnd)
       }
-      if (!isMinimizedTarget && !deck.savedPreDeckRects.has(hwnd)) {
-        deck.savedPreDeckRects.set(hwnd, { ...win.bounds })
+      if (!isMinimizedTarget && !deck.savedPreDeckRects.has(cardHwnd)) {
+        deck.savedPreDeckRects.set(cardHwnd, { ...win.bounds })
       }
-      deck.metaByHwnd.set(hwnd, {
+      deck.metaByHwnd.set(cardHwnd, {
         hwnd: win.hwnd,
         title: win.title,
         processName: win.processName,
         iconDataUrl: win.iconDataUrl ?? cachedMinMeta?.iconDataUrl,
       })
-      deck.pageOrder.push(hwnd)
+      deck.pageOrder.push(cardHwnd)
       idx = deck.pageOrder.length - 1
     }
     if (isHomeContainerPhase(deck.phase)) {
@@ -2017,6 +2224,13 @@ export class WindowLayoutManager {
     return this.findDeckDisplayForHwnd(hwnd)
   }
 
+  private findDisplayForHwndOrLeader(hwnd: string): string | null {
+    const direct = this.findDisplayForHwnd(hwnd)
+    if (direct) return direct
+    const leader = this.followerToLeader.get(hwnd)
+    return leader ? this.findDisplayForHwnd(leader) : null
+  }
+
   getEffectiveMode(displayId: string): LayoutMode | string {
     const display = this.getDisplayById(displayId)
     if (display) {
@@ -2055,7 +2269,7 @@ export class WindowLayoutManager {
   }
 
   private resolveEventDisplayId(hwnd: string): string {
-    const inTree = this.findDisplayForHwnd(hwnd)
+    const inTree = this.findDisplayForHwndOrLeader(hwnd)
     if (inTree) return inTree
     if (this.hasDisplayTopology()) {
       const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
@@ -2205,7 +2419,321 @@ export class WindowLayoutManager {
     this.clearRestoreSettleTimer()
   }
 
+  private clearForegroundSettleTimer(): void {
+    if (this.foregroundSettleTimer) {
+      clearTimeout(this.foregroundSettleTimer)
+      this.foregroundSettleTimer = null
+    }
+    this.pendingForegroundEvent = null
+  }
+
+  isForegroundDeferring(): boolean {
+    return this.foregroundSettleTimer !== null
+  }
+
+  setWindowRules(rules: readonly WindowRule[]): WindowManagerState {
+    const nextRules = normalizeWindowRules(rules)
+    if (JSON.stringify(nextRules) === JSON.stringify(this.windowRules)) {
+      return this.getState()
+    }
+    this.windowRules = nextRules
+    if (this.hasActiveLayout()) {
+      return this.relayout('window-rules')
+    }
+    return this.getState()
+  }
+
+  private minimizeFollowersForLeader(leaderHwnd: string): void {
+    const followers = this.followersByLeader.get(leaderHwnd)
+    if (!followers || followers.length === 0) return
+    const tracked: string[] = [...(this.minimizedFollowersByLeader.get(leaderHwnd) ?? [])]
+    for (const fHwnd of followers) {
+      this.followerToLeader.delete(fHwnd)
+      this.preDesktopFollowerRects.delete(fHwnd)
+      this.minimizedFollowerToLeader.set(fHwnd, leaderHwnd)
+      if (!tracked.includes(fHwnd)) tracked.push(fHwnd)
+      this.deps.minimizeWindow?.(fHwnd)
+    }
+    this.followersByLeader.delete(leaderHwnd)
+    if (tracked.length > 0) {
+      this.minimizedFollowersByLeader.set(leaderHwnd, tracked)
+    }
+  }
+
+  private restoreMinimizedFollowersForLeader(leaderHwnd: string): void {
+    const followers = this.minimizedFollowersByLeader.get(leaderHwnd)
+    if (!followers || followers.length === 0) return
+    this.minimizedFollowersByLeader.delete(leaderHwnd)
+    for (const fHwnd of followers) {
+      this.minimizedFollowerToLeader.delete(fHwnd)
+      this.deps.restoreWindow?.(fHwnd)
+    }
+  }
+
+  getWindowRules(): WindowRule[] {
+    return structuredClone(this.windowRules)
+  }
+
+  getProcessGroupLeader(hwnd: string): string {
+    return this.followerToLeader.get(hwnd) ?? hwnd
+  }
+
+  getProcessGroupFollowers(leaderHwnd: string): string[] {
+    return [...(this.followersByLeader.get(leaderHwnd) ?? [])]
+  }
+
+  isProcessGroupFollower(hwnd: string): boolean {
+    return this.followerToLeader.has(hwnd)
+  }
+
+  getHomeSuppressedHwnds(): string[] {
+    return Array.from(this.homeSuppressedHwnds)
+  }
+
+  private expandDeckBatchWithFollowers(
+    deck: DisplayDeckRuntime,
+    cardBatch: Array<{ hwnd: string; rect: SimpleRect; visibleInStack: boolean }>,
+    area: SimpleRect,
+    sf: number
+  ): Array<{ hwnd: string; rect: SimpleRect; visibleInStack: boolean }> {
+    const hasAnyFollowers = cardBatch.some(
+      (item) => (this.followersByLeader.get(item.hwnd)?.length ?? 0) > 0
+    )
+    if (!hasAnyFollowers && this.preDesktopFollowerRects.size === 0) {
+      return cardBatch
+    }
+    const allWins = this.deps.listWindows()
+    const winMap = new Map<string, OsWindowInfo>()
+    const mruRank = new Map<string, number>()
+    allWins.forEach((w, i) => {
+      winMap.set(w.hwnd, w)
+      mruRank.set(w.hwnd, i)
+    })
+
+    const activeCardHwnd = deck.pageOrder[deck.activeIndex] ?? null
+    const edgePeekPx = Math.round(this.deckConfig.desktopEdgePeekDip * sf)
+    const frontFollowers: Array<{ hwnd: string; rect: SimpleRect; visibleInStack: boolean }> = []
+    const backFollowers: Array<{ hwnd: string; rect: SimpleRect; visibleInStack: boolean }> = []
+
+    const getOrderedFollowers = (leaderHwnd: string): OsWindowInfo[] => {
+      const ids = this.followersByLeader.get(leaderHwnd)
+      if (!ids || ids.length === 0) return []
+      const preferred = this.lastFocusedMemberByLeader.get(leaderHwnd)
+      const sorted = [...ids].sort((a, b) => {
+        if (preferred) {
+          if (a === preferred && b !== preferred) return -1
+          if (b === preferred && a !== preferred) return 1
+        }
+        if (this.focusedHwnd) {
+          if (a === this.focusedHwnd && b !== this.focusedHwnd) return -1
+          if (b === this.focusedHwnd && a !== this.focusedHwnd) return 1
+        }
+        return (mruRank.get(a) ?? 9999) - (mruRank.get(b) ?? 9999)
+      })
+      return sorted
+        .map((id) => winMap.get(id))
+        .filter((w): w is OsWindowInfo =>
+          Boolean(w && !w.isMinimized && !this.uipiRejected.has(w.hwnd))
+        )
+    }
+
+    for (const card of cardBatch) {
+      const followers = getOrderedFollowers(card.hwnd)
+      if (followers.length === 0) continue
+      const isActiveGroup = card.hwnd === activeCardHwnd
+      for (const fw of followers) {
+        let rect: SimpleRect
+        if (deck.phase === 'desktop') {
+          let saved = this.preDesktopFollowerRects.get(fw.hwnd)
+          if (!saved) {
+            saved = { ...fw.bounds }
+            this.preDesktopFollowerRects.set(fw.hwnd, saved)
+          }
+          if (card.rect.x < area.x) {
+            rect = { x: area.x - saved.w + edgePeekPx, y: saved.y, w: saved.w, h: saved.h }
+          } else if (card.rect.x + card.rect.w > area.x + area.w) {
+            rect = { x: area.x + area.w - edgePeekPx, y: saved.y, w: saved.w, h: saved.h }
+          } else {
+            rect = { x: saved.x, y: area.y + area.h - edgePeekPx, w: saved.w, h: saved.h }
+          }
+        } else {
+          const savedPreDesktop = this.preDesktopFollowerRects.get(fw.hwnd)
+          const pendingRestore = this.pendingFollowerRestoreRects.get(fw.hwnd)
+          const savedPreDeck = deck.savedPreDeckRects.get(fw.hwnd)
+          if (savedPreDesktop) {
+            rect = { ...savedPreDesktop }
+            this.preDesktopFollowerRects.delete(fw.hwnd)
+            this.pendingFollowerRestoreRects.delete(fw.hwnd)
+            deck.savedPreDeckRects.delete(fw.hwnd)
+          } else if (pendingRestore) {
+            rect = { ...pendingRestore }
+            this.pendingFollowerRestoreRects.delete(fw.hwnd)
+            deck.savedPreDeckRects.delete(fw.hwnd)
+          } else if (savedPreDeck) {
+            rect = { ...savedPreDeck }
+            deck.savedPreDeckRects.delete(fw.hwnd)
+          } else {
+            rect = { ...fw.bounds }
+          }
+        }
+        const placement = {
+          hwnd: fw.hwnd,
+          rect,
+          visibleInStack: deck.phase === 'desktop' ? card.visibleInStack : isActiveGroup,
+        }
+        if (isActiveGroup && deck.phase !== 'desktop') {
+          frontFollowers.push(placement)
+        } else {
+          backFollowers.push(placement)
+        }
+      }
+    }
+
+    return [...frontFollowers, ...cardBatch, ...backFollowers]
+  }
+
+  private partitionProcessGroupsForDisplays(
+    managedDisplayIds: readonly string[],
+    grouped: Map<string, OsWindowInfo[]>,
+    floatingGrouped?: Map<string, OsWindowInfo[]>
+  ): void {
+    this.followerToLeader.clear()
+    this.followersByLeader.clear()
+    const liveCompositeKeys = new Set<string>()
+    const liveHwnds = new Set<string>()
+
+    for (const displayId of managedDisplayIds) {
+      const rawList = grouped.get(displayId)
+      const floatingList = floatingGrouped?.get(displayId) ?? []
+      if ((!rawList || rawList.length === 0) && floatingList.length === 0) continue
+      for (const w of rawList ?? []) liveHwnds.add(w.hwnd)
+      for (const fw of floatingList) liveHwnds.add(fw.hwnd)
+      if (!rawList || rawList.length === 0) continue
+
+      const buckets = new Map<string, { rule: WindowRule; members: OsWindowInfo[] }>()
+      for (const w of rawList) {
+        const rule = matchWindowRule(w, this.windowRules)
+        const groupKey = resolveProcessGroupKey(w, rule)
+        if (!rule || !groupKey) continue
+        let bucket = buckets.get(groupKey)
+        if (!bucket) {
+          bucket = { rule, members: [] }
+          buckets.set(groupKey, bucket)
+        }
+        bucket.members.push(w)
+      }
+
+      if (buckets.size === 0) continue
+
+      const deck = this.deckByDisplay.get(displayId)
+      const deckOrder = deck?.pageOrder
+      const tree = this.trees.get(displayId)
+      const followerSetForDisplay = new Set<string>()
+      const electedLeaders = new Map<string, string>()
+
+      for (const [groupKey, { rule, members }] of buckets) {
+        const compositeKey = `${displayId}::${groupKey}`
+        liveCompositeKeys.add(compositeKey)
+        if (members.length === 1) {
+          const soleLeader = members[0].hwnd
+          this.groupLeaderByDisplayKey.set(compositeKey, soleLeader)
+          electedLeaders.set(groupKey, soleLeader)
+          continue
+        }
+        const prevLeader = this.groupLeaderByDisplayKey.get(compositeKey)
+        let bestMember = members[0]
+        let bestScore = Number.NEGATIVE_INFINITY
+        for (const m of members) {
+          const inLayout = Boolean(deckOrder?.includes(m.hwnd) || tree?.has(m.hwnd))
+          const s = scoreProcessGroupLeader(m, rule, {
+            isExistingLeader: m.hwnd === prevLeader,
+            isAlreadyInLayout: inLayout,
+          })
+          if (s > bestScore) {
+            bestScore = s
+            bestMember = m
+          }
+        }
+        const leaderHwnd = bestMember.hwnd
+        this.groupLeaderByDisplayKey.set(compositeKey, leaderHwnd)
+        electedLeaders.set(groupKey, leaderHwnd)
+        const followers: string[] = []
+        for (const m of members) {
+          if (m.hwnd === leaderHwnd) continue
+          followerSetForDisplay.add(m.hwnd)
+          this.followerToLeader.set(m.hwnd, leaderHwnd)
+          followers.push(m.hwnd)
+          const demotedDeckRect = deck?.savedPreDeckRects.get(m.hwnd)
+          const demotedTilingRect = this.savedPreTilingRects.get(m.hwnd)
+          if (demotedDeckRect) {
+            this.pendingFollowerRestoreRects.set(m.hwnd, { ...demotedDeckRect })
+            deck?.savedPreDeckRects.delete(m.hwnd)
+          } else if (demotedTilingRect) {
+            this.pendingFollowerRestoreRects.set(m.hwnd, { ...demotedTilingRect })
+            this.savedPreTilingRects.delete(m.hwnd)
+          }
+        }
+        if (followers.length > 0) {
+          this.followersByLeader.set(leaderHwnd, followers)
+        }
+      }
+
+      // 将同显示器同进程的无最大化框顶层工具/PIE 浮窗（windowRole === 'floating'）挂载为已有主窗的 Follower，
+      // 既绝不将其单独拉成卡片/平铺叶，又能享受同卡 Z 序跟随、防抢焦与焦点记忆。
+      for (const fw of floatingList) {
+        const rule = matchWindowRule(fw, this.windowRules)
+        const groupKey = resolveProcessGroupKey(fw, rule)
+        if (!rule || !groupKey) continue
+        const leaderHwnd = electedLeaders.get(groupKey)
+        if (!leaderHwnd || leaderHwnd === fw.hwnd) continue
+        this.followerToLeader.set(fw.hwnd, leaderHwnd)
+        const list = this.followersByLeader.get(leaderHwnd) ?? []
+        if (!list.includes(fw.hwnd)) {
+          list.push(fw.hwnd)
+          this.followersByLeader.set(leaderHwnd, list)
+        }
+      }
+
+      if (followerSetForDisplay.size > 0) {
+        grouped.set(
+          displayId,
+          rawList.filter((w) => !followerSetForDisplay.has(w.hwnd))
+        )
+      }
+    }
+
+    for (const key of Array.from(this.groupLeaderByDisplayKey.keys())) {
+      if (!liveCompositeKeys.has(key)) this.groupLeaderByDisplayKey.delete(key)
+    }
+    for (const [leader, member] of Array.from(this.lastFocusedMemberByLeader.entries())) {
+      if (!liveHwnds.has(leader)) {
+        this.lastFocusedMemberByLeader.delete(leader)
+      } else if (member !== leader && this.followerToLeader.get(member) !== leader) {
+        this.lastFocusedMemberByLeader.set(leader, leader)
+      }
+    }
+    for (const fHwnd of Array.from(this.preDesktopFollowerRects.keys())) {
+      if (!this.followerToLeader.has(fHwnd)) {
+        this.preDesktopFollowerRects.delete(fHwnd)
+      }
+    }
+    for (const fHwnd of Array.from(this.pendingFollowerRestoreRects.keys())) {
+      if (!this.followerToLeader.has(fHwnd)) {
+        this.pendingFollowerRestoreRects.delete(fHwnd)
+      }
+    }
+    for (const h of Array.from(this.savedPreTilingRects.keys())) {
+      if (!liveHwnds.has(h) && !this.minimizedFollowersByLeader.has(h)) {
+        this.savedPreTilingRects.delete(h)
+      }
+    }
+    for (const h of Array.from(this.homeSuppressedHwnds)) {
+      if (!liveHwnds.has(h)) this.homeSuppressedHwnds.delete(h)
+    }
+  }
+
   dispose(): void {
+    this.clearForegroundSettleTimer()
     for (const displayId of Array.from(this.deckByDisplay.keys())) {
       this.restoreParkedWindowsForDisplay(displayId)
     }
@@ -2219,6 +2747,7 @@ export class WindowLayoutManager {
   }
 
   suppressEventsFor(ms: number): void {
+    this.clearForegroundSettleTimer()
     this.suppressUntil = Math.max(this.suppressUntil, Date.now() + ms)
     this.clearRelayoutTimer()
   }
@@ -2229,7 +2758,7 @@ export class WindowLayoutManager {
 
   private resolveFocusedDisplayId(): string | null {
     if (this.focusedHwnd) {
-      const d = this.findDisplayForHwnd(this.focusedHwnd)
+      const d = this.findDisplayForHwndOrLeader(this.focusedHwnd)
       if (d) return d
     }
     const fg = this.deps
@@ -2238,10 +2767,10 @@ export class WindowLayoutManager {
         (w) =>
           w.isForeground &&
           !w.isSuperagent &&
-          w.windowRole === 'managed' &&
+          (w.windowRole === 'managed' || this.followerToLeader.has(w.hwnd)) &&
           !this.isWindowParked(w.hwnd)
       )
-    if (fg) return fg.displayId ?? this.findDisplayForHwnd(fg.hwnd) ?? null
+    if (fg) return fg.displayId ?? this.findDisplayForHwndOrLeader(fg.hwnd) ?? null
     return null
   }
 
@@ -2319,7 +2848,7 @@ export class WindowLayoutManager {
   }
 
   getState(): WindowManagerState {
-    const focusedDisplayId = this.focusedHwnd ? this.findDisplayForHwnd(this.focusedHwnd) : null
+    const focusedDisplayId = this.focusedHwnd ? this.findDisplayForHwndOrLeader(this.focusedHwnd) : null
     const stateDisplayId = focusedDisplayId ?? this.getPrimaryDisplayId()
     const stateTree = this.getOrCreateTree(stateDisplayId)
     const cfg = stateTree.getConfig()
@@ -2447,16 +2976,34 @@ export class WindowLayoutManager {
   }
 
   private resolveActiveHwnd(requireInTree = true): string | null {
-    if (this.focusedHwnd && (!requireInTree || this.findDisplayForHwnd(this.focusedHwnd) !== null)) {
-      return this.focusedHwnd
+    if (this.focusedHwnd) {
+      const candidate = requireInTree
+        ? (this.followerToLeader.get(this.focusedHwnd) ?? this.focusedHwnd)
+        : this.focusedHwnd
+      if (!requireInTree || this.findDisplayForHwnd(candidate) !== null) {
+        return candidate
+      }
     }
     const all = this.deps.listWindows()
-    const fg = all.find((w) => w.isForeground && !w.isSuperagent && w.windowRole === 'managed')
-    if (fg && (!requireInTree || this.findDisplayForHwnd(fg.hwnd) !== null)) {
-      this.focusedHwnd = fg.hwnd
-      const d = this.findDisplayForHwnd(fg.hwnd)
-      if (d) this.lastFocusedByDisplay.set(d, fg.hwnd)
-      return fg.hwnd
+    const fg = all.find(
+      (w) =>
+        w.isForeground &&
+        !w.isSuperagent &&
+        (w.windowRole === 'managed' || this.followerToLeader.has(w.hwnd))
+    )
+    if (fg) {
+      const fgCandidate = requireInTree
+        ? (this.followerToLeader.get(fg.hwnd) ?? fg.hwnd)
+        : fg.hwnd
+      if (!requireInTree || this.findDisplayForHwnd(fgCandidate) !== null) {
+        this.focusedHwnd = fg.hwnd
+        if (fgCandidate !== fg.hwnd) {
+          this.lastFocusedMemberByLeader.set(fgCandidate, fg.hwnd)
+        }
+        const d = this.findDisplayForHwnd(fgCandidate)
+        if (d) this.lastFocusedByDisplay.set(d, fgCandidate)
+        return fgCandidate
+      }
     }
     if (requireInTree) {
       for (const id of this.getOrderedTreeDisplayIds()) {
@@ -2684,7 +3231,7 @@ export class WindowLayoutManager {
   swapWindow(dir: HyprDirection): boolean {
     const active = this.resolveActiveHwnd(false)
     const srcDisplayId =
-      (active ? this.findDisplayForHwnd(active) : null) ??
+      (active ? this.findDisplayForHwndOrLeader(active) : null) ??
       this.resolveNavDisplayId()
     if (this.getEffectiveMode(srcDisplayId) === 'agent-deck') {
       if (dir === 'l' || dir === 'r') {
@@ -2766,6 +3313,19 @@ export class WindowLayoutManager {
           (candidate.displayId ?? primaryId) === srcDisplayId
       )
     }
+    const isFollowerOnSrc = (candidateHwnd: string | null | undefined): candidateHwnd is string => {
+      if (!candidateHwnd || !this.followerToLeader.has(candidateHwnd)) return false
+      const candidate = allWindows.find((w) => w.hwnd === candidateHwnd)
+      return Boolean(
+        candidate &&
+          !candidate.isSuperagent &&
+          candidate.windowRole === 'managed' &&
+          !candidate.isMinimized &&
+          !this.uipiRejected.has(candidate.hwnd) &&
+          !this.isWindowParked(candidate.hwnd) &&
+          (candidate.displayId ?? primaryId) === srcDisplayId
+      )
+    }
     let activeHwnd: string | null = null
     if (srcMode === 'agent-deck') {
       if (fgExternal && isFloatingOnSrc(fgExternal.hwnd)) {
@@ -2780,24 +3340,47 @@ export class WindowLayoutManager {
           return false
         }
         const idx = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
-        activeHwnd = deck.pageOrder[idx] ?? null
+        const activeCard = deck.pageOrder[idx] ?? null
+        if (
+          activeCard &&
+          this.focusedHwnd &&
+          this.followerToLeader.get(this.focusedHwnd) === activeCard &&
+          isFollowerOnSrc(this.focusedHwnd)
+        ) {
+          activeHwnd = this.focusedHwnd
+        } else if (
+          activeCard &&
+          fgExternal &&
+          this.followerToLeader.get(fgExternal.hwnd) === activeCard &&
+          isFollowerOnSrc(fgExternal.hwnd)
+        ) {
+          activeHwnd = fgExternal.hwnd
+        } else {
+          activeHwnd = activeCard
+        }
       }
     } else if (srcMode === 'tiling') {
       const tree = this.trees.get(srcDisplayId)
       const lastFocused = this.lastFocusedByDisplay.get(srcDisplayId)
       if (
         this.focusedHwnd &&
-        ((tree?.has(this.focusedHwnd) ?? false) || isFloatingOnSrc(this.focusedHwnd))
+        ((tree?.has(this.focusedHwnd) ?? false) ||
+          isFloatingOnSrc(this.focusedHwnd) ||
+          isFollowerOnSrc(this.focusedHwnd))
       ) {
         activeHwnd = this.focusedHwnd
       } else if (
         fgExternal &&
-        ((tree?.has(fgExternal.hwnd) ?? false) || isFloatingOnSrc(fgExternal.hwnd))
+        ((tree?.has(fgExternal.hwnd) ?? false) ||
+          isFloatingOnSrc(fgExternal.hwnd) ||
+          isFollowerOnSrc(fgExternal.hwnd))
       ) {
         activeHwnd = fgExternal.hwnd
       } else if (
         lastFocused &&
-        ((tree?.has(lastFocused) ?? false) || isFloatingOnSrc(lastFocused))
+        ((tree?.has(lastFocused) ?? false) ||
+          isFloatingOnSrc(lastFocused) ||
+          isFollowerOnSrc(lastFocused))
       ) {
         activeHwnd = lastFocused
       } else if (tree && tree.size() > 0) {
@@ -2825,10 +3408,14 @@ export class WindowLayoutManager {
   }
 
   moveWindowToDisplay(hwnd: string, targetDisplayId: string): boolean {
+    this.clearForegroundSettleTimer()
     if (!hwnd || !targetDisplayId) return false
     const allWindows = this.deps.listWindows()
     const win = allWindows.find((w) => w.hwnd === hwnd)
-    let srcDisplayId = this.findDisplayForHwnd(hwnd)
+    const parentLeaderOnSrc = this.followerToLeader.get(hwnd)
+    let srcDisplayId =
+      this.findDisplayForHwnd(hwnd) ??
+      (parentLeaderOnSrc ? this.findDisplayForHwnd(parentLeaderOnSrc) : null)
     if (!srcDisplayId) {
       if (
         win &&
@@ -2849,6 +3436,155 @@ export class WindowLayoutManager {
     const targetMode = this.getEffectiveMode(targetDisplayId)
     const isFloating = this.floatingOverrides.has(hwnd)
     const reason = `move-display:${targetDisplayId}`
+    if (parentLeaderOnSrc) {
+      if (!win) return false
+      // 将聚焦的附属子窗（例如 UE 蓝图编辑器）独立拆分迁移至目标显示器，保留主窗在原屏
+      this.followerToLeader.delete(hwnd)
+      this.preDesktopFollowerRects.delete(hwnd)
+      const prevList = this.followersByLeader.get(parentLeaderOnSrc)
+      if (prevList) {
+        const nextList = prevList.filter((id) => id !== hwnd)
+        if (nextList.length > 0) this.followersByLeader.set(parentLeaderOnSrc, nextList)
+        else this.followersByLeader.delete(parentLeaderOnSrc)
+      }
+      if (this.lastFocusedMemberByLeader.get(parentLeaderOnSrc) === hwnd) {
+        this.lastFocusedMemberByLeader.set(parentLeaderOnSrc, parentLeaderOnSrc)
+      }
+      const movedRule = matchWindowRule(win, this.windowRules)
+      const movedGroupKey = resolveProcessGroupKey(win, movedRule)
+      const existingDstLeader = movedGroupKey
+        ? this.groupLeaderByDisplayKey.get(`${targetDisplayId}::${movedGroupKey}`)
+        : undefined
+      if (existingDstLeader && existingDstLeader !== hwnd) {
+        this.followerToLeader.set(hwnd, existingDstLeader)
+        const dstFollowers = this.followersByLeader.get(existingDstLeader) ?? []
+        if (!dstFollowers.includes(hwnd)) {
+          dstFollowers.push(hwnd)
+          this.followersByLeader.set(existingDstLeader, dstFollowers)
+        }
+        this.lastFocusedMemberByLeader.set(existingDstLeader, hwnd)
+        const rect = this.computeMovedFreeRect(
+          win.bounds,
+          this.deps.getWorkArea(srcDisplayId),
+          this.deps.getWorkArea(targetDisplayId)
+        )
+        this.suppressUntil = Date.now() + 250
+        const res = this.deps.applyBatch([{ hwnd, rect }])
+        for (const bad of res.failed) this.uipiRejected.add(bad)
+        if (this.needsCrossDpiCompensation(srcDisplayId, targetDisplayId)) {
+          const comp = this.deps.applyBatch([{ hwnd, rect }])
+          for (const bad of comp.failed) this.uipiRejected.add(bad)
+        }
+        this.focusedHwnd = hwnd
+        this.lastFocusedByDisplay.set(targetDisplayId, existingDstLeader)
+        this.lastAction = reason
+        this.deps.emitState(this.getState())
+        this.deps.onDisplayActivity?.(targetDisplayId, 'wm-operation')
+        this.deps.focusWindow?.(hwnd)
+        return true
+      }
+      if (movedGroupKey) {
+        this.groupLeaderByDisplayKey.set(`${targetDisplayId}::${movedGroupKey}`, hwnd)
+      }
+    } else {
+      // 若迁移的是主锚点窗口（Leader），其同屏附属浮窗按相对位置一并迁往目标屏，并吸收目标屏已存在的同进程窗口组
+      const attachedFollowers = this.followersByLeader.get(hwnd) ?? []
+      if (attachedFollowers.length > 0) {
+        const srcArea = this.deps.getWorkArea(srcDisplayId)
+        const dstArea = this.deps.getWorkArea(targetDisplayId)
+        const followerPlacements: Array<{ hwnd: string; rect: SimpleRect }> = []
+        for (const fHwnd of attachedFollowers) {
+          this.preDesktopFollowerRects.delete(fHwnd)
+          const fw = allWindows.find((w) => w.hwnd === fHwnd)
+          if (!fw || fw.isMinimized || this.uipiRejected.has(fHwnd)) continue
+          followerPlacements.push({
+            hwnd: fHwnd,
+            rect: this.computeMovedFreeRect(fw.bounds, srcArea, dstArea),
+          })
+        }
+        if (followerPlacements.length > 0) {
+          this.suppressUntil = Date.now() + 250
+          const res = this.deps.applyBatch(followerPlacements)
+          for (const bad of res.failed) this.uipiRejected.add(bad)
+          if (this.needsCrossDpiCompensation(srcDisplayId, targetDisplayId)) {
+            const comp = this.deps.applyBatch(followerPlacements)
+            for (const bad of comp.failed) this.uipiRejected.add(bad)
+          }
+        }
+      }
+      const leaderRule = win ? matchWindowRule(win, this.windowRules) : null
+      const leaderGroupKey = win ? resolveProcessGroupKey(win, leaderRule) : null
+      if (leaderGroupKey) {
+        this.groupLeaderByDisplayKey.delete(`${srcDisplayId}::${leaderGroupKey}`)
+        const existingDstLeader = this.groupLeaderByDisplayKey.get(
+          `${targetDisplayId}::${leaderGroupKey}`
+        )
+        if (existingDstLeader && existingDstLeader !== hwnd) {
+          const prevDstFollowers = this.followersByLeader.get(existingDstLeader) ?? []
+          this.followersByLeader.delete(existingDstLeader)
+          this.lastFocusedMemberByLeader.delete(existingDstLeader)
+          const mergedFollowers: string[] = []
+          for (const candidate of [existingDstLeader, ...prevDstFollowers, ...attachedFollowers]) {
+            if (candidate !== hwnd && !mergedFollowers.includes(candidate)) {
+              mergedFollowers.push(candidate)
+              this.followerToLeader.set(candidate, hwnd)
+            }
+          }
+          if (mergedFollowers.length > 0) {
+            this.followersByLeader.set(hwnd, mergedFollowers)
+          }
+          if (targetMode === 'agent-deck') {
+            const dstDeck = this.deckByDisplay.get(targetDisplayId)
+            if (dstDeck && dstDeck.pageOrder.includes(existingDstLeader)) {
+              const snap = this.captureDeckSelectionSnapshot(dstDeck)
+              dstDeck.pageOrder = dstDeck.pageOrder.filter((id) => id !== existingDstLeader)
+              dstDeck.metaByHwnd.delete(existingDstLeader)
+              dstDeck.lastAppliedRects.delete(existingDstLeader)
+              const prevRect = dstDeck.savedPreDeckRects.get(existingDstLeader)
+              dstDeck.savedPreDeckRects.delete(existingDstLeader)
+              this.reconcileDeckAfterPageOrderMutation(dstDeck, targetDisplayId, snap, {
+                preserveDesktopPhase: true,
+                syncLastActiveToActive: true,
+              })
+              if (prevRect) {
+                const dstArea = this.deps.getWorkArea(targetDisplayId)
+                const inDstArea =
+                  prevRect.x + prevRect.w > dstArea.x &&
+                  prevRect.x < dstArea.x + dstArea.w &&
+                  prevRect.y + prevRect.h > dstArea.y &&
+                  prevRect.y < dstArea.y + dstArea.h
+                const restoredFollowerRect = inDstArea
+                  ? { ...prevRect }
+                  : this.computeMovedFreeRect(
+                      prevRect,
+                      this.deps.getWorkArea(srcDisplayId),
+                      dstArea
+                    )
+                this.pendingFollowerRestoreRects.set(existingDstLeader, restoredFollowerRect)
+              }
+            }
+          } else if (targetMode === 'tiling') {
+            const dstTree = this.trees.get(targetDisplayId)
+            if (dstTree?.has(existingDstLeader)) {
+              dstTree.remove(existingDstLeader)
+              if (this.maximizedByDisplay.get(targetDisplayId) === existingDstLeader) {
+                this.maximizedByDisplay.set(targetDisplayId, null)
+              }
+              const prevTilingRect = this.savedPreTilingRects.get(existingDstLeader)
+              this.savedPreTilingRects.delete(existingDstLeader)
+              if (prevTilingRect) {
+                this.suppressUntil = Date.now() + 250
+                const res = this.deps.applyBatch([
+                  { hwnd: existingDstLeader, rect: { ...prevTilingRect } },
+                ])
+                for (const bad of res.failed) this.uipiRejected.add(bad)
+              }
+            }
+          }
+        }
+        this.groupLeaderByDisplayKey.set(`${targetDisplayId}::${leaderGroupKey}`, hwnd)
+      }
+    }
     if (isFloating) {
       if (!win) return false
       const srcTree = this.trees.get(srcDisplayId)
@@ -2886,14 +3622,16 @@ export class WindowLayoutManager {
       this.deps.focusWindow?.(hwnd)
       return true
     }
-    if (srcMode !== 'tiling' || targetMode !== 'tiling') {
+    if (parentLeaderOnSrc || srcMode !== 'tiling' || targetMode !== 'tiling') {
       if (srcMode === 'tiling' && !this.trees.get(srcDisplayId)?.has(hwnd) && !win) {
         return false
       }
       let prevMeta: DeckPageInfo | undefined
       let prevSavedRect: SimpleRect | undefined
       const primaryId = this.getPrimaryDisplayId()
-      if (srcMode === 'agent-deck') {
+      if (parentLeaderOnSrc) {
+        // 源屏的父主窗未移除，无需修改源屏牌堆或平铺树
+      } else if (srcMode === 'agent-deck') {
         const srcDeck = this.getOrCreateDeck(srcDisplayId)
         prevMeta = srcDeck.metaByHwnd.get(hwnd)
         prevSavedRect = srcDeck.savedPreDeckRects.get(hwnd)
@@ -2967,6 +3705,18 @@ export class WindowLayoutManager {
       }
 
       let compensatedRect: SimpleRect | null = null
+      const srcAreaForMove = this.deps.getWorkArea(srcDisplayId)
+      const dstAreaForMove = this.deps.getWorkArea(targetDisplayId)
+      const prevTilingRectOnSrc = !parentLeaderOnSrc
+        ? this.savedPreTilingRects.get(hwnd)
+        : undefined
+      if (!parentLeaderOnSrc) {
+        this.savedPreTilingRects.delete(hwnd)
+      }
+      const detachedFollowerDstRect =
+        parentLeaderOnSrc && win?.bounds
+          ? this.computeMovedFreeRect(win.bounds, srcAreaForMove, dstAreaForMove)
+          : undefined
       if (targetMode === 'agent-deck') {
         const dstDeck = this.getOrCreateDeck(targetDisplayId)
         if (!dstDeck.pageOrder.includes(hwnd)) dstDeck.pageOrder.push(hwnd)
@@ -2980,7 +3730,11 @@ export class WindowLayoutManager {
           if (!dstDeck.savedPreDeckRects.has(hwnd)) {
             dstDeck.savedPreDeckRects.set(
               hwnd,
-              prevSavedRect ? { ...prevSavedRect } : { ...win.bounds }
+              detachedFollowerDstRect
+                ? { ...detachedFollowerDstRect }
+                : prevSavedRect
+                  ? { ...prevSavedRect }
+                  : { ...win.bounds }
             )
           }
         } else if (prevMeta) {
@@ -2997,6 +3751,18 @@ export class WindowLayoutManager {
         this.applyDeckLayout(targetDisplayId, reason, { focusActive: true })
         compensatedRect = dstDeck.lastAppliedRects.get(hwnd) ?? null
       } else if (targetMode === 'tiling') {
+        const tilingRestoreCandidate =
+          detachedFollowerDstRect ??
+          (prevSavedRect || prevTilingRectOnSrc || win?.bounds
+            ? this.computeMovedFreeRect(
+                prevSavedRect ?? prevTilingRectOnSrc ?? win?.bounds,
+                srcAreaForMove,
+                dstAreaForMove
+              )
+            : undefined)
+        if (tilingRestoreCandidate) {
+          this.savedPreTilingRects.set(hwnd, { ...tilingRestoreCandidate })
+        }
         const dstTree = this.getOrCreateTree(targetDisplayId)
         const targetArea = this.deps.getWorkArea(targetDisplayId)
         const lastTarget = this.lastFocusedByDisplay.get(targetDisplayId)
@@ -3200,6 +3966,7 @@ export class WindowLayoutManager {
       if (!deck.minimizedOrder.includes(targetHwnd)) {
         deck.minimizedOrder.push(targetHwnd)
       }
+      this.minimizeFollowersForLeader(targetHwnd)
       this.deps.minimizeWindow?.(targetHwnd)
       if (deck.pageOrder.length === 0) {
         deck.activeIndex = 0
@@ -3245,6 +4012,7 @@ export class WindowLayoutManager {
       tree.getLeafOrder().find((id) => id !== active) ??
       null
     tree.remove(active)
+    this.minimizeFollowersForLeader(active)
     this.deps.minimizeWindow?.(active)
     this.focusedHwnd = nextFocus
     this.lastFocusedByDisplay.set(displayId, nextFocus)
@@ -3288,6 +4056,7 @@ export class WindowLayoutManager {
     hwnd: string,
     opts?: { joinTiling?: boolean; targetDisplayId?: string }
   ): boolean {
+    this.clearForegroundSettleTimer()
     if (this.isWindowParked(hwnd)) {
       if (this.showDesktopSuspended) {
         this.clearShowDesktopSuspension()
@@ -3295,11 +4064,15 @@ export class WindowLayoutManager {
       this.deckUnpark(hwnd, opts?.targetDisplayId)
       return true
     }
+    const minimizedParentLeader = this.minimizedFollowerToLeader.get(hwnd)
+    if (minimizedParentLeader) {
+      this.lastFocusedMemberByLeader.set(minimizedParentLeader, hwnd)
+    }
     const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
-    const wasMinimized = Boolean(win?.isMinimized)
+    const wasMinimized = Boolean(win?.isMinimized || minimizedParentLeader)
     const displayId =
       win?.displayId ??
-      this.findDisplayForHwnd(hwnd) ??
+      this.findDisplayForHwndOrLeader(minimizedParentLeader ?? hwnd) ??
       opts?.targetDisplayId ??
       this.getPrimaryDisplayId()
 
@@ -3307,9 +4080,11 @@ export class WindowLayoutManager {
       this.clearShowDesktopSuspension()
     }
 
+    const effectiveAnchor =
+      this.followerToLeader.get(hwnd) ?? minimizedParentLeader ?? hwnd
     const prevFocused = this.lastFocusedByDisplay.get(displayId) ?? this.focusedHwnd
     this.focusedHwnd = hwnd
-    this.lastFocusedByDisplay.set(displayId, hwnd)
+    this.lastFocusedByDisplay.set(displayId, effectiveAnchor)
     this.deps.focusWindow?.(hwnd)
 
     const effectiveMode = this.getEffectiveMode(displayId)
@@ -3320,15 +4095,23 @@ export class WindowLayoutManager {
     this.deps.onDisplayActivity?.(displayId, 'wm-operation')
     const curMaxOnDisplay = this.maximizedByDisplay.get(displayId)
     if (wasMinimized && opts?.joinTiling !== false && win?.windowRole !== 'ignored') {
-      this.clearMaximizedForHwnd(hwnd)
-      if (curMaxOnDisplay && curMaxOnDisplay !== hwnd) {
+      const restoreAnchor = minimizedParentLeader ?? hwnd
+      if (minimizedParentLeader) {
+        this.deps.restoreWindow?.(minimizedParentLeader)
+      }
+      this.restoreMinimizedFollowersForLeader(restoreAnchor)
+      this.clearMaximizedForHwnd(restoreAnchor)
+      if (curMaxOnDisplay && curMaxOnDisplay !== restoreAnchor) {
         this.maximizedByDisplay.set(displayId, null)
       }
-      if (effectiveMode === 'tiling' && !this.floatingOverrides.has(hwnd)) {
+      if (effectiveMode === 'tiling' && !this.floatingOverrides.has(restoreAnchor)) {
         const tree = this.getOrCreateTree(displayId)
-        if (!tree.has(hwnd)) {
-          const anchor = prevFocused && prevFocused !== hwnd && tree.has(prevFocused) ? prevFocused : null
-          tree.insert(hwnd, anchor, this.deps.getWorkArea(displayId))
+        if (!tree.has(restoreAnchor)) {
+          const anchor =
+            prevFocused && prevFocused !== restoreAnchor && tree.has(prevFocused)
+              ? prevFocused
+              : null
+          tree.insert(restoreAnchor, anchor, this.deps.getWorkArea(displayId))
         }
         this.lastAction = 'dock-restore'
         this.relayout('dock-restore')
@@ -3343,7 +4126,10 @@ export class WindowLayoutManager {
       }
     }
 
-    if (effectiveMode === 'tiling' && curMaxOnDisplay && curMaxOnDisplay !== hwnd) {
+    if (effectiveAnchor !== hwnd) {
+      this.lastFocusedMemberByLeader.set(effectiveAnchor, hwnd)
+    }
+    if (effectiveMode === 'tiling' && curMaxOnDisplay && curMaxOnDisplay !== effectiveAnchor) {
       this.maximizedByDisplay.set(displayId, null)
       this.lastAction = 'focus-unmaximize'
       this.applyDwindleTree('focus-unmaximize', displayId)
@@ -3360,7 +4146,8 @@ export class WindowLayoutManager {
 
   preselectSplit(axis: SplitAxis | null): WindowManagerState {
     const displayId =
-      (this.focusedHwnd ? this.findDisplayForHwnd(this.focusedHwnd) : null) ?? this.getPrimaryDisplayId()
+      (this.focusedHwnd ? this.findDisplayForHwndOrLeader(this.focusedHwnd) : null) ??
+      this.getPrimaryDisplayId()
     this.getOrCreateTree(displayId).setPreselect(axis)
     this.lastAction = `preselect:${axis ?? 'auto'}`
     this.deps.emitState(this.getState())
@@ -3397,6 +4184,19 @@ export class WindowLayoutManager {
     const managedIdSet = new Set(managedDisplayIds)
     const primaryId = this.getPrimaryDisplayId()
     const all = this.deps.listWindows()
+    const winByHwnd = new Map<string, OsWindowInfo>()
+    for (const w of all) winByHwnd.set(w.hwnd, w)
+    // 若关联主窗已不再处于最小化或已销毁，自动释放挂起的最小化从属标记
+    for (const [leader, list] of Array.from(this.minimizedFollowersByLeader.entries())) {
+      const lw = winByHwnd.get(leader)
+      const inAnyMinDeck = Array.from(this.deckByDisplay.values()).some((d) =>
+        d.minimizedByHwnd.has(leader)
+      )
+      if (!lw || (!lw.isMinimized && !inAnyMinDeck)) {
+        this.minimizedFollowersByLeader.delete(leader)
+        for (const f of list) this.minimizedFollowerToLeader.delete(f)
+      }
+    }
     const candidates = all.filter(
       (w) =>
         w.windowRole === 'managed' &&
@@ -3404,7 +4204,18 @@ export class WindowLayoutManager {
         !w.isSuperagent &&
         !this.floatingOverrides.has(w.hwnd) &&
         !this.uipiRejected.has(w.hwnd) &&
-        !this.isWindowParked(w.hwnd)
+        !this.isWindowParked(w.hwnd) &&
+        !this.minimizedFollowerToLeader.has(w.hwnd)
+    )
+    const floatingCandidates = all.filter(
+      (w) =>
+        w.windowRole === 'floating' &&
+        !w.isMinimized &&
+        !w.isSuperagent &&
+        !this.floatingOverrides.has(w.hwnd) &&
+        !this.uipiRejected.has(w.hwnd) &&
+        !this.isWindowParked(w.hwnd) &&
+        !this.minimizedFollowerToLeader.has(w.hwnd)
     )
     const minimizedCandidates = all.filter(
       (w) =>
@@ -3413,12 +4224,15 @@ export class WindowLayoutManager {
         !w.isSuperagent &&
         !this.floatingOverrides.has(w.hwnd) &&
         !this.uipiRejected.has(w.hwnd) &&
-        !this.isWindowParked(w.hwnd)
+        !this.isWindowParked(w.hwnd) &&
+        !this.minimizedFollowerToLeader.has(w.hwnd)
     )
     const grouped = new Map<string, OsWindowInfo[]>()
+    const floatingGrouped = new Map<string, OsWindowInfo[]>()
     const minimizedGrouped = new Map<string, OsWindowInfo[]>()
     for (const id of managedDisplayIds) {
       grouped.set(id, [])
+      floatingGrouped.set(id, [])
       minimizedGrouped.set(id, [])
     }
     for (const w of candidates) {
@@ -3431,9 +4245,28 @@ export class WindowLayoutManager {
       }
       list.push(w)
     }
+    for (const w of floatingCandidates) {
+      const displayId = topology ? (w.displayId ?? primaryId) : primaryId
+      if (topology && !managedIdSet.has(displayId)) continue
+      let list = floatingGrouped.get(displayId)
+      if (!list) {
+        list = []
+        floatingGrouped.set(displayId, list)
+      }
+      list.push(w)
+    }
+
+    this.partitionProcessGroupsForDisplays(managedDisplayIds, grouped, floatingGrouped)
+
     for (const w of minimizedCandidates) {
       const displayId = topology ? (w.displayId ?? primaryId) : primaryId
       if (topology && !managedIdSet.has(displayId)) continue
+      const rule = matchWindowRule(w, this.windowRules)
+      const groupKey = resolveProcessGroupKey(w, rule)
+      if (groupKey && this.groupLeaderByDisplayKey.has(`${displayId}::${groupKey}`)) {
+        // 同屏同进程组已有活跃主窗在线，单独最小化的附属子窗不混入 Deck HUD 最小化页面列表
+        continue
+      }
       let list = minimizedGrouped.get(displayId)
       if (!list) {
         list = []
@@ -3499,8 +4332,19 @@ export class WindowLayoutManager {
         activeCandidates.push(w)
       }
     }
+    const fgFollower =
+      candidates.find((w) => w.isForeground && this.followerToLeader.has(w.hwnd)) ??
+      floatingCandidates.find((w) => w.isForeground && this.followerToLeader.has(w.hwnd))
     const fgManaged = activeCandidates.find((w) => w.isForeground)
-    if (fgManaged) {
+    if (fgFollower) {
+      const leader = this.followerToLeader.get(fgFollower.hwnd)!
+      this.focusedHwnd = fgFollower.hwnd
+      this.lastFocusedMemberByLeader.set(leader, fgFollower.hwnd)
+      const d =
+        this.findDisplayForHwnd(leader) ??
+        (topology ? (fgFollower.displayId ?? primaryId) : primaryId)
+      if (d) this.lastFocusedByDisplay.set(d, leader)
+    } else if (fgManaged) {
       this.focusedHwnd = fgManaged.hwnd
       const d =
         this.findDisplayForHwnd(fgManaged.hwnd) ??
@@ -3509,6 +4353,8 @@ export class WindowLayoutManager {
     } else if (
       this.focusedHwnd &&
       !managedSet.has(this.focusedHwnd) &&
+      !this.followerToLeader.has(this.focusedHwnd) &&
+      !this.floatingOverrides.has(this.focusedHwnd) &&
       !stillRestoring.has(this.focusedHwnd)
     ) {
       const fdisp = this.findDisplayForHwnd(this.focusedHwnd)
@@ -3517,8 +4363,11 @@ export class WindowLayoutManager {
       }
     }
 
-    const focusedDisplayForSync = this.focusedHwnd
-      ? this.findDisplayForHwnd(this.focusedHwnd)
+    const focusAnchor = this.focusedHwnd
+      ? (this.followerToLeader.get(this.focusedHwnd) ?? this.focusedHwnd)
+      : null
+    const focusedDisplayForSync = focusAnchor
+      ? this.findDisplayForHwnd(focusAnchor)
       : null
 
     for (const displayId of activeDisplayIds) {
@@ -3545,7 +4394,15 @@ export class WindowLayoutManager {
           deck.activeIndex = Math.max(0, deck.pageOrder.indexOf(added[0]))
           deck.lastActiveIndex = deck.activeIndex
         } else if (reason === 'win-show' && added.length > 0 && prevPhase === 'home') {
-          if (this.deckConfig.onNewWindowInHome === 'enter-deck') {
+          const allAddedSuppressHome = added.every((h) => {
+            const w = displayManaged.find((item) => item.hwnd === h)
+            return Boolean(w && matchWindowRule(w, this.windowRules)?.suppressHomeFocusSteal)
+          })
+          if (allAddedSuppressHome) {
+            for (const h of added) this.homeSuppressedHwnds.add(h)
+            deck.activeIndex = Math.max(0, deck.pageOrder.indexOf(added[0]))
+            deck.lastActiveIndex = deck.activeIndex
+          } else if (this.deckConfig.onNewWindowInHome === 'enter-deck') {
             deck.phase = 'deck'
             deck.lastNonHomePhase = 'deck'
             deck.activeIndex = Math.max(0, deck.pageOrder.indexOf(added[0]))
@@ -3586,13 +4443,18 @@ export class WindowLayoutManager {
       const tree = this.getOrCreateTree(displayId)
       const area = this.deps.getWorkArea(displayId)
       if (mode === 'tiling') {
+        for (const w of displayManaged) {
+          if (!tree.has(w.hwnd) && !this.savedPreTilingRects.has(w.hwnd)) {
+            this.savedPreTilingRects.set(w.hwnd, { ...w.bounds })
+          }
+        }
         const displayStillRestoring = new Set<string>()
         for (const h of stillRestoring) {
           if (this.findDisplayForHwnd(h) === displayId) displayStillRestoring.add(h)
         }
         const displayFocus =
           focusedDisplayForSync === displayId
-            ? this.focusedHwnd
+            ? focusAnchor
             : (this.lastFocusedByDisplay.get(displayId) ?? null)
         tree.syncWindows(
           [...displayManaged.map((w) => w.hwnd), ...Array.from(displayStillRestoring)],
@@ -3605,6 +4467,24 @@ export class WindowLayoutManager {
           displayStillRestoring.size > 0 ? displayStillRestoring : undefined,
           false
         )
+        if (this.pendingFollowerRestoreRects.size > 0) {
+          const demotedPlacements: Array<{ hwnd: string; rect: SimpleRect }> = []
+          for (const w of displayManaged) {
+            const followers = this.followersByLeader.get(w.hwnd) ?? []
+            for (const fHwnd of followers) {
+              const restoreRect = this.pendingFollowerRestoreRects.get(fHwnd)
+              if (restoreRect) {
+                this.pendingFollowerRestoreRects.delete(fHwnd)
+                demotedPlacements.push({ hwnd: fHwnd, rect: { ...restoreRect } })
+              }
+            }
+          }
+          if (demotedPlacements.length > 0) {
+            this.suppressUntil = Date.now() + 250
+            const res = this.deps.applyBatch(demotedPlacements)
+            for (const bad of res.failed) this.uipiRejected.add(bad)
+          }
+        }
         continue
       }
 
@@ -3655,117 +4535,279 @@ export class WindowLayoutManager {
     this.deps.emitSnapPreview(this.getSnapPreview())
   }
 
-  handleWinEvent(ev: AltTabHookEvent, options?: { skipDisplayActivity?: boolean }): void {
-    if (ev.type === 'win-foreground') {
-      const canReportActivity =
-        !options?.skipDisplayActivity && Date.now() >= this.suppressUntil
-      const desktopHwnd = this.deps.getDesktopHwnd()
-      const resolvedDesktopDisplayId = this.deps.resolveDesktopDisplayId?.(ev.hwnd) ?? null
-      const desktopHwnds = this.deps.getDesktopHwnds?.() ?? []
-      let isDesktop =
-        resolvedDesktopDisplayId !== null || Boolean(desktopHwnd && ev.hwnd === desktopHwnd)
-      let desktopDisplayId: string | undefined = resolvedDesktopDisplayId ?? undefined
-      if (!isDesktop && desktopHwnds.includes(ev.hwnd)) {
-        isDesktop = true
-        const idx = desktopHwnds.indexOf(ev.hwnd)
-        const managedIds = this.getManagedDisplayIds()
-        if (idx >= 0 && managedIds.length === desktopHwnds.length) {
-          desktopDisplayId = managedIds[idx]
-        }
-      }
-      if (isDesktop) {
-        if (canReportActivity && desktopDisplayId) {
-          this.deps.onDisplayActivity?.(desktopDisplayId, 'window-foreground')
-        }
-        this.deps.pinDesktopToBottom(desktopDisplayId)
-        return
-      }
-      if (Date.now() >= this.suppressUntil && this.isWindowParked(ev.hwnd)) {
-        this.deckUnpark(ev.hwnd)
-        return
-      }
-      // 仅追踪聚焦叶子节点而不触发重排——零 MRU 窗口跳动！
-      const deckDisplayId = this.findDeckDisplayForHwnd(ev.hwnd)
-      if (deckDisplayId && this.getEffectiveMode(deckDisplayId) === 'agent-deck') {
-        const deck = this.getOrCreateDeck(deckDisplayId)
-        let idx = deck.pageOrder.indexOf(ev.hwnd)
-        if (idx >= 0) {
-          this.focusedHwnd = ev.hwnd
-          this.lastFocusedByDisplay.set(deckDisplayId, ev.hwnd)
-          this.activeDeckDisplayId = deckDisplayId
-          if (Date.now() < this.suppressUntil) return
-          if (canReportActivity) {
-            this.deps.onDisplayActivity?.(deckDisplayId, 'window-foreground')
+  private resolveForegroundGroupContext(hwnd: string): {
+    leaderHwnd: string
+    rule: WindowRule | null
+    isTrackedFollower: boolean
+  } {
+    const allWins = this.deps.listWindows()
+    const trackedLeader = this.followerToLeader.get(hwnd)
+    let resolvedLeader = trackedLeader
+    const directWin = allWins.find((w) => w.hwnd === hwnd)
+    const fallbackTarget = !directWin ? (this.deps.resolveWindowRuleTarget?.(hwnd) ?? null) : null
+    const winMeta = directWin ?? fallbackTarget
+
+    if (!resolvedLeader && fallbackTarget?.rootOwnerHwnd && fallbackTarget.rootOwnerHwnd !== hwnd) {
+      const rootHwnd = fallbackTarget.rootOwnerHwnd
+      resolvedLeader =
+        this.followerToLeader.get(rootHwnd) ??
+        (this.findDisplayForHwnd(rootHwnd) ? rootHwnd : undefined)
+    }
+
+    let rule = winMeta ? matchWindowRule(winMeta, this.windowRules) : null
+    if (!rule && resolvedLeader) {
+      const leaderWin = allWins.find((w) => w.hwnd === resolvedLeader)
+      if (leaderWin) rule = matchWindowRule(leaderWin, this.windowRules)
+    }
+
+    if (!resolvedLeader && winMeta && rule) {
+      const groupKey = resolveProcessGroupKey(winMeta, rule)
+      if (groupKey) {
+        if (winMeta.displayId) {
+          const onDisplay = this.groupLeaderByDisplayKey.get(`${winMeta.displayId}::${groupKey}`)
+          if (onDisplay && this.findDisplayForHwnd(onDisplay)) {
+            resolvedLeader = onDisplay
           }
-          if (isHomeContainerPhase(deck.phase) || deck.phase === 'desktop') {
-            const fromDesktop = deck.phase === 'desktop'
-            const targetPhase: 'deck' | 'expanded' =
-              !fromDesktop && deck.lastNonHomePhase === 'expanded' ? 'expanded' : 'deck'
-            if (targetPhase === 'expanded' && idx > 0) {
-              const [targetHwnd] = deck.pageOrder.splice(idx, 1)
-              deck.pageOrder.unshift(targetHwnd)
-              idx = 0
+        }
+        if (!resolvedLeader) {
+          const suffix = `::${groupKey}`
+          for (const [compKey, candLeader] of this.groupLeaderByDisplayKey) {
+            if (compKey.endsWith(suffix) && this.findDisplayForHwnd(candLeader)) {
+              resolvedLeader = candLeader
+              break
             }
-            deck.phase = targetPhase
-            deck.lastNonHomePhase = targetPhase
+          }
+        }
+      }
+    }
+
+    const leaderHwnd = resolvedLeader ?? hwnd
+    if (!rule && leaderHwnd !== hwnd) {
+      const leaderWin = allWins.find((w) => w.hwnd === leaderHwnd)
+      if (leaderWin) rule = matchWindowRule(leaderWin, this.windowRules)
+    }
+    return {
+      leaderHwnd,
+      rule,
+      isTrackedFollower: Boolean(trackedLeader && trackedLeader !== hwnd),
+    }
+  }
+
+  private shouldDeferPassiveForeground(
+    ev: Extract<AltTabHookEvent, { type: 'win-foreground' }>,
+    options?: { skipDisplayActivity?: boolean }
+  ): boolean {
+    if (Date.now() < this.suppressUntil || this.isWindowParked(ev.hwnd)) {
+      return false
+    }
+    const desktopHwnd = this.deps.getDesktopHwnd()
+    if (
+      (desktopHwnd && ev.hwnd === desktopHwnd) ||
+      this.deps.resolveDesktopDisplayId?.(ev.hwnd) != null ||
+      (this.deps.getDesktopHwnds?.() ?? []).includes(ev.hwnd)
+    ) {
+      return false
+    }
+    const { leaderHwnd, rule } = this.resolveForegroundGroupContext(ev.hwnd)
+    const settleMs = Math.max(0, rule?.foregroundSettleMs ?? this.deps.foregroundSettleMs ?? 0)
+    if (settleMs <= 0) {
+      return false
+    }
+
+    // 同一激活组内部切焦点或处于 home 防抢焦点时，0ms 同步吸收，无需等待定时器
+    const deckDisplayId = this.findDeckDisplayForHwnd(leaderHwnd)
+    if (deckDisplayId && this.getEffectiveMode(deckDisplayId) === 'agent-deck') {
+      const deck = this.getOrCreateDeck(deckDisplayId)
+      if (isHomeContainerPhase(deck.phase) && rule?.suppressHomeFocusSteal) {
+        return false
+      }
+      const idx = deck.pageOrder.indexOf(leaderHwnd)
+      if (
+        idx >= 0 &&
+        idx === deck.activeIndex &&
+        !isHomeContainerPhase(deck.phase) &&
+        deck.phase !== 'desktop'
+      ) {
+        return false
+      }
+    } else {
+      const tilingDisplayId = this.findDisplayForHwnd(leaderHwnd)
+      if (tilingDisplayId && this.getEffectiveMode(tilingDisplayId) === 'tiling') {
+        const curMax = this.maximizedByDisplay.get(tilingDisplayId)
+        if (!curMax || curMax === leaderHwnd) {
+          return false
+        }
+      }
+    }
+
+    if (this.foregroundSettleTimer) {
+      clearTimeout(this.foregroundSettleTimer)
+      this.foregroundSettleTimer = null
+    }
+    this.pendingForegroundEvent = { ev, options }
+    const timer = setTimeout(() => {
+      this.foregroundSettleTimer = null
+      const pending = this.pendingForegroundEvent
+      this.pendingForegroundEvent = null
+      if (!pending) return
+      let settledHwnd = pending.ev.hwnd
+      if (this.deps.getForegroundHwnd) {
+        const liveFg = this.deps.getForegroundHwnd()
+        if (!liveFg) return
+        settledHwnd = liveFg
+      }
+      this.processWinForegroundImmediate(
+        { type: 'win-foreground', hwnd: settledHwnd },
+        pending.options
+      )
+    }, settleMs)
+    timer.unref?.()
+    this.foregroundSettleTimer = timer
+    return true
+  }
+
+  private processWinForegroundImmediate(
+    ev: Extract<AltTabHookEvent, { type: 'win-foreground' }>,
+    options?: { skipDisplayActivity?: boolean }
+  ): void {
+    const canReportActivity =
+      !options?.skipDisplayActivity && Date.now() >= this.suppressUntil
+    const desktopHwnd = this.deps.getDesktopHwnd()
+    const resolvedDesktopDisplayId = this.deps.resolveDesktopDisplayId?.(ev.hwnd) ?? null
+    const desktopHwnds = this.deps.getDesktopHwnds?.() ?? []
+    let isDesktop =
+      resolvedDesktopDisplayId !== null || Boolean(desktopHwnd && ev.hwnd === desktopHwnd)
+    let desktopDisplayId: string | undefined = resolvedDesktopDisplayId ?? undefined
+    if (!isDesktop && desktopHwnds.includes(ev.hwnd)) {
+      isDesktop = true
+      const idx = desktopHwnds.indexOf(ev.hwnd)
+      const managedIds = this.getManagedDisplayIds()
+      if (idx >= 0 && managedIds.length === desktopHwnds.length) {
+        desktopDisplayId = managedIds[idx]
+      }
+    }
+    if (isDesktop) {
+      if (canReportActivity && desktopDisplayId) {
+        this.deps.onDisplayActivity?.(desktopDisplayId, 'window-foreground')
+      }
+      this.deps.pinDesktopToBottom(desktopDisplayId)
+      return
+    }
+    if (Date.now() >= this.suppressUntil && this.isWindowParked(ev.hwnd)) {
+      this.deckUnpark(ev.hwnd)
+      return
+    }
+    // 仅追踪聚焦叶子节点而不触发重排——零 MRU 窗口跳动！
+    const { leaderHwnd, rule, isTrackedFollower } = this.resolveForegroundGroupContext(ev.hwnd)
+    const focusMemberHwnd = isTrackedFollower ? ev.hwnd : leaderHwnd
+    if (isTrackedFollower) {
+      this.lastFocusedMemberByLeader.set(leaderHwnd, ev.hwnd)
+    } else if (leaderHwnd === ev.hwnd && this.followersByLeader.has(leaderHwnd)) {
+      this.lastFocusedMemberByLeader.set(leaderHwnd, leaderHwnd)
+    }
+    const deckDisplayId = this.findDeckDisplayForHwnd(leaderHwnd)
+    if (deckDisplayId && this.getEffectiveMode(deckDisplayId) === 'agent-deck') {
+      const deck = this.getOrCreateDeck(deckDisplayId)
+      let idx = deck.pageOrder.indexOf(leaderHwnd)
+      if (idx >= 0) {
+        this.focusedHwnd = focusMemberHwnd
+        this.lastFocusedByDisplay.set(deckDisplayId, leaderHwnd)
+        this.activeDeckDisplayId = deckDisplayId
+        if (isHomeContainerPhase(deck.phase)) {
+          if (rule?.suppressHomeFocusSteal) {
+            // 处于对话主页时，抑制多窗口应用后台自发切焦点抢走屏幕，仅静默对齐待恢复卡片索引
+            this.homeSuppressedHwnds.add(leaderHwnd)
             deck.activeIndex = idx
             deck.lastActiveIndex = idx
-            this.applyDeckLayout(deckDisplayId, 'deck:foreground', {
-              animating: !fromDesktop && targetPhase === 'deck',
-              animateSlide: fromDesktop,
+            this.applyDeckLayout(deckDisplayId, 'deck:home-focus-suppressed', {
               focusActive: false,
+              skipFocusHome: false,
             })
             return
           }
-          if (deck.activeIndex !== idx) {
-            deck.activeIndex = idx
-            deck.lastActiveIndex = idx
-            this.applyDeckLayout(deckDisplayId, 'deck:foreground', { focusActive: false })
+        }
+        if (Date.now() < this.suppressUntil) return
+        if (canReportActivity) {
+          this.deps.onDisplayActivity?.(deckDisplayId, 'window-foreground')
+        }
+        if (isHomeContainerPhase(deck.phase) || deck.phase === 'desktop') {
+          const fromDesktop = deck.phase === 'desktop'
+          const targetPhase: 'deck' | 'expanded' =
+            !fromDesktop && deck.lastNonHomePhase === 'expanded' ? 'expanded' : 'deck'
+          if (targetPhase === 'expanded' && idx > 0) {
+            const [targetHwnd] = deck.pageOrder.splice(idx, 1)
+            deck.pageOrder.unshift(targetHwnd)
+            idx = 0
+          }
+          deck.phase = targetPhase
+          deck.lastNonHomePhase = targetPhase
+          deck.activeIndex = idx
+          deck.lastActiveIndex = idx
+          this.applyDeckLayout(deckDisplayId, 'deck:foreground', {
+            animating: !fromDesktop && targetPhase === 'deck',
+            animateSlide: fromDesktop,
+            focusActive: false,
+          })
+          return
+        }
+        if (deck.activeIndex !== idx) {
+          deck.activeIndex = idx
+          deck.lastActiveIndex = idx
+          this.applyDeckLayout(deckDisplayId, 'deck:foreground', { focusActive: false })
+        }
+      }
+      return
+    }
+    const displayId = this.findDisplayForHwnd(leaderHwnd)
+    if (displayId) {
+      this.focusedHwnd = focusMemberHwnd
+      this.lastFocusedByDisplay.set(displayId, leaderHwnd)
+      this.activeDeckDisplayId = null
+      if (canReportActivity) {
+        this.deps.onDisplayActivity?.(displayId, 'window-foreground')
+      }
+      if (
+        Date.now() >= this.suppressUntil &&
+        this.getEffectiveMode(displayId) === 'tiling'
+      ) {
+        const curMax = this.maximizedByDisplay.get(displayId)
+        if (curMax && curMax !== leaderHwnd) {
+          this.maximizedByDisplay.set(displayId, null)
+          this.applyDwindleTree('focus-unmaximize', displayId)
+        }
+      }
+    } else {
+      const win = this.deps.listWindows().find((w) => w.hwnd === ev.hwnd)
+      if (win && win.windowRole === 'managed' && !win.isSuperagent) {
+        this.focusedHwnd = ev.hwnd
+        if (win.displayId) {
+          this.lastFocusedByDisplay.set(win.displayId, ev.hwnd)
+          if (canReportActivity) {
+            this.deps.onDisplayActivity?.(win.displayId, 'window-foreground')
+          }
+          if (
+            Date.now() >= this.suppressUntil &&
+            this.getEffectiveMode(win.displayId) === 'tiling'
+          ) {
+            const curMax = this.maximizedByDisplay.get(win.displayId)
+            if (curMax && curMax !== ev.hwnd) {
+              this.maximizedByDisplay.set(win.displayId, null)
+              this.applyDwindleTree('focus-unmaximize', win.displayId)
+            }
           }
         }
+        this.activeDeckDisplayId = null
+      }
+    }
+  }
+
+  handleWinEvent(ev: AltTabHookEvent, options?: { skipDisplayActivity?: boolean }): void {
+    if (ev.type === 'win-foreground') {
+      if (this.shouldDeferPassiveForeground(ev, options)) {
         return
       }
-      const displayId = this.findDisplayForHwnd(ev.hwnd)
-      if (displayId) {
-        this.focusedHwnd = ev.hwnd
-        this.lastFocusedByDisplay.set(displayId, ev.hwnd)
-        this.activeDeckDisplayId = null
-        if (canReportActivity) {
-          this.deps.onDisplayActivity?.(displayId, 'window-foreground')
-        }
-        if (
-          Date.now() >= this.suppressUntil &&
-          this.getEffectiveMode(displayId) === 'tiling'
-        ) {
-          const curMax = this.maximizedByDisplay.get(displayId)
-          if (curMax && curMax !== ev.hwnd) {
-            this.maximizedByDisplay.set(displayId, null)
-            this.applyDwindleTree('focus-unmaximize', displayId)
-          }
-        }
-      } else {
-        const win = this.deps.listWindows().find((w) => w.hwnd === ev.hwnd)
-        if (win && win.windowRole === 'managed' && !win.isSuperagent) {
-          this.focusedHwnd = ev.hwnd
-          if (win.displayId) {
-            this.lastFocusedByDisplay.set(win.displayId, ev.hwnd)
-            if (canReportActivity) {
-              this.deps.onDisplayActivity?.(win.displayId, 'window-foreground')
-            }
-            if (
-              Date.now() >= this.suppressUntil &&
-              this.getEffectiveMode(win.displayId) === 'tiling'
-            ) {
-              const curMax = this.maximizedByDisplay.get(win.displayId)
-              if (curMax && curMax !== ev.hwnd) {
-                this.maximizedByDisplay.set(win.displayId, null)
-                this.applyDwindleTree('focus-unmaximize', win.displayId)
-              }
-            }
-          }
-          this.activeDeckDisplayId = null
-        }
-      }
+      this.clearForegroundSettleTimer()
+      this.processWinForegroundImmediate(ev, options)
       return
     }
 
@@ -3781,6 +4823,54 @@ export class WindowLayoutManager {
       const eventFrozen = this.isDisplayShowDesktopFrozen(eventDisplayId)
 
       if (ev.type === 'win-destroy') {
+        const destroyedParentLeader = this.followerToLeader.get(ev.hwnd)
+        if (destroyedParentLeader) {
+          this.followerToLeader.delete(ev.hwnd)
+          this.preDesktopFollowerRects.delete(ev.hwnd)
+          this.pendingFollowerRestoreRects.delete(ev.hwnd)
+          const list = this.followersByLeader.get(destroyedParentLeader)
+          if (list) {
+            const next = list.filter((h) => h !== ev.hwnd)
+            if (next.length > 0) this.followersByLeader.set(destroyedParentLeader, next)
+            else this.followersByLeader.delete(destroyedParentLeader)
+          }
+          if (this.lastFocusedMemberByLeader.get(destroyedParentLeader) === ev.hwnd) {
+            this.lastFocusedMemberByLeader.set(destroyedParentLeader, destroyedParentLeader)
+          }
+        }
+        const parkedLeader = this.parkedFollowerToLeader.get(ev.hwnd)
+        if (parkedLeader) {
+          this.parkedFollowerToLeader.delete(ev.hwnd)
+          const pList = this.parkedFollowersByLeader.get(parkedLeader)
+          if (pList) {
+            const next = pList.filter((item) => item.hwnd !== ev.hwnd)
+            if (next.length > 0) this.parkedFollowersByLeader.set(parkedLeader, next)
+            else this.parkedFollowersByLeader.delete(parkedLeader)
+          }
+        }
+        const parkedChildren = this.parkedFollowersByLeader.get(ev.hwnd)
+        if (parkedChildren) {
+          this.parkedFollowersByLeader.delete(ev.hwnd)
+          for (const item of parkedChildren) this.parkedFollowerToLeader.delete(item.hwnd)
+        }
+        const minLeader = this.minimizedFollowerToLeader.get(ev.hwnd)
+        if (minLeader) {
+          this.minimizedFollowerToLeader.delete(ev.hwnd)
+          const mList = this.minimizedFollowersByLeader.get(minLeader)
+          if (mList) {
+            const next = mList.filter((h) => h !== ev.hwnd)
+            if (next.length > 0) this.minimizedFollowersByLeader.set(minLeader, next)
+            else this.minimizedFollowersByLeader.delete(minLeader)
+          }
+        }
+        const minChildren = this.minimizedFollowersByLeader.get(ev.hwnd)
+        if (minChildren) {
+          this.minimizedFollowersByLeader.delete(ev.hwnd)
+          for (const h of minChildren) this.minimizedFollowerToLeader.delete(h)
+        }
+        this.savedPreTilingRects.delete(ev.hwnd)
+        this.pendingFollowerRestoreRects.delete(ev.hwnd)
+        this.homeSuppressedHwnds.delete(ev.hwnd)
         this.floatingOverrides.delete(ev.hwnd)
         this.uipiRejected.delete(ev.hwnd)
         this.showDesktopMinimizedHwnds.delete(ev.hwnd)
@@ -3900,6 +4990,9 @@ export class WindowLayoutManager {
 
       if (ev.type === 'win-minimize') {
         this.clearMaximizedForHwnd(ev.hwnd)
+        if (this.followersByLeader.has(ev.hwnd)) {
+          this.minimizeFollowersForLeader(ev.hwnd)
+        }
         let removedFromDeck = false
         for (const [dId, deck] of this.deckByDisplay) {
           if (deck.parkedByHwnd.has(ev.hwnd)) {
@@ -3968,11 +5061,16 @@ export class WindowLayoutManager {
         (ev.type === 'win-show' || ev.type === 'win-restore') &&
         eventMode === 'agent-deck'
       ) {
+        if (ev.type === 'win-restore' && this.minimizedFollowersByLeader.has(ev.hwnd)) {
+          this.restoreMinimizedFollowersForLeader(ev.hwnd)
+        }
         if (!this.findDeckDisplayForHwnd(ev.hwnd)) {
           const cand = this.deps.listWindows().find(
             (w) =>
               w.hwnd === ev.hwnd &&
-              w.windowRole === 'managed' &&
+              (w.windowRole === 'managed' ||
+                (w.windowRole === 'floating' &&
+                  Boolean(resolveProcessGroupKey(w, matchWindowRule(w, this.windowRules))))) &&
               !w.isMinimized &&
               !w.isSuperagent &&
               !this.floatingOverrides.has(w.hwnd) &&
@@ -3983,6 +5081,8 @@ export class WindowLayoutManager {
             return
           }
         }
+      } else if (ev.type === 'win-restore' && this.minimizedFollowersByLeader.has(ev.hwnd)) {
+        this.restoreMinimizedFollowersForLeader(ev.hwnd)
       }
       this.scheduleRelayout(ev.type)
       return
@@ -4105,8 +5205,9 @@ export class WindowLayoutManager {
         return
       }
 
+      const isProcessFollower = this.followerToLeader.has(ev.hwnd)
       const shouldShowZones =
-        ev.shift || targetMode === 'grid' || targetMode === 'tiling'
+        ev.shift || (!isProcessFollower && (targetMode === 'grid' || targetMode === 'tiling'))
       if (!shouldShowZones) {
         this.clearSnapPreview()
         return
@@ -4277,7 +5378,10 @@ export class WindowLayoutManager {
 
   handleDisplayRemoved(removedDisplayId: string): void {
     const tree = this.trees.get(removedDisplayId)
-    if (tree && this.focusedHwnd && tree.has(this.focusedHwnd)) {
+    const focusedAnchor = this.focusedHwnd
+      ? (this.followerToLeader.get(this.focusedHwnd) ?? this.focusedHwnd)
+      : null
+    if (tree && focusedAnchor && tree.has(focusedAnchor)) {
       this.focusedHwnd = null
     }
     this.trees.delete(removedDisplayId)

@@ -23,6 +23,7 @@ import type {
 } from '@superagent/shared'
 import type { SwitcherNavDir } from './window-switcher'
 import type { Win32MonitorInfo } from './display-registry'
+import type { WindowRuleTargetInfo } from './window-layout-manager'
 import {
   computeAspectFitRectPx,
   findDisplayForRectPx,
@@ -3385,6 +3386,53 @@ export class OSBridgeService extends Service {
     try {
       const fg = BigInt(w32.GetForegroundWindow())
       return fg !== 0n ? fg.toString() : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 为窗口规则与主从进程组解析任意前台窗口（含未进入 listOpenWindows 的 GW_OWNER 模态/工具子窗）
+   * 的进程信息、窗口类名及根宿主 HWND。
+   */
+  resolveWindowRuleTarget(hwndStr: string): WindowRuleTargetInfo | null {
+    if (!hwndStr || hwndStr === '0') return null
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const hwnd = BigInt(hwndStr)
+      if (hwnd === 0n || !w32.IsWindow(hwnd)) return null
+      const pidPtr = [0]
+      w32.GetWindowThreadProcessId(hwnd, pidPtr)
+      const pid = pidPtr[0] || undefined
+      if (pid === process.pid) return null
+      const root = this.resolveRootOwnerHwnd(hwnd)
+      const classBuf = new Uint16Array(128)
+      const classLen = w32.GetClassNameW(hwnd, classBuf, classBuf.length)
+      const windowClass =
+        classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : undefined
+      const titleBuf = new Uint16Array(256)
+      const titleLen = w32.GetWindowTextW(hwnd, titleBuf, titleBuf.length)
+      const title =
+        titleLen > 0
+          ? Buffer.from(titleBuf.buffer, 0, titleLen * 2).toString('utf16le').trim()
+          : undefined
+      const procInfo = pid
+        ? this.getProcessExeInfo(w32, pid)
+        : { exePath: undefined, processName: undefined }
+      const displayId =
+        this.resolveExternalHwndDisplayId(w32, hwnd) ??
+        (root !== hwnd ? this.resolveExternalHwndDisplayId(w32, root) : null) ??
+        undefined
+      return {
+        hwnd: hwndStr,
+        ...(root !== 0n ? { rootOwnerHwnd: root.toString() } : {}),
+        ...(pid ? { pid } : {}),
+        ...(procInfo.processName ? { processName: procInfo.processName } : {}),
+        ...(windowClass ? { windowClass } : {}),
+        ...(title ? { title } : {}),
+        ...(displayId ? { displayId } : {}),
+      }
     } catch {
       return null
     }

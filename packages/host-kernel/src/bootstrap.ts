@@ -1423,10 +1423,11 @@ const chatToggleController = new ChatToggleController({
       let deckPhase: 'deck' | 'expanded' | undefined
       if (fg.displayId && wm) {
         const ds = wm.getDeckState(fg.displayId)
+        const fgCardHwnd = wm.getProcessGroupLeader(fg.hwnd) ?? fg.hwnd
         if (
           ds?.active &&
           (ds.phase === 'deck' || ds.phase === 'expanded') &&
-          ds.pages.some((p) => p.hwnd === fg.hwnd)
+          ds.pages.some((p) => p.hwnd === fgCardHwnd)
         ) {
           deckPhase = ds.phase
         }
@@ -1652,13 +1653,21 @@ function syncAgentHomeForDeckState(
         workAreaDip: curWa,
         windowOriginX: curPeek.x - curWa.x,
       })
+      const wm = hostCtx?.get('wm')
       if (
         latest.phase !== 'desktop' &&
         latest.activeHwnd &&
         !isExplorerDeckOpen() &&
-        !hostCtx?.get('wm')?.getParkedFocusState()
+        !wm?.getParkedFocusState()
       ) {
-        hostCtx?.get('osBridge')?.focusWindow(latest.activeHwnd)
+        const preferred = wm?.getState().focusedHwnd ?? null
+        const focusTarget =
+          preferred &&
+          (preferred === latest.activeHwnd ||
+            wm?.getProcessGroupLeader(preferred) === latest.activeHwnd)
+            ? preferred
+            : latest.activeHwnd
+        hostCtx?.get('osBridge')?.focusWindow(focusTarget)
       }
     }, 210)
     return
@@ -3642,46 +3651,49 @@ async function bootHostKernel(): Promise<Context> {
           handleOverlayOutsideClick()
         } else if (ev.type.startsWith('win-')) {
           if (ev.type === 'win-foreground') {
-            if (
-              nativeDialogOpenCount === 0 &&
-              !wm?.isSuppressingEvents() &&
-              resolveShellDisplayIdByHwnd(ev.hwnd) === null
-            ) {
-              chatToggleController.clearReturnTarget({ source: 'external-foreground' })
-            }
+            const wasSuppressingBefore = Boolean(wm?.isSuppressingEvents())
             osBridge.recordWindowForeground(ev.hwnd)
-            if (!wm?.isSuppressingEvents()) {
+            if (!wasSuppressingBefore) {
               const fgDisplayId = resolveDisplayIdForHwnd(ev.hwnd, { requireForeground: true })
               if (fgDisplayId) {
                 dockActivityTracker.notifyDisplayActivity(fgDisplayId, 'window-foreground')
               }
             }
-          } else if (ev.type === 'win-minimize') {
-            osBridge.recordWindowMinimized(ev.hwnd)
-          } else if (ev.type === 'win-restore') {
-            osBridge.recordWindowRestored(ev.hwnd)
-          } else if (ev.type === 'win-destroy') {
-            osBridge.recordWindowDestroyed(ev.hwnd)
-          } else if (ev.type === 'win-drag-start') {
-            wm?.setExternalDragActive(true)
-            const dragDisplayId = resolveDisplayIdForHwnd(ev.hwnd)
-            if (dragDisplayId) {
-              dockActivityTracker.notifyDisplayActivity(dragDisplayId, 'wm-operation')
-            } else {
-              dockActivityTracker.pollCursor()
+            wm?.handleWinEvent(ev, { skipDisplayActivity: true })
+            const suppressedHomeFocus = wm?.getState().lastAction === 'deck:home-focus-suppressed'
+            if (
+              nativeDialogOpenCount === 0 &&
+              !wasSuppressingBefore &&
+              !suppressedHomeFocus &&
+              !wm?.isForegroundDeferring() &&
+              resolveShellDisplayIdByHwnd(ev.hwnd) === null
+            ) {
+              chatToggleController.clearReturnTarget({ source: 'external-foreground' })
             }
-          } else if (ev.type === 'win-drag-end') {
-            wm?.setExternalDragActive(false)
-            if (!dockActivityTracker.pollCursor()) {
+          } else {
+            if (ev.type === 'win-minimize') {
+              osBridge.recordWindowMinimized(ev.hwnd)
+            } else if (ev.type === 'win-restore') {
+              osBridge.recordWindowRestored(ev.hwnd)
+            } else if (ev.type === 'win-destroy') {
+              osBridge.recordWindowDestroyed(ev.hwnd)
+            } else if (ev.type === 'win-drag-start') {
+              wm?.setExternalDragActive(true)
               const dragDisplayId = resolveDisplayIdForHwnd(ev.hwnd)
               if (dragDisplayId) {
                 dockActivityTracker.notifyDisplayActivity(dragDisplayId, 'wm-operation')
+              } else {
+                dockActivityTracker.pollCursor()
+              }
+            } else if (ev.type === 'win-drag-end') {
+              wm?.setExternalDragActive(false)
+              if (!dockActivityTracker.pollCursor()) {
+                const dragDisplayId = resolveDisplayIdForHwnd(ev.hwnd)
+                if (dragDisplayId) {
+                  dockActivityTracker.notifyDisplayActivity(dragDisplayId, 'wm-operation')
+                }
               }
             }
-          }
-          if (ev.type === 'win-foreground') {
-            wm?.handleWinEvent(ev, { skipDisplayActivity: true })
-          } else {
             wm?.handleWinEvent(ev)
           }
           if (ev.type !== 'win-drag-move') {

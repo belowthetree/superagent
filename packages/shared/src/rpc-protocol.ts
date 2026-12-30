@@ -3,6 +3,7 @@ import type { AppearanceConfig, LayoutMode, SimpleRect, SnapZone, ThemeTokens } 
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
+import type { WindowRule } from './window-rules'
 import type { AgentConfig, ReasoningOptionItem } from './agent'
 import type { RemoteBridgeConfig } from './remote'
 import type { EdgeDockPluginState } from './edge-dock'
@@ -700,6 +701,7 @@ export interface DeskBundleConfig {
   dwindle?: Partial<DwindleConfig>
   deck?: Partial<DeckConfig>
   floatingProcesses?: string[]
+  windowRules?: WindowRule[]
   altTabTakeover?: boolean
   winDTakeover?: boolean
   taskbarMode?: TaskbarMode
@@ -717,6 +719,7 @@ export interface DeskPatchConfig {
   dwindle?: Partial<DwindleConfig>
   deck?: Partial<DeckConfig>
   floatingProcesses?: string[]
+  windowRules?: WindowRule[]
   altTabTakeover?: boolean
   winDTakeover?: boolean
   taskbarMode?: TaskbarMode
@@ -737,6 +740,7 @@ export interface MergedDeskConfig {
   dwindle: DwindleConfig
   deck: DeckConfig
   floatingProcesses: string[]
+  windowRules: WindowRule[]
   altTabTakeover: boolean
   winDTakeover: boolean
   taskbarMode: TaskbarMode
