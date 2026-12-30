@@ -35,7 +35,7 @@ An **AI-native microkernel desktop shell** for Windows 11, uniting smart-first s
 
 ## Quick Start
 
-Requires **Windows 11**, **Node.js >= 22**, **pnpm**, and **MinGW-w64 `gcc`** (to compile `out/native/sa-key-hook.exe`).
+Requires **Windows 11**, **Node.js >= 22**, **pnpm**, and **MinGW-w64 `gcc`** or **MSVC** (`cl.exe` / Visual Studio C++ Build Tools, to compile `out/native/sa-key-hook.exe`).
 
 ```bash
 pnpm install

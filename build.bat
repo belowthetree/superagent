@@ -86,15 +86,10 @@ call :require_tool node "请先安装 Node.js >= 22 并确保已加入 PATH。"
 if errorlevel 1 goto :fail
 call :require_tool pnpm "请先安装 pnpm 并确保已加入 PATH。"
 if errorlevel 1 goto :fail
-call :require_tool gcc "请先安装 MinGW-w64 gcc（用于编译 sa-key-hook.exe 与 sa-win-launcher.exe）并加入 PATH。"
-if errorlevel 1 goto :fail
 call :require_tool tar "未找到 Windows 内置 tar 命令，无法打包便携包。"
 if errorlevel 1 goto :fail
 
-where windres >nul 2>&1
-if errorlevel 1 (
-  echo [警告] 未找到 windres，构建 superagent.exe 时将跳过图标资源嵌入。
-)
+node "scripts\build-native-hook.mjs" --check-compiler
 
 REM 检查是否有正在运行的实例占用原生二进制文件
 for %%P in (superagent.exe superagent-runtime.exe sa-key-hook.exe) do (
@@ -169,16 +164,10 @@ if not exist "out\main\bootstrap.js" (
   goto :fail
 )
 if not exist "out\native\sa-win-launcher.exe" (
-  echo [错误] 缺少构建产物: out\native\sa-win-launcher.exe
-  echo        请确认 MinGW-w64 gcc 可用且未有进程占用该文件。
-  set "EXIT_CODE=1"
-  goto :fail
+  echo [警告] 未生成原生启动器: out\native\sa-win-launcher.exe（将回退使用 Electron 运行时直接作为 superagent.exe）。
 )
 if not exist "out\native\sa-key-hook.exe" (
-  echo [错误] 缺少构建产物: out\native\sa-key-hook.exe
-  echo        请确认 MinGW-w64 gcc 可用且未有进程占用该文件。
-  set "EXIT_CODE=1"
-  goto :fail
+  echo [警告] 未生成全局键盘钩子: out\native\sa-key-hook.exe（需安装 MinGW-w64 gcc 或 MSVC 后重新构建以启用全局钩子）。
 )
 
 REM [5/5] 打包便携包

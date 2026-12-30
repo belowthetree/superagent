@@ -235,11 +235,6 @@ async function stageRuntime(stageDir) {
   await fs.mkdir(stageDir, { recursive: true })
   if (isWindows) {
     const launcherBin = path.join(rootDir, 'out', 'native', 'sa-win-launcher.exe')
-    if (!existsSync(launcherBin)) {
-      throw new Error(
-        'Windows launcher not found at out/native/sa-win-launcher.exe. Run `pnpm build` first.'
-      )
-    }
     await fs.cp(electronDist, stageDir, {
       recursive: true,
       filter: (src) => path.basename(src).toLowerCase() !== 'default_app.asar',
@@ -247,8 +242,15 @@ async function stageRuntime(stageDir) {
     if (!existsSync(path.join(stageDir, 'electron.exe'))) {
       throw new Error('Electron runtime not found in node_modules/electron/dist. Run `pnpm install` first.')
     }
-    await fs.rename(path.join(stageDir, 'electron.exe'), path.join(stageDir, 'superagent-runtime.exe'))
-    await fs.copyFile(launcherBin, path.join(stageDir, 'superagent.exe'))
+    if (existsSync(launcherBin)) {
+      await fs.rename(path.join(stageDir, 'electron.exe'), path.join(stageDir, 'superagent-runtime.exe'))
+      await fs.copyFile(launcherBin, path.join(stageDir, 'superagent.exe'))
+    } else {
+      console.warn(
+        '[package-release] Warning: out/native/sa-win-launcher.exe not found (neither gcc nor MSVC available); falling back to Electron executable as superagent.exe.'
+      )
+      await fs.rename(path.join(stageDir, 'electron.exe'), path.join(stageDir, 'superagent.exe'))
+    }
     await fs.rm(path.join(stageDir, 'resources', 'default_app.asar'), { force: true })
     return path.join(stageDir, 'resources', 'app')
   }

@@ -35,7 +35,7 @@
 
 ## 快速开始
 
-环境要求：**Windows 11**、**Node.js >= 22**、**pnpm**、**MinGW-w64 `gcc`**（用于编译 `out/native/sa-key-hook.exe`）。
+环境要求：**Windows 11**、**Node.js >= 22**、**pnpm**，以及 **MinGW-w64 `gcc`** 或 **MSVC**（Visual Studio C++ Build Tools，用于编译 `out/native/sa-key-hook.exe`）。
 
 ```bash
 pnpm install
