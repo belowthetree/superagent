@@ -1020,6 +1020,7 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
                 showExplorerButton={slots.isEnabled('file-explorer')}
                 explorerOpen={explorerOpen}
+                onToggleTrayOverflow={() => void rpc.invoke('os.toggleTrayOverflow')}
               />
             </Suspense>
           </LazyChunkErrorBoundary>

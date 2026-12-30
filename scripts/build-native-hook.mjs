@@ -303,7 +303,19 @@ export function resolveNativeCompiler(options = {}) {
 async function compileKeyHookWithGcc(toolchain, { srcPath, outExe }) {
   await execFileAsync(
     toolchain.gccPath,
-    ['-O2', '-Wall', '-static-libgcc', '-o', outExe, srcPath, '-luser32', '-lkernel32', '-lshell32'],
+    [
+      '-O2',
+      '-Wall',
+      '-static-libgcc',
+      '-o',
+      outExe,
+      srcPath,
+      '-luser32',
+      '-lkernel32',
+      '-lshell32',
+      '-lole32',
+      '-loleaut32',
+    ],
     { env: toolchain.env, windowsHide: true }
   )
 }
@@ -379,6 +391,8 @@ async function compileKeyHookWithMsvc(toolchain, { srcPath, outExe, outDir }) {
         'user32.lib',
         'kernel32.lib',
         'shell32.lib',
+        'ole32.lib',
+        'oleaut32.lib',
         '/link',
         '/SUBSYSTEM:CONSOLE',
       ],

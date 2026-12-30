@@ -151,6 +151,8 @@ export const IGNORED_WINDOW_CLASSES = new Set([
   'Shell_TrayWnd',
   'Shell_SecondaryTrayWnd',
   'NotifyIconOverflowWindow',
+  'TopLevelWindowForOverflowXamlIsland',
+  'XamlExplorerHostIslandWindow',
   'Windows.UI.Core.CoreWindow',
 ])
 

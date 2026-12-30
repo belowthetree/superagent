@@ -1,5 +1,5 @@
 import React from 'react'
-import { Bot, ChevronLeft, ChevronRight, FolderOpen, Layers, Search, Settings } from 'lucide-react'
+import { Bot, ChevronLeft, ChevronRight, ChevronUp, FolderOpen, Layers, Search, Settings } from 'lucide-react'
 import { getDeckDirections, getDeckHudMetrics, type DeckState } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
@@ -19,6 +19,7 @@ export interface DeckHudOverlayProps {
   onToggleExplorer?: () => void
   showExplorerButton?: boolean
   explorerOpen?: boolean
+  onToggleTrayOverflow?: () => void
 }
 
 /**
@@ -37,6 +38,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   onToggleExplorer,
   showExplorerButton = false,
   explorerOpen = false,
+  onToggleTrayOverflow,
 }) => {
   const { l } = useI18n()
   const { enterDir, returnDir } = getDeckDirections(deckState.pagerSide)
@@ -49,7 +51,13 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   const hasPinnedButtons = Boolean(onOpenSettings || (showExplorerButton && onToggleExplorer))
 
   if (!deckState.active || deckState.phase !== 'deck') return null
-  if (!deckState.hasHome && deckState.pages.length === 0 && minimizedPages.length === 0 && !hasPinnedButtons) {
+  if (
+    !deckState.hasHome &&
+    deckState.pages.length === 0 &&
+    minimizedPages.length === 0 &&
+    !hasPinnedButtons &&
+    !onToggleTrayOverflow
+  ) {
     return null
   }
 
@@ -441,6 +449,34 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
             >
               {l('{key} 翻页 · Win+↑ 放大/挂起', '{key} Page · Win+↑ Expand/Park', { key: enterLabel })}
             </span>
+
+            {onToggleTrayOverflow && (
+              <>
+                <span
+                  data-deck-hud-tray-separator="true"
+                  className="w-px shrink-0"
+                  style={{
+                    height: `${hud.separatorHeightDip}px`,
+                    background: 'var(--desk-separator)',
+                  }}
+                />
+                <button
+                  type="button"
+                  data-deck-hud-tray-overflow="true"
+                  onClick={onToggleTrayOverflow}
+                  className="rounded-full flex items-center justify-center hover:opacity-100 opacity-80 hover:bg-[var(--desk-bg-hover)] cursor-pointer shrink-0 transition-colors"
+                  style={{
+                    width: `${hud.itemHeightDip}px`,
+                    height: `${hud.itemHeightDip}px`,
+                    color: 'var(--desk-text-secondary)',
+                  }}
+                  title={l('显示隐藏的托盘图标', 'Show hidden tray icons')}
+                  aria-label={l('显示隐藏的托盘图标', 'Show hidden tray icons')}
+                >
+                  <ChevronUp size={hud.navIconSize} />
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

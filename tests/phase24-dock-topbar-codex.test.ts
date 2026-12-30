@@ -10,10 +10,12 @@ import {
   InspectHostService,
   IpcGatewayService,
   JitCompilerService,
+  OSBridgeService,
   PluginProtocolService,
   SandboxHostService,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
+import { IGNORED_WINDOW_CLASSES } from '../packages/host-kernel/src/services/os-win32-ffi'
 import {
   AgentService,
   LlmRouterService,
@@ -485,5 +487,123 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
     expect(usageEv?.type === 'usage-updated' ? usageEv.usage.totalTokens : undefined).toBe(20)
     expect(events.some((e) => e.type === 'run-done')).toBe(true)
     expect(capturedHandlers).not.toBeNull()
+  })
+
+  it('renders hidden-tray expand button at far right of DeckHudOverlay, ignores Win11 overflow classes, and dispatches tray-overflow-toggle', async () => {
+    const hudPath = '../packages/builtin-plugins/src/plugin-deck-hud/DeckHudOverlay.tsx'
+    const i18nModPath = '../packages/builtin-plugins/src/i18n.tsx'
+    const { DeckHudOverlay } = (await import(hudPath)) as {
+      DeckHudOverlay: React.FC<{
+        deckState: DeckState
+        onFocusHome: () => void
+        onNavigate: (dir: 'l' | 'r') => void
+        onJumpToPage: (hwnd: string) => void
+        onOpenLauncher: () => void
+        onToggleTrayOverflow?: () => void
+      }>
+    }
+    const { I18nProvider } = (await import(i18nModPath)) as {
+      I18nProvider: React.FC<{ locale?: string; children?: React.ReactNode }>
+    }
+
+    const deckState: DeckState = {
+      displayId: 'primary',
+      active: true,
+      phase: 'deck',
+      pagerSide: DEFAULT_DECK_CONFIG.pagerSide,
+      peekWidthDip: DEFAULT_DECK_CONFIG.peekWidthDip,
+      hasHome: true,
+      pages: [{ hwnd: '10', title: 'Editor', processName: 'code' }],
+      activeIndex: 0,
+      activeHwnd: '10',
+      showDeckHud: true,
+      deckHudSize: 48,
+    }
+
+    // 1) zh-CN: separator + button appear after page button & shortcut hint
+    const zhHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(DeckHudOverlay, {
+          deckState,
+          onFocusHome: () => undefined,
+          onNavigate: () => undefined,
+          onJumpToPage: () => undefined,
+          onOpenLauncher: () => undefined,
+          onToggleTrayOverflow: () => undefined,
+        })
+      )
+    )
+    const pageIdx = zhHtml.indexOf('title="Editor"')
+    const hintIdx = zhHtml.indexOf('翻页 · Win+↑ 放大/挂起')
+    const traySepIdx = zhHtml.indexOf('data-deck-hud-tray-separator="true"')
+    const trayBtnIdx = zhHtml.indexOf('data-deck-hud-tray-overflow="true"')
+    expect(traySepIdx).toBeGreaterThan(pageIdx)
+    expect(traySepIdx).toBeGreaterThan(hintIdx)
+    expect(trayBtnIdx).toBeGreaterThan(traySepIdx)
+    expect(zhHtml).toContain('title="显示隐藏的托盘图标"')
+    expect(zhHtml).toContain('aria-label="显示隐藏的托盘图标"')
+
+    // 2) en-US localized labels
+    const enHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'en-US' },
+        React.createElement(DeckHudOverlay, {
+          deckState,
+          onFocusHome: () => undefined,
+          onNavigate: () => undefined,
+          onJumpToPage: () => undefined,
+          onOpenLauncher: () => undefined,
+          onToggleTrayOverflow: () => undefined,
+        })
+      )
+    )
+    expect(enHtml).toContain('title="Show hidden tray icons"')
+    expect(enHtml).toContain('aria-label="Show hidden tray icons"')
+
+    // 3) Omitted when callback not provided
+    const omittedHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(DeckHudOverlay, {
+          deckState,
+          onFocusHome: () => undefined,
+          onNavigate: () => undefined,
+          onJumpToPage: () => undefined,
+          onOpenLauncher: () => undefined,
+        })
+      )
+    )
+    expect(omittedHtml).not.toContain('data-deck-hud-tray-separator="true"')
+    expect(omittedHtml).not.toContain('data-deck-hud-tray-overflow="true"')
+
+    // 4) Overflow window classes excluded from window management
+    expect(IGNORED_WINDOW_CLASSES.has('TopLevelWindowForOverflowXamlIsland')).toBe(true)
+    expect(IGNORED_WINDOW_CLASSES.has('NotifyIconOverflowWindow')).toBe(true)
+    expect(IGNORED_WINDOW_CLASSES.has('XamlExplorerHostIslandWindow')).toBe(true)
+
+    // 5) OSBridgeService.toggleTrayOverflow() dispatches tray-overflow-toggle to ready hook stdin
+    const writeSpy = vi.fn()
+    const fakeBridge = Object.create(OSBridgeService.prototype) as OSBridgeService
+    ;(fakeBridge as unknown as {
+      hookState: {
+        proc: { stdin: { destroyed: boolean; write: (chunk: string) => void } }
+        ready: boolean
+      }
+    }).hookState = {
+      proc: { stdin: { destroyed: false, write: writeSpy } },
+      ready: true,
+    }
+    const res = fakeBridge.toggleTrayOverflow()
+    if (process.platform === 'win32') {
+      expect(res).toEqual({ ok: true, supported: true, via: 'native-hook' })
+      expect(writeSpy).toHaveBeenCalledWith('tray-overflow-toggle\n')
+    } else {
+      expect(res.ok).toBe(false)
+      expect(res.supported).toBe(false)
+    }
   })
 })

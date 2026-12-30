@@ -1,9 +1,15 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <uiautomation.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +24,22 @@
 #ifndef VK_NONAME
 #define VK_NONAME 0xFC
 #endif
+#ifndef BM_CLICK
+#define BM_CLICK 0x00F5
+#endif
+#ifndef ASFW_ANY
+#define ASFW_ANY ((DWORD)-1)
+#endif
+
+static const GUID SA_CLSID_CUIAutomation =
+  { 0xff48dba4, 0x60ef, 0x4201, { 0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e } };
+static const GUID SA_IID_IUIAutomation =
+  { 0x30cbe57d, 0xd9d0, 0x452a, { 0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee } };
+static const GUID SA_IID_IUIAutomationInvokePattern =
+  { 0xfb377fbe, 0x8ea6, 0x46d5, { 0x9c, 0x73, 0x64, 0x99, 0x64, 0x2d, 0x30, 0x59 } };
+
+static volatile LONG g_trayOverflowBusy = 0;
+static volatile LONG g_lastOverflowHideTick = 0;
 
 /*
  * superagent 底层 Win32 钩子辅助进程（独立高优先级键鼠钩子线程 + WinEvent 线程）。
@@ -31,7 +53,8 @@
  * "overlay-arm <overlayHwnd> [keepHwnd ...]"、"overlay-disarm"、
  * "appbar-track <hwnd>"、"appbar-untrack <hwnd>"、"appbar-clear"、
  * "taskbar-hide <prevState> <autoHideChanged>"、
- * "taskbar-autohide <prevState> <autoHideChanged>"、"taskbar-restore"、"quit"。
+ * "taskbar-autohide <prevState> <autoHideChanged>"、"taskbar-restore"、
+ * "tray-overflow-toggle"、"quit"。
  * argv[1]（可选）：要监控的父进程 PID，用于在父进程崩溃时自动退出。
  */
 
@@ -509,6 +532,230 @@ static DWORD WINAPI writer_thread(LPVOID unused) {
   return 0;
 }
 
+static int bstr_equals_w(BSTR b, const wchar_t* s) {
+  if (!b || !s) return 0;
+  return wcscmp(b, s) == 0;
+}
+
+static int is_tray_overflow_chevron(IUIAutomationElement* el, IUIAutomationTreeWalker* walker) {
+  if (!el) return 0;
+  BSTR aid = NULL;
+  HRESULT hr = IUIAutomationElement_get_CurrentAutomationId(el, &aid);
+  int isTrayIcon = (SUCCEEDED(hr) && bstr_equals_w(aid, L"SystemTrayIcon"));
+  if (aid) SysFreeString(aid);
+  if (!isTrayIcon) return 0;
+
+  BSTR cls = NULL;
+  hr = IUIAutomationElement_get_CurrentClassName(el, &cls);
+  int isNormalBtn = (SUCCEEDED(hr) && bstr_equals_w(cls, L"SystemTray.NormalButton"));
+  if (cls) SysFreeString(cls);
+
+  /* 优先级 1：按 Fluent 图标字形（语言无关）匹配 */
+  if (isNormalBtn && walker) {
+    IUIAutomationElement* child = NULL;
+    if (SUCCEEDED(IUIAutomationTreeWalker_GetFirstChildElement(walker, el, &child)) && child) {
+      int siblingGuard = 0;
+      while (child && siblingGuard < 16) {
+        siblingGuard++;
+        BSTR cName = NULL;
+        int matchedGlyph = 0;
+        if (SUCCEEDED(IUIAutomationElement_get_CurrentName(child, &cName)) && cName) {
+          UINT len = SysStringLen(cName);
+          if (len >= 1 && len <= 4) {
+            for (UINT i = 0; i < len; i++) {
+              wchar_t ch = cName[i];
+              if (ch == 0xE971 || ch == 0xE972 || ch == 0xE70E || ch == 0xE70D) {
+                matchedGlyph = 1;
+                break;
+              }
+            }
+          }
+          SysFreeString(cName);
+        }
+        if (matchedGlyph) {
+          IUIAutomationElement_Release(child);
+          return 1;
+        }
+        IUIAutomationElement* next = NULL;
+        if (FAILED(IUIAutomationTreeWalker_GetNextSiblingElement(walker, child, &next))) {
+          next = NULL;
+        }
+        IUIAutomationElement_Release(child);
+        child = next;
+      }
+      if (child) IUIAutomationElement_Release(child);
+    }
+  }
+
+  /* 优先级 2：本地化名称兜底 */
+  BSTR name = NULL;
+  int matchedName = 0;
+  if (SUCCEEDED(IUIAutomationElement_get_CurrentName(el, &name)) && name) {
+    if (wcsstr(name, L"\u663E\u793A\u9690\u85CF\u7684\u56FE\u6807") != NULL ||
+        wcsstr(name, L"Show hidden icons") != NULL ||
+        wcsstr(name, L"Notification Chevron") != NULL) {
+      matchedName = 1;
+    }
+    SysFreeString(name);
+  }
+  return matchedName;
+}
+
+static int invoke_win11_tray_chevron(HWND bridgeHwnd) {
+  if (!bridgeHwnd || !IsWindow(bridgeHwnd)) return 0;
+  HRESULT hrCo = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  int shouldUninit = SUCCEEDED(hrCo);
+  int invoked = 0;
+
+  IUIAutomation* uia = NULL;
+  IUIAutomationElement* root = NULL;
+  IUIAutomationTreeWalker* walker = NULL;
+
+  struct StackItem {
+    IUIAutomationElement* el;
+    int depth;
+  };
+  struct StackItem stack[512];
+  int sp = 0;
+  int visited = 0;
+
+  if (FAILED(CoCreateInstance(
+        &SA_CLSID_CUIAutomation,
+        NULL,
+        CLSCTX_INPROC_SERVER,
+        &SA_IID_IUIAutomation,
+        (void**)&uia)) || !uia) {
+    goto cleanup;
+  }
+  if (FAILED(IUIAutomation_ElementFromHandle(uia, (UIA_HWND)bridgeHwnd, &root)) || !root) {
+    goto cleanup;
+  }
+  if (FAILED(IUIAutomation_get_RawViewWalker(uia, &walker)) || !walker) {
+    goto cleanup;
+  }
+
+  stack[sp].el = root;
+  stack[sp].depth = 0;
+  sp++;
+  root = NULL;
+
+  while (sp > 0 && visited < 512) {
+    sp--;
+    IUIAutomationElement* cur = stack[sp].el;
+    int depth = stack[sp].depth;
+    visited++;
+
+    if (is_tray_overflow_chevron(cur, walker)) {
+      IUIAutomationInvokePattern* inv = NULL;
+      if (SUCCEEDED(IUIAutomationElement_GetCurrentPatternAs(
+            cur,
+            UIA_InvokePatternId,
+            &SA_IID_IUIAutomationInvokePattern,
+            (void**)&inv)) && inv) {
+        if (SUCCEEDED(IUIAutomationInvokePattern_Invoke(inv))) {
+          invoked = 1;
+        }
+        IUIAutomationInvokePattern_Release(inv);
+      }
+      IUIAutomationElement_Release(cur);
+      break;
+    }
+
+    if (depth < 12) {
+      IUIAutomationElement* child = NULL;
+      if (SUCCEEDED(IUIAutomationTreeWalker_GetFirstChildElement(walker, cur, &child)) && child) {
+        while (child) {
+          IUIAutomationElement* next = NULL;
+          if (FAILED(IUIAutomationTreeWalker_GetNextSiblingElement(walker, child, &next))) {
+            next = NULL;
+          }
+          if (sp < 512) {
+            stack[sp].el = child;
+            stack[sp].depth = depth + 1;
+            sp++;
+          } else {
+            IUIAutomationElement_Release(child);
+          }
+          child = next;
+        }
+      }
+    }
+    IUIAutomationElement_Release(cur);
+  }
+
+cleanup:
+  while (sp > 0) {
+    sp--;
+    if (stack[sp].el) IUIAutomationElement_Release(stack[sp].el);
+  }
+  if (root) IUIAutomationElement_Release(root);
+  if (walker) IUIAutomationTreeWalker_Release(walker);
+  if (uia) IUIAutomation_Release(uia);
+  if (shouldUninit) CoUninitialize();
+  return invoked;
+}
+
+static DWORD WINAPI tray_overflow_worker_thread(LPVOID param) {
+  (void)param;
+  HWND ovXaml = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", NULL);
+  if (ovXaml && IsWindowVisible(ovXaml)) {
+    HWND trayOpen = FindWindowW(L"Shell_TrayWnd", NULL);
+    HWND bridgeOpen = trayOpen
+      ? FindWindowExW(trayOpen, NULL, L"Windows.UI.Composition.DesktopWindowContentBridge", NULL)
+      : NULL;
+    if (!bridgeOpen || !invoke_win11_tray_chevron(bridgeOpen)) {
+      ShowWindowAsync(ovXaml, SW_HIDE);
+    }
+    InterlockedExchange(&g_trayOverflowBusy, 0);
+    return 0;
+  }
+
+  HWND ovClassic = FindWindowW(L"NotifyIconOverflowWindow", NULL);
+  if (ovClassic && IsWindowVisible(ovClassic)) {
+    ShowWindowAsync(ovClassic, SW_HIDE);
+    InterlockedExchange(&g_trayOverflowBusy, 0);
+    return 0;
+  }
+
+  LONG lastHide = InterlockedCompareExchange(&g_lastOverflowHideTick, 0, 0);
+  if (lastHide != 0 && (DWORD)((DWORD)GetTickCount() - (DWORD)lastHide) < 350) {
+    InterlockedExchange(&g_trayOverflowBusy, 0);
+    return 0;
+  }
+
+  HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+  if (!tray) {
+    InterlockedExchange(&g_trayOverflowBusy, 0);
+    return 0;
+  }
+
+  HWND bridge = FindWindowExW(tray, NULL, L"Windows.UI.Composition.DesktopWindowContentBridge", NULL);
+  if (bridge) {
+    if (invoke_win11_tray_chevron(bridge)) {
+      for (int i = 0; i < 5; i++) {
+        Sleep(50);
+        HWND ov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", NULL);
+        if (ov && IsWindowVisible(ov)) {
+          AllowSetForegroundWindow(ASFW_ANY);
+          SetForegroundWindow(ov);
+          break;
+        }
+      }
+    }
+  } else {
+    HWND trayNotify = FindWindowExW(tray, NULL, L"TrayNotifyWnd", NULL);
+    if (trayNotify) {
+      HWND btn = FindWindowExW(trayNotify, NULL, L"Button", NULL);
+      if (btn) {
+        PostMessageW(btn, BM_CLICK, 0, 0);
+      }
+    }
+  }
+
+  InterlockedExchange(&g_trayOverflowBusy, 0);
+  return 0;
+}
+
 static DWORD WINAPI stdin_thread(LPVOID unused) {
   (void)unused;
   char buf[1024];
@@ -598,6 +845,15 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
     } else if (strcmp(buf, "taskbar-restore") == 0) {
       InterlockedExchange(&g_hideTaskbarGuard, 0);
       PostThreadMessageW(g_mainThreadId, WM_APP_TASKBAR_RESTORE, 0, 0);
+    } else if (strcmp(buf, "tray-overflow-toggle") == 0) {
+      if (InterlockedCompareExchange(&g_trayOverflowBusy, 1, 0) == 0) {
+        HANDLE hWorker = CreateThread(NULL, 0, tray_overflow_worker_thread, NULL, 0, NULL);
+        if (hWorker) {
+          CloseHandle(hWorker);
+        } else {
+          InterlockedExchange(&g_trayOverflowBusy, 0);
+        }
+      }
     } else if (strncmp(buf, "overlay-arm ", 12) == 0) {
       /* overlay-arm <overlayHwnd> [keepHwnd ...]：位于这些窗口内的点击不算“外部点击” */
       char* cursor = buf + 12;
@@ -1175,7 +1431,10 @@ static int is_ignorable_popup_window(HWND hwnd) {
         wcscmp(cls, L"IME") == 0 ||
         wcscmp(cls, L"MSCTFIME UI") == 0 ||
         wcscmp(cls, L"SysShadow") == 0 ||
-        wcscmp(cls, L"NarratorHelperWindow") == 0) {
+        wcscmp(cls, L"NarratorHelperWindow") == 0 ||
+        wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+        wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+        wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0) {
       return 1;
     }
   }
@@ -1303,6 +1562,16 @@ static void CALLBACK win_event_proc(
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (g_parentPid != 0 && pid == g_parentPid) return;
+    {
+      wchar_t cls[64];
+      int clen = GetClassNameW(hwnd, cls, 64);
+      if (clen > 0 &&
+          (wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+           wcscmp(cls, L"NotifyIconOverflowWindow") == 0)) {
+        InterlockedExchange(&g_lastOverflowHideTick, (LONG)GetTickCount());
+        return;
+      }
+    }
     if (is_ignorable_popup_window(hwnd)) return;
     enqueue_event_ex(EV_WIN_HIDE, h, 0, 0, 0);
   }

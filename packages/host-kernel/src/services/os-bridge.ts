@@ -385,6 +385,7 @@ export class OSBridgeService extends Service {
     onEvent: null,
   }
   private overlayClickCatcher: { overlayHwnd: string; keepHwnds: string[] } | null = null
+  private trayOverflowFallbackRunning = false
 
   private setOwnWindowPos(
     w32: Win32Bindings,
@@ -688,6 +689,7 @@ export class OSBridgeService extends Service {
     gw.expose('os.getAltTabHookStatus', () => this.getAltTabHookStatus())
     gw.expose('os.setAltTabHookEnabled', (enabled: boolean) => this.setAltTabHookEnabled(Boolean(enabled)))
     gw.expose('os.getTaskbarStatus', () => this.getTaskbarStatus())
+    gw.expose('os.toggleTrayOverflow', () => this.toggleTrayOverflow())
     gw.expose('os.getShowDesktopState', () => this.getShowDesktopState())
     gw.expose('os.setWinDTakeoverEnabled', (enabled: boolean) => this.setWinDTakeoverEnabled(Boolean(enabled)))
     gw.expose('os.attachDesktop', () => {
@@ -2097,6 +2099,105 @@ export class OSBridgeService extends Service {
     this.taskbarState.message = '已恢复 Windows 原生底栏'
     this.broadcastTaskbarStatus()
     return true
+  }
+
+  toggleTrayOverflow(): {
+    ok: boolean
+    supported: boolean
+    via?: 'native-hook' | 'win32-classic' | 'powershell-uia'
+    message?: string
+  } {
+    if (process.platform !== 'win32') {
+      return {
+        ok: false,
+        supported: false,
+        message: '仅 Windows 支持隐藏托盘展开',
+      }
+    }
+    if (this.hookState.proc && this.hookState.ready) {
+      this.sendHookCmd('tray-overflow-toggle')
+      return { ok: true, supported: true, via: 'native-hook' }
+    }
+    const w32 = this.loadWin32ForMutation()
+    if (w32) {
+      try {
+        const tray = BigInt(w32.FindWindowW('Shell_TrayWnd', null))
+        if (tray !== 0n) {
+          const bridge = BigInt(
+            w32.FindWindowExW(
+              tray,
+              0n,
+              'Windows.UI.Composition.DesktopWindowContentBridge',
+              null
+            )
+          )
+          if (bridge === 0n) {
+            const trayNotify = BigInt(w32.FindWindowExW(tray, 0n, 'TrayNotifyWnd', null))
+            if (trayNotify !== 0n) {
+              const btn = BigInt(w32.FindWindowExW(trayNotify, 0n, 'Button', null))
+              if (btn !== 0n) {
+                w32.PostMessageW(btn, 0x00f5, 0n, 0n)
+                return { ok: true, supported: true, via: 'win32-classic' }
+              }
+            }
+          }
+        }
+      } catch {
+        // 回退至 PowerShell UIA
+      }
+    }
+    if (this.trayOverflowFallbackRunning) {
+      return { ok: true, supported: true, via: 'powershell-uia' }
+    }
+    this.trayOverflowFallbackRunning = true
+    const psScript = [
+      'Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes',
+      [
+        "Add-Type -TypeDefinition @'",
+        'using System;',
+        'using System.Runtime.InteropServices;',
+        'public class _SaTray {',
+        '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);',
+        '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);',
+        '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);',
+        '  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int n);',
+        '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);',
+        '  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int p);',
+        '}',
+        "'@",
+      ].join('\n'),
+      '$tray=[_SaTray]::FindWindow("Shell_TrayWnd",[NullString]::Value)',
+      '$bridge=if($tray -ne [IntPtr]::Zero){[_SaTray]::FindWindowEx($tray,[IntPtr]::Zero,"Windows.UI.Composition.DesktopWindowContentBridge",[NullString]::Value)}else{[IntPtr]::Zero}',
+      '$ov=[_SaTray]::FindWindow("TopLevelWindowForOverflowXamlIsland",[NullString]::Value)',
+      'if($bridge -eq [IntPtr]::Zero){exit 0}',
+      '$root=[System.Windows.Automation.AutomationElement]::FromHandle($bridge)',
+      '$w=[System.Windows.Automation.TreeWalker]::RawViewWalker',
+      '$s=New-Object System.Collections.Stack;$s.Push($root);$n=0;$hit=$null',
+      'while($s.Count -gt 0 -and $n -lt 512){$e=$s.Pop();$n++;if($e.Current.AutomationId -eq "SystemTrayIcon"){$m=$false;if($e.Current.ClassName -eq "SystemTray.NormalButton"){$c=$w.GetFirstChild($e);while($null -ne $c){$cn=$c.Current.Name;if($cn -and $cn.Length -le 4){foreach($ch in $cn.ToCharArray()){$u=[int]$ch;if($u -in 0xE971,0xE972,0xE70E,0xE70D){$m=$true;break}}};if($m){break};$c=$w.GetNextSibling($c)}};if(-not $m -and ($e.Current.Name -match "显示隐藏的图标|Show hidden icons|Notification Chevron")){$m=$true};if($m){$hit=$e;break}};$c=$w.GetFirstChild($e);while($null -ne $c){$s.Push($c);$c=$w.GetNextSibling($c)}}',
+      'if($null -ne $hit){$p=$null;if($hit.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$p)){$p.Invoke()};if(-not ($ov -ne [IntPtr]::Zero -and [_SaTray]::IsWindowVisible($ov))){for($i=0;$i -lt 5;$i++){Start-Sleep -Milliseconds 50;$ov2=[_SaTray]::FindWindow("TopLevelWindowForOverflowXamlIsland",[NullString]::Value);if($ov2 -ne [IntPtr]::Zero -and [_SaTray]::IsWindowVisible($ov2)){[_SaTray]::AllowSetForegroundWindow(-1)|Out-Null;[_SaTray]::SetForegroundWindow($ov2)|Out-Null;break}}}}elseif($ov -ne [IntPtr]::Zero -and [_SaTray]::IsWindowVisible($ov)){[_SaTray]::ShowWindowAsync($ov,0)|Out-Null}',
+    ].join('; ')
+    try {
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+        { stdio: 'ignore', detached: true, windowsHide: true }
+      )
+      const clearFlag = () => {
+        this.trayOverflowFallbackRunning = false
+      }
+      child.once('exit', clearFlag)
+      child.once('error', clearFlag)
+      child.unref?.()
+    } catch {
+      this.trayOverflowFallbackRunning = false
+      return {
+        ok: false,
+        supported: true,
+        via: 'powershell-uia',
+        message: '无法启动 PowerShell 回退脚本',
+      }
+    }
+    return { ok: true, supported: true, via: 'powershell-uia' }
   }
 
   getShowDesktopState(): ShowDesktopState {
