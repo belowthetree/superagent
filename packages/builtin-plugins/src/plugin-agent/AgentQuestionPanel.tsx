@@ -3,6 +3,7 @@ import { Check, ChevronLeft, ChevronRight, HelpCircle } from 'lucide-react'
 import {
   QUESTION_OTHER_OPTION_VALUE,
   buildDefaultQuestionValues,
+  findInvalidMultiselectFieldIndex,
   findMissingOtherFieldIndex,
   getQuestionOtherTextDraftKey,
   isQuestionFieldAnswered,
@@ -10,12 +11,14 @@ import {
   type AgentQuestionField,
   type AgentQuestionRequest,
   type AgentQuestionResponse,
+  type AgentQuestionValue,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
 export {
   QUESTION_OTHER_OPTION_VALUE,
   buildDefaultQuestionValues,
+  findInvalidMultiselectFieldIndex,
   findMissingOtherFieldIndex,
   getQuestionOtherTextDraftKey,
   isQuestionFieldAnswered,
@@ -32,12 +35,12 @@ export function getQuestionFieldTabLabel(field: AgentQuestionField, index: numbe
 
 export interface AgentQuestionPanelProps {
   questions: readonly AgentQuestionRequest[]
-  drafts: Record<string, Record<string, string | number | boolean>>
-  onChangeField: (questionId: string, key: string, value: string | number | boolean) => void
+  drafts: Record<string, Record<string, AgentQuestionValue>>
+  onChangeField: (questionId: string, key: string, value: AgentQuestionValue) => void
   onRespond: (
     questionId: string,
     action: AgentQuestionResponse['action'],
-    content?: Record<string, string | number | boolean>
+    content?: Record<string, AgentQuestionValue>
   ) => Promise<void> | void
 }
 
@@ -53,6 +56,7 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
     Record<string, number>
   >({})
   const [otherErrorKey, setOtherErrorKey] = useState<string | null>(null)
+  const [multiselectErrorKey, setMultiselectErrorKey] = useState<string | null>(null)
   const otherInputRef = useRef<HTMLInputElement | null>(null)
 
   if (questions.length === 0) return null
@@ -65,7 +69,7 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
     fields.length > 0 ? Math.max(0, Math.min(rawFieldIdx, fields.length - 1)) : 0
   const activeField = fields[activeFieldIdx]
 
-  const mergedVals: Record<string, string | number | boolean> = {
+  const mergedVals: Record<string, AgentQuestionValue> = {
     ...buildDefaultQuestionValues(activeQuestion),
     ...(drafts[activeQuestion.questionId] ?? {}),
   }
@@ -233,11 +237,47 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
           {activeField && (
             <div className="flex flex-col gap-2">
               <div className="flex flex-col gap-0.5">
-                <div className="text-[12.5px] font-medium" style={{ color: 'var(--desk-text-primary)' }}>
-                  {activeField.label}
-                  {activeField.required && (
-                    <span style={{ color: 'var(--desk-danger)' }}> *</span>
-                  )}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="text-[12.5px] font-medium" style={{ color: 'var(--desk-text-primary)' }}>
+                    {activeField.label}
+                    {activeField.required && (
+                      <span style={{ color: 'var(--desk-danger)' }}> *</span>
+                    )}
+                  </div>
+                  {activeField.type === 'multiselect' &&
+                    (() => {
+                      const rawArr = Array.isArray(mergedVals[activeField.key])
+                        ? (mergedVals[activeField.key] as string[])
+                        : []
+                      const selectedCount = new Set(rawArr).size
+                      return (
+                        <>
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10.5px] font-medium shrink-0"
+                            style={{
+                              background: 'var(--desk-bg-control)',
+                              color: 'var(--desk-text-secondary)',
+                              border: '1px solid var(--desk-separator)',
+                            }}
+                          >
+                            {l('多选', 'Multi-select')}
+                          </span>
+                          {selectedCount > 0 && (
+                            <span
+                              className="tabular-nums text-[10.5px] shrink-0"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                            >
+                              {activeField.maxItems !== undefined
+                                ? l('已选 {n}/{max}', '{n}/{max} selected', {
+                                    n: selectedCount,
+                                    max: activeField.maxItems,
+                                  })
+                                : l('已选 {n} 项', '{n} selected', { n: selectedCount })}
+                            </span>
+                          )}
+                        </>
+                      )
+                    })()}
                 </div>
                 {activeField.description && (
                   <div
@@ -249,13 +289,232 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
                 )}
               </div>
 
-              {activeField.type === 'select' &&
+              {activeField.type === 'multiselect' &&
+              ((activeField.options && activeField.options.length > 0) || activeField.allowOther) ? (
+                (() => {
+                  const currentList = Array.isArray(mergedVals[activeField.key])
+                    ? Array.from(new Set(mergedVals[activeField.key] as string[]))
+                    : []
+                  const maxItems = activeField.maxItems
+                  const atMax = maxItems !== undefined && maxItems > 0 && currentList.length >= maxItems
+                  const showMultiselectError =
+                    multiselectErrorKey === `${activeQuestion.questionId}:${activeField.key}`
+                  const toggleValue = (val: string) => {
+                    const already = currentList.includes(val)
+                    if (!already && atMax) return
+                    const nextList = already
+                      ? currentList.filter((v) => v !== val)
+                      : [...currentList, val]
+                    onChangeField(activeQuestion.questionId, activeField.key, nextList)
+                    setMultiselectErrorKey(null)
+                    if (val === QUESTION_OTHER_OPTION_VALUE) {
+                      setOtherErrorKey(null)
+                      if (!already) {
+                        requestAnimationFrame(() => otherInputRef.current?.focus())
+                      }
+                    }
+                  }
+                  const minRequired =
+                    typeof activeField.minItems === 'number' && activeField.minItems > 0
+                      ? activeField.minItems
+                      : 1
+                  return (
+                    <div className="flex flex-col gap-1.5">
+                      <div
+                        role="group"
+                        aria-label={activeField.label}
+                        data-question-options={activeField.key}
+                        data-question-multiselect="true"
+                        className="flex flex-col gap-1.5 max-h-[min(42vh,320px)] overflow-y-auto pr-1 desk-reply-scroll"
+                      >
+                        {(activeField.options ?? []).map((opt) => {
+                          const selected = currentList.includes(opt.value)
+                          const disabled = !selected && atMax
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              role="checkbox"
+                              aria-checked={selected}
+                              disabled={disabled}
+                              data-question-option-value={opt.value}
+                              onClick={() => toggleValue(opt.value)}
+                              className="w-full text-left rounded-lg px-3 py-2 flex items-start gap-2.5 transition-colors"
+                              style={{
+                                cursor: disabled ? 'not-allowed' : 'pointer',
+                                opacity: disabled ? 0.5 : 1,
+                                background: selected
+                                  ? 'var(--desk-bg-surface)'
+                                  : 'var(--desk-bg-control)',
+                                border: selected
+                                  ? '1px solid var(--desk-accent)'
+                                  : '1px solid var(--desk-separator)',
+                                color: 'var(--desk-text-primary)',
+                              }}
+                            >
+                              <span
+                                className="mt-0.5 w-4 h-4 rounded shrink-0 flex items-center justify-center"
+                                style={{
+                                  border: selected
+                                    ? '1.5px solid var(--desk-accent)'
+                                    : '1.5px solid var(--desk-text-secondary)',
+                                  background: selected ? 'var(--desk-accent)' : 'transparent',
+                                  color: 'var(--desk-text-on-accent)',
+                                }}
+                              >
+                                {selected && <Check size={11} strokeWidth={2.75} />}
+                              </span>
+                              <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+                                <span className="text-[12px] font-medium break-words">
+                                  {opt.label}
+                                </span>
+                                {opt.description && (
+                                  <span
+                                    className="text-[11px] break-words"
+                                    style={{ color: 'var(--desk-text-secondary)' }}
+                                  >
+                                    {opt.description}
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+                          )
+                        })}
+                        {activeField.allowOther &&
+                          (() => {
+                            const otherSelected = currentList.includes(QUESTION_OTHER_OPTION_VALUE)
+                            const otherDisabled = !otherSelected && atMax
+                            const otherDraftKey = getQuestionOtherTextDraftKey(activeField.key)
+                            const otherText = String(mergedVals[otherDraftKey] ?? '')
+                            const showOtherError =
+                              otherErrorKey === `${activeQuestion.questionId}:${activeField.key}`
+                            const otherLabel = activeField.otherLabel?.trim() || l('其他', 'Other')
+                            return (
+                              <div
+                                className="w-full rounded-lg transition-colors"
+                                style={{
+                                  opacity: otherDisabled ? 0.5 : 1,
+                                  background: otherSelected
+                                    ? 'var(--desk-bg-surface)'
+                                    : 'var(--desk-bg-control)',
+                                  border: showOtherError
+                                    ? '1px solid var(--desk-danger)'
+                                    : otherSelected
+                                      ? '1px solid var(--desk-accent)'
+                                      : '1px solid var(--desk-separator)',
+                                  color: 'var(--desk-text-primary)',
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  role="checkbox"
+                                  aria-checked={otherSelected}
+                                  disabled={otherDisabled}
+                                  data-question-option-value={QUESTION_OTHER_OPTION_VALUE}
+                                  data-question-other-option="true"
+                                  onClick={() => toggleValue(QUESTION_OTHER_OPTION_VALUE)}
+                                  className="w-full text-left px-3 py-2 flex items-start gap-2.5"
+                                  style={{ cursor: otherDisabled ? 'not-allowed' : 'pointer' }}
+                                >
+                                  <span
+                                    className="mt-0.5 w-4 h-4 rounded shrink-0 flex items-center justify-center"
+                                    style={{
+                                      border: otherSelected
+                                        ? '1.5px solid var(--desk-accent)'
+                                        : '1.5px solid var(--desk-text-secondary)',
+                                      background: otherSelected
+                                        ? 'var(--desk-accent)'
+                                        : 'transparent',
+                                      color: 'var(--desk-text-on-accent)',
+                                    }}
+                                  >
+                                    {otherSelected && <Check size={11} strokeWidth={2.75} />}
+                                  </span>
+                                  <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+                                    <span className="text-[12px] font-medium break-words">
+                                      {otherLabel}
+                                    </span>
+                                    {!otherSelected && (
+                                      <span
+                                        className="text-[11px] break-words"
+                                        style={{ color: 'var(--desk-text-secondary)' }}
+                                      >
+                                        {activeField.otherPlaceholder ||
+                                          l('添加自定义回答', 'Add a custom answer')}
+                                      </span>
+                                    )}
+                                  </span>
+                                </button>
+                                {otherSelected && (
+                                  <div className="px-3 pb-2.5 pl-[38px] flex flex-col gap-1">
+                                    <input
+                                      ref={otherInputRef}
+                                      key={activeField.key}
+                                      type="text"
+                                      data-question-other-input={activeField.key}
+                                      aria-label={otherLabel}
+                                      value={otherText}
+                                      placeholder={
+                                        activeField.otherPlaceholder ||
+                                        l('请输入自定义回答…', 'Enter your answer…')
+                                      }
+                                      onChange={(e) => {
+                                        const nextVal = e.target.value
+                                        onChangeField(
+                                          activeQuestion.questionId,
+                                          otherDraftKey,
+                                          nextVal
+                                        )
+                                        if (showOtherError && nextVal.trim().length > 0) {
+                                          setOtherErrorKey(null)
+                                        }
+                                        if (showMultiselectError && nextVal.trim().length > 0) {
+                                          setMultiselectErrorKey(null)
+                                        }
+                                      }}
+                                      className="desk-field w-full h-8 text-[12px]"
+                                    />
+                                    {showOtherError && (
+                                      <span
+                                        className="text-[11px]"
+                                        style={{ color: 'var(--desk-danger)' }}
+                                        data-question-other-error={activeField.key}
+                                      >
+                                        {l(
+                                          '请输入自定义回答，或取消勾选该项',
+                                          'Please enter a custom answer or uncheck this option'
+                                        )}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })()}
+                      </div>
+                      {showMultiselectError && (
+                        <span
+                          className="text-[11px]"
+                          style={{ color: 'var(--desk-danger)' }}
+                          data-question-multiselect-error={activeField.key}
+                        >
+                          {l(
+                            '请至少选择 {min} 项',
+                            'Please select at least {min} option(s)',
+                            { min: minRequired }
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  )
+                })()
+              ) : activeField.type === 'select' &&
               ((activeField.options && activeField.options.length > 0) || activeField.allowOther) ? (
                 <div
                   role="radiogroup"
                   aria-label={activeField.label}
                   data-question-options={activeField.key}
-                  className="flex flex-col gap-1.5"
+                  className="flex flex-col gap-1.5 max-h-[min(42vh,320px)] overflow-y-auto pr-1 desk-reply-scroll"
                 >
                   {(activeField.options ?? []).map((opt) => {
                     const selected = String(mergedVals[activeField.key] ?? '') === opt.value
@@ -558,7 +817,16 @@ export const AgentQuestionPanel: React.FC<AgentQuestionPanelProps> = ({
                     requestAnimationFrame(() => otherInputRef.current?.focus())
                     return
                   }
+                  const invalidMultiIdx = findInvalidMultiselectFieldIndex(fields, mergedVals)
+                  if (invalidMultiIdx !== -1) {
+                    setActiveFieldIdx(invalidMultiIdx)
+                    setMultiselectErrorKey(
+                      `${activeQuestion.questionId}:${fields[invalidMultiIdx].key}`
+                    )
+                    return
+                  }
                   setOtherErrorKey(null)
+                  setMultiselectErrorKey(null)
                   void onRespond(
                     activeQuestion.questionId,
                     'accept',

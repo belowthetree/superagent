@@ -183,6 +183,19 @@ body,
   border-color: var(--desk-border-active);
 }
 
+/* 选项前的多选方框：未选中 1.5px 次要描边，选中强调底 + 强调描边 + 反色勾号。 */
+.m-option-check {
+  border: 1.5px solid var(--desk-text-secondary);
+  border-radius: var(--desk-radius-xs, 4px);
+  background: transparent;
+  color: var(--desk-text-on-accent);
+}
+
+.m-option-check[data-active='true'] {
+  border-color: var(--desk-accent);
+  background: var(--desk-accent);
+}
+
 /* Mobile Markdown & highlight.js */
 .mobile-md {
   line-height: 1.55;

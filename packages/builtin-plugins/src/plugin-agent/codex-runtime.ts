@@ -314,6 +314,13 @@ function buildQuestionFieldsFromCodex(rawQuestions: unknown): AgentQuestionField
         return null
       })
       .filter((x): x is AgentQuestionOption => x !== null)
+    const isMultiple =
+      options.length > 0 &&
+      (q.multiple === true ||
+        q.isMultiple === true ||
+        q.is_multiple === true ||
+        q.multiSelect === true ||
+        q.multi_select === true)
     const allowOther =
       options.length > 0 &&
       (q.isOther === true ||
@@ -324,7 +331,7 @@ function buildQuestionFieldsFromCodex(rawQuestions: unknown): AgentQuestionField
       key,
       ...(header ? { header } : {}),
       label,
-      type: options.length > 0 ? 'select' : 'string',
+      type: options.length > 0 ? (isMultiple ? 'multiselect' : 'select') : 'string',
       required: true,
       ...(options.length > 0 ? { options } : {}),
       ...(allowOther ? { allowOther: true } : {}),
@@ -342,7 +349,15 @@ function mapCodexAnswers(
   const content = normalizeQuestionValuesForSubmit(fields, response.content ?? {})
   for (const field of fields) {
     const val = content[field.key]
-    if (val !== undefined && val !== null && String(val).length > 0) {
+    if (Array.isArray(val)) {
+      const answers = val
+        .filter((v): v is string => typeof v === 'string')
+        .map((v) => v.trim())
+        .filter((v) => v.length > 0)
+      if (answers.length > 0) {
+        out[field.key] = { answers }
+      }
+    } else if (val !== undefined && val !== null && String(val).length > 0) {
       out[field.key] = { answers: [String(val)] }
     } else if (field.options && field.options.length > 0) {
       out[field.key] = { answers: [field.options[0].label] }

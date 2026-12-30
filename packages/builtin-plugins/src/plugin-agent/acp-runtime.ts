@@ -26,6 +26,7 @@ import {
   type AgentEvent,
   type AgentExternalRuntimeConfig,
   type AgentQuestionField,
+  type AgentQuestionOption,
   type AgentQuestionResponse,
   type AgentResolvedImageAttachment,
   type AgentSlashCommand,
@@ -321,6 +322,62 @@ function pickNearestEligibleIndex(indices: number[], candIdx: number): number {
   return bestPreceding !== -1 ? bestPreceding : bestFollowing
 }
 
+interface ElicitationSchemaLike {
+  type?: string
+  title?: string
+  description?: string
+  enum?: unknown[]
+  enumNames?: unknown[]
+  oneOf?: Array<{ const?: unknown; title?: string; description?: string }>
+  anyOf?: Array<{ const?: unknown; title?: string; description?: string }>
+  items?: ElicitationSchemaLike
+  minItems?: number
+  maxItems?: number
+  default?: unknown
+}
+
+function extractSchemaOptions(
+  schema: ElicitationSchemaLike | undefined
+): AgentQuestionOption[] | undefined {
+  if (!schema || typeof schema !== 'object') return undefined
+  const titled = Array.isArray(schema.oneOf) && schema.oneOf.length > 0
+    ? schema.oneOf
+    : Array.isArray(schema.anyOf) && schema.anyOf.length > 0
+      ? schema.anyOf
+      : null
+  if (titled) {
+    const out = titled
+      .filter((o) => typeof o?.const === 'string' || typeof o?.const === 'number')
+      .map((o) => {
+        const value = String(o.const)
+        const title = typeof o?.title === 'string' && o.title.trim() ? o.title.trim() : value
+        const description =
+          typeof o?.description === 'string' && o.description.trim()
+            ? o.description.trim()
+            : undefined
+        return {
+          value,
+          label: title,
+          ...(description ? { description } : {}),
+        }
+      })
+    return out.length > 0 ? out : undefined
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const enumNames = Array.isArray(schema.enumNames) ? schema.enumNames : null
+    const out = schema.enum
+      .filter((v) => v !== null && v !== undefined)
+      .map((v, idx) => {
+        const value = String(v)
+        const rawLabel = enumNames?.[idx]
+        const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : value
+        return { value, label }
+      })
+    return out.length > 0 ? out : undefined
+  }
+  return undefined
+}
+
 export function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionField[] {
   const rawFields: AgentQuestionField[] = []
   const raw = req as { requestedSchema?: { properties?: Record<string, unknown>; required?: unknown } }
@@ -333,41 +390,46 @@ export function parseElicitationFields(req: CreateElicitationRequest): AgentQues
   if (!props || typeof props !== 'object') return rawFields
   for (const [key, specRaw] of Object.entries(props)) {
     if (!specRaw || typeof specRaw !== 'object') continue
-    const spec = specRaw as {
-      type?: string
-      title?: string
-      description?: string
-      enum?: unknown[]
-      oneOf?: Array<{ const?: unknown; title?: string; description?: string }>
-      default?: unknown
-    }
+    const spec = specRaw as ElicitationSchemaLike
     let type: AgentQuestionField['type'] = 'string'
     let options: AgentQuestionField['options']
-    if (Array.isArray(spec.oneOf) && spec.oneOf.length > 0) {
-      type = 'select'
-      options = spec.oneOf
-        .filter((o) => typeof o?.const === 'string')
-        .map((o) => ({
-          value: String(o.const),
-          label: o.title || String(o.const),
-          ...(typeof o?.description === 'string' && o.description.trim()
-            ? { description: o.description.trim() }
-            : {}),
-        }))
-    } else if (Array.isArray(spec.enum) && spec.enum.length > 0) {
-      type = 'select'
-      options = spec.enum.map((v) => ({ value: String(v), label: String(v) }))
-    } else if (spec.type === 'boolean') {
-      type = 'boolean'
-    } else if (spec.type === 'number' || spec.type === 'integer') {
-      type = 'number'
+    let minItems: number | undefined
+    let maxItems: number | undefined
+    let defaultValue: AgentQuestionField['defaultValue']
+
+    if (spec.type === 'array') {
+      const itemOptions = extractSchemaOptions(spec.items)
+      if (itemOptions && itemOptions.length > 0) {
+        type = 'multiselect'
+        options = itemOptions
+      }
+      if (typeof spec.minItems === 'number' && Number.isFinite(spec.minItems) && spec.minItems >= 0) {
+        minItems = spec.minItems
+      }
+      if (typeof spec.maxItems === 'number' && Number.isFinite(spec.maxItems) && spec.maxItems >= 0) {
+        maxItems = spec.maxItems
+      }
+      if (Array.isArray(spec.default)) {
+        defaultValue = spec.default.filter((v): v is string => typeof v === 'string')
+      }
+    } else {
+      const extractedOptions = extractSchemaOptions(spec)
+      if (extractedOptions && extractedOptions.length > 0) {
+        type = 'select'
+        options = extractedOptions
+      } else if (spec.type === 'boolean') {
+        type = 'boolean'
+      } else if (spec.type === 'number' || spec.type === 'integer') {
+        type = 'number'
+      }
+      defaultValue =
+        typeof spec.default === 'string' ||
+        typeof spec.default === 'number' ||
+        typeof spec.default === 'boolean'
+          ? spec.default
+          : undefined
     }
-    const defaultValue =
-      typeof spec.default === 'string' ||
-      typeof spec.default === 'number' ||
-      typeof spec.default === 'boolean'
-        ? spec.default
-        : undefined
+
     rawFields.push({
       key,
       label: spec.title || key,
@@ -376,13 +438,19 @@ export function parseElicitationFields(req: CreateElicitationRequest): AgentQues
       required: requiredSet.has(key),
       ...(defaultValue !== undefined ? { defaultValue } : {}),
       ...(options ? { options } : {}),
+      ...(minItems !== undefined ? { minItems } : {}),
+      ...(maxItems !== undefined ? { maxItems } : {}),
     })
   }
 
   const selectIndices: number[] = []
   for (let i = 0; i < rawFields.length; i += 1) {
     const f = rawFields[i]
-    if (f.type === 'select' && Array.isArray(f.options) && f.options.length > 0) {
+    if (
+      (f.type === 'select' || f.type === 'multiselect') &&
+      Array.isArray(f.options) &&
+      f.options.length > 0
+    ) {
       selectIndices.push(i)
     }
   }
@@ -391,7 +459,7 @@ export function parseElicitationFields(req: CreateElicitationRequest): AgentQues
   const isEligibleParent = (idx: number): boolean => {
     const sel = rawFields[idx]
     return (
-      sel.type === 'select' &&
+      (sel.type === 'select' || sel.type === 'multiselect') &&
       Array.isArray(sel.options) &&
       sel.options.length > 0 &&
       !sel.allowOther
@@ -478,7 +546,8 @@ export function parseElicitationFields(req: CreateElicitationRequest): AgentQues
       typeof cand.defaultValue === 'string' &&
       cand.defaultValue.trim().length > 0
     ) {
-      sel.defaultValue = cand.defaultValue.trim()
+      sel.defaultValue =
+        sel.type === 'multiselect' ? [cand.defaultValue.trim()] : cand.defaultValue.trim()
     }
     if (sel.options && sel.options.length > 1) {
       const existingOtherIdx = sel.options.findIndex(

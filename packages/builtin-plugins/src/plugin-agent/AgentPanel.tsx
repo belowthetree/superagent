@@ -56,6 +56,7 @@ import {
   type AgentOverlayContext,
   type AgentQuestionRequest,
   type AgentQuestionResponse,
+  type AgentQuestionValue,
   type AgentQueuedPromptItem,
   type AgentSessionDetail,
   type AgentSessionMeta,
@@ -678,7 +679,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [pendingApprovals, setPendingApprovals] = useState<AgentApprovalRequest[]>([])
   const [pendingQuestions, setPendingQuestions] = useState<AgentQuestionRequest[]>([])
   const [questionDrafts, setQuestionDrafts] = useState<
-    Record<string, Record<string, string | number | boolean>>
+    Record<string, Record<string, AgentQuestionValue>>
   >({})
   const [sessionUsage, setSessionUsage] = useState<SessionUsageSummary | null>(null)
   const [remainingQuotas, setRemainingQuotas] = useState<RemainingQuotasSnapshot | null>(null)
@@ -1390,7 +1391,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (Array.isArray(qs)) {
       setPendingQuestions(qs)
       setQuestionDrafts((prev) => {
-        let next: Record<string, Record<string, string | number | boolean>> | null = null
+        let next: Record<string, Record<string, AgentQuestionValue>> | null = null
         for (const q of qs) {
           if (!prev[q.questionId]) {
             if (!next) next = { ...prev }
@@ -3138,7 +3139,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const handleQuestionRespond = async (
     questionId: string,
     action: AgentQuestionResponse['action'],
-    explicitContent?: Record<string, string | number | boolean>
+    explicitContent?: Record<string, AgentQuestionValue>
   ) => {
     const content = action === 'accept' ? (explicitContent ?? questionDrafts[questionId]) : undefined
     setPendingQuestions((prev) => prev.filter((q) => q.questionId !== questionId))

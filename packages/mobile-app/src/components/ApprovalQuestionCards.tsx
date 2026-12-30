@@ -3,6 +3,7 @@ import { Check, ChevronLeft, ChevronRight, ExternalLink, HelpCircle, ShieldAlert
 import {
   QUESTION_OTHER_OPTION_VALUE,
   buildDefaultQuestionValues,
+  findInvalidMultiselectFieldIndex,
   findMissingOtherFieldIndex,
   getQuestionOtherTextDraftKey,
   isQuestionFieldAnswered,
@@ -12,6 +13,7 @@ import {
   type AgentQuestionField,
   type AgentQuestionRequest,
   type AgentQuestionResponse,
+  type AgentQuestionValue,
 } from '@superagent/shared'
 import { isSafeExternalHttpUrl } from '../lib/network-policy'
 
@@ -100,23 +102,24 @@ export const ApprovalCard: React.FC<{
 export const QuestionCard: React.FC<{
   question: AgentQuestionRequest
   onRespond: (questionId: string, response: AgentQuestionResponse) => Promise<void>
-  draftValues?: Record<string, string | number | boolean>
-  onChangeDraft?: (key: string, value: string | number | boolean) => void
+  draftValues?: Record<string, AgentQuestionValue>
+  onChangeDraft?: (key: string, value: AgentQuestionValue) => void
 }> = ({ question, onRespond, draftValues, onChangeDraft }) => {
   const [busy, setBusy] = useState(false)
-  const [localValues, setLocalValues] = useState<Record<string, string | number | boolean>>(() =>
+  const [localValues, setLocalValues] = useState<Record<string, AgentQuestionValue>>(() =>
     buildDefaultQuestionValues(question)
   )
   const [activeFieldIdx, setActiveFieldIdx] = useState(0)
   const [otherErrorKey, setOtherErrorKey] = useState<string | null>(null)
+  const [multiselectErrorKey, setMultiselectErrorKey] = useState<string | null>(null)
   const otherInputRef = useRef<HTMLInputElement | null>(null)
 
-  const values: Record<string, string | number | boolean> = {
+  const values: Record<string, AgentQuestionValue> = {
     ...buildDefaultQuestionValues(question),
     ...(draftValues ?? localValues),
   }
 
-  const updateField = (key: string, value: string | number | boolean) => {
+  const updateField = (key: string, value: AgentQuestionValue) => {
     if (onChangeDraft) {
       onChangeDraft(key, value)
     } else {
@@ -133,7 +136,14 @@ export const QuestionCard: React.FC<{
         requestAnimationFrame(() => otherInputRef.current?.focus())
         return
       }
+      const invalidMultiIdx = findInvalidMultiselectFieldIndex(question.fields, values)
+      if (invalidMultiIdx !== -1) {
+        setActiveFieldIdx(invalidMultiIdx)
+        setMultiselectErrorKey(`${question.questionId}:${question.fields[invalidMultiIdx].key}`)
+        return
+      }
       setOtherErrorKey(null)
+      setMultiselectErrorKey(null)
     }
     setBusy(true)
     try {
@@ -238,16 +248,228 @@ export const QuestionCard: React.FC<{
 
       {activeField && (
         <div className="flex flex-col gap-1.5 text-[12px]">
-          <div className="font-medium">
-            {activeField.label}
-            {activeField.required ? <span style={{ color: 'var(--desk-danger)' }}> *</span> : null}
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="font-medium">
+              {activeField.label}
+              {activeField.required ? <span style={{ color: 'var(--desk-danger)' }}> *</span> : null}
+            </div>
+            {activeField.type === 'multiselect' &&
+              (() => {
+                const rawArr = Array.isArray(values[activeField.key])
+                  ? (values[activeField.key] as string[])
+                  : []
+                const selectedCount = new Set(rawArr).size
+                return (
+                  <>
+                    <span className="m-chip">多选</span>
+                    {selectedCount > 0 && (
+                      <span
+                        className="tabular-nums text-[11px]"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        {activeField.maxItems !== undefined
+                          ? `已选 ${selectedCount}/${activeField.maxItems}`
+                          : `已选 ${selectedCount} 项`}
+                      </span>
+                    )}
+                  </>
+                )
+              })()}
           </div>
           {activeField.description && (
             <span className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
               {activeField.description}
             </span>
           )}
-          {activeField.type === 'select' &&
+          {activeField.type === 'multiselect' &&
+          ((activeField.options && activeField.options.length > 0) || activeField.allowOther) ? (
+            (() => {
+              const currentList = Array.isArray(values[activeField.key])
+                ? Array.from(new Set(values[activeField.key] as string[]))
+                : []
+              const maxItems = activeField.maxItems
+              const atMax = maxItems !== undefined && maxItems > 0 && currentList.length >= maxItems
+              const showMultiselectError =
+                multiselectErrorKey === `${question.questionId}:${activeField.key}`
+              const minRequired =
+                typeof activeField.minItems === 'number' && activeField.minItems > 0
+                  ? activeField.minItems
+                  : 1
+              const toggleValue = (val: string) => {
+                const already = currentList.includes(val)
+                if (!already && atMax) return
+                const nextList = already
+                  ? currentList.filter((v) => v !== val)
+                  : [...currentList, val]
+                updateField(activeField.key, nextList)
+                setMultiselectErrorKey(null)
+                if (val === QUESTION_OTHER_OPTION_VALUE) {
+                  setOtherErrorKey(null)
+                  if (!already) {
+                    requestAnimationFrame(() => otherInputRef.current?.focus())
+                  }
+                }
+              }
+              return (
+                <div className="flex flex-col gap-1.5">
+                  <div
+                    role="group"
+                    aria-label={activeField.label}
+                    data-question-options={activeField.key}
+                    data-question-multiselect="true"
+                    className="flex flex-col gap-1.5"
+                  >
+                    {(activeField.options ?? []).map((opt) => {
+                      const selected = currentList.includes(opt.value)
+                      const disabled = !selected && atMax
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={selected}
+                          disabled={disabled}
+                          data-question-option-value={opt.value}
+                          onClick={() => toggleValue(opt.value)}
+                          className="w-full text-left rounded-lg px-3 py-2 flex items-start gap-2.5"
+                          style={{
+                            background: selected
+                              ? 'var(--desk-accent-soft)'
+                              : 'var(--desk-bg-control)',
+                            border: selected
+                              ? '1px solid var(--desk-accent)'
+                              : '1px solid var(--desk-separator)',
+                            color: 'var(--desk-text-primary)',
+                            ...(disabled ? { opacity: 0.5 } : {}),
+                          }}
+                        >
+                          <span
+                            className="m-option-check mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center"
+                            data-active={selected}
+                          >
+                            {selected && <Check size={11} strokeWidth={2.75} />}
+                          </span>
+                          <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+                            <span className="text-[12px] font-medium break-words">
+                              {opt.label}
+                            </span>
+                            {opt.description && (
+                              <span
+                                className="text-[11px] break-words"
+                                style={{ color: 'var(--desk-text-secondary)' }}
+                              >
+                                {opt.description}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      )
+                    })}
+                    {activeField.allowOther &&
+                      (() => {
+                        const otherSelected = currentList.includes(QUESTION_OTHER_OPTION_VALUE)
+                        const otherDisabled = !otherSelected && atMax
+                        const otherDraftKey = getQuestionOtherTextDraftKey(activeField.key)
+                        const otherText = String(values[otherDraftKey] ?? '')
+                        const showOtherError =
+                          otherErrorKey === `${question.questionId}:${activeField.key}`
+                        const otherLabel = activeField.otherLabel?.trim() || '其他'
+                        return (
+                          <div
+                            className="w-full rounded-lg"
+                            style={{
+                              background: otherSelected
+                                ? 'var(--desk-bg-surface)'
+                                : 'var(--desk-bg-control)',
+                              border: showOtherError
+                                ? '1px solid var(--desk-danger)'
+                                : otherSelected
+                                  ? '1px solid var(--desk-accent)'
+                                  : '1px solid var(--desk-separator)',
+                              color: 'var(--desk-text-primary)',
+                              ...(otherDisabled ? { opacity: 0.5 } : {}),
+                            }}
+                          >
+                            <button
+                              type="button"
+                              role="checkbox"
+                              aria-checked={otherSelected}
+                              disabled={otherDisabled}
+                              data-question-option-value={QUESTION_OTHER_OPTION_VALUE}
+                              data-question-other-option="true"
+                              onClick={() => toggleValue(QUESTION_OTHER_OPTION_VALUE)}
+                              className="w-full text-left px-3 py-2 flex items-start gap-2.5"
+                            >
+                              <span
+                                className="m-option-check mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center"
+                                data-active={otherSelected}
+                              >
+                                {otherSelected && <Check size={11} strokeWidth={2.75} />}
+                              </span>
+                              <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+                                <span className="text-[12px] font-medium break-words">
+                                  {otherLabel}
+                                </span>
+                                {!otherSelected && (
+                                  <span
+                                    className="text-[11px] break-words"
+                                    style={{ color: 'var(--desk-text-secondary)' }}
+                                  >
+                                    {activeField.otherPlaceholder || '添加自定义回答'}
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+                            {otherSelected && (
+                              <div className="px-3 pb-2.5 pl-[38px] flex flex-col gap-1">
+                                <input
+                                  ref={otherInputRef}
+                                  key={activeField.key}
+                                  type="text"
+                                  data-question-other-input={activeField.key}
+                                  aria-label={otherLabel}
+                                  value={otherText}
+                                  placeholder={activeField.otherPlaceholder || '请输入自定义回答…'}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value
+                                    updateField(otherDraftKey, nextVal)
+                                    if (showOtherError && nextVal.trim().length > 0) {
+                                      setOtherErrorKey(null)
+                                    }
+                                    if (showMultiselectError && nextVal.trim().length > 0) {
+                                      setMultiselectErrorKey(null)
+                                    }
+                                  }}
+                                  className="m-field w-full"
+                                />
+                                {showOtherError && (
+                                  <span
+                                    className="text-[11px]"
+                                    style={{ color: 'var(--desk-danger)' }}
+                                    data-question-other-error={activeField.key}
+                                  >
+                                    请输入自定义回答，或取消勾选该项
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })()}
+                  </div>
+                  {showMultiselectError && (
+                    <span
+                      className="text-[11px]"
+                      style={{ color: 'var(--desk-danger)' }}
+                      data-question-multiselect-error={activeField.key}
+                    >
+                      请至少选择 {minRequired} 项
+                    </span>
+                  )}
+                </div>
+              )
+            })()
+          ) : activeField.type === 'select' &&
           ((activeField.options && activeField.options.length > 0) || activeField.allowOther) ? (
             <div
               role="radiogroup"
@@ -544,7 +766,7 @@ export const QuestionTabsGroup: React.FC<{
 }> = ({ questions, onRespond }) => {
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null)
   const [draftsById, setDraftsById] = useState<
-    Record<string, Record<string, string | number | boolean>>
+    Record<string, Record<string, AgentQuestionValue>>
   >({})
 
   if (questions.length === 0) return null

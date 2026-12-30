@@ -6,46 +6,55 @@ import {
   parseElicitationFields,
 } from '../packages/builtin-plugins/src/plugin-agent/acp-runtime'
 import { CodexRuntimeAdapter } from '../packages/builtin-plugins/src/plugin-agent/codex-runtime'
-import type { AgentQuestionField, AgentQuestionRequest, AgentQuestionResponse } from '@superagent/shared'
+import type {
+  AgentQuestionField,
+  AgentQuestionRequest,
+  AgentQuestionResponse,
+  AgentQuestionValue,
+} from '@superagent/shared'
 
 type QuestionPanelModule = {
   AgentQuestionPanel: React.FC<{
     questions: readonly AgentQuestionRequest[]
-    drafts: Record<string, Record<string, string | number | boolean>>
-    onChangeField: (questionId: string, key: string, value: string | number | boolean) => void
+    drafts: Record<string, Record<string, AgentQuestionValue>>
+    onChangeField: (questionId: string, key: string, value: AgentQuestionValue) => void
     onRespond: (
       questionId: string,
       action: AgentQuestionResponse['action'],
-      content?: Record<string, string | number | boolean>
+      content?: Record<string, AgentQuestionValue>
     ) => Promise<void> | void
   }>
   QUESTION_OTHER_OPTION_VALUE: string
   getQuestionOtherTextDraftKey: (fieldKey: string) => string
   buildDefaultQuestionValues: (
     question: Pick<AgentQuestionRequest, 'fields'>
-  ) => Record<string, string | number | boolean>
+  ) => Record<string, AgentQuestionValue>
   getQuestionFieldTabLabel: (field: AgentQuestionField, index: number) => string
   isQuestionFieldAnswered: (
     field: AgentQuestionField,
-    value: string | number | boolean | undefined,
-    allValues?: Record<string, string | number | boolean>
+    value: AgentQuestionValue | undefined,
+    allValues?: Record<string, AgentQuestionValue>
   ) => boolean
   findMissingOtherFieldIndex: (
     fields: readonly AgentQuestionField[],
-    values: Record<string, string | number | boolean>
+    values: Record<string, AgentQuestionValue>
+  ) => number
+  findInvalidMultiselectFieldIndex: (
+    fields: readonly AgentQuestionField[],
+    values: Record<string, AgentQuestionValue>
   ) => number
   normalizeQuestionValuesForSubmit: (
     fields: readonly AgentQuestionField[],
-    values: Record<string, string | number | boolean>
-  ) => Record<string, string | number | boolean>
+    values: Record<string, AgentQuestionValue>
+  ) => Record<string, AgentQuestionValue>
 }
 
 type MobileCardsModule = {
   QuestionCard: React.FC<{
     question: AgentQuestionRequest
     onRespond: (questionId: string, response: AgentQuestionResponse) => Promise<void>
-    draftValues?: Record<string, string | number | boolean>
-    onChangeDraft?: (key: string, value: string | number | boolean) => void
+    draftValues?: Record<string, AgentQuestionValue>
+    onChangeDraft?: (key: string, value: AgentQuestionValue) => void
   }>
   QuestionTabsGroup: React.FC<{
     questions: readonly AgentQuestionRequest[]
@@ -504,7 +513,7 @@ describe('Agent interactive questions: option buttons & multi-question tabs', ()
     })
 
     // 未填写自定义文本时视为未回答，且 findMissingOtherFieldIndex 指向该题
-    const missingThemeDraft: Record<string, string | number | boolean> = {
+    const missingThemeDraft: Record<string, AgentQuestionValue> = {
       ...defaults,
       theme: QUESTION_OTHER_OPTION_VALUE,
       [getQuestionOtherTextDraftKey('theme')]: '   ',
@@ -515,7 +524,7 @@ describe('Agent interactive questions: option buttons & multi-question tabs', ()
     expect(findMissingOtherFieldIndex(q.fields, missingThemeDraft)).toBe(0)
 
     // 填写后视为已回答
-    const filledDraft: Record<string, string | number | boolean> = {
+    const filledDraft: Record<string, AgentQuestionValue> = {
       ...defaults,
       theme: QUESTION_OTHER_OPTION_VALUE,
       [getQuestionOtherTextDraftKey('theme')]: '  扁平极简  ',
@@ -1013,6 +1022,509 @@ describe('Agent interactive questions: option buttons & multi-question tabs', ()
       expect(capturedAnswer).toEqual({
         answers: {
           q_env: { answers: ['canary-eu'] },
+        },
+      })
+    } finally {
+      adapter.dispose()
+    }
+  })
+
+  it('parses OpenCode multiselect array schemas (anyOf/oneOf/enum/enumNames) and companion *_custom field', () => {
+    // 1. 复现用户报告的 OpenCode 多选提问 payload（5 项 + *_custom）
+    const opencodeFields = parseElicitationFields({
+      sessionId: 's-oc-multi',
+      mode: 'form',
+      message: '下一步',
+      requestedSchema: {
+        type: 'object',
+        required: [],
+        properties: {
+          next: {
+            type: 'array',
+            title: '接下来先做哪些？（可多选，我按你选的顺序推进）',
+            items: {
+              anyOf: [
+                {
+                  const: '分阶段提交（推荐）',
+                  title: '分阶段提交（推荐）',
+                  description:
+                    '按 §5 拆成 Phase 1–5 五次提交，Phase 1（shared 预设 + v7 迁移）单独一次便于 review；提交前先跑完整 build（electron-vite + 移动端）复核。.trajectories 会话日志不混入',
+                },
+                {
+                  const: '补沙箱动效/排版 token',
+                  title: '补沙箱动效/排版 token',
+                  description:
+                    '在 shared 增补一份静态 token 常量（不在模板里写第二份副本），注入沙箱 :root；顺带给守护规则加一条断言，防回归',
+                },
+                {
+                  const: '内联 boxShadow 归零',
+                  title: '内联 boxShadow 归零',
+                  description:
+                    '抽 desk-focus-ring / desk-selection-ring 组件类，把剩余 8 处 token 引用收进类里，指标从 8 降到 0',
+                },
+                {
+                  const: '更新 §18 文档状态',
+                  title: '更新 §18 文档状态',
+                  description:
+                    '把头部「待实施」改为已实施，并补记本轮收尾改动（explorer.css、迁移备份、移动端 m-* 类）',
+                },
+                {
+                  const: '视觉巡检 §6.2',
+                  title: '视觉巡检 §6.2',
+                  description:
+                    '浅色 + 深色各跑一遍桌面 21 项 + 移动端 9 项界面清单；我起 dev 环境，你确认观感，或我先出一份静态核查报告',
+                },
+              ],
+            },
+          },
+          next_custom: {
+            type: 'string',
+            title: '接下来先做哪些？（可多选，我按你选的顺序推进） (other)',
+            description: 'Add your own answer',
+          },
+        },
+      },
+    } as never)
+
+    expect(opencodeFields).toHaveLength(1)
+    expect(opencodeFields[0].type).toBe('multiselect')
+    expect(opencodeFields[0].options).toHaveLength(5)
+    expect(opencodeFields[0].options?.[0]).toEqual({
+      value: '分阶段提交（推荐）',
+      label: '分阶段提交（推荐）',
+      description:
+        '按 §5 拆成 Phase 1–5 五次提交，Phase 1（shared 预设 + v7 迁移）单独一次便于 review；提交前先跑完整 build（electron-vite + 移动端）复核。.trajectories 会话日志不混入',
+    })
+    expect(opencodeFields[0]).toMatchObject({
+      key: 'next',
+      allowOther: true,
+      otherKey: 'next_custom',
+      otherPlaceholder: 'Add your own answer',
+    })
+
+    // 2. 其他数组 Schema 变体：items.enum / items.enumNames / items.oneOf / minItems / maxItems / default
+    const variants = parseElicitationFields({
+      sessionId: 's-multi-variants',
+      mode: 'form',
+      message: '多选变体',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          tags: {
+            type: 'array',
+            title: '标签',
+            minItems: 1,
+            maxItems: 2,
+            default: ['ts'],
+            items: {
+              type: 'string',
+              enum: ['ts', 'rust', 'go'],
+              enumNames: ['TypeScript', 'Rust', 'Go'],
+            },
+          },
+          modes: {
+            type: 'array',
+            title: '模式',
+            items: {
+              oneOf: [
+                { const: 1, title: '快速' },
+                { const: 2, title: '稳健' },
+              ],
+            },
+          },
+        },
+      },
+    } as never)
+
+    expect(variants).toHaveLength(2)
+    expect(variants[0]).toMatchObject({
+      key: 'tags',
+      type: 'multiselect',
+      minItems: 1,
+      maxItems: 2,
+      defaultValue: ['ts'],
+      options: [
+        { value: 'ts', label: 'TypeScript' },
+        { value: 'rust', label: 'Rust' },
+        { value: 'go', label: 'Go' },
+      ],
+    })
+    expect(variants[1]).toMatchObject({
+      key: 'modes',
+      type: 'multiselect',
+      options: [
+        { value: '1', label: '快速' },
+        { value: '2', label: '稳健' },
+      ],
+    })
+  })
+
+  it('handles multiselect helpers (defaults, answered check, validation, normalization)', async () => {
+    const {
+      QUESTION_OTHER_OPTION_VALUE,
+      getQuestionOtherTextDraftKey,
+      buildDefaultQuestionValues,
+      isQuestionFieldAnswered,
+      findMissingOtherFieldIndex,
+      findInvalidMultiselectFieldIndex,
+      normalizeQuestionValuesForSubmit,
+    } = await loadDesktopPanel()
+
+    const q = makeQuestion({
+      questionId: 'q-multi-helpers',
+      fields: [
+        {
+          key: 'next',
+          label: '下一步',
+          type: 'multiselect',
+          options: [
+            { value: 'a', label: 'A' },
+            { value: 'b', label: 'B' },
+          ],
+          allowOther: true,
+          otherKey: 'next_custom',
+        },
+        {
+          key: 'tags',
+          label: '标签',
+          type: 'multiselect',
+          minItems: 2,
+          options: [
+            { value: 't1', label: 'T1' },
+            { value: 't2', label: 'T2' },
+            { value: 't3', label: 'T3' },
+          ],
+          allowOther: true,
+          defaultValue: ['t1', 'custom-tag'],
+        },
+      ],
+    })
+
+    const defaults = buildDefaultQuestionValues(q)
+    expect(defaults).toEqual({
+      next: [],
+      tags: ['t1', QUESTION_OTHER_OPTION_VALUE],
+      [getQuestionOtherTextDraftKey('tags')]: 'custom-tag',
+    })
+
+    // 空多选未满足至少 1 项，且校验索引指向第 0 题
+    expect(isQuestionFieldAnswered(q.fields[0], [], defaults)).toBe(false)
+    expect(findInvalidMultiselectFieldIndex(q.fields, { next: [], tags: ['t1', 't2'] })).toBe(-1)
+    expect(
+      findInvalidMultiselectFieldIndex(
+        [{ ...q.fields[0], required: true }, q.fields[1]],
+        { next: [], tags: ['t1', 't2'] }
+      )
+    ).toBe(0)
+    // minItems: 2 时仅选 1 项视为无效/未完成
+    expect(isQuestionFieldAnswered(q.fields[1], ['t1'], {})).toBe(false)
+    expect(findInvalidMultiselectFieldIndex(q.fields, { next: ['a'], tags: ['t1'] })).toBe(1)
+
+    // 勾选 Other 但文本为空
+    const missingOther: Record<string, AgentQuestionValue> = {
+      next: ['a', QUESTION_OTHER_OPTION_VALUE],
+      [getQuestionOtherTextDraftKey('next')]: '   ',
+      tags: ['t1', 't2'],
+    }
+    expect(isQuestionFieldAnswered(q.fields[0], missingOther.next, missingOther)).toBe(false)
+    expect(findMissingOtherFieldIndex(q.fields, missingOther)).toBe(0)
+
+    // 预设 + Other（有 otherKey 与无 otherKey）并保留点击顺序
+    expect(
+      normalizeQuestionValuesForSubmit(q.fields, {
+        next: ['b', 'a', QUESTION_OTHER_OPTION_VALUE],
+        [getQuestionOtherTextDraftKey('next')]: '  自定义项  ',
+        tags: ['t3', QUESTION_OTHER_OPTION_VALUE],
+        [getQuestionOtherTextDraftKey('tags')]: '  新标签  ',
+      })
+    ).toEqual({
+      next: ['b', 'a'],
+      next_custom: '自定义项',
+      tags: ['t3', '新标签'],
+    })
+
+    // 仅选 Other 且非 required + 有 otherKey：删除空数组字段，仅发送 otherKey（匹配 OpenCode SE()）
+    expect(
+      normalizeQuestionValuesForSubmit(q.fields, {
+        next: [QUESTION_OTHER_OPTION_VALUE],
+        [getQuestionOtherTextDraftKey('next')]: '仅自定义',
+        next_custom: '旧值',
+        tags: ['t1', 't2'],
+      })
+    ).toEqual({
+      next_custom: '仅自定义',
+      tags: ['t1', 't2'],
+    })
+
+    // 未勾选 Other 时清除残留 otherKey
+    expect(
+      normalizeQuestionValuesForSubmit(q.fields, {
+        next: ['a'],
+        next_custom: '不应发送',
+        tags: ['t1', 't2'],
+      })
+    ).toEqual({
+      next: ['a'],
+      tags: ['t1', 't2'],
+    })
+  })
+
+  it('renders multiselect checkboxes with descriptions and sibling Other input on desktop and mobile', async () => {
+    const {
+      AgentQuestionPanel,
+      QUESTION_OTHER_OPTION_VALUE,
+      getQuestionOtherTextDraftKey,
+    } = await loadDesktopPanel()
+    const { QuestionCard } = await loadMobileCards()
+
+    const q = makeQuestion({
+      questionId: 'q-multi-ui',
+      message: '下一步',
+      fields: [
+        {
+          key: 'next',
+          header: '下一步',
+          label: '接下来先做哪些？',
+          type: 'multiselect',
+          options: [
+            { value: 'commit', label: '分阶段提交（推荐）', description: '拆成五次提交' },
+            { value: 'docs', label: '更新 §18 文档状态', description: '改为已实施' },
+          ],
+          allowOther: true,
+          otherKey: 'next_custom',
+          otherPlaceholder: 'Add your own answer',
+        },
+      ],
+    })
+
+    // 桌面端：未选中任何项时不渲染普通文本输入框或 Other 输入框
+    const desktopEmpty = renderToStaticMarkup(
+      React.createElement(AgentQuestionPanel, {
+        questions: [q],
+        drafts: {},
+        onChangeField: () => undefined,
+        onRespond: () => undefined,
+      })
+    )
+    expect(desktopEmpty).toContain('role="group"')
+    expect(desktopEmpty).toContain('data-question-multiselect="true"')
+    expect(desktopEmpty).toContain('role="checkbox"')
+    expect(desktopEmpty).toContain('aria-checked="false"')
+    expect(desktopEmpty).toContain('多选')
+    expect(desktopEmpty).toContain('分阶段提交（推荐）')
+    expect(desktopEmpty).toContain('拆成五次提交')
+    expect(desktopEmpty).toContain('更新 §18 文档状态')
+    expect(desktopEmpty).toContain('data-question-other-option="true"')
+    expect(desktopEmpty).not.toContain('<input')
+
+    // 桌面端：选中预设项 + Other 时渲染已选计数与位于 <button> 外的输入框
+    const desktopSelected = renderToStaticMarkup(
+      React.createElement(AgentQuestionPanel, {
+        questions: [q],
+        drafts: {
+          'q-multi-ui': {
+            next: ['commit', QUESTION_OTHER_OPTION_VALUE],
+            [getQuestionOtherTextDraftKey('next')]: '补单测',
+          },
+        },
+        onChangeField: () => undefined,
+        onRespond: () => undefined,
+      })
+    )
+    expect(desktopSelected).toContain('已选 2 项')
+    expect(desktopSelected).toContain('data-question-other-input="next"')
+    expect(desktopSelected).toContain('补单测')
+    expect(desktopSelected).not.toMatch(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?<input\b/)
+
+    // 移动端：渲染 .m-option-check、checkbox 与独立 Other 输入框
+    const mobileSelected = renderToStaticMarkup(
+      React.createElement(QuestionCard, {
+        question: q,
+        draftValues: {
+          next: ['docs', QUESTION_OTHER_OPTION_VALUE],
+          [getQuestionOtherTextDraftKey('next')]: '移动端补充',
+        },
+        onRespond: async () => undefined,
+      })
+    )
+    expect(mobileSelected).toContain('role="group"')
+    expect(mobileSelected).toContain('data-question-multiselect="true"')
+    expect(mobileSelected).toContain('role="checkbox"')
+    expect(mobileSelected).toContain('m-option-check')
+    expect(mobileSelected).toContain('已选 2 项')
+    expect(mobileSelected).toContain('data-question-other-input="next"')
+    expect(mobileSelected).toContain('移动端补充')
+    expect(mobileSelected).not.toMatch(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?<input\b/)
+  })
+
+  it('normalizes OpenCode-style ACP multiselect elicitation response end-to-end', async () => {
+    const { QUESTION_OTHER_OPTION_VALUE, getQuestionOtherTextDraftKey } = await loadDesktopPanel()
+    let elicitationAnswer: unknown = null
+    let capturedFields: AgentQuestionField[] = []
+
+    const adapter = new AcpRuntimeAdapter({
+      id: 'acp-multi-test',
+      config: { enabled: true, protocol: 'acp', label: 'OpenCode', command: 'mock-acp' },
+      questionBridge: async (req) => {
+        capturedFields = req.fields
+        return {
+          action: 'accept',
+          content: {
+            next: ['分阶段提交（推荐）', '更新 §18 文档状态', QUESTION_OTHER_OPTION_VALUE],
+            [getQuestionOtherTextDraftKey('next')]: '  先补单测  ',
+          },
+        }
+      },
+      connectionFactory: async (_id, _cfg, handlers) => ({
+        pid: 8899,
+        async request<T = unknown>(method: string): Promise<T> {
+          if (method === 'initialize') return { protocolVersion: 1 } as T
+          if (method === 'session/new') return { sessionId: 'acp-s-multi' } as T
+          if (method === 'session/prompt') {
+            elicitationAnswer = await handlers.onElicitationRequest?.({
+              sessionId: 'acp-s-multi',
+              mode: 'form',
+              message: '下一步',
+              requestedSchema: {
+                type: 'object',
+                properties: {
+                  next: {
+                    type: 'array',
+                    title: '接下来先做哪些？',
+                    items: {
+                      anyOf: [
+                        { const: '分阶段提交（推荐）', title: '分阶段提交（推荐）' },
+                        { const: '更新 §18 文档状态', title: '更新 §18 文档状态' },
+                      ],
+                    },
+                  },
+                  next_custom: {
+                    type: 'string',
+                    title: '接下来先做哪些？ (other)',
+                    description: 'Add your own answer',
+                  },
+                },
+              },
+            } as never)
+            return { stopReason: 'end_turn' } as T
+          }
+          return {} as T
+        },
+        async notify() {},
+        close() {},
+      }),
+    })
+
+    try {
+      await adapter.sendTurn(
+        {
+          sessionId: 'ses-acp-multi',
+          runId: 'run-acp-multi',
+          prompt: '继续',
+        },
+        () => undefined,
+        new AbortController().signal
+      )
+      expect(capturedFields).toHaveLength(1)
+      expect(capturedFields[0]).toMatchObject({
+        key: 'next',
+        type: 'multiselect',
+        allowOther: true,
+        otherKey: 'next_custom',
+      })
+      expect(elicitationAnswer).toEqual({
+        action: 'accept',
+        content: {
+          next: ['分阶段提交（推荐）', '更新 §18 文档状态'],
+          next_custom: '先补单测',
+        },
+      })
+    } finally {
+      adapter.dispose()
+    }
+  })
+
+  it('supports Codex requestUserInput multiple flag with isOther custom answer', async () => {
+    const { QUESTION_OTHER_OPTION_VALUE, getQuestionOtherTextDraftKey } = await loadDesktopPanel()
+    let capturedFields: AgentQuestionField[] = []
+    let capturedAnswer: unknown = null
+
+    const adapter = new CodexRuntimeAdapter({
+      id: 'codex-multi-test',
+      config: { enabled: true, protocol: 'acp', label: 'Codex', command: 'mock-codex' },
+      questionBridge: async (req) => {
+        capturedFields = req.fields
+        return {
+          action: 'accept',
+          content: {
+            q_steps: ['a', 'b', QUESTION_OTHER_OPTION_VALUE],
+            [getQuestionOtherTextDraftKey('q_steps')]: '  custom  ',
+          },
+        }
+      },
+      connectionFactory: async (_id, _cfg, handlers) => ({
+        pid: 7788,
+        async request<T = unknown>(method: string): Promise<T> {
+          if (method === 'initialize') return { userAgent: 'codex-mock' } as T
+          if (method === 'model/list') return { data: [] } as T
+          if (method === 'thread/start') return { thread: { id: 'thr-multi-1' } } as T
+          if (method === 'turn/start') {
+            queueMicrotask(() => {
+              void (async () => {
+                capturedAnswer = await handlers.onRequest(
+                  'item/tool/requestUserInput',
+                  {
+                    threadId: 'thr-multi-1',
+                    questions: [
+                      {
+                        id: 'q_steps',
+                        header: '步骤',
+                        question: '要执行哪些步骤？',
+                        multiple: true,
+                        isOther: true,
+                        options: [
+                          { label: 'a', description: '步骤 A' },
+                          { label: 'b', description: '步骤 B' },
+                        ],
+                      },
+                    ],
+                  },
+                  1
+                )
+                handlers.onNotification('turn/completed', {
+                  threadId: 'thr-multi-1',
+                  turn: { id: 'turn-multi-1', status: 'completed' },
+                })
+              })()
+            })
+            return { turn: { id: 'turn-multi-1' } } as T
+          }
+          return {} as T
+        },
+        notify: () => undefined,
+        close: () => undefined,
+      }),
+    })
+
+    try {
+      await adapter.sendTurn(
+        {
+          sessionId: 'ses-codex-multi',
+          runId: 'run-codex-multi',
+          prompt: '开始',
+        },
+        () => undefined,
+        new AbortController().signal
+      )
+      expect(capturedFields).toHaveLength(1)
+      expect(capturedFields[0]).toMatchObject({
+        key: 'q_steps',
+        type: 'multiselect',
+        allowOther: true,
+      })
+      expect(capturedAnswer).toEqual({
+        answers: {
+          q_steps: { answers: ['a', 'b', 'custom'] },
         },
       })
     } finally {

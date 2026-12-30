@@ -798,6 +798,8 @@ export interface AgentApprovalRequest {
   createdAt: number
 }
 
+export type AgentQuestionValue = string | number | boolean | string[]
+
 export interface AgentQuestionOption {
   value: string
   label: string
@@ -810,17 +812,21 @@ export interface AgentQuestionField {
   header?: string
   label: string
   description?: string
-  type: 'string' | 'number' | 'boolean' | 'select'
+  type: 'string' | 'number' | 'boolean' | 'select' | 'multiselect'
   required?: boolean
-  defaultValue?: string | number | boolean
+  defaultValue?: AgentQuestionValue
   options?: AgentQuestionOption[]
-  /** 是否在单选选项末尾提供「其他」自定义输入选项 */
+  /** 多选允许的最少选择项数 */
+  minItems?: number
+  /** 多选允许的最多选择项数 */
+  maxItems?: number
+  /** 是否在单选或多选选项末尾提供「其他」自定义输入选项 */
   allowOther?: boolean
   /** 「其他」选项展示文案（未指定时由 UI 按语言回退为「其他」/「Other」） */
   otherLabel?: string
   /** 「其他」自定义输入框占位提示 */
   otherPlaceholder?: string
-  /** 当底层协议将「其他」拆分为独立属性字段时记录其 key（如 ACP `*_other`） */
+  /** 当底层协议将「其他」拆分为独立属性字段时记录其 key（如 ACP `*_other` / `*_custom`） */
   otherKey?: string
   /** 当原枚举选项已包含「other/其他」并折叠进内置「其他」选项时记录其原值 */
   otherOptionValue?: string
@@ -834,9 +840,51 @@ export function getQuestionOtherTextDraftKey(fieldKey: string): string {
 
 export function buildDefaultQuestionValues(
   question: Pick<AgentQuestionRequest, 'fields'>
-): Record<string, string | number | boolean> {
-  const init: Record<string, string | number | boolean> = {}
+): Record<string, AgentQuestionValue> {
+  const init: Record<string, AgentQuestionValue> = {}
   for (const f of question.fields) {
+    if (f.type === 'multiselect') {
+      const optionValues = new Set((f.options ?? []).map((opt) => opt.value))
+      if (Array.isArray(f.defaultValue)) {
+        const cleaned = Array.from(
+          new Set(
+            f.defaultValue
+              .filter((v): v is string => typeof v === 'string')
+              .map((v) => v.trim())
+              .filter((v) => v.length > 0)
+          )
+        )
+        if (f.allowOther) {
+          const matched: string[] = []
+          let customStr = ''
+          for (const v of cleaned) {
+            if (optionValues.has(v)) {
+              matched.push(v)
+            } else if (!customStr) {
+              customStr = v
+            }
+          }
+          if (customStr.length > 0) {
+            matched.push(QUESTION_OTHER_OPTION_VALUE)
+            init[getQuestionOtherTextDraftKey(f.key)] = customStr
+          }
+          init[f.key] = matched
+        } else {
+          init[f.key] = cleaned
+        }
+      } else if (typeof f.defaultValue === 'string' && f.defaultValue.trim().length > 0) {
+        const defStr = f.defaultValue.trim()
+        if (f.allowOther && !optionValues.has(defStr)) {
+          init[f.key] = [QUESTION_OTHER_OPTION_VALUE]
+          init[getQuestionOtherTextDraftKey(f.key)] = defStr
+        } else {
+          init[f.key] = [defStr]
+        }
+      } else {
+        init[f.key] = []
+      }
+      continue
+    }
     if (f.defaultValue !== undefined) {
       if (f.type === 'select' && f.allowOther) {
         const defStr = String(f.defaultValue)
@@ -868,8 +916,8 @@ export function buildDefaultQuestionValues(
 
 export function isQuestionFieldAnswered(
   field: AgentQuestionField,
-  value: string | number | boolean | undefined,
-  allValues?: Record<string, string | number | boolean>
+  value: AgentQuestionValue | undefined,
+  allValues?: Record<string, AgentQuestionValue>
 ): boolean {
   if (field.type === 'boolean') return typeof value === 'boolean'
   if (field.type === 'number') {
@@ -879,6 +927,23 @@ export function isQuestionFieldAnswered(
       return trimmed.length > 0 && Number.isFinite(Number(trimmed))
     }
     return false
+  }
+  if (field.type === 'multiselect') {
+    if (!Array.isArray(value)) return false
+    const otherChecked = Boolean(field.allowOther && value.includes(QUESTION_OTHER_OPTION_VALUE))
+    const otherText = otherChecked
+      ? String(allValues?.[getQuestionOtherTextDraftKey(field.key)] ?? '').trim()
+      : ''
+    if (otherChecked && otherText.length === 0) return false
+    const presetCount = new Set(
+      value.filter(
+        (v): v is string =>
+          typeof v === 'string' && v.length > 0 && v !== QUESTION_OTHER_OPTION_VALUE
+      )
+    ).size
+    const totalCount = presetCount + (otherChecked && otherText.length > 0 ? 1 : 0)
+    const minRequired = typeof field.minItems === 'number' && field.minItems > 0 ? field.minItems : 1
+    return totalCount >= minRequired
   }
   if (field.type === 'select') {
     if (typeof value !== 'string' || value.length === 0) return false
@@ -893,15 +958,18 @@ export function isQuestionFieldAnswered(
 
 export function findMissingOtherFieldIndex(
   fields: readonly AgentQuestionField[],
-  values: Record<string, string | number | boolean>
+  values: Record<string, AgentQuestionValue>
 ): number {
   for (let i = 0; i < fields.length; i += 1) {
     const field = fields[i]
-    if (
-      field.type === 'select' &&
-      field.allowOther &&
-      values[field.key] === QUESTION_OTHER_OPTION_VALUE
-    ) {
+    const rawVal = values[field.key]
+    const isOtherSelected =
+      (field.type === 'select' && field.allowOther && rawVal === QUESTION_OTHER_OPTION_VALUE) ||
+      (field.type === 'multiselect' &&
+        field.allowOther &&
+        Array.isArray(rawVal) &&
+        rawVal.includes(QUESTION_OTHER_OPTION_VALUE))
+    if (isOtherSelected) {
       const rawOther = values[getQuestionOtherTextDraftKey(field.key)]
       if (typeof rawOther !== 'string' || rawOther.trim().length === 0) {
         return i
@@ -911,15 +979,95 @@ export function findMissingOtherFieldIndex(
   return -1
 }
 
+export function findInvalidMultiselectFieldIndex(
+  fields: readonly AgentQuestionField[],
+  values: Record<string, AgentQuestionValue>
+): number {
+  for (let i = 0; i < fields.length; i += 1) {
+    const field = fields[i]
+    if (field.type !== 'multiselect') continue
+    const minRequired =
+      typeof field.minItems === 'number' && field.minItems > 0
+        ? field.minItems
+        : field.required
+          ? 1
+          : 0
+    if (minRequired === 0) continue
+    const rawVal = values[field.key]
+    const rawArr = Array.isArray(rawVal) ? rawVal : []
+    const otherChecked = Boolean(field.allowOther && rawArr.includes(QUESTION_OTHER_OPTION_VALUE))
+    const otherText = otherChecked
+      ? String(values[getQuestionOtherTextDraftKey(field.key)] ?? '').trim()
+      : ''
+    const presetCount = new Set(
+      rawArr.filter(
+        (v): v is string =>
+          typeof v === 'string' && v.length > 0 && v !== QUESTION_OTHER_OPTION_VALUE
+      )
+    ).size
+    const totalCount = presetCount + (otherChecked && otherText.length > 0 ? 1 : 0)
+    if (totalCount < minRequired) {
+      return i
+    }
+  }
+  return -1
+}
+
 export function normalizeQuestionValuesForSubmit(
   fields: readonly AgentQuestionField[],
-  values: Record<string, string | number | boolean>
-): Record<string, string | number | boolean> {
-  const normalized: Record<string, string | number | boolean> = { ...values }
+  values: Record<string, AgentQuestionValue>
+): Record<string, AgentQuestionValue> {
+  const normalized: Record<string, AgentQuestionValue> = { ...values }
   for (const field of fields) {
     const otherDraftKey = getQuestionOtherTextDraftKey(field.key)
     const rawOtherText = normalized[otherDraftKey]
     delete normalized[otherDraftKey]
+
+    if (field.type === 'multiselect') {
+      const rawVal = normalized[field.key]
+      const rawArr = Array.isArray(rawVal)
+        ? rawVal.filter((v): v is string => typeof v === 'string' && v.length > 0)
+        : typeof rawVal === 'string' && rawVal.length > 0
+          ? [rawVal]
+          : []
+      const hasOther = Boolean(field.allowOther && rawArr.includes(QUESTION_OTHER_OPTION_VALUE))
+      const selectedPreset = Array.from(
+        new Set(rawArr.filter((v) => v !== QUESTION_OTHER_OPTION_VALUE))
+      )
+      const customText = typeof rawOtherText === 'string' ? rawOtherText.trim() : ''
+
+      if (field.allowOther) {
+        if (field.otherKey) {
+          if (hasOther && customText.length > 0) {
+            normalized[field.otherKey] = customText
+            if (
+              field.otherOptionValue !== undefined &&
+              !selectedPreset.includes(field.otherOptionValue)
+            ) {
+              selectedPreset.push(field.otherOptionValue)
+            }
+            if (selectedPreset.length > 0) {
+              normalized[field.key] = selectedPreset
+            } else if (field.required) {
+              normalized[field.key] = []
+            } else {
+              delete normalized[field.key]
+            }
+          } else {
+            delete normalized[field.otherKey]
+            normalized[field.key] = selectedPreset
+          }
+        } else {
+          normalized[field.key] =
+            hasOther && customText.length > 0
+              ? Array.from(new Set([...selectedPreset, customText]))
+              : selectedPreset
+        }
+      } else {
+        normalized[field.key] = selectedPreset
+      }
+      continue
+    }
 
     if (field.type === 'select' && field.allowOther) {
       const selected = normalized[field.key]
@@ -979,7 +1127,7 @@ export interface AgentQuestionRequest {
 
 export interface AgentQuestionResponse {
   action: 'accept' | 'decline' | 'cancel'
-  content?: Record<string, string | number | boolean>
+  content?: Record<string, AgentQuestionValue>
 }
 
 export type ToolCallKind =
