@@ -1,5 +1,9 @@
 import type { AppearanceConfig, ThemeTokens } from '@superagent/shared'
-import { APPEARANCE_FONT_SIZE_MAX, APPEARANCE_FONT_SIZE_MIN } from '@superagent/shared'
+import {
+  APPEARANCE_FONT_SIZE_MAX,
+  APPEARANCE_FONT_SIZE_MIN,
+  ICON_COLOR_CSS,
+} from '@superagent/shared'
 
 type ThemeListener = (tokens: ThemeTokens) => void
 
@@ -21,6 +25,23 @@ export interface ApplyThemeOptions {
 
 const listeners = new Set<ThemeListener>()
 let lastKey: string | null = null
+
+const ICON_COLOR_STYLE_ID = 'desk-icon-colors'
+
+/**
+ * 注入图标语义配色（单一真源是 shared 的 `ICON_COLOR_CSS`）。
+ *
+ * 幂等：所有壳层窗口共用同一份规则，重复调用不会重复插入；
+ * 规则只依赖主题 token，因此切换主题时无需重新注入。
+ */
+export function ensureIconColorStyle(): void {
+  if (typeof document === 'undefined') return
+  if (document.getElementById(ICON_COLOR_STYLE_ID)) return
+  const style = document.createElement('style')
+  style.id = ICON_COLOR_STYLE_ID
+  style.textContent = ICON_COLOR_CSS
+  document.head.appendChild(style)
+}
 
 function getStartViewTransition(): StartViewTransition | null {
   const doc = document as Document & { startViewTransition?: StartViewTransition }
@@ -53,6 +74,9 @@ function applyTokens(tokens: ThemeTokens): void {
 }
 
 export function applyThemeToDocument(tokens: ThemeTokens, opts: ApplyThemeOptions = {}): void {
+  // 图标配色与主题无关，只需保证首帧前注入一次。
+  ensureIconColorStyle()
+
   // 宿主会将每次主题变更回显给发送方；跳过重复值，确保预设切换只播放一次动画。
   const key = JSON.stringify(tokens)
   if (key === lastKey) return

@@ -118,18 +118,29 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
         ? l('壁纸层', 'Wallpaper')
         : l('独立窗', 'Standalone')
 
-  const brand = (
-    <>
-      <span
-        className="w-3.5 h-3.5 rounded-[var(--desk-radius-xs)] shrink-0"
-        style={{
-          // 扁平品牌标识：纯强调色方块，不使用渐变与内高光。
-          background: 'var(--desk-accent)',
-        }}
-      />
-      <span className="font-bold tracking-tight">superagent</span>
-    </>
-  )
+/**
+ * 应用图标图案：甲骨文「川」字，路径与 `assets/chuan-oracle.svg` / `.ico` 完全一致。
+ *
+ * 底色与字形色走主题 token：浅色主题下即「石墨底 + 反白字」，与应用图标观感一致；
+ * 深色主题下自动反转为「浅底 + 深字」，不写死任何色值。
+ */
+const APP_GLYPH_PATH =
+  'M451.08 817.9C466.93 757.84 477.9 690.98 482.18 632.77C488.54 546.32 479.72 471.37 472.67 387.39C467.28 323.14 483.18 295.72 518.16 215.64C529.17 190.42 538.01 181.02 546.94 184.88C559.78 190.44 559.39 209.06 553.53 224C523.13 301.39 509.98 324.15 514.47 386.17C520.36 467.58 528.69 548.77 522.79 629.82C517.99 695.59 507.79 751.87 487.43 824.48C480.07 850.71 457.7 904.48 445.54 900.95C431.97 897.01 445.92 837.43 451.08 817.9ZM323.45 803.9C351.36 682 299.81 562.62 296.66 453.01C295.71 408.3 296.37 367.25 309.19 319.46C317.65 287.92 339.94 265.82 354.23 273.96C365.51 280.4 361.29 308.74 355.27 330.23C343.99 370.43 339.01 415.12 339.84 451.67C342.32 560.16 394.83 685.4 365.35 812.67C360.22 834.82 346.08 897.56 323.98 891.44C306.74 886.66 318.62 825 323.45 803.9ZM651.83 868.04C636.72 863.11 648.24 799.82 654.6 775.01C684.5 658.35 687.31 563.26 658.26 459.81C631.52 364.57 656.3 279.48 679.78 186.16C686.43 159.72 696.94 117.22 712.4 123.49C727.42 129.59 732.18 166.78 722.92 205.32C702.01 292.36 678.1 363.05 705.59 463.31C732.58 561.72 729.02 659.84 698.28 789.52C691.26 819.11 671.26 874.37 651.83 868.04ZM560.82 670.2C562.8 645.85 570.41 580.53 590.3 581.23C610.03 581.93 612.88 645.59 609.97 671.17C605.47 710.62 594.08 776.09 578.53 775.3C552.14 773.95 559.23 689.87 560.82 670.2ZM380.43 495.2C380.49 469.4 387.68 439.78 408.89 439.82C432.97 439.86 437.88 474.32 437.85 493.3C437.82 516.83 429.89 551.42 407.6 551.19C391.57 551.02 380.38 512.58 380.43 495.2ZM577.13 341.28C576.63 315.86 582.09 272.94 592.04 272.7C608.27 272.32 616.52 313.84 618.74 337.37C621.44 366.06 620.05 423.66 608.91 423.87C590.36 424.22 577.65 367.04 577.13 341.28Z'
+
+const brand = (
+  <>
+    <span
+      aria-hidden="true"
+      className="w-4 h-4 rounded-[var(--desk-radius-xs)] shrink-0 inline-flex items-center justify-center overflow-hidden"
+      style={{ background: 'var(--desk-accent)' }}
+    >
+      <svg viewBox="0 0 1024 1024" className="w-full h-full" focusable="false">
+        <path fill="var(--desk-text-on-accent)" d={APP_GLYPH_PATH} />
+      </svg>
+    </span>
+    <span className="font-bold tracking-tight">superagent</span>
+  </>
+)
 
   if (variant === 'minimal') {
     return (
@@ -164,7 +175,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
             className="desk-menu-item desk-pressable"
             title={l('Spotlight 搜索 (Alt + Space)', 'Spotlight Search (Alt + Space)')}
           >
-            <Search size={13} style={{ color: 'var(--desk-accent)' }} />
+            <Search size={13} />
             <span>{l('搜索', 'Search')}</span>
           </button>
         </div>
@@ -208,7 +219,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           className="desk-menu-item desk-pressable"
           title={l('Spotlight 搜索 (Alt + Space) · Ctrl+Enter 与智体对话', 'Spotlight Search (Alt + Space) · Ctrl+Enter to chat with Agent')}
         >
-          <Search size={13} style={{ color: 'var(--desk-accent)' }} />
+          <Search size={13} />
           <span>{l('搜索', 'Search')}</span>
           <kbd className="desk-kbd hidden lg:inline">Alt+Space</kbd>
         </button>
@@ -262,7 +273,8 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
           style={{ color: brokenCount > 0 ? 'var(--desk-danger)' : undefined }}
           title={l('查看沙箱进程监控与插件健康度', 'View sandbox process monitor and plugin health')}
         >
-          <ShieldCheck size={13} />
+          {/* 熔断时图标与文案一起转 danger，覆盖 shared 的默认 success 配色。 */}
+          <ShieldCheck size={13} style={brokenCount > 0 ? { color: 'var(--desk-danger)' } : undefined} />
           <span>
             {brokenCount > 0
               ? l('{count} 熔断', '{count} tripped', { count: brokenCount })

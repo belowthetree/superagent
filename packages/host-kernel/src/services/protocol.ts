@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
+  ICON_COLOR_CSS,
   THEME_COMPAT_ALIASES,
   THEME_PRESETS,
   THEME_STATIC_TOKENS,
@@ -115,6 +116,8 @@ export function buildPluginIndexHtml(pluginId: string): string {
   <title>${pluginId}</title>
   <style>
 ${buildThemeRootCss()}
+    /* 图标语义配色（shared 的 ICON_COLOR_CSS）：沙箱内 lucide 图标与宿主保持同一套配色。 */
+${ICON_COLOR_CSS.split('\n').map((line) => `    ${line}`).join('\n')}
     * { box-sizing: border-box; }
     html, body, #root {
       margin: 0;
