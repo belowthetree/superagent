@@ -1243,10 +1243,20 @@ export class EdgeDockManagerService extends Service {
   syncFullscreenSuppression(): void {
     if (this.disposed || this.entries.size === 0) return
     const primary = this.resolvePrimaryDisplay()
+    const displays = this.ownerCtx.hostDeps.listDisplays?.() ?? []
     const osb = this.ownerCtx.get('osBridge')
-    const suppressed = osb?.isDisplayCoveredByFullscreenWindow(primary.boundsPx) ?? false
+    const suppressedByDisplay = new Map<string, boolean>()
+    const isDisplaySuppressed = (displayId: string): boolean => {
+      const cached = suppressedByDisplay.get(displayId)
+      if (cached !== undefined) return cached
+      const display = displays.find((d) => d.id === displayId) ?? primary
+      const value = osb?.isDisplayCoveredByFullscreenWindow(display.boundsPx) ?? false
+      suppressedByDisplay.set(displayId, value)
+      return value
+    }
     let changed = false
     for (const entry of this.entries.values()) {
+      const suppressed = isDisplaySuppressed(entry.displayId)
       if (entry.suppressedByFullscreen === suppressed) continue
       entry.suppressedByFullscreen = suppressed
       changed = true
@@ -1442,6 +1452,43 @@ export class EdgeDockManagerService extends Service {
       }
     }
     return out
+  }
+
+  findRetainedPluginIdByWindow(win: Electron.BrowserWindow | null | undefined): string | null {
+    if (!win || win.isDestroyed()) return null
+    for (const entry of this.entries.values()) {
+      if (entry.window !== win || entry.suppressedByFullscreen) continue
+      const retained = entry.pinned || entry.presentMode === 'persistent'
+      if (retained && (entry.phase === 'pinned' || entry.phase === 'open')) {
+        return entry.pluginId
+      }
+    }
+    return null
+  }
+
+  focusRetainedEntry(pluginId: string, opts?: { skipWebContentsFocus?: boolean }): boolean {
+    const entry = this.entries.get(pluginId)
+    if (
+      !entry ||
+      entry.suppressedByFullscreen ||
+      this.isPanicActive() ||
+      !(entry.phase === 'pinned' || entry.phase === 'open') ||
+      !entry.window ||
+      entry.window.isDestroyed()
+    ) {
+      return false
+    }
+    entry.window.show?.()
+    entry.window.focus?.()
+    if (process.platform === 'win32') {
+      const osb = this.ownerCtx.get('osBridge')
+      const hwnd = osb?.getWindowHandleString(entry.window)
+      if (hwnd) osb?.focusWindow(hwnd)
+    }
+    if (!opts?.skipWebContentsFocus && !entry.window.webContents?.isDestroyed?.()) {
+      entry.window.webContents?.focus?.()
+    }
+    return true
   }
 
   suspendForPanic(): void {

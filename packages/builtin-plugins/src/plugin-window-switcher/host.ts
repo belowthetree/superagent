@@ -32,10 +32,15 @@ export class WindowSwitcherService extends Service implements WindowSwitcherServ
         return ctx.osBridge.focusWindow(hwnd)
       },
       closeWindow: (hwnd) => ctx.osBridge.closeWindow(hwnd),
-      setOverlayVisible: (visible, mode) =>
+      setOverlayVisible: (visible, mode, opts) => {
+        if (!visible && ctx.hostDeps.getActiveOverlayView && ctx.hostDeps.getActiveOverlayView() !== 'switcher') {
+          return
+        }
         ctx.hostDeps.toggleOverlayView?.(visible ? 'switcher' : null, undefined, {
           focus: mode !== 'alt-hold',
-        }),
+          ...(opts?.restoreFocus !== undefined ? { restoreFocus: opts.restoreFocus } : {}),
+        })
+      },
       emitState: (state) => ctx.gateway.broadcast('switcher:state', state),
       resetHookSession: () => ctx.osBridge.resetAltTabHookSession(),
       columns: 4,
@@ -116,8 +121,8 @@ export class WindowSwitcherService extends Service implements WindowSwitcherServ
     return this.state.controller.closeWindow(hwnd)
   }
 
-  cancel(): void {
-    this.state.controller.cancel()
+  cancel(opts?: { restoreFocus?: boolean }): void {
+    this.state.controller.cancel(opts)
   }
 
   getState(): WindowSwitcherState {

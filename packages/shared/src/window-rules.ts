@@ -13,9 +13,9 @@ export interface WindowRule {
   /** 匹配条件；按 id 增量覆写或禁用已有规则时可省略 */
   match?: WindowRuleMatch
   /**
-   * 同显示器同进程（PID）主从窗口组：
-   * 仅选举 1 个主锚点窗口（Leader）进入牌堆卡片或平铺树叶子，
-   * 同进程其余窗口作为附属浮窗（Follower）保留原始尺寸并跟随主窗显隐与叠栈。
+   * 同进程（PID）主从窗口组：
+   * 仅选举 1 个主锚点窗口（Leader）参与牌堆卡片或平铺树布局，
+   * 同进程其余从窗口（Follower）永远不参与卡片与平铺相关逻辑，保持 Windows 默认窗口行为。
    */
   groupByProcess?: boolean
   /** 处于 agent-deck 的 home / router-viewer 对话态时，抑制该应用后台自发切焦点抢走屏幕 */

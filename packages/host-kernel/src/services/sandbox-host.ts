@@ -1718,4 +1718,32 @@ export class SandboxHostService extends Service {
       enabled: true,
     })
   }
+
+  getFocusedTier2PluginForDisplay(displayId: string, primaryDisplayId: string): string | null {
+    for (const [pluginId, entry] of this.plugins) {
+      if (entry.state.manifest.edgeDock) continue
+      const t2 = entry.tier2
+      if (!t2 || !t2.visible || !t2.view) continue
+      const entryDisplayId = t2.displayId ?? primaryDisplayId
+      if (entryDisplayId !== displayId) continue
+      const wc = t2.view.webContents
+      if (!wc.isDestroyed() && wc.isFocused()) {
+        return pluginId
+      }
+    }
+    return null
+  }
+
+  isTier2PluginWebContentsFocused(pluginId: string): boolean {
+    const wc = this.plugins.get(pluginId)?.tier2?.view?.webContents
+    return Boolean(wc && !wc.isDestroyed() && wc.isFocused())
+  }
+
+  focusTier2PluginWebContents(pluginId: string): boolean {
+    const t2 = this.plugins.get(pluginId)?.tier2
+    const wc = t2?.view?.webContents
+    if (!t2 || !t2.visible || !wc || wc.isDestroyed()) return false
+    wc.focus()
+    return true
+  }
 }

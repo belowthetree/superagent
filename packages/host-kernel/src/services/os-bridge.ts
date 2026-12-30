@@ -90,9 +90,11 @@ import {
   WM_USER_APPBAR,
   WS_CAPTION,
   WS_EX_APPWINDOW,
+  WS_EX_LAYERED,
   WS_EX_NOACTIVATE,
   WS_EX_TOOLWINDOW,
   WS_EX_TOPMOST,
+  WS_EX_TRANSPARENT,
   WS_MAXIMIZEBOX,
   WS_THICKFRAME,
   cachedWin32State,
@@ -655,10 +657,19 @@ export class OSBridgeService extends Service {
     const gw = this.ownerCtx.gateway
     gw.expose('os.scanApps', () => this.scanApplications())
     gw.expose('os.getAppIcons', (targets: string[]) => this.getAppIcons(targets))
-    gw.expose('os.launchApp', (target: string) => this.launchApp(target))
-    gw.expose('os.openExternal', (url: string) => this.openExternal(url))
+    gw.expose('os.launchApp', (target: string) => {
+      this.ownerCtx.hostDeps.clearOverlayReturnTarget?.()
+      return this.launchApp(target)
+    })
+    gw.expose('os.openExternal', (url: string) => {
+      this.ownerCtx.hostDeps.clearOverlayReturnTarget?.()
+      return this.openExternal(url)
+    })
     gw.expose('os.searchFiles', (query: string, limit?: number) => this.searchFiles(query, limit))
-    gw.expose('os.openPath', (targetPath: string) => this.openPath(targetPath))
+    gw.expose('os.openPath', (targetPath: string) => {
+      this.ownerCtx.hostDeps.clearOverlayReturnTarget?.()
+      return this.openPath(targetPath)
+    })
     gw.expose('os.writeClipboard', (text: string) => this.writeClipboard(text))
     gw.expose('os.listWindows', () => this.listOpenWindows())
     gw.expose('os.listWindowsEnriched', () => this.listOpenWindowsEnriched())
@@ -666,7 +677,10 @@ export class OSBridgeService extends Service {
       'os.listDisplays',
       () => this.ownerCtx.hostDeps.listDisplays?.() ?? [...this.displaySnapshotState.displays]
     )
-    gw.expose('os.focusWindow', (hwnd: string) => this.focusWindow(hwnd))
+    gw.expose('os.focusWindow', (hwnd: string) => {
+      this.ownerCtx.hostDeps.clearOverlayReturnTarget?.()
+      return this.focusWindow(hwnd)
+    })
     gw.expose('os.closeWindow', (hwnd: string) => this.closeWindow(hwnd))
     gw.expose('os.moveWindow', (hwnd: string, rect: { x: number; y: number; w: number; h: number }) =>
       this.moveWindow(hwnd, rect)
@@ -1460,7 +1474,11 @@ export class OSBridgeService extends Service {
    * 每当 Chromium 试图将 AppBar 裁剪到预留 workArea 内边距下方时，
    * 重新强制设置其精确的物理屏幕矩形。
    */
-  enforceTopAppBarBounds(win: Electron.BrowserWindow, displayId?: string): boolean {
+  enforceTopAppBarBounds(
+    win: Electron.BrowserWindow,
+    displayId?: string,
+    options?: { forceTopmost?: boolean }
+  ): boolean {
     let entry: AppBarEntry | undefined
     if (displayId !== undefined) {
       entry = this.appBarState.entries.get(displayId)
@@ -1488,12 +1506,14 @@ export class OSBridgeService extends Service {
     entry.inEnforce = true
     try {
       const hwnd = this.readHwnd(win)
-      const cur = { left: 0, top: 0, right: 0, bottom: 0 }
-      if (w32.GetWindowRect(hwnd, cur)) {
-        const curW = cur.right - cur.left
-        const curH = cur.bottom - cur.top
-        if (cur.left === rect.x && cur.top === rect.y && curW === rect.w && curH === rect.h) {
-          return true
+      if (!options?.forceTopmost) {
+        const cur = { left: 0, top: 0, right: 0, bottom: 0 }
+        if (w32.GetWindowRect(hwnd, cur)) {
+          const curW = cur.right - cur.left
+          const curH = cur.bottom - cur.top
+          if (cur.left === rect.x && cur.top === rect.y && curW === rect.w && curH === rect.h) {
+            return true
+          }
         }
       }
       this.setOwnWindowPos(w32, hwnd, HWND_TOPMOST, rect.x, rect.y, rect.w, rect.h, SWP_NOACTIVATE)
@@ -2925,45 +2945,142 @@ export class OSBridgeService extends Service {
     }
   }
 
+  private rectCoversDisplay(
+    rc: { left: number; top: number; right: number; bottom: number },
+    displayBoundsPx: SimpleRect,
+    tolerancePx = 4
+  ): boolean {
+    return (
+      rc.left <= displayBoundsPx.x + tolerancePx &&
+      rc.top <= displayBoundsPx.y + tolerancePx &&
+      rc.right >= displayBoundsPx.x + displayBoundsPx.w - tolerancePx &&
+      rc.bottom >= displayBoundsPx.y + displayBoundsPx.h - tolerancePx
+    )
+  }
+
+  private rectIntersectsDisplay(
+    rc: { left: number; top: number; right: number; bottom: number },
+    displayBoundsPx: SimpleRect
+  ): boolean {
+    const overlapW = Math.min(rc.right, displayBoundsPx.x + displayBoundsPx.w) - Math.max(rc.left, displayBoundsPx.x)
+    const overlapH = Math.min(rc.bottom, displayBoundsPx.y + displayBoundsPx.h) - Math.max(rc.top, displayBoundsPx.y)
+    return overlapW > 40 && overlapH > 40
+  }
+
+  private isWindowCloaked(w32: Win32Bindings, hwnd: bigint, cloakedPtr: number[]): boolean {
+    if (!w32.DwmGetWindowAttribute) return false
+    cloakedPtr[0] = 0
+    const hr = w32.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, cloakedPtr, 4)
+    return hr === 0 && cloakedPtr[0] !== 0
+  }
+
+  private evaluateFullscreenWindow(
+    w32: Win32Bindings,
+    hwnd: bigint,
+    displayBoundsPx: SimpleRect,
+    bufs: {
+      pidPtr: number[]
+      cloakedPtr: number[]
+      classBuf: Uint16Array
+      titleBuf: Uint16Array
+    }
+  ): 'skip' | 'fullscreen' | 'occluding' {
+    if (hwnd === 0n || !w32.IsWindow(hwnd) || !w32.IsWindowVisible(hwnd) || w32.IsIconic(hwnd)) {
+      return 'skip'
+    }
+    bufs.pidPtr[0] = 0
+    w32.GetWindowThreadProcessId(hwnd, bufs.pidPtr)
+    if (bufs.pidPtr[0] === process.pid) return 'skip'
+    if (this.isWindowCloaked(w32, hwnd, bufs.cloakedPtr)) return 'skip'
+
+    const classLen = w32.GetClassNameW(hwnd, bufs.classBuf, bufs.classBuf.length)
+    const windowClass =
+      classLen > 0 ? Buffer.from(bufs.classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
+    if (IGNORED_WINDOW_CLASSES.has(windowClass)) return 'skip'
+
+    const titleLen = w32.GetWindowTextW(hwnd, bufs.titleBuf, bufs.titleBuf.length)
+    const title =
+      titleLen > 0
+        ? Buffer.from(bufs.titleBuf.buffer, 0, titleLen * 2).toString('utf16le').trim()
+        : ''
+    if (title && IGNORED_WINDOW_TITLES.has(title)) return 'skip'
+
+    const rc = { left: 0, top: 0, right: 0, bottom: 0 }
+    if (!w32.GetWindowRect(hwnd, rc)) return 'skip'
+    const width = rc.right - rc.left
+    const height = rc.bottom - rc.top
+    if (width < 80 || height < 60 || !this.rectIntersectsDisplay(rc, displayBoundsPx)) {
+      return 'skip'
+    }
+
+    const style = Number(BigInt(w32.GetWindowLongPtrW(hwnd, GWL_STYLE)) & 0xffffffffn)
+    const exStyle = Number(BigInt(w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)) & 0xffffffffn)
+    // 跳过鼠标穿透覆盖层（如屏幕调光、护眼滤镜等）
+    if ((exStyle & WS_EX_LAYERED) !== 0 && (exStyle & WS_EX_TRANSPARENT) !== 0) {
+      return 'skip'
+    }
+
+    const isAppWindow = (exStyle & WS_EX_APPWINDOW) !== 0
+    const isToolOrNoActivate =
+      ((exStyle & WS_EX_TOOLWINDOW) !== 0 || (exStyle & WS_EX_NOACTIVATE) !== 0) && !isAppWindow
+    if (isToolOrNoActivate) return 'skip'
+
+    const isMaximizedWithCaption =
+      Boolean(w32.IsZoomed?.(hwnd)) && (style & WS_CAPTION) === WS_CAPTION
+    const coversDisplay = this.rectCoversDisplay(rc, displayBoundsPx, 4)
+    if (!isMaximizedWithCaption && coversDisplay) {
+      return 'fullscreen'
+    }
+
+    // 置顶小窗/画中画与 Chrome“按 Esc 退出全屏”等有主气泡不得遮蔽其下方真正的全屏窗口
+    const isTopmost = (exStyle & WS_EX_TOPMOST) !== 0
+    const owner = w32.GetWindow ? BigInt(w32.GetWindow(hwnd, GW_OWNER)) : 0n
+    const isOwnedPopup = owner !== 0n && !isAppWindow
+    if (isTopmost || isOwnedPopup) return 'skip'
+
+    return 'occluding'
+  }
+
   isDisplayCoveredByFullscreenWindow(displayBoundsPx: SimpleRect): boolean {
     const w32 = this.loadWin32()
     if (!w32) return false
+    const bufs = {
+      pidPtr: [0],
+      cloakedPtr: [0],
+      classBuf: new Uint16Array(128),
+      titleBuf: new Uint16Array(256),
+    }
     try {
+      if (w32.EnumWindows && w32.koffi && w32.EnumWindowsProto) {
+        let covered = false
+        this.runEnumWindows(w32, (hwndRaw: number | bigint) => {
+          try {
+            const verdict = this.evaluateFullscreenWindow(
+              w32,
+              BigInt(hwndRaw),
+              displayBoundsPx,
+              bufs
+            )
+            if (verdict === 'fullscreen') {
+              covered = true
+              return false
+            }
+            if (verdict === 'occluding') {
+              covered = false
+              return false
+            }
+          } catch {
+            // 忽略单个窗口探测异常，继续沿 Z 序检查
+          }
+          return true
+        })
+        return covered
+      }
+
       const rawFg = BigInt(w32.GetForegroundWindow())
       if (rawFg === 0n) return false
       const fg = this.resolveRootOwnerHwnd(rawFg)
-      if (fg === 0n || !w32.IsWindow(fg) || !w32.IsWindowVisible(fg) || w32.IsIconic(fg)) {
-        return false
-      }
-      const pidPtr = [0]
-      w32.GetWindowThreadProcessId(fg, pidPtr)
-      if (pidPtr[0] === process.pid) return false
-
-      const classBuf = new Uint16Array(128)
-      const classLen = w32.GetClassNameW(fg, classBuf, classBuf.length)
-      const windowClass =
-        classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
-      if (IGNORED_WINDOW_CLASSES.has(windowClass)) return false
-
-      const titleBuf = new Uint16Array(256)
-      const titleLen = w32.GetWindowTextW(fg, titleBuf, titleBuf.length)
-      const title =
-        titleLen > 0 ? Buffer.from(titleBuf.buffer, 0, titleLen * 2).toString('utf16le').trim() : ''
-      if (title && IGNORED_WINDOW_TITLES.has(title)) return false
-
-      const style = Number(BigInt(w32.GetWindowLongPtrW(fg, GWL_STYLE)) & 0xffffffffn)
-      if (w32.IsZoomed(fg) && (style & WS_CAPTION) === WS_CAPTION) {
-        return false
-      }
-
-      const rc = { left: 0, top: 0, right: 0, bottom: 0 }
-      if (!w32.GetWindowRect(fg, rc)) return false
-      return (
-        rc.left <= displayBoundsPx.x + 2 &&
-        rc.top <= displayBoundsPx.y + 2 &&
-        rc.right >= displayBoundsPx.x + displayBoundsPx.w - 2 &&
-        rc.bottom >= displayBoundsPx.y + displayBoundsPx.h - 2
-      )
+      return this.evaluateFullscreenWindow(w32, fg, displayBoundsPx, bufs) === 'fullscreen'
     } catch {
       return false
     }
@@ -3475,6 +3592,86 @@ export class OSBridgeService extends Service {
     } catch {
       return null
     }
+  }
+
+  /**
+   * 获取当前前台外部窗口（包括模态对话框、弹出子窗、浮动工具窗与无边框全屏应用）的焦点恢复目标，
+   * 排除本进程壳层窗口以及桌面/任务栏/输入法等系统瞬态表面。
+   */
+  getFocusedExternalWindowTarget(): {
+    hwnd: string
+    rootOwnerHwnd?: string
+    displayId?: string
+  } | null {
+    const w32 = this.loadWin32()
+    if (!w32) return null
+    try {
+      const rawFg = BigInt(w32.GetForegroundWindow())
+      if (
+        rawFg === 0n ||
+        !w32.IsWindow(rawFg) ||
+        !w32.IsWindowVisible(rawFg) ||
+        w32.IsIconic(rawFg)
+      ) {
+        return null
+      }
+
+      const pidPtr = [0]
+      w32.GetWindowThreadProcessId(rawFg, pidPtr)
+      if (pidPtr[0] === process.pid) return null
+
+      if (w32.DwmGetWindowAttribute) {
+        const cloakedPtr = [0]
+        const hr = w32.DwmGetWindowAttribute(rawFg, DWMWA_CLOAKED, cloakedPtr, 4)
+        if (hr === 0 && cloakedPtr[0] !== 0) return null
+      }
+
+      const classBuf = new Uint16Array(128)
+      const classLen = w32.GetClassNameW(rawFg, classBuf, classBuf.length)
+      const windowClass =
+        classLen > 0 ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le') : ''
+      if (
+        IGNORED_WINDOW_CLASSES.has(windowClass) ||
+        windowClass === 'IME' ||
+        windowClass === 'MSCTFIME UI' ||
+        windowClass === '#32768'
+      ) {
+        return null
+      }
+
+      const titleBuf = new Uint16Array(256)
+      const titleLen = w32.GetWindowTextW(rawFg, titleBuf, titleBuf.length)
+      const title =
+        titleLen > 0 ? Buffer.from(titleBuf.buffer, 0, titleLen * 2).toString('utf16le').trim() : ''
+      if (title && IGNORED_WINDOW_TITLES.has(title)) return null
+
+      const root = this.resolveRootOwnerHwnd(rawFg)
+      const rootOwnerHwnd = root !== 0n && root !== rawFg ? root.toString() : undefined
+      const displayId =
+        this.resolveExternalHwndDisplayId(w32, rawFg) ??
+        (root !== 0n && root !== rawFg ? this.resolveExternalHwndDisplayId(w32, root) : null) ??
+        undefined
+
+      return {
+        hwnd: rawFg.toString(),
+        ...(rootOwnerHwnd ? { rootOwnerHwnd } : {}),
+        ...(displayId ? { displayId } : {}),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  getMostRecentAliveExternalHwnd(): string | null {
+    for (const hwnd of this.mruState.order) {
+      if (!this.mruState.minimized.has(hwnd) && this.isExternalWindowAlive(hwnd)) {
+        return hwnd
+      }
+    }
+    const candidate = this.listOpenWindowsFast().find(
+      (w) => !w.isMinimized && !w.isSuperagent && this.isExternalWindowAlive(w.hwnd)
+    )
+    return candidate?.hwnd ?? null
   }
 
   focusWindow(hwndStr: string): boolean {

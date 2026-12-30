@@ -8,7 +8,11 @@ export interface WindowSwitcherDeps {
   hydrateIcons?: (wins: OsWindowInfo[]) => Promise<boolean>
   focusWindow: (hwnd: string) => boolean
   closeWindow: (hwnd: string) => boolean
-  setOverlayVisible: (visible: boolean, mode?: 'alt-hold' | 'manual') => void
+  setOverlayVisible: (
+    visible: boolean,
+    mode?: 'alt-hold' | 'manual',
+    opts?: { restoreFocus?: boolean }
+  ) => void
   emitState: (state: WindowSwitcherState) => void
   resetHookSession: () => void
   columns?: number
@@ -80,11 +84,15 @@ export class WindowSwitcherController {
     }
   }
 
-  private hideOverlayIfShown(): void {
+  private hideOverlayIfShown(opts?: { restoreFocus?: boolean }): void {
     this.clearShowTimer()
     if (this.overlayShown) {
       this.overlayShown = false
-      this.deps.setOverlayVisible(false)
+      if (opts) {
+        this.deps.setOverlayVisible(false, undefined, opts)
+      } else {
+        this.deps.setOverlayVisible(false)
+      }
     }
   }
 
@@ -204,7 +212,7 @@ export class WindowSwitcherController {
           windows: [],
           selectedIndex: 0,
         }
-        this.hideOverlayIfShown()
+        this.hideOverlayIfShown({ restoreFocus: false })
         this.deps.emitState(this.getState())
         this.deps.focusWindow(windows[finalIndex].hwnd)
         return this.getState()
@@ -313,7 +321,7 @@ export class WindowSwitcherController {
     this.pendingConfirm = false
     this.deps.resetHookSession()
     if (!this.state.active) {
-      this.hideOverlayIfShown()
+      this.hideOverlayIfShown({ restoreFocus: false })
       return false
     }
     const target = this.state.windows[this.state.selectedIndex]
@@ -323,7 +331,7 @@ export class WindowSwitcherController {
       windows: [],
       selectedIndex: 0,
     }
-    this.hideOverlayIfShown()
+    this.hideOverlayIfShown(target ? { restoreFocus: false } : undefined)
     this.deps.emitState(this.getState())
     if (target) {
       return this.deps.focusWindow(target.hwnd)
@@ -344,7 +352,7 @@ export class WindowSwitcherController {
       windows: [],
       selectedIndex: 0,
     }
-    this.hideOverlayIfShown()
+    this.hideOverlayIfShown({ restoreFocus: false })
     this.deps.emitState(this.getState())
     return this.deps.focusWindow(hwnd)
   }
@@ -375,7 +383,7 @@ export class WindowSwitcherController {
     return ok
   }
 
-  cancel(): void {
+  cancel(opts?: { restoreFocus?: boolean }): void {
     ++this.sessionSeq
     this.enumerating = false
     this.pendingNavDelta = 0
@@ -388,7 +396,7 @@ export class WindowSwitcherController {
       windows: [],
       selectedIndex: 0,
     }
-    this.hideOverlayIfShown()
+    this.hideOverlayIfShown(opts)
     this.deps.emitState(this.getState())
   }
 }

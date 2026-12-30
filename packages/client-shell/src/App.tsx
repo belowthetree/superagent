@@ -1267,6 +1267,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [closing, setClosing] = useState(false)
   const closingRef = useRef(false)
   const closeTimerRef = useRef<number | null>(null)
+  const suppressFocusRestoreOnCloseRef = useRef(false)
   const reducedMotion = usePrefersReducedMotion()
   const [overlayOrigin, setOverlayOrigin] = useState({ x: 0, y: 0 })
   const [panelReady, setPanelReady] = useState(true)
@@ -1281,6 +1282,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       window.clearTimeout(closeTimerRef.current)
       closeTimerRef.current = null
     }
+    suppressFocusRestoreOnCloseRef.current = false
     closingRef.current = false
     setClosing(false)
   }, [])
@@ -1312,8 +1314,17 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   }, [])
 
   const closeOverlay = useCallback(() => {
+    const restoreFocus = !suppressFocusRestoreOnCloseRef.current
+    suppressFocusRestoreOnCloseRef.current = false
     beginClose()
-    void rpc.invoke('shell.toggleOverlay', null).catch(() => undefined)
+    void rpc
+      .invoke(
+        'shell.toggleOverlay',
+        null,
+        undefined,
+        restoreFocus ? undefined : { restoreFocus: false }
+      )
+      .catch(() => undefined)
   }, [beginClose, rpc])
 
   const applyFocusBorder = useCallback(
@@ -1605,8 +1616,12 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         layoutMode={wmState?.mode}
         exiting={closing}
         onClose={closeOverlay}
-        onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
+        onLaunchApp={(target) => {
+          suppressFocusRestoreOnCloseRef.current = true
+          void rpc.invoke('os.launchApp', target)
+        }}
         onActivateWindow={(hwnd, wasMinimized) => {
+          suppressFocusRestoreOnCloseRef.current = true
           void rpc
             .invoke('wm.activateWindow', hwnd, {
               joinTiling: wasMinimized,
@@ -1636,11 +1651,23 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           layoutMode={wmState?.mode}
           displays={displays}
           onClose={closeOverlay}
-          onLaunchApp={(target) => void rpc.invoke('os.launchApp', target)}
-          onFocusWindow={(hwnd) => void rpc.invoke('os.focusWindow', hwnd)}
+          onLaunchApp={(target) => {
+            suppressFocusRestoreOnCloseRef.current = true
+            void rpc.invoke('os.launchApp', target)
+          }}
+          onFocusWindow={(hwnd) => {
+            suppressFocusRestoreOnCloseRef.current = true
+            void rpc.invoke('os.focusWindow', hwnd)
+          }}
           onSearchFiles={(q) => rpc.invoke<OsFileInfo[]>('os.searchFiles', q).catch(() => [])}
-          onOpenPath={(p) => void rpc.invoke('os.openPath', p)}
-          onOpenExternal={(u) => void rpc.invoke('os.openExternal', u)}
+          onOpenPath={(p) => {
+            suppressFocusRestoreOnCloseRef.current = true
+            void rpc.invoke('os.openPath', p)
+          }}
+          onOpenExternal={(u) => {
+            suppressFocusRestoreOnCloseRef.current = true
+            void rpc.invoke('os.openExternal', u)
+          }}
           onCopyText={(t) => void rpc.invoke('os.writeClipboard', t)}
           onResolveAppIcons={handleResolveAppIcons}
           onOpenAgent={(promptText, autoSend) => {
@@ -1655,7 +1682,12 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             setView('agent')
           }}
           onToggleExplorer={
-            slots.isEnabled('file-explorer') ? () => void rpc.invoke('explorer.toggle') : undefined
+            slots.isEnabled('file-explorer')
+              ? () => {
+                  suppressFocusRestoreOnCloseRef.current = true
+                  void rpc.invoke('explorer.toggle')
+                }
+              : undefined
           }
           onOpenSwitcher={() => {
             void rpc.invoke('switcher.open')
@@ -1670,13 +1702,15 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             void rpc.invoke('shell.toggleEditMode')
           }}
           onOpenHealth={() => {
-            void rpc.invoke('shell.toggleOverlay', null)
             void rpc.invoke('shell.openHealth')
           }}
           onAttachToggle={() => {
             void rpc.invoke<DesktopAttachStatus>('wm.cycleDesktopLayer')
           }}
-          onShowDesktop={() => void rpc.invoke('shell.showDesktop')}
+          onShowDesktop={() => {
+            suppressFocusRestoreOnCloseRef.current = true
+            void rpc.invoke('shell.showDesktop')
+          }}
           onToggleSplit={
             wmState?.mode === 'tiling' ? () => void rpc.invoke('wm.toggleSplit') : undefined
           }

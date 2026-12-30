@@ -88,12 +88,14 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
   const gridRef = useRef<HTMLDivElement>(null)
   const resolveIconsRef = useRef(onResolveAppIcons)
   const resolvedIconsRef = useRef(resolvedIcons)
+  const exitingRef = useRef(exiting)
   const mountedRef = useRef(true)
   const lastWheelAtRef = useRef(0)
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
 
   resolveIconsRef.current = onResolveAppIcons
   resolvedIconsRef.current = resolvedIcons
+  exitingRef.current = exiting
 
   useEffect(() => {
     mountedRef.current = true
@@ -103,7 +105,12 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
   }, [])
 
   useEffect(() => {
-    requestAnimationFrame(() => searchRef.current?.focus())
+    const raf = requestAnimationFrame(() => {
+      if (!exitingRef.current) {
+        searchRef.current?.focus()
+      }
+    })
+    return () => cancelAnimationFrame(raf)
   }, [])
 
   const collator = useMemo(() => new Intl.Collator(locale), [locale])

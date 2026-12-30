@@ -601,7 +601,7 @@ export interface WindowSwitcherServiceContract {
   hover(index: number): void
   closeSelectedWindow(): boolean
   closeWindow(hwnd: string): boolean
-  cancel(): void
+  cancel(opts?: { restoreFocus?: boolean }): void
   getState(): WindowSwitcherState
 }
 
@@ -654,8 +654,9 @@ export interface HostRuntimeDeps {
   toggleOverlayView?: (
     view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
     targetOrContext?: string | AgentOverlayContext,
-    opts?: { focus?: boolean }
+    opts?: { focus?: boolean; restoreFocus?: boolean }
   ) => void
+  clearOverlayReturnTarget?: () => void
   openRouterViewer?: (routerId?: string) => boolean
   getActiveOverlayView?: () => 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
   toggleEditMode?: (displayId?: string) => void
@@ -746,6 +747,8 @@ export interface EdgeDockServiceContract {
   raiseAboveTopbar(displayId?: string): void
   getWindow(pluginId: string): Electron.BrowserWindow | null
   getWindows(): Electron.BrowserWindow[]
+  findRetainedPluginIdByWindow(win: Electron.BrowserWindow | null | undefined): string | null
+  focusRetainedEntry(pluginId: string, opts?: { skipWebContentsFocus?: boolean }): boolean
   suspendForPanic(): void
   resumeFromPanic(): void
   dispose(): void

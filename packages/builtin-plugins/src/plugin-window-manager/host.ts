@@ -526,6 +526,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     hwnd: string,
     opts?: { joinTiling?: boolean; targetDisplayId?: string }
   ): boolean {
+    this.ownerCtx.hostDeps.clearOverlayReturnTarget?.()
     this.ownerCtx.osBridge.recordWindowRestored(hwnd)
     const ok = this.state.layoutManager.activateWindow(hwnd, opts)
     this.refreshFocusBorder({ skipIfNoTiling: true })
@@ -942,6 +943,10 @@ export class WindowManagerService extends Service implements WindowManagerServic
         deps.listDisplays?.().find((d) => d.id === displayId) ??
         deps.getManagedDisplays?.().find((d) => d.id === displayId))
       : undefined
+    if (targetDisplay && this.ownerCtx.osBridge.isDisplayCoveredByFullscreenWindow(targetDisplay.boundsPx)) {
+      this.emitFocusBorder({ active: false })
+      return
+    }
     const metrics =
       deps.getDisplayMetrics?.(displayId) ??
       (targetDisplay
