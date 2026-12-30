@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "ses_d396cc1c1ffe581MlmiUfOn2Hc",
+  "platform": "opencode",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "MiniMax-M4"
+  ],
+  "started_at": "2026-12-30T10:52:21Z",
+  "updated_at": "2026-12-30T10:52:21Z",
+  "turn_count": 1,
+  "step_count": 22,
+  "token_summary": {
+    "input_tokens": 81937,
+    "cache_read_tokens": 916480,
+    "output_tokens": 5642
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "7f82b5a5923d5abc9f8ba35d232fe5f6d5cca99a",
+    "head_commit": "7f82b5a5923d5abc9f8ba35d232fe5f6d5cca99a",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 0,
+      "insertions": 0,
+      "deletions": 0
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 42,
+    "counts_by_category": {
+      "workspace_path": 42
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {}
+}

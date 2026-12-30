@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "ses_d391f7b15ffeKHDZ2mp2IACv0g",
+  "platform": "opencode",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "MiniMax-M4"
+  ],
+  "started_at": "2026-12-30T12:19:39Z",
+  "updated_at": "2026-12-30T12:19:39Z",
+  "turn_count": 1,
+  "step_count": 30,
+  "token_summary": {
+    "input_tokens": 124206,
+    "cache_read_tokens": 2307072,
+    "output_tokens": 6902
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "22c8acec866907e65a158f4722ce13998de971d5",
+    "head_commit": "22c8acec866907e65a158f4722ce13998de971d5",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 96,
+      "insertions": 4765,
+      "deletions": 3623
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 40,
+    "counts_by_category": {
+      "workspace_path": 40
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm vitest run tests/flat-ui-guard.test.ts 2>&1 | Select-Object -Last 40",
+    "last_test_exit_code": 0,
+    "last_build_exit_code": 0
+  }
+}

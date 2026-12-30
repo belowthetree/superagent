@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "48f29d1f-cae1-42d3-a5ca-71ac64eba60a",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-4-carbon-high"
+  ],
+  "started_at": "2026-12-29T14:32:37Z",
+  "updated_at": "2026-12-29T14:53:12Z",
+  "turn_count": 1,
+  "step_count": 21,
+  "token_summary": {
+    "input_tokens": 148105,
+    "cache_read_tokens": 935410,
+    "output_tokens": 33812
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "419701848d289bff7cf36b8c4924e7d6367d0aca",
+    "head_commit": "27532c5d12c251afd441fa65b70e311956390d28",
+    "commits_created": [
+      "27532c5d12c251afd441fa65b70e311956390d28"
+    ],
+    "diff_stat": {
+      "files_changed": 31,
+      "insertions": 5108,
+      "deletions": 374
+    }
+  },
+  "subagents": [
+    {
+      "id": "00d4ed28-4e7e-4143-ac28-83697919d005",
+      "parent_id": "48f29d1f-cae1-42d3-a5ca-71ac64eba60a",
+      "role": "Host Kernel & Native Auditor",
+      "atif_file": "subagents/00d4ed28-4e7e-4143-ac28-83697919d005.atif.jsonl"
+    },
+    {
+      "id": "a01a10de-3355-420a-bb0b-1d86338779b9",
+      "parent_id": "48f29d1f-cae1-42d3-a5ca-71ac64eba60a",
+      "role": "Client Shell & Preload Auditor",
+      "atif_file": "subagents/a01a10de-3355-420a-bb0b-1d86338779b9.atif.jsonl"
+    },
+    {
+      "id": "ae9dad7f-e36c-42db-b64f-946c9edfeb8f",
+      "parent_id": "48f29d1f-cae1-42d3-a5ca-71ac64eba60a",
+      "role": "Agent & Router Runtime Auditor",
+      "atif_file": "subagents/ae9dad7f-e36c-42db-b64f-946c9edfeb8f.atif.jsonl"
+    },
+    {
+      "id": "479c8ce7-8978-4edd-b0f6-98896751e1e7",
+      "parent_id": "48f29d1f-cae1-42d3-a5ca-71ac64eba60a",
+      "role": "Desktop Plugins & Build Auditor",
+      "atif_file": "subagents/479c8ce7-8978-4edd-b0f6-98896751e1e7.atif.jsonl"
+    }
+  ],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 862,
+    "counts_by_category": {
+      "high_entropy_secret": 2,
+      "home_path": 19,
+      "workspace_path": 841
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {}
+}

@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "6f5a824b-361d-4d95-a396-75f9c771bedc",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-4-carbon-high"
+  ],
+  "started_at": "2026-12-30T01:40:00Z",
+  "updated_at": "2026-12-30T02:08:12Z",
+  "turn_count": 2,
+  "step_count": 64,
+  "token_summary": {
+    "input_tokens": 334772,
+    "cache_read_tokens": 7897506,
+    "output_tokens": 82226
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "7b9a1d35cddc76b21b755ee82cca598acce9b955",
+    "head_commit": "b61e8ca9d252dd9634f8a70df8a0987bae39c051",
+    "commits_created": [
+      "b61e8ca9d252dd9634f8a70df8a0987bae39c051",
+      "2570e01d49cacd2bdf73405078025994967eeea6"
+    ],
+    "diff_stat": {
+      "files_changed": 103,
+      "insertions": 6812,
+      "deletions": 1900
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 213,
+    "counts_by_category": {
+      "high_entropy_secret": 2,
+      "home_path": 8,
+      "workspace_path": 203
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "git add electron.vite.config.ts packages scripts/package-release.mjs tests tsconfig.base.json tsconfig.web.json vitest.config.ts && git commit -m \"perf: 全模块性能优化（按角色拆包、原生钩子与FFI、流式渲染与存储）及路由目标覆盖修复\" && git add \"docs/17-移动端远程连接与APK客户端架构.md\" \"docs/05-实施路线与演进规划.md\" \"docs/设计方案.md\" && git commit -m \"docs(mobile): 新增移动端远程连接与 APK 客户端架构设计方案\" && echo \"=== git log ===\" && git log -n 3 --oneline && echo \"=== git status ===\" && git status --short",
+    "last_test_exit_code": 0
+  }
+}

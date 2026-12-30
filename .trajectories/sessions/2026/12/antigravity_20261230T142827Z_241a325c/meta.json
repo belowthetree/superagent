@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "241a325c-0f39-4e2f-82ce-5911cecd4629",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-30T14:28:27Z",
+  "updated_at": "2026-12-30T14:39:34Z",
+  "turn_count": 1,
+  "step_count": 47,
+  "token_summary": {
+    "input_tokens": 367282,
+    "cache_read_tokens": 3107164,
+    "output_tokens": 61222
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "ddf876113917a02be7257efc27fd01f3ac1468f5",
+    "head_commit": "13820645192734068d83660d9f3a2ce091ce1a99",
+    "commits_created": [
+      "13820645192734068d83660d9f3a2ce091ce1a99",
+      "3b8a0f605f225b09b433be2c47ac26c7a9d1187a"
+    ],
+    "diff_stat": {
+      "files_changed": 98,
+      "insertions": 7503,
+      "deletions": 3409
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 70,
+    "counts_by_category": {
+      "home_path": 29,
+      "workspace_path": 41
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "Test-Path node_modules/@superagent; Get-Content package.json | Select-String -Pattern '\"typecheck\"|\"test\"'; Get-Content vitest.config.ts",
+    "last_test_exit_code": 0
+  }
+}

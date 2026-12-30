@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "28dd69cd-6d13-4b19-91b4-b800833d3644",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-30T02:08:46Z",
+  "updated_at": "2026-12-30T04:14:29Z",
+  "turn_count": 5,
+  "step_count": 110,
+  "token_summary": {
+    "input_tokens": 2991545,
+    "cache_read_tokens": 26590722,
+    "output_tokens": 429589
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "b61e8ca9d252dd9634f8a70df8a0987bae39c051",
+    "head_commit": "57026b125d99790c18e215a996600f186cb4c9d5",
+    "commits_created": [
+      "57026b125d99790c18e215a996600f186cb4c9d5"
+    ],
+    "diff_stat": {
+      "files_changed": 124,
+      "insertions": 22039,
+      "deletions": 12
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 722,
+    "counts_by_category": {
+      "auth_token": 4,
+      "home_path": 30,
+      "private_ip": 90,
+      "workspace_path": 598
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "git add -- `\n  .gitignore `\n  .github/workflows/android-apk.yml `\n  electron.vite.config.ts `\n  package.json `\n  pnpm-lock.yaml `\n  tsconfig.base.json `\n  tsconfig.node.json `\n  tsconfig.web.json `\n  vitest.config.ts `\n  packages/shared/ `\n  packages/host-kernel/ `\n  packages/client-shell/ `\n  packages/builtin-plugins/ `\n  packages/remote-protocol/ `\n  packages/remote-relay/ `\n  packages/remote-client/ `\n  packages/mobile-app/ `\n  scripts/build-apk.mjs `\n  scripts/build-apk.d.mts `\n  tests/phase32-remote-protocol.test.ts `\n  tests/phase32-remote-relay.test.ts `\n  tests/phase32-remote-bridge.test.ts `\n  tests/phase32-remote-client.test.ts `\n  tests/phase32-mobile-app.test.ts\n\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n\n$staged = git diff --cached --name-only\nWrite-Output (\"STAGED_COUNT=\" + ($staged | Measure-Object).Count)\n$bad = $staged | Where-Object { $_ -match '^\\.trajectories/|^build\\.bat$|assets/public/|/dist/|\\.keystore$|\\.jks$|node_modules/' }\nif ($bad) {\n  Write-Output 'UNEXPECTED_STAGED_FILES:'\n  $bad\n  exit 1\n}\nWrite-Output 'UNEXPECTED_STAGED_FILES=0'\n$staged",
+    "last_test_exit_code": 0,
+    "last_build_exit_code": 0
+  }
+}

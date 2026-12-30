@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "ses_d39541860ffewmigs44q50mIRo",
+  "platform": "opencode",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "MiniMax-M4"
+  ],
+  "started_at": "2026-12-30T11:26:46Z",
+  "updated_at": "2026-12-30T11:26:46Z",
+  "turn_count": 1,
+  "step_count": 93,
+  "token_summary": {
+    "input_tokens": 160740,
+    "cache_read_tokens": 10697260,
+    "output_tokens": 21208
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "7f82b5a5923d5abc9f8ba35d232fe5f6d5cca99a",
+    "head_commit": "7f82b5a5923d5abc9f8ba35d232fe5f6d5cca99a",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 93,
+      "insertions": 4361,
+      "deletions": 3201
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 115,
+    "counts_by_category": {
+      "home_path": 10,
+      "workspace_path": 105
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "node node_modules\\typescript\\bin\\tsc -p packages\\mobile-app\\tsconfig.json --noEmit; if ($LASTEXITCODE -eq 0) { \"TYPECHECK OK\" }; node node_modules\\vitest\\vitest.mjs run tests/phase32-mobile-app.test.ts",
+    "last_test_exit_code": 0,
+    "last_build_exit_code": 0
+  }
+}

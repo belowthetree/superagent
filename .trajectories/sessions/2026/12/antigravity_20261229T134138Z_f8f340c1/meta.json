@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "f8f340c1-522b-4eaf-af05-639e4d63b5bb",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-4-carbon-high"
+  ],
+  "started_at": "2026-12-29T13:41:38Z",
+  "updated_at": "2026-12-29T14:47:45Z",
+  "turn_count": 2,
+  "step_count": 30,
+  "token_summary": {
+    "input_tokens": 323496,
+    "cache_read_tokens": 5282339,
+    "output_tokens": 44451
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "419701848d289bff7cf36b8c4924e7d6367d0aca",
+    "head_commit": "419701848d289bff7cf36b8c4924e7d6367d0aca",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 27,
+      "insertions": 1151,
+      "deletions": 374
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 116,
+    "counts_by_category": {
+      "home_path": 9,
+      "workspace_path": 107
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm typecheck; Write-Host \"=== VITEST ===\"; pnpm vitest run tests/phase12-edge-dock.test.ts tests/phase19-command-hook-router-memory.test.ts tests/phase30-router-notifications.test.ts"
+  }
+}

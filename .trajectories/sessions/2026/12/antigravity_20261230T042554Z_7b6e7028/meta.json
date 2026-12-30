@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "7b6e7028-7ad2-4e5e-b9d4-afbed780ecc4",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-30T04:25:54Z",
+  "updated_at": "2026-12-30T04:32:52Z",
+  "turn_count": 1,
+  "step_count": 29,
+  "token_summary": {
+    "input_tokens": 203231,
+    "cache_read_tokens": 1181038,
+    "output_tokens": 19069
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "57026b125d99790c18e215a996600f186cb4c9d5",
+    "head_commit": "9aad56c2cb4fe761616ee44ca73cb14456f564a2",
+    "commits_created": [
+      "9aad56c2cb4fe761616ee44ca73cb14456f564a2",
+      "c314ff446fbcf4539bc5497b81b043520bdb1c90"
+    ],
+    "diff_stat": {
+      "files_changed": 21,
+      "insertions": 1165,
+      "deletions": 53
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 98,
+    "counts_by_category": {
+      "home_path": 4,
+      "private_ip": 4,
+      "workspace_path": 90
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm typecheck && pnpm exec vitest run tests/package-release.test.ts && git diff --stat -- package.json packages/builtin-plugins/package.json packages/builtin-plugins/src/plugin-agent/mcp-manager.ts packages/client-shell/package.json packages/host-kernel/package.json packages/mobile-app/package.json packages/preload/package.json packages/remote-client/package.json packages/remote-protocol/package.json packages/remote-relay/package.json packages/shared/package.json packages/shared/src/manifest.ts",
+    "last_test_exit_code": 1
+  }
+}

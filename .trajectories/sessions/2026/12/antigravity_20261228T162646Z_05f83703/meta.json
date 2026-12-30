@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "05f83703-186a-42b6-9031-3aaa0bd6377f",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-28T16:26:46Z",
+  "updated_at": "2026-12-28T17:25:58Z",
+  "turn_count": 7,
+  "step_count": 155,
+  "token_summary": {
+    "input_tokens": 1661504,
+    "cache_read_tokens": 38372307,
+    "output_tokens": 238889
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "4416d596e0038e1da8bfc1a91b8fa9b50f4758b0",
+    "head_commit": "6361632343178829e1f6013c599394166caa7d42",
+    "commits_created": [
+      "6361632343178829e1f6013c599394166caa7d42",
+      "02f5910b9f9efbd5c207a7dd971f206feecddcf1",
+      "890856f47688bf5efada038639f289aefb0d99b6"
+    ],
+    "diff_stat": {
+      "files_changed": 25,
+      "insertions": 6034,
+      "deletions": 655
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 534,
+    "counts_by_category": {
+      "home_path": 23,
+      "sensitive_file": 1,
+      "workspace_path": 510
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "pnpm typecheck && pnpm test tests/phase10-agent-deck.test.ts tests/phase23-chat-and-parked-hotkeys.test.ts tests/multi-monitor-wm.test.ts tests/window-layout-manager.test.ts && pnpm exec electron-vite build",
+    "last_test_exit_code": 1
+  }
+}

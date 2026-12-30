@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "ses_d39562ccbffel1Yq0JPwKjcg9y",
+  "platform": "opencode",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "MiniMax-M4"
+  ],
+  "started_at": "2026-12-30T11:24:11Z",
+  "updated_at": "2026-12-30T11:24:11Z",
+  "turn_count": 1,
+  "step_count": 82,
+  "token_summary": {
+    "input_tokens": 163626,
+    "cache_read_tokens": 8600620,
+    "output_tokens": 16426
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "7f82b5a5923d5abc9f8ba35d232fe5f6d5cca99a",
+    "head_commit": "7f82b5a5923d5abc9f8ba35d232fe5f6d5cca99a",
+    "commits_created": [],
+    "diff_stat": {
+      "files_changed": 92,
+      "insertions": 4359,
+      "deletions": 3201
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 103,
+    "counts_by_category": {
+      "home_path": 5,
+      "workspace_path": 98
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "cd E:\\Project\\superagent; node node_modules\\vitest\\vitest.mjs run tests/phase24-dock-topbar-codex.test.ts tests/phase23-chat-and-parked-hotkeys.test.ts tests/phase25-multimonitor-dock-visibility.test.ts tests/phase20-i18n.test.ts tests/launchpad-navigation.test.ts tests/window-switcher.test.ts tests/phase32-remote-bridge.test.ts tests/phase11-file-explorer.test.ts tests/spotlight-and-tiling.test.ts 2>&1 | Select-Object -Last 25",
+    "last_test_exit_code": 0,
+    "last_build_exit_code": 0
+  }
+}
