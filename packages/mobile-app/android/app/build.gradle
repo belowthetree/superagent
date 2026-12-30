@@ -5,7 +5,7 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
-def rootPkgFile = file('../../../package.json')
+def rootPkgFile = file('../../../../package.json')
 def rootPkg = new JsonSlurper().parse(rootPkgFile)
 def appSemver = (rootPkg.version ?: '0.8.0').toString()
 def cleanSemver = appSemver.replaceFirst(/^v/, '').split('-')[0].split('\\+')[0]
@@ -34,12 +34,11 @@ android {
         targetSdk rootProject.ext.targetSdkVersion
         versionCode deterministicVersionCode
         versionName appSemver
-        resValue 'string', 'app_name', 'superagent'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
 
         if (abiProp) {
             ndk {
-                abiFilters abiProp.split(',').collect { it.trim() }.findAll { !it.isEmpty() }
+                abiFilters.addAll(abiProp.split(',').collect { it.trim() }.findAll { !it.isEmpty() })
             }
         }
     }

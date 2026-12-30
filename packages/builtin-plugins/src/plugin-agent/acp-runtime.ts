@@ -147,7 +147,7 @@ function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionFie
       title?: string
       description?: string
       enum?: unknown[]
-      oneOf?: Array<{ const?: unknown; title?: string }>
+      oneOf?: Array<{ const?: unknown; title?: string; description?: string }>
       default?: unknown
     }
     let type: AgentQuestionField['type'] = 'string'
@@ -156,7 +156,13 @@ function parseElicitationFields(req: CreateElicitationRequest): AgentQuestionFie
       type = 'select'
       options = spec.oneOf
         .filter((o) => typeof o?.const === 'string')
-        .map((o) => ({ value: String(o.const), label: o.title || String(o.const) }))
+        .map((o) => ({
+          value: String(o.const),
+          label: o.title || String(o.const),
+          ...(typeof o?.description === 'string' && o.description.trim()
+            ? { description: o.description.trim() }
+            : {}),
+        }))
     } else if (Array.isArray(spec.enum) && spec.enum.length > 0) {
       type = 'select'
       options = spec.enum.map((v) => ({ value: String(v), label: String(v) }))
@@ -417,6 +423,70 @@ function attachStderrDetail(err: unknown, conn: AcpConnectionLike | null | undef
 
 const ACP_HANDSHAKE_TIMEOUT_MS = 35_000
 const ACP_CLOSE_EOF_GRACE_MS = 2_000
+const ACP_EXIT_STREAM_DRAIN_MS = 250
+const ACP_CANCEL_GRACE_MS = 2_500
+const ACP_CANCEL_NOTIFY_TIMEOUT_MS = 1_000
+const CANCEL_TIMED_OUT = Symbol('acp-cancel-timed-out')
+
+function createAbortError(message = 'Cancelled'): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs?: number,
+  timeoutLabel?: string
+): Promise<T> {
+  // Prevent unhandledRejection if the underlying promise is abandoned after abort/timeout.
+  void promise.catch(() => undefined)
+  if (signal.aborted) {
+    return Promise.reject(createAbortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      signal.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(createAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new Error(`${timeoutLabel ?? 'ACP 请求'} 超时 (${timeoutMs}ms)`))
+      }, timeoutMs)
+      timer.unref?.()
+    }
+    promise.then(
+      (val) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(val)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(err)
+      }
+    )
+  })
+}
 
 async function defaultAcpConnectionFactory(
   _runtimeId: string,
@@ -463,16 +533,65 @@ async function defaultAcpConnectionFactory(
 
   let stderrTail = ''
   let exited = false
+  let exitNotified = false
+  let stdoutEnded = false
+  let connClosed = false
+  let lastExitErr: Error | undefined
   let forceKillTimer: NodeJS.Timeout | null = null
+  let exitDrainTimer: NodeJS.Timeout | null = null
+  let connRef: { close: (error?: unknown) => void } | null = null
   const exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = []
+
+  const closeConnOnce = (reason?: Error) => {
+    if (connClosed) return
+    connClosed = true
+    if (exitDrainTimer) {
+      clearTimeout(exitDrainTimer)
+      exitDrainTimer = null
+    }
+    try {
+      connRef?.close(reason)
+    } catch {
+      // 忽略关闭时的竞态错误
+    }
+  }
+
+  const notifyExitOnce = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (exitNotified) return
+    exitNotified = true
+    for (const listener of exitListeners) {
+      try {
+        listener(code, signal)
+      } catch {
+        // 忽略监听器异常
+      }
+    }
+  }
 
   // 防止未处理的流错误导致主进程崩溃，同时保留 stderr 尾部用于诊断
   proc.stdin.on('error', () => undefined)
   proc.stdout.on('error', () => undefined)
   proc.stderr.on('error', () => undefined)
+  proc.stdout.once('end', () => {
+    stdoutEnded = true
+  })
+  proc.stdout.once('close', () => {
+    stdoutEnded = true
+  })
   proc.stderr.on('data', (chunk: Buffer | string) => {
     const text = String(chunk)
     stderrTail = (stderrTail + text).slice(-2048)
+  })
+  proc.once('error', (err) => {
+    exited = true
+    if (forceKillTimer) {
+      clearTimeout(forceKillTimer)
+      forceKillTimer = null
+    }
+    cleanupTerminals()
+    lastExitErr = err
+    closeConnOnce(err)
+    notifyExitOnce(null, null)
   })
   proc.once('exit', (code, signal) => {
     exited = true
@@ -481,12 +600,34 @@ async function defaultAcpConnectionFactory(
       forceKillTimer = null
     }
     cleanupTerminals()
-    for (const listener of exitListeners) {
-      try {
-        listener(code, signal)
-      } catch {
-        // 忽略监听器异常
+    const exitErr = new Error(`ACP 进程意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`)
+    lastExitErr = exitErr
+    notifyExitOnce(code, signal)
+    if (!connClosed) {
+      if (stdoutEnded) {
+        setImmediate(() => closeConnOnce(exitErr))
+      } else {
+        exitDrainTimer = setTimeout(() => {
+          exitDrainTimer = null
+          closeConnOnce(exitErr)
+          try {
+            proc.stdout.destroy()
+          } catch {
+            // 忽略销毁 stdout 失败
+          }
+          try {
+            proc.stderr.destroy()
+          } catch {
+            // 忽略销毁 stderr 失败
+          }
+        }, ACP_EXIT_STREAM_DRAIN_MS)
+        exitDrainTimer.unref?.()
       }
+    }
+  })
+  proc.once('close', () => {
+    if (!connClosed) {
+      closeConnOnce(lastExitErr)
     }
   })
 
@@ -601,6 +742,14 @@ async function defaultAcpConnectionFactory(
     })
 
   const conn = app.connect(stream)
+  connRef = conn
+  if (connClosed) {
+    try {
+      conn.close(lastExitErr)
+    } catch {
+      // 忽略关闭时的竞态错误
+    }
+  }
 
   return {
     pid: proc.pid,
@@ -627,11 +776,7 @@ async function defaultAcpConnectionFactory(
     },
     close() {
       cleanupTerminals()
-      try {
-        conn.close()
-      } catch {
-        // 忽略关闭时的竞态错误
-      }
+      closeConnOnce()
       try {
         proc.stdin.end()
       } catch {
@@ -1195,10 +1340,15 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       localSessionId: string
       runId: string
       disallowUnattendedMode?: boolean
+      conn: AcpConnectionLike
+      onConnExit?: (err: Error) => void
       emit: (ev: AgentEvent) => void
     }
   >()
   private readonly activeSessionByRun = new Map<string, string>() // runId -> acpSessionId
+  private readonly activeConnByRun = new Map<string, AcpConnectionLike>() // runId -> conn
+  private readonly cancelGraceMs: number
+  private readonly exitGraceMs: number
   private readonly toolSnapshots = new Map<string, AcpToolSnapshot>() // `${acpSessionId}:${toolCallId}` -> snapshot
   private readonly lastAppliedReasoningBySession = new Map<string, string>() // acpSessionId -> last explicit reasoning value
   private readonly lastAppliedModeBySession = new Map<string, string>() // acpSessionId -> last applied modeId
@@ -1238,6 +1388,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     quotaRunner?: AcpQuotaCommandRunner
     onDiscoveryUpdate?: (snapshot: ProviderDiscoveryCacheEntry) => void
     onModeEvent?: (ev: Extract<AgentEvent, { type: 'mode-updated' }>) => void
+    cancelGraceMs?: number
+    exitGraceMs?: number
   }) {
     this.id = opts.id
     this.config = opts.config
@@ -1248,6 +1400,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.quotaRunner = opts.quotaRunner ?? defaultAcpQuotaCommandRunner
     this.onDiscoveryUpdate = opts.onDiscoveryUpdate
     this.onModeEvent = opts.onModeEvent
+    this.cancelGraceMs = opts.cancelGraceMs ?? ACP_CANCEL_GRACE_MS
+    this.exitGraceMs = opts.exitGraceMs ?? ACP_EXIT_STREAM_DRAIN_MS
   }
 
   private isAntigravityRuntime(initInfo?: InitializeResponse | null): boolean {
@@ -1964,6 +2118,57 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     return { outcome: { outcome: 'cancelled' } }
   }
 
+  private clearAcpSessionState(acpSessionId: string, localSessionId?: string): void {
+    const mappedLocal = localSessionId ?? this.localSessionByAcpSession.get(acpSessionId)
+    if (mappedLocal && this.sessionMap.get(mappedLocal) === acpSessionId) {
+      this.sessionMap.delete(mappedLocal)
+      this.sessionMcpTools.delete(mappedLocal)
+    }
+    this.localSessionByAcpSession.delete(acpSessionId)
+    this.lastAppliedReasoningBySession.delete(acpSessionId)
+    this.lastAppliedModeBySession.delete(acpSessionId)
+    this.autoAcceptByAcpSession.delete(acpSessionId)
+    this.nativeModeByAcpSession.delete(acpSessionId)
+    this.pendingAutoApprovableToolCalls.delete(acpSessionId)
+    this.suppressingModeUpdates.delete(acpSessionId)
+  }
+
+  private handleConnectionExited(
+    conn: AcpConnectionLike,
+    code: number | null,
+    signal: NodeJS.Signals | null
+  ): void {
+    if (this.conn === conn) {
+      this.conn = null
+      this.initInfo = null
+      this.sessionMap.clear()
+      this.localSessionByAcpSession.clear()
+      this.sessionMcpTools.clear()
+      this.lastAppliedReasoningBySession.clear()
+      this.lastAppliedModeBySession.clear()
+      this.autoAcceptByAcpSession.clear()
+      this.nativeModeByAcpSession.clear()
+      this.pendingAutoApprovableToolCalls.clear()
+      this.suppressingModeUpdates.clear()
+    }
+    const affectedRuns = Array.from(this.activeRunByAcpSession.entries()).filter(
+      ([, entry]) => entry.conn === conn
+    )
+    if (affectedRuns.length > 0) {
+      const exitErr = new Error(
+        `ACP 进程意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`
+      )
+      const timer = setTimeout(() => {
+        for (const [acpSessionId, entry] of affectedRuns) {
+          if (this.activeRunByAcpSession.get(acpSessionId) === entry) {
+            entry.onConnExit?.(exitErr)
+          }
+        }
+      }, this.exitGraceMs)
+      timer.unref?.()
+    }
+  }
+
   private async ensureConnection(): Promise<AcpConnectionLike> {
     if (this.conn) return this.conn
     if (this.connectPromise) return this.connectPromise
@@ -1974,14 +2179,8 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         onPermissionRequest: (r) => this.handlePermissionRequest(r),
         onElicitationRequest: (r) => this.handleElicitationRequest(r),
       })
-      conn.onExit?.(() => {
-        if (this.conn === conn) {
-          this.conn = null
-          this.initInfo = null
-          this.sessionMap.clear()
-          this.sessionMcpTools.clear()
-          this.lastAppliedReasoningBySession.clear()
-        }
+      conn.onExit?.((code, signal) => {
+        this.handleConnectionExited(conn, code, signal)
       })
       try {
         this.initInfo = await withTimeout(
@@ -2547,22 +2746,26 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     }
 
     let acpSessionId: string | undefined
+    let activeConn: AcpConnectionLike | null = null
     let isNewSession = false
     let attachedHostMcp = false
     let emittedText = false
+    let cancelGraceTimedOut = false
     const emitTracked = (ev: AgentEvent) => {
       if (ev.type === 'text-delta' && ev.delta) emittedText = true
       emit(ev)
     }
     const onAbort = () => {
-      if (acpSessionId && this.conn) {
-        void this.conn.notify('session/cancel', { sessionId: acpSessionId }).catch(() => undefined)
+      const targetConn = activeConn ?? this.conn
+      if (acpSessionId && targetConn) {
+        void targetConn.notify('session/cancel', { sessionId: acpSessionId }).catch(() => undefined)
       }
     }
     signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const conn = await this.ensureConnection()
+      const conn = await raceWithAbort(this.ensureConnection(), signal)
+      activeConn = conn
       if (signal.aborted) {
         emitTracked({
           type: 'run-cancelled',
@@ -2595,15 +2798,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         if (supportsSessionCloseCap(this.initInfo)) {
           await conn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
         }
-        this.sessionMap.delete(req.sessionId)
-        this.localSessionByAcpSession.delete(acpSessionId)
-        this.sessionMcpTools.delete(req.sessionId)
-        this.lastAppliedReasoningBySession.delete(acpSessionId)
-        this.lastAppliedModeBySession.delete(acpSessionId)
-        this.autoAcceptByAcpSession.delete(acpSessionId)
-        this.nativeModeByAcpSession.delete(acpSessionId)
-        this.pendingAutoApprovableToolCalls.delete(acpSessionId)
-        this.suppressingModeUpdates.delete(acpSessionId)
+        this.clearAcpSessionState(acpSessionId, req.sessionId)
         acpSessionId = undefined
         reopenedForTools = true
       }
@@ -2619,19 +2814,29 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
             this.supportsHttpMcp() && req.mcpServers?.length ? req.mcpServers : []
           let created: NewSessionResponse
           try {
-            created = await conn.request<NewSessionResponse>('session/new', {
-              cwd,
-              mcpServers: effectiveMcpServers,
-            })
+            created = await raceWithAbort(
+              conn.request<NewSessionResponse>('session/new', {
+                cwd,
+                mcpServers: effectiveMcpServers,
+              }),
+              signal,
+              ACP_HANDSHAKE_TIMEOUT_MS,
+              `ACP session/new (${this.id})`
+            )
             attachedHostMcp = effectiveMcpServers.some((s) => s.name === HOST_MCP_SERVER_NAME)
           } catch (err) {
             if (effectiveMcpServers.length === 0 || signal.aborted || this.conn !== conn) {
               throw err
             }
-            created = await conn.request<NewSessionResponse>('session/new', {
-              cwd,
-              mcpServers: [],
-            })
+            created = await raceWithAbort(
+              conn.request<NewSessionResponse>('session/new', {
+                cwd,
+                mcpServers: [],
+              }),
+              signal,
+              ACP_HANDSHAKE_TIMEOUT_MS,
+              `ACP session/new (${this.id})`
+            )
             attachedHostMcp = false
           }
           acpSessionId = created.sessionId
@@ -2667,13 +2872,19 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         // 这两次调用都会返回会话的完整选项列表，这也是智能体上报当前生效模型
         // 思考等级的唯一来源。
         if (req.model && req.model !== 'default') {
-          const updated = await conn
-            .request<unknown>('session/set_config_option', {
+          const updated = await raceWithAbort(
+            conn.request<unknown>('session/set_config_option', {
               sessionId: acpSessionId,
               configId: this.cachedModelConfigId,
               value: req.model,
-            })
-            .catch(() => null)
+            }),
+            signal,
+            ACP_HANDSHAKE_TIMEOUT_MS,
+            `ACP session/set_config_option (${this.id})`
+          ).catch((err) => {
+            if (signal.aborted) throw err
+            return null
+          })
           if (updated) {
             this.rememberConfigOptions(updated, req.model, {
               emitDiscovery: true,
@@ -2698,13 +2909,19 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
 
         if (shouldSetExplicitReasoning || shouldResetToEmptyDefault) {
           const targetReasoning = shouldResetToEmptyDefault ? '' : req.reasoningEffort!
-          const updated = await conn
-            .request<unknown>('session/set_config_option', {
+          const updated = await raceWithAbort(
+            conn.request<unknown>('session/set_config_option', {
               sessionId: acpSessionId,
               configId: this.cachedReasoningConfigId,
               value: targetReasoning,
-            })
-            .catch(() => null)
+            }),
+            signal,
+            ACP_HANDSHAKE_TIMEOUT_MS,
+            `ACP session/set_config_option (${this.id})`
+          ).catch((err) => {
+            if (signal.aborted) throw err
+            return null
+          })
           if (updated) {
             this.lastAppliedReasoningBySession.set(acpSessionId, targetReasoning)
             this.rememberConfigOptions(updated, this.cachedAppliedModelId, {
@@ -2723,15 +2940,23 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
               targetMode === autoAcceptCfg?.mode.id
             : this.lastAppliedModeBySession.get(acpSessionId) !== targetMode
           if (shouldApplyMode) {
-            await this.applyModeToAcpSession(
-              conn,
-              acpSessionId,
-              targetMode,
-              req.sessionId,
-              downgradedFromUnattended
-                ? { emitDiscovery: false, preserveCachedMode: true }
-                : undefined
-            ).catch(() => undefined)
+            await raceWithAbort(
+              this.applyModeToAcpSession(
+                conn,
+                acpSessionId,
+                targetMode,
+                req.sessionId,
+                downgradedFromUnattended
+                  ? { emitDiscovery: false, preserveCachedMode: true }
+                  : undefined
+              ),
+              signal,
+              ACP_HANDSHAKE_TIMEOUT_MS,
+              `ACP session/set_mode (${this.id})`
+            ).catch((err) => {
+              if (signal.aborted) throw err
+              return undefined
+            })
           } else if (isNewSession && !downgradedFromUnattended) {
             this.lastAppliedModeBySession.set(acpSessionId, targetMode)
             this.cachedCurrentMode = targetMode
@@ -2743,13 +2968,33 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         }
       }
 
+      if (signal.aborted) {
+        emitTracked({
+          type: 'run-cancelled',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          runtimeId: this.id,
+          ts: Date.now(),
+        })
+        return
+      }
+
+      let rejectConnExit!: (err: Error) => void
+      const connExitPromise = new Promise<never>((_, reject) => {
+        rejectConnExit = reject
+      })
+      void connExitPromise.catch(() => undefined)
+
       this.activeRunByAcpSession.set(acpSessionId, {
         localSessionId: req.sessionId,
         runId: req.runId,
         disallowUnattendedMode: req.disallowUnattendedMode,
+        conn,
+        onConnExit: rejectConnExit,
         emit: emitTracked,
       })
       this.activeSessionByRun.set(req.runId, acpSessionId)
+      this.activeConnByRun.set(req.runId, conn)
 
       const trimmedSystemPrompt = req.systemPrompt?.trim()
       const trimmedTurnHint = req.turnSystemHint?.trim()
@@ -2806,10 +3051,56 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         promptBlocks.push({ type: 'text', text: effectivePrompt })
       }
 
-      const res = await conn.request<PromptResponse>('session/prompt', {
+      const promptPromise = conn.request<PromptResponse>('session/prompt', {
         sessionId: acpSessionId,
         prompt: promptBlocks,
       })
+      void promptPromise.catch(() => undefined)
+
+      let cancelGraceTimer: NodeJS.Timeout | null = null
+      let onCancelGraceAbort: (() => void) | null = null
+      const cancelGracePromise = new Promise<typeof CANCEL_TIMED_OUT>((resolve) => {
+        const arm = () => {
+          if (cancelGraceTimer) return
+          cancelGraceTimer = setTimeout(() => {
+            cancelGraceTimer = null
+            resolve(CANCEL_TIMED_OUT)
+          }, this.cancelGraceMs)
+          cancelGraceTimer.unref?.()
+        }
+        if (signal.aborted) {
+          arm()
+        } else {
+          onCancelGraceAbort = arm
+          signal.addEventListener('abort', arm, { once: true })
+        }
+      })
+
+      let res: PromptResponse
+      try {
+        const raced = await Promise.race([promptPromise, connExitPromise, cancelGracePromise])
+        if (raced === CANCEL_TIMED_OUT) {
+          cancelGraceTimedOut = true
+          emitTracked({
+            type: 'run-cancelled',
+            sessionId: req.sessionId,
+            runId: req.runId,
+            runtimeId: this.id,
+            ts: Date.now(),
+          })
+          return
+        }
+        res = raced
+      } finally {
+        if (cancelGraceTimer) {
+          clearTimeout(cancelGraceTimer)
+          cancelGraceTimer = null
+        }
+        if (onCancelGraceAbort) {
+          signal.removeEventListener('abort', onCancelGraceAbort)
+          onCancelGraceAbort = null
+        }
+      }
 
       const promptUsage = (res as unknown as {
         usage?: {
@@ -2882,9 +3173,11 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
         })
         return
       }
-      const detailed = attachStderrDetail(err, this.conn)
-      // 重置失效连接，以便下次尝试时干净地重连。
-      this.dispose()
+      const detailed = attachStderrDetail(err, activeConn ?? this.conn)
+      // 仅在出错连接仍是当前连接时重置，避免误杀已重连的新连接。
+      if (!activeConn || this.conn === activeConn) {
+        this.dispose()
+      }
       emitTracked({
         type: 'run-error',
         sessionId: req.sessionId,
@@ -2896,14 +3189,26 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       })
     } finally {
       signal.removeEventListener('abort', onAbort)
-      if (acpSessionId) {
+      this.activeSessionByRun.delete(req.runId)
+      this.activeConnByRun.delete(req.runId)
+      if (acpSessionId && this.activeRunByAcpSession.get(acpSessionId)?.runId === req.runId) {
         this.activeRunByAcpSession.delete(acpSessionId)
         const prefix = `${acpSessionId}:`
         for (const key of Array.from(this.toolSnapshots.keys())) {
           if (key.startsWith(prefix)) this.toolSnapshots.delete(key)
         }
       }
-      this.activeSessionByRun.delete(req.runId)
+      if (cancelGraceTimedOut && acpSessionId) {
+        this.clearAcpSessionState(acpSessionId, req.sessionId)
+        const hasOtherActiveOnConn =
+          Boolean(activeConn) &&
+          Array.from(this.activeRunByAcpSession.values()).some((r) => r.conn === activeConn)
+        if (!hasOtherActiveOnConn && (!activeConn || this.conn === activeConn)) {
+          this.dispose()
+        } else if (hasOtherActiveOnConn && activeConn && supportsSessionCloseCap(this.initInfo)) {
+          void activeConn.request('session/close', { sessionId: acpSessionId }).catch(() => undefined)
+        }
+      }
     }
   }
 
@@ -2964,8 +3269,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
 
   async cancel(runId: string): Promise<void> {
     const acpSessionId = this.activeSessionByRun.get(runId)
-    if (acpSessionId && this.conn) {
-      await this.conn.notify('session/cancel', { sessionId: acpSessionId }).catch(() => undefined)
+    const conn = this.activeConnByRun.get(runId) ?? this.conn
+    if (acpSessionId && conn) {
+      await withTimeout(
+        conn.notify('session/cancel', { sessionId: acpSessionId }),
+        ACP_CANCEL_NOTIFY_TIMEOUT_MS,
+        'ACP session/cancel'
+      ).catch(() => undefined)
     }
   }
 
@@ -2985,6 +3295,7 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
     this.suppressingModeUpdates.clear()
     this.activeRunByAcpSession.clear()
     this.activeSessionByRun.clear()
+    this.activeConnByRun.clear()
     this.toolSnapshots.clear()
     conn?.close()
   }

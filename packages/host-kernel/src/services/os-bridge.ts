@@ -121,6 +121,7 @@ export type AltTabHookEvent =
   | { type: 'win-w' }
   | { type: 'win-arrow'; dir: HyprDirection }
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
+  | { type: 'shift-win-arrow'; dir: 'l' | 'r' }
   | { type: 'win-n' }
   | { type: 'win-m' }
   | { type: 'alt-space' }

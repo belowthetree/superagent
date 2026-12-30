@@ -798,14 +798,22 @@ export interface AgentApprovalRequest {
   createdAt: number
 }
 
+export interface AgentQuestionOption {
+  value: string
+  label: string
+  description?: string
+}
+
 export interface AgentQuestionField {
   key: string
+  /** 可选短标题（如 Codex requestUserInput 的 header，用于多提问页签标签） */
+  header?: string
   label: string
   description?: string
   type: 'string' | 'number' | 'boolean' | 'select'
   required?: boolean
   defaultValue?: string | number | boolean
-  options?: Array<{ value: string; label: string }>
+  options?: AgentQuestionOption[]
 }
 
 export interface AgentQuestionRequest {
@@ -1100,6 +1108,10 @@ export interface AgentSessionMeta {
   tabOrder?: number
   /** 页签显示名（未显式设置时按 subagentName / 模型短名派生） */
   tabLabel?: string
+  /** 标记页签名称是否由用户手动重命名（手动重命名优先于用户输入自动标题） */
+  tabLabelCustom?: boolean
+  /** 该页签内用户输入的首条消息文本（单行规范化并在超长时截断，用于 Agent 页签标题） */
+  firstUserPrompt?: string
   /** 页签级归档标记（关闭单页签置为 true；与整会话 archived 严格区分） */
   tabArchived?: boolean
   /** 页签归档时间戳 */
@@ -1347,7 +1359,14 @@ export interface AgentOverlayContext {
 }
 
 export type AgentEvent =
-  | { type: 'run-start'; sessionId: string; runId: string; runtimeId: string; ts: number }
+  | {
+      type: 'run-start'
+      sessionId: string
+      runId: string
+      runtimeId: string
+      userMessage?: AgentSessionMessage
+      ts: number
+    }
   | { type: 'text-delta'; sessionId: string; runId: string; delta: string; ts: number }
   | { type: 'reasoning-delta'; sessionId: string; runId: string; delta: string; ts: number }
   | {

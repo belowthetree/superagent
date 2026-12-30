@@ -1793,6 +1793,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       const session = await this.resolveRouterSession(router)
       turn.sessionId = session.id
       this.enqueueExternalTurn(router.id, turn, 'queue')
+      void this.drainRouterQueue(router.id)
       return { sessionId: session.id, queued: true }
     }
     const started = await this.executeRouterTurn(router, turn)

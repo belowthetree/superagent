@@ -7,6 +7,7 @@ import {
   type AgentEvent,
   type AgentExternalRuntimeConfig,
   type AgentQuestionField,
+  type AgentQuestionOption,
   type AgentQuestionResponse,
   type AgentResolvedImageAttachment,
   type AgentSlashCommand,
@@ -288,26 +289,33 @@ function buildQuestionFieldsFromCodex(rawQuestions: unknown): AgentQuestionField
   for (let i = 0; i < rawQuestions.length; i += 1) {
     const q = rawQuestions[i]
     if (!isRecord(q)) continue
-    const key = (typeof q.id === 'string' && q.id) || (typeof q.header === 'string' && q.header) || `q${i + 1}`
+    const header = typeof q.header === 'string' && q.header.trim() ? q.header.trim() : undefined
+    const key = (typeof q.id === 'string' && q.id) || header || `q${i + 1}`
     const label =
       (typeof q.question === 'string' && q.question) ||
-      (typeof q.header === 'string' && q.header) ||
+      header ||
       key
     const rawOptions = Array.isArray(q.options) ? q.options : []
-    const options = rawOptions
-      .map((opt) => {
+    const options: AgentQuestionOption[] = rawOptions
+      .map((opt): AgentQuestionOption | null => {
         if (typeof opt === 'string') return { value: opt, label: opt }
         if (isRecord(opt) && typeof opt.label === 'string') {
+          const description =
+            typeof opt.description === 'string' && opt.description.trim()
+              ? opt.description.trim()
+              : undefined
           return {
             value: typeof opt.value === 'string' ? opt.value : opt.label,
             label: opt.label,
+            ...(description ? { description } : {}),
           }
         }
         return null
       })
-      .filter((x): x is { value: string; label: string } => x !== null)
+      .filter((x): x is AgentQuestionOption => x !== null)
     fields.push({
       key,
+      ...(header ? { header } : {}),
       label,
       type: options.length > 0 ? 'select' : 'string',
       required: true,
@@ -396,6 +404,68 @@ function extractUsageFromNotification(params: unknown): AgentUsageSnapshot | und
   }
 }
 
+const CODEX_SETUP_TIMEOUT_MS = 35_000
+const CODEX_CANCEL_TIMEOUT_MS = 1_500
+
+function createCodexAbortError(message = 'Cancelled'): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs?: number,
+  timeoutLabel?: string
+): Promise<T> {
+  void promise.catch(() => undefined)
+  if (signal.aborted) {
+    return Promise.reject(createCodexAbortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      signal.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(createCodexAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new Error(`${timeoutLabel ?? 'Codex 请求'} 超时 (${timeoutMs}ms)`))
+      }, timeoutMs)
+      timer.unref?.()
+    }
+    promise.then(
+      (val) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(val)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(err)
+      }
+    )
+  })
+}
+
 export const defaultCodexConnectionFactory: CodexConnectionFactory = async (
   _id,
   config,
@@ -416,6 +486,7 @@ export const defaultCodexConnectionFactory: CodexConnectionFactory = async (
 
   let nextId = 1
   let closed = false
+  let exitNotified = false
   let stdoutBuf = ''
   let stderrBuf = ''
   const pending = new Map<
@@ -423,6 +494,12 @@ export const defaultCodexConnectionFactory: CodexConnectionFactory = async (
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >()
   const exitListeners = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>()
+
+  const notifyExitOnce = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (exitNotified) return
+    exitNotified = true
+    for (const listener of exitListeners) listener(code, signal)
+  }
 
   const writeJson = (payload: Record<string, unknown>) => {
     if (closed || !child.stdin || child.stdin.destroyed) return
@@ -518,12 +595,13 @@ export const defaultCodexConnectionFactory: CodexConnectionFactory = async (
         `Codex app-server exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`
       )
     )
-    for (const listener of exitListeners) listener(code, signal)
+    notifyExitOnce(code, signal)
   })
 
   child.on('error', (err) => {
     closed = true
     failPending(err)
+    notifyExitOnce(null, null)
   })
 
   return {
@@ -978,7 +1056,10 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
         sessionId: active.localSessionId,
         runId: active.runId,
         runtimeId: this.id,
-        message: fields[0]?.label || 'Codex 需要你的确认',
+        message:
+          fields.length > 1
+            ? 'Codex 需要你确认以下问题'
+            : fields[0]?.label || 'Codex 需要你的确认',
         mode: 'form',
         fields,
       })
@@ -1439,6 +1520,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     let isNewThread = false
     let attachedHostMcp = false
     let turnId: string | null = null
+    let cancelledEmitted = false
 
     const onAbort = () => {
       if (threadId && turnId && this.conn) {
@@ -1447,22 +1529,32 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       const active = threadId ? this.activeRunByThread.get(threadId) : undefined
       if (active && !active.settled) {
         active.settled = true
-        this.activeRunByThread.delete(threadId!)
+        if (this.activeRunByThread.get(threadId!) === active) {
+          this.activeRunByThread.delete(threadId!)
+        }
         this.activeThreadByRun.delete(active.runId)
-        active.emit({
-          type: 'run-cancelled',
-          sessionId: active.localSessionId,
-          runId: active.runId,
-          runtimeId: this.id,
-          ts: Date.now(),
-        })
+        if (!cancelledEmitted) {
+          cancelledEmitted = true
+          active.emit({
+            type: 'run-cancelled',
+            sessionId: active.localSessionId,
+            runId: active.runId,
+            runtimeId: this.id,
+            ts: Date.now(),
+          })
+        }
         active.resolveDone()
       }
     }
     signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const conn = await this.ensureConnection()
+      const conn = await raceWithAbort(
+        this.ensureConnection(),
+        signal,
+        CODEX_SETUP_TIMEOUT_MS,
+        'Codex 连接'
+      )
       if (signal.aborted) {
         emit({
           type: 'run-cancelled',
@@ -1538,7 +1630,12 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
           ...(developerInstructions ? { developerInstructions } : {}),
           ...(Object.keys(innerConfig).length > 0 ? { config: innerConfig } : {}),
         }
-        const started = await conn.request<unknown>('thread/start', startParams)
+        const started = await raceWithAbort(
+          conn.request<unknown>('thread/start', startParams),
+          signal,
+          CODEX_SETUP_TIMEOUT_MS,
+          'Codex thread/start'
+        )
         const startedRec = isRecord(started) ? started : {}
         const threadObj = isRecord(startedRec.thread) ? startedRec.thread : null
         const newId = typeof threadObj?.id === 'string' ? threadObj.id : undefined
@@ -1610,8 +1707,9 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       this.activeRunByThread.set(threadId, activeRun)
       this.activeThreadByRun.set(req.runId, threadId)
 
-      const turnResp = await conn.request<unknown>('turn/start', {
-        threadId,
+      const capturedThreadId = threadId
+      const rawTurnStartPromise = conn.request<unknown>('turn/start', {
+        threadId: capturedThreadId,
         input: turnInput,
         cwd,
         ...(explicitModel ? { model: explicitModel } : {}),
@@ -1624,6 +1722,26 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
             }
           : {}),
       })
+      void rawTurnStartPromise.then(
+        (lateResp) => {
+          if (!signal.aborted && !activeRun.settled) return
+          const lateRec = isRecord(lateResp) ? lateResp : {}
+          const lateTurn = isRecord(lateRec.turn) ? lateRec.turn : null
+          const lateTurnId = typeof lateTurn?.id === 'string' ? lateTurn.id : null
+          if (lateTurnId && !turnId) {
+            void conn
+              .request('turn/interrupt', { threadId: capturedThreadId, turnId: lateTurnId })
+              .catch(() => undefined)
+          }
+        },
+        () => undefined
+      )
+      const turnResp = await raceWithAbort(
+        rawTurnStartPromise,
+        signal,
+        CODEX_SETUP_TIMEOUT_MS,
+        'Codex turn/start'
+      )
       const turnRec = isRecord(turnResp) ? turnResp : {}
       const turnObj = isRecord(turnRec.turn) ? turnRec.turn : null
       turnId = typeof turnObj?.id === 'string' ? turnObj.id : null
@@ -1636,21 +1754,26 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     } catch (err) {
       if (threadId) {
         const active = this.activeRunByThread.get(threadId)
-        if (active && !active.settled) {
-          active.settled = true
-          active.resolveDone()
+        if (active && active.runId === req.runId) {
+          if (!active.settled) {
+            active.settled = true
+            active.resolveDone()
+          }
+          this.activeRunByThread.delete(threadId)
         }
-        this.activeRunByThread.delete(threadId)
       }
       this.activeThreadByRun.delete(req.runId)
       if (signal.aborted) {
-        emit({
-          type: 'run-cancelled',
-          sessionId: req.sessionId,
-          runId: req.runId,
-          runtimeId: this.id,
-          ts: Date.now(),
-        })
+        if (!cancelledEmitted) {
+          cancelledEmitted = true
+          emit({
+            type: 'run-cancelled',
+            sessionId: req.sessionId,
+            runId: req.runId,
+            runtimeId: this.id,
+            ts: Date.now(),
+          })
+        }
       } else {
         emit({
           type: 'run-error',
@@ -1746,9 +1869,18 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     if (!threadId) return
     const active = this.activeRunByThread.get(threadId)
     if (active?.turnId && this.conn) {
-      await this.conn
+      let timer: NodeJS.Timeout | undefined
+      const interruptPromise = this.conn
         .request('turn/interrupt', { threadId, turnId: active.turnId })
         .catch(() => undefined)
+      await Promise.race([
+        interruptPromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, CODEX_CANCEL_TIMEOUT_MS)
+          timer.unref?.()
+        }),
+      ])
+      if (timer) clearTimeout(timer)
     }
   }
 

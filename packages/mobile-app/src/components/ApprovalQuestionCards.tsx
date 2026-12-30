@@ -1,12 +1,73 @@
 import React, { useState } from 'react'
-import { ExternalLink, HelpCircle, ShieldAlert } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, ExternalLink, HelpCircle, ShieldAlert } from 'lucide-react'
 import type {
   AgentApprovalDecision,
   AgentApprovalRequest,
+  AgentQuestionField,
   AgentQuestionRequest,
   AgentQuestionResponse,
 } from '@superagent/shared'
 import { isSafeExternalHttpUrl } from '../lib/network-policy'
+
+function buildDefaultValues(
+  question: Pick<AgentQuestionRequest, 'fields'>
+): Record<string, string | number | boolean> {
+  const init: Record<string, string | number | boolean> = {}
+  for (const f of question.fields) {
+    if (f.defaultValue !== undefined) init[f.key] = f.defaultValue
+    else if (f.type === 'boolean') init[f.key] = false
+    else if (f.type === 'number') init[f.key] = 0
+    else if (f.type === 'select' && f.options?.[0]) init[f.key] = f.options[0].value
+    else init[f.key] = ''
+  }
+  return init
+}
+
+function getFieldTabLabel(field: AgentQuestionField, index: number): string {
+  const raw = (field.header?.trim() || field.label.trim() || field.key || `Q${index + 1}`).replace(
+    /\s+/g,
+    ' '
+  )
+  return raw.length > 14 ? `${raw.slice(0, 14)}…` : raw
+}
+
+function isFieldAnswered(
+  field: AgentQuestionField,
+  value: string | number | boolean | undefined
+): boolean {
+  if (field.type === 'boolean') return typeof value === 'boolean'
+  if (field.type === 'number') {
+    if (typeof value === 'number') return Number.isFinite(value)
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      return trimmed.length > 0 && Number.isFinite(Number(trimmed))
+    }
+    return false
+  }
+  if (field.type === 'select') return typeof value === 'string' && value.length > 0
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function normalizeValuesForSubmit(
+  fields: readonly AgentQuestionField[],
+  values: Record<string, string | number | boolean>
+): Record<string, string | number | boolean> {
+  const normalized: Record<string, string | number | boolean> = { ...values }
+  for (const field of fields) {
+    if (field.type !== 'number') continue
+    const raw = normalized[field.key]
+    if (typeof raw === 'number' && Number.isFinite(raw)) continue
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const parsed = Number(raw.trim())
+      if (Number.isFinite(parsed)) {
+        normalized[field.key] = parsed
+        continue
+      }
+    }
+    normalized[field.key] = typeof field.defaultValue === 'number' ? field.defaultValue : 0
+  }
+  return normalized
+}
 
 export const ApprovalCard: React.FC<{
   approval: AgentApprovalRequest
@@ -85,39 +146,73 @@ export const ApprovalCard: React.FC<{
 export const QuestionCard: React.FC<{
   question: AgentQuestionRequest
   onRespond: (questionId: string, response: AgentQuestionResponse) => Promise<void>
-}> = ({ question, onRespond }) => {
+  draftValues?: Record<string, string | number | boolean>
+  onChangeDraft?: (key: string, value: string | number | boolean) => void
+}> = ({ question, onRespond, draftValues, onChangeDraft }) => {
   const [busy, setBusy] = useState(false)
-  const [values, setValues] = useState<Record<string, string | number | boolean>>(() => {
-    const init: Record<string, string | number | boolean> = {}
-    for (const f of question.fields) {
-      if (f.defaultValue !== undefined) init[f.key] = f.defaultValue
-      else if (f.type === 'boolean') init[f.key] = false
-      else if (f.type === 'number') init[f.key] = 0
-      else if (f.type === 'select' && f.options?.[0]) init[f.key] = f.options[0].value
-      else init[f.key] = ''
+  const [localValues, setLocalValues] = useState<Record<string, string | number | boolean>>(() =>
+    buildDefaultValues(question)
+  )
+  const [activeFieldIdx, setActiveFieldIdx] = useState(0)
+
+  const values: Record<string, string | number | boolean> = {
+    ...buildDefaultValues(question),
+    ...(draftValues ?? localValues),
+  }
+
+  const updateField = (key: string, value: string | number | boolean) => {
+    if (onChangeDraft) {
+      onChangeDraft(key, value)
+    } else {
+      setLocalValues((prev) => ({ ...prev, [key]: value }))
     }
-    return init
-  })
+  }
 
   const submit = async (action: AgentQuestionResponse['action']) => {
     setBusy(true)
     try {
       await onRespond(
         question.questionId,
-        action === 'accept' ? { action, content: values } : { action }
+        action === 'accept'
+          ? { action, content: normalizeValuesForSubmit(question.fields, values) }
+          : { action }
       )
     } finally {
       setBusy(false)
     }
   }
 
+  const fields = question.fields
+  const safeFieldIdx =
+    fields.length > 0 ? Math.max(0, Math.min(activeFieldIdx, fields.length - 1)) : 0
+  const activeField = fields[safeFieldIdx]
+  const showGroupMessage =
+    Boolean(question.message?.trim()) &&
+    (fields.length !== 1 || question.message.trim() !== fields[0].label.trim())
+
   return (
     <div className="m-card p-3 flex flex-col gap-2.5" style={{ borderColor: 'var(--desk-accent)' }}>
-      <div className="flex items-center gap-2">
-        <HelpCircle size={15} style={{ color: 'var(--desk-accent)' }} />
-        <span className="font-semibold text-[13px]">Agent 提问</span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <HelpCircle size={15} style={{ color: 'var(--desk-accent)' }} />
+          <span className="font-semibold text-[13px]">Agent 提问</span>
+        </div>
+        {fields.length > 1 && (
+          <span
+            className="tabular-nums text-[10.5px] px-2 py-0.5 rounded-full"
+            style={{ background: 'var(--desk-bg-control)', color: 'var(--desk-text-secondary)' }}
+          >
+            {safeFieldIdx + 1} / {fields.length}
+          </span>
+        )}
       </div>
-      <div className="text-[12.5px]">{question.message}</div>
+
+      {showGroupMessage && (
+        <div className="text-[12.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+          {question.message}
+        </div>
+      )}
+
       {question.mode === 'url' && question.url && (
         isSafeExternalHttpUrl(question.url) ? (
           <a
@@ -135,52 +230,217 @@ export const QuestionCard: React.FC<{
           </div>
         )
       )}
-      {question.fields.map((field) => (
-        <label key={field.key} className="flex flex-col gap-1 text-[12px]">
-          <span style={{ color: 'var(--desk-text-secondary)' }}>
-            {field.label}
-            {field.required ? ' *' : ''}
-          </span>
-          {field.type === 'boolean' ? (
-            <input
-              type="checkbox"
-              checked={Boolean(values[field.key])}
-              onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.checked }))}
-            />
-          ) : field.type === 'select' && field.options ? (
-            <select
-              value={String(values[field.key] ?? '')}
-              onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
-              className="m-field"
+
+      {fields.length > 1 && (
+        <div
+          role="tablist"
+          aria-label="问题列表"
+          data-question-field-tabs="true"
+          className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+        >
+          {fields.map((field, idx) => {
+            const selected = idx === safeFieldIdx
+            const answered = isFieldAnswered(field, values[field.key])
+            return (
+              <button
+                key={field.key}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                data-question-field-tab={field.key}
+                onClick={() => setActiveFieldIdx(idx)}
+                className="shrink-0 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5"
+                style={{
+                  background: selected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
+                  color: selected ? 'var(--desk-text-primary)' : 'var(--desk-text-secondary)',
+                  border: selected
+                    ? '1px solid var(--desk-accent)'
+                    : '1px solid var(--desk-separator)',
+                }}
+              >
+                <span className="truncate max-w-[120px]">
+                  {idx + 1}. {getFieldTabLabel(field, idx)}
+                </span>
+                {answered && (
+                  <Check size={11} className="shrink-0" style={{ color: 'var(--desk-success)' }} />
+                )}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {activeField && (
+        <div className="flex flex-col gap-1.5 text-[12px]">
+          <div className="font-medium">
+            {activeField.label}
+            {activeField.required ? <span style={{ color: 'var(--desk-danger)' }}> *</span> : null}
+          </div>
+          {activeField.description && (
+            <span className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+              {activeField.description}
+            </span>
+          )}
+          {activeField.type === 'select' &&
+          activeField.options &&
+          activeField.options.length > 0 ? (
+            <div
+              role="radiogroup"
+              aria-label={activeField.label}
+              data-question-options={activeField.key}
+              className="flex flex-col gap-1.5"
             >
-              {field.options.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          ) : field.type === 'number' ? (
+              {activeField.options.map((opt) => {
+                const selected = String(values[activeField.key] ?? '') === opt.value
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    data-question-option-value={opt.value}
+                    onClick={() => updateField(activeField.key, opt.value)}
+                    className="w-full text-left rounded-lg px-3 py-2 flex items-start gap-2.5"
+                    style={{
+                      background: selected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
+                      border: selected
+                        ? '1px solid var(--desk-accent)'
+                        : '1px solid var(--desk-separator)',
+                      color: 'var(--desk-text-primary)',
+                    }}
+                  >
+                    <span
+                      className="mt-0.5 w-4 h-4 rounded-full shrink-0 flex items-center justify-center"
+                      style={{
+                        border: selected
+                          ? '2px solid var(--desk-accent)'
+                          : '1.5px solid var(--desk-text-secondary)',
+                      }}
+                    >
+                      {selected && (
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ background: 'var(--desk-accent)' }}
+                        />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+                      <span className="text-[12px] font-medium break-words">{opt.label}</span>
+                      {opt.description && (
+                        <span className="text-[11px] break-words" style={{ color: 'var(--desk-text-secondary)' }}>
+                          {opt.description}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          ) : activeField.type === 'boolean' ? (
+            <div
+              role="radiogroup"
+              aria-label={activeField.label}
+              data-question-options={activeField.key}
+              className="grid grid-cols-2 gap-1.5"
+            >
+              {[
+                { value: true, label: '是' },
+                { value: false, label: '否' },
+              ].map((opt) => {
+                const selected = Boolean(values[activeField.key]) === opt.value
+                return (
+                  <button
+                    key={String(opt.value)}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    data-question-option-value={String(opt.value)}
+                    onClick={() => updateField(activeField.key, opt.value)}
+                    className="rounded-lg px-3 py-2 flex items-center gap-2"
+                    style={{
+                      background: selected ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
+                      border: selected
+                        ? '1px solid var(--desk-accent)'
+                        : '1px solid var(--desk-separator)',
+                      color: 'var(--desk-text-primary)',
+                    }}
+                  >
+                    <span
+                      className="w-4 h-4 rounded-full shrink-0 flex items-center justify-center"
+                      style={{
+                        border: selected
+                          ? '2px solid var(--desk-accent)'
+                          : '1.5px solid var(--desk-text-secondary)',
+                      }}
+                    >
+                      {selected && (
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ background: 'var(--desk-accent)' }}
+                        />
+                      )}
+                    </span>
+                    <span className="text-[12px] font-medium">{opt.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+          ) : activeField.type === 'number' ? (
             <input
               type="number"
-              value={Number(values[field.key] ?? 0)}
-              onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: Number(e.target.value) }))}
+              value={
+                typeof values[activeField.key] === 'number' &&
+                !Number.isFinite(values[activeField.key] as number)
+                  ? ''
+                  : String(values[activeField.key] ?? '')
+              }
+              onChange={(e) => {
+                const raw = e.target.value
+                if (raw === '' || raw === '-' || raw.endsWith('.')) {
+                  updateField(activeField.key, raw)
+                } else {
+                  const parsed = Number(raw)
+                  updateField(activeField.key, Number.isFinite(parsed) ? parsed : raw)
+                }
+              }}
               className="m-field"
             />
           ) : (
             <input
               type="text"
-              value={String(values[field.key] ?? '')}
-              onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
+              value={String(values[activeField.key] ?? '')}
+              onChange={(e) => updateField(activeField.key, e.target.value)}
               className="m-field"
             />
           )}
-          {field.description && (
-            <span className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-              {field.description}
-            </span>
-          )}
-        </label>
-      ))}
+        </div>
+      )}
+
+      {fields.length > 1 && (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={safeFieldIdx === 0}
+            onClick={() => setActiveFieldIdx(Math.max(0, safeFieldIdx - 1))}
+            className="m-btn text-[11.5px] py-1 flex items-center gap-1"
+            style={{ opacity: safeFieldIdx === 0 ? 0.45 : 1 }}
+          >
+            <ChevronLeft size={13} />
+            上一题
+          </button>
+          <button
+            type="button"
+            disabled={safeFieldIdx >= fields.length - 1}
+            onClick={() => setActiveFieldIdx(Math.min(fields.length - 1, safeFieldIdx + 1))}
+            className="m-btn text-[11.5px] py-1 flex items-center gap-1"
+            style={{ opacity: safeFieldIdx >= fields.length - 1 ? 0.45 : 1 }}
+          >
+            下一题
+            <ChevronRight size={13} />
+          </button>
+        </div>
+      )}
+
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -207,6 +467,87 @@ export const QuestionCard: React.FC<{
           取消
         </button>
       </div>
+    </div>
+  )
+}
+
+export const QuestionTabsGroup: React.FC<{
+  questions: readonly AgentQuestionRequest[]
+  onRespond: (questionId: string, response: AgentQuestionResponse) => Promise<void>
+}> = ({ questions, onRespond }) => {
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null)
+  const [draftsById, setDraftsById] = useState<
+    Record<string, Record<string, string | number | boolean>>
+  >({})
+
+  if (questions.length === 0) return null
+
+  const activeQuestion =
+    questions.find((q) => q.questionId === activeRequestId) ?? questions[0]
+
+  const handleRespond = async (questionId: string, response: AgentQuestionResponse) => {
+    await onRespond(questionId, response)
+    setDraftsById((prev) => {
+      if (!(questionId in prev)) return prev
+      const next = { ...prev }
+      delete next[questionId]
+      return next
+    })
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      {questions.length > 1 && (
+        <div
+          role="tablist"
+          aria-label="待回答的提问"
+          data-question-request-tabs="true"
+          className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+        >
+          {questions.map((q, idx) => {
+            const selected = q.questionId === activeQuestion.questionId
+            const rawLabel = (q.message?.trim() || `提问 ${idx + 1}`).replace(/\s+/g, ' ')
+            const shortLabel = rawLabel.length > 14 ? `${rawLabel.slice(0, 14)}…` : rawLabel
+            return (
+              <button
+                key={q.questionId}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                data-question-request-tab={q.questionId}
+                onClick={() => setActiveRequestId(q.questionId)}
+                className="shrink-0 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5"
+                style={{
+                  background: selected ? 'var(--desk-accent)' : 'var(--desk-bg-control)',
+                  color: selected ? 'var(--desk-text-on-accent)' : 'var(--desk-text-secondary)',
+                  border: selected
+                    ? '1px solid var(--desk-accent)'
+                    : '1px solid var(--desk-separator)',
+                }}
+              >
+                <span>提问 {idx + 1}</span>
+                <span className="truncate max-w-[110px]">{shortLabel}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+      <QuestionCard
+        key={activeQuestion.questionId}
+        question={activeQuestion}
+        draftValues={draftsById[activeQuestion.questionId]}
+        onChangeDraft={(key, value) =>
+          setDraftsById((prev) => ({
+            ...prev,
+            [activeQuestion.questionId]: {
+              ...buildDefaultValues(activeQuestion),
+              ...(prev[activeQuestion.questionId] ?? {}),
+              [key]: value,
+            },
+          }))
+        }
+        onRespond={handleRespond}
+      />
     </div>
   )
 }

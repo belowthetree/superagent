@@ -60,7 +60,7 @@ export interface WindowLayoutManagerDeps {
   ) => { applied: string[]; failed: string[] }
   getWorkArea: (displayId?: string) => SimpleRect
   emitState: (state: WindowManagerState) => void
-  emitDeckState?: (state: DeckState) => void
+  emitDeckState?: (state: DeckState, opts?: { skipFocusHome?: boolean }) => void
   emitSnapPreview: (preview: SnapPreviewState) => void
   pinDesktopToBottom: (displayId?: string) => void
   getDesktopHwnd: () => string | null
@@ -861,7 +861,7 @@ export class WindowLayoutManager {
     }
 
     if (options?.emit !== false) {
-      this.deps.emitDeckState?.(state)
+      this.deps.emitDeckState?.(state, options?.skipFocusHome ? { skipFocusHome: true } : undefined)
       this.deps.emitState(this.getState())
     }
     return state
@@ -1087,6 +1087,46 @@ export class WindowLayoutManager {
       }
     }
     return null
+  }
+
+  private findDisplayForWindowMove(fromId: string, dir: 'l' | 'r'): DisplayMetrics | null {
+    const managed = this.getManagedDisplaysSafe()
+    if (managed.length <= 1) return null
+    const adj = findAdjacentDisplay(managed, fromId, dir)
+    if (adj && adj.id !== fromId) return adj
+    const sorted = [...managed].sort((a, b) => {
+      if (a.boundsPx.x !== b.boundsPx.x) return a.boundsPx.x - b.boundsPx.x
+      if (a.boundsPx.y !== b.boundsPx.y) return a.boundsPx.y - b.boundsPx.y
+      return Number(!a.isPrimary) - Number(!b.isPrimary)
+    })
+    const startIdx = sorted.findIndex((d) => d.id === fromId)
+    if (startIdx < 0) return null
+    const step = dir === 'r' ? 1 : -1
+    const next = sorted[(startIdx + step + sorted.length) % sorted.length]
+    return next && next.id !== fromId ? next : null
+  }
+
+  private computeMovedFreeRect(
+    bounds: SimpleRect | undefined,
+    srcArea: SimpleRect,
+    targetArea: SimpleRect
+  ): SimpleRect {
+    const minW = Math.min(320, targetArea.w)
+    const minH = Math.min(240, targetArea.h)
+    const rawW = bounds ? bounds.w : Math.round(targetArea.w * 0.75)
+    const rawH = bounds ? bounds.h : Math.round(targetArea.h * 0.8)
+    const w = Math.round(Math.max(minW, Math.min(rawW, targetArea.w)))
+    const h = Math.round(Math.max(minH, Math.min(rawH, targetArea.h)))
+    const relX = bounds ? bounds.x - srcArea.x : Math.round((targetArea.w - w) / 2)
+    const relY = bounds ? bounds.y - srcArea.y : Math.round((targetArea.h - h) / 2)
+    const clampedX = Math.round(Math.max(0, Math.min(relX, Math.max(0, targetArea.w - w))))
+    const clampedY = Math.round(Math.max(0, Math.min(relY, Math.max(0, targetArea.h - h))))
+    return {
+      x: Math.round(targetArea.x + clampedX),
+      y: Math.round(targetArea.y + clampedY),
+      w,
+      h,
+    }
   }
 
   private focusDisplayFromDirection(targetId: string, dir: 'l' | 'r'): void {
@@ -2691,23 +2731,177 @@ export class WindowLayoutManager {
     return false
   }
 
+  moveActiveWindowToDisplay(dir: 'l' | 'r'): boolean {
+    if (!this.hasDisplayTopology() || this.parkedFocusState) return false
+    const managed = this.getManagedDisplaysSafe()
+    if (managed.length <= 1) return false
+    const managedIds = new Set(managed.map((d) => d.id))
+    const allWindows = this.deps.listWindows()
+    const fgExternal = allWindows.find(
+      (w) =>
+        w.isForeground &&
+        !w.isSuperagent &&
+        w.windowRole === 'managed' &&
+        !w.isMinimized &&
+        !this.uipiRejected.has(w.hwnd) &&
+        !this.isWindowParked(w.hwnd)
+    )
+    if (fgExternal?.displayId && !managedIds.has(fgExternal.displayId)) return false
+    const srcDisplayId = this.resolveNavDisplayId()
+    if (!managedIds.has(srcDisplayId)) return false
+    const target = this.findDisplayForWindowMove(srcDisplayId, dir)
+    if (!target || target.id === srcDisplayId) return false
+    const srcMode = this.getEffectiveMode(srcDisplayId)
+    const primaryId = this.getPrimaryDisplayId()
+    const isFloatingOnSrc = (candidateHwnd: string | null | undefined): candidateHwnd is string => {
+      if (!candidateHwnd || !this.floatingOverrides.has(candidateHwnd)) return false
+      const candidate = allWindows.find((w) => w.hwnd === candidateHwnd)
+      return Boolean(
+        candidate &&
+          !candidate.isSuperagent &&
+          candidate.windowRole === 'managed' &&
+          !candidate.isMinimized &&
+          !this.uipiRejected.has(candidate.hwnd) &&
+          !this.isWindowParked(candidate.hwnd) &&
+          (candidate.displayId ?? primaryId) === srcDisplayId
+      )
+    }
+    let activeHwnd: string | null = null
+    if (srcMode === 'agent-deck') {
+      if (fgExternal && isFloatingOnSrc(fgExternal.hwnd)) {
+        activeHwnd = fgExternal.hwnd
+      } else {
+        const deck = this.getOrCreateDeck(srcDisplayId)
+        if (
+          isHomeContainerPhase(deck.phase) ||
+          deck.phase === 'desktop' ||
+          deck.pageOrder.length === 0
+        ) {
+          return false
+        }
+        const idx = Math.max(0, Math.min(deck.activeIndex, deck.pageOrder.length - 1))
+        activeHwnd = deck.pageOrder[idx] ?? null
+      }
+    } else if (srcMode === 'tiling') {
+      const tree = this.trees.get(srcDisplayId)
+      const lastFocused = this.lastFocusedByDisplay.get(srcDisplayId)
+      if (
+        this.focusedHwnd &&
+        ((tree?.has(this.focusedHwnd) ?? false) || isFloatingOnSrc(this.focusedHwnd))
+      ) {
+        activeHwnd = this.focusedHwnd
+      } else if (
+        fgExternal &&
+        ((tree?.has(fgExternal.hwnd) ?? false) || isFloatingOnSrc(fgExternal.hwnd))
+      ) {
+        activeHwnd = fgExternal.hwnd
+      } else if (
+        lastFocused &&
+        ((tree?.has(lastFocused) ?? false) || isFloatingOnSrc(lastFocused))
+      ) {
+        activeHwnd = lastFocused
+      } else if (tree && tree.size() > 0) {
+        activeHwnd = tree.getLeafOrder()[0] ?? null
+      }
+    } else {
+      if (fgExternal && (fgExternal.displayId ?? primaryId) === srcDisplayId) {
+        activeHwnd = fgExternal.hwnd
+      } else if (this.focusedHwnd) {
+        const focusedWin = allWindows.find(
+          (w) =>
+            w.hwnd === this.focusedHwnd &&
+            !w.isSuperagent &&
+            w.windowRole === 'managed' &&
+            !w.isMinimized &&
+            !this.uipiRejected.has(w.hwnd) &&
+            !this.isWindowParked(w.hwnd) &&
+            (w.displayId ?? primaryId) === srcDisplayId
+        )
+        activeHwnd = focusedWin?.hwnd ?? null
+      }
+    }
+    if (!activeHwnd) return false
+    return this.moveWindowToDisplay(activeHwnd, target.id)
+  }
+
   moveWindowToDisplay(hwnd: string, targetDisplayId: string): boolean {
     if (!hwnd || !targetDisplayId) return false
-    const srcDisplayId = this.findDisplayForHwnd(hwnd)
+    const allWindows = this.deps.listWindows()
+    const win = allWindows.find((w) => w.hwnd === hwnd)
+    let srcDisplayId = this.findDisplayForHwnd(hwnd)
+    if (!srcDisplayId) {
+      if (
+        win &&
+        win.windowRole === 'managed' &&
+        !win.isSuperagent &&
+        !win.isMinimized &&
+        !this.uipiRejected.has(hwnd) &&
+        !this.isWindowParked(hwnd)
+      ) {
+        srcDisplayId = win.displayId ?? this.getPrimaryDisplayId()
+      }
+    }
     if (!srcDisplayId || srcDisplayId === targetDisplayId) return false
     if (this.hasDisplayTopology() && !this.getManagedDisplayIds().includes(targetDisplayId)) {
       return false
     }
     const srcMode = this.getEffectiveMode(srcDisplayId)
     const targetMode = this.getEffectiveMode(targetDisplayId)
-    if (srcMode === 'agent-deck' || targetMode === 'agent-deck') {
-      const win = this.deps.listWindows().find((w) => w.hwnd === hwnd)
+    const isFloating = this.floatingOverrides.has(hwnd)
+    const reason = `move-display:${targetDisplayId}`
+    if (isFloating) {
+      if (!win) return false
+      const srcTree = this.trees.get(srcDisplayId)
+      if (srcTree?.has(hwnd)) {
+        srcTree.remove(hwnd)
+        if (this.maximizedByDisplay.get(srcDisplayId) === hwnd) {
+          this.maximizedByDisplay.set(srcDisplayId, null)
+        }
+        this.applyDwindleTree(reason, srcDisplayId, undefined, false)
+      }
+      if (this.lastFocusedByDisplay.get(srcDisplayId) === hwnd) {
+        this.lastFocusedByDisplay.set(srcDisplayId, srcTree?.getLeafOrder()[0] ?? null)
+      }
+      const rect = this.computeMovedFreeRect(
+        win.bounds,
+        this.deps.getWorkArea(srcDisplayId),
+        this.deps.getWorkArea(targetDisplayId)
+      )
+      this.suppressUntil = Date.now() + 250
+      const res = this.deps.applyBatch([{ hwnd, rect }])
+      for (const bad of res.failed) this.uipiRejected.add(bad)
+      if (this.needsCrossDpiCompensation(srcDisplayId, targetDisplayId)) {
+        this.suppressUntil = Date.now() + 250
+        const comp = this.deps.applyBatch([{ hwnd, rect }])
+        for (const bad of comp.failed) this.uipiRejected.add(bad)
+      }
+      if (targetMode !== 'agent-deck') {
+        this.activeDeckDisplayId = null
+      }
+      this.focusedHwnd = hwnd
+      this.lastFocusedByDisplay.set(targetDisplayId, hwnd)
+      this.lastAction = reason
+      this.deps.emitState(this.getState())
+      this.deps.onDisplayActivity?.(targetDisplayId, 'wm-operation')
+      this.deps.focusWindow?.(hwnd)
+      return true
+    }
+    if (srcMode !== 'tiling' || targetMode !== 'tiling') {
+      if (srcMode === 'tiling' && !this.trees.get(srcDisplayId)?.has(hwnd) && !win) {
+        return false
+      }
+      let prevMeta: DeckPageInfo | undefined
+      let prevSavedRect: SimpleRect | undefined
+      const primaryId = this.getPrimaryDisplayId()
       if (srcMode === 'agent-deck') {
         const srcDeck = this.getOrCreateDeck(srcDisplayId)
+        prevMeta = srcDeck.metaByHwnd.get(hwnd)
+        prevSavedRect = srcDeck.savedPreDeckRects.get(hwnd)
         const snap = this.captureDeckSelectionSnapshot(srcDeck)
         srcDeck.pageOrder = srcDeck.pageOrder.filter((h) => h !== hwnd)
         srcDeck.metaByHwnd.delete(hwnd)
         srcDeck.lastAppliedRects.delete(hwnd)
+        srcDeck.savedPreDeckRects.delete(hwnd)
         this.reconcileDeckAfterPageOrderMutation(srcDeck, srcDisplayId, snap, {
           preserveDesktopPhase: false,
           syncLastActiveToActive: true,
@@ -2718,11 +2912,11 @@ export class WindowLayoutManager {
             srcDeck.pageOrder[srcDeck.activeIndex] ?? null
           )
         }
-        this.applyDeckLayout(srcDisplayId, `move-display:${targetDisplayId}`, {
+        this.applyDeckLayout(srcDisplayId, reason, {
           focusActive: false,
           skipFocusHome: true,
         })
-      } else {
+      } else if (srcMode === 'tiling') {
         const srcTree = this.trees.get(srcDisplayId)
         srcTree?.remove(hwnd)
         if (this.maximizedByDisplay.get(srcDisplayId) === hwnd) {
@@ -2731,8 +2925,48 @@ export class WindowLayoutManager {
         if (this.lastFocusedByDisplay.get(srcDisplayId) === hwnd) {
           this.lastFocusedByDisplay.set(srcDisplayId, srcTree?.getLeafOrder()[0] ?? null)
         }
-        this.applyDwindleTree(`move-display:${targetDisplayId}`, srcDisplayId, undefined, false)
+        this.applyDwindleTree(reason, srcDisplayId, undefined, false)
+      } else if (srcMode !== 'free') {
+        const srcRemaining = allWindows
+          .filter(
+            (w) =>
+              w.hwnd !== hwnd &&
+              w.windowRole === 'managed' &&
+              !w.isMinimized &&
+              !w.isSuperagent &&
+              !this.floatingOverrides.has(w.hwnd) &&
+              !this.uipiRejected.has(w.hwnd) &&
+              !this.isWindowParked(w.hwnd) &&
+              (this.hasDisplayTopology() ? (w.displayId ?? primaryId) : primaryId) === srcDisplayId
+          )
+          .map((w) => w.hwnd)
+        if (this.lastFocusedByDisplay.get(srcDisplayId) === hwnd) {
+          this.lastFocusedByDisplay.set(srcDisplayId, srcRemaining[0] ?? null)
+        }
+        const srcCfg = this.getOrCreateTree(srcDisplayId).getConfig()
+        const srcArea = this.deps.getWorkArea(srcDisplayId)
+        const srcStrategy = this.strategies.get(srcMode)
+        const srcRectMap = srcStrategy
+          ? srcStrategy.computeRects(srcRemaining, srcArea, {
+              gapsIn: srcCfg.gapsIn,
+              gapsOut: srcCfg.gapsOut,
+            })
+          : computeMonocleRects(srcRemaining, srcArea, srcCfg.gapsIn)
+        const srcPlacements = srcRemaining
+          .filter((id) => Boolean(srcRectMap[id]))
+          .map((id) => ({ hwnd: id, rect: srcRectMap[id] }))
+        if (srcPlacements.length > 0) {
+          this.suppressUntil = Date.now() + 250
+          const res = this.deps.applyBatch(srcPlacements)
+          for (const bad of res.failed) this.uipiRejected.add(bad)
+        }
+        this.managedCountByDisplay.set(srcDisplayId, srcRemaining.length)
+        this.recomputeManagedCount()
+      } else if (this.lastFocusedByDisplay.get(srcDisplayId) === hwnd) {
+        this.lastFocusedByDisplay.set(srcDisplayId, null)
       }
+
+      let compensatedRect: SimpleRect | null = null
       if (targetMode === 'agent-deck') {
         const dstDeck = this.getOrCreateDeck(targetDisplayId)
         if (!dstDeck.pageOrder.includes(hwnd)) dstDeck.pageOrder.push(hwnd)
@@ -2741,36 +2975,97 @@ export class WindowLayoutManager {
             hwnd: win.hwnd,
             title: win.title,
             processName: win.processName,
-            iconDataUrl: win.iconDataUrl,
+            iconDataUrl: win.iconDataUrl ?? prevMeta?.iconDataUrl,
           })
           if (!dstDeck.savedPreDeckRects.has(hwnd)) {
-            dstDeck.savedPreDeckRects.set(hwnd, { ...win.bounds })
+            dstDeck.savedPreDeckRects.set(
+              hwnd,
+              prevSavedRect ? { ...prevSavedRect } : { ...win.bounds }
+            )
+          }
+        } else if (prevMeta) {
+          dstDeck.metaByHwnd.set(hwnd, { ...prevMeta })
+          if (!dstDeck.savedPreDeckRects.has(hwnd) && prevSavedRect) {
+            dstDeck.savedPreDeckRects.set(hwnd, { ...prevSavedRect })
           }
         }
         dstDeck.activeIndex = dstDeck.pageOrder.indexOf(hwnd)
         dstDeck.lastActiveIndex = dstDeck.activeIndex
         dstDeck.phase = 'deck'
         dstDeck.lastNonHomePhase = 'deck'
-        this.applyDeckLayout(targetDisplayId, `move-display:${targetDisplayId}`, { focusActive: true })
-      } else {
+        this.activeDeckDisplayId = targetDisplayId
+        this.applyDeckLayout(targetDisplayId, reason, { focusActive: true })
+        compensatedRect = dstDeck.lastAppliedRects.get(hwnd) ?? null
+      } else if (targetMode === 'tiling') {
         const dstTree = this.getOrCreateTree(targetDisplayId)
         const targetArea = this.deps.getWorkArea(targetDisplayId)
         const lastTarget = this.lastFocusedByDisplay.get(targetDisplayId)
         const targetFocus = lastTarget && dstTree.has(lastTarget) ? lastTarget : null
         dstTree.insert(hwnd, targetFocus, targetArea)
-        this.applyDwindleTree(`move-display:${targetDisplayId}`, targetDisplayId)
-      }
-      if (this.needsCrossDpiCompensation(srcDisplayId, targetDisplayId)) {
-        const rect =
-          targetMode === 'agent-deck'
-            ? (this.deckByDisplay.get(targetDisplayId)?.lastAppliedRects.get(hwnd) ?? null)
-            : this.computeRenderedRectForHwnd(hwnd, targetDisplayId)
-        if (rect) {
+        const dstMax = this.maximizedByDisplay.get(targetDisplayId)
+        if (dstMax && dstMax !== hwnd) {
+          this.maximizedByDisplay.set(targetDisplayId, null)
+        }
+        this.activeDeckDisplayId = null
+        this.applyDwindleTree(reason, targetDisplayId)
+        compensatedRect = this.computeRenderedRectForHwnd(hwnd, targetDisplayId)
+      } else if (targetMode !== 'free') {
+        const dstIds = allWindows
+          .filter(
+            (w) =>
+              w.hwnd !== hwnd &&
+              w.windowRole === 'managed' &&
+              !w.isMinimized &&
+              !w.isSuperagent &&
+              !this.floatingOverrides.has(w.hwnd) &&
+              !this.uipiRejected.has(w.hwnd) &&
+              !this.isWindowParked(w.hwnd) &&
+              (this.hasDisplayTopology() ? (w.displayId ?? primaryId) : primaryId) === targetDisplayId
+          )
+          .map((w) => w.hwnd)
+        dstIds.push(hwnd)
+        const dstCfg = this.getOrCreateTree(targetDisplayId).getConfig()
+        const dstArea = this.deps.getWorkArea(targetDisplayId)
+        const dstStrategy = this.strategies.get(targetMode)
+        const dstRectMap = dstStrategy
+          ? dstStrategy.computeRects(dstIds, dstArea, {
+              gapsIn: dstCfg.gapsIn,
+              gapsOut: dstCfg.gapsOut,
+            })
+          : computeMonocleRects(dstIds, dstArea, dstCfg.gapsIn)
+        const dstPlacements = dstIds
+          .filter((id) => Boolean(dstRectMap[id]))
+          .map((id) => ({ hwnd: id, rect: dstRectMap[id] }))
+        if (dstPlacements.length > 0) {
           this.suppressUntil = Date.now() + 250
-          const res = this.deps.applyBatch([{ hwnd, rect }])
-          for (const bad of res.failed) {
-            this.uipiRejected.add(bad)
-          }
+          const res = this.deps.applyBatch(dstPlacements)
+          for (const bad of res.failed) this.uipiRejected.add(bad)
+        }
+        this.activeDeckDisplayId = null
+        this.managedCountByDisplay.set(targetDisplayId, dstIds.length)
+        this.recomputeManagedCount()
+        this.lastAction = reason
+        this.deps.emitState(this.getState())
+        compensatedRect = dstRectMap[hwnd] ?? null
+      } else {
+        const rect = this.computeMovedFreeRect(
+          win?.bounds,
+          this.deps.getWorkArea(srcDisplayId),
+          this.deps.getWorkArea(targetDisplayId)
+        )
+        this.suppressUntil = Date.now() + 250
+        const res = this.deps.applyBatch([{ hwnd, rect }])
+        for (const bad of res.failed) this.uipiRejected.add(bad)
+        this.activeDeckDisplayId = null
+        this.lastAction = reason
+        this.deps.emitState(this.getState())
+        compensatedRect = rect
+      }
+      if (this.needsCrossDpiCompensation(srcDisplayId, targetDisplayId) && compensatedRect) {
+        this.suppressUntil = Date.now() + 250
+        const res = this.deps.applyBatch([{ hwnd, rect: compensatedRect }])
+        for (const bad of res.failed) {
+          this.uipiRejected.add(bad)
         }
       }
       this.focusedHwnd = hwnd
@@ -2794,13 +3089,17 @@ export class WindowLayoutManager {
     if (this.maximizedByDisplay.get(srcDisplayId) === hwnd) {
       this.maximizedByDisplay.set(srcDisplayId, null)
     }
+    const dstMax = this.maximizedByDisplay.get(targetDisplayId)
+    if (dstMax && dstMax !== hwnd) {
+      this.maximizedByDisplay.set(targetDisplayId, null)
+    }
     const srcLast = this.lastFocusedByDisplay.get(srcDisplayId)
     if (srcLast === hwnd) {
       this.lastFocusedByDisplay.set(srcDisplayId, srcTree.getLeafOrder()[0] ?? null)
     }
+    this.activeDeckDisplayId = null
     this.focusedHwnd = hwnd
     this.lastFocusedByDisplay.set(targetDisplayId, hwnd)
-    const reason = `move-display:${targetDisplayId}`
     this.applyDwindleTree(reason, srcDisplayId, undefined, false)
     this.applyDwindleTree(reason, targetDisplayId)
     if (this.needsCrossDpiCompensation(srcDisplayId, targetDisplayId)) {

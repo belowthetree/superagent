@@ -13,6 +13,8 @@ import type {
 } from './schemas'
 
 export const NOTIFICATION_SLOT_ID = 'builtin.router-notifications'
+export const AGENT_SESSION_NOTIFICATION_ROUTER_ID = 'builtin:agent-session'
+export const AGENT_SESSION_NOTIFICATION_DURATION_MS = 5000
 export const NOTIFICATION_DEFAULT_DURATION_MS = 6000
 export const NOTIFICATION_MIN_DURATION_MS = 1500
 export const NOTIFICATION_MAX_DURATION_MS = 30_000
@@ -47,6 +49,7 @@ export interface DesktopNotification {
   level: NotificationLevel
   displayMode: NotificationDisplayMode
   status: NotificationStatus
+  ephemeral?: boolean
   trustLevel?: RouterTrustLevel
   durationMs?: number
   remainingMs?: number
@@ -82,6 +85,7 @@ export interface NotificationNotifyInput {
   displayMode?: NotificationDisplayMode
   durationMs?: number
   expiresAt?: number
+  ephemeral?: boolean
   sessionId?: string
   workspaceId?: string
   workspaceName?: string

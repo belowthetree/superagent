@@ -119,6 +119,8 @@ export const RemoteSessionSummarySchema = z.object({
   groupTitle: z.string().optional(),
   tabOrder: z.number().int().nonnegative().optional(),
   tabLabel: z.string().optional(),
+  tabLabelCustom: z.boolean().optional(),
+  firstUserPrompt: z.string().optional(),
   tabArchived: z.boolean().optional(),
   pinned: z.boolean(),
   archived: z.boolean(),

@@ -199,6 +199,36 @@ async function writeAtomicBinary(filePath: string, data: Buffer): Promise<void> 
   }
 }
 
+const MAX_FIRST_USER_PROMPT_CHARS = 48
+
+function truncatePromptText(raw: string, maxChars: number): string {
+  const clean = raw.trim().replace(/\s+/g, ' ')
+  if (!clean) return ''
+  return clean.length > maxChars ? `${clean.slice(0, maxChars)}…` : clean
+}
+
+function extractFirstUserPrompt(messages: readonly AgentSessionMessage[]): string | undefined {
+  const firstUser = messages.find(
+    (m) =>
+      m.role === 'user' &&
+      m.kind !== 'summary' &&
+      m.kind !== 'error' &&
+      (!m.provenance || m.provenance.senderKind === 'user') &&
+      (m.content.trim().length > 0 || Boolean(m.attachments?.length))
+  )
+  if (!firstUser) return undefined
+  const text = truncatePromptText(firstUser.content, MAX_FIRST_USER_PROMPT_CHARS)
+  if (text) return text
+  if (firstUser.attachments?.length) {
+    const fallback =
+      firstUser.attachments.length === 1
+        ? `[图片] ${firstUser.attachments[0].name}`
+        : `[图片 ×${firstUser.attachments.length}]`
+    return truncatePromptText(fallback, MAX_FIRST_USER_PROMPT_CHARS)
+  }
+  return undefined
+}
+
 function makeTitleFromPrompt(prompt: string): string {
   const clean = prompt.trim().replace(/\s+/g, ' ')
   if (!clean) return '新对话'
@@ -579,6 +609,10 @@ function hydrateSessionFromDisk(detail: AgentSessionDetail): AgentSessionDetail 
       }
     }
   }
+  if (detail.firstUserPrompt === undefined) {
+    const firstPrompt = extractFirstUserPrompt(detail.messages)
+    if (firstPrompt) detail.firstUserPrompt = firstPrompt
+  }
   return detail
 }
 
@@ -819,6 +853,8 @@ export class AgentSessionStore {
           ? `[图片] ${lastVisible.attachments[0].name}`
           : `[图片 ×${lastVisible.attachments.length}]`
         : undefined
+    const firstUserPrompt =
+      extractFirstUserPrompt(detail.messages) ?? (detail.firstUserPrompt?.trim() || undefined)
     return {
       id: detail.id,
       title: detail.title,
@@ -844,6 +880,8 @@ export class AgentSessionStore {
       ...(detail.groupTitle !== undefined ? { groupTitle: detail.groupTitle } : {}),
       ...(!detail.tabArchived && detail.tabOrder !== undefined ? { tabOrder: detail.tabOrder } : {}),
       ...(detail.tabLabel ? { tabLabel: detail.tabLabel } : {}),
+      ...(detail.tabLabelCustom ? { tabLabelCustom: true } : {}),
+      ...(firstUserPrompt ? { firstUserPrompt } : {}),
       ...(detail.tabArchived ? { tabArchived: true } : {}),
       ...(detail.tabArchived && detail.tabArchivedAt !== undefined
         ? { tabArchivedAt: detail.tabArchivedAt }
@@ -862,6 +900,8 @@ export class AgentSessionStore {
     const meta = this.extractMeta(detail)
     detail.messageCount = meta.messageCount
     detail.lastPreview = meta.lastPreview
+    if (meta.firstUserPrompt !== undefined) detail.firstUserPrompt = meta.firstUserPrompt
+    else delete detail.firstUserPrompt
     this.rememberSessionCache(detail)
     await writeAtomic(this.sessionFile(detail.id), serializeSessionForDisk(detail))
     const index = await this.readIndex()
@@ -873,6 +913,8 @@ export class AgentSessionStore {
         prev.title === meta.title &&
         prev.messageCount === meta.messageCount &&
         prev.lastPreview === meta.lastPreview &&
+        prev.firstUserPrompt === meta.firstUserPrompt &&
+        prev.tabLabelCustom === meta.tabLabelCustom &&
         prev.pinned === meta.pinned &&
         prev.unread === meta.unread &&
         prev.archived === meta.archived &&
@@ -899,6 +941,8 @@ export class AgentSessionStore {
       const meta = this.extractMeta(detail)
       detail.messageCount = meta.messageCount
       detail.lastPreview = meta.lastPreview
+      if (meta.firstUserPrompt !== undefined) detail.firstUserPrompt = meta.firstUserPrompt
+      else delete detail.firstUserPrompt
       this.rememberSessionCache(detail)
       await writeAtomic(this.sessionFile(detail.id), serializeSessionForDisk(detail))
       byId.set(detail.id, meta)
@@ -1685,6 +1729,7 @@ export class AgentSessionStore {
       const detail = await this.getSession(sessionId)
       if (!detail || detail.sessionKind === 'router') return null
       detail.tabLabel = parsed.data
+      detail.tabLabelCustom = true
       detail.updatedAt = Date.now()
       await this.writeSessionUnlocked(detail)
       return this.extractMeta(detail)

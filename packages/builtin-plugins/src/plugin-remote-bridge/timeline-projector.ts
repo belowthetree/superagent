@@ -213,6 +213,23 @@ export function trimAgentEventForRemote(ev: AgentEvent): AgentEvent {
   let out = redactLargeDataUrls(ev) as AgentEvent
 
   switch (out.type) {
+    case 'run-start': {
+      if (out.userMessage) {
+        let userMsg = trimMessageForRemote(out.userMessage)
+        const maxContent = Math.floor(EVENT_BUDGET_BYTES * 0.5)
+        if (
+          byteLength(userMsg.content) > maxContent ||
+          jsonByteLength({ ...out, userMessage: userMsg }) > EVENT_BUDGET_BYTES
+        ) {
+          userMsg = {
+            ...userMsg,
+            content: truncateUtf8String(userMsg.content, maxContent).text,
+          }
+        }
+        out = { ...out, userMessage: userMsg }
+      }
+      break
+    }
     case 'tool-call':
       out = { ...out, toolCall: trimToolCallForRemote(out.toolCall) }
       break
@@ -327,6 +344,29 @@ export function trimAgentEventForRemote(ev: AgentEvent): AgentEvent {
           result: `…[truncated ${kb} KB]`,
           truncated: true,
         },
+      }
+    }
+    if (out.type === 'run-start') {
+      return {
+        type: 'run-start',
+        sessionId: out.sessionId,
+        runId: out.runId,
+        runtimeId: out.runtimeId,
+        ...(out.userMessage
+          ? {
+              userMessage: {
+                id: out.userMessage.id,
+                role: out.userMessage.role,
+                content: truncateUtf8String(out.userMessage.content ?? '', 64 * 1024).text,
+                createdAt: out.userMessage.createdAt,
+                ...(out.userMessage.runtimeId ? { runtimeId: out.userMessage.runtimeId } : {}),
+                ...(out.userMessage.attachments
+                  ? { attachments: out.userMessage.attachments.slice(0, 8) }
+                  : {}),
+              },
+            }
+          : {}),
+        ts: out.ts,
       }
     }
     if (out.type === 'run-done') {

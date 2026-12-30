@@ -6,6 +6,7 @@
   "description": "AI-Native Microkernel Desktop Shell (Electron + Dual Cordis + JIT esbuild + Scene Graph Compositor)",
   "main": "./out/main/bootstrap.js",
   "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
     "dev": "pnpm build:shared-runtime && pnpm build:native-hook && electron-vite dev",
     "build:shared-runtime": "node scripts/build-shared-runtime.mjs",
     "build:native-hook": "node scripts/build-native-hook.mjs",

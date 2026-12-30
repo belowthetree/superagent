@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MockLanguageModelV4 } from 'ai/test'
 import { Context } from '@deepseek-ai/cordis'
 import {
+  AGENT_SESSION_NOTIFICATION_DURATION_MS,
+  AGENT_SESSION_NOTIFICATION_ROUTER_ID,
   DEFAULT_SEARCH_ROUTER_ID,
   EDGE_DOCK_CLOSE_ANIM_MS,
   NOTIFICATION_DEDUPE_UPDATE_LIMIT_PER_MIN,
@@ -1793,5 +1795,554 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
       maxLines: 20,
     })
     expect(events.filter((e) => e.type === 'user-notify').length).toBe(beforeCount)
+  })
+
+  it('ephemeral one-shot notifications force transient mode, stay out of unreadCount/history/disk, dismiss on focus-session, and hide slot after expiry', async () => {
+    vi.useFakeTimers()
+    const env = await createNotificationEnv()
+    const notifPath = path.join(env.userdataDir, 'notifications.json')
+
+    // 1) ephemeral: true 强制降级为 transient、不计入 unreadCount、不落盘
+    const res = env.notifications.notify({
+      routerId: AGENT_SESSION_NOTIFICATION_ROUTER_ID,
+      routerName: '智能体 · 内置智体',
+      dedupeKey: 'agent-session:ses-eph-1',
+      title: '会话已完成：测试任务',
+      message: '已完成修改。',
+      level: 'success',
+      displayMode: 'persistent', // 应被强制覆盖为 transient
+      durationMs: AGENT_SESSION_NOTIFICATION_DURATION_MS,
+      ephemeral: true,
+      sessionId: 'ses-eph-1',
+    })
+    expect(res.ok).toBe(true)
+    expect(res.displayMode).toBe('transient')
+    expect(env.notifications.getState().active).toHaveLength(1)
+    expect(env.notifications.getState().active[0].ephemeral).toBe(true)
+    expect(env.notifications.getState().unreadCount).toBe(0)
+    expect(env.edgeDock.getState(NOTIFICATION_SLOT_ID)?.phase).toBe('open')
+    expect(env.edgeDock.getState(NOTIFICATION_SLOT_ID)?.presentMode).toBe('transient')
+
+    // 同一 dedupeKey 的 ephemeral 更新同样不应触发多余落盘
+    const resDeduped = env.notifications.notify({
+      routerId: AGENT_SESSION_NOTIFICATION_ROUTER_ID,
+      routerName: '智能体 · 内置智体',
+      dedupeKey: 'agent-session:ses-eph-1',
+      title: '会话已完成：测试任务（更新）',
+      message: '已完成第二次修改。',
+      level: 'success',
+      durationMs: AGENT_SESSION_NOTIFICATION_DURATION_MS,
+      ephemeral: true,
+      sessionId: 'ses-eph-1',
+    })
+    expect(resDeduped.updated).toBe(true)
+
+    await env.notifications.flushPersist()
+    await expect(fsp.access(notifPath)).rejects.toThrow()
+
+    // 2) 到期自动消失，不进入 history，且窗口回到 hidden
+    vi.advanceTimersByTime(AGENT_SESSION_NOTIFICATION_DURATION_MS)
+    expect(env.notifications.getState().active).toHaveLength(0)
+    expect(env.notifications.getState().history).toHaveLength(0)
+    vi.advanceTimersByTime(EDGE_DOCK_CLOSE_ANIM_MS + 100)
+    expect(env.edgeDock.getState(NOTIFICATION_SLOT_ID)?.idleVisibility).toBe('hidden')
+    expect(env.edgeDock.getState(NOTIFICATION_SLOT_ID)?.phase).toBe('peek')
+
+    // 3) 与常驻通知共存时，点击 focus-session 立即移除一次性通知且常驻通知保留折叠态
+    env.notifications.notify({
+      routerId: DEFAULT_SEARCH_ROUTER_ID,
+      title: '常驻告警',
+      message: 'CI 失败',
+      level: 'error',
+      displayMode: 'persistent',
+    })
+    const eph2 = env.notifications.notify({
+      routerId: AGENT_SESSION_NOTIFICATION_ROUTER_ID,
+      title: '会话已完成：另一个任务',
+      message: '回复完成',
+      level: 'success',
+      ephemeral: true,
+      durationMs: AGENT_SESSION_NOTIFICATION_DURATION_MS,
+      sessionId: 'ses-eph-2',
+    })
+    const actRes = await env.notifications.triggerAction(eph2.notificationId, 'open-session')
+    expect(actRes.ok).toBe(true)
+    expect(env.overlayCalls.at(-1)?.ctx).toMatchObject({ focusSessionId: 'ses-eph-2' })
+    expect(env.notifications.getState().active.map((n) => n.title)).toEqual(['常驻告警'])
+    expect(env.notifications.getState().folded).toBe(true)
+    expect(env.notifications.getState().history).toHaveLength(0)
+
+    // 落盘文件中不含 ephemeral 通知
+    await env.notifications.flushPersist()
+    const raw = JSON.parse(await fsp.readFile(notifPath, 'utf8')) as {
+      active: DesktopNotification[]
+      history: DesktopNotification[]
+    }
+    expect(raw.active.map((n) => n.title)).toEqual(['常驻告警'])
+    expect(raw.history).toHaveLength(0)
+  })
+
+  it('emits one-shot ephemeral dropdown notification when an agent session finishes (respects queue, cancel, error, and router dedupe)', async () => {
+    const env = await createNotificationEnv({ withRouter: true })
+    const agent = env.agent!
+
+    const waitForRunEnd = (runId: string) =>
+      new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          off()
+          reject(new Error(`Timed out waiting for run ${runId}`))
+        }, 5000)
+        const off = env.ctx.on('agent:event', (ev) => {
+          if (
+            ev.runId === runId &&
+            (ev.type === 'run-done' || ev.type === 'run-error' || ev.type === 'run-cancelled')
+          ) {
+            clearTimeout(timer)
+            off()
+            resolve(ev.type)
+          }
+        })
+      })
+
+    const notifListeners = new Set<(st: NotificationCenterState) => void>()
+    const origBroadcast = env.ctx.gateway.broadcast.bind(env.ctx.gateway)
+    vi.spyOn(env.ctx.gateway, 'broadcast').mockImplementation(((channel: string, payload: unknown) => {
+      if (channel === 'notifications:state') {
+        const st = payload as NotificationCenterState
+        for (const fn of notifListeners) fn(st)
+      }
+      return origBroadcast(channel, payload)
+    }) as typeof env.ctx.gateway.broadcast)
+
+    const waitForNotifCount = (pred: (active: DesktopNotification[]) => boolean) =>
+      new Promise<void>((resolve, reject) => {
+        if (pred(env.notifications.getState().active)) {
+          resolve()
+          return
+        }
+        const timer = setTimeout(() => {
+          notifListeners.delete(onState)
+          reject(new Error('Timed out waiting for notification state'))
+        }, 3000)
+        const onState = (st: NotificationCenterState) => {
+          if (pred(st.active)) {
+            clearTimeout(timer)
+            notifListeners.delete(onState)
+            resolve()
+          }
+        }
+        notifListeners.add(onState)
+      })
+
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let notifyDuringRouterRun = false
+
+    agent.registerRuntime({
+      id: 'notif-ext',
+      label: 'TestAgent',
+      kind: 'external',
+      isAvailable: async () => ({ ok: true }),
+      sendTurn: async (req, emit, signal) => {
+        if (req.prompt === 'hold-q1') {
+          await firstGate
+        }
+        if (req.prompt === 'cancel-me') {
+          await new Promise<void>((resolve) => {
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          emit({
+            type: 'run-cancelled',
+            sessionId: req.sessionId,
+            runId: req.runId,
+            runtimeId: 'notif-ext',
+            ts: Date.now(),
+          })
+          return
+        }
+        if (req.prompt === 'boom') {
+          emit({
+            type: 'run-error',
+            sessionId: req.sessionId,
+            runId: req.runId,
+            runtimeId: 'notif-ext',
+            error: '模型请求失败',
+            ts: Date.now(),
+          })
+          return
+        }
+        if (notifyDuringRouterRun) {
+          env.notifications.notify({
+            routerId: DEFAULT_SEARCH_ROUTER_ID,
+            title: '路由自定义提醒',
+            message: '已处理完毕',
+            level: 'info',
+            displayMode: 'transient',
+          })
+        }
+        emit({
+          type: 'text-delta',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          delta: `回复:${req.prompt}`,
+          ts: Date.now(),
+        })
+        emit({
+          type: 'run-done',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          runtimeId: 'notif-ext',
+          finalText: `回复:${req.prompt}`,
+          steps: 1,
+          ts: Date.now(),
+        })
+      },
+    })
+
+    // 1) 正常会话结束 -> 弹出一次性 success 下拉通知，含标题、摘要与「打开会话」按钮，关闭后不入历史
+    const ses1 = await agent.createSession({ title: '修复队列卡死', runtimeId: 'notif-ext' })
+    const r1 = await agent.sendMessage({ sessionId: ses1.id, prompt: '已完成吗', runtimeId: 'notif-ext' })
+    expect(await waitForRunEnd(r1.runId)).toBe('run-done')
+    await waitForNotifCount((list) =>
+      list.some((n) => n.dedupeKey === `agent-session:${ses1.id}` && n.level === 'success')
+    )
+    const doneNotif = env.notifications
+      .getState()
+      .active.find((n) => n.dedupeKey === `agent-session:${ses1.id}`)!
+    expect(doneNotif.ephemeral).toBe(true)
+    expect(doneNotif.displayMode).toBe('transient')
+    expect(doneNotif.durationMs).toBe(AGENT_SESSION_NOTIFICATION_DURATION_MS)
+    expect(doneNotif.routerId).toBe(AGENT_SESSION_NOTIFICATION_ROUTER_ID)
+    expect(doneNotif.title).toContain('修复队列卡死')
+    expect(doneNotif.message).toContain('回复:已完成吗')
+    expect(doneNotif.actions.some((a) => a.kind === 'focus-session' && a.sessionId === ses1.id)).toBe(true)
+    expect(env.notifications.getState().unreadCount).toBe(0)
+    expect(env.notifications.dismiss(doneNotif.id)).toBe(true)
+    expect(env.notifications.getState().history).toHaveLength(0)
+
+    // 2) 队列有后续消息时，第一轮结束不提前弹出，仅在最后一轮结束弹出一次
+    const sesQ = await agent.createSession({ title: '队列会话', runtimeId: 'notif-ext' })
+    const qNotifMessages: string[] = []
+    const onQState = (st: NotificationCenterState) => {
+      const hit = st.active.find((n) => n.dedupeKey === `agent-session:${sesQ.id}`)
+      if (hit) qNotifMessages.push(hit.message)
+    }
+    notifListeners.add(onQState)
+    const qRun1 = await agent.sendMessage({ sessionId: sesQ.id, prompt: 'hold-q1', runtimeId: 'notif-ext' })
+    await new Promise((r) => setTimeout(r, 30))
+    const qRun2 = await agent.sendMessage({
+      sessionId: sesQ.id,
+      prompt: 'final-q2',
+      runtimeId: 'notif-ext',
+      busyPolicy: 'queue',
+    })
+    const q1EndPromise = waitForRunEnd(qRun1.runId)
+    const q2EndPromise = waitForRunEnd(qRun2.runId)
+    releaseFirst()
+    expect(await q1EndPromise).toBe('run-done')
+    expect(await q2EndPromise).toBe('run-done')
+    await waitForNotifCount((list) =>
+      list.some((n) => n.dedupeKey === `agent-session:${sesQ.id}` && n.message.includes('final-q2'))
+    )
+    notifListeners.delete(onQState)
+    expect(qNotifMessages.some((m) => m.includes('hold-q1'))).toBe(false)
+    const qNotif = env.notifications
+      .getState()
+      .active.find((n) => n.dedupeKey === `agent-session:${sesQ.id}`)!
+    expect(qNotif.message).toContain('回复:final-q2')
+    env.notifications.dismiss(qNotif.id)
+
+    // 3) 用户主动取消不弹完成下拉通知
+    const sesCancel = await agent.createSession({ title: '取消会话', runtimeId: 'notif-ext' })
+    const rCancel = await agent.sendMessage({
+      sessionId: sesCancel.id,
+      prompt: 'cancel-me',
+      runtimeId: 'notif-ext',
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    const cancelEndPromise = waitForRunEnd(rCancel.runId)
+    await agent.cancelRun(rCancel.runId)
+    expect(await cancelEndPromise).toBe('run-cancelled')
+    await new Promise((r) => setTimeout(r, 50))
+    expect(
+      env.notifications.getState().active.some((n) => n.dedupeKey === `agent-session:${sesCancel.id}`)
+    ).toBe(false)
+
+    // 4) 会话执行出错弹出一次性 error 下拉通知，不入历史
+    const sesErr = await agent.createSession({ title: '出错会话', runtimeId: 'notif-ext' })
+    const rErr = await agent.sendMessage({ sessionId: sesErr.id, prompt: 'boom', runtimeId: 'notif-ext' })
+    expect(await waitForRunEnd(rErr.runId)).toBe('run-error')
+    await waitForNotifCount((list) =>
+      list.some((n) => n.dedupeKey === `agent-session:${sesErr.id}` && n.level === 'error')
+    )
+    const errNotif = env.notifications
+      .getState()
+      .active.find((n) => n.dedupeKey === `agent-session:${sesErr.id}`)!
+    expect(errNotif.ephemeral).toBe(true)
+    expect(errNotif.message).toContain('模型请求失败')
+    env.notifications.dismiss(errNotif.id)
+    expect(env.notifications.getState().history).toHaveLength(0)
+
+    // 5) 路由会话本轮已主动发出 router.notify.user 通知时，跳过通用会话结束通知避免重复卡片
+    notifyDuringRouterRun = true
+    const sesRouter = await agent.createSession({
+      title: '路由对话',
+      sessionKind: 'router',
+      routerId: DEFAULT_SEARCH_ROUTER_ID,
+      runtimeId: 'notif-ext',
+    })
+    // 直接触发内部运行时路径避免依赖 LLM router 编排
+    const rRouter = await agent.sendMessage({
+      sessionId: sesRouter.id,
+      prompt: 'ping-router',
+      runtimeId: 'notif-ext',
+      internalRouterRun: {
+        routerId: DEFAULT_SEARCH_ROUTER_ID,
+        systemPrompt: '',
+        toolPolicy: { allow: [] },
+        skillsEnabled: false,
+        maxSteps: 1,
+        trustLevel: 'trusted-user',
+        traceId: 'trc-notif',
+        depth: 0,
+        visitedRouterIds: [DEFAULT_SEARCH_ROUTER_ID],
+      },
+    })
+    expect(await waitForRunEnd(rRouter.runId)).toBe('run-done')
+    await new Promise((r) => setTimeout(r, 80))
+    expect(
+      env.notifications.getState().active.some((n) => n.title === '路由自定义提醒')
+    ).toBe(true)
+    expect(
+      env.notifications.getState().active.some((n) => n.dedupeKey === `agent-session:${sesRouter.id}`)
+    ).toBe(false)
+  })
+
+  it('suppresses session-finished and question notifications while user is on chat view, and shows/dismisses ephemeral warning notification on agent questions when away', async () => {
+    const env = await createNotificationEnv({ withRouter: true })
+    const agent = env.agent!
+
+    const notifListeners = new Set<(st: NotificationCenterState) => void>()
+    const origBroadcast = env.ctx.gateway.broadcast.bind(env.ctx.gateway)
+    vi.spyOn(env.ctx.gateway, 'broadcast').mockImplementation(((channel: string, payload: unknown) => {
+      if (channel === 'notifications:state') {
+        const st = payload as NotificationCenterState
+        for (const fn of notifListeners) fn(st)
+      }
+      return origBroadcast(channel, payload)
+    }) as typeof env.ctx.gateway.broadcast)
+
+    const waitForNotif = (pred: (active: DesktopNotification[]) => boolean) =>
+      new Promise<void>((resolve, reject) => {
+        if (pred(env.notifications.getState().active)) {
+          resolve()
+          return
+        }
+        const timer = setTimeout(() => {
+          notifListeners.delete(onState)
+          reject(new Error('Timed out waiting for notification state'))
+        }, 3000)
+        const onState = (st: NotificationCenterState) => {
+          if (pred(st.active)) {
+            clearTimeout(timer)
+            notifListeners.delete(onState)
+            resolve()
+          }
+        }
+        notifListeners.add(onState)
+      })
+
+    const waitForRunEnd = (runId: string) =>
+      new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          off()
+          reject(new Error(`Timed out waiting for run ${runId}`))
+        }, 5000)
+        const off = env.ctx.on('agent:event', (ev) => {
+          if (
+            ev.runId === runId &&
+            (ev.type === 'run-done' || ev.type === 'run-error' || ev.type === 'run-cancelled')
+          ) {
+            clearTimeout(timer)
+            off()
+            resolve(ev.type)
+          }
+        })
+      })
+
+    const waitForQuestion = (sessionId: string) =>
+      new Promise<string>((resolve, reject) => {
+        const existing = agent.listPendingQuestions().find((q) => q.sessionId === sessionId)
+        if (existing) {
+          resolve(existing.questionId)
+          return
+        }
+        const timer = setTimeout(() => {
+          off()
+          reject(new Error(`Timed out waiting for question on ${sessionId}`))
+        }, 3000)
+        const off = env.ctx.on('agent:event', (ev) => {
+          if (ev.type === 'question-required' && ev.sessionId === sessionId) {
+            clearTimeout(timer)
+            off()
+            resolve(ev.question.questionId)
+          }
+        })
+      })
+
+    agent.setAcpConnectionFactoryForTesting(async (_id, _cfg, handlers) => ({
+      async request<T>(method: string, params: unknown): Promise<T> {
+        if (method === 'initialize') {
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: 'q-notif-acp', version: '1.0.0' },
+            agentCapabilities: {},
+          } as T
+        }
+        if (method === 'session/new') {
+          return { sessionId: `q-acp-${Math.random().toString(16).slice(2, 6)}` } as T
+        }
+        if (method === 'session/prompt') {
+          const p = params as {
+            sessionId: string
+            prompt?: Array<{ type?: string; text?: string }>
+          }
+          const rawText = (p.prompt ?? []).map((b) => b.text ?? '').join('\n')
+          const text = rawText
+            .replace(/<previous_session_context>[\s\S]*?<\/previous_session_context>/g, '')
+            .trim()
+          if (text.includes('ask-multi')) {
+            await handlers.onElicitationRequest!({
+              sessionId: p.sessionId,
+              mode: 'form',
+              message: '请选择部署环境',
+              requestedSchema: {
+                type: 'object',
+                properties: {
+                  env: { type: 'string', title: '环境' },
+                  confirm: { type: 'boolean', title: '确认' },
+                },
+                required: ['env'],
+              },
+            } as never)
+          }
+          if (text.includes('boom-chat')) {
+            throw new Error('chat view error')
+          }
+          handlers.onSessionUpdate({
+            sessionId: p.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: '处理完成' },
+            },
+          } as never)
+          return { stopReason: 'end_turn' } as T
+        }
+        throw new Error(`Unexpected ${method}`)
+      },
+      async notify() {
+        return undefined
+      },
+      close() {
+        return undefined
+      },
+    }))
+
+    await agent.updateConfig({
+      externalRuntimes: {
+        'q-notif-acp': {
+          enabled: true,
+          protocol: 'acp',
+          label: 'AskACP',
+          command: 'q-notif-acp',
+          args: [],
+        },
+      },
+    })
+
+    const ses = await agent.createSession({ title: '发布检查', runtimeId: 'q-notif-acp' })
+
+    // 1) 在聊天界面（当前会话、其他会话、新建空会话、多窗口失焦竞态保护）时，run-done 与 run-error 均不弹通知
+    agent.setFocusedSession(ses.id, { chatActive: true, sourceId: 'panel-overlay' })
+    // 旧窗口延迟到达的失焦事件不得覆盖新窗口的焦点状态
+    expect(agent.setFocusedSession(null, { chatActive: false, sourceId: 'panel-home' })).toBe(false)
+    for (const focusCall of [
+      () => undefined,
+      () => agent.setFocusedSession(ses.id),
+      () => agent.setFocusedSession('other-ses'),
+      () => agent.setFocusedSession(null, { chatActive: true }),
+    ]) {
+      focusCall()
+      const rDone = await agent.sendMessage({ sessionId: ses.id, prompt: 'ping', runtimeId: 'q-notif-acp' })
+      expect(await waitForRunEnd(rDone.runId)).toBe('run-done')
+      const rErr = await agent.sendMessage({ sessionId: ses.id, prompt: 'boom-chat', runtimeId: 'q-notif-acp' })
+      expect(await waitForRunEnd(rErr.runId)).toBe('run-error')
+      await new Promise((r) => setTimeout(r, 40))
+      expect(env.notifications.getState().active).toHaveLength(0)
+    }
+
+    // 2) 在聊天界面时，智能体提问也不弹通知
+    agent.setFocusedSession(null, { chatActive: true })
+    const rQInChat = await agent.sendMessage({
+      sessionId: ses.id,
+      prompt: 'ask-multi',
+      runtimeId: 'q-notif-acp',
+    })
+    const qInChatId = await waitForQuestion(ses.id)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(
+      env.notifications.getState().active.some((n) => n.dedupeKey === `agent-question:${ses.id}`)
+    ).toBe(false)
+    expect(agent.respondQuestion(qInChatId, { action: 'accept', content: { env: 'prod', confirm: true } })).toBe(true)
+    expect(await waitForRunEnd(rQInChat.runId)).toBe('run-done')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(env.notifications.getState().active).toHaveLength(0)
+
+    // 3) 离开聊天界面后，智能体提问弹出一次性 warning 通知，回答后自动消失且不入历史
+    agent.setFocusedSession(null, { chatActive: false })
+    const rQAway = await agent.sendMessage({
+      sessionId: ses.id,
+      prompt: 'ask-multi',
+      runtimeId: 'q-notif-acp',
+    })
+    const qAwayId = await waitForQuestion(ses.id)
+    await waitForNotif((list) =>
+      list.some((n) => n.dedupeKey === `agent-question:${ses.id}` && n.level === 'warning')
+    )
+    const qNotif = env.notifications
+      .getState()
+      .active.find((n) => n.dedupeKey === `agent-question:${ses.id}`)!
+    expect(qNotif.ephemeral).toBe(true)
+    expect(qNotif.displayMode).toBe('transient')
+    expect(qNotif.title).toContain('发布检查')
+    expect(qNotif.message).toContain('请选择部署环境')
+    expect(qNotif.message).toContain('共 2 个问题')
+    expect(qNotif.actions.some((a) => a.kind === 'focus-session' && a.sessionId === ses.id)).toBe(true)
+    expect(env.notifications.getState().unreadCount).toBe(0)
+
+    // 回答后问题通知立即移除且不入 history
+    const qResolved = new Promise<void>((resolve) => {
+      const off = env.ctx.on('agent:event', (ev) => {
+        if (ev.type === 'question-resolved' && ev.questionId === qAwayId) {
+          off()
+          resolve()
+        }
+      })
+    })
+    expect(agent.respondQuestion(qAwayId, { action: 'accept', content: { env: 'staging', confirm: true } })).toBe(true)
+    await qResolved
+    expect(
+      env.notifications.getState().active.some((n) => n.dedupeKey === `agent-question:${ses.id}`)
+    ).toBe(false)
+    expect(env.notifications.getState().history).toHaveLength(0)
+
+    // run-done 后离开聊天界面会正常弹出一次性会话完成通知
+    expect(await waitForRunEnd(rQAway.runId)).toBe('run-done')
+    await waitForNotif((list) =>
+      list.some((n) => n.dedupeKey === `agent-session:${ses.id}` && n.level === 'success')
+    )
+    expect(env.notifications.getState().history).toHaveLength(0)
   })
 })

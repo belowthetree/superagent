@@ -3,7 +3,7 @@ import type {
   RemoteSessionGroupSummary,
   RemoteSessionSummary,
 } from '@superagent/remote-protocol'
-import { deriveDefaultTabLabel } from '@superagent/agent-core/session-groups'
+import { resolveSessionTabTitle } from '@superagent/agent-core/session-groups'
 import type { AgentWorkspace, RemotePermission } from '@superagent/shared'
 
 export type WorkspacesViewMode = 'workspace' | 'status' | 'time'
@@ -44,8 +44,12 @@ export function getWorkspacePathTail(rootPath?: string): string {
 }
 
 export function formatTabShortLabel(tab: RemoteSessionSummary): string {
-  return deriveDefaultTabLabel({
+  return resolveSessionTabTitle({
     tabLabel: tab.tabLabel,
+    tabLabelCustom: tab.tabLabelCustom,
+    firstUserPrompt: tab.firstUserPrompt,
+    title: tab.title,
+    groupId: tab.groupId,
     subagentName: tab.subagentName,
     modelId: tab.modelId,
     runtimeId: tab.runtimeId,
@@ -63,6 +67,8 @@ function matchesSearch(
   if (wsName && wsName.toLowerCase().includes(queryLower)) return true
   for (const tab of [...group.activeTabs, ...group.archivedTabs]) {
     if (tab.title.toLowerCase().includes(queryLower)) return true
+    if ((tab.tabLabel ?? '').toLowerCase().includes(queryLower)) return true
+    if ((tab.firstUserPrompt ?? '').toLowerCase().includes(queryLower)) return true
     if (formatTabShortLabel(tab).toLowerCase().includes(queryLower)) return true
     if (tab.lastPreview && tab.lastPreview.toLowerCase().includes(queryLower)) return true
   }

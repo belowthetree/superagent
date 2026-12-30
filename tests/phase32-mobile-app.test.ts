@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -46,8 +47,13 @@ import {
 } from '../packages/mobile-app/src/lib/network-policy'
 import { computeVersionCode } from '../packages/mobile-app/src/lib/version-code'
 import {
+  buildJdkChildEnv,
+  hasRequiredAndroidJdkTools,
   parseBuildTarget,
+  parseGradleJavaInstallationPaths,
   parseJavaMajorVersion,
+  probeJdkCandidates,
+  selectCompatibleJdk,
   validateJavaVersion,
   computeVersionCode as scriptComputeVersionCode,
 } from '../scripts/build-apk.mjs'
@@ -317,6 +323,116 @@ describe('Phase 32.4 – 32.5 — Mobile App view models, security, and Android 
     if (!jdk23.ok) expect(jdk23.message).toContain('ANDROID_JAVA_HOME')
     expect(parseBuildTarget(['node', 'build-apk.mjs', 'arm64']).outName).toBe('superagent-mobile-arm64.apk')
     expect(parseBuildTarget(['node', 'build-apk.mjs', 'universal']).outName).toBe('superagent-mobile-universal.apk')
+
+    // Gradle java installations parsing & multi-layout JDK probing (gradle.properties, jdks/, scoop current/)
+    expect(
+      parseGradleJavaInstallationPaths(
+        [
+          '# comment line',
+          'org.gradle.jvmargs=-Xmx2048m',
+          'org.gradle.java.installations.paths=D:/GradleRepository/jdks/jdk-17.0.21.1+2,C:/Program Files/Huawei/DevEco Studio/jbr',
+          'org.gradle.java.home=C\\:\\\\Program Files\\\\Eclipse Adoptium\\\\jdk-21.0.5.11-hotspot',
+        ].join('\n')
+      )
+    ).toEqual([
+      'D:/GradleRepository/jdks/jdk-17.0.21.1+2',
+      'C:/Program Files/Huawei/DevEco Studio/jbr',
+      'C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.5.11-hotspot',
+    ])
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superagent-jdk-probe-'))
+    try {
+      const javaBin = process.platform === 'win32' ? 'java.exe' : 'java'
+      const gradleHome = path.join(tmpRoot, 'gradle-home')
+      const gradlePropJdk = path.join(tmpRoot, 'deveco-jbr-21')
+      const gradleCacheJdk = path.join(gradleHome, 'jdks', 'temurin-21')
+      const scoopCurrentJdk = path.join(tmpRoot, 'user', 'scoop', 'apps', 'temurin21-jdk', 'current')
+      for (const dir of [gradlePropJdk, gradleCacheJdk, scoopCurrentJdk]) {
+        fs.mkdirSync(path.join(dir, 'bin'), { recursive: true })
+        fs.writeFileSync(path.join(dir, 'bin', javaBin), '')
+      }
+      fs.writeFileSync(
+        path.join(gradleHome, 'gradle.properties'),
+        `org.gradle.java.installations.paths=${gradlePropJdk.replace(/\\/g, '/')}\n`
+      )
+      const probed = probeJdkCandidates(
+        {
+          USERPROFILE: path.join(tmpRoot, 'user'),
+          HOME: path.join(tmpRoot, 'user'),
+          GRADLE_USER_HOME: gradleHome,
+        },
+        { includeSystemRegistry: false }
+      ).map((c) => path.resolve(c.home))
+      expect(probed).toContain(path.resolve(gradlePropJdk))
+      expect(probed).toContain(path.resolve(gradleCacheJdk))
+      expect(probed).toContain(path.resolve(scoopCurrentJdk))
+
+      // Stripped JBR without jlink must be rejected by hasRequiredAndroidJdkTools
+      const ext = process.platform === 'win32' ? '.exe' : ''
+      fs.writeFileSync(path.join(gradlePropJdk, 'bin', `javac${ext}`), '')
+      expect(hasRequiredAndroidJdkTools(gradlePropJdk)).toBe(false)
+
+      // Stripped JBR 21 in JAVA_HOME with no full JDK fallback must report actionable error (not undefined)
+      const strippedFail = selectCompatibleJdk({
+        env: {
+          JAVA_HOME: gradlePropJdk,
+          USERPROFILE: path.join(tmpRoot, 'empty-user'),
+          HOME: path.join(tmpRoot, 'empty-user'),
+          GRADLE_USER_HOME: path.join(tmpRoot, 'empty-gradle'),
+        },
+        includeSystemRegistry: false,
+        includeSystemDirs: false,
+        readVersion: () => 'openjdk version "21.0.4" 2024-07-16',
+      })
+      expect(strippedFail.ok).toBe(false)
+      if (!strippedFail.ok) {
+        expect(strippedFail.message).toContain('missing required JDK tools (javac / jlink)')
+      }
+
+      fs.writeFileSync(path.join(gradlePropJdk, 'bin', `jlink${ext}`), '')
+      expect(hasRequiredAndroidJdkTools(gradlePropJdk)).toBe(true)
+
+      // Unset JAVA_HOME with stripped JRE 21 on PATH must skip stripped JRE and auto-select full JDK 21
+      const strippedPathJre = path.join(tmpRoot, 'stripped-path-jre-21')
+      fs.mkdirSync(path.join(strippedPathJre, 'bin'), { recursive: true })
+      fs.writeFileSync(path.join(strippedPathJre, 'bin', javaBin), '')
+      const autoFromPathFallback = selectCompatibleJdk({
+        env: {
+          Path: path.join(strippedPathJre, 'bin'),
+          USERPROFILE: path.join(tmpRoot, 'user'),
+          HOME: path.join(tmpRoot, 'user'),
+          GRADLE_USER_HOME: gradleHome,
+        },
+        includeSystemRegistry: false,
+        includeSystemDirs: false,
+        readVersion: () => 'openjdk version "21.0.5" 2024-10-15',
+      })
+      expect(autoFromPathFallback).toMatchObject({
+        ok: true,
+        major: 21,
+        autoSelected: true,
+      })
+      if (autoFromPathFallback.ok) {
+        expect(path.resolve(autoFromPathFallback.home)).toBe(path.resolve(gradlePropJdk))
+      }
+
+      // Windows mixed-case `Path` preservation (must not create duplicate `PATH` shadowing `Path`)
+      const winEnv = buildJdkChildEnv(
+        {
+          Path: 'C:\\Windows\\system32;C:\\Users\\dev\\AppData\\Roaming\\npm',
+          SystemRoot: 'C:\\Windows',
+        },
+        'D:\\GradleRepository\\jdks\\jdk-21.0.13.1+2',
+        { platform: 'win32', delimiter: ';' }
+      )
+      expect(Object.keys(winEnv).filter((k) => k.toLowerCase() === 'path')).toEqual(['Path'])
+      expect(winEnv.Path).toBe(
+        'D:\\GradleRepository\\jdks\\jdk-21.0.13.1+2\\bin;C:\\Windows\\system32;C:\\Users\\dev\\AppData\\Roaming\\npm'
+      )
+      expect(winEnv.JAVA_HOME).toBe('D:\\GradleRepository\\jdks\\jdk-21.0.13.1+2')
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
   })
 
   it('filters mobile slash commands, routes worker/router actions, isolates composer mode, and reconnects remaining host after online revoke', async () => {
@@ -468,10 +584,11 @@ describe('Phase 32.4 – 32.5 — Mobile App view models, security, and Android 
     expect(keystoreKt).toContain('synchronized(vaultLock)')
     expect(keystoreKt).toContain('combined.size <= 12')
 
-    const gradle = fs.readFileSync(
-      path.join(repoRoot, 'packages/mobile-app/android/app/build.gradle'),
-      'utf8'
-    )
+    const gradlePath = path.join(repoRoot, 'packages/mobile-app/android/app/build.gradle')
+    const gradle = fs.readFileSync(gradlePath, 'utf8')
+    const pkgMatch = /def\s+rootPkgFile\s*=\s*file\(['"]([^'"]+)['"]\)/.exec(gradle)
+    expect(pkgMatch?.[1]).toBeTruthy()
+    expect(fs.existsSync(path.resolve(path.dirname(gradlePath), pkgMatch![1]))).toBe(true)
     expect(gradle).toContain("applicationId 'com.superagent.mobile'")
     expect(gradle).toContain("applicationIdSuffix '.debug'")
     expect(gradle).toContain('superagent Debug')

@@ -83,6 +83,8 @@ export interface RemoteSessionSummary {
   groupTitle?: string
   tabOrder?: number
   tabLabel?: string
+  tabLabelCustom?: boolean
+  firstUserPrompt?: string
   tabArchived?: boolean
   pinned: boolean
   archived: boolean

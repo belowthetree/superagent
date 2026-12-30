@@ -817,6 +817,7 @@ export const DesktopNotificationSchema = z.object({
   level: NotificationLevelSchema,
   displayMode: NotificationDisplayModeSchema,
   status: NotificationStatusSchema,
+  ephemeral: z.boolean().optional(),
   trustLevel: z.enum(['trusted-user', 'untrusted-trigger']).optional(),
   durationMs: z.number().int().positive().optional(),
   remainingMs: z.number().finite().min(0).optional(),

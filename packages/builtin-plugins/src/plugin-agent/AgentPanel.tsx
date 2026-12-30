@@ -54,6 +54,7 @@ import {
   type AgentImageAttachmentData,
   type AgentImageAttachmentInput,
   type AgentMemoryEntry,
+  type AgentMessageBlock,
   type AgentOverlayContext,
   type AgentQuestionRequest,
   type AgentQuestionResponse,
@@ -90,6 +91,7 @@ import { useI18n } from '../i18n'
 import { ComposerModelPicker, type ComposerTarget } from './ComposerModelPicker'
 import { WorkspaceSidebar } from './WorkspaceSidebar'
 import { SessionAgentTabBar } from './SessionAgentTabBar'
+import { AgentQuestionPanel, buildDefaultQuestionValues } from './AgentQuestionPanel'
 import {
   getGroupTabs,
   resolveAltDigitTabIndex,
@@ -151,6 +153,20 @@ import {
   validateAndMergePendingImages,
   type ComposerPendingImage,
 } from './composer-image-attachments'
+
+function isDraftRicher(
+  candidate: readonly AgentMessageBlock[],
+  incoming: readonly AgentMessageBlock[]
+): boolean {
+  if (candidate.length !== incoming.length) return candidate.length > incoming.length
+  if (candidate.length === 0) return false
+  const a = candidate[candidate.length - 1]
+  const b = incoming[incoming.length - 1]
+  if (a.kind === b.kind && (a.kind === 'text' || a.kind === 'thought')) {
+    return a.text.length > (b as typeof a).text.length
+  }
+  return false
+}
 
 export interface AgentPanelRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -724,6 +740,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const inputRef = useRef(input)
   const pendingImagesRef = useRef<ComposerPendingImage[]>(pendingImages)
   const loadSessionSeqRef = useRef(0)
+  const runStartSeqRef = useRef(0)
+  const panelFocusSourceIdRef = useRef(`agent-panel-${Math.random().toString(36).slice(2, 10)}`)
   const draftTextBySessionRef = useRef<Map<string, string>>(new Map())
   const draftImagesBySessionRef = useRef<Map<string, ComposerPendingImage[]>>(new Map())
   const attachmentUrlCacheRef = useRef<Map<string, string>>(new Map())
@@ -1096,6 +1114,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const loadSession = useCallback(
     async (sessionId: string) => {
       const seq = ++loadSessionSeqRef.current
+      const runStartSeqBefore = runStartSeqRef.current
       const [detail, snap, queue] = await Promise.all([
         rpc.invoke<AgentSessionDetail | null>('agent.getSession', sessionId).catch(() => null),
         rpc
@@ -1133,14 +1152,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
         setQueuedMessages(Array.isArray(queue) ? queue : [])
         if (snap) {
+          const curDraft = pendingDraftRef.current
+          const nextBlocks =
+            curDraft &&
+            curDraft.runId === snap.runId &&
+            isDraftRicher(curDraft.blocks, snap.blocks)
+              ? curDraft.blocks
+              : snap.blocks
           flushDraftImmediate({
             runId: snap.runId,
             sessionId: snap.sessionId,
             runtimeId: snap.runtimeId,
             startedAt: snap.startedAt,
-            blocks: snap.blocks,
+            blocks: nextBlocks,
           })
-        } else {
+        } else if (!isSameSession || runStartSeqRef.current === runStartSeqBefore) {
           flushDraftImmediate(null)
         }
         const lastMsg = detail.messages[detail.messages.length - 1]
@@ -1365,7 +1391,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
     if (st) setAgentStatus(st)
     if (Array.isArray(aprs)) setPendingApprovals(aprs)
-    if (Array.isArray(qs)) setPendingQuestions(qs)
+    if (Array.isArray(qs)) {
+      setPendingQuestions(qs)
+      setQuestionDrafts((prev) => {
+        let next: Record<string, Record<string, string | number | boolean>> | null = null
+        for (const q of qs) {
+          if (!prev[q.questionId]) {
+            if (!next) next = { ...prev }
+            next[q.questionId] = buildDefaultQuestionValues(q)
+          }
+        }
+        return next ?? prev
+      })
+    }
     if (Array.isArray(mems)) setMemories(mems)
     return { enabledLlms, enabledAcps }
   }, [rpc, isSearchRoleSession])
@@ -1427,7 +1465,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   useEffect(() => {
     const unsubs = [
       rpc.on<AgentStatusSummary>('agent:status', (st) => {
-        if (st) setAgentStatus(st)
+        if (st) {
+          setAgentStatus(st)
+          const curDraft = pendingDraftRef.current
+          const curSessionId = activeSessionIdRef.current
+          if (
+            curDraft &&
+            curSessionId &&
+            curDraft.sessionId === curSessionId &&
+            !st.activeRuns.some((r) => r.runId === curDraft.runId) &&
+            Date.now() - curDraft.startedAt > 1500
+          ) {
+            void loadSession(curSessionId)
+          }
+        }
       }),
       rpc.on<{ sessionId: string; items: AgentQueuedPromptItem[] }>(
         'agent:queue-updated',
@@ -1488,6 +1539,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               cur.groupTitle !== curMeta.groupTitle ||
               cur.tabOrder !== curMeta.tabOrder ||
               cur.tabLabel !== curMeta.tabLabel ||
+              cur.tabLabelCustom !== curMeta.tabLabelCustom ||
+              cur.firstUserPrompt !== curMeta.firstUserPrompt ||
               cur.tabArchived !== curMeta.tabArchived ||
               cur.archived !== curMeta.archived ||
               cur.pinned !== curMeta.pinned ||
@@ -1501,6 +1554,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               groupTitle: curMeta.groupTitle,
               tabOrder: curMeta.tabOrder,
               tabLabel: curMeta.tabLabel,
+              tabLabelCustom: curMeta.tabLabelCustom,
+              firstUserPrompt: curMeta.firstUserPrompt,
               tabArchived: curMeta.tabArchived,
               archived: curMeta.archived,
               pinned: curMeta.pinned,
@@ -1613,14 +1668,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           )
           setQuestionDrafts((prev) => {
             if (prev[ev.question.questionId]) return prev
-            const init: Record<string, string | number | boolean> = {}
-            for (const f of ev.question.fields) {
-              if (f.defaultValue !== undefined) init[f.key] = f.defaultValue
-              else if (f.type === 'boolean') init[f.key] = false
-              else if (f.type === 'select' && f.options?.[0]) init[f.key] = f.options[0].value
-              else init[f.key] = ''
-            }
-            return { ...prev, [ev.question.questionId]: init }
+            return { ...prev, [ev.question.questionId]: buildDefaultQuestionValues(ev.question) }
           })
         } else if (ev.type === 'question-resolved') {
           setPendingQuestions((prev) => prev.filter((q) => q.questionId !== ev.questionId))
@@ -1642,9 +1690,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
 
         switch (ev.type) {
-          case 'run-start':
+          case 'run-start': {
+            runStartSeqRef.current += 1
             setErrorBanner(null)
-            setPendingUserMessage(null)
+            const startedUserMsg = ev.userMessage
+            if (startedUserMsg) {
+              pendingUserMessageRef.current = null
+              setPendingUserMessage(null)
+              setActiveSession((cur) => {
+                if (!cur || cur.id !== ev.sessionId) return cur
+                if (cur.messages.some((m) => m.id === startedUserMsg.id)) return cur
+                const next: AgentSessionDetail = {
+                  ...cur,
+                  updatedAt: Math.max(cur.updatedAt, startedUserMsg.createdAt),
+                  messages: [...cur.messages, startedUserMsg],
+                }
+                activeSessionRef.current = next
+                return next
+              })
+            }
             flushDraftImmediate({
               runId: ev.runId,
               sessionId: ev.sessionId,
@@ -1652,7 +1716,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               startedAt: ev.ts,
               blocks: [],
             })
+            void loadSession(ev.sessionId)
             break
+          }
           case 'text-delta':
           case 'reasoning-delta':
           case 'tool-progress': {
@@ -1699,18 +1765,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             break
           }
           case 'run-done':
-            flushDraftImmediate(null)
+            if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
+              flushDraftImmediate(null)
+            }
             void loadSession(ev.sessionId)
             void refreshSessions()
             break
           case 'run-error':
-            flushDraftImmediate(null)
+            if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
+              flushDraftImmediate(null)
+            }
             setPendingUserMessage(null)
             setErrorBanner({ message: ev.error, fallbackRuntimeId: ev.fallbackRuntimeId })
             void loadSession(ev.sessionId)
             void refreshSessions()
             break
           case 'run-cancelled':
+            if (pendingDraftRef.current && pendingDraftRef.current.runId !== ev.runId) {
+              break
+            }
             flushDraftImmediate(null)
             void loadSession(ev.sessionId)
             void refreshSessions()
@@ -3055,10 +3128,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleQuestionRespond = async (
     questionId: string,
-    action: AgentQuestionResponse['action']
+    action: AgentQuestionResponse['action'],
+    explicitContent?: Record<string, string | number | boolean>
   ) => {
-    const content = action === 'accept' ? questionDrafts[questionId] : undefined
+    const content = action === 'accept' ? (explicitContent ?? questionDrafts[questionId]) : undefined
     setPendingQuestions((prev) => prev.filter((q) => q.questionId !== questionId))
+    setQuestionDrafts((prev) => {
+      if (!(questionId in prev)) return prev
+      const next = { ...prev }
+      delete next[questionId]
+      return next
+    })
     await rpc.invoke('agent.respondQuestion', questionId, { action, content }).catch(() => undefined)
   }
 
@@ -3181,12 +3261,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
       setComposerFocused(false)
       setAltKeyHeld(false)
-      void rpc.invoke('agent.setFocusedSession', null).catch(() => undefined)
+      void rpc
+        .invoke('agent.setFocusedSession', null, {
+          chatActive: false,
+          sourceId: panelFocusSourceIdRef.current,
+        })
+        .catch(() => undefined)
       return
     }
-    void rpc.invoke('agent.setFocusedSession', activeSessionId).catch(() => undefined)
+    const windowFocused = typeof document === 'undefined' || document.hasFocus()
+    void rpc
+      .invoke('agent.setFocusedSession', windowFocused ? activeSessionId : null, {
+        chatActive: windowFocused,
+        sourceId: panelFocusSourceIdRef.current,
+      })
+      .catch(() => undefined)
     const hasUnread = Boolean(
-      activeSessionId &&
+      windowFocused &&
+        activeSessionId &&
         ((activeSessionRef.current?.id === activeSessionId && activeSessionRef.current?.unread) ||
           sessionsRef.current.some((s) => s.id === activeSessionId && s.unread))
     )
@@ -3200,7 +3292,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       )
     }
     return () => {
-      void rpc.invoke('agent.setFocusedSession', null).catch(() => undefined)
+      void rpc
+        .invoke('agent.setFocusedSession', null, {
+          chatActive: false,
+          sourceId: panelFocusSourceIdRef.current,
+        })
+        .catch(() => undefined)
     }
   }, [rpc, active, exiting, activeSessionId, updateSwitcherState])
 
@@ -3317,7 +3414,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const onBlur = () => {
       setComposerFocused(false)
       setAltKeyHeld(false)
-      void rpc.invoke('agent.setFocusedSession', null).catch(() => undefined)
+      void rpc
+        .invoke('agent.setFocusedSession', null, {
+          chatActive: false,
+          sourceId: panelFocusSourceIdRef.current,
+        })
+        .catch(() => undefined)
       if (switcherStateRef.current.open) {
         cancelSessionSwitcher()
       }
@@ -3327,8 +3429,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         typeof document !== 'undefined' && document.activeElement === textareaRef.current
       )
       const sid = activeSessionIdRef.current
+      void rpc
+        .invoke('agent.setFocusedSession', sid, {
+          chatActive: true,
+          sourceId: panelFocusSourceIdRef.current,
+        })
+        .catch(() => undefined)
       if (sid) {
-        void rpc.invoke('agent.setFocusedSession', sid).catch(() => undefined)
         const hasUnread =
           (activeSessionRef.current?.id === sid && Boolean(activeSessionRef.current?.unread)) ||
           sessionsRef.current.some((s) => s.id === sid && Boolean(s.unread))
@@ -3511,7 +3618,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         .catch(() => null)
       await refreshSessions()
       if (activeSessionIdRef.current === sessionId) {
-        setActiveSession((cur) => (cur && cur.id === sessionId ? { ...cur, tabLabel } : cur))
+        setActiveSession((cur) =>
+          cur && cur.id === sessionId ? { ...cur, tabLabel, tabLabelCustom: true } : cur
+        )
       }
     },
     [rpc, refreshSessions]
@@ -3750,8 +3859,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleCancelActiveRun = async () => {
     const targetRunId = activeRunForSession?.runId ?? draft?.runId
-    if (!targetRunId) return
-    await rpc.invoke('agent.cancelRun', targetRunId).catch(() => undefined)
+    const curSessionId = activeSessionIdRef.current
+    if (!targetRunId) {
+      setPendingUserMessage(null)
+      if (curSessionId) void loadSession(curSessionId)
+      void refreshMeta()
+      return
+    }
+    const cancelled = await rpc.invoke<boolean>('agent.cancelRun', targetRunId).catch(() => false)
+    if (!cancelled) {
+      if (!pendingDraftRef.current || pendingDraftRef.current.runId === targetRunId) {
+        flushDraftImmediate(null)
+      }
+      setPendingUserMessage(null)
+      if (curSessionId) void loadSession(curSessionId)
+      void refreshMeta()
+    }
   }
 
   const handleCancelQueuedMessage = useCallback(
@@ -3822,11 +3945,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleSendQueuedNow = useCallback(
     async (item: AgentQueuedPromptItem) => {
-      await rpc
-        .invoke('agent.sendQueuedNow', item.sessionId, item.runId)
+      const ok = await rpc
+        .invoke<boolean>('agent.sendQueuedNow', item.sessionId, item.runId)
         .catch((err) => {
           setErrorBanner({ message: err instanceof Error ? err.message : String(err) })
+          return undefined
         })
+      if (ok === false && activeSessionIdRef.current === item.sessionId) {
+        const latestQueue = await rpc
+          .invoke<AgentQueuedPromptItem[]>('agent.listSessionQueue', item.sessionId)
+          .catch(() => null)
+        if (Array.isArray(latestQueue)) {
+          setQueuedMessages(latestQueue)
+        }
+      }
     },
     [rpc]
   )
@@ -4314,110 +4446,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </div>
           )}
 
-          {/* 内联交互提问卡片（ACP elicitation/create） */}
-          {visibleQuestions.length > 0 && (
-            <div className="px-4 pb-2 shrink-0">
-              <div className="w-full max-w-[880px] mx-auto flex flex-col gap-2">
-                {visibleQuestions.map((q) => {
-                  const vals = questionDrafts[q.questionId] ?? {}
-                  return (
-                    <div
-                      key={q.questionId}
-                      className="p-3 rounded-xl flex flex-col gap-2 text-[12px]"
-                      style={{
-                        background: 'var(--desk-accent-soft)',
-                        border: '1px solid var(--desk-border-active)',
-                      }}
-                    >
-                      <div className="font-semibold">{q.message}</div>
-                      {q.mode === 'url' && q.url && (
-                        <div className="font-mono text-[11px] break-all opacity-80">{q.url}</div>
-                      )}
-                      {q.fields.map((field) => (
-                        <div key={field.key} className="flex flex-col gap-1">
-                          <label className="text-[11px] font-medium">
-                            {field.label}
-                            {field.required && <span style={{ color: 'var(--desk-danger)' }}> *</span>}
-                          </label>
-                          {field.description && (
-                            <span className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                              {field.description}
-                            </span>
-                          )}
-                          {field.type === 'select' && field.options ? (
-                            <select
-                              value={String(vals[field.key] ?? '')}
-                              onChange={(e) =>
-                                setQuestionDrafts((prev) => ({
-                                  ...prev,
-                                  [q.questionId]: { ...vals, [field.key]: e.target.value },
-                                }))
-                              }
-                              className="desk-field h-8 text-[11.5px]"
-                            >
-                              {field.options.map((opt) => (
-                                <option key={opt.value} value={opt.value}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          ) : field.type === 'boolean' ? (
-                            <label className="inline-flex items-center gap-2 text-[11.5px] cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(vals[field.key])}
-                                onChange={(e) =>
-                                  setQuestionDrafts((prev) => ({
-                                    ...prev,
-                                    [q.questionId]: { ...vals, [field.key]: e.target.checked },
-                                  }))
-                                }
-                              />
-                              <span>{l('启用', 'Enable')}</span>
-                            </label>
-                          ) : (
-                            <input
-                              type={field.type === 'number' ? 'number' : 'text'}
-                              value={String(vals[field.key] ?? '')}
-                              onChange={(e) =>
-                                setQuestionDrafts((prev) => ({
-                                  ...prev,
-                                  [q.questionId]: {
-                                    ...vals,
-                                    [field.key]:
-                                      field.type === 'number'
-                                        ? Number(e.target.value)
-                                        : e.target.value,
-                                  },
-                                }))
-                              }
-                              className="desk-field h-8 text-[11.5px]"
-                            />
-                          )}
-                        </div>
-                      ))}
-                      <div className="flex items-center gap-2 justify-end">
-                        <button
-                          type="button"
-                          onClick={() => void handleQuestionRespond(q.questionId, 'decline')}
-                          className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
-                        >
-                          {l('拒绝', 'Decline')}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleQuestionRespond(q.questionId, 'accept')}
-                          className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
-                        >
-                          {l('提交', 'Submit')}
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
+          {/* 内联交互提问卡片（选项按钮 + 多提问页签） */}
+          <AgentQuestionPanel
+            questions={visibleQuestions}
+            drafts={questionDrafts}
+            onChangeField={(questionId, key, value) =>
+              setQuestionDrafts((prev) => {
+                const q = pendingQuestions.find((item) => item.questionId === questionId)
+                const base = prev[questionId] ?? (q ? buildDefaultQuestionValues(q) : {})
+                return {
+                  ...prev,
+                  [questionId]: { ...base, [key]: value },
+                }
+              })
+            }
+            onRespond={handleQuestionRespond}
+          />
 
           {/* Paseo 风格的统一输入框 */}
           <div className="px-4 pb-6 pt-1.5 shrink-0">

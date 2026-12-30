@@ -9,7 +9,7 @@ import type {
   AgentQuestionResponse,
   DesktopNotification,
 } from '@superagent/shared'
-import { ApprovalCard, QuestionCard } from './ApprovalQuestionCards'
+import { ApprovalCard, QuestionTabsGroup } from './ApprovalQuestionCards'
 import { isSafeExternalHttpUrl } from '../lib/network-policy'
 import { formatRelativeTimestamp } from '../lib/workspace-view-model'
 
@@ -176,9 +176,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
         {approvals.map((a) => (
           <ApprovalCard key={a.approvalId} approval={a} onRespond={onRespondApproval} />
         ))}
-        {questions.map((q) => (
-          <QuestionCard key={q.questionId} question={q} onRespond={onRespondQuestion} />
-        ))}
+        <QuestionTabsGroup questions={questions} onRespond={onRespondQuestion} />
 
         {runningSessions.length > 0 && (
           <div className="m-card p-3 flex flex-col gap-2">

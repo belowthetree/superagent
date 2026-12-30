@@ -47,7 +47,7 @@ import {
 } from '../lib/chat-view-model'
 import { compressImageFile } from '../lib/image-compress'
 import { formatTabShortLabel } from '../lib/workspace-view-model'
-import { ApprovalCard, QuestionCard } from './ApprovalQuestionCards'
+import { ApprovalCard, QuestionTabsGroup } from './ApprovalQuestionCards'
 import { MobileMarkdown } from './MobileMarkdown'
 import { ToolCallCard } from './ToolCallCard'
 
@@ -477,7 +477,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   runtimeId: meta.runtimeId,
                   modelId: meta.modelId,
                   subagentName: meta.subagentName,
+                  groupId: meta.groupId,
                   tabLabel: meta.tabLabel,
+                  tabLabelCustom: meta.tabLabelCustom,
+                  firstUserPrompt: meta.firstUserPrompt,
                   status: 'idle' as const,
                 }]
               : []
@@ -488,14 +491,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 key={t.id}
                 type="button"
                 onClick={() => onSelectSession(t.id)}
-                className="px-2.5 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 shrink-0"
+                className="min-h-[34px] max-w-[190px] px-2.5 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 shrink-0"
                 style={{
                   background: active ? 'var(--desk-accent)' : 'var(--desk-bg-control)',
                   color: active ? 'var(--desk-text-on-accent)' : 'var(--desk-text-primary)',
                 }}
               >
                 <span
-                  className="w-1.5 h-1.5 rounded-full"
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
                   style={{
                     background:
                       t.status === 'waiting-approval'
@@ -507,7 +510,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                             : 'var(--desk-text-secondary)',
                   }}
                 />
-                <span>
+                <span className="truncate">
                   {formatTabShortLabel({
                     ...t,
                     sessionKind: 'worker',
@@ -721,9 +724,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         {(timeline?.pendingApprovals ?? []).map((a) => (
           <ApprovalCard key={a.approvalId} approval={a} onRespond={onRespondApproval} />
         ))}
-        {(timeline?.pendingQuestions ?? []).map((q) => (
-          <QuestionCard key={q.questionId} question={q} onRespond={onRespondQuestion} />
-        ))}
+        <QuestionTabsGroup
+          questions={timeline?.pendingQuestions ?? []}
+          onRespond={onRespondQuestion}
+        />
 
         {/* Queued messages tray */}
         {(timeline?.queue ?? []).length > 0 && (

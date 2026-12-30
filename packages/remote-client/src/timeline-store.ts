@@ -114,15 +114,77 @@ export class TimelineStore {
         usage: result.usage,
       }
     } else {
+      const isStaleFetch = Boolean(
+        !opts?.isOlderPage &&
+          prev &&
+          prev.lastEventSeq > 0 &&
+          result.lastEventSeq > 0 &&
+          result.lastEventSeq < prev.lastEventSeq
+      )
+      let messages = result.messages ? [...result.messages] : []
+      let latestMessageId = result.latestMessageId
+      let hasOlder = Boolean(result.hasOlder)
+      let nextBeforeMessageId = result.nextBeforeMessageId ?? null
+      if (isStaleFetch && prev && result.messages) {
+        const fetched = result.messages
+        const fetchedIds = new Set(fetched.map((m) => m.id))
+        const firstSharedIdx = prev.messages.findIndex((m) => fetchedIds.has(m.id))
+        let lastSharedIdx = -1
+        for (let i = prev.messages.length - 1; i >= 0; i -= 1) {
+          if (fetchedIds.has(prev.messages[i].id)) {
+            lastSharedIdx = i
+            break
+          }
+        }
+        let olderPrefix: AgentSessionMessage[] = []
+        let missingNewer: AgentSessionMessage[] = []
+        if (lastSharedIdx >= 0) {
+          if (firstSharedIdx > 0) {
+            olderPrefix = prev.messages
+              .slice(0, firstSharedIdx)
+              .filter((m) => !fetchedIds.has(m.id))
+          }
+          missingNewer = prev.messages
+            .slice(lastSharedIdx + 1)
+            .filter((m) => !fetchedIds.has(m.id))
+        } else if (fetched.length === 0) {
+          missingNewer = [...prev.messages]
+        } else {
+          const firstTs = fetched[0].createdAt
+          const lastTs = fetched[fetched.length - 1].createdAt
+          olderPrefix = prev.messages.filter((m) => m.createdAt < firstTs)
+          missingNewer = prev.messages.filter((m) => m.createdAt >= lastTs)
+        }
+        if (olderPrefix.length > 0) {
+          hasOlder = prev.hasOlder
+          nextBeforeMessageId = prev.nextBeforeMessageId
+        }
+        if (olderPrefix.length > 0 || missingNewer.length > 0) {
+          messages = [...olderPrefix, ...messages, ...missingNewer]
+        }
+        if (missingNewer.length > 0) {
+          latestMessageId = missingNewer[missingNewer.length - 1].id
+        }
+      }
+      const activeRun =
+        isStaleFetch &&
+        prev &&
+        result.activeRun === null &&
+        prev.activeRun &&
+        !prev.activeRun.finishing
+          ? prev.activeRun
+          : result.activeRun
       next = {
         sessionId: result.sessionId,
         sessionMeta: result.sessionMeta,
-        messages: result.messages ? [...result.messages] : [],
-        hasOlder: Boolean(result.hasOlder),
-        nextBeforeMessageId: result.nextBeforeMessageId ?? null,
-        latestMessageId: result.latestMessageId,
-        lastEventSeq: result.lastEventSeq,
-        activeRun: result.activeRun,
+        messages,
+        hasOlder,
+        nextBeforeMessageId,
+        latestMessageId,
+        lastEventSeq: isStaleFetch && prev
+          ? Math.max(prev.lastEventSeq, result.lastEventSeq)
+          : result.lastEventSeq,
+        activeRun,
         queue: result.queue,
         pendingApprovals: result.pendingApprovals,
         pendingQuestions: result.pendingQuestions,
@@ -156,6 +218,10 @@ export class TimelineStore {
 
     switch (ev.type) {
       case 'run-start':
+        if (ev.userMessage && !next.messages.some((m) => m.id === ev.userMessage!.id)) {
+          next.messages = [...next.messages, ev.userMessage]
+          next.latestMessageId = ev.userMessage.id
+        }
         next.activeRun = {
           runId: ev.runId,
           sessionId: ev.sessionId,

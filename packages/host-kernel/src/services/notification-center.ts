@@ -297,18 +297,22 @@ export class NotificationCenterService extends Service {
     if (idx < 0) return
     this.clearTimer(id)
     const [removed] = this.active.splice(idx, 1)
-    this.pushHistory({
-      ...removed,
-      status: 'expired',
-      closedAt: this.now(),
-      remainingMs: undefined,
-    })
+    if (!removed.ephemeral) {
+      this.pushHistory({
+        ...removed,
+        status: 'expired',
+        closedAt: this.now(),
+        remainingMs: undefined,
+      })
+    }
     if (this.active.length === 0) {
       this.folded = false
       this.hoverPaused = false
       this.manualOpen = false
     }
-    this.schedulePersist()
+    if (!removed.ephemeral) {
+      this.schedulePersist()
+    }
     this.syncEdgeDock()
     this.broadcastState()
   }
@@ -361,7 +365,9 @@ export class NotificationCenterService extends Service {
     for (const n of this.active) {
       if (!n.read) {
         n.read = true
-        dirty = true
+        if (!n.ephemeral) {
+          dirty = true
+        }
       }
     }
     return dirty
@@ -483,7 +489,7 @@ export class NotificationCenterService extends Service {
       this.persistDirty = false
       const payload: PersistedNotificationsFile = {
         version: 1,
-        active: this.active.map(cloneNotification),
+        active: this.active.filter((n) => !n.ephemeral).map(cloneNotification),
         history: this.history.slice(0, NOTIFICATION_HISTORY_LIMIT).map(cloneNotification),
         updatedAt: this.now(),
       }
@@ -507,7 +513,7 @@ export class NotificationCenterService extends Service {
 
   getState(): NotificationCenterState {
     const persistentCount = this.active.filter((n) => n.displayMode === 'persistent').length
-    const unreadCount = this.active.filter((n) => !n.read).length
+    const unreadCount = this.active.filter((n) => !n.read && !n.ephemeral).length
     return {
       active: this.active.map(cloneNotification),
       history: this.history.map(cloneNotification),
@@ -555,8 +561,11 @@ export class NotificationCenterService extends Service {
 
   notify(input: NotificationNotifyInput): NotificationNotifyResult {
     const now = this.now()
+    const ephemeral = Boolean(input.ephemeral)
     const level: NotificationLevel = input.level ?? 'info'
-    const displayMode: NotificationDisplayMode = input.displayMode ?? 'transient'
+    const displayMode: NotificationDisplayMode = ephemeral
+      ? 'transient'
+      : (input.displayMode ?? 'transient')
     const clampedDuration =
       displayMode === 'transient'
         ? clamp(
@@ -598,6 +607,7 @@ export class NotificationCenterService extends Service {
         existing.message = input.message
         existing.level = level
         existing.displayMode = displayMode
+        existing.ephemeral = ephemeral || undefined
         existing.trustLevel = input.trustLevel
         existing.expiresAt = input.expiresAt
         existing.sessionId = input.sessionId
@@ -608,13 +618,17 @@ export class NotificationCenterService extends Service {
         existing.status = 'expired'
         existing.closedAt = now
         existing.remainingMs = undefined
-        this.pushHistory(existing)
+        if (!ephemeral) {
+          this.pushHistory(existing)
+        }
         if (this.active.length === 0) {
           this.folded = false
           this.hoverPaused = false
           this.manualOpen = false
         }
-        this.schedulePersist()
+        if (!ephemeral) {
+          this.schedulePersist()
+        }
         this.syncEdgeDock()
         this.broadcastState()
         return {
@@ -633,6 +647,16 @@ export class NotificationCenterService extends Service {
           updated: false,
           displayMode,
           suppressedReason: 'rate-limited',
+        }
+      }
+      if (ephemeral) {
+        return {
+          ok: true,
+          notificationId: '',
+          updated: false,
+          displayMode,
+          expiresAt: input.expiresAt,
+          suppressedReason: 'expired',
         }
       }
       const expiredItem: DesktopNotification = {
@@ -671,6 +695,7 @@ export class NotificationCenterService extends Service {
 
     let target: DesktopNotification
     let updated = false
+    const wasExistingPersisted = Boolean(existing && !existing.ephemeral)
     if (existing) {
       if (!this.checkAndRecordDedupeUpdateLimit(input.routerId, input.dedupeKey!, now)) {
         return {
@@ -688,6 +713,7 @@ export class NotificationCenterService extends Service {
       existing.message = input.message
       existing.level = level
       existing.displayMode = displayMode
+      existing.ephemeral = ephemeral || undefined
       existing.trustLevel = input.trustLevel
       existing.durationMs = clampedDuration
       existing.remainingMs = effectiveRemaining
@@ -719,6 +745,7 @@ export class NotificationCenterService extends Service {
         level,
         displayMode,
         status: 'active',
+        ...(ephemeral ? { ephemeral: true } : {}),
         ...(input.trustLevel ? { trustLevel: input.trustLevel } : {}),
         ...(clampedDuration !== undefined ? { durationMs: clampedDuration } : {}),
         ...(effectiveRemaining !== undefined ? { remainingMs: effectiveRemaining } : {}),
@@ -767,7 +794,9 @@ export class NotificationCenterService extends Service {
     this.historyOpen = false
     this.manualOpen = false
     this.scheduleTimerForItem(target, now)
-    this.schedulePersist()
+    if (!target.ephemeral || wasExistingPersisted || evictedPersistentCount > 0) {
+      this.schedulePersist()
+    }
     this.syncEdgeDock()
     this.broadcastState()
 
@@ -812,14 +841,12 @@ export class NotificationCenterService extends Service {
       if (hasPersistent) {
         this.folded = true
       } else if (hasTransient) {
-        this.dismissActiveTransientInternal()
-        dirty = true
+        if (this.dismissActiveTransientInternal() > 0) dirty = true
       }
     } else if (hasPersistent) {
       this.folded = true
     } else if (hasTransient) {
-      this.dismissActiveTransientInternal()
-      dirty = true
+      if (this.dismissActiveTransientInternal() > 0) dirty = true
     }
 
     this.clearHoverPauseOnClose()
@@ -831,17 +858,19 @@ export class NotificationCenterService extends Service {
   private dismissActiveTransientInternal(): number {
     const now = this.now()
     const remaining: DesktopNotification[] = []
-    let count = 0
+    let persistedCount = 0
     for (const item of this.active) {
       if (item.displayMode === 'transient') {
         this.clearTimer(item.id)
-        this.pushHistory({
-          ...item,
-          status: 'dismissed',
-          closedAt: now,
-          remainingMs: undefined,
-        })
-        count += 1
+        if (!item.ephemeral) {
+          this.pushHistory({
+            ...item,
+            status: 'dismissed',
+            closedAt: now,
+            remainingMs: undefined,
+          })
+          persistedCount += 1
+        }
       } else {
         remaining.push(item)
       }
@@ -852,7 +881,7 @@ export class NotificationCenterService extends Service {
       this.manualOpen = false
     }
     this.hoverPaused = false
-    return count
+    return persistedCount
   }
 
   dismiss(id: string): boolean {
@@ -860,18 +889,22 @@ export class NotificationCenterService extends Service {
     if (idx < 0) return false
     this.clearTimer(id)
     const [removed] = this.active.splice(idx, 1)
-    this.pushHistory({
-      ...removed,
-      status: 'dismissed',
-      closedAt: this.now(),
-      remainingMs: undefined,
-    })
+    if (!removed.ephemeral) {
+      this.pushHistory({
+        ...removed,
+        status: 'dismissed',
+        closedAt: this.now(),
+        remainingMs: undefined,
+      })
+    }
     if (this.active.length === 0) {
       this.folded = false
       this.hoverPaused = false
       this.manualOpen = false
     }
-    this.schedulePersist()
+    if (!removed.ephemeral) {
+      this.schedulePersist()
+    }
     this.syncEdgeDock()
     this.broadcastState()
     return true
@@ -881,16 +914,20 @@ export class NotificationCenterService extends Service {
     const now = this.now()
     const includePersistent = Boolean(opts?.includePersistent)
     let dismissedCount = 0
+    let persistedCount = 0
     const nextActive: DesktopNotification[] = []
     for (const item of this.active) {
       if (includePersistent || item.displayMode === 'transient') {
         this.clearTimer(item.id)
-        this.pushHistory({
-          ...item,
-          status: 'dismissed',
-          closedAt: now,
-          remainingMs: undefined,
-        })
+        if (!item.ephemeral) {
+          this.pushHistory({
+            ...item,
+            status: 'dismissed',
+            closedAt: now,
+            remainingMs: undefined,
+          })
+          persistedCount += 1
+        }
         dismissedCount += 1
       } else {
         nextActive.push(item)
@@ -903,7 +940,9 @@ export class NotificationCenterService extends Service {
       this.manualOpen = false
     }
     if (dismissedCount > 0) {
-      this.schedulePersist()
+      if (persistedCount > 0) {
+        this.schedulePersist()
+      }
       this.syncEdgeDock()
       this.broadcastState()
     }
@@ -980,8 +1019,7 @@ export class NotificationCenterService extends Service {
       if (this.active.some((n) => n.displayMode === 'persistent')) {
         this.folded = true
       } else if (this.active.length > 0) {
-        this.dismissActiveTransientInternal()
-        dirty = true
+        if (this.dismissActiveTransientInternal() > 0) dirty = true
       }
       this.clearHoverPauseOnClose()
     } else {
@@ -1030,6 +1068,7 @@ export class NotificationCenterService extends Service {
   ): { ok: true; dismissedCount: number; dismissedIds: string[] } {
     const now = this.now()
     const dismissedIds: string[] = []
+    let persistedCount = 0
     const nextActive: DesktopNotification[] = []
     for (const item of this.active) {
       const owned = item.routerId === routerId
@@ -1040,12 +1079,15 @@ export class NotificationCenterService extends Service {
           (Boolean(opts.dedupeKey) && item.dedupeKey === opts.dedupeKey))
       if (matched) {
         this.clearTimer(item.id)
-        this.pushHistory({
-          ...item,
-          status: 'dismissed',
-          closedAt: now,
-          remainingMs: undefined,
-        })
+        if (!item.ephemeral) {
+          this.pushHistory({
+            ...item,
+            status: 'dismissed',
+            closedAt: now,
+            remainingMs: undefined,
+          })
+          persistedCount += 1
+        }
         dismissedIds.push(item.id)
       } else {
         nextActive.push(item)
@@ -1058,7 +1100,9 @@ export class NotificationCenterService extends Service {
       this.manualOpen = false
     }
     if (dismissedIds.length > 0) {
-      this.schedulePersist()
+      if (persistedCount > 0) {
+        this.schedulePersist()
+      }
       this.syncEdgeDock()
       this.broadcastState()
     }
@@ -1086,7 +1130,7 @@ export class NotificationCenterService extends Service {
 
     const wasUnread = !notif.read
     notif.read = true
-    let dirty = wasUnread
+    let dirty = wasUnread && !notif.ephemeral
 
     try {
       if (action.kind === 'focus-session') {
@@ -1098,15 +1142,24 @@ export class NotificationCenterService extends Service {
           { focusSessionId: action.sessionId, nonce: this.now() },
           { focus: true }
         )
+        if (notif.ephemeral) {
+          const ephIdx = this.active.findIndex((n) => n.id === notif.id)
+          if (ephIdx >= 0) {
+            this.clearTimer(notif.id)
+            this.active.splice(ephIdx, 1)
+          }
+        }
         this.manualOpen = false
         if (this.historyOpen) this.historyOpen = false
         if (this.active.some((n) => n.displayMode === 'persistent')) {
           this.folded = true
         } else if (this.active.some((n) => n.displayMode === 'transient')) {
-          this.dismissActiveTransientInternal()
+          if (this.dismissActiveTransientInternal() > 0) dirty = true
+        } else {
+          this.folded = false
+          this.hoverPaused = false
         }
         this.clearHoverPauseOnClose()
-        dirty = true
         this.syncEdgeDock()
         return { ok: true, sessionId: action.sessionId }
       }

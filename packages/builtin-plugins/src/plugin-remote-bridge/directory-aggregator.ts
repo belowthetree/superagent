@@ -39,6 +39,8 @@ function mapSessionSummary(
     ...(meta.groupTitle !== undefined ? { groupTitle: meta.groupTitle } : {}),
     ...(meta.tabOrder !== undefined ? { tabOrder: meta.tabOrder } : {}),
     ...(meta.tabLabel ? { tabLabel: meta.tabLabel } : {}),
+    ...(meta.tabLabelCustom ? { tabLabelCustom: true } : {}),
+    ...(meta.firstUserPrompt ? { firstUserPrompt: meta.firstUserPrompt } : {}),
     ...(meta.tabArchived ? { tabArchived: true } : {}),
     pinned: Boolean(meta.pinned),
     archived: Boolean(meta.archived),

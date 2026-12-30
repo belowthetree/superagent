@@ -6,12 +6,15 @@ import {
   AGENT_IMAGE_MAX_BYTES,
   AGENT_IMAGE_MAX_COUNT_PER_MESSAGE,
   AGENT_IMAGE_MAX_TOTAL_BYTES,
+  AGENT_SESSION_NOTIFICATION_DURATION_MS,
+  AGENT_SESSION_NOTIFICATION_ROUTER_ID,
   DEFAULT_AGENT_CONFIG,
   DEFAULT_AGENT_TOOLS_POLICY,
   DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
   DEFAULT_SEARCH_ROUTER_ID,
   canonicalizeToolArgs,
   estimateModelContextWindow,
+  isDefaultSessionTitle,
   isLocalAgentRuntimeConfig,
   isSessionUntrustedTainted,
   truncateToolOutput,
@@ -42,6 +45,7 @@ import {
   type AgentSessionDetail,
   type AgentSessionGroupSummary,
   type AgentSessionMemorySnapshot,
+  type AgentSessionMessage,
   type AgentSessionMeta,
   type AgentSessionsUpdatedEvent,
   type AgentSessionsUpdatedReason,
@@ -115,6 +119,19 @@ import { AgentUsageStore } from './usage-store'
 import { ExternalMcpServer } from './external-mcp-server'
 import { searchWorkspaceFileSuggestions } from './workspace-file-search'
 
+function clipNotificationText(raw: string, maxChars: number): string {
+  const clean = raw
+    .trim()
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+  if (!clean) return ''
+  return clean.length > maxChars ? `${clean.slice(0, Math.max(1, maxChars - 1))}…` : clean
+}
+
+const RUN_CANCEL_FORCE_SETTLE_MS = 5_000
+const EXTERNAL_CANCEL_TIMEOUT_MS = 1_500
+
 interface ActiveRunState {
   runId: string
   sessionId: string
@@ -132,6 +149,10 @@ interface ActiveRunState {
   pendingApprovalSummary?: string
   timelineBlocks: AgentMessageBlock[]
   errorPersisted?: boolean
+  assistantPersisted?: boolean
+  settled?: boolean
+  cancelForceTimer?: NodeJS.Timeout
+  explicitModelLabel?: string
   donePromise: Promise<void>
   resolveDone: () => void
 }
@@ -339,6 +360,8 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private readonly ownerCtx: Context
   private readonly groupLifecycleLocks = new Map<string, Promise<unknown>>()
+  private runCancelForceSettleMs = RUN_CANCEL_FORCE_SETTLE_MS
+  private acpCancelGraceMs: number | undefined
   private readonly state: {
     activeRuns: Map<string, ActiveRunState>
     activeRunBySession: Map<string, ActiveRunState>
@@ -347,6 +370,8 @@ export class AgentService extends Service implements AgentServiceContract {
     pendingQuestions: Map<string, PendingQuestionEntry>
     sessionAllowedMutateTools: Map<string, Set<string>>
     focusedSessionId: string | null
+    chatViewFocused: boolean
+    chatFocusOwnerId: string | null
     tearingDownSessions: Set<string>
     runtimes: Map<string, AgentRuntimeAdapter>
     acpAdapters: Map<
@@ -374,6 +399,8 @@ export class AgentService extends Service implements AgentServiceContract {
     pendingQuestions: new Map(),
     sessionAllowedMutateTools: new Map(),
     focusedSessionId: null,
+    chatViewFocused: false,
+    chatFocusOwnerId: null,
     tearingDownSessions: new Set(),
     runtimes: new Map(),
     acpAdapters: new Map(),
@@ -617,9 +644,27 @@ export class AgentService extends Service implements AgentServiceContract {
     void this.getConfig().then((cfg) => this.syncExternalRuntimes(cfg)).catch(() => undefined)
   }
 
+  setRunCancelForceSettleMsForTesting(ms: number | null): void {
+    this.runCancelForceSettleMs = ms ?? RUN_CANCEL_FORCE_SETTLE_MS
+  }
+
+  setAcpCancelGraceMsForTesting(ms: number | null): void {
+    this.acpCancelGraceMs = ms ?? undefined
+    for (const [id, entry] of Array.from(this.state.acpAdapters.entries())) {
+      if (!(entry.adapter instanceof AcpRuntimeAdapter)) continue
+      entry.adapter.dispose()
+      this.state.acpAdapters.delete(id)
+      this.state.runtimes.delete(id)
+    }
+    void this.getConfig().then((cfg) => this.syncExternalRuntimes(cfg)).catch(() => undefined)
+  }
+
   private createAcpPermissionBridge(): AcpPermissionBridge {
     return async (params) => {
       const run = this.state.activeRuns.get(params.runId)
+      if (!run || run.settled || run.controller.signal.aborted) {
+        return 'cancelled'
+      }
       const approvalId = `apr-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
       const approvalReq: AgentApprovalRequest = {
         approvalId,
@@ -634,10 +679,17 @@ export class AgentService extends Service implements AgentServiceContract {
         allowSessionOption: false,
         createdAt: Date.now(),
       }
-      if (run) run.status = 'waiting-approval'
+      run.status = 'waiting-approval'
       const decisionPromise = new Promise<AgentApprovalDecision | 'cancelled'>((resolve) => {
         this.state.pendingApprovals.set(approvalId, { req: approvalReq, resolve })
       })
+      const onAbort = () => {
+        const pending = this.state.pendingApprovals.get(approvalId)
+        if (!pending) return
+        this.state.pendingApprovals.delete(approvalId)
+        pending.resolve('cancelled')
+      }
+      run.controller.signal.addEventListener('abort', onAbort, { once: true })
       this.emitAgentEvent({
         type: 'approval-required',
         sessionId: params.sessionId,
@@ -647,8 +699,13 @@ export class AgentService extends Service implements AgentServiceContract {
       })
       this.broadcastStatus()
 
-      const decision = await decisionPromise
-      if (run) run.status = 'running'
+      let decision: AgentApprovalDecision | 'cancelled'
+      try {
+        decision = await decisionPromise
+      } finally {
+        run.controller.signal.removeEventListener('abort', onAbort)
+      }
+      if (!run.settled) run.status = 'running'
       this.broadcastStatus()
       this.emitAgentEvent({
         type: 'approval-resolved',
@@ -673,6 +730,10 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private createAcpQuestionBridge(): AcpQuestionBridge {
     return async (params) => {
+      const run = this.state.activeRuns.get(params.runId)
+      if (!run || run.settled || run.controller.signal.aborted) {
+        return { action: 'cancel' }
+      }
       const questionId = `q-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
       const req: AgentQuestionRequest = {
         questionId,
@@ -688,6 +749,13 @@ export class AgentService extends Service implements AgentServiceContract {
       const responsePromise = new Promise<AgentQuestionResponse>((resolve) => {
         this.state.pendingQuestions.set(questionId, { req, resolve })
       })
+      const onAbort = () => {
+        const pending = this.state.pendingQuestions.get(questionId)
+        if (!pending) return
+        this.state.pendingQuestions.delete(questionId)
+        pending.resolve({ action: 'cancel' })
+      }
+      run.controller.signal.addEventListener('abort', onAbort, { once: true })
       this.emitAgentEvent({
         type: 'question-required',
         sessionId: params.sessionId,
@@ -695,7 +763,12 @@ export class AgentService extends Service implements AgentServiceContract {
         question: req,
         ts: Date.now(),
       })
-      const response = await responsePromise
+      let response: AgentQuestionResponse
+      try {
+        response = await responsePromise
+      } finally {
+        run.controller.signal.removeEventListener('abort', onAbort)
+      }
       this.emitAgentEvent({
         type: 'question-resolved',
         sessionId: params.sessionId,
@@ -823,6 +896,9 @@ export class AgentService extends Service implements AgentServiceContract {
               quotaRunner: this.state.acpQuotaRunner ?? undefined,
               onDiscoveryUpdate: (snap) => this.handleAdapterDiscoveryUpdate(snap),
               onModeEvent: (ev) => this.handleAdapterModeEvent(ev),
+              ...(this.acpCancelGraceMs !== undefined
+                ? { cancelGraceMs: this.acpCancelGraceMs }
+                : {}),
             })
       const cached = this.providerCache.getSync('acp', id)
       const cachedMatchesTarget = Boolean(
@@ -997,8 +1073,10 @@ export class AgentService extends Service implements AgentServiceContract {
       (sessionId: string, opts?: { forceCancel?: boolean }) => this.archiveAgentTab(sessionId, opts)
     )
     gw.expose('agent.restoreAgentTab', (sessionId: string) => this.restoreAgentTab(sessionId))
-    gw.expose('agent.setFocusedSession', (sessionId: string | null) =>
-      this.setFocusedSession(sessionId)
+    gw.expose(
+      'agent.setFocusedSession',
+      (sessionId: string | null, opts?: { chatActive?: boolean; sourceId?: string }) =>
+        this.setFocusedSession(sessionId, opts)
     )
     gw.expose('agent.markSessionRead', (sessionId: string) => this.markSessionRead(sessionId))
     gw.expose('agent.renameSessionGroup', (targetId: string, title: string) =>
@@ -1153,6 +1231,180 @@ export class AgentService extends Service implements AgentServiceContract {
     }
     this.ownerCtx.emit('agent:event', ev)
     this.ownerCtx.get('gateway')?.broadcast('agent:event', ev)
+
+    if (
+      (ev.type === 'run-done' || ev.type === 'run-error') &&
+      !this.state.tearingDownSessions.has(ev.sessionId) &&
+      !this.state.chatViewFocused &&
+      this.ownerCtx.get('notifications')
+    ) {
+      const run = this.state.activeRuns.get(ev.runId)
+      const hasPendingQueue = (this.state.sessionQueues.get(ev.sessionId) ?? []).some(
+        (q) => !q.runState.controller.signal.aborted
+      )
+      if (run && (ev.type === 'run-error' || !hasPendingQueue)) {
+        const summaryText =
+          ev.type === 'run-error'
+            ? ev.error
+            : ev.finalText.trim() ||
+              run.timelineBlocks
+                .filter((b): b is Extract<AgentMessageBlock, { kind: 'text' }> => b.kind === 'text')
+                .map((b) => b.text)
+                .join('\n\n')
+        void this.maybeNotifyRunFinished({
+          sessionId: ev.sessionId,
+          runId: ev.runId,
+          runtimeId: ev.runtimeId,
+          startedAt: run.startedAt,
+          outcome: ev.type === 'run-error' ? 'error' : 'done',
+          summaryText,
+        })
+      }
+    } else if (
+      ev.type === 'question-required' &&
+      !this.state.tearingDownSessions.has(ev.sessionId) &&
+      !this.state.chatViewFocused &&
+      this.ownerCtx.get('notifications')
+    ) {
+      void this.maybeNotifyQuestionRequired(ev.question)
+    } else if (ev.type === 'question-resolved') {
+      const hasOtherPending = Array.from(this.state.pendingQuestions.values()).some(
+        (p) => p.req.sessionId === ev.sessionId
+      )
+      if (!hasOtherPending) {
+        this.ownerCtx.get('notifications')?.dismissForRouter(AGENT_SESSION_NOTIFICATION_ROUTER_ID, {
+          dedupeKey: `agent-question:${ev.sessionId}`.slice(0, 120),
+        })
+      }
+    }
+  }
+
+  private async maybeNotifyRunFinished(info: {
+    sessionId: string
+    runId: string
+    runtimeId: string
+    startedAt: number
+    outcome: 'done' | 'error'
+    summaryText: string
+  }): Promise<void> {
+    if (
+      this.state.disposed ||
+      this.state.tearingDownSessions.has(info.sessionId) ||
+      this.state.chatViewFocused
+    ) {
+      return
+    }
+    const nc = this.ownerCtx.get('notifications')
+    if (!nc) return
+    const detail = await this.sessionStore.getSession(info.sessionId).catch(() => null)
+    if (!detail || detail.archived || detail.tabArchived) return
+    if (detail.sessionKind === 'router' && detail.routerId) {
+      const routerNotifs = nc.listForRouter(detail.routerId, { status: 'active' })
+      if (routerNotifs.some((n) => n.updatedAt >= info.startedAt)) {
+        return
+      }
+    }
+    const ws = detail.workspaceId
+      ? await this.sessionStore.getWorkspace(detail.workspaceId).catch(() => null)
+      : null
+    if (
+      this.state.disposed ||
+      this.state.tearingDownSessions.has(info.sessionId) ||
+      this.state.chatViewFocused
+    ) {
+      return
+    }
+    const agentLabel =
+      detail.tabLabel?.trim() ||
+      detail.subagentName?.trim() ||
+      this.state.runtimes.get(info.runtimeId)?.label ||
+      (info.runtimeId === 'builtin' ? '内置智体' : info.runtimeId)
+    const routerName = clipNotificationText(`智能体 · ${agentLabel}`, 48) || '智能体会话'
+    const rawTitle = (detail.groupTitle || detail.title || '').trim()
+    const title =
+      info.outcome === 'error'
+        ? !rawTitle || isDefaultSessionTitle(rawTitle)
+          ? '智能体会话执行出错'
+          : clipNotificationText(`会话出错：${rawTitle}`, 80)
+        : !rawTitle || isDefaultSessionTitle(rawTitle)
+          ? '智能体会话已完成'
+          : clipNotificationText(`会话已完成：${rawTitle}`, 80)
+    const preview = clipNotificationText(info.summaryText, 200)
+    const message =
+      preview ||
+      (info.outcome === 'error'
+        ? '会话执行发生错误，点击「打开会话」查看详情。'
+        : '回复已生成，点击「打开会话」查看详情。')
+    nc.notify({
+      routerId: AGENT_SESSION_NOTIFICATION_ROUTER_ID,
+      routerName,
+      dedupeKey: `agent-session:${info.sessionId}`.slice(0, 120),
+      title,
+      message,
+      level: info.outcome === 'error' ? 'error' : 'success',
+      displayMode: 'transient',
+      durationMs: AGENT_SESSION_NOTIFICATION_DURATION_MS,
+      ephemeral: true,
+      sessionId: info.sessionId,
+      ...(ws ? { workspaceId: ws.id, workspaceName: ws.name } : {}),
+      trustLevel: 'trusted-user',
+    })
+  }
+
+  private async maybeNotifyQuestionRequired(question: AgentQuestionRequest): Promise<void> {
+    if (
+      this.state.disposed ||
+      this.state.tearingDownSessions.has(question.sessionId) ||
+      this.state.chatViewFocused
+    ) {
+      return
+    }
+    if (!this.state.pendingQuestions.has(question.questionId)) return
+    const nc = this.ownerCtx.get('notifications')
+    if (!nc) return
+    const detail = await this.sessionStore.getSession(question.sessionId).catch(() => null)
+    if (!detail || detail.archived || detail.tabArchived) return
+    const ws = detail.workspaceId
+      ? await this.sessionStore.getWorkspace(detail.workspaceId).catch(() => null)
+      : null
+    if (
+      this.state.disposed ||
+      this.state.tearingDownSessions.has(question.sessionId) ||
+      this.state.chatViewFocused ||
+      !this.state.pendingQuestions.has(question.questionId)
+    ) {
+      return
+    }
+    const agentLabel =
+      detail.tabLabel?.trim() ||
+      detail.subagentName?.trim() ||
+      this.state.runtimes.get(question.runtimeId)?.label ||
+      (question.runtimeId === 'builtin' ? '内置智体' : question.runtimeId)
+    const routerName = clipNotificationText(`智能体 · ${agentLabel}`, 48) || '智能体会话'
+    const rawTitle = (detail.groupTitle || detail.title || '').trim()
+    const title =
+      !rawTitle || isDefaultSessionTitle(rawTitle)
+        ? '智能体等待你的回复'
+        : clipNotificationText(`等待回复：${rawTitle}`, 80)
+    const baseMsg = question.message.trim() || question.fields[0]?.label?.trim() || ''
+    const multiSuffix = question.fields.length > 1 ? `（共 ${question.fields.length} 个问题）` : ''
+    const message =
+      clipNotificationText(baseMsg ? `${baseMsg}${multiSuffix}` : '', 200) ||
+      '智能体提出了一个问题，点击「打开会话」前往回复。'
+    nc.notify({
+      routerId: AGENT_SESSION_NOTIFICATION_ROUTER_ID,
+      routerName,
+      dedupeKey: `agent-question:${question.sessionId}`.slice(0, 120),
+      title,
+      message,
+      level: 'warning',
+      displayMode: 'transient',
+      durationMs: AGENT_SESSION_NOTIFICATION_DURATION_MS,
+      ephemeral: true,
+      sessionId: question.sessionId,
+      ...(ws ? { workspaceId: ws.id, workspaceName: ws.name } : {}),
+      trustLevel: 'trusted-user',
+    })
   }
 
   private flushPendingDeltas(runId?: string): void {
@@ -1283,6 +1535,7 @@ export class AgentService extends Service implements AgentServiceContract {
       this.state.sessionQueues.delete(sessionId)
       for (const q of queue) {
         q.runState.controller.abort()
+        q.runState.settled = true
         q.runState.resolveDone()
         this.emitAgentEvent({
           type: 'run-cancelled',
@@ -2147,6 +2400,8 @@ export class AgentService extends Service implements AgentServiceContract {
     const [removed] = queue.splice(idx, 1)
     if (queue.length === 0) this.state.sessionQueues.delete(sessionId)
     removed.runState.controller.abort()
+    removed.runState.settled = true
+    removed.runState.resolveDone()
     this.broadcastSessionQueue(sessionId)
     this.emitAgentEvent({
       type: 'run-cancelled',
@@ -2170,6 +2425,8 @@ export class AgentService extends Service implements AgentServiceContract {
     const [removed] = queue.splice(idx, 1)
     if (queue.length === 0) this.state.sessionQueues.delete(sessionId)
     removed.runState.controller.abort()
+    removed.runState.settled = true
+    removed.runState.resolveDone()
     this.broadcastSessionQueue(sessionId)
     this.emitAgentEvent({
       type: 'run-cancelled',
@@ -2510,9 +2767,25 @@ export class AgentService extends Service implements AgentServiceContract {
     return updated
   }
 
-  setFocusedSession(sessionId: string | null): boolean {
+  setFocusedSession(
+    sessionId: string | null,
+    opts?: { chatActive?: boolean; sourceId?: string }
+  ): boolean {
     const clean = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const nextActive = typeof opts?.chatActive === 'boolean' ? opts.chatActive : Boolean(clean)
+    const sourceId =
+      typeof opts?.sourceId === 'string' && opts.sourceId.trim() ? opts.sourceId.trim() : null
+    if (
+      !nextActive &&
+      sourceId &&
+      this.state.chatFocusOwnerId &&
+      this.state.chatFocusOwnerId !== sourceId
+    ) {
+      return false
+    }
     this.state.focusedSessionId = clean
+    this.state.chatViewFocused = nextActive
+    this.state.chatFocusOwnerId = nextActive ? sourceId : null
     return true
   }
 
@@ -2908,8 +3181,22 @@ export class AgentService extends Service implements AgentServiceContract {
           q.resolve({ action: 'cancel' })
         }
       }
+      if (!run.settled && !run.cancelForceTimer && this.runCancelForceSettleMs > 0) {
+        run.cancelForceTimer = setTimeout(() => {
+          void this.forceFinalizeCancelledRun(run)
+        }, this.runCancelForceSettleMs)
+        run.cancelForceTimer.unref?.()
+      }
       if (run.externalAdapter?.cancel) {
-        await run.externalAdapter.cancel(runId).catch(() => undefined)
+        let timer: NodeJS.Timeout | undefined
+        await Promise.race([
+          run.externalAdapter.cancel(runId).catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, EXTERNAL_CANCEL_TIMEOUT_MS)
+            timer.unref?.()
+          }),
+        ])
+        if (timer) clearTimeout(timer)
       }
       this.broadcastStatus()
       return true
@@ -2920,6 +3207,8 @@ export class AgentService extends Service implements AgentServiceContract {
         const [removed] = queue.splice(idx, 1)
         if (queue.length === 0) this.state.sessionQueues.delete(sessionId)
         removed.runState.controller.abort()
+        removed.runState.settled = true
+        removed.runState.resolveDone()
         this.broadcastSessionQueue(sessionId)
         this.emitAgentEvent({
           type: 'run-cancelled',
@@ -2944,6 +3233,8 @@ export class AgentService extends Service implements AgentServiceContract {
     for (const [sessionId, queue] of Array.from(this.state.sessionQueues.entries())) {
       for (const q of queue) {
         q.runState.controller.abort()
+        q.runState.settled = true
+        q.runState.resolveDone()
         this.emitAgentEvent({
           type: 'run-cancelled',
           sessionId,
@@ -2957,6 +3248,10 @@ export class AgentService extends Service implements AgentServiceContract {
     }
     const active = Array.from(this.state.activeRuns.values())
     for (const run of active) {
+      if (run.cancelForceTimer) {
+        clearTimeout(run.cancelForceTimer)
+        run.cancelForceTimer = undefined
+      }
       run.controller.abort()
     }
     for (const [id, pending] of Array.from(this.state.pendingApprovals.entries())) {
@@ -3307,48 +3602,9 @@ export class AgentService extends Service implements AgentServiceContract {
       }
     }
 
-    if (existingActive) {
-      const busyPolicy = effectiveReq.busyPolicy ?? 'queue'
-      const queuedEntry: QueuedRunEntry = {
-        runState,
-        effectiveReq,
-        cfg,
-        adapter,
-        workspace,
-        sessionParentRouterId: session.parentRouterId,
-        prompt,
-        ...(resolvedAttachments?.length ? { resolvedAttachments } : {}),
-        createdAt: Date.now(),
-      }
-      if (busyPolicy === 'interrupt') {
-        if (
-          existingActive.callerRouterId &&
-          effectiveReq.callerRouterId &&
-          existingActive.callerRouterId !== effectiveReq.callerRouterId
-        ) {
-          throw new Error('INTERRUPT_FORBIDDEN: 不能中断由其他路由发起的活跃运行')
-        }
-        let q = this.state.sessionQueues.get(session.id)
-        if (!q) {
-          q = []
-          this.state.sessionQueues.set(session.id, q)
-        }
-        q.unshift(queuedEntry)
-        this.broadcastSessionQueue(session.id)
-        void this.cancelRun(existingActive.runId)
-        return { sessionId: session.id, runId, runtimeId, queued: true }
-      }
-      let q = this.state.sessionQueues.get(session.id)
-      if (!q) {
-        q = []
-        this.state.sessionQueues.set(session.id, q)
-      }
-      q.push(queuedEntry)
-      this.broadcastSessionQueue(session.id)
-      return { sessionId: session.id, runId, runtimeId, queued: true }
-    }
-
-    await this.startPreparedRun({
+    // 在所有异步配置/会话落盘完成后重新读取活跃状态，避免跨 await 产生竞态孤儿队列或并发双跑。
+    const currentActive = this.state.activeRunBySession.get(session.id)
+    const preparedEntry: QueuedRunEntry = {
       runState,
       effectiveReq,
       cfg,
@@ -3358,32 +3614,270 @@ export class AgentService extends Service implements AgentServiceContract {
       prompt,
       ...(resolvedAttachments?.length ? { resolvedAttachments } : {}),
       createdAt: Date.now(),
-    })
+    }
+    const busyPolicy = effectiveReq.busyPolicy ?? 'queue'
+    if (currentActive) {
+      if (
+        currentActive.status === 'waiting-approval' &&
+        effectiveReq.onApproval === 'return-pending'
+      ) {
+        return {
+          sessionId: session.id,
+          runId: currentActive.runId,
+          runtimeId: currentActive.runtimeId,
+          status: 'waiting-approval',
+          activeRunId: currentActive.runId,
+          pendingApprovalId: currentActive.pendingApprovalId,
+          pendingApprovalSummary: currentActive.pendingApprovalSummary,
+        }
+      }
+      if (busyPolicy === 'reject') {
+        return {
+          sessionId: session.id,
+          runId: currentActive.runId,
+          runtimeId: currentActive.runtimeId,
+          rejectedBusy: true,
+          activeRunId: currentActive.runId,
+        }
+      }
+      if (busyPolicy === 'interrupt') {
+        if (
+          currentActive.callerRouterId &&
+          effectiveReq.callerRouterId &&
+          currentActive.callerRouterId !== effectiveReq.callerRouterId
+        ) {
+          throw new Error('INTERRUPT_FORBIDDEN: 不能中断由其他路由发起的活跃运行')
+        }
+        let q = this.state.sessionQueues.get(session.id)
+        if (!q) {
+          q = []
+          this.state.sessionQueues.set(session.id, q)
+        }
+        q.unshift(preparedEntry)
+        this.broadcastSessionQueue(session.id)
+        void this.cancelRun(currentActive.runId)
+        return { sessionId: session.id, runId, runtimeId, queued: true }
+      }
+      let q = this.state.sessionQueues.get(session.id)
+      if (!q) {
+        q = []
+        this.state.sessionQueues.set(session.id, q)
+      }
+      q.push(preparedEntry)
+      this.broadcastSessionQueue(session.id)
+      return { sessionId: session.id, runId, runtimeId, queued: true }
+    }
 
+    const existingQueue = this.state.sessionQueues.get(session.id)
+    if (existingQueue && existingQueue.length > 0) {
+      if (busyPolicy === 'interrupt') {
+        await this.startPreparedRun(preparedEntry)
+        return { sessionId: session.id, runId, runtimeId }
+      }
+      existingQueue.push(preparedEntry)
+      this.broadcastSessionQueue(session.id)
+      this.drainSessionQueue(session.id)
+      return { sessionId: session.id, runId, runtimeId, queued: true }
+    }
+
+    await this.startPreparedRun(preparedEntry)
     return { sessionId: session.id, runId, runtimeId }
+  }
+
+  private async persistRunAssistantBlocks(
+    run: ActiveRunState,
+    fallbackText = ''
+  ): Promise<void> {
+    if (run.assistantPersisted || this.state.tearingDownSessions.has(run.sessionId)) return
+    this.flushPendingDeltas(run.runId)
+    const timelineBlocks = run.timelineBlocks
+    const textContent =
+      timelineBlocks
+        .filter((b): b is Extract<AgentMessageBlock, { kind: 'text' }> => b.kind === 'text')
+        .map((b) => b.text)
+        .join('\n\n') || fallbackText
+    const reasoningContent = timelineBlocks
+      .filter((b): b is Extract<AgentMessageBlock, { kind: 'thought' }> => b.kind === 'thought')
+      .map((b) => b.text)
+      .join('\n\n')
+    const allToolCalls = timelineBlocks
+      .filter(
+        (b): b is Extract<AgentMessageBlock, { kind: 'tool-call' }> => b.kind === 'tool-call'
+      )
+      .map((b) => b.toolCall)
+    if (timelineBlocks.length === 0 && !textContent.trim()) return
+    run.assistantPersisted = true
+    await this.sessionStore.appendMessage(run.sessionId, {
+      role: 'assistant',
+      content: textContent,
+      ...(reasoningContent ? { reasoning: reasoningContent } : {}),
+      ...(allToolCalls.length > 0 ? { toolCalls: allToolCalls } : {}),
+      ...(timelineBlocks.length > 0 ? { blocks: timelineBlocks } : {}),
+      runtimeId: run.runtimeId,
+      ...(run.explicitModelLabel ? { model: run.explicitModelLabel } : {}),
+    })
+  }
+
+  private cleanupSettledRunAndDrain(run: ActiveRunState): void {
+    if (run.cancelForceTimer) {
+      clearTimeout(run.cancelForceTimer)
+      run.cancelForceTimer = undefined
+    }
+    this.flushPendingDeltas(run.runId)
+    this.state.activeRuns.delete(run.runId)
+    if (this.state.activeRunBySession.get(run.sessionId) === run) {
+      this.state.activeRunBySession.delete(run.sessionId)
+    }
+    for (const [id, pending] of Array.from(this.state.pendingApprovals.entries())) {
+      if (pending.req.runId === run.runId) {
+        this.state.pendingApprovals.delete(id)
+        pending.resolve('cancelled')
+      }
+    }
+    for (const [id, q] of Array.from(this.state.pendingQuestions.entries())) {
+      if (q.req.runId === run.runId) {
+        this.state.pendingQuestions.delete(id)
+        q.resolve({ action: 'cancel' })
+      }
+    }
+    if (!this.state.activeRunBySession.has(run.sessionId)) {
+      this.loopbackMcp.clearActiveRun(run.sessionId)
+    }
+    run.resolveDone()
+    this.broadcastStatus()
+    this.drainSessionQueue(run.sessionId)
+  }
+
+  private finalizeRun(run: ActiveRunState): boolean {
+    if (run.settled) return false
+    run.settled = true
+    this.cleanupSettledRunAndDrain(run)
+    return true
+  }
+
+  private async forceFinalizeCancelledRun(run: ActiveRunState): Promise<void> {
+    if (run.settled) return
+    run.settled = true
+    if (run.cancelForceTimer) {
+      clearTimeout(run.cancelForceTimer)
+      run.cancelForceTimer = undefined
+    }
+    await this.persistRunAssistantBlocks(run).catch(() => undefined)
+    if (!this.state.disposed) {
+      this.emitAgentEvent({
+        type: 'run-cancelled',
+        sessionId: run.sessionId,
+        runId: run.runId,
+        runtimeId: run.runtimeId,
+        ts: Date.now(),
+      })
+    }
+    this.cleanupSettledRunAndDrain(run)
+  }
+
+  private drainSessionQueue(sessionId: string): void {
+    if (
+      this.state.disposed ||
+      this.state.tearingDownSessions.has(sessionId) ||
+      this.state.activeRunBySession.has(sessionId)
+    ) {
+      return
+    }
+    const queue = this.state.sessionQueues.get(sessionId)
+    if (!queue || queue.length === 0) return
+    let next: QueuedRunEntry | undefined
+    while (queue.length > 0) {
+      const candidate = queue.shift()!
+      if (candidate.runState.controller.signal.aborted) {
+        candidate.runState.settled = true
+        candidate.runState.resolveDone()
+        continue
+      }
+      next = candidate
+      break
+    }
+    if (queue.length === 0) this.state.sessionQueues.delete(sessionId)
+    this.broadcastSessionQueue(sessionId)
+    if (next) {
+      void this.startPreparedRun(next).catch((err) => {
+        console.error('[agent] queued run start failure:', err)
+      })
+    }
   }
 
   private async startPreparedRun(entry: QueuedRunEntry): Promise<void> {
     const { runState, effectiveReq, cfg, adapter, workspace, prompt, resolvedAttachments } = entry
+    if (
+      runState.controller.signal.aborted ||
+      this.state.disposed ||
+      this.state.tearingDownSessions.has(runState.sessionId)
+    ) {
+      runState.settled = true
+      runState.resolveDone()
+      return
+    }
+
+    runState.explicitModelLabel =
+      effectiveReq.model && effectiveReq.model !== 'default' ? effectiveReq.model : undefined
+    this.state.activeRuns.set(runState.runId, runState)
+    this.state.activeRunBySession.set(runState.sessionId, runState)
+    this.broadcastStatus()
+
     const persistedAttachments: AgentSessionAttachment[] | undefined = resolvedAttachments?.length
       ? resolvedAttachments.map(stripResolvedAttachment)
       : undefined
-    await this.sessionStore.appendMessage(runState.sessionId, {
-      role: 'user',
-      content: prompt,
-      runtimeId: runState.runtimeId,
-      ...(persistedAttachments ? { attachments: persistedAttachments } : {}),
-      ...(runState.trustLevel === 'untrusted-trigger' ? { trustLevel: 'untrusted-trigger' as const } : {}),
-      ...(effectiveReq.provenance ? { provenance: effectiveReq.provenance } : {}),
-    })
+    let persistedUserMessage: AgentSessionMessage
+    try {
+      persistedUserMessage = await this.sessionStore.appendMessage(runState.sessionId, {
+        role: 'user',
+        content: prompt,
+        runtimeId: runState.runtimeId,
+        ...(persistedAttachments ? { attachments: persistedAttachments } : {}),
+        ...(runState.trustLevel === 'untrusted-trigger' ? { trustLevel: 'untrusted-trigger' as const } : {}),
+        ...(effectiveReq.provenance ? { provenance: effectiveReq.provenance } : {}),
+      })
+    } catch (err) {
+      if (!runState.settled) {
+        if (!this.state.disposed) {
+          this.emitAgentEvent({
+            type: 'run-error',
+            sessionId: runState.sessionId,
+            runId: runState.runId,
+            runtimeId: runState.runtimeId,
+            error: err instanceof Error ? err.message : String(err),
+            ts: Date.now(),
+          })
+        }
+        this.finalizeRun(runState)
+      }
+      throw err
+    }
 
-    this.state.activeRuns.set(runState.runId, runState)
-    this.state.activeRunBySession.set(runState.sessionId, runState)
+    if (runState.settled) return
+    if (
+      runState.controller.signal.aborted ||
+      this.state.disposed ||
+      this.state.tearingDownSessions.has(runState.sessionId)
+    ) {
+      if (!this.state.disposed) {
+        this.emitAgentEvent({
+          type: 'run-cancelled',
+          sessionId: runState.sessionId,
+          runId: runState.runId,
+          runtimeId: runState.runtimeId,
+          ts: Date.now(),
+        })
+      }
+      this.finalizeRun(runState)
+      return
+    }
+
     this.emitAgentEvent({
       type: 'run-start',
       sessionId: runState.sessionId,
       runId: runState.runId,
       runtimeId: runState.runtimeId,
+      userMessage: persistedUserMessage,
       ts: Date.now(),
     })
     this.broadcastStatus()
@@ -3428,47 +3922,30 @@ export class AgentService extends Service implements AgentServiceContract {
         await this.runBuiltinLoop(run, req, cfg, workspace, sessionParentRouterId)
       }
     } catch (err) {
-      if (run.controller.signal.aborted) {
-        this.emitAgentEvent({
-          type: 'run-cancelled',
-          sessionId: run.sessionId,
-          runId: run.runId,
-          runtimeId: run.runtimeId,
-          ts: Date.now(),
-        })
-      } else {
-        const errorText = err instanceof Error ? err.message : String(err)
-        await this.persistRunError(run, errorText)
-        this.emitAgentEvent({
-          type: 'run-error',
-          sessionId: run.sessionId,
-          runId: run.runId,
-          runtimeId: run.runtimeId,
-          error: errorText,
-          ts: Date.now(),
-        })
-      }
-    } finally {
-      this.state.activeRuns.delete(run.runId)
-      if (this.state.activeRunBySession.get(run.sessionId) === run) {
-        this.state.activeRunBySession.delete(run.sessionId)
-      }
-      run.resolveDone()
-      this.broadcastStatus()
-
-      if (!this.state.tearingDownSessions.has(run.sessionId)) {
-        const queue = this.state.sessionQueues.get(run.sessionId)
-        if (queue && queue.length > 0 && !this.state.disposed) {
-          const next = queue.shift()!
-          if (queue.length === 0) this.state.sessionQueues.delete(run.sessionId)
-          this.broadcastSessionQueue(run.sessionId)
-          if (!next.runState.controller.signal.aborted) {
-            void this.startPreparedRun(next).catch((err) => {
-              console.error('[agent] queued run start failure:', err)
-            })
-          }
+      if (!run.settled) {
+        if (run.controller.signal.aborted) {
+          this.emitAgentEvent({
+            type: 'run-cancelled',
+            sessionId: run.sessionId,
+            runId: run.runId,
+            runtimeId: run.runtimeId,
+            ts: Date.now(),
+          })
+        } else {
+          const errorText = err instanceof Error ? err.message : String(err)
+          await this.persistRunError(run, errorText)
+          this.emitAgentEvent({
+            type: 'run-error',
+            sessionId: run.sessionId,
+            runId: run.runId,
+            runtimeId: run.runtimeId,
+            error: errorText,
+            ts: Date.now(),
+          })
         }
       }
+    } finally {
+      this.finalizeRun(run)
     }
   }
 
@@ -3721,7 +4198,7 @@ export class AgentService extends Service implements AgentServiceContract {
     let textBuffer = ''
     let terminalEmitted = false
     let deferredRunDone: Extract<AgentEvent, { type: 'run-done' }> | null = null
-    let persisted = false
+    let deferredRunCancelled: Extract<AgentEvent, { type: 'run-cancelled' }> | null = null
     const hostToolCalls: AgentToolCallRecord[] = []
     const explicitExternalModel = req.model && req.model !== 'default' ? req.model : undefined
     const toolFilter = this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
@@ -3734,6 +4211,7 @@ export class AgentService extends Service implements AgentServiceContract {
     }).catch(() => undefined)
 
     const emit = (ev: AgentEvent) => {
+      if (run.settled) return
       if (ev.type === 'tool-call' && isMirroredHostMcpAcpTool(ev.toolCall, allowedMcpToolNames)) {
         suppressedAcpToolIds.add(ev.toolCall.id)
         return
@@ -3781,7 +4259,12 @@ export class AgentService extends Service implements AgentServiceContract {
         deferredRunDone = ev
         return
       }
-      if (ev.type === 'run-error' || ev.type === 'run-cancelled') {
+      if (ev.type === 'run-cancelled') {
+        terminalEmitted = true
+        deferredRunCancelled = ev
+        return
+      }
+      if (ev.type === 'run-error') {
         terminalEmitted = true
       }
       if (ev.type === 'run-error' && !run.errorPersisted) {
@@ -3791,39 +4274,12 @@ export class AgentService extends Service implements AgentServiceContract {
     }
 
     const persistAssistantMessage = async () => {
-      if (persisted || this.state.tearingDownSessions.has(run.sessionId)) return
-      this.flushPendingDeltas(run.runId)
-      const timelineBlocks = run.timelineBlocks
-      const textContent =
-        timelineBlocks
-          .filter((b): b is Extract<AgentMessageBlock, { kind: 'text' }> => b.kind === 'text')
-          .map((b) => b.text)
-          .join('\n\n') || textBuffer
-      const reasoningContent = timelineBlocks
-        .filter((b): b is Extract<AgentMessageBlock, { kind: 'thought' }> => b.kind === 'thought')
-        .map((b) => b.text)
-        .join('\n\n')
-      const allToolCalls = timelineBlocks
-        .filter(
-          (b): b is Extract<AgentMessageBlock, { kind: 'tool-call' }> => b.kind === 'tool-call'
-        )
-        .map((b) => b.toolCall)
-      if (timelineBlocks.length === 0 && !textContent.trim()) return
-      persisted = true
-      await this.sessionStore.appendMessage(run.sessionId, {
-        role: 'assistant',
-        content: textContent,
-        ...(reasoningContent ? { reasoning: reasoningContent } : {}),
-        ...(allToolCalls.length > 0 ? { toolCalls: allToolCalls } : {}),
-        ...(timelineBlocks.length > 0 ? { blocks: timelineBlocks } : {}),
-        runtimeId: run.runtimeId,
-        ...(explicitExternalModel ? { model: explicitExternalModel } : {}),
-      })
+      await this.persistRunAssistantBlocks(run, textBuffer)
     }
 
     try {
       if (run.controller.signal.aborted) {
-        emit({
+        this.emitAgentEvent({
           type: 'run-cancelled',
           sessionId: run.sessionId,
           runId: run.runId,
@@ -3861,7 +4317,7 @@ export class AgentService extends Service implements AgentServiceContract {
           : []
 
       if (run.controller.signal.aborted) {
-        emit({
+        this.emitAgentEvent({
           type: 'run-cancelled',
           sessionId: run.sessionId,
           runId: run.runId,
@@ -3951,14 +4407,16 @@ export class AgentService extends Service implements AgentServiceContract {
         emit,
         run.controller.signal
       )
+      if (run.settled) return
       if (unsyncedSeed) {
         await this.sessionStore
           .markSeedSyncedToExternal(run.sessionId, unsyncedSeed.id)
           .catch(() => false)
       }
       await persistAssistantMessage()
+      if (run.settled) return
       if (this.state.tearingDownSessions.has(run.sessionId)) {
-        emit({
+        this.emitAgentEvent({
           type: 'run-cancelled',
           sessionId: run.sessionId,
           runId: run.runId,
@@ -3967,8 +4425,13 @@ export class AgentService extends Service implements AgentServiceContract {
         })
         return
       }
-      await this.maybeMarkUnreadAfterRunDone(run)
-      if (deferredRunDone) {
+      if (!deferredRunCancelled && !run.controller.signal.aborted) {
+        await this.maybeMarkUnreadAfterRunDone(run)
+      }
+      if (run.settled) return
+      if (deferredRunCancelled) {
+        this.emitAgentEvent(deferredRunCancelled)
+      } else if (deferredRunDone) {
         this.emitAgentEvent(deferredRunDone)
       } else if (!terminalEmitted) {
         this.emitAgentEvent({
@@ -3982,9 +4445,11 @@ export class AgentService extends Service implements AgentServiceContract {
         })
       }
     } catch (err) {
+      if (run.settled) return
       await persistAssistantMessage().catch(() => undefined)
+      if (run.settled) return
       if (run.controller.signal.aborted) {
-        emit({
+        this.emitAgentEvent({
           type: 'run-cancelled',
           sessionId: run.sessionId,
           runId: run.runId,
@@ -3995,7 +4460,8 @@ export class AgentService extends Service implements AgentServiceContract {
       }
       const errorText = err instanceof Error ? err.message : String(err)
       await this.persistRunError(run, errorText, 'builtin')
-      emit({
+      if (run.settled) return
+      this.emitAgentEvent({
         type: 'run-error',
         sessionId: run.sessionId,
         runId: run.runId,
@@ -4005,7 +4471,9 @@ export class AgentService extends Service implements AgentServiceContract {
         ts: Date.now(),
       })
     } finally {
-      this.loopbackMcp.clearActiveRun(run.sessionId)
+      if (!run.settled) {
+        this.loopbackMcp.clearActiveRun(run.sessionId)
+      }
     }
   }
 
@@ -4246,6 +4714,7 @@ export class AgentService extends Service implements AgentServiceContract {
         },
         {
           onDelta: (delta) => {
+            if (run.settled) return
             this.emitAgentEvent({
               type: 'text-delta',
               sessionId: run.sessionId,
@@ -4255,6 +4724,7 @@ export class AgentService extends Service implements AgentServiceContract {
             })
           },
           onReasoningDelta: (delta) => {
+            if (run.settled) return
             this.emitAgentEvent({
               type: 'reasoning-delta',
               sessionId: run.sessionId,
@@ -4311,6 +4781,7 @@ export class AgentService extends Service implements AgentServiceContract {
       }
 
       if (llmRes.toolCalls.length === 0) {
+        if (run.settled) return
         finalText = llmRes.content
         const finalBlocks: AgentMessageBlock[] = []
         if (llmRes.reasoning && llmRes.reasoning.trim()) {
@@ -4327,6 +4798,7 @@ export class AgentService extends Service implements AgentServiceContract {
             text: llmRes.content,
           })
         }
+        run.assistantPersisted = true
         await this.sessionStore.appendMessage(run.sessionId, {
           role: 'assistant',
           content: llmRes.content,
@@ -4335,6 +4807,7 @@ export class AgentService extends Service implements AgentServiceContract {
           runtimeId: run.runtimeId,
           model: effectiveModelLabel,
         })
+        if (run.settled) return
         this.emitAgentEvent({
           type: 'step-done',
           sessionId: run.sessionId,
@@ -4344,6 +4817,7 @@ export class AgentService extends Service implements AgentServiceContract {
           ts: Date.now(),
         })
         await this.maybeMarkUnreadAfterRunDone(run)
+        if (run.settled) return
         this.emitAgentEvent({
           type: 'run-done',
           sessionId: run.sessionId,
@@ -4659,13 +5133,16 @@ export class AgentService extends Service implements AgentServiceContract {
       })
     }
 
+    if (run.settled) return
     const fallbackMsg = `已达到最大执行步数上限 (${maxSteps} 步)，已暂停当前任务。你可以继续补充说明让我接着处理。`
     await this.sessionStore.appendMessage(run.sessionId, {
       role: 'assistant',
       content: fallbackMsg,
       runtimeId: run.runtimeId,
     })
+    if (run.settled) return
     await this.maybeMarkUnreadAfterRunDone(run)
+    if (run.settled) return
     this.emitAgentEvent({
       type: 'run-done',
       sessionId: run.sessionId,

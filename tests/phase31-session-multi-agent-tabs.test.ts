@@ -20,6 +20,7 @@ import { AcpRuntimeAdapter, AgentRouterService, AgentService } from '@superagent
 import {
   buildSidebarSessionItems,
   resolveAltDigitTabSwitch,
+  resolveSessionTabTitle,
   resolveSidebarGroupTargetSessionId,
   shouldAutoArchivePrevOnSlashNew,
 } from '../packages/builtin-plugins/src/plugin-agent/session-groups'
@@ -1792,5 +1793,112 @@ describe('Phase 31: Session multi-agent tabs & router group management', () => {
         null
       )
     ).toBe('working')
+  })
+
+  it('18) increases SessionAgentTabBar height, derives tab titles from first human user prompt with truncation, and preserves custom renames', async () => {
+    const { agent } = await createEnv()
+    const grp = await agent.createSessionGroup({
+      title: '新对话',
+      agents: [
+        { runtimeId: 'builtin', modelId: 'mock-m1', tabLabel: '默认角色A' },
+        { runtimeId: 'builtin', modelId: 'fast-m2', tabLabel: '默认角色B' },
+        { runtimeId: 'builtin', modelId: 'empty-m3', subagentName: '空页签子体' },
+      ],
+    })
+    const [tabA, tabB, tabC] = grp.sessions!
+
+    // 1) 超长多行用户输入：规范化空白并截断至 48 字 + …；后续用户消息不覆盖首条
+    const longPrompt = `  请帮我检查   这个超长的多行用户输入标题是否能够被正确规范化空白并且超过四十八个字符时自动截断显示省略号效果  `
+    await agent.sessionStore.appendMessage(tabA.id, {
+      role: 'user',
+      content: longPrompt,
+      runtimeId: 'builtin',
+    })
+    await agent.sessionStore.appendMessage(tabA.id, {
+      role: 'user',
+      content: '第二条用户消息不应覆盖页签标题',
+      runtimeId: 'builtin',
+    })
+
+    // 2) Tab B 先收到路由派发消息（provenance.senderKind === 'router'）不应作为页签用户输入标题，
+    //    直到真正的人类用户消息到达才生成 firstUserPrompt，同时不覆盖组标题
+    await agent.sessionStore.appendMessage(tabB.id, {
+      role: 'user',
+      content: '路由自动派发指令不应成为标题',
+      provenance: { senderKind: 'router', senderId: DEFAULT_SEARCH_ROUTER_ID },
+      runtimeId: 'builtin',
+    })
+    const tabBAfterRouter = await agent.getSession(tabB.id)
+    expect(tabBAfterRouter?.firstUserPrompt).toBeUndefined()
+
+    await agent.sessionStore.appendMessage(tabB.id, {
+      role: 'user',
+      content: '排查支付回调超时',
+      runtimeId: 'builtin',
+    })
+
+    const expectedTruncated = `${longPrompt.trim().replace(/\s+/g, ' ').slice(0, 48)}…`
+    const reloadedA = (await agent.getSession(tabA.id))!
+    const reloadedB = (await agent.getSession(tabB.id))!
+    const reloadedC = (await agent.getSession(tabC.id))!
+    expect(reloadedA.firstUserPrompt).toBe(expectedTruncated)
+    expect(reloadedB.firstUserPrompt).toBe('排查支付回调超时')
+    expect(reloadedC.firstUserPrompt).toBeUndefined()
+    // 组标题仍锁定在 Tab A 的首条消息
+    const summary = await agent.getSessionGroupSummary(grp.groupId!)
+    expect(summary?.title).toContain('请帮我检查')
+    expect(reloadedB.groupTitle).toBe(summary?.title)
+    // router 使用的原始 tabLabel 未被覆盖
+    expect(reloadedA.tabLabel).toBe('默认角色A')
+    expect(reloadedB.tabLabel).toBe('默认角色B')
+
+    // 3) 模拟旧会话落盘 JSON 无 firstUserPrompt 字段，重新加载时自动从 messages 回填
+    const fileA = agent.sessionStore.sessionsDir + '/' + tabA.id + '.json'
+    const diskJson = JSON.parse(await fsp.readFile(fileA, 'utf8')) as AgentSessionDetail
+    delete diskJson.firstUserPrompt
+    await fsp.writeFile(fileA, JSON.stringify(diskJson), 'utf8')
+    ;(agent.sessionStore as unknown as { sessionCache: Map<string, AgentSessionDetail> }).sessionCache.delete(tabA.id)
+    const legacyReloaded = await agent.getSession(tabA.id)
+    expect(legacyReloaded?.firstUserPrompt).toBe(expectedTruncated)
+
+    // 4) 显式重命名设置 tabLabelCustom: true，优先于 firstUserPrompt
+    const renamedB = (await agent.updateSessionTab(tabB.id, { tabLabel: '自定义支付排查' }))!
+    expect(renamedB.tabLabelCustom).toBe(true)
+    expect(resolveSessionTabTitle(renamedB)).toBe('自定义支付排查')
+    expect(resolveSessionTabTitle(reloadedA)).toBe(expectedTruncated)
+    expect(resolveSessionTabTitle(reloadedC)).toBe('空页签子体')
+
+    // 5) SSR 校验 SessionAgentTabBar 高度增大、截断样式与三种标题优先级
+    const tabBarModPath: string = '../packages/builtin-plugins/src/plugin-agent/SessionAgentTabBar'
+    const { SessionAgentTabBar } = (await import(tabBarModPath)) as {
+      SessionAgentTabBar: React.FC<Record<string, unknown>>
+    }
+    const barHtml = renderToStaticMarkup(
+      React.createElement(SessionAgentTabBar, {
+        groupId: grp.groupId,
+        activeTabs: [reloadedA, renamedB, reloadedC],
+        archivedTabs: [],
+        activeSessionId: reloadedA.id,
+        runningSessionIds: new Set<string>(),
+        pendingApprovalSessionIds: new Set<string>(),
+        subagents: [],
+        enabledLlms: [],
+        enabledAcps: [],
+        onSelectTab: () => undefined,
+        onAddAgent: () => undefined,
+        onRenameTab: () => undefined,
+        onArchiveTab: () => undefined,
+        onRestoreTab: () => undefined,
+        onReorderTabs: () => undefined,
+      })
+    )
+    expect(barHtml).toContain('height:44px')
+    expect(barHtml).toContain('height:32px')
+    expect(barHtml).toContain('max-width:240px')
+    expect(barHtml).toContain('data-agent-tab-title="true"')
+    expect(barHtml).toContain('truncate')
+    expect(barHtml).toContain(expectedTruncated)
+    expect(barHtml).toContain('自定义支付排查')
+    expect(barHtml).toContain('空页签子体')
   })
 })

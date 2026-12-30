@@ -21,7 +21,7 @@ import {
   type SubagentProfile,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
-import { deriveDefaultTabLabel } from './session-groups'
+import { resolveSessionTabTitle } from './session-groups'
 
 export interface SessionAgentTabBarProps {
   groupId?: string
@@ -213,9 +213,9 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
   return (
     <div
       data-session-agent-tabbar="true"
-      className="relative shrink-0 px-2.5 flex items-center gap-1.5"
+      className="relative shrink-0 px-3 flex items-center gap-1.5"
       style={{
-        height: 34,
+        height: 44,
         borderBottom: '1px solid var(--desk-separator)',
         background: 'var(--desk-bg-surface)',
       }}
@@ -231,7 +231,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
           const isRunning = runningSessionIds.has(tab.id)
           const isEditing = editingTabId === tab.id
           const badge = getTabBadgeLabel(idx, activeTabs.length)
-          const displayLabel = deriveDefaultTabLabel(tab)
+          const displayLabel = resolveSessionTabTitle(tab)
           const shortModel = getModelShortLabel(tab)
           const hoverTitle = [
             displayLabel,
@@ -274,7 +274,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
               }}
               onDoubleClick={() => {
                 setEditingTabId(tab.id)
-                setEditingLabel(displayLabel)
+                setEditingLabel(displayLabel.slice(0, 32))
               }}
               onContextMenu={(e) => {
                 e.preventDefault()
@@ -283,11 +283,12 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                 setContextMenu({ sessionId: tab.id, x: e.clientX, y: e.clientY })
               }}
               title={hoverTitle}
-              className="group shrink-0 flex items-center gap-1.5 rounded-lg px-2 cursor-pointer transition-colors select-none"
+              className="group shrink-0 flex items-center gap-2 rounded-lg px-2.5 cursor-pointer transition-colors select-none"
               style={{
-                height: 24,
-                maxWidth: 210,
-                fontSize: 'var(--desk-fs-xs)',
+                height: 32,
+                maxWidth: 240,
+                minWidth: 0,
+                fontSize: 'var(--desk-fs-sm)',
                 background: isActive ? 'var(--desk-accent-soft)' : 'var(--desk-bg-control)',
                 border:
                   dragOverTabId === tab.id
@@ -300,9 +301,9 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
             >
               {badge && (
                 <span
-                  className="tabular-nums rounded px-1 leading-none shrink-0 font-mono text-[9.5px]"
+                  className="tabular-nums rounded px-1 leading-none shrink-0 font-mono text-[10px]"
                   style={{
-                    height: 14,
+                    height: 16,
                     display: 'inline-flex',
                     alignItems: 'center',
                     background: altKeyHeld ? 'var(--desk-accent)' : 'var(--desk-bg-hover)',
@@ -313,7 +314,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                 </span>
               )}
 
-              <span className="w-3 h-3 shrink-0 flex items-center justify-center">
+              <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center">
                 {isWaiting ? (
                   <span
                     className="w-2 h-2 rounded-full"
@@ -322,7 +323,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                   />
                 ) : isRunning ? (
                   <Loader2
-                    size={10}
+                    size={12}
                     className="animate-spin"
                     style={{ color: 'var(--desk-accent)' }}
                   />
@@ -334,7 +335,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                     title={l('输出已完成（未读）', 'Output finished (unread)')}
                   />
                 ) : (
-                  <Bot size={10} className="opacity-65" />
+                  <Bot size={12} className="opacity-65" />
                 )}
               </span>
 
@@ -356,15 +357,20 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                     }
                   }}
                   onClick={(e) => e.stopPropagation()}
-                  className="desk-field h-4 px-1 text-[11px] w-24"
+                  className="desk-field h-6 px-1.5 text-[12px] w-28"
                 />
               ) : (
-                <span className="font-medium truncate">{displayLabel}</span>
+                <span
+                  data-agent-tab-title="true"
+                  className="min-w-0 flex-1 font-medium truncate"
+                >
+                  {displayLabel}
+                </span>
               )}
 
               {!isEditing && shortModel && shortModel !== displayLabel && (
                 <span
-                  className="text-[10px] opacity-60 truncate max-w-[68px]"
+                  className="text-[10.5px] opacity-60 truncate max-w-[64px] shrink-0"
                   style={{ color: 'var(--desk-text-secondary)' }}
                 >
                   {shortModel}
@@ -392,13 +398,13 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
                     ? l('至少保留一个活跃页签', 'Keep at least one active tab')
                     : l('归档页签', 'Archive tab')
                 }
-                className="w-3.5 h-3.5 rounded flex items-center justify-center shrink-0 transition-opacity"
+                className="w-4 h-4 rounded flex items-center justify-center shrink-0 transition-opacity"
                 style={{
                   opacity: isOnlyTab ? 0.25 : 0.7,
                   cursor: isOnlyTab ? 'not-allowed' : 'pointer',
                 }}
               >
-                <X size={10} />
+                <X size={11} />
               </button>
             </div>
           )
@@ -425,9 +431,9 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
           }
           aria-label={l('添加 Agent', 'Add Agent')}
           className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
-          style={{ width: 24, height: 24, opacity: atActiveLimit ? 0.4 : 1 }}
+          style={{ width: 30, height: 30, opacity: atActiveLimit ? 0.4 : 1 }}
         >
-          <Plus size={13} />
+          <Plus size={14} />
         </button>
 
         {addMenuOpen && (
@@ -573,12 +579,12 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
             count: archivedTabs.length,
           })}
           aria-label={l('已归档页签', 'Archived Tabs')}
-          className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable flex items-center gap-1 px-1.5"
-          style={{ height: 24 }}
+          className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable flex items-center gap-1 px-2"
+          style={{ height: 30 }}
         >
-          <Archive size={12} />
+          <Archive size={13} />
           {archivedTabs.length > 0 && (
-            <span className="tabular-nums text-[10px]">{archivedTabs.length}</span>
+            <span className="tabular-nums text-[11px]">{archivedTabs.length}</span>
           )}
         </button>
 
@@ -610,7 +616,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
             ) : (
               <div className="max-h-56 overflow-y-auto flex flex-col gap-1">
                 {archivedTabs.map((tab) => {
-                  const label = deriveDefaultTabLabel(tab)
+                  const label = resolveSessionTabTitle(tab)
                   return (
                     <div
                       key={tab.id}
@@ -670,7 +676,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
             {l(
               '「{name}」正在运行或排队中，是否中止并归档？',
               '"{name}" is running or queued. Cancel and archive?',
-              { name: deriveDefaultTabLabel(busyArchiveTab) }
+              { name: resolveSessionTabTitle(busyArchiveTab) }
             )}
           </span>
           <button
@@ -715,7 +721,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
               const id = contextTab.id
               setContextMenu(null)
               setEditingTabId(id)
-              setEditingLabel(deriveDefaultTabLabel(contextTab))
+              setEditingLabel(resolveSessionTabTitle(contextTab).slice(0, 32))
             }}
           >
             <Pencil size={12} />

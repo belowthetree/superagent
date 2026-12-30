@@ -1,5 +1,6 @@
 import {
   formatAcpModelDisplay,
+  isDefaultSessionTitle,
   type AgentSessionMeta,
 } from '@superagent/shared'
 
@@ -65,6 +66,30 @@ export function deriveDefaultTabLabel(
   return 'Agent'
 }
 
+export function resolveSessionTabTitle(
+  meta: Pick<
+    AgentSessionMeta,
+    | 'tabLabel'
+    | 'tabLabelCustom'
+    | 'firstUserPrompt'
+    | 'title'
+    | 'groupId'
+    | 'subagentName'
+    | 'modelId'
+    | 'runtimeId'
+  >
+): string {
+  if (meta.tabLabelCustom && meta.tabLabel?.trim()) {
+    return meta.tabLabel.trim()
+  }
+  const promptTitle = meta.firstUserPrompt?.trim()
+  if (promptTitle) return promptTitle
+  if (!meta.groupId && meta.title?.trim() && !isDefaultSessionTitle(meta.title)) {
+    return meta.title.trim()
+  }
+  return deriveDefaultTabLabel(meta)
+}
+
 function compareActiveTabs(a: AgentSessionMeta, b: AgentSessionMeta): number {
   const ao = a.tabOrder ?? Number.MAX_SAFE_INTEGER
   const bo = b.tabOrder ?? Number.MAX_SAFE_INTEGER
@@ -107,6 +132,19 @@ export function getGroupTabs(
     } else {
       members = [single]
     }
+  }
+  if (fallbackSession) {
+    members = members.map((m) => {
+      if (m.id !== fallbackSession.id) return m
+      const nextFirstPrompt = m.firstUserPrompt ?? fallbackSession.firstUserPrompt
+      const nextCustom = m.tabLabelCustom ?? fallbackSession.tabLabelCustom
+      if (nextFirstPrompt === m.firstUserPrompt && nextCustom === m.tabLabelCustom) return m
+      return {
+        ...m,
+        ...(nextFirstPrompt ? { firstUserPrompt: nextFirstPrompt } : {}),
+        ...(nextCustom ? { tabLabelCustom: nextCustom } : {}),
+      }
+    })
   }
   return {
     groupId,

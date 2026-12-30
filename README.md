@@ -20,6 +20,7 @@ An **AI-native microkernel desktop shell** for Windows 11, uniting smart-first s
 | Shortcut | Action |
 | :--- | :--- |
 | `Win + ← / →` | Flip between Agent Home, Router Viewer, and Window Deck (tiling focus in `tiling` mode) |
+| `Shift + Win + ← / →` | Move active window directly to the left/right adjacent display (wraps cyclically) |
 | `Win + ↑` / `Win + W` | Park active window to top-right / toggle focus on parked thumbnails |
 | `Win + S` | Quick switch to Agent chat interface |
 | `Win + D` | Show neumorphic desktop / restore external windows |

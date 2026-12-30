@@ -76,7 +76,9 @@ enum HookEventType {
   EV_OUTSIDE_CLICK = 38,
   EV_WIN_E = 39,
   EV_WIN_S = 40,
-  EV_WIN_W = 41
+  EV_WIN_W = 41,
+  EV_SHIFT_WIN_ARROW_LEFT = 42,
+  EV_SHIFT_WIN_ARROW_RIGHT = 43
 };
 
 struct HookEvent {
@@ -427,6 +429,12 @@ static void write_event_json(const struct HookEvent* e) {
       break;
     case EV_CTRL_WIN_ARROW_DOWN:
       fputs("{\"type\":\"ctrl-win-arrow\",\"dir\":\"d\"}\n", stdout);
+      break;
+    case EV_SHIFT_WIN_ARROW_LEFT:
+      fputs("{\"type\":\"shift-win-arrow\",\"dir\":\"l\"}\n", stdout);
+      break;
+    case EV_SHIFT_WIN_ARROW_RIGHT:
+      fputs("{\"type\":\"shift-win-arrow\",\"dir\":\"r\"}\n", stdout);
       break;
     case EV_WIN_N:
       fputs("{\"type\":\"win-n\"}\n", stdout);
@@ -876,13 +884,14 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
       }
     }
 
-    /* 共享的 Win+方向键 / Ctrl+Win+方向键 接管（在平铺模式和 agent-deck 模式下均启用） */
+    /* 共享的 Win+方向键 / Ctrl+Win+方向键 / Shift+Win+左右键 接管（在平铺模式和 agent-deck 模式下均启用） */
     if (InterlockedCompareExchange(&g_winArrowEnabled, 0, 0) != 0) {
       int arrowIdx = -1;
       int focusEv = 0;
       int moveEv = 0;
-      if (kb->vkCode == VK_LEFT) { arrowIdx = 0; focusEv = EV_WIN_ARROW_LEFT; moveEv = EV_CTRL_WIN_ARROW_LEFT; }
-      else if (kb->vkCode == VK_RIGHT) { arrowIdx = 1; focusEv = EV_WIN_ARROW_RIGHT; moveEv = EV_CTRL_WIN_ARROW_RIGHT; }
+      int shiftMoveEv = 0;
+      if (kb->vkCode == VK_LEFT) { arrowIdx = 0; focusEv = EV_WIN_ARROW_LEFT; moveEv = EV_CTRL_WIN_ARROW_LEFT; shiftMoveEv = EV_SHIFT_WIN_ARROW_LEFT; }
+      else if (kb->vkCode == VK_RIGHT) { arrowIdx = 1; focusEv = EV_WIN_ARROW_RIGHT; moveEv = EV_CTRL_WIN_ARROW_RIGHT; shiftMoveEv = EV_SHIFT_WIN_ARROW_RIGHT; }
       else if (kb->vkCode == VK_UP) { arrowIdx = 2; focusEv = EV_WIN_ARROW_UP; moveEv = EV_CTRL_WIN_ARROW_UP; }
       else if (kb->vkCode == VK_DOWN) { arrowIdx = 3; focusEv = EV_WIN_ARROW_DOWN; moveEv = EV_CTRL_WIN_ARROW_DOWN; }
 
@@ -891,6 +900,13 @@ static LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM
           if (InterlockedCompareExchange(&g_winArrowSwallowed[arrowIdx], 1, 0) == 0) {
             suppress_modifier_tap();
             enqueue_event(ctrlDown ? moveEv : focusEv);
+          }
+          return 1;
+        }
+        if (isDown && winDown && shiftDown && !ctrlDown && !altDown && shiftMoveEv != 0) {
+          if (InterlockedCompareExchange(&g_winArrowSwallowed[arrowIdx], 1, 0) == 0) {
+            suppress_modifier_tap();
+            enqueue_event(shiftMoveEv);
           }
           return 1;
         }

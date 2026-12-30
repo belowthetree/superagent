@@ -155,8 +155,8 @@ export class WindowManagerService extends Service implements WindowManagerServic
         this.scheduleFocusBorderSettle(60)
         this.refreshFocusBorder({ skipIfNoTiling: true })
       },
-      emitDeckState: (deckState) => {
-        ctx.hostDeps.syncAgentHomeForDeckState?.(deckState)
+      emitDeckState: (deckState, opts) => {
+        ctx.hostDeps.syncAgentHomeForDeckState?.(deckState, opts)
         const enriched = ctx.hostDeps.enrichDeckState
           ? ctx.hostDeps.enrichDeckState(deckState)
           : deckState
@@ -357,6 +357,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
     gw.expose('wm.toggleActiveFloating', () => this.toggleActiveFloating())
     gw.expose('wm.moveFocus', (dir: HyprDirection) => this.moveFocus(dir))
     gw.expose('wm.swapWindow', (dir: HyprDirection) => this.swapWindow(dir))
+    gw.expose('wm.moveActiveWindowToDisplay', (dir: 'l' | 'r') =>
+      this.moveActiveWindowToDisplay(dir)
+    )
     gw.expose('wm.moveWindowToDisplay', (hwnd: string, targetDisplayId: string) =>
       this.moveWindowToDisplay(hwnd, targetDisplayId)
     )
@@ -484,6 +487,10 @@ export class WindowManagerService extends Service implements WindowManagerServic
 
   swapWindow(dir: HyprDirection): boolean {
     return this.state.layoutManager.swapWindow(dir)
+  }
+
+  moveActiveWindowToDisplay(dir: 'l' | 'r'): boolean {
+    return this.state.layoutManager.moveActiveWindowToDisplay(dir)
   }
 
   moveWindowToDisplay(hwnd: string, targetDisplayId: string): boolean {
@@ -781,7 +788,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
         ['CommandOrControl+Super+Left', () => wm.swapWindow('l')],
         ['CommandOrControl+Super+Right', () => wm.swapWindow('r')],
         ['CommandOrControl+Super+Up', () => wm.swapWindow('u')],
-        ['CommandOrControl+Super+Down', () => wm.swapWindow('d')]
+        ['CommandOrControl+Super+Down', () => wm.swapWindow('d')],
+        ['Shift+Super+Left', () => wm.moveActiveWindowToDisplay('l')],
+        ['Shift+Super+Right', () => wm.moveActiveWindowToDisplay('r')]
       )
       if (hasDeck && explorerEnabled && deps.toggleExplorerDeck) {
         bindings.push(['Super+E', () => deps.toggleExplorerDeck?.()])

@@ -9,6 +9,7 @@ import {
   computeFocusBorderOverlayLayout,
   isDisplayManaged,
   type DisplayMetrics,
+  type DeckState,
   type LayoutMode,
   type MonitorsConfig,
   type OsWindowInfo,
@@ -928,5 +929,522 @@ describe('Phase 8.3 mixed-DPI per-display FocusBorderOverlay math', () => {
     wmMixed.moveFocus('r')
     expect(mixedRects.get('l2')).toEqual(mixedMaxL2)
     wmMixed.dispose()
+  })
+})
+
+describe('Shift+Win+Left/Right moveActiveWindowToDisplay across displays', () => {
+  const RIGHT_ID = 'd-right'
+  const RIGHT_KEY = 'DELL-RIGHT-1920x1080'
+  const RIGHT_AREA: SimpleRect = { x: 3840, y: 40, w: 1920, h: 1040 }
+
+  function makeThreeDisplays(): DisplayMetrics[] {
+    return [
+      ...makeDisplays(),
+      {
+        id: RIGHT_ID,
+        displayKey: RIGHT_KEY,
+        isPrimary: false,
+        boundsDip: { x: 2560, y: 0, w: 1920, h: 1080 },
+        workAreaDip: { x: 2560, y: 40, w: 1920, h: 1040 },
+        boundsPx: { x: 3840, y: 0, w: 1920, h: 1080 },
+        workAreaPx: RIGHT_AREA,
+        scaleFactor: 1,
+      },
+    ]
+  }
+
+  function makeStackedDisplays(): DisplayMetrics[] {
+    return [
+      {
+        id: PRIMARY_ID,
+        displayKey: PRIMARY_KEY,
+        isPrimary: true,
+        boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+        workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+        boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+        workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+        scaleFactor: 1,
+      },
+      {
+        id: 'd-top',
+        displayKey: 'TOP-1920x1080',
+        isPrimary: false,
+        boundsDip: { x: 0, y: -1080, w: 1920, h: 1080 },
+        workAreaDip: { x: 0, y: -1040, w: 1920, h: 1040 },
+        boundsPx: { x: 0, y: -1080, w: 1920, h: 1080 },
+        workAreaPx: { x: 0, y: -1040, w: 1920, h: 1040 },
+        scaleFactor: 1,
+      },
+    ]
+  }
+
+  function makeDeckWin(
+    hwnd: string,
+    displayId: string,
+    extra: Partial<OsWindowInfo> = {}
+  ): OsWindowInfo {
+    const area =
+      displayId === LEFT_ID ? LEFT_AREA : displayId === RIGHT_ID ? RIGHT_AREA : PRIMARY_AREA
+    return {
+      hwnd,
+      title: `Win ${hwnd}`,
+      processName: 'app',
+      windowClass: 'App',
+      bounds: { x: area.x + 100, y: area.y + 80, w: 900, h: 650 },
+      isMinimized: false,
+      isForeground: false,
+      isSuperagent: false,
+      windowRole: 'managed',
+      displayId,
+      ...extra,
+    }
+  }
+
+  it('intercepts Shift+Win+Left/Right in native key-hook.c while keeping Shift+Win+Up/Down untouched', async () => {
+    const src = await fsp.readFile(
+      path.resolve(process.cwd(), 'packages/host-kernel/native/key-hook.c'),
+      'utf8'
+    )
+    expect(src).toContain('EV_SHIFT_WIN_ARROW_LEFT')
+    expect(src).toContain('EV_SHIFT_WIN_ARROW_RIGHT')
+    expect(src).toContain('\\"type\\":\\"shift-win-arrow\\",\\"dir\\":\\"l\\"')
+    expect(src).toContain('\\"type\\":\\"shift-win-arrow\\",\\"dir\\":\\"r\\"')
+    expect(src).toContain('isDown && winDown && shiftDown && !ctrlDown && !altDown && shiftMoveEv != 0')
+    expect(src).not.toContain('EV_SHIFT_WIN_ARROW_UP')
+    expect(src).not.toContain('EV_SHIFT_WIN_ARROW_DOWN')
+  })
+
+  it('moves middle deck card directly, wraps across 2 and 3 monitors, and supports vertically stacked displays', () => {
+    let displays = makeDisplays()
+    let windows = [
+      makeDeckWin('p1', PRIMARY_ID, { isForeground: true }),
+      makeDeckWin('p2', PRIMARY_ID),
+      makeDeckWin('p3', PRIMARY_ID),
+    ]
+    const focusedCalls: string[] = []
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => displays,
+      getManagedDisplays: () => displays,
+      listWindows: () => windows,
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      applyStackBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: (id) =>
+        id === LEFT_ID ? LEFT_AREA : id === RIGHT_ID ? RIGHT_AREA : PRIMARY_AREA,
+      emitState: () => undefined,
+      emitDeckState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusAgentHome: () => undefined,
+      focusWindow: (hwnd) => {
+        focusedCalls.push(hwnd)
+        return true
+      },
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r', PRIMARY_ID)
+    wm.deckNavigate('r', PRIMARY_ID)
+    // p2 位于牌堆正中（非边缘），Shift+Win+Left 仍直接将其移入空的左屏
+    expect(wm.getDeckState(PRIMARY_ID).activeHwnd).toBe('p2')
+    expect(wm.moveActiveWindowToDisplay('l')).toBe(true)
+    windows = windows.map((w) => (w.hwnd === 'p2' ? { ...w, displayId: LEFT_ID } : w))
+    expect(wm.getDeckState(PRIMARY_ID).pages.map((p) => p.hwnd)).toEqual(['p1', 'p3'])
+    expect(wm.getDeckState(LEFT_ID).pages.map((p) => p.hwnd)).toEqual(['p2'])
+    expect(wm.getDeckState(LEFT_ID).activeHwnd).toBe('p2')
+    expect(focusedCalls.at(-1)).toBe('p2')
+
+    // 2 屏循环回绕：在最左侧屏幕继续向左移 -> 回绕到右侧主屏
+    expect(wm.moveActiveWindowToDisplay('l')).toBe(true)
+    windows = windows.map((w) => (w.hwnd === 'p2' ? { ...w, displayId: PRIMARY_ID } : w))
+    expect(wm.getDeckState(LEFT_ID).pages).toEqual([])
+    expect(wm.getDeckState(PRIMARY_ID).activeHwnd).toBe('p2')
+    wm.dispose()
+
+    // 3 屏水平步进与回绕
+    displays = makeThreeDisplays()
+    windows = [makeDeckWin('a', PRIMARY_ID, { isForeground: true })]
+    const wm3 = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => displays,
+      getManagedDisplays: () => displays,
+      listWindows: () => windows,
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      applyStackBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: (id) =>
+        id === LEFT_ID ? LEFT_AREA : id === RIGHT_ID ? RIGHT_AREA : PRIMARY_AREA,
+      emitState: () => undefined,
+      emitDeckState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusAgentHome: () => undefined,
+      focusWindow: () => true,
+    })
+    wm3.relayout('startup')
+    wm3.deckNavigate('r', PRIMARY_ID)
+    expect(wm3.moveActiveWindowToDisplay('r')).toBe(true)
+    windows = windows.map((w) => ({ ...w, displayId: RIGHT_ID }))
+    expect(wm3.getDeckState(RIGHT_ID).activeHwnd).toBe('a')
+    // 最右屏继续向右回绕至最左屏
+    expect(wm3.moveActiveWindowToDisplay('r')).toBe(true)
+    windows = windows.map((w) => ({ ...w, displayId: LEFT_ID }))
+    expect(wm3.getDeckState(LEFT_ID).activeHwnd).toBe('a')
+    expect(wm3.moveActiveWindowToDisplay('r')).toBe(true)
+    windows = windows.map((w) => ({ ...w, displayId: PRIMARY_ID }))
+    expect(wm3.getDeckState(PRIMARY_ID).activeHwnd).toBe('a')
+    wm3.dispose()
+
+    // 纵置双屏（无左右相邻屏）仍可通过水平循环顺序迁移
+    const stacked = makeStackedDisplays()
+    let stackedWins = [makeDeckWin('s1', PRIMARY_ID, { isForeground: true })]
+    const wmStacked = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => stacked,
+      getManagedDisplays: () => stacked,
+      listWindows: () => stackedWins,
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      applyStackBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: (id) =>
+        stacked.find((d) => d.id === id)?.workAreaPx ?? stacked[0].workAreaPx,
+      emitState: () => undefined,
+      emitDeckState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusAgentHome: () => undefined,
+      focusWindow: () => true,
+    })
+    wmStacked.relayout('startup')
+    wmStacked.deckNavigate('r', PRIMARY_ID)
+    expect(wmStacked.moveActiveWindowToDisplay('r')).toBe(true)
+    stackedWins = stackedWins.map((w) => ({ ...w, displayId: 'd-top' }))
+    expect(wmStacked.getDeckState('d-top').activeHwnd).toBe('s1')
+    expect(wmStacked.getDeckState(PRIMARY_ID).phase).toBe('home')
+    wmStacked.dispose()
+  })
+
+  it('returns primary to home with skipFocusHome, preserves iconDataUrl/savedPreDeckRects, and clears stale source rect', () => {
+    const origRect: SimpleRect = { x: 120, y: 140, w: 960, h: 640 }
+    const displays = makeDisplays()
+    let windows: OsWindowInfo[] = [
+      makeDeckWin('p1', PRIMARY_ID, {
+        isForeground: true,
+        bounds: origRect,
+        iconDataUrl: 'data:image/png;base64,ICON1',
+      }),
+    ]
+    const emitted: Array<{ state: DeckState; opts?: { skipFocusHome?: boolean } }> = []
+    const batches: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+    const plainBatches: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
+    let primaryMode: LayoutMode = 'agent-deck'
+    let leftMode: LayoutMode = 'agent-deck'
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => displays,
+      getManagedDisplays: () => displays,
+      getMonitorsConfig: () => ({
+        ...DEFAULT_MONITORS_CONFIG,
+        perMonitor: {
+          [PRIMARY_KEY]: { windowLayoutMode: primaryMode },
+          [LEFT_KEY]: { windowLayoutMode: leftMode },
+        },
+      }),
+      listWindows: () => windows,
+      applyBatch: (p) => {
+        batches.push(p)
+        plainBatches.push(p)
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      applyStackBatch: (p) => {
+        batches.push(p)
+        return { applied: p.map((x) => x.hwnd), failed: [] }
+      },
+      getWorkArea: (id) => (id === LEFT_ID ? LEFT_AREA : PRIMARY_AREA),
+      emitState: () => undefined,
+      emitDeckState: (st, opts) => {
+        emitted.push({ state: st, opts })
+      },
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusAgentHome: () => undefined,
+      focusWindow: () => true,
+    })
+
+    wm.relayout('startup')
+    wm.deckNavigate('r', PRIMARY_ID)
+    expect(wm.deckExpandActive(PRIMARY_ID).phase).toBe('expanded')
+    // 模拟 listWindows 中丢失图标，验证 moveWindowToDisplay 保留源 deck metaByHwnd 的图标与原始矩形
+    windows = windows.map((w) => ({ ...w, iconDataUrl: undefined, bounds: PRIMARY_AREA }))
+    emitted.length = 0
+
+    expect(wm.moveActiveWindowToDisplay('l')).toBe(true)
+    windows = windows.map((w) => ({ ...w, displayId: LEFT_ID }))
+    const srcHomeEmit = emitted.find(
+      (e) => e.state.displayId === PRIMARY_ID && e.state.phase === 'home'
+    )
+    expect(srcHomeEmit).toBeDefined()
+    expect(srcHomeEmit?.opts?.skipFocusHome).toBe(true)
+
+    const dstState = wm.getDeckState(LEFT_ID)
+    expect(dstState.phase).toBe('deck')
+    expect(dstState.activeHwnd).toBe('p1')
+    expect(dstState.pages[0]?.iconDataUrl).toBe('data:image/png;base64,ICON1')
+
+    // 源屏切回 free 时不得将已迁走的 p1 拉回旧矩形（仅允许仍在 agent-deck 态的目标屏左屏自身重排 p1）
+    batches.length = 0
+    plainBatches.length = 0
+    primaryMode = 'free'
+    wm.relayout('per-monitor-mode')
+    expect(plainBatches.flat().some((p) => p.hwnd === 'p1')).toBe(false)
+    expect(batches.flat()).not.toContainEqual({ hwnd: 'p1', rect: origRect })
+    expect(
+      batches
+        .flat()
+        .filter((p) => p.hwnd === 'p1')
+        .every((p) => p.rect.x >= LEFT_AREA.x && p.rect.x + p.rect.w <= LEFT_AREA.x + LEFT_AREA.w)
+    ).toBe(true)
+
+    // 目标屏切回 free 时恢复最初保存的 origRect
+    batches.length = 0
+    plainBatches.length = 0
+    leftMode = 'free'
+    wm.relayout('per-monitor-mode')
+    expect(plainBatches.flat()).toContainEqual({ hwnd: 'p1', rect: origRect })
+    wm.dispose()
+  })
+
+  it('respects no-op guards for home, router-viewer, desktop, parked focus, single monitor, and unmanaged focus', () => {
+    const primaryOnly = [makeDisplays()[0]]
+    const singleWm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => primaryOnly,
+      getManagedDisplays: () => primaryOnly,
+      listWindows: () => [makeDeckWin('p1', PRIMARY_ID, { isForeground: true })],
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      applyStackBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      getWorkArea: () => PRIMARY_AREA,
+      emitState: () => undefined,
+      emitDeckState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusAgentHome: () => undefined,
+      focusWindow: () => true,
+    })
+    singleWm.relayout('startup')
+    singleWm.deckNavigate('r', PRIMARY_ID)
+    expect(singleWm.moveActiveWindowToDisplay('l')).toBe(false)
+    singleWm.dispose()
+
+    const gameDisplay: DisplayMetrics = {
+      id: GAME_ID,
+      displayKey: GAME_KEY,
+      isPrimary: false,
+      boundsDip: { x: 2560, y: 0, w: 1920, h: 1080 },
+      workAreaDip: { x: 2560, y: 0, w: 1920, h: 1080 },
+      boundsPx: { x: 3840, y: 0, w: 1920, h: 1080 },
+      workAreaPx: { x: 3840, y: 0, w: 1920, h: 1080 },
+      scaleFactor: 1,
+    }
+    const allDisplays = [...makeDisplays(), gameDisplay]
+    const managedDisplays = makeDisplays()
+    let windows = [
+      makeDeckWin('p1', PRIMARY_ID),
+      makeDeckWin('g1', GAME_ID, { isForeground: true }),
+    ]
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listDisplays: () => allDisplays,
+      getManagedDisplays: () => managedDisplays,
+      listWindows: () => windows,
+      applyBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      applyStackBatch: (p) => ({ applied: p.map((x) => x.hwnd), failed: [] }),
+      parkWindowOffscreen: () => true,
+      getWorkArea: (id) => (id === LEFT_ID ? LEFT_AREA : PRIMARY_AREA),
+      emitState: () => undefined,
+      emitDeckState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      focusAgentHome: () => undefined,
+      focusWindow: () => true,
+    })
+
+    // home 态无操作
+    wm.relayout('startup')
+    expect(wm.getDeckState(PRIMARY_ID).phase).toBe('home')
+    expect(wm.moveActiveWindowToDisplay('l')).toBe(false)
+
+    // router-viewer 态无操作
+    wm.deckNavigate('l', PRIMARY_ID)
+    expect(wm.getDeckState(PRIMARY_ID).phase).toBe('router-viewer')
+    expect(wm.moveActiveWindowToDisplay('r')).toBe(false)
+
+    // 回到 deck 后，前台外部窗落在未接管屏幕 -> 无操作
+    wm.deckNavigate('r', PRIMARY_ID)
+    wm.deckNavigate('r', PRIMARY_ID)
+    expect(wm.getDeckState(PRIMARY_ID).phase).toBe('deck')
+    expect(wm.moveActiveWindowToDisplay('l')).toBe(false)
+
+    // 移走未接管前台焦点，进入 desktop 态 -> 无操作
+    windows = [makeDeckWin('p1', PRIMARY_ID, { isForeground: true })]
+    wm.deckToggleDesktop(PRIMARY_ID, { scope: 'active-monitor' })
+    expect(wm.getDeckState(PRIMARY_ID).phase).toBe('desktop')
+    expect(wm.moveActiveWindowToDisplay('l')).toBe(false)
+
+    // 恢复 deck 并挂起聚焦 -> 无操作
+    wm.deckToggleDesktop(PRIMARY_ID, { scope: 'active-monitor' })
+    wm.deckExpandActive(PRIMARY_ID)
+    wm.deckParkActive(PRIMARY_ID)
+    expect(wm.deckToggleParkedFocus(PRIMARY_ID).focused).toBe(true)
+    expect(wm.moveActiveWindowToDisplay('l')).toBe(false)
+    wm.dispose()
+  })
+
+  it('moves non-edge tiling window directly with cross-DPI compensation and clears target maximize', () => {
+    const h = createHarness({
+      windows: [
+        makeWin('p1', PRIMARY_ID),
+        makeWin('p2', PRIMARY_ID, { isForeground: true }),
+        makeWin('l1', LEFT_ID),
+        makeWin('l2', LEFT_ID),
+      ],
+      initialMode: 'tiling',
+    })
+    h.wm.relayout('startup')
+    // 先在左屏最大化 l1
+    h.wm.handleWinEvent({ type: 'win-foreground', hwnd: 'l1' })
+    expect(h.wm.toggleMaximizeActive()).toBe(true)
+    const maxL1W = h.rects.get('l1')!.w
+
+    // 聚焦主屏右侧的 p2（并非靠近左屏的边缘窗口），直接向左移动
+    h.wm.handleWinEvent({ type: 'win-foreground', hwnd: 'p2' })
+    expect(h.wm.moveActiveWindowToDisplay('l')).toBe(true)
+    expect(leaves(h.wm.getTreeSnapshot(PRIMARY_ID).root)).toEqual(['p1'])
+    expect(new Set(leaves(h.wm.getTreeSnapshot(LEFT_ID).root))).toEqual(
+      new Set(['l1', 'l2', 'p2'])
+    )
+    expect(h.wm.getState().focusedHwnd).toBe('p2')
+    expect(h.focusedCalls.at(-1)).toBe('p2')
+    // 左屏原最大化窗口 l1 应退出最大化重新参与平铺
+    expect(h.rects.get('l1')!.w).toBeLessThan(maxL1W)
+    // 末批为跨 DPI 单窗口补偿批次
+    const comp = h.batches.at(-1)!
+    expect(comp).toHaveLength(1)
+    expect(comp[0].hwnd).toBe('p2')
+    expect(comp[0].rect).toEqual(h.rects.get('p2'))
+    h.wm.dispose()
+  })
+
+  it('round-trips cleanly in mixed agent-deck <-> tiling and agent-deck <-> free modes', () => {
+    const displays = makeDisplays()
+    const makeMixedHarness = (leftMode: LayoutMode) => {
+      let windows = [
+        makeDeckWin('p1', PRIMARY_ID, {
+          isForeground: true,
+          bounds: { x: 200, y: 120, w: 1200, h: 800 },
+        }),
+      ]
+      const lastRects = new Map<string, SimpleRect>()
+      const wm = new WindowLayoutManager({
+        initialMode: 'agent-deck',
+        listDisplays: () => displays,
+        getManagedDisplays: () => displays,
+        getMonitorsConfig: () => ({
+          ...DEFAULT_MONITORS_CONFIG,
+          perMonitor: {
+            [LEFT_KEY]: { windowLayoutMode: leftMode },
+          },
+        }),
+        listWindows: () => windows,
+        applyBatch: (p) => {
+          for (const item of p) lastRects.set(item.hwnd, { ...item.rect })
+          return { applied: p.map((x) => x.hwnd), failed: [] }
+        },
+        applyStackBatch: (p) => {
+          for (const item of p) lastRects.set(item.hwnd, { ...item.rect })
+          return { applied: p.map((x) => x.hwnd), failed: [] }
+        },
+        getWorkArea: (id) => (id === LEFT_ID ? LEFT_AREA : PRIMARY_AREA),
+        emitState: () => undefined,
+        emitDeckState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        focusAgentHome: () => undefined,
+        focusWindow: () => true,
+      })
+      wm.relayout('startup')
+      wm.deckNavigate('r', PRIMARY_ID)
+      return {
+        wm,
+        lastRects,
+        moveWinData: (displayId: string) => {
+          const rect = lastRects.get('p1')
+          windows = windows.map((w) =>
+            w.hwnd === 'p1' ? { ...w, displayId, ...(rect ? { bounds: rect } : {}) } : w
+          )
+        },
+      }
+    }
+
+    // agent-deck <-> tiling：必须清除 activeDeckDisplayId 才能连续来回移动
+    const ht = makeMixedHarness('tiling')
+    expect(ht.wm.moveActiveWindowToDisplay('l')).toBe(true)
+    ht.moveWinData(LEFT_ID)
+    expect(ht.wm.getDeckState(PRIMARY_ID).pages).toEqual([])
+    expect(leaves(ht.wm.getTreeSnapshot(LEFT_ID).root)).toEqual(['p1'])
+    expect(ht.wm.moveActiveWindowToDisplay('r')).toBe(true)
+    ht.moveWinData(PRIMARY_ID)
+    expect(leaves(ht.wm.getTreeSnapshot(LEFT_ID).root)).toEqual([])
+    expect(ht.wm.getDeckState(PRIMARY_ID).pages.map((p) => p.hwnd)).toEqual(['p1'])
+    expect(ht.wm.getDeckState(PRIMARY_ID).phase).toBe('deck')
+    ht.wm.dispose()
+
+    // agent-deck <-> free：移入 free 屏时钳制进目标工作区，再迁回 agent-deck 成功
+    const hf = makeMixedHarness('free')
+    expect(hf.wm.moveActiveWindowToDisplay('l')).toBe(true)
+    const freeRect = hf.lastRects.get('p1')!
+    expect(freeRect.x).toBeGreaterThanOrEqual(LEFT_AREA.x)
+    expect(freeRect.y).toBeGreaterThanOrEqual(LEFT_AREA.y)
+    expect(freeRect.x + freeRect.w).toBeLessThanOrEqual(LEFT_AREA.x + LEFT_AREA.w)
+    expect(freeRect.y + freeRect.h).toBeLessThanOrEqual(LEFT_AREA.y + LEFT_AREA.h)
+    hf.moveWinData(LEFT_ID)
+    expect(hf.wm.moveActiveWindowToDisplay('r')).toBe(true)
+    hf.moveWinData(PRIMARY_ID)
+    expect(hf.wm.getDeckState(PRIMARY_ID).pages.map((p) => p.hwnd)).toEqual(['p1'])
+    hf.wm.dispose()
+  })
+
+  it('moves focused floating window in tiling mode instead of hijacking unfocused background tiled windows', () => {
+    const h = createHarness({
+      windows: [
+        makeWin('t1', PRIMARY_ID),
+        makeWin('wFloat', PRIMARY_ID, { isForeground: true }),
+        makeWin('l1', LEFT_ID),
+      ],
+      initialMode: 'tiling',
+    })
+    h.wm.relayout('startup')
+    h.wm.handleWinEvent({ type: 'win-foreground', hwnd: 'wFloat' })
+    h.wm.toggleActiveFloating()
+    expect(h.wm.isFloatingOverride('wFloat')).toBe(true)
+    expect(leaves(h.wm.getTreeSnapshot(PRIMARY_ID).root)).toEqual(['t1'])
+
+    // wFloat 处于前台焦点且为浮动窗口，Shift+Win+Left 应移动 wFloat 而非后台平铺窗口 t1
+    expect(h.wm.moveActiveWindowToDisplay('l')).toBe(true)
+    expect(leaves(h.wm.getTreeSnapshot(PRIMARY_ID).root)).toEqual(['t1'])
+    expect(leaves(h.wm.getTreeSnapshot(LEFT_ID).root)).toEqual(['l1'])
+    expect(h.wm.isFloatingOverride('wFloat')).toBe(true)
+    expect(h.focusedCalls.at(-1)).toBe('wFloat')
+    const movedRect = h.rects.get('wFloat')!
+    expect(movedRect.x).toBeGreaterThanOrEqual(LEFT_AREA.x)
+    expect(movedRect.y).toBeGreaterThanOrEqual(LEFT_AREA.y)
+    expect(movedRect.x + movedRect.w).toBeLessThanOrEqual(LEFT_AREA.x + LEFT_AREA.w)
+    expect(movedRect.y + movedRect.h).toBeLessThanOrEqual(LEFT_AREA.y + LEFT_AREA.h)
+    h.wm.dispose()
   })
 })

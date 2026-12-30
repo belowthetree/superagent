@@ -263,6 +263,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       const anyTabMatch = item?.activeTabs.some(
         (t) =>
           (t.tabLabel ?? '').toLowerCase().includes(q) ||
+          (t.firstUserPrompt ?? '').toLowerCase().includes(q) ||
           (t.lastPreview ?? '').toLowerCase().includes(q)
       )
       return (

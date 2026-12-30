@@ -1543,7 +1543,10 @@ function enrichDeckStateWithGeometry(state: DeckState): DeckState {
   }
 }
 
-function syncAgentHomeForDeckState(deckState: DeckState): void {
+function syncAgentHomeForDeckState(
+  deckState: DeckState,
+  opts?: { skipFocusHome?: boolean }
+): void {
   const bundle = shellBundles.get(deckState.displayId)
   if (!bundle) return
   if (deckState.displayId !== getPrimaryDisplayId() || deckState.hasHome === false) {
@@ -1595,9 +1598,13 @@ function syncAgentHomeForDeckState(deckState: DeckState): void {
     // 防止后台窗口关闭/配置同步等被动 relayout 压住 Win+E 文件牌堆或外部浮动窗口。
     if (!wasFullAndVisible && !isExplorerDeckOpen()) {
       hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
-      win.show()
-      win.focus()
-      if (!win.webContents.isDestroyed()) win.webContents.focus()
+      if (opts?.skipFocusHome) {
+        win.showInactive()
+      } else {
+        win.show()
+        win.focus()
+        if (!win.webContents.isDestroyed()) win.webContents.focus()
+      }
     } else if (!win.isVisible()) {
       win.showInactive()
     }
@@ -3607,6 +3614,12 @@ async function bootHostKernel(): Promise<Context> {
           wm?.swapWindow(ev.dir)
           wm?.refreshFocusBorder({ skipIfNoTiling: true })
           wm?.scheduleFocusBorderSettle(70)
+        } else if (ev.type === 'shift-win-arrow') {
+          if (!isExplorerDeckOpen() && !activeOverlayView) {
+            wm?.moveActiveWindowToDisplay(ev.dir)
+            wm?.refreshFocusBorder({ skipIfNoTiling: true })
+            wm?.scheduleFocusBorderSettle(70)
+          }
         } else if (ev.type === 'win-n') {
           wm?.minimizeActive()
           wm?.refreshFocusBorder({ skipIfNoTiling: true })

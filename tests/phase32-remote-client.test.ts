@@ -16,6 +16,10 @@ import {
 } from '@superagent/host-kernel'
 import { AgentService, RemoteBridgeService } from '@superagent/builtin-plugins/host'
 import {
+  EVENT_BUDGET_BYTES,
+  trimAgentEventForRemote,
+} from '../packages/builtin-plugins/src/plugin-remote-bridge/timeline-projector'
+import {
   DirectoryStore,
   HeartbeatMonitor,
   RemoteClient,
@@ -499,5 +503,142 @@ describe('Phase 32.3 — RemoteClient race, hot-switch, 2×5s probe & stores', (
 
     // Keep linter happy about ctx reference
     expect(ctx).toBeDefined()
+  })
+
+  it('appends run-start userMessage immediately (deduped) and preserves newer state across out-of-order fetch results', () => {
+    const tl = new TimelineStore()
+    tl.applyFetchResult({
+      freshness: 'behind',
+      sessionId: 's2',
+      sessionMeta: null,
+      messages: [
+        { id: 'u1', role: 'user', content: 'first', createdAt: 1 },
+        { id: 'a1', role: 'assistant', content: 'reply 1', createdAt: 2 },
+      ],
+      hasOlder: false,
+      nextBeforeMessageId: null,
+      latestMessageId: 'a1',
+      lastEventSeq: 2,
+      activeRun: null,
+      queue: [],
+      pendingApprovals: [],
+      pendingQuestions: [],
+      usage: null,
+    })
+
+    const u2 = { id: 'u2', role: 'user' as const, content: 'inserted message', createdAt: 10 }
+    tl.applyAgentEvent({ type: 'run-start', sessionId: 's2', runId: 'r2', runtimeId: 'builtin', userMessage: u2, ts: 10 }, 5)
+    // Duplicate run-start with same userMessage id must not duplicate
+    tl.applyAgentEvent({ type: 'run-start', sessionId: 's2', runId: 'r2', runtimeId: 'builtin', userMessage: u2, ts: 10 }, 5)
+
+    const afterStart = tl.getSession('s2')!
+    expect(afterStart.messages.map((m) => m.id)).toEqual(['u1', 'a1', 'u2'])
+    expect(afterStart.latestMessageId).toBe('u2')
+    expect(afterStart.activeRun?.runId).toBe('r2')
+
+    // Stale fetch from an earlier run-cancelled/run-done (lastEventSeq=3 < 5) must keep u2 & activeRun r2
+    tl.applyFetchResult({
+      freshness: 'behind',
+      sessionId: 's2',
+      sessionMeta: null,
+      messages: [
+        { id: 'u1', role: 'user', content: 'first', createdAt: 1 },
+        { id: 'a1', role: 'assistant', content: 'reply 1', createdAt: 2 },
+        { id: 'a1-partial', role: 'assistant', content: 'partial', createdAt: 3 },
+      ],
+      hasOlder: false,
+      nextBeforeMessageId: null,
+      latestMessageId: 'a1-partial',
+      lastEventSeq: 3,
+      activeRun: null,
+      queue: [],
+      pendingApprovals: [],
+      pendingQuestions: [],
+      usage: null,
+    })
+
+    const afterStale = tl.getSession('s2')!
+    expect(afterStale.messages.map((m) => m.id)).toEqual(['u1', 'a1', 'a1-partial', 'u2'])
+    expect(afterStale.latestMessageId).toBe('u2')
+    expect(afterStale.lastEventSeq).toBe(5)
+    expect(afterStale.activeRun?.runId).toBe('r2')
+
+    // Older paginated history must stay at the front (not appended to the tail) on a stale latest-page fetch
+    tl.applyFetchResult(
+      {
+        freshness: 'behind',
+        sessionId: 's2',
+        sessionMeta: null,
+        messages: [{ id: 'old-0', role: 'user', content: 'oldest page', createdAt: 0 }],
+        hasOlder: true,
+        nextBeforeMessageId: 'old-prev',
+        latestMessageId: 'old-0',
+        lastEventSeq: 5,
+        activeRun: afterStale.activeRun,
+        queue: [],
+        pendingApprovals: [],
+        pendingQuestions: [],
+        usage: null,
+      },
+      { isOlderPage: true }
+    )
+
+    tl.applyFetchResult({
+      freshness: 'behind',
+      sessionId: 's2',
+      sessionMeta: null,
+      messages: [
+        { id: 'u1', role: 'user', content: 'first', createdAt: 1 },
+        { id: 'a1', role: 'assistant', content: 'reply 1', createdAt: 2 },
+        { id: 'a1-partial', role: 'assistant', content: 'partial', createdAt: 3 },
+      ],
+      hasOlder: false,
+      nextBeforeMessageId: null,
+      latestMessageId: 'a1-partial',
+      lastEventSeq: 4,
+      activeRun: null,
+      queue: [],
+      pendingApprovals: [],
+      pendingQuestions: [],
+      usage: null,
+    })
+
+    const afterOlderStale = tl.getSession('s2')!
+    expect(afterOlderStale.messages.map((m) => m.id)).toEqual([
+      'old-0',
+      'u1',
+      'a1',
+      'a1-partial',
+      'u2',
+    ])
+    expect(afterOlderStale.latestMessageId).toBe('u2')
+    expect(afterOlderStale.hasOlder).toBe(true)
+    expect(afterOlderStale.nextBeforeMessageId).toBe('old-prev')
+
+    // Oversized run-start userMessage must stay type === 'run-start' (never mutated into tool-progress)
+    const hugePrompt = 'X'.repeat(EVENT_BUDGET_BYTES + 64 * 1024)
+    const trimmedStart = trimAgentEventForRemote({
+      type: 'run-start',
+      sessionId: 's2',
+      runId: 'r-huge',
+      runtimeId: 'codex',
+      userMessage: {
+        id: 'u-huge',
+        role: 'user',
+        content: hugePrompt,
+        createdAt: 20,
+        runtimeId: 'codex',
+      },
+      ts: 20,
+    })
+    expect(trimmedStart.type).toBe('run-start')
+    if (trimmedStart.type === 'run-start') {
+      expect(trimmedStart.runtimeId).toBe('codex')
+      expect(trimmedStart.userMessage?.id).toBe('u-huge')
+      expect(trimmedStart.userMessage?.content).toContain('[truncated')
+      expect(Buffer.byteLength(JSON.stringify(trimmedStart), 'utf8')).toBeLessThanOrEqual(
+        EVENT_BUDGET_BYTES
+      )
+    }
   })
 })

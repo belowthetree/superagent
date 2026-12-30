@@ -391,7 +391,10 @@ export interface AgentServiceContract {
     opts?: { forceCancel?: boolean }
   ): Promise<ArchiveAgentTabResult>
   restoreAgentTab(sessionId: string): Promise<RestoreAgentTabResult>
-  setFocusedSession(sessionId: string | null): boolean
+  setFocusedSession(
+    sessionId: string | null,
+    opts?: { chatActive?: boolean; sourceId?: string }
+  ): boolean
   markSessionRead(sessionId: string): Promise<AgentSessionMeta | null>
   renameSessionGroup(
     targetId: string,
@@ -500,6 +503,7 @@ export interface WindowManagerServiceContract {
   toggleActiveFloating(): WindowManagerState
   moveFocus(dir: HyprDirection): string | null
   swapWindow(dir: HyprDirection): boolean
+  moveActiveWindowToDisplay(dir: 'l' | 'r'): boolean
   moveWindowToDisplay(hwnd: string, targetDisplayId: string): boolean
   toggleSplit(hwnd?: string): boolean
   resizeActive(delta: number, hwnd?: string): boolean
@@ -610,7 +614,7 @@ export interface HostRuntimeDeps {
   isDisplayShellReady?: () => boolean
   isTopbarVisibleOnDisplay?: (displayId?: string) => boolean
   raiseOverlayAboveEdgeDock?: (displayId?: string) => void
-  syncAgentHomeForDeckState?: (state: DeckState) => void
+  syncAgentHomeForDeckState?: (state: DeckState, opts?: { skipFocusHome?: boolean }) => void
   enrichDeckState?: (state: DeckState) => DeckState
   focusAgentHome?: (displayId?: string) => void
   syncParkedWindowsForDisplay?: (
