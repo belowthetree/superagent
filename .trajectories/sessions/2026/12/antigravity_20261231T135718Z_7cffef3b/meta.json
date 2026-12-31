@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "7cffef3b-8b1d-4c74-bda8-b58ca0f1bd3b",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon"
+  ],
+  "started_at": "2026-12-31T13:57:18Z",
+  "updated_at": "2026-12-31T17:36:34Z",
+  "turn_count": 11,
+  "step_count": 121,
+  "token_summary": {
+    "input_tokens": 1534137,
+    "cache_read_tokens": 25163178,
+    "output_tokens": 227593
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "870c08f6848e72ada2c08453cfb32b359a3f7e65",
+    "head_commit": "d21f14627d0baa048d75f6292c810aa96ada749f",
+    "commits_created": [
+      "d21f14627d0baa048d75f6292c810aa96ada749f",
+      "bdd6bec43e47b4bcb838e9ea14fca57cd404616b"
+    ],
+    "diff_stat": {
+      "files_changed": 64,
+      "insertions": 2725,
+      "deletions": 9708
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 699,
+    "counts_by_category": {
+      "api_key": 2,
+      "auth_token": 1,
+      "aws_key": 1,
+      "github_token": 1,
+      "gitlab_token": 1,
+      "home_path": 44,
+      "jwt": 1,
+      "private_key": 1,
+      "slack_token": 1,
+      "url_credential": 1,
+      "workspace_path": 645
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings; $c1=$LASTEXITCODE; echo \"CLIPPY_EXIT=$c1\"; cargo test --manifest-path native/Cargo.toml --workspace; $c2=$LASTEXITCODE; echo \"CARGO_TEST_EXIT=$c2\"; pnpm typecheck; $c3=$LASTEXITCODE; echo \"TYPECHECK_EXIT=$c3\"; pnpm vitest run tests/phase-d-native-system.test.ts tests/native-core-transport.test.ts tests/sandbox-and-os-bridge.test.ts tests/system-tray-popup.test.ts tests/package-release.test.ts tests/phase30-router-notifications.test.ts tests/phase32-remote-bridge.test.ts; $c4=$LASTEXITCODE; echo \"VITEST_EXIT=$c4\"",
+    "last_test_exit_code": 0
+  }
+}

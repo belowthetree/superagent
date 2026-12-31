@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "3d53271e-fbc0-41c6-9dad-346244d91001",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-31T04:45:37Z",
+  "updated_at": "2026-12-31T13:25:57Z",
+  "turn_count": 10,
+  "step_count": 217,
+  "token_summary": {
+    "input_tokens": 3544654,
+    "cache_read_tokens": 50534589,
+    "output_tokens": 295896
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "feebf76160f59135f7159832f0e57a3c5ec7e2f8",
+    "head_commit": "ac3fcdcacb1f16691d7a8e5a8298bd70eb312fd2",
+    "commits_created": [
+      "ac3fcdcacb1f16691d7a8e5a8298bd70eb312fd2",
+      "b87039b9c80575613640449799607bf2f5cb278c",
+      "ae963cd37c05a72fa445ffc799f52ae9e52f3af9",
+      "8efa2c1762acb8e4404d8c1c793ea9d478ee4cdf",
+      "6dd084748b494acbf06806260174d42c1d9907ea",
+      "1fea3e77120395c1efa71b80626447477923bfc2"
+    ],
+    "diff_stat": {
+      "files_changed": 77,
+      "insertions": 4881,
+      "deletions": 643
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 586,
+    "counts_by_category": {
+      "api_key": 1,
+      "home_path": 28,
+      "private_ip": 4,
+      "workspace_path": 553
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "$hits = git grep \"0\\.9\\.2\" -- ':!pnpm-lock.yaml' ':!.trajectories'\nif ($hits) { Write-Error \"Remaining 0.9.2 hits:`n$hits\"; exit 1 } else { Write-Output \"No remaining 0.9.2 hits\" }\nif (git tag -l v0.9.3) { Write-Error \"Tag v0.9.3 already exists\"; exit 1 }\npnpm typecheck && pnpm vitest run tests/phase32-mobile-app.test.ts && git add -- package.json packages/builtin-plugins/package.json packages/builtin-plugins/src/plugin-agent/mcp-manager.ts packages/client-shell/package.json packages/host-kernel/package.json packages/mobile-app/package.json packages/preload/package.json packages/remote-client/package.json packages/remote-protocol/package.json packages/remote-relay/package.json packages/shared/package.json packages/shared/src/manifest.ts docs/README.md docs/modules/shared.md && git diff --cached --stat && git commit -m \"chore(release): bump version to 0.9.3\" && git tag v0.9.3 && Write-Output \"=== git log -n 3 --oneline --decorate ===\" && git log -n 3 --oneline --decorate && Write-Output \"=== git status -sb ===\" && git status -sb",
+    "last_test_exit_code": 1,
+    "last_build_exit_code": 0
+  }
+}
