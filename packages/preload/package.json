@@ -1,6 +1,6 @@
 {
   "name": "@superagent/preload",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "private": true,
   "dependencies": {
     "@superagent/shared": "workspace:*"
