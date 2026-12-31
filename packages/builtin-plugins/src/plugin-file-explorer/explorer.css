@@ -13,17 +13,8 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* 纱幕与舞台入场 / 退场                                               */
+/* 舞台入场 / 退场                                                     */
 /* ------------------------------------------------------------------ */
-
-.sa-explorer-scrim {
-  background: var(--desk-scrim);
-  animation: sa-explorer-fade-in var(--desk-duration-fast) var(--desk-ease-out) backwards;
-}
-
-.sa-explorer-scrim[data-exiting='true'] {
-  animation: sa-explorer-fade-out var(--desk-duration-fast) var(--desk-ease-in) both;
-}
 
 .sa-explorer-stage {
   animation: sa-explorer-pop-in var(--desk-duration-base) var(--desk-ease-out) backwards;
@@ -31,24 +22,6 @@
 
 .sa-explorer-stage[data-exiting='true'] {
   animation: sa-explorer-pop-out var(--desk-duration-fast) var(--desk-ease-in) both;
-}
-
-@keyframes sa-explorer-fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-@keyframes sa-explorer-fade-out {
-  from {
-    opacity: 1;
-  }
-  to {
-    opacity: 0;
-  }
 }
 
 @keyframes sa-explorer-pop-in {

@@ -1287,11 +1287,16 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({
 
   return (
     <div className="sa-explorer-root fixed inset-0 overflow-hidden select-none">
-      {/* 主题纱幕 */}
+      {/* 透明空白点击关闭层（不绘制背景蒙版，避免透明窗口开关闪烁） */}
       <div
-        className="sa-explorer-scrim fixed inset-0"
-        data-exiting={exiting}
-        onClick={closeExplorer}
+        className="fixed inset-0"
+        onClick={() => {
+          if (contextMenu) {
+            setContextMenu(null)
+            return
+          }
+          closeExplorer()
+        }}
       />
 
       {/* 独立文件牌堆舞台 */}

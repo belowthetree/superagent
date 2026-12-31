@@ -834,5 +834,6 @@ describe('Phase 11.1/11.2: FileExplorerService & Win+E mode gating', () => {
       React.createElement(FileExplorerWindow, { rpc: mockRpc })
     )
     expect(defaultHtml).toContain('sa-explorer-root')
+    expect(defaultHtml).not.toContain('sa-explorer-scrim')
   })
 })
