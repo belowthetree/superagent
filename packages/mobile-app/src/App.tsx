@@ -3,7 +3,13 @@ import { Bell, FolderKanban, Route, Server } from 'lucide-react'
 import type { TimelineSessionState } from '@superagent/remote-client'
 import type { ThemeMode } from '@superagent/shared'
 import { HostManager, type HostManagerSnapshot } from './lib/host-manager'
-import { parseDeepLink, subscribeAppLifecycle } from './lib/native-bridge'
+import {
+  minimizeApp,
+  parseDeepLink,
+  resolveMobileBackAction,
+  subscribeAppLifecycle,
+  syncNativeWindowInsets,
+} from './lib/native-bridge'
 import { applyMobileTheme } from './theme'
 import { ActivityTab } from './components/ActivityTab'
 import { ChatScreen } from './components/ChatScreen'
@@ -30,6 +36,8 @@ export const App: React.FC = () => {
   const [pairModalOpen, setPairModalOpen] = useState(false)
   const [pairInitialUri, setPairInitialUri] = useState('')
   const [themeMode, setThemeMode] = useState<ThemeMode>('system')
+  const backStateRef = useRef({ pairModalOpen, activeChatSessionId, activeRouterId })
+  backStateRef.current = { pairModalOpen, activeChatSessionId, activeRouterId }
 
   useEffect(() => {
     const apply = () => {
@@ -44,14 +52,17 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const unsubSnap = manager.subscribe(setSnap)
-    const unsubTl = manager.subscribeTimeline((sid, state) => {
-      if (sid === activeChatSessionId) setActiveTimeline(state)
-    })
     void manager.init()
+    void syncNativeWindowInsets()
     return () => {
       unsubSnap()
-      unsubTl()
     }
+  }, [manager])
+
+  useEffect(() => {
+    return manager.subscribeTimeline((sid, state) => {
+      if (sid === activeChatSessionId) setActiveTimeline(state)
+    })
   }, [manager, activeChatSessionId])
 
   useEffect(() => {
@@ -89,6 +100,13 @@ export const App: React.FC = () => {
             setActiveChatSessionId(parsed.sessionId)
           }
         }
+      },
+      onBackButton: () => {
+        const action = resolveMobileBackAction(backStateRef.current)
+        if (action === 'close-pair-modal') setPairModalOpen(false)
+        else if (action === 'exit-chat') setActiveChatSessionId(null)
+        else if (action === 'exit-router') setActiveRouterId(null)
+        else void minimizeApp()
       },
     })
   }, [manager])
@@ -263,7 +281,7 @@ export const App: React.FC = () => {
           </div>
 
           {/* 4-tab bottom navigation bar */}
-          <nav className="m-tabbar grid grid-cols-4 shrink-0 safe-bottom">
+          <nav className="m-tabbar grid grid-cols-4 shrink-0 safe-x safe-bottom pt-1.5">
             {([
               { id: 'workspaces', label: '工作区', icon: FolderKanban },
               { id: 'routers', label: '路由', icon: Route },

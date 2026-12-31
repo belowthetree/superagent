@@ -151,7 +151,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
     <div className="flex flex-col h-full">
       {/* Search & view controls */}
       <div
-        className="px-3 pt-2 pb-2.5 flex flex-col gap-2 shrink-0 safe-top"
+        className="safe-top safe-x pb-2.5 flex flex-col gap-2 shrink-0"
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
         <div className="flex items-center gap-2">
@@ -201,7 +201,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
       </div>
 
       {/* Main list */}
-      <div className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-3">
+      <div className="flex-1 overflow-y-auto safe-x py-2.5 flex flex-col gap-3">
         {!snapshot && (
           <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
             {connected ? '正在加载工作区与会话…' : '尚未连接电脑主机，请先前往「主机」页配对或连接。'}
@@ -334,11 +334,11 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
       {/* Group actions sheet */}
       {menuGroup && (
         <div
-          className="fixed inset-0 z-50 flex items-end justify-center p-3 safe-bottom"
+          className="fixed inset-0 z-50 flex items-end justify-center safe-modal"
           style={{ background: 'var(--desk-scrim)' }}
           onClick={() => setMenuGroup(null)}
         >
-          <div className="m-card w-full max-w-[440px] p-4 flex flex-col gap-2.5" onClick={(e) => e.stopPropagation()}>
+          <div className="m-card w-full max-w-[440px] max-h-[85dvh] overflow-y-auto p-4 flex flex-col gap-2.5" onClick={(e) => e.stopPropagation()}>
             <div className="font-semibold text-[length:var(--desk-fs-md)] truncate">{menuGroup.title}</div>
             <div className="flex gap-2">
               <input
@@ -433,10 +433,10 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
       {/* High-risk delete confirmation */}
       {confirmDeleteTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center safe-modal"
           style={{ background: 'var(--desk-scrim)' }}
         >
-          <div className="m-card w-full max-w-[360px] p-4 flex flex-col gap-3">
+          <div className="m-card w-full max-w-[360px] max-h-[85dvh] overflow-y-auto p-4 flex flex-col gap-3">
             <div className="font-semibold text-[length:var(--desk-fs-lg)]" style={{ color: 'var(--desk-danger)' }}>
               确认物理删除？
             </div>

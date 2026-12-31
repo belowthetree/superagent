@@ -160,13 +160,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     }
   }, [sessionId, onSubscribeTimeline, onUnsubscribeTimeline, onMarkRead])
 
-  // Track mobile soft keyboard height via visualViewport
+  // Track mobile soft keyboard height via visualViewport (ignore tiny browser chrome jitter)
   useEffect(() => {
     const vv = window.visualViewport
     if (!vv) return
     const update = () => {
       const diff = Math.max(0, window.innerHeight - vv.height - vv.offsetTop)
-      setKeyboardInset(diff)
+      setKeyboardInset(diff > 40 ? diff : 0)
     }
     vv.addEventListener('resize', update)
     vv.addEventListener('scroll', update)
@@ -174,6 +174,23 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       vv.removeEventListener('resize', update)
       vv.removeEventListener('scroll', update)
     }
+  }, [])
+
+  // Keep latest message visible when native Android IME opens
+  useEffect(() => {
+    let wasOpen = document.documentElement?.dataset.imeOpen === 'true'
+    const onInsets = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ imeOpen?: boolean }>).detail
+      const isOpen = Boolean(detail?.imeOpen)
+      if (isOpen && !wasOpen) {
+        window.requestAnimationFrame(() => {
+          bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+        })
+      }
+      wasOpen = isOpen
+    }
+    window.addEventListener('superagent:insets', onInsets)
+    return () => window.removeEventListener('superagent:insets', onInsets)
   }, [])
 
   const meta = timeline?.sessionMeta ?? null
@@ -442,11 +459,17 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     >
       {/* Top bar */}
       <div
-        className="px-2.5 pt-2 pb-2 flex items-center gap-2 shrink-0 safe-top"
+        className="safe-top safe-x pb-2.5 flex items-center gap-2 shrink-0"
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
-        <button type="button" onClick={onBack} className="m-btn p-1.5" aria-label="返回">
-          <ArrowLeft size={16} />
+        <button
+          type="button"
+          onClick={onBack}
+          className="m-icon-btn -ml-1.5"
+          style={{ color: 'var(--desk-text-primary)' }}
+          aria-label="返回"
+        >
+          <ArrowLeft size={20} />
         </button>
         <div className="flex-1 min-w-0">
           <div className="font-semibold text-[length:var(--desk-fs-md)] truncate">{meta?.title ?? '对话'}</div>
@@ -470,7 +493,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       {/* Horizontal multi-agent tab bar: ALWAYS visible for worker sessions, HIDDEN for router sessions */}
       {showTabBar && (
         <div
-          className="px-2.5 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0"
+          className="safe-x py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0"
           style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
         >
           {(siblingTabs.activeTabs.length > 0
@@ -565,7 +588,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
       {showArchivedTabs && siblingTabs.archivedTabs.length > 0 && (
         <div
-          className="px-3 py-2 flex flex-wrap gap-1.5 shrink-0"
+          className="safe-x py-2 flex flex-wrap gap-1.5 shrink-0"
           style={{ background: 'var(--desk-bg-control)', borderBottom: '1px solid var(--desk-separator)' }}
         >
           {siblingTabs.archivedTabs.map((t) => (
@@ -588,7 +611,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       )}
 
       {/* Conversation stream */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-3">
+      <div className="flex-1 overflow-y-auto safe-x py-3 flex flex-col gap-3">
         {timeline?.hasOlder && timeline.nextBeforeMessageId && (
           <button
             type="button"
@@ -811,7 +834,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
       {/* Composer */}
       <div
-        className="px-3 pt-2 pb-2.5 shrink-0 safe-bottom flex flex-col gap-1.5"
+        className="safe-x pt-2 safe-bottom shrink-0 flex flex-col gap-1.5"
         style={{ background: 'var(--desk-bg-surface)', borderTop: '1px solid var(--desk-separator)' }}
       >
         {error && (
@@ -980,6 +1003,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             rows={1}
             value={input}
             onChange={(e) => updateInput(e.target.value)}
+            onFocus={() => {
+              window.setTimeout(() => {
+                bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+              }, 180)
+            }}
             placeholder="发送消息（/ 指令，@ 文件）…"
             className="m-field flex-1 max-h-[120px] resize-none py-2"
           />

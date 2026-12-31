@@ -18,7 +18,7 @@ export const RoutersTab: React.FC<RoutersTabProps> = ({
   return (
     <div className="flex flex-col h-full">
       <div
-        className="px-3 pt-3 pb-2.5 shrink-0 safe-top"
+        className="safe-top safe-x pb-2.5 shrink-0"
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
         <div className="font-semibold text-[length:var(--desk-fs-lg)]">路由 Agent</div>
@@ -27,7 +27,7 @@ export const RoutersTab: React.FC<RoutersTabProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-2.5">
+      <div className="flex-1 overflow-y-auto safe-x py-3 flex flex-col gap-2.5">
         {!connected && routers.length === 0 && (
           <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
             尚未连接电脑主机。

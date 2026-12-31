@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   CLIENT_HANDSHAKE_FAILED_CLOSE_CODE,
   CLIENT_RECORD_FAILED_CLOSE_CODE,
@@ -402,5 +402,97 @@ describe('Phase 32.1 — remote-protocol Noise NK & framing', () => {
     // Reject query-string params and invalid routeId
     expect(parsePairingUri(`superagent://pair?v=1#pk=${hostPk}`).ok).toBe(false)
     expect(parsePairingUri(`superagent://pair#v=1&hostId=h&name=n&pk=${hostPk}&invite=i&relay=wss://r.test/ws&routeId=bad`).ok).toBe(false)
+  })
+
+  it('keeps native node:crypto and @noble/ciphers CipherState interoperable and rejects tampered tags', async () => {
+    const key = new Uint8Array(32).map((_, i) => (i * 7 + 3) & 0xff)
+    const ad = new TextEncoder().encode('superagent-aad-check')
+    const plaintext = new TextEncoder().encode('Hello Noise NK cross-backend!')
+
+    // Default Node backend (uses process.getBuiltinModule('node:crypto'))
+    const nativeEnc = new CipherState()
+    nativeEnc.initializeKey(key)
+    const nativeCt = nativeEnc.encryptWithAd(ad, plaintext)
+
+    // Force @noble/ciphers fallback via isolated module reload
+    const origGetBuiltin = (process as { getBuiltinModule?: typeof process.getBuiltinModule }).getBuiltinModule
+    let NobleCipherState: typeof CipherState
+    try {
+      ;(process as { getBuiltinModule?: unknown }).getBuiltinModule = undefined
+      vi.resetModules()
+      const mod = await import('../packages/remote-protocol/src/noise/cipher-state')
+      NobleCipherState = mod.CipherState
+    } finally {
+      ;(process as { getBuiltinModule?: unknown }).getBuiltinModule = origGetBuiltin
+    }
+
+    const nobleDec = new NobleCipherState()
+    nobleDec.initializeKey(key)
+    expect(nobleDec.decryptWithAd(ad, nativeCt)).toEqual(plaintext)
+
+    const nobleEnc = new NobleCipherState()
+    nobleEnc.initializeKey(key)
+    const nobleCt = nobleEnc.encryptWithAd(ad, plaintext)
+    expect(nobleCt).toEqual(nativeCt)
+
+    const nativeDec = new CipherState()
+    nativeDec.initializeKey(key)
+    expect(nativeDec.decryptWithAd(ad, nobleCt)).toEqual(plaintext)
+
+    // Tampered auth tag and mismatched AAD must fail without advancing nonce
+    const badTag = nativeCt.slice()
+    badTag[badTag.byteLength - 1] ^= 0x01
+    const recv = new CipherState()
+    recv.initializeKey(key)
+    expect(() => recv.decryptWithAd(ad, badTag)).toThrow(/authentication failed/)
+    expect(recv.nonce()).toBe(0n)
+    expect(() => recv.decryptWithAd(new Uint8Array([1, 2, 3]), nativeCt)).toThrow(/authentication failed/)
+    expect(recv.nonce()).toBe(0n)
+    expect(recv.decryptWithAd(ad, nativeCt)).toEqual(plaintext)
+    expect(recv.nonce()).toBe(1n)
+  })
+
+  it('falls back to @noble/ciphers when node:crypto throws ERR_CRYPTO_UNKNOWN_CIPHER (Electron BoringSSL)', async () => {
+    const key = new Uint8Array(32).map((_, i) => (i * 11 + 5) & 0xff)
+    const ad = new TextEncoder().encode('electron-boringssl-aad')
+    const plaintext = new TextEncoder().encode('Hello Electron BoringSSL fallback!')
+
+    const refEnc = new CipherState()
+    refEnc.initializeKey(key)
+    const refCt = refEnc.encryptWithAd(ad, plaintext)
+
+    const throwUnknownCipher = () => {
+      const err = new Error('Unknown cipher') as Error & { code?: string }
+      err.code = 'ERR_CRYPTO_UNKNOWN_CIPHER'
+      throw err
+    }
+
+    const origGetBuiltin = (process as { getBuiltinModule?: typeof process.getBuiltinModule }).getBuiltinModule
+    let FallbackCipherState: typeof CipherState
+    try {
+      ;(process as { getBuiltinModule?: unknown }).getBuiltinModule = (id: string) => {
+        if (id === 'node:crypto') {
+          return {
+            createCipheriv: throwUnknownCipher,
+            createDecipheriv: throwUnknownCipher,
+          }
+        }
+        return origGetBuiltin?.(id)
+      }
+      vi.resetModules()
+      const mod = await import('../packages/remote-protocol/src/noise/cipher-state')
+      FallbackCipherState = mod.CipherState
+    } finally {
+      ;(process as { getBuiltinModule?: unknown }).getBuiltinModule = origGetBuiltin
+    }
+
+    const fbEnc = new FallbackCipherState()
+    fbEnc.initializeKey(key)
+    const fbCt = fbEnc.encryptWithAd(ad, plaintext)
+    expect(fbCt).toEqual(refCt)
+
+    const fbDec = new FallbackCipherState()
+    fbDec.initializeKey(key)
+    expect(fbDec.decryptWithAd(ad, refCt)).toEqual(plaintext)
   })
 })

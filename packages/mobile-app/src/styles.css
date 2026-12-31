@@ -68,6 +68,18 @@
   --desk-duration-fast: 120ms;
   --desk-duration-base: 180ms;
   --desk-duration-slow: 260ms;
+
+  --sa-corner-top: 0px;
+  --sa-corner-bottom: 0px;
+  --sa-corner-x: 0px;
+  --sa-ime-height: 0px;
+  --m-edge-x: max(16px, var(--sa-corner-x));
+  --m-top-gap: max(10px, var(--sa-corner-top));
+  --m-bottom-gap: max(14px, var(--sa-corner-bottom));
+}
+
+:root[data-ime-open='true'] {
+  --m-bottom-gap: 4px;
 }
 
 * {
@@ -96,14 +108,6 @@ body,
   color: inherit;
 }
 
-.safe-top {
-  padding-top: env(safe-area-inset-top, 0px);
-}
-
-.safe-bottom {
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-}
-
 /* ------------------------------------------------------------------ */
 /* 组件类（与桌面端 desk-* 同一套规格）                                  */
 /* ------------------------------------------------------------------ */
@@ -113,6 +117,26 @@ body,
  * 会让 `m-btn h-9` / `m-btn text-[length:var(--desk-fs-sm)]` 这类工具类覆盖静默失效。
  */
 @layer components {
+  .safe-top {
+    padding-top: calc(env(safe-area-inset-top, 0px) + var(--m-top-gap));
+  }
+
+  .safe-bottom {
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--m-bottom-gap));
+  }
+
+  .safe-x {
+    padding-left: calc(env(safe-area-inset-left, 0px) + var(--m-edge-x));
+    padding-right: calc(env(safe-area-inset-right, 0px) + var(--m-edge-x));
+  }
+
+  .safe-modal {
+    padding-top: calc(env(safe-area-inset-top, 0px) + var(--m-top-gap));
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--m-bottom-gap));
+    padding-left: calc(env(safe-area-inset-left, 0px) + var(--m-edge-x));
+    padding-right: calc(env(safe-area-inset-right, 0px) + var(--m-edge-x));
+  }
+
   .m-card {
     background: var(--desk-bg-card-solid);
     border: 1px solid var(--desk-border);
@@ -295,6 +319,10 @@ body,
     background: transparent;
     color: var(--desk-text-secondary);
     cursor: pointer;
+  }
+
+  .m-icon-btn:active {
+    background: var(--desk-bg-active);
   }
 
   .m-popover {

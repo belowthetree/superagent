@@ -25,6 +25,7 @@ import type {
   AgentSessionDetail,
   AgentSessionGroupSummary,
   AgentSessionMemorySnapshot,
+  AgentSessionMessage,
   AgentSessionMeta,
   AgentSessionsUpdatedEvent,
   AgentSlashCommand,
@@ -339,6 +340,22 @@ export interface AgentServiceContract {
   revokeExternalMcpToken(tokenId: string): Promise<boolean>
   listSessions(): Promise<AgentSessionMeta[]>
   getSession(sessionId: string): Promise<AgentSessionDetail | null>
+  getSessionMeta?(sessionId: string): Promise<AgentSessionMeta | null>
+  getSessionTimelineSlice?(
+    sessionId: string,
+    opts?: {
+      beforeMessageId?: string
+      limit?: number
+      cursorLastMessageId?: string | null
+    }
+  ): Promise<{
+    sessionMeta: AgentSessionMeta
+    messages: AgentSessionMessage[]
+    hasOlder: boolean
+    nextBeforeMessageId: string | null
+    latestMessageId: string | null
+    cursorMatched: boolean
+  } | null>
   createSession(opts?: {
     title?: string
     runtimeId?: string
@@ -903,6 +920,7 @@ export interface AgentRouterServiceContract {
   getStatus(): Promise<RouterStatusSummary>
   getViewerOverview(): Promise<RouterViewerOverview>
   getViewerDetail(routerId: string): Promise<RouterViewerDetail | null>
+  listManagedWorkspaceIdsByRouter?(workspaces?: AgentWorkspace[]): Promise<Record<string, string[]>>
   setViewerActive(active: boolean, routerId?: string): { ok: true; expiresAt?: number }
   refreshTriggerProgress(triggerId: string): Promise<TriggerProgressSnapshot | null>
   fetchTriggerItemDetail(triggerId: string, itemId: string): Promise<TriggerDetailBlock[] | null>

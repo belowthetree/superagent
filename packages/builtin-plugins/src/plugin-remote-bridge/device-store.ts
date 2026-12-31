@@ -94,6 +94,7 @@ export class RemoteDeviceStore {
   private hostRecord: StoredHostKeyPair | null = null
   private relayRoute: StoredRelayRoute | null = null
   private devices: StoredRemoteDevice[] | null = null
+  private readonly lastPersistedSeenAt = new Map<string, number>()
   private readonly invites = new Map<string, PairingInviteRecord>()
   private readonly invitesByToken = new Map<string, PairingInviteRecord>()
   private writeTail: Promise<unknown> = Promise.resolve()
@@ -307,7 +308,10 @@ export class RemoteDeviceStore {
     const target = list.find((d) => d.deviceId === deviceId)
     if (!target) return
     const now = this.now()
-    if (target.lastSeenAt && now - target.lastSeenAt < 30_000) return
+    target.lastSeenAt = now
+    const lastPersisted = this.lastPersistedSeenAt.get(deviceId) ?? 0
+    if (lastPersisted > 0 && now - lastPersisted < 300_000) return
+    this.lastPersistedSeenAt.set(deviceId, now)
     await this.enqueue(async () => {
       const loaded = await this.loadDevicesLocked()
       const item = loaded.find((d) => d.deviceId === deviceId)

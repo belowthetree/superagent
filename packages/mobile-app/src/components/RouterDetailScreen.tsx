@@ -153,11 +153,17 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
     <div className="flex flex-col h-full" style={{ background: 'var(--desk-bg-solid)' }}>
       {/* Top header */}
       <div
-        className="px-3 pt-2.5 pb-2 flex items-center gap-2 shrink-0 safe-top"
+        className="safe-top safe-x pb-2.5 flex items-center gap-2 shrink-0"
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
-        <button type="button" onClick={onBack} className="m-btn p-1.5" aria-label="返回">
-          <ArrowLeft size={16} />
+        <button
+          type="button"
+          onClick={onBack}
+          className="m-icon-btn -ml-1.5"
+          style={{ color: 'var(--desk-text-primary)' }}
+          aria-label="返回"
+        >
+          <ArrowLeft size={20} />
         </button>
         <div className="flex-1 min-w-0">
           <div className="font-semibold text-[length:var(--desk-fs-lg)] truncate">
@@ -178,7 +184,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
       </div>
 
       {/* 4 segmented tabs */}
-      <div className="px-3 py-2 shrink-0" style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}>
+      <div className="safe-x py-2 shrink-0" style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}>
         <div className="m-segmented grid-cols-4">
           {([
             { id: 'sessions', label: '会话', icon: MessageSquare },
@@ -204,7 +210,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-3">
+      <div className="flex-1 overflow-y-auto safe-x pt-3 safe-bottom flex flex-col gap-3">
         {error && (
           <div className="m-card p-2.5 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
             {error}

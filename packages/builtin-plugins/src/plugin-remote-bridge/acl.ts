@@ -137,8 +137,19 @@ async function assertSessionKindPermission(
   sessionId: string,
   mode: 'read' | 'write'
 ): Promise<'worker' | 'router'> {
-  const detail = await rc.ctx.agent.getSession(sessionId)
-  const kind: 'worker' | 'router' = detail?.sessionKind === 'router' ? 'router' : 'worker'
+  let sessionKind: 'worker' | 'router' | undefined
+  if (typeof rc.ctx.agent.getSessionMeta === 'function') {
+    sessionKind = (await rc.ctx.agent.getSessionMeta(sessionId))?.sessionKind
+  } else {
+    const listed = await rc.ctx.agent.listSessions().catch(() => [])
+    const hit = listed.find((s) => s.id === sessionId)
+    if (hit) {
+      sessionKind = hit.sessionKind
+    } else {
+      sessionKind = (await rc.ctx.agent.getSession(sessionId))?.sessionKind
+    }
+  }
+  const kind: 'worker' | 'router' = sessionKind === 'router' ? 'router' : 'worker'
   if (kind === 'router') {
     const required: RemotePermission = mode === 'read' ? 'router.read' : 'router.operate'
     if (!rc.permissions.has(required)) {

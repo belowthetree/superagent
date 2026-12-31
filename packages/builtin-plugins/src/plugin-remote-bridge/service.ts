@@ -47,7 +47,8 @@ import { DirectWsServer, discoverAdvertisedEndpoints } from './ws-server'
 
 export const DEVICE_REVOKED_CLOSE_CODE = 4001
 export const DEFAULT_AUTH_TIMEOUT_MS = 15_000
-const DIRECTORY_THROTTLE_MS = 150
+const DIRECTORY_THROTTLE_MS = 350
+const ENDPOINTS_CACHE_TTL_MS = 5_000
 
 const DIRECTORY_TRIGGER_EVENTS = new Set([
   'agent:workspaces-updated',
@@ -75,6 +76,7 @@ interface ActiveRemoteSession {
   timelineSessions: Map<string, 'worker' | 'router'>
   eventSeq: number
   lastEmittedDirectoryRevision: number
+  lastEmittedDirectoryDigest: string
 }
 
 function normalizeRemoteBridgeConfig(raw?: Partial<RemoteBridgeConfig>): RemoteBridgeConfig {
@@ -139,6 +141,8 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
   private eventSinkDisposer: (() => void) | null = null
   private initPromise: Promise<void>
   private configApplyTail: Promise<unknown> = Promise.resolve()
+  private endpointCache: RemoteAdvertisedEndpoint[] | null = null
+  private endpointCacheAt = 0
 
   constructor(ctx: Context) {
     super(ctx, 'remoteBridge')
@@ -221,7 +225,9 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
     )
     gw.expose('remoteBridge.revokeDevice', (deviceId: string) => this.revokeDevice(deviceId))
     gw.expose('remoteBridge.rotateRelayRoute', () => this.rotateRelayRoute())
-    gw.expose('remoteBridge.listAdvertisedEndpoints', () => this.listAdvertisedEndpoints())
+    gw.expose('remoteBridge.listAdvertisedEndpoints', () =>
+      this.listAdvertisedEndpoints({ refresh: true })
+    )
   }
 
   async getConfig(): Promise<RemoteBridgeConfig> {
@@ -297,6 +303,8 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
   private async applyConfigInternal(next: RemoteBridgeConfig): Promise<void> {
     const prev = this.config
     this.config = next
+    this.endpointCache = null
+    this.endpointCacheAt = 0
     this.lastError = undefined
 
     if (!next.enabled) {
@@ -341,14 +349,21 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
     this.broadcastStatus()
   }
 
-  listAdvertisedEndpoints(): RemoteAdvertisedEndpoint[] {
+  listAdvertisedEndpoints(opts?: { refresh?: boolean }): RemoteAdvertisedEndpoint[] {
+    const now = Date.now()
+    if (!opts?.refresh && this.endpointCache && now - this.endpointCacheAt < ENDPOINTS_CACHE_TTL_MS) {
+      return this.endpointCache
+    }
     const effectivePort = this.wsServer.port ?? this.config.port
-    return discoverAdvertisedEndpoints({
+    const discovered = discoverAdvertisedEndpoints({
       listenHost: this.config.listenHost,
       port: effectivePort,
       allowLanDirect: this.config.allowLanDirect,
       advertisedDirectUrls: this.config.advertisedDirectUrls,
     })
+    this.endpointCache = discovered
+    this.endpointCacheAt = now
+    return discovered
   }
 
   async createPairingInvite(input?: {
@@ -360,7 +375,7 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
     const host = await this.ensureHostIdentity()
     const preset: RemotePermissionPreset = input?.preset ?? 'standard'
     const ttlSec = input?.ttlSec ?? this.config.defaultInviteTtlSec
-    const endpoints = this.listAdvertisedEndpoints().map((e) => e.url)
+    const endpoints = this.listAdvertisedEndpoints({ refresh: true }).map((e) => e.url)
     let relayUrl: string | undefined
     let routeId: string | undefined
     if (this.config.relay.enabled && this.config.relay.url) {
@@ -586,6 +601,7 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
       timelineSessions: new Map(),
       eventSeq: 0,
       lastEmittedDirectoryRevision: 0,
+      lastEmittedDirectoryDigest: '',
     }
     this.sessions.add(session)
 
@@ -800,6 +816,21 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
     } catch {
       return
     }
+    if (
+      parsedJson &&
+      typeof parsedJson === 'object' &&
+      !Array.isArray(parsedJson) &&
+      (parsedJson as { type?: unknown }).type === 'ping' &&
+      typeof (parsedJson as { ts?: unknown }).ts === 'number' &&
+      Number.isFinite((parsedJson as { ts: number }).ts)
+    ) {
+      const ts = (parsedJson as { ts: number }).ts
+      await this.sendJson(session, { type: 'pong', ts } satisfies RemoteFrame)
+      if (session.deviceId) {
+        void this.deviceStore.touchDeviceLastSeen(session.deviceId).catch(() => undefined)
+      }
+      return
+    }
     const checked = RemoteFrameSchema.safeParse(parsedJson)
     if (!checked.success) return
     const frame = checked.data
@@ -827,9 +858,11 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
           subscribeDirectory: () => {
             session.directorySubscribed = true
             session.lastEmittedDirectoryRevision = this.directoryRevision
+            session.lastEmittedDirectoryDigest = ''
           },
           unsubscribeDirectory: () => {
             session.directorySubscribed = false
+            session.lastEmittedDirectoryDigest = ''
           },
           subscribeTimeline: (sessionId, kind) => {
             session.timelineSessions.set(sessionId, kind)
@@ -869,12 +902,38 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
     }
   }
 
+  private hasAgentEventSubscriber(sessionId: string): boolean {
+    for (const s of this.sessions) {
+      if (!s.authenticated || !s.channel.isOpen()) continue
+      if (s.timelineSessions.has(sessionId)) return true
+    }
+    return false
+  }
+
+  private hasDirectorySubscriber(): boolean {
+    for (const s of this.sessions) {
+      if (
+        s.authenticated &&
+        s.directorySubscribed &&
+        s.channel.isOpen() &&
+        hasDirectoryReadPermission(s.permissions)
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
   private handleGatewayEvent(frame: RpcEventFrame): void {
     if (this.disposed) return
     if (frame.event === 'agent:event') {
       const ev = frame.payload as AgentEvent | undefined
       if (ev && typeof ev === 'object' && typeof ev.sessionId === 'string') {
-        this.streamCoalescer.push(ev)
+        if (this.hasAgentEventSubscriber(ev.sessionId)) {
+          this.streamCoalescer.push(ev)
+        } else {
+          this.timelineProjector.bumpSeq(ev.sessionId)
+        }
         if (
           ev.type === 'question-required' ||
           ev.type === 'question-resolved' ||
@@ -893,7 +952,7 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
 
   private fanOutAgentEvent(ev: AgentEvent): void {
     const seq = this.timelineProjector.bumpSeq(ev.sessionId)
-    const safeEv = trimAgentEventForRemote(ev)
+    const targets: ActiveRemoteSession[] = []
     for (const s of this.sessions) {
       if (!s.authenticated || !s.channel.isOpen()) continue
       const kind = s.timelineSessions.get(ev.sessionId)
@@ -904,18 +963,30 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
         s.timelineSessions.delete(ev.sessionId)
         continue
       }
+      targets.push(s)
+    }
+    if (targets.length === 0) return
+
+    const safeEv = trimAgentEventForRemote(ev)
+    const serialized = JSON.stringify({
+      type: 'event',
+      topic: 'agent:event',
+      seq,
+      data: safeEv,
+      ts: safeEv.ts || Date.now(),
+    } satisfies RemoteFrame)
+    for (const s of targets) {
       s.eventSeq += 1
-      void this.sendJson(s, {
-        type: 'event',
-        topic: 'agent:event',
-        seq,
-        data: safeEv,
-        ts: safeEv.ts || Date.now(),
-      } satisfies RemoteFrame)
+      if (!s.channel.isOpen()) continue
+      void s.channel.send(serialized).catch(() => undefined)
     }
   }
 
   private scheduleDirectoryBroadcast(): void {
+    if (!this.hasDirectorySubscriber()) {
+      this.directoryRevision += 1
+      return
+    }
     if (this.directoryFlushInFlight) {
       this.directoryDirtyAfterFlush = true
       return
@@ -939,25 +1010,56 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
         s.channel.isOpen() &&
         hasDirectoryReadPermission(s.permissions)
     )
-    this.directoryRevision += 1
-    if (subscribers.length === 0) return
+    if (subscribers.length === 0) {
+      this.directoryRevision += 1
+      return
+    }
 
     this.directoryFlushInFlight = true
     try {
-      const revision = this.directoryRevision
+      const nextRevision = this.directoryRevision + 1
       const ts = Date.now()
+      const cachedByPermKey = new Map<
+        string,
+        { snapshot: Awaited<ReturnType<typeof buildRemoteDirectorySnapshot>>; digest: string }
+      >()
+      let emittedAny = false
+
       for (const s of subscribers) {
-        const snapshot = await buildRemoteDirectorySnapshot(this.ownerCtx, s.permissions, revision)
+        const permKey = Array.from(s.permissions).sort().join(',')
+        let entry = cachedByPermKey.get(permKey)
+        if (!entry) {
+          const snapshot = await buildRemoteDirectorySnapshot(
+            this.ownerCtx,
+            s.permissions,
+            nextRevision
+          )
+          const { revision: _rev, ts: _ts, notifications, ...rest } = snapshot
+          const normalizedNotifications = notifications
+            ? { ...notifications, ts: 0 }
+            : null
+          entry = {
+            snapshot,
+            digest: JSON.stringify({ ...rest, notifications: normalizedNotifications }),
+          }
+          cachedByPermKey.set(permKey, entry)
+        }
+        if (s.lastEmittedDirectoryDigest === entry.digest) continue
         const baseRevision = s.lastEmittedDirectoryRevision
-        s.lastEmittedDirectoryRevision = revision
+        s.lastEmittedDirectoryRevision = nextRevision
+        s.lastEmittedDirectoryDigest = entry.digest
         s.eventSeq += 1
+        emittedAny = true
         await this.sendJson(s, {
           type: 'event',
           topic: 'directory.delta',
-          seq: revision,
-          data: { baseRevision, revision, ts, snapshot },
+          seq: nextRevision,
+          data: { baseRevision, revision: nextRevision, ts, snapshot: entry.snapshot },
           ts,
         } satisfies RemoteFrame)
+      }
+      if (emittedAny) {
+        this.directoryRevision = nextRevision
       }
     } catch {
       // ignore transient aggregation error

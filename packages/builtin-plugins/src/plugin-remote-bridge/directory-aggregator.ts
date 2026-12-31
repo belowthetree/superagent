@@ -137,9 +137,12 @@ export async function buildRemoteDirectorySnapshot(
   const routers: RemoteRouterDirectoryEntry[] = []
   const routerSvc = canRouters ? ctx.get('agentRouter') : undefined
   if (canRouters && routerSvc) {
-    const [overview, routerConfigs] = await Promise.all([
+    const [overview, routerConfigs, managedWsMap] = await Promise.all([
       routerSvc.getViewerOverview(),
       routerSvc.listRouters(),
+      typeof routerSvc.listManagedWorkspaceIdsByRouter === 'function'
+        ? routerSvc.listManagedWorkspaceIdsByRouter(workspaces).catch(() => null)
+        : Promise.resolve(null),
     ])
     const configById = new Map(routerConfigs.map((r) => [r.id, r]))
     for (const summary of overview.routers) {
@@ -156,8 +159,13 @@ export async function buildRemoteDirectorySnapshot(
         routerRunMetas[0] ??
         null
 
-      const [detail, recentDispatches] = await Promise.all([
-        routerSvc.getViewerDetail(summary.id).catch(() => null),
+      const [managedWorkspaceIds, recentDispatches] = await Promise.all([
+        managedWsMap && Object.prototype.hasOwnProperty.call(managedWsMap, summary.id)
+          ? Promise.resolve(managedWsMap[summary.id] ?? [])
+          : routerSvc
+              .getViewerDetail(summary.id)
+              .then((detail) => (detail ? detail.workspaces.map((w) => w.id) : []))
+              .catch(() => []),
         routerSvc.listDispatches({ routerId: summary.id, limit: 20 }).catch(() => []),
       ])
 
@@ -179,7 +187,7 @@ export async function buildRemoteDirectorySnapshot(
             pendingQuestionSessionIds
           )
         ),
-        managedWorkspaceIds: detail ? detail.workspaces.map((w) => w.id) : [],
+        managedWorkspaceIds,
         recentDispatches,
       })
     }

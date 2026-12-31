@@ -21,9 +21,11 @@ const DEFAULT_TIMELINE_LIMIT = 40
 const MAX_TIMELINE_LIMIT = 100
 
 const utf8Encoder = new TextEncoder()
+const hasNodeBuffer =
+  typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function'
 
 function byteLength(text: string): number {
-  return utf8Encoder.encode(text).byteLength
+  return hasNodeBuffer ? Buffer.byteLength(text, 'utf8') : utf8Encoder.encode(text).byteLength
 }
 
 function truncateUtf8String(input: string, maxBytes: number): { text: string; truncated: boolean } {
@@ -39,31 +41,53 @@ function truncateUtf8String(input: string, maxBytes: number): { text: string; tr
   return { text: `${head}${suffix}`, truncated: true }
 }
 
-function redactLargeDataUrls(value: unknown, seen = new WeakSet<object>()): unknown {
+export function redactLargeDataUrls(value: unknown, seen = new WeakSet<object>()): unknown {
   if (typeof value === 'string') {
-    if (value.startsWith('data:') && value.length > DATA_URL_REDACT_THRESHOLD) {
+    if (value.length <= DATA_URL_REDACT_THRESHOLD || !value.includes('data:')) {
+      return value
+    }
+    if (value.startsWith('data:')) {
       const kb = Math.max(1, Math.round(byteLength(value) / 1024))
       return `[data-url redacted ${kb} KB]`
     }
-    if (value.length > DATA_URL_REDACT_THRESHOLD && value.includes('data:')) {
-      return value.replace(/data:[a-zA-Z0-9/+.-]+;base64,[A-Za-z0-9+/=]{1024,}/g, (match) => {
-        const kb = Math.max(1, Math.round(byteLength(match) / 1024))
-        return `[data-url redacted ${kb} KB]`
-      })
-    }
-    return value
+    return value.replace(/data:[a-zA-Z0-9/+.-]+;base64,[A-Za-z0-9+/=]{1024,}/g, (match) => {
+      const kb = Math.max(1, Math.round(byteLength(match) / 1024))
+      return `[data-url redacted ${kb} KB]`
+    })
   }
   if (value === null || typeof value !== 'object') return value
   if (seen.has(value)) return '[Circular]'
   seen.add(value)
   if (Array.isArray(value)) {
-    return value.map((item) => redactLargeDataUrls(item, seen))
+    let changed = false
+    const next = value.map((item) => {
+      const out = redactLargeDataUrls(item, seen)
+      if (out !== item) changed = true
+      return out
+    })
+    return changed ? next : value
   }
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = redactLargeDataUrls(v, seen)
+  const src = value as Record<string, unknown>
+  let out: Record<string, unknown> | null = null
+  const keys = Object.keys(src)
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]
+    const v = src[k]
+    const next = redactLargeDataUrls(v, seen)
+    if (next !== v) {
+      if (!out) {
+        out = {}
+        for (let j = 0; j < i; j += 1) {
+          const prevKey = keys[j]
+          out[prevKey] = src[prevKey]
+        }
+      }
+      out[k] = next
+    } else if (out) {
+      out[k] = v
+    }
   }
-  return out
+  return out ?? value
 }
 
 function jsonByteLength(value: unknown): number {
@@ -562,8 +586,32 @@ export class StreamEventCoalescer {
   }
 }
 
+const TRIM_CACHE_MAX_ENTRIES = 256
+
+function buildToolCallSignature(tc: AgentToolCallRecord): string {
+  const resLen =
+    typeof tc.result === 'string' ? tc.result.length : tc.result !== undefined ? -1 : 0
+  const argsLen = typeof tc.args === 'string' ? tc.args.length : tc.args !== undefined ? -1 : 0
+  const errLen = tc.error?.length ?? 0
+  return `${tc.id}:${tc.status}:${argsLen}:${resLen}:${errLen}:${tc.detail ? 1 : 0}`
+}
+
+function buildMessageTrimCacheKey(sessionId: string, msg: AgentSessionMessage): string {
+  const tcSig = msg.toolCalls?.map(buildToolCallSignature).join(',') ?? ''
+  const blkSig =
+    msg.blocks
+      ?.map((b) =>
+        b.kind === 'tool-call'
+          ? `T(${buildToolCallSignature(b.toolCall)})`
+          : `${b.kind[0]}:${b.text.length}`
+      )
+      .join(',') ?? ''
+  return `${sessionId}\0${msg.id}\0${msg.createdAt}\0${msg.content.length}\0${msg.reasoning?.length ?? 0}\0${msg.attachments?.length ?? 0}\0${tcSig}\0${blkSig}`
+}
+
 export class TimelineProjector {
   private readonly sessionEventSeqs = new Map<string, number>()
+  private readonly trimCache = new Map<string, AgentSessionMessage>()
 
   bumpSeq(sessionId: string): number {
     const next = (this.sessionEventSeqs.get(sessionId) ?? 0) + 1
@@ -577,6 +625,25 @@ export class TimelineProjector {
 
   clear(): void {
     this.sessionEventSeqs.clear()
+    this.trimCache.clear()
+  }
+
+  private trimMessageCached(sessionId: string, msg: AgentSessionMessage): AgentSessionMessage {
+    const key = buildMessageTrimCacheKey(sessionId, msg)
+    const cached = this.trimCache.get(key)
+    if (cached) {
+      this.trimCache.delete(key)
+      this.trimCache.set(key, cached)
+      return cached
+    }
+    const trimmed = trimMessageForRemote(msg)
+    this.trimCache.set(key, trimmed)
+    while (this.trimCache.size > TRIM_CACHE_MAX_ENTRIES) {
+      const oldest = this.trimCache.keys().next().value
+      if (oldest === undefined) break
+      this.trimCache.delete(oldest)
+    }
+    return trimmed
   }
 
   async fetch(ctx: Context, params: TimelineFetchParams): Promise<TimelineFetchResult> {
@@ -584,16 +651,85 @@ export class TimelineProjector {
     const sessionId = params.sessionId
     const limit = Math.max(1, Math.min(MAX_TIMELINE_LIMIT, Math.floor(params.limit ?? DEFAULT_TIMELINE_LIMIT)))
 
-    const [detail, usage] = await Promise.all([
-      agent.getSession(sessionId),
-      agent.getSessionUsage(sessionId).catch(() => null),
-    ])
-
     const activeRun = agent.getActiveRunSnapshot(sessionId)
     const queue = agent.listSessionQueue(sessionId)
     const pendingApprovals = agent.listPendingApprovals().filter((a) => a.sessionId === sessionId)
     const pendingQuestions = agent.listPendingQuestions().filter((q) => q.sessionId === sessionId)
     const lastEventSeq = this.getSeq(sessionId)
+
+    const cursor = params.cursor
+    const cursorEligible = Boolean(
+      !params.beforeMessageId &&
+        cursor &&
+        (cursor.activeRunId ?? null) === (activeRun?.runId ?? null) &&
+        (cursor.lastEventSeq === undefined || cursor.lastEventSeq === lastEventSeq)
+    )
+
+    if (typeof agent.getSessionTimelineSlice === 'function') {
+      const [sliced, usage] = await Promise.all([
+        agent.getSessionTimelineSlice(sessionId, {
+          beforeMessageId: params.beforeMessageId,
+          limit,
+          ...(cursorEligible ? { cursorLastMessageId: cursor!.lastMessageId ?? null } : {}),
+        }),
+        agent.getSessionUsage(sessionId).catch(() => null),
+      ])
+
+      if (!sliced) {
+        return {
+          freshness: 'behind',
+          sessionId,
+          sessionMeta: null,
+          messages: [],
+          hasOlder: false,
+          nextBeforeMessageId: null,
+          latestMessageId: null,
+          lastEventSeq,
+          activeRun,
+          queue,
+          pendingApprovals,
+          pendingQuestions,
+          usage,
+        }
+      }
+
+      if (sliced.cursorMatched) {
+        return {
+          freshness: 'current',
+          sessionId,
+          sessionMeta: sliced.sessionMeta,
+          latestMessageId: sliced.latestMessageId,
+          lastEventSeq,
+          activeRun,
+          queue,
+          pendingApprovals,
+          pendingQuestions,
+          usage,
+        }
+      }
+
+      const trimmedSlice = sliced.messages.map((m) => this.trimMessageCached(sessionId, m))
+      return {
+        freshness: 'behind',
+        sessionId,
+        sessionMeta: sliced.sessionMeta,
+        messages: trimmedSlice,
+        hasOlder: sliced.hasOlder,
+        nextBeforeMessageId: sliced.nextBeforeMessageId,
+        latestMessageId: sliced.latestMessageId,
+        lastEventSeq,
+        activeRun,
+        queue,
+        pendingApprovals,
+        pendingQuestions,
+        usage,
+      }
+    }
+
+    const [detail, usage] = await Promise.all([
+      agent.getSession(sessionId),
+      agent.getSessionUsage(sessionId).catch(() => null),
+    ])
 
     if (!detail) {
       return {
@@ -617,14 +753,7 @@ export class TimelineProjector {
     const sessionMeta: AgentSessionMeta = metaFields
     const latestMessageId = allMessages.length > 0 ? allMessages[allMessages.length - 1].id : null
 
-    const cursor = params.cursor
-    if (
-      !params.beforeMessageId &&
-      cursor &&
-      (cursor.lastMessageId ?? null) === latestMessageId &&
-      (cursor.activeRunId ?? null) === (activeRun?.runId ?? null) &&
-      (cursor.lastEventSeq === undefined || cursor.lastEventSeq === lastEventSeq)
-    ) {
+    if (cursorEligible && (cursor!.lastMessageId ?? null) === latestMessageId) {
       return {
         freshness: 'current',
         sessionId,
@@ -645,7 +774,7 @@ export class TimelineProjector {
       endIdx = idx >= 0 ? idx : allMessages.length
     }
     const startIdx = Math.max(0, endIdx - limit)
-    const slice = allMessages.slice(startIdx, endIdx).map((m) => trimMessageForRemote(m))
+    const slice = allMessages.slice(startIdx, endIdx).map((m) => this.trimMessageCached(sessionId, m))
     const hasOlder = startIdx > 0
     const nextBeforeMessageId = hasOlder && slice.length > 0 ? slice[0].id : null
 

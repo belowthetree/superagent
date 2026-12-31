@@ -29,6 +29,8 @@ import {
   trimToolCallForRemote,
 } from '@superagent/builtin-plugins/host'
 import { buildQrSvgPath } from '../packages/builtin-plugins/src/plugin-remote-bridge/qr-svg'
+import { dispatchRemoteRpc } from '../packages/builtin-plugins/src/plugin-remote-bridge/acl'
+import * as timelineProjectorMod from '../packages/builtin-plugins/src/plugin-remote-bridge/timeline-projector'
 import {
   RemoteClient,
   type WebSocketLike,
@@ -723,5 +725,150 @@ describe('Phase 32.2 — RemoteBridgeService, ACL, Directory, Timeline & UI', ()
       ws.once('error', reject)
     })
     expect(closeCode).toBe(1008)
+  })
+
+  it('avoids full getSession clones, preserves clean object refs in redactLargeDataUrls, and skips idle event trim / unchanged directory broadcasts', async () => {
+    // 1. Copy-on-write redactLargeDataUrls
+    const cleanPayload = { id: 'm1', nested: { text: 'hello world', items: [1, 2, 3] } }
+    expect(timelineProjectorMod.redactLargeDataUrls(cleanPayload)).toBe(cleanPayload)
+    const dirtyPayload = { id: 'm2', nested: { img: `data:image/png;base64,${'A'.repeat(2048)}` } }
+    const redacted = timelineProjectorMod.redactLargeDataUrls(dirtyPayload) as typeof dirtyPayload
+    expect(redacted).not.toBe(dirtyPayload)
+    expect(redacted.nested.img).toContain('[data-url redacted')
+
+    // 2. assertSessionKindPermission & TimelineProjector.fetch avoid full getSession
+    const getSessionSpy = vi.fn(async () => {
+      throw new Error('full getSession must not be called when fast paths exist')
+    })
+    const getSessionMetaSpy = vi.fn(async (id: string) => ({
+      id,
+      title: 'Fast',
+      pinned: false,
+      runtimeId: 'builtin',
+      sessionKind: 'worker' as const,
+      createdAt: 1,
+      updatedAt: 2,
+      messageCount: 1,
+    }))
+    const getSliceSpy = vi.fn(async (_id: string, opts?: { cursorLastMessageId?: string | null }) => {
+      const meta = {
+        id: 'ses-fast',
+        title: 'Fast',
+        pinned: false,
+        runtimeId: 'builtin',
+        sessionKind: 'worker' as const,
+        createdAt: 1,
+        updatedAt: 2,
+        messageCount: 1,
+      }
+      if (opts?.cursorLastMessageId === 'm1') {
+        return {
+          sessionMeta: meta,
+          messages: [],
+          hasOlder: false,
+          nextBeforeMessageId: null,
+          latestMessageId: 'm1',
+          cursorMatched: true,
+        }
+      }
+      return {
+        sessionMeta: meta,
+        messages: [
+          { id: 'm1', role: 'user' as const, content: 'hi', createdAt: 1 },
+        ],
+        hasOlder: false,
+        nextBeforeMessageId: null,
+        latestMessageId: 'm1',
+        cursorMatched: false,
+      }
+    })
+
+    const fakeCtx = {
+      agent: {
+        getSession: getSessionSpy,
+        getSessionMeta: getSessionMetaSpy,
+        getSessionTimelineSlice: getSliceSpy,
+        getSessionUsage: async () => null,
+        getActiveRunSnapshot: () => null,
+        listSessionQueue: () => [],
+        listPendingApprovals: () => [],
+        listPendingQuestions: () => [],
+      },
+    } as unknown as Context
+
+    const projector = new timelineProjectorMod.TimelineProjector()
+    const fetched = (await dispatchRemoteRpc(
+      {
+        ctx: fakeCtx,
+        deviceId: 'dev_fast',
+        permissions: new Set(['sessions.read']),
+        directoryRevision: () => 1,
+        timelineProjector: projector,
+        sendIdempotency: new timelineProjectorMod.IdempotencyCache(),
+        subscribeDirectory: () => undefined,
+        unsubscribeDirectory: () => undefined,
+        subscribeTimeline: () => undefined,
+        unsubscribeTimeline: () => undefined,
+        setRemoteFocusedSession: () => undefined,
+        revokeSelf: async () => ({ ok: true }),
+        getSelfInfo: async () => null,
+      },
+      'timeline.fetch',
+      { sessionId: 'ses-fast' }
+    )) as TimelineFetchResult
+    expect(fetched.freshness).toBe('behind')
+    expect(fetched.messages).toHaveLength(1)
+    expect(getSessionMetaSpy).toHaveBeenCalledTimes(1)
+    expect(getSliceSpy).toHaveBeenCalledTimes(1)
+    expect(getSessionSpy).not.toHaveBeenCalled()
+
+    const cursorHit = await projector.fetch(fakeCtx, {
+      sessionId: 'ses-fast',
+      cursor: { lastMessageId: 'm1', activeRunId: null, lastEventSeq: 0 },
+    })
+    expect(cursorHit.freshness).toBe('current')
+    expect(getSessionSpy).not.toHaveBeenCalled()
+
+    // 3. No-subscriber agent:event skips trimAgentEventForRemote; unchanged directory skips resend
+    const { ctx, bridge } = await createHostEnv()
+    const st = await bridge.updateConfig({ enabled: true, listenHost: '127.0.0.1', port: 0 })
+    const trimSpy = vi.spyOn(timelineProjectorMod, 'trimAgentEventForRemote')
+    ctx.gateway.broadcast('agent:event', {
+      type: 'tool-result',
+      sessionId: 'ses-unsubscribed',
+      runId: 'r_idle',
+      step: 1,
+      toolCallId: 'tc_idle',
+      toolName: 'shell',
+      ok: true,
+      result: 'ignored',
+      durationMs: 1,
+      ts: Date.now(),
+    })
+    await new Promise((res) => setTimeout(res, 60))
+    expect(trimSpy).not.toHaveBeenCalled()
+    trimSpy.mockRestore()
+
+    const inv = await bridge.createPairingInvite({ preset: 'standard' })
+    const client = new RemoteClient({ wsFactory: nodeWsFactory })
+    activeClients.push(client)
+    await client.pairFromUri(inv.uri)
+    expect(st.boundPort).toBeGreaterThan(0)
+    await client.subscribeDirectory()
+    const deltas: number[] = []
+    client.directory.subscribe((snap) => {
+      if (snap) deltas.push(snap.revision)
+    })
+    const beforeCount = deltas.length
+
+    // Trigger two identical directory updates
+    ctx.gateway.broadcast('agent:workspaces-updated', [])
+    await new Promise((res) => setTimeout(res, 450))
+    const afterFirst = deltas.length
+    expect(afterFirst).toBeGreaterThan(beforeCount)
+
+    ctx.gateway.broadcast('agent:workspaces-updated', [])
+    await new Promise((res) => setTimeout(res, 450))
+    expect(deltas.length).toBe(afterFirst)
   })
 })

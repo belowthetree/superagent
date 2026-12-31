@@ -38,7 +38,8 @@ import com.getcapacitor.annotation.PermissionCallback
 @CapacitorPlugin(
     name = "SuperagentForegroundBridge",
     permissions = [
-        Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")
+        Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications"),
+        Permission(strings = [Manifest.permission.CAMERA], alias = "camera")
     ]
 )
 class SuperagentForegroundBridgePlugin : Plugin() {
@@ -61,6 +62,12 @@ class SuperagentForegroundBridgePlugin : Plugin() {
     }
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var lastNetworkType: String? = null
+
+    @Volatile
+    private var lastNetworkConnected: Boolean? = null
 
     override fun load() {
         super.load()
@@ -103,6 +110,9 @@ class SuperagentForegroundBridgePlugin : Plugin() {
     }
 
     private fun emitNetworkState(type: String, connected: Boolean) {
+        if (lastNetworkType == type && lastNetworkConnected == connected) return
+        lastNetworkType = type
+        lastNetworkConnected = connected
         val obj = JSObject()
             .put("type", type)
             .put("connected", connected)
@@ -177,6 +187,68 @@ class SuperagentForegroundBridgePlugin : Plugin() {
     private fun notificationsPermissionCallback(call: PluginCall) {
         val granted = getPermissionState("notifications") == PermissionState.GRANTED
         call.resolve(JSObject().put("granted", granted))
+    }
+
+    @PluginMethod
+    fun requestCameraPermission(call: PluginCall) {
+        if (getPermissionState("camera") == PermissionState.GRANTED) {
+            call.resolve(JSObject().put("granted", true).put("state", "granted"))
+            return
+        }
+        requestPermissionForAlias("camera", call, "cameraPermissionCallback")
+    }
+
+    @PermissionCallback
+    private fun cameraPermissionCallback(call: PluginCall) {
+        val state = getPermissionState("camera")
+        val granted = state == PermissionState.GRANTED
+        call.resolve(JSObject().put("granted", granted).put("state", state.toString()))
+    }
+
+    @PluginMethod
+    fun openAppSettings(call: PluginCall) {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            context.startActivity(intent)
+            call.resolve(JSObject().put("opened", true))
+        } catch (_: Exception) {
+            call.resolve(JSObject().put("opened", false))
+        }
+    }
+
+    @PluginMethod
+    fun setSystemBarsStyle(call: PluginCall) {
+        val isDark = call.getBoolean("isDark") ?: false
+        val backgroundColor = call.getString("backgroundColor") ?: ""
+        val act = activity as? MainActivity
+        if (act == null) {
+            call.resolve(JSObject().put("applied", false))
+            return
+        }
+        act.runOnUiThread {
+            act.applySystemBarsStyle(isDark, backgroundColor)
+            call.resolve(JSObject().put("applied", true))
+        }
+    }
+
+    @PluginMethod
+    fun getWindowInsets(call: PluginCall) {
+        val act = activity as? MainActivity
+        if (act == null) {
+            call.resolve(
+                JSObject()
+                    .put("imeOpen", false)
+                    .put("imeHeightDp", 0)
+                    .put("cornerTopDp", 0.0)
+                    .put("cornerBottomDp", 0.0)
+                    .put("cornerHorizontalDp", 0.0)
+            )
+            return
+        }
+        call.resolve(act.getLatestWindowInsets())
     }
 
     @PluginMethod

@@ -2643,6 +2643,21 @@ export class AgentService extends Service implements AgentServiceContract {
     return this.sessionStore.getSession(sessionId)
   }
 
+  getSessionMeta(sessionId: string) {
+    return this.sessionStore.getSessionMeta(sessionId)
+  }
+
+  getSessionTimelineSlice(
+    sessionId: string,
+    opts?: {
+      beforeMessageId?: string
+      limit?: number
+      cursorLastMessageId?: string | null
+    }
+  ) {
+    return this.sessionStore.getSessionTimelineSlice(sessionId, opts)
+  }
+
   getSessionRunStatus(sessionId: string): AgentSessionRunStatus {
     const active = this.state.activeRunBySession.get(sessionId)
     const queueLength = this.state.sessionQueues.get(sessionId)?.length ?? 0

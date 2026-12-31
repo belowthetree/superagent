@@ -150,7 +150,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
   return (
     <div className="flex flex-col h-full">
       <div
-        className="px-3 pt-3 pb-2.5 flex items-center justify-between shrink-0 safe-top"
+        className="safe-top safe-x pb-2.5 flex items-center justify-between shrink-0"
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
       >
         <div>
@@ -173,7 +173,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 py-2.5 flex flex-col gap-3">
+      <div className="flex-1 overflow-y-auto safe-x py-3 flex flex-col gap-3">
         {approvals.map((a) => (
           <ApprovalCard key={a.approvalId} approval={a} onRespond={onRespondApproval} />
         ))}

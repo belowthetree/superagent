@@ -15,6 +15,14 @@ export interface ForegroundBridgeEventMap {
   deepLink: { url: string; hostId?: string; sessionId?: string }
 }
 
+export interface NativeWindowInsets {
+  imeOpen: boolean
+  imeHeightDp: number
+  cornerTopDp: number
+  cornerBottomDp: number
+  cornerHorizontalDp: number
+}
+
 export interface ForegroundBridgePluginContract {
   startForegroundService(opts: { title: string; text: string }): Promise<{ started: boolean }>
   stopForegroundService(): Promise<{ stopped: boolean }>
@@ -28,6 +36,10 @@ export interface ForegroundBridgePluginContract {
     deepLink?: string
   }): Promise<{ notified: boolean }>
   requestNotificationPermission(): Promise<{ granted: boolean }>
+  requestCameraPermission(): Promise<{ granted: boolean; state?: string }>
+  openAppSettings(): Promise<{ opened: boolean }>
+  setSystemBarsStyle(opts: { isDark: boolean; backgroundColor: string }): Promise<{ applied: boolean }>
+  getWindowInsets(): Promise<NativeWindowInsets>
   isIgnoringBatteryOptimizations(): Promise<{ ignoring: boolean }>
   requestIgnoreBatteryOptimizations(): Promise<{ requested: boolean }>
   getPendingDeepLink(): Promise<{ url: string | null }>
@@ -190,6 +202,78 @@ export async function requestAppNotificationPermission(): Promise<boolean> {
   return false
 }
 
+export async function requestAppCameraPermission(): Promise<{
+  granted: boolean
+  state?: string
+}> {
+  const bridge = getForegroundBridge()
+  if (bridge) {
+    try {
+      const res = await bridge.requestCameraPermission()
+      return { granted: Boolean(res.granted), state: res.state }
+    } catch {
+      return { granted: false, state: 'error' }
+    }
+  }
+  return { granted: true, state: 'web' }
+}
+
+export async function openAppSystemSettings(): Promise<boolean> {
+  const bridge = getForegroundBridge()
+  if (!bridge) return false
+  try {
+    return Boolean((await bridge.openAppSettings()).opened)
+  } catch {
+    return false
+  }
+}
+
+export async function syncNativeSystemBars(
+  isDark: boolean,
+  backgroundColor: string
+): Promise<boolean> {
+  const bridge = getForegroundBridge()
+  if (!bridge) return false
+  try {
+    return Boolean((await bridge.setSystemBarsStyle({ isDark, backgroundColor })).applied)
+  } catch {
+    return false
+  }
+}
+
+export async function syncNativeWindowInsets(): Promise<NativeWindowInsets | null> {
+  const bridge = getForegroundBridge()
+  if (!bridge) return null
+  try {
+    const insets = await bridge.getWindowInsets()
+    const g = globalThis as {
+      document?: {
+        documentElement?: {
+          style: { setProperty: (name: string, value: string) => void }
+          dataset: Record<string, string | undefined>
+        }
+      }
+      window?: {
+        dispatchEvent: (event: Event) => boolean
+      }
+    }
+    const r = g.document?.documentElement
+    if (r) {
+      r.style.setProperty('--sa-corner-top', `${Number(insets.cornerTopDp || 0).toFixed(1)}px`)
+      r.style.setProperty('--sa-corner-bottom', `${Number(insets.cornerBottomDp || 0).toFixed(1)}px`)
+      r.style.setProperty('--sa-corner-x', `${Number(insets.cornerHorizontalDp || 0).toFixed(1)}px`)
+      r.style.setProperty('--sa-ime-height', `${Math.max(0, Math.round(insets.imeHeightDp || 0))}px`)
+      r.dataset.imeOpen = insets.imeOpen ? 'true' : 'false'
+    }
+    if (g.window && typeof CustomEvent === 'function') {
+      g.window.dispatchEvent(new CustomEvent('superagent:insets', { detail: insets }))
+    }
+    return insets
+  } catch {
+    return null
+  }
+}
+
 export function isNativeBarcodeScannerAvailable(): boolean {
   if (!isNativeAndroid()) return false
   return Capacitor.isPluginAvailable('BarcodeScanner')
@@ -212,11 +296,38 @@ export async function scanWithNativeBarcodeScanner(): Promise<string | null> {
   }
 }
 
+export type MobileBackAction =
+  | 'close-pair-modal'
+  | 'exit-chat'
+  | 'exit-router'
+  | 'minimize-app'
+
+export function resolveMobileBackAction(state: {
+  pairModalOpen: boolean
+  activeChatSessionId: string | null
+  activeRouterId: string | null
+}): MobileBackAction {
+  if (state.pairModalOpen) return 'close-pair-modal'
+  if (state.activeChatSessionId) return 'exit-chat'
+  if (state.activeRouterId) return 'exit-router'
+  return 'minimize-app'
+}
+
+export async function minimizeApp(): Promise<void> {
+  if (!isNativeAndroid()) return
+  try {
+    await CapApp.minimizeApp()
+  } catch {
+    // ignore minimize failures on non-Android/restricted environments
+  }
+}
+
 export function subscribeAppLifecycle(handlers: {
   onForeground: () => void
   onBackground?: () => void
   onNetworkChange: (type: NetworkType) => void
   onDeepLink: (url: string) => void
+  onBackButton?: () => void
 }): () => void {
   const removers: Array<() => void> = []
   let disposed = false
@@ -237,6 +348,15 @@ export function subscribeAppLifecycle(handlers: {
       if (disposed) void h.remove()
       else removers.push(() => void h.remove())
     })
+
+    if (handlers.onBackButton) {
+      void CapApp.addListener('backButton', () => {
+        if (!disposed) handlers.onBackButton?.()
+      }).then((h) => {
+        if (disposed) void h.remove()
+        else removers.push(() => void h.remove())
+      })
+    }
 
     void CapNetwork.addListener('networkStatusChange', (status) => {
       if (disposed) return

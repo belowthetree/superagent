@@ -1079,7 +1079,13 @@ export class AgentSessionStore {
     })
   }
 
-  async getSession(sessionId: string): Promise<AgentSessionDetail | null> {
+  async getSessionMeta(sessionId: string): Promise<AgentSessionMeta | null> {
+    if (!isValidSessionId(sessionId)) return null
+    const index = await this.readIndex()
+    return index.find((m) => m.id === sessionId) ?? null
+  }
+
+  private async loadSessionRaw(sessionId: string): Promise<AgentSessionDetail | null> {
     let targetPath: string
     try {
       targetPath = this.sessionFile(sessionId)
@@ -1089,7 +1095,7 @@ export class AgentSessionStore {
     const cached = this.sessionCache.get(sessionId)
     if (cached) {
       this.rememberSessionCache(cached)
-      return structuredClone(cached)
+      return cached
     }
     try {
       const raw = await fsp.readFile(targetPath, 'utf8')
@@ -1099,9 +1105,69 @@ export class AgentSessionStore {
       }
       const hydrated = hydrateSessionFromDisk(parsed)
       this.rememberSessionCache(hydrated)
-      return structuredClone(hydrated)
+      return hydrated
     } catch {
       return null
+    }
+  }
+
+  async getSession(sessionId: string): Promise<AgentSessionDetail | null> {
+    const raw = await this.loadSessionRaw(sessionId)
+    return raw ? structuredClone(raw) : null
+  }
+
+  async getSessionTimelineSlice(
+    sessionId: string,
+    opts?: {
+      beforeMessageId?: string
+      limit?: number
+      cursorLastMessageId?: string | null
+    }
+  ): Promise<{
+    sessionMeta: AgentSessionMeta
+    messages: AgentSessionMessage[]
+    hasOlder: boolean
+    nextBeforeMessageId: string | null
+    latestMessageId: string | null
+    cursorMatched: boolean
+  } | null> {
+    const raw = await this.loadSessionRaw(sessionId)
+    if (!raw) return null
+    const { messages: allMessages, approvals: _approvals, ...metaFields } = raw
+    const sessionMeta: AgentSessionMeta = structuredClone(metaFields)
+    const latestMessageId = allMessages.length > 0 ? allMessages[allMessages.length - 1].id : null
+
+    if (
+      !opts?.beforeMessageId &&
+      opts?.cursorLastMessageId !== undefined &&
+      opts.cursorLastMessageId === latestMessageId
+    ) {
+      return {
+        sessionMeta,
+        messages: [],
+        hasOlder: false,
+        nextBeforeMessageId: null,
+        latestMessageId,
+        cursorMatched: true,
+      }
+    }
+
+    const limit = Math.max(1, Math.min(100, Math.floor(opts?.limit ?? 40)))
+    let endIdx = allMessages.length
+    if (opts?.beforeMessageId) {
+      const idx = allMessages.findIndex((m) => m.id === opts.beforeMessageId)
+      endIdx = idx >= 0 ? idx : allMessages.length
+    }
+    const startIdx = Math.max(0, endIdx - limit)
+    const messages = structuredClone(allMessages.slice(startIdx, endIdx))
+    const hasOlder = startIdx > 0
+    return {
+      sessionMeta,
+      messages,
+      hasOlder,
+      nextBeforeMessageId: hasOlder && messages.length > 0 ? messages[0].id : null,
+      latestMessageId,
+      cursorMatched: false,
     }
   }
 

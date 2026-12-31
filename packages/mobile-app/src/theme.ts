@@ -2,10 +2,12 @@ import {
   ICON_COLOR_CSS,
   THEME_COMPAT_ALIASES,
   THEME_PRESETS,
+  isDarkThemePreset,
   resolveThemePresetForMode,
   type ThemeMode,
   type ThemePresetId,
 } from '@superagent/shared'
+import { syncNativeSystemBars } from './lib/native-bridge'
 
 const ICON_COLOR_STYLE_ID = 'desk-icon-colors'
 
@@ -44,5 +46,9 @@ export function applyMobileTheme(mode: ThemeMode): ThemePresetId {
       root.style.setProperty(key, value)
     }
   }
+  void syncNativeSystemBars(
+    isDarkThemePreset(presetId),
+    THEME_PRESETS[presetId]['--desk-bg-surface']
+  )
   return presetId
 }

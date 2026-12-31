@@ -45,6 +45,7 @@ import {
   isSafeExternalHttpUrl,
   validateRemoteHostEndpoints,
 } from '../packages/mobile-app/src/lib/network-policy'
+import { resolveMobileBackAction } from '../packages/mobile-app/src/lib/native-bridge'
 import { computeVersionCode } from '../packages/mobile-app/src/lib/version-code'
 import {
   buildJdkChildEnv,
@@ -568,6 +569,13 @@ describe('Phase 32.4 – 32.5 — Mobile App view models, security, and Android 
     )
     expect(mainActivity).toContain('BridgeWebViewClient')
     expect(mainActivity).toContain('SuperagentNetworkPolicy.isCleartextAllowed')
+    expect(mainActivity).toContain('configureWindowInsets')
+    expect(mainActivity).toContain('RoundedCorner')
+    expect(mainActivity).toContain('WindowInsetsCompat.Type.ime()')
+    expect(mainActivity).toContain('mediaPlaybackRequiresUserGesture = false')
+    expect(mainActivity).toContain('BridgeWebChromeClient')
+    expect(mainActivity).toContain('fun applySystemBarsStyle')
+    expect(mainActivity).toContain('fun getLatestWindowInsets')
 
     const netPolicyKt = fs.readFileSync(
       path.join(repoRoot, 'packages/mobile-app/android/app/src/main/java/com/superagent/mobile/SuperagentNetworkPolicy.kt'),
@@ -582,6 +590,84 @@ describe('Phase 32.4 – 32.5 — Mobile App view models, security, and Android 
     )
     expect(fgBridge).toContain('context.stopService(')
     expect(fgBridge).toContain('catch (e: IllegalStateException)')
+    expect(fgBridge).toContain('Manifest.permission.CAMERA')
+    expect(fgBridge).toContain('fun requestCameraPermission')
+    expect(fgBridge).toContain('fun openAppSettings')
+    expect(fgBridge).toContain('fun setSystemBarsStyle')
+    expect(fgBridge).toContain('fun getWindowInsets')
+    expect(fgBridge).toContain('lastNetworkType')
+
+    const stylesCss = fs.readFileSync(
+      path.join(repoRoot, 'packages/mobile-app/src/styles.css'),
+      'utf8'
+    )
+    expect(stylesCss).toContain('--sa-corner-top')
+    expect(stylesCss).toContain('--sa-corner-bottom')
+    expect(stylesCss).toContain('--sa-corner-x')
+    expect(stylesCss).toContain('--m-edge-x')
+    expect(stylesCss).toContain('--m-bottom-gap')
+    expect(stylesCss).toContain(".safe-x")
+    expect(stylesCss).toContain(".safe-modal")
+    expect(stylesCss).toContain("data-ime-open='true'")
+
+    const qrModal = fs.readFileSync(
+      path.join(repoRoot, 'packages/mobile-app/src/components/QrScannerModal.tsx'),
+      'utf8'
+    )
+    expect(qrModal).toContain('requestAppCameraPermission')
+    expect(qrModal).toContain('openAppSystemSettings')
+    expect(qrModal).toContain('video: true')
+    expect(qrModal).toContain('autoPlay')
+    expect(qrModal).toContain('}, [cameraActive, stopCamera])')
+
+    const chatScreen = fs.readFileSync(
+      path.join(repoRoot, 'packages/mobile-app/src/components/ChatScreen.tsx'),
+      'utf8'
+    )
+    expect(chatScreen).toMatch(/className="m-icon-btn[^"]*"[\s\S]{0,120}aria-label="返回"/)
+    expect(chatScreen).not.toMatch(/className="m-btn[^"]*"[^>]*aria-label="返回"/)
+
+    const nativeBridge = fs.readFileSync(
+      path.join(repoRoot, 'packages/mobile-app/src/lib/native-bridge.ts'),
+      'utf8'
+    )
+    expect(nativeBridge).toContain("CapApp.addListener('backButton'")
+
+    const appTsx = fs.readFileSync(
+      path.join(repoRoot, 'packages/mobile-app/src/App.tsx'),
+      'utf8'
+    )
+    expect(appTsx).toContain('onBackButton:')
+    expect(appTsx).toContain('resolveMobileBackAction')
+
+    expect(
+      resolveMobileBackAction({
+        pairModalOpen: true,
+        activeChatSessionId: 's1',
+        activeRouterId: 'r1',
+      })
+    ).toBe('close-pair-modal')
+    expect(
+      resolveMobileBackAction({
+        pairModalOpen: false,
+        activeChatSessionId: 's1',
+        activeRouterId: 'r1',
+      })
+    ).toBe('exit-chat')
+    expect(
+      resolveMobileBackAction({
+        pairModalOpen: false,
+        activeChatSessionId: null,
+        activeRouterId: 'r1',
+      })
+    ).toBe('exit-router')
+    expect(
+      resolveMobileBackAction({
+        pairModalOpen: false,
+        activeChatSessionId: null,
+        activeRouterId: null,
+      })
+    ).toBe('minimize-app')
 
     const keepAlive = fs.readFileSync(
       path.join(repoRoot, 'packages/mobile-app/android/app/src/main/java/com/superagent/mobile/SuperagentKeepAliveService.kt'),

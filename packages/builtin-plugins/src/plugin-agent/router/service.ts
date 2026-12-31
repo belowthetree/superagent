@@ -2340,6 +2340,25 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     return { routers: rows, ts: Date.now() }
   }
 
+  async listManagedWorkspaceIdsByRouter(
+    workspacesInput?: Awaited<ReturnType<Context['agent']['listWorkspaces']>>
+  ): Promise<Record<string, string[]>> {
+    await this.readyPromise
+    const routers = await this.store.listRouters()
+    const workspaces = workspacesInput ?? (await this.ownerCtx.agent.listWorkspaces())
+    const out: Record<string, string[]> = {}
+    for (const router of routers) {
+      const ids: string[] = []
+      for (const ws of workspaces) {
+        if (await this.scopeGuard.isWorkspaceInScope(router, ws)) {
+          ids.push(ws.id)
+        }
+      }
+      out[router.id] = ids
+    }
+    return out
+  }
+
   async getViewerDetail(routerId: string): Promise<RouterViewerDetail | null> {
     await this.readyPromise
     const router = await this.store.getRouter(routerId)
