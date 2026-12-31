@@ -60,6 +60,7 @@ import {
   type AgentQueuedPromptItem,
   type AgentSessionActionsState,
   type AgentSessionDetail,
+  type AgentSessionMessage,
   type AgentSessionMeta,
   type AgentSessionsUpdatedEvent,
   type AgentSettingsTab,
@@ -105,6 +106,15 @@ import {
   type PendingUserMessage,
   type StreamingDraft,
 } from './ConversationStream'
+import {
+  MAX_CACHED_SESSION_DETAILS,
+  MAX_KEEP_ALIVE_SESSIONS,
+  isSessionDetailEquivalent,
+  removeFromKeepAliveSessionPool,
+  touchKeepAliveSessionPool,
+  type KeepAliveSessionPool,
+  type SessionScrollSnapshot,
+} from './conversation-scroll'
 import { ContextWindowMeter } from './ContextWindowMeter'
 import { SessionSwitcherModal } from './SessionSwitcherModal'
 import { LongTermMemoryModal } from './LongTermMemoryModal'
@@ -194,6 +204,7 @@ export interface AgentPanelProps {
 export const COMPOSER_MIN_HEIGHT_PX = 64
 export const COMPOSER_MAX_HEIGHT_PX = 200
 const DRAFT_NEW_KEY = '__new__'
+const EMPTY_MESSAGES: readonly AgentSessionMessage[] = []
 const LAST_COMPOSER_SELECTION_STORAGE_KEY = 'sa.agent.lastComposerSelection'
 
 function readStoredComposerSelection(): LastComposerSelection | null {
@@ -787,6 +798,48 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const composerBoxRef = useRef<HTMLDivElement>(null)
   const scrollEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const scrollSnapshotsRef = useRef<Map<string, SessionScrollSnapshot>>(new Map())
+  const sessionDetailCacheRef = useRef<Map<string, AgentSessionDetail>>(new Map())
+  const [keepAlivePool, setKeepAlivePool] = useState<KeepAliveSessionPool>(() =>
+    activeSessionId
+      ? { mountedIds: [activeSessionId], lruOrder: [activeSessionId] }
+      : { mountedIds: [], lruOrder: [] }
+  )
+
+  const cacheSessionDetail = useCallback((detail: AgentSessionDetail | null | undefined) => {
+    if (!detail?.id) return
+    const cache = sessionDetailCacheRef.current
+    if (cache.has(detail.id)) cache.delete(detail.id)
+    cache.set(detail.id, detail)
+    while (cache.size > MAX_CACHED_SESSION_DETAILS) {
+      const oldest = cache.keys().next().value
+      if (oldest === undefined) break
+      cache.delete(oldest)
+    }
+  }, [])
+
+  const touchKeepAlive = useCallback((sessionId: string | null | undefined) => {
+    if (!sessionId) return
+    setKeepAlivePool((prev) =>
+      touchKeepAliveSessionPool(prev, sessionId, MAX_KEEP_ALIVE_SESSIONS)
+    )
+  }, [])
+
+  const evictSessionsFromCache = useCallback((ids: Iterable<string>) => {
+    const idSet = new Set(ids)
+    if (idSet.size === 0) return
+    for (const sid of idSet) {
+      sessionDetailCacheRef.current.delete(sid)
+      scrollSnapshotsRef.current.delete(sid)
+    }
+    setKeepAlivePool((prev) => removeFromKeepAliveSessionPool(prev, idSet))
+  }, [])
+
+  useEffect(() => {
+    if (!activeSession?.id) return
+    cacheSessionDetail(activeSession)
+    touchKeepAlive(activeSession.id)
+  }, [activeSession, cacheSessionDetail, touchKeepAlive])
 
   activeSessionIdRef.current = activeSessionId
   activeSessionRef.current = activeSession
@@ -1131,7 +1184,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, [rpc, loadingQuotas])
 
   const loadSession = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, opts?: { switchedFromCache?: boolean }) => {
       const seq = ++loadSessionSeqRef.current
       const runStartSeqBefore = runStartSeqRef.current
       const [detail, snap, queue] = await Promise.all([
@@ -1146,11 +1199,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (seq !== loadSessionSeqRef.current) return
       if (detail) {
         const isSameSession = detail.id === activeSessionIdRef.current
-        const preserveUserSelection = isSameSession && userChangedTargetForSessionRef.current
+        const didSwitch = !isSameSession || Boolean(opts?.switchedFromCache)
+        const preserveUserSelection = !didSwitch && userChangedTargetForSessionRef.current
         if (!isSameSession) {
           userChangedTargetForSessionRef.current = false
           switchDraftForSession(detail.id)
           setPendingUserMessage(null)
+          setErrorBanner(null)
         }
         setActiveSessionId(detail.id)
         activeSessionIdRef.current = detail.id
@@ -1158,8 +1213,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           active &&
           !exiting &&
           Boolean(detail.unread) &&
-          (!isSameSession || typeof document === 'undefined' || document.hasFocus())
-        setActiveSession(canClearUnread ? { ...detail, unread: undefined } : detail)
+          (didSwitch || typeof document === 'undefined' || document.hasFocus())
+        const nextDetail = canClearUnread ? { ...detail, unread: undefined } : detail
+        cacheSessionDetail(nextDetail)
+        touchKeepAlive(detail.id)
+        if (!(isSameSession && isSessionDetailEquivalent(activeSessionRef.current, nextDetail))) {
+          setActiveSession(nextDetail)
+        }
         if (detail.groupId && !detail.tabArchived) {
           activeTabByGroupRef.current.set(detail.groupId, detail.id)
         }
@@ -3224,20 +3284,39 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleSelectSession = useCallback(
     (id: string, opts?: { focusComposer?: boolean }) => {
+      if (id === activeSessionIdRef.current && activeSessionRef.current?.id === id) {
+        if (opts?.focusComposer) {
+          requestAnimationFrame(() => textareaRef.current?.focus())
+        }
+        return
+      }
       const picked = sessionsRef.current.find((s) => s.id === id)
       if (picked?.sessionKind !== 'router') {
         userOverrodeSearchRoleRef.current = true
       }
-      flushDraftImmediate(null)
-      setPendingUserMessage(null)
-      setQueuedMessages([])
-      setErrorBanner(null)
-      void loadSession(id)
+      const cached = sessionDetailCacheRef.current.get(id)
+      if (cached) {
+        userChangedTargetForSessionRef.current = false
+        switchDraftForSession(id)
+        setPendingUserMessage(null)
+        setQueuedMessages([])
+        setErrorBanner(null)
+        flushDraftImmediate(null)
+        activeSessionIdRef.current = id
+        activeSessionRef.current = cached
+        cacheSessionDetail(cached)
+        setActiveSessionId(id)
+        setActiveSession(cached)
+        touchKeepAlive(id)
+        void loadSession(id, { switchedFromCache: true })
+      } else {
+        void loadSession(id)
+      }
       if (opts?.focusComposer) {
         requestAnimationFrame(() => textareaRef.current?.focus())
       }
     },
-    [loadSession, flushDraftImmediate]
+    [loadSession, switchDraftForSession, flushDraftImmediate, cacheSessionDetail, touchKeepAlive]
   )
 
   const cancelSessionSwitcher = useCallback(() => {
@@ -4296,12 +4375,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               const targetMeta = sessionsRef.current.find((s) => s.id === id)
               const targetGroupId = targetMeta?.groupId
               void rpc.invoke('agent.deleteSession', id).then(async () => {
+                const deletedIds: string[] = [id]
                 draftTextBySessionRef.current.delete(id)
                 if (targetGroupId) {
                   for (const s of sessionsRef.current) {
-                    if (s.groupId === targetGroupId) draftTextBySessionRef.current.delete(s.id)
+                    if (s.groupId === targetGroupId) {
+                      draftTextBySessionRef.current.delete(s.id)
+                      deletedIds.push(s.id)
+                    }
                   }
                 }
+                evictSessionsFromCache(deletedIds)
                 const rest = await refreshSessions()
                 const activeDeleted =
                   activeSessionIdRef.current === id ||
@@ -4435,41 +4519,113 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               </div>
             )
           })()}
-          <ConversationStream
-            activeSessionId={activeSessionId}
-            messages={renderedMessages}
-            draft={draft}
-            pendingUserMessage={pendingUserMessage}
-            workspaceCwd={activeWorkspace?.rootPath}
-            starterPrompts={starterPrompts}
-            onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
-            onRetryPrompt={(prompt) => void sendPrompt(prompt)}
-            onCopyText={copyTextToClipboard}
-            getCachedAttachmentUrl={getCachedAttachmentUrl}
-            loadAttachmentUrl={loadAttachmentUrl}
-            onPreviewImage={(img) => setLightboxImage(img)}
-            errorBanner={errorBanner}
-            onDismissError={() => setErrorBanner(null)}
-            onFallbackToBuiltin={() => {
-              handleComposerTargetChange({
-                providerKind: 'llm',
-                providerId: activeProviderId,
-                modelId: activeProviderModel,
-              })
-              setErrorBanner(null)
-            }}
-            scrollEndRef={scrollEndRef}
-            turnActionsByUserMessageId={
-              sessionActionsState?.sessionId === activeSessionId
-                ? sessionActionsState?.turns
-                : undefined
-            }
-            turnActionsDisabled={isBusy}
-            forkingUserMessageId={forkingUserMessageId}
-            rewindingUserMessageId={rewindingUserMessageId}
-            onForkTurn={(msgId) => void handleForkTurn(msgId)}
-            onRegenerateTurn={(msgId) => void handleRegenerateTurn(msgId)}
-          />
+          {keepAlivePool.mountedIds.length === 0 || !activeSessionId ? (
+            <ConversationStream
+              activeSessionId={activeSessionId}
+              messagesSessionId={activeSession?.id ?? null}
+              messages={renderedMessages}
+              draft={draft}
+              pendingUserMessage={pendingUserMessage}
+              workspaceCwd={activeWorkspace?.rootPath}
+              starterPrompts={starterPrompts}
+              onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
+              onRetryPrompt={(prompt) => void sendPrompt(prompt)}
+              onCopyText={copyTextToClipboard}
+              getCachedAttachmentUrl={getCachedAttachmentUrl}
+              loadAttachmentUrl={loadAttachmentUrl}
+              onPreviewImage={(img) => setLightboxImage(img)}
+              errorBanner={errorBanner}
+              onDismissError={() => setErrorBanner(null)}
+              onFallbackToBuiltin={() => {
+                handleComposerTargetChange({
+                  providerKind: 'llm',
+                  providerId: activeProviderId,
+                  modelId: activeProviderModel,
+                })
+                setErrorBanner(null)
+              }}
+              scrollEndRef={scrollEndRef}
+              scrollSnapshotsRef={scrollSnapshotsRef}
+              turnActionsByUserMessageId={
+                sessionActionsState?.sessionId === activeSessionId
+                  ? sessionActionsState?.turns
+                  : undefined
+              }
+              turnActionsDisabled={isBusy}
+              forkingUserMessageId={forkingUserMessageId}
+              rewindingUserMessageId={rewindingUserMessageId}
+              onForkTurn={(msgId) => void handleForkTurn(msgId)}
+              onRegenerateTurn={(msgId) => void handleRegenerateTurn(msgId)}
+            />
+          ) : (
+            <div className="relative flex-1 min-h-0 flex flex-col">
+              {keepAlivePool.mountedIds.map((sid) => {
+                const isPaneActive = sid === activeSessionId
+                const paneSession = isPaneActive
+                  ? activeSession?.id === sid
+                    ? activeSession
+                    : sessionDetailCacheRef.current.get(sid) ?? activeSession
+                  : sessionDetailCacheRef.current.get(sid) ?? null
+                const paneWorkspace = paneSession?.workspaceId
+                  ? workspaces.find((w) => w.id === paneSession.workspaceId) ?? null
+                  : null
+                return (
+                  <div
+                    key={sid}
+                    data-conversation-pane-session={sid}
+                    data-conversation-pane-active={isPaneActive ? 'true' : 'false'}
+                    aria-hidden={!isPaneActive}
+                    inert={!isPaneActive ? true : undefined}
+                    className={
+                      isPaneActive
+                        ? 'flex-1 min-h-0 flex flex-col'
+                        : 'absolute inset-0 flex flex-col pointer-events-none invisible'
+                    }
+                    style={isPaneActive ? undefined : { contentVisibility: 'hidden' }}
+                  >
+                    <ConversationStream
+                      isActive={isPaneActive}
+                      activeSessionId={sid}
+                      messagesSessionId={paneSession?.id ?? sid}
+                      messages={paneSession?.messages ?? EMPTY_MESSAGES}
+                      draft={isPaneActive ? draft : null}
+                      pendingUserMessage={isPaneActive ? pendingUserMessage : null}
+                      workspaceCwd={paneWorkspace?.rootPath}
+                      starterPrompts={starterPrompts}
+                      onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
+                      onRetryPrompt={(prompt) => void sendPrompt(prompt)}
+                      onCopyText={copyTextToClipboard}
+                      getCachedAttachmentUrl={getCachedAttachmentUrl}
+                      loadAttachmentUrl={loadAttachmentUrl}
+                      onPreviewImage={(img) => setLightboxImage(img)}
+                      errorBanner={isPaneActive ? errorBanner : null}
+                      onDismissError={() => setErrorBanner(null)}
+                      onFallbackToBuiltin={() => {
+                        handleComposerTargetChange({
+                          providerKind: 'llm',
+                          providerId: activeProviderId,
+                          modelId: activeProviderModel,
+                        })
+                        setErrorBanner(null)
+                      }}
+                      scrollEndRef={isPaneActive ? scrollEndRef : undefined}
+                      scrollSnapshotsRef={scrollSnapshotsRef}
+                      turnActionsByUserMessageId={
+                        isPaneActive && sessionActionsState?.sessionId === sid
+                          ? sessionActionsState?.turns
+                          : undefined
+                      }
+                      turnActionsDisabled={isPaneActive ? isBusy : true}
+                      forkingUserMessageId={isPaneActive ? forkingUserMessageId : null}
+                      rewindingUserMessageId={isPaneActive ? rewindingUserMessageId : null}
+                      onForkTurn={(msgId) => void handleForkTurn(msgId)}
+                      onRegenerateTurn={(msgId) => void handleRegenerateTurn(msgId)}
+                    />
+                  </div>
+                )
+              })}
+            </div>
+          )}
 
           {/* 内联审批卡片 */}
           {visibleApprovals.length > 0 && (
