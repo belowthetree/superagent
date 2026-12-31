@@ -1,6 +1,6 @@
 # superagent 架构与模块文档
 
-> 本文档面向需要理解代码库结构、模块职责与跨进程协作关系的开发者，**严格以当前源码实现为准**（当前版本：`0.9.2`）。
+> 本文档面向需要理解代码库结构、模块职责与跨进程协作关系的开发者，**严格以当前源码实现为准**（当前版本：`0.9.3`）。
 >
 > - **现状参考（本文档体系）**：`docs/README.md` + [`./modules/`](./modules/) 下的 9 篇模块参考文档。
 > - **专题设计规范与演进记录**：[`./设计方案.md`](./设计方案.md) 及 `./01-*.md` ~ `./18-*.md`（部分编号包含规划态或演进草案，与代码存在差异时以本目录及源码为准）。
@@ -44,7 +44,7 @@ superagent/
 ├── .github/workflows/          # 桌面端三平台 Release 与 Android APK CI 工作流
 ├── electron.vite.config.ts     # Electron 三端与隔离 Tier 2 Worker 构建配置
 ├── build.bat / build-apk.bat   # Windows 便捷构建入口
-└── package.json                # 根脚本与版本声明（当前 0.9.2）
+└── package.json                # 根脚本与版本声明（当前 0.9.3）
 ```
 
 ### Workspace 包职责速览
