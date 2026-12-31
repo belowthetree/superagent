@@ -1,7 +1,16 @@
+import fsp from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { AgentSessionDetail, AgentSessionMessage } from '@superagent/shared'
+import {
+  AgentSessionStore,
+  buildSessionViewCursor,
+  projectSessionDetailForUi,
+  sessionViewCursorsMatch,
+} from '../packages/builtin-plugins/src/plugin-agent/session-store'
 import {
   CONVERSATION_BOTTOM_THRESHOLD_PX,
   INITIAL_VISIBLE_ENTRIES,
@@ -358,5 +367,131 @@ describe('ConversationStream SSR scroll stability attributes', () => {
     expect(html).toContain('data-conversation-load-earlier="true"')
     expect(html).toContain('剩余 9 条')
     expect((html.match(/data-conversation-entry-id="/g) ?? []).length).toBe(INITIAL_VISIBLE_ENTRIES)
+  })
+
+  it('projects slim session views, returns unchanged cursor fast-path, hydrates deferred tool details, and exposes read-only session access', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-session-view-'))
+    try {
+      const store = new AgentSessionStore(tmpDir)
+      const created = await store.createSession({ title: 'Big Tool Session' })
+      const bigOutput = 'X'.repeat(5000)
+      const heavyCall = {
+        id: 'tc-heavy',
+        name: 'shell_exec',
+        source: 'builtin' as const,
+        risk: 'read' as const,
+        kind: 'execute' as const,
+        args: { command: 'echo hello', extra: 'Y'.repeat(3000) },
+        status: 'ok' as const,
+        result: bigOutput,
+        detail: { type: 'shell' as const, command: 'echo hello', output: bigOutput },
+        durationMs: 42,
+      }
+      const lightCall = {
+        id: 'tc-light',
+        name: 'get_time',
+        source: 'builtin' as const,
+        risk: 'read' as const,
+        kind: 'other' as const,
+        args: {},
+        status: 'ok' as const,
+        result: '12:00',
+        durationMs: 5,
+      }
+      await store.appendMessage(created.id, { role: 'user', content: 'Run tools' })
+      await store.appendMessage(created.id, {
+        role: 'assistant',
+        content: 'Done',
+        toolCalls: [heavyCall, lightCall],
+        blocks: [
+          { kind: 'tool-call', toolCall: heavyCall },
+          { kind: 'tool-call', toolCall: lightCall },
+          { kind: 'text', id: 'tx-1', text: 'Done' },
+        ],
+      })
+      await store.appendMessage(created.id, {
+        role: 'tool',
+        toolCallId: 'tc-heavy',
+        toolName: 'shell_exec',
+        content: bigOutput,
+      })
+
+      const raw = await store.getSessionReadOnly(created.id)
+      expect(raw).not.toBeNull()
+      // Same internal reference (no structuredClone)
+      expect(await store.getSessionReadOnly(created.id)).toBe(raw)
+
+      const projected = projectSessionDetailForUi(raw!)
+      // role: 'tool' dropped, duplicate msg.toolCalls dropped when blocks exist
+      expect(projected.messages.map((m) => m.role)).toEqual(['user', 'assistant'])
+      const assistant = projected.messages[1]
+      expect(assistant.toolCalls).toBeUndefined()
+      const blk0 = assistant.blocks?.[0]
+      const blk1 = assistant.blocks?.[1]
+      expect(blk0?.kind).toBe('tool-call')
+      if (blk0?.kind === 'tool-call') {
+        expect(blk0.toolCall.detailDeferred).toBe(true)
+        expect(blk0.toolCall.detail).toBeUndefined()
+        expect(blk0.toolCall.result).toBeUndefined()
+        expect(blk0.toolCall.args).toEqual({})
+        expect(blk0.toolCall.kind).toBe('execute')
+        expect(blk0.toolCall.summary).toContain('echo hello')
+      }
+      if (blk1?.kind === 'tool-call') {
+        expect(blk1.toolCall.detailDeferred).toBeUndefined()
+        expect(blk1.toolCall.result).toBe('12:00')
+      }
+
+      // First getSessionView returns slim detail + cursor
+      const firstView = await store.getSessionView(created.id)
+      expect(firstView?.unchanged).toBe(false)
+      expect(firstView?.detail?.messages).toHaveLength(2)
+      expect(sessionViewCursorsMatch(firstView!.cursor, buildSessionViewCursor(raw!))).toBe(true)
+
+      // Matching cursor returns unchanged fast-path with no detail payload
+      const secondView = await store.getSessionView(created.id, { cursor: firstView!.cursor })
+      expect(secondView?.unchanged).toBe(true)
+      expect(secondView?.detail).toBeUndefined()
+
+      // On-demand hydration returns full args/result/detail for that single tool call
+      const hydrated = await store.getToolCallDetail(created.id, 'tc-heavy')
+      expect(hydrated?.id).toBe('tc-heavy')
+      expect(hydrated?.result).toBe(bigOutput)
+      expect(hydrated?.detail?.type).toBe('shell')
+      expect((hydrated?.args as { command?: string })?.command).toBe('echo hello')
+      expect(await store.getToolCallDetail(created.id, 'missing-tc')).toBeNull()
+
+      // SSR renders deferred tool call cleanly with its preserved summary
+      const streamModPath: string = '../packages/builtin-plugins/src/plugin-agent/ConversationStream'
+      const i18nModPath: string = '../packages/builtin-plugins/src/i18n'
+      const [{ ConversationStream }, { I18nProvider }] = await Promise.all([
+        import(streamModPath) as Promise<{ ConversationStream: React.FC<Record<string, unknown>> }>,
+        import(i18nModPath) as Promise<{
+          I18nProvider: React.FC<{ locale: 'zh-CN' | 'en-US'; children?: React.ReactNode }>
+        }>,
+      ])
+      const noop = () => undefined
+      const html = renderToStaticMarkup(
+        React.createElement(
+          I18nProvider,
+          { locale: 'zh-CN' },
+          React.createElement(ConversationStream, {
+            activeSessionId: created.id,
+            messagesSessionId: created.id,
+            messages: firstView!.detail!.messages,
+            initialExpandedIds: [firstView!.detail!.messages[0].id],
+            draft: null,
+            starterPrompts: [],
+            onSelectStarterPrompt: noop,
+            errorBanner: null,
+            onFallbackToBuiltin: noop,
+          })
+        )
+      )
+      expect(html).toContain('echo hello')
+      expect(html).toContain('42ms')
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)
+    }
   })
 })

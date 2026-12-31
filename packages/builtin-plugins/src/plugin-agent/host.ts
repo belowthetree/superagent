@@ -50,7 +50,10 @@ import {
   type AgentSessionMemorySnapshot,
   type AgentSessionMessage,
   type AgentSessionMeta,
+  type AgentSessionViewCursor,
+  type AgentSessionViewResult,
   type AgentSessionsUpdatedEvent,
+  type AgentToolCallDetailPayload,
   type AgentSessionsUpdatedReason,
   type AgentSlashCommand,
   type AgentStatusSummary,
@@ -1268,6 +1271,14 @@ export class AgentService extends Service implements AgentServiceContract {
     )
     gw.expose('agent.listSessions', () => this.listSessions())
     gw.expose('agent.getSession', (sessionId: string) => this.getSession(sessionId))
+    gw.expose(
+      'agent.getSessionView',
+      (sessionId: string, opts?: { cursor?: AgentSessionViewCursor }) =>
+        this.getSessionView(sessionId, opts)
+    )
+    gw.expose('agent.getToolCallDetail', (sessionId: string, toolCallId: string) =>
+      this.getToolCallDetail(sessionId, toolCallId)
+    )
     gw.expose(
       'agent.createSession',
       (opts?: {
@@ -2643,6 +2654,20 @@ export class AgentService extends Service implements AgentServiceContract {
     return this.sessionStore.getSession(sessionId)
   }
 
+  getSessionView(
+    sessionId: string,
+    opts?: { cursor?: AgentSessionViewCursor }
+  ): Promise<AgentSessionViewResult | null> {
+    return this.sessionStore.getSessionView(sessionId, opts)
+  }
+
+  getToolCallDetail(
+    sessionId: string,
+    toolCallId: string
+  ): Promise<AgentToolCallDetailPayload | null> {
+    return this.sessionStore.getToolCallDetail(sessionId, toolCallId)
+  }
+
   getSessionMeta(sessionId: string) {
     return this.sessionStore.getSessionMeta(sessionId)
   }
@@ -3240,7 +3265,7 @@ export class AgentService extends Service implements AgentServiceContract {
     if (!cleanId) {
       return { sessionId: '', runtimeId: '', supportsFork: false, supportsRewind: false, turns: {} }
     }
-    const session = await this.sessionStore.getSession(cleanId).catch(() => null)
+    const session = await this.sessionStore.getSessionReadOnly(cleanId).catch(() => null)
     if (!session || session.sessionKind === 'router' || session.tabArchived) {
       return {
         sessionId: session?.id ?? cleanId,

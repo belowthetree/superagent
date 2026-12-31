@@ -1242,6 +1242,44 @@ export interface AgentToolCallRecord {
   truncated?: boolean
   durationMs?: number
   progressMessages?: string[]
+  detailDeferred?: boolean
+}
+
+export interface AgentSessionViewCursor {
+  updatedAt: number
+  rawMessageCount: number
+  lastRawMessageId: string | null
+  unread: boolean
+  title: string
+  tabLabel?: string
+  groupId?: string
+  groupTitle?: string
+  tabOrder?: number
+  archived?: boolean
+  tabArchived?: boolean
+  pinned: boolean
+  modeId?: string
+  modelId?: string
+  providerKind?: 'llm' | 'acp'
+  providerId?: string
+  reasoningEffort?: string
+  workspaceId?: string
+}
+
+export interface AgentSessionViewResult {
+  unchanged: boolean
+  cursor: AgentSessionViewCursor
+  detail?: AgentSessionDetail
+}
+
+export interface AgentToolCallDetailPayload {
+  id: string
+  args: unknown
+  result?: unknown
+  detail?: AgentToolDetail
+  error?: string
+  truncated?: boolean
+  progressMessages?: string[]
 }
 
 export type AgentMessageBlock =

@@ -62,10 +62,13 @@ import {
   type AgentSessionDetail,
   type AgentSessionMessage,
   type AgentSessionMeta,
+  type AgentSessionViewCursor,
+  type AgentSessionViewResult,
   type AgentSessionsUpdatedEvent,
   type AgentSettingsTab,
   type AgentSlashCommand,
   type AgentStatusSummary,
+  type AgentToolCallDetailPayload,
   type AgentWorkspace,
   type ArchiveAgentTabResult,
   type DeckConfig,
@@ -800,6 +803,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const scrollSnapshotsRef = useRef<Map<string, SessionScrollSnapshot>>(new Map())
   const sessionDetailCacheRef = useRef<Map<string, AgentSessionDetail>>(new Map())
+  const sessionViewCursorByIdRef = useRef<Map<string, AgentSessionViewCursor>>(new Map())
+  const toolCallDetailCacheRef = useRef<Map<string, AgentToolCallDetailPayload>>(new Map())
+  const queuedMessagesRef = useRef<AgentQueuedPromptItem[]>(queuedMessages)
+  queuedMessagesRef.current = queuedMessages
   const [keepAlivePool, setKeepAlivePool] = useState<KeepAliveSessionPool>(() =>
     activeSessionId
       ? { mountedIds: [activeSessionId], lruOrder: [activeSessionId] }
@@ -830,10 +837,50 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (idSet.size === 0) return
     for (const sid of idSet) {
       sessionDetailCacheRef.current.delete(sid)
+      sessionViewCursorByIdRef.current.delete(sid)
       scrollSnapshotsRef.current.delete(sid)
+      const prefix = `${sid}:`
+      for (const k of [...toolCallDetailCacheRef.current.keys()]) {
+        if (k.startsWith(prefix)) toolCallDetailCacheRef.current.delete(k)
+      }
     }
     setKeepAlivePool((prev) => removeFromKeepAliveSessionPool(prev, idSet))
   }, [])
+
+  const loadToolCallDetail = useCallback(
+    async (
+      sessionId: string,
+      toolCallId: string
+    ): Promise<AgentToolCallDetailPayload | null> => {
+      if (!sessionId || !toolCallId) return null
+      const key = `${sessionId}:${toolCallId}`
+      const cache = toolCallDetailCacheRef.current
+      const hit = cache.get(key)
+      if (hit) {
+        cache.delete(key)
+        cache.set(key, hit)
+        return hit
+      }
+      const res = await rpc
+        .invoke<AgentToolCallDetailPayload | null>(
+          'agent.getToolCallDetail',
+          sessionId,
+          toolCallId
+        )
+        .catch(() => null)
+      if (res) {
+        if (cache.has(key)) cache.delete(key)
+        cache.set(key, res)
+        while (cache.size > 128) {
+          const oldest = cache.keys().next().value
+          if (oldest === undefined) break
+          cache.delete(oldest)
+        }
+      }
+      return res
+    },
+    [rpc]
+  )
 
   useEffect(() => {
     if (!activeSession?.id) return
@@ -1187,8 +1234,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     async (sessionId: string, opts?: { switchedFromCache?: boolean }) => {
       const seq = ++loadSessionSeqRef.current
       const runStartSeqBefore = runStartSeqRef.current
-      const [detail, snap, queue] = await Promise.all([
-        rpc.invoke<AgentSessionDetail | null>('agent.getSession', sessionId).catch(() => null),
+      const reqCursor = sessionViewCursorByIdRef.current.get(sessionId)
+      const [viewOrFallback, snap, queue] = await Promise.all([
+        rpc
+          .invoke<AgentSessionViewResult | null>(
+            'agent.getSessionView',
+            sessionId,
+            reqCursor ? { cursor: reqCursor } : undefined
+          )
+          .catch(() => undefined),
         rpc
           .invoke<AgentActiveRunSnapshot | null>('agent.getActiveRunSnapshot', sessionId)
           .catch(() => null),
@@ -1197,6 +1251,35 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           .catch(() => []),
       ])
       if (seq !== loadSessionSeqRef.current) return
+      let detail: AgentSessionDetail | null = null
+      let viewUnchanged = false
+      if (viewOrFallback === undefined) {
+        detail = await rpc
+          .invoke<AgentSessionDetail | null>('agent.getSession', sessionId)
+          .catch(() => null)
+        if (seq !== loadSessionSeqRef.current) return
+      } else if (viewOrFallback === null) {
+        detail = null
+      } else if (viewOrFallback.unchanged) {
+        const cached = sessionDetailCacheRef.current.get(sessionId)
+        if (cached) {
+          detail = cached
+          viewUnchanged = true
+          sessionViewCursorByIdRef.current.set(sessionId, viewOrFallback.cursor)
+        } else {
+          const refetched = await rpc
+            .invoke<AgentSessionViewResult | null>('agent.getSessionView', sessionId)
+            .catch(() => null)
+          if (seq !== loadSessionSeqRef.current) return
+          if (refetched && refetched.detail) {
+            detail = refetched.detail
+            sessionViewCursorByIdRef.current.set(detail.id, refetched.cursor)
+          }
+        }
+      } else if (viewOrFallback.detail) {
+        detail = viewOrFallback.detail
+        sessionViewCursorByIdRef.current.set(detail.id, viewOrFallback.cursor)
+      }
       if (detail) {
         const isSameSession = detail.id === activeSessionIdRef.current
         const didSwitch = !isSameSession || Boolean(opts?.switchedFromCache)
@@ -1215,9 +1298,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           Boolean(detail.unread) &&
           (didSwitch || typeof document === 'undefined' || document.hasFocus())
         const nextDetail = canClearUnread ? { ...detail, unread: undefined } : detail
+        if (canClearUnread) {
+          const prevCur = sessionViewCursorByIdRef.current.get(detail.id)
+          if (prevCur) {
+            sessionViewCursorByIdRef.current.set(detail.id, { ...prevCur, unread: false })
+          }
+        }
         cacheSessionDetail(nextDetail)
         touchKeepAlive(detail.id)
-        if (!(isSameSession && isSessionDetailEquivalent(activeSessionRef.current, nextDetail))) {
+        if (
+          !(
+            isSameSession &&
+            (viewUnchanged || isSessionDetailEquivalent(activeSessionRef.current, nextDetail))
+          )
+        ) {
           setActiveSession(nextDetail)
         }
         if (detail.groupId && !detail.tabArchived) {
@@ -1229,7 +1323,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             prev.map((s) => (s.id === detail.id ? { ...s, unread: undefined } : s))
           )
         }
-        setQueuedMessages(Array.isArray(queue) ? queue : [])
+        const nextQueue = Array.isArray(queue) ? queue : []
+        if (nextQueue.length > 0 || queuedMessagesRef.current.length > 0) {
+          setQueuedMessages(nextQueue)
+        }
         if (snap) {
           const curDraft = pendingDraftRef.current
           const nextBlocks =
@@ -4231,6 +4328,45 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, [searchAgentBinding?.routerId, routers])
   primarySearchRouterSessionIdRef.current = primarySearchRouterSessionId
 
+  const handleStreamSelectStarterPrompt = useCallback(
+    (sample: string) => {
+      void sendPrompt(sample)
+    },
+    [sendPrompt]
+  )
+  const handleStreamRetryPrompt = useCallback(
+    (prompt: string) => {
+      void sendPrompt(prompt)
+    },
+    [sendPrompt]
+  )
+  const handleStreamPreviewImage = useCallback((img: ConversationImagePreviewItem) => {
+    setLightboxImage(img)
+  }, [])
+  const handleStreamDismissError = useCallback(() => {
+    setErrorBanner(null)
+  }, [])
+  const handleStreamFallbackToBuiltin = useCallback(() => {
+    handleComposerTargetChange({
+      providerKind: 'llm',
+      providerId: activeProviderIdRef.current,
+      modelId: activeProviderModelRef.current,
+    })
+    setErrorBanner(null)
+  }, [handleComposerTargetChange])
+  const handleStreamForkTurn = useCallback(
+    (msgId: string) => {
+      void handleForkTurn(msgId)
+    },
+    [handleForkTurn]
+  )
+  const handleStreamRegenerateTurn = useCallback(
+    (msgId: string) => {
+      void handleRegenerateTurn(msgId)
+    },
+    [handleRegenerateTurn]
+  )
+
   const panelBody = (
     <>
       {/* 顶栏 */}
@@ -4528,22 +4664,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               pendingUserMessage={pendingUserMessage}
               workspaceCwd={activeWorkspace?.rootPath}
               starterPrompts={starterPrompts}
-              onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
-              onRetryPrompt={(prompt) => void sendPrompt(prompt)}
+              onSelectStarterPrompt={handleStreamSelectStarterPrompt}
+              onRetryPrompt={handleStreamRetryPrompt}
               onCopyText={copyTextToClipboard}
               getCachedAttachmentUrl={getCachedAttachmentUrl}
               loadAttachmentUrl={loadAttachmentUrl}
-              onPreviewImage={(img) => setLightboxImage(img)}
+              loadToolCallDetail={loadToolCallDetail}
+              onPreviewImage={handleStreamPreviewImage}
               errorBanner={errorBanner}
-              onDismissError={() => setErrorBanner(null)}
-              onFallbackToBuiltin={() => {
-                handleComposerTargetChange({
-                  providerKind: 'llm',
-                  providerId: activeProviderId,
-                  modelId: activeProviderModel,
-                })
-                setErrorBanner(null)
-              }}
+              onDismissError={handleStreamDismissError}
+              onFallbackToBuiltin={handleStreamFallbackToBuiltin}
               scrollEndRef={scrollEndRef}
               scrollSnapshotsRef={scrollSnapshotsRef}
               turnActionsByUserMessageId={
@@ -4554,11 +4684,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               turnActionsDisabled={isBusy}
               forkingUserMessageId={forkingUserMessageId}
               rewindingUserMessageId={rewindingUserMessageId}
-              onForkTurn={(msgId) => void handleForkTurn(msgId)}
-              onRegenerateTurn={(msgId) => void handleRegenerateTurn(msgId)}
+              onForkTurn={handleStreamForkTurn}
+              onRegenerateTurn={handleStreamRegenerateTurn}
             />
           ) : (
-            <div className="relative flex-1 min-h-0 flex flex-col">
+            <div className="relative flex-1 min-h-0 overflow-hidden">
               {keepAlivePool.mountedIds.map((sid) => {
                 const isPaneActive = sid === activeSessionId
                 const paneSession = isPaneActive
@@ -4578,10 +4708,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     inert={!isPaneActive ? true : undefined}
                     className={
                       isPaneActive
-                        ? 'flex-1 min-h-0 flex flex-col'
-                        : 'absolute inset-0 flex flex-col pointer-events-none invisible'
+                        ? 'absolute inset-0 flex flex-col z-10 visible pointer-events-auto'
+                        : 'absolute inset-0 flex flex-col z-0 invisible pointer-events-none'
                     }
-                    style={isPaneActive ? undefined : { contentVisibility: 'hidden' }}
                   >
                     <ConversationStream
                       isActive={isPaneActive}
@@ -4592,22 +4721,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       pendingUserMessage={isPaneActive ? pendingUserMessage : null}
                       workspaceCwd={paneWorkspace?.rootPath}
                       starterPrompts={starterPrompts}
-                      onSelectStarterPrompt={(sample) => void sendPrompt(sample)}
-                      onRetryPrompt={(prompt) => void sendPrompt(prompt)}
+                      onSelectStarterPrompt={handleStreamSelectStarterPrompt}
+                      onRetryPrompt={handleStreamRetryPrompt}
                       onCopyText={copyTextToClipboard}
                       getCachedAttachmentUrl={getCachedAttachmentUrl}
                       loadAttachmentUrl={loadAttachmentUrl}
-                      onPreviewImage={(img) => setLightboxImage(img)}
+                      loadToolCallDetail={loadToolCallDetail}
+                      onPreviewImage={handleStreamPreviewImage}
                       errorBanner={isPaneActive ? errorBanner : null}
-                      onDismissError={() => setErrorBanner(null)}
-                      onFallbackToBuiltin={() => {
-                        handleComposerTargetChange({
-                          providerKind: 'llm',
-                          providerId: activeProviderId,
-                          modelId: activeProviderModel,
-                        })
-                        setErrorBanner(null)
-                      }}
+                      onDismissError={handleStreamDismissError}
+                      onFallbackToBuiltin={handleStreamFallbackToBuiltin}
                       scrollEndRef={isPaneActive ? scrollEndRef : undefined}
                       scrollSnapshotsRef={scrollSnapshotsRef}
                       turnActionsByUserMessageId={
@@ -4618,8 +4741,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       turnActionsDisabled={isPaneActive ? isBusy : true}
                       forkingUserMessageId={isPaneActive ? forkingUserMessageId : null}
                       rewindingUserMessageId={isPaneActive ? rewindingUserMessageId : null}
-                      onForkTurn={(msgId) => void handleForkTurn(msgId)}
-                      onRegenerateTurn={(msgId) => void handleRegenerateTurn(msgId)}
+                      onForkTurn={handleStreamForkTurn}
+                      onRegenerateTurn={handleStreamRegenerateTurn}
                     />
                   </div>
                 )

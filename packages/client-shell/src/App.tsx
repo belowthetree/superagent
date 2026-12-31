@@ -1936,6 +1936,14 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   )
 
   const enterDir = deckState.pagerSide === 'left' ? 'l' : 'r'
+  const handleSwitchToDeck = useCallback(
+    () => void rpc.invoke('wm.deckNavigate', enterDir, myDisplayId),
+    [rpc, enterDir, myDisplayId]
+  )
+  const handleFocusHome = useCallback(
+    () => void rpc.invoke('wm.deckFocusHome', myDisplayId),
+    [rpc, myDisplayId]
+  )
 
   return (
     <LazyChunkErrorBoundary>
@@ -1946,8 +1954,8 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           deckState={deckState}
           initialContext={context}
           reducedMotion={reducedMotion}
-          onSwitchToDeck={() => void rpc.invoke('wm.deckNavigate', enterDir, myDisplayId)}
-          onFocusHome={() => void rpc.invoke('wm.deckFocusHome', myDisplayId)}
+          onSwitchToDeck={handleSwitchToDeck}
+          onFocusHome={handleFocusHome}
           renderPluginDetailSlot={renderPluginDetailSlot}
         />
       </Suspense>

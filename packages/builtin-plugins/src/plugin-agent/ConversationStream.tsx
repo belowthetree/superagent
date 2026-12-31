@@ -29,6 +29,7 @@ import {
   type AgentMessageBlock,
   type AgentSessionAttachment,
   type AgentSessionMessage,
+  type AgentToolCallDetailPayload,
   type AgentToolCallRecord,
   type AgentTurnActionsAvailability,
   type ToolCallKind,
@@ -137,6 +138,10 @@ export interface ConversationStreamProps {
   onCopyText?: (text: string) => Promise<void> | void
   getCachedAttachmentUrl?: (sessionId: string, attachmentId: string) => string | undefined
   loadAttachmentUrl?: (sessionId: string, attachmentId: string) => Promise<string | null>
+  loadToolCallDetail?: (
+    sessionId: string,
+    toolCallId: string
+  ) => Promise<AgentToolCallDetailPayload | null>
   onPreviewImage?: (img: ConversationImagePreviewItem) => void
   errorBanner: ConversationErrorBanner | null
   onDismissError?: () => void
@@ -668,14 +673,73 @@ type ToggleItemFn = (input: {
 
 const ToolCallRow: React.FC<{
   call: AgentToolCallRecord
+  sessionId?: string | null
   cwd?: string
   standalone: boolean
   expanded: boolean
   onToggle: ToggleItemFn
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ call, cwd, standalone, expanded, onToggle, onCopyText }) => {
+  loadToolCallDetail?: (
+    sessionId: string,
+    toolCallId: string
+  ) => Promise<AgentToolCallDetailPayload | null>
+}> = ({
+  call,
+  sessionId,
+  cwd,
+  standalone,
+  expanded,
+  onToggle,
+  onCopyText,
+  loadToolCallDetail,
+}) => {
   const { l } = useI18n()
-  const display = useMemo(() => formatToolCallDisplay(call, cwd), [call, cwd])
+  const [hydratedDetail, setHydratedDetail] = useState<AgentToolCallDetailPayload | null>(null)
+  const [loadingDetail, setLoadingDetail] = useState(false)
+  useEffect(() => {
+    setHydratedDetail(null)
+    setLoadingDetail(false)
+  }, [call.id, sessionId])
+  useEffect(() => {
+    if (!expanded || !call.detailDeferred || hydratedDetail || !sessionId || !loadToolCallDetail) {
+      return
+    }
+    let cancelled = false
+    setLoadingDetail(true)
+    void loadToolCallDetail(sessionId, call.id)
+      .then((res) => {
+        if (cancelled) return
+        if (res) setHydratedDetail(res)
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [expanded, call.detailDeferred, call.id, hydratedDetail, sessionId, loadToolCallDetail])
+  const resolvedCall = useMemo<AgentToolCallRecord>(
+    () =>
+      hydratedDetail
+        ? {
+            ...call,
+            args: hydratedDetail.args,
+            ...(hydratedDetail.result !== undefined ? { result: hydratedDetail.result } : {}),
+            ...(hydratedDetail.detail !== undefined ? { detail: hydratedDetail.detail } : {}),
+            ...(hydratedDetail.error !== undefined ? { error: hydratedDetail.error } : {}),
+            ...(hydratedDetail.truncated !== undefined
+              ? { truncated: hydratedDetail.truncated }
+              : {}),
+            ...(hydratedDetail.progressMessages !== undefined
+              ? { progressMessages: hydratedDetail.progressMessages }
+              : {}),
+            detailDeferred: false,
+          }
+        : call,
+    [call, hydratedDetail]
+  )
+  const display = useMemo(() => formatToolCallDisplay(resolvedCall, cwd), [resolvedCall, cwd])
   const isRunning = call.status === 'running' || call.status === 'pending'
   const isError = call.status === 'error' || call.status === 'denied' || call.status === 'cancelled'
   const iconColor = isError
@@ -712,7 +776,17 @@ const ToolCallRow: React.FC<{
       isError={isError}
       onToggle={() => onToggle({ itemId: call.id, standalone, defaultExpanded: false })}
     >
-      <ToolCallDetailsView call={call} cwd={cwd} borderless onCopyText={onCopyText} />
+      {call.detailDeferred && !hydratedDetail && loadingDetail ? (
+        <div
+          className="px-2.5 py-2 flex items-center gap-1.5 text-[length:var(--desk-fs-xs)]"
+          style={{ color: 'var(--desk-text-secondary)' }}
+        >
+          <Loader2 size={11} className="animate-spin shrink-0" />
+          <span>{l('加载工具详情…', 'Loading tool details…')}</span>
+        </div>
+      ) : (
+        <ToolCallDetailsView call={resolvedCall} cwd={cwd} borderless onCopyText={onCopyText} />
+      )}
     </ExpandableBadge>
   )
 }
@@ -838,12 +912,17 @@ const renderTimelineBlock = (
   block: AgentMessageBlock,
   cwd: string | undefined,
   opts: {
+    sessionId?: string | null
     expansion: ConversationExpansionState
     onToggleItem: ToggleItemFn
     standalone: boolean
     activeThought?: boolean
     streamingText?: boolean
     onCopyText?: (text: string) => Promise<void> | void
+    loadToolCallDetail?: (
+      sessionId: string,
+      toolCallId: string
+    ) => Promise<AgentToolCallDetailPayload | null>
   }
 ) => {
   if (block.kind === 'thought') {
@@ -867,11 +946,13 @@ const renderTimelineBlock = (
       <ToolCallRow
         key={block.toolCall.id}
         call={block.toolCall}
+        sessionId={opts.sessionId}
         cwd={cwd}
         standalone={opts.standalone}
         expanded={expanded}
         onToggle={opts.onToggleItem}
         onCopyText={opts.onCopyText}
+        loadToolCallDetail={opts.loadToolCallDetail}
       />
     )
   }
@@ -895,6 +976,7 @@ const renderTimelineBlock = (
 
 const ToolCallRunRow: React.FC<{
   run: Extract<TimelineRenderItem, { kind: 'work-run' }>
+  sessionId?: string | null
   cwd?: string
   isLive: boolean
   lastLiveBlockIndex: number
@@ -902,8 +984,13 @@ const ToolCallRunRow: React.FC<{
   onToggleItem: ToggleItemFn
   onToggleGroup: (groupId: string) => void
   onCopyText?: (text: string) => Promise<void> | void
+  loadToolCallDetail?: (
+    sessionId: string,
+    toolCallId: string
+  ) => Promise<AgentToolCallDetailPayload | null>
 }> = ({
   run,
+  sessionId,
   cwd,
   isLive,
   lastLiveBlockIndex,
@@ -911,6 +998,7 @@ const ToolCallRunRow: React.FC<{
   onToggleItem,
   onToggleGroup,
   onCopyText,
+  loadToolCallDetail,
 }) => {
   const { isZh } = useI18n()
   const summary = useMemo(
@@ -922,11 +1010,13 @@ const ToolCallRunRow: React.FC<{
     const blk = run.blocks[0]
     const idx = run.indices[0]
     return renderTimelineBlock(blk, cwd, {
+      sessionId,
       expansion,
       onToggleItem,
       standalone: true,
       activeThought: isLive && blk.kind === 'thought' && idx === lastLiveBlockIndex,
       onCopyText,
+      loadToolCallDetail,
     })
   }
 
@@ -963,11 +1053,13 @@ const ToolCallRunRow: React.FC<{
         {run.blocks.map((blk, i) => {
           const origIdx = run.indices[i]
           return renderTimelineBlock(blk, cwd, {
+            sessionId,
             expansion,
             onToggleItem,
             standalone: false,
             activeThought: isLive && blk.kind === 'thought' && origIdx === lastLiveBlockIndex,
             onCopyText,
+            loadToolCallDetail,
           })
         })}
       </WorkBlocksScroller>
@@ -979,12 +1071,17 @@ const renderGroupedTimelineItems = (
   items: readonly TimelineRenderItem[],
   cwd: string | undefined,
   opts: {
+    sessionId?: string | null
     isLive: boolean
     lastLiveBlockIndex: number
     expansion: ConversationExpansionState
     onToggleItem: ToggleItemFn
     onToggleGroup: (groupId: string) => void
     onCopyText?: (text: string) => Promise<void> | void
+    loadToolCallDetail?: (
+      sessionId: string,
+      toolCallId: string
+    ) => Promise<AgentToolCallDetailPayload | null>
   }
 ) =>
   items.map((item) => {
@@ -993,6 +1090,7 @@ const renderGroupedTimelineItems = (
         <ToolCallRunRow
           key={item.id}
           run={item}
+          sessionId={opts.sessionId}
           cwd={cwd}
           isLive={opts.isLive}
           lastLiveBlockIndex={opts.lastLiveBlockIndex}
@@ -1000,15 +1098,18 @@ const renderGroupedTimelineItems = (
           onToggleItem={opts.onToggleItem}
           onToggleGroup={opts.onToggleGroup}
           onCopyText={opts.onCopyText}
+          loadToolCallDetail={opts.loadToolCallDetail}
         />
       )
     }
     return renderTimelineBlock(item.block, cwd, {
+      sessionId: opts.sessionId,
       expansion: opts.expansion,
       onToggleItem: opts.onToggleItem,
       standalone: false,
       streamingText: opts.isLive && item.index === opts.lastLiveBlockIndex,
       onCopyText: opts.onCopyText,
+      loadToolCallDetail: opts.loadToolCallDetail,
     })
   })
 
@@ -1023,6 +1124,10 @@ const TurnViewInner: React.FC<{
   onCopyText?: (text: string) => Promise<void> | void
   getCachedAttachmentUrl?: (sessionId: string, attachmentId: string) => string | undefined
   loadAttachmentUrl?: (sessionId: string, attachmentId: string) => Promise<string | null>
+  loadToolCallDetail?: (
+    sessionId: string,
+    toolCallId: string
+  ) => Promise<AgentToolCallDetailPayload | null>
   onPreviewImage?: (img: ConversationImagePreviewItem) => void
   turnActions?: AgentTurnActionsAvailability
   turnActionsDisabled?: boolean
@@ -1041,6 +1146,7 @@ const TurnViewInner: React.FC<{
   onCopyText,
   getCachedAttachmentUrl,
   loadAttachmentUrl,
+  loadToolCallDetail,
   onPreviewImage,
   turnActions,
   turnActionsDisabled,
@@ -1212,10 +1318,12 @@ const TurnViewInner: React.FC<{
           {/* 工作记录（思考、工具调用、中间输出）始终在最终回复上方 */}
           {hasWork && hasFinal && !foldCompletedTurn && loneThoughtBlock &&
             renderTimelineBlock(loneThoughtBlock, cwd, {
+              sessionId: activeSessionId,
               expansion,
               onToggleItem,
               standalone: true,
               onCopyText,
+              loadToolCallDetail,
             })}
 
           {hasWork && hasFinal && foldCompletedTurn && workSummary && (
@@ -1233,10 +1341,12 @@ const TurnViewInner: React.FC<{
               <IndentRail>
                 {turn.workBlocks.map((b) =>
                   renderTimelineBlock(b, cwd, {
+                    sessionId: activeSessionId,
                     expansion,
                     onToggleItem,
                     standalone: false,
                     onCopyText,
+                    loadToolCallDetail,
                   })
                 )}
               </IndentRail>
@@ -1246,12 +1356,14 @@ const TurnViewInner: React.FC<{
           {hasWork && !hasFinal && (
             <div className="w-full min-w-0 max-w-full flex flex-col gap-1.5">
               {renderGroupedTimelineItems(unfinalizedWorkItems, cwd, {
+                sessionId: activeSessionId,
                 isLive: false,
                 lastLiveBlockIndex: -1,
                 expansion,
                 onToggleItem,
                 onToggleGroup,
                 onCopyText,
+                loadToolCallDetail,
               })}
             </div>
           )}
@@ -1305,12 +1417,14 @@ const TurnViewInner: React.FC<{
           {trailingItems.length > 0 && (
             <div className="w-full min-w-0 max-w-full flex flex-col gap-1.5">
               {renderGroupedTimelineItems(trailingItems, cwd, {
+                sessionId: activeSessionId,
                 isLive: false,
                 lastLiveBlockIndex: -1,
                 expansion,
                 onToggleItem,
                 onToggleGroup,
                 onCopyText,
+                loadToolCallDetail,
               })}
             </div>
           )}
@@ -1515,6 +1629,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
   onCopyText,
   getCachedAttachmentUrl,
   loadAttachmentUrl,
+  loadToolCallDetail,
   onPreviewImage,
   errorBanner,
   onDismissError,
@@ -1728,8 +1843,10 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
         },
         anchorOffset
       )
-      el.scrollTop = targetScrollTop
-      expectedScrollTopRef.current = el.scrollTop
+      if (Math.abs(el.scrollTop - targetScrollTop) > 1) {
+        el.scrollTop = targetScrollTop
+        expectedScrollTopRef.current = el.scrollTop
+      }
       isAtBottomRef.current = pinnedToBottom
       setShowScrollToBottom(!pinnedToBottom)
     },
@@ -2070,6 +2187,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
                     onCopyText={onCopyText}
                     getCachedAttachmentUrl={getCachedAttachmentUrl}
                     loadAttachmentUrl={loadAttachmentUrl}
+                    loadToolCallDetail={loadToolCallDetail}
                     onPreviewImage={onPreviewImage}
                     turnActions={
                       entry.userMessage

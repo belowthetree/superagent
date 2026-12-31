@@ -28,6 +28,9 @@ import {
   type AgentSessionMemorySnapshot,
   type AgentSessionMessage,
   type AgentSessionMeta,
+  type AgentSessionViewCursor,
+  type AgentSessionViewResult,
+  type AgentToolCallDetailPayload,
   type AgentToolCallRecord,
   type AgentWorkspace,
   type ArchiveAgentTabResult,
@@ -41,6 +44,7 @@ import {
   type RestoreAgentTabResult,
 } from '@superagent/shared'
 import { buildToolCallDetail } from './tool-detail-parser'
+import { formatToolCallDisplay } from './conversation-model'
 
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
 const ATTACHMENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
@@ -629,6 +633,141 @@ function hydrateSessionFromDisk(detail: AgentSessionDetail): AgentSessionDetail 
   return detail
 }
 
+const UI_DEFER_THRESHOLD_BYTES = 2048
+
+function isHeavyToolCall(tc: AgentToolCallRecord): boolean {
+  if (
+    tc.status === 'running' ||
+    tc.status === 'pending' ||
+    tc.status === 'waiting-approval'
+  ) {
+    return false
+  }
+  if (tc.detail !== undefined) return true
+  if (typeof tc.result === 'string' && tc.result.length > UI_DEFER_THRESHOLD_BYTES) return true
+  if (tc.result !== undefined && typeof tc.result !== 'string') return true
+  if (typeof tc.args === 'string') {
+    if (tc.args.length > UI_DEFER_THRESHOLD_BYTES) return true
+  } else if (tc.args !== undefined && tc.args !== null) {
+    try {
+      if (JSON.stringify(tc.args).length > UI_DEFER_THRESHOLD_BYTES) return true
+    } catch {
+      return true
+    }
+  }
+  return false
+}
+
+function slimToolCallForUi(tc: AgentToolCallRecord): AgentToolCallRecord {
+  if (!isHeavyToolCall(tc)) {
+    return { ...tc }
+  }
+  const display = formatToolCallDisplay(tc)
+  const slim: AgentToolCallRecord = {
+    id: tc.id,
+    name: tc.name,
+    source: tc.source,
+    risk: tc.risk,
+    kind: tc.kind ?? display.kind,
+    ...(tc.title !== undefined ? { title: tc.title } : {}),
+    ...(tc.summary !== undefined
+      ? { summary: tc.summary }
+      : display.summary !== undefined
+        ? { summary: display.summary }
+        : {}),
+    ...(tc.locations !== undefined ? { locations: tc.locations } : {}),
+    args: {},
+    status: tc.status,
+    ...(tc.error !== undefined ? { error: tc.error } : {}),
+    ...(tc.truncated !== undefined ? { truncated: tc.truncated } : {}),
+    ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
+    detailDeferred: true,
+  }
+  return slim
+}
+
+export function buildSessionViewCursor(raw: AgentSessionDetail): AgentSessionViewCursor {
+  const lastMsg = raw.messages.length > 0 ? raw.messages[raw.messages.length - 1] : null
+  return {
+    updatedAt: raw.updatedAt,
+    rawMessageCount: raw.messages.length,
+    lastRawMessageId: lastMsg?.id ?? null,
+    unread: Boolean(raw.unread),
+    title: raw.title,
+    ...(raw.tabLabel !== undefined ? { tabLabel: raw.tabLabel } : {}),
+    ...(raw.groupId !== undefined ? { groupId: raw.groupId } : {}),
+    ...(raw.groupTitle !== undefined ? { groupTitle: raw.groupTitle } : {}),
+    ...(raw.tabOrder !== undefined ? { tabOrder: raw.tabOrder } : {}),
+    ...(raw.archived !== undefined ? { archived: raw.archived } : {}),
+    ...(raw.tabArchived !== undefined ? { tabArchived: raw.tabArchived } : {}),
+    pinned: Boolean(raw.pinned),
+    ...(raw.modeId !== undefined ? { modeId: raw.modeId } : {}),
+    ...(raw.modelId !== undefined ? { modelId: raw.modelId } : {}),
+    ...(raw.providerKind !== undefined ? { providerKind: raw.providerKind } : {}),
+    ...(raw.providerId !== undefined ? { providerId: raw.providerId } : {}),
+    ...(raw.reasoningEffort !== undefined ? { reasoningEffort: raw.reasoningEffort } : {}),
+    ...(raw.workspaceId !== undefined ? { workspaceId: raw.workspaceId } : {}),
+  }
+}
+
+export function sessionViewCursorsMatch(
+  a: AgentSessionViewCursor | null | undefined,
+  b: AgentSessionViewCursor | null | undefined
+): boolean {
+  if (!a || !b) return false
+  return (
+    a.updatedAt === b.updatedAt &&
+    a.rawMessageCount === b.rawMessageCount &&
+    a.lastRawMessageId === b.lastRawMessageId &&
+    a.unread === b.unread &&
+    a.title === b.title &&
+    a.tabLabel === b.tabLabel &&
+    a.groupId === b.groupId &&
+    a.groupTitle === b.groupTitle &&
+    a.tabOrder === b.tabOrder &&
+    a.archived === b.archived &&
+    a.tabArchived === b.tabArchived &&
+    a.pinned === b.pinned &&
+    a.modeId === b.modeId &&
+    a.modelId === b.modelId &&
+    a.providerKind === b.providerKind &&
+    a.providerId === b.providerId &&
+    a.reasoningEffort === b.reasoningEffort &&
+    a.workspaceId === b.workspaceId
+  )
+}
+
+export function projectSessionDetailForUi(raw: AgentSessionDetail): AgentSessionDetail {
+  const projectedMessages: AgentSessionMessage[] = []
+  for (const msg of raw.messages) {
+    if (msg.role === 'tool' || msg.role === 'system') continue
+    if (msg.role !== 'assistant' || (!msg.blocks?.length && !msg.toolCalls?.length)) {
+      projectedMessages.push(msg)
+      continue
+    }
+    if (msg.blocks && msg.blocks.length > 0) {
+      const { toolCalls: _dropToolCalls, ...rest } = msg
+      projectedMessages.push({
+        ...rest,
+        blocks: msg.blocks.map((blk) =>
+          blk.kind === 'tool-call' ? { kind: 'tool-call', toolCall: slimToolCallForUi(blk.toolCall) } : blk
+        ),
+      })
+    } else if (msg.toolCalls && msg.toolCalls.length > 0) {
+      projectedMessages.push({
+        ...msg,
+        toolCalls: msg.toolCalls.map(slimToolCallForUi),
+      })
+    } else {
+      projectedMessages.push(msg)
+    }
+  }
+  return {
+    ...raw,
+    messages: projectedMessages,
+  }
+}
+
 export class AgentSessionStore {
   readonly agentDir: string
   readonly attachmentsDir: string
@@ -1114,6 +1253,71 @@ export class AgentSessionStore {
   async getSession(sessionId: string): Promise<AgentSessionDetail | null> {
     const raw = await this.loadSessionRaw(sessionId)
     return raw ? structuredClone(raw) : null
+  }
+
+  async getSessionReadOnly(sessionId: string): Promise<Readonly<AgentSessionDetail> | null> {
+    return this.loadSessionRaw(sessionId)
+  }
+
+  async getSessionView(
+    sessionId: string,
+    opts?: { cursor?: AgentSessionViewCursor }
+  ): Promise<AgentSessionViewResult | null> {
+    const raw = await this.loadSessionRaw(sessionId)
+    if (!raw) return null
+    const cursor = buildSessionViewCursor(raw)
+    if (opts?.cursor && sessionViewCursorsMatch(opts.cursor, cursor)) {
+      return { unchanged: true, cursor }
+    }
+    return {
+      unchanged: false,
+      cursor,
+      detail: projectSessionDetailForUi(raw),
+    }
+  }
+
+  async getToolCallDetail(
+    sessionId: string,
+    toolCallId: string
+  ): Promise<AgentToolCallDetailPayload | null> {
+    if (!toolCallId) return null
+    const raw = await this.loadSessionRaw(sessionId)
+    if (!raw) return null
+    for (let i = raw.messages.length - 1; i >= 0; i -= 1) {
+      const msg = raw.messages[i]
+      if (msg.blocks) {
+        for (const blk of msg.blocks) {
+          if (blk.kind === 'tool-call' && blk.toolCall.id === toolCallId) {
+            const tc = blk.toolCall
+            return structuredClone({
+              id: tc.id,
+              args: tc.args,
+              ...(tc.result !== undefined ? { result: tc.result } : {}),
+              ...(tc.detail !== undefined ? { detail: tc.detail } : {}),
+              ...(tc.error !== undefined ? { error: tc.error } : {}),
+              ...(tc.truncated !== undefined ? { truncated: tc.truncated } : {}),
+              ...(tc.progressMessages !== undefined ? { progressMessages: tc.progressMessages } : {}),
+            })
+          }
+        }
+      }
+      if (msg.toolCalls) {
+        for (const tc of msg.toolCalls) {
+          if (tc.id === toolCallId) {
+            return structuredClone({
+              id: tc.id,
+              args: tc.args,
+              ...(tc.result !== undefined ? { result: tc.result } : {}),
+              ...(tc.detail !== undefined ? { detail: tc.detail } : {}),
+              ...(tc.error !== undefined ? { error: tc.error } : {}),
+              ...(tc.truncated !== undefined ? { truncated: tc.truncated } : {}),
+              ...(tc.progressMessages !== undefined ? { progressMessages: tc.progressMessages } : {}),
+            })
+          }
+        }
+      }
+    }
+    return null
   }
 
   async getSessionTimelineSlice(
