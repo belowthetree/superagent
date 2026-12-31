@@ -230,7 +230,7 @@ flowchart LR
 
 ## 七、专题设计文档索引
 
-既有设计总览：[`./设计方案.md`](./设计方案.md)（按职责拆分为 `01` ~ `18` 共 18 篇专题）。
+既有设计总览：[`./设计方案.md`](./设计方案.md)（按职责拆分为 `01` ~ `19` 共 19 篇专题）。
 
 ### 微内核与插件体系
 - [`01-微内核与配置架构.md`](./01-微内核与配置架构.md) — 双端 Cordis、配置叠加、热重启与看门狗恢复
@@ -245,6 +245,7 @@ flowchart LR
 - [`09-文件浏览器插件.md`](./09-文件浏览器插件.md) — 独立三栏文件浏览器牌堆（`plugin-file-explorer`）
 - [`10-边缘贴边挂载与下拉插件.md`](./10-边缘贴边挂载与下拉插件.md) — `mountMode: 'edge-dock'` 顶部贴边下拉机制
 - [`18-界面视觉统一与扁平化改造方案.md`](./18-界面视觉统一与扁平化改造方案.md) — 扁平化设计语言改造方案（`ThemePresetId` 已于 `shared/scene-schema.ts` 切换为 `flat-light` / `flat-dark`，并保留 `LegacyThemePresetId` 迁移兼容）
+- [`19-Rust原生底座与Windows外壳深度接管方案.md`](./19-Rust原生底座与Windows外壳深度接管方案.md) — Rust 守护进程 + 极薄同进程 N-API 垫片 + 短命 `--shell-context` 隔离（同步镜像、透明穿透任务栏、单重启权守卫、代理托盘、三联快照通知与 `cargo-deny` 门禁，规划态）
 
 ### 智体、多路由、Hook、技能、通知与多页签
 - [`07-智体Agent架构.md`](./07-智体Agent架构.md) — 统一桌面智体、ReAct Tool Calling、记忆与 MCP 桥接

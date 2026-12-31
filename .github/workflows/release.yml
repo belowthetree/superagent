@@ -81,6 +81,35 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Setup Rust toolchain (for sa-native-core.exe)
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+
+      - name: Run Rust native core tests
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path native/Cargo.toml --workspace
+
+      - name: Run Rust clippy lints
+        if: runner.os == 'Windows'
+        run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Check Rust license policy (cargo-deny)
+        if: runner.os == 'Windows'
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: native/Cargo.toml
+          config: native/deny.toml
+          command: check licenses
+
       - name: Setup MinGW-w64 (for sa-key-hook.exe)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2

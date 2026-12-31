@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -21,6 +22,8 @@ import {
   ConfigPatchService,
   DisplayRegistry,
   IpcGatewayService,
+  MockNativeTransport,
+  NamedPipeTransport,
   OSBridgeService,
   type ElectronDisplayInput,
   type HostRuntimeDeps,
@@ -472,57 +475,22 @@ describe('OSBridgeService multi-display AppBar state', () => {
 
   async function setupAppBarTest() {
     const dir = await makeTempDir('sa-multi-appbar-')
+    const transport = new MockNativeTransport()
+    await transport.connect()
     const ctx = new Context()
     ctx.provide('hostDeps', {
       userdataDir: path.join(dir, 'userdata'),
       repoRoot: dir,
       sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      nativeTransport: transport,
     } satisfies HostRuntimeDeps)
     new IpcGatewayService(ctx)
     const osBridge = new OSBridgeService(ctx)
-
-    const appBarCalls: AppBarCall[] = []
-    const setWindowPosCalls: Array<{ hwnd: bigint; x: number; y: number; w: number; h: number }> = []
-    const stubWin32 = {
-      appBarDataSize: 40,
-      SHAppBarMessage: (msg: number, abd: { hWnd: bigint; rc: AppBarCall['rc']; uEdge: number }) => {
-        appBarCalls.push({
-          msg: Number(msg),
-          hwnd: BigInt(abd.hWnd),
-          rc: { ...abd.rc },
-          uEdge: Number(abd.uEdge),
-        })
-        return 1n
-      },
-      SetWindowPos: (
-        hwnd: bigint,
-        _insertAfter: bigint,
-        x: number,
-        y: number,
-        w: number,
-        h: number
-      ) => {
-        setWindowPosCalls.push({ hwnd: BigInt(hwnd), x, y, w, h })
-        return true
-      },
-      GetWindowRect: () => true,
-    }
-    const cmds: string[] = []
-    ;(osBridge as unknown as { loadWin32: () => typeof stubWin32 }).loadWin32 = () => stubWin32
-    ;(osBridge as unknown as { sendHookCmd: (cmd: string) => boolean }).sendHookCmd = (cmd: string) => {
-      cmds.push(cmd)
-      return true
-    }
-    return { ctx, osBridge, appBarCalls, setWindowPosCalls, cmds }
+    return { ctx, osBridge, transport }
   }
 
-  const ABM_NEW = 0x00
-  const ABM_REMOVE = 0x01
-  const ABM_QUERYPOS = 0x02
-  const ABM_SETPOS = 0x03
-
   it('registers per-display AppBars with exact physical boundsPx for negative coords', async () => {
-    const { ctx, osBridge, appBarCalls, cmds } = await setupAppBarTest()
+    const { ctx, osBridge, transport } = await setupAppBarTest()
     const win1 = makeFakeWindow(111n)
     const win2 = makeFakeWindow(222n)
 
@@ -535,7 +503,7 @@ describe('OSBridgeService multi-display AppBar state', () => {
     )
     const res2 = osBridge.registerTopAppBar(
       win2,
-      // 故意传入错误的 DIP 边界：若按 * 1.5 计算会得到 right=960，而非精确的 0。
+      // Intentionally skewed DIP bounds: exact boundsPx must win.
       { x: -1280, y: 0, w: 1920, h: 1080 },
       1.5,
       40,
@@ -550,29 +518,19 @@ describe('OSBridgeService multi-display AppBar state', () => {
       autoHideChangedByUs: false,
     })
 
-    expect(cmds.filter((c) => c.startsWith('appbar-track '))).toEqual([
-      'appbar-track 111',
-      'appbar-track 222',
+    const regs = transport.fired.filter((f) => f.method === 'appbar.register')
+    expect(regs.map((r) => r.params)).toEqual([
+      { displayId: 'display-1', left: 0, top: 0, right: 3840, bottom: 60 },
+      { displayId: 'display-2', left: -1920, top: 0, right: 0, bottom: 60 },
     ])
-
-    const display2Calls = appBarCalls.filter((c) => c.hwnd === 222n)
-    expect(display2Calls.some((c) => c.msg === ABM_NEW)).toBe(true)
-    expect(display2Calls.some((c) => c.msg === ABM_QUERYPOS)).toBe(true)
-    expect(display2Calls.some((c) => c.msg === ABM_SETPOS)).toBe(true)
-    for (const call of display2Calls) {
-      expect(call.rc.left).toBe(-1920)
-      expect(call.rc.right).toBe(0)
-      expect(call.rc.top).toBe(0)
-      expect(call.uEdge).toBe(1)
-    }
-    const display1Calls = appBarCalls.filter((c) => c.hwnd === 111n)
-    expect(display1Calls.some((c) => c.msg === ABM_SETPOS && c.rc.left === 0 && c.rc.right === 3840)).toBe(true)
+    const raises = transport.fired.filter((f) => f.method === 'wm.raiseTopmost')
+    expect(raises.map((r) => (r.params as { hwnd: string }).hwnd)).toEqual(['111', '222'])
 
     await ctx.fiber.dispose()
   })
 
   it('unregisters a single display AppBar without disturbing other displays', async () => {
-    const { ctx, osBridge, appBarCalls, cmds } = await setupAppBarTest()
+    const { ctx, osBridge, transport } = await setupAppBarTest()
     const win1 = makeFakeWindow(111n)
     const win2 = makeFakeWindow(222n)
     osBridge.registerTopAppBar(win1, { x: 0, y: 0, w: 2560, h: 1440 }, 1.5, 40, {
@@ -587,16 +545,18 @@ describe('OSBridgeService multi-display AppBar state', () => {
     expect(osBridge.unregisterTopAppBar('display-2')).toBe(true)
     expect(osBridge.getRegisteredAppBarCount()).toBe(1)
     expect(osBridge.getActiveWindowsMutations().appBarRegistered).toBe(true)
-    expect(cmds).toContain('appbar-untrack 222')
-    expect(cmds).not.toContain('appbar-clear')
-    expect(appBarCalls.some((c) => c.msg === ABM_REMOVE && c.hwnd === 222n)).toBe(true)
-    expect(appBarCalls.some((c) => c.msg === ABM_REMOVE && c.hwnd === 111n)).toBe(false)
+    expect(
+      transport.fired.some(
+        (f) => f.method === 'appbar.unregister' && (f.params as { displayId: string }).displayId === 'display-2'
+      )
+    ).toBe(true)
+    expect(transport.fired.some((f) => f.method === 'appbar.unregisterAll')).toBe(false)
 
     await ctx.fiber.dispose()
   })
 
-  it('unregisters all AppBars, sends appbar-clear, and clears mutations', async () => {
-    const { ctx, osBridge, appBarCalls, cmds } = await setupAppBarTest()
+  it('unregisters all AppBars and clears mutations', async () => {
+    const { ctx, osBridge, transport } = await setupAppBarTest()
     const win1 = makeFakeWindow(111n)
     const win2 = makeFakeWindow(222n)
     osBridge.registerTopAppBar(win1, { x: 0, y: 0, w: 2560, h: 1440 }, 1.5, 40, {
@@ -615,50 +575,13 @@ describe('OSBridgeService multi-display AppBar state', () => {
       taskbarHiddenByUs: false,
       autoHideChangedByUs: false,
     })
-    expect(cmds).toContain('appbar-clear')
-    expect(appBarCalls.some((c) => c.msg === ABM_REMOVE && c.hwnd === 111n)).toBe(true)
-    expect(appBarCalls.some((c) => c.msg === ABM_REMOVE && c.hwnd === 222n)).toBe(true)
+    expect(transport.fired.some((f) => f.method === 'appbar.unregisterAll')).toBe(true)
 
     await ctx.fiber.dispose()
   })
 
-  it('dispatches own-window SetWindowPos calls via koffi .async with SWP_ASYNCWINDOWPOS', async () => {
-    const { ctx, osBridge } = await setupAppBarTest()
-    const syncCalls: unknown[][] = []
-    const asyncCalls: Array<{ flags: number; hwnd: bigint }> = []
-    const setWindowPosStub = Object.assign(
-      (...args: unknown[]) => {
-        syncCalls.push(args)
-        return true
-      },
-      {
-        async: (
-          hwnd: bigint,
-          _insertAfter: number | bigint,
-          _x: number,
-          _y: number,
-          _w: number,
-          _h: number,
-          flags: number,
-          cb: () => void
-        ) => {
-          asyncCalls.push({ hwnd: BigInt(hwnd), flags })
-          cb()
-        },
-      }
-    )
-    const stubWin32 = {
-      appBarDataSize: 40,
-      SHAppBarMessage: (_msg: number, abd: { rc: { left: number; top: number; right: number; bottom: number } }) => {
-        abd.rc.bottom = abd.rc.top + 40
-        return 1n
-      },
-      SetWindowPos: setWindowPosStub,
-      GetWindowRect: () => false,
-    }
-    ;(osBridge as unknown as { loadWin32ForMutation: () => typeof stubWin32 }).loadWin32ForMutation =
-      () => stubWin32
-
+  it('dispatches own-window positioning calls asynchronously via NativeCoreTransport', async () => {
+    const { ctx, osBridge, transport } = await setupAppBarTest()
     const win = Object.assign(makeFakeWindow(777n), {
       isFullScreen: () => false,
       setFullScreen: () => undefined,
@@ -680,36 +603,57 @@ describe('OSBridgeService multi-display AppBar state', () => {
     osBridge.raiseWindowTopmost(win, { x: 0, y: 0, w: 200, h: 40 })
     osBridge.raiseWindowNonTopmost(win, { x: 0, y: 0, w: 200, h: 40 })
 
-    expect(syncCalls).toEqual([])
-    expect(asyncCalls.length).toBe(5)
-    for (const c of asyncCalls) {
-      expect(c.hwnd).toBe(777n)
-      expect(c.flags & 0x4000).toBe(0x4000)
-    }
+    const wmMethods = transport.fired
+      .filter((f) => f.method.startsWith('wm.'))
+      .map((f) => f.method)
+    expect(wmMethods).toEqual([
+      'wm.raiseTopmost',
+      'wm.enforceBoundsTopmost',
+      'wm.pinToBottom',
+      'wm.raiseTopmost',
+      'wm.raiseNonTopmost',
+    ])
 
     await ctx.fiber.dispose()
   })
 })
 
 describe('OSBridgeService Win32 monitor probes', () => {
-  it('safely lists Win32 monitors and virtual screen bounds on current platform', async () => {
+  it('safely lists Win32 monitors and virtual screen bounds via live read-only sa-native-core.exe', async () => {
     const dir = await makeTempDir('sa-monitor-os-')
+    const nativeCoreExe = path.resolve(__dirname, '..', 'out', 'native', 'sa-native-core.exe')
+    const hasLiveCore = process.platform === 'win32' && fs.existsSync(nativeCoreExe)
+    const transport = hasLiveCore
+      ? new NamedPipeTransport({
+          binaryPath: nativeCoreExe,
+          userdataDir: path.join(dir, 'userdata'),
+          electronPid: process.pid,
+          disableShellTakeover: true,
+          disableHooks: true,
+          autoRestart: false,
+        })
+      : undefined
+    if (transport) await transport.connect()
+
     const ctx = new Context()
     ctx.provide('hostDeps', {
       userdataDir: path.join(dir, 'userdata'),
       repoRoot: dir,
       sharedRuntimeDir: path.join(dir, 'shared-runtime'),
       autoGrantPermissions: true,
+      disableWin32Mutations: true,
+      ...(transport ? { nativeTransport: transport } : {}),
     } satisfies HostRuntimeDeps)
     new IpcGatewayService(ctx)
     const osBridge = new OSBridgeService(ctx)
+    if (transport) await osBridge.syncNativeMirror()
 
     expect(() => osBridge.listWin32Monitors()).not.toThrow()
     const monitors = osBridge.listWin32Monitors()
     expect(Array.isArray(monitors)).toBe(true)
 
     const virtualBounds = osBridge.getVirtualScreenBoundsPx()
-    if (process.platform === 'win32') {
+    if (hasLiveCore) {
       expect(monitors.length).toBeGreaterThan(0)
       const primary = monitors.find((m) => m.isPrimary) ?? monitors[0]
       expect(primary.boundsPx.w).toBeGreaterThan(0)
@@ -725,107 +669,37 @@ describe('OSBridgeService Win32 monitor probes', () => {
       expect(virtualBounds!.y).toBeLessThanOrEqual(primary.boundsPx.y)
     }
 
+    if (transport) await transport.shutdown(1500)
     await ctx.fiber.dispose()
   })
 
-  it('resolves the display of focused external windows including borderless fullscreen apps', async () => {
+  it('resolves the display of focused external windows from NativeReadMirror deltas', async () => {
     const dir = await makeTempDir('sa-focused-display-')
+    const transport = new MockNativeTransport()
+    await transport.connect()
     const ctx = new Context()
     ctx.provide('hostDeps', {
       userdataDir: path.join(dir, 'userdata'),
       repoRoot: dir,
       sharedRuntimeDir: path.join(dir, 'shared-runtime'),
       autoGrantPermissions: true,
+      nativeTransport: transport,
     } satisfies HostRuntimeDeps)
     new IpcGatewayService(ctx)
     const osBridge = new OSBridgeService(ctx)
 
-    osBridge.setDisplaySnapshot([
-      {
-        id: 'display-1',
-        displayKey: 'PRIMARY-1920x1080',
-        isPrimary: true,
-        boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
-        workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
-        boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
-        workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
-        scaleFactor: 1,
-        deviceName: '\\\\.\\DISPLAY1',
-      },
-      {
-        id: 'display-2',
-        displayKey: 'SECONDARY-1920x1080',
-        isPrimary: false,
-        boundsDip: { x: 1920, y: 0, w: 1920, h: 1080 },
-        workAreaDip: { x: 1920, y: 40, w: 1920, h: 1040 },
-        boundsPx: { x: 1920, y: 0, w: 1920, h: 1080 },
-        workAreaPx: { x: 1920, y: 40, w: 1920, h: 1040 },
-        scaleFactor: 1,
-        deviceName: '\\\\.\\DISPLAY2',
-      },
-    ])
-
-    let state = {
-      hwnd: 42n,
-      pid: process.pid + 1,
-      className: 'BorderlessGame',
-      title: 'Fullscreen App',
-      iconic: false,
-      rect: { left: 1920, top: 0, right: 3840, bottom: 1080 },
-    }
-    const writeUtf16 = (str: string, buf: Uint16Array) => {
-      const len = Math.min(str.length, buf.length)
-      for (let i = 0; i < len; i++) buf[i] = str.charCodeAt(i)
-      return len
-    }
-    const stubWin32 = {
-      GetForegroundWindow: () => state.hwnd,
-      IsWindow: () => true,
-      IsWindowVisible: () => true,
-      IsIconic: () => state.iconic,
-      GetWindowThreadProcessId: (_hwnd: bigint, pidPtr: number[]) => {
-        pidPtr[0] = state.pid
-        return 1
-      },
-      GetClassNameW: (_hwnd: bigint, buf: Uint16Array) => writeUtf16(state.className, buf),
-      GetWindowTextW: (_hwnd: bigint, buf: Uint16Array) => writeUtf16(state.title, buf),
-      DwmGetWindowAttributeRect: (
-        _hwnd: bigint,
-        _attr: number,
-        out: { left: number; top: number; right: number; bottom: number }
-      ) => {
-        Object.assign(out, state.rect)
-        return 0
-      },
-      GetWindowRect: (
-        _hwnd: bigint,
-        out: { left: number; top: number; right: number; bottom: number }
-      ) => {
-        Object.assign(out, state.rect)
-        return true
-      },
-      MonitorFromWindow: () => 0n,
-      MonitorFromRect: () => 0n,
-    }
-    ;(osBridge as unknown as { loadWin32: () => typeof stubWin32 }).loadWin32 = () => stubWin32
-
-    // 覆盖 display-2 的无边框全屏窗口（会被 classifyWindow / getFocusedWindowFrame 跳过）
+    transport.emitMockEvent('mirror.delta', {
+      snapshotEpoch: 5,
+      focusedExternalTarget: { hwnd: '42', displayId: 'display-2' },
+    })
     expect(osBridge.getFocusedWindowDisplayId()).toBe('display-2')
 
-    // display-2 上的小对话框窗口
-    state = { ...state, className: '#32770', title: 'Dialog', rect: { left: 2200, top: 200, right: 2260, bottom: 240 } }
-    expect(osBridge.getFocusedWindowDisplayId()).toBe('display-2')
-
-    // 本进程 PID 返回 null（shell 窗口在 bootstrap 中通过 BrowserWindow 解析）
-    state = { ...state, pid: process.pid }
-    expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
-
-    // 被忽略的桌面窗口类返回 null
-    state = { ...state, pid: process.pid + 1, className: 'Progman', title: 'Program Manager' }
-    expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
-
-    // 已最小化窗口返回 null
-    state = { ...state, className: 'BorderlessGame', title: 'Fullscreen App', iconic: true }
+    transport.emitMockEvent('mirror.delta', {
+      snapshotEpoch: 6,
+      focusedExternalTarget: null,
+      focusedWindowFrame: null,
+      windowsSnapshot: [],
+    })
     expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
 
     await ctx.fiber.dispose()

@@ -84,8 +84,13 @@ const METHOD_PERMISSION_MAP: Array<[RegExp, PluginPermission]> = [
   [/^fs\./, 'fs.scoped'],
   [/^clipboard\.read/, 'clipboard.read'],
   [/^clipboard\.write/, 'clipboard.write'],
+  [/^clipboardHistory\./, 'clipboard.history'],
   [/^shell\./, 'shell.open'],
   [/^os\./, 'os.window'],
+  [/^sysNotify\./, 'sys.notify'],
+  [/^media\./, 'sys.media'],
+  [/^audio\./, 'sys.audio'],
+  [/^quickSettings\./, 'sys.quickSettings'],
   [/^llm\./, 'llm.chat'],
   [/^bus\.publish/, 'bus.pub'],
   [/^bus\.subscribe/, 'bus.sub'],
@@ -705,6 +710,62 @@ export class SandboxHostService extends Service {
         return this.ownerCtx.gateway.invokeLocal('os.listWindows', [])
       case 'os.focusWindow':
         return this.ownerCtx.gateway.invokeLocal('os.focusWindow', [String(args[0] ?? '')])
+      case 'sysNotify.list':
+        return this.ownerCtx.gateway.invokeLocal('sysNotify.list', [])
+      case 'sysNotify.activate':
+        return this.ownerCtx.gateway.invokeLocal('sysNotify.activate', [
+          String(args[0] ?? ''),
+          args[1] !== undefined ? String(args[1]) : undefined,
+        ])
+      case 'sysNotify.dismiss':
+        return this.ownerCtx.gateway.invokeLocal('sysNotify.dismiss', [
+          String(args[0] ?? ''),
+          typeof args[1] === 'number' ? args[1] : undefined,
+        ])
+      case 'media.getState':
+        return this.ownerCtx.gateway.invokeLocal('media.getState', [])
+      case 'media.control':
+        return this.ownerCtx.gateway.invokeLocal('media.control', [
+          String(args[0] ?? ''),
+          typeof args[1] === 'number' ? args[1] : undefined,
+        ])
+      case 'audio.getState':
+        return this.ownerCtx.gateway.invokeLocal('audio.getState', [])
+      case 'audio.setMasterVolume':
+        return this.ownerCtx.gateway.invokeLocal('audio.setMasterVolume', [Number(args[0] ?? 0)])
+      case 'audio.setMasterMute':
+        return this.ownerCtx.gateway.invokeLocal('audio.setMasterMute', [Boolean(args[0])])
+      case 'audio.setDefaultDevice':
+        return this.ownerCtx.gateway.invokeLocal('audio.setDefaultDevice', [String(args[0] ?? '')])
+      case 'audio.setAppVolume':
+        return this.ownerCtx.gateway.invokeLocal('audio.setAppVolume', [
+          Number(args[0] ?? 0),
+          typeof args[1] === 'number' ? args[1] : undefined,
+          typeof args[2] === 'boolean' ? args[2] : undefined,
+        ])
+      case 'quickSettings.getState':
+        return this.ownerCtx.gateway.invokeLocal('quickSettings.getState', [])
+      case 'quickSettings.setBrightness':
+        return this.ownerCtx.gateway.invokeLocal('quickSettings.setBrightness', [
+          String(args[0] ?? ''),
+          Number(args[1] ?? 0),
+        ])
+      case 'quickSettings.setPowerMode':
+        return this.ownerCtx.gateway.invokeLocal('quickSettings.setPowerMode', [String(args[0] ?? '')])
+      case 'quickSettings.setAirplaneMode':
+        return this.ownerCtx.gateway.invokeLocal('quickSettings.setAirplaneMode', [Boolean(args[0])])
+      case 'quickSettings.ejectDrive':
+        return this.ownerCtx.gateway.invokeLocal('quickSettings.ejectDrive', [String(args[0] ?? '')])
+      case 'clipboardHistory.list':
+        return this.ownerCtx.gateway.invokeLocal('clipboardHistory.list', [
+          typeof args[0] === 'number' ? args[0] : undefined,
+        ])
+      case 'clipboardHistory.delete':
+        return this.ownerCtx.gateway.invokeLocal('clipboardHistory.delete', [String(args[0] ?? '')])
+      case 'clipboardHistory.clear':
+        return this.ownerCtx.gateway.invokeLocal('clipboardHistory.clear', [])
+      case 'clipboardHistory.ocr':
+        return this.ownerCtx.gateway.invokeLocal('clipboardHistory.ocr', [String(args[0] ?? '')])
       case 'dock.getState':
         return this.ownerCtx.get('edgeDock')?.getState(pluginId) ?? null
       case 'dock.setPinned':

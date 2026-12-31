@@ -638,7 +638,6 @@ describe('Phase 8.3 multi-monitor Win+D show desktop scope', () => {
     } satisfies HostRuntimeDeps)
     new IpcGatewayService(ctx)
     const osBridge = new OSBridgeService(ctx)
-    vi.spyOn(osBridge as unknown as { loadWin32: () => unknown }, 'loadWin32').mockReturnValue(null)
     const windows: OsWindowInfo[] = [
       makeWin('p1', PRIMARY_ID, { isForeground: true }),
       makeWin('p2', PRIMARY_ID),

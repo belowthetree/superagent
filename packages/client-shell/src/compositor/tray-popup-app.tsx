@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AppWindow,
   Battery,
@@ -75,18 +75,22 @@ function renderSystemIcon(item: SystemTrayItem): React.ReactNode {
   return null
 }
 
-function toActionRequest(
+export function toActionRequest(
   item: SystemTrayItem,
   screenX?: number,
   screenY?: number
 ): SystemTrayActionRequest {
   return {
+    id: item.id,
     source: item.source,
     index: item.index,
     name: item.name,
+    ...(item.proxyKey ? { proxyKey: item.proxyKey } : {}),
     ...(item.isSelf ? { isSelf: true } : {}),
-    ...(typeof screenX === 'number' ? { screenX } : {}),
-    ...(typeof screenY === 'number' ? { screenY } : {}),
+    // Never forward CSS/DIP screenX/screenY to Rust proxy items; let tray-proxy use
+    // physically converted `reported_rect` or Win32 `GetCursorPos()` instead.
+    ...(!item.proxyKey && typeof screenX === 'number' ? { screenX } : {}),
+    ...(!item.proxyKey && typeof screenY === 'number' ? { screenY } : {}),
   }
 }
 
@@ -118,8 +122,10 @@ export const TrayPopupView: React.FC<TrayPopupViewProps> = ({
       key={item.id}
       type="button"
       data-tray-item-id={item.id}
+      data-tray-proxy-key={item.proxyKey}
       data-tray-source={item.source}
       data-tray-self={item.isSelf ? 'true' : undefined}
+      data-tray-flashing={item.flashing ? 'true' : undefined}
       onClick={() => onInvoke(item)}
       onContextMenu={(e) => {
         e.preventDefault()
@@ -310,6 +316,31 @@ export const TrayPopupView: React.FC<TrayPopupViewProps> = ({
 export const TrayPopupApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [items, setItems] = useState<SystemTrayItem[]>([])
   const [loading, setLoading] = useState(false)
+  const itemsRef = useRef<SystemTrayItem[]>([])
+  itemsRef.current = items
+  const openRef = useRef(false)
+  const trayUpdateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const reportItemRects = useCallback(() => {
+    const nodes = document.querySelectorAll<HTMLElement>('[data-tray-proxy-key]')
+    if (nodes.length === 0) return
+    const reports: Array<{ id: string; proxyKey: string; rectDip: { x: number; y: number; w: number; h: number } }> = []
+    for (const el of nodes) {
+      const id = el.dataset.trayItemId
+      const proxyKey = el.dataset.trayProxyKey
+      if (!id || !proxyKey) continue
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) continue
+      reports.push({
+        id,
+        proxyKey,
+        rectDip: { x: r.left, y: r.top, w: r.width, h: r.height },
+      })
+    }
+    if (reports.length > 0) {
+      void rpc.invoke('shell.reportTrayPopupItemRects', reports).catch(() => undefined)
+    }
+  }, [rpc])
 
   const refreshItems = useCallback(() => {
     setLoading(true)
@@ -341,9 +372,16 @@ export const TrayPopupApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc
       .invoke<TrayPopupStatePayload>('shell.getTrayPopupState')
       .then((st) => {
-        if (st && Array.isArray(st.items)) setItems(st.items)
+        if (st) {
+          openRef.current = Boolean(st.open)
+          if (Array.isArray(st.items)) setItems(st.items)
+        }
       })
       .catch(() => undefined)
+
+    const onResize = () => reportItemRects()
+    window.addEventListener('resize', onResize)
+    window.addEventListener('scroll', onResize, true)
 
     const unsubs = [
       rpc.on<ThemeTokens>('theme:changed', (t) => {
@@ -353,14 +391,40 @@ export const TrayPopupApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (st) applyAppearanceToDocument(st, { scaleRootRem: false })
       }),
       rpc.on<TrayPopupStatePayload>('tray-popup:state', (st) => {
-        if (st && Array.isArray(st.items)) setItems(st.items)
+        if (st) {
+          openRef.current = Boolean(st.open)
+          if (!st.open && trayUpdateTimerRef.current) {
+            clearTimeout(trayUpdateTimerRef.current)
+            trayUpdateTimerRef.current = null
+          }
+          if (Array.isArray(st.items)) setItems(st.items)
+        }
+      }),
+      rpc.on('os:tray-updated', () => {
+        if (!openRef.current) return
+        if (trayUpdateTimerRef.current) clearTimeout(trayUpdateTimerRef.current)
+        trayUpdateTimerRef.current = setTimeout(() => {
+          trayUpdateTimerRef.current = null
+          if (openRef.current) refreshItems()
+        }, 250)
       }),
       rpc.on('host:rebooted', refreshItems),
     ]
     return () => {
+      if (trayUpdateTimerRef.current) {
+        clearTimeout(trayUpdateTimerRef.current)
+        trayUpdateTimerRef.current = null
+      }
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('scroll', onResize, true)
       for (const u of unsubs) u()
     }
-  }, [rpc, refreshItems])
+  }, [rpc, refreshItems, reportItemRects])
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => reportItemRects())
+    return () => cancelAnimationFrame(raf)
+  }, [items, reportItemRects])
 
   return (
     <TrayPopupView
@@ -368,9 +432,11 @@ export const TrayPopupApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       loading={loading}
       onRefresh={refreshItems}
       onInvoke={(item) => {
+        reportItemRects()
         void rpc.invoke('os.invokeTrayItem', toActionRequest(item))
       }}
       onContextMenu={(item, screenX, screenY) => {
+        reportItemRects()
         void rpc.invoke('os.openTrayItemContextMenu', toActionRequest(item, screenX, screenY))
       }}
     />

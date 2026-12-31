@@ -24,7 +24,7 @@ const PLATFORM_LABELS = {
  * 纯 JS 依赖均已在 `electron-vite build` 中内联进 `out/main`、`out/preload` 与 `out/renderer`，
  * 运行时仅保留真正的原生二进制扩展/子进程包作为外部依赖。
  */
-const EXTERNAL_RUNTIME_DEPS = new Set(['esbuild', 'koffi'])
+const EXTERNAL_RUNTIME_DEPS = new Set(['esbuild'])
 const ASAR_INTEGRITY_BLOCK_SIZE = 4 * 1024 * 1024
 
 function run(command, args, options = {}) {
@@ -177,7 +177,7 @@ async function stageApp(appDir, pkg, version) {
     if (existsSync(src)) await fs.copyFile(src, path.join(appDir, file))
   }
 
-  // 仅保留未被打包进 out/main 的原生/二进制运行时依赖（esbuild、koffi）。
+  // 仅保留未被打包进 out/main 的二进制运行时依赖（esbuild）；原生 Win32 能力由 out/native/sa-native-core.exe 与 sa-inproc-shim.node 承担。
   // 锁定为 pnpm install 实际解析的精确版本，确保构建可复现且体积最小。
   const dependencies = {}
   for (const [name, range] of Object.entries(pkg.dependencies ?? {})) {

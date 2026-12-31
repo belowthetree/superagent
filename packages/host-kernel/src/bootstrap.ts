@@ -34,6 +34,7 @@ import {
   normalizeWindowRules,
   resolveDisplayTopbarMode,
   resolveEffectiveLocale,
+  resolveNativeBackendMode,
   resolveThemePresetForMode,
   type ActiveOverlayTarget,
   type AgentOverlayContext,
@@ -44,6 +45,8 @@ import {
   type DesktopLayerMode,
   type DisplayMetrics,
   type MonitorsConfig,
+  type NativeBackendMode,
+  type NativeCoreTransport,
   type PluginRect,
   type RecoverySnapshot,
   type SecondaryTopbarMode,
@@ -64,17 +67,22 @@ import { createExplorerPreviewRegistry } from './services/explorer-preview'
 import { JitCompilerService, ensureEsbuildBinaryPath } from './services/jit-compiler'
 import { SandboxHostService } from './services/sandbox-host'
 import { OSBridgeService } from './services/os-bridge'
+import {
+  NATIVE_SHUTDOWN_TIMEOUT_MS,
+  NamedPipeTransport,
+} from './services/native-core-transport'
 import { InspectHostService } from './services/inspect-host'
 import { EdgeDockManagerService } from './services/edge-dock-manager'
 import { NotificationCenterService } from './services/notification-center'
+import { NativeSystemServices } from './services/native-system-services'
 import { ParkedWindowManager } from './services/parked-window-manager'
 import { DockActivityTracker, type DockActivityReason } from './services/dock-activity-tracker'
 import { ChatToggleController } from './services/chat-toggle-controller'
 import { OverlayFocusController } from './services/overlay-focus-controller'
 import { TopbarFullscreenController } from './services/topbar-fullscreen-controller'
 import { ExternalEdgeDrawerController } from './services/external-edge-drawer-controller'
-import { computeTrayPopupDimensions } from './services/system-tray-matcher'
-import { WM_USER_APPBAR, WM_WINDOWPOSCHANGING } from './services/os-win32-ffi'
+import { computeTrayPopupDimensions } from './services/os-bridge-helpers'
+import { WM_USER_APPBAR, WM_WINDOWPOSCHANGING } from './services/win32-constants'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
 import type { ParkedPreviousFocus } from './services/window-layout-manager'
 import type { HostRuntimeDeps } from './types'
@@ -119,6 +127,8 @@ const shellPreloadPath = path.join(repoRoot, 'out', 'preload', 'shell-preload.cj
 const sandboxPreloadPath = path.join(repoRoot, 'out', 'preload', 'sandbox-preload.cjs')
 const tier2WorkerPath = resolveUnpackedPath(path.join(repoRoot, 'out', 'worker', 'tier2-worker.js'))
 const nativeHookPath = resolveUnpackedPath(path.join(repoRoot, 'out', 'native', 'sa-key-hook.exe'))
+const nativeCorePath = resolveUnpackedPath(path.join(repoRoot, 'out', 'native', 'sa-native-core.exe'))
+const nativeBackendMode: NativeBackendMode = resolveNativeBackendMode()
 const appIconPath = resolveUnpackedPath(path.join(repoRoot, 'assets', 'chuan-oracle.ico'))
 const trayIconPath = resolveUnpackedPath(path.join(repoRoot, 'assets', 'chuan-oracle-tray.png'))
 
@@ -359,8 +369,12 @@ let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
 let shellTaskbarTakeoverApplied = false
 let winDTakeover = true
+let trayBackendMode: 'proxy' | 'uia-legacy' = 'proxy'
+let osdTakeoverEnabled = false
 let shutdownCleaned = false
+let shutdownCompleted = false
 let isQuitting = false
+let sharedNativeTransport: NativeCoreTransport | null = null
 let shellPluginEnabled: Record<string, boolean> = {}
 let shellConfigSyncSeq = 0
 let overlayContextSeq = 0
@@ -581,6 +595,17 @@ function syncShellPluginFlags(): void {
       if (JSON.stringify(nextWindowRules) !== prevWindowRulesKey) {
         currentWindowRules = nextWindowRules
         externalEdgeDrawerController.sync()
+      }
+
+      const nextTrayBackend = merged.trayBackend ?? 'proxy'
+      if (nextTrayBackend !== trayBackendMode) {
+        trayBackendMode = nextTrayBackend
+        ctx.get('osBridge')?.setTrayBackend(trayBackendMode)
+      }
+      const nextOsdTakeover = Boolean(merged.osdTakeover)
+      if (nextOsdTakeover !== osdTakeoverEnabled) {
+        osdTakeoverEnabled = nextOsdTakeover
+        ctx.get('osBridge')?.setOsdTakeoverEnabled(osdTakeoverEnabled)
       }
 
       const nextStatusbarEnabled = isShellPluginEnabled('plugin-statusbar')
@@ -3255,6 +3280,8 @@ async function toggleTrayPopup(opts?: {
   if (!win.webContents.isDestroyed()) {
     win.webContents.focus()
   }
+  const phys = osb?.getPhysicalWindowRect(win)
+  if (phys) osb?.reportTrayItemRects([], phys)
   return { ok: true, open: true }
 }
 
@@ -3440,6 +3467,7 @@ function activatePanicHatch(): void {
     hostCtx?.get('wm')?.suspend()
     hostCtx?.get('switcher')?.cancel()
     hostCtx?.get('osBridge')?.setOverlayClickCatcher(null)
+    void hostCtx?.get('osBridge')?.sendPanicRestore()
     void hostCtx?.get('remoteBridge')?.emergencyStop()
     void hostCtx?.get('agentRouter')?.emergencyStop()
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
@@ -3485,7 +3513,7 @@ function activatePanicHatch(): void {
   })
 }
 
-function performFullShutdownCleanup(): void {
+function performFullShutdownCleanup(opts?: { skipNativeTaskbarRestore?: boolean }): void {
   if (shutdownCleaned) return
   shutdownCleaned = true
   try {
@@ -3508,7 +3536,9 @@ function performFullShutdownCleanup(): void {
     void hostCtx?.get('agentRouter')?.emergencyStop()
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
     const osb = hostCtx?.get('osBridge')
-    osb?.unregisterAllTopAppBars()
+    if (!opts?.skipNativeTaskbarRestore) {
+      osb?.unregisterAllTopAppBars()
+    }
     destroyExplorerWindowNow()
     destroyAgentSettingsWindow()
     destroyTrayPopupWindow()
@@ -3518,8 +3548,10 @@ function performFullShutdownCleanup(): void {
       }
       destroyAgentHomeWindow(bundle)
     }
-    osb?.restoreTaskbarOnExit()
-    hostCtx?.get('osBridge')?.stopAltTabHook()
+    if (!opts?.skipNativeTaskbarRestore) {
+      osb?.restoreTaskbarOnExit()
+      hostCtx?.get('osBridge')?.stopAltTabHook()
+    }
     hostCtx?.get('notifications')?.dispose()
     hostCtx?.get('edgeDock')?.dispose()
     externalEdgeDrawerController.stop()
@@ -3528,6 +3560,17 @@ function performFullShutdownCleanup(): void {
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
   } catch (err) {
     console.error('[bootstrap] Shutdown cleanup error:', err)
+  }
+}
+
+async function performFullShutdownCleanupAsync(): Promise<void> {
+  const rustConnected = Boolean(sharedNativeTransport?.isConnected())
+  performFullShutdownCleanup({ skipNativeTaskbarRestore: rustConnected })
+  if (rustConnected && sharedNativeTransport) {
+    await Promise.race([
+      sharedNativeTransport.shutdown(NATIVE_SHUTDOWN_TIMEOUT_MS).catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, NATIVE_SHUTDOWN_TIMEOUT_MS)),
+    ])
   }
 }
 
@@ -3798,6 +3841,9 @@ function createHostDeps(): HostRuntimeDeps {
     tier2WorkerPath,
     sandboxPreloadPath,
     nativeHookPath,
+    nativeCorePath,
+    nativeBackendMode: sharedNativeTransport?.isConnected() ? 'rust' : 'legacy',
+    ...(sharedNativeTransport ? { nativeTransport: sharedNativeTransport } : {}),
     isSmokeTest,
     isLivenessTest,
     isPanicActive: () => panicActive,
@@ -4090,7 +4136,14 @@ async function bootHostKernel(): Promise<Context> {
     shell,
     app,
     dialog,
+    screen,
   })
+  osBridge.setAppBarNotifyHandler((code) => {
+    topbarFullscreenController.handleAppBarMessage(code)
+  })
+  if (sharedNativeTransport?.isConnected()) {
+    await osBridge.syncNativeMirror()
+  }
   void osBridge
   const inspectHost = new InspectHostService(ctx)
   void inspectHost
@@ -4103,6 +4156,8 @@ async function bootHostKernel(): Promise<Context> {
   void edgeDock
   const notifications = new NotificationCenterService(ctx)
   void notifications
+  const nativeSystem = new NativeSystemServices(ctx)
+  void nativeSystem
 
   deps.getOverlayPhysicalBounds = (displayId?: string) =>
     getOverlayPhysicalBounds(osBridge, displayId)
@@ -4148,7 +4203,11 @@ async function bootHostKernel(): Promise<Context> {
   desktopLayerMode = mergedInit.desktopLayerMode ?? 'bottom-lock'
   taskbarMode = mergedInit.taskbarMode ?? 'immersive'
   winDTakeover = mergedInit.winDTakeover ?? true
+  trayBackendMode = mergedInit.trayBackend ?? 'proxy'
+  osdTakeoverEnabled = Boolean(mergedInit.osdTakeover)
   osBridge.setFloatingProcesses(mergedInit.floatingProcesses ?? [])
+  osBridge.setTrayBackend(trayBackendMode)
+  osBridge.setOsdTakeoverEnabled(osdTakeoverEnabled)
   syncDisplayRegistry(osBridge)
 
   const applyDesktopLayerMode = async (mode: DesktopLayerMode) => {
@@ -4364,10 +4423,37 @@ async function bootHostKernel(): Promise<Context> {
         const y = Math.max(b.y + 8, Math.min(b.y + b.height - h - 8, curBounds.y + curBounds.height - h))
         win.setBounds({ x, y, width: w, height: h })
         sendToWindow(win, 'tray-popup:state', { open: true, items: trayPopupLastItems })
+        const phys = osb.getPhysicalWindowRect(win)
+        if (phys) osb.reportTrayItemRects([], phys)
       }
     }
     return res
   })
+  gateway.expose(
+    'shell.reportTrayPopupItemRects',
+    (reports: Array<{ id: string; proxyKey?: string; rectDip: SimpleRect }>) => {
+      const osb = hostCtx?.get('osBridge')
+      const win = trayPopupWindow
+      if (!osb || !win || win.isDestroyed() || !Array.isArray(reports)) return false
+      const winPhys = osb.getPhysicalWindowRect(win)
+      if (!winPhys) return false
+      const d = screen.getDisplayMatching(win.getBounds()) ?? screen.getPrimaryDisplay()
+      const sf = d?.scaleFactor && d.scaleFactor > 0 ? d.scaleFactor : 1
+      const mapped = reports
+        .filter((r) => Boolean(r?.proxyKey && r?.rectDip))
+        .map((r) => ({
+          id: r.id,
+          proxyKey: r.proxyKey,
+          rectPx: {
+            x: Math.round(winPhys.x + r.rectDip.x * sf),
+            y: Math.round(winPhys.y + r.rectDip.y * sf),
+            w: Math.max(1, Math.round(r.rectDip.w * sf)),
+            h: Math.max(1, Math.round(r.rectDip.h * sf)),
+          },
+        }))
+      return osb.reportTrayItemRects(mapped, winPhys)
+    }
+  )
   gateway.expose('shell.setOverlayPanelRect', (displayId: string | undefined, rect: SimpleRect) =>
     setOverlayPanelRect(displayId, rect)
   )
@@ -4413,7 +4499,11 @@ async function bootHostKernel(): Promise<Context> {
 
   // 在 Cordis fiber 内注册全局快捷键，以便重启时干净注销。
   // 在启用 sa-key-hook.exe 的 Windows 上，Alt+Space 和单按 Win 由 WH_KEYBOARD_LL 拦截。
-  if (process.platform !== 'win32' || isSmokeTest || !fs.existsSync(nativeHookPath)) {
+  if (
+    process.platform !== 'win32' ||
+    isSmokeTest ||
+    (!sharedNativeTransport?.isConnected() && !fs.existsSync(nativeHookPath))
+  ) {
     osBridge.registerHotkey('Alt+Space', () => {
       if (activeOverlayView === 'launcher') {
         toggleOverlayView(null)
@@ -4503,6 +4593,12 @@ async function bootHostKernel(): Promise<Context> {
           }
         } else if (ev.type === 'win-tap') {
           if (activeOverlayView === 'launchpad') {
+            toggleOverlayView(null)
+          } else {
+            toggleOverlayView('launchpad')
+          }
+        } else if (ev.type === 'start-menu-intercepted') {
+          if (activeOverlayView === 'launcher' || activeOverlayView === 'launchpad') {
             toggleOverlayView(null)
           } else {
             toggleOverlayView('launchpad')
@@ -4670,10 +4766,14 @@ async function rebootHost(): Promise<void> {
   destroyExplorerWindowNow()
   if (hostCtx) {
     const old = hostCtx
+    await old.get('osBridge')?.prepareForReboot()
     hostCtx = null
     await old.fiber.dispose()
   }
-  shellTaskbarTakeoverApplied = false
+  const keepRustTakeover = Boolean(sharedNativeTransport?.isConnected())
+  if (!keepRustTakeover) {
+    shellTaskbarTakeoverApplied = false
+  }
   hostCtx = await bootHostKernel()
   hostCtx.get('gateway')?.broadcast('explorer:visibility-changed', {
     open: false,
@@ -4696,6 +4796,14 @@ async function rebootHost(): Promise<void> {
         ) {
           syncTopbarAppBar(bundle, false)
         }
+      }
+      const mirrorMode = hostCtx.get('osBridge')?.nativeMirror.taskbarSnapshot?.mode
+      if (keepRustTakeover && mirrorMode === taskbarMode) {
+        const wm = hostCtx?.get('wm')
+        if (!isLivenessTest && wm && wm.getMode() !== 'free') {
+          wm.relayout('reboot')
+        }
+        return
       }
       void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
         const wm = hostCtx?.get('wm')
@@ -5083,6 +5191,32 @@ app.whenReady().then(async () => {
     explorerPreviewRegistry.handleRequest(request, (url, init) => net.fetch(url, init))
   )
 
+  if (
+    process.platform === 'win32' &&
+    !isSmokeTest &&
+    nativeBackendMode === 'rust' &&
+    fs.existsSync(nativeCorePath) &&
+    !sharedNativeTransport
+  ) {
+    const transport = new NamedPipeTransport({
+      binaryPath: nativeCorePath,
+      userdataDir: resolveUserdataDir(),
+      electronPid: process.pid,
+    })
+    try {
+      await transport.connect()
+      sharedNativeTransport = transport
+      appendStartupLog('INFO', `Rust native core connected (daemonPid=${transport.daemonPid}, hasShellLock=${transport.hasShellLock})`)
+    } catch (err) {
+      appendStartupLog(
+        'WARN',
+        `Rust native core unavailable, falling back to legacy backend: ${err instanceof Error ? err.message : String(err)}`
+      )
+      await transport.shutdown(300).catch(() => undefined)
+      sharedNativeTransport = null
+    }
+  }
+
   // 先启动宿主 Cordis 内核，确保桌面/浮层渲染进程执行首次挂载请求前
   // `plugin://` 协议和 `cordis:rpc` 已就绪。
   hostCtx = await bootHostKernel()
@@ -5145,12 +5279,14 @@ app.whenReady().then(async () => {
           const dRect = desktopWin && !desktopWin.isDestroyed() ? osb?.getPhysicalWindowRect(desktopWin) : null
           const tRect = topbarWin && !topbarWin.isDestroyed() ? osb?.getPhysicalWindowRect(topbarWin) : null
           const mutationsDuringRun = osb ? osb.getActiveWindowsMutations() : null
+          const immersiveVisDetail = osb ? osb.getTaskbarVisibilityDetail() : null
           const immersiveHidden = osb ? !osb.isPrimaryTaskbarVisible() : false
           const immersiveWa = osb ? osb.getSystemWorkAreaPx() : null
           const immersiveWorkAreaBottom = immersiveWa ? immersiveWa.y + immersiveWa.h : null
 
           await applyShellTaskbarMode('autohide', { persist: false, resyncTopbar: true })
           await new Promise((r) => setTimeout(r, 350))
+          const autohideVisDetail = osb ? osb.getTaskbarVisibilityDetail() : null
           const autohideVisible = osb ? osb.isPrimaryTaskbarVisible() : false
           const autohideFlag = osb ? osb.isSystemTaskbarAutoHide() : false
           const dRectAfterAutohide =
@@ -5175,7 +5311,19 @@ app.whenReady().then(async () => {
             return osb.isPrimaryTaskbarVisible() && osb.isSystemTaskbarAutoHide() === preTakeoverAutoHide && waOk
           }, 1500)
           const mutationsAfterRestore = osb ? osb.getActiveWindowsMutations() : null
+          const restoredVisDetail = osb ? osb.getTaskbarVisibilityDetail() : null
           const restoredVisible = osb ? osb.isPrimaryTaskbarVisible() : false
+          const rustTransparentCheckOk =
+            !sharedNativeTransport?.isConnected() ||
+            Boolean(
+              immersiveVisDetail &&
+                immersiveVisDetail.alpha === 0 &&
+                immersiveVisDetail.clickThrough === true &&
+                immersiveVisDetail.effectivelyVisible === false &&
+                restoredVisDetail &&
+                restoredVisDetail.effectivelyVisible === true &&
+                restoredVisDetail.clickThrough === false
+            )
           const restoredAutoHide = osb ? osb.isSystemTaskbarAutoHide() : false
           const restoredAutoHideMatchesOriginal = restoredAutoHide === preTakeoverAutoHide
           const restoredWa = osb ? osb.getSystemWorkAreaPx() : null
@@ -5211,25 +5359,31 @@ app.whenReady().then(async () => {
               mutationsAfterRestore?.taskbarHiddenByUs === false &&
               mutationsAfterRestore?.autoHideChangedByUs === false &&
               restoredVisible &&
+              rustTransparentCheckOk &&
               restoredAutoHideMatchesOriginal &&
               restoredWorkAreaMatchesOriginal
           )
           result = {
             liveness: ok ? 'PASSED' : 'FAILED',
+            backend: sharedNativeTransport?.isConnected() ? 'rust' : 'legacy',
             desktopPhysicalRect: dRect,
             topbarPhysicalRect: tRect,
             expectedHeight,
             expectedBottom,
             mutationsDuringRun,
+            immersiveVisDetail,
             immersiveHidden,
             immersiveWa,
             immersiveWorkAreaBottom,
+            autohideVisDetail,
             autohideVisible,
             autohideFlag,
             dRectAfterAutohide,
             tRectAfterAutohide,
             mutationsAfterRestore,
+            restoredVisDetail,
             restoredVisible,
+            rustTransparentCheckOk,
             restoredAutoHideMatchesOriginal,
             preTakeoverWa,
             restoredWa,
@@ -5244,9 +5398,10 @@ app.whenReady().then(async () => {
           }
           ok = false
         } finally {
-          performFullShutdownCleanup()
+          await performFullShutdownCleanupAsync()
           console.log(JSON.stringify(result, null, 2))
           isQuitting = true
+          shutdownCompleted = true
           if (hostCtx) await hostCtx.fiber.dispose()
           app.exit(ok ? 0 : 1)
         }
@@ -5259,8 +5414,16 @@ app.whenReady().then(async () => {
   app.exit(1)
 })
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
   isQuitting = true
+  if (sharedNativeTransport?.isConnected() && !shutdownCompleted) {
+    event.preventDefault()
+    void performFullShutdownCleanupAsync().finally(() => {
+      shutdownCompleted = true
+      app.exit(0)
+    })
+    return
+  }
   performFullShutdownCleanup()
 })
 

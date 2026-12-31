@@ -1,5 +1,5 @@
 import type { SecondaryTopbarMode, SimpleRect } from '@superagent/shared'
-import { ABN_FULLSCREENAPP } from './os-win32-ffi'
+import { ABN_FULLSCREENAPP } from './win32-constants'
 
 export const TOPBAR_FULLSCREEN_POLL_INTERVAL_MS = 400
 export const TOPBAR_FULLSCREEN_SETTLE_DELAY_MS = 80

@@ -19,6 +19,7 @@ import {
 import {
   ConfigPatchService,
   IpcGatewayService,
+  MockNativeTransport,
   OSBridgeService,
   WindowLayoutManager,
   planShowDesktopToggle,
@@ -235,14 +236,17 @@ describe('WindowLayoutManager orchestration', () => {
     }
   })
 
-  it('loads shell32 SHAppBarMessage cleanly on Windows', async () => {
+  it('reports AppBar support when NativeCoreTransport is connected', async () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-appbar-test-'))
+    const transport = new MockNativeTransport()
+    await transport.connect()
     try {
       const ctx = new Context()
       ctx.provide('hostDeps', {
         userdataDir: dir,
         repoRoot: dir,
         sharedRuntimeDir: dir,
+        nativeTransport: transport,
       } satisfies HostRuntimeDeps)
       new IpcGatewayService(ctx)
       const osBridge = new OSBridgeService(ctx)
@@ -255,337 +259,56 @@ describe('WindowLayoutManager orchestration', () => {
     }
   })
 
-  it('synchronously restores taskbar auto-hide and visibility even when native hook is ready, and cleans up journal', async () => {
+  it('routes taskbar modes, idempotency, rehideIfImmersive, and restoreTaskbarOnExit through NativeCoreTransport', async () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-taskbar-restore-'))
     const journalPath = path.join(dir, '.taskbar-takeover.json')
-    const makeStubWin32 = (initialState: number) => {
-      let currentState = initialState
-      const setStateCalls: number[] = []
-      const showWindowCalls: Array<[bigint, number]> = []
-      const eventLog: string[] = []
-      const stub = {
-        appBarDataSize: 48,
-        FindWindowW: (cls: string) => (cls === 'Shell_TrayWnd' ? 65808n : 0n),
-        FindWindowExW: () => 0n,
-        CreateEventW: () => {
-          eventLog.push('CreateEventW')
-          return 777n
-        },
-        SetEvent: (h: bigint) => {
-          eventLog.push(`SetEvent:${h}`)
-          return true
-        },
-        ResetEvent: (h: bigint) => {
-          eventLog.push(`ResetEvent:${h}`)
-          return true
-        },
-        CloseHandle: (h: bigint) => {
-          eventLog.push(`CloseHandle:${h}`)
-          return true
-        },
-        SHAppBarMessage: (msg: number, data: { lParam: bigint }) => {
-          if (msg === 0x04) return BigInt(currentState) // ABM_GETSTATE
-          if (msg === 0x0a) {
-            // ABM_SETSTATE
-            currentState = Number(data.lParam)
-            setStateCalls.push(currentState)
-            eventLog.push(`ABM_SETSTATE:${currentState}`)
-            return 1n
-          }
-          return 0n
-        },
-        ShowWindow: (hwnd: bigint, cmd: number) => {
-          showWindowCalls.push([hwnd, cmd])
-          eventLog.push(`ShowWindow:${cmd}`)
-          return true
-        },
-      }
-      return {
-        stub,
-        getState: () => currentState,
-        setStateCalls,
-        showWindowCalls,
-        eventLog,
-      }
-    }
-
-    const attachReadyHook = (osBridge: OSBridgeService) => {
-      const hookWrites: string[] = []
-      const state = osBridge as unknown as {
-        hookState: { proc: unknown; ready: boolean }
-      }
-      state.hookState.proc = {
-        stdin: {
-          destroyed: false,
-          write: (line: string) => {
-            hookWrites.push(line)
-            return true
-          },
-        },
-        killed: false,
-        kill: () => {},
-      }
-      state.hookState.ready = true
-      return hookWrites
-    }
-
-    const detachHookBeforeDispose = (osBridge: OSBridgeService) => {
-      const state = osBridge as unknown as {
-        hookState: { proc: unknown; ready: boolean }
-      }
-      state.hookState.proc = null
-      state.hookState.ready = false
-    }
-
+    const transport = new MockNativeTransport()
+    await transport.connect()
     try {
-      // 1) hookReady=true 时调用 restoreTaskbarOnExit() 仍必须同步恢复 ABM_SETSTATE(0) + SW_SHOW 并删除日志
-      {
-        const w32 = makeStubWin32(0)
-        const ctx = new Context()
-        ctx.provide('hostDeps', {
-          userdataDir: dir,
-          repoRoot: dir,
-          sharedRuntimeDir: dir,
-        } satisfies HostRuntimeDeps)
-        new IpcGatewayService(ctx)
-        const osBridge = new OSBridgeService(ctx)
-        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
-        const hookWrites = attachReadyHook(osBridge)
-
-        osBridge.applyTaskbarMode('immersive')
-        expect(w32.getState()).toBe(1)
-        expect(w32.eventLog).toContain('SetEvent:777')
-        expect(fs.existsSync(journalPath)).toBe(true)
-
-        w32.eventLog.length = 0
-        expect(osBridge.restoreTaskbarOnExit()).toBe(true)
-        expect(hookWrites.some((line) => line.startsWith('taskbar-restore'))).toBe(true)
-        expect(w32.setStateCalls).toEqual([1, 0])
-        expect(w32.getState()).toBe(0)
-        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
-        const resetIdx = w32.eventLog.indexOf('ResetEvent:777')
-        const firstShowIdx = w32.eventLog.indexOf('ShowWindow:5')
-        expect(resetIdx).toBeGreaterThanOrEqual(0)
-        expect(firstShowIdx).toBeGreaterThan(resetIdx)
-        expect(fs.existsSync(journalPath)).toBe(false)
-
-        detachHookBeforeDispose(osBridge)
-        await ctx.fiber.dispose()
-      }
-
-      // 2) hookReady=true 时从 immersive 切回 native 也必须同步恢复 ABM_SETSTATE(0) 并删除日志
-      {
-        const w32 = makeStubWin32(0)
-        const ctx = new Context()
-        ctx.provide('hostDeps', {
-          userdataDir: dir,
-          repoRoot: dir,
-          sharedRuntimeDir: dir,
-        } satisfies HostRuntimeDeps)
-        new IpcGatewayService(ctx)
-        const osBridge = new OSBridgeService(ctx)
-        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
-        attachReadyHook(osBridge)
-
-        osBridge.applyTaskbarMode('immersive')
-        expect(w32.getState()).toBe(1)
-        expect(fs.existsSync(journalPath)).toBe(true)
-
-        w32.eventLog.length = 0
-        osBridge.applyTaskbarMode('native')
-        expect(w32.setStateCalls).toEqual([1, 0])
-        expect(w32.getState()).toBe(0)
-        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
-        expect(w32.eventLog.indexOf('ResetEvent:777')).toBeGreaterThanOrEqual(0)
-        expect(w32.eventLog.indexOf('ShowWindow:5')).toBeGreaterThan(
-          w32.eventLog.indexOf('ResetEvent:777')
-        )
-        expect(fs.existsSync(journalPath)).toBe(false)
-
-        detachHookBeforeDispose(osBridge)
-        await ctx.fiber.dispose()
-      }
-
-      // 2b) hookReady=true 时从 immersive 切到 autohide 也必须先 ResetEvent 再同步 SW_SHOW
-      {
-        const w32 = makeStubWin32(0)
-        const ctx = new Context()
-        ctx.provide('hostDeps', {
-          userdataDir: dir,
-          repoRoot: dir,
-          sharedRuntimeDir: dir,
-        } satisfies HostRuntimeDeps)
-        new IpcGatewayService(ctx)
-        const osBridge = new OSBridgeService(ctx)
-        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
-        attachReadyHook(osBridge)
-
-        osBridge.applyTaskbarMode('immersive')
-        w32.eventLog.length = 0
-        osBridge.applyTaskbarMode('autohide')
-        expect(w32.eventLog.indexOf('ResetEvent:777')).toBeGreaterThanOrEqual(0)
-        expect(w32.eventLog.indexOf('ShowWindow:5')).toBeGreaterThan(
-          w32.eventLog.indexOf('ResetEvent:777')
-        )
-        expect(fs.existsSync(journalPath)).toBe(true)
-
-        detachHookBeforeDispose(osBridge)
-        await ctx.fiber.dispose()
-      }
-
-      // 3) 崩溃恢复：磁盘残留 .taskbar-takeover.json（含 taskbarHiddenByUs: true）且系统当前为自动隐藏时，退出仍能恢复为 0 并 SW_SHOW
-      {
-        await fsp.writeFile(
-          journalPath,
-          JSON.stringify({
-            prevAutoHideState: 0,
-            autoHideChangedByUs: true,
-            taskbarHiddenByUs: true,
-            pid: 99999,
-            ts: Date.now(),
-          }),
-          'utf8'
-        )
-        const w32 = makeStubWin32(1)
-        const ctx = new Context()
-        ctx.provide('hostDeps', {
-          userdataDir: dir,
-          repoRoot: dir,
-          sharedRuntimeDir: dir,
-        } satisfies HostRuntimeDeps)
-        new IpcGatewayService(ctx)
-        const osBridge = new OSBridgeService(ctx)
-        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
-
-        expect(osBridge.restoreTaskbarOnExit()).toBe(true)
-        expect(w32.setStateCalls).toEqual([0])
-        expect(w32.getState()).toBe(0)
-        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
-        expect(fs.existsSync(journalPath)).toBe(false)
-
-        await ctx.fiber.dispose()
-      }
-
-      // 4) 保留用户原有自动隐藏设置：无日志且初始 ABM_GETSTATE=1 时不写入日志也不关闭自动隐藏
-      {
-        const w32 = makeStubWin32(1)
-        const ctx = new Context()
-        ctx.provide('hostDeps', {
-          userdataDir: dir,
-          repoRoot: dir,
-          sharedRuntimeDir: dir,
-        } satisfies HostRuntimeDeps)
-        new IpcGatewayService(ctx)
-        const osBridge = new OSBridgeService(ctx)
-        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
-
-        osBridge.applyTaskbarMode('immersive')
-        expect(osBridge.getActiveWindowsMutations().autoHideChangedByUs).toBe(false)
-        expect(osBridge.getActiveWindowsMutations().taskbarHiddenByUs).toBe(true)
-        expect(JSON.parse(await fsp.readFile(journalPath, 'utf8'))).toMatchObject({
-          autoHideChangedByUs: false,
+      await fsp.writeFile(
+        journalPath,
+        JSON.stringify({
+          schemaVersion: 2,
+          prevAutoHideState: 0,
+          autoHideChangedByUs: true,
           taskbarHiddenByUs: true,
-        })
+          modifiedWindows: [],
+          pid: 99999,
+          ts: Date.now(),
+        }),
+        'utf8'
+      )
+      const ctx = new Context()
+      ctx.provide('hostDeps', {
+        userdataDir: dir,
+        repoRoot: dir,
+        sharedRuntimeDir: dir,
+        nativeTransport: transport,
+      } satisfies HostRuntimeDeps)
+      new IpcGatewayService(ctx)
+      const osBridge = new OSBridgeService(ctx)
 
-        expect(osBridge.restoreTaskbarOnExit()).toBe(true)
-        expect(w32.setStateCalls).toEqual([])
-        expect(w32.getState()).toBe(1)
-        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
-        expect(fs.existsSync(journalPath)).toBe(false)
+      osBridge.applyTaskbarMode('immersive')
+      osBridge.applyTaskbarMode('immersive') // idempotent
+      expect(osBridge.rehideTaskbarsIfImmersive()).toBe(true)
 
-        await ctx.fiber.dispose()
-      }
+      osBridge.applyTaskbarMode('autohide')
+      expect(osBridge.rehideTaskbarsIfImmersive()).toBe(false)
 
-      // 5) 幂等性：连续 immersive 与 immersive <-> autohide 切换仅下发 1 次 ABM_SETSTATE(1)，退出时精确还原 [1, 0]
-      {
-        const w32 = makeStubWin32(0)
-        const origFindWindowExW = w32.stub.FindWindowExW
-        let secCalled = false
-        w32.stub.FindWindowExW = (
-          parent?: bigint,
-          after?: bigint,
-          cls?: string
-        ) => {
-          if (cls === 'Shell_SecondaryTrayWnd' && !secCalled && after === 0n) {
-            secCalled = true
-            return 65868n
-          }
-          return origFindWindowExW()
-        }
-        const ctx = new Context()
-        ctx.provide('hostDeps', {
-          userdataDir: dir,
-          repoRoot: dir,
-          sharedRuntimeDir: dir,
-        } satisfies HostRuntimeDeps)
-        new IpcGatewayService(ctx)
-        const osBridge = new OSBridgeService(ctx)
-        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
+      osBridge.applyTaskbarMode('native')
+      expect(osBridge.rehideTaskbarsIfImmersive()).toBe(false)
 
-        osBridge.applyTaskbarMode('immersive')
-        osBridge.applyTaskbarMode('immersive')
-        osBridge.applyTaskbarMode('autohide')
-        osBridge.applyTaskbarMode('immersive')
-        expect(w32.setStateCalls).toEqual([1])
-        expect(osBridge.getActiveWindowsMutations().autoHideChangedByUs).toBe(true)
+      expect(osBridge.restoreTaskbarOnExit()).toBe(true)
+      expect(fs.existsSync(journalPath)).toBe(false)
 
-        // rehideTaskbarsIfImmersive 仅执行 SW_HIDE（含副屏任务栏），绝不调用 ABM_SETSTATE
-        secCalled = false
-        w32.showWindowCalls.length = 0
-        expect(osBridge.rehideTaskbarsIfImmersive()).toBe(true)
-        expect(w32.setStateCalls).toEqual([1])
-        expect(w32.showWindowCalls).toEqual([
-          [65808n, 0],
-          [65868n, 0],
-        ])
+      const modeFires = transport.fired
+        .filter((f) => f.method === 'taskbar.applyMode')
+        .map((f) => (f.params as { mode: string }).mode)
+      expect(modeFires).toEqual(['immersive', 'autohide', 'native'])
+      expect(transport.fired.filter((f) => f.method === 'taskbar.rehideIfImmersive')).toHaveLength(1)
+      expect(transport.fired.some((f) => f.method === 'taskbar.restore')).toBe(true)
 
-        // autohide 模式下 rehideTaskbarsIfImmersive 为 no-op
-        osBridge.applyTaskbarMode('autohide')
-        w32.showWindowCalls.length = 0
-        expect(osBridge.rehideTaskbarsIfImmersive()).toBe(false)
-        expect(w32.showWindowCalls).toEqual([])
-
-        // native 模式下 rehideTaskbarsIfImmersive 为 no-op，退出精确还原为 [1, 0]
-        osBridge.applyTaskbarMode('native')
-        w32.showWindowCalls.length = 0
-        expect(osBridge.rehideTaskbarsIfImmersive()).toBe(false)
-        expect(w32.setStateCalls).toEqual([1, 0])
-        expect(fs.existsSync(journalPath)).toBe(false)
-
-        await ctx.fiber.dispose()
-      }
-
-      // 6) 系统实时 ABM_GETSTATE 已为 0 时，restoreTaskbarOnExit 跳过冗余 ABM_SETSTATE(0)，但仍 SW_SHOW 并清理日志
-      {
-        await fsp.writeFile(
-          journalPath,
-          JSON.stringify({
-            prevAutoHideState: 0,
-            autoHideChangedByUs: true,
-            taskbarHiddenByUs: true,
-            pid: 99999,
-            ts: Date.now(),
-          }),
-          'utf8'
-        )
-        const w32 = makeStubWin32(0)
-        const ctx = new Context()
-        ctx.provide('hostDeps', {
-          userdataDir: dir,
-          repoRoot: dir,
-          sharedRuntimeDir: dir,
-        } satisfies HostRuntimeDeps)
-        new IpcGatewayService(ctx)
-        const osBridge = new OSBridgeService(ctx)
-        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
-
-        expect(osBridge.restoreTaskbarOnExit()).toBe(true)
-        expect(w32.setStateCalls).toEqual([])
-        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
-        expect(fs.existsSync(journalPath)).toBe(false)
-
-        await ctx.fiber.dispose()
-      }
+      await ctx.fiber.dispose()
     } finally {
       await fsp.rm(dir, { recursive: true, force: true })
     }
@@ -1275,7 +998,6 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
       new IpcGatewayService(ctx)
       const osBridge = new OSBridgeService(ctx)
 
-      vi.spyOn(osBridge as unknown as { loadWin32: () => unknown }, 'loadWin32').mockReturnValue(null)
       let mockWindows: OsWindowInfo[] = [
         makeWin('1', 'managed', { isForeground: true }),
         makeWin('2', 'managed', { isForeground: false }),

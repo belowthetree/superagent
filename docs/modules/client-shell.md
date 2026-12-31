@@ -38,6 +38,7 @@ packages/client-shell/
         ├── edge-dock-app.tsx           # #edge-dock 窗口宿主（承载插件或内置通知抽屉）
         ├── notification-edge-drawer.tsx # 顶部下拉通知抽屉（倒计时、常驻、展开、历史与操作）
         ├── parked-window-app.tsx       # #parked-window 右上角挂起小窗预览宿主
+        ├── tray-popup-app.tsx          # #tray-popup 系统托盘横排弹层与图标物理矩形上报
         └── trial-sandbox-runner.tsx    # AI 造挂件 1500ms 隐藏试挂载执行器
 ```
 
@@ -68,6 +69,7 @@ packages/client-shell/
 | `explorer` | `FileExplorerWindow` | 独立三栏文件浏览器牌堆窗口 |
 | `edge-dock` | `EdgeDockApp`（内置槽位转入 `NotificationEdgeDrawer`） | 顶部贴边自动隐藏抽屉窗 |
 | `parked-window` | `ParkedWindowApp` | 右上角挂起小窗预览宿主（配合宿主 Win32 DWM 实时缩略图） |
+| `tray-popup` | `TrayPopupApp` | 系统托盘横排弹层（双源展示第三方代理图标与系统区图标，并经 `shell.reportTrayPopupItemRects` 上报图标物理矩形供 `Shell_NotifyIconGetRect` 使用） |
 | `recovery` | `RecoveryApp` | 紧急恢复中心 |
 
 ---
@@ -87,6 +89,7 @@ packages/client-shell/
 | `edge-dock-app.tsx` | `#edge-dock` 窗口外壳：根据 `pluginId` 分发至 `NotificationEdgeDrawer` 或 Tier 1/2 贴边插件，动态同步鼠标穿透与图钉/收起操作。 |
 | `notification-edge-drawer.tsx` | 路由通知顶部下拉抽屉：渲染短暂倒计时进度条、悬停暂停、常驻通知、多行展开、历史列表与通知按钮动作；通过 `ResizeObserver` 动态回传抽屉高度至宿主 `edgeDock`。 |
 | `parked-window-app.tsx` | `#parked-window` 卡片框，接收 `parked:state` 事件并同步 DWM 实时缩略图占位区域与聚焦态高亮环。 |
+| `tray-popup-app.tsx` | `#tray-popup` 横排托盘弹层，订阅 `tray-popup:state` / `os:tray-updated`，渲染 `flashing` / `isSelf` 标记并通过 `shell.reportTrayPopupItemRects` 回报图标物理屏幕矩形。 |
 | `trial-sandbox-runner.tsx` | 在隐藏沙箱中试挂载 AI 新生成或修复的挂件源码并上报 `agent.reportTrialResult`。 |
 
 ---

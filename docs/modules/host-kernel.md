@@ -7,7 +7,7 @@
 `@superagent/host-kernel`（源码目录：`packages/host-kernel`）是 **Electron 主进程宿主微内核**，负责应用生命周期引导、双端 Cordis 服务注册、多显示器窗口池调度、Tier 1/2 插件编译与沙箱隔离、Win32 底层窗口/AppBar/任务栏接管、边缘下拉槽位、通知中心与原生 C 辅助进程管理。
 
 - **Workspace 依赖**：`@superagent/shared`。
-- **关键外部依赖**：`@deepseek-ai/cordis`、`esbuild`（Tier 1 内存 JIT）、`koffi`（Win32 FFI）、`yaml`。
+- **关键外部依赖**：`@deepseek-ai/cordis`、`esbuild`（Tier 1 内存 JIT）、`yaml`（Phase B 已移除 `koffi` 运行时依赖，改由 `sa-native-core.exe` 与 `sa-inproc-shim.node` 承担原生 Win32 能力）。
 - **运行期组合装配**：`src/bootstrap.ts` 在 `bootHostKernel()` 中创建核心基础设施服务后，动态调用 `@superagent/builtin-plugins/host` 的 `registerBuiltinHostPlugins(ctx)` 装配 `llm`、`agent`、`agentRouter`、`remoteBridge`、`wm`、`switcher`、`explorer` 及官方内置示例挂件。
 
 ---
@@ -20,10 +20,9 @@ packages/host-kernel/
 ├── native/
 │   ├── key-hook.c                # 独立高优先级低级键鼠 + WinEvent C 钩子进程（sa-key-hook.exe）
 │   ├── shell-context.c           # Windows 原生 Shell 剪贴板、属性与右键菜单辅助进程（sa-shell-context.exe）
-│   ├── tray-bridge.c             # Windows 11 系统托盘枚举与原生左/右键桥接进程（sa-tray-bridge.exe）
 │   └── win-launcher.c            # Windows 启动包装器（sa-win-launcher.exe）
 └── src/
-    ├── index.ts                  # 包导出入口（types + 全部 19 个 services/* 模块）
+    ├── index.ts                  # 包导出入口（types + 全部 20 个 services/* 模块）
     ├── types.ts                  # Cordis Context / Events 模块扩充与全部服务契约接口
     ├── bootstrap.ts              # Electron 主进程入口、窗口池管理、热重启、看门狗与逃生舱
     ├── workers/
@@ -37,8 +36,12 @@ packages/host-kernel/
         ├── jit-compiler.ts       # JitCompilerService：主进程内存 esbuild JIT 转译
         ├── bundle-security.ts    # .deskp v2 bundleJs / hostCjs 静态词法安全扫描
         ├── sandbox-host.ts       # SandboxHostService：Tier 1/2 生命周期、权限闸门与心跳熔断
-        ├── os-win32-ffi.ts       # koffi Win32 / DWM / AppBar / 图标提取绑定与缓存
-        ├── os-bridge.ts          # OSBridgeService：系统能力桥接与 sa-key-hook.exe 管道管理
+        ├── native-core-transport.ts # NativeCoreTransport（NamedPipe / Mock / Fallback）、BinaryBlobCollector、NativeReadMirror 与 RestartCircuitBreaker
+        ├── win32-constants.ts    # 纯数值 Win32 常量与 statfsWithTimeout（零 FFI 依赖）
+        ├── inproc-shim.ts        # 动态加载 out/native/sa-inproc-shim.node（createRequire + resolveUnpackedPath + 安全降级）
+        ├── os-bridge-helpers.ts  # 纯 JS 窗口/桌面底锚/账本/回退扫描/托盘桥接辅助函数
+        ├── os-bridge-io.ts       # 应用扫描、BinaryChunk 图标提取、文件搜索、驱动器与对话框异步适配器
+        ├── os-bridge.ts          # OSBridgeService（< 800 行薄适配层）：同步镜像读、layoutEpoch 异步写与 5 组同进程垫片委托
         ├── display-registry.ts   # DisplayRegistry：Electron 与 Win32 混合 DPI 显示器拓扑对齐
         ├── window-layout-manager.ts  # WindowLayoutManager：5 种布局模式、可插拔策略与进程组
         ├── window-switcher.ts    # WindowSwitcherController：Alt+Tab MRU 纯状态机
@@ -48,9 +51,9 @@ packages/host-kernel/
         ├── overlay-focus-controller.ts # OverlayFocusController：浮层开关前后跨表面焦点归还
         ├── edge-dock-manager.ts  # EdgeDockManagerService：顶部贴边自动隐藏槽位管理
         ├── external-edge-drawer-controller.ts # ExternalEdgeDrawerController：外部贴边抽屉识别与顶置 Z 序协调
-        ├── system-tray-matcher.ts # matchAndNormalizeTrayItems：系统托盘图标匹配与归一化纯函数
-        ├── notification-center.ts    # NotificationCenterService：路由通知中心与历史持久化
-        └── explorer-preview.ts   # sa-preview:// 只读本地媒体预览注册表与 CSP
+        ├── native-system-services.ts # NativeSystemServices：Phase D 按需惰性 winrt-system RPC（默认全关）
+        ├── notification-center.ts    # NotificationCenterService：路由/Windows 通知中心、清除掩码与历史持久化
+        └── explorer-preview.ts       # sa-preview:// 只读本地媒体预览注册表与 CSP
 ```
 
 ---
@@ -66,7 +69,7 @@ packages/host-kernel/
    - 挂起小窗（`ParkedWindowManager`）与顶部贴边抽屉（`EdgeDockManagerService`）分别管理 `#parked-window` 与 `#edge-dock`。
 3. **`bootHostKernel()` 初始化顺序**：
    - 构建 `HostRuntimeDeps`（`createHostDeps()`）并挂载至 `ctx.hostDeps`。
-   - 依次实例化 `IpcGatewayService`、`ConfigPatchService`、`PluginProtocolService`、`JitCompilerService`、`SandboxHostService`、`OSBridgeService`、`InspectHostService`、`EdgeDockManagerService`、`NotificationCenterService`。
+   - 依次实例化 `IpcGatewayService`、`ConfigPatchService`、`PluginProtocolService`、`JitCompilerService`、`SandboxHostService`、`OSBridgeService`、`InspectHostService`、`EdgeDockManagerService`、`NotificationCenterService`、`NativeSystemServices`。
    - 注册 `os.setTaskbarMode` / `os.toggleTaskbarMode` 与 `shell.*` 系统级 RPC。
    - 调用 `await registerBuiltinHostPlugins(ctx)` 装配内置插件服务与示例挂件。
 4. **看门狗与进程内热重启**：
@@ -77,7 +80,7 @@ packages/host-kernel/
 
 ---
 
-## 四、服务与控制器清单（19 个 `src/services/*` 模块）
+## 四、服务与控制器清单（20 个 `src/services/*` 模块）
 
 ### 1. 核心平台与配置
 
@@ -101,8 +104,9 @@ packages/host-kernel/
 
 | 文件 | 核心导出 | 职责说明 |
 | :--- | :--- | :--- |
-| `os-win32-ffi.ts` | `loadCachedWin32Bindings`、`convertHiconToPngDataUrl`、`encodeRgbaToPng` | 模块级缓存 `koffi` 加载的 `user32` / `kernel32` / `shell32` / `dwmapi` / `shcore` / `gdi32` 绑定，避免测试或 `rebootHost()` 重复注册结构体；提供 HICON 转 PNG Data URL 与带超时的 `statfsWithTimeout`。 |
-| `os-bridge.ts` | `OSBridgeService`（`ctx.osBridge`） | 封装应用扫描、图标缓存、窗口枚举与操控、AppBar 空间预留、任务栏隐藏/自动隐藏与退出精准还原、WorkerW 桌面挂载、DWM 圆角/缩略图，以及启动并管理 `sa-key-hook.exe` 子进程通信。 |
+| `native-core-transport.ts` | `NamedPipeTransport`、`MockNativeTransport`、`FallbackNativeTransport`、`BinaryBlobCollector`、`NativeReadMirror`、`RestartCircuitBreaker` | `docs/19` 跨进程 Named Pipe 传输层（stdin 引导、Overlapped 分帧、P0/P1/P2 优先级发送、`BinaryChunk` 先后到达乱序收敛、`layoutEpoch` 合并、唯一重启权 1 小时 3 次熔断、`shell.rebootHost` `detach()` 续接与 `before-quit` 限时握手），Phase B 起默认 `rust`（可通过 `SUPERAGENT_NATIVE_BACKEND=legacy` 回退）。 |
+| `inproc-shim.ts` / `win32-constants.ts` | `loadInprocShim`、`packHwndArrayBuffer`、`statfsWithTimeout` | 经 `createRequire(__filename)` + `resolveUnpackedPath` 动态加载 `out/native/sa-inproc-shim.node`（5 组同进程强约束 Win32 API，缺失或失败安全降级）；纯数值 Win32 常量零 FFI 依赖。 |
+| `os-bridge.ts` / `os-bridge-helpers.ts` / `os-bridge-io.ts` | `OSBridgeService`（`ctx.osBridge`，`< 800` 行） | 薄适配层：高频只读（窗口枚举、前台句柄、显示器、虚拟屏、顶置带、全屏覆盖、系统工作区）直读 `NativeReadMirror` 维持 O(1) 同步返回；写路径按 `layoutEpoch` 异步投递 FIFO 队列；应用扫描/图标提取/驱动器/文件搜索走 `shell-io` + P2 `BinaryChunk`（无连接时安全回退）；`os-bridge-helpers.ts` 承接 `computeTrayPopupDimensions`；Phase D 已退役 `sa-tray-bridge.exe` 与 `system-tray-matcher.ts`。 |
 | `display-registry.ts` | `DisplayRegistry` | 纯逻辑显示器拓扑协调器；以主屏为锚点对 Electron 显示器列表与权威 Win32 物理边界进行评分对齐，防止混合 DPI 下错算物理原点。 |
 | `window-layout-manager.ts` | `WindowLayoutManager` | 支持可插拔 `LayoutStrategy`、`free` / `tiling`（Dwindle）/ `grid` / `monocle` / `agent-deck` 五模式状态机、拖拽吸附预览、窗口规则匹配、多窗口主从进程组归并及防抢焦保护。 |
 | `window-switcher.ts` | `WindowSwitcherController` | 驱动 `Alt + Tab`（`alt-hold`）、粘滞 `Ctrl + Alt + Tab` 与手动窗口切换的纯状态机，抵御枚举完成前松开 Alt 的竞态，支持 `showDelayMs` 防闪烁。 |
@@ -117,8 +121,8 @@ packages/host-kernel/
 | :--- | :--- | :--- |
 | `edge-dock-manager.ts` | `EdgeDockManagerService`（`ctx.edgeDock`） | 通用顶部贴边自动隐藏槽位管理器（兼容第三方 `edge-dock` 插件与内置槽位注册 `registerBuiltinSlot`），支持悬停防抖展开、外部顶边抽屉横向避让（`setExternalOccupiedSpans`）、动态高度、图钉锁定、输入聚焦防收起、全屏抑制与外点击收起。 |
 | `external-edge-drawer-controller.ts` | `ExternalEdgeDrawerController` | 外部贴边自动隐藏抽屉控制器：按物理像素识别顶边/侧边置顶抽屉、维持 `topbarWindow` 高于收起态抽屉、UIPI 抬升回退、防抢层退避冷却、多屏内边保护，并向顶栏与 `edgeDock` 推送局部 DIP 占用区间。 |
-| `system-tray-matcher.ts` | `matchAndNormalizeTrayItems` | 纯函数托盘图标匹配器：将 `sa-tray-bridge.exe list` 输出的 `pinned`/`overflow`/`system` UIA 节点与 `NotifyIconSettings` `IconSnapshot`、已知 GUID、运行进程列表做多轮打分匹配，输出可直接渲染的 `SystemTrayItem[]`。 |
-| `notification-center.ts` | `NotificationCenterService`（`ctx.notifications`） | 依托 `edgeDock` 注册 `builtin.router-notifications` 内置槽位；支持 `transient` 倒计时与 `persistent` 常驻、`dedupeKey` 原地更新、每分钟速率限制、最近 50 条历史及 `userdata/notifications.json` 原子持久化。 |
+| `native-system-services.ts` | `NativeSystemServices`（`ctx.nativeSystem`） | Phase D 宿主适配服务：按 `nativeSystem` 五项独立开关（默认全部 `false`）惰性启停 `sysNotify.*`、`media.*`、`audio.*`、`quickSettings.*` 与 `clipboardHistory.*`；未启用时直接返回 `subsystem_disabled` 且零管道流量；断线重连仅重推已启用子系统。 |
+| `notification-center.ts` | `NotificationCenterService`（`ctx.notifications`） | 依托 `edgeDock` 注册 `builtin.router-notifications` 内置槽位；支持 `transient` 倒计时与 `persistent` 常驻、`dedupeKey` 原地更新、每分钟速率限制、最近 50 条历史、Windows Toast 融合（`source: 'router' \| 'windows'` + `dismissedWindowsNotifications` `id -> arrivalTimeMs` 清除掩码与自动 GC）及 `userdata/notifications.json` 原子持久化；`getStateForRemote()` 默认剥离 `source === 'windows'`。 |
 | `explorer-preview.ts` | `createExplorerPreviewRegistry`、`EXPLORER_PREVIEW_CSP` | 为文件浏览器生成 16 字节随机令牌 `sa-preview://media/<token>`（LRU 上限 64），仅转发 `range`/`if-range` 头并强制严格 CSP 与 `nosniff`。 |
 
 ---
@@ -137,7 +141,7 @@ packages/host-kernel/
 - 独立于 Electron JS 线程运行，将低级键鼠钩子线程与 WinEvent/任务栏 IPC 线程物理隔离，避免 `explorer.exe` 卡顿触发 `LowLevelHooksTimeout`。
 - 接受可选 `argv[1]` 父进程 PID，父进程崩溃时自动退出并清理钩子与任务栏状态。
 - **stdout**：换行分隔 JSON 事件（`EV_READY`、`EV_ALT_TAB`、`EV_ALT_SHIFT_TAB`、`EV_ALT_RELEASE`、`EV_NAV_*`、`EV_WIN_FOREGROUND`、`EV_WIN_DRAG_*` 等）。
-- **stdin**：按行指令（`pause`/`resume`/`reset`、`wind-pause`/`wind-resume`、`tiling-pause`/`tiling-resume`、`winarrow-pause`/`winarrow-resume`、`overlay-arm`/`overlay-disarm`、`appbar-track`/`appbar-untrack`/`appbar-clear`、`taskbar-hide`/`taskbar-autohide`/`taskbar-restore`、`tray-overflow-toggle`、`quit`）。沉浸隐藏任务栏期间，`sa-key-hook.exe` 仅保留轻量右下角热区驻留检测并上报 `tray-corner-hover` 事件，不再裁剪 `Shell_TrayWnd`；自制扁平 `#tray-popup` 与原生左/右键菜单调用交由 `sa-tray-bridge.exe` 承接。
+- **stdin**：按行指令（`pause`/`resume`/`reset`、`wind-pause`/`wind-resume`、`tiling-pause`/`tiling-resume`、`winarrow-pause`/`winarrow-resume`、`overlay-arm`/`overlay-disarm`、`appbar-track`/`appbar-untrack`/`appbar-clear`、`taskbar-hide`/`taskbar-autohide`/`taskbar-restore`、`tray-overflow-toggle`、`quit`）。沉浸隐藏任务栏期间，`sa-key-hook.exe` 仅保留轻量右下角热区驻留检测并上报 `tray-corner-hover` 事件，不再裁剪 `Shell_TrayWnd`；自制扁平 `#tray-popup` 与原生左/右键菜单调用在 Phase D 已完全交由 `tray-proxy` 承接。
 
 ### 3. `native/win-launcher.c`（`sa-win-launcher.exe`）
 
@@ -150,6 +154,22 @@ packages/host-kernel/
 - 子命令：`clip-set <copy|cut> <paths...>` / `clip-get` / `clip-clear`（读写 `CF_HDROP` 与 `CFSTR_PREFERREDDROPEFFECT`）、`properties <path>`（弹出原生属性窗）、`menu <x> <y> <path>` / `bgmenu <x> <y> <dir>`（`IContextMenu2/3` 物理像素坐标原生右键菜单）。
 - `menu` / `bgmenu` 在 `InvokeCommand` 后立即向 stdout 输出结果 JSON 并关闭管道，随后通过 `MsgWaitForMultipleObjects` 非阻塞托管非模态子窗口，避免宿主 RPC 阻塞或强杀属性对话框。
 
+### 5. `native/` Rust 原生底座（Phase A–D 已完成 · `sa-native-core.exe` & `sa-inproc-shim.node`）
+
+独立 Rust Workspace 位于仓库根 `native/`（`sa-core`、`sa-protocol`、`sa-win32`、`sa-inproc-shim`、`sa-daemon`），锁定 `windows = "=0.62.2"`，并通过 `native/deny.toml` 严拒 GPL/LGPL/AGPL/MPL 传递依赖：
+- 双 Release Profile：`[profile.release]` 保留 `panic = "unwind"` 构建 `out/native/sa-inproc-shim.node`（`< 400` 行零额外 crate 的 N-API v8 同进程垫片，全部导出包 `catch_unwind`，承载 `clampWindowPosToBottom`、`DwmRegisterThumbnail*`、自身窗 `DwmSetWindowAttribute`、`signalLauncherReady`、`getPhysicalWindowRect`）；`[profile.release-daemon]` 使用 `lto = "fat"`、`opt-level = "z"`、`strip = true`、`panic = "abort"` 构建 `out/native/sa-native-core.exe`。
+- Phase B 默认启用 `SUPERAGENT_NATIVE_BACKEND=rust`（支持 `legacy` / `fallback` 显式回退）：除 Phase A 的键鼠钩子、透明穿透任务栏保活、隐藏 `WS_POPUP` 顶层 AppBar、`--watch` 守卫与 `--shell-context` 外，新增 `winevent-wm`（全屏 UWP `ApplicationFrameWindow` 补扫、`IPropertyStore` 浏览器多 Profile、跨 DPI 双次 `SetWindowPos`、`WorkerW` 挂载、顶置带与全屏覆盖镜像）、`drives.rs`（逻辑盘超时保护）、`apps.rs`（`FOLDERID_AppsFolder` + 桌面 `.lnk`/`.url` + Steam + 卸载项，`REG_EXPAND_SZ` 展开环境变量）、`icons.rs`（MSIX `unplated` 深浅色图 + `IExtractIconW` / `SHDefExtractIconW` 无泄漏提取 + `WM_GETICON` 300ms 回退 + 512 LRU + P2 `BinaryChunk`）及 `files.rs`（Everything `QUERY2W` 500ms + `ChangeWindowMessageFilterEx` → WinRT `OnlyUseIndexer` → 受限遍历三级搜索，受 `searchBackend` 配置控制）。
+- **Phase C 新增**：
+  - `sa-core::tray_state`：零 panic `NOTIFYICONDATA`（32/64 位 V1–V4）与 `Shell_NotifyIconGetRect` 解析/打包、GUID/HWND 建键、稳定 `pin_key`、2.5s `>= 2` 次空帧交替闪烁检测、`MODIFY` adopt、`SETVERSION` v3/v4 与 `is_self` 判定。
+  - `sa-win32::tray`（独立 `tray-proxy` 线程）：与 `explorer-queue` 仅经无锁 `ShellTrayAtomics` 通信、零共享锁、禁用 `FindWindowW("Shell_TrayWnd", NULL)`；`ChangeWindowMessageFilterEx` 放行提权消息；`dwData = 1` 过滤 `electronPid` 标记 `isSelf: true` 防自环、`dwData = 3` 响应 `#tray-popup` 上报物理矩形、`dwData = 0` 经 `shlwapi.dll`（序号 7–10）重封送 `APPBARDATA` 并屏蔽隐藏态 `ABM_GETAUTOHIDEBAR(EX)`；`TaskbandHWND` 代理（`SuperagentTasks` + `Superagent.RealTasks` 属性备份，退出/`--watch`/`--restore` 还原）；`[3s, 12s, 40s]` 定向补齐存量图标（每窗最多 8 次）。
+  - `sa-win32::keys` 与 `sa-win32::indicator`：接入 `StartMenuExperienceHost` `SC_TASKLIST` 开始菜单拦截（上报 `start-menu-intercepted`）及可选 Band 18 OSD 指示器控制器（默认关闭，150ms 音量/亮度窗口期透明化，退出/`--watch`/`--restore` 还原）；`sa-daemon` `shell-io-*` 短命线程增加 6 并发信号量上限。
+  - **Phase D 完结**：
+    - `sa-core::notify_xml`（Toast XML 实体解码、模板变量替换、FILETIME 转换、过期/重启失效过滤）与 `sa-core::clipboard_filter`（三大密码管理器排除格式 + 线性时间密钥/Token 扫描二道防线 + 环形历史）。
+    - `sa-win32` 按需惰性 `winrt-system` 模块（默认全部关闭、零常驻线程）：`notify.rs`（`wpndatabase.db`/`-wal`/`-shm` 三联共享拷贝 + `LOAD_LIBRARY_SEARCH_SYSTEM32` 动态加载系统内置 `winsqlite3.dll` + 150ms×2 重试 + 临时目录 RAII 清理 + `INotificationActivationCallback`；零 `rusqlite` / `libsqlite3-sys` 依赖）、`audio_media.rs`（SMTC 元数据/P2 `BinaryChunk` 封面/播放控制 + CoreAudio 混音/设备切换/应用音量/麦克风摄像头隐私占用）、`quick_settings.rs`（Wi-Fi/VPN/飞行模式/热点、蓝牙 Container ID 电量、DDC/CI + LCD 背光亮度、电源模式与安全弹出）、`clipboard.rs`（三大排除格式 + fail-closed `CanIncludeInClipboardHistory` + DPAPI 加密落盘 + 按需 `Windows.Media.Ocr`）。
+    - **4 处沙箱权限同步**与远程隔离：新增敏感权限 `sys.notify`、`sys.media`、`sys.audio`、`sys.quickSettings`、`clipboard.history`（同步至 `manifest.ts`、`schemas.ts`、`sandbox-host.ts` `METHOD_PERMISSION_MAP` 与 `handlePluginCall()` 白名单，禁止插件调用 `*.configure` / `nativeSystem.*`）；`RemoteBridgeService` 禁止上述前缀并默认剥离 `source === 'windows'` 系统通知。
+    - **退役遗留组件**：已删除 `packages/host-kernel/native/tray-bridge.c`、`out/native/sa-tray-bridge.exe` 与 `packages/host-kernel/src/services/system-tray-matcher.ts`；`trayBackend: 'uia-legacy'` 返回 `tray_bridge_retired`。
+- **第三方插件安全黑名单**：`bundle-security.ts`、`jit-compiler.ts` 与 `scripts/superagent-pack.mjs` 中的 `'koffi'` 禁用项永久保留（`pnpm-workspace.yaml` 已移除残留 `koffi: true`）。
+
 ---
 
 ## 六、宿主核心 RPC 命名空间汇总
@@ -160,9 +180,10 @@ packages/host-kernel/
 | `config.*` / `scene.*` / `storage.*` / `fs.*` | `config-patch.ts` | `config.getMerged`、`config.setPluginEnabled`、`config.rollbackPatch`、`scene.load/save`、`storage.*`、`fs.*` |
 | `inspect.*` | `inspect-host.ts` | 运行时自省快照查询 |
 | `sandbox.*` / `permission.*` / `bundleImport.*` / `plugin.*` | `sandbox-host.ts` | `sandbox.listPlugins`、`sandbox.killPlugin/restartPlugin/destroyPlugin`、`sandbox.tier2.*`、`permission.respond`、`bundleImport.respond`、`plugin.exportDeskp/exportDeskpV2/importDeskp` |
-| `os.*` / `clipboard.*` | `os-bridge.ts`、`bootstrap.ts` | `os.scanApps`、`os.getAppIcons`、`os.launchApp`、`os.searchFiles`、`os.listWindowsEnriched`、`os.focusWindow/closeWindow/moveWindow`、`os.attachDesktop/detachDesktop`、`os.setTaskbarMode`、`clipboard.readText/writeText` |
+| `os.*` / `clipboard.*` | `os-bridge.ts`、`bootstrap.ts` | `os.scanApps`、`os.getAppIcons`、`os.launchApp`、`os.searchFiles`、`os.listWindowsEnriched`、`os.focusWindow/closeWindow/moveWindow`、`os.attachDesktop/detachDesktop`、`os.setTaskbarMode`、`os.listTrayItems/invokeTrayItem/openTrayItemContextMenu/reportTrayItemRects`、`clipboard.readText/writeText` |
 | `edgeDock.*` | `edge-dock-manager.ts` | `edgeDock.list/getState/open/collapse/setPinned/pointerEnter/pointerLeave/updateDynamicHeight` |
 | `notifications.*` | `notification-center.ts` | `notifications.getState/dismiss/dismissAll/clearHistory/setFolded/toggleDrawer/openHistory/triggerAction` |
+| `nativeSystem.*` / `sysNotify.*` / `media.*` / `audio.*` / `quickSettings.*` / `clipboardHistory.*` | `native-system-services.ts` | 各子系统开关配置（仅宿主内部）、Windows 通知读取/激活/清除、SMTC 媒体控制、CoreAudio 混音、快速设置与加密剪贴板历史/OCR |
 | `shell.*` | `bootstrap.ts` | `shell.syncTheme`、`shell.getAppearance/setAppearance`、`shell.openAgentSettings`、`shell.toggleEditMode`、`shell.getExternalEdgeDrawers`、`shell.rebootHost`、`shell.openRecovery`、`shell.exitPanicMode`、`shell.quit` |
 
 ---
@@ -175,7 +196,9 @@ packages/host-kernel/
 - [`../06-多显示器屏幕支持.md`](../06-多显示器屏幕支持.md)
 - [`../10-边缘贴边挂载与下拉插件.md`](../10-边缘贴边挂载与下拉插件.md)
 - [`../15-路由通知中心与顶部下拉通知窗.md`](../15-路由通知中心与顶部下拉通知窗.md)
+- [`../19-Rust原生底座与Windows外壳深度接管方案.md`](../19-Rust原生底座与Windows外壳深度接管方案.md)
 - [`../../tests/host-cordis-kernel.test.ts`](../../tests/host-cordis-kernel.test.ts)
+- [`../../tests/native-core-transport.test.ts`](../../tests/native-core-transport.test.ts)
 - [`../../tests/sandbox-and-os-bridge.test.ts`](../../tests/sandbox-and-os-bridge.test.ts)
 - [`../../tests/phase7-prebuilt-bundle.test.ts`](../../tests/phase7-prebuilt-bundle.test.ts)
 - [`../../tests/phase30-router-notifications.test.ts`](../../tests/phase30-router-notifications.test.ts)

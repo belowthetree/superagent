@@ -1,0 +1,13 @@
+[package]
+name = "sa-inproc-shim"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sa_inproc_shim"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

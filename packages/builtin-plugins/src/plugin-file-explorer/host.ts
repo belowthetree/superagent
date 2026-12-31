@@ -13,6 +13,7 @@ import {
   isWindowsStylePath,
   normalizeExplorerConfig,
   normalizeFsPath,
+  resolveNativeBackendMode,
   toFsPathKey,
   type ExplorerConfig,
   type ExplorerDirListing,
@@ -250,12 +251,21 @@ export class FileExplorerService extends Service {
     return Boolean(process.env.VITEST || process.env.VITEST_WORKER_ID)
   }
 
-  private getShellContextExe(): string | null {
+  private getShellContextCommand(): { exe: string; prefixArgs: string[] } | null {
     if (this.isNativeShellBlocked()) return null
-    const candidate = resolveUnpackedPath(
-      path.join(this.ownerCtx.hostDeps.repoRoot, 'out', 'native', 'sa-shell-context.exe')
+    const nativeDir = path.join(this.ownerCtx.hostDeps.repoRoot, 'out', 'native')
+    const nativeCoreExe = resolveUnpackedPath(
+      this.ownerCtx.hostDeps.nativeCorePath ?? path.join(nativeDir, 'sa-native-core.exe')
     )
-    return fs.existsSync(candidate) ? candidate : null
+    const legacyExe = resolveUnpackedPath(path.join(nativeDir, 'sa-shell-context.exe'))
+    const backendMode = this.ownerCtx.hostDeps.nativeBackendMode ?? resolveNativeBackendMode()
+    if ((backendMode === 'rust' || !fs.existsSync(legacyExe)) && fs.existsSync(nativeCoreExe)) {
+      return { exe: nativeCoreExe, prefixArgs: ['--shell-context'] }
+    }
+    if (fs.existsSync(legacyExe)) {
+      return { exe: legacyExe, prefixArgs: [] }
+    }
+    return null
   }
 
   private async resolveNonCollidingPath(
@@ -852,22 +862,26 @@ export class FileExplorerService extends Service {
     }
     this.fileClipboard = cleanPaths.length > 0 ? { effect: normEffect, paths: cleanPaths } : null
 
-    const exe = this.getShellContextExe()
+    const shellCmd = this.getShellContextCommand()
     if (cleanPaths.length === 0) {
       this.nativeClipboardSynced = false
-      if (exe) {
-        await execFileAsync(exe, ['clip-clear'], {
+      if (shellCmd) {
+        await execFileAsync(shellCmd.exe, [...shellCmd.prefixArgs, 'clip-clear'], {
           windowsHide: true,
           timeout: 3000,
         }).catch(() => undefined)
       }
-    } else if (exe) {
+    } else if (shellCmd) {
       try {
-        const { stdout } = await execFileAsync(exe, ['clip-set', normEffect, ...cleanPaths], {
-          windowsHide: true,
-          timeout: 4000,
-          encoding: 'utf8',
-        })
+        const { stdout } = await execFileAsync(
+          shellCmd.exe,
+          [...shellCmd.prefixArgs, 'clip-set', normEffect, ...cleanPaths],
+          {
+            windowsHide: true,
+            timeout: 4000,
+            encoding: 'utf8',
+          }
+        )
         const parsed = JSON.parse(stdout || '{}') as { ok?: boolean }
         this.nativeClipboardSynced = Boolean(parsed?.ok)
       } catch {
@@ -885,10 +899,10 @@ export class FileExplorerService extends Service {
   }
 
   async getFileClipboard(): Promise<{ effect: 'copy' | 'cut' | 'none'; paths: string[] }> {
-    const exe = this.getShellContextExe()
-    if (exe) {
+    const shellCmd = this.getShellContextCommand()
+    if (shellCmd) {
       try {
-        const { stdout } = await execFileAsync(exe, ['clip-get'], {
+        const { stdout } = await execFileAsync(shellCmd.exe, [...shellCmd.prefixArgs, 'clip-get'], {
           windowsHide: true,
           timeout: 3000,
           encoding: 'utf8',
@@ -1070,24 +1084,25 @@ export class FileExplorerService extends Service {
     this.invalidateCache(normTarget)
 
     if (clip.effect === 'cut') {
-      const exe = this.getShellContextExe()
+      const shellCmd = this.getShellContextCommand()
       if (errors.length === 0 && (hadCutMove || pastedPaths.length > 0)) {
         this.fileClipboard = null
         this.nativeClipboardSynced = false
-        if (exe) {
-          await execFileAsync(exe, ['clip-clear'], { windowsHide: true, timeout: 3000 }).catch(
-            () => undefined
-          )
+        if (shellCmd) {
+          await execFileAsync(shellCmd.exe, [...shellCmd.prefixArgs, 'clip-clear'], {
+            windowsHide: true,
+            timeout: 3000,
+          }).catch(() => undefined)
         }
       } else if (errors.length > 0 && hadCutMove) {
         this.fileClipboard =
           failedCutSources.length > 0 ? { effect: 'cut', paths: failedCutSources } : null
-        if (exe) {
+        if (shellCmd) {
           if (failedCutSources.length > 0) {
             try {
               const { stdout } = await execFileAsync(
-                exe,
-                ['clip-set', 'cut', ...failedCutSources],
+                shellCmd.exe,
+                [...shellCmd.prefixArgs, 'clip-set', 'cut', ...failedCutSources],
                 { windowsHide: true, timeout: 4000, encoding: 'utf8' }
               )
               const parsed = JSON.parse(stdout || '{}') as { ok?: boolean }
@@ -1097,9 +1112,10 @@ export class FileExplorerService extends Service {
             }
           } else {
             this.nativeClipboardSynced = false
-            await execFileAsync(exe, ['clip-clear'], { windowsHide: true, timeout: 3000 }).catch(
-              () => undefined
-            )
+            await execFileAsync(shellCmd.exe, [...shellCmd.prefixArgs, 'clip-clear'], {
+              windowsHide: true,
+              timeout: 3000,
+            }).catch(() => undefined)
           }
         } else {
           this.nativeClipboardSynced = false
@@ -1309,10 +1325,10 @@ export class FileExplorerService extends Service {
   showProperties(targetPath: string): { ok: boolean; error?: string } {
     const normPath = normalizeFsPath(targetPath)
     if (!normPath) return { ok: false, error: '无效的路径' }
-    const exe = this.getShellContextExe()
-    if (!exe) return { ok: false, error: '当前环境不支持原生属性对话框' }
+    const shellCmd = this.getShellContextCommand()
+    if (!shellCmd) return { ok: false, error: '当前环境不支持原生属性对话框' }
     try {
-      const child = spawn(exe, ['properties', normPath], {
+      const child = spawn(shellCmd.exe, [...shellCmd.prefixArgs, 'properties', normPath], {
         detached: true,
         stdio: 'ignore',
         windowsHide: false,
@@ -1332,8 +1348,8 @@ export class FileExplorerService extends Service {
   }): Promise<{ ok: boolean; invoked: boolean; error?: string }> {
     const normPath = normalizeFsPath(opts?.path ?? '')
     if (!normPath) return { ok: false, invoked: false, error: '无效的路径' }
-    const exe = this.getShellContextExe()
-    if (!exe) return { ok: false, invoked: false, error: '当前环境不支持原生右键菜单' }
+    const shellCmd = this.getShellContextCommand()
+    if (!shellCmd) return { ok: false, invoked: false, error: '当前环境不支持原生右键菜单' }
     const cmd = opts.kind === 'background' ? 'bgmenu' : 'menu'
     const rawDipX = Number.isFinite(opts.screenX) ? opts.screenX : 0
     const rawDipY = Number.isFinite(opts.screenY) ? opts.screenY : 0
@@ -1391,10 +1407,14 @@ export class FileExplorerService extends Service {
       }
 
       try {
-        child = spawn(exe, [cmd, String(px.x), String(px.y), normPath], {
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-        })
+        child = spawn(
+          shellCmd.exe,
+          [...shellCmd.prefixArgs, cmd, String(px.x), String(px.y), normPath],
+          {
+            stdio: ['ignore', 'pipe', 'ignore'],
+            windowsHide: true,
+          }
+        )
       } catch (err) {
         finish({ ok: false, invoked: false, error: friendlyFsError(err) })
         return

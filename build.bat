@@ -90,12 +90,13 @@ call :require_tool tar "未找到 Windows 内置 tar 命令，无法打包便携
 if errorlevel 1 goto :fail
 
 node "scripts\build-native-hook.mjs" --check-compiler
+node "scripts\build-native-core.mjs" --check-compiler
 
 REM 检查是否有正在运行的实例占用原生二进制文件
-for %%P in (superagent.exe superagent-runtime.exe sa-key-hook.exe) do (
+for %%P in (superagent.exe superagent-runtime.exe sa-key-hook.exe sa-native-core.exe) do (
   tasklist /FI "IMAGENAME eq %%P" /NH 2>nul | find /i "%%P" >nul
   if not errorlevel 1 (
-    echo [警告] 检测到 %%P 正在运行，建议先退出运行中的实例以免文件被占用。
+    echo [警告] 检测到 %%P 正在运行，建议先退出运行中的实例以免文件被占用（sa-native-core.exe 请一并检查残留 --watch 守卫进程）。
   )
 )
 
@@ -168,6 +169,12 @@ if not exist "out\native\sa-win-launcher.exe" (
 )
 if not exist "out\native\sa-key-hook.exe" (
   echo [警告] 未生成全局键盘钩子: out\native\sa-key-hook.exe（需安装 MinGW-w64 gcc 或 MSVC 后重新构建以启用全局钩子）。
+)
+if not exist "out\native\sa-native-core.exe" (
+  echo [警告] 未生成 Rust 原生底座: out\native\sa-native-core.exe（需安装 Rust MSVC 工具链后重新构建以启用 SUPERAGENT_NATIVE_BACKEND=rust）。
+)
+if not exist "out\native\sa-inproc-shim.node" (
+  echo [警告] 未生成同进程垫片: out\native\sa-inproc-shim.node（需安装 Rust MSVC 工具链后重新构建以启用同进程 DWM 缩略图与桌面置底夹紧）。
 )
 
 REM [5/5] 打包便携包

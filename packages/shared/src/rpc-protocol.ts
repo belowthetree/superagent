@@ -7,6 +7,7 @@ import type { WindowRule } from './window-rules'
 import type { AgentConfig, ReasoningOptionItem } from './agent'
 import type { RemoteBridgeConfig } from './remote'
 import type { EdgeDockPluginState } from './edge-dock'
+import type { NativeSystemConfig } from './native-system'
 import type {
   RouterStatusSummary,
   SandboxEmitTriggerInput,
@@ -20,6 +21,7 @@ export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-
 
 export type SystemTrayItemSource = 'pinned' | 'overflow' | 'system'
 export type SystemTrayItemKind = 'app' | 'system'
+export type TrayBackendMode = 'proxy' | 'uia-legacy'
 export type SystemTraySystemKind =
   | 'ime-mode'
   | 'ime-layout'
@@ -40,6 +42,10 @@ export interface SystemTrayItem {
   glyph?: string
   iconDataUrl?: string
   isSelf?: boolean
+  pinKey?: string
+  flashing?: boolean
+  proxyKey?: string
+  origin?: 'proxy' | 'native-system' | 'uia'
 }
 
 export interface SystemTrayListResult {
@@ -56,6 +62,15 @@ export interface SystemTrayActionRequest {
   isSelf?: boolean
   screenX?: number
   screenY?: number
+  id?: string
+  proxyKey?: string
+  rectPx?: SimpleRect
+}
+
+export interface SystemTrayItemRectReport {
+  id: string
+  proxyKey?: string
+  rectPx: SimpleRect
 }
 
 export interface RpcRequest {
@@ -556,6 +571,8 @@ export type DesktopLayerMode = 'bottom-lock' | 'workerw' | 'detached'
 
 export type TaskbarMode = 'immersive' | 'autohide' | 'native'
 
+export type SearchBackendMode = 'auto' | 'everything' | 'windows-index' | 'fallback'
+
 export interface TaskbarStatus {
   supported: boolean
   mode: TaskbarMode
@@ -745,6 +762,10 @@ export interface DeskBundleConfig {
   altTabTakeover?: boolean
   winDTakeover?: boolean
   taskbarMode?: TaskbarMode
+  searchBackend?: SearchBackendMode
+  trayBackend?: TrayBackendMode
+  osdTakeover?: boolean
+  nativeSystem?: Partial<NativeSystemConfig>
   monitors?: Partial<MonitorsConfig>
   appearance?: Partial<AppearanceConfig>
   agent?: Partial<AgentConfig>
@@ -763,6 +784,10 @@ export interface DeskPatchConfig {
   altTabTakeover?: boolean
   winDTakeover?: boolean
   taskbarMode?: TaskbarMode
+  searchBackend?: SearchBackendMode
+  trayBackend?: TrayBackendMode
+  osdTakeover?: boolean
+  nativeSystem?: Partial<NativeSystemConfig>
   activeLlmProvider?: string
   llmProviders?: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   monitors?: Partial<MonitorsConfig>
@@ -784,6 +809,10 @@ export interface MergedDeskConfig {
   altTabTakeover: boolean
   winDTakeover: boolean
   taskbarMode: TaskbarMode
+  searchBackend?: SearchBackendMode
+  trayBackend?: TrayBackendMode
+  osdTakeover?: boolean
+  nativeSystem: NativeSystemConfig
   activeLlmProvider: string
   llmProviders: Record<string, Omit<LlmProviderConfig, 'hasApiKey'>>
   monitors: MonitorsConfig

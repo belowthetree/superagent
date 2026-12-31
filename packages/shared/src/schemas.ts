@@ -9,6 +9,7 @@ import {
   type NotificationActionKind,
 } from './notification'
 import { MAX_ACTIVE_AGENTS_PER_SESSION } from './agent'
+import { DEFAULT_NATIVE_SYSTEM_CONFIG, type NativeSystemConfig } from './native-system'
 import type { TriggerDetailBlock, TriggerProgressSnapshot } from './router'
 
 // ---- Edge Dock Schemas ----
@@ -99,6 +100,8 @@ export const PluginRouterDetailViewDeclarationSchema = z.object({
   defaultHeightDip: z.number().int().min(120).max(720).optional(),
 })
 
+export const PluginPermissionSchema = z.enum(PLUGIN_PERMISSIONS)
+
 export const DeskPluginManifestSchema = z.object({
   id: z.string().regex(PLUGIN_ID_REGEX, 'Plugin id must match /^[a-z0-9][a-z0-9._-]{1,63}$/'),
   name: z.string().min(1).max(80),
@@ -109,7 +112,7 @@ export const DeskPluginManifestSchema = z.object({
   mountMode: z.enum(['canvas-widget', 'edge-dock', 'floating-window', 'overlay', 'headless']),
   edgeDock: EdgeDockConfigSchema.optional(),
   defaultRect: PluginRectSchema,
-  permissions: z.array(z.enum(PLUGIN_PERMISSIONS)).default([]),
+  permissions: z.array(PluginPermissionSchema).default([]),
   propsSchema: PropsSchema.optional(),
   hasHostScript: z.boolean().optional(),
   builtin: z.boolean().optional(),
@@ -847,11 +850,18 @@ export const RouterNotifyDismissInputSchema = z
     message: 'notificationId、dedupeKey、all 至少指定一项',
   })
 
+export const NotificationSourceSchema = z.enum(['router', 'windows'])
+
 export const DesktopNotificationSchema = z.object({
   id: z.string().trim().min(1).max(120),
   routerId: z.string().trim().min(1).max(120),
   routerName: z.string().max(120).optional(),
   dedupeKey: z.string().min(1).max(120).optional(),
+  source: NotificationSourceSchema.optional(),
+  externalAppId: z.string().max(240).optional(),
+  windowsToastId: z.string().max(120).optional(),
+  windowsArrivalTimeMs: z.number().finite().optional(),
+  windowsLaunchArgs: z.string().max(2000).optional(),
   title: z.string().min(1).max(80),
   message: z.string().min(1).max(1000),
   level: NotificationLevelSchema,
@@ -871,3 +881,42 @@ export const DesktopNotificationSchema = z.object({
   updatedAt: z.number().finite(),
   closedAt: z.number().finite().optional(),
 })
+
+// ---- Native Backend Mode Schemas (Phase B/C) ----
+
+export const SearchBackendModeSchema = z.enum([
+  'auto',
+  'everything',
+  'windows-index',
+  'fallback',
+])
+
+export const TrayBackendModeSchema = z.enum(['proxy', 'uia-legacy'])
+
+export function normalizeTrayBackendMode(raw: unknown): 'proxy' | 'uia-legacy' {
+  return raw === 'uia-legacy' ? 'uia-legacy' : 'proxy'
+}
+
+// ---- Phase D Native System Subsystem Schemas ----
+
+export const NativeSystemConfigSchema = z.object({
+  sysNotify: z.boolean().default(false),
+  media: z.boolean().default(false),
+  audio: z.boolean().default(false),
+  quickSettings: z.boolean().default(false),
+  clipboardHistory: z.boolean().default(false),
+})
+
+export function normalizeNativeSystemConfig(raw: unknown): NativeSystemConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_NATIVE_SYSTEM_CONFIG }
+  }
+  const rec = raw as Record<string, unknown>
+  return {
+    sysNotify: Boolean(rec.sysNotify),
+    media: Boolean(rec.media),
+    audio: Boolean(rec.audio),
+    quickSettings: Boolean(rec.quickSettings),
+    clipboardHistory: Boolean(rec.clipboardHistory),
+  }
+}

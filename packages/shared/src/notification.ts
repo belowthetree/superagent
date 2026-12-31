@@ -32,6 +32,7 @@ export const NOTIFICATION_PEEK_HEIGHT_DIP = 22
 export type NotificationLevel = z.infer<typeof NotificationLevelSchema>
 export type NotificationDisplayMode = z.infer<typeof NotificationDisplayModeSchema>
 export type NotificationStatus = z.infer<typeof NotificationStatusSchema>
+export type NotificationSource = 'router' | 'windows'
 export type NotificationActionKind = z.infer<typeof NotificationActionKindSchema>
 export type NotificationActionInput = z.infer<typeof NotificationActionInputSchema>
 export type NotificationAction = z.infer<typeof NotificationActionSchema>
@@ -44,6 +45,11 @@ export interface DesktopNotification {
   routerId: string
   routerName?: string
   dedupeKey?: string
+  source?: NotificationSource
+  externalAppId?: string
+  windowsToastId?: string
+  windowsArrivalTimeMs?: number
+  windowsLaunchArgs?: string
   title: string
   message: string
   level: NotificationLevel

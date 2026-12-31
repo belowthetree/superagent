@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,6 +11,7 @@ import {
 } from '@superagent/shared'
 import {
   IpcGatewayService,
+  NamedPipeTransport,
   OSBridgeService,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
@@ -213,12 +215,28 @@ describe('OSBridgeService.getAppIcons', () => {
     }))
     const readShortcutLink = vi.fn(() => ({ target: fakeExe, icon: '', iconIndex: 0 }))
 
+    const nativeCoreExe = path.resolve(__dirname, '..', 'out', 'native', 'sa-native-core.exe')
+    const hasLiveCore = process.platform === 'win32' && fs.existsSync(nativeCoreExe)
+    const transport = hasLiveCore
+      ? new NamedPipeTransport({
+          binaryPath: nativeCoreExe,
+          userdataDir: path.join(dir, 'userdata'),
+          electronPid: process.pid,
+          disableShellTakeover: true,
+          disableHooks: true,
+          autoRestart: false,
+        })
+      : undefined
+    if (transport) await transport.connect()
+
     const ctx = new Context()
     ctx.provide('hostDeps', {
       userdataDir: path.join(dir, 'userdata'),
       repoRoot: dir,
       sharedRuntimeDir: path.join(dir, 'shared-runtime'),
       autoGrantPermissions: true,
+      disableWin32Mutations: true,
+      ...(transport ? { nativeTransport: transport } : {}),
     } satisfies HostRuntimeDeps)
     new IpcGatewayService(ctx)
     const osBridge = new OSBridgeService(ctx, {
@@ -235,9 +253,11 @@ describe('OSBridgeService.getAppIcons', () => {
       expect(readShortcutLink).toHaveBeenCalledWith(fakeLnk)
       expect(getFileIcon).toHaveBeenCalledWith(fakeExe, { size: 'normal' })
       expect(first['notepad.exe']).toMatch(/^data:image\/png;base64,/)
-      const png = Buffer.from(first['notepad.exe'].slice('data:image/png;base64,'.length), 'base64')
-      expect(png.readUInt32BE(16)).toBe(64)
-      expect(png.readUInt32BE(20)).toBe(64)
+      if (hasLiveCore) {
+        const png = Buffer.from(first['notepad.exe'].slice('data:image/png;base64,'.length), 'base64')
+        expect(png.readUInt32BE(16)).toBe(64)
+        expect(png.readUInt32BE(20)).toBe(64)
+      }
     }
 
     const callsAfterFirst = getFileIcon.mock.calls.length
@@ -251,6 +271,7 @@ describe('OSBridgeService.getAppIcons', () => {
       expect(notepad?.icon).toBe(first['notepad.exe'])
     }
 
+    if (transport) await transport.shutdown(1500)
     await ctx.fiber.dispose()
   })
 

@@ -328,13 +328,12 @@ describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', 
     await ctx.fiber.dispose()
   })
 
-  it('loads koffi Win32 bridge on Windows and scans local applications', async () => {
+  it('loads sa-inproc-shim on Windows, blocks real mutations in tests, and scans local applications', async () => {
     const { ctx, osBridge } = await setupEnv()
     if (process.platform === 'win32') {
       expect(osBridge.isWin32Loaded()).toBe(true)
       const wins = osBridge.listOpenWindows()
       expect(Array.isArray(wins)).toBe(true)
-      // 在 Vitest 单测环境下，未 mock 的真实 OSBridgeService 必须硬拦截一切宿主机窗口写操作
       const sampleHwnd = wins[0]?.hwnd ?? '12345'
       expect(
         osBridge.applyWindowRectsBatch([{ hwnd: sampleHwnd, rect: { x: 0, y: 40, w: 600, h: 400 } }])

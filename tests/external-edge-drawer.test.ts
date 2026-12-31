@@ -20,6 +20,7 @@ import {
   EdgeDockManagerService,
   ExternalEdgeDrawerController,
   IpcGatewayService,
+  MockNativeTransport,
   OSBridgeService,
   SandboxHostService,
   type ExternalEdgeDrawerDisplayLike,
@@ -27,26 +28,6 @@ import {
   type HostRuntimeDeps,
   type TopmostExternalWindowInfo,
 } from '@superagent/host-kernel'
-import {
-  DWMWA_CLOAKED,
-  DWMWA_EXTENDED_FRAME_BOUNDS,
-  GWL_EXSTYLE,
-  GWL_STYLE,
-  GW_OWNER,
-  SWP_ASYNCWINDOWPOS,
-  SWP_NOACTIVATE,
-  SWP_NOMOVE,
-  SWP_NOOWNERZORDER,
-  SWP_NOSIZE,
-  WS_CAPTION,
-  WS_EX_APPWINDOW,
-  WS_EX_LAYERED,
-  WS_EX_TOOLWINDOW,
-  WS_EX_TOPMOST,
-  WS_EX_TRANSPARENT,
-  WS_MAXIMIZEBOX,
-  WS_THICKFRAME,
-} from '../packages/host-kernel/src/services/os-win32-ffi'
 
 const tempDirs: string[] = []
 
@@ -98,106 +79,6 @@ function makeQqWindow(overrides: Partial<TopmostExternalWindowInfo> = {}): Topmo
     isNoActivate: false,
     ownerHwnd: '68222',
     ...overrides,
-  }
-}
-
-function writeUtf16(buf: Uint16Array, text: string): number {
-  const bytes = Buffer.from(text, 'utf16le')
-  const count = Math.min(buf.length, Math.floor(bytes.length / 2))
-  const view = new Uint16Array(bytes.buffer, bytes.byteOffset, count)
-  buf.set(view)
-  return count
-}
-
-interface FakeWinEntry {
-  hwnd: bigint
-  pid?: number
-  visible?: boolean
-  minimized?: boolean
-  cloaked?: number
-  windowClass?: string
-  title?: string
-  style?: number
-  exStyle?: number
-  owner?: bigint
-  rect: { left: number; top: number; right: number; bottom: number }
-  frameRect?: { left: number; top: number; right: number; bottom: number }
-}
-
-function buildMockWin32(windowsInZOrder: FakeWinEntry[], setWindowPosSpy?: ReturnType<typeof vi.fn>) {
-  const byHwnd = new Map<bigint, FakeWinEntry>(windowsInZOrder.map((w) => [w.hwnd, w]))
-  return {
-    koffi: {
-      pointer: (p: unknown) => p,
-      register: (fn: unknown) => fn,
-      unregister: () => undefined,
-    },
-    EnumWindowsProto: 'EnumWindowsProto',
-    EnumWindows: (cb: (hwnd: bigint, lParam: number) => boolean) => {
-      for (const w of windowsInZOrder) {
-        if (cb(w.hwnd, 0) === false) break
-      }
-      return true
-    },
-    IsWindow: (hwnd: bigint) => byHwnd.has(hwnd),
-    IsWindowVisible: (hwnd: bigint) => byHwnd.get(hwnd)?.visible !== false,
-    IsIconic: (hwnd: bigint) => Boolean(byHwnd.get(hwnd)?.minimized),
-    GetWindowThreadProcessId: (hwnd: bigint, pidPtr: number[]) => {
-      pidPtr[0] = byHwnd.get(hwnd)?.pid ?? 99999
-      return 1
-    },
-    DwmGetWindowAttribute: (hwnd: bigint, attr: number, outPtr: number[]) => {
-      if (attr === DWMWA_CLOAKED) {
-        outPtr[0] = byHwnd.get(hwnd)?.cloaked ?? 0
-        return 0
-      }
-      return -1
-    },
-    DwmGetWindowAttributeRect: (
-      hwnd: bigint,
-      attr: number,
-      rc: { left: number; top: number; right: number; bottom: number }
-    ) => {
-      if (attr !== DWMWA_EXTENDED_FRAME_BOUNDS) return -1
-      const w = byHwnd.get(hwnd)
-      if (!w?.frameRect) return -1
-      rc.left = w.frameRect.left
-      rc.top = w.frameRect.top
-      rc.right = w.frameRect.right
-      rc.bottom = w.frameRect.bottom
-      return 0
-    },
-    GetClassNameW: (hwnd: bigint, buf: Uint16Array) =>
-      writeUtf16(buf, byHwnd.get(hwnd)?.windowClass ?? 'Chrome_WidgetWin_1'),
-    GetWindowTextW: (hwnd: bigint, buf: Uint16Array) =>
-      writeUtf16(buf, byHwnd.get(hwnd)?.title ?? ''),
-    GetWindowRect: (
-      hwnd: bigint,
-      rc: { left: number; top: number; right: number; bottom: number }
-    ) => {
-      const w = byHwnd.get(hwnd)
-      if (!w) return false
-      rc.left = w.rect.left
-      rc.top = w.rect.top
-      rc.right = w.rect.right
-      rc.bottom = w.rect.bottom
-      return true
-    },
-    GetWindowLongPtrW: (hwnd: bigint, index: number) => {
-      const w = byHwnd.get(hwnd)
-      if (!w) return 0n
-      if (index === GWL_STYLE) return BigInt(w.style ?? 0)
-      if (index === GWL_EXSTYLE) return BigInt(w.exStyle ?? 0)
-      return 0n
-    },
-    GetWindow: (hwnd: bigint, cmd: number) =>
-      cmd === GW_OWNER ? (byHwnd.get(hwnd)?.owner ?? 0n) : 0n,
-    GetSystemMetrics: (idx: number) => (idx === 0 ? 3840 : 2160),
-    OpenProcess: () => 0n,
-    CloseHandle: () => true,
-    SetWindowPos:
-      setWindowPosSpy ??
-      vi.fn(() => true),
   }
 }
 
@@ -522,80 +403,45 @@ describe('EdgeDock horizontal avoidance & EdgeDockManagerService.setExternalOccu
 })
 
 describe('OSBridgeService topmost band scanner, Z-order placement & floating classification', () => {
-  it('scans only topmost band with early exit, includes toolwindow drawers, skips click-through, and places behind TopBar', async () => {
-    const { ctx, osBridge } = await createTempHostContext()
-    const setPosSpy = vi.fn(() => true)
-    const mock = buildMockWin32(
-      [
+  it('reads topmost band snapshot from NativeReadMirror and dispatches placeExternalWindowAfter via transport', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-ext-drawer-mirror-'))
+    tempDirs.push(dir)
+    const transport = new MockNativeTransport()
+    await transport.connect()
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      nativeTransport: transport,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx)
+
+    transport.emitMockEvent('mirror.delta', {
+      snapshotEpoch: 10,
+      topmostBandSnapshot: [
         {
-          hwnd: 68224n,
-          pid: 25484,
-          windowClass: 'TXGuiFoundation',
-          title: 'QQ',
-          style: WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX,
-          exStyle: WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-          owner: 68222n,
-          rect: { left: 3200, top: -1800, right: 3750, bottom: 75 },
-          frameRect: { left: 3237, top: -1782, right: 3720, bottom: 67 },
-        },
-        {
-          // Click-through layered topmost overlay should be skipped
-          hwnd: 70001n,
-          pid: 33333,
-          windowClass: 'DimFilter',
-          title: 'Dimmer',
-          exStyle: WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-          rect: { left: 0, top: 0, right: 3840, bottom: 2160 },
-        },
-        {
-          // Our TopBar window
-          hwnd: 67842n,
-          pid: process.pid,
-          windowClass: 'Chrome_WidgetWin_1',
-          title: 'superagent TopBar',
-          exStyle: WS_EX_TOPMOST,
-          rect: { left: 0, top: 0, right: 3840, bottom: 60 },
-        },
-        {
-          // First visible non-topmost window -> stops scan
-          hwnd: 80001n,
-          pid: 44444,
-          windowClass: 'Notepad',
-          title: 'Notes',
-          exStyle: WS_EX_APPWINDOW,
-          rect: { left: 200, top: 200, right: 1000, bottom: 800 },
-        },
-        {
-          // After first non-topmost -> must never be visited
-          hwnd: 80002n,
-          pid: 55555,
-          windowClass: 'TXGuiFoundation',
-          title: 'Unreachable',
-          exStyle: WS_EX_TOPMOST,
-          rect: { left: 100, top: -1000, right: 500, bottom: 65 },
+          externalWindows: [
+            {
+              hwnd: '68224',
+              pid: 25484,
+              processName: 'QQ.exe',
+              windowClass: 'TXGuiFoundation',
+              title: 'QQ',
+              boundsPx: { x: 3237, y: -1782, w: 483, h: 1849 },
+              zIndex: 0,
+              isToolWindow: true,
+              isAppWindow: false,
+              isLayered: true,
+              isNoActivate: false,
+              ownerHwnd: '68222',
+            },
+          ],
+          shellZByHwnd: { '67842': 2 },
         },
       ],
-      setPosSpy
-    )
-    const osbAny = osBridge as unknown as {
-      loadWin32: () => Record<string, unknown>
-      loadWin32ForMutation: () => Record<string, unknown>
-      classifyWindow: (
-        w32: unknown,
-        pid: number | undefined,
-        processName: string | undefined,
-        windowClass: string,
-        style: bigint,
-        exStyle: bigint,
-        owner: bigint,
-        isMinimized: boolean,
-        rect: { x: number; y: number; w: number; h: number },
-        monitorBoundsPx?: { x: number; y: number; w: number; h: number },
-        hwndStr?: string
-      ) => 'managed' | 'floating' | 'ignored'
-    }
-    osbAny.loadWin32 = () => mock
-    osbAny.loadWin32ForMutation = () => mock
+    })
 
     const scan = osBridge.scanTopmostBand(new Set(['67842']))
     expect(scan.externalWindows.map((w) => w.hwnd)).toEqual(['68224'])
@@ -604,68 +450,13 @@ describe('OSBridgeService topmost band scanner, Z-order placement & floating cla
     expect(scan.shellZByHwnd.get('67842')).toBe(2)
 
     expect(osBridge.placeExternalWindowAfter('68224', '67842')).toBe(true)
-    expect(setPosSpy).toHaveBeenCalledWith(
-      68224n,
-      67842n,
-      0,
-      0,
-      0,
-      0,
-      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
-    )
+    const fired = transport.fired.filter((f) => f.method === 'wm.placeAfter')
+    expect(fired.length).toBe(1)
+    expect(fired[0].params).toEqual({ hwnd: '68224', insertAfterHwnd: '67842' })
 
-    // classifyWindow: tracked HWND -> floating
-    const normalStyle = BigInt(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX)
     osBridge.setExternalEdgeDrawerHwnds(new Set(['90001']))
-    expect(
-      osbAny.classifyWindow(
-        mock,
-        25484,
-        'QQ.exe',
-        'TXGuiFoundation',
-        normalStyle,
-        BigInt(WS_EX_APPWINDOW),
-        0n,
-        false,
-        { x: 1000, y: 60, w: 480, h: 900 },
-        { x: 0, y: 0, w: 3840, h: 2160 },
-        '90001'
-      )
-    ).toBe('floating')
-
-    // classifyWindow: untracked topmost retracted drawer heuristic -> floating
-    expect(
-      osbAny.classifyWindow(
-        mock,
-        25484,
-        'ModernDrawer.exe',
-        'AppClass',
-        normalStyle,
-        BigInt(WS_EX_TOPMOST | WS_EX_APPWINDOW),
-        0n,
-        false,
-        { x: 3237, y: -1782, w: 483, h: 1849 },
-        { x: 0, y: 0, w: 3840, h: 2160 },
-        '90002'
-      )
-    ).toBe('floating')
-
-    // Normal chat window of the same QQ.exe remains managed
-    expect(
-      osbAny.classifyWindow(
-        mock,
-        25484,
-        'QQ.exe',
-        'TXGuiFoundation',
-        normalStyle,
-        BigInt(WS_EX_APPWINDOW),
-        0n,
-        false,
-        { x: 400, y: 120, w: 900, h: 700 },
-        { x: 0, y: 0, w: 3840, h: 2160 },
-        '90003'
-      )
-    ).toBe('managed')
+    expect(osBridge.isExternalEdgeDrawerHwnd('90001')).toBe(true)
+    expect(osBridge.isExternalEdgeDrawerHwnd('90003')).toBe(false)
 
     await ctx.fiber.dispose()
   })

@@ -630,6 +630,9 @@ export interface HostRuntimeDeps {
   tier2WorkerPath?: string
   sandboxPreloadPath?: string
   nativeHookPath?: string
+  nativeCorePath?: string
+  nativeBackendMode?: import('@superagent/shared').NativeBackendMode
+  nativeTransport?: import('@superagent/shared').NativeCoreTransport
   isSmokeTest?: boolean
   isLivenessTest?: boolean
   /** 显式禁用对宿主机真实 Win32 窗口/任务栏/AppBar 的修改操作（Vitest 单测环境默认自动禁用）。 */
@@ -803,9 +806,16 @@ export interface EdgeDockServiceContract {
 
 export interface NotificationCenterServiceContract {
   getState(): NotificationCenterState
+  getStateForRemote?(): NotificationCenterState
+  getDismissedWindowsNotifications?(): Record<string, number>
+  markWindowsNotificationDismissed?(toastId: string, arrivalTimeMs: number): boolean
+  syncWindowsNotifications?(items: readonly import('@superagent/shared').WindowsToastSnapshotItem[]): {
+    activeCount: number
+    gcRemovedCount: number
+  }
   notify(input: NotificationNotifyInput): NotificationNotifyResult
   dismiss(id: string): boolean
-  dismissAll(opts?: { includePersistent?: boolean }): { dismissedCount: number }
+  dismissAll(opts?: { includePersistent?: boolean; excludeWindows?: boolean }): { dismissedCount: number }
   clearHistory(): boolean
   setFolded(folded: boolean): NotificationCenterState
   setHoverPaused(paused: boolean): NotificationCenterState
@@ -1017,6 +1027,15 @@ export interface RemoteBridgeServiceContract {
   emergencyStop(): Promise<void>
 }
 
+export interface NativeSystemServiceContract {
+  getConfig(): import('@superagent/shared').NativeSystemConfig
+  updateConfig(
+    patch: Partial<import('@superagent/shared').NativeSystemConfig>
+  ): Promise<import('@superagent/shared').NativeSystemConfig>
+  dismissWindowsNotification(toastId: string, arrivalTimeMs?: number): Promise<{ ok: boolean; error?: string }>
+  dispose(): void
+}
+
 export const HOST_RUNTIME_DEPS_SERVICE = 'hostDeps'
 
 declare module '@deepseek-ai/cordis' {
@@ -1031,6 +1050,7 @@ declare module '@deepseek-ai/cordis' {
     inspectHost: InspectHostService
     edgeDock: EdgeDockServiceContract
     notifications: NotificationCenterServiceContract
+    nativeSystem: NativeSystemServiceContract
     llm: LlmServiceContract
     agent: AgentServiceContract
     agentRouter: AgentRouterServiceContract

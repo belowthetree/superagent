@@ -25,6 +25,7 @@ import {
   type NotificationLevel,
   type NotificationNotifyInput,
   type NotificationNotifyResult,
+  type WindowsToastSnapshotItem,
 } from '@superagent/shared'
 import { writeAtomic } from './config-patch'
 import '../types'
@@ -33,6 +34,7 @@ interface PersistedNotificationsFile {
   version: 1
   active: DesktopNotification[]
   history: DesktopNotification[]
+  dismissedWindowsNotifications?: Record<string, number>
   updatedAt: number
 }
 
@@ -75,6 +77,7 @@ export class NotificationCenterService extends Service {
 
   private active: DesktopNotification[] = []
   private history: DesktopNotification[] = []
+  private readonly dismissedWindowsNotifications = new Map<string, number>()
   private folded = false
   private historyOpen = false
   private manualOpen = false
@@ -177,6 +180,14 @@ export class NotificationCenterService extends Service {
 
       this.active = restoredActive
       this.sortActive()
+      this.dismissedWindowsNotifications.clear()
+      if (parsed.dismissedWindowsNotifications && typeof parsed.dismissedWindowsNotifications === 'object' && !Array.isArray(parsed.dismissedWindowsNotifications)) {
+        for (const [winId, arrival] of Object.entries(parsed.dismissedWindowsNotifications)) {
+          if (winId && typeof arrival === 'number' && Number.isFinite(arrival)) {
+            this.dismissedWindowsNotifications.set(winId, arrival)
+          }
+        }
+      }
       // Decision 2.A: 重启后保留未过期长期通知，默认折叠为顶部居中耳标
       this.folded = this.active.some((n) => n.displayMode === 'persistent')
       this.historyOpen = false
@@ -487,10 +498,15 @@ export class NotificationCenterService extends Service {
   private async drainPersistLoop(): Promise<void> {
     while (this.persistDirty) {
       this.persistDirty = false
+      const dismissedMask: Record<string, number> = {}
+      for (const [k, v] of this.dismissedWindowsNotifications) {
+        dismissedMask[k] = v
+      }
       const payload: PersistedNotificationsFile = {
         version: 1,
-        active: this.active.filter((n) => !n.ephemeral).map(cloneNotification),
-        history: this.history.slice(0, NOTIFICATION_HISTORY_LIMIT).map(cloneNotification),
+        active: this.active.filter((n) => !n.ephemeral && n.source !== 'windows').map(cloneNotification),
+        history: this.history.filter((n) => n.source !== 'windows').slice(0, NOTIFICATION_HISTORY_LIMIT).map(cloneNotification),
+        ...(Object.keys(dismissedMask).length > 0 ? { dismissedWindowsNotifications: dismissedMask } : {}),
         updatedAt: this.now(),
       }
       const serialized = JSON.stringify(payload, null, 2)
@@ -524,6 +540,143 @@ export class NotificationCenterService extends Service {
       persistentCount,
       ts: this.now(),
     }
+  }
+
+  getStateForRemote(): NotificationCenterState {
+    const active = this.active.filter((n) => n.source !== 'windows').map(cloneNotification)
+    const history = this.history.filter((n) => n.source !== 'windows').map(cloneNotification)
+    return {
+      active,
+      history,
+      folded: this.folded,
+      historyOpen: this.historyOpen,
+      hoverPaused: this.hoverPaused,
+      unreadCount: active.filter((n) => !n.read && !n.ephemeral).length,
+      persistentCount: active.filter((n) => n.displayMode === 'persistent').length,
+      ts: this.now(),
+    }
+  }
+
+  getDismissedWindowsNotifications(): Record<string, number> {
+    const out: Record<string, number> = {}
+    for (const [id, arrival] of this.dismissedWindowsNotifications) {
+      out[id] = arrival
+    }
+    return out
+  }
+
+  markWindowsNotificationDismissed(toastId: string, arrivalTimeMs: number): boolean {
+    const trimmed = toastId?.trim()
+    if (!trimmed || typeof arrivalTimeMs !== 'number' || !Number.isFinite(arrivalTimeMs)) {
+      return false
+    }
+    const alreadyMasked = this.dismissedWindowsNotifications.get(trimmed) === arrivalTimeMs
+    const prevLen = this.active.length
+    this.active = this.active.filter(
+      (n) =>
+        !(
+          n.source === 'windows' &&
+          n.windowsToastId === trimmed &&
+          n.windowsArrivalTimeMs === arrivalTimeMs
+        )
+    )
+    const removedActive = this.active.length !== prevLen
+    if (alreadyMasked && !removedActive) {
+      return false
+    }
+    this.dismissedWindowsNotifications.set(trimmed, arrivalTimeMs)
+    if (this.active.length === 0) {
+      this.folded = false
+      this.hoverPaused = false
+      this.manualOpen = false
+    }
+    this.schedulePersist()
+    this.syncEdgeDock()
+    this.broadcastState()
+    return true
+  }
+
+  syncWindowsNotifications(items: readonly WindowsToastSnapshotItem[]): {
+    activeCount: number
+    gcRemovedCount: number
+  } {
+    const now = this.now()
+    const incomingById = new Map<string, number>()
+    for (const it of items) {
+      if (it && typeof it.toastId === 'string' && it.toastId.trim()) {
+        incomingById.set(it.toastId.trim(), it.arrivalTimeMs)
+      }
+    }
+
+    // Auto-GC stale entries where toast disappeared or arrivalTime changed (reboot ID reuse).
+    let gcRemovedCount = 0
+    let maskChanged = false
+    for (const [id, savedArrival] of Array.from(this.dismissedWindowsNotifications.entries())) {
+      const curArrival = incomingById.get(id)
+      if (curArrival === undefined || curArrival !== savedArrival) {
+        this.dismissedWindowsNotifications.delete(id)
+        gcRemovedCount += 1
+        maskChanged = true
+      }
+    }
+
+    const prevWinRead = new Map<string, boolean>()
+    const prevWinIds = new Set<string>()
+    for (const n of this.active) {
+      if (n.source === 'windows' && n.windowsToastId && n.windowsArrivalTimeMs !== undefined) {
+        const key = `${n.windowsToastId}@${n.windowsArrivalTimeMs}`
+        prevWinRead.set(key, n.read)
+        prevWinIds.add(key)
+      }
+    }
+
+    const nextWinItems: DesktopNotification[] = []
+    const nextWinKeys = new Set<string>()
+    for (const it of items) {
+      const toastId = it?.toastId?.trim()
+      if (!toastId) continue
+      const arrival = typeof it.arrivalTimeMs === 'number' && Number.isFinite(it.arrivalTimeMs) ? it.arrivalTimeMs : 0
+      if (this.dismissedWindowsNotifications.get(toastId) === arrival) {
+        continue
+      }
+      const key = `${toastId}@${arrival}`
+      nextWinKeys.add(key)
+      nextWinItems.push({
+        id: `win-${toastId}-${arrival}`,
+        routerId: 'builtin:windows-notifications',
+        routerName: it.appName || 'Windows',
+        source: 'windows',
+        externalAppId: it.externalAppId,
+        windowsToastId: toastId,
+        windowsArrivalTimeMs: arrival,
+        ...(it.launchArgs ? { windowsLaunchArgs: it.launchArgs } : {}),
+        title: (it.title || it.appName || 'Windows 通知').slice(0, 80),
+        message: (it.message || '').slice(0, 1000),
+        level: 'info',
+        displayMode: 'persistent',
+        status: 'active',
+        actions: [],
+        read: prevWinRead.get(key) ?? false,
+        createdAt: arrival || now,
+        updatedAt: arrival || now,
+      })
+    }
+
+    const listChanged =
+      prevWinIds.size !== nextWinKeys.size ||
+      Array.from(nextWinKeys).some((k) => !prevWinIds.has(k))
+
+    if (listChanged) {
+      const routerActive = this.active.filter((n) => n.source !== 'windows')
+      this.active = [...routerActive, ...nextWinItems]
+      this.sortActive()
+      this.syncEdgeDock()
+      this.broadcastState()
+    }
+    if (maskChanged) {
+      this.schedulePersist()
+    }
+    return { activeCount: nextWinItems.length, gcRemovedCount }
   }
 
   private broadcastState(): void {
@@ -662,6 +815,7 @@ export class NotificationCenterService extends Service {
       const expiredItem: DesktopNotification = {
         id: makeNotificationId(),
         routerId: input.routerId,
+        source: 'router',
         ...(input.routerName ? { routerName: input.routerName } : {}),
         ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
         title: input.title,
@@ -738,6 +892,7 @@ export class NotificationCenterService extends Service {
       target = {
         id: makeNotificationId(),
         routerId: input.routerId,
+        source: 'router',
         ...(input.routerName ? { routerName: input.routerName } : {}),
         ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
         title: input.title,
@@ -763,11 +918,11 @@ export class NotificationCenterService extends Service {
 
     let evictedPersistentCount = 0
     while (
-      this.active.filter((n) => n.displayMode === 'persistent').length >
+      this.active.filter((n) => n.displayMode === 'persistent' && n.source !== 'windows').length >
       NOTIFICATION_PERSISTENT_LIMIT
     ) {
       const candidates = this.active.filter(
-        (n) => n.displayMode === 'persistent' && n.id !== target.id
+        (n) => n.displayMode === 'persistent' && n.source !== 'windows' && n.id !== target.id
       )
       if (candidates.length === 0) break
       const nonError = candidates
@@ -889,7 +1044,16 @@ export class NotificationCenterService extends Service {
     if (idx < 0) return false
     this.clearTimer(id)
     const [removed] = this.active.splice(idx, 1)
-    if (!removed.ephemeral) {
+    let maskAdded = false
+    if (removed.source === 'windows' && removed.windowsToastId && removed.windowsArrivalTimeMs !== undefined) {
+      this.dismissedWindowsNotifications.set(removed.windowsToastId, removed.windowsArrivalTimeMs)
+      maskAdded = true
+      void this.ownerCtx.get('nativeSystem')?.dismissWindowsNotification?.(
+        removed.windowsToastId,
+        removed.windowsArrivalTimeMs
+      )
+    }
+    if (!removed.ephemeral && removed.source !== 'windows') {
       this.pushHistory({
         ...removed,
         status: 'dismissed',
@@ -902,7 +1066,7 @@ export class NotificationCenterService extends Service {
       this.hoverPaused = false
       this.manualOpen = false
     }
-    if (!removed.ephemeral) {
+    if (!removed.ephemeral || maskAdded) {
       this.schedulePersist()
     }
     this.syncEdgeDock()
@@ -910,16 +1074,29 @@ export class NotificationCenterService extends Service {
     return true
   }
 
-  dismissAll(opts?: { includePersistent?: boolean }): { dismissedCount: number } {
+  dismissAll(opts?: { includePersistent?: boolean; excludeWindows?: boolean }): { dismissedCount: number } {
     const now = this.now()
     const includePersistent = Boolean(opts?.includePersistent)
+    const excludeWindows = Boolean(opts?.excludeWindows)
     let dismissedCount = 0
     let persistedCount = 0
+    let maskAdded = false
     const nextActive: DesktopNotification[] = []
     for (const item of this.active) {
+      if (excludeWindows && item.source === 'windows') {
+        nextActive.push(item)
+        continue
+      }
       if (includePersistent || item.displayMode === 'transient') {
         this.clearTimer(item.id)
-        if (!item.ephemeral) {
+        if (item.source === 'windows' && item.windowsToastId && item.windowsArrivalTimeMs !== undefined) {
+          this.dismissedWindowsNotifications.set(item.windowsToastId, item.windowsArrivalTimeMs)
+          maskAdded = true
+          void this.ownerCtx.get('nativeSystem')?.dismissWindowsNotification?.(
+            item.windowsToastId,
+            item.windowsArrivalTimeMs
+          )
+        } else if (!item.ephemeral) {
           this.pushHistory({
             ...item,
             status: 'dismissed',
@@ -940,7 +1117,7 @@ export class NotificationCenterService extends Service {
       this.manualOpen = false
     }
     if (dismissedCount > 0) {
-      if (persistedCount > 0) {
+      if (persistedCount > 0 || maskAdded) {
         this.schedulePersist()
       }
       this.syncEdgeDock()

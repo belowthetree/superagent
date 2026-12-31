@@ -35,6 +35,12 @@ export const FORBIDDEN_RPC_PREFIXES = [
   'config.',
   'wm.',
   'os.',
+  'sysNotify.',
+  'media.',
+  'audio.',
+  'quickSettings.',
+  'clipboardHistory.',
+  'nativeSystem.',
   'sandbox.',
   'explorer.',
   'remoteBridge.',
@@ -965,21 +971,43 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
   // ---- notifications.read ----
   'notifications.getState': {
     permission: 'notifications.read',
-    handler: (rc) => requireNotificationService(rc.ctx).getState(),
+    handler: (rc) => {
+      const notifSvc = requireNotificationService(rc.ctx)
+      if (typeof notifSvc.getStateForRemote === 'function') {
+        return notifSvc.getStateForRemote()
+      }
+      const st = notifSvc.getState()
+      const active = st.active.filter((n) => n.source !== 'windows')
+      const history = st.history.filter((n) => n.source !== 'windows')
+      return {
+        ...st,
+        active,
+        history,
+        unreadCount: active.filter((n) => !n.read && !n.ephemeral).length,
+        persistentCount: active.filter((n) => n.displayMode === 'persistent').length,
+      }
+    },
   },
 
   // ---- notifications.operate ----
   'notifications.dismiss': {
     permission: 'notifications.operate',
-    handler: (rc, params) => requireNotificationService(rc.ctx).dismiss(asStr(asObj(params), 'id')),
+    handler: (rc, params) => {
+      const id = asStr(asObj(params), 'id')
+      const notifSvc = requireNotificationService(rc.ctx)
+      const hit = notifSvc.getState().active.find((n) => n.id === id)
+      if (hit?.source === 'windows') return false
+      return notifSvc.dismiss(id)
+    },
   },
   'notifications.dismissAll': {
     permission: 'notifications.operate',
     handler: (rc, params) => {
       const obj = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
-      return requireNotificationService(rc.ctx).dismissAll(
-        obj.includePersistent !== undefined ? { includePersistent: Boolean(obj.includePersistent) } : undefined
-      )
+      return requireNotificationService(rc.ctx).dismissAll({
+        ...(obj.includePersistent !== undefined ? { includePersistent: Boolean(obj.includePersistent) } : {}),
+        excludeWindows: true,
+      })
     },
   },
   'notifications.clearHistory': {
@@ -997,7 +1025,7 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
       const notif =
         st.active.find((n) => n.id === notificationId) ??
         st.history.find((n) => n.id === notificationId)
-      if (!notif) {
+      if (!notif || notif.source === 'windows') {
         return { ok: false, message: '未找到指定通知' }
       }
       const action = notif.actions.find((a) => a.id === actionId)

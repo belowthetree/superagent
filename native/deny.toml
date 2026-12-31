@@ -1,0 +1,19 @@
+# License policy gate for superagent native Rust crates (cargo-deny v2 schema).
+# Strictly rejects GPL / LGPL / AGPL / MPL transitive dependencies.
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "LicenseRef-MITNC-1.0",
+]
+exceptions = []
+
+[licenses.private]
+ignore = true

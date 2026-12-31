@@ -201,7 +201,22 @@ export async function buildRemoteDirectorySnapshot(
   const pendingQuestions = pendingQuestionsAll.filter((q) => allowPendingForSession(q.sessionId))
 
   const notifSvc = canNotifications ? ctx.get('notifications') : undefined
-  const notifications = notifSvc ? notifSvc.getState() : null
+  const notifications = notifSvc
+    ? typeof notifSvc.getStateForRemote === 'function'
+      ? notifSvc.getStateForRemote()
+      : (() => {
+          const st = notifSvc.getState()
+          const active = st.active.filter((n) => n.source !== 'windows')
+          const history = st.history.filter((n) => n.source !== 'windows')
+          return {
+            ...st,
+            active,
+            history,
+            unreadCount: active.filter((n) => !n.read && !n.ephemeral).length,
+            persistentCount: active.filter((n) => n.displayMode === 'persistent').length,
+          }
+        })()
+    : null
 
   return {
     revision,

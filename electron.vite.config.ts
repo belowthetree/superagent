@@ -144,7 +144,7 @@ export default defineConfig({
         input: {
           bootstrap: path.resolve(__dirname, 'packages/host-kernel/src/bootstrap.ts'),
         },
-        external: ['electron', 'esbuild', 'koffi', 'bufferutil', 'utf-8-validate'],
+        external: ['electron', 'esbuild', 'bufferutil', 'utf-8-validate'],
         output: {
           format: 'cjs',
           entryFileNames: '[name].js',

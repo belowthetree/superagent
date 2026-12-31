@@ -10,12 +10,14 @@ import {
   InspectHostService,
   IpcGatewayService,
   JitCompilerService,
+  MockNativeTransport,
   OSBridgeService,
   PluginProtocolService,
   SandboxHostService,
   clampWindowPosLParamToBottom,
   findDesktopFloorHwnd,
   isHwndAtSafeDesktopBottom,
+  loadInprocShim,
   resolveSafeDesktopBottomInsertAfter,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
@@ -34,8 +36,7 @@ import {
   WM_WINDOWPOSCHANGING,
   WS_EX_NOACTIVATE,
   WS_EX_TOPMOST,
-  loadCachedWin32Bindings,
-} from '../packages/host-kernel/src/services/os-win32-ffi'
+} from '../packages/host-kernel/src/services/win32-constants'
 import {
   AgentService,
   LlmRouterService,
@@ -605,44 +606,35 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
     expect(IGNORED_WINDOW_CLASSES.has('NotifyIconOverflowWindow')).toBe(true)
     expect(IGNORED_WINDOW_CLASSES.has('XamlExplorerHostIslandWindow')).toBe(true)
 
-    // 5) OSBridgeService.toggleTrayOverflow() dispatches tray-overflow-toggle to ready hook stdin
-    const writeSpy = vi.fn()
-    const fakeBridge = Object.create(OSBridgeService.prototype) as OSBridgeService
-    ;(fakeBridge as unknown as {
-      hookState: {
-        proc: { stdin: { destroyed: boolean; write: (chunk: string) => void } }
-        ready: boolean
-      }
-    }).hookState = {
-      proc: { stdin: { destroyed: false, write: writeSpy } },
-      ready: true,
-    }
-    const res = fakeBridge.toggleTrayOverflow()
-    if (process.platform === 'win32') {
-      expect(res).toEqual({ ok: true, supported: true, via: 'native-hook' })
-      expect(writeSpy).toHaveBeenCalledWith('tray-overflow-toggle\n')
-    } else {
-      expect(res.ok).toBe(false)
-      expect(res.supported).toBe(false)
-    }
+    // 5) OSBridgeService.toggleTrayOverflow() dispatches hook.toggleTrayOverflow via NativeCoreTransport
+    const dirTray = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-tray-ov-'))
+    tempDirs.push(dirTray)
+    const trayTransport = new MockNativeTransport()
+    await trayTransport.connect()
+    const trayCtx = new Context()
+    trayCtx.provide('hostDeps', {
+      userdataDir: path.join(dirTray, 'userdata'),
+      repoRoot: dirTray,
+      sharedRuntimeDir: path.join(dirTray, 'shared-runtime'),
+      nativeTransport: trayTransport,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(trayCtx)
+    const trayBridge = new OSBridgeService(trayCtx)
+    const res = trayBridge.toggleTrayOverflow()
+    expect(res).toEqual({ ok: true, supported: true, via: 'native-hook' })
+    expect(trayTransport.fired.some((f) => f.method === 'hook.toggleTrayOverflow')).toBe(true)
+    await trayCtx.fiber.dispose()
   })
 
-  it('clamps WM_WINDOWPOSCHANGING lParam to HWND_BOTTOM and toggles WS_EX_NOACTIVATE safely', () => {
+  it('clamps WM_WINDOWPOSCHANGING lParam via sa-inproc-shim.node and routes setWindowNoActivate through MockNativeTransport', async () => {
     expect(WM_WINDOWPOSCHANGING).toBe(0x0046)
 
-    // 1) clampWindowPosLParamToBottom
-    const w32 = process.platform === 'win32' ? loadCachedWin32Bindings() : null
-    if (w32 && w32.windowPosSize && w32.windowPosInsertAfterOffset !== undefined && w32.windowPosFlagsOffset !== undefined) {
-      // Narrow to koffi + struct offsets so the fallback HWND_BOTTOM assertions stay isolated from the live OS desktop Z-order
-      const koffiOnlyW32 = {
-        koffi: w32.koffi,
-        windowPosInsertAfterOffset: w32.windowPosInsertAfterOffset,
-        windowPosFlagsOffset: w32.windowPosFlagsOffset,
-      }
-      const wpBuf = Buffer.alloc(w32.windowPosSize, 0)
-      const hwndInsertAfterOff = w32.windowPosInsertAfterOffset
-      const flagsOff = w32.windowPosFlagsOffset
-      // Write hwnd, hwndInsertAfter=HWND_TOP(0), x=10, y=20, cx=1920, cy=1080, flags=0x0010
+    // 1) Real sa-inproc-shim.node clampWindowPosToBottom on synthetic WINDOWPOS buffer (fallbackOnly=true -> zero host mutation)
+    const shim = process.platform === 'win32' ? loadInprocShim(path.resolve(__dirname, '..')) : null
+    if (shim) {
+      const wpBuf = Buffer.alloc(40, 0)
+      const hwndInsertAfterOff = 8
+      const flagsOff = 32
       wpBuf.writeBigUInt64LE(0x1234n, 0)
       wpBuf.writeBigInt64LE(BigInt(HWND_TOP), hwndInsertAfterOff)
       wpBuf.writeInt32LE(10, 16)
@@ -652,283 +644,151 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
       wpBuf.writeUInt32LE(0x0010, flagsOff)
 
       const lParam = Buffer.alloc(8)
-      lParam.writeBigUInt64LE(BigInt(w32.koffi.address(wpBuf)), 0)
+      lParam.writeBigUInt64LE(shim.getBufferAddress(wpBuf), 0)
+      const own = Buffer.alloc(0)
 
-      expect(clampWindowPosLParamToBottom(lParam, koffiOnlyW32)).toBe(true)
+      expect(shim.clampWindowPosToBottom(lParam, false, 0n, own, true)).toBe(true)
       expect(wpBuf.readBigInt64LE(hwndInsertAfterOff)).toBe(BigInt(HWND_BOTTOM))
       expect(wpBuf.readInt32LE(16)).toBe(10)
       expect(wpBuf.readInt32LE(20)).toBe(20)
       expect(wpBuf.readInt32LE(24)).toBe(1920)
       expect(wpBuf.readInt32LE(28)).toBe(1080)
       expect(wpBuf.readUInt32LE(flagsOff)).toBe(0x0010)
+      expect(shim.clampWindowPosToBottom(lParam, false, 0n, own, true)).toBe(false)
 
-      // Already HWND_BOTTOM -> no-op returns false
-      expect(clampWindowPosLParamToBottom(lParam, koffiOnlyW32)).toBe(false)
-
-      // SWP_NOZORDER set -> untouched returns false
       wpBuf.writeBigInt64LE(BigInt(HWND_TOP), hwndInsertAfterOff)
       wpBuf.writeUInt32LE(SWP_NOZORDER | 0x0010, flagsOff)
-      expect(clampWindowPosLParamToBottom(lParam, koffiOnlyW32)).toBe(false)
+      expect(shim.clampWindowPosToBottom(lParam, false, 0n, own, true)).toBe(false)
       expect(wpBuf.readBigInt64LE(hwndInsertAfterOff)).toBe(BigInt(HWND_TOP))
 
-      // Null pointer -> returns false
-      const zeroPtr = Buffer.alloc(8, 0)
-      expect(clampWindowPosLParamToBottom(zeroPtr, koffiOnlyW32)).toBe(false)
+      expect(shim.clampWindowPosToBottom(Buffer.alloc(8, 0), false, 0n, own, true)).toBe(false)
 
-      // preventActivate: clamps both HWND_BOTTOM and SWP_NOACTIVATE
       wpBuf.writeBigInt64LE(BigInt(HWND_TOP), hwndInsertAfterOff)
       wpBuf.writeUInt32LE(0x0000, flagsOff)
-      expect(clampWindowPosLParamToBottom(lParam, koffiOnlyW32, { preventActivate: true })).toBe(true)
+      expect(shim.clampWindowPosToBottom(lParam, true, 0n, own, true)).toBe(true)
       expect(wpBuf.readBigInt64LE(hwndInsertAfterOff)).toBe(BigInt(HWND_BOTTOM))
       expect(wpBuf.readUInt32LE(flagsOff)).toBe(SWP_NOACTIVATE)
 
-      // preventActivate: injects SWP_NOACTIVATE even when SWP_NOZORDER is set without touching hwndInsertAfter
       wpBuf.writeBigInt64LE(BigInt(HWND_TOP), hwndInsertAfterOff)
       wpBuf.writeUInt32LE(SWP_NOZORDER, flagsOff)
-      expect(clampWindowPosLParamToBottom(lParam, koffiOnlyW32, { preventActivate: true })).toBe(true)
+      expect(shim.clampWindowPosToBottom(lParam, true, 0n, own, true)).toBe(true)
       expect(wpBuf.readBigInt64LE(hwndInsertAfterOff)).toBe(BigInt(HWND_TOP))
       expect(wpBuf.readUInt32LE(flagsOff)).toBe(SWP_NOZORDER | SWP_NOACTIVATE)
 
-      // preventActivate: idempotent when HWND_BOTTOM and SWP_NOACTIVATE are already set
       wpBuf.writeBigInt64LE(BigInt(HWND_BOTTOM), hwndInsertAfterOff)
       wpBuf.writeUInt32LE(SWP_NOACTIVATE, flagsOff)
-      expect(clampWindowPosLParamToBottom(lParam, koffiOnlyW32, { preventActivate: true })).toBe(false)
-    } else {
-      const mem = new Map<string, bigint | number>()
-      const fakeW32 = {
-        koffi: {
-          decode: (_addr: bigint, off: number, type: string) => mem.get(`${off}:${type}`) ?? 0,
-          encode: (_addr: bigint, off: number, type: string, val: number) => {
-            mem.set(`${off}:${type}`, val)
-          },
-        },
-        windowPosInsertAfterOffset: 8,
-        windowPosFlagsOffset: 32,
-      }
-      const lParam = Buffer.alloc(8)
-      lParam.writeBigUInt64LE(0x2000n, 0)
-      mem.set('8:intptr_t', BigInt(HWND_TOP))
-      mem.set('32:uint32', 0x0010)
-      expect(clampWindowPosLParamToBottom(lParam, fakeW32)).toBe(true)
-      expect(mem.get('8:intptr_t')).toBe(HWND_BOTTOM)
-      expect(clampWindowPosLParamToBottom(lParam, fakeW32)).toBe(false)
-      mem.set('8:intptr_t', BigInt(HWND_TOP))
-      mem.set('32:uint32', SWP_NOZORDER)
-      expect(clampWindowPosLParamToBottom(lParam, fakeW32)).toBe(false)
-      expect(clampWindowPosLParamToBottom(Buffer.alloc(8, 0), fakeW32)).toBe(false)
-
-      mem.set('8:intptr_t', BigInt(HWND_TOP))
-      mem.set('32:uint32', 0)
-      expect(clampWindowPosLParamToBottom(lParam, fakeW32, { preventActivate: true })).toBe(true)
-      expect(mem.get('8:intptr_t')).toBe(HWND_BOTTOM)
-      expect(mem.get('32:uint32')).toBe(SWP_NOACTIVATE)
-
-      mem.set('8:intptr_t', BigInt(HWND_TOP))
-      mem.set('32:uint32', SWP_NOZORDER)
-      expect(clampWindowPosLParamToBottom(lParam, fakeW32, { preventActivate: true })).toBe(true)
-      expect(mem.get('8:intptr_t')).toBe(BigInt(HWND_TOP))
-      expect(mem.get('32:uint32')).toBe(SWP_NOZORDER | SWP_NOACTIVATE)
-
-      mem.set('8:intptr_t', BigInt(HWND_BOTTOM))
-      mem.set('32:uint32', SWP_NOACTIVATE)
-      expect(clampWindowPosLParamToBottom(lParam, fakeW32, { preventActivate: true })).toBe(false)
+      expect(shim.clampWindowPosToBottom(lParam, true, 0n, own, true)).toBe(false)
     }
 
-    // 2) OSBridgeService.setWindowNoActivate with stubbed Win32 bindings
-    let exStyle = 0x8000000000000080n // preserve existing flags including high sign bit
-    const getSpy = vi.fn((_h: bigint, idx: number) => (idx === GWL_EXSTYLE ? exStyle : 0n))
-    const setSpy = vi.fn((_h: bigint, idx: number, next: bigint) => {
-      if (idx === GWL_EXSTYLE) exStyle = BigInt.asUintN(64, next)
-      return 0n
-    })
-    const fakeBridge = Object.create(OSBridgeService.prototype) as OSBridgeService
-    ;(fakeBridge as unknown as {
-      ownerCtx: { hostDeps: { disableWin32Mutations: boolean; allowWin32Mutations: boolean } }
-      loadWin32: () => unknown
-    }).ownerCtx = { hostDeps: { disableWin32Mutations: false, allowWin32Mutations: true } }
-    ;(fakeBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => ({
-      GetWindowLongPtrW: getSpy,
-      SetWindowLongPtrW: setSpy,
-    })
+    // 2) Pure JS clamp helper contract
+    const mem = new Map<string, bigint | number>()
+    const fakeW32 = {
+      koffi: {
+        decode: (_addr: bigint, off: number, type: string) => mem.get(`${off}:${type}`) ?? 0,
+        encode: (_addr: bigint, off: number, type: string, val: number | bigint) => {
+          mem.set(`${off}:${type}`, val)
+        },
+      },
+      windowPosInsertAfterOffset: 8,
+      windowPosFlagsOffset: 32,
+    }
+    const lParam = Buffer.alloc(8)
+    lParam.writeBigUInt64LE(0x2000n, 0)
+    mem.set('8:intptr_t', BigInt(HWND_TOP))
+    mem.set('32:uint32', 0x0010)
+    expect(clampWindowPosLParamToBottom(lParam, fakeW32)).toBe(true)
+    expect(mem.get('8:intptr_t')).toBe(HWND_BOTTOM)
+    expect(clampWindowPosLParamToBottom(lParam, fakeW32)).toBe(false)
 
+    // 3) OSBridgeService.setWindowNoActivate routes through NativeCoreTransport
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-noact-'))
+    tempDirs.push(dir)
+    const transport = new MockNativeTransport()
+    await transport.connect()
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      nativeTransport: transport,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx)
     const hwndBuf = Buffer.alloc(8)
     hwndBuf.writeBigUInt64LE(0x5555n, 0)
     const fakeWin = {
+      isDestroyed: () => false,
       getNativeWindowHandle: () => hwndBuf,
     } as unknown as Electron.BrowserWindow
-
-    if (process.platform === 'win32') {
-      expect(fakeBridge.setWindowNoActivate(fakeWin, true)).toBe(true)
-      expect(setSpy).toHaveBeenCalledTimes(1)
-      expect((exStyle & BigInt(WS_EX_NOACTIVATE)) !== 0n).toBe(true)
-      expect((exStyle & 0x80n) !== 0n).toBe(true)
-      expect((exStyle & 0x8000000000000000n) !== 0n).toBe(true)
-      expect(setSpy.mock.calls[0]?.[2]).toBe(BigInt.asIntN(64, exStyle))
-
-      // Idempotent second call skips SetWindowLongPtrW
-      expect(fakeBridge.setWindowNoActivate(fakeWin, true)).toBe(true)
-      expect(setSpy).toHaveBeenCalledTimes(1)
-
-      // Clear WS_EX_NOACTIVATE while keeping all other bits intact
-      expect(fakeBridge.setWindowNoActivate(fakeWin, false)).toBe(true)
-      expect(setSpy).toHaveBeenCalledTimes(2)
-      expect((exStyle & BigInt(WS_EX_NOACTIVATE)) !== 0n).toBe(false)
-      expect((exStyle & 0x80n) !== 0n).toBe(true)
-      expect((exStyle & 0x8000000000000000n) !== 0n).toBe(true)
-    } else {
-      expect(fakeBridge.setWindowNoActivate(fakeWin, true)).toBe(false)
-    }
+    expect(osBridge.setWindowNoActivate(fakeWin, true)).toBe(true)
+    expect(osBridge.setWindowNoActivate(fakeWin, false)).toBe(true)
+    const fired = transport.fired.filter((f) => f.method === 'wm.setNoActivate')
+    expect(fired.map((f) => f.params)).toEqual([
+      { hwnd: String(0x5555n), noActivate: true },
+      { hwnd: String(0x5555n), noActivate: false },
+    ])
+    void WS_EX_NOACTIVATE
+    await ctx.fiber.dispose()
   })
 
-  it('positions healthy deck stack windows synchronously without SWP_ASYNCWINDOWPOS and skips unchanged background cards', () => {
-    const rects = new Map<bigint, { left: number; top: number; right: number; bottom: number }>([
-      [101n, { left: 100, top: 40, right: 900, bottom: 640 }],
-      [102n, { left: 156, top: 40, right: 956, bottom: 640 }],
-      [103n, { left: 212, top: 40, right: 1012, bottom: 640 }],
-      [104n, { left: 268, top: 40, right: 1068, bottom: 640 }],
-    ])
-    const hungSet = new Set<bigint>([102n])
-    const visibleSet = new Set<bigint>([101n, 102n, 103n, 104n])
-    // Z-order next pointers: 101 -> 999 (hidden) -> 103 -> 104
-    const nextMap = new Map<bigint, bigint>([
-      [101n, 999n],
-      [999n, 103n],
-      [103n, 104n],
-      [104n, 0n],
-    ])
-    const swpCalls: Array<{ hwnd: bigint; after: bigint; flags: number }> = []
+  it('dispatches applyWindowStackBatch via ordered FIFO NativeCoreTransport with layoutEpoch', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-stack-'))
+    tempDirs.push(dir)
+    const transport = new MockNativeTransport()
+    await transport.connect()
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      nativeTransport: transport,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx)
 
-    const fakeBridge = Object.create(OSBridgeService.prototype) as OSBridgeService
-    ;(fakeBridge as unknown as Record<string, unknown>).ownerCtx = {
-      hostDeps: { disableWin32Mutations: false, allowWin32Mutations: true },
-    }
-    ;(fakeBridge as unknown as Record<string, unknown>).dwmFramePadCache = new Map()
-    ;(fakeBridge as unknown as Record<string, unknown>).minSizeClampCache = new Map()
-    ;(fakeBridge as unknown as Record<string, unknown>).lastRequestedSizes = new Map()
-    ;(fakeBridge as unknown as Record<string, unknown>).windowSettleTimers = new Map()
-    ;(fakeBridge as unknown as Record<string, unknown>).fastWindowsCache = { ts: 0, windows: [] }
-    ;(fakeBridge as unknown as Record<string, unknown>).loadWin32 = () => ({
-      IsWindow: (h: bigint) => visibleSet.has(h) || h === 999n,
-      IsWindowVisible: (h: bigint) => visibleSet.has(h),
-      IsIconic: () => false,
-      IsZoomed: () => false,
-      IsHungAppWindow: (h: bigint) => hungSet.has(h),
-      GetWindowLongPtrW: () => 0n,
-      GetWindowRect: (h: bigint, out: { left: number; top: number; right: number; bottom: number }) => {
-        const r = rects.get(h)
-        if (!r) return false
-        out.left = r.left
-        out.top = r.top
-        out.right = r.right
-        out.bottom = r.bottom
-        return true
-      },
-      GetWindow: (h: bigint, cmd: number) => (cmd === GW_HWNDNEXT ? (nextMap.get(h) ?? 0n) : 0n),
-      SetWindowPos: (h: bigint, after: bigint, _x: number, _y: number, _w: number, _ht: number, flags: number) => {
-        swpCalls.push({ hwnd: h, after, flags })
-        return true
-      },
-    })
-
-    const res = fakeBridge.applyWindowStackBatch([
+    const placements = [
       { hwnd: '101', rect: { x: 100, y: 40, w: 800, h: 600 } },
       { hwnd: '102', rect: { x: 156, y: 40, w: 800, h: 600 } },
-      { hwnd: '103', rect: { x: 212, y: 40, w: 800, h: 600 } },
-      { hwnd: '104', rect: { x: 300, y: 40, w: 800, h: 600 } },
-    ])
-
-    expect(res).toEqual({ applied: ['101', '102', '103', '104'], failed: [] })
-    // 101: healthy, called synchronously with HWND_TOP
-    // 102: hung, called with SWP_ASYNCWINDOWPOS, does NOT advance prevAfter
-    // 103: healthy, unchanged rect & immediately after 101 (skipping hidden 999) -> SetWindowPos skipped, advances prevAfter to 103
-    // 104: healthy, moved rect -> called synchronously anchored after 103
-    expect(swpCalls).toHaveLength(3)
-    expect(swpCalls[0].hwnd).toBe(101n)
-    expect(swpCalls[0].after).toBe(BigInt(HWND_TOP))
-    expect((swpCalls[0].flags & SWP_ASYNCWINDOWPOS) !== 0).toBe(false)
-
-    expect(swpCalls[1].hwnd).toBe(102n)
-    expect(swpCalls[1].after).toBe(101n)
-    expect((swpCalls[1].flags & SWP_ASYNCWINDOWPOS) !== 0).toBe(true)
-
-    expect(swpCalls[2].hwnd).toBe(104n)
-    expect(swpCalls[2].after).toBe(103n)
-    expect((swpCalls[2].flags & SWP_ASYNCWINDOWPOS) !== 0).toBe(false)
+    ]
+    const res = osBridge.applyWindowStackBatch(placements, '999')
+    expect(res).toEqual({ applied: ['101', '102'], failed: [] })
+    const fired = transport.fired.filter((f) => f.method === 'wm.applyStackBatch')
+    expect(fired).toHaveLength(1)
+    expect(fired[0].layoutEpoch).toBeGreaterThan(0)
+    expect(fired[0].params).toEqual({ placements, insertAfterHwnd: '999' })
+    void SWP_ASYNCWINDOWPOS
+    await ctx.fiber.dispose()
   })
 
-  it('clears taskbar SetWindowRgn before ShowWindow(SW_SHOW) when switching to autohide, native, or restoring on exit', () => {
-    const calls: string[] = []
-    const trayHwnd = 65812n
-    const stubW32 = {
-      FindWindowW: (cls: string) => (cls === 'Shell_TrayWnd' ? trayHwnd : 0n),
-      FindWindowExW: () => 0n,
-      SetWindowRgn: (h: bigint, rgn: bigint, redraw: boolean) => {
-        calls.push(`SetWindowRgn:${h}:${rgn}:${redraw}`)
-        return 1
-      },
-      ShowWindow: (h: bigint, cmd: number) => {
-        calls.push(`ShowWindow:${h}:${cmd}`)
-        return true
-      },
-      SHAppBarMessage: () => 0,
-      appBarDataSize: 48,
-    }
+  it('routes taskbar mode transitions and exit restore through NativeCoreTransport', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-taskbar-route-'))
+    tempDirs.push(dir)
+    const transport = new MockNativeTransport()
+    await transport.connect()
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      nativeTransport: transport,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx)
 
-    const makeBridge = () => {
-      const bridge = Object.create(OSBridgeService.prototype) as OSBridgeService
-      const b = bridge as unknown as Record<string, unknown>
-      b.ownerCtx = {
-        hostDeps: { disableWin32Mutations: false, allowWin32Mutations: true, userdataDir: '' },
-        gateway: { broadcast: () => undefined },
-      }
-      b.hookState = { proc: null, ready: false }
-      b.taskbarState = {
-        mode: 'immersive',
-        taskbarHiddenByUs: true,
-        autoHideChangedByUs: true,
-        prevAutoHideState: 0,
-        flagsRead: true,
-        guardEvent: 0n,
-        lastDisplayBoundsPx: null,
-        lastTopReservedPx: 0,
-        message: '',
-      }
-      b.loadWin32 = () => stubW32
-      b.loadWin32ForMutation = () => stubW32
-      b.clearPersistedTaskbarTakeover = () => undefined
-      b.persistTaskbarTakeover = () => undefined
-      b.broadcastTaskbarStatus = () => undefined
-      b.setTaskbarGuardEvent = () => undefined
-      b.syncTaskbarHookTracking = () => undefined
-      return bridge
-    }
+    osBridge.applyTaskbarMode('immersive')
+    osBridge.applyTaskbarMode('autohide')
+    osBridge.applyTaskbarMode('native')
+    expect(osBridge.restoreTaskbarOnExit()).toBe(true)
 
-    // autohide
-    calls.length = 0
-    makeBridge().applyTaskbarMode('autohide')
-    expect(calls.indexOf(`SetWindowRgn:${trayHwnd}:0:true`)).toBeGreaterThanOrEqual(0)
-    expect(calls.indexOf(`SetWindowRgn:${trayHwnd}:0:true`)).toBeLessThan(
-      calls.indexOf(`ShowWindow:${trayHwnd}:5`)
-    )
-
-    // native
-    calls.length = 0
-    makeBridge().applyTaskbarMode('native')
-    expect(calls.indexOf(`SetWindowRgn:${trayHwnd}:0:true`)).toBeGreaterThanOrEqual(0)
-    expect(calls.indexOf(`SetWindowRgn:${trayHwnd}:0:true`)).toBeLessThan(
-      calls.indexOf(`ShowWindow:${trayHwnd}:5`)
-    )
-
-    // restoreTaskbarOnExit
-    calls.length = 0
-    expect(makeBridge().restoreTaskbarOnExit()).toBe(true)
-    expect(calls.indexOf(`SetWindowRgn:${trayHwnd}:0:true`)).toBeGreaterThanOrEqual(0)
-    expect(calls.indexOf(`SetWindowRgn:${trayHwnd}:0:true`)).toBeLessThan(
-      calls.indexOf(`ShowWindow:${trayHwnd}:5`)
-    )
+    const modeFires = transport.fired
+      .filter((f) => f.method === 'taskbar.applyMode')
+      .map((f) => (f.params as { mode: string }).mode)
+    expect(modeFires).toEqual(['immersive', 'autohide', 'native'])
+    expect(transport.fired.some((f) => f.method === 'taskbar.restore')).toBe(true)
+    await ctx.fiber.dispose()
   })
 
-  it('keeps desktopWindow strictly above WorkerW/Progman instead of sinking behind native desktop via HWND_BOTTOM', () => {
+  it('keeps desktopWindow strictly above WorkerW/Progman instead of sinking behind native desktop via HWND_BOTTOM', async () => {
     interface StubWinNode {
       hwnd: bigint
       cls: string
@@ -989,16 +849,15 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
       }
     }
 
-    // 1) Win11 23H2 + Wallpaper Engine layout
     const w32Split = buildChainW32([
       { hwnd: 10n, cls: 'Chrome_WidgetWin_1', visible: true, topmost: true },
       { hwnd: 20n, cls: 'CabinetWClass', visible: true },
-      { hwnd: 30n, cls: 'Chrome_WidgetWin_1', visible: true }, // lowest external app
-      { hwnd: 40n, cls: 'Chrome_WidgetWin_1', visible: true }, // desktop2
+      { hwnd: 30n, cls: 'Chrome_WidgetWin_1', visible: true },
+      { hwnd: 40n, cls: 'Chrome_WidgetWin_1', visible: true },
       { hwnd: 41n, cls: 'MSCTFIME UI', visible: false },
-      { hwnd: 50n, cls: 'Chrome_WidgetWin_1', visible: true }, // desktop1
-      { hwnd: 60n, cls: 'WorkerW', visible: true, hasDefView: true }, // floor
-      { hwnd: 70n, cls: 'WorkerW', visible: true }, // wallpaper
+      { hwnd: 50n, cls: 'Chrome_WidgetWin_1', visible: true },
+      { hwnd: 60n, cls: 'WorkerW', visible: true, hasDefView: true },
+      { hwnd: 70n, cls: 'WorkerW', visible: true },
       { hwnd: 80n, cls: 'Progman', visible: true },
     ])
     const ownDesktops = new Set<bigint>([40n, 50n])
@@ -1007,7 +866,6 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
     expect(isHwndAtSafeDesktopBottom(w32Split, 40n, 60n, ownDesktops)).toBe(true)
     expect(isHwndAtSafeDesktopBottom(w32Split, 20n, 60n, ownDesktops)).toBe(false)
 
-    // 2) Win11 24H2 / classic layout where Progman owns SHELLDLL_DefView
     const w32Progman = buildChainW32([
       { hwnd: 20n, cls: 'CabinetWClass', visible: true },
       { hwnd: 50n, cls: 'Chrome_WidgetWin_1', visible: true },
@@ -1016,12 +874,10 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
     expect(findDesktopFloorHwnd(w32Progman, 50n, new Set([50n]))).toBe(80n)
     expect(isHwndAtSafeDesktopBottom(w32Progman, 50n, 80n, new Set([50n]))).toBe(true)
 
-    // 3) Missing Progman returns 0n and resolve falls back to HWND_BOTTOM
     const w32Empty = buildChainW32([{ hwnd: 50n, cls: 'Chrome_WidgetWin_1', visible: true }])
     expect(findDesktopFloorHwnd(w32Empty, 50n)).toBe(0n)
     expect(resolveSafeDesktopBottomInsertAfter(w32Empty, 50n, 0n)).toBe(BigInt(HWND_BOTTOM))
 
-    // 4) clampWindowPosLParamToBottom with safe floor sets SWP_NOZORDER instead of HWND_BOTTOM
     const mem = new Map<string, bigint | number>()
     const makeFakeKoffiW32 = (chainW32: ReturnType<typeof buildChainW32>) => ({
       ...chainW32,
@@ -1047,10 +903,9 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
         ownDesktopHwnds: ownDesktops,
       })
     ).toBe(true)
-    expect(mem.get('8:intptr_t')).toBe(BigInt(HWND_TOP)) // untouched
+    expect(mem.get('8:intptr_t')).toBe(BigInt(HWND_TOP))
     expect(mem.get('32:uint32')).toBe(SWP_NOZORDER | SWP_NOACTIVATE)
 
-    // 5) When desktopWindow slipped BELOW Progman, clamp anchors above WorkerW(floor) (30n), never HWND_BOTTOM
     const w32Slipped = buildChainW32([
       { hwnd: 10n, cls: 'Chrome_WidgetWin_1', visible: true, topmost: true },
       { hwnd: 20n, cls: 'CabinetWClass', visible: true },
@@ -1058,7 +913,7 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
       { hwnd: 60n, cls: 'WorkerW', visible: true, hasDefView: true },
       { hwnd: 70n, cls: 'WorkerW', visible: true },
       { hwnd: 80n, cls: 'Progman', visible: true },
-      { hwnd: 50n, cls: 'Chrome_WidgetWin_1', visible: true }, // slipped below Progman!
+      { hwnd: 50n, cls: 'Chrome_WidgetWin_1', visible: true },
     ])
     expect(isHwndAtSafeDesktopBottom(w32Slipped, 50n, 60n)).toBe(false)
     mem.set('0:uintptr_t', 50n)
@@ -1073,87 +928,34 @@ describe('Phase 24: Topbar cleanup, Dock pinned buttons, Codex runtime & mock-de
     expect(mem.get('8:intptr_t')).not.toBe(BigInt(HWND_BOTTOM))
     expect(mem.get('32:uint32')).toBe(SWP_NOACTIVATE)
 
-    // 6) OSBridgeService.pinWindowToBottom skips SetWindowPos when rect matches & already safe,
-    // and anchors above WorkerW(floor) when slipped or above an app window.
-    const swpCalls: Array<{ hwnd: bigint; after: bigint; flags: number }> = []
-    const makePinBridge = (chainW32: ReturnType<typeof buildChainW32>) => {
-      const bridge = Object.create(OSBridgeService.prototype) as OSBridgeService
-      const b = bridge as unknown as Record<string, unknown>
-      b.ownerCtx = {
-        hostDeps: { disableWin32Mutations: false, allowWin32Mutations: true },
-      }
-      b.attachState = {
-        status: { supported: true, attached: false, mode: 'detached', message: '' },
-        originalParent: null,
-        originalParents: new Map<bigint, bigint>(),
-      }
-      b.managedDesktopHwnds = new Set<bigint>()
-      b.loadWin32 = () => ({
-        ...chainW32,
-        SetWindowPos: (
-          h: bigint,
-          after: bigint,
-          _x: number,
-          _y: number,
-          _w: number,
-          _ht: number,
-          flags: number
-        ) => {
-          swpCalls.push({ hwnd: h, after, flags })
-          return true
-        },
-      })
-      return bridge
-    }
+    // pinWindowToBottom routes through NativeCoreTransport
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-pin-'))
+    tempDirs.push(dir)
+    const transport = new MockNativeTransport()
+    await transport.connect()
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      nativeTransport: transport,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx)
     const hwndBuf = Buffer.alloc(8)
     hwndBuf.writeBigUInt64LE(50n, 0)
     const fakeDesktopWin = {
+      isDestroyed: () => false,
       isFullScreen: () => false,
       setFullScreen: () => undefined,
       getNativeWindowHandle: () => hwndBuf,
     } as unknown as Electron.BrowserWindow
-
-    const w32SafeRect = buildChainW32([
-      { hwnd: 30n, cls: 'Chrome_WidgetWin_1', visible: true },
-      {
-        hwnd: 50n,
-        cls: 'Chrome_WidgetWin_1',
-        visible: true,
-        rect: { left: 0, top: 0, right: 1920, bottom: 1080 },
-      },
-      { hwnd: 60n, cls: 'WorkerW', visible: true, hasDefView: true },
-      { hwnd: 80n, cls: 'Progman', visible: true },
-    ])
-    swpCalls.length = 0
-    makePinBridge(w32SafeRect).pinWindowToBottom(
-      fakeDesktopWin,
-      { x: 0, y: 0, w: 1920, h: 1080 },
-      1,
-      { x: 0, y: 0, w: 1920, h: 1080 }
-    )
-    expect(swpCalls).toHaveLength(0)
-
-    const w32AboveApp = buildChainW32([
-      {
-        hwnd: 50n,
-        cls: 'Chrome_WidgetWin_1',
-        visible: true,
-        rect: { left: 0, top: 0, right: 1920, bottom: 1080 },
-      },
-      { hwnd: 30n, cls: 'Chrome_WidgetWin_1', visible: true },
-      { hwnd: 60n, cls: 'WorkerW', visible: true, hasDefView: true },
-      { hwnd: 80n, cls: 'Progman', visible: true },
-    ])
-    swpCalls.length = 0
-    makePinBridge(w32AboveApp).pinWindowToBottom(
-      fakeDesktopWin,
-      { x: 0, y: 0, w: 1920, h: 1080 },
-      1,
-      { x: 0, y: 0, w: 1920, h: 1080 }
-    )
-    expect(swpCalls).toHaveLength(1)
-    expect(swpCalls[0].hwnd).toBe(50n)
-    expect(swpCalls[0].after).toBe(30n)
-    expect(swpCalls[0].flags).toBe(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    osBridge.pinWindowToBottom(fakeDesktopWin, { x: 0, y: 0, w: 1920, h: 1080 }, 1, { x: 0, y: 0, w: 1920, h: 1080 })
+    const pinFires = transport.fired.filter((f) => f.method === 'wm.pinToBottom')
+    expect(pinFires).toHaveLength(1)
+    expect(pinFires[0].params).toEqual({ hwnd: '50', boundsPx: { x: 0, y: 0, w: 1920, h: 1080 } })
+    void SWP_NOMOVE
+    void SWP_NOSIZE
+    await ctx.fiber.dispose()
   })
 })

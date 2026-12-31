@@ -4,6 +4,7 @@ dist
 *.tmp
 userdata/
 artifacts/
+native/target/
 packages/mobile-app/android/app/src/main/assets/public/
 packages/mobile-app/android/.gradle/
 packages/mobile-app/android/**/build/

@@ -7,11 +7,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   IpcGatewayService,
+  MockNativeTransport,
   OSBridgeService,
   computeTrayPopupDimensions,
-  matchAndNormalizeTrayItems,
   type HostRuntimeDeps,
-  type RawTrayBridgePayload,
 } from '@superagent/host-kernel'
 import type { SystemTrayItem } from '@superagent/shared'
 
@@ -39,240 +38,7 @@ async function createTempHost(extraDeps: Partial<HostRuntimeDeps> = {}) {
   return { ctx, osBridge }
 }
 
-describe('matchAndNormalizeTrayItems', () => {
-  it('matches pinned, overflow, self, GUID, tooltip, exe, residual running-proc items and classifies system items', () => {
-    const fakePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII='
-    const payload: RawTrayBridgePayload = {
-      ok: true,
-      runningProcs: [
-        'securityhealthsystray.exe',
-        'explorer.exe',
-        'steam.exe',
-        'qq.exe',
-        'nvcontainer.exe',
-        'wallpaper32.exe',
-        'vmware-tray.exe',
-        'epicgameslauncher.exe',
-        'pad.console.host.exe',
-        'jucheck.exe',
-        'shanlingusbaudiocpl.exe',
-        'paseo.exe',
-        'v2rayn.exe',
-        'superagent-runtime.exe',
-      ],
-      items: [
-        {
-          source: 'pinned',
-          index: 0,
-          kind: 'app',
-          name: 'Windows 安全中心 - 不需要执行操作。',
-        },
-        {
-          source: 'pinned',
-          index: 1,
-          kind: 'app',
-          name: 'Steam - 正在同步',
-        },
-        {
-          source: 'pinned',
-          index: 2,
-          kind: 'app',
-          name: '蓝牙设备',
-        },
-        {
-          source: 'pinned',
-          index: 3,
-          kind: 'app',
-          name: 'QQ: 大树(1363558876)\n声音: 开启',
-        },
-        {
-          source: 'overflow',
-          index: 0,
-          kind: 'app',
-          name: '安全删除硬件并弹出媒体',
-        },
-        {
-          source: 'overflow',
-          index: 1,
-          kind: 'app',
-          name: 'NVIDIA 设置',
-        },
-        {
-          source: 'overflow',
-          index: 2,
-          kind: 'app',
-          name: '[VMess] 233boy-tcp-43.135.12.201',
-        },
-        {
-          source: 'overflow',
-          index: 3,
-          kind: 'app',
-          name: 'Paseo',
-        },
-        {
-          source: 'overflow',
-          index: 4,
-          kind: 'app',
-          name: 'superagent 桌面壳',
-        },
-        {
-          source: 'overflow',
-          index: 5,
-          kind: 'app',
-          name: '神秘运行中应用',
-        },
-        {
-          source: 'overflow',
-          index: 6,
-          kind: 'app',
-          name: '无图标占位程序',
-        },
-        {
-          source: 'system',
-          index: 0,
-          kind: 'system',
-          className: 'SystemTray.NormalButton',
-          name: '托盘输入指示器 中文模式\n单击右键以查看更多选项',
-          glyph: '\uE982',
-        },
-        {
-          source: 'system',
-          index: 1,
-          kind: 'system',
-          className: 'SystemTray.NormalButton',
-          name: '托盘输入指示器 中文(简体，中国)\n微软拼音',
-        },
-        {
-          source: 'system',
-          index: 2,
-          kind: 'system',
-          className: 'SystemTray.AccentButton',
-          name: '网络 ChinaNet-Vn6i\nInternet 访问',
-        },
-        {
-          source: 'system',
-          index: 3,
-          kind: 'system',
-          className: 'SystemTray.OmniButtonRight',
-          name: '音量 扬声器 (A3): 50%',
-        },
-        {
-          source: 'system',
-          index: 4,
-          kind: 'system',
-          className: 'SystemTray.OmniButtonRight',
-          name: '通知 4 个新通知 (请勿打扰)',
-          glyph: '\uF2A8',
-        },
-        {
-          source: 'system',
-          index: 5,
-          kind: 'system',
-          className: 'SystemTray.OmniButtonRight',
-          name: '没有新通知',
-          glyph: '\uF2A8',
-        },
-      ],
-      registry: [
-        {
-          key: 'sec',
-          executablePath: 'C:\\Windows\\System32\\SecurityHealthSystray.exe',
-          iconGuid: '{BA82E2DC-F405-47AD-B032-CF0FAA0E3933}',
-          isPromoted: 1,
-          iconPngBase64: `SEC_${fakePng}`,
-        },
-        {
-          key: 'steam',
-          executablePath: 'C:\\Steam\\steam.exe',
-          initialTooltip: 'Steam',
-          isPromoted: 1,
-          iconPngBase64: `STEAM_${fakePng}`,
-        },
-        {
-          key: 'bt',
-          executablePath: 'C:\\Windows\\explorer.exe',
-          iconGuid: '{6DA68F06-00F1-4E6E-8158-7F1FFD4F9DB9}',
-          isPromoted: 1,
-          iconPngBase64: `BT_${fakePng}`,
-        },
-        {
-          key: 'qq',
-          executablePath: 'C:\\QQ\\QQ.exe',
-          initialTooltip: 'QQ: 大树(1363558876) 声音: 开启',
-          isPromoted: 1,
-          iconPngBase64: `QQ_${fakePng}`,
-        },
-        {
-          key: 'eject',
-          executablePath: 'C:\\Windows\\explorer.exe',
-          iconGuid: '{7820AE78-23E3-4229-82C1-E41CB67D5B9C}',
-          isPromoted: 0,
-          iconPngBase64: `EJECT_${fakePng}`,
-        },
-        {
-          key: 'nv',
-          executablePath: 'C:\\NVIDIA\\nvcontainer.exe',
-          initialTooltip: 'NVIDIA 设置',
-          isPromoted: -1,
-          iconPngBase64: `NV_${fakePng}`,
-        },
-        {
-          key: 'v2ray',
-          executablePath: 'D:\\v2rayN\\v2rayN.exe',
-          iconGuid: '{858C59DF-4639-8F04-4129-CD67E8D4F448}',
-          isPromoted: -1,
-          iconPngBase64: `V2RAY_${fakePng}`,
-        },
-        {
-          key: 'paseo',
-          executablePath: 'C:\\Paseo\\Paseo.exe',
-          initialTooltip: '',
-          isPromoted: -1,
-          iconPngBase64: `PASEO_${fakePng}`,
-        },
-        {
-          key: 'mystery',
-          executablePath: 'C:\\Mystery\\pad.console.host.exe',
-          initialTooltip: '',
-          isPromoted: -1,
-          iconPngBase64: `RESIDUAL_${fakePng}`,
-        },
-      ],
-    }
-
-    const items = matchAndNormalizeTrayItems(payload, {
-      ownTrayIconDataUrl: 'data:image/png;base64,SELF_ICON',
-    })
-    const byNamePrefix = (prefix: string) => items.find((i) => i.name.startsWith(prefix))!
-
-    expect(byNamePrefix('Windows 安全中心').iconDataUrl).toContain('SEC_')
-    expect(byNamePrefix('Steam').iconDataUrl).toContain('STEAM_')
-    expect(byNamePrefix('蓝牙设备').iconDataUrl).toContain('BT_')
-    expect(byNamePrefix('QQ:').iconDataUrl).toContain('QQ_')
-    expect(byNamePrefix('QQ:').shortLabel).toBe('QQ: 大树(1363558876)')
-    expect(byNamePrefix('安全删除硬件').iconDataUrl).toContain('EJECT_')
-    expect(byNamePrefix('NVIDIA').iconDataUrl).toContain('NV_')
-    expect(byNamePrefix('[VMess]').iconDataUrl).toContain('V2RAY_')
-    expect(byNamePrefix('Paseo').iconDataUrl).toContain('PASEO_')
-    expect(byNamePrefix('superagent').isSelf).toBe(true)
-    expect(byNamePrefix('superagent').iconDataUrl).toBe('data:image/png;base64,SELF_ICON')
-    expect(byNamePrefix('神秘运行中应用').iconDataUrl).toContain('RESIDUAL_')
-    expect(byNamePrefix('无图标占位程序').iconDataUrl).toBeUndefined()
-
-    const imeMode = items.find((i) => i.systemKind === 'ime-mode')!
-    const imeLayout = items.find((i) => i.systemKind === 'ime-layout')!
-    const net = items.find((i) => i.systemKind === 'network')!
-    const vol = items.find((i) => i.systemKind === 'volume')!
-    const notifItems = items.filter((i) => i.systemKind === 'notifications')
-    expect(imeMode.shortLabel).toBe('中')
-    expect(imeLayout.shortLabel).toBe('拼')
-    expect(net.shortLabel).toBe('ChinaNet-Vn6i')
-    expect(vol.shortLabel).toBe('50%')
-    expect(notifItems).toHaveLength(2)
-    expect(notifItems[0].shortLabel).toBe('4')
-    expect(notifItems[1].shortLabel).toBe('通知')
-  })
-
+describe('computeTrayPopupDimensions', () => {
   it('computes single-row compact horizontal popup dimensions and clamps width on narrow displays', () => {
     const emptyDims = computeTrayPopupDimensions([], 1920)
     expect(emptyDims.h).toBe(54)
@@ -413,7 +179,7 @@ describe('TrayPopupView SSR & OSBridgeService self-routing', () => {
     expect(enEmptyHtml).toContain('data-tray-popup-refresh="true"')
   })
 
-  it('routes self tray actions directly to popUpOwnTrayMenu and handles missing bridge safely', async () => {
+  it('routes self tray actions directly to popUpOwnTrayMenu and handles retired legacy bridge safely', async () => {
     const popUpSpy = vi.fn(() => true)
     const { ctx, osBridge } = await createTempHost({
       popUpOwnTrayMenu: popUpSpy,
@@ -444,8 +210,181 @@ describe('TrayPopupView SSR & OSBridgeService self-routing', () => {
     })
     expect(extRes.ok).toBe(false)
     expect(extRes.error).toBe(
-      process.platform === 'win32' ? 'tray_bridge_missing' : 'unsupported_platform'
+      process.platform === 'win32' ? 'tray_proxy_unavailable' : 'unsupported_platform'
     )
+
+    await ctx.fiber.dispose()
+  })
+
+  it('routes proxy third-party icons, anti-self-loop guards, and rect reporting via NativeCoreTransport', async () => {
+    const transport = new MockNativeTransport()
+    await transport.connect()
+    const popUpSpy = vi.fn(() => true)
+    transport.mockHandler = (method) => {
+      if (method === 'tray.list') {
+        return {
+          ok: true,
+          proxyActive: true,
+          items: [
+            {
+              id: 'tray-1',
+              pinKey: 'guid:{11111111-2222-3333-4444-555555555555}',
+              tip: 'WeChat\n3 new messages',
+              hidden: false,
+              isSelf: false,
+              flashing: true,
+              exePath: 'C:\\WeChat\\WeChat.exe',
+              iconPngBase64: 'AAAA',
+            },
+            {
+              id: 'tray-2',
+              pinKey: 'hwnd:999:1',
+              tip: 'superagent',
+              hidden: false,
+              isSelf: true,
+              flashing: false,
+            },
+            {
+              id: 'tray-hidden',
+              tip: 'Hidden',
+              hidden: true,
+              isSelf: false,
+            },
+          ],
+        }
+      }
+      return { ok: true }
+    }
+
+    const { ctx, osBridge } = await createTempHost({
+      nativeTransport: transport,
+      popUpOwnTrayMenu: popUpSpy,
+    })
+
+    const listed = await osBridge.listSystemTrayItems({
+      trayBackend: 'proxy',
+      ownTrayIconDataUrl: 'data:image/png;base64,SELF',
+    })
+    expect(listed.ok).toBe(true)
+    const proxyItems = listed.items.filter((i) => i.origin === 'proxy')
+    expect(proxyItems).toHaveLength(2)
+    expect(proxyItems[0]).toMatchObject({
+      proxyKey: 'tray-1',
+      pinKey: 'guid:{11111111-2222-3333-4444-555555555555}',
+      flashing: true,
+      iconDataUrl: 'data:image/png;base64,AAAA',
+    })
+    expect(proxyItems[1]).toMatchObject({
+      proxyKey: 'tray-2',
+      isSelf: true,
+      iconDataUrl: 'data:image/png;base64,SELF',
+    })
+
+    const reqsBeforeSelf = transport.requests.length
+    expect(
+      await osBridge.invokeSystemTrayItem({
+        source: 'overflow',
+        index: 1,
+        name: 'superagent',
+        isSelf: true,
+        proxyKey: 'tray-2',
+      })
+    ).toEqual({ ok: true })
+    expect(
+      await osBridge.openSystemTrayContextMenu({
+        source: 'overflow',
+        index: 1,
+        name: 'superagent',
+        isSelf: true,
+        proxyKey: 'tray-2',
+      })
+    ).toEqual({ ok: true })
+    expect(popUpSpy).toHaveBeenCalledTimes(2)
+    expect(
+      transport.requests.slice(reqsBeforeSelf).some((r) => r.method === 'tray.invoke' || r.method === 'tray.contextMenu')
+    ).toBe(false)
+
+    expect(
+      await osBridge.invokeSystemTrayItem({
+        source: 'overflow',
+        index: 0,
+        name: 'WeChat',
+        proxyKey: 'tray-1',
+        screenX: 100,
+        screenY: 200,
+      })
+    ).toEqual({ ok: true })
+    expect(
+      await osBridge.openSystemTrayContextMenu({
+        source: 'overflow',
+        index: 0,
+        name: 'WeChat',
+        proxyKey: 'tray-1',
+        screenX: 120,
+        screenY: 220,
+      })
+    ).toEqual({ ok: true })
+    expect(transport.requests.some((r) => r.method === 'tray.invoke')).toBe(true)
+    expect(transport.requests.some((r) => r.method === 'tray.contextMenu')).toBe(true)
+
+    expect(
+      osBridge.reportTrayItemRects(
+        [{ id: 'proxy:tray-1', proxyKey: 'tray-1', rectPx: { x: 10, y: 20, w: 24, h: 24 } }],
+        { x: 0, y: 0, w: 200, h: 48 }
+      )
+    ).toBe(true)
+    const rectFire = transport.fired.find((f) => f.method === 'tray.reportRects')
+    expect(rectFire?.params).toEqual({
+      rects: [{ id: 'tray-1', rectPx: { x: 10, y: 20, w: 24, h: 24 } }],
+      fallbackRectPx: { x: 0, y: 0, w: 200, h: 48 },
+    })
+
+    // Phase D: legacy UIA tray bridge is retired and returns tray_bridge_retired without calling tray.list.
+    const listCallsBefore = transport.requests.filter((r) => r.method === 'tray.list').length
+    const legacy = await osBridge.listSystemTrayItems({ trayBackend: 'uia-legacy' })
+    expect(legacy).toEqual({
+      ok: false,
+      supported: false,
+      items: [],
+      error: 'tray_bridge_retired',
+    })
+    expect(transport.requests.filter((r) => r.method === 'tray.list').length).toBe(listCallsBefore)
+
+    const viewModPath: string = '../packages/client-shell/src/compositor/tray-popup-app'
+    const { toActionRequest } = (await import(viewModPath)) as {
+      toActionRequest: (item: SystemTrayItem, sx?: number, sy?: number) => Record<string, unknown>
+    }
+    const proxyReq = toActionRequest(
+      {
+        id: 'proxy:tray-1',
+        source: 'overflow',
+        index: 0,
+        kind: 'app',
+        name: 'WeChat',
+        shortLabel: 'WeChat',
+        proxyKey: 'tray-1',
+      },
+      123,
+      456
+    )
+    expect(proxyReq.proxyKey).toBe('tray-1')
+    expect(proxyReq.screenX).toBeUndefined()
+    expect(proxyReq.screenY).toBeUndefined()
+
+    const legacyReq = toActionRequest(
+      {
+        id: 'pinned:0:QQ',
+        source: 'pinned',
+        index: 0,
+        kind: 'app',
+        name: 'QQ',
+        shortLabel: 'QQ',
+      },
+      123,
+      456
+    )
+    expect(legacyReq.screenX).toBe(123)
+    expect(legacyReq.screenY).toBe(456)
 
     await ctx.fiber.dispose()
   })

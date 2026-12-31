@@ -8,8 +8,9 @@
 
 | 命令 | 执行流程 | 主要产物 |
 | :--- | :--- | :--- |
-| `pnpm dev` | `build:shared-runtime` → `build:native-hook` → `electron-vite dev` | 启动热开发桌面壳 |
-| `pnpm build` | `build:shared-runtime` → `build:native-hook` → `electron-vite build` → `build:mobile` | `out/*` + `packages/mobile-app/dist` |
+| `pnpm dev` | `build:shared-runtime` → `build:native-hook` → `build:native-core` → `electron-vite dev` | 启动热开发桌面壳 |
+| `pnpm build` | `build:shared-runtime` → `build:native-hook` → `build:native-core` → `electron-vite build` → `build:mobile` | `out/*` + `packages/mobile-app/dist` |
+| `pnpm build:native-core` | `node scripts/build-native-core.mjs` | `out/native/sa-native-core.exe`（`release-daemon`）与 `out/native/sa-inproc-shim.node`（`release`, `panic="unwind"`） |
 | `pnpm build:apk:arm64` / `build:apk` / `build:apk:debug` | `node scripts/build-apk.mjs <mode>` | `artifacts/superagent-mobile-*.apk` |
 | `pnpm typecheck` | 分别执行 `tsconfig.node.json`、`tsconfig.web.json`、`packages/mobile-app/tsconfig.json` 无输出检查 | 类型校验结果 |
 | `pnpm test` | `vitest run` | 全量单元/集成测试报告 |
@@ -25,7 +26,7 @@
 配置文件见 [`../../electron.vite.config.ts`](../../electron.vite.config.ts)：
 
 1. **三端产物**：
-   - `main`：入口 `packages/host-kernel/src/bootstrap.ts` → `out/main/bootstrap.js`（CJS，外部化 `electron`、`esbuild`、`koffi`、`bufferutil`、`utf-8-validate`）。
+   - `main`：入口 `packages/host-kernel/src/bootstrap.ts` → `out/main/bootstrap.js`（CJS，外部化 `electron`、`esbuild`、`bufferutil`、`utf-8-validate`；Phase B 已移除 `koffi`，改经 `createRequire` + `resolveUnpackedPath` 动态加载 `out/native/sa-inproc-shim.node`）。
    - `preload`：开启 `isolatedEntries: true`，独立产出 `out/preload/shell-preload.cjs` 与 `out/preload/sandbox-preload.cjs`。
    - `renderer`：根目录 `packages/client-shell` → `out/renderer/`。
 2. **别名差异**：
@@ -42,7 +43,8 @@
 | 脚本 | 职责 |
 | :--- | :--- |
 | `build-shared-runtime.mjs` | 使用 `esbuild` 构建 `out/shared-runtime/`（将 React 19、`react/jsx-runtime`、`react-dom/client`、`lucide-react` 转为静态 ESM 共享模块，供 Tier 1/2 沙箱 `plugin://shared-runtime/*` 加载）。 |
-| `build-native-hook.mjs` | 编译 `packages/host-kernel/native/key-hook.c`、`win-launcher.c` 与 `shell-context.c` 至 `out/native/`；优先探测 MinGW-w64 `gcc`，未安装时自动回退 MSVC `cl.exe`，两者均缺失时打印告警并跳过。 |
+| `build-native-hook.mjs` | 编译 `packages/host-kernel/native/key-hook.c`、`win-launcher.c` 与 `shell-context.c` 至 `out/native/`（`tray-bridge.c` / `sa-tray-bridge.exe` 已于 Phase D 退役移除）；优先探测 MinGW-w64 `gcc`，未安装时自动回退 MSVC `cl.exe`，两者均缺失时打印告警并跳过。 |
+| `build-native-core.mjs` | 双 Profile 构建 `native/` Rust Workspace：`sa-daemon`（`release-daemon`, `panic="abort"`）→ `out/native/sa-native-core.exe`，`sa-inproc-shim`（`release`, `panic="unwind"`）→ `out/native/sa-inproc-shim.node`；自动隔离 MSYS2/MinGW PATH 并经 `vswhere.exe` / VS 目录注入真实 MSVC `link.exe`，未安装 Rust 或非 Windows 时打印告警并跳过。 |
 | `superagent-pack.mjs` | 离线打包第三方插件为 `.deskp` v2 Bundle（强制校验 `pluginId`、`mountMode` 并将共享运行时标记为 external）。 |
 | `package-release.mjs` | 将构建产物封装为 Windows / macOS / Linux 便携发布压缩包（输出至 `dist/`）。 |
 | `build-apk.mjs` | 校验 JDK 21（`ALLOWED_JAVA_MAJORS = new Set([21])`），按统一公式 `major * 1_000_000 + minor * 1_000 + patch` 计算确定性 Android `versionCode`，同步 Web 产物并调用 Gradle 产出 APK。 |
@@ -99,7 +101,7 @@ userdata/
   - `environment: 'node'`、`testTimeout: 15000`，匹配 `packages/**/*.test.ts` 与 `tests/**/*.test.ts`。
   - `HostRuntimeDeps` 支持 `disableWin32Mutations`（Vitest 环境默认禁用对宿主机真实 Win32 窗口/任务栏/AppBar 的修改，防止干扰开发者桌面）。
 - **测试文件领域分布（`tests/`）**：
-  - **微内核、配置、沙箱与包发布**：`host-cordis-kernel.test.ts`、`jit-and-ai-healing.test.ts`、`sandbox-and-os-bridge.test.ts`、`phase6-pluginization.test.ts`、`phase7-prebuilt-bundle.test.ts`、`package-release.test.ts`、`perf-review-regressions.test.ts`。
+  - **微内核、配置、沙箱与包发布**：`host-cordis-kernel.test.ts`、`jit-and-ai-healing.test.ts`、`sandbox-and-os-bridge.test.ts`、`native-core-transport.test.ts`、`phase-d-native-system.test.ts`、`phase6-pluginization.test.ts`、`phase7-prebuilt-bundle.test.ts`、`package-release.test.ts`、`perf-review-regressions.test.ts`。
   - **桌面画布、窗口管理、多屏与交互**：`shared-scene.test.ts`、`fuzzy-search.test.ts`、`spotlight-and-tiling.test.ts`、`window-layout-manager.test.ts`、`window-switcher.test.ts`、`launchpad-navigation.test.ts`、`multi-monitor-foundation.test.ts`、`multi-monitor-wm.test.ts`、`multi-window-process-groups.test.ts`、`phase10-agent-deck.test.ts`、`phase11-file-explorer.test.ts`、`phase12-edge-dock.test.ts`、`phase23-chat-and-parked-hotkeys.test.ts`、`phase24-dock-topbar-codex.test.ts`、`phase25-multimonitor-dock-visibility.test.ts`。
   - **智体、对话 UI、ACP、多路由、技能与通知**：`phase9-agent.test.ts`、`phase13-agent-router.test.ts`、`phase14-conversation-display.test.ts`、`phase15-agent-settings-appearance.test.ts`、`phase16-router-viewer.test.ts`、`phase17-dsh-acp.test.ts`、`phase18-paseo-tools-usage-commands.test.ts`、`phase19-command-hook-router-memory.test.ts`、`phase20-i18n.test.ts`、`phase21-workspace-tools-router-comm.test.ts`、`phase22-subagent-profiles.test.ts`、`phase26-acp-modes-and-persistent-cache.test.ts`、`phase27-composer-file-mention.test.ts`、`phase28-thought-tool-max-height.test.ts`、`phase29-composer-mode-and-remaining-quota.test.ts`、`phase30-full-markdown-support.test.ts`、`phase30-router-notifications.test.ts`、`phase31-session-multi-agent-tabs.test.ts`、`phase32-image-input.test.ts`、`agent-question-panel.test.ts`、`queue-recovery.test.ts`、`router-skills.test.ts`、`session-switcher.test.ts`。
   - **远程连接与移动端**：`phase32-remote-protocol.test.ts`、`phase32-remote-relay.test.ts`、`phase32-remote-bridge.test.ts`、`phase32-remote-client.test.ts`、`phase32-mobile-app.test.ts`。
