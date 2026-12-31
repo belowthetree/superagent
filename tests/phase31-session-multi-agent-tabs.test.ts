@@ -25,6 +25,10 @@ import {
   shouldAutoArchivePrevOnSlashNew,
 } from '../packages/builtin-plugins/src/plugin-agent/session-groups'
 import {
+  CLIENT_SLASH_COMMANDS,
+  resolveClientSlashResetAction,
+} from '../packages/builtin-plugins/src/plugin-agent/composer-commands'
+import {
   CLOSED_SESSION_SWITCHER,
   buildRecentSwitchableSessions,
   openOrStepSessionSwitcher,
@@ -885,6 +889,159 @@ describe('Phase 31: Session multi-agent tabs & router group management', () => {
         pendingApprovalSessionIds: new Set(),
       })
     ).toBe(false)
+
+    // Unified /clear and /new client slash command metadata & routing
+    const cmdNew = CLIENT_SLASH_COMMANDS.find((c) => c.name === 'new')
+    const cmdClear = CLIENT_SLASH_COMMANDS.find((c) => c.name === 'clear')
+    expect(cmdNew).toBeTruthy()
+    expect(cmdClear).toBeTruthy()
+    expect(cmdNew?.aliases).toBeUndefined()
+    expect(cmdNew?.description).not.toContain('新建会话')
+    expect(cmdClear?.description).not.toContain('开启新会话')
+
+    for (const cmd of ['new', 'clear'] as const) {
+      expect(
+        resolveClientSlashResetAction({
+          command: cmd,
+          activeSession: { id: 'w-single', sessionKind: 'worker' },
+          isSearchRole: false,
+          defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
+        })
+      ).toEqual({ kind: 'replace-tab', sessionId: 'w-single', command: cmd })
+
+      expect(
+        resolveClientSlashResetAction({
+          command: cmd,
+          activeSession: { id: 'w-tab-1', sessionKind: 'worker', workspaceId: 'ws-1' },
+          isSearchRole: false,
+          defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
+        })
+      ).toEqual({ kind: 'replace-tab', sessionId: 'w-tab-1', command: cmd })
+
+      expect(
+        resolveClientSlashResetAction({
+          command: cmd,
+          activeSession: { id: 'r-ses-1', sessionKind: 'router', routerId: 'router-custom' },
+          isSearchRole: false,
+          defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
+        })
+      ).toEqual({
+        kind: 'router-command',
+        routerId: 'router-custom',
+        command: cmd,
+        previousSessionId: 'r-ses-1',
+      })
+
+      expect(
+        resolveClientSlashResetAction({
+          command: cmd,
+          activeSession: null,
+          isSearchRole: true,
+          configuredSearchRouterId: undefined,
+          defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
+        })
+      ).toEqual({
+        kind: 'router-command',
+        routerId: DEFAULT_SEARCH_ROUTER_ID,
+        command: cmd,
+      })
+
+      expect(
+        resolveClientSlashResetAction({
+          command: cmd,
+          activeSession: null,
+          isSearchRole: false,
+          defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
+        })
+      ).toEqual({ kind: 'no-active-session', command: cmd })
+
+      expect(
+        resolveClientSlashResetAction({
+          command: cmd,
+          activeSession: { id: 'w-arch', sessionKind: 'worker', archived: true },
+          isSearchRole: false,
+          defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
+        })
+      ).toEqual({ kind: 'archived-session', command: cmd, scope: 'session' })
+
+      expect(
+        resolveClientSlashResetAction({
+          command: cmd,
+          activeSession: { id: 'w-tab-arch', sessionKind: 'worker', tabArchived: true },
+          isSearchRole: false,
+          defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
+        })
+      ).toEqual({ kind: 'archived-session', command: cmd, scope: 'tab' })
+    }
+
+    // replaceAgentTab guards: AGENT_TAB_ARCHIVED for tab-archived & session-archived, AGENT_TAB_BUSY for pending question
+    const archivedTabRes = await agent.replaceAgentTab(t0.id)
+    expect(archivedTabRes.ok).toBe(false)
+    expect(archivedTabRes.errorCode).toBe('AGENT_TAB_ARCHIVED')
+
+    const archSession = await agent.createSession({ runtimeId: 'builtin', title: '已归档会话' })
+    await agent.archiveSession(archSession.id, true)
+    const archivedSessionRes = await agent.replaceAgentTab(archSession.id)
+    expect(archivedSessionRes.ok).toBe(false)
+    expect(archivedSessionRes.errorCode).toBe('AGENT_TAB_ARCHIVED')
+
+    const qTarget = await agent.createSession({ runtimeId: 'builtin', title: '待回答会话' })
+    const qMap = (
+      agent as unknown as {
+        state: {
+          pendingQuestions: Map<
+            string,
+            {
+              req: {
+                questionId: string
+                sessionId: string
+                runId: string
+                runtimeId: string
+                message: string
+                fields: []
+                createdAt: number
+              }
+              resolve: (r: { action: string }) => void
+            }
+          >
+        }
+      }
+    ).state.pendingQuestions
+    qMap.set('q-busy-replace', {
+      req: {
+        questionId: 'q-busy-replace',
+        sessionId: qTarget.id,
+        runId: 'run-q-busy',
+        runtimeId: 'builtin',
+        message: 'wait input',
+        fields: [],
+        createdAt: Date.now(),
+      },
+      resolve: () => undefined,
+    })
+    const busyQuestionRes = await agent.replaceAgentTab(qTarget.id)
+    expect(busyQuestionRes.ok).toBe(false)
+    expect(busyQuestionRes.errorCode).toBe('AGENT_TAB_BUSY')
+    qMap.delete('q-busy-replace')
+
+    // Running tab also returns AGENT_TAB_BUSY without forceCancel
+    let releaseBusyReplace!: () => void
+    const busyReplaceGate = new Promise<void>((r) => {
+      releaseBusyReplace = r
+    })
+    const busyEnv = await createEnv({
+      llmHandler: async () => {
+        await busyReplaceGate
+        return { content: 'done', toolCalls: [], finishReason: 'stop' }
+      },
+    })
+    const busySes = await busyEnv.agent.createSession({ runtimeId: 'builtin', title: '运行中会话' })
+    const busyRun = await busyEnv.agent.sendMessage({ sessionId: busySes.id, prompt: 'work' })
+    const busyRunRes = await busyEnv.agent.replaceAgentTab(busySes.id)
+    expect(busyRunRes.ok).toBe(false)
+    expect(busyRunRes.errorCode).toBe('AGENT_TAB_BUSY')
+    releaseBusyReplace()
+    await waitForRunTerminal(busyEnv.ctx, busyRun.runId)
   })
 
   it('10) supports router group tools, relay safety/taint, broadcast({ groupId }), ask/send({ groupId, tabIndex }), workspace/approval enrichment, and report_to_router tab metadata', async () => {

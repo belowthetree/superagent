@@ -3169,7 +3169,16 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private isSessionBusy(sessionId: string): boolean {
     const st = this.getSessionRunStatus(sessionId)
-    return st.status === 'running' || st.status === 'waiting-approval' || st.queueLength > 0
+    if (st.status === 'running' || st.status === 'waiting-approval' || st.queueLength > 0) {
+      return true
+    }
+    for (const p of this.state.pendingApprovals.values()) {
+      if (p.req.sessionId === sessionId) return true
+    }
+    for (const q of this.state.pendingQuestions.values()) {
+      if (q.req.sessionId === sessionId) return true
+    }
+    return false
   }
 
   private async broadcastSessionActionsState(sessionId: string): Promise<void> {
@@ -3568,6 +3577,15 @@ export class AgentService extends Service implements AgentServiceContract {
           ok: false,
           errorCode: 'ROUTER_SESSION_FORBIDDEN',
           error: '路由自身会话不支持页签替换',
+        }
+      }
+      if (detail.archived || detail.tabArchived) {
+        return {
+          ok: false,
+          errorCode: 'AGENT_TAB_ARCHIVED',
+          error: detail.archived
+            ? '该会话已归档，请先恢复后再清理重开'
+            : '该 Agent 页签已归档，请先恢复后再清理重开',
         }
       }
       if (this.isSessionBusy(sessionId) && !opts?.forceCancel) {

@@ -1898,6 +1898,15 @@ export class AgentSessionStore {
           error: '路由自身会话不支持页签替换',
         }
       }
+      if (target.archived || target.tabArchived) {
+        return {
+          ok: false,
+          errorCode: 'AGENT_TAB_ARCHIVED',
+          error: target.archived
+            ? '该会话已归档，请先恢复后再清理重开'
+            : '该 Agent 页签已归档，请先恢复后再清理重开',
+        }
+      }
       if (details.length >= MAX_TOTAL_AGENTS_PER_SESSION) {
         return {
           ok: false,
@@ -1932,7 +1941,6 @@ export class AgentSessionStore {
         id: makeSessionId(),
         title: groupTitle,
         pinned: target.pinned,
-        ...(target.archived ? { archived: true, archivedAt: target.archivedAt ?? now } : {}),
         runtimeId: target.runtimeId,
         ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
         sessionKind: 'worker',

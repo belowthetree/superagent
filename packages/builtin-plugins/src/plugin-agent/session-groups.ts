@@ -379,6 +379,7 @@ export function resolveNextTabAfterArchive(
 }
 
 /**
+ * @deprecated 普通会话 `/new` 与 `/clear` 已统一走 `agent.replaceAgentTab` 原地归档重开。
  * 判定普通会话执行 `/new` 时是否允许自动归档原会话：
  * 仅当原会话为未归档普通会话、且所属组仅有 <= 1 个活跃页签并且组内无运行/待审批/待回答任务时返回 true。
  */

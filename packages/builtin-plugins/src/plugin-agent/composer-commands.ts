@@ -1,8 +1,8 @@
 import { fuzzyMatchScore, type AgentSlashCommand, type SupportedLocale } from '@superagent/shared'
 
 const CLIENT_SLASH_COMMAND_DESCRIPTIONS_EN: Readonly<Record<string, string>> = {
-  new: 'Start a new session (resets the current router session in router mode)',
-  clear: 'Clear current chat and start a new session (triggers /clear hook in router mode)',
+  new: 'Archive current conversation and restart in place (triggers /new hook in router mode)',
+  clear: 'Archive current conversation and restart in place (triggers /clear hook in router mode)',
   compact: 'Compact earlier messages into a summary checkpoint',
   memory: 'Open or close the long-term memory dialog',
   tools: 'Open tool control and external MCP settings',
@@ -25,14 +25,14 @@ export function getSlashCommandDescription(
 export const CLIENT_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
   {
     name: 'new',
-    description: '新建会话（路由中重置当前路由会话）',
+    description: '清理归档原对话并重新开始（路由中触发 /new 指令钩子）',
     source: 'client',
     kind: 'command',
     execution: 'immediate',
   },
   {
     name: 'clear',
-    description: '清空当前对话并开启新会话（路由中触发 /clear 指令钩子）',
+    description: '清理归档原对话并重新开始（路由中触发 /clear 指令钩子）',
     source: 'client',
     kind: 'command',
     execution: 'immediate',
@@ -233,4 +233,57 @@ export function resolveSlashNewTarget(input: {
   return activeSession?.workspaceId
     ? { kind: 'worker', workspaceId: activeSession.workspaceId }
     : { kind: 'worker' }
+}
+
+export type ClientSlashResetAction =
+  | {
+      kind: 'router-command'
+      routerId: string
+      command: 'new' | 'clear'
+      previousSessionId?: string
+    }
+  | { kind: 'replace-tab'; sessionId: string; command: 'new' | 'clear' }
+  | { kind: 'no-active-session'; command: 'new' | 'clear' }
+  | { kind: 'archived-session'; command: 'new' | 'clear'; scope: 'session' | 'tab' }
+
+export function resolveClientSlashResetAction(input: {
+  command: 'new' | 'clear'
+  activeSession?: {
+    id?: string
+    sessionKind?: 'worker' | 'router'
+    routerId?: string
+    workspaceId?: string
+    archived?: boolean
+    tabArchived?: boolean
+  } | null
+  isSearchRole: boolean
+  configuredSearchRouterId?: string
+  defaultSearchRouterId: string
+}): ClientSlashResetAction {
+  const target = resolveSlashNewTarget(input)
+  if (target.kind === 'router') {
+    const previousSessionId =
+      input.activeSession?.sessionKind === 'router' &&
+      input.activeSession.routerId === target.routerId &&
+      input.activeSession.id
+        ? input.activeSession.id
+        : undefined
+    return {
+      kind: 'router-command',
+      routerId: target.routerId,
+      command: input.command,
+      ...(previousSessionId ? { previousSessionId } : {}),
+    }
+  }
+  const activeSession = input.activeSession
+  if (!activeSession?.id) {
+    return { kind: 'no-active-session', command: input.command }
+  }
+  if (activeSession.archived) {
+    return { kind: 'archived-session', command: input.command, scope: 'session' }
+  }
+  if (activeSession.tabArchived) {
+    return { kind: 'archived-session', command: input.command, scope: 'tab' }
+  }
+  return { kind: 'replace-tab', sessionId: activeSession.id, command: input.command }
 }

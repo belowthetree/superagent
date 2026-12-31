@@ -108,7 +108,7 @@ describe('Phase 20: Multi-language (i18n) core & system-default locale', () => {
     }
     const newCmd = CLIENT_SLASH_COMMANDS.find((c) => c.name === 'new')!
     expect(getSlashCommandDescription(newCmd, 'zh-CN')).toBe(newCmd.description)
-    expect(getSlashCommandDescription(newCmd, 'en-US')).toMatch(/session/i)
+    expect(getSlashCommandDescription(newCmd, 'en-US')).toMatch(/archive current conversation/i)
 
     const spotlightModPath: string = '../packages/builtin-plugins/src/plugin-launcher/providers'
     const { createDefaultSpotlightProviders } = (await import(spotlightModPath)) as {

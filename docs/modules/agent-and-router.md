@@ -133,7 +133,7 @@ packages/builtin-plugins/src/
 - 普通会话支持 `grp-...` 逻辑组聚合，多个不同运行时/模型的成员共享同一侧栏条目，单页签支持独立归档（`tabArchived`）与恢复，仅整组删除才物理移除全部成员。
 - `buildSidebarSessionItems` 聚合状态优先级为 `waiting-approval > running > unread > idle`。
 - `resolveAltDigitTabSwitch` 实现 `Alt + 1..9` 快捷切换（超 9 个页签时 `Alt + 9` 直达末项）。
-- `shouldAutoArchivePrevOnSlashNew` 约束普通会话 `/new` 仅在原组仅剩 `<= 1` 个活跃页签且无运行/待审批任务时自动归档原会话。
+- `AgentPanel` 与移动端在普通会话执行 `/new` 或 `/clear` 时均统一调用 `agent.replaceAgentTab`（桌面端经 `resolveClientSlashResetAction` 判定）：将当前页签原对话归档至页签栏「已归档页签」并在原槽位以空白对话原地重开（保留侧栏会话条目与兄弟页签），运行/排队/待审批/待回答态均拦截提示先手动停止；路由会话仍走 `router.executeCommand`（保留 `new` / `clear` 独立命令名以兼容 Hook 过滤）。`shouldAutoArchivePrevOnSlashNew` 仅保留作兼容导出（已 `@deprecated`）。
 
 ---
 

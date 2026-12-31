@@ -52,7 +52,6 @@ export type MobileSlashAction =
     }
   | { kind: 'replace-tab'; sessionId: string }
   | { kind: 'compact-session'; sessionId: string }
-  | { kind: 'create-session'; workspaceId?: string }
   | { kind: 'help' }
   | { kind: 'unsupported'; commandName: string }
 
@@ -82,12 +81,8 @@ export function resolveMobileSlashAction(input: {
         previousSessionId: input.sessionId,
       }
     }
-    if (name === 'clear') return { kind: 'replace-tab', sessionId: input.sessionId }
-    if (name === 'compact') return { kind: 'compact-session', sessionId: input.sessionId }
-    return {
-      kind: 'create-session',
-      ...(input.meta?.workspaceId ? { workspaceId: input.meta.workspaceId } : {}),
-    }
+    if (name === 'clear' || name === 'new') return { kind: 'replace-tab', sessionId: input.sessionId }
+    return { kind: 'compact-session', sessionId: input.sessionId }
   }
   return { kind: 'unsupported', commandName: name }
 }

@@ -170,7 +170,7 @@ export interface AgentSessionGroupSummary {
 | `agent.createSessionGroup` | `({ title?, workspaceId?, tags?, agents })` | `{ ok, groupId, group }` | 原子创建多 Agent 会话组（支持 1..12 个初始 Agent） |
 | `agent.updateSessionTab` | `(sessionId, { tabLabel })` | `AgentSessionMeta \| null` | 重命名单个页签标签（仅作用于该页签） |
 | `agent.reorderSessionTabs` | `(groupId, orderedSessionIds)` | `AgentSessionMeta[]` | 校验集合完全匹配活跃页签后重排 `tabOrder` 为 `0..N-1` |
-| `agent.replaceAgentTab` | `(sessionId, opts?: { forceCancel?: boolean })` | `{ ok, session?, archivedSession?, errorCode?, error? }` | 供 `/clear` 使用：在原 `tabOrder` 插入同配置空白替换页签，并按 `teardownSessionRuntime` 归档旧页签（不触动兄弟页签） |
+| `agent.replaceAgentTab` | `(sessionId, opts?: { forceCancel?: boolean })` | `{ ok, session?, archivedSession?, errorCode?, error? }` | 供普通会话 `/clear` 与 `/new` 统一使用：在原 `tabOrder` 插入同配置空白替换页签，并将旧页签归档至「已归档页签」（不触动兄弟页签；已归档会话/页签返回 `AGENT_TAB_ARCHIVED`，运行/排队/待审批/待回答默认返回 `AGENT_TAB_BUSY`） |
 | `agent.archiveAgentTab` | `(sessionId, opts?: { forceCancel?: boolean })` | `{ ok, archivedSession?, nextActiveSessionId?, errorCode?, error? }` | 校验非路由会话、非最后活跃页签；运行中默认返回 `AGENT_TAB_BUSY`（`forceCancel: true` 时先走 `teardownSessionRuntime` 回收队列/审批/提问/活跃运行与外部连接）；清除 `unread`、标记 `tabArchived: true` 并紧缩活跃序号 |
 | `agent.restoreAgentTab` | `(sessionId)` | `{ ok, session?, errorCode?, error? }` | 校验活跃上限 `<= 12`，清除 `tabArchived` 与 `tabArchivedAt` 并追加到活跃页签末尾 |
 | `agent.setFocusedSession` | `(sessionId: string \| null)` | `boolean` | 前端在切换页签、窗口失焦或卸载时同步当前正在查看的 `sessionId`，供宿主判断后台 `run-done` 是否自动置 `unread: true` |
@@ -336,12 +336,12 @@ export interface AgentSessionGroupSummary {
 
 ### 6.5 客户端斜杠命令 `/clear` 与 `/new` 行为规范
 
-现状根因：[`AgentPanel.tsx`](../packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx) 在普通会话执行 `/new` 或 `/clear` 时会无条件调用 `agent.archiveSession(prevSession.id, true)`——按 4.2 节整组级联规则，这会把多 Agent 会话组的**全部兄弟页签（含后台流式运行中的页签）一并整组归档**。
+> 历史背景：早期版本在普通会话执行 `/new` 或 `/clear` 时曾无条件调用 `agent.archiveSession(prevSession.id, true)`，按 4.2 节整组级联规则会误归档全部兄弟页签。Phase 31.4 曾将 `/clear` 改为 `replaceAgentTab`、`/new` 仍新建独立会话；后续已按用户要求将普通会话的 `/clear` 与 `/new` 进一步统一为原地归档重开。
 
-修订约定：
+当前规范：
 
-- **`/clear`（仅重置当前页签）**：在普通会话（无论单页签还是多页签组）调用 `agent.replaceAgentTab(activeSessionId)`，以当前页签同配置在原 `tabOrder` 创建空白替换页签并归档旧页签（不触动其他兄弟页签）；若当前页签正在运行中，先提示停止或确认强制中止后再重置。
-- **`/new`（新建独立会话）**：始终新建独立的普通会话（不归入原会话组）；仅当原会话为**空闲的单活跃页签普通会话**（`activeTabs.length <= 1` 且无 `running` / `waiting-approval`）时才自动归档原会话；若原会话属于多活跃页签组（`activeTabs.length >= 2`）或组内任一页签正处于 `running` / `waiting-approval` 态，**禁止自动整组归档原会话组**。
+- **普通会话 `/clear` 与 `/new`（统一原地归档重开）**：桌面端（经 `resolveClientSlashResetAction`）与移动端（经 `resolveMobileSlashAction`）在普通会话（无论单页签还是多页签组）均统一调用 `agent.replaceAgentTab(activeSessionId)`（不传 `forceCancel`），以当前页签同配置在原 `tabOrder` 创建空白替换页签并将原对话归档进页签栏「已归档页签」（保留原侧栏会话条目与兄弟页签，不再新建独立侧栏会话）；若当前页签正在运行、排队、待审批或待回答，则拦截并提示先手动停止后再执行；若当前查看的是已归档会话或已归档页签，则返回 `AGENT_TAB_ARCHIVED` 并提示先恢复。
+- **路由会话 `/clear` 与 `/new`**：保持走 `router.executeCommand`（仍保留 `'new'` 与 `'clear'` 两个独立命令名，兼容 `commandNames` Hook 过滤与长期记忆蒸馏）。
 
 ---
 
@@ -378,4 +378,5 @@ export interface AgentSessionGroupSummary {
 ### 7.3 实施状态
 
 - **Phase 31.1 – 31.5**：已完成并合入当前工作区。
+- **后续行为变更**：普通会话的 `/clear` 与 `/new`（桌面端与移动端）已统一改为调用 `agent.replaceAgentTab` 清理归档原对话并原地重开，忙态（含运行、排队、待审批、待回答）一律拦截提示先手动停止，已归档会话/页签返回 `AGENT_TAB_ARCHIVED`；`shouldAutoArchivePrevOnSlashNew` 仅保留 `@deprecated` 兼容导出。
 - **验收测试**：[`tests/phase31-session-multi-agent-tabs.test.ts`](../tests/phase31-session-multi-agent-tabs.test.ts) 与全量回归测试均通过，`pnpm typecheck && pnpm test && pnpm build` 退出码均为 `0`。

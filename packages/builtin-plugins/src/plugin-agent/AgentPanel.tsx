@@ -98,7 +98,6 @@ import {
   getGroupTabs,
   resolveAltDigitTabIndex,
   resolveNextTabAfterArchive,
-  shouldAutoArchivePrevOnSlashNew,
 } from './session-groups'
 import {
   ConversationStream,
@@ -129,7 +128,7 @@ import {
   getSlashCommandDescription,
   mergeAvailableSlashCommands,
   resolveDirectClientSlashCommand,
-  resolveSlashNewTarget,
+  resolveClientSlashResetAction,
 } from './composer-commands'
 import {
   applyFileMentionSelection,
@@ -1896,26 +1895,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setCursorPos(0)
         const name = clientCmd.command.name
         if (name === 'new' || name === 'clear') {
-          const newTarget = resolveSlashNewTarget({
+          const cmdName = name === 'clear' || clientCmd.rawName === 'clear' ? 'clear' : 'new'
+          const cmdSlash = `/${cmdName}`
+          const resetAction = resolveClientSlashResetAction({
+            command: cmdName,
             activeSession: activeSessionRef.current,
             isSearchRole: isSearchRoleSession(),
             configuredSearchRouterId: agentConfigRef.current?.agents?.searchAgent?.routerId,
             defaultSearchRouterId: DEFAULT_SEARCH_ROUTER_ID,
           })
-          if (newTarget.kind === 'router') {
-            const prevSameRouterId =
-              activeSessionRef.current?.sessionKind === 'router' &&
-              activeSessionRef.current.routerId === newTarget.routerId
-                ? activeSessionRef.current.id
-                : undefined
-            const cmdName = name === 'clear' || clientCmd.rawName === 'clear' ? 'clear' : 'new'
+          if (resetAction.kind === 'router-command') {
             const res = await rpc
               .invoke<RouterExecuteCommandResult>('router.executeCommand', {
-                routerId: newTarget.routerId,
-                command: cmdName,
+                routerId: resetAction.routerId,
+                command: resetAction.command,
                 ...(clientCmd.arg ? { arg: clientCmd.arg } : {}),
                 source: 'slash-command',
-                ...(prevSameRouterId ? { previousSessionId: prevSameRouterId } : {}),
+                ...(resetAction.previousSessionId
+                  ? { previousSessionId: resetAction.previousSessionId }
+                  : {}),
               })
               .catch(() => null)
             if (!res) {
@@ -1950,118 +1948,91 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             await Promise.all([refreshSessions(), refreshRouters()])
             showNotice(
               l(
-                '已归档旧会话，并为路由「{title}」开启新会话',
-                'Archived previous session and started a new session for router "{title}"',
+                '已归档原对话，并为路由「{title}」重新开始',
+                'Archived previous conversation and restarted router "{title}"',
                 { title: created.title }
               )
             )
             return
           }
 
-          userOverrodeSearchRoleRef.current = true
-          const prevSession = activeSessionRef.current
-          if (name === 'clear' || clientCmd.rawName === 'clear') {
-            if (!prevSession || !activeSessionIdRef.current) {
-              showNotice(l('请先打开一个会话再重置', 'Open a session before clearing'))
-              return
-            }
-            const res = await rpc
-              .invoke<ReplaceAgentTabResult>('agent.replaceAgentTab', activeSessionIdRef.current)
-              .catch(() => null)
-            if (!res || !res.ok || !res.session) {
-              if (res?.errorCode === 'AGENT_TAB_BUSY') {
-                showNotice(
-                  l(
-                    '当前页签正在运行中，请先停止后再执行 /clear',
-                    'Active tab is busy; stop it before running /clear'
-                  )
-                )
-              } else {
-                showNotice(res?.error || l('重置当前页签失败', 'Failed to reset current tab'))
-              }
-              return
-            }
-            loadSessionSeqRef.current += 1
-            userChangedTargetForSessionRef.current = false
-            draftTextBySessionRef.current.delete(prevSession.id)
-            flushDraftImmediate(null)
-            setPendingUserMessage(null)
-            setQueuedMessages([])
-            setErrorBanner(null)
-            activeSessionIdRef.current = res.session.id
-            activeSessionRef.current = res.session
-            setActiveSessionId(res.session.id)
-            setActiveSession(res.session)
-            await refreshSessions()
+          if (resetAction.kind === 'no-active-session') {
             showNotice(
-              l(
-                '已重置当前页签并归档旧记录（兄弟页签不受影响）',
-                'Reset current tab and archived previous history (sibling tabs untouched)'
-              )
+              l('请先打开一个会话再执行 {cmd}', 'Open a session before running {cmd}', {
+                cmd: cmdSlash,
+              })
             )
             return
           }
-          const runtimeId =
-            composerTargetRef.current.providerKind === 'acp'
-              ? composerTargetRef.current.providerId
-              : 'builtin'
-          const createModeId =
-            composerTargetRef.current.providerKind === 'acp'
-              ? (acpModeIdRef.current ||
-                agentConfigRef.current?.defaultModeByRuntime?.[runtimeId] ||
-                undefined)
-              : undefined
-          const createEffort =
-            reasoningEffortRef.current && reasoningEffortRef.current !== 'default'
-              ? reasoningEffortRef.current
-              : undefined
-          const created = await rpc
-            .invoke<AgentSessionDetail>('agent.createSession', {
-              runtimeId,
-              providerKind: composerTargetRef.current.providerKind,
-              providerId:
-                composerTargetRef.current.providerKind === 'acp'
-                  ? runtimeId
-                  : composerTargetRef.current.providerId || undefined,
-              ...(composerTargetRef.current.modelId
-                ? { modelId: composerTargetRef.current.modelId }
-                : {}),
-              ...(createEffort ? { reasoningEffort: createEffort } : {}),
-              ...(createModeId ? { modeId: createModeId } : {}),
-              ...(newTarget.workspaceId ? { workspaceId: newTarget.workspaceId } : {}),
-            })
-            .catch(() => null)
-          if (created) {
-            userChangedTargetForSessionRef.current = false
-            const shouldArchivePrev = shouldAutoArchivePrevOnSlashNew({
-              prevSession,
-              createdSessionId: created.id,
-              sessions: sessionsRef.current,
-              runningSessionIds: new Set(agentStatusRef.current.activeRuns.map((r) => r.sessionId)),
-              pendingApprovalSessionIds: new Set(pendingApprovalsRef.current.map((a) => a.sessionId)),
-              pendingQuestionSessionIds: new Set(pendingQuestionsRef.current.map((q) => q.sessionId)),
-            })
-            if (shouldArchivePrev) {
-              await rpc
-                .invoke('agent.archiveSession', prevSession!.id, true)
-                .catch(() => undefined)
-            }
-            loadSessionSeqRef.current += 1
-            draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
-            flushDraftImmediate(null)
-            setPendingUserMessage(null)
-            setQueuedMessages([])
-            activeSessionIdRef.current = created.id
-            activeSessionRef.current = created
-            setActiveSessionId(created.id)
-            setActiveSession(created)
-            await refreshSessions()
+          if (resetAction.kind === 'archived-session') {
             showNotice(
-              shouldArchivePrev
-                ? l('已归档旧会话并创建新会话', 'Archived previous session and created a new session')
-                : l('已创建新会话', 'Created a new session')
+              resetAction.scope === 'session'
+                ? l(
+                    '该会话已归档，请先恢复后再执行 {cmd}',
+                    'This session is archived; restore it before running {cmd}',
+                    { cmd: cmdSlash }
+                  )
+                : l(
+                    '该 Agent 页签已归档，请先恢复后再执行 {cmd}',
+                    'This agent tab is archived; restore it before running {cmd}',
+                    { cmd: cmdSlash }
+                  )
             )
+            return
           }
+
+          userOverrodeSearchRoleRef.current = true
+          const res = await rpc
+            .invoke<ReplaceAgentTabResult>('agent.replaceAgentTab', resetAction.sessionId)
+            .catch(() => null)
+          if (!res || !res.ok || !res.session) {
+            if (res?.errorCode === 'AGENT_TAB_BUSY') {
+              showNotice(
+                l(
+                  '当前页签正在运行中，请先停止后再执行 {cmd}',
+                  'Active tab is busy; stop it before running {cmd}',
+                  { cmd: cmdSlash }
+                )
+              )
+            } else if (res?.errorCode === 'AGENT_TAB_ARCHIVED') {
+              showNotice(
+                res.error ||
+                  l(
+                    '当前对话已归档，请先恢复后再执行 {cmd}',
+                    'Current conversation is archived; restore it before running {cmd}',
+                    { cmd: cmdSlash }
+                  )
+              )
+            } else {
+              showNotice(
+                res?.error ||
+                  l('清理并归档当前对话失败', 'Failed to clear and archive current conversation')
+              )
+            }
+            return
+          }
+          loadSessionSeqRef.current += 1
+          userChangedTargetForSessionRef.current = false
+          draftTextBySessionRef.current.delete(resetAction.sessionId)
+          draftImagesBySessionRef.current.delete(resetAction.sessionId)
+          flushDraftImmediate(null)
+          setPendingUserMessage(null)
+          setQueuedMessages([])
+          setErrorBanner(null)
+          if (res.groupId) {
+            activeTabByGroupRef.current.set(res.groupId, res.session.id)
+          }
+          activeSessionIdRef.current = res.session.id
+          activeSessionRef.current = res.session
+          setActiveSessionId(res.session.id)
+          setActiveSession(res.session)
+          await refreshSessions()
+          showNotice(
+            l(
+              '已清理并归档原对话，在当前页签重新开始（兄弟页签不受影响）',
+              'Archived previous conversation and restarted in current tab (sibling tabs untouched)'
+            )
+          )
           return
         }
         if (name === 'compact') {

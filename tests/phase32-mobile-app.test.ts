@@ -477,10 +477,23 @@ describe('Phase 32.4 – 32.5 — Mobile App view models, security, and Android 
       resolveMobileSlashAction({
         text: '/new',
         hasImages: false,
+        sessionId: 'rs-1',
+        meta: { sessionKind: 'router', routerId: 'r-ops' },
+      })
+    ).toEqual({
+      kind: 'router-command',
+      routerId: 'r-ops',
+      command: 'new',
+      previousSessionId: 'rs-1',
+    })
+    expect(
+      resolveMobileSlashAction({
+        text: '/new',
+        hasImages: false,
         sessionId: 'ws-1',
         meta: { sessionKind: 'worker', workspaceId: 'w1' },
       })
-    ).toEqual({ kind: 'create-session', workspaceId: 'w1' })
+    ).toEqual({ kind: 'replace-tab', sessionId: 'ws-1' })
     expect(
       resolveMobileSlashAction({
         text: '/settings',

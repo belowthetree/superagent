@@ -334,7 +334,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           return
         }
         if (slashAction.kind === 'help') {
-          setNotice('可用指令：/new 新建会话 · /clear 清空重置 · /compact 压缩上下文 · /help 帮助')
+          setNotice('可用指令：/new /clear 清理归档原对话重新开始 · /compact 压缩上下文 · /help 帮助')
           updateInput('')
           return
         }
@@ -361,11 +361,19 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           return
         }
         if (slashAction.kind === 'replace-tab') {
+          if (meta?.archived || meta?.tabArchived) {
+            setNotice('当前对话已归档，请先恢复后再执行')
+            return
+          }
           const res = await invoke<ReplaceAgentTabResult>('agent.replaceAgentTab', {
             sessionId: slashAction.sessionId,
           })
           if (!res?.ok || !res.session?.id) {
-            setError(res?.error || '重置当前页签失败（若正在运行请先中止）')
+            setError(
+              res?.errorCode === 'AGENT_TAB_BUSY'
+                ? '当前页签正在运行中，请先停止后再执行'
+                : res?.error || '清理并归档当前对话失败（若正在运行请先中止）'
+            )
             return
           }
           draftsBySessionRef.current.delete(slashAction.sessionId)
@@ -382,15 +390,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           updateInput('')
           await onRefreshTimeline?.(slashAction.sessionId).catch(() => undefined)
           setNotice(res?.message || (res?.ok ? `已压缩 ${res.summarizedCount} 条消息` : '无可压缩消息'))
-          return
-        }
-        if (slashAction.kind === 'create-session') {
-          const created = await invoke<{ id: string }>('agent.createSession', {
-            ...(slashAction.workspaceId ? { workspaceId: slashAction.workspaceId } : {}),
-          })
-          updateInput('')
-          await onRefreshDirectory?.().catch(() => undefined)
-          if (created?.id) onSelectSession(created.id)
           return
         }
       }
