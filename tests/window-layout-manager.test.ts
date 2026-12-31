@@ -495,6 +495,97 @@ describe('WindowLayoutManager orchestration', () => {
 
         await ctx.fiber.dispose()
       }
+
+      // 5) 幂等性：连续 immersive 与 immersive <-> autohide 切换仅下发 1 次 ABM_SETSTATE(1)，退出时精确还原 [1, 0]
+      {
+        const w32 = makeStubWin32(0)
+        const origFindWindowExW = w32.stub.FindWindowExW
+        let secCalled = false
+        w32.stub.FindWindowExW = (
+          parent?: bigint,
+          after?: bigint,
+          cls?: string
+        ) => {
+          if (cls === 'Shell_SecondaryTrayWnd' && !secCalled && after === 0n) {
+            secCalled = true
+            return 65868n
+          }
+          return origFindWindowExW()
+        }
+        const ctx = new Context()
+        ctx.provide('hostDeps', {
+          userdataDir: dir,
+          repoRoot: dir,
+          sharedRuntimeDir: dir,
+        } satisfies HostRuntimeDeps)
+        new IpcGatewayService(ctx)
+        const osBridge = new OSBridgeService(ctx)
+        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
+
+        osBridge.applyTaskbarMode('immersive')
+        osBridge.applyTaskbarMode('immersive')
+        osBridge.applyTaskbarMode('autohide')
+        osBridge.applyTaskbarMode('immersive')
+        expect(w32.setStateCalls).toEqual([1])
+        expect(osBridge.getActiveWindowsMutations().autoHideChangedByUs).toBe(true)
+
+        // rehideTaskbarsIfImmersive 仅执行 SW_HIDE（含副屏任务栏），绝不调用 ABM_SETSTATE
+        secCalled = false
+        w32.showWindowCalls.length = 0
+        expect(osBridge.rehideTaskbarsIfImmersive()).toBe(true)
+        expect(w32.setStateCalls).toEqual([1])
+        expect(w32.showWindowCalls).toEqual([
+          [65808n, 0],
+          [65868n, 0],
+        ])
+
+        // autohide 模式下 rehideTaskbarsIfImmersive 为 no-op
+        osBridge.applyTaskbarMode('autohide')
+        w32.showWindowCalls.length = 0
+        expect(osBridge.rehideTaskbarsIfImmersive()).toBe(false)
+        expect(w32.showWindowCalls).toEqual([])
+
+        // native 模式下 rehideTaskbarsIfImmersive 为 no-op，退出精确还原为 [1, 0]
+        osBridge.applyTaskbarMode('native')
+        w32.showWindowCalls.length = 0
+        expect(osBridge.rehideTaskbarsIfImmersive()).toBe(false)
+        expect(w32.setStateCalls).toEqual([1, 0])
+        expect(fs.existsSync(journalPath)).toBe(false)
+
+        await ctx.fiber.dispose()
+      }
+
+      // 6) 系统实时 ABM_GETSTATE 已为 0 时，restoreTaskbarOnExit 跳过冗余 ABM_SETSTATE(0)，但仍 SW_SHOW 并清理日志
+      {
+        await fsp.writeFile(
+          journalPath,
+          JSON.stringify({
+            prevAutoHideState: 0,
+            autoHideChangedByUs: true,
+            taskbarHiddenByUs: true,
+            pid: 99999,
+            ts: Date.now(),
+          }),
+          'utf8'
+        )
+        const w32 = makeStubWin32(0)
+        const ctx = new Context()
+        ctx.provide('hostDeps', {
+          userdataDir: dir,
+          repoRoot: dir,
+          sharedRuntimeDir: dir,
+        } satisfies HostRuntimeDeps)
+        new IpcGatewayService(ctx)
+        const osBridge = new OSBridgeService(ctx)
+        ;(osBridge as unknown as { loadWin32: () => unknown }).loadWin32 = () => w32.stub
+
+        expect(osBridge.restoreTaskbarOnExit()).toBe(true)
+        expect(w32.setStateCalls).toEqual([])
+        expect(w32.showWindowCalls.some(([, cmd]) => cmd === 5)).toBe(true)
+        expect(fs.existsSync(journalPath)).toBe(false)
+
+        await ctx.fiber.dispose()
+      }
     } finally {
       await fsp.rm(dir, { recursive: true, force: true })
     }

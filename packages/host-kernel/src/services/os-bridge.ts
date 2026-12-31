@@ -1789,30 +1789,35 @@ export class OSBridgeService extends Service {
     return true
   }
 
+  private getSystemTaskbarAutoHideState(w32: Win32Bindings): number | null {
+    if (!w32.SHAppBarMessage) return null
+    const primaryTray = this.getPrimaryTaskbarHwnd(w32)
+    if (primaryTray === 0n) return null
+    try {
+      const state = Number(
+        w32.SHAppBarMessage(ABM_GETSTATE, {
+          cbSize: w32.appBarDataSize,
+          hWnd: primaryTray,
+          uCallbackMessage: 0,
+          uEdge: 0,
+          rc: { left: 0, top: 0, right: 0, bottom: 0 },
+          lParam: 0n,
+        })
+      )
+      return Number.isFinite(state) && state >= 0 ? state : null
+    } catch {
+      return null
+    }
+  }
+
   private ensurePreTakeoverAutoHideRead(): void {
     if (this.taskbarState.flagsRead) return
     if (this.adoptPersistedTaskbarTakeover()) return
     const w32 = this.loadWin32()
     if (!w32) return
-    const primaryTray = this.getPrimaryTaskbarHwnd(w32)
-    if (primaryTray !== 0n && w32.SHAppBarMessage) {
-      try {
-        const state = Number(
-          w32.SHAppBarMessage(ABM_GETSTATE, {
-            cbSize: w32.appBarDataSize,
-            hWnd: primaryTray,
-            uCallbackMessage: 0,
-            uEdge: 0,
-            rc: { left: 0, top: 0, right: 0, bottom: 0 },
-            lParam: 0n,
-          })
-        )
-        if (Number.isFinite(state) && state >= 0) {
-          this.taskbarState.prevAutoHideState = state
-        }
-      } catch {
-        // 忽略
-      }
+    const state = this.getSystemTaskbarAutoHideState(w32)
+    if (state !== null) {
+      this.taskbarState.prevAutoHideState = state
     }
     this.taskbarState.flagsRead = true
   }
@@ -1848,6 +1853,28 @@ export class OSBridgeService extends Service {
     }
   }
 
+  /**
+   * 沉浸模式下仅执行 `SW_HIDE` 重藏主/副屏任务栏（绝不下发 `ABM_SETSTATE`），
+   * 供息屏唤醒、DisplayPort 重连或副屏任务栏重建时使用。
+   */
+  rehideTaskbarsIfImmersive(): boolean {
+    if (this.taskbarState.mode !== 'immersive' || !this.taskbarState.taskbarHiddenByUs) {
+      return false
+    }
+    const w32 = this.loadWin32ForMutation()
+    if (!w32) return false
+    this.setTaskbarGuardEvent(w32, true)
+    const trays = this.getTaskbarHwnds(w32)
+    for (const hwnd of trays) {
+      try {
+        w32.ShowWindow(hwnd, SW_HIDE)
+      } catch {
+        // 忽略
+      }
+    }
+    return true
+  }
+
   private syncTaskbarHookTracking(): void {
     const proc = this.hookState.proc
     if (!proc || !proc.stdin || proc.stdin.destroyed) return
@@ -1871,6 +1898,10 @@ export class OSBridgeService extends Service {
     if (!w32) return false
     const primaryTray = this.getPrimaryTaskbarHwnd(w32)
     if (primaryTray === 0n) return false
+    const currentState = this.getSystemTaskbarAutoHideState(w32)
+    if (currentState !== null && (currentState & ABS_AUTOHIDE) === (stateFlags & ABS_AUTOHIDE)) {
+      return true
+    }
     try {
       return Boolean(w32.IsWindowVisible(primaryTray))
     } catch {
@@ -1880,24 +1911,9 @@ export class OSBridgeService extends Service {
 
   isSystemTaskbarAutoHide(): boolean {
     const w32 = this.loadWin32()
-    if (!w32?.SHAppBarMessage) return false
-    const primaryTray = this.getPrimaryTaskbarHwnd(w32)
-    if (primaryTray === 0n) return false
-    try {
-      const state = Number(
-        w32.SHAppBarMessage(ABM_GETSTATE, {
-          cbSize: w32.appBarDataSize,
-          hWnd: primaryTray,
-          uCallbackMessage: 0,
-          uEdge: 0,
-          rc: { left: 0, top: 0, right: 0, bottom: 0 },
-          lParam: 0n,
-        })
-      )
-      return (state & ABS_AUTOHIDE) !== 0
-    } catch {
-      return false
-    }
+    if (!w32) return false
+    const state = this.getSystemTaskbarAutoHideState(w32)
+    return state !== null && (state & ABS_AUTOHIDE) !== 0
   }
 
   getSystemWorkAreaPx(): SimpleRect | null {

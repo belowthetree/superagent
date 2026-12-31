@@ -266,6 +266,7 @@ let nativeDialogOpenCount = 0
 let activeOverlayContext: AgentOverlayContext | null = null
 let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
+let shellTaskbarTakeoverApplied = false
 let winDTakeover = true
 let shutdownCleaned = false
 let isQuitting = false
@@ -949,13 +950,17 @@ function createTopbarWindow(
     win.once('ready-to-show', () => {
       if (win.isDestroyed() || panicActive || shellBundles.get(bundle.displayId) !== bundle) return
       if (!isShellPluginEnabled('plugin-statusbar')) {
-        void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
-          if (win.isDestroyed() || panicActive) return
-          const wm = hostCtx?.get('wm')
-          if (!isLivenessTest && wm && wm.getMode() !== 'free') {
-            wm.relayout('startup')
-          }
-        })
+        if (!shellTaskbarTakeoverApplied) {
+          void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
+            if (win.isDestroyed() || panicActive) return
+            const wm = hostCtx?.get('wm')
+            if (!isLivenessTest && wm && wm.getMode() !== 'free') {
+              wm.relayout('startup')
+            }
+          })
+        } else {
+          hostCtx?.get('osBridge')?.rehideTaskbarsIfImmersive()
+        }
         return
       }
       // 先显示窗口并等待 ShowWindow 栈展开完成，再注册 AppBar 和调用 SetWindowPos
@@ -966,12 +971,20 @@ function createTopbarWindow(
           topbarSyncTimer = null
           if (win.isDestroyed() || panicActive) return
           void (async () => {
-            // 先释放 Windows 底部任务栏（ABS_AUTOHIDE + SW_HIDE），再注册顶部 AppBar
-            await applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+            const isFirstTakeover = !shellTaskbarTakeoverApplied
+            if (isFirstTakeover) {
+              // 先释放 Windows 底部任务栏（ABS_AUTOHIDE + SW_HIDE），再注册顶部 AppBar
+              await applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+            } else {
+              // 息屏唤醒或 DisplayPort 重连重建顶栏时仅纯 SW_HIDE 重藏任务栏，避免重复 ABM_SETSTATE 冲突弹窗
+              hostCtx?.get('osBridge')?.rehideTaskbarsIfImmersive()
+            }
             if (win.isDestroyed() || panicActive) return
             const wm = hostCtx?.get('wm')
-            const willApplyStartupLayout = Boolean(!isLivenessTest && wm && wm.getMode() !== 'free')
-            syncTopbarAppBar(bundle, !willApplyStartupLayout)
+            const willApplyStartupLayout = Boolean(
+              isFirstTakeover && !isLivenessTest && wm && wm.getMode() !== 'free'
+            )
+            syncTopbarAppBar(bundle, isFirstTakeover && !willApplyStartupLayout)
             topbarFullscreenController.sync()
             topbarFullscreenController.syncPoll()
             scheduleEnforceTopbar(bundle, 250)
@@ -2801,6 +2814,9 @@ function reconcileDisplays(reason: string): void {
   dockActivityTracker.reconcileDisplays()
   topbarFullscreenController.syncPoll()
   topbarFullscreenController.sync()
+  if (!panicActive && !isSmokeTest && taskbarMode === 'immersive' && shellTaskbarTakeoverApplied) {
+    osb?.rehideTaskbarsIfImmersive()
+  }
   if (!panicActive) {
     hostCtx?.get('wm')?.relayout(reason)
   }
@@ -3112,6 +3128,7 @@ function activatePanicHatch(): void {
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()
     osb?.restoreTaskbarOnExit()
+    shellTaskbarTakeoverApplied = false
     osb?.stopAltTabHook()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
     hostCtx?.get('edgeDock')?.suspendForPanic()
@@ -3410,6 +3427,7 @@ async function applyShellTaskbarMode(
         autoHideActive: false,
         message: 'OSBridge 未就绪',
       }
+  if (osb) shellTaskbarTakeoverApplied = true
   refreshTrayMenu()
   if (opts.resyncTopbar && !isSmokeTest && !panicActive) {
     if (taskbarResyncTimer) clearTimeout(taskbarResyncTimer)
@@ -4273,6 +4291,7 @@ async function rebootHost(): Promise<void> {
     hostCtx = null
     await old.fiber.dispose()
   }
+  shellTaskbarTakeoverApplied = false
   hostCtx = await bootHostKernel()
   hostCtx.get('gateway')?.broadcast('explorer:visibility-changed', {
     open: false,
