@@ -18,7 +18,7 @@ mod imp {
         MOD_BIT_RWIN,
     };
     use serde_json::json;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -145,20 +145,17 @@ mod imp {
         last_config_gen: u64,
         last_reset_gen: u64,
         last_deaf_clear_gen: u64,
-        kb_hook: HHOOK,
-        mouse_hook: HHOOK,
-    }
-
-    struct WinEventThreadState {
-        shared: Arc<HookShared>,
-        drag_loc_hook: HWINEVENTHOOK,
-        dragging_hwnd: usize,
-        last_drag_emit: u64,
     }
 
     thread_local! {
+        static KB_HOOK: Cell<isize> = const { Cell::new(0) };
+        static MOUSE_HOOK: Cell<isize> = const { Cell::new(0) };
+        static INPUT_SHARED: RefCell<Option<Arc<HookShared>>> = const { RefCell::new(None) };
         static INPUT_STATE: RefCell<Option<InputThreadState>> = const { RefCell::new(None) };
-        static WINEVENT_STATE: RefCell<Option<WinEventThreadState>> = const { RefCell::new(None) };
+        static WINEVENT_SHARED: RefCell<Option<Arc<HookShared>>> = const { RefCell::new(None) };
+        static WINEVENT_DRAG_HOOK: Cell<isize> = const { Cell::new(0) };
+        static WINEVENT_DRAGGING_HWND: Cell<usize> = const { Cell::new(0) };
+        static WINEVENT_LAST_DRAG_EMIT: Cell<u64> = const { Cell::new(0) };
     }
 
     fn key_down(vk: i32) -> bool {
@@ -249,96 +246,144 @@ mod imp {
         let _ = shared.event_tx.try_send(ev);
     }
 
+    fn handle_key_event_with<M, D, S, E>(
+        input: KeyInput,
+        read_os_mods: M,
+        read_mouse_down: D,
+        suppress_tap: S,
+        is_elevated: E,
+    ) -> bool
+    where
+        M: FnOnce() -> OsModSnapshot,
+        D: FnOnce() -> bool,
+        S: FnOnce() -> bool,
+        E: FnOnce() -> bool,
+    {
+        if input.injected {
+            return false;
+        }
+
+        let outcome = INPUT_STATE.with(|cell| {
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let st = borrow.as_mut()?;
+
+            let gen = st.shared.config_gen.load(Ordering::Acquire);
+            if gen != st.last_config_gen {
+                st.last_config_gen = gen;
+                let cfg = unpack_config(st.shared.config_bits.load(Ordering::Relaxed));
+                st.machine.set_config(cfg);
+            }
+            let rgen = st.shared.reset_gen.load(Ordering::Acquire);
+            if rgen != st.last_reset_gen {
+                st.last_reset_gen = rgen;
+                st.machine.reset_alt_tab_session();
+            }
+            let dgen = st.shared.deaf_clear_gen.load(Ordering::Acquire);
+            if dgen != st.last_deaf_clear_gen {
+                st.last_deaf_clear_gen = dgen;
+                st.machine.clear_deaf_mode();
+            }
+
+            if input.is_down
+                && matches!(
+                    input.vk_code,
+                    VK_VOLUME_MUTE_CODE | VK_VOLUME_DOWN_CODE | VK_VOLUME_UP_CODE
+                )
+            {
+                st.shared.osd.note_media_key_or_change();
+            }
+
+            // Zero-syscall fast path for plain typing.
+            let os_mods = if modifier_bit_for_vk(input.vk_code) == 0
+                && st.machine.can_fast_pass(input.vk_code, input.alt_down_flag)
+            {
+                None
+            } else {
+                Some(read_os_mods())
+            };
+
+            let mouse_down = if input.is_up
+                && (input.vk_code == VK_LWIN.0 as u32 || input.vk_code == VK_RWIN.0 as u32)
+            {
+                read_mouse_down()
+            } else {
+                false
+            };
+
+            let d = st.machine.process_key(
+                KeyInput {
+                    mouse_button_down: mouse_down,
+                    ..input
+                },
+                os_mods,
+            );
+            let emit_ev = d.event.map(|ev| ev.to_json_value());
+            Some((d, Arc::clone(&st.shared), emit_ev))
+        });
+
+        let Some((decision, shared, emit_ev)) = outcome else {
+            return false;
+        };
+
+        // No RefCell borrow is held here; SendInput(VK_NONAME) re-entrancy cannot panic.
+        if decision.suppress_modifier_tap && !suppress_tap() && !is_elevated() {
+            INPUT_STATE.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(st) = borrow.as_mut() {
+                        st.machine.mark_send_input_blocked();
+                    }
+                }
+            });
+        }
+        if let Some(ev) = emit_ev {
+            try_emit(&shared, ev);
+        }
+        decision.swallow
+    }
+
+    fn read_mouse_hook_shared() -> Option<Arc<HookShared>> {
+        INPUT_SHARED.with(|c| c.try_borrow().ok().and_then(|b| b.as_ref().cloned()))
+    }
+
     unsafe extern "system" fn low_level_keyboard_proc(
         ncode: i32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let next_hook = HHOOK(KB_HOOK.with(|c| c.get()) as *mut c_void);
         if ncode >= 0 {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let decision = INPUT_STATE.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(st) = borrow.as_mut() else {
-                    return (sa_core::KeyDecision::pass(), None);
-                };
-
-                let gen = st.shared.config_gen.load(Ordering::Acquire);
-                if gen != st.last_config_gen {
-                    st.last_config_gen = gen;
-                    let cfg = unpack_config(st.shared.config_bits.load(Ordering::Relaxed));
-                    st.machine.set_config(cfg);
-                }
-                let rgen = st.shared.reset_gen.load(Ordering::Acquire);
-                if rgen != st.last_reset_gen {
-                    st.last_reset_gen = rgen;
-                    st.machine.reset_alt_tab_session();
-                }
-                let dgen = st.shared.deaf_clear_gen.load(Ordering::Acquire);
-                if dgen != st.last_deaf_clear_gen {
-                    st.last_deaf_clear_gen = dgen;
-                    st.machine.clear_deaf_mode();
-                }
-
-                let msg = wparam.0 as u32;
-                let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-                let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-                if is_down
-                    && matches!(
-                        kb.vkCode,
-                        VK_VOLUME_MUTE_CODE | VK_VOLUME_DOWN_CODE | VK_VOLUME_UP_CODE
-                    )
-                {
-                    st.shared.osd.note_media_key_or_change();
-                }
-                let alt_flag = (kb.flags.0 & LLKHF_ALTDOWN.0) != 0;
-                let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
-
-                // Zero-syscall fast path for plain typing.
-                let os_mods = if injected
-                    || (modifier_bit_for_vk(kb.vkCode) == 0 && st.machine.can_fast_pass(kb.vkCode, alt_flag))
-                {
-                    None
-                } else {
-                    Some(OsModSnapshot {
-                        ctrl_down: key_down(VK_CONTROL.0 as i32),
-                        shift_down: key_down(VK_SHIFT.0 as i32),
-                        alt_down: alt_flag || key_down(VK_MENU.0 as i32),
-                        win_down: key_down(VK_LWIN.0 as i32) || key_down(VK_RWIN.0 as i32),
-                    })
-                };
-
-                let mouse_down = if is_up && (kb.vkCode == VK_LWIN.0 as u32 || kb.vkCode == VK_RWIN.0 as u32) {
-                    key_down(VK_LBUTTON.0 as i32) || key_down(VK_RBUTTON.0 as i32)
-                } else {
-                    false
-                };
-
-                let d = st.machine.process_key(
-                    KeyInput {
-                        vk_code: kb.vkCode,
-                        is_down,
-                        is_up,
-                        alt_down_flag: alt_flag,
-                        injected,
-                        mouse_button_down: mouse_down,
-                    },
-                    os_mods,
-                );
-                if d.suppress_modifier_tap && !send_suppress_modifier_tap() && !is_foreground_elevated() {
-                    st.machine.mark_send_input_blocked();
-                }
-                let emit = d.event.map(|ev| (Arc::clone(&st.shared), ev.to_json_value()));
-                (d, emit)
-            });
-
-            if let Some((shared, ev)) = decision.1 {
-                try_emit(&shared, ev);
+            // Zero-borrow fast path for injected keys (including SendInput(VK_NONAME) re-entrancy).
+            if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
+                return CallNextHookEx(Some(next_hook), ncode, wparam, lparam);
             }
-            if decision.0.swallow {
+            let msg = wparam.0 as u32;
+            let alt_flag = (kb.flags.0 & LLKHF_ALTDOWN.0) != 0;
+            let swallow = handle_key_event_with(
+                KeyInput {
+                    vk_code: kb.vkCode,
+                    is_down: msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
+                    is_up: msg == WM_KEYUP || msg == WM_SYSKEYUP,
+                    alt_down_flag: alt_flag,
+                    injected: false,
+                    mouse_button_down: false,
+                },
+                || OsModSnapshot {
+                    ctrl_down: key_down(VK_CONTROL.0 as i32),
+                    shift_down: key_down(VK_SHIFT.0 as i32),
+                    alt_down: alt_flag || key_down(VK_MENU.0 as i32),
+                    win_down: key_down(VK_LWIN.0 as i32) || key_down(VK_RWIN.0 as i32),
+                },
+                || key_down(VK_LBUTTON.0 as i32) || key_down(VK_RBUTTON.0 as i32),
+                send_suppress_modifier_tap,
+                is_foreground_elevated,
+            );
+            if swallow {
                 return LRESULT(1);
             }
         }
-        let next_hook = INPUT_STATE.with(|c| c.borrow().as_ref().map(|s| s.kb_hook).unwrap_or_default());
         CallNextHookEx(Some(next_hook), ncode, wparam, lparam)
     }
 
@@ -347,78 +392,75 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let next_hook = HHOOK(MOUSE_HOOK.with(|c| c.get()) as *mut c_void);
         let msg = wparam.0 as u32;
         if ncode >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) {
-            let outside_shared = INPUT_STATE.with(|cell| {
-                let borrow = cell.borrow();
-                let st = borrow.as_ref()?;
-                if !st.shared.overlay_armed.load(Ordering::Acquire) {
-                    return None;
-                }
-                // Race-free atomic SeqLock read (no UnsafeCell data race UB).
-                let mut snap = None;
-                for _ in 0..8 {
-                    let s1 = st.shared.overlay_seq.load(Ordering::Acquire);
-                    if (s1 & 1) != 0 {
-                        std::hint::spin_loop();
-                        continue;
+            if let Some(shared) = read_mouse_hook_shared() {
+                if shared.overlay_armed.load(Ordering::Acquire) {
+                    // Race-free atomic SeqLock read (no UnsafeCell data race UB).
+                    let mut snap = None;
+                    for _ in 0..8 {
+                        let s1 = shared.overlay_seq.load(Ordering::Acquire);
+                        if (s1 & 1) != 0 {
+                            std::hint::spin_loop();
+                            continue;
+                        }
+                        let overlay = shared.overlay_snap.overlay.load(Ordering::Relaxed);
+                        let keep_count = shared
+                            .overlay_snap
+                            .keep_count
+                            .load(Ordering::Relaxed)
+                            .min(MAX_OVERLAY_KEEP);
+                        let mut keep = [0usize; MAX_OVERLAY_KEEP];
+                        for (slot, dst) in shared
+                            .overlay_snap
+                            .keep
+                            .iter()
+                            .zip(keep.iter_mut())
+                            .take(keep_count)
+                        {
+                            *dst = slot.load(Ordering::Relaxed);
+                        }
+                        std::sync::atomic::fence(Ordering::Acquire);
+                        let s2 = shared.overlay_seq.load(Ordering::Acquire);
+                        if s1 == s2 && (s1 & 1) == 0 {
+                            snap = Some(OverlaySnapCopy {
+                                overlay,
+                                keep_count,
+                                keep,
+                            });
+                            break;
+                        }
                     }
-                    let overlay = st.shared.overlay_snap.overlay.load(Ordering::Relaxed);
-                    let keep_count = st
-                        .shared
-                        .overlay_snap
-                        .keep_count
-                        .load(Ordering::Relaxed)
-                        .min(MAX_OVERLAY_KEEP);
-                    let mut keep = [0usize; MAX_OVERLAY_KEEP];
-                    for (slot, dst) in st.shared.overlay_snap.keep.iter().zip(keep.iter_mut()).take(keep_count) {
-                        *dst = slot.load(Ordering::Relaxed);
-                    }
-                    std::sync::atomic::fence(Ordering::Acquire);
-                    let s2 = st.shared.overlay_seq.load(Ordering::Acquire);
-                    if s1 == s2 && (s1 & 1) == 0 {
-                        snap = Some(OverlaySnapCopy {
-                            overlay,
-                            keep_count,
-                            keep,
-                        });
-                        break;
-                    }
-                }
-                let snap = snap?;
-                if snap.overlay == 0 {
-                    return None;
-                }
-                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-                let mut inside = false;
-                let mut rc = RECT::default();
-                if GetWindowRect(HWND(snap.overlay as *mut c_void), &mut rc).is_ok()
-                    && pt_in_rect(rc, ms.pt)
-                {
-                    inside = true;
-                }
-                for &h in snap.keep.iter().take(snap.keep_count) {
-                    if inside {
-                        break;
-                    }
-                    if h != 0
-                        && GetWindowRect(HWND(h as *mut c_void), &mut rc).is_ok()
-                        && pt_in_rect(rc, ms.pt)
-                    {
-                        inside = true;
+                    if let Some(snap) = snap {
+                        if snap.overlay != 0 {
+                            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                            let mut inside = false;
+                            let mut rc = RECT::default();
+                            if GetWindowRect(HWND(snap.overlay as *mut c_void), &mut rc).is_ok()
+                                && pt_in_rect(rc, ms.pt)
+                            {
+                                inside = true;
+                            }
+                            for &h in snap.keep.iter().take(snap.keep_count) {
+                                if inside {
+                                    break;
+                                }
+                                if h != 0
+                                    && GetWindowRect(HWND(h as *mut c_void), &mut rc).is_ok()
+                                    && pt_in_rect(rc, ms.pt)
+                                {
+                                    inside = true;
+                                }
+                            }
+                            if !inside {
+                                try_emit(&shared, json!({ "type": "outside-click" }));
+                            }
+                        }
                     }
                 }
-                if !inside {
-                    Some(Arc::clone(&st.shared))
-                } else {
-                    None
-                }
-            });
-            if let Some(shared) = outside_shared {
-                try_emit(&shared, json!({ "type": "outside-click" }));
             }
         }
-        let next_hook = INPUT_STATE.with(|c| c.borrow().as_ref().map(|s| s.mouse_hook).unwrap_or_default());
         CallNextHookEx(Some(next_hook), ncode, wparam, lparam)
     }
 
@@ -476,163 +518,166 @@ mod imp {
         if hwnd.0.is_null() {
             return;
         }
+        let Some(shared) =
+            WINEVENT_SHARED.with(|c| c.try_borrow().ok().and_then(|b| b.as_ref().cloned()))
+        else {
+            return;
+        };
         let h_raw = hwnd.0 as usize as u64;
-        WINEVENT_STATE.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let Some(st) = borrow.as_mut() else {
-                return;
-            };
-            if event == EVENT_SYSTEM_FOREGROUND {
-                st.shared.deaf_clear_gen.fetch_add(1, Ordering::Release);
-                try_intercept_start_menu(&st.shared, hwnd);
-                try_emit(
-                    &st.shared,
-                    json!({ "type": "win-foreground", "hwnd": h_raw.to_string() }),
+        if event == EVENT_SYSTEM_FOREGROUND {
+            shared.deaf_clear_gen.fetch_add(1, Ordering::Release);
+            try_intercept_start_menu(&shared, hwnd);
+            try_emit(
+                &shared,
+                json!({ "type": "win-foreground", "hwnd": h_raw.to_string() }),
+            );
+            return;
+        }
+        if event == EVENT_SYSTEM_MOVESIZESTART {
+            let prev_drag = WINEVENT_DRAG_HOOK.with(|c| c.replace(0));
+            if prev_drag != 0 {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(prev_drag as *mut c_void));
+            }
+            WINEVENT_DRAGGING_HWND.with(|c| c.set(h_raw as usize));
+            WINEVENT_LAST_DRAG_EMIT.with(|c| c.set(0));
+            let mut drag_pid = 0u32;
+            let drag_tid = GetWindowThreadProcessId(hwnd, Some(&mut drag_pid));
+            if drag_pid != 0 && drag_tid != 0 {
+                let hook = SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(win_event_proc),
+                    drag_pid,
+                    drag_tid,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 );
-                return;
+                WINEVENT_DRAG_HOOK.with(|c| c.set(hook.0 as isize));
             }
-            if event == EVENT_SYSTEM_MOVESIZESTART {
-                if !st.drag_loc_hook.0.is_null() {
-                    let _ = UnhookWinEvent(st.drag_loc_hook);
-                    st.drag_loc_hook = HWINEVENTHOOK::default();
-                }
-                st.dragging_hwnd = h_raw as usize;
-                st.last_drag_emit = 0;
-                let mut drag_pid = 0u32;
-                let drag_tid = GetWindowThreadProcessId(hwnd, Some(&mut drag_pid));
-                if drag_pid != 0 && drag_tid != 0 {
-                    st.drag_loc_hook = SetWinEventHook(
-                        EVENT_OBJECT_LOCATIONCHANGE,
-                        EVENT_OBJECT_LOCATIONCHANGE,
-                        None,
-                        Some(win_event_proc),
-                        drag_pid,
-                        drag_tid,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                    );
-                }
-                try_emit(
-                    &st.shared,
-                    json!({ "type": "win-drag-start", "hwnd": h_raw.to_string() }),
-                );
-                return;
+            try_emit(
+                &shared,
+                json!({ "type": "win-drag-start", "hwnd": h_raw.to_string() }),
+            );
+            return;
+        }
+        if event == EVENT_SYSTEM_MOVESIZEEND {
+            let prev_drag = WINEVENT_DRAG_HOOK.with(|c| c.replace(0));
+            if prev_drag != 0 {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(prev_drag as *mut c_void));
             }
-            if event == EVENT_SYSTEM_MOVESIZEEND {
-                if !st.drag_loc_hook.0.is_null() {
-                    let _ = UnhookWinEvent(st.drag_loc_hook);
-                    st.drag_loc_hook = HWINEVENTHOOK::default();
-                }
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let shift = key_down(VK_SHIFT.0 as i32);
-                st.dragging_hwnd = 0;
-                try_emit(
-                    &st.shared,
-                    json!({
-                        "type": "win-drag-end",
-                        "hwnd": h_raw.to_string(),
-                        "x": pt.x,
-                        "y": pt.y,
-                        "shift": shift
-                    }),
-                );
-                return;
-            }
-            if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if st.shared.electron_pid != 0 && pid == st.shared.electron_pid {
-                    return;
-                }
-                let kind = if event == EVENT_SYSTEM_MINIMIZESTART {
-                    "win-minimize"
-                } else {
-                    "win-restore"
-                };
-                try_emit(&st.shared, json!({ "type": kind, "hwnd": h_raw.to_string() }));
-                return;
-            }
-
-            if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF {
-                return;
-            }
-
-            if event == EVENT_OBJECT_LOCATIONCHANGE {
-                if st.dragging_hwnd != 0 && h_raw as usize == st.dragging_hwnd {
-                    let now = GetTickCount64();
-                    if now.saturating_sub(st.last_drag_emit) >= 35 {
-                        st.last_drag_emit = now;
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        let shift = key_down(VK_SHIFT.0 as i32);
-                        try_emit(
-                            &st.shared,
-                            json!({
-                                "type": "win-drag-move",
-                                "hwnd": h_raw.to_string(),
-                                "x": pt.x,
-                                "y": pt.y,
-                                "shift": shift
-                            }),
-                        );
-                    }
-                }
-                return;
-            }
-
-            if event == EVENT_OBJECT_DESTROY {
-                if st.dragging_hwnd != 0 && h_raw as usize == st.dragging_hwnd {
-                    if !st.drag_loc_hook.0.is_null() {
-                        let _ = UnhookWinEvent(st.drag_loc_hook);
-                        st.drag_loc_hook = HWINEVENTHOOK::default();
-                    }
-                    st.dragging_hwnd = 0;
-                }
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if st.shared.electron_pid != 0 && pid == st.shared.electron_pid {
-                    return;
-                }
-                if IsWindow(Some(hwnd)).as_bool() && is_ignorable_popup_window(hwnd) {
-                    return;
-                }
-                try_emit(&st.shared, json!({ "type": "win-destroy", "hwnd": h_raw.to_string() }));
-                return;
-            }
-
-            if GetAncestor(hwnd, GA_ROOT) != hwnd {
-                return;
-            }
-
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let shift = key_down(VK_SHIFT.0 as i32);
+            WINEVENT_DRAGGING_HWND.with(|c| c.set(0));
+            try_emit(
+                &shared,
+                json!({
+                    "type": "win-drag-end",
+                    "hwnd": h_raw.to_string(),
+                    "x": pt.x,
+                    "y": pt.y,
+                    "shift": shift
+                }),
+            );
+            return;
+        }
+        if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if st.shared.electron_pid != 0 && pid == st.shared.electron_pid {
+            if shared.electron_pid != 0 && pid == shared.electron_pid {
                 return;
             }
-            if event == EVENT_OBJECT_HIDE {
-                let cls = get_window_class(hwnd);
-                if cls == "TopLevelWindowForOverflowXamlIsland"
-                    || cls == "NotifyIconOverflowWindow"
-                {
-                    st.shared
-                        .last_overflow_hide_tick
-                        .store(GetTickCount(), Ordering::Relaxed);
-                    return;
+            let kind = if event == EVENT_SYSTEM_MINIMIZESTART {
+                "win-minimize"
+            } else {
+                "win-restore"
+            };
+            try_emit(&shared, json!({ "type": kind, "hwnd": h_raw.to_string() }));
+            return;
+        }
+
+        if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF {
+            return;
+        }
+
+        if event == EVENT_OBJECT_LOCATIONCHANGE {
+            let dragging_hwnd = WINEVENT_DRAGGING_HWND.with(|c| c.get());
+            if dragging_hwnd != 0 && h_raw as usize == dragging_hwnd {
+                let now = GetTickCount64();
+                let last_emit = WINEVENT_LAST_DRAG_EMIT.with(|c| c.get());
+                if now.saturating_sub(last_emit) >= 35 {
+                    WINEVENT_LAST_DRAG_EMIT.with(|c| c.set(now));
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let shift = key_down(VK_SHIFT.0 as i32);
+                    try_emit(
+                        &shared,
+                        json!({
+                            "type": "win-drag-move",
+                            "hwnd": h_raw.to_string(),
+                            "x": pt.x,
+                            "y": pt.y,
+                            "shift": shift
+                        }),
+                    );
                 }
             }
-            if event == EVENT_OBJECT_SHOW && st.shared.osd.is_enabled() {
-                st.shared.osd.on_window_event(hwnd);
+            return;
+        }
+
+        if event == EVENT_OBJECT_DESTROY {
+            let dragging_hwnd = WINEVENT_DRAGGING_HWND.with(|c| c.get());
+            if dragging_hwnd != 0 && h_raw as usize == dragging_hwnd {
+                let prev_drag = WINEVENT_DRAG_HOOK.with(|c| c.replace(0));
+                if prev_drag != 0 {
+                    let _ = UnhookWinEvent(HWINEVENTHOOK(prev_drag as *mut c_void));
+                }
+                WINEVENT_DRAGGING_HWND.with(|c| c.set(0));
             }
-            if is_ignorable_popup_window(hwnd) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if shared.electron_pid != 0 && pid == shared.electron_pid {
                 return;
             }
-            let kind = if event == EVENT_OBJECT_SHOW {
-                "win-show"
-            } else {
-                "win-hide"
-            };
-            try_emit(&st.shared, json!({ "type": kind, "hwnd": h_raw.to_string() }));
-        });
+            if IsWindow(Some(hwnd)).as_bool() && is_ignorable_popup_window(hwnd) {
+                return;
+            }
+            try_emit(&shared, json!({ "type": "win-destroy", "hwnd": h_raw.to_string() }));
+            return;
+        }
+
+        if GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return;
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if shared.electron_pid != 0 && pid == shared.electron_pid {
+            return;
+        }
+        if event == EVENT_OBJECT_HIDE {
+            let cls = get_window_class(hwnd);
+            if cls == "TopLevelWindowForOverflowXamlIsland"
+                || cls == "NotifyIconOverflowWindow"
+            {
+                shared
+                    .last_overflow_hide_tick
+                    .store(GetTickCount(), Ordering::Relaxed);
+                return;
+            }
+        }
+        if event == EVENT_OBJECT_SHOW && shared.osd.is_enabled() {
+            shared.osd.on_window_event(hwnd);
+        }
+        if is_ignorable_popup_window(hwnd) {
+            return;
+        }
+        let kind = if event == EVENT_OBJECT_SHOW {
+            "win-show"
+        } else {
+            "win-hide"
+        };
+        try_emit(&shared, json!({ "type": kind, "hwnd": h_raw.to_string() }));
     }
 
     fn is_window_cloaked(hwnd: HWND) -> bool {
@@ -880,6 +925,21 @@ mod imp {
                     let mut km = KeyMachine::new(unpack_config(input_shared.config_bits.load(Ordering::Relaxed)));
                     km.seed_modifier_mask(read_os_modifier_mask());
 
+                    KB_HOOK.with(|c| c.set(0));
+                    MOUSE_HOOK.with(|c| c.set(0));
+                    INPUT_SHARED.with(|c| {
+                        *c.borrow_mut() = Some(Arc::clone(&input_shared));
+                    });
+                    INPUT_STATE.with(|c| {
+                        *c.borrow_mut() = Some(InputThreadState {
+                            shared: Arc::clone(&input_shared),
+                            machine: km,
+                            last_config_gen: input_shared.config_gen.load(Ordering::Acquire),
+                            last_reset_gen: input_shared.reset_gen.load(Ordering::Acquire),
+                            last_deaf_clear_gen: input_shared.deaf_clear_gen.load(Ordering::Acquire),
+                        });
+                    });
+
                     let hmod = GetModuleHandleW(None).unwrap_or_default();
                     let kb_hook = match SetWindowsHookExW(
                         WH_KEYBOARD_LL,
@@ -889,11 +949,18 @@ mod imp {
                     ) {
                         Ok(h) => h,
                         Err(_) => {
+                            INPUT_STATE.with(|c| {
+                                *c.borrow_mut() = None;
+                            });
+                            INPUT_SHARED.with(|c| {
+                                *c.borrow_mut() = None;
+                            });
                             input_shared.input_init_ok.store(false, Ordering::Release);
                             let _ = SetEvent(HANDLE(ready_raw as *mut c_void));
                             return;
                         }
                     };
+                    KB_HOOK.with(|c| c.set(kb_hook.0 as isize));
                     let mouse_hook = SetWindowsHookExW(
                         WH_MOUSE_LL,
                         Some(low_level_mouse_proc),
@@ -901,18 +968,7 @@ mod imp {
                         0,
                     )
                     .unwrap_or_default();
-
-                    INPUT_STATE.with(|c| {
-                        *c.borrow_mut() = Some(InputThreadState {
-                            shared: Arc::clone(&input_shared),
-                            machine: km,
-                            last_config_gen: input_shared.config_gen.load(Ordering::Acquire),
-                            last_reset_gen: input_shared.reset_gen.load(Ordering::Acquire),
-                            last_deaf_clear_gen: input_shared.deaf_clear_gen.load(Ordering::Acquire),
-                            kb_hook,
-                            mouse_hook,
-                        });
-                    });
+                    MOUSE_HOOK.with(|c| c.set(mouse_hook.0 as isize));
 
                     input_shared.input_init_ok.store(true, Ordering::Release);
                     let _ = SetEvent(HANDLE(ready_raw as *mut c_void));
@@ -922,15 +978,19 @@ mod imp {
                         DispatchMessageW(&msg);
                     }
 
+                    let kb_raw = KB_HOOK.with(|c| c.replace(0));
+                    if kb_raw != 0 {
+                        let _ = UnhookWindowsHookEx(HHOOK(kb_raw as *mut c_void));
+                    }
+                    let mouse_raw = MOUSE_HOOK.with(|c| c.replace(0));
+                    if mouse_raw != 0 {
+                        let _ = UnhookWindowsHookEx(HHOOK(mouse_raw as *mut c_void));
+                    }
                     INPUT_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().take() {
-                            if !st.kb_hook.0.is_null() {
-                                let _ = UnhookWindowsHookEx(st.kb_hook);
-                            }
-                            if !st.mouse_hook.0.is_null() {
-                                let _ = UnhookWindowsHookEx(st.mouse_hook);
-                            }
-                        }
+                        *c.borrow_mut() = None;
+                    });
+                    INPUT_SHARED.with(|c| {
+                        *c.borrow_mut() = None;
                     });
                 })
                 .map_err(|e| format!("spawn hook-input: {e}"))?;
@@ -962,13 +1022,11 @@ mod imp {
                     let mut msg = MSG::default();
                     let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
 
-                    WINEVENT_STATE.with(|c| {
-                        *c.borrow_mut() = Some(WinEventThreadState {
-                            shared: Arc::clone(&we_shared),
-                            drag_loc_hook: HWINEVENTHOOK::default(),
-                            dragging_hwnd: 0,
-                            last_drag_emit: 0,
-                        });
+                    WINEVENT_DRAG_HOOK.with(|c| c.set(0));
+                    WINEVENT_DRAGGING_HWND.with(|c| c.set(0));
+                    WINEVENT_LAST_DRAG_EMIT.with(|c| c.set(0));
+                    WINEVENT_SHARED.with(|c| {
+                        *c.borrow_mut() = Some(Arc::clone(&we_shared));
                     });
 
                     let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -984,12 +1042,14 @@ mod imp {
                         DispatchMessageW(&msg);
                     }
 
-                    WINEVENT_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().take() {
-                            if !st.drag_loc_hook.0.is_null() {
-                                let _ = UnhookWinEvent(st.drag_loc_hook);
-                            }
-                        }
+                    let drag_raw = WINEVENT_DRAG_HOOK.with(|c| c.replace(0));
+                    if drag_raw != 0 {
+                        let _ = UnhookWinEvent(HWINEVENTHOOK(drag_raw as *mut c_void));
+                    }
+                    WINEVENT_DRAGGING_HWND.with(|c| c.set(0));
+                    WINEVENT_LAST_DRAG_EMIT.with(|c| c.set(0));
+                    WINEVENT_SHARED.with(|c| {
+                        *c.borrow_mut() = None;
                     });
                     for h in hooks {
                         if !h.0.is_null() {
@@ -1159,6 +1219,203 @@ mod imp {
     impl Drop for InputHookRuntime {
         fn drop(&mut self) {
             self.stop();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        struct NoopCallbacks;
+        impl WinEventCallbacks for NoopCallbacks {
+            fn on_hook_event(&self, _event: serde_json::Value) {}
+            fn on_foreground_changed(&self, _hwnd: String) {}
+        }
+
+        struct TlsCleanup;
+        impl Drop for TlsCleanup {
+            fn drop(&mut self) {
+                KB_HOOK.with(|c| c.set(0));
+                MOUSE_HOOK.with(|c| c.set(0));
+                INPUT_STATE.with(|c| {
+                    *c.borrow_mut() = None;
+                });
+                INPUT_SHARED.with(|c| {
+                    *c.borrow_mut() = None;
+                });
+            }
+        }
+
+        #[test]
+        fn keyboard_dispatch_survives_reentrant_suppress_and_sets_deaf_mode() {
+            let _cleanup = TlsCleanup;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<serde_json::Value>(16);
+            let cfg = KeyHookConfig {
+                win_tap_enabled: true,
+                ..Default::default()
+            };
+            let shared = Arc::new(HookShared {
+                callbacks: Arc::new(NoopCallbacks),
+                osd: Arc::new(crate::indicator::OsdIndicatorController::new(false)),
+                start_menu_takeover: AtomicBool::new(false),
+                last_start_menu_tick: AtomicU64::new(0),
+                electron_pid: 0,
+                config_bits: AtomicU8::new(pack_config(cfg)),
+                config_gen: AtomicU64::new(1),
+                reset_gen: AtomicU64::new(0),
+                deaf_clear_gen: AtomicU64::new(0),
+                overlay_armed: AtomicBool::new(false),
+                overlay_seq: AtomicU32::new(0),
+                overlay_snap: AtomicOverlaySnap::new(),
+                tray_overflow_busy: AtomicBool::new(false),
+                last_overflow_hide_tick: AtomicU32::new(0),
+                input_thread_id: AtomicU32::new(0),
+                winevent_thread_id: AtomicU32::new(0),
+                input_init_ok: AtomicBool::new(true),
+                stopping: AtomicBool::new(false),
+                event_tx: tx,
+            });
+
+            INPUT_SHARED.with(|c| {
+                *c.borrow_mut() = Some(Arc::clone(&shared));
+            });
+            INPUT_STATE.with(|c| {
+                *c.borrow_mut() = Some(InputThreadState {
+                    shared: Arc::clone(&shared),
+                    machine: KeyMachine::new(cfg),
+                    last_config_gen: 1,
+                    last_reset_gen: 0,
+                    last_deaf_clear_gen: 0,
+                });
+            });
+
+            let win_down = KeyInput {
+                vk_code: VK_LWIN.0 as u32,
+                is_down: true,
+                is_up: false,
+                alt_down_flag: false,
+                injected: false,
+                mouse_button_down: false,
+            };
+            let win_up = KeyInput {
+                vk_code: VK_LWIN.0 as u32,
+                is_down: false,
+                is_up: true,
+                alt_down_flag: false,
+                injected: false,
+                mouse_button_down: false,
+            };
+
+            let sw_down = handle_key_event_with(
+                win_down,
+                || OsModSnapshot { win_down: true, ..Default::default() },
+                || false,
+                || panic!("suppress should not fire on Win down"),
+                || false,
+            );
+            assert!(!sw_down);
+
+            let mut suppress_calls = 0usize;
+            let sw_up = handle_key_event_with(
+                win_up,
+                OsModSnapshot::default,
+                || false,
+                || {
+                    suppress_calls += 1;
+                    // Re-enter with injected VK_NONAME down/up.
+                    assert!(!handle_key_event_with(
+                        KeyInput {
+                            vk_code: VK_NONAME.0 as u32,
+                            is_down: true,
+                            is_up: false,
+                            alt_down_flag: false,
+                            injected: true,
+                            mouse_button_down: false,
+                        },
+                        OsModSnapshot::default,
+                        || false,
+                        || true,
+                        || false,
+                    ));
+                    assert!(!handle_key_event_with(
+                        KeyInput {
+                            vk_code: VK_NONAME.0 as u32,
+                            is_down: false,
+                            is_up: true,
+                            alt_down_flag: false,
+                            injected: true,
+                            mouse_button_down: false,
+                        },
+                        OsModSnapshot::default,
+                        || false,
+                        || true,
+                        || false,
+                    ));
+                    // Re-enter with non-injected key event.
+                    assert!(!handle_key_event_with(
+                        KeyInput {
+                            vk_code: 0x41,
+                            is_down: true,
+                            is_up: false,
+                            alt_down_flag: false,
+                            injected: false,
+                            mouse_button_down: false,
+                        },
+                        OsModSnapshot::default,
+                        || false,
+                        || true,
+                        || false,
+                    ));
+                    assert!(!handle_key_event_with(
+                        KeyInput {
+                            vk_code: 0x41,
+                            is_down: false,
+                            is_up: true,
+                            alt_down_flag: false,
+                            injected: false,
+                            mouse_button_down: false,
+                        },
+                        OsModSnapshot::default,
+                        || false,
+                        || true,
+                        || false,
+                    ));
+                    // Simulated mouse-hook TLS read while keyboard dispatch is active.
+                    assert!(read_mouse_hook_shared().is_some());
+                    true
+                },
+                || false,
+            );
+            assert!(!sw_up);
+            assert_eq!(suppress_calls, 1);
+            let ev = rx.try_recv().expect("expected win-tap event");
+            assert_eq!(ev.get("type").and_then(|v| v.as_str()), Some("win-tap"));
+
+            // When suppress_tap fails on non-elevated foreground, deaf_mode turns on cleanly.
+            let _ = handle_key_event_with(
+                win_down,
+                || OsModSnapshot { win_down: true, ..Default::default() },
+                || false,
+                || true,
+                || false,
+            );
+            let _ = handle_key_event_with(
+                win_up,
+                OsModSnapshot::default,
+                || false,
+                || false,
+                || false,
+            );
+            let ev2 = rx.try_recv().expect("expected second win-tap event");
+            assert_eq!(ev2.get("type").and_then(|v| v.as_str()), Some("win-tap"));
+            let sw_deaf_down = handle_key_event_with(
+                win_down,
+                || OsModSnapshot { win_down: true, ..Default::default() },
+                || false,
+                || true,
+                || false,
+            );
+            assert!(sw_deaf_down, "expected deaf_mode to swallow subsequent Win down");
         }
     }
 }

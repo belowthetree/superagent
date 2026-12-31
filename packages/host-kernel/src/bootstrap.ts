@@ -5202,6 +5202,7 @@ app.whenReady().then(async () => {
       binaryPath: nativeCorePath,
       userdataDir: resolveUserdataDir(),
       electronPid: process.pid,
+      onLifecycleLog: (level, msg) => appendStartupLog(level, msg),
     })
     try {
       await transport.connect()

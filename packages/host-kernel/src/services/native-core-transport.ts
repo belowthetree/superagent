@@ -357,6 +357,7 @@ export interface NamedPipeTransportOptions {
   connectTimeoutMs?: number
   autoRestart?: boolean
   quietStderr?: boolean
+  onLifecycleLog?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void
   nowFn?: () => number
   onCredentialGenerated?: (creds: { pipeName: string; token: string }) => void
 }
@@ -492,6 +493,7 @@ export class NamedPipeTransport implements NativeCoreTransport {
           if (!this.opts.quietStderr) {
             console.warn(`[sa-native-core] ${line}`)
           }
+          this.opts.onLifecycleLog?.('WARN', `[sa-native-core] ${line}`)
           this.emitEvent('transport:stderr', { line })
         }
         nl = this.stderrBuf.indexOf('\n')
@@ -779,6 +781,7 @@ export class NamedPipeTransport implements NativeCoreTransport {
     this.proc = null
     this.blobAssemblies.clear()
     this.rejectAllPending(`sa-native-core disconnected (${reason})`)
+    this.opts.onLifecycleLog?.('WARN', `Rust native core disconnected (reason=${reason})`)
     this.emitEvent('transport:disconnected', { reason })
 
     if (this.shuttingDown || this.restarting || this.opts.autoRestart === false) {
@@ -786,6 +789,10 @@ export class NamedPipeTransport implements NativeCoreTransport {
     }
     const decision = this.breaker.recordUnexpectedExit(this.shuttingDown)
     if (!decision.shouldRestart) {
+      this.opts.onLifecycleLog?.(
+        'ERROR',
+        `Rust native core circuit breaker tripped (reason=${decision.reason}, uptimeMs=${decision.uptimeMs}, crashCount=${decision.crashCount})`
+      )
       this.emitEvent('transport:circuit-broken', decision)
       return
     }
@@ -793,10 +800,18 @@ export class NamedPipeTransport implements NativeCoreTransport {
     void this.doConnect()
       .then(() => {
         this.restarting = false
+        this.opts.onLifecycleLog?.(
+          'INFO',
+          `Rust native core reconnected (daemonPid=${this.daemonPid}, crashCount=${decision.crashCount})`
+        )
         this.emitEvent('transport:reconnected', { crashCount: decision.crashCount })
       })
       .catch((err) => {
         this.restarting = false
+        this.opts.onLifecycleLog?.(
+          'ERROR',
+          `Rust native core restart failed: ${err instanceof Error ? err.message : String(err)}`
+        )
         this.emitEvent('transport:circuit-broken', {
           reason: 'restart-failed',
           error: err instanceof Error ? err.message : String(err),
