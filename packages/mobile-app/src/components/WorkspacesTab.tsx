@@ -148,7 +148,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
   }
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden">
       {/* Search & view controls */}
       <div
         className="safe-top safe-x pb-2.5 flex flex-col gap-2 shrink-0"
@@ -201,7 +201,8 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
       </div>
 
       {/* Main list */}
-      <div className="flex-1 overflow-y-auto safe-x py-2.5 flex flex-col gap-3">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain safe-x py-2.5">
+        <div className="flex flex-col gap-3 pb-2">
         {!snapshot && (
           <div className="m-card p-6 text-center text-[length:var(--desk-fs-base)]" style={{ color: 'var(--desk-text-secondary)' }}>
             {connected ? '正在加载工作区与会话…' : '尚未连接电脑主机，请先前往「主机」页配对或连接。'}
@@ -329,6 +330,7 @@ export const WorkspacesTab: React.FC<WorkspacesTabProps> = ({
             )}
           </div>
         )}
+        </div>
       </div>
 
       {/* Group actions sheet */}

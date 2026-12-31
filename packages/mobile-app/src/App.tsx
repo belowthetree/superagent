@@ -67,10 +67,31 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     manager.setViewingSession(activeChatSessionId)
-    if (activeChatSessionId) {
-      setActiveTimeline(manager.client.timeline.getSession(activeChatSessionId))
-    } else {
+    if (!activeChatSessionId) {
       setActiveTimeline(null)
+      return
+    }
+    const existing = manager.client.timeline.getSession(activeChatSessionId)
+    if (existing) {
+      setActiveTimeline(existing)
+      return
+    }
+    setActiveTimeline(null)
+    const hostId = manager.getSnapshot().activeHostId
+    if (!hostId) return
+    let cancelled = false
+    const targetSessionId = activeChatSessionId
+    void manager.storage
+      .getCachedTimeline(hostId, targetSessionId)
+      .then((cached) => {
+        if (cancelled || !cached) return
+        if (manager.client.timeline.getSession(targetSessionId)) return
+        manager.client.timeline.hydrate(targetSessionId, cached)
+        setActiveTimeline(cached)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
     }
   }, [manager, activeChatSessionId])
 
@@ -153,6 +174,64 @@ export const App: React.FC = () => {
     [manager, snap.directory]
   )
 
+  const handleBackFromChat = useCallback(() => setActiveChatSessionId(null), [])
+  const handleSelectSession = useCallback((sid: string) => setActiveChatSessionId(sid), [])
+  const handleSubscribeTimeline = useCallback(
+    (sid: string) => manager.client.subscribeTimeline(sid, { limit: 20 }),
+    [manager]
+  )
+  const handleUnsubscribeTimeline = useCallback(
+    (sid: string) => manager.client.unsubscribeTimeline(sid),
+    [manager]
+  )
+  const handleFetchOlder = useCallback(async (sid: string, beforeMessageId: string) => {
+    await manager.client.fetchTimeline({ sessionId: sid, beforeMessageId })
+  }, [manager])
+  const handleSendMessage = useCallback(
+    (params: Parameters<typeof manager.client.sendMessage>[0]) => manager.client.sendMessage(params),
+    [manager]
+  )
+  const handleCancelRun = useCallback((runId: string) => manager.client.cancelRun(runId), [manager])
+  const handleSendQueuedNow = useCallback(
+    (sid: string, runId: string) => manager.client.sendQueuedNow(sid, runId),
+    [manager]
+  )
+  const handleEditQueuedMessage = useCallback(
+    (sid: string, runId: string) =>
+      manager.client.editQueuedMessage<{ prompt?: string }>(sid, runId),
+    [manager]
+  )
+  const handleCancelQueuedMessage = useCallback(
+    (sid: string, runId: string) => manager.client.cancelQueuedMessage(sid, runId),
+    [manager]
+  )
+  const handleRefreshDirectory = useCallback(() => manager.client.fetchDirectory(), [manager])
+  const handleRefreshTimeline = useCallback(
+    (sid: string) => manager.client.fetchTimeline({ sessionId: sid, useCursor: false }),
+    [manager]
+  )
+  const handleRespondApproval = useCallback(
+    async (
+      id: string,
+      decision: Parameters<typeof manager.client.respondApproval>[1]
+    ) => {
+      await manager.client.respondApproval(id, decision)
+    },
+    [manager]
+  )
+  const handleRespondQuestion = useCallback(
+    async (
+      id: string,
+      response: Parameters<typeof manager.client.respondQuestion>[1]
+    ) => {
+      await manager.client.respondQuestion(id, response)
+    },
+    [manager]
+  )
+  const handleMarkRead = useCallback(async (sid: string) => {
+    await manager.client.markSessionRead(sid)
+  }, [manager])
+
   return (
     <div className="w-full h-full flex flex-col overflow-hidden" style={{ background: 'var(--desk-bg-solid)' }}>
       {/* Full-screen ChatScreen */}
@@ -162,31 +241,21 @@ export const App: React.FC = () => {
           snapshot={snap.directory}
           timeline={activeTimeline}
           invoke={invoke}
-          onBack={() => setActiveChatSessionId(null)}
-          onSelectSession={(sid) => setActiveChatSessionId(sid)}
-          onSubscribeTimeline={(sid) => manager.client.subscribeTimeline(sid)}
-          onUnsubscribeTimeline={(sid) => manager.client.unsubscribeTimeline(sid)}
-          onFetchOlder={async (sid, beforeMessageId) => {
-            await manager.client.fetchTimeline({ sessionId: sid, beforeMessageId })
-          }}
-          onSendMessage={(params) => manager.client.sendMessage(params)}
-          onCancelRun={(runId) => manager.client.cancelRun(runId)}
-          onSendQueuedNow={(sid, runId) => manager.client.sendQueuedNow(sid, runId)}
-          onEditQueuedMessage={(sid, runId) =>
-            manager.client.editQueuedMessage<{ prompt?: string }>(sid, runId)
-          }
-          onCancelQueuedMessage={(sid, runId) => manager.client.cancelQueuedMessage(sid, runId)}
-          onRefreshDirectory={() => manager.client.fetchDirectory()}
-          onRefreshTimeline={(sid) => manager.client.fetchTimeline({ sessionId: sid, useCursor: false })}
-          onRespondApproval={async (id, decision) => {
-            await manager.client.respondApproval(id, decision)
-          }}
-          onRespondQuestion={async (id, response) => {
-            await manager.client.respondQuestion(id, response)
-          }}
-          onMarkRead={async (sid) => {
-            await manager.client.markSessionRead(sid)
-          }}
+          onBack={handleBackFromChat}
+          onSelectSession={handleSelectSession}
+          onSubscribeTimeline={handleSubscribeTimeline}
+          onUnsubscribeTimeline={handleUnsubscribeTimeline}
+          onFetchOlder={handleFetchOlder}
+          onSendMessage={handleSendMessage}
+          onCancelRun={handleCancelRun}
+          onSendQueuedNow={handleSendQueuedNow}
+          onEditQueuedMessage={handleEditQueuedMessage}
+          onCancelQueuedMessage={handleCancelQueuedMessage}
+          onRefreshDirectory={handleRefreshDirectory}
+          onRefreshTimeline={handleRefreshTimeline}
+          onRespondApproval={handleRespondApproval}
+          onRespondQuestion={handleRespondQuestion}
+          onMarkRead={handleMarkRead}
         />
       ) : activeRouterId ? (
         <RouterDetailScreen
@@ -199,7 +268,7 @@ export const App: React.FC = () => {
         />
       ) : (
         <>
-          <div className="flex-1 min-h-0 overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             {tab === 'workspaces' && (
               <WorkspacesTab
                 snapshot={snap.directory}

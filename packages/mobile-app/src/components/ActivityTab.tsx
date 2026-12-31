@@ -148,7 +148,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
   )
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden">
       <div
         className="safe-top safe-x pb-2.5 flex items-center justify-between shrink-0"
         style={{ background: 'var(--desk-bg-surface)', borderBottom: '1px solid var(--desk-separator)' }}
@@ -173,7 +173,8 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto safe-x py-3 flex flex-col gap-3">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain safe-x py-3">
+        <div className="flex flex-col gap-3 pb-2">
         {approvals.map((a) => (
           <ApprovalCard key={a.approvalId} approval={a} onRespond={onRespondApproval} />
         ))}
@@ -236,6 +237,7 @@ export const ActivityTab: React.FC<ActivityTabProps> = ({
               <span>一切安静，暂无待处理动态。</span>
             </div>
           )}
+        </div>
       </div>
     </div>
   )

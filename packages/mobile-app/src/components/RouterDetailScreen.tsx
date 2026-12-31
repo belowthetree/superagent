@@ -150,7 +150,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
   )
 
   return (
-    <div className="flex flex-col h-full" style={{ background: 'var(--desk-bg-solid)' }}>
+    <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden" style={{ background: 'var(--desk-bg-solid)' }}>
       {/* Top header */}
       <div
         className="safe-top safe-x pb-2.5 flex items-center gap-2 shrink-0"
@@ -210,7 +210,8 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto safe-x pt-3 safe-bottom flex flex-col gap-3">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain safe-x pt-3 safe-bottom">
+        <div className="flex flex-col gap-3 pb-2">
         {error && (
           <div className="m-card p-2.5 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
             {error}
@@ -574,6 +575,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
             ))}
           </div>
         )}
+        </div>
       </div>
     </div>
   )

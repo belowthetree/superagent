@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArchiveRestore,
   ArrowLeft,
@@ -80,6 +80,122 @@ export interface ChatScreenProps {
   onMarkRead: (sessionId: string) => Promise<void>
 }
 
+type ConversationTurnEntry = ReturnType<typeof buildConversationTurns>[number]
+
+interface ChatTurnItemProps {
+  entry: ConversationTurnEntry
+  lazyImages: Record<string, AgentImageAttachmentData>
+  expandedThoughts: ReadonlySet<string>
+  onToggleThought: (id: string) => void
+  onLoadAttachment: (attachmentId: string) => void
+}
+
+const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
+  ({ entry, lazyImages, expandedThoughts, onToggleThought, onLoadAttachment }) => {
+    if (entry.entryKind === 'summary') {
+      return (
+        <div
+          className="m-card p-2.5 text-[length:var(--desk-fs-xs)]"
+          style={{ color: 'var(--desk-text-secondary)' }}
+        >
+          {entry.message.content}
+        </div>
+      )
+    }
+    if (entry.entryKind === 'error') {
+      return (
+        <div
+          className="m-card p-2.5 text-[length:var(--desk-fs-sm)]"
+          style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}
+        >
+          {entry.message.content}
+        </div>
+      )
+    }
+
+    return (
+      <div className="flex flex-col gap-2">
+        {entry.userMessage && (
+          <div className="self-end max-w-[88%] flex flex-col items-end gap-1">
+            {entry.userMessage.provenance && entry.userMessage.provenance.senderKind !== 'user' && (
+              <span className="m-chip m-chip-warning text-[length:var(--desk-fs-xs)]">
+                来源：{entry.userMessage.provenance.senderKind}
+              </span>
+            )}
+            <div className="m-card m-bubble-user px-3 py-2 text-[length:var(--desk-fs-base)] whitespace-pre-wrap break-words">
+              {entry.userMessage.content}
+            </div>
+            {(entry.userMessage.attachments ?? []).map((att) => {
+              const loaded = lazyImages[att.id]
+              return loaded ? (
+                <img
+                  key={att.id}
+                  src={loaded.dataUrl}
+                  alt={att.name}
+                  className="max-w-[220px] rounded-xl"
+                />
+              ) : (
+                <button
+                  key={att.id}
+                  type="button"
+                  onClick={() => onLoadAttachment(att.id)}
+                  className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-2"
+                >
+                  加载图片：{att.name}
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {entry.workBlocks.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            {entry.workBlocks.map((b, bi) => {
+              if (b.kind === 'thought') {
+                const open = expandedThoughts.has(b.id)
+                return (
+                  <div key={b.id || bi} className="m-card px-2.5 py-1.5 text-[length:var(--desk-fs-xs)]">
+                    <button
+                      type="button"
+                      onClick={() => onToggleThought(b.id)}
+                      className="flex items-center gap-1 w-full text-left font-medium"
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                    >
+                      {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      <span>思考过程</span>
+                    </button>
+                    {open && (
+                      <div
+                        className="mt-1 whitespace-pre-wrap"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        {b.text}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+              if (b.kind === 'tool-call') {
+                return <ToolCallCard key={b.toolCall.id} toolCall={b.toolCall} />
+              }
+              return null
+            })}
+          </div>
+        )}
+
+        {entry.finalReplyBlocks.length > 0 && (
+          <div className="m-card px-3 py-2.5">
+            {entry.finalReplyBlocks.map((b) => (
+              <MobileMarkdown key={b.id} content={b.text} />
+            ))}
+          </div>
+        )}
+      </div>
+    )
+  }
+)
+ChatTurnItem.displayName = 'ChatTurnItem'
+
 export const ChatScreen: React.FC<ChatScreenProps> = ({
   sessionId,
   snapshot,
@@ -119,11 +235,30 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [notice, setNotice] = useState<string | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
+  const pinnedToBottomRef = useRef(true)
+  const initialScrolledSessionRef = useRef<string | null>(null)
+  const loadingOlderRef = useRef(false)
+  const scrollRafRef = useRef<number | null>(null)
   const draftsBySessionRef = useRef<Map<string, string>>(new Map())
   const userEditedComposerRef = useRef({ model: false, mode: false, effort: false })
+  const lastSlashKeyRef = useRef('')
+  const lastModelKeyRef = useRef('')
   const metaRef = useRef(timeline?.sessionMeta ?? null)
   metaRef.current = timeline?.sessionMeta ?? null
+  const callbacksRef = useRef({
+    onSubscribeTimeline,
+    onUnsubscribeTimeline,
+    onMarkRead,
+    onFetchOlder,
+  })
+  callbacksRef.current = {
+    onSubscribeTimeline,
+    onUnsubscribeTimeline,
+    onMarkRead,
+    onFetchOlder,
+  }
 
   const updateInput = useCallback(
     (value: string) => {
@@ -133,12 +268,25 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     [sessionId]
   )
 
+  const handleToggleThought = useCallback((id: string) => {
+    setExpandedThoughts((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }, [])
+
   // Reset composer state & restore per-session draft immediately when switching tabs/sessions.
   useEffect(() => {
     const initial = resolveMobileSessionComposerState(
       metaRef.current?.id === sessionId ? metaRef.current : null
     )
     userEditedComposerRef.current = { model: false, mode: false, effort: false }
+    initialScrolledSessionRef.current = null
+    pinnedToBottomRef.current = true
+    loadingOlderRef.current = false
+    lastModelKeyRef.current = ''
     setSelectedModel(initial.model)
     setSelectedMode(initial.mode)
     setSelectedEffort(initial.effort)
@@ -151,14 +299,23 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   }, [sessionId])
 
   useEffect(() => {
-    void onSubscribeTimeline(sessionId).catch((err) => {
+    void callbacksRef.current.onSubscribeTimeline(sessionId).catch((err) => {
       setError(err instanceof Error ? err.message : String(err))
     })
-    void onMarkRead(sessionId).catch(() => undefined)
+    void callbacksRef.current.onMarkRead(sessionId).catch(() => undefined)
     return () => {
-      void onUnsubscribeTimeline(sessionId).catch(() => undefined)
+      void callbacksRef.current.onUnsubscribeTimeline(sessionId).catch(() => undefined)
     }
-  }, [sessionId, onSubscribeTimeline, onUnsubscribeTimeline, onMarkRead])
+  }, [sessionId])
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+    }
+  }, [])
 
   // Track mobile soft keyboard height via visualViewport (ignore tiny browser chrome jitter)
   useEffect(() => {
@@ -227,6 +384,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         if (!cancelled && Array.isArray(list)) setProviders(list)
       })
       .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [invoke])
+
+  useEffect(() => {
+    const slashKey = `${sessionId}:${meta?.runtimeId ?? ''}`
+    if (lastSlashKeyRef.current === slashKey) return
+    lastSlashKeyRef.current = slashKey
+    let cancelled = false
     void invoke<AgentSlashCommand[]>('agent.listSlashCommands', {
       runtimeId: meta?.runtimeId,
       sessionId,
@@ -244,8 +411,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     const activeMeta = meta && meta.id === sessionId ? meta : null
     const providerId = activeMeta?.providerId ?? providers[0]?.id
     if (!providerId) return
-    let cancelled = false
     const providerKind = activeMeta?.providerKind === 'acp' ? 'acp' : 'llm'
+    const modelKey = `${sessionId}:${providerKind}:${providerId}`
+    if (lastModelKeyRef.current === modelKey) return
+    lastModelKeyRef.current = modelKey
+    let cancelled = false
     void invoke<ProviderModelsResponse>('agent.listModelsForProvider', {
       providerKind,
       providerId,
@@ -294,6 +464,68 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     () => buildConversationTurns(timeline?.messages ?? []),
     [timeline?.messages]
   )
+
+  const activeRunBlocks = timeline?.activeRun?.blocks
+  const lastActiveBlock = activeRunBlocks?.[activeRunBlocks.length - 1]
+  const activeRunLastBlockTextLen =
+    lastActiveBlock && (lastActiveBlock.kind === 'text' || lastActiveBlock.kind === 'thought')
+      ? lastActiveBlock.text.length
+      : 0
+
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current
+    if (!el || loadingOlderRef.current) return
+    const hasContent = turns.length > 0 || Boolean(timeline?.activeRun)
+    if (initialScrolledSessionRef.current !== sessionId) {
+      if (!hasContent) return
+      initialScrolledSessionRef.current = sessionId
+      pinnedToBottomRef.current = true
+      el.scrollTop = el.scrollHeight
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null
+        const node = scrollContainerRef.current
+        if (node && pinnedToBottomRef.current && !loadingOlderRef.current) {
+          node.scrollTop = node.scrollHeight
+        }
+      })
+      return
+    }
+    if (pinnedToBottomRef.current) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [
+    sessionId,
+    turns.length,
+    timeline?.latestMessageId,
+    timeline?.activeRun?.runId,
+    timeline?.activeRun?.blocks.length,
+    activeRunLastBlockTextLen,
+    timeline?.pendingApprovals?.length,
+    timeline?.pendingQuestions?.length,
+  ])
+
+  const handleFetchOlder = useCallback(async () => {
+    const beforeId = timeline?.nextBeforeMessageId
+    const el = scrollContainerRef.current
+    if (!beforeId || loadingOlderRef.current) return
+    loadingOlderRef.current = true
+    const prevScrollHeight = el?.scrollHeight ?? 0
+    const prevScrollTop = el?.scrollTop ?? 0
+    try {
+      await callbacksRef.current.onFetchOlder(sessionId, beforeId)
+    } finally {
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null
+        const node = scrollContainerRef.current
+        if (node) {
+          node.scrollTop = prevScrollTop + (node.scrollHeight - prevScrollHeight)
+        }
+        loadingOlderRef.current = false
+      })
+    }
+  }, [sessionId, timeline?.nextBeforeMessageId])
 
   const decoratedModes = useMemo(
     () => decorateModeOptions(discovery?.modes, meta?.runtimeId),
@@ -451,7 +683,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   return (
     <div
-      className="flex flex-col h-full w-full"
+      className="flex flex-col flex-1 min-h-0 h-full w-full overflow-hidden"
       style={{
         background: 'var(--desk-bg-solid)',
         paddingBottom: keyboardInset > 0 ? `${keyboardInset}px` : undefined,
@@ -611,115 +843,45 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       )}
 
       {/* Conversation stream */}
-      <div className="flex-1 overflow-y-auto safe-x py-3 flex flex-col gap-3">
+      <div
+        ref={scrollContainerRef}
+        onScroll={() => {
+          const el = scrollContainerRef.current
+          if (!el || loadingOlderRef.current) return
+          pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80
+        }}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain safe-x py-3"
+      >
+        <div className="flex flex-col gap-3 pb-2">
+        {timeline === null && (
+          <div
+            className="m-card p-4 text-center text-[length:var(--desk-fs-sm)]"
+            style={{ color: 'var(--desk-text-secondary)' }}
+          >
+            正在加载消息…
+          </div>
+        )}
+
         {timeline?.hasOlder && timeline.nextBeforeMessageId && (
           <button
             type="button"
             className="m-btn self-center text-[length:var(--desk-fs-xs)]"
-            onClick={() => void onFetchOlder(sessionId, timeline.nextBeforeMessageId!)}
+            onClick={() => void handleFetchOlder()}
           >
             加载更早消息
           </button>
         )}
 
-        {turns.map((entry) => {
-          if (entry.entryKind === 'summary') {
-            return (
-              <div key={entry.id} className="m-card p-2.5 text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
-                {entry.message.content}
-              </div>
-            )
-          }
-          if (entry.entryKind === 'error') {
-            return (
-              <div key={entry.id} className="m-card p-2.5 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
-                {entry.message.content}
-              </div>
-            )
-          }
-
-          return (
-            <div key={entry.id} className="flex flex-col gap-2">
-              {entry.userMessage && (
-                <div className="self-end max-w-[88%] flex flex-col items-end gap-1">
-                  {entry.userMessage.provenance && entry.userMessage.provenance.senderKind !== 'user' && (
-                    <span className="m-chip m-chip-warning text-[length:var(--desk-fs-xs)]">
-                      来源：{entry.userMessage.provenance.senderKind}
-                    </span>
-                  )}
-                  <div className="m-card m-bubble-user px-3 py-2 text-[length:var(--desk-fs-base)] whitespace-pre-wrap break-words">
-                    {entry.userMessage.content}
-                  </div>
-                  {(entry.userMessage.attachments ?? []).map((att) => {
-                    const loaded = lazyImages[att.id]
-                    return loaded ? (
-                      <img key={att.id} src={loaded.dataUrl} alt={att.name} className="max-w-[220px] rounded-xl" />
-                    ) : (
-                      <button
-                        key={att.id}
-                        type="button"
-                        onClick={() => void handleLoadAttachment(att.id)}
-                        className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-2"
-                      >
-                        加载图片：{att.name}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-
-              {entry.workBlocks.length > 0 && (
-                <div className="flex flex-col gap-1.5">
-                  {entry.workBlocks.map((b, bi) => {
-                    if (b.kind === 'thought') {
-                      const open = expandedThoughts.has(b.id)
-                      return (
-                        <div key={b.id || bi} className="m-card px-2.5 py-1.5 text-[length:var(--desk-fs-xs)]">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedThoughts((prev) => {
-                                const next = new Set(prev)
-                                if (next.has(b.id)) next.delete(b.id)
-                                else next.add(b.id)
-                                return next
-                              })
-                            }
-                            className="flex items-center gap-1 w-full text-left font-medium"
-                            style={{ color: 'var(--desk-text-secondary)' }}
-                          >
-                            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                            <span>思考过程</span>
-                          </button>
-                          {open && (
-                            <div
-                              className="mt-1 whitespace-pre-wrap"
-                              style={{ color: 'var(--desk-text-secondary)' }}
-                            >
-                              {b.text}
-                            </div>
-                          )}
-                        </div>
-                      )
-                    }
-                    if (b.kind === 'tool-call') {
-                      return <ToolCallCard key={b.toolCall.id} toolCall={b.toolCall} />
-                    }
-                    return null
-                  })}
-                </div>
-              )}
-
-              {entry.finalReplyBlocks.length > 0 && (
-                <div className="m-card px-3 py-2.5">
-                  {entry.finalReplyBlocks.map((b) => (
-                    <MobileMarkdown key={b.id} content={b.text} />
-                  ))}
-                </div>
-              )}
-            </div>
-          )
-        })}
+        {turns.map((entry) => (
+          <ChatTurnItem
+            key={entry.id}
+            entry={entry}
+            lazyImages={lazyImages}
+            expandedThoughts={expandedThoughts}
+            onToggleThought={handleToggleThought}
+            onLoadAttachment={handleLoadAttachment}
+          />
+        ))}
 
         {/* Active streaming run */}
         {timeline?.activeRun && (
@@ -830,6 +992,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         )}
 
         <div ref={bottomRef} />
+        </div>
       </div>
 
       {/* Composer */}

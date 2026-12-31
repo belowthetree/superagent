@@ -639,6 +639,34 @@ describe('Phase 32.4 – 32.5 — Mobile App view models, security, and Android 
     )
     expect(appTsx).toContain('onBackButton:')
     expect(appTsx).toContain('resolveMobileBackAction')
+    expect(appTsx).toContain('subscribeTimeline(sid, { limit: 20 })')
+    expect(appTsx).toContain('const handleSubscribeTimeline = useCallback(')
+
+    const workspacesTab = fs.readFileSync(
+      path.join(repoRoot, 'packages/mobile-app/src/components/WorkspacesTab.tsx'),
+      'utf8'
+    )
+    expect(workspacesTab).toContain('className="flex-1 min-h-0 overflow-y-auto overscroll-contain safe-x py-2.5"')
+    expect(workspacesTab).not.toMatch(/flex-1[^"]*overflow-y-auto[^"]*flex-col/)
+
+    const mobileMd = fs.readFileSync(
+      path.join(repoRoot, 'packages/mobile-app/src/components/MobileMarkdown.tsx'),
+      'utf8'
+    )
+    expect(mobileMd).toContain('detect: false')
+    expect(mobileMd).not.toContain('detect: true')
+
+    const toolCard = fs.readFileSync(
+      path.join(repoRoot, 'packages/mobile-app/src/components/ToolCallCard.tsx'),
+      'utf8'
+    )
+    expect(toolCard).toContain('if (!expanded) return null')
+
+    expect(chatScreen).toContain('scrollContainerRef')
+    expect(chatScreen).toContain('useLayoutEffect')
+    expect(chatScreen).toContain('el.scrollTop = el.scrollHeight')
+    expect(chatScreen).toContain('const ChatTurnItem')
+    expect(chatScreen).toContain('React.memo(')
 
     expect(
       resolveMobileBackAction({

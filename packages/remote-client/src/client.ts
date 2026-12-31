@@ -585,15 +585,28 @@ export class RemoteClient {
       isOlderPage: Boolean(params.beforeMessageId),
     })
     if (this.activeHost) {
-      await this.storage.saveCachedTimeline(this.activeHost.hostId, params.sessionId, state)
+      const hostId = this.activeHost.hostId
+      const sessionId = params.sessionId
+      const timer = setTimeout(() => {
+        void this.storage.saveCachedTimeline(hostId, sessionId, state).catch(() => undefined)
+      }, 0)
+      if (typeof (timer as { unref?: () => void }).unref === 'function') {
+        (timer as { unref: () => void }).unref()
+      }
     }
     return state
   }
 
-  async subscribeTimeline(sessionId: string): Promise<TimelineSessionState> {
+  async subscribeTimeline(
+    sessionId: string,
+    opts?: { limit?: number }
+  ): Promise<TimelineSessionState> {
     this.wantedTimelines.add(sessionId)
     await this.invoke('timeline.subscribe', { sessionId })
-    return this.fetchTimeline({ sessionId })
+    return this.fetchTimeline({
+      sessionId,
+      ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+    })
   }
 
   async unsubscribeTimeline(sessionId: string): Promise<void> {

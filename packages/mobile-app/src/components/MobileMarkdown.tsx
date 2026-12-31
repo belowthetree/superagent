@@ -20,7 +20,7 @@ export interface MobileMarkdownProps {
 
 type MarkdownProps = React.ComponentProps<typeof ReactMarkdown>
 
-const REMARK_PLUGINS: NonNullable<MarkdownProps['remarkPlugins']> = [
+const REMARK_PLUGINS_MATH: NonNullable<MarkdownProps['remarkPlugins']> = [
   remarkGfm,
   remarkMath,
   remarkBreaks,
@@ -28,20 +28,33 @@ const REMARK_PLUGINS: NonNullable<MarkdownProps['remarkPlugins']> = [
   remarkSafeHtml,
 ]
 
+const REMARK_PLUGINS_PLAIN: NonNullable<MarkdownProps['remarkPlugins']> = [
+  remarkGfm,
+  remarkBreaks,
+  remarkGfmAlerts,
+  remarkSafeHtml,
+]
+
 // Use `lowlight.common` (~35 popular languages) instead of full 190-language bundle.
-const REHYPE_PLUGINS: NonNullable<MarkdownProps['rehypePlugins']> = [
+// Keep `detect: false` so untagged code blocks do not run expensive highlightAuto on mobile.
+const REHYPE_PLUGINS_MATH: NonNullable<MarkdownProps['rehypePlugins']> = [
   rehypeKatex,
-  [rehypeHighlight, { languages: lowlightCommon, detect: true, ignoreMissing: true }],
+  [rehypeHighlight, { languages: lowlightCommon, detect: false, ignoreMissing: true }],
+]
+
+const REHYPE_PLUGINS_PLAIN: NonNullable<MarkdownProps['rehypePlugins']> = [
+  [rehypeHighlight, { languages: lowlightCommon, detect: false, ignoreMissing: true }],
 ]
 
 export const MobileMarkdown: React.FC<MobileMarkdownProps> = React.memo(
   ({ content, className }) => {
     const processed = useMemo(() => preprocessMarkdown(content || ''), [content])
+    const hasMath = processed.includes('$')
     return (
       <div className={`mobile-md text-[length:var(--desk-fs-base)] ${className ?? ''}`}>
         <ReactMarkdown
-          remarkPlugins={REMARK_PLUGINS}
-          rehypePlugins={REHYPE_PLUGINS}
+          remarkPlugins={hasMath ? REMARK_PLUGINS_MATH : REMARK_PLUGINS_PLAIN}
+          rehypePlugins={hasMath ? REHYPE_PLUGINS_MATH : REHYPE_PLUGINS_PLAIN}
           urlTransform={safeMarkdownUrlTransform}
           components={{
             a: ({ href, children, ...rest }) => (

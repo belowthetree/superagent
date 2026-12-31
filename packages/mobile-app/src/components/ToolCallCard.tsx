@@ -57,8 +57,9 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
     [toolCall]
   )
 
-  const detail = useMemo(
-    () =>
+  const detail = useMemo(() => {
+    if (!expanded) return null
+    return (
       toolCall.detail ??
       buildToolCallDetail({
         name: toolCall.name,
@@ -66,9 +67,9 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
         args: toolCall.args,
         result: toolCall.result,
         locations: toolCall.locations,
-      }),
-    [toolCall, display.kind]
-  )
+      })
+    )
+  }, [expanded, toolCall, display.kind])
 
   const Icon = getToolIcon(display.kind)
 
