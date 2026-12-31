@@ -101,7 +101,8 @@ enum HookEventType {
   EV_WIN_S = 40,
   EV_WIN_W = 41,
   EV_SHIFT_WIN_ARROW_LEFT = 42,
-  EV_SHIFT_WIN_ARROW_RIGHT = 43
+  EV_SHIFT_WIN_ARROW_RIGHT = 43,
+  EV_TRAY_CORNER_HOVER = 44
 };
 
 struct HookEvent {
@@ -184,6 +185,10 @@ static int g_appBarCount = 0;
 static LPARAM g_origTaskbarState = 0;
 static ULONGLONG g_lastTrayHideTs = 0;
 static UINT_PTR g_trayTimerId = 0;
+static UINT_PTR g_trayCornerTimerId = 0;
+static ULONGLONG g_lastTrayCornerEmitTick = 0;
+static ULONGLONG g_cornerHoverStartTick = 0;
+static int g_cornerNeedsLeave = 0;
 static unsigned long long g_draggingHwnd = 0;
 static ULONGLONG g_lastDragEmit = 0;
 
@@ -225,6 +230,15 @@ static int is_taskbar_hide_guarded(void) {
     return 0;
   }
   return 1;
+}
+
+static void kill_tray_corner_timer(void) {
+  if (g_trayCornerTimerId) {
+    KillTimer(NULL, g_trayCornerTimerId);
+    g_trayCornerTimerId = 0;
+  }
+  g_cornerHoverStartTick = 0;
+  g_cornerNeedsLeave = 0;
 }
 
 static void hide_visible_taskbars_if_guarded(void) {
@@ -285,6 +299,7 @@ static void perform_taskbar_and_appbar_restore(int removeAppBar, int syncShow) {
     KillTimer(NULL, g_trayTimerId);
     g_trayTimerId = 0;
   }
+  kill_tray_corner_timer();
   LONG wasHidden = InterlockedExchange(&g_hideTaskbarGuard, 0) | InterlockedExchange(&g_taskbarHiddenByUs, 0);
 
   LPARAM origState = 0;
@@ -458,6 +473,9 @@ static void write_event_json(const struct HookEvent* e) {
       break;
     case EV_SHIFT_WIN_ARROW_RIGHT:
       fputs("{\"type\":\"shift-win-arrow\",\"dir\":\"r\"}\n", stdout);
+      break;
+    case EV_TRAY_CORNER_HOVER:
+      fputs("{\"type\":\"tray-corner-hover\"}\n", stdout);
       break;
     case EV_WIN_N:
       fputs("{\"type\":\"win-n\"}\n", stdout);
@@ -754,6 +772,86 @@ static DWORD WINAPI tray_overflow_worker_thread(LPVOID param) {
 
   InterlockedExchange(&g_trayOverflowBusy, 0);
   return 0;
+}
+
+static void tick_tray_corner_monitor(void) {
+  if (InterlockedCompareExchange(&g_taskbarHiddenByUs, 0, 0) == 0) {
+    kill_tray_corner_timer();
+    return;
+  }
+  if (g_guardEvent && WaitForSingleObject(g_guardEvent, 0) != WAIT_OBJECT_0) {
+    return;
+  }
+
+  HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+  HMONITOR hMon = tray
+    ? MonitorFromWindow(tray, MONITOR_DEFAULTTOPRIMARY)
+    : MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO mi;
+  memset(&mi, 0, sizeof(mi));
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(hMon, &mi)) return;
+
+  POINT pt = { 0, 0 };
+  if (!GetCursorPos(&pt)) return;
+  ULONGLONG now = GetTickCount64();
+
+  int monW = (int)(mi.rcMonitor.right - mi.rcMonitor.left);
+  int cornerW = monW / 5;
+  if (cornerW < 240) cornerW = 240;
+  if (cornerW > 480) cornerW = 480;
+  int inHotCorner = (
+    pt.x >= mi.rcMonitor.right - cornerW &&
+    pt.x <= mi.rcMonitor.right &&
+    pt.y >= mi.rcMonitor.bottom - 3 &&
+    pt.y <= mi.rcMonitor.bottom
+  );
+  if (!inHotCorner) {
+    g_cornerHoverStartTick = 0;
+    g_cornerNeedsLeave = 0;
+    return;
+  }
+  if (g_cornerNeedsLeave || now - g_lastTrayCornerEmitTick < 800) {
+    return;
+  }
+  if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) ||
+      (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ||
+      (GetAsyncKeyState(VK_MBUTTON) & 0x8000) ||
+      g_draggingHwnd != 0) {
+    g_cornerHoverStartTick = 0;
+    return;
+  }
+
+  HWND fg = GetForegroundWindow();
+  if (fg && fg != tray && IsWindowVisible(fg) && !IsIconic(fg)) {
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (g_parentPid == 0 || fgPid != g_parentPid) {
+      RECT fgRc;
+      if (GetWindowRect(fg, &fgRc) &&
+          fgRc.left <= mi.rcMonitor.left + 4 &&
+          fgRc.top <= mi.rcMonitor.top + 4 &&
+          fgRc.right >= mi.rcMonitor.right - 4 &&
+          fgRc.bottom >= mi.rcMonitor.bottom - 4) {
+        LONG_PTR fgStyle = GetWindowLongPtrW(fg, GWL_STYLE);
+        if (((fgStyle & WS_CAPTION) != WS_CAPTION) && ((fgStyle & WS_THICKFRAME) == 0)) {
+          g_cornerHoverStartTick = 0;
+          return;
+        }
+      }
+    }
+  }
+
+  if (g_cornerHoverStartTick == 0) {
+    g_cornerHoverStartTick = now;
+    return;
+  }
+  if (now - g_cornerHoverStartTick >= 120) {
+    g_cornerHoverStartTick = 0;
+    g_lastTrayCornerEmitTick = now;
+    g_cornerNeedsLeave = 1;
+    enqueue_event(EV_TRAY_CORNER_HOVER);
+  }
 }
 
 static DWORD WINAPI stdin_thread(LPVOID unused) {
@@ -1683,6 +1781,9 @@ int main(int argc, char** argv) {
         /* EVENT_OBJECT_SHOW 已实时拦截任务栏重现，此处仅保留 4s 低频兜底 */
         g_trayTimerId = SetTimer(NULL, 0, 4000, NULL);
       }
+      if (!g_trayCornerTimerId) {
+        g_trayCornerTimerId = SetTimer(NULL, 0, 120, NULL);
+      }
       continue;
     }
     if (msg.message == WM_APP_TASKBAR_AUTOHIDE) {
@@ -1690,6 +1791,7 @@ int main(int argc, char** argv) {
         KillTimer(NULL, g_trayTimerId);
         g_trayTimerId = 0;
       }
+      kill_tray_corner_timer();
       EnterCriticalSection(&g_cs);
       g_origTaskbarState = (LPARAM)msg.wParam;
       LeaveCriticalSection(&g_cs);
@@ -1715,6 +1817,10 @@ int main(int argc, char** argv) {
       hide_visible_taskbars_if_guarded();
       continue;
     }
+    if (msg.message == WM_TIMER && msg.hwnd == NULL && msg.wParam == g_trayCornerTimerId) {
+      tick_tray_corner_monitor();
+      continue;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
@@ -1732,6 +1838,7 @@ int main(int argc, char** argv) {
     KillTimer(NULL, g_trayTimerId);
     g_trayTimerId = 0;
   }
+  kill_tray_corner_timer();
 
   unhook_drag_location_if_needed();
   for (int i = 0; i < 4; i++) {

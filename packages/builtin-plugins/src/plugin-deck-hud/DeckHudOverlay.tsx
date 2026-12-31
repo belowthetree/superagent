@@ -202,6 +202,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
             {deckState.hasHome && (
               <>
                 <button
+                  type="button"
                   onClick={onFocusHome}
                   className="desk-btn desk-btn-sm desk-btn-ghost desk-btn-pill shrink-0 flex items-center gap-1.5 cursor-pointer"
                   style={{
@@ -227,6 +228,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
             )}
 
             <button
+              type="button"
               onClick={() => onNavigate('l')}
               className="rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0 transition-colors"
               style={{ width: `${hud.itemHeightDip}px`, height: `${hud.itemHeightDip}px` }}
@@ -388,6 +390,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
             </div>
 
             <button
+              type="button"
               onClick={() => onNavigate('r')}
               className="rounded-full flex items-center justify-center hover:opacity-100 opacity-75 cursor-pointer shrink-0 transition-colors"
               style={{ width: `${hud.itemHeightDip}px`, height: `${hud.itemHeightDip}px` }}
@@ -470,8 +473,8 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
                     height: `${hud.itemHeightDip}px`,
                     color: 'var(--desk-text-secondary)',
                   }}
-                  title={l('显示隐藏的托盘图标', 'Show hidden tray icons')}
-                  aria-label={l('显示隐藏的托盘图标', 'Show hidden tray icons')}
+                  title={l('显示系统托盘图标（或移至屏幕右下角唤出）', 'Show system tray icons (or hover bottom-right corner)')}
+                  aria-label={l('显示系统托盘图标（或移至屏幕右下角唤出）', 'Show system tray icons (or hover bottom-right corner)')}
                 >
                   <ChevronUp size={hud.navIconSize} />
                 </button>

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import { spawn, type ChildProcessByStdio } from 'node:child_process'
+import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type {
@@ -18,9 +18,16 @@ import type {
   ShowDesktopScope,
   ShowDesktopState,
   SimpleRect,
+  SystemTrayActionRequest,
+  SystemTrayListResult,
   TaskbarMode,
   TaskbarStatus,
 } from '@superagent/shared'
+import { resolveUnpackedPath } from './asar-path'
+import {
+  matchAndNormalizeTrayItems,
+  type RawTrayBridgePayload,
+} from './system-tray-matcher'
 import type { SwitcherNavDir } from './window-switcher'
 import type { Win32MonitorInfo } from './display-registry'
 import type { WindowRuleTargetInfo } from './window-layout-manager'
@@ -55,6 +62,8 @@ import {
   GA_ROOTOWNER,
   GWL_EXSTYLE,
   GWL_STYLE,
+  GW_HWNDNEXT,
+  GW_HWNDPREV,
   GW_OWNER,
   HWND_BOTTOM,
   HWND_TOP,
@@ -146,6 +155,7 @@ export type AltTabHookEvent =
   | { type: 'win-drag-start'; hwnd: string }
   | { type: 'win-drag-move'; hwnd: string; x: number; y: number; shift: boolean }
   | { type: 'win-drag-end'; hwnd: string; x: number; y: number; shift: boolean }
+  | { type: 'tray-corner-hover' }
   | { type: 'error'; message: string }
 
 export function planShowDesktopToggle(
@@ -281,12 +291,160 @@ interface AppBarEntry {
   inEnforce: boolean
 }
 
+type DesktopFloorWin32 = {
+  FindWindowW?: (cls: string | null, title: string | null) => number | bigint
+  FindWindowExW?: (
+    parent: number | bigint,
+    after: number | bigint,
+    cls: string | null,
+    title: string | null
+  ) => number | bigint
+  GetWindow?: (hwnd: number | bigint, cmd: number) => number | bigint
+  GetClassNameW?: (hwnd: number | bigint, buf: Uint16Array, maxCount: number) => number
+  IsWindowVisible?: (hwnd: number | bigint) => boolean
+  IsIconic?: (hwnd: number | bigint) => boolean
+  GetWindowLongPtrW?: (hwnd: number | bigint, idx: number) => number | bigint
+}
+
+const SKIP_DESKTOP_ANCHOR_CLASSES = new Set([
+  'WorkerW',
+  'Progman',
+  'Shell_TrayWnd',
+  'Shell_SecondaryTrayWnd',
+  'IME',
+  'MSCTFIME UI',
+  'tooltips_class32',
+])
+
+function readWin32ClassName(w32: DesktopFloorWin32, hwnd: bigint): string {
+  if (!w32.GetClassNameW || hwnd === 0n) return ''
+  try {
+    const buf = new Uint16Array(128)
+    const len = w32.GetClassNameW(hwnd, buf, buf.length)
+    if (len <= 0) return ''
+    return Buffer.from(buf.buffer, 0, len * 2).toString('utf16le')
+  } catch {
+    return ''
+  }
+}
+
+function windowHasShellDefView(w32: DesktopFloorWin32, hwnd: bigint): boolean {
+  if (!w32.FindWindowExW || hwnd === 0n) return false
+  try {
+    return BigInt(w32.FindWindowExW(hwnd, 0n, 'SHELLDLL_DefView', null)) !== 0n
+  } catch {
+    return false
+  }
+}
+
+export function findDesktopFloorHwnd(
+  w32: DesktopFloorWin32 | null | undefined,
+  selfHwnd?: bigint,
+  ownDesktopHwnds?: ReadonlySet<bigint>
+): bigint {
+  if (!w32?.FindWindowW || !w32?.GetWindow) return 0n
+  try {
+    const progman = BigInt(w32.FindWindowW('Progman', null))
+    if (progman === 0n) return 0n
+    let floor = progman
+    let foundDefView = windowHasShellDefView(w32, progman)
+    const visited = new Set<bigint>([progman])
+    let cur = BigInt(w32.GetWindow(progman, GW_HWNDPREV))
+    for (let i = 0; i < 32 && cur !== 0n && !visited.has(cur); i++) {
+      visited.add(cur)
+      const isOwn = (selfHwnd !== undefined && cur === selfHwnd) || Boolean(ownDesktopHwnds?.has(cur))
+      if (!isOwn) {
+        const cls = readWin32ClassName(w32, cur)
+        if (cls === 'WorkerW' || cls === 'Progman') {
+          const dv = windowHasShellDefView(w32, cur)
+          const vis = Boolean(w32.IsWindowVisible?.(cur))
+          if (dv || vis) {
+            floor = cur
+            if (dv) {
+              foundDefView = true
+              break
+            }
+          }
+          cur = BigInt(w32.GetWindow(cur, GW_HWNDPREV))
+          continue
+        }
+        if (foundDefView) break
+        if (w32.IsWindowVisible?.(cur)) break
+      }
+      cur = BigInt(w32.GetWindow(cur, GW_HWNDPREV))
+    }
+    return floor
+  } catch {
+    return 0n
+  }
+}
+
+export function isHwndAtSafeDesktopBottom(
+  w32: DesktopFloorWin32 | null | undefined,
+  myHwnd: bigint,
+  floorHwnd: bigint,
+  ownDesktopHwnds?: ReadonlySet<bigint>
+): boolean {
+  if (myHwnd === 0n || floorHwnd === 0n || !w32?.GetWindow) return false
+  try {
+    const visited = new Set<bigint>([myHwnd])
+    let cur = BigInt(w32.GetWindow(myHwnd, GW_HWNDNEXT))
+    for (let i = 0; i < 64 && cur !== 0n && !visited.has(cur); i++) {
+      visited.add(cur)
+      if (cur === floorHwnd) return true
+      if (!ownDesktopHwnds?.has(cur)) {
+        const vis = Boolean(w32.IsWindowVisible?.(cur))
+        const min = Boolean(w32.IsIconic?.(cur))
+        if (vis && !min) return false
+      }
+      cur = BigInt(w32.GetWindow(cur, GW_HWNDNEXT))
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function resolveSafeDesktopBottomInsertAfter(
+  w32: DesktopFloorWin32 | null | undefined,
+  myHwnd: bigint,
+  floorHwnd: bigint
+): bigint {
+  if (floorHwnd === 0n || !w32?.GetWindow) return BigInt(HWND_BOTTOM)
+  try {
+    const visited = new Set<bigint>([floorHwnd])
+    let cur = BigInt(w32.GetWindow(floorHwnd, GW_HWNDPREV))
+    for (let i = 0; i < 128 && cur !== 0n && !visited.has(cur); i++) {
+      visited.add(cur)
+      if (cur !== myHwnd) {
+        if (w32.GetWindowLongPtrW) {
+          const ex = BigInt(w32.GetWindowLongPtrW(cur, GWL_EXSTYLE))
+          if ((ex & BigInt(WS_EX_TOPMOST)) !== 0n) {
+            return BigInt(HWND_TOP)
+          }
+        }
+        const cls = readWin32ClassName(w32, cur)
+        if (!SKIP_DESKTOP_ANCHOR_CLASSES.has(cls)) {
+          return cur
+        }
+      }
+      cur = BigInt(w32.GetWindow(cur, GW_HWNDPREV))
+    }
+    return BigInt(HWND_TOP)
+  } catch {
+    return BigInt(HWND_TOP)
+  }
+}
+
 export function clampWindowPosLParamToBottom(
   lParam: Buffer | null | undefined,
   w32:
-    | Pick<Win32Bindings, 'koffi' | 'windowPosInsertAfterOffset' | 'windowPosFlagsOffset'>
+    | (Pick<Win32Bindings, 'koffi' | 'windowPosInsertAfterOffset' | 'windowPosFlagsOffset'> &
+        Partial<Pick<Win32Bindings, 'windowPosHwndOffset'>> &
+        DesktopFloorWin32)
     | null
-    | undefined
+    | undefined,
+  options?: { preventActivate?: boolean; hwnd?: bigint; ownDesktopHwnds?: ReadonlySet<bigint> }
 ): boolean {
   if (!w32?.koffi || !Buffer.isBuffer(lParam) || lParam.length < 4) return false
   const insertAfterOffset = w32.windowPosInsertAfterOffset
@@ -297,14 +455,81 @@ export function clampWindowPosLParamToBottom(
       lParam.length >= 8 ? lParam.readBigUInt64LE(0) : BigInt(lParam.readUInt32LE(0))
     if (addr === 0n) return false
     const flags = Number(w32.koffi.decode(addr, flagsOffset, 'uint32')) >>> 0
-    if ((flags & SWP_NOZORDER) !== 0) return false
-    const curInsertAfter = BigInt(w32.koffi.decode(addr, insertAfterOffset, 'intptr_t'))
-    if (curInsertAfter === BigInt(HWND_BOTTOM)) return false
-    w32.koffi.encode(addr, insertAfterOffset, 'intptr_t', HWND_BOTTOM)
-    return true
+    const targetHwnd =
+      options?.hwnd ??
+      (typeof w32.windowPosHwndOffset === 'number'
+        ? BigInt(w32.koffi.decode(addr, w32.windowPosHwndOffset, 'uintptr_t'))
+        : 0n)
+    let nextFlags = flags
+    let mutated = false
+    if ((flags & SWP_NOZORDER) === 0) {
+      const floorHwnd = findDesktopFloorHwnd(w32, targetHwnd, options?.ownDesktopHwnds)
+      if (
+        floorHwnd !== 0n &&
+        targetHwnd !== 0n &&
+        isHwndAtSafeDesktopBottom(w32, targetHwnd, floorHwnd, options?.ownDesktopHwnds)
+      ) {
+        nextFlags = (nextFlags | SWP_NOZORDER) >>> 0
+        mutated = true
+      } else {
+        const targetAfter =
+          floorHwnd !== 0n
+            ? resolveSafeDesktopBottomInsertAfter(w32, targetHwnd, floorHwnd)
+            : BigInt(HWND_BOTTOM)
+        const curInsertAfter = BigInt(w32.koffi.decode(addr, insertAfterOffset, 'intptr_t'))
+        if (curInsertAfter !== targetAfter) {
+          const encodedAfter =
+            targetAfter === BigInt(HWND_BOTTOM)
+              ? HWND_BOTTOM
+              : targetAfter === BigInt(HWND_TOP)
+                ? HWND_TOP
+                : BigInt.asIntN(64, targetAfter)
+          w32.koffi.encode(addr, insertAfterOffset, 'intptr_t', encodedAfter)
+          mutated = true
+        }
+      }
+    }
+    if (options?.preventActivate && (nextFlags & SWP_NOACTIVATE) === 0) {
+      nextFlags = (nextFlags | SWP_NOACTIVATE) >>> 0
+      mutated = true
+    }
+    if (nextFlags !== flags) {
+      w32.koffi.encode(addr, flagsOffset, 'uint32', nextFlags)
+    }
+    return mutated
   } catch {
     return false
   }
+}
+
+const IGNORED_TOPMOST_DRAWER_CLASSES = new Set([
+  ...IGNORED_WINDOW_CLASSES,
+  'TaskListThumbnailWnd',
+  'tooltips_class32',
+  'SysShadow',
+  'IME',
+  'MSCTFIME UI',
+  'CEF-OSC-WIDGET',
+])
+
+export interface TopmostExternalWindowInfo {
+  hwnd: string
+  pid: number
+  processName?: string
+  windowClass: string
+  title: string
+  boundsPx: SimpleRect
+  zIndex: number
+  isToolWindow: boolean
+  isAppWindow: boolean
+  isLayered: boolean
+  isNoActivate: boolean
+  ownerHwnd: string
+}
+
+export interface TopmostBandScanResult {
+  externalWindows: TopmostExternalWindowInfo[]
+  shellZByHwnd: Map<string, number>
 }
 
 export class OSBridgeService extends Service {
@@ -412,6 +637,8 @@ export class OSBridgeService extends Service {
     message: process.platform === 'win32' ? 'Alt+Tab 接管未启动' : '当前平台暂不支持 Win32 WH_KEYBOARD_LL',
     onEvent: null,
   }
+  private readonly externalEdgeDrawerHwnds = new Set<string>()
+  private readonly managedDesktopHwnds = new Set<bigint>()
   private overlayClickCatcher: { overlayHwnd: string; keepHwnds: string[] } | null = null
   private trayOverflowFallbackRunning = false
 
@@ -717,7 +944,25 @@ export class OSBridgeService extends Service {
     gw.expose('os.getAltTabHookStatus', () => this.getAltTabHookStatus())
     gw.expose('os.setAltTabHookEnabled', (enabled: boolean) => this.setAltTabHookEnabled(Boolean(enabled)))
     gw.expose('os.getTaskbarStatus', () => this.getTaskbarStatus())
-    gw.expose('os.toggleTrayOverflow', () => this.toggleTrayOverflow())
+    gw.expose('os.listTrayItems', () =>
+      this.listSystemTrayItems({
+        ownTrayIconDataUrl: this.ownerCtx.hostDeps.getOwnTrayIconDataUrl?.(),
+      })
+    )
+    gw.expose('os.invokeTrayItem', async (req: SystemTrayActionRequest) => {
+      this.ownerCtx.hostDeps.closeTrayPopup?.()
+      return this.invokeSystemTrayItem(req)
+    })
+    gw.expose('os.openTrayItemContextMenu', async (req: SystemTrayActionRequest) => {
+      this.ownerCtx.hostDeps.closeTrayPopup?.()
+      return this.openSystemTrayContextMenu(req)
+    })
+    gw.expose('os.toggleTrayOverflow', () => {
+      if (this.ownerCtx.hostDeps.toggleTrayPopup) {
+        return this.ownerCtx.hostDeps.toggleTrayPopup({ anchor: 'dock' })
+      }
+      return this.toggleTrayOverflow()
+    })
     gw.expose('os.getShowDesktopState', () => this.getShowDesktopState())
     gw.expose('os.setWinDTakeoverEnabled', (enabled: boolean) => this.setWinDTakeoverEnabled(Boolean(enabled)))
     gw.expose('os.attachDesktop', () => {
@@ -1308,6 +1553,7 @@ export class OSBridgeService extends Service {
         }
       }
       this.attachState.originalParents.delete(hwnd)
+      this.managedDesktopHwnds.delete(hwnd)
     }
     if (this.attachState.originalParents.size === 0) {
       this.attachState.originalParent = null
@@ -1838,6 +2084,10 @@ export class OSBridgeService extends Service {
     if (!w32.SHAppBarMessage) return false
     const primaryTray = this.getPrimaryTaskbarHwnd(w32)
     if (primaryTray === 0n) return false
+    const currentState = this.getSystemTaskbarAutoHideState(w32)
+    if (currentState !== null && (currentState & ABS_AUTOHIDE) === (stateFlags & ABS_AUTOHIDE)) {
+      return true
+    }
     try {
       w32.SHAppBarMessage(ABM_SETSTATE, {
         cbSize: w32.appBarDataSize,
@@ -1898,10 +2148,6 @@ export class OSBridgeService extends Service {
     if (!w32) return false
     const primaryTray = this.getPrimaryTaskbarHwnd(w32)
     if (primaryTray === 0n) return false
-    const currentState = this.getSystemTaskbarAutoHideState(w32)
-    if (currentState !== null && (currentState & ABS_AUTOHIDE) === (stateFlags & ABS_AUTOHIDE)) {
-      return true
-    }
     try {
       return Boolean(w32.IsWindowVisible(primaryTray))
     } catch {
@@ -2022,6 +2268,11 @@ export class OSBridgeService extends Service {
       if (wasHiddenByUs) {
         for (const hwnd of trays) {
           try {
+            w32.SetWindowRgn?.(hwnd, 0n, true)
+          } catch {
+            // 忽略
+          }
+          try {
             w32.ShowWindow(hwnd, SW_SHOW)
           } catch {
             // 忽略
@@ -2053,6 +2304,11 @@ export class OSBridgeService extends Service {
       if (wasHiddenByUs) {
         for (const hwnd of trays) {
           try {
+            w32.SetWindowRgn?.(hwnd, 0n, true)
+          } catch {
+            // 忽略
+          }
+          try {
             w32.ShowWindow(hwnd, SW_SHOW)
           } catch {
             // 忽略
@@ -2065,6 +2321,11 @@ export class OSBridgeService extends Service {
       }
       if (wasHiddenByUs && hookReady) {
         for (const hwnd of trays) {
+          try {
+            w32.SetWindowRgn?.(hwnd, 0n, true)
+          } catch {
+            // 忽略
+          }
           try {
             w32.ShowWindow(hwnd, SW_SHOW)
           } catch {
@@ -2113,6 +2374,11 @@ export class OSBridgeService extends Service {
       if (wasHidden) {
         for (const hwnd of trays) {
           try {
+            w32.SetWindowRgn?.(hwnd, 0n, true)
+          } catch {
+            // 忽略
+          }
+          try {
             w32.ShowWindow(hwnd, SW_SHOW)
           } catch {
             // 忽略
@@ -2124,6 +2390,11 @@ export class OSBridgeService extends Service {
       }
       if (wasHidden && hookReady) {
         for (const hwnd of trays) {
+          try {
+            w32.SetWindowRgn?.(hwnd, 0n, true)
+          } catch {
+            // 忽略
+          }
           try {
             w32.ShowWindow(hwnd, SW_SHOW)
           } catch {
@@ -2159,6 +2430,13 @@ export class OSBridgeService extends Service {
       }
     }
     if (this.hookState.proc && this.hookState.ready) {
+      try {
+        if (this.ownerCtx) {
+          this.loadWin32ForMutation()?.AllowSetForegroundWindow?.(ASFW_ANY)
+        }
+      } catch {
+        // 忽略前台许可传递失败
+      }
       this.sendHookCmd('tray-overflow-toggle')
       return { ok: true, supported: true, via: 'native-hook' }
     }
@@ -2242,6 +2520,117 @@ export class OSBridgeService extends Service {
       }
     }
     return { ok: true, supported: true, via: 'powershell-uia' }
+  }
+
+  private resolveTrayBridgePath(): string | null {
+    const repoRoot = this.ownerCtx?.hostDeps?.repoRoot
+    if (!repoRoot) return null
+    const candidate = resolveUnpackedPath(path.join(repoRoot, 'out', 'native', 'sa-tray-bridge.exe'))
+    return fs.existsSync(candidate) ? candidate : null
+  }
+
+  private runTrayBridgeJson<T extends { ok: boolean; error?: string }>(
+    args: string[],
+    timeoutMs = 4000
+  ): Promise<T> {
+    if (process.platform !== 'win32') {
+      return Promise.resolve({ ok: false, error: 'unsupported_platform' } as T)
+    }
+    const exePath = this.resolveTrayBridgePath()
+    if (!exePath) {
+      return Promise.resolve({ ok: false, error: 'tray_bridge_missing' } as T)
+    }
+    return new Promise<T>((resolve) => {
+      execFile(
+        exePath,
+        args,
+        {
+          windowsHide: true,
+          timeout: timeoutMs,
+          maxBuffer: 8 * 1024 * 1024,
+          encoding: 'utf8',
+        },
+        (err, stdout) => {
+          const text = String(stdout ?? '').trim()
+          if (text) {
+            try {
+              resolve(JSON.parse(text) as T)
+              return
+            } catch {
+              // 解析失败则回退错误对象
+            }
+          }
+          resolve({
+            ok: false,
+            error: err ? err.message : 'tray_bridge_empty_output',
+          } as T)
+        }
+      )
+    })
+  }
+
+  async listSystemTrayItems(opts?: {
+    ownTrayIconDataUrl?: string
+  }): Promise<SystemTrayListResult> {
+    if (process.platform !== 'win32') {
+      return { ok: false, supported: false, items: [], error: 'unsupported_platform' }
+    }
+    const payload = await this.runTrayBridgeJson<RawTrayBridgePayload>(['list'], 5000)
+    if (!payload.ok) {
+      return {
+        ok: false,
+        supported: payload.error !== 'tray_bridge_missing',
+        items: [],
+        error: payload.error ?? 'list_failed',
+      }
+    }
+    return {
+      ok: true,
+      supported: true,
+      items: matchAndNormalizeTrayItems(payload, opts),
+    }
+  }
+
+  async invokeSystemTrayItem(
+    req: SystemTrayActionRequest
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (req.isSelf) {
+      const ok = Boolean(this.ownerCtx?.hostDeps?.popUpOwnTrayMenu?.())
+      return ok ? { ok: true } : { ok: false, error: 'self_tray_unavailable' }
+    }
+    try {
+      if (this.ownerCtx) {
+        this.loadWin32ForMutation()?.AllowSetForegroundWindow?.(ASFW_ANY)
+      }
+    } catch {
+      // 忽略前台许可传递失败
+    }
+    const res = await this.runTrayBridgeJson<{ ok: boolean; error?: string }>(
+      ['invoke', req.source, String(req.index), req.name ?? ''],
+      4000
+    )
+    return res.ok ? { ok: true } : { ok: false, error: res.error ?? 'invoke_failed' }
+  }
+
+  async openSystemTrayContextMenu(
+    req: SystemTrayActionRequest
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (req.isSelf) {
+      const ok = Boolean(this.ownerCtx?.hostDeps?.popUpOwnTrayMenu?.())
+      return ok ? { ok: true } : { ok: false, error: 'self_tray_unavailable' }
+    }
+    try {
+      if (this.ownerCtx) {
+        this.loadWin32ForMutation()?.AllowSetForegroundWindow?.(ASFW_ANY)
+      }
+    } catch {
+      // 忽略前台许可传递失败
+    }
+    const res = await this.runTrayBridgeJson<{ ok: boolean; error?: string }>(
+      ['context-menu', req.source, String(req.index), req.name ?? ''],
+      4000
+    )
+    return res.ok ? { ok: true } : { ok: false, error: res.error ?? 'context_menu_failed' }
   }
 
   getShowDesktopState(): ShowDesktopState {
@@ -2475,8 +2864,8 @@ export class OSBridgeService extends Service {
   }
 
   /**
-   * 将 superagent 桌面画布固定在所有原生应用窗口之下（`HWND_BOTTOM`），
-   * 避免 Win11 24H2 下 WorkerW 父窗口耦合的异常行为。
+   * 将 superagent 桌面画布固定在所有原生应用窗口之下，但严格高于系统桌面底层
+   * （`WorkerW`/`SHELLDLL_DefView` 或 `Progman`），避免 `HWND_BOTTOM` 把画布压到原生桌面后方引发闪烁。
    */
   pinWindowToBottom(
     win: Electron.BrowserWindow,
@@ -2508,6 +2897,14 @@ export class OSBridgeService extends Service {
     }
 
     const myHwnd = this.readHwnd(win)
+    if (myHwnd !== 0n) {
+      this.managedDesktopHwnds.add(myHwnd)
+      for (const h of [...this.managedDesktopHwnds]) {
+        if (h !== myHwnd && w32.IsWindow && !w32.IsWindow(h)) {
+          this.managedDesktopHwnds.delete(h)
+        }
+      }
+    }
     if (this.attachState.status.mode === 'workerw-sibling' || this.attachState.status.mode === 'workerw-child') {
       try {
         w32.SetParent(myHwnd, 0n)
@@ -2519,6 +2916,21 @@ export class OSBridgeService extends Service {
     if (win.isFullScreen()) {
       win.setFullScreen(false)
     }
+
+    const floorHwnd = findDesktopFloorHwnd(w32, myHwnd, this.managedDesktopHwnds)
+    const alreadySafe =
+      floorHwnd !== 0n &&
+      isHwndAtSafeDesktopBottom(w32, myHwnd, floorHwnd, this.managedDesktopHwnds)
+    const rawInsertAfter = alreadySafe
+      ? 0n
+      : resolveSafeDesktopBottomInsertAfter(w32, myHwnd, floorHwnd)
+    const insertAfter =
+      rawInsertAfter === BigInt(HWND_BOTTOM)
+        ? BigInt(HWND_BOTTOM)
+        : rawInsertAfter === BigInt(HWND_TOP)
+          ? BigInt(HWND_TOP)
+          : BigInt.asIntN(64, rawInsertAfter)
+
     if (boundsPx) {
       const leftPx = boundsPx.x
       const topPx = boundsPx.y
@@ -2532,9 +2944,13 @@ export class OSBridgeService extends Service {
         cur.right - cur.left === widthPx &&
         cur.bottom - cur.top === heightPx
       if (matches) {
-        this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        if (!alreadySafe) {
+          this.setOwnWindowPos(w32, myHwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        }
+      } else if (alreadySafe) {
+        this.setOwnWindowPos(w32, myHwnd, 0n, leftPx, topPx, widthPx, heightPx, SWP_NOZORDER | SWP_NOACTIVATE)
       } else {
-        this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
+        this.setOwnWindowPos(w32, myHwnd, insertAfter, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
       }
     } else if (displayBounds) {
       const sf = scaleFactor && scaleFactor > 0 ? scaleFactor : 1
@@ -2550,28 +2966,39 @@ export class OSBridgeService extends Service {
         cur.right - cur.left === widthPx &&
         cur.bottom - cur.top === heightPx
       if (matches) {
-        // 矩形已匹配时仅调整 Z 序，避免多余的 WM_MOVE/WM_SIZE
-        this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        // 矩形已匹配且已在安全底层时跳过 SetWindowPos，避免多余的 WM_MOVE/WM_SIZE 或闪烁
+        if (!alreadySafe) {
+          this.setOwnWindowPos(w32, myHwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        }
+      } else if (alreadySafe) {
+        this.setOwnWindowPos(w32, myHwnd, 0n, leftPx, topPx, widthPx, heightPx, SWP_NOZORDER | SWP_NOACTIVATE)
       } else {
         // 原始 Win32 SetWindowPos 绕过 Chromium workArea 裁剪限制，使桌面画布保持紧贴 y=0
-        this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
+        this.setOwnWindowPos(w32, myHwnd, insertAfter, leftPx, topPx, widthPx, heightPx, SWP_NOACTIVATE)
       }
-    } else {
-      this.setOwnWindowPos(w32, myHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    } else if (!alreadySafe) {
+      this.setOwnWindowPos(w32, myHwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     }
     this.attachState.status = {
       supported: true,
       attached: true,
       mode: 'bottom-lock',
-      message: '已锁定至桌面底层 (HWND_BOTTOM)，所有应用浮于其上',
+      message: '已锁定至桌面底层 (高于 WorkerW/Progman)，所有应用浮于其上',
     }
     return this.getDesktopAttachStatus()
   }
 
-  clampWindowPosToBottom(lParam: Buffer | null | undefined): boolean {
+  clampWindowPosToBottom(
+    lParam: Buffer | null | undefined,
+    options?: { preventActivate?: boolean; hwnd?: bigint }
+  ): boolean {
     if (process.platform !== 'win32') return false
     const w32 = this.loadWin32ForMutation()
-    return clampWindowPosLParamToBottom(lParam, w32)
+    return clampWindowPosLParamToBottom(lParam, w32, {
+      preventActivate: options?.preventActivate,
+      hwnd: options?.hwnd,
+      ownDesktopHwnds: this.managedDesktopHwnds,
+    })
   }
 
   setWindowNoActivate(win: Electron.BrowserWindow, noActivate: boolean): boolean {
@@ -2594,6 +3021,28 @@ export class OSBridgeService extends Service {
     }
   }
 
+  setExternalEdgeDrawerHwnds(hwnds: ReadonlySet<string>): void {
+    let changed = hwnds.size !== this.externalEdgeDrawerHwnds.size
+    if (!changed) {
+      for (const h of hwnds) {
+        if (!this.externalEdgeDrawerHwnds.has(h)) {
+          changed = true
+          break
+        }
+      }
+    }
+    if (!changed) return
+    this.externalEdgeDrawerHwnds.clear()
+    for (const h of hwnds) {
+      if (h && h !== '0') this.externalEdgeDrawerHwnds.add(h)
+    }
+    this.invalidateFastWindowsCache()
+  }
+
+  isExternalEdgeDrawerHwnd(hwnd: string): boolean {
+    return this.externalEdgeDrawerHwnds.has(hwnd)
+  }
+
   private classifyWindow(
     w32: Win32Bindings,
     pid: number | undefined,
@@ -2604,7 +3053,8 @@ export class OSBridgeService extends Service {
     owner: bigint,
     isMinimized: boolean,
     rect: SimpleRect,
-    monitorBoundsPx?: SimpleRect
+    monitorBoundsPx?: SimpleRect,
+    hwndStr?: string
   ): 'managed' | 'floating' | 'ignored' {
     if (pid === process.pid) return 'ignored'
     if (IGNORED_WINDOW_CLASSES.has(windowClass)) return 'ignored'
@@ -2613,6 +3063,25 @@ export class OSBridgeService extends Service {
     const hasThickFrame = (style & BigInt(WS_THICKFRAME)) !== 0n
     const hasMaxBox = (style & BigInt(WS_MAXIMIZEBOX)) !== 0n
     const isAppWindow = (exStyle & BigInt(WS_EX_APPWINDOW)) !== 0n
+    const isTopmost = (exStyle & BigInt(WS_EX_TOPMOST)) !== 0n
+
+    if (hwndStr && this.externalEdgeDrawerHwnds.has(hwndStr)) return 'floating'
+
+    if (!isMinimized && isTopmost && monitorBoundsPx) {
+      const topRetracted =
+        rect.y < monitorBoundsPx.y - 32 &&
+        rect.y + rect.h > monitorBoundsPx.y &&
+        rect.y + rect.h <= monitorBoundsPx.y + Math.round(monitorBoundsPx.h * 0.25)
+      const leftRetracted =
+        rect.x < monitorBoundsPx.x - 32 &&
+        rect.x + rect.w > monitorBoundsPx.x &&
+        rect.x + rect.w <= monitorBoundsPx.x + Math.round(monitorBoundsPx.w * 0.25)
+      const rightRetracted =
+        rect.x + rect.w > monitorBoundsPx.x + monitorBoundsPx.w + 32 &&
+        rect.x < monitorBoundsPx.x + monitorBoundsPx.w &&
+        rect.x >= monitorBoundsPx.x + monitorBoundsPx.w - Math.round(monitorBoundsPx.w * 0.25)
+      if (topRetracted || leftRetracted || rightRetracted) return 'floating'
+    }
 
     if (!isMinimized) {
       const screenW = monitorBoundsPx?.w || Number(w32.GetSystemMetrics(0)) || 1920
@@ -2789,6 +3258,26 @@ export class OSBridgeService extends Service {
     return { applied, failed }
   }
 
+  private isImmediatelyAfterVisibleWindow(
+    w32: Win32Bindings,
+    prevAfter: bigint,
+    targetHwnd: bigint
+  ): boolean {
+    if (!w32.GetWindow || prevAfter === 0n) return false
+    try {
+      let cur = BigInt(w32.GetWindow(prevAfter, GW_HWNDNEXT))
+      for (let i = 0; i < 32; i++) {
+        if (cur === 0n) return false
+        if (cur === targetHwnd) return true
+        if (w32.IsWindowVisible(cur) && !w32.IsIconic(cur)) return false
+        cur = BigInt(w32.GetWindow(cur, GW_HWNDNEXT))
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
   /**
    * 按从前（索引 0）到后的顺序逐个定位并排列一组窗口的 Z 序。
    * 跳过最小化/不可见窗口且绝不强制反最小化；避免跨进程 DeferWindowPos 破坏
@@ -2831,6 +3320,7 @@ export class OSBridgeService extends Service {
           continue
         }
         this.clearWindowSettleTimer(p.hwnd)
+        const isHung = Boolean(w32.IsHungAppWindow?.(hwnd))
         let wasZoomed = false
         try {
           if (w32.IsZoomed(hwnd)) {
@@ -2875,10 +3365,24 @@ export class OSBridgeService extends Service {
         const sizeChanged =
           !clampedUnchanged && (wasZoomed || !hasCur || curW !== rect.w || curH !== rect.h)
         const posChanged = wasZoomed || !hasCur || cur.left !== rect.x || cur.top !== rect.y
+        if (
+          !wasZoomed &&
+          !sizeChanged &&
+          !posChanged &&
+          !isHung &&
+          prevAfter !== BigInt(HWND_TOP) &&
+          this.isImmediatelyAfterVisibleWindow(w32, prevAfter, hwnd)
+        ) {
+          applied.push(p.hwnd)
+          if (!this.isTopmostWindow(w32, hwnd)) {
+            prevAfter = hwnd
+          }
+          continue
+        }
         const baseFlags =
           SWP_NOACTIVATE |
           SWP_NOOWNERZORDER |
-          SWP_ASYNCWINDOWPOS |
+          (isHung ? SWP_ASYNCWINDOWPOS : 0) |
           (!sizeChanged ? SWP_NOSIZE : SWP_FRAMECHANGED) |
           (!posChanged ? SWP_NOMOVE : 0)
 
@@ -2898,7 +3402,7 @@ export class OSBridgeService extends Service {
 
         if (ok) {
           applied.push(p.hwnd)
-          if (usedZOrder && !this.isTopmostWindow(w32, hwnd)) {
+          if (usedZOrder && !isHung && !this.isTopmostWindow(w32, hwnd)) {
             prevAfter = hwnd
           }
           if (sizeChanged && !wasZoomed) {
@@ -3334,6 +3838,138 @@ export class OSBridgeService extends Service {
     this.mruState.minimized.delete(hwndStr)
   }
 
+  scanTopmostBand(trackedShellHwnds?: ReadonlySet<string>): TopmostBandScanResult {
+    const externalWindows: TopmostExternalWindowInfo[] = []
+    const shellZByHwnd = new Map<string, number>()
+    const w32 = this.loadWin32()
+    if (!w32 || !w32.EnumWindows || !w32.koffi || !w32.EnumWindowsProto) {
+      return { externalWindows, shellZByHwnd }
+    }
+
+    const pidPtr = [0]
+    const cloakedPtr = [0]
+    const classBuf = new Uint16Array(128)
+    const titleBuf = new Uint16Array(256)
+    let zIndex = -1
+
+    try {
+      this.runEnumWindows(w32, (hwndRaw: number | bigint) => {
+        try {
+          const hwnd = BigInt(hwndRaw)
+          if (hwnd === 0n || !w32.IsWindowVisible(hwnd) || w32.IsIconic(hwnd)) {
+            return true
+          }
+          const exStyle = BigInt(w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+          const isTopmost = (exStyle & BigInt(WS_EX_TOPMOST)) !== 0n
+          if (!isTopmost) {
+            if (!this.isWindowCloaked(w32, hwnd, cloakedPtr)) {
+              return false
+            }
+            return true
+          }
+
+          zIndex += 1
+          const hwndStr = hwnd.toString()
+          pidPtr[0] = 0
+          w32.GetWindowThreadProcessId(hwnd, pidPtr)
+          const pid = pidPtr[0] || 0
+          if (pid === process.pid) {
+            if (!trackedShellHwnds || trackedShellHwnds.has(hwndStr)) {
+              shellZByHwnd.set(hwndStr, zIndex)
+            }
+            return true
+          }
+
+          if (this.isWindowCloaked(w32, hwnd, cloakedPtr)) return true
+
+          const isLayered = (exStyle & BigInt(WS_EX_LAYERED)) !== 0n
+          const isTransparent = (exStyle & BigInt(WS_EX_TRANSPARENT)) !== 0n
+          if (isLayered && isTransparent) return true
+
+          const classLen = w32.GetClassNameW(hwnd, classBuf, classBuf.length)
+          const windowClass =
+            classLen > 0
+              ? Buffer.from(classBuf.buffer, 0, classLen * 2).toString('utf16le')
+              : ''
+          if (IGNORED_WINDOW_CLASSES.has(windowClass) || IGNORED_TOPMOST_DRAWER_CLASSES.has(windowClass)) {
+            return true
+          }
+
+          const titleLen = w32.GetWindowTextW(hwnd, titleBuf, titleBuf.length)
+          const title =
+            titleLen > 0
+              ? Buffer.from(titleBuf.buffer, 0, titleLen * 2).toString('utf16le').trim()
+              : ''
+          if (title && IGNORED_WINDOW_TITLES.has(title)) return true
+
+          const rc = { left: 0, top: 0, right: 0, bottom: 0 }
+          let gotRect = false
+          if (w32.DwmGetWindowAttributeRect) {
+            const hr = w32.DwmGetWindowAttributeRect(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, rc, 16)
+            if (hr === 0 && rc.right > rc.left && rc.bottom > rc.top) {
+              gotRect = true
+            }
+          }
+          if (!gotRect && !w32.GetWindowRect(hwnd, rc)) return true
+          const w = Math.max(0, rc.right - rc.left)
+          const h = Math.max(0, rc.bottom - rc.top)
+          if (w < 48 || h < 24) return true
+
+          const procInfo = pid
+            ? this.getProcessExeInfo(w32, pid)
+            : { exePath: undefined, processName: undefined }
+          const owner = w32.GetWindow ? BigInt(w32.GetWindow(hwnd, GW_OWNER)) : 0n
+
+          externalWindows.push({
+            hwnd: hwndStr,
+            pid,
+            ...(procInfo.processName ? { processName: procInfo.processName } : {}),
+            windowClass,
+            title,
+            boundsPx: { x: rc.left, y: rc.top, w, h },
+            zIndex,
+            isToolWindow: (exStyle & BigInt(WS_EX_TOOLWINDOW)) !== 0n,
+            isAppWindow: (exStyle & BigInt(WS_EX_APPWINDOW)) !== 0n,
+            isLayered,
+            isNoActivate: (exStyle & BigInt(WS_EX_NOACTIVATE)) !== 0n,
+            ownerHwnd: owner.toString(),
+          })
+        } catch {
+          // 忽略单个窗口探测异常，继续沿 Z 序扫描
+        }
+        return true
+      })
+    } catch {
+      // 忽略 EnumWindows 异常
+    }
+
+    return { externalWindows, shellZByHwnd }
+  }
+
+  placeExternalWindowAfter(hwndStr: string, insertAfterHwndStr: string): boolean {
+    const w32 = this.loadWin32ForMutation()
+    if (!w32 || !hwndStr || !insertAfterHwndStr) return false
+    try {
+      const hwnd = BigInt(hwndStr)
+      const insertAfter = BigInt(insertAfterHwndStr)
+      if (hwnd === 0n || insertAfter === 0n || hwnd === insertAfter) return false
+      if (!w32.IsWindow(hwnd) || !w32.IsWindow(insertAfter)) return false
+      return Boolean(
+        w32.SetWindowPos(
+          hwnd,
+          insertAfter,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
+        )
+      )
+    } catch {
+      return false
+    }
+  }
+
   recordWindowDestroyed(hwndStr: string): void {
     if (!hwndStr || hwndStr === '0') return
     this.invalidateFastWindowsCache()
@@ -3341,6 +3977,7 @@ export class OSBridgeService extends Service {
     this.dwmFramePadCache.delete(hwndStr)
     this.minSizeClampCache.delete(hwndStr)
     this.lastRequestedSizes.delete(hwndStr)
+    this.externalEdgeDrawerHwnds.delete(hwndStr)
     this.mruState.minimized.delete(hwndStr)
     const idx = this.mruState.order.indexOf(hwndStr)
     if (idx >= 0) this.mruState.order.splice(idx, 1)
@@ -3442,6 +4079,7 @@ export class OSBridgeService extends Service {
         const processName = procInfo.processName
         const bounds = { x: rect.left, y: rect.top, w, h }
         const displayInfo = this.resolveWindowDisplayInfo(w32, hwnd, isMinimized, bounds)
+        const hwndStr = hwnd.toString()
         const windowRole = this.classifyWindow(
           w32,
           pid,
@@ -3452,9 +4090,9 @@ export class OSBridgeService extends Service {
           owner,
           isMinimized,
           bounds,
-          displayInfo.monitorBoundsPx
+          displayInfo.monitorBoundsPx,
+          hwndStr
         )
-        const hwndStr = hwnd.toString()
         if ((exStyle & BigInt(WS_EX_TOPMOST)) !== 0n) {
           topmostHwnds.add(hwndStr)
         }
@@ -3609,7 +4247,8 @@ export class OSBridgeService extends Service {
         owner,
         false,
         rectPx,
-        displayInfo.monitorBoundsPx
+        displayInfo.monitorBoundsPx,
+        hwnd.toString()
       )
       if (role === 'ignored') return null
 

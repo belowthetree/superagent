@@ -31,6 +31,7 @@ import {
   isDarkThemePreset,
   isDisplayManaged,
   normalizeAppearanceConfig,
+  normalizeWindowRules,
   resolveDisplayTopbarMode,
   resolveEffectiveLocale,
   resolveThemePresetForMode,
@@ -48,9 +49,11 @@ import {
   type SecondaryTopbarMode,
   type SimpleRect,
   type SupportedLocale,
+  type SystemTrayItem,
   type TaskbarMode,
   type ThemeTokens,
   type Translator,
+  type WindowRule,
 } from '@superagent/shared'
 import { registerBuiltinHostPlugins } from '@superagent/builtin-plugins/host'
 import { IpcGatewayService } from './services/ipc-gateway'
@@ -69,6 +72,8 @@ import { DockActivityTracker, type DockActivityReason } from './services/dock-ac
 import { ChatToggleController } from './services/chat-toggle-controller'
 import { OverlayFocusController } from './services/overlay-focus-controller'
 import { TopbarFullscreenController } from './services/topbar-fullscreen-controller'
+import { ExternalEdgeDrawerController } from './services/external-edge-drawer-controller'
+import { computeTrayPopupDimensions } from './services/system-tray-matcher'
 import { WM_USER_APPBAR, WM_WINDOWPOSCHANGING } from './services/os-win32-ffi'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
 import type { ParkedPreviousFocus } from './services/window-layout-manager'
@@ -165,6 +170,7 @@ interface DisplayShellBundle {
   enforceTopbarTimer: NodeJS.Timeout | null
   topbarSuppressedByFullscreen: boolean
   desktopCanvasInteractive: boolean
+  desktopNoActivate: boolean
 }
 
 interface DisplayShellSnapshot {
@@ -179,6 +185,85 @@ const displayRegistry = new DisplayRegistry()
 const shellBundles = new Map<string, DisplayShellBundle>()
 const displayShellSnapshots = new Map<string, DisplayShellSnapshot>()
 let monitorsConfig: MonitorsConfig = { ...DEFAULT_MONITORS_CONFIG, perMonitor: {} }
+let currentWindowRules: WindowRule[] = normalizeWindowRules()
+
+const externalEdgeDrawerController = new ExternalEdgeDrawerController({
+  isEnabled: () => !isSmokeTest && !isLivenessTest && !panicActive && process.platform === 'win32',
+  getDisplays: () =>
+    displayRegistry.list().map((d) => {
+      const topbarMode = isShellPluginEnabled('plugin-statusbar')
+        ? resolveDisplayTopbarMode(d, monitorsConfig)
+        : 'none'
+      return {
+        id: d.id,
+        boundsDip: d.boundsDip,
+        boundsPx: d.boundsPx,
+        workAreaPx: computeDisplayWorkAreaPx(d, {
+          taskbarMode,
+          topbarMode,
+          topbarHeightDip: TOPBAR_HEIGHT,
+        }),
+        scaleFactor: d.scaleFactor || 1,
+      }
+    }),
+  getTopbars: () => {
+    const osb = hostCtx?.get('osBridge')
+    const statusbarEnabled = isShellPluginEnabled('plugin-statusbar')
+    const out: Array<{
+      displayId: string
+      hwnd: string
+      visible: boolean
+      suppressedByFullscreen: boolean
+    }> = []
+    for (const bundle of shellBundles.values()) {
+      const win = bundle.topbarWindow
+      if (!statusbarEnabled || bundle.topbarMode === 'none' || !win || win.isDestroyed()) continue
+      const hwnd = osb?.getWindowHandleString(win)
+      if (!hwnd) continue
+      out.push({
+        displayId: bundle.displayId,
+        hwnd,
+        visible: win.isVisible(),
+        suppressedByFullscreen: bundle.topbarSuppressedByFullscreen,
+      })
+    }
+    return out
+  },
+  getWindowRules: () => currentWindowRules,
+  scanTopmostBand: (shellHwnds) =>
+    hostCtx?.get('osBridge')?.scanTopmostBand(shellHwnds) ?? {
+      externalWindows: [],
+      shellZByHwnd: new Map(),
+    },
+  placeDrawerAfterTopbar: (drawerHwnd, topbarHwnd) =>
+    Boolean(hostCtx?.get('osBridge')?.placeExternalWindowAfter(drawerHwnd, topbarHwnd)),
+  onRaiseTopbarFallback: (displayId) => {
+    const bundle = shellBundles.get(displayId)
+    if (
+      bundle?.topbarWindow &&
+      !bundle.topbarWindow.isDestroyed() &&
+      !bundle.topbarSuppressedByFullscreen
+    ) {
+      hostCtx?.get('osBridge')?.enforceTopAppBarBounds(bundle.topbarWindow, displayId, {
+        forceTopmost: true,
+      })
+      hostCtx?.get('edgeDock')?.raiseAboveTopbar(displayId)
+    }
+  },
+  onTrackedHwndsChanged: (hwnds) => {
+    hostCtx?.get('osBridge')?.setExternalEdgeDrawerHwnds(hwnds)
+  },
+  onIndicatorsChanged: (byDisplay) => {
+    const edgeDock = hostCtx?.get('edgeDock')
+    for (const displayId of shellBundles.keys()) {
+      edgeDock?.setExternalOccupiedSpans(
+        displayId,
+        (byDisplay[displayId] ?? []).map((d) => d.spanDip)
+      )
+    }
+    hostCtx?.get('gateway')?.broadcast('shell:external-edge-drawers', { byDisplay })
+  },
+})
 
 const topbarFullscreenController = new TopbarFullscreenController({
   isEnabled: () => !isSmokeTest && !panicActive && process.platform === 'win32',
@@ -247,6 +332,12 @@ let prevFocusBeforeExplorer:
   | { kind: 'desktop'; displayId: string }
   | null = null
 let tray: Tray | null = null
+let trayPopupWindow: BrowserWindow | null = null
+let trayPopupOpen = false
+let trayPopupOpenedAt = 0
+let trayPopupHiddenAt = 0
+let trayPopupLastItems: SystemTrayItem[] = []
+let cachedOwnTrayIconDataUrl: string | undefined
 let hostCtx: Context | null = null
 let watchdogTimer: NodeJS.Timeout | null = null
 let topbarSyncTimer: NodeJS.Timeout | null = null
@@ -485,6 +576,13 @@ function syncShellPluginFlags(): void {
         scheduleDisplayReconcile('monitors-config')
       }
 
+      const prevWindowRulesKey = JSON.stringify(currentWindowRules)
+      const nextWindowRules = normalizeWindowRules(merged.windowRules)
+      if (JSON.stringify(nextWindowRules) !== prevWindowRulesKey) {
+        currentWindowRules = nextWindowRules
+        externalEdgeDrawerController.sync()
+      }
+
       const nextStatusbarEnabled = isShellPluginEnabled('plugin-statusbar')
       if (prevStatusbarEnabled !== nextStatusbarEnabled) {
         if (!nextStatusbarEnabled) {
@@ -494,6 +592,8 @@ function syncShellPluginFlags(): void {
             bundle.topbarWindow?.hide()
           }
           topbarFullscreenController.syncPoll()
+          externalEdgeDrawerController.sync()
+          externalEdgeDrawerController.syncPoll()
         } else if (!isSmokeTest && !panicActive) {
           for (const bundle of shellBundles.values()) {
             if (
@@ -507,6 +607,8 @@ function syncShellPluginFlags(): void {
           }
           topbarFullscreenController.sync()
           topbarFullscreenController.syncPoll()
+          externalEdgeDrawerController.sync()
+          externalEdgeDrawerController.syncPoll()
         }
         scheduleDisplayReconcile('statusbar-plugin-toggle')
       }
@@ -525,7 +627,8 @@ function loadWindowUrl(
     | 'agent-settings'
     | 'explorer'
     | 'edge-dock'
-    | 'parked-window',
+    | 'parked-window'
+    | 'tray-popup',
   params?: Record<string, string>
 ): void {
   const search = params && Object.keys(params).length > 0 ? `?${new URLSearchParams(params).toString()}` : ''
@@ -552,6 +655,7 @@ function getAllWindows(): BrowserWindow[] {
   }
   if (explorerWindow && !explorerWindow.isDestroyed()) out.push(explorerWindow)
   if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) out.push(agentSettingsWindow)
+  if (trayPopupWindow && !trayPopupWindow.isDestroyed()) out.push(trayPopupWindow)
   for (const dockWin of hostCtx?.get('edgeDock')?.getWindows() ?? []) {
     if (!dockWin.isDestroyed()) out.push(dockWin)
   }
@@ -598,6 +702,7 @@ function clearWindowGuardTimers(): void {
     displayReconcileTimer = null
   }
   topbarFullscreenController.stop()
+  externalEdgeDrawerController.stop()
 }
 
 function syncDisplayRegistry(osb?: OSBridgeService): DisplayMetrics[] {
@@ -760,6 +865,7 @@ function syncDesktopActivationPolicy(
     desktopLayerMode === 'bottom-lock' &&
     !bundle.desktopCanvasInteractive &&
     Boolean(ds?.active && ds.phase === 'deck')
+  bundle.desktopNoActivate = shouldNoActivate
   osb.setWindowNoActivate(win, shouldNoActivate)
 }
 
@@ -818,12 +924,29 @@ function createDesktopWindow(display: DisplayMetrics, bundle: DisplayShellBundle
   win.setBounds({ x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h })
 
   if (process.platform === 'win32' && typeof win.hookWindowMessage === 'function') {
+    let cachedDesktopHwnd: bigint | undefined
     try {
       win.hookWindowMessage(WM_WINDOWPOSCHANGING, (_wParam, lParam) => {
         if (isSmokeTest || panicActive || win.isDestroyed()) return
         if (shellBundles.get(bundle.displayId) !== bundle) return
         if (desktopLayerMode !== 'bottom-lock') return
-        hostCtx?.get('osBridge')?.clampWindowPosToBottom(lParam)
+        const osb = hostCtx?.get('osBridge')
+        if (!osb) return
+        if (cachedDesktopHwnd === undefined) {
+          const hwndStr = osb.getWindowHandleString(win)
+          if (hwndStr) {
+            try {
+              const parsed = BigInt(hwndStr)
+              if (parsed !== 0n) cachedDesktopHwnd = parsed
+            } catch {
+              // 忽略非法句柄
+            }
+          }
+        }
+        osb.clampWindowPosToBottom(lParam, {
+          preventActivate: bundle.desktopNoActivate,
+          ...(cachedDesktopHwnd !== undefined ? { hwnd: cachedDesktopHwnd } : {}),
+        })
       })
     } catch {
       // 忽略旧环境/模拟对象上的消息钩子失败
@@ -987,6 +1110,8 @@ function createTopbarWindow(
             syncTopbarAppBar(bundle, isFirstTakeover && !willApplyStartupLayout)
             topbarFullscreenController.sync()
             topbarFullscreenController.syncPoll()
+            externalEdgeDrawerController.sync()
+            externalEdgeDrawerController.syncPoll()
             scheduleEnforceTopbar(bundle, 250)
             schedulePinDesktopBottom(bundle, 250)
             if (willApplyStartupLayout && wm) {
@@ -1000,6 +1125,8 @@ function createTopbarWindow(
           syncTopbarAppBar(bundle, false)
           topbarFullscreenController.sync()
           topbarFullscreenController.syncPoll()
+          externalEdgeDrawerController.sync()
+          externalEdgeDrawerController.syncPoll()
           scheduleEnforceTopbar(bundle, 250)
         }, 40)
       }
@@ -1022,6 +1149,8 @@ function createTopbarWindow(
     }
     hostCtx?.get('osBridge')?.unregisterTopAppBar(bundle.displayId)
     topbarFullscreenController.syncPoll()
+    externalEdgeDrawerController.sync()
+    externalEdgeDrawerController.syncPoll()
   })
   loadWindowUrl(win, 'topbar', { displayId: display.id, topbarMode })
   return win
@@ -1242,6 +1371,9 @@ function setOverlayInteractive(
     clearBundleOverlayHideTimer(bundle)
     win.setIgnoreMouseEvents(false)
     if (!isSmokeTest) {
+      if (process.platform === 'win32') {
+        hostCtx?.get('osBridge')?.raiseWindowTopmost(win)
+      }
       if (shouldFocus) {
         win.show()
         win.focus()
@@ -1499,6 +1631,7 @@ function focusDesktopShellWindow(displayId: string, tier2PluginId?: string): boo
   for (const bundle of shellBundles.values()) {
     if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
       if (bundle === focusBundle) {
+        bundle.desktopNoActivate = false
         hostCtx?.get('osBridge')?.setWindowNoActivate(bundle.desktopWindow, false)
         bundle.desktopWindow.show()
         bundle.desktopWindow.focus()
@@ -2067,9 +2200,20 @@ function syncAgentHomeForDeckState(
   }
 
   deckState.windowOriginX = peekDip.x - waDip.x
-  win.setBounds({ x: peekDip.x, y: peekDip.y, width: peekDip.w, height: peekDip.h })
+  const wasPeekAndVisible = bundle.agentHomeBoundsMode === 'peek' && win.isVisible()
+  const curBounds = win.getBounds()
+  if (
+    curBounds.x !== peekDip.x ||
+    curBounds.y !== peekDip.y ||
+    curBounds.width !== peekDip.w ||
+    curBounds.height !== peekDip.h
+  ) {
+    win.setBounds({ x: peekDip.x, y: peekDip.y, width: peekDip.w, height: peekDip.h })
+  }
   bundle.agentHomeBoundsMode = 'peek'
-  win.showInactive()
+  if (!wasPeekAndVisible) {
+    win.showInactive()
+  }
 }
 
 function hasAnyDeckDisplay(): boolean {
@@ -2643,6 +2787,7 @@ function createShellForDisplay(display: DisplayMetrics): DisplayShellBundle {
     enforceTopbarTimer: null,
     topbarSuppressedByFullscreen: false,
     desktopCanvasInteractive: false,
+    desktopNoActivate: false,
   }
   shellBundles.set(display.id, bundle)
   bundle.desktopWindow = createDesktopWindow(display, bundle)
@@ -2814,6 +2959,8 @@ function reconcileDisplays(reason: string): void {
   dockActivityTracker.reconcileDisplays()
   topbarFullscreenController.syncPoll()
   topbarFullscreenController.sync()
+  externalEdgeDrawerController.syncPoll()
+  externalEdgeDrawerController.sync()
   if (!panicActive && !isSmokeTest && taskbarMode === 'immersive' && shellTaskbarTakeoverApplied) {
     osb?.rehideTaskbarsIfImmersive()
   }
@@ -2938,6 +3085,177 @@ async function applyAppearanceTheme(
     hostCtx?.get('sandboxHost')?.broadcastThemeToTier2(currentTheme)
     hostCtx?.get('gateway')?.broadcast('theme:changed', currentTheme)
   }
+}
+
+function getOwnTrayIconDataUrl(): string | undefined {
+  if (cachedOwnTrayIconDataUrl !== undefined) return cachedOwnTrayIconDataUrl
+  try {
+    if (fs.existsSync(trayIconPath)) {
+      const buf = fs.readFileSync(trayIconPath)
+      if (buf.length > 0) {
+        cachedOwnTrayIconDataUrl = `data:image/png;base64,${buf.toString('base64')}`
+        return cachedOwnTrayIconDataUrl
+      }
+    }
+  } catch {
+    // 忽略读取托盘图标失败
+  }
+  return undefined
+}
+
+function ensureTrayPopupWindow(): BrowserWindow | null {
+  if (isSmokeTest || isLivenessTest || panicActive) return null
+  if (trayPopupWindow && !trayPopupWindow.isDestroyed()) return trayPopupWindow
+  const win = new BrowserWindow({
+    width: 560,
+    height: 54,
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    autoHideMenuBar: true,
+    skipTaskbar: true,
+    resizable: false,
+    movable: false,
+    focusable: true,
+    show: false,
+    hasShadow: false,
+    title: 'superagent TrayPopup',
+    webPreferences: {
+      preload: shellPreloadPath,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  })
+  win.setMenu(null)
+  win.setMenuBarVisibility(false)
+  win.setAlwaysOnTop(true, 'pop-up-menu')
+  attachExternalLinkHandlers(win)
+  win.on('blur', () => {
+    if (trayPopupOpen && Date.now() - trayPopupOpenedAt > 150) {
+      closeTrayPopup()
+    }
+  })
+  win.webContents.on('before-input-event', (_event, input) => {
+    if (
+      input.type === 'keyDown' &&
+      input.key === 'Escape' &&
+      !input.control &&
+      !input.alt &&
+      !input.meta
+    ) {
+      closeTrayPopup()
+    }
+  })
+  win.webContents.on('did-finish-load', () => {
+    if (trayPopupWindow === win && !win.isDestroyed()) {
+      sendToWindow(win, 'tray-popup:state', {
+        open: trayPopupOpen,
+        items: trayPopupLastItems,
+      })
+    }
+  })
+  win.on('closed', () => {
+    if (trayPopupWindow === win) {
+      trayPopupWindow = null
+      trayPopupOpen = false
+    }
+  })
+  trayPopupWindow = win
+  loadWindowUrl(win, 'tray-popup')
+  return win
+}
+
+function closeTrayPopup(): void {
+  if (!trayPopupOpen && (!trayPopupWindow || trayPopupWindow.isDestroyed() || !trayPopupWindow.isVisible())) {
+    return
+  }
+  trayPopupOpen = false
+  trayPopupHiddenAt = Date.now()
+  const win = trayPopupWindow
+  if (win && !win.isDestroyed()) {
+    if (win.isFocused()) win.blur()
+    win.hide()
+    sendToWindow(win, 'tray-popup:state', {
+      open: false,
+      items: trayPopupLastItems,
+    })
+  }
+}
+
+function destroyTrayPopupWindow(): void {
+  trayPopupOpen = false
+  const win = trayPopupWindow
+  trayPopupWindow = null
+  if (win && !win.isDestroyed()) {
+    win.destroy()
+  }
+}
+
+async function toggleTrayPopup(opts?: {
+  anchor?: 'dock' | 'corner'
+  openOnly?: boolean
+}): Promise<{ ok: boolean; open: boolean }> {
+  if (panicActive || isSmokeTest || isLivenessTest) {
+    return { ok: false, open: false }
+  }
+  if (trayPopupOpen) {
+    if (opts?.openOnly) {
+      return { ok: true, open: true }
+    }
+    closeTrayPopup()
+    return { ok: true, open: false }
+  }
+  if (!opts?.openOnly && Date.now() - trayPopupHiddenAt < 280) {
+    return { ok: true, open: false }
+  }
+
+  const osb = hostCtx?.get('osBridge')
+  let items = trayPopupLastItems
+  if (osb) {
+    const res = await osb.listSystemTrayItems({
+      ownTrayIconDataUrl: getOwnTrayIconDataUrl(),
+    })
+    if (res.ok) {
+      items = res.items
+      trayPopupLastItems = items
+    }
+  }
+  if (panicActive) return { ok: false, open: false }
+
+  const win = ensureTrayPopupWindow()
+  if (!win || win.isDestroyed()) return { ok: false, open: false }
+
+  const pt = screen.getCursorScreenPoint()
+  const targetDisplay = screen.getDisplayNearestPoint(pt) ?? screen.getPrimaryDisplay()
+  const b = targetDisplay.bounds
+  const wa = targetDisplay.workArea
+  const { w, h } = computeTrayPopupDimensions(items, b.width)
+  let x = b.x + b.width - w - 6
+  let y = b.y + b.height - h - 6
+  if ((opts?.anchor ?? 'dock') === 'dock') {
+    x = Math.max(b.x + 8, Math.min(b.x + b.width - w - 8, Math.round(pt.x - w / 2)))
+    y = Math.max(
+      wa.y + 8,
+      Math.min(b.y + b.height - h - 8, Math.min(b.y + b.height - h - 68, Math.round(pt.y - h - 14)))
+    )
+  }
+
+  win.setBounds({ x, y, width: w, height: h })
+  win.setAlwaysOnTop(true, 'pop-up-menu')
+  trayPopupOpen = true
+  trayPopupOpenedAt = Date.now()
+  sendToWindow(win, 'tray-popup:state', { open: true, items })
+  win.show()
+  win.focus()
+  if (!win.webContents.isDestroyed()) {
+    win.webContents.focus()
+  }
+  return { ok: true, open: true }
 }
 
 function destroyAgentSettingsWindow(): void {
@@ -3136,8 +3454,10 @@ function activatePanicHatch(): void {
     parkedWindowManager.suspendForPanic()
     destroyExplorerWindowNow()
     destroyAgentSettingsWindow()
+    destroyTrayPopupWindow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
+        bundle.desktopNoActivate = false
         osb?.setWindowNoActivate(bundle.desktopWindow, false)
         osb?.detachFromDesktop(bundle.desktopWindow)
         bundle.desktopWindow.hide()
@@ -3191,6 +3511,7 @@ function performFullShutdownCleanup(): void {
     osb?.unregisterAllTopAppBars()
     destroyExplorerWindowNow()
     destroyAgentSettingsWindow()
+    destroyTrayPopupWindow()
     for (const bundle of shellBundles.values()) {
       if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
         osb?.detachFromDesktop(bundle.desktopWindow)
@@ -3201,6 +3522,7 @@ function performFullShutdownCleanup(): void {
     hostCtx?.get('osBridge')?.stopAltTabHook()
     hostCtx?.get('notifications')?.dispose()
     hostCtx?.get('edgeDock')?.dispose()
+    externalEdgeDrawerController.stop()
     dockActivityTracker.dispose()
     parkedWindowManager.dispose()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
@@ -3228,6 +3550,7 @@ function handleShowSuperagentDesktop(
   chatToggleController.clearReturnTarget()
   wm?.deckBlurParkedFocus(false)
   hostCtx?.get('switcher')?.cancel({ restoreFocus: false })
+  closeTrayPopup()
   toggleOverlayView(null, undefined, { restoreFocus: false })
   hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: false })
   if (explorerWindow && !explorerWindow.isDestroyed()) {
@@ -3369,6 +3692,8 @@ function exitPanicMode(): void {
         }
         topbarFullscreenController.sync()
         topbarFullscreenController.syncPoll()
+        externalEdgeDrawerController.sync()
+        externalEdgeDrawerController.syncPoll()
         void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
           const wm = hostCtx?.get('wm')
           if (panicActive || !wm) return
@@ -3726,6 +4051,14 @@ function createHostDeps(): HostRuntimeDeps {
       if (bundle) pinDesktopBottom(bundle)
     },
     refreshTrayMenu,
+    toggleTrayPopup,
+    closeTrayPopup,
+    getOwnTrayIconDataUrl,
+    popUpOwnTrayMenu: () => {
+      if (!tray) return false
+      tray.popUpContextMenu()
+      return true
+    },
     registerExplorerPreviewFile,
   }
 }
@@ -3808,6 +4141,7 @@ async function bootHostKernel(): Promise<Context> {
     shellPluginEnabled[id] = Boolean(entry.enabled)
   }
   monitorsConfig = normalizeMonitorsConfig(mergedInit.monitors)
+  currentWindowRules = normalizeWindowRules(mergedInit.windowRules)
   ctx.on('config:patch-changed', () => {
     syncShellPluginFlags()
   })
@@ -3991,6 +4325,49 @@ async function bootHostKernel(): Promise<Context> {
     targetPluginId: activeOverlayContext?.targetPluginId,
     displayId: activeOverlayDisplayId,
   }))
+  gateway.expose('shell.getExternalEdgeDrawers', (displayId?: string) =>
+    externalEdgeDrawerController.getIndicators(displayId)
+  )
+  gateway.expose(
+    'shell.toggleTrayPopup',
+    (opts?: { anchor?: 'dock' | 'corner'; openOnly?: boolean }) => toggleTrayPopup(opts)
+  )
+  gateway.expose('shell.closeTrayPopup', () => {
+    closeTrayPopup()
+    return true
+  })
+  gateway.expose('shell.getTrayPopupState', () => ({
+    open: trayPopupOpen,
+    items: trayPopupLastItems,
+  }))
+  gateway.expose('shell.refreshTrayPopup', async () => {
+    const osb = hostCtx?.get('osBridge')
+    if (!osb) {
+      return { ok: false, supported: process.platform === 'win32', items: trayPopupLastItems }
+    }
+    const res = await osb.listSystemTrayItems({
+      ownTrayIconDataUrl: getOwnTrayIconDataUrl(),
+    })
+    if (res.ok) {
+      trayPopupLastItems = res.items
+      const win = trayPopupWindow
+      if (trayPopupOpen && win && !win.isDestroyed()) {
+        const curBounds = win.getBounds()
+        const center = {
+          x: Math.round(curBounds.x + curBounds.width / 2),
+          y: Math.round(curBounds.y + curBounds.height),
+        }
+        const targetDisplay = screen.getDisplayNearestPoint(center) ?? screen.getPrimaryDisplay()
+        const b = targetDisplay.bounds
+        const { w, h } = computeTrayPopupDimensions(trayPopupLastItems, b.width)
+        const x = Math.max(b.x + 8, Math.min(b.x + b.width - w - 8, Math.round(center.x - w / 2)))
+        const y = Math.max(b.y + 8, Math.min(b.y + b.height - h - 8, curBounds.y + curBounds.height - h))
+        win.setBounds({ x, y, width: w, height: h })
+        sendToWindow(win, 'tray-popup:state', { open: true, items: trayPopupLastItems })
+      }
+    }
+    return res
+  })
   gateway.expose('shell.setOverlayPanelRect', (displayId: string | undefined, rect: SimpleRect) =>
     setOverlayPanelRect(displayId, rect)
   )
@@ -4132,6 +4509,10 @@ async function bootHostKernel(): Promise<Context> {
           }
         } else if (ev.type === 'win-d') {
           handleShowSuperagentDesktop()
+        } else if (ev.type === 'tray-corner-hover') {
+          if (!activeOverlayView) {
+            void toggleTrayPopup({ anchor: 'corner', openOnly: true })
+          }
         } else if (ev.type === 'win-e') {
           toggleExplorerDeck()
         } else if (ev.type === 'win-s') {
@@ -4252,6 +4633,7 @@ async function bootHostKernel(): Promise<Context> {
             ev.type === 'win-drag-end'
           ) {
             topbarFullscreenController.sync()
+            externalEdgeDrawerController.sync()
             ctx.get('edgeDock')?.syncFullscreenSuppression()
           }
         }

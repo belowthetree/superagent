@@ -7,6 +7,9 @@ export interface WindowRuleMatch {
   titleIncludes?: string | string[]
 }
 
+export type WindowRuleEdgeDrawer = boolean | 'auto' | 'top' | 'side'
+export type WindowRuleEdgeDrawerMode = 'below-topbar' | 'pass-through'
+
 export interface WindowRule {
   id: string
   enabled?: boolean
@@ -26,6 +29,10 @@ export interface WindowRule {
   leaderTitleHint?: string | string[]
   /** 辅助附属子窗/预览窗判定的标题特征子串（不区分大小写，如 "Preview [NetMode:"、"Standalone Game"） */
   followerTitleHint?: string | string[]
+  /** 外部贴边自动隐藏抽屉识别策略：false 禁用、'auto' 顶边+侧边、'top' 仅顶边、'side' 仅侧边 */
+  edgeDrawer?: WindowRuleEdgeDrawer
+  /** 外部顶边抽屉与 TopBar 的叠放策略：'below-topbar' 收起态压至顶栏后方、'pass-through' 仅追踪不改 Z 序 */
+  edgeDrawerMode?: WindowRuleEdgeDrawerMode
 }
 
 const UNREAL_LEADER_HINTS = ['- Unreal Editor', 'Unreal Editor']
@@ -98,6 +105,20 @@ export const DEFAULT_WINDOW_RULES: readonly WindowRule[] = [
     foregroundSettleMs: 50,
     leaderTitleHint: ['DaVinci Resolve'],
   },
+  {
+    id: 'builtin.qq-drawer',
+    enabled: true,
+    match: { process: ['qq', 'tim'], windowClass: ['TXGuiFoundation'] },
+    edgeDrawer: 'auto',
+    edgeDrawerMode: 'below-topbar',
+  },
+  {
+    id: 'builtin.dingtalk-drawer',
+    enabled: true,
+    match: { process: ['dingtalk'] },
+    edgeDrawer: 'auto',
+    edgeDrawerMode: 'below-topbar',
+  },
 ]
 
 function toStringList(input: unknown, trimValues = true): string[] {
@@ -163,6 +184,17 @@ function sanitizeSingleRule(raw: unknown): WindowRule | null {
       : undefined
   const leaderHints = toStringList(r.leaderTitleHint, false)
   const followerHints = toStringList(r.followerTitleHint, false)
+  const edgeDrawer: WindowRuleEdgeDrawer | undefined =
+    typeof r.edgeDrawer === 'boolean' ||
+    r.edgeDrawer === 'auto' ||
+    r.edgeDrawer === 'top' ||
+    r.edgeDrawer === 'side'
+      ? r.edgeDrawer
+      : undefined
+  const edgeDrawerMode: WindowRuleEdgeDrawerMode | undefined =
+    r.edgeDrawerMode === 'below-topbar' || r.edgeDrawerMode === 'pass-through'
+      ? r.edgeDrawerMode
+      : undefined
   const hasMatch = procList.length > 0 || classList.length > 0 || titleList.length > 0
   const hasAnyOverrideField =
     typeof r.enabled === 'boolean' ||
@@ -170,7 +202,9 @@ function sanitizeSingleRule(raw: unknown): WindowRule | null {
     typeof r.suppressHomeFocusSteal === 'boolean' ||
     foregroundSettleMs !== undefined ||
     leaderHints.length > 0 ||
-    followerHints.length > 0
+    followerHints.length > 0 ||
+    edgeDrawer !== undefined ||
+    edgeDrawerMode !== undefined
   if (!hasMatch && !hasAnyOverrideField) {
     return null
   }
@@ -189,6 +223,8 @@ function sanitizeSingleRule(raw: unknown): WindowRule | null {
     ...(foregroundSettleMs !== undefined ? { foregroundSettleMs } : {}),
     ...(leaderHints.length > 0 ? { leaderTitleHint: leaderHints } : {}),
     ...(followerHints.length > 0 ? { followerTitleHint: followerHints } : {}),
+    ...(edgeDrawer !== undefined ? { edgeDrawer } : {}),
+    ...(edgeDrawerMode !== undefined ? { edgeDrawerMode } : {}),
   }
 }
 

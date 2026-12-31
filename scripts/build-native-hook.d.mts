@@ -63,6 +63,8 @@ export declare function buildNativeBinaries(
     outDir?: string
     keyHookSrc?: string
     launcherSrc?: string
+    shellContextSrc?: string
+    trayBridgeSrc?: string
     appIconPath?: string | null
     toolchain?: NativeToolchain
   }
@@ -70,4 +72,6 @@ export declare function buildNativeBinaries(
   compiler: 'gcc' | 'msvc' | 'none' | 'skipped'
   builtKeyHook: boolean
   builtLauncher: boolean
+  builtShellContext?: boolean
+  builtTrayBridge?: boolean
 }>

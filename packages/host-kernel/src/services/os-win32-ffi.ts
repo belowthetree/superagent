@@ -11,6 +11,7 @@ export interface Win32Bindings {
   EnumWindowsProto: any
   SetParent: any
   SetWindowPos: any
+  SetWindowRgn?: any
   BeginDeferWindowPos: any
   DeferWindowPos: any
   EndDeferWindowPos: any
@@ -75,6 +76,7 @@ export interface Win32Bindings {
   monitorInfoExSize: number
   windowPlacementSize: number
   windowPosSize?: number
+  windowPosHwndOffset?: number
   windowPosInsertAfterOffset?: number
   windowPosFlagsOffset?: number
   EnumDisplayMonitors: any
@@ -117,6 +119,8 @@ export const WS_EX_TOOLWINDOW = 0x00000080
 export const WS_EX_LAYERED = 0x00080000
 export const WS_EX_APPWINDOW = 0x00040000
 export const WS_EX_NOACTIVATE = 0x08000000
+export const GW_HWNDNEXT = 2
+export const GW_HWNDPREV = 3
 export const GW_OWNER = 4
 export const GA_ROOTOWNER = 3
 export const ASFW_ANY = 0xffffffff
@@ -182,6 +186,7 @@ export const IGNORED_WINDOW_TITLES = new Set([
   'superagent Explorer',
   'superagent EdgeDock',
   'superagent Parked',
+  'superagent TrayPopup',
   'superagent Recovery',
 ])
 
@@ -574,6 +579,13 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
           }
         }
       })(),
+      SetWindowRgn: (() => {
+        try {
+          return user32.func('int __stdcall SetWindowRgn(uintptr_t hWnd, uintptr_t hRgn, bool bRedraw)')
+        } catch {
+          return null
+        }
+      })(),
       GetWindow: user32.func('uintptr_t __stdcall GetWindow(uintptr_t hWnd, uint32 uCmd)'),
       GetAncestor: user32.func('uintptr_t __stdcall GetAncestor(uintptr_t hWnd, uint32 gaFlags)'),
       GetLastActivePopup: user32.func('uintptr_t __stdcall GetLastActivePopup(uintptr_t hWnd)'),
@@ -713,6 +725,7 @@ export function loadCachedWin32Bindings(): Win32Bindings | null {
       monitorInfoExSize: koffi.sizeof(MONITORINFOEXW),
       windowPlacementSize: koffi.sizeof(WINDOWPLACEMENT),
       windowPosSize: koffi.sizeof(WINDOWPOS),
+      windowPosHwndOffset: koffi.offsetof(WINDOWPOS, 'hwnd'),
       windowPosInsertAfterOffset: koffi.offsetof(WINDOWPOS, 'hwndInsertAfter'),
       windowPosFlagsOffset: koffi.offsetof(WINDOWPOS, 'flags'),
       EnumDisplayMonitors: user32.func(

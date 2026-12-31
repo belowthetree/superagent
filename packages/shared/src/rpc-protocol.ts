@@ -16,7 +16,47 @@ import type {
   TriggerProgressSnapshot,
 } from './router'
 
-export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'agent-settings' | 'explorer' | 'edge-dock' | 'parked-window'
+export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'agent-settings' | 'explorer' | 'edge-dock' | 'parked-window' | 'tray-popup'
+
+export type SystemTrayItemSource = 'pinned' | 'overflow' | 'system'
+export type SystemTrayItemKind = 'app' | 'system'
+export type SystemTraySystemKind =
+  | 'ime-mode'
+  | 'ime-layout'
+  | 'network'
+  | 'volume'
+  | 'notifications'
+  | 'battery'
+  | 'other'
+
+export interface SystemTrayItem {
+  id: string
+  source: SystemTrayItemSource
+  index: number
+  kind: SystemTrayItemKind
+  systemKind?: SystemTraySystemKind
+  name: string
+  shortLabel: string
+  glyph?: string
+  iconDataUrl?: string
+  isSelf?: boolean
+}
+
+export interface SystemTrayListResult {
+  ok: boolean
+  supported: boolean
+  items: SystemTrayItem[]
+  error?: string
+}
+
+export interface SystemTrayActionRequest {
+  source: SystemTrayItemSource
+  index: number
+  name: string
+  isSelf?: boolean
+  screenX?: number
+  screenY?: number
+}
 
 export interface RpcRequest {
   id: string

@@ -15,6 +15,7 @@ import {
 import type {
   AgentStatusSummary,
   DesktopAttachStatus,
+  ExternalEdgeDrawerIndicator,
   LlmProviderConfig,
   NotificationLevel,
   ThemePresetId,
@@ -57,6 +58,8 @@ export interface StatusBarPluginProps {
   notificationPersistentCount?: number
   notificationHighestLevel?: NotificationLevel
   onToggleNotifications?: () => void
+  /** 停靠在当前显示器顶边的外部自动隐藏抽屉指示条数据（如 QQ/TIM/钉钉）。 */
+  externalDrawers?: ExternalEdgeDrawerIndicator[]
 }
 
 /**
@@ -84,6 +87,7 @@ export const StatusBarPlugin: React.FC<StatusBarPluginProps> = ({
   notificationPersistentCount = 0,
   notificationHighestLevel = 'info',
   onToggleNotifications,
+  externalDrawers,
 }) => {
   const { l, locale } = useI18n()
   const [clock, setClock] = useState(() => new Date())
@@ -142,6 +146,41 @@ const brand = (
   </>
 )
 
+  const drawerIndicators =
+    externalDrawers && externalDrawers.length > 0
+      ? externalDrawers
+          .filter((d) => d.edge === 'top' && d.spanDip.w > 0)
+          .map((d) => {
+            const drawerName = d.title || d.processName || l('外部抽屉', 'External Drawer')
+            return (
+              <span
+                key={d.hwnd}
+                data-external-drawer-hwnd={d.hwnd}
+                data-external-drawer-state={d.state}
+                className="absolute bottom-0 rounded-full"
+                style={{
+                  left: `${d.spanDip.x}px`,
+                  width: `${Math.max(24, d.spanDip.w)}px`,
+                  height: '2px',
+                  background: 'var(--desk-accent)',
+                  opacity: d.state === 'retracted' ? 0.65 : 0.35,
+                  pointerEvents: 'none',
+                  transition:
+                    'left var(--desk-duration-fast) var(--desk-ease-out), width var(--desk-duration-fast) var(--desk-ease-out), opacity var(--desk-duration-fast) var(--desk-ease-out)',
+                }}
+                title={l(
+                  '已停靠顶边抽屉：{name}（悬停顶栏下沿展开）',
+                  'Docked top-edge drawer: {name} (hover below top bar to expand)',
+                  { name: drawerName }
+                )}
+                aria-label={l('已停靠顶边抽屉：{name}', 'Docked top-edge drawer: {name}', {
+                  name: drawerName,
+                })}
+              />
+            )
+          })
+      : null
+
   if (variant === 'minimal') {
     return (
       <header
@@ -184,6 +223,7 @@ const brand = (
         <div className="flex items-center gap-1 text-[13px] shrink-0 whitespace-nowrap">
           <span className="pl-1.5 ml-0.5 font-medium tabular-nums">{timeStr}</span>
         </div>
+        {drawerIndicators}
       </header>
     )
   }
@@ -355,6 +395,7 @@ const brand = (
           </button>
         )}
       </div>
+      {drawerIndicators}
     </header>
   )
 }

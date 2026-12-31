@@ -11,6 +11,7 @@ const rootDir = path.resolve(__dirname, '..')
 const defaultKeyHookSrc = path.join(rootDir, 'packages', 'host-kernel', 'native', 'key-hook.c')
 const defaultLauncherSrc = path.join(rootDir, 'packages', 'host-kernel', 'native', 'win-launcher.c')
 const defaultShellContextSrc = path.join(rootDir, 'packages', 'host-kernel', 'native', 'shell-context.c')
+const defaultTrayBridgeSrc = path.join(rootDir, 'packages', 'host-kernel', 'native', 'tray-bridge.c')
 const defaultOutDir = path.join(rootDir, 'out', 'native')
 const defaultIconPath = path.join(rootDir, 'assets', 'chuan-oracle.ico')
 
@@ -316,6 +317,7 @@ async function compileKeyHookWithGcc(toolchain, { srcPath, outExe }) {
       '-lshell32',
       '-lole32',
       '-loleaut32',
+      '-lgdi32',
     ],
     { env: toolchain.env, windowsHide: true }
   )
@@ -394,6 +396,7 @@ async function compileKeyHookWithMsvc(toolchain, { srcPath, outExe, outDir }) {
         'shell32.lib',
         'ole32.lib',
         'oleaut32.lib',
+        'gdi32.lib',
         '/link',
         '/SUBSYSTEM:CONSOLE',
       ],
@@ -483,6 +486,7 @@ async function compileShellContextWithGcc(toolchain, { shellContextSrc, shellCon
       '-lshell32',
       '-lole32',
       '-loleaut32',
+      '-lgdi32',
     ],
     { env: toolchain.env, windowsHide: true }
   )
@@ -510,6 +514,63 @@ async function compileShellContextWithMsvc(toolchain, { shellContextSrc, shellCo
         'shell32.lib',
         'ole32.lib',
         'oleaut32.lib',
+        'gdi32.lib',
+        '/link',
+        '/SUBSYSTEM:WINDOWS',
+      ],
+      { env: toolchain.env, cwd: outDir, windowsHide: true }
+    )
+  } finally {
+    await fs.rm(objPath, { force: true })
+  }
+}
+
+async function compileTrayBridgeWithGcc(toolchain, { trayBridgeSrc, trayBridgeExe }) {
+  await execFileAsync(
+    toolchain.gccPath,
+    [
+      '-O2',
+      '-Wall',
+      '-mwindows',
+      '-municode',
+      '-static-libgcc',
+      '-o',
+      trayBridgeExe,
+      trayBridgeSrc,
+      '-luser32',
+      '-lkernel32',
+      '-lshell32',
+      '-ladvapi32',
+      '-lole32',
+      '-loleaut32',
+    ],
+    { env: toolchain.env, windowsHide: true }
+  )
+}
+
+async function compileTrayBridgeWithMsvc(toolchain, { trayBridgeSrc, trayBridgeExe, outDir }) {
+  const objPath = path.join(outDir, 'tray-bridge.obj')
+  try {
+    await execFileAsync(
+      toolchain.clPath,
+      [
+        '/nologo',
+        '/O2',
+        '/W3',
+        '/utf-8',
+        '/MT',
+        '/DUNICODE',
+        '/D_UNICODE',
+        '/D_CRT_SECURE_NO_WARNINGS',
+        `/Fo${objPath}`,
+        `/Fe${trayBridgeExe}`,
+        trayBridgeSrc,
+        'user32.lib',
+        'kernel32.lib',
+        'shell32.lib',
+        'advapi32.lib',
+        'ole32.lib',
+        'oleaut32.lib',
         '/link',
         '/SUBSYSTEM:WINDOWS',
       ],
@@ -531,10 +592,12 @@ export async function buildNativeBinaries(options = {}) {
   const srcPath = options.keyHookSrc ?? defaultKeyHookSrc
   const launcherSrc = options.launcherSrc ?? defaultLauncherSrc
   const shellContextSrc = options.shellContextSrc ?? defaultShellContextSrc
+  const trayBridgeSrc = options.trayBridgeSrc ?? defaultTrayBridgeSrc
   const appIconPath = options.appIconPath !== undefined ? options.appIconPath : defaultIconPath
   const outExe = path.join(outDir, 'sa-key-hook.exe')
   const launcherExe = path.join(outDir, 'sa-win-launcher.exe')
   const shellContextExe = path.join(outDir, 'sa-shell-context.exe')
+  const trayBridgeExe = path.join(outDir, 'sa-tray-bridge.exe')
 
   const toolchain = options.toolchain ?? resolveNativeCompiler(options)
   if (toolchain.kind === 'none') {
@@ -550,6 +613,7 @@ export async function buildNativeBinaries(options = {}) {
   let builtKeyHook = false
   let builtLauncher = false
   let builtShellContext = false
+  let builtTrayBridge = false
 
   try {
     if (toolchain.kind === 'gcc') {
@@ -596,7 +660,22 @@ export async function buildNativeBinaries(options = {}) {
     )
   }
 
-  return { compiler: toolchain.kind, builtKeyHook, builtLauncher, builtShellContext }
+  try {
+    if (toolchain.kind === 'gcc') {
+      await compileTrayBridgeWithGcc(toolchain, { trayBridgeSrc, trayBridgeExe })
+    } else {
+      await compileTrayBridgeWithMsvc(toolchain, { trayBridgeSrc, trayBridgeExe, outDir })
+    }
+    builtTrayBridge = true
+    console.log(`[tray-bridge] Built successfully (${toolchain.kind}):`, trayBridgeExe)
+  } catch (err) {
+    console.warn(
+      `[tray-bridge] Warning: failed to compile sa-tray-bridge.exe with ${toolchain.kind}:`,
+      err instanceof Error ? err.message : String(err)
+    )
+  }
+
+  return { compiler: toolchain.kind, builtKeyHook, builtLauncher, builtShellContext, builtTrayBridge }
 }
 
 async function main() {

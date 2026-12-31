@@ -20,6 +20,7 @@ packages/host-kernel/
 ├── native/
 │   ├── key-hook.c                # 独立高优先级低级键鼠 + WinEvent C 钩子进程（sa-key-hook.exe）
 │   ├── shell-context.c           # Windows 原生 Shell 剪贴板、属性与右键菜单辅助进程（sa-shell-context.exe）
+│   ├── tray-bridge.c             # Windows 11 系统托盘枚举与原生左/右键桥接进程（sa-tray-bridge.exe）
 │   └── win-launcher.c            # Windows 启动包装器（sa-win-launcher.exe）
 └── src/
     ├── index.ts                  # 包导出入口（types + 全部 19 个 services/* 模块）
@@ -46,6 +47,8 @@ packages/host-kernel/
         ├── chat-toggle-controller.ts # ChatToggleController：Win+S 切聊天与返回目标状态机
         ├── overlay-focus-controller.ts # OverlayFocusController：浮层开关前后跨表面焦点归还
         ├── edge-dock-manager.ts  # EdgeDockManagerService：顶部贴边自动隐藏槽位管理
+        ├── external-edge-drawer-controller.ts # ExternalEdgeDrawerController：外部贴边抽屉识别与顶置 Z 序协调
+        ├── system-tray-matcher.ts # matchAndNormalizeTrayItems：系统托盘图标匹配与归一化纯函数
         ├── notification-center.ts    # NotificationCenterService：路由通知中心与历史持久化
         └── explorer-preview.ts   # sa-preview:// 只读本地媒体预览注册表与 CSP
 ```
@@ -112,7 +115,9 @@ packages/host-kernel/
 
 | 文件 | 核心导出 | 职责说明 |
 | :--- | :--- | :--- |
-| `edge-dock-manager.ts` | `EdgeDockManagerService`（`ctx.edgeDock`） | 通用顶部贴边自动隐藏槽位管理器（兼容第三方 `edge-dock` 插件与内置槽位注册 `registerBuiltinSlot`），支持悬停防抖展开、动态高度、图钉锁定、输入聚焦防收起、全屏抑制与外点击收起。 |
+| `edge-dock-manager.ts` | `EdgeDockManagerService`（`ctx.edgeDock`） | 通用顶部贴边自动隐藏槽位管理器（兼容第三方 `edge-dock` 插件与内置槽位注册 `registerBuiltinSlot`），支持悬停防抖展开、外部顶边抽屉横向避让（`setExternalOccupiedSpans`）、动态高度、图钉锁定、输入聚焦防收起、全屏抑制与外点击收起。 |
+| `external-edge-drawer-controller.ts` | `ExternalEdgeDrawerController` | 外部贴边自动隐藏抽屉控制器：按物理像素识别顶边/侧边置顶抽屉、维持 `topbarWindow` 高于收起态抽屉、UIPI 抬升回退、防抢层退避冷却、多屏内边保护，并向顶栏与 `edgeDock` 推送局部 DIP 占用区间。 |
+| `system-tray-matcher.ts` | `matchAndNormalizeTrayItems` | 纯函数托盘图标匹配器：将 `sa-tray-bridge.exe list` 输出的 `pinned`/`overflow`/`system` UIA 节点与 `NotifyIconSettings` `IconSnapshot`、已知 GUID、运行进程列表做多轮打分匹配，输出可直接渲染的 `SystemTrayItem[]`。 |
 | `notification-center.ts` | `NotificationCenterService`（`ctx.notifications`） | 依托 `edgeDock` 注册 `builtin.router-notifications` 内置槽位；支持 `transient` 倒计时与 `persistent` 常驻、`dedupeKey` 原地更新、每分钟速率限制、最近 50 条历史及 `userdata/notifications.json` 原子持久化。 |
 | `explorer-preview.ts` | `createExplorerPreviewRegistry`、`EXPLORER_PREVIEW_CSP` | 为文件浏览器生成 16 字节随机令牌 `sa-preview://media/<token>`（LRU 上限 64），仅转发 `range`/`if-range` 头并强制严格 CSP 与 `nosniff`。 |
 
@@ -132,7 +137,7 @@ packages/host-kernel/
 - 独立于 Electron JS 线程运行，将低级键鼠钩子线程与 WinEvent/任务栏 IPC 线程物理隔离，避免 `explorer.exe` 卡顿触发 `LowLevelHooksTimeout`。
 - 接受可选 `argv[1]` 父进程 PID，父进程崩溃时自动退出并清理钩子与任务栏状态。
 - **stdout**：换行分隔 JSON 事件（`EV_READY`、`EV_ALT_TAB`、`EV_ALT_SHIFT_TAB`、`EV_ALT_RELEASE`、`EV_NAV_*`、`EV_WIN_FOREGROUND`、`EV_WIN_DRAG_*` 等）。
-- **stdin**：按行指令（`pause`/`resume`/`reset`、`wind-pause`/`wind-resume`、`tiling-pause`/`tiling-resume`、`winarrow-pause`/`winarrow-resume`、`overlay-arm`/`overlay-disarm`、`appbar-track`/`appbar-untrack`/`appbar-clear`、`taskbar-hide`/`taskbar-autohide`/`taskbar-restore`、`quit`）。
+- **stdin**：按行指令（`pause`/`resume`/`reset`、`wind-pause`/`wind-resume`、`tiling-pause`/`tiling-resume`、`winarrow-pause`/`winarrow-resume`、`overlay-arm`/`overlay-disarm`、`appbar-track`/`appbar-untrack`/`appbar-clear`、`taskbar-hide`/`taskbar-autohide`/`taskbar-restore`、`tray-overflow-toggle`、`quit`）。沉浸隐藏任务栏期间，`sa-key-hook.exe` 仅保留轻量右下角热区驻留检测并上报 `tray-corner-hover` 事件，不再裁剪 `Shell_TrayWnd`；自制扁平 `#tray-popup` 与原生左/右键菜单调用交由 `sa-tray-bridge.exe` 承接。
 
 ### 3. `native/win-launcher.c`（`sa-win-launcher.exe`）
 
@@ -158,7 +163,7 @@ packages/host-kernel/
 | `os.*` / `clipboard.*` | `os-bridge.ts`、`bootstrap.ts` | `os.scanApps`、`os.getAppIcons`、`os.launchApp`、`os.searchFiles`、`os.listWindowsEnriched`、`os.focusWindow/closeWindow/moveWindow`、`os.attachDesktop/detachDesktop`、`os.setTaskbarMode`、`clipboard.readText/writeText` |
 | `edgeDock.*` | `edge-dock-manager.ts` | `edgeDock.list/getState/open/collapse/setPinned/pointerEnter/pointerLeave/updateDynamicHeight` |
 | `notifications.*` | `notification-center.ts` | `notifications.getState/dismiss/dismissAll/clearHistory/setFolded/toggleDrawer/openHistory/triggerAction` |
-| `shell.*` | `bootstrap.ts` | `shell.syncTheme`、`shell.getAppearance/setAppearance`、`shell.openAgentSettings`、`shell.toggleEditMode`、`shell.rebootHost`、`shell.openRecovery`、`shell.exitPanicMode`、`shell.quit` |
+| `shell.*` | `bootstrap.ts` | `shell.syncTheme`、`shell.getAppearance/setAppearance`、`shell.openAgentSettings`、`shell.toggleEditMode`、`shell.getExternalEdgeDrawers`、`shell.rebootHost`、`shell.openRecovery`、`shell.exitPanicMode`、`shell.quit` |
 
 ---
 

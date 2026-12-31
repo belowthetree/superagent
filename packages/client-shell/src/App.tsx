@@ -27,6 +27,7 @@ import type {
   DesktopAttachStatus,
   DisplayMetrics,
   ExplorerVisibilityEvent,
+  ExternalEdgeDrawerIndicator,
   FocusBorderState,
   LlmProviderConfig,
   NotificationCenterState,
@@ -90,6 +91,9 @@ const LazyEdgeDockApp = React.lazy(() =>
 )
 const LazyParkedWindowApp = React.lazy(() =>
   import('./compositor/parked-window-app').then((m) => ({ default: m.ParkedWindowApp }))
+)
+const LazyTrayPopupApp = React.lazy(() =>
+  import('./compositor/tray-popup-app').then((m) => ({ default: m.TrayPopupApp }))
 )
 const LazyRecoveryApp = React.lazy(() =>
   import('./recovery/RecoveryApp').then((m) => ({ default: m.RecoveryApp }))
@@ -1032,7 +1036,9 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 onToggleExplorer={() => void rpc.invoke('explorer.toggle')}
                 showExplorerButton={slots.isEnabled('file-explorer')}
                 explorerOpen={explorerOpen}
-                onToggleTrayOverflow={() => void rpc.invoke('os.toggleTrayOverflow')}
+                onToggleTrayOverflow={() =>
+                  void rpc.invoke('shell.toggleTrayPopup', { anchor: 'dock' })
+                }
               />
             </Suspense>
           </LazyChunkErrorBoundary>
@@ -1067,6 +1073,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [activeLlm, setActiveLlm] = useState<LlmProviderConfig | null>(null)
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
   const [notifState, setNotifState] = useState<NotificationCenterState | null>(null)
+  const [externalDrawers, setExternalDrawers] = useState<ExternalEdgeDrawerIndicator[]>([])
 
   useEffect(() => {
     void rpc
@@ -1155,6 +1162,37 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     currentDisplay?.id ?? hashParams.displayId,
     displays
   )
+  const currentDisplayId = currentDisplay?.id ?? hashParams.displayId
+
+  useEffect(() => {
+    let alive = true
+    const load = () => {
+      void rpc
+        .invoke<ExternalEdgeDrawerIndicator[]>('shell.getExternalEdgeDrawers', currentDisplayId)
+        .then((list) => {
+          if (alive && Array.isArray(list)) setExternalDrawers(list)
+        })
+        .catch(() => undefined)
+    }
+    load()
+    const unsubs = [
+      rpc.on<{ byDisplay?: Record<string, ExternalEdgeDrawerIndicator[]> }>(
+        'shell:external-edge-drawers',
+        (ev) => {
+          if (!alive) return
+          const next = currentDisplayId
+            ? (ev?.byDisplay?.[currentDisplayId] ?? [])
+            : Object.values(ev?.byDisplay ?? {}).flat()
+          setExternalDrawers(next)
+        }
+      ),
+      rpc.on('host:rebooted', load),
+    ]
+    return () => {
+      alive = false
+      for (const u of unsubs) u()
+    }
+  }, [rpc, currentDisplayId])
 
   useEffect(() => {
     if (!isPrimaryTopbar) {
@@ -1203,6 +1241,7 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           pluginCount={plugins.length}
           variant={variant}
           displayBadge={displayBadge}
+          externalDrawers={externalDrawers}
           notificationUnreadCount={isPrimaryTopbar ? (notifState?.unreadCount ?? 0) : 0}
           notificationPersistentCount={isPrimaryTopbar ? (notifState?.persistentCount ?? 0) : 0}
           notificationHighestLevel={notificationHighestLevel}
@@ -2078,6 +2117,15 @@ export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         <LazyChunkErrorBoundary silent>
           <Suspense fallback={null}>
             <LazyParkedWindowApp rpc={rpc} />
+          </Suspense>
+        </LazyChunkErrorBoundary>
+      )
+    }
+    if (rpc.role === 'tray-popup') {
+      return (
+        <LazyChunkErrorBoundary silent>
+          <Suspense fallback={null}>
+            <LazyTrayPopupApp rpc={rpc} />
           </Suspense>
         </LazyChunkErrorBoundary>
       )

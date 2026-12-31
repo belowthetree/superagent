@@ -38,6 +38,25 @@ export type EdgeDockSlotKind = 'plugin' | 'builtin-notifications'
 export type EdgeDockIdleVisibility = 'peek' | 'hidden'
 export type EdgeDockPresentMode = 'hover' | 'transient' | 'persistent'
 
+export type ExternalEdgeDrawerEdge = 'top' | 'left' | 'right'
+export type ExternalEdgeDrawerState = 'retracted' | 'expanded'
+
+export interface HorizontalSpanDip {
+  /** Display-local horizontal offset from displayBoundsDip.x (DIP). */
+  x: number
+  w: number
+}
+
+export interface ExternalEdgeDrawerIndicator {
+  hwnd: string
+  displayId: string
+  title: string
+  processName?: string
+  edge: ExternalEdgeDrawerEdge
+  state: ExternalEdgeDrawerState
+  spanDip: HorizontalSpanDip
+}
+
 export interface EdgeDockBadge {
   count: number
   level: 'info' | 'success' | 'warning' | 'error'
@@ -112,7 +131,7 @@ export function computeTopEdgeDockLayout(
     displayId: string
     config: NormalizedEdgeDockConfig
   }>,
-  opts?: { hasTopbar?: boolean }
+  opts?: { hasTopbar?: boolean; externalOccupiedSpans?: ReadonlyArray<HorizontalSpanDip> }
 ): EdgeDockSlotLayout[] {
   if (items.length === 0) return []
 
@@ -146,7 +165,70 @@ export function computeTopEdgeDockLayout(
 
   const actualTotal =
     slotPeekWidths.reduce((sum, w) => sum + w, 0) + gapTotal
-  let cursorX = Math.round(displayBoundsDip.x + (displayBoundsDip.w - actualTotal) / 2)
+  const centeredX = Math.round(displayBoundsDip.x + (displayBoundsDip.w - actualTotal) / 2)
+  let cursorX = centeredX
+
+  const validSpans = (opts?.externalOccupiedSpans ?? []).filter(
+    (s) => Number.isFinite(s.x) && Number.isFinite(s.w) && s.w > 0
+  )
+  if (validSpans.length > 0) {
+    const displayLeft = displayBoundsDip.x
+    const displayRight = displayBoundsDip.x + displayBoundsDip.w
+    const bandLeft = displayLeft + Math.round((displayBoundsDip.w - centerBandWidth) / 2)
+    const bandRight = bandLeft + centerBandWidth
+
+    const blocked = validSpans
+      .map((s) => ({
+        start: Math.max(displayLeft, displayLeft + s.x - EDGE_DOCK_SLOT_GAP),
+        end: Math.min(displayRight, displayLeft + s.x + s.w + EDGE_DOCK_SLOT_GAP),
+      }))
+      .filter((b) => b.end > b.start)
+      .sort((a, b) => a.start - b.start)
+
+    const merged: Array<{ start: number; end: number }> = []
+    for (const seg of blocked) {
+      const last = merged[merged.length - 1]
+      if (last && seg.start <= last.end) {
+        last.end = Math.max(last.end, seg.end)
+      } else {
+        merged.push({ ...seg })
+      }
+    }
+
+    const overlapsCentered = merged.some(
+      (b) => centeredX < b.end && centeredX + actualTotal > b.start
+    )
+    if (overlapsCentered) {
+      const freeSegments: Array<{ start: number; end: number }> = []
+      let freeStart = bandLeft
+      for (const b of merged) {
+        if (b.end <= freeStart) continue
+        if (b.start >= bandRight) break
+        if (b.start > freeStart) {
+          freeSegments.push({ start: freeStart, end: Math.min(bandRight, b.start) })
+        }
+        freeStart = Math.max(freeStart, b.end)
+      }
+      if (freeStart < bandRight) {
+        freeSegments.push({ start: freeStart, end: bandRight })
+      }
+
+      let bestCand: number | null = null
+      let bestDist = Infinity
+      for (const seg of freeSegments) {
+        if (seg.end - seg.start < actualTotal) continue
+        const cand = clamp(centeredX, seg.start, seg.end - actualTotal)
+        const dist = Math.abs(cand - centeredX)
+        if (dist < bestDist) {
+          bestDist = dist
+          bestCand = cand
+        }
+      }
+      if (bestCand !== null) {
+        cursorX = Math.round(bestCand)
+      }
+    }
+  }
 
   return sorted.map((item, idx) => {
     const slotPeekW = slotPeekWidths[idx]

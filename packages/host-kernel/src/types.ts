@@ -47,6 +47,7 @@ import type {
   DwindleSnapshot,
   EdgeDockPluginState,
   ForkSessionTurnResult,
+  HorizontalSpanDip,
   ExplorerConfig,
   ExplorerDirListing,
   ExplorerDrivesResponse,
@@ -704,6 +705,13 @@ export interface HostRuntimeDeps {
   getActiveDisplayId?: (target?: ActiveOverlayTarget) => string | null
   getMonitorsConfig?: () => MonitorsConfig
   refreshTrayMenu?: () => void
+  toggleTrayPopup?: (opts?: {
+    anchor?: 'dock' | 'corner'
+    openOnly?: boolean
+  }) => Promise<{ ok: boolean; open: boolean }>
+  closeTrayPopup?: () => void
+  getOwnTrayIconDataUrl?: () => string | undefined
+  popUpOwnTrayMenu?: () => boolean
   getEffectiveLocale?: () => import('@superagent/shared').SupportedLocale
   autoGrantPermissions?: boolean
   openExplorerDeck?: (targetPath?: string, displayId?: string) => boolean
@@ -783,6 +791,7 @@ export interface EdgeDockServiceContract {
   collapseAllUnpinned(opts?: { immediate?: boolean }): void
   syncFullscreenSuppression(): void
   raiseAboveTopbar(displayId?: string): void
+  setExternalOccupiedSpans(displayId: string, spans: ReadonlyArray<HorizontalSpanDip>): void
   getWindow(pluginId: string): Electron.BrowserWindow | null
   getWindows(): Electron.BrowserWindow[]
   findRetainedPluginIdByWindow(win: Electron.BrowserWindow | null | undefined): string | null

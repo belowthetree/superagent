@@ -11,6 +11,7 @@ function resolveWindowRole(): WindowRole {
   if (hash.startsWith('explorer')) return 'explorer'
   if (hash.startsWith('edge-dock')) return 'edge-dock'
   if (hash.startsWith('parked-window')) return 'parked-window'
+  if (hash.startsWith('tray-popup')) return 'tray-popup'
   if (hash.startsWith('recovery')) return 'recovery'
   return 'desktop'
 }

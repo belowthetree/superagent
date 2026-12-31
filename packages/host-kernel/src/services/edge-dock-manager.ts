@@ -12,6 +12,7 @@ import {
   type EdgeDockPresentMode,
   type EdgeDockSlotKind,
   type EdgeDockSlotLayout,
+  type HorizontalSpanDip,
   type NormalizedEdgeDockConfig,
   type SimpleRect,
 } from '@superagent/shared'
@@ -116,6 +117,7 @@ export class EdgeDockManagerService extends Service {
   private readonly deps: ElectronEdgeDockDeps
   private readonly entries = new Map<string, EdgeDockEntry>()
   private readonly builtinSlots = new Map<string, BuiltinEdgeDockSlotSpec>()
+  private readonly externalOccupiedSpansByDisplay = new Map<string, HorizontalSpanDip[]>()
   private cursorPollTimer: NodeJS.Timeout | null = null
   private fullscreenPollTimer: NodeJS.Timeout | null = null
   private clickCatcherArmed = false
@@ -523,23 +525,48 @@ export class EdgeDockManagerService extends Service {
       hiddenIdle: boolean
     }>
   ): Map<string, EdgeDockSlotLayout> {
+    const externalOccupiedSpans = this.externalOccupiedSpansByDisplay.get(primary.id) ?? []
     const visibleItems = items
       .filter((it) => !it.hiddenIdle)
       .map((it) => ({ pluginId: it.slotId, displayId: primary.id, config: it.config }))
     const hiddenItems = items.filter((it) => it.hiddenIdle)
     const map = new Map<string, EdgeDockSlotLayout>()
-    for (const l of computeTopEdgeDockLayout(primary.boundsDip, visibleItems, { hasTopbar })) {
+    for (const l of computeTopEdgeDockLayout(primary.boundsDip, visibleItems, {
+      hasTopbar,
+      externalOccupiedSpans,
+    })) {
       map.set(l.pluginId, l)
     }
     for (const it of hiddenItems) {
       const [single] = computeTopEdgeDockLayout(
         primary.boundsDip,
         [{ pluginId: it.slotId, displayId: primary.id, config: it.config }],
-        { hasTopbar }
+        { hasTopbar, externalOccupiedSpans }
       )
       if (single) map.set(it.slotId, single)
     }
     return map
+  }
+
+  setExternalOccupiedSpans(displayId: string, spans: ReadonlyArray<HorizontalSpanDip>): void {
+    const normalized = spans
+      .filter((s) => Number.isFinite(s.x) && Number.isFinite(s.w) && s.w > 0)
+      .map((s) => ({ x: Math.round(s.x), w: Math.round(s.w) }))
+      .filter((s) => s.w > 0)
+      .sort((a, b) => (a.x !== b.x ? a.x - b.x : a.w - b.w))
+
+    const prev = this.externalOccupiedSpansByDisplay.get(displayId) ?? []
+    if (JSON.stringify(prev) === JSON.stringify(normalized)) return
+
+    if (normalized.length === 0) {
+      this.externalOccupiedSpansByDisplay.delete(displayId)
+    } else {
+      this.externalOccupiedSpansByDisplay.set(displayId, normalized)
+    }
+
+    if (!this.disposed && this.entries.size > 0 && this.resolvePrimaryDisplay().id === displayId) {
+      this.recomputeLayouts()
+    }
   }
 
   private recomputeLayouts(): void {
