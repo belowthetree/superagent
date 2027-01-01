@@ -135,22 +135,27 @@ describe('Router Agent Skills System', () => {
     expect(pluginDevSkill).toContain('DeskPluginManifest')
     expect(pluginDevSkill).toContain('superagent-deskp-v2')
     expect(pluginDevSkill).toContain('edge-dock')
-    expect(pluginDevSkill).toContain('pnpm pack:plugin')
+    expect(pluginDevSkill).toContain('plugin://shared-runtime/react.js')
+    expect(pluginDevSkill).toContain('sha256')
     expect(pluginDevSkill).toContain('runTier1HostScript')
     expect(pluginDevSkill).toContain('14 项')
     expect(pluginDevSkill).toContain('2000ms')
+    expect(pluginDevSkill).not.toContain('Tier 0')
+    expect(pluginDevSkill).not.toContain('pnpm pack:plugin')
+    expect(pluginDevSkill).not.toContain('packages/builtin-plugins')
   })
 
   it('matches skills against router toolPolicy and installed MCP/plugin tools', async () => {
     const { agent, agentRouter } = await createRouterSkillEnv()
 
-    // Default router (only router.* allowed) enables the 3 router guides + plugin dev guide; others are tools-unavailable
+    // Default search router (router.* + widget.*, includeDesktopTools: true) enables router guides, plugin dev guide, and widgets/memory guide
     const defaultEnabled = await agentRouter.listSkills(DEFAULT_SEARCH_ROUTER_ID)
     expect(defaultEnabled.map((s) => s.id)).toEqual([
       'guide-router-workspace',
       'guide-router-comm',
       'guide-router-triggers',
       'guide-plugin-development',
+      'guide-widgets-memory',
     ])
     const defaultAll = await agentRouter.listSkills(DEFAULT_SEARCH_ROUTER_ID, {
       includeDisabled: true,
@@ -158,10 +163,16 @@ describe('Router Agent Skills System', () => {
     expect(defaultAll.find((s) => s.id === 'guide-desktop-windows')?.disabledReason).toBe(
       'tools-unavailable'
     )
-    expect(defaultAll.find((s) => s.id === 'guide-widgets-memory')?.disabledReason).toBe(
+    expect(defaultAll.find((s) => s.id === 'guide-mcp-plugins')?.disabledReason).toBe(
       'tools-unavailable'
     )
-    expect(defaultAll.find((s) => s.id === 'guide-mcp-plugins')?.disabledReason).toBe(
+
+    // Newly created custom router still keeps minimal default (includeDesktopTools: false)
+    const customMinimal = await agentRouter.createRouter({ name: 'Minimal Custom Router' })
+    expect(customMinimal.toolPolicy.includeDesktopTools).toBe(false)
+    expect(customMinimal.toolPolicy.allow).toEqual(['router.*'])
+    const customAll = await agentRouter.listSkills(customMinimal.id, { includeDisabled: true })
+    expect(customAll.find((s) => s.id === 'guide-widgets-memory')?.disabledReason).toBe(
       'tools-unavailable'
     )
 
@@ -389,7 +400,7 @@ describe('Router Agent Skills System', () => {
 
     // Viewer detail reports enabledSkillCount
     const detail = await agentRouter.getViewerDetail(DEFAULT_SEARCH_ROUTER_ID)
-    expect(detail?.builtinPipeline.enabledSkillCount).toBe(4)
+    expect(detail?.builtinPipeline.enabledSkillCount).toBe(5)
 
     // 1) Normal trusted-user direct /<skill-id> preload injects both <available_skills> and <invoked_skill>
     const res1 = await agentRouter.dispatchFromSearch(DEFAULT_SEARCH_ROUTER_ID, {

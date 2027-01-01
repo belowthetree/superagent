@@ -6,6 +6,8 @@ import { Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_DECK_CONFIG,
   DEFAULT_MONITORS_CONFIG,
+  DEFAULT_WORKSPACE_DIR_NAME,
+  DEFAULT_WORKSPACE_ID,
   computeAspectFitRectPx,
   computeDeckLayoutPx,
   computeDeckParkedSlotsDip,
@@ -464,18 +466,43 @@ describe('Phase 10.3: AgentSessionStore & AgentService workspaces', () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p10-ws-'))
     tempDirs.push(dir)
     const store = new AgentSessionStore(dir)
+    const defaultWsDir = path.join(dir, DEFAULT_WORKSPACE_DIR_NAME)
+
+    // 首次读取自动创建 userdata/workspace 并种子写入内置默认工作区
+    const initialList = await store.listWorkspaces()
+    expect(initialList).toHaveLength(1)
+    expect(initialList[0]?.id).toBe(DEFAULT_WORKSPACE_ID)
+    expect(initialList[0]?.isDefault).toBe(true)
+    expect(initialList[0]?.rootPath).toBe(defaultWsDir)
+    expect((await fsp.stat(defaultWsDir)).isDirectory()).toBe(true)
 
     const ws = await store.createWorkspace({
       name: 'superagent',
       rootPath: 'E:/Project/superagent',
       color: '#0a84ff',
     })
-    expect((await store.listWorkspaces()).map((w) => w.id)).toEqual([ws.id])
+    expect((await store.listWorkspaces()).map((w) => w.id)).toEqual([DEFAULT_WORKSPACE_ID, ws.id])
 
+    const sesInDefault = await store.createSession({
+      title: '默认区任务',
+      workspaceId: DEFAULT_WORKSPACE_ID,
+    })
     const sesInWs = await store.createSession({ title: '设计翻页', workspaceId: ws.id })
     const legacySes = await store.createSession({ title: '旧会话' })
+    expect(sesInDefault.workspaceId).toBe(DEFAULT_WORKSPACE_ID)
     expect(sesInWs.workspaceId).toBe(ws.id)
     expect(legacySes.workspaceId).toBeUndefined()
+
+    // 内置默认工作区允许重命名，但禁止修改 rootPath 或删除
+    const updatedDefault = await store.updateWorkspace(DEFAULT_WORKSPACE_ID, {
+      rootPath: 'E:/other',
+      name: '日常区',
+    })
+    expect(updatedDefault?.name).toBe('日常区')
+    expect(updatedDefault?.rootPath).toBe(defaultWsDir)
+    expect(updatedDefault?.isDefault).toBe(true)
+    expect(await store.deleteWorkspace(DEFAULT_WORKSPACE_ID, { deleteSessions: true })).toBe(false)
+    expect((await store.getSession(sesInDefault.id))?.workspaceId).toBe(DEFAULT_WORKSPACE_ID)
 
     const moved = await store.moveSessionToWorkspace(legacySes.id, ws.id)
     expect(moved?.workspaceId).toBe(ws.id)
@@ -483,10 +510,33 @@ describe('Phase 10.3: AgentSessionStore & AgentService workspaces', () => {
     await store.updateWorkspace(ws.id, { collapsed: true })
     expect((await store.getWorkspace(ws.id))?.collapsed).toBe(true)
 
-    // 删除工作区后会保留会话并归入未分组
+    // 删除自定义工作区后会保留会话并归入未分组，且保留内置默认工作区
     expect(await store.deleteWorkspace(ws.id)).toBe(true)
-    expect((await store.listWorkspaces())).toHaveLength(0)
+    expect((await store.listWorkspaces()).map((w) => w.id)).toEqual([DEFAULT_WORKSPACE_ID])
     expect((await store.getSession(sesInWs.id))?.workspaceId).toBeUndefined()
+
+    // 升级迁移：旧 workspaces.json 不含 ws-default 时自动补齐且保留原有自定义工作区
+    const legacyDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p10-ws-legacy-'))
+    tempDirs.push(legacyDir)
+    await fsp.mkdir(path.join(legacyDir, 'agent'), { recursive: true })
+    await fsp.writeFile(
+      path.join(legacyDir, 'agent', 'workspaces.json'),
+      JSON.stringify([
+        {
+          id: 'ws-old-custom',
+          name: 'Legacy Repo',
+          rootPath: 'E:/Project/legacy',
+          createdAt: 100,
+          updatedAt: 100,
+        },
+      ]),
+      'utf8'
+    )
+    const legacyStore = new AgentSessionStore(legacyDir)
+    const migratedList = await legacyStore.listWorkspaces()
+    expect(migratedList.map((w) => w.id)).toEqual([DEFAULT_WORKSPACE_ID, 'ws-old-custom'])
+    expect(migratedList[0]?.rootPath).toBe(path.join(legacyDir, DEFAULT_WORKSPACE_DIR_NAME))
+    expect((await fsp.stat(path.join(legacyDir, DEFAULT_WORKSPACE_DIR_NAME))).isDirectory()).toBe(true)
 
     // AgentService 会将 workspace.rootPath 作为 workspaceCwd 传给外部运行时适配器
     const ctx = new Context()

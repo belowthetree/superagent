@@ -174,6 +174,13 @@ export const DEFAULT_ROUTER_TOOL_POLICY: RouterToolPolicy = {
   includeMcpTools: false,
 }
 
+export const DEFAULT_SEARCH_ROUTER_TOOL_POLICY: RouterToolPolicy = {
+  allow: ['router.*', 'widget.*'],
+  includeDesktopTools: true,
+  includePluginTools: false,
+  includeMcpTools: false,
+}
+
 export interface RouterLimits {
   maxStepsPerRun: number
   maxConcurrentRuns: number

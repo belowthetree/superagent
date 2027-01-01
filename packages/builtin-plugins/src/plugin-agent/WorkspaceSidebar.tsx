@@ -20,6 +20,7 @@ import {
 import {
   DEFAULT_SEARCH_ROUTER_ID,
   fuzzyMatches,
+  isDefaultWorkspace,
   type AgentSessionMeta,
   type AgentStatusSummary,
   type AgentWorkspace,
@@ -109,17 +110,20 @@ export function normalizeWorkspaceDir(dirPath: string): string {
 
 export function resolveDefaultNewSessionWorkspaceId(
   sessions: ReadonlyArray<Pick<AgentSessionMeta, 'id' | 'workspaceId'>>,
-  workspaces: ReadonlyArray<Pick<AgentWorkspace, 'id'>>,
+  workspaces: ReadonlyArray<Pick<AgentWorkspace, 'id' | 'isDefault'>>,
   activeSessionId: string | null,
   preferredWorkspaceId?: string | null
 ): string | undefined {
   if (preferredWorkspaceId && workspaces.some((w) => w.id === preferredWorkspaceId)) {
     return preferredWorkspaceId
   }
-  if (!activeSessionId) return undefined
-  const active = sessions.find((s) => s.id === activeSessionId)
-  if (!active?.workspaceId) return undefined
-  return workspaces.some((w) => w.id === active.workspaceId) ? active.workspaceId : undefined
+  if (activeSessionId) {
+    const active = sessions.find((s) => s.id === activeSessionId)
+    if (active?.workspaceId && workspaces.some((w) => w.id === active.workspaceId)) {
+      return active.workspaceId
+    }
+  }
+  return workspaces.find((w) => isDefaultWorkspace(w))?.id
 }
 
 function formatRelativeAge(ts: number, justNowLabel: string): string {
@@ -1103,7 +1107,17 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                         className="desk-field h-5 text-[11px] flex-1 min-w-0 px-1"
                       />
                     ) : (
-                      <span className="truncate flex-1">{ws.name}</span>
+                      <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <span className="truncate">{ws.name}</span>
+                        {isDefaultWorkspace(ws) && (
+                          <span
+                            className="shrink-0 text-[10px] font-normal"
+                            style={{ color: 'var(--desk-text-tertiary)' }}
+                          >
+                            {l('默认', 'Default')}
+                          </span>
+                        )}
+                      </span>
                     )}
                     <span
                       className="text-[10px] font-normal tabular-nums opacity-60 group-hover:hidden"
@@ -1147,15 +1161,17 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                       >
                         {l('重命名工作区', 'Rename workspace')}
                       </button>
-                      <button
-                        disabled={pickingDirWs}
-                        onClick={() => {
-                          void handleBindWorkspaceDirectory(ws)
-                        }}
-                        className="px-2 py-1 rounded text-left text-[11px] hover:opacity-90 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                      >
-                        {l('绑定/修改目录', 'Bind / change folder')}
-                      </button>
+                      {!isDefaultWorkspace(ws) && (
+                        <button
+                          disabled={pickingDirWs}
+                          onClick={() => {
+                            void handleBindWorkspaceDirectory(ws)
+                          }}
+                          className="px-2 py-1 rounded text-left text-[11px] hover:opacity-90 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {l('绑定/修改目录', 'Bind / change folder')}
+                        </button>
+                      )}
                       {ws.rootPath && onOpenPath && (
                         <button
                           onClick={() => {
@@ -1167,16 +1183,18 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                           {l('在资源管理器打开', 'Open in Explorer')}
                         </button>
                       )}
-                      <button
-                        onClick={() => {
-                          setWsMenuId(null)
-                          onDeleteWorkspace(ws.id)
-                        }}
-                        className="px-2 py-1 rounded text-left text-[11px] hover:opacity-90 cursor-pointer"
-                        style={{ color: 'var(--desk-danger)' }}
-                      >
-                        {l('删除工作区（保留会话）', 'Delete workspace (keep sessions)')}
-                      </button>
+                      {!isDefaultWorkspace(ws) && (
+                        <button
+                          onClick={() => {
+                            setWsMenuId(null)
+                            onDeleteWorkspace(ws.id)
+                          }}
+                          className="px-2 py-1 rounded text-left text-[11px] hover:opacity-90 cursor-pointer"
+                          style={{ color: 'var(--desk-danger)' }}
+                        >
+                          {l('删除工作区（保留会话）', 'Delete workspace (keep sessions)')}
+                        </button>
+                      )}
                     </div>
                   )}
 

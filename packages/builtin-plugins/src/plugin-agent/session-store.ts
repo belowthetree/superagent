@@ -5,6 +5,8 @@ import {
   AGENT_IMAGE_MAX_BYTES,
   AGENT_IMAGE_MAX_COUNT_PER_MESSAGE,
   AGENT_IMAGE_MAX_TOTAL_BYTES,
+  DEFAULT_WORKSPACE_DIR_NAME,
+  DEFAULT_WORKSPACE_ID,
   MAX_ACTIVE_AGENTS_PER_SESSION,
   MAX_MEMORY_LINES,
   MAX_TOTAL_AGENTS_PER_SESSION,
@@ -813,6 +815,7 @@ export function projectSessionDetailForUi(raw: AgentSessionDetail): AgentSession
 
 export class AgentSessionStore {
   readonly agentDir: string
+  readonly defaultWorkspaceDir: string
   readonly attachmentsDir: string
   readonly sessionsDir: string
   readonly indexPath: string
@@ -828,6 +831,7 @@ export class AgentSessionStore {
 
   constructor(userdataDir: string) {
     this.agentDir = path.join(userdataDir, 'agent')
+    this.defaultWorkspaceDir = path.join(userdataDir, DEFAULT_WORKSPACE_DIR_NAME)
     this.attachmentsDir = path.join(this.agentDir, 'attachments')
     this.sessionsDir = path.join(this.agentDir, 'sessions')
     this.indexPath = path.join(this.sessionsDir, 'index.json')
@@ -2762,34 +2766,23 @@ export class AgentSessionStore {
 
   // ---- 本地工作区（`userdata/agent/workspaces.json`） ----
 
-  private async readWorkspacesUnlocked(): Promise<AgentWorkspace[]> {
-    if (this.workspacesCache) {
-      return this.workspacesCache.map((w) => ({ ...w, ...(w.tags ? { tags: [...w.tags] } : {}) }))
-    }
-    try {
-      const raw = await fsp.readFile(this.workspacesPath, 'utf8')
-      const parsed = JSON.parse(raw)
-      const list = Array.isArray(parsed) ? (parsed as AgentWorkspace[]) : []
-      this.workspacesCache = list
-      return list.map((w) => ({ ...w, ...(w.tags ? { tags: [...w.tags] } : {}) }))
-    } catch {
-      return []
+  private createDefaultWorkspace(now: number): AgentWorkspace {
+    return {
+      id: DEFAULT_WORKSPACE_ID,
+      name: '默认工作区',
+      rootPath: this.defaultWorkspaceDir,
+      color: 'var(--desk-accent)',
+      tags: ['default', 'daily', 'plugin'],
+      description: '默认数据目录下的内置工作区（userdata/workspace），用于日常任务与插件编写。',
+      isDefault: true,
+      collapsed: false,
+      sortOrder: -1,
+      createdAt: now,
+      updatedAt: now,
     }
   }
 
-  private async writeWorkspacesUnlocked(list: AgentWorkspace[]): Promise<void> {
-    const sorted = [...list].sort((a, b) => {
-      const ao = a.sortOrder ?? Number.MAX_SAFE_INTEGER
-      const bo = b.sortOrder ?? Number.MAX_SAFE_INTEGER
-      if (ao !== bo) return ao - bo
-      return a.createdAt - b.createdAt
-    })
-    this.workspacesCache = sorted.map((w) => ({ ...w, ...(w.tags ? { tags: [...w.tags] } : {}) }))
-    await writeAtomic(this.workspacesPath, JSON.stringify(sorted))
-  }
-
-  async listWorkspaces(): Promise<AgentWorkspace[]> {
-    const list = await this.readWorkspacesUnlocked()
+  private sortWorkspaces(list: AgentWorkspace[]): AgentWorkspace[] {
     return [...list].sort((a, b) => {
       const ao = a.sortOrder ?? Number.MAX_SAFE_INTEGER
       const bo = b.sortOrder ?? Number.MAX_SAFE_INTEGER
@@ -2798,8 +2791,66 @@ export class AgentSessionStore {
     })
   }
 
+  private cloneWorkspaces(list: AgentWorkspace[]): AgentWorkspace[] {
+    return list.map((w) => ({ ...w, ...(w.tags ? { tags: [...w.tags] } : {}) }))
+  }
+
+  private async readWorkspacesUnlocked(): Promise<AgentWorkspace[]> {
+    if (this.workspacesCache) {
+      return this.cloneWorkspaces(this.workspacesCache)
+    }
+    await fsp.mkdir(this.defaultWorkspaceDir, { recursive: true })
+    let list: AgentWorkspace[] = []
+    try {
+      const raw = await fsp.readFile(this.workspacesPath, 'utf8')
+      const parsed = JSON.parse(raw)
+      list = Array.isArray(parsed) ? (parsed as AgentWorkspace[]) : []
+    } catch {
+      list = []
+    }
+    let dirty = false
+    const existingDefault = list.find((w) => w.id === DEFAULT_WORKSPACE_ID)
+    if (!existingDefault) {
+      list.unshift(this.createDefaultWorkspace(Date.now()))
+      dirty = true
+    } else {
+      if (existingDefault.isDefault !== true) {
+        existingDefault.isDefault = true
+        dirty = true
+      }
+      if (existingDefault.rootPath !== this.defaultWorkspaceDir) {
+        existingDefault.rootPath = this.defaultWorkspaceDir
+        dirty = true
+      }
+    }
+    const sorted = this.sortWorkspaces(list)
+    if (dirty) {
+      await this.writeWorkspacesUnlocked(sorted)
+    } else {
+      this.workspacesCache = this.cloneWorkspaces(sorted)
+    }
+    return this.cloneWorkspaces(sorted)
+  }
+
+  private async writeWorkspacesUnlocked(list: AgentWorkspace[]): Promise<void> {
+    const sorted = this.sortWorkspaces(list)
+    this.workspacesCache = this.cloneWorkspaces(sorted)
+    await writeAtomic(this.workspacesPath, JSON.stringify(sorted))
+  }
+
+  async listWorkspaces(): Promise<AgentWorkspace[]> {
+    const list =
+      this.workspacesCache === null
+        ? await this.enqueue(() => this.readWorkspacesUnlocked())
+        : await this.readWorkspacesUnlocked()
+    return this.sortWorkspaces(list)
+  }
+
   async getWorkspace(id: string): Promise<AgentWorkspace | null> {
-    const list = await this.readWorkspacesUnlocked()
+    const list =
+      this.workspacesCache === null
+        ? await this.enqueue(() => this.readWorkspacesUnlocked())
+        : await this.readWorkspacesUnlocked()
     return list.find((w) => w.id === id) ?? null
   }
 
@@ -2869,9 +2920,13 @@ export class AgentSessionStore {
         if (!clean) throw new Error('工作区名称不能为空')
         target.name = clean
       }
-      if (patch.rootPath !== undefined) {
+      if (patch.rootPath !== undefined && target.id !== DEFAULT_WORKSPACE_ID) {
         if (patch.rootPath.trim()) target.rootPath = patch.rootPath.trim()
         else delete target.rootPath
+      }
+      if (target.id === DEFAULT_WORKSPACE_ID) {
+        target.isDefault = true
+        target.rootPath = this.defaultWorkspaceDir
       }
       if (patch.color !== undefined) {
         if (patch.color.trim()) target.color = patch.color.trim()
@@ -2909,6 +2964,7 @@ export class AgentSessionStore {
   }
 
   async deleteWorkspace(id: string, opts?: { deleteSessions?: boolean }): Promise<boolean> {
+    if (id === DEFAULT_WORKSPACE_ID) return false
     return this.enqueue(async () => {
       const list = await this.readWorkspacesUnlocked()
       const next = list.filter((w) => w.id !== id)

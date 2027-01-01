@@ -50,7 +50,7 @@ flowchart LR
 | `guide-router-workspace` | 工作区与会话管理工具指引 | `router.workspace.*` / `router.session.*` | 工作区与子会话的先查后改、复用策略、作用域与危险审批 |
 | `guide-router-comm` | 子会话派发、协作与路由委托指引 | `router.comm.*` / `router.approval.list` / `router.notify.user` | `ask`/`send`/`broadcast`/`wait`/`read_mailbox`/`delegate_router` 决策矩阵、防重派、`busyPolicy` 与事件安全围栏 |
 | `guide-router-triggers` | 触发器订阅与事件监控指引 | `router.trigger.*` | `git.local`、`github.repo`、防抖冷却、`promptTemplate` 与创建后必探测流程 |
-| `guide-plugin-development` | 插件编写与打包开发指引 | `widget.*` / `router.comm.*` / `router.session.*` | Tier 0/1/2 选型、`DeskPluginManifest` 与最小权限、`edge-dock`、Sandbox SDK、`.deskp` v2 打包与安全红线 |
+| `guide-plugin-development` | 插件编写与打包开发指引 | `widget.*` / `router.comm.*` / `router.session.*` | Tier 1/2 选型、`DeskPluginManifest` 与最小权限、`edge-dock`、Sandbox SDK、独立 `.deskp` v2 预构建打包与安全红线 |
 | `guide-desktop-windows` | 桌面环境、窗口布局与牌堆翻页指引 | `desktop.*` / `os.*` / `wm.*` / `deck.*` / `explorer.*` / `clipboard.*` / `config.*` | 观察优先、模式选择、高风险操作说明与 `deniedByUser` 礼让 |
 | `guide-widgets-memory` | 桌面挂件开发修复与长期记忆指引 | `widget.*` / `memory.*` / `plugin.destroy` | 先读源码再改/修挂件、最小权限、20 行长期记忆去重与容量管理 |
 | `guide-mcp-plugins` | 外部 MCP 与插件扩展工具协作指引 | 来源 `mcp` 或 `plugin` | Schema 校验、故障降级、ACP 工具名映射（`.` → `__`） |

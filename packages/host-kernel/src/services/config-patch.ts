@@ -10,6 +10,7 @@ import {
   DEFAULT_NATIVE_SYSTEM_CONFIG,
   DEFAULT_REMOTE_BRIDGE_CONFIG,
   DEFAULT_SCENE_GRAPH,
+  DEFAULT_WORKSPACE_DIR_NAME,
   SCENE_VERSION,
   SceneGraphSchema,
   isValidPluginId,
@@ -108,6 +109,7 @@ export class ConfigPatchService extends Service {
   static readonly inject = ['gateway', 'hostDeps']
 
   readonly userdataDir: string
+  readonly defaultWorkspaceDir: string
   readonly bundlePath: string
   readonly patchPath: string
   readonly patchBakPath: string
@@ -150,6 +152,7 @@ export class ConfigPatchService extends Service {
     super(ctx, 'configPatch')
     this.ownerCtx = ctx
     this.userdataDir = ctx.hostDeps.userdataDir
+    this.defaultWorkspaceDir = path.join(this.userdataDir, DEFAULT_WORKSPACE_DIR_NAME)
     this.bundlePath = path.join(this.userdataDir, 'desk.bundle.yml')
     this.patchPath = path.join(this.userdataDir, 'desk.patch.yml')
     this.patchBakPath = path.join(this.userdataDir, 'desk.patch.yml.bak')
@@ -171,7 +174,13 @@ export class ConfigPatchService extends Service {
   }
 
   private ensureDirsSync(): void {
-    for (const d of [this.userdataDir, this.dynamicPluginsDir, this.storageDir, this.scopedFsDir]) {
+    for (const d of [
+      this.userdataDir,
+      this.defaultWorkspaceDir,
+      this.dynamicPluginsDir,
+      this.storageDir,
+      this.scopedFsDir,
+    ]) {
       fs.mkdirSync(d, { recursive: true })
     }
     if (!fs.existsSync(this.bundlePath)) {

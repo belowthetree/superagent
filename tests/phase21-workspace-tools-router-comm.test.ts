@@ -19,6 +19,8 @@ import {
 import { AgentRouterService, AgentService } from '@superagent/builtin-plugins/host'
 import {
   DEFAULT_SEARCH_ROUTER_ID,
+  DEFAULT_WORKSPACE_DIR_NAME,
+  DEFAULT_WORKSPACE_ID,
   type AgentEvent,
   type LlmChatStreamRequest,
   type LlmChatStreamResult,
@@ -793,5 +795,84 @@ describe('Phase 21: Builtin workspace tools, router runtime selection & worker-r
     expect(releaseSection).toContain('always()')
     expect(releaseSection).toContain("needs.build.result == 'success'")
     expect(releaseSection).toContain('build-mac')
+  })
+
+  it('exposes built-in default workspace in router.workspace.list, protects it from delete, and defaults router.session.create into it with userdata/workspace cwd', async () => {
+    const { userdataDir, agent, agentRouter } = await createEnv()
+    await agent.updateConfig({
+      agents: {
+        subagents: [
+          {
+            id: 'sub-default-ws',
+            name: 'Default WS Worker',
+            description: 'General task and plugin helper',
+            providerKind: 'llm',
+            providerId: 'mock-test',
+            modelId: 'mock-v1',
+            enabled: true,
+          },
+        ],
+      },
+    })
+    let capturedCwd: string | undefined
+    agent.registerRuntime({
+      id: 'fake-ws-acp',
+      label: 'Fake WS ACP',
+      kind: 'external',
+      isAvailable: async () => ({ ok: true }),
+      sendTurn: async (req, emit) => {
+        capturedCwd = req.workspaceCwd
+        emit({
+          type: 'run-done',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          runtimeId: 'fake-ws-acp',
+          finalText: 'done',
+          steps: 1,
+          ts: Date.now(),
+        })
+      },
+    })
+
+    const expectedDefaultDir = path.join(userdataDir, DEFAULT_WORKSPACE_DIR_NAME)
+    const wsListTool = agent.toolRegistry.get('router.workspace.list')!
+    const wsDeleteTool = agent.toolRegistry.get('router.workspace.delete')!
+    const sesCreateTool = agent.toolRegistry.get('router.session.create')!
+
+    const listed = (await wsListTool.execute({}, makeToolCtx())) as Array<{
+      id: string
+      rootPath?: string
+      isDefault?: boolean
+    }>
+    const defaultWs = listed.find((w) => w.id === DEFAULT_WORKSPACE_ID)
+    expect(defaultWs).toBeDefined()
+    expect(defaultWs?.isDefault).toBe(true)
+    expect(defaultWs?.rootPath).toBe(expectedDefaultDir)
+
+    // Creating a session without workspaceId binds to DEFAULT_WORKSPACE_ID under default router
+    const created = (await sesCreateTool.execute(
+      { subagentId: 'sub-default-ws', title: 'Daily Task' },
+      makeToolCtx()
+    )) as { ok: boolean; session: { id: string; workspaceId?: string } }
+    expect(created.ok).toBe(true)
+    expect(created.session.workspaceId).toBe(DEFAULT_WORKSPACE_ID)
+
+    await agent.sendMessage({
+      sessionId: created.session.id,
+      prompt: 'write a file',
+      runtimeId: 'fake-ws-acp',
+    })
+    await new Promise((r) => setTimeout(r, 80))
+    expect(capturedCwd).toBe(expectedDefaultDir)
+
+    // router.workspace.delete rejects deleting default workspace and keeps its session
+    const delRes = (await wsDeleteTool.execute(
+      { workspaceId: DEFAULT_WORKSPACE_ID, deleteSessions: true },
+      makeToolCtx()
+    )) as { ok: boolean; code?: string }
+    expect(delRes.ok).toBe(false)
+    expect(delRes.code).toBe('DEFAULT_WORKSPACE_PROTECTED')
+    expect(await agent.getSession(created.session.id)).not.toBeNull()
+    expect(await agentRouter.listRouters()).toBeDefined()
   })
 })

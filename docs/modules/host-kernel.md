@@ -87,7 +87,7 @@ packages/host-kernel/
 | 文件 | 核心导出 | 职责说明 |
 | :--- | :--- | :--- |
 | `ipc-gateway.ts` | `IpcGatewayService`（`ctx.gateway`） | 挂载 `cordis:rpc` 与 `cordis:set-subs`；所有 `expose()` / `subscribeBus()` 绑定调用方 Cordis fiber 自动注销；按 `WebContents` ID 过滤 `cordis:event` 广播（`host:rebooted` 始终全局发送）；提供跨插件 `bus`。 |
-| `config-patch.ts` | `ConfigPatchService`（`ctx.configPatch`） | 合并 `desk.bundle.yml` + `desk.patch.yml`（监听外部变更 180ms 防抖）；原子写盘（临时文件 + `rename`）并保留 `.bak` 供回滚；管理 `layout.scene.json` 及按插件隔离的 `storage/` 与 `fs/`。 |
+| `config-patch.ts` | `ConfigPatchService`（`ctx.configPatch`） | 合并 `desk.bundle.yml` + `desk.patch.yml`（监听外部变更 180ms 防抖）；原子写盘（临时文件 + `rename`）并保留 `.bak` 供回滚；管理 `layout.scene.json`、默认工作区目录 `defaultWorkspaceDir`（`userdata/workspace`）及按插件隔离的 `storage/` 与 `fs/`。 |
 | `inspect-host.ts` | `InspectHostService`（`ctx.inspectHost`） | 收集实时 Cordis 服务、RPC、总线主题、主题 Token、插件列表与空闲画布坐标，并内嵌 `PLUGIN_SDK_DTS` 供 AI 造挂件注入上下文。 |
 | `asar-path.ts` | `rewriteAsarToUnpackedPath`、`resolveUnpackedPath` | 在打包态下将 `app.asar` 路径改写为 `app.asar.unpacked`，供 `esbuild` 二进制与 `tier2-worker.js` 访问。 |
 

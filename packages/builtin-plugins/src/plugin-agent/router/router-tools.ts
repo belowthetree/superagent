@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  DEFAULT_WORKSPACE_ID,
   RouterNotifyDismissInputSchema,
   RouterNotifyListInputSchema,
   RouterNotifyUserInputSchema,
@@ -127,6 +128,13 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     execute: async (input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
+      if (input.workspaceId === DEFAULT_WORKSPACE_ID) {
+        return {
+          ok: false,
+          code: 'DEFAULT_WORKSPACE_PROTECTED',
+          message: '内置默认工作区不可删除',
+        }
+      }
       const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
       if (!wsCheck.ok) return wsCheck
       const sessions = (await deps.ctx.agent.listSessions()).filter(
@@ -223,6 +231,13 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     execute: async (input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
+      if (input.workspaceId === DEFAULT_WORKSPACE_ID) {
+        return {
+          ok: false,
+          code: 'DEFAULT_WORKSPACE_PROTECTED',
+          message: '内置默认工作区不可删除',
+        }
+      }
       const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
       if (!wsCheck.ok) return wsCheck
       const { workspaceId, ...patch } = input
@@ -248,6 +263,13 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     execute: async (input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
+      if (input.workspaceId === DEFAULT_WORKSPACE_ID) {
+        return {
+          ok: false,
+          code: 'DEFAULT_WORKSPACE_PROTECTED',
+          message: '内置默认工作区不可删除',
+        }
+      }
       const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
       if (!wsCheck.ok) return wsCheck
       const ok = await deps.ctx.agent.deleteWorkspace(input.workspaceId, {
@@ -691,7 +713,7 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     visibility: 'router',
     risk: 'mutate',
     description:
-      '在范围内工作区新建普通工作区会话（传 groupId 时复用 add_agent 在目标组内追加页签）。必须传入已在「设置 → 智能体 → 子智能体设置」中配置并启用的 subagentId。',
+      '在范围内工作区新建普通工作区会话（传 groupId 时复用 add_agent 在目标组内追加页签；未指定 workspaceId 且默认工作区在作用域内时，自动落入默认工作区 ws-default）。必须传入已在「设置 → 智能体 → 子智能体设置」中配置并启用的 subagentId。',
     inputSchema: {
       type: 'object',
       required: ['subagentId'],
@@ -735,21 +757,30 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
         )
       }
 
-      if (input.workspaceId) {
-        const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
+      let resolvedWorkspaceId = input.workspaceId?.trim() || undefined
+      if (resolvedWorkspaceId) {
+        const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, resolvedWorkspaceId)
         if (!wsCheck.ok) return wsCheck
-      } else if (r.router.scope.mode !== 'all' && !r.router.scope.includeUngrouped) {
-        return {
-          ok: false,
-          code: 'OUT_OF_SCOPE',
-          message: '当前路由无权创建未分组会话，请指定范围内 workspaceId',
+      } else {
+        const defaultWsCheck = await deps.scopeGuard.assertWorkspaceInScope(
+          r.router,
+          DEFAULT_WORKSPACE_ID
+        )
+        if (defaultWsCheck.ok) {
+          resolvedWorkspaceId = DEFAULT_WORKSPACE_ID
+        } else if (r.router.scope.mode !== 'all' && !r.router.scope.includeUngrouped) {
+          return {
+            ok: false,
+            code: 'OUT_OF_SCOPE',
+            message: '当前路由无权创建未分组会话，请指定范围内 workspaceId',
+          }
         }
       }
 
       const created = await deps.ctx.agent.createSession({
         title: input.title?.trim() || matched.name,
         runtimeId: matched.runtimeId,
-        workspaceId: input.workspaceId,
+        workspaceId: resolvedWorkspaceId,
         sessionKind: 'worker',
         parentRouterId: r.router.id,
         subagentId: matched.id,
@@ -908,7 +939,8 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     source: 'builtin',
     visibility: 'router',
     risk: 'mutate',
-    description: '原子创建包含 1..12 个已配置子智能体页签的多 Agent 会话组',
+    description:
+      '原子创建包含 1..12 个已配置子智能体页签的多 Agent 会话组（未指定 workspaceId 且默认工作区在作用域内时，自动落入默认工作区 ws-default）',
     inputSchema: {
       type: 'object',
       required: ['agents'],
@@ -934,14 +966,23 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
     execute: async (input, toolCtx) => {
       const r = await requireRouter(toolCtx)
       if (!r.ok) return r
-      if (input.workspaceId) {
-        const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, input.workspaceId)
+      let resolvedWorkspaceId = input.workspaceId?.trim() || undefined
+      if (resolvedWorkspaceId) {
+        const wsCheck = await deps.scopeGuard.assertWorkspaceInScope(r.router, resolvedWorkspaceId)
         if (!wsCheck.ok) return wsCheck
-      } else if (r.router.scope.mode !== 'all' && !r.router.scope.includeUngrouped) {
-        return {
-          ok: false,
-          code: 'OUT_OF_SCOPE',
-          message: '当前路由无权创建未分组会话组，请指定范围内 workspaceId',
+      } else {
+        const defaultWsCheck = await deps.scopeGuard.assertWorkspaceInScope(
+          r.router,
+          DEFAULT_WORKSPACE_ID
+        )
+        if (defaultWsCheck.ok) {
+          resolvedWorkspaceId = DEFAULT_WORKSPACE_ID
+        } else if (r.router.scope.mode !== 'all' && !r.router.scope.includeUngrouped) {
+          return {
+            ok: false,
+            code: 'OUT_OF_SCOPE',
+            message: '当前路由无权创建未分组会话组，请指定范围内 workspaceId',
+          }
         }
       }
       if (!Array.isArray(input.agents) || input.agents.length === 0) {
@@ -969,7 +1010,7 @@ export function registerRouterTools(deps: RouterToolHostDeps): () => void {
       }
       const created = await deps.ctx.agent.createSessionGroup({
         title: input.title,
-        workspaceId: input.workspaceId,
+        workspaceId: resolvedWorkspaceId,
         tags: input.tags,
         parentRouterId: r.router.id,
         agents: specs,

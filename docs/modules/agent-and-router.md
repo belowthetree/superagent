@@ -127,7 +127,7 @@ packages/builtin-plugins/src/
 ### 3. 内置工具与 AI 造挂件自愈管线
 
 - **`tool-registry.ts`**：注册 32 项宿主工具，覆盖只读自省（`desktop.inspect`、`os.list_windows/list_displays/search_files/scan_apps`、`clipboard.read`、`widget.list/get_source`、`memory.recall`）、交互操控（`os.focus_window/launch_app/open_external/close_window/set_taskbar_mode`、`explorer.open`、`wm.*`、`deck.*`、`desktop.set_theme`）、挂件生命周期（`widget.create/modify/repair/remove`、`plugin.destroy`）、记忆与配置（`memory.remember/forget`、`config.patch`）。
-- **`workspace-tools.ts`**：提供 `fs.read_file`、`fs.list_dir`、`shell.exec` 三项工作区工具。
+- **`workspace-tools.ts`**：提供 `fs.read_file`、`fs.list_dir`、`shell.exec` 三项工作区工具。`AgentSessionStore` 自动维护内置默认工作区 `ws-default`（锚定 `userdata/workspace`，不可删除、不可改绑目录），路由 `router.session.create` / `create_group` 未指定 `workspaceId` 且作用域允许时默认落入该工作区。
 - **`widget-pipeline.ts`（`WidgetPipelineEngine`）**：编排「`inspectHost` 自省 → LLM 生成 JSON `{ manifest, sourceTsx }` → `jitCompiler` 内存编译 → `1500ms` 隐藏试挂载（`TRIAL_TIMEOUT_MS = 1500`）→ 最多 `3` 轮错误回填自愈（`MAX_HEAL_ATTEMPTS = 3`）→ 落盘至 `userdata/dynamic-plugins/` 并热挂载」。
 
 ### 4. 多 Agent 会话组（`session-groups.ts`）

@@ -4,6 +4,7 @@ import {
   DEFAULT_ROUTER_SKILL_POLICY,
   DEFAULT_ROUTER_TOOL_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
+  DEFAULT_SEARCH_ROUTER_TOOL_POLICY,
   MAX_MEMORY_LINES,
   RouterAgentConfigInputSchema,
   TriggerInstanceConfigInputSchema,
@@ -1532,8 +1533,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         allowRequestTargetOverride,
         session,
       })
+      const defaultTp =
+        router.id === DEFAULT_SEARCH_ROUTER_ID
+          ? DEFAULT_SEARCH_ROUTER_TOOL_POLICY
+          : DEFAULT_ROUTER_TOOL_POLICY
       const toolPolicy =
-        router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : DEFAULT_ROUTER_TOOL_POLICY
+        router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : defaultTp
       const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
       const skillsPromptBlock = this.skillRegistry.formatPromptBlock(router, allowedTools)
       if (skillsPromptBlock) {
@@ -2093,8 +2098,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     cfg: AgentConfig | null,
     runtimeId?: string
   ): AgentToolSummary[] {
+    const defaultTp =
+      router.id === DEFAULT_SEARCH_ROUTER_ID
+        ? DEFAULT_SEARCH_ROUTER_TOOL_POLICY
+        : DEFAULT_ROUTER_TOOL_POLICY
     const toolPolicy =
-      router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : DEFAULT_ROUTER_TOOL_POLICY
+      router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : defaultTp
     return this.ownerCtx.agent.listTools().filter((tool) =>
       isRouterToolSummaryAllowed(tool, {
         toolPolicy,

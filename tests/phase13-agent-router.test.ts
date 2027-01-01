@@ -173,7 +173,8 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
     const def = routers.find((r) => r.id === DEFAULT_SEARCH_ROUTER_ID)
     expect(def).toBeDefined()
     expect(def?.scope.mode).toBe('all')
-    expect(def?.toolPolicy.allow).toEqual(['router.*'])
+    expect(def?.toolPolicy.allow).toEqual(['router.*', 'widget.*'])
+    expect(def?.toolPolicy.includeDesktopTools).toBe(true)
 
     const allowedRoot = path.join(dir, 'allowed-root')
     const outsideRoot = path.join(dir, 'outside-root')
@@ -1912,6 +1913,7 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
     expect(listedNames).toContain('router__workspace__list')
     expect(listedNames).toContain('router__comm__ask')
     expect(listedNames).toContain('router__trigger__create')
+    expect(listedNames).toContain('widget__create')
     expect(listedNames).not.toContain('desktop__inspect')
 
     // 真实工具调用与事件广播

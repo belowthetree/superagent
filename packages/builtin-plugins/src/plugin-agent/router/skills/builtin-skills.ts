@@ -16,6 +16,7 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
 ## 核心原则
 1. **先查后改，严禁编造 ID**：执行 \`inspect\`、\`update\`、\`delete\` 或向会话派发前，先调用 \`router.workspace.list\` 或 \`router.session.list\` 获取真实的 \`workspaceId\` / \`sessionId\`。
 2. **复用优先于新建**：为某个工作区执行任务前，先用 \`router.session.list({ workspaceId })\` 检查是否已有空闲或相关的普通会话；仅在无合适会话、任务需隔离或用户明确要求时调用 \`router.session.create\`。
+   - **默认工作区 \`ws-default\`**：系统在默认数据目录下内置了不可删除的默认工作区 \`ws-default\`（\`默认工作区\`，位于 \`userdata/workspace\`，\`isDefault: true\`）；日常文件编写、脚本或未指定项目仓库的任务优先使用 \`ws-default\`（可按子目录组织项目，且省略 \`workspaceId\` 时若在作用域内也会自动落入该工作区），无需每次新建工作区。
 3. **多 Agent 页签协同边界**：
    - 同任务多角色协作或多模型对比优先使用 \`router.session.create_group\` 或 \`router.session.add_agent\` 在同一会话组内挂载多个 Agent 页签；
    - 不相关或跨工作区的任务应新建独立会话；
@@ -111,7 +112,7 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
   {
     id: 'guide-plugin-development',
     name: '插件编写与打包开发指引',
-    description: '编写 superagent 插件（Tier 0/1/2、桌面挂件与顶部贴边抽屉、Sandbox SDK、路由扩展与 .deskp v2 预构建打包）的规范、安全边界与派发指引',
+    description: '编写 superagent 沙箱插件（Tier 1 轻量挂件、Tier 2 独立进程 .deskp v2 预构建包、桌面画布与顶部贴边抽屉、Sandbox SDK 与路由扩展）的规范、安全边界与派发指引',
     source: 'builtin',
     tags: ['plugin', 'widget', 'sandbox', 'deskp', 'development', 'guide'],
     requiredTools: ['widget.*', 'router.comm.*', 'router.session.*'],
@@ -119,15 +120,14 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
     content: `# 插件编写与打包开发指引
 
 ## 一、执行路径选择
-1. **轻量桌面挂件 / 顶部贴边抽屉（Tier 1）**：若当前路由已放行 \`widget.*\`，配合 \`guide-widgets-memory\` 直接走 \`widget.create\`，或 \`widget.list\` → \`widget.get_source\` → \`widget.modify\` / \`widget.repair\`。
-2. **Tier 2 独立进程重型插件（\`.deskp\` v2）或 Tier 0 官方内置插件**：配合 \`guide-router-workspace\` / \`guide-router-comm\` 选定合适代码子智能体派发工作区子会话开发，并在派发提示词中附带下方清单契约、安全红线与打包验证要求。
-3. **开发咨询**：仅询问插件写法时，直接按本指引给出选型建议与最小骨架。
+1. **路径一（默认首选）：Tier 1 轻量挂件 / 顶部贴边抽屉** —— 总控路由默认已开启 \`includeDesktopTools: true\` 并放行 \`widget.*\`，配合 \`guide-widgets-memory\` 直接调用 \`widget.create\`，或 \`widget.list\` → \`widget.get_source\` → \`widget.modify\` / \`widget.repair\`，自动完成自省、内存 JIT 编译、1500ms 试挂载自愈与落盘热挂载。若当前自定义路由未放行 \`widget.*\`，可提示用户在路由设置开启或委派总控路由。
+2. **路径二：Tier 2 独立进程重型插件（\`superagent-deskp-v2\` 预构建包）** —— 当需要第三方纯 JS/TS npm 依赖、多文件、\`assets/\` 静态资源或自动运行的后台脚本（\`host.cjs\`）时，配合 \`guide-router-workspace\` / \`guide-router-comm\` 派发工作区代码子会话编写（若用户未指定其他仓库，直接在内置默认工作区 \`ws-default\`（\`默认工作区\`，\`userdata/workspace\`）下新建或复用子会话，并在独立子目录如 \`plugins/<plugin-id>/\` 中开发），使用 \`esbuild\` 等通用打包工具自行产出合法 \`superagent-deskp-v2\` JSON 格式 \`.deskp\` 文件（不依赖 superagent 源码仓库，不要求包内携带 \`sourceTsx\`），完成后由用户在桌面编辑态手动导入安装。
+3. **开发咨询** —— 仅询问插件写法时，直接按本指引给出 Tier 1 / Tier 2 选型建议与最小骨架。
 
 ## 二、形态选型表
 
 | 层级 | 前端容器 | 后端环境 | 分发形式 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 0** | 宿主同树按 \`WindowRole\` 懒加载 | 主进程 Host Cordis \`Service\` | 仓库 \`packages/builtin-plugins\` | 官方核心桌面与路由能力 |
 | **Tier 1** | 跨源 \`iframe\`（\`plugin://<id>/index.html\`） | 无自动后端（\`runTier1HostScript\` 仅预留原语，不自动执行） | \`source-jit\` / \`superagent-deskp-v1\` | 单文件轻量挂件、AI 即时生成 |
 | **Tier 2** | 独立 \`WebContentsView\` | 独立 \`utilityProcess\` + \`node:vm\` | \`prebuilt-bundle\` / \`superagent-deskp-v2\` | 含纯 JS/TS npm 依赖、需强隔离与熔断 |
 
@@ -141,21 +141,26 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
 - **16 项 \`PLUGIN_PERMISSIONS\`（最小权限声明）**：\`fs.scoped\`、\`clipboard.read\`、\`clipboard.write\`、\`clipboard.history\`、\`shell.open\`、\`os.window\`、\`sys.notify\`、\`sys.media\`、\`sys.audio\`、\`sys.quickSettings\`、\`llm.chat\`、\`bus.pub\`、\`bus.sub\`、\`router.trigger.emit\`、\`router.read\`、\`router.manage\`。其中 **14 项**属敏感权限（第三方首次调用触发弹窗授权）；**\`bus.pub\` 与 \`bus.sub\` 声明后直接放行不弹窗**。
 - \`storage.*\` 与 \`dock.*\` 无需额外权限；禁止沙箱调用 \`*.configure\` 与 \`nativeSystem.*\`。
 
-## 四、Tier 1 / Tier 2 编写与安全红线
+## 四、Tier 1 / Tier 2 编写、独立打包与安全红线
 ### Tier 1（\`source-jit\`）
 - 单文件 \`source.tsx\`，必须默认导出 React 19 函数组件 \`export default function Widget({ props, sdk, theme })\`。
 - 前端仅允许裸导入 \`react\`、\`react-dom/client\`、\`lucide-react\`（重写至 \`plugin://shared-runtime/*.js\`）；严禁 \`node:*\`、\`electron\`、\`koffi\`、第三方 npm 包以及 \`./\`、\`../\`、\`/\` 相对/绝对导入。
 - **Tier 1 \`hostJs\` 不会自动执行**：\`runTier1HostScript\` 目前仅为宿主预留 VM 原语，挂载生命周期不拉起它（\`widget.create\` 也只消费 \`manifest\` 与 \`sourceTsx\`）。需要自动后台脚本必须选用 Tier 2。
 
-### Tier 2（\`prebuilt-bundle\` / \`superagent-deskp-v2\`）
-- 标准目录：\`manifest.json\`、\`src/index.tsx\`、可选 \`src/host.ts\`、可选 \`assets/\`（禁止与保留名 \`manifest.json\` / \`bundle.js\` / \`host.js\` / \`host.cjs\` / \`source.tsx\` / \`index.html\` 冲突）。
-- 前端可打包任意纯 JS/TS npm 依赖；\`react\` / \`react/jsx-runtime\` / \`react-dom/client\` / \`lucide-react\` 必须 external 映射至 \`plugin://shared-runtime/*.js\` 以保持单 React 实例。
-- 后端 \`src/host.ts\`（编译为 \`host.cjs\`）：导出 \`export function activate(api)\` 或 \`module.exports = (api) => {}\`；**顶层加载与 \`activate\` 同步执行各有 \`2000ms\` VM 超时**；全局注入 \`superagentHost\`（\`pluginId\`、\`emitBus\`、\`emitTrigger\`、\`reportTriggerProgress\`、\`replyTriggerCommand\`、\`onTriggerCommand\`）、\`emitBus\`、受控 \`fetch\`（仅 \`method/headers/body\` 与 \`text()/json()\`，且 **\`init.body\` 仅支持 \`string\`**，非字符串会被丢弃）、定时器及 \`Buffer/URL/URLSearchParams/TextEncoder/TextDecoder\`。
+### Tier 2（\`prebuilt-bundle\` / \`superagent-deskp-v2\`，独立构建）
+- 独立插件项目结构：\`manifest.json\`、\`src/index.tsx\`、可选 \`src/host.ts\`、可选 \`assets/\`（禁止与保留名 \`manifest.json\` / \`bundle.js\` / \`host.js\` / \`host.cjs\` / \`source.tsx\` / \`index.html\` 冲突）。
+- **前端 \`bundleJs\`**（ESM，\`platform: 'browser'\`，\`target: 'es2022'\`）：内联第三方纯 JS/TS npm 依赖；必须将共享运行时重写为外部 ESM 导入以维持单 React 实例：
+  - \`react\` → \`plugin://shared-runtime/react.js\`
+  - \`react/jsx-runtime\` 与 \`react/jsx-dev-runtime\` → \`plugin://shared-runtime/react-jsx-runtime.js\`
+  - \`react-dom/client\` → \`plugin://shared-runtime/react-dom-client.js\`
+  - \`lucide-react\` → \`plugin://shared-runtime/lucide-react.js\`（注意仅命名导出 \`export *\`，无默认导出）
+  - 除 \`plugin://shared-runtime/*\` 与 \`./*\` 外不得保留任何未打包裸导入。打包入口须自行 \`createRoot(document.getElementById('root'))\` 挂载、订阅 \`window.superagent.__onPropsChange\` / \`__onThemeChange\`、在首帧 \`requestAnimationFrame\` 调用 \`window.superagent.__notifyMounted()\`，并用 React \`ErrorBoundary\` 调用 \`window.superagent.__reportError({ message, stack, phase })\`。
+- **可选后端 \`hostCjs\`**（CJS，\`platform: 'node'\`，\`target: 'node20'\`）：导出 \`export function activate(api)\` 或 \`module.exports = (api) => {}\`；**顶层加载与 \`activate\` 同步执行各有 \`2000ms\` VM 超时**；全局注入 \`superagentHost\`（\`pluginId\`、\`emitBus\`、\`emitTrigger\`、\`reportTriggerProgress\`、\`replyTriggerCommand\`、\`onTriggerCommand\`）、\`emitBus\`、受控 \`fetch\`（仅 \`method/headers/body\` 与 \`text()/json()\`，且 **\`init.body\` 仅支持 \`string\`**，非字符串会被丢弃）、定时器及 \`Buffer/URL/URLSearchParams/TextEncoder/TextDecoder\`。
 - Worker 内**无 \`storage\` / \`fs\` API**（持久化须由前端 \`sdk.storage\` / \`sdk.fs\` 处理）；未声明 \`bus.pub\` 时 \`emitBus\` 会被宿主静默丢弃。
 - 后端 \`require()\` 仅开放 10 个纯 JS 内置模块：\`buffer\`、\`events\`、\`stream\`、\`string_decoder\`、\`url\`、\`util\`、\`crypto\`、\`zlib\`、\`querystring\`、\`path\`。
 - 严禁 \`fs\`、\`child_process\`、\`net\`、\`http\`、\`https\`、\`worker_threads\`、\`vm\`、\`module\`、\`electron\`、\`koffi\`、\`.node\` 原生插件、\`process.dlopen\` 及动态 \`import()\` / 动态 \`require()\`。
-- 体积限制：\`bundleJs <= 5MB\`、\`hostCjs <= 5MB\`、\`assets <= 20MB\`；\`engines\` 需声明 \`{ superagent: ">=0.1.0 <1.0.0", sdkProtocol: 1 }\`；\`nativeAddons\` 默认禁止导入。
-- 打包命令：\`pnpm pack:plugin <pluginDir> [--out <file.deskp>] [--entry <rel>] [--host <rel>] [--include-source]\`。注意：\`scripts/superagent-pack.mjs\` 当前 \`VALID_MOUNT_MODES\` 暂未包含 \`edge-dock\`，打包顶部贴边 v2 包前需先确认并同步扩展该校验。
+- **\`.deskp\` v2 JSON 产物结构**：\`{ format: 'superagent-deskp-v2', exportedAt, manifest, bundleJs, hostCjs?, assets?, sha256 }\`；\`manifest\` 必含 \`buildMode: 'prebuilt-bundle'\`、\`engines: { superagent: '>=0.1.0 <1.0.0', sdkProtocol: 1 }\`、\`externals\`、\`bundledDependencies\`、\`hasHostScript\`；\`assets\` 为相对路径到 base64 映射（禁含 \`..\`/\`\\\` 与保留名）；体积限制：\`bundleJs <= 5MB\`、\`hostCjs <= 5MB\`、\`assets <= 20MB\`；\`nativeAddons\` 默认禁止导入；不要求携带 \`sourceTsx\`。
+- **\`sha256\` 规范算法**：对 \`{ assets, bundleJs, hostCjs, manifest, sourceTsx }\`（\`assets\` 去掉可选 \`assets/\` 前缀并按 key 排序，无则 \`{}\`；\`hostCjs\` / \`sourceTsx\` 无则 \`""\`）做**递归按键名排序的确定性 JSON 序列化**（跳过 \`undefined\` 键），计算 UTF-8 SHA-256 的 64 位小写十六进制摘要。
 
 ## 五、SDK 与宿主扩展要点
 - **\`window.superagent\`（\`props.sdk\`）**：\`storage\`、\`fs\`、\`clipboard\`、\`shell\`、\`os\`、\`llm\`、\`bus\`、\`dock\`（\`getState/setPinned/collapse/setAutoHidePaused/onStateChange\`）、\`router\`、\`call\`。
@@ -169,10 +174,9 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
 - 扁平化规则：纯色不透明表面、无渐变、无模糊、无裸色值，数字 \`fontVariantNumeric: 'tabular-nums'\`；圆角使用 \`var(--desk-radius-xs)\`（6px）/ \`var(--desk-radius-sm)\`（8px）/ \`var(--desk-radius)\`（10px，卡片档）/ \`var(--desk-radius-lg)\`（14px），不存在 \`--desk-radius-md\`。
 - CSP 禁止外链脚本，静态资源放 \`assets/\` 并通过 \`plugin://<id>/assets/<path>\` 引用。
 
-## 七、验证步骤
-- **Tier 1**：依赖 1500ms 试挂载观察窗与报错自愈，确认无编译/运行时错误且正常卸载定时器与订阅。
-- **Tier 2**：执行 \`pnpm pack:plugin <pluginDir>\` 检查输出包与 \`bundledDependencies\` / \`sha256\`，并跑 \`tests/phase7-prebuilt-bundle.test.ts\` 与 \`tests/sandbox-and-os-bridge.test.ts\`。
-- **Tier 0**：涉及仓库代码修改时运行 \`pnpm vitest run tests/flat-ui-guard.test.ts\` 与 \`pnpm typecheck\` 及相关测试。`,
+## 七、验证与交付步骤
+- **Tier 1**：依赖 \`widget.create\` / \`widget.modify\` / \`widget.repair\` 的 1500ms 试挂载观察窗与报错自愈，确认无编译/运行时错误且卸载时清理定时器与总线订阅。
+- **Tier 2**：子会话在独立工作区自检 \`.deskp\` v2 JSON 字段、\`bundleJs\`/\`hostCjs\`/\`assets\` 体积上限、无禁用模块与动态 \`import\`/\`require\`、\`plugin://shared-runtime/*\` 重写正确且 \`sha256\` 校验一致，随后交付 \`.deskp\` 文件路径由用户在桌面编辑态手动导入，通过宿主五步安全校验与实机挂载验证。`,
   },
   {
     id: 'guide-desktop-windows',

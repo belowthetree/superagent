@@ -40,6 +40,7 @@ import {
   DEFAULT_AGENT_CONFIG,
   DEFAULT_AGENT_TOOLS_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
+  DEFAULT_WORKSPACE_ID,
   type AgentSessionDetail,
   type AgentSessionMessage,
   type AgentSessionMeta,
@@ -1585,7 +1586,7 @@ describe('Phase 18: Paseo-inspired tool usage, MCP server, usage monitor, slash 
       normalizeWorkspaceDir: (p: string) => string
       resolveDefaultNewSessionWorkspaceId: (
         sessions: ReadonlyArray<{ id: string; workspaceId?: string }>,
-        workspaces: ReadonlyArray<{ id: string }>,
+        workspaces: ReadonlyArray<{ id: string; isDefault?: boolean }>,
         activeSessionId: string | null,
         preferredWorkspaceId?: string | null
       ) => string | undefined
@@ -1623,6 +1624,24 @@ describe('Phase 18: Paseo-inspired tool usage, MCP server, usage monitor, slash 
     ).toBeUndefined()
     expect(resolveDefaultNewSessionWorkspaceId(testSessions, testWs, 's-router')).toBeUndefined()
     expect(resolveDefaultNewSessionWorkspaceId(testSessions, testWs, null)).toBeUndefined()
+
+    // When default workspace exists, null/router/ungrouped fall back to it while s-ws stays in ws-1
+    const testWsWithDefault = [
+      { id: DEFAULT_WORKSPACE_ID, isDefault: true },
+      ...testWs,
+    ]
+    expect(resolveDefaultNewSessionWorkspaceId(testSessions, testWsWithDefault, 's-ws')).toBe(
+      'ws-1'
+    )
+    expect(
+      resolveDefaultNewSessionWorkspaceId(testSessions, testWsWithDefault, 's-ungrouped')
+    ).toBe(DEFAULT_WORKSPACE_ID)
+    expect(resolveDefaultNewSessionWorkspaceId(testSessions, testWsWithDefault, 's-router')).toBe(
+      DEFAULT_WORKSPACE_ID
+    )
+    expect(resolveDefaultNewSessionWorkspaceId(testSessions, testWsWithDefault, null)).toBe(
+      DEFAULT_WORKSPACE_ID
+    )
 
     // OSBridgeService.pickDirectory(parentWindow) passes valid visible parent and falls back otherwise
     const dialogCalls: Array<{ arity: number; parent?: unknown; options?: unknown }> = []

@@ -1454,6 +1454,9 @@ export interface AgentApprovalRecord {
   ts: number
 }
 
+export const DEFAULT_WORKSPACE_ID = 'ws-default'
+export const DEFAULT_WORKSPACE_DIR_NAME = 'workspace'
+
 export interface AgentWorkspace {
   id: string
   name: string
@@ -1466,8 +1469,16 @@ export interface AgentWorkspace {
   tags?: string[]
   description?: string
   ownerRouterId?: string
+  /** 是否为宿主内置默认工作区（锚定在 userdata/workspace，不可删除） */
+  isDefault?: boolean
   createdAt: number
   updatedAt: number
+}
+
+export function isDefaultWorkspace(
+  ws?: Pick<AgentWorkspace, 'id' | 'isDefault'> | null
+): boolean {
+  return Boolean(ws && (ws.isDefault || ws.id === DEFAULT_WORKSPACE_ID))
 }
 
 export interface AgentSessionMeta {

@@ -170,7 +170,7 @@ export interface RouterAgentConfig {
 `Spotlight (Alt + Space → Ctrl + Enter)` → `App.tsx` 传入 `{ role: 'search', initialPrompt, autoSend }` → `AgentPanel.tsx` 调用 `agent.sendMessage({ role: 'search', ... })` → `AgentService` 读取 `cfg.agents.searchAgent`。
 
 ### 改动范围与防错位契约
-1. **默认路由自动初始化**：首次加载 `RouterStore` 且无路由记录时，自动创建内置默认路由 `router-search-default`（`scope.mode = 'all'`，`allowCreateWorkspace = true`，`sessionStrategy = 'persistent'`，`toolPolicy.allow = ['router.*']`），并保留禁用/替换能力。
+1. **默认路由自动初始化**：首次加载 `RouterStore` 且无路由记录时，自动创建内置默认路由 `router-search-default`（`scope.mode = 'all'`，`allowCreateWorkspace = true`，`sessionStrategy = 'persistent'`，`toolPolicy = { allow: ['router.*', 'widget.*'], includeDesktopTools: true }`；自定义路由仍默认 `allow = ['router.*']`、`includeDesktopTools = false`），并保留禁用/替换能力。
 2. **后端按「会话身份」优先路由（防追问掉出路由模式）**：
    - `AgentService.sendMessage` 入口先检查目标 `sessionId`：
      - **只要已存在会话的 `sessionKind === 'router'` 且关联了 `routerId`**，无论请求是否携带 `role: 'search'`，也无论前端是否显式传入了 `runtimeId / providerId`（例如用户从侧栏点回该路由会话或点击过模型选择器后追问），都**强制交由 `ctx.agentRouter.dispatchToRouterSession(routerId, sessionId, req)` 执行**，保证路由 System Prompt、`ScopeGuard` 与 `visibility: 'router'` 工具永不丢失。

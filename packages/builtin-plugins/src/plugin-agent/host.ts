@@ -12,6 +12,7 @@ import {
   DEFAULT_AGENT_TOOLS_POLICY,
   DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
   DEFAULT_SEARCH_ROUTER_ID,
+  DEFAULT_WORKSPACE_ID,
   MAX_ACTIVE_AGENTS_PER_SESSION,
   MAX_TOTAL_AGENTS_PER_SESSION,
   canonicalizeToolArgs,
@@ -555,7 +556,11 @@ export class AgentService extends Service implements AgentServiceContract {
       })
     )
     this.syncExternalRuntimes(DEFAULT_AGENT_CONFIG)
-    void Promise.all([this.providerCache.load(), this.ownerCtx.configPatch.getMerged()])
+    void Promise.all([
+      this.providerCache.load(),
+      this.ownerCtx.configPatch.getMerged(),
+      this.sessionStore.listWorkspaces(),
+    ])
       .then(([, merged]) => {
         const liveLlms = new Map(
           this.ownerCtx.llm.listProviders().map((p) => [p.id, p.hasApiKey])
@@ -2904,6 +2909,7 @@ export class AgentService extends Service implements AgentServiceContract {
   }
 
   async deleteWorkspace(id: string, opts?: { deleteSessions?: boolean }): Promise<boolean> {
+    if (id === DEFAULT_WORKSPACE_ID) return false
     const targetSessionIds: string[] = []
     if (opts?.deleteSessions) {
       const allSessions = await this.sessionStore.listSessions().catch(() => [])

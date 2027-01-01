@@ -35,6 +35,7 @@ import {
   REASONING_EFFORT_OPTIONS,
   enrichProviderModeOption,
   getDeckDirections,
+  isDefaultWorkspace,
   isLocalAgentRuntimeConfig,
   normalizeMemoryLine,
   resolveNextModeId,
@@ -632,6 +633,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const isHome = variant === 'home'
   const [sessions, setSessions] = useState<AgentSessionMeta[]>(() => initialSessions ?? [])
   const [workspaces, setWorkspaces] = useState<AgentWorkspace[]>([])
+  const workspacesRef = useRef<AgentWorkspace[]>([])
+  workspacesRef.current = workspaces
   const [activeSessionId, setActiveSessionId] = useState<string | null>(
     () => initialActiveSession?.id ?? null
   )
@@ -2536,9 +2539,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           reasoningEffortRef.current && reasoningEffortRef.current !== 'default'
             ? reasoningEffortRef.current
             : undefined
+        const defaultWsId = !useSearchRole
+          ? workspacesRef.current.find((w) => isDefaultWorkspace(w))?.id
+          : undefined
         const created = await rpc
           .invoke<AgentSessionDetail>('agent.createSession', {
             runtimeId: useSearchRole ? 'builtin' : sessionRuntimeId,
+            ...(defaultWsId ? { workspaceId: defaultWsId } : {}),
             ...(!useSearchRole
               ? {
                   providerKind: target.providerKind,

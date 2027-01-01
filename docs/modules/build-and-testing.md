@@ -72,6 +72,7 @@ userdata/
 ├── desk.patch.yml.bak          # 回滚备份（供看门狗与恢复页使用）
 ├── layout.scene.json           # Scene Graph 画布挂件几何与主题配置
 ├── notifications.json          # 路由通知中心活跃与历史持久化（运行时生成）
+├── workspace/                  # 内置默认工作区（ws-default），供日常与插件任务直接读写文件
 ├── dynamic-plugins/            # AI 生成或导入的动态插件源码/bundle/assets
 ├── storage/                    # 各插件隔离 KV JSON 存储（<pluginId>.json）
 ├── fs/                         # 各插件受限沙箱文件系统目录
