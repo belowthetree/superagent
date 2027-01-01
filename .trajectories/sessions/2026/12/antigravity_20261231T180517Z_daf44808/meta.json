@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0.0",
+  "session_id": "daf44808-88a3-4b51-aa9c-8d563fdc21bf",
+  "platform": "antigravity",
+  "otc_version": "0.1.0",
+  "models_used": [
+    "gemini-pro-orchestrator-neon",
+    "gemini-flash-worker-agy"
+  ],
+  "started_at": "2026-12-31T18:05:17Z",
+  "updated_at": "2027-01-01T02:58:40Z",
+  "turn_count": 3,
+  "step_count": 142,
+  "token_summary": {
+    "input_tokens": 2816309,
+    "cache_read_tokens": 36388632,
+    "output_tokens": 287178
+  },
+  "storage": {
+    "format": "atif",
+    "atif_file": "trajectory.atif.jsonl",
+    "blob_count": 0
+  },
+  "git": {
+    "remote_url": "https://github.com/belowthetree/superagent.git",
+    "branch": "main",
+    "base_commit": "1268cc37b9c5f85bc5cf2db6c4fb6802ae0a0d9d",
+    "head_commit": "d27e93582c17981bcba7b24b12ab842de62f703d",
+    "commits_created": [
+      "d27e93582c17981bcba7b24b12ab842de62f703d"
+    ],
+    "diff_stat": {
+      "files_changed": 28,
+      "insertions": 3555,
+      "deletions": 818
+    }
+  },
+  "subagents": [],
+  "redaction": {
+    "engine_version": "0.1.0",
+    "total_redactions": 401,
+    "counts_by_category": {
+      "auth_token": 1,
+      "home_path": 31,
+      "private_ip": 9,
+      "workspace_path": 360
+    },
+    "quarantined": false
+  },
+  "outcome_signals": {
+    "last_test_command": "node --input-type=module -e \"\nimport fs from 'node:fs';\nimport path from 'node:path';\nimport { createServer } from 'vite';\n\nconst server = await createServer({ configFile: 'vitest.config.ts', server: { middlewareMode: true }, appType: 'custom' });\ntry {\n  const { trimMessageForRemote, fitTimelineMessagesToBudget } = await server.ssrLoadModule('/packages/builtin-plugins/src/plugin-remote-bridge/timeline-projector.ts');\n  const { buildConversationTurns } = await server.ssrLoadModule('/packages/builtin-plugins/src/plugin-agent/conversation-model.ts');\n  const dir = 'userdata/agent/sessions';\n  const files = fs.readdirSync(dir).filter(f => f.endsWith('.json') && f !== 'index.json');\n  for (const f of files) {\n    const raw = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));\n    const visible = (raw.messages || []).filter(m => !(m.role === 'tool' || (m.role === 'system' && m.kind !== 'summary' && m.kind !== 'error')));\n    const last20 = visible.slice(-20);\n    const trimmed = last20.map(m => trimMessageForRemote(m));\n    const fitted = fitTimelineMessagesToBudget(trimmed, visible.length > 20);\n    const totalBytes = Buffer.byteLength(JSON.stringify(fitted.messages), 'utf8');\n    const turns = buildConversationTurns(fitted.messages);\n    const rawTurns = buildConversationTurns(last20);\n    const trimmedFinalTexts = turns.reduce((a, t) => a + (t.entryKind === 'turn' ? t.finalReplyBlocks.length : 0), 0);\n    const rawFinalTexts = rawTurns.reduce((a, t) => a + (t.entryKind === 'turn' ? t.finalReplyBlocks.length : 0), 0);\n    console.log(f, '| kept:', fitted.messages.length + '/' + last20.length, '| fittedKB:', (totalBytes/1024).toFixed(1), '| turns:', turns.length, '| finalTexts:', rawFinalTexts, '->', trimmedFinalTexts, '| hasOlder:', fitted.hasOlder);\n  }\n} finally {\n  await server.close();\n}\n\"",
+    "last_test_exit_code": 0,
+    "last_build_exit_code": 0
+  }
+}

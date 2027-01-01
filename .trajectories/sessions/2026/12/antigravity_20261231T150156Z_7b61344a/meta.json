@@ -8,13 +8,13 @@
     "gemini-flash-worker-agy"
   ],
   "started_at": "2026-12-31T15:01:56Z",
-  "updated_at": "2026-12-31T17:48:27Z",
-  "turn_count": 9,
-  "step_count": 292,
+  "updated_at": "2027-01-01T03:09:48Z",
+  "turn_count": 14,
+  "step_count": 401,
   "token_summary": {
-    "input_tokens": 6101164,
-    "cache_read_tokens": 81354433,
-    "output_tokens": 896149
+    "input_tokens": 9179904,
+    "cache_read_tokens": 109620561,
+    "output_tokens": 1054265
   },
   "storage": {
     "format": "atif",
@@ -25,37 +25,42 @@
     "remote_url": "https://github.com/belowthetree/superagent.git",
     "branch": "main",
     "base_commit": "d21f14627d0baa048d75f6292c810aa96ada749f",
-    "head_commit": "30b8eefa66af163da050bc7a5e00493787fd0ccc",
+    "head_commit": "d27e93582c17981bcba7b24b12ab842de62f703d",
     "commits_created": [
+      "d27e93582c17981bcba7b24b12ab842de62f703d",
+      "1268cc37b9c5f85bc5cf2db6c4fb6802ae0a0d9d",
+      "428fc0b6fa4bfea4504abdddad656253fba15afa",
+      "9d6cf06742d0269ccd5ab951b1832ec1f24e80e7",
       "30b8eefa66af163da050bc7a5e00493787fd0ccc"
     ],
     "diff_stat": {
-      "files_changed": 105,
-      "insertions": 28262,
-      "deletions": 9649
+      "files_changed": 139,
+      "insertions": 31473,
+      "deletions": 10087
     }
   },
   "subagents": [],
   "redaction": {
     "engine_version": "0.1.0",
-    "total_redactions": 1322,
+    "total_redactions": 1785,
     "counts_by_category": {
-      "api_key": 2,
+      "api_key": 3,
       "auth_token": 1,
       "aws_key": 1,
       "github_token": 1,
       "gitlab_token": 1,
-      "home_path": 70,
+      "high_entropy_secret": 1,
+      "home_path": 260,
       "jwt": 1,
       "private_key": 1,
       "slack_token": 1,
       "url_credential": 1,
-      "workspace_path": 1242
+      "workspace_path": 1513
     },
     "quarantined": false
   },
   "outcome_signals": {
-    "last_test_command": "pnpm test",
+    "last_test_command": "pnpm typecheck && pnpm exec electron-vite build && pnpm exec vitest run tests/phase11-file-explorer.test.ts tests/phase10-agent-deck.test.ts tests/native-core-transport.test.ts tests/sandbox-and-os-bridge.test.ts",
     "last_test_exit_code": 0
   }
 }
