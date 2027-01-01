@@ -2,7 +2,7 @@
 
 > 返回总览：[`设计方案.md`](./设计方案.md) ｜ 上游依赖：[`07-智体Agent架构.md`](./07-智体Agent架构.md)、[`16-会话多Agent页签与路由协同管理.md`](./16-会话多Agent页签与路由协同管理.md)、[`17-移动端远程连接与APK客户端架构.md`](./17-移动端远程连接与APK客户端架构.md)、[`18-界面视觉统一与扁平化改造方案.md`](./18-界面视觉统一与扁平化改造方案.md)
 >
-> **状态**：Stage 1 设计定稿（已根据 `agy-carbon` 架构审查完成全部 `3 P0 + 6 P1 + 3 P2` 修订），待复核后按 Phase 33.1–33.5 推进实施（本文档不含任何业务源码改动）。
+> **状态**：**已完成实施并按用户决策切换为「纯用户主动打开」模式**（详见文末 **§八、实施记录与用户主动模式转向**；原 Stage 1–Phase 33.5 的 Agent 工具 `session.pane.*`、`pane-tools.ts`、`sessionUi` 分组、`requiresUiSession` 与提示词引导均已彻底移除，仅保留底层瘦身存储、安全渲染、桌面/移动端分栏 UI 与 **11 项** Host/Remote RPC）。
 
 ---
 
@@ -208,7 +208,9 @@ packages/builtin-plugins/src/plugin-agent/panes/
 
 ---
 
-## 四、 Agent 工具契约、作用域隔离与安全治理
+> **注意（转向说明）**：本文档 §一–§七 保留 Phase 33 初版设计脉络；实际落地代码已按用户后续要求**移除 Agent 自主创建分栏的工具能力**，全部改为用户点击聊天文件/代码/Diff 或通过常驻启动器主动打开（具体最终契约以 §五.4 / §六.2 / §八 为准）。
+
+## 四、 Agent 工具契约、作用域隔离与安全治理（已于转向后移除）
 
 ### 4.1 精简高内聚 4 工具契约（兼容 Builtin LLM & ACP/Codex 环回 MCP）
 
@@ -552,6 +554,8 @@ sequenceDiagram
 
 | RPC 方法 | 参数 | 返回 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `agent.openSessionPane` | `(sessionId, input)` | `SessionPaneOpenResult` | 用户主动打开/覆盖指定分栏（经 `SessionPaneOpenInputSchema` 校验，支持 `userInitiated`） |
+| `agent.openSessionFilePane` | `(sessionId, input)` | `SessionPaneOpenResult` | 用户点击聊天文件打开分栏（自动识别 markdown/image/code、确定性 `paneId`、拒绝目录、`ENOENT` 返回 `FILE_NOT_FOUND`） |
 | `agent.listSessionPanes` | `(sessionId)` | `SessionPaneListResult` | 读轻量 `manifest.json`（含 `paneRevision`） |
 | `agent.getSessionPane` | `(sessionId, paneId, opts?: { fileIndex?: number; maxBytes?: number })` | `SessionPaneDetail \| null` | 按需拉取单栏完整载荷（支持多文件 Diff 按索引分片） |
 | `agent.readPaneAsset` | `(sessionId, paneId, assetId, opts?: { maxEdgePx?: number })` | `{ mimeType, sizeBytes, width?, height?, dataUrl } \| null` | 受控读取位图资产；远程降采样经 `HostRuntimeDeps.resizeImageForRemote` 注入（见下） |
@@ -583,10 +587,12 @@ sequenceDiagram
 
 ### 6.2 `RemoteBridgeService` 白名单 ACL 与防爆帧策略
 
-严格沿用现有 9 项 `REMOTE_PERMISSIONS`（**不新增高危权限、保持 `desktop.control` 默认关闭**），在 [`plugin-remote-bridge/acl.ts`](../packages/builtin-plugins/src/plugin-remote-bridge/acl.ts) 增补以下 **9 项**白名单规则：
+严格沿用现有 9 项 `REMOTE_PERMISSIONS`（**不新增高危权限、保持 `desktop.control` 默认关闭**），在 [`plugin-remote-bridge/acl.ts`](../packages/builtin-plugins/src/plugin-remote-bridge/acl.ts) 增补以下 **11 项**白名单规则（3 读 / 8 写）：
 
 | 远程 RPC | 鉴权策略（`assertSessionKindPermission`） | 预算与安全限制 |
 | :--- | :--- | :--- |
+| `agent.openSessionPane` | `write`（`worker` → `sessions.write` / `router` → `router.operate`） | 经 `SessionPaneOpenInputSchema` 校验；工作区路径仍受 `ScopeGuard` 硬校验 |
+| `agent.openSessionFilePane` | `write`（同上） | 服务端 `ScopeGuard` 校验工作区边界，越界返回 `PATH_OUT_OF_WORKSPACE`、缺失返回 `FILE_NOT_FOUND` |
 | `agent.listSessionPanes` | `read`（`worker` → `sessions.read` / `router` → `router.read`） | 仅返回轻量 `SessionPaneSummary[]` |
 | `agent.getSessionPane` | `read`（同上） | 强制执行 `PANE_REMOTE_BUDGET_BYTES = 512 KiB` 裁剪；多文件大 Diff 支持按 `fileIndex` 分片拉取 |
 | `agent.readPaneAsset` | `read`（同上） | 经 `HostRuntimeDeps.resizeImageForRemote` 降采样（缩略图 `320px` / 预览 `1600px`）；原图 `<= maxEdgePx` 且 `<= ~900 KiB`（`dataUrl` UTF-8 `<= 1.2 MiB`）零重编码原样返回（保 GIF/透明 PNG），超限返回 `REMOTE_ASSET_TOO_LARGE`，绝不触发 Relay 断链 |
@@ -659,17 +665,29 @@ sequenceDiagram
 
 ---
 
-## 八、 实施记录（Phase 33.1–33.5）
+## 八、 实施记录与用户主动模式转向（Phase 33.1–33.5）
 
-- **状态**：已完成实施（Phase 33.1–33.5 全部落地）。
+- **状态**：已完成实施并按用户最新要求完成「**去掉 Agent 创建分栏能力，改为用户自己打开**」转向。
+- **已移除的 Agent 侧分栏创建能力**：
+  - 删除 `packages/builtin-plugins/src/plugin-agent/pane-tools.ts` 及 `builtin-plugins/src/host.ts` 导出；
+  - 移除 `plugin-agent/host.ts` 中的 `registerSessionPaneTools` 与 Builtin/ACP 分栏提示词注入，移除 `router/service.ts` 中的 `SESSION_PANE_PROMPT_GUIDANCE` 注入；
+  - 恢复 `packages/shared/src/router.ts` 的 `DEFAULT_SEARCH_ROUTER_TOOL_POLICY.allow` 为 `['router.*', 'widget.*']`；
+  - 移除 `packages/shared/src/agent.ts` 中的 `sessionUi` 分组与 `AgentToolSummary.requiresUiSession?`，移除 `packages/host-kernel/src/types.ts` 中的 `AgentTool.requiresUiSession?`，清理 `tool-registry.ts` 特判与 `AgentSettingsPanel.tsx` 对应分组映射。
+- **最终用户主动触发入口（桌面 + 移动端）**：
+  - **聊天内容直达**：
+    - `MarkdownMessage.tsx` 与 `MobileMarkdown.tsx`：保持 `isSafeMarkdownLinkUrl` / `safeMarkdownUrlTransform` 零削弱、绝不输出 `href="file://"`；新增共享 HAST 插件 `rehypeAnnotateCodeNodes`（标注 `data-md-code-block` 与链接内 `data-md-in-link` 避免嵌套按钮/灰底）与 `rehypeLinkBareFileRefs`（调用 `splitTextWithFileRefs` 自动将纯文本中的明确文件路径/行号提升为文件引用链接）；统一使用扁平 `.desk-file-ref` / `.m-file-ref`（`--desk-info-soft` 底 + `--desk-info` 字 + `FileText` 图标，零裸色/渐变/阴影，保留划选文本能力与 `window.getSelection()` 防误触），并在 `ConversationStream.tsx` 中同步透传至思考过程与历史摘要检查点（用户气泡不启用）。安全文件链接改写为 `CHAT_PANE_FILE_LINK_PREFIX`（`sa-pane-file:`）并渲染 `<button data-chat-file-link="true">`，安全行内代码路径渲染为 `<code role="button" data-chat-file-code="true">`（严格排除 JS 点号符号、外链 URL、域名与斜杠词）；桌面端代码块附带 `分栏` 按钮（`data-code-open-pane="true"`）。
+    - `ToolCallDetailsView.tsx`（桌面）与 `ToolCallCard.tsx`（移动）：对 `edit` / `write` / `read` / `search` 的文件路径与 Diff 提供点击打开与紧凑 `分栏` 按钮（经 `ConversationStream.tsx` / `ChatScreen.tsx` 透传）。
+  - **常驻分栏启动器**：
+    - 桌面端：`AgentPanel.tsx` 顶栏在存在活跃会话时始终展示 `分栏` 按钮（`0` 栏时显示 `data-session-pane-launcher="true"` 打开 `PaneLauncherMenu`，支持 `agent.suggestFiles` 搜文件、Git 工作区/暂存区 Diff、`agent.pickFiles` / `agent.pickImages` 与恢复最近关闭）；`SessionPaneWorkspace.tsx` 页签条新增 `+`（`data-pane-tabbar-add="true"`），`Esc` 分层关闭覆盖 `paneLauncherOpen`。
+    - 移动端：`ChatScreen.tsx` 顶栏常驻 `data-mobile-pane-trigger="true"`（活跃分栏 `> 0` 展示数量徽标，`0` 且有可恢复历史保留恢复按钮）；`MobilePaneDrawer.tsx` 空态与 `+`（`data-mobile-pane-add="true"`）均提供 `data-mobile-pane-launcher="true"`（搜工作区文件 + Git 工作区/暂存区 Diff），并支持 Markdown `filePath` 刷新。
 - **核心落地文件**：
-  - 共享契约：`packages/shared/src/session-pane.ts`、`packages/shared/src/session-pane-diff.ts`（经 `client.ts` 与 `index.ts` 双出口导出，零 `zod` / `node:*` / DOM）、`packages/shared/src/schemas.ts`、`packages/shared/src/agent.ts`、`packages/shared/src/router.ts`。
-  - 宿主存储、工具与 RPC：`packages/host-kernel/src/{types,bootstrap}.ts`（注入 Electron `nativeImage` 版 `resizeImageForRemote`）、`packages/builtin-plugins/src/plugin-agent/{session-store,pane-store,pane-tools,tool-registry,acp-runtime,host,AgentSettingsPanel.tsx,router/service.ts}`。
-  - 桌面动态分栏工作区：`packages/builtin-plugins/src/plugin-agent/panes/{SessionPaneWorkspace,MarkdownPaneView,MermaidBlockView,ImagePaneView,DiffCodePaneView,StructuredPaneView}.tsx`、`AgentPanel.tsx`、`MarkdownMessage.tsx`（扩展可选 `renderCodeBlock` 与 `urlTransform`）。
-  - 远程协议、网桥与移动端：`packages/remote-protocol/src/{frames,schemas}.ts`、`packages/builtin-plugins/src/plugin-remote-bridge/{acl,service,timeline-projector,directory-aggregator}.ts`、`packages/remote-client/src/{client,timeline-store}.ts`、`packages/mobile-app/src/{App.tsx,styles.css,lib/native-bridge.ts,components/{ChatScreen,MobileMarkdown,MobilePaneDrawer}.tsx}`。
-  - 自动化测试：`tests/phase33-session-dynamic-panes.test.ts`（全矩阵覆盖 Phase 33.1–33.5）。
+  - 共享契约：`packages/shared/src/session-pane.ts`（增 `FILE_NOT_FOUND`、Markdown `filePath?`/`snapshotted?`、`SessionPaneOpenFileInput`、`SessionPaneOpenResult`、`CHAT_PANE_FILE_LINK_PREFIX`、`ChatFileLinkTarget`、`parseChatFileLinkTarget`、`parseInlineCodeFileTarget`、`buildDeterministicFilePaneId`）、`packages/shared/src/session-pane-diff.ts`（经 `client.ts` 与 `index.ts` 双出口导出，零 `zod` / `node:*` / DOM）、`packages/shared/src/schemas.ts`、`packages/shared/src/agent.ts`、`packages/shared/src/router.ts`。
+  - 宿主存储与 RPC：`packages/host-kernel/src/{types,bootstrap}.ts`（`AgentServiceContract` 增 `openSessionPane` / `openSessionFilePane`，保留 `HostRuntimeDeps.resizeImageForRemote` Electron `nativeImage` 实现）、`packages/builtin-plugins/src/plugin-agent/{session-store,pane-store,host,router/service.ts}`（`openPane`/`updatePane` 支持 `opts.userInitiated`，仍强制执行 `ScopeGuard` / Git Ref 正则 / 魔数 / 配额 / XSS 清洗与污点分栏拒刷；`updatePane` `op === 'refresh'` 支持 Markdown `filePath`）。
+  - 桌面动态分栏工作区：`packages/builtin-plugins/src/plugin-agent/panes/{SessionPaneWorkspace,MarkdownPaneView,MermaidBlockView,ImagePaneView,DiffCodePaneView,StructuredPaneView}.tsx`、`AgentPanel.tsx`、`ConversationStream.tsx`、`MarkdownMessage.tsx`、`ToolCallDetailsView.tsx`（`MarkdownPaneView` 支持 YAML frontmatter 卡片、清洗后带行号 TOC、`预览`/`源码` 切换、文内搜索、相对路径 `baseFilePath` 传递与 `highlightLines` 自动切源码定位；`DiffCodePaneView` 支持多行块级 HAST 高亮、扩展语言映射、`> 1500` 行窗口化渲染、搜索/`:行号` 跳转与点击/Shift+点击选行复制）。
+  - 远程协议、网桥与移动端：`packages/remote-protocol/src/{frames,schemas}.ts`、`packages/builtin-plugins/src/plugin-remote-bridge/{acl,service,timeline-projector,directory-aggregator}.ts`（ACL 共 **11 项**分栏 RPC：3 读 / 8 写，零 `desktop.control`）、`packages/remote-client/src/{client,timeline-store}.ts`、`packages/mobile-app/src/{App.tsx,styles.css,lib/native-bridge.ts,components/{ChatScreen,MobileMarkdown,ToolCallCard,MobilePaneDrawer}.tsx}`。
+  - 自动化测试：`tests/phase33-session-dynamic-panes.test.ts`（覆盖无 `session.pane.*` 工具/分组/提示词、文件链接解析、`openSessionFilePane` 自动识别与边界校验、桌面/移动 SSR 零 `href="file://"`、启动器与 11 项远程 ACL）。
 - **与初稿的关键实现校准**：
-  1. **RPC 数量由 8 项扩展为 9 项**：Phase 33.3 新增 `agent.restoreSessionPane(sessionId, paneId?)` 以打通软保留栈恢复闭环，Phase 33.4 已同步纳入远程白名单 ACL（`write` 鉴权，零 `desktop.control`）。
+  1. **RPC 数量由 8 项扩展为 11 项**：Phase 33.3 新增 `agent.restoreSessionPane`，转向用户主动打开模式后新增 `agent.openSessionPane` 与 `agent.openSessionFilePane`，全部纳入远程白名单 ACL（3 读 / 8 写，零 `desktop.control`）。
   2. **Mermaid v13 适配**：`mermaid@13.0.0` 已移除 `htmlLabels` 配置项并默认输出纯 SVG 标签；`MermaidBlockView.tsx` 使用 `{ startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true, theme: 'base', themeVariables }` 配合 `DOMParser` + SVG 元素/属性白名单递归转 React 元素（保留 CSS `--*` 自定义属性大小写，零 `dompurify` / 零 `dangerouslySetInnerHTML` / 零硬编码 `#hex`）。
-  3. **移动端构建包 `zod` 说明**：既有 `packages/remote-protocol/src/schemas.ts`（经 `remote-client` 的 `RemoteFrameSchema`）已在 Phase 32 中引入 `zod` 至移动端产物；本次新增的 `session-pane.ts`、`session-pane-diff.ts` 与 `MobilePaneDrawer.tsx` **零新增 `zod`、零 `mermaid`、零 `electron` 泄漏**。
-  4. **桌面 UI 批审加固**：`SessionPaneWorkspace` 内部状态统一采用 `${sessionId}\0${paneId}` 复合键隔离同名 `paneId`；`segmented` 模式可见性与顶栏按钮同步绑定 `segmentedTab`；`setMaximized` 限定 `isCurrent`；`AgentPanel` 顶栏在全关且存在 `recentlyClosed` 时渲染恢复入口；`restoreClosedPane` 对后置污点会话复核 `16 MiB` 总配额并执行外链图片剥离；`ImagePaneView` 改为 effect cleanup 即时回收 Blob URL 并保留 `dataUrl` 供全屏灯箱使用。
+  3. **移动端构建包 `zod` 说明**：既有 `packages/remote-protocol/src/schemas.ts`（经 `remote-client` 的 `RemoteFrameSchema`）已在 Phase 32 中引入 `zod` 至移动端产物；本次新增的 `session-pane.ts`、`session-pane-diff.ts` 与 `MobilePaneDrawer.tsx` **零新增 `zod`、零 `mermaid`、零 `electron`、零 `@superagent/builtin-plugins` 泄漏**。
+  4. **桌面 UI 批审加固**：`SessionPaneWorkspace` 内部状态统一采用 `${sessionId}\0${paneId}` 复合键隔离同名 `paneId`；`segmented` 模式可见性与顶栏按钮同步绑定 `segmentedTab`；`setMaximized` 限定 `isCurrent`；`AgentPanel` 顶栏在全关且存在 `recentlyClosed` 时保留恢复入口；`restoreClosedPane` 对后置污点会话复核 `16 MiB` 总配额并执行外链图片剥离；`ImagePaneView` 改为 effect cleanup 即时回收 Blob URL 并保留 `dataUrl` 供全屏灯箱使用；`handleChatOpenDiffInPane` 与 `handleOpenDiffInPane` 的 `diff-${slug}` 已剥离 `..` 防止触发 `isValidPaneId` 拒绝。

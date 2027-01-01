@@ -87,6 +87,7 @@ export type SessionPaneErrorCode =
   | 'INVALID_GIT_REF'
   | 'GIT_DIFF_FAILED'
   | 'REMOTE_ASSET_TOO_LARGE'
+  | 'FILE_NOT_FOUND'
 
 export interface SessionPaneSummary {
   id: string
@@ -146,6 +147,9 @@ export type SessionPanePayload =
       kind: 'markdown'
       content: string
       tocEnabled?: boolean
+      filePath?: string
+      highlightLines?: [number, number]
+      snapshotted?: boolean
     }
   | {
       kind: 'code'
@@ -243,6 +247,29 @@ export function clampPaneWidthPx(containerWidth: number, desiredRatio: number): 
   const desired = Math.round(containerWidth * safeRatio)
   return Math.max(PANE_LAYOUT_BREAKPOINTS.minPaneWidthPx, Math.min(upper, desired))
 }
+
+export interface SessionPaneOpenFileInput {
+  filePath: string
+  baseFilePath?: string
+  startLine?: number
+  endLine?: number
+  title?: string
+  paneId?: string
+}
+
+export type SessionPaneOpenResult =
+  | {
+      ok: true
+      pane: SessionPaneSummary
+      paneRevision: number
+      focus: boolean
+    }
+  | {
+      ok: false
+      paneRevision: number
+      errorCode: SessionPaneErrorCode
+      error: string
+    }
 
 export type SessionPaneRestoreResult =
   | {
@@ -781,4 +808,477 @@ export function stripExternalHttpImagesFromMarkdown(markdown: string): string {
   })
 
   return outLines.join('\n')
+}
+
+export const CHAT_PANE_FILE_LINK_PREFIX = 'sa-pane-file:'
+
+export interface ChatFileLinkTarget {
+  filePath: string
+  baseFilePath?: string
+  startLine?: number
+  endLine?: number
+}
+
+const RECOGNIZED_FILE_EXTENSIONS = new Set([
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'json',
+  'jsonc',
+  'md',
+  'mdx',
+  'markdown',
+  'css',
+  'scss',
+  'less',
+  'html',
+  'htm',
+  'xml',
+  'yml',
+  'yaml',
+  'toml',
+  'py',
+  'rs',
+  'go',
+  'java',
+  'kt',
+  'c',
+  'h',
+  'cpp',
+  'hpp',
+  'cs',
+  'rb',
+  'php',
+  'sql',
+  'sh',
+  'bash',
+  'zsh',
+  'ps1',
+  'bat',
+  'cmd',
+  'txt',
+  'log',
+  'ini',
+  'conf',
+  'env',
+  'vue',
+  'svelte',
+  'gradle',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+])
+
+const RECOGNIZED_ROOT_FILENAMES = new Set([
+  'readme.md',
+  'changelog.md',
+  'license',
+  'package.json',
+  'tsconfig.json',
+  'cargo.toml',
+  'dockerfile',
+  'makefile',
+])
+
+function extractLineRangeSuffix(raw: string): { path: string; startLine?: number; endLine?: number } {
+  const hashMatch = /^(.*)#L(\d+)(?:-L?(\d+))?$/i.exec(raw)
+  if (hashMatch && hashMatch[1]) {
+    const startLine = Number.parseInt(hashMatch[2], 10)
+    const endRaw = hashMatch[3] ? Number.parseInt(hashMatch[3], 10) : undefined
+    if (Number.isFinite(startLine) && startLine > 0) {
+      return {
+        path: hashMatch[1],
+        startLine,
+        ...(endRaw && endRaw >= startLine ? { endLine: endRaw } : {}),
+      }
+    }
+  }
+  const colonMatch = /^(.*):(\d+)(?:-(\d+))?$/.exec(raw)
+  if (colonMatch && colonMatch[1] && !/^[a-zA-Z]$/.test(colonMatch[1])) {
+    const startLine = Number.parseInt(colonMatch[2], 10)
+    const endRaw = colonMatch[3] ? Number.parseInt(colonMatch[3], 10) : undefined
+    if (Number.isFinite(startLine) && startLine > 0) {
+      return {
+        path: colonMatch[1],
+        startLine,
+        ...(endRaw && endRaw >= startLine ? { endLine: endRaw } : {}),
+      }
+    }
+  }
+  return { path: raw }
+}
+
+function getLowerExtension(filePath: string): string {
+  const base = filePath.split(/[\\/]/).pop() ?? ''
+  const dot = base.lastIndexOf('.')
+  if (dot <= 0 || dot === base.length - 1) return ''
+  return base.slice(dot + 1).toLowerCase()
+}
+
+function safeDecodeUriComponent(input: string): string {
+  try {
+    return decodeURIComponent(input)
+  } catch {
+    return input
+  }
+}
+
+export function parseChatFileLinkTarget(rawUrl: string): ChatFileLinkTarget | null {
+  if (typeof rawUrl !== 'string') return null
+  const trimmed = rawUrl.trim()
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) return null
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  if (/^(?:https?|mailto|javascript|data|vbscript|tel):/i.test(trimmed)) return null
+
+  if (/^file:\/\//i.test(trimmed)) {
+    const withoutScheme = trimmed.slice('file://'.length)
+    const hashIdx = withoutScheme.indexOf('#')
+    const rawPathPart = hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme
+    const rawFrag = hashIdx >= 0 ? withoutScheme.slice(hashIdx) : ''
+    let decodedPath = safeDecodeUriComponent(rawPathPart)
+    if (/^\/[a-zA-Z]:[\\/]/.test(decodedPath)) {
+      decodedPath = decodedPath.slice(1)
+    }
+    if (!decodedPath || decodedPath.includes('\0')) return null
+    const parsed = extractLineRangeSuffix(`${decodedPath}${rawFrag}`)
+    const cleanPath = parsed.path.trim()
+    if (!cleanPath) return null
+    return {
+      filePath: cleanPath,
+      ...(parsed.startLine ? { startLine: parsed.startLine } : {}),
+      ...(parsed.endLine ? { endLine: parsed.endLine } : {}),
+    }
+  }
+
+  // Reject any other explicit URI scheme (keep Windows drive letters like E:\...)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return null
+  }
+
+  const parsed = extractLineRangeSuffix(safeDecodeUriComponent(trimmed))
+  const cleanPath = parsed.path.trim()
+  if (!cleanPath || cleanPath.includes('\0')) return null
+  if (/[?#]/.test(cleanPath)) return null
+  const hasSep = /[\\/]/.test(cleanPath)
+  const ext = getLowerExtension(cleanPath)
+  const baseLower = (cleanPath.split(/[\\/]/).pop() ?? '').toLowerCase()
+  if (!hasSep && !RECOGNIZED_ROOT_FILENAMES.has(baseLower) && !RECOGNIZED_FILE_EXTENSIONS.has(ext)) {
+    return null
+  }
+  return {
+    filePath: cleanPath,
+    ...(parsed.startLine ? { startLine: parsed.startLine } : {}),
+    ...(parsed.endLine ? { endLine: parsed.endLine } : {}),
+  }
+}
+
+export function parseInlineCodeFileTarget(rawText: string): ChatFileLinkTarget | null {
+  if (typeof rawText !== 'string') return null
+  const trimmed = rawText.trim()
+  if (trimmed.length < 3 || trimmed.length > 300) return null
+  if (/\s/.test(trimmed) || trimmed.startsWith('-')) return null
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  if (/^(?:https?|file|mailto|javascript|data):/i.test(trimmed)) return null
+
+  const parsed = extractLineRangeSuffix(trimmed)
+  const cleanPath = parsed.path.trim()
+  if (!cleanPath || cleanPath.endsWith('/') || cleanPath.endsWith('\\')) return null
+  const hasSep = /[\\/]/.test(cleanPath)
+  const baseLower = (cleanPath.split(/[\\/]/).pop() ?? '').toLowerCase()
+  const ext = getLowerExtension(cleanPath)
+  const hasRecognizedExt = RECOGNIZED_FILE_EXTENSIONS.has(ext)
+  const hasLineSuffix = parsed.startLine !== undefined
+
+  if (
+    (hasSep && hasRecognizedExt) ||
+    RECOGNIZED_ROOT_FILENAMES.has(baseLower) ||
+    (hasLineSuffix && hasRecognizedExt)
+  ) {
+    return {
+      filePath: cleanPath,
+      ...(parsed.startLine ? { startLine: parsed.startLine } : {}),
+      ...(parsed.endLine ? { endLine: parsed.endLine } : {}),
+    }
+  }
+  return null
+}
+
+export function buildDeterministicFilePaneId(relPath: string): string {
+  const normalized = relPath.replace(/\\/g, '/').trim().toLowerCase()
+  let h = 2166136261
+  for (let i = 0; i < normalized.length; i += 1) {
+    h ^= normalized.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  const hex = (h >>> 0).toString(16).padStart(8, '0')
+  const base = (normalized.split('/').pop() ?? 'file').replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
+  const maxSlug = 64 - 'file-'.length - 9
+  const slug = (base || 'file').slice(0, maxSlug)
+  const id = `file-${hex}-${slug}`
+  return isValidPaneId(id) ? id : `file-${hex}`
+}
+
+export type ChatTextFileRefSegment =
+  | { type: 'text'; text: string }
+  | { type: 'file'; text: string; target: ChatFileLinkTarget }
+
+const TEXT_FILE_REF_BODY_CHAR_RE = /^[^\s<>'"`()[\]{}，。、；：！？（）【】《》“”‘’「」『』|*?]/
+const TEXT_FILE_REF_PREFIX_RE = /(?:[a-zA-Z]:[\\/]|\.{1,2}[\\/]|\/|[a-zA-Z0-9._-]+[\\/])/y
+const TEXT_FILE_REF_PREV_REJECT_RE = /[a-zA-Z0-9_.@:/\\]/
+const TEXT_FILE_REF_NEXT_REJECT_RE = /[a-zA-Z0-9_./\\-]/
+const TEXT_FILE_REF_EXT_END_RE = /\.([a-zA-Z0-9]+)(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)?/gi
+const TEXT_FILE_REF_DOMAIN_RE = /^(?:www\.|.*\.(?:com|org|net|io|dev|cn|gov|edu|app|ai|gg|me|co))$/i
+const TEXT_FILE_REF_ROOT_NAME_RE =
+  /(?:README\.md|CHANGELOG\.md|package\.json|tsconfig\.json|Cargo\.toml|Dockerfile|Makefile)(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)?/iy
+const TEXT_FILE_REF_ROOT_PREV_REJECT_RE = /[a-zA-Z0-9_.@:/\\-]/
+
+function isAsciiPathStartAllowed(text: string, idx: number): boolean {
+  if (idx <= 0) return true
+  return !TEXT_FILE_REF_PREV_REJECT_RE.test(text[idx - 1])
+}
+
+function matchBranchAFileRef(text: string, start: number): { raw: string; end: number } | null {
+  if (!isAsciiPathStartAllowed(text, start)) return null
+  TEXT_FILE_REF_PREFIX_RE.lastIndex = start
+  const prefixMatch = TEXT_FILE_REF_PREFIX_RE.exec(text)
+  if (!prefixMatch) return null
+  const prefix = prefixMatch[0]
+  if (prefix === '/' && text[start + 1] === '/') return null
+
+  // Reject schemeless web domains like example.com/index.html or www.foo.org/a.md
+  if (
+    !/^[a-zA-Z]:[\\/]/.test(prefix) &&
+    !prefix.startsWith('./') &&
+    !prefix.startsWith('../') &&
+    !prefix.startsWith('.\\') &&
+    !prefix.startsWith('..\\') &&
+    !prefix.startsWith('/')
+  ) {
+    const firstSeg = prefix.slice(0, -1)
+    if (TEXT_FILE_REF_DOMAIN_RE.test(firstSeg)) return null
+  }
+
+  let runEnd = TEXT_FILE_REF_PREFIX_RE.lastIndex
+  while (runEnd < text.length && TEXT_FILE_REF_BODY_CHAR_RE.test(text[runEnd])) {
+    runEnd += 1
+  }
+  const token = text.slice(start, runEnd)
+  if (token.startsWith('//') || token.includes('://')) return null
+
+  const searchFrom = prefix.length
+  TEXT_FILE_REF_EXT_END_RE.lastIndex = searchFrom
+  let extMatch: RegExpExecArray | null
+  while ((extMatch = TEXT_FILE_REF_EXT_END_RE.exec(token)) !== null) {
+    const ext = extMatch[1].toLowerCase()
+    if (!RECOGNIZED_FILE_EXTENSIONS.has(ext)) continue
+    const endOffset = extMatch.index + extMatch[0].length
+    const absEnd = start + endOffset
+    const nextChar = absEnd < text.length ? text[absEnd] : ''
+    if (nextChar && TEXT_FILE_REF_NEXT_REJECT_RE.test(nextChar)) continue
+    if (nextChar === '#' && /^#L\d/i.test(text.slice(absEnd))) continue
+    if (nextChar === ':' && /^:\d/.test(text.slice(absEnd))) continue
+    const candidate = token.slice(0, endOffset)
+    if (candidate.startsWith('//') || candidate.includes('://')) return null
+    if (parseChatFileLinkTarget(candidate)) {
+      return { raw: candidate, end: absEnd }
+    }
+  }
+  return null
+}
+
+function matchBranchBRootFileRef(text: string, start: number): { raw: string; end: number } | null {
+  if (start > 0 && TEXT_FILE_REF_ROOT_PREV_REJECT_RE.test(text[start - 1])) return null
+  TEXT_FILE_REF_ROOT_NAME_RE.lastIndex = start
+  const match = TEXT_FILE_REF_ROOT_NAME_RE.exec(text)
+  if (!match) return null
+  const end = start + match[0].length
+  const nextChar = end < text.length ? text[end] : ''
+  if (nextChar && TEXT_FILE_REF_NEXT_REJECT_RE.test(nextChar)) return null
+  const candidate = match[0]
+  if (parseChatFileLinkTarget(candidate)) {
+    return { raw: candidate, end }
+  }
+  return null
+}
+
+const TEXT_FILE_REF_FAST_ROOT_RE = /dockerfile|makefile/i
+const TEXT_FILE_REF_ROOT_SCAN_RE =
+  /(?:README\.md|CHANGELOG\.md|package\.json|tsconfig\.json|Cargo\.toml|Dockerfile|Makefile)/gi
+const TEXT_FILE_REF_CANDIDATE_SCAN_RE =
+  /(?:[a-zA-Z]:[\\/]|\.{1,2}[\\/]|\/|[a-zA-Z0-9._-]+[\\/]|(?:README\.md|CHANGELOG\.md|package\.json|tsconfig\.json|Cargo\.toml|Dockerfile|Makefile))/gi
+
+export function splitTextWithFileRefs(text: string): ChatTextFileRefSegment[] {
+  if (!text) return []
+  if (!text.includes('.') && !TEXT_FILE_REF_FAST_ROOT_RE.test(text)) {
+    return [{ type: 'text', text }]
+  }
+
+  const hasSep = text.includes('/') || text.includes('\\')
+  const re = hasSep ? TEXT_FILE_REF_CANDIDATE_SCAN_RE : TEXT_FILE_REF_ROOT_SCAN_RE
+  re.lastIndex = 0
+
+  const segments: ChatTextFileRefSegment[] = []
+  let plainStart = 0
+  let match: RegExpExecArray | null
+
+  while ((match = re.exec(text)) !== null) {
+    const idx = match.index
+    const hit = hasSep
+      ? (matchBranchAFileRef(text, idx) ?? matchBranchBRootFileRef(text, idx))
+      : matchBranchBRootFileRef(text, idx)
+    if (!hit) continue
+    const target = parseChatFileLinkTarget(hit.raw)
+    if (!target) continue
+    if (idx > plainStart) {
+      segments.push({ type: 'text', text: text.slice(plainStart, idx) })
+    }
+    segments.push({ type: 'file', text: hit.raw, target })
+    plainStart = hit.end
+    re.lastIndex = hit.end
+  }
+
+  if (segments.length === 0) {
+    return [{ type: 'text', text }]
+  }
+  if (plainStart < text.length) {
+    segments.push({ type: 'text', text: text.slice(plainStart) })
+  }
+  return segments
+}
+
+export interface ParsedMarkdownFrontmatter {
+  fields: Array<{ key: string; value: string }>
+  body: string
+  frontmatterLineCount: number
+}
+
+export function parseMarkdownFrontmatter(markdown: string): ParsedMarkdownFrontmatter | null {
+  if (!markdown) return null
+  const normalized = markdown.replace(/\r\n?/g, '\n')
+  if (!normalized.startsWith('---\n')) return null
+  const lines = normalized.split('\n')
+  const maxScan = Math.min(lines.length, 42)
+  let closeIdx = -1
+  for (let i = 1; i < maxScan; i += 1) {
+    const trimmed = lines[i].trim()
+    if (trimmed === '---' || trimmed === '...') {
+      closeIdx = i
+      break
+    }
+  }
+  if (closeIdx < 1) return null
+  const fields: Array<{ key: string; value: string }> = []
+  for (let i = 1; i < closeIdx; i += 1) {
+    const raw = lines[i]
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const match = /^([A-Za-z0-9_.\-\u4e00-\u9fa5]+)\s*:\s*(.*)$/.exec(raw)
+    if (!match) continue
+    const key = match[1].trim()
+    let value = match[2].trim()
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1)
+    }
+    fields.push({ key, value })
+  }
+  if (fields.length === 0) return null
+  return {
+    fields,
+    body: lines.slice(closeIdx + 1).join('\n'),
+    frontmatterLineCount: closeIdx + 1,
+  }
+}
+
+export function stripInlineMarkdownFormatting(text: string): string {
+  if (!text) return ''
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/(\*\*|__)(.*?)\1/g, '$2')
+    .replace(/~~(.*?)~~/g, '$1')
+    .replace(/(\*|_)(.*?)\1/g, '$2')
+    .replace(/\\([\\`*_{}[\]()#+\-.!])/g, '$1')
+    .trim()
+}
+
+export interface MarkdownOutlineHeading {
+  index: number
+  level: 1 | 2 | 3 | 4 | 5 | 6
+  text: string
+  line: number
+}
+
+export function extractMarkdownOutline(markdown: string): MarkdownOutlineHeading[] {
+  if (!markdown) return []
+  const normalized = markdown.replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  const fm = parseMarkdownFrontmatter(normalized)
+  const startIdx = fm ? fm.frontmatterLineCount : 0
+  const headings: MarkdownOutlineHeading[] = []
+  let fenceChar: '`' | '~' | null = null
+  let fenceLen = 0
+
+  for (let i = startIdx; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (fenceChar !== null) {
+      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`)
+      if (closeRe.test(line)) fenceChar = null
+      continue
+    }
+    const openMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+      fenceChar = openMatch[1][0] as '`' | '~'
+      fenceLen = openMatch[1].length
+      continue
+    }
+    const hMatch = /^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(line)
+    if (hMatch) {
+      const cleaned = stripInlineMarkdownFormatting(hMatch[2].trim())
+      headings.push({
+        index: headings.length,
+        level: hMatch[1].length as 1 | 2 | 3 | 4 | 5 | 6,
+        text: cleaned || hMatch[2].trim(),
+        line: i + 1,
+      })
+    }
+  }
+  return headings
+}
+
+export function resolveRelativeWorkspacePath(baseFilePath: string, targetPath: string): string {
+  const normBase = baseFilePath.replace(/\\/g, '/').trim()
+  const normTarget = targetPath.replace(/\\/g, '/').trim()
+  if (!normTarget) return ''
+  if (normTarget.startsWith('/') || /^[a-zA-Z]:\//.test(normTarget)) {
+    return normTarget
+  }
+  const lastSlash = normBase.lastIndexOf('/')
+  const baseDir = lastSlash >= 0 ? normBase.slice(0, lastSlash) : ''
+  const combined = baseDir ? `${baseDir}/${normTarget}` : normTarget
+  const parts = combined.split('/')
+  const resolved: string[] = []
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (resolved.length > 0 && resolved[resolved.length - 1] !== '..') {
+        resolved.pop()
+      } else {
+        resolved.push('..')
+      }
+      continue
+    }
+    resolved.push(seg)
+  }
+  return resolved.join('/')
 }

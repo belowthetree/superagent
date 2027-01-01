@@ -781,3 +781,164 @@ export function buildConversationTurns(
 
   return entries
 }
+
+function areStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return (a?.length ?? 0) === 0 && (b?.length ?? 0) === 0
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function areBlocksEquivalent(a: AgentMessageBlock, b: AgentMessageBlock): boolean {
+  if (a === b) return true
+  if (a.kind !== b.kind) return false
+  if (a.kind === 'tool-call' && b.kind === 'tool-call') {
+    const tcA = a.toolCall
+    const tcB = b.toolCall
+    if (tcA === tcB) return true
+    return (
+      tcA.id === tcB.id &&
+      tcA.name === tcB.name &&
+      tcA.status === tcB.status &&
+      tcA.summary === tcB.summary &&
+      tcA.error === tcB.error &&
+      tcA.truncated === tcB.truncated &&
+      tcA.detailDeferred === tcB.detailDeferred &&
+      tcA.durationMs === tcB.durationMs &&
+      tcA.title === tcB.title &&
+      (tcA.progressMessages?.length ?? 0) === (tcB.progressMessages?.length ?? 0) &&
+      (tcA.locations?.length ?? 0) === (tcB.locations?.length ?? 0) &&
+      tcA.result === tcB.result
+    )
+  }
+  if ((a.kind === 'text' || a.kind === 'thought') && (b.kind === 'text' || b.kind === 'thought')) {
+    return a.id === b.id && a.text === b.text
+  }
+  return false
+}
+
+function areBlockArraysEquivalent(
+  a: readonly AgentMessageBlock[],
+  b: readonly AgentMessageBlock[]
+): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (!areBlocksEquivalent(a[i], b[i])) return false
+  }
+  return true
+}
+
+function areMessagesAttachmentsEqual(
+  a: AgentSessionMessage | undefined,
+  b: AgentSessionMessage | undefined
+): boolean {
+  const attA = a?.attachments
+  const attB = b?.attachments
+  if (attA === attB) return true
+  if ((attA?.length ?? 0) !== (attB?.length ?? 0)) return false
+  if (!attA || !attB) return true
+  for (let i = 0; i < attA.length; i += 1) {
+    if (attA[i].id !== attB[i].id) return false
+  }
+  return true
+}
+
+function areConversationEntriesEquivalent(a: ConversationEntry, b: ConversationEntry): boolean {
+  if (a === b) return true
+  if (a.entryKind !== b.entryKind || a.id !== b.id) return false
+  if (a.entryKind === 'summary' && b.entryKind === 'summary') {
+    return (
+      a.message.id === b.message.id &&
+      a.message.content === b.message.content &&
+      a.message.createdAt === b.message.createdAt &&
+      a.message.seedMeta?.syncedToExternal === b.message.seedMeta?.syncedToExternal
+    )
+  }
+  if (a.entryKind === 'error' && b.entryKind === 'error') {
+    return (
+      a.message.id === b.message.id &&
+      a.message.content === b.message.content &&
+      a.message.createdAt === b.message.createdAt &&
+      a.message.runtimeId === b.message.runtimeId &&
+      a.retryPrompt === b.retryPrompt
+    )
+  }
+  if (a.entryKind === 'turn' && b.entryKind === 'turn') {
+    const ua = a.userMessage
+    const ub = b.userMessage
+    if (
+      ua?.id !== ub?.id ||
+      ua?.content !== ub?.content ||
+      ua?.createdAt !== ub?.createdAt ||
+      !areMessagesAttachmentsEqual(ua, ub)
+    ) {
+      return false
+    }
+    if (
+      a.assistantMeta?.model !== b.assistantMeta?.model ||
+      a.assistantMeta?.runtimeId !== b.assistantMeta?.runtimeId ||
+      a.assistantMeta?.createdAt !== b.assistantMeta?.createdAt
+    ) {
+      return false
+    }
+    if (a.copyText !== b.copyText) return false
+    if (a.assistantMessages.length !== b.assistantMessages.length) return false
+    for (let i = 0; i < a.assistantMessages.length; i += 1) {
+      const ma = a.assistantMessages[i]
+      const mb = b.assistantMessages[i]
+      if (
+        ma.id !== mb.id ||
+        ma.content !== mb.content ||
+        ma.reasoning !== mb.reasoning ||
+        ma.createdAt !== mb.createdAt ||
+        ma.model !== mb.model ||
+        ma.runtimeId !== mb.runtimeId
+      ) {
+        return false
+      }
+    }
+    if (!areBlockArraysEquivalent(a.workBlocks, b.workBlocks)) return false
+    if (!areBlockArraysEquivalent(a.finalReplyBlocks, b.finalReplyBlocks)) return false
+    if (!areBlockArraysEquivalent(a.trailingBlocks, b.trailingBlocks)) return false
+    return true
+  }
+  return false
+}
+
+/**
+ * Reuses prior `ConversationEntry` object references when an entry is unchanged across
+ * message appends/refreshes so `React.memo(TurnViewInner)` skips re-rendering historical turns.
+ */
+export function stabilizeConversationEntries(
+  prev: readonly ConversationEntry[],
+  next: ConversationEntry[]
+): ConversationEntry[] {
+  if (prev.length === 0) return next
+  const prevById = new Map<string, ConversationEntry>()
+  for (let i = 0; i < prev.length; i += 1) {
+    prevById.set(prev[i].id, prev[i])
+  }
+  let allSame = prev.length === next.length
+  const out = new Array<ConversationEntry>(next.length)
+  for (let i = 0; i < next.length; i += 1) {
+    const candidate = next[i]
+    const existing = prevById.get(candidate.id)
+    if (existing && areConversationEntriesEquivalent(existing, candidate)) {
+      out[i] = existing
+      if (existing !== prev[i]) allSame = false
+    } else {
+      out[i] = candidate
+      allSame = false
+    }
+  }
+  return allSame ? (prev as ConversationEntry[]) : out
+}
+
+export { areStringArraysEqual }

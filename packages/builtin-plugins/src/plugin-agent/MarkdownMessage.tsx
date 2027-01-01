@@ -11,19 +11,29 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  FileText,
   ImageOff,
   Info,
   Lightbulb,
   MessageSquareWarning,
   OctagonAlert,
+  PanelRight,
   WrapText,
 } from 'lucide-react'
+import {
+  CHAT_PANE_FILE_LINK_PREFIX,
+  parseChatFileLinkTarget,
+  parseInlineCodeFileTarget,
+  type ChatFileLinkTarget,
+} from '@superagent/shared'
 import { useI18n } from '../i18n'
 import {
   isSafeMarkdownImageUrl,
   isSafeMarkdownLinkUrl,
   parseMarkdownBlocks,
   preprocessMarkdown,
+  rehypeAnnotateCodeNodes,
+  rehypeLinkBareFileRefs,
   remarkGfmAlerts,
   remarkSafeHtml,
   safeMarkdownUrlTransform,
@@ -59,60 +69,18 @@ export interface MarkdownMessageProps {
   onCopyText?: (text: string) => Promise<void> | void
   renderCodeBlock?: (ctx: MarkdownCodeBlockRenderContext) => React.ReactNode
   urlTransform?: (url: string, key: string) => string
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
 }
 
-interface HastNode {
-  type?: string
-  tagName?: string
-  value?: string
-  properties?: Record<string, unknown>
-  children?: HastNode[]
-}
-
-function trimTrailingNewlineFromLastTextNode(node: HastNode): void {
-  if (!Array.isArray(node.children) || node.children.length === 0) return
-  const last = node.children[node.children.length - 1]
-  if (last.type === 'text' && typeof last.value === 'string') {
-    if (last.value.endsWith('\n')) {
-      last.value = last.value.slice(0, -1)
-    }
-    return
+function formatFileTargetLabel(target: ChatFileLinkTarget): string {
+  if (target.startLine && target.endLine && target.endLine > target.startLine) {
+    return `${target.filePath}:${target.startLine}-${target.endLine}`
   }
-  trimTrailingNewlineFromLastTextNode(last)
-}
-
-function extractHastText(node: HastNode): string {
-  if (node.type === 'text' && typeof node.value === 'string') return node.value
-  if (!Array.isArray(node.children) || node.children.length === 0) return ''
-  let out = ''
-  for (const child of node.children) {
-    out += extractHastText(child)
+  if (target.startLine) {
+    return `${target.filePath}:${target.startLine}`
   }
-  return out
-}
-
-/**
- * Marks every `<code>` whose direct parent is `<pre>` with `data-md-code-block="true"`
- * and precomputes `data-raw-code` on the AST node (eliminating recursive VDOM text walks),
- * while trimming the single trailing newline emitted by remark-parse.
- */
-function rehypeMarkBlockCode() {
-  const walk = (node: HastNode) => {
-    if (!Array.isArray(node.children)) return
-    const isPre = node.type === 'element' && node.tagName === 'pre'
-    for (const child of node.children) {
-      if (isPre && child.type === 'element' && child.tagName === 'code') {
-        trimTrailingNewlineFromLastTextNode(child)
-        child.properties = {
-          ...(child.properties ?? {}),
-          'data-md-code-block': 'true',
-          'data-raw-code': extractHastText(child),
-        }
-      }
-      walk(child)
-    }
-  }
-  return (tree: HastNode) => walk(tree)
+  return target.filePath
 }
 
 const REMARK_PLUGINS: PluggableList = [
@@ -145,7 +113,12 @@ const REHYPE_PLUGINS: PluggableList = [
       },
     },
   ],
-  rehypeMarkBlockCode,
+  rehypeAnnotateCodeNodes,
+]
+
+const REHYPE_PLUGINS_WITH_FILE_REFS: PluggableList = [
+  ...REHYPE_PLUGINS,
+  rehypeLinkBareFileRefs,
 ]
 
 function extractReactText(node: React.ReactNode): string {
@@ -191,7 +164,8 @@ const CodeBlockView: React.FC<{
   rawCode: string
   children: React.ReactNode
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ lang, rawCode, children, onCopyText }) => {
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+}> = ({ lang, rawCode, children, onCopyText, onOpenCodeInPane }) => {
   const { t, l } = useI18n()
   const [copied, setCopied] = useState(false)
   const [wrapped, setWrapped] = useState(false)
@@ -254,6 +228,19 @@ const CodeBlockView: React.FC<{
       >
         <span className="font-mono uppercase tracking-wider truncate">{lang || 'text'}</span>
         <div className="flex items-center gap-1 shrink-0">
+          {onOpenCodeInPane && (
+            <button
+              type="button"
+              data-code-open-pane="true"
+              onClick={() => onOpenCodeInPane({ lang, code: rawCode })}
+              aria-label={l('在分栏中打开代码', 'Open code in pane')}
+              title={l('在分栏中打开', 'Open in pane')}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:opacity-80 cursor-pointer"
+            >
+              <PanelRight size={11} />
+              <span>{l('分栏', 'Pane')}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setWrapped((prev) => !prev)}
@@ -406,6 +393,8 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
   onCopyText,
   renderCodeBlock,
   urlTransform,
+  onOpenFile,
+  onOpenCodeInPane,
 }) => {
   const { l } = useI18n()
   const containerRef = useRef<HTMLDivElement>(null)
@@ -510,6 +499,50 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
         if (!href) {
           return <span>{children}</span>
         }
+        if (onOpenFile && !isUser && href.startsWith(CHAT_PANE_FILE_LINK_PREFIX)) {
+          let decoded = ''
+          try {
+            decoded = decodeURIComponent(href.slice(CHAT_PANE_FILE_LINK_PREFIX.length))
+          } catch {
+            decoded = href.slice(CHAT_PANE_FILE_LINK_PREFIX.length)
+          }
+          const target = parseChatFileLinkTarget(decoded)
+          if (target) {
+            return (
+              <button
+                type="button"
+                id={id}
+                data-chat-file-link="true"
+                data-file-path={target.filePath}
+                title={l('点击在分栏中查看：{path}', 'Click to open in pane: {path}', {
+                  path: formatFileTargetLabel(target),
+                })}
+                onClick={(ev) => {
+                  if (
+                    typeof window !== 'undefined' &&
+                    window.getSelection &&
+                    window.getSelection()?.toString()
+                  ) {
+                    return
+                  }
+                  ev.preventDefault()
+                  ev.stopPropagation()
+                  onOpenFile(target)
+                }}
+                className={`desk-file-ref break-all text-left align-baseline ${aClass ?? ''}`}
+                aria-label={rest['aria-label']}
+              >
+                <FileText
+                  size={11}
+                  aria-hidden="true"
+                  className="inline-block shrink-0 align-[-1.5px] mr-1 opacity-85"
+                />
+                {children}
+              </button>
+            )
+          }
+          return <span>{children}</span>
+        }
         if (href.startsWith('#')) {
           return (
             <a
@@ -564,7 +597,12 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
               ? astRaw
               : extractReactText(only.props.children).replace(/\n$/, '')
           const defaultRender = () => (
-            <CodeBlockView lang={lang} rawCode={rawCode} onCopyText={onCopyText}>
+            <CodeBlockView
+              lang={lang}
+              rawCode={rawCode}
+              onCopyText={onCopyText}
+              onOpenCodeInPane={onOpenCodeInPane}
+            >
               {only}
             </CodeBlockView>
           )
@@ -592,9 +630,63 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
         )
       },
       code: ({ className: cClass, children, ...rest }) => {
-        const isBlock = Boolean((rest as Record<string, unknown>)['data-md-code-block'])
+        const restProps = rest as Record<string, unknown>
+        const isBlock = Boolean(restProps['data-md-code-block'])
         if (isBlock) {
           return <code className={cClass}>{children}</code>
+        }
+        if (restProps['data-md-in-link']) {
+          return (
+            <code
+              data-md-in-link="true"
+              className="font-mono"
+              style={{ fontSize: 'var(--desk-fs-code)' }}
+            >
+              {children}
+            </code>
+          )
+        }
+        const inlineTarget =
+          onOpenFile && !isUser ? parseInlineCodeFileTarget(extractReactText(children)) : null
+        if (inlineTarget && onOpenFile) {
+          return (
+            <code
+              role="button"
+              tabIndex={0}
+              data-chat-file-code="true"
+              data-file-path={inlineTarget.filePath}
+              title={l('点击在分栏中查看：{path}', 'Click to open in pane: {path}', {
+                path: formatFileTargetLabel(inlineTarget),
+              })}
+              onClick={(ev) => {
+                if (
+                  typeof window !== 'undefined' &&
+                  window.getSelection &&
+                  window.getSelection()?.toString()
+                ) {
+                  return
+                }
+                ev.preventDefault()
+                ev.stopPropagation()
+                onOpenFile(inlineTarget)
+              }}
+              onKeyDown={(ev) => {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                  ev.preventDefault()
+                  ev.stopPropagation()
+                  onOpenFile(inlineTarget)
+                }
+              }}
+              className="desk-file-ref break-all"
+            >
+              <FileText
+                size={11}
+                aria-hidden="true"
+                className="inline-block shrink-0 align-[-1.5px] mr-1 opacity-85"
+              />
+              {children}
+            </code>
+          )
         }
         return (
           <code
@@ -854,7 +946,17 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
       em: ({ children }) => <em className="italic">{children}</em>,
       del: ({ children }) => <del className="line-through opacity-70">{children}</del>,
     }
-  }, [isUser, isCompact, l, onCopyText, renderCodeBlock, handleFragmentClick])
+  }, [isUser, isCompact, l, onCopyText, renderCodeBlock, handleFragmentClick, onOpenFile, onOpenCodeInPane])
+
+  const effectiveUrlTransform = useCallback(
+    (url: string, key: string): string => {
+      if (onOpenFile && !isUser && key === 'href' && parseChatFileLinkTarget(url)) {
+        return `${CHAT_PANE_FILE_LINK_PREFIX}${encodeURIComponent(url)}`
+      }
+      return (urlTransform ?? safeMarkdownUrlTransform)(url, key)
+    },
+    [onOpenFile, isUser, urlTransform]
+  )
 
   return (
     <div
@@ -868,9 +970,9 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
     >
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
+        rehypePlugins={onOpenFile && !isUser ? REHYPE_PLUGINS_WITH_FILE_REFS : REHYPE_PLUGINS}
         remarkRehypeOptions={remarkRehypeOptions}
-        urlTransform={urlTransform ?? safeMarkdownUrlTransform}
+        urlTransform={effectiveUrlTransform}
         components={components}
       >
         {processedContent}
@@ -965,6 +1067,8 @@ const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) =>
     onCopyText,
     renderCodeBlock,
     urlTransform,
+    onOpenFile,
+    onOpenCodeInPane,
   } = props
   const chunks = useMemo(
     () => (streaming ? splitStreamingMarkdownChunks(content) : null),
@@ -984,6 +1088,8 @@ const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) =>
           onCopyText={onCopyText}
           renderCodeBlock={renderCodeBlock}
           urlTransform={urlTransform}
+          onOpenFile={onOpenFile}
+          onOpenCodeInPane={onOpenCodeInPane}
         />
       ))}
     </div>

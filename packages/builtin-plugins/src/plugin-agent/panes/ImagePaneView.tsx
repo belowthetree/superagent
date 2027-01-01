@@ -77,7 +77,9 @@ interface LoadedAssetEntry {
   error?: string
 }
 
-export const ImagePaneView: React.FC<ImagePaneViewProps> = ({
+const MAX_DESKTOP_IMAGE_CONCURRENCY = 3
+
+const ImagePaneViewInner: React.FC<ImagePaneViewProps> = ({
   pane,
   rpc,
   onRefreshPane,
@@ -85,6 +87,8 @@ export const ImagePaneView: React.FC<ImagePaneViewProps> = ({
   onPreviewImage,
 }) => {
   const { l } = useI18n()
+  const lRef = useRef(l)
+  lRef.current = l
   const items: SessionPaneImageItem[] =
     pane.payload.kind === 'image' ? pane.payload.items : []
   const initialMode: SessionPaneImageMode =
@@ -100,7 +104,28 @@ export const ImagePaneView: React.FC<ImagePaneViewProps> = ({
   const [assets, setAssets] = useState<Record<string, LoadedAssetEntry>>({})
 
   const dragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null)
+  const panRafRef = useRef<number | null>(null)
+  const pendingPanRef = useRef<{ x: number; y: number } | null>(null)
+  const curtainRafRef = useRef<number | null>(null)
+  const pendingCurtainRef = useRef<number | null>(null)
+  const curtainCleanupRef = useRef<(() => void) | null>(null)
   const curtainRef = useRef<HTMLDivElement>(null)
+  const activeIndexRef = useRef(activeIndex)
+  activeIndexRef.current = activeIndex
+  const modeRef = useRef(mode)
+  modeRef.current = mode
+
+  useEffect(() => {
+    return () => {
+      if (panRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(panRafRef.current)
+      }
+      if (curtainRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(curtainRafRef.current)
+      }
+      curtainCleanupRef.current?.()
+    }
+  }, [])
 
   useEffect(() => {
     setMode(initialMode)
@@ -128,7 +153,7 @@ export const ImagePaneView: React.FC<ImagePaneViewProps> = ({
         if (!res) {
           setAssets((prev) => ({
             ...prev,
-            [cacheKey]: { url: '', revoke: false, error: l('图片不存在或已失效', 'Image unavailable') },
+            [cacheKey]: { url: '', revoke: false, error: lRef.current('图片不存在或已失效', 'Image unavailable') },
           }))
           return
         }
@@ -188,15 +213,40 @@ export const ImagePaneView: React.FC<ImagePaneViewProps> = ({
         }))
       }
     },
-    [rpc, pane.sessionId, pane.id, pane.revision, l]
+    [rpc, pane.sessionId, pane.id, pane.revision]
   )
 
   useEffect(() => {
     const cancelledRef = { current: false }
     const createdUrls = new Set<string>()
     setAssets({})
-    for (const item of items) {
-      void loadAsset(item, cancelledRef, createdUrls)
+    // 优先加载当前可见槽位图片，并以有界并发（<= 3）加载其余画廊缩略图
+    const priorityIndices =
+      modeRef.current === 'compare'
+        ? [0, 1]
+        : [Math.min(activeIndexRef.current, Math.max(0, items.length - 1))]
+    const seen = new Set<number>()
+    const ordered: SessionPaneImageItem[] = []
+    for (const pi of priorityIndices) {
+      if (pi >= 0 && pi < items.length && !seen.has(pi)) {
+        seen.add(pi)
+        ordered.push(items[pi])
+      }
+    }
+    for (let i = 0; i < items.length; i += 1) {
+      if (!seen.has(i)) ordered.push(items[i])
+    }
+    let nextIdx = 0
+    const workerCount = Math.min(MAX_DESKTOP_IMAGE_CONCURRENCY, ordered.length)
+    const runWorker = async () => {
+      while (!cancelledRef.current && nextIdx < ordered.length) {
+        const item = ordered[nextIdx]
+        nextIdx += 1
+        await loadAsset(item, cancelledRef, createdUrls)
+      }
+    }
+    for (let w = 0; w < workerCount; w += 1) {
+      void runWorker()
     }
     return () => {
       cancelledRef.current = true
@@ -255,30 +305,76 @@ export const ImagePaneView: React.FC<ImagePaneViewProps> = ({
   const onViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = dragRef.current
     if (!r) return
-    setPan({ x: r.originX + (e.clientX - r.startX), y: r.originY + (e.clientY - r.startY) })
+    pendingPanRef.current = { x: r.originX + (e.clientX - r.startX), y: r.originY + (e.clientY - r.startY) }
+    if (typeof requestAnimationFrame !== 'function') {
+      setPan(pendingPanRef.current)
+      pendingPanRef.current = null
+      return
+    }
+    if (panRafRef.current !== null) return
+    panRafRef.current = requestAnimationFrame(() => {
+      panRafRef.current = null
+      if (pendingPanRef.current) {
+        setPan(pendingPanRef.current)
+        pendingPanRef.current = null
+      }
+    })
   }
 
   const onViewportPointerUp = () => {
     dragRef.current = null
+    if (panRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(panRafRef.current)
+      panRafRef.current = null
+    }
+    if (pendingPanRef.current) {
+      setPan(pendingPanRef.current)
+      pendingPanRef.current = null
+    }
   }
 
   const onCurtainPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation()
     e.currentTarget.setPointerCapture(e.pointerId)
-    const updateFromClientX = (clientX: number) => {
+    curtainCleanupRef.current?.()
+    const updateFromClientX = (clientX: number, immediate = false) => {
       const box = curtainRef.current?.getBoundingClientRect()
       if (!box || box.width <= 0) return
-      const pct = ((clientX - box.left) / box.width) * 100
-      setCurtainPct(Math.max(0, Math.min(100, pct)))
+      const pct = Math.max(0, Math.min(100, ((clientX - box.left) / box.width) * 100))
+      if (immediate || typeof requestAnimationFrame !== 'function') {
+        setCurtainPct(pct)
+        return
+      }
+      pendingCurtainRef.current = pct
+      if (curtainRafRef.current !== null) return
+      curtainRafRef.current = requestAnimationFrame(() => {
+        curtainRafRef.current = null
+        if (pendingCurtainRef.current !== null) {
+          setCurtainPct(pendingCurtainRef.current)
+          pendingCurtainRef.current = null
+        }
+      })
     }
-    updateFromClientX(e.clientX)
+    updateFromClientX(e.clientX, true)
     const onMove = (ev: PointerEvent) => updateFromClientX(ev.clientX)
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointerup', cleanup)
+      window.removeEventListener('pointercancel', cleanup)
+      if (curtainRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(curtainRafRef.current)
+        curtainRafRef.current = null
+      }
+      if (pendingCurtainRef.current !== null) {
+        setCurtainPct(pendingCurtainRef.current)
+        pendingCurtainRef.current = null
+      }
+      if (curtainCleanupRef.current === cleanup) curtainCleanupRef.current = null
     }
+    curtainCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointerup', cleanup)
+    window.addEventListener('pointercancel', cleanup)
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -778,4 +874,5 @@ export const ImagePaneView: React.FC<ImagePaneViewProps> = ({
   )
 }
 
+export const ImagePaneView = React.memo(ImagePaneViewInner)
 export default ImagePaneView

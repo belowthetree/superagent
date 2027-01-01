@@ -111,8 +111,135 @@ const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
   cfg: 'ini',
   conf: 'ini',
   env: 'ini',
+  properties: 'ini',
+  editorconfig: 'ini',
+  gradle: 'java',
+  svg: 'xml',
   diff: 'diff',
   patch: 'diff',
+}
+
+const LOWLIGHT_COMMON_ALIASES: Record<string, string> = {
+  ts: 'typescript',
+  tsx: 'typescript',
+  mts: 'typescript',
+  cts: 'typescript',
+  js: 'javascript',
+  jsx: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  jsonc: 'json',
+  json5: 'json',
+  html: 'xml',
+  htm: 'xml',
+  vue: 'xml',
+  svelte: 'xml',
+  astro: 'xml',
+  svg: 'xml',
+  mdx: 'markdown',
+  yml: 'yaml',
+  h: 'cpp',
+  hpp: 'cpp',
+  cc: 'cpp',
+  cxx: 'cpp',
+  gradle: 'java',
+  py: 'python',
+  pyi: 'python',
+  rs: 'rust',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  cs: 'csharp',
+  patch: 'diff',
+  gql: 'graphql',
+  prisma: 'graphql',
+  toml: 'ini',
+  conf: 'ini',
+  cfg: 'ini',
+  env: 'ini',
+  properties: 'ini',
+  editorconfig: 'ini',
+  ps1: 'bash',
+  powershell: 'bash',
+  bat: 'bash',
+  cmd: 'bash',
+  dos: 'bash',
+  dockerfile: 'bash',
+  sh: 'bash',
+  shell: 'bash',
+  zsh: 'bash',
+}
+
+export function resolveLowlightLanguageName(rawLang?: string, filePath?: string): string | null {
+  const candidate = (rawLang || inferCodeLanguageFromPath(filePath) || '').toLowerCase().trim()
+  if (!candidate) return null
+  return LOWLIGHT_COMMON_ALIASES[candidate] ?? candidate
+}
+
+export interface HighlightHastNode {
+  type?: string
+  tagName?: string
+  value?: string
+  properties?: { className?: string[] | string }
+  children?: HighlightHastNode[]
+}
+
+export interface HighlightLineToken {
+  text: string
+  className?: string
+}
+
+/**
+ * Splits a HAST syntax tree (produced by a single `lowlight.highlight(lang, text)` call)
+ * into per-line token arrays while preserving ancestor `span` `className`s across `\n`.
+ */
+export function splitHastToLineTokens(root: HighlightHastNode): HighlightLineToken[][] {
+  const lines: HighlightLineToken[][] = [[]]
+
+  const pushText = (text: string, className?: string) => {
+    if (!text) return
+    const parts = text.split('\n')
+    for (let i = 0; i < parts.length; i += 1) {
+      if (i > 0) {
+        lines.push([])
+      }
+      const chunk = parts[i]
+      if (!chunk) continue
+      const currentLine = lines[lines.length - 1]
+      const prev = currentLine[currentLine.length - 1]
+      if (prev && prev.className === className) {
+        prev.text += chunk
+      } else {
+        currentLine.push(className ? { text: chunk, className } : { text: chunk })
+      }
+    }
+  }
+
+  const walk = (node: HighlightHastNode, parentClass?: string) => {
+    if (node.type === 'text') {
+      pushText(node.value ?? '', parentClass)
+      return
+    }
+    let nextClass = parentClass
+    if (node.type === 'element' && node.tagName === 'span') {
+      const rawCls = node.properties?.className
+      const cls = Array.isArray(rawCls)
+        ? rawCls.join(' ')
+        : typeof rawCls === 'string'
+          ? rawCls
+          : ''
+      if (cls) {
+        nextClass = parentClass ? `${parentClass} ${cls}` : cls
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child, nextClass)
+      }
+    }
+  }
+
+  walk(root, undefined)
+  return lines
 }
 
 export function inferCodeLanguageFromPath(filePath?: string): string | undefined {

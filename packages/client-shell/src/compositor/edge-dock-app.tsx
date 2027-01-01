@@ -45,13 +45,16 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .then((st) => st && applyAppearanceToDocument(st, { scaleRootRem: false }))
       .catch(() => undefined)
 
-    void rpc
-      .invoke<PluginRuntimeState[]>('sandbox.listPlugins')
-      .then((list) => {
-        if (!Array.isArray(list) || !pluginId) return
-        setPlugin(list.find((p) => p.manifest.id === pluginId) ?? null)
-      })
-      .catch(() => undefined)
+    const isBuiltinNotificationsSlot = pluginId === NOTIFICATION_SLOT_ID
+    if (!isBuiltinNotificationsSlot) {
+      void rpc
+        .invoke<PluginRuntimeState[]>('sandbox.listPlugins')
+        .then((list) => {
+          if (!Array.isArray(list) || !pluginId) return
+          setPlugin(list.find((p) => p.manifest.id === pluginId) ?? null)
+        })
+        .catch(() => undefined)
+    }
 
     if (pluginId) {
       void rpc
@@ -69,10 +72,14 @@ export const EdgeDockApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<AppearanceState>('appearance:changed', (st) => {
         if (st) applyAppearanceToDocument(st, { scaleRootRem: false })
       }),
-      rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => {
-        if (!Array.isArray(list) || !pluginId) return
-        setPlugin(list.find((p) => p.manifest.id === pluginId) ?? null)
-      }),
+      ...(!isBuiltinNotificationsSlot
+        ? [
+            rpc.on<PluginRuntimeState[]>('sandbox:plugins-updated', (list) => {
+              if (!Array.isArray(list) || !pluginId) return
+              setPlugin(list.find((p) => p.manifest.id === pluginId) ?? null)
+            }),
+          ]
+        : []),
       rpc.on<EdgeDockPluginState>('edgeDock:state', (st) => {
         if (!st || !pluginId || st.pluginId !== pluginId) return
         setDockState(st)

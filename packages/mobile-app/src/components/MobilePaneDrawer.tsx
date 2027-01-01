@@ -4,26 +4,38 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Columns2,
   FileCode2,
   FileDiff,
   FileText,
   Image as ImageIcon,
+  List,
   Maximize2,
   Minus,
   Plus,
   RefreshCw,
   RotateCcw,
   Rows2,
+  Search,
   SlidersHorizontal,
   Table2,
   X,
 } from 'lucide-react'
 import {
   buildSplitDiffRows,
+  extractMarkdownOutline,
   inferCodeLanguageFromPath,
+  parseMarkdownFrontmatter,
   parseMultiFileUnifiedDiff,
+  resolveLowlightLanguageName,
+  splitHastToLineTokens,
+  type AgentFileSuggestionEntry,
+  type AgentFileSuggestionsResponse,
   type AgentPaneEvent,
+  type ChatFileLinkTarget,
+  type HighlightHastNode,
+  type HighlightLineToken,
   type PaneDiffLine,
   type PaneDiffSegment,
   type ParsedDiffFile,
@@ -45,8 +57,279 @@ export const MOBILE_GALLERY_MAX_CONCURRENCY = 2
 export const MOBILE_THUMBNAIL_MAX_EDGE_PX = 320
 export const MOBILE_PREVIEW_MAX_EDGE_PX = 1600
 const MOBILE_MAX_RENDERED_DIFF_LINES = 1500
+const MOBILE_WINDOW_RADIUS = 300
+const MOBILE_WINDOW_EXPAND_STEP = 400
 
 const lowlight = createLowlight(lowlightCommon)
+
+function resolveMobileHighlightLang(rawLang?: string, filePath?: string): string | null {
+  const normalized = resolveLowlightLanguageName(rawLang, filePath)
+  if (!normalized) return null
+  return lowlight.registered(normalized) ? normalized : null
+}
+
+function computeMobileWindow(
+  totalLines: number,
+  centerLine: number | undefined
+): { start: number; end: number } {
+  if (totalLines <= MOBILE_MAX_RENDERED_DIFF_LINES) {
+    return { start: 0, end: totalLines }
+  }
+  const anchor = centerLine ? Math.max(0, Math.min(totalLines - 1, centerLine - 1)) : 0
+  const start = Math.max(0, anchor - MOBILE_WINDOW_RADIUS)
+  const end = Math.min(totalLines, start + MOBILE_WINDOW_RADIUS * 2)
+  return { start: Math.max(0, end - MOBILE_WINDOW_RADIUS * 2), end }
+}
+
+function renderMobileTokens(
+  tokens: readonly HighlightLineToken[] | undefined,
+  fallback: string,
+  needle: string,
+  keyPrefix: string
+): React.ReactNode {
+  const renderPiece = (text: string, className: string | undefined, key: string): React.ReactNode => {
+    if (!needle || !text) {
+      return className ? <span key={key} className={className}>{text}</span> : text
+    }
+    const lower = text.toLowerCase()
+    let pos = 0
+    let idx = lower.indexOf(needle, pos)
+    if (idx < 0) {
+      return className ? <span key={key} className={className}>{text}</span> : text
+    }
+    const parts: React.ReactNode[] = []
+    let segIdx = 0
+    while (idx >= 0) {
+      if (idx > pos) parts.push(text.slice(pos, idx))
+      parts.push(
+        <mark
+          key={`${key}-m${segIdx}`}
+          className="rounded-xs px-0"
+          style={{ background: 'var(--desk-warning-soft)', color: 'inherit' }}
+        >
+          {text.slice(idx, idx + needle.length)}
+        </mark>
+      )
+      pos = idx + needle.length
+      segIdx += 1
+      idx = lower.indexOf(needle, pos)
+    }
+    if (pos < text.length) parts.push(text.slice(pos))
+    return className ? <span key={key} className={className}>{parts}</span> : <React.Fragment key={key}>{parts}</React.Fragment>
+  }
+  if (!tokens || tokens.length === 0) {
+    return fallback ? renderPiece(fallback, undefined, `${keyPrefix}-f`) : ' '
+  }
+  return tokens.map((tok, i) => renderPiece(tok.text, tok.className, `${keyPrefix}-t${i}`))
+}
+
+const MobileMarkdownPane: React.FC<{
+  pane: SessionPaneDetail
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+}> = React.memo(({ pane, onOpenFile }) => {
+  const content = pane.payload.kind === 'markdown' ? pane.payload.content : ''
+  const filePath = pane.payload.kind === 'markdown' ? pane.payload.filePath : undefined
+  const highlightLines = pane.payload.kind === 'markdown' ? pane.payload.highlightLines : undefined
+  const hlStart = highlightLines?.[0]
+  const hlEnd = highlightLines?.[1]
+  const isUntrusted = pane.trustLevel === 'untrusted-trigger'
+
+  const lines = useMemo(() => content.replace(/\r\n?/g, '\n').split('\n'), [content])
+  const frontmatter = useMemo(() => parseMarkdownFrontmatter(content), [content])
+  const headings = useMemo(() => extractMarkdownOutline(content), [content])
+  const [viewMode, setViewMode] = useState<'preview' | 'source'>(hlStart ? 'source' : 'preview')
+  const [tocOpen, setTocOpen] = useState(false)
+  const [windowRange, setWindowRange] = useState<{ start: number; end: number }>(() =>
+    computeMobileWindow(lines.length, hlStart)
+  )
+  const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(hlStart ?? null)
+  const sourceScrollRef = useRef<HTMLDivElement>(null)
+  const previewScrollRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (hlStart) {
+      setViewMode('source')
+      setWindowRange(computeMobileWindow(lines.length, hlStart))
+      setPendingScrollLine(hlStart)
+    }
+  }, [pane.id, pane.revision, hlStart, lines.length])
+
+  useEffect(() => {
+    if (viewMode !== 'source' || !pendingScrollLine || !sourceScrollRef.current) return
+    const target = sourceScrollRef.current.querySelector(`[data-md-line="${pendingScrollLine}"]`)
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'auto', block: 'center' })
+      setPendingScrollLine(null)
+    }
+  }, [viewMode, pendingScrollLine, windowRange])
+
+  const wrappedOnOpenFile = useMemo(() => {
+    if (isUntrusted || !onOpenFile) return undefined
+    if (!filePath) return onOpenFile
+    return (target: ChatFileLinkTarget) => {
+      onOpenFile({ ...target, baseFilePath: target.baseFilePath ?? filePath })
+    }
+  }, [isUntrusted, onOpenFile, filePath])
+
+  const clampedWindow = useMemo(() => {
+    if (lines.length <= MOBILE_MAX_RENDERED_DIFF_LINES) return { start: 0, end: lines.length }
+    const start = Math.max(0, Math.min(windowRange.start, Math.max(0, lines.length - 1)))
+    const end = Math.max(start + 1, Math.min(lines.length, windowRange.end))
+    return { start, end }
+  }, [lines.length, windowRange])
+
+  const sourceTokens = useMemo<HighlightLineToken[][] | null>(() => {
+    if (viewMode !== 'source') return null
+    try {
+      const slice = lines.slice(clampedWindow.start, clampedWindow.end)
+      const tree = lowlight.highlight('markdown', slice.join('\n')) as HighlightHastNode
+      return splitHastToLineTokens(tree)
+    } catch {
+      return null
+    }
+  }, [viewMode, lines, clampedWindow])
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0">
+      <div
+        className="px-3 py-1.5 flex items-center justify-between gap-2 shrink-0 flex-wrap"
+        style={{ borderBottom: '1px solid var(--desk-separator)', background: 'var(--desk-bg-sunken)' }}
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          {headings.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setTocOpen((v) => !v)}
+              className={`m-chip cursor-pointer ${tocOpen ? 'm-chip-accent' : ''}`}
+            >
+              <List size={11} />
+              <span className="tabular-nums">目录 {headings.length}</span>
+            </button>
+          )}
+          <span className="tabular-nums text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-tertiary)' }}>
+            {lines.length} 行
+          </span>
+        </div>
+        <div className="m-segmented inline-flex shrink-0">
+          <button
+            type="button"
+            data-md-mode-tab="preview"
+            data-active={viewMode === 'preview' ? 'true' : 'false'}
+            onClick={() => setViewMode('preview')}
+            className="m-segmented-item py-1 px-2 text-[length:var(--desk-fs-xs)]"
+          >
+            预览
+          </button>
+          <button
+            type="button"
+            data-md-mode-tab="source"
+            data-active={viewMode === 'source' ? 'true' : 'false'}
+            onClick={() => setViewMode('source')}
+            className="m-segmented-item py-1 px-2 text-[length:var(--desk-fs-xs)]"
+          >
+            源码
+          </button>
+        </div>
+      </div>
+
+      {tocOpen && headings.length > 0 && (
+        <div
+          className="px-3 py-2 max-h-40 overflow-y-auto flex flex-col gap-1 shrink-0"
+          style={{ background: 'var(--desk-bg-sunken)', borderBottom: '1px solid var(--desk-separator)' }}
+        >
+          {headings.map((h) => (
+            <button
+              key={h.index}
+              type="button"
+              onClick={() => {
+                setTocOpen(false)
+                if (viewMode === 'source') {
+                  if (h.line - 1 < clampedWindow.start || h.line - 1 >= clampedWindow.end) {
+                    setWindowRange(computeMobileWindow(lines.length, h.line))
+                  }
+                  setPendingScrollLine(h.line)
+                  return
+                }
+                const el = previewScrollRef.current?.querySelectorAll('h1, h2, h3, h4, h5, h6').item(h.index)
+                if (el && typeof el.scrollIntoView === 'function') {
+                  el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }
+              }}
+              className="text-left text-[length:var(--desk-fs-xs)] truncate"
+              style={{
+                paddingLeft: `${(h.level - 1) * 10}px`,
+                color: h.level <= 2 ? 'var(--desk-text-primary)' : 'var(--desk-text-secondary)',
+              }}
+            >
+              {h.text}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {viewMode === 'source' ? (
+        <div
+          ref={sourceScrollRef}
+          data-md-source-view="true"
+          className="mobile-md flex-1 min-h-0 overflow-auto font-mono py-2"
+          style={{ background: 'var(--desk-code-bg)', fontSize: 'var(--desk-fs-code)' }}
+        >
+          {lines.slice(clampedWindow.start, clampedWindow.end).map((line, offset) => {
+            const lineNo = clampedWindow.start + offset + 1
+            const hi =
+              typeof hlStart === 'number' &&
+              typeof hlEnd === 'number' &&
+              lineNo >= Math.min(hlStart, hlEnd) &&
+              lineNo <= Math.max(hlStart, hlEnd)
+            return (
+              <div
+                key={lineNo}
+                data-md-line={lineNo}
+                className="flex gap-2.5 px-2.5 min-w-max"
+                style={
+                  hi
+                    ? { background: 'var(--desk-info-soft)', borderLeft: '2px solid var(--desk-info)' }
+                    : { borderLeft: '2px solid transparent' }
+                }
+              >
+                <span className="w-8 text-right shrink-0 tabular-nums" style={{ color: 'var(--desk-text-tertiary)' }}>
+                  {lineNo}
+                </span>
+                <span className="whitespace-pre">
+                  {renderMobileTokens(sourceTokens?.[offset], line, '', `mmd-${lineNo}`)}
+                </span>
+              </div>
+            )
+          })}
+        </div>
+      ) : (
+        <div ref={previewScrollRef} className="flex-1 min-h-0 overflow-auto p-3 flex flex-col gap-3">
+          {frontmatter && (
+            <div
+              data-md-frontmatter="true"
+              className="m-card px-3 py-2 flex flex-col gap-1 text-[length:var(--desk-fs-xs)]"
+              style={{ background: 'var(--desk-bg-sunken)' }}
+            >
+              {frontmatter.fields.map((f, idx) => (
+                <div key={`${f.key}-${idx}`} className="flex items-start gap-2 min-w-0">
+                  <span className="font-mono font-medium shrink-0" style={{ color: 'var(--desk-text-tertiary)' }}>
+                    {f.key}:
+                  </span>
+                  <span className="break-words min-w-0">{f.value}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <MobileMarkdown
+            content={frontmatter ? frontmatter.body : content}
+            urlTransform={isUntrusted ? buildMobileUntrustedUrlTransform() : undefined}
+            onOpenFile={wrappedOnOpenFile}
+          />
+        </div>
+      )}
+    </div>
+  )
+})
 
 const MOBILE_LANG_ALIASES: Record<string, string> = {
   tsx: 'typescript',
@@ -301,7 +584,7 @@ const MobileImagePane: React.FC<{
   pane: SessionPaneDetail
   invoke: <T = unknown>(method: string, params?: unknown) => Promise<T>
   onOpenPreview: (img: { url: string; name: string; width?: number; height?: number }) => void
-}> = ({ pane, invoke, onOpenPreview }) => {
+}> = React.memo(({ pane, invoke, onOpenPreview }) => {
   const items: SessionPaneImageItem[] = pane.payload.kind === 'image' ? pane.payload.items : []
   const initialMode: SessionPaneImageMode = pane.payload.kind === 'image' ? pane.payload.mode : 'single'
   const [mode, setMode] = useState<SessionPaneImageMode>(initialMode)
@@ -643,18 +926,25 @@ const MobileImagePane: React.FC<{
       </div>
     </div>
   )
-}
+})
 
 const MobileDiffCodePane: React.FC<{
   pane: SessionPaneDetail
   onLoadDiffFile: (fileIndex: number) => Promise<void>
-}> = ({ pane, onLoadDiffFile }) => {
+}> = React.memo(({ pane, onLoadDiffFile }) => {
   const codePayload = pane.payload.kind === 'code' ? pane.payload : null
   const diffPayload = pane.payload.kind === 'diff' ? pane.payload : null
   const [viewMode, setViewMode] = useState<SessionPaneDiffViewMode>(diffPayload?.viewMode ?? 'unified')
   const [fileIdx, setFileIdx] = useState(0)
   const [loadingIdx, setLoadingIdx] = useState<number | null>(null)
   const [expandedLong, setExpandedLong] = useState<Record<string, boolean>>({})
+  const [codeSearchOpen, setCodeSearchOpen] = useState(false)
+  const [codeSearchQuery, setCodeSearchQuery] = useState('')
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0)
+  const [expandAllCode, setExpandAllCode] = useState(false)
+  const codeScrollRef = useRef<HTMLDivElement>(null)
+  const codeHlStart = codePayload?.highlightLines?.[0]
+  const codeHlEnd = codePayload?.highlightLines?.[1]
 
   const files: SessionPaneDiffFile[] = diffPayload?.files ?? []
   const clampedIdx = files.length === 0 ? 0 : Math.min(fileIdx, files.length - 1)
@@ -681,7 +971,7 @@ const MobileDiffCodePane: React.FC<{
     () => (parsedFile ? parsedFile.hunks.reduce((s, h) => s + h.lines.length + 1, 0) : 0),
     [parsedFile]
   )
-  const lang = resolveLang(
+  const lang = resolveMobileHighlightLang(
     codePayload?.language ?? activeFile?.language,
     codePayload?.filePath ?? activeFile?.path
   )
@@ -691,53 +981,65 @@ const MobileDiffCodePane: React.FC<{
     [parsedFile, viewMode]
   )
 
-  if (codePayload) {
-    const lines = codePayload.code.split('\n')
-    const hlStart = codePayload.highlightLines?.[0]
-    const hlEnd = codePayload.highlightLines?.[1]
-    return (
-      <div className="flex flex-col flex-1 min-h-0">
-        <div
-          className="px-3 py-1.5 text-[length:var(--desk-fs-xs)] font-mono flex items-center justify-between gap-2 shrink-0"
-          style={{ borderBottom: '1px solid var(--desk-separator)', background: 'var(--desk-bg-sunken)' }}
-        >
-          <span className="truncate">{codePayload.filePath || lang || 'code'}</span>
-          <span className="tabular-nums shrink-0" style={{ color: 'var(--desk-text-tertiary)' }}>
-            {lines.length} 行
-          </span>
-        </div>
-        <div
-          className="mobile-md flex-1 overflow-auto font-mono py-2"
-          style={{ background: 'var(--desk-code-bg)', fontSize: 'var(--desk-fs-code)' }}
-        >
-          {lines.map((line, i) => {
-            const no = i + 1
-            const hi =
-              typeof hlStart === 'number' &&
-              typeof hlEnd === 'number' &&
-              no >= Math.min(hlStart, hlEnd) &&
-              no <= Math.max(hlStart, hlEnd)
-            return (
-              <div
-                key={i}
-                className="flex gap-2.5 px-2.5 min-w-max"
-                style={
-                  hi
-                    ? { background: 'var(--desk-info-soft)', borderLeft: '2px solid var(--desk-info)' }
-                    : { borderLeft: '2px solid transparent' }
-                }
-              >
-                <span className="w-8 text-right shrink-0 tabular-nums" style={{ color: 'var(--desk-text-tertiary)' }}>
-                  {no}
-                </span>
-                <span className="whitespace-pre">{lines.length <= MOBILE_MAX_RENDERED_DIFF_LINES ? highlightLine(line, lang, `mc-${i}`) : line || ' '}</span>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-    )
-  }
+  const codeLines = useMemo(
+    () => (codePayload ? codePayload.code.replace(/\r\n?/g, '\n').split('\n') : []),
+    [codePayload]
+  )
+
+  const [windowRange, setWindowRange] = useState<{ start: number; end: number }>(() =>
+    computeMobileWindow(codeLines.length, codeHlStart)
+  )
+  const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(codeHlStart ?? null)
+
+  useEffect(() => {
+    setExpandAllCode(false)
+    setWindowRange(computeMobileWindow(codeLines.length, codeHlStart))
+    setPendingScrollLine(codeHlStart ?? null)
+  }, [pane.id, pane.revision, codeHlStart, codeLines.length])
+
+  const effectiveCodeWindow = useMemo(() => {
+    if (expandAllCode || codeLines.length <= MOBILE_MAX_RENDERED_DIFF_LINES) {
+      return { start: 0, end: codeLines.length }
+    }
+    const start = Math.max(0, Math.min(windowRange.start, Math.max(0, codeLines.length - 1)))
+    const end = Math.max(start + 1, Math.min(codeLines.length, windowRange.end))
+    return { start, end }
+  }, [expandAllCode, codeLines.length, windowRange])
+
+  useEffect(() => {
+    if (!pendingScrollLine || !codeScrollRef.current) return
+    const el = codeScrollRef.current.querySelector(`[data-code-line="${pendingScrollLine}"]`)
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'auto', block: 'center' })
+      setPendingScrollLine(null)
+    }
+  }, [pendingScrollLine, effectiveCodeWindow])
+
+  const codeNeedle = useMemo(() => {
+    const raw = codeSearchQuery.trim()
+    return raw && !raw.startsWith(':') ? raw.toLowerCase() : ''
+  }, [codeSearchQuery])
+
+  const codeMatches = useMemo<number[]>(() => {
+    if (!codePayload || !codeNeedle) return []
+    const hits: number[] = []
+    for (let i = 0; i < codeLines.length; i += 1) {
+      if (codeLines[i].toLowerCase().includes(codeNeedle)) hits.push(i + 1)
+    }
+    return hits
+  }, [codePayload, codeLines, codeNeedle])
+
+  const codeWindowTokens = useMemo<HighlightLineToken[][] | null>(() => {
+    if (!codePayload || !lang) return null
+    const slice = codeLines.slice(effectiveCodeWindow.start, effectiveCodeWindow.end)
+    if (slice.length > MOBILE_MAX_RENDERED_DIFF_LINES) return null
+    try {
+      const tree = lowlight.highlight(lang, slice.join('\n')) as HighlightHastNode
+      return splitHastToLineTokens(tree)
+    } catch {
+      return null
+    }
+  }, [codePayload, codeLines, effectiveCodeWindow, lang])
 
   const renderSegments = (segs: readonly PaneDiffSegment[] | undefined, fallback: string, type: 'add' | 'remove' | 'context', k: string) => {
     if (!segs || segs.length === 0) return highlightLine(fallback, lineCount <= MOBILE_MAX_RENDERED_DIFF_LINES ? lang : null, k)
@@ -756,7 +1058,186 @@ const MobileDiffCodePane: React.FC<{
     )
   }
 
-  const renderLine = (line: PaneDiffLine, key: string) => {
+  const unifiedLineNodes = useMemo<React.ReactNode[][]>(() => {
+    if (!parsedFile || viewMode !== 'unified' || (lineCount > MOBILE_MAX_RENDERED_DIFF_LINES && !expandedLong[activeFile?.path ?? ''])) {
+      return []
+    }
+    return parsedFile.hunks.map((hunk, hIdx) =>
+      hunk.lines.map((line, lIdx) => {
+        const key = `mu-${hIdx}-${lIdx}`
+        return line.type === 'add' || line.type === 'remove'
+          ? renderSegments(line.segments, line.content, line.type, key)
+          : highlightLine(line.content, lineCount <= MOBILE_MAX_RENDERED_DIFF_LINES ? lang : null, key)
+      })
+    )
+  }, [parsedFile, viewMode, lineCount, expandedLong, activeFile?.path, lang])
+
+  const splitRowNodes = useMemo<Array<{ left: React.ReactNode; right: React.ReactNode } | null>>(() => {
+    if (!parsedFile || viewMode !== 'split' || (lineCount > MOBILE_MAX_RENDERED_DIFF_LINES && !expandedLong[activeFile?.path ?? ''])) {
+      return []
+    }
+    const renderSplitContent = (cell: SplitDiffCell, key: string): React.ReactNode =>
+      cell.type === 'empty'
+        ? ' '
+        : cell.type === 'add' || cell.type === 'remove'
+          ? renderSegments(cell.segments, cell.content, cell.type, key)
+          : highlightLine(cell.content, lang, key)
+    return splitRows.map((row, idx) =>
+      row.kind === 'hunk-header'
+        ? null
+        : {
+            left: renderSplitContent(row.left, `msl-${idx}`),
+            right: renderSplitContent(row.right, `msr-${idx}`),
+          }
+    )
+  }, [parsedFile, viewMode, lineCount, expandedLong, activeFile?.path, splitRows, lang])
+
+  if (codePayload) {
+    const langBadge = codePayload.language || inferCodeLanguageFromPath(codePayload.filePath) || lang || 'text'
+    const activeMatchLine =
+      codeMatches.length > 0 ? codeMatches[Math.min(activeMatchIdx, codeMatches.length - 1)] : null
+    const jumpToLine = (lineNo: number) => {
+      const clamped = Math.max(1, Math.min(codeLines.length, lineNo))
+      if (!expandAllCode && (clamped - 1 < effectiveCodeWindow.start || clamped - 1 >= effectiveCodeWindow.end)) {
+        setWindowRange(computeMobileWindow(codeLines.length, clamped))
+      }
+      setPendingScrollLine(clamped)
+    }
+    const jumpMatch = (delta: 1 | -1) => {
+      if (codeMatches.length === 0) return
+      const next = (activeMatchIdx + delta + codeMatches.length) % codeMatches.length
+      setActiveMatchIdx(next)
+      jumpToLine(codeMatches[next])
+    }
+    return (
+      <div className="flex flex-col flex-1 min-h-0">
+        <div
+          className="px-3 py-1.5 text-[length:var(--desk-fs-xs)] font-mono flex items-center justify-between gap-2 shrink-0"
+          style={{ borderBottom: '1px solid var(--desk-separator)', background: 'var(--desk-bg-sunken)' }}
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="truncate">{codePayload.filePath || langBadge}</span>
+            <span className="m-chip font-mono shrink-0">{langBadge}</span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCodeSearchOpen((v) => !v)}
+              className="m-icon-btn w-7 h-7"
+              aria-label="搜索代码或跳转行号"
+            >
+              <Search size={13} />
+            </button>
+            <span className="tabular-nums shrink-0" style={{ color: 'var(--desk-text-tertiary)' }}>
+              {codeLines.length} 行
+            </span>
+          </div>
+        </div>
+        {codeSearchOpen && (
+          <div
+            className="px-3 py-1.5 flex items-center gap-1.5 shrink-0"
+            style={{ borderBottom: '1px solid var(--desk-separator)', background: 'var(--desk-bg-sunken)' }}
+          >
+            <input
+              type="text"
+              value={codeSearchQuery}
+              onChange={(e) => {
+                setCodeSearchQuery(e.target.value)
+                setActiveMatchIdx(0)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  const m = /^:(\d+)/.exec(codeSearchQuery.trim())
+                  if (m) {
+                    jumpToLine(Number.parseInt(m[1], 10))
+                    return
+                  }
+                  jumpMatch(1)
+                }
+              }}
+              placeholder="关键字或 :行号…"
+              className="m-field flex-1 py-1 text-[length:var(--desk-fs-xs)] font-mono"
+            />
+            {codeNeedle && (
+              <span className="tabular-nums text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
+                {codeMatches.length === 0 ? '0/0' : `${Math.min(activeMatchIdx, codeMatches.length - 1) + 1}/${codeMatches.length}`}
+              </span>
+            )}
+            <button type="button" disabled={codeMatches.length === 0} onClick={() => jumpMatch(-1)} className="m-icon-btn w-7 h-7" aria-label="上一处">
+              <ChevronUp size={13} />
+            </button>
+            <button type="button" disabled={codeMatches.length === 0} onClick={() => jumpMatch(1)} className="m-icon-btn w-7 h-7" aria-label="下一处">
+              <ChevronDown size={13} />
+            </button>
+          </div>
+        )}
+        <div
+          ref={codeScrollRef}
+          className="mobile-md flex-1 overflow-auto font-mono py-2"
+          style={{ background: 'var(--desk-code-bg)', fontSize: 'var(--desk-fs-code)' }}
+        >
+          {effectiveCodeWindow.start > 0 && (
+            <div className="px-3 py-1.5 mb-1 flex items-center gap-2 text-[length:var(--desk-fs-xs)]" style={{ background: 'var(--desk-bg-sunken)' }}>
+              <button
+                type="button"
+                onClick={() => setWindowRange((w) => ({ ...w, start: Math.max(0, w.start - MOBILE_WINDOW_EXPAND_STEP) }))}
+                className="m-btn h-7 text-[length:var(--desk-fs-xs)]"
+              >
+                显示前 {Math.min(MOBILE_WINDOW_EXPAND_STEP, effectiveCodeWindow.start)} 行
+              </button>
+            </div>
+          )}
+          {codeLines.slice(effectiveCodeWindow.start, effectiveCodeWindow.end).map((line, offset) => {
+            const no = effectiveCodeWindow.start + offset + 1
+            const hi =
+              typeof codeHlStart === 'number' &&
+              typeof codeHlEnd === 'number' &&
+              no >= Math.min(codeHlStart, codeHlEnd) &&
+              no <= Math.max(codeHlStart, codeHlEnd)
+            const isMatch = activeMatchLine === no
+            return (
+              <div
+                key={no}
+                data-code-line={no}
+                className="flex gap-2.5 px-2.5 min-w-max"
+                style={
+                  isMatch
+                    ? { background: 'var(--desk-warning-soft)', borderLeft: '2px solid var(--desk-warning)' }
+                    : hi
+                      ? { background: 'var(--desk-info-soft)', borderLeft: '2px solid var(--desk-info)' }
+                      : { borderLeft: '2px solid transparent' }
+                }
+              >
+                <span className="w-8 text-right shrink-0 tabular-nums" style={{ color: 'var(--desk-text-tertiary)' }}>
+                  {no}
+                </span>
+                <span className="whitespace-pre">
+                  {renderMobileTokens(codeWindowTokens?.[offset], line, codeNeedle, `mc-${no}`)}
+                </span>
+              </div>
+            )
+          })}
+          {effectiveCodeWindow.end < codeLines.length && (
+            <div className="px-3 py-1.5 mt-1 flex items-center gap-2 text-[length:var(--desk-fs-xs)]" style={{ background: 'var(--desk-bg-sunken)' }}>
+              <button
+                type="button"
+                onClick={() => setWindowRange((w) => ({ ...w, end: Math.min(codeLines.length, w.end + MOBILE_WINDOW_EXPAND_STEP) }))}
+                className="m-btn h-7 text-[length:var(--desk-fs-xs)]"
+              >
+                显示后 {Math.min(MOBILE_WINDOW_EXPAND_STEP, codeLines.length - effectiveCodeWindow.end)} 行
+              </button>
+              <button type="button" onClick={() => setExpandAllCode(true)} className="m-btn h-7 text-[length:var(--desk-fs-xs)] tabular-nums">
+                展开全部 ({codeLines.length})
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  const renderLine = (line: PaneDiffLine, contentNode: React.ReactNode, key: string) => {
     const bg =
       line.type === 'add'
         ? 'var(--desk-success-soft)'
@@ -776,16 +1257,12 @@ const MobileDiffCodePane: React.FC<{
         <span className="w-3.5 text-center shrink-0">
           {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
         </span>
-        <span className="whitespace-pre">
-          {line.type === 'add' || line.type === 'remove'
-            ? renderSegments(line.segments, line.content, line.type, key)
-            : highlightLine(line.content, lineCount <= MOBILE_MAX_RENDERED_DIFF_LINES ? lang : null, key)}
-        </span>
+        <span className="whitespace-pre">{contentNode}</span>
       </div>
     )
   }
 
-  const renderCell = (cell: SplitDiffCell, key: string) => (
+  const renderCell = (cell: SplitDiffCell, contentNode: React.ReactNode) => (
     <div
       className="flex items-start min-w-0 px-1.5 overflow-x-auto no-scrollbar"
       style={{
@@ -802,13 +1279,7 @@ const MobileDiffCodePane: React.FC<{
       <span className="w-7 pr-1 text-right shrink-0 tabular-nums" style={{ color: 'var(--desk-text-tertiary)' }}>
         {cell.lineNo ?? ''}
       </span>
-      <span className="whitespace-pre">
-        {cell.type === 'empty'
-          ? ' '
-          : cell.type === 'add' || cell.type === 'remove'
-            ? renderSegments(cell.segments, cell.content, cell.type, key)
-            : highlightLine(cell.content, lang, key)}
-      </span>
+      <span className="whitespace-pre">{contentNode}</span>
     </div>
   )
 
@@ -892,8 +1363,8 @@ const MobileDiffCodePane: React.FC<{
                 </div>
               ) : (
                 <div key={idx} className="grid grid-cols-2 gap-px" style={{ background: 'var(--desk-separator)' }}>
-                  {renderCell(row.left, `msl-${idx}`)}
-                  {renderCell(row.right, `msr-${idx}`)}
+                  {renderCell(row.left, splitRowNodes[idx]?.left ?? ' ')}
+                  {renderCell(row.right, splitRowNodes[idx]?.right ?? ' ')}
                 </div>
               )
             )}
@@ -907,16 +1378,16 @@ const MobileDiffCodePane: React.FC<{
               >
                 {hunk.header}
               </div>
-              {hunk.lines.map((l, lIdx) => renderLine(l, `mu-${hIdx}-${lIdx}`))}
+              {hunk.lines.map((l, lIdx) => renderLine(l, unifiedLineNodes[hIdx]?.[lIdx] ?? l.content, `mu-${hIdx}-${lIdx}`))}
             </React.Fragment>
           ))
         )}
       </div>
     </div>
   )
-}
+})
 
-const MobileJsonNode: React.FC<{ k: string; value: unknown; depth: number }> = ({ k, value, depth }) => {
+const MobileJsonNode: React.FC<{ k: string; value: unknown; depth: number }> = React.memo(({ k, value, depth }) => {
   const isObj = value !== null && typeof value === 'object'
   const [open, setOpen] = useState(depth <= 1)
   if (!isObj) {
@@ -949,9 +1420,9 @@ const MobileJsonNode: React.FC<{ k: string; value: unknown; depth: number }> = (
       {open && entries.map(([ek, ev]) => <MobileJsonNode key={ek} k={ek} value={ev} depth={depth + 1} />)}
     </div>
   )
-}
+})
 
-const MobileStructuredPane: React.FC<{ pane: SessionPaneDetail }> = ({ pane }) => {
+const MobileStructuredPane: React.FC<{ pane: SessionPaneDetail }> = React.memo(({ pane }) => {
   const [level, setLevel] = useState<'all' | 'debug' | 'info' | 'warn' | 'error'>('all')
   const format = pane.payload.kind === 'structured' ? pane.payload.format : 'json'
   const data = pane.payload.kind === 'structured' ? pane.payload.data : null
@@ -1060,7 +1531,7 @@ const MobileStructuredPane: React.FC<{ pane: SessionPaneDetail }> = ({ pane }) =
       <MobileJsonNode k="root" value={data} depth={0} />
     </div>
   )
-}
+})
 
 export interface MobilePaneDrawerProps {
   open: boolean
@@ -1077,9 +1548,11 @@ export interface MobilePaneDrawerProps {
   imagePreviewOpen?: boolean
   onImagePreviewOpenChange?: (open: boolean) => void
   onSubscribePaneEvent?: (listener: (ev: AgentPaneEvent, seq: number) => void) => () => void
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenGitDiff?: (scope: 'working-tree' | 'staged') => void
 }
 
-export const MobilePaneDrawer: React.FC<MobilePaneDrawerProps> = ({
+const MobilePaneDrawerInner: React.FC<MobilePaneDrawerProps> = ({
   open,
   sessionId,
   panes,
@@ -1094,9 +1567,14 @@ export const MobilePaneDrawer: React.FC<MobilePaneDrawerProps> = ({
   imagePreviewOpen,
   onImagePreviewOpenChange,
   onSubscribePaneEvent,
+  onOpenFile,
+  onOpenGitDiff,
 }) => {
   const [detailsByScoped, setDetailsByScoped] = useState<Record<string, SessionPaneDetail>>({})
   const [refreshing, setRefreshing] = useState(false)
+  const [quickOpenVisible, setQuickOpenVisible] = useState(false)
+  const [quickQuery, setQuickQuery] = useState('')
+  const [quickFiles, setQuickFiles] = useState<AgentFileSuggestionEntry[]>([])
   const [localPreview, setLocalPreview] = useState<{ url: string; name: string; width?: number; height?: number } | null>(null)
   const activeKeyRef = useRef<string>('')
   const openRef = useRef<boolean>(open)
@@ -1248,12 +1726,37 @@ export const MobilePaneDrawer: React.FC<MobilePaneDrawerProps> = ({
     }
   }
 
+  useEffect(() => {
+    if (!open || (!quickOpenVisible && panes.length > 0)) return
+    let cancelled = false
+    const timer = setTimeout(() => {
+      void invoke<AgentFileSuggestionsResponse>('agent.suggestFiles', {
+        sessionId,
+        query: quickQuery.trim(),
+        limit: 12,
+        includeFiles: true,
+        includeDirectories: false,
+      })
+        .then((res) => {
+          if (!cancelled) setQuickFiles(Array.isArray(res?.entries) ? res.entries : [])
+        })
+        .catch(() => {
+          if (!cancelled) setQuickFiles([])
+        })
+    }, quickQuery.trim() ? 150 : 0)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [open, quickOpenVisible, panes.length, sessionId, quickQuery, invoke])
+
   if (!open) return null
 
   const isUntrusted = activeSummary?.trustLevel === 'untrusted-trigger'
   const canRefresh =
     !isUntrusted &&
-    (activeDetail?.payload.kind === 'diff' && activeDetail.payload.source === 'git' ||
+    (activeDetail?.payload.kind === 'markdown' && Boolean(activeDetail.payload.filePath) ||
+      activeDetail?.payload.kind === 'diff' && activeDetail.payload.source === 'git' ||
       activeDetail?.payload.kind === 'code' && Boolean(activeDetail.payload.filePath) ||
       activeDetail?.payload.kind === 'image' && activeDetail.payload.items.some((i) => i.source === 'workspace-file'))
 
@@ -1284,6 +1787,17 @@ export const MobilePaneDrawer: React.FC<MobilePaneDrawerProps> = ({
             )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            {onOpenFile && (
+              <button
+                type="button"
+                data-mobile-pane-add="true"
+                onClick={() => setQuickOpenVisible((v) => !v)}
+                className="m-icon-btn w-8 h-8"
+                aria-label="打开文件或 Git 变更"
+              >
+                <Plus size={16} />
+              </button>
+            )}
             {canRefresh && (
               <button
                 type="button"
@@ -1364,21 +1878,79 @@ export const MobilePaneDrawer: React.FC<MobilePaneDrawerProps> = ({
 
         {/* 主内容区 */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden" style={{ background: 'var(--desk-bg-surface)' }}>
-          {!activeSummary ? (
-            <div className="m-empty flex-1">当前会话暂无打开的动态分栏</div>
+          {(!activeSummary || quickOpenVisible) ? (
+            <div className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-auto" data-mobile-pane-launcher="true">
+              <div className="relative">
+                <Search
+                  size={13}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: 'var(--desk-text-tertiary)' }}
+                />
+                <input
+                  type="text"
+                  value={quickQuery}
+                  onChange={(e) => setQuickQuery(e.target.value)}
+                  placeholder="搜索工作区文件…"
+                  className="m-field pl-8 py-1.5 text-[length:var(--desk-fs-sm)]"
+                />
+              </div>
+              {onOpenGitDiff && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickOpenVisible(false)
+                      onOpenGitDiff('working-tree')
+                    }}
+                    className="m-btn text-[length:var(--desk-fs-xs)] h-8"
+                  >
+                    <FileDiff size={13} />
+                    <span>Git 变更</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickOpenVisible(false)
+                      onOpenGitDiff('staged')
+                    }}
+                    className="m-btn text-[length:var(--desk-fs-xs)] h-8"
+                  >
+                    <FileDiff size={13} />
+                    <span>Git 暂存区</span>
+                  </button>
+                </div>
+              )}
+              <div className="flex flex-col gap-1">
+                {quickFiles.length === 0 ? (
+                  <div className="m-empty py-6 text-[length:var(--desk-fs-xs)]">
+                    暂无匹配文件（也可直接点击聊天中的文件路径打开）
+                  </div>
+                ) : (
+                  quickFiles.map((entry) => (
+                    <button
+                      key={entry.path}
+                      type="button"
+                      onClick={() => {
+                        setQuickOpenVisible(false)
+                        onOpenFile?.({ filePath: entry.path })
+                      }}
+                      className="m-card px-2.5 py-2 flex items-center gap-2 text-left text-[length:var(--desk-fs-xs)]"
+                    >
+                      <FileCode2 size={13} className="shrink-0" style={{ color: 'var(--desk-text-secondary)' }} />
+                      <span className="truncate font-mono flex-1 min-w-0">{entry.path}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
           ) : !activeDetail ? (
             <div className="m-empty flex-1">正在加载分栏内容…</div>
           ) : activeDetail.payload.kind === 'markdown' ? (
-            <div className="flex-1 min-h-0 overflow-auto p-3">
-              <MobileMarkdown
-                content={activeDetail.payload.content}
-                urlTransform={
-                  activeDetail.trustLevel === 'untrusted-trigger'
-                    ? buildMobileUntrustedUrlTransform()
-                    : undefined
-                }
-              />
-            </div>
+            <MobileMarkdownPane
+              key={`${activeDetail.sessionId}:${activeDetail.id}`}
+              pane={activeDetail}
+              onOpenFile={onOpenFile}
+            />
           ) : activeDetail.payload.kind === 'image' ? (
             <MobileImagePane
               key={`${activeDetail.sessionId}:${activeDetail.id}`}
@@ -1435,3 +2007,5 @@ export const MobilePaneDrawer: React.FC<MobilePaneDrawerProps> = ({
     </div>
   )
 }
+
+export const MobilePaneDrawer = React.memo(MobilePaneDrawerInner)

@@ -1080,8 +1080,8 @@ export const SessionPaneOpenInputSchema = z
     data: z.unknown().optional(),
   })
   .superRefine((val, ctx) => {
-    if (val.kind === 'markdown' && val.content === undefined) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'markdown 分栏缺少 content', path: ['content'] })
+    if (val.kind === 'markdown' && val.content === undefined && !val.filePath) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'markdown 分栏需提供 content 或 filePath', path: ['content'] })
     }
     if (val.kind === 'code' && val.code === undefined && !val.filePath) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'code 分栏需提供 code 或 filePath', path: ['code'] })
@@ -1128,6 +1128,15 @@ export const SessionPaneUpdateInputSchema = z.object({
   paths: z.array(z.string().min(1).max(1024)).max(50).optional(),
   format: SessionPaneStructuredFormatSchema.optional(),
   data: z.unknown().optional(),
+})
+
+export const SessionPaneOpenFileInputSchema = z.object({
+  filePath: z.string().trim().min(1, '文件路径不能为空').max(2048),
+  baseFilePath: z.string().trim().min(1).max(2048).optional(),
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
+  title: z.string().trim().min(1).max(64).optional(),
+  paneId: SessionPaneIdSchema.optional(),
 })
 
 export const SessionPaneCloseInputSchema = z
@@ -1192,6 +1201,9 @@ export const SessionPanePayloadSchema = z.discriminatedUnion('kind', [
     kind: z.literal('markdown'),
     content: z.string(),
     tocEnabled: z.boolean().optional(),
+    filePath: z.string().max(2048).optional(),
+    highlightLines: SessionPaneHighlightLinesSchema.optional(),
+    snapshotted: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal('code'),

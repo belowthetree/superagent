@@ -88,6 +88,9 @@ import {
   type SessionPaneDetail,
   type SessionPaneGetOptions,
   type SessionPaneListResult,
+  type SessionPaneOpenFileInput,
+  type SessionPaneOpenInput,
+  type SessionPaneOpenResult,
   type SessionPaneReadAssetOptions,
   type SessionPaneReorderResult,
   type SessionPaneRestoreResult,
@@ -108,11 +111,6 @@ import type {
 } from '@superagent/host-kernel'
 import { AgentSessionStore, detectImageFormatFromBuffer, sanitizeAttachmentName } from './session-store'
 import { SessionPaneStore } from './pane-store'
-import {
-  SESSION_PANE_MCP_PROMPT_GUIDANCE,
-  SESSION_PANE_PROMPT_GUIDANCE,
-  registerSessionPaneTools,
-} from './pane-tools'
 import {
   AgentToolRegistry,
   registerBuiltinDesktopTools,
@@ -485,7 +483,6 @@ export class AgentService extends Service implements AgentServiceContract {
         this.broadcastSessionsUpdated('updated', { sessionId })
       },
     })
-    registerSessionPaneTools(this.toolRegistry, this.paneStore)
     this.widgetPipeline = new WidgetPipelineEngine(ctx)
     this.mcpManager = new McpClientManager(this.toolRegistry)
     this.loopbackMcp = new HostToolMcpBridge()
@@ -794,7 +791,7 @@ export class AgentService extends Service implements AgentServiceContract {
     const suppressedAcpToolIds = new Set<string>()
     let sessionTitleCache: string | undefined
     void this.sessionStore
-      .getSession(run.sessionId)
+      .getSessionMeta(run.sessionId)
       .then((s) => {
         if (s) sessionTitleCache = s.title
       })
@@ -897,7 +894,13 @@ export class AgentService extends Service implements AgentServiceContract {
           this.finalizeRun(run)
           return
         }
-        await this.persistRunAssistantBlocks(run, textBuffer).catch(() => undefined)
+        const wantUnread =
+          reason === 'idle' &&
+          !run.controller.signal.aborted &&
+          !this.state.tearingDownSessions.has(run.sessionId)
+        const persisted = await this.persistRunAssistantBlocks(run, textBuffer, {
+          markUnreadIfUnfocused: wantUnread,
+        }).catch(() => ({ appended: false, markedUnread: false }))
         if (run.settled) return
         if (
           reason === 'cancelled' ||
@@ -914,7 +917,7 @@ export class AgentService extends Service implements AgentServiceContract {
           this.finalizeRun(run)
           return
         }
-        if (reason === 'idle') {
+        if (reason === 'idle' && !persisted.markedUnread) {
           await this.maybeMarkUnreadAfterRunDone(run).catch(() => undefined)
           if (run.settled) return
         }
@@ -1477,6 +1480,16 @@ export class AgentService extends Service implements AgentServiceContract {
       this.listSessionPanes(sessionId)
     )
     gw.expose(
+      'agent.openSessionPane',
+      (sessionId: string, input: SessionPaneOpenInput) =>
+        this.openSessionPane(sessionId, input)
+    )
+    gw.expose(
+      'agent.openSessionFilePane',
+      (sessionId: string, input: SessionPaneOpenFileInput) =>
+        this.openSessionFilePane(sessionId, input)
+    )
+    gw.expose(
       'agent.getSessionPane',
       (sessionId: string, paneId: string, opts?: SessionPaneGetOptions) =>
         this.getSessionPane(sessionId, paneId, opts)
@@ -1666,7 +1679,9 @@ export class AgentService extends Service implements AgentServiceContract {
     }
     const nc = this.ownerCtx.get('notifications')
     if (!nc) return
-    const detail = await this.sessionStore.getSession(info.sessionId).catch(() => null)
+    const detail =
+      (await this.sessionStore.getSessionMeta(info.sessionId).catch(() => null)) ??
+      (await this.sessionStore.getSessionReadOnly(info.sessionId).catch(() => null))
     if (!detail || detail.archived || detail.tabArchived) return
     if (detail.sessionKind === 'router' && detail.routerId) {
       const routerNotifs = nc.listForRouter(detail.routerId, { status: 'active' })
@@ -1732,7 +1747,9 @@ export class AgentService extends Service implements AgentServiceContract {
     if (!this.state.pendingQuestions.has(question.questionId)) return
     const nc = this.ownerCtx.get('notifications')
     if (!nc) return
-    const detail = await this.sessionStore.getSession(question.sessionId).catch(() => null)
+    const detail =
+      (await this.sessionStore.getSessionMeta(question.sessionId).catch(() => null)) ??
+      (await this.sessionStore.getSessionReadOnly(question.sessionId).catch(() => null))
     if (!detail || detail.archived || detail.tabArchived) return
     const ws = detail.workspaceId
       ? await this.sessionStore.getWorkspace(detail.workspaceId).catch(() => null)
@@ -1880,11 +1897,20 @@ export class AgentService extends Service implements AgentServiceContract {
     this.ownerCtx.get('gateway')?.broadcast('agent:sessions-updated', ev)
   }
 
+  private shouldMarkUnreadAfterRunDone(sessionId: string): boolean {
+    return (
+      !this.state.disposed &&
+      !this.state.tearingDownSessions.has(sessionId) &&
+      this.state.focusedSessionId !== sessionId
+    )
+  }
+
   private async maybeMarkUnreadAfterRunDone(run: ActiveRunState): Promise<void> {
-    if (this.state.disposed || this.state.tearingDownSessions.has(run.sessionId)) return
-    if (this.state.focusedSessionId === run.sessionId) return
-    const detail = await this.sessionStore.getSession(run.sessionId).catch(() => null)
-    if (!detail || detail.archived || detail.tabArchived) return
+    if (!this.shouldMarkUnreadAfterRunDone(run.sessionId)) return
+    const meta =
+      (await this.sessionStore.getSessionMeta(run.sessionId).catch(() => null)) ??
+      (await this.sessionStore.getSessionReadOnly(run.sessionId).catch(() => null))
+    if (!meta || meta.archived || meta.tabArchived || meta.unread) return
     await this.setSessionUnread(run.sessionId, true).catch(() => null)
   }
 
@@ -2350,7 +2376,7 @@ export class AgentService extends Service implements AgentServiceContract {
     this.syncExternalRuntimes(cfg)
     let matchedSessionId: string | undefined
     if (sessionId) {
-      const ses = await this.sessionStore.getSession(sessionId).catch(() => null)
+      const ses = await this.sessionStore.getSessionMeta(sessionId).catch(() => null)
       if (
         ses &&
         ((ses.providerKind === 'acp' && ses.providerId === cleanRuntime) ||
@@ -3100,6 +3126,35 @@ export class AgentService extends Service implements AgentServiceContract {
     return this.paneStore.listPanes(sessionId)
   }
 
+  async openSessionPane(
+    sessionId: string,
+    input: SessionPaneOpenInput
+  ): Promise<SessionPaneOpenResult> {
+    const res = await this.paneStore.openPane(sessionId, input, { userInitiated: true })
+    if (!res.ok) {
+      const list = await this.paneStore.listPanes(sessionId).catch(() => ({ paneRevision: 0 }))
+      return {
+        ok: false,
+        paneRevision: list.paneRevision,
+        errorCode: res.code,
+        error: res.error,
+      }
+    }
+    return {
+      ok: true,
+      pane: res.pane,
+      paneRevision: res.paneRevision,
+      focus: res.focus,
+    }
+  }
+
+  openSessionFilePane(
+    sessionId: string,
+    input: SessionPaneOpenFileInput
+  ): Promise<SessionPaneOpenResult> {
+    return this.paneStore.openFilePane(sessionId, input)
+  }
+
   getSessionPane(
     sessionId: string,
     paneId: string,
@@ -3137,7 +3192,7 @@ export class AgentService extends Service implements AgentServiceContract {
   }
 
   refreshSessionPane(sessionId: string, paneId: string): Promise<SessionPaneDetail | null> {
-    return this.paneStore.refreshPane(sessionId, paneId)
+    return this.paneStore.refreshPane(sessionId, paneId, { userInitiated: true })
   }
 
   setSessionPanePinned(
@@ -4507,9 +4562,12 @@ export class AgentService extends Service implements AgentServiceContract {
 
   private async persistRunAssistantBlocks(
     run: ActiveRunState,
-    fallbackText = ''
-  ): Promise<void> {
-    if (run.assistantPersisted || this.state.tearingDownSessions.has(run.sessionId)) return
+    fallbackText = '',
+    opts?: { markUnreadIfUnfocused?: boolean }
+  ): Promise<{ appended: boolean; markedUnread: boolean }> {
+    if (run.assistantPersisted || this.state.tearingDownSessions.has(run.sessionId)) {
+      return { appended: false, markedUnread: false }
+    }
     this.flushPendingDeltas(run.runId)
     const timelineBlocks = run.timelineBlocks
     const textContent =
@@ -4526,17 +4584,37 @@ export class AgentService extends Service implements AgentServiceContract {
         (b): b is Extract<AgentMessageBlock, { kind: 'tool-call' }> => b.kind === 'tool-call'
       )
       .map((b) => b.toolCall)
-    if (timelineBlocks.length === 0 && !textContent.trim()) return
+    if (timelineBlocks.length === 0 && !textContent.trim()) {
+      return { appended: false, markedUnread: false }
+    }
     run.assistantPersisted = true
-    await this.sessionStore.appendMessage(run.sessionId, {
-      role: 'assistant',
-      content: textContent,
-      ...(reasoningContent ? { reasoning: reasoningContent } : {}),
-      ...(allToolCalls.length > 0 ? { toolCalls: allToolCalls } : {}),
-      ...(timelineBlocks.length > 0 ? { blocks: timelineBlocks } : {}),
-      runtimeId: run.runtimeId,
-      ...(run.explicitModelLabel ? { model: run.explicitModelLabel } : {}),
-    })
+    const wantUnread = Boolean(
+      opts?.markUnreadIfUnfocused && this.shouldMarkUnreadAfterRunDone(run.sessionId)
+    )
+    const meta = wantUnread
+      ? await this.sessionStore.getSessionMeta(run.sessionId).catch(() => null)
+      : null
+    await this.sessionStore.appendMessage(
+      run.sessionId,
+      {
+        role: 'assistant',
+        content: textContent,
+        ...(reasoningContent ? { reasoning: reasoningContent } : {}),
+        ...(allToolCalls.length > 0 ? { toolCalls: allToolCalls } : {}),
+        ...(timelineBlocks.length > 0 ? { blocks: timelineBlocks } : {}),
+        runtimeId: run.runtimeId,
+        ...(run.explicitModelLabel ? { model: run.explicitModelLabel } : {}),
+      },
+      wantUnread ? { markUnreadIfActive: true } : undefined
+    )
+    if (wantUnread && meta && !meta.archived && !meta.tabArchived) {
+      this.broadcastSessionsUpdated('unread-changed', {
+        sessionId: run.sessionId,
+        ...(meta.groupId ? { groupId: meta.groupId } : {}),
+      })
+      return { appended: true, markedUnread: true }
+    }
+    return { appended: true, markedUnread: false }
   }
 
   private cleanupSettledRunAndDrain(run: ActiveRunState): void {
@@ -5028,7 +5106,7 @@ export class AgentService extends Service implements AgentServiceContract {
     const allowedMcpToolNames = new Set(allowedToolsList.map((t) => toMcpToolName(t.name)))
     const suppressedAcpToolIds = new Set<string>()
     let sessionTitleCache: string | undefined
-    void this.sessionStore.getSession(run.sessionId).then((s) => {
+    void this.sessionStore.getSessionMeta(run.sessionId).then((s) => {
       if (s) sessionTitleCache = s.title
     }).catch(() => undefined)
 
@@ -5095,8 +5173,8 @@ export class AgentService extends Service implements AgentServiceContract {
       this.emitAgentEvent(ev)
     }
 
-    const persistAssistantMessage = async () => {
-      await this.persistRunAssistantBlocks(run, textBuffer)
+    const persistAssistantMessage = async (opts?: { markUnreadIfUnfocused?: boolean }) => {
+      return this.persistRunAssistantBlocks(run, textBuffer, opts)
     }
 
     try {
@@ -5161,7 +5239,7 @@ export class AgentService extends Service implements AgentServiceContract {
             '- 正常完成任务时直接输出清晰最终结论即可。',
           ].join('\n')
         : undefined
-      const detailForSeed = await this.sessionStore.getSession(run.sessionId).catch(() => null)
+      const detailForSeed = await this.sessionStore.getSessionReadOnly(run.sessionId).catch(() => null)
       const sessionTainted = isSessionUntrustedTainted(detailForSeed?.messages)
       const unsyncedSeed = detailForSeed?.messages.find(
         (m) => m.kind === 'summary' && m.seedMeta && !m.seedMeta.syncedToExternal
@@ -5217,12 +5295,6 @@ export class AgentService extends Service implements AgentServiceContract {
         disallowUnattendedMode: run.trustLevel === 'untrusted-trigger' || sessionTainted,
       })
 
-      const hasPaneMcpTool =
-        !req.internalRouterRun && allowedMcpToolNames.has('session__pane__open')
-      const workerSystemPrompt = hasPaneMcpTool
-        ? SESSION_PANE_MCP_PROMPT_GUIDANCE
-        : undefined
-
       await adapter.sendTurn(
         {
           sessionId: run.sessionId,
@@ -5247,7 +5319,7 @@ export class AgentService extends Service implements AgentServiceContract {
                   : {}),
               }
             : {}),
-          systemPrompt: req.internalRouterRun?.systemPrompt ?? workerSystemPrompt,
+          systemPrompt: req.internalRouterRun?.systemPrompt,
           turnSystemHint: req.internalRouterRun?.turnSystemHint ?? workerRouterHint,
         },
         emit,
@@ -5259,7 +5331,9 @@ export class AgentService extends Service implements AgentServiceContract {
           .markSeedSyncedToExternal(run.sessionId, unsyncedSeed.id)
           .catch(() => false)
       }
-      await persistAssistantMessage()
+      const persisted = await persistAssistantMessage({
+        markUnreadIfUnfocused: !deferredRunCancelled && !run.controller.signal.aborted,
+      })
       void this.broadcastSessionActionsState(run.sessionId)
       if (run.settled) return
       if (this.state.tearingDownSessions.has(run.sessionId)) {
@@ -5272,7 +5346,7 @@ export class AgentService extends Service implements AgentServiceContract {
         })
         return
       }
-      if (!deferredRunCancelled && !run.controller.signal.aborted) {
+      if (!persisted.markedUnread && !deferredRunCancelled && !run.controller.signal.aborted) {
         await this.maybeMarkUnreadAfterRunDone(run)
       }
       if (run.settled) return
@@ -5335,7 +5409,6 @@ export class AgentService extends Service implements AgentServiceContract {
       routerLabel?: string
       correlationId?: string
       hasReportTool?: boolean
-      hasPaneTool?: boolean
     }
   ): string {
     const snap = this.ownerCtx.inspectHost.getSnapshot()
@@ -5382,10 +5455,6 @@ export class AgentService extends Service implements AgentServiceContract {
         })}`,
         '工作区工具提示：内置智体可使用 `fs.list_dir`（默认含 `.github` 等隐藏目录）、`fs.read_file` 与 `shell.exec`（受审批策略管控）检查当前工作区文件与运行只读命令。'
       )
-    }
-
-    if (routerContext?.hasPaneTool) {
-      lines.push(SESSION_PANE_PROMPT_GUIDANCE)
     }
 
     if (routerContext?.hasReportTool) {
@@ -5524,8 +5593,6 @@ export class AgentService extends Service implements AgentServiceContract {
       !routerSpec &&
       Boolean(sessionParentRouterId || req.callerRouterId || req.correlationId) &&
       toolDefs.some((d) => d.function.name === 'session.report_to_router')
-    const hasPaneTool =
-      !routerSpec && toolDefs.some((d) => d.function.name === 'session.pane.open')
     const systemPrompt = routerSpec
       ? routerSpec.systemPrompt
       : this.buildSystemPrompt(req.activeDisplayId, workspace, {
@@ -5533,7 +5600,6 @@ export class AgentService extends Service implements AgentServiceContract {
           routerLabel: req.provenance?.senderLabel,
           correlationId: req.correlationId,
           hasReportTool,
-          hasPaneTool,
         })
     const maxSteps = Math.max(1, routerSpec?.maxSteps ?? cfg.maxSteps ?? 12)
     const failureCounts = new Map<string, number>()
@@ -5657,14 +5723,31 @@ export class AgentService extends Service implements AgentServiceContract {
           })
         }
         run.assistantPersisted = true
-        await this.sessionStore.appendMessage(run.sessionId, {
-          role: 'assistant',
-          content: llmRes.content,
-          reasoning: llmRes.reasoning,
-          ...(finalBlocks.length > 0 ? { blocks: finalBlocks } : {}),
-          runtimeId: run.runtimeId,
-          model: effectiveModelLabel,
-        })
+        const wantUnread = this.shouldMarkUnreadAfterRunDone(run.sessionId)
+        const unreadMeta = wantUnread
+          ? await this.sessionStore.getSessionMeta(run.sessionId).catch(() => null)
+          : null
+        await this.sessionStore.appendMessage(
+          run.sessionId,
+          {
+            role: 'assistant',
+            content: llmRes.content,
+            reasoning: llmRes.reasoning,
+            ...(finalBlocks.length > 0 ? { blocks: finalBlocks } : {}),
+            runtimeId: run.runtimeId,
+            model: effectiveModelLabel,
+          },
+          wantUnread ? { markUnreadIfActive: true } : undefined
+        )
+        const markedUnread = Boolean(
+          wantUnread && unreadMeta && !unreadMeta.archived && !unreadMeta.tabArchived
+        )
+        if (markedUnread && unreadMeta) {
+          this.broadcastSessionsUpdated('unread-changed', {
+            sessionId: run.sessionId,
+            ...(unreadMeta.groupId ? { groupId: unreadMeta.groupId } : {}),
+          })
+        }
         if (run.settled) return
         this.emitAgentEvent({
           type: 'step-done',
@@ -5674,7 +5757,9 @@ export class AgentService extends Service implements AgentServiceContract {
           finishReason: llmRes.finishReason,
           ts: Date.now(),
         })
-        await this.maybeMarkUnreadAfterRunDone(run)
+        if (!markedUnread) {
+          await this.maybeMarkUnreadAfterRunDone(run)
+        }
         if (run.settled) return
         this.emitAgentEvent({
           type: 'run-done',
@@ -5993,13 +6078,32 @@ export class AgentService extends Service implements AgentServiceContract {
 
     if (run.settled) return
     const fallbackMsg = `已达到最大执行步数上限 (${maxSteps} 步)，已暂停当前任务。你可以继续补充说明让我接着处理。`
-    await this.sessionStore.appendMessage(run.sessionId, {
-      role: 'assistant',
-      content: fallbackMsg,
-      runtimeId: run.runtimeId,
-    })
+    const wantUnreadFallback = this.shouldMarkUnreadAfterRunDone(run.sessionId)
+    const fallbackMeta = wantUnreadFallback
+      ? await this.sessionStore.getSessionMeta(run.sessionId).catch(() => null)
+      : null
+    await this.sessionStore.appendMessage(
+      run.sessionId,
+      {
+        role: 'assistant',
+        content: fallbackMsg,
+        runtimeId: run.runtimeId,
+      },
+      wantUnreadFallback ? { markUnreadIfActive: true } : undefined
+    )
+    const markedUnreadFallback = Boolean(
+      wantUnreadFallback && fallbackMeta && !fallbackMeta.archived && !fallbackMeta.tabArchived
+    )
+    if (markedUnreadFallback && fallbackMeta) {
+      this.broadcastSessionsUpdated('unread-changed', {
+        sessionId: run.sessionId,
+        ...(fallbackMeta.groupId ? { groupId: fallbackMeta.groupId } : {}),
+      })
+    }
     if (run.settled) return
-    await this.maybeMarkUnreadAfterRunDone(run)
+    if (!markedUnreadFallback) {
+      await this.maybeMarkUnreadAfterRunDone(run)
+    }
     if (run.settled) return
     this.emitAgentEvent({
       type: 'run-done',

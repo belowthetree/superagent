@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { common as lowlightCommon, createLowlight } from 'lowlight'
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Columns2,
   Copy,
   FileCode2,
@@ -9,12 +11,17 @@ import {
   Rows2,
   Search,
   WrapText,
+  X,
 } from 'lucide-react'
 import {
   PANE_LAYOUT_BREAKPOINTS,
   buildSplitDiffRows,
   inferCodeLanguageFromPath,
   parseMultiFileUnifiedDiff,
+  resolveLowlightLanguageName,
+  splitHastToLineTokens,
+  type HighlightHastNode,
+  type HighlightLineToken,
   type PaneDiffLine,
   type PaneDiffSegment,
   type ParsedDiffFile,
@@ -26,37 +33,78 @@ import {
 import { useI18n } from '../../i18n'
 
 const MAX_RENDERED_DIFF_LINES = 1500
+const CODE_WINDOW_RADIUS = 300
+const CODE_WINDOW_EXPAND_STEP = 400
 const lowlight = createLowlight(lowlightCommon)
 
-const LANG_ALIASES: Record<string, string> = {
-  tsx: 'typescript',
-  mts: 'typescript',
-  cts: 'typescript',
-  jsx: 'javascript',
-  mjs: 'javascript',
-  cjs: 'javascript',
-  jsonc: 'json',
-  json5: 'json',
-  html: 'xml',
-  htm: 'xml',
-  svelte: 'xml',
-  astro: 'xml',
-  mdx: 'markdown',
-  yml: 'yaml',
-  sh: 'bash',
-  shell: 'bash',
-  zsh: 'bash',
-  py: 'python',
-  rs: 'rust',
-  kt: 'kotlin',
-  cs: 'csharp',
+function resolveHighlightLang(rawLang?: string, filePath?: string): string | null {
+  const normalized = resolveLowlightLanguageName(rawLang, filePath)
+  if (!normalized) return null
+  return lowlight.registered(normalized) ? normalized : null
 }
 
-function resolveHighlightLang(rawLang?: string, filePath?: string): string | null {
-  const candidate = (rawLang || inferCodeLanguageFromPath(filePath) || '').toLowerCase().trim()
-  if (!candidate) return null
-  const normalized = LANG_ALIASES[candidate] ?? candidate
-  return lowlight.registered(normalized) ? normalized : null
+function computeCodeWindow(
+  totalLines: number,
+  centerLine: number | undefined
+): { start: number; end: number } {
+  if (totalLines <= MAX_RENDERED_DIFF_LINES) {
+    return { start: 0, end: totalLines }
+  }
+  const anchor = centerLine ? Math.max(0, Math.min(totalLines - 1, centerLine - 1)) : 0
+  const start = Math.max(0, anchor - CODE_WINDOW_RADIUS)
+  const end = Math.min(totalLines, start + CODE_WINDOW_RADIUS * 2)
+  return { start: Math.max(0, end - CODE_WINDOW_RADIUS * 2), end }
+}
+
+function parseLineJumpQuery(raw: string): { startLine: number; endLine: number } | null {
+  const m = /^:(\d+)(?:-(\d+))?$/.exec(raw.trim())
+  if (!m) return null
+  const s = Number.parseInt(m[1], 10)
+  const e = m[2] ? Number.parseInt(m[2], 10) : s
+  if (!Number.isFinite(s) || s < 1) return null
+  return { startLine: Math.min(s, e), endLine: Math.max(s, e) }
+}
+
+function renderTokenSlice(
+  tokens: readonly HighlightLineToken[] | undefined,
+  fallback: string,
+  needle: string,
+  keyPrefix: string
+): React.ReactNode {
+  const renderPiece = (text: string, className: string | undefined, key: string): React.ReactNode => {
+    if (!needle || !text) {
+      return className ? <span key={key} className={className}>{text}</span> : text
+    }
+    const lower = text.toLowerCase()
+    let pos = 0
+    let idx = lower.indexOf(needle, pos)
+    if (idx < 0) {
+      return className ? <span key={key} className={className}>{text}</span> : text
+    }
+    const parts: React.ReactNode[] = []
+    let segIdx = 0
+    while (idx >= 0) {
+      if (idx > pos) parts.push(text.slice(pos, idx))
+      parts.push(
+        <mark
+          key={`${key}-m${segIdx}`}
+          className="rounded-xs px-0"
+          style={{ background: 'var(--desk-warning-soft)', color: 'inherit' }}
+        >
+          {text.slice(idx, idx + needle.length)}
+        </mark>
+      )
+      pos = idx + needle.length
+      segIdx += 1
+      idx = lower.indexOf(needle, pos)
+    }
+    if (pos < text.length) parts.push(text.slice(pos))
+    return className ? <span key={key} className={className}>{parts}</span> : <React.Fragment key={key}>{parts}</React.Fragment>
+  }
+  if (!tokens || tokens.length === 0) {
+    return fallback ? renderPiece(fallback, undefined, `${keyPrefix}-f`) : ' '
+  }
+  return tokens.map((tok, i) => renderPiece(tok.text, tok.className, `${keyPrefix}-t${i}`))
 }
 
 interface HastLikeNode {
@@ -89,16 +137,14 @@ function renderHastToReact(node: HastLikeNode, key: string): React.ReactNode {
   return null
 }
 
-function highlightCodeLines(code: string, lang: string | null): React.ReactNode[] | null {
-  if (!lang || !code) return null
+function highlightCodeBlockTokens(
+  lines: readonly string[],
+  lang: string | null
+): HighlightLineToken[][] | null {
+  if (!lang || lines.length === 0) return null
   try {
-    const lines = code.split('\n')
-    if (lines.length > MAX_RENDERED_DIFF_LINES) return null
-    return lines.map((line, idx) => {
-      if (!line) return ' '
-      const tree = lowlight.highlight(lang, line) as HastLikeNode
-      return renderHastToReact(tree, `hl-${idx}`)
-    })
+    const tree = lowlight.highlight(lang, lines.join('\n')) as HighlightHastNode
+    return splitHastToLineTokens(tree)
   } catch {
     return null
   }
@@ -184,7 +230,7 @@ export interface DiffCodePaneViewProps {
   onLoadDiffFile?: (fileIndex: number) => Promise<void> | void
 }
 
-export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
+const DiffCodePaneViewInner: React.FC<DiffCodePaneViewProps> = ({
   pane,
   onCopyText,
   onRefreshPane,
@@ -193,7 +239,8 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
 }) => {
   const { l, t } = useI18n()
   const rootRef = useRef<HTMLDivElement>(null)
-  const [slotWidth, setSlotWidth] = useState(0)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [splitAllowed, setSplitAllowed] = useState(true)
   const [copied, setCopied] = useState(false)
   const [wrapped, setWrapped] = useState(false)
   const [fileFilter, setFileFilter] = useState('')
@@ -205,6 +252,12 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
   )
 
   useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
     if (pane.payload.kind === 'diff') {
       setViewMode(pane.payload.viewMode)
     }
@@ -214,8 +267,9 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
     const el = rootRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
     const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect?.width ?? 0
-      setSlotWidth(Math.round(w))
+      const w = Math.round(entries[0]?.contentRect?.width ?? 0)
+      const nextAllowed = w <= 0 || w >= PANE_LAYOUT_BREAKPOINTS.diffSplitMinWidthPx
+      setSplitAllowed((prev) => (prev === nextAllowed ? prev : nextAllowed))
     })
     ro.observe(el)
     return () => ro.disconnect()
@@ -236,28 +290,127 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
     void run()
       .then(() => {
         setCopied(true)
-        setTimeout(() => setCopied(false), 1200)
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null
+          setCopied(false)
+        }, 1200)
       })
       .catch(() => undefined)
   }
 
   // ------------------------------
-  // Code 模式
+  // Code 模式（支持多行语法高亮、大文件窗口渲染、搜索/:行号跳转与点击选行）
   // ------------------------------
   const codePayload = pane.payload.kind === 'code' ? pane.payload : null
+  const codeScrollRef = useRef<HTMLDivElement>(null)
+  const codeSearchInputRef = useRef<HTMLInputElement>(null)
+  const codeHlStart = codePayload?.highlightLines?.[0]
+  const codeHlEnd = codePayload?.highlightLines?.[1]
+  const codeLines = useMemo(
+    () => (codePayload ? codePayload.code.replace(/\r\n?/g, '\n').split('\n') : []),
+    [codePayload]
+  )
   const codeLang = useMemo(
     () =>
       codePayload ? resolveHighlightLang(codePayload.language, codePayload.filePath) : null,
     [codePayload]
   )
-  const codeLines = useMemo(
-    () => (codePayload ? codePayload.code.split('\n') : []),
-    [codePayload]
-  )
-  const highlightedCodeLines = useMemo(
-    () => (codePayload ? highlightCodeLines(codePayload.code, codeLang) : null),
+  const codeLangBadge = useMemo(
+    () => (codePayload ? (codePayload.language || inferCodeLanguageFromPath(codePayload.filePath) || codeLang || 'text') : ''),
     [codePayload, codeLang]
   )
+  const [codeSearchOpen, setCodeSearchOpen] = useState(false)
+  const [codeSearchQuery, setCodeSearchQuery] = useState('')
+  const deferredCodeSearch = useDeferredValue(codeSearchQuery)
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0)
+  const [selectedRange, setSelectedRange] = useState<[number, number] | null>(null)
+  const [selectionAnchor, setSelectionAnchor] = useState<number | null>(null)
+  const [windowRange, setWindowRange] = useState<{ start: number; end: number }>(() =>
+    computeCodeWindow(codeLines.length, codeHlStart)
+  )
+  const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(codeHlStart ?? null)
+  const [expandAllCode, setExpandAllCode] = useState(false)
+
+  useEffect(() => {
+    setExpandAllCode(false)
+    setSelectedRange(null)
+    setSelectionAnchor(null)
+    setWindowRange(computeCodeWindow(codeLines.length, codeHlStart))
+    setPendingScrollLine(codeHlStart ?? null)
+  }, [pane.id, pane.revision, codeHlStart, codeLines.length])
+
+  const effectiveCodeWindow = useMemo(() => {
+    if (expandAllCode || codeLines.length <= MAX_RENDERED_DIFF_LINES) {
+      return { start: 0, end: codeLines.length }
+    }
+    const start = Math.max(0, Math.min(windowRange.start, Math.max(0, codeLines.length - 1)))
+    const end = Math.max(start + 1, Math.min(codeLines.length, windowRange.end))
+    return { start, end }
+  }, [expandAllCode, codeLines.length, windowRange])
+
+  useEffect(() => {
+    if (!pendingScrollLine || !codeScrollRef.current) return
+    const target = codeScrollRef.current.querySelector(`[data-code-line="${pendingScrollLine}"]`)
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'auto', block: 'center' })
+      setPendingScrollLine(null)
+    }
+  }, [pendingScrollLine, effectiveCodeWindow])
+
+  const codeNeedle = useMemo(() => {
+    const raw = deferredCodeSearch.trim()
+    if (!raw || raw.startsWith(':')) return ''
+    return raw.toLowerCase()
+  }, [deferredCodeSearch])
+
+  const codeMatchLines = useMemo<number[]>(() => {
+    if (!codePayload || !codeNeedle) return []
+    const hits: number[] = []
+    for (let i = 0; i < codeLines.length; i += 1) {
+      if (codeLines[i].toLowerCase().includes(codeNeedle)) {
+        hits.push(i + 1)
+      }
+    }
+    return hits
+  }, [codePayload, codeLines, codeNeedle])
+
+  useEffect(() => {
+    setActiveMatchIdx(0)
+  }, [codeNeedle])
+
+  const activeCodeMatchLine =
+    codeMatchLines.length > 0
+      ? codeMatchLines[Math.min(activeMatchIdx, codeMatchLines.length - 1)]
+      : null
+
+  const ensureCodeLineVisibleAndScroll = useCallback(
+    (lineNo: number) => {
+      const clamped = Math.max(1, Math.min(codeLines.length, lineNo))
+      if (!expandAllCode && (clamped - 1 < effectiveCodeWindow.start || clamped - 1 >= effectiveCodeWindow.end)) {
+        setWindowRange(computeCodeWindow(codeLines.length, clamped))
+      }
+      setPendingScrollLine(clamped)
+    },
+    [codeLines.length, expandAllCode, effectiveCodeWindow]
+  )
+
+  const handleCodeJumpMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (codeMatchLines.length === 0) return
+      const next = (activeMatchIdx + delta + codeMatchLines.length) % codeMatchLines.length
+      setActiveMatchIdx(next)
+      ensureCodeLineVisibleAndScroll(codeMatchLines[next])
+    },
+    [codeMatchLines, activeMatchIdx, ensureCodeLineVisibleAndScroll]
+  )
+
+  const highlightedWindowTokens = useMemo(() => {
+    if (!codePayload) return null
+    const slice = codeLines.slice(effectiveCodeWindow.start, effectiveCodeWindow.end)
+    if (slice.length > MAX_RENDERED_DIFF_LINES) return null
+    return highlightCodeBlockTokens(slice, codeLang)
+  }, [codePayload, codeLines, effectiveCodeWindow, codeLang])
 
   // ------------------------------
   // Diff 模式
@@ -299,8 +452,7 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
   const totalParsedLines = useMemo(() => countParsedDiffLines(parsedActiveFile), [parsedActiveFile])
   const isLongFile = totalParsedLines > MAX_RENDERED_DIFF_LINES
   const isLongExpanded = Boolean(activeFile && expandedLongFiles[activeFile.path])
-  const effectiveSplitAllowed =
-    slotWidth <= 0 || slotWidth >= PANE_LAYOUT_BREAKPOINTS.diffSplitMinWidthPx
+  const effectiveSplitAllowed = splitAllowed
   const activeViewMode: SessionPaneDiffViewMode =
     viewMode === 'split' && effectiveSplitAllowed ? 'split' : 'unified'
 
@@ -320,15 +472,136 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
     [parsedActiveFile, activeViewMode]
   )
 
+  const unifiedLineNodes = useMemo<React.ReactNode[][]>(() => {
+    if (!parsedActiveFile || activeViewMode !== 'unified' || (isLongFile && !isLongExpanded)) {
+      return []
+    }
+    return parsedActiveFile.hunks.map((hunk, hIdx) =>
+      hunk.lines.map((line, lIdx) => {
+        const key = `u-${hIdx}-${lIdx}`
+        return line.type === 'add' || line.type === 'remove'
+          ? renderWordSegments(line.segments, line.content, activeDiffLang, line.type, key)
+          : highlightSingleLine(line.content, activeDiffLang, key)
+      })
+    )
+  }, [parsedActiveFile, activeViewMode, isLongFile, isLongExpanded, activeDiffLang])
+
+  const splitRowNodes = useMemo<Array<{ left: React.ReactNode; right: React.ReactNode } | null>>(() => {
+    if (activeViewMode !== 'split' || (isLongFile && !isLongExpanded)) {
+      return []
+    }
+    const renderSplitContent = (cell: SplitDiffCell, key: string): React.ReactNode =>
+      cell.type === 'empty'
+        ? ' '
+        : cell.type === 'add' || cell.type === 'remove'
+          ? renderWordSegments(cell.segments, cell.content, activeDiffLang, cell.type, key)
+          : highlightSingleLine(cell.content, activeDiffLang, key)
+    return splitRows.map((row, idx) =>
+      row.kind === 'hunk-header'
+        ? null
+        : {
+            left: renderSplitContent(row.left, `sl-${idx}`),
+            right: renderSplitContent(row.right, `sr-${idx}`),
+          }
+    )
+  }, [splitRows, activeViewMode, isLongFile, isLongExpanded, activeDiffLang])
+
+  const handleLineNumberClick = useCallback(
+    (lineNo: number, shiftKey: boolean) => {
+      if (shiftKey && selectionAnchor !== null) {
+        setSelectedRange([Math.min(selectionAnchor, lineNo), Math.max(selectionAnchor, lineNo)])
+      } else {
+        setSelectionAnchor(lineNo)
+        setSelectedRange([lineNo, lineNo])
+      }
+    },
+    [selectionAnchor]
+  )
+
+  const activeHighlightRange = selectedRange ?? (codeHlStart && codeHlEnd ? [codeHlStart, codeHlEnd] as [number, number] : null)
+
+  const codeRows = useMemo(() => {
+    if (!codePayload) return null
+    const rows: React.ReactNode[] = []
+    for (let idx = effectiveCodeWindow.start; idx < effectiveCodeWindow.end; idx += 1) {
+      const lineNo = idx + 1
+      const isHighlighted =
+        activeHighlightRange !== null &&
+        lineNo >= Math.min(activeHighlightRange[0], activeHighlightRange[1]) &&
+        lineNo <= Math.max(activeHighlightRange[0], activeHighlightRange[1])
+      const isMatch = activeCodeMatchLine === lineNo
+      const tokens = highlightedWindowTokens?.[idx - effectiveCodeWindow.start]
+      rows.push(
+        <div
+          key={lineNo}
+          data-code-line={lineNo}
+          className={`flex gap-3 px-3 ${wrapped ? '' : 'min-w-max'}`}
+          style={
+            isMatch
+              ? {
+                  background: 'var(--desk-warning-soft)',
+                  borderLeft: '2px solid var(--desk-warning)',
+                }
+              : isHighlighted
+                ? {
+                    background: 'var(--desk-info-soft)',
+                    borderLeft: '2px solid var(--desk-info)',
+                  }
+                : { borderLeft: '2px solid transparent' }
+          }
+        >
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => handleLineNumberClick(lineNo, e.shiftKey)}
+            className="select-none text-right w-9 shrink-0 tabular-nums cursor-pointer hover:opacity-100 opacity-85 border-0 bg-transparent p-0"
+            style={{ color: isHighlighted ? 'var(--desk-info)' : 'var(--desk-text-tertiary)' }}
+            title={l('点击选择行（Shift+点击选区间）', 'Click to select line (Shift+Click for range)')}
+          >
+            {lineNo}
+          </button>
+          <span
+            className={
+              wrapped ? 'whitespace-pre-wrap break-words flex-1 min-w-0' : 'whitespace-pre'
+            }
+          >
+            {renderTokenSlice(tokens, codeLines[idx], codeNeedle, `cl-${lineNo}`)}
+          </span>
+        </div>
+      )
+    }
+    return rows
+  }, [
+    codePayload,
+    effectiveCodeWindow,
+    activeHighlightRange,
+    activeCodeMatchLine,
+    highlightedWindowTokens,
+    codeLines,
+    wrapped,
+    codeNeedle,
+    handleLineNumberClick,
+    l,
+  ])
+
+  const { totalAdds, totalDels } = useMemo(
+    () => ({
+      totalAdds: files.reduce((s, f) => s + f.additions, 0),
+      totalDels: files.reduce((s, f) => s + f.deletions, 0),
+    }),
+    [files]
+  )
+
   if (codePayload) {
-    const hlStart = codePayload.highlightLines?.[0]
-    const hlEnd = codePayload.highlightLines?.[1]
     const canRefreshCode = !isUntrusted && Boolean(codePayload.filePath) && Boolean(onRefreshPane)
+    const selectedText = selectedRange
+      ? codeLines.slice(selectedRange[0] - 1, selectedRange[1]).join('\n')
+      : ''
 
     return (
       <div ref={rootRef} className="flex flex-col flex-1 min-h-0 min-w-0">
         <div
-          className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5"
+          className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 flex-wrap"
           style={{
             background: 'var(--desk-bg-sunken)',
             borderBottom: '1px solid var(--desk-separator)',
@@ -337,13 +610,50 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
           <div className="flex items-center gap-2 min-w-0 text-[length:var(--desk-fs-xs)]">
             <FileCode2 size={13} className="shrink-0" style={{ color: 'var(--desk-text-secondary)' }} />
             <span className="truncate font-mono" style={{ color: 'var(--desk-text-primary)' }}>
-              {codePayload.filePath || codeLang || 'code'}
+              {codePayload.filePath || codeLangBadge || 'code'}
+            </span>
+            <span data-code-lang-badge="true" className="desk-chip font-mono shrink-0 text-[length:var(--desk-fs-xs)]">
+              {codeLangBadge}
             </span>
             <span className="tabular-nums shrink-0" style={{ color: 'var(--desk-text-tertiary)' }}>
               {codeLines.length} {l('行', 'lines')}
             </span>
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            {selectedRange && (
+              <button
+                type="button"
+                onClick={() => handleCopy(selectedText)}
+                className="desk-btn desk-btn-sm desk-pressable tabular-nums"
+              >
+                <Copy size={12} />
+                <span>
+                  {selectedRange[0] === selectedRange[1]
+                    ? l('复制 L{a}', 'Copy L{a}', { a: selectedRange[0] })
+                    : l('复制 L{a}-{b}', 'Copy L{a}-{b}', { a: selectedRange[0], b: selectedRange[1] })}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-code-search-toggle="true"
+              onClick={() => {
+                setCodeSearchOpen((v) => {
+                  const next = !v
+                  if (next) setTimeout(() => codeSearchInputRef.current?.focus(), 0)
+                  return next
+                })
+              }}
+              aria-label={l('搜索代码或跳转行号', 'Search or jump to line')}
+              className="desk-icon-btn desk-icon-btn-sm desk-pressable"
+              style={
+                codeSearchOpen
+                  ? { background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }
+                  : undefined
+              }
+            >
+              <Search size={12} />
+            </button>
             <button
               type="button"
               onClick={() => setWrapped((v) => !v)}
@@ -380,7 +690,84 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
           </div>
         </div>
 
+        {codeSearchOpen && (
+          <div
+            className="shrink-0 flex items-center gap-1.5 px-3 py-1.5"
+            style={{
+              background: 'var(--desk-bg-sunken)',
+              borderBottom: '1px solid var(--desk-separator)',
+            }}
+          >
+            <Search size={12} className="shrink-0" style={{ color: 'var(--desk-text-tertiary)' }} />
+            <input
+              ref={codeSearchInputRef}
+              type="text"
+              value={codeSearchQuery}
+              onChange={(e) => setCodeSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  const jump = parseLineJumpQuery(codeSearchQuery)
+                  if (jump) {
+                    const s = Math.max(1, Math.min(codeLines.length, jump.startLine))
+                    const end = Math.max(s, Math.min(codeLines.length, jump.endLine))
+                    setSelectedRange([s, end])
+                    ensureCodeLineVisibleAndScroll(s)
+                    return
+                  }
+                  handleCodeJumpMatch(e.shiftKey ? -1 : 1)
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setCodeSearchOpen(false)
+                }
+              }}
+              placeholder={l('搜索关键字，或输入 :行号（如 :120）回车跳转…', 'Search text or :line (e.g. :120)…')}
+              className="desk-field h-6 flex-1 min-w-[140px] px-2 text-[length:var(--desk-fs-xs)] font-mono"
+            />
+            {codeNeedle && (
+              <span
+                className="tabular-nums text-[length:var(--desk-fs-xs)] shrink-0"
+                style={{ color: 'var(--desk-text-secondary)' }}
+              >
+                {codeMatchLines.length === 0
+                  ? '0/0'
+                  : `${Math.min(activeMatchIdx, codeMatchLines.length - 1) + 1}/${codeMatchLines.length}`}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={codeMatchLines.length === 0}
+              onClick={() => handleCodeJumpMatch(-1)}
+              className="desk-icon-btn desk-icon-btn-sm"
+              aria-label={l('上一处', 'Previous match')}
+            >
+              <ChevronUp size={12} />
+            </button>
+            <button
+              type="button"
+              disabled={codeMatchLines.length === 0}
+              onClick={() => handleCodeJumpMatch(1)}
+              className="desk-icon-btn desk-icon-btn-sm"
+              aria-label={l('下一处', 'Next match')}
+            >
+              <ChevronDown size={12} />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCodeSearchOpen(false)
+                setCodeSearchQuery('')
+              }}
+              className="desk-icon-btn desk-icon-btn-sm"
+              aria-label={l('关闭搜索', 'Close search')}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+
         <div
+          ref={codeScrollRef}
           className="desk-md flex-1 min-h-0 min-w-0 overflow-auto desk-reply-scroll desk-chat-selectable select-text cursor-text font-mono leading-snug py-2"
           style={{
             background: 'var(--desk-code-bg)',
@@ -388,42 +775,66 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
             color: 'var(--desk-text-primary)',
           }}
         >
-          {codeLines.map((line, idx) => {
-            const lineNo = idx + 1
-            const isHighlighted =
-              typeof hlStart === 'number' &&
-              typeof hlEnd === 'number' &&
-              lineNo >= Math.min(hlStart, hlEnd) &&
-              lineNo <= Math.max(hlStart, hlEnd)
-            return (
-              <div
-                key={idx}
-                className={`flex gap-3 px-3 ${wrapped ? '' : 'min-w-max'}`}
-                style={
-                  isHighlighted
-                    ? {
-                        background: 'var(--desk-info-soft)',
-                        borderLeft: '2px solid var(--desk-info)',
-                      }
-                    : { borderLeft: '2px solid transparent' }
+          {effectiveCodeWindow.start > 0 && (
+            <div
+              data-code-window-top="true"
+              className="px-3 py-1.5 mb-1 flex items-center gap-2 flex-wrap text-[length:var(--desk-fs-xs)]"
+              style={{ borderBottom: '1px solid var(--desk-separator)', background: 'var(--desk-bg-sunken)' }}
+            >
+              <span className="tabular-nums" style={{ color: 'var(--desk-text-tertiary)' }}>
+                {l('已折叠前 {n} 行', '{n} earlier lines hidden', { n: effectiveCodeWindow.start })}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setWindowRange((w) => ({ ...w, start: Math.max(0, w.start - CODE_WINDOW_EXPAND_STEP) }))
                 }
+                className="desk-btn desk-btn-sm desk-btn-ghost"
               >
-                <span
-                  className="select-none text-right w-9 shrink-0 tabular-nums"
-                  style={{ color: 'var(--desk-text-tertiary)' }}
-                >
-                  {lineNo}
-                </span>
-                <span
-                  className={
-                    wrapped ? 'whitespace-pre-wrap break-words flex-1 min-w-0' : 'whitespace-pre'
-                  }
-                >
-                  {highlightedCodeLines ? highlightedCodeLines[idx] : line || ' '}
-                </span>
-              </div>
-            )
-          })}
+                {l('显示前 {n} 行', 'Show {n} more', { n: Math.min(CODE_WINDOW_EXPAND_STEP, effectiveCodeWindow.start) })}
+              </button>
+              <button
+                type="button"
+                onClick={() => ensureCodeLineVisibleAndScroll(1)}
+                className="desk-btn desk-btn-sm desk-btn-ghost"
+              >
+                {l('回到顶部', 'Jump to top')}
+              </button>
+            </div>
+          )}
+          {codeRows}
+          {effectiveCodeWindow.end < codeLines.length && (
+            <div
+              data-code-window-bottom="true"
+              className="px-3 py-1.5 mt-1 flex items-center gap-2 flex-wrap text-[length:var(--desk-fs-xs)]"
+              style={{ borderTop: '1px solid var(--desk-separator)', background: 'var(--desk-bg-sunken)' }}
+            >
+              <span className="tabular-nums" style={{ color: 'var(--desk-text-tertiary)' }}>
+                {l('已折叠后 {n} 行', '{n} later lines hidden', { n: codeLines.length - effectiveCodeWindow.end })}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setWindowRange((w) => ({
+                    ...w,
+                    end: Math.min(codeLines.length, w.end + CODE_WINDOW_EXPAND_STEP),
+                  }))
+                }
+                className="desk-btn desk-btn-sm desk-btn-ghost"
+              >
+                {l('显示后 {n} 行', 'Show {n} more', {
+                  n: Math.min(CODE_WINDOW_EXPAND_STEP, codeLines.length - effectiveCodeWindow.end),
+                })}
+              </button>
+              <button
+                type="button"
+                onClick={() => setExpandAllCode(true)}
+                className="desk-btn desk-btn-sm desk-btn-ghost tabular-nums"
+              >
+                {l('展开全部 ({n} 行)', 'Expand all ({n} lines)', { n: codeLines.length })}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     )
@@ -432,7 +843,7 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
   const canRefreshGit =
     !isUntrusted && diffPayload?.source === 'git' && Boolean(onRefreshPane)
 
-  const renderUnifiedLine = (line: PaneDiffLine, key: string) => {
+  const renderUnifiedLine = (line: PaneDiffLine, contentNode: React.ReactNode, key: string) => {
     const bg =
       line.type === 'add'
         ? 'var(--desk-success-soft)'
@@ -475,15 +886,13 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
             wrapped ? 'whitespace-pre-wrap break-words flex-1 min-w-0' : 'whitespace-pre'
           }
         >
-          {line.type === 'add' || line.type === 'remove'
-            ? renderWordSegments(line.segments, line.content, activeDiffLang, line.type, key)
-            : highlightSingleLine(line.content, activeDiffLang, key)}
+          {contentNode}
         </span>
       </div>
     )
   }
 
-  const renderSplitCell = (cell: SplitDiffCell, key: string) => {
+  const renderSplitCell = (cell: SplitDiffCell, contentNode: React.ReactNode) => {
     const bg =
       cell.type === 'add'
         ? 'var(--desk-success-soft)'
@@ -505,18 +914,11 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
             wrapped ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto no-scrollbar'
           }`}
         >
-          {cell.type === 'empty'
-            ? ' '
-            : cell.type === 'add' || cell.type === 'remove'
-              ? renderWordSegments(cell.segments, cell.content, activeDiffLang, cell.type, key)
-              : highlightSingleLine(cell.content, activeDiffLang, key)}
+          {contentNode}
         </span>
       </div>
     )
   }
-
-  const totalAdds = files.reduce((s, f) => s + f.additions, 0)
-  const totalDels = files.reduce((s, f) => s + f.deletions, 0)
 
   return (
     <div ref={rootRef} className="flex flex-col flex-1 min-h-0 min-w-0">
@@ -760,8 +1162,8 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
                         className="grid grid-cols-2 gap-px"
                         style={{ background: 'var(--desk-separator)' }}
                       >
-                        {renderSplitCell(row.left, `sl-${idx}`)}
-                        {renderSplitCell(row.right, `sr-${idx}`)}
+                        {renderSplitCell(row.left, splitRowNodes[idx]?.left ?? ' ')}
+                        {renderSplitCell(row.right, splitRowNodes[idx]?.right ?? ' ')}
                       </div>
                     )
                   )}
@@ -781,7 +1183,7 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
                         {hunk.header}
                       </div>
                       {hunk.lines.map((line, lIdx) =>
-                        renderUnifiedLine(line, `u-${hIdx}-${lIdx}`)
+                        renderUnifiedLine(line, unifiedLineNodes[hIdx]?.[lIdx] ?? line.content, `u-${hIdx}-${lIdx}`)
                       )}
                     </React.Fragment>
                   ))}
@@ -795,4 +1197,5 @@ export const DiffCodePaneView: React.FC<DiffCodePaneViewProps> = ({
   )
 }
 
+export const DiffCodePaneView = React.memo(DiffCodePaneViewInner)
 export default DiffCodePaneView

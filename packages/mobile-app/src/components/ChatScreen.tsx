@@ -35,12 +35,14 @@ import {
   type AgentPaneEvent,
   type AgentQuestionResponse,
   type AgentSlashCommand,
+  type ChatFileLinkTarget,
   type LlmProviderConfig,
   type ProviderModelsResponse,
   type ReplaceAgentTabResult,
   type RouterExecuteCommandResult,
   type SessionPaneClosedSummary,
   type SessionPaneListResult,
+  type SessionPaneOpenResult,
   type SessionPaneRestoreResult,
   type SessionPaneSummary,
 } from '@superagent/shared'
@@ -102,6 +104,14 @@ interface ChatTurnItemProps {
   expandedThoughts: ReadonlySet<string>
   onToggleThought: (id: string) => void
   onLoadAttachment: (attachmentId: string) => void
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenDiffInPane?: (info: {
+    title: string
+    filePath?: string
+    unifiedDiff?: string
+    before?: string
+    after?: string
+  }) => void
 }
 
 function toSafeRenderText(value: unknown): string {
@@ -116,7 +126,7 @@ function toSafeRenderText(value: unknown): string {
 }
 
 const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
-  ({ entry, lazyImages, expandedThoughts, onToggleThought, onLoadAttachment }) => {
+  ({ entry, lazyImages, expandedThoughts, onToggleThought, onLoadAttachment, onOpenFile, onOpenDiffInPane }) => {
     if (entry.entryKind === 'summary') {
       return (
         <div
@@ -173,12 +183,19 @@ const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
       }
       if (b.kind === 'tool-call') {
         if (!b.toolCall) return null
-        return <ToolCallCard key={b.toolCall.id || bi} toolCall={b.toolCall} />
+        return (
+          <ToolCallCard
+            key={b.toolCall.id || bi}
+            toolCall={b.toolCall}
+            onOpenFile={onOpenFile}
+            onOpenDiffInPane={onOpenDiffInPane}
+          />
+        )
       }
       if (b.kind === 'text') {
         return (
           <div key={b.id || bi} className="m-card px-3 py-2.5">
-            <MobileMarkdown content={toSafeRenderText(b.text)} />
+            <MobileMarkdown content={toSafeRenderText(b.text)} onOpenFile={onOpenFile} />
           </div>
         )
       }
@@ -229,7 +246,7 @@ const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
         {finalReplyBlocks.length > 0 && (
           <div className="m-card px-3 py-2.5">
             {finalReplyBlocks.map((b, bi) => (
-              <MobileMarkdown key={b.id || bi} content={toSafeRenderText(b.text)} />
+              <MobileMarkdown key={b.id || bi} content={toSafeRenderText(b.text)} onOpenFile={onOpenFile} />
             ))}
           </div>
         )}
@@ -441,6 +458,127 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       })
       .catch(() => undefined)
   }
+
+  const handleOpenFileInPane = useCallback(
+    (target: ChatFileLinkTarget) => {
+      const targetSid = sessionId
+      void invoke<SessionPaneOpenResult>('agent.openSessionFilePane', {
+        sessionId: targetSid,
+        filePath: target.filePath,
+        ...(target.baseFilePath ? { baseFilePath: target.baseFilePath } : {}),
+        ...(target.startLine ? { startLine: target.startLine } : {}),
+        ...(target.endLine ? { endLine: target.endLine } : {}),
+      })
+        .then(async (res) => {
+          if (sessionIdRef.current !== targetSid) return
+          if (!res?.ok) {
+            setError(res?.error || '无法在分栏中打开该文件')
+            return
+          }
+          await refreshMobilePanes(targetSid)
+          if (sessionIdRef.current !== targetSid) return
+          if (shouldApplySessionPaneResponse(sessionIdRef.current, targetSid, res.pane.sessionId)) {
+            setActivePaneId(res.pane.id)
+            setUnreadPaneIds((prev) => ({ ...prev, [res.pane.id]: false }))
+            setPaneDrawerOpen(true)
+          }
+        })
+        .catch((err) => {
+          if (sessionIdRef.current === targetSid) {
+            setError(err instanceof Error ? err.message : String(err))
+          }
+        })
+    },
+    [invoke, sessionId, refreshMobilePanes, setPaneDrawerOpen]
+  )
+
+  const handleOpenDiffInPane = useCallback(
+    (info: {
+      title: string
+      filePath?: string
+      unifiedDiff?: string
+      before?: string
+      after?: string
+    }) => {
+      const targetSid = sessionId
+      const slug = (info.filePath || info.title || 'diff')
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .replace(/\.{2,}/g, '-')
+        .replace(/^[-.]+|[-.]+$/g, '')
+        .slice(0, 44)
+      void invoke<SessionPaneOpenResult>('agent.openSessionPane', {
+        sessionId: targetSid,
+        input: {
+          paneId: `diff-${slug || 'patch'}`,
+          title: (info.title || 'Diff').slice(0, 64),
+          kind: 'diff',
+          diffSource: info.unifiedDiff ? 'inline' : 'before-after',
+          ...(info.filePath ? { filePath: info.filePath } : {}),
+          ...(info.unifiedDiff ? { unifiedDiff: info.unifiedDiff } : {}),
+          ...(info.before !== undefined ? { before: info.before } : {}),
+          ...(info.after !== undefined ? { after: info.after } : {}),
+          focus: true,
+        },
+      })
+        .then(async (res) => {
+          if (sessionIdRef.current !== targetSid) return
+          if (!res?.ok) {
+            setError(res?.error || '无法打开 Diff 分栏')
+            return
+          }
+          await refreshMobilePanes(targetSid)
+          if (sessionIdRef.current !== targetSid) return
+          if (shouldApplySessionPaneResponse(sessionIdRef.current, targetSid, res.pane.sessionId)) {
+            setActivePaneId(res.pane.id)
+            setUnreadPaneIds((prev) => ({ ...prev, [res.pane.id]: false }))
+            setPaneDrawerOpen(true)
+          }
+        })
+        .catch((err) => {
+          if (sessionIdRef.current === targetSid) {
+            setError(err instanceof Error ? err.message : String(err))
+          }
+        })
+    },
+    [invoke, sessionId, refreshMobilePanes, setPaneDrawerOpen]
+  )
+
+  const handleOpenGitDiffInPane = useCallback(
+    (scope: 'working-tree' | 'staged') => {
+      const targetSid = sessionId
+      void invoke<SessionPaneOpenResult>('agent.openSessionPane', {
+        sessionId: targetSid,
+        input: {
+          paneId: scope === 'staged' ? 'git-staged' : 'git-working-tree',
+          title: scope === 'staged' ? 'Git 暂存' : 'Git 变更',
+          kind: 'diff',
+          diffSource: 'git',
+          gitScope: scope,
+          focus: true,
+        },
+      })
+        .then(async (res) => {
+          if (sessionIdRef.current !== targetSid) return
+          if (!res?.ok) {
+            setError(res?.error || '无法读取 Git 变更')
+            return
+          }
+          await refreshMobilePanes(targetSid)
+          if (sessionIdRef.current !== targetSid) return
+          if (shouldApplySessionPaneResponse(sessionIdRef.current, targetSid, res.pane.sessionId)) {
+            setActivePaneId(res.pane.id)
+            setUnreadPaneIds((prev) => ({ ...prev, [res.pane.id]: false }))
+            setPaneDrawerOpen(true)
+          }
+        })
+        .catch((err) => {
+          if (sessionIdRef.current === targetSid) {
+            setError(err instanceof Error ? err.message : String(err))
+          }
+        })
+    },
+    [invoke, sessionId, refreshMobilePanes, setPaneDrawerOpen]
+  )
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
@@ -935,24 +1073,29 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             {contextPercent !== null && <span className="font-mono">CTX {contextPercent}%</span>}
           </div>
         </div>
-        {displayPaneBadgeCount > 0 ? (
-          <button
-            type="button"
-            data-mobile-pane-trigger="true"
-            onClick={handleOpenPaneDrawer}
-            className="m-chip m-btn h-8 px-2.5 text-[length:var(--desk-fs-xs)] shrink-0 inline-flex items-center gap-1"
-            aria-label={`打开动态分栏（${displayPaneBadgeCount}）`}
-          >
-            <PanelRight size={13} />
+        <button
+          type="button"
+          data-mobile-pane-trigger="true"
+          onClick={handleOpenPaneDrawer}
+          className="m-chip m-btn h-8 px-2.5 text-[length:var(--desk-fs-xs)] shrink-0 inline-flex items-center gap-1"
+          aria-label={
+            displayPaneBadgeCount > 0
+              ? `打开动态分栏（${displayPaneBadgeCount}）`
+              : '打开文件或 Git 分栏'
+          }
+        >
+          <PanelRight size={13} />
+          {displayPaneBadgeCount > 0 && (
             <span className="tabular-nums">{displayPaneBadgeCount}</span>
-            {hasUnreadPane && (
-              <span
-                className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{ background: 'var(--desk-info)' }}
-              />
-            )}
-          </button>
-        ) : effectiveClosedPanes.length > 0 ? (
+          )}
+          {hasUnreadPane && (
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{ background: 'var(--desk-info)' }}
+            />
+          )}
+        </button>
+        {displayPaneBadgeCount === 0 && effectiveClosedPanes.length > 0 && (
           <button
             type="button"
             data-mobile-pane-restore="true"
@@ -963,7 +1106,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <RotateCcw size={13} />
             <span>恢复</span>
           </button>
-        ) : null}
+        )}
         {isRunActive && (
           <button
             type="button"
@@ -1178,6 +1321,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               expandedThoughts={expandedThoughts}
               onToggleThought={handleToggleThought}
               onLoadAttachment={handleLoadAttachment}
+              onOpenFile={handleOpenFileInPane}
+              onOpenDiffInPane={handleOpenDiffInPane}
             />
           </MobileErrorBoundary>
         ))}
@@ -1220,11 +1365,18 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               }
               if (b.kind === 'tool-call') {
                 if (!b.toolCall) return null
-                return <ToolCallCard key={b.toolCall.id || bi} toolCall={b.toolCall} />
+                return (
+                  <ToolCallCard
+                    key={b.toolCall.id || bi}
+                    toolCall={b.toolCall}
+                    onOpenFile={handleOpenFileInPane}
+                    onOpenDiffInPane={handleOpenDiffInPane}
+                  />
+                )
               }
               return (
                 <div key={b.id || bi} className="m-card px-3 py-2.5">
-                  <MobileMarkdown content={toSafeRenderText(b.text)} />
+                  <MobileMarkdown content={toSafeRenderText(b.text)} onOpenFile={handleOpenFileInPane} />
                 </div>
               )
             })}
@@ -1516,6 +1668,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         imagePreviewOpen={paneImagePreviewOpen}
         onImagePreviewOpenChange={onPaneImagePreviewOpenChange}
         onSubscribePaneEvent={onSubscribePaneEvent}
+        onOpenFile={handleOpenFileInPane}
+        onOpenGitDiff={handleOpenGitDiffInPane}
       />
     </div>
   )

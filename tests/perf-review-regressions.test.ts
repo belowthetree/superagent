@@ -1,14 +1,17 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   ConfigPatchService,
   EXPLORER_PREVIEW_CSP,
+  EdgeDockManagerService,
   IpcGatewayService,
   JitCompilerService,
+  NotificationCenterService,
   OSBridgeService,
   PluginProtocolService,
   SandboxHostService,
@@ -20,10 +23,20 @@ import {
   type IpcMainLike,
   type IpcSenderLike,
 } from '@superagent/host-kernel'
-import { FileExplorerService } from '@superagent/builtin-plugins/host'
+import { AgentService, FileExplorerService, LlmRouterService } from '@superagent/builtin-plugins/host'
 import { AgentSessionStore } from '../packages/builtin-plugins/src/plugin-agent/session-store'
+import {
+  buildConversationTurns,
+  stabilizeConversationEntries,
+} from '../packages/builtin-plugins/src/plugin-agent/conversation-model'
 import { HostRpcService } from '../packages/client-shell/src/client-kernel'
-import type { DeskHostBridge, RpcEventFrame } from '@superagent/shared'
+import {
+  DEFAULT_SEARCH_ROUTER_ID,
+  NOTIFICATION_SLOT_ID,
+  type AgentSessionMessage,
+  type DeskHostBridge,
+  type RpcEventFrame,
+} from '@superagent/shared'
 
 interface PackageReleaseModule {
   shouldUnpackRelPath: (relPosix: string) => boolean
@@ -587,5 +600,408 @@ describe('Performance optimization review regressions (P0 / P1 / P2)', () => {
 
     const read2 = await cfg.storageGet('demo.widget', 'state')
     expect(read2).toEqual({ nested: { count: 1 }, tags: ['alpha'] })
+  })
+
+  it('Completion-lag fix 1: EdgeDock prewarmSlot reuses hidden window, broadcasts notification state before syncEdgeDock, skips duplicate raiseWindowTopmost, and waits for ready-to-show on cold open', async () => {
+    class MockWebContents extends EventEmitter {
+      destroyed = false
+      isDestroyed() {
+        return this.destroyed
+      }
+      send() {}
+    }
+    class MockBrowserWindow extends EventEmitter {
+      static instances: MockBrowserWindow[] = []
+      bounds = { x: 0, y: 0, width: 100, height: 100 }
+      destroyed = false
+      visible = false
+      showInactiveCalls = 0
+      focusCalls = 0
+      webContents = new MockWebContents()
+      constructor(opts: Record<string, unknown>) {
+        super()
+        this.bounds = {
+          x: Number(opts.x ?? 0),
+          y: Number(opts.y ?? 0),
+          width: Number(opts.width ?? 100),
+          height: Number(opts.height ?? 100),
+        }
+        MockBrowserWindow.instances.push(this)
+      }
+      setBounds(r: { x: number; y: number; width: number; height: number }) {
+        this.bounds = { ...r }
+      }
+      getBounds() {
+        return { ...this.bounds }
+      }
+      setMenu() {}
+      setMenuBarVisibility() {}
+      setMinimumSize() {}
+      setAlwaysOnTop() {}
+      setIgnoreMouseEvents() {}
+      show() {
+        this.visible = true
+      }
+      showInactive() {
+        this.visible = true
+        this.showInactiveCalls += 1
+      }
+      hide() {
+        this.visible = false
+      }
+      focus() {
+        this.focusCalls += 1
+      }
+      blur() {
+        this.emit('blur')
+      }
+      isFocused() {
+        return false
+      }
+      isDestroyed() {
+        return this.destroyed
+      }
+      destroy() {
+        this.destroyed = true
+        this.visible = false
+        this.webContents.destroyed = true
+        this.emit('closed')
+      }
+    }
+
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-notif-prewarm-'))
+    tempDirs.push(dir)
+    const raiseCalls: unknown[] = []
+    const eventOrder: string[] = []
+    let deferReady = false
+    let pendingReadyWin: MockBrowserWindow | null = null
+
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: dir,
+      autoGrantPermissions: true,
+      disableWin32Mutations: true,
+      isTopbarVisibleOnDisplay: () => true,
+      isDisplayShellReady: () => true,
+      listDisplays: () => [
+        {
+          id: 'primary',
+          displayKey: 'd-primary',
+          isPrimary: true,
+          boundsDip: { x: 0, y: 0, w: 1920, h: 1080 },
+          workAreaDip: { x: 0, y: 40, w: 1920, h: 1040 },
+          boundsPx: { x: 0, y: 0, w: 1920, h: 1080 },
+          workAreaPx: { x: 0, y: 40, w: 1920, h: 1040 },
+          scaleFactor: 1,
+        },
+      ],
+    } satisfies HostRuntimeDeps)
+    ctx.provide('osBridge', {
+      raiseWindowTopmost: (win: object) => {
+        raiseCalls.push(win)
+        return true
+      },
+      isDisplayCoveredByFullscreenWindow: () => false,
+      getWindowHandleString: () => '101',
+      setOverlayClickCatcher: () => {},
+    } as never)
+
+    const gw = new IpcGatewayService(ctx)
+    new ConfigPatchService(ctx)
+    new PluginProtocolService(ctx)
+    new JitCompilerService(ctx)
+    new SandboxHostService(ctx)
+    const edgeDock = new EdgeDockManagerService(ctx, {
+      BrowserWindow: MockBrowserWindow as never,
+      screen: { getCursorScreenPoint: () => ({ x: 0, y: 800 }) },
+      loadWindowUrl: (win) => {
+        if (deferReady) {
+          pendingReadyWin = win as unknown as MockBrowserWindow
+        } else {
+          win.emit('ready-to-show')
+          win.webContents.emit('did-finish-load')
+        }
+      },
+    })
+    const notifications = new NotificationCenterService(ctx)
+
+    // Initial state remains lazy/uncreated (preserves phase30 startup invariant)
+    expect(edgeDock.getWindow(NOTIFICATION_SLOT_ID)).toBeNull()
+
+    // Explicit idle prewarm creates a hidden window with 0 showInactive calls
+    expect(edgeDock.prewarmSlot(NOTIFICATION_SLOT_ID)).toBe(true)
+    const prewarmedWin = edgeDock.getWindow(NOTIFICATION_SLOT_ID) as unknown as MockBrowserWindow
+    expect(prewarmedWin).toBeTruthy()
+    expect(prewarmedWin.visible).toBe(false)
+    expect(prewarmedWin.showInactiveCalls).toBe(0)
+    expect(edgeDock.getState(NOTIFICATION_SLOT_ID)?.phase).toBe('peek')
+    expect(edgeDock.getState(NOTIFICATION_SLOT_ID)?.idleVisibility).toBe('hidden')
+
+    const origBroadcast = gw.broadcast.bind(gw)
+    const origPresent = edgeDock.presentSlot.bind(edgeDock)
+    vi.spyOn(gw, 'broadcast').mockImplementation(((ev: string, payload: unknown) => {
+      if (ev === 'notifications:state') eventOrder.push('notifications:state')
+      return origBroadcast(ev, payload)
+    }) as typeof gw.broadcast)
+    vi.spyOn(edgeDock, 'presentSlot').mockImplementation((slotId, opts) => {
+      if (slotId === NOTIFICATION_SLOT_ID) eventOrder.push('presentSlot')
+      return origPresent(slotId, opts)
+    })
+
+    // First notify reuses prewarmed window, broadcasts state first, calls showInactive & raiseWindowTopmost once
+    raiseCalls.length = 0
+    notifications.notify({
+      routerId: DEFAULT_SEARCH_ROUTER_ID,
+      title: '完成通知',
+      message: '已复用预热窗口',
+      displayMode: 'transient',
+      durationMs: 3000,
+    })
+    expect(MockBrowserWindow.instances).toHaveLength(1)
+    expect(eventOrder).toEqual(['notifications:state', 'presentSlot'])
+    expect(prewarmedWin.visible).toBe(true)
+    expect(prewarmedWin.showInactiveCalls).toBe(1)
+    expect(prewarmedWin.focusCalls).toBe(0)
+    expect(raiseCalls).toHaveLength(1)
+
+    // Cold open with async ready-to-show waits before calling showInactive
+    deferReady = true
+    edgeDock.unregisterBuiltinSlot(NOTIFICATION_SLOT_ID)
+    edgeDock.registerBuiltinSlot({
+      slotId: 'test.cold-async',
+      slotKind: 'plugin',
+      config: {
+        edge: 'top',
+        width: 320,
+        height: 180,
+        peekWidth: 96,
+        peekHeight: 10,
+        peekLabel: 'Cold',
+        order: 0,
+        hoverDelayMs: 0,
+        hideDelayMs: 200,
+        pinnable: false,
+      },
+      idleVisibility: 'hidden',
+      presentMode: 'transient',
+    })
+    expect(
+      edgeDock.presentSlot('test.cold-async', {
+        presentMode: 'transient',
+        idleVisibility: 'hidden',
+        open: true,
+        focus: false,
+      })
+    ).toBe(true)
+    const coldWin = edgeDock.getWindow('test.cold-async') as unknown as MockBrowserWindow
+    expect(coldWin).toBe(pendingReadyWin)
+    expect(coldWin.showInactiveCalls).toBe(0)
+    expect(coldWin.visible).toBe(false)
+    coldWin.emit('ready-to-show')
+    expect(coldWin.showInactiveCalls).toBe(1)
+    expect(coldWin.visible).toBe(true)
+    await notifications.flushPersist()
+  })
+
+  it('Completion-lag fix 2: combines assistant persist + unread mark into one session file write and skips no-op markSessionUnread', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-single-write-'))
+    tempDirs.push(dir)
+    const userdataDir = path.join(dir, 'userdata')
+    await fsp.mkdir(userdataDir, { recursive: true })
+
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    ctx.provide('hostDeps', {
+      userdataDir,
+      repoRoot: dir,
+      sharedRuntimeDir: dir,
+      autoGrantPermissions: true,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    new ConfigPatchService(ctx)
+    new PluginProtocolService(ctx)
+    new JitCompilerService(ctx)
+    new SandboxHostService(ctx)
+    new LlmRouterService(ctx)
+    const agent = new AgentService(ctx)
+
+    agent.registerRuntime({
+      id: 'fast-ext',
+      label: 'FastExt',
+      kind: 'external',
+      isAvailable: async () => ({ ok: true }),
+      sendTurn: async (req, emit) => {
+        emit({
+          type: 'text-delta',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          delta: 'final reply',
+          ts: Date.now(),
+        })
+        emit({
+          type: 'run-done',
+          sessionId: req.sessionId,
+          runId: req.runId,
+          runtimeId: 'fast-ext',
+          finalText: 'final reply',
+          steps: 1,
+          ts: Date.now(),
+        })
+      },
+    })
+
+    const ses = await agent.createSession({
+      title: 'SingleWrite',
+      runtimeId: 'fast-ext',
+      providerKind: 'acp',
+      providerId: 'fast-ext',
+    })
+    const sessionJsonPath = path.join(userdataDir, 'agent', 'sessions', `${ses.id}.json`)
+
+    let sessionWrites = 0
+    let writesAfterUser = 0
+    let userMsgSeen = false
+    const origRename = fsp.rename.bind(fsp)
+    const renameSpy = vi.spyOn(fsp, 'rename').mockImplementation(async (oldP, newP) => {
+      if (String(newP) === sessionJsonPath) {
+        sessionWrites += 1
+        if (userMsgSeen) writesAfterUser += 1
+      }
+      return origRename(oldP, newP)
+    })
+    const markUnreadSpy = vi.spyOn(agent.sessionStore, 'markSessionUnread')
+    const unreadEvents: string[] = []
+    ctx.on('agent:sessions-updated', (ev) => {
+      if (ev.reason === 'unread-changed' && ev.sessionId === ses.id) {
+        unreadEvents.push(ev.sessionId)
+      }
+    })
+
+    const runDonePromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('run-done timeout')), 4000)
+      const off = ctx.on('agent:event', (ev) => {
+        if (ev.sessionId === ses.id && ev.type === 'run-start') {
+          userMsgSeen = true
+        }
+        if (ev.sessionId === ses.id && ev.type === 'run-done') {
+          clearTimeout(timer)
+          off()
+          resolve()
+        }
+      })
+    })
+
+    await agent.sendMessage({ sessionId: ses.id, prompt: 'hello', runtimeId: 'fast-ext' })
+    await runDonePromise
+    renameSpy.mockRestore()
+
+    // Completion writes assistant message + unread=true in ONE single atomic rename
+    expect(writesAfterUser).toBe(1)
+    expect(sessionWrites).toBe(2)
+    expect(markUnreadSpy).not.toHaveBeenCalled()
+    expect(unreadEvents).toEqual([ses.id])
+    expect((await agent.sessionStore.getSessionMeta(ses.id))?.unread).toBe(true)
+
+    // No-op markSessionUnread(id, true) performs zero disk writes
+    let noopWrites = 0
+    const renameSpy2 = vi.spyOn(fsp, 'rename').mockImplementation(async (oldP, newP) => {
+      if (String(newP) === sessionJsonPath) noopWrites += 1
+      return origRename(oldP, newP)
+    })
+    const meta = await agent.sessionStore.markSessionUnread(ses.id, true)
+    renameSpy2.mockRestore()
+    expect(meta?.unread).toBe(true)
+    expect(noopWrites).toBe(0)
+  })
+
+  it('Completion-lag fix 3: stabilizeConversationEntries preserves references for unchanged turns and replaces mutated turns', () => {
+    const baseMessages: AgentSessionMessage[] = [
+      { id: 'u1', role: 'user', content: 'first', createdAt: 1 },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: 'answer 1',
+        createdAt: 2,
+        blocks: [
+          {
+            kind: 'tool-call',
+            toolCall: {
+              id: 'tc1',
+              name: 'read_file',
+              source: 'builtin',
+              risk: 'read',
+              args: {},
+              status: 'running',
+            },
+          },
+          { kind: 'text', id: 'tx1', text: 'answer 1' },
+        ],
+      },
+      { id: 'u2', role: 'user', content: 'second', createdAt: 3 },
+      { id: 'a2', role: 'assistant', content: 'answer 2', createdAt: 4 },
+    ]
+
+    const prev = buildConversationTurns(baseMessages)
+    // Identical list returns exact same array reference
+    const same = stabilizeConversationEntries(prev, buildConversationTurns([...baseMessages]))
+    expect(same).toBe(prev)
+
+    // Appending Turn 3 keeps exact object identity for Turns 1 & 2
+    const appended = stabilizeConversationEntries(
+      prev,
+      buildConversationTurns([
+        ...baseMessages,
+        { id: 'u3', role: 'user', content: 'third', createdAt: 5 },
+        { id: 'a3', role: 'assistant', content: 'answer 3', createdAt: 6 },
+      ])
+    )
+    expect(appended).toHaveLength(3)
+    expect(appended[0]).toBe(prev[0])
+    expect(appended[1]).toBe(prev[1])
+
+    // Mutating tool-call status in Turn 1 replaces Turn 1 while keeping Turn 2 identical
+    const mutatedMessages: AgentSessionMessage[] = baseMessages.map((m) =>
+      m.id === 'a1'
+        ? {
+            ...m,
+            blocks: [
+              {
+                kind: 'tool-call',
+                toolCall: {
+                  id: 'tc1',
+                  name: 'read_file',
+                  source: 'builtin',
+                  risk: 'read',
+                  args: {},
+                  status: 'ok',
+                },
+              },
+              { kind: 'text', id: 'tx1', text: 'answer 1' },
+            ],
+          }
+        : m
+    )
+    const afterMutate = stabilizeConversationEntries(prev, buildConversationTurns(mutatedMessages))
+    expect(afterMutate[0]).not.toBe(prev[0])
+    expect(afterMutate[1]).toBe(prev[1])
+  })
+
+  it('Completion-lag fix 4: EdgeDockApp skips sandbox.listPlugins for notifications slot and NotificationEdgeDrawer waits for state before reporting height', async () => {
+    const [edgeDockAppSrc, notifDrawerSrc] = await Promise.all([
+      fsp.readFile(
+        path.resolve(__dirname, '../packages/client-shell/src/compositor/edge-dock-app.tsx'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.resolve(__dirname, '../packages/client-shell/src/compositor/notification-edge-drawer.tsx'),
+        'utf8'
+      ),
+    ])
+    expect(edgeDockAppSrc).toContain('const isBuiltinNotificationsSlot = pluginId === NOTIFICATION_SLOT_ID')
+    expect(edgeDockAppSrc).toContain('if (!isBuiltinNotificationsSlot)')
+    expect(notifDrawerSrc).toContain('if (!isDrawerVisible || !hasState)')
   })
 })

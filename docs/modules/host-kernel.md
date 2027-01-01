@@ -191,7 +191,7 @@ packages/host-kernel/
 | `nativeSystem.*` / `sysNotify.*` / `media.*` / `audio.*` / `quickSettings.*` / `clipboardHistory.*` | `native-system-services.ts` | 各子系统开关配置（仅宿主内部）、Windows 通知读取/激活/清除、SMTC 媒体控制、CoreAudio 混音、快速设置与加密剪贴板历史/OCR |
 | `shell.*` | `bootstrap.ts` | `shell.syncTheme`、`shell.getAppearance/setAppearance`、`shell.openAgentSettings`、`shell.toggleEditMode`、`shell.getExternalEdgeDrawers`、`shell.rebootHost`、`shell.openRecovery`、`shell.exitPanicMode`、`shell.quit` |
 
-- **宿主运行时依赖扩展（`types.ts` / `bootstrap.ts`）**：`AgentTool` 支持 `requiresUiSession?: boolean`（供 `tool-registry` 双顶层对 `external-mcp` 硬拒）；`HostRuntimeDeps` 新增可选 `resizeImageForRemote`（`bootstrap.ts` 基于 Electron `nativeImage` 实现，PNG/WebP 优先 `toPNG()` 保透明通道，超预算回退 JPEG `[85, 72, 58]`），以及语音底座注入项 `secretCipher`、`openExternal`、`registerVoiceEscapeShortcut`、`unregisterVoiceEscapeShortcut`、`canDeliverToActiveAgentComposer`（接 `evaluateCanDeliverToActiveAgentComposer`），确保 `builtin-plugins` 零 `electron` 依赖并支撑单测 mock；`toggleOverlayView` 接受 `OverlayViewContext`（含 `LauncherOverlayContext`）。
+- **宿主运行时依赖扩展（`types.ts` / `bootstrap.ts`）**：`AgentServiceContract` 新增 `openSessionPane` 与 `openSessionFilePane` 支撑用户主动打开动态分栏（已移除 `AgentTool.requiresUiSession?`）；`HostRuntimeDeps` 新增可选 `resizeImageForRemote`（`bootstrap.ts` 基于 Electron `nativeImage` 实现，PNG/WebP 优先 `toPNG()` 保透明通道，超预算回退 JPEG `[85, 72, 58]`），以及语音底座注入项 `secretCipher`、`openExternal`、`registerVoiceEscapeShortcut`、`unregisterVoiceEscapeShortcut`、`canDeliverToActiveAgentComposer`（接 `evaluateCanDeliverToActiveAgentComposer`），确保 `builtin-plugins` 零 `electron` 依赖并支撑单测 mock；`toggleOverlayView` 接受 `OverlayViewContext`（含 `LauncherOverlayContext`）。
 
 ---
 

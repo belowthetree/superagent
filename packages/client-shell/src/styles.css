@@ -122,7 +122,7 @@ body,
 .desk-chat-selectable a {
   cursor: pointer;
 }
-.desk-chat-selectable button {
+.desk-chat-selectable button:not(.desk-file-ref) {
   -webkit-user-select: none;
   user-select: none;
   cursor: pointer;
@@ -205,7 +205,7 @@ body,
   background: var(--desk-code-bg);
   border: 1px solid var(--desk-border);
 }
-.desk-md :not(pre) > code {
+.desk-md :not(pre) > code:not([data-chat-file-code='true']):not([data-md-in-link='true']) {
   padding: 1px 5px;
   border-radius: var(--desk-radius-xs);
   background: var(--desk-bg-control);
@@ -956,6 +956,48 @@ body,
     color: var(--desk-text-secondary);
     font-family: inherit;
     font-size: 10px;
+  }
+
+  /* Agent 输出中的可点击文件引用高亮芯片（扁平 soft 底 + 语义信息色）。 */
+  .desk-file-ref {
+    display: inline;
+    padding: 1px 6px;
+    border-radius: var(--desk-radius-xs);
+    background: var(--desk-info-soft);
+    color: var(--desk-info);
+    border: 1px solid color-mix(in srgb, var(--desk-info) 26%, transparent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: var(--desk-fs-code);
+    font-weight: var(--desk-fw-medium);
+    line-height: 1.45;
+    text-decoration: none;
+    cursor: pointer;
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+    transition:
+      background-color var(--desk-duration-fast) var(--desk-ease-out),
+      border-color var(--desk-duration-fast) var(--desk-ease-out);
+  }
+  .desk-file-ref:hover {
+    background: color-mix(in srgb, var(--desk-info) 18%, transparent);
+    border-color: color-mix(in srgb, var(--desk-info) 44%, transparent);
+  }
+  .desk-file-ref:active {
+    background: color-mix(in srgb, var(--desk-info) 24%, transparent);
+  }
+  .desk-file-ref:focus-visible {
+    outline: 2px solid var(--desk-info);
+    outline-offset: 1px;
+  }
+  .desk-file-ref > code {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: inherit;
+    font-size: inherit;
   }
 
   /*

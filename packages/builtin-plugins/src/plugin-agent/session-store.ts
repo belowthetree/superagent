@@ -1037,14 +1037,22 @@ export class AgentSessionStore {
   }
 
   private extractMeta(detail: AgentSessionDetail): AgentSessionMeta {
-    const lastVisible = [...detail.messages]
-      .reverse()
-      .find(
-        (m) =>
-          m.kind !== 'summary' &&
-          (m.role === 'user' || m.role === 'assistant') &&
-          (m.content.trim().length > 0 || Boolean(m.attachments?.length))
-      )
+    let lastVisible: AgentSessionMessage | undefined
+    let messageCount = 0
+    for (let i = detail.messages.length - 1; i >= 0; i -= 1) {
+      const m = detail.messages[i]
+      if (m.kind !== 'summary' && m.kind !== 'error') {
+        messageCount += 1
+      }
+      if (
+        !lastVisible &&
+        m.kind !== 'summary' &&
+        (m.role === 'user' || m.role === 'assistant') &&
+        (m.content.trim().length > 0 || Boolean(m.attachments?.length))
+      ) {
+        lastVisible = m
+      }
+    }
     const preview = lastVisible?.content.trim()
       ? lastVisible.content.trim().replace(/\s+/g, ' ').slice(0, 80)
       : lastVisible?.attachments?.length
@@ -1090,7 +1098,7 @@ export class AgentSessionStore {
         : {}),
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
-      messageCount: detail.messages.filter((m) => m.kind !== 'summary' && m.kind !== 'error').length,
+      messageCount,
       lastPreview: preview,
     }
   }
@@ -1226,24 +1234,28 @@ export class AgentSessionStore {
     targetId: string,
     index: AgentSessionMeta[]
   ): Promise<{ groupId: string | undefined; details: AgentSessionDetail[] }> {
+    const loadShallow = async (id: string): Promise<AgentSessionDetail | null> => {
+      const raw = await this.loadSessionRaw(id)
+      return raw ? { ...raw } : null
+    }
     const byGroup = index.filter((m) => m.groupId === targetId)
     if (byGroup.length > 0) {
       const details: AgentSessionDetail[] = []
       for (const m of byGroup) {
-        const d = await this.getSession(m.id)
+        const d = await loadShallow(m.id)
         if (d) details.push(d)
       }
       return { groupId: targetId, details }
     }
     const singleMeta = index.find((m) => m.id === targetId)
     if (!singleMeta) {
-      const direct = await this.getSession(targetId)
+      const direct = await loadShallow(targetId)
       if (!direct) return { groupId: undefined, details: [] }
       if (!direct.groupId) return { groupId: undefined, details: [direct] }
       const siblings = index.filter((m) => m.groupId === direct.groupId && m.id !== direct.id)
       const details: AgentSessionDetail[] = [direct]
       for (const m of siblings) {
-        const d = await this.getSession(m.id)
+        const d = await loadShallow(m.id)
         if (d) details.push(d)
       }
       return { groupId: direct.groupId, details }
@@ -1252,12 +1264,12 @@ export class AgentSessionStore {
       const groupMetas = index.filter((m) => m.groupId === singleMeta.groupId)
       const details: AgentSessionDetail[] = []
       for (const m of groupMetas) {
-        const d = await this.getSession(m.id)
+        const d = await loadShallow(m.id)
         if (d) details.push(d)
       }
       return { groupId: singleMeta.groupId, details }
     }
-    const single = await this.getSession(singleMeta.id)
+    const single = await loadShallow(singleMeta.id)
     return { groupId: undefined, details: single ? [single] : [] }
   }
 
@@ -1295,13 +1307,14 @@ export class AgentSessionStore {
       if (prev === normalized) {
         return this.extractMeta(raw)
       }
+      const detail: AgentSessionDetail = { ...raw }
       if (normalized > 0) {
-        raw.openPaneCount = normalized
+        detail.openPaneCount = normalized
       } else {
-        delete raw.openPaneCount
+        delete detail.openPaneCount
       }
-      await this.writeSessionUnlocked(raw)
-      return this.extractMeta(raw)
+      await this.writeSessionUnlocked(detail)
+      return this.extractMeta(detail)
     })
   }
 
@@ -1568,18 +1581,25 @@ export class AgentSessionStore {
 
   async appendMessage(
     sessionId: string,
-    msg: Omit<AgentSessionMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: number }
+    msg: Omit<AgentSessionMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: number },
+    opts?: { markUnreadIfActive?: boolean }
   ): Promise<AgentSessionMessage> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) throw new Error(`Session not found: ${sessionId}`)
+      const raw = await this.loadSessionRaw(sessionId)
+      if (!raw) throw new Error(`Session not found: ${sessionId}`)
       const entry: AgentSessionMessage = {
         ...msg,
         id: msg.id ?? `msg-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
         createdAt: msg.createdAt ?? Date.now(),
       }
-      detail.messages.push(entry)
-      detail.updatedAt = Date.now()
+      const detail: AgentSessionDetail = {
+        ...raw,
+        messages: [...raw.messages, entry],
+        updatedAt: Date.now(),
+      }
+      if (opts?.markUnreadIfActive && !detail.archived && !detail.tabArchived) {
+        detail.unread = true
+      }
       if (
         entry.role === 'user' &&
         (entry.content.trim().length > 0 || Boolean(entry.attachments?.length))
@@ -1621,16 +1641,21 @@ export class AgentSessionStore {
     patch: Partial<Pick<AgentSessionMessage, 'content' | 'reasoning' | 'toolCalls' | 'blocks'>>
   ): Promise<AgentSessionMessage | null> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return null
-      const idx = detail.messages.findIndex((m) => m.id === messageId)
+      const raw = await this.loadSessionRaw(sessionId)
+      if (!raw) return null
+      const idx = raw.messages.findIndex((m) => m.id === messageId)
       if (idx < 0) return null
       const updated: AgentSessionMessage = {
-        ...detail.messages[idx],
+        ...raw.messages[idx],
         ...patch,
       }
-      detail.messages[idx] = updated
-      detail.updatedAt = Date.now()
+      const nextMessages = [...raw.messages]
+      nextMessages[idx] = updated
+      const detail: AgentSessionDetail = {
+        ...raw,
+        messages: nextMessages,
+        updatedAt: Date.now(),
+      }
       await this.writeSessionUnlocked(detail, { skipIndexIfMetaUnchanged: true })
       return updated
     })
@@ -1638,10 +1663,13 @@ export class AgentSessionStore {
 
   async recordApproval(sessionId: string, record: AgentApprovalRecord): Promise<void> {
     await this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return
-      detail.approvals.push(record)
-      detail.updatedAt = Date.now()
+      const raw = await this.loadSessionRaw(sessionId)
+      if (!raw) return
+      const detail: AgentSessionDetail = {
+        ...raw,
+        approvals: [...raw.approvals, record],
+        updatedAt: Date.now(),
+      }
       await this.writeSessionUnlocked(detail)
     })
   }
@@ -2702,9 +2730,14 @@ export class AgentSessionStore {
 
   async markSessionUnread(sessionId: string, unread: boolean): Promise<AgentSessionMeta | null> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return null
-      if (unread) detail.unread = true
+      const raw = await this.loadSessionRaw(sessionId)
+      if (!raw) return null
+      const wantUnread = Boolean(unread)
+      if (Boolean(raw.unread) === wantUnread) {
+        return this.extractMeta(raw)
+      }
+      const detail: AgentSessionDetail = { ...raw }
+      if (wantUnread) detail.unread = true
       else delete detail.unread
       await this.writeSessionUnlocked(detail)
       return this.extractMeta(detail)
@@ -2714,8 +2747,9 @@ export class AgentSessionStore {
   async updateSessionMode(sessionId: string, modeId?: string): Promise<AgentSessionMeta | null> {
     const clean = modeId?.trim() || undefined
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return null
+      const raw = await this.loadSessionRaw(sessionId)
+      if (!raw) return null
+      const detail: AgentSessionDetail = { ...raw }
       if (clean) detail.modeId = clean
       else delete detail.modeId
       await this.writeSessionUnlocked(detail)
@@ -2739,8 +2773,9 @@ export class AgentSessionStore {
     }
   ): Promise<AgentSessionMeta | null> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return null
+      const raw = await this.loadSessionRaw(sessionId)
+      if (!raw) return null
+      const detail: AgentSessionDetail = { ...raw }
       detail.runtimeId = patch.runtimeId
       if (patch.providerKind) detail.providerKind = patch.providerKind
       else delete detail.providerKind
@@ -3507,8 +3542,9 @@ export class AgentSessionStore {
     }
   ): Promise<boolean> {
     return this.enqueue(async () => {
-      const detail = await this.getSession(sessionId)
-      if (!detail) return false
+      const raw = await this.loadSessionRaw(sessionId)
+      if (!raw) return false
+      const detail: AgentSessionDetail = { ...raw }
       if (patch.injectedMemorySnapshot !== undefined) {
         detail.injectedMemorySnapshot = patch.injectedMemorySnapshot
       }

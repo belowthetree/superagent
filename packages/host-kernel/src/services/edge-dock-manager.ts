@@ -88,6 +88,9 @@ interface EdgeDockEntry {
   inputFocused: boolean
   suppressedByFullscreen: boolean
   mousePassthrough: boolean
+  windowReady: boolean
+  pendingFocusOnReady: boolean
+  shownDuringCreate: boolean
   window: Electron.BrowserWindow | null
   hoverTimer: NodeJS.Timeout | null
   hideTimer: NodeJS.Timeout | null
@@ -332,6 +335,9 @@ export class EdgeDockManagerService extends Service {
     const win = entry.window
     entry.window = null
     entry.mousePassthrough = false
+    entry.windowReady = false
+    entry.pendingFocusOnReady = false
+    entry.shownDuringCreate = false
     if (win && !win.isDestroyed()) {
       try {
         win.destroy()
@@ -385,12 +391,23 @@ export class EdgeDockManagerService extends Service {
     win.setMinimumSize?.(1, 1)
     win.setAlwaysOnTop?.(true, 'screen-saver')
     entry.window = win
+    entry.windowReady = false
 
     win.once?.('ready-to-show', () => {
       if (win.isDestroyed() || this.disposed || this.entries.get(entry.pluginId) !== entry) return
+      entry.windowReady = true
       if (this.isPanicActive() || entry.suppressedByFullscreen) return
       if (entry.phase === 'peek' && entry.idleVisibility === 'hidden') return
-      win.showInactive?.()
+      this.applyEntryBounds(entry)
+      const wantFocus = entry.pendingFocusOnReady
+      entry.pendingFocusOnReady = false
+      if (wantFocus) {
+        win.show?.()
+        win.focus?.()
+      } else {
+        win.showInactive?.()
+      }
+      entry.shownDuringCreate = true
       this.scheduleEnforceBounds(entry, 20, true)
     })
 
@@ -454,16 +471,23 @@ export class EdgeDockManagerService extends Service {
       if (entry.window === win) {
         entry.window = null
         entry.mousePassthrough = false
+        entry.windowReady = false
+        entry.pendingFocusOnReady = false
+        entry.shownDuringCreate = false
       }
       this.syncClickCatcher()
       this.syncCursorPoll()
       this.syncFullscreenPoll()
     })
 
-    this.deps.loadWindowUrl?.(win, 'edge-dock', {
-      pluginId: entry.pluginId,
-      displayId: entry.displayId,
-    })
+    if (this.deps.loadWindowUrl) {
+      this.deps.loadWindowUrl(win, 'edge-dock', {
+        pluginId: entry.pluginId,
+        displayId: entry.displayId,
+      })
+    } else {
+      entry.windowReady = true
+    }
 
     return win
   }
@@ -682,6 +706,15 @@ export class EdgeDockManagerService extends Service {
     return true
   }
 
+  prewarmSlot(slotId: string): boolean {
+    if (this.disposed || this.isPanicActive() || !this.canCreateNativeWindow()) return false
+    const entry = this.entries.get(slotId)
+    if (!entry) return false
+    if (entry.window && !entry.window.isDestroyed()) return true
+    const win = this.ensureEntryWindow(entry)
+    return Boolean(win && !win.isDestroyed())
+  }
+
   presentSlot(slotId: string, opts: EdgeDockPresentOptions): boolean {
     const spec = this.builtinSlots.get(slotId)
     if (spec) {
@@ -711,17 +744,25 @@ export class EdgeDockManagerService extends Service {
         this.recomputeLayouts()
       }
       if (!entry.suppressedByFullscreen && !this.isPanicActive()) {
+        entry.pendingFocusOnReady = Boolean(opts.focus)
+        entry.shownDuringCreate = false
         const win = this.ensureEntryWindow(entry)
         this.setWindowMousePassthrough(entry, false)
         if (win && !win.isDestroyed()) {
-          this.applyEntryBounds(entry)
-          if (opts.focus) {
-            win.show?.()
-            win.focus?.()
-          } else {
-            win.showInactive?.()
+          if (entry.shownDuringCreate) {
+            entry.shownDuringCreate = false
+            this.raiseAboveTopbar(entry.displayId, { skipSlotId: entry.pluginId })
+          } else if (entry.windowReady) {
+            entry.pendingFocusOnReady = false
+            this.applyEntryBounds(entry)
+            if (opts.focus) {
+              win.show?.()
+              win.focus?.()
+            } else {
+              win.showInactive?.()
+            }
+            this.raiseAboveTopbar(entry.displayId, { skipSlotId: entry.pluginId })
           }
-          this.raiseAboveTopbar(entry.displayId)
         }
       }
       this.broadcastState(entry)
@@ -912,6 +953,9 @@ export class EdgeDockManagerService extends Service {
           inputFocused: false,
           suppressedByFullscreen: suppressed,
           mousePassthrough: false,
+          windowReady: false,
+          pendingFocusOnReady: false,
+          shownDuringCreate: false,
           window: null,
           hoverTimer: null,
           hideTimer: null,
@@ -1038,21 +1082,29 @@ export class EdgeDockManagerService extends Service {
     }
 
     const prevHiddenIdle = this.isEntryHiddenIdle(entry)
-    const win = this.ensureEntryWindow(entry)
     entry.phase = entry.pinned ? 'pinned' : 'open'
     if (this.entries.size > 1 && prevHiddenIdle !== this.isEntryHiddenIdle(entry)) {
       this.recomputeLayouts()
     }
+    entry.pendingFocusOnReady = Boolean(opts?.focus)
+    entry.shownDuringCreate = false
+    const win = this.ensureEntryWindow(entry)
     this.setWindowMousePassthrough(entry, false)
     if (win && !win.isDestroyed()) {
-      this.applyEntryBounds(entry)
-      if (opts?.focus) {
-        win.show?.()
-        win.focus?.()
-      } else {
-        win.showInactive?.()
+      if (entry.shownDuringCreate) {
+        entry.shownDuringCreate = false
+        this.raiseAboveTopbar(entry.displayId, { skipSlotId: entry.pluginId })
+      } else if (entry.windowReady) {
+        entry.pendingFocusOnReady = false
+        this.applyEntryBounds(entry)
+        if (opts?.focus) {
+          win.show?.()
+          win.focus?.()
+        } else {
+          win.showInactive?.()
+        }
+        this.raiseAboveTopbar(entry.displayId, { skipSlotId: entry.pluginId })
       }
-      this.raiseAboveTopbar(entry.displayId)
     }
 
     this.broadcastState(entry)
@@ -1315,11 +1367,12 @@ export class EdgeDockManagerService extends Service {
     }
   }
 
-  raiseAboveTopbar(displayId?: string): void {
+  raiseAboveTopbar(displayId?: string, opts?: { skipSlotId?: string }): void {
     const osb = this.ownerCtx.get('osBridge')
     if (!osb || this.isPanicActive()) return
     for (const entry of this.entries.values()) {
       if (displayId && entry.displayId !== displayId) continue
+      if (opts?.skipSlotId && entry.pluginId === opts.skipSlotId) continue
       if (entry.suppressedByFullscreen || this.isEntryHiddenIdle(entry)) continue
       const win = entry.window
       if (!win || win.isDestroyed()) continue

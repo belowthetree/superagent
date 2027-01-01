@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Search } from 'lucide-react'
 import type { SessionPaneDetail } from '@superagent/shared'
 import { useI18n } from '../../i18n'
@@ -85,19 +85,30 @@ function isNumericCell(value: unknown): boolean {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
-function matchesSearch(value: unknown, needle: string): boolean {
+function matchesSearch(
+  value: unknown,
+  needle: string,
+  cache: WeakMap<object, boolean>
+): boolean {
   if (!needle) return true
   if (value === null || value === undefined) return String(value).includes(needle)
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return String(value).toLowerCase().includes(needle)
   }
-  if (Array.isArray(value)) {
-    return value.some((v) => matchesSearch(v, needle))
-  }
   if (typeof value === 'object') {
-    return Object.entries(value as Record<string, unknown>).some(
-      ([k, v]) => k.toLowerCase().includes(needle) || matchesSearch(v, needle)
-    )
+    const obj = value as object
+    const hit = cache.get(obj)
+    if (hit !== undefined) return hit
+    let matched = false
+    if (Array.isArray(obj)) {
+      matched = obj.some((v) => matchesSearch(v, needle, cache))
+    } else {
+      matched = Object.entries(obj as Record<string, unknown>).some(
+        ([k, v]) => k.toLowerCase().includes(needle) || matchesSearch(v, needle, cache)
+      )
+    }
+    cache.set(obj, matched)
+    return matched
   }
   return false
 }
@@ -108,13 +119,18 @@ const JsonTreeNode: React.FC<{
   value: unknown
   depth: number
   needle: string
+  matchCache: WeakMap<object, boolean>
   onCopy: (text: string) => void
-}> = ({ nodeKey, path, value, depth, needle, onCopy }) => {
+}> = React.memo(({ nodeKey, path, value, depth, needle, matchCache, onCopy }) => {
   const isObject = value !== null && typeof value === 'object'
   const [expanded, setExpanded] = useState(depth <= 2)
   const effectiveExpanded = needle ? true : expanded
 
-  if (needle && !nodeKey.toLowerCase().includes(needle) && !matchesSearch(value, needle)) {
+  if (
+    needle &&
+    !nodeKey.toLowerCase().includes(needle) &&
+    !matchesSearch(value, needle, matchCache)
+  ) {
     return null
   }
 
@@ -184,29 +200,39 @@ const JsonTreeNode: React.FC<{
             value={v}
             depth={depth + 1}
             needle={needle}
+            matchCache={matchCache}
             onCopy={onCopy}
           />
         ))}
     </div>
   )
-}
+})
 
 export interface StructuredPaneViewProps {
   pane: SessionPaneDetail
   onCopyText?: (text: string) => Promise<void> | void
 }
 
-export const StructuredPaneView: React.FC<StructuredPaneViewProps> = ({ pane, onCopyText }) => {
+const StructuredPaneViewInner: React.FC<StructuredPaneViewProps> = ({ pane, onCopyText }) => {
   const { l, t } = useI18n()
   const [search, setSearch] = useState('')
+  const deferredSearch = useDeferredValue(search)
   const [sortCol, setSortCol] = useState<string | null>(null)
   const [sortDir, setSortDir] = useState<SortDir>('none')
   const [logLevel, setLogLevel] = useState<'all' | 'debug' | 'info' | 'warn' | 'error'>('all')
   const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   const format = pane.payload.kind === 'structured' ? pane.payload.format : 'json'
   const data = pane.payload.kind === 'structured' ? pane.payload.data : null
-  const needle = search.trim().toLowerCase()
+  const needle = deferredSearch.trim().toLowerCase()
+  const matchCache = useMemo(() => new WeakMap<object, boolean>(), [needle, data])
 
   const copyText = (text: string) => {
     const run = async () => {
@@ -221,7 +247,11 @@ export const StructuredPaneView: React.FC<StructuredPaneViewProps> = ({ pane, on
     void run()
       .then(() => {
         setCopied(true)
-        setTimeout(() => setCopied(false), 1200)
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null
+          setCopied(false)
+        }, 1200)
       })
       .catch(() => undefined)
   }
@@ -346,6 +376,7 @@ export const StructuredPaneView: React.FC<StructuredPaneViewProps> = ({ pane, on
               value={data}
               depth={0}
               needle={needle}
+              matchCache={matchCache}
               onCopy={copyText}
             />
           </div>
@@ -453,4 +484,5 @@ export const StructuredPaneView: React.FC<StructuredPaneViewProps> = ({ pane, on
   )
 }
 
+export const StructuredPaneView = React.memo(StructuredPaneViewInner)
 export default StructuredPaneView

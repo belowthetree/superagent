@@ -29,8 +29,10 @@ import {
   PANE_REMOTE_ASSET_MAX_DATA_URL_BYTES,
   PANE_REMOTE_ASSET_RAW_BYPASS_BYTES,
   SessionPaneCloseInputSchema,
+  SessionPaneOpenFileInputSchema,
   SessionPaneOpenInputSchema,
   SessionPaneUpdateInputSchema,
+  buildDeterministicFilePaneId,
   buildUnifiedDiffFromBeforeAfter,
   inferCodeLanguageFromPath,
   isSafeGitRef,
@@ -58,7 +60,9 @@ import {
   type SessionPaneImageMimeType,
   type SessionPaneKind,
   type SessionPaneListResult,
+  type SessionPaneOpenFileInput,
   type SessionPaneOpenInput,
+  type SessionPaneOpenResult,
   type SessionPanePayload,
   type SessionPaneReadAssetOptions,
   type SessionPaneReorderResult,
@@ -115,7 +119,7 @@ function formatCompactBytes(bytes: number): string {
 function deriveSourceHint(payload: SessionPanePayload): string {
   switch (payload.kind) {
     case 'markdown':
-      return formatCompactBytes(utf8ByteLength(payload.content))
+      return payload.filePath || formatCompactBytes(utf8ByteLength(payload.content))
     case 'code':
       return payload.filePath
         ? payload.filePath
@@ -378,11 +382,15 @@ export class SessionPaneStore {
     for (const sub of [this.itemsDir(sessionId), this.assetsDir(sessionId)]) {
       try {
         const entries = await fsp.readdir(sub, { withFileTypes: true })
-        for (const entry of entries) {
-          if (!entry.isFile()) continue
-          const st = await fsp.stat(path.join(sub, entry.name)).catch(() => null)
-          if (st) total += st.size
-        }
+        const sizes = await Promise.all(
+          entries
+            .filter((entry) => entry.isFile())
+            .map(async (entry) => {
+              const st = await fsp.stat(path.join(sub, entry.name)).catch(() => null)
+              return st?.size ?? 0
+            })
+        )
+        for (const s of sizes) total += s
       } catch {
         // 目录不存在忽略
       }
@@ -393,24 +401,32 @@ export class SessionPaneStore {
   /**
    * 串行写队列内基于引用集合的孤儿文件 GC：
    * 仅保留「活跃分栏 ∪ 最近关闭软保留栈」引用的 `items/*` 与 `assets/*`。
+   * 仅对 `kind === 'image'` 分栏读取 item JSON，避免扫描无关文本/Diff 文件。
    */
   private async gcOrphanFilesUnlocked(
     sessionId: string,
     manifest: StoredManifest
   ): Promise<void> {
     const keepPaneIds = new Set<string>(manifest.panes.map((p) => p.id))
+    const imagePaneIdsToRead = new Set<string>()
     const keepAssetFileNames = new Set<string>()
     const legacyFallbackIds = new Set<string>()
     const closedByPaneId = new Map<string, StoredClosedPaneRecord>()
+    for (const p of manifest.panes) {
+      if (p.kind === 'image') imagePaneIdsToRead.add(p.id)
+    }
     for (const rec of manifest.recentlyClosed ?? []) {
       keepPaneIds.add(rec.paneId)
       closedByPaneId.set(rec.paneId, rec)
       for (const fname of rec.assetFileNames ?? []) {
         keepAssetFileNames.add(fname)
       }
+      if (rec.kind === 'image' && (!rec.assetFileNames || rec.assetFileNames.length === 0)) {
+        imagePaneIdsToRead.add(rec.paneId)
+      }
     }
 
-    for (const paneId of keepPaneIds) {
+    for (const paneId of imagePaneIdsToRead) {
       const detail = await this.readItemUnlocked(sessionId, paneId)
       if (detail?.payload.kind === 'image') {
         for (const item of detail.payload.items) {
@@ -461,17 +477,19 @@ export class SessionPaneStore {
   ): Promise<{ otherAssetIds: Set<string>; otherAssetFileNames: Set<string> }> {
     const otherAssetIds = new Set<string>()
     const otherAssetFileNames = new Set<string>()
-    const otherPaneIds = new Set<string>()
+    const otherImagePaneIds = new Set<string>()
     for (const p of manifest.panes) {
-      if (p.id !== targetPaneId) otherPaneIds.add(p.id)
+      if (p.id !== targetPaneId && p.kind === 'image') otherImagePaneIds.add(p.id)
     }
     for (const rec of manifest.recentlyClosed ?? []) {
       if (rec.paneId === targetPaneId) continue
-      otherPaneIds.add(rec.paneId)
       for (const aid of rec.assetIds) otherAssetIds.add(aid)
       for (const fname of rec.assetFileNames ?? []) otherAssetFileNames.add(fname)
+      if (rec.kind === 'image' && (!rec.assetFileNames || rec.assetFileNames.length === 0)) {
+        otherImagePaneIds.add(rec.paneId)
+      }
     }
-    for (const paneId of otherPaneIds) {
+    for (const paneId of otherImagePaneIds) {
       const detail = await this.readItemUnlocked(sessionId, paneId)
       if (detail?.payload.kind === 'image') {
         for (const item of detail.payload.items) {
@@ -489,10 +507,14 @@ export class SessionPaneStore {
     sessionId: string,
     targetPaneId: string,
     otherAssetFileNames: ReadonlySet<string>,
-    excludeAssetFileNames?: ReadonlySet<string>
+    excludeAssetFileNames?: ReadonlySet<string>,
+    existingKind?: SessionPaneKind
   ): Promise<{ oldItemBytes: number; oldExclusiveAssetBytes: number }> {
     const oldItemStat = await fsp.stat(this.itemPath(sessionId, targetPaneId)).catch(() => null)
     const oldItemBytes = oldItemStat?.size ?? 0
+    if (existingKind && existingKind !== 'image') {
+      return { oldItemBytes, oldExclusiveAssetBytes: 0 }
+    }
     let oldExclusiveAssetBytes = 0
     const oldDetail = await this.readItemUnlocked(sessionId, targetPaneId)
     if (oldDetail?.payload.kind === 'image') {
@@ -1058,6 +1080,44 @@ export class SessionPaneStore {
 
     if (input.kind === 'markdown') {
       let content = input.content ?? ''
+      let resolvedFilePath: string | undefined
+      let snapshotted: boolean | undefined
+      if (input.filePath) {
+        if (isTainted) {
+          return {
+            ok: false,
+            code: 'UNTRUSTED_LOCAL_READ_FORBIDDEN',
+            error: '不可信触发源禁止读取工作区本地 Markdown 文件',
+          }
+        }
+        const check = await this.resolveAllowedReadPath(sessionId, input.filePath)
+        if (!check.ok) {
+          return { ok: false, code: 'PATH_OUT_OF_WORKSPACE', error: check.error }
+        }
+        resolvedFilePath = check.relPath
+        if (input.content === undefined) {
+          let buf: Buffer
+          try {
+            buf = await fsp.readFile(check.absPath)
+          } catch (err) {
+            const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
+            return {
+              ok: false,
+              code: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
+              error: err instanceof Error ? err.message : String(err),
+            }
+          }
+          if (buf.byteLength > maxText) {
+            return {
+              ok: false,
+              code: 'PAYLOAD_TOO_LARGE',
+              error: `markdown 文件超出上限 ${formatCompactBytes(maxText)}`,
+            }
+          }
+          content = buf.toString('utf8')
+          snapshotted = input.snapshot !== false
+        }
+      }
       if (isTainted) {
         content = stripExternalHttpImagesFromMarkdown(content)
       }
@@ -1073,7 +1133,14 @@ export class SessionPaneStore {
         payload: {
           kind: 'markdown',
           content,
-          ...(input.tocEnabled !== undefined ? { tocEnabled: input.tocEnabled } : {}),
+          ...(input.tocEnabled !== undefined
+            ? { tocEnabled: input.tocEnabled }
+            : resolvedFilePath
+              ? { tocEnabled: true }
+              : {}),
+          ...(resolvedFilePath ? { filePath: resolvedFilePath } : {}),
+          ...(input.highlightLines ? { highlightLines: input.highlightLines } : {}),
+          ...(snapshotted !== undefined ? { snapshotted } : {}),
         },
       }
     }
@@ -1100,9 +1167,10 @@ export class SessionPaneStore {
           try {
             buf = await fsp.readFile(check.absPath)
           } catch (err) {
+            const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
             return {
               ok: false,
-              code: 'PATH_OUT_OF_WORKSPACE',
+              code: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
               error: err instanceof Error ? err.message : String(err),
             }
           }
@@ -1111,6 +1179,13 @@ export class SessionPaneStore {
               ok: false,
               code: 'PAYLOAD_TOO_LARGE',
               error: `代码文件超出上限 ${formatCompactBytes(maxText)}`,
+            }
+          }
+          if (buf.subarray(0, 8192).includes(0)) {
+            return {
+              ok: false,
+              code: 'INVALID_PARAMS',
+              error: '二进制文件不支持文本代码预览',
             }
           }
           code = buf.toString('utf8')
@@ -1313,7 +1388,7 @@ export class SessionPaneStore {
   async openPane(
     sessionId: string,
     rawInput: SessionPaneOpenInput,
-    opts?: { trustLevel?: RouterTrustLevel }
+    opts?: { trustLevel?: RouterTrustLevel; userInitiated?: boolean }
   ): Promise<PaneOpResult<{ pane: SessionPaneSummary; paneRevision: number; focus: boolean }>> {
     if (!isValidSessionId(sessionId) || this.deletingSessions.has(sessionId)) {
       return { ok: false, code: 'INVALID_PARAMS', error: '会话无效或正在删除' }
@@ -1332,7 +1407,10 @@ export class SessionPaneStore {
       const paneId = input.paneId ?? makePaneId()
       const existingIdx = manifest.panes.findIndex((p) => p.id === paneId)
       const existingSummary = existingIdx >= 0 ? manifest.panes[existingIdx] : null
-      const isTainted = await this.isSessionTainted(sessionId, opts?.trustLevel, existingSummary)
+      const isTainted =
+        opts?.userInitiated === true
+          ? false
+          : await this.isSessionTainted(sessionId, opts?.trustLevel, existingSummary)
 
       if (!this.checkAndRecordRateLimit(sessionId, isTainted)) {
         return { ok: false, code: 'PANE_RATE_LIMITED', error: '分栏操作过于频繁，请稍后重试' }
@@ -1380,19 +1458,35 @@ export class SessionPaneStore {
       }
 
       const curDisk = await this.computeSessionDiskBytesUnlocked(sessionId)
-      const { otherAssetFileNames } = await this.collectOtherReservedAssetsUnlocked(
-        sessionId,
-        manifest,
-        paneId
-      )
-      const newAssetFileNames = this.collectSnapshottedAssetFileNames(built.payload)
+      const existingKind = existingSummary?.kind
+      const needImageAssetCheck =
+        existingKind === 'image' ||
+        built.payload.kind === 'image' ||
+        Boolean(manifest.recentlyClosed?.some((r) => r.paneId === paneId && r.kind === 'image'))
       const { oldItemBytes, oldExclusiveAssetBytes: unoverwrittenOldAssetBytes } =
-        await this.computeTargetPaneExclusiveDiskBytesUnlocked(
-          sessionId,
-          paneId,
-          otherAssetFileNames,
-          newAssetFileNames
-        )
+        needImageAssetCheck
+          ? await (async () => {
+              const { otherAssetFileNames } = await this.collectOtherReservedAssetsUnlocked(
+                sessionId,
+                manifest,
+                paneId
+              )
+              const newAssetFileNames = this.collectSnapshottedAssetFileNames(built.payload)
+              return this.computeTargetPaneExclusiveDiskBytesUnlocked(
+                sessionId,
+                paneId,
+                otherAssetFileNames,
+                newAssetFileNames,
+                existingKind
+              )
+            })()
+          : await this.computeTargetPaneExclusiveDiskBytesUnlocked(
+              sessionId,
+              paneId,
+              new Set(),
+              undefined,
+              existingKind
+            )
       const serializedItemBytes = utf8ByteLength(JSON.stringify(detail))
       if (curDisk - oldItemBytes - unoverwrittenOldAssetBytes + serializedItemBytes > maxDisk) {
         await this.gcOrphanFilesUnlocked(sessionId, manifest)
@@ -1412,12 +1506,18 @@ export class SessionPaneStore {
         manifest.panes.push(summary)
       }
       // 若覆盖了曾位于软保留栈的同 ID 分栏，移出软保留栈
+      let removedClosedImage = false
       if (manifest.recentlyClosed) {
+        removedClosedImage = manifest.recentlyClosed.some(
+          (r) => r.paneId === paneId && r.kind === 'image'
+        )
         manifest.recentlyClosed = manifest.recentlyClosed.filter((r) => r.paneId !== paneId)
       }
       manifest.paneRevision += 1
       await this.writeManifestUnlocked(manifest)
-      await this.gcOrphanFilesUnlocked(sessionId, manifest)
+      if (existingKind === 'image' || removedClosedImage) {
+        await this.gcOrphanFilesUnlocked(sessionId, manifest)
+      }
 
       if (manifest.panes.length !== prevCount) {
         await this.notifyOpenPaneCount(sessionId, manifest.panes.length)
@@ -1438,10 +1538,163 @@ export class SessionPaneStore {
     })
   }
 
+  async openFilePane(
+    sessionId: string,
+    rawInput: SessionPaneOpenFileInput
+  ): Promise<SessionPaneOpenResult> {
+    if (!isValidSessionId(sessionId) || this.deletingSessions.has(sessionId)) {
+      return {
+        ok: false,
+        paneRevision: 0,
+        errorCode: 'INVALID_PARAMS',
+        error: '会话无效或正在删除',
+      }
+    }
+    const checked = validateWithSchema(SessionPaneOpenFileInputSchema, rawInput)
+    if (!checked.ok) {
+      return {
+        ok: false,
+        paneRevision: 0,
+        errorCode: 'INVALID_PARAMS',
+        error: checked.error,
+      }
+    }
+    const input = checked.data
+    let check:
+      | { ok: true; absPath: string; relPath: string; workspaceRoot: string }
+      | { ok: false; error: string }
+    if (!path.isAbsolute(input.filePath) && input.baseFilePath) {
+      const baseCheck = await this.resolveAllowedReadPath(sessionId, input.baseFilePath)
+      const isExplicitRel =
+        input.filePath.startsWith('./') ||
+        input.filePath.startsWith('../') ||
+        input.filePath.startsWith('.\\') ||
+        input.filePath.startsWith('..\\')
+      if (baseCheck.ok) {
+        const baseDir = path.dirname(baseCheck.absPath)
+        const relCandidate = path.resolve(baseDir, input.filePath)
+        if (isExplicitRel) {
+          check = await this.resolveAllowedReadPath(sessionId, relCandidate)
+        } else {
+          const siblingCheck = await this.resolveAllowedReadPath(sessionId, relCandidate)
+          if (siblingCheck.ok) {
+            const sibStat = await fsp.stat(siblingCheck.absPath).catch(() => null)
+            check = sibStat?.isFile()
+              ? siblingCheck
+              : await this.resolveAllowedReadPath(sessionId, input.filePath)
+          } else {
+            check = await this.resolveAllowedReadPath(sessionId, input.filePath)
+          }
+        }
+      } else {
+        check = await this.resolveAllowedReadPath(sessionId, input.filePath)
+      }
+    } else {
+      check = await this.resolveAllowedReadPath(sessionId, input.filePath)
+    }
+    if (!check.ok) {
+      return {
+        ok: false,
+        paneRevision: 0,
+        errorCode: 'PATH_OUT_OF_WORKSPACE',
+        error: check.error,
+      }
+    }
+    let st: Awaited<ReturnType<typeof fsp.stat>>
+    try {
+      st = await fsp.stat(check.absPath)
+    } catch (err) {
+      const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
+      return {
+        ok: false,
+        paneRevision: 0,
+        errorCode: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
+        error: isNotFound ? `未找到文件: ${check.relPath}` : String(err),
+      }
+    }
+    if (st.isDirectory()) {
+      return {
+        ok: false,
+        paneRevision: 0,
+        errorCode: 'INVALID_PARAMS',
+        error: `目标路径是目录，无法在分栏中预览: ${check.relPath}`,
+      }
+    }
+
+    const paneId = input.paneId ?? buildDeterministicFilePaneId(check.relPath)
+    const baseName = path.basename(check.relPath)
+    const title = (input.title?.trim() || baseName || 'file').slice(0, 64)
+    const dot = baseName.lastIndexOf('.')
+    const ext = dot >= 0 ? baseName.slice(dot + 1).toLowerCase() : ''
+
+    let res: PaneOpResult<{ pane: SessionPaneSummary; paneRevision: number; focus: boolean }>
+    if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' || ext === 'gif') {
+      res = await this.openPane(
+        sessionId,
+        {
+          paneId,
+          title,
+          kind: 'image',
+          focus: true,
+          images: [{ source: 'workspace-file', path: check.relPath, name: baseName }],
+        },
+        { userInitiated: true }
+      )
+    } else if (ext === 'md' || ext === 'mdx' || ext === 'markdown') {
+      const highlightLines: [number, number] | undefined = input.startLine
+        ? [input.startLine, Math.max(input.startLine, input.endLine ?? input.startLine)]
+        : undefined
+      res = await this.openPane(
+        sessionId,
+        {
+          paneId,
+          title,
+          kind: 'markdown',
+          focus: true,
+          filePath: check.relPath,
+          tocEnabled: true,
+          ...(highlightLines ? { highlightLines } : {}),
+        },
+        { userInitiated: true }
+      )
+    } else {
+      const highlightLines: [number, number] | undefined = input.startLine
+        ? [input.startLine, Math.max(input.startLine, input.endLine ?? input.startLine)]
+        : undefined
+      res = await this.openPane(
+        sessionId,
+        {
+          paneId,
+          title,
+          kind: 'code',
+          focus: true,
+          filePath: check.relPath,
+          ...(highlightLines ? { highlightLines } : {}),
+        },
+        { userInitiated: true }
+      )
+    }
+    if (!res.ok) {
+      const manifest = await this.readManifestUnlocked(sessionId).catch(() => ({ paneRevision: 0 }))
+      return {
+        ok: false,
+        paneRevision: manifest.paneRevision,
+        errorCode: res.code,
+        error: res.error,
+      }
+    }
+    return {
+      ok: true,
+      pane: res.pane,
+      paneRevision: res.paneRevision,
+      focus: res.focus,
+    }
+  }
+
   async updatePane(
     sessionId: string,
     rawInput: SessionPaneUpdateInput,
-    opts?: { trustLevel?: RouterTrustLevel }
+    opts?: { trustLevel?: RouterTrustLevel; userInitiated?: boolean }
   ): Promise<PaneOpResult<{ pane: SessionPaneSummary; paneRevision: number; focus?: boolean }>> {
     if (!isValidSessionId(sessionId) || this.deletingSessions.has(sessionId)) {
       return { ok: false, code: 'INVALID_PARAMS', error: '会话无效或正在删除' }
@@ -1462,7 +1715,10 @@ export class SessionPaneStore {
         return { ok: false, code: 'PANE_NOT_FOUND', error: `未找到分栏: ${input.paneId}` }
       }
       const existingSummary = manifest.panes[idx]
-      const isTainted = await this.isSessionTainted(sessionId, opts?.trustLevel, existingSummary)
+      const isTainted =
+        opts?.userInitiated === true && existingSummary.trustLevel !== 'untrusted-trigger'
+          ? false
+          : await this.isSessionTainted(sessionId, opts?.trustLevel, existingSummary)
 
       if (!this.checkAndRecordRateLimit(sessionId, isTainted)) {
         return { ok: false, code: 'PANE_RATE_LIMITED', error: '分栏操作过于频繁，请稍后重试' }
@@ -1525,6 +1781,30 @@ export class SessionPaneStore {
             gitMeta: gitRes.gitMeta,
             ...(gitRes.truncated ? { truncated: true } : { truncated: undefined }),
           }
+        } else if (existing.payload.kind === 'markdown' && existing.payload.filePath) {
+          const check = await this.resolveAllowedReadPath(sessionId, existing.payload.filePath)
+          if (!check.ok) {
+            return { ok: false, code: 'PATH_OUT_OF_WORKSPACE', error: check.error }
+          }
+          let buf: Buffer
+          try {
+            buf = await fsp.readFile(check.absPath)
+          } catch (err) {
+            const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
+            return {
+              ok: false,
+              code: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
+              error: err instanceof Error ? err.message : String(err),
+            }
+          }
+          if (buf.byteLength > maxText) {
+            return {
+              ok: false,
+              code: 'PAYLOAD_TOO_LARGE',
+              error: `markdown 文件超出上限 ${formatCompactBytes(maxText)}`,
+            }
+          }
+          nextPayload = { ...existing.payload, content: buf.toString('utf8') }
         } else if (existing.payload.kind === 'code' && existing.payload.filePath) {
           const check = await this.resolveAllowedReadPath(sessionId, existing.payload.filePath)
           if (!check.ok) {
@@ -1534,9 +1814,10 @@ export class SessionPaneStore {
           try {
             buf = await fsp.readFile(check.absPath)
           } catch (err) {
+            const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
             return {
               ok: false,
-              code: 'PATH_OUT_OF_WORKSPACE',
+              code: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
               error: err instanceof Error ? err.message : String(err),
             }
           }
@@ -1877,18 +2158,18 @@ export class SessionPaneStore {
         ? MAX_SESSION_PANES_TOTAL_BYTES_UNTRUSTED
         : MAX_SESSION_PANES_TOTAL_BYTES
       const curDisk = await this.computeSessionDiskBytesUnlocked(sessionId)
-      const { otherAssetFileNames } = await this.collectOtherReservedAssetsUnlocked(
-        sessionId,
-        manifest,
-        input.paneId
-      )
+      const { otherAssetFileNames } =
+        existing.kind === 'image'
+          ? await this.collectOtherReservedAssetsUnlocked(sessionId, manifest, input.paneId)
+          : { otherAssetFileNames: new Set<string>() }
       const newAssetFileNames = this.collectSnapshottedAssetFileNames(nextPayload)
       const { oldItemBytes, oldExclusiveAssetBytes: unoverwrittenOldAssetBytes } =
         await this.computeTargetPaneExclusiveDiskBytesUnlocked(
           sessionId,
           input.paneId,
           otherAssetFileNames,
-          newAssetFileNames
+          newAssetFileNames,
+          existing.kind
         )
       const serializedItemBytes = utf8ByteLength(JSON.stringify(nextDetail))
       if (curDisk - oldItemBytes - unoverwrittenOldAssetBytes + serializedItemBytes > maxDisk) {
@@ -1943,8 +2224,12 @@ export class SessionPaneStore {
     })
   }
 
-  async refreshPane(sessionId: string, paneId: string): Promise<SessionPaneDetail | null> {
-    const res = await this.updatePane(sessionId, { paneId, op: 'refresh' })
+  async refreshPane(
+    sessionId: string,
+    paneId: string,
+    opts?: { userInitiated?: boolean }
+  ): Promise<SessionPaneDetail | null> {
+    const res = await this.updatePane(sessionId, { paneId, op: 'refresh' }, opts)
     if (!res.ok) {
       if (res.code === 'UNTRUSTED_LOCAL_READ_FORBIDDEN') {
         throw Object.assign(new Error(res.error), { code: res.code })

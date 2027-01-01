@@ -952,8 +952,8 @@ export class NotificationCenterService extends Service {
     if (!target.ephemeral || wasExistingPersisted || evictedPersistentCount > 0) {
       this.schedulePersist()
     }
-    this.syncEdgeDock()
     this.broadcastState()
+    this.syncEdgeDock()
 
     return {
       ok: true,
@@ -970,8 +970,8 @@ export class NotificationCenterService extends Service {
     this.folded = false
     if (this.markActiveRead()) changed = true
     if (changed) this.schedulePersist()
-    this.syncEdgeDock()
     this.broadcastState()
+    this.syncEdgeDock()
   }
 
   private handleUserCollapse(
@@ -1206,8 +1206,8 @@ export class NotificationCenterService extends Service {
       this.historyOpen = this.active.length === 0
     }
     if (dirty) this.schedulePersist()
-    this.syncEdgeDock()
     this.broadcastState()
+    this.syncEdgeDock()
     return this.getState()
   }
 
@@ -1217,8 +1217,8 @@ export class NotificationCenterService extends Service {
     this.manualOpen = true
     this.historyOpen = true
     if (dirty) this.schedulePersist()
-    this.syncEdgeDock()
     this.broadcastState()
+    this.syncEdgeDock()
     return this.getState()
   }
 

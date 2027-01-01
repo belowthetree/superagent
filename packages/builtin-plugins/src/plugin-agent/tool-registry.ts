@@ -42,7 +42,7 @@ export function matchToolPattern(pattern: string, toolName: string): boolean {
 }
 
 export function isRouterToolSummaryAllowed(
-  tool: Pick<AgentToolSummary, 'name' | 'source' | 'visibility' | 'requiresUiSession'>,
+  tool: Pick<AgentToolSummary, 'name' | 'source' | 'visibility'>,
   opts?: {
     toolPolicy?: RouterToolPolicy
     skillsEnabled?: boolean
@@ -50,9 +50,6 @@ export function isRouterToolSummaryAllowed(
     runtimeId?: string
   }
 ): boolean {
-  if (tool.requiresUiSession && opts?.runtimeId === 'external-mcp') {
-    return false
-  }
   if (opts?.toolsConfig) {
     if (opts.toolsConfig.enabled === false) return false
     if (opts.runtimeId && opts.toolsConfig.perRuntime) {
@@ -98,7 +95,6 @@ export function isRouterToolSummaryAllowed(
   if (
     tool.source === 'builtin' &&
     !tool.name.startsWith('router.') &&
-    !tool.name.startsWith('session.pane.') &&
     !policy.includeDesktopTools
   ) {
     return false
@@ -139,9 +135,6 @@ export class AgentToolRegistry {
   }
 
   isToolAllowed(tool: AgentTool, filter?: ToolFilterOptions): boolean {
-    if (tool.requiresUiSession && filter?.runtimeId === 'external-mcp') {
-      return false
-    }
     if (filter?.toolsConfig) {
       if (filter.toolsConfig.enabled === false) return false
       const group = classifyToolGroup(tool)
@@ -193,7 +186,6 @@ export class AgentToolRegistry {
         inputSchema: t.inputSchema,
         risk: t.risk,
         visibility: t.visibility ?? 'all',
-        ...(t.requiresUiSession ? { requiresUiSession: true } : {}),
         timeoutMs: t.timeoutMs,
         pluginId: t.pluginId,
         serverId: t.serverId,

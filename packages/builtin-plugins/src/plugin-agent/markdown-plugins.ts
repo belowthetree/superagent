@@ -3,6 +3,7 @@ import remarkParse from 'remark-parse'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import remarkBreaks from 'remark-breaks'
+import { splitTextWithFileRefs } from '@superagent/shared'
 
 export type TableAlignment = 'left' | 'center' | 'right'
 
@@ -1001,4 +1002,132 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
   const parsed = blockParser.parse(preprocessed) as MdastNode
   const tree = blockParser.runSync(parsed) as MdastNode
   return mapMdastBlocks(tree.children ?? [])
+}
+
+interface HastNodeLike {
+  type?: string
+  tagName?: string
+  value?: string
+  properties?: Record<string, unknown>
+  children?: HastNodeLike[]
+}
+
+function trimTrailingNewlineFromLastHastText(node: HastNodeLike): void {
+  if (!Array.isArray(node.children) || node.children.length === 0) return
+  const last = node.children[node.children.length - 1]
+  if (last.type === 'text' && typeof last.value === 'string') {
+    if (last.value.endsWith('\n')) {
+      last.value = last.value.slice(0, -1)
+    }
+    return
+  }
+  trimTrailingNewlineFromLastHastText(last)
+}
+
+function extractHastNodeText(node: HastNodeLike): string {
+  if (node.type === 'text' && typeof node.value === 'string') return node.value
+  if (!Array.isArray(node.children) || node.children.length === 0) return ''
+  let out = ''
+  for (const child of node.children) {
+    out += extractHastNodeText(child)
+  }
+  return out
+}
+
+/**
+ * Marks block `<code>` inside `<pre>` with `data-md-code-block` + `data-raw-code`
+ * (trimming remark-parse's trailing newline) and marks inline `<code>` nested inside `<a>`
+ * with `data-md-in-link="true"` so renderers never nest buttons or grey pills inside file links.
+ */
+export function rehypeAnnotateCodeNodes() {
+  const walk = (node: HastNodeLike, inLink: boolean) => {
+    if (!Array.isArray(node.children)) return
+    const isPre = node.type === 'element' && node.tagName === 'pre'
+    const nextInLink = inLink || (node.type === 'element' && node.tagName === 'a')
+    for (const child of node.children) {
+      if (child.type === 'element' && child.tagName === 'code') {
+        if (isPre) {
+          trimTrailingNewlineFromLastHastText(child)
+          child.properties = {
+            ...(child.properties ?? {}),
+            'data-md-code-block': 'true',
+            'data-raw-code': extractHastNodeText(child),
+          }
+        } else if (nextInLink) {
+          child.properties = {
+            ...(child.properties ?? {}),
+            'data-md-in-link': 'true',
+          }
+        }
+      }
+      walk(child, nextInLink)
+    }
+  }
+  return (tree: HastNodeLike) => walk(tree, false)
+}
+
+const BARE_FILE_REF_SKIP_TAGS = new Set([
+  'a',
+  'code',
+  'pre',
+  'kbd',
+  'script',
+  'style',
+  'math',
+])
+
+function hasKatexClass(node: HastNodeLike): boolean {
+  const cls = node.properties?.className
+  if (Array.isArray(cls)) return cls.some((c) => typeof c === 'string' && c.includes('katex'))
+  return typeof cls === 'string' && cls.includes('katex')
+}
+
+/**
+ * Promotes unambiguous bare file references in plain text nodes to `<a href="...">`
+ * so `react-markdown`'s `urlTransform` and `components.a` handle them through the exact
+ * same `sa-pane-file:` button pipeline as explicit Markdown file links.
+ */
+export function rehypeLinkBareFileRefs() {
+  const walk = (node: HastNodeLike) => {
+    if (!Array.isArray(node.children) || node.children.length === 0) return
+    if (
+      node.type === 'element' &&
+      ((node.tagName && BARE_FILE_REF_SKIP_TAGS.has(node.tagName)) || hasKatexClass(node))
+    ) {
+      return
+    }
+    let mutated = false
+    const nextChildren: HastNodeLike[] = []
+    for (const child of node.children) {
+      if (child.type === 'text' && typeof child.value === 'string' && child.value.length > 0) {
+        const segs = splitTextWithFileRefs(child.value)
+        if (segs.some((s) => s.type === 'file')) {
+          mutated = true
+          for (const seg of segs) {
+            if (seg.type === 'text') {
+              nextChildren.push({ type: 'text', value: seg.text })
+            } else {
+              nextChildren.push({
+                type: 'element',
+                tagName: 'a',
+                properties: {
+                  href: seg.text,
+                  'data-chat-bare-file-ref': 'true',
+                },
+                children: [{ type: 'text', value: seg.text }],
+              })
+            }
+          }
+          continue
+        }
+      } else {
+        walk(child)
+      }
+      nextChildren.push(child)
+    }
+    if (mutated) {
+      node.children = nextChildren
+    }
+  }
+  return (tree: HastNodeLike) => walk(tree)
 }

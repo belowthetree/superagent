@@ -76,6 +76,7 @@ import {
   type AgentStatusSummary,
   type AgentToolCallDetailPayload,
   type AgentWorkspace,
+  type ChatFileLinkTarget,
   type ArchiveAgentTabResult,
   type DeckConfig,
   type DeckState,
@@ -142,6 +143,7 @@ import { ContextWindowMeter } from './ContextWindowMeter'
 import { SessionSwitcherModal } from './SessionSwitcherModal'
 import { LongTermMemoryModal } from './LongTermMemoryModal'
 import {
+  PaneLauncherMenu,
   SessionPaneWorkspace,
   resolvePaneEscapeAction,
   useSessionPanesState,
@@ -193,6 +195,122 @@ import {
   validateAndMergePendingImages,
   type ComposerPendingImage,
 } from './composer-image-attachments'
+
+function areOptionalStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined
+): boolean {
+  if (a === b) return true
+  if ((a?.length ?? 0) !== (b?.length ?? 0)) return false
+  if (!a || !b) return true
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function areSessionMetasEqual(a: AgentSessionMeta[], b: AgentSessionMeta[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]
+    const y = b[i]
+    if (
+      x.id !== y.id ||
+      x.title !== y.title ||
+      x.pinned !== y.pinned ||
+      x.archived !== y.archived ||
+      x.archivedAt !== y.archivedAt ||
+      x.runtimeId !== y.runtimeId ||
+      x.workspaceId !== y.workspaceId ||
+      x.unread !== y.unread ||
+      x.sessionKind !== y.sessionKind ||
+      x.routerId !== y.routerId ||
+      x.parentRouterId !== y.parentRouterId ||
+      x.subagentId !== y.subagentId ||
+      x.subagentName !== y.subagentName ||
+      x.providerKind !== y.providerKind ||
+      x.providerId !== y.providerId ||
+      x.modelId !== y.modelId ||
+      x.reasoningEffort !== y.reasoningEffort ||
+      x.modeId !== y.modeId ||
+      x.routerTargetOverridden !== y.routerTargetOverridden ||
+      x.groupId !== y.groupId ||
+      x.groupTitle !== y.groupTitle ||
+      x.tabOrder !== y.tabOrder ||
+      x.tabLabel !== y.tabLabel ||
+      x.tabLabelCustom !== y.tabLabelCustom ||
+      x.firstUserPrompt !== y.firstUserPrompt ||
+      x.tabArchived !== y.tabArchived ||
+      x.tabArchivedAt !== y.tabArchivedAt ||
+      x.openPaneCount !== y.openPaneCount ||
+      x.createdAt !== y.createdAt ||
+      x.updatedAt !== y.updatedAt ||
+      x.messageCount !== y.messageCount ||
+      x.lastPreview !== y.lastPreview ||
+      !areOptionalStringArraysEqual(x.tags, y.tags)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function areWorkspacesEqual(a: AgentWorkspace[], b: AgentWorkspace[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]
+    const y = b[i]
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.rootPath !== y.rootPath ||
+      x.color !== y.color ||
+      x.defaultRuntimeId !== y.defaultRuntimeId ||
+      x.defaultModelId !== y.defaultModelId ||
+      x.collapsed !== y.collapsed ||
+      x.sortOrder !== y.sortOrder ||
+      x.description !== y.description ||
+      x.ownerRouterId !== y.ownerRouterId ||
+      x.isDefault !== y.isDefault ||
+      x.createdAt !== y.createdAt ||
+      x.updatedAt !== y.updatedAt ||
+      !areOptionalStringArraysEqual(x.tags, y.tags)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function areSessionActionsEqual(
+  a: AgentSessionActionsState | null,
+  b: AgentSessionActionsState | null
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (
+    a.sessionId !== b.sessionId ||
+    a.runtimeId !== b.runtimeId ||
+    a.supportsFork !== b.supportsFork ||
+    a.supportsRewind !== b.supportsRewind
+  ) {
+    return false
+  }
+  const keysA = Object.keys(a.turns)
+  const keysB = Object.keys(b.turns)
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]
+    const ta = a.turns[k]
+    const tb = b.turns[k]
+    if (!tb || ta.canFork !== tb.canFork || ta.canRewind !== tb.canRewind) {
+      return false
+    }
+  }
+  return true
+}
 
 function isDraftRicher(
   candidate: readonly AgentMessageBlock[],
@@ -772,7 +890,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         .invoke<AgentSessionActionsState>('agent.getSessionActionsState', sessionId)
         .catch(() => null)
       if (activeSessionIdRef.current === sessionId) {
-        setSessionActionsState(next ?? null)
+        const resolved = next ?? null
+        setSessionActionsState((prev) => (areSessionActionsEqual(prev, resolved) ? prev : resolved))
       }
     },
     [rpc]
@@ -795,6 +914,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const draftRafRef = useRef<number | null>(null)
   const activePropRef = useRef(active)
   activePropRef.current = active
+  const refreshSessionsInFlightRef = useRef<Promise<AgentSessionMeta[]> | null>(null)
+  const refreshSessionsPendingRef = useRef(false)
+  const deferredSyncOnActivateRef = useRef<{
+    sessions: boolean
+    sessionId: string | null
+    actionsSessionId: string | null
+  }>({ sessions: false, sessionId: null, actionsSessionId: null })
   const pendingUserMessageRef = useRef<PendingUserMessage | null>(pendingUserMessage)
   const inputRef = useRef(input)
   const draftVersionRef = useRef(0)
@@ -861,12 +987,28 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   useEffect(() => {
     const el = paneBodyContainerRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
+    let rafId: number | null = null
     const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect?.width ?? 0
-      setPaneBodyWidth(Math.round(w))
+      const w = Math.round(entries[0]?.contentRect?.width ?? 0)
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null
+          setPaneBodyWidth((prev) => (prev === w ? prev : w))
+        })
+      } else {
+        setPaneBodyWidth((prev) => (prev === w ? prev : w))
+      }
     })
     ro.observe(el)
-    return () => ro.disconnect()
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+      ro.disconnect()
+    }
   }, [])
 
   const paneState = useSessionPanesState({
@@ -879,6 +1021,75 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   })
   const paneStateRef = useRef(paneState)
   paneStateRef.current = paneState
+  const [paneLauncherOpen, setPaneLauncherOpen] = useState(false)
+  const paneLauncherWrapRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    setPaneLauncherOpen(false)
+  }, [activeSessionId])
+
+  useEffect(() => {
+    if (!paneLauncherOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (paneLauncherWrapRef.current && !paneLauncherWrapRef.current.contains(e.target as Node)) {
+        setPaneLauncherOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [paneLauncherOpen])
+
+  const handleChatOpenFile = useCallback((target: ChatFileLinkTarget) => {
+    setPaneLauncherOpen(false)
+    void paneStateRef.current.openFilePane({
+      filePath: target.filePath,
+      ...(target.baseFilePath ? { baseFilePath: target.baseFilePath } : {}),
+      ...(target.startLine ? { startLine: target.startLine } : {}),
+      ...(target.endLine ? { endLine: target.endLine } : {}),
+    })
+  }, [])
+
+  const handleChatOpenCodeInPane = useCallback((info: { lang: string; code: string }) => {
+    setPaneLauncherOpen(false)
+    const snippetId = `code-${info.lang ? info.lang.replace(/[^a-zA-Z0-9_-]/g, '') : 'snippet'}`
+    void paneStateRef.current.openPane({
+      paneId: snippetId.slice(0, 64),
+      title: info.lang ? `${info.lang} 代码` : '代码片段',
+      kind: 'code',
+      code: info.code,
+      ...(info.lang ? { language: info.lang } : {}),
+      focus: true,
+    })
+  }, [])
+
+  const handleChatOpenDiffInPane = useCallback(
+    (info: {
+      title: string
+      filePath?: string
+      unifiedDiff?: string
+      before?: string
+      after?: string
+    }) => {
+      setPaneLauncherOpen(false)
+      const slug = (info.filePath || info.title || 'diff')
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .replace(/\.{2,}/g, '-')
+        .replace(/^[-.]+|[-.]+$/g, '')
+        .slice(0, 44)
+      void paneStateRef.current.openPane({
+        paneId: `diff-${slug || 'patch'}`,
+        title: (info.title || 'Diff').slice(0, 64),
+        kind: 'diff',
+        diffSource: info.unifiedDiff ? 'inline' : 'before-after',
+        ...(info.filePath ? { filePath: info.filePath } : {}),
+        ...(info.unifiedDiff ? { unifiedDiff: info.unifiedDiff } : {}),
+        ...(info.before !== undefined ? { before: info.before } : {}),
+        ...(info.after !== undefined ? { after: info.after } : {}),
+        focus: true,
+      })
+    },
+    []
+  )
 
   const setSessionPagination = useCallback(
     (sessionId: string, pagination: AgentSessionViewPagination | undefined) => {
@@ -1123,14 +1334,35 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return () => clearTimeout(timer)
   }, [inlineNotice])
 
-  const refreshSessions = useCallback(async () => {
-    const [list, wsList] = await Promise.all([
-      rpc.invoke<AgentSessionMeta[]>('agent.listSessions').catch(() => []),
-      rpc.invoke<AgentWorkspace[]>('agent.listWorkspaces').catch(() => []),
-    ])
-    if (Array.isArray(list)) setSessions(list)
-    if (Array.isArray(wsList)) setWorkspaces(wsList)
-    return Array.isArray(list) ? list : []
+  const refreshSessions = useCallback((): Promise<AgentSessionMeta[]> => {
+    if (refreshSessionsInFlightRef.current) {
+      refreshSessionsPendingRef.current = true
+      return refreshSessionsInFlightRef.current
+    }
+    const run = (async (): Promise<AgentSessionMeta[]> => {
+      let latest: AgentSessionMeta[] = sessionsRef.current
+      do {
+        refreshSessionsPendingRef.current = false
+        const [list, wsList] = await Promise.all([
+          rpc.invoke<AgentSessionMeta[]>('agent.listSessions').catch(() => []),
+          rpc.invoke<AgentWorkspace[]>('agent.listWorkspaces').catch(() => []),
+        ])
+        if (Array.isArray(list)) {
+          latest = list
+          setSessions((prev) => (areSessionMetasEqual(prev, list) ? prev : list))
+        }
+        if (Array.isArray(wsList)) {
+          setWorkspaces((prev) => (areWorkspacesEqual(prev, wsList) ? prev : wsList))
+        }
+      } while (refreshSessionsPendingRef.current)
+      return latest
+    })().finally(() => {
+      if (refreshSessionsInFlightRef.current === run) {
+        refreshSessionsInFlightRef.current = null
+      }
+    })
+    refreshSessionsInFlightRef.current = run
+    return run
   }, [rpc])
 
   const getCachedAttachmentUrl = useCallback((sessionId: string, attachmentId: string) => {
@@ -1889,6 +2121,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         if (Array.isArray(wsList)) setWorkspaces(wsList)
       }),
       rpc.on<AgentSessionsUpdatedEvent>('agent:sessions-updated', (ev) => {
+        if (!activePropRef.current) {
+          deferredSyncOnActivateRef.current.sessions = true
+          if (ev?.sessionId && ev.sessionId === activeSessionIdRef.current) {
+            deferredSyncOnActivateRef.current.sessionId = ev.sessionId
+          }
+          return
+        }
         void refreshSessions().then((latest) => {
           const curId = activeSessionIdRef.current
           if (!curId) return
@@ -2041,7 +2280,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }),
       rpc.on<AgentSessionActionsState>('agent:session-actions-updated', (st) => {
         if (st && st.sessionId === activeSessionIdRef.current) {
-          setSessionActionsState(st)
+          setSessionActionsState((prev) => (areSessionActionsEqual(prev, st) ? prev : st))
         }
       }),
       rpc.on<AgentEvent>('agent:event', (ev) => {
@@ -2094,7 +2333,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
         if (ev.sessionId !== activeSessionIdRef.current) {
           if (ev.type === 'run-done' || ev.type === 'run-error' || ev.type === 'run-cancelled') {
-            void refreshSessions()
+            if (!activePropRef.current) {
+              deferredSyncOnActivateRef.current.sessions = true
+            } else {
+              void refreshSessions()
+            }
           }
           return
         }
@@ -2175,14 +2418,45 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             break
           }
           case 'run-done':
-            if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
-              flushDraftImmediate(null)
+            if (!activePropRef.current) {
+              if (draftRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(draftRafRef.current)
+                draftRafRef.current = null
+              }
+              if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
+                pendingDraftRef.current = null
+                draftRef.current = null
+              }
+              deferredSyncOnActivateRef.current.sessions = true
+              deferredSyncOnActivateRef.current.sessionId = ev.sessionId
+              deferredSyncOnActivateRef.current.actionsSessionId = ev.sessionId
+              break
             }
-            void loadSession(ev.sessionId)
+            void loadSession(ev.sessionId).finally(() => {
+              if (pendingDraftRef.current && pendingDraftRef.current.runId === ev.runId) {
+                flushDraftImmediate(null)
+              }
+            })
             void refreshSessions()
             void refreshSessionActionsState(ev.sessionId)
             break
           case 'run-error':
+            if (!activePropRef.current) {
+              if (draftRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(draftRafRef.current)
+                draftRafRef.current = null
+              }
+              if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
+                pendingDraftRef.current = null
+                draftRef.current = null
+              }
+              setPendingUserMessage(null)
+              setErrorBanner({ message: ev.error, fallbackRuntimeId: ev.fallbackRuntimeId })
+              deferredSyncOnActivateRef.current.sessions = true
+              deferredSyncOnActivateRef.current.sessionId = ev.sessionId
+              deferredSyncOnActivateRef.current.actionsSessionId = ev.sessionId
+              break
+            }
             if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
               flushDraftImmediate(null)
             }
@@ -2194,6 +2468,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             break
           case 'run-cancelled':
             if (pendingDraftRef.current && pendingDraftRef.current.runId !== ev.runId) {
+              break
+            }
+            if (!activePropRef.current) {
+              if (draftRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(draftRafRef.current)
+                draftRafRef.current = null
+              }
+              pendingDraftRef.current = null
+              draftRef.current = null
+              deferredSyncOnActivateRef.current.sessions = true
+              deferredSyncOnActivateRef.current.sessionId = ev.sessionId
+              deferredSyncOnActivateRef.current.actionsSessionId = ev.sessionId
               break
             }
             flushDraftImmediate(null)
@@ -2210,6 +2496,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       for (const u of unsubs) u()
     }
   }, [rpc, loadSession, refreshSessions, refreshRouters, refreshMeta, refreshSessionActionsState])
+
+  useEffect(() => {
+    if (!active) return
+    const deferred = deferredSyncOnActivateRef.current
+    if (!deferred.sessions && !deferred.sessionId && !deferred.actionsSessionId) return
+    const needSessions = deferred.sessions
+    const needSessionId = deferred.sessionId
+    const needActionsId = deferred.actionsSessionId
+    deferred.sessions = false
+    deferred.sessionId = null
+    deferred.actionsSessionId = null
+    if (needSessions) void refreshSessions()
+    if (needSessionId && needSessionId === activeSessionIdRef.current) {
+      void loadSession(needSessionId)
+    }
+    if (needActionsId && needActionsId === activeSessionIdRef.current) {
+      void refreshSessionActionsState(needActionsId)
+    }
+  }, [active, refreshSessions, loadSession, refreshSessionActionsState])
 
   useEffect(() => {
     if (!activeSessionId) {
@@ -3029,6 +3334,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setPolicyPopoverOpen(false)
         return
       }
+      if (paneLauncherOpen) {
+        e.preventDefault()
+        setPaneLauncherOpen(false)
+        return
+      }
       if (action === 'dismiss-slash') {
         e.preventDefault()
         setSlashDismissed(true)
@@ -3062,6 +3372,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     memoryModalOpen,
     reasoningPopoverOpen,
     policyPopoverOpen,
+    paneLauncherOpen,
     modelPickerOpen,
     paneState.panes.length,
     paneState.maximized,
@@ -4899,21 +5210,35 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               />
             )}
           </button>
-        ) : paneState.recentlyClosed.length > 0 ? (
-          <button
-            type="button"
-            data-session-pane-restore="true"
-            onClick={() => paneState.restoreClosedPane()}
-            className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
-            title={l(
-              '恢复最近关闭分栏：{title}',
-              'Restore recently closed pane: {title}',
-              { title: paneState.recentlyClosed[0].title }
+        ) : activeSessionId ? (
+          <div className="relative" ref={paneLauncherWrapRef}>
+            <button
+              type="button"
+              data-session-pane-launcher="true"
+              onClick={() => setPaneLauncherOpen((v) => !v)}
+              className={`desk-btn desk-btn-sm desk-pressable ${
+                paneLauncherOpen ? 'desk-btn-primary' : 'desk-btn-ghost'
+              }`}
+              title={l('打开分栏查看文件 / Git Diff / 图片', 'Open pane for file / Git Diff / image')}
+            >
+              <PanelRight size={13} />
+              <span>{l('分栏', 'Panes')}</span>
+            </button>
+            {paneLauncherOpen && (
+              <div className="absolute right-0 top-full mt-1 z-40">
+                <PaneLauncherMenu
+                  rpc={rpc}
+                  sessionId={activeSessionId}
+                  workspaceRoot={activeWorkspace?.rootPath}
+                  recentlyClosed={paneState.recentlyClosed}
+                  onOpenPane={paneState.openPane}
+                  onOpenFilePane={paneState.openFilePane}
+                  onRestoreClosed={paneState.restoreClosedPane}
+                  onClose={() => setPaneLauncherOpen(false)}
+                />
+              </div>
             )}
-          >
-            <RotateCcw size={13} />
-            <span>{l('恢复分栏', 'Restore pane')}</span>
-          </button>
+          </div>
         ) : null}
 
         <button
@@ -5160,6 +5485,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               </div>
             </div>
           )}
+          {paneState.paneNotice && (
+            <div
+              data-session-pane-notice="true"
+              className="px-3 py-1.5 shrink-0 flex items-center justify-between gap-2 text-[length:var(--desk-fs-xs)]"
+              style={{
+                background: 'var(--desk-warning-soft)',
+                color: 'var(--desk-warning)',
+                borderBottom: '1px solid var(--desk-separator)',
+              }}
+            >
+              <span className="truncate">{paneState.paneNotice}</span>
+              <button
+                type="button"
+                onClick={paneState.clearPaneNotice}
+                className="shrink-0 p-0.5 rounded-xs cursor-pointer"
+                aria-label={l('关闭提示', 'Dismiss notice')}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
           <div ref={paneBodyContainerRef} className="flex-1 min-h-0 min-w-0 flex relative overflow-hidden">
           <div
             className={
@@ -5215,6 +5561,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               rewindingUserMessageId={rewindingUserMessageId}
               onForkTurn={handleStreamForkTurn}
               onRegenerateTurn={handleStreamRegenerateTurn}
+              onOpenFile={handleChatOpenFile}
+              onOpenCodeInPane={handleChatOpenCodeInPane}
+              onOpenDiffInPane={handleChatOpenDiffInPane}
             />
           ) : (
             <div className="relative flex-1 min-h-0 overflow-hidden">
@@ -5276,6 +5625,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       rewindingUserMessageId={isPaneActive ? rewindingUserMessageId : null}
                       onForkTurn={handleStreamForkTurn}
                       onRegenerateTurn={handleStreamRegenerateTurn}
+                      onOpenFile={handleChatOpenFile}
+                      onOpenCodeInPane={handleChatOpenCodeInPane}
+                      onOpenDiffInPane={handleChatOpenDiffInPane}
                     />
                   </div>
                 )
@@ -6553,9 +6905,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           <SessionPaneWorkspace
             controller={paneState}
             rpc={rpc}
+            sessionId={activeSessionId}
+            workspaceRoot={activeWorkspace?.rootPath}
             containerWidth={paneBodyWidth}
             onCopyText={copyTextToClipboard}
             onPreviewImage={handleStreamPreviewImage}
+            onOpenFile={handleChatOpenFile}
+            onOpenCodeInPane={handleChatOpenCodeInPane}
           />
           </div>
         </section>

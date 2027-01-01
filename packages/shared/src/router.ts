@@ -175,7 +175,7 @@ export const DEFAULT_ROUTER_TOOL_POLICY: RouterToolPolicy = {
 }
 
 export const DEFAULT_SEARCH_ROUTER_TOOL_POLICY: RouterToolPolicy = {
-  allow: ['router.*', 'widget.*', 'session.pane.*'],
+  allow: ['router.*', 'widget.*'],
   includeDesktopTools: true,
   includePluginTools: false,
   includeMcpTools: false,

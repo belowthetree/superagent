@@ -11,6 +11,7 @@ import {
 import {
   PANE_REMOTE_BUDGET_BYTES,
   SafeHttpUrlSchema,
+  SessionPaneOpenInputSchema,
   type AgentApprovalDecision,
   type AgentQuestionResponse,
   type GetRemainingQuotasOptions,
@@ -18,6 +19,8 @@ import {
   type RemotePermission,
   type RouterExecuteCommandRequest,
   type RouterSkillListOptions,
+  type SessionPaneOpenFileInput,
+  type SessionPaneOpenInput,
 } from '@superagent/shared'
 import { buildRemoteDirectorySnapshot } from './directory-aggregator'
 import {
@@ -133,6 +136,8 @@ export const REMOTE_SESSION_PANE_READ_METHODS = [
 ] as const
 
 export const REMOTE_SESSION_PANE_WRITE_METHODS = [
+  'agent.openSessionPane',
+  'agent.openSessionFilePane',
   'agent.closeSessionPane',
   'agent.closeAllSessionPanes',
   'agent.reorderSessionPanes',
@@ -439,7 +444,46 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
       return rc.ctx.agent.readImageAttachment(sessionId, attachmentId)
     },
   },
-  // ---- Session dynamic panes (9 RPCs: 3 read / 6 write, zero desktop.control) ----
+  // ---- Session dynamic panes (11 RPCs: 3 read / 8 write, zero desktop.control) ----
+  'agent.openSessionPane': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      const sessionId = asStr(obj, 'sessionId')
+      const inputRaw = obj.input && typeof obj.input === 'object' ? obj.input : obj
+      const parsed = SessionPaneOpenInputSchema.safeParse(inputRaw)
+      if (!parsed.success) {
+        throw new RemoteRpcError(
+          'INVALID_PARAMS',
+          parsed.error.issues[0]?.message ?? 'Invalid openSessionPane params'
+        )
+      }
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      return rc.ctx.agent.openSessionPane(sessionId, parsed.data as SessionPaneOpenInput)
+    },
+  },
+  'agent.openSessionFilePane': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      const sessionId = asStr(obj, 'sessionId')
+      const filePath = asStr(obj, 'filePath')
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      const input: SessionPaneOpenFileInput = {
+        filePath,
+        ...(optStr(obj, 'baseFilePath') ? { baseFilePath: optStr(obj, 'baseFilePath') } : {}),
+        ...(typeof obj.startLine === 'number' && Number.isInteger(obj.startLine) && obj.startLine >= 1
+          ? { startLine: obj.startLine }
+          : {}),
+        ...(typeof obj.endLine === 'number' && Number.isInteger(obj.endLine) && obj.endLine >= 1
+          ? { endLine: obj.endLine }
+          : {}),
+        ...(optStr(obj, 'title') ? { title: optStr(obj, 'title') } : {}),
+        ...(optStr(obj, 'paneId') ? { paneId: optStr(obj, 'paneId') } : {}),
+      }
+      return rc.ctx.agent.openSessionFilePane(sessionId, input)
+    },
+  },
   'agent.listSessionPanes': {
     permission: null,
     handler: async (rc, params) => {

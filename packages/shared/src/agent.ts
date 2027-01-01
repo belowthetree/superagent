@@ -416,7 +416,6 @@ export const AGENT_TOOL_GROUP_IDS = [
   'widgets',
   'memory',
   'orchestration',
-  'sessionUi',
   'plugins',
   'externalMcp',
 ] as const
@@ -431,7 +430,6 @@ export function classifyToolGroup(tool: {
   if (tool.source === 'mcp') return 'externalMcp'
   if (tool.name.startsWith('widget.') || tool.name === 'plugin.destroy') return 'widgets'
   if (tool.name.startsWith('memory.')) return 'memory'
-  if (tool.name.startsWith('session.pane.')) return 'sessionUi'
   if (tool.name.startsWith('router.') || tool.name === 'session.report_to_router') {
     return 'orchestration'
   }
@@ -456,7 +454,6 @@ export const DEFAULT_AGENT_TOOLS_POLICY: AgentToolsPolicyConfig = {
     widgets: true,
     memory: true,
     orchestration: true,
-    sessionUi: true,
     plugins: true,
     externalMcp: true,
   },
@@ -774,7 +771,6 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
       widgets: true,
       memory: true,
       orchestration: true,
-      sessionUi: true,
       plugins: true,
       externalMcp: true,
     },
@@ -797,7 +793,6 @@ export interface AgentToolSummary {
   inputSchema: Record<string, unknown>
   risk: ToolRiskLevel
   visibility?: 'all' | 'worker' | 'router'
-  requiresUiSession?: boolean
   timeoutMs?: number
   pluginId?: string
   serverId?: string

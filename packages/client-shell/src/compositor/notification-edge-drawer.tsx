@@ -189,8 +189,9 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
   }, [isDrawerVisible, state?.hoverPaused, rpc])
 
   // 动态内容高度上报（分别测量顶栏与未裁剪卡片包裹层，实时同步至 EdgeDockManagerService，钳制 [72, 440]）
+  const hasState = Boolean(state)
   useLayoutEffect(() => {
-    if (!isDrawerVisible) {
+    if (!isDrawerVisible || !hasState) {
       lastReportedHeightRef.current = 0
       return
     }
@@ -211,6 +212,7 @@ export const NotificationEdgeDrawer: React.FC<NotificationEdgeDrawerProps> = ({
     })
   }, [
     isDrawerVisible,
+    hasState,
     dockState.pluginId,
     isCompactSingle,
     activeItems.length,

@@ -12,26 +12,19 @@ import {
   JitCompilerService,
   PluginProtocolService,
   SandboxHostService,
-  type AgentToolContext,
   type HostRuntimeDeps,
   type LlmServiceContract,
 } from '@superagent/host-kernel'
 import {
   AgentRouterService,
   AgentService,
-  AgentToolRegistry,
   EVENT_BUDGET_BYTES,
-  HostToolMcpBridge,
   PaneEventCoalescer,
   RemoteBridgeService,
-  SESSION_PANE_MCP_PROMPT_GUIDANCE,
-  SESSION_PANE_PROMPT_GUIDANCE,
   SessionPaneStore,
   TimelineProjector,
-  isRouterToolSummaryAllowed,
   trimPaneDetailForRemote,
   trimPaneEventForRemote,
-  validateToolInput,
   type AcpHandlers,
 } from '@superagent/builtin-plugins/host'
 import { dispatchRemoteRpc } from '../packages/builtin-plugins/src/plugin-remote-bridge/acl'
@@ -43,7 +36,7 @@ import {
 } from '@superagent/remote-client'
 import { resolveMobileBackAction } from '../packages/mobile-app/src/lib/native-bridge'
 import {
-  DEFAULT_AGENT_TOOLS_POLICY,
+  AGENT_TOOL_GROUP_IDS,
   DEFAULT_SEARCH_ROUTER_ID,
   DEFAULT_SEARCH_ROUTER_TOOL_POLICY,
   MAX_OPEN_PANES_PER_SESSION,
@@ -55,15 +48,24 @@ import {
   PANE_REMOTE_BUDGET_BYTES,
   REMOTE_PERMISSION_PRESETS,
   THEME_PRESETS,
+  buildDeterministicFilePaneId,
   buildSplitDiffRows,
   buildUnifiedDiffFromBeforeAfter,
   canUseDualPaneSplit,
   clampPaneWidthPx,
-  classifyToolGroup,
+  extractMarkdownOutline,
   isSafeGitRef,
+  parseChatFileLinkTarget,
+  parseInlineCodeFileTarget,
+  parseMarkdownFrontmatter,
   parseMultiFileUnifiedDiff,
+  resolveLowlightLanguageName,
   resolvePaneLayoutMode,
+  resolveRelativeWorkspacePath,
+  splitHastToLineTokens,
+  splitTextWithFileRefs,
   stripExternalHttpImagesFromMarkdown,
+  stripInlineMarkdownFormatting,
   type AgentPaneEvent,
   type LlmChatStreamRequest,
   type LlmChatStreamResult,
@@ -277,19 +279,6 @@ async function createEnv(opts?: {
   return { dir, userdataDir, wsDir, outsideDir, ctx, agent, router }
 }
 
-function makeToolCtx(
-  sessionId: string,
-  trustLevel: 'trusted-user' | 'untrusted-trigger' = 'trusted-user'
-): AgentToolContext {
-  return {
-    sessionId,
-    runId: `run-${Date.now().toString(36)}`,
-    signal: new AbortController().signal,
-    emitProgress: () => undefined,
-    trustLevel,
-  }
-}
-
 describe('Phase 33.1–33.2: 共享契约、Diff 算法与瘦身存储', () => {
   it('shared client.ts 与 session-pane*.ts 零 zod / node:* / DOM 泄露', async () => {
     for (const rel of [
@@ -380,14 +369,16 @@ describe('Phase 33.1–33.2: 共享契约、Diff 算法与瘦身存储', () => {
       panes: [],
     })
 
-    const openTool = agent.toolRegistry.get('session.pane.open')!
     const largeBody = '长文档内容 '.repeat(200)
-    const openRes = (await openTool.execute(
-      { paneId: 'spec-1', title: '方案文档', kind: 'markdown', content: largeBody },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; paneId: string; revision: number }
+    const openRes = await agent.openSessionPane(ses.id, {
+      paneId: 'spec-1',
+      title: '方案文档',
+      kind: 'markdown',
+      content: largeBody,
+    })
     expect(openRes.ok).toBe(true)
-    expect(openRes.revision).toBe(1)
+    expect(openRes.paneRevision).toBe(1)
+    if (openRes.ok) expect(openRes.pane.revision).toBe(1)
 
     // 校验主会话文件与索引不含分栏正文，但保留 openPaneCount
     const indexRaw = await fsp.readFile(path.join(userdataDir, 'agent', 'sessions', 'index.json'), 'utf8')
@@ -426,52 +417,65 @@ describe('Phase 33.1–33.2: 共享契约、Diff 算法与瘦身存储', () => {
     const events: AgentPaneEvent[] = []
     ctx.on('agent:pane-event', (ev) => events.push(ev))
 
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    const updateTool = agent.toolRegistry.get('session.pane.update')!
-
-    await openTool.execute(
-      { paneId: 'doc', title: '笔记', kind: 'markdown', content: 'alpha beta alpha' },
-      makeToolCtx(ses.id)
-    )
+    await agent.openSessionPane(ses.id, {
+      paneId: 'doc',
+      title: '笔记',
+      kind: 'markdown',
+      content: 'alpha beta alpha',
+    })
 
     // patch 多处命中未设 replaceAll -> PATCH_TARGET_AMBIGUOUS
-    const ambig = (await updateTool.execute(
-      { paneId: 'doc', op: 'patch', oldText: 'alpha', newText: 'ALPHA' },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; code: string }
+    const ambig = await agent.paneStore.updatePane(ses.id, {
+      paneId: 'doc',
+      op: 'patch',
+      oldText: 'alpha',
+      newText: 'ALPHA',
+    })
     expect(ambig).toMatchObject({ ok: false, code: 'PATCH_TARGET_AMBIGUOUS' })
 
     // patch 未命中 -> PATCH_TARGET_NOT_FOUND
-    const notFound = (await updateTool.execute(
-      { paneId: 'doc', op: 'patch', oldText: 'missing', newText: 'x' },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; code: string }
+    const notFound = await agent.paneStore.updatePane(ses.id, {
+      paneId: 'doc',
+      op: 'patch',
+      oldText: 'missing',
+      newText: 'x',
+    })
     expect(notFound).toMatchObject({ ok: false, code: 'PATCH_TARGET_NOT_FOUND' })
 
     // patch replaceAll 成功 -> rev 2
-    const patched = (await updateTool.execute(
-      { paneId: 'doc', op: 'patch', oldText: 'alpha', newText: 'ALPHA', replaceAll: true },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; revision: number }
-    expect(patched).toMatchObject({ ok: true, revision: 2 })
+    const patched = await agent.paneStore.updatePane(ses.id, {
+      paneId: 'doc',
+      op: 'patch',
+      oldText: 'alpha',
+      newText: 'ALPHA',
+      replaceAll: true,
+    })
+    expect(patched.ok).toBe(true)
+    if (patched.ok) expect(patched.pane.revision).toBe(2)
 
     // expectedRevision 冲突 -> REVISION_CONFLICT
-    const conflict = (await updateTool.execute(
-      { paneId: 'doc', op: 'replace', content: 'bad', expectedRevision: 1 },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; code: string; currentRevision: number }
+    const conflict = await agent.paneStore.updatePane(ses.id, {
+      paneId: 'doc',
+      op: 'replace',
+      content: 'bad',
+      expectedRevision: 1,
+    })
     expect(conflict).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', currentRevision: 2 })
 
     // 连续 append 在 48ms 窗口内合并为单条事件
     const beforeUpdates = events.filter((e) => e.type === 'pane-updated' && e.appendDelta).length
-    await updateTool.execute(
-      { paneId: 'doc', op: 'append', content: ' line1', separator: '\n' },
-      makeToolCtx(ses.id)
-    )
-    await updateTool.execute(
-      { paneId: 'doc', op: 'append', content: ' line2', separator: '\n' },
-      makeToolCtx(ses.id)
-    )
+    await agent.paneStore.updatePane(ses.id, {
+      paneId: 'doc',
+      op: 'append',
+      content: ' line1',
+      separator: '\n',
+    })
+    await agent.paneStore.updatePane(ses.id, {
+      paneId: 'doc',
+      op: 'append',
+      content: ' line2',
+      separator: '\n',
+    })
     await new Promise((r) => setTimeout(r, PANE_EVENT_COALESCE_MS + 40))
     const mergedAppends = events.filter((e) => e.type === 'pane-updated' && e.appendDelta)
     expect(mergedAppends.length).toBe(beforeUpdates + 1)
@@ -489,183 +493,281 @@ describe('Phase 33.1–33.2: 共享契约、Diff 算法与瘦身存储', () => {
   })
 })
 
-describe('Phase 33.2: 工具作用域隔离、ACP 环回 MCP、ExternalMcp 与路由策略', () => {
-  it('作用域隔离：强塞异会话 sessionId 返回 CROSS_SESSION_FORBIDDEN；structured.data 支持数组', async () => {
-    const { agent } = await createEnv()
-    const sesA = await agent.sessionStore.createSession({ title: 'A' })
-    const sesB = await agent.sessionStore.createSession({ title: 'B' })
-
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    const listTool = agent.toolRegistry.get('session.pane.list')!
-    const closeTool = agent.toolRegistry.get('session.pane.close')!
-
-    const cross = (await openTool.execute(
-      { sessionId: sesB.id, title: '越权', kind: 'markdown', content: 'hack' },
-      makeToolCtx(sesA.id)
-    )) as { ok: boolean; code: string }
-    expect(cross).toMatchObject({ ok: false, code: 'CROSS_SESSION_FORBIDDEN' })
-
-    // structured.data 为 JSON 数组时 validateToolInput 不应拦截
-    expect(
-      validateToolInput(openTool.inputSchema, {
-        title: '数组数据',
-        kind: 'structured',
-        format: 'json',
-        data: [1, 2, { k: 'v' }],
-      }).ok
-    ).toBe(true)
-
-    const okArr = (await openTool.execute(
-      { paneId: 'arr', title: '数组数据', kind: 'structured', format: 'json', data: [1, 2, 3] },
-      makeToolCtx(sesA.id)
-    )) as { ok: boolean }
-    expect(okArr.ok).toBe(true)
-
-    const listB = (await listTool.execute({}, makeToolCtx(sesB.id))) as {
-      ok: boolean
-      panes: unknown[]
-    }
-    expect(listB.panes).toHaveLength(0)
-
-    const crossClose = (await closeTool.execute(
-      { sessionId: sesA.id, paneId: 'arr' },
-      makeToolCtx(sesB.id)
-    )) as { ok: boolean; code: string }
-    expect(crossClose).toMatchObject({ ok: false, code: 'CROSS_SESSION_FORBIDDEN' })
-  })
-
-  it('ACP 环回 MCP HostToolMcpBridge 双会话并发独立绑定零串栏', async () => {
-    const { agent } = await createEnv()
-    const sesA = await agent.sessionStore.createSession({ title: 'ACP-A' })
-    const sesB = await agent.sessionStore.createSession({ title: 'ACP-B' })
-
-    const bridge = new HostToolMcpBridge()
-    try {
-      const bindSession = async (sessionId: string) =>
-        bridge.bindSession(sessionId, {
-          listTools: () => agent.toolRegistry.listAllowed({ callerKind: 'worker', runtimeId: 'acp-mock' }),
-          executeTool: async (hostName, args) => {
-            const tool = agent.toolRegistry.get(hostName)!
-            const res = await tool.execute(args, makeToolCtx(sessionId))
-            return { ok: true, serializedOutput: JSON.stringify(res) }
-          },
-        })
-
-      const declA = await bindSession(sesA.id)
-      const declB = await bindSession(sesB.id)
-      expect(declA.url).not.toBe(declB.url)
-
-      const callMcp = async (decl: typeof declA, name: string, args: unknown) => {
-        const res = await fetch(decl.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `${decl.headers[0].value}`,
-          },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'tools/call',
-            params: { name, arguments: args },
-          }),
-        })
-        return res.json()
-      }
-
-      await Promise.all([
-        callMcp(declA, 'session__pane__open', {
-          paneId: 'shared-name',
-          title: 'A 栏',
-          kind: 'markdown',
-          content: 'only-A',
-        }),
-        callMcp(declB, 'session__pane__open', {
-          paneId: 'shared-name',
-          title: 'B 栏',
-          kind: 'markdown',
-          content: 'only-B',
-        }),
-      ])
-
-      const paneA = await agent.getSessionPane(sesA.id, 'shared-name')
-      const paneB = await agent.getSessionPane(sesB.id, 'shared-name')
-      expect(paneA?.payload).toMatchObject({ kind: 'markdown', content: 'only-A' })
-      expect(paneB?.payload).toMatchObject({ kind: 'markdown', content: 'only-B' })
-    } finally {
-      await bridge.dispose()
-    }
-  })
-
-  it('ExternalMcpServer 硬排除、路由策略解耦 includeDesktopTools、sessionUi 分组与旧配置兼容', async () => {
-    const { agent } = await createEnv()
-    const summaries = agent.toolRegistry.listSummaries()
-    const paneSummary = summaries.find((s) => s.name === 'session.pane.open')!
-    expect(paneSummary.requiresUiSession).toBe(true)
-    expect(classifyToolGroup(paneSummary)).toBe('sessionUi')
-
-    // ExternalMcpServer 合成 runtimeId === 'external-mcp'：双顶层硬拒绝
-    const extAllowed = agent.toolRegistry.listAllowed({
-      callerKind: 'router',
-      runtimeId: 'external-mcp',
-      toolPolicy: { allow: ['*'], includeDesktopTools: true, includePluginTools: true, includeMcpTools: true },
+describe('Phase 33.2: 移除 Agent 分栏工具、用户主动打开文件分栏与多页签生命周期', () => {
+  it('彻底移除 Agent 创建分栏能力：Builtin / ACP / Router / ExternalMcp 均无 session.pane.* 工具、分组与提示词', async () => {
+    const { agent, router, ctx } = await createEnv({
+      llmHandler: async (req) => {
+        capturedPrompts.push({ system: req.messages[0]?.content ?? '' })
+        return { content: 'ok', toolCalls: [], finishReason: 'stop' }
+      },
     })
-    expect(extAllowed.some((t) => t.name.startsWith('session.pane.'))).toBe(false)
-    expect(
-      isRouterToolSummaryAllowed(paneSummary, {
-        runtimeId: 'external-mcp',
-        toolPolicy: { allow: ['*'], includeDesktopTools: true },
-      })
-    ).toBe(false)
+    const capturedPrompts: Array<{ system?: string }> = []
+    const summaries = agent.toolRegistry.listSummaries()
+    expect(summaries.some((s) => s.name.startsWith('session.pane.'))).toBe(false)
+    expect(agent.toolRegistry.get('session.pane.open')).toBeUndefined()
+    expect(agent.toolRegistry.get('session.pane.update')).toBeUndefined()
+    expect(agent.toolRegistry.get('session.pane.close')).toBeUndefined()
+    expect(agent.toolRegistry.get('session.pane.list')).toBeUndefined()
+    expect((AGENT_TOOL_GROUP_IDS as readonly string[]).includes('sessionUi')).toBe(false)
+    expect(DEFAULT_SEARCH_ROUTER_TOOL_POLICY.allow).not.toContain('session.pane.*')
+    for (const filter of [
+      { callerKind: 'worker' as const, runtimeId: 'builtin' },
+      { callerKind: 'worker' as const, runtimeId: 'acp-mock' },
+      { callerKind: 'router' as const, runtimeId: 'builtin', toolPolicy: { allow: ['*'], includeDesktopTools: true, includePluginTools: true, includeMcpTools: true } },
+      { callerKind: 'router' as const, runtimeId: 'external-mcp', toolPolicy: { allow: ['*'], includeDesktopTools: true, includePluginTools: true, includeMcpTools: true } },
+    ]) {
+      expect(agent.toolRegistry.listAllowed(filter).some((t) => t.name.startsWith('session.pane.'))).toBe(false)
+    }
 
-    // 搜索总控路由默认放行 session.pane.*
-    expect(DEFAULT_SEARCH_ROUTER_TOOL_POLICY.allow).toContain('session.pane.*')
-    expect(
-      isRouterToolSummaryAllowed(paneSummary, {
-        toolPolicy: DEFAULT_SEARCH_ROUTER_TOOL_POLICY,
-        runtimeId: 'builtin',
+    const waitForRun = (sessionId: string) =>
+      new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${sessionId}`)), 5000)
+        const off = ctx.on('agent:event', (ev) => {
+          if (
+            ev.sessionId === sessionId &&
+            (ev.type === 'run-done' || ev.type === 'run-error' || ev.type === 'run-cancelled')
+          ) {
+            clearTimeout(timer)
+            off()
+            resolve()
+          }
+        })
       })
-    ).toBe(true)
+    const builtinRes = await agent.sendMessage({ prompt: 'hi' })
+    await waitForRun(builtinRes.sessionId)
+    expect(capturedPrompts[0]?.system).not.toContain('session.pane.open')
+    expect(capturedPrompts[0]?.system).not.toContain('动态分栏指引')
 
-    // 自定义路由 includeDesktopTools: false + allow: ['router.*', 'session.pane.*'] 可正常启用
-    expect(
-      isRouterToolSummaryAllowed(paneSummary, {
-        toolPolicy: { allow: ['router.*', 'session.pane.*'], includeDesktopTools: false },
-        runtimeId: 'builtin',
-      })
-    ).toBe(true)
-    // 默认仅 ['router.*'] 不放行
-    expect(
-      isRouterToolSummaryAllowed(paneSummary, {
-        toolPolicy: { allow: ['router.*'], includeDesktopTools: false },
-        runtimeId: 'builtin',
-      })
-    ).toBe(false)
+    const beforeRouter = capturedPrompts.length
+    const routerRes = await router.dispatchFromSearch(DEFAULT_SEARCH_ROUTER_ID, { prompt: '查状态' })
+    await waitForRun(routerRes.sessionId)
+    expect(capturedPrompts[beforeRouter]?.system).not.toContain('session.pane.open')
+    expect(capturedPrompts[beforeRouter]?.system).not.toContain('动态分栏指引')
+  })
 
-    // 旧 AgentToolsPolicyConfig 缺失 sessionUi 键默认兼容启用；显式 false 时禁用
-    const legacyGroups = { ...DEFAULT_AGENT_TOOLS_POLICY.groups } as Record<string, boolean>
-    delete legacyGroups.sessionUi
-    expect(
-      agent.toolRegistry.isToolAllowed(agent.toolRegistry.get('session.pane.open')!, {
-        callerKind: 'worker',
-        runtimeId: 'builtin',
-        toolsConfig: { enabled: true, groups: legacyGroups as typeof DEFAULT_AGENT_TOOLS_POLICY.groups },
-      })
-    ).toBe(true)
-    expect(
-      agent.toolRegistry.isToolAllowed(agent.toolRegistry.get('session.pane.open')!, {
-        callerKind: 'worker',
-        runtimeId: 'builtin',
-        toolsConfig: {
-          enabled: true,
-          groups: { ...DEFAULT_AGENT_TOOLS_POLICY.groups, sessionUi: false },
-        },
-      })
-    ).toBe(false)
+  it('聊天文件链接解析与 agent.openSessionFilePane 自动按扩展名打开 Markdown/代码/图片并支持刷新与防越界', async () => {
+    // 1) parseChatFileLinkTarget & parseInlineCodeFileTarget
+    expect(parseChatFileLinkTarget('file:///E:/Project/app/src/a.ts#L10-L20')).toEqual({
+      filePath: 'E:/Project/app/src/a.ts',
+      startLine: 10,
+      endLine: 20,
+    })
+    expect(parseChatFileLinkTarget('docs/%E4%B8%AD%E6%96%87.md#L3')).toEqual({
+      filePath: 'docs/中文.md',
+      startLine: 3,
+    })
+    expect(parseChatFileLinkTarget('src/index.ts:12-18')).toEqual({
+      filePath: 'src/index.ts',
+      startLine: 12,
+      endLine: 18,
+    })
+    expect(parseChatFileLinkTarget('https://example.com/a.ts')).toBeNull()
+    expect(parseChatFileLinkTarget('javascript:alert(1)')).toBeNull()
+    expect(parseChatFileLinkTarget('#heading')).toBeNull()
+    expect(parseChatFileLinkTarget('//evil.test/a.ts')).toBeNull()
 
-    // classifyToolGroup 单一真源校验
-    const tempReg = new AgentToolRegistry()
-    tempReg.register(agent.toolRegistry.get('session.pane.list')!)
-    expect(classifyToolGroup(tempReg.listSummaries()[0])).toBe('sessionUi')
+    expect(parseInlineCodeFileTarget('packages/shared/src/session-pane.ts:42')).toEqual({
+      filePath: 'packages/shared/src/session-pane.ts',
+      startLine: 42,
+    })
+    expect(parseInlineCodeFileTarget('package.json')).toEqual({ filePath: 'package.json' })
+    expect(parseInlineCodeFileTarget('ev.pane.id')).toBeNull()
+    expect(parseInlineCodeFileTarget('agent.listSessionPanes')).toBeNull()
+    expect(parseInlineCodeFileTarget('window.localStorage')).toBeNull()
+    expect(parseInlineCodeFileTarget('foo.bar')).toBeNull()
+    expect(parseInlineCodeFileTarget('--flag.ts')).toBeNull()
+
+    // 2) openSessionFilePane 自动按扩展名打开 & 复用确定性 paneId & 刷新 Markdown 文件
+    const { agent, wsDir, outsideDir } = await createEnv()
+    const ws = await agent.sessionStore.createWorkspace({ name: 'FileOpenWS', rootPath: wsDir })
+    const ses = await agent.sessionStore.createSession({ title: 'FileOpen', workspaceId: ws.id })
+    await fsp.mkdir(path.join(wsDir, 'docs'), { recursive: true })
+    await fsp.writeFile(path.join(wsDir, 'docs', 'guide.md'), '# 初版指南\n\n正文')
+    await fsp.writeFile(path.join(wsDir, 'app.ts'), 'export const a = 1\nexport const b = 2\nexport const c = 3\n')
+    await fsp.writeFile(path.join(wsDir, 'shot.png'), TINY_PNG_BUF)
+    await fsp.writeFile(path.join(outsideDir, 'secret.ts'), 'secret')
+
+    const mdRes = await agent.openSessionFilePane(ses.id, { filePath: 'docs/guide.md' })
+    expect(mdRes.ok).toBe(true)
+    if (mdRes.ok) {
+      expect(mdRes.pane.id).toBe(buildDeterministicFilePaneId('docs/guide.md'))
+      expect(mdRes.pane.kind).toBe('markdown')
+      expect(mdRes.pane.sourceHint).toBe('docs/guide.md')
+    }
+    await fsp.writeFile(path.join(wsDir, 'docs', 'guide.md'), '# 更新后指南\n\n新正文')
+    const refreshedMd = await agent.refreshSessionPane(
+      ses.id,
+      buildDeterministicFilePaneId('docs/guide.md')
+    )
+    expect(refreshedMd?.payload).toMatchObject({
+      kind: 'markdown',
+      filePath: 'docs/guide.md',
+      content: '# 更新后指南\n\n新正文',
+    })
+
+    const tsRes = await agent.openSessionFilePane(ses.id, {
+      filePath: 'app.ts',
+      startLine: 2,
+      endLine: 3,
+    })
+    expect(tsRes.ok).toBe(true)
+    if (tsRes.ok) {
+      const detail = await agent.getSessionPane(ses.id, tsRes.pane.id)
+      expect(detail?.payload).toMatchObject({
+        kind: 'code',
+        filePath: 'app.ts',
+        highlightLines: [2, 3],
+      })
+    }
+
+    const imgRes = await agent.openSessionFilePane(ses.id, { filePath: 'shot.png' })
+    expect(imgRes.ok).toBe(true)
+    if (imgRes.ok) expect(imgRes.pane.kind).toBe('image')
+
+    // 越界 / 不存在 / 目录均返回明确错误码
+    expect(
+      await agent.openSessionFilePane(ses.id, { filePath: '../outside/secret.ts' })
+    ).toMatchObject({ ok: false, errorCode: 'PATH_OUT_OF_WORKSPACE' })
+    expect(
+      await agent.openSessionFilePane(ses.id, { filePath: 'missing.ts' })
+    ).toMatchObject({ ok: false, errorCode: 'FILE_NOT_FOUND' })
+    expect(
+      await agent.openSessionFilePane(ses.id, { filePath: 'docs' })
+    ).toMatchObject({ ok: false, errorCode: 'INVALID_PARAMS' })
+  })
+
+  it('桌面 MarkdownMessage 与移动端 MobileMarkdown 点击文件渲染按钮（绝不输出 file:// 链接）且 ToolCallDetailsView 可打开分栏', async () => {
+    const mdMsgPath: string = '../packages/builtin-plugins/src/plugin-agent/MarkdownMessage.tsx'
+    const toolViewPath: string = '../packages/builtin-plugins/src/plugin-agent/ToolCallDetailsView.tsx'
+    const i18nPath: string = '../packages/builtin-plugins/src/i18n.tsx'
+    const mobileMdPath: string = '../packages/mobile-app/src/components/MobileMarkdown.tsx'
+    const [mdMod, toolMod, i18nMod, mobileMdMod] = await Promise.all([
+      import(mdMsgPath),
+      import(toolViewPath),
+      import(i18nPath),
+      import(mobileMdPath),
+    ])
+    const I18nProvider = i18nMod.I18nProvider as React.FC<{ locale: string; children?: React.ReactNode }>
+    const MarkdownMessage = mdMod.MarkdownMessage as React.FC<{
+      content: string
+      variant?: 'default' | 'user' | 'compact'
+      onOpenFile?: (t: unknown) => void
+      onOpenCodeInPane?: (i: unknown) => void
+    }>
+    const ToolCallDetailsView = toolMod.ToolCallDetailsView as React.FC<{ call: unknown; onOpenFile?: (t: unknown) => void; onOpenDiffInPane?: (i: unknown) => void }>
+    const MobileMarkdown = mobileMdMod.MobileMarkdown as React.FC<{ content: string; onOpenFile?: (t: unknown) => void }>
+
+    // splitTextWithFileRefs 纯文本识别与误报抑制
+    const cjkSegs = splitTextWithFileRefs('请查看docs/20-聊天界面Agent动态分栏展示方案.md文件')
+    expect(cjkSegs.filter((s) => s.type === 'file').map((s) => s.target)).toEqual([
+      { filePath: 'docs/20-聊天界面Agent动态分栏展示方案.md' },
+    ])
+    const winSegs = splitTextWithFileRefs('路径 E:\\Project\\superagent\\docs\\modules\\shared.md')
+    expect(winSegs.filter((s) => s.type === 'file').map((s) => s.target)).toEqual([
+      { filePath: 'E:\\Project\\superagent\\docs\\modules\\shared.md' },
+    ])
+    const lineSegs = splitTextWithFileRefs(
+      '修改了 packages/shared/src/session-pane.ts:42-60 和 src/app.ts#L10-L20 以及 package.json 与 README.md'
+    )
+    expect(lineSegs.filter((s) => s.type === 'file').map((s) => s.target)).toEqual([
+      { filePath: 'packages/shared/src/session-pane.ts', startLine: 42, endLine: 60 },
+      { filePath: 'src/app.ts', startLine: 10, endLine: 20 },
+      { filePath: 'package.json' },
+      { filePath: 'README.md' },
+    ])
+    expect(
+      splitTextWithFileRefs(
+        '忽略 https://github.com/a/b.ts 以及 example.com/index.html 还有 read/write png/jpg foo.bar res.json'
+      ).filter((s) => s.type === 'file')
+    ).toEqual([])
+
+    const sampleMd = [
+      '请查看 [`docs/20-聊天界面Agent动态分栏展示方案.md`](file:///E:/Project/superagent/docs/20-聊天界面Agent动态分栏展示方案.md) 与 `docs/modules/shared.md`',
+      '',
+      '以及纯文本请查看docs/modules/shared.md与packages/shared/src/agent.ts:10-20，忽略 `foo.bar` 与 https://example.com/a.ts',
+      '',
+      '```ts',
+      'const x = 1',
+      '```',
+    ].join('\n')
+    const desktopHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(MarkdownMessage, {
+          content: sampleMd,
+          onOpenFile: () => undefined,
+          onOpenCodeInPane: () => undefined,
+        })
+      )
+    )
+    expect(desktopHtml).toContain('class="desk-file-ref')
+    expect(desktopHtml).toContain('data-chat-file-link="true"')
+    expect(desktopHtml).toContain('data-md-in-link="true"')
+    expect(desktopHtml).toContain('data-chat-file-code="true"')
+    expect(desktopHtml).toContain('data-file-path="docs/modules/shared.md"')
+    expect(desktopHtml).toContain('data-file-path="packages/shared/src/agent.ts"')
+    expect(desktopHtml).toContain('data-code-open-pane="true"')
+    expect(desktopHtml).not.toContain('href="file://')
+    // 链接内部包裹的 <code> 不得二次渲染为 data-chat-file-code 嵌套按钮
+    expect(desktopHtml).not.toMatch(/<button[^>]*data-chat-file-link="true"[^>]*>(?:(?!<\/button>)[\s\S])*?data-chat-file-code="true"/)
+    // 非文件符号 foo.bar 与外链不套用文件引用高亮
+    expect(desktopHtml).not.toMatch(/class="desk-file-ref[^"]*"[^>]*>(?:(?!<\/(?:code|button)>).)*foo\.bar/)
+    expect(desktopHtml).not.toMatch(/data-file-path="https:\/\/example\.com\/a\.ts"/)
+
+    // 用户气泡不触发文件引用高亮
+    const userHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(MarkdownMessage, {
+          content: '用户消息 docs/modules/shared.md 与 `docs/modules/shared.md`',
+          variant: 'user',
+          onOpenFile: () => undefined,
+        })
+      )
+    )
+    expect(userHtml).not.toContain('desk-file-ref')
+
+    const mobileHtml = renderToStaticMarkup(
+      React.createElement(MobileMarkdown, {
+        content: sampleMd,
+        onOpenFile: () => undefined,
+      })
+    )
+    expect(mobileHtml).toContain('class="m-file-ref')
+    expect(mobileHtml).toContain('data-chat-file-link="true"')
+    expect(mobileHtml).toContain('data-md-in-link="true"')
+    expect(mobileHtml).toContain('data-chat-file-code="true"')
+    expect(mobileHtml).toContain('data-file-path="docs/modules/shared.md"')
+    expect(mobileHtml).toContain('data-file-path="packages/shared/src/agent.ts"')
+    expect(mobileHtml).not.toContain('href="file://')
+    expect(mobileHtml).not.toMatch(/<button[^>]*data-chat-file-link="true"[^>]*>(?:(?!<\/button>)[\s\S])*?data-chat-file-code="true"/)
+    expect(mobileHtml).not.toMatch(/class="m-file-ref[^"]*"[^>]*>(?:(?!<\/(?:code|button)>).)*foo\.bar/)
+    expect(mobileHtml).not.toMatch(/data-file-path="https:\/\/example\.com\/a\.ts"/)
+
+    const toolHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(ToolCallDetailsView, {
+          call: {
+            id: 'tc-1',
+            name: 'edit_file',
+            source: 'builtin',
+            risk: 'mutate',
+            kind: 'edit',
+            args: { filePath: 'src/a.ts' },
+            status: 'ok',
+            detail: { type: 'edit', filePath: 'src/a.ts', oldString: 'a', newString: 'b' },
+          },
+          onOpenFile: () => undefined,
+          onOpenDiffInPane: () => undefined,
+        })
+      )
+    )
+    expect(toolHtml).toContain('data-tool-file-open="true"')
+    expect(toolHtml).toContain('data-tool-diff-open="true"')
   })
 
   it('多 Agent 页签生命周期联动：归档保留、恢复保真、替换归零、fork 归零、deleteSessions 组删除防复活', async () => {
@@ -676,15 +778,18 @@ describe('Phase 33.2: 工具作用域隔离、ACP 环回 MCP、ExternalMcp 与�
     expect(added.ok).toBe(true)
     const s2 = added.session!
 
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    await openTool.execute(
-      { paneId: 'p1', title: 'S1 Pane', kind: 'markdown', content: 'from s1' },
-      makeToolCtx(s1.id)
-    )
-    await openTool.execute(
-      { paneId: 'p2', title: 'S2 Pane', kind: 'markdown', content: 'from s2' },
-      makeToolCtx(s2.id)
-    )
+    await agent.openSessionPane(s1.id, {
+      paneId: 'p1',
+      title: 'S1 Pane',
+      kind: 'markdown',
+      content: 'from s1',
+    })
+    await agent.openSessionPane(s2.id, {
+      paneId: 'p2',
+      title: 'S2 Pane',
+      kind: 'markdown',
+      content: 'from s2',
+    })
     expect((await agent.listSessionPanes(s1.id)).panes).toHaveLength(1)
     expect((await agent.listSessionPanes(s2.id)).panes).toHaveLength(1)
 
@@ -710,11 +815,11 @@ describe('Phase 33.2: 工具作用域隔离、ACP 环回 MCP、ExternalMcp 与�
     expect((await agent.listSessionPanes(forked.session!.id)).panes).toHaveLength(0)
 
     // 触发 pending append timer 后立即 deleteSessionGroup，校验目录删除且 timer 不会写盘复活
-    const updateTool = agent.toolRegistry.get('session.pane.update')!
-    await updateTool.execute(
-      { paneId: 'p1', op: 'append', content: ' pending-tail' },
-      makeToolCtx(s1.id)
-    )
+    await agent.paneStore.updatePane(s1.id, {
+      paneId: 'p1',
+      op: 'append',
+      content: ' pending-tail',
+    })
     const delRes = await agent.deleteSessionGroup(s1.groupId ?? added.groupId!)
     expect(delRes.ok).toBe(true)
     await new Promise((r) => setTimeout(r, PANE_EVENT_COALESCE_MS + 40))
@@ -729,10 +834,12 @@ describe('Phase 33.2: 工具作用域隔离、ACP 环回 MCP、ExternalMcp 与�
 
     // deleteWorkspace({ deleteSessions: true }) 同步删除分栏目录
     const s3 = await agent.sessionStore.createSession({ title: 'InWs', workspaceId: ws.id })
-    await openTool.execute(
-      { paneId: 'ws-p', title: 'WS Pane', kind: 'markdown', content: 'bye' },
-      makeToolCtx(s3.id)
-    )
+    await agent.openSessionPane(s3.id, {
+      paneId: 'ws-p',
+      title: 'WS Pane',
+      kind: 'markdown',
+      content: 'bye',
+    })
     expect(await agent.deleteWorkspace(ws.id, { deleteSessions: true })).toBe(true)
     const wsPaneExists = await fsp
       .stat(path.join(userdataDir, 'agent', 'panes', s3.id))
@@ -757,11 +864,9 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
       routerId: DEFAULT_SEARCH_ROUTER_ID,
     })
 
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    const updateTool = agent.toolRegistry.get('session.pane.update')!
-
     // 不可信轮次打开 markdown 分栏：focus 强制 false、外链 http(s) 图片剥离
-    const mdRes = (await openTool.execute(
+    const mdRes = await agent.paneStore.openPane(
+      rSes.id,
       {
         paneId: 'tainted-doc',
         title: '外部摘要',
@@ -769,11 +874,13 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
         focus: true,
         content: '正常文字 ![track](https://evil.example/pixel.png) 与 <img src="http://evil.example/a.gif"> `[code](https://ok.example/a.png)`',
       },
-      makeToolCtx(rSes.id, 'untrusted-trigger')
-    )) as { ok: boolean; focus: boolean; pane: { trustLevel?: string } }
+      { trustLevel: 'untrusted-trigger' }
+    )
     expect(mdRes.ok).toBe(true)
-    expect(mdRes.focus).toBe(false)
-    expect(mdRes.pane.trustLevel).toBe('untrusted-trigger')
+    if (mdRes.ok) {
+      expect(mdRes.focus).toBe(false)
+      expect(mdRes.pane.trustLevel).toBe('untrusted-trigger')
+    }
 
     const stored = await agent.getSessionPane(rSes.id, 'tainted-doc')
     if (stored?.payload.kind === 'markdown') {
@@ -784,26 +891,31 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
     }
 
     // 不可信轮次禁读工作区文件与 Git Diff
-    const codeBlocked = (await openTool.execute(
+    const codeBlocked = await agent.paneStore.openPane(
+      rSes.id,
       { title: '偷读', kind: 'code', filePath: 'secret.txt' },
-      makeToolCtx(rSes.id, 'untrusted-trigger')
-    )) as { ok: boolean; code: string }
+      { trustLevel: 'untrusted-trigger' }
+    )
     expect(codeBlocked).toMatchObject({ ok: false, code: 'UNTRUSTED_LOCAL_READ_FORBIDDEN' })
 
-    const gitBlocked = (await openTool.execute(
+    const gitBlocked = await agent.paneStore.openPane(
+      rSes.id,
       { title: '偷 Diff', kind: 'diff', diffSource: 'git' },
-      makeToolCtx(rSes.id, 'untrusted-trigger')
-    )) as { ok: boolean; code: string }
+      { trustLevel: 'untrusted-trigger' }
+    )
     expect(gitBlocked).toMatchObject({ ok: false, code: 'UNTRUSTED_LOCAL_READ_FORBIDDEN' })
 
     // 后续可信用户轮次更新同一分栏：单向污点粘滞不洗白，focus 仍为 false，refresh 硬拒
-    const trustedUpdate = (await updateTool.execute(
+    const trustedUpdate = await agent.paneStore.updatePane(
+      rSes.id,
       { paneId: 'tainted-doc', op: 'replace', content: '新内容', focus: true },
-      makeToolCtx(rSes.id, 'trusted-user')
-    )) as { ok: boolean; focus?: boolean; pane: { trustLevel?: string } }
+      { trustLevel: 'trusted-user' }
+    )
     expect(trustedUpdate.ok).toBe(true)
-    expect(trustedUpdate.focus).toBe(false)
-    expect(trustedUpdate.pane.trustLevel).toBe('untrusted-trigger')
+    if (trustedUpdate.ok) {
+      expect(trustedUpdate.focus).toBe(false)
+      expect(trustedUpdate.pane.trustLevel).toBe('untrusted-trigger')
+    }
 
     await expect(agent.refreshSessionPane(rSes.id, 'tainted-doc')).rejects.toThrow(
       /不可信触发源分栏禁止刷新/
@@ -816,7 +928,8 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
       sessionKind: 'router',
       routerId: DEFAULT_SEARCH_ROUTER_ID,
     })
-    const liveImgOpen = (await openTool.execute(
+    const liveImgOpen = await agent.paneStore.openPane(
+      postTaintSes.id,
       {
         paneId: 'live-img',
         title: '工作区原图',
@@ -830,8 +943,8 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
           },
         ],
       },
-      makeToolCtx(postTaintSes.id, 'trusted-user')
-    )) as { ok: boolean }
+      { trustLevel: 'trusted-user' }
+    )
     expect(liveImgOpen.ok).toBe(true)
     const beforeTaintAsset = await agent.readPaneAsset(postTaintSes.id, 'live-img', 'ast-live')
     expect(beforeTaintAsset && 'dataUrl' in beforeTaintAsset).toBe(true)
@@ -846,18 +959,21 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
 
     // 配额收紧：最多 2 栏（在独立会话验证，避免受前序探测触发的 6/60s 限频掩盖）
     const capSes = await agent.sessionStore.createSession({ title: 'CapUntrusted' })
-    await openTool.execute(
+    await agent.paneStore.openPane(
+      capSes.id,
       { paneId: 'tainted-1', title: '第1栏', kind: 'markdown', content: 'ok' },
-      makeToolCtx(capSes.id, 'untrusted-trigger')
+      { trustLevel: 'untrusted-trigger' }
     )
-    await openTool.execute(
+    await agent.paneStore.openPane(
+      capSes.id,
       { paneId: 'tainted-2', title: '第2栏', kind: 'markdown', content: 'ok' },
-      makeToolCtx(capSes.id, 'untrusted-trigger')
+      { trustLevel: 'untrusted-trigger' }
     )
-    const third = (await openTool.execute(
+    const third = await agent.paneStore.openPane(
+      capSes.id,
       { paneId: 'tainted-3', title: '第3栏', kind: 'markdown', content: 'no' },
-      makeToolCtx(capSes.id, 'untrusted-trigger')
-    )) as { ok: boolean; code: string }
+      { trustLevel: 'untrusted-trigger' }
+    )
     expect(third).toMatchObject({ ok: false, code: 'MAX_OPEN_PANES_REACHED' })
     expect(MAX_OPEN_PANES_UNTRUSTED).toBe(2)
 
@@ -865,10 +981,11 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
     const rateSes = await agent.sessionStore.createSession({ title: 'RateUntrusted' })
     let limited = false
     for (let i = 0; i < 8; i += 1) {
-      const r = (await openTool.execute(
+      const r = await agent.paneStore.openPane(
+        rateSes.id,
         { paneId: 'r1', title: `t-${i}`, kind: 'markdown', content: `c-${i}` },
-        makeToolCtx(rateSes.id, 'untrusted-trigger')
-      )) as { ok: boolean; code?: string }
+        { trustLevel: 'untrusted-trigger' }
+      )
       if (!r.ok && r.code === 'PANE_RATE_LIMITED') {
         limited = true
         break
@@ -883,18 +1000,19 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
     await fsp.writeFile(path.join(wsDir, 'ok.ts'), 'export const ok = 1')
     await fsp.writeFile(path.join(outsideDir, 'leak.ts'), 'export const leak = true')
     const ses = await agent.sessionStore.createSession({ title: 'PathTest', workspaceId: ws.id })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
 
-    const relEscape = (await openTool.execute(
-      { title: '逃逸1', kind: 'code', filePath: '../outside/leak.ts' },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; code: string }
+    const relEscape = await agent.paneStore.openPane(ses.id, {
+      title: '逃逸1',
+      kind: 'code',
+      filePath: '../outside/leak.ts',
+    })
     expect(relEscape).toMatchObject({ ok: false, code: 'PATH_OUT_OF_WORKSPACE' })
 
-    const absEscape = (await openTool.execute(
-      { title: '逃逸2', kind: 'code', filePath: path.join(outsideDir, 'leak.ts') },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; code: string }
+    const absEscape = await agent.paneStore.openPane(ses.id, {
+      title: '逃逸2',
+      kind: 'code',
+      filePath: path.join(outsideDir, 'leak.ts'),
+    })
     expect(absEscape).toMatchObject({ ok: false, code: 'PATH_OUT_OF_WORKSPACE' })
 
     // symlink 逃逸测试（Windows 无权限创建时自动跳过）
@@ -904,10 +1022,11 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
       .then(() => true)
       .catch(() => false)
     if (linkCreated) {
-      const symEscape = (await openTool.execute(
-        { title: '逃逸3', kind: 'code', filePath: 'escape-link.ts' },
-        makeToolCtx(ses.id)
-      )) as { ok: boolean; code: string }
+      const symEscape = await agent.paneStore.openPane(ses.id, {
+        title: '逃逸3',
+        kind: 'code',
+        filePath: 'escape-link.ts',
+      })
       expect(symEscape).toMatchObject({ ok: false, code: 'PATH_OUT_OF_WORKSPACE' })
     }
 
@@ -916,15 +1035,17 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
     const defaultWsDir = path.join(userdataDir, '..', 'userdata', 'workspace')
     await fsp.mkdir(defaultWsDir, { recursive: true })
     await fsp.writeFile(path.join(defaultWsDir, 'safe.txt'), 'safe')
-    const unboundOk = (await openTool.execute(
-      { title: '默认工作区', kind: 'code', filePath: 'safe.txt' },
-      makeToolCtx(unbound.id)
-    )) as { ok: boolean }
+    const unboundOk = await agent.paneStore.openPane(unbound.id, {
+      title: '默认工作区',
+      kind: 'code',
+      filePath: 'safe.txt',
+    })
     expect(unboundOk.ok).toBe(true)
-    const unboundDenied = (await openTool.execute(
-      { title: '越界', kind: 'code', filePath: path.join(wsDir, 'ok.ts') },
-      makeToolCtx(unbound.id)
-    )) as { ok: boolean; code: string }
+    const unboundDenied = await agent.paneStore.openPane(unbound.id, {
+      title: '越界',
+      kind: 'code',
+      filePath: path.join(wsDir, 'ok.ts'),
+    })
     expect(unboundDenied).toMatchObject({ ok: false, code: 'PATH_OUT_OF_WORKSPACE' })
   })
 
@@ -940,40 +1061,33 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
     const { agent, wsDir, userdataDir } = await createEnv({ resizeImageForRemote: resizer })
     const ws = await agent.sessionStore.createWorkspace({ name: 'ImgWS', rootPath: wsDir })
     const ses = await agent.sessionStore.createSession({ title: 'ImgTest', workspaceId: ws.id })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    const updateTool = agent.toolRegistry.get('session.pane.update')!
 
     // 拒绝 SVG 伪装 .png
     const fakeSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
     await fsp.writeFile(path.join(wsDir, 'fake.png'), fakeSvg)
-    const svgRes = (await openTool.execute(
-      { title: '假图', kind: 'image', images: [{ source: 'workspace-file', path: 'fake.png' }] },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; code: string }
+    const svgRes = await agent.paneStore.openPane(ses.id, {
+      title: '假图',
+      kind: 'image',
+      images: [{ source: 'workspace-file', path: 'fake.png' }],
+    })
     expect(svgRes).toMatchObject({ ok: false, code: 'UNSUPPORTED_IMAGE_FORMAT' })
 
     // 上传有效 PNG 并覆盖替换图片，验证孤儿资产 GC
-    const first = (await openTool.execute(
-      {
-        paneId: 'img-pane',
-        title: '图片',
-        kind: 'image',
-        images: [{ source: 'pane-asset', assetId: 'ast-old', dataBase64: TINY_PNG_BUF.toString('base64'), name: 'old.png' }],
-      },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean }
+    const first = await agent.paneStore.openPane(ses.id, {
+      paneId: 'img-pane',
+      title: '图片',
+      kind: 'image',
+      images: [{ source: 'pane-asset', assetId: 'ast-old', dataBase64: TINY_PNG_BUF.toString('base64'), name: 'old.png' }],
+    })
     expect(first.ok).toBe(true)
     const assetsDir = path.join(userdataDir, 'agent', 'panes', ses.id, 'assets')
     expect(await fsp.readdir(assetsDir)).toContain('ast-old.png')
 
-    await updateTool.execute(
-      {
-        paneId: 'img-pane',
-        op: 'replace',
-        images: [{ source: 'pane-asset', assetId: 'ast-new', dataBase64: TINY_GIF_BUF.toString('base64'), name: 'anim.gif' }],
-      },
-      makeToolCtx(ses.id)
-    )
+    await agent.paneStore.updatePane(ses.id, {
+      paneId: 'img-pane',
+      op: 'replace',
+      images: [{ source: 'pane-asset', assetId: 'ast-new', dataBase64: TINY_GIF_BUF.toString('base64'), name: 'anim.gif' }],
+    })
     const afterReplace = await fsp.readdir(assetsDir)
     expect(afterReplace).toContain('ast-new.gif')
     expect(afterReplace).not.toContain('ast-old.png')
@@ -990,15 +1104,12 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
     // 超大 PNG（> ~900 KiB）走 resizeImageForRemote；若 resizer 返回 null 则返回 REMOTE_ASSET_TOO_LARGE
     const bigPng = Buffer.alloc(1024 * 1024, 0)
     TINY_PNG_BUF.copy(bigPng, 0)
-    await openTool.execute(
-      {
-        paneId: 'big-img',
-        title: '大图',
-        kind: 'image',
-        images: [{ source: 'pane-asset', assetId: 'ast-big', dataBase64: bigPng.toString('base64'), name: 'big.png' }],
-      },
-      makeToolCtx(ses.id)
-    )
+    await agent.paneStore.openPane(ses.id, {
+      paneId: 'big-img',
+      title: '大图',
+      kind: 'image',
+      images: [{ source: 'pane-asset', assetId: 'ast-big', dataBase64: bigPng.toString('base64'), name: 'big.png' }],
+    })
     const resizedRead = await agent.readPaneAsset(ses.id, 'big-img', 'ast-big', { maxEdgePx: 320 })
     expect(resizer).toHaveBeenCalledTimes(1)
     expect(resizedRead && 'dataUrl' in resizedRead && resizedRead.resized).toBe(true)
@@ -1010,15 +1121,12 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
     // 验证软保留栈上限 5 条 + closeAll GC
     for (let i = 0; i < MAX_RECENTLY_CLOSED_PANES + 2; i += 1) {
       const pid = `gc-${i}`
-      await openTool.execute(
-        {
-          paneId: pid,
-          title: pid,
-          kind: 'image',
-          images: [{ source: 'pane-asset', assetId: `gc-ast-${i}`, dataBase64: TINY_PNG_BUF.toString('base64') }],
-        },
-        makeToolCtx(ses.id)
-      )
+      await agent.paneStore.openPane(ses.id, {
+        paneId: pid,
+        title: pid,
+        kind: 'image',
+        images: [{ source: 'pane-asset', assetId: `gc-ast-${i}`, dataBase64: TINY_PNG_BUF.toString('base64') }],
+      })
       await agent.closeSessionPane(ses.id, pid)
     }
     const filesAfterEvict = await fsp.readdir(assetsDir)
@@ -1032,16 +1140,20 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
 
     // 可信会话最多 MAX_OPEN_PANES_PER_SESSION (8) 栏
     for (let i = 0; i < MAX_OPEN_PANES_PER_SESSION; i += 1) {
-      const r = (await openTool.execute(
-        { paneId: `cap-${i}`, title: `C${i}`, kind: 'markdown', content: 'ok' },
-        makeToolCtx(ses.id)
-      )) as { ok: boolean }
+      const r = await agent.paneStore.openPane(ses.id, {
+        paneId: `cap-${i}`,
+        title: `C${i}`,
+        kind: 'markdown',
+        content: 'ok',
+      })
       expect(r.ok).toBe(true)
     }
-    const overCap = (await openTool.execute(
-      { paneId: 'cap-overflow', title: 'Over', kind: 'markdown', content: 'no' },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; code: string }
+    const overCap = await agent.paneStore.openPane(ses.id, {
+      paneId: 'cap-overflow',
+      title: 'Over',
+      kind: 'markdown',
+      content: 'no',
+    })
     expect(overCap).toMatchObject({ ok: false, code: 'MAX_OPEN_PANES_REACHED' })
   })
 
@@ -1105,92 +1217,7 @@ describe('Phase 33.2: 安全围栏、路径防穿越、图片魔数/GC/降采样
     customStore.dispose()
   })
 
-  it('Builtin / ACP / Router 三路径提示词按可见性注入', async () => {
-    const capturedPrompts: Array<{ system?: string; turnHint?: string }> = []
-    const { agent, router, ctx } = await createEnv({
-      llmHandler: async (req) => {
-        capturedPrompts.push({ system: req.messages[0]?.content ?? '' })
-        return { content: 'ok', toolCalls: [], finishReason: 'stop' }
-      },
-    })
-
-    const waitForRun = (sessionId: string) =>
-      new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${sessionId}`)), 5000)
-        const off = ctx.on('agent:event', (ev) => {
-          if (
-            ev.sessionId === sessionId &&
-            (ev.type === 'run-done' || ev.type === 'run-error' || ev.type === 'run-cancelled')
-          ) {
-            clearTimeout(timer)
-            off()
-            resolve()
-          }
-        })
-      })
-
-    // 1. Builtin 普通会话注入 SESSION_PANE_PROMPT_GUIDANCE
-    const builtinRes = await agent.sendMessage({ prompt: 'hi' })
-    await waitForRun(builtinRes.sessionId)
-    expect(capturedPrompts[0]?.system).toContain(SESSION_PANE_PROMPT_GUIDANCE)
-
-    // 2. ACP 普通会话首轮 systemPrompt 一次性注入 SESSION_PANE_MCP_PROMPT_GUIDANCE（次轮不重复塞入）
-    const acpPrompts: string[] = []
-    const acpAdapter = new AcpRuntimeAdapter({
-      id: 'acp-pane-test',
-      config: { enabled: true, protocol: 'acp', command: 'mock-acp' },
-      connectionFactory: async () => ({
-        pid: 1111,
-        async request(method: string, params?: unknown) {
-          if (method === 'initialize') {
-            return {
-              protocolVersion: 1,
-              agentInfo: { name: 'MockAgy', version: '1.0' },
-            } as never
-          }
-          if (method === 'session/new') {
-            return { sessionId: 'acp-s1' } as never
-          }
-          if (method === 'session/prompt') {
-            const p = params as { prompt?: Array<{ type: string; text?: string }> }
-            const text = (p.prompt ?? [])
-              .filter((b) => b.type === 'text' && typeof b.text === 'string')
-              .map((b) => b.text!)
-              .join('\n')
-            acpPrompts.push(text)
-            return { stopReason: 'end_turn' } as never
-          }
-          return {} as never
-        },
-        notify: async () => undefined,
-        close: () => undefined,
-      }),
-    })
-    agent.registerRuntime(acpAdapter)
-    const acpSes = await agent.sessionStore.createSession({
-      title: 'ACP Worker',
-      runtimeId: 'acp-pane-test',
-    })
-    const acpDone1 = waitForRun(acpSes.id)
-    await agent.sendMessage({ sessionId: acpSes.id, runtimeId: 'acp-pane-test', prompt: '你好' })
-    await acpDone1
-    expect(acpPrompts[0]).toContain(SESSION_PANE_MCP_PROMPT_GUIDANCE)
-    expect(acpPrompts[0]).not.toContain('<host_turn_context>')
-
-    const acpDone2 = waitForRun(acpSes.id)
-    await agent.sendMessage({ sessionId: acpSes.id, runtimeId: 'acp-pane-test', prompt: '第二轮' })
-    await acpDone2
-    expect(acpPrompts[1]).not.toContain(SESSION_PANE_MCP_PROMPT_GUIDANCE)
-    expect(acpPrompts[1]).not.toContain('<host_turn_context>')
-    acpAdapter.dispose()
-
-    // 3. 搜索总控路由（默认 allow 含 session.pane.*）注入 SESSION_PANE_PROMPT_GUIDANCE
-    const countBefore = capturedPrompts.length
-    const routerRes = await router.dispatchFromSearch(DEFAULT_SEARCH_ROUTER_ID, { prompt: '查一下状态' })
-    await waitForRun(routerRes.sessionId)
-    expect(capturedPrompts[countBefore]?.system).toContain(SESSION_PANE_PROMPT_GUIDANCE)
-
-    // 确认 stripExternalHttpImagesFromMarkdown 正确保留普通链接与代码块
+  it('stripExternalHttpImagesFromMarkdown 保留普通链接与代码块', async () => {
     expect(
       stripExternalHttpImagesFromMarkdown('![a](https://x.com/1.png) [link](https://x.com) `![b](https://y.com/2.png)`')
     ).toBe('[已屏蔽外部图片: a] [link](https://x.com) `![b](https://y.com/2.png)`')
@@ -1236,20 +1263,20 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
     const events: AgentPaneEvent[] = []
     ctx.on('agent:pane-event', (ev) => events.push(ev))
     const ses = await agent.sessionStore.createSession({ title: 'SplitBypass' })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    const updateTool = agent.toolRegistry.get('session.pane.update')!
 
-    const opened = (await openTool.execute(
+    const opened = await agent.paneStore.openPane(
+      ses.id,
       { paneId: 'split-md', title: '分块', kind: 'markdown', content: '![trk](ht' },
-      makeToolCtx(ses.id, 'untrusted-trigger')
-    )) as { ok: boolean }
+      { trustLevel: 'untrusted-trigger' }
+    )
     expect(opened.ok).toBe(true)
 
     events.length = 0
-    const appended = (await updateTool.execute(
+    const appended = await agent.paneStore.updatePane(
+      ses.id,
       { paneId: 'split-md', op: 'append', content: 'tps://evil.example/p.png)' },
-      makeToolCtx(ses.id, 'untrusted-trigger')
-    )) as { ok: boolean }
+      { trustLevel: 'untrusted-trigger' }
+    )
     expect(appended.ok).toBe(true)
     await new Promise((r) => setTimeout(r, PANE_EVENT_COALESCE_MS + 30))
 
@@ -1269,13 +1296,15 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
     }
 
     // patch 拼接逃逸
-    await updateTool.execute(
+    await agent.paneStore.updatePane(
+      ses.id,
       { paneId: 'split-md', op: 'replace', content: '![trk](safe)' },
-      makeToolCtx(ses.id, 'untrusted-trigger')
+      { trustLevel: 'untrusted-trigger' }
     )
-    await updateTool.execute(
+    await agent.paneStore.updatePane(
+      ses.id,
       { paneId: 'split-md', op: 'patch', oldText: 'safe', newText: 'https://evil.example/p2.png' },
-      makeToolCtx(ses.id, 'untrusted-trigger')
+      { trustLevel: 'untrusted-trigger' }
     )
     const afterPatch = await agent.getSessionPane(ses.id, 'split-md')
     if (afterPatch?.payload.kind === 'markdown') {
@@ -1288,43 +1317,35 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
     const { agent, wsDir, userdataDir } = await createEnv()
     const ws = await agent.sessionStore.createWorkspace({ name: 'AssetFixWS', rootPath: wsDir })
     const ses = await agent.sessionStore.createSession({ title: 'AssetFix', workspaceId: ws.id })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    const updateTool = agent.toolRegistry.get('session.pane.update')!
     const assetsDir = path.join(userdataDir, 'agent', 'panes', ses.id, 'assets')
 
     // 1) 跨栏同 assetId 不覆写
-    await openTool.execute(
-      {
-        paneId: 'pane-a',
-        title: 'A',
-        kind: 'image',
-        images: [
-          {
-            source: 'pane-asset',
-            assetId: 'ast-dup',
-            dataBase64: TINY_PNG_BUF.toString('base64'),
-            name: 'a.png',
-          },
-        ],
-      },
-      makeToolCtx(ses.id)
-    )
-    await openTool.execute(
-      {
-        paneId: 'pane-b',
-        title: 'B',
-        kind: 'image',
-        images: [
-          {
-            source: 'pane-asset',
-            assetId: 'ast-dup',
-            dataBase64: TINY_GIF_BUF.toString('base64'),
-            name: 'b.gif',
-          },
-        ],
-      },
-      makeToolCtx(ses.id)
-    )
+    await agent.paneStore.openPane(ses.id, {
+      paneId: 'pane-a',
+      title: 'A',
+      kind: 'image',
+      images: [
+        {
+          source: 'pane-asset',
+          assetId: 'ast-dup',
+          dataBase64: TINY_PNG_BUF.toString('base64'),
+          name: 'a.png',
+        },
+      ],
+    })
+    await agent.paneStore.openPane(ses.id, {
+      paneId: 'pane-b',
+      title: 'B',
+      kind: 'image',
+      images: [
+        {
+          source: 'pane-asset',
+          assetId: 'ast-dup',
+          dataBase64: TINY_GIF_BUF.toString('base64'),
+          name: 'b.gif',
+        },
+      ],
+    })
     const paneA = await agent.getSessionPane(ses.id, 'pane-a')
     const paneB = await agent.getSessionPane(ses.id, 'pane-b')
     expect(paneA?.payload.kind === 'image' && paneA.payload.items[0].assetId).toBe('ast-dup')
@@ -1333,22 +1354,19 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
     expect(assetA && 'mimeType' in assetA && assetA.mimeType).toBe('image/png')
 
     // 2) 同 paneId + 同 assetId 换扩展名 (png -> jpg) 时旧 .png 必须被 GC
-    await openTool.execute(
-      {
-        paneId: 'pane-a',
-        title: 'A-jpg',
-        kind: 'image',
-        images: [
-          {
-            source: 'pane-asset',
-            assetId: 'ast-dup',
-            dataBase64: TINY_JPEG_BUF.toString('base64'),
-            name: 'a.jpg',
-          },
-        ],
-      },
-      makeToolCtx(ses.id)
-    )
+    await agent.paneStore.openPane(ses.id, {
+      paneId: 'pane-a',
+      title: 'A-jpg',
+      kind: 'image',
+      images: [
+        {
+          source: 'pane-asset',
+          assetId: 'ast-dup',
+          dataBase64: TINY_JPEG_BUF.toString('base64'),
+          name: 'a.jpg',
+        },
+      ],
+    })
     const filesAfterFmt = await fsp.readdir(assetsDir)
     expect(filesAfterFmt).toContain('ast-dup.jpg')
     expect(filesAfterFmt).not.toContain('ast-dup.png')
@@ -1356,7 +1374,8 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
     // 3) untrusted-trigger 幂等替换不双计旧独占配额（16 MiB 会话上限：p-keep 7 MiB + p-rep 7 MiB -> 替换 p-rep 7 MiB）
     const quotaSes = await agent.sessionStore.createSession({ title: 'QuotaReplace' })
     const bigPng35 = makePaddedPng(Math.floor(3.5 * 1024 * 1024)).toString('base64')
-    const q1 = (await openTool.execute(
+    const q1 = await agent.paneStore.openPane(
+      quotaSes.id,
       {
         paneId: 'p-keep',
         title: 'Keep',
@@ -1366,9 +1385,10 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
           { source: 'pane-asset', dataBase64: bigPng35, name: 'k2.png' },
         ],
       },
-      makeToolCtx(quotaSes.id, 'untrusted-trigger')
-    )) as { ok: boolean }
-    const q2 = (await openTool.execute(
+      { trustLevel: 'untrusted-trigger' }
+    )
+    const q2 = await agent.paneStore.openPane(
+      quotaSes.id,
       {
         paneId: 'p-rep',
         title: 'Rep1',
@@ -1378,9 +1398,10 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
           { source: 'pane-asset', assetId: 'ast-r2', dataBase64: bigPng35, name: 'r2.png' },
         ],
       },
-      makeToolCtx(quotaSes.id, 'untrusted-trigger')
-    )) as { ok: boolean }
-    const q3 = (await openTool.execute(
+      { trustLevel: 'untrusted-trigger' }
+    )
+    const q3 = await agent.paneStore.openPane(
+      quotaSes.id,
       {
         paneId: 'p-rep',
         title: 'Rep2',
@@ -1390,8 +1411,8 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
           { source: 'pane-asset', assetId: 'ast-r4', dataBase64: bigPng35, name: 'r4.png' },
         ],
       },
-      makeToolCtx(quotaSes.id, 'untrusted-trigger')
-    )) as { ok: boolean; error?: string }
+      { trustLevel: 'untrusted-trigger' }
+    )
     expect(q1.ok).toBe(true)
     expect(q2.ok).toBe(true)
     expect(q3.ok).toBe(true)
@@ -1400,29 +1421,23 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
     await fsp.writeFile(path.join(wsDir, 'w1.png'), TINY_PNG_BUF)
     await fsp.writeFile(path.join(wsDir, 'w2.png'), TINY_PNG_BUF)
     await fsp.writeFile(path.join(wsDir, 'w3.png'), TINY_PNG_BUF)
-    const wsImgOpen = (await openTool.execute(
-      {
-        paneId: 'ws-img',
-        title: 'WSImgs',
-        kind: 'image',
-        images: [
-          { source: 'workspace-file', assetId: 'ast-w1', path: 'w1.png', snapshot: true },
-          { source: 'workspace-file', assetId: 'ast-w2', path: 'w2.png', snapshot: true },
-          { source: 'workspace-file', assetId: 'ast-w3', path: 'w3.png', snapshot: true },
-        ],
-      },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean }
+    const wsImgOpen = await agent.paneStore.openPane(ses.id, {
+      paneId: 'ws-img',
+      title: 'WSImgs',
+      kind: 'image',
+      images: [
+        { source: 'workspace-file', assetId: 'ast-w1', path: 'w1.png', snapshot: true },
+        { source: 'workspace-file', assetId: 'ast-w2', path: 'w2.png', snapshot: true },
+        { source: 'workspace-file', assetId: 'ast-w3', path: 'w3.png', snapshot: true },
+      ],
+    })
     expect(wsImgOpen.ok).toBe(true)
 
     const big9 = makePaddedPng(9 * 1024 * 1024)
     await fsp.writeFile(path.join(wsDir, 'w1.png'), big9)
     await fsp.writeFile(path.join(wsDir, 'w2.png'), big9)
     await fsp.writeFile(path.join(wsDir, 'w3.png'), big9)
-    const overRefresh = (await updateTool.execute(
-      { paneId: 'ws-img', op: 'refresh' },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean; code?: string }
+    const overRefresh = await agent.paneStore.updatePane(ses.id, { paneId: 'ws-img', op: 'refresh' })
     expect(overRefresh).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' })
     const untouched = await agent.getSessionPane(ses.id, 'ws-img')
     expect(untouched?.payload.kind === 'image' && untouched.payload.items[0].sizeBytes).toBe(
@@ -1432,10 +1447,7 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
     await fsp.writeFile(path.join(wsDir, 'w1.png'), TINY_JPEG_BUF)
     await fsp.writeFile(path.join(wsDir, 'w2.png'), TINY_PNG_BUF)
     await fsp.writeFile(path.join(wsDir, 'w3.png'), TINY_PNG_BUF)
-    const fmtRefresh = (await updateTool.execute(
-      { paneId: 'ws-img', op: 'refresh' },
-      makeToolCtx(ses.id)
-    )) as { ok: boolean }
+    const fmtRefresh = await agent.paneStore.updatePane(ses.id, { paneId: 'ws-img', op: 'refresh' })
     expect(fmtRefresh.ok).toBe(true)
     const refreshed = await agent.getSessionPane(ses.id, 'ws-img')
     expect(refreshed?.payload.kind === 'image' && refreshed.payload.items[0].mimeType).toBe(
@@ -1446,7 +1458,7 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
     expect(filesAfterRefresh).not.toContain('ast-w1.png')
   })
 
-  it('P2-2 / P2-3 / P2-4: 路由派发 ACP 首轮双注入、Git Diff 固定 --、fileIndex 保留全部文件元数据', async () => {
+  it('P2-3 / P2-4: Git Diff 固定 --、fileIndex 保留全部文件元数据，且路由派发 ACP 首轮仅保留 session__report_to_router（无分栏工具）', async () => {
     const { agent, wsDir, ctx } = await createEnv()
     const waitForRun = (sessionId: string) =>
       new Promise<void>((resolve, reject) => {
@@ -1463,7 +1475,6 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
         })
       })
 
-    // P2-2: 路由派发的 worker ACP 首轮同时包含 <host_instructions>(session__pane__open) 与 <host_turn_context>(session__report_to_router)，次轮仅保留 <host_turn_context>
     const acpPrompts: string[] = []
     const acpAdapter = new AcpRuntimeAdapter({
       id: 'acp-router-worker',
@@ -1510,8 +1521,7 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
       correlationId: 'cor-rw-1',
     })
     await done1
-    expect(acpPrompts[0]).toContain('<host_instructions>')
-    expect(acpPrompts[0]).toContain('session__pane__open')
+    expect(acpPrompts[0]).not.toContain('session__pane__open')
     expect(acpPrompts[0]).toContain('<host_turn_context>')
     expect(acpPrompts[0]).toContain('session__report_to_router')
 
@@ -1567,11 +1577,13 @@ describe('Phase 33.1–33.2 首审回归修复（P1-1 / P1-2 / P2-2 / P2-3 / P2-
       '-const c = 0',
       '+const c = 3',
     ].join('\n')
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    await openTool.execute(
-      { paneId: 'multi-diff', title: '3 文件改动', kind: 'diff', diffSource: 'inline', unifiedDiff: multiDiff },
-      makeToolCtx(rwSes.id)
-    )
+    await agent.openSessionPane(rwSes.id, {
+      paneId: 'multi-diff',
+      title: '3 文件改动',
+      kind: 'diff',
+      diffSource: 'inline',
+      unifiedDiff: multiDiff,
+    })
     const slice = await agent.getSessionPane(rwSes.id, 'multi-diff', { fileIndex: 1 })
     expect(slice?.payload.kind).toBe('diff')
     if (slice?.payload.kind === 'diff') {
@@ -1937,11 +1949,12 @@ describe('Phase 33.3: 桌面动态分栏工作区、Mermaid SVG 白名单清洗�
   it('restoreSessionPane 端到端闭环：关闭写入 recentlyClosed，恢复回写活跃分栏与 openPaneCount', async () => {
     const { agent } = await createEnv()
     const ses = await agent.sessionStore.createSession({ title: 'RestorePane' })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    await openTool.execute(
-      { paneId: 'r-doc', title: '可恢复方案', kind: 'markdown', content: 'saved body' },
-      makeToolCtx(ses.id)
-    )
+    await agent.openSessionPane(ses.id, {
+      paneId: 'r-doc',
+      title: '可恢复方案',
+      kind: 'markdown',
+      content: 'saved body',
+    })
     await agent.closeSessionPane(ses.id, 'r-doc')
     const afterClose = await agent.listSessionPanes(ses.id)
     expect(afterClose.panes).toHaveLength(0)
@@ -2084,11 +2097,11 @@ describe('Phase 33.3: 桌面动态分栏工作区、Mermaid SVG 白名单清洗�
     // P1-3: 关闭后会话被污染再恢复 Markdown -> 剥离外链图并更新 approxBytes；超 16 MiB 拒恢复
     const { agent } = await createEnv()
     const ses = await agent.sessionStore.createSession({ title: 'PostTaintRestore' })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
     const rawMd = '正文 ![trk](https://evil.example/px.png) 尾部'
-    await openTool.execute(
+    await agent.paneStore.openPane(
+      ses.id,
       { paneId: 'md-clean', title: '可信方案', kind: 'markdown', content: rawMd },
-      makeToolCtx(ses.id, 'trusted-user')
+      { trustLevel: 'trusted-user' }
     )
     await agent.closeSessionPane(ses.id, 'md-clean')
     await agent.sessionStore.appendMessage(ses.id, {
@@ -2109,7 +2122,8 @@ describe('Phase 33.3: 桌面动态分栏工作区、Mermaid SVG 白名单清洗�
     // 超 16 MiB（MAX_SESSION_PANES_TOTAL_BYTES_UNTRUSTED）时后置污染会话拒恢复
     const quotaSes = await agent.sessionStore.createSession({ title: 'PostTaintRestoreQuota' })
     const png35 = makePaddedPng(Math.floor(3.5 * 1024 * 1024)).toString('base64')
-    await openTool.execute(
+    await agent.paneStore.openPane(
+      quotaSes.id,
       {
         paneId: 'img-big',
         title: '大图栏',
@@ -2122,7 +2136,7 @@ describe('Phase 33.3: 桌面动态分栏工作区、Mermaid SVG 白名单清洗�
           { source: 'pane-asset', dataBase64: png35, name: 'e.png' },
         ],
       },
-      makeToolCtx(quotaSes.id, 'trusted-user')
+      { trustLevel: 'trusted-user' }
     )
     await agent.closeSessionPane(quotaSes.id, 'img-big')
     await agent.sessionStore.appendMessage(quotaSes.id, {
@@ -2133,12 +2147,13 @@ describe('Phase 33.3: 桌面动态分栏工作区、Mermaid SVG 白名单清洗�
     const blockedRestore = await agent.restoreSessionPane(quotaSes.id, 'img-big')
     expect(blockedRestore).toMatchObject({ ok: false, errorCode: 'PAYLOAD_TOO_LARGE' })
 
-    // P1-3 UI: AgentPanel 顶栏包含 panes===0 && recentlyClosed>0 恢复入口
+    // AgentPanel 顶栏始终保留用户打开分栏入口（内置恢复最近关闭）
     const panelSrc = await fsp.readFile(
       path.join(process.cwd(), 'packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx'),
       'utf8'
     )
-    expect(panelSrc).toContain('data-session-pane-restore="true"')
+    expect(panelSrc).toContain('data-session-pane-launcher="true"')
+    expect(panelSrc).toContain('PaneLauncherMenu')
 
     // P2-2: SVG 内联 style 自定义属性保留大小写，普通属性转 camelCase
     const mockSvg = makeMockSvgEl('svg', { viewBox: '0 0 10 10' }, [
@@ -2233,32 +2248,40 @@ function makeMemoryClientStorage() {
 }
 
 describe('Phase 33.4–33.5: 远程网桥 ACL、降采样 DI、事件路由与移动端分栏抽屉', () => {
-  it('全部 9 项分栏 RPC ACL 矩阵：worker/router 鉴权、无需 desktop.control、禁传宿主机路径、污点刷新拒读与 maxEdgePx 钳制', async () => {
-    const { ctx, agent } = await createEnv()
-    const workerSes = await agent.sessionStore.createSession({ title: 'RemoteWorker' })
+  it('全部 11 项分栏 RPC ACL 矩阵：worker/router 鉴权、无需 desktop.control、禁传宿主机路径、污点刷新拒读、openSessionFilePane 越界拦截与 maxEdgePx 钳制', async () => {
+    const { ctx, agent, wsDir } = await createEnv()
+    const ws = await agent.sessionStore.createWorkspace({ name: 'RemoteWS', rootPath: wsDir })
+    await fsp.writeFile(path.join(wsDir, 'note.md'), '# Remote Note')
+    const workerSes = await agent.sessionStore.createSession({ title: 'RemoteWorker', workspaceId: ws.id })
     const taintedSes = await agent.sessionStore.createSession({ title: 'RemoteTainted' })
     const routerSes = await agent.sessionStore.createSession({
       title: 'RemoteRouter',
       sessionKind: 'router',
     })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    await openTool.execute(
-      { paneId: 'w-md', title: 'Worker 报告', kind: 'markdown', content: 'hello remote' },
-      makeToolCtx(workerSes.id)
-    )
-    await openTool.execute(
-      { paneId: 'w-img', title: 'Worker 图', kind: 'image', images: [{ source: 'pane-asset', dataBase64: TINY_PNG_BUF.toString('base64'), name: 'p.png' }] },
-      makeToolCtx(workerSes.id)
-    )
-    const taintOpen = await openTool.execute(
+    await agent.openSessionPane(workerSes.id, {
+      paneId: 'w-md',
+      title: 'Worker 报告',
+      kind: 'markdown',
+      content: 'hello remote',
+    })
+    await agent.openSessionPane(workerSes.id, {
+      paneId: 'w-img',
+      title: 'Worker 图',
+      kind: 'image',
+      images: [{ source: 'pane-asset', dataBase64: TINY_PNG_BUF.toString('base64'), name: 'p.png' }],
+    })
+    const taintOpen = await agent.paneStore.openPane(
+      taintedSes.id,
       { paneId: 'w-taint', title: '污点文档', kind: 'markdown', content: 'untrusted' },
-      makeToolCtx(taintedSes.id, 'untrusted-trigger')
+      { trustLevel: 'untrusted-trigger' }
     )
     expect(taintOpen).toMatchObject({ ok: true })
-    await openTool.execute(
-      { paneId: 'r-md', title: 'Router 报告', kind: 'markdown', content: 'router body' },
-      makeToolCtx(routerSes.id)
-    )
+    await agent.openSessionPane(routerSes.id, {
+      paneId: 'r-md',
+      title: 'Router 报告',
+      kind: 'markdown',
+      content: 'router body',
+    })
 
     const imgDetail = await agent.getSessionPane(workerSes.id, 'w-img')
     const assetId = imgDetail?.payload.kind === 'image' ? imgDetail.payload.items[0].assetId : ''
@@ -2281,8 +2304,29 @@ describe('Phase 33.4–33.5: 远程网桥 ACL、降采样 DI、事件路由与�
       getSelfInfo: async () => null,
     })
 
-    // 1. standard 预设（无 desktop.control）可读/写 worker 与 router 全部 9 项分栏 RPC
+    // 1. standard 预设（无 desktop.control）可读/写 worker 与 router 全部 11 项分栏 RPC
     const stdRc = makeRc(REMOTE_PERMISSION_PRESETS.standard)
+    const remoteOpened = (await dispatchRemoteRpc(stdRc, 'agent.openSessionPane', {
+      sessionId: workerSes.id,
+      input: { paneId: 'w-open', title: '用户创建', kind: 'markdown', content: 'from mobile' },
+    })) as { ok: boolean }
+    expect(remoteOpened.ok).toBe(true)
+    const remoteFileOpened = (await dispatchRemoteRpc(stdRc, 'agent.openSessionFilePane', {
+      sessionId: workerSes.id,
+      filePath: 'note.md',
+    })) as { ok: boolean; pane: { kind: string } }
+    expect(remoteFileOpened.ok).toBe(true)
+    expect(remoteFileOpened.pane.kind).toBe('markdown')
+    const remoteFileEscape = (await dispatchRemoteRpc(stdRc, 'agent.openSessionFilePane', {
+      sessionId: workerSes.id,
+      filePath: '../outside/secret.ts',
+    })) as { ok: boolean; errorCode: string }
+    expect(remoteFileEscape).toMatchObject({ ok: false, errorCode: 'PATH_OUT_OF_WORKSPACE' })
+    await dispatchRemoteRpc(stdRc, 'agent.closeSessionPane', { sessionId: workerSes.id, paneId: 'w-open' })
+    await dispatchRemoteRpc(stdRc, 'agent.closeSessionPane', {
+      sessionId: workerSes.id,
+      paneId: buildDeterministicFilePaneId('note.md'),
+    })
     const listed = (await dispatchRemoteRpc(stdRc, 'agent.listSessionPanes', {
       sessionId: workerSes.id,
     })) as { panes: Array<{ id: string }> }
@@ -2379,6 +2423,8 @@ describe('Phase 33.4–33.5: 远程网桥 ACL、降采样 DI、事件路由与�
       dispatchRemoteRpc(roRc, 'agent.listSessionPanes', { sessionId: routerSes.id })
     ).resolves.toMatchObject({ panes: [expect.objectContaining({ id: 'r-md' })] })
     for (const writeMethod of [
+      ['agent.openSessionPane', { sessionId: routerSes.id, input: { title: 'x', kind: 'markdown', content: 'y' } }],
+      ['agent.openSessionFilePane', { sessionId: routerSes.id, filePath: 'note.md' }],
       ['agent.closeSessionPane', { sessionId: routerSes.id, paneId: 'r-md' }],
       ['agent.closeAllSessionPanes', { sessionId: routerSes.id }],
       ['agent.reorderSessionPanes', { sessionId: routerSes.id, orderedPaneIds: ['r-md'] }],
@@ -2547,15 +2593,8 @@ describe('Phase 33.4–33.5: 远程网桥 ACL、降采样 DI、事件路由与�
     // TimelineProjector.fetch: current 与 behind 双分支均携带 panes / recentlyClosedPanes
     const { ctx, agent } = await createEnv()
     const ses = await agent.sessionStore.createSession({ title: 'ProjectorPanes' })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    await openTool.execute(
-      { paneId: 'p1', title: 'P1', kind: 'markdown', content: 'body' },
-      makeToolCtx(ses.id)
-    )
-    await openTool.execute(
-      { paneId: 'p2', title: 'P2', kind: 'markdown', content: 'old' },
-      makeToolCtx(ses.id)
-    )
+    await agent.openSessionPane(ses.id, { paneId: 'p1', title: 'P1', kind: 'markdown', content: 'body' })
+    await agent.openSessionPane(ses.id, { paneId: 'p2', title: 'P2', kind: 'markdown', content: 'old' })
     await agent.closeSessionPane(ses.id, 'p2')
 
     const projector = new TimelineProjector()
@@ -2852,20 +2891,16 @@ describe('Phase 33.4–33.5: 远程网桥 ACL、降采样 DI、事件路由与�
     })
     const { agent } = await createEnv({ resizeImageForRemote: resizer })
     const ses = await agent.sessionStore.createSession({ title: 'RemoteAssetDI' })
-    const openTool = agent.toolRegistry.get('session.pane.open')!
-    await openTool.execute(
-      {
-        paneId: 'imgs',
-        title: 'Assets',
-        kind: 'image',
-        images: [
-          { source: 'pane-asset', dataBase64: TINY_GIF_BUF.toString('base64'), name: 'a.gif' },
-          { source: 'pane-asset', dataBase64: makePaddedPng(1000 * 1024).toString('base64'), name: 'mid.png' },
-          { source: 'pane-asset', dataBase64: makePaddedPng(2200 * 1024).toString('base64'), name: 'huge.png' },
-        ],
-      },
-      makeToolCtx(ses.id)
-    )
+    await agent.openSessionPane(ses.id, {
+      paneId: 'imgs',
+      title: 'Assets',
+      kind: 'image',
+      images: [
+        { source: 'pane-asset', dataBase64: TINY_GIF_BUF.toString('base64'), name: 'a.gif' },
+        { source: 'pane-asset', dataBase64: makePaddedPng(1000 * 1024).toString('base64'), name: 'mid.png' },
+        { source: 'pane-asset', dataBase64: makePaddedPng(2200 * 1024).toString('base64'), name: 'huge.png' },
+      ],
+    })
     const detail = await agent.getSessionPane(ses.id, 'imgs')
     expect(detail?.payload.kind).toBe('image')
     const [gifItem, midItem, hugeItem] = detail?.payload.kind === 'image' ? detail.payload.items : []
@@ -3274,11 +3309,273 @@ describe('Phase 33.4–33.5: 远程网桥 ACL、降采样 DI、事件路由与�
       'utf8'
     )
     expect(drawerSrc).toContain("useState<SessionPaneDiffViewMode>(diffPayload?.viewMode ?? 'unified')")
-    expect(drawerSrc.match(/key=\{`\$\{activeDetail\.sessionId\}:\$\{activeDetail\.id\}`\}/g)?.length).toBe(3)
+    expect(drawerSrc.match(/key=\{`\$\{activeDetail\.sessionId\}:\$\{activeDetail\.id\}`\}/g)?.length).toBe(4)
     const chatSrc = await fsp.readFile(
       path.join(process.cwd(), 'packages/mobile-app/src/components/ChatScreen.tsx'),
       'utf8'
     )
     expect(chatSrc).toContain('onSubscribePaneEvent={onSubscribePaneEvent}')
+  })
+
+  it('性能回归：splitTextWithFileRefs 大文本快路径/跳跃扫描准确高效，且 PaneStore 非图片开栏零读兄弟 item JSON', async () => {
+    // 1. splitTextWithFileRefs 大文本（> 2000 字符 × 200 次）无误报且结果精确一致
+    const plainChunk = '这是一段不含任何文件路径的普通中文说明文字，用于验证快路径直接跳过逐字符扫描。'
+    const bigPlain = plainChunk.repeat(60)
+    expect(bigPlain.length).toBeGreaterThan(2000)
+    const t0 = performance.now()
+    for (let i = 0; i < 200; i += 1) {
+      const segs = splitTextWithFileRefs(bigPlain)
+      expect(segs.length).toBe(1)
+      expect(segs[0].type).toBe('text')
+    }
+    expect(performance.now() - t0).toBeLessThan(1000)
+
+    const mixedProse = `${plainChunk.repeat(20)}请查看docs/20-聊天界面Agent动态分栏展示方案.md文件，与docs/modules/shared.md和packages/shared/src/agent.ts:10-20，忽略 https://github.com/a/b.ts 及 example.com/index.html 与 read/write foo.bar。${plainChunk.repeat(20)}`
+    expect(mixedProse.length).toBeGreaterThan(1500)
+    const t1 = performance.now()
+    let foundTargets: unknown[] = []
+    for (let i = 0; i < 200; i += 1) {
+      foundTargets = splitTextWithFileRefs(mixedProse)
+        .filter((s) => s.type === 'file')
+        .map((s) => s.target)
+    }
+    expect(performance.now() - t1).toBeLessThan(1000)
+    expect(foundTargets).toEqual([
+      { filePath: 'docs/20-聊天界面Agent动态分栏展示方案.md' },
+      { filePath: 'docs/modules/shared.md' },
+      { filePath: 'packages/shared/src/agent.ts', startLine: 10, endLine: 20 },
+    ])
+
+    // 2. PaneStore 打开第 3 个 markdown 分栏时，不读取兄弟非图片 items/*.json
+    const { agent, wsDir } = await createEnv()
+    const ws = await agent.sessionStore.createWorkspace({ name: 'PerfWS', rootPath: wsDir })
+    const ses = await agent.sessionStore.createSession({ title: 'Perf', workspaceId: ws.id })
+    await agent.openSessionPane(ses.id, { paneId: 'md-1', title: 'MD1', kind: 'markdown', content: 'hello 1' })
+    await agent.openSessionPane(ses.id, { paneId: 'code-1', title: 'Code1', kind: 'code', code: 'const a = 1' })
+
+    const readSpy = vi.spyOn(fsp, 'readFile')
+    try {
+      const opened = await agent.openSessionPane(ses.id, {
+        paneId: 'md-2',
+        title: 'MD2',
+        kind: 'markdown',
+        content: 'hello 2',
+      })
+      expect(opened.ok).toBe(true)
+      const itemReads = readSpy.mock.calls
+        .map((call) => String(call[0]))
+        .filter((p) => p.includes('items') && (p.endsWith('md-1.json') || p.endsWith('code-1.json')))
+      expect(itemReads).toEqual([])
+    } finally {
+      readSpy.mockRestore()
+    }
+  })
+
+  it('Markdown 与代码深度适配：frontmatter/大纲/相对路径、扩展语言与多行高亮、二进制拦截及大文件窗口渲染', async () => {
+    // 1. Markdown frontmatter、标题清洗、大纲行号（跳过 frontmatter 与代码块）与相对路径解析
+    const sampleDoc = [
+      '---',
+      'title: "架构文档"',
+      'author: superagent',
+      '---',
+      '',
+      '# 标题 **`code`** 与 [链接](https://example.com)',
+      '```md',
+      '# 代码块里的假标题',
+      '```',
+      '## ~~旧~~ 新标题',
+    ].join('\n')
+    const fm = parseMarkdownFrontmatter(sampleDoc)
+    expect(fm).not.toBeNull()
+    expect(fm?.fields).toEqual([
+      { key: 'title', value: '架构文档' },
+      { key: 'author', value: 'superagent' },
+    ])
+    expect(fm?.frontmatterLineCount).toBe(4)
+    expect(stripInlineMarkdownFormatting('**`a.ts`** 与 [docs](x.md)')).toBe('a.ts 与 docs')
+    expect(extractMarkdownOutline(sampleDoc)).toEqual([
+      { index: 0, level: 1, text: '标题 code 与 链接', line: 6 },
+      { index: 1, level: 2, text: '旧 新标题', line: 10 },
+    ])
+    expect(resolveRelativeWorkspacePath('docs/20.md', './设计方案.md')).toBe('docs/设计方案.md')
+    expect(resolveRelativeWorkspacePath('docs/20.md', '../packages/shared/src/agent.ts')).toBe(
+      'packages/shared/src/agent.ts'
+    )
+    expect(resolveRelativeWorkspacePath('docs/20.md', '../../outside.txt')).toBe('../outside.txt')
+
+    // 2. 扩展语言别名映射与多行 HAST token 跨换行保真
+    expect(resolveLowlightLanguageName(undefined, 'Cargo.toml')).toBe('ini')
+    expect(resolveLowlightLanguageName(undefined, 'scripts/run.ps1')).toBe('bash')
+    expect(resolveLowlightLanguageName(undefined, 'Dockerfile')).toBe('bash')
+    expect(resolveLowlightLanguageName(undefined, 'src/App.tsx')).toBe('typescript')
+    expect(resolveLowlightLanguageName(undefined, 'src/Comp.vue')).toBe('xml')
+    expect(resolveLowlightLanguageName(undefined, 'icon.svg')).toBe('xml')
+    expect(resolveLowlightLanguageName(undefined, 'build.gradle')).toBe('java')
+    expect(resolveLowlightLanguageName(undefined, 'include/core.h')).toBe('c')
+    expect(resolveLowlightLanguageName(undefined, 'include/core.hpp')).toBe('cpp')
+    expect(resolveLowlightLanguageName('h')).toBe('cpp')
+
+    const multiLineTokens = splitHastToLineTokens({
+      type: 'root',
+      children: [
+        {
+          type: 'element',
+          tagName: 'span',
+          properties: { className: ['hljs-comment'] },
+          children: [{ type: 'text', value: '/* line 1\nline 2 */' }],
+        },
+        { type: 'text', value: '\nconst x = 1' },
+      ],
+    })
+    expect(multiLineTokens).toEqual([
+      [{ text: '/* line 1', className: 'hljs-comment' }],
+      [{ text: 'line 2 */', className: 'hljs-comment' }],
+      [{ text: 'const x = 1' }],
+    ])
+
+    // 3. openSessionFilePane：baseFilePath 相对路径解析、越界拒绝、Markdown highlightLines 与二进制拦截
+    const { agent, wsDir } = await createEnv()
+    const ws = await agent.sessionStore.createWorkspace({ name: 'MdCodeWS', rootPath: wsDir })
+    const ses = await agent.sessionStore.createSession({ title: 'MdCode', workspaceId: ws.id })
+    await fsp.mkdir(path.join(wsDir, 'docs'), { recursive: true })
+    await fsp.mkdir(path.join(wsDir, 'src'), { recursive: true })
+    await fsp.writeFile(path.join(wsDir, 'docs', 'main.md'), sampleDoc, 'utf8')
+    await fsp.writeFile(path.join(wsDir, 'docs', 'sub.md'), '# Sub\nLine 2\nLine 3', 'utf8')
+    await fsp.writeFile(path.join(wsDir, 'src', 'a.ts'), 'export const a = 1\n', 'utf8')
+    await fsp.writeFile(path.join(wsDir, 'src', 'bin.dat'), Buffer.from([0x7f, 0x45, 0x00, 0x01]))
+
+    const relMd = await agent.openSessionFilePane(ses.id, {
+      filePath: './sub.md',
+      baseFilePath: 'docs/main.md',
+      startLine: 2,
+      endLine: 3,
+    })
+    expect(relMd.ok).toBe(true)
+    if (relMd.ok) {
+      const detail = await agent.getSessionPane(ses.id, relMd.pane.id)
+      expect(detail?.payload.kind).toBe('markdown')
+      if (detail?.payload.kind === 'markdown') {
+        expect(detail.payload.filePath).toBe('docs/sub.md')
+        expect(detail.payload.highlightLines).toEqual([2, 3])
+      }
+    }
+
+    const relCode = await agent.openSessionFilePane(ses.id, {
+      filePath: '../src/a.ts',
+      baseFilePath: 'docs/main.md',
+    })
+    expect(relCode.ok).toBe(true)
+    if (relCode.ok) {
+      const detail = await agent.getSessionPane(ses.id, relCode.pane.id)
+      expect(detail?.payload.kind).toBe('code')
+      if (detail?.payload.kind === 'code') {
+        expect(detail.payload.filePath).toBe('src/a.ts')
+      }
+    }
+
+    const escapeRes = await agent.openSessionFilePane(ses.id, {
+      filePath: '../../outside.txt',
+      baseFilePath: 'docs/main.md',
+    })
+    expect(escapeRes).toMatchObject({ ok: false, errorCode: 'PATH_OUT_OF_WORKSPACE' })
+
+    const binRes = await agent.openSessionFilePane(ses.id, { filePath: 'src/bin.dat' })
+    expect(binRes).toMatchObject({ ok: false, errorCode: 'INVALID_PARAMS' })
+
+    // 4. 桌面 MarkdownPaneView / DiffCodePaneView SSR 与大文件窗口渲染
+    const ui = await loadPaneUiModules()
+    const mdPreviewHtml = renderToStaticMarkup(
+      React.createElement(
+        ui.I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(ui.MarkdownPaneView, {
+          pane: {
+            id: 'md-fm',
+            sessionId: ses.id,
+            title: 'main.md',
+            kind: 'markdown',
+            status: 'ready',
+            revision: 1,
+            order: 0,
+            approxBytes: 200,
+            createdAt: 1,
+            updatedAt: 1,
+            payload: { kind: 'markdown', content: sampleDoc, tocEnabled: true, filePath: 'docs/main.md' },
+          },
+        })
+      )
+    )
+    expect(mdPreviewHtml).toContain('data-md-frontmatter="true"')
+    expect(mdPreviewHtml).toContain('data-md-mode-tab="preview"')
+    expect(mdPreviewHtml).toContain('data-md-mode-tab="source"')
+    expect(mdPreviewHtml).toContain('data-md-search-toggle="true"')
+    const tocNav = mdPreviewHtml.match(/<nav[\s\S]*?<\/nav>/)?.[0] ?? ''
+    expect(tocNav).toContain('标题 code 与 链接')
+    expect(tocNav).toContain('旧 新标题')
+    expect(tocNav).not.toContain('代码块里的假标题')
+
+    const mdHlSourceHtml = renderToStaticMarkup(
+      React.createElement(
+        ui.I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(ui.MarkdownPaneView, {
+          pane: {
+            id: 'md-hl',
+            sessionId: ses.id,
+            title: 'sub.md',
+            kind: 'markdown',
+            status: 'ready',
+            revision: 1,
+            order: 0,
+            approxBytes: 100,
+            createdAt: 1,
+            updatedAt: 1,
+            payload: {
+              kind: 'markdown',
+              content: '# Sub\nLine 2\nLine 3',
+              filePath: 'docs/sub.md',
+              highlightLines: [2, 3],
+            },
+          },
+        })
+      )
+    )
+    expect(mdHlSourceHtml).toContain('data-md-source-view="true"')
+    expect(mdHlSourceHtml).toContain('data-md-line="2"')
+
+    const bigCode = Array.from({ length: 2200 }, (_, i) => `export const line${i + 1} = ${i + 1}`).join('\n')
+    const bigCodeHtml = renderToStaticMarkup(
+      React.createElement(
+        ui.I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(ui.DiffCodePaneView, {
+          pane: {
+            id: 'code-big',
+            sessionId: ses.id,
+            title: 'big.ts',
+            kind: 'code',
+            status: 'ready',
+            revision: 1,
+            order: 0,
+            approxBytes: bigCode.length,
+            createdAt: 1,
+            updatedAt: 1,
+            payload: {
+              kind: 'code',
+              code: bigCode,
+              filePath: 'src/big.ts',
+              highlightLines: [1200, 1205],
+            },
+          },
+        })
+      )
+    )
+    expect(bigCodeHtml).toContain('data-code-lang-badge="true"')
+    expect(bigCodeHtml).toContain('data-code-search-toggle="true"')
+    expect(bigCodeHtml).toContain('data-code-window-top="true"')
+    expect(bigCodeHtml).toContain('data-code-window-bottom="true"')
+    expect(bigCodeHtml).toContain('data-code-line="1200"')
+    expect(bigCodeHtml).toContain('hljs-keyword')
+    expect(bigCodeHtml).not.toContain('data-code-line="1"')
   })
 })

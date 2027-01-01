@@ -32,6 +32,7 @@ import {
   type AgentToolCallDetailPayload,
   type AgentToolCallRecord,
   type AgentTurnActionsAvailability,
+  type ChatFileLinkTarget,
   type ToolCallKind,
   type Translator,
 } from '@superagent/shared'
@@ -39,7 +40,9 @@ import { useI18n } from '../i18n'
 import {
   buildConversationTurns,
   formatToolCallDisplay,
+  stabilizeConversationEntries,
   summarizeWorkBlocks,
+  type ConversationEntry,
   type ConversationTurn,
   type WorkBlocksSummary,
 } from './conversation-model'
@@ -160,6 +163,15 @@ export interface ConversationStreamProps {
   rewindingUserMessageId?: string | null
   onForkTurn?: (userMessageId: string) => void
   onRegenerateTurn?: (userMessageId: string) => void
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+  onOpenDiffInPane?: (info: {
+    title: string
+    filePath?: string
+    unifiedDiff?: string
+    before?: string
+    after?: string
+  }) => void
 }
 
 const SessionImageTile: React.FC<{
@@ -688,6 +700,14 @@ const ToolCallRow: React.FC<{
     sessionId: string,
     toolCallId: string
   ) => Promise<AgentToolCallDetailPayload | null>
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenDiffInPane?: (info: {
+    title: string
+    filePath?: string
+    unifiedDiff?: string
+    before?: string
+    after?: string
+  }) => void
 }> = ({
   call,
   sessionId,
@@ -697,6 +717,8 @@ const ToolCallRow: React.FC<{
   onToggle,
   onCopyText,
   loadToolCallDetail,
+  onOpenFile,
+  onOpenDiffInPane,
 }) => {
   const { l } = useI18n()
   const [hydratedDetail, setHydratedDetail] = useState<AgentToolCallDetailPayload | null>(null)
@@ -790,7 +812,14 @@ const ToolCallRow: React.FC<{
           <span>{l('加载工具详情…', 'Loading tool details…')}</span>
         </div>
       ) : (
-        <ToolCallDetailsView call={resolvedCall} cwd={cwd} borderless onCopyText={onCopyText} />
+        <ToolCallDetailsView
+          call={resolvedCall}
+          cwd={cwd}
+          borderless
+          onCopyText={onCopyText}
+          onOpenFile={onOpenFile}
+          onOpenDiffInPane={onOpenDiffInPane}
+        />
       )}
     </ExpandableBadge>
   )
@@ -804,7 +833,8 @@ const ThoughtRow: React.FC<{
   expanded: boolean
   onToggle: ToggleItemFn
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ itemId, text, active = false, standalone, expanded, onToggle, onCopyText }) => {
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+}> = ({ itemId, text, active = false, standalone, expanded, onToggle, onCopyText, onOpenFile }) => {
   const { l } = useI18n()
   const preview = useMemo(() => (expanded ? undefined : firstLinePreview(text)), [expanded, text])
   const contentRef = useRef<HTMLDivElement>(null)
@@ -855,7 +885,7 @@ const ThoughtRow: React.FC<{
           borderColor: 'var(--desk-separator)',
         }}
       >
-        <MarkdownMessage content={text} variant="compact" onCopyText={onCopyText} />
+        <MarkdownMessage content={text} variant="compact" onCopyText={onCopyText} onOpenFile={onOpenFile} />
       </div>
     </ExpandableBadge>
   )
@@ -865,7 +895,8 @@ const SummaryCheckpoint: React.FC<{
   msg: AgentSessionMessage
   entryId?: string
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ msg, entryId, onCopyText }) => {
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+}> = ({ msg, entryId, onCopyText, onOpenFile }) => {
   const { l } = useI18n()
   const [open, setOpen] = useState(false)
   return (
@@ -897,7 +928,7 @@ const SummaryCheckpoint: React.FC<{
             border: '1px solid var(--desk-separator)',
           }}
         >
-          <MarkdownMessage content={msg.content} variant="compact" onCopyText={onCopyText} />
+          <MarkdownMessage content={msg.content} variant="compact" onCopyText={onCopyText} onOpenFile={onOpenFile} />
         </div>
       )}
     </div>
@@ -928,6 +959,15 @@ const renderTimelineBlock = (
       sessionId: string,
       toolCallId: string
     ) => Promise<AgentToolCallDetailPayload | null>
+    onOpenFile?: (target: ChatFileLinkTarget) => void
+    onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+    onOpenDiffInPane?: (info: {
+      title: string
+      filePath?: string
+      unifiedDiff?: string
+      before?: string
+      after?: string
+    }) => void
   }
 ) => {
   if (block.kind === 'thought') {
@@ -942,6 +982,7 @@ const renderTimelineBlock = (
         expanded={expanded}
         onToggle={opts.onToggleItem}
         onCopyText={opts.onCopyText}
+        onOpenFile={opts.onOpenFile}
       />
     )
   }
@@ -958,6 +999,8 @@ const renderTimelineBlock = (
         onToggle={opts.onToggleItem}
         onCopyText={opts.onCopyText}
         loadToolCallDetail={opts.loadToolCallDetail}
+        onOpenFile={opts.onOpenFile}
+        onOpenDiffInPane={opts.onOpenDiffInPane}
       />
     )
   }
@@ -974,6 +1017,8 @@ const renderTimelineBlock = (
         content={block.text}
         streaming={opts.streamingText}
         onCopyText={opts.onCopyText}
+        onOpenFile={opts.onOpenFile}
+        onOpenCodeInPane={opts.onOpenCodeInPane}
       />
     </div>
   )
@@ -993,6 +1038,15 @@ const ToolCallRunRow: React.FC<{
     sessionId: string,
     toolCallId: string
   ) => Promise<AgentToolCallDetailPayload | null>
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+  onOpenDiffInPane?: (info: {
+    title: string
+    filePath?: string
+    unifiedDiff?: string
+    before?: string
+    after?: string
+  }) => void
 }> = ({
   run,
   sessionId,
@@ -1004,6 +1058,9 @@ const ToolCallRunRow: React.FC<{
   onToggleGroup,
   onCopyText,
   loadToolCallDetail,
+  onOpenFile,
+  onOpenCodeInPane,
+  onOpenDiffInPane,
 }) => {
   const { isZh } = useI18n()
   const summary = useMemo(
@@ -1065,6 +1122,9 @@ const ToolCallRunRow: React.FC<{
             activeThought: isLive && blk.kind === 'thought' && origIdx === lastLiveBlockIndex,
             onCopyText,
             loadToolCallDetail,
+            onOpenFile,
+            onOpenCodeInPane,
+            onOpenDiffInPane,
           })
         })}
       </WorkBlocksScroller>
@@ -1087,6 +1147,15 @@ const renderGroupedTimelineItems = (
       sessionId: string,
       toolCallId: string
     ) => Promise<AgentToolCallDetailPayload | null>
+    onOpenFile?: (target: ChatFileLinkTarget) => void
+    onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+    onOpenDiffInPane?: (info: {
+      title: string
+      filePath?: string
+      unifiedDiff?: string
+      before?: string
+      after?: string
+    }) => void
   }
 ) =>
   items.map((item) => {
@@ -1104,6 +1173,9 @@ const renderGroupedTimelineItems = (
           onToggleGroup={opts.onToggleGroup}
           onCopyText={opts.onCopyText}
           loadToolCallDetail={opts.loadToolCallDetail}
+          onOpenFile={opts.onOpenFile}
+          onOpenCodeInPane={opts.onOpenCodeInPane}
+          onOpenDiffInPane={opts.onOpenDiffInPane}
         />
       )
     }
@@ -1115,6 +1187,9 @@ const renderGroupedTimelineItems = (
       streamingText: opts.isLive && item.index === opts.lastLiveBlockIndex,
       onCopyText: opts.onCopyText,
       loadToolCallDetail: opts.loadToolCallDetail,
+      onOpenFile: opts.onOpenFile,
+      onOpenCodeInPane: opts.onOpenCodeInPane,
+      onOpenDiffInPane: opts.onOpenDiffInPane,
     })
   })
 
@@ -1140,6 +1215,15 @@ const TurnViewInner: React.FC<{
   rewindingUserMessageId?: string | null
   onForkTurn?: (userMessageId: string) => void
   onRegenerateTurn?: (userMessageId: string) => void
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+  onOpenDiffInPane?: (info: {
+    title: string
+    filePath?: string
+    unifiedDiff?: string
+    before?: string
+    after?: string
+  }) => void
 }> = ({
   turn,
   activeSessionId,
@@ -1159,6 +1243,9 @@ const TurnViewInner: React.FC<{
   rewindingUserMessageId,
   onForkTurn,
   onRegenerateTurn,
+  onOpenFile,
+  onOpenCodeInPane,
+  onOpenDiffInPane,
 }) => {
   const { l, t, isZh, formatTime } = useI18n()
   const formatShortTime = (ts: number) => {
@@ -1329,6 +1416,9 @@ const TurnViewInner: React.FC<{
               standalone: true,
               onCopyText,
               loadToolCallDetail,
+              onOpenFile,
+              onOpenCodeInPane,
+              onOpenDiffInPane,
             })}
 
           {hasWork && hasFinal && foldCompletedTurn && workSummary && (
@@ -1352,6 +1442,9 @@ const TurnViewInner: React.FC<{
                     standalone: false,
                     onCopyText,
                     loadToolCallDetail,
+                    onOpenFile,
+                    onOpenCodeInPane,
+                    onOpenDiffInPane,
                   })
                 )}
               </IndentRail>
@@ -1369,6 +1462,9 @@ const TurnViewInner: React.FC<{
                 onToggleGroup,
                 onCopyText,
                 loadToolCallDetail,
+                onOpenFile,
+                onOpenCodeInPane,
+                onOpenDiffInPane,
               })}
             </div>
           )}
@@ -1383,7 +1479,13 @@ const TurnViewInner: React.FC<{
                 }}
               >
                 {turn.finalReplyBlocks.map((b) => (
-                  <MarkdownMessage key={b.id} content={b.text} onCopyText={onCopyText} />
+                  <MarkdownMessage
+                    key={b.id}
+                    content={b.text}
+                    onCopyText={onCopyText}
+                    onOpenFile={onOpenFile}
+                    onOpenCodeInPane={onOpenCodeInPane}
+                  />
                 ))}
               </div>
               {(turn.assistantMeta ||
@@ -1430,6 +1532,9 @@ const TurnViewInner: React.FC<{
                 onToggleGroup,
                 onCopyText,
                 loadToolCallDetail,
+                onOpenFile,
+                onOpenCodeInPane,
+                onOpenDiffInPane,
               })}
             </div>
           )}
@@ -1457,7 +1562,16 @@ const LiveDraftView: React.FC<{
   onToggleItem: ToggleItemFn
   onToggleGroup: (groupId: string) => void
   onCopyText?: (text: string) => Promise<void> | void
-}> = ({ draft, cwd, expansion, onToggleItem, onToggleGroup, onCopyText }) => {
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+  onOpenDiffInPane?: (info: {
+    title: string
+    filePath?: string
+    unifiedDiff?: string
+    before?: string
+    after?: string
+  }) => void
+}> = ({ draft, cwd, expansion, onToggleItem, onToggleGroup, onCopyText, onOpenFile, onOpenCodeInPane, onOpenDiffInPane }) => {
   const { l } = useI18n()
   const lastIdx = draft.blocks.length - 1
   const items = useMemo(
@@ -1474,6 +1588,9 @@ const LiveDraftView: React.FC<{
         onToggleItem,
         onToggleGroup,
         onCopyText,
+        onOpenFile,
+        onOpenCodeInPane,
+        onOpenDiffInPane,
       })}
       <div
         className="select-none flex items-center gap-1.5 px-1 text-[11px]"
@@ -1667,9 +1784,18 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
   rewindingUserMessageId,
   onForkTurn,
   onRegenerateTurn,
+  onOpenFile,
+  onOpenCodeInPane,
+  onOpenDiffInPane,
 }) => {
   const { l } = useI18n()
-  const entries = useMemo(() => buildConversationTurns(messages), [messages])
+  const prevEntriesRef = useRef<ConversationEntry[]>([])
+  const entries = useMemo(() => {
+    const built = buildConversationTurns(messages)
+    const next = stabilizeConversationEntries(prevEntriesRef.current, built)
+    prevEntriesRef.current = next
+    return next
+  }, [messages])
   const effectiveSessionId = messagesSessionId !== undefined ? messagesSessionId : activeSessionId
   const sessionKey = effectiveSessionId ?? '__none__'
   const scrollContainerRef = useRef<HTMLDivElement>(null)
@@ -2361,6 +2487,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
                     entryId={entry.id}
                     msg={entry.message}
                     onCopyText={onCopyText}
+                    onOpenFile={onOpenFile}
                   />
                 ) : entry.entryKind === 'error' ? (
                   <ErrorRow
@@ -2397,6 +2524,9 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
                     rewindingUserMessageId={rewindingUserMessageId}
                     onForkTurn={onForkTurn}
                     onRegenerateTurn={onRegenerateTurn}
+                    onOpenFile={onOpenFile}
+                    onOpenCodeInPane={onOpenCodeInPane}
+                    onOpenDiffInPane={onOpenDiffInPane}
                   />
                 )
               )}
@@ -2419,6 +2549,9 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
               onToggleItem={handleToggleItem}
               onToggleGroup={handleToggleGroup}
               onCopyText={onCopyText}
+              onOpenFile={onOpenFile}
+              onOpenCodeInPane={onOpenCodeInPane}
+              onOpenDiffInPane={onOpenDiffInPane}
             />
           )}
 

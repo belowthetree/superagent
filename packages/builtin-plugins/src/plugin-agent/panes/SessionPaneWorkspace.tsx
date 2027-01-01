@@ -12,7 +12,9 @@ import {
   PanelRightClose,
   Pin,
   PinOff,
+  Plus,
   RotateCcw,
+  Search,
   Table2,
   Trash2,
   X,
@@ -22,13 +24,20 @@ import {
   canUseDualPaneSplit,
   clampPaneWidthPx,
   resolvePaneLayoutMode,
+  type AgentFileSuggestionEntry,
+  type AgentFileSuggestionsResponse,
+  type AgentImageAttachmentInput,
   type AgentPaneEvent,
+  type ChatFileLinkTarget,
   type SessionPaneClosedSummary,
   type SessionPaneCloseResult,
   type SessionPaneDetail,
   type SessionPaneKind,
   type SessionPaneLayoutMode,
   type SessionPaneListResult,
+  type SessionPaneOpenFileInput,
+  type SessionPaneOpenInput,
+  type SessionPaneOpenResult,
   type SessionPaneReorderResult,
   type SessionPaneRestoreResult,
   type SessionPaneSummary,
@@ -233,6 +242,8 @@ export interface SessionPanesController {
   segmentedTab: 'chat' | 'pane'
   widthRatio: number
   refreshingPaneId: string | null
+  paneNotice: string | null
+  clearPaneNotice: () => void
   setSegmentedTab: (tab: 'chat' | 'pane') => void
   setWidthRatio: (ratio: number) => void
   toggleExpanded: () => void
@@ -241,6 +252,8 @@ export interface SessionPanesController {
   setMaximized: (next: boolean) => void
   toggleDualSplit: () => void
   selectPane: (paneId: string, slot?: 'primary' | 'secondary') => void
+  openPane: (input: SessionPaneOpenInput) => Promise<SessionPaneOpenResult>
+  openFilePane: (input: SessionPaneOpenFileInput) => Promise<SessionPaneOpenResult>
   closePane: (paneId: string) => void
   closeOtherPanes: (keepPaneId: string) => void
   closeAllPanes: () => void
@@ -250,6 +263,9 @@ export interface SessionPanesController {
   refreshPane: (paneId: string) => void
   loadDiffFile: (paneId: string, fileIndex: number) => Promise<void>
 }
+
+const EMPTY_PANES: SessionPaneSummary[] = []
+const EMPTY_CLOSED: SessionPaneClosedSummary[] = []
 
 export function useSessionPanesState({
   rpc,
@@ -272,6 +288,35 @@ export function useSessionPanesState({
   const [segmentedTab, setSegmentedTabState] = useState<'chat' | 'pane'>('chat')
   const [widthRatio, setWidthRatioState] = useState<number>(() => readStoredPaneWidthRatio(variant))
   const [refreshingScopedKey, setRefreshingScopedKey] = useState<string | null>(null)
+  const [paneNotice, setPaneNotice] = useState<string | null>(null)
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const showPaneNotice = useCallback((message: string) => {
+    setPaneNotice(message)
+    if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null
+      setPaneNotice(null)
+    }, 4500)
+  }, [])
+
+  const clearPaneNotice = useCallback(() => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current)
+      noticeTimerRef.current = null
+    }
+    setPaneNotice(null)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    clearPaneNotice()
+  }, [activeSessionId, clearPaneNotice])
 
   const layoutMode = resolvePaneLayoutMode(containerWidth)
   const activeSessionIdRef = useRef<string | null>(activeSessionId)
@@ -297,8 +342,8 @@ export function useSessionPanesState({
   const maximizedRef = useRef(maximized)
   maximizedRef.current = maximized
 
-  const panes = activeSessionId ? (panesBySession[activeSessionId] ?? []) : []
-  const recentlyClosed = activeSessionId ? (closedBySession[activeSessionId] ?? []) : []
+  const panes = activeSessionId ? (panesBySession[activeSessionId] ?? EMPTY_PANES) : EMPTY_PANES
+  const recentlyClosed = activeSessionId ? (closedBySession[activeSessionId] ?? EMPTY_CLOSED) : EMPTY_CLOSED
   const primaryPaneId = activeSessionId
     ? (primaryBySession[activeSessionId] ?? panes[0]?.id ?? null)
     : null
@@ -680,6 +725,90 @@ export function useSessionPanesState({
     void fetchPaneDetail(sid, paneId)
   }, [fetchPaneDetail])
 
+  const finalizeOpenResult = useCallback(
+    async (sid: string, res: SessionPaneOpenResult | null | undefined): Promise<SessionPaneOpenResult> => {
+      if (!res) {
+        const errRes: SessionPaneOpenResult = {
+          ok: false,
+          paneRevision: 0,
+          errorCode: 'INVALID_PARAMS',
+          error: '打开分栏失败，请重试',
+        }
+        if (activeSessionIdRef.current === sid) showPaneNotice(errRes.error)
+        return errRes
+      }
+      if (!res.ok) {
+        if (activeSessionIdRef.current === sid) {
+          showPaneNotice(res.error || '无法打开该分栏')
+        }
+        return res
+      }
+      clearPaneNotice()
+      if (activeSessionIdRef.current !== sid) return res
+      await loadSessionPaneList(sid)
+      if (activeSessionIdRef.current !== sid) return res
+      setPrimaryBySession((prev) => ({ ...prev, [sid]: res.pane.id }))
+      setExpandedBySession((prev) => ({ ...prev, [sid]: true }))
+      setUserCollapsedBySession((prev) => ({ ...prev, [sid]: false }))
+      if (layoutModeRef.current === 'segmented') {
+        setSegmentedTabState('pane')
+      }
+      setUnreadByScopedKey((prev) => ({
+        ...prev,
+        [makeScopedPaneKey(sid, res.pane.id)]: false,
+      }))
+      await fetchPaneDetail(sid, res.pane.id)
+      return res
+    },
+    [clearPaneNotice, showPaneNotice, loadSessionPaneList, fetchPaneDetail]
+  )
+
+  const openPane = useCallback(
+    async (input: SessionPaneOpenInput): Promise<SessionPaneOpenResult> => {
+      const sid = activeSessionIdRef.current
+      if (!sid) {
+        return {
+          ok: false,
+          paneRevision: 0,
+          errorCode: 'INVALID_PARAMS',
+          error: '当前无活跃会话',
+        }
+      }
+      try {
+        const res = await rpc.invoke<SessionPaneOpenResult>('agent.openSessionPane', sid, input)
+        return await finalizeOpenResult(sid, res)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        showPaneNotice(msg)
+        return { ok: false, paneRevision: 0, errorCode: 'INVALID_PARAMS', error: msg }
+      }
+    },
+    [rpc, finalizeOpenResult, showPaneNotice]
+  )
+
+  const openFilePane = useCallback(
+    async (input: SessionPaneOpenFileInput): Promise<SessionPaneOpenResult> => {
+      const sid = activeSessionIdRef.current
+      if (!sid) {
+        return {
+          ok: false,
+          paneRevision: 0,
+          errorCode: 'INVALID_PARAMS',
+          error: '当前无活跃会话',
+        }
+      }
+      try {
+        const res = await rpc.invoke<SessionPaneOpenResult>('agent.openSessionFilePane', sid, input)
+        return await finalizeOpenResult(sid, res)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        showPaneNotice(msg)
+        return { ok: false, paneRevision: 0, errorCode: 'INVALID_PARAMS', error: msg }
+      }
+    },
+    [rpc, finalizeOpenResult, showPaneNotice]
+  )
+
   const closePane = useCallback(
     (paneId: string) => {
       const sid = activeSessionIdRef.current
@@ -854,56 +983,490 @@ export function useSessionPanesState({
     [panes, unreadByPaneId]
   )
 
-  return {
-    panes,
-    recentlyClosed,
-    detailsById,
-    unreadByPaneId,
-    primaryPaneId,
-    secondaryPaneId,
-    dualSplit,
-    effectiveDualSplit,
-    expanded,
-    isWorkspaceVisible,
-    maximized,
-    unreadCount,
-    layoutMode,
-    segmentedTab,
-    widthRatio,
-    refreshingPaneId,
-    setSegmentedTab,
-    setWidthRatio,
-    toggleExpanded,
-    setExpanded,
-    toggleMaximized,
-    setMaximized,
-    toggleDualSplit,
-    selectPane,
-    closePane,
-    closeOtherPanes,
-    closeAllPanes,
-    restoreClosedPane,
-    reorderPanes,
-    togglePinPane,
-    refreshPane,
-    loadDiffFile,
+  return useMemo(
+    () => ({
+      panes,
+      recentlyClosed,
+      detailsById,
+      unreadByPaneId,
+      primaryPaneId,
+      secondaryPaneId,
+      dualSplit,
+      effectiveDualSplit,
+      expanded,
+      isWorkspaceVisible,
+      maximized,
+      unreadCount,
+      layoutMode,
+      segmentedTab,
+      widthRatio,
+      refreshingPaneId,
+      paneNotice,
+      clearPaneNotice,
+      setSegmentedTab,
+      setWidthRatio,
+      toggleExpanded,
+      setExpanded,
+      toggleMaximized,
+      setMaximized,
+      toggleDualSplit,
+      selectPane,
+      openPane,
+      openFilePane,
+      closePane,
+      closeOtherPanes,
+      closeAllPanes,
+      restoreClosedPane,
+      reorderPanes,
+      togglePinPane,
+      refreshPane,
+      loadDiffFile,
+    }),
+    [
+      panes,
+      recentlyClosed,
+      detailsById,
+      unreadByPaneId,
+      primaryPaneId,
+      secondaryPaneId,
+      dualSplit,
+      effectiveDualSplit,
+      expanded,
+      isWorkspaceVisible,
+      maximized,
+      unreadCount,
+      layoutMode,
+      segmentedTab,
+      widthRatio,
+      refreshingPaneId,
+      paneNotice,
+      clearPaneNotice,
+      setSegmentedTab,
+      setWidthRatio,
+      toggleExpanded,
+      setExpanded,
+      toggleMaximized,
+      setMaximized,
+      toggleDualSplit,
+      selectPane,
+      openPane,
+      openFilePane,
+      closePane,
+      closeOtherPanes,
+      closeAllPanes,
+      restoreClosedPane,
+      reorderPanes,
+      togglePinPane,
+      refreshPane,
+      loadDiffFile,
+    ]
+  )
+}
+
+export interface PaneLauncherMenuProps {
+  rpc: AgentPanelRpcLike
+  sessionId: string | null
+  workspaceRoot?: string
+  recentlyClosed: SessionPaneClosedSummary[]
+  onOpenPane: (input: SessionPaneOpenInput) => Promise<SessionPaneOpenResult>
+  onOpenFilePane: (input: SessionPaneOpenFileInput) => Promise<SessionPaneOpenResult>
+  onRestoreClosed: (paneId?: string) => void
+  onClose: () => void
+}
+
+export const PaneLauncherMenu: React.FC<PaneLauncherMenuProps> = ({
+  rpc,
+  sessionId,
+  workspaceRoot,
+  recentlyClosed,
+  onOpenPane,
+  onOpenFilePane,
+  onRestoreClosed,
+  onClose,
+}) => {
+  const { l } = useI18n()
+  const [query, setQuery] = useState('')
+  const [suggestions, setSuggestions] = useState<AgentFileSuggestionEntry[]>([])
+  const [loading, setLoading] = useState(false)
+
+  useEffect(() => {
+    if (!sessionId) return
+    let cancelled = false
+    const timer = setTimeout(() => {
+      setLoading(true)
+      void rpc
+        .invoke<AgentFileSuggestionsResponse>('agent.suggestFiles', {
+          sessionId,
+          query: query.trim(),
+          limit: 12,
+          includeFiles: true,
+          includeDirectories: false,
+        })
+        .then((res) => {
+          if (cancelled) return
+          setSuggestions(Array.isArray(res?.entries) ? res.entries : [])
+        })
+        .catch(() => {
+          if (!cancelled) setSuggestions([])
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false)
+        })
+    }, query.trim() ? 140 : 0)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [rpc, sessionId, query])
+
+  const handlePickLocalFile = async () => {
+    onClose()
+    try {
+      const picked = await rpc.invoke<string[]>('agent.pickFiles', workspaceRoot || undefined)
+      const first = Array.isArray(picked) ? picked[0] : undefined
+      if (first) {
+        await onOpenFilePane({ filePath: first })
+      }
+    } catch {
+      // ignore cancelled picker
+    }
   }
+
+  const handlePickImages = async () => {
+    onClose()
+    try {
+      const picked = await rpc.invoke<AgentImageAttachmentInput[]>(
+        'agent.pickImages',
+        workspaceRoot || undefined
+      )
+      if (!Array.isArray(picked) || picked.length === 0) return
+      const valid = picked.filter((it) => typeof it?.dataBase64 === 'string' && it.dataBase64.length > 0)
+      if (valid.length === 0) return
+      await onOpenPane({
+        title: valid.length === 1 ? valid[0].name || l('图片预览', 'Image') : l('图片对比', 'Images'),
+        kind: 'image',
+        imageMode: valid.length > 1 ? 'gallery' : 'single',
+        images: valid.slice(0, 12).map((it) => ({
+          source: 'pane-asset',
+          dataBase64: it.dataBase64,
+          name: it.name || 'image.png',
+        })),
+      })
+    } catch {
+      // ignore cancelled picker
+    }
+  }
+
+  return (
+    <div
+      data-pane-launcher-menu="true"
+      className="w-72 p-1.5 desk-popover flex flex-col gap-1 z-40"
+      style={{ background: 'var(--desk-bg-overlay)' }}
+    >
+      <div className="relative px-1 pt-0.5">
+        <Search
+          size={12}
+          className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+          style={{ color: 'var(--desk-text-tertiary)' }}
+        />
+        <input
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={l('搜索工作区文件…', 'Search workspace files…')}
+          className="w-full h-7 pl-7 pr-2 rounded-xs text-[length:var(--desk-fs-xs)] outline-none"
+          style={{
+            background: 'var(--desk-bg-field-solid)',
+            border: '1px solid var(--desk-border)',
+            color: 'var(--desk-text-primary)',
+          }}
+        />
+      </div>
+
+      <div className="max-h-40 overflow-y-auto desk-reply-scroll flex flex-col gap-0.5">
+        {loading ? (
+          <div
+            className="px-2 py-1.5 text-[length:var(--desk-fs-xs)]"
+            style={{ color: 'var(--desk-text-tertiary)' }}
+          >
+            {l('检索文件中…', 'Searching…')}
+          </div>
+        ) : suggestions.length === 0 ? (
+          <div
+            className="px-2 py-1.5 text-[length:var(--desk-fs-xs)]"
+            style={{ color: 'var(--desk-text-tertiary)' }}
+          >
+            {l('未找到匹配文件', 'No matching files')}
+          </div>
+        ) : (
+          suggestions.map((entry) => (
+            <button
+              key={entry.path}
+              type="button"
+              onClick={() => {
+                onClose()
+                void onOpenFilePane({ filePath: entry.path })
+              }}
+              className="desk-list-row w-full text-left px-2 py-1 rounded-xs text-[length:var(--desk-fs-xs)] flex items-center gap-2 cursor-pointer"
+              title={entry.path}
+            >
+              <FileCode2 size={12} className="shrink-0" style={{ color: 'var(--desk-text-secondary)' }} />
+              <span className="truncate font-mono flex-1 min-w-0">{entry.path}</span>
+            </button>
+          ))
+        )}
+      </div>
+
+      <div className="desk-divider my-0.5" />
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose()
+          void onOpenPane({
+            paneId: 'git-working-tree',
+            title: l('Git 变更', 'Git Diff'),
+            kind: 'diff',
+            diffSource: 'git',
+            gitScope: 'working-tree',
+          })
+        }}
+        className="desk-list-row w-full text-left px-2 py-1.5 rounded-xs text-[length:var(--desk-fs-xs)] flex items-center gap-2 cursor-pointer"
+      >
+        <FileDiff size={12} className="shrink-0" />
+        <span>{l('查看 Git 变更（工作区）', 'Open Git Diff (working tree)')}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose()
+          void onOpenPane({
+            paneId: 'git-staged',
+            title: l('Git 暂存', 'Git Staged'),
+            kind: 'diff',
+            diffSource: 'git',
+            gitScope: 'staged',
+          })
+        }}
+        className="desk-list-row w-full text-left px-2 py-1.5 rounded-xs text-[length:var(--desk-fs-xs)] flex items-center gap-2 cursor-pointer"
+      >
+        <FileDiff size={12} className="shrink-0" />
+        <span>{l('查看 Git 暂存区', 'Open Git Diff (staged)')}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => void handlePickLocalFile()}
+        className="desk-list-row w-full text-left px-2 py-1.5 rounded-xs text-[length:var(--desk-fs-xs)] flex items-center gap-2 cursor-pointer"
+      >
+        <FileText size={12} className="shrink-0" />
+        <span>{l('选择本地文件…', 'Choose local file…')}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => void handlePickImages()}
+        className="desk-list-row w-full text-left px-2 py-1.5 rounded-xs text-[length:var(--desk-fs-xs)] flex items-center gap-2 cursor-pointer"
+      >
+        <ImageIcon size={12} className="shrink-0" />
+        <span>{l('打开图片…', 'Open image…')}</span>
+      </button>
+
+      {recentlyClosed.length > 0 && (
+        <>
+          <div className="desk-divider my-0.5" />
+          <div
+            className="px-2 py-0.5 text-[length:var(--desk-fs-xs)]"
+            style={{ color: 'var(--desk-text-tertiary)' }}
+          >
+            {l('恢复最近关闭', 'Restore recently closed')}
+          </div>
+          {recentlyClosed.slice(0, 3).map((rec) => (
+            <button
+              key={rec.id}
+              type="button"
+              onClick={() => {
+                onClose()
+                onRestoreClosed(rec.id)
+              }}
+              className="desk-list-row w-full text-left px-2 py-1 rounded-xs text-[length:var(--desk-fs-xs)] flex items-center gap-2 cursor-pointer"
+            >
+              <RotateCcw size={11} className="shrink-0" />
+              <span className="truncate flex-1">{rec.title}</span>
+            </button>
+          ))}
+        </>
+      )}
+    </div>
+  )
 }
 
 export interface SessionPaneWorkspaceProps {
   controller: SessionPanesController
   rpc: AgentPanelRpcLike
+  sessionId?: string | null
+  workspaceRoot?: string
   containerWidth: number
   onCopyText?: (text: string) => Promise<void> | void
   onPreviewImage?: (img: { url: string; name: string; width?: number; height?: number }) => void
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
 }
 
-export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
+const PaneSlotView: React.FC<{
+  summary: SessionPaneSummary
+  detail: SessionPaneDetail | undefined
+  slotRole: 'primary' | 'secondary'
+  rpc: AgentPanelRpcLike
+  refreshing: boolean
+  onTogglePin: (paneId: string) => void
+  onRefreshPane: (paneId: string) => void
+  onLoadDiffFile: (paneId: string, fileIndex: number) => Promise<void>
+  onCopyText?: (text: string) => Promise<void> | void
+  onPreviewImage?: (img: { url: string; name: string; width?: number; height?: number }) => void
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+}> = React.memo(
+  ({
+    summary,
+    detail,
+    slotRole,
+    rpc,
+    refreshing,
+    onTogglePin,
+    onRefreshPane,
+    onLoadDiffFile,
+    onCopyText,
+    onPreviewImage,
+    onOpenFile,
+    onOpenCodeInPane,
+  }) => {
+    const { l } = useI18n()
+    const isUntrusted = summary.trustLevel === 'untrusted-trigger'
+    const paneId = summary.id
+
+    const handleRefresh = useCallback(() => {
+      onRefreshPane(paneId)
+    }, [onRefreshPane, paneId])
+
+    const handleLoadDiffFile = useCallback(
+      (idx: number) => onLoadDiffFile(paneId, idx),
+      [onLoadDiffFile, paneId]
+    )
+
+    return (
+      <div
+        data-pane-slot={slotRole}
+        data-pane-id={summary.id}
+        className="flex-1 min-w-[280px] min-h-0 flex flex-col overflow-hidden"
+        style={{ background: 'var(--desk-bg-surface)' }}
+      >
+        <div
+          className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5"
+          style={{
+            background: 'var(--desk-bg-surface)',
+            borderBottom: '1px solid var(--desk-separator)',
+          }}
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            {renderKindIcon(summary.kind, 13)}
+            <span className="truncate font-medium text-[length:var(--desk-fs-sm)]" title={summary.title}>
+              {summary.title}
+            </span>
+            {isUntrusted && (
+              <span
+                data-pane-untrusted-badge="true"
+                className="desk-chip desk-chip-warning shrink-0 inline-flex items-center gap-1 text-[length:var(--desk-fs-xs)]"
+              >
+                <AlertTriangle size={10} />
+                {l('外部触发源', 'External trigger')}
+              </span>
+            )}
+            {summary.sourceHint && (
+              <span
+                className="truncate text-[length:var(--desk-fs-xs)] tabular-nums"
+                style={{ color: 'var(--desk-text-tertiary)' }}
+              >
+                {summary.sourceHint}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {slotRole === 'primary' && (
+              <button
+                type="button"
+                onClick={() => onTogglePin(paneId)}
+                className="desk-icon-btn desk-icon-btn-sm desk-pressable"
+                title={summary.pinned ? l('取消固定', 'Unpin') : l('固定页签', 'Pin tab')}
+                aria-label={summary.pinned ? l('取消固定', 'Unpin') : l('固定页签', 'Pin tab')}
+              >
+                {summary.pinned ? <PinOff size={12} /> : <Pin size={12} />}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {!detail ? (
+          <div className="desk-empty flex-1 text-[length:var(--desk-fs-sm)]">
+            {l('正在加载分栏内容…', 'Loading pane content…')}
+          </div>
+        ) : (
+          <Suspense
+            fallback={
+              <div className="desk-empty flex-1 text-[length:var(--desk-fs-sm)]">
+                {l('正在初始化视图…', 'Initializing view…')}
+              </div>
+            }
+          >
+            {detail.payload.kind === 'markdown' && (
+              <LazyMarkdownPaneView
+                pane={detail}
+                onCopyText={onCopyText}
+                onRefreshPane={handleRefresh}
+                refreshing={refreshing}
+                onOpenFile={onOpenFile}
+                onOpenCodeInPane={onOpenCodeInPane}
+              />
+            )}
+            {detail.payload.kind === 'image' && (
+              <LazyImagePaneView
+                pane={detail}
+                rpc={rpc}
+                onRefreshPane={handleRefresh}
+                refreshing={refreshing}
+                onPreviewImage={onPreviewImage}
+              />
+            )}
+            {(detail.payload.kind === 'diff' || detail.payload.kind === 'code') && (
+              <LazyDiffCodePaneView
+                pane={detail}
+                onCopyText={onCopyText}
+                onRefreshPane={handleRefresh}
+                refreshing={refreshing}
+                onLoadDiffFile={handleLoadDiffFile}
+              />
+            )}
+            {detail.payload.kind === 'structured' && (
+              <LazyStructuredPaneView pane={detail} onCopyText={onCopyText} />
+            )}
+          </Suspense>
+        )}
+      </div>
+    )
+  }
+)
+
+const SessionPaneWorkspaceInner: React.FC<SessionPaneWorkspaceProps> = ({
   controller,
   rpc,
+  sessionId = null,
+  workspaceRoot,
   containerWidth,
   onCopyText,
   onPreviewImage,
+  onOpenFile,
+  onOpenCodeInPane,
 }) => {
   const { l } = useI18n()
   const {
@@ -925,6 +1488,8 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
     toggleMaximized,
     toggleDualSplit,
     selectPane,
+    openPane,
+    openFilePane,
     closePane,
     closeOtherPanes,
     closeAllPanes,
@@ -936,10 +1501,20 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
   } = controller
 
   const [moreOpen, setMoreOpen] = useState(false)
+  const [launcherOpen, setLauncherOpen] = useState(false)
   const [draggingId, setDraggingId] = useState<string | null>(null)
   const [dragOverId, setDragOverId] = useState<string | null>(null)
   const [resizing, setResizing] = useState(false)
   const moreRef = useRef<HTMLDivElement>(null)
+  const launcherRef = useRef<HTMLDivElement>(null)
+  const asideRef = useRef<HTMLElement>(null)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+    }
+  }, [])
 
   useEffect(() => {
     if (!moreOpen) return
@@ -951,6 +1526,17 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
     document.addEventListener('mousedown', onDown)
     return () => document.removeEventListener('mousedown', onDown)
   }, [moreOpen])
+
+  useEffect(() => {
+    if (!launcherOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (launcherRef.current && !launcherRef.current.contains(e.target as Node)) {
+        setLauncherOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [launcherOpen])
 
   if (panes.length === 0) return null
   const isVisible =
@@ -972,22 +1558,59 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
     if (e.button !== 0 || layoutMode !== 'split' || maximized) return
     e.preventDefault()
     e.currentTarget.setPointerCapture(e.pointerId)
+    dragCleanupRef.current?.()
     setResizing(true)
     const startX = e.clientX
     const startW = panelWidthPx
+    let latestRatio = widthRatio
+    let rafId: number | null = null
+    let pendingPx: number | null = null
+
+    const flushWidthDom = () => {
+      rafId = null
+      if (pendingPx !== null && asideRef.current) {
+        asideRef.current.style.width = `${pendingPx}px`
+        pendingPx = null
+      }
+    }
+
     const onMove = (ev: PointerEvent) => {
       if (containerWidth <= 0) return
       const nextW = startW - (ev.clientX - startX)
-      const nextRatio = nextW / containerWidth
-      setWidthRatio(nextRatio)
+      const nextRatio = Math.max(0.2, Math.min(PANE_LAYOUT_BREAKPOINTS.maxPaneWidthRatio, nextW / containerWidth))
+      latestRatio = nextRatio
+      const clampedPx = clampPaneWidthPx(containerWidth, nextRatio)
+      if (typeof requestAnimationFrame !== 'function') {
+        if (asideRef.current) asideRef.current.style.width = `${clampedPx}px`
+        return
+      }
+      pendingPx = clampedPx
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flushWidthDom)
+      }
     }
-    const onUp = () => {
-      setResizing(false)
+
+    const cleanup = (commit: boolean) => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      if (dragCleanupRef.current === unmountCleanup) dragCleanupRef.current = null
+      setResizing(false)
+      if (commit && latestRatio !== widthRatio) {
+        setWidthRatio(latestRatio)
+      }
     }
+
+    const onUp = () => cleanup(true)
+    const unmountCleanup = () => cleanup(false)
+    dragCleanupRef.current = unmountCleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
   }
 
   const handleDropTab = (targetId: string) => {
@@ -1079,7 +1702,13 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
             }
           >
             {detail.payload.kind === 'markdown' && (
-              <LazyMarkdownPaneView pane={detail} onCopyText={onCopyText} />
+              <LazyMarkdownPaneView
+                pane={detail}
+                onCopyText={onCopyText}
+                onRefreshPane={() => refreshPane(detail.id)}
+                refreshing={refreshingPaneId === detail.id}
+                onOpenFile={onOpenFile}
+              />
             )}
             {detail.payload.kind === 'image' && (
               <LazyImagePaneView
@@ -1162,6 +1791,7 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
       )}
 
       <aside
+        ref={asideRef}
         data-session-pane-workspace="true"
         data-pane-layout={maximized ? 'maximized' : layoutMode}
         className={containerClass}
@@ -1245,6 +1875,32 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
 
           {/* 动作按钮组 */}
           <div className="flex items-center gap-0.5 shrink-0">
+            <div className="relative" ref={launcherRef}>
+              <button
+                type="button"
+                data-pane-tabbar-add="true"
+                onClick={() => setLauncherOpen((v) => !v)}
+                className="desk-icon-btn desk-icon-btn-sm desk-pressable"
+                title={l('打开文件 / Git Diff / 图片', 'Open file / Git Diff / image')}
+                aria-label={l('打开新分栏', 'Open new pane')}
+              >
+                <Plus size={13} />
+              </button>
+              {launcherOpen && (
+                <div className="absolute right-0 top-full mt-1 z-40">
+                  <PaneLauncherMenu
+                    rpc={rpc}
+                    sessionId={sessionId}
+                    workspaceRoot={workspaceRoot}
+                    recentlyClosed={recentlyClosed}
+                    onOpenPane={openPane}
+                    onOpenFilePane={openFilePane}
+                    onRestoreClosed={restoreClosedPane}
+                    onClose={() => setLauncherOpen(false)}
+                  />
+                </div>
+              )}
+            </div>
             {canDual && (
               <button
                 type="button"
@@ -1360,11 +2016,39 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
 
         {/* 内容展示槽（单槽 或 双槽并排对比） */}
         <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden">
-          {renderSlot(primarySummary, 'primary')}
+          <PaneSlotView
+            key={`primary-${primarySummary.id}`}
+            summary={primarySummary}
+            detail={detailsById[primarySummary.id]}
+            slotRole="primary"
+            rpc={rpc}
+            refreshing={refreshingPaneId === primarySummary.id}
+            onTogglePin={togglePinPane}
+            onRefreshPane={refreshPane}
+            onLoadDiffFile={loadDiffFile}
+            onCopyText={onCopyText}
+            onPreviewImage={onPreviewImage}
+            onOpenFile={onOpenFile}
+            onOpenCodeInPane={onOpenCodeInPane}
+          />
           {secondarySummary && (
             <>
               <div className="w-px shrink-0" style={{ background: 'var(--desk-separator)' }} />
-              {renderSlot(secondarySummary, 'secondary')}
+              <PaneSlotView
+                key={`secondary-${secondarySummary.id}`}
+                summary={secondarySummary}
+                detail={detailsById[secondarySummary.id]}
+                slotRole="secondary"
+                rpc={rpc}
+                refreshing={refreshingPaneId === secondarySummary.id}
+                onTogglePin={togglePinPane}
+                onRefreshPane={refreshPane}
+                onLoadDiffFile={loadDiffFile}
+                onCopyText={onCopyText}
+                onPreviewImage={onPreviewImage}
+                onOpenFile={onOpenFile}
+                onOpenCodeInPane={onOpenCodeInPane}
+              />
             </>
           )}
         </div>
@@ -1373,4 +2057,5 @@ export const SessionPaneWorkspace: React.FC<SessionPaneWorkspaceProps> = ({
   )
 }
 
+export const SessionPaneWorkspace = React.memo(SessionPaneWorkspaceInner)
 export default SessionPaneWorkspace

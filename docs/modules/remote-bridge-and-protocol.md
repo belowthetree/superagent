@@ -109,9 +109,9 @@ packages/builtin-plugins/src/plugin-remote-bridge/
 - **硬性黑名单前缀（`FORBIDDEN_RPC_PREFIXES`）**：拦截 `config.`、`wm.`、`os.`、`sandbox.`、`explorer.`、`remoteBridge.`、`shell.`、`scene.`、`storage.`、`fs.`、`gateway.`、`bus.`、`desktop.`。
 - **硬性黑名单方法（`FORBIDDEN_RPC_EXACT`）**：拦截 `agent.pickDirectory/pickFiles/pickImages`、`agent.updateConfig`、`agent.createExternalMcpToken/revokeExternalMcpToken`、`agent.getPluginSource`、`agent.reportTrialResult`、`agent.replaceMemories`、`agent.setFocusedSession`。
 - **白名单语义权限**：按 `@superagent/shared` 中 9 项 `REMOTE_PERMISSIONS` 校验每一次远程 RPC 调用，默认关闭 `desktop.control`。
-- **会话动态分栏 9 项 RPC 白名单（均无需 `desktop.control`，按 `assertSessionKindPermission` 路由）**：
-  - 读（`sessions.read` / `router.read`）：`agent.listSessionPanes`、`agent.getSessionPane`（强制 `PANE_REMOTE_BUDGET_BYTES = 512 KiB` 裁剪与 `fileIndex` 分片）、`agent.readPaneAsset`（`maxEdgePx` 钳制 `[64, 1600]`，经 `HostRuntimeDeps.resizeImageForRemote` 降采样，小 GIF/透明 PNG `<= ~900 KiB` 零重编码保真）。
-  - 写（`sessions.write` / `router.operate`）：`agent.closeSessionPane`、`agent.closeAllSessionPanes`、`agent.reorderSessionPanes`、`agent.refreshSessionPane`（服务端污点校验，拒读透传 `UNTRUSTED_LOCAL_READ_FORBIDDEN`）、`agent.setSessionPanePinned`、`agent.restoreSessionPane`；所有涉及读取/刷新的分栏 RPC 硬拒客户端传入 `path`/`filePath`/`cwd`/`workspacePath`/`rootPath`。
+- **会话动态分栏 11 项 RPC 白名单（均无需 `desktop.control`，按 `assertSessionKindPermission` 路由）**：
+  - 读（`sessions.read` / `router.read` · 3 项）：`agent.listSessionPanes`、`agent.getSessionPane`（强制 `PANE_REMOTE_BUDGET_BYTES = 512 KiB` 裁剪与 `fileIndex` 分片）、`agent.readPaneAsset`（`maxEdgePx` 钳制 `[64, 1600]`，经 `HostRuntimeDeps.resizeImageForRemote` 降采样，小 GIF/透明 PNG `<= ~900 KiB` 零重编码保真）。
+  - 写（`sessions.write` / `router.operate` · 8 项）：`agent.openSessionPane`（经 `SessionPaneOpenInputSchema` 校验）、`agent.openSessionFilePane`（服务端 `ScopeGuard` 校验工作区边界，越界拒收 `PATH_OUT_OF_WORKSPACE`）、`agent.closeSessionPane`、`agent.closeAllSessionPanes`、`agent.reorderSessionPanes`、`agent.refreshSessionPane`（服务端污点校验，拒读透传 `UNTRUSTED_LOCAL_READ_FORBIDDEN`）、`agent.setSessionPanePinned`、`agent.restoreSessionPane`；`getSessionPane`、`readPaneAsset` 与 `refreshSessionPane` 继续硬拒客户端传入 `path`/`filePath`/`cwd`/`workspacePath`/`rootPath`。
 - **设备吊销**：撤销已配对设备时以关闭码 `DEVICE_REVOKED_CLOSE_CODE = 4001` 立即断开活跃会话；鉴权超时为 `15_000ms`。
 
 ### 状态投影与性能控制

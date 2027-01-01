@@ -9,11 +9,12 @@ import {
   FileCode2,
   ListTodo,
   Loader2,
+  PanelRight,
   Search,
   Terminal,
   XCircle,
 } from 'lucide-react'
-import type { AgentToolCallRecord, AgentToolDetail } from '@superagent/shared'
+import type { AgentToolCallRecord, AgentToolDetail, ChatFileLinkTarget } from '@superagent/shared'
 import { useI18n } from '../i18n'
 import { stripWorkspaceCwdPrefix } from './conversation-model'
 import {
@@ -247,6 +248,14 @@ export interface ToolCallDetailsViewProps {
   maxHeight?: number
   borderless?: boolean
   onCopyText?: (text: string) => Promise<void> | void
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenDiffInPane?: (info: {
+    title: string
+    filePath?: string
+    unifiedDiff?: string
+    before?: string
+    after?: string
+  }) => void
 }
 
 const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
@@ -255,6 +264,8 @@ const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
   maxHeight,
   borderless = false,
   onCopyText,
+  onOpenFile,
+  onOpenDiffInPane,
 }) => {
   const resolvedMaxHeight =
     typeof maxHeight === 'number' && Number.isFinite(maxHeight) && maxHeight > 0
@@ -308,11 +319,48 @@ const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
             className="select-none px-2.5 py-1 flex items-center justify-between gap-2"
             style={{ background: 'var(--desk-bg-control)', borderBottom: '1px solid var(--desk-separator)' }}
           >
-            <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
-              <FileCode2 size={12} className="shrink-0 opacity-75" />
-              <span className="truncate" title={detail.filePath}>{displayPath}</span>
-            </span>
-            {rawDiffText && <InlineCopyBtn text={rawDiffText} label={l('复制差异', 'Copy diff')} onCopyText={onCopyText} />}
+            {onOpenFile && detail.filePath ? (
+              <button
+                type="button"
+                data-tool-file-open="true"
+                onClick={() => onOpenFile({ filePath: detail.filePath! })}
+                className="flex items-center gap-1.5 min-w-0 font-mono text-[11px] bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2 hover:opacity-80"
+                style={{ color: 'var(--desk-accent)' }}
+                title={l('在分栏中查看文件：{path}', 'Open file in pane: {path}', { path: detail.filePath })}
+              >
+                <FileCode2 size={12} className="shrink-0 opacity-85" />
+                <span className="truncate">{displayPath}</span>
+              </button>
+            ) : (
+              <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
+                <FileCode2 size={12} className="shrink-0 opacity-75" />
+                <span className="truncate" title={detail.filePath}>{displayPath}</span>
+              </span>
+            )}
+            <div className="flex items-center gap-1 shrink-0">
+              {onOpenDiffInPane && (detail.unifiedDiff || detail.oldString !== undefined || detail.newString !== undefined) && (
+                <button
+                  type="button"
+                  data-tool-diff-open="true"
+                  onClick={() =>
+                    onOpenDiffInPane({
+                      title: displayPath,
+                      filePath: detail.filePath,
+                      unifiedDiff: detail.unifiedDiff,
+                      before: detail.oldString,
+                      after: detail.newString,
+                    })
+                  }
+                  className="select-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--desk-bg-hover)] cursor-pointer transition-colors"
+                  style={{ color: 'var(--desk-accent)', fontSize: 'var(--desk-fs-xs)' }}
+                  title={l('在分栏中对比差异', 'Open diff in pane')}
+                >
+                  <PanelRight size={11} />
+                  <span>{l('分栏', 'Pane')}</span>
+                </button>
+              )}
+              {rawDiffText && <InlineCopyBtn text={rawDiffText} label={l('复制差异', 'Copy diff')} onCopyText={onCopyText} />}
+            </div>
           </div>
           <DiffViewer lines={diffLines} />
         </div>
@@ -330,11 +378,39 @@ const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
             className="select-none px-2.5 py-1 flex items-center justify-between gap-2"
             style={{ background: 'var(--desk-bg-control)', borderBottom: '1px solid var(--desk-separator)' }}
           >
-            <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
-              <FileCode2 size={12} className="shrink-0 opacity-75" />
-              <span className="truncate" title={detail.filePath}>{displayPath}</span>
-            </span>
-            {detail.content && <InlineCopyBtn text={detail.content} label={l('复制内容', 'Copy content')} onCopyText={onCopyText} />}
+            {onOpenFile && detail.filePath ? (
+              <button
+                type="button"
+                data-tool-file-open="true"
+                onClick={() => onOpenFile({ filePath: detail.filePath! })}
+                className="flex items-center gap-1.5 min-w-0 font-mono text-[11px] bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2 hover:opacity-80"
+                style={{ color: 'var(--desk-accent)' }}
+                title={l('在分栏中查看文件：{path}', 'Open file in pane: {path}', { path: detail.filePath })}
+              >
+                <FileCode2 size={12} className="shrink-0 opacity-85" />
+                <span className="truncate">{displayPath}</span>
+              </button>
+            ) : (
+              <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
+                <FileCode2 size={12} className="shrink-0 opacity-75" />
+                <span className="truncate" title={detail.filePath}>{displayPath}</span>
+              </span>
+            )}
+            <div className="flex items-center gap-1 shrink-0">
+              {onOpenFile && detail.filePath && (
+                <button
+                  type="button"
+                  data-tool-file-open-btn="true"
+                  onClick={() => onOpenFile({ filePath: detail.filePath! })}
+                  className="select-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--desk-bg-hover)] cursor-pointer transition-colors"
+                  style={{ color: 'var(--desk-accent)', fontSize: 'var(--desk-fs-xs)' }}
+                >
+                  <PanelRight size={11} />
+                  <span>{l('分栏', 'Pane')}</span>
+                </button>
+              )}
+              {detail.content && <InlineCopyBtn text={detail.content} label={l('复制内容', 'Copy content')} onCopyText={onCopyText} />}
+            </div>
           </div>
           {detail.content ? (
             <LineNumberCodeView content={detail.content} startLine={1} />
@@ -358,14 +434,55 @@ const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
             className="select-none px-2.5 py-1 flex items-center justify-between gap-2"
             style={{ background: 'var(--desk-bg-control)', borderBottom: '1px solid var(--desk-separator)' }}
           >
-            <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
-              <FileCode2 size={12} className="shrink-0 opacity-75" />
-              <span className="truncate" title={detail.filePath}>{displayPath}</span>
-              {detail.offset && detail.offset > 1 && (
-                <span className="opacity-65 shrink-0">:{detail.offset}</span>
+            {onOpenFile && detail.filePath ? (
+              <button
+                type="button"
+                data-tool-file-open="true"
+                onClick={() =>
+                  onOpenFile({
+                    filePath: detail.filePath!,
+                    ...(detail.offset && detail.offset > 0 ? { startLine: detail.offset } : {}),
+                  })
+                }
+                className="flex items-center gap-1.5 min-w-0 font-mono text-[11px] bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2 hover:opacity-80"
+                style={{ color: 'var(--desk-accent)' }}
+                title={l('在分栏中查看文件：{path}', 'Open file in pane: {path}', { path: detail.filePath })}
+              >
+                <FileCode2 size={12} className="shrink-0 opacity-85" />
+                <span className="truncate">{displayPath}</span>
+                {detail.offset && detail.offset > 1 && (
+                  <span className="opacity-65 shrink-0">:{detail.offset}</span>
+                )}
+              </button>
+            ) : (
+              <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
+                <FileCode2 size={12} className="shrink-0 opacity-75" />
+                <span className="truncate" title={detail.filePath}>{displayPath}</span>
+                {detail.offset && detail.offset > 1 && (
+                  <span className="opacity-65 shrink-0">:{detail.offset}</span>
+                )}
+              </span>
+            )}
+            <div className="flex items-center gap-1 shrink-0">
+              {onOpenFile && detail.filePath && (
+                <button
+                  type="button"
+                  data-tool-file-open-btn="true"
+                  onClick={() =>
+                    onOpenFile({
+                      filePath: detail.filePath!,
+                      ...(detail.offset && detail.offset > 0 ? { startLine: detail.offset } : {}),
+                    })
+                  }
+                  className="select-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--desk-bg-hover)] cursor-pointer transition-colors"
+                  style={{ color: 'var(--desk-accent)', fontSize: 'var(--desk-fs-xs)' }}
+                >
+                  <PanelRight size={11} />
+                  <span>{l('分栏', 'Pane')}</span>
+                </button>
               )}
-            </span>
-            {detail.content && <InlineCopyBtn text={detail.content} label={l('复制文件片段', 'Copy file snippet')} onCopyText={onCopyText} />}
+              {detail.content && <InlineCopyBtn text={detail.content} label={l('复制文件片段', 'Copy file snippet')} onCopyText={onCopyText} />}
+            </div>
           </div>
           {detail.content ? (
             <LineNumberCodeView content={detail.content} startLine={detail.offset ?? 1} />
@@ -442,11 +559,25 @@ const ToolCallDetailsViewInner: React.FC<ToolCallDetailsViewProps> = ({
                 border: '1px solid var(--desk-separator)',
               }}
             >
-              {detail.filePaths.map((p, i) => (
-                <div key={`${p}-${i}`} className="truncate" title={p}>
-                  {stripWorkspaceCwdPrefix(p, cwd)}
-                </div>
-              ))}
+              {detail.filePaths.map((p, i) =>
+                onOpenFile ? (
+                  <button
+                    key={`${p}-${i}`}
+                    type="button"
+                    data-tool-file-open="true"
+                    onClick={() => onOpenFile({ filePath: p })}
+                    className="truncate text-left bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2 hover:opacity-80"
+                    style={{ color: 'var(--desk-accent)', font: 'inherit' }}
+                    title={p}
+                  >
+                    {stripWorkspaceCwdPrefix(p, cwd)}
+                  </button>
+                ) : (
+                  <div key={`${p}-${i}`} className="truncate" title={p}>
+                    {stripWorkspaceCwdPrefix(p, cwd)}
+                  </div>
+                )
+              )}
             </div>
           )}
           {detail.webResults && detail.webResults.length > 0 && (

@@ -40,8 +40,8 @@ packages/shared/
     ├── explorer.ts           # 文件浏览器磁盘、目录项、排序与预览数据结构
     ├── fuzzy-match.ts        # 零依赖统一模糊匹配评分（精确/前缀/边界/子串/DP子序列/单拼写容错）
     ├── spotlight-math.ts     # Spotlight 安全数学表达式求值器
-    ├── agent.ts              # 统一智体运行时、会话、会话组、工具风险、审批、图片附件、用量、openPaneCount 与 sessionUi 分组契约
-    ├── session-pane.ts       # 会话动态分栏纯类型、常量、ID 正则、外链图剥离与布局阈值辅助（零 zod / node:* / DOM）
+    ├── agent.ts              # 统一智体运行时、会话、会话组、工具风险、审批、图片附件、用量与 openPaneCount 契约
+    ├── session-pane.ts       # 会话动态分栏纯类型、常量、ID 正则、文件链接解析、外链图剥离与布局阈值辅助（零 zod / node:* / DOM）
     ├── session-pane-diff.ts  # 零依赖多文件 Unified/Split Diff 解析、LCS 行对齐与词级高亮（桌面与移动端复用）
     ├── voice.ts              # 语音输入与 DeepSeek 登录/转写纯契约、WAV 编码/校验与配置规范化（零 zod / node:* / DOM）
     ├── router.ts             # 多路由 Agent、8 埋点 Hook、作用域、触发器、技能与查看器契约
@@ -92,11 +92,11 @@ packages/shared/
 
 | 文件 | 关键导出与职责 |
 | :--- | :--- |
-| `agent.ts` | 统一智体全量契约：工具风险等级（`'read' \| 'mutate' \| 'dangerous'`）、审批策略（`'strict' \| 'balanced' \| 'trusted'`）、运行时与外部 ACP/Codex 配置、会话与 `grp-...` 多 Agent 会话组、图片附件限制、上下文窗口估算、用量汇总、`AgentSettingsTab`（含 `'voice'`）、`LauncherOverlayContext` / `OverlayViewContext`（浮层打开传参防环）、`AgentSessionMeta.openPaneCount?`、`AgentToolSummary.requiresUiSession?`、`classifyToolGroup`（含 `sessionUi` 分组单一真源）与工具调用参数规范化。 |
+| `agent.ts` | 统一智体全量契约：工具风险等级（`'read' \| 'mutate' \| 'dangerous'`）、审批策略（`'strict' \| 'balanced' \| 'trusted'`）、运行时与外部 ACP/Codex 配置、会话与 `grp-...` 多 Agent 会话组、图片附件限制、上下文窗口估算、用量汇总、`AgentSettingsTab`（含 `'voice'`）、`LauncherOverlayContext` / `OverlayViewContext`（浮层打开传参防环）、`AgentSessionMeta.openPaneCount?`、`classifyToolGroup`（单一真源，已移除 `sessionUi` 分组与 `requiresUiSession`）与工具调用参数规范化。 |
 | `voice.ts` | 语音输入与 DeepSeek 账号纯模块（经 `client.ts` / `index.ts` 双出口导出，零 `zod` / `node:*` / DOM）：定义 `DEFAULT_VOICE_CONFIG`、`normalizeVoiceConfig()`、`isSafeVoiceOrigin()`、`encodeWavePcm16()`、`validateWavePcm16()`（默认 `0.1s~120s`，传 `0` 支持 `46B` 纯协议边界）、`isValidBase64Audio()`，以及语音会话/凭据脱敏投影、`DeepSeekAccountState` 与 `VoiceTranscriptDeliveredEvent` 等契约。 |
-| `session-pane.ts` | 会话动态分栏共享纯模块（经 `client.ts` / `index.ts` 双出口导出，零 `zod` / `node:*` / DOM）：定义分栏摘要/载荷/事件/错误码、配额与布局阈值辅助（`resolvePaneLayoutMode`、`canUseDualPaneSplit`、`clampPaneWidthPx`）、Git Ref 正则、HTML 实体/平衡括号/引用块感知的 `stripExternalHttpImagesFromMarkdown`；配套 Zod Schema 集中于 `schemas.ts`。 |
-| `session-pane-diff.ts` | 跨桌面与移动端复用的零依赖 Diff 引擎：多文件 Unified Diff 解析、before/after 对比生成、Split 双侧 LCS 行对齐与词级差异高亮。 |
-| `router.ts` | 定义 `DEFAULT_SEARCH_ROUTER_ID = 'router-search-default'`、`RouterTrustLevel`（`'trusted-user' \| 'untrusted-trigger'`）、5 种工作区作用域模式（`'all' \| 'explicit' \| 'tags' \| 'path-glob' \| 'owned'`）、3 种会话策略、3 种队列策略、**8 个 `RouterHookPoint`**（`router:before-trigger`、`router:before-route`、`router:before-dispatch`、`router:after-dispatch`、`router:after-run`、`router:on-error`、`router:before-command`、`router:after-command`）、技能与触发器进度契约；`DEFAULT_SEARCH_ROUTER_TOOL_POLICY.allow` 默认放行 `'session.pane.*'`。 |
+| `session-pane.ts` | 会话动态分栏共享纯模块（经 `client.ts` / `index.ts` 双出口导出，零 `zod` / `node:*` / DOM）：定义分栏摘要/载荷/事件/错误码（含 `FILE_NOT_FOUND`）、Markdown 载荷 `filePath?`/`highlightLines?`/`snapshotted?`、`SessionPaneOpenFileInput`（含 `baseFilePath?`）、`SessionPaneOpenResult`、Markdown frontmatter/大纲/相对路径纯函数（`parseMarkdownFrontmatter`、`stripInlineMarkdownFormatting`、`extractMarkdownOutline`、`resolveRelativeWorkspacePath`）、聊天文件链接安全改写与解析（`CHAT_PANE_FILE_LINK_PREFIX`、`ChatFileLinkTarget`、`ChatTextFileRefSegment`、`parseChatFileLinkTarget`、`parseInlineCodeFileTarget`、`splitTextWithFileRefs`、`buildDeterministicFilePaneId`）、配额与布局阈值辅助（`resolvePaneLayoutMode`、`canUseDualPaneSplit`、`clampPaneWidthPx`）、Git Ref 正则、HTML 实体/平衡括号/引用块感知的 `stripExternalHttpImagesFromMarkdown`；配套 Zod Schema 集中于 `schemas.ts`（含 `SessionPaneOpenFileInputSchema`）。 |
+| `session-pane-diff.ts` | 跨桌面与移动端复用的零依赖 Diff 与代码高亮辅助引擎：多文件 Unified Diff 解析、before/after 对比生成、Split 双侧 LCS 行对齐与词级差异高亮、`resolveLowlightLanguageName`（`lowlight.common` 扩展别名）及 `splitHastToLineTokens`（多行跨 `\n` 语法 token 切分）。 |
+| `router.ts` | 定义 `DEFAULT_SEARCH_ROUTER_ID = 'router-search-default'`、`RouterTrustLevel`（`'trusted-user' \| 'untrusted-trigger'`）、5 种工作区作用域模式（`'all' \| 'explicit' \| 'tags' \| 'path-glob' \| 'owned'`）、3 种会话策略、3 种队列策略、**8 个 `RouterHookPoint`**（`router:before-trigger`、`router:before-route`、`router:before-dispatch`、`router:after-dispatch`、`router:after-run`、`router:on-error`、`router:before-command`、`router:after-command`）、技能与触发器进度契约（`DEFAULT_SEARCH_ROUTER_TOOL_POLICY.allow` 保持 `['router.*', 'widget.*']`，不含分栏工具）。 |
 | `remote.ts` | 定义 **9 项 `REMOTE_PERMISSIONS`**（`host.read`、`sessions.read/write/delete`、`router.read/operate`、`notifications.read/operate`、`desktop.control`）、3 组 `REMOTE_PERMISSION_PRESETS`（`standard`、`full-sessions`、`readonly`）、默认关闭的 `DEFAULT_REMOTE_BRIDGE_CONFIG`（默认端口 `19390`）、端点分类与中继状态类型。 |
 
 ---

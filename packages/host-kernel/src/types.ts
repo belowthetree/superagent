@@ -115,6 +115,9 @@ import type {
   SessionPaneGetOptions,
   SessionPaneImageMimeType,
   SessionPaneListResult,
+  SessionPaneOpenFileInput,
+  SessionPaneOpenInput,
+  SessionPaneOpenResult,
   SessionPaneReadAssetOptions,
   SessionPaneReorderResult,
   SessionPaneRestoreResult,
@@ -193,8 +196,6 @@ export interface AgentTool<TInput = unknown, TOutput = unknown> {
   visibility?: 'all' | 'worker' | 'router'
   /** 仅在 `runtimeId` 为空或 `'builtin'` 时暴露，避免重复注入到外部 ACP 或 External MCP。 */
   builtinRuntimeOnly?: boolean
-  /** 仅在绑定真实 UI 会话的上下文中暴露（在 `external-mcp` 等无 UI 合成会话中硬拒绝）。 */
-  requiresUiSession?: boolean
   timeoutMs?: number
   pluginId?: string
   serverId?: string
@@ -501,6 +502,11 @@ export interface AgentServiceContract {
     attachmentId: string
   ): Promise<import('@superagent/shared').AgentImageAttachmentData | null>
   listSessionPanes(sessionId: string): Promise<SessionPaneListResult>
+  openSessionPane(sessionId: string, input: SessionPaneOpenInput): Promise<SessionPaneOpenResult>
+  openSessionFilePane(
+    sessionId: string,
+    input: SessionPaneOpenFileInput
+  ): Promise<SessionPaneOpenResult>
   getSessionPane(
     sessionId: string,
     paneId: string,
@@ -835,6 +841,7 @@ export interface EdgeDockServiceContract {
   unregisterBuiltinSlot(slotId: string): void
   updateBuiltinSlot(slotId: string, patch: import('./services/edge-dock-manager').BuiltinEdgeDockSlotPatch): boolean
   presentSlot(slotId: string, opts: import('./services/edge-dock-manager').EdgeDockPresentOptions): boolean
+  prewarmSlot?(slotId: string): boolean
   setDynamicHeight(slotId: string, heightDip: number): boolean
   open(pluginId: string, opts?: { focus?: boolean }): boolean
   collapse(pluginId: string, opts?: { immediate?: boolean; forceUnpin?: boolean }): boolean

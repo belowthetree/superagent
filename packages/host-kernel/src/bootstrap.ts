@@ -27,6 +27,7 @@ import {
   DEFAULT_HOST_VERSION,
   DEFAULT_MONITORS_CONFIG,
   HOST_SDK_PROTOCOL_VERSION,
+  NOTIFICATION_SLOT_ID,
   THEME_PRESETS,
   computeDisplayWorkAreaPx,
   createTranslator,
@@ -208,6 +209,7 @@ const shellBundles = new Map<string, DisplayShellBundle>()
 const displayShellSnapshots = new Map<string, DisplayShellSnapshot>()
 let monitorsConfig: MonitorsConfig = { ...DEFAULT_MONITORS_CONFIG, perMonitor: {} }
 let currentWindowRules: WindowRule[] = normalizeWindowRules()
+let notificationEdgeDockPrewarmTimer: NodeJS.Timeout | null = null
 
 const externalEdgeDrawerController = new ExternalEdgeDrawerController({
   isEnabled: () => !isSmokeTest && !isLivenessTest && !panicActive && process.platform === 'win32',
@@ -861,6 +863,10 @@ function clearWindowGuardTimers(): void {
   if (displayReconcileTimer) {
     clearTimeout(displayReconcileTimer)
     displayReconcileTimer = null
+  }
+  if (notificationEdgeDockPrewarmTimer) {
+    clearTimeout(notificationEdgeDockPrewarmTimer)
+    notificationEdgeDockPrewarmTimer = null
   }
   topbarFullscreenController.stop()
   externalEdgeDrawerController.stop()
@@ -4806,6 +4812,18 @@ async function bootHostKernel(): Promise<Context> {
   // 从 userdata/dynamic-plugins/ 加载持久化的动态 AI 插件
   await sandboxHost.loadDynamicPluginsFromDisk()
   edgeDock.reconcile()
+  if (!isSmokeTest && !isLivenessTest && !panicActive) {
+    if (notificationEdgeDockPrewarmTimer) {
+      clearTimeout(notificationEdgeDockPrewarmTimer)
+    }
+    notificationEdgeDockPrewarmTimer = setTimeout(() => {
+      notificationEdgeDockPrewarmTimer = null
+      if (!isQuitting && !panicActive) {
+        hostCtx?.get('edgeDock')?.prewarmSlot?.(NOTIFICATION_SLOT_ID)
+      }
+    }, 2500)
+    notificationEdgeDockPrewarmTimer.unref?.()
+  }
 
   // 若窗口已存在（进程内重启路径），应用配置的桌面层级模式
   const merged = await configPatch.getMerged()

@@ -8,6 +8,7 @@ import {
   Globe,
   ListTodo,
   Loader2,
+  PanelRight,
   Search,
   Terminal,
   Wrench,
@@ -20,10 +21,18 @@ import {
   parseUnifiedDiff,
   stripShellWrapperPrefix,
 } from '@superagent/agent-core/tool-detail-parser'
-import type { AgentToolCallRecord } from '@superagent/shared'
+import type { AgentToolCallRecord, ChatFileLinkTarget } from '@superagent/shared'
 
 export interface ToolCallCardProps {
   toolCall: AgentToolCallRecord
+  onOpenFile?: (target: ChatFileLinkTarget) => void
+  onOpenDiffInPane?: (info: {
+    title: string
+    filePath?: string
+    unifiedDiff?: string
+    before?: string
+    after?: string
+  }) => void
 }
 
 function getToolIcon(kind: string) {
@@ -67,7 +76,7 @@ function safeJsonStringify(value: unknown, maxLen = 4000): string {
   }
 }
 
-export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall }) => {
+export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall, onOpenFile, onOpenDiffInPane }) => {
   const [expanded, setExpanded] = useState(
     toolCall.status === 'error' || toolCall.status === 'waiting-approval'
   )
@@ -177,8 +186,41 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
             return (
               <div className="flex flex-col">
                 {detail.filePath && (
-                  <div className="mb-1" style={{ color: 'var(--desk-text-secondary)' }}>
-                    {toSafeText(detail.filePath)}
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    {onOpenFile ? (
+                      <button
+                        type="button"
+                        data-tool-file-open="true"
+                        onClick={() => onOpenFile({ filePath: detail.filePath! })}
+                        className="truncate text-left bg-transparent border-0 p-0 underline decoration-dotted underline-offset-2"
+                        style={{ color: 'var(--desk-accent)', font: 'inherit' }}
+                      >
+                        {toSafeText(detail.filePath)}
+                      </button>
+                    ) : (
+                      <div className="truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+                        {toSafeText(detail.filePath)}
+                      </div>
+                    )}
+                    {onOpenDiffInPane && (
+                      <button
+                        type="button"
+                        data-tool-diff-open="true"
+                        onClick={() =>
+                          onOpenDiffInPane({
+                            title: toSafeText(detail.filePath).split(/[\\/]/).pop() || 'Diff',
+                            filePath: detail.filePath,
+                            unifiedDiff: typeof detail.unifiedDiff === 'string' ? detail.unifiedDiff : undefined,
+                            before: typeof detail.oldString === 'string' ? detail.oldString : undefined,
+                            after: typeof detail.newString === 'string' ? detail.newString : undefined,
+                          })
+                        }
+                        className="m-chip m-chip-accent shrink-0 inline-flex items-center gap-1"
+                      >
+                        <PanelRight size={10} />
+                        <span>分栏</span>
+                      </button>
+                    )}
                   </div>
                 )}
                 {lines.slice(0, 80).map((line, i) => (
@@ -207,7 +249,41 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
             return (
               <>
                 {detail.filePath && (
-                  <div style={{ color: 'var(--desk-text-secondary)' }}>{toSafeText(detail.filePath)}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    {onOpenFile ? (
+                      <button
+                        type="button"
+                        data-tool-file-open="true"
+                        onClick={() =>
+                          onOpenFile({
+                            filePath: detail.filePath!,
+                            ...(detail.offset && detail.offset > 0 ? { startLine: detail.offset } : {}),
+                          })
+                        }
+                        className="truncate text-left bg-transparent border-0 p-0 underline decoration-dotted underline-offset-2"
+                        style={{ color: 'var(--desk-accent)', font: 'inherit' }}
+                      >
+                        {toSafeText(detail.filePath)}
+                      </button>
+                    ) : (
+                      <div style={{ color: 'var(--desk-text-secondary)' }}>{toSafeText(detail.filePath)}</div>
+                    )}
+                    {onOpenFile && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenFile({
+                            filePath: detail.filePath!,
+                            ...(detail.offset && detail.offset > 0 ? { startLine: detail.offset } : {}),
+                          })
+                        }
+                        className="m-chip m-chip-accent shrink-0 inline-flex items-center gap-1"
+                      >
+                        <PanelRight size={10} />
+                        <span>分栏</span>
+                      </button>
+                    )}
+                  </div>
                 )}
                 {content && <pre className="whitespace-pre-wrap m-0">{content}</pre>}
               </>
@@ -219,7 +295,31 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
             return (
               <>
                 {detail.filePath && (
-                  <div style={{ color: 'var(--desk-text-secondary)' }}>{toSafeText(detail.filePath)}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    {onOpenFile ? (
+                      <button
+                        type="button"
+                        data-tool-file-open="true"
+                        onClick={() => onOpenFile({ filePath: detail.filePath! })}
+                        className="truncate text-left bg-transparent border-0 p-0 underline decoration-dotted underline-offset-2"
+                        style={{ color: 'var(--desk-accent)', font: 'inherit' }}
+                      >
+                        {toSafeText(detail.filePath)}
+                      </button>
+                    ) : (
+                      <div style={{ color: 'var(--desk-text-secondary)' }}>{toSafeText(detail.filePath)}</div>
+                    )}
+                    {onOpenFile && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFile({ filePath: detail.filePath! })}
+                        className="m-chip m-chip-accent shrink-0 inline-flex items-center gap-1"
+                      >
+                        <PanelRight size={10} />
+                        <span>分栏</span>
+                      </button>
+                    )}
+                  </div>
                 )}
                 {content && <pre className="whitespace-pre-wrap m-0">{content}</pre>}
               </>
@@ -234,7 +334,28 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(({ toolCall 
             return (
               <>
                 {detail.query && <div>query: {toSafeText(detail.query)}</div>}
-                {filePaths.length > 0 && <div>{filePaths.join('\n')}</div>}
+                {filePaths.length > 0 && (
+                  <div className="flex flex-col gap-0.5">
+                    {filePaths.map((p, i) =>
+                      onOpenFile ? (
+                        <button
+                          key={`${p}-${i}`}
+                          type="button"
+                          data-tool-file-open="true"
+                          onClick={() => onOpenFile({ filePath: p })}
+                          className="truncate text-left bg-transparent border-0 p-0 underline decoration-dotted underline-offset-2"
+                          style={{ color: 'var(--desk-accent)', font: 'inherit' }}
+                        >
+                          {p}
+                        </button>
+                      ) : (
+                        <div key={`${p}-${i}`} className="truncate">
+                          {p}
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
                 {content && <pre className="whitespace-pre-wrap m-0">{content}</pre>}
               </>
             )
