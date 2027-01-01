@@ -1,4 +1,5 @@
 import {
+  AgentPaneEventSchema,
   RemoteFrameSchema,
   deserializeDeviceKeyPair,
   generateDeviceKeyPair,
@@ -18,6 +19,7 @@ import {
 import type {
   AgentApprovalDecision,
   AgentEvent,
+  AgentPaneEvent,
   AgentQuestionResponse,
   RemoteConnectionChannelKind,
   RemotePermission,
@@ -144,6 +146,7 @@ export class RemoteClient {
 
   private readonly stateListeners = new Set<(status: RemoteClientStatus) => void>()
   private readonly agentEventListeners = new Set<(event: AgentEvent, seq: number) => void>()
+  private readonly paneEventListeners = new Set<(event: AgentPaneEvent, seq: number) => void>()
   private readonly channelListeners = new Set<
     (next: RemoteConnectionChannelKind, prev: RemoteConnectionChannelKind | null) => void
   >()
@@ -190,6 +193,13 @@ export class RemoteClient {
     this.agentEventListeners.add(listener)
     return () => {
       this.agentEventListeners.delete(listener)
+    }
+  }
+
+  onPaneEvent(listener: (event: AgentPaneEvent, seq: number) => void): () => void {
+    this.paneEventListeners.add(listener)
+    return () => {
+      this.paneEventListeners.delete(listener)
     }
   }
 
@@ -985,6 +995,23 @@ export class RemoteClient {
           void this.fetchTimeline({ sessionId: ev.sessionId, useCursor: false }).catch(() => undefined)
         }
         for (const fn of this.agentEventListeners) {
+          try {
+            fn(ev, frame.seq)
+          } catch {
+            // ignore
+          }
+        }
+        return
+      }
+      if (frame.topic === 'agent:pane-event') {
+        const checked = AgentPaneEventSchema.safeParse(frame.data)
+        if (!checked.success) return
+        const ev = checked.data as AgentPaneEvent
+        const tlState = this.timeline.applyPaneEvent(ev, frame.seq)
+        if (this.activeHost) {
+          void this.storage.saveCachedTimeline(this.activeHost.hostId, ev.sessionId, tlState)
+        }
+        for (const fn of this.paneEventListeners) {
           try {
             fn(ev, frame.seq)
           } catch {

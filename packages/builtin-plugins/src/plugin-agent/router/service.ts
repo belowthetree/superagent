@@ -73,6 +73,7 @@ import { TriggerProviderRegistry } from './trigger-registry'
 import { registerRouterTools } from './router-tools'
 import { RouterSkillRegistry, formatInvokedSkillBlock } from './skill-registry'
 import { isRouterToolSummaryAllowed } from '../tool-registry'
+import { SESSION_PANE_PROMPT_GUIDANCE } from '../pane-tools'
 import { createGitLocalTriggerProvider, type GitCommandRunner } from './triggers/git-local'
 import {
   createGithubRepoTriggerProvider,
@@ -1540,6 +1541,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       const toolPolicy =
         router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : defaultTp
       const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
+      if (allowedTools.some((t) => t.name === 'session.pane.open')) {
+        effectiveSystemPrompt = effectiveSystemPrompt
+          ? `${effectiveSystemPrompt}\n\n${SESSION_PANE_PROMPT_GUIDANCE}`
+          : SESSION_PANE_PROMPT_GUIDANCE
+      }
       const skillsPromptBlock = this.skillRegistry.formatPromptBlock(router, allowedTools)
       if (skillsPromptBlock) {
         effectiveSystemPrompt = effectiveSystemPrompt

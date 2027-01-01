@@ -333,6 +333,15 @@ body,
     color: var(--desk-text-primary);
   }
 
+  .m-drawer {
+    background: var(--desk-bg-surface);
+    border-top: 1px solid var(--desk-border);
+    border-top-left-radius: var(--desk-radius-lg);
+    border-top-right-radius: var(--desk-radius-lg);
+    box-shadow: var(--desk-shadow-2);
+    color: var(--desk-text-primary);
+  }
+
   /* 通知条：内联在输入区 / 弹窗 / 卡片里的提示块（只管表面，尺寸仍走工具类）。 */
   .m-notice {
     border-radius: var(--desk-radius);

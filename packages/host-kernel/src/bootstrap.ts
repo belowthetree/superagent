@@ -4042,6 +4042,48 @@ function createHostDeps(): HostRuntimeDeps {
     },
     getAllWindows,
     toggleOverlayView,
+    resizeImageForRemote: async ({ buffer, mimeType, maxEdgePx, maxBytes }) => {
+      try {
+        const img = nativeImage.createFromBuffer(buffer)
+        if (img.isEmpty()) return null
+        const size = img.getSize()
+        const maxDim = Math.max(size.width, size.height)
+        if (maxDim <= maxEdgePx && buffer.byteLength <= maxBytes) {
+          return { buffer, mimeType, width: size.width, height: size.height }
+        }
+        const scale = maxDim > maxEdgePx ? maxEdgePx / maxDim : 1
+        const targetW = Math.max(1, Math.round(size.width * scale))
+        const targetH = Math.max(1, Math.round(size.height * scale))
+        const resized = scale < 1 ? img.resize({ width: targetW, height: targetH, quality: 'good' }) : img
+        const finalSize = resized.getSize()
+
+        if (mimeType === 'image/png' || mimeType === 'image/webp') {
+          const pngBuf = resized.toPNG()
+          if (pngBuf.byteLength > 0 && pngBuf.byteLength <= maxBytes) {
+            return {
+              buffer: pngBuf,
+              mimeType: 'image/png',
+              width: finalSize.width,
+              height: finalSize.height,
+            }
+          }
+        }
+        for (const quality of [85, 72, 58]) {
+          const jpgBuf = resized.toJPEG(quality)
+          if (jpgBuf.byteLength > 0 && jpgBuf.byteLength <= maxBytes) {
+            return {
+              buffer: jpgBuf,
+              mimeType: 'image/jpeg',
+              width: finalSize.width,
+              height: finalSize.height,
+            }
+          }
+        }
+        return null
+      } catch {
+        return null
+      }
+    },
     clearOverlayReturnTarget: () => {
       overlayFocusController.clearReturnTarget()
     },

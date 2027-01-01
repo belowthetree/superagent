@@ -4526,7 +4526,10 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       if ((isNewSession || reopenedForTools) && trimmedResume) {
         prefixParts.push(`<previous_session_context>\n${trimmedResume}\n</previous_session_context>`)
       }
-      if (!(isNewSession && trimmedSystemPrompt) && trimmedTurnHint) {
+      if (
+        trimmedTurnHint &&
+        !(isNewSession && trimmedSystemPrompt && trimmedSystemPrompt.includes(trimmedTurnHint))
+      ) {
         prefixParts.push(`<host_turn_context>\n${trimmedTurnHint}\n</host_turn_context>`)
       }
       const effectivePrompt =

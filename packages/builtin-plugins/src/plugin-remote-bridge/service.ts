@@ -19,6 +19,7 @@ import {
   DEFAULT_HOST_VERSION,
   DEFAULT_REMOTE_BRIDGE_CONFIG,
   type AgentEvent,
+  type AgentPaneEvent,
   type RemoteAdvertisedEndpoint,
   type RemoteBridgeConfig,
   type RemoteBridgeStatus,
@@ -39,9 +40,11 @@ import { buildRemoteDirectorySnapshot } from './directory-aggregator'
 import { RelayBridgeClient } from './relay-client'
 import {
   IdempotencyCache,
+  PaneEventCoalescer,
   StreamEventCoalescer,
   TimelineProjector,
   trimAgentEventForRemote,
+  trimPaneEventForRemote,
 } from './timeline-projector'
 import { DirectWsServer, discoverAdvertisedEndpoints } from './ws-server'
 
@@ -122,6 +125,7 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
   private readonly wsServer: DirectWsServer
   private readonly relayClient: RelayBridgeClient
   private readonly streamCoalescer: StreamEventCoalescer
+  private readonly paneEventCoalescer: PaneEventCoalescer
   private readonly sessions = new Set<ActiveRemoteSession>()
 
   private config: RemoteBridgeConfig = structuredClone(DEFAULT_REMOTE_BRIDGE_CONFIG)
@@ -162,6 +166,9 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
     })
     this.streamCoalescer = new StreamEventCoalescer((ev) => {
       this.fanOutAgentEvent(ev)
+    })
+    this.paneEventCoalescer = new PaneEventCoalescer((ev) => {
+      this.fanOutPaneEvent(ev)
     })
 
     this.eventSinkDisposer = ctx.gateway.addEventSink((frame) => {
@@ -540,6 +547,7 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
       this.directoryThrottleTimer = null
     }
     this.streamCoalescer.dispose()
+    this.paneEventCoalescer.dispose()
     this.deviceStore.clearInvites()
     this.remoteFocusedSessions.clear()
     this.sendIdempotency.clear()
@@ -945,6 +953,20 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
       }
       return
     }
+    if (frame.event === 'agent:pane-event') {
+      const ev = frame.payload as AgentPaneEvent | undefined
+      if (ev && typeof ev === 'object' && typeof ev.sessionId === 'string') {
+        if (this.hasAgentEventSubscriber(ev.sessionId)) {
+          this.paneEventCoalescer.push(ev)
+        } else {
+          this.timelineProjector.bumpSeq(ev.sessionId)
+        }
+        if (ev.type === 'pane-opened' || ev.type === 'pane-closed') {
+          this.scheduleDirectoryBroadcast()
+        }
+      }
+      return
+    }
     if (DIRECTORY_TRIGGER_EVENTS.has(frame.event)) {
       this.scheduleDirectoryBroadcast()
     }
@@ -971,6 +993,38 @@ export class RemoteBridgeService extends Service implements RemoteBridgeServiceC
     const serialized = JSON.stringify({
       type: 'event',
       topic: 'agent:event',
+      seq,
+      data: safeEv,
+      ts: safeEv.ts || Date.now(),
+    } satisfies RemoteFrame)
+    for (const s of targets) {
+      s.eventSeq += 1
+      if (!s.channel.isOpen()) continue
+      void s.channel.send(serialized).catch(() => undefined)
+    }
+  }
+
+  private fanOutPaneEvent(ev: AgentPaneEvent): void {
+    const seq = this.timelineProjector.bumpSeq(ev.sessionId)
+    const targets: ActiveRemoteSession[] = []
+    for (const s of this.sessions) {
+      if (!s.authenticated || !s.channel.isOpen()) continue
+      const kind = s.timelineSessions.get(ev.sessionId)
+      if (!kind) continue
+      const allowed =
+        kind === 'router' ? s.permissions.has('router.read') : s.permissions.has('sessions.read')
+      if (!allowed) {
+        s.timelineSessions.delete(ev.sessionId)
+        continue
+      }
+      targets.push(s)
+    }
+    if (targets.length === 0) return
+
+    const safeEv = trimPaneEventForRemote(ev)
+    const serialized = JSON.stringify({
+      type: 'event',
+      topic: 'agent:pane-event',
       seq,
       data: safeEv,
       ts: safeEv.ts || Date.now(),

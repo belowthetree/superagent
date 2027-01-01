@@ -44,12 +44,21 @@ export type { MarkdownAlertType, MarkdownBlock, MarkdownListItem, TableAlignment
 
 export type MarkdownMessageVariant = 'default' | 'user' | 'compact'
 
+export interface MarkdownCodeBlockRenderContext {
+  lang: string
+  rawCode: string
+  children: React.ReactNode
+  defaultRender: () => React.ReactNode
+}
+
 export interface MarkdownMessageProps {
   content: string
   className?: string
   variant?: MarkdownMessageVariant
   streaming?: boolean
   onCopyText?: (text: string) => Promise<void> | void
+  renderCodeBlock?: (ctx: MarkdownCodeBlockRenderContext) => React.ReactNode
+  urlTransform?: (url: string, key: string) => string
 }
 
 interface HastNode {
@@ -395,6 +404,8 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
   className = '',
   variant = 'default',
   onCopyText,
+  renderCodeBlock,
+  urlTransform,
 }) => {
   const { l } = useI18n()
   const containerRef = useRef<HTMLDivElement>(null)
@@ -552,11 +563,19 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
             typeof astRaw === 'string'
               ? astRaw
               : extractReactText(only.props.children).replace(/\n$/, '')
-          return (
+          const defaultRender = () => (
             <CodeBlockView lang={lang} rawCode={rawCode} onCopyText={onCopyText}>
               {only}
             </CodeBlockView>
           )
+          if (renderCodeBlock) {
+            return (
+              <>
+                {renderCodeBlock({ lang, rawCode, children: only, defaultRender })}
+              </>
+            )
+          }
+          return defaultRender()
         }
         return (
           <pre
@@ -835,7 +854,7 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
       em: ({ children }) => <em className="italic">{children}</em>,
       del: ({ children }) => <del className="line-through opacity-70">{children}</del>,
     }
-  }, [isUser, isCompact, l, onCopyText, handleFragmentClick])
+  }, [isUser, isCompact, l, onCopyText, renderCodeBlock, handleFragmentClick])
 
   return (
     <div
@@ -851,7 +870,7 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
         remarkPlugins={REMARK_PLUGINS}
         rehypePlugins={REHYPE_PLUGINS}
         remarkRehypeOptions={remarkRehypeOptions}
-        urlTransform={safeMarkdownUrlTransform}
+        urlTransform={urlTransform ?? safeMarkdownUrlTransform}
         components={components}
       >
         {processedContent}
@@ -938,7 +957,15 @@ function splitStreamingMarkdownChunks(raw: string): string[] | null {
 }
 
 const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) => {
-  const { content, streaming, className = '', variant = 'default', onCopyText } = props
+  const {
+    content,
+    streaming,
+    className = '',
+    variant = 'default',
+    onCopyText,
+    renderCodeBlock,
+    urlTransform,
+  } = props
   const chunks = useMemo(
     () => (streaming ? splitStreamingMarkdownChunks(content) : null),
     [streaming, content]
@@ -955,6 +982,8 @@ const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) =>
           content={chunk}
           variant={variant}
           onCopyText={onCopyText}
+          renderCodeBlock={renderCodeBlock}
+          urlTransform={urlTransform}
         />
       ))}
     </div>

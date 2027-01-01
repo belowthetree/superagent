@@ -9,6 +9,7 @@ import {
   type RemoteSendMessageResult,
 } from '@superagent/remote-protocol'
 import {
+  PANE_REMOTE_BUDGET_BYTES,
   SafeHttpUrlSchema,
   type AgentApprovalDecision,
   type AgentQuestionResponse,
@@ -19,7 +20,11 @@ import {
   type RouterSkillListOptions,
 } from '@superagent/shared'
 import { buildRemoteDirectorySnapshot } from './directory-aggregator'
-import type { IdempotencyCache, TimelineProjector } from './timeline-projector'
+import {
+  trimPaneDetailForRemote,
+  type IdempotencyCache,
+  type TimelineProjector,
+} from './timeline-projector'
 
 export class RemoteRpcError extends Error {
   constructor(
@@ -106,6 +111,34 @@ function optStr(obj: Record<string, unknown>, key: string): string | undefined {
   const val = obj[key]
   return typeof val === 'string' && val.trim() ? val.trim() : undefined
 }
+
+function clampRemoteMaxEdgePx(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 1600
+  return Math.max(64, Math.min(1600, Math.round(raw)))
+}
+
+function assertNoRemoteHostPathParams(obj: Record<string, unknown>): void {
+  for (const key of ['path', 'filePath', 'cwd', 'workspacePath', 'rootPath']) {
+    if (obj[key] !== undefined) {
+      throw new RemoteRpcError('INVALID_PARAMS', `Remote clients may not supply host path field: ${key}`)
+    }
+  }
+}
+
+export const REMOTE_SESSION_PANE_READ_METHODS = [
+  'agent.listSessionPanes',
+  'agent.getSessionPane',
+  'agent.readPaneAsset',
+] as const
+
+export const REMOTE_SESSION_PANE_WRITE_METHODS = [
+  'agent.closeSessionPane',
+  'agent.closeAllSessionPanes',
+  'agent.reorderSessionPanes',
+  'agent.refreshSessionPane',
+  'agent.setSessionPanePinned',
+  'agent.restoreSessionPane',
+] as const
 
 function sanitizeProviderForRemote(p: LlmProviderConfig): Omit<LlmProviderConfig, 'apiKey'> {
   const { apiKey: _stripped, ...rest } = p
@@ -403,6 +436,127 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
       const attachmentId = asStr(obj, 'attachmentId')
       await assertSessionKindPermission(rc, sessionId, 'read')
       return rc.ctx.agent.readImageAttachment(sessionId, attachmentId)
+    },
+  },
+  // ---- Session dynamic panes (9 RPCs: 3 read / 6 write, zero desktop.control) ----
+  'agent.listSessionPanes': {
+    permission: null,
+    handler: async (rc, params) => {
+      const sessionId = asStr(asObj(params), 'sessionId')
+      await assertSessionKindPermission(rc, sessionId, 'read')
+      return rc.ctx.agent.listSessionPanes(sessionId)
+    },
+  },
+  'agent.getSessionPane': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      assertNoRemoteHostPathParams(obj)
+      const sessionId = asStr(obj, 'sessionId')
+      const paneId = asStr(obj, 'paneId')
+      await assertSessionKindPermission(rc, sessionId, 'read')
+      const fileIndex =
+        typeof obj.fileIndex === 'number' && Number.isInteger(obj.fileIndex) && obj.fileIndex >= 0
+          ? obj.fileIndex
+          : undefined
+      const maxBytes =
+        typeof obj.maxBytes === 'number' && Number.isFinite(obj.maxBytes) && obj.maxBytes > 0
+          ? Math.min(PANE_REMOTE_BUDGET_BYTES, Math.floor(obj.maxBytes))
+          : PANE_REMOTE_BUDGET_BYTES
+      const detail = await rc.ctx.agent.getSessionPane(sessionId, paneId, {
+        ...(fileIndex !== undefined ? { fileIndex } : {}),
+        maxBytes,
+      })
+      return detail ? trimPaneDetailForRemote(detail, maxBytes) : null
+    },
+  },
+  'agent.readPaneAsset': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      assertNoRemoteHostPathParams(obj)
+      const sessionId = asStr(obj, 'sessionId')
+      const paneId = asStr(obj, 'paneId')
+      const assetId = asStr(obj, 'assetId')
+      await assertSessionKindPermission(rc, sessionId, 'read')
+      const maxEdgePx = clampRemoteMaxEdgePx(obj.maxEdgePx)
+      return rc.ctx.agent.readPaneAsset(sessionId, paneId, assetId, { maxEdgePx })
+    },
+  },
+  'agent.closeSessionPane': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      const sessionId = asStr(obj, 'sessionId')
+      const paneId = asStr(obj, 'paneId')
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      return rc.ctx.agent.closeSessionPane(sessionId, paneId)
+    },
+  },
+  'agent.closeAllSessionPanes': {
+    permission: null,
+    handler: async (rc, params) => {
+      const sessionId = asStr(asObj(params), 'sessionId')
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      return rc.ctx.agent.closeAllSessionPanes(sessionId)
+    },
+  },
+  'agent.reorderSessionPanes': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      const sessionId = asStr(obj, 'sessionId')
+      if (!Array.isArray(obj.orderedPaneIds) || obj.orderedPaneIds.some((id) => typeof id !== 'string' || !id.trim())) {
+        throw new RemoteRpcError('INVALID_PARAMS', 'orderedPaneIds must be an array of non-empty strings')
+      }
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      return rc.ctx.agent.reorderSessionPanes(
+        sessionId,
+        obj.orderedPaneIds.map((id) => id.trim())
+      )
+    },
+  },
+  'agent.refreshSessionPane': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      assertNoRemoteHostPathParams(obj)
+      const sessionId = asStr(obj, 'sessionId')
+      const paneId = asStr(obj, 'paneId')
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      try {
+        const detail = await rc.ctx.agent.refreshSessionPane(sessionId, paneId)
+        return detail ? trimPaneDetailForRemote(detail, PANE_REMOTE_BUDGET_BYTES) : null
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : 'INTERNAL_ERROR'
+        throw new RemoteRpcError(code, err instanceof Error ? err.message : String(err))
+      }
+    },
+  },
+  'agent.setSessionPanePinned': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      const sessionId = asStr(obj, 'sessionId')
+      const paneId = asStr(obj, 'paneId')
+      if (typeof obj.pinned !== 'boolean') {
+        throw new RemoteRpcError('INVALID_PARAMS', 'pinned must be a boolean')
+      }
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      return rc.ctx.agent.setSessionPanePinned(sessionId, paneId, obj.pinned)
+    },
+  },
+  'agent.restoreSessionPane': {
+    permission: null,
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      const sessionId = asStr(obj, 'sessionId')
+      const paneId = optStr(obj, 'paneId')
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      return rc.ctx.agent.restoreSessionPane(sessionId, paneId)
     },
   },
   'agent.suggestFiles': {

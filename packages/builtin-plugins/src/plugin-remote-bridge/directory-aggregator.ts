@@ -49,6 +49,7 @@ function mapSessionSummary(
     unread: Boolean(meta.unread),
     status,
     messageCount: meta.messageCount,
+    ...(meta.openPaneCount && meta.openPaneCount > 0 ? { openPaneCount: meta.openPaneCount } : {}),
     ...(meta.lastPreview ? { lastPreview: meta.lastPreview } : {}),
     updatedAt: meta.updatedAt,
   }

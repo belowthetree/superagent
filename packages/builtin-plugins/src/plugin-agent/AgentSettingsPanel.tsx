@@ -46,6 +46,7 @@ import {
   LLM_API_PROTOCOL_OPTIONS,
   LOCALE_DISPLAY_NAMES,
   THIRD_PARTY_PROVIDER_PRESETS,
+  classifyToolGroup,
   formatAcpModelDisplay,
   formatModelOptionLabel,
   isLocalAgentRuntimeConfig,
@@ -201,6 +202,10 @@ function getToolGroupMeta(l: TranslateL): Record<AgentToolGroupId, { title: stri
       title: l('路由编排', 'Router Orchestration'),
       hint: l('工作区、会话、触发器管理与跨会话通信', 'Workspaces, sessions, trigger management, and cross-session messaging'),
     },
+    sessionUi: {
+      title: l('会话动态分栏', 'Session Dynamic Panes'),
+      hint: l('在当前会话动态打开/更新 Markdown、图片、Diff 与代码分栏', 'Open/update Markdown, image, diff, and code panes in the current session'),
+    },
     plugins: {
       title: l('插件工具', 'Plugin Tools'),
       hint: l('已启用插件通过 manifest 声明的扩展工具', 'Extension tools declared in manifests of enabled plugins'),
@@ -347,14 +352,7 @@ Body text scales proportionally with the current font size, including **bold**, 
 }
 
 function classifySummaryToolGroup(tool: Pick<AgentToolSummary, 'name' | 'source'>): AgentToolGroupId {
-  if (tool.source === 'plugin') return 'plugins'
-  if (tool.source === 'mcp') return 'externalMcp'
-  if (tool.name.startsWith('widget.') || tool.name === 'plugin.destroy') return 'widgets'
-  if (tool.name.startsWith('memory.')) return 'memory'
-  if (tool.name.startsWith('router.') || tool.name === 'session.report_to_router') {
-    return 'orchestration'
-  }
-  return 'desktop'
+  return classifyToolGroup(tool)
 }
 
 function formatCompactTokens(n: number): string {
@@ -4295,6 +4293,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               widgets: 0,
               memory: 0,
               orchestration: 0,
+              sessionUi: 0,
               plugins: 0,
               externalMcp: 0,
             }

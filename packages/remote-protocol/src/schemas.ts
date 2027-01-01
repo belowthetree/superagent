@@ -127,6 +127,7 @@ export const RemoteSessionSummarySchema = z.object({
   unread: z.boolean(),
   status: RemoteSessionStatusSchema,
   messageCount: z.number().int().nonnegative(),
+  openPaneCount: z.number().int().nonnegative().optional(),
   lastPreview: z.string().optional(),
   updatedAt: z.number().finite(),
 })
@@ -185,3 +186,62 @@ export const RemoteRouterDirectoryEntrySchema = z.object({
   managedWorkspaceIds: z.array(z.string()),
   recentDispatches: z.array(z.record(z.string(), z.unknown())),
 })
+
+export const SessionPaneSummaryRemoteSchema = z.object({
+  id: z.string().min(1).max(64),
+  sessionId: z.string().min(1).max(128),
+  title: z.string().max(128),
+  kind: z.enum(['markdown', 'image', 'diff', 'code', 'structured']),
+  status: z.enum(['ready', 'streaming', 'error']),
+  revision: z.number().int().nonnegative(),
+  order: z.number().int().nonnegative(),
+  pinned: z.boolean().optional(),
+  unread: z.boolean().optional(),
+  trustLevel: z.enum(['trusted-user', 'untrusted-trigger']).optional(),
+  sourceHint: z.string().max(256).optional(),
+  approxBytes: z.number().int().nonnegative(),
+  createdAt: z.number().finite(),
+  updatedAt: z.number().finite(),
+})
+
+export const AgentPaneEventSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('pane-opened'),
+    sessionId: z.string().min(1).max(128),
+    paneRevision: z.number().int().nonnegative(),
+    pane: SessionPaneSummaryRemoteSchema,
+    focus: z.boolean(),
+    placement: z.enum(['auto', 'tab', 'split-right', 'maximize']).optional(),
+    ts: z.number().finite(),
+  }),
+  z.object({
+    type: z.literal('pane-updated'),
+    sessionId: z.string().min(1).max(128),
+    paneRevision: z.number().int().nonnegative(),
+    pane: SessionPaneSummaryRemoteSchema,
+    focus: z.boolean().optional(),
+    appendDelta: z
+      .object({
+        expectedBaseRevision: z.number().int().nonnegative(),
+        text: z.string(),
+        separator: z.string().optional(),
+      })
+      .optional(),
+    payloadDeferred: z.boolean().optional(),
+    ts: z.number().finite(),
+  }),
+  z.object({
+    type: z.literal('pane-closed'),
+    sessionId: z.string().min(1).max(128),
+    paneRevision: z.number().int().nonnegative(),
+    paneIds: z.array(z.string().min(1).max(64)),
+    ts: z.number().finite(),
+  }),
+  z.object({
+    type: z.literal('pane-reordered'),
+    sessionId: z.string().min(1).max(128),
+    paneRevision: z.number().int().nonnegative(),
+    orderedPaneIds: z.array(z.string().min(1).max(64)),
+    ts: z.number().finite(),
+  }),
+])

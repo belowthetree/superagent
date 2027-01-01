@@ -6,7 +6,9 @@ import {
   ChevronRight,
   ImagePlus,
   Loader2,
+  PanelRight,
   Plus,
+  RotateCcw,
   Send,
   Shield,
   ShieldOff,
@@ -30,12 +32,17 @@ import {
   type AgentFileSuggestionsResponse,
   type AgentImageAttachmentData,
   type AgentImageAttachmentInput,
+  type AgentPaneEvent,
   type AgentQuestionResponse,
   type AgentSlashCommand,
   type LlmProviderConfig,
   type ProviderModelsResponse,
   type ReplaceAgentTabResult,
   type RouterExecuteCommandResult,
+  type SessionPaneClosedSummary,
+  type SessionPaneListResult,
+  type SessionPaneRestoreResult,
+  type SessionPaneSummary,
 } from '@superagent/shared'
 import {
   decorateModeOptions,
@@ -50,6 +57,7 @@ import { formatTabShortLabel } from '../lib/workspace-view-model'
 import { ApprovalCard, QuestionTabsGroup } from './ApprovalQuestionCards'
 import { MobileErrorBoundary } from './ErrorBoundary'
 import { MobileMarkdown } from './MobileMarkdown'
+import { MobilePaneDrawer } from './MobilePaneDrawer'
 import { ToolCallCard } from './ToolCallCard'
 
 export interface ChatScreenProps {
@@ -79,6 +87,11 @@ export interface ChatScreenProps {
   onRespondApproval: (approvalId: string, decision: AgentApprovalDecision) => Promise<void>
   onRespondQuestion: (questionId: string, response: AgentQuestionResponse) => Promise<void>
   onMarkRead: (sessionId: string) => Promise<void>
+  paneDrawerOpen?: boolean
+  onPaneDrawerOpenChange?: (open: boolean) => void
+  paneImagePreviewOpen?: boolean
+  onPaneImagePreviewOpenChange?: (open: boolean) => void
+  onSubscribePaneEvent?: (listener: (ev: AgentPaneEvent, seq: number) => void) => () => void
 }
 
 type ConversationTurnEntry = ReturnType<typeof buildConversationTurns>[number]
@@ -232,6 +245,27 @@ const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
 )
 ChatTurnItem.displayName = 'ChatTurnItem'
 
+export function resolveMobilePaneBadgeCount(input: {
+  localPaneList: readonly SessionPaneSummary[] | null
+  timelinePanes: readonly SessionPaneSummary[] | undefined
+  metaOpenPaneCount: number | undefined
+}): number {
+  if (input.localPaneList !== null) return input.localPaneList.length
+  if (input.timelinePanes !== undefined) return input.timelinePanes.length
+  return input.metaOpenPaneCount ?? 0
+}
+
+export function shouldApplySessionPaneResponse(
+  currentSessionId: string,
+  requestedSessionId: string,
+  responseSessionId?: string
+): boolean {
+  return (
+    currentSessionId === requestedSessionId &&
+    (responseSessionId === undefined || responseSessionId === requestedSessionId)
+  )
+}
+
 export const ChatScreen: React.FC<ChatScreenProps> = ({
   sessionId,
   snapshot,
@@ -252,6 +286,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onRespondApproval,
   onRespondQuestion,
   onMarkRead,
+  paneDrawerOpen: controlledDrawerOpen,
+  onPaneDrawerOpenChange,
+  paneImagePreviewOpen,
+  onPaneImagePreviewOpenChange,
+  onSubscribePaneEvent,
 }) => {
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
@@ -270,6 +309,138 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [keyboardInset, setKeyboardInset] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [localPaneDrawerOpen, setLocalPaneDrawerOpen] = useState(false)
+  const [activePaneId, setActivePaneId] = useState<string | null>(null)
+  const [unreadPaneIds, setUnreadPaneIds] = useState<Record<string, boolean>>({})
+  const [localPaneList, setLocalPaneList] = useState<SessionPaneSummary[] | null>(null)
+  const [localClosedPanes, setLocalClosedPanes] = useState<SessionPaneClosedSummary[] | null>(null)
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
+
+  const paneDrawerOpen = controlledDrawerOpen ?? localPaneDrawerOpen
+  const setPaneDrawerOpen = useCallback(
+    (open: boolean) => {
+      if (controlledDrawerOpen === undefined) setLocalPaneDrawerOpen(open)
+      onPaneDrawerOpenChange?.(open)
+    },
+    [controlledDrawerOpen, onPaneDrawerOpenChange]
+  )
+
+  const refreshMobilePanes = useCallback(
+    async (targetSid: string = sessionId) => {
+      try {
+        const res = await invoke<SessionPaneListResult>('agent.listSessionPanes', { sessionId: targetSid })
+        if (!shouldApplySessionPaneResponse(sessionIdRef.current, targetSid, res?.sessionId)) return
+        if (res && Array.isArray(res.panes)) {
+          setLocalPaneList(res.panes)
+          setLocalClosedPanes(res.recentlyClosed ?? [])
+        }
+      } catch {
+        // ignore on older hosts
+      }
+    },
+    [invoke, sessionId]
+  )
+
+  useEffect(() => {
+    setLocalPaneList(null)
+    setLocalClosedPanes(null)
+    setActivePaneId(null)
+    setUnreadPaneIds({})
+    void refreshMobilePanes(sessionId)
+  }, [sessionId, refreshMobilePanes])
+
+  useEffect(() => {
+    if (!onSubscribePaneEvent) return
+    return onSubscribePaneEvent((ev) => {
+      if (!ev || ev.sessionId !== sessionId) return
+      if (ev.type === 'pane-opened' || ev.type === 'pane-updated') {
+        const effectiveActiveId = activePaneId ?? (localPaneList ?? timeline?.panes)?.[0]?.id ?? null
+        if (!paneDrawerOpen || effectiveActiveId !== ev.pane.id) {
+          setUnreadPaneIds((prev) => ({ ...prev, [ev.pane.id]: true }))
+        }
+        if (ev.type === 'pane-opened') {
+          setLocalClosedPanes((prev) => (prev ? prev.filter((r) => r.id !== ev.pane.id) : prev))
+        }
+        setLocalPaneList((prev) => {
+          const list = prev ?? timeline?.panes ?? []
+          const idx = list.findIndex((p) => p.id === ev.pane.id)
+          if (idx < 0) return [...list, ev.pane]
+          const next = [...list]
+          next[idx] = ev.pane
+          return next
+        })
+      } else if (ev.type === 'pane-closed') {
+        const closed = new Set(ev.paneIds)
+        setLocalPaneList((prev) => (prev ?? timeline?.panes ?? []).filter((p) => !closed.has(p.id)))
+        void refreshMobilePanes(sessionId)
+      } else if (ev.type === 'pane-reordered') {
+        setLocalPaneList((prev) => {
+          const byId = new Map((prev ?? timeline?.panes ?? []).map((p) => [p.id, p]))
+          return ev.orderedPaneIds.map((id, idx) => {
+            const p = byId.get(id)
+            return p ? { ...p, order: idx } : null
+          }).filter((p): p is SessionPaneSummary => p !== null)
+        })
+      }
+    })
+  }, [onSubscribePaneEvent, sessionId, paneDrawerOpen, activePaneId, localPaneList, timeline?.panes, refreshMobilePanes])
+
+  const effectivePanes: SessionPaneSummary[] = localPaneList ?? timeline?.panes ?? []
+  const effectiveClosedPanes: SessionPaneClosedSummary[] =
+    localClosedPanes ?? timeline?.recentlyClosedPanes ?? []
+  const displayPaneBadgeCount = resolveMobilePaneBadgeCount({
+    localPaneList,
+    timelinePanes: timeline?.panes,
+    metaOpenPaneCount: timeline?.sessionMeta?.openPaneCount,
+  })
+  const hasUnreadPane = effectivePanes.some((p) => Boolean(unreadPaneIds[p.id]))
+
+  const handleOpenPaneDrawer = () => {
+    const targetId = activePaneId ?? effectivePanes[0]?.id ?? null
+    setActivePaneId(targetId)
+    if (targetId) setUnreadPaneIds((prev) => ({ ...prev, [targetId]: false }))
+    setPaneDrawerOpen(true)
+    void refreshMobilePanes(sessionId)
+  }
+
+  const handleSelectDrawerPane = (pid: string) => {
+    setActivePaneId(pid)
+    setUnreadPaneIds((prev) => ({ ...prev, [pid]: false }))
+  }
+
+  const handleCloseDrawerPane = (pid: string) => {
+    const targetSid = sessionId
+    void invoke('agent.closeSessionPane', { sessionId: targetSid, paneId: pid })
+      .then(() => {
+        if (sessionIdRef.current === targetSid) {
+          void refreshMobilePanes(targetSid)
+        }
+      })
+      .catch(() => undefined)
+  }
+
+  const handleRestoreDrawerPane = (pid?: string) => {
+    const targetSid = sessionId
+    void invoke<SessionPaneRestoreResult>('agent.restoreSessionPane', {
+      sessionId: targetSid,
+      ...(pid ? { paneId: pid } : {}),
+    })
+      .then(async (res) => {
+        if (sessionIdRef.current !== targetSid) return
+        await refreshMobilePanes(targetSid)
+        if (sessionIdRef.current !== targetSid) return
+        if (
+          res?.ok &&
+          shouldApplySessionPaneResponse(sessionIdRef.current, targetSid, res.pane.sessionId)
+        ) {
+          setActivePaneId(res.pane.id)
+          setUnreadPaneIds((prev) => ({ ...prev, [res.pane.id]: false }))
+          setPaneDrawerOpen(true)
+        }
+      })
+      .catch(() => undefined)
+  }
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
@@ -764,6 +935,35 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             {contextPercent !== null && <span className="font-mono">CTX {contextPercent}%</span>}
           </div>
         </div>
+        {displayPaneBadgeCount > 0 ? (
+          <button
+            type="button"
+            data-mobile-pane-trigger="true"
+            onClick={handleOpenPaneDrawer}
+            className="m-chip m-btn h-8 px-2.5 text-[length:var(--desk-fs-xs)] shrink-0 inline-flex items-center gap-1"
+            aria-label={`打开动态分栏（${displayPaneBadgeCount}）`}
+          >
+            <PanelRight size={13} />
+            <span className="tabular-nums">{displayPaneBadgeCount}</span>
+            {hasUnreadPane && (
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ background: 'var(--desk-info)' }}
+              />
+            )}
+          </button>
+        ) : effectiveClosedPanes.length > 0 ? (
+          <button
+            type="button"
+            data-mobile-pane-restore="true"
+            onClick={() => handleRestoreDrawerPane()}
+            className="m-btn m-btn-ghost h-8 px-2 text-[length:var(--desk-fs-xs)] shrink-0"
+            aria-label="恢复最近关闭分栏"
+          >
+            <RotateCcw size={13} />
+            <span>恢复</span>
+          </button>
+        ) : null}
         {isRunActive && (
           <button
             type="button"
@@ -1297,6 +1497,26 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           )}
         </div>
       </div>
+
+      <MobilePaneDrawer
+        open={paneDrawerOpen}
+        sessionId={sessionId}
+        panes={effectivePanes}
+        recentlyClosed={effectiveClosedPanes}
+        activePaneId={activePaneId}
+        unreadByPaneId={unreadPaneIds}
+        invoke={invoke}
+        onSelectPane={handleSelectDrawerPane}
+        onClosePane={handleCloseDrawerPane}
+        onRestorePane={handleRestoreDrawerPane}
+        onClose={() => {
+          onPaneImagePreviewOpenChange?.(false)
+          setPaneDrawerOpen(false)
+        }}
+        imagePreviewOpen={paneImagePreviewOpen}
+        onImagePreviewOpenChange={onPaneImagePreviewOpenChange}
+        onSubscribePaneEvent={onSubscribePaneEvent}
+      />
     </div>
   )
 }

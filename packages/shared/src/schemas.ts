@@ -9,6 +9,13 @@ import {
   type NotificationActionKind,
 } from './notification'
 import { MAX_ACTIVE_AGENTS_PER_SESSION } from './agent'
+import {
+  MAX_PANE_DIFF_FILES,
+  MAX_PANE_IMAGES,
+  PANE_ALLOWED_IMAGE_MIME_TYPES,
+  PANE_ASSET_ID_RE,
+  PANE_ID_RE,
+} from './session-pane'
 import { DEFAULT_NATIVE_SYSTEM_CONFIG, type NativeSystemConfig } from './native-system'
 import type { TriggerDetailBlock, TriggerProgressSnapshot } from './router'
 
@@ -920,3 +927,294 @@ export function normalizeNativeSystemConfig(raw: unknown): NativeSystemConfig {
     clipboardHistory: Boolean(rec.clipboardHistory),
   }
 }
+
+// ---- Session Dynamic Pane Schemas (Phase 33.1) ----
+
+export const SessionPaneIdSchema = z
+  .string()
+  .trim()
+  .regex(PANE_ID_RE, '分栏 ID 格式非法（仅限字母/数字/._-，最长 64 字符）')
+  .refine((v) => !v.includes('..') && !v.includes('/') && !v.includes('\\'), '分栏 ID 不可包含路径分隔符')
+
+export const SessionPaneAssetIdSchema = z
+  .string()
+  .trim()
+  .regex(PANE_ASSET_ID_RE, '资产 ID 格式非法（仅限字母/数字/._-，最长 81 字符）')
+  .refine((v) => !v.includes('..') && !v.includes('/') && !v.includes('\\'), '资产 ID 不可包含路径分隔符')
+
+export const SessionPaneKindSchema = z.enum(['markdown', 'image', 'diff', 'code', 'structured'])
+export const SessionPanePlacementSchema = z.enum(['auto', 'tab', 'split-right', 'maximize'])
+export const SessionPaneStatusSchema = z.enum(['ready', 'streaming', 'error'])
+export const SessionPaneImageMimeSchema = z.enum(PANE_ALLOWED_IMAGE_MIME_TYPES)
+export const SessionPaneImageSourceSchema = z.enum([
+  'workspace-file',
+  'session-attachment',
+  'pane-asset',
+])
+export const SessionPaneImageModeSchema = z.enum(['single', 'gallery', 'compare'])
+export const SessionPaneDiffSourceSchema = z.enum(['inline', 'before-after', 'git'])
+export const SessionPaneDiffViewModeSchema = z.enum(['unified', 'split'])
+export const SessionPaneGitScopeSchema = z.enum(['working-tree', 'staged', 'range'])
+export const SessionPaneStructuredFormatSchema = z.enum(['json', 'table', 'log'])
+export const SessionPaneUpdateOpSchema = z.enum(['replace', 'append', 'patch', 'meta', 'refresh'])
+
+export const SessionPaneHighlightLinesSchema = z
+  .tuple([z.number().int().min(1), z.number().int().min(1)])
+  .refine(([start, end]) => end >= start, 'highlightLines 结束行必须 >= 起始行')
+
+export const SessionPaneImageInputSchema = z
+  .object({
+    source: SessionPaneImageSourceSchema,
+    path: z.string().min(1).max(2048).optional(),
+    attachmentId: z.string().min(1).max(120).optional(),
+    dataBase64: z.string().min(1).optional(),
+    assetId: SessionPaneAssetIdSchema.optional(),
+    name: z.string().min(1).max(160).optional(),
+    caption: z.string().max(500).optional(),
+    snapshot: z.boolean().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.source === 'workspace-file' && !val.path?.trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'workspace-file 图片缺少 path', path: ['path'] })
+    }
+    if (val.source === 'session-attachment' && !val.attachmentId?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'session-attachment 图片缺少 attachmentId',
+        path: ['attachmentId'],
+      })
+    }
+    if (val.source === 'pane-asset' && !val.dataBase64?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'pane-asset 图片缺少 dataBase64',
+        path: ['dataBase64'],
+      })
+    }
+  })
+
+export const SessionPaneStructuredTableDataSchema = z.object({
+  columns: z
+    .array(
+      z.union([
+        z.string().min(1).max(120),
+        z.object({
+          key: z.string().min(1).max(120),
+          label: z.string().min(1).max(120).optional(),
+          align: z.enum(['left', 'center', 'right']).optional(),
+        }),
+      ])
+    )
+    .max(64),
+  rows: z.array(z.union([z.array(z.unknown()), z.record(z.string(), z.unknown())])).max(2000),
+})
+
+export const SessionPaneStructuredLogEntrySchema = z.object({
+  ts: z.union([z.number().finite(), z.string()]).optional(),
+  level: z.enum(['debug', 'info', 'warn', 'error']).optional(),
+  source: z.string().max(120).optional(),
+  message: z.string(),
+})
+
+export const SessionPaneStructuredLogDataSchema = z.object({
+  entries: z.array(SessionPaneStructuredLogEntrySchema).max(5000),
+})
+
+export function validateStructuredPaneData(
+  format: 'json' | 'table' | 'log',
+  data: unknown
+): { ok: true; data: unknown } | { ok: false; error: string } {
+  if (format === 'json') {
+    if (data === undefined) {
+      return { ok: false, error: 'structured json 分栏缺少 data' }
+    }
+    return { ok: true, data }
+  }
+  if (format === 'table') {
+    return validateWithSchema(SessionPaneStructuredTableDataSchema, data)
+  }
+  return validateWithSchema(SessionPaneStructuredLogDataSchema, data)
+}
+
+export const SessionPaneOpenInputSchema = z
+  .object({
+    paneId: SessionPaneIdSchema.optional(),
+    title: z.string().trim().min(1, '分栏标题不能为空').max(64, '分栏标题最长 64 字'),
+    kind: SessionPaneKindSchema,
+    placement: SessionPanePlacementSchema.optional(),
+    focus: z.boolean().optional(),
+    pinned: z.boolean().optional(),
+    content: z.string().optional(),
+    tocEnabled: z.boolean().optional(),
+    code: z.string().optional(),
+    language: z.string().max(48).optional(),
+    filePath: z.string().min(1).max(2048).optional(),
+    highlightLines: SessionPaneHighlightLinesSchema.optional(),
+    snapshot: z.boolean().optional(),
+    imageMode: SessionPaneImageModeSchema.optional(),
+    images: z.array(SessionPaneImageInputSchema).max(MAX_PANE_IMAGES).optional(),
+    diffSource: SessionPaneDiffSourceSchema.optional(),
+    unifiedDiff: z.string().optional(),
+    before: z.string().optional(),
+    after: z.string().optional(),
+    gitScope: SessionPaneGitScopeSchema.optional(),
+    baseRef: z.string().max(128).optional(),
+    headRef: z.string().max(128).optional(),
+    paths: z.array(z.string().min(1).max(1024)).max(50).optional(),
+    diffViewMode: SessionPaneDiffViewModeSchema.optional(),
+    format: SessionPaneStructuredFormatSchema.optional(),
+    data: z.unknown().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.kind === 'markdown' && val.content === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'markdown 分栏缺少 content', path: ['content'] })
+    }
+    if (val.kind === 'code' && val.code === undefined && !val.filePath) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'code 分栏需提供 code 或 filePath', path: ['code'] })
+    }
+    if (val.kind === 'image' && (!val.images || val.images.length === 0)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'image 分栏至少需要 1 张图片', path: ['images'] })
+    }
+    if (val.kind === 'structured') {
+      const format = val.format ?? 'json'
+      const check = validateStructuredPaneData(format, val.data)
+      if (!check.ok) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: check.error, path: ['data'] })
+      }
+    }
+  })
+
+export const SessionPaneUpdateInputSchema = z.object({
+  paneId: SessionPaneIdSchema,
+  op: SessionPaneUpdateOpSchema.optional(),
+  expectedRevision: z.number().int().positive().optional(),
+  title: z.string().trim().min(1).max(64).optional(),
+  pinned: z.boolean().optional(),
+  focus: z.boolean().optional(),
+  tocEnabled: z.boolean().optional(),
+  content: z.string().optional(),
+  code: z.string().optional(),
+  language: z.string().max(48).optional(),
+  filePath: z.string().min(1).max(2048).optional(),
+  highlightLines: SessionPaneHighlightLinesSchema.optional(),
+  separator: z.string().max(32).optional(),
+  oldText: z.string().optional(),
+  newText: z.string().optional(),
+  replaceAll: z.boolean().optional(),
+  imageMode: SessionPaneImageModeSchema.optional(),
+  images: z.array(SessionPaneImageInputSchema).max(MAX_PANE_IMAGES).optional(),
+  diffSource: SessionPaneDiffSourceSchema.optional(),
+  diffViewMode: SessionPaneDiffViewModeSchema.optional(),
+  unifiedDiff: z.string().optional(),
+  before: z.string().optional(),
+  after: z.string().optional(),
+  gitScope: SessionPaneGitScopeSchema.optional(),
+  baseRef: z.string().max(128).optional(),
+  headRef: z.string().max(128).optional(),
+  paths: z.array(z.string().min(1).max(1024)).max(50).optional(),
+  format: SessionPaneStructuredFormatSchema.optional(),
+  data: z.unknown().optional(),
+})
+
+export const SessionPaneCloseInputSchema = z
+  .object({
+    paneId: SessionPaneIdSchema.optional(),
+    all: z.boolean().optional(),
+  })
+  .refine((val) => val.all === true || Boolean(val.paneId), '未指定 all: true 时必须提供 paneId')
+
+export const SessionPaneSummarySchema = z.object({
+  id: SessionPaneIdSchema,
+  sessionId: z.string().min(1).max(120),
+  title: z.string().min(1).max(64),
+  kind: SessionPaneKindSchema,
+  status: SessionPaneStatusSchema,
+  revision: z.number().int().positive(),
+  order: z.number().int().nonnegative(),
+  pinned: z.boolean().optional(),
+  unread: z.boolean().optional(),
+  trustLevel: z.enum(['trusted-user', 'untrusted-trigger']).optional(),
+  sourceHint: z.string().max(240).optional(),
+  approxBytes: z.number().int().nonnegative(),
+  createdAt: z.number().finite(),
+  updatedAt: z.number().finite(),
+})
+
+export const SessionPaneImageItemSchema = z.object({
+  assetId: SessionPaneAssetIdSchema,
+  name: z.string().min(1).max(160),
+  caption: z.string().max(500).optional(),
+  mimeType: SessionPaneImageMimeSchema,
+  sizeBytes: z.number().int().nonnegative(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  source: SessionPaneImageSourceSchema,
+  workspaceRelPath: z.string().max(2048).optional(),
+  attachmentId: z.string().max(120).optional(),
+  snapshotted: z.boolean().optional(),
+})
+
+export const SessionPaneDiffFileSchema = z.object({
+  path: z.string().min(1).max(2048),
+  oldPath: z.string().min(1).max(2048).optional(),
+  status: z.enum(['added', 'modified', 'deleted', 'renamed']),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+  unifiedDiff: z.string(),
+  language: z.string().max(48).optional(),
+  isBinary: z.boolean().optional(),
+  truncated: z.boolean().optional(),
+})
+
+export const SessionPaneGitMetaSchema = z.object({
+  scope: SessionPaneGitScopeSchema,
+  baseRef: z.string().max(128).optional(),
+  headRef: z.string().max(128).optional(),
+  paths: z.array(z.string().max(1024)).max(50).optional(),
+})
+
+export const SessionPanePayloadSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('markdown'),
+    content: z.string(),
+    tocEnabled: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal('code'),
+    code: z.string(),
+    language: z.string().max(48).optional(),
+    filePath: z.string().max(2048).optional(),
+    highlightLines: SessionPaneHighlightLinesSchema.optional(),
+    snapshotted: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal('image'),
+    mode: SessionPaneImageModeSchema,
+    items: z.array(SessionPaneImageItemSchema).max(MAX_PANE_IMAGES),
+  }),
+  z.object({
+    kind: z.literal('diff'),
+    source: SessionPaneDiffSourceSchema,
+    viewMode: SessionPaneDiffViewModeSchema,
+    gitMeta: SessionPaneGitMetaSchema.optional(),
+    files: z.array(SessionPaneDiffFileSchema).max(MAX_PANE_DIFF_FILES),
+    truncated: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal('structured'),
+    format: SessionPaneStructuredFormatSchema,
+    data: z.unknown(),
+  }),
+])
+
+export const SessionPaneDetailSchema = SessionPaneSummarySchema.extend({
+  payload: SessionPanePayloadSchema,
+})
+
+export const SessionPaneManifestSchema = z.object({
+  version: z.literal(1),
+  sessionId: z.string().min(1).max(120),
+  paneRevision: z.number().int().nonnegative(),
+  panes: z.array(SessionPaneSummarySchema),
+})
+

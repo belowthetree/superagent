@@ -198,7 +198,7 @@ export function sanitizeAttachmentName(name: string, ext: string): string {
   return base.length > 80 ? base.slice(0, 80) : base
 }
 
-async function writeAtomicBinary(filePath: string, data: Buffer): Promise<void> {
+export async function writeAtomicBinary(filePath: string, data: Buffer): Promise<void> {
   await fsp.mkdir(path.dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
   await fsp.writeFile(tmpPath, data)
@@ -1085,6 +1085,9 @@ export class AgentSessionStore {
       ...(detail.tabArchived && detail.tabArchivedAt !== undefined
         ? { tabArchivedAt: detail.tabArchivedAt }
         : {}),
+      ...(detail.openPaneCount && detail.openPaneCount > 0
+        ? { openPaneCount: detail.openPaneCount }
+        : {}),
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
       messageCount: detail.messages.filter((m) => m.kind !== 'summary' && m.kind !== 'error').length,
@@ -1117,7 +1120,8 @@ export class AgentSessionStore {
         prev.pinned === meta.pinned &&
         prev.unread === meta.unread &&
         prev.archived === meta.archived &&
-        prev.tabArchived === meta.tabArchived
+        prev.tabArchived === meta.tabArchived &&
+        prev.openPaneCount === meta.openPaneCount
       ) {
         index[pos] = meta
         this.indexCache = index
@@ -1269,6 +1273,36 @@ export class AgentSessionStore {
     if (!isValidSessionId(sessionId)) return null
     const index = await this.readIndex()
     return index.find((m) => m.id === sessionId) ?? null
+  }
+
+  /**
+   * 仅更新会话轻量分栏计数 `openPaneCount`（`0` 时移除字段），走串行写队列同步
+   * `sessionCache`、`<sessionId>.json` 与 `index.json`，避免后续消息 `extractMeta` 覆盖抹除。
+   */
+  async updateSessionOpenPaneCount(
+    sessionId: string,
+    openPaneCount: number
+  ): Promise<AgentSessionMeta | null> {
+    if (!isValidSessionId(sessionId)) return null
+    const normalized =
+      typeof openPaneCount === 'number' && Number.isFinite(openPaneCount) && openPaneCount > 0
+        ? Math.floor(openPaneCount)
+        : 0
+    return this.enqueue(async () => {
+      const raw = await this.loadSessionRaw(sessionId)
+      if (!raw) return null
+      const prev = raw.openPaneCount && raw.openPaneCount > 0 ? raw.openPaneCount : 0
+      if (prev === normalized) {
+        return this.extractMeta(raw)
+      }
+      if (normalized > 0) {
+        raw.openPaneCount = normalized
+      } else {
+        delete raw.openPaneCount
+      }
+      await this.writeSessionUnlocked(raw)
+      return this.extractMeta(raw)
+    })
   }
 
   private async loadSessionRaw(sessionId: string): Promise<AgentSessionDetail | null> {

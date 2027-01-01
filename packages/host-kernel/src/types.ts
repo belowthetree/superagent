@@ -16,6 +16,7 @@ import type {
   AgentMemoryEntry,
   AgentMessageProvenance,
   AgentOverlayContext,
+  AgentPaneEvent,
   AgentQuestionRequest,
   AgentQuestionResponse,
   AgentQueuedPromptItem,
@@ -107,6 +108,16 @@ import type {
   RouterViewerDetail,
   RouterViewerOverview,
   SandboxEmitTriggerInput,
+  SessionPaneAssetResult,
+  SessionPaneCloseResult,
+  SessionPaneDetail,
+  SessionPaneGetOptions,
+  SessionPaneImageMimeType,
+  SessionPaneListResult,
+  SessionPaneReadAssetOptions,
+  SessionPaneReorderResult,
+  SessionPaneRestoreResult,
+  SessionPaneSummary,
   SessionUsageSummary,
   ShowDesktopScope,
   SimpleRect,
@@ -181,6 +192,8 @@ export interface AgentTool<TInput = unknown, TOutput = unknown> {
   visibility?: 'all' | 'worker' | 'router'
   /** 仅在 `runtimeId` 为空或 `'builtin'` 时暴露，避免重复注入到外部 ACP 或 External MCP。 */
   builtinRuntimeOnly?: boolean
+  /** 仅在绑定真实 UI 会话的上下文中暴露（在 `external-mcp` 等无 UI 合成会话中硬拒绝）。 */
+  requiresUiSession?: boolean
   timeoutMs?: number
   pluginId?: string
   serverId?: string
@@ -486,6 +499,31 @@ export interface AgentServiceContract {
     sessionId: string,
     attachmentId: string
   ): Promise<import('@superagent/shared').AgentImageAttachmentData | null>
+  listSessionPanes(sessionId: string): Promise<SessionPaneListResult>
+  getSessionPane(
+    sessionId: string,
+    paneId: string,
+    opts?: SessionPaneGetOptions
+  ): Promise<SessionPaneDetail | null>
+  readPaneAsset(
+    sessionId: string,
+    paneId: string,
+    assetId: string,
+    opts?: SessionPaneReadAssetOptions
+  ): Promise<SessionPaneAssetResult>
+  closeSessionPane(sessionId: string, paneId: string): Promise<SessionPaneCloseResult>
+  closeAllSessionPanes(sessionId: string): Promise<SessionPaneCloseResult>
+  restoreSessionPane(sessionId: string, paneId?: string): Promise<SessionPaneRestoreResult>
+  reorderSessionPanes(
+    sessionId: string,
+    orderedPaneIds: string[]
+  ): Promise<SessionPaneReorderResult>
+  refreshSessionPane(sessionId: string, paneId: string): Promise<SessionPaneDetail | null>
+  setSessionPanePinned(
+    sessionId: string,
+    paneId: string,
+    pinned: boolean
+  ): Promise<SessionPaneSummary | null>
   suggestFiles(req: AgentFileSuggestionsRequest): Promise<AgentFileSuggestionsResponse>
   listMemories(): Promise<AgentMemoryEntry[]>
   addMemory(text: string, tags?: string[], sourceSessionId?: string): Promise<AgentMemoryEntry>
@@ -672,6 +710,17 @@ export interface HostRuntimeDeps {
     defaultPath?: string,
     opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }
   ) => Promise<string[]>
+  resizeImageForRemote?: (input: {
+    buffer: Buffer
+    mimeType: SessionPaneImageMimeType
+    maxEdgePx: number
+    maxBytes: number
+  }) => Promise<{
+    buffer: Buffer
+    mimeType: SessionPaneImageMimeType
+    width: number
+    height: number
+  } | null>
   getAllWindows?: () => Electron.BrowserWindow[]
   toggleOverlayView?: (
     view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
@@ -1073,6 +1122,7 @@ declare module '@deepseek-ai/cordis' {
     'agent:sessions-updated': (event: AgentSessionsUpdatedEvent) => void
     'agent:session-actions-updated': (state: AgentSessionActionsState) => void
     'agent:memories-updated': (entries: AgentMemoryEntry[]) => void
+    'agent:pane-event': (event: AgentPaneEvent) => void
     'agent:tools-updated': () => void
     'agent:emergency-stop': () => void
     'router:updated': () => void

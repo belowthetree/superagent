@@ -298,16 +298,22 @@ export async function scanWithNativeBarcodeScanner(): Promise<string | null> {
 
 export type MobileBackAction =
   | 'close-pair-modal'
+  | 'close-pane-image-preview'
+  | 'close-pane-drawer'
   | 'exit-chat'
   | 'exit-router'
   | 'minimize-app'
 
 export function resolveMobileBackAction(state: {
   pairModalOpen: boolean
+  paneImagePreviewOpen?: boolean
+  paneDrawerOpen?: boolean
   activeChatSessionId: string | null
   activeRouterId: string | null
 }): MobileBackAction {
   if (state.pairModalOpen) return 'close-pair-modal'
+  if (state.paneImagePreviewOpen) return 'close-pane-image-preview'
+  if (state.paneDrawerOpen) return 'close-pane-drawer'
   if (state.activeChatSessionId) return 'exit-chat'
   if (state.activeRouterId) return 'exit-router'
   return 'minimize-app'

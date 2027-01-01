@@ -83,6 +83,15 @@ import {
   type ReplaceAgentTabResult,
   type RestoreAgentTabResult,
   type RouterTrustLevel,
+  type SessionPaneAssetResult,
+  type SessionPaneCloseResult,
+  type SessionPaneDetail,
+  type SessionPaneGetOptions,
+  type SessionPaneListResult,
+  type SessionPaneReadAssetOptions,
+  type SessionPaneReorderResult,
+  type SessionPaneRestoreResult,
+  type SessionPaneSummary,
   type SessionUsageSummary,
   type SubagentProfile,
   type TrialMountResult,
@@ -98,6 +107,12 @@ import type {
   AgentToolContext,
 } from '@superagent/host-kernel'
 import { AgentSessionStore, detectImageFormatFromBuffer, sanitizeAttachmentName } from './session-store'
+import { SessionPaneStore } from './pane-store'
+import {
+  SESSION_PANE_MCP_PROMPT_GUIDANCE,
+  SESSION_PANE_PROMPT_GUIDANCE,
+  registerSessionPaneTools,
+} from './pane-tools'
 import {
   AgentToolRegistry,
   registerBuiltinDesktopTools,
@@ -365,6 +380,7 @@ export class AgentService extends Service implements AgentServiceContract {
   ]
 
   readonly sessionStore: AgentSessionStore
+  readonly paneStore: SessionPaneStore
   readonly toolRegistry: AgentToolRegistry
   readonly widgetPipeline: WidgetPipelineEngine
   readonly mcpManager: McpClientManager
@@ -456,6 +472,20 @@ export class AgentService extends Service implements AgentServiceContract {
       this.ownerCtx.get('gateway')?.broadcast('agent:memories-updated', entries)
     })
     this.toolRegistry = new AgentToolRegistry()
+    this.paneStore = new SessionPaneStore({
+      sessionStore: this.sessionStore,
+      resizeImageForRemote: () => this.ownerCtx.hostDeps.resizeImageForRemote,
+      onPaneEvent: (ev) => {
+        if (this.state.disposed) return
+        this.ownerCtx.emit('agent:pane-event', ev)
+        this.ownerCtx.get('gateway')?.broadcast('agent:pane-event', ev)
+      },
+      onOpenPaneCountChanged: (sessionId) => {
+        if (this.state.disposed) return
+        this.broadcastSessionsUpdated('updated', { sessionId })
+      },
+    })
+    registerSessionPaneTools(this.toolRegistry, this.paneStore)
     this.widgetPipeline = new WidgetPipelineEngine(ctx)
     this.mcpManager = new McpClientManager(this.toolRegistry)
     this.loopbackMcp = new HostToolMcpBridge()
@@ -1442,6 +1472,41 @@ export class AgentService extends Service implements AgentServiceContract {
     gw.expose('agent.pickImages', (defaultPath?: string) => this.pickImages(defaultPath))
     gw.expose('agent.readImageAttachment', (sessionId: string, attachmentId: string) =>
       this.readImageAttachment(sessionId, attachmentId)
+    )
+    gw.expose('agent.listSessionPanes', (sessionId: string) =>
+      this.listSessionPanes(sessionId)
+    )
+    gw.expose(
+      'agent.getSessionPane',
+      (sessionId: string, paneId: string, opts?: SessionPaneGetOptions) =>
+        this.getSessionPane(sessionId, paneId, opts)
+    )
+    gw.expose(
+      'agent.readPaneAsset',
+      (sessionId: string, paneId: string, assetId: string, opts?: SessionPaneReadAssetOptions) =>
+        this.readPaneAsset(sessionId, paneId, assetId, opts)
+    )
+    gw.expose('agent.closeSessionPane', (sessionId: string, paneId: string) =>
+      this.closeSessionPane(sessionId, paneId)
+    )
+    gw.expose('agent.closeAllSessionPanes', (sessionId: string) =>
+      this.closeAllSessionPanes(sessionId)
+    )
+    gw.expose('agent.restoreSessionPane', (sessionId: string, paneId?: string) =>
+      this.restoreSessionPane(sessionId, paneId)
+    )
+    gw.expose(
+      'agent.reorderSessionPanes',
+      (sessionId: string, orderedPaneIds: string[]) =>
+        this.reorderSessionPanes(sessionId, orderedPaneIds)
+    )
+    gw.expose('agent.refreshSessionPane', (sessionId: string, paneId: string) =>
+      this.refreshSessionPane(sessionId, paneId)
+    )
+    gw.expose(
+      'agent.setSessionPanePinned',
+      (sessionId: string, paneId: string, pinned: boolean) =>
+        this.setSessionPanePinned(sessionId, paneId, pinned)
     )
     gw.expose('agent.suggestFiles', (req: AgentFileSuggestionsRequest) =>
       this.suggestFiles(req)
@@ -2923,6 +2988,7 @@ export class AgentService extends Service implements AgentServiceContract {
       if (ok) {
         if (opts?.deleteSessions && targetSessionIds.length > 0) {
           await this.usageStore.deleteSessions(targetSessionIds).catch(() => undefined)
+          await this.paneStore.deleteSessions(targetSessionIds).catch(() => undefined)
         }
         await this.broadcastWorkspaces()
         if (opts?.deleteSessions && targetSessionIds.length > 0) {
@@ -3028,6 +3094,58 @@ export class AgentService extends Service implements AgentServiceContract {
       ...(found.attachment.height !== undefined ? { height: found.attachment.height } : {}),
       name: found.attachment.name,
     }
+  }
+
+  listSessionPanes(sessionId: string): Promise<SessionPaneListResult> {
+    return this.paneStore.listPanes(sessionId)
+  }
+
+  getSessionPane(
+    sessionId: string,
+    paneId: string,
+    opts?: SessionPaneGetOptions
+  ): Promise<SessionPaneDetail | null> {
+    return this.paneStore.getPane(sessionId, paneId, opts)
+  }
+
+  readPaneAsset(
+    sessionId: string,
+    paneId: string,
+    assetId: string,
+    opts?: SessionPaneReadAssetOptions
+  ): Promise<SessionPaneAssetResult> {
+    return this.paneStore.readPaneAsset(sessionId, paneId, assetId, opts)
+  }
+
+  closeSessionPane(sessionId: string, paneId: string): Promise<SessionPaneCloseResult> {
+    return this.paneStore.closePane(sessionId, { paneId })
+  }
+
+  closeAllSessionPanes(sessionId: string): Promise<SessionPaneCloseResult> {
+    return this.paneStore.closePane(sessionId, { all: true })
+  }
+
+  restoreSessionPane(sessionId: string, paneId?: string): Promise<SessionPaneRestoreResult> {
+    return this.paneStore.restoreClosedPane(sessionId, paneId)
+  }
+
+  reorderSessionPanes(
+    sessionId: string,
+    orderedPaneIds: string[]
+  ): Promise<SessionPaneReorderResult> {
+    return this.paneStore.reorderPanes(sessionId, orderedPaneIds)
+  }
+
+  refreshSessionPane(sessionId: string, paneId: string): Promise<SessionPaneDetail | null> {
+    return this.paneStore.refreshPane(sessionId, paneId)
+  }
+
+  setSessionPanePinned(
+    sessionId: string,
+    paneId: string,
+    pinned: boolean
+  ): Promise<SessionPaneSummary | null> {
+    return this.paneStore.setPanePinned(sessionId, paneId, pinned)
   }
 
   async suggestFiles(req: AgentFileSuggestionsRequest): Promise<AgentFileSuggestionsResponse> {
@@ -3164,6 +3282,7 @@ export class AgentService extends Service implements AgentServiceContract {
         const ok = await this.sessionStore.deleteSession(sessionId)
         if (ok) {
           await this.usageStore.deleteSessions(idsToTeardown).catch(() => undefined)
+          await this.paneStore.deleteSessions(idsToTeardown).catch(() => undefined)
           this.broadcastSessionsUpdated('group-deleted', { sessionId })
         }
         return ok
@@ -3726,6 +3845,7 @@ export class AgentService extends Service implements AgentServiceContract {
         const res = await this.sessionStore.deleteSessionGroup(targetId)
         if (res.ok) {
           await this.usageStore.deleteSessions(memberIds).catch(() => undefined)
+          await this.paneStore.deleteSessions(memberIds).catch(() => undefined)
           this.broadcastSessionsUpdated('group-deleted', { groupId: res.groupId })
         }
         return res
@@ -3945,6 +4065,7 @@ export class AgentService extends Service implements AgentServiceContract {
       q.resolve({ action: 'cancel' })
     }
     this.widgetPipeline.disposePendingTrials('Emergency stop / shutdown')
+    this.paneStore.dispose()
     for (const pending of this.pendingDeltaFrames.values()) {
       clearTimeout(pending.timer)
     }
@@ -5096,6 +5217,12 @@ export class AgentService extends Service implements AgentServiceContract {
         disallowUnattendedMode: run.trustLevel === 'untrusted-trigger' || sessionTainted,
       })
 
+      const hasPaneMcpTool =
+        !req.internalRouterRun && allowedMcpToolNames.has('session__pane__open')
+      const workerSystemPrompt = hasPaneMcpTool
+        ? SESSION_PANE_MCP_PROMPT_GUIDANCE
+        : undefined
+
       await adapter.sendTurn(
         {
           sessionId: run.sessionId,
@@ -5120,7 +5247,7 @@ export class AgentService extends Service implements AgentServiceContract {
                   : {}),
               }
             : {}),
-          systemPrompt: req.internalRouterRun?.systemPrompt,
+          systemPrompt: req.internalRouterRun?.systemPrompt ?? workerSystemPrompt,
           turnSystemHint: req.internalRouterRun?.turnSystemHint ?? workerRouterHint,
         },
         emit,
@@ -5208,6 +5335,7 @@ export class AgentService extends Service implements AgentServiceContract {
       routerLabel?: string
       correlationId?: string
       hasReportTool?: boolean
+      hasPaneTool?: boolean
     }
   ): string {
     const snap = this.ownerCtx.inspectHost.getSnapshot()
@@ -5254,6 +5382,10 @@ export class AgentService extends Service implements AgentServiceContract {
         })}`,
         '工作区工具提示：内置智体可使用 `fs.list_dir`（默认含 `.github` 等隐藏目录）、`fs.read_file` 与 `shell.exec`（受审批策略管控）检查当前工作区文件与运行只读命令。'
       )
+    }
+
+    if (routerContext?.hasPaneTool) {
+      lines.push(SESSION_PANE_PROMPT_GUIDANCE)
     }
 
     if (routerContext?.hasReportTool) {
@@ -5392,6 +5524,8 @@ export class AgentService extends Service implements AgentServiceContract {
       !routerSpec &&
       Boolean(sessionParentRouterId || req.callerRouterId || req.correlationId) &&
       toolDefs.some((d) => d.function.name === 'session.report_to_router')
+    const hasPaneTool =
+      !routerSpec && toolDefs.some((d) => d.function.name === 'session.pane.open')
     const systemPrompt = routerSpec
       ? routerSpec.systemPrompt
       : this.buildSystemPrompt(req.activeDisplayId, workspace, {
@@ -5399,6 +5533,7 @@ export class AgentService extends Service implements AgentServiceContract {
           routerLabel: req.provenance?.senderLabel,
           correlationId: req.correlationId,
           hasReportTool,
+          hasPaneTool,
         })
     const maxSteps = Math.max(1, routerSpec?.maxSteps ?? cfg.maxSteps ?? 12)
     const failureCounts = new Map<string, number>()

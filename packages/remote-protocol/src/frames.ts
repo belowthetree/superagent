@@ -10,6 +10,8 @@ import type {
   NotificationCenterState,
   RemotePermission,
   RouterViewerRouterSummary,
+  SessionPaneClosedSummary,
+  SessionPaneSummary,
   SessionUsageSummary,
 } from '@superagent/shared'
 
@@ -91,6 +93,7 @@ export interface RemoteSessionSummary {
   unread: boolean
   status: 'waiting-approval' | 'running' | 'unread' | 'idle'
   messageCount: number
+  openPaneCount?: number
   lastPreview?: string
   updatedAt: number
 }
@@ -163,6 +166,8 @@ export interface TimelineFetchResult {
   pendingApprovals: AgentApprovalRequest[]
   pendingQuestions: AgentQuestionRequest[]
   usage: SessionUsageSummary | null
+  panes?: SessionPaneSummary[]
+  recentlyClosedPanes?: SessionPaneClosedSummary[]
 }
 
 export interface TimelineSubscribeParams {

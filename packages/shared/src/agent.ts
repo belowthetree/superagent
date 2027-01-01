@@ -416,11 +416,27 @@ export const AGENT_TOOL_GROUP_IDS = [
   'widgets',
   'memory',
   'orchestration',
+  'sessionUi',
   'plugins',
   'externalMcp',
 ] as const
 
 export type AgentToolGroupId = (typeof AGENT_TOOL_GROUP_IDS)[number]
+
+export function classifyToolGroup(tool: {
+  name: string
+  source: 'builtin' | 'plugin' | 'mcp'
+}): AgentToolGroupId {
+  if (tool.source === 'plugin') return 'plugins'
+  if (tool.source === 'mcp') return 'externalMcp'
+  if (tool.name.startsWith('widget.') || tool.name === 'plugin.destroy') return 'widgets'
+  if (tool.name.startsWith('memory.')) return 'memory'
+  if (tool.name.startsWith('session.pane.')) return 'sessionUi'
+  if (tool.name.startsWith('router.') || tool.name === 'session.report_to_router') {
+    return 'orchestration'
+  }
+  return 'desktop'
+}
 
 export interface AgentRuntimeToolOverride {
   enabled?: boolean
@@ -440,6 +456,7 @@ export const DEFAULT_AGENT_TOOLS_POLICY: AgentToolsPolicyConfig = {
     widgets: true,
     memory: true,
     orchestration: true,
+    sessionUi: true,
     plugins: true,
     externalMcp: true,
   },
@@ -757,6 +774,7 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
       widgets: true,
       memory: true,
       orchestration: true,
+      sessionUi: true,
       plugins: true,
       externalMcp: true,
     },
@@ -779,6 +797,7 @@ export interface AgentToolSummary {
   inputSchema: Record<string, unknown>
   risk: ToolRiskLevel
   visibility?: 'all' | 'worker' | 'router'
+  requiresUiSession?: boolean
   timeoutMs?: number
   pluginId?: string
   serverId?: string
@@ -1519,6 +1538,8 @@ export interface AgentSessionMeta {
   tabArchived?: boolean
   /** 页签归档时间戳 */
   tabArchivedAt?: number
+  /** 当前会话打开的动态分栏数量（仅存轻量计数，正文与图片独立存盘于 userdata/agent/panes/） */
+  openPaneCount?: number
   createdAt: number
   updatedAt: number
   messageCount: number

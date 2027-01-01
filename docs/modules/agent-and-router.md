@@ -70,7 +70,16 @@ packages/builtin-plugins/src/
     ├── ComposerFileMentionMenu.tsx   # 输入框 @ 文件联想菜单
     ├── ContextWindowMeter.tsx        # 上下文窗口用量表
     ├── ToolCallDetailsView.tsx       # 工具调用详情展示
-    ├── MarkdownMessage.tsx           # Markdown / KaTeX / 代码高亮消息渲染
+    ├── MarkdownMessage.tsx           # Markdown / KaTeX / 代码高亮消息渲染（支持可选 renderCodeBlock / urlTransform）
+    ├── pane-store.ts                 # SessionPaneStore（panes/<sessionId>/ 瘦身持久化、GC、配额与单向污点粘滞）
+    ├── pane-tools.ts                 # 4 项会话动态分栏工具（session.pane.open / update / close / list）
+    ├── panes/
+    │   ├── SessionPaneWorkspace.tsx  # 单槽/双槽/最大化/抽屉/分段降级工作区（复合键隔离与拖拽调宽）
+    │   ├── MarkdownPaneView.tsx      # Markdown 分栏视图（TOC、不可信外链图拦截、动态加载 Mermaid）
+    │   ├── MermaidBlockView.tsx      # 独立懒加载 Mermaid v13 块（DOMParser SVG 白名单转 React 元素）
+    │   ├── ImagePaneView.tsx         # 图片单图/画廊/滑块卷帘对比（纯色底切换与 Blob URL 即时回收）
+    │   ├── DiffCodePaneView.tsx      # 多文件 Unified/Split Diff 与高亮代码视图（复用 shared Diff 引擎）
+    │   └── StructuredPaneView.tsx    # JSON 树 / 可排序表格 / 分级筛选日志视图
     ├── router/
     │   ├── service.ts                # AgentRouterService（ctx.agentRouter + router.* RPC）
     │   ├── store.ts                  # RouterStore（routers / triggers / dispatches 持久化）
@@ -137,6 +146,14 @@ packages/builtin-plugins/src/
 - `resolveAltDigitTabSwitch` 实现 `Alt + 1..9` 快捷切换（超 9 个页签时 `Alt + 9` 直达末项）。
 - `AgentPanel` 与移动端在普通会话执行 `/new` 或 `/clear` 时均统一调用 `agent.replaceAgentTab`（桌面端经 `resolveClientSlashResetAction` 判定）：将当前页签原对话归档至页签栏「已归档页签」并在原槽位以空白对话原地重开（保留侧栏会话条目与兄弟页签），运行/排队/待审批/待回答态均拦截提示先手动停止；路由会话仍走 `router.executeCommand`（保留 `new` / `clear` 独立命令名以兼容 Hook 过滤）。`shouldAutoArchivePrevOnSlashNew` 仅保留作兼容导出（已 `@deprecated`）。
 
+### 5. 会话动态分栏（`pane-store.ts`、`pane-tools.ts`、`panes/*`）
+
+- **工具契约与作用域隔离**：注册 `session.pane.open` / `update` / `close` / `list`（绑定当前 `sessionId`、无外部 `sessionId` 入参；归属 `sessionUi` 工具分组；`isToolAllowed` 与 `isRouterToolSummaryAllowed` 双顶层对 `requiresUiSession && runtimeId === 'external-mcp'` 硬拒绝；普通路由放行 `!tool.name.startsWith('session.pane.')` 以解耦 `includeDesktopTools`）。
+- **瘦身存储与销毁顺序**：数据落盘至 `userdata/agent/panes/<sessionId>/`（`manifest.json` + `items/<paneId>.json` + `assets/<assetId>.<ext>`），与主对话文件解耦；`session-store.ts` 提供串行锁 `updateSessionOpenPaneCount` 并于 `extractMeta` 保冷加载保真（不触碰 `AgentSessionViewCursor`）；含软保留栈（最多 `5` 条，计入 `64 MiB` 配额）、按含扩展名保留集 GC 孤儿资产与 `paneStore.deleteSessions(memberIds)` 联动销毁（标销毁 → 清 `48ms` timer → 队列尾 `fsp.rm`）。
+- **安全与污点粘滞**：`ScopeGuard` 校验三白名单路径；图片魔数仅放行位图（拒 SVG）；Git Diff 无 shell `execFile` + `--no-ext-diff --no-textconv --` + Ref 正则；`untrusted-trigger` 单向污点粘滞，对落盘及 `restoreClosedPane` 全文剥离外链 `http(s)://` 图片（HTML 实体/平衡括号/引用块感知），不发内联 `appendDelta`，并由 `refreshSessionPane` 硬拒本地读（`UNTRUSTED_LOCAL_READ_FORBIDDEN`）；桌面 `MarkdownPaneView` 额外叠加 `urlTransform` 双保险。
+- **9 项 Host RPC 与实时事件**：`agent.listSessionPanes`、`getSessionPane`、`readPaneAsset`（支持 `maxEdgePx` 与 `HostRuntimeDeps.resizeImageForRemote` DI）、`closeSessionPane`、`closeAllSessionPanes`、`restoreSessionPane`、`reorderSessionPanes`、`refreshSessionPane`、`setSessionPanePinned`；实时增量经独立事件 `agent:pane-event`（`48ms` 合并节流）推送，`emergencyStopAndCleanup()` 清理定时器，`AgentPanel` 监听 `host:rebooted` 重拉。
+- **分包与 UI 隔离**：通用 `MarkdownMessage.tsx` 不静态引入 `mermaid`；`MermaidBlockView.tsx`（Mermaid v13 纯 SVG + `DOMParser` 白名单递归映射 React 元素，动态读 `--desk-*` / `THEME_PRESETS`）仅由 `MarkdownPaneView.tsx` 懒加载，确保其余 8 类非聊天 `WindowRole`（含 `agent-settings`、`tray-popup`）零引入。`SessionPaneWorkspace` 状态按 `${sessionId}\0${paneId}` 复合键隔离同名 `paneId`，支持窄窗 3 档降级、`Ctrl+\` 输入法兼容、`Ctrl+Shift+M` 最大化、`Esc` 分层退出及全关恢复入口。
+
 ---
 
 ## 五、多路由编排层（`plugin-agent/router/*`）
@@ -175,7 +192,9 @@ packages/builtin-plugins/src/
 - [`../13-指令Hook与总控路由长期记忆策略.md`](../13-指令Hook与总控路由长期记忆策略.md)
 - [`../14-路由Agent技能系统与工具使用指引.md`](../14-路由Agent技能系统与工具使用指引.md)
 - [`../16-会话多Agent页签与路由协同管理.md`](../16-会话多Agent页签与路由协同管理.md)
+- [`../20-聊天界面Agent动态分栏展示方案.md`](../20-聊天界面Agent动态分栏展示方案.md)
 - [`../../tests/phase9-agent.test.ts`](../../tests/phase9-agent.test.ts)
+- [`../../tests/phase33-session-dynamic-panes.test.ts`](../../tests/phase33-session-dynamic-panes.test.ts)
 - [`../../tests/phase13-agent-router.test.ts`](../../tests/phase13-agent-router.test.ts)
 - [`../../tests/phase16-router-viewer.test.ts`](../../tests/phase16-router-viewer.test.ts)
 - [`../../tests/phase17-dsh-acp.test.ts`](../../tests/phase17-dsh-acp.test.ts)

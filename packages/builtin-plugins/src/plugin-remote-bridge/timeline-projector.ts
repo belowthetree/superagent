@@ -3,11 +3,14 @@ import type {
   TimelineFetchParams,
   TimelineFetchResult,
 } from '@superagent/remote-protocol'
-import type {
-  AgentEvent,
-  AgentSessionMessage,
-  AgentSessionMeta,
-  AgentToolCallRecord,
+import {
+  PANE_REMOTE_BUDGET_BYTES,
+  type AgentEvent,
+  type AgentPaneEvent,
+  type AgentSessionMessage,
+  type AgentSessionMeta,
+  type AgentToolCallRecord,
+  type SessionPaneDetail,
 } from '@superagent/shared'
 
 export const TOOL_CALL_BUDGET_BYTES = 64 * 1024 // 64 KiB
@@ -595,6 +598,264 @@ export function trimAgentEventForRemote(ev: AgentEvent): AgentEvent {
   return out
 }
 
+/**
+ * 裁剪远程 `agent.getSessionPane` 返回载荷，确保不超出 `PANE_REMOTE_BUDGET_BYTES`（默认 512 KiB）。
+ * 多文件 Diff 优先保留全部文件元数据，仅清空非主文件或截断超限正文并置 `truncated: true`。
+ */
+export function trimPaneDetailForRemote(
+  detail: SessionPaneDetail,
+  maxBytes = PANE_REMOTE_BUDGET_BYTES
+): SessionPaneDetail {
+  const safeMax = Math.max(4 * 1024, Math.min(PANE_REMOTE_BUDGET_BYTES, Math.floor(maxBytes)))
+  const sanitized = redactLargeDataUrls(detail) as SessionPaneDetail
+  if (jsonByteLength(sanitized) <= safeMax) return sanitized
+
+  const overheadReserve = 4096
+  const payloadBudget = Math.max(1024, safeMax - overheadReserve)
+
+  if (sanitized.payload.kind === 'markdown') {
+    const cut = truncateUtf8String(sanitized.payload.content, payloadBudget)
+    return {
+      ...sanitized,
+      payload: { ...sanitized.payload, content: cut.text },
+    }
+  }
+  if (sanitized.payload.kind === 'code') {
+    const cut = truncateUtf8String(sanitized.payload.code, payloadBudget)
+    return {
+      ...sanitized,
+      payload: { ...sanitized.payload, code: cut.text },
+    }
+  }
+  if (sanitized.payload.kind === 'diff') {
+    const files = sanitized.payload.files
+    const nonEmptyIdx = files.findIndex((f) => f.unifiedDiff && f.unifiedDiff.length > 0)
+    const keepIdx = nonEmptyIdx >= 0 ? nonEmptyIdx : 0
+    // Pass 1: preserve metadata for all files, clear secondary unifiedDiff bodies
+    let trimmedFiles = files.map((f, idx) =>
+      idx === keepIdx ? { ...f } : { ...f, unifiedDiff: '' }
+    )
+    let candidate: SessionPaneDetail = {
+      ...sanitized,
+      payload: { ...sanitized.payload, files: trimmedFiles, truncated: true },
+    }
+    if (jsonByteLength(candidate) <= safeMax) return candidate
+
+    // Pass 2: truncate the kept file's unifiedDiff
+    if (trimmedFiles[keepIdx]?.unifiedDiff) {
+      const cut = truncateUtf8String(
+        trimmedFiles[keepIdx].unifiedDiff,
+        Math.max(1024, Math.floor(payloadBudget * 0.6))
+      )
+      trimmedFiles = trimmedFiles.map((f, idx) =>
+        idx === keepIdx ? { ...f, unifiedDiff: cut.text, truncated: true } : f
+      )
+      candidate = {
+        ...sanitized,
+        payload: { ...sanitized.payload, files: trimmedFiles, truncated: true },
+      }
+      if (jsonByteLength(candidate) <= safeMax) return candidate
+    }
+
+    // Pass 3: keep metadata-only summary slices
+    const slimFiles = trimmedFiles.map((f) => ({
+      ...f,
+      unifiedDiff: '',
+      truncated: true,
+    }))
+    return {
+      ...sanitized,
+      payload: { ...sanitized.payload, files: slimFiles, truncated: true },
+    }
+  }
+  if (sanitized.payload.kind === 'structured') {
+    const rawData = sanitized.payload.data
+    if (sanitized.payload.format === 'table' && rawData && typeof rawData === 'object' && !Array.isArray(rawData)) {
+      const rec = rawData as { columns?: unknown; rows?: unknown[] }
+      const rows = Array.isArray(rec.rows) ? [...rec.rows] : []
+      while (rows.length > 0) {
+        const next: SessionPaneDetail = {
+          ...sanitized,
+          payload: { kind: 'structured', format: 'table', data: { ...rec, rows } },
+        }
+        if (jsonByteLength(next) <= safeMax) return next
+        rows.length = Math.floor(rows.length / 2)
+      }
+    }
+    if (sanitized.payload.format === 'log') {
+      const entries = Array.isArray(rawData)
+        ? [...rawData]
+        : rawData && typeof rawData === 'object' && Array.isArray((rawData as { entries?: unknown[] }).entries)
+          ? [...(rawData as { entries: unknown[] }).entries]
+          : []
+      while (entries.length > 0) {
+        const nextData = Array.isArray(rawData)
+          ? entries
+          : { ...(rawData as Record<string, unknown>), entries }
+        const next: SessionPaneDetail = {
+          ...sanitized,
+          payload: { kind: 'structured', format: 'log', data: nextData },
+        }
+        if (jsonByteLength(next) <= safeMax) return next
+        entries.length = Math.floor(entries.length / 2)
+      }
+    }
+    const preview = truncateUtf8String(safeSerializeValue(rawData), Math.floor(payloadBudget * 0.6)).text
+    return {
+      ...sanitized,
+      payload: {
+        kind: 'structured',
+        format: sanitized.payload.format,
+        data: { truncated: true, preview },
+      },
+    }
+  }
+  return sanitized
+}
+
+/**
+ * 裁剪实时 `agent:pane-event`；超过 `EVENT_BUDGET_BYTES`（256 KiB）的 `appendDelta` 降级为 `payloadDeferred: true`。
+ */
+export function trimPaneEventForRemote(
+  ev: AgentPaneEvent,
+  maxBytes = EVENT_BUDGET_BYTES
+): AgentPaneEvent {
+  const sanitized = redactLargeDataUrls(ev) as AgentPaneEvent
+  if (jsonByteLength(sanitized) <= maxBytes) return sanitized
+  if (sanitized.type === 'pane-updated' && sanitized.appendDelta) {
+    const { appendDelta: _drop, ...rest } = sanitized
+    return { ...rest, payloadDeferred: true }
+  }
+  return sanitized
+}
+
+interface BufferedPaneAppend {
+  event: Extract<AgentPaneEvent, { type: 'pane-updated' }>
+  bytes: number
+}
+
+/**
+ * 面向远程链路的分栏 `pane-updated` 追加事件 48ms 合并器：
+ * 连续相同 `(sessionId, paneId)` 且版本链衔接的 `appendDelta` 合并为单帧推送；超 256 KiB 降级 `payloadDeferred: true`。
+ */
+export class PaneEventCoalescer {
+  private readonly buffers = new Map<string, BufferedPaneAppend>()
+  private timer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(
+    private readonly emit: (event: AgentPaneEvent) => void,
+    private readonly delayMs = STREAM_COALESCE_MS,
+    private readonly maxBytes = EVENT_BUDGET_BYTES
+  ) {}
+
+  push(event: AgentPaneEvent): void {
+    if (event.type === 'pane-updated' && event.appendDelta) {
+      const key = `${event.sessionId}\0${event.pane.id}`
+      const existing = this.buffers.get(key)
+      if (
+        existing &&
+        existing.event.appendDelta &&
+        existing.event.pane.revision === event.appendDelta.expectedBaseRevision
+      ) {
+        const prevDelta = existing.event.appendDelta
+        const sep = event.appendDelta.separator ?? ''
+        const mergedText = prevDelta.text
+          ? `${prevDelta.text}${sep}${event.appendDelta.text}`
+          : event.appendDelta.text
+        const nextBytes = byteLength(mergedText)
+        if (nextBytes > this.maxBytes) {
+          const { appendDelta: _drop, ...rest } = event
+          this.buffers.set(key, {
+            event: { ...rest, payloadDeferred: true },
+            bytes: nextBytes,
+          })
+        } else {
+          this.buffers.set(key, {
+            event: {
+              ...event,
+              appendDelta: {
+                expectedBaseRevision: prevDelta.expectedBaseRevision,
+                text: mergedText,
+                ...(prevDelta.separator !== undefined ? { separator: prevDelta.separator } : {}),
+              },
+            },
+            bytes: nextBytes,
+          })
+        }
+        this.schedule()
+        return
+      }
+      if (existing) {
+        this.buffers.delete(key)
+        this.emit(existing.event)
+      }
+      const nextBytes = byteLength(event.appendDelta.text)
+      if (nextBytes > this.maxBytes) {
+        const { appendDelta: _drop, ...rest } = event
+        this.buffers.set(key, {
+          event: { ...rest, payloadDeferred: true },
+          bytes: nextBytes,
+        })
+      } else {
+        this.buffers.set(key, { event, bytes: nextBytes })
+      }
+      this.schedule()
+      return
+    }
+
+    this.flushSession(event.sessionId)
+    this.emit(event)
+  }
+
+  flushSession(sessionId: string): void {
+    const prefix = `${sessionId}\0`
+    const out: BufferedPaneAppend[] = []
+    for (const [key, entry] of this.buffers.entries()) {
+      if (key.startsWith(prefix)) {
+        out.push(entry)
+        this.buffers.delete(key)
+      }
+    }
+    for (const item of out) {
+      this.emit(item.event)
+    }
+    if (this.buffers.size === 0 && this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+  }
+
+  flushAll(): void {
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+    if (this.buffers.size === 0) return
+    const items = Array.from(this.buffers.values())
+    this.buffers.clear()
+    for (const item of items) {
+      this.emit(item.event)
+    }
+  }
+
+  dispose(): void {
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+    this.buffers.clear()
+  }
+
+  private schedule(): void {
+    if (this.timer) return
+    this.timer = setTimeout(() => {
+      this.timer = null
+      this.flushAll()
+    }, this.delayMs)
+    if (typeof this.timer.unref === 'function') this.timer.unref()
+  }
+}
+
 interface IdempotencyEntry<T> {
   promise: Promise<T>
   createdAt: number
@@ -844,14 +1105,25 @@ export class TimelineProjector {
     )
 
     if (typeof agent.getSessionTimelineSlice === 'function') {
-      const [sliced, usage] = await Promise.all([
+      const [sliced, usage, paneList] = await Promise.all([
         agent.getSessionTimelineSlice(sessionId, {
           beforeMessageId: params.beforeMessageId,
           limit,
           ...(cursorEligible ? { cursorLastMessageId: cursor!.lastMessageId ?? null } : {}),
         }),
         agent.getSessionUsage(sessionId).catch(() => null),
+        typeof agent.listSessionPanes === 'function'
+          ? agent.listSessionPanes(sessionId).catch(() => null)
+          : Promise.resolve(null),
       ])
+      const paneFields = paneList
+        ? {
+            panes: paneList.panes,
+            ...(paneList.recentlyClosed && paneList.recentlyClosed.length > 0
+              ? { recentlyClosedPanes: paneList.recentlyClosed }
+              : {}),
+          }
+        : {}
 
       if (!sliced) {
         return {
@@ -868,6 +1140,7 @@ export class TimelineProjector {
           pendingApprovals,
           pendingQuestions,
           usage,
+          ...paneFields,
         }
       }
 
@@ -883,6 +1156,7 @@ export class TimelineProjector {
           pendingApprovals,
           pendingQuestions,
           usage,
+          ...paneFields,
         }
       }
 
@@ -906,13 +1180,25 @@ export class TimelineProjector {
         pendingApprovals,
         pendingQuestions,
         usage,
+        ...paneFields,
       }
     }
 
-    const [detail, usage] = await Promise.all([
+    const [detail, usage, paneList] = await Promise.all([
       agent.getSession(sessionId),
       agent.getSessionUsage(sessionId).catch(() => null),
+      typeof agent.listSessionPanes === 'function'
+        ? agent.listSessionPanes(sessionId).catch(() => null)
+        : Promise.resolve(null),
     ])
+    const paneFields = paneList
+      ? {
+          panes: paneList.panes,
+          ...(paneList.recentlyClosed && paneList.recentlyClosed.length > 0
+            ? { recentlyClosedPanes: paneList.recentlyClosed }
+            : {}),
+        }
+      : {}
 
     if (!detail) {
       return {
@@ -929,6 +1215,7 @@ export class TimelineProjector {
         pendingApprovals,
         pendingQuestions,
         usage,
+        ...paneFields,
       }
     }
 
@@ -948,6 +1235,7 @@ export class TimelineProjector {
         pendingApprovals,
         pendingQuestions,
         usage,
+        ...paneFields,
       }
     }
 
@@ -990,6 +1278,7 @@ export class TimelineProjector {
       pendingApprovals,
       pendingQuestions,
       usage,
+      ...paneFields,
     }
   }
 }

@@ -173,7 +173,7 @@ describe('Phase 13: Router Agent & Pluggable Trigger Architecture', () => {
     const def = routers.find((r) => r.id === DEFAULT_SEARCH_ROUTER_ID)
     expect(def).toBeDefined()
     expect(def?.scope.mode).toBe('all')
-    expect(def?.toolPolicy.allow).toEqual(['router.*', 'widget.*'])
+    expect(def?.toolPolicy.allow).toEqual(['router.*', 'widget.*', 'session.pane.*'])
     expect(def?.toolPolicy.includeDesktopTools).toBe(true)
 
     const allowedRoot = path.join(dir, 'allowed-root')

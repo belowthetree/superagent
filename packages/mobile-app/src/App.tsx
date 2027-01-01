@@ -39,9 +39,23 @@ export const App: React.FC = () => {
   const [activeTimeline, setActiveTimeline] = useState<TimelineSessionState | null>(null)
   const [pairModalOpen, setPairModalOpen] = useState(false)
   const [pairInitialUri, setPairInitialUri] = useState('')
+  const [paneDrawerOpen, setPaneDrawerOpen] = useState(false)
+  const [paneImagePreviewOpen, setPaneImagePreviewOpen] = useState(false)
   const [themeMode, setThemeMode] = useState<ThemeMode>('system')
-  const backStateRef = useRef({ pairModalOpen, activeChatSessionId, activeRouterId })
-  backStateRef.current = { pairModalOpen, activeChatSessionId, activeRouterId }
+  const backStateRef = useRef({
+    pairModalOpen,
+    paneImagePreviewOpen,
+    paneDrawerOpen,
+    activeChatSessionId,
+    activeRouterId,
+  })
+  backStateRef.current = {
+    pairModalOpen,
+    paneImagePreviewOpen,
+    paneDrawerOpen,
+    activeChatSessionId,
+    activeRouterId,
+  }
 
   useEffect(() => {
     const apply = () => {
@@ -71,6 +85,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     manager.setViewingSession(activeChatSessionId)
+    setPaneDrawerOpen(false)
+    setPaneImagePreviewOpen(false)
     if (!activeChatSessionId) {
       setActiveTimeline(null)
       return
@@ -131,6 +147,8 @@ export const App: React.FC = () => {
       onBackButton: () => {
         const action = resolveMobileBackAction(backStateRef.current)
         if (action === 'close-pair-modal') setPairModalOpen(false)
+        else if (action === 'close-pane-image-preview') setPaneImagePreviewOpen(false)
+        else if (action === 'close-pane-drawer') setPaneDrawerOpen(false)
         else if (action === 'exit-chat') setActiveChatSessionId(null)
         else if (action === 'exit-router') setActiveRouterId(null)
         else void minimizeApp()
@@ -237,6 +255,11 @@ export const App: React.FC = () => {
   const handleMarkRead = useCallback(async (sid: string) => {
     await manager.client.markSessionRead(sid)
   }, [manager])
+  const handleSubscribePaneEvent = useCallback(
+    (listener: Parameters<typeof manager.client.onPaneEvent>[0]) =>
+      manager.client.onPaneEvent(listener),
+    [manager]
+  )
 
   return (
     <MobileErrorBoundary variant="screen" title="界面发生异常">
@@ -269,6 +292,11 @@ export const App: React.FC = () => {
           onRespondApproval={handleRespondApproval}
           onRespondQuestion={handleRespondQuestion}
           onMarkRead={handleMarkRead}
+          paneDrawerOpen={paneDrawerOpen}
+          onPaneDrawerOpenChange={setPaneDrawerOpen}
+          paneImagePreviewOpen={paneImagePreviewOpen}
+          onPaneImagePreviewOpenChange={setPaneImagePreviewOpen}
+          onSubscribePaneEvent={handleSubscribePaneEvent}
         />
         </MobileErrorBoundary>
       ) : activeRouterId ? (

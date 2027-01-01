@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_ROUTER_TOOL_POLICY,
   THEME_PRESETS,
+  classifyToolGroup,
   getDeckDirections,
   type AgentToolGroupId,
   type AgentToolSummary,
@@ -21,6 +22,8 @@ import type { AgentSessionStore } from './session-store'
 import type { WidgetPipelineEngine } from './widget-pipeline'
 import { registerBuiltinWorkspaceTools } from './workspace-tools'
 
+export { classifyToolGroup }
+
 export interface ToolFilterOptions {
   callerKind?: 'worker' | 'router'
   toolPolicy?: RouterToolPolicy
@@ -28,17 +31,6 @@ export interface ToolFilterOptions {
   hasParentRouter?: boolean
   toolsConfig?: AgentToolsPolicyConfig
   runtimeId?: string
-}
-
-export function classifyToolGroup(tool: Pick<AgentTool, 'name' | 'source'>): AgentToolGroupId {
-  if (tool.source === 'plugin') return 'plugins'
-  if (tool.source === 'mcp') return 'externalMcp'
-  if (tool.name.startsWith('widget.') || tool.name === 'plugin.destroy') return 'widgets'
-  if (tool.name.startsWith('memory.')) return 'memory'
-  if (tool.name.startsWith('router.') || tool.name === 'session.report_to_router') {
-    return 'orchestration'
-  }
-  return 'desktop'
 }
 
 export function matchToolPattern(pattern: string, toolName: string): boolean {
@@ -50,7 +42,7 @@ export function matchToolPattern(pattern: string, toolName: string): boolean {
 }
 
 export function isRouterToolSummaryAllowed(
-  tool: Pick<AgentToolSummary, 'name' | 'source' | 'visibility'>,
+  tool: Pick<AgentToolSummary, 'name' | 'source' | 'visibility' | 'requiresUiSession'>,
   opts?: {
     toolPolicy?: RouterToolPolicy
     skillsEnabled?: boolean
@@ -58,6 +50,9 @@ export function isRouterToolSummaryAllowed(
     runtimeId?: string
   }
 ): boolean {
+  if (tool.requiresUiSession && opts?.runtimeId === 'external-mcp') {
+    return false
+  }
   if (opts?.toolsConfig) {
     if (opts.toolsConfig.enabled === false) return false
     if (opts.runtimeId && opts.toolsConfig.perRuntime) {
@@ -103,6 +98,7 @@ export function isRouterToolSummaryAllowed(
   if (
     tool.source === 'builtin' &&
     !tool.name.startsWith('router.') &&
+    !tool.name.startsWith('session.pane.') &&
     !policy.includeDesktopTools
   ) {
     return false
@@ -143,6 +139,9 @@ export class AgentToolRegistry {
   }
 
   isToolAllowed(tool: AgentTool, filter?: ToolFilterOptions): boolean {
+    if (tool.requiresUiSession && filter?.runtimeId === 'external-mcp') {
+      return false
+    }
     if (filter?.toolsConfig) {
       if (filter.toolsConfig.enabled === false) return false
       const group = classifyToolGroup(tool)
@@ -194,6 +193,7 @@ export class AgentToolRegistry {
         inputSchema: t.inputSchema,
         risk: t.risk,
         visibility: t.visibility ?? 'all',
+        ...(t.requiresUiSession ? { requiresUiSession: true } : {}),
         timeoutMs: t.timeoutMs,
         pluginId: t.pluginId,
         serverId: t.serverId,

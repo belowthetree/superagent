@@ -22,7 +22,7 @@ packages/host-kernel/
 │   ├── shell-context.c           # Windows 原生 Shell 剪贴板、属性与右键菜单辅助进程（sa-shell-context.exe）
 │   └── win-launcher.c            # Windows 启动包装器（sa-win-launcher.exe）
 └── src/
-    ├── index.ts                  # 包导出入口（types + 全部 20 个 services/* 模块）
+    ├── index.ts                  # 包导出入口（types + 26 个对外导出 services/* 模块）
     ├── types.ts                  # Cordis Context / Events 模块扩充与全部服务契约接口
     ├── bootstrap.ts              # Electron 主进程入口、窗口池管理、热重启、看门狗与逃生舱
     ├── workers/
@@ -80,7 +80,7 @@ packages/host-kernel/
 
 ---
 
-## 四、服务与控制器清单（20 个 `src/services/*` 模块）
+## 四、服务与控制器清单（27 个 `src/services/*.ts` 模块）
 
 ### 1. 核心平台与配置
 
@@ -185,6 +185,8 @@ packages/host-kernel/
 | `notifications.*` | `notification-center.ts` | `notifications.getState/dismiss/dismissAll/clearHistory/setFolded/toggleDrawer/openHistory/triggerAction` |
 | `nativeSystem.*` / `sysNotify.*` / `media.*` / `audio.*` / `quickSettings.*` / `clipboardHistory.*` | `native-system-services.ts` | 各子系统开关配置（仅宿主内部）、Windows 通知读取/激活/清除、SMTC 媒体控制、CoreAudio 混音、快速设置与加密剪贴板历史/OCR |
 | `shell.*` | `bootstrap.ts` | `shell.syncTheme`、`shell.getAppearance/setAppearance`、`shell.openAgentSettings`、`shell.toggleEditMode`、`shell.getExternalEdgeDrawers`、`shell.rebootHost`、`shell.openRecovery`、`shell.exitPanicMode`、`shell.quit` |
+
+- **宿主运行时依赖扩展（`types.ts` / `bootstrap.ts`）**：`AgentTool` 支持 `requiresUiSession?: boolean`（供 `tool-registry` 双顶层对 `external-mcp` 硬拒）；`HostRuntimeDeps` 新增可选 `resizeImageForRemote`（`bootstrap.ts` 基于 Electron `nativeImage` 实现，PNG/WebP 优先 `toPNG()` 保透明通道，超预算回退 JPEG `[85, 72, 58]`），确保 `builtin-plugins` 零 `electron` 依赖并支撑单测 mock。
 
 ---
 

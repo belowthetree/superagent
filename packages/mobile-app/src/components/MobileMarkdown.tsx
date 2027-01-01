@@ -17,6 +17,7 @@ import { MobileErrorBoundary } from './ErrorBoundary'
 export interface MobileMarkdownProps {
   content: string
   className?: string
+  urlTransform?: (url: string, key: string) => string
 }
 
 type MarkdownProps = React.ComponentProps<typeof ReactMarkdown>
@@ -48,7 +49,7 @@ const REHYPE_PLUGINS_PLAIN: NonNullable<MarkdownProps['rehypePlugins']> = [
 ]
 
 export const MobileMarkdown: React.FC<MobileMarkdownProps> = React.memo(
-  ({ content, className }) => {
+  ({ content, className, urlTransform }) => {
     const rawText = typeof content === 'string' ? content : content == null ? '' : String(content)
     const processed = useMemo(() => {
       try {
@@ -68,7 +69,7 @@ export const MobileMarkdown: React.FC<MobileMarkdownProps> = React.memo(
           <ReactMarkdown
             remarkPlugins={hasMath ? REMARK_PLUGINS_MATH : REMARK_PLUGINS_PLAIN}
             rehypePlugins={hasMath ? REHYPE_PLUGINS_MATH : REHYPE_PLUGINS_PLAIN}
-            urlTransform={safeMarkdownUrlTransform}
+            urlTransform={urlTransform ?? safeMarkdownUrlTransform}
             components={{
               a: ({ href, children, node: _node, ...rest }) =>
                 href ? (

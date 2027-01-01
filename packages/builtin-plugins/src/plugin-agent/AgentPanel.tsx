@@ -15,7 +15,9 @@ import {
   ListPlus,
   Loader2,
   PanelLeft,
+  PanelRight,
   RefreshCw,
+  RotateCcw,
   Send,
   Settings,
   Shield,
@@ -129,6 +131,11 @@ import {
 import { ContextWindowMeter } from './ContextWindowMeter'
 import { SessionSwitcherModal } from './SessionSwitcherModal'
 import { LongTermMemoryModal } from './LongTermMemoryModal'
+import {
+  SessionPaneWorkspace,
+  resolvePaneEscapeAction,
+  useSessionPanesState,
+} from './panes/SessionPaneWorkspace'
 import {
   CLOSED_SESSION_SWITCHER,
   buildRecentSwitchableSessions,
@@ -828,6 +835,28 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       ? { mountedIds: [activeSessionId], lruOrder: [activeSessionId] }
       : { mountedIds: [], lruOrder: [] }
   )
+  const paneBodyContainerRef = useRef<HTMLDivElement>(null)
+  const [paneBodyWidth, setPaneBodyWidth] = useState(0)
+
+  useEffect(() => {
+    const el = paneBodyContainerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width ?? 0
+      setPaneBodyWidth(Math.round(w))
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const paneState = useSessionPanesState({
+    rpc,
+    activeSessionId,
+    active,
+    exiting,
+    variant: isHome ? 'home' : 'modal',
+    containerWidth: paneBodyWidth,
+  })
 
   const setSessionPagination = useCallback(
     (sessionId: string, pagination: AgentSessionViewPagination | undefined) => {
@@ -1895,7 +1924,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               cur.archived !== curMeta.archived ||
               cur.pinned !== curMeta.pinned ||
               cur.unread !== curMeta.unread ||
-              cur.workspaceId !== curMeta.workspaceId
+              cur.workspaceId !== curMeta.workspaceId ||
+              cur.openPaneCount !== curMeta.openPaneCount
             if (!changed) return cur
             return {
               ...cur,
@@ -1911,6 +1941,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               pinned: curMeta.pinned,
               unread: curMeta.unread,
               workspaceId: curMeta.workspaceId,
+              ...(curMeta.openPaneCount !== undefined
+                ? { openPaneCount: curMeta.openPaneCount }
+                : { openPaneCount: undefined }),
             }
           })
         })
@@ -2842,6 +2875,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         setFileMentionDismissed(true)
         return
       }
+      const paneEscAction = resolvePaneEscapeAction({
+        hasPanes: paneState.panes.length > 0,
+        maximized: paneState.maximized,
+        layoutMode: paneState.layoutMode,
+        expanded: paneState.expanded,
+      })
+      if (paneEscAction === 'unmaximize') {
+        e.preventDefault()
+        paneState.setMaximized(false)
+        return
+      }
+      if (paneEscAction === 'close-drawer') {
+        e.preventDefault()
+        paneState.setExpanded(false, true)
+        return
+      }
       if (modelPickerOpen) return
       if (isHome) return
       e.preventDefault()
@@ -2857,6 +2906,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     reasoningPopoverOpen,
     policyPopoverOpen,
     modelPickerOpen,
+    paneState.panes.length,
+    paneState.maximized,
+    paneState.layoutMode,
+    paneState.expanded,
+    paneState.setMaximized,
+    paneState.setExpanded,
   ])
 
   const acpRuntimeEntries = useMemo(
@@ -4607,6 +4662,43 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           </button>
         )}
 
+        {paneState.panes.length > 0 ? (
+          <button
+            type="button"
+            data-session-pane-toggle="true"
+            onClick={() => paneState.toggleExpanded()}
+            className={`desk-btn desk-btn-sm desk-pressable relative ${
+              paneState.isWorkspaceVisible ? 'desk-btn-primary' : 'desk-btn-ghost'
+            }`}
+            title={l('切换动态分栏 (Ctrl+\\)', 'Toggle dynamic panes (Ctrl+\\)')}
+          >
+            <PanelRight size={13} />
+            <span>{l('分栏', 'Panes')}</span>
+            <span className="tabular-nums opacity-85">{paneState.panes.length}</span>
+            {!paneState.isWorkspaceVisible && paneState.unreadCount > 0 && (
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ background: 'var(--desk-info)' }}
+              />
+            )}
+          </button>
+        ) : paneState.recentlyClosed.length > 0 ? (
+          <button
+            type="button"
+            data-session-pane-restore="true"
+            onClick={() => paneState.restoreClosedPane()}
+            className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
+            title={l(
+              '恢复最近关闭分栏：{title}',
+              'Restore recently closed pane: {title}',
+              { title: paneState.recentlyClosed[0].title }
+            )}
+          >
+            <RotateCcw size={13} />
+            <span>{l('恢复分栏', 'Restore pane')}</span>
+          </button>
+        ) : null}
+
         <button
           onClick={() => (memoryModalOpen ? closeMemoryModal() : openMemoryModal())}
           className={`desk-btn desk-btn-sm desk-pressable ${memoryModalOpen ? 'desk-btn-primary' : 'desk-btn-ghost'}`}
@@ -4825,6 +4917,46 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               </div>
             )
           })()}
+          {paneState.panes.length > 0 && paneState.layoutMode === 'segmented' && (
+            <div
+              className="px-3 py-1.5 shrink-0 flex justify-center"
+              style={{ borderBottom: '1px solid var(--desk-separator)' }}
+            >
+              <div className="desk-segmented">
+                <button
+                  type="button"
+                  data-active={paneState.segmentedTab === 'chat' ? 'true' : 'false'}
+                  onClick={() => paneState.setSegmentedTab('chat')}
+                  className="desk-segmented-item"
+                >
+                  {l('对话', 'Chat')}
+                </button>
+                <button
+                  type="button"
+                  data-active={paneState.segmentedTab === 'pane' ? 'true' : 'false'}
+                  onClick={() => paneState.setSegmentedTab('pane')}
+                  className="desk-segmented-item"
+                >
+                  <span>{l('分栏', 'Panes')}</span>
+                  <span className="tabular-nums">{paneState.panes.length}</span>
+                </button>
+              </div>
+            </div>
+          )}
+          <div ref={paneBodyContainerRef} className="flex-1 min-h-0 min-w-0 flex relative overflow-hidden">
+          <div
+            className={
+              paneState.panes.length > 0 &&
+              paneState.layoutMode === 'segmented' &&
+              paneState.segmentedTab === 'pane'
+                ? 'absolute inset-0 flex flex-col min-h-0 invisible pointer-events-none'
+                : `flex-1 flex flex-col min-h-0 min-w-0 ${
+                    paneState.panes.length > 0 && paneState.expanded && paneState.layoutMode === 'split'
+                      ? 'min-w-[360px]'
+                      : ''
+                  }`
+            }
+          >
           {keepAlivePool.mountedIds.length === 0 || !activeSessionId ? (
             <ConversationStream
               activeSessionId={activeSessionId}
@@ -6188,6 +6320,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </div>
             </div>
           </div>
+          </div>
+          <SessionPaneWorkspace
+            controller={paneState}
+            rpc={rpc}
+            containerWidth={paneBodyWidth}
+            onCopyText={copyTextToClipboard}
+            onPreviewImage={handleStreamPreviewImage}
+          />
+          </div>
         </section>
       </div>
       {memoryModalOpen && (
@@ -6281,7 +6422,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     >
       <div
         data-desk-panel
-        className={`relative w-full max-w-[1060px] h-[min(calc(var(--desk-overlay-vh,100vh)_*_0.82),760px)] flex flex-col overflow-hidden desk-modal ${motionClass(exiting, 'pop')}`}
+        className={`relative w-full ${
+          !isHome && paneState.expanded && paneState.panes.length > 0
+            ? 'max-w-[min(92vw,1440px)]'
+            : 'max-w-[1060px]'
+        } h-[min(calc(var(--desk-overlay-vh,100vh)_*_0.82),760px)] flex flex-col overflow-hidden desk-modal ${motionClass(exiting, 'pop')}`}
       >
         {panelBody}
       </div>

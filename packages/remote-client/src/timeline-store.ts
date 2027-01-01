@@ -4,10 +4,13 @@ import type {
   AgentApprovalRequest,
   AgentEvent,
   AgentMessageBlock,
+  AgentPaneEvent,
   AgentQuestionRequest,
   AgentQueuedPromptItem,
   AgentSessionMessage,
   AgentSessionMeta,
+  SessionPaneClosedSummary,
+  SessionPaneSummary,
   SessionUsageSummary,
 } from '@superagent/shared'
 
@@ -29,6 +32,8 @@ export interface TimelineSessionState {
   pendingApprovals: AgentApprovalRequest[]
   pendingQuestions: AgentQuestionRequest[]
   usage: SessionUsageSummary | null
+  panes?: SessionPaneSummary[]
+  recentlyClosedPanes?: SessionPaneClosedSummary[]
 }
 
 export type TimelineListener = (sessionId: string, state: TimelineSessionState) => void
@@ -159,6 +164,22 @@ export function normalizeTimelineSessionState(
       ? (raw.pendingQuestions as AgentQuestionRequest[])
       : [],
     usage: isPlainObject(raw.usage) ? (raw.usage as unknown as SessionUsageSummary) : null,
+    ...(Array.isArray(raw.panes)
+      ? {
+          panes: raw.panes.filter(
+            (p): p is SessionPaneSummary =>
+              isPlainObject(p) && typeof p.id === 'string' && typeof p.kind === 'string'
+          ),
+        }
+      : {}),
+    ...(Array.isArray(raw.recentlyClosedPanes)
+      ? {
+          recentlyClosedPanes: raw.recentlyClosedPanes.filter(
+            (r): r is SessionPaneClosedSummary =>
+              isPlainObject(r) && typeof r.id === 'string' && typeof r.title === 'string'
+          ),
+        }
+      : {}),
   }
 }
 
@@ -201,9 +222,14 @@ export class TimelineStore {
       : undefined
     let next: TimelineSessionState
 
+    const mergedPanes = result.panes ?? prev?.panes
+    const mergedClosedPanes =
+      result.recentlyClosedPanes ?? (result.panes !== undefined ? undefined : prev?.recentlyClosedPanes)
+
     if (result.freshness === 'current' && prev) {
+      const { panes: _dropPanes, recentlyClosedPanes: _dropClosed, ...prevBase } = prev
       next = {
-        ...prev,
+        ...prevBase,
         sessionMeta: result.sessionMeta ?? prev.sessionMeta,
         latestMessageId: result.latestMessageId ?? prev.latestMessageId,
         lastEventSeq: Math.max(prev.lastEventSeq, result.lastEventSeq),
@@ -212,10 +238,13 @@ export class TimelineStore {
         pendingApprovals: safeApprovals,
         pendingQuestions: safeQuestions,
         usage: result.usage,
+        ...(mergedPanes !== undefined ? { panes: mergedPanes } : {}),
+        ...(mergedClosedPanes !== undefined ? { recentlyClosedPanes: mergedClosedPanes } : {}),
       }
     } else if (opts?.isOlderPage && prev && safeResultMessages) {
+      const { panes: _dropPanes, recentlyClosedPanes: _dropClosed, ...prevBase } = prev
       next = {
-        ...prev,
+        ...prevBase,
         sessionMeta: result.sessionMeta ?? prev.sessionMeta,
         messages: mergeMessagesPrepend(safeResultMessages, prev.messages),
         hasOlder: Boolean(result.hasOlder),
@@ -226,6 +255,8 @@ export class TimelineStore {
         pendingApprovals: safeApprovals,
         pendingQuestions: safeQuestions,
         usage: result.usage,
+        ...(mergedPanes !== undefined ? { panes: mergedPanes } : {}),
+        ...(mergedClosedPanes !== undefined ? { recentlyClosedPanes: mergedClosedPanes } : {}),
       }
     } else {
       const isStaleFetch = Boolean(
@@ -303,6 +334,8 @@ export class TimelineStore {
         pendingApprovals: safeApprovals,
         pendingQuestions: safeQuestions,
         usage: result.usage,
+        ...(mergedPanes !== undefined ? { panes: mergedPanes } : {}),
+        ...(mergedClosedPanes !== undefined ? { recentlyClosedPanes: mergedClosedPanes } : {}),
       }
     }
 
@@ -467,6 +500,73 @@ export class TimelineStore {
         break
     }
 
+    this.sessions.set(ev.sessionId, next)
+    this.emit(ev.sessionId, next)
+    return next
+  }
+
+  applyPaneEvent(ev: AgentPaneEvent, seq?: number): TimelineSessionState {
+    const prev: TimelineSessionState = this.sessions.get(ev.sessionId) ?? {
+      sessionId: ev.sessionId,
+      sessionMeta: null,
+      messages: [],
+      hasOlder: false,
+      nextBeforeMessageId: null,
+      latestMessageId: null,
+      lastEventSeq: 0,
+      activeRun: null,
+      queue: [],
+      pendingApprovals: [],
+      pendingQuestions: [],
+      usage: null,
+      panes: [],
+    }
+    const nextSeq = seq !== undefined ? Math.max(prev.lastEventSeq, seq) : prev.lastEventSeq
+    let nextPanes = prev.panes ? [...prev.panes] : []
+    let nextClosed = prev.recentlyClosedPanes ? [...prev.recentlyClosedPanes] : undefined
+
+    if (ev.type === 'pane-opened') {
+      const idx = nextPanes.findIndex((p) => p.id === ev.pane.id)
+      if (idx >= 0) nextPanes[idx] = ev.pane
+      else nextPanes.push(ev.pane)
+      if (nextClosed) {
+        nextClosed = nextClosed.filter((r) => r.id !== ev.pane.id)
+      }
+    } else if (ev.type === 'pane-updated') {
+      const idx = nextPanes.findIndex((p) => p.id === ev.pane.id)
+      if (idx >= 0) nextPanes[idx] = ev.pane
+      else nextPanes.push(ev.pane)
+    } else if (ev.type === 'pane-closed') {
+      const closedSet = new Set(ev.paneIds)
+      nextPanes = nextPanes.filter((p) => !closedSet.has(p.id))
+    } else if (ev.type === 'pane-reordered') {
+      const byId = new Map(nextPanes.map((p) => [p.id, p]))
+      const reordered: SessionPaneSummary[] = []
+      ev.orderedPaneIds.forEach((id, idx) => {
+        const item = byId.get(id)
+        if (item) reordered.push({ ...item, order: idx })
+      })
+      nextPanes = reordered
+    }
+
+    const nextMeta = prev.sessionMeta
+      ? (() => {
+          if (nextPanes.length > 0) {
+            return { ...prev.sessionMeta, openPaneCount: nextPanes.length }
+          }
+          const copy = { ...prev.sessionMeta }
+          delete copy.openPaneCount
+          return copy
+        })()
+      : null
+
+    const next: TimelineSessionState = {
+      ...prev,
+      sessionMeta: nextMeta,
+      lastEventSeq: nextSeq,
+      panes: nextPanes,
+      ...(nextClosed !== undefined ? { recentlyClosedPanes: nextClosed } : {}),
+    }
     this.sessions.set(ev.sessionId, next)
     this.emit(ev.sessionId, next)
     return next

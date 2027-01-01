@@ -16,12 +16,12 @@
 ```text
 packages/remote-client/src/
 ├── index.ts              # 聚合导出
-├── client.ts             # RemoteClient 状态机、重连、订阅管理与统一 RPC 调用
+├── client.ts             # RemoteClient 状态机、重连、订阅管理（含 onPaneEvent 与 AgentPaneEventSchema.safeParse 帧路由）与统一 RPC 调用
 ├── connection-race.ts    # 直连与中继错峰竞速建连（RemoteAuthError / buildRelayClientUrl）
 ├── transport.ts          # WebSocketLike 适配、端点分类与 RawTransport 包装
 ├── heartbeat.ts          # HeartbeatMonitor（心跳保活与前台唤醒探测）
 ├── directory-store.ts    # DirectoryStore（远端目录快照与增量同步）
-├── timeline-store.ts     # TimelineStore（按会话维护消息流、运行快照与游标）
+├── timeline-store.ts     # TimelineStore（按会话维护消息流、panes?/recentlyClosedPanes?、现代宿主权威清空、applyPaneEvent 与游标）
 └── storage.ts            # StoredHostProfile 与可插拔 RemoteClientStorage 接口
 ```
 
@@ -56,13 +56,14 @@ packages/mobile-app/
 │   │   ├── RoutersTab.tsx            # 路由 Agent 列表与状态摘要
 │   │   ├── ActivityTab.tsx           # 待审批、待提问与通知活动中心
 │   │   ├── HostsTab.tsx              # 已配对主机管理、通道状态与诊断日志
-│   │   ├── ChatScreen.tsx            # 移动端会话流、输入框与图片发送
+│   │   ├── ChatScreen.tsx            # 移动端会话流、输入框、分栏胶囊/恢复入口与图片发送
+│   │   ├── MobilePaneDrawer.tsx      # 底部全高动态分栏抽屉（markdown/image/diff/code/structured，零 mermaid）
 │   │   ├── RouterDetailScreen.tsx    # 移动端路由查看器（Hook / Working Agent / Progress）
 │   │   ├── QrScannerModal.tsx        # 基于 jsqr 的扫码配对弹窗
 │   │   ├── ApprovalQuestionCards.tsx # 离座工具审批与提问响应卡片
 │   │   ├── ErrorBoundary.tsx         # 屏幕级/消息级扁平错误边界（防白屏回退与重试）
 │   │   ├── ToolCallCard.tsx          # 工具调用摘要卡片
-│   │   └── MobileMarkdown.tsx        # Markdown / GFM / KaTeX / 高亮渲染
+│   │   └── MobileMarkdown.tsx        # Markdown / GFM / KaTeX / 高亮渲染（支持可选 urlTransform）
 │   └── lib/
 │       ├── host-manager.ts           # HostManager：多主机管理、日志脱敏与生命周期串联
 │       ├── chat-view-model.ts        # 会话时间线视图模型
@@ -87,6 +88,7 @@ packages/mobile-app/
 2. **日志脱敏（`host-manager.ts`）**：`redactSensitiveText()` 自动掩码 `invite=`、`pk=`、`Bearer` 令牌、`apiKey` / `secretKey` / `routeSecret` / `joinToken` / `X-Relay-Join-Token` 等敏感字段。
 3. **明文网络围栏（`network-policy.ts` & `SuperagentNetworkPolicy.kt`）**：仅对 `localhost`、`::1`、`.local` / `.lan` / `.home.arpa` / `.ts.net`、RFC1918 局域网与 Tailscale CGNAT 等私有地址放行 `ws://` / `http://`（应用层载荷始终经 Noise `NK` 端到端加密）。
 4. **本地保活与通知（`SuperagentKeepAliveService.kt` / `SuperagentForegroundBridgePlugin.kt`）**：不依赖 FCM，通过可选前台 `dataSync` 服务与本地高优通知支持离座审批提醒；`MainActivity.kt` 同时支持扫码或 `superagent://` DeepLink 直达配对/会话。
+5. **移动端动态分栏抽屉与返回栈（`MobilePaneDrawer.tsx`、`ChatScreen.tsx`、`native-bridge.ts`）**：`ChatScreen` 维护 `sessionIdRef` 与显式徽标空值分层（防多页签切换异步串栏及 `0 || openPaneCount` 遮蔽恢复入口），顶栏在存在活跃分栏时显示紧凑分栏胶囊（全关且有可恢复历史时显示恢复入口）；抽屉 CSS `.m-drawer` 封装于 `@layer components` 并严格走 `--desk-*` token，透传 `onSubscribePaneEvent` 原地消费 `appendDelta`（`markdown`/`code` 零全量 RPC）、按 `${sessionId}\0${paneId}` 在途去重并实施单调 `revision` 守卫；内容区各子组件按 `${sessionId}:${id}` key 重置局部状态，支持 `markdown`（经 `MobileMarkdown` + 不可信外链图 `urlTransform` 拦截，零 `mermaid` 依赖）、`image`（画廊最大并发 `<= 2`、缩略图 `maxEdgePx: 320`、预览/对比 `maxEdgePx: 1600`、纯色底切换与 Blob URL 回收）、`diff`/`code`（仅从 `@superagent/shared` 复用 `session-pane-diff.ts`，初始遵循 `viewMode ?? 'unified'` 并支持 `fileIndex` 懒加载）与 `structured`（JSON/表格/日志）。`resolveMobileBackAction` 接入返回栈优先级：`close-pair-modal` > `close-pane-image-preview` > `close-pane-drawer` > `exit-chat` > `exit-router` > `minimize-app`。
 
 ---
 
@@ -100,5 +102,7 @@ packages/mobile-app/
 ## 五、相关设计文档与测试
 
 - [`../17-移动端远程连接与APK客户端架构.md`](../17-移动端远程连接与APK客户端架构.md)
+- [`../20-聊天界面Agent动态分栏展示方案.md`](../20-聊天界面Agent动态分栏展示方案.md)
 - [`../../tests/phase32-remote-client.test.ts`](../../tests/phase32-remote-client.test.ts)
 - [`../../tests/phase32-mobile-app.test.ts`](../../tests/phase32-mobile-app.test.ts)
+- [`../../tests/phase33-session-dynamic-panes.test.ts`](../../tests/phase33-session-dynamic-panes.test.ts)
