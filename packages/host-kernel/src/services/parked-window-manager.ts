@@ -45,6 +45,7 @@ interface ParkedWindowEntry {
   lastPayload: ParkedPreviewStatePayload | null
   ready: boolean
   readyTimer?: NodeJS.Timeout | null
+  lastChromeFocused?: boolean
 }
 
 function sendEventToWindow<T>(win: Electron.BrowserWindow, event: string, payload: T): void {
@@ -96,6 +97,16 @@ export class ParkedWindowManager {
       if (entry.window === win) return true
     }
     return false
+  }
+
+  private applyRoundedChromeIfChanged(
+    entry: ParkedWindowEntry,
+    focused: boolean,
+    force = false
+  ): void {
+    if (!force && entry.lastChromeFocused === focused) return
+    entry.lastChromeFocused = focused
+    this.deps.getOsBridge()?.applyWin11RoundedCardChrome(entry.window, focused)
   }
 
   private destroyEntry(hwnd: string): void {
@@ -248,9 +259,7 @@ export class ParkedWindowManager {
         if (entry.window.isDestroyed() || this.entries.get(meta.hwnd) !== entry || this.isDisabled()) {
           return
         }
-        this.deps
-          .getOsBridge()
-          ?.applyWin11RoundedCardChrome(entry.window, Boolean(entry.lastPayload?.focused))
+        this.applyRoundedChromeIfChanged(entry, Boolean(entry.lastPayload?.focused), true)
         this.applyDisplayZOrder(entry.displayId)
       }, 20)
       entry.readyTimer.unref?.()
@@ -354,7 +363,7 @@ export class ParkedWindowManager {
         })
       }
       const isFocused = meta.hwnd === focusedHwnd
-      osb?.applyWin11RoundedCardChrome(entry.window, isFocused)
+      this.applyRoundedChromeIfChanged(entry, isFocused)
       const hasLiveThumbnail = this.applyEntryThumbnail(entry)
       const payload: ParkedPreviewStatePayload = {
         displayId,
@@ -387,7 +396,9 @@ export class ParkedWindowManager {
     list.sort((a, b) => a.layout.zOrder - b.layout.zOrder)
     for (const { entry, layout } of list) {
       const rectPx = this.toPhysicalRect(displayId, layout.windowRectDip)
-      entry.window.setAlwaysOnTop(true, 'floating')
+      if (typeof entry.window.isAlwaysOnTop !== 'function' || !entry.window.isAlwaysOnTop()) {
+        entry.window.setAlwaysOnTop(true, 'floating')
+      }
       osb?.raiseWindowTopmost(entry.window, rectPx)
       if (entry.ready && !entry.window.isVisible()) {
         entry.window.showInactive()
@@ -403,8 +414,10 @@ export class ParkedWindowManager {
     entry.ready = true
     const rectPx = entry.lastLayout ? this.toPhysicalRect(displayId, entry.lastLayout.windowRectDip) : undefined
     const osb = this.deps.getOsBridge()
-    entry.window.setAlwaysOnTop(true, 'floating')
-    osb?.applyWin11RoundedCardChrome(entry.window, true)
+    if (typeof entry.window.isAlwaysOnTop !== 'function' || !entry.window.isAlwaysOnTop()) {
+      entry.window.setAlwaysOnTop(true, 'floating')
+    }
+    this.applyRoundedChromeIfChanged(entry, true)
     osb?.raiseWindowTopmost(entry.window, rectPx)
     entry.window.show()
     entry.window.focus()

@@ -475,9 +475,7 @@ function getParkedPreviousFocus(): ParkedPreviousFocus | null {
 function restoreParkedPreviousFocus(prev: ParkedPreviousFocus): void {
   if (prev.kind === 'explorer') {
     if (explorerWindow && !explorerWindow.isDestroyed()) {
-      explorerWindow.show()
-      explorerWindow.focus()
-      if (!explorerWindow.webContents.isDestroyed()) explorerWindow.webContents.focus()
+      revealAndFocusExplorerWindow(explorerWindow)
     }
     return
   }
@@ -1856,15 +1854,7 @@ const overlayFocusController = new OverlayFocusController({
   focusExternalWindow: (hwnd) => Boolean(hostCtx?.get('osBridge')?.focusWindow(hwnd)),
   focusExplorer: () => {
     if (!isExplorerDeckOpen() || !explorerWindow || explorerWindow.isDestroyed()) return false
-    const osb = hostCtx?.get('osBridge')
-    osb?.raiseWindowNonTopmost(explorerWindow)
-    explorerWindow.show()
-    explorerWindow.focus()
-    if (process.platform === 'win32' && osb) {
-      const hwnd = osb.getWindowHandleString(explorerWindow)
-      if (hwnd) osb.focusWindow(hwnd)
-    }
-    if (!explorerWindow.webContents.isDestroyed()) explorerWindow.webContents.focus()
+    revealAndFocusExplorerWindow(explorerWindow)
     return true
   },
   focusParkedWindow: (hwnd, displayId) =>
@@ -2346,6 +2336,21 @@ function destroyExplorerWindowNow(): void {
   }
 }
 
+function revealAndFocusExplorerWindow(win: BrowserWindow): void {
+  if (win.isDestroyed()) return
+  win.show()
+  win.focus()
+  if (process.platform === 'win32') {
+    const osb = hostCtx?.get('osBridge')
+    if (osb) {
+      osb.raiseWindowNonTopmost(win)
+      const hwnd = osb.getWindowHandleString(win)
+      if (hwnd) osb.focusWindow(hwnd)
+    }
+  }
+  if (!win.webContents.isDestroyed()) win.webContents.focus()
+}
+
 function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
   if (panicActive || isSmokeTest || !isShellPluginEnabled('plugin-file-explorer')) return false
   if (hostCtx?.get('wm') && !hasAnyDeckDisplay()) {
@@ -2374,10 +2379,7 @@ function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
     if (targetPath) {
       sendToWindow(explorerWindow, 'explorer:open-path', { path: targetPath })
     }
-    hostCtx?.get('osBridge')?.raiseWindowNonTopmost(explorerWindow)
-    explorerWindow.show()
-    explorerWindow.focus()
-    if (!explorerWindow.webContents.isDestroyed()) explorerWindow.webContents.focus()
+    revealAndFocusExplorerWindow(explorerWindow)
     hostCtx?.get('gateway')?.broadcast('explorer:visibility-changed', {
       open: true,
       displayId: targetId,
@@ -2450,9 +2452,7 @@ function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
     if (!force && (!electronReady || !rendererReady)) return
     revealed = true
     clearExplorerReadyHandshake()
-    win.show()
-    win.focus()
-    if (!win.webContents.isDestroyed()) win.webContents.focus()
+    revealAndFocusExplorerWindow(win)
     topbarFullscreenController.sync()
   }
   revealPendingExplorerWindow = () => {
