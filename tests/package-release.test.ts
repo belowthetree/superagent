@@ -142,6 +142,26 @@ describe('package-release naming and build.bat integration', () => {
     expect(releaseWorkflow).not.toContain('--no-version')
   })
 
+  it('runs cargo-deny license check on Linux with valid action inputs in release workflow', async () => {
+    const releaseWorkflow = await fs.readFile(
+      path.join(repoRoot, '.github', 'workflows', 'release.yml'),
+      'utf8'
+    )
+    const stepMatch = releaseWorkflow.match(
+      /- name: Check Rust license policy \(cargo-deny\)[\s\S]*?(?=\n\s*- name:|\n\s{2}[a-z]|$)/
+    )
+    expect(stepMatch, 'cargo-deny step should exist in release.yml').not.toBeNull()
+    const stepBlock = stepMatch![0]
+
+    expect(stepBlock).toContain("if: runner.os == 'Linux'")
+    expect(stepBlock).toContain('uses: EmbarkStudios/cargo-deny-action@v2')
+    expect(stepBlock).toContain('manifest-path: native/Cargo.toml')
+    expect(stepBlock).toContain('arguments: --all-features --config native/deny.toml')
+    expect(stepBlock).toContain('command: check')
+    expect(stepBlock).toContain('command-arguments: licenses')
+    expect(stepBlock).not.toMatch(/^\s+config:/m)
+  })
+
   it('prefers gcc, falls back to MSVC (active env or vcvarsall.bat), and warns when neither is installed', async () => {
     expect(resolveVcvarsArch('x64')).toBe('x64')
     expect(resolveVcvarsArch('arm64')).toBe('arm64')

@@ -103,12 +103,13 @@ jobs:
         run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings
 
       - name: Check Rust license policy (cargo-deny)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Linux'
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: native/Cargo.toml
-          config: native/deny.toml
-          command: check licenses
+          arguments: --all-features --config native/deny.toml
+          command: check
+          command-arguments: licenses
 
       - name: Setup MinGW-w64 (for sa-key-hook.exe)
         if: runner.os == 'Windows'
