@@ -60,6 +60,7 @@ packages/mobile-app/
 │   │   ├── RouterDetailScreen.tsx    # 移动端路由查看器（Hook / Working Agent / Progress）
 │   │   ├── QrScannerModal.tsx        # 基于 jsqr 的扫码配对弹窗
 │   │   ├── ApprovalQuestionCards.tsx # 离座工具审批与提问响应卡片
+│   │   ├── ErrorBoundary.tsx         # 屏幕级/消息级扁平错误边界（防白屏回退与重试）
 │   │   ├── ToolCallCard.tsx          # 工具调用摘要卡片
 │   │   └── MobileMarkdown.tsx        # Markdown / GFM / KaTeX / 高亮渲染
 │   └── lib/

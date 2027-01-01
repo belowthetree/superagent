@@ -121,7 +121,7 @@ function normalizeAcpKind(rawKind: string | null | undefined): ToolCallKind | un
 }
 
 function inferKindFromName(name: string): ToolCallKind {
-  const lower = name.trim().toLowerCase()
+  const lower = typeof name === 'string' ? name.trim().toLowerCase() : ''
   if (!lower) return 'other'
   if (/(?:^|[._:/-])(todo|todos|todowrite|todo_write|update_steps)$/.test(lower)) {
     return 'todo'
@@ -326,8 +326,8 @@ export function formatToolCallDisplay(
       const explicitSummary =
         call.summary && !isGenericChecklistLabel(call.summary) ? call.summary : undefined
       let summary = explicitSummary
-      if (!summary && call.detail?.type === 'todo' && call.detail.todos.length > 0) {
-        const done = call.detail.todos.filter((t) => t.status === 'completed').length
+      if (!summary && call.detail?.type === 'todo' && Array.isArray(call.detail.todos) && call.detail.todos.length > 0) {
+        const done = call.detail.todos.filter((t) => t?.status === 'completed').length
         summary = `${done}/${call.detail.todos.length}`
       }
       if (!summary && rawSummary && !isGenericChecklistLabel(rawSummary)) {
@@ -343,9 +343,9 @@ export function formatToolCallDisplay(
       const explicitSummary =
         call.summary && !isGenericChecklistLabel(call.summary) ? call.summary : undefined
       let summary = explicitSummary
-      if (!summary && call.detail?.type === 'plan' && call.detail.steps.length > 0) {
-        const done = call.detail.steps.filter((s) => s.status === 'completed').length
-        const title = call.detail.title?.trim()
+      if (!summary && call.detail?.type === 'plan' && Array.isArray(call.detail.steps) && call.detail.steps.length > 0) {
+        const done = call.detail.steps.filter((s) => s?.status === 'completed').length
+        const title = typeof call.detail.title === 'string' ? call.detail.title.trim() : ''
         summary =
           title && !isGenericChecklistLabel(title)
             ? `${normalizeSingleLine(title, 80)} (${done}/${call.detail.steps.length})`
@@ -576,23 +576,25 @@ function extractLegacyAssistantBlocks(
   msg: AgentSessionMessage,
   isLastInTurn: boolean
 ): AgentMessageBlock[] {
-  if (msg.blocks && msg.blocks.length > 0) {
-    return msg.blocks.filter((b) =>
-      b.kind === 'tool-call' ? true : b.text.trim().length > 0
-    )
+  if (Array.isArray(msg.blocks) && msg.blocks.length > 0) {
+    return msg.blocks.filter((b) => {
+      if (!b || typeof b !== 'object') return false
+      if (b.kind === 'tool-call') return Boolean(b.toolCall && typeof b.toolCall === 'object')
+      return typeof b.text === 'string' && b.text.trim().length > 0
+    })
   }
 
   const out: AgentMessageBlock[] = []
-  if (msg.reasoning && msg.reasoning.trim()) {
+  if (typeof msg.reasoning === 'string' && msg.reasoning.trim()) {
     out.push({ kind: 'thought', id: `${msg.id}-th`, text: msg.reasoning })
   }
-  const hasTools = Boolean(msg.toolCalls && msg.toolCalls.length > 0)
-  const hasText = Boolean(msg.content && msg.content.trim())
+  const hasTools = Boolean(Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0)
+  const hasText = Boolean(typeof msg.content === 'string' && msg.content.trim())
 
   if (hasTools && hasText && isLastInTurn) {
     // 兼容旧格式单条记录（例如外接 ACP 同时保存了 content 与 toolCalls）：工具在上，最终答复在下
     for (const tc of msg.toolCalls!) {
-      out.push({ kind: 'tool-call', toolCall: tc })
+      if (tc && typeof tc === 'object') out.push({ kind: 'tool-call', toolCall: tc })
     }
     out.push({ kind: 'text', id: `${msg.id}-tx`, text: msg.content })
     return out
@@ -603,7 +605,7 @@ function extractLegacyAssistantBlocks(
   }
   if (hasTools) {
     for (const tc of msg.toolCalls!) {
-      out.push({ kind: 'tool-call', toolCall: tc })
+      if (tc && typeof tc === 'object') out.push({ kind: 'tool-call', toolCall: tc })
     }
   }
   return out
@@ -623,7 +625,7 @@ function flushTurn(
   let lastTextIdx = -1
   for (let i = allBlocks.length - 1; i >= 0; i -= 1) {
     const b = allBlocks[i]
-    if (b.kind === 'text' && b.text.trim().length > 0) {
+    if (b.kind === 'text' && typeof b.text === 'string' && b.text.trim().length > 0) {
       lastTextIdx = i
       break
     }
@@ -632,7 +634,7 @@ function flushTurn(
   let finalStartIdx = lastTextIdx
   while (finalStartIdx > 0) {
     const prev = allBlocks[finalStartIdx - 1]
-    if (prev.kind === 'text' && prev.text.trim().length > 0) {
+    if (prev.kind === 'text' && typeof prev.text === 'string' && prev.text.trim().length > 0) {
       finalStartIdx -= 1
     } else {
       break
@@ -670,6 +672,64 @@ function flushTurn(
   }
 }
 
+export interface ConversationEntryRange {
+  id: string
+  messageIndices: number[]
+}
+
+export function computeConversationEntryRanges(
+  messages: readonly AgentSessionMessage[]
+): ConversationEntryRange[] {
+  const ranges: ConversationEntryRange[] = []
+  let currentUserIdx: number | undefined
+  let currentAssistantIndices: number[] = []
+  let turnSeq = 0
+
+  const commit = () => {
+    if (currentUserIdx === undefined && currentAssistantIndices.length === 0) return
+    const messageIndices =
+      currentUserIdx !== undefined
+        ? [currentUserIdx, ...currentAssistantIndices]
+        : [...currentAssistantIndices]
+    const id =
+      currentUserIdx !== undefined
+        ? messages[currentUserIdx].id
+        : (messages[currentAssistantIndices[0]]?.id ?? `turn-${turnSeq}`)
+    ranges.push({ id, messageIndices })
+    turnSeq += 1
+    currentUserIdx = undefined
+    currentAssistantIndices = []
+  }
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]
+    if (msg.kind === 'summary') {
+      commit()
+      ranges.push({ id: msg.id, messageIndices: [i] })
+      continue
+    }
+    if (msg.kind === 'error') {
+      commit()
+      ranges.push({ id: msg.id, messageIndices: [i] })
+      continue
+    }
+    if (msg.role === 'tool' || msg.role === 'system') {
+      continue
+    }
+    if (msg.role === 'user') {
+      commit()
+      currentUserIdx = i
+      continue
+    }
+    if (msg.role === 'assistant') {
+      currentAssistantIndices.push(i)
+    }
+  }
+  commit()
+
+  return ranges
+}
+
 export function buildConversationTurns(
   messages: readonly AgentSessionMessage[]
 ): ConversationEntry[] {
@@ -688,6 +748,7 @@ export function buildConversationTurns(
   }
 
   for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue
     if (msg.kind === 'summary') {
       commit()
       entries.push({ entryKind: 'summary', id: msg.id, message: msg })

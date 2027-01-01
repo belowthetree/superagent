@@ -31,6 +31,8 @@ import {
 import { buildQrSvgPath } from '../packages/builtin-plugins/src/plugin-remote-bridge/qr-svg'
 import { dispatchRemoteRpc } from '../packages/builtin-plugins/src/plugin-remote-bridge/acl'
 import * as timelineProjectorMod from '../packages/builtin-plugins/src/plugin-remote-bridge/timeline-projector'
+import { buildConversationTurns } from '../packages/builtin-plugins/src/plugin-agent/conversation-model'
+import { AgentSessionStore } from '../packages/builtin-plugins/src/plugin-agent/session-store'
 import {
   RemoteClient,
   type WebSocketLike,
@@ -870,5 +872,121 @@ describe('Phase 32.2 — RemoteBridgeService, ACL, Directory, Timeline & UI', ()
     ctx.gateway.broadcast('agent:workspaces-updated', [])
     await new Promise((res) => setTimeout(res, 450))
     expect(deltas.length).toBe(afterFirst)
+  })
+
+  it('preserves final assistant text when trimming oversized ACP messages, caps timeline.fetch to 1 MiB, and filters invisible tool messages from slice limit', async () => {
+    // 1. Oversized ACP message with 200 heavy tool-calls + duplicate toolCalls + final text reply
+    const heavyTools: AgentToolCallRecord[] = Array.from({ length: 200 }, (_, i) => ({
+      id: `tc-${i}`,
+      name: 'shell',
+      source: 'builtin',
+      risk: 'mutate',
+      args: { command: `echo step-${i} ${'a'.repeat(400)}` },
+      status: 'ok',
+      result: 'R'.repeat(3000),
+      detail: { type: 'shell', command: `echo step-${i}`, output: 'O'.repeat(3000), exitCode: 0 },
+    }))
+    const acpMsg: AgentSessionMessage = {
+      id: 'm-acp-huge',
+      role: 'assistant',
+      content: 'FINAL_REPLY_MARKER_SHOULD_SURVIVE',
+      blocks: [
+        ...heavyTools.map((tc) => ({ kind: 'tool-call' as const, toolCall: tc })),
+        { kind: 'text', id: 'blk-final', text: 'FINAL_REPLY_MARKER_SHOULD_SURVIVE' },
+      ],
+      toolCalls: heavyTools,
+      createdAt: 1000,
+    }
+    const trimmedAcp = trimMessageForRemote(acpMsg)
+    expect(trimmedAcp.toolCalls).toBeUndefined()
+    expect(Buffer.byteLength(JSON.stringify(trimmedAcp), 'utf8')).toBeLessThanOrEqual(
+      timelineProjectorMod.MESSAGE_BUDGET_BYTES
+    )
+    const turns = buildConversationTurns([trimmedAcp])
+    expect(turns).toHaveLength(1)
+    expect(turns[0].entryKind).toBe('turn')
+    if (turns[0].entryKind === 'turn') {
+      expect(turns[0].finalReplyBlocks.map((b) => b.text).join('')).toContain(
+        'FINAL_REPLY_MARKER_SHOULD_SURVIVE'
+      )
+    }
+
+    // 2. TimelineProjector.fetch caps total slice size to TIMELINE_FETCH_BUDGET_BYTES (1 MiB)
+    const twentyLargeMessages: AgentSessionMessage[] = Array.from({ length: 20 }, (_, i) => ({
+      id: `msg-${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `MSG_${i}_` + 'X'.repeat(180 * 1024),
+      createdAt: 100 + i,
+    }))
+    const fakeCtx = {
+      agent: {
+        getSessionTimelineSlice: async () => ({
+          sessionMeta: {
+            id: 'ses-budget',
+            title: 'Budget',
+            pinned: false,
+            runtimeId: 'builtin',
+            sessionKind: 'worker' as const,
+            createdAt: 1,
+            updatedAt: 2,
+            messageCount: 20,
+          },
+          messages: twentyLargeMessages,
+          hasOlder: false,
+          nextBeforeMessageId: null,
+          latestMessageId: 'msg-19',
+          cursorMatched: false,
+        }),
+        getSessionUsage: async () => null,
+        getActiveRunSnapshot: () => null,
+        listSessionQueue: () => [],
+        listPendingApprovals: () => [],
+        listPendingQuestions: () => [],
+      },
+    } as unknown as Context
+    const projector = new timelineProjectorMod.TimelineProjector()
+    const fetched = await projector.fetch(fakeCtx, { sessionId: 'ses-budget', limit: 20 })
+    const fetchedMessages = fetched.messages ?? []
+    expect(Buffer.byteLength(JSON.stringify(fetchedMessages), 'utf8')).toBeLessThanOrEqual(
+      timelineProjectorMod.TIMELINE_FETCH_BUDGET_BYTES
+    )
+    expect(fetchedMessages.length).toBeLessThan(20)
+    expect(fetchedMessages[fetchedMessages.length - 1].id).toBe('msg-19')
+    expect(fetched.hasOlder).toBe(true)
+    expect(fetched.nextBeforeMessageId).toBe(fetchedMessages[0].id)
+
+    // 3. AgentSessionStore.getSessionTimelineSlice excludes invisible role:'tool' messages from limit
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p32-slice-'))
+    tempDirs.push(dir)
+    const store = new AgentSessionStore(dir)
+    const created = await store.createSession({ title: 'Tool Heavy Slice' })
+    const baseMsgs: AgentSessionMessage[] = [
+      { id: 'u-1', role: 'user', content: 'start', createdAt: 1 },
+      { id: 'a-1', role: 'assistant', content: 'working', createdAt: 2 },
+      ...Array.from({ length: 25 }, (_, i): AgentSessionMessage => ({
+        id: `t-${i}`,
+        role: 'tool',
+        toolCallId: `tc-${i}`,
+        toolName: 'shell',
+        content: `tool output ${i}`,
+        createdAt: 3 + i,
+      })),
+    ]
+    for (const msg of baseMsgs) {
+      await store.appendMessage(created.id, msg)
+    }
+
+    const sliced = await store.getSessionTimelineSlice(created.id, { limit: 20 })
+    expect(sliced).not.toBeNull()
+    expect(sliced!.messages.map((m) => m.id)).toEqual(['u-1', 'a-1'])
+    expect(sliced!.latestMessageId).toBe('t-24')
+    expect(sliced!.cursorMatched).toBe(false)
+
+    const matched = await store.getSessionTimelineSlice(created.id, {
+      limit: 20,
+      cursorLastMessageId: 't-24',
+    })
+    expect(matched?.cursorMatched).toBe(true)
+    expect(matched?.messages).toEqual([])
   })
 })

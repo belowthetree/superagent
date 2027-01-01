@@ -115,7 +115,7 @@ packages/builtin-plugins/src/plugin-remote-bridge/
 
 - **`directory-aggregator.ts`**：监听 `agent:*`、`router:*`、`notifications:state` 等事件，在 `service.ts` 内以 `150ms` 节流推送工作区、会话组（复用了 `buildSidebarSessionItems`）、路由条目与通知计数。
 - **`timeline-projector.ts`**：
-  - 字节预算裁剪：`TOOL_CALL_BUDGET_BYTES = 64 KiB`、`MESSAGE_BUDGET_BYTES = 256 KiB`、`EVENT_BUDGET_BYTES = 256 KiB`。
+  - 字节预算裁剪：`TOOL_CALL_BUDGET_BYTES = 64 KiB`、`MESSAGE_BUDGET_BYTES = 256 KiB`、`EVENT_BUDGET_BYTES = 256 KiB`、`TIMELINE_FETCH_BUDGET_BYTES = 1 MiB`（单次 `timeline.fetch` 总消息预算，严格低于 Relay 2 MiB 单帧硬上限）。
   - `StreamEventCoalescer`：以 `48ms` 窗口合并流式增量事件，降低弱网/移动带宽占用。
   - `IdempotencyCache`：`10 分钟` 幂等缓存（`IDEMPOTENCY_TTL_MS`），防止断线重连导致重复发送消息。
 

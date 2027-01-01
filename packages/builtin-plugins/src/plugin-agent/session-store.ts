@@ -28,7 +28,11 @@ import {
   type AgentSessionMemorySnapshot,
   type AgentSessionMessage,
   type AgentSessionMeta,
+  type AgentSessionOlderMessagesOptions,
+  type AgentSessionOlderMessagesResult,
   type AgentSessionViewCursor,
+  type AgentSessionViewOptions,
+  type AgentSessionViewPagination,
   type AgentSessionViewResult,
   type AgentToolCallDetailPayload,
   type AgentToolCallRecord,
@@ -44,7 +48,7 @@ import {
   type RestoreAgentTabResult,
 } from '@superagent/shared'
 import { buildToolCallDetail } from './tool-detail-parser'
-import { formatToolCallDisplay } from './conversation-model'
+import { computeConversationEntryRanges, formatToolCallDisplay } from './conversation-model'
 
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
 const ATTACHMENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
@@ -737,35 +741,74 @@ export function sessionViewCursorsMatch(
   )
 }
 
-export function projectSessionDetailForUi(raw: AgentSessionDetail): AgentSessionDetail {
-  const projectedMessages: AgentSessionMessage[] = []
-  for (const msg of raw.messages) {
-    if (msg.role === 'tool' || msg.role === 'system') continue
-    if (msg.role !== 'assistant' || (!msg.blocks?.length && !msg.toolCalls?.length)) {
-      projectedMessages.push(msg)
-      continue
+function projectMessageForUi(msg: AgentSessionMessage): AgentSessionMessage {
+  if (msg.role !== 'assistant' || (!msg.blocks?.length && !msg.toolCalls?.length)) {
+    return msg
+  }
+  if (msg.blocks && msg.blocks.length > 0) {
+    const { toolCalls: _dropToolCalls, ...rest } = msg
+    return {
+      ...rest,
+      blocks: msg.blocks.map((blk) =>
+        blk.kind === 'tool-call'
+          ? { kind: 'tool-call', toolCall: slimToolCallForUi(blk.toolCall) }
+          : blk
+      ),
     }
-    if (msg.blocks && msg.blocks.length > 0) {
-      const { toolCalls: _dropToolCalls, ...rest } = msg
-      projectedMessages.push({
-        ...rest,
-        blocks: msg.blocks.map((blk) =>
-          blk.kind === 'tool-call' ? { kind: 'tool-call', toolCall: slimToolCallForUi(blk.toolCall) } : blk
-        ),
-      })
-    } else if (msg.toolCalls && msg.toolCalls.length > 0) {
-      projectedMessages.push({
-        ...msg,
-        toolCalls: msg.toolCalls.map(slimToolCallForUi),
-      })
-    } else {
-      projectedMessages.push(msg)
+  }
+  if (msg.toolCalls && msg.toolCalls.length > 0) {
+    return {
+      ...msg,
+      toolCalls: msg.toolCalls.map(slimToolCallForUi),
+    }
+  }
+  return msg
+}
+
+export function projectSessionDetailSliceForUi(
+  raw: AgentSessionDetail,
+  opts?: { limitEntries?: number; anchorEntryId?: string }
+): { detail: AgentSessionDetail; pagination: AgentSessionViewPagination } {
+  const ranges = computeConversationEntryRanges(raw.messages)
+  const totalEntryCount = ranges.length
+  let startEntryIdx = 0
+  if (
+    typeof opts?.limitEntries === 'number' &&
+    Number.isFinite(opts.limitEntries) &&
+    opts.limitEntries > 0
+  ) {
+    const limit = Math.max(1, Math.floor(opts.limitEntries))
+    startEntryIdx = Math.max(0, totalEntryCount - limit)
+    if (opts.anchorEntryId) {
+      const anchorIdx = ranges.findIndex((r) => r.id === opts.anchorEntryId)
+      if (anchorIdx >= 0) {
+        startEntryIdx = Math.max(0, Math.min(startEntryIdx, anchorIdx - 2))
+      }
+    }
+  }
+  const projectedMessages: AgentSessionMessage[] = []
+  for (let i = startEntryIdx; i < totalEntryCount; i += 1) {
+    for (const msgIdx of ranges[i].messageIndices) {
+      projectedMessages.push(projectMessageForUi(raw.messages[msgIdx]))
     }
   }
   return {
-    ...raw,
-    messages: projectedMessages,
+    detail: {
+      ...raw,
+      messages: projectedMessages,
+    },
+    pagination: {
+      totalEntryCount,
+      loadedEntryCount: totalEntryCount - startEntryIdx,
+      olderEntryCount: startEntryIdx,
+      hasOlder: startEntryIdx > 0,
+      oldestMessageId: projectedMessages[0]?.id ?? null,
+    },
   }
+}
+
+export function projectSessionDetailForUi(raw: AgentSessionDetail): AgentSessionDetail {
+  return projectSessionDetailSliceForUi(raw).detail
 }
 
 export class AgentSessionStore {
@@ -1261,7 +1304,7 @@ export class AgentSessionStore {
 
   async getSessionView(
     sessionId: string,
-    opts?: { cursor?: AgentSessionViewCursor }
+    opts?: AgentSessionViewOptions
   ): Promise<AgentSessionViewResult | null> {
     const raw = await this.loadSessionRaw(sessionId)
     if (!raw) return null
@@ -1269,10 +1312,53 @@ export class AgentSessionStore {
     if (opts?.cursor && sessionViewCursorsMatch(opts.cursor, cursor)) {
       return { unchanged: true, cursor }
     }
+    const { detail, pagination } = projectSessionDetailSliceForUi(raw, {
+      limitEntries: opts?.limitEntries,
+      anchorEntryId: opts?.anchorEntryId,
+    })
     return {
       unchanged: false,
       cursor,
-      detail: projectSessionDetailForUi(raw),
+      detail,
+      pagination,
+    }
+  }
+
+  async getSessionOlderMessages(
+    sessionId: string,
+    opts: AgentSessionOlderMessagesOptions
+  ): Promise<AgentSessionOlderMessagesResult | null> {
+    const raw = await this.loadSessionRaw(sessionId)
+    if (!raw) return null
+    const ranges = computeConversationEntryRanges(raw.messages)
+    const endEntryIdx = ranges.findIndex((r) =>
+      r.messageIndices.some((idx) => raw.messages[idx].id === opts.beforeMessageId)
+    )
+    if (endEntryIdx <= 0) {
+      return {
+        messages: [],
+        loadedEntryCount: 0,
+        olderEntryCount: 0,
+        hasOlder: false,
+        oldestMessageId: null,
+        totalEntryCount: ranges.length,
+      }
+    }
+    const limit = Math.max(1, Math.min(100, Math.floor(opts.limitEntries ?? 10)))
+    const startEntryIdx = Math.max(0, endEntryIdx - limit)
+    const projectedOlder: AgentSessionMessage[] = []
+    for (let i = startEntryIdx; i < endEntryIdx; i += 1) {
+      for (const msgIdx of ranges[i].messageIndices) {
+        projectedOlder.push(projectMessageForUi(raw.messages[msgIdx]))
+      }
+    }
+    return {
+      messages: projectedOlder,
+      loadedEntryCount: endEntryIdx - startEntryIdx,
+      olderEntryCount: startEntryIdx,
+      hasOlder: startEntryIdx > 0,
+      oldestMessageId: projectedOlder[0]?.id ?? null,
+      totalEntryCount: ranges.length,
     }
   }
 
@@ -1357,13 +1443,30 @@ export class AgentSessionStore {
     }
 
     const limit = Math.max(1, Math.min(100, Math.floor(opts?.limit ?? 40)))
-    let endIdx = allMessages.length
+    const isTimelineVisibleMessage = (msg: AgentSessionMessage): boolean =>
+      !(
+        msg.role === 'tool' ||
+        (msg.role === 'system' && msg.kind !== 'summary' && msg.kind !== 'error')
+      )
+    const visibleMessages = allMessages.filter(isTimelineVisibleMessage)
+    let endIdx = visibleMessages.length
     if (opts?.beforeMessageId) {
-      const idx = allMessages.findIndex((m) => m.id === opts.beforeMessageId)
-      endIdx = idx >= 0 ? idx : allMessages.length
+      const visibleIdx = visibleMessages.findIndex((m) => m.id === opts.beforeMessageId)
+      if (visibleIdx >= 0) {
+        endIdx = visibleIdx
+      } else {
+        const rawIdx = allMessages.findIndex((m) => m.id === opts.beforeMessageId)
+        if (rawIdx >= 0) {
+          let countBefore = 0
+          for (let i = 0; i < rawIdx; i += 1) {
+            if (isTimelineVisibleMessage(allMessages[i])) countBefore += 1
+          }
+          endIdx = countBefore
+        }
+      }
     }
     const startIdx = Math.max(0, endIdx - limit)
-    const messages = structuredClone(allMessages.slice(startIdx, endIdx))
+    const messages = structuredClone(visibleMessages.slice(startIdx, endIdx))
     const hasOlder = startIdx > 0
     return {
       sessionMeta,

@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Bell, FolderKanban, Route, Server } from 'lucide-react'
-import type { TimelineSessionState } from '@superagent/remote-client'
+import {
+  normalizeTimelineSessionState,
+  type TimelineSessionState,
+} from '@superagent/remote-client'
 import type { ThemeMode } from '@superagent/shared'
 import { HostManager, type HostManagerSnapshot } from './lib/host-manager'
 import {
@@ -13,6 +16,7 @@ import {
 import { applyMobileTheme } from './theme'
 import { ActivityTab } from './components/ActivityTab'
 import { ChatScreen } from './components/ChatScreen'
+import { MobileErrorBoundary } from './components/ErrorBoundary'
 import { HostsTab } from './components/HostsTab'
 import { QrScannerModal } from './components/QrScannerModal'
 import { RouterDetailScreen } from './components/RouterDetailScreen'
@@ -86,8 +90,10 @@ export const App: React.FC = () => {
       .then((cached) => {
         if (cancelled || !cached) return
         if (manager.client.timeline.getSession(targetSessionId)) return
-        manager.client.timeline.hydrate(targetSessionId, cached)
-        setActiveTimeline(cached)
+        const normalized = normalizeTimelineSessionState(cached, targetSessionId)
+        if (!normalized) return
+        manager.client.timeline.hydrate(targetSessionId, normalized)
+        setActiveTimeline(normalized)
       })
       .catch(() => undefined)
     return () => {
@@ -233,13 +239,20 @@ export const App: React.FC = () => {
   }, [manager])
 
   return (
+    <MobileErrorBoundary variant="screen" title="界面发生异常">
     <div className="w-full h-full flex flex-col overflow-hidden" style={{ background: 'var(--desk-bg-solid)' }}>
       {/* Full-screen ChatScreen */}
       {activeChatSessionId ? (
+        <MobileErrorBoundary
+          variant="screen"
+          resetKey={activeChatSessionId}
+          title="会话页面渲染异常"
+          onBack={handleBackFromChat}
+        >
         <ChatScreen
           sessionId={activeChatSessionId}
           snapshot={snap.directory}
-          timeline={activeTimeline}
+          timeline={activeTimeline?.sessionId === activeChatSessionId ? activeTimeline : null}
           invoke={invoke}
           onBack={handleBackFromChat}
           onSelectSession={handleSelectSession}
@@ -257,7 +270,14 @@ export const App: React.FC = () => {
           onRespondQuestion={handleRespondQuestion}
           onMarkRead={handleMarkRead}
         />
+        </MobileErrorBoundary>
       ) : activeRouterId ? (
+        <MobileErrorBoundary
+          variant="screen"
+          resetKey={activeRouterId}
+          title="路由页面渲染异常"
+          onBack={() => setActiveRouterId(null)}
+        >
         <RouterDetailScreen
           routerId={activeRouterId}
           snapshot={snap.directory}
@@ -266,6 +286,7 @@ export const App: React.FC = () => {
           onOpenSession={(sid) => setActiveChatSessionId(sid)}
           onSendToRouter={handleSendToRouter}
         />
+        </MobileErrorBoundary>
       ) : (
         <>
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -396,5 +417,6 @@ export const App: React.FC = () => {
         }}
       />
     </div>
+    </MobileErrorBoundary>
   )
 }

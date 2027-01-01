@@ -62,7 +62,10 @@ import {
   type AgentSessionDetail,
   type AgentSessionMessage,
   type AgentSessionMeta,
+  type AgentSessionOlderMessagesResult,
   type AgentSessionViewCursor,
+  type AgentSessionViewOptions,
+  type AgentSessionViewPagination,
   type AgentSessionViewResult,
   type AgentSessionsUpdatedEvent,
   type AgentSettingsTab,
@@ -110,9 +113,13 @@ import {
   type StreamingDraft,
 } from './ConversationStream'
 import {
+  INITIAL_VISIBLE_ENTRIES,
+  LOAD_EARLIER_BATCH_SIZE,
   MAX_CACHED_SESSION_DETAILS,
   MAX_KEEP_ALIVE_SESSIONS,
   isSessionDetailEquivalent,
+  mergeSessionViewWithCachedOlder,
+  prependOlderMessagesToSession,
   removeFromKeepAliveSessionPool,
   touchKeepAliveSessionPool,
   type KeepAliveSessionPool,
@@ -804,6 +811,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const scrollSnapshotsRef = useRef<Map<string, SessionScrollSnapshot>>(new Map())
   const sessionDetailCacheRef = useRef<Map<string, AgentSessionDetail>>(new Map())
   const sessionViewCursorByIdRef = useRef<Map<string, AgentSessionViewCursor>>(new Map())
+  const sessionPaginationByIdRef = useRef<Map<string, AgentSessionViewPagination>>(new Map())
+  const [sessionPaginationById, setSessionPaginationById] = useState<
+    Record<string, AgentSessionViewPagination>
+  >({})
+  const loadingOlderBySessionRef = useRef<Set<string>>(new Set())
+  const [loadingOlderSessionIds, setLoadingOlderSessionIds] = useState<Record<string, boolean>>({})
   const toolCallDetailCacheRef = useRef<Map<string, AgentToolCallDetailPayload>>(new Map())
   const queuedMessagesRef = useRef<AgentQueuedPromptItem[]>(queuedMessages)
   queuedMessagesRef.current = queuedMessages
@@ -813,15 +826,61 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       : { mountedIds: [], lruOrder: [] }
   )
 
+  const setSessionPagination = useCallback(
+    (sessionId: string, pagination: AgentSessionViewPagination | undefined) => {
+      const prev = sessionPaginationByIdRef.current.get(sessionId)
+      if (!pagination) {
+        if (prev === undefined) return
+        sessionPaginationByIdRef.current.delete(sessionId)
+        setSessionPaginationById((cur) => {
+          if (!(sessionId in cur)) return cur
+          const next = { ...cur }
+          delete next[sessionId]
+          return next
+        })
+        return
+      }
+      if (
+        prev &&
+        prev.totalEntryCount === pagination.totalEntryCount &&
+        prev.loadedEntryCount === pagination.loadedEntryCount &&
+        prev.olderEntryCount === pagination.olderEntryCount &&
+        prev.hasOlder === pagination.hasOlder &&
+        prev.oldestMessageId === pagination.oldestMessageId
+      ) {
+        return
+      }
+      sessionPaginationByIdRef.current.set(sessionId, pagination)
+      setSessionPaginationById((cur) => ({ ...cur, [sessionId]: pagination }))
+    },
+    []
+  )
+
   const cacheSessionDetail = useCallback((detail: AgentSessionDetail | null | undefined) => {
     if (!detail?.id) return
     const cache = sessionDetailCacheRef.current
     if (cache.has(detail.id)) cache.delete(detail.id)
     cache.set(detail.id, detail)
+    const evicted: string[] = []
     while (cache.size > MAX_CACHED_SESSION_DETAILS) {
       const oldest = cache.keys().next().value
       if (oldest === undefined) break
       cache.delete(oldest)
+      sessionViewCursorByIdRef.current.delete(oldest)
+      sessionPaginationByIdRef.current.delete(oldest)
+      evicted.push(oldest)
+    }
+    if (evicted.length > 0) {
+      setSessionPaginationById((cur) => {
+        let next: Record<string, AgentSessionViewPagination> | null = null
+        for (const id of evicted) {
+          if (id in cur) {
+            if (!next) next = { ...cur }
+            delete next[id]
+          }
+        }
+        return next ?? cur
+      })
     }
   }, [])
 
@@ -838,12 +897,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     for (const sid of idSet) {
       sessionDetailCacheRef.current.delete(sid)
       sessionViewCursorByIdRef.current.delete(sid)
+      sessionPaginationByIdRef.current.delete(sid)
+      loadingOlderBySessionRef.current.delete(sid)
       scrollSnapshotsRef.current.delete(sid)
       const prefix = `${sid}:`
       for (const k of [...toolCallDetailCacheRef.current.keys()]) {
         if (k.startsWith(prefix)) toolCallDetailCacheRef.current.delete(k)
       }
     }
+    setSessionPaginationById((cur) => {
+      let next: Record<string, AgentSessionViewPagination> | null = null
+      for (const sid of idSet) {
+        if (sid in cur) {
+          if (!next) next = { ...cur }
+          delete next[sid]
+        }
+      }
+      return next ?? cur
+    })
+    setLoadingOlderSessionIds((cur) => {
+      let next: Record<string, boolean> | null = null
+      for (const sid of idSet) {
+        if (sid in cur) {
+          if (!next) next = { ...cur }
+          delete next[sid]
+        }
+      }
+      return next ?? cur
+    })
     setKeepAlivePool((prev) => removeFromKeepAliveSessionPool(prev, idSet))
   }, [])
 
@@ -1230,18 +1311,74 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   }, [rpc, loadingQuotas])
 
+  const loadOlderMessagesForSession = useCallback(
+    async (sessionId: string) => {
+      if (!sessionId || loadingOlderBySessionRef.current.has(sessionId)) return
+      const pagination = sessionPaginationByIdRef.current.get(sessionId)
+      const curDetail =
+        activeSessionRef.current?.id === sessionId
+          ? activeSessionRef.current
+          : sessionDetailCacheRef.current.get(sessionId)
+      const beforeMessageId = curDetail?.messages[0]?.id ?? pagination?.oldestMessageId
+      if (!pagination?.hasOlder || !beforeMessageId) return
+
+      loadingOlderBySessionRef.current.add(sessionId)
+      setLoadingOlderSessionIds((cur) => (cur[sessionId] ? cur : { ...cur, [sessionId]: true }))
+      try {
+        const res = await rpc
+          .invoke<AgentSessionOlderMessagesResult | null>('agent.getSessionOlderMessages', sessionId, {
+            beforeMessageId,
+            limitEntries: LOAD_EARLIER_BATCH_SIZE,
+          })
+          .catch(() => null)
+        if (!res || !sessionPaginationByIdRef.current.has(sessionId)) return
+        const latestDetail =
+          activeSessionRef.current?.id === sessionId
+            ? activeSessionRef.current
+            : sessionDetailCacheRef.current.get(sessionId)
+        if (!latestDetail) return
+        const { detail: mergedDetail, pagination: nextPagination } = prependOlderMessagesToSession(
+          latestDetail,
+          res
+        )
+        setSessionPagination(sessionId, nextPagination)
+        cacheSessionDetail(mergedDetail)
+        if (activeSessionIdRef.current === sessionId) {
+          activeSessionRef.current = mergedDetail
+          setActiveSession(mergedDetail)
+        }
+      } finally {
+        loadingOlderBySessionRef.current.delete(sessionId)
+        setLoadingOlderSessionIds((cur) => {
+          if (!(sessionId in cur)) return cur
+          const next = { ...cur }
+          delete next[sessionId]
+          return next
+        })
+      }
+    },
+    [rpc, cacheSessionDetail, setSessionPagination]
+  )
+
   const loadSession = useCallback(
     async (sessionId: string, opts?: { switchedFromCache?: boolean }) => {
       const seq = ++loadSessionSeqRef.current
       const runStartSeqBefore = runStartSeqRef.current
       const reqCursor = sessionViewCursorByIdRef.current.get(sessionId)
+      const savedSnap = scrollSnapshotsRef.current.get(sessionId)
+      const sliceOpts: AgentSessionViewOptions = {
+        limitEntries: INITIAL_VISIBLE_ENTRIES,
+        ...(savedSnap && !savedSnap.pinnedToBottom && savedSnap.anchorEntryId
+          ? { anchorEntryId: savedSnap.anchorEntryId }
+          : {}),
+      }
+      const viewOpts: AgentSessionViewOptions = {
+        ...sliceOpts,
+        ...(reqCursor ? { cursor: reqCursor } : {}),
+      }
       const [viewOrFallback, snap, queue] = await Promise.all([
         rpc
-          .invoke<AgentSessionViewResult | null>(
-            'agent.getSessionView',
-            sessionId,
-            reqCursor ? { cursor: reqCursor } : undefined
-          )
+          .invoke<AgentSessionViewResult | null>('agent.getSessionView', sessionId, viewOpts)
           .catch(() => undefined),
         rpc
           .invoke<AgentActiveRunSnapshot | null>('agent.getActiveRunSnapshot', sessionId)
@@ -1252,8 +1389,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       ])
       if (seq !== loadSessionSeqRef.current) return
       let detail: AgentSessionDetail | null = null
+      let incomingPagination: AgentSessionViewPagination | undefined
       let viewUnchanged = false
+      let usedLegacyFullFetch = false
       if (viewOrFallback === undefined) {
+        usedLegacyFullFetch = true
         detail = await rpc
           .invoke<AgentSessionDetail | null>('agent.getSession', sessionId)
           .catch(() => null)
@@ -1264,23 +1404,46 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         const cached = sessionDetailCacheRef.current.get(sessionId)
         if (cached) {
           detail = cached
+          incomingPagination = sessionPaginationByIdRef.current.get(sessionId)
           viewUnchanged = true
           sessionViewCursorByIdRef.current.set(sessionId, viewOrFallback.cursor)
         } else {
           const refetched = await rpc
-            .invoke<AgentSessionViewResult | null>('agent.getSessionView', sessionId)
+            .invoke<AgentSessionViewResult | null>('agent.getSessionView', sessionId, sliceOpts)
             .catch(() => null)
           if (seq !== loadSessionSeqRef.current) return
           if (refetched && refetched.detail) {
             detail = refetched.detail
+            incomingPagination = refetched.pagination
             sessionViewCursorByIdRef.current.set(detail.id, refetched.cursor)
           }
         }
       } else if (viewOrFallback.detail) {
         detail = viewOrFallback.detail
+        incomingPagination = viewOrFallback.pagination
         sessionViewCursorByIdRef.current.set(detail.id, viewOrFallback.cursor)
       }
-      if (detail) {
+      if (!detail) {
+        setSessionPagination(sessionId, undefined)
+        return
+      }
+      if (usedLegacyFullFetch) {
+        setSessionPagination(detail.id, undefined)
+      } else if (!viewUnchanged) {
+        const cachedForMerge =
+          sessionDetailCacheRef.current.get(detail.id) ??
+          (activeSessionRef.current?.id === detail.id ? activeSessionRef.current : null)
+        const merged = mergeSessionViewWithCachedOlder({
+          cachedDetail: cachedForMerge,
+          cachedPagination: sessionPaginationByIdRef.current.get(detail.id),
+          incomingDetail: detail,
+          incomingPagination,
+        })
+        detail = merged.detail
+        setSessionPagination(detail.id, merged.pagination)
+      }
+      const resolvedDetail: AgentSessionDetail = detail
+      {
         const isSameSession = detail.id === activeSessionIdRef.current
         const didSwitch = !isSameSession || Boolean(opts?.switchedFromCache)
         const preserveUserSelection = !didSwitch && userChangedTargetForSessionRef.current
@@ -1320,7 +1483,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         if (canClearUnread) {
           void rpc.invoke('agent.markSessionRead', detail.id).catch(() => undefined)
           setSessions((prev) =>
-            prev.map((s) => (s.id === detail.id ? { ...s, unread: undefined } : s))
+            prev.map((s) => (s.id === resolvedDetail.id ? { ...s, unread: undefined } : s))
           )
         }
         const nextQueue = Array.isArray(queue) ? queue : []
@@ -1351,7 +1514,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
         setPendingUserMessage((cur) => {
           if (!cur) return null
-          const lastUser = [...detail.messages].reverse().find((m) => m.role === 'user')
+          const lastUser = [...resolvedDetail.messages].reverse().find((m) => m.role === 'user')
           if (!lastUser) return cur
           const sameText = lastUser.content.trim() === cur.content.trim()
           const curAttIds = (cur.attachments ?? []).map((a) => a.id)
@@ -1372,8 +1535,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 m.role === 'assistant' &&
                 m.model &&
                 (m.runtimeId
-                  ? m.runtimeId === detail.runtimeId
-                  : detail.runtimeId === 'builtin')
+                  ? m.runtimeId === resolvedDetail.runtimeId
+                  : resolvedDetail.runtimeId === 'builtin')
             )?.model
           const defaultEffort =
             detail.sessionKind === 'router'
@@ -1428,11 +1591,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           } else {
             setComposerTarget((prev) =>
               prev.providerKind === 'llm'
-                ? { ...prev, modelId: detail.modelId || lastSameRuntimeModel || prev.modelId }
+                ? { ...prev, modelId: resolvedDetail.modelId || lastSameRuntimeModel || prev.modelId }
                 : {
                     providerKind: 'llm',
                     providerId: activeProviderIdRef.current,
-                    modelId: detail.modelId || lastSameRuntimeModel || activeProviderModelRef.current,
+                    modelId: resolvedDetail.modelId || lastSameRuntimeModel || activeProviderModelRef.current,
                   }
             )
             const nextEffort = detail.reasoningEffort || defaultEffort
@@ -1444,7 +1607,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
       }
     },
-    [rpc, switchDraftForSession]
+    [rpc, switchDraftForSession, setSessionPagination]
   )
 
   const refreshMeta = useCallback(async () => {
@@ -4676,6 +4839,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               onFallbackToBuiltin={handleStreamFallbackToBuiltin}
               scrollEndRef={scrollEndRef}
               scrollSnapshotsRef={scrollSnapshotsRef}
+              hasOlderMessages={
+                activeSessionId ? sessionPaginationById[activeSessionId]?.hasOlder : undefined
+              }
+              olderEntryCount={
+                activeSessionId ? sessionPaginationById[activeSessionId]?.olderEntryCount : undefined
+              }
+              loadingOlderMessages={Boolean(
+                activeSessionId && loadingOlderSessionIds[activeSessionId]
+              )}
+              onLoadOlderMessages={loadOlderMessagesForSession}
               turnActionsByUserMessageId={
                 sessionActionsState?.sessionId === activeSessionId
                   ? sessionActionsState?.turns
@@ -4733,6 +4906,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       onFallbackToBuiltin={handleStreamFallbackToBuiltin}
                       scrollEndRef={isPaneActive ? scrollEndRef : undefined}
                       scrollSnapshotsRef={scrollSnapshotsRef}
+                      hasOlderMessages={sessionPaginationById[sid]?.hasOlder}
+                      olderEntryCount={sessionPaginationById[sid]?.olderEntryCount}
+                      loadingOlderMessages={Boolean(loadingOlderSessionIds[sid])}
+                      onLoadOlderMessages={loadOlderMessagesForSession}
                       turnActionsByUserMessageId={
                         isPaneActive && sessionActionsState?.sessionId === sid
                           ? sessionActionsState?.turns

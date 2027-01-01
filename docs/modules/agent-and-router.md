@@ -52,6 +52,7 @@ packages/builtin-plugins/src/
     ├── workspace-file-search.ts      # 工作区文件检索（支撑 @ 文件引用）
     ├── conversation-model.ts         # 对话时间线数据模型
     ├── conversation-folding.ts       # 思考与工具调用折叠逻辑
+    ├── conversation-scroll.ts        # 会话尾窗懒加载、滚动锚点与分页合并纯逻辑
     ├── tool-detail-parser.ts         # 工具调用 diff / 终端 / 计划详情解析
     ├── composer-commands.ts          # 斜杠指令解析（/new /clear /compact /memory /settings 等）
     ├── composer-file-mentions.ts     # @ 文件引用解析
@@ -112,6 +113,7 @@ packages/builtin-plugins/src/
 `AgentService`（提供 `ctx.agent` 与 `agent.*` RPC）统一管理会话运行态、消息队列（`queue` / `reject` / `interrupt`）、分级审批（`allow-once` / `allow-session` / `deny`）、提问交互（`agent.respondQuestion`）与紧急停机清理：
 
 - **Builtin 运行时**：直接消费 `ctx.llm` 执行 ReAct Tool Calling 循环。
+- **会话懒加载与分页**：`agent.getSessionView` 支持按条目边界（turn / summary / error）尾窗切片返回最新 `limitEntries` 条，配合 `agent.getSessionOlderMessages` 在用户向上滚轮/滚动或点击「加载更多」时按需向前分页。
 - **ACP 运行时（`acp-runtime.ts`）**：接入外部 ACP CLI 智能体（如 `opencode` / `agy` / `dsh`），提供跨平台命令转义（`quoteWinCmdArg`、`buildCrossPlatformSpawnSpec`）、客户端合成无审批模式 `ACP_SYNTHETIC_FULL_ACCESS_MODE_ID = 'full-access'` 与 `agy` 额度解析（`parseAgyUsageQuota`）。
 - **Codex 运行时（`codex-runtime.ts`）**：提供 `CODEX_MODES` 与速率限制解析（`parseCodexRateLimitsQuota`）。
 - **外部运行时桥接（`external-runtimes.ts`）**：统一工厂 `createExternalRuntimeBridge()`。

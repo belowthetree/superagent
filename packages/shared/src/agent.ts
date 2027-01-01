@@ -842,6 +842,7 @@ export function buildDefaultQuestionValues(
   question: Pick<AgentQuestionRequest, 'fields'>
 ): Record<string, AgentQuestionValue> {
   const init: Record<string, AgentQuestionValue> = {}
+  if (!Array.isArray(question?.fields)) return init
   for (const f of question.fields) {
     if (f.type === 'multiselect') {
       const optionValues = new Set((f.options ?? []).map((opt) => opt.value))
@@ -1266,10 +1267,41 @@ export interface AgentSessionViewCursor {
   workspaceId?: string
 }
 
+export interface AgentSessionViewOptions {
+  cursor?: AgentSessionViewCursor
+  /** Return at most the latest N conversation entries (turns/summaries/errors) on clean entry boundaries. */
+  limitEntries?: number
+  /** When restoring a previously scrolled mid-chat anchor, include entries starting slightly before this entry ID. */
+  anchorEntryId?: string
+}
+
+export interface AgentSessionViewPagination {
+  totalEntryCount: number
+  loadedEntryCount: number
+  olderEntryCount: number
+  hasOlder: boolean
+  oldestMessageId: string | null
+}
+
+export interface AgentSessionOlderMessagesOptions {
+  beforeMessageId: string
+  limitEntries?: number
+}
+
+export interface AgentSessionOlderMessagesResult {
+  messages: AgentSessionMessage[]
+  loadedEntryCount: number
+  olderEntryCount: number
+  hasOlder: boolean
+  oldestMessageId: string | null
+  totalEntryCount: number
+}
+
 export interface AgentSessionViewResult {
   unchanged: boolean
   cursor: AgentSessionViewCursor
   detail?: AgentSessionDetail
+  pagination?: AgentSessionViewPagination
 }
 
 export interface AgentToolCallDetailPayload {

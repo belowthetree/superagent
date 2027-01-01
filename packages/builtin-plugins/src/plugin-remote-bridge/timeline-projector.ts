@@ -13,6 +13,7 @@ import type {
 export const TOOL_CALL_BUDGET_BYTES = 64 * 1024 // 64 KiB
 export const MESSAGE_BUDGET_BYTES = 256 * 1024 // 256 KiB
 export const EVENT_BUDGET_BYTES = 256 * 1024 // 256 KiB
+export const TIMELINE_FETCH_BUDGET_BYTES = 1024 * 1024 // 1 MiB (safely below Relay 2 MiB frame cap)
 export const STREAM_COALESCE_MS = 48
 export const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000 // 10 min
 const IDEMPOTENCY_MAX_ENTRIES = 1024
@@ -165,22 +166,87 @@ export function trimToolCallForRemote(tc: AgentToolCallRecord): AgentToolCallRec
   return clone
 }
 
+function isTimelineVisibleMessage(msg: AgentSessionMessage): boolean {
+  return !(
+    msg.role === 'tool' ||
+    (msg.role === 'system' && msg.kind !== 'summary' && msg.kind !== 'error')
+  )
+}
+
+function slimToolCallSummaryForRemote(tc: AgentToolCallRecord): AgentToolCallRecord {
+  const title =
+    typeof tc.title === 'string' && tc.title.length > 0
+      ? truncateUtf8String(tc.title, 256).text
+      : undefined
+  const summary =
+    typeof tc.summary === 'string' && tc.summary.length > 0
+      ? truncateUtf8String(tc.summary, 512).text
+      : undefined
+  const error =
+    typeof tc.error === 'string' && tc.error.length > 0
+      ? truncateUtf8String(tc.error, 1024).text
+      : undefined
+  return {
+    id: tc.id,
+    name: tc.name,
+    source: tc.source,
+    risk: tc.risk,
+    ...(tc.kind ? { kind: tc.kind } : {}),
+    ...(title ? { title } : {}),
+    ...(summary ? { summary } : {}),
+    args: {},
+    status: tc.status,
+    ...(error ? { error } : {}),
+    ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
+    truncated: true,
+  }
+}
+
+function findTrailingFinalTextIndices(blocks: NonNullable<AgentSessionMessage['blocks']>): Set<number> {
+  const keep = new Set<number>()
+  let lastTextIdx = -1
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const b = blocks[i]
+    if (b?.kind === 'text' && typeof b.text === 'string' && b.text.trim().length > 0) {
+      lastTextIdx = i
+      break
+    }
+  }
+  for (let i = lastTextIdx; i >= 0; i -= 1) {
+    const b = blocks[i]
+    if (b?.kind === 'text' && typeof b.text === 'string' && b.text.trim().length > 0) {
+      keep.add(i)
+    } else {
+      break
+    }
+  }
+  return keep
+}
+
+function isActiveToolStatus(status: AgentToolCallRecord['status'] | undefined): boolean {
+  return status === 'running' || status === 'pending' || status === 'waiting-approval'
+}
+
 export function trimMessageForRemote(msg: AgentSessionMessage): AgentSessionMessage {
   const redacted = redactLargeDataUrls(msg) as AgentSessionMessage
+  const hasBlocks = Array.isArray(redacted.blocks) && redacted.blocks.length > 0
   const trimmed: AgentSessionMessage = {
     ...redacted,
-    ...(redacted.toolCalls
-      ? { toolCalls: redacted.toolCalls.map((tc) => trimToolCallForRemote(tc)) }
-      : {}),
-    ...(redacted.blocks
+    ...(hasBlocks
       ? {
-          blocks: redacted.blocks.map((b) =>
-            b.kind === 'tool-call'
+          blocks: redacted.blocks!.map((b) =>
+            b && b.kind === 'tool-call' && b.toolCall
               ? { kind: 'tool-call' as const, toolCall: trimToolCallForRemote(b.toolCall) }
               : b
           ),
         }
-      : {}),
+      : Array.isArray(redacted.toolCalls)
+        ? { toolCalls: redacted.toolCalls.map((tc) => trimToolCallForRemote(tc)) }
+        : {}),
+  }
+  // When blocks are populated, buildConversationTurns reads blocks exclusively; drop redundant toolCalls copy.
+  if (hasBlocks) {
+    delete trimmed.toolCalls
   }
 
   if (jsonByteLength(trimmed) <= MESSAGE_BUDGET_BYTES) {
@@ -188,6 +254,7 @@ export function trimMessageForRemote(msg: AgentSessionMessage): AgentSessionMess
   }
 
   const origBytes = jsonByteLength(trimmed)
+  const kb = Math.max(1, Math.round(origBytes / 1024))
   const textBudget = Math.floor(MESSAGE_BUDGET_BYTES * 0.4)
   if (typeof trimmed.content === 'string') {
     trimmed.content = truncateUtf8String(trimmed.content, textBudget).text
@@ -196,28 +263,133 @@ export function trimMessageForRemote(msg: AgentSessionMessage): AgentSessionMess
     trimmed.reasoning = truncateUtf8String(trimmed.reasoning, Math.floor(textBudget / 2)).text
   }
   if (Array.isArray(trimmed.blocks)) {
-    trimmed.blocks = trimmed.blocks.map((b) => {
-      if (b.kind === 'text') {
-        return { ...b, text: truncateUtf8String(b.text, 16 * 1024).text }
+    const finalTextIndices = findTrailingFinalTextIndices(trimmed.blocks)
+    trimmed.blocks = trimmed.blocks.map((b, idx) => {
+      if (!b || typeof b !== 'object') return b
+      if (b.kind === 'text' && typeof b.text === 'string') {
+        const cap = finalTextIndices.has(idx) ? 64 * 1024 : 16 * 1024
+        return { ...b, text: truncateUtf8String(b.text, cap).text }
       }
-      if (b.kind === 'thought') {
+      if (b.kind === 'thought' && typeof b.text === 'string') {
         return { ...b, text: truncateUtf8String(b.text, 8 * 1024).text }
       }
       return b
     })
   }
+
+  // Pass 2: slim bulky non-active tool calls while preserving ALL text blocks.
+  if (jsonByteLength(trimmed) > MESSAGE_BUDGET_BYTES && Array.isArray(trimmed.blocks)) {
+    trimmed.blocks = trimmed.blocks.map((b) =>
+      b && b.kind === 'tool-call' && b.toolCall && !isActiveToolStatus(b.toolCall.status)
+        ? { kind: 'tool-call' as const, toolCall: slimToolCallSummaryForRemote(b.toolCall) }
+        : b
+    )
+  } else if (jsonByteLength(trimmed) > MESSAGE_BUDGET_BYTES && Array.isArray(trimmed.toolCalls)) {
+    trimmed.toolCalls = trimmed.toolCalls.map((tc) =>
+      !isActiveToolStatus(tc.status) ? slimToolCallSummaryForRemote(tc) : tc
+    )
+  }
+
+  // Pass 3: keep trailing final text reply + up to 8 slimmed tool-call blocks so assistant replies never vanish.
   if (jsonByteLength(trimmed) > MESSAGE_BUDGET_BYTES) {
-    const kb = Math.max(1, Math.round(origBytes / 1024))
-    trimmed.content = `${truncateUtf8String(trimmed.content ?? '', 16 * 1024).text}\n…[truncated ${kb} KB]`
+    const contentHead = truncateUtf8String(
+      typeof trimmed.content === 'string' ? trimmed.content : '',
+      16 * 1024
+    ).text
+    trimmed.content = `${contentHead}\n…[truncated ${kb} KB]`
     delete trimmed.reasoning
-    if (trimmed.blocks) {
-      trimmed.blocks = trimmed.blocks.filter((b) => b.kind === 'tool-call').slice(0, 2)
+
+    if (Array.isArray(trimmed.blocks)) {
+      const finalTextIndices = findTrailingFinalTextIndices(trimmed.blocks)
+      const finalTexts = trimmed.blocks
+        .filter((b, idx): b is Extract<NonNullable<AgentSessionMessage['blocks']>[number], { kind: 'text' }> =>
+          finalTextIndices.has(idx) && b?.kind === 'text' && typeof b.text === 'string'
+        )
+        .map((b) => ({ ...b, text: truncateUtf8String(b.text, 64 * 1024).text }))
+      const slimTools = trimmed.blocks
+        .filter(
+          (b): b is Extract<NonNullable<AgentSessionMessage['blocks']>[number], { kind: 'tool-call' }> =>
+            b?.kind === 'tool-call' && Boolean(b.toolCall)
+        )
+        .slice(0, 8)
+        .map((b) => ({
+          kind: 'tool-call' as const,
+          toolCall: slimToolCallSummaryForRemote(b.toolCall),
+        }))
+
+      const preservedTexts =
+        finalTexts.length > 0
+          ? finalTexts
+          : contentHead.trim().length > 0
+            ? [{ kind: 'text' as const, id: `${trimmed.id}-tx`, text: contentHead }]
+            : []
+
+      let keptTools = slimTools
+      trimmed.blocks = [...keptTools, ...preservedTexts]
+      while (jsonByteLength(trimmed) > MESSAGE_BUDGET_BYTES && keptTools.length > 0) {
+        keptTools = keptTools.slice(0, keptTools.length - 1)
+        trimmed.blocks = [...keptTools, ...preservedTexts]
+      }
+      if (jsonByteLength(trimmed) > MESSAGE_BUDGET_BYTES && preservedTexts.length > 0) {
+        const lastIdx = preservedTexts.length - 1
+        trimmed.blocks = [
+          {
+            ...preservedTexts[lastIdx],
+            text: truncateUtf8String(preservedTexts[lastIdx].text, 32 * 1024).text,
+          },
+        ]
+      }
+      if (jsonByteLength(trimmed) > MESSAGE_BUDGET_BYTES) {
+        trimmed.content = `…[truncated ${kb} KB]`
+        trimmed.blocks = preservedTexts.length > 0
+          ? [
+              {
+                ...preservedTexts[preservedTexts.length - 1],
+                text: truncateUtf8String(preservedTexts[preservedTexts.length - 1].text, 16 * 1024).text,
+              },
+            ]
+          : []
+      }
     }
-    if (trimmed.toolCalls) {
-      trimmed.toolCalls = trimmed.toolCalls.slice(0, 2)
+
+    if (Array.isArray(trimmed.toolCalls)) {
+      trimmed.toolCalls = trimmed.toolCalls.slice(0, 2).map(slimToolCallSummaryForRemote)
     }
   }
   return trimmed
+}
+
+export function fitTimelineMessagesToBudget(
+  messages: AgentSessionMessage[],
+  hasOlder: boolean,
+  maxBytes = TIMELINE_FETCH_BUDGET_BYTES
+): {
+  messages: AgentSessionMessage[]
+  hasOlder: boolean
+  nextBeforeMessageId: string | null
+} {
+  if (messages.length === 0) {
+    return { messages: [], hasOlder, nextBeforeMessageId: null }
+  }
+  const kept: AgentSessionMessage[] = []
+  let totalBytes = 2 // JSON array brackets
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]
+    const cost = jsonByteLength(msg) + (kept.length > 0 ? 1 : 0)
+    if (kept.length > 0 && totalBytes + cost > maxBytes) {
+      break
+    }
+    kept.push(msg)
+    totalBytes += cost
+  }
+  kept.reverse()
+  const droppedAny = kept.length < messages.length
+  const nextHasOlder = hasOlder || droppedAny
+  return {
+    messages: kept,
+    hasOlder: nextHasOlder,
+    nextBeforeMessageId: nextHasOlder && kept.length > 0 ? kept[0].id : null,
+  }
 }
 
 function safeSerializeValue(value: unknown): string {
@@ -588,25 +760,31 @@ export class StreamEventCoalescer {
 
 const TRIM_CACHE_MAX_ENTRIES = 256
 
-function buildToolCallSignature(tc: AgentToolCallRecord): string {
+function buildToolCallSignature(tc: AgentToolCallRecord | undefined): string {
+  if (!tc || typeof tc !== 'object') return ''
   const resLen =
     typeof tc.result === 'string' ? tc.result.length : tc.result !== undefined ? -1 : 0
   const argsLen = typeof tc.args === 'string' ? tc.args.length : tc.args !== undefined ? -1 : 0
-  const errLen = tc.error?.length ?? 0
-  return `${tc.id}:${tc.status}:${argsLen}:${resLen}:${errLen}:${tc.detail ? 1 : 0}`
+  const errLen = typeof tc.error === 'string' ? tc.error.length : 0
+  return `${tc.id ?? ''}:${tc.status ?? ''}:${argsLen}:${resLen}:${errLen}:${tc.detail ? 1 : 0}`
 }
 
 function buildMessageTrimCacheKey(sessionId: string, msg: AgentSessionMessage): string {
-  const tcSig = msg.toolCalls?.map(buildToolCallSignature).join(',') ?? ''
-  const blkSig =
-    msg.blocks
-      ?.map((b) =>
-        b.kind === 'tool-call'
-          ? `T(${buildToolCallSignature(b.toolCall)})`
-          : `${b.kind[0]}:${b.text.length}`
-      )
-      .join(',') ?? ''
-  return `${sessionId}\0${msg.id}\0${msg.createdAt}\0${msg.content.length}\0${msg.reasoning?.length ?? 0}\0${msg.attachments?.length ?? 0}\0${tcSig}\0${blkSig}`
+  const contentLen = typeof msg.content === 'string' ? msg.content.length : -1
+  const reasoningLen = typeof msg.reasoning === 'string' ? msg.reasoning.length : 0
+  const tcSig = Array.isArray(msg.toolCalls) ? msg.toolCalls.map(buildToolCallSignature).join(',') : ''
+  const blkSig = Array.isArray(msg.blocks)
+    ? msg.blocks
+        .map((b) => {
+          if (!b || typeof b !== 'object') return ''
+          if (b.kind === 'tool-call') return `T(${buildToolCallSignature(b.toolCall)})`
+          const len = typeof b.text === 'string' ? b.text.length : -1
+          return `${typeof b.kind === 'string' ? b.kind[0] : '?'}:${len}`
+        })
+        .join(',')
+    : ''
+  const attLen = Array.isArray(msg.attachments) ? msg.attachments.length : 0
+  return `${sessionId}\0${msg.id}\0${msg.createdAt}\0${contentLen}\0${reasoningLen}\0${attLen}\0${tcSig}\0${blkSig}`
 }
 
 export class TimelineProjector {
@@ -709,13 +887,18 @@ export class TimelineProjector {
       }
 
       const trimmedSlice = sliced.messages.map((m) => this.trimMessageCached(sessionId, m))
+      const fitted = fitTimelineMessagesToBudget(
+        trimmedSlice,
+        sliced.hasOlder,
+        TIMELINE_FETCH_BUDGET_BYTES
+      )
       return {
         freshness: 'behind',
         sessionId,
         sessionMeta: sliced.sessionMeta,
-        messages: trimmedSlice,
-        hasOlder: sliced.hasOlder,
-        nextBeforeMessageId: sliced.nextBeforeMessageId,
+        messages: fitted.messages,
+        hasOlder: fitted.hasOlder,
+        nextBeforeMessageId: fitted.nextBeforeMessageId,
         latestMessageId: sliced.latestMessageId,
         lastEventSeq,
         activeRun,
@@ -768,23 +951,38 @@ export class TimelineProjector {
       }
     }
 
-    let endIdx = allMessages.length
+    const visibleMessages = allMessages.filter(isTimelineVisibleMessage)
+    let endIdx = visibleMessages.length
     if (params.beforeMessageId) {
-      const idx = allMessages.findIndex((m) => m.id === params.beforeMessageId)
-      endIdx = idx >= 0 ? idx : allMessages.length
+      const visibleIdx = visibleMessages.findIndex((m) => m.id === params.beforeMessageId)
+      if (visibleIdx >= 0) {
+        endIdx = visibleIdx
+      } else {
+        const rawIdx = allMessages.findIndex((m) => m.id === params.beforeMessageId)
+        if (rawIdx >= 0) {
+          let countBefore = 0
+          for (let i = 0; i < rawIdx; i += 1) {
+            if (isTimelineVisibleMessage(allMessages[i])) countBefore += 1
+          }
+          endIdx = countBefore
+        }
+      }
     }
     const startIdx = Math.max(0, endIdx - limit)
-    const slice = allMessages.slice(startIdx, endIdx).map((m) => this.trimMessageCached(sessionId, m))
-    const hasOlder = startIdx > 0
-    const nextBeforeMessageId = hasOlder && slice.length > 0 ? slice[0].id : null
+    const slice = visibleMessages.slice(startIdx, endIdx).map((m) => this.trimMessageCached(sessionId, m))
+    const fitted = fitTimelineMessagesToBudget(
+      slice,
+      startIdx > 0,
+      TIMELINE_FETCH_BUDGET_BYTES
+    )
 
     return {
       freshness: 'behind',
       sessionId,
       sessionMeta,
-      messages: slice,
-      hasOlder,
-      nextBeforeMessageId,
+      messages: fitted.messages,
+      hasOlder: fitted.hasOlder,
+      nextBeforeMessageId: fitted.nextBeforeMessageId,
       latestMessageId,
       lastEventSeq,
       activeRun,

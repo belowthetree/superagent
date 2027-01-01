@@ -1,11 +1,18 @@
-import type { AgentSessionDetail } from '@superagent/shared'
+import type {
+  AgentSessionDetail,
+  AgentSessionOlderMessagesResult,
+  AgentSessionViewPagination,
+} from '@superagent/shared'
+import { computeConversationEntryRanges } from './conversation-model'
 
 export const CONVERSATION_BOTTOM_THRESHOLD_PX = 48
 export const MAX_SAVED_SESSION_SCROLL_STATES = 64
 export const RESTORE_SETTLE_WINDOW_MS = 600
-export const INITIAL_VISIBLE_ENTRIES = 16
-export const LOAD_EARLIER_BATCH_SIZE = 16
-export const PREPEND_TRIGGER_TOP_PX = 320
+export const INITIAL_VISIBLE_ENTRIES = 6
+export const LOAD_EARLIER_BATCH_SIZE = 10
+export const PREPEND_TRIGGER_TOP_PX = 120
+export const BUTTON_LOAD_PEEK_MAX_PX = 180
+export const BUTTON_LOAD_PEEK_RATIO = 0.25
 export const MAX_KEEP_ALIVE_SESSIONS = 6
 export const MAX_CACHED_SESSION_DETAILS = 8
 
@@ -140,6 +147,140 @@ export function computeExpandedVisibleStartIndex(
   batchSize = LOAD_EARLIER_BATCH_SIZE
 ): number {
   return Math.max(0, currentStart - batchSize)
+}
+
+export function mergeSessionViewWithCachedOlder(input: {
+  cachedDetail?: AgentSessionDetail | null
+  cachedPagination?: AgentSessionViewPagination | null
+  incomingDetail: AgentSessionDetail
+  incomingPagination?: AgentSessionViewPagination
+}): { detail: AgentSessionDetail; pagination?: AgentSessionViewPagination } {
+  const { cachedDetail, incomingDetail, incomingPagination } = input
+  if (
+    !incomingPagination?.hasOlder ||
+    !cachedDetail ||
+    cachedDetail.id !== incomingDetail.id ||
+    cachedDetail.messages.length === 0 ||
+    incomingDetail.messages.length === 0
+  ) {
+    return { detail: incomingDetail, pagination: incomingPagination }
+  }
+  const firstIncomingId = incomingDetail.messages[0].id
+  const overlapIdx = cachedDetail.messages.findIndex((m) => m.id === firstIncomingId)
+  if (overlapIdx <= 0) {
+    return { detail: incomingDetail, pagination: incomingPagination }
+  }
+  const preservedPrefix = cachedDetail.messages.slice(0, overlapIdx)
+  const preservedEntries = computeConversationEntryRanges(preservedPrefix).length
+  if (preservedEntries <= 0 || preservedEntries > incomingPagination.olderEntryCount) {
+    return { detail: incomingDetail, pagination: incomingPagination }
+  }
+  const mergedMessages = [...preservedPrefix, ...incomingDetail.messages]
+  const olderEntryCount = incomingPagination.olderEntryCount - preservedEntries
+  return {
+    detail: {
+      ...incomingDetail,
+      messages: mergedMessages,
+    },
+    pagination: {
+      ...incomingPagination,
+      loadedEntryCount: incomingPagination.loadedEntryCount + preservedEntries,
+      olderEntryCount,
+      hasOlder: olderEntryCount > 0,
+      oldestMessageId: mergedMessages[0]?.id ?? null,
+    },
+  }
+}
+
+export function prependOlderMessagesToSession(
+  currentDetail: AgentSessionDetail,
+  olderResult: AgentSessionOlderMessagesResult
+): { detail: AgentSessionDetail; pagination: AgentSessionViewPagination } {
+  const existingIds = new Set(currentDetail.messages.map((m) => m.id))
+  const uniqueOlder = olderResult.messages.filter((m) => !existingIds.has(m.id))
+  const mergedMessages =
+    uniqueOlder.length > 0 ? [...uniqueOlder, ...currentDetail.messages] : currentDetail.messages
+  return {
+    detail:
+      uniqueOlder.length > 0
+        ? { ...currentDetail, messages: mergedMessages }
+        : currentDetail,
+    pagination: {
+      totalEntryCount: olderResult.totalEntryCount,
+      loadedEntryCount: Math.max(0, olderResult.totalEntryCount - olderResult.olderEntryCount),
+      olderEntryCount: olderResult.olderEntryCount,
+      hasOlder: olderResult.hasOlder,
+      oldestMessageId: mergedMessages[0]?.id ?? olderResult.oldestMessageId,
+    },
+  }
+}
+
+export function shouldTriggerScrollPrepend(input: {
+  hasEarlier: boolean
+  isLoadingOrPrepending: boolean
+  isRestoring: boolean
+  scrollTop: number
+  prevScrollTop: number
+  triggerTopPx?: number
+}): boolean {
+  const threshold = input.triggerTopPx ?? PREPEND_TRIGGER_TOP_PX
+  return (
+    input.hasEarlier &&
+    !input.isLoadingOrPrepending &&
+    !input.isRestoring &&
+    input.scrollTop <= threshold &&
+    input.scrollTop < input.prevScrollTop
+  )
+}
+
+export function shouldTriggerWheelPrepend(input: {
+  hasEarlier: boolean
+  isLoadingOrPrepending: boolean
+  deltaY: number
+  scrollTop: number
+  topTolerancePx?: number
+}): boolean {
+  const tolerance = input.topTolerancePx ?? 2
+  return (
+    input.hasEarlier &&
+    !input.isLoadingOrPrepending &&
+    input.deltaY < 0 &&
+    input.scrollTop <= tolerance
+  )
+}
+
+export function computePostPrependScrollTop(input: {
+  prevScrollTop: number
+  currentScrollTop?: number
+  prevScrollHeight: number
+  nextScrollHeight: number
+  clientHeight: number
+  prevAnchorOffsetPx?: number | null
+  nextAnchorOffsetPx?: number | null
+  source: 'scroll' | 'wheel' | 'button'
+}): number {
+  const maxScrollTop = Math.max(0, input.nextScrollHeight - input.clientHeight)
+  const liveScrollTop = input.currentScrollTop ?? input.prevScrollTop
+  const hasAnchorPair =
+    typeof input.prevAnchorOffsetPx === 'number' &&
+    Number.isFinite(input.prevAnchorOffsetPx) &&
+    typeof input.nextAnchorOffsetPx === 'number' &&
+    Number.isFinite(input.nextAnchorOffsetPx)
+  const anchorScrollTop = hasAnchorPair
+    ? liveScrollTop + (input.nextAnchorOffsetPx! - input.prevAnchorOffsetPx!)
+    : input.prevScrollTop + Math.max(0, input.nextScrollHeight - input.prevScrollHeight)
+  const clampedAnchor = Math.max(0, Math.min(maxScrollTop, anchorScrollTop))
+  if (input.source === 'button' && clampedAnchor > 0) {
+    const peek = Math.min(
+      BUTTON_LOAD_PEEK_MAX_PX,
+      Math.round(input.clientHeight * BUTTON_LOAD_PEEK_RATIO)
+    )
+    const revealedAbove = Math.max(0, anchorScrollTop - clampedAnchor)
+    if (revealedAbove < peek) {
+      return Math.max(0, clampedAnchor - (peek - revealedAbove))
+    }
+  }
+  return clampedAnchor
 }
 
 export function touchKeepAliveSessionPool(

@@ -48,6 +48,7 @@ import {
 import { compressImageFile } from '../lib/image-compress'
 import { formatTabShortLabel } from '../lib/workspace-view-model'
 import { ApprovalCard, QuestionTabsGroup } from './ApprovalQuestionCards'
+import { MobileErrorBoundary } from './ErrorBoundary'
 import { MobileMarkdown } from './MobileMarkdown'
 import { ToolCallCard } from './ToolCallCard'
 
@@ -90,6 +91,17 @@ interface ChatTurnItemProps {
   onLoadAttachment: (attachmentId: string) => void
 }
 
+function toSafeRenderText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  try {
+    return JSON.stringify(value) ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
 const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
   ({ entry, lazyImages, expandedThoughts, onToggleThought, onLoadAttachment }) => {
     if (entry.entryKind === 'summary') {
@@ -98,7 +110,7 @@ const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
           className="m-card p-2.5 text-[length:var(--desk-fs-xs)]"
           style={{ color: 'var(--desk-text-secondary)' }}
         >
-          {entry.message.content}
+          {toSafeRenderText(entry.message?.content)}
         </div>
       )
     }
@@ -108,9 +120,56 @@ const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
           className="m-card p-2.5 text-[length:var(--desk-fs-sm)]"
           style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}
         >
-          {entry.message.content}
+          {toSafeRenderText(entry.message?.content)}
         </div>
       )
+    }
+
+    const attachments = Array.isArray(entry.userMessage?.attachments)
+      ? entry.userMessage.attachments
+      : []
+    const workBlocks = Array.isArray(entry.workBlocks) ? entry.workBlocks : []
+    const finalReplyBlocks = Array.isArray(entry.finalReplyBlocks) ? entry.finalReplyBlocks : []
+    const trailingBlocks = Array.isArray(entry.trailingBlocks) ? entry.trailingBlocks : []
+
+    const renderBlock = (b: (typeof workBlocks)[number], bi: number) => {
+      if (!b || typeof b !== 'object') return null
+      if (b.kind === 'thought') {
+        const open = expandedThoughts.has(b.id)
+        return (
+          <div key={b.id || bi} className="m-card px-2.5 py-1.5 text-[length:var(--desk-fs-xs)]">
+            <button
+              type="button"
+              onClick={() => onToggleThought(b.id)}
+              className="flex items-center gap-1 w-full text-left font-medium"
+              style={{ color: 'var(--desk-text-secondary)' }}
+            >
+              {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>思考过程</span>
+            </button>
+            {open && (
+              <div
+                className="mt-1 whitespace-pre-wrap"
+                style={{ color: 'var(--desk-text-secondary)' }}
+              >
+                {toSafeRenderText(b.text)}
+              </div>
+            )}
+          </div>
+        )
+      }
+      if (b.kind === 'tool-call') {
+        if (!b.toolCall) return null
+        return <ToolCallCard key={b.toolCall.id || bi} toolCall={b.toolCall} />
+      }
+      if (b.kind === 'text') {
+        return (
+          <div key={b.id || bi} className="m-card px-3 py-2.5">
+            <MobileMarkdown content={toSafeRenderText(b.text)} />
+          </div>
+        )
+      }
+      return null
     }
 
     return (
@@ -119,13 +178,13 @@ const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
           <div className="self-end max-w-[88%] flex flex-col items-end gap-1">
             {entry.userMessage.provenance && entry.userMessage.provenance.senderKind !== 'user' && (
               <span className="m-chip m-chip-warning text-[length:var(--desk-fs-xs)]">
-                来源：{entry.userMessage.provenance.senderKind}
+                来源：{toSafeRenderText(entry.userMessage.provenance.senderKind)}
               </span>
             )}
             <div className="m-card m-bubble-user px-3 py-2 text-[length:var(--desk-fs-base)] whitespace-pre-wrap break-words">
-              {entry.userMessage.content}
+              {toSafeRenderText(entry.userMessage.content)}
             </div>
-            {(entry.userMessage.attachments ?? []).map((att) => {
+            {attachments.map((att) => {
               const loaded = lazyImages[att.id]
               return loaded ? (
                 <img
@@ -148,46 +207,23 @@ const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
           </div>
         )}
 
-        {entry.workBlocks.length > 0 && (
+        {workBlocks.length > 0 && (
           <div className="flex flex-col gap-1.5">
-            {entry.workBlocks.map((b, bi) => {
-              if (b.kind === 'thought') {
-                const open = expandedThoughts.has(b.id)
-                return (
-                  <div key={b.id || bi} className="m-card px-2.5 py-1.5 text-[length:var(--desk-fs-xs)]">
-                    <button
-                      type="button"
-                      onClick={() => onToggleThought(b.id)}
-                      className="flex items-center gap-1 w-full text-left font-medium"
-                      style={{ color: 'var(--desk-text-secondary)' }}
-                    >
-                      {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                      <span>思考过程</span>
-                    </button>
-                    {open && (
-                      <div
-                        className="mt-1 whitespace-pre-wrap"
-                        style={{ color: 'var(--desk-text-secondary)' }}
-                      >
-                        {b.text}
-                      </div>
-                    )}
-                  </div>
-                )
-              }
-              if (b.kind === 'tool-call') {
-                return <ToolCallCard key={b.toolCall.id} toolCall={b.toolCall} />
-              }
-              return null
-            })}
+            {workBlocks.map(renderBlock)}
           </div>
         )}
 
-        {entry.finalReplyBlocks.length > 0 && (
+        {finalReplyBlocks.length > 0 && (
           <div className="m-card px-3 py-2.5">
-            {entry.finalReplyBlocks.map((b) => (
-              <MobileMarkdown key={b.id} content={b.text} />
+            {finalReplyBlocks.map((b, bi) => (
+              <MobileMarkdown key={b.id || bi} content={toSafeRenderText(b.text)} />
             ))}
+          </div>
+        )}
+
+        {trailingBlocks.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            {trailingBlocks.map(renderBlock)}
           </div>
         )}
       </div>
@@ -230,6 +266,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [selectedMode, setSelectedMode] = useState<string>('')
   const [selectedEffort, setSelectedEffort] = useState<string>('')
   const [showArchivedTabs, setShowArchivedTabs] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
   const [keyboardInset, setKeyboardInset] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -238,6 +275,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const pinnedToBottomRef = useRef(true)
+  const prevScrollTopRef = useRef(0)
   const initialScrolledSessionRef = useRef<string | null>(null)
   const loadingOlderRef = useRef(false)
   const scrollRafRef = useRef<number | null>(null)
@@ -285,7 +323,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     userEditedComposerRef.current = { model: false, mode: false, effort: false }
     initialScrolledSessionRef.current = null
     pinnedToBottomRef.current = true
+    prevScrollTopRef.current = 0
     loadingOlderRef.current = false
+    setLoadingOlder(false)
     lastModelKeyRef.current = ''
     setSelectedModel(initial.model)
     setSelectedMode(initial.mode)
@@ -356,8 +396,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     () => new Set((snapshot?.pendingQuestions ?? []).map((q) => q.sessionId)),
     [snapshot?.pendingQuestions]
   )
-  const currentTabHasPendingQuestion = (timeline?.pendingQuestions?.length ?? 0) > 0
-  const currentTabHasPendingApproval = (timeline?.pendingApprovals?.length ?? 0) > 0
+  const pendingApprovals = Array.isArray(timeline?.pendingApprovals) ? timeline.pendingApprovals : []
+  const pendingQuestions = Array.isArray(timeline?.pendingQuestions) ? timeline.pendingQuestions : []
+  const queue = Array.isArray(timeline?.queue) ? timeline.queue : []
+  const currentTabHasPendingQuestion = pendingQuestions.length > 0
+  const currentTabHasPendingApproval = pendingApprovals.length > 0
   const showTabBar = shouldShowMultiAgentTabBar(meta)
   const siblingTabs = useMemo(
     () => resolveSessionSiblingTabs(snapshot, sessionId),
@@ -421,7 +464,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       providerId,
     })
       .then((res) => {
-        if (cancelled) return
+        if (cancelled || !res || typeof res !== 'object') return
         setDiscovery(res)
         if (!userEditedComposerRef.current.model && !activeMeta?.modelId && res.currentModel) {
           setSelectedModel(res.currentModel)
@@ -461,14 +504,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   }, [invoke, mentionQuery?.query, sessionId])
 
   const turns = useMemo(
-    () => buildConversationTurns(timeline?.messages ?? []),
+    () => buildConversationTurns(Array.isArray(timeline?.messages) ? timeline.messages : []),
     [timeline?.messages]
   )
 
-  const activeRunBlocks = timeline?.activeRun?.blocks
-  const lastActiveBlock = activeRunBlocks?.[activeRunBlocks.length - 1]
+  const activeRunBlocks = Array.isArray(timeline?.activeRun?.blocks) ? timeline.activeRun.blocks : []
+  const lastActiveBlock = activeRunBlocks[activeRunBlocks.length - 1]
   const activeRunLastBlockTextLen =
-    lastActiveBlock && (lastActiveBlock.kind === 'text' || lastActiveBlock.kind === 'thought')
+    lastActiveBlock &&
+    (lastActiveBlock.kind === 'text' || lastActiveBlock.kind === 'thought') &&
+    typeof lastActiveBlock.text === 'string'
       ? lastActiveBlock.text.length
       : 0
 
@@ -481,35 +526,40 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       initialScrolledSessionRef.current = sessionId
       pinnedToBottomRef.current = true
       el.scrollTop = el.scrollHeight
+      prevScrollTopRef.current = el.scrollTop
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
       scrollRafRef.current = requestAnimationFrame(() => {
         scrollRafRef.current = null
         const node = scrollContainerRef.current
         if (node && pinnedToBottomRef.current && !loadingOlderRef.current) {
           node.scrollTop = node.scrollHeight
+          prevScrollTopRef.current = node.scrollTop
         }
       })
       return
     }
     if (pinnedToBottomRef.current) {
       el.scrollTop = el.scrollHeight
+      prevScrollTopRef.current = el.scrollTop
     }
   }, [
     sessionId,
     turns.length,
     timeline?.latestMessageId,
     timeline?.activeRun?.runId,
-    timeline?.activeRun?.blocks.length,
+    activeRunBlocks.length,
     activeRunLastBlockTextLen,
-    timeline?.pendingApprovals?.length,
-    timeline?.pendingQuestions?.length,
+    pendingApprovals.length,
+    pendingQuestions.length,
   ])
 
   const handleFetchOlder = useCallback(async () => {
     const beforeId = timeline?.nextBeforeMessageId
     const el = scrollContainerRef.current
     if (!beforeId || loadingOlderRef.current) return
+    pinnedToBottomRef.current = false
     loadingOlderRef.current = true
+    setLoadingOlder(true)
     const prevScrollHeight = el?.scrollHeight ?? 0
     const prevScrollTop = el?.scrollTop ?? 0
     try {
@@ -520,13 +570,17 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         scrollRafRef.current = null
         const node = scrollContainerRef.current
         if (node) {
-          node.scrollTop = prevScrollTop + (node.scrollHeight - prevScrollHeight)
+          node.scrollTop = prevScrollTop + Math.max(0, node.scrollHeight - prevScrollHeight)
+          prevScrollTopRef.current = node.scrollTop
         }
         loadingOlderRef.current = false
+        setLoadingOlder(false)
       })
     }
   }, [sessionId, timeline?.nextBeforeMessageId])
 
+  const discoveryModels = Array.isArray(discovery?.models) ? discovery.models : []
+  const reasoningOptions = Array.isArray(discovery?.reasoningOptions) ? discovery.reasoningOptions : []
   const decoratedModes = useMemo(
     () => decorateModeOptions(discovery?.modes, meta?.runtimeId),
     [discovery?.modes, meta?.runtimeId]
@@ -848,9 +902,32 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         onScroll={() => {
           const el = scrollContainerRef.current
           if (!el || loadingOlderRef.current) return
+          const prevTop = prevScrollTopRef.current
+          prevScrollTopRef.current = el.scrollTop
           pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80
+          if (
+            timeline?.hasOlder &&
+            timeline.nextBeforeMessageId &&
+            el.scrollTop <= 120 &&
+            el.scrollTop < prevTop
+          ) {
+            void handleFetchOlder()
+          }
+        }}
+        onWheel={(e) => {
+          const el = scrollContainerRef.current
+          if (!el || loadingOlderRef.current) return
+          if (
+            e.deltaY < 0 &&
+            el.scrollTop <= 2 &&
+            timeline?.hasOlder &&
+            timeline.nextBeforeMessageId
+          ) {
+            void handleFetchOlder()
+          }
         }}
         className="flex-1 min-h-0 overflow-y-auto overscroll-contain safe-x py-3"
+        style={{ overflowAnchor: 'none' }}
       >
         <div className="flex flex-col gap-3 pb-2">
         {timeline === null && (
@@ -865,28 +942,51 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         {timeline?.hasOlder && timeline.nextBeforeMessageId && (
           <button
             type="button"
-            className="m-btn self-center text-[length:var(--desk-fs-xs)]"
+            disabled={loadingOlder}
+            className="m-btn self-center text-[length:var(--desk-fs-xs)] inline-flex items-center gap-1.5"
             onClick={() => void handleFetchOlder()}
           >
-            加载更早消息
+            {loadingOlder ? (
+              <>
+                <Loader2 size={12} className="animate-spin" />
+                <span>正在加载更多…</span>
+              </>
+            ) : (
+              <span>加载更多</span>
+            )}
           </button>
         )}
 
+        {timeline !== null &&
+          turns.length === 0 &&
+          !timeline.activeRun &&
+          pendingApprovals.length === 0 &&
+          pendingQuestions.length === 0 && (
+            <div
+              className="m-card p-4 text-center text-[length:var(--desk-fs-sm)]"
+              style={{ color: 'var(--desk-text-secondary)' }}
+            >
+              {timeline.hasOlder ? '当前范围暂无可显示消息，请点击上方「加载更多」' : '暂无消息'}
+            </div>
+          )}
+
         {turns.map((entry) => (
-          <ChatTurnItem
-            key={entry.id}
-            entry={entry}
-            lazyImages={lazyImages}
-            expandedThoughts={expandedThoughts}
-            onToggleThought={handleToggleThought}
-            onLoadAttachment={handleLoadAttachment}
-          />
+          <MobileErrorBoundary key={entry.id} variant="inline" resetKey={entry.id}>
+            <ChatTurnItem
+              entry={entry}
+              lazyImages={lazyImages}
+              expandedThoughts={expandedThoughts}
+              onToggleThought={handleToggleThought}
+              onLoadAttachment={handleLoadAttachment}
+            />
+          </MobileErrorBoundary>
         ))}
 
         {/* Active streaming run */}
         {timeline?.activeRun && (
           <div className="flex flex-col gap-2">
-            {timeline.activeRun.blocks.map((b, bi) => {
+            {activeRunBlocks.map((b, bi) => {
+              if (!b || typeof b !== 'object') return null
               if (b.kind === 'thought') {
                 const open = expandedThoughts.has(b.id)
                 return (
@@ -912,18 +1012,19 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                         className="mt-1 whitespace-pre-wrap"
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
-                        {b.text}
+                        {toSafeRenderText(b.text)}
                       </div>
                     )}
                   </div>
                 )
               }
               if (b.kind === 'tool-call') {
-                return <ToolCallCard key={b.toolCall.id} toolCall={b.toolCall} />
+                if (!b.toolCall) return null
+                return <ToolCallCard key={b.toolCall.id || bi} toolCall={b.toolCall} />
               }
               return (
                 <div key={b.id || bi} className="m-card px-3 py-2.5">
-                  <MobileMarkdown content={b.text} />
+                  <MobileMarkdown content={toSafeRenderText(b.text)} />
                 </div>
               )
             })}
@@ -931,23 +1032,23 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         )}
 
         {/* Inline pending approvals & questions */}
-        {(timeline?.pendingApprovals ?? []).map((a) => (
+        {pendingApprovals.map((a) => (
           <ApprovalCard key={a.approvalId} approval={a} onRespond={onRespondApproval} />
         ))}
         <QuestionTabsGroup
-          questions={timeline?.pendingQuestions ?? []}
+          questions={pendingQuestions}
           onRespond={onRespondQuestion}
         />
 
         {/* Queued messages tray */}
-        {(timeline?.queue ?? []).length > 0 && (
+        {queue.length > 0 && (
           <div className="m-card p-2.5 flex flex-col gap-1.5">
             <div className="text-[length:var(--desk-fs-xs)] font-semibold" style={{ color: 'var(--desk-text-secondary)' }}>
-              排队消息 ({timeline!.queue.length})
+              排队消息 ({queue.length})
             </div>
-            {timeline!.queue.map((q) => (
+            {queue.map((q) => (
               <div key={q.runId} className="m-card p-2 flex items-center gap-2 text-[length:var(--desk-fs-sm)]">
-                <span className="flex-1 truncate">{q.prompt}</span>
+                <span className="flex-1 truncate">{toSafeRenderText(q.prompt)}</span>
                 <button
                   type="button"
                   className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-1.5"
@@ -1079,7 +1180,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
         {/* Model / Mode / Reasoning selectors */}
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {discovery && discovery.models.length > 0 && (
+          {discoveryModels.length > 0 && (
             <select
               value={selectedModel}
               onChange={(e) => {
@@ -1088,7 +1189,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               }}
               className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto shrink-0"
             >
-              {discovery.models.map((m) => (
+              {discoveryModels.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label || m.id}
                 </option>
@@ -1122,7 +1223,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               </select>
             </div>
           )}
-          {(discovery?.reasoningOptions ?? []).length > 0 && (
+          {reasoningOptions.length > 0 && (
             <select
               value={selectedEffort}
               onChange={(e) => {
@@ -1132,7 +1233,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto shrink-0"
             >
               <option value="">思考：默认</option>
-              {discovery!.reasoningOptions!.map((o) => (
+              {reasoningOptions.map((o) => (
                 <option key={o.id} value={o.id}>
                   {o.label}
                 </option>

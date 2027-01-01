@@ -57,6 +57,111 @@ function appendBlockDelta(
   return [...blocks, { kind, id: `${runId}-${kind}-${blocks.length}`, text: delta }]
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function normalizeMessageBlock(raw: unknown): AgentMessageBlock | null {
+  if (!isPlainObject(raw)) return null
+  if (raw.kind === 'text' || raw.kind === 'thought') {
+    if (typeof raw.text !== 'string') return null
+    return {
+      ...raw,
+      kind: raw.kind,
+      id: typeof raw.id === 'string' ? raw.id : '',
+      text: raw.text,
+    } as AgentMessageBlock
+  }
+  if (raw.kind === 'tool-call') {
+    if (!isPlainObject(raw.toolCall)) return null
+    return raw as unknown as AgentMessageBlock
+  }
+  return null
+}
+
+function normalizeSessionMessage(raw: unknown): AgentSessionMessage | null {
+  if (!isPlainObject(raw)) return null
+  if (typeof raw.id !== 'string' || !raw.id || typeof raw.role !== 'string' || !raw.role) {
+    return null
+  }
+  const content =
+    typeof raw.content === 'string'
+      ? raw.content
+      : raw.content === null || raw.content === undefined
+        ? ''
+        : String(raw.content)
+  const msg: Record<string, unknown> = { ...raw, content }
+  if (raw.blocks !== undefined) {
+    msg.blocks = Array.isArray(raw.blocks)
+      ? raw.blocks.map(normalizeMessageBlock).filter((b): b is AgentMessageBlock => b !== null)
+      : []
+  }
+  if (raw.toolCalls !== undefined) {
+    msg.toolCalls = Array.isArray(raw.toolCalls)
+      ? raw.toolCalls.filter((tc) => isPlainObject(tc))
+      : []
+  }
+  return msg as unknown as AgentSessionMessage
+}
+
+function normalizeActiveRun(raw: unknown): TimelineActiveRunState | null {
+  if (!isPlainObject(raw) || typeof raw.runId !== 'string' || !raw.runId) {
+    return null
+  }
+  const blocks = Array.isArray(raw.blocks)
+    ? raw.blocks.map(normalizeMessageBlock).filter((b): b is AgentMessageBlock => b !== null)
+    : []
+  return {
+    ...(raw as unknown as TimelineActiveRunState),
+    blocks,
+  }
+}
+
+export function normalizeTimelineSessionState(
+  raw: unknown,
+  fallbackSessionId?: string
+): TimelineSessionState | null {
+  if (!isPlainObject(raw)) return null
+  const sessionId =
+    typeof raw.sessionId === 'string' && raw.sessionId.trim()
+      ? raw.sessionId
+      : typeof fallbackSessionId === 'string' && fallbackSessionId.trim()
+        ? fallbackSessionId
+        : ''
+  if (!sessionId) return null
+
+  const messages = Array.isArray(raw.messages)
+    ? raw.messages.map(normalizeSessionMessage).filter((m): m is AgentSessionMessage => m !== null)
+    : []
+  const sessionMeta =
+    isPlainObject(raw.sessionMeta) && typeof raw.sessionMeta.id === 'string'
+      ? (raw.sessionMeta as unknown as AgentSessionMeta)
+      : null
+  const lastEventSeq =
+    typeof raw.lastEventSeq === 'number' && Number.isFinite(raw.lastEventSeq) && raw.lastEventSeq >= 0
+      ? Math.floor(raw.lastEventSeq)
+      : 0
+
+  return {
+    sessionId,
+    sessionMeta,
+    messages,
+    hasOlder: Boolean(raw.hasOlder),
+    nextBeforeMessageId: typeof raw.nextBeforeMessageId === 'string' ? raw.nextBeforeMessageId : null,
+    latestMessageId: typeof raw.latestMessageId === 'string' ? raw.latestMessageId : null,
+    lastEventSeq,
+    activeRun: normalizeActiveRun(raw.activeRun),
+    queue: Array.isArray(raw.queue) ? (raw.queue as AgentQueuedPromptItem[]) : [],
+    pendingApprovals: Array.isArray(raw.pendingApprovals)
+      ? (raw.pendingApprovals as AgentApprovalRequest[])
+      : [],
+    pendingQuestions: Array.isArray(raw.pendingQuestions)
+      ? (raw.pendingQuestions as AgentQuestionRequest[])
+      : [],
+    usage: isPlainObject(raw.usage) ? (raw.usage as unknown as SessionUsageSummary) : null,
+  }
+}
+
 export class TimelineStore {
   private readonly sessions = new Map<string, TimelineSessionState>()
   private readonly listeners = new Set<TimelineListener>()
@@ -76,8 +181,10 @@ export class TimelineStore {
   }
 
   hydrate(sessionId: string, state: TimelineSessionState): void {
-    this.sessions.set(sessionId, state)
-    this.emit(sessionId, state)
+    const normalized = normalizeTimelineSessionState(state, sessionId)
+    if (!normalized) return
+    this.sessions.set(sessionId, normalized)
+    this.emit(sessionId, normalized)
   }
 
   applyFetchResult(
@@ -85,6 +192,13 @@ export class TimelineStore {
     opts?: { isOlderPage?: boolean }
   ): TimelineSessionState {
     const prev = this.sessions.get(result.sessionId)
+    const safeQueue = Array.isArray(result.queue) ? result.queue : []
+    const safeApprovals = Array.isArray(result.pendingApprovals) ? result.pendingApprovals : []
+    const safeQuestions = Array.isArray(result.pendingQuestions) ? result.pendingQuestions : []
+    const safeActiveRun = normalizeActiveRun(result.activeRun)
+    const safeResultMessages = Array.isArray(result.messages)
+      ? result.messages.map(normalizeSessionMessage).filter((m): m is AgentSessionMessage => m !== null)
+      : undefined
     let next: TimelineSessionState
 
     if (result.freshness === 'current' && prev) {
@@ -93,24 +207,24 @@ export class TimelineStore {
         sessionMeta: result.sessionMeta ?? prev.sessionMeta,
         latestMessageId: result.latestMessageId ?? prev.latestMessageId,
         lastEventSeq: Math.max(prev.lastEventSeq, result.lastEventSeq),
-        activeRun: result.activeRun,
-        queue: result.queue,
-        pendingApprovals: result.pendingApprovals,
-        pendingQuestions: result.pendingQuestions,
+        activeRun: safeActiveRun,
+        queue: safeQueue,
+        pendingApprovals: safeApprovals,
+        pendingQuestions: safeQuestions,
         usage: result.usage,
       }
-    } else if (opts?.isOlderPage && prev && Array.isArray(result.messages)) {
+    } else if (opts?.isOlderPage && prev && safeResultMessages) {
       next = {
         ...prev,
         sessionMeta: result.sessionMeta ?? prev.sessionMeta,
-        messages: mergeMessagesPrepend(result.messages, prev.messages),
+        messages: mergeMessagesPrepend(safeResultMessages, prev.messages),
         hasOlder: Boolean(result.hasOlder),
         nextBeforeMessageId: result.nextBeforeMessageId ?? null,
         lastEventSeq: Math.max(prev.lastEventSeq, result.lastEventSeq),
-        activeRun: result.activeRun,
-        queue: result.queue,
-        pendingApprovals: result.pendingApprovals,
-        pendingQuestions: result.pendingQuestions,
+        activeRun: safeActiveRun,
+        queue: safeQueue,
+        pendingApprovals: safeApprovals,
+        pendingQuestions: safeQuestions,
         usage: result.usage,
       }
     } else {
@@ -121,12 +235,12 @@ export class TimelineStore {
           result.lastEventSeq > 0 &&
           result.lastEventSeq < prev.lastEventSeq
       )
-      let messages = result.messages ? [...result.messages] : []
+      let messages = safeResultMessages ? [...safeResultMessages] : []
       let latestMessageId = result.latestMessageId
       let hasOlder = Boolean(result.hasOlder)
       let nextBeforeMessageId = result.nextBeforeMessageId ?? null
-      if (isStaleFetch && prev && result.messages) {
-        const fetched = result.messages
+      if (isStaleFetch && prev && safeResultMessages) {
+        const fetched = safeResultMessages
         const fetchedIds = new Set(fetched.map((m) => m.id))
         const firstSharedIdx = prev.messages.findIndex((m) => fetchedIds.has(m.id))
         let lastSharedIdx = -1
@@ -169,11 +283,11 @@ export class TimelineStore {
       const activeRun =
         isStaleFetch &&
         prev &&
-        result.activeRun === null &&
+        safeActiveRun === null &&
         prev.activeRun &&
         !prev.activeRun.finishing
           ? prev.activeRun
-          : result.activeRun
+          : safeActiveRun
       next = {
         sessionId: result.sessionId,
         sessionMeta: result.sessionMeta,
@@ -185,9 +299,9 @@ export class TimelineStore {
           ? Math.max(prev.lastEventSeq, result.lastEventSeq)
           : result.lastEventSeq,
         activeRun,
-        queue: result.queue,
-        pendingApprovals: result.pendingApprovals,
-        pendingQuestions: result.pendingQuestions,
+        queue: safeQueue,
+        pendingApprovals: safeApprovals,
+        pendingQuestions: safeQuestions,
         usage: result.usage,
       }
     }

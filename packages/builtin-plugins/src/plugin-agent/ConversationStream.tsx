@@ -63,17 +63,18 @@ import { MarkdownMessage } from './MarkdownMessage'
 import { ToolCallDetailsView } from './ToolCallDetailsView'
 import {
   INITIAL_VISIBLE_ENTRIES,
-  LOAD_EARLIER_BATCH_SIZE,
   MAX_SAVED_SESSION_SCROLL_STATES,
-  PREPEND_TRIGGER_TOP_PX,
   RESTORE_SETTLE_WINDOW_MS,
   captureSessionScrollSnapshot,
   computeExpandedVisibleStartIndex,
   computeInitialVisibleStartIndex,
+  computePostPrependScrollTop,
   computeRestoredScrollTop,
   isNearBottom,
   saveSessionScrollSnapshot,
   shouldIgnoreProgrammaticScrollEvent,
+  shouldTriggerScrollPrepend,
+  shouldTriggerWheelPrepend,
   type EntryViewportRect,
   type SessionScrollSnapshot,
 } from './conversation-scroll'
@@ -148,6 +149,10 @@ export interface ConversationStreamProps {
   onFallbackToBuiltin: () => void
   scrollEndRef?: React.RefObject<HTMLDivElement | null>
   scrollSnapshotsRef?: React.MutableRefObject<Map<string, SessionScrollSnapshot>>
+  hasOlderMessages?: boolean
+  olderEntryCount?: number
+  loadingOlderMessages?: boolean
+  onLoadOlderMessages?: (sessionId: string) => Promise<void> | void
   initialExpandedIds?: readonly string[]
   turnActionsByUserMessageId?: Readonly<Record<string, AgentTurnActionsAvailability>>
   turnActionsDisabled?: boolean
@@ -1615,6 +1620,21 @@ const PendingUserBubble: React.FC<{
   )
 }
 
+function readAnchorOffsetPx(
+  contentEl: HTMLElement,
+  containerEl: HTMLElement,
+  anchorEntryId: string
+): number | null {
+  const containerTop = containerEl.getBoundingClientRect().top
+  for (let i = 0; i < contentEl.children.length; i++) {
+    const child = contentEl.children[i]
+    if (child.getAttribute('data-conversation-entry-id') === anchorEntryId) {
+      return child.getBoundingClientRect().top - containerTop
+    }
+  }
+  return null
+}
+
 const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
   isActive = true,
   activeSessionId,
@@ -1636,6 +1656,10 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
   onFallbackToBuiltin,
   scrollEndRef,
   scrollSnapshotsRef: externalScrollSnapshotsRef,
+  hasOlderMessages,
+  olderEntryCount,
+  loadingOlderMessages,
+  onLoadOlderMessages,
   initialExpandedIds,
   turnActionsByUserMessageId,
   turnActionsDisabled,
@@ -1661,6 +1685,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
   const initialExpandedIdsRef = useRef(initialExpandedIds)
   initialExpandedIdsRef.current = initialExpandedIds
   const isAtBottomRef = useRef(true)
+  const prevScrollTopRef = useRef(0)
   const expectedScrollTopRef = useRef<number | null>(null)
   const pendingRestoreRef = useRef<{
     sessionId: string
@@ -1668,9 +1693,15 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
     expiresAt: number
   } | null>(null)
   const pendingPrependRef = useRef<{
+    anchorEntryId: string | null
+    prevAnchorOffsetPx: number | null
     prevScrollTop: number
     prevScrollHeight: number
+    source: 'scroll' | 'wheel' | 'button'
   } | null>(null)
+  const lastLoadSourceRef = useRef<'scroll' | 'wheel' | 'button'>('scroll')
+  const committedSessionKeyRef = useRef<string | null>(null)
+  const committedFirstEntryIdRef = useRef<string | null>(null)
   const smoothScrollingToBottomRef = useRef(false)
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
   const [visibleStartBySession, setVisibleStartBySession] = useState<Record<string, number>>({})
@@ -1691,11 +1722,68 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
     () => (effectiveVisibleStart > 0 ? entries.slice(effectiveVisibleStart) : entries),
     [entries, effectiveVisibleStart]
   )
-  const hiddenEarlierCount = effectiveVisibleStart
-  const hiddenEarlierCountRef = useRef(hiddenEarlierCount)
-  hiddenEarlierCountRef.current = hiddenEarlierCount
+  const firstVisibleEntryId = visibleEntries[0]?.id ?? null
+  const localHiddenEarlierCount = effectiveVisibleStart
+  const remoteOlderCount = hasOlderMessages ? Math.max(0, olderEntryCount ?? 0) : 0
+  const hasAnyEarlier = localHiddenEarlierCount > 0 || Boolean(hasOlderMessages)
+  const totalRemainingEarlierCount = localHiddenEarlierCount + remoteOlderCount
+  const hasExactRemainingCount =
+    localHiddenEarlierCount > 0 ||
+    (Boolean(hasOlderMessages) && typeof olderEntryCount === 'number' && olderEntryCount > 0)
+
+  const localHiddenEarlierCountRef = useRef(localHiddenEarlierCount)
+  localHiddenEarlierCountRef.current = localHiddenEarlierCount
+  const hasOlderMessagesRef = useRef(Boolean(hasOlderMessages))
+  hasOlderMessagesRef.current = Boolean(hasOlderMessages)
+  const hasAnyEarlierRef = useRef(hasAnyEarlier)
+  hasAnyEarlierRef.current = hasAnyEarlier
+  const loadingOlderRef = useRef(Boolean(loadingOlderMessages))
+  loadingOlderRef.current = Boolean(loadingOlderMessages)
+  const onLoadOlderMessagesRef = useRef(onLoadOlderMessages)
+  onLoadOlderMessagesRef.current = onLoadOlderMessages
+  const visibleEntriesRef = useRef(visibleEntries)
+  visibleEntriesRef.current = visibleEntries
   const effectiveVisibleStartRef = useRef(effectiveVisibleStart)
   effectiveVisibleStartRef.current = effectiveVisibleStart
+
+  // Pre-commit anchor capture when remote older messages are prepended asynchronously
+  if (
+    !pendingPrependRef.current &&
+    committedSessionKeyRef.current === sessionKey &&
+    committedFirstEntryIdRef.current !== null &&
+    firstVisibleEntryId !== null &&
+    firstVisibleEntryId !== committedFirstEntryIdRef.current &&
+    visibleEntries.some((e) => e.id === committedFirstEntryIdRef.current)
+  ) {
+    const el = scrollContainerRef.current
+    const contentEl = contentRef.current
+    if (el && el.clientHeight > 0) {
+      pendingPrependRef.current = {
+        anchorEntryId: committedFirstEntryIdRef.current,
+        prevAnchorOffsetPx: contentEl
+          ? readAnchorOffsetPx(contentEl, el, committedFirstEntryIdRef.current)
+          : null,
+        prevScrollTop: el.scrollTop,
+        prevScrollHeight: el.scrollHeight,
+        source: lastLoadSourceRef.current,
+      }
+    }
+  }
+
+  useIsomorphicLayoutEffect(() => {
+    if (entries.length === 0) return
+    setVisibleStartBySession((prevMap) => {
+      if (prevMap[sessionKey] !== undefined) return prevMap
+      const nextMap = { ...prevMap, [sessionKey]: defaultVisibleStart }
+      const keys = Object.keys(nextMap)
+      if (keys.length > MAX_SAVED_SESSION_SCROLL_STATES) {
+        for (const k of keys.slice(0, keys.length - MAX_SAVED_SESSION_SCROLL_STATES)) {
+          if (k !== sessionKey) delete nextMap[k]
+        }
+      }
+      return nextMap
+    })
+  }, [sessionKey, entries.length, defaultVisibleStart])
   const [expansionBySession, setExpansionBySession] = useState<
     Record<string, ConversationExpansionState>
   >(() => ({ [sessionKey]: createExpansionState(initialExpandedIds) }))
@@ -1811,20 +1899,6 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
     return rects
   }, [])
 
-  const findAnchorOffsetPx = useCallback(
-    (contentEl: HTMLElement, containerEl: HTMLElement, anchorEntryId: string): number | null => {
-      const containerTop = containerEl.getBoundingClientRect().top
-      for (let i = 0; i < contentEl.children.length; i++) {
-        const child = contentEl.children[i]
-        if (child.getAttribute('data-conversation-entry-id') === anchorEntryId) {
-          return child.getBoundingClientRect().top - containerTop
-        }
-      }
-      return null
-    },
-    []
-  )
-
   const applyScrollSnapshot = useCallback(
     (snapshot: SessionScrollSnapshot | undefined) => {
       const el = scrollContainerRef.current
@@ -1832,7 +1906,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
       const contentEl = contentRef.current
       const anchorOffset =
         snapshot && !snapshot.pinnedToBottom && snapshot.anchorEntryId && contentEl
-          ? findAnchorOffsetPx(contentEl, el, snapshot.anchorEntryId)
+          ? readAnchorOffsetPx(contentEl, el, snapshot.anchorEntryId)
           : null
       const { targetScrollTop, pinnedToBottom } = computeRestoredScrollTop(
         snapshot,
@@ -1847,10 +1921,11 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
         el.scrollTop = targetScrollTop
         expectedScrollTopRef.current = el.scrollTop
       }
+      prevScrollTopRef.current = el.scrollTop
       isAtBottomRef.current = pinnedToBottom
       setShowScrollToBottom(!pinnedToBottom)
     },
-    [findAnchorOffsetPx]
+    []
   )
 
   const cancelPendingRestore = useCallback(() => {
@@ -1859,29 +1934,55 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
     expectedScrollTopRef.current = null
   }, [])
 
-  const loadEarlierEntries = useCallback(() => {
-    const el = scrollContainerRef.current
-    if (hiddenEarlierCountRef.current <= 0 || pendingPrependRef.current) return
-    if (el && el.clientHeight > 0) {
-      pendingPrependRef.current = {
-        prevScrollTop: el.scrollTop,
-        prevScrollHeight: el.scrollHeight,
-      }
-    }
+  const triggerLoadEarlier = useCallback((source: 'scroll' | 'wheel' | 'button') => {
+    if (!hasAnyEarlierRef.current || pendingPrependRef.current || loadingOlderRef.current) return
     pendingRestoreRef.current = null
-    const nextStart = computeExpandedVisibleStartIndex(effectiveVisibleStartRef.current)
-    setVisibleStartBySession((prevMap) => {
-      const curKey = sessionKeyRef.current
-      if (prevMap[curKey] === nextStart) return prevMap
-      const nextMap = { ...prevMap, [curKey]: nextStart }
-      const keys = Object.keys(nextMap)
-      if (keys.length > MAX_SAVED_SESSION_SCROLL_STATES) {
-        for (const k of keys.slice(0, keys.length - MAX_SAVED_SESSION_SCROLL_STATES)) {
-          if (k !== curKey) delete nextMap[k]
+    smoothScrollingToBottomRef.current = false
+    isAtBottomRef.current = false
+    lastLoadSourceRef.current = source
+
+    const curKey = sessionKeyRef.current
+    if (localHiddenEarlierCountRef.current > 0) {
+      const el = scrollContainerRef.current
+      const contentEl = contentRef.current
+      if (el && el.clientHeight > 0) {
+        const anchorEntryId = visibleEntriesRef.current[0]?.id ?? null
+        const prevAnchorOffsetPx =
+          anchorEntryId && contentEl ? readAnchorOffsetPx(contentEl, el, anchorEntryId) : null
+        pendingPrependRef.current = {
+          anchorEntryId,
+          prevAnchorOffsetPx,
+          prevScrollTop: el.scrollTop,
+          prevScrollHeight: el.scrollHeight,
+          source,
         }
       }
-      return nextMap
-    })
+      const nextStart = computeExpandedVisibleStartIndex(effectiveVisibleStartRef.current)
+      setVisibleStartBySession((prevMap) => {
+        if (prevMap[curKey] === nextStart) return prevMap
+        const nextMap = { ...prevMap, [curKey]: nextStart }
+        const keys = Object.keys(nextMap)
+        if (keys.length > MAX_SAVED_SESSION_SCROLL_STATES) {
+          for (const k of keys.slice(0, keys.length - MAX_SAVED_SESSION_SCROLL_STATES)) {
+            if (k !== curKey) delete nextMap[k]
+          }
+        }
+        return nextMap
+      })
+      return
+    }
+
+    if (
+      hasOlderMessagesRef.current &&
+      onLoadOlderMessagesRef.current &&
+      effectiveSessionIdRef.current
+    ) {
+      setVisibleStartBySession((prevMap) => {
+        if (prevMap[curKey] === 0) return prevMap
+        return { ...prevMap, [curKey]: 0 }
+      })
+      void onLoadOlderMessagesRef.current(effectiveSessionIdRef.current)
+    }
   }, [])
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
@@ -1905,6 +2006,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
       smoothScrollingToBottomRef.current = false
       el.scrollTop = el.scrollHeight
       expectedScrollTopRef.current = el.scrollTop
+      prevScrollTopRef.current = el.scrollTop
     }
   }, [activeSnapshotsRef])
 
@@ -1913,8 +2015,11 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
     if (!isActiveRef.current || !el || el.clientHeight <= 0) return
     if (shouldIgnoreProgrammaticScrollEvent(el.scrollTop, expectedScrollTopRef.current)) {
       expectedScrollTopRef.current = null
+      prevScrollTopRef.current = el.scrollTop
       return
     }
+    const prevScrollTop = prevScrollTopRef.current
+    prevScrollTopRef.current = el.scrollTop
     const metrics = {
       scrollTop: el.scrollTop,
       scrollHeight: el.scrollHeight,
@@ -1929,12 +2034,15 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
       return
     }
     if (
-      hiddenEarlierCountRef.current > 0 &&
-      el.scrollTop <= PREPEND_TRIGGER_TOP_PX &&
-      !pendingPrependRef.current &&
-      !pendingRestoreRef.current
+      shouldTriggerScrollPrepend({
+        hasEarlier: hasAnyEarlierRef.current,
+        isLoadingOrPrepending: Boolean(pendingPrependRef.current || loadingOlderRef.current),
+        isRestoring: Boolean(pendingRestoreRef.current),
+        scrollTop: el.scrollTop,
+        prevScrollTop,
+      })
     ) {
-      loadEarlierEntries()
+      triggerLoadEarlier('scroll')
       return
     }
     pendingRestoreRef.current = null
@@ -1953,18 +2061,85 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
         snapshot
       )
     }
-  }, [activeSnapshotsRef, loadEarlierEntries, readEntryViewportRects])
+  }, [activeSnapshotsRef, triggerLoadEarlier, readEntryViewportRects])
 
   useIsomorphicLayoutEffect(() => {
+    committedSessionKeyRef.current = sessionKey
+    committedFirstEntryIdRef.current = firstVisibleEntryId
     const pending = pendingPrependRef.current
     if (!pending) return
-    const el = scrollContainerRef.current
     pendingPrependRef.current = null
+    const el = scrollContainerRef.current
     if (!isActiveRef.current || !el || el.clientHeight <= 0) return
-    const nextScrollTop = pending.prevScrollTop + Math.max(0, el.scrollHeight - pending.prevScrollHeight)
-    el.scrollTop = nextScrollTop
-    expectedScrollTopRef.current = el.scrollTop
-  }, [effectiveVisibleStart])
+    const contentEl = contentRef.current
+    const nextAnchorOffsetPx =
+      pending.anchorEntryId && contentEl
+        ? readAnchorOffsetPx(contentEl, el, pending.anchorEntryId)
+        : null
+    const currentScrollTop = el.scrollTop
+    const nextScrollTop = computePostPrependScrollTop({
+      prevScrollTop: pending.prevScrollTop,
+      currentScrollTop,
+      prevScrollHeight: pending.prevScrollHeight,
+      nextScrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      prevAnchorOffsetPx: pending.prevAnchorOffsetPx,
+      nextAnchorOffsetPx,
+      source: pending.source,
+    })
+    if (Math.abs(el.scrollTop - nextScrollTop) > 0.5) {
+      el.scrollTop = nextScrollTop
+      expectedScrollTopRef.current = el.scrollTop
+    } else {
+      expectedScrollTopRef.current = null
+    }
+    prevScrollTopRef.current = el.scrollTop
+    isAtBottomRef.current = false
+    const metrics = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }
+    setShowScrollToBottom(!isNearBottom(metrics))
+    if (effectiveSessionIdRef.current) {
+      const snapshot = captureSessionScrollSnapshot(
+        metrics,
+        el.getBoundingClientRect().top,
+        contentEl ? readEntryViewportRects(contentEl) : []
+      )
+      saveSessionScrollSnapshot(
+        activeSnapshotsRef.current,
+        effectiveSessionIdRef.current,
+        snapshot
+      )
+    }
+  }, [
+    sessionKey,
+    firstVisibleEntryId,
+    effectiveVisibleStart,
+    visibleEntries.length,
+    activeSnapshotsRef,
+    readEntryViewportRects,
+  ])
+
+  const handleContainerWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      cancelPendingRestore()
+      const el = scrollContainerRef.current
+      if (!el) return
+      if (
+        shouldTriggerWheelPrepend({
+          hasEarlier: hasAnyEarlierRef.current,
+          isLoadingOrPrepending: Boolean(pendingPrependRef.current || loadingOlderRef.current),
+          deltaY: e.deltaY,
+          scrollTop: el.scrollTop,
+        })
+      ) {
+        triggerLoadEarlier('wheel')
+      }
+    },
+    [cancelPendingRestore, triggerLoadEarlier]
+  )
 
   const handleContainerPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1991,8 +2166,20 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
       ) {
         cancelPendingRestore()
       }
+      if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') {
+        const el = scrollContainerRef.current
+        if (
+          el &&
+          el.scrollTop <= 2 &&
+          hasAnyEarlierRef.current &&
+          !pendingPrependRef.current &&
+          !loadingOlderRef.current
+        ) {
+          triggerLoadEarlier('scroll')
+        }
+      }
     },
-    [cancelPendingRestore]
+    [cancelPendingRestore, triggerLoadEarlier]
   )
 
   useIsomorphicLayoutEffect(() => {
@@ -2079,6 +2266,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
       if (isAtBottomRef.current && !smoothScrollingToBottomRef.current) {
         el.scrollTop = el.scrollHeight
         expectedScrollTopRef.current = el.scrollTop
+        prevScrollTopRef.current = el.scrollTop
       }
     })
     if (containerEl) observer.observe(containerEl)
@@ -2093,12 +2281,13 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        onWheel={cancelPendingRestore}
+        onWheel={handleContainerWheel}
         onTouchMove={cancelPendingRestore}
         onPointerDown={handleContainerPointerDown}
         onKeyDown={handleContainerKeyDown}
         data-conversation-scroller="true"
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 py-4 desk-reply-scroll"
+        style={{ overflowAnchor: 'none' }}
       >
         <div
           ref={contentRef}
@@ -2138,20 +2327,29 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
             </div>
           ) : (
             <>
-              {hiddenEarlierCount > 0 && (
+              {hasAnyEarlier && (
                 <div data-conversation-load-earlier="true" className="flex justify-center py-1">
                   <button
                     type="button"
-                    onClick={loadEarlierEntries}
-                    className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable text-[length:var(--desk-fs-xs)]"
+                    disabled={Boolean(loadingOlderMessages)}
+                    onClick={() => triggerLoadEarlier('button')}
+                    className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable inline-flex items-center gap-1.5 text-[length:var(--desk-fs-xs)]"
                   >
-                    {l(
-                      '加载更早的 {count} 条对话 · 剩余 {total} 条',
-                      'Load {count} earlier turns · {total} more',
-                      {
-                        count: Math.min(LOAD_EARLIER_BATCH_SIZE, hiddenEarlierCount),
-                        total: hiddenEarlierCount,
-                      }
+                    {loadingOlderMessages ? (
+                      <>
+                        <Loader2 size={12} className="animate-spin shrink-0" />
+                        <span>{l('正在加载更多…', 'Loading more…')}</span>
+                      </>
+                    ) : hasExactRemainingCount ? (
+                      <span>
+                        {l(
+                          '加载更多（还有 {total} 条）',
+                          'Load more ({total} earlier)',
+                          { total: totalRemainingEarlierCount }
+                        )}
+                      </span>
+                    ) : (
+                      <span>{l('加载更多', 'Load more')}</span>
                     )}
                   </button>
                 </div>
@@ -2306,7 +2504,10 @@ export const ConversationStream = React.memo(ConversationStreamInner, (prev, nex
       prev.activeSessionId === next.activeSessionId &&
       prev.messagesSessionId === next.messagesSessionId &&
       prev.messages === next.messages &&
-      prev.workspaceCwd === next.workspaceCwd
+      prev.workspaceCwd === next.workspaceCwd &&
+      prev.hasOlderMessages === next.hasOlderMessages &&
+      prev.olderEntryCount === next.olderEntryCount &&
+      prev.loadingOlderMessages === next.loadingOlderMessages
     )
   }
   return false

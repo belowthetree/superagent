@@ -9,20 +9,33 @@ import {
   AgentSessionStore,
   buildSessionViewCursor,
   projectSessionDetailForUi,
+  projectSessionDetailSliceForUi,
   sessionViewCursorsMatch,
 } from '../packages/builtin-plugins/src/plugin-agent/session-store'
 import {
+  buildConversationTurns,
+  computeConversationEntryRanges,
+} from '../packages/builtin-plugins/src/plugin-agent/conversation-model'
+import {
+  BUTTON_LOAD_PEEK_MAX_PX,
   CONVERSATION_BOTTOM_THRESHOLD_PX,
   INITIAL_VISIBLE_ENTRIES,
+  LOAD_EARLIER_BATCH_SIZE,
+  PREPEND_TRIGGER_TOP_PX,
   captureSessionScrollSnapshot,
   computeExpandedVisibleStartIndex,
   computeInitialVisibleStartIndex,
+  computePostPrependScrollTop,
   computeRestoredScrollTop,
   isNearBottom,
   isSessionDetailEquivalent,
+  mergeSessionViewWithCachedOlder,
+  prependOlderMessagesToSession,
   removeFromKeepAliveSessionPool,
   saveSessionScrollSnapshot,
   shouldIgnoreProgrammaticScrollEvent,
+  shouldTriggerScrollPrepend,
+  shouldTriggerWheelPrepend,
   touchKeepAliveSessionPool,
   type SessionScrollSnapshot,
 } from '../packages/builtin-plugins/src/plugin-agent/conversation-scroll'
@@ -166,7 +179,7 @@ describe('conversation-scroll helpers', () => {
   })
 
   it('computes tail-windowed start indices around bottom or saved mid-chat anchor', () => {
-    const shortEntries = Array.from({ length: 10 }, (_, i) => ({ id: `e${i}` }))
+    const shortEntries = Array.from({ length: INITIAL_VISIBLE_ENTRIES }, (_, i) => ({ id: `e${i}` }))
     expect(computeInitialVisibleStartIndex(shortEntries)).toBe(0)
 
     const longEntries = Array.from({ length: 30 }, (_, i) => ({ id: `e${i}` }))
@@ -199,8 +212,291 @@ describe('conversation-scroll helpers', () => {
       })
     ).toBe(30 - INITIAL_VISIBLE_ENTRIES)
 
-    expect(computeExpandedVisibleStartIndex(14, 16)).toBe(0)
-    expect(computeExpandedVisibleStartIndex(25, 16)).toBe(9)
+    expect(INITIAL_VISIBLE_ENTRIES).toBe(6)
+    expect(LOAD_EARLIER_BATCH_SIZE).toBe(10)
+    expect(computeExpandedVisibleStartIndex(8, 10)).toBe(0)
+    expect(computeExpandedVisibleStartIndex(25, 10)).toBe(15)
+  })
+
+  it('evaluates scroll/wheel prepend triggers and post-prepend anchor or button peek scrollTop', () => {
+    expect(
+      shouldTriggerScrollPrepend({
+        hasEarlier: true,
+        isLoadingOrPrepending: false,
+        isRestoring: false,
+        scrollTop: PREPEND_TRIGGER_TOP_PX,
+        prevScrollTop: PREPEND_TRIGGER_TOP_PX + 20,
+      })
+    ).toBe(true)
+    // Scrolling downward inside the top band must not trigger prepend
+    expect(
+      shouldTriggerScrollPrepend({
+        hasEarlier: true,
+        isLoadingOrPrepending: false,
+        isRestoring: false,
+        scrollTop: 80,
+        prevScrollTop: 40,
+      })
+    ).toBe(false)
+    expect(
+      shouldTriggerScrollPrepend({
+        hasEarlier: true,
+        isLoadingOrPrepending: false,
+        isRestoring: true,
+        scrollTop: 20,
+        prevScrollTop: 100,
+      })
+    ).toBe(false)
+
+    // Wheel-up at top triggers even when content doesn't overflow (scrollTop === 0)
+    expect(
+      shouldTriggerWheelPrepend({
+        hasEarlier: true,
+        isLoadingOrPrepending: false,
+        deltaY: -60,
+        scrollTop: 0,
+      })
+    ).toBe(true)
+    expect(
+      shouldTriggerWheelPrepend({
+        hasEarlier: true,
+        isLoadingOrPrepending: false,
+        deltaY: 60,
+        scrollTop: 0,
+      })
+    ).toBe(false)
+    expect(
+      shouldTriggerWheelPrepend({
+        hasEarlier: true,
+        isLoadingOrPrepending: true,
+        deltaY: -60,
+        scrollTop: 0,
+      })
+    ).toBe(false)
+    expect(
+      shouldTriggerWheelPrepend({
+        hasEarlier: true,
+        isLoadingOrPrepending: false,
+        deltaY: -60,
+        scrollTop: 12,
+      })
+    ).toBe(false)
+
+    // Scroll/wheel keeps anchor strictly pinned
+    expect(
+      computePostPrependScrollTop({
+        prevScrollTop: 20,
+        prevScrollHeight: 800,
+        nextScrollHeight: 1600,
+        clientHeight: 600,
+        prevAnchorOffsetPx: 12,
+        nextAnchorOffsetPx: 812,
+        source: 'scroll',
+      })
+    ).toBe(820)
+    expect(
+      computePostPrependScrollTop({
+        prevScrollTop: 0,
+        prevScrollHeight: 500,
+        nextScrollHeight: 1300,
+        clientHeight: 600,
+        source: 'wheel',
+      })
+    ).toBe(700)
+
+    // Button click reveals a small peek of newly loaded older content above
+    const peeked = computePostPrependScrollTop({
+      prevScrollTop: 0,
+      prevScrollHeight: 800,
+      nextScrollHeight: 1600,
+      clientHeight: 600,
+      prevAnchorOffsetPx: 0,
+      nextAnchorOffsetPx: 800,
+      source: 'button',
+    })
+    expect(peeked).toBe(800 - Math.min(BUTTON_LOAD_PEEK_MAX_PX, Math.round(600 * 0.25)))
+
+    // Regression: when Chromium scroll anchoring already shifted currentScrollTop downward
+    // during layout flush so nextAnchorOffsetPx === prevAnchorOffsetPx, stay at 800 (not 0)
+    expect(
+      computePostPrependScrollTop({
+        prevScrollTop: 0,
+        currentScrollTop: 800,
+        prevScrollHeight: 800,
+        nextScrollHeight: 1600,
+        clientHeight: 600,
+        prevAnchorOffsetPx: 48,
+        nextAnchorOffsetPx: 48,
+        source: 'scroll',
+      })
+    ).toBe(800)
+    expect(
+      computePostPrependScrollTop({
+        prevScrollTop: 0,
+        currentScrollTop: 800,
+        prevScrollHeight: 800,
+        nextScrollHeight: 1600,
+        clientHeight: 600,
+        prevAnchorOffsetPx: 48,
+        nextAnchorOffsetPx: 48,
+        source: 'wheel',
+      })
+    ).toBe(800)
+    expect(
+      computePostPrependScrollTop({
+        prevScrollTop: 0,
+        currentScrollTop: 800,
+        prevScrollHeight: 800,
+        nextScrollHeight: 1600,
+        clientHeight: 600,
+        prevAnchorOffsetPx: 48,
+        nextAnchorOffsetPx: 48,
+        source: 'button',
+      })
+    ).toBe(800 - Math.min(BUTTON_LOAD_PEEK_MAX_PX, Math.round(600 * 0.25)))
+  })
+
+  it('merges host-sliced refreshes with cached older history and handles rewind/disjoint states', () => {
+    const mkMsg = (id: string, role: 'user' | 'assistant', content: string, ts: number): AgentSessionMessage => ({
+      id,
+      role,
+      content,
+      createdAt: ts,
+    })
+    const mkDetail = (messages: AgentSessionMessage[]): AgentSessionDetail => ({
+      id: 's1',
+      title: 'Chat',
+      runtimeId: 'builtin',
+      createdAt: 1,
+      updatedAt: 99,
+      pinned: false,
+      messageCount: messages.length,
+      approvals: [],
+      messages,
+    })
+
+    const cached = mkDetail([
+      mkMsg('u1', 'user', '1', 1),
+      mkMsg('a1', 'assistant', 'r1', 2),
+      mkMsg('u2', 'user', '2', 3),
+      mkMsg('a2', 'assistant', 'r2', 4),
+      mkMsg('u3', 'user', '3', 5),
+      mkMsg('a3', 'assistant', 'r3', 6),
+    ])
+
+    // New turn appended while older turns were cached locally
+    const incomingNew = mkDetail([
+      mkMsg('u3', 'user', '3', 5),
+      mkMsg('a3', 'assistant', 'r3', 6),
+      mkMsg('u4', 'user', '4', 7),
+      mkMsg('a4', 'assistant', 'r4', 8),
+    ])
+    const mergedNew = mergeSessionViewWithCachedOlder({
+      cachedDetail: cached,
+      cachedPagination: {
+        totalEntryCount: 4,
+        loadedEntryCount: 3,
+        olderEntryCount: 1,
+        hasOlder: true,
+        oldestMessageId: 'u1',
+      },
+      incomingDetail: incomingNew,
+      incomingPagination: {
+        totalEntryCount: 5,
+        loadedEntryCount: 2,
+        olderEntryCount: 3,
+        hasOlder: true,
+        oldestMessageId: 'u3',
+      },
+    })
+    expect(mergedNew.detail.messages.map((m) => m.id)).toEqual([
+      'u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4', 'a4',
+    ])
+    expect(mergedNew.pagination).toEqual({
+      totalEntryCount: 5,
+      loadedEntryCount: 4,
+      olderEntryCount: 1,
+      hasOlder: true,
+      oldestMessageId: 'u1',
+    })
+
+    // Rewind inside window preserves prefix when overlap still exists
+    const incomingRewind = mkDetail([
+      mkMsg('u3', 'user', '3-edited', 5),
+    ])
+    const mergedRewind = mergeSessionViewWithCachedOlder({
+      cachedDetail: cached,
+      incomingDetail: incomingRewind,
+      incomingPagination: {
+        totalEntryCount: 4,
+        loadedEntryCount: 1,
+        olderEntryCount: 3,
+        hasOlder: true,
+        oldestMessageId: 'u3',
+      },
+    })
+    expect(mergedRewind.detail.messages.map((m) => m.id)).toEqual(['u1', 'a1', 'u2', 'a2', 'u3'])
+    expect(mergedRewind.pagination?.olderEntryCount).toBe(1)
+
+    // Rewind past window (disjoint) resets to incoming slice
+    const incomingDisjoint = mkDetail([mkMsg('u99', 'user', 'new', 99)])
+    const mergedDisjoint = mergeSessionViewWithCachedOlder({
+      cachedDetail: cached,
+      incomingDetail: incomingDisjoint,
+      incomingPagination: {
+        totalEntryCount: 10,
+        loadedEntryCount: 1,
+        olderEntryCount: 9,
+        hasOlder: true,
+        oldestMessageId: 'u99',
+      },
+    })
+    expect(mergedDisjoint.detail.messages.map((m) => m.id)).toEqual(['u99'])
+    expect(mergedDisjoint.pagination?.olderEntryCount).toBe(9)
+
+    // Prepending older page deduplicates overlap and updates pagination
+    const prepended = prependOlderMessagesToSession(incomingNew, {
+      messages: [
+        mkMsg('u2', 'user', '2', 3),
+        mkMsg('a2', 'assistant', 'r2', 4),
+        mkMsg('u3', 'user', '3', 5),
+      ],
+      loadedEntryCount: 1,
+      olderEntryCount: 1,
+      hasOlder: true,
+      oldestMessageId: 'u2',
+      totalEntryCount: 5,
+    })
+    expect(prepended.detail.messages.map((m) => m.id)).toEqual(['u2', 'a2', 'u3', 'a3', 'u4', 'a4'])
+    expect(prepended.pagination).toEqual({
+      totalEntryCount: 5,
+      loadedEntryCount: 4,
+      olderEntryCount: 1,
+      hasOlder: true,
+      oldestMessageId: 'u2',
+    })
+  })
+
+  it('computes conversation entry ranges matching buildConversationTurns 1:1', () => {
+    const messages: AgentSessionMessage[] = [
+      { id: 'sum-1', role: 'system', kind: 'summary', content: 'Summary', createdAt: 1 },
+      { id: 'sys-1', role: 'system', content: 'System hidden', createdAt: 2 },
+      { id: 'u-1', role: 'user', content: 'Q1', createdAt: 3 },
+      { id: 'a-1a', role: 'assistant', content: 'Step 1', createdAt: 4 },
+      { id: 't-1', role: 'tool', toolCallId: 'tc1', content: 'tool out', createdAt: 5 },
+      { id: 'a-1b', role: 'assistant', content: 'Final 1', createdAt: 6 },
+      { id: 'err-1', role: 'assistant', kind: 'error', content: 'Boom', createdAt: 7 },
+      { id: 'a-orphan', role: 'assistant', content: 'Orphan reply', createdAt: 8 },
+    ]
+    const ranges = computeConversationEntryRanges(messages)
+    const turns = buildConversationTurns(messages)
+    expect(ranges.map((r) => r.id)).toEqual(turns.map((t) => t.id))
+    expect(ranges).toEqual([
+      { id: 'sum-1', messageIndices: [0] },
+      { id: 'u-1', messageIndices: [2, 3, 5] },
+      { id: 'err-1', messageIndices: [6] },
+      { id: 'a-orphan', messageIndices: [7] },
+    ])
   })
 
   it('keeps keep-alive mountedIds order stable while evicting least-recently-used tab and supports deletion', () => {
@@ -324,6 +620,7 @@ describe('ConversationStream SSR scroll stability attributes', () => {
 
     expect(html).not.toContain('content-visibility')
     expect(html).not.toContain('contain-intrinsic-size')
+    expect(html).toContain('overflow-anchor:none')
     expect(html).toContain('data-conversation-entry-id="sum-1"')
     expect(html).toContain('data-conversation-entry-id="err-1"')
     expect((html.match(/data-conversation-entry-id="/g) ?? []).length).toBe(3)
@@ -365,8 +662,146 @@ describe('ConversationStream SSR scroll stability attributes', () => {
     )
 
     expect(html).toContain('data-conversation-load-earlier="true"')
-    expect(html).toContain('剩余 9 条')
+    expect(html).toContain('加载更多（还有 19 条）')
     expect((html.match(/data-conversation-entry-id="/g) ?? []).length).toBe(INITIAL_VISIBLE_ENTRIES)
+
+    // Remote pagination states: idle with count, idle without count, and loading spinner
+    const remoteHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(ConversationStream, {
+          activeSessionId: 'remote-tab',
+          messagesSessionId: 'remote-tab',
+          messages: messages.slice(-4),
+          hasOlderMessages: true,
+          olderEntryCount: 12,
+          loadingOlderMessages: false,
+          draft: null,
+          starterPrompts: [],
+          onSelectStarterPrompt: noop,
+          errorBanner: null,
+          onFallbackToBuiltin: noop,
+        })
+      )
+    )
+    expect(remoteHtml).toContain('data-conversation-load-earlier="true"')
+    expect(remoteHtml).toContain('加载更多（还有 12 条）')
+
+    const remoteLoadingHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(ConversationStream, {
+          activeSessionId: 'remote-tab',
+          messagesSessionId: 'remote-tab',
+          messages: messages.slice(-4),
+          hasOlderMessages: true,
+          olderEntryCount: 12,
+          loadingOlderMessages: true,
+          draft: null,
+          starterPrompts: [],
+          onSelectStarterPrompt: noop,
+          errorBanner: null,
+          onFallbackToBuiltin: noop,
+        })
+      )
+    )
+    expect(remoteLoadingHtml).toContain('正在加载更多…')
+    expect(remoteLoadingHtml).toContain('disabled=""')
+  })
+
+  it('slices getSessionView by clean entry boundaries, preserves summary checkpoints, and paginates backward via getSessionOlderMessages', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-session-slice-'))
+    try {
+      const store = new AgentSessionStore(tmpDir)
+      const created = await store.createSession({ title: 'Long Session' })
+      await store.appendMessage(created.id, {
+        role: 'system',
+        kind: 'summary',
+        content: 'Checkpoint summary',
+      })
+      for (let i = 0; i < 12; i += 1) {
+        await store.appendMessage(created.id, { role: 'user', content: `Prompt ${i}` })
+        await store.appendMessage(created.id, { role: 'assistant', content: `Reply ${i}` })
+        if (i % 3 === 0) {
+          await store.appendMessage(created.id, {
+            role: 'tool',
+            toolCallId: `tc-${i}`,
+            toolName: 'read_file',
+            content: 'raw tool payload',
+          })
+        }
+      }
+
+      const raw = await store.getSessionReadOnly(created.id)
+      const fullSlice = projectSessionDetailSliceForUi(raw!)
+      // Summary checkpoint preserved while raw role: 'tool' messages dropped
+      expect(fullSlice.detail.messages.some((m) => m.kind === 'summary')).toBe(true)
+      expect(fullSlice.detail.messages.some((m) => m.role === 'tool')).toBe(false)
+      expect(fullSlice.pagination.totalEntryCount).toBe(13)
+
+      // Initial view returns only the latest 6 entries
+      const view = await store.getSessionView(created.id, { limitEntries: 6 })
+      expect(view?.unchanged).toBe(false)
+      expect(view?.pagination).toEqual({
+        totalEntryCount: 13,
+        loadedEntryCount: 6,
+        olderEntryCount: 7,
+        hasOlder: true,
+        oldestMessageId: view!.detail!.messages[0].id,
+      })
+      expect(buildConversationTurns(view!.detail!.messages)).toHaveLength(6)
+
+      // Anchor view expands start index to include slightly before anchorEntryId
+      const targetAnchorId = computeConversationEntryRanges(raw!.messages)[3].id
+      const anchorView = await store.getSessionView(created.id, {
+        limitEntries: 6,
+        anchorEntryId: targetAnchorId,
+      })
+      expect(anchorView?.pagination?.olderEntryCount).toBe(1)
+
+      // Walk backward using getSessionOlderMessages with zero overlap/gaps
+      let collected = [...view!.detail!.messages]
+      let cursorBefore = view!.pagination!.oldestMessageId!
+      const p1 = await store.getSessionOlderMessages(created.id, {
+        beforeMessageId: cursorBefore,
+        limitEntries: 5,
+      })
+      expect(p1?.loadedEntryCount).toBe(5)
+      expect(p1?.olderEntryCount).toBe(2)
+      expect(p1?.hasOlder).toBe(true)
+      collected = [...p1!.messages, ...collected]
+      cursorBefore = p1!.oldestMessageId!
+
+      const p2 = await store.getSessionOlderMessages(created.id, {
+        beforeMessageId: cursorBefore,
+        limitEntries: 5,
+      })
+      expect(p2?.loadedEntryCount).toBe(2)
+      expect(p2?.olderEntryCount).toBe(0)
+      expect(p2?.hasOlder).toBe(false)
+      collected = [...p2!.messages, ...collected]
+
+      expect(collected.map((m) => m.id)).toEqual(fullSlice.detail.messages.map((m) => m.id))
+      expect(collected[0].kind).toBe('summary')
+
+      // Missing beforeMessageId returns empty graceful result
+      const missing = await store.getSessionOlderMessages(created.id, {
+        beforeMessageId: 'nonexistent-msg',
+        limitEntries: 5,
+      })
+      expect(missing).toEqual({
+        messages: [],
+        loadedEntryCount: 0,
+        olderEntryCount: 0,
+        hasOlder: false,
+        oldestMessageId: null,
+        totalEntryCount: 13,
+      })
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)
+    }
   })
 
   it('projects slim session views, returns unchanged cursor fast-path, hydrates deferred tool details, and exposes read-only session access', async () => {

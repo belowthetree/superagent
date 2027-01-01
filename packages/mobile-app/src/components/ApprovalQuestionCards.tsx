@@ -18,8 +18,22 @@ import {
 } from '@superagent/shared'
 import { isSafeExternalHttpUrl } from '../lib/network-policy'
 
+function toSafeCardText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
 function getFieldTabLabel(field: AgentQuestionField, index: number): string {
-  const raw = (field.header?.trim() || field.label.trim() || field.key || `Q${index + 1}`).replace(
+  const header = typeof field?.header === 'string' ? field.header.trim() : ''
+  const label = typeof field?.label === 'string' ? field.label.trim() : ''
+  const key = typeof field?.key === 'string' ? field.key : ''
+  const raw = (header || label || key || `Q${index + 1}`).replace(
     /\s+/g,
     ' '
   )
@@ -49,23 +63,23 @@ export const ApprovalCard: React.FC<{
       <div className="flex items-center gap-2">
         <ShieldAlert size={15} style={{ color: 'var(--desk-warning)' }} />
         <span className="font-semibold text-[length:var(--desk-fs-base)] truncate flex-1">
-          审批请求：{approval.toolName}
+          审批请求：{toSafeCardText(approval.toolName)}
         </span>
         <span
           className={`m-chip ${
             approval.risk === 'dangerous' ? 'm-chip-danger' : 'm-chip-warning'
           }`}
         >
-          {approval.risk}
+          {toSafeCardText(approval.risk)}
         </span>
       </div>
       <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
-        {approval.summary}
+        {toSafeCardText(approval.summary)}
       </div>
       <pre
         className="m-code text-[color:var(--desk-text-primary)] text-[length:var(--desk-fs-xs)] font-mono p-2 m-0 overflow-x-auto max-h-[120px]"
       >
-        {JSON.stringify(approval.args, null, 2)}
+        {toSafeCardText(approval.args)}
       </pre>
       <div className="flex items-center gap-2 flex-wrap">
         <button
@@ -159,15 +173,18 @@ export const QuestionCard: React.FC<{
     }
   }
 
-  const fields = question.fields
+  const fields = Array.isArray(question?.fields) ? question.fields : []
   const safeFieldIdx =
     fields.length > 0 ? Math.max(0, Math.min(activeFieldIdx, fields.length - 1)) : 0
   const activeField = fields[safeFieldIdx]
   const hasMultipleFields = fields.length > 1
   const isLastField = fields.length <= 1 || safeFieldIdx >= fields.length - 1
+  const questionMessage = typeof question?.message === 'string' ? question.message.trim() : ''
+  const firstFieldLabel =
+    typeof fields[0]?.label === 'string' ? fields[0].label.trim() : ''
   const showGroupMessage =
-    Boolean(question.message?.trim()) &&
-    (fields.length !== 1 || question.message.trim() !== fields[0].label.trim())
+    Boolean(questionMessage) &&
+    (fields.length !== 1 || questionMessage !== firstFieldLabel)
 
   return (
     <div className="m-card p-3 flex flex-col gap-2.5" style={{ borderColor: 'var(--desk-accent)' }}>

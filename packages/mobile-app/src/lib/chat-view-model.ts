@@ -133,12 +133,14 @@ export function decorateModeOptions(
   modes: readonly ProviderModeOption[] | undefined,
   runtimeHint?: string
 ): DecoratedModeOption[] {
-  if (!modes || modes.length === 0) return []
-  return modes.map((m) => {
-    const enriched = enrichProviderModeOption(m, runtimeHint)
-    return {
-      ...enriched,
-      isDangerous: Boolean(enriched.isUnattended || enriched.colorTier === 'dangerous'),
-    }
-  })
+  if (!Array.isArray(modes) || modes.length === 0) return []
+  return modes
+    .filter((m): m is ProviderModeOption => Boolean(m && typeof m === 'object' && typeof m.id === 'string'))
+    .map((m) => {
+      const enriched = enrichProviderModeOption(m, runtimeHint)
+      return {
+        ...enriched,
+        isDangerous: Boolean(enriched.isUnattended || enriched.colorTier === 'dangerous'),
+      }
+    })
 }

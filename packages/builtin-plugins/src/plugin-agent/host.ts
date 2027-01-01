@@ -50,7 +50,9 @@ import {
   type AgentSessionMemorySnapshot,
   type AgentSessionMessage,
   type AgentSessionMeta,
-  type AgentSessionViewCursor,
+  type AgentSessionOlderMessagesOptions,
+  type AgentSessionOlderMessagesResult,
+  type AgentSessionViewOptions,
   type AgentSessionViewResult,
   type AgentSessionsUpdatedEvent,
   type AgentToolCallDetailPayload,
@@ -1273,8 +1275,13 @@ export class AgentService extends Service implements AgentServiceContract {
     gw.expose('agent.getSession', (sessionId: string) => this.getSession(sessionId))
     gw.expose(
       'agent.getSessionView',
-      (sessionId: string, opts?: { cursor?: AgentSessionViewCursor }) =>
+      (sessionId: string, opts?: AgentSessionViewOptions) =>
         this.getSessionView(sessionId, opts)
+    )
+    gw.expose(
+      'agent.getSessionOlderMessages',
+      (sessionId: string, opts: AgentSessionOlderMessagesOptions) =>
+        this.getSessionOlderMessages(sessionId, opts)
     )
     gw.expose('agent.getToolCallDetail', (sessionId: string, toolCallId: string) =>
       this.getToolCallDetail(sessionId, toolCallId)
@@ -2656,9 +2663,16 @@ export class AgentService extends Service implements AgentServiceContract {
 
   getSessionView(
     sessionId: string,
-    opts?: { cursor?: AgentSessionViewCursor }
+    opts?: AgentSessionViewOptions
   ): Promise<AgentSessionViewResult | null> {
     return this.sessionStore.getSessionView(sessionId, opts)
+  }
+
+  getSessionOlderMessages(
+    sessionId: string,
+    opts: AgentSessionOlderMessagesOptions
+  ): Promise<AgentSessionOlderMessagesResult | null> {
+    return this.sessionStore.getSessionOlderMessages(sessionId, opts)
   }
 
   getToolCallDetail(

@@ -1,7 +1,8 @@
-import type {
-  RemoteClientStorage,
-  StoredHostProfile,
-  TimelineSessionState,
+import {
+  normalizeTimelineSessionState,
+  type RemoteClientStorage,
+  type StoredHostProfile,
+  type TimelineSessionState,
 } from '@superagent/remote-client'
 import type {
   RemoteDirectorySnapshot,
@@ -198,7 +199,7 @@ export class KeystoreBackedRemoteStorage implements RemoteClientStorage {
     const raw = await this.prefs.getItem(`${TL_PREFIX}${hostId}:${sessionId}`)
     if (!raw) return null
     try {
-      return JSON.parse(raw) as TimelineSessionState
+      return normalizeTimelineSessionState(JSON.parse(raw), sessionId)
     } catch {
       return null
     }

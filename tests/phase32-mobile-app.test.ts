@@ -2,7 +2,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { normalizeTimelineSessionState } from '@superagent/remote-client'
 import {
   bytesToBase64Url,
   generateDeviceKeyPair,
@@ -739,5 +742,235 @@ describe('Phase 32.4 – 32.5 — Mobile App view models, security, and Android 
     expect(workflow).toContain('SHA256SUMS-android.txt')
     expect(workflow).toContain('ANDROID_KEYSTORE_BASE64')
     expect(workflow).toContain('softprops/action-gh-release')
+  })
+
+  it('guards mobile white screens with ErrorBoundary, timeline normalization, safe markdown/tool cards, and empty-state rendering', async () => {
+    const errorBoundaryPath = '../packages/mobile-app/src/components/ErrorBoundary.tsx'
+    const mobileMarkdownPath = '../packages/mobile-app/src/components/MobileMarkdown.tsx'
+    const toolCallCardPath = '../packages/mobile-app/src/components/ToolCallCard.tsx'
+    const chatScreenPath = '../packages/mobile-app/src/components/ChatScreen.tsx'
+    const approvalCardsPath = '../packages/mobile-app/src/components/ApprovalQuestionCards.tsx'
+    const [
+      { MobileErrorBoundary },
+      { MobileMarkdown },
+      { ToolCallCard },
+      { ChatScreen },
+      { QuestionCard },
+    ] = (await Promise.all([
+      import(/* @vite-ignore */ errorBoundaryPath),
+      import(/* @vite-ignore */ mobileMarkdownPath),
+      import(/* @vite-ignore */ toolCallCardPath),
+      import(/* @vite-ignore */ chatScreenPath),
+      import(/* @vite-ignore */ approvalCardsPath),
+    ])) as [
+      {
+        MobileErrorBoundary: (new (props: Record<string, unknown>) => {
+          state: { error: Error | null }
+          render: () => React.ReactNode
+        }) & {
+          getDerivedStateFromError: (error: unknown) => { error: Error | null }
+        }
+      },
+      { MobileMarkdown: React.ComponentType<{ content: string }> },
+      { ToolCallCard: React.ComponentType<{ toolCall: unknown }> },
+      { ChatScreen: React.ComponentType<Record<string, unknown>> },
+      { QuestionCard: React.ComponentType<{ question: unknown; onRespond: () => Promise<void> }> },
+    ]
+
+    const appTsx = fs.readFileSync(path.join(repoRoot, 'packages/mobile-app/src/App.tsx'), 'utf8')
+    expect(appTsx).toContain('<MobileErrorBoundary')
+    expect(appTsx).toContain('activeTimeline?.sessionId === activeChatSessionId ? activeTimeline : null')
+
+    // MobileErrorBoundary error state & screen/inline fallback rendering
+    const derived = MobileErrorBoundary.getDerivedStateFromError(new Error('Boom render error'))
+    expect(derived.error?.message).toBe('Boom render error')
+    let backed = false
+    const screenBoundary = new MobileErrorBoundary({
+      variant: 'screen',
+      title: '会话页面渲染异常',
+      onBack: () => {
+        backed = true
+      },
+      children: null,
+    })
+    screenBoundary.state = derived
+    const screenHtml = renderToStaticMarkup(screenBoundary.render() as React.ReactElement)
+    expect(screenHtml).toContain('会话页面渲染异常')
+    expect(screenHtml).toContain('Boom render error')
+    expect(screenHtml).toContain('重试')
+    expect(screenHtml).toContain('返回')
+    expect(backed).toBe(false)
+
+    const inlineBoundary = new MobileErrorBoundary({
+      variant: 'inline',
+      children: null,
+    })
+    inlineBoundary.state = MobileErrorBoundary.getDerivedStateFromError('string failure')
+    const inlineHtml = renderToStaticMarkup(inlineBoundary.render() as React.ReactElement)
+    expect(inlineHtml).toContain('该消息渲染失败')
+    expect(inlineHtml).toContain('string failure')
+
+    // normalizeTimelineSessionState rejects corrupt roots & normalizes partial/legacy cache entries
+    expect(normalizeTimelineSessionState(null)).toBeNull()
+    expect(normalizeTimelineSessionState('bad')).toBeNull()
+    expect(normalizeTimelineSessionState([])).toBeNull()
+    expect(normalizeTimelineSessionState({})).toBeNull()
+
+    const normalized = normalizeTimelineSessionState(
+      {
+        messages: [
+          null,
+          { id: 'm1', role: 'user', content: 42 },
+          {
+            id: 'm2',
+            role: 'assistant',
+            content: { nested: true },
+            blocks: [
+              null,
+              { kind: 'text', text: 'ok' },
+              { kind: 'text', text: 123 },
+              { kind: 'tool-call', toolCall: null },
+              { kind: 'tool-call', toolCall: { id: 'tc1', name: 'shell', status: 'ok' } },
+            ],
+            toolCalls: 'not-an-array',
+          },
+        ],
+        activeRun: { runId: 'r1', sessionId: 's-norm', runtimeId: 'builtin', startedAt: 1, status: 'running' },
+        queue: 'not-an-array',
+        pendingApprovals: null,
+        pendingQuestions: {},
+        lastEventSeq: -5,
+      },
+      's-norm'
+    )!
+    expect(normalized.sessionId).toBe('s-norm')
+    expect(normalized.messages).toHaveLength(2)
+    expect(normalized.messages[0].content).toBe('42')
+    expect(normalized.messages[1].content).toBe('[object Object]')
+    expect(normalized.messages[1].blocks).toHaveLength(2)
+    expect(normalized.messages[1].toolCalls).toEqual([])
+    expect(normalized.activeRun?.blocks).toEqual([])
+    expect(normalized.queue).toEqual([])
+    expect(normalized.pendingApprovals).toEqual([])
+    expect(normalized.pendingQuestions).toEqual([])
+    expect(normalized.lastEventSeq).toBe(0)
+
+    // MobileMarkdown handles non-string content, KaTeX math (incl. invalid LaTeX & fenced math), and strips HAST `node` from <a>
+    const mdNonStr = renderToStaticMarkup(
+      React.createElement(MobileMarkdown, { content: 12345 as unknown as string })
+    )
+    expect(mdNonStr).toContain('12345')
+    const mdMath = renderToStaticMarkup(
+      React.createElement(MobileMarkdown, {
+        content: 'Complexity $O(N^2)$ and $\\invalid_cmd{1}$ and:\n\n```math\n\\frac{1}{2}\n```',
+      })
+    )
+    expect(mdMath).toContain('katex')
+    const mdLink = renderToStaticMarkup(
+      React.createElement(MobileMarkdown, { content: '[Docs](https://example.com)' })
+    )
+    expect(mdLink).toContain('href="https://example.com"')
+    expect(mdLink).not.toContain(' node=')
+
+    // ToolCallCard auto-expands on status === 'error' and survives malformed details & circular args
+    const circular: Record<string, unknown> = { a: 1 }
+    circular.self = circular
+    const malformedCards = [
+      { id: 't1', name: 'shell', source: 'builtin', risk: 'mutate', status: 'error', args: {}, detail: { type: 'shell', command: undefined, output: { bad: 1 } }, error: { reason: 'fail' } },
+      { id: 't2', name: 'read', source: 'builtin', risk: 'read', status: 'error', args: {}, detail: { type: 'read', content: 9999 } },
+      { id: 't3', name: 'todo', source: 'builtin', risk: 'read', status: 'error', args: {}, detail: { type: 'todo', todos: 'bad' } },
+      { id: 't4', name: 'plan', source: 'builtin', risk: 'read', status: 'error', args: {}, detail: { type: 'plan', steps: null } },
+      { id: 't5', name: 'custom', source: 'builtin', risk: 'read', status: 'error', args: circular },
+    ]
+    for (const tc of malformedCards) {
+      const html = renderToStaticMarkup(
+        React.createElement(ToolCallCard, { toolCall: tc })
+      )
+      expect(html).toContain('m-card')
+    }
+
+    // ChatScreen survives malformed activeRun (no blocks) and renders clean empty state
+    const noop = async () => undefined
+    const malformedRunTimeline = {
+      sessionId: 's-mal',
+      sessionMeta: null,
+      messages: [],
+      hasOlder: false,
+      nextBeforeMessageId: null,
+      latestMessageId: null,
+      lastEventSeq: 0,
+      activeRun: { runId: 'r-mal', sessionId: 's-mal', runtimeId: 'builtin', startedAt: 1, status: 'running' },
+      queue: [],
+      pendingApprovals: [],
+      pendingQuestions: [],
+      usage: null,
+    }
+    const chatHtml = renderToStaticMarkup(
+      React.createElement(ChatScreen, {
+        sessionId: 's-mal',
+        snapshot: null,
+        timeline: malformedRunTimeline,
+        invoke: noop,
+        onBack: () => undefined,
+        onSelectSession: () => undefined,
+        onSubscribeTimeline: async () => malformedRunTimeline,
+        onUnsubscribeTimeline: noop,
+        onFetchOlder: noop,
+        onSendMessage: noop,
+        onCancelRun: async () => true,
+        onRespondApproval: noop,
+        onRespondQuestion: noop,
+        onMarkRead: noop,
+      })
+    )
+    expect(chatHtml).toContain('m-icon-btn')
+
+    const emptyHtml = renderToStaticMarkup(
+      React.createElement(ChatScreen, {
+        sessionId: 's-empty',
+        snapshot: null,
+        timeline: {
+          sessionId: 's-empty',
+          sessionMeta: null,
+          messages: [],
+          hasOlder: false,
+          nextBeforeMessageId: null,
+          latestMessageId: null,
+          lastEventSeq: 0,
+          activeRun: null,
+          queue: [],
+          pendingApprovals: [],
+          pendingQuestions: [],
+          usage: null,
+        },
+        invoke: noop,
+        onBack: () => undefined,
+        onSelectSession: () => undefined,
+        onSubscribeTimeline: async () => { throw new Error('unused') },
+        onUnsubscribeTimeline: noop,
+        onFetchOlder: noop,
+        onSendMessage: noop,
+        onCancelRun: async () => true,
+        onRespondApproval: noop,
+        onRespondQuestion: noop,
+        onMarkRead: noop,
+      })
+    )
+    expect(emptyHtml).toContain('暂无消息')
+
+    // QuestionCard survives missing fields and undefined field labels
+    const qHtml = renderToStaticMarkup(
+      React.createElement(QuestionCard, {
+        question: {
+          questionId: 'q-bad',
+          sessionId: 's-mal',
+          mode: 'form',
+          message: 'Please answer',
+          fields: undefined,
+        },
+        onRespond: noop,
+      })
+    )
+    expect(qHtml).toContain('Please answer')
   })
 })

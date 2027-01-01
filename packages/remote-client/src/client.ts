@@ -134,6 +134,7 @@ export class RemoteClient {
   private reqSeq = 0
   private directoryWanted = false
   private readonly wantedTimelines = new Set<string>()
+  private readonly wantedTimelineLimits = new Map<string, number>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempts = 0
   private disconnectRequested = false
@@ -389,6 +390,8 @@ export class RemoteClient {
     await this.storage.deleteDeviceKeyPair(hostId)
     if (this.activeHost?.hostId === hostId) {
       this.activeHost = null
+      this.wantedTimelines.clear()
+      this.wantedTimelineLimits.clear()
       this.directory.clear()
       this.timeline.clear()
     }
@@ -602,6 +605,11 @@ export class RemoteClient {
     opts?: { limit?: number }
   ): Promise<TimelineSessionState> {
     this.wantedTimelines.add(sessionId)
+    if (opts?.limit !== undefined) {
+      this.wantedTimelineLimits.set(sessionId, opts.limit)
+    } else {
+      this.wantedTimelineLimits.delete(sessionId)
+    }
     await this.invoke('timeline.subscribe', { sessionId })
     return this.fetchTimeline({
       sessionId,
@@ -611,6 +619,7 @@ export class RemoteClient {
 
   async unsubscribeTimeline(sessionId: string): Promise<void> {
     this.wantedTimelines.delete(sessionId)
+    this.wantedTimelineLimits.delete(sessionId)
     if (this.active) {
       await this.invoke('timeline.unsubscribe', { sessionId }).catch(() => undefined)
     }
@@ -850,8 +859,10 @@ export class RemoteClient {
     await Promise.allSettled(
       sessionIds.map(async (sessionId) => {
         const cursor = this.timeline.getCursor(sessionId)
+        const limit = this.wantedTimelineLimits.get(sessionId) ?? 20
         const res = await this.invokeOn<TimelineFetchResult>(target, 'timeline.fetch', {
           sessionId,
+          limit,
           ...(cursor ? { cursor } : {}),
         })
         if (this.active !== target) return
