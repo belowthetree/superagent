@@ -5,6 +5,7 @@ import type { DeckConfig } from './deck-layout'
 import type { MonitorsConfig } from './display'
 import type { WindowRule } from './window-rules'
 import type { AgentConfig, ReasoningOptionItem } from './agent'
+import type { VoiceConfig } from './voice'
 import type { RemoteBridgeConfig } from './remote'
 import type { EdgeDockPluginState } from './edge-dock'
 import type { NativeSystemConfig } from './native-system'
@@ -769,6 +770,7 @@ export interface DeskBundleConfig {
   monitors?: Partial<MonitorsConfig>
   appearance?: Partial<AppearanceConfig>
   agent?: Partial<AgentConfig>
+  voice?: Partial<VoiceConfig>
   remoteBridge?: Partial<RemoteBridgeConfig>
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown> }>
 }
@@ -793,6 +795,7 @@ export interface DeskPatchConfig {
   monitors?: Partial<MonitorsConfig>
   appearance?: Partial<AppearanceConfig>
   agent?: Partial<AgentConfig>
+  voice?: Partial<VoiceConfig>
   remoteBridge?: Partial<RemoteBridgeConfig>
   plugins?: Record<string, { enabled?: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }
@@ -818,6 +821,7 @@ export interface MergedDeskConfig {
   monitors: MonitorsConfig
   appearance: AppearanceConfig
   agent: AgentConfig
+  voice: VoiceConfig
   remoteBridge: RemoteBridgeConfig
   plugins: Record<string, { enabled: boolean; config?: Record<string, unknown>; dynamic?: boolean }>
 }

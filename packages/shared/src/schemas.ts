@@ -17,6 +17,20 @@ import {
   PANE_ID_RE,
 } from './session-pane'
 import { DEFAULT_NATIVE_SYSTEM_CONFIG, type NativeSystemConfig } from './native-system'
+import {
+  DEEPSEEK_DECIMAL_RE,
+  VOICE_DEFAULT_MAX_AUDIO_BYTES,
+  VOICE_MAX_DURATION_MIN_SECONDS,
+  VOICE_MAX_DURATION_SECONDS,
+  VOICE_VAD_SILENCE_MS_DEFAULT,
+  VOICE_VAD_SILENCE_MS_MAX,
+  VOICE_VAD_SILENCE_MS_MIN,
+  VOICE_VAD_SPEECH_RMS_DEFAULT,
+  VOICE_VAD_SPEECH_RMS_MAX,
+  VOICE_VAD_SPEECH_RMS_MIN,
+  isSafeVoiceOrigin,
+  isValidBase64Audio,
+} from './voice'
 import type { TriggerDetailBlock, TriggerProgressSnapshot } from './router'
 
 // ---- Edge Dock Schemas ----
@@ -1218,3 +1232,163 @@ export const SessionPaneManifestSchema = z.object({
   panes: z.array(SessionPaneSummarySchema),
 })
 
+// ---- Phase 34 Voice Input & DeepSeek Platform / ASR Schemas ----
+
+export const VoiceAuthPreferenceSchema = z.enum(['auto', 'account', 'api-key'])
+export const VoiceDockDeliveryModeSchema = z.enum(['launcher-fill', 'active-target'])
+export const VoiceLauncherAutoSubmitSchema = z.enum(['none'])
+export const VoiceTriggerSourceSchema = z.enum([
+  'dock',
+  'launchpad-dock',
+  'launcher-auto',
+  'launcher-manual',
+  'agent-composer',
+])
+
+export const VoiceOriginSchema = z
+  .string()
+  .trim()
+  .refine((v) => isSafeVoiceOrigin(v), 'Origin 必须为无路径/查询/凭据的 HTTPS 或回环 HTTP origin')
+
+export const VoiceConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  authPreference: VoiceAuthPreferenceSchema.default('auto'),
+  autoListenOnLauncherOpen: z.boolean().default(false),
+  dockDeliveryMode: VoiceDockDeliveryModeSchema.default('launcher-fill'),
+  launcherAutoSubmit: VoiceLauncherAutoSubmitSchema.default('none'),
+  vadEnabled: z.boolean().default(true),
+  vadSpeechThresholdRms: z
+    .number()
+    .finite()
+    .min(VOICE_VAD_SPEECH_RMS_MIN)
+    .max(VOICE_VAD_SPEECH_RMS_MAX)
+    .default(VOICE_VAD_SPEECH_RMS_DEFAULT),
+  vadSilenceMs: z
+    .number()
+    .int()
+    .min(VOICE_VAD_SILENCE_MS_MIN)
+    .max(VOICE_VAD_SILENCE_MS_MAX)
+    .default(VOICE_VAD_SILENCE_MS_DEFAULT),
+  maxDurationSeconds: z
+    .number()
+    .finite()
+    .min(VOICE_MAX_DURATION_MIN_SECONDS)
+    .max(VOICE_MAX_DURATION_SECONDS)
+    .default(VOICE_MAX_DURATION_SECONDS),
+  preferredDeviceId: z.string().trim().min(1).max(256).optional(),
+  platformOrigin: VoiceOriginSchema.optional(),
+  inferenceOrigin: VoiceOriginSchema.optional(),
+})
+
+export const VoiceConfigPatchSchema = z.object({
+  enabled: z.boolean().optional(),
+  authPreference: VoiceAuthPreferenceSchema.optional(),
+  autoListenOnLauncherOpen: z.boolean().optional(),
+  dockDeliveryMode: VoiceDockDeliveryModeSchema.optional(),
+  launcherAutoSubmit: VoiceLauncherAutoSubmitSchema.optional(),
+  vadEnabled: z.boolean().optional(),
+  vadSpeechThresholdRms: z
+    .number()
+    .finite()
+    .min(VOICE_VAD_SPEECH_RMS_MIN)
+    .max(VOICE_VAD_SPEECH_RMS_MAX)
+    .optional(),
+  vadSilenceMs: z
+    .number()
+    .int()
+    .min(VOICE_VAD_SILENCE_MS_MIN)
+    .max(VOICE_VAD_SILENCE_MS_MAX)
+    .optional(),
+  maxDurationSeconds: z
+    .number()
+    .finite()
+    .min(VOICE_MAX_DURATION_MIN_SECONDS)
+    .max(VOICE_MAX_DURATION_SECONDS)
+    .optional(),
+  preferredDeviceId: z.string().trim().max(256).nullable().optional(),
+  platformOrigin: z.union([VoiceOriginSchema, z.literal(''), z.null()]).optional(),
+  inferenceOrigin: z.union([VoiceOriginSchema, z.literal(''), z.null()]).optional(),
+})
+
+export const VoiceBeginSessionRequestSchema = z.object({
+  source: VoiceTriggerSourceSchema,
+  ownerWindowRole: z.string().trim().min(1).max(64).optional(),
+  ownerDisplayId: z.string().trim().min(1).max(128).optional(),
+})
+
+export const VoiceTranscribeRequestSchema = z.object({
+  sessionId: z.string().trim().min(1).max(128),
+  audioBase64: z
+    .string()
+    .min(1)
+    .refine(
+      (v) => isValidBase64Audio(v, VOICE_DEFAULT_MAX_AUDIO_BYTES),
+      '音频必须为规范 base64 编码的 16kHz PCM16 WAV 且未超出大小限制'
+    ),
+  language: z.literal('auto').optional(),
+})
+
+export const VoiceDeliverRequestSchema = z.object({
+  sessionId: z.string().trim().min(1).max(128),
+  source: VoiceTriggerSourceSchema,
+  text: z.string().max(32_768),
+  target: z.enum(['launcher', 'launchpad', 'agent-composer']).optional(),
+})
+
+export const DeepSeekAsrResponseSchema = z.object({
+  text: z.string(),
+  duration_ms: z.number().finite().nonnegative().optional(),
+})
+
+export const DeepSeekAsrErrorResponseSchema = z.object({
+  error: z.object({
+    message: z.string(),
+  }),
+})
+
+export const DeepSeekPlatformUnauthorizedSchema = z.object({
+  code: z.literal(40003),
+})
+
+export const DeepSeekPlatformEnvelopeSchema = z.object({
+  code: z.literal(0),
+  data: z.object({
+    biz_code: z.number().int(),
+    biz_data: z.unknown(),
+  }),
+})
+
+export const DeepSeekAuthInitBizDataSchema = z.object({
+  authorize_url: z.string().url(),
+  authorize_id: z.string().min(1),
+  expires_in: z.number().positive(),
+})
+
+export const DeepSeekAuthExchangeBizDataSchema = z.object({
+  token: z.string().regex(/^[\x21-\x7e]+$/),
+  authorized_url: z.string().url(),
+  user: z.unknown().optional(),
+})
+
+export const DeepSeekUserCurrentBizDataSchema = z.object({
+  id: z.string().nullish(),
+  email: z.string(),
+  mobile: z.string().optional(),
+  mobile_number: z.string().optional(),
+  id_profile: z
+    .object({
+      name: z.string().nullable(),
+      picture: z.string().nullish(),
+    })
+    .nullish(),
+})
+
+export const DeepSeekWalletSchema = z.object({
+  currency: z.enum(['CNY', 'USD']),
+  balance: z.string().regex(DEEPSEEK_DECIMAL_RE),
+})
+
+export const DeepSeekUserSummaryBizDataSchema = z.object({
+  normal_wallets: z.array(DeepSeekWalletSchema),
+  bonus_wallets: z.array(DeepSeekWalletSchema),
+})

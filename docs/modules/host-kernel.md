@@ -22,7 +22,7 @@ packages/host-kernel/
 │   ├── shell-context.c           # Windows 原生 Shell 剪贴板、属性与右键菜单辅助进程（sa-shell-context.exe）
 │   └── win-launcher.c            # Windows 启动包装器（sa-win-launcher.exe）
 └── src/
-    ├── index.ts                  # 包导出入口（types + 26 个对外导出 services/* 模块）
+    ├── index.ts                  # 包导出入口（types + 28 个对外导出 services/* 模块，共 29 个 src/services/*.ts 文件，含内部 os-bridge-io.ts）
     ├── types.ts                  # Cordis Context / Events 模块扩充与全部服务契约接口
     ├── bootstrap.ts              # Electron 主进程入口、窗口池管理、热重启、看门狗与逃生舱
     ├── workers/
@@ -30,6 +30,8 @@ packages/host-kernel/
     └── services/
         ├── ipc-gateway.ts        # IpcGatewayService：RPC 网关、按窗订阅与跨插件总线
         ├── config-patch.ts       # ConfigPatchService：bundle/patch 叠加、原子写盘与隔离存储
+        ├── secret-store.ts       # SecretStoreService：fail-closed 加密凭据存储（userdata/secrets.enc.json）
+        ├── session-permissions.ts # 默认 Session 三联权限分流闸门与活跃智体输入框聚焦探测
         ├── inspect-host.ts       # InspectHostService：运行时自省与 PLUGIN_SDK_DTS
         ├── asar-path.ts          # app.asar -> app.asar.unpacked 路径改写工具
         ├── protocol.ts           # PluginProtocolService：plugin:// 自定义协议与 CSP
@@ -69,7 +71,8 @@ packages/host-kernel/
    - 挂起小窗（`ParkedWindowManager`）与顶部贴边抽屉（`EdgeDockManagerService`）分别管理 `#parked-window` 与 `#edge-dock`。
 3. **`bootHostKernel()` 初始化顺序**：
    - 构建 `HostRuntimeDeps`（`createHostDeps()`）并挂载至 `ctx.hostDeps`。
-   - 依次实例化 `IpcGatewayService`、`ConfigPatchService`、`PluginProtocolService`、`JitCompilerService`、`SandboxHostService`、`OSBridgeService`、`InspectHostService`、`EdgeDockManagerService`、`NotificationCenterService`、`NativeSystemServices`。
+   - 依次实例化 `IpcGatewayService`、`ConfigPatchService`、`SecretStoreService`、`PluginProtocolService`、`JitCompilerService`、`SandboxHostService`、`OSBridgeService`、`InspectHostService`、`EdgeDockManagerService`、`NotificationCenterService`、`NativeSystemServices`。
+   - 注册 `session.defaultSession` `setPermissionCheckHandler` / `setPermissionRequestHandler`（基于 `session-permissions.ts` 纯判定函数），并拓宽 `activeOverlayContext` / `toggleOverlayView` / `shell.toggleOverlay` / `shell.getOverlayState` 透传 `OverlayViewContext`。
    - 注册 `os.setTaskbarMode` / `os.toggleTaskbarMode` 与 `shell.*` 系统级 RPC。
    - 调用 `await registerBuiltinHostPlugins(ctx)` 装配内置插件服务与示例挂件。
 4. **看门狗与进程内热重启**：
@@ -80,14 +83,16 @@ packages/host-kernel/
 
 ---
 
-## 四、服务与控制器清单（27 个 `src/services/*.ts` 模块）
+## 四、服务与控制器清单（29 个 `src/services/*.ts` 模块，其中 28 个由 `src/index.ts` 导出）
 
 ### 1. 核心平台与配置
 
 | 文件 | 核心导出 | 职责说明 |
 | :--- | :--- | :--- |
 | `ipc-gateway.ts` | `IpcGatewayService`（`ctx.gateway`） | 挂载 `cordis:rpc` 与 `cordis:set-subs`；所有 `expose()` / `subscribeBus()` 绑定调用方 Cordis fiber 自动注销；按 `WebContents` ID 过滤 `cordis:event` 广播（`host:rebooted` 始终全局发送）；提供跨插件 `bus`。 |
-| `config-patch.ts` | `ConfigPatchService`（`ctx.configPatch`） | 合并 `desk.bundle.yml` + `desk.patch.yml`（监听外部变更 180ms 防抖）；原子写盘（临时文件 + `rename`）并保留 `.bak` 供回滚；管理 `layout.scene.json`、默认工作区目录 `defaultWorkspaceDir`（`userdata/workspace`）及按插件隔离的 `storage/` 与 `fs/`。 |
+| `config-patch.ts` | `ConfigPatchService`（`ctx.configPatch`） | 合并 `desk.bundle.yml` + `desk.patch.yml`（监听外部变更 180ms 防抖；`DEFAULT_BUNDLE.plugins` 默认启用 `'plugin-voice'`，合并校验 `voice` 配置段）；原子写盘（临时文件 + `rename`）并保留 `.bak` 供回滚；管理 `layout.scene.json`、默认工作区目录 `defaultWorkspaceDir`（`userdata/workspace`）及按插件隔离的 `storage/` 与 `fs/`。 |
+| `secret-store.ts` | `SecretStoreService`（`ctx.secrets`） | 经 `HostRuntimeDeps.secretCipher` 注入（生产接 Electron `safeStorage`，单测注入内存 cipher），原子写盘 `userdata/secrets.enc.json`；严格 fail-closed（`!isAvailable` 拒绝写明文并返回存储错误），供 `plugin-voice` 存储专属 API Key 与账号令牌。 |
+| `session-permissions.ts` | `evaluatePermissionCheck`、`evaluatePermissionRequest`、`evaluateCanDeliverToActiveAgentComposer` | 零 `electron` 纯判定模块：三联顶层帧权限校验（`getAllWindows` 主壳池 + `isMainFrame === true` 且空 `embeddingOrigin` + 非 `plugin:`/`sa-preview:` 源匹配；显式放行主壳 `'clipboard-sanitized-write'` 与 `'fullscreen'`，`'media'` 仅限 `desktop`/`overlay`/`agent-home`/`agent-settings` 纯音频并区分 `mediaType` 与 `mediaTypes`，阻断 Tier 1 子帧 / Tier 2 / 视频与高危权限）；同时提供 `evaluateCanDeliverToActiveAgentComposer` 探测聚焦且非最小化的 `#agent-home`（仅 `full`、`deckPhase === 'home'` 且无挂起滑出动画）或 `#overlay(agent)` 窗口。 |
 | `inspect-host.ts` | `InspectHostService`（`ctx.inspectHost`） | 收集实时 Cordis 服务、RPC、总线主题、主题 Token、插件列表与空闲画布坐标，并内嵌 `PLUGIN_SDK_DTS` 供 AI 造挂件注入上下文。 |
 | `asar-path.ts` | `rewriteAsarToUnpackedPath`、`resolveUnpackedPath` | 在打包态下将 `app.asar` 路径改写为 `app.asar.unpacked`，供 `esbuild` 二进制与 `tier2-worker.js` 访问。 |
 
@@ -186,7 +191,7 @@ packages/host-kernel/
 | `nativeSystem.*` / `sysNotify.*` / `media.*` / `audio.*` / `quickSettings.*` / `clipboardHistory.*` | `native-system-services.ts` | 各子系统开关配置（仅宿主内部）、Windows 通知读取/激活/清除、SMTC 媒体控制、CoreAudio 混音、快速设置与加密剪贴板历史/OCR |
 | `shell.*` | `bootstrap.ts` | `shell.syncTheme`、`shell.getAppearance/setAppearance`、`shell.openAgentSettings`、`shell.toggleEditMode`、`shell.getExternalEdgeDrawers`、`shell.rebootHost`、`shell.openRecovery`、`shell.exitPanicMode`、`shell.quit` |
 
-- **宿主运行时依赖扩展（`types.ts` / `bootstrap.ts`）**：`AgentTool` 支持 `requiresUiSession?: boolean`（供 `tool-registry` 双顶层对 `external-mcp` 硬拒）；`HostRuntimeDeps` 新增可选 `resizeImageForRemote`（`bootstrap.ts` 基于 Electron `nativeImage` 实现，PNG/WebP 优先 `toPNG()` 保透明通道，超预算回退 JPEG `[85, 72, 58]`），确保 `builtin-plugins` 零 `electron` 依赖并支撑单测 mock。
+- **宿主运行时依赖扩展（`types.ts` / `bootstrap.ts`）**：`AgentTool` 支持 `requiresUiSession?: boolean`（供 `tool-registry` 双顶层对 `external-mcp` 硬拒）；`HostRuntimeDeps` 新增可选 `resizeImageForRemote`（`bootstrap.ts` 基于 Electron `nativeImage` 实现，PNG/WebP 优先 `toPNG()` 保透明通道，超预算回退 JPEG `[85, 72, 58]`），以及语音底座注入项 `secretCipher`、`openExternal`、`registerVoiceEscapeShortcut`、`unregisterVoiceEscapeShortcut`、`canDeliverToActiveAgentComposer`（接 `evaluateCanDeliverToActiveAgentComposer`），确保 `builtin-plugins` 零 `electron` 依赖并支撑单测 mock；`toggleOverlayView` 接受 `OverlayViewContext`（含 `LauncherOverlayContext`）。
 
 ---
 
@@ -199,7 +204,9 @@ packages/host-kernel/
 - [`../10-边缘贴边挂载与下拉插件.md`](../10-边缘贴边挂载与下拉插件.md)
 - [`../15-路由通知中心与顶部下拉通知窗.md`](../15-路由通知中心与顶部下拉通知窗.md)
 - [`../19-Rust原生底座与Windows外壳深度接管方案.md`](../19-Rust原生底座与Windows外壳深度接管方案.md)
+- [`../21-语音输入与DeepSeek登录转写方案.md`](../21-语音输入与DeepSeek登录转写方案.md)
 - [`../../tests/host-cordis-kernel.test.ts`](../../tests/host-cordis-kernel.test.ts)
+- [`../../tests/phase34-voice-asr.test.ts`](../../tests/phase34-voice-asr.test.ts)
 - [`../../tests/native-core-transport.test.ts`](../../tests/native-core-transport.test.ts)
 - [`../../tests/sandbox-and-os-bridge.test.ts`](../../tests/sandbox-and-os-bridge.test.ts)
 - [`../../tests/phase7-prebuilt-bundle.test.ts`](../../tests/phase7-prebuilt-bundle.test.ts)

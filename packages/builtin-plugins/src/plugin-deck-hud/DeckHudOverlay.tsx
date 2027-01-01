@@ -2,6 +2,21 @@ import React from 'react'
 import { Bot, ChevronLeft, ChevronRight, ChevronUp, FolderOpen, Layers, Search, Settings } from 'lucide-react'
 import { getDeckDirections, getDeckHudMetrics, type DeckState } from '@superagent/shared'
 import { useI18n } from '../i18n'
+import { VoiceWaveButton } from '../plugin-voice/VoiceWaveButton'
+import type { VoiceButtonVisualPhase } from '../plugin-voice/useVoiceCapture'
+
+export interface VoiceDockControlProps {
+  enabled?: boolean
+  phase: VoiceButtonVisualPhase
+  levelRef?: React.MutableRefObject<number>
+  elapsedSeconds?: number
+  errorMessage?: string | null
+  title?: string
+  isActive?: boolean
+  onClick: () => void
+  onCancel?: () => void
+  onContextMenu?: (e: React.MouseEvent<HTMLButtonElement>) => void
+}
 
 const ICON_COLOR_SETTINGS = 'var(--desk-text-secondary)'
 const ICON_COLOR_FILES = 'var(--desk-text-secondary)'
@@ -18,6 +33,7 @@ export interface DeckDockBarProps {
   showExplorerButton?: boolean
   explorerOpen?: boolean
   onToggleTrayOverflow?: () => void
+  voice?: VoiceDockControlProps
   className?: string
   style?: React.CSSProperties
   onMouseDown?: React.MouseEventHandler<HTMLDivElement>
@@ -34,6 +50,7 @@ export const DeckDockBar: React.FC<DeckDockBarProps> = ({
   showExplorerButton = false,
   explorerOpen = false,
   onToggleTrayOverflow,
+  voice,
   className = '',
   style,
   onMouseDown,
@@ -44,6 +61,7 @@ export const DeckDockBar: React.FC<DeckDockBarProps> = ({
   const enterLabel = enterDir === 'r' ? 'Win+→' : 'Win+←'
   const returnLabel = returnDir === 'l' ? 'Win+←' : 'Win+→'
   const minimizedPages = deckState.minimizedPages ?? []
+  const hasVoiceButton = Boolean(voice && voice.enabled !== false)
   const hasPinnedButtons = Boolean(onOpenSettings || (showExplorerButton && onToggleExplorer))
 
   return (
@@ -63,6 +81,37 @@ export const DeckDockBar: React.FC<DeckDockBarProps> = ({
         onMouseDown?.(e)
       }}
     >
+      {hasVoiceButton && voice && (
+        <>
+          <VoiceWaveButton
+            variant="dock"
+            phase={voice.phase}
+            sizeDip={hud.itemHeightDip}
+            levelRef={voice.levelRef}
+            elapsedSeconds={voice.elapsedSeconds}
+            errorMessage={voice.errorMessage}
+            title={voice.title}
+            onClick={voice.onClick}
+            onContextMenu={(e) => {
+              if (voice.onContextMenu) {
+                voice.onContextMenu(e)
+              } else if (voice.onCancel) {
+                e.preventDefault()
+                voice.onCancel()
+              }
+            }}
+          />
+          <span
+            data-deck-hud-voice-separator="true"
+            className="w-px shrink-0"
+            style={{
+              height: `${hud.separatorHeightDip}px`,
+              background: 'var(--desk-separator)',
+            }}
+          />
+        </>
+      )}
+
       {hasPinnedButtons && (
         <>
           {onOpenSettings && (
@@ -421,6 +470,7 @@ export interface DeckHudOverlayProps {
   showExplorerButton?: boolean
   explorerOpen?: boolean
   onToggleTrayOverflow?: () => void
+  voice?: VoiceDockControlProps
 }
 
 /**
@@ -440,6 +490,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   showExplorerButton = false,
   explorerOpen = false,
   onToggleTrayOverflow,
+  voice,
 }) => {
   const { l } = useI18n()
   const { returnDir } = getDeckDirections(deckState.pagerSide)
@@ -448,6 +499,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
   const peekOffset = deckState.hasHome ? deckState.peekWidthDip : 0
   const returnLabel = returnDir === 'l' ? 'Win+←' : 'Win+→'
   const minimizedPages = deckState.minimizedPages ?? []
+  const hasVoiceButton = Boolean(voice && voice.enabled !== false)
   const hasPinnedButtons = Boolean(onOpenSettings || (showExplorerButton && onToggleExplorer))
 
   if (!deckState.active || deckState.phase !== 'deck') return null
@@ -456,6 +508,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
     deckState.pages.length === 0 &&
     minimizedPages.length === 0 &&
     !hasPinnedButtons &&
+    !hasVoiceButton &&
     !onToggleTrayOverflow
   ) {
     return null
@@ -528,6 +581,7 @@ export const DeckHudOverlay: React.FC<DeckHudOverlayProps> = ({
             showExplorerButton={showExplorerButton}
             explorerOpen={explorerOpen}
             onToggleTrayOverflow={onToggleTrayOverflow}
+            voice={voice}
             style={{
               transform: dockVisible
                 ? 'translate3d(0, 0, 0)'

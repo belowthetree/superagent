@@ -43,6 +43,7 @@ packages/shared/
     ├── agent.ts              # 统一智体运行时、会话、会话组、工具风险、审批、图片附件、用量、openPaneCount 与 sessionUi 分组契约
     ├── session-pane.ts       # 会话动态分栏纯类型、常量、ID 正则、外链图剥离与布局阈值辅助（零 zod / node:* / DOM）
     ├── session-pane-diff.ts  # 零依赖多文件 Unified/Split Diff 解析、LCS 行对齐与词级高亮（桌面与移动端复用）
+    ├── voice.ts              # 语音输入与 DeepSeek 登录/转写纯契约、WAV 编码/校验与配置规范化（零 zod / node:* / DOM）
     ├── router.ts             # 多路由 Agent、8 埋点 Hook、作用域、触发器、技能与查看器契约
     └── remote.ts             # 远程权限白名单（9 项）、预设、端点类型与中继配置契约
 ```
@@ -57,8 +58,8 @@ packages/shared/
 | :--- | :--- |
 | `manifest.ts` | 定义 `PluginTier`（`0 \| 1 \| 2`）、`PluginBuildMode`（`'source-jit' \| 'prebuilt-bundle'`）、`MountMode`（`'canvas-widget' \| 'edge-dock' \| 'floating-window' \| 'overlay' \| 'headless'`）、`HOST_SDK_PROTOCOL_VERSION = 1`、`DEFAULT_HOST_VERSION = '0.9.6'`、`SHARED_RUNTIME_EXTERNALS`（映射 `react`、`react/jsx-runtime`、`react-dom/client`、`lucide-react` 至 `plugin://shared-runtime/*`），以及 `PLUGIN_PERMISSIONS`（11 项，含 `router.trigger.emit` / `router.read` / `router.manage`）和 `SENSITIVE_PERMISSIONS`。 |
 | `deskp-bundle.ts` | 定义 `.deskp` v2 `DeskpBundleV2` 与 `DeskpSignature`，导出 `SAFE_TIER2_HOST_BUILTINS`（Tier 2 `utilityProcess` 白名单 Node 内建模块）、`canonicalStringify`、`buildDeskpV2HashInput` 与 `isValidAssetRelPath` / `normalizeAssetRelPath` 防路径穿越辅助函数。 |
-| `schemas.ts` | 集中提供 `DeskPluginManifestSchema`、`DeskpPackageSchema`、`DeskpBundleV2Schema`、`SceneGraphSchema`、`EdgeDockConfigSchema`、`WindowRuleListSchema`、`DesktopNotificationSchema`、`SafeHttpUrlSchema`、`GitLocalTriggerConfigSchema`、`GithubRepoTriggerConfigSchema` 等 Zod 校验器。 |
-| `rpc-protocol.ts` | 定义 10 类 `WindowRole`（`desktop`、`topbar`、`overlay`、`recovery`、`agent-home`、`agent-settings`、`explorer`、`edge-dock`、`parked-window`、`tray-popup`）、RPC 帧（`RpcRequest` / `RpcResponse` / `RpcEventFrame`）、Preload 桥契约 `DeskHostBridge` / `SandboxBridge`，以及 Tier 1 `iframe` 双向 `postMessage` 帧（`IframeToHostMessage` / `HostToIframeMessage`）。 |
+| `schemas.ts` | 集中提供 `DeskPluginManifestSchema`、`DeskpPackageSchema`、`DeskpBundleV2Schema`、`SceneGraphSchema`、`EdgeDockConfigSchema`、`WindowRuleListSchema`、`DesktopNotificationSchema`、`SafeHttpUrlSchema`、`GitLocalTriggerConfigSchema`、`GithubRepoTriggerConfigSchema`，以及语音与 DeepSeek Platform 双层信封 Schema（`VoiceConfigSchema`、`VoiceConfigPatchSchema`、`VoiceBeginSessionRequestSchema`、`VoiceTranscribeRequestSchema`、`VoiceDeliverRequestSchema`、`DeepSeekAsrResponseSchema`、`DeepSeekPlatformEnvelopeSchema`、`DeepSeekAuthInitBizDataSchema`、`DeepSeekAuthExchangeBizDataSchema`、`DeepSeekUserCurrentBizDataSchema`、`DeepSeekUserSummaryBizDataSchema`）等 Zod 校验器。 |
+| `rpc-protocol.ts` | 定义 10 类 `WindowRole`（`desktop`、`topbar`、`overlay`、`recovery`、`agent-home`、`agent-settings`、`explorer`、`edge-dock`、`parked-window`、`tray-popup`）、RPC 帧（`RpcRequest` / `RpcResponse` / `RpcEventFrame`）、`DeskBundleConfig` / `DeskPatchConfig` / `MergedDeskConfig`（含 `voice` 配置段）、Preload 桥契约 `DeskHostBridge` / `SandboxBridge`，以及 Tier 1 `iframe` 双向 `postMessage` 帧（`IframeToHostMessage` / `HostToIframeMessage`）。 |
 
 ### 2. 场景图、外观与国际化
 
@@ -91,7 +92,8 @@ packages/shared/
 
 | 文件 | 关键导出与职责 |
 | :--- | :--- |
-| `agent.ts` | 统一智体全量契约：工具风险等级（`'read' \| 'mutate' \| 'dangerous'`）、审批策略（`'strict' \| 'balanced' \| 'trusted'`）、运行时与外部 ACP/Codex 配置、会话与 `grp-...` 多 Agent 会话组、图片附件限制、上下文窗口估算、用量汇总、`AgentSessionMeta.openPaneCount?`、`AgentToolSummary.requiresUiSession?`、`classifyToolGroup`（含 `sessionUi` 分组单一真源）与工具调用参数规范化。 |
+| `agent.ts` | 统一智体全量契约：工具风险等级（`'read' \| 'mutate' \| 'dangerous'`）、审批策略（`'strict' \| 'balanced' \| 'trusted'`）、运行时与外部 ACP/Codex 配置、会话与 `grp-...` 多 Agent 会话组、图片附件限制、上下文窗口估算、用量汇总、`AgentSettingsTab`（含 `'voice'`）、`LauncherOverlayContext` / `OverlayViewContext`（浮层打开传参防环）、`AgentSessionMeta.openPaneCount?`、`AgentToolSummary.requiresUiSession?`、`classifyToolGroup`（含 `sessionUi` 分组单一真源）与工具调用参数规范化。 |
+| `voice.ts` | 语音输入与 DeepSeek 账号纯模块（经 `client.ts` / `index.ts` 双出口导出，零 `zod` / `node:*` / DOM）：定义 `DEFAULT_VOICE_CONFIG`、`normalizeVoiceConfig()`、`isSafeVoiceOrigin()`、`encodeWavePcm16()`、`validateWavePcm16()`（默认 `0.1s~120s`，传 `0` 支持 `46B` 纯协议边界）、`isValidBase64Audio()`，以及语音会话/凭据脱敏投影、`DeepSeekAccountState` 与 `VoiceTranscriptDeliveredEvent` 等契约。 |
 | `session-pane.ts` | 会话动态分栏共享纯模块（经 `client.ts` / `index.ts` 双出口导出，零 `zod` / `node:*` / DOM）：定义分栏摘要/载荷/事件/错误码、配额与布局阈值辅助（`resolvePaneLayoutMode`、`canUseDualPaneSplit`、`clampPaneWidthPx`）、Git Ref 正则、HTML 实体/平衡括号/引用块感知的 `stripExternalHttpImagesFromMarkdown`；配套 Zod Schema 集中于 `schemas.ts`。 |
 | `session-pane-diff.ts` | 跨桌面与移动端复用的零依赖 Diff 引擎：多文件 Unified Diff 解析、before/after 对比生成、Split 双侧 LCS 行对齐与词级差异高亮。 |
 | `router.ts` | 定义 `DEFAULT_SEARCH_ROUTER_ID = 'router-search-default'`、`RouterTrustLevel`（`'trusted-user' \| 'untrusted-trigger'`）、5 种工作区作用域模式（`'all' \| 'explicit' \| 'tags' \| 'path-glob' \| 'owned'`）、3 种会话策略、3 种队列策略、**8 个 `RouterHookPoint`**（`router:before-trigger`、`router:before-route`、`router:before-dispatch`、`router:after-dispatch`、`router:after-run`、`router:on-error`、`router:before-command`、`router:after-command`）、技能与触发器进度契约；`DEFAULT_SEARCH_ROUTER_TOOL_POLICY.allow` 默认放行 `'session.pane.*'`。 |
@@ -113,7 +115,9 @@ packages/shared/
 - [`../06-多显示器屏幕支持.md`](../06-多显示器屏幕支持.md)
 - [`../08-智能优先模式.md`](../08-智能优先模式.md)
 - [`../18-界面视觉统一与扁平化改造方案.md`](../18-界面视觉统一与扁平化改造方案.md)
+- [`../21-语音输入与DeepSeek登录转写方案.md`](../21-语音输入与DeepSeek登录转写方案.md)
 - [`../../tests/shared-scene.test.ts`](../../tests/shared-scene.test.ts)
+- [`../../tests/phase34-voice-asr.test.ts`](../../tests/phase34-voice-asr.test.ts)
 - [`../../tests/fuzzy-search.test.ts`](../../tests/fuzzy-search.test.ts)
 - [`../../tests/multi-monitor-foundation.test.ts`](../../tests/multi-monitor-foundation.test.ts)
 - [`../../tests/multi-window-process-groups.test.ts`](../../tests/multi-window-process-groups.test.ts)

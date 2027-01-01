@@ -33,6 +33,7 @@ export function parseWindowHashParams(
     rawTab === 'policy' ||
     rawTab === 'usage' ||
     rawTab === 'deck' ||
+    rawTab === 'voice' ||
     rawTab === 'remote'
       ? rawTab
       : undefined

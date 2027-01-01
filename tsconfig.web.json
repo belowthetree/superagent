@@ -36,6 +36,12 @@
     "packages/builtin-plugins/src/plugin-agent/**/*.tsx",
     "packages/builtin-plugins/src/plugin-remote-bridge/**/*.tsx",
     "packages/builtin-plugins/src/plugin-remote-bridge/qr-svg.ts",
+    "packages/builtin-plugins/src/plugin-voice/vite-worklet.d.ts",
+    "packages/builtin-plugins/src/plugin-voice/pcm-capture.worklet.ts",
+    "packages/builtin-plugins/src/plugin-voice/audio-capture.ts",
+    "packages/builtin-plugins/src/plugin-voice/useVoiceCapture.ts",
+    "packages/builtin-plugins/src/plugin-voice/VoiceWaveButton.tsx",
+    "packages/builtin-plugins/src/plugin-voice/VoiceSettingsTab.tsx",
     "packages/remote-protocol/src/**/*.ts",
     "packages/remote-client/src/**/*.ts"
   ]

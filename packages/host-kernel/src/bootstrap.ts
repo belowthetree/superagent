@@ -15,7 +15,9 @@ import {
   net,
   powerMonitor,
   protocol,
+  safeStorage,
   screen,
+  session,
   shell,
   utilityProcess,
 } from 'electron'
@@ -48,6 +50,7 @@ import {
   type MonitorsConfig,
   type NativeBackendMode,
   type NativeCoreTransport,
+  type OverlayViewContext,
   type PluginRect,
   type RecoverySnapshot,
   type SecondaryTopbarMode,
@@ -57,11 +60,19 @@ import {
   type TaskbarMode,
   type ThemeTokens,
   type Translator,
+  type WindowRole,
   type WindowRule,
 } from '@superagent/shared'
 import { registerBuiltinHostPlugins } from '@superagent/builtin-plugins/host'
 import { IpcGatewayService } from './services/ipc-gateway'
 import { ConfigPatchService } from './services/config-patch'
+import { SecretStoreService } from './services/secret-store'
+import {
+  evaluateCanDeliverToActiveAgentComposer,
+  evaluatePermissionCheck,
+  evaluatePermissionRequest,
+  type ShellPermissionOriginEnv,
+} from './services/session-permissions'
 import { PluginProtocolService } from './services/protocol'
 import { resolveUnpackedPath } from './services/asar-path'
 import { createExplorerPreviewRegistry } from './services/explorer-preview'
@@ -355,6 +366,7 @@ let topbarSyncTimer: NodeJS.Timeout | null = null
 let taskbarResyncTimer: NodeJS.Timeout | null = null
 let displayReconcileTimer: NodeJS.Timeout | null = null
 let sessionLockedOrSuspended = false
+let voiceEscapeShortcutRegistered = false
 let pendingDisplayReconcileReason: string | null = null
 let displayReconcileSeq = 0
 let heartbeatReceived = false
@@ -368,7 +380,7 @@ let activeOverlayDisplayId: string | null = null
 let activeOverlayView: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null = null
 let lastOutsideDismissAt = 0
 let nativeDialogOpenCount = 0
-let activeOverlayContext: AgentOverlayContext | null = null
+let activeOverlayContext: OverlayViewContext | null = null
 let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
 let shellTaskbarTakeoverApplied = false
@@ -511,9 +523,19 @@ function restoreParkedPreviousFocus(prev: ParkedPreviousFocus): void {
   }
 }
 
+function getOverlayTargetPluginId(ctx: OverlayViewContext | null): string | undefined {
+  return ctx && 'targetPluginId' in ctx ? ctx.targetPluginId : undefined
+}
+
+function asAgentOverlayContext(ctx: OverlayViewContext | null): AgentOverlayContext | null {
+  if (!ctx) return null
+  if ('initialQuery' in ctx || 'skipAutoListen' in ctx) return null
+  return ctx as AgentOverlayContext
+}
+
 function normalizeOverlayContext(
-  targetOrContext?: string | AgentOverlayContext | null
-): AgentOverlayContext | null {
+  targetOrContext?: string | OverlayViewContext | null
+): OverlayViewContext | null {
   if (!targetOrContext) return null
   const nonce = ++overlayContextSeq
   if (typeof targetOrContext === 'string') {
@@ -729,6 +751,54 @@ function loadWindowUrl(
     void win.loadURL(`${devUrl}#${hash}`)
   } else {
     void win.loadFile(path.join(repoRoot, 'out', 'renderer', 'index.html'), { hash })
+  }
+}
+
+function resolveShellWindowRoleByWebContentsId(webContentsId: number): WindowRole | null {
+  for (const bundle of shellBundles.values()) {
+    if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed() && bundle.desktopWindow.webContents.id === webContentsId) {
+      return 'desktop'
+    }
+    if (bundle.topbarWindow && !bundle.topbarWindow.isDestroyed() && bundle.topbarWindow.webContents.id === webContentsId) {
+      return 'topbar'
+    }
+    if (bundle.overlayWindow && !bundle.overlayWindow.isDestroyed() && bundle.overlayWindow.webContents.id === webContentsId) {
+      return 'overlay'
+    }
+    if (bundle.agentHomeWindow && !bundle.agentHomeWindow.isDestroyed() && bundle.agentHomeWindow.webContents.id === webContentsId) {
+      return 'agent-home'
+    }
+  }
+  if (explorerWindow && !explorerWindow.isDestroyed() && explorerWindow.webContents.id === webContentsId) {
+    return 'explorer'
+  }
+  if (agentSettingsWindow && !agentSettingsWindow.isDestroyed() && agentSettingsWindow.webContents.id === webContentsId) {
+    return 'agent-settings'
+  }
+  if (trayPopupWindow && !trayPopupWindow.isDestroyed() && trayPopupWindow.webContents.id === webContentsId) {
+    return 'tray-popup'
+  }
+  for (const dockWin of hostCtx?.get('edgeDock')?.getWindows() ?? []) {
+    if (!dockWin.isDestroyed() && dockWin.webContents.id === webContentsId) {
+      return 'edge-dock'
+    }
+  }
+  for (const parkedWin of parkedWindowManager.getWindows()) {
+    if (!parkedWin.isDestroyed() && parkedWin.webContents.id === webContentsId) {
+      return 'parked-window'
+    }
+  }
+  if (recoveryWindow && !recoveryWindow.isDestroyed() && recoveryWindow.webContents.id === webContentsId) {
+    return 'recovery'
+  }
+  return null
+}
+
+function createShellPermissionEnv(): ShellPermissionOriginEnv {
+  return {
+    devRendererUrl: process.env.ELECTRON_RENDERER_URL,
+    rendererHtmlPath: path.join(repoRoot, 'out', 'renderer', 'index.html'),
+    resolveWindowRole: resolveShellWindowRoleByWebContentsId,
   }
 }
 
@@ -1314,7 +1384,7 @@ function ensureOverlayWindow(displayId: string): BrowserWindow | null {
           payload: {
             view: activeOverlayView,
             context: activeOverlayContext,
-            targetPluginId: activeOverlayContext?.targetPluginId,
+            targetPluginId: getOverlayTargetPluginId(activeOverlayContext),
             displayId,
           },
           ts: Date.now(),
@@ -2691,7 +2761,7 @@ function resolveActiveOverlayDisplayId(
 
 function toggleOverlayView(
   view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
-  targetOrContext?: string | AgentOverlayContext,
+  targetOrContext?: string | OverlayViewContext,
   opts?: { focus?: boolean; restoreFocus?: boolean }
 ): void {
   if (panicActive) return
@@ -2749,7 +2819,7 @@ function toggleOverlayView(
   if (!isOverlayViewAllowed(view)) return
   const targetId = resolveActiveOverlayDisplayId()
   if (view === 'agent') {
-    const normalizedCtx = normalizeOverlayContext(targetOrContext)
+    const normalizedCtx = asAgentOverlayContext(normalizeOverlayContext(targetOrContext))
     if (normalizedCtx?.initialTab === 'settings') {
       openAgentSettingsWindow({ tab: normalizedCtx.initialSettingsTab })
       return
@@ -2766,7 +2836,7 @@ function toggleOverlayView(
     // 若用户正在处于平铺/自由模式的副屏上按 Alt+A，则尊重 activeOverlayTarget 在该副屏弹出轻量对话浮层。
     if (primaryDeckActive && (targetId === primaryId || targetDeckActive)) {
       if (activeOverlayView) toggleOverlayView(null, undefined, { restoreFocus: false })
-      const normalizedCtx = normalizeOverlayContext(targetOrContext)
+      const normalizedCtx = asAgentOverlayContext(normalizeOverlayContext(targetOrContext))
       const bundle = shellBundles.get(primaryId)
       if (bundle) {
         const win = ensureAgentHomeWindow(primaryId)
@@ -2824,7 +2894,7 @@ function toggleOverlayView(
   hostCtx?.get('gateway')?.broadcast('overlay:view', {
     view,
     context: activeOverlayContext,
-    targetPluginId: activeOverlayContext?.targetPluginId,
+    targetPluginId: getOverlayTargetPluginId(activeOverlayContext),
     displayId: targetId,
   })
 }
@@ -3565,6 +3635,8 @@ function activatePanicHatch(): void {
     void hostCtx?.get('remoteBridge')?.emergencyStop()
     void hostCtx?.get('agentRouter')?.emergencyStop()
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
+    hostCtx?.get('voice')?.forceCancelAll()
+    voiceEscapeShortcutRegistered = false
     const osb = hostCtx?.get('osBridge')
     osb?.unregisterAllTopAppBars()
     osb?.restoreTaskbarOnExit()
@@ -3629,6 +3701,8 @@ function performFullShutdownCleanup(opts?: { skipNativeTaskbarRestore?: boolean 
     void hostCtx?.get('remoteBridge')?.emergencyStop()
     void hostCtx?.get('agentRouter')?.emergencyStop()
     void hostCtx?.get('agent')?.emergencyStopAndCleanup()
+    hostCtx?.get('voice')?.forceCancelAll()
+    voiceEscapeShortcutRegistered = false
     const osb = hostCtx?.get('osBridge')
     if (!opts?.skipNativeTaskbarRestore) {
       osb?.unregisterAllTopAppBars()
@@ -4041,6 +4115,60 @@ function createHostDeps(): HostRuntimeDeps {
       }
     },
     getAllWindows,
+    secretCipher: {
+      isAvailable: () => {
+        try {
+          return typeof safeStorage?.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()
+        } catch {
+          return false
+        }
+      },
+      encrypt: (plaintext: string) => safeStorage.encryptString(plaintext),
+      decrypt: (ciphertext: Buffer) => safeStorage.decryptString(ciphertext),
+    },
+    openExternal: async (url: string) => {
+      if (!/^https?:\/\//i.test(url)) return false
+      await shell.openExternal(url)
+      return true
+    },
+    registerVoiceEscapeShortcut: (onEscape: () => void) => {
+      try {
+        if (voiceEscapeShortcutRegistered) {
+          globalShortcut.unregister('Escape')
+          voiceEscapeShortcutRegistered = false
+        }
+        const ok = globalShortcut.register('Escape', () => {
+          onEscape()
+        })
+        voiceEscapeShortcutRegistered = Boolean(ok)
+        return Boolean(ok)
+      } catch {
+        voiceEscapeShortcutRegistered = false
+        return false
+      }
+    },
+    unregisterVoiceEscapeShortcut: () => {
+      try {
+        if (voiceEscapeShortcutRegistered) {
+          globalShortcut.unregister('Escape')
+        }
+      } catch {
+        // 忽略注销异常
+      } finally {
+        voiceEscapeShortcutRegistered = false
+      }
+    },
+    canDeliverToActiveAgentComposer: () =>
+      evaluateCanDeliverToActiveAgentComposer({
+        activeOverlayView,
+        bundles: Array.from(shellBundles.values(), (bundle) => ({
+          agentHomeWindow: bundle.agentHomeWindow,
+          overlayWindow: bundle.overlayWindow,
+          agentHomeBoundsMode: bundle.agentHomeBoundsMode,
+          deckPhase: hostCtx?.get('wm')?.getDeckState(bundle.displayId)?.phase ?? null,
+          hasPendingSlideOut: Boolean(bundle.agentHomeSlideTimer),
+        })),
+      }),
     toggleOverlayView,
     resizeImageForRemote: async ({ buffer, mimeType, maxEdgePx, maxBytes }) => {
       try {
@@ -4255,6 +4383,8 @@ async function bootHostKernel(): Promise<Context> {
   void gateway
   const configPatch = new ConfigPatchService(ctx)
   void configPatch
+  const secretStore = new SecretStoreService(ctx)
+  void secretStore
   const protocolSvc = new PluginProtocolService(ctx, protocol)
   void protocolSvc
   const jitCompiler = new JitCompilerService(ctx)
@@ -4473,7 +4603,7 @@ async function bootHostKernel(): Promise<Context> {
     'shell.toggleOverlay',
     (
       view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
-      targetOrContext?: string | AgentOverlayContext,
+      targetOrContext?: string | OverlayViewContext,
       opts?: { focus?: boolean; restoreFocus?: boolean }
     ) => {
       const wm = ctx.get('wm')
@@ -4527,7 +4657,7 @@ async function bootHostKernel(): Promise<Context> {
   gateway.expose('shell.getOverlayState', () => ({
     view: activeOverlayView,
     context: activeOverlayContext,
-    targetPluginId: activeOverlayContext?.targetPluginId,
+    targetPluginId: getOverlayTargetPluginId(activeOverlayContext),
     displayId: activeOverlayDisplayId,
   }))
   gateway.expose('shell.getExternalEdgeDrawers', (displayId?: string) =>
@@ -5344,6 +5474,42 @@ app.whenReady().then(async () => {
     explorerPreviewRegistry.handleRequest(request, (url, init) => net.fetch(url, init))
   )
 
+  const permissionEnv = createShellPermissionEnv()
+  session.defaultSession.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin, details) =>
+      evaluatePermissionCheck(
+        {
+          webContentsId: webContents && !webContents.isDestroyed() ? webContents.id : null,
+          webContentsUrl: webContents && !webContents.isDestroyed() ? webContents.getURL() : undefined,
+          permission,
+          requestingOrigin,
+          details,
+        },
+        permissionEnv
+      )
+  )
+  session.defaultSession.setPermissionRequestHandler(
+    (webContents, permission, callback, details) => {
+      const mediaDetails = details as {
+        isMainFrame: boolean
+        requestingUrl?: string
+        securityOrigin?: string
+        mediaTypes?: Array<'video' | 'audio'>
+      }
+      callback(
+        evaluatePermissionRequest(
+          {
+            webContentsId: webContents && !webContents.isDestroyed() ? webContents.id : null,
+            webContentsUrl: webContents && !webContents.isDestroyed() ? webContents.getURL() : undefined,
+            permission,
+            details: mediaDetails,
+          },
+          permissionEnv
+        )
+      )
+    }
+  )
+
   if (
     process.platform === 'win32' &&
     !isSmokeTest &&
@@ -5384,6 +5550,7 @@ app.whenReady().then(async () => {
   if (typeof powerMonitor?.on === 'function' && !isSmokeTest) {
     const enterSuspendedOrLocked = (isSuspend: boolean) => {
       sessionLockedOrSuspended = true
+      hostCtx?.get('voice')?.forceCancelAll()
       if (displayReconcileTimer) {
         clearTimeout(displayReconcileTimer)
         displayReconcileTimer = null

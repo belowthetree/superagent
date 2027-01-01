@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import type {
   DisplayMetrics,
+  LauncherOverlayContext,
   LayoutMode,
   OsAppInfo,
   OsFileInfo,
@@ -42,6 +43,16 @@ import {
 } from './providers'
 import { motionClass } from '../motion'
 import { useI18n } from '../i18n'
+import { VoiceWaveButton } from '../plugin-voice/VoiceWaveButton'
+import {
+  resolveLauncherContextUpdate,
+  resolveLauncherEscapeAction,
+  resolveVoiceButtonClickAction,
+  shouldAutoListenOnLauncherOpen,
+  shouldCancelAutoListenOnKeyDown,
+  useVoiceCapture,
+  type VoiceRpcLike,
+} from '../plugin-voice/useVoiceCapture'
 
 export interface LauncherPluginProps {
   apps: OsAppInfo[]
@@ -53,6 +64,11 @@ export interface LauncherPluginProps {
   chatProvider?: SpotlightChatProvider
   /** 播放退出动画；调用方会保持启动器渲染直至动画结束。 */
   exiting?: boolean
+  initialContext?: LauncherOverlayContext | null
+  voiceRpc?: VoiceRpcLike
+  displayId?: string
+  onOpenVoiceSettings?: () => void
+  onOpenMicPrivacy?: () => void
   onClose: () => void
   onLaunchApp: (target: string) => void
   onFocusWindow: (hwnd: string) => void
@@ -127,6 +143,11 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   extraProviders,
   chatProvider,
   exiting = false,
+  initialContext,
+  voiceRpc,
+  displayId,
+  onOpenVoiceSettings,
+  onOpenMicPrivacy,
   onClose,
   onLaunchApp,
   onFocusWindow,
@@ -166,6 +187,25 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const fileReqIdRef = useRef(0)
   const requestedIconsRef = useRef<Set<string>>(new Set())
+  const lastContextNonceRef = useRef<number | null>(null)
+  const prevExitingRef = useRef<boolean>(exiting)
+  const skipAutoListenRef = useRef<boolean>(Boolean(initialContext?.skipAutoListen))
+  const autoListenFiredRef = useRef<boolean>(Boolean(initialContext?.skipAutoListen || initialContext?.initialQuery?.trim()))
+
+  const voice = useVoiceCapture({
+    rpc: voiceRpc,
+    source: 'launcher-manual',
+    ownerWindowRole: 'overlay',
+    ownerDisplayId: displayId,
+    autoDeliver: false,
+    onTranscript: (text) => {
+      setMode('search')
+      setQuery(text)
+      focusInput()
+    },
+  })
+  const voiceRef = useRef(voice)
+  voiceRef.current = voice
 
   const providers = useMemo(() => {
     const defaults = createDefaultSpotlightProviders(locale)
@@ -176,6 +216,68 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     inputRef.current?.focus()
     requestAnimationFrame(() => inputRef.current?.focus())
   }
+
+  useEffect(() => {
+    const reopenedFromExiting = prevExitingRef.current && !exiting
+    prevExitingRef.current = exiting
+    if (exiting) return
+    const res = resolveLauncherContextUpdate(lastContextNonceRef.current, initialContext, {
+      reopenedFromExiting,
+    })
+    if (!res.handled) {
+      if (initialContext?.skipAutoListen) {
+        skipAutoListenRef.current = true
+      }
+      return
+    }
+    lastContextNonceRef.current = res.nextNonce
+    skipAutoListenRef.current = res.skipAutoListen
+    autoListenFiredRef.current = res.skipAutoListen || Boolean(res.query?.trim())
+    if (res.resetModeToSearch) {
+      setMode('search')
+      setActiveIndex(0)
+    }
+    if (res.query !== undefined) {
+      setQuery(res.query)
+    }
+    if (res.skipAutoListen || res.query?.trim()) {
+      voiceRef.current.cancel({ silent: true })
+    }
+    focusInput()
+  }, [initialContext, exiting])
+
+  useEffect(() => {
+    if (exiting) {
+      voiceRef.current.cancel({ silent: true })
+    }
+  }, [exiting])
+
+  useEffect(() => {
+    if (!voiceRpc || autoListenFiredRef.current) return
+    if (
+      shouldAutoListenOnLauncherOpen({
+        enabled: voice.enabled,
+        autoListenOnLauncherOpen: voice.state.config.autoListenOnLauncherOpen,
+        credentialsReady: voice.credentialsReady,
+        mode,
+        exiting,
+        skipAutoListen: skipAutoListenRef.current,
+        query,
+      })
+    ) {
+      autoListenFiredRef.current = true
+      void voice.start('launcher-auto')
+    }
+  }, [
+    voiceRpc,
+    voice.enabled,
+    voice.state.config.autoListenOnLauncherOpen,
+    voice.credentialsReady,
+    mode,
+    exiting,
+    query,
+    voice.start,
+  ])
 
   useEffect(() => {
     if (exiting) return
@@ -375,8 +477,18 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault()
-      if (mode === 'chat') {
+      const action = resolveLauncherEscapeAction({
+        isVoiceActive: voice.isActive,
+        triggerSource: voice.triggerSource,
+        mode,
+      })
+      if (action === 'return-to-search') {
         returnToSearch()
+      } else if (action === 'cancel-only') {
+        voice.cancel({ silent: true })
+      } else if (action === 'cancel-and-close') {
+        voice.cancel({ silent: true })
+        onClose()
       } else {
         onClose()
       }
@@ -525,7 +637,36 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                 ref={inputRef}
                 autoFocus
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (shouldCancelAutoListenOnKeyDown(e)) {
+                    autoListenFiredRef.current = true
+                    if (voice.isActive) {
+                      voice.cancel({ silent: true })
+                    }
+                  }
+                }}
+                onCompositionStart={() => {
+                  autoListenFiredRef.current = true
+                  if (voice.isActive) {
+                    voice.cancel({ silent: true })
+                  }
+                }}
+                onPaste={() => {
+                  autoListenFiredRef.current = true
+                  if (voice.isActive) {
+                    voice.cancel({ silent: true })
+                  }
+                }}
+                onChange={(e) => {
+                  const nextVal = e.target.value
+                  setQuery(nextVal)
+                  if (nextVal.length > 0) {
+                    autoListenFiredRef.current = true
+                    if (voice.isActive) {
+                      voice.cancel({ silent: true })
+                    }
+                  }
+                }}
                 placeholder={l(
                   '搜索应用、窗口、文件、计算或指令...',
                   'Search apps, windows, files, math, or commands...'
@@ -533,6 +674,40 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                 className="flex-1 bg-transparent outline-none text-[17px] placeholder:text-[var(--desk-text-secondary)]"
                 style={{ color: 'var(--desk-text-primary)' }}
               />
+              {voiceRpc && voice.enabled && (
+                <VoiceWaveButton
+                  variant="launcher"
+                  phase={voice.visualPhase}
+                  levelRef={voice.levelRef}
+                  elapsedSeconds={voice.elapsedSeconds}
+                  errorMessage={voice.errorMessage}
+                  onClick={() => {
+                    const action = resolveVoiceButtonClickAction(voice.visualPhase, voice.errorCode)
+                    if (action === 'voice-settings') {
+                      onOpenVoiceSettings?.()
+                      return
+                    }
+                    if (action === 'mic-privacy') {
+                      if (onOpenMicPrivacy) {
+                        onOpenMicPrivacy()
+                      } else {
+                        onOpenVoiceSettings?.()
+                      }
+                      return
+                    }
+                    autoListenFiredRef.current = true
+                    voice.toggle('launcher-manual')
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    if (voice.isActive) {
+                      voice.cancel({ silent: true })
+                    } else if (onOpenVoiceSettings) {
+                      onOpenVoiceSettings()
+                    }
+                  }}
+                />
+              )}
               <button
                 onClick={enterAgentChat}
                 className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable shrink-0"

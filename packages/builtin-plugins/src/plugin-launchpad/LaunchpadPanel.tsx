@@ -16,7 +16,7 @@ import {
 } from '@superagent/shared'
 import { motionClass } from '../motion'
 import { useI18n } from '../i18n'
-import { DeckDockBar } from '../plugin-deck-hud/DeckHudOverlay'
+import { DeckDockBar, type VoiceDockControlProps } from '../plugin-deck-hud/DeckHudOverlay'
 import {
   LAUNCHPAD_APPS_PER_PAGE,
   getLaunchpadPageItemCount,
@@ -48,6 +48,8 @@ export interface LaunchpadPanelProps {
   showExplorerButton?: boolean
   explorerOpen?: boolean
   onToggleTrayOverflow?: () => void
+  voice?: VoiceDockControlProps
+  voiceQuery?: { text: string; nonce: number } | null
 }
 
 const ICON_CHUNK_SIZE = 7
@@ -75,6 +77,8 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
   showExplorerButton = false,
   explorerOpen = false,
   onToggleTrayOverflow,
+  voice,
+  voiceQuery,
 }) => {
   const { l, locale } = useI18n()
   const [query, setQuery] = useState('')
@@ -90,6 +94,15 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
   const mountedRef = useRef(true)
   const lastWheelAtRef = useRef(0)
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
+  const lastVoiceNonceRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    if (!voiceQuery || voiceQuery.nonce === lastVoiceNonceRef.current) return
+    lastVoiceNonceRef.current = voiceQuery.nonce
+    setQuery(voiceQuery.text)
+    setPage(0)
+    setSelectedIndex(0)
+  }, [voiceQuery])
 
   resolveIconsRef.current = onResolveAppIcons
   resolvedIconsRef.current = resolvedIcons
@@ -252,6 +265,10 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
       if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
+        if (voice?.isActive && voice.onCancel) {
+          voice.onCancel()
+          return
+        }
         onClose()
         return
       }
@@ -303,7 +320,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     }
     window.addEventListener('keydown', onWindowKeyDown)
     return () => window.removeEventListener('keydown', onWindowKeyDown)
-  }, [exiting, filteredApps.length, pageApps, pageCount, safePage, safeSelectedIndex, onClose, onLaunchApp])
+  }, [exiting, filteredApps.length, pageApps, pageCount, safePage, safeSelectedIndex, onClose, onLaunchApp, voice])
 
   const handleWheel = (e: React.WheelEvent) => {
     if (pageCount <= 1) return
@@ -562,6 +579,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
           showExplorerButton={showExplorerButton}
           explorerOpen={explorerOpen}
           onToggleTrayOverflow={onToggleTrayOverflow}
+          voice={voice}
         />
       </div>
     </div>

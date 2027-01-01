@@ -17,6 +17,7 @@ import type {
   AgentMessageProvenance,
   AgentOverlayContext,
   AgentPaneEvent,
+  OverlayViewContext,
   AgentQuestionRequest,
   AgentQuestionResponse,
   AgentQueuedPromptItem,
@@ -722,9 +723,14 @@ export interface HostRuntimeDeps {
     height: number
   } | null>
   getAllWindows?: () => Electron.BrowserWindow[]
+  secretCipher?: SecretCipher
+  openExternal?: (url: string) => Promise<boolean>
+  registerVoiceEscapeShortcut?: (onEscape: () => void) => boolean
+  unregisterVoiceEscapeShortcut?: () => void
+  canDeliverToActiveAgentComposer?: () => boolean
   toggleOverlayView?: (
     view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null,
-    targetOrContext?: string | AgentOverlayContext,
+    targetOrContext?: string | OverlayViewContext,
     opts?: { focus?: boolean; restoreFocus?: boolean }
   ) => void
   clearOverlayReturnTarget?: () => void
@@ -1086,6 +1092,48 @@ export interface NativeSystemServiceContract {
   dispose(): void
 }
 
+export interface SecretCipher {
+  isAvailable(): boolean
+  encrypt(plaintext: string): Buffer
+  decrypt(ciphertext: Buffer): string
+}
+
+export interface SecretStoreServiceContract {
+  isAvailable(): boolean
+  has(key: string): Promise<boolean>
+  get(key: string): Promise<string | null>
+  set(key: string, plaintext: string): Promise<void>
+  delete(key: string): Promise<boolean>
+  listKeys(): Promise<string[]>
+}
+
+export interface VoiceServiceContract {
+  getState(): Promise<import('@superagent/shared').VoiceStateSnapshot>
+  getConfig(): Promise<import('@superagent/shared').VoiceConfig>
+  updateConfig(
+    patch: import('@superagent/shared').VoiceConfigPatch
+  ): Promise<import('@superagent/shared').VoiceConfig>
+  setApiKey(apiKey: string): Promise<import('@superagent/shared').VoiceStateSnapshot>
+  clearApiKey(): Promise<import('@superagent/shared').VoiceStateSnapshot>
+  beginSession(
+    req: import('@superagent/shared').VoiceBeginSessionRequest
+  ): Promise<import('@superagent/shared').VoiceBeginSessionResult>
+  reportSessionState(report: import('@superagent/shared').VoiceSessionReport): boolean
+  transcribe(
+    req: import('@superagent/shared').VoiceTranscribeRequest
+  ): Promise<import('@superagent/shared').VoiceTranscribeResult>
+  cancelSession(sessionId: string): boolean
+  deliverTranscript(
+    req: import('@superagent/shared').VoiceDeliverRequest
+  ): Promise<import('@superagent/shared').VoiceDeliverResult>
+  accountStartSignIn?(): Promise<import('@superagent/shared').DeepSeekAccountState>
+  accountCancelSignIn?(attemptId: string): Promise<import('@superagent/shared').DeepSeekAccountState>
+  accountSignOut?(): Promise<import('@superagent/shared').DeepSeekAccountState>
+  accountRefreshProfile?(): Promise<import('@superagent/shared').DeepSeekAccountState>
+  forceCancelAll(): void
+  dispose(): void
+}
+
 export const HOST_RUNTIME_DEPS_SERVICE = 'hostDeps'
 
 declare module '@deepseek-ai/cordis' {
@@ -1093,6 +1141,7 @@ declare module '@deepseek-ai/cordis' {
     hostDeps: HostRuntimeDeps
     gateway: IpcGatewayService
     configPatch: ConfigPatchService
+    secrets: SecretStoreServiceContract
     protocol: PluginProtocolService
     jitCompiler: JitCompilerService
     sandboxHost: SandboxHostService
@@ -1105,6 +1154,7 @@ declare module '@deepseek-ai/cordis' {
     agent: AgentServiceContract
     agentRouter: AgentRouterServiceContract
     remoteBridge: RemoteBridgeServiceContract
+    voice: VoiceServiceContract
     wm: WindowManagerServiceContract
     switcher: WindowSwitcherServiceContract
     explorer: FileExplorerServiceContract
@@ -1133,6 +1183,13 @@ declare module '@deepseek-ai/cordis' {
     'notifications:state': (state: NotificationCenterState) => void
     'remoteBridge:status': (status: RemoteBridgeStatus) => void
     'remoteBridge:devices-updated': (devices: RemoteDeviceSummary[]) => void
+    'voice:state-changed': (state: import('@superagent/shared').VoiceStateSnapshot) => void
+    'voice:account-updated': (state: import('@superagent/shared').DeepSeekAccountState) => void
+    'voice:session-updated': (state: import('@superagent/shared').VoiceSessionSnapshot | null) => void
+    'voice:command': (event: import('@superagent/shared').VoiceCommandEvent) => void
+    'voice:transcript-delivered': (
+      event: import('@superagent/shared').VoiceTranscriptDeliveredEvent
+    ) => void
   }
 }
 

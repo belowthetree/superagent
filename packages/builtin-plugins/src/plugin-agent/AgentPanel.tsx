@@ -97,9 +97,19 @@ import {
   type RouterSkillMeta,
   type SessionUsageSummary,
   type ToolRiskLevel,
+  type VoiceTranscriptDeliveredEvent,
 } from '@superagent/shared'
 import { motionClass } from '../motion'
 import { useI18n } from '../i18n'
+import {
+  insertVoiceTranscriptAtSelection,
+  resolveAgentPanelEscapeAction,
+  resolveDeliveredAgentTranscriptAction,
+  resolveVoiceButtonClickAction,
+  useVoiceCapture,
+  type VoiceComposerDraftSnapshot,
+} from '../plugin-voice/useVoiceCapture'
+import { VoiceWaveButton } from '../plugin-voice/VoiceWaveButton'
 import { ComposerModelPicker, type ComposerTarget } from './ComposerModelPicker'
 import { WorkspaceSidebar } from './WorkspaceSidebar'
 import { SessionAgentTabBar } from './SessionAgentTabBar'
@@ -787,6 +797,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   activePropRef.current = active
   const pendingUserMessageRef = useRef<PendingUserMessage | null>(pendingUserMessage)
   const inputRef = useRef(input)
+  const draftVersionRef = useRef(0)
+  const exitingRef = useRef(exiting)
+  exitingRef.current = exiting
+  const isCurrentSessionReadOnlyRef = useRef(false)
+  const voiceDraftSnapshotRef = useRef<VoiceComposerDraftSnapshot | null>(null)
+  const lastDeliveredVoiceSessionIdRef = useRef<string | null>(null)
+  const setDraftInput = useCallback((next: React.SetStateAction<string>) => {
+    draftVersionRef.current += 1
+    setInput(next)
+  }, [])
   const pendingImagesRef = useRef<ComposerPendingImage[]>(pendingImages)
   const loadSessionSeqRef = useRef(0)
   const runStartSeqRef = useRef(0)
@@ -857,6 +877,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     variant: isHome ? 'home' : 'modal',
     containerWidth: paneBodyWidth,
   })
+  const paneStateRef = useRef(paneState)
+  paneStateRef.current = paneState
 
   const setSessionPagination = useCallback(
     (sessionId: string, pagination: AgentSessionViewPagination | undefined) => {
@@ -1183,7 +1205,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     draftImagesBySessionRef.current.set(prevKey, pendingImagesRef.current)
     const restored = draftTextBySessionRef.current.get(nextKey) ?? ''
     const restoredImgs = draftImagesBySessionRef.current.get(nextKey) ?? []
-    setInput(restored)
+    setDraftInput(restored)
     setPendingImages(restoredImgs)
     pendingImagesRef.current = restoredImgs
     setCursorPos(restored.length)
@@ -2247,7 +2269,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
       const clientCmd = !hasImages ? resolveDirectClientSlashCommand(clean) : null
       if (clientCmd) {
-        setInput('')
+        setDraftInput('')
         setCursorPos(0)
         const name = clientCmd.command.name
         if (name === 'new' || name === 'clear') {
@@ -2540,7 +2562,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
 
       const prevSessionKey = activeSessionIdRef.current ?? DRAFT_NEW_KEY
-      setInput('')
+      setDraftInput('')
       setCursorPos(0)
       draftTextBySessionRef.current.delete(prevSessionKey)
       if (opts?.attachments === undefined && attachedImages.length > 0) {
@@ -2717,7 +2739,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           pendingUserMessageRef.current = null
           setPendingUserMessage(null)
         }
-        setInput((cur) => {
+        setDraftInput((cur) => {
           if (cur.trim().length > 0) return cur
           return clean
         })
@@ -2770,7 +2792,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return
     }
     if (initialContext.action === 'modify' && initialContext.targetPluginId) {
-      setInput(
+      setDraftInput(
         l('请使用 widget.modify 修改挂件 {id}：', 'Use widget.modify to modify widget {id}: ', {
           id: initialContext.targetPluginId,
         })
@@ -2782,7 +2804,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (initialContext.autoSend) {
         void sendPrompt(initialContext.initialPrompt)
       } else {
-        setInput(initialContext.initialPrompt)
+        setDraftInput(initialContext.initialPrompt)
         requestAnimationFrame(() => textareaRef.current?.focus())
       }
     }
@@ -2842,57 +2864,192 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return () => document.removeEventListener('mousedown', onMouseDown)
   }, [policyPopoverOpen])
 
+  const applyVoiceTranscriptInsert = useCallback(
+    (result: ReturnType<typeof insertVoiceTranscriptAtSelection>) => {
+      if (!result.applied) return
+      const ps = paneStateRef.current
+      if (ps.panes.length > 0 && ps.layoutMode === 'segmented' && ps.segmentedTab === 'pane') {
+        ps.setSegmentedTab('chat')
+      }
+      inputRef.current = result.nextText
+      setDraftInput(result.nextText)
+      setCursorPos(result.nextCursor)
+      setSlashDismissed(false)
+      setFileMentionDismissed(false)
+      requestAnimationFrame(() => {
+        const el = textareaRef.current
+        if (!el) return
+        el.focus()
+        try {
+          el.setSelectionRange(result.nextCursor, result.nextCursor)
+        } catch {
+          // 忽略失焦/卸载异常
+        }
+      })
+    },
+    [setDraftInput]
+  )
+
+  const handleVoiceTranscript = useCallback(
+    (text: string) => {
+      const snapshot = voiceDraftSnapshotRef.current
+      voiceDraftSnapshotRef.current = null
+      if (isCurrentSessionReadOnlyRef.current) return
+      const result = insertVoiceTranscriptAtSelection({
+        currentText: inputRef.current,
+        currentSessionKey: activeSessionIdRef.current ?? DRAFT_NEW_KEY,
+        currentDraftVersion: draftVersionRef.current,
+        snapshot,
+        transcript: text,
+      })
+      applyVoiceTranscriptInsert(result)
+    },
+    [applyVoiceTranscriptInsert]
+  )
+
+  const agentVoice = useVoiceCapture({
+    rpc,
+    source: 'agent-composer',
+    ownerWindowRole: isHome ? 'agent-home' : 'overlay',
+    ownerDisplayId: activeDisplayId,
+    autoDeliver: false,
+    onTranscript: handleVoiceTranscript,
+  })
+  const agentVoiceRef = useRef(agentVoice)
+  agentVoiceRef.current = agentVoice
+
+  useEffect(() => {
+    return rpc.on<VoiceTranscriptDeliveredEvent>('voice:transcript-delivered', (ev) => {
+      if (!ev || typeof ev.text !== 'string') return
+      if (ev.sessionId && lastDeliveredVoiceSessionIdRef.current === ev.sessionId) return
+      const action = resolveDeliveredAgentTranscriptAction({
+        target: ev.target,
+        active: activePropRef.current,
+        exiting: exitingRef.current,
+        readOnly: isCurrentSessionReadOnlyRef.current,
+        documentHidden: typeof document !== 'undefined' ? document.hidden : true,
+        documentHasFocus: typeof document !== 'undefined' ? document.hasFocus() : false,
+      })
+      if (action === 'ignore') return
+      if (ev.sessionId) {
+        lastDeliveredVoiceSessionIdRef.current = ev.sessionId
+      }
+      if (action === 'fallback-launcher') {
+        const trimmed = ev.text.trim()
+        if (trimmed) {
+          void rpc
+            .invoke('shell.toggleOverlay', 'launcher', {
+              initialQuery: trimmed,
+              skipAutoListen: true,
+              nonce: Date.now(),
+            })
+            .catch(() => undefined)
+        }
+        return
+      }
+      const el = textareaRef.current
+      const isTextareaFocused =
+        Boolean(el) && typeof document !== 'undefined' && document.activeElement === el
+      const snapshot: VoiceComposerDraftSnapshot | null = isTextareaFocused && el
+        ? {
+            sessionKey: activeSessionIdRef.current ?? DRAFT_NEW_KEY,
+            draftVersion: draftVersionRef.current,
+            selectionStart: el.selectionStart ?? inputRef.current.length,
+            selectionEnd: el.selectionEnd ?? inputRef.current.length,
+          }
+        : null
+      const result = insertVoiceTranscriptAtSelection({
+        currentText: inputRef.current,
+        currentSessionKey: activeSessionIdRef.current ?? DRAFT_NEW_KEY,
+        currentDraftVersion: draftVersionRef.current,
+        snapshot,
+        transcript: ev.text,
+      })
+      applyVoiceTranscriptInsert(result)
+    })
+  }, [rpc, applyVoiceTranscriptInsert])
+
+  useEffect(() => {
+    if (!agentVoice.isActive || !active || exiting) return
+    const onCaptureEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      e.preventDefault()
+      e.stopPropagation()
+      voiceDraftSnapshotRef.current = null
+      agentVoiceRef.current.cancel({ silent: true })
+    }
+    window.addEventListener('keydown', onCaptureEscape, true)
+    return () => window.removeEventListener('keydown', onCaptureEscape, true)
+  }, [agentVoice.isActive, active, exiting])
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return
-      if (lightboxImage) {
-        e.preventDefault()
-        setLightboxImage(null)
-        return
-      }
-      if (memoryModalOpen) {
-        e.preventDefault()
-        closeMemoryModal()
-        return
-      }
-      if (reasoningPopoverOpen) {
-        e.preventDefault()
-        setReasoningPopoverOpen(false)
-        return
-      }
-      if (policyPopoverOpen) {
-        e.preventDefault()
-        setPolicyPopoverOpen(false)
-        return
-      }
-      if (slashMenuOpenRef.current) {
-        e.preventDefault()
-        setSlashDismissed(true)
-        return
-      }
-      if (fileMentionMenuOpenRef.current) {
-        e.preventDefault()
-        setFileMentionDismissed(true)
-        return
-      }
       const paneEscAction = resolvePaneEscapeAction({
         hasPanes: paneState.panes.length > 0,
         maximized: paneState.maximized,
         layoutMode: paneState.layoutMode,
         expanded: paneState.expanded,
       })
-      if (paneEscAction === 'unmaximize') {
+      const action = resolveAgentPanelEscapeAction({
+        voiceActive: agentVoiceRef.current.isActive,
+        lightboxImage: Boolean(lightboxImage),
+        memoryModalOpen,
+        reasoningPopoverOpen,
+        policyPopoverOpen,
+        slashMenuOpen: slashMenuOpenRef.current,
+        fileMentionMenuOpen: fileMentionMenuOpenRef.current,
+        paneEscAction,
+        modelPickerOpen,
+        isHome,
+      })
+      if (action === 'cancel-voice') {
+        e.preventDefault()
+        voiceDraftSnapshotRef.current = null
+        agentVoiceRef.current.cancel({ silent: true })
+        return
+      }
+      if (action === 'close-lightbox') {
+        e.preventDefault()
+        setLightboxImage(null)
+        return
+      }
+      if (action === 'close-memory') {
+        e.preventDefault()
+        closeMemoryModal()
+        return
+      }
+      if (action === 'close-reasoning') {
+        e.preventDefault()
+        setReasoningPopoverOpen(false)
+        return
+      }
+      if (action === 'close-policy') {
+        e.preventDefault()
+        setPolicyPopoverOpen(false)
+        return
+      }
+      if (action === 'dismiss-slash') {
+        e.preventDefault()
+        setSlashDismissed(true)
+        return
+      }
+      if (action === 'dismiss-file-mention') {
+        e.preventDefault()
+        setFileMentionDismissed(true)
+        return
+      }
+      if (action === 'unmaximize-pane') {
         e.preventDefault()
         paneState.setMaximized(false)
         return
       }
-      if (paneEscAction === 'close-drawer') {
+      if (action === 'close-pane-drawer') {
         e.preventDefault()
         paneState.setExpanded(false, true)
         return
       }
-      if (modelPickerOpen) return
-      if (isHome) return
+      if (action === 'defer-model-picker' || action === 'none') return
       e.preventDefault()
       onClose()
     }
@@ -3325,6 +3482,66 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [slashQuery, availableSlashCommands]
   )
   const isCurrentSessionReadOnly = Boolean(activeSession?.archived || activeSession?.tabArchived)
+  isCurrentSessionReadOnlyRef.current = isCurrentSessionReadOnly
+
+  const currentVoiceSessionKey = activeSessionId ?? DRAFT_NEW_KEY
+  const prevVoiceSessionKeyRef = useRef<string>(currentVoiceSessionKey)
+  useEffect(() => {
+    if (prevVoiceSessionKeyRef.current !== currentVoiceSessionKey) {
+      prevVoiceSessionKeyRef.current = currentVoiceSessionKey
+      if (agentVoiceRef.current.isActive) {
+        voiceDraftSnapshotRef.current = null
+        agentVoiceRef.current.cancel({ silent: true })
+      }
+    }
+  }, [currentVoiceSessionKey])
+
+  useEffect(() => {
+    if ((exiting || !active || isCurrentSessionReadOnly) && agentVoiceRef.current.isActive) {
+      voiceDraftSnapshotRef.current = null
+      agentVoiceRef.current.cancel({ silent: true })
+    }
+  }, [exiting, active, isCurrentSessionReadOnly])
+
+  const handleVoiceButtonClick = useCallback(() => {
+    if (isCurrentSessionReadOnlyRef.current) return
+    const voice = agentVoiceRef.current
+    const action = resolveVoiceButtonClickAction(voice.visualPhase, voice.errorCode)
+    if (action === 'voice-settings') {
+      openAgentSettings('voice')
+      return
+    }
+    if (action === 'mic-privacy') {
+      void rpc
+        .invoke('os.openExternal', 'ms-settings:privacy-microphone')
+        .catch(() => openAgentSettings('voice'))
+      return
+    }
+    if (!voice.isActive) {
+      const el = textareaRef.current
+      voiceDraftSnapshotRef.current = {
+        sessionKey: activeSessionIdRef.current ?? DRAFT_NEW_KEY,
+        draftVersion: draftVersionRef.current,
+        selectionStart: el?.selectionStart ?? inputRef.current.length,
+        selectionEnd: el?.selectionEnd ?? inputRef.current.length,
+      }
+    }
+    voice.toggle('agent-composer')
+  }, [openAgentSettings, rpc])
+
+  const handleVoiceButtonContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.preventDefault()
+      const voice = agentVoiceRef.current
+      if (voice.isActive) {
+        voiceDraftSnapshotRef.current = null
+        voice.cancel({ silent: true })
+      } else {
+        openAgentSettings('voice')
+      }
+    },
+    [openAgentSettings]
+  )
 
   const fileMentionMenuOpen = Boolean(
     activeFileMention && !fileMentionDismissed && !isCurrentSessionReadOnly
@@ -3426,7 +3643,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       const liveMention = findActiveFileMention(liveText, liveCursor) ?? activeFileMention
       if (!liveMention) return
       const next = applyFileMentionSelection(liveText, liveMention, entry.path)
-      setInput(next.text)
+      setDraftInput(next.text)
       setCursorPos(next.cursorPos)
       setFileMentionDismissed(false)
       requestAnimationFrame(() => {
@@ -3456,7 +3673,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const liveCursor = textareaRef.current?.selectionStart ?? cursorPos
     const liveMention = findActiveFileMention(liveText, liveCursor)
     const next = insertMultipleFileMentions(liveText, liveMention, liveCursor, mentionPaths)
-    setInput(next.text)
+    setDraftInput(next.text)
     setCursorPos(next.cursorPos)
     setFileMentionDismissed(false)
     requestAnimationFrame(() => {
@@ -3476,7 +3693,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const liveText = inputRef.current
     const liveCursor = textareaRef.current?.selectionStart ?? cursorPos
     const next = insertAtTrigger(liveText, liveCursor)
-    setInput(next.text)
+    setDraftInput(next.text)
     setCursorPos(next.cursorPos)
     setSlashDismissed(true)
     setFileMentionDismissed(false)
@@ -3496,7 +3713,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const liveText = inputRef.current
     const nextText = removeFileMentionToken(liveText, token)
     const nextCursor = Math.min(token.start, nextText.length)
-    setInput(nextText)
+    setDraftInput(nextText)
     setCursorPos(nextCursor)
     requestAnimationFrame(() => {
       const el = textareaRef.current
@@ -3518,7 +3735,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         return
       }
       const next = applySlashCommandSelection(input, slashQuery, cmd)
-      setInput(next)
+      setDraftInput(next)
       setCursorPos(next.length)
       setSlashDismissed(false)
       requestAnimationFrame(() => {
@@ -4408,7 +4625,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         )
         .catch(() => null)
       if (!removed) return
-      setInput(removed.prompt)
+      setDraftInput(removed.prompt)
       setCursorPos(removed.prompt.length)
       if (removed.attachments && removed.attachments.length > 0) {
         const restored: ComposerPendingImage[] = []
@@ -5519,7 +5736,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 ref={textareaRef}
                 value={input}
                 onChange={(e) => {
-                  setInput(e.target.value)
+                  setDraftInput(e.target.value)
                   setCursorPos(e.target.selectionStart ?? e.target.value.length)
                   setSlashDismissed(false)
                   setFileMentionDismissed(false)
@@ -5687,7 +5904,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       .find((m) => m.role === 'user' && m.content.trim())
                     if (lastUser) {
                       e.preventDefault()
-                      setInput(lastUser.content)
+                      setDraftInput(lastUser.content)
                       setCursorPos(lastUser.content.length)
                       return
                     }
@@ -6236,6 +6453,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   >
                     <AtSign size={16} className="w-4 h-4" />
                   </button>
+                  {agentVoice.enabled && (
+                    <VoiceWaveButton
+                      variant="launcher"
+                      phase={agentVoice.visualPhase}
+                      levelRef={agentVoice.levelRef}
+                      elapsedSeconds={agentVoice.elapsedSeconds}
+                      errorMessage={agentVoice.errorMessage}
+                      disabled={isCurrentSessionReadOnly}
+                      onClick={handleVoiceButtonClick}
+                      onContextMenu={handleVoiceButtonContextMenu}
+                    />
+                  )}
                   <ContextWindowMeter
                     usage={sessionUsage}
                     remainingQuota={

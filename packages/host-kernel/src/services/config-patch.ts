@@ -10,6 +10,7 @@ import {
   DEFAULT_NATIVE_SYSTEM_CONFIG,
   DEFAULT_REMOTE_BRIDGE_CONFIG,
   DEFAULT_SCENE_GRAPH,
+  DEFAULT_VOICE_CONFIG,
   DEFAULT_WORKSPACE_DIR_NAME,
   SCENE_VERSION,
   SceneGraphSchema,
@@ -18,6 +19,7 @@ import {
   normalizeDeckConfig,
   normalizeNativeSystemConfig,
   normalizeTrayBackendMode,
+  normalizeVoiceConfig,
   normalizeWindowRules,
   type AgentConfig,
   type DeskBundleConfig,
@@ -44,6 +46,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
   trayBackend: 'proxy',
   osdTakeover: false,
   nativeSystem: { ...DEFAULT_NATIVE_SYSTEM_CONFIG },
+  voice: { ...DEFAULT_VOICE_CONFIG },
   plugins: {
     'plugin-wallpaper': { enabled: true, config: { style: 'flat', showGridLines: false } },
     'plugin-statusbar': { enabled: true },
@@ -55,6 +58,7 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
     'plugin-llm-router': { enabled: true },
     'plugin-agent': { enabled: true },
     'plugin-file-explorer': { enabled: true },
+    'plugin-voice': { enabled: true },
     'builtin.clock-note': { enabled: true },
     'builtin.tier2-monitor': { enabled: false },
   },
@@ -445,6 +449,10 @@ export class ConfigPatchService extends Service {
         ...(patch.appearance ?? {}),
       }),
       agent,
+      voice: normalizeVoiceConfig({
+        ...(bundle.voice ?? {}),
+        ...(patch.voice ?? {}),
+      }),
       remoteBridge,
       plugins: pluginsMerged,
     }

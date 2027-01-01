@@ -56,6 +56,7 @@ export const FORBIDDEN_RPC_PREFIXES = [
   'gateway.',
   'bus.',
   'desktop.',
+  'voice.',
 ] as const
 
 export const FORBIDDEN_RPC_EXACT: ReadonlySet<string> = new Set([

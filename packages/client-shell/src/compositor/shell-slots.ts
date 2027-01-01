@@ -15,6 +15,7 @@ export type ShellSlotId =
   | 'snap-preview'
   | 'agent'
   | 'file-explorer'
+  | 'voice'
 
 export const SHELL_SLOT_PLUGIN_IDS: Record<ShellSlotId, string> = {
   wallpaper: 'plugin-wallpaper',
@@ -25,6 +26,7 @@ export const SHELL_SLOT_PLUGIN_IDS: Record<ShellSlotId, string> = {
   'snap-preview': 'plugin-snap-preview',
   agent: 'plugin-agent',
   'file-explorer': 'plugin-file-explorer',
+  voice: 'plugin-voice',
 }
 
 export interface ResolvedShellSlot {

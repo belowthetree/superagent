@@ -10,6 +10,10 @@ import {
 } from '@superagent/builtin-plugins/client/core'
 import type { PluginDetailSlotRequest } from '@superagent/builtin-plugins/client/agent-home'
 import {
+  resolveVoiceButtonClickAction,
+  useVoiceCapture,
+} from '@superagent/builtin-plugins/client/voice'
+import {
   detectRuntimeSystemLocale,
   filterNodesForDisplay,
   formatDisplayBadge,
@@ -29,11 +33,13 @@ import type {
   ExplorerVisibilityEvent,
   ExternalEdgeDrawerIndicator,
   FocusBorderState,
+  LauncherOverlayContext,
   LlmProviderConfig,
   NotificationCenterState,
   OsAppInfo,
   OsFileInfo,
   OsWindowInfo,
+  OverlayViewContext,
   PermissionDecision,
   PermissionPromptRequest,
   PluginRuntimeState,
@@ -333,6 +339,14 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [activeDockDisplayId, setActiveDockDisplayId] = useState<string | null | undefined>(
     undefined
   )
+  const dockVoiceEnabled = slots.isEnabled('voice')
+  const dockVoice = useVoiceCapture({
+    rpc: dockVoiceEnabled ? rpc : undefined,
+    source: 'dock',
+    ownerWindowRole: 'desktop',
+    ownerDisplayId: currentDisplay?.id ?? hashParams.displayId,
+    autoDeliver: true,
+  })
   const [drag, setDrag] = useState<DragState | null>(null)
   const dragRef = useRef<DragRuntime | null>(null)
   const blankPressRef = useRef<BlankDesktopPressState | null>(null)
@@ -1039,6 +1053,44 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
                 onToggleTrayOverflow={() =>
                   void rpc.invoke('shell.toggleTrayPopup', { anchor: 'dock' })
                 }
+                voice={
+                  dockVoiceEnabled && dockVoice.enabled
+                    ? {
+                        enabled: dockVoice.enabled,
+                        phase: dockVoice.visualPhase,
+                        levelRef: dockVoice.levelRef,
+                        elapsedSeconds: dockVoice.elapsedSeconds,
+                        errorMessage: dockVoice.errorMessage,
+                        isActive: dockVoice.isActive,
+                        onClick: () => {
+                          const action = resolveVoiceButtonClickAction(
+                            dockVoice.visualPhase,
+                            dockVoice.errorCode
+                          )
+                          if (action === 'voice-settings') {
+                            void rpc.invoke('shell.openAgentSettings', { tab: 'voice' })
+                            return
+                          }
+                          if (action === 'mic-privacy') {
+                            void rpc
+                              .invoke('os.openExternal', 'ms-settings:privacy-microphone')
+                              .catch(() => rpc.invoke('shell.openAgentSettings', { tab: 'voice' }))
+                            return
+                          }
+                          dockVoice.toggle('dock')
+                        },
+                        onCancel: () => dockVoice.cancel({ silent: true }),
+                        onContextMenu: (e) => {
+                          e.preventDefault()
+                          if (dockVoice.isActive) {
+                            dockVoice.cancel({ silent: true })
+                          } else {
+                            void rpc.invoke('shell.openAgentSettings', { tab: 'voice' })
+                          }
+                        },
+                      }
+                    : undefined
+                }
               />
             </Suspense>
           </LazyChunkErrorBoundary>
@@ -1278,6 +1330,22 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [displays, setDisplays] = useState<DisplayMetrics[]>([])
   const [view, setView] = useState<'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null>(null)
   const [agentContext, setAgentContext] = useState<AgentOverlayContext | null>(null)
+  const [launcherContext, setLauncherContext] = useState<LauncherOverlayContext | null>(null)
+  const [launchpadVoiceQuery, setLaunchpadVoiceQuery] = useState<{ text: string; nonce: number } | null>(null)
+  const launchpadVoiceNonceRef = useRef(0)
+  const launchpadVoiceEnabled = view === 'launchpad' && slots.isEnabled('voice')
+  const launchpadVoice = useVoiceCapture({
+    rpc: launchpadVoiceEnabled ? rpc : undefined,
+    source: 'launchpad-dock',
+    ownerWindowRole: 'overlay',
+    ownerDisplayId: myDisplayId,
+    autoDeliver: false,
+    onTranscript: (text) => {
+      setLaunchpadVoiceQuery({ text, nonce: ++launchpadVoiceNonceRef.current })
+    },
+  })
+  const launchpadVoiceRef = useRef(launchpadVoice)
+  launchpadVoiceRef.current = launchpadVoice
   const [apps, setApps] = useState<OsAppInfo[]>([])
   const [windows, setWindows] = useState<OsWindowInfo[]>([])
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
@@ -1334,12 +1402,19 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         setView(null)
         setClosing(false)
         setAgentContext(null)
+        setLauncherContext(null)
         // 视图销毁后，宿主会将窗口恢复至全屏显示。
         setOverlayOrigin({ x: 0, y: 0 })
       },
       reducedMotion ? 0 : MOTION_EXIT_MS
     )
   }, [reducedMotion])
+
+  useEffect(() => {
+    if ((closing || view !== 'launchpad') && launchpadVoiceRef.current.isActive) {
+      launchpadVoiceRef.current.cancel({ silent: true })
+    }
+  }, [closing, view])
 
   useEffect(() => {
     return () => {
@@ -1435,7 +1510,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc
       .invoke<{
         view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
-        context?: AgentOverlayContext | null
+        context?: OverlayViewContext | null
         targetPluginId?: string
         displayId?: string | null
       }>('shell.getOverlayState')
@@ -1446,9 +1521,19 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         // 宿主驱动打开：宿主刚刚将窗口恢复至全屏尺寸。
         setOverlayOrigin({ x: 0, y: 0 })
         setView(res.view)
-        setAgentContext(
-          res.context ?? (res.targetPluginId ? { targetPluginId: res.targetPluginId, action: 'modify' } : null)
-        )
+        if (res.view === 'launcher') {
+          setLauncherContext((res.context as LauncherOverlayContext | null) ?? null)
+          setAgentContext(null)
+        } else if (res.view === 'agent') {
+          setAgentContext(
+            (res.context as AgentOverlayContext | null) ??
+              (res.targetPluginId ? { targetPluginId: res.targetPluginId, action: 'modify' } : null)
+          )
+          setLauncherContext(null)
+        } else {
+          setLauncherContext(null)
+          setAgentContext(null)
+        }
         if (res.view === 'launcher' || res.view === 'launchpad') loadLauncherData()
         if (res.view === 'switcher') loadSwitcherData()
       })
@@ -1458,7 +1543,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       rpc.on<ThemeTokens>('theme:changed', (t) => applyThemeToDocument(t)),
       rpc.on<{
         view: 'launcher' | 'launchpad' | 'agent' | 'switcher' | 'health' | null
-        context?: AgentOverlayContext | null
+        context?: OverlayViewContext | null
         targetPluginId?: string
         displayId?: string
       }>('overlay:view', (ev) => {
@@ -1475,9 +1560,19 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         // 宿主驱动打开：宿主刚刚将窗口恢复至全屏尺寸。
         setOverlayOrigin({ x: 0, y: 0 })
         setView(ev.view)
-        setAgentContext(
-          ev.context ?? (ev.targetPluginId ? { targetPluginId: ev.targetPluginId, action: 'modify' } : null)
-        )
+        if (ev.view === 'launcher') {
+          setLauncherContext((ev.context as LauncherOverlayContext | null) ?? null)
+          setAgentContext(null)
+        } else if (ev.view === 'agent') {
+          setAgentContext(
+            (ev.context as AgentOverlayContext | null) ??
+              (ev.targetPluginId ? { targetPluginId: ev.targetPluginId, action: 'modify' } : null)
+          )
+          setLauncherContext(null)
+        } else {
+          setLauncherContext(null)
+          setAgentContext(null)
+        }
         if (ev.view === 'launcher' || ev.view === 'launchpad') loadLauncherData()
         if (ev.view === 'switcher') loadSwitcherData()
       }),
@@ -1722,6 +1817,51 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           closeOverlay()
           void rpc.invoke('shell.toggleTrayPopup', { anchor: 'dock' })
         }}
+        voiceQuery={launchpadVoiceQuery}
+        voice={
+          slots.isEnabled('voice') && launchpadVoice.enabled
+            ? {
+                enabled: launchpadVoice.enabled,
+                phase: launchpadVoice.visualPhase,
+                levelRef: launchpadVoice.levelRef,
+                elapsedSeconds: launchpadVoice.elapsedSeconds,
+                errorMessage: launchpadVoice.errorMessage,
+                isActive: launchpadVoice.isActive,
+                onClick: () => {
+                  const action = resolveVoiceButtonClickAction(
+                    launchpadVoice.visualPhase,
+                    launchpadVoice.errorCode
+                  )
+                  if (action === 'voice-settings') {
+                    suppressFocusRestoreOnCloseRef.current = true
+                    closeOverlay()
+                    void rpc.invoke('shell.openAgentSettings', { tab: 'voice' })
+                    return
+                  }
+                  if (action === 'mic-privacy') {
+                    suppressFocusRestoreOnCloseRef.current = true
+                    closeOverlay()
+                    void rpc
+                      .invoke('os.openExternal', 'ms-settings:privacy-microphone')
+                      .catch(() => rpc.invoke('shell.openAgentSettings', { tab: 'voice' }))
+                    return
+                  }
+                  launchpadVoice.toggle('launchpad-dock')
+                },
+                onCancel: () => launchpadVoice.cancel({ silent: true }),
+                onContextMenu: (e) => {
+                  e.preventDefault()
+                  if (launchpadVoice.isActive) {
+                    launchpadVoice.cancel({ silent: true })
+                  } else {
+                    suppressFocusRestoreOnCloseRef.current = true
+                    closeOverlay()
+                    void rpc.invoke('shell.openAgentSettings', { tab: 'voice' })
+                  }
+                },
+              }
+            : undefined
+        }
       />
     )
   } else if (view === 'launcher') {
@@ -1734,6 +1874,21 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           exiting={closing}
           layoutMode={wmState?.mode}
           displays={displays}
+          initialContext={launcherContext}
+          voiceRpc={slots.isEnabled('voice') ? rpc : undefined}
+          displayId={myDisplayId}
+          onOpenVoiceSettings={() => {
+            suppressFocusRestoreOnCloseRef.current = true
+            closeOverlay()
+            void rpc.invoke('shell.openAgentSettings', { tab: 'voice' })
+          }}
+          onOpenMicPrivacy={() => {
+            suppressFocusRestoreOnCloseRef.current = true
+            closeOverlay()
+            void rpc
+              .invoke('os.openExternal', 'ms-settings:privacy-microphone')
+              .catch(() => rpc.invoke('shell.openAgentSettings', { tab: 'voice' }))
+          }}
           onClose={closeOverlay}
           onLaunchApp={(target) => {
             suppressFocusRestoreOnCloseRef.current = true

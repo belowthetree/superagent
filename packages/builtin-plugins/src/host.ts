@@ -7,6 +7,7 @@ import { RemoteBridgeService } from './plugin-remote-bridge/service'
 import { WindowManagerService } from './plugin-window-manager/host'
 import { WindowSwitcherService } from './plugin-window-switcher/host'
 import { FileExplorerService } from './plugin-file-explorer/host'
+import { VoiceService } from './plugin-voice/host'
 import { CLOCK_NOTE_MANIFEST, CLOCK_NOTE_SOURCE_TSX } from './plugin-clock-note'
 import { TIER2_DEMO_HOST_JS, TIER2_DEMO_MANIFEST, TIER2_DEMO_SOURCE_TSX } from './plugin-tier2-demo'
 
@@ -43,6 +44,9 @@ export * from './plugin-remote-bridge'
 export * from './plugin-window-manager/host'
 export * from './plugin-window-switcher/host'
 export * from './plugin-file-explorer/host'
+export * from './plugin-voice/asr-deepseek'
+export * from './plugin-voice/deepseek-account'
+export * from './plugin-voice/host'
 export * from './plugin-clock-note'
 export * from './plugin-tier2-demo'
 
@@ -97,6 +101,12 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
       merged.plugins['plugin-file-explorer']?.config as Record<string, unknown> | undefined
     )
     void explorer
+  }
+
+  // 语音输入与 DeepSeek ASR 服务：ctx.voice（依赖 ctx.secrets，默认开启以兼容旧 desk.bundle.yml）
+  if ((merged.plugins['plugin-voice']?.enabled ?? true) && Boolean(ctx.get('secrets'))) {
+    const voice = new VoiceService(ctx)
+    void voice
   }
 
   // 注册官方 Tier 1 挂件（经由 JIT esbuild 编译并通过 plugin:// 协议提供）

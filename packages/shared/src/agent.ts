@@ -1800,6 +1800,13 @@ export type AgentSettingsTab =
   | 'usage'
   | 'deck'
   | 'remote'
+  | 'voice'
+
+export interface LauncherOverlayContext {
+  initialQuery?: string
+  skipAutoListen?: boolean
+  nonce?: number
+}
 
 export interface AgentOverlayContext {
   targetPluginId?: string
@@ -1816,6 +1823,8 @@ export interface AgentOverlayContext {
   /** 单调递增请求序号，确保常驻智体主页重复接收相同动作（如二次打开设置/魔改）时不被幂等去重吞没。 */
   nonce?: number
 }
+
+export type OverlayViewContext = AgentOverlayContext | LauncherOverlayContext
 
 export type AgentEvent =
   | {
