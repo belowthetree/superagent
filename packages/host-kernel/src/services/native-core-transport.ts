@@ -393,6 +393,7 @@ export class NamedPipeTransport implements NativeCoreTransport {
   private flushingFire = false
   private nextReqId = 1
   private pingTimer: NodeJS.Timeout | null = null
+  private pingSuspended = false
   private missedPongs = 0
   private connectPromise: Promise<void> | null = null
 
@@ -583,10 +584,21 @@ export class NamedPipeTransport implements NativeCoreTransport {
     this.startPingLoop()
   }
 
+  resetPingState(): void {
+    this.missedPongs = 0
+  }
+
+  setPingSuspended(suspended: boolean): void {
+    this.pingSuspended = Boolean(suspended)
+    if (!this.pingSuspended) {
+      this.missedPongs = 0
+    }
+  }
+
   private startPingLoop(): void {
     this.stopPingLoop()
     this.pingTimer = setInterval(() => {
-      if (!this.isConnected()) return
+      if (!this.isConnected() || this.pingSuspended) return
       if (this.missedPongs >= NATIVE_MAX_MISSED_PONGS) {
         this.socket?.destroy()
         return

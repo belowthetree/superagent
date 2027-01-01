@@ -32,6 +32,7 @@ import { BinaryBlobCollector, NATIVE_SHUTDOWN_TIMEOUT_MS, NativeReadMirror } fro
 import { loadInprocShim, packHwndArrayBuffer } from './inproc-shim'
 import { PER_FILE_ICON_EXTS } from './win32-constants'
 import {
+  buildWin32MonitorsSignature,
   clampWindowPosLParamToBottom,
   clearTaskbarTakeoverLedger,
   findDesktopFloorHwnd,
@@ -122,6 +123,7 @@ export class OSBridgeService extends Service {
   private nativeUnsubEvent: (() => void) | null = null
   private nativeUnsubBlob: (() => void) | null = null
   private appBarNotifyHandler: ((code: number, displayId?: string) => void) | null = null
+  private monitorsChangedHandler: (() => void) | null = null
   private rebooting = false
   private layoutEpoch = 1
   private trayBackendMode: TrayBackendMode = 'proxy'
@@ -209,8 +211,10 @@ export class OSBridgeService extends Service {
     this.nativeUnsubEvent = transport.onEvent((event, payload) => {
       if (event === 'hook.event' && payload && typeof payload === 'object') this.hookOnEvent?.(payload as AltTabHookEvent)
       else if (event === 'mirror.delta' && payload && typeof payload === 'object') {
+        const prevMonSig = buildWin32MonitorsSignature(this.nativeMirror.monitors)
         this.nativeMirror.applyDelta(payload as Record<string, unknown>)
         if (this.nativeMirror.desktopAttachStatus) this.attachStatus = this.nativeMirror.desktopAttachStatus
+        if (buildWin32MonitorsSignature(this.nativeMirror.monitors) !== prevMonSig) this.monitorsChangedHandler?.()
       } else if (event === 'taskbar.status' && payload && typeof payload === 'object') {
         const rec = payload as { snapshotEpoch?: number; taskbarState?: NativeTaskbarMirrorState }
         this.nativeMirror.applyDelta(rec)
@@ -251,7 +255,23 @@ export class OSBridgeService extends Service {
   private sendOverlayClickCatcher(): void { if (this.isRustTransportActive()) this.nativeTransport!.fire('hook.setOverlayCatcher', this.overlayClickCatcher ?? { overlayHwnd: null, keepHwnds: [] }) }
 
   setAppBarNotifyHandler(handler: ((code: number, displayId?: string) => void) | null): void { this.appBarNotifyHandler = handler }
+  setWin32MonitorsChangedHandler(handler: (() => void) | null): void { this.monitorsChangedHandler = handler }
   getNativeTransport(): NativeCoreTransport | null { return this.nativeTransport }
+  async refreshNativeMirror(timeoutMs = 800): Promise<boolean> {
+    if (!this.isRustTransportActive()) return false
+    try {
+      const res = await this.nativeTransport!.request<{ ok?: boolean; snapshot?: Record<string, unknown> }>('wm.refreshMirror', {}, { timeoutMs })
+      if (res?.snapshot && typeof res.snapshot === 'object') {
+        this.nativeMirror.applyDelta(res.snapshot)
+        if (this.nativeMirror.desktopAttachStatus) this.attachStatus = this.nativeMirror.desktopAttachStatus
+      }
+      return Boolean(res?.ok)
+    } catch { return false }
+  }
+  async setDisplaySnapshotAndRefresh(displays: readonly DisplayMetrics[], timeoutMs = 800): Promise<boolean> {
+    this.setDisplaySnapshot(displays)
+    return this.refreshNativeMirror(timeoutMs)
+  }
   async syncNativeMirror(): Promise<SessionSyncSnapshot | null> {
     if (!this.isRustTransportActive()) return null
     try {

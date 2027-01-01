@@ -233,6 +233,14 @@ impl ExplorerQueueCallbacks for RuntimeCallbacks {
             json!({ "type": "tray-corner-hover" }),
         );
     }
+
+    fn on_display_change(&self) {
+        if let Ok(g) = self.wm_queue.lock() {
+            if let Some(ref q) = *g {
+                q.request_mirror_refresh();
+            }
+        }
+    }
 }
 
 impl TrayProxyCallbacks for RuntimeCallbacks {
@@ -1078,10 +1086,23 @@ impl DaemonRuntime {
                     .lock()
                     .ok()
                     .and_then(|g| g.as_ref().map(|q| q.refresh_mirror_async()));
-                if let Some(rx) = rx {
-                    let _ = tokio::time::timeout(Duration::from_millis(1500), rx).await;
+                let snap = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(1500), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok()),
+                    None => None,
+                };
+                if let Some(snap) = snap {
+                    let epoch = self.snapshot_epoch.load(Ordering::Acquire);
+                    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("snapshotEpoch".into(), json!(epoch));
+                    }
+                    Ok(json!({ "ok": true, "snapshot": val }))
+                } else {
+                    Ok(json!({ "ok": false }))
                 }
-                Ok(json!({ "ok": true }))
             }
             "wm.applyRectsBatch" => {
                 let list: Vec<WmPlacement> = req

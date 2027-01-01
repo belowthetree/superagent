@@ -45,6 +45,7 @@ pub trait ExplorerQueueCallbacks: Send + Sync + 'static {
     fn on_appbar_notify(&self, display_id: String, code: u32, lparam: i64);
     fn on_taskbar_status(&self, status: sa_protocol::messages::TaskbarMirrorState);
     fn on_tray_corner_hover(&self);
+    fn on_display_change(&self) {}
 }
 
 #[cfg(windows)]
@@ -105,6 +106,7 @@ mod imp {
     const SENTINEL_ORIG_TRANSPARENT: usize = 4;
 
     const WM_SETTINGCHANGE_MSG: u32 = 0x001A;
+    const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
     const SPI_SETWORKAREA_ID: u32 = 0x002F;
 
     #[derive(Debug, Clone)]
@@ -727,6 +729,11 @@ mod imp {
                     ctx.rehide_taskbars_on_explorer_restart();
                 }
                 return LRESULT(0);
+            }
+            if msg == WM_DISPLAYCHANGE_MSG {
+                ctx.cached_primary_monitor = None;
+                ctx.cached_primary_tray = None;
+                ctx.callbacks.on_display_change();
             }
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)

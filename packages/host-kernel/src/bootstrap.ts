@@ -13,6 +13,7 @@ import {
   nativeImage,
   nativeTheme,
   net,
+  powerMonitor,
   protocol,
   screen,
   shell,
@@ -353,6 +354,9 @@ let watchdogTimer: NodeJS.Timeout | null = null
 let topbarSyncTimer: NodeJS.Timeout | null = null
 let taskbarResyncTimer: NodeJS.Timeout | null = null
 let displayReconcileTimer: NodeJS.Timeout | null = null
+let sessionLockedOrSuspended = false
+let pendingDisplayReconcileReason: string | null = null
+let displayReconcileSeq = 0
 let heartbeatReceived = false
 let panicActive = false
 let currentTheme: ThemeTokens = THEME_PRESETS['flat-light']
@@ -542,6 +546,70 @@ function normalizeMonitorsConfig(raw: unknown): MonitorsConfig {
 
 function cloneRect(r: SimpleRect): SimpleRect {
   return { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+function setWindowBoundsDipSafe(win: BrowserWindow, bounds: SimpleRect): void {
+  if (win.isDestroyed()) return
+  const target = {
+    x: Math.round(bounds.x),
+    y: Math.round(bounds.y),
+    width: Math.max(1, Math.round(bounds.w)),
+    height: Math.max(1, Math.round(bounds.h)),
+  }
+  win.setBounds(target)
+  const actual = win.getBounds()
+  if (
+    Math.abs(actual.x - target.x) > 1 ||
+    Math.abs(actual.y - target.y) > 1 ||
+    Math.abs(actual.width - target.width) > 1 ||
+    Math.abs(actual.height - target.height) > 1
+  ) {
+    win.setBounds(target)
+  }
+}
+
+function displaysTopologyEqual(
+  a: readonly DisplayMetrics[],
+  b: readonly DisplayMetrics[]
+): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]
+    const y = b[i]
+    if (
+      x.id !== y.id ||
+      x.isPrimary !== y.isPrimary ||
+      x.scaleFactor !== y.scaleFactor ||
+      x.deviceName !== y.deviceName ||
+      !rectsEqual(x.boundsDip, y.boundsDip) ||
+      !rectsEqual(x.boundsPx, y.boundsPx) ||
+      !rectsEqual(x.workAreaDip, y.workAreaDip) ||
+      !rectsEqual(x.workAreaPx, y.workAreaPx)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function doesWin32MonitorsDifferFromRegistry(osb: OSBridgeService): boolean {
+  const win32Monitors = osb.listWin32Monitors()
+  if (win32Monitors.length === 0) return false
+  const current = displayRegistry.list()
+  if (win32Monitors.length !== current.length) return true
+  if (current.some((d) => !d.deviceName)) return true
+  for (const m of win32Monitors) {
+    const needle = m.deviceName.toLowerCase()
+    const match = current.find((d) => (d.deviceName ?? '').toLowerCase() === needle)
+    if (
+      !match ||
+      match.isPrimary !== Boolean(m.isPrimary) ||
+      !rectsEqual(match.boundsPx, m.boundsPx)
+    ) {
+      return true
+    }
+  }
+  return false
 }
 
 function rectsEqual(a: SimpleRect, b: SimpleRect): boolean {
@@ -944,7 +1012,7 @@ function createDesktopWindow(display: DisplayMetrics, bundle: DisplayShellBundle
   })
   win.setMenu(null)
   win.setMenuBarVisibility(false)
-  win.setBounds({ x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h })
+  setWindowBoundsDipSafe(win, bounds)
 
   if (process.platform === 'win32' && typeof win.hookWindowMessage === 'function') {
     let cachedDesktopHwnd: bigint | undefined
@@ -988,6 +1056,7 @@ function createDesktopWindow(display: DisplayMetrics, bundle: DisplayShellBundle
   if (!isSmokeTest) {
     win.once('ready-to-show', () => {
       if (win.isDestroyed() || shellBundles.get(bundle.displayId) !== bundle) return
+      setWindowBoundsDipSafe(win, getDisplayOrFallback(bundle.displayId).boundsDip)
       win.showInactive()
       keepBottom()
       syncDesktopActivationPolicy(bundle)
@@ -1081,7 +1150,7 @@ function createTopbarWindow(
   })
   win.setMenu(null)
   win.setMenuBarVisibility(false)
-  win.setBounds({ x: bounds.x, y: bounds.y, width: bounds.w, height: TOPBAR_HEIGHT })
+  setWindowBoundsDipSafe(win, { x: bounds.x, y: bounds.y, w: bounds.w, h: TOPBAR_HEIGHT })
   win.setAlwaysOnTop(true, 'screen-saver')
   if (process.platform === 'win32' && typeof win.hookWindowMessage === 'function') {
     try {
@@ -2835,7 +2904,7 @@ function updateShellForDisplay(
   bundle: DisplayShellBundle,
   display: DisplayMetrics,
   osb?: OSBridgeService
-): void {
+): boolean {
   const old = displayShellSnapshots.get(bundle.displayId)
   const statusbarEnabled = isShellPluginEnabled('plugin-statusbar')
   const desiredTopbarMode = resolveDisplayTopbarMode(display, monitorsConfig)
@@ -2853,21 +2922,11 @@ function updateShellForDisplay(
     if (!bundle.desktopWindow || bundle.desktopWindow.isDestroyed()) {
       bundle.desktopWindow = createDesktopWindow(display, bundle)
     } else {
-      bundle.desktopWindow.setBounds({
-        x: display.boundsDip.x,
-        y: display.boundsDip.y,
-        width: display.boundsDip.w,
-        height: display.boundsDip.h,
-      })
+      setWindowBoundsDipSafe(bundle.desktopWindow, display.boundsDip)
     }
     applyDesktopLayerForBundle(bundle, display)
     if (bundle.overlayWindow && !bundle.overlayWindow.isDestroyed()) {
-      bundle.overlayWindow.setBounds({
-        x: display.boundsDip.x,
-        y: display.boundsDip.y,
-        width: display.boundsDip.w,
-        height: display.boundsDip.h,
-      })
+      setWindowBoundsDipSafe(bundle.overlayWindow, display.boundsDip)
     }
   }
 
@@ -2888,11 +2947,11 @@ function updateShellForDisplay(
     bundle.topbarWindow = createTopbarWindow(display, desiredTopbarMode, bundle)
     syncTopbarAppBar(bundle, false)
   } else if (geometryChanged || topbarChanged) {
-    bundle.topbarWindow.setBounds({
+    setWindowBoundsDipSafe(bundle.topbarWindow, {
       x: display.boundsDip.x,
       y: display.boundsDip.y,
-      width: display.boundsDip.w,
-      height: TOPBAR_HEIGHT,
+      w: display.boundsDip.w,
+      h: TOPBAR_HEIGHT,
     })
     syncTopbarAppBar(bundle, false)
     if (!panicActive && !isSmokeTest) scheduleEnforceTopbar(bundle, 80)
@@ -2916,16 +2975,42 @@ function updateShellForDisplay(
   if ((geometryChanged || topbarChanged) && explorerDisplayId === bundle.displayId) {
     syncExplorerWindowBounds()
   }
+  return geometryChanged || topbarChanged
 }
 
-function reconcileDisplays(reason: string): void {
+async function reconcileDisplays(reason: string): Promise<void> {
+  const seq = ++displayReconcileSeq
+  if (sessionLockedOrSuspended) {
+    pendingDisplayReconcileReason = reason
+    return
+  }
   const osb = hostCtx?.get('osBridge')
+  const prevDisplays = displayRegistry.list()
+  if (osb) {
+    await osb.refreshNativeMirror(800)
+    if (seq !== displayReconcileSeq || panicActive || sessionLockedOrSuspended) return
+  }
   const displays = syncDisplayRegistry(osb)
+  const topologyChanged = !displaysTopologyEqual(prevDisplays, displays)
+  const forceFullReconcile =
+    reason === 'unlock-screen' ||
+    reason === 'resume' ||
+    reason === 'display-added' ||
+    reason === 'display-removed' ||
+    reason === 'monitors-config' ||
+    reason === 'statusbar-plugin-toggle' ||
+    reason === 'win32-monitors-changed'
+  if (osb && (topologyChanged || forceFullReconcile)) {
+    await osb.refreshNativeMirror(800)
+    if (seq !== displayReconcileSeq || panicActive || sessionLockedOrSuspended) return
+  }
   const managed = displays.filter((d) => isDisplayManaged(d, monitorsConfig))
   const managedIds = new Set(managed.map((d) => d.id))
+  let shellMutated = false
 
   for (const [displayId, bundle] of [...shellBundles]) {
     if (managedIds.has(displayId)) continue
+    shellMutated = true
     osb?.unregisterTopAppBar(displayId)
     clearBundleTimers(bundle)
     // 在销毁 desktopWindow 之前先分离 Tier 2 视图，使渲染进程 / worker
@@ -2961,9 +3046,10 @@ function reconcileDisplays(reason: string): void {
   for (const display of managed) {
     const existing = shellBundles.get(display.id)
     if (!existing) {
+      shellMutated = true
       createShellForDisplay(display)
-    } else {
-      updateShellForDisplay(existing, display, osb)
+    } else if (updateShellForDisplay(existing, display, osb)) {
+      shellMutated = true
     }
   }
 
@@ -2972,6 +3058,10 @@ function reconcileDisplays(reason: string): void {
     if (displayId !== primaryId && bundle.agentHomeWindow) {
       destroyAgentHomeWindow(bundle)
     }
+  }
+
+  if (!topologyChanged && !shellMutated && !forceFullReconcile) {
+    return
   }
 
   hostCtx?.get('gateway')?.broadcast('os:displays-changed', {
@@ -2994,12 +3084,16 @@ function reconcileDisplays(reason: string): void {
   }
 }
 
-function scheduleDisplayReconcile(reason: string): void {
+function scheduleDisplayReconcile(reason: string, delayMs = 150): void {
+  if (sessionLockedOrSuspended) {
+    pendingDisplayReconcileReason = reason
+    return
+  }
   if (displayReconcileTimer) clearTimeout(displayReconcileTimer)
   displayReconcileTimer = setTimeout(() => {
     displayReconcileTimer = null
-    reconcileDisplays(reason)
-  }, 150)
+    void reconcileDisplays(reason)
+  }, delayMs)
 }
 
 function initializeDisplayShells(): void {
@@ -4141,6 +4235,16 @@ async function bootHostKernel(): Promise<Context> {
   osBridge.setAppBarNotifyHandler((code) => {
     topbarFullscreenController.handleAppBarMessage(code)
   })
+  osBridge.setWin32MonitorsChangedHandler(() => {
+    if (panicActive || isSmokeTest) return
+    if (sessionLockedOrSuspended) {
+      pendingDisplayReconcileReason = 'win32-monitors-changed'
+      return
+    }
+    if (doesWin32MonitorsDifferFromRegistry(osBridge)) {
+      scheduleDisplayReconcile('win32-monitors-changed', 200)
+    }
+  })
   if (sharedNativeTransport?.isConnected()) {
     await osBridge.syncNativeMirror()
   }
@@ -5228,6 +5332,31 @@ app.whenReady().then(async () => {
   screen.on('display-added', () => scheduleDisplayReconcile('display-added'))
   screen.on('display-removed', () => scheduleDisplayReconcile('display-removed'))
   screen.on('display-metrics-changed', () => scheduleDisplayReconcile('display-metrics-changed'))
+  if (typeof powerMonitor?.on === 'function' && !isSmokeTest) {
+    const enterSuspendedOrLocked = (isSuspend: boolean) => {
+      sessionLockedOrSuspended = true
+      if (displayReconcileTimer) {
+        clearTimeout(displayReconcileTimer)
+        displayReconcileTimer = null
+      }
+      if (isSuspend && sharedNativeTransport instanceof NamedPipeTransport) {
+        sharedNativeTransport.setPingSuspended(true)
+      }
+    }
+    const exitSuspendedOrLocked = (reason: 'unlock-screen' | 'resume') => {
+      sessionLockedOrSuspended = false
+      if (sharedNativeTransport instanceof NamedPipeTransport) {
+        sharedNativeTransport.setPingSuspended(false)
+        sharedNativeTransport.resetPingState()
+      }
+      pendingDisplayReconcileReason = null
+      scheduleDisplayReconcile(reason, 450)
+    }
+    powerMonitor.on('lock-screen', () => enterSuspendedOrLocked(false))
+    powerMonitor.on('suspend', () => enterSuspendedOrLocked(true))
+    powerMonitor.on('unlock-screen', () => exitSuspendedOrLocked('unlock-screen'))
+    powerMonitor.on('resume', () => exitSuspendedOrLocked('resume'))
+  }
   app.on('browser-window-focus', (_event, win) => {
     if (panicActive || isSmokeTest) return
     const id = resolveDisplayIdForBrowserWindow(win)

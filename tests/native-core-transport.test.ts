@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   NATIVE_MAX_CONTROL_PAYLOAD_BYTES,
@@ -962,5 +962,53 @@ describe('Live sa-native-core.exe integration (zero host mutation)', () => {
     expect(afterReconnect2.find((f) => f.method === 'osd.configure')?.params).toEqual({ enabled: false })
 
     await ctx.fiber.dispose()
+  })
+
+  it('suspends ping ticks and resets missedPongs across OS suspend/resume', () => {
+    vi.useFakeTimers()
+    try {
+      const transport = new NamedPipeTransport({
+        binaryPath: 'missing.exe',
+        userdataDir: os.tmpdir(),
+        autoRestart: false,
+      })
+      const destroyed = vi.fn()
+      const fakeSocket = {
+        destroyed: false,
+        write: vi.fn(),
+        destroy: destroyed,
+      }
+      const priv = transport as unknown as {
+        connected: boolean
+        socket: typeof fakeSocket
+        missedPongs: number
+        startPingLoop: () => void
+        stopPingLoop: () => void
+      }
+      priv.connected = true
+      priv.socket = fakeSocket
+      priv.startPingLoop()
+
+      transport.setPingSuspended(true)
+      vi.advanceTimersByTime(10_000)
+      expect(fakeSocket.write).not.toHaveBeenCalled()
+      expect(destroyed).not.toHaveBeenCalled()
+
+      priv.missedPongs = 2
+      transport.resetPingState()
+      expect(priv.missedPongs).toBe(0)
+
+      priv.missedPongs = 2
+      transport.setPingSuspended(false)
+      expect(priv.missedPongs).toBe(0)
+
+      vi.advanceTimersByTime(2_100)
+      expect(fakeSocket.write).toHaveBeenCalledTimes(1)
+      expect(destroyed).not.toHaveBeenCalled()
+
+      priv.stopPingLoop()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

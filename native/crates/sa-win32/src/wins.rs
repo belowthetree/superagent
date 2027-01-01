@@ -156,6 +156,25 @@ fn plan_window_pos_flags(
     WindowPosAction::Apply(flags)
 }
 
+fn rects_intersect(a: RectPx, b: RectPx) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn is_size_satisfied_or_clamped(
+    req_w: i32,
+    req_h: i32,
+    cur_w: i32,
+    cur_h: i32,
+    clamped: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    if cur_w == req_w && cur_h == req_h {
+        return true;
+    }
+    clamped
+        .map(|(rw, rh, aw, ah)| rw == req_w && rh == req_h && aw == cur_w && ah == cur_h)
+        .unwrap_or(false)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -335,10 +354,27 @@ mod imp {
         }
         IGNORED_TOPMOST_CLASSES.contains(&class_name(h).as_str())
     }
+    fn window_rect_px(h: HWND) -> Option<RectPx> {
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(h, &mut rc) }.is_ok()
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+        {
+            Some(RectPx {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            })
+        } else {
+            None
+        }
+    }
     fn is_immediately_after_visible_window(prev_after: HWND, target: HWND) -> bool {
         if prev_after.0.is_null() || target.0.is_null() {
             return false;
         }
+        let target_rc = window_rect_px(target);
         let mut visited = HashSet::from([raw_of(prev_after)]);
         let mut cur =
             unsafe { GetWindow(prev_after, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut())) };
@@ -351,6 +387,14 @@ mod imp {
                 return true;
             }
             if !is_z_order_noise_window(cur, prev_after) {
+                if let (Some(trc), Some(crc)) = (target_rc, window_rect_px(cur)) {
+                    if !rects_intersect(trc, crc) {
+                        cur = unsafe {
+                            GetWindow(cur, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut()))
+                        };
+                        continue;
+                    }
+                }
                 return false;
             }
             cur = unsafe { GetWindow(cur, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut())) };
@@ -361,6 +405,7 @@ mod imp {
         if target.0.is_null() || is_topmost(target) {
             return false;
         }
+        let target_rc = window_rect_px(target);
         let mut visited = HashSet::from([raw_of(target)]);
         let mut cur =
             unsafe { GetWindow(target, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut())) };
@@ -373,6 +418,14 @@ mod imp {
                 return false;
             }
             if !is_z_order_noise_window(cur, target) {
+                if let (Some(trc), Some(crc)) = (target_rc, window_rect_px(cur)) {
+                    if !rects_intersect(trc, crc) {
+                        cur = unsafe {
+                            GetWindow(cur, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut()))
+                        };
+                        continue;
+                    }
+                }
                 return false;
             }
             cur = unsafe { GetWindow(cur, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut())) };
@@ -579,6 +632,20 @@ mod imp {
                 last_req_sizes: HashMap::new(),
                 snapshot: WmMirrorSnapshot::default(),
             }
+        }
+
+        fn displays_changed(&self, next: &[DisplayMetaInput]) -> bool {
+            if self.displays.len() != next.len() {
+                return true;
+            }
+            self.displays.iter().zip(next.iter()).any(|(a, b)| {
+                a.id != b.id
+                    || a.device_name != b.device_name
+                    || a.bounds_px.x != b.bounds_px.x
+                    || a.bounds_px.y != b.bounds_px.y
+                    || a.bounds_px.w != b.bounds_px.w
+                    || a.bounds_px.h != b.bounds_px.h
+            })
         }
 
         fn process_exe_info(&mut self, pid: u32) -> (Option<String>, Option<String>) {
@@ -1553,6 +1620,11 @@ mod imp {
                                     st.drawer_hwnds = dh.into_iter().filter(|s| !s.is_empty() && s != "0").collect();
                                 }
                                 if let Some(ds) = cfg.displays {
+                                    if st.displays_changed(&ds) {
+                                        st.dwm_pad_cache.clear();
+                                        st.min_clamp_cache.clear();
+                                        st.last_req_sizes.clear();
+                                    }
                                     st.displays = ds;
                                 }
                                 dirty = true;
@@ -1720,10 +1792,25 @@ mod imp {
                                         let rh = r.h.max(1);
                                         let mut cur = RECT::default();
                                         let has_cur = unsafe { GetWindowRect(h, &mut cur).is_ok() };
+                                        let (cw, ch) = (cur.right - cur.left, cur.bottom - cur.top);
+                                        if has_cur {
+                                            if let Some((prev_rw, prev_rh)) = st.last_req_sizes.get(&raw).copied() {
+                                                if cw != prev_rw || ch != prev_rh {
+                                                    st.min_clamp_cache.insert(raw, (prev_rw, prev_rh, cw, ch));
+                                                } else {
+                                                    st.min_clamp_cache.remove(&raw);
+                                                }
+                                            }
+                                        }
                                         let pos_ok = has_cur && cur.left == r.x && cur.top == r.y;
                                         let size_ok = has_cur
-                                            && (cur.right - cur.left) == rw
-                                            && (cur.bottom - cur.top) == rh;
+                                            && is_size_satisfied_or_clamped(
+                                                rw,
+                                                rh,
+                                                cw,
+                                                ch,
+                                                st.min_clamp_cache.get(&raw).copied(),
+                                            );
                                         if !(z_ok && pos_ok && size_ok) {
                                             let flags = SWP_NOACTIVATE
                                                 | SWP_ASYNCWINDOWPOS
@@ -1731,6 +1818,9 @@ mod imp {
                                                 | if size_ok { SWP_NOSIZE } else { SET_WINDOW_POS_FLAGS(0) }
                                                 | if z_ok { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
                                             let after = if z_ok { None } else { Some(HWND_TOPMOST) };
+                                            if !size_ok {
+                                                st.last_req_sizes.insert(raw, (rw, rh));
+                                            }
                                             unsafe {
                                                 let _ = SetWindowPos(h, after, r.x, r.y, rw, rh, flags);
                                             }
@@ -1796,10 +1886,25 @@ mod imp {
                                     let rh = r.h.max(1);
                                     let mut cur = RECT::default();
                                     let has_cur = unsafe { GetWindowRect(h, &mut cur).is_ok() };
+                                    let (cw, ch) = (cur.right - cur.left, cur.bottom - cur.top);
+                                    if has_cur {
+                                        if let Some((prev_rw, prev_rh)) = st.last_req_sizes.get(&raw).copied() {
+                                            if cw != prev_rw || ch != prev_rh {
+                                                st.min_clamp_cache.insert(raw, (prev_rw, prev_rh, cw, ch));
+                                            } else {
+                                                st.min_clamp_cache.remove(&raw);
+                                            }
+                                        }
+                                    }
                                     let pos_ok = has_cur && cur.left == r.x && cur.top == r.y;
                                     let size_ok = has_cur
-                                        && (cur.right - cur.left) == rw
-                                        && (cur.bottom - cur.top) == rh;
+                                        && is_size_satisfied_or_clamped(
+                                            rw,
+                                            rh,
+                                            cw,
+                                            ch,
+                                            st.min_clamp_cache.get(&raw).copied(),
+                                        );
                                     let z_ok = !force_topmost
                                         && is_topmost(h)
                                         && is_already_top_in_topmost_band(h);
@@ -1810,6 +1915,9 @@ mod imp {
                                             | if size_ok { SWP_NOSIZE } else { SET_WINDOW_POS_FLAGS(0) }
                                             | if z_ok { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
                                         let after = if z_ok { None } else { Some(HWND_TOPMOST) };
+                                        if !size_ok {
+                                            st.last_req_sizes.insert(raw, (rw, rh));
+                                        }
                                         unsafe {
                                             let _ = SetWindowPos(h, after, r.x, r.y, rw, rh, flags);
                                         }
@@ -2157,5 +2265,37 @@ mod tests {
         assert_ne!(dpi_bits & SWP_FRAMECHANGED_BIT, 0);
         assert_eq!(dpi_bits & SWP_NOSIZE_BIT, 0);
         assert_eq!(dpi_bits & SWP_NOMOVE_BIT, 0);
+    }
+
+    #[test]
+    fn rects_intersect_separates_disjoint_monitors_and_detects_overlap() {
+        let d1_chrome = RectPx { left: 529, top: 216, right: 3383, bottom: 1918 };
+        let d2_wt = RectPx { left: 4206, top: 144, right: 6147, bottom: 1280 };
+        let d2_code = RectPx { left: 4151, top: 144, right: 6090, bottom: 1279 };
+        let edge_touching = RectPx { left: 3840, top: 0, right: 6400, bottom: 1440 };
+        let d1_full = RectPx { left: 0, top: 0, right: 3840, bottom: 2160 };
+        assert!(!rects_intersect(d1_chrome, d2_wt));
+        assert!(!rects_intersect(d1_full, edge_touching));
+        assert!(rects_intersect(d2_wt, d2_code));
+    }
+
+    #[test]
+    fn clamped_window_size_prevents_redundant_topbar_resize() {
+        assert!(is_size_satisfied_or_clamped(2560, 40, 2560, 40, None));
+        assert!(!is_size_satisfied_or_clamped(2560, 40, 2560, 56, None));
+        assert!(is_size_satisfied_or_clamped(
+            2560,
+            40,
+            2560,
+            56,
+            Some((2560, 40, 2560, 56))
+        ));
+        assert!(!is_size_satisfied_or_clamped(
+            2560,
+            48,
+            2560,
+            56,
+            Some((2560, 40, 2560, 56))
+        ));
     }
 }

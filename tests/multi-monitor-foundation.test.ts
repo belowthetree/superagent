@@ -25,6 +25,7 @@ import {
   MockNativeTransport,
   NamedPipeTransport,
   OSBridgeService,
+  buildWin32MonitorsSignature,
   type ElectronDisplayInput,
   type HostRuntimeDeps,
   type Win32MonitorInfo,
@@ -701,6 +702,127 @@ describe('OSBridgeService Win32 monitor probes', () => {
       windowsSnapshot: [],
     })
     expect(osBridge.getFocusedWindowDisplayId()).toBeNull()
+
+    await ctx.fiber.dispose()
+  })
+
+  it('ignores workAreaPx-only changes in buildWin32MonitorsSignature and fires monitor change handler only on real topology deltas', async () => {
+    const mon1 = {
+      hmonitor: '1',
+      deviceName: '\\\\.\\DISPLAY1',
+      isPrimary: true,
+      boundsPx: { x: 0, y: 0, w: 3840, h: 2160 },
+      workAreaPx: { x: 0, y: 0, w: 3840, h: 2088 },
+      scaleFactor: 1.5,
+    }
+    const mon1WorkChanged = {
+      ...mon1,
+      workAreaPx: { x: 0, y: 60, w: 3840, h: 2028 },
+    }
+    const mon2 = {
+      hmonitor: '2',
+      deviceName: '\\\\.\\DISPLAY2',
+      isPrimary: false,
+      boundsPx: { x: 3840, y: 0, w: 2560, h: 1440 },
+      workAreaPx: { x: 3840, y: 40, w: 2560, h: 1352 },
+      scaleFactor: 1,
+    }
+    expect(buildWin32MonitorsSignature([mon1])).toBe(buildWin32MonitorsSignature([mon1WorkChanged]))
+    expect(buildWin32MonitorsSignature([mon1])).not.toBe(
+      buildWin32MonitorsSignature([mon1, mon2])
+    )
+    expect(buildWin32MonitorsSignature([mon1, mon2])).not.toBe(
+      buildWin32MonitorsSignature([mon1, { ...mon2, boundsPx: { x: 2560, y: 0, w: 2560, h: 1440 } }])
+    )
+    expect(buildWin32MonitorsSignature([mon1])).not.toBe(
+      buildWin32MonitorsSignature([{ ...mon1, scaleFactor: 1.25 }])
+    )
+
+    const dir = await makeTempDir('sa-mon-refresh-')
+    const transport = new MockNativeTransport()
+    transport.mockHandler = (method) => {
+      if (method === 'wm.refreshMirror') {
+        return {
+          ok: true,
+          snapshot: {
+            snapshotEpoch: 12,
+            monitors: [mon1, mon2],
+            windowsSnapshot: [
+              {
+                hwnd: '900',
+                title: 'Terminal',
+                bounds: { x: 4000, y: 100, w: 1200, h: 800 },
+                windowRole: 'managed',
+                isMinimized: false,
+                isMaximized: false,
+                isForeground: false,
+                isSuperagent: false,
+                displayId: 'd2',
+              },
+            ],
+          },
+        }
+      }
+      return { ok: true }
+    }
+    await transport.connect()
+
+    const ctx = new Context()
+    ctx.provide('hostDeps', {
+      userdataDir: path.join(dir, 'userdata'),
+      repoRoot: dir,
+      sharedRuntimeDir: path.join(dir, 'shared-runtime'),
+      autoGrantPermissions: true,
+      nativeTransport: transport,
+    } satisfies HostRuntimeDeps)
+    new IpcGatewayService(ctx)
+    const osBridge = new OSBridgeService(ctx)
+
+    let changedCount = 0
+    osBridge.setWin32MonitorsChangedHandler(() => {
+      changedCount += 1
+    })
+
+    transport.emitMockEvent('mirror.delta', { snapshotEpoch: 1, monitors: [mon1] })
+    expect(changedCount).toBe(1)
+
+    // WorkArea-only delta and identical delta must stay silent.
+    transport.emitMockEvent('mirror.delta', { snapshotEpoch: 2, monitors: [mon1WorkChanged] })
+    transport.emitMockEvent('mirror.delta', { snapshotEpoch: 3, monitors: [mon1WorkChanged] })
+    expect(changedCount).toBe(1)
+
+    // Real monitor add fires the handler.
+    transport.emitMockEvent('mirror.delta', { snapshotEpoch: 4, monitors: [mon1WorkChanged, mon2] })
+    expect(changedCount).toBe(2)
+
+    // refreshNativeMirror and setDisplaySnapshotAndRefresh apply snapshot fields.
+    const ok = await osBridge.setDisplaySnapshotAndRefresh([
+      {
+        id: 'd1',
+        displayKey: 'k1',
+        isPrimary: true,
+        boundsDip: { x: 0, y: 0, w: 2560, h: 1440 },
+        workAreaDip: { x: 0, y: 40, w: 2560, h: 1352 },
+        boundsPx: mon1.boundsPx,
+        workAreaPx: mon1WorkChanged.workAreaPx,
+        scaleFactor: 1.5,
+        deviceName: mon1.deviceName,
+      },
+      {
+        id: 'd2',
+        displayKey: 'k2',
+        isPrimary: false,
+        boundsDip: { x: 2560, y: 0, w: 2560, h: 1440 },
+        workAreaDip: { x: 2560, y: 40, w: 2560, h: 1352 },
+        boundsPx: mon2.boundsPx,
+        workAreaPx: mon2.workAreaPx,
+        scaleFactor: 1,
+        deviceName: mon2.deviceName,
+      },
+    ])
+    expect(ok).toBe(true)
+    expect(osBridge.listWin32Monitors()).toHaveLength(2)
+    expect(osBridge.listOpenWindows().find((w) => w.hwnd === '900')?.displayId).toBe('d2')
 
     await ctx.fiber.dispose()
   })

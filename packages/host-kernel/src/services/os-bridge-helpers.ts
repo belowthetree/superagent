@@ -7,6 +7,7 @@ import type {
   OsAppInfo,
   OsFileInfo,
   OsWindowInfo,
+  SimpleRect,
 } from '@superagent/shared'
 import { fuzzyMatchScore } from '@superagent/shared'
 import {
@@ -616,4 +617,22 @@ export function computeTrayPopupDimensions(
     w: Math.min(maxWindowWidth, Math.max(180, Math.ceil(contentWidth + TRAY_CHROME_W))),
     h: TRAY_SINGLE_ROW_H,
   }
+}
+
+export function buildWin32MonitorsSignature(
+  monitors: ReadonlyArray<{
+    hmonitor?: string
+    deviceName?: string
+    isPrimary?: boolean
+    boundsPx: SimpleRect
+    scaleFactor: number
+  }>
+): string {
+  return monitors
+    .map(
+      (m) =>
+        `${m.hmonitor ?? ''}:${(m.deviceName ?? '').toLowerCase()}:${m.isPrimary ? 1 : 0}:${m.boundsPx.x},${m.boundsPx.y},${m.boundsPx.w},${m.boundsPx.h}:${Math.round(m.scaleFactor * 100)}`
+    )
+    .sort()
+    .join('|')
 }
