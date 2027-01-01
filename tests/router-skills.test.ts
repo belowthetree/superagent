@@ -104,13 +104,14 @@ async function createRouterSkillEnv(opts?: {
 }
 
 describe('Router Agent Skills System', () => {
-  it('ships 6 complete built-in tool guide skills covering router, desktop, widget/memory, and mcp/plugin families', () => {
-    expect(BUILTIN_ROUTER_SKILLS).toHaveLength(6)
+  it('ships 7 complete built-in tool guide skills covering router, plugin development, desktop, widget/memory, and mcp/plugin families', () => {
+    expect(BUILTIN_ROUTER_SKILLS).toHaveLength(7)
     const ids = BUILTIN_ROUTER_SKILLS.map((s) => s.id)
     expect(ids).toEqual([
       'guide-router-workspace',
       'guide-router-comm',
       'guide-router-triggers',
+      'guide-plugin-development',
       'guide-desktop-windows',
       'guide-widgets-memory',
       'guide-mcp-plugins',
@@ -130,17 +131,26 @@ describe('Router Agent Skills System', () => {
     expect(BUILTIN_ROUTER_SKILLS.find((s) => s.id === 'guide-router-comm')?.content).toContain(
       'router.comm.delegate_router'
     )
+    const pluginDevSkill = BUILTIN_ROUTER_SKILLS.find((s) => s.id === 'guide-plugin-development')?.content ?? ''
+    expect(pluginDevSkill).toContain('DeskPluginManifest')
+    expect(pluginDevSkill).toContain('superagent-deskp-v2')
+    expect(pluginDevSkill).toContain('edge-dock')
+    expect(pluginDevSkill).toContain('pnpm pack:plugin')
+    expect(pluginDevSkill).toContain('runTier1HostScript')
+    expect(pluginDevSkill).toContain('14 项')
+    expect(pluginDevSkill).toContain('2000ms')
   })
 
   it('matches skills against router toolPolicy and installed MCP/plugin tools', async () => {
     const { agent, agentRouter } = await createRouterSkillEnv()
 
-    // Default router (only router.* allowed) enables the 3 router guides; others are tools-unavailable
+    // Default router (only router.* allowed) enables the 3 router guides + plugin dev guide; others are tools-unavailable
     const defaultEnabled = await agentRouter.listSkills(DEFAULT_SEARCH_ROUTER_ID)
     expect(defaultEnabled.map((s) => s.id)).toEqual([
       'guide-router-workspace',
       'guide-router-comm',
       'guide-router-triggers',
+      'guide-plugin-development',
     ])
     const defaultAll = await agentRouter.listSkills(DEFAULT_SEARCH_ROUTER_ID, {
       includeDisabled: true,
@@ -349,6 +359,13 @@ describe('Router Agent Skills System', () => {
     expect(readRes.ok).toBe(true)
     expect(readRes.skill.content).toContain('router.trigger.probe')
 
+    const readPluginDev = (await readTool.execute({ skillId: 'guide-plugin-development' }, routerCtx)) as {
+      ok: boolean
+      skill: { id: string; content: string }
+    }
+    expect(readPluginDev.ok).toBe(true)
+    expect(readPluginDev.skill.content).toContain('superagent-deskp-v2')
+
     // Deny skill and verify tool enforces policy
     await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {
       skillPolicy: { enabled: true, deny: ['guide-router-triggers'] },
@@ -372,7 +389,7 @@ describe('Router Agent Skills System', () => {
 
     // Viewer detail reports enabledSkillCount
     const detail = await agentRouter.getViewerDetail(DEFAULT_SEARCH_ROUTER_ID)
-    expect(detail?.builtinPipeline.enabledSkillCount).toBe(3)
+    expect(detail?.builtinPipeline.enabledSkillCount).toBe(4)
 
     // 1) Normal trusted-user direct /<skill-id> preload injects both <available_skills> and <invoked_skill>
     const res1 = await agentRouter.dispatchFromSearch(DEFAULT_SEARCH_ROUTER_ID, {
@@ -542,6 +559,19 @@ describe('Router Agent Skills System', () => {
     expect(reEnablePreview.find((s) => s.id === 'guide-desktop-windows')?.disabledReason).toBe(
       'tools-unavailable'
     )
+    expect(reEnablePreview.find((s) => s.id === 'guide-plugin-development')?.disabledReason).toBe(
+      'tools-unavailable'
+    )
+
+    // Widget-only draft router enables guide-plugin-development without router.comm.* / router.session.*
+    const widgetOnlyPreview = await agentRouter.listSkills(router.id, {
+      includeDisabled: true,
+      draftOverride: {
+        toolPolicy: { allow: ['widget.*'], includeDesktopTools: true },
+        skillPolicy: { enabled: true },
+      },
+    })
+    expect(widgetOnlyPreview.find((s) => s.id === 'guide-plugin-development')?.enabled).toBe(true)
 
     // listSkills(undefined, { query, tag }) filters properly
     const filteredAll = await agentRouter.listSkills(undefined, { query: 'github', tag: 'trigger' })

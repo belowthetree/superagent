@@ -13,10 +13,12 @@ description: 在 superagent 仓库中开发、修改、调试或新增任何模�
 ## 1. 开发前阅读流程
 
 1. **定界范围**：确认本次任务涉及哪些包、进程（Main / Preload / Renderer / UtilityProcess / Mobile / Relay）或功能专题。**采用渐进式阅读，只读相关的 1–3 篇文档，不要把整个 `docs/` 全量读入上下文。**
-2. **先看全局入口（跨模块或首次接触时）**：扫读 `docs/README.md`，确认 Monorepo 依赖图、运行时进程拓扑、Host/Client Cordis 服务清单与 9 类渲染器窗口角色。
+2. **先看全局入口（跨模块或首次接触时）**：扫读 `docs/README.md`，确认 Monorepo 依赖图、运行时进程拓扑、Host/Client Cordis 服务清单与 10 类渲染器窗口角色（含 `tray-popup`）。
 3. **必读对应 `docs/modules/*.md`**：先读受影响模块对应的参考文档，掌握精确文件路径、导出边界、上下游交互与关联测试文件，再定向读取源码核实细节。
 4. **涉及行为规范或新增机制时补读 `docs/01–19`**：例如修改窗口布局、多屏、贴边抽屉、智体/多路由 Hook/记忆/技能、多 Agent 页签、通知中心、远程 ACL、沙箱安全或 Rust 原生底座时，补读对应专题文档了解设计意图与边界条件。
-5. **联动外观技能**：若改动涉及界面视觉、颜色/主题 token、圆角/阴影/排版、图标配色、`desk-*` / `m-*` 组件类或沙箱样式，**同时加载 `.agents/skills/ui-appearance/SKILL.md`（UI Appearance 技能）**。
+5. **联动专项技能**：
+   - 若改动涉及界面视觉、颜色/主题 token、圆角/阴影/排版、图标配色、`desk-*` / `m-*` 组件类或沙箱样式，**同时加载 `.agents/skills/ui-appearance/SKILL.md`（UI Appearance 技能）**。
+   - 若改动涉及插件清单（`DeskPluginManifest`）、Tier 0/1/2 沙箱、Sandbox SDK、挂载模式（`canvas-widget` / `edge-dock`）或 `.deskp` 打包，**同时加载 `.agents/skills/plugin-development/SKILL.md`（plugin-development 技能）**。
 
 ## 2. 模块与文档路由地图
 
@@ -28,7 +30,7 @@ description: 在 superagent 仓库中开发、修改、调试或新增任何模�
 | `packages/shared`（类型契约、Zod Schema、布局/多屏/安全纯算法） | `docs/modules/shared.md` | `01`、`02`、`06`、`08`、`18` |
 | `packages/preload`（`window.deskHost` / `window.superagent` 桥） | `docs/modules/preload.md` | `01`、`02` |
 | `packages/host-kernel`（`bootstrap.ts`、19 个 `services/*`、Tier 1/2 沙箱、`tier2-worker.ts`、`native/*.c`） | `docs/modules/host-kernel.md` | `01`、`02`、`04`、`06`、`10`、`15`、`19` |
-| `packages/client-shell`（Client Cordis、9 类窗口角色路由与懒加载、`compositor/*`、恢复页） | `docs/modules/client-shell.md` | `01`、`03`、`06`、`18` |
+| `packages/client-shell`（Client Cordis、10 类窗口角色路由与懒加载、`compositor/*`、恢复页） | `docs/modules/client-shell.md` | `01`、`03`、`06`、`18` |
 | `packages/builtin-plugins` 骨架与桌面插件（`host.ts`、`client/*`、WM、切换器、文件浏览器、Spotlight、Launchpad、顶栏、壁纸、示例挂件） | `docs/modules/builtin-plugins.md` | `02`、`03`、`04`、`08`、`09` |
 | `plugin-llm-router` & `plugin-agent`（LLM 路由、ReAct/ACP/Codex、双向 MCP、`router/`、`router-viewer/`） | `docs/modules/agent-and-router.md` | `07`、`11`、`12`、`13`、`14`、`15`、`16` |
 | `packages/remote-protocol`、`packages/remote-relay`、`plugin-remote-bridge`（Noise `NK`、零知识中继、PC 网桥与 ACL） | `docs/modules/remote-bridge-and-protocol.md` | `17` |
@@ -49,10 +51,10 @@ description: 在 superagent 仓库中开发、修改、调试或新增任何模�
 
 1. **`@superagent/shared` 双出口边界**：Main / Preload / 测试走 `packages/shared/src/index.ts`（含 `zod` Schema）；Renderer 由 `electron.vite.config.ts` 别名指向 `packages/shared/src/client.ts`（**不含 `zod` 运行时**）。新增供渲染端消费的类型或纯函数必须从 `src/client.ts` 导出，且严禁把 `zod` 校验代码引入 `client.ts`。
 2. **单向依赖与运行期装配**：`@superagent/shared` 零 Workspace 依赖；`host-kernel` 仅在 `types.ts` 声明服务契约，由 `bootstrap.ts` 运行期装配 `@superagent/builtin-plugins/host`。禁止引入包间循环依赖。
-3. **渲染器按角色拆包**：`client-shell` 按 9 类 `WindowRole` 通过 `@superagent/builtin-plugins/client/*`（13 个细粒度分包）`React.lazy()` 懒加载，KaTeX 样式仅在 `agent-home` / `agent-panel` 引入；勿把重型依赖或整包入口打进所有窗口。
+3. **渲染器按角色拆包**：`client-shell` 按 10 类 `WindowRole`（含 `tray-popup`）通过 `@superagent/builtin-plugins/client/*`（13 个细粒度分包）`React.lazy()` 懒加载，KaTeX 样式仅在 `agent-home` / `agent-panel` 引入；勿把重型依赖或整包入口打进所有窗口。
 4. **Cordis 生命周期与热重启**：宿主 RPC 统一经 `ctx.gateway.expose()` 注册、总线订阅经 `subscribeBus()`，随调用方 fiber 自动注销以兼容 `shell.rebootHost` 热重启；事件广播经 `cordis:set-subs` 按窗过滤。变更跨进程协议时同步核对 `packages/shared/src/rpc-protocol.ts`、`packages/preload` 与 `IpcGatewayService`。
 5. **沙箱与远程安全边界**：主壳走 `window.deskHost`，Tier 1/2 沙箱走 `window.superagent` 并经 `SandboxHostService` 权限拦截；远程连接受 9 项 `REMOTE_PERMISSIONS` 白名单 ACL 约束（默认关闭 `desktop.control`）。勿绕过校验或私自放宽白名单。
-6. **Win32 绑定与测试安全**：Vitest 运行在 `node` 环境，`HostRuntimeDeps` 默认 `disableWin32Mutations` 禁止修改宿主机真实窗口、任务栏与 AppBar；新增 Win32 逻辑必须遵守该开关并复用 `os-win32-ffi.ts` 模块级缓存绑定。
+6. **Win32 绑定与测试安全**：Vitest 运行在 `node` 环境，`HostRuntimeDeps` 默认 `disableWin32Mutations` 禁止修改宿主机真实窗口、任务栏与 AppBar；新增 Win32 逻辑必须遵守该开关并经 `OSBridgeService` / `NativeCoreTransport` / `sa-inproc-shim.node` 原生底座（Phase B 已移除 `koffi` 与旧 `os-win32-ffi.ts`）。
 7. **配置叠加与持久化**：配置走 `desk.bundle.yml` + `desk.patch.yml` 叠加与原子写盘（保留 `.bak` 供看门狗回滚）；运行时数据集中在 `userdata/`，不要直接改写或提交用户本地运行数据。
 8. **界面外观规范**：涉及任何视觉/样式改动，严格遵守 `.agents/skills/ui-appearance/SKILL.md` 及 `tests/flat-ui-guard.test.ts` 守护测试。
 

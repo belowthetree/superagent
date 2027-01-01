@@ -109,6 +109,72 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
 - 停用优于删除：暂时不需要时优先调用 \`router.trigger.toggle({ triggerId, enabled: false })\`；确认彻底废弃再 \`router.trigger.delete\`。`,
   },
   {
+    id: 'guide-plugin-development',
+    name: '插件编写与打包开发指引',
+    description: '编写 superagent 插件（Tier 0/1/2、桌面挂件与顶部贴边抽屉、Sandbox SDK、路由扩展与 .deskp v2 预构建打包）的规范、安全边界与派发指引',
+    source: 'builtin',
+    tags: ['plugin', 'widget', 'sandbox', 'deskp', 'development', 'guide'],
+    requiredTools: ['widget.*', 'router.comm.*', 'router.session.*'],
+    priority: 70,
+    content: `# 插件编写与打包开发指引
+
+## 一、执行路径选择
+1. **轻量桌面挂件 / 顶部贴边抽屉（Tier 1）**：若当前路由已放行 \`widget.*\`，配合 \`guide-widgets-memory\` 直接走 \`widget.create\`，或 \`widget.list\` → \`widget.get_source\` → \`widget.modify\` / \`widget.repair\`。
+2. **Tier 2 独立进程重型插件（\`.deskp\` v2）或 Tier 0 官方内置插件**：配合 \`guide-router-workspace\` / \`guide-router-comm\` 选定合适代码子智能体派发工作区子会话开发，并在派发提示词中附带下方清单契约、安全红线与打包验证要求。
+3. **开发咨询**：仅询问插件写法时，直接按本指引给出选型建议与最小骨架。
+
+## 二、形态选型表
+
+| 层级 | 前端容器 | 后端环境 | 分发形式 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tier 0** | 宿主同树按 \`WindowRole\` 懒加载 | 主进程 Host Cordis \`Service\` | 仓库 \`packages/builtin-plugins\` | 官方核心桌面与路由能力 |
+| **Tier 1** | 跨源 \`iframe\`（\`plugin://<id>/index.html\`） | 无自动后端（\`runTier1HostScript\` 仅预留原语，不自动执行） | \`source-jit\` / \`superagent-deskp-v1\` | 单文件轻量挂件、AI 即时生成 |
+| **Tier 2** | 独立 \`WebContentsView\` | 独立 \`utilityProcess\` + \`node:vm\` | \`prebuilt-bundle\` / \`superagent-deskp-v2\` | 含纯 JS/TS npm 依赖、需强隔离与熔断 |
+
+- **UI 挂载模式（\`mountMode\`）**：已落地 \`canvas-widget\`（画布网格）与 \`edge-dock\`（顶部贴边自动隐藏抽屉）；\`routerDetailViews\` 当前仅 \`target: 'trigger'\` 已接线落地（\`hook\` / \`workspace\` / \`router\` 仅契约预留）。\`floating-window\` / \`overlay\` / \`headless\` 当前仅类型契约预留，宿主尚未实现独立容器分支。
+
+## 三、\`DeskPluginManifest\` 与最小权限
+- **\`id\`**：匹配 \`/^[a-z0-9][a-z0-9._-]{1,63}$/\`，禁含 \`..\`、\`/\`、\`\\\`；第三方严禁 \`builtin.\` 前缀或 \`builtin: true\`。
+- **\`defaultRect\`**：\`{ x, y, w, h, minW?, minH?, frameless? }\`（\`w > 0\`、\`h > 0\`）。
+- **\`edgeDock\`**：\`mountMode: 'edge-dock'\` 时提供，\`edge: 'top'\`、\`width\`（220–1200，默认 400）、\`height\`（140–800，默认 280）、\`peekWidth\`（56–260，默认 112）、\`peekHeight\`（6–24，默认 10）、\`peekLabel\`（1–32 字符）、\`hoverDelayMs\`（0–2000，默认 110）、\`hideDelayMs\`（0–5000，默认 280）、\`pinnable\`（默认 \`true\`）。
+- **\`propsSchema\`**：支持 \`string | number | boolean | color | select\`，含 \`type\`、\`default\`、\`label\` 及可选 \`options\` / \`min\` / \`max\` / \`step\` / \`description\`。
+- **16 项 \`PLUGIN_PERMISSIONS\`（最小权限声明）**：\`fs.scoped\`、\`clipboard.read\`、\`clipboard.write\`、\`clipboard.history\`、\`shell.open\`、\`os.window\`、\`sys.notify\`、\`sys.media\`、\`sys.audio\`、\`sys.quickSettings\`、\`llm.chat\`、\`bus.pub\`、\`bus.sub\`、\`router.trigger.emit\`、\`router.read\`、\`router.manage\`。其中 **14 项**属敏感权限（第三方首次调用触发弹窗授权）；**\`bus.pub\` 与 \`bus.sub\` 声明后直接放行不弹窗**。
+- \`storage.*\` 与 \`dock.*\` 无需额外权限；禁止沙箱调用 \`*.configure\` 与 \`nativeSystem.*\`。
+
+## 四、Tier 1 / Tier 2 编写与安全红线
+### Tier 1（\`source-jit\`）
+- 单文件 \`source.tsx\`，必须默认导出 React 19 函数组件 \`export default function Widget({ props, sdk, theme })\`。
+- 前端仅允许裸导入 \`react\`、\`react-dom/client\`、\`lucide-react\`（重写至 \`plugin://shared-runtime/*.js\`）；严禁 \`node:*\`、\`electron\`、\`koffi\`、第三方 npm 包以及 \`./\`、\`../\`、\`/\` 相对/绝对导入。
+- **Tier 1 \`hostJs\` 不会自动执行**：\`runTier1HostScript\` 目前仅为宿主预留 VM 原语，挂载生命周期不拉起它（\`widget.create\` 也只消费 \`manifest\` 与 \`sourceTsx\`）。需要自动后台脚本必须选用 Tier 2。
+
+### Tier 2（\`prebuilt-bundle\` / \`superagent-deskp-v2\`）
+- 标准目录：\`manifest.json\`、\`src/index.tsx\`、可选 \`src/host.ts\`、可选 \`assets/\`（禁止与保留名 \`manifest.json\` / \`bundle.js\` / \`host.js\` / \`host.cjs\` / \`source.tsx\` / \`index.html\` 冲突）。
+- 前端可打包任意纯 JS/TS npm 依赖；\`react\` / \`react/jsx-runtime\` / \`react-dom/client\` / \`lucide-react\` 必须 external 映射至 \`plugin://shared-runtime/*.js\` 以保持单 React 实例。
+- 后端 \`src/host.ts\`（编译为 \`host.cjs\`）：导出 \`export function activate(api)\` 或 \`module.exports = (api) => {}\`；**顶层加载与 \`activate\` 同步执行各有 \`2000ms\` VM 超时**；全局注入 \`superagentHost\`（\`pluginId\`、\`emitBus\`、\`emitTrigger\`、\`reportTriggerProgress\`、\`replyTriggerCommand\`、\`onTriggerCommand\`）、\`emitBus\`、受控 \`fetch\`（仅 \`method/headers/body\` 与 \`text()/json()\`，且 **\`init.body\` 仅支持 \`string\`**，非字符串会被丢弃）、定时器及 \`Buffer/URL/URLSearchParams/TextEncoder/TextDecoder\`。
+- Worker 内**无 \`storage\` / \`fs\` API**（持久化须由前端 \`sdk.storage\` / \`sdk.fs\` 处理）；未声明 \`bus.pub\` 时 \`emitBus\` 会被宿主静默丢弃。
+- 后端 \`require()\` 仅开放 10 个纯 JS 内置模块：\`buffer\`、\`events\`、\`stream\`、\`string_decoder\`、\`url\`、\`util\`、\`crypto\`、\`zlib\`、\`querystring\`、\`path\`。
+- 严禁 \`fs\`、\`child_process\`、\`net\`、\`http\`、\`https\`、\`worker_threads\`、\`vm\`、\`module\`、\`electron\`、\`koffi\`、\`.node\` 原生插件、\`process.dlopen\` 及动态 \`import()\` / 动态 \`require()\`。
+- 体积限制：\`bundleJs <= 5MB\`、\`hostCjs <= 5MB\`、\`assets <= 20MB\`；\`engines\` 需声明 \`{ superagent: ">=0.1.0 <1.0.0", sdkProtocol: 1 }\`；\`nativeAddons\` 默认禁止导入。
+- 打包命令：\`pnpm pack:plugin <pluginDir> [--out <file.deskp>] [--entry <rel>] [--host <rel>] [--include-source]\`。注意：\`scripts/superagent-pack.mjs\` 当前 \`VALID_MOUNT_MODES\` 暂未包含 \`edge-dock\`，打包顶部贴边 v2 包前需先确认并同步扩展该校验。
+
+## 五、SDK 与宿主扩展要点
+- **\`window.superagent\`（\`props.sdk\`）**：\`storage\`、\`fs\`、\`clipboard\`、\`shell\`、\`os\`、\`llm\`、\`bus\`、\`dock\`（\`getState/setPinned/collapse/setAutoHidePaused/onStateChange\`）、\`router\`、\`call\`。
+- **Phase D 原生系统能力**：\`sysNotify.*\`、\`media.*\`、\`audio.*\`、\`quickSettings.*\`、\`clipboardHistory.*\` 需经 \`sdk.call()\` 调用，同时要求声明权限并经用户授权、且宿主机 \`nativeSystem\` 对应开关已开启（默认关闭）。
+- **\`routerTriggers\`**：规范 \`providerType\` 为 \`plugin.<pluginId>.<name>\`；L1 进度快照限额：\`items <= 30\`、\`steps <= 40\`、\`detailBlocks <= 8\`、\`log-tail.lines <= 120\`、\`markdown.content <= 8000\`、\`actions <= 6\`、\`url\` 仅允许 \`http(s)://\`；通过 \`onTriggerCommand\` + \`replyTriggerCommand\` 响应 \`start | stop | probe | snapshot | detail | action\`。
+- **\`routerDetailViews\`**：当前仅 \`target: 'trigger'\` 已接线落地（\`hook\` / \`workspace\` / \`router\` 仅契约预留）；以 \`?routerDetailView=<viewId>\` 统一通过 \`<IframeSlot>\` 挂载（Tier 2 插件详情槽位同样如此）；\`props\` 注入顺序为 \`{ ...(customProps), routerId, triggerId, itemId, snapshot }\`（宿主字段不可覆盖且不合并 \`propsSchema\` 默认值）；可通过 \`URLSearchParams\` 区分普通挂件与详情视图模式。
+- **\`agentTools\` 边界**：同步为 \`plugin.<pluginId>.<toolName>\`，但当前宿主执行时会查找 Cordis RPC \`plugin.<pluginId>.tool.<toolName>\`，纯动态沙箱插件若无对应宿主处理器则调用报错。
+
+## 六、沙箱样式约束
+- 沙箱拿不到宿主 \`styles.css\`，**严禁使用 \`desk-*\` 组件类**，一律使用 \`var(--desk-*)\` 与内联 \`style\`（如 \`var(--desk-bg-surface)\`、\`var(--desk-bg-control)\`、\`var(--desk-border)\`、\`var(--desk-text-primary)\`、\`var(--desk-text-secondary)\`、\`var(--desk-accent)\`、\`var(--desk-accent-soft)\`、\`var(--desk-danger)\`、\`var(--desk-danger-soft)\`、\`var(--desk-success)\`）。
+- 扁平化规则：纯色不透明表面、无渐变、无模糊、无裸色值，数字 \`fontVariantNumeric: 'tabular-nums'\`；圆角使用 \`var(--desk-radius-xs)\`（6px）/ \`var(--desk-radius-sm)\`（8px）/ \`var(--desk-radius)\`（10px，卡片档）/ \`var(--desk-radius-lg)\`（14px），不存在 \`--desk-radius-md\`。
+- CSP 禁止外链脚本，静态资源放 \`assets/\` 并通过 \`plugin://<id>/assets/<path>\` 引用。
+
+## 七、验证步骤
+- **Tier 1**：依赖 1500ms 试挂载观察窗与报错自愈，确认无编译/运行时错误且正常卸载定时器与订阅。
+- **Tier 2**：执行 \`pnpm pack:plugin <pluginDir>\` 检查输出包与 \`bundledDependencies\` / \`sha256\`，并跑 \`tests/phase7-prebuilt-bundle.test.ts\` 与 \`tests/sandbox-and-os-bridge.test.ts\`。
+- **Tier 0**：涉及仓库代码修改时运行 \`pnpm vitest run tests/flat-ui-guard.test.ts\` 与 \`pnpm typecheck\` 及相关测试。`,
+  },
+  {
     id: 'guide-desktop-windows',
     name: '桌面环境、窗口布局与牌堆翻页指引',
     description: '操控系统窗口、多显示器、布局模式（含智能优先牌堆）与桌面主题的观察优先策略与安全准则',
