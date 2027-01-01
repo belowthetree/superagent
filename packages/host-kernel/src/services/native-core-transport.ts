@@ -1053,6 +1053,7 @@ export class MockNativeTransport implements NativeCoreTransport {
           winEEnabled: false,
           winSEnabled: false,
           winWEnabled: false,
+          winQEnabled: false,
           winTapEnabled: false,
           tilingWinEnabled: false,
           winArrowEnabled: false,

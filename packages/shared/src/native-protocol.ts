@@ -88,6 +88,7 @@ export interface NativeHookConfig {
   winEEnabled: boolean
   winSEnabled: boolean
   winWEnabled: boolean
+  winQEnabled?: boolean
   winTapEnabled: boolean
   tilingWinEnabled: boolean
   winArrowEnabled: boolean

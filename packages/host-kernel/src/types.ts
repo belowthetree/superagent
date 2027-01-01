@@ -533,6 +533,7 @@ export interface WindowManagerServiceContract {
   toggleFloating(hwnd: string): WindowManagerState
   toggleActiveFloating(): WindowManagerState
   moveFocus(dir: HyprDirection): string | null
+  cycleWindowToBottom(displayId?: string): string | null
   swapWindow(dir: HyprDirection): boolean
   moveActiveWindowToDisplay(dir: 'l' | 'r'): boolean
   moveWindowToDisplay(hwnd: string, targetDisplayId: string): boolean

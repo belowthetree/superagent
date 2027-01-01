@@ -126,6 +126,7 @@ impl WinEventCallbacks for RuntimeCallbacks {
                 | "win-e"
                 | "win-s"
                 | "win-w"
+                | "win-q"
                 | "alt-space"
                 | "outside-click"
                 | "win-arrow"

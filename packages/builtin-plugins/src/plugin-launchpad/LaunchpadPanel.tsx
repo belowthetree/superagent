@@ -1,16 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AppWindow,
   ChevronLeft,
   ChevronRight,
-  Minimize2,
   Search,
   Terminal,
   X,
 } from 'lucide-react'
 import {
-  formatDisplayBadge,
   fuzzyMatchScore,
+  type DeckState,
   type DisplayMetrics,
   type LayoutMode,
   type OsAppInfo,
@@ -18,6 +16,7 @@ import {
 } from '@superagent/shared'
 import { motionClass } from '../motion'
 import { useI18n } from '../i18n'
+import { DeckDockBar } from '../plugin-deck-hud/DeckHudOverlay'
 import {
   LAUNCHPAD_APPS_PER_PAGE,
   getLaunchpadPageItemCount,
@@ -34,11 +33,21 @@ export interface LaunchpadPanelProps {
   displays?: DisplayMetrics[]
   layoutMode?: LayoutMode
   exiting?: boolean
+  deckState?: DeckState | null
   onClose: () => void
   onLaunchApp: (target: string) => void
   onActivateWindow: (hwnd: string, wasMinimized: boolean) => void
   onCloseWindow: (hwnd: string) => void
   onResolveAppIcons?: (targets: string[]) => Promise<Record<string, string>>
+  onFocusHome?: () => void
+  onNavigate?: (dir: 'l' | 'r') => void
+  onJumpToPage?: (hwnd: string) => void
+  onToggleParkedFocus?: () => void
+  onOpenSettings?: () => void
+  onToggleExplorer?: () => void
+  showExplorerButton?: boolean
+  explorerOpen?: boolean
+  onToggleTrayOverflow?: () => void
 }
 
 const ICON_CHUNK_SIZE = 7
@@ -46,27 +55,32 @@ const WHEEL_COOLDOWN_MS = 220
 
 /**
  * 由轻按 Win 键触发的 macOS Launchpad 风格全屏应用网格，
- * 底部搭配悬浮窗口 Dock 栏，展示所有已打开窗口（包括已最小化的窗口）。
- * 在平铺模式下点击最小化窗口会将其还原并加入 Dwindle 平铺。
+ * 底部复用窗口界面的 Deck Dock 栏胶囊。
  */
 export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
   apps,
   windows,
-  displays = [],
-  layoutMode,
   exiting = false,
+  deckState,
   onClose,
   onLaunchApp,
   onActivateWindow,
-  onCloseWindow,
   onResolveAppIcons,
+  onFocusHome,
+  onNavigate,
+  onJumpToPage,
+  onToggleParkedFocus,
+  onOpenSettings,
+  onToggleExplorer,
+  showExplorerButton = false,
+  explorerOpen = false,
+  onToggleTrayOverflow,
 }) => {
   const { l, locale } = useI18n()
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [resolvedIcons, setResolvedIcons] = useState<Record<string, string>>({})
-  const [hoveredWinHwnd, setHoveredWinHwnd] = useState<string | null>(null)
   const requestedIconsRef = useRef<Set<string>>(new Set())
   const searchRef = useRef<HTMLInputElement>(null)
   const gridRef = useRef<HTMLDivElement>(null)
@@ -301,106 +315,71 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     jumpToPage(forward ? safePage + 1 : safePage - 1, false)
   }
 
-  const renderDockItem = (win: OsWindowInfo) => {
-    const isHovered = hoveredWinHwnd === win.hwnd
-    const displayBadge = formatDisplayBadge(win.displayId, displays)
-    const hint = win.isMinimized
-      ? layoutMode === 'tiling'
-        ? l('已最小化 · 点击还原并加入平铺', 'Minimized · Click to restore into tiling')
-        : l('已最小化 · 点击还原', 'Minimized · Click to restore')
-      : win.isForeground
-        ? l('当前焦点窗口', 'Focused window')
-        : l('点击切换焦点', 'Click to focus')
+  const isDeckActive = Boolean(deckState?.active)
+  const effectiveDeckState = useMemo<DeckState>(() => {
+    if (deckState?.active) return deckState
+    const pages = visibleWindows.map((win) => ({
+      hwnd: win.hwnd,
+      title: win.title,
+      processName: win.processName,
+      iconDataUrl: win.iconDataUrl,
+    }))
+    const minimizedPages = minimizedWindows.map((win) => ({
+      hwnd: win.hwnd,
+      title: win.title,
+      processName: win.processName,
+      iconDataUrl: win.iconDataUrl,
+    }))
+    const fgIdx = visibleWindows.findIndex((win) => win.isForeground)
+    const activeIndex = fgIdx >= 0 ? fgIdx : 0
+    return {
+      displayId: deckState?.displayId ?? 'primary',
+      active: true,
+      hasHome: false,
+      phase: 'deck',
+      pagerSide: deckState?.pagerSide ?? 'right',
+      peekWidthDip: 0,
+      pages,
+      minimizedPages,
+      activeIndex,
+      activeHwnd: pages[activeIndex]?.hwnd,
+      showDeckHud: true,
+      deckHudSize: deckState?.deckHudSize,
+    }
+  }, [deckState, visibleWindows, minimizedWindows])
 
-    return (
-      <div
-        key={win.hwnd}
-        className="relative flex flex-col items-center group"
-        onMouseEnter={() => setHoveredWinHwnd(win.hwnd)}
-        onMouseLeave={() => setHoveredWinHwnd((cur) => (cur === win.hwnd ? null : cur))}
-      >
-        {isHovered && (
-          <div
-            className="absolute bottom-[calc(100%+12px)] px-2.5 py-1.5 text-[11px] whitespace-nowrap pointer-events-none flex flex-col items-center gap-0.5 z-20 desk-popover"
-          >
-            <div className="font-medium max-w-[240px] truncate flex items-center gap-1.5">
-              <span>{win.title || win.processName || l('未命名窗口', 'Untitled window')}</span>
-              {displayBadge && <span className="desk-chip">{displayBadge}</span>}
-            </div>
-            <div className="text-[10px]" style={{ color: win.isMinimized ? 'var(--desk-warning)' : 'var(--desk-text-secondary)' }}>
-              {win.processName ? `${win.processName} · ` : ''}
-              {hint}
-            </div>
-          </div>
-        )}
+  const handleDockFocusHome = () => {
+    if (isDeckActive && onFocusHome) {
+      onFocusHome()
+      return
+    }
+    onClose()
+  }
 
-        <button
-          onClick={() => onCloseWindow(win.hwnd)}
-          title={l('关闭窗口', 'Close window')}
-          aria-label={l('关闭 {title}', 'Close {title}', { title: win.title })}
-          className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full hidden group-hover:flex items-center justify-center z-10 cursor-pointer"
-          style={{
-            background: 'var(--desk-danger)',
-            color: 'var(--desk-text-on-accent)',
-          }}
-        >
-          <X size={10} />
-        </button>
+  const handleDockJumpToPage = (hwnd: string) => {
+    if (isDeckActive && onJumpToPage) {
+      onJumpToPage(hwnd)
+      return
+    }
+    const target = openWindows.find((win) => win.hwnd === hwnd)
+    onActivateWindow(hwnd, Boolean(target?.isMinimized))
+    onClose()
+  }
 
-        <button
-          onClick={() => {
-            onActivateWindow(win.hwnd, Boolean(win.isMinimized))
-            onClose()
-          }}
-          className="relative w-12 h-12 rounded-[var(--desk-radius-lg)] flex items-center justify-center cursor-pointer transition-transform duration-[var(--desk-duration-base)]"
-          style={{
-            transform: isHovered ? 'translateY(-8px) scale(1.16)' : 'translateY(0) scale(1)',
-            background: 'var(--desk-bg-control)',
-            border: win.isForeground
-              ? '1.5px solid var(--desk-accent)'
-              : '1px solid var(--desk-border)',
-            opacity: win.isMinimized ? 0.78 : 1,
-          }}
-        >
-          {win.iconDataUrl ? (
-            <img
-              src={win.iconDataUrl}
-              alt=""
-              className="w-8 h-8 object-contain"
-              style={win.isMinimized ? { filter: 'grayscale(0.3)' } : undefined}
-              draggable={false}
-            />
-          ) : (
-            <AppWindow size={22} style={{ color: 'var(--desk-text-primary)' }} />
-          )}
-          {win.isMinimized && (
-            <span
-              className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full flex items-center justify-center"
-              style={{
-                background: 'var(--desk-warning)',
-                color: 'var(--desk-text-on-accent)',
-              }}
-              title={l('已最小化', 'Minimized')}
-            >
-              <Minimize2 size={9} />
-            </span>
-          )}
-        </button>
-
-        <span
-          className="mt-1 rounded-full transition-all duration-[var(--desk-duration-fast)]"
-          style={{
-            width: win.isForeground ? 14 : 4,
-            height: 4,
-            background: win.isForeground
-              ? 'var(--desk-accent)'
-              : win.isMinimized
-                ? 'var(--desk-warning)'
-                : 'var(--desk-text-secondary)',
-          }}
-        />
-      </div>
-    )
+  const handleDockNavigate = (dir: 'l' | 'r') => {
+    if (isDeckActive && onNavigate) {
+      onNavigate(dir)
+      return
+    }
+    const pages = effectiveDeckState.pages
+    if (pages.length === 0) return
+    const delta = dir === 'r' ? 1 : -1
+    const nextIdx = (effectiveDeckState.activeIndex + delta + pages.length) % pages.length
+    const target = pages[nextIdx]
+    if (target) {
+      onActivateWindow(target.hwnd, false)
+      onClose()
+    }
   }
 
   return (
@@ -418,7 +397,7 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
     >
       {/* 居中扁平白色卡片：承载搜索栏、分页应用网格与页码指示器 */}
       <div
-        className={`w-full max-w-[960px] flex-1 max-h-[calc(100vh-170px)] flex flex-col items-center justify-between px-6 py-5 desk-modal ${motionClass(exiting, 'pop')}`}
+        className={`w-full max-w-[960px] flex-1 max-h-[calc(100vh-140px)] flex flex-col items-center justify-between px-6 py-5 desk-modal ${motionClass(exiting, 'pop')}`}
         onMouseDown={(e) => {
           if (e.target === e.currentTarget) e.stopPropagation()
         }}
@@ -567,45 +546,23 @@ export const LaunchpadPanel: React.FC<LaunchpadPanelProps> = ({
         </div>
       </div>
 
-      {/* 底部扁平白色悬浮窗口 Dock（包含最小化在内的所有已打开窗口） */}
-      <div className="flex flex-col items-center gap-1.5 max-w-full mt-3">
-        <div
-          className={`flex items-end gap-2.5 px-4 pt-2.5 pb-2 max-w-[92vw] overflow-x-auto desk-popover ${motionClass(exiting, 'pop')}`}
-        >
-          {openWindows.length === 0 ? (
-            <div className="px-4 py-2.5 text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
-              {l('当前没有打开的窗口', 'No open windows')}
-            </div>
-          ) : (
-            <>
-              {visibleWindows.map(renderDockItem)}
-              {visibleWindows.length > 0 && minimizedWindows.length > 0 && (
-                <div
-                  className="w-px h-9 self-center mx-1 shrink-0"
-                  style={{ background: 'var(--desk-separator)' }}
-                  title={l('最小化窗口', 'Minimized windows')}
-                />
-              )}
-              {minimizedWindows.map(renderDockItem)}
-            </>
-          )}
-        </div>
-        <div
-          className="text-[10.5px] px-2.5 py-0.5 rounded-full"
-          style={{
-            background: 'var(--desk-bg-surface-strong)',
-            color: 'var(--desk-text-secondary)',
-            border: '1px solid var(--desk-border)',
-          }}
-        >
-          {l(
-            'Win 打开/收起 · Alt+空格 搜索 · 点击 Dock 图标切换窗口',
-            'Win Toggle · Alt+Space Search · Click Dock icon to switch'
-          )}
-          {layoutMode === 'tiling'
-            ? l('（最小化窗口将还原并加入平铺）', ' (minimized windows restore into tiling)')
-            : ''}
-        </div>
+      {/* 底部复用窗口界面的 Deck Dock 栏胶囊 */}
+      <div className="w-full flex items-center justify-center mt-3 pointer-events-none">
+        <DeckDockBar
+          deckState={effectiveDeckState}
+          className={motionClass(exiting, 'pop')}
+          style={{ pointerEvents: exiting ? 'none' : 'auto' }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onFocusHome={handleDockFocusHome}
+          onNavigate={handleDockNavigate}
+          onJumpToPage={handleDockJumpToPage}
+          onToggleParkedFocus={isDeckActive ? onToggleParkedFocus : undefined}
+          onOpenSettings={onOpenSettings}
+          onToggleExplorer={onToggleExplorer}
+          showExplorerButton={showExplorerButton}
+          explorerOpen={explorerOpen}
+          onToggleTrayOverflow={onToggleTrayOverflow}
+        />
       </div>
     </div>
   )

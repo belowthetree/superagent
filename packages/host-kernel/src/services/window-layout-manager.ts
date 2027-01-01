@@ -85,6 +85,8 @@ export interface WindowLayoutManagerDeps {
   minimizeWindow?: (hwnd: string) => boolean
   maximizeWindow?: (hwnd: string) => boolean
   restoreWindow?: (hwnd: string) => boolean
+  placeWindowAfter?: (hwnd: string, insertAfterHwnd: string) => boolean
+  demoteWindowInMru?: (hwnd: string) => void
   isWindowMaximized?: (hwnd: string) => boolean
   parkWindowOffscreen?: (hwnd: string, sizePx: { w: number; h: number }) => boolean
   onParkedWindowsChanged?: (
@@ -2975,6 +2977,111 @@ export class WindowLayoutManager {
     const last = this.lastFocusedByDisplay.get(displayId)
     if (last && leaves.includes(last)) return last
     return leaves[0]
+  }
+
+  cycleActiveWindowToBottom(displayId?: string): string | null {
+    this.clearForegroundSettleTimer()
+    const activeDisplayId = this.resolveNavDisplayId(displayId)
+    const activeMode = this.getEffectiveMode(activeDisplayId)
+    if (activeMode === 'agent-deck') {
+      const deck = this.getOrCreateDeck(activeDisplayId)
+      const hasHome = this.isPrimaryDeckDisplay(activeDisplayId)
+      const prevPhase = !hasHome && isHomeContainerPhase(deck.phase) ? 'deck' : deck.phase
+      const prevActiveHwnd = deck.pageOrder[deck.activeIndex] ?? null
+      const res = reduceDeckNavigation(
+        {
+          phase: prevPhase,
+          pageOrder: deck.pageOrder,
+          activeIndex: deck.activeIndex,
+          lastActiveIndex: deck.lastActiveIndex,
+        },
+        { type: 'cycle-bottom' },
+        this.deckConfig,
+        { hasHome, lastNonHomePhase: deck.lastNonHomePhase }
+      )
+      if (!res.changed) return deck.pageOrder[deck.activeIndex] ?? null
+      deck.phase = res.phase
+      deck.pageOrder = res.pageOrder
+      deck.activeIndex = res.activeIndex
+      deck.lastActiveIndex = res.lastActiveIndex
+      if (res.phase === 'deck' || res.phase === 'expanded') deck.lastNonHomePhase = res.phase
+      this.activeDeckDisplayId = activeDisplayId
+      this.deps.onDisplayActivity?.(activeDisplayId, 'deck-operation')
+      const nextActiveHwnd = deck.pageOrder[deck.activeIndex] ?? null
+      if (
+        prevActiveHwnd &&
+        nextActiveHwnd &&
+        prevActiveHwnd !== nextActiveHwnd &&
+        !isHomeContainerPhase(prevPhase) &&
+        prevPhase !== 'desktop'
+      ) {
+        this.deps.demoteWindowInMru?.(prevActiveHwnd)
+      }
+      const state = this.applyDeckLayout(activeDisplayId, 'deck:cycle-bottom', {
+        animateSlide: false,
+        focusActive: true,
+      })
+      return state.activeHwnd ?? nextActiveHwnd
+    }
+
+    const all = this.deps.listWindows()
+    const eligible = all.filter(
+      (w) =>
+        !w.isMinimized &&
+        !w.isSuperagent &&
+        w.windowRole === 'managed' &&
+        !this.uipiRejected.has(w.hwnd) &&
+        !this.resolveDynamicFollowerStatus(w.hwnd, all).isFollower
+    )
+    if (eligible.length < 2) return null
+
+    const onDisplay = activeDisplayId
+      ? eligible.filter((w) => w.displayId === activeDisplayId)
+      : eligible
+    const candidates = onDisplay.length >= 2 ? onDisplay : eligible
+
+    const liveFg = this.deps.getForegroundHwnd?.() ?? null
+    const curHwnd =
+      (liveFg && candidates.some((w) => w.hwnd === liveFg) ? liveFg : null) ??
+      candidates.find((w) => w.isForeground)?.hwnd ??
+      (this.focusedHwnd && candidates.some((w) => w.hwnd === this.focusedHwnd)
+        ? this.focusedHwnd
+        : null) ??
+      candidates[0].hwnd
+    const curIdx = Math.max(0, candidates.findIndex((w) => w.hwnd === curHwnd))
+    const nextHwnd = candidates[(curIdx + 1) % candidates.length].hwnd
+    const others = candidates.filter((w) => w.hwnd !== curHwnd)
+    const anchorHwnd = others[others.length - 1]?.hwnd
+    if (!anchorHwnd || nextHwnd === curHwnd) return null
+
+    const curDisplayId =
+      candidates.find((w) => w.hwnd === curHwnd)?.displayId ?? activeDisplayId
+    const nextDisplayId =
+      candidates.find((w) => w.hwnd === nextHwnd)?.displayId ?? activeDisplayId
+    if (activeMode === 'tiling' || this.getEffectiveMode(curDisplayId) === 'tiling') {
+      const curMax = this.maximizedByDisplay.get(curDisplayId)
+      if (curMax === curHwnd) {
+        this.maximizedByDisplay.set(curDisplayId, null)
+        this.applyDwindleTree('focus-unmaximize', curDisplayId, undefined, false)
+      }
+      if (nextDisplayId !== curDisplayId) {
+        const nextMax = this.maximizedByDisplay.get(nextDisplayId)
+        if (nextMax && nextMax !== nextHwnd) {
+          this.maximizedByDisplay.set(nextDisplayId, null)
+          this.applyDwindleTree('focus-unmaximize', nextDisplayId, undefined, false)
+        }
+      }
+    }
+
+    this.deps.placeWindowAfter?.(curHwnd, anchorHwnd)
+    this.deps.demoteWindowInMru?.(curHwnd)
+    this.deps.focusWindow?.(nextHwnd)
+    this.focusedHwnd = nextHwnd
+    this.lastFocusedByDisplay.set(nextDisplayId, nextHwnd)
+    this.lastAction = 'cycle-bottom'
+    this.deps.onDisplayActivity?.(nextDisplayId, 'wm-operation')
+    this.deps.emitState(this.getState())
+    return nextHwnd
   }
 
   moveFocus(dir: HyprDirection): string | null {

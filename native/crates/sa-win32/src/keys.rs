@@ -20,7 +20,7 @@ mod imp {
     use serde_json::json;
     use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use windows::core::{w, BSTR};
@@ -71,7 +71,7 @@ mod imp {
     const CHILDID_SELF: i32 = 0;
     const MAX_OVERLAY_KEEP: usize = 8;
 
-    fn pack_config(cfg: KeyHookConfig) -> u8 {
+    fn pack_config(cfg: KeyHookConfig) -> u16 {
         (if cfg.alt_tab_enabled { 1 << 0 } else { 0 })
             | (if cfg.win_d_enabled { 1 << 1 } else { 0 })
             | (if cfg.win_e_enabled { 1 << 2 } else { 0 })
@@ -80,9 +80,10 @@ mod imp {
             | (if cfg.win_tap_enabled { 1 << 5 } else { 0 })
             | (if cfg.tiling_win_enabled { 1 << 6 } else { 0 })
             | (if cfg.win_arrow_enabled { 1 << 7 } else { 0 })
+            | (if cfg.win_q_enabled { 1 << 8 } else { 0 })
     }
 
-    fn unpack_config(bits: u8) -> KeyHookConfig {
+    fn unpack_config(bits: u16) -> KeyHookConfig {
         KeyHookConfig {
             alt_tab_enabled: (bits & (1 << 0)) != 0,
             win_d_enabled: (bits & (1 << 1)) != 0,
@@ -92,6 +93,7 @@ mod imp {
             win_tap_enabled: (bits & (1 << 5)) != 0,
             tiling_win_enabled: (bits & (1 << 6)) != 0,
             win_arrow_enabled: (bits & (1 << 7)) != 0,
+            win_q_enabled: (bits & (1 << 8)) != 0,
         }
     }
 
@@ -123,7 +125,7 @@ mod imp {
         start_menu_takeover: AtomicBool,
         last_start_menu_tick: AtomicU64,
         electron_pid: u32,
-        config_bits: AtomicU8,
+        config_bits: AtomicU16,
         config_gen: AtomicU64,
         reset_gen: AtomicU64,
         deaf_clear_gen: AtomicU64,
@@ -876,7 +878,7 @@ mod imp {
                 start_menu_takeover: AtomicBool::new(start_menu_takeover),
                 last_start_menu_tick: AtomicU64::new(0),
                 electron_pid,
-                config_bits: AtomicU8::new(pack_config(initial_config)),
+                config_bits: AtomicU16::new(pack_config(initial_config)),
                 config_gen: AtomicU64::new(1),
                 reset_gen: AtomicU64::new(0),
                 deaf_clear_gen: AtomicU64::new(0),
@@ -1260,7 +1262,7 @@ mod imp {
                 start_menu_takeover: AtomicBool::new(false),
                 last_start_menu_tick: AtomicU64::new(0),
                 electron_pid: 0,
-                config_bits: AtomicU8::new(pack_config(cfg)),
+                config_bits: AtomicU16::new(pack_config(cfg)),
                 config_gen: AtomicU64::new(1),
                 reset_gen: AtomicU64::new(0),
                 deaf_clear_gen: AtomicU64::new(0),
@@ -1416,6 +1418,19 @@ mod imp {
                 || false,
             );
             assert!(sw_deaf_down, "expected deaf_mode to swallow subsequent Win down");
+        }
+
+        #[test]
+        fn pack_unpack_config_roundtrips_win_q() {
+            let cfg = KeyHookConfig {
+                win_q_enabled: true,
+                win_tap_enabled: true,
+                win_arrow_enabled: true,
+                ..Default::default()
+            };
+            let bits = pack_config(cfg);
+            assert_eq!(bits & (1 << 8), 1 << 8);
+            assert_eq!(unpack_config(bits), cfg);
         }
     }
 }

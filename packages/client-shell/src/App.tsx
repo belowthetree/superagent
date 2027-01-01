@@ -1290,6 +1290,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [hookStatus, setHookStatus] = useState<AltTabHookStatus | null>(null)
   const [taskbarStatus, setTaskbarStatus] = useState<TaskbarStatus | null>(null)
   const [wmState, setWmState] = useState<WindowManagerState | null>(null)
+  const [deckState, setDeckState] = useState<DeckState | null>(null)
+  const [explorerOpen, setExplorerOpen] = useState(false)
   const [snapPreview, setSnapPreview] = useState<SnapPreviewState>({
     active: false,
     zones: [],
@@ -1376,8 +1378,10 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<OsWindowInfo[]>('os.listWindowsEnriched').then((w) => Array.isArray(w) && setWindows(w)).catch(() => undefined)
     void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<DeckState>('wm.getDeckState', myDisplayId).then((ds) => ds && setDeckState(ds)).catch(() => undefined)
+    void rpc.invoke<{ open: boolean }>('explorer.getState').then((st) => st && setExplorerOpen(Boolean(st.open))).catch(() => undefined)
     void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
-  }, [rpc, applyFocusBorder])
+  }, [rpc, applyFocusBorder, myDisplayId])
 
   const handleResolveAppIcons = useCallback(
     (targets: string[]) =>
@@ -1422,6 +1426,8 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
     void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
     void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<DeckState>('wm.getDeckState', myDisplayId).then((ds) => ds && setDeckState(ds)).catch(() => undefined)
+    void rpc.invoke<{ open: boolean }>('explorer.getState').then((st) => st && setExplorerOpen(Boolean(st.open))).catch(() => undefined)
     void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
 
     // 在延迟挂载（例如按需创建的副屏 overlay 窗口）后恢复当前激活的浮层视图：
@@ -1486,6 +1492,14 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       }),
       rpc.on<WindowManagerState>('wm:state', (s) => {
         if (s) setWmState(s)
+      }),
+      rpc.on<DeckState>('wm:deck-state', (ds) => {
+        if (!ds) return
+        if (myDisplayId && ds.displayId && ds.displayId !== myDisplayId) return
+        setDeckState(ds)
+      }),
+      rpc.on<ExplorerVisibilityEvent>('explorer:visibility-changed', (ev) => {
+        if (ev) setExplorerOpen(Boolean(ev.open))
       }),
       rpc.on<SnapPreviewState>('snap:preview', (s) => {
         if (!s) return
@@ -1647,6 +1661,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         displays={displays}
         layoutMode={wmState?.mode}
         exiting={closing}
+        deckState={deckState}
         onClose={closeOverlay}
         onLaunchApp={(target) => {
           suppressFocusRestoreOnCloseRef.current = true
@@ -1670,6 +1685,43 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             .catch(() => undefined)
         }}
         onResolveAppIcons={handleResolveAppIcons}
+        onFocusHome={() => {
+          suppressFocusRestoreOnCloseRef.current = true
+          closeOverlay()
+          void rpc.invoke('wm.deckFocusHome', myDisplayId)
+        }}
+        onNavigate={(dir) => {
+          suppressFocusRestoreOnCloseRef.current = true
+          closeOverlay()
+          void rpc.invoke('wm.deckNavigate', dir, myDisplayId)
+        }}
+        onJumpToPage={(hwnd) => {
+          suppressFocusRestoreOnCloseRef.current = true
+          closeOverlay()
+          void rpc.invoke('wm.deckJumpToPage', hwnd, myDisplayId)
+        }}
+        onToggleParkedFocus={() => {
+          suppressFocusRestoreOnCloseRef.current = true
+          closeOverlay()
+          void rpc.invoke('wm.deckToggleParkedFocus', myDisplayId)
+        }}
+        onOpenSettings={() => {
+          suppressFocusRestoreOnCloseRef.current = true
+          closeOverlay()
+          void rpc.invoke('shell.openAgentSettings')
+        }}
+        onToggleExplorer={() => {
+          suppressFocusRestoreOnCloseRef.current = true
+          closeOverlay()
+          void rpc.invoke('explorer.toggle')
+        }}
+        showExplorerButton={slots.isEnabled('file-explorer')}
+        explorerOpen={explorerOpen}
+        onToggleTrayOverflow={() => {
+          suppressFocusRestoreOnCloseRef.current = true
+          closeOverlay()
+          void rpc.invoke('shell.toggleTrayPopup', { anchor: 'dock' })
+        }}
       />
     )
   } else if (view === 'launcher') {

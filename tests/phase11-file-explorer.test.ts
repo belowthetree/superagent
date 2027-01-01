@@ -835,5 +835,13 @@ describe('Phase 11.1/11.2: FileExplorerService & Win+E mode gating', () => {
     )
     expect(defaultHtml).toContain('sa-explorer-root')
     expect(defaultHtml).not.toContain('sa-explorer-scrim')
+
+    const fs = await import('node:fs')
+    const explorerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'packages/builtin-plugins/src/plugin-file-explorer/FileExplorerWindow.tsx'),
+      'utf8'
+    )
+    expect(explorerSource).toContain('Esc / Win+E')
+    expect(explorerSource).toMatch(/if \(e\.key === 'Escape'\)[\s\S]*?closeExplorer\(\)/)
   })
 })

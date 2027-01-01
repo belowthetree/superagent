@@ -128,6 +128,9 @@ export class WindowManagerService extends Service implements WindowManagerServic
       minimizeWindow: (hwnd) => ctx.osBridge.minimizeWindow(hwnd),
       maximizeWindow: (hwnd) => ctx.osBridge.maximizeWindow(hwnd),
       restoreWindow: (hwnd) => ctx.osBridge.restoreWindow(hwnd),
+      placeWindowAfter: (hwnd, anchorHwnd) =>
+        ctx.osBridge.placeExternalWindowAfter(hwnd, anchorHwnd),
+      demoteWindowInMru: (hwnd) => ctx.osBridge.demoteWindowInMru(hwnd),
       isWindowMaximized: (hwnd) => ctx.osBridge.isWindowMaximized(hwnd),
       parkWindowOffscreen: (hwnd, sizePx) => ctx.osBridge.parkWindowOffscreen(hwnd, sizePx),
       onParkedWindowsChanged: (displayId, parked, focusedHwnd) => {
@@ -386,6 +389,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     gw.expose('wm.getDeckState', (displayId?: string) => this.getDeckState(displayId))
     gw.expose('wm.getAllDeckStates', () => this.getAllDeckStates())
     gw.expose('wm.deckNavigate', (dir: 'l' | 'r', displayId?: string) => this.deckNavigate(dir, displayId))
+    gw.expose('wm.cycleWindowToBottom', (displayId?: string) => this.cycleWindowToBottom(displayId))
     gw.expose('wm.deckExpandActive', (displayId?: string) => this.deckExpandActive(displayId))
     gw.expose('wm.deckRestoreFromExpanded', (displayId?: string) => this.deckRestoreFromExpanded(displayId))
     gw.expose('wm.deckParkActive', (displayId?: string) => this.deckParkActive(displayId))
@@ -516,6 +520,10 @@ export class WindowManagerService extends Service implements WindowManagerServic
 
   minimizeActive(): boolean {
     return this.state.layoutManager.minimizeActive()
+  }
+
+  cycleWindowToBottom(displayId?: string): string | null {
+    return this.state.layoutManager.cycleActiveWindowToBottom(displayId)
   }
 
   toggleMaximizeActive(): boolean {
@@ -752,6 +760,7 @@ export class WindowManagerService extends Service implements WindowManagerServic
     this.ownerCtx.osBridge.setWinArrowHotkeysEnabled(false)
     this.ownerCtx.osBridge.setWinEHotkeysEnabled(false)
     this.ownerCtx.osBridge.setWinWHotkeysEnabled(false)
+    this.ownerCtx.osBridge.setWinQHotkeysEnabled(false)
     while (this.state.tilingHotkeyDisposers.length > 0) {
       const dispose = this.state.tilingHotkeyDisposers.pop()
       try {
@@ -785,8 +794,16 @@ export class WindowManagerService extends Service implements WindowManagerServic
       deps.closeExplorerDeck?.({ immediate: true, restoreFocus: false })
     }
 
-    if (!hasTiling && !hasDeck) return
     const osb = this.ownerCtx.osBridge
+    if (process.platform === 'win32') {
+      osb.setWinQHotkeysEnabled(true)
+    } else {
+      this.state.tilingHotkeyDisposers.push(
+        osb.registerHotkey('Super+Q', () => wm.cycleActiveWindowToBottom())
+      )
+    }
+
+    if (!hasTiling && !hasDeck) return
 
     const bindings: Array<[string, () => void]> = []
     if (hasTiling) {

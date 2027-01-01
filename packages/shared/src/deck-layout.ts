@@ -528,6 +528,7 @@ export type DeckNavAction =
   | { type: 'restore-expanded' }
   | { type: 'focus-home' }
   | { type: 'reorder'; dir: 'l' | 'r' }
+  | { type: 'cycle-bottom' }
 
 export interface DeckNavResult extends DeckNavState {
   changed: boolean
@@ -639,6 +640,45 @@ export function reduceDeckNavigation(
       pageOrder: nextOrder,
       activeIndex: targetIdx,
       lastActiveIndex: targetIdx,
+      changed: true,
+    }
+  }
+
+  if (action.type === 'cycle-bottom') {
+    if (count === 0) {
+      return { ...input, phase, activeIndex: 0, lastActiveIndex: 0, changed: false }
+    }
+    if (isHomeContainerPhase(phase) || phase === 'desktop') {
+      const nextPhase: 'deck' | 'expanded' =
+        options?.lastNonHomePhase === 'expanded' ? 'expanded' : 'deck'
+      const targetIdx = nextPhase === 'expanded' ? 0 : cfg.rememberLastPage ? safeLast : 0
+      return {
+        phase: nextPhase,
+        pageOrder: [...input.pageOrder],
+        activeIndex: targetIdx,
+        lastActiveIndex: targetIdx,
+        changed: true,
+      }
+    }
+    if (count < 2) {
+      return {
+        ...input,
+        phase,
+        activeIndex: safeActive,
+        lastActiveIndex: safeLast,
+        changed: false,
+      }
+    }
+    const nextOrder = [
+      ...input.pageOrder.slice(safeActive + 1),
+      ...input.pageOrder.slice(0, safeActive),
+      input.pageOrder[safeActive],
+    ]
+    return {
+      phase,
+      pageOrder: nextOrder,
+      activeIndex: 0,
+      lastActiveIndex: 0,
       changed: true,
     }
   }

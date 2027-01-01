@@ -46,6 +46,7 @@ export type AltTabHookEvent =
   | { type: 'win-e' }
   | { type: 'win-s' }
   | { type: 'win-w' }
+  | { type: 'win-q' }
   | { type: 'win-arrow'; dir: HyprDirection }
   | { type: 'ctrl-win-arrow'; dir: HyprDirection }
   | { type: 'shift-win-arrow'; dir: 'l' | 'r' }

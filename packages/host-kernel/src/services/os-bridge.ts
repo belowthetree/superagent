@@ -104,7 +104,7 @@ export class OSBridgeService extends Service {
     minimizedHwnds: [] as string[], prevForegroundHwnd: null as string | null, lastRestoredHwnds: [] as string[],
     savedMruOrder: null as string[] | null, mruGuardUntil: 0,
   }
-  private readonly hookFlags = { altTab: false, winD: true, winE: false, winS: true, winW: false, tilingWin: false, winArrow: false }
+  private readonly hookFlags = { altTab: false, winD: true, winE: false, winS: true, winW: false, winQ: true, tilingWin: false, winArrow: false }
   private hookOnEvent: ((ev: AltTabHookEvent) => void) | null = null
   private hookMessage = process.platform === 'win32' ? 'Alt+Tab 接管未启动' : '当前平台不支持 Win32 钩子'
   private overlayClickCatcher: { overlayHwnd: string; keepHwnds: string[] } | null = null
@@ -249,7 +249,7 @@ export class OSBridgeService extends Service {
     })
   }
   private buildNativeHookConfig(): NativeHookConfig {
-    return { altTabEnabled: this.hookFlags.altTab, winDEnabled: this.hookFlags.winD, winEEnabled: this.hookFlags.winE, winSEnabled: this.hookFlags.winS, winWEnabled: this.hookFlags.winW, winTapEnabled: true, tilingWinEnabled: this.hookFlags.tilingWin, winArrowEnabled: this.hookFlags.winArrow }
+    return { altTabEnabled: this.hookFlags.altTab, winDEnabled: this.hookFlags.winD, winEEnabled: this.hookFlags.winE, winSEnabled: this.hookFlags.winS, winWEnabled: this.hookFlags.winW, winQEnabled: this.hookFlags.winQ, winTapEnabled: true, tilingWinEnabled: this.hookFlags.tilingWin, winArrowEnabled: this.hookFlags.winArrow }
   }
   private pushNativeHookConfig(): void { if (this.isRustTransportActive()) this.nativeTransport!.fire('hook.configure', this.buildNativeHookConfig()) }
   private sendOverlayClickCatcher(): void { if (this.isRustTransportActive()) this.nativeTransport!.fire('hook.setOverlayCatcher', this.overlayClickCatcher ?? { overlayHwnd: null, keepHwnds: [] }) }
@@ -648,6 +648,13 @@ export class OSBridgeService extends Service {
     this.mruState.order.unshift(hwndStr)
     if (this.mruState.order.length > 64) this.mruState.order.length = 64
   }
+  demoteWindowInMru(hwndStr: string): void {
+    if (!hwndStr || hwndStr === '0') return
+    const i = this.mruState.order.indexOf(hwndStr)
+    if (i >= 0) this.mruState.order.splice(i, 1)
+    this.mruState.order.push(hwndStr)
+    if (this.mruState.order.length > 64) this.mruState.order.splice(0, this.mruState.order.length - 64)
+  }
   recordWindowMinimized(hwndStr: string): void {
     if (!hwndStr || hwndStr === '0') return
     this.mruState.minimized.add(hwndStr)
@@ -723,15 +730,18 @@ export class OSBridgeService extends Service {
   setWinSHotkeysEnabled(e: boolean) { this.hookFlags.winS = Boolean(e); this.pushNativeHookConfig() }
   isWinWHotkeysEnabled() { return this.hookFlags.winW }
   setWinWHotkeysEnabled(e: boolean) { this.hookFlags.winW = Boolean(e); this.pushNativeHookConfig() }
+  isWinQHotkeysEnabled() { return this.hookFlags.winQ }
+  setWinQHotkeysEnabled(e: boolean) { this.hookFlags.winQ = Boolean(e); this.pushNativeHookConfig() }
   isTilingWinHotkeysEnabled() { return this.hookFlags.tilingWin }
   setTilingWinHotkeysEnabled(e: boolean) { this.hookFlags.tilingWin = Boolean(e); this.pushNativeHookConfig() }
   isWinArrowHotkeysEnabled() { return this.hookFlags.winArrow }
   setWinArrowHotkeysEnabled(e: boolean) { this.hookFlags.winArrow = Boolean(e); this.pushNativeHookConfig() }
-  startAltTabHook(_bin: string, onEvent: (ev: AltTabHookEvent) => void, o?: { pauseAltTab?: boolean; pauseWinD?: boolean; enableTilingWin?: boolean; enableWinArrow?: boolean; enableWinE?: boolean; enableWinS?: boolean; enableWinW?: boolean }): AltTabHookStatus {
+  startAltTabHook(_bin: string, onEvent: (ev: AltTabHookEvent) => void, o?: { pauseAltTab?: boolean; pauseWinD?: boolean; enableTilingWin?: boolean; enableWinArrow?: boolean; enableWinE?: boolean; enableWinS?: boolean; enableWinW?: boolean; enableWinQ?: boolean }): AltTabHookStatus {
     this.hookOnEvent = onEvent; this.hookFlags.altTab = !o?.pauseAltTab; this.hookFlags.winD = !o?.pauseWinD
     if (o?.enableWinE !== undefined) this.hookFlags.winE = Boolean(o.enableWinE)
     if (o?.enableWinS !== undefined) this.hookFlags.winS = Boolean(o.enableWinS)
     if (o?.enableWinW !== undefined) this.hookFlags.winW = Boolean(o.enableWinW)
+    if (o?.enableWinQ !== undefined) this.hookFlags.winQ = Boolean(o.enableWinQ)
     if (o?.enableTilingWin !== undefined) this.hookFlags.tilingWin = Boolean(o.enableTilingWin)
     if (o?.enableWinArrow !== undefined) this.hookFlags.winArrow = Boolean(o.enableWinArrow)
     this.pushNativeHookConfig(); this.sendOverlayClickCatcher()

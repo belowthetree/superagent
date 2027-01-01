@@ -1,9 +1,12 @@
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import {
   getLaunchpadPageItemCount,
   resolveLaunchpadColsFromWidth,
   stepLaunchpadGridNavigation,
 } from '../packages/builtin-plugins/src/plugin-launchpad/navigation'
+import type { DeckState, OsWindowInfo } from '@superagent/shared'
 
 describe('Launchpad grid navigation', () => {
   it('resolves responsive column counts matching Tailwind breakpoints', () => {
@@ -240,5 +243,102 @@ describe('Launchpad grid navigation', () => {
         direction: 'ArrowRight',
       })
     ).toEqual({ page: 0, selectedIndex: 9 })
+  })
+})
+
+describe('LaunchpadPanel unified DeckDockBar', () => {
+  const sampleWindows: OsWindowInfo[] = [
+    {
+      hwnd: '101',
+      title: 'Editor',
+      processName: 'Code',
+      bounds: { x: 0, y: 0, w: 800, h: 600 },
+      windowRole: 'managed',
+      isMinimized: false,
+      isForeground: true,
+      isSuperagent: false,
+    },
+    {
+      hwnd: '102',
+      title: 'Terminal',
+      processName: 'wt',
+      bounds: { x: 0, y: 0, w: 800, h: 600 },
+      windowRole: 'managed',
+      isMinimized: true,
+      isForeground: false,
+      isSuperagent: false,
+    },
+  ]
+
+  it('renders DeckDockBar synthesized from open windows when deckState is absent', async () => {
+    const launchpadModPath: string =
+      '../packages/builtin-plugins/src/plugin-launchpad/LaunchpadPanel'
+    const { LaunchpadPanel } = (await import(launchpadModPath)) as {
+      LaunchpadPanel: React.FC<Record<string, unknown>>
+    }
+    const html = renderToStaticMarkup(
+      React.createElement(LaunchpadPanel, {
+        apps: [],
+        windows: sampleWindows,
+        onClose: () => undefined,
+        onLaunchApp: () => undefined,
+        onActivateWindow: () => undefined,
+        onCloseWindow: () => undefined,
+      })
+    )
+    expect(html).toContain('data-deck-hud-pill="true"')
+    expect(html).toContain('data-deck-hud-minimized-separator="true"')
+    expect(html).toContain('data-deck-hud-minimized-hwnd="102"')
+    expect(html).not.toContain('点击 Dock 图标切换窗口')
+    expect(html).not.toContain('Click Dock icon to switch')
+  })
+
+  it('renders live deckState controls inside DeckDockBar when deckState is active', async () => {
+    const launchpadModPath: string =
+      '../packages/builtin-plugins/src/plugin-launchpad/LaunchpadPanel'
+    const { LaunchpadPanel } = (await import(launchpadModPath)) as {
+      LaunchpadPanel: React.FC<Record<string, unknown>>
+    }
+    const deckState: DeckState = {
+      displayId: 'primary',
+      active: true,
+      hasHome: true,
+      phase: 'deck',
+      pagerSide: 'right',
+      peekWidthDip: 48,
+      pages: [
+        { hwnd: '201', title: 'Browser', processName: 'chrome' },
+        { hwnd: '202', title: 'Notes', processName: 'notepad' },
+      ],
+      minimizedPages: [{ hwnd: '203', title: 'Music', processName: 'music' }],
+      activeIndex: 1,
+      activeHwnd: '202',
+      showDeckHud: true,
+    }
+    const html = renderToStaticMarkup(
+      React.createElement(LaunchpadPanel, {
+        apps: [],
+        windows: sampleWindows,
+        deckState,
+        onClose: () => undefined,
+        onLaunchApp: () => undefined,
+        onActivateWindow: () => undefined,
+        onCloseWindow: () => undefined,
+        onFocusHome: () => undefined,
+        onNavigate: () => undefined,
+        onJumpToPage: () => undefined,
+        onOpenSettings: () => undefined,
+        onToggleExplorer: () => undefined,
+        showExplorerButton: true,
+        explorerOpen: false,
+        onToggleTrayOverflow: () => undefined,
+      })
+    )
+    expect(html).toContain('data-deck-hud-pill="true"')
+    expect(html).toContain('data-deck-hud-pinned="settings"')
+    expect(html).toContain('data-deck-hud-pinned="files"')
+    expect(html).toContain('data-deck-hud-tray-overflow="true"')
+    expect(html).toContain('2/2')
+    expect(html).toContain('data-deck-hud-minimized-hwnd="203"')
   })
 })

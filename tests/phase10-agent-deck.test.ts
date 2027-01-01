@@ -3150,4 +3150,82 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+W focus, >5 stack, un
     expect(hFailActive.lastRectByHwnd.get('p1')?.w).toBeLessThan(primary.workAreaPx.w)
     hFailActive.wm.dispose()
   })
+
+  it('cycles active deck page to the bottom with Win+Q (cycle-bottom)', () => {
+    const empty = reduceDeckNavigation(
+      { phase: 'deck', pageOrder: [], activeIndex: 0, lastActiveIndex: 0 },
+      { type: 'cycle-bottom' }
+    )
+    expect(empty.changed).toBe(false)
+
+    const single = reduceDeckNavigation(
+      { phase: 'deck', pageOrder: ['a'], activeIndex: 0, lastActiveIndex: 0 },
+      { type: 'cycle-bottom' }
+    )
+    expect(single.changed).toBe(false)
+
+    const r0 = reduceDeckNavigation(
+      { phase: 'deck', pageOrder: ['a', 'b', 'c'], activeIndex: 0, lastActiveIndex: 0 },
+      { type: 'cycle-bottom' }
+    )
+    expect(r0).toMatchObject({ changed: true, phase: 'deck', pageOrder: ['b', 'c', 'a'], activeIndex: 0, lastActiveIndex: 0 })
+
+    const r1 = reduceDeckNavigation(
+      { phase: 'deck', pageOrder: ['a', 'b', 'c'], activeIndex: 1, lastActiveIndex: 1 },
+      { type: 'cycle-bottom' }
+    )
+    expect(r1).toMatchObject({ changed: true, phase: 'deck', pageOrder: ['c', 'a', 'b'], activeIndex: 0, lastActiveIndex: 0 })
+
+    const r2 = reduceDeckNavigation(
+      { phase: 'deck', pageOrder: ['a', 'b', 'c'], activeIndex: 2, lastActiveIndex: 2 },
+      { type: 'cycle-bottom' }
+    )
+    expect(r2).toMatchObject({ changed: true, phase: 'deck', pageOrder: ['a', 'b', 'c'], activeIndex: 0, lastActiveIndex: 0 })
+
+    const fromHome = reduceDeckNavigation(
+      { phase: 'home', pageOrder: ['a', 'b'], activeIndex: 1, lastActiveIndex: 1 },
+      { type: 'cycle-bottom' },
+      { rememberLastPage: true },
+      { hasHome: true, lastNonHomePhase: 'deck' }
+    )
+    expect(fromHome).toMatchObject({ changed: true, phase: 'deck', activeIndex: 1, lastActiveIndex: 1 })
+
+    const windows = [
+      makeWin('a', 'Alpha', { x: 0, y: 0, w: 800, h: 600 }, { isForeground: true }),
+      makeWin('b', 'Beta'),
+      makeWin('c', 'Gamma'),
+    ]
+    const demoted: string[] = []
+    const focused: string[] = []
+    let stackOrder: string[] = []
+    const wm = new WindowLayoutManager({
+      listWindows: () => windows,
+      applyBatch: (placements) => ({ applied: placements.map((p) => p.hwnd), failed: [] }),
+      applyStackBatch: (ordered) => {
+        stackOrder = ordered.map((p) => p.hwnd)
+        return { applied: stackOrder, failed: [] }
+      },
+      focusWindow: (hwnd) => {
+        focused.push(hwnd)
+        return true
+      },
+      demoteWindowInMru: (hwnd) => demoted.push(hwnd),
+      getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      initialMode: 'agent-deck',
+    })
+    wm.relayout('init')
+    wm.deckJumpToPage('a')
+    expect(wm.cycleActiveWindowToBottom()).toBe('b')
+    expect(demoted).toEqual(['a'])
+    expect(focused.at(-1)).toBe('b')
+    expect(wm.getDeckState().pages.map((p) => p.hwnd)).toEqual(['b', 'c', 'a'])
+    expect(wm.getDeckState().activeHwnd).toBe('b')
+    expect(stackOrder[0]).toBe('b')
+    expect(stackOrder[stackOrder.length - 1]).toBe('a')
+    wm.dispose()
+  })
 })

@@ -1094,4 +1094,95 @@ describe('Win+D Show Desktop Dwindle stability regressions', () => {
 
     wm.dispose()
   })
+
+  it('cycles current window to stack bottom in free mode and clears maximized state in tiling mode', () => {
+    let windows: OsWindowInfo[] = [
+      makeWin('1', 'managed', { isForeground: true }),
+      makeWin('2', 'managed', { isForeground: false }),
+      makeWin('3', 'managed', { isForeground: false }),
+      makeWin('4', 'managed', { isMinimized: true }),
+      makeWin('5', 'ignored', { isSuperagent: true }),
+    ]
+    const calls: string[] = []
+    const wm = new WindowLayoutManager({
+      listWindows: () => windows,
+      applyBatch: (placements) => ({ applied: placements.map((p) => p.hwnd), failed: [] }),
+      placeWindowAfter: (hwnd, anchor) => {
+        calls.push(`after:${hwnd}->${anchor}`)
+        return true
+      },
+      demoteWindowInMru: (hwnd) => {
+        calls.push(`demote:${hwnd}`)
+        const idx = windows.findIndex((w) => w.hwnd === hwnd)
+        if (idx >= 0) {
+          const [item] = windows.splice(idx, 1)
+          windows.push(item)
+        }
+      },
+      focusWindow: (hwnd) => {
+        calls.push(`focus:${hwnd}`)
+        windows = windows.map((w) => ({ ...w, isForeground: w.hwnd === hwnd }))
+        return true
+      },
+      getWorkArea: () => AREA,
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      initialMode: 'free',
+    })
+
+    expect(wm.cycleActiveWindowToBottom()).toBe('2')
+    expect(calls).toEqual(['after:1->3', 'demote:1', 'focus:2'])
+
+    calls.length = 0
+    expect(wm.cycleActiveWindowToBottom()).toBe('3')
+    expect(calls).toEqual(['after:2->1', 'demote:2', 'focus:3'])
+
+    calls.length = 0
+    expect(wm.cycleActiveWindowToBottom()).toBe('1')
+    expect(calls).toEqual(['after:3->2', 'demote:3', 'focus:1'])
+
+    // Fewer than 2 eligible windows -> no-op
+    windows = [makeWin('1', 'managed', { isForeground: true }), makeWin('4', 'managed', { isMinimized: true })]
+    calls.length = 0
+    expect(wm.cycleActiveWindowToBottom()).toBeNull()
+    expect(calls).toEqual([])
+
+    // Tiling mode clears maximized state when cycling out the maximized window
+    let tilingWins: OsWindowInfo[] = [
+      makeWin('1', 'managed', { isForeground: true }),
+      makeWin('2', 'managed', { isForeground: false }),
+    ]
+    const tilingCalls: string[] = []
+    const twm = new WindowLayoutManager({
+      listWindows: () => tilingWins,
+      applyBatch: (placements) => ({ applied: placements.map((p) => p.hwnd), failed: [] }),
+      placeWindowAfter: (hwnd, anchor) => {
+        tilingCalls.push(`after:${hwnd}->${anchor}`)
+        return true
+      },
+      focusWindow: (hwnd) => {
+        tilingCalls.push(`focus:${hwnd}`)
+        tilingWins = tilingWins.map((w) => ({ ...w, isForeground: w.hwnd === hwnd }))
+        return true
+      },
+      getWorkArea: () => AREA,
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      initialMode: 'tiling',
+    })
+    twm.relayout('init')
+    expect(twm.toggleMaximizeActive()).toBe(true)
+    expect(twm.getState().maximizedHwnd).toBe('1')
+    tilingCalls.length = 0
+    expect(twm.cycleActiveWindowToBottom()).toBe('2')
+    expect(twm.getState().maximizedHwnd).toBeUndefined()
+    expect(tilingCalls).toEqual(['after:1->2', 'focus:2'])
+    twm.dispose()
+
+    wm.dispose()
+  })
 })

@@ -4719,6 +4719,12 @@ async function bootHostKernel(): Promise<Context> {
           switchToAgentChat()
         } else if (ev.type === 'win-w') {
           wm?.deckToggleParkedFocus()
+        } else if (ev.type === 'win-q') {
+          if (!activeOverlayView && !isExplorerDeckOpen()) {
+            wm?.cycleWindowToBottom()
+            wm?.refreshFocusBorder({ skipIfNoTiling: true })
+            wm?.scheduleFocusBorderSettle(70)
+          }
         } else if (ev.type === 'win-arrow') {
           if (isExplorerDeckOpen() && explorerWindow && !explorerWindow.isDestroyed()) {
             const action =
@@ -4847,6 +4853,7 @@ async function bootHostKernel(): Promise<Context> {
           hasAnyDeckDisplay() && isShellPluginEnabled('plugin-file-explorer'),
         enableWinS: true,
         enableWinW: hasAnyDeckDisplay(),
+        enableWinQ: true,
       }
     )
   }

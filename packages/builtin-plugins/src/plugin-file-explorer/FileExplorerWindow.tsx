@@ -993,6 +993,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({
       )
 
       if (e.key === 'Escape') {
+        if (e.isComposing || e.keyCode === 229) return
         if (contextMenu) {
           e.preventDefault()
           setContextMenu(null)
@@ -1019,6 +1020,8 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({
           setPreviewZoomed(false)
           return
         }
+        e.preventDefault()
+        closeExplorer()
         return
       }
 
@@ -1257,6 +1260,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({
     handleShowNativeMenu,
     handleSendToAgent,
     submitPrompt,
+    closeExplorer,
     l,
   ])
 
@@ -1603,7 +1607,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({
                     type="button"
                     className="sa-explorer-icon-btn"
                     onClick={closeExplorer}
-                    title={l('关闭文件牌堆 (Win+E)', 'Close file deck (Win+E)')}
+                    title={l('关闭文件牌堆 (Esc / Win+E)', 'Close file deck (Esc / Win+E)')}
                     aria-label={l('关闭文件牌堆', 'Close file deck')}
                   >
                     <X size={14} />
@@ -1932,7 +1936,7 @@ export const FileExplorerWindow: React.FC<FileExplorerWindowProps> = ({
                 className="hidden lg:inline text-[10px] pr-1.5"
                 style={{ color: 'var(--desk-text-secondary)' }}
               >
-                {l('Win+←/→ 翻页 · Win+↑ 放大 · Win+E 关闭', 'Win+←/→ Page · Win+↑ Expand · Win+E Close')}
+                {l('Win+←/→ 翻页 · Win+↑ 放大 · Esc / Win+E 关闭', 'Win+←/→ Page · Win+↑ Expand · Esc / Win+E Close')}
               </span>
             </div>
           </div>

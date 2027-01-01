@@ -54,6 +54,8 @@ pub struct KeyHookConfig {
     #[serde(default)]
     pub win_w_enabled: bool,
     #[serde(default)]
+    pub win_q_enabled: bool,
+    #[serde(default)]
     pub win_tap_enabled: bool,
     #[serde(default)]
     pub tiling_win_enabled: bool,
@@ -97,6 +99,7 @@ pub enum KeyHookEvent {
     WinE,
     WinS,
     WinW,
+    WinQ,
     WinArrowLeft,
     WinArrowRight,
     WinArrowUp,
@@ -134,6 +137,7 @@ impl KeyHookEvent {
             Self::WinE => serde_json::json!({ "type": "win-e" }),
             Self::WinS => serde_json::json!({ "type": "win-s" }),
             Self::WinW => serde_json::json!({ "type": "win-w" }),
+            Self::WinQ => serde_json::json!({ "type": "win-q" }),
             Self::WinArrowLeft => serde_json::json!({ "type": "win-arrow", "dir": "l" }),
             Self::WinArrowRight => serde_json::json!({ "type": "win-arrow", "dir": "r" }),
             Self::WinArrowUp => serde_json::json!({ "type": "win-arrow", "dir": "u" }),
@@ -226,6 +230,7 @@ pub struct KeyMachine {
     win_e_swallowed: bool,
     win_s_swallowed: bool,
     win_w_swallowed: bool,
+    win_q_swallowed: bool,
     win_n_swallowed: bool,
     win_m_swallowed: bool,
     alt_space_swallowed: bool,
@@ -247,6 +252,7 @@ impl KeyMachine {
             win_e_swallowed: false,
             win_s_swallowed: false,
             win_w_swallowed: false,
+            win_q_swallowed: false,
             win_n_swallowed: false,
             win_m_swallowed: false,
             alt_space_swallowed: false,
@@ -275,6 +281,9 @@ impl KeyMachine {
         }
         if !config.win_w_enabled {
             self.win_w_swallowed = false;
+        }
+        if !config.win_q_enabled {
+            self.win_q_swallowed = false;
         }
         if !config.win_tap_enabled {
             self.win_key_down = false;
@@ -330,6 +339,7 @@ impl KeyMachine {
             || self.win_e_swallowed
             || self.win_s_swallowed
             || self.win_w_swallowed
+            || self.win_q_swallowed
             || self.win_n_swallowed
             || self.win_m_swallowed
             || self.alt_space_swallowed
@@ -358,6 +368,7 @@ impl KeyMachine {
         self.win_e_swallowed = false;
         self.win_s_swallowed = false;
         self.win_w_swallowed = false;
+        self.win_q_swallowed = false;
         self.win_n_swallowed = false;
         self.win_m_swallowed = false;
         self.win_arrow_swallowed = [false; 4];
@@ -375,6 +386,7 @@ impl KeyMachine {
             || self.config.win_e_enabled
             || self.config.win_s_enabled
             || self.config.win_w_enabled
+            || self.config.win_q_enabled
             || self.config.win_arrow_enabled
             || self.config.tiling_win_enabled
     }
@@ -542,6 +554,31 @@ impl KeyMachine {
             }
             if input.is_up && win_key {
                 self.win_w_swallowed = false;
+            }
+        }
+
+        // Win+Q (cycle current window to stack bottom; skip while Alt+Tab switcher is active)
+        if self.config.win_q_enabled && !self.alt_tab_active {
+            if input.vk_code == VK_Q {
+                if input.is_down && win_down && !ctrl_down && !alt_down && !shift_down {
+                    if !self.win_q_swallowed {
+                        self.win_q_swallowed = true;
+                        self.win_combo_used = true;
+                        return KeyDecision {
+                            swallow: true,
+                            suppress_modifier_tap: self.suppress_flag(),
+                            event: Some(KeyHookEvent::WinQ),
+                        };
+                    }
+                    return KeyDecision::swallow_only();
+                }
+                if input.is_up && self.win_q_swallowed {
+                    self.win_q_swallowed = false;
+                    return KeyDecision::swallow_only();
+                }
+            }
+            if input.is_up && win_key {
+                self.win_q_swallowed = false;
             }
         }
 
@@ -963,5 +1000,48 @@ mod tests {
         let recovery = km.process_key(down(0x41), Some(mods(false, false, false, false)));
         assert_eq!(recovery.event, Some(KeyHookEvent::AltRelease));
         assert!(!km.is_alt_tab_active());
+    }
+
+    #[test]
+    fn win_q_emits_and_preserves_alt_tab_q() {
+        let mut km = KeyMachine::new(KeyHookConfig {
+            alt_tab_enabled: true,
+            win_tap_enabled: true,
+            win_q_enabled: true,
+            ..Default::default()
+        });
+        km.process_key(down(VK_LWIN), Some(mods(false, false, false, true)));
+        let q_down = km.process_key(down(VK_Q), Some(mods(false, false, false, true)));
+        assert!(q_down.swallow);
+        assert!(q_down.suppress_modifier_tap);
+        assert_eq!(q_down.event, Some(KeyHookEvent::WinQ));
+        assert_eq!(q_down.event.unwrap().to_json_value(), serde_json::json!({ "type": "win-q" }));
+
+        let q_repeat = km.process_key(down(VK_Q), Some(mods(false, false, false, true)));
+        assert!(q_repeat.swallow);
+        assert_eq!(q_repeat.event, None);
+
+        let q_up = km.process_key(up(VK_Q), Some(mods(false, false, false, true)));
+        assert!(q_up.swallow);
+        assert_eq!(q_up.event, None);
+
+        let win_up = km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+        assert_eq!(win_up.event, None);
+
+        // Shift+Win+Q must pass through.
+        km.process_key(down(VK_LWIN), Some(mods(false, true, false, true)));
+        let sq = km.process_key(down(VK_Q), Some(mods(false, true, false, true)));
+        assert!(!sq.swallow);
+        assert_eq!(sq.event, None);
+        km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+
+        // Alt+Tab + Q still maps to CloseSelected.
+        let mut tab_down = down(VK_TAB);
+        tab_down.alt_down_flag = true;
+        km.process_key(tab_down, Some(mods(false, false, true, false)));
+        assert!(km.is_alt_tab_active());
+        let close = km.process_key(down(VK_Q), Some(mods(false, false, true, false)));
+        assert!(close.swallow);
+        assert_eq!(close.event, Some(KeyHookEvent::CloseSelected));
     }
 }
