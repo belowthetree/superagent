@@ -423,7 +423,7 @@ impl KeyMachine {
                     self.mod_mask &= !(MOD_BIT_LALT | MOD_BIT_RALT);
                 }
                 let win = snap.win_down
-                    || (self.deaf_mode && self.win_down_swallowed)
+                    || self.win_down_swallowed
                     || (input.is_down && is_win_key(input.vk_code));
                 if !win && !(input.is_down && (mod_bit & (MOD_BIT_LWIN | MOD_BIT_RWIN)) != 0) {
                     self.mod_mask &= !(MOD_BIT_LWIN | MOD_BIT_RWIN);
@@ -1043,5 +1043,24 @@ mod tests {
         let close = km.process_key(down(VK_Q), Some(mods(false, false, true, false)));
         assert!(close.swallow);
         assert_eq!(close.event, Some(KeyHookEvent::CloseSelected));
+    }
+
+    #[test]
+    fn swallowed_win_down_keeps_combo_alive_if_deaf_mode_clears() {
+        let mut km = KeyMachine::new(KeyHookConfig {
+            win_s_enabled: true,
+            win_tap_enabled: true,
+            ..Default::default()
+        });
+        km.mark_send_input_blocked();
+        let win_down = km.process_key(down(VK_LWIN), Some(mods(false, false, false, false)));
+        assert!(win_down.swallow);
+
+        // If deaf_mode turns off while Win is still physically held and swallowed,
+        // OS snapshot reports win_down = false, yet Win+S must still trigger.
+        km.clear_deaf_mode();
+        let s_down = km.process_key(down(VK_S), Some(mods(false, false, false, false)));
+        assert!(s_down.swallow);
+        assert_eq!(s_down.event, Some(KeyHookEvent::WinS));
     }
 }

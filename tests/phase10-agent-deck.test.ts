@@ -3228,4 +3228,120 @@ describe('Phase 10 Parked corner windows (Win+Up park, Win+W focus, >5 stack, un
     expect(stackOrder[stackOrder.length - 1]).toBe('a')
     wm.dispose()
   })
+
+  it('focuses agentHome before applyStackBatch when returning from deck, expanded, or desktop', () => {
+    const windows = [
+      makeWin('1', 'Chrome', { x: 20, y: 60, w: 900, h: 640 }),
+      makeWin('2', 'Terminal', { x: 80, y: 90, w: 900, h: 640 }),
+    ]
+    const order: string[] = []
+
+    const wm = new WindowLayoutManager({
+      initialMode: 'agent-deck',
+      listWindows: () => windows,
+      applyBatch: (placements) => ({ applied: placements.map((p) => p.hwnd), failed: [] }),
+      applyStackBatch: (placements, insertAfterHwnd) => {
+        order.push(`stack:${insertAfterHwnd ?? 'null'}`)
+        return { applied: placements.map((p) => p.hwnd), failed: [] }
+      },
+      getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+      emitState: () => undefined,
+      emitSnapPreview: () => undefined,
+      pinDesktopToBottom: () => undefined,
+      getDesktopHwnd: () => null,
+      getAgentHomeHwnd: () => '9999',
+      focusAgentHome: () => {
+        order.push('focusHome')
+      },
+      focusWindow: () => true,
+    })
+
+    wm.relayout('startup')
+
+    // deck -> home
+    wm.deckNavigate('r')
+    expect(wm.getDeckState().phase).toBe('deck')
+    order.length = 0
+    wm.deckFocusHome('primary')
+    expect(wm.getDeckState().phase).toBe('home')
+    expect(order).toEqual(['focusHome', 'stack:9999'])
+
+    // expanded -> home
+    wm.deckNavigate('r')
+    wm.deckExpandActive('primary')
+    expect(wm.getDeckState().phase).toBe('expanded')
+    order.length = 0
+    wm.deckFocusHome('primary')
+    expect(wm.getDeckState().phase).toBe('home')
+    expect(order).toEqual(['focusHome', 'stack:9999'])
+
+    // desktop -> home
+    wm.deckToggleDesktop('primary', { scope: 'active-monitor' })
+    expect(wm.getDeckState().phase).toBe('desktop')
+    order.length = 0
+    wm.deckFocusHome('primary')
+    expect(wm.getDeckState().phase).toBe('home')
+    expect(order).toEqual(['focusHome', 'stack:9999'])
+
+    wm.dispose()
+  })
+
+  it('cancels active desktop-to-deck slide timer on deckFocusHome so no trailing null-anchor stack runs', () => {
+    vi.useFakeTimers()
+    try {
+      const windows = [
+        makeWin('1', 'Chrome', { x: 20, y: 60, w: 900, h: 640 }),
+        makeWin('2', 'Terminal', { x: 80, y: 90, w: 900, h: 640 }),
+      ]
+      const order: string[] = []
+      const stackAnchors: Array<string | null> = []
+
+      const wm = new WindowLayoutManager({
+        initialMode: 'agent-deck',
+        deckSlideDurationMs: 180,
+        listWindows: () => windows,
+        applyBatch: (placements) => ({ applied: placements.map((p) => p.hwnd), failed: [] }),
+        applyStackBatch: (placements, insertAfterHwnd) => {
+          const anchor = insertAfterHwnd ?? null
+          stackAnchors.push(anchor)
+          order.push(`stack:${anchor ?? 'null'}`)
+          return { applied: placements.map((p) => p.hwnd), failed: [] }
+        },
+        getWorkArea: () => ({ x: 0, y: 40, w: 1920, h: 1040 }),
+        emitState: () => undefined,
+        emitSnapPreview: () => undefined,
+        pinDesktopToBottom: () => undefined,
+        getDesktopHwnd: () => null,
+        getAgentHomeHwnd: () => '9999',
+        focusAgentHome: () => {
+          order.push('focusHome')
+        },
+        focusWindow: () => true,
+      })
+
+      wm.relayout('startup')
+      wm.deckNavigate('r')
+      wm.deckToggleDesktop('primary', { scope: 'active-monitor' })
+      expect(wm.getDeckState().phase).toBe('desktop')
+
+      // Leave desktop back to deck to start the 180ms slide timer using insertAfter: null
+      wm.deckToggleDesktop('primary', { scope: 'active-monitor' })
+      expect(wm.getDeckState().phase).toBe('deck')
+      vi.advanceTimersByTime(32)
+
+      order.length = 0
+      stackAnchors.length = 0
+      wm.deckFocusHome('primary')
+      expect(wm.getDeckState().phase).toBe('home')
+      expect(order[0]).toBe('focusHome')
+      expect(order[1]).toBe('stack:9999')
+
+      vi.advanceTimersByTime(300)
+      expect(stackAnchors).not.toContain(null)
+
+      wm.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

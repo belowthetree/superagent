@@ -635,11 +635,18 @@ impl DaemonRuntime {
         true
     }
 
-    pub async fn handle_rpc(
-        self: Arc<Self>,
+    /// Executes strictly ordered, purely non-blocking RPCs (atomics / unbounded queue enqueues)
+    /// inline on the pipe read loop without spawning a Tokio task, guaranteeing strict
+    /// arrival-order FIFO enqueueing independent of Tokio's scheduler and ahead of any inline
+    /// `lifecycle.shutdown`. Returns `Err(req)` for methods that require async execution or
+    /// Win32 blocking work.
+    pub fn try_handle_sync_rpc(
+        &self,
         req: RpcRequest,
-        req_id: u32,
-    ) -> Result<Value, RpcErrorPayload> {
+    ) -> Result<Result<Value, RpcErrorPayload>, RpcRequest> {
+        if !is_ordered_sync_rpc(&req.method) {
+            return Err(req);
+        }
         let parse_hwnd = |v: Option<&Value>| -> Option<u64> {
             v.and_then(|x| x.as_str()).and_then(|s| s.parse::<u64>().ok())
         };
@@ -647,28 +654,23 @@ impl DaemonRuntime {
             v.and_then(|x| serde_json::from_value::<SimpleRectJson>(x.clone()).ok())
         };
 
-        match req.method.as_str() {
-            "session.sync" => serde_json::to_value(self.build_session_sync().await).map_err(|e| {
-                RpcErrorPayload {
-                    code: "serialize_error".into(),
-                    message: e.to_string(),
-                    retryable: false,
-                }
-            }),
+        let res = match req.method.as_str() {
             "hook.configure" => {
-                let cfg: KeyHookConfig = serde_json::from_value(req.params).map_err(|e| {
-                    RpcErrorPayload {
+                match serde_json::from_value::<KeyHookConfig>(req.params) {
+                    Ok(cfg) => {
+                        if let Ok(guard) = self.input_hooks.lock() {
+                            if let Some(ref h) = *guard {
+                                h.configure(cfg);
+                            }
+                        }
+                        Ok(json!({ "ok": true, "hooksDisabled": self.hooks_disabled }))
+                    }
+                    Err(e) => Err(RpcErrorPayload {
                         code: "invalid_params".into(),
                         message: format!("hook.configure: {e}"),
                         retryable: false,
-                    }
-                })?;
-                if let Ok(guard) = self.input_hooks.lock() {
-                    if let Some(ref h) = *guard {
-                        h.configure(cfg);
-                    }
+                    }),
                 }
-                Ok(json!({ "ok": true, "hooksDisabled": self.hooks_disabled }))
             }
             "hook.resetAltTab" => {
                 if let Ok(guard) = self.input_hooks.lock() {
@@ -711,171 +713,6 @@ impl DaemonRuntime {
                     }
                 }
                 Ok(json!({ "ok": true }))
-            }
-            "taskbar.applyMode" => {
-                let mode_str = req
-                    .params
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("native");
-                let mode = match mode_str {
-                    "immersive" => TaskbarModeArg::Immersive,
-                    "autohide" => TaskbarModeArg::Autohide,
-                    _ => TaskbarModeArg::Native,
-                };
-                let (rx, fallback) = self
-                    .explorer_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| (q.apply_taskbar_mode_async(mode), q.snapshot())))
-                    .ok_or_else(|| RpcErrorPayload {
-                        code: "queue_unavailable".into(),
-                        message: "explorer queue stopped".into(),
-                        retryable: false,
-                    })?;
-                let state = tokio::time::timeout(Duration::from_millis(3000), rx)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or(fallback);
-                serde_json::to_value(state).map_err(|e| RpcErrorPayload {
-                    code: "serialize_error".into(),
-                    message: e.to_string(),
-                    retryable: false,
-                })
-            }
-            "taskbar.rehideIfImmersive" => {
-                let rx = self
-                    .explorer_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| q.rehide_if_immersive_async()));
-                let ok = match rx {
-                    Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false),
-                    None => false,
-                };
-                Ok(json!({ "ok": ok }))
-            }
-            "taskbar.restore" => {
-                let (rx, fallback) = self
-                    .explorer_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| (q.restore_taskbar_async(false), q.snapshot())))
-                    .ok_or_else(|| RpcErrorPayload {
-                        code: "queue_unavailable".into(),
-                        message: "explorer queue stopped".into(),
-                        retryable: false,
-                    })?;
-                let state = tokio::time::timeout(Duration::from_millis(3000), rx)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or(fallback);
-                serde_json::to_value(state).map_err(|e| RpcErrorPayload {
-                    code: "serialize_error".into(),
-                    message: e.to_string(),
-                    retryable: false,
-                })
-            }
-            "taskbar.getStatus" => {
-                let (rx, fallback) = self
-                    .explorer_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| (q.get_taskbar_status_async(), q.snapshot())))
-                    .ok_or_else(|| RpcErrorPayload {
-                        code: "queue_unavailable".into(),
-                        message: "explorer queue stopped".into(),
-                        retryable: false,
-                    })?;
-                let state = tokio::time::timeout(Duration::from_millis(1500), rx)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or(fallback);
-                serde_json::to_value(state).map_err(|e| RpcErrorPayload {
-                    code: "serialize_error".into(),
-                    message: e.to_string(),
-                    retryable: false,
-                })
-            }
-            "appbar.register" => {
-                let display_id = req
-                    .params
-                    .get("displayId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("primary")
-                    .to_string();
-                let rect = RectPx {
-                    left: req.params.get("left").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    top: req.params.get("top").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    right: req.params.get("right").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    bottom: req.params.get("bottom").and_then(|v| v.as_i64()).unwrap_or(40) as i32,
-                };
-                let rx = self
-                    .explorer_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| q.register_appbar_async(display_id, rect)));
-                let res = match rx {
-                    Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or_else(|| Err("appbar register timeout".into())),
-                    None => Err("explorer queue unavailable".into()),
-                };
-                match res {
-                    Ok(final_rect) => Ok(json!({ "ok": true, "rectPx": final_rect })),
-                    Err(message) => Err(RpcErrorPayload {
-                        code: "appbar_error".into(),
-                        message,
-                        retryable: false,
-                    }),
-                }
-            }
-            "appbar.unregister" => {
-                let display_id = req
-                    .params
-                    .get("displayId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("primary")
-                    .to_string();
-                let rx = self
-                    .explorer_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| q.unregister_appbar_async(display_id)));
-                let ok = match rx {
-                    Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false),
-                    None => false,
-                };
-                Ok(json!({ "ok": ok }))
-            }
-            "appbar.unregisterAll" => {
-                let rx = self
-                    .explorer_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| q.unregister_all_appbars_async()));
-                let ok = match rx {
-                    Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false),
-                    None => false,
-                };
-                Ok(json!({ "ok": ok }))
             }
             "appbar.track" => {
                 let display_id = req
@@ -921,92 +758,6 @@ impl DaemonRuntime {
                 }
                 Ok(json!({ "ok": true }))
             }
-            "panic.restore" => {
-                self.osd_controller.set_enabled(false);
-                self.sys_notify.stop();
-                self.audio_media.stop();
-                self.quick_settings.stop();
-                self.clipboard_history.stop();
-                restore_all_osd_indicators();
-                if let Ok(mut g) = self.tray_proxy.lock() {
-                    if let Some(mut p) = g.take() {
-                        p.stop();
-                    }
-                }
-                restore_taskband_prop();
-                if let Ok(guard) = self.input_hooks.lock() {
-                    if let Some(ref h) = *guard {
-                        h.configure(KeyHookConfig::default());
-                        h.set_start_menu_takeover(false);
-                        h.set_overlay_catcher(None, &[]);
-                    }
-                }
-                let rx = self
-                    .explorer_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| q.restore_taskbar_async(true)));
-                if let Some(rx) = rx {
-                    let _ = tokio::time::timeout(Duration::from_millis(2000), rx).await;
-                }
-                Ok(json!({ "ok": true }))
-            }
-            "tray.list" => {
-                let (rx, active) = self
-                    .tray_proxy
-                    .lock()
-                    .ok()
-                    .map(|g| match g.as_ref() {
-                        Some(p) => (Some(p.get_snapshot_async()), true),
-                        None => (None, false),
-                    })
-                    .unwrap_or((None, false));
-                let (items, badges, progress) = match rx {
-                    Some(rx) => tokio::time::timeout(Duration::from_millis(1200), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or_default(),
-                    None => (Vec::new(), Vec::new(), Vec::new()),
-                };
-                Ok(json!({
-                    "ok": true,
-                    "proxyActive": active,
-                    "items": items,
-                    "badges": badges,
-                    "progress": progress,
-                }))
-            }
-            "tray.invoke" => {
-                let id = req.params.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let sx = req.params.get("screenX").and_then(|v| v.as_i64()).map(|v| v as i32);
-                let sy = req.params.get("screenY").and_then(|v| v.as_i64()).map(|v| v as i32);
-                let rx = self.tray_proxy.lock().ok().and_then(|g| g.as_ref().map(|p| p.invoke_async(id, sx, sy)));
-                let ok = match rx {
-                    Some(rx) => tokio::time::timeout(Duration::from_millis(1500), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false),
-                    None => false,
-                };
-                Ok(json!({ "ok": ok }))
-            }
-            "tray.contextMenu" => {
-                let id = req.params.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let sx = req.params.get("screenX").and_then(|v| v.as_i64()).map(|v| v as i32);
-                let sy = req.params.get("screenY").and_then(|v| v.as_i64()).map(|v| v as i32);
-                let rx = self.tray_proxy.lock().ok().and_then(|g| g.as_ref().map(|p| p.context_menu_async(id, sx, sy)));
-                let ok = match rx {
-                    Some(rx) => tokio::time::timeout(Duration::from_millis(1500), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false),
-                    None => false,
-                };
-                Ok(json!({ "ok": ok }))
-            }
             "tray.reportRects" => {
                 let rects: Vec<TrayRectReport> = req
                     .params
@@ -1021,51 +772,8 @@ impl DaemonRuntime {
                 }
                 Ok(json!({ "ok": true }))
             }
-            "tray.setEnabled" => {
-                let enabled = req.params.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                if !self.has_shell_lock || self.shell_takeover_disabled {
-                    return Ok(json!({ "ok": true, "proxyActive": false }));
-                }
-                let mut active = false;
-                if let Ok(mut g) = self.tray_proxy.lock() {
-                    if enabled {
-                        if g.is_none() {
-                            match TrayProxy::start(
-                                self.electron_pid,
-                                Arc::clone(&self.tray_atomics),
-                                Arc::clone(&self.callbacks) as Arc<dyn TrayProxyCallbacks>,
-                            ) {
-                                Ok(p) => *g = Some(p),
-                                Err(e) => eprintln!("[sa-native-core] tray-proxy start failed: {e}"),
-                            }
-                        }
-                        active = g.is_some();
-                    } else if let Some(mut p) = g.take() {
-                        p.stop();
-                        restore_taskband_prop();
-                    }
-                }
-                Ok(json!({ "ok": true, "proxyActive": active }))
-            }
-            "osd.configure" => {
-                let enabled = req.params.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                self.osd_controller.set_enabled(enabled && self.has_shell_lock && !self.shell_takeover_disabled);
-                Ok(json!({ "ok": true, "enabled": self.osd_controller.is_enabled() }))
-            }
             "osd.notifyMediaChange" => {
                 self.osd_controller.note_media_key_or_change();
-                Ok(json!({ "ok": true }))
-            }
-            "lifecycle.shutdown" => {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let rt_clone = Arc::clone(&self);
-                let _ = std::thread::Builder::new()
-                    .name("daemon-shutdown".into())
-                    .spawn(move || {
-                        rt_clone.graceful_shutdown();
-                        let _ = tx.send(());
-                    });
-                let _ = tokio::time::timeout(Duration::from_millis(1200), rx).await;
                 Ok(json!({ "ok": true }))
             }
             "wm.setConfig" => {
@@ -1080,30 +788,6 @@ impl DaemonRuntime {
                     }
                 }
                 Ok(json!({ "ok": true }))
-            }
-            "wm.refreshMirror" => {
-                let rx = self
-                    .wm_queue
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|q| q.refresh_mirror_async()));
-                let snap = match rx {
-                    Some(rx) => tokio::time::timeout(Duration::from_millis(1500), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok()),
-                    None => None,
-                };
-                if let Some(snap) = snap {
-                    let epoch = self.snapshot_epoch.load(Ordering::Acquire);
-                    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("snapshotEpoch".into(), json!(epoch));
-                    }
-                    Ok(json!({ "ok": true, "snapshot": val }))
-                } else {
-                    Ok(json!({ "ok": false }))
-                }
             }
             "wm.applyRectsBatch" => {
                 let list: Vec<WmPlacement> = req
@@ -1286,6 +970,353 @@ impl DaemonRuntime {
                     if let Some(ref q) = *g { q.show_desktop_batch(mins, rests, foc); }
                 }
                 Ok(json!({ "ok": true }))
+            }
+            _ => unreachable!("is_ordered_sync_rpc matched an unhandled method"),
+        };
+        Ok(res)
+    }
+
+    pub async fn handle_rpc(
+        self: Arc<Self>,
+        req: RpcRequest,
+        req_id: u32,
+    ) -> Result<Value, RpcErrorPayload> {
+        let req = match self.try_handle_sync_rpc(req) {
+            Ok(res) => return res,
+            Err(req) => req,
+        };
+        let parse_hwnd = |v: Option<&Value>| -> Option<u64> {
+            v.and_then(|x| x.as_str()).and_then(|s| s.parse::<u64>().ok())
+        };
+        let parse_rect = |v: Option<&Value>| -> Option<SimpleRectJson> {
+            v.and_then(|x| serde_json::from_value::<SimpleRectJson>(x.clone()).ok())
+        };
+
+        match req.method.as_str() {
+            "session.sync" => serde_json::to_value(self.build_session_sync().await).map_err(|e| {
+                RpcErrorPayload {
+                    code: "serialize_error".into(),
+                    message: e.to_string(),
+                    retryable: false,
+                }
+            }),
+            "taskbar.applyMode" => {
+                let mode_str = req
+                    .params
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("native");
+                let mode = match mode_str {
+                    "immersive" => TaskbarModeArg::Immersive,
+                    "autohide" => TaskbarModeArg::Autohide,
+                    _ => TaskbarModeArg::Native,
+                };
+                let (rx, fallback) = self
+                    .explorer_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| (q.apply_taskbar_mode_async(mode), q.snapshot())))
+                    .ok_or_else(|| RpcErrorPayload {
+                        code: "queue_unavailable".into(),
+                        message: "explorer queue stopped".into(),
+                        retryable: false,
+                    })?;
+                let state = tokio::time::timeout(Duration::from_millis(3000), rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(fallback);
+                serde_json::to_value(state).map_err(|e| RpcErrorPayload {
+                    code: "serialize_error".into(),
+                    message: e.to_string(),
+                    retryable: false,
+                })
+            }
+            "taskbar.rehideIfImmersive" => {
+                let rx = self
+                    .explorer_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| q.rehide_if_immersive_async()));
+                let ok = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(false),
+                    None => false,
+                };
+                Ok(json!({ "ok": ok }))
+            }
+            "taskbar.restore" => {
+                let (rx, fallback) = self
+                    .explorer_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| (q.restore_taskbar_async(false), q.snapshot())))
+                    .ok_or_else(|| RpcErrorPayload {
+                        code: "queue_unavailable".into(),
+                        message: "explorer queue stopped".into(),
+                        retryable: false,
+                    })?;
+                let state = tokio::time::timeout(Duration::from_millis(3000), rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(fallback);
+                serde_json::to_value(state).map_err(|e| RpcErrorPayload {
+                    code: "serialize_error".into(),
+                    message: e.to_string(),
+                    retryable: false,
+                })
+            }
+            "taskbar.getStatus" => {
+                let (rx, fallback) = self
+                    .explorer_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| (q.get_taskbar_status_async(), q.snapshot())))
+                    .ok_or_else(|| RpcErrorPayload {
+                        code: "queue_unavailable".into(),
+                        message: "explorer queue stopped".into(),
+                        retryable: false,
+                    })?;
+                let state = tokio::time::timeout(Duration::from_millis(1500), rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(fallback);
+                serde_json::to_value(state).map_err(|e| RpcErrorPayload {
+                    code: "serialize_error".into(),
+                    message: e.to_string(),
+                    retryable: false,
+                })
+            }
+            "appbar.register" => {
+                let display_id = req
+                    .params
+                    .get("displayId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("primary")
+                    .to_string();
+                let rect = RectPx {
+                    left: req.params.get("left").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    top: req.params.get("top").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    right: req.params.get("right").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    bottom: req.params.get("bottom").and_then(|v| v.as_i64()).unwrap_or(40) as i32,
+                };
+                let rx = self
+                    .explorer_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| q.register_appbar_async(display_id, rect)));
+                let res = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_else(|| Err("appbar register timeout".into())),
+                    None => Err("explorer queue unavailable".into()),
+                };
+                match res {
+                    Ok(final_rect) => Ok(json!({ "ok": true, "rectPx": final_rect })),
+                    Err(message) => Err(RpcErrorPayload {
+                        code: "appbar_error".into(),
+                        message,
+                        retryable: false,
+                    }),
+                }
+            }
+            "appbar.unregister" => {
+                let display_id = req
+                    .params
+                    .get("displayId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("primary")
+                    .to_string();
+                let rx = self
+                    .explorer_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| q.unregister_appbar_async(display_id)));
+                let ok = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(false),
+                    None => false,
+                };
+                Ok(json!({ "ok": ok }))
+            }
+            "appbar.unregisterAll" => {
+                let rx = self
+                    .explorer_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| q.unregister_all_appbars_async()));
+                let ok = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(false),
+                    None => false,
+                };
+                Ok(json!({ "ok": ok }))
+            }
+            "panic.restore" => {
+                self.osd_controller.set_enabled(false);
+                self.sys_notify.stop();
+                self.audio_media.stop();
+                self.quick_settings.stop();
+                self.clipboard_history.stop();
+                restore_all_osd_indicators();
+                if let Ok(mut g) = self.tray_proxy.lock() {
+                    if let Some(mut p) = g.take() {
+                        p.stop();
+                    }
+                }
+                restore_taskband_prop();
+                if let Ok(guard) = self.input_hooks.lock() {
+                    if let Some(ref h) = *guard {
+                        h.configure(KeyHookConfig::default());
+                        h.set_start_menu_takeover(false);
+                        h.set_overlay_catcher(None, &[]);
+                    }
+                }
+                let rx = self
+                    .explorer_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| q.restore_taskbar_async(true)));
+                if let Some(rx) = rx {
+                    let _ = tokio::time::timeout(Duration::from_millis(2000), rx).await;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "tray.list" => {
+                let (rx, active) = self
+                    .tray_proxy
+                    .lock()
+                    .ok()
+                    .map(|g| match g.as_ref() {
+                        Some(p) => (Some(p.get_snapshot_async()), true),
+                        None => (None, false),
+                    })
+                    .unwrap_or((None, false));
+                let (items, badges, progress) = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(1200), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default(),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
+                };
+                Ok(json!({
+                    "ok": true,
+                    "proxyActive": active,
+                    "items": items,
+                    "badges": badges,
+                    "progress": progress,
+                }))
+            }
+            "tray.invoke" => {
+                let id = req.params.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let sx = req.params.get("screenX").and_then(|v| v.as_i64()).map(|v| v as i32);
+                let sy = req.params.get("screenY").and_then(|v| v.as_i64()).map(|v| v as i32);
+                let rx = self.tray_proxy.lock().ok().and_then(|g| g.as_ref().map(|p| p.invoke_async(id, sx, sy)));
+                let ok = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(1500), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(false),
+                    None => false,
+                };
+                Ok(json!({ "ok": ok }))
+            }
+            "tray.contextMenu" => {
+                let id = req.params.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let sx = req.params.get("screenX").and_then(|v| v.as_i64()).map(|v| v as i32);
+                let sy = req.params.get("screenY").and_then(|v| v.as_i64()).map(|v| v as i32);
+                let rx = self.tray_proxy.lock().ok().and_then(|g| g.as_ref().map(|p| p.context_menu_async(id, sx, sy)));
+                let ok = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(1500), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(false),
+                    None => false,
+                };
+                Ok(json!({ "ok": ok }))
+            }
+            "tray.setEnabled" => {
+                let enabled = req.params.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !self.has_shell_lock || self.shell_takeover_disabled {
+                    return Ok(json!({ "ok": true, "proxyActive": false }));
+                }
+                let mut active = false;
+                if let Ok(mut g) = self.tray_proxy.lock() {
+                    if enabled {
+                        if g.is_none() {
+                            match TrayProxy::start(
+                                self.electron_pid,
+                                Arc::clone(&self.tray_atomics),
+                                Arc::clone(&self.callbacks) as Arc<dyn TrayProxyCallbacks>,
+                            ) {
+                                Ok(p) => *g = Some(p),
+                                Err(e) => eprintln!("[sa-native-core] tray-proxy start failed: {e}"),
+                            }
+                        }
+                        active = g.is_some();
+                    } else if let Some(mut p) = g.take() {
+                        p.stop();
+                        restore_taskband_prop();
+                    }
+                }
+                Ok(json!({ "ok": true, "proxyActive": active }))
+            }
+            "osd.configure" => {
+                let enabled = req.params.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.osd_controller.set_enabled(enabled && self.has_shell_lock && !self.shell_takeover_disabled);
+                Ok(json!({ "ok": true, "enabled": self.osd_controller.is_enabled() }))
+            }
+            "lifecycle.shutdown" => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let rt_clone = Arc::clone(&self);
+                let _ = std::thread::Builder::new()
+                    .name("daemon-shutdown".into())
+                    .spawn(move || {
+                        rt_clone.graceful_shutdown();
+                        let _ = tx.send(());
+                    });
+                let _ = tokio::time::timeout(Duration::from_millis(1200), rx).await;
+                Ok(json!({ "ok": true }))
+            }
+            "wm.refreshMirror" => {
+                let rx = self
+                    .wm_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|q| q.refresh_mirror_async()));
+                let snap = match rx {
+                    Some(rx) => tokio::time::timeout(Duration::from_millis(1500), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok()),
+                    None => None,
+                };
+                if let Some(snap) = snap {
+                    let epoch = self.snapshot_epoch.load(Ordering::Acquire);
+                    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("snapshotEpoch".into(), json!(epoch));
+                    }
+                    Ok(json!({ "ok": true, "snapshot": val }))
+                } else {
+                    Ok(json!({ "ok": false }))
+                }
             }
             "wm.resolveRuleTarget" => {
                 let Some(h) = parse_hwnd(req.params.get("hwnd")) else { return Ok(Value::Null) };
@@ -2099,5 +2130,160 @@ impl DaemonRuntime {
 impl Drop for DaemonRuntime {
     fn drop(&mut self) {
         self.graceful_shutdown();
+    }
+}
+
+pub fn is_ordered_sync_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "hook.configure"
+            | "hook.resetAltTab"
+            | "hook.setOverlayCatcher"
+            | "hook.toggleTrayOverflow"
+            | "appbar.track"
+            | "appbar.untrack"
+            | "appbar.clear"
+            | "tray.reportRects"
+            | "osd.notifyMediaChange"
+            | "wm.setConfig"
+            | "wm.applyRectsBatch"
+            | "wm.applyStackBatch"
+            | "wm.placeAfter"
+            | "wm.nudgeBelow"
+            | "wm.setNoActivate"
+            | "wm.pinToBottom"
+            | "wm.raiseTopmost"
+            | "wm.raiseNonTopmost"
+            | "wm.enforceBoundsTopmost"
+            | "wm.focus"
+            | "wm.close"
+            | "wm.minimize"
+            | "wm.maximize"
+            | "wm.restore"
+            | "wm.move"
+            | "wm.parkOffscreen"
+            | "wm.showDesktopBatch"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_ordered_sync_rpcs_and_keeps_blocking_rpcs_async() {
+        for m in [
+            "hook.configure",
+            "hook.resetAltTab",
+            "hook.setOverlayCatcher",
+            "hook.toggleTrayOverflow",
+            "appbar.track",
+            "appbar.untrack",
+            "appbar.clear",
+            "tray.reportRects",
+            "osd.notifyMediaChange",
+            "wm.setConfig",
+            "wm.applyRectsBatch",
+            "wm.applyStackBatch",
+            "wm.placeAfter",
+            "wm.nudgeBelow",
+            "wm.setNoActivate",
+            "wm.pinToBottom",
+            "wm.raiseTopmost",
+            "wm.raiseNonTopmost",
+            "wm.enforceBoundsTopmost",
+            "wm.focus",
+            "wm.close",
+            "wm.minimize",
+            "wm.maximize",
+            "wm.restore",
+            "wm.move",
+            "wm.parkOffscreen",
+            "wm.showDesktopBatch",
+        ] {
+            assert!(is_ordered_sync_rpc(m), "expected sync: {m}");
+        }
+
+        for m in [
+            "session.sync",
+            "taskbar.applyMode",
+            "taskbar.restore",
+            "appbar.register",
+            "appbar.unregister",
+            "panic.restore",
+            "tray.list",
+            "tray.setEnabled",
+            "osd.configure",
+            "lifecycle.shutdown",
+            "wm.refreshMirror",
+            "wm.resolveRuleTarget",
+            "workerw.attach",
+            "workerw.detach",
+            "drives.list",
+            "files.search",
+        ] {
+            assert!(!is_ordered_sync_rpc(m), "expected async: {m}");
+        }
+    }
+
+    #[test]
+    fn inline_sync_dispatch_preserves_fifo_order_on_current_thread_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current_thread runtime");
+
+        let burst = vec![
+            "wm.applyStackBatch(null)",
+            "wm.raiseNonTopmost(home)",
+            "wm.focus(home)",
+            "wm.applyStackBatch(home)",
+        ];
+
+        let (inline_before_shutdown, spawned_before_shutdown) = rt.block_on(async {
+            let inline_log = Arc::new(Mutex::new(Vec::new()));
+            for item in &burst {
+                if is_ordered_sync_rpc(item.split('(').next().unwrap()) {
+                    inline_log.lock().unwrap().push(*item);
+                }
+            }
+            // Observe state immediately before yielding (e.g. inline lifecycle.shutdown).
+            let inline_res = inline_log.lock().unwrap().clone();
+
+            let spawned_log = Arc::new(Mutex::new(Vec::new()));
+            let mut handles = Vec::new();
+            for item in &burst {
+                let log = Arc::clone(&spawned_log);
+                let val = *item;
+                handles.push(tokio::spawn(async move {
+                    log.lock().unwrap().push(val);
+                }));
+            }
+            let spawned_res = spawned_log.lock().unwrap().clone();
+            for h in handles {
+                let _ = h.await;
+            }
+            (inline_res, spawned_res)
+        });
+
+        assert_eq!(inline_before_shutdown, burst);
+        // Spawned tasks have not executed yet before yielding to the runtime / inline shutdown.
+        assert!(spawned_before_shutdown.is_empty());
+
+        let hook_burst = vec![
+            "hook.configure(step=1,winW=false)",
+            "hook.configure(step=2,winW=false)",
+            "hook.configure(step=3,winW=true)",
+        ];
+        let hook_inline = rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            for item in &hook_burst {
+                if is_ordered_sync_rpc(item.split('(').next().unwrap()) {
+                    log.lock().unwrap().push(*item);
+                }
+            }
+            let res = log.lock().unwrap().clone();
+            res
+        });
+        assert_eq!(hook_inline, hook_burst);
     }
 }

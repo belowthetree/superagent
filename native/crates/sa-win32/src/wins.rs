@@ -156,6 +156,52 @@ fn plan_window_pos_flags(
     WindowPosAction::Apply(flags)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackAnchorResolution {
+    Top,
+    After(u64),
+    NoZOrderLead,
+}
+
+fn resolve_stack_anchor(
+    insert_after_opt: Option<u64>,
+    anchor_valid_visible_non_topmost: bool,
+) -> StackAnchorResolution {
+    match insert_after_opt {
+        None => StackAnchorResolution::Top,
+        Some(raw) if raw != 0 && anchor_valid_visible_non_topmost => {
+            StackAnchorResolution::After(raw)
+        }
+        Some(_) => StackAnchorResolution::NoZOrderLead,
+    }
+}
+
+fn plan_raise_non_topmost_flags(
+    has_rect: bool,
+    pos_ok: bool,
+    size_ok: bool,
+    z_ok: bool,
+    is_hung: bool,
+) -> WindowPosAction {
+    if z_ok && (!has_rect || (pos_ok && size_ok)) {
+        return WindowPosAction::Skip;
+    }
+    let mut bits = SWP_NOACTIVATE_BIT;
+    if is_hung {
+        bits |= SWP_ASYNCWINDOWPOS_BIT;
+    }
+    if !has_rect || pos_ok {
+        bits |= SWP_NOMOVE_BIT;
+    }
+    if !has_rect || size_ok {
+        bits |= SWP_NOSIZE_BIT;
+    }
+    if z_ok {
+        bits |= SWP_NOZORDER_BIT;
+    }
+    WindowPosAction::Apply(bits)
+}
+
 fn rects_intersect(a: RectPx, b: RectPx) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
@@ -370,11 +416,15 @@ mod imp {
             None
         }
     }
-    fn is_immediately_after_visible_window(prev_after: HWND, target: HWND) -> bool {
+    fn is_immediately_after_visible_window(
+        prev_after: HWND,
+        target: HWND,
+        check_rect: Option<RectPx>,
+    ) -> bool {
         if prev_after.0.is_null() || target.0.is_null() {
             return false;
         }
-        let target_rc = window_rect_px(target);
+        let target_rc = check_rect.or_else(|| window_rect_px(target));
         let mut visited = HashSet::from([raw_of(prev_after)]);
         let mut cur =
             unsafe { GetWindow(prev_after, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut())) };
@@ -401,11 +451,10 @@ mod imp {
         }
         false
     }
-    fn is_already_top_non_topmost(target: HWND) -> bool {
+    fn is_already_top_non_topmost(target: HWND, check_rect: Option<RectPx>) -> bool {
         if target.0.is_null() || is_topmost(target) {
             return false;
         }
-        let target_rc = window_rect_px(target);
         let mut visited = HashSet::from([raw_of(target)]);
         let mut cur =
             unsafe { GetWindow(target, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut())) };
@@ -418,7 +467,7 @@ mod imp {
                 return false;
             }
             if !is_z_order_noise_window(cur, target) {
-                if let (Some(trc), Some(crc)) = (target_rc, window_rect_px(cur)) {
+                if let (Some(trc), Some(crc)) = (check_rect, window_rect_px(cur)) {
                     if !rects_intersect(trc, crc) {
                         cur = unsafe {
                             GetWindow(cur, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut()))
@@ -1233,13 +1282,18 @@ mod imp {
             let pos_changed = was_zoomed || dpi_changed || !has_wr || wr.left != rect.x || wr.top != rect.y;
 
             let want_z_order = insert_after.is_some();
+            let z_check_rect = if pos_changed || size_changed {
+                Some(rect.to_rect_px())
+            } else {
+                window_rect_px(h)
+            };
             let z_already_ok = if !want_z_order || is_hung {
                 false
             } else if let Some(anchor) = insert_after {
                 if anchor == HWND_TOP {
-                    is_already_top_non_topmost(h)
+                    is_already_top_non_topmost(h, z_check_rect)
                 } else {
-                    is_immediately_after_visible_window(anchor, h)
+                    is_immediately_after_visible_window(anchor, h, z_check_rect)
                 }
             } else {
                 false
@@ -1276,28 +1330,21 @@ mod imp {
                 SetWindowPos(h, pass_after, rect.x, rect.y, rect.w, rect.h, flags).is_ok()
             };
             if !ok && pass_after.is_some() {
-                if pass_after != Some(HWND_TOP) {
-                    ok = unsafe {
-                        SetWindowPos(h, Some(HWND_TOP), rect.x, rect.y, rect.w, rect.h, flags)
-                            .is_ok()
-                    };
-                }
-                if !ok {
-                    ok = unsafe {
-                        SetWindowPos(
-                            h,
-                            None,
-                            rect.x,
-                            rect.y,
-                            rect.w,
-                            rect.h,
-                            flags | SWP_NOZORDER,
-                        )
-                        .is_ok()
-                    };
-                    if ok {
-                        used_z_order = false;
-                    }
+                // Never fall back to HWND_TOP when an explicit anchor failed, or the window could jump over agentHomeWindow.
+                ok = unsafe {
+                    SetWindowPos(
+                        h,
+                        None,
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        flags | SWP_NOZORDER,
+                    )
+                    .is_ok()
+                };
+                if ok {
+                    used_z_order = false;
                 }
             }
 
@@ -1484,6 +1531,19 @@ mod imp {
                 let now_fg = unsafe { GetForegroundWindow() };
                 ok = ok || now_fg == target || now_fg == h;
             }
+            if !target_hung && !is_topmost(target) && unsafe { GetForegroundWindow() } != target {
+                unsafe {
+                    let _ = SetWindowPos(
+                        target,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
             if attached_target {
                 unsafe {
                     let _ = AttachThreadInput(cur_tid, target_tid, false);
@@ -1665,17 +1725,21 @@ mod imp {
                                 }
                             }
                             WmCmd::ApplyStack(list, insert_after_opt) => {
-                                let mut prev_after = HWND_TOP;
-                                if let Some(raw_a) = insert_after_opt {
-                                    let cand = hwnd_of(raw_a);
-                                    if !cand.0.is_null()
-                                        && unsafe { IsWindow(Some(cand)).as_bool() }
-                                        && unsafe { IsWindowVisible(cand).as_bool() }
-                                        && !is_topmost(cand)
-                                    {
-                                        prev_after = cand;
-                                    }
-                                }
+                                let anchor_valid = insert_after_opt
+                                    .map(|raw_a| {
+                                        let cand = hwnd_of(raw_a);
+                                        !cand.0.is_null()
+                                            && unsafe { IsWindow(Some(cand)).as_bool() }
+                                            && unsafe { IsWindowVisible(cand).as_bool() }
+                                            && !is_topmost(cand)
+                                    })
+                                    .unwrap_or(false);
+                                let mut prev_after: Option<HWND> =
+                                    match resolve_stack_anchor(insert_after_opt, anchor_valid) {
+                                        StackAnchorResolution::Top => Some(HWND_TOP),
+                                        StackAnchorResolution::After(raw_a) => Some(hwnd_of(raw_a)),
+                                        StackAnchorResolution::NoZOrderLead => None,
+                                    };
                                 let mut any_mutated = false;
                                 for p in list {
                                     let Ok(raw) = p.hwnd.parse::<u64>() else { continue };
@@ -1691,7 +1755,7 @@ mod imp {
                                     let res = st.place_managed_window(
                                         h,
                                         &p.rect,
-                                        Some(prev_after),
+                                        prev_after,
                                         is_hung,
                                         false,
                                     );
@@ -1699,7 +1763,7 @@ mod imp {
                                         any_mutated = true;
                                     }
                                     if res.ok && res.used_z_order && !is_hung && !is_topmost(h) {
-                                        prev_after = h;
+                                        prev_after = Some(h);
                                     }
                                 }
                                 if any_mutated {
@@ -1843,7 +1907,10 @@ mod imp {
                             WmCmd::RaiseNonTopmost(raw, rect_opt) => {
                                 let h = hwnd_of(raw);
                                 if !h.0.is_null() && unsafe { IsWindow(Some(h)).as_bool() } {
-                                    let z_ok = !is_topmost(h) && is_already_top_non_topmost(h);
+                                    let is_hung = unsafe { IsHungAppWindow(h).as_bool() };
+                                    let z_check_rect = rect_opt.as_ref().map(|r| r.to_rect_px());
+                                    let z_ok = !is_topmost(h)
+                                        && is_already_top_non_topmost(h, z_check_rect);
                                     if let Some(r) = rect_opt {
                                         let rw = r.w.max(1);
                                         let rh = r.h.max(1);
@@ -1853,18 +1920,29 @@ mod imp {
                                         let size_ok = has_cur
                                             && (cur.right - cur.left) == rw
                                             && (cur.bottom - cur.top) == rh;
-                                        if !(z_ok && pos_ok && size_ok) {
-                                            let flags = SWP_NOACTIVATE
-                                                | SWP_ASYNCWINDOWPOS
-                                                | if pos_ok { SWP_NOMOVE } else { SET_WINDOW_POS_FLAGS(0) }
-                                                | if size_ok { SWP_NOSIZE } else { SET_WINDOW_POS_FLAGS(0) }
-                                                | if z_ok { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
+                                        if let WindowPosAction::Apply(bits) =
+                                            plan_raise_non_topmost_flags(
+                                                true, pos_ok, size_ok, z_ok, is_hung,
+                                            )
+                                        {
                                             let after = if z_ok { None } else { Some(HWND_TOP) };
                                             unsafe {
-                                                let _ = SetWindowPos(h, after, r.x, r.y, rw, rh, flags);
+                                                let _ = SetWindowPos(
+                                                    h,
+                                                    after,
+                                                    r.x,
+                                                    r.y,
+                                                    rw,
+                                                    rh,
+                                                    SET_WINDOW_POS_FLAGS(bits),
+                                                );
                                             }
                                         }
-                                    } else if !z_ok {
+                                    } else if let WindowPosAction::Apply(bits) =
+                                        plan_raise_non_topmost_flags(
+                                            false, true, true, z_ok, is_hung,
+                                        )
+                                    {
                                         unsafe {
                                             let _ = SetWindowPos(
                                                 h,
@@ -1873,7 +1951,7 @@ mod imp {
                                                 0,
                                                 0,
                                                 0,
-                                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                                                SET_WINDOW_POS_FLAGS(bits),
                                             );
                                         }
                                     }
@@ -2297,5 +2375,51 @@ mod tests {
             56,
             Some((2560, 40, 2560, 56))
         ));
+    }
+
+    #[test]
+    fn resolve_stack_anchor_never_promotes_missing_explicit_anchor_to_top() {
+        assert_eq!(resolve_stack_anchor(None, false), StackAnchorResolution::Top);
+        assert_eq!(
+            resolve_stack_anchor(Some(9999), true),
+            StackAnchorResolution::After(9999)
+        );
+        assert_eq!(
+            resolve_stack_anchor(Some(9999), false),
+            StackAnchorResolution::NoZOrderLead
+        );
+        assert_eq!(
+            resolve_stack_anchor(Some(0), true),
+            StackAnchorResolution::NoZOrderLead
+        );
+    }
+
+    #[test]
+    fn plan_raise_non_topmost_flags_is_synchronous_for_responsive_windows() {
+        assert_eq!(
+            plan_raise_non_topmost_flags(false, true, true, true, false),
+            WindowPosAction::Skip
+        );
+        assert_eq!(
+            plan_raise_non_topmost_flags(true, true, true, true, false),
+            WindowPosAction::Skip
+        );
+
+        let responsive_no_rect = plan_raise_non_topmost_flags(false, true, true, false, false);
+        assert_eq!(
+            responsive_no_rect,
+            WindowPosAction::Apply(SWP_NOACTIVATE_BIT | SWP_NOMOVE_BIT | SWP_NOSIZE_BIT)
+        );
+
+        let responsive_with_rect = plan_raise_non_topmost_flags(true, false, false, false, false);
+        assert_eq!(responsive_with_rect, WindowPosAction::Apply(SWP_NOACTIVATE_BIT));
+
+        let hung_no_rect = plan_raise_non_topmost_flags(false, true, true, false, true);
+        assert_eq!(
+            hung_no_rect,
+            WindowPosAction::Apply(
+                SWP_NOACTIVATE_BIT | SWP_ASYNCWINDOWPOS_BIT | SWP_NOMOVE_BIT | SWP_NOSIZE_BIT
+            )
+        );
     }
 }

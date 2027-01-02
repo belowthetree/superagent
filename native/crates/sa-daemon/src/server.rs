@@ -11,6 +11,26 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
+fn send_rpc_reply(
+    outbound: &OutboundSender,
+    req_id: u32,
+    priority: FramePriority,
+    reply_res: Result<serde_json::Value, RpcErrorPayload>,
+) {
+    match reply_res {
+        Ok(val) => {
+            if let Ok(res_frame) = Frame::json(FrameType::ResOk, priority, req_id, &val) {
+                outbound.send(res_frame);
+            }
+        }
+        Err(err_payload) => {
+            if let Ok(res_frame) = Frame::json(FrameType::ResErr, priority, req_id, &err_payload) {
+                outbound.send(res_frame);
+            }
+        }
+    }
+}
+
 pub fn read_bootstrap_config_from_stdin() -> Result<BootstrapConfig, String> {
     let stdin = std::io::stdin();
     let mut line = String::new();
@@ -398,63 +418,46 @@ mod imp {
                                     if is_shutdown {
                                         let reply_res = rt_ref.handle_rpc(req, req_id).await;
                                         if req_id != 0 {
-                                            match reply_res {
-                                                Ok(val) => {
-                                                    if let Ok(res_frame) = Frame::json(
-                                                        FrameType::ResOk,
-                                                        FramePriority::High,
-                                                        req_id,
-                                                        &val,
-                                                    ) {
-                                                        out_ref.send(res_frame);
-                                                    }
-                                                }
-                                                Err(err_payload) => {
-                                                    if let Ok(res_frame) = Frame::json(
-                                                        FrameType::ResErr,
-                                                        FramePriority::High,
-                                                        req_id,
-                                                        &err_payload,
-                                                    ) {
-                                                        out_ref.send(res_frame);
-                                                    }
-                                                }
-                                            }
+                                            send_rpc_reply(
+                                                &out_ref,
+                                                req_id,
+                                                FramePriority::High,
+                                                reply_res,
+                                            );
                                         }
                                         break_for_shutdown = true;
                                         break;
                                     }
 
-                                    // Dispatch non-shutdown RPCs asynchronously so pipe-ipc never blocks on Explorer.
-                                    tokio::spawn(async move {
-                                        let reply_res = rt_ref.handle_rpc(req, req_id).await;
-                                        if req_id == 0 {
-                                            // Fire-and-forget notification: skip redundant reply frame.
-                                            return;
-                                        }
-                                        match reply_res {
-                                            Ok(val) => {
-                                                if let Ok(res_frame) = Frame::json(
-                                                    FrameType::ResOk,
-                                                    FramePriority::Normal,
+                                    match rt_ref.try_handle_sync_rpc(req) {
+                                        Ok(reply_res) => {
+                                            if req_id != 0 {
+                                                send_rpc_reply(
+                                                    &out_ref,
                                                     req_id,
-                                                    &val,
-                                                ) {
-                                                    out_ref.send(res_frame);
-                                                }
-                                            }
-                                            Err(err_payload) => {
-                                                if let Ok(res_frame) = Frame::json(
-                                                    FrameType::ResErr,
                                                     FramePriority::Normal,
-                                                    req_id,
-                                                    &err_payload,
-                                                ) {
-                                                    out_ref.send(res_frame);
-                                                }
+                                                    reply_res,
+                                                );
                                             }
                                         }
-                                    });
+                                        Err(async_req) => {
+                                            // Dispatch blocking / async RPCs asynchronously so pipe-ipc never blocks on Explorer/WinRT/Shell IO.
+                                            tokio::spawn(async move {
+                                                let reply_res =
+                                                    rt_ref.handle_rpc(async_req, req_id).await;
+                                                if req_id == 0 {
+                                                    // Fire-and-forget notification: skip redundant reply frame.
+                                                    return;
+                                                }
+                                                send_rpc_reply(
+                                                    &out_ref,
+                                                    req_id,
+                                                    FramePriority::Normal,
+                                                    reply_res,
+                                                );
+                                            });
+                                        }
+                                    }
                                 }
                                 Err(e) => {
                                     if req_id != 0 {

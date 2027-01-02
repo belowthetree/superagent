@@ -1775,12 +1775,13 @@ function focusAgentHome(displayId?: string): void {
     bundle.agentHomeSlideTimer = null
   }
   bundle.pendingSlideDeckState = null
-  win.setBounds({ x: waDip.x, y: waDip.y, width: waDip.w, height: waDip.h })
+  setWindowBoundsDipSafe(win, waDip)
   bundle.agentHomeWaDip = waDip
   bundle.agentHomeBoundsMode = 'full'
+  win.show()
+  win.moveTop()
   const osb = hostCtx?.get('osBridge')
   osb?.raiseWindowNonTopmost(win)
-  win.show()
   win.focus()
   if (process.platform === 'win32' && osb) {
     const hwnd = osb.getWindowHandleString(win)
@@ -2292,12 +2293,20 @@ function syncAgentHomeForDeckState(
     // 仅在真正切入 home / router-viewer 阶段（或窗口尚未显示）且文件浏览器未打开时抬升并聚焦，
     // 防止后台窗口关闭/配置同步等被动 relayout 压住 Win+E 文件牌堆或外部浮动窗口。
     if (!wasFullAndVisible && !isExplorerDeckOpen()) {
-      hostCtx?.get('osBridge')?.raiseWindowNonTopmost(win)
+      const osb = hostCtx?.get('osBridge')
       if (opts?.skipFocusHome) {
         win.showInactive()
+        win.moveTop()
+        osb?.raiseWindowNonTopmost(win)
       } else {
         win.show()
+        win.moveTop()
+        osb?.raiseWindowNonTopmost(win)
         win.focus()
+        if (process.platform === 'win32' && osb) {
+          const hwnd = osb.getWindowHandleString(win)
+          if (hwnd) osb.focusWindow(hwnd)
+        }
         if (!win.webContents.isDestroyed()) win.webContents.focus()
       }
     } else if (!win.isVisible()) {

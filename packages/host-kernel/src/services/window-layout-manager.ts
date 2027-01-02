@@ -724,6 +724,16 @@ export class WindowLayoutManager {
       }
     )
     this.lastAction = reason
+    this.cancelDeckSlide(displayId)
+
+    let focusedHomeBeforeStack = false
+    if (hasHome && isHomeContainerPhase(deck.phase) && !options?.skipFocusHome) {
+      this.focusedHwnd = null
+      this.lastForegroundFollowerHwnd = null
+      this.activeDeckDisplayId = displayId
+      this.deps.focusAgentHome?.(displayId)
+      focusedHomeBeforeStack = true
+    }
 
     if (layout.orderedPlacements.length > 0) {
       const batch = layout.orderedPlacements.map((p) => ({
@@ -736,7 +746,6 @@ export class WindowLayoutManager {
           ? (this.deps.getAgentHomeHwnd?.(displayId) ?? null)
           : null
       const durationMs = this.deps.deckSlideDurationMs ?? 0
-      this.cancelDeckSlide(displayId)
 
       const runBatch = (items: Array<{ hwnd: string; rect: SimpleRect }>) =>
         this.deps.applyStackBatch
@@ -896,7 +905,9 @@ export class WindowLayoutManager {
       this.focusedHwnd = null
       this.lastForegroundFollowerHwnd = null
       this.activeDeckDisplayId = displayId
-      this.deps.focusAgentHome?.(displayId)
+      if (!focusedHomeBeforeStack) {
+        this.deps.focusAgentHome?.(displayId)
+      }
     }
 
     if (options?.emit !== false) {
