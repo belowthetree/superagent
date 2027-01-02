@@ -31,7 +31,11 @@ import {
   isSafeVoiceOrigin,
   isValidBase64Audio,
 } from './voice'
-import type { TriggerDetailBlock, TriggerProgressSnapshot } from './router'
+import {
+  sanitizeRouterBriefText,
+  type TriggerDetailBlock,
+  type TriggerProgressSnapshot,
+} from './router'
 
 // ---- Edge Dock Schemas ----
 
@@ -371,7 +375,7 @@ export const RouterWorkspaceScopeSchema = z.object({
 })
 
 export const RouterToolPolicySchema = z.object({
-  allow: z.array(z.string()).default(['router.*']),
+  allow: z.array(z.string()).default(['router.*', 'widget.*', 'plugin.*']),
   deny: z.array(z.string()).optional(),
   includeDesktopTools: z.boolean().optional(),
   includePluginTools: z.boolean().optional(),
@@ -409,6 +413,23 @@ export const RouterSkillPolicySchema = z.object({
   maxIndexItems: z.number().int().min(1).max(64).default(24),
 })
 
+export const RouterStatusBriefToneSchema = z.enum([
+  'neutral',
+  'info',
+  'success',
+  'warning',
+  'danger',
+])
+
+export const RouterStatusBriefSchema = z.object({
+  text: z
+    .string()
+    .transform((v) => sanitizeRouterBriefText(v))
+    .refine((v) => v.length >= 1, { message: '状态摘要不能为空' }),
+  tone: RouterStatusBriefToneSchema.optional(),
+  updatedAt: z.number().finite(),
+})
+
 export const RouterAgentConfigInputSchema = z.object({
   id: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/).optional(),
   name: z.string().trim().min(1, '路由名称不能为空').max(80),
@@ -421,9 +442,9 @@ export const RouterAgentConfigInputSchema = z.object({
   persistentSessionId: z.string().optional(),
   scope: RouterWorkspaceScopeSchema.default({ mode: 'explicit' }),
   toolPolicy: RouterToolPolicySchema.default({
-    allow: ['router.*'],
-    includeDesktopTools: false,
-    includePluginTools: false,
+    allow: ['router.*', 'widget.*', 'plugin.*'],
+    includeDesktopTools: true,
+    includePluginTools: true,
     includeMcpTools: false,
   }),
   approvalPolicy: z.enum(['strict', 'balanced', 'trusted']).optional(),
@@ -436,6 +457,118 @@ export const RouterAgentConfigInputSchema = z.object({
     maxDelegationDepth: 3,
     maxTriggersPerMinute: 30,
   }),
+  parentRouterId: z.string().trim().min(1).optional(),
+  sourceSubagentId: z.string().trim().min(1).optional(),
+  archived: z.boolean().optional(),
+  archivedAt: z.number().int().nonnegative().optional(),
+  statusBrief: RouterStatusBriefSchema.optional(),
+})
+
+export const SubrouterScopeOverrideSchema = z.object({
+  mode: z.enum(['all', 'explicit', 'tags', 'path-glob', 'owned']).optional(),
+  workspaceIds: z.array(z.string()).optional(),
+  tags: z.array(z.string()).optional(),
+  tagMatch: z.enum(['any', 'all']).optional(),
+  pathPatterns: z.array(z.string()).optional(),
+  includeUngrouped: z.boolean().optional(),
+  allowCreateWorkspace: z.boolean().optional(),
+  allowedRootPaths: z.array(z.string()).optional(),
+  delegateToRouterIds: z.array(z.string()).optional(),
+})
+
+export const SubrouterToolPolicyOverrideSchema = z.object({
+  allow: z.array(z.string().trim().min(1)).optional(),
+  deny: z.array(z.string().trim().min(1)).optional(),
+  includeDesktopTools: z.boolean().optional(),
+  includePluginTools: z.boolean().optional(),
+  includeMcpTools: z.boolean().optional(),
+})
+
+export const SubrouterLimitsOverrideSchema = z.object({
+  maxStepsPerRun: z.number().int().min(1).max(64).optional(),
+  maxConcurrentRuns: z.number().int().min(1).max(16).optional(),
+  queuePolicy: z.enum(['queue', 'drop', 'coalesce']).optional(),
+  maxDelegationDepth: z.number().int().min(1).max(10).optional(),
+  maxTriggersPerMinute: z.number().int().min(1).max(600).optional(),
+})
+
+export const SubrouterRuntimeOverrideSchema = z.object({
+  runtimeId: z.string().trim().min(1).optional(),
+  providerKind: z.enum(['llm', 'acp']).optional(),
+  providerId: z.string().trim().min(1).optional(),
+  modelId: z.string().trim().min(1).optional(),
+  reasoningEffort: z.string().trim().optional(),
+})
+
+export const CreateSubrouterInputSchema = z
+  .object({
+    name: z.string().trim().min(1, '子路由名称不能为空').max(80),
+    description: z.string().max(400).optional(),
+    systemPrompt: z.string().max(16_000),
+    scope: SubrouterScopeOverrideSchema.optional(),
+    toolPolicy: SubrouterToolPolicyOverrideSchema.optional(),
+    subagentId: z.string().trim().min(1).optional(),
+    runtime: SubrouterRuntimeOverrideSchema.optional(),
+    approvalPolicy: z.enum(['strict', 'balanced', 'trusted']).optional(),
+    sessionStrategy: z.enum(['persistent', 'per-trigger', 'per-correlation']).optional(),
+    limits: SubrouterLimitsOverrideSchema.optional(),
+    enabled: z.boolean().optional(),
+  })
+  .refine((v) => !(v.subagentId && v.runtime), {
+    message: 'subagentId 与 runtime 不能同时传入',
+  })
+
+export const UpdateSubrouterInputSchema = z
+  .object({
+    routerId: z.string().trim().min(1, 'routerId 不能为空'),
+    name: z.string().trim().min(1).max(80).optional(),
+    description: z.string().max(400).optional(),
+    systemPrompt: z.string().max(16_000).optional(),
+    scope: SubrouterScopeOverrideSchema.optional(),
+    toolPolicy: SubrouterToolPolicyOverrideSchema.optional(),
+    subagentId: z.string().trim().min(1).optional(),
+    runtime: SubrouterRuntimeOverrideSchema.optional(),
+    approvalPolicy: z.enum(['strict', 'balanced', 'trusted']).optional(),
+    limits: SubrouterLimitsOverrideSchema.optional(),
+    statusBrief: z
+      .object({
+        text: z.string().max(500).optional(),
+        tone: RouterStatusBriefToneSchema.optional(),
+        clear: z.boolean().optional(),
+      })
+      .optional(),
+  })
+  .refine((v) => !(v.subagentId && v.runtime), {
+    message: 'subagentId 与 runtime 不能同时传入',
+  })
+
+export const RestoreSubrouterInputSchema = z.object({
+  routerId: z.string().trim().min(1, 'routerId 不能为空'),
+  clampToParent: z.boolean().optional(),
+  scope: SubrouterScopeOverrideSchema.optional(),
+  toolPolicy: SubrouterToolPolicyOverrideSchema.optional(),
+  approvalPolicy: z.enum(['strict', 'balanced', 'trusted']).optional(),
+  limits: SubrouterLimitsOverrideSchema.optional(),
+})
+
+export const ReportToParentInputSchema = z.object({
+  kind: z.enum(['progress', 'blocker', 'question', 'result']).optional(),
+  summary: z.string().trim().min(1, 'summary 不能为空').max(200),
+  content: z.string().min(1, 'content 不能为空').max(16_000),
+  urgent: z.boolean().optional(),
+})
+
+export const AskParentInputSchema = z.object({
+  prompt: z.string().trim().min(1, 'prompt 不能为空').max(16_000),
+  waitMode: z.enum(['sync', 'async']).optional(),
+  waitTimeoutMs: z.number().int().min(1000).max(290_000).optional(),
+  correlationId: z.string().trim().min(1).max(120).optional(),
+})
+
+export const SetRouterStatusBriefInputSchema = z.object({
+  text: z.string().max(500).optional(),
+  tone: RouterStatusBriefToneSchema.optional(),
+  clear: z.boolean().optional(),
 })
 
 export const TriggerInstanceConfigInputSchema = z.object({

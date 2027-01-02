@@ -89,6 +89,7 @@ import type {
   RemotePermissionPreset,
   ReplaceAgentTabResult,
   RestoreAgentTabResult,
+  RestoreSubrouterOptions,
   RouterAgentConfig,
   RouterBuiltinPipelineSummary,
   RouterCommandInvocation,
@@ -103,6 +104,7 @@ import type {
   RouterSkillDetail,
   RouterSkillListOptions,
   RouterSkillMeta,
+  RouterStatusBriefTone,
   RouterStatusSummary,
   RouterToolPolicy,
   RouterTrustLevel,
@@ -187,6 +189,14 @@ export interface AgentToolContext {
   trustLevel?: RouterTrustLevel
 }
 
+export interface AgentToolApprovalContext {
+  routerId?: string
+  sessionId: string
+  runId: string
+  callerKind: 'worker' | 'router'
+  trustLevel: RouterTrustLevel
+}
+
 export interface AgentTool<TInput = unknown, TOutput = unknown> {
   name: string
   source: 'builtin' | 'plugin' | 'mcp'
@@ -194,6 +204,12 @@ export interface AgentTool<TInput = unknown, TOutput = unknown> {
   inputSchema: Record<string, unknown>
   risk: ToolRiskLevel
   visibility?: 'all' | 'worker' | 'router'
+  /** 仅在 visibility === 'router' 时生效，默认 'all' */
+  routerScope?: 'all' | 'top-level-only' | 'subrouter-only'
+  /** 仅在 risk === 'mutate' 且 effectivePolicy !== 'strict' 且 trusted-user 上下文下免审批 */
+  autoApproveWhenTrusted?:
+    | boolean
+    | ((args: unknown, approvalCtx: AgentToolApprovalContext) => boolean | Promise<boolean>)
   /** 仅在 `runtimeId` 为空或 `'builtin'` 时暴露，避免重复注入到外部 ACP 或 External MCP。 */
   builtinRuntimeOnly?: boolean
   timeoutMs?: number
@@ -257,6 +273,10 @@ export interface AgentRuntimeAdapter {
 
 export interface InternalRouterRunSpec {
   routerId: string
+  isSubrouter?: boolean
+  parentRouterId?: string
+  parentToolPolicy?: RouterToolPolicy
+  useLiveToolPolicy?: boolean
   systemPrompt: string
   turnSystemHint?: string
   toolPolicy: RouterToolPolicy
@@ -320,6 +340,8 @@ export interface AgentSessionRunStatus {
 export interface AgentServiceContract {
   sendMessage(req: AgentSendMessageRequest): Promise<AgentSendMessageResult>
   cancelRun(runId: string): Promise<boolean>
+  /** 完整中止并回收指定会话的运行态（防后台 ACP 复活、清队列/审批/提问、等退出 5000ms 兜底），不修改 session.archived 且不删文件 */
+  stopSessionRuntime(sessionId: string): Promise<void>
   respondApproval(approvalId: string, decision: AgentApprovalDecision): boolean
   getStatus(): AgentStatusSummary
   getSessionRunStatus(sessionId: string): AgentSessionRunStatus
@@ -987,9 +1009,26 @@ export interface RouterHostHook {
 export interface AgentRouterServiceContract {
   listRouters(): Promise<RouterAgentConfig[]>
   getRouter(id: string): Promise<RouterAgentConfig | null>
+  getRouterSync?(id: string): RouterAgentConfig | null
+  getParentToolPolicySync?(routerId: string): RouterToolPolicy | undefined
+  isRouterEffectivelyEnabledSync?(routerId: string): boolean
   createRouter(input: Partial<RouterAgentConfig> & { name: string }): Promise<RouterAgentConfig>
   updateRouter(id: string, patch: Partial<RouterAgentConfig>): Promise<RouterAgentConfig | null>
   deleteRouter(id: string): Promise<boolean>
+  ensureSession(routerId: string): Promise<AgentSessionDetail | null>
+  archiveSubrouter(
+    routerId: string,
+    opts?: { forceCancel?: boolean }
+  ): Promise<{ ok: boolean; router?: RouterAgentConfig; errorCode?: string; error?: string }>
+  restoreSubrouter(
+    routerId: string,
+    opts?: RestoreSubrouterOptions
+  ): Promise<{ ok: boolean; router?: RouterAgentConfig; errorCode?: string; error?: string }>
+  setStatusBrief(
+    routerId: string,
+    input: { text?: string; tone?: RouterStatusBriefTone; clear?: boolean }
+  ): Promise<RouterAgentConfig | null>
+  listRouterSessions(routerId: string, opts?: { limit?: number }): Promise<AgentSessionMeta[]>
   listTriggerProviders(): TriggerProviderSpec[]
   listTriggers(routerId?: string): Promise<Array<TriggerInstanceConfig & { runtime?: TriggerInstanceStatus }>>
   listTriggersForPlugin(pluginId: string): Promise<TriggerInstanceConfig[]>

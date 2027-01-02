@@ -4,6 +4,65 @@ import type { AgentSessionDetail } from './agent'
 
 export const DEFAULT_SEARCH_ROUTER_ID = 'router-search-default'
 
+export const MAX_ACTIVE_SUBROUTERS_PER_PARENT = 12
+/** 含已归档子路由的单个父路由总上限，与 Phase 31 多 Agent 页签 12 / 36 口径一致 */
+export const MAX_TOTAL_SUBROUTERS_PER_PARENT = 36
+export const MAX_ROUTER_BRIEF_LENGTH = 160
+
+export type RouterStatusBriefTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger'
+
+export interface RouterStatusBrief {
+  /** 单行纯文本状态/任务进展摘要（去除控制符与 BiDi 覆写符、折叠换行，<= 160 字） */
+  text: string
+  tone?: RouterStatusBriefTone
+  updatedAt: number
+}
+
+export type RouterOperationalErrorCode =
+  | 'NOT_FOUND'
+  | 'SUBROUTER_ARCHIVED'
+  | 'PARENT_ROUTER_ARCHIVED'
+  | 'PARENT_ROUTER_DISABLED'
+  | 'ROUTER_DISABLED'
+  | 'ROUTER_ARCHIVING'
+
+export interface RestoreSubrouterOptions {
+  clampToParent?: boolean
+  scope?: Partial<RouterWorkspaceScope>
+  toolPolicy?: Partial<RouterToolPolicy>
+  approvalPolicy?: 'strict' | 'balanced' | 'trusted'
+  limits?: Partial<RouterLimits>
+}
+
+const BIDI_CONTROL_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+const ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]/g
+
+/**
+ * 清洗路由简要状态文本：移除 BiDi 覆写字符、将 ASCII 控制符与换行替换为单空格、折叠空白并截断至 160 字。
+ */
+export function sanitizeRouterBriefText(raw: string): string {
+  return String(raw ?? '')
+    .replace(BIDI_CONTROL_RE, '')
+    .replace(ASCII_CONTROL_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_ROUTER_BRIEF_LENGTH)
+}
+
+/**
+ * 计算路由运行期有效启用态：子路由若缺失父路由信息则 fail-closed 视为不可用。
+ */
+export function isRouterEffectivelyEnabled(
+  router: Pick<RouterAgentConfig, 'enabled' | 'archived' | 'parentRouterId'>,
+  parent?: Pick<RouterAgentConfig, 'enabled' | 'archived'> | null
+): boolean {
+  if (router.archived || !router.enabled) return false
+  if (router.parentRouterId) {
+    if (!parent || parent.archived || !parent.enabled) return false
+  }
+  return true
+}
+
 export type RouterTrustLevel = 'trusted-user' | 'untrusted-trigger'
 
 export type RouterWorkspaceScopeMode =
@@ -158,7 +217,7 @@ export interface RouterRuntimeConfig {
 
 export interface RouterToolPolicy {
   /**
-   * 最小权限白名单，缺省为 ['router.*']（严禁空值等同放行全部工具）。
+   * 最小权限白名单，缺省为 ['router.*', 'widget.*', 'plugin.*']（严禁空值等同放行全部工具）。
    */
   allow: string[]
   deny?: string[]
@@ -168,16 +227,16 @@ export interface RouterToolPolicy {
 }
 
 export const DEFAULT_ROUTER_TOOL_POLICY: RouterToolPolicy = {
-  allow: ['router.*'],
-  includeDesktopTools: false,
-  includePluginTools: false,
+  allow: ['router.*', 'widget.*', 'plugin.*'],
+  includeDesktopTools: true,
+  includePluginTools: true,
   includeMcpTools: false,
 }
 
 export const DEFAULT_SEARCH_ROUTER_TOOL_POLICY: RouterToolPolicy = {
-  allow: ['router.*', 'widget.*'],
+  allow: ['router.*', 'widget.*', 'plugin.*'],
   includeDesktopTools: true,
-  includePluginTools: false,
+  includePluginTools: true,
   includeMcpTools: false,
 }
 
@@ -214,6 +273,16 @@ export interface RouterAgentConfig {
   memoryPolicy?: RouterMemoryPolicy
   skillPolicy?: RouterSkillPolicy
   limits: RouterLimits
+  /** 存在即表示为受控子路由，隶属于该顶层路由 ID（创建后不可变） */
+  parentRouterId?: string
+  /** 仅作创建来源追溯与 UI 展示：创建/更新时已展开为 runtime 快照，后续改模板不静默改写子路由 */
+  sourceSubagentId?: string
+  /** 软归档标记：置 true 后停止触发器与运行，但保留配置及全部历史路由会话 */
+  archived?: boolean
+  /** 软归档时间戳 */
+  archivedAt?: number
+  /** 路由自报的简要情况（持久化，重启不丢失） */
+  statusBrief?: RouterStatusBrief
   createdAt: number
   updatedAt: number
 }
@@ -248,7 +317,7 @@ export interface AgentCommEnvelope {
   targetKind: 'session' | 'router'
   targetId: string
   workspaceId?: string
-  mode: 'sync-ask' | 'async-send' | 'broadcast' | 'delegate'
+  mode: 'sync-ask' | 'async-send' | 'broadcast' | 'delegate' | 'ask-parent'
   prompt: string
   busyPolicy: 'queue' | 'reject' | 'interrupt'
   onApproval: 'return-pending' | 'wait'
@@ -267,6 +336,8 @@ export interface RouterMailboxMessage {
   routerSessionId?: string
   fromKind: 'worker' | 'router' | 'system'
   fromId: string
+  fromRouterName?: string
+  reportKind?: 'progress' | 'blocker' | 'question' | 'result'
   dispatchId?: string
   correlationId?: string
   traceId?: string
@@ -370,6 +441,18 @@ export interface RouterStatusSummary {
     activeRuns: number
     queuedCount: number
     unreadMailboxCount: number
+    parentRouterId?: string
+    archived?: boolean
+    archivedAt?: number
+    effectiveEnabled?: boolean
+    childRouterCount?: number
+    archivedChildRouterCount?: number
+    activeChildRouterCount?: number
+    selfRunStatus?: 'idle' | 'running' | 'waiting-approval' | 'queued' | 'error'
+    waitingApprovalCount?: number
+    hasError?: boolean
+    statusBrief?: RouterStatusBrief
+    lastSessionPreview?: string
   }>
   triggers: TriggerInstanceStatus[]
 }
@@ -538,6 +621,18 @@ export interface RouterViewerRouterSummary {
   runningProgressCount: number
   unreadMailboxCount: number
   hasError: boolean
+  parentRouterId?: string
+  parentRouterName?: string
+  archived?: boolean
+  archivedAt?: number
+  effectiveEnabled?: boolean
+  childRouterIds?: string[]
+  childRouterCount?: number
+  archivedChildRouterCount?: number
+  activeChildRouterCount?: number
+  selfRunStatus?: 'idle' | 'running' | 'waiting-approval' | 'queued' | 'error'
+  statusBrief?: RouterStatusBrief
+  lastSessionPreview?: string
 }
 
 export interface RouterViewerOverview {
@@ -605,6 +700,9 @@ export interface RouterViewerDetail {
   dispatches: AgentCommEnvelope[]
   unreadMailboxCount: number
   triggers: RouterViewerTriggerEntry[]
+  parentRouter?: Pick<RouterViewerRouterSummary, 'id' | 'name' | 'enabled' | 'persistentSessionId'> | null
+  childRouters?: RouterViewerRouterSummary[]
+  archivedChildRouters?: RouterViewerRouterSummary[]
   ts: number
 }
 

@@ -878,6 +878,8 @@ export interface AgentToolSummary {
   inputSchema: Record<string, unknown>
   risk: ToolRiskLevel
   visibility?: 'all' | 'worker' | 'router'
+  routerScope?: 'all' | 'top-level-only' | 'subrouter-only'
+  autoApproveWhenTrusted?: boolean
   timeoutMs?: number
   pluginId?: string
   serverId?: string
