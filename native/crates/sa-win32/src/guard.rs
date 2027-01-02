@@ -1,4 +1,9 @@
 #[cfg(windows)]
+fn safe_guard_working_dir() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+
+#[cfg(windows)]
 pub fn spawn_detached_guard(daemon_pid: u32, electron_pid: u32, userdata_dir: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
@@ -9,6 +14,7 @@ pub fn spawn_detached_guard(daemon_pid: u32, electron_pid: u32, userdata_dir: &s
         &electron_pid.to_string(),
         userdata_dir,
     ])
+    .current_dir(safe_guard_working_dir())
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
@@ -24,6 +30,8 @@ pub fn run_guard_trampoline(daemon_pid: u32, electron_pid: u32, userdata_dir: &s
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    let safe_dir = safe_guard_working_dir();
+    let _ = std::env::set_current_dir(&safe_dir);
     let Ok(exe) = std::env::current_exe() else {
         return 1;
     };
@@ -34,6 +42,7 @@ pub fn run_guard_trampoline(daemon_pid: u32, electron_pid: u32, userdata_dir: &s
         &electron_pid.to_string(),
         userdata_dir,
     ])
+    .current_dir(&safe_dir)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
@@ -72,6 +81,8 @@ pub fn run_watch_guardian(daemon_pid: u32, electron_pid: u32, userdata_dir: &str
         GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, WaitForSingleObject, INFINITE,
         PROCESS_SYNCHRONIZE,
     };
+
+    let _ = std::env::set_current_dir(safe_guard_working_dir());
 
     unsafe {
         // Trim working set so resident guardian stays < 2 MB.

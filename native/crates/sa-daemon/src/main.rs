@@ -73,6 +73,7 @@ fn main() {
             std::process::exit(run_cli_restore(userdata_dir));
         }
         "--serve" => {
+            let _ = std::env::set_current_dir(std::env::temp_dir());
             install_crash_handler();
             match server::read_bootstrap_config_from_stdin() {
                 Ok(cfg) => {

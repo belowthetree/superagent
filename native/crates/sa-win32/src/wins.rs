@@ -221,6 +221,23 @@ fn is_size_satisfied_or_clamped(
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExternalFgGeom {
+    hwnd: u64,
+    is_maximized: bool,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+fn should_refresh_for_fg_geom(
+    prev: Option<ExternalFgGeom>,
+    cur: Option<ExternalFgGeom>,
+) -> bool {
+    matches!(cur, Some(c) if Some(c) != prev)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -525,6 +542,33 @@ mod imp {
         } else {
             96
         }
+    }
+
+    fn read_external_fg_geom(electron_pid: u32) -> Option<ExternalFgGeom> {
+        let raw_fg = unsafe { GetForegroundWindow() };
+        if raw_fg.0.is_null() {
+            return None;
+        }
+        let fg = root_owner(raw_fg);
+        if fg.0.is_null() || !unsafe { IsWindowVisible(fg).as_bool() } {
+            return None;
+        }
+        if electron_pid != 0 && window_pid(fg) == electron_pid {
+            return None;
+        }
+        let is_maximized = unsafe { IsZoomed(fg).as_bool() };
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(fg, &mut rc) }.is_err() {
+            return None;
+        }
+        Some(ExternalFgGeom {
+            hwnd: raw_of(fg),
+            is_maximized,
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        })
     }
 
     fn read_prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
@@ -1639,6 +1683,7 @@ mod imp {
                     }
                     callbacks.on_mirror_snapshot(initial);
 
+                    let mut last_fg_geom = read_external_fg_geom(electron_pid);
                     let mut dirty = false;
                     loop {
                         let cmd = if dirty {
@@ -1647,6 +1692,7 @@ mod imp {
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
                                     dirty = false;
                                     let snap = st.build_snapshot();
+                                    last_fg_geom = read_external_fg_geom(electron_pid);
                                     if let Ok(mut g) = snap_ref.lock() {
                                         *g = snap.clone();
                                     }
@@ -1656,9 +1702,21 @@ mod imp {
                                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
                         } else {
-                            match rx.recv() {
+                            match rx.recv_timeout(Duration::from_millis(200)) {
                                 Ok(c) => c,
-                                Err(_) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    let cur_fg_geom = read_external_fg_geom(electron_pid);
+                                    if should_refresh_for_fg_geom(last_fg_geom, cur_fg_geom) {
+                                        last_fg_geom = cur_fg_geom;
+                                        let snap = st.build_snapshot();
+                                        if let Ok(mut g) = snap_ref.lock() {
+                                            *g = snap.clone();
+                                        }
+                                        callbacks.on_mirror_snapshot(snap);
+                                    }
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
                         };
 
@@ -1693,6 +1751,7 @@ mod imp {
                                 if let Some(tx_r) = reply {
                                     dirty = false;
                                     let snap = st.build_snapshot();
+                                    last_fg_geom = read_external_fg_geom(electron_pid);
                                     if let Ok(mut g) = snap_ref.lock() {
                                         *g = snap.clone();
                                     }
@@ -2421,5 +2480,35 @@ mod tests {
                 SWP_NOACTIVATE_BIT | SWP_ASYNCWINDOWPOS_BIT | SWP_NOMOVE_BIT | SWP_NOSIZE_BIT
             )
         );
+    }
+
+    #[test]
+    fn should_refresh_for_fg_geom_detects_maximize_and_rect_changes() {
+        let base = ExternalFgGeom {
+            hwnd: 100,
+            is_maximized: false,
+            left: 100,
+            top: 100,
+            right: 1200,
+            bottom: 800,
+        };
+        assert!(!should_refresh_for_fg_geom(Some(base), Some(base)));
+        assert!(!should_refresh_for_fg_geom(Some(base), None));
+        assert!(!should_refresh_for_fg_geom(None, None));
+        assert!(should_refresh_for_fg_geom(None, Some(base)));
+
+        let maximized = ExternalFgGeom {
+            is_maximized: true,
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            ..base
+        };
+        assert!(should_refresh_for_fg_geom(Some(base), Some(maximized)));
+        assert!(should_refresh_for_fg_geom(Some(maximized), Some(base)));
+
+        let resized = ExternalFgGeom { right: 1400, ..base };
+        assert!(should_refresh_for_fg_geom(Some(base), Some(resized)));
     }
 }

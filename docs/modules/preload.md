@@ -29,7 +29,7 @@ packages/preload/
 
 ### 1. `shell-preload.ts`（`window.deskHost`）
 
-面向所有内部主壳窗口（`desktop`、`topbar`、`overlay`、`agent-home`、`agent-settings`、`explorer`、`edge-dock`、`parked-window`、`recovery`）。
+面向所有内部主壳窗口（`desktop`、`topbar`、`overlay`、`agent-home`、`agent-settings`、`explorer`、`edge-dock`、`parked-window`、`tray-popup`、`overlay-dock`、`widget-window`、`recovery`）。
 
 #### 窗口角色识别：`resolveWindowRole()`
 
@@ -38,7 +38,9 @@ packages/preload/
 | Hash 前缀 | 返回 `WindowRole` |
 | :--- | :--- |
 | `topbar` | `'topbar'` |
+| `overlay-dock` | `'overlay-dock'` |
 | `overlay` | `'overlay'` |
+| `widget-window` | `'widget-window'` |
 | `agent-settings` | `'agent-settings'` |
 | `agent-home` | `'agent-home'` |
 | `explorer` | `'explorer'` |

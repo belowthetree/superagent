@@ -38,14 +38,14 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
   {
     id: 'guide-router-comm',
     name: '子会话派发、协作与路由委托指引',
-    description: '选择 ask/send/broadcast/wait/read_mailbox/delegate_router 的决策矩阵、busyPolicy、审批排查与防重派规则',
+    description: '选择 ask/send/broadcast/wait/read_mailbox/delegate_router 的决策矩阵、多复杂任务拆分子路由分头推进工作流、busyPolicy、审批排查与防重派规则',
     source: 'builtin',
-    tags: ['router', 'comm', 'dispatch', 'delegation', 'guide'],
+    tags: ['router', 'comm', 'dispatch', 'delegation', 'subrouter', 'guide'],
     requiredTools: ['router.comm.*', 'router.approval.list', 'router.notify.*'],
     priority: 85,
     content: `# 子会话派发、协作与路由委托指引
 
-适用工具：\`router.comm.ask\` / \`send\` / \`broadcast\` / \`wait\` / \`read_mailbox\` / \`delegate_router\`、\`router.approval.list\`、\`router.notify.user\` / \`list\` / \`dismiss\`。
+适用工具：\`router.comm.ask\` / \`send\` / \`broadcast\` / \`wait\` / \`read_mailbox\` / \`delegate_router\`、\`router.subrouter.*\`（顶层路由）、\`router.parent.report\` / \`ask\`（子路由）、\`router.status.set\`、\`router.approval.list\`、\`router.notify.user\` / \`list\` / \`dismiss\`。
 
 ## 决策矩阵
 
@@ -58,6 +58,7 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
 | 跟进之前异步派发的任务 | \`router.comm.wait\` | 传入 \`dispatchIds\` 收集终态回执 |
 | 汇总异步完成通知 / 回执 | \`router.comm.read_mailbox\` | 默认 \`consume: true\` 读取并消费未读消息；仅探查时传 \`consume: false\` |
 | 跨路由协作（如专业域路由或自身子路由） | \`router.comm.delegate_router\` | 对自身受控子路由自动免白名单放行并在 \`balanced/trusted\` 下免审批；平级路由受 \`delegateToRouterIds\` 白名单与审批约束；支持 \`waitMode: 'sync' \\| 'async'\` |
+| 同时推进多个复杂/长程任务（多阶段、含审查或需独立跟踪） | \`router.subrouter.create\` + \`router.comm.delegate_router\` | 为每条复杂任务线建专职子路由并用 \`waitMode: 'async'\` 分头并发推进；总控路由专注汇总协调与收口，任务结束后 \`archive\` 软归档 |
 | 创建/管理受控子路由（仅顶层路由） | \`router.subrouter.*\` | \`create\` / \`list\` / \`inspect\` / \`update\` / \`toggle\` / \`archive\` / \`restore\`；无物理删除工具，移除统一走 \`archive\` 软归档保留历史，支持随时只读 \`inspect\` 与 \`restore({ clampToParent: true })\` |
 | 子路由向父路由汇报/请示（仅子路由） | \`router.parent.report\` / \`ask\` | \`report\` 非阻塞投递父 Mailbox（永不死锁）；\`ask\` 在父委托链内自动降级投递并唤醒父路由（收到 \`delivered-to-parent-mailbox\` 请勿同回合重试） |
 | 更新页签下方简要情况 | \`router.status.set\` | 写入单行纯文本进展摘要（≤160 字，支持 \`tone\` 与 \`clear: true\`）；不可信触发上下文需人工审批 |
@@ -66,8 +67,15 @@ export const BUILTIN_ROUTER_SKILLS: readonly RouterSkillDetail[] = [
 | 查看或撤回自身通知 | \`router.notify.list\` / \`dismiss\` | 仅操作当前路由自身发出的通知；问题恢复后务必用同一 \`dedupeKey\` 降级为 \`transient\`/\`success\` 或调用 \`dismiss\` 消警 |
 
 ## 子路由 vs 普通会话 / 多 Agent 页签选型
-- **新建受控子路由（\`router.subrouter.create\`）**：需要**长期值守、独立触发器、独立作用域隔离或独立持久上下文**（如「前端值守」「CI 排障」）。子路由为两级树叶节点，无法再建下一级；不需要时调用 \`router.subrouter.archive\` 软归档。
-- **新建普通会话 / 多 Agent 页签（\`router.session.create\` / \`create_group\`）**：单次代码/排障任务，或同一任务下的多角色协作（如实现 + 审查）。
+- **新建受控子路由（\`router.subrouter.create\`）**：需要**同时推进多个复杂/长程任务**（多阶段实施、需拆分配对实现与审查、需独立进度跟踪），或需要**长期值守、独立触发器、独立作用域隔离或独立持久上下文**（如「前端值守」「CI 排障」）。子路由为两级树叶节点，无法再建下一级；不需要时调用 \`router.subrouter.archive\` 软归档。
+- **新建普通会话 / 多 Agent 页签（\`router.session.create\` / \`create_group\`）**：单次简单代码/排障任务，或同一任务线内的多角色协作（如作者 + 审查）。
+
+## 多复杂任务并行：子路由分头推进工作流（仅顶层路由）
+当用户一次性交代或当前同时存在 **2 个及以上相互独立的复杂/长程任务** 时，优先通过派发受控子路由分头推进，避免在总控路由单线程堆叠全部上下文：
+1. **先查复用，按任务线拆分**：先调用 \`router.subrouter.list({ includeDisabled: true, includeArchived: true })\` 复用职责匹配的既有子路由；无匹配项时按独立任务线调用 \`router.subrouter.create\` 创建专职子路由（单父路由上限：活跃 12 / 含归档总数 36），将 \`scope\` 收敛到该任务所需工作区并写清 \`systemPrompt\` 职责边界（子路由默认关闭长期记忆，避免并发蒸馏冲突）。
+2. **明确文件边界与工作区保护**：多个子路由共享同一仓库工作区时，必须在派发指令中显式划定各自负责的文件/目录范围，叮嘱严禁触碰彼此改动、严禁执行 \`git checkout/reset/restore\`，且未经用户确认不得擅自提交或推送。
+3. **异步并发派发与主动协同**：对每条子路由调用 \`router.comm.delegate_router({ targetRouterId, waitMode: 'async', prompt })\` 分头推进，并在 \`prompt\` 中约定子路由使用 \`router.status.set\` 更新单行进度摘要、用 \`router.parent.report\` 上报里程碑/结果、遇阻塞或需决策时用 \`router.parent.ask\` 请示（若处于委托链内自动降级投递父 Mailbox，提醒勿同回合重试）。
+4. **总控收口与软归档**：总控路由专注跟踪各线 \`statusBrief\`、汇总 Mailbox 回执与处理跨线依赖/冲突（不重复派发已在运行的任务）；单条任务线完成后可保留其历史会话供随时只读查阅，并调用 \`router.subrouter.archive({ routerId })\` 软归档收尾（后续需要重启同类任务可 \`restore({ clampToParent: true })\`）。
 
 ## 并发与防重派规则
 1. **禁止重复派发**：工具返回 \`status: "running-async"\` 或 \`"waiting-approval"\` 时，任务已在执行或等待审批。记录 \`dispatchId\`，向用户说明状态或改用 \`router.comm.wait\` / \`router.approval.list\`，不要再次调用 \`ask\`/\`send\`。

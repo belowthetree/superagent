@@ -81,6 +81,8 @@ mod imp {
             | (if cfg.tiling_win_enabled { 1 << 6 } else { 0 })
             | (if cfg.win_arrow_enabled { 1 << 7 } else { 0 })
             | (if cfg.win_q_enabled { 1 << 8 } else { 0 })
+            | (if cfg.start_menu_takeover { 1 << 9 } else { 0 })
+            | (if cfg.win_arrow_horizontal_only { 1 << 10 } else { 0 })
     }
 
     fn unpack_config(bits: u16) -> KeyHookConfig {
@@ -94,6 +96,8 @@ mod imp {
             tiling_win_enabled: (bits & (1 << 6)) != 0,
             win_arrow_enabled: (bits & (1 << 7)) != 0,
             win_q_enabled: (bits & (1 << 8)) != 0,
+            start_menu_takeover: (bits & (1 << 9)) != 0,
+            win_arrow_horizontal_only: (bits & (1 << 10)) != 0,
         }
     }
 
@@ -1430,6 +1434,21 @@ mod imp {
             };
             let bits = pack_config(cfg);
             assert_eq!(bits & (1 << 8), 1 << 8);
+            assert_eq!(unpack_config(bits), cfg);
+        }
+
+        #[test]
+        fn pack_unpack_config_roundtrips_smart_overlay_flags() {
+            let cfg = KeyHookConfig {
+                win_s_enabled: true,
+                win_arrow_enabled: true,
+                start_menu_takeover: true,
+                win_arrow_horizontal_only: true,
+                ..Default::default()
+            };
+            let bits = pack_config(cfg);
+            assert_eq!(bits & (1 << 9), 1 << 9);
+            assert_eq!(bits & (1 << 10), 1 << 10);
             assert_eq!(unpack_config(bits), cfg);
         }
     }

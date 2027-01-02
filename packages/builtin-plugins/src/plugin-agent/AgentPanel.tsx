@@ -387,6 +387,9 @@ export interface AgentPanelProps {
   active?: boolean
   variant?: 'modal' | 'home'
   deckState?: DeckState | null
+  overlayMode?: boolean
+  overlayPagerSide?: 'right' | 'left'
+  onOpenRouterViewer?: () => void
   onSwitchToDeck?: () => void
   onClose: () => void
 }
@@ -683,6 +686,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   active = true,
   variant = 'modal',
   deckState,
+  overlayMode = false,
+  overlayPagerSide,
+  onOpenRouterViewer,
   onSwitchToDeck,
   onClose,
 }) => {
@@ -5660,21 +5666,60 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
         <div className="flex-1" />
 
-        {isHome && onSwitchToDeck && (
-          <button
-            onClick={onSwitchToDeck}
-            className="desk-btn desk-btn-sm desk-pressable"
-            title={l('切换到窗口翻页 ({key})', 'Switch to Deck ({key})', { key: enterKeyLabel })}
-          >
-            {deckDirs.enterDir === 'l' && <ChevronLeft size={13} />}
-            <Layers size={13} style={{ color: 'var(--desk-accent)' }} />
-            <span>{l('翻页', 'Deck')}</span>
-            {deckState && deckState.pages.length > 0 && (
-              <span className="desk-chip tabular-nums">{deckState.pages.length}</span>
+        {isHome && overlayMode ? (
+          <>
+            {onOpenRouterViewer && (
+              <button
+                type="button"
+                data-overlay-drawer-router-btn="true"
+                onClick={onOpenRouterViewer}
+                className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
+                title={l('路由查看 ({key})', 'Router Viewer ({key})', {
+                  key: (overlayPagerSide ?? deckState?.pagerSide ?? 'right') === 'left' ? 'Win+→' : 'Win+←',
+                })}
+              >
+                <span>{l('路由查看', 'Router Viewer')}</span>
+                <kbd className="desk-kbd hidden lg:inline">
+                  {(overlayPagerSide ?? deckState?.pagerSide ?? 'right') === 'left' ? 'Win+→' : 'Win+←'}
+                </kbd>
+              </button>
             )}
-            <kbd className="desk-kbd hidden lg:inline">{enterKeyLabel}</kbd>
-            {deckDirs.enterDir === 'r' && <ChevronRight size={13} />}
-          </button>
+            {onSwitchToDeck && (
+              <button
+                type="button"
+                data-overlay-drawer-retract-btn="true"
+                onClick={onSwitchToDeck}
+                className="desk-btn desk-btn-sm desk-pressable"
+                title={l('收起 ({key})', 'Retract ({key})', {
+                  key: (overlayPagerSide ?? deckState?.pagerSide ?? 'right') === 'left' ? 'Win+←' : 'Win+→',
+                })}
+              >
+                {(overlayPagerSide ?? deckState?.pagerSide ?? 'right') === 'left' && <ChevronLeft size={13} />}
+                <span>{l('收起', 'Retract')}</span>
+                <kbd className="desk-kbd hidden lg:inline">
+                  {(overlayPagerSide ?? deckState?.pagerSide ?? 'right') === 'left' ? 'Win+←' : 'Win+→'}
+                </kbd>
+                {(overlayPagerSide ?? deckState?.pagerSide ?? 'right') !== 'left' && <ChevronRight size={13} />}
+              </button>
+            )}
+          </>
+        ) : (
+          isHome && onSwitchToDeck && (
+            <button
+              onClick={onSwitchToDeck}
+              className="desk-btn desk-btn-sm desk-pressable"
+              title={l('切换到窗口翻页 ({key})', 'Switch to Deck ({key})', { key: enterKeyLabel })}
+            >
+              {deckDirs.enterDir === 'l' && <ChevronLeft size={13} />}
+              <Layers size={13} style={{ color: 'var(--desk-accent)' }} />
+              <span>{l('翻页', 'Deck')}</span>
+              {deckState && deckState.pages.length > 0 && (
+                <span className="desk-chip tabular-nums">{deckState.pages.length}</span>
+              )}
+              <kbd className="desk-kbd hidden lg:inline">{enterKeyLabel}</kbd>
+              {deckDirs.enterDir === 'r' && <ChevronRight size={13} />}
+            </button>
+          )
         )}
 
         {paneState.panes.length > 0 ? (

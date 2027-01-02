@@ -521,8 +521,8 @@ describe('OSBridgeService multi-display AppBar state', () => {
 
     const regs = transport.fired.filter((f) => f.method === 'appbar.register')
     expect(regs.map((r) => r.params)).toEqual([
-      { displayId: 'display-1', left: 0, top: 0, right: 3840, bottom: 60 },
-      { displayId: 'display-2', left: -1920, top: 0, right: 0, bottom: 60 },
+      { displayId: 'display-1', edge: 'top', left: 0, top: 0, right: 3840, bottom: 60 },
+      { displayId: 'display-2', edge: 'top', left: -1920, top: 0, right: 0, bottom: 60 },
     ])
     const raises = transport.fired.filter((f) => f.method === 'wm.raiseTopmost')
     expect(raises.map((r) => (r.params as { hwnd: string }).hwnd)).toEqual(['111', '222'])

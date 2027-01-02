@@ -29,6 +29,10 @@ export type SpotlightIconKind =
   | 'monitor'
   | 'taskbar-hide'
   | 'taskbar-show'
+  | 'network'
+  | 'settings'
+  | 'palette'
+  | 'layout'
 
 export interface SpotlightItem {
   id: string
@@ -75,6 +79,10 @@ export interface SpotlightSearchContext {
     onToggleSplit?: () => void
     onToggleActiveFloating?: () => void
     onSetTaskbarMode?: (mode: TaskbarMode) => void
+    onOpenRouterViewer?: () => void
+    onOpenSettings?: () => void
+    onToggleTheme?: () => void
+    onSwitchToAgentDeck?: () => void
   }
 }
 
@@ -342,209 +350,357 @@ export function createCommandsProvider(locale: SupportedLocale = 'zh-CN'): Spotl
     search(ctx) {
       const { actions, trimmedQuery: q, plugins, layoutMode, taskbarStatus } = ctx
       const commandCategory = l('指令', 'Command')
-      const commands: SpotlightItem[] = [
-        {
-          id: 'cmd:edit-mode',
-          category: commandCategory,
-          title: l('切换自由编辑态 (Alt + E)', 'Toggle Edit Mode (Alt + E)'),
-          subtitle: l(
-            '拖拽缩放挂件、调整 Schema 参数与主题 Token',
-            'Drag/resize widgets, tune schema params and theme tokens'
-          ),
-          iconKind: 'edit',
-          run: () => {
-            actions.onToggleEditMode()
-            actions.onClose()
-          },
-        },
-        {
-          id: 'cmd:agent',
-          category: commandCategory,
-          title: l('打开统一桌面智体 (Alt + A)', 'Open Desktop Agent (Alt + A)'),
-          subtitle: l(
-            '自然语言操控桌面、调用工具、生成或魔改挂件',
-            'Control desktop with natural language, run tools, and create or edit widgets'
-          ),
-          iconKind: 'sparkles',
-          run: () => actions.onOpenAgent(),
-        },
-        ...(layoutMode === 'agent-deck' && actions.onToggleExplorer
-          ? [
-              {
-                id: 'cmd:file-explorer',
-                category: commandCategory,
-                title: l('打开 / 关闭文件浏览器 (Win + E)', 'Toggle File Explorer (Win + E)'),
-                subtitle: l(
-                  '独立文件牌堆：磁盘树 + 三栏级联预览',
-                  'Standalone file deck: drive tree + Miller columns preview'
-                ),
-                iconKind: 'folder' as const,
-                iconAccent: true,
-                run: () => {
-                  actions.onToggleExplorer?.()
-                  actions.onClose()
-                },
+      const isSmartOverlay = layoutMode === 'smart-overlay'
+      const commands: SpotlightItem[] = isSmartOverlay
+        ? [
+            {
+              id: 'cmd:agent',
+              category: commandCategory,
+              title: l('打开统一桌面智体 (Alt + A / Win + S)', 'Open Desktop Agent (Alt + A / Win + S)'),
+              subtitle: l(
+                '滑出边缘聊天抽屉，调用工具、生成或魔改挂件',
+                'Slide out the edge chat drawer to run tools and create or modify widgets'
+              ),
+              iconKind: 'sparkles',
+              iconAccent: true,
+              run: () => actions.onOpenAgent(),
+            },
+            ...(actions.onOpenRouterViewer
+              ? [
+                  {
+                    id: 'cmd:router-viewer',
+                    category: commandCategory,
+                    title: l('打开路由 Agent 查看器', 'Open Router Agent Viewer'),
+                    subtitle: l(
+                      '直接滑出查看所有路由节点、进度与子会话',
+                      'Slide open the router viewer for nodes, progress, and sub-sessions'
+                    ),
+                    iconKind: 'network' as const,
+                    run: () => actions.onOpenRouterViewer?.(),
+                  },
+                ]
+              : []),
+            {
+              id: 'cmd:health',
+              category: commandCategory,
+              title: l('查看沙箱进程健康监控', 'View Sandbox Process Health'),
+              subtitle: l('当前已注册 {count} 个插件', '{count} plugins registered', {
+                count: plugins.length,
+              }),
+              iconKind: 'health',
+              run: () => actions.onOpenHealth(),
+            },
+            ...(actions.onToggleExplorer
+              ? [
+                  {
+                    id: 'cmd:file-explorer',
+                    category: commandCategory,
+                    title: l('打开 / 关闭文件浏览器 (Win + E)', 'Toggle File Explorer (Win + E)'),
+                    subtitle: l(
+                      '独立文件牌堆：磁盘树 + 三栏级联预览',
+                      'Standalone file deck: drive tree + Miller columns preview'
+                    ),
+                    iconKind: 'folder' as const,
+                    iconAccent: true,
+                    run: () => {
+                      actions.onToggleExplorer?.()
+                      actions.onClose()
+                    },
+                  },
+                ]
+              : []),
+            ...(actions.onSetTaskbarMode
+              ? [
+                  {
+                    id: 'cmd:taskbar-toggle',
+                    category: commandCategory,
+                    title: l(
+                      '切换底栏模式：沉浸隐藏 (方案2) / 自动隐藏 (方案1)',
+                      'Toggle Taskbar Mode: Immersive Hidden / Auto-Hide'
+                    ),
+                    subtitle: l('当前状态：{status}', 'Current status: {status}', {
+                      status:
+                        taskbarStatus?.message ??
+                        (taskbarStatus?.mode === 'autohide'
+                          ? l('自动隐藏', 'Auto-Hide')
+                          : taskbarStatus?.mode === 'native'
+                            ? l('原生底栏', 'Native Taskbar')
+                            : l('沉浸隐藏', 'Immersive Hidden')),
+                    }),
+                    iconKind: 'taskbar-hide' as const,
+                    run: () => {
+                      actions.onSetTaskbarMode?.(taskbarStatus?.mode === 'immersive' ? 'autohide' : 'immersive')
+                      actions.onClose()
+                    },
+                  },
+                  {
+                    id: 'cmd:taskbar-native',
+                    category: commandCategory,
+                    title: l('恢复 Windows 原生底栏', 'Restore Native Windows Taskbar'),
+                    subtitle: l(
+                      '立即显示系统底栏并还原初始自动隐藏与工作区设置',
+                      'Show the system taskbar immediately and restore original settings'
+                    ),
+                    iconKind: 'taskbar-show' as const,
+                    run: () => {
+                      actions.onSetTaskbarMode?.('native')
+                      actions.onClose()
+                    },
+                  },
+                ]
+              : []),
+            ...(actions.onOpenSettings
+              ? [
+                  {
+                    id: 'cmd:settings',
+                    category: commandCategory,
+                    title: l('打开智能叠加 / 智体设置', 'Open Smart Overlay / Agent Settings'),
+                    subtitle: l(
+                      '配置抽屉方向、悬浮 Dock、挂件小窗与模型提供商',
+                      'Configure drawer side, floating dock, widget windows, and providers'
+                    ),
+                    iconKind: 'settings' as const,
+                    run: () => actions.onOpenSettings?.(),
+                  },
+                ]
+              : []),
+            ...(actions.onToggleTheme
+              ? [
+                  {
+                    id: 'cmd:toggle-theme',
+                    category: commandCategory,
+                    title: l('切换外观主题（浅色 / 深色）', 'Toggle Appearance Theme (Light / Dark)'),
+                    subtitle: l(
+                      '在扁平浅色与扁平深色主题间切换',
+                      'Switch between flat light and flat dark themes'
+                    ),
+                    iconKind: 'palette' as const,
+                    run: () => {
+                      actions.onToggleTheme?.()
+                      actions.onClose()
+                    },
+                  },
+                ]
+              : []),
+            ...(actions.onSwitchToAgentDeck
+              ? [
+                  {
+                    id: 'cmd:switch-agent-deck',
+                    category: commandCategory,
+                    title: l('切换回智能优先模式 (agent-deck)', 'Switch to Smart-First Mode (agent-deck)'),
+                    subtitle: l(
+                      '无损恢复原桌面、顶栏、任务栏与热键配置',
+                      'Restore desktop, topbar, taskbar, and hotkey configuration losslessly'
+                    ),
+                    iconKind: 'layout' as const,
+                    run: () => actions.onSwitchToAgentDeck?.(),
+                  },
+                ]
+              : []),
+          ]
+        : [
+            {
+              id: 'cmd:edit-mode',
+              category: commandCategory,
+              title: l('切换自由编辑态 (Alt + E)', 'Toggle Edit Mode (Alt + E)'),
+              subtitle: l(
+                '拖拽缩放挂件、调整 Schema 参数与主题 Token',
+                'Drag/resize widgets, tune schema params and theme tokens'
+              ),
+              iconKind: 'edit',
+              run: () => {
+                actions.onToggleEditMode()
+                actions.onClose()
               },
-            ]
-          : []),
-        {
-          id: 'cmd:health',
-          category: commandCategory,
-          title: l('查看沙箱进程健康监控', 'View Sandbox Process Health'),
-          subtitle: l('当前已注册 {count} 个插件', '{count} plugins registered', {
-            count: plugins.length,
-          }),
-          iconKind: 'health',
-          run: () => actions.onOpenHealth(),
-        },
-        ...(layoutMode !== 'tiling'
-          ? [
-              {
-                id: 'cmd:window-switcher',
-                category: commandCategory,
-                title: l('打开窗口切换器 (Alt + Tab)', 'Open Window Switcher (Alt + Tab)'),
-                subtitle: l(
-                  '浏览并切换当前打开的所有应用窗口',
-                  'Browse and switch between all open windows'
-                ),
-                iconKind: 'layers' as const,
-                run: () => actions.onOpenSwitcher(),
+            },
+            {
+              id: 'cmd:agent',
+              category: commandCategory,
+              title: l('打开统一桌面智体 (Alt + A)', 'Open Desktop Agent (Alt + A)'),
+              subtitle: l(
+                '自然语言操控桌面、调用工具、生成或魔改挂件',
+                'Control desktop with natural language, run tools, and create or edit widgets'
+              ),
+              iconKind: 'sparkles',
+              run: () => actions.onOpenAgent(),
+            },
+            ...(layoutMode === 'agent-deck' && actions.onToggleExplorer
+              ? [
+                  {
+                    id: 'cmd:file-explorer',
+                    category: commandCategory,
+                    title: l('打开 / 关闭文件浏览器 (Win + E)', 'Toggle File Explorer (Win + E)'),
+                    subtitle: l(
+                      '独立文件牌堆：磁盘树 + 三栏级联预览',
+                      'Standalone file deck: drive tree + Miller columns preview'
+                    ),
+                    iconKind: 'folder' as const,
+                    iconAccent: true,
+                    run: () => {
+                      actions.onToggleExplorer?.()
+                      actions.onClose()
+                    },
+                  },
+                ]
+              : []),
+            {
+              id: 'cmd:health',
+              category: commandCategory,
+              title: l('查看沙箱进程健康监控', 'View Sandbox Process Health'),
+              subtitle: l('当前已注册 {count} 个插件', '{count} plugins registered', {
+                count: plugins.length,
+              }),
+              iconKind: 'health',
+              run: () => actions.onOpenHealth(),
+            },
+            ...(layoutMode !== 'tiling'
+              ? [
+                  {
+                    id: 'cmd:window-switcher',
+                    category: commandCategory,
+                    title: l('打开窗口切换器 (Alt + Tab)', 'Open Window Switcher (Alt + Tab)'),
+                    subtitle: l(
+                      '浏览并切换当前打开的所有应用窗口',
+                      'Browse and switch between all open windows'
+                    ),
+                    iconKind: 'layers' as const,
+                    run: () => actions.onOpenSwitcher(),
+                  },
+                ]
+              : []),
+            {
+              id: 'cmd:toggle-alt-tab',
+              category: commandCategory,
+              title: l('开启 / 关闭 Alt + Tab 接管', 'Toggle Alt + Tab Takeover'),
+              subtitle: l(
+                '切换使用 superagent 窗口切换器或 Windows 原生切换',
+                'Switch between superagent switcher and native Windows switching'
+              ),
+              iconKind: 'shield',
+              run: () => {
+                actions.onToggleAltTabHook()
+                actions.onClose()
               },
-            ]
-          : []),
-        {
-          id: 'cmd:toggle-alt-tab',
-          category: commandCategory,
-          title: l('开启 / 关闭 Alt + Tab 接管', 'Toggle Alt + Tab Takeover'),
-          subtitle: l(
-            '切换使用 superagent 窗口切换器或 Windows 原生切换',
-            'Switch between superagent switcher and native Windows switching'
-          ),
-          iconKind: 'shield',
-          run: () => {
-            actions.onToggleAltTabHook()
-            actions.onClose()
-          },
-        },
-        ...(layoutMode === 'tiling' && actions.onToggleSplit
-          ? [
-              {
-                id: 'cmd:wm-toggle-split',
-                category: commandCategory,
-                title: l('翻转当前平铺分割方向 (Alt + R)', 'Flip Tiling Split Direction (Alt + R)'),
-                subtitle: l(
-                  '在水平左右切分与垂直上下切分间切换',
-                  'Toggle between horizontal and vertical split'
-                ),
-                iconKind: 'layers' as const,
-                run: () => {
-                  actions.onToggleSplit?.()
-                  actions.onClose()
-                },
+            },
+            ...(layoutMode === 'tiling' && actions.onToggleSplit
+              ? [
+                  {
+                    id: 'cmd:wm-toggle-split',
+                    category: commandCategory,
+                    title: l('翻转当前平铺分割方向 (Alt + R)', 'Flip Tiling Split Direction (Alt + R)'),
+                    subtitle: l(
+                      '在水平左右切分与垂直上下切分间切换',
+                      'Toggle between horizontal and vertical split'
+                    ),
+                    iconKind: 'layers' as const,
+                    run: () => {
+                      actions.onToggleSplit?.()
+                      actions.onClose()
+                    },
+                  },
+                ]
+              : []),
+            ...(layoutMode === 'tiling' && actions.onToggleActiveFloating
+              ? [
+                  {
+                    id: 'cmd:wm-toggle-floating',
+                    category: commandCategory,
+                    title: l(
+                      '切换当前窗口浮动 / 平铺 (Alt + Shift + F)',
+                      'Toggle Window Floating / Tiled (Alt + Shift + F)'
+                    ),
+                    subtitle: l(
+                      '将当前聚焦窗口移出或重新纳入 Dwindle 平铺树',
+                      'Pop focused window out of or back into the Dwindle tiling tree'
+                    ),
+                    iconKind: 'window' as const,
+                    run: () => {
+                      actions.onToggleActiveFloating?.()
+                      actions.onClose()
+                    },
+                  },
+                ]
+              : []),
+            ...(actions.onShowDesktop
+              ? [
+                  {
+                    id: 'cmd:show-desktop',
+                    category: commandCategory,
+                    title: l(
+                      '回到智体桌面 / 还原窗口 (Win + D)',
+                      'Show Agent Desktop / Restore Windows (Win + D)'
+                    ),
+                    subtitle: l(
+                      '最小化外部窗口回到智体桌面，再次触发按原样还原',
+                      'Minimize external windows to show desktop; press again to restore'
+                    ),
+                    iconKind: 'monitor' as const,
+                    iconAccent: true,
+                    run: () => {
+                      actions.onShowDesktop?.()
+                      actions.onClose()
+                    },
+                  },
+                ]
+              : []),
+            {
+              id: 'cmd:attach',
+              category: commandCategory,
+              title: l(
+                '挂载 / 脱离系统壁纸层 (WorkerW)',
+                'Attach / Detach Wallpaper Layer (WorkerW)'
+              ),
+              subtitle: l(
+                '在独立桌面窗与壁纸层常驻模式间切换',
+                'Switch between standalone window and pinned wallpaper layer'
+              ),
+              iconKind: 'monitor',
+              run: () => {
+                actions.onAttachToggle()
+                actions.onClose()
               },
-            ]
-          : []),
-        ...(layoutMode === 'tiling' && actions.onToggleActiveFloating
-          ? [
-              {
-                id: 'cmd:wm-toggle-floating',
-                category: commandCategory,
-                title: l(
-                  '切换当前窗口浮动 / 平铺 (Alt + Shift + F)',
-                  'Toggle Window Floating / Tiled (Alt + Shift + F)'
-                ),
-                subtitle: l(
-                  '将当前聚焦窗口移出或重新纳入 Dwindle 平铺树',
-                  'Pop focused window out of or back into the Dwindle tiling tree'
-                ),
-                iconKind: 'window' as const,
-                run: () => {
-                  actions.onToggleActiveFloating?.()
-                  actions.onClose()
-                },
-              },
-            ]
-          : []),
-        ...(actions.onShowDesktop
-          ? [
-              {
-                id: 'cmd:show-desktop',
-                category: commandCategory,
-                title: l(
-                  '回到智体桌面 / 还原窗口 (Win + D)',
-                  'Show Agent Desktop / Restore Windows (Win + D)'
-                ),
-                subtitle: l(
-                  '最小化外部窗口回到智体桌面，再次触发按原样还原',
-                  'Minimize external windows to show desktop; press again to restore'
-                ),
-                iconKind: 'monitor' as const,
-                iconAccent: true,
-                run: () => {
-                  actions.onShowDesktop?.()
-                  actions.onClose()
-                },
-              },
-            ]
-          : []),
-        {
-          id: 'cmd:attach',
-          category: commandCategory,
-          title: l(
-            '挂载 / 脱离系统壁纸层 (WorkerW)',
-            'Attach / Detach Wallpaper Layer (WorkerW)'
-          ),
-          subtitle: l(
-            '在独立桌面窗与壁纸层常驻模式间切换',
-            'Switch between standalone window and pinned wallpaper layer'
-          ),
-          iconKind: 'monitor',
-          run: () => {
-            actions.onAttachToggle()
-            actions.onClose()
-          },
-        },
-        ...(actions.onSetTaskbarMode
-          ? [
-              {
-                id: 'cmd:taskbar-toggle',
-                category: commandCategory,
-                title: l(
-                  '切换底栏模式：沉浸隐藏 (方案2) / 自动隐藏 (方案1)',
-                  'Toggle Taskbar Mode: Immersive Hidden / Auto-Hide'
-                ),
-                subtitle: l('当前状态：{status}', 'Current status: {status}', {
-                  status:
-                    taskbarStatus?.message ??
-                    (taskbarStatus?.mode === 'autohide'
-                      ? l('自动隐藏', 'Auto-Hide')
-                      : taskbarStatus?.mode === 'native'
-                        ? l('原生底栏', 'Native Taskbar')
-                        : l('沉浸隐藏', 'Immersive Hidden')),
-                }),
-                iconKind: 'taskbar-hide' as const,
-                run: () => {
-                  actions.onSetTaskbarMode?.(taskbarStatus?.mode === 'immersive' ? 'autohide' : 'immersive')
-                  actions.onClose()
-                },
-              },
-              {
-                id: 'cmd:taskbar-native',
-                category: commandCategory,
-                title: l('恢复 Windows 原生底栏', 'Restore Native Windows Taskbar'),
-                subtitle: l(
-                  '立即显示系统底栏并还原初始自动隐藏与工作区设置',
-                  'Show the system taskbar immediately and restore original settings'
-                ),
-                iconKind: 'taskbar-show' as const,
-                run: () => {
-                  actions.onSetTaskbarMode?.('native')
-                  actions.onClose()
-                },
-              },
-            ]
-          : []),
-      ]
+            },
+            ...(actions.onSetTaskbarMode
+              ? [
+                  {
+                    id: 'cmd:taskbar-toggle',
+                    category: commandCategory,
+                    title: l(
+                      '切换底栏模式：沉浸隐藏 (方案2) / 自动隐藏 (方案1)',
+                      'Toggle Taskbar Mode: Immersive Hidden / Auto-Hide'
+                    ),
+                    subtitle: l('当前状态：{status}', 'Current status: {status}', {
+                      status:
+                        taskbarStatus?.message ??
+                        (taskbarStatus?.mode === 'autohide'
+                          ? l('自动隐藏', 'Auto-Hide')
+                          : taskbarStatus?.mode === 'native'
+                            ? l('原生底栏', 'Native Taskbar')
+                            : l('沉浸隐藏', 'Immersive Hidden')),
+                    }),
+                    iconKind: 'taskbar-hide' as const,
+                    run: () => {
+                      actions.onSetTaskbarMode?.(taskbarStatus?.mode === 'immersive' ? 'autohide' : 'immersive')
+                      actions.onClose()
+                    },
+                  },
+                  {
+                    id: 'cmd:taskbar-native',
+                    category: commandCategory,
+                    title: l('恢复 Windows 原生底栏', 'Restore Native Windows Taskbar'),
+                    subtitle: l(
+                      '立即显示系统底栏并还原初始自动隐藏与工作区设置',
+                      'Show the system taskbar immediately and restore original settings'
+                    ),
+                    iconKind: 'taskbar-show' as const,
+                    run: () => {
+                      actions.onSetTaskbarMode?.('native')
+                      actions.onClose()
+                    },
+                  },
+                ]
+              : []),
+          ]
 
       const scored: Array<{ cmd: SpotlightItem; score: number; idx: number }> = []
       for (let i = 0; i < commands.length; i++) {

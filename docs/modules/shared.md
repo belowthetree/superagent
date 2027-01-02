@@ -26,8 +26,9 @@ packages/shared/
     ├── manifest.ts           # 插件分级、MountMode、权限枚举与 shared-runtime 映射
     ├── deskp-bundle.ts       # .deskp v1/v2 包结构、签名哈希规范化与安全白名单
     ├── schemas.ts            # 全量 Zod 运行时校验 Schema
-    ├── rpc-protocol.ts       # 10 类 WindowRole、DeskHostBridge、SandboxBridge 与 iframe 消息帧
-    ├── scene-schema.ts       # 布局模式、扁平主题预设（flat-light/flat-dark）、Appearance 与 SceneGraph
+    ├── rpc-protocol.ts       # 12 类 WindowRole、DeskHostBridge、SandboxBridge 与 iframe 消息帧
+    ├── scene-schema.ts       # 布局模式（含 smart-overlay）、扁平主题预设（flat-light/flat-dark）、Appearance 与 SceneGraph
+    ├── smart-overlay.ts      # 智能叠加模式纯类型、常量、抽屉镜像状态机与 Dock/小窗几何算法（零 zod）
     ├── icon-colors.ts        # 桌面与渲染端统一语义图标色映射
     ├── i18n.ts               # zh-CN / en-US 语言模式与系统语言解析
     ├── dwindle-tree.ts       # Hyprland Dwindle BSP 平铺树、网格/单窗与吸附区域计算
@@ -59,13 +60,14 @@ packages/shared/
 | `manifest.ts` | 定义 `PluginTier`（`0 \| 1 \| 2`）、`PluginBuildMode`（`'source-jit' \| 'prebuilt-bundle'`）、`MountMode`（`'canvas-widget' \| 'edge-dock' \| 'floating-window' \| 'overlay' \| 'headless'`）、`HOST_SDK_PROTOCOL_VERSION = 1`、`DEFAULT_HOST_VERSION = '0.9.9'`、`SHARED_RUNTIME_EXTERNALS`（映射 `react`、`react/jsx-runtime`、`react-dom/client`、`lucide-react` 至 `plugin://shared-runtime/*`），以及 `PLUGIN_PERMISSIONS`（11 项，含 `router.trigger.emit` / `router.read` / `router.manage`）和 `SENSITIVE_PERMISSIONS`。 |
 | `deskp-bundle.ts` | 定义 `.deskp` v2 `DeskpBundleV2` 与 `DeskpSignature`，导出 `SAFE_TIER2_HOST_BUILTINS`（Tier 2 `utilityProcess` 白名单 Node 内建模块）、`canonicalStringify`、`buildDeskpV2HashInput` 与 `isValidAssetRelPath` / `normalizeAssetRelPath` 防路径穿越辅助函数。 |
 | `schemas.ts` | 集中提供 `DeskPluginManifestSchema`、`DeskpPackageSchema`、`DeskpBundleV2Schema`、`SceneGraphSchema`、`EdgeDockConfigSchema`、`WindowRuleListSchema`、`DesktopNotificationSchema`、`SafeHttpUrlSchema`、`GitLocalTriggerConfigSchema`、`GithubRepoTriggerConfigSchema`，以及语音与 DeepSeek Platform 双层信封 Schema（`VoiceConfigSchema`、`VoiceConfigPatchSchema`、`VoiceBeginSessionRequestSchema`、`VoiceTranscribeRequestSchema`、`VoiceDeliverRequestSchema`、`DeepSeekAsrResponseSchema`、`DeepSeekPlatformEnvelopeSchema`、`DeepSeekAuthInitBizDataSchema`、`DeepSeekAuthExchangeBizDataSchema`、`DeepSeekUserCurrentBizDataSchema`、`DeepSeekUserSummaryBizDataSchema`）等 Zod 校验器。 |
-| `rpc-protocol.ts` | 定义 10 类 `WindowRole`（`desktop`、`topbar`、`overlay`、`recovery`、`agent-home`、`agent-settings`、`explorer`、`edge-dock`、`parked-window`、`tray-popup`）、RPC 帧（`RpcRequest` / `RpcResponse` / `RpcEventFrame`）、`DeskBundleConfig` / `DeskPatchConfig` / `MergedDeskConfig`（含 `voice` 配置段）、Preload 桥契约 `DeskHostBridge` / `SandboxBridge`，以及 Tier 1 `iframe` 双向 `postMessage` 帧（`IframeToHostMessage` / `HostToIframeMessage`）。 |
+| `rpc-protocol.ts` | 定义 12 类 `WindowRole`（`desktop`、`topbar`、`overlay`、`recovery`、`agent-home`、`agent-settings`、`explorer`、`edge-dock`、`parked-window`、`tray-popup`、`overlay-dock`、`widget-window`）、RPC 帧（`RpcRequest` / `RpcResponse` / `RpcEventFrame`）、`DeskBundleConfig` / `DeskPatchConfig` / `MergedDeskConfig`（含 `voice` 与 `smartOverlay` 配置段）、Preload 桥契约 `DeskHostBridge` / `SandboxBridge`，以及 Tier 1 `iframe` 双向 `postMessage` 帧（`IframeToHostMessage` / `HostToIframeMessage`）。 |
+| `smart-overlay.ts` | 定义智能叠加模式（`smart-overlay`）纯类型、默认常量（默认 `bottom-center` / `always-visible` / `size: 48` / `hideOnMaximized: true` 取代下方 Windows 任务栏）及零依赖算法：`normalizeSmartOverlayConfig`（支持 `pagerSide: null` 继承 `deck.pagerSide`）、`reduceOverlayDrawerNavigation`、`computeOverlayDockBoundsDip`、`computeOverlayBottomAppBarHeightDip`、`buildStableOverlayDockWindows`、`hasMaximizedWindowOnDisplay`、`isCursorInDockRevealZone`、`computeRetractedHandleRectDip` 与 `clampWidgetWindowRectDip`；经 `client.ts` 与 `index.ts` 双出口导出（不含 `zod`）。 |
 
 ### 2. 场景图、外观与国际化
 
 | 文件 | 关键导出与职责 |
 | :--- | :--- |
-| `scene-schema.ts` | 定义 `CanvasLayoutMode`（`'grid' \| 'free' \| 'tiling' \| 'monocle'`）与 `LayoutMode`（额外包含 `'agent-deck'`）；`ThemePresetId` 当前为 `'flat-light' \| 'flat-dark'`（旧版 `'neumorph-light' \| 'neumorph-dark' \| 'glass-dark' \| 'glass-light'` 保留为 `LegacyThemePresetId` 仅用于场景迁移）；`THEME_PRESETS` 提供纯色表面、1px 描边与石墨近黑强调色的 CSS `--desk-*` 变量表；同时包含 `AppearanceConfig`、`DEFAULT_SCENE_GRAPH`、`findFreeRect`、`snapRectToGrid` 与多屏节点归属辅助函数。 |
+| `scene-schema.ts` | 定义 `CanvasLayoutMode`（`'grid' \| 'free' \| 'tiling' \| 'monocle'`）、`PerMonitorLayoutMode`（不含 `'smart-overlay'`）、`LayoutMode`（含 `'agent-deck'` 与 `'smart-overlay'`）及 `isSmartOverlayMode` / `isPerMonitorLayoutMode`；`SceneNode` 支持可选 `overlayPinned?: boolean`；`ThemePresetId` 当前为 `'flat-light' \| 'flat-dark'`（旧版 `'neumorph-light' \| 'neumorph-dark' \| 'glass-dark' \| 'glass-light'` 保留为 `LegacyThemePresetId` 仅用于场景迁移）；`THEME_PRESETS` 提供纯色表面、1px 描边与石墨近黑强调色的 CSS `--desk-*` 变量表；同时包含 `AppearanceConfig`、`DEFAULT_SCENE_GRAPH`、`findFreeRect`、`snapRectToGrid` 与多屏节点归属辅助函数。 |
 | `i18n.ts` | 支持 `SupportedLocale = 'zh-CN' \| 'en-US'` 与 `LocaleMode = 'system' \| SupportedLocale`，提供 `normalizeLocaleMode` 与 `resolveSystemLocale`。 |
 
 ### 3. 窗口布局、多显示器与规则算法

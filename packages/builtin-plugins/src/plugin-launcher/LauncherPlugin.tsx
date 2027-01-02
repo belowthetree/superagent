@@ -18,8 +18,12 @@ import {
   FileText,
   Folder,
   Globe,
+  LayoutGrid,
   MessageSquare,
+  Network,
   Send,
+  Settings,
+  SunMoon,
 } from 'lucide-react'
 import type {
   DisplayMetrics,
@@ -91,6 +95,10 @@ export interface LauncherPluginProps {
   onToggleActiveFloating?: () => void
   taskbarStatus?: TaskbarStatus | null
   onSetTaskbarMode?: (mode: TaskbarMode) => void
+  onOpenRouterViewer?: () => void
+  onOpenSettings?: () => void
+  onToggleTheme?: () => void
+  onSwitchToAgentDeck?: () => void
 }
 
 function renderSpotlightIcon(item: SpotlightItem, onAccent = false): React.ReactNode {
@@ -129,6 +137,14 @@ function renderSpotlightIcon(item: SpotlightItem, onAccent = false): React.React
       return <PanelBottomClose size={15} style={style} />
     case 'taskbar-show':
       return <PanelBottomOpen size={15} style={style} />
+    case 'network':
+      return <Network size={15} style={style} />
+    case 'settings':
+      return <Settings size={15} style={style} />
+    case 'palette':
+      return <SunMoon size={15} style={style} />
+    case 'layout':
+      return <LayoutGrid size={15} style={style} />
     default:
       return <Search size={15} style={style} />
   }
@@ -170,6 +186,10 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   onToggleActiveFloating,
   taskbarStatus,
   onSetTaskbarMode,
+  onOpenRouterViewer,
+  onOpenSettings,
+  onToggleTheme,
+  onSwitchToAgentDeck,
 }) => {
   const { l, locale } = useI18n()
   const [query, setQuery] = useState('')
@@ -409,6 +429,10 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
           onToggleSplit,
           onToggleActiveFloating,
           onSetTaskbarMode,
+          onOpenRouterViewer,
+          onOpenSettings,
+          onToggleTheme,
+          onSwitchToAgentDeck,
         },
       }),
     [
@@ -442,6 +466,10 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
       onToggleSplit,
       onToggleActiveFloating,
       onSetTaskbarMode,
+      onOpenRouterViewer,
+      onOpenSettings,
+      onToggleTheme,
+      onSwitchToAgentDeck,
     ]
   )
 

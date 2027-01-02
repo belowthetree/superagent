@@ -8,8 +8,6 @@ import { WindowManagerService } from './plugin-window-manager/host'
 import { WindowSwitcherService } from './plugin-window-switcher/host'
 import { FileExplorerService } from './plugin-file-explorer/host'
 import { VoiceService } from './plugin-voice/host'
-import { CLOCK_NOTE_MANIFEST, CLOCK_NOTE_SOURCE_TSX } from './plugin-clock-note'
-import { TIER2_DEMO_HOST_JS, TIER2_DEMO_MANIFEST, TIER2_DEMO_SOURCE_TSX } from './plugin-tier2-demo'
 
 export * from './plugin-llm-router'
 export * from './plugin-agent/host'
@@ -46,11 +44,9 @@ export * from './plugin-file-explorer/host'
 export * from './plugin-voice/asr-deepseek'
 export * from './plugin-voice/deepseek-account'
 export * from './plugin-voice/host'
-export * from './plugin-clock-note'
-export * from './plugin-tier2-demo'
 
 /**
- * 注册所有官方内置宿主端 Cordis 插件及 Tier 1/2 示例挂件，
+ * 注册所有官方内置宿主端 Cordis 插件，
  * 并遵循 `desk.bundle.yml` 与 `desk.patch.yml` 中的启用/禁用配置。
  */
 export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
@@ -107,21 +103,4 @@ export async function registerBuiltinHostPlugins(ctx: Context): Promise<void> {
     const voice = new VoiceService(ctx)
     void voice
   }
-
-  // 注册官方 Tier 1 挂件（经由 JIT esbuild 编译并通过 plugin:// 协议提供）
-  await ctx.sandboxHost.registerPlugin({
-    manifest: CLOCK_NOTE_MANIFEST,
-    sourceTsx: CLOCK_NOTE_SOURCE_TSX,
-    source: 'builtin',
-    enabled: merged.plugins[CLOCK_NOTE_MANIFEST.id]?.enabled ?? true,
-  })
-
-  // 注册官方 Tier 2 挂件（WebContentsView + utilityProcess）
-  await ctx.sandboxHost.registerPlugin({
-    manifest: TIER2_DEMO_MANIFEST,
-    sourceTsx: TIER2_DEMO_SOURCE_TSX,
-    hostJs: TIER2_DEMO_HOST_JS,
-    source: 'builtin',
-    enabled: merged.plugins[TIER2_DEMO_MANIFEST.id]?.enabled ?? true,
-  })
 }

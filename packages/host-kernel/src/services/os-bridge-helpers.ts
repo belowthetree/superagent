@@ -4,11 +4,14 @@ import os from 'node:os'
 import path from 'node:path'
 import type {
   ExplorerDriveInfo,
+  NativeHookConfig,
   OsAppInfo,
   OsFileInfo,
   OsWindowInfo,
+  ShowDesktopScope,
   SimpleRect,
 } from '@superagent/shared'
+import type { TopmostBandScanResult, TopmostExternalWindowInfo } from './os-bridge-io'
 import { fuzzyMatchScore } from '@superagent/shared'
 import {
   GW_HWNDNEXT,
@@ -635,4 +638,452 @@ export function buildWin32MonitorsSignature(
     )
     .sort()
     .join('|')
+}
+
+function defaultDirExists(dir: string): boolean {
+  try {
+    return fs.statSync(dir).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function normalizePathForCompare(
+  rawPath: string,
+  platform: NodeJS.Platform
+): string {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  let normalized = pathApi.resolve(rawPath)
+  const root = pathApi.parse(normalized).root
+  while (normalized.length > root.length && (normalized.endsWith('/') || normalized.endsWith('\\'))) {
+    normalized = normalized.slice(0, -1)
+  }
+  return platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+export function isPathEqualOrInside(
+  candidatePath: string,
+  dirPath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (!candidatePath || !dirPath) return false
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  const cand = normalizePathForCompare(candidatePath, platform)
+  const base = normalizePathForCompare(dirPath, platform)
+  if (cand === base) return true
+  return base.endsWith(pathApi.sep)
+    ? cand.startsWith(base)
+    : cand.startsWith(base + pathApi.sep)
+}
+
+export function resolveDetachedWorkingDir(options: {
+  currentCwd: string
+  installDir: string
+  homeDir?: string
+  userdataDir?: string
+  tempDir?: string
+  platform?: NodeJS.Platform
+  dirExists?: (dir: string) => boolean
+}): string | null {
+  const platform = options.platform ?? process.platform
+  const dirExists = options.dirExists ?? defaultDirExists
+  if (
+    !options.currentCwd ||
+    !options.installDir ||
+    !isPathEqualOrInside(options.currentCwd, options.installDir, platform)
+  ) {
+    return null
+  }
+  for (const cand of [options.homeDir, options.userdataDir, options.tempDir]) {
+    if (cand && !isPathEqualOrInside(cand, options.installDir, platform) && dirExists(cand)) {
+      return cand
+    }
+  }
+  return null
+}
+
+export function resolveAppLaunchCwd(
+  target: string,
+  options?: {
+    homeDir?: string
+    tempDir?: string
+    installDir?: string
+    platform?: NodeJS.Platform
+    dirExists?: (dir: string) => boolean
+  }
+): string {
+  const platform = options?.platform ?? process.platform
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  const installDir = options?.installDir ?? ''
+  const dirExists = options?.dirExists ?? defaultDirExists
+  const isSafe = (d: string) =>
+    Boolean(d) && (!installDir || !isPathEqualOrInside(d, installDir, platform)) && dirExists(d)
+
+  if (target && pathApi.isAbsolute(target)) {
+    const targetDir = pathApi.dirname(target)
+    if (isSafe(targetDir)) return targetDir
+  }
+  const homeDir = options?.homeDir ?? os.homedir()
+  if (isSafe(homeDir)) return homeDir
+  const tempDir = options?.tempDir ?? os.tmpdir()
+  if (tempDir) return tempDir
+  return os.tmpdir()
+}
+
+export interface HookFlags {
+  altTab: boolean
+  winD: boolean
+  winE: boolean
+  winS: boolean
+  winW: boolean
+  winQ: boolean
+  winTap: boolean
+  tilingWin: boolean
+  winArrow: boolean
+  startMenuTakeover: boolean
+  winArrowHorizontalOnly: boolean
+}
+
+export interface StartAltTabHookOptions {
+  pauseAltTab?: boolean
+  pauseWinD?: boolean
+  enableTilingWin?: boolean
+  enableWinArrow?: boolean
+  enableWinE?: boolean
+  enableWinS?: boolean
+  enableWinW?: boolean
+  enableWinQ?: boolean
+  enableWinTap?: boolean
+  enableStartMenuTakeover?: boolean
+  winArrowHorizontalOnly?: boolean
+}
+
+export function createDefaultHookFlags(): HookFlags {
+  return {
+    altTab: false,
+    winD: true,
+    winE: false,
+    winS: true,
+    winW: false,
+    winQ: true,
+    winTap: true,
+    tilingWin: false,
+    winArrow: false,
+    startMenuTakeover: true,
+    winArrowHorizontalOnly: false,
+  }
+}
+
+export function buildNativeHookConfigFromFlags(f: HookFlags): NativeHookConfig {
+  return {
+    altTabEnabled: f.altTab,
+    winDEnabled: f.winD,
+    winEEnabled: f.winE,
+    winSEnabled: f.winS,
+    winWEnabled: f.winW,
+    winQEnabled: f.winQ,
+    winTapEnabled: f.winTap,
+    tilingWinEnabled: f.tilingWin,
+    winArrowEnabled: f.winArrow,
+    startMenuTakeover: f.startMenuTakeover,
+    winArrowHorizontalOnly: f.winArrowHorizontalOnly,
+  }
+}
+
+const HOOK_PROFILE_FIELD_MAP: ReadonlyArray<[keyof NativeHookConfig, keyof HookFlags]> = [
+  ['altTabEnabled', 'altTab'],
+  ['winDEnabled', 'winD'],
+  ['winEEnabled', 'winE'],
+  ['winSEnabled', 'winS'],
+  ['winWEnabled', 'winW'],
+  ['winQEnabled', 'winQ'],
+  ['winTapEnabled', 'winTap'],
+  ['tilingWinEnabled', 'tilingWin'],
+  ['winArrowEnabled', 'winArrow'],
+  ['startMenuTakeover', 'startMenuTakeover'],
+  ['winArrowHorizontalOnly', 'winArrowHorizontalOnly'],
+]
+
+export function applyHookProfileToFlags(f: HookFlags, profile: Partial<NativeHookConfig>): void {
+  for (const [k, fk] of HOOK_PROFILE_FIELD_MAP) {
+    if (profile[k] !== undefined) f[fk] = Boolean(profile[k])
+  }
+}
+
+export function mapStartAltTabOptionsToProfile(
+  o?: StartAltTabHookOptions
+): Partial<NativeHookConfig> {
+  return {
+    altTabEnabled: !o?.pauseAltTab,
+    winDEnabled: !o?.pauseWinD,
+    winEEnabled: o?.enableWinE,
+    winSEnabled: o?.enableWinS,
+    winWEnabled: o?.enableWinW,
+    winQEnabled: o?.enableWinQ,
+    winTapEnabled: o?.enableWinTap,
+    tilingWinEnabled: o?.enableTilingWin,
+    winArrowEnabled: o?.enableWinArrow,
+    startMenuTakeover: o?.enableStartMenuTakeover,
+    winArrowHorizontalOnly: o?.winArrowHorizontalOnly,
+  }
+}
+
+export function formatAltTabHookStatusMessage(
+  transportActive: boolean,
+  altTabEnabled: boolean
+): string {
+  if (!transportActive) return 'Rust 原生底座未连接'
+  return altTabEnabled ? 'rust-native · 已接管 Alt+Tab 窗口切换' : 'rust-native · Alt+Tab 钩子已暂停'
+}
+
+export interface MruWindowState {
+  order: string[]
+  minimized: Set<string>
+}
+
+export interface MruGuardWindow {
+  mruGuardUntil: number
+  lastRestoredHwnds: readonly string[]
+  minimizedHwnds: readonly string[]
+}
+
+export function recordMruForeground(
+  mru: MruWindowState,
+  guard: MruGuardWindow,
+  hwndStr: string,
+  now = Date.now()
+): void {
+  if (!hwndStr || hwndStr === '0') return
+  mru.minimized.delete(hwndStr)
+  if (
+    now < guard.mruGuardUntil &&
+    (guard.lastRestoredHwnds.includes(hwndStr) || guard.minimizedHwnds.includes(hwndStr))
+  ) {
+    return
+  }
+  const i = mru.order.indexOf(hwndStr)
+  if (i === 0) return
+  if (i > 0) mru.order.splice(i, 1)
+  mru.order.unshift(hwndStr)
+  if (mru.order.length > 64) mru.order.length = 64
+}
+
+export function demoteMruWindow(mru: MruWindowState, hwndStr: string): void {
+  if (!hwndStr || hwndStr === '0') return
+  const i = mru.order.indexOf(hwndStr)
+  if (i >= 0) mru.order.splice(i, 1)
+  mru.order.push(hwndStr)
+  if (mru.order.length > 64) mru.order.splice(0, mru.order.length - 64)
+}
+
+export function recordMruMinimized(
+  mru: MruWindowState,
+  guard: MruGuardWindow,
+  hwndStr: string,
+  now = Date.now()
+): void {
+  if (!hwndStr || hwndStr === '0') return
+  mru.minimized.add(hwndStr)
+  if (now < guard.mruGuardUntil && guard.minimizedHwnds.includes(hwndStr)) return
+  const i = mru.order.indexOf(hwndStr)
+  if (i >= 0) {
+    mru.order.splice(i, 1)
+    mru.order.push(hwndStr)
+  }
+}
+
+export function recordMruDestroyed(mru: MruWindowState, hwndStr: string): void {
+  if (!hwndStr || hwndStr === '0') return
+  mru.minimized.delete(hwndStr)
+  const i = mru.order.indexOf(hwndStr)
+  if (i >= 0) mru.order.splice(i, 1)
+}
+
+export interface ShowDesktopRuntimeState {
+  active: boolean
+  scope: ShowDesktopScope
+  displayId: string | null
+  minimizedHwnds: string[]
+  prevForegroundHwnd: string | null
+  lastRestoredHwnds: string[]
+  savedMruOrder: string[] | null
+  mruGuardUntil: number
+}
+
+export function createInitialShowDesktopState(): ShowDesktopRuntimeState {
+  return {
+    active: false,
+    scope: 'all',
+    displayId: null,
+    minimizedHwnds: [],
+    prevForegroundHwnd: null,
+    lastRestoredHwnds: [],
+    savedMruOrder: null,
+    mruGuardUntil: 0,
+  }
+}
+
+export function buildShowDesktopTransition(s: ShowDesktopRuntimeState) {
+  const scope = s.scope
+  const base: {
+    active: boolean
+    minimizedHwnds: string[]
+    restoredHwnds: string[]
+    scope: ShowDesktopScope
+    displayId?: string
+  } = {
+    active: s.active,
+    minimizedHwnds: [...s.minimizedHwnds],
+    restoredHwnds: [...s.lastRestoredHwnds],
+    scope,
+  }
+  if (scope !== 'active-monitor') {
+    Object.defineProperty(base, 'scope', {
+      value: scope,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    })
+  } else if (s.displayId) {
+    base.displayId = s.displayId
+  }
+  return base
+}
+
+export function executeShowDesktopToggleState(
+  state: ShowDesktopRuntimeState,
+  mru: MruWindowState,
+  windows: OsWindowInfo[],
+  options?: {
+    scope?: ShowDesktopScope
+    activeDisplayId?: string
+    excludeDisplayIds?: readonly string[]
+    excludeHwnds?: readonly string[]
+  }
+): { action: 'minimize' | 'restore' | 'none'; hwnds: string[]; prevForegroundHwnd?: string | null } {
+  const scope: ShowDesktopScope = options?.scope ?? 'all'
+  const excluded = options?.excludeDisplayIds?.length ? new Set(options.excludeDisplayIds) : null
+  const excludedHwnds = options?.excludeHwnds?.length ? new Set(options.excludeHwnds) : null
+  state.scope = scope
+  state.displayId = scope === 'active-monitor' ? (options?.activeDisplayId ?? null) : null
+  const scoped = windows.filter(
+    (w) =>
+      !excludedHwnds?.has(w.hwnd) &&
+      !(excluded && w.displayId && excluded.has(w.displayId)) &&
+      (scope !== 'active-monitor' || !options?.activeDisplayId || w.displayId === options.activeDisplayId)
+  )
+  const plan = planShowDesktopToggle(scoped, state.minimizedHwnds)
+  if (plan.action === 'minimize') {
+    const visibleSet = new Set(plan.hwnds)
+    state.savedMruOrder = [...plan.hwnds, ...mru.order.filter((h) => !visibleSet.has(h))].slice(0, 64)
+    state.mruGuardUntil = Date.now() + 1500
+    state.minimizedHwnds = plan.hwnds
+    state.prevForegroundHwnd = plan.prevForegroundHwnd ?? null
+    state.lastRestoredHwnds = []
+    state.active = true
+    return { action: 'minimize', hwnds: plan.hwnds, prevForegroundHwnd: state.prevForegroundHwnd }
+  }
+  if (plan.action === 'restore') {
+    const prevFg = state.prevForegroundHwnd
+    if (state.savedMruOrder) {
+      const seen = new Set(state.savedMruOrder)
+      mru.order = [...state.savedMruOrder, ...mru.order.filter((h) => !seen.has(h))].slice(0, 64)
+    }
+    state.lastRestoredHwnds = [...plan.hwnds]
+    state.mruGuardUntil = Date.now() + 800
+    for (const h of plan.hwnds) mru.minimized.delete(h)
+    state.minimizedHwnds = []
+    state.prevForegroundHwnd = null
+    state.savedMruOrder = null
+    state.active = false
+    return { action: 'restore', hwnds: plan.hwnds, prevForegroundHwnd: prevFg }
+  }
+  state.lastRestoredHwnds = []
+  state.active = true
+  return { action: 'none', hwnds: [] }
+}
+
+export function computeTopAppBarRectPx(
+  displayBounds: SimpleRect,
+  scaleFactor: number,
+  heightDip: number,
+  boundsPx?: SimpleRect
+): {
+  leftPx: number
+  topPx: number
+  rightPx: number
+  heightPx: number
+  rectPx: SimpleRect
+  dipBounds: SimpleRect
+} {
+  const sf = scaleFactor > 0 ? scaleFactor : 1
+  const leftPx = boundsPx ? boundsPx.x : Math.round(displayBounds.x * sf)
+  const topPx = boundsPx ? boundsPx.y : Math.round(displayBounds.y * sf)
+  const rightPx = boundsPx ? boundsPx.x + boundsPx.w : Math.round((displayBounds.x + displayBounds.w) * sf)
+  const heightPx = Math.round(heightDip * sf)
+  const barW = Math.max(320, rightPx - leftPx)
+  const barH = Math.max(16, heightPx)
+  return {
+    leftPx,
+    topPx,
+    rightPx,
+    heightPx,
+    rectPx: { x: leftPx, y: topPx, w: barW, h: barH },
+    dipBounds: { x: Math.round(leftPx / sf), y: Math.round(topPx / sf), w: Math.max(320, Math.round(barW / sf)), h: heightDip },
+  }
+}
+
+export function computeBottomAppBarRectPx(
+  displayBounds: SimpleRect,
+  scaleFactor: number,
+  heightDip: number,
+  boundsPx?: SimpleRect
+): {
+  leftPx: number
+  topPx: number
+  rightPx: number
+  bottomPx: number
+  heightPx: number
+  rectPx: SimpleRect
+  dipBounds: SimpleRect
+} {
+  const sf = scaleFactor > 0 ? scaleFactor : 1
+  const leftPx = boundsPx ? boundsPx.x : Math.round(displayBounds.x * sf)
+  const rightPx = boundsPx ? boundsPx.x + boundsPx.w : Math.round((displayBounds.x + displayBounds.w) * sf)
+  const bottomPx = boundsPx ? boundsPx.y + boundsPx.h : Math.round((displayBounds.y + displayBounds.h) * sf)
+  const heightPx = Math.max(16, Math.round(heightDip * sf))
+  const topPx = bottomPx - heightPx
+  const barW = Math.max(320, rightPx - leftPx)
+  return {
+    leftPx,
+    topPx,
+    rightPx,
+    bottomPx,
+    heightPx,
+    rectPx: { x: leftPx, y: topPx, w: barW, h: heightPx },
+    dipBounds: {
+      x: Math.round(leftPx / sf),
+      y: Math.round(topPx / sf),
+      w: Math.max(320, Math.round(barW / sf)),
+      h: heightDip,
+    },
+  }
+}
+
+export function buildTopmostBandScanResult(
+  entry: { externalWindows?: TopmostExternalWindowInfo[]; shellZByHwnd?: Record<string, number> } | undefined,
+  trackedShellHwnds?: ReadonlySet<string>
+): TopmostBandScanResult {
+  const shellZByHwnd = new Map<string, number>()
+  if (entry?.shellZByHwnd) {
+    for (const [k, v] of Object.entries(entry.shellZByHwnd)) {
+      if (!trackedShellHwnds || trackedShellHwnds.has(k)) shellZByHwnd.set(k, v)
+    }
+  }
+  return {
+    externalWindows: entry?.externalWindows
+      ? entry.externalWindows.map((w) => ({ ...w, boundsPx: { ...w.boundsPx } }))
+      : [],
+    shellZByHwnd,
+  }
 }

@@ -18,6 +18,7 @@ import {
   filterNodesForDisplay,
   formatDisplayBadge,
   getHighestNotificationLevel,
+  isSmartOverlayMode,
   resolveDisplayTopbarMode,
   resolveSystemLocale,
 } from '@superagent/shared'
@@ -39,6 +40,7 @@ import type {
   OsAppInfo,
   OsFileInfo,
   OsWindowInfo,
+  OverlayDrawerState,
   OverlayViewContext,
   PermissionDecision,
   PermissionPromptRequest,
@@ -100,6 +102,12 @@ const LazyParkedWindowApp = React.lazy(() =>
 )
 const LazyTrayPopupApp = React.lazy(() =>
   import('./compositor/tray-popup-app').then((m) => ({ default: m.TrayPopupApp }))
+)
+const LazyOverlayDockApp = React.lazy(() =>
+  import('./compositor/overlay-dock-app').then((m) => ({ default: m.OverlayDockApp }))
+)
+const LazyWidgetWindowApp = React.lazy(() =>
+  import('./compositor/widget-window-app').then((m) => ({ default: m.WidgetWindowApp }))
 )
 const LazyRecoveryApp = React.lazy(() =>
   import('./recovery/RecoveryApp').then((m) => ({ default: m.RecoveryApp }))
@@ -408,10 +416,22 @@ const DesktopApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
 
     const unsubs = [
       rpc.on<PermissionPromptRequest>('permission:prompt', (req) => {
-        setPermissionQueue((prev) => [...prev, req])
+        setPermissionQueue((prev) =>
+          prev.some((item) => item.requestId === req.requestId) ? prev : [...prev, req]
+        )
+      }),
+      rpc.on<{ requestId: string }>('permission:settled', (ev) => {
+        if (!ev?.requestId) return
+        setPermissionQueue((prev) => prev.filter((item) => item.requestId !== ev.requestId))
       }),
       rpc.on<BundleImportPromptRequest>('bundle-import:prompt', (req) => {
-        setBundleImportQueue((prev) => [...prev, req])
+        setBundleImportQueue((prev) =>
+          prev.some((item) => item.requestId === req.requestId) ? prev : [...prev, req]
+        )
+      }),
+      rpc.on<{ requestId: string }>('bundle-import:settled', (ev) => {
+        if (!ev?.requestId) return
+        setBundleImportQueue((prev) => prev.filter((item) => item.requestId !== ev.requestId))
       }),
       rpc.on<LlmProviderConfig | null>('llm:provider-changed', (p) => setActiveLlm(p ?? null)),
       rpc.on<ExplorerVisibilityEvent>('explorer:visibility-changed', (ev) => {
@@ -1322,6 +1342,13 @@ const TopBarApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   )
 }
 
+export function shouldOverlayHostSystemModals(
+  mode?: string | null,
+  isPrimaryDisplay = true
+): boolean {
+  return isPrimaryDisplay && isSmartOverlayMode(mode)
+}
+
 const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   useAppearanceSync(rpc)
   const slots = useShellPluginSlots(rpc)
@@ -1358,6 +1385,11 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [hookStatus, setHookStatus] = useState<AltTabHookStatus | null>(null)
   const [taskbarStatus, setTaskbarStatus] = useState<TaskbarStatus | null>(null)
   const [wmState, setWmState] = useState<WindowManagerState | null>(null)
+  const [overlayModeActive, setOverlayModeActive] = useState(false)
+  const [permissionQueue, setPermissionQueue] = useState<PermissionPromptRequest[]>([])
+  const [bundleImportQueue, setBundleImportQueue] = useState<BundleImportPromptRequest[]>([])
+  const permissionPrompt = permissionQueue[0] ?? null
+  const bundleImportPrompt = bundleImportQueue[0] ?? null
   const [deckState, setDeckState] = useState<DeckState | null>(null)
   const [explorerOpen, setExplorerOpen] = useState(false)
   const [snapPreview, setSnapPreview] = useState<SnapPreviewState>({
@@ -1452,7 +1484,15 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     void rpc.invoke<OsAppInfo[]>('os.scanApps').then((a) => Array.isArray(a) && setApps(a)).catch(() => undefined)
     void rpc.invoke<OsWindowInfo[]>('os.listWindowsEnriched').then((w) => Array.isArray(w) && setWindows(w)).catch(() => undefined)
     void rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins').then((p) => Array.isArray(p) && setPlugins(p)).catch(() => undefined)
-    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => {
+      if (s) {
+        setWmState(s)
+        setOverlayModeActive(isSmartOverlayMode(s.mode))
+      }
+    }).catch(() => undefined)
+    void rpc.invoke<OverlayDrawerState>('overlayDrawer.getState').then((st) => {
+      if (st?.active) setOverlayModeActive(true)
+    }).catch(() => undefined)
     void rpc.invoke<DeckState>('wm.getDeckState', myDisplayId).then((ds) => ds && setDeckState(ds)).catch(() => undefined)
     void rpc.invoke<{ open: boolean }>('explorer.getState').then((st) => st && setExplorerOpen(Boolean(st.open))).catch(() => undefined)
     void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
@@ -1467,7 +1507,15 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const loadSwitcherData = useCallback(() => {
     void rpc.invoke<WindowSwitcherState>('switcher.getState').then((s) => s && setSwitcherState(s)).catch(() => undefined)
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
-    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => {
+      if (s) {
+        setWmState(s)
+        setOverlayModeActive(isSmartOverlayMode(s.mode))
+      }
+    }).catch(() => undefined)
+    void rpc.invoke<OverlayDrawerState>('overlayDrawer.getState').then((st) => {
+      if (st?.active) setOverlayModeActive(true)
+    }).catch(() => undefined)
     void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
   }, [rpc, applyFocusBorder])
 
@@ -1500,7 +1548,15 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       .catch(() => undefined)
     void rpc.invoke<AltTabHookStatus>('os.getAltTabHookStatus').then((s) => s && setHookStatus(s)).catch(() => undefined)
     void rpc.invoke<TaskbarStatus>('os.getTaskbarStatus').then((s) => s && setTaskbarStatus(s)).catch(() => undefined)
-    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => s && setWmState(s)).catch(() => undefined)
+    void rpc.invoke<WindowManagerState>('wm.getState').then((s) => {
+      if (s) {
+        setWmState(s)
+        setOverlayModeActive(isSmartOverlayMode(s.mode))
+      }
+    }).catch(() => undefined)
+    void rpc.invoke<OverlayDrawerState>('overlayDrawer.getState').then((st) => {
+      if (st?.active) setOverlayModeActive(true)
+    }).catch(() => undefined)
     void rpc.invoke<DeckState>('wm.getDeckState', myDisplayId).then((ds) => ds && setDeckState(ds)).catch(() => undefined)
     void rpc.invoke<{ open: boolean }>('explorer.getState').then((st) => st && setExplorerOpen(Boolean(st.open))).catch(() => undefined)
     void rpc.invoke<FocusBorderState>('wm.getFocusBorder').then(applyFocusBorder).catch(() => undefined)
@@ -1586,7 +1642,18 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         if (s) setTaskbarStatus(s)
       }),
       rpc.on<WindowManagerState>('wm:state', (s) => {
-        if (s) setWmState(s)
+        if (s) {
+          setWmState(s)
+          setOverlayModeActive(isSmartOverlayMode(s.mode))
+        }
+      }),
+      rpc.on<string>('shell:set-layout-mode', (mode) => {
+        if (typeof mode === 'string') {
+          setOverlayModeActive(isSmartOverlayMode(mode))
+        }
+      }),
+      rpc.on<OverlayDrawerState>('overlayDrawer:state', (st) => {
+        if (st) setOverlayModeActive(Boolean(st.active))
       }),
       rpc.on<DeckState>('wm:deck-state', (ds) => {
         if (!ds) return
@@ -1651,8 +1718,108 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           ? slots.isEnabled('window-switcher')
           : Boolean(view && view !== 'launchpad')
 
+  const mineDisplay = displays.find((d) => d.id === myDisplayId)
+  const isPrimaryDisplay = mineDisplay
+    ? mineDisplay.isPrimary
+    : !myDisplayId || myDisplayId === 'primary'
+  const hostsSystemModals = shouldOverlayHostSystemModals(
+    overlayModeActive ? 'smart-overlay' : wmState?.mode,
+    isPrimaryDisplay
+  )
+  const permissionPresence = usePresence(hostsSystemModals && Boolean(permissionPrompt))
+  const bundleImportPresence = usePresence(hostsSystemModals && Boolean(bundleImportPrompt))
+  const hasSystemModal =
+    hostsSystemModals && (permissionPresence.mounted || bundleImportPresence.mounted)
+
+  useEffect(() => {
+    if (!hostsSystemModals) {
+      setPermissionQueue([])
+      setBundleImportQueue([])
+      return
+    }
+    const hydratePending = () => {
+      void rpc
+        .invoke<{
+          permissions: PermissionPromptRequest[]
+          bundleImports: BundleImportPromptRequest[]
+        }>('sandbox.getPendingModalPrompts')
+        .then((res) => {
+          if (!res) return
+          if (Array.isArray(res.permissions)) {
+            setPermissionQueue((prev) => {
+              const seen = new Set(prev.map((item) => item.requestId))
+              const merged = [...prev]
+              for (const req of res.permissions) {
+                if (!seen.has(req.requestId)) {
+                  seen.add(req.requestId)
+                  merged.push(req)
+                }
+              }
+              return merged
+            })
+          }
+          if (Array.isArray(res.bundleImports)) {
+            setBundleImportQueue((prev) => {
+              const seen = new Set(prev.map((item) => item.requestId))
+              const merged = [...prev]
+              for (const req of res.bundleImports) {
+                if (!seen.has(req.requestId)) {
+                  seen.add(req.requestId)
+                  merged.push(req)
+                }
+              }
+              return merged
+            })
+          }
+        })
+        .catch(() => undefined)
+    }
+    hydratePending()
+    const unsubs = [
+      rpc.on<PermissionPromptRequest>('permission:prompt', (req) => {
+        setPermissionQueue((prev) =>
+          prev.some((item) => item.requestId === req.requestId) ? prev : [...prev, req]
+        )
+      }),
+      rpc.on<{ requestId: string }>('permission:settled', (ev) => {
+        if (!ev?.requestId) return
+        setPermissionQueue((prev) => prev.filter((item) => item.requestId !== ev.requestId))
+      }),
+      rpc.on<BundleImportPromptRequest>('bundle-import:prompt', (req) => {
+        setBundleImportQueue((prev) =>
+          prev.some((item) => item.requestId === req.requestId) ? prev : [...prev, req]
+        )
+      }),
+      rpc.on<{ requestId: string }>('bundle-import:settled', (ev) => {
+        if (!ev?.requestId) return
+        setBundleImportQueue((prev) => prev.filter((item) => item.requestId !== ev.requestId))
+      }),
+      rpc.on('host:rebooted', hydratePending),
+    ]
+    return () => {
+      for (const u of unsubs) u()
+    }
+  }, [rpc, hostsSystemModals])
+
+  const handlePermissionDecision = useCallback(
+    async (requestId: string, decision: PermissionDecision) => {
+      setPermissionQueue((prev) => prev.filter((item) => item.requestId !== requestId))
+      await rpc.invoke('permission.respond', requestId, decision).catch(() => undefined)
+    },
+    [rpc]
+  )
+
+  const handleBundleImportDecision = useCallback(
+    async (requestId: string, decision: BundleImportDecision) => {
+      setBundleImportQueue((prev) => prev.filter((item) => item.requestId !== requestId))
+      await rpc.invoke('bundleImport.respond', requestId, decision).catch(() => undefined)
+    },
+    [rpc]
+  )
+
   useLayoutEffect(() => {
-    const needsPanelShrink = Boolean(view && view !== 'launchpad' && isPanelViewEnabled)
+    const needsPanelShrink =
+      hasSystemModal || Boolean(view && view !== 'launchpad' && isPanelViewEnabled)
     const panel = needsPanelShrink
       ? overlayRootRef.current?.querySelector<HTMLElement>('[data-desk-panel]')
       : null
@@ -1704,7 +1871,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       observer.disconnect()
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [view, isPanelViewEnabled, panelMountTick, rpc, myDisplayId, overlaySize.w, overlaySize.h])
+  }, [view, hasSystemModal, isPanelViewEnabled, panelMountTick, rpc, myDisplayId, overlaySize.w, overlaySize.h])
 
   let content: React.ReactNode = null
 
@@ -1764,6 +1931,13 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         }}
         onActivateWindow={(hwnd, wasMinimized) => {
           suppressFocusRestoreOnCloseRef.current = true
+          if (wmState?.mode === 'smart-overlay') {
+            if (wasMinimized) {
+              void rpc.invoke('os.restoreWindow', hwnd).catch(() => undefined)
+            }
+            void rpc.invoke('os.focusWindow', hwnd).catch(() => undefined)
+            return
+          }
           void rpc
             .invoke('wm.activateWindow', hwnd, {
               joinTiling: wasMinimized,
@@ -1783,6 +1957,10 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         onFocusHome={() => {
           suppressFocusRestoreOnCloseRef.current = true
           closeOverlay()
+          if (wmState?.mode === 'smart-overlay') {
+            void rpc.invoke('overlayDrawer.setPhase', 'home', { focus: true })
+            return
+          }
           void rpc.invoke('wm.deckFocusHome', myDisplayId)
         }}
         onNavigate={(dir) => {
@@ -1913,7 +2091,7 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
             const ctx: AgentOverlayContext = promptText
               ? { initialPrompt: promptText, autoSend: Boolean(autoSend), role: 'search' }
               : { role: 'search' }
-            if (wmState?.mode === 'agent-deck') {
+            if (wmState?.mode === 'agent-deck' || wmState?.mode === 'smart-overlay') {
               void rpc.invoke('shell.toggleOverlay', 'agent', ctx)
               return
             }
@@ -1962,6 +2140,31 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           onSetTaskbarMode={(mode) => {
             void rpc.invoke<TaskbarStatus>('os.setTaskbarMode', mode).then((s) => s && setTaskbarStatus(s))
           }}
+          onOpenRouterViewer={() => {
+            suppressFocusRestoreOnCloseRef.current = true
+            closeOverlay()
+            void rpc.invoke('overlayDrawer.toggle', 'router-viewer')
+          }}
+          onOpenSettings={() => {
+            suppressFocusRestoreOnCloseRef.current = true
+            closeOverlay()
+            void rpc.invoke('shell.openAgentSettings', { tab: 'deck' })
+          }}
+          onToggleTheme={() => {
+            void rpc
+              .invoke<AppearanceState>('shell.getAppearance')
+              .then((st) =>
+                rpc.invoke('shell.setAppearance', {
+                  themeMode: st?.effectiveTheme === 'dark' ? 'light' : 'dark',
+                })
+              )
+              .catch(() => undefined)
+          }}
+          onSwitchToAgentDeck={() => {
+            suppressFocusRestoreOnCloseRef.current = true
+            closeOverlay()
+            void rpc.invoke('wm.setMode', 'agent-deck')
+          }}
         />
       )
     }
@@ -1977,9 +2180,9 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     )
   }
 
-  if (!content) return null
+  if (!content && !hasSystemModal) return null
 
-  const suspenseProbeKey = `${view ?? 'passive'}:${snapPreview.active}:${focusBorder.active}`
+  const suspenseProbeKey = `${view ?? 'passive'}:${hasSystemModal}:${snapPreview.active}:${focusBorder.active}`
 
   return (
     <div
@@ -2003,6 +2206,20 @@ const OverlayApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       <LazyChunkErrorBoundary resetKey={suspenseProbeKey} silent={!view}>
         <Suspense fallback={null}>
           {content}
+          {hostsSystemModals && (
+            <>
+              <PermissionModal
+                request={permissionPrompt}
+                exiting={permissionPresence.exiting}
+                onDecision={(id, d) => void handlePermissionDecision(id, d)}
+              />
+              <BundleImportModal
+                request={bundleImportPrompt}
+                exiting={bundleImportPresence.exiting}
+                onDecision={(id, d) => void handleBundleImportDecision(id, d)}
+              />
+            </>
+          )}
           <SuspenseMountProbe key={suspenseProbeKey} onMounted={handleSuspenseMounted} />
         </Suspense>
       </LazyChunkErrorBoundary>
@@ -2020,6 +2237,7 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   const [plugins, setPlugins] = useState<PluginRuntimeState[]>([])
   const [pluginsLoaded, setPluginsLoaded] = useState(false)
   const [themeTokens, setThemeTokens] = useState<ThemeTokens | null>(null)
+  const [overlayDrawerState, setOverlayDrawerState] = useState<OverlayDrawerState | null>(null)
   const [deckState, setDeckState] = useState<DeckState>({
     displayId: myDisplayId ?? 'primary',
     active: true,
@@ -2034,6 +2252,12 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
   })
 
   useEffect(() => {
+    // §6.2 无 #desktop 时由 AgentHomeApp 协同上报心跳，防止看门狗误回滚。
+    rpc.sendHeartbeat()
+    void rpc
+      .invoke<OverlayDrawerState>('overlayDrawer.getState')
+      .then((st) => st && setOverlayDrawerState(st))
+      .catch(() => undefined)
     void rpc
       .invoke<{ theme?: ThemeTokens }>('scene.load')
       .then((s) => {
@@ -2080,6 +2304,16 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           workAreaDip: ds.workAreaDip ?? prev.workAreaDip,
           windowOriginX: ds.windowOriginX ?? prev.windowOriginX,
         }))
+      }),
+      rpc.on<OverlayDrawerState>('overlayDrawer:state', (st) => {
+        if (st) setOverlayDrawerState(st)
+      }),
+      rpc.on('host:rebooted', () => {
+        rpc.sendHeartbeat()
+        void rpc
+          .invoke<OverlayDrawerState>('overlayDrawer.getState')
+          .then((st) => st && setOverlayDrawerState(st))
+          .catch(() => undefined)
       }),
       rpc.on<{ displayId?: string; context?: AgentOverlayContext | null }>(
         'agent-home:context',
@@ -2152,6 +2386,26 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
     [rpc, myDisplayId]
   )
 
+  const handleOverlayDrawerRetract = useCallback(
+    () => void rpc.invoke('overlayDrawer.setPhase', 'retracted').catch(() => undefined),
+    [rpc]
+  )
+  const handleOverlayDrawerOpen = useCallback(
+    (phase: 'home' | 'router-viewer') =>
+      void rpc.invoke('overlayDrawer.setPhase', phase).catch(() => undefined),
+    [rpc]
+  )
+  const handleOverlayHandleHover = useCallback(
+    (hovered: boolean) =>
+      void rpc.invoke('overlayDrawer.setHandleHovered', hovered).catch(() => undefined),
+    [rpc]
+  )
+  const handleOverlayOpenPrepared = useCallback(
+    (seq: number) =>
+      void rpc.invoke('overlayDrawer.notifyOpenPrepared', seq).catch(() => undefined),
+    [rpc]
+  )
+
   return (
     <LazyChunkErrorBoundary>
       <Suspense fallback={null}>
@@ -2159,10 +2413,15 @@ const AgentHomeApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
           rpc={rpc}
           displayId={myDisplayId}
           deckState={deckState}
+          overlayDrawerState={overlayDrawerState}
           initialContext={context}
           reducedMotion={reducedMotion}
           onSwitchToDeck={handleSwitchToDeck}
           onFocusHome={handleFocusHome}
+          onOverlayDrawerRetract={handleOverlayDrawerRetract}
+          onOverlayDrawerOpen={handleOverlayDrawerOpen}
+          onOverlayHandleHover={handleOverlayHandleHover}
+          onOverlayOpenPrepared={handleOverlayOpenPrepared}
           renderPluginDetailSlot={renderPluginDetailSlot}
         />
       </Suspense>
@@ -2341,6 +2600,24 @@ export const App: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
         <LazyChunkErrorBoundary silent>
           <Suspense fallback={null}>
             <LazyTrayPopupApp rpc={rpc} />
+          </Suspense>
+        </LazyChunkErrorBoundary>
+      )
+    }
+    if (rpc.role === 'overlay-dock') {
+      return (
+        <LazyChunkErrorBoundary silent>
+          <Suspense fallback={null}>
+            <LazyOverlayDockApp rpc={rpc} />
+          </Suspense>
+        </LazyChunkErrorBoundary>
+      )
+    }
+    if (rpc.role === 'widget-window') {
+      return (
+        <LazyChunkErrorBoundary silent>
+          <Suspense fallback={null}>
+            <LazyWidgetWindowApp rpc={rpc} />
           </Suspense>
         </LazyChunkErrorBoundary>
       )

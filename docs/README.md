@@ -3,7 +3,7 @@
 > 本文档面向需要理解代码库结构、模块职责与跨进程协作关系的开发者，**严格以当前源码实现为准**（当前版本：`0.9.9`）。
 >
 > - **现状参考（本文档体系）**：`docs/README.md` + [`./modules/`](./modules/) 下的 9 篇模块参考文档。
-> - **专题设计规范与演进记录**：[`./设计方案.md`](./设计方案.md) 及 `./01-*.md` ~ `./22-*.md`（部分编号包含规划态或演进草案，与代码存在差异时以本目录及源码为准）。
+> - **专题设计规范与演进记录**：[`./设计方案.md`](./设计方案.md) 及 `./01-*.md` ~ `./23-*.md`（部分编号包含规划态或演进草案，与代码存在差异时以本目录及源码为准）。
 
 ---
 
@@ -23,7 +23,7 @@
 
 ```text
 superagent/
-├── docs/                       # 架构文档（README.md、modules/）与专题设计方案（01~22）
+├── docs/                       # 架构文档（README.md、modules/）与专题设计方案（01~23）
 │   ├── assets/                 # 宣传/示意海报（poster.png）
 │   └── modules/                # 9 篇按模块划分的源码参考文档
 ├── packages/
@@ -55,7 +55,7 @@ superagent/
 | `@superagent/preload` | `packages/preload` | Electron Preload | 隔离导出 `window.deskHost`（主壳）与 `window.superagent`（沙箱） |
 | `@superagent/host-kernel` | `packages/host-kernel` | Electron Main / UtilityProcess / Win32 Native | 主进程引导、Cordis 基础设施服务、Tier 1/2 沙箱、Win32 接管与原生 C 进程 |
 | `@superagent/client-shell` | `packages/client-shell` | Electron Renderer | 客户端 Cordis 内核、9 类窗口角色懒加载路由、合成器画布与故障恢复 UI |
-| `@superagent/builtin-plugins` | `packages/builtin-plugins` | Main + Renderer | 宿主能力插件、13 个客户端角色分包、智体/路由/查看器、远程网桥与示例挂件 |
+| `@superagent/builtin-plugins` | `packages/builtin-plugins` | Main + Renderer | 宿主能力插件、13 个客户端角色分包、智体/路由/查看器与远程网桥 |
 | `@superagent/remote-protocol` | `packages/remote-protocol` | Node + Browser + CF Workers | `Noise_NK_25519_ChaChaPoly_SHA256`、分片记录、设备签名与路由原像鉴权 |
 | `@superagent/remote-relay` | `packages/remote-relay` | Node.js / Cloudflare Workers | 零知识 WebSocket 盲转发服务（仅凭 `rt-<52>` 路由 ID 转发密文） |
 | `@superagent/remote-client` | `packages/remote-client` | Browser / Android WebView / Node | 直连与中继竞速建连、心跳探测、目录与会话时间线状态同步 |
@@ -220,7 +220,7 @@ flowchart LR
 | 宿主微内核 | [`./modules/host-kernel.md`](./modules/host-kernel.md) | `packages/host-kernel` | `bootstrap.ts`、宿主服务与控制器（含 19 个 `services/*` 模块）、Tier 1/2 沙箱与 `tier2-worker.ts`、`key-hook.c` / `win-launcher.c` |
 | 安全桥接 | [`./modules/preload.md`](./modules/preload.md) | `packages/preload` | `window.deskHost` 与 `window.superagent` 双隔离 Preload 与心跳响应 |
 | 渲染壳层 | [`./modules/client-shell.md`](./modules/client-shell.md) | `packages/client-shell` | Client Cordis、9 角色懒加载、`compositor/*` 12 个模块与 `RecoveryApp` |
-| 桌面插件 | [`./modules/builtin-plugins.md`](./modules/builtin-plugins.md) | `packages/builtin-plugins`（骨架与桌面插件） | `host.ts` / `client/*` 拆包、WM、切换器、文件浏览器、Spotlight、Launchpad、顶栏与示例挂件 |
+| 桌面插件 | [`./modules/builtin-plugins.md`](./modules/builtin-plugins.md) | `packages/builtin-plugins`（骨架与桌面插件） | `host.ts` / `client/*` 拆包、WM、切换器、文件浏览器、Spotlight、Launchpad 与顶栏 |
 | 智体与路由 | [`./modules/agent-and-router.md`](./modules/agent-and-router.md) | `plugin-llm-router`、`plugin-agent`（含 `router/`、`router-viewer/`） | LLM 路由、ReAct/ACP/Codex、双向 MCP、多路由编排、8 点 Hook、技能/触发器与查看器 |
 | 远程网桥与协议 | [`./modules/remote-bridge-and-protocol.md`](./modules/remote-bridge-and-protocol.md) | `packages/remote-protocol`、`packages/remote-relay`、`plugin-remote-bridge` | Noise `NK` 握手、零知识中继（Node/CF Workers）、配对 ACL 与时间线投影 |
 | 远程客户端与 APK | [`./modules/remote-client-and-mobile.md`](./modules/remote-client-and-mobile.md) | `packages/remote-client`、`packages/mobile-app` | 竞速建连与心跳 SDK、Capacitor 7 移动端 UI 与 5 个 Android Kotlin 原生类 |
@@ -230,7 +230,7 @@ flowchart LR
 
 ## 七、专题设计文档索引
 
-既有设计总览：[`./设计方案.md`](./设计方案.md)（按职责拆分为 `01` ~ `22` 共 22 篇专题）。
+既有设计总览：[`./设计方案.md`](./设计方案.md)（按职责拆分为 `01` ~ `23` 共 23 篇专题）。
 
 ### 微内核与插件体系
 - [`01-微内核与配置架构.md`](./01-微内核与配置架构.md) — 双端 Cordis、配置叠加、热重启与看门狗恢复
@@ -247,6 +247,7 @@ flowchart LR
 - [`18-界面视觉统一与扁平化改造方案.md`](./18-界面视觉统一与扁平化改造方案.md) — 扁平化设计语言改造方案（`ThemePresetId` 已于 `shared/scene-schema.ts` 切换为 `flat-light` / `flat-dark`，并保留 `LegacyThemePresetId` 迁移兼容）
 - [`19-Rust原生底座与Windows外壳深度接管方案.md`](./19-Rust原生底座与Windows外壳深度接管方案.md) — Rust 守护进程 + 极薄同进程 N-API 垫片 + 短命 `--shell-context` 隔离（同步镜像、透明穿透任务栏、单重启权守卫、代理托盘、三联快照通知与 `cargo-deny` 门禁，规划态）
 - [`21-语音输入与DeepSeek登录转写方案.md`](./21-语音输入与DeepSeek登录转写方案.md) — 语音输入与 DeepSeek 登录/转写方案（DeepSeek `/v1/tools/asr`、`dsh` OAuth+PKCE 账号令牌与 API Key 双轨 `safeStorage` 认证、Dock 最左侧扁平波形按钮、搜索框自动监听联动、AgentPanel 输入框语音输入与多窗口麦克风权限安全边界，Phase 34 已实现）
+- [`23-智能叠加模式方案.md`](./23-智能叠加模式方案.md) — 智能叠加模式（`smart-overlay`）：不更改外部窗口模式、保留原生任务栏/工作区/桌面与原生热键，仅保留边缘抽屉式聊天与路由查看（与智能优先一致）、Spotlight 快捷搜索、精简悬浮胶囊 Dock（整合语音/通知/插件，无顶部 `edge-dock` 耳标）及独立无边框紧凑挂件小窗（Phase 36 规划）
 
 ### 智体、多路由、Hook、技能、通知与多页签
 - [`07-智体Agent架构.md`](./07-智体Agent架构.md) — 统一桌面智体、ReAct Tool Calling、记忆与 MCP 桥接

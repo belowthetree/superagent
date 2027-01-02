@@ -1,4 +1,4 @@
-import type { DeckPhase } from '@superagent/shared'
+import type { DeckPhase, OverlayDrawerPhase } from '@superagent/shared'
 
 export type OverlayReturnTarget =
   | { kind: 'explorer'; displayId?: string }
@@ -38,6 +38,9 @@ export interface OverlayFocusSnapshot {
   primaryDeckActive: boolean
   primaryDeckPhase: DeckPhase | null
   primaryAgentHomeFull: boolean
+  smartOverlayActive?: boolean
+  overlayDrawerPhase?: OverlayDrawerPhase | null
+  overlayDrawerDisplayId?: string | null
   targetDeckActive: boolean
   targetDeckPhase: DeckPhase | null
   targetDeckActiveHwnd: string | null
@@ -52,6 +55,9 @@ export interface OverlayFallbackContext {
   deckHasHome: boolean
   deckPhase: DeckPhase | null
   deckActiveHwnd: string | null
+  smartOverlayActive?: boolean
+  overlayDrawerPhase?: OverlayDrawerPhase | null
+  overlayDrawerDisplayId?: string | null
   isShowDesktopActive: boolean
   wmFocusedHwnd: string | null
   mruExternalHwnd: string | null
@@ -312,6 +318,14 @@ export class OverlayFocusController {
     }
 
     if (
+      snap.smartOverlayActive &&
+      (snap.overlayDrawerPhase === 'home' || snap.overlayDrawerPhase === 'router-viewer') &&
+      snap.primaryAgentHomeFull
+    ) {
+      return { kind: 'agent-home', displayId: snap.overlayDrawerDisplayId ?? snap.primaryDisplayId }
+    }
+
+    if (
       snap.primaryDeckActive &&
       (snap.primaryDeckPhase === 'home' || snap.primaryDeckPhase === 'router-viewer') &&
       snap.primaryAgentHomeFull
@@ -359,11 +373,38 @@ export class OverlayFocusController {
       return { kind: 'agent-home', displayId: snap.primaryDisplayId }
     }
 
+    if (snap.smartOverlayActive) {
+      if (snap.mruExternalHwnd && this.deps.isExternalWindowAlive(snap.mruExternalHwnd)) {
+        return {
+          kind: 'external',
+          hwnd: snap.mruExternalHwnd,
+          fallbackDisplayId: snap.targetDisplayId,
+        }
+      }
+      return null
+    }
+
     return { kind: 'desktop', displayId: snap.targetDisplayId }
   }
 
   private restoreFallback(displayId?: string): OverlayFocusRestoreResult {
     const ctx = this.deps.getFallbackContext(displayId)
+    if (ctx.smartOverlayActive) {
+      if (
+        (ctx.overlayDrawerPhase === 'home' || ctx.overlayDrawerPhase === 'router-viewer') &&
+        this.deps.focusAgentHome(ctx.overlayDrawerDisplayId ?? ctx.displayId)
+      ) {
+        return { restored: true, surface: 'agent-home' }
+      }
+      if (
+        ctx.mruExternalHwnd &&
+        this.deps.isExternalWindowAlive(ctx.mruExternalHwnd) &&
+        this.deps.focusExternalWindow(ctx.mruExternalHwnd)
+      ) {
+        return { restored: true, surface: 'external-fallback' }
+      }
+      return { restored: false, surface: null }
+    }
     if (ctx.deckActive) {
       if (
         (ctx.deckPhase === 'home' || ctx.deckPhase === 'router-viewer') &&

@@ -92,6 +92,8 @@ export interface NativeHookConfig {
   winTapEnabled: boolean
   tilingWinEnabled: boolean
   winArrowEnabled: boolean
+  startMenuTakeover?: boolean
+  winArrowHorizontalOnly?: boolean
 }
 
 export interface TaskbarVisibilityDetail {

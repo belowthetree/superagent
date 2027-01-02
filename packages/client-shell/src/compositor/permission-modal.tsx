@@ -33,6 +33,7 @@ export const PermissionModal: React.FC<PermissionModalProps> = ({
       style={{ zIndex: 1200, pointerEvents: exiting ? 'none' : undefined }}
     >
       <div
+        data-desk-panel
         className={`w-full max-w-[420px] p-5 flex flex-col gap-4 desk-material-strong ${motionClass(exiting, 'pop')}`}
         role="alertdialog"
         aria-modal="true"
@@ -121,6 +122,7 @@ export const BundleImportModal: React.FC<BundleImportModalProps> = ({
       style={{ zIndex: 1210, pointerEvents: exiting ? 'none' : undefined }}
     >
       <div
+        data-desk-panel
         className={`w-full max-w-[480px] p-5 flex flex-col gap-4 desk-material-strong ${motionClass(exiting, 'pop')}`}
         role="alertdialog"
         aria-modal="true"

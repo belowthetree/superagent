@@ -293,4 +293,17 @@ describe('package-release naming and build.bat integration', () => {
       await fs.rm(tmp, { recursive: true, force: true })
     }
   })
+
+  it('detaches working directory in win-launcher.c for normal launches while preserving runAsNode cwd', async () => {
+    const launcherSrc = await fs.readFile(
+      path.join(repoRoot, 'packages', 'host-kernel', 'native', 'win-launcher.c'),
+      'utf8'
+    )
+    expect(launcherSrc).toContain('resolve_safe_working_dir')
+    expect(launcherSrc).toContain('SetCurrentDirectoryW(safeWorkDir)')
+    expect(launcherSrc).toContain('launch_runtime(runtimeExe, cmdLine, safeWorkDir,')
+    expect(launcherSrc).toContain('launch_runtime(runtimeExe, retryCmd, safeWorkDir,')
+    expect(launcherSrc).toContain('launch_runtime(runtimeExe, cmdLine, NULL, INFINITE, FALSE,')
+    expect(launcherSrc).toContain('workingDir,')
+  })
 })

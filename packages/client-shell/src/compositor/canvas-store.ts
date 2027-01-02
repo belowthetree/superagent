@@ -23,6 +23,7 @@ import type { HostRpcService } from '../client-kernel'
 import { applyThemeToDocument, type ApplyThemeOptions } from './theme-engine'
 
 const THEME_ORDER: ThemePresetId[] = ['flat-light', 'flat-dark']
+const RETIRED_BUILTIN_DEMO_PLUGIN_IDS = new Set(['builtin.clock-note', 'builtin.tier2-monitor'])
 
 /**
  * v2 → v3：在 v2 之前画布一直跟随窗口管理器的模式，因此 `tiling` 场景总是由该耦合
@@ -129,7 +130,16 @@ export function useCompositorStore(
         rpc.invoke<PluginRuntimeState[]>('sandbox.listPlugins'),
       ])
       if (loadedScene) {
-        const scene = migrateCanvasScene(loadedScene, Array.isArray(loadedPlugins) ? loadedPlugins : [])
+        const pluginList = Array.isArray(loadedPlugins) ? loadedPlugins : []
+        const activePluginIds = new Set(pluginList.map((p) => p.manifest.id))
+        const filteredNodes = loadedScene.nodes.filter(
+          (n) => !(RETIRED_BUILTIN_DEMO_PLUGIN_IDS.has(n.pluginId) && !activePluginIds.has(n.pluginId))
+        )
+        const cleanedScene =
+          filteredNodes.length === loadedScene.nodes.length
+            ? loadedScene
+            : { ...loadedScene, nodes: filteredNodes }
+        const scene = migrateCanvasScene(cleanedScene, pluginList)
         sceneRef.current = scene
         setScene(scene)
         applyThemeToDocument(scene.theme, { animate: false })

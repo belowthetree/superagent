@@ -10,7 +10,23 @@ import {
 
 export type CanvasLayoutMode = 'grid' | 'free' | 'tiling' | 'monocle'
 
-export type LayoutMode = CanvasLayoutMode | 'agent-deck'
+export type PerMonitorLayoutMode = CanvasLayoutMode | 'agent-deck'
+
+export type LayoutMode = PerMonitorLayoutMode | 'smart-overlay'
+
+export function isPerMonitorLayoutMode(mode?: string | null): mode is PerMonitorLayoutMode {
+  return (
+    mode === 'grid' ||
+    mode === 'free' ||
+    mode === 'tiling' ||
+    mode === 'monocle' ||
+    mode === 'agent-deck'
+  )
+}
+
+export function isSmartOverlayMode(mode?: string | null): boolean {
+  return mode === 'smart-overlay'
+}
 
 export type ThemePresetId = 'flat-light' | 'flat-dark'
 
@@ -667,43 +683,7 @@ export const DEFAULT_SCENE_GRAPH: SceneGraph = {
     showGridLines: false,
     intensity: 0.7,
   },
-  nodes: [
-    {
-      id: 'node-clock-note',
-      pluginId: 'builtin.clock-note',
-      x: 24,
-      y: 68,
-      w: 360,
-      h: 280,
-      zIndex: 1,
-      frameless: false,
-      locked: false,
-      visible: true,
-      props: {
-        format24h: true,
-        showSeconds: true,
-        noteTitle: '桌面速记',
-        accentTint: '#38bdf8',
-        fontSize: 14,
-      },
-    },
-    {
-      id: 'node-tier2-monitor',
-      pluginId: 'builtin.tier2-monitor',
-      x: 404,
-      y: 68,
-      w: 340,
-      h: 250,
-      zIndex: 2,
-      frameless: false,
-      locked: false,
-      visible: true,
-      props: {
-        refreshMs: 1000,
-        accentColor: '#a78bfa',
-      },
-    },
-  ],
+  nodes: [],
 }
 
 /**

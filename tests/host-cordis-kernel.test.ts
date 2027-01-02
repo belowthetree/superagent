@@ -70,16 +70,19 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
     const cfg = new ConfigPatchService(ctx)
 
     const initial = await cfg.getMerged()
-    expect(initial.plugins['builtin.clock-note'].enabled).toBe(true)
+    expect(initial.plugins['plugin-wallpaper'].enabled).toBe(true)
+    expect(initial.plugins['builtin.clock-note']).toBeUndefined()
+    expect(initial.plugins['builtin.tier2-monitor']).toBeUndefined()
+    expect(DEFAULT_SCENE_GRAPH.nodes).toEqual([])
 
-    await cfg.setPluginEnabled('builtin.clock-note', false)
+    await cfg.setPluginEnabled('plugin-wallpaper', false)
     const patched = await cfg.getMerged()
-    expect(patched.plugins['builtin.clock-note'].enabled).toBe(false)
+    expect(patched.plugins['plugin-wallpaper'].enabled).toBe(false)
 
     const rolled = await cfg.rollbackLastPatch()
     expect(rolled).toBe(true)
     const afterRollback = await cfg.getMerged()
-    expect(afterRollback.plugins['builtin.clock-note'].enabled).toBe(true)
+    expect(afterRollback.plugins['plugin-wallpaper'].enabled).toBe(true)
 
     // 受限 FS 拒绝路径穿越
     await expect(cfg.scopedFsWrite('test.plugin', '../escape.txt', 'nope')).rejects.toThrow(/escapes/)
@@ -182,34 +185,34 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
 
     await sandboxHost.registerPlugin({
       manifest: {
-        id: 'builtin.clock-note',
-        name: 'Clock Note',
+        id: 'demo.hot-sync-widget',
+        name: 'Hot Sync Widget',
         version: '1.0.0',
         tier: 1,
         mountMode: 'canvas-widget',
         defaultRect: { x: 24, y: 68, w: 320, h: 240 },
         permissions: [],
-        builtin: true,
+        builtin: false,
       },
       sourceTsx: `import React from 'react'; export default () => <div>clock</div>;`,
-      source: 'builtin',
+      source: 'dynamic',
       enabled: true,
     })
 
-    expect(sandboxHost.getPlugin('builtin.clock-note')?.enabled).toBe(true)
-    expect(sandboxHost.getPlugin('builtin.clock-note')?.status).toBe('active')
+    expect(sandboxHost.getPlugin('demo.hot-sync-widget')?.enabled).toBe(true)
+    expect(sandboxHost.getPlugin('demo.hot-sync-widget')?.status).toBe('active')
 
     // 通过 patch 覆盖层关闭 -> 无需重启实时同步禁用插件
-    await cfg.setPluginEnabled('builtin.clock-note', false)
+    await cfg.setPluginEnabled('demo.hot-sync-widget', false)
     await sandboxHost.syncEnabledFromConfig()
-    expect(sandboxHost.getPlugin('builtin.clock-note')?.enabled).toBe(false)
-    expect(sandboxHost.getPlugin('builtin.clock-note')?.status).toBe('disabled')
+    expect(sandboxHost.getPlugin('demo.hot-sync-widget')?.enabled).toBe(false)
+    expect(sandboxHost.getPlugin('demo.hot-sync-widget')?.status).toBe('disabled')
 
     // 通过 patch 覆盖层重新开启 -> 实时同步重新启用插件
-    await cfg.setPluginEnabled('builtin.clock-note', true)
+    await cfg.setPluginEnabled('demo.hot-sync-widget', true)
     await sandboxHost.syncEnabledFromConfig()
-    expect(sandboxHost.getPlugin('builtin.clock-note')?.enabled).toBe(true)
-    expect(sandboxHost.getPlugin('builtin.clock-note')?.status).toBe('active')
+    expect(sandboxHost.getPlugin('demo.hot-sync-widget')?.enabled).toBe(true)
+    expect(sandboxHost.getPlugin('demo.hot-sync-widget')?.status).toBe('active')
 
     await ctx.fiber.dispose()
   })
@@ -243,7 +246,7 @@ describe('Phase 1: dual-kernel Cordis services, config patch & plugin:// protoco
         nodes: [
           {
             id: `n-${idx}`,
-            pluginId: 'builtin.clock-note',
+            pluginId: 'demo.widget',
             x: 20 + idx * 10,
             y: 60,
             w: 300,

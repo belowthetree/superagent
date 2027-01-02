@@ -470,11 +470,15 @@ impl DaemonRuntime {
         let input_hooks = if cfg.disable_hooks {
             None
         } else {
+            let start_menu_takeover = has_shell_lock && !cfg.disable_shell_takeover;
             Some(InputHookRuntime::start(
                 cfg.electron_pid,
-                KeyHookConfig::default(),
+                KeyHookConfig {
+                    start_menu_takeover,
+                    ..KeyHookConfig::default()
+                },
                 Arc::clone(&osd_controller),
-                has_shell_lock && !cfg.disable_shell_takeover,
+                start_menu_takeover,
                 Arc::clone(&callbacks) as Arc<dyn WinEventCallbacks>,
             )?)
         };
@@ -657,10 +661,17 @@ impl DaemonRuntime {
         let res = match req.method.as_str() {
             "hook.configure" => {
                 match serde_json::from_value::<KeyHookConfig>(req.params) {
-                    Ok(cfg) => {
+                    Ok(mut cfg) => {
+                        let effective_start_menu = effective_start_menu_takeover(
+                            cfg.start_menu_takeover,
+                            self.has_shell_lock,
+                            self.shell_takeover_disabled,
+                        );
+                        cfg.start_menu_takeover = effective_start_menu;
                         if let Ok(guard) = self.input_hooks.lock() {
                             if let Some(ref h) = *guard {
                                 h.configure(cfg);
+                                h.set_start_menu_takeover(effective_start_menu);
                             }
                         }
                         Ok(json!({ "ok": true, "hooksDisabled": self.hooks_disabled }))
@@ -1105,11 +1116,14 @@ impl DaemonRuntime {
                     right: req.params.get("right").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                     bottom: req.params.get("bottom").and_then(|v| v.as_i64()).unwrap_or(40) as i32,
                 };
+                let edge = sa_win32::taskbar::AppBarEdge::from_str_lossy(
+                    req.params.get("edge").and_then(|v| v.as_str()),
+                );
                 let rx = self
                     .explorer_queue
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|q| q.register_appbar_async(display_id, rect)));
+                    .and_then(|g| g.as_ref().map(|q| q.register_appbar_async(display_id, rect, edge)));
                 let res = match rx {
                     Some(rx) => tokio::time::timeout(Duration::from_millis(2000), rx)
                         .await
@@ -2133,6 +2147,14 @@ impl Drop for DaemonRuntime {
     }
 }
 
+pub fn effective_start_menu_takeover(
+    requested: bool,
+    has_shell_lock: bool,
+    shell_takeover_disabled: bool,
+) -> bool {
+    requested && has_shell_lock && !shell_takeover_disabled
+}
+
 pub fn is_ordered_sync_rpc(method: &str) -> bool {
     matches!(
         method,
@@ -2285,5 +2307,13 @@ mod tests {
             res
         });
         assert_eq!(hook_inline, hook_burst);
+    }
+
+    #[test]
+    fn effective_start_menu_takeover_respects_lock_and_disable_flags() {
+        assert!(effective_start_menu_takeover(true, true, false));
+        assert!(!effective_start_menu_takeover(false, true, false));
+        assert!(!effective_start_menu_takeover(true, false, false));
+        assert!(!effective_start_menu_takeover(true, true, true));
     }
 }

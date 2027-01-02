@@ -7,7 +7,6 @@ import {
   normalizeWindowRules,
   resolveProcessGroupKey,
   type DisplayMetrics,
-  type LayoutMode,
   type OsWindowInfo,
   type SimpleRect,
   type SnapPreviewState,
@@ -190,8 +189,8 @@ describe('Multi-window creative apps (Unreal Engine / Unity / Blender): process 
       getMonitorsConfig: () => ({
         ...DEFAULT_MONITORS_CONFIG,
         perMonitor: {
-          [PRIMARY_KEY]: { windowLayoutMode: 'agent-deck' as LayoutMode },
-          [LEFT_KEY]: { windowLayoutMode: 'agent-deck' as LayoutMode },
+          [PRIMARY_KEY]: { windowLayoutMode: 'agent-deck' },
+          [LEFT_KEY]: { windowLayoutMode: 'agent-deck' },
         },
       }),
       listWindows: () => windows,
@@ -496,8 +495,8 @@ describe('Multi-window creative apps (Unreal Engine / Unity / Blender): process 
       getMonitorsConfig: () => ({
         ...DEFAULT_MONITORS_CONFIG,
         perMonitor: {
-          [PRIMARY_KEY]: { windowLayoutMode: 'tiling' as LayoutMode },
-          [LEFT_KEY]: { windowLayoutMode: 'tiling' as LayoutMode },
+          [PRIMARY_KEY]: { windowLayoutMode: 'tiling' },
+          [LEFT_KEY]: { windowLayoutMode: 'tiling' },
         },
       }),
       listWindows: () => windows,

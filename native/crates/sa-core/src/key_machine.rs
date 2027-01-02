@@ -40,6 +40,10 @@ pub const MOD_BIT_RALT: u8 = 0x20;
 pub const MOD_BIT_LWIN: u8 = 0x40;
 pub const MOD_BIT_RWIN: u8 = 0x80;
 
+const fn default_start_menu_takeover() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyHookConfig {
@@ -61,6 +65,10 @@ pub struct KeyHookConfig {
     pub tiling_win_enabled: bool,
     #[serde(default)]
     pub win_arrow_enabled: bool,
+    #[serde(default = "default_start_menu_takeover")]
+    pub start_menu_takeover: bool,
+    #[serde(default)]
+    pub win_arrow_horizontal_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,18 +293,10 @@ impl KeyMachine {
         if !config.win_q_enabled {
             self.win_q_swallowed = false;
         }
-        if !config.win_tap_enabled {
-            self.win_key_down = false;
-            self.win_combo_used = false;
-            self.win_down_swallowed = false;
-        }
         if !config.tiling_win_enabled {
             self.win_n_swallowed = false;
             self.win_m_swallowed = false;
             self.tiling_alt_tab_swallowed = false;
-        }
-        if !config.win_arrow_enabled {
-            self.win_arrow_swallowed = [false; 4];
         }
         self.config = config;
     }
@@ -439,10 +439,13 @@ impl KeyMachine {
         };
 
         let win_key = is_win_key(input.vk_code);
-        if self.win_key_down && !win_down && !win_key {
+        if !win_down && !win_key {
             self.win_key_down = false;
             self.win_combo_used = false;
             self.win_down_swallowed = false;
+            if !input.is_up {
+                self.clear_win_swallowed();
+            }
         }
         let mut swallow_win_down = false;
         if win_key && input.is_down {
@@ -607,17 +610,34 @@ impl KeyMachine {
         }
 
         // Win+Arrow / Ctrl+Win+Arrow / Shift+Win+Left/Right
-        if self.config.win_arrow_enabled {
-            let arrow = match input.vk_code {
-                VK_LEFT => Some((0usize, KeyHookEvent::WinArrowLeft, KeyHookEvent::CtrlWinArrowLeft, Some(KeyHookEvent::ShiftWinArrowLeft))),
-                VK_RIGHT => Some((1, KeyHookEvent::WinArrowRight, KeyHookEvent::CtrlWinArrowRight, Some(KeyHookEvent::ShiftWinArrowRight))),
-                VK_UP => Some((2, KeyHookEvent::WinArrowUp, KeyHookEvent::CtrlWinArrowUp, None)),
-                VK_DOWN => Some((3, KeyHookEvent::WinArrowDown, KeyHookEvent::CtrlWinArrowDown, None)),
-                _ => None,
-            };
-            if let Some((idx, focus_ev, move_ev, shift_move_ev)) = arrow {
-                if input.is_down && win_down && !alt_down && !shift_down {
-                    if !self.win_arrow_swallowed[idx] {
+        // Always drain in-flight swallowed arrow repeats/releases even if the config was
+        // disabled or narrowed to horizontal-only while the key was still held down.
+        let arrow = match input.vk_code {
+            VK_LEFT => Some((0usize, KeyHookEvent::WinArrowLeft, KeyHookEvent::CtrlWinArrowLeft, Some(KeyHookEvent::ShiftWinArrowLeft))),
+            VK_RIGHT => Some((1, KeyHookEvent::WinArrowRight, KeyHookEvent::CtrlWinArrowRight, Some(KeyHookEvent::ShiftWinArrowRight))),
+            VK_UP => Some((2, KeyHookEvent::WinArrowUp, KeyHookEvent::CtrlWinArrowUp, None)),
+            VK_DOWN => Some((3, KeyHookEvent::WinArrowDown, KeyHookEvent::CtrlWinArrowDown, None)),
+            _ => None,
+        };
+        if let Some((idx, focus_ev, move_ev, shift_move_ev)) = arrow {
+            if self.win_arrow_swallowed[idx] {
+                if input.is_up {
+                    self.win_arrow_swallowed[idx] = false;
+                    return KeyDecision::swallow_only();
+                }
+                if input.is_down {
+                    return KeyDecision::swallow_only();
+                }
+            }
+            if self.config.win_arrow_enabled {
+                let horiz_only = self.config.win_arrow_horizontal_only;
+                if !horiz_only || idx <= 1 {
+                    if input.is_down
+                        && win_down
+                        && !alt_down
+                        && !shift_down
+                        && (!horiz_only || !ctrl_down)
+                    {
                         self.win_arrow_swallowed[idx] = true;
                         return KeyDecision {
                             swallow: true,
@@ -625,11 +645,14 @@ impl KeyMachine {
                             event: Some(if ctrl_down { move_ev } else { focus_ev }),
                         };
                     }
-                    return KeyDecision::swallow_only();
-                }
-                if input.is_down && win_down && shift_down && !ctrl_down && !alt_down {
-                    if let Some(ev) = shift_move_ev {
-                        if !self.win_arrow_swallowed[idx] {
+                    if !horiz_only
+                        && input.is_down
+                        && win_down
+                        && shift_down
+                        && !ctrl_down
+                        && !alt_down
+                    {
+                        if let Some(ev) = shift_move_ev {
                             self.win_arrow_swallowed[idx] = true;
                             return KeyDecision {
                                 swallow: true,
@@ -637,16 +660,8 @@ impl KeyMachine {
                                 event: Some(ev),
                             };
                         }
-                        return KeyDecision::swallow_only();
                     }
                 }
-                if input.is_up && self.win_arrow_swallowed[idx] {
-                    self.win_arrow_swallowed[idx] = false;
-                    return KeyDecision::swallow_only();
-                }
-            }
-            if input.is_up && win_key {
-                self.win_arrow_swallowed = [false; 4];
             }
         }
 
@@ -1062,5 +1077,205 @@ mod tests {
         let s_down = km.process_key(down(VK_S), Some(mods(false, false, false, false)));
         assert!(s_down.swallow);
         assert_eq!(s_down.event, Some(KeyHookEvent::WinS));
+    }
+
+    #[test]
+    fn win_arrow_horizontal_only_intercepts_bare_left_right_and_passes_vertical_and_modified() {
+        let mut km = KeyMachine::new(KeyHookConfig {
+            win_arrow_enabled: true,
+            win_arrow_horizontal_only: true,
+            ..Default::default()
+        });
+
+        // Bare Win+Left and Win+Right are intercepted with symmetric release swallowing.
+        for (vk, expected) in [
+            (VK_LEFT, KeyHookEvent::WinArrowLeft),
+            (VK_RIGHT, KeyHookEvent::WinArrowRight),
+        ] {
+            km.process_key(down(VK_LWIN), Some(mods(false, false, false, true)));
+            let d = km.process_key(down(vk), Some(mods(false, false, false, true)));
+            assert!(d.swallow);
+            assert!(d.suppress_modifier_tap);
+            assert_eq!(d.event, Some(expected));
+
+            let u = km.process_key(up(vk), Some(mods(false, false, false, true)));
+            assert!(u.swallow);
+            assert_eq!(u.event, None);
+
+            let rel = km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+            assert_eq!(rel.event, None);
+        }
+
+        // Win+Up / Win+Down pass through.
+        for vk in [VK_UP, VK_DOWN] {
+            km.process_key(down(VK_LWIN), Some(mods(false, false, false, true)));
+            let d = km.process_key(down(vk), Some(mods(false, false, false, true)));
+            assert!(!d.swallow);
+            assert_eq!(d.event, None);
+            km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+        }
+
+        // Ctrl+Win+Arrow and Shift+Win+Arrow pass through.
+        for vk in [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN] {
+            km.process_key(down(VK_LWIN), Some(mods(true, false, false, true)));
+            let c = km.process_key(down(vk), Some(mods(true, false, false, true)));
+            assert!(!c.swallow);
+            assert_eq!(c.event, None);
+            km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+
+            km.process_key(down(VK_LWIN), Some(mods(false, true, false, true)));
+            let s = km.process_key(down(vk), Some(mods(false, true, false, true)));
+            assert!(!s.swallow);
+            assert_eq!(s.event, None);
+            km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+        }
+
+        // With win_arrow_horizontal_only = false, legacy behavior stays intact.
+        km.set_config(KeyHookConfig {
+            win_arrow_enabled: true,
+            win_arrow_horizontal_only: false,
+            ..Default::default()
+        });
+        km.process_key(down(VK_LWIN), Some(mods(false, false, false, true)));
+        let up_ev = km.process_key(down(VK_UP), Some(mods(false, false, false, true)));
+        assert!(up_ev.swallow);
+        assert_eq!(up_ev.event, Some(KeyHookEvent::WinArrowUp));
+    }
+
+    #[test]
+    fn serde_defaults_preserve_start_menu_takeover_when_omitted_and_respect_explicit_false() {
+        let omitted: KeyHookConfig = serde_json::from_value(serde_json::json!({
+            "altTabEnabled": false,
+            "winDEnabled": true
+        }))
+        .expect("deserialize omitted startMenuTakeover");
+        assert!(omitted.start_menu_takeover);
+        assert!(!omitted.win_arrow_horizontal_only);
+
+        let explicit_false: KeyHookConfig = serde_json::from_value(serde_json::json!({
+            "startMenuTakeover": false,
+            "winArrowHorizontalOnly": true
+        }))
+        .expect("deserialize explicit false");
+        assert!(!explicit_false.start_menu_takeover);
+        assert!(explicit_false.win_arrow_horizontal_only);
+
+        // Default::default() keeps panic/initial-safe false value.
+        let def = KeyHookConfig::default();
+        assert!(!def.start_menu_takeover);
+        assert!(!def.win_arrow_horizontal_only);
+    }
+
+    #[test]
+    fn win_arrow_swallow_drains_repeats_and_release_after_disabling_mid_hold_and_self_heals() {
+        let mut km = KeyMachine::new(KeyHookConfig {
+            win_arrow_enabled: true,
+            win_arrow_horizontal_only: true,
+            ..Default::default()
+        });
+
+        km.process_key(down(VK_LWIN), Some(mods(false, false, false, true)));
+        let first = km.process_key(down(VK_RIGHT), Some(mods(false, false, false, true)));
+        assert!(first.swallow);
+        assert_eq!(first.event, Some(KeyHookEvent::WinArrowRight));
+
+        // Disable win_arrow mid-hold while VK_RIGHT is still pressed.
+        km.set_config(KeyHookConfig {
+            win_arrow_enabled: false,
+            win_arrow_horizontal_only: false,
+            ..Default::default()
+        });
+
+        let repeat = km.process_key(down(VK_RIGHT), Some(mods(false, false, false, true)));
+        assert!(repeat.swallow);
+        assert_eq!(repeat.event, None);
+
+        let release = km.process_key(up(VK_RIGHT), Some(mods(false, false, false, true)));
+        assert!(release.swallow);
+        assert_eq!(release.event, None);
+
+        let win_up = km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+        assert_eq!(win_up.event, None);
+        assert!(!km.has_any_swallowed_key());
+
+        // Switching to horizontal-only mid-hold must also drain an in-flight Win+Up.
+        km.set_config(KeyHookConfig {
+            win_arrow_enabled: true,
+            win_arrow_horizontal_only: false,
+            ..Default::default()
+        });
+        km.process_key(down(VK_LWIN), Some(mods(false, false, false, true)));
+        let up_first = km.process_key(down(VK_UP), Some(mods(false, false, false, true)));
+        assert!(up_first.swallow);
+        assert_eq!(up_first.event, Some(KeyHookEvent::WinArrowUp));
+
+        km.set_config(KeyHookConfig {
+            win_arrow_enabled: true,
+            win_arrow_horizontal_only: true,
+            ..Default::default()
+        });
+        let up_repeat = km.process_key(down(VK_UP), Some(mods(false, false, false, true)));
+        assert!(up_repeat.swallow);
+        assert_eq!(up_repeat.event, None);
+        let up_release = km.process_key(up(VK_UP), Some(mods(false, false, false, true)));
+        assert!(up_release.swallow);
+        assert_eq!(up_release.event, None);
+        km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+
+        // Lock-screen / UAC self-heal: dropped releases clear stale win_arrow_swallowed.
+        km.set_config(KeyHookConfig {
+            win_arrow_enabled: true,
+            win_arrow_horizontal_only: true,
+            ..Default::default()
+        });
+        km.process_key(down(VK_LWIN), Some(mods(false, false, false, true)));
+        let held = km.process_key(down(VK_RIGHT), Some(mods(false, false, false, true)));
+        assert!(held.swallow);
+        km.set_config(KeyHookConfig {
+            win_arrow_enabled: false,
+            win_arrow_horizontal_only: false,
+            ..Default::default()
+        });
+        // Both up(VK_LWIN) and up(VK_RIGHT) were lost; plain VK_RIGHT arrives with no Win held.
+        let healed = km.process_key(down(VK_RIGHT), Some(mods(false, false, false, false)));
+        assert!(!healed.swallow);
+        assert_eq!(healed.event, None);
+        assert!(!km.has_any_swallowed_key());
+    }
+
+    #[test]
+    fn deaf_mode_preserves_swallowed_win_down_across_set_config_when_win_tap_disabled() {
+        let mut km = KeyMachine::new(KeyHookConfig {
+            win_tap_enabled: false,
+            win_s_enabled: true,
+            ..Default::default()
+        });
+        km.mark_send_input_blocked();
+
+        let w_down = km.process_key(down(VK_LWIN), Some(mods(false, false, false, false)));
+        assert!(w_down.swallow);
+        assert_eq!(w_down.event, None);
+
+        // Trigger an unrelated setHookProfile while LWin is held with win_tap_enabled = false.
+        km.set_config(KeyHookConfig {
+            win_tap_enabled: false,
+            win_s_enabled: true,
+            win_arrow_enabled: true,
+            win_arrow_horizontal_only: true,
+            ..Default::default()
+        });
+
+        let s_down = km.process_key(down(VK_S), Some(mods(false, false, false, false)));
+        assert!(s_down.swallow);
+        assert_eq!(s_down.event, Some(KeyHookEvent::WinS));
+
+        let s_up = km.process_key(up(VK_S), Some(mods(false, false, false, false)));
+        assert!(s_up.swallow);
+        assert_eq!(s_up.event, None);
+
+        let w_up = km.process_key(up(VK_LWIN), Some(mods(false, false, false, false)));
+        assert!(w_up.swallow);
+        assert_eq!(w_up.event, None);
+        assert!(!km.has_any_swallowed_key());
     }
 }

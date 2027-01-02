@@ -5,7 +5,9 @@ function resolveWindowRole(): WindowRole {
   const loc = (globalThis as { location?: { hash?: string } }).location
   const hash = (loc?.hash || '').replace(/^#\/?/, '').toLowerCase()
   if (hash.startsWith('topbar')) return 'topbar'
+  if (hash.startsWith('overlay-dock')) return 'overlay-dock'
   if (hash.startsWith('overlay')) return 'overlay'
+  if (hash.startsWith('widget-window')) return 'widget-window'
   if (hash.startsWith('agent-settings')) return 'agent-settings'
   if (hash.startsWith('agent-home')) return 'agent-home'
   if (hash.startsWith('explorer')) return 'explorer'

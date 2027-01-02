@@ -252,12 +252,12 @@ describe('Ctrl+Tab recent session switcher', () => {
     expect(unreadHtml).toContain('background:var(--desk-success)')
   })
 
-  it('passes active={!isPeek && !isRouterViewer} to AgentPanel in AgentHomeShell', async () => {
+  it('passes active={!isPeek && !isRetractingOverlay && !isRouterViewer} to AgentPanel in AgentHomeShell', async () => {
     const src = await fsp.readFile(
       path.join(process.cwd(), 'packages/builtin-plugins/src/plugin-agent/AgentHomeShell.tsx'),
       'utf8'
     )
-    expect(src).toContain('active={!isPeek && !isRouterViewer}')
+    expect(src).toContain('active={!isPeek && !isRetractingOverlay && !isRouterViewer}')
   })
 
   it('matches Ctrl+N and Ctrl+Shift+A shortcut guards and wires them in AgentPanel and SessionAgentTabBar', async () => {

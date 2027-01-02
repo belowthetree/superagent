@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import {
   app,
@@ -26,15 +27,22 @@ import {
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_HOST_VERSION,
   DEFAULT_MONITORS_CONFIG,
+  DEFAULT_SMART_OVERLAY_CONFIG,
   HOST_SDK_PROTOCOL_VERSION,
   NOTIFICATION_SLOT_ID,
+  SmartOverlayConfigPatchSchema,
   THEME_PRESETS,
+  buildStableOverlayDockWindows,
   computeDisplayWorkAreaPx,
+  computeOverlayBottomAppBarHeightDip,
   createTranslator,
   detectRuntimeSystemLocale,
+  hasMaximizedWindowOnDisplay,
   isDarkThemePreset,
   isDisplayManaged,
+  isSmartOverlayMode,
   normalizeAppearanceConfig,
+  normalizeSmartOverlayConfig,
   normalizeWindowRules,
   resolveDisplayTopbarMode,
   resolveEffectiveLocale,
@@ -51,11 +59,14 @@ import {
   type MonitorsConfig,
   type NativeBackendMode,
   type NativeCoreTransport,
+  type OverlayDockWindowItem,
   type OverlayViewContext,
   type PluginRect,
   type RecoverySnapshot,
   type SecondaryTopbarMode,
   type SimpleRect,
+  type SmartOverlayConfig,
+  type SmartOverlayConfigPatch,
   type SupportedLocale,
   type SystemTrayItem,
   type TaskbarMode,
@@ -86,15 +97,26 @@ import {
 } from './services/native-core-transport'
 import { InspectHostService } from './services/inspect-host'
 import { EdgeDockManagerService } from './services/edge-dock-manager'
+import { WidgetWindowManagerService } from './services/widget-window-manager'
 import { NotificationCenterService } from './services/notification-center'
 import { NativeSystemServices } from './services/native-system-services'
 import { ParkedWindowManager } from './services/parked-window-manager'
 import { DockActivityTracker, type DockActivityReason } from './services/dock-activity-tracker'
 import { ChatToggleController } from './services/chat-toggle-controller'
 import { OverlayFocusController } from './services/overlay-focus-controller'
+import {
+  OverlayDrawerController,
+  buildSmartOverlayHookProfile,
+} from './services/overlay-drawer-controller'
+import { OverlayDockManager } from './services/overlay-dock-manager'
+import {
+  SmartOverlayModeCoordinator,
+  buildSmartOverlayTrayMenuSpec,
+  shouldKeepOverlayInteractiveOnViewClose,
+} from './services/smart-overlay-coordinator'
 import { TopbarFullscreenController } from './services/topbar-fullscreen-controller'
 import { ExternalEdgeDrawerController } from './services/external-edge-drawer-controller'
-import { computeTrayPopupDimensions } from './services/os-bridge-helpers'
+import { computeTrayPopupDimensions, resolveDetachedWorkingDir } from './services/os-bridge-helpers'
 import { WM_USER_APPBAR, WM_WINDOWPOSCHANGING } from './services/win32-constants'
 import { DisplayRegistry, type ElectronDisplayInput } from './services/display-registry'
 import type { ParkedPreviousFocus } from './services/window-layout-manager'
@@ -158,6 +180,25 @@ function resolveUserdataDir(): string {
   return path.join(app.getPath('userData'), 'userdata')
 }
 
+function detachProcessCwdFromInstallDir(): void {
+  if (!app.isPackaged && !repoRoot.toLowerCase().endsWith('.asar')) return
+  try {
+    const nextCwd = resolveDetachedWorkingDir({
+      currentCwd: process.cwd(),
+      installDir: path.dirname(process.execPath),
+      homeDir: os.homedir(),
+      userdataDir: resolveUserdataDir(),
+      tempDir: os.tmpdir(),
+    })
+    if (nextCwd) {
+      process.chdir(nextCwd)
+    }
+  } catch {
+    // 切离安装目录失败时保持原有工作目录，不得阻断启动
+  }
+}
+detachProcessCwdFromInstallDir()
+
 const TOPBAR_HEIGHT = 40
 /**
  * “浮层开始关闭”到隐藏浮层窗口之间的宽限期，以便渲染进程完成退出动画。
@@ -212,7 +253,8 @@ let currentWindowRules: WindowRule[] = normalizeWindowRules()
 let notificationEdgeDockPrewarmTimer: NodeJS.Timeout | null = null
 
 const externalEdgeDrawerController = new ExternalEdgeDrawerController({
-  isEnabled: () => !isSmokeTest && !isLivenessTest && !panicActive && process.platform === 'win32',
+  isEnabled: () =>
+    !smartOverlayModeActive && !isSmokeTest && !isLivenessTest && !panicActive && process.platform === 'win32',
   getDisplays: () =>
     displayRegistry.list().map((d) => {
       const topbarMode = isShellPluginEnabled('plugin-statusbar')
@@ -290,7 +332,7 @@ const externalEdgeDrawerController = new ExternalEdgeDrawerController({
 })
 
 const topbarFullscreenController = new TopbarFullscreenController({
-  isEnabled: () => !isSmokeTest && !panicActive && process.platform === 'win32',
+  isEnabled: () => !smartOverlayModeActive && !isSmokeTest && !panicActive && process.platform === 'win32',
   isStatusbarEnabled: () => isShellPluginEnabled('plugin-statusbar'),
   listBundles: () =>
     Array.from(shellBundles.values(), (bundle) => ({
@@ -386,9 +428,18 @@ let activeOverlayContext: OverlayViewContext | null = null
 let desktopLayerMode: DesktopLayerMode = 'bottom-lock'
 let taskbarMode: TaskbarMode = 'immersive'
 let shellTaskbarTakeoverApplied = false
+let altTabTakeoverEnabled = true
 let winDTakeover = true
 let trayBackendMode: 'proxy' | 'uia-legacy' = 'proxy'
 let osdTakeoverEnabled = false
+let smartOverlayModeActive = false
+let smartOverlayConfig: SmartOverlayConfig = structuredClone(DEFAULT_SMART_OVERLAY_CONFIG)
+let overlayPromptActive = false
+let overlayDockWindowOrder: string[] = []
+let overlayDockLastActiveHwnd: string | null = null
+let overlayDockWindowsTimer: NodeJS.Timeout | null = null
+let overlayDockIconHydrating = false
+let altEHotkeyDisposer: (() => void) | null = null
 let shutdownCleaned = false
 let shutdownCompleted = false
 let isQuitting = false
@@ -465,6 +516,9 @@ const dockActivityTracker = new DockActivityTracker({
   listDisplayIds: () => displayRegistry.listIds(),
   getPrimaryDisplayId: () => getPrimaryDisplayId(),
   onActiveDisplayChanged: (displayId, reason) => {
+    if (smartOverlayModeActive) {
+      overlayDockManager.setActiveDisplay(displayId)
+    }
     hostCtx?.get('gateway')?.broadcast('shell:active-dock-display', { displayId, reason })
   },
   idleBackoffMs: 250,
@@ -687,6 +741,19 @@ function syncShellPluginFlags(): void {
         externalEdgeDrawerController.sync()
       }
 
+      const nextSmartOverlay = normalizeSmartOverlayConfig(
+        merged.smartOverlay,
+        merged.deck?.pagerSide
+      )
+      if (JSON.stringify(nextSmartOverlay) !== JSON.stringify(smartOverlayConfig)) {
+        smartOverlayConfig = nextSmartOverlay
+        if (smartOverlayModeActive) {
+          overlayDrawerController.setConfig(smartOverlayConfig)
+          overlayDockManager.setConfig(smartOverlayConfig)
+          void ctx.get('widgetWindows')?.setConfig(smartOverlayConfig)
+        }
+      }
+
       const nextTrayBackend = merged.trayBackend ?? 'proxy'
       if (nextTrayBackend !== trayBackendMode) {
         trayBackendMode = nextTrayBackend
@@ -695,11 +762,13 @@ function syncShellPluginFlags(): void {
       const nextOsdTakeover = Boolean(merged.osdTakeover)
       if (nextOsdTakeover !== osdTakeoverEnabled) {
         osdTakeoverEnabled = nextOsdTakeover
-        ctx.get('osBridge')?.setOsdTakeoverEnabled(osdTakeoverEnabled)
+        if (!smartOverlayModeActive) {
+          ctx.get('osBridge')?.setOsdTakeoverEnabled(osdTakeoverEnabled)
+        }
       }
 
       const nextStatusbarEnabled = isShellPluginEnabled('plugin-statusbar')
-      if (prevStatusbarEnabled !== nextStatusbarEnabled) {
+      if (!smartOverlayModeActive && prevStatusbarEnabled !== nextStatusbarEnabled) {
         if (!nextStatusbarEnabled) {
           for (const [displayId, bundle] of shellBundles) {
             bundle.topbarSuppressedByFullscreen = false
@@ -743,7 +812,9 @@ function loadWindowUrl(
     | 'explorer'
     | 'edge-dock'
     | 'parked-window'
-    | 'tray-popup',
+    | 'tray-popup'
+    | 'overlay-dock'
+    | 'widget-window',
   params?: Record<string, string>
 ): void {
   const search = params && Object.keys(params).length > 0 ? `?${new URLSearchParams(params).toString()}` : ''
@@ -780,9 +851,18 @@ function resolveShellWindowRoleByWebContentsId(webContentsId: number): WindowRol
   if (trayPopupWindow && !trayPopupWindow.isDestroyed() && trayPopupWindow.webContents.id === webContentsId) {
     return 'tray-popup'
   }
+  const overlayDockWin = overlayDockManager.getWindow() as BrowserWindow | null
+  if (overlayDockWin && !overlayDockWin.isDestroyed() && overlayDockWin.webContents.id === webContentsId) {
+    return 'overlay-dock'
+  }
   for (const dockWin of hostCtx?.get('edgeDock')?.getWindows() ?? []) {
     if (!dockWin.isDestroyed() && dockWin.webContents.id === webContentsId) {
       return 'edge-dock'
+    }
+  }
+  for (const widgetWin of hostCtx?.get('widgetWindows')?.getWindows() ?? []) {
+    if (!widgetWin.isDestroyed() && widgetWin.webContents.id === webContentsId) {
+      return 'widget-window'
     }
   }
   for (const parkedWin of parkedWindowManager.getWindows()) {
@@ -819,8 +899,13 @@ function getAllWindows(): BrowserWindow[] {
   if (explorerWindow && !explorerWindow.isDestroyed()) out.push(explorerWindow)
   if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) out.push(agentSettingsWindow)
   if (trayPopupWindow && !trayPopupWindow.isDestroyed()) out.push(trayPopupWindow)
+  const overlayDockWin = overlayDockManager.getWindow() as BrowserWindow | null
+  if (overlayDockWin && !overlayDockWin.isDestroyed()) out.push(overlayDockWin)
   for (const dockWin of hostCtx?.get('edgeDock')?.getWindows() ?? []) {
     if (!dockWin.isDestroyed()) out.push(dockWin)
+  }
+  for (const widgetWin of hostCtx?.get('widgetWindows')?.getWindows() ?? []) {
+    if (!widgetWin.isDestroyed()) out.push(widgetWin)
   }
   for (const parkedWin of parkedWindowManager.getWindows()) {
     if (!parkedWin.isDestroyed()) out.push(parkedWin)
@@ -1440,8 +1525,14 @@ function setOverlayPanelRect(
       : activeOverlayDisplayId ?? getPrimaryDisplayId()
   const bundle = shellBundles.get(id)
   const win = bundle?.overlayWindow
-  // 仅当交互视图持有窗口时才生效：延迟到达的上报不得收缩被动浮层。
-  if (!bundle || !win || win.isDestroyed() || !bundle.overlayInteractive || !activeOverlayView) {
+  // 仅当交互视图或系统弹窗持有窗口时才生效：延迟到达的上报不得收缩被动浮层。
+  if (
+    !bundle ||
+    !win ||
+    win.isDestroyed() ||
+    !bundle.overlayInteractive ||
+    (!activeOverlayView && !overlayPromptActive)
+  ) {
     return null
   }
   if (!(rect.w > 0) || !(rect.h > 0)) return null
@@ -1467,11 +1558,14 @@ function scheduleBundleOverlayHide(bundle: DisplayShellBundle): void {
       bundle.overlayHideTimer = null
       return
     }
-    // 动画播放期间窗口已被复用（新视图 / 被动吸附或焦点边框浮层）。
+    // 动画播放期间窗口已被复用（新视图 / 被动吸附或焦点边框浮层 / 智能叠加系统弹窗）。
     if (
       bundle.overlayInteractive ||
       bundle.passiveOverlayVisible ||
       (activeOverlayView && activeOverlayDisplayId === bundle.displayId) ||
+      (smartOverlayModeActive &&
+        overlayPromptActive &&
+        bundle.displayId === getPrimaryDisplayId()) ||
       panicActive
     ) {
       bundle.overlayHideTimer = null
@@ -1575,6 +1669,7 @@ function setOverlayInteractive(
  * 浮层窗口本身以及所有顶栏（其按钮负责开关切换）。
  */
 function armOverlayClickCatcher(displayId: string): void {
+  if (!activeOverlayView) return
   const osb = hostCtx?.get('osBridge')
   const win = shellBundles.get(displayId)?.overlayWindow
   const overlayHwnd = osb && win && !win.isDestroyed() ? osb.getWindowHandleString(win) : null
@@ -1588,7 +1683,18 @@ function armOverlayClickCatcher(displayId: string): void {
   osb.setOverlayClickCatcher(overlayHwnd, keepHwnds)
 }
 
+function getRealWorkAreaDip(displayId: string): SimpleRect {
+  const display = getDisplayOrFallback(displayId)
+  return {
+    x: Math.round(display.workAreaDip.x),
+    y: Math.round(display.workAreaDip.y),
+    w: Math.max(320, Math.round(display.workAreaDip.w)),
+    h: Math.max(240, Math.round(display.workAreaDip.h)),
+  }
+}
+
 function getWorkAreaDip(displayId: string): SimpleRect {
+  if (smartOverlayModeActive) return getRealWorkAreaDip(displayId)
   const display = getDisplayOrFallback(displayId)
   const topbarMode = resolveDisplayTopbarMode(display, monitorsConfig)
   const topPx = topbarMode === 'none' ? 0 : TOPBAR_HEIGHT
@@ -1686,7 +1792,14 @@ function destroyAgentHomeWindow(bundle: DisplayShellBundle): void {
 function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
   const bundle = shellBundles.get(displayId)
   if (!bundle) return null
-  if (displayId !== getPrimaryDisplayId()) {
+  if (smartOverlayModeActive) {
+    // 智能叠加模式下允许受管副屏承接抽屉；切换目标屏时销毁其他屏残留窗口与拉手条。
+    for (const [id, otherBundle] of shellBundles) {
+      if (id !== displayId && otherBundle.agentHomeWindow) {
+        destroyAgentHomeWindow(otherBundle)
+      }
+    }
+  } else if (displayId !== getPrimaryDisplayId()) {
     if (bundle.agentHomeWindow) destroyAgentHomeWindow(bundle)
     return null
   }
@@ -1718,7 +1831,7 @@ function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
-      backgroundThrottling: !isSmokeTest,
+      backgroundThrottling: smartOverlayModeActive ? false : !isSmokeTest,
     },
   })
   win.setMenu(null)
@@ -1733,21 +1846,38 @@ function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
     if (bundle.agentHomeWindow === win) {
       bundle.agentHomeWindow = null
       bundle.agentHomeBoundsMode = 'hidden'
+      overlayDrawerController.setDrawerFocused(false)
+    }
+  })
+
+  win.on('focus', () => {
+    if (smartOverlayModeActive) {
+      overlayDrawerController.setDrawerFocused(true)
+    }
+  })
+
+  win.on('blur', () => {
+    if (smartOverlayModeActive) {
+      overlayDrawerController.setDrawerFocused(false)
     }
   })
 
   win.webContents.once('did-finish-load', () => {
     if (win.isDestroyed() || bundle.agentHomeWindow !== win) return
-    const wm = hostCtx?.get('wm')
-    if (wm) {
-      const ds = wm.getDeckState(displayId)
-      const curWa = getWorkAreaDip(displayId)
-      const peekRect = getPeekRectDip(curWa, ds.peekWidthDip, ds.pagerSide)
-      sendToWindow(win, 'wm:deck-state', {
-        ...ds,
-        workAreaDip: curWa,
-        windowOriginX: bundle.agentHomeBoundsMode === 'peek' ? peekRect.x - curWa.x : 0,
-      })
+    if (smartOverlayModeActive) {
+      sendToWindow(win, 'overlayDrawer:state', overlayDrawerController.getState())
+    } else {
+      const wm = hostCtx?.get('wm')
+      if (wm) {
+        const ds = wm.getDeckState(displayId)
+        const curWa = getWorkAreaDip(displayId)
+        const peekRect = getPeekRectDip(curWa, ds.peekWidthDip, ds.pagerSide)
+        sendToWindow(win, 'wm:deck-state', {
+          ...ds,
+          workAreaDip: curWa,
+          windowOriginX: bundle.agentHomeBoundsMode === 'peek' ? peekRect.x - curWa.x : 0,
+        })
+      }
     }
     if (bundle.pendingAgentHomeContext) {
       const ctxPayload = bundle.pendingAgentHomeContext
@@ -1763,12 +1893,34 @@ function ensureAgentHomeWindow(displayId: string): BrowserWindow | null {
 function focusAgentHome(displayId?: string): void {
   if (isSmokeTest || isLivenessTest || panicActive || isExplorerDeckOpen()) return
   const primaryId = getPrimaryDisplayId()
-  if (displayId && displayId !== primaryId) return
-  const id = primaryId
+  if (!smartOverlayModeActive && displayId && displayId !== primaryId) return
+  const id = smartOverlayModeActive
+    ? displayId && shellBundles.has(displayId)
+      ? displayId
+      : overlayDrawerController.getState().displayId
+    : primaryId
   const bundle = shellBundles.get(id)
   if (!bundle) return
   const win = ensureAgentHomeWindow(id)
   if (!win || win.isDestroyed()) return
+  if (smartOverlayModeActive) {
+    if (overlayDrawerController.hasPendingOpen()) return
+    if (overlayDrawerController.getState().phase === 'retracted') {
+      overlayDrawerController.setPhase('home', { focus: true })
+      return
+    }
+    win.show()
+    win.moveTop()
+    const osb = hostCtx?.get('osBridge')
+    osb?.raiseWindowNonTopmost(win)
+    win.focus()
+    if (process.platform === 'win32' && osb) {
+      const hwnd = osb.getWindowHandleString(win)
+      if (hwnd) osb.focusWindow(hwnd)
+    }
+    if (!win.webContents.isDestroyed()) win.webContents.focus()
+    return
+  }
   const waDip = getWorkAreaDip(id)
   if (bundle.agentHomeSlideTimer) {
     clearTimeout(bundle.agentHomeSlideTimer)
@@ -1935,6 +2087,12 @@ const overlayFocusController = new OverlayFocusController({
             : null
         })())
 
+    const drawerActive = overlayDrawerController.isActive()
+    const drawerState = drawerActive ? overlayDrawerController.getState() : null
+    const drawerDisplayId = drawerState?.displayId ?? primaryId
+    const homeBundle = smartOverlayModeActive
+      ? (shellBundles.get(drawerDisplayId) ?? primaryBundle)
+      : primaryBundle
     return {
       primaryDisplayId: primaryId,
       targetDisplayId: targetId,
@@ -1950,11 +2108,14 @@ const overlayFocusController = new OverlayFocusController({
       primaryDeckActive,
       primaryDeckPhase: primaryDeckActive ? (primaryDeckState?.phase ?? null) : null,
       primaryAgentHomeFull: Boolean(
-        primaryBundle?.agentHomeWindow &&
-          !primaryBundle.agentHomeWindow.isDestroyed() &&
-          primaryBundle.agentHomeWindow.isVisible() &&
-          primaryBundle.agentHomeBoundsMode === 'full'
+        homeBundle?.agentHomeWindow &&
+          !homeBundle.agentHomeWindow.isDestroyed() &&
+          homeBundle.agentHomeWindow.isVisible() &&
+          homeBundle.agentHomeBoundsMode === 'full'
       ),
+      smartOverlayActive: smartOverlayModeActive,
+      overlayDrawerPhase: drawerState?.phase ?? null,
+      overlayDrawerDisplayId: drawerActive ? drawerDisplayId : null,
       targetDeckActive,
       targetDeckPhase: targetDeckActive ? (targetDeckState?.phase ?? null) : null,
       targetDeckActiveHwnd: targetDeckActive ? (targetDeckState?.activeHwnd ?? null) : null,
@@ -1970,12 +2131,17 @@ const overlayFocusController = new OverlayFocusController({
     const osb = hostCtx?.get('osBridge')
     const ds = wm?.getDeckState(id)
     const deckActive = Boolean(ds?.active)
+    const drawerActive = overlayDrawerController.isActive()
+    const drawerState = drawerActive ? overlayDrawerController.getState() : null
     return {
       displayId: id,
       deckActive,
       deckHasHome: Boolean(ds?.hasHome && id === primaryId),
       deckPhase: deckActive ? (ds?.phase ?? null) : null,
       deckActiveHwnd: deckActive ? (ds?.activeHwnd ?? null) : null,
+      smartOverlayActive: smartOverlayModeActive,
+      overlayDrawerPhase: drawerState?.phase ?? null,
+      overlayDrawerDisplayId: drawerActive ? drawerState!.displayId : null,
       isShowDesktopActive: Boolean(osb?.getShowDesktopState().active),
       wmFocusedHwnd: wm?.getState().focusedHwnd ?? null,
       mruExternalHwnd: osb?.getMostRecentAliveExternalHwnd() ?? null,
@@ -2040,9 +2206,14 @@ const overlayFocusController = new OverlayFocusController({
   focusAgentHome: (displayId) => {
     if (isSmokeTest || isLivenessTest || panicActive || isExplorerDeckOpen()) return false
     const primaryId = getPrimaryDisplayId()
-    if (displayId && displayId !== primaryId) return false
-    focusAgentHome(primaryId)
-    const homeWin = shellBundles.get(primaryId)?.agentHomeWindow
+    if (!smartOverlayModeActive && displayId && displayId !== primaryId) return false
+    const id = smartOverlayModeActive
+      ? displayId && shellBundles.has(displayId)
+        ? displayId
+        : overlayDrawerController.getState().displayId
+      : primaryId
+    focusAgentHome(id)
+    const homeWin = shellBundles.get(id)?.agentHomeWindow
     return Boolean(homeWin && !homeWin.isDestroyed())
   },
   focusDesktopWindow: (displayId, tier2PluginId) =>
@@ -2075,6 +2246,555 @@ function isAgentHomeWindowFocused(primaryId: string): boolean {
       : null
   return fgHwnd === homeHwnd || (topbarHwnd !== null && fgHwnd === topbarHwnd)
 }
+
+function createOverlayDockBrowserWindow(
+  boundsDip: SimpleRect,
+  displayId: string
+): BrowserWindow {
+  const win = new BrowserWindow({
+    x: boundsDip.x,
+    y: boundsDip.y,
+    width: Math.max(1, boundsDip.w),
+    height: Math.max(1, boundsDip.h),
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    autoHideMenuBar: true,
+    skipTaskbar: true,
+    resizable: false,
+    movable: false,
+    focusable: true,
+    show: false,
+    hasShadow: false,
+    title: 'superagent OverlayDock',
+    webPreferences: {
+      preload: shellPreloadPath,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  })
+  win.setMenu(null)
+  win.setMenuBarVisibility(false)
+  win.setAlwaysOnTop(true, 'pop-up-menu')
+  attachExternalLinkHandlers(win)
+  win.webContents.once('did-finish-load', () => {
+    if (!win.isDestroyed()) {
+      sendToWindow(win, 'overlayDock:state', overlayDockManager.getState())
+      sendToWindow(win, 'overlayDock:windows', buildOverlayDockWindowsSnapshot())
+    }
+  })
+  loadWindowUrl(win, 'overlay-dock', { displayId })
+  return win
+}
+
+const overlayDrawerController = new OverlayDrawerController({
+  getWorkAreaDip: (displayId) => getRealWorkAreaDip(displayId),
+  getPreferredDisplayId: (target) => {
+    const primaryId = getPrimaryDisplayId()
+    if (target === 'primary') return primaryId
+    const candidate = dockActivityTracker.getActiveDisplayId() ?? resolveActiveOverlayDisplayId()
+    return candidate && shellBundles.has(candidate) ? candidate : primaryId
+  },
+  isNativeDialogOpen: () => nativeDialogOpenCount > 0 || overlayPromptActive,
+  openPrepareTimeoutMs: 80,
+  canPrepareOpen: (displayId) => {
+    if (isSmokeTest || isLivenessTest || panicActive) return false
+    const win = shellBundles.get(displayId)?.agentHomeWindow
+    return Boolean(
+      win &&
+        !win.isDestroyed() &&
+        win.isVisible() &&
+        !win.webContents.isDestroyed() &&
+        !win.webContents.isLoading()
+    )
+  },
+  ensureWindow: (displayId) => ensureAgentHomeWindow(displayId),
+  applyBounds: (rect) => {
+    const id = overlayDrawerController.getState().displayId
+    const bundle = shellBundles.get(id) ?? getPrimaryBundle()
+    const win = bundle?.agentHomeWindow
+    if (!win || win.isDestroyed()) return
+    setWindowBoundsDipSafe(win, rect)
+    if (bundle) {
+      const bm = overlayDrawerController.getBoundsMode()
+      bundle.agentHomeBoundsMode = bm === 'full' ? 'full' : bm === 'hidden' ? 'hidden' : 'peek'
+      bundle.agentHomeWaDip = getRealWorkAreaDip(bundle.displayId)
+    }
+  },
+  showWindow: ({ focus }) => {
+    if (isSmokeTest || isLivenessTest || panicActive) return
+    const id = overlayDrawerController.getState().displayId
+    const bundle = shellBundles.get(id) ?? getPrimaryBundle()
+    const win = bundle?.agentHomeWindow
+    if (!win || win.isDestroyed()) return
+    const osb = hostCtx?.get('osBridge')
+    if (focus) {
+      win.show()
+      win.moveTop()
+      osb?.raiseWindowNonTopmost(win)
+      win.focus()
+      if (process.platform === 'win32' && osb) {
+        const hwnd = osb.getWindowHandleString(win)
+        if (hwnd) osb.focusWindow(hwnd)
+      }
+      if (!win.webContents.isDestroyed()) win.webContents.focus()
+    } else {
+      win.showInactive()
+    }
+  },
+  hideWindow: () => {
+    for (const bundle of shellBundles.values()) {
+      if (bundle.agentHomeWindow && !bundle.agentHomeWindow.isDestroyed()) {
+        bundle.agentHomeWindow.hide()
+        bundle.agentHomeBoundsMode = 'hidden'
+      }
+    }
+  },
+  applyWinArrowHook: (enabled, horizontalOnly) => {
+    hostCtx?.get('osBridge')?.setHookProfile({
+      winArrowEnabled: enabled,
+      winArrowHorizontalOnly: horizontalOnly,
+      winEEnabled: isShellPluginEnabled('plugin-file-explorer'),
+    })
+  },
+  emitState: (state) => {
+    hostCtx?.get('gateway')?.broadcast('overlayDrawer:state', state)
+    if (smartOverlayModeActive) {
+      overlayDockManager.syncMaximizedSuppression()
+    }
+  },
+  deliverContext: (displayId, ctxPayload) => {
+    const bundle = shellBundles.get(displayId) ?? getPrimaryBundle()
+    const win = bundle?.agentHomeWindow
+    if (!bundle) return
+    if (win && !win.isDestroyed() && !win.webContents.isLoading()) {
+      sendToWindow(win, 'agent-home:context', { displayId: bundle.displayId, context: ctxPayload })
+    } else {
+      bundle.pendingAgentHomeContext = ctxPayload
+    }
+  },
+  onBeforeOpen: () => {
+    overlayDockManager.setPluginsPopoverOpen(false)
+    overlayDockManager.syncMaximizedSuppression()
+    overlayDockManager.dismissMaximizedReveal()
+    hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: true })
+    if (chatToggleController.getReturnTarget() === null) {
+      chatToggleController.captureSmartOverlayReturnTarget()
+    }
+  },
+  onAfterRetract: ({ restoreFocus }) => {
+    if (!restoreFocus) return
+    const target = chatToggleController.getReturnTarget()
+    chatToggleController.clearReturnTarget()
+    const osb = hostCtx?.get('osBridge')
+    if (
+      target?.kind === 'agent-settings' &&
+      agentSettingsWindow &&
+      !agentSettingsWindow.isDestroyed() &&
+      !agentSettingsWindow.isMinimized()
+    ) {
+      osb?.raiseWindowNonTopmost(agentSettingsWindow)
+      agentSettingsWindow.show()
+      agentSettingsWindow.focus()
+      if (process.platform === 'win32' && osb) {
+        const hwnd = osb.getWindowHandleString(agentSettingsWindow)
+        if (hwnd) osb.focusWindow(hwnd)
+      }
+      if (!agentSettingsWindow.webContents.isDestroyed()) agentSettingsWindow.webContents.focus()
+      return
+    }
+    if (target?.kind === 'window' && osb?.isExternalWindowAlive(target.hwnd)) {
+      osb.focusWindow(target.hwnd)
+      return
+    }
+    const fallbackHwnd = osb?.getMostRecentAliveExternalHwnd()
+    if (fallbackHwnd) {
+      osb?.focusWindow(fallbackHwnd)
+    }
+  },
+  getFallbackDeckPagerSide: () => hostCtx?.get('wm')?.getDeckState(getPrimaryDisplayId())?.pagerSide ?? 'right',
+})
+
+const overlayDockManager = new OverlayDockManager({
+  createWindow: (boundsDip, displayId) => {
+    if (isSmokeTest || isLivenessTest || panicActive) return null
+    return createOverlayDockBrowserWindow(boundsDip, displayId)
+  },
+  getWorkAreaDip: (displayId) => getRealWorkAreaDip(displayId),
+  getDisplayBoundsDip: (displayId) => getDisplayOrFallback(displayId).boundsDip,
+  shouldAnchorToScreenBottom: () => taskbarMode !== 'native',
+  onBottomAppBarPolicyChanged: () => {
+    syncSmartOverlayBottomAppBars()
+  },
+  getDisplayBoundsPx: (displayId) => getDisplayOrFallback(displayId).boundsPx,
+  getPrimaryDisplayId: () => getPrimaryDisplayId(),
+  getActiveDisplayId: () => dockActivityTracker.getActiveDisplayId(),
+  getCursorPoint: () => {
+    try {
+      const pt = screen.getCursorScreenPoint()
+      return { x: pt.x, y: pt.y }
+    } catch {
+      return null
+    }
+  },
+  isDisplayCoveredByFullscreen: (boundsPx) =>
+    Boolean(hostCtx?.get('osBridge')?.isDisplayCoveredByFullscreenWindow(boundsPx)),
+  isDisplayCoveredByMaximized: (displayId) => {
+    const osb = hostCtx?.get('osBridge')
+    if (!osb) return false
+    const disp = getDisplayOrFallback(displayId)
+    return hasMaximizedWindowOnDisplay(osb.listOpenWindowsFast(), displayId, disp.boundsPx)
+  },
+  isOverlayDrawerOpenOnDisplay: (displayId) => {
+    if (!smartOverlayModeActive || !overlayDrawerController.isActive()) return false
+    const st = overlayDrawerController.getState()
+    return (
+      st.displayId === displayId &&
+      (st.phase !== 'retracted' || st.animating || Boolean(st.preparingOpenSeq))
+    )
+  },
+  getExcludeBottomRightCornerDip: (displayId) => {
+    if (taskbarMode !== 'immersive' || displayId !== getPrimaryDisplayId()) return 0
+    const disp = getDisplayOrFallback(displayId)
+    const sf = disp.scaleFactor || 1
+    const cornerPx = Math.max(240, Math.min(480, Math.round(disp.boundsPx.w / 5)))
+    return Math.round(cornerPx / sf)
+  },
+  setWindowNoActivate: (win, noActivate) => {
+    hostCtx?.get('osBridge')?.setWindowNoActivate(win as BrowserWindow, noActivate)
+  },
+  setOverlayClickCatcher: (hwnd, keepHwnds) => {
+    hostCtx?.get('osBridge')?.setOverlayClickCatcher(hwnd, keepHwnds ?? [])
+  },
+  getWindowHandleString: (win) =>
+    hostCtx?.get('osBridge')?.getWindowHandleString(win as BrowserWindow) ?? null,
+  hasActiveModalOverlay: () => Boolean(activeOverlayView || overlayPromptActive),
+  isTrayPopupOpen: () => trayPopupOpen,
+  openEdgeDock: (pluginId) => Boolean(hostCtx?.get('edgeDock')?.open(pluginId, { focus: true })),
+  emitState: (state) => {
+    hostCtx?.get('gateway')?.broadcast('overlayDock:state', state)
+  },
+})
+
+function syncSmartOverlayBottomAppBars(): void {
+  if (!smartOverlayModeActive || isSmokeTest || panicActive) return
+  const osb = hostCtx?.get('osBridge')
+  if (!osb) return
+  const wantBottomAppBar =
+    taskbarMode !== 'native' &&
+    smartOverlayConfig.dock.position === 'bottom-center' &&
+    smartOverlayConfig.dock.autoHide === 'always-visible' &&
+    !smartOverlayConfig.dock.hideOnMaximized
+  if (!wantBottomAppBar) {
+    osb.unregisterAllTopAppBars()
+    return
+  }
+  const heightDip = computeOverlayBottomAppBarHeightDip(smartOverlayConfig.dock.size)
+  for (const display of displayRegistry.list()) {
+    if (!isDisplayManaged(display, monitorsConfig)) continue
+    osb.registerBottomAppBar(display.boundsDip, display.scaleFactor || 1, heightDip, {
+      displayId: display.id,
+      boundsPx: display.boundsPx,
+    })
+  }
+}
+
+function buildOverlayDockWindowsSnapshot(): OverlayDockWindowItem[] {
+  const osb = hostCtx?.get('osBridge')
+  if (!osb) return []
+  const raw = osb.listOpenWindowsFast()
+  const fgHwnd = osb.getForegroundHwnd()
+  const isShellForeground =
+    trayPopupOpen ||
+    Boolean(fgHwnd && resolveShellDisplayIdByHwnd(fgHwnd) !== null) ||
+    Boolean(BrowserWindow.getFocusedWindow())
+  const res = buildStableOverlayDockWindows(raw, overlayDockWindowOrder, {
+    foregroundHwnd: fgHwnd,
+    fallbackActiveHwnd: overlayDockLastActiveHwnd ?? osb.getMostRecentAliveExternalHwnd(),
+    preserveActiveWhenForegroundMissing: isShellForeground,
+  })
+  overlayDockWindowOrder = res.nextOrder
+  overlayDockLastActiveHwnd = res.activeHwnd
+  return res.items
+}
+
+function hydrateOverlayDockWindowIcons(): void {
+  if (overlayDockIconHydrating || !smartOverlayModeActive) return
+  const osb = hostCtx?.get('osBridge')
+  if (!osb) return
+  const raw = osb.listOpenWindowsFast()
+  if (!raw.some((w) => !w.isSuperagent && w.exePath && !w.iconDataUrl)) return
+  overlayDockIconHydrating = true
+  void osb
+    .hydrateWindowIcons(raw)
+    .then((updated) => {
+      if (updated && smartOverlayModeActive) {
+        hostCtx?.get('gateway')?.broadcast('overlayDock:windows', buildOverlayDockWindowsSnapshot())
+      }
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      overlayDockIconHydrating = false
+    })
+}
+
+function scheduleOverlayDockWindowsBroadcast(): void {
+  if (!smartOverlayModeActive) return
+  if (overlayDockWindowsTimer) return
+  overlayDockWindowsTimer = setTimeout(() => {
+    overlayDockWindowsTimer = null
+    if (!smartOverlayModeActive) return
+    const items = buildOverlayDockWindowsSnapshot()
+    hostCtx?.get('gateway')?.broadcast('overlayDock:windows', items)
+    hydrateOverlayDockWindowIcons()
+  }, 40)
+  overlayDockWindowsTimer.unref?.()
+}
+
+function syncOverlayDockCounts(): void {
+  const plugins = hostCtx?.get('sandboxHost')?.listPlugins() ?? []
+  const edgeDockCount = plugins.filter((p) => p.enabled && p.manifest.mountMode === 'edge-dock').length
+  const widgetCount = plugins.filter((p) => p.enabled && p.manifest.mountMode !== 'edge-dock').length
+  const openWidgetCount =
+    hostCtx?.get('widgetWindows')?.list().filter((w) => w.visible).length ?? 0
+  const notifState = hostCtx?.get('notifications')?.getState()
+  overlayDockManager.setCounts({
+    edgeDockCount,
+    widgetCount,
+    openWidgetCount,
+    notificationUnreadCount: notifState?.unreadCount ?? 0,
+    notificationPersistentCount: notifState?.persistentCount ?? 0,
+  })
+}
+
+function unregisterAltEHotkey(): void {
+  if (altEHotkeyDisposer) {
+    try {
+      altEHotkeyDisposer()
+    } catch {
+      // ignore
+    }
+    altEHotkeyDisposer = null
+  }
+}
+
+function registerAltEHotkey(): void {
+  if (altEHotkeyDisposer || !hostCtx || smartOverlayModeActive) return
+  altEHotkeyDisposer = hostCtx.get('osBridge')?.registerHotkey('Alt+E', () => {
+    broadcastToggleEditMode()
+  }) ?? null
+}
+
+const smartOverlayCoordinator = new SmartOverlayModeCoordinator({
+  getSmartOverlayConfig: () => smartOverlayConfig,
+  getRestoredShellConfig: async () => {
+    const merged = await hostCtx?.get('configPatch')?.getMerged()
+    return {
+      taskbarMode: merged?.taskbarMode ?? taskbarMode,
+      trayBackend: merged?.trayBackend ?? trayBackendMode,
+      osdTakeover: Boolean(merged?.osdTakeover ?? osdTakeoverEnabled),
+    }
+  },
+  setSmartOverlayModeFlag: (active) => {
+    smartOverlayModeActive = active
+  },
+  closeTransientSurfaces: () => {
+    overlayFocusController.clearReturnTarget()
+    chatToggleController.clearReturnTarget()
+    overlayDockManager.setPluginsPopoverOpen(false)
+    closeTrayPopup()
+    if (explorerWindow && !explorerWindow.isDestroyed()) {
+      closeExplorerDeck({ immediate: true, restoreFocus: false })
+    }
+    if (activeOverlayView) {
+      toggleOverlayView(null, undefined, { restoreFocus: false })
+    }
+    hostCtx?.get('switcher')?.cancel({ restoreFocus: false })
+    hostCtx?.get('edgeDock')?.collapseAllUnpinned({ immediate: true })
+  },
+  stopShellPollingAndDestroyTopbars: () => {
+    topbarFullscreenController.stop()
+    externalEdgeDrawerController.stop()
+    if (topbarSyncTimer) {
+      clearTimeout(topbarSyncTimer)
+      topbarSyncTimer = null
+    }
+    if (notificationEdgeDockPrewarmTimer) {
+      clearTimeout(notificationEdgeDockPrewarmTimer)
+      notificationEdgeDockPrewarmTimer = null
+    }
+    const osb = hostCtx?.get('osBridge')
+    osb?.unregisterAllTopAppBars()
+    for (const bundle of shellBundles.values()) {
+      bundle.topbarSuppressedByFullscreen = false
+      if (bundle.enforceTopbarTimer) {
+        clearTimeout(bundle.enforceTopbarTimer)
+        bundle.enforceTopbarTimer = null
+      }
+      if (bundle.topbarWindow && !bundle.topbarWindow.isDestroyed()) {
+        bundle.topbarWindow.destroy()
+      }
+      bundle.topbarWindow = null
+    }
+  },
+  restoreTaskbarAndDisableProxyOsd: () => {
+    const osb = hostCtx?.get('osBridge')
+    osb?.restoreTaskbarOnExit()
+    shellTaskbarTakeoverApplied = false
+    osb?.setTrayBackend('uia-legacy')
+    osb?.setOsdTakeoverEnabled(false)
+  },
+  disableOsdTakeoverOnly: () => {
+    hostCtx?.get('osBridge')?.setOsdTakeoverEnabled(false)
+  },
+  unregisterAllAppBars: () => {
+    hostCtx?.get('osBridge')?.unregisterAllTopAppBars()
+  },
+  applyOverlayTaskbarAndAppBar: async () => {
+    const osb = hostCtx?.get('osBridge')
+    osb?.setOsdTakeoverEnabled(false)
+    osb?.setTrayBackend(trayBackendMode)
+    if (!isSmokeTest && !panicActive) {
+      await applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+      syncSmartOverlayBottomAppBars()
+      overlayDockManager.setConfig(smartOverlayConfig)
+      overlayDrawerController.reconcileDisplay()
+      void hostCtx?.get('widgetWindows')?.reconcileDisplays()
+    }
+  },
+  detachAllDesktopTier2Views: () => hostCtx?.get('sandboxHost')?.detachAllDesktopTier2Views() ?? 0,
+  destroyDesktopWindows: () => {
+    const osb = hostCtx?.get('osBridge')
+    for (const bundle of shellBundles.values()) {
+      if (bundle.pinDesktopTimer) {
+        clearTimeout(bundle.pinDesktopTimer)
+        bundle.pinDesktopTimer = null
+      }
+      if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
+        osb?.detachFromDesktop(bundle.desktopWindow)
+        bundle.desktopWindow.destroy()
+      }
+      bundle.desktopWindow = null
+      destroyAgentHomeWindow(bundle)
+    }
+  },
+  setEdgeDockSuppressIdlePeek: (suppress) => {
+    hostCtx?.get('edgeDock')?.setSuppressIdlePeek?.(suppress)
+  },
+  reconcileEdgeDock: () => {
+    hostCtx?.get('edgeDock')?.reconcile()
+  },
+  activateDrawer: (cfg) => {
+    overlayDrawerController.activate({ config: cfg, initialPhase: 'retracted' })
+  },
+  deactivateDrawer: () => {
+    overlayDrawerController.deactivate()
+    for (const bundle of shellBundles.values()) {
+      if (bundle.agentHomeWindow) destroyAgentHomeWindow(bundle)
+    }
+  },
+  activateDock: (cfg) => {
+    overlayDockManager.activate(cfg, dockActivityTracker.getActiveDisplayId() ?? getPrimaryDisplayId())
+    syncOverlayDockCounts()
+    scheduleOverlayDockWindowsBroadcast()
+  },
+  deactivateDock: () => {
+    if (overlayDockWindowsTimer) {
+      clearTimeout(overlayDockWindowsTimer)
+      overlayDockWindowsTimer = null
+    }
+    overlayDockWindowOrder = []
+    overlayDockLastActiveHwnd = null
+    overlayDockManager.deactivate()
+  },
+  suspendDockForPanic: () => {
+    overlayDockManager.suspendForPanic()
+  },
+  activateWidgetWindows: (cfg) => {
+    void hostCtx?.get('widgetWindows')?.activate(cfg)
+  },
+  deactivateWidgetWindows: () => {
+    hostCtx?.get('widgetWindows')?.deactivate()
+  },
+  suspendWidgetWindowsForPanic: () => {
+    hostCtx?.get('widgetWindows')?.suspendForPanic()
+  },
+  applyHookProfile: (profile) => {
+    hostCtx?.get('osBridge')?.setHookProfile({
+      ...profile,
+      winEEnabled: isShellPluginEnabled('plugin-file-explorer'),
+    })
+  },
+  ensureRegularDesktopAndTopbar: () => {
+    for (const display of displayRegistry.list()) {
+      if (!isDisplayManaged(display, monitorsConfig)) continue
+      const existing = shellBundles.get(display.id)
+      if (!existing) {
+        createShellForDisplay(display)
+      } else {
+        updateShellForDisplay(existing, display, hostCtx?.get('osBridge'))
+      }
+    }
+  },
+  restoreNormalShell: async (restored) => {
+    taskbarMode = restored.taskbarMode
+    trayBackendMode = restored.trayBackend
+    osdTakeoverEnabled = restored.osdTakeover
+    const osb = hostCtx?.get('osBridge')
+    osb?.setTrayBackend(trayBackendMode)
+    osb?.setOsdTakeoverEnabled(osdTakeoverEnabled)
+    if (!isSmokeTest && !panicActive) {
+      await applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false })
+      for (const bundle of shellBundles.values()) {
+        if (bundle.topbarWindow && !bundle.topbarWindow.isDestroyed()) {
+          syncTopbarAppBar(bundle, false)
+        }
+      }
+      topbarFullscreenController.sync()
+      topbarFullscreenController.syncPoll()
+      externalEdgeDrawerController.sync()
+      externalEdgeDrawerController.syncPoll()
+    }
+  },
+  restoreNormalHooksAndHotkeys: async () => {
+    const merged = await hostCtx?.get('configPatch')?.getMerged()
+    const wm = hostCtx?.get('wm')
+    const hasDeck = wm ? hasAnyDeckDisplay() : false
+    const mode = wm?.getMode()
+    hostCtx?.get('osBridge')?.setHookProfile({
+      altTabEnabled: Boolean((merged?.altTabTakeover ?? altTabTakeoverEnabled) && hostCtx?.get('switcher')),
+      winDEnabled: Boolean(merged?.winDTakeover ?? winDTakeover),
+      winTapEnabled: true,
+      startMenuTakeover: true,
+      tilingWinEnabled: mode === 'tiling',
+      winArrowEnabled: mode === 'tiling' || mode === 'agent-deck',
+      winArrowHorizontalOnly: false,
+      winEEnabled: hasDeck && isShellPluginEnabled('plugin-file-explorer'),
+      winSEnabled: true,
+      winWEnabled: hasDeck,
+      winQEnabled: true,
+    })
+    wm?.syncTilingHotkeys()
+    wm?.startFocusBorderWatch()
+  },
+  unregisterNonWindowsEditHotkeys: unregisterAltEHotkey,
+  registerNonWindowsEditHotkeys: registerAltEHotkey,
+  refreshTrayMenu,
+  broadcastModeChanged: () => {
+    const wmMode = hostCtx?.get('wm')?.getMode() ?? (smartOverlayModeActive ? 'smart-overlay' : 'agent-deck')
+    hostCtx?.get('gateway')?.broadcast('shell:set-layout-mode', wmMode)
+    hostCtx?.get('gateway')?.broadcast('os:displays-changed', {
+      displays: displayRegistry.list(),
+      reason: 'layout-mode-changed',
+      topbarModes: buildTopbarModesMap(),
+    })
+  },
+})
 
 const chatToggleController = new ChatToggleController({
   getSnapshot: () => {
@@ -2132,12 +2852,17 @@ const chatToggleController = new ChatToggleController({
         ...(deckPhase ? { deckPhase } : {}),
       }
     }
+    const drawerActive = overlayDrawerController.isActive()
+    const drawerState = drawerActive ? overlayDrawerController.getState() : null
+    const drawerDisplayId = drawerState?.displayId ?? primaryId
     return {
       primaryDisplayId: primaryId,
       primaryDeckActive,
       primaryDeckPhase: primaryDeckActive ? (primaryDeckState?.phase ?? null) : null,
       primaryDeckActiveHwnd: primaryDeckActive ? (primaryDeckState?.activeHwnd ?? null) : null,
-      isAgentHomeFocused: isAgentHomeWindowFocused(primaryId),
+      smartOverlayActive: smartOverlayModeActive,
+      overlayDrawerPhase: drawerState?.phase ?? null,
+      isAgentHomeFocused: isAgentHomeWindowFocused(drawerDisplayId),
       isAgentOverlayOpen,
       otherOverlayView,
       isExplorerOpen: isExplorerDeckOpen(),
@@ -2185,6 +2910,12 @@ const chatToggleController = new ChatToggleController({
   },
   closeAgentOverlay: () => {
     toggleOverlayView(null, undefined, { restoreFocus: false })
+  },
+  openOverlayDrawer: (phase = 'home') => {
+    overlayDrawerController.setPhase(phase)
+  },
+  retractOverlayDrawer: () => {
+    overlayDrawerController.setPhase('retracted', { restoreFocus: false })
   },
   openExplorer: (displayId) => openExplorerDeck(undefined, displayId),
   focusParkedWindow: (hwnd, displayId) =>
@@ -2242,6 +2973,7 @@ function syncAgentHomeForDeckState(
   deckState: DeckState,
   opts?: { skipFocusHome?: boolean }
 ): void {
+  if (smartOverlayModeActive) return
   const bundle = shellBundles.get(deckState.displayId)
   if (!bundle) return
   syncDesktopActivationPolicy(bundle, deckState)
@@ -2507,7 +3239,7 @@ function revealAndFocusExplorerWindow(win: BrowserWindow): void {
 
 function openExplorerDeck(targetPath?: string, displayId?: string): boolean {
   if (panicActive || isSmokeTest || !isShellPluginEnabled('plugin-file-explorer')) return false
-  if (hostCtx?.get('wm') && !hasAnyDeckDisplay()) {
+  if (!smartOverlayModeActive && hostCtx?.get('wm') && !hasAnyDeckDisplay()) {
     return false
   }
   if (activeOverlayView) toggleOverlayView(null, undefined, { restoreFocus: false })
@@ -2683,6 +3415,8 @@ function resolveDisplayIdForBrowserWindow(
   if (explorerWindow === win) {
     return explorerDisplayId ?? getPrimaryDisplayId()
   }
+  const widgetDisplayId = hostCtx?.get('widgetWindows')?.getDisplayIdForWindow(win)
+  if (widgetDisplayId) return widgetDisplayId
   for (const bundle of shellBundles.values()) {
     if (
       bundle.desktopWindow === win ||
@@ -2787,15 +3521,42 @@ function toggleOverlayView(
     if (prevView === 'agent') {
       chatToggleController.clearReturnTarget()
     }
-    const shouldRestoreFocus = prevView !== null && !isSmokeTest && opts?.restoreFocus !== false
+    const primaryId = getPrimaryDisplayId()
+    const keepPromptOverlay =
+      shouldKeepOverlayInteractiveOnViewClose({
+        smartOverlayModeActive,
+        overlayPromptActive,
+        displayId: prevDisplayId,
+        primaryDisplayId: primaryId,
+      }) ||
+      (!prevDisplayId && smartOverlayModeActive && overlayPromptActive)
+    const shouldRestoreFocus =
+      prevView !== null && !isSmokeTest && !keepPromptOverlay && opts?.restoreFocus !== false
     activeOverlayView = null
     activeOverlayContext = null
     if (prevDisplayId) {
-      const prevBundle = shellBundles.get(prevDisplayId)
-      setOverlayInteractive(prevDisplayId, false, true, { skipBlur: shouldRestoreFocus })
-      if (prevBundle) syncPassiveOverlayVisibility(prevBundle)
+      if (keepPromptOverlay) {
+        resetOverlayWindowBounds(prevDisplayId)
+        setOverlayInteractive(prevDisplayId, true, true)
+      } else {
+        const prevBundle = shellBundles.get(prevDisplayId)
+        setOverlayInteractive(prevDisplayId, false, true, { skipBlur: shouldRestoreFocus })
+        if (prevBundle) syncPassiveOverlayVisibility(prevBundle)
+      }
     } else {
       for (const bundle of shellBundles.values()) {
+        if (
+          shouldKeepOverlayInteractiveOnViewClose({
+            smartOverlayModeActive,
+            overlayPromptActive,
+            displayId: bundle.displayId,
+            primaryDisplayId: primaryId,
+          })
+        ) {
+          resetOverlayWindowBounds(bundle.displayId)
+          setOverlayInteractive(bundle.displayId, true, true)
+          continue
+        }
         if (bundle.overlayInteractive) {
           setOverlayInteractive(bundle.displayId, false, true, { skipBlur: shouldRestoreFocus })
         }
@@ -2803,26 +3564,29 @@ function toggleOverlayView(
       }
     }
     activeOverlayDisplayId = null
-    const restoreRes = overlayFocusController.restoreOnClose({
-      restoreFocus: shouldRestoreFocus,
-      displayId: prevDisplayId ?? undefined,
-    })
-    if (shouldRestoreFocus && !restoreRes.restored) {
-      if (prevDisplayId) {
-        const win = shellBundles.get(prevDisplayId)?.overlayWindow
-        if (win && !win.isDestroyed() && win.isFocused()) {
-          win.blur()
-        }
-      } else {
-        for (const bundle of shellBundles.values()) {
-          const win = bundle.overlayWindow
+    if (!keepPromptOverlay) {
+      const restoreRes = overlayFocusController.restoreOnClose({
+        restoreFocus: shouldRestoreFocus,
+        displayId: prevDisplayId ?? undefined,
+      })
+      if (shouldRestoreFocus && !restoreRes.restored) {
+        if (prevDisplayId) {
+          const win = shellBundles.get(prevDisplayId)?.overlayWindow
           if (win && !win.isDestroyed() && win.isFocused()) {
             win.blur()
+          }
+        } else {
+          for (const bundle of shellBundles.values()) {
+            const win = bundle.overlayWindow
+            if (win && !win.isDestroyed() && win.isFocused()) {
+              win.blur()
+            }
           }
         }
       }
     }
     hostCtx?.get('edgeDock')?.resyncClickCatcher()
+    overlayDockManager.resyncClickCatcher()
     hostCtx?.get('wm')?.scheduleFocusBorderSettle(50)
     hostCtx?.get('gateway')?.broadcast('overlay:view', {
       view: null,
@@ -2832,6 +3596,7 @@ function toggleOverlayView(
     return
   }
   if (!isOverlayViewAllowed(view)) return
+  overlayDockManager.setPluginsPopoverOpen(false)
   const targetId = resolveActiveOverlayDisplayId()
   if (view === 'agent') {
     const normalizedCtx = asAgentOverlayContext(normalizeOverlayContext(targetOrContext))
@@ -2841,6 +3606,16 @@ function toggleOverlayView(
     }
   }
   if (view === 'agent' && !isSmokeTest) {
+    if (smartOverlayModeActive) {
+      if (activeOverlayView) toggleOverlayView(null, undefined, { restoreFocus: false })
+      const normalizedCtx = asAgentOverlayContext(normalizeOverlayContext(targetOrContext))
+      if (!normalizedCtx) {
+        switchToAgentChat()
+      } else {
+        overlayDrawerController.setPhase('home', { context: normalizedCtx })
+      }
+      return
+    }
     if (explorerWindow && !explorerWindow.isDestroyed()) {
       closeExplorerDeck({ immediate: true, restoreFocus: false })
     }
@@ -2924,6 +3699,10 @@ const OUTSIDE_CLICK_CLOSABLE_VIEWS = new Set(['launcher', 'agent', 'health'])
 function handleOverlayOutsideClick(): void {
   if (nativeDialogOpenCount > 0) return
   if (!activeOverlayView) {
+    if (overlayDockManager.handleOutsideClick()) {
+      lastOutsideDismissAt = Date.now()
+      return
+    }
     if (hostCtx?.get('edgeDock')?.handleOutsideClick()) {
       lastOutsideDismissAt = Date.now()
     }
@@ -2941,9 +3720,10 @@ function handleOverlayOutsideClick(): void {
   toggleOverlayView(null, undefined, { restoreFocus: false })
 }
 
-function createShellForDisplay(display: DisplayMetrics): DisplayShellBundle {
-  const statusbarEnabled = isShellPluginEnabled('plugin-statusbar')
-  const topbarMode = resolveDisplayTopbarMode(display, monitorsConfig)
+function createShellBundleRecord(display: DisplayMetrics): DisplayShellBundle {
+  const topbarMode = smartOverlayModeActive
+    ? 'none'
+    : resolveDisplayTopbarMode(display, monitorsConfig)
   const bundle: DisplayShellBundle = {
     displayId: display.id,
     displayKey: display.displayKey,
@@ -2969,6 +3749,24 @@ function createShellForDisplay(display: DisplayMetrics): DisplayShellBundle {
     desktopNoActivate: false,
   }
   shellBundles.set(display.id, bundle)
+  return bundle
+}
+
+function createShellForDisplay(display: DisplayMetrics): DisplayShellBundle {
+  if (smartOverlayModeActive) {
+    const bundle = createShellBundleRecord(display)
+    displayShellSnapshots.set(display.id, {
+      boundsDip: cloneRect(display.boundsDip),
+      boundsPx: cloneRect(display.boundsPx),
+      scaleFactor: display.scaleFactor,
+      topbarMode: 'none',
+      statusbarEnabled: false,
+    })
+    return bundle
+  }
+  const statusbarEnabled = isShellPluginEnabled('plugin-statusbar')
+  const topbarMode = resolveDisplayTopbarMode(display, monitorsConfig)
+  const bundle = createShellBundleRecord(display)
   bundle.desktopWindow = createDesktopWindow(display, bundle)
   if (statusbarEnabled && topbarMode !== 'none') {
     bundle.topbarWindow = createTopbarWindow(display, topbarMode, bundle)
@@ -3002,6 +3800,20 @@ function updateShellForDisplay(
     !old || old.topbarMode !== desiredTopbarMode || old.statusbarEnabled !== statusbarEnabled
   bundle.displayKey = display.displayKey
   bundle.topbarMode = desiredTopbarMode
+
+  if (smartOverlayModeActive) {
+    if (geometryChanged && bundle.overlayWindow && !bundle.overlayWindow.isDestroyed()) {
+      setWindowBoundsDipSafe(bundle.overlayWindow, display.boundsDip)
+    }
+    displayShellSnapshots.set(display.id, {
+      boundsDip: cloneRect(display.boundsDip),
+      boundsPx: cloneRect(display.boundsPx),
+      scaleFactor: display.scaleFactor,
+      topbarMode: 'none',
+      statusbarEnabled: false,
+    })
+    return geometryChanged
+  }
 
   if (geometryChanged || !bundle.desktopWindow || bundle.desktopWindow.isDestroyed()) {
     if (!bundle.desktopWindow || bundle.desktopWindow.isDestroyed()) {
@@ -3139,8 +3951,11 @@ async function reconcileDisplays(reason: string): Promise<void> {
   }
 
   const primaryId = getPrimaryDisplayId()
+  const keepHomeDisplayId = smartOverlayModeActive
+    ? overlayDrawerController.getState().displayId
+    : primaryId
   for (const [displayId, bundle] of shellBundles) {
-    if (displayId !== primaryId && bundle.agentHomeWindow) {
+    if (displayId !== keepHomeDisplayId && bundle.agentHomeWindow) {
       destroyAgentHomeWindow(bundle)
     }
   }
@@ -3154,6 +3969,17 @@ async function reconcileDisplays(reason: string): Promise<void> {
     reason,
     topbarModes: buildTopbarModesMap(),
   })
+  if (smartOverlayModeActive) {
+    syncSmartOverlayBottomAppBars()
+    hostCtx?.get('edgeDock')?.reconcile()
+    overlayDrawerController.reconcileDisplay()
+    overlayDockManager.setActiveDisplay(dockActivityTracker.getActiveDisplayId() ?? getPrimaryDisplayId())
+    overlayDockManager.syncFullscreenSuppression()
+    overlayDockManager.syncMaximizedSuppression()
+    void hostCtx?.get('widgetWindows')?.reconcileDisplays()
+    dockActivityTracker.reconcileDisplays()
+    return
+  }
   hostCtx?.get('edgeDock')?.reconcile()
   parkedWindowManager.repositionAll()
   dockActivityTracker.reconcileDisplays()
@@ -3194,7 +4020,9 @@ function initializeDisplayShells(): void {
   if (primary && shellBundles.has(primary.id)) {
     ensureOverlayWindow(primary.id)
   }
-  hostCtx?.get('edgeDock')?.reconcile()
+  if (!smartOverlayModeActive) {
+    hostCtx?.get('edgeDock')?.reconcile()
+  }
   if (!isSmokeTest && !isLivenessTest) {
     dockActivityTracker.start()
   }
@@ -3273,6 +4101,7 @@ async function applyAppearanceTheme(
   if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
     agentSettingsWindow.setBackgroundColor(themeWindowBackgroundColor(currentTheme))
   }
+  hostCtx?.get('widgetWindows')?.applyTheme()
 
   if (opts?.persistScene && presetChanged) {
     const cfg = hostCtx?.get('configPatch')
@@ -3367,6 +4196,7 @@ function ensureTrayPopupWindow(): BrowserWindow | null {
     if (trayPopupWindow === win) {
       trayPopupWindow = null
       trayPopupOpen = false
+      overlayDockManager.syncTransientPause()
     }
   })
   trayPopupWindow = win
@@ -3380,6 +4210,7 @@ function closeTrayPopup(): void {
   }
   trayPopupOpen = false
   trayPopupHiddenAt = Date.now()
+  overlayDockManager.syncTransientPause()
   const win = trayPopupWindow
   if (win && !win.isDestroyed()) {
     if (win.isFocused()) win.blur()
@@ -3393,6 +4224,7 @@ function closeTrayPopup(): void {
 
 function destroyTrayPopupWindow(): void {
   trayPopupOpen = false
+  overlayDockManager.syncTransientPause()
   const win = trayPopupWindow
   trayPopupWindow = null
   if (win && !win.isDestroyed()) {
@@ -3453,6 +4285,7 @@ async function toggleTrayPopup(opts?: {
   win.setAlwaysOnTop(true, 'pop-up-menu')
   trayPopupOpen = true
   trayPopupOpenedAt = Date.now()
+  overlayDockManager.syncTransientPause()
   sendToWindow(win, 'tray-popup:state', { open: true, items })
   win.show()
   win.focus()
@@ -3700,6 +4533,7 @@ function activatePanicHatch(): void {
     osb?.stopAltTabHook()
     hostCtx?.get('sandboxHost')?.terminateAllTier2()
     hostCtx?.get('edgeDock')?.suspendForPanic()
+    smartOverlayCoordinator.handlePanicSuspend()
     dockActivityTracker.setSuspended(true)
     parkedWindowManager.suspendForPanic()
     destroyExplorerWindowNow()
@@ -3777,7 +4611,10 @@ function performFullShutdownCleanup(opts?: { skipNativeTaskbarRestore?: boolean 
       hostCtx?.get('osBridge')?.stopAltTabHook()
     }
     hostCtx?.get('notifications')?.dispose()
+    hostCtx?.get('widgetWindows')?.deactivate()
     hostCtx?.get('edgeDock')?.dispose()
+    overlayDockManager.dispose()
+    overlayDrawerController.dispose()
     externalEdgeDrawerController.stop()
     dockActivityTracker.dispose()
     parkedWindowManager.dispose()
@@ -3926,6 +4763,14 @@ function handleShowSuperagentDesktop(
 
 function exitPanicMode(): void {
   panicActive = false
+  if (smartOverlayModeActive) {
+    hostCtx?.get('edgeDock')?.resumeFromPanic()
+    dockActivityTracker.setSuspended(false)
+    if (!isSmokeTest) {
+      smartOverlayCoordinator.handlePanicExit()
+    }
+    return
+  }
   const primaryBundle = getPrimaryBundle()
   for (const bundle of shellBundles.values()) {
     if (bundle.desktopWindow && !bundle.desktopWindow.isDestroyed()) {
@@ -4021,11 +4866,24 @@ async function applyShellTaskbarMode(
       }
   if (osb) shellTaskbarTakeoverApplied = true
   refreshTrayMenu()
+  if (smartOverlayModeActive && !isSmokeTest && !panicActive) {
+    syncSmartOverlayBottomAppBars()
+    overlayDockManager.setConfig(smartOverlayConfig)
+    overlayDrawerController.reconcileDisplay()
+    void hostCtx?.get('widgetWindows')?.reconcileDisplays()
+  }
   if (opts.resyncTopbar && !isSmokeTest && !panicActive) {
     if (taskbarResyncTimer) clearTimeout(taskbarResyncTimer)
     taskbarResyncTimer = setTimeout(() => {
       taskbarResyncTimer = null
       if (panicActive || !hostCtx) return
+      if (smartOverlayModeActive) {
+        syncSmartOverlayBottomAppBars()
+        overlayDockManager.setConfig(smartOverlayConfig)
+        overlayDrawerController.reconcileDisplay()
+        void hostCtx.get('widgetWindows')?.reconcileDisplays()
+        return
+      }
       const curOsb = hostCtx.get('osBridge')
       for (const bundle of shellBundles.values()) {
         const win = bundle.topbarWindow
@@ -4097,9 +4955,12 @@ function createHostDeps(): HostRuntimeDeps {
       if (!win || win.isDestroyed()) return null
       return hostCtx?.get('osBridge')?.getWindowHandleString(win) ?? null
     },
+    getWidgetWindowForPlugin: (pluginId: string, displayId?: string) =>
+      hostCtx?.get('widgetWindows')?.getWindowForPlugin(pluginId, displayId) ?? null,
     getEdgeDockWindow: (pluginId: string) => hostCtx?.get('edgeDock')?.getWindow(pluginId) ?? null,
     isDisplayShellReady: () => shellBundles.size > 0,
     isTopbarVisibleOnDisplay: (displayId?: string) => {
+      if (smartOverlayModeActive) return false
       const bundle = displayId ? shellBundles.get(displayId) : getPrimaryBundle()
       return Boolean(
         bundle && bundle.topbarMode !== 'none' && isShellPluginEnabled('plugin-statusbar')
@@ -4134,12 +4995,17 @@ function createHostDeps(): HostRuntimeDeps {
     isExplorerPluginEnabled: () => isShellPluginEnabled('plugin-file-explorer'),
     consumeExplorerPendingPath,
     pickDirectory: async () => {
+      const drawerBundle = smartOverlayModeActive
+        ? shellBundles.get(overlayDrawerController.getState().displayId)
+        : undefined
       const overlayBundle =
         (activeOverlayDisplayId ? shellBundles.get(activeOverlayDisplayId) : undefined) ??
+        drawerBundle ??
         getPrimaryBundle()
       const parent =
         BrowserWindow.getFocusedWindow() ??
         (activeOverlayView === 'agent' ? overlayBundle?.overlayWindow : undefined) ??
+        drawerBundle?.agentHomeWindow ??
         overlayBundle?.agentHomeWindow ??
         getPrimaryBundle()?.agentHomeWindow ??
         null
@@ -4154,12 +5020,17 @@ function createHostDeps(): HostRuntimeDeps {
       defaultPath?: string,
       opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }
     ) => {
+      const drawerBundle = smartOverlayModeActive
+        ? shellBundles.get(overlayDrawerController.getState().displayId)
+        : undefined
       const overlayBundle =
         (activeOverlayDisplayId ? shellBundles.get(activeOverlayDisplayId) : undefined) ??
+        drawerBundle ??
         getPrimaryBundle()
       const parent =
         BrowserWindow.getFocusedWindow() ??
         (activeOverlayView === 'agent' ? overlayBundle?.overlayWindow : undefined) ??
+        drawerBundle?.agentHomeWindow ??
         overlayBundle?.agentHomeWindow ??
         getPrimaryBundle()?.agentHomeWindow ??
         null
@@ -4214,9 +5085,20 @@ function createHostDeps(): HostRuntimeDeps {
         voiceEscapeShortcutRegistered = false
       }
     },
-    canDeliverToActiveAgentComposer: () =>
-      evaluateCanDeliverToActiveAgentComposer({
+    canDeliverToActiveAgentComposer: () => {
+      const drawerState = overlayDrawerController.getState()
+      const drawerBundle = shellBundles.get(drawerState.displayId) ?? getPrimaryBundle()
+      return evaluateCanDeliverToActiveAgentComposer({
         activeOverlayView,
+        smartOverlayDrawer: drawerState.active
+          ? {
+              active: true,
+              phase: drawerState.phase,
+              window: drawerBundle?.agentHomeWindow ?? null,
+              boundsMode: overlayDrawerController.getBoundsMode(),
+              hasPendingSlideOut: overlayDrawerController.hasPendingSlideOut(),
+            }
+          : null,
         bundles: Array.from(shellBundles.values(), (bundle) => ({
           agentHomeWindow: bundle.agentHomeWindow,
           overlayWindow: bundle.overlayWindow,
@@ -4224,7 +5106,35 @@ function createHostDeps(): HostRuntimeDeps {
           deckPhase: hostCtx?.get('wm')?.getDeckState(bundle.displayId)?.phase ?? null,
           hasPendingSlideOut: Boolean(bundle.agentHomeSlideTimer),
         })),
-      }),
+      })
+    },
+    getOverlayDockWindow: () => (overlayDockManager.getWindow() as BrowserWindow | null),
+    onBeforeLayoutModeChange: (prevMode, nextMode) =>
+      smartOverlayCoordinator.onBeforeLayoutModeChange(prevMode, nextMode),
+    onAfterLayoutModeChange: (prevMode, nextMode) =>
+      smartOverlayCoordinator.onAfterLayoutModeChange(prevMode, nextMode),
+    onModalPromptStateChanged: (active) => {
+      if (!smartOverlayModeActive) {
+        overlayPromptActive = false
+        return
+      }
+      overlayPromptActive = active
+      const primaryId = getPrimaryDisplayId()
+      const bundle = shellBundles.get(primaryId)
+      if (!bundle) return
+      if (active) {
+        overlayDockManager.setPluginsPopoverOpen(false)
+        ensureOverlayWindow(primaryId)
+        if (!activeOverlayView) {
+          resetOverlayWindowBounds(primaryId)
+          setOverlayInteractive(primaryId, true, true)
+        }
+      } else if (!activeOverlayView) {
+        setOverlayInteractive(primaryId, false, true, { skipBlur: true })
+        overlayDockManager.resyncClickCatcher()
+        hostCtx?.get('edgeDock')?.resyncClickCatcher()
+      }
+    },
     toggleOverlayView,
     resizeImageForRemote: async ({ buffer, mimeType, maxEdgePx, maxBytes }) => {
       try {
@@ -4277,6 +5187,12 @@ function createHostDeps(): HostRuntimeDeps {
         closeExplorerDeck({ immediate: true, restoreFocus: false })
       }
       if (activeOverlayView) toggleOverlayView(null, undefined, { restoreFocus: false })
+      if (smartOverlayModeActive && !isSmokeTest) {
+        overlayDrawerController.setPhase('router-viewer', {
+          context: routerId ? { focusRouterId: routerId, nonce: Date.now() } : undefined,
+        })
+        return true
+      }
       const primaryId = getPrimaryDisplayId()
       const wm = hostCtx?.get('wm')
       const primaryDeckActive = Boolean(wm?.getDeckState(primaryId)?.active)
@@ -4323,6 +5239,9 @@ function createHostDeps(): HostRuntimeDeps {
     getTaskbarMode: () => taskbarMode,
     getWorkAreaPx: (displayId?: string) => {
       const display = getDisplayOrFallback(displayId)
+      if (smartOverlayModeActive) {
+        return { ...display.workAreaPx }
+      }
       const topbarMode = resolveDisplayTopbarMode(display, monitorsConfig)
       return computeDisplayWorkAreaPx(display, {
         taskbarMode,
@@ -4473,6 +5392,13 @@ async function bootHostKernel(): Promise<Context> {
       scheduleDisplayReconcile('win32-monitors-changed', 200)
     }
   })
+  osBridge.setReconnectedHandler(() => {
+    if (panicActive || isSmokeTest || !smartOverlayModeActive) return
+    void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
+      syncSmartOverlayBottomAppBars()
+      overlayDockManager.setConfig(smartOverlayConfig)
+    })
+  })
   if (sharedNativeTransport?.isConnected()) {
     await osBridge.syncNativeMirror()
   }
@@ -4486,6 +5412,18 @@ async function bootHostKernel(): Promise<Context> {
     shellPreloadPath,
   })
   void edgeDock
+  const widgetWindows = new WidgetWindowManagerService(ctx, {
+    BrowserWindow,
+    loadWindowUrl,
+    shellPreloadPath,
+    getWindowBackgroundColor: () => themeWindowBackgroundColor(currentTheme),
+    attachWindowHandlers: (win) => {
+      attachTextContextMenu(win)
+      attachExternalLinkHandlers(win)
+    },
+    onWidgetWindowsChanged: () => syncOverlayDockCounts(),
+  })
+  void widgetWindows
   const notifications = new NotificationCenterService(ctx)
   void notifications
   const nativeSystem = new NativeSystemServices(ctx)
@@ -4534,12 +5472,23 @@ async function bootHostKernel(): Promise<Context> {
   })
   desktopLayerMode = mergedInit.desktopLayerMode ?? 'bottom-lock'
   taskbarMode = mergedInit.taskbarMode ?? 'immersive'
+  altTabTakeoverEnabled = Boolean(mergedInit.altTabTakeover)
   winDTakeover = mergedInit.winDTakeover ?? true
   trayBackendMode = mergedInit.trayBackend ?? 'proxy'
   osdTakeoverEnabled = Boolean(mergedInit.osdTakeover)
+  smartOverlayConfig = normalizeSmartOverlayConfig(mergedInit.smartOverlay, mergedInit.deck?.pagerSide)
+  smartOverlayModeActive = isSmartOverlayMode(mergedInit.windowLayoutMode)
+  if (smartOverlayModeActive) {
+    // 热重启/冷启动确定为智能叠加模式后立即抑制空闲耳标，早于 loadDynamicPluginsFromDisk 避免短暂闪现。
+    edgeDock.setSuppressIdlePeek(true)
+  }
   osBridge.setFloatingProcesses(mergedInit.floatingProcesses ?? [])
   osBridge.setTrayBackend(trayBackendMode)
-  osBridge.setOsdTakeoverEnabled(osdTakeoverEnabled)
+  if (smartOverlayModeActive) {
+    osBridge.setOsdTakeoverEnabled(false)
+  } else {
+    osBridge.setOsdTakeoverEnabled(osdTakeoverEnabled)
+  }
   syncDisplayRegistry(osBridge)
 
   const applyDesktopLayerMode = async (mode: DesktopLayerMode) => {
@@ -4594,6 +5543,7 @@ async function bootHostKernel(): Promise<Context> {
     if (agentSettingsWindow && !agentSettingsWindow.isDestroyed()) {
       agentSettingsWindow.setBackgroundColor(themeWindowBackgroundColor(tokens))
     }
+    hostCtx?.get('widgetWindows')?.applyTheme()
     ctx.emit('theme:changed', tokens)
     sandboxHost.broadcastThemeToTier2(tokens)
     gateway.broadcast('theme:changed', tokens)
@@ -4811,6 +5761,122 @@ async function bootHostKernel(): Promise<Context> {
       return dockActivityTracker.getActiveDisplayId()
     }
   )
+  gateway.expose('overlayDrawer.getState', () => overlayDrawerController.getState())
+  gateway.expose(
+    'overlayDrawer.toggle',
+    (targetPhase?: 'home' | 'router-viewer', context?: AgentOverlayContext) =>
+      overlayDrawerController.toggle(targetPhase, context ? { context } : undefined)
+  )
+  gateway.expose(
+    'overlayDrawer.setPhase',
+    (
+      phase: 'retracted' | 'home' | 'router-viewer',
+      opts?: { context?: AgentOverlayContext; restoreFocus?: boolean; animate?: boolean; focus?: boolean }
+    ) => overlayDrawerController.setPhase(phase, opts)
+  )
+  gateway.expose('overlayDrawer.navigate', (dir: 'l' | 'r') =>
+    overlayDrawerController.navigate(dir)
+  )
+  gateway.expose('overlayDrawer.setHandleHovered', (hovered: boolean) => {
+    overlayDrawerController.setHandleHovered(Boolean(hovered))
+    return true
+  })
+  gateway.expose('overlayDrawer.notifyOpenPrepared', (seq: number) =>
+    overlayDrawerController.notifyOpenPrepared(Number(seq))
+  )
+  gateway.expose('overlayDrawer.updateConfig', async (rawPartial: SmartOverlayConfigPatch) => {
+    const parsed = SmartOverlayConfigPatchSchema.parse(rawPartial ?? {})
+    await configPatch.applyPatch((p) => {
+      const prev = (p.smartOverlay ?? {}) as Record<string, unknown>
+      const next: Record<string, unknown> = { ...prev }
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v === undefined) continue
+        if (k === 'pagerSide' && v === null) {
+          delete next.pagerSide
+          continue
+        }
+        if (
+          typeof v === 'object' &&
+          v !== null &&
+          !Array.isArray(v) &&
+          typeof prev[k] === 'object' &&
+          prev[k] !== null &&
+          !Array.isArray(prev[k])
+        ) {
+          next[k] = { ...(prev[k] as Record<string, unknown>), ...(v as Record<string, unknown>) }
+        } else {
+          next[k] = v
+        }
+      }
+      p.smartOverlay = next as SmartOverlayConfigPatch
+      return p
+    })
+    const mergedAfter = await configPatch.getMerged()
+    smartOverlayConfig = normalizeSmartOverlayConfig(
+      mergedAfter.smartOverlay,
+      mergedAfter.deck?.pagerSide
+    )
+    overlayDrawerController.setConfig(smartOverlayConfig)
+    overlayDockManager.setConfig(smartOverlayConfig)
+    void hostCtx?.get('widgetWindows')?.setConfig(smartOverlayConfig)
+    return smartOverlayConfig
+  })
+  gateway.expose('overlayDock.getState', () => overlayDockManager.getState())
+  gateway.expose('overlayDock.setPluginsPopoverOpen', (open: boolean) =>
+    overlayDockManager.setPluginsPopoverOpen(Boolean(open))
+  )
+  gateway.expose('overlayDock.pointerEnter', () => overlayDockManager.pointerEnter())
+  gateway.expose('overlayDock.pointerLeave', () => overlayDockManager.pointerLeave())
+  gateway.expose('overlayDock.openEdgeDock', (pluginId: string) =>
+    overlayDockManager.openEdgeDock(String(pluginId ?? ''))
+  )
+  gateway.expose('overlayDock.setVoiceActive', (active: boolean) =>
+    overlayDockManager.setVoiceActive(Boolean(active))
+  )
+  gateway.expose('overlayDock.reportPanelSize', (sizeDip: { w: number; h: number }) => {
+    overlayDockManager.reportPanelSize(sizeDip)
+    return true
+  })
+  gateway.expose('overlayDock.listWindows', () => {
+    const items = buildOverlayDockWindowsSnapshot()
+    hydrateOverlayDockWindowIcons()
+    return items
+  })
+  gateway.expose('overlayDock.activateWindow', (hwnd: string) => {
+    const targetHwnd = String(hwnd ?? '')
+    const osb = hostCtx?.get('osBridge')
+    if (!targetHwnd || !osb) return false
+    const list = osb.listOpenWindowsFast()
+    const target = list.find((w) => w.hwnd === targetHwnd && !w.isSuperagent)
+    const fgHwnd = osb.getForegroundHwnd()
+    const isCurrentlyForeground = fgHwnd ? fgHwnd === targetHwnd : Boolean(target?.isForeground)
+    let ok = false
+    if (target?.isMinimized) {
+      ok = osb.restoreWindow(targetHwnd)
+      osb.focusWindow(targetHwnd)
+    } else if (isCurrentlyForeground) {
+      ok = osb.minimizeWindow(targetHwnd)
+    } else {
+      ok = osb.focusWindow(targetHwnd)
+    }
+    scheduleOverlayDockWindowsBroadcast()
+    return ok
+  })
+
+  ctx.on('notifications:state', () => {
+    if (smartOverlayModeActive) syncOverlayDockCounts()
+  })
+  ctx.on('sandbox:status-changed', () => {
+    if (smartOverlayModeActive) syncOverlayDockCounts()
+  })
+  ctx.on('os:windows-changed', () => {
+    if (smartOverlayModeActive) {
+      overlayDockManager.syncFullscreenSuppression()
+      overlayDockManager.syncMaximizedSuppression()
+      scheduleOverlayDockWindowsBroadcast()
+    }
+  })
+
   gateway.expose('shell.quit', () => {
     isQuitting = true
     app.quit()
@@ -4844,11 +5910,17 @@ async function bootHostKernel(): Promise<Context> {
       }
     })
   }
-  osBridge.registerHotkey('Alt+E', () => {
-    broadcastToggleEditMode()
-  })
+  if (!smartOverlayModeActive) {
+    altEHotkeyDisposer = osBridge.registerHotkey('Alt+E', () => {
+      broadcastToggleEditMode()
+    })
+  }
   osBridge.registerHotkey('Alt+A', () => {
-    toggleOverlayView('agent')
+    if (smartOverlayModeActive) {
+      switchToAgentChat()
+    } else {
+      toggleOverlayView('agent')
+    }
   })
   if (process.platform !== 'win32') {
     osBridge.registerHotkey('Super+S', () => {
@@ -4856,12 +5928,14 @@ async function bootHostKernel(): Promise<Context> {
     })
   }
 
-  // 挂载官方内置宿主插件（llm-router、agent、wm、switcher、clock-note、tier2-monitor）
+  // 挂载官方内置宿主插件（llm-router、agent、wm、switcher）
   await registerBuiltinHostPlugins(ctx)
 
   // 从 userdata/dynamic-plugins/ 加载持久化的动态 AI 插件
   await sandboxHost.loadDynamicPluginsFromDisk()
-  edgeDock.reconcile()
+  if (!smartOverlayModeActive) {
+    edgeDock.reconcile()
+  }
   if (!isSmokeTest && !isLivenessTest && !panicActive) {
     if (notificationEdgeDockPrewarmTimer) {
       clearTimeout(notificationEdgeDockPrewarmTimer)
@@ -4883,7 +5957,7 @@ async function bootHostKernel(): Promise<Context> {
   ) {
     void ctx.get('agent')?.reloadMcpServers()
   }
-  if (!isSmokeTest && !panicActive) {
+  if (!smartOverlayModeActive && !isSmokeTest && !panicActive) {
     for (const bundle of shellBundles.values()) {
       const display = getDisplayOrFallback(bundle.displayId)
       const win = bundle.desktopWindow
@@ -4966,7 +6040,11 @@ async function bootHostKernel(): Promise<Context> {
             wm?.scheduleFocusBorderSettle(70)
           }
         } else if (ev.type === 'win-arrow') {
-          if (isExplorerDeckOpen() && explorerWindow && !explorerWindow.isDestroyed()) {
+          if (smartOverlayModeActive) {
+            if (ev.dir === 'l' || ev.dir === 'r') {
+              overlayDrawerController.navigate(ev.dir)
+            }
+          } else if (isExplorerDeckOpen() && explorerWindow && !explorerWindow.isDestroyed()) {
             const action =
               ev.dir === 'l' || ev.dir === 'r'
                 ? { type: 'nav', dir: ev.dir }
@@ -5019,24 +6097,45 @@ async function bootHostKernel(): Promise<Context> {
                 dockActivityTracker.notifyDisplayActivity(fgDisplayId, 'window-foreground')
               }
             }
-            wm?.handleWinEvent(ev, { skipDisplayActivity: true })
-            const suppressedHomeFocus = wm?.getState().lastAction === 'deck:home-focus-suppressed'
-            if (
-              nativeDialogOpenCount === 0 &&
-              !wasSuppressingBefore &&
-              !suppressedHomeFocus &&
-              !wm?.isForegroundDeferring() &&
-              resolveShellDisplayIdByHwnd(ev.hwnd) === null
-            ) {
-              chatToggleController.clearReturnTarget({ source: 'external-foreground' })
-              if (activeOverlayView !== null) {
-                const targetInfo = osBridge.resolveWindowRuleTarget(ev.hwnd)
-                overlayFocusController.onExternalForeground(ev.hwnd, {
-                  ...(targetInfo?.rootOwnerHwnd && targetInfo.rootOwnerHwnd !== ev.hwnd
-                    ? { rootOwnerHwnd: targetInfo.rootOwnerHwnd }
-                    : {}),
-                  ...(targetInfo?.displayId ? { displayId: targetInfo.displayId } : {}),
+            if (smartOverlayModeActive) {
+              const isShellHwnd = resolveShellDisplayIdByHwnd(ev.hwnd) !== null
+              if (nativeDialogOpenCount === 0 && !overlayPromptActive) {
+                overlayDrawerController.handleExternalForeground(ev.hwnd, {
+                  isShellWindow: isShellHwnd,
                 })
+              }
+              if (!isShellHwnd && nativeDialogOpenCount === 0 && !wasSuppressingBefore) {
+                chatToggleController.clearReturnTarget({ source: 'external-foreground' })
+                if (activeOverlayView !== null) {
+                  const targetInfo = osBridge.resolveWindowRuleTarget(ev.hwnd)
+                  overlayFocusController.onExternalForeground(ev.hwnd, {
+                    ...(targetInfo?.rootOwnerHwnd && targetInfo.rootOwnerHwnd !== ev.hwnd
+                      ? { rootOwnerHwnd: targetInfo.rootOwnerHwnd }
+                      : {}),
+                    ...(targetInfo?.displayId ? { displayId: targetInfo.displayId } : {}),
+                  })
+                }
+              }
+            } else {
+              wm?.handleWinEvent(ev, { skipDisplayActivity: true })
+              const suppressedHomeFocus = wm?.getState().lastAction === 'deck:home-focus-suppressed'
+              if (
+                nativeDialogOpenCount === 0 &&
+                !wasSuppressingBefore &&
+                !suppressedHomeFocus &&
+                !wm?.isForegroundDeferring() &&
+                resolveShellDisplayIdByHwnd(ev.hwnd) === null
+              ) {
+                chatToggleController.clearReturnTarget({ source: 'external-foreground' })
+                if (activeOverlayView !== null) {
+                  const targetInfo = osBridge.resolveWindowRuleTarget(ev.hwnd)
+                  overlayFocusController.onExternalForeground(ev.hwnd, {
+                    ...(targetInfo?.rootOwnerHwnd && targetInfo.rootOwnerHwnd !== ev.hwnd
+                      ? { rootOwnerHwnd: targetInfo.rootOwnerHwnd }
+                      : {}),
+                    ...(targetInfo?.displayId ? { displayId: targetInfo.displayId } : {}),
+                  })
+                }
               }
             }
           } else {
@@ -5078,27 +6177,50 @@ async function bootHostKernel(): Promise<Context> {
             ev.type === 'win-destroy' ||
             ev.type === 'win-drag-end'
           ) {
-            topbarFullscreenController.sync()
-            externalEdgeDrawerController.sync()
+            if (smartOverlayModeActive) {
+              overlayDockManager.syncFullscreenSuppression()
+              overlayDockManager.syncMaximizedSuppression()
+              scheduleOverlayDockWindowsBroadcast()
+            } else {
+              topbarFullscreenController.sync()
+              externalEdgeDrawerController.sync()
+            }
             ctx.get('edgeDock')?.syncFullscreenSuppression()
           }
         }
       },
-      {
-        pauseAltTab: !merged.altTabTakeover || !switcherSvc,
-        pauseWinD: !winDTakeover,
-        enableTilingWin: wmSvc?.getMode() === 'tiling',
-        enableWinArrow: wmSvc?.getMode() === 'tiling' || wmSvc?.getMode() === 'agent-deck',
-        enableWinE:
-          hasAnyDeckDisplay() && isShellPluginEnabled('plugin-file-explorer'),
-        enableWinS: true,
-        enableWinW: hasAnyDeckDisplay(),
-        enableWinQ: true,
-      }
+      smartOverlayModeActive
+        ? {
+            pauseAltTab: true,
+            pauseWinD: true,
+            enableTilingWin: false,
+            enableWinArrow: Boolean(smartOverlayConfig.globalWinArrowPull),
+            enableWinE: isShellPluginEnabled('plugin-file-explorer'),
+            enableWinS: true,
+            enableWinW: false,
+            enableWinQ: false,
+            enableWinTap: true,
+            enableStartMenuTakeover: true,
+            winArrowHorizontalOnly: Boolean(smartOverlayConfig.globalWinArrowPull),
+          }
+        : {
+            pauseAltTab: !merged.altTabTakeover || !switcherSvc,
+            pauseWinD: !winDTakeover,
+            enableTilingWin: wmSvc?.getMode() === 'tiling',
+            enableWinArrow: wmSvc?.getMode() === 'tiling' || wmSvc?.getMode() === 'agent-deck',
+            enableWinE:
+              hasAnyDeckDisplay() && isShellPluginEnabled('plugin-file-explorer'),
+            enableWinS: true,
+            enableWinW: hasAnyDeckDisplay(),
+            enableWinQ: true,
+            enableWinTap: true,
+            enableStartMenuTakeover: true,
+            winArrowHorizontalOnly: false,
+          }
     )
   }
 
-  if (!isSmokeTest) {
+  if (!isSmokeTest && !smartOverlayModeActive) {
     wmSvc?.syncTilingHotkeys()
     wmSvc?.startFocusBorderWatch()
   }
@@ -5132,38 +6254,42 @@ async function rebootHost(): Promise<void> {
   })
   startHeartbeatWatchdog('in-process reboot')
   if (!isSmokeTest && !panicActive) {
-    if (desktopLayerMode === 'bottom-lock') {
-      pinAllDesktopsBottom()
+    if (smartOverlayModeActive) {
+      smartOverlayCoordinator.handleReboot()
+    } else {
+      if (desktopLayerMode === 'bottom-lock') {
+        pinAllDesktopsBottom()
+      }
+      if (taskbarResyncTimer) clearTimeout(taskbarResyncTimer)
+      taskbarResyncTimer = setTimeout(() => {
+        taskbarResyncTimer = null
+        if (panicActive || !hostCtx) return
+        for (const bundle of shellBundles.values()) {
+          if (
+            bundle.topbarWindow &&
+            !bundle.topbarWindow.isDestroyed() &&
+            bundle.topbarMode !== 'none'
+          ) {
+            syncTopbarAppBar(bundle, false)
+          }
+        }
+        const mirrorMode = hostCtx.get('osBridge')?.nativeMirror.taskbarSnapshot?.mode
+        if (keepRustTakeover && mirrorMode === taskbarMode) {
+          const wm = hostCtx?.get('wm')
+          if (!isLivenessTest && wm && wm.getMode() !== 'free') {
+            wm.relayout('reboot')
+          }
+          return
+        }
+        void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
+          const wm = hostCtx?.get('wm')
+          if (panicActive || isLivenessTest || !wm) return
+          if (wm.getMode() !== 'free') {
+            wm.relayout('reboot')
+          }
+        })
+      }, 60)
     }
-    if (taskbarResyncTimer) clearTimeout(taskbarResyncTimer)
-    taskbarResyncTimer = setTimeout(() => {
-      taskbarResyncTimer = null
-      if (panicActive || !hostCtx) return
-      for (const bundle of shellBundles.values()) {
-        if (
-          bundle.topbarWindow &&
-          !bundle.topbarWindow.isDestroyed() &&
-          bundle.topbarMode !== 'none'
-        ) {
-          syncTopbarAppBar(bundle, false)
-        }
-      }
-      const mirrorMode = hostCtx.get('osBridge')?.nativeMirror.taskbarSnapshot?.mode
-      if (keepRustTakeover && mirrorMode === taskbarMode) {
-        const wm = hostCtx?.get('wm')
-        if (!isLivenessTest && wm && wm.getMode() !== 'free') {
-          wm.relayout('reboot')
-        }
-        return
-      }
-      void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
-        const wm = hostCtx?.get('wm')
-        if (panicActive || isLivenessTest || !wm) return
-        if (wm.getMode() !== 'free') {
-          wm.relayout('reboot')
-        }
-      })
-    }, 60)
   }
   hostCtx.get('gateway')?.broadcast('shell:active-dock-display', {
     displayId: dockActivityTracker.getActiveDisplayId(),
@@ -5175,55 +6301,112 @@ async function rebootHost(): Promise<void> {
 function refreshTrayMenu(): void {
   if (!tray) return
   const tr = getHostTranslator()
+  const rawMode = hostCtx?.get('wm')?.getMode()
+  const currentMode: import('@superagent/shared').LayoutMode =
+    rawMode === 'agent-deck' ||
+    rawMode === 'smart-overlay' ||
+    rawMode === 'free' ||
+    rawMode === 'tiling' ||
+    rawMode === 'grid' ||
+    rawMode === 'monocle'
+      ? rawMode
+      : smartOverlayModeActive
+        ? 'smart-overlay'
+        : 'agent-deck'
+  const spec = buildSmartOverlayTrayMenuSpec({
+    currentMode,
+    hasAnyDeckDisplay: hasAnyDeckDisplay(),
+    explorerEnabled: isShellPluginEnabled('plugin-file-explorer'),
+    switcherAvailable: Boolean(hostCtx?.get('switcher')),
+  })
+  const modeLabelKey: Record<import('@superagent/shared').LayoutMode, Parameters<typeof tr.t>[0]> = {
+    'agent-deck': 'tray.modeAgentDeck',
+    'smart-overlay': 'tray.modeSmartOverlay',
+    free: 'tray.modeFree',
+    tiling: 'tray.modeTiling',
+    grid: 'tray.modeGrid',
+    monocle: 'tray.modeMonocle',
+  }
   tray.setContextMenu(
     Menu.buildFromTemplate([
       {
         label: tr.t('tray.exitPanic'),
+        visible: spec.showExitPanic,
         click: () => exitPanicMode(),
       },
       {
         label: tr.t('tray.showDesktop'),
+        visible: spec.showShowDesktop,
         click: () => {
           handleShowSuperagentDesktop()
         },
       },
       {
+        label: tr.t('tray.chatDrawer'),
+        visible: spec.showChatDrawer,
+        click: () => {
+          overlayDrawerController.toggle('home')
+        },
+      },
+      {
+        label: tr.t('tray.routerViewer'),
+        visible: spec.showRouterViewer,
+        click: () => {
+          overlayDrawerController.toggle('router-viewer')
+        },
+      },
+      {
         label: tr.t('tray.launcher'),
+        visible: spec.showLauncher,
         click: () => toggleOverlayView('launcher'),
       },
       {
         label: tr.t('tray.launchpad'),
+        visible: spec.showLaunchpad,
         click: () => toggleOverlayView('launchpad'),
       },
       {
         label: tr.t('tray.agent'),
+        visible: spec.showLegacyAgentItem,
         click: () => toggleOverlayView('agent'),
       },
       {
         label: tr.t('tray.explorer'),
-        visible:
-          hasAnyDeckDisplay() &&
-          isShellPluginEnabled('plugin-file-explorer'),
+        visible: spec.showExplorer,
         click: () => toggleExplorerDeck(),
       },
       {
         label: tr.t('tray.agentSettings'),
+        visible: spec.showAgentSettings,
         click: () => openAgentSettingsWindow(),
       },
       {
         label: tr.t('tray.editLayout'),
+        visible: spec.showEditLayout,
         click: () => broadcastToggleEditMode(),
       },
       { type: 'separator' },
       {
+        label: tr.t('tray.layoutMode'),
+        submenu: spec.modes.map((item) => ({
+          label: tr.t(modeLabelKey[item.mode]),
+          type: 'radio' as const,
+          checked: item.checked,
+          click: () => {
+            void hostCtx?.get('wm')?.setMode(item.mode)
+          },
+        })),
+      },
+      {
         label: tr.t('tray.restoreSmartFirst'),
-        visible: (hostCtx?.get('wm')?.getMode() ?? 'agent-deck') !== 'agent-deck',
+        visible: spec.showRestoreSmartFirst,
         click: () => {
           void hostCtx?.get('wm')?.setMode('agent-deck')
         },
       },
       {
         label: tr.t('tray.taskbarMode'),
+        visible: spec.showTaskbarMode,
         submenu: [
           {
             label: tr.t('tray.taskbarImmersive'),
@@ -5253,7 +6436,8 @@ function refreshTrayMenu(): void {
       },
       {
         label: tr.t('tray.switcher'),
-        enabled: hostCtx?.get('wm')?.getMode() !== 'tiling' && Boolean(hostCtx?.get('switcher')),
+        visible: spec.showSwitcher,
+        enabled: spec.switcherEnabled,
         click: () => {
           if (hostCtx?.get('wm')?.getMode() === 'tiling') return
           void hostCtx?.get('switcher')?.openManual()
@@ -5261,6 +6445,7 @@ function refreshTrayMenu(): void {
       },
       {
         label: tr.t('tray.toggleAltTab'),
+        visible: spec.showToggleAltTab,
         click: () => {
           const osb = hostCtx?.get('osBridge')
           if (!osb) return
@@ -5269,6 +6454,7 @@ function refreshTrayMenu(): void {
       },
       {
         label: tr.t('tray.toggleWallpaperLayer'),
+        visible: spec.showToggleWallpaperLayer,
         click: () => {
           const setLayerMode = hostCtx?.get('hostDeps')?.setDesktopLayerMode
           if (setLayerMode) {
@@ -5342,42 +6528,39 @@ async function runSmokeVerification(): Promise<void> {
   const rtRes = await ctx.protocol.resolveRequest('plugin://shared-runtime/react.js')
   checks.sharedRuntimeReact = rtRes.status === 200 && rtRes.headers['Access-Control-Allow-Origin'] === '*'
 
-  // 2) 内置 Tier 1 插件编译及通过 plugin:// 提供服务
-  const clockHtml = await ctx.protocol.resolveRequest('plugin://builtin.clock-note/index.html')
-  const clockBundle = await ctx.protocol.resolveRequest('plugin://builtin.clock-note/bundle.js')
-  checks.clockNoteServed = clockHtml.status === 200 && clockBundle.status === 200
-
-  // 3) Inspect 快照与 RPC 检查
+  // 2) Inspect 快照与 RPC 检查
   const snap = await ctx.gateway.invokeLocal<any>('inspect.snapshot', [])
   checks.inspectSnapshot = Array.isArray(snap.hostServices) && snap.hostServices.length >= 6
 
-  // 4) 进程内 AI 模拟生成测试
+  // 3) 进程内 AI 模拟生成测试与 plugin:// 虚拟协议检查
   const tempId = `smoke.temp-${Date.now()}`
   const compiled = await ctx.jitCompiler.compilePlugin(
     tempId,
     `import React from 'react'; export default function SmokeWidget(){ return <div>OK</div>; }`
   )
   checks.jitCompiler = compiled.ok && Boolean(compiled.code?.includes('plugin://shared-runtime/react.js'))
+  try {
+    ctx.protocol.setVirtualAsset(tempId, 'index.html', {
+      data: '<!doctype html><html><body>OK</body></html>',
+      mimeType: 'text/html; charset=utf-8',
+    })
+    ctx.protocol.setVirtualAsset(tempId, 'bundle.js', {
+      data: compiled.code ?? '',
+      mimeType: 'application/javascript; charset=utf-8',
+    })
+    const virtHtml = await ctx.protocol.resolveRequest(`plugin://${tempId}/index.html`)
+    const virtBundle = await ctx.protocol.resolveRequest(`plugin://${tempId}/bundle.js`)
+    checks.virtualPluginServed = virtHtml.status === 200 && virtBundle.status === 200
+  } finally {
+    ctx.protocol.clearVirtualPlugin(tempId)
+  }
 
-  // 5) 最多等待 4s 以接收来自真实渲染进程的 client-kernel:healthy 心跳
+  // 4) 最多等待 4s 以接收来自真实渲染进程的 client-kernel:healthy 心跳
   const deadline = Date.now() + 4000
   while (!heartbeatReceived && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 100))
   }
   checks.rendererHeartbeat = heartbeatReceived
-
-  // 6) 短暂等待 builtin.clock-note Tier 1 iframe 上报已挂载
-  const mountDeadline = Date.now() + 4000
-  let clockMounted = false
-  while (!clockMounted && Date.now() < mountDeadline) {
-    const p = ctx.sandboxHost.getPlugin('builtin.clock-note')
-    if (p?.lastMountedAt) {
-      clockMounted = true
-      break
-    }
-    await new Promise((r) => setTimeout(r, 150))
-  }
-  checks.tier1IframeMounted = clockMounted
 
   // 7) 验证桌面窗口覆盖主显示器完整范围
   const primaryBundle = getPrimaryBundle()
@@ -5415,7 +6598,6 @@ async function runSmokeVerification(): Promise<void> {
     process.platform !== 'win32' || Boolean(physRect && physRect.y === Math.round(primaryBounds.y * sf))
 
   const allOk = Object.values(checks).every(Boolean)
-  const clockState = ctx.sandboxHost.getPlugin('builtin.clock-note')
   console.log(
     JSON.stringify(
       {
@@ -5425,14 +6607,6 @@ async function runSmokeVerification(): Promise<void> {
         windowBounds: winBounds,
         topbarBounds: barBounds,
         desktopPhysicalRect: physRect,
-        clockNote: clockState
-          ? {
-              status: clockState.status,
-              lastMountedAt: clockState.lastMountedAt,
-              lastError: clockState.lastError,
-              lastErrorStack: clockState.lastErrorStack,
-            }
-          : null,
       },
       null,
       2
@@ -5649,14 +6823,18 @@ app.whenReady().then(async () => {
   })
 
   if (!isSmokeTest) {
-    const primaryBundle = getPrimaryBundle()
-    if (!primaryBundle?.topbarWindow || primaryBundle.topbarWindow.isDestroyed()) {
-      void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
-        const wm = hostCtx?.get('wm')
-        if (!isLivenessTest && wm && wm.getMode() !== 'free') {
-          wm.relayout('startup')
-        }
-      })
+    if (smartOverlayModeActive) {
+      smartOverlayCoordinator.applyColdStart()
+    } else {
+      const primaryBundle = getPrimaryBundle()
+      if (!primaryBundle?.topbarWindow || primaryBundle.topbarWindow.isDestroyed()) {
+        void applyShellTaskbarMode(taskbarMode, { persist: false, resyncTopbar: false }).then(() => {
+          const wm = hostCtx?.get('wm')
+          if (!isLivenessTest && wm && wm.getMode() !== 'free') {
+            wm.relayout('startup')
+          }
+        })
+      }
     }
     createTray()
   }

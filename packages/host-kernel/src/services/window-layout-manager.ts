@@ -1004,7 +1004,7 @@ export class WindowLayoutManager {
     }
     const wasDesktopParted = deck.phase === 'desktop'
     const resetPhase: DeckPhase = this.isPrimaryDeckDisplay(displayId) ? 'home' : 'deck'
-    if (nextMode === 'free') {
+    if (nextMode === 'free' || nextMode === 'smart-overlay') {
       if (deck.savedPreDeckRects.size > 0) {
         this.restorePreDeckRects(displayId)
       } else if (wasDesktopParted) {
@@ -2094,6 +2094,7 @@ export class WindowLayoutManager {
   }
 
   getEffectiveMode(displayId: string): LayoutMode | string {
+    if (this.mode === 'smart-overlay') return 'smart-overlay'
     const display = this.getDisplayById(displayId)
     if (display) {
       const override = this.deps.getMonitorsConfig?.()?.perMonitor?.[display.displayKey]?.windowLayoutMode
@@ -2103,10 +2104,14 @@ export class WindowLayoutManager {
   }
 
   private hasActiveLayout(): boolean {
+    if (this.mode === 'smart-overlay') return false
     if (!this.hasDisplayTopology()) return this.mode !== 'free'
     const ids = this.getManagedDisplayIds()
     if (ids.length === 0) return this.mode !== 'free'
-    return ids.some((id) => this.getEffectiveMode(id) !== 'free')
+    return ids.some((id) => {
+      const m = this.getEffectiveMode(id)
+      return m !== 'free' && m !== 'smart-overlay'
+    })
   }
 
   private recomputeManagedCount(): void {
@@ -2188,12 +2193,19 @@ export class WindowLayoutManager {
       { id: 'free', label: '自由窗口' },
       { id: 'tiling', label: 'Dwindle 平铺' },
       { id: 'agent-deck', label: '智能优先模式' },
+      { id: 'smart-overlay', label: '智能叠加模式' },
       ...Array.from(this.strategies.values()).map((s) => ({ id: s.id, label: s.label })),
     ]
   }
 
   hasStrategy(id: string): boolean {
-    return id === 'free' || id === 'tiling' || id === 'agent-deck' || this.strategies.has(id)
+    return (
+      id === 'free' ||
+      id === 'tiling' ||
+      id === 'agent-deck' ||
+      id === 'smart-overlay' ||
+      this.strategies.has(id)
+    )
   }
 
   private clearRelayoutTimer(): void {
@@ -2779,9 +2791,18 @@ export class WindowLayoutManager {
       }
     }
 
-    const anyActive = managedIds.some((id) => this.getEffectiveMode(id) !== 'free')
+    const anyActive =
+      nextMode !== 'smart-overlay' &&
+      managedIds.some((id) => {
+        const m = this.getEffectiveMode(id)
+        return m !== 'free' && m !== 'smart-overlay'
+      })
     if (anyActive) {
       return this.relayout(`mode-change:${nextMode}`)
+    }
+    if (nextMode === 'smart-overlay') {
+      this.trees.clear()
+      this.maximizedByDisplay.clear()
     }
     this.managedCount = 0
     this.managedCountByDisplay.clear()
@@ -3976,6 +3997,13 @@ export class WindowLayoutManager {
   }
 
   relayout(reason = 'manual'): WindowManagerState {
+    if (this.mode === 'smart-overlay') {
+      this.managedCount = 0
+      this.managedCountByDisplay.clear()
+      this.lastAction = reason
+      this.deps.emitState(this.getState())
+      return this.getState()
+    }
     const topology = this.hasDisplayTopology()
     if (!topology && this.mode === 'free') {
       this.managedCount = 0
@@ -4493,6 +4521,7 @@ export class WindowLayoutManager {
   }
 
   handleWinEvent(ev: AltTabHookEvent, options?: { skipDisplayActivity?: boolean }): void {
+    if (this.mode === 'smart-overlay') return
     if (ev.type === 'win-foreground') {
       if (this.shouldDeferPassiveForeground(ev, options)) {
         return

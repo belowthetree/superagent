@@ -4,6 +4,8 @@ import {
   WindowRuleListSchema,
   computeFocusBorderOverlayLayout,
   isDisplayManaged,
+  isPerMonitorLayoutMode,
+  isSmartOverlayMode,
   resolveDisplayTopbarMode,
   type DeckConfig,
   type DeckPhase,
@@ -14,6 +16,7 @@ import {
   type FocusBorderState,
   type HyprDirection,
   type LayoutMode,
+  type PerMonitorLayoutMode,
   type SimpleRect,
   type ShowDesktopScope,
   type SnapPreviewState,
@@ -37,8 +40,8 @@ export interface WindowManagerPluginInit {
   snapPreviewEnabled?: boolean
 }
 
-function isPersistedLayoutMode(v: string): v is LayoutMode {
-  return v === 'free' || v === 'tiling' || v === 'grid' || v === 'monocle' || v === 'agent-deck'
+function isPersistedLayoutMode(v: string): v is PerMonitorLayoutMode {
+  return isPerMonitorLayoutMode(v)
 }
 
 function focusBorderEquals(a: FocusBorderState, b: FocusBorderState): boolean {
@@ -414,13 +417,18 @@ export class WindowManagerService extends Service implements WindowManagerServic
       'wm.setDisplayMode',
       async (displayKey: string, mode: LayoutMode | null) => {
         if (!displayKey) return this.getState()
+        if (isSmartOverlayMode(mode)) {
+          throw new Error(
+            `Monitor "${displayKey}" cannot override windowLayoutMode to "smart-overlay"; smart-overlay is a global mode.`
+          )
+        }
         await this.ownerCtx.configPatch.applyPatch((p) => {
           const nextMonitors = {
             ...(p.monitors ?? {}),
             perMonitor: { ...(p.monitors?.perMonitor ?? {}) },
           }
           const prevEntry = { ...(nextMonitors.perMonitor[displayKey] ?? {}) }
-          if (mode && isPersistedLayoutMode(mode)) {
+          if (mode && isPerMonitorLayoutMode(mode)) {
             prevEntry.windowLayoutMode = mode
             nextMonitors.perMonitor[displayKey] = prevEntry
           } else {
@@ -464,21 +472,34 @@ export class WindowManagerService extends Service implements WindowManagerServic
   }
 
   async setMode(mode: LayoutMode | string): Promise<WindowManagerState> {
+    const prevMode = this.getMode()
     const safeMode = this.state.layoutManager.hasStrategy(mode) ? mode : 'free'
+    const changing = prevMode !== safeMode
     if (safeMode === 'tiling') {
       this.ownerCtx.get('switcher')?.cancel()
+    }
+    if (changing) {
+      await this.ownerCtx.hostDeps.onBeforeLayoutModeChange?.(prevMode, safeMode)
     }
     const st = this.state.layoutManager.setMode(safeMode)
     this.syncTilingHotkeys()
     this.syncFocusBorderWatch()
-    this.ownerCtx.hostDeps.refreshTrayMenu?.()
-    if (isPersistedLayoutMode(safeMode)) {
+    const persistedMode: LayoutMode | null = isPerMonitorLayoutMode(safeMode)
+      ? safeMode
+      : isSmartOverlayMode(safeMode)
+        ? 'smart-overlay'
+        : null
+    if (persistedMode) {
       await this.ownerCtx.configPatch.applyPatch((p) => {
-        p.windowLayoutMode = safeMode
+        p.windowLayoutMode = persistedMode
         return p
       })
-      this.ownerCtx.gateway.broadcast('shell:set-layout-mode', safeMode)
+      this.ownerCtx.gateway.broadcast('shell:set-layout-mode', persistedMode)
     }
+    if (changing) {
+      await this.ownerCtx.hostDeps.onAfterLayoutModeChange?.(prevMode, safeMode)
+    }
+    this.ownerCtx.hostDeps.refreshTrayMenu?.()
     return st
   }
 
@@ -772,6 +793,27 @@ export class WindowManagerService extends Service implements WindowManagerServic
   }
 
   syncTilingHotkeys(): void {
+    if (this.getMode() === 'smart-overlay') {
+      while (this.state.tilingHotkeyDisposers.length > 0) {
+        const dispose = this.state.tilingHotkeyDisposers.pop()
+        try {
+          dispose?.()
+        } catch {
+          // 忽略
+        }
+      }
+      if (this.ownerCtx.hostDeps.isExplorerDeckOpen?.()) {
+        this.ownerCtx.hostDeps.closeExplorerDeck?.({ immediate: true, restoreFocus: false })
+      }
+      // Do not clobber winArrowEnabled/winArrowHorizontalOnly managed by OverlayDrawerController.
+      this.ownerCtx.osBridge.setHookProfile({
+        tilingWinEnabled: false,
+        winEEnabled: false,
+        winWEnabled: false,
+        winQEnabled: false,
+      })
+      return
+    }
     this.clearTilingHotkeys()
     const deps = this.ownerCtx.hostDeps
     if (deps.isSmokeTest || deps.isPanicActive?.()) return

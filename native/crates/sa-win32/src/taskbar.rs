@@ -41,6 +41,43 @@ impl TaskbarModeArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppBarEdge {
+    #[default]
+    Top,
+    Bottom,
+}
+
+impl AppBarEdge {
+    pub fn from_str_lossy(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("bottom") => Self::Bottom,
+            _ => Self::Top,
+        }
+    }
+}
+
+pub fn compute_appbar_target_rect(
+    rect_px: sa_core::RectPx,
+    edge: AppBarEdge,
+) -> sa_core::RectPx {
+    let height_px = (rect_px.bottom - rect_px.top).max(16);
+    match edge {
+        AppBarEdge::Top => sa_core::RectPx {
+            left: rect_px.left,
+            top: rect_px.top,
+            right: rect_px.right,
+            bottom: rect_px.top + height_px,
+        },
+        AppBarEdge::Bottom => sa_core::RectPx {
+            left: rect_px.left,
+            top: rect_px.bottom - height_px,
+            right: rect_px.right,
+            bottom: rect_px.bottom,
+        },
+    }
+}
+
 pub trait ExplorerQueueCallbacks: Send + Sync + 'static {
     fn on_appbar_notify(&self, display_id: String, code: u32, lparam: i64);
     fn on_taskbar_status(&self, status: sa_protocol::messages::TaskbarMirrorState);
@@ -50,7 +87,10 @@ pub trait ExplorerQueueCallbacks: Send + Sync + 'static {
 
 #[cfg(windows)]
 mod imp {
-    use super::{ExplorerQueueCallbacks, ShellTrayAtomics, TaskbarModeArg};
+    use super::{
+        compute_appbar_target_rect, AppBarEdge, ExplorerQueueCallbacks, ShellTrayAtomics,
+        TaskbarModeArg,
+    };
     use sa_core::{
         compute_follow_room_moves, ModifiedTaskbarWindow, RectPx, TaskbarTakeoverLedger,
         TaskbarVisibilityDetail, WindowRoomCandidate, TASKBAR_LEDGER_SCHEMA_VERSION,
@@ -81,8 +121,8 @@ mod imp {
         GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     };
     use windows::Win32::UI::Shell::{
-        SHAppBarMessage, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
-        ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
+        SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
+        ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
@@ -626,6 +666,7 @@ mod imp {
         display_id: String,
         host_hwnd: HWND,
         external_hwnd: Option<u64>,
+        edge: AppBarEdge,
         rect_px: RectPx,
     }
 
@@ -647,6 +688,7 @@ mod imp {
         RegisterAppBar {
             display_id: String,
             rect_px: RectPx,
+            edge: AppBarEdge,
             reply: tokio::sync::oneshot::Sender<Result<RectPx, String>>,
         },
         UnregisterAppBar {
@@ -1025,23 +1067,38 @@ mod imp {
             Ok(hwnd)
         }
 
-        fn register_appbar(&mut self, display_id: String, rect_px: RectPx) -> Result<RectPx, String> {
+        fn register_appbar(
+            &mut self,
+            display_id: String,
+            rect_px: RectPx,
+            edge: AppBarEdge,
+        ) -> Result<RectPx, String> {
             if !self.has_shell_lock {
-                return Ok(rect_px);
+                return Ok(compute_appbar_target_rect(rect_px, edge));
             }
-            let height_px = (rect_px.bottom - rect_px.top).max(16);
+            if let Some(existing) = self.appbars.get(&display_id) {
+                if existing.edge != edge {
+                    self.unregister_appbar(&display_id);
+                }
+            }
+            let target_rect = compute_appbar_target_rect(rect_px, edge);
+            let height_px = (target_rect.bottom - target_rect.top).max(16);
+            let win_edge = match edge {
+                AppBarEdge::Top => ABE_TOP,
+                AppBarEdge::Bottom => ABE_BOTTOM,
+            };
             let already = self.appbars.contains_key(&display_id);
             let host_hwnd = self.ensure_host_window(&display_id)?;
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
                 hWnd: host_hwnd,
                 uCallbackMessage: WM_USER_APPBAR,
-                uEdge: ABE_TOP,
+                uEdge: win_edge,
                 rc: RECT {
-                    left: rect_px.left,
-                    top: rect_px.top,
-                    right: rect_px.right,
-                    bottom: rect_px.top + height_px,
+                    left: target_rect.left,
+                    top: target_rect.top,
+                    right: target_rect.right,
+                    bottom: target_rect.bottom,
                 },
                 lParam: LPARAM(0),
             };
@@ -1050,9 +1107,16 @@ mod imp {
                     SHAppBarMessage(ABM_NEW, &mut abd);
                 }
                 SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                abd.rc.left = rect_px.left;
-                abd.rc.right = rect_px.right;
-                abd.rc.bottom = abd.rc.top + height_px;
+                abd.rc.left = target_rect.left;
+                abd.rc.right = target_rect.right;
+                match edge {
+                    AppBarEdge::Top => {
+                        abd.rc.bottom = abd.rc.top + height_px;
+                    }
+                    AppBarEdge::Bottom => {
+                        abd.rc.top = abd.rc.bottom - height_px;
+                    }
+                }
                 SHAppBarMessage(ABM_SETPOS, &mut abd);
             }
             let final_rect = RectPx {
@@ -1067,6 +1131,7 @@ mod imp {
                     display_id,
                     host_hwnd,
                     external_hwnd: None,
+                    edge,
                     rect_px: final_rect,
                 },
             );
@@ -1078,11 +1143,15 @@ mod imp {
                 return false;
             };
             self.hwnd_to_display.remove(&(entry.host_hwnd.0 as usize));
+            let win_edge = match entry.edge {
+                AppBarEdge::Top => ABE_TOP,
+                AppBarEdge::Bottom => ABE_BOTTOM,
+            };
             unsafe {
                 let mut abd = APPBARDATA {
                     cbSize: std::mem::size_of::<APPBARDATA>() as u32,
                     hWnd: entry.host_hwnd,
-                    uEdge: ABE_TOP,
+                    uEdge: win_edge,
                     ..Default::default()
                 };
                 SHAppBarMessage(ABM_REMOVE, &mut abd);
@@ -1345,8 +1414,13 @@ mod imp {
                                     QueueCmd::GetTaskbarStatus { reply } => {
                                         let _ = reply.send(ctx.build_state());
                                     }
-                                    QueueCmd::RegisterAppBar { display_id, rect_px, reply } => {
-                                        let _ = reply.send(ctx.register_appbar(display_id, rect_px));
+                                    QueueCmd::RegisterAppBar {
+                                        display_id,
+                                        rect_px,
+                                        edge,
+                                        reply,
+                                    } => {
+                                        let _ = reply.send(ctx.register_appbar(display_id, rect_px, edge));
                                     }
                                     QueueCmd::UnregisterAppBar { display_id, reply } => {
                                         let _ = reply.send(ctx.unregister_appbar(&display_id));
@@ -1475,11 +1549,13 @@ mod imp {
             &self,
             display_id: String,
             rect_px: RectPx,
+            edge: AppBarEdge,
         ) -> tokio::sync::oneshot::Receiver<Result<RectPx, String>> {
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.send_cmd(QueueCmd::RegisterAppBar {
                 display_id,
                 rect_px,
+                edge,
                 reply: tx,
             });
             rx
@@ -1599,9 +1675,10 @@ impl ExplorerQueue {
         &self,
         _display_id: String,
         rect_px: sa_core::RectPx,
+        edge: AppBarEdge,
     ) -> tokio::sync::oneshot::Receiver<Result<sa_core::RectPx, String>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = tx.send(Ok(rect_px));
+        let _ = tx.send(Ok(compute_appbar_target_rect(rect_px, edge)));
         rx
     }
     pub fn unregister_appbar_async(&self, _display_id: String) -> tokio::sync::oneshot::Receiver<bool> {
@@ -1630,4 +1707,46 @@ impl ExplorerQueue {
 #[cfg(not(windows))]
 pub fn restore_from_ledger_or_props(_userdata_dir: &str) -> Result<bool, String> {
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_appbar_target_rect, AppBarEdge};
+    use sa_core::RectPx;
+
+    #[test]
+    fn parses_appbar_edge_with_top_default() {
+        assert_eq!(AppBarEdge::from_str_lossy(None), AppBarEdge::Top);
+        assert_eq!(AppBarEdge::from_str_lossy(Some("top")), AppBarEdge::Top);
+        assert_eq!(AppBarEdge::from_str_lossy(Some("BOTTOM")), AppBarEdge::Bottom);
+        assert_eq!(AppBarEdge::from_str_lossy(Some(" bottom ")), AppBarEdge::Bottom);
+        assert_eq!(AppBarEdge::from_str_lossy(Some("unknown")), AppBarEdge::Top);
+    }
+
+    #[test]
+    fn computes_top_and_bottom_appbar_rects_with_min_height_clamp() {
+        let top = compute_appbar_target_rect(
+            RectPx { left: 0, top: 0, right: 1920, bottom: 40 },
+            AppBarEdge::Top,
+        );
+        assert_eq!(top, RectPx { left: 0, top: 0, right: 1920, bottom: 40 });
+
+        let bottom = compute_appbar_target_rect(
+            RectPx { left: -1920, top: 1020, right: 0, bottom: 1080 },
+            AppBarEdge::Bottom,
+        );
+        assert_eq!(bottom, RectPx { left: -1920, top: 1020, right: 0, bottom: 1080 });
+
+        let clamped_top = compute_appbar_target_rect(
+            RectPx { left: 0, top: 10, right: 800, bottom: 14 },
+            AppBarEdge::Top,
+        );
+        assert_eq!(clamped_top, RectPx { left: 0, top: 10, right: 800, bottom: 26 });
+
+        let clamped_bottom = compute_appbar_target_rect(
+            RectPx { left: 0, top: 1075, right: 800, bottom: 1080 },
+            AppBarEdge::Bottom,
+        );
+        assert_eq!(clamped_bottom, RectPx { left: 0, top: 1064, right: 800, bottom: 1080 });
+    }
 }

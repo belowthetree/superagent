@@ -1,5 +1,15 @@
 import { z } from 'zod'
 import { PLUGIN_ID_REGEX, PLUGIN_PERMISSIONS } from './manifest'
+import { DECK_HUD_SIZE_MAX_DIP, DECK_HUD_SIZE_MIN_DIP } from './deck-layout'
+import {
+  OVERLAY_DOCK_SIZE_DEFAULT_DIP,
+  OVERLAY_DRAWER_WIDTH_RATIO_DEFAULT,
+  OVERLAY_DRAWER_WIDTH_RATIO_MAX,
+  OVERLAY_DRAWER_WIDTH_RATIO_MIN,
+  OVERLAY_WIDGET_MAX_OPEN_DEFAULT,
+  OVERLAY_WIDGET_MAX_OPEN_MAX,
+  OVERLAY_WIDGET_MAX_OPEN_MIN,
+} from './smart-overlay'
 import { SCENE_VERSION, THEME_PRESETS, migrateScene } from './scene-schema'
 import {
   NOTIFICATION_DEFAULT_DURATION_MS,
@@ -242,6 +252,159 @@ export const GridConfigSchema = z.object({
   marginX: z.number().nonnegative().default(20),
 })
 
+export const CanvasLayoutModeSchema = z.enum(['grid', 'free', 'tiling', 'monocle'])
+
+export const PerMonitorLayoutModeSchema = z.enum([
+  'grid',
+  'free',
+  'tiling',
+  'monocle',
+  'agent-deck',
+])
+
+export const LayoutModeSchema = z.enum([
+  'grid',
+  'free',
+  'tiling',
+  'monocle',
+  'agent-deck',
+  'smart-overlay',
+])
+
+export const WindowRoleSchema = z.enum([
+  'desktop',
+  'topbar',
+  'overlay',
+  'recovery',
+  'agent-home',
+  'agent-settings',
+  'explorer',
+  'edge-dock',
+  'parked-window',
+  'tray-popup',
+  'overlay-dock',
+  'widget-window',
+])
+
+export const PerMonitorConfigSchema = z.object({
+  managed: z.boolean().optional(),
+  topbar: z.enum(['full', 'minimal', 'none']).optional(),
+  windowLayoutMode: PerMonitorLayoutModeSchema.optional(),
+})
+
+export const MonitorsConfigSchema = z.object({
+  mode: z.enum(['all-managed', 'primary-only', 'custom']).default('all-managed'),
+  activeOverlayTarget: z.enum(['cursor', 'focused-window', 'primary']).default('focused-window'),
+  showDesktopScope: z.enum(['all', 'active-monitor']).default('all'),
+  secondaryTopbar: z.enum(['full', 'minimal', 'none']).default('minimal'),
+  perMonitor: z.record(z.string(), PerMonitorConfigSchema).default({}),
+})
+
+export const OverlayDrawerPhaseSchema = z.enum(['retracted', 'home', 'router-viewer'])
+
+export const OverlayRetractedEdgeModeSchema = z.enum(['thin-handle', 'hidden', 'peek'])
+
+export const OverlayDockPositionSchema = z.enum([
+  'top-center',
+  'bottom-center',
+  'left-center',
+  'right-center',
+])
+
+export const OverlayDockAutoHideModeSchema = z.enum(['hover', 'always-visible'])
+
+export const OverlayDrawerDisplayTargetSchema = z.enum(['primary', 'active'])
+
+export const SmartOverlayDockConfigSchema = z.object({
+  position: OverlayDockPositionSchema.default('bottom-center'),
+  autoHide: OverlayDockAutoHideModeSchema.default('always-visible'),
+  size: z
+    .number()
+    .finite()
+    .min(DECK_HUD_SIZE_MIN_DIP)
+    .max(DECK_HUD_SIZE_MAX_DIP)
+    .default(OVERLAY_DOCK_SIZE_DEFAULT_DIP),
+  fullscreenAutoHide: z.boolean().default(true),
+  hideOnMaximized: z.boolean().default(true),
+})
+
+export const SmartOverlayWidgetsConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  defaultPinned: z.boolean().default(false),
+  maxOpenWindows: z
+    .number()
+    .int()
+    .min(OVERLAY_WIDGET_MAX_OPEN_MIN)
+    .max(OVERLAY_WIDGET_MAX_OPEN_MAX)
+    .default(OVERLAY_WIDGET_MAX_OPEN_DEFAULT),
+})
+
+export const SmartOverlayConfigSchema = z.object({
+  pagerSide: z.enum(['right', 'left']).optional(),
+  retractedEdgeMode: OverlayRetractedEdgeModeSchema.default('thin-handle'),
+  drawerWidthRatio: z
+    .number()
+    .finite()
+    .min(OVERLAY_DRAWER_WIDTH_RATIO_MIN)
+    .max(OVERLAY_DRAWER_WIDTH_RATIO_MAX)
+    .default(OVERLAY_DRAWER_WIDTH_RATIO_DEFAULT),
+  autoRetractOnBlur: z.boolean().default(true),
+  globalWinArrowPull: z.boolean().default(false),
+  drawerDisplayTarget: OverlayDrawerDisplayTargetSchema.default('primary'),
+  dock: SmartOverlayDockConfigSchema.default({
+    position: 'bottom-center',
+    autoHide: 'always-visible',
+    size: OVERLAY_DOCK_SIZE_DEFAULT_DIP,
+    fullscreenAutoHide: true,
+    hideOnMaximized: true,
+  }),
+  widgets: SmartOverlayWidgetsConfigSchema.default({
+    enabled: true,
+    defaultPinned: false,
+    maxOpenWindows: OVERLAY_WIDGET_MAX_OPEN_DEFAULT,
+  }),
+})
+
+export const SmartOverlayDockConfigPatchSchema = z.object({
+  position: OverlayDockPositionSchema.optional(),
+  autoHide: OverlayDockAutoHideModeSchema.optional(),
+  size: z
+    .number()
+    .finite()
+    .min(DECK_HUD_SIZE_MIN_DIP)
+    .max(DECK_HUD_SIZE_MAX_DIP)
+    .optional(),
+  fullscreenAutoHide: z.boolean().optional(),
+  hideOnMaximized: z.boolean().optional(),
+})
+
+export const SmartOverlayWidgetsConfigPatchSchema = z.object({
+  enabled: z.boolean().optional(),
+  defaultPinned: z.boolean().optional(),
+  maxOpenWindows: z
+    .number()
+    .int()
+    .min(OVERLAY_WIDGET_MAX_OPEN_MIN)
+    .max(OVERLAY_WIDGET_MAX_OPEN_MAX)
+    .optional(),
+})
+
+export const SmartOverlayConfigPatchSchema = z.object({
+  pagerSide: z.enum(['right', 'left']).nullable().optional(),
+  retractedEdgeMode: OverlayRetractedEdgeModeSchema.optional(),
+  drawerWidthRatio: z
+    .number()
+    .finite()
+    .min(OVERLAY_DRAWER_WIDTH_RATIO_MIN)
+    .max(OVERLAY_DRAWER_WIDTH_RATIO_MAX)
+    .optional(),
+  autoRetractOnBlur: z.boolean().optional(),
+  globalWinArrowPull: z.boolean().optional(),
+  drawerDisplayTarget: OverlayDrawerDisplayTargetSchema.optional(),
+  dock: SmartOverlayDockConfigPatchSchema.optional(),
+  widgets: SmartOverlayWidgetsConfigPatchSchema.optional(),
+})
+
 export const SceneNodeSchema = z.object({
   id: z.string().min(1),
   pluginId: z.string().min(1),
@@ -253,6 +416,7 @@ export const SceneNodeSchema = z.object({
   frameless: z.boolean().default(false),
   locked: z.boolean().default(false),
   visible: z.boolean().default(true),
+  overlayPinned: z.boolean().optional(),
   props: z.record(z.string(), z.unknown()).default({}),
   displayKey: z.string().min(1).optional(),
 })

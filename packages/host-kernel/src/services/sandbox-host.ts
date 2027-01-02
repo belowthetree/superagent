@@ -58,6 +58,8 @@ interface Tier2Runtime {
   bounds: { x: number; y: number; width: number; height: number }
   /** 子 WebContentsView 当前挂载的目标显示器（undefined 表示主屏）。 */
   displayId?: string
+  /** 当前承载该视图的宿主窗口（#desktop / #widget-window / #edge-dock）。 */
+  hostWindow?: Electron.BrowserWindow | null
 }
 
 interface PluginEntry {
@@ -108,11 +110,19 @@ export class SandboxHostService extends Service {
   private readonly plugins = new Map<string, PluginEntry>()
   private readonly pendingPermissions = new Map<
     string,
-    { resolve: (decision: PermissionDecision) => void; timer: NodeJS.Timeout }
+    {
+      prompt: PermissionPromptRequest
+      resolve: (decision: PermissionDecision) => void
+      timer: NodeJS.Timeout
+    }
   >()
   private readonly pendingBundleImports = new Map<
     string,
-    { resolve: (decision: BundleImportDecision) => void; timer: NodeJS.Timeout }
+    {
+      prompt: BundleImportPromptRequest
+      resolve: (decision: BundleImportDecision) => void
+      timer: NodeJS.Timeout
+    }
   >()
   private readonly pendingTriggerCommands = new Map<
     string,
@@ -142,16 +152,19 @@ export class SandboxHostService extends Service {
         clearInterval(this.watchdogState.timer)
         this.watchdogState.timer = null
       }
-      for (const [, p] of this.pendingPermissions) {
+      for (const [requestId, p] of this.pendingPermissions) {
         clearTimeout(p.timer)
+        this.ownerCtx.gateway.broadcast('permission:settled', { requestId })
         p.resolve('deny')
       }
       this.pendingPermissions.clear()
-      for (const [, p] of this.pendingBundleImports) {
+      for (const [requestId, p] of this.pendingBundleImports) {
         clearTimeout(p.timer)
+        this.ownerCtx.gateway.broadcast('bundle-import:settled', { requestId })
         p.resolve('deny')
       }
       this.pendingBundleImports.clear()
+      this.notifyModalPromptState()
       for (const [, p] of this.pendingTriggerCommands) {
         clearTimeout(p.timer)
         p.resolve({ ok: false, error: 'SandboxHost disposed' })
@@ -199,6 +212,7 @@ export class SandboxHostService extends Service {
     gw.expose('sandbox.tier2.pushProps', (pluginId: string, props: Record<string, unknown>) =>
       this.pushPropsToTier2(pluginId, props)
     )
+    gw.expose('sandbox.getPendingModalPrompts', () => this.getPendingModalPrompts())
     gw.expose('permission.respond', (requestId: string, decision: PermissionDecision) =>
       this.resolvePermissionPrompt(requestId, decision)
     )
@@ -620,14 +634,17 @@ export class SandboxHostService extends Service {
       permission,
       detail,
     }
-    this.ownerCtx.gateway.broadcast('permission:prompt', prompt)
-
     const decision = await new Promise<PermissionDecision>((resolve) => {
       const timer = setTimeout(() => {
         this.pendingPermissions.delete(requestId)
+        this.ownerCtx.gateway.broadcast('permission:settled', { requestId })
+        this.notifyModalPromptState()
         resolve('deny')
       }, 60000)
-      this.pendingPermissions.set(requestId, { resolve, timer })
+      this.pendingPermissions.set(requestId, { prompt, resolve, timer })
+      // 先入队再激活主屏 #overlay 交互态，最后广播弹窗事件，避免竞态与死锁。
+      this.notifyModalPromptState()
+      this.ownerCtx.gateway.broadcast('permission:prompt', prompt)
     })
 
     if (decision === 'allow-always') {
@@ -646,8 +663,25 @@ export class SandboxHostService extends Service {
     if (!pending) return false
     clearTimeout(pending.timer)
     this.pendingPermissions.delete(requestId)
+    this.ownerCtx.gateway.broadcast('permission:settled', { requestId })
+    this.notifyModalPromptState()
     pending.resolve(decision)
     return true
+  }
+
+  getPendingModalPrompts(): {
+    permissions: PermissionPromptRequest[]
+    bundleImports: BundleImportPromptRequest[]
+  } {
+    return {
+      permissions: Array.from(this.pendingPermissions.values(), (item) => item.prompt),
+      bundleImports: Array.from(this.pendingBundleImports.values(), (item) => item.prompt),
+    }
+  }
+
+  private notifyModalPromptState(): void {
+    const active = this.pendingPermissions.size > 0 || this.pendingBundleImports.size > 0
+    this.ownerCtx.hostDeps.onModalPromptStateChanged?.(active)
   }
 
   async handlePluginCall(pluginId: string, method: string, args: unknown[]): Promise<unknown> {
@@ -888,6 +922,8 @@ export class SandboxHostService extends Service {
     if (entry?.state.manifest.mountMode === 'edge-dock') {
       return this.ownerCtx.hostDeps.getEdgeDockWindow?.(pluginId) ?? null
     }
+    const widgetWin = this.ownerCtx.hostDeps.getWidgetWindowForPlugin?.(pluginId, displayId) ?? null
+    if (widgetWin && !widgetWin.isDestroyed()) return widgetWin
     return this.ownerCtx.hostDeps.getDesktopWindow?.(displayId) ?? null
   }
 
@@ -923,23 +959,29 @@ export class SandboxHostService extends Service {
     }
 
     const t2 = entry.tier2
-    if (!isEdgeDock && t2.view && !t2.view.webContents.isDestroyed() && t2.displayId !== displayId) {
-      // 无缝跨屏重新挂载：从旧 desktopWindow 分离并挂载到目标显示器窗口，
-      // 无需重启 Tier 2 渲染进程或 worker 进程。
+    if (
+      !isEdgeDock &&
+      t2.view &&
+      !t2.view.webContents.isDestroyed() &&
+      (t2.hostWindow !== hostWin || t2.displayId !== displayId)
+    ) {
+      // 无缝跨屏/跨宿主窗口重新挂载（#desktop <-> #widget-window），
+      // 无需重启 Tier 2 渲染进程或 utilityProcess worker。
       const oldDisplayId = t2.displayId
-      const oldWin = oldDisplayId
-        ? this.ownerCtx.hostDeps.getDesktopWindow?.(oldDisplayId)
-        : null
+      const oldWin =
+        t2.hostWindow ??
+        (oldDisplayId ? this.ownerCtx.hostDeps.getDesktopWindow?.(oldDisplayId) : null)
       try {
         if (oldWin && oldWin !== hostWin && !oldWin.isDestroyed()) {
           oldWin.contentView.removeChildView(t2.view)
         }
-        if (oldWin !== hostWin || !oldDisplayId) {
+        if (oldWin !== hostWin || !t2.hostWindow) {
           hostWin.contentView.addChildView(t2.view)
         }
+        t2.hostWindow = hostWin
         t2.displayId = displayId
       } catch {
-        // 忽略显示器热插拔期间瞬时的分离/挂载错误
+        // 忽略显示器热插拔或模式切换期间瞬时的分离/挂载错误
       }
     }
 
@@ -992,6 +1034,7 @@ export class SandboxHostService extends Service {
       })
 
       t2.view = view
+      t2.hostWindow = hostWin
       t2.displayId = displayId
       t2.lastPongTs = Date.now()
       t2.missedPings = 0
@@ -1114,13 +1157,14 @@ export class SandboxHostService extends Service {
     if (!entry?.tier2) return
     if (
       expectedDisplayId &&
-      entry.tier2.displayId &&
-      entry.tier2.displayId !== expectedDisplayId
+      (!entry.tier2.hostWindow ||
+        (entry.tier2.displayId && entry.tier2.displayId !== expectedDisplayId))
     ) {
-      // 视图已被重新挂载到其他显示器；忽略过期的卸载请求。
+      // 视图已分离待迁移或已被重新挂载到其他显示器；忽略过期的卸载请求。
       return
     }
-    const hostWin = this.getHostWindowForPlugin(pluginId, entry.tier2.displayId)
+    const hostWin =
+      entry.tier2.hostWindow ?? this.getHostWindowForPlugin(pluginId, entry.tier2.displayId)
     if (entry.tier2.view) {
       try {
         if (hostWin && !hostWin.isDestroyed()) {
@@ -1143,6 +1187,7 @@ export class SandboxHostService extends Service {
       entry.tier2.worker = null
       entry.state.workerPid = undefined
     }
+    entry.tier2.hostWindow = null
     entry.tier2.displayId = undefined
     for (const unsub of entry.busUnsubs.values()) {
       unsub()
@@ -1155,6 +1200,24 @@ export class SandboxHostService extends Service {
    * 分离（不关闭）即将销毁的显示器上托管的所有 Tier 2 视图。
    * 渲染进程与 worker 保持存活，以便主桌面重新挂载它们。
    */
+  detachTier2View(pluginId: string, expectedHostWin?: Electron.BrowserWindow | null): boolean {
+    const entry = this.plugins.get(pluginId)
+    const t2 = entry?.tier2
+    if (!t2?.view) return false
+    const hostWin = t2.hostWindow ?? this.getHostWindowForPlugin(pluginId, t2.displayId)
+    if (expectedHostWin && hostWin && hostWin !== expectedHostWin) return false
+    try {
+      if (hostWin && !hostWin.isDestroyed()) {
+        hostWin.contentView.removeChildView(t2.view)
+      }
+    } catch {
+      // 忽略分离期间的瞬时错误
+    }
+    t2.hostWindow = null
+    t2.displayId = undefined
+    return true
+  }
+
   detachTier2ViewsForDisplay(displayId: string): number {
     const desktopWin = this.ownerCtx.hostDeps.getDesktopWindow?.(displayId)
     let detached = 0
@@ -1162,13 +1225,37 @@ export class SandboxHostService extends Service {
       if (entry.state.manifest.mountMode === 'edge-dock') continue
       const t2 = entry.tier2
       if (!t2?.view || t2.displayId !== displayId) continue
+      const hostWin = t2.hostWindow ?? desktopWin
       try {
-        if (desktopWin && !desktopWin.isDestroyed()) {
-          desktopWin.contentView.removeChildView(t2.view)
+        if (hostWin && !hostWin.isDestroyed()) {
+          hostWin.contentView.removeChildView(t2.view)
         }
       } catch {
         // 忽略显示器热拔出期间瞬时的分离错误
       }
+      t2.hostWindow = null
+      t2.displayId = undefined
+      detached += 1
+    }
+    return detached
+  }
+
+  detachAllDesktopTier2Views(): number {
+    let detached = 0
+    for (const entry of this.plugins.values()) {
+      if (entry.state.manifest.mountMode === 'edge-dock') continue
+      const t2 = entry.tier2
+      if (!t2?.view) continue
+      const hostWin =
+        t2.hostWindow ?? this.getHostWindowForPlugin(entry.state.manifest.id, t2.displayId)
+      try {
+        if (hostWin && !hostWin.isDestroyed()) {
+          hostWin.contentView.removeChildView(t2.view)
+        }
+      } catch {
+        // 忽略模式切换期间瞬时的分离错误
+      }
+      t2.hostWindow = null
       t2.displayId = undefined
       detached += 1
     }
@@ -1176,7 +1263,9 @@ export class SandboxHostService extends Service {
   }
 
   private terminateTier2Entry(entry: PluginEntry): void {
-    const hostWin = this.getHostWindowForPlugin(entry.state.manifest.id, entry.tier2?.displayId)
+    const hostWin =
+      entry.tier2?.hostWindow ??
+      this.getHostWindowForPlugin(entry.state.manifest.id, entry.tier2?.displayId)
     if (entry.tier2?.view) {
       try {
         if (hostWin && !hostWin.isDestroyed()) {
@@ -1190,6 +1279,7 @@ export class SandboxHostService extends Service {
         // 忽略
       }
       entry.tier2.view = null
+      entry.tier2.hostWindow = null
     }
     if (entry.tier2?.worker) {
       try {
@@ -1465,6 +1555,8 @@ export class SandboxHostService extends Service {
     if (!pending) return false
     clearTimeout(pending.timer)
     this.pendingBundleImports.delete(requestId)
+    this.ownerCtx.gateway.broadcast('bundle-import:settled', { requestId })
+    this.notifyModalPromptState()
     pending.resolve(decision)
     return true
   }
@@ -1487,13 +1579,17 @@ export class SandboxHostService extends Service {
       assetCount: Object.keys(pkg.assets ?? {}).length,
       thirdPartyPrebuilt: pkg.manifest.buildMode === 'prebuilt-bundle',
     }
-    this.ownerCtx.gateway.broadcast('bundle-import:prompt', prompt)
     const decision = await new Promise<BundleImportDecision>((resolve) => {
       const timer = setTimeout(() => {
         this.pendingBundleImports.delete(requestId)
+        this.ownerCtx.gateway.broadcast('bundle-import:settled', { requestId })
+        this.notifyModalPromptState()
         resolve('deny')
       }, 60000)
-      this.pendingBundleImports.set(requestId, { resolve, timer })
+      this.pendingBundleImports.set(requestId, { prompt, resolve, timer })
+      // 先入队再激活主屏 #overlay 交互态，最后广播弹窗事件，避免竞态与死锁。
+      this.notifyModalPromptState()
+      this.ownerCtx.gateway.broadcast('bundle-import:prompt', prompt)
     })
     return decision === 'approve'
   }

@@ -343,9 +343,72 @@ static wchar_t* build_command_line(
   return b.data;
 }
 
+static BOOL is_existing_dir(const wchar_t* path) {
+  if (!path || path[0] == L'\0') return FALSE;
+  DWORD attrs = GetFileAttributesW(path);
+  return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static BOOL is_path_equal_or_inside(const wchar_t* candidate, const wchar_t* dir) {
+  if (!candidate || !dir || candidate[0] == L'\0' || dir[0] == L'\0') return FALSE;
+  wchar_t* candNorm = _wcsdup(candidate);
+  wchar_t* dirNorm = _wcsdup(dir);
+  if (!candNorm || !dirNorm) {
+    free(candNorm);
+    free(dirNorm);
+    return FALSE;
+  }
+  for (wchar_t* p = candNorm; *p != L'\0'; ++p) {
+    if (*p == L'/') *p = L'\\';
+  }
+  for (wchar_t* p = dirNorm; *p != L'\0'; ++p) {
+    if (*p == L'/') *p = L'\\';
+  }
+  strip_trailing_seps(candNorm);
+  strip_trailing_seps(dirNorm);
+  size_t candLen = wcslen(candNorm);
+  size_t dirLen = wcslen(dirNorm);
+  BOOL match = FALSE;
+  if (dirLen > 0 && candLen >= dirLen && _wcsnicmp(candNorm, dirNorm, dirLen) == 0) {
+    if (dirNorm[dirLen - 1] == L'\\') {
+      match = TRUE;
+    } else {
+      match = (candNorm[dirLen] == L'\0' || candNorm[dirLen] == L'\\');
+    }
+  }
+  free(candNorm);
+  free(dirNorm);
+  return match;
+}
+
+static wchar_t* resolve_safe_working_dir(
+    const wchar_t* exeDir,
+    const wchar_t* defaultUserDataDir) {
+  wchar_t* userProfile = get_env_dup(L"USERPROFILE");
+  if (userProfile) {
+    if (is_existing_dir(userProfile) && !is_path_equal_or_inside(userProfile, exeDir)) {
+      return userProfile;
+    }
+    free(userProfile);
+  }
+  if (is_existing_dir(defaultUserDataDir) && !is_path_equal_or_inside(defaultUserDataDir, exeDir)) {
+    return _wcsdup(defaultUserDataDir);
+  }
+  wchar_t tmp[MAX_PATH];
+  DWORD n = GetTempPathW(MAX_PATH, tmp);
+  if (n > 0 && n < MAX_PATH) {
+    strip_trailing_seps(tmp);
+    if (is_existing_dir(tmp) && !is_path_equal_or_inside(tmp, exeDir)) {
+      return _wcsdup(tmp);
+    }
+  }
+  return NULL;
+}
+
 static BOOL launch_runtime(
     const wchar_t* runtimeExe,
     wchar_t* cmdLine,
+    const wchar_t* workingDir,
     DWORD waitMs,
     BOOL useReadyHandshake,
     BOOL* stillRunning,
@@ -385,7 +448,7 @@ static BOOL launch_runtime(
       TRUE,
       0,
       NULL,
-      NULL,
+      workingDir,
       &si,
       &pi);
   if (hReadyEvent) {
@@ -457,7 +520,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
   wchar_t* defaultUserDataDir = resolve_default_user_data_dir(exeDir);
   wchar_t* logDir = defaultUserDataDir ? join_path(defaultUserDataDir, L"logs") : NULL;
   wchar_t* logPath = logDir ? join_path(logDir, L"startup.log") : NULL;
-  free(exeDir);
 
   BOOL runAsNode = env_is_non_empty(L"ELECTRON_RUN_AS_NODE");
   BOOL waitForever =
@@ -482,6 +544,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
       show_error_dialog(suppressDialog, msg.data);
       wbuf_free(&msg);
     }
+    free(exeDir);
     free(runtimeExe);
     free(defaultUserDataDir);
     free(logDir);
@@ -494,6 +557,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
   if (!argv) {
     append_launcher_log(defaultUserDataDir, logDir, logPath, "CommandLineToArgvW failed");
     show_error_dialog(suppressDialog, L"\u89E3\u6790\u542F\u52A8\u53C2\u6570\u5931\u8D25\u3002");
+    free(exeDir);
     free(runtimeExe);
     free(defaultUserDataDir);
     free(logDir);
@@ -502,6 +566,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
   }
 
   if (runAsNode) {
+    free(exeDir);
     wchar_t* cmdLine = build_command_line(runtimeExe, argc, argv, TRUE, FALSE, NULL);
     LocalFree(argv);
     if (!cmdLine) {
@@ -515,7 +580,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     BOOL stillRunning = FALSE;
     DWORD exitCode = 1;
     DWORD lastErr = 0;
-    BOOL started = launch_runtime(runtimeExe, cmdLine, INFINITE, FALSE, &stillRunning, &exitCode, &lastErr);
+    BOOL started = launch_runtime(runtimeExe, cmdLine, NULL, INFINITE, FALSE, &stillRunning, &exitCode, &lastErr);
     free(cmdLine);
     if (!started) {
       char errBuf[128];
@@ -527,6 +592,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     free(logDir);
     free(logPath);
     return started ? (int)exitCode : 1;
+  }
+
+  wchar_t* safeWorkDir = resolve_safe_working_dir(exeDir, defaultUserDataDir);
+  free(exeDir);
+  if (safeWorkDir) {
+    SetCurrentDirectoryW(safeWorkDir);
   }
 
   BOOL hasUserDataDir = FALSE;
@@ -550,6 +621,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     LocalFree(argv);
     append_launcher_log(defaultUserDataDir, logDir, logPath, "failed to build runtime command line");
     show_error_dialog(suppressDialog, L"\u6784\u9020\u542F\u52A8\u547D\u4EE4\u5931\u8D25\u3002");
+    free(safeWorkDir);
     free(runtimeExe);
     free(defaultUserDataDir);
     free(logDir);
@@ -560,7 +632,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
   BOOL stillRunning = FALSE;
   DWORD exitCode = 1;
   DWORD lastErr = 0;
-  BOOL started = launch_runtime(runtimeExe, cmdLine, watchMs, useReadyHandshake, &stillRunning, &exitCode, &lastErr);
+  BOOL started = launch_runtime(runtimeExe, cmdLine, safeWorkDir, watchMs, useReadyHandshake, &stillRunning, &exitCode, &lastErr);
   free(cmdLine);
 
   if (!started) {
@@ -577,6 +649,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         logPath ? logPath : L"");
     msg[(sizeof(msg) / sizeof(msg[0])) - 1] = L'\0';
     show_error_dialog(suppressDialog, msg);
+    free(safeWorkDir);
     free(runtimeExe);
     free(defaultUserDataDir);
     free(logDir);
@@ -586,6 +659,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
   if (stillRunning || exitCode == 0) {
     LocalFree(argv);
+    free(safeWorkDir);
     free(runtimeExe);
     free(defaultUserDataDir);
     free(logDir);
@@ -605,7 +679,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
     wchar_t* retryCmd = build_command_line(runtimeExe, argc, argv, FALSE, TRUE, userDataArg);
     if (retryCmd) {
-      started = launch_runtime(runtimeExe, retryCmd, watchMs, useReadyHandshake, &stillRunning, &exitCode, &lastErr);
+      started = launch_runtime(runtimeExe, retryCmd, safeWorkDir, watchMs, useReadyHandshake, &stillRunning, &exitCode, &lastErr);
       free(retryCmd);
       if (!started) {
         char errBuf[128];
@@ -614,6 +688,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         exitCode = 1;
       } else if (stillRunning || exitCode == 0) {
         LocalFree(argv);
+        free(safeWorkDir);
         free(runtimeExe);
         free(defaultUserDataDir);
         free(logDir);
@@ -639,6 +714,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
   msg[(sizeof(msg) / sizeof(msg[0])) - 1] = L'\0';
   show_error_dialog(suppressDialog, msg);
 
+  free(safeWorkDir);
   free(runtimeExe);
   free(defaultUserDataDir);
   free(logDir);

@@ -1,5 +1,5 @@
 import type { HyprDirection } from './dwindle-tree'
-import type { LayoutMode, SimpleRect } from './scene-schema'
+import type { PerMonitorLayoutMode, SimpleRect } from './scene-schema'
 import type { TaskbarMode } from './rpc-protocol'
 
 export type MonitorMode = 'all-managed' | 'primary-only' | 'custom'
@@ -23,7 +23,7 @@ export interface DisplayMetrics {
 export interface PerMonitorConfig {
   managed?: boolean
   topbar?: SecondaryTopbarMode
-  windowLayoutMode?: LayoutMode
+  windowLayoutMode?: PerMonitorLayoutMode
 }
 
 export interface MonitorsConfig {

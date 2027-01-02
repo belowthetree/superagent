@@ -45,8 +45,12 @@ import {
   DEFAULT_ROUTER_TOOL_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
   DEFAULT_SEARCH_ROUTER_MEMORY_POLICY,
+  DEFAULT_SMART_OVERLAY_CONFIG,
   LLM_API_PROTOCOL_OPTIONS,
   LOCALE_DISPLAY_NAMES,
+  OVERLAY_DOCK_SIZE_DEFAULT_DIP,
+  OVERLAY_WIDGET_MAX_OPEN_MAX,
+  OVERLAY_WIDGET_MAX_OPEN_MIN,
   THIRD_PARTY_PROVIDER_PRESETS,
   classifyToolGroup,
   computeQuotaResetCountdown,
@@ -54,6 +58,7 @@ import {
   formatModelOptionLabel,
   getQuotaCountdownTickMs,
   isLocalAgentRuntimeConfig,
+  mergeSmartOverlayConfigPatches,
   normalizeDeckHudSize,
   resolveEffectiveLocale,
   resolveReasoningForModel,
@@ -71,6 +76,7 @@ import {
   type AgentToolsPolicyConfig,
   type AppearanceState,
   type DeckConfig,
+  type DeskPatchConfig,
   type ExternalMcpAccessPreset,
   type ExternalMcpServerConfig,
   type ExternalMcpServerStatus,
@@ -90,7 +96,11 @@ import {
   type RouterSkillPolicy,
   type RouterStatusSummary,
   type RouterWorkspaceScopeMode,
+  type SmartOverlayConfig,
+  type SmartOverlayConfigPatch,
   type SubagentProfile,
+  type TaskbarMode,
+  type TaskbarStatus,
   type ThemeMode,
   type TriggerInstanceConfig,
   type TriggerInstanceStatus,
@@ -253,7 +263,7 @@ function getNavItems(l: TranslateL): Array<{ id: AgentSettingsTab; label: string
     { id: 'agents', label: l('智能体', 'Agents'), icon: Bot },
     { id: 'policy', label: l('审批与 MCP', 'Approval & MCP'), icon: Shield },
     { id: 'usage', label: l('使用情况', 'Usage'), icon: BarChart3 },
-    { id: 'deck', label: l('窗口与翻页', 'Window & Pager'), icon: Layers },
+    { id: 'deck', label: l('模式与交互', 'Mode & Interaction'), icon: Layers },
     { id: 'voice', label: l('语音输入', 'Voice Input'), icon: AudioLines },
     { id: 'remote', label: l('移动端连接', 'Mobile Remote'), icon: Smartphone },
   ]
@@ -764,6 +774,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
   const [wmMode, setWmMode] = useState<LayoutMode>('agent-deck')
   const [deckConfig, setDeckConfig] = useState<DeckConfig | null>(null)
+  const [taskbarMode, setTaskbarMode] = useState<TaskbarMode>('immersive')
+  const [smartOverlayConfig, setSmartOverlayConfig] = useState<SmartOverlayConfig>(() =>
+    structuredClone(DEFAULT_SMART_OVERLAY_CONFIG)
+  )
+  const [smartOverlayPagerSideOverride, setSmartOverlayPagerSideOverride] = useState<
+    'left' | 'right' | null
+  >(null)
+  const pendingSmartOverlayPatchRef = useRef<SmartOverlayConfigPatch | null>(null)
   const [perMonitorModes, setPerMonitorModes] = useState<Record<string, LayoutMode>>({})
 
   const [providers, setProviders] = useState<LlmProviderConfig[]>([])
@@ -954,7 +972,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
   const refreshMeta = useCallback(async () => {
     const seq = ++metaSeqRef.current
-    const [provList, activeProv, cfg, mcp, toolsList, extStatus, extTokens, wmSt, mergedCfg, appSt] = await Promise.all([
+    const [provList, activeProv, cfg, mcp, toolsList, extStatus, extTokens, wmSt, mergedCfg, patchCfg, appSt] = await Promise.all([
       rpc.invoke<LlmProviderConfig[]>('llm.listProviders').catch(() => null),
       rpc.invoke<LlmProviderConfig | null>('llm.getActiveProvider').catch(() => null),
       rpc.invoke<AgentConfig>('agent.getConfig').catch(() => null),
@@ -964,6 +982,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => null),
       rpc.invoke<WindowManagerState>('wm.getState').catch(() => null),
       rpc.invoke<MergedDeskConfig>('config.getMerged').catch(() => null),
+      rpc.invoke<DeskPatchConfig>('config.getPatch').catch(() => null),
       rpc.invoke<AppearanceState>('shell.getAppearance').catch(() => null),
     ])
     // 过期响应直接丢弃，避免慢请求用旧快照覆盖新状态
@@ -981,6 +1000,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     setMetaFailures(failures)
     if (wmSt?.mode) setWmMode(wmSt.mode)
     if (mergedCfg?.deck) setDeckConfig(mergedCfg.deck)
+    if (mergedCfg?.taskbarMode) setTaskbarMode(mergedCfg.taskbarMode)
+    if (mergedCfg?.smartOverlay) setSmartOverlayConfig(mergedCfg.smartOverlay)
+    if (patchCfg) {
+      const ps = patchCfg.smartOverlay?.pagerSide
+      setSmartOverlayPagerSideOverride(ps === 'left' || ps === 'right' ? ps : null)
+    }
     if (mergedCfg) {
       if (mergedCfg.monitors?.perMonitor) {
         const overrides: Record<string, LayoutMode> = {}
@@ -1649,6 +1674,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       rpc.on<WindowManagerState>('wm:state', (w) => {
         if (w?.mode) setWmMode(w.mode)
       }),
+      rpc.on<LayoutMode>('shell:set-layout-mode', (mode) => {
+        if (typeof mode === 'string') setWmMode(mode)
+      }),
+      rpc.on<TaskbarStatus>('os:taskbar-status', (st) => {
+        if (st?.mode) setTaskbarMode(st.mode)
+      }),
       rpc.on('router:updated', () => {
         void refreshRouters()
       }),
@@ -2003,6 +2034,83 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const handleUpdateDeckConfig = (partial: Partial<DeckConfig>) => {
     setDeckConfig((prev) => (prev ? { ...prev, ...partial } : (partial as DeckConfig)))
     persistDeckConfig(partial)
+  }
+
+  const flushSmartOverlayConfig = useDebouncedCallback(() => {
+    const batch = pendingSmartOverlayPatchRef.current
+    pendingSmartOverlayPatchRef.current = null
+    if (!batch) return
+    const seq = ++deckSeqRef.current
+    void rpc
+      .invoke<SmartOverlayConfig>('overlayDrawer.updateConfig', batch)
+      .then((next) => {
+        if (seq !== deckSeqRef.current) return
+        if (next) setSmartOverlayConfig(next)
+        deckNotice.clear()
+      })
+      .catch((err) => {
+        if (seq !== deckSeqRef.current) return
+        deckNotice.showError(
+          l('保存智能叠加设置失败：{msg}', 'Failed to save smart-overlay settings: {msg}', {
+            msg: toErrorText(err),
+          })
+        )
+      })
+  }, 200)
+
+  const handleUpdateSmartOverlayConfig = (partial: SmartOverlayConfigPatch) => {
+    if ('pagerSide' in partial) {
+      setSmartOverlayPagerSideOverride(
+        partial.pagerSide === 'left' || partial.pagerSide === 'right' ? partial.pagerSide : null
+      )
+    }
+    setSmartOverlayConfig((prev) => ({
+      ...prev,
+      ...(partial.pagerSide === null
+        ? { pagerSide: undefined }
+        : partial.pagerSide !== undefined
+          ? { pagerSide: partial.pagerSide }
+          : {}),
+      ...(partial.retractedEdgeMode !== undefined ? { retractedEdgeMode: partial.retractedEdgeMode } : {}),
+      ...(partial.drawerWidthRatio !== undefined ? { drawerWidthRatio: partial.drawerWidthRatio } : {}),
+      ...(partial.autoRetractOnBlur !== undefined ? { autoRetractOnBlur: partial.autoRetractOnBlur } : {}),
+      ...(partial.globalWinArrowPull !== undefined ? { globalWinArrowPull: partial.globalWinArrowPull } : {}),
+      ...(partial.drawerDisplayTarget !== undefined ? { drawerDisplayTarget: partial.drawerDisplayTarget } : {}),
+      dock: partial.dock ? { ...prev.dock, ...partial.dock } : prev.dock,
+      widgets: partial.widgets ? { ...prev.widgets, ...partial.widgets } : prev.widgets,
+    }))
+    pendingSmartOverlayPatchRef.current = mergeSmartOverlayConfigPatches(
+      pendingSmartOverlayPatchRef.current,
+      partial
+    )
+    flushSmartOverlayConfig()
+  }
+
+  const handleSwitchLayoutMode = (mode: LayoutMode) => {
+    setWmMode(mode)
+    void rpc.invoke('wm.setMode', mode).catch((err) => {
+      deckNotice.showError(
+        l('切换运行模式失败：{msg}', 'Failed to switch mode: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    })
+  }
+
+  const handleSetTaskbarMode = (mode: TaskbarMode) => {
+    setTaskbarMode(mode)
+    void rpc
+      .invoke<TaskbarStatus>('os.setTaskbarMode', mode)
+      .then((st) => {
+        if (st?.mode) setTaskbarMode(st.mode)
+      })
+      .catch((err) => {
+        deckNotice.showError(
+          l('切换任务栏模式失败：{msg}', 'Failed to switch taskbar mode: {msg}', {
+            msg: toErrorText(err),
+          })
+        )
+      })
   }
 
   const handleSetApprovalPolicy = useCallback(
@@ -7834,10 +7942,74 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           {settingsTab === 'deck' && (
             <div className="flex flex-col gap-3 max-w-[640px]">
               <SettingsNoticeBar notice={deckNotice.notice} onDismiss={deckNotice.clear} />
-              {(wmMode !== 'agent-deck' || Object.keys(perMonitorModes).length > 0) && (
+
+              <div className="desk-card p-3 flex flex-col gap-2.5">
+                <div className="font-semibold text-[length:var(--desk-fs-md)]">
+                  {l('运行模式', 'Run Mode')}
+                </div>
+                <div
+                  data-settings-mode-switcher="true"
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  <div className="desk-segmented shrink-0">
+                    <button
+                      type="button"
+                      data-active={wmMode === 'agent-deck'}
+                      onClick={() => handleSwitchLayoutMode('agent-deck')}
+                      className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                    >
+                      {l('智能优先模式', 'Smart-First')}
+                    </button>
+                    <button
+                      type="button"
+                      data-active={wmMode === 'smart-overlay'}
+                      onClick={() => handleSwitchLayoutMode('smart-overlay')}
+                      className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                    >
+                      {l('智能叠加模式', 'Smart Overlay')}
+                    </button>
+                  </div>
+                  <select
+                    aria-label={l('传统窗口模式', 'Traditional Window Mode')}
+                    value={
+                      wmMode === 'free' ||
+                      wmMode === 'tiling' ||
+                      wmMode === 'grid' ||
+                      wmMode === 'monocle'
+                        ? wmMode
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const next = e.target.value as LayoutMode
+                      if (next) handleSwitchLayoutMode(next)
+                    }}
+                    className="desk-field h-7 text-[length:var(--desk-fs-xs)] w-44 py-0"
+                  >
+                    <option value="">{l('传统窗口模式…', 'Traditional mode…')}</option>
+                    <option value="free">{l('自由窗口 (free)', 'Free (free)')}</option>
+                    <option value="tiling">{l('Dwindle 平铺 (tiling)', 'Dwindle Tiling (tiling)')}</option>
+                    <option value="grid">{l('网格布局 (grid)', 'Grid (grid)')}</option>
+                    <option value="monocle">{l('单窗堆叠 (monocle)', 'Monocle (monocle)')}</option>
+                  </select>
+                </div>
+                <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  {wmMode === 'smart-overlay'
+                    ? l(
+                        '智能叠加模式保留原生桌面、任务栏、Aero Snap 与系统热键，仅提供边缘聊天抽屉、悬浮胶囊 Dock、Spotlight 与独立挂件小窗。',
+                        'Smart Overlay keeps native desktop, taskbar, Aero Snap, and system hotkeys untouched—providing only the edge chat drawer, floating capsule dock, Spotlight, and compact widget windows.'
+                      )
+                    : l(
+                        '切换为全局模式，不改写您原有任务栏、壁纸与分屏覆写配置。',
+                        'Global shell mode switch; your saved taskbar, wallpaper, and per-monitor overrides stay preserved.'
+                      )}
+                </div>
+              </div>
+
+              {((wmMode !== 'agent-deck' && wmMode !== 'smart-overlay') ||
+                Object.keys(perMonitorModes).length > 0) && (
                 <div className="flex flex-col gap-2">
-                  {wmMode !== 'agent-deck' && (
-                    <div className="desk-card p-3 flex items-center justify-between gap-2 text-[11.5px]">
+                  {wmMode !== 'agent-deck' && wmMode !== 'smart-overlay' && (
+                    <div className="desk-card p-3 flex items-center justify-between gap-2 text-[length:var(--desk-fs-xs)]">
                       <span style={{ color: 'var(--desk-warning)' }}>
                         {l(
                           `当前仍处于旧版窗口模式（${wmMode}），可一键切换回智能优先模式`,
@@ -7846,10 +8018,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => {
-                          setWmMode('agent-deck')
-                          void rpc.invoke('wm.setMode', 'agent-deck').catch(() => undefined)
-                        }}
+                        onClick={() => handleSwitchLayoutMode('agent-deck')}
                         className="desk-btn desk-btn-sm shrink-0"
                       >
                         {l('切换回智能优先模式', 'Switch to Smart-First')}
@@ -7857,7 +8026,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     </div>
                   )}
                   {Object.keys(perMonitorModes).length > 0 && (
-                    <div className="flex items-center justify-between gap-2 text-[11px] pt-1">
+                    <div className="flex items-center justify-between gap-2 text-[length:var(--desk-fs-xs)] pt-1">
                       <span style={{ color: 'var(--desk-warning)' }}>
                         {l(
                           `当前存在 ${Object.keys(perMonitorModes).length} 个显示器独立布局覆盖（${Object.entries(perMonitorModes).map(([k, m]) => `${k}: ${m}`).join('，')}）`,
@@ -7882,7 +8051,348 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 </div>
               )}
 
-              <div className="desk-card p-3 flex flex-col gap-3">
+              {wmMode === 'smart-overlay' ? (
+                <div className="flex flex-col gap-3" data-smart-overlay-settings="true">
+                  <div className="desk-card p-3 flex flex-col gap-3">
+                    <div className="font-semibold text-[length:var(--desk-fs-sm)]">
+                      {l('边缘聊天抽屉', 'Edge Chat Drawer')}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[length:var(--desk-fs-sm)] font-medium">
+                          {l('抽屉方向', 'Drawer Side')}
+                        </div>
+                        <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
+                          {l('可独立覆写或切回跟随智能优先模式方向', 'Override independently or follow Smart-First pager side')}
+                        </div>
+                      </div>
+                      <div className="desk-segmented shrink-0">
+                        <button
+                          type="button"
+                          data-active={smartOverlayPagerSideOverride === null}
+                          onClick={() => handleUpdateSmartOverlayConfig({ pagerSide: null })}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('跟随默认', 'Follow')}
+                        </button>
+                        <button
+                          type="button"
+                          data-active={smartOverlayPagerSideOverride === 'right'}
+                          onClick={() => handleUpdateSmartOverlayConfig({ pagerSide: 'right' })}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('右侧', 'Right')}
+                        </button>
+                        <button
+                          type="button"
+                          data-active={smartOverlayPagerSideOverride === 'left'}
+                          onClick={() => handleUpdateSmartOverlayConfig({ pagerSide: 'left' })}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('左侧', 'Left')}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('收起边缘形态', 'Retracted Edge Mode')}</span>
+                      <div className="desk-segmented shrink-0">
+                        <button
+                          type="button"
+                          data-active={smartOverlayConfig.retractedEdgeMode === 'thin-handle'}
+                          onClick={() => handleUpdateSmartOverlayConfig({ retractedEdgeMode: 'thin-handle' })}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('极细拉手', 'Thin Handle')}
+                        </button>
+                        <button
+                          type="button"
+                          data-active={smartOverlayConfig.retractedEdgeMode === 'hidden'}
+                          onClick={() => handleUpdateSmartOverlayConfig({ retractedEdgeMode: 'hidden' })}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('完全隐藏', 'Hidden')}
+                        </button>
+                        <button
+                          type="button"
+                          data-active={smartOverlayConfig.retractedEdgeMode === 'peek'}
+                          onClick={() => handleUpdateSmartOverlayConfig({ retractedEdgeMode: 'peek' })}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('全高露边', 'Full Peek')}
+                        </button>
+                      </div>
+                    </div>
+
+                    <label className="flex items-center justify-between gap-3">
+                      <span className="text-[length:var(--desk-fs-sm)] tabular-nums">
+                        {l(
+                          `抽屉宽度比例 (${Math.round(smartOverlayConfig.drawerWidthRatio * 100)}%)`,
+                          `Drawer Width (${Math.round(smartOverlayConfig.drawerWidthRatio * 100)}%)`
+                        )}
+                      </span>
+                      <input
+                        type="range"
+                        min={45}
+                        max={100}
+                        step={5}
+                        value={Math.round(smartOverlayConfig.drawerWidthRatio * 100)}
+                        onChange={(e) =>
+                          handleUpdateSmartOverlayConfig({
+                            drawerWidthRatio: Number(e.target.value) / 100,
+                          })
+                        }
+                        className="w-44"
+                      />
+                    </label>
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('失焦自动收起', 'Auto-Retract on Blur')}</span>
+                      <PillSwitch
+                        checked={smartOverlayConfig.autoRetractOnBlur}
+                        onChange={(v) => handleUpdateSmartOverlayConfig({ autoRetractOnBlur: v })}
+                        ariaLabel={l('失焦自动收起', 'Auto-Retract on Blur')}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('全局 Win+←/→ 拉出抽屉', 'Global Win+Left/Right Pull')}</span>
+                      <PillSwitch
+                        checked={smartOverlayConfig.globalWinArrowPull}
+                        onChange={(v) => handleUpdateSmartOverlayConfig({ globalWinArrowPull: v })}
+                        ariaLabel={l('全局 Win+←/→ 拉出抽屉', 'Global Win+Left/Right Pull')}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('默认弹出屏', 'Target Display')}</span>
+                      <select
+                        value={smartOverlayConfig.drawerDisplayTarget}
+                        onChange={(e) =>
+                          handleUpdateSmartOverlayConfig({
+                            drawerDisplayTarget: e.target.value as SmartOverlayConfig['drawerDisplayTarget'],
+                          })
+                        }
+                        className="desk-field h-7 text-[length:var(--desk-fs-xs)] w-44 py-0"
+                      >
+                        <option value="primary">{l('主显示器', 'Primary Display')}</option>
+                        <option value="active">{l('当前活跃屏', 'Active Display')}</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="desk-card p-3 flex flex-col gap-3">
+                    <div className="font-semibold text-[length:var(--desk-fs-sm)]">
+                      {l('底部任务栏 Dock', 'Taskbar Dock')}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[length:var(--desk-fs-sm)] font-medium">
+                          {l('Windows 任务栏接管', 'Windows Taskbar Takeover')}
+                        </div>
+                        <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
+                          {l('隐藏系统原生任务栏并由底部 Dock 预留工作区取代', 'Hide the native taskbar and reserve workspace for the bottom Dock')}
+                        </div>
+                      </div>
+                      <div className="desk-segmented shrink-0">
+                        <button
+                          type="button"
+                          data-active={taskbarMode === 'immersive'}
+                          onClick={() => handleSetTaskbarMode('immersive')}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('隐藏任务栏', 'Hidden')}
+                        </button>
+                        <button
+                          type="button"
+                          data-active={taskbarMode === 'autohide'}
+                          onClick={() => handleSetTaskbarMode('autohide')}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('自动隐藏', 'Auto-Hide')}
+                        </button>
+                        <button
+                          type="button"
+                          data-active={taskbarMode === 'native'}
+                          onClick={() => handleSetTaskbarMode('native')}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('原生任务栏', 'Native')}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('停靠位置', 'Position')}</span>
+                      <select
+                        value={smartOverlayConfig.dock.position}
+                        onChange={(e) =>
+                          handleUpdateSmartOverlayConfig({
+                            dock: {
+                              position: e.target.value as SmartOverlayConfig['dock']['position'],
+                            },
+                          })
+                        }
+                        className="desk-field h-7 text-[length:var(--desk-fs-xs)] w-44 py-0"
+                      >
+                        <option value="top-center">{l('顶部居中', 'Top Center')}</option>
+                        <option value="bottom-center">{l('底部居中', 'Bottom Center')}</option>
+                        <option value="left-center">{l('左侧居中', 'Left Center')}</option>
+                        <option value="right-center">{l('右侧居中', 'Right Center')}</option>
+                      </select>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('自动隐藏', 'Auto-Hide')}</span>
+                      <div className="desk-segmented shrink-0">
+                        <button
+                          type="button"
+                          data-active={smartOverlayConfig.dock.autoHide === 'hover'}
+                          onClick={() => handleUpdateSmartOverlayConfig({ dock: { autoHide: 'hover' } })}
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('悬停展开', 'Hover')}
+                        </button>
+                        <button
+                          type="button"
+                          data-active={smartOverlayConfig.dock.autoHide === 'always-visible'}
+                          onClick={() =>
+                            handleUpdateSmartOverlayConfig({ dock: { autoHide: 'always-visible' } })
+                          }
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('常驻显示', 'Always Visible')}
+                        </button>
+                      </div>
+                    </div>
+
+                    <label className="flex items-center justify-between gap-3">
+                      <span className="text-[length:var(--desk-fs-sm)] tabular-nums">
+                        {l(
+                          `胶囊大小 (${smartOverlayConfig.dock.size ?? OVERLAY_DOCK_SIZE_DEFAULT_DIP}px)`,
+                          `Capsule Size (${smartOverlayConfig.dock.size ?? OVERLAY_DOCK_SIZE_DEFAULT_DIP}px)`
+                        )}
+                      </span>
+                      <input
+                        type="range"
+                        min={32}
+                        max={72}
+                        step={2}
+                        value={smartOverlayConfig.dock.size}
+                        onChange={(e) =>
+                          handleUpdateSmartOverlayConfig({
+                            dock: { size: Number(e.target.value) },
+                          })
+                        }
+                        className="w-44"
+                      />
+                    </label>
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('全屏应用覆盖时自动隐藏', 'Hide on Fullscreen Apps')}</span>
+                      <PillSwitch
+                        checked={smartOverlayConfig.dock.fullscreenAutoHide}
+                        onChange={(v) =>
+                          handleUpdateSmartOverlayConfig({ dock: { fullscreenAutoHide: v } })
+                        }
+                        ariaLabel={l('全屏应用覆盖时自动隐藏', 'Hide on Fullscreen Apps')}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[length:var(--desk-fs-sm)] font-medium">
+                          {l('窗口最大化时隐藏 Dock', 'Hide Dock on Maximized Windows')}
+                        </div>
+                        <div
+                          className="text-[length:var(--desk-fs-xs)]"
+                          style={{ color: 'var(--desk-text-secondary)' }}
+                        >
+                          {l(
+                            '开启后最大化窗口占满屏幕，鼠标移至停靠边缘时弹出 Dock',
+                            'Maximized windows use full screen height; move cursor to the docked edge to reveal Dock'
+                          )}
+                        </div>
+                      </div>
+                      <PillSwitch
+                        checked={smartOverlayConfig.dock.hideOnMaximized}
+                        onChange={(v) =>
+                          handleUpdateSmartOverlayConfig({ dock: { hideOnMaximized: v } })
+                        }
+                        ariaLabel={l('窗口最大化时隐藏 Dock', 'Hide Dock on Maximized Windows')}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="desk-card p-3 flex flex-col gap-3">
+                    <div className="font-semibold text-[length:var(--desk-fs-sm)]">
+                      {l('独立挂件小窗', 'Standalone Widget Windows')}
+                    </div>
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('启用独立挂件小窗', 'Enable Widget Windows')}</span>
+                      <PillSwitch
+                        checked={smartOverlayConfig.widgets.enabled}
+                        onChange={(v) =>
+                          handleUpdateSmartOverlayConfig({ widgets: { enabled: v } })
+                        }
+                        ariaLabel={l('启用独立挂件小窗', 'Enable Widget Windows')}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[length:var(--desk-fs-sm)]">{l('新挂件默认层级', 'Default Window Layer')}</span>
+                      <div className="desk-segmented shrink-0">
+                        <button
+                          type="button"
+                          data-active={!smartOverlayConfig.widgets.defaultPinned}
+                          onClick={() =>
+                            handleUpdateSmartOverlayConfig({ widgets: { defaultPinned: false } })
+                          }
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('桌面置底', 'Desktop Bottom')}
+                        </button>
+                        <button
+                          type="button"
+                          data-active={smartOverlayConfig.widgets.defaultPinned}
+                          onClick={() =>
+                            handleUpdateSmartOverlayConfig({ widgets: { defaultPinned: true } })
+                          }
+                          className="desk-segmented-item text-[length:var(--desk-fs-xs)]"
+                        >
+                          {l('悬浮置顶', 'Floating Top')}
+                        </button>
+                      </div>
+                    </div>
+
+                    <label className="flex items-center justify-between gap-3">
+                      <span className="text-[length:var(--desk-fs-sm)] tabular-nums">
+                        {l(
+                          `最大并发小窗数 (${smartOverlayConfig.widgets.maxOpenWindows})`,
+                          `Max Open Windows (${smartOverlayConfig.widgets.maxOpenWindows})`
+                        )}
+                      </span>
+                      <input
+                        type="range"
+                        min={OVERLAY_WIDGET_MAX_OPEN_MIN}
+                        max={OVERLAY_WIDGET_MAX_OPEN_MAX}
+                        step={1}
+                        value={smartOverlayConfig.widgets.maxOpenWindows}
+                        onChange={(e) =>
+                          handleUpdateSmartOverlayConfig({
+                            widgets: { maxOpenWindows: Number(e.target.value) },
+                          })
+                        }
+                        className="w-44"
+                      />
+                    </label>
+                  </div>
+                </div>
+              ) : (
+                <div className="desk-card p-3 flex flex-col gap-3">
                 <div className="font-semibold">{l('智能优先模式（agent-deck）设置', 'Smart-First Mode (agent-deck) Settings')}</div>
 
                 <div className="flex items-center justify-between gap-3">
@@ -8062,6 +8572,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   />
                 </label>
               </div>
+              )}
             </div>
           )}
         </main>

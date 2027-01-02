@@ -63,7 +63,7 @@ async function createHostCtx(opts?: { disableSwitcher?: boolean; disableWm?: boo
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
-    await fsp.rm(tempDirs.pop()!, { recursive: true, force: true })
+    await fsp.rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }).catch(() => undefined)
   }
 })
 

@@ -14,6 +14,8 @@ import {
   SafeHttpUrlSchema,
   SessionPaneOpenFileInputSchema,
   SessionPaneOpenInputSchema,
+  getDeckDirections,
+  isSmartOverlayMode,
   type AgentApprovalDecision,
   type AgentQuestionResponse,
   type GetRemainingQuotasOptions,
@@ -1395,6 +1397,50 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
         throw new RemoteRpcError('PERMISSION_DENIED', 'Permission required: router.operate')
       }
       return notifSvc.triggerAction(notificationId, actionId)
+    },
+  },
+  // ---- desktop.control (disabled by default in device-store; rejects window layout mutation in smart-overlay) ----
+  'deck.control': {
+    permission: 'desktop.control',
+    handler: (rc, params) => {
+      const wm = rc.ctx.get('wm')
+      if (!wm) {
+        throw new RemoteRpcError('SERVICE_UNAVAILABLE', 'WindowManagerService is not available')
+      }
+      if (isSmartOverlayMode(wm.getMode())) {
+        return { ok: false, error: '当前处于智能叠加模式，不干预外部窗口排布' }
+      }
+      const obj = asObj(params)
+      const action = asStr(obj, 'action')
+      const displayId = optStr(obj, 'displayId')
+      const hwnd = optStr(obj, 'hwnd')
+      const cur = wm.getDeckState(displayId)
+      const { enterDir, returnDir } = getDeckDirections(cur.pagerSide)
+      switch (action) {
+        case 'enter':
+        case 'next':
+          return wm.deckNavigate(enterDir, displayId)
+        case 'return':
+        case 'prev':
+          return wm.deckNavigate(returnDir, displayId)
+        case 'expand':
+          return wm.deckExpandActive(displayId)
+        case 'restore':
+          return wm.deckRestoreFromExpanded(displayId)
+        case 'home':
+          return wm.deckFocusHome(displayId)
+        case 'desktop':
+          return wm.deckToggleDesktop(displayId)
+        case 'jump':
+          if (!hwnd) {
+            throw new RemoteRpcError('INVALID_PARAMS', 'deck.control action="jump" requires hwnd')
+          }
+          return wm.deckJumpToPage(hwnd, displayId)
+        case 'minimize':
+          return { ok: wm.minimizeActive(), state: wm.getDeckState(displayId) }
+        default:
+          throw new RemoteRpcError('INVALID_PARAMS', `Unsupported deck.control action: ${action}`)
+      }
     },
   },
 }

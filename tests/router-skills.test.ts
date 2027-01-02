@@ -129,9 +129,17 @@ describe('Router Agent Skills System', () => {
     expect(BUILTIN_ROUTER_SKILLS.find((s) => s.id === 'guide-router-triggers')?.content).toContain(
       'github.repo'
     )
-    expect(BUILTIN_ROUTER_SKILLS.find((s) => s.id === 'guide-router-comm')?.content).toContain(
-      'router.comm.delegate_router'
-    )
+    const commSkill = BUILTIN_ROUTER_SKILLS.find((s) => s.id === 'guide-router-comm')?.content ?? ''
+    expect(commSkill).toContain('router.comm.delegate_router')
+    for (const token of [
+      '多复杂任务并行：子路由分头推进工作流',
+      'router.subrouter.create',
+      'router.subrouter.archive',
+      'router.parent.report',
+      'router.status.set',
+    ]) {
+      expect(commSkill).toContain(token)
+    }
     const pluginDevSkill = BUILTIN_ROUTER_SKILLS.find((s) => s.id === 'guide-plugin-development')?.content ?? ''
     expect(pluginDevSkill).toContain('DeskPluginManifest')
     expect(pluginDevSkill).toContain('superagent-deskp-v2')
@@ -448,6 +456,13 @@ describe('Router Agent Skills System', () => {
     }
     expect(readPluginDev.ok).toBe(true)
     expect(readPluginDev.skill.content).toContain('superagent-deskp-v2')
+
+    const subrouterListRes = (await listTool.execute({ query: 'subrouter' }, routerCtx)) as {
+      ok: boolean
+      skills: Array<{ id: string }>
+    }
+    expect(subrouterListRes.ok).toBe(true)
+    expect(subrouterListRes.skills.map((s) => s.id)).toEqual(['guide-router-comm'])
 
     const sshListRes = (await listTool.execute({ query: 'ssh' }, routerCtx)) as {
       ok: boolean

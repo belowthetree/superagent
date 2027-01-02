@@ -138,11 +138,17 @@ function getBrowserHostGlobal(): { location?: { hash?: string }; deskHost?: Desk
 
 function createFallbackBridge(): DeskHostBridge {
   const hash = (getBrowserHostGlobal().location?.hash || '').replace(/^#\/?/, '').toLowerCase()
-  const role: WindowRole = hash.startsWith('overlay')
-    ? 'overlay'
-    : hash.startsWith('recovery')
-      ? 'recovery'
-      : 'desktop'
+  const role: WindowRole = hash.startsWith('overlay-dock')
+    ? 'overlay-dock'
+    : hash.startsWith('overlay')
+      ? 'overlay'
+      : hash.startsWith('widget-window')
+        ? 'widget-window'
+        : hash.startsWith('agent-home')
+          ? 'agent-home'
+          : hash.startsWith('recovery')
+            ? 'recovery'
+            : 'desktop'
   return {
     invoke: async () => {
       throw new Error('deskHost preload bridge unavailable')

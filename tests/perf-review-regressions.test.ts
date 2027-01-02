@@ -365,7 +365,7 @@ describe('Performance optimization review regressions (P0 / P1 / P2)', () => {
       'utf8'
     )
     expect(appSrc).toContain(
-      'const suspenseProbeKey = `${view ?? \'passive\'}:${snapPreview.active}:${focusBorder.active}`'
+      'const suspenseProbeKey = `${view ?? \'passive\'}:${hasSystemModal}:${snapPreview.active}:${focusBorder.active}`'
     )
     expect(appSrc).toContain('<SuspenseMountProbe key={suspenseProbeKey} onMounted={handleSuspenseMounted} />')
     expect(appSrc).toContain('<LazyChunkErrorBoundary resetKey={suspenseProbeKey}')

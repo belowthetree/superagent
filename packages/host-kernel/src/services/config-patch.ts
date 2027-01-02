@@ -14,10 +14,12 @@ import {
   DEFAULT_WORKSPACE_DIR_NAME,
   SCENE_VERSION,
   SceneGraphSchema,
+  isSmartOverlayMode,
   isValidPluginId,
   normalizeAppearanceConfig,
   normalizeDeckConfig,
   normalizeNativeSystemConfig,
+  normalizeSmartOverlayConfig,
   normalizeTrayBackendMode,
   normalizeVoiceConfig,
   normalizeWindowRules,
@@ -30,6 +32,7 @@ import {
   type PluginPermission,
   type RemoteBridgeConfig,
   type SceneGraph,
+  type SmartOverlayConfigPatch,
 } from '@superagent/shared'
 import '../types'
 
@@ -59,8 +62,6 @@ const DEFAULT_BUNDLE: DeskBundleConfig = {
     'plugin-agent': { enabled: true },
     'plugin-file-explorer': { enabled: true },
     'plugin-voice': { enabled: true },
-    'builtin.clock-note': { enabled: true },
-    'builtin.tier2-monitor': { enabled: false },
   },
 }
 
@@ -106,6 +107,42 @@ function deepMerge<T extends Record<string, unknown>>(base: T, override: Record<
     }
   }
   return out as T
+}
+
+function assertValidPerMonitorModes(monitors?: Partial<MonitorsConfig> | null): void {
+  const perMonitor = monitors?.perMonitor
+  if (!isPlainObject(perMonitor)) return
+  for (const [displayKey, entry] of Object.entries(perMonitor)) {
+    if (isPlainObject(entry) && isSmartOverlayMode(entry.windowLayoutMode as string | undefined)) {
+      throw new Error(
+        `Monitor "${displayKey}" cannot override windowLayoutMode to "smart-overlay"; smart-overlay is a global mode.`
+      )
+    }
+  }
+}
+
+function sanitizeMonitorsConfig(monitors: MonitorsConfig): MonitorsConfig {
+  const perMonitor = monitors.perMonitor
+  if (!isPlainObject(perMonitor)) return { ...monitors, perMonitor: {} }
+  let mutated = false
+  const nextPerMonitor: MonitorsConfig['perMonitor'] = {}
+  for (const [displayKey, entry] of Object.entries(perMonitor)) {
+    if (!isPlainObject(entry)) {
+      mutated = true
+      continue
+    }
+    if (isSmartOverlayMode(entry.windowLayoutMode as string | undefined)) {
+      mutated = true
+      const rest = { ...entry }
+      delete rest.windowLayoutMode
+      if (Object.keys(rest).length > 0) {
+        nextPerMonitor[displayKey] = rest
+      }
+    } else {
+      nextPerMonitor[displayKey] = entry
+    }
+  }
+  return mutated ? { ...monitors, perMonitor: nextPerMonitor } : monitors
 }
 
 export class ConfigPatchService extends Service {
@@ -346,16 +383,18 @@ export class ConfigPatchService extends Service {
       llmProviders[id] = entry
     }
 
-    const monitors = deepMerge(
+    const monitors = sanitizeMonitorsConfig(
       deepMerge(
-        {
-          ...DEFAULT_MONITORS_CONFIG,
-          perMonitor: { ...DEFAULT_MONITORS_CONFIG.perMonitor },
-        } as unknown as Record<string, unknown>,
-        (bundle.monitors ?? {}) as Record<string, unknown>
-      ),
-      (patch.monitors ?? {}) as Record<string, unknown>
-    ) as unknown as MonitorsConfig
+        deepMerge(
+          {
+            ...DEFAULT_MONITORS_CONFIG,
+            perMonitor: { ...DEFAULT_MONITORS_CONFIG.perMonitor },
+          } as unknown as Record<string, unknown>,
+          (bundle.monitors ?? {}) as Record<string, unknown>
+        ),
+        (patch.monitors ?? {}) as Record<string, unknown>
+      ) as unknown as MonitorsConfig
+    )
 
     const agent = deepMerge(
       deepMerge(
@@ -415,6 +454,15 @@ export class ConfigPatchService extends Service {
     const activeLlmProvider =
       patchActiveId && llmProviders[patchActiveId] ? patchActiveId : firstEnabledLlmId
 
+    const deck = normalizeDeckConfig({
+      ...(bundle.deck ?? {}),
+      ...(patch.deck ?? {}),
+    })
+    const rawSmartOverlay = deepMerge(
+      (bundle.smartOverlay ?? {}) as Record<string, unknown>,
+      (patch.smartOverlay ?? {}) as Record<string, unknown>
+    ) as SmartOverlayConfigPatch
+
     const merged: MergedDeskConfig = {
       version: bundle.version ?? 1,
       desktopAttach: patch.desktopAttach ?? bundle.desktopAttach ?? 'manual',
@@ -425,10 +473,8 @@ export class ConfigPatchService extends Service {
         ...(bundle.dwindle ?? {}),
         ...(patch.dwindle ?? {}),
       },
-      deck: normalizeDeckConfig({
-        ...(bundle.deck ?? {}),
-        ...(patch.deck ?? {}),
-      }),
+      deck,
+      smartOverlay: normalizeSmartOverlayConfig(rawSmartOverlay, deck.pagerSide),
       floatingProcesses: patch.floatingProcesses ?? bundle.floatingProcesses ?? ['ScreenClippingHost', 'SnippingTool', 'Taskmgr', 'CalculatorApp'],
       windowRules: normalizeWindowRules(bundle.windowRules, patch.windowRules),
       altTabTakeover: patch.altTabTakeover ?? bundle.altTabTakeover ?? true,
@@ -471,6 +517,8 @@ export class ConfigPatchService extends Service {
   async applyPatch(updater: (current: DeskPatchConfig) => DeskPatchConfig): Promise<DeskPatchConfig> {
     const run = async (): Promise<DeskPatchConfig> => {
       const current = await this.getPatch()
+      const next = updater(structuredClone(current))
+      assertValidPerMonitorModes(next.monitors)
       // 覆盖前先备份上一个 patch（优先复用内存中的原始文本，避免二次读盘）
       if (this.patchCache?.raw !== undefined) {
         await writeAtomic(this.patchBakPath, this.patchCache.raw)
@@ -478,7 +526,6 @@ export class ConfigPatchService extends Service {
         const prevRaw = await fsp.readFile(this.patchPath, 'utf8')
         await writeAtomic(this.patchBakPath, prevRaw)
       }
-      const next = updater(structuredClone(current))
       const yamlText = `# superagent incremental config patch\n${YAML.stringify(next)}`
       this.watchState.ignoreSelfUntil = Date.now() + 500
       await writeAtomic(this.patchPath, yamlText)
@@ -598,6 +645,7 @@ export class ConfigPatchService extends Service {
       await writeAtomic(this.scenePath, JSON.stringify(validated, null, 2))
       // 广播以保持每个显示器的 desktopWindow 同步（微件增删改与跨屏移动）。
       this.ownerCtx.gateway.broadcast('scene:updated', validated)
+      this.ownerCtx.emit('scene:saved', validated)
       return validated
     }
     const nextTask = this.sceneQueue.tail.then(run, run)

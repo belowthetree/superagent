@@ -125,6 +125,7 @@ export class EdgeDockManagerService extends Service {
   private fullscreenPollTimer: NodeJS.Timeout | null = null
   private clickCatcherArmed = false
   private panicSuspended = false
+  private suppressIdlePeek = false
   private disposed = false
 
   constructor(ctx: Context, deps: ElectronEdgeDockDeps = {}) {
@@ -240,12 +241,18 @@ export class EdgeDockManagerService extends Service {
     }
   }
 
+  private getEffectiveIdleVisibility(
+    entry: Pick<EdgeDockEntry, 'idleVisibility'>
+  ): EdgeDockIdleVisibility {
+    return this.suppressIdlePeek ? 'hidden' : entry.idleVisibility
+  }
+
   private snapshot(entry: EdgeDockEntry): EdgeDockPluginState {
     return {
       pluginId: entry.pluginId,
       displayId: entry.displayId,
       slotKind: entry.slotKind,
-      idleVisibility: entry.idleVisibility,
+      idleVisibility: this.getEffectiveIdleVisibility(entry),
       presentMode: entry.presentMode,
       ...(entry.badge ? { badge: { ...entry.badge } } : {}),
       phase: entry.phase,
@@ -397,7 +404,7 @@ export class EdgeDockManagerService extends Service {
       if (win.isDestroyed() || this.disposed || this.entries.get(entry.pluginId) !== entry) return
       entry.windowReady = true
       if (this.isPanicActive() || entry.suppressedByFullscreen) return
-      if (entry.phase === 'peek' && entry.idleVisibility === 'hidden') return
+      if (entry.phase === 'peek' && this.getEffectiveIdleVisibility(entry) === 'hidden') return
       this.applyEntryBounds(entry)
       const wantFocus = entry.pendingFocusOnReady
       entry.pendingFocusOnReady = false
@@ -537,7 +544,25 @@ export class EdgeDockManagerService extends Service {
   }
 
   private isEntryHiddenIdle(entry: Pick<EdgeDockEntry, 'idleVisibility' | 'phase'>): boolean {
-    return entry.idleVisibility === 'hidden' && entry.phase === 'peek'
+    return this.getEffectiveIdleVisibility(entry) === 'hidden' && entry.phase === 'peek'
+  }
+
+  setSuppressIdlePeek(suppress: boolean): void {
+    const next = Boolean(suppress)
+    if (this.suppressIdlePeek === next) return
+    this.suppressIdlePeek = next
+    if (next) {
+      for (const entry of this.entries.values()) {
+        if (entry.hoverTimer) {
+          clearTimeout(entry.hoverTimer)
+          entry.hoverTimer = null
+        }
+        if (entry.phase === 'peek') {
+          entry.window?.hide?.()
+        }
+      }
+    }
+    this.reconcile()
   }
 
   private computeLayoutsForItems(
@@ -723,6 +748,9 @@ export class EdgeDockManagerService extends Service {
       spec.badge = opts.badge === null ? undefined : opts.badge ? { ...opts.badge } : undefined
       spec.open = opts.open
     }
+    if (!this.entries.has(slotId) && this.builtinSlots.has(slotId)) {
+      this.reconcile()
+    }
     const entry = this.entries.get(slotId)
     if (!entry) return false
 
@@ -783,7 +811,7 @@ export class EdgeDockManagerService extends Service {
     if (this.entries.size > 1 && prevHiddenIdle !== this.isEntryHiddenIdle(entry)) {
       this.recomputeLayouts()
     }
-    if (entry.idleVisibility === 'hidden') {
+    if (this.getEffectiveIdleVisibility(entry) === 'hidden') {
       entry.window?.hide?.()
     } else if (!entry.suppressedByFullscreen && !this.isPanicActive()) {
       const win = this.ensureEntryWindow(entry)
@@ -847,14 +875,15 @@ export class EdgeDockManagerService extends Service {
     for (const p of desiredPlugins) {
       const cfg = normalizeEdgeDockConfig(p.manifest)
       const existing = this.entries.get(p.manifest.id)
+      const open = existing ? existing.phase !== 'peek' : false
       itemById.set(p.manifest.id, {
         slotId: p.manifest.id,
         slotKind: 'plugin',
         config: cfg,
         idleVisibility: 'peek',
         presentMode: 'hover',
-        hiddenIdle: false,
-        open: existing ? existing.phase !== 'peek' : false,
+        hiddenIdle: this.suppressIdlePeek && !open,
+        open,
       })
     }
     for (const spec of this.builtinSlots.values()) {
@@ -872,7 +901,7 @@ export class EdgeDockManagerService extends Service {
         open,
         onUserCollapse: spec.onUserCollapse,
         onUserOpen: spec.onUserOpen,
-        hiddenIdle: idleVisibility === 'hidden' && !open,
+        hiddenIdle: (this.suppressIdlePeek || idleVisibility === 'hidden') && !open,
       })
     }
 
@@ -894,6 +923,7 @@ export class EdgeDockManagerService extends Service {
       const existing = this.entries.get(slotId)
       if (existing) {
         const wasSuppressed = existing.suppressedByFullscreen
+        const wasHiddenIdle = this.isEntryHiddenIdle(existing)
         existing.displayId = primary.id
         existing.slotKind = item.slotKind
         existing.idleVisibility = item.idleVisibility
@@ -925,7 +955,7 @@ export class EdgeDockManagerService extends Service {
           this.ensureEntryWindow(existing)
         } else {
           this.applyEntryBounds(existing)
-          if (wasSuppressed) {
+          if (wasHiddenIdle || wasSuppressed || !existing.window.isVisible?.()) {
             existing.window.showInactive?.()
           }
         }
@@ -1068,6 +1098,9 @@ export class EdgeDockManagerService extends Service {
   }
 
   open(pluginId: string, opts?: { focus?: boolean }): boolean {
+    if (!this.entries.has(pluginId)) {
+      this.reconcile()
+    }
     const entry = this.entries.get(pluginId)
     if (!entry || entry.suppressedByFullscreen || this.isPanicActive()) return false
 
@@ -1148,7 +1181,7 @@ export class EdgeDockManagerService extends Service {
     if (opts?.immediate || entry.phase === 'peek') {
       entry.phase = 'peek'
       this.setWindowMousePassthrough(entry, false)
-      if (entry.idleVisibility === 'hidden') {
+      if (this.getEffectiveIdleVisibility(entry) === 'hidden') {
         win?.hide?.()
       } else {
         this.applyEntryBounds(entry)
@@ -1179,7 +1212,7 @@ export class EdgeDockManagerService extends Service {
       if (!cur || cur.phase !== 'closing') return
       cur.phase = 'peek'
       this.setWindowMousePassthrough(cur, false)
-      if (cur.idleVisibility === 'hidden') {
+      if (this.getEffectiveIdleVisibility(cur) === 'hidden') {
         cur.window?.hide?.()
       } else {
         this.applyEntryBounds(cur)

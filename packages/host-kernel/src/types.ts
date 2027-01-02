@@ -717,7 +717,21 @@ export interface HostRuntimeDeps {
   getOverlayWindow?: (displayId?: string) => Electron.BrowserWindow | null
   getAgentHomeWindow?: (displayId?: string) => Electron.BrowserWindow | null
   getAgentHomeHwnd?: (displayId?: string) => string | null
+  getOverlayDockWindow?: () => Electron.BrowserWindow | null
+  getWidgetWindowForPlugin?: (
+    pluginId: string,
+    displayId?: string
+  ) => Electron.BrowserWindow | null
   getEdgeDockWindow?: (pluginId: string) => Electron.BrowserWindow | null
+  onBeforeLayoutModeChange?: (
+    prevMode: LayoutMode | string,
+    nextMode: LayoutMode | string
+  ) => Promise<void> | void
+  onAfterLayoutModeChange?: (
+    prevMode: LayoutMode | string,
+    nextMode: LayoutMode | string
+  ) => Promise<void> | void
+  onModalPromptStateChanged?: (active: boolean) => void
   isDisplayShellReady?: () => boolean
   isTopbarVisibleOnDisplay?: (displayId?: string) => boolean
   raiseOverlayAboveEdgeDock?: (displayId?: string) => void
@@ -861,6 +875,7 @@ export interface EdgeDockServiceContract {
   getState(pluginId: string): EdgeDockPluginState | null
   registerBuiltinSlot(spec: import('./services/edge-dock-manager').BuiltinEdgeDockSlotSpec): void
   unregisterBuiltinSlot(slotId: string): void
+  setSuppressIdlePeek?(suppress: boolean): void
   updateBuiltinSlot(slotId: string, patch: import('./services/edge-dock-manager').BuiltinEdgeDockSlotPatch): boolean
   presentSlot(slotId: string, opts: import('./services/edge-dock-manager').EdgeDockPresentOptions): boolean
   prewarmSlot?(slotId: string): boolean
@@ -1180,6 +1195,48 @@ export interface VoiceServiceContract {
   dispose(): void
 }
 
+export interface WidgetWindowServiceContract {
+  list(): import('@superagent/shared').WidgetWindowRuntimeInfo[]
+  getWindowForPlugin(pluginId: string, displayId?: string): Electron.BrowserWindow | null
+  getWindows(): Electron.BrowserWindow[]
+  getDisplayIdForWindow(win: Electron.BrowserWindow | null | undefined): string | null
+  activate(
+    config: import('@superagent/shared').SmartOverlayConfig
+  ): Promise<import('@superagent/shared').WidgetWindowRuntimeInfo[]>
+  setConfig(
+    config: import('@superagent/shared').SmartOverlayConfig
+  ): Promise<import('@superagent/shared').WidgetWindowRuntimeInfo[]>
+  deactivate(): void
+  suspendForPanic(): void
+  applyTheme(): void
+  reconcileDisplays(): Promise<void>
+  reconcile(): Promise<import('@superagent/shared').WidgetWindowRuntimeInfo[]>
+  setPinned(
+    nodeId: string,
+    pinned: boolean
+  ): Promise<import('./services/widget-window-manager').WidgetWindowMutationResult>
+  setVisible(
+    nodeId: string,
+    visible: boolean
+  ): Promise<import('./services/widget-window-manager').WidgetWindowMutationResult>
+  setAllVisible(
+    visible: boolean
+  ): Promise<import('./services/widget-window-manager').WidgetWindowMutationResult>
+  previewBounds(nodeId: string, rect: SimpleRect): SimpleRect | null
+  updateBounds(
+    nodeId: string,
+    rect: SimpleRect,
+    opts?: { persist?: boolean }
+  ): Promise<import('./services/widget-window-manager').WidgetWindowMutationResult>
+  resetPosition(
+    nodeId: string
+  ): Promise<import('./services/widget-window-manager').WidgetWindowMutationResult>
+  createForPlugin(
+    pluginId: string
+  ): Promise<import('./services/widget-window-manager').WidgetWindowMutationResult>
+  dispose(): void
+}
+
 export const HOST_RUNTIME_DEPS_SERVICE = 'hostDeps'
 
 declare module '@deepseek-ai/cordis' {
@@ -1194,6 +1251,7 @@ declare module '@deepseek-ai/cordis' {
     osBridge: OSBridgeService
     inspectHost: InspectHostService
     edgeDock: EdgeDockServiceContract
+    widgetWindows: WidgetWindowServiceContract
     notifications: NotificationCenterServiceContract
     nativeSystem: NativeSystemServiceContract
     llm: LlmServiceContract
@@ -1208,9 +1266,11 @@ declare module '@deepseek-ai/cordis' {
 
   interface Events {
     'config:patch-changed': (patch: unknown) => void
+    'scene:saved': (scene: import('@superagent/shared').SceneGraph) => void
     'theme:changed': (tokens: ThemeTokens) => void
     'bus:message': (topic: string, payload: unknown, sourcePluginId: string) => void
     'sandbox:status-changed': (pluginId: string) => void
+    'os:windows-changed': () => void
     'host:rebooted': () => void
     'llm:provider-changed': (provider: LlmProviderConfig | null) => void
     'agent:event': (event: AgentEvent) => void

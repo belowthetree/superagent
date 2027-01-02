@@ -102,6 +102,8 @@ export const IGNORED_WINDOW_TITLES = new Set([
   'superagent EdgeDock',
   'superagent Parked',
   'superagent TrayPopup',
+  'superagent OverlayDock',
+  'superagent Widget',
   'superagent Recovery',
 ])
 

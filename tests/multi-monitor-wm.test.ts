@@ -13,6 +13,7 @@ import {
   type LayoutMode,
   type MonitorsConfig,
   type OsWindowInfo,
+  type PerMonitorLayoutMode,
   type SimpleRect,
   type SnapPreviewState,
   type WindowManagerState,
@@ -1137,8 +1138,8 @@ describe('Shift+Win+Left/Right moveActiveWindowToDisplay across displays', () =>
     const emitted: Array<{ state: DeckState; opts?: { skipFocusHome?: boolean } }> = []
     const batches: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
     const plainBatches: Array<Array<{ hwnd: string; rect: SimpleRect }>> = []
-    let primaryMode: LayoutMode = 'agent-deck'
-    let leftMode: LayoutMode = 'agent-deck'
+    let primaryMode: PerMonitorLayoutMode = 'agent-deck'
+    let leftMode: PerMonitorLayoutMode = 'agent-deck'
     const wm = new WindowLayoutManager({
       initialMode: 'agent-deck',
       listDisplays: () => displays,
@@ -1340,7 +1341,7 @@ describe('Shift+Win+Left/Right moveActiveWindowToDisplay across displays', () =>
 
   it('round-trips cleanly in mixed agent-deck <-> tiling and agent-deck <-> free modes', () => {
     const displays = makeDisplays()
-    const makeMixedHarness = (leftMode: LayoutMode) => {
+    const makeMixedHarness = (leftMode: PerMonitorLayoutMode) => {
       let windows = [
         makeDeckWin('p1', PRIMARY_ID, {
           isForeground: true,

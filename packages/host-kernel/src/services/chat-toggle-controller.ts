@@ -1,4 +1,4 @@
-import type { DeckPhase } from '@superagent/shared'
+import type { DeckPhase, OverlayDrawerPhase } from '@superagent/shared'
 
 export interface ChatPrimaryDeckSnapshot {
   phase: 'router-viewer' | 'deck' | 'expanded' | 'desktop'
@@ -25,6 +25,8 @@ export interface ChatToggleSnapshot {
   primaryDeckActive: boolean
   primaryDeckPhase: DeckPhase | null
   primaryDeckActiveHwnd: string | null
+  smartOverlayActive?: boolean
+  overlayDrawerPhase?: OverlayDrawerPhase | null
   isAgentHomeFocused: boolean
   isAgentOverlayOpen: boolean
   otherOverlayView: string | null
@@ -52,6 +54,8 @@ export interface ChatToggleDeps {
   focusDeckHome: (primaryDisplayId: string) => void
   openAgentOverlay: () => void
   closeAgentOverlay: () => void
+  openOverlayDrawer?: (phase?: 'home' | 'router-viewer') => void
+  retractOverlayDrawer?: () => void
   openExplorer: (displayId?: string) => boolean
   focusParkedWindow: (hwnd: string, displayId: string) => boolean
   focusAgentSettings: () => boolean
@@ -110,6 +114,14 @@ export class ChatToggleController {
     }
   }
 
+  captureSmartOverlayReturnTarget(): ChatReturnTarget | null {
+    const snap = this.deps.getSnapshot()
+    const nextTarget = this.captureReturnTarget(snap)
+    this.returnTarget = nextTarget
+    this.enteredAt = this.now()
+    return nextTarget
+  }
+
   private buildPrimaryDeckSnapshot(snap: ChatToggleSnapshot): ChatPrimaryDeckSnapshot | undefined {
     if (!snap.primaryDeckActive || !snap.primaryDeckPhase || snap.primaryDeckPhase === 'home') {
       return undefined
@@ -121,6 +133,10 @@ export class ChatToggleController {
   }
 
   private captureReturnTarget(snap: ChatToggleSnapshot): ChatReturnTarget | null {
+    if (snap.smartOverlayActive && snap.overlayDrawerPhase === 'router-viewer' && snap.isAgentHomeFocused) {
+      return { kind: 'router-viewer', displayId: snap.primaryDisplayId }
+    }
+
     const primaryDeck = this.buildPrimaryDeckSnapshot(snap)
 
     if (snap.isExplorerOpen) {
@@ -362,6 +378,41 @@ export class ChatToggleController {
       this.deps.closeAgentOverlay()
       this.restoreOverlayTarget(target)
       return { action: 'returned', surface: target?.kind ?? 'overlay-dismiss' }
+    }
+
+    if (snap.smartOverlayActive) {
+      if (snap.overlayDrawerPhase === 'home' && snap.isAgentHomeFocused && !snap.otherOverlayView) {
+        const target = this.returnTarget
+        this.returnTarget = null
+        this.enteredAt = 0
+        if (target?.kind === 'router-viewer') {
+          this.deps.openOverlayDrawer?.('router-viewer')
+          return { action: 'returned', surface: 'router-viewer' }
+        }
+        if (target?.kind === 'agent-settings' && this.deps.isAgentSettingsAlive()) {
+          this.deps.retractOverlayDrawer?.()
+          if (this.deps.focusAgentSettings()) {
+            return { action: 'returned', surface: 'agent-settings' }
+          }
+        }
+        if (target?.kind === 'window' && this.deps.isExternalWindowAlive(target.hwnd)) {
+          this.deps.retractOverlayDrawer?.()
+          this.deps.focusExternalWindow(target.hwnd)
+          return { action: 'returned', surface: 'window' }
+        }
+        this.deps.retractOverlayDrawer?.()
+        return { action: 'returned', surface: 'retracted' }
+      }
+
+      const nextTarget = this.captureReturnTarget(snap)
+      this.returnTarget = nextTarget
+      this.enteredAt = this.now()
+      this.deps.collapseUnpinnedEdgeDocks()
+      if (snap.otherOverlayView) {
+        this.deps.dismissOtherOverlay()
+      }
+      this.deps.openOverlayDrawer?.('home')
+      return { action: 'entered', returnTarget: nextTarget }
     }
 
     if (

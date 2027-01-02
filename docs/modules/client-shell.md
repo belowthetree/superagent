@@ -4,7 +4,7 @@
 
 ## 一、模块定位与依赖
 
-`@superagent/client-shell`（源码目录：`packages/client-shell`）是 Electron 渲染进程主壳应用，基于 React 19、Tailwind CSS v4 与客户端 Cordis 微内核（`@deepseek-ai/cordis`）。单一渲染包通过 URL Hash 识别 9 类 `WindowRole`，并按角色动态懒加载 `@superagent/builtin-plugins/client/*` 与自身合成器组件，避免非聊天窗口加载 KaTeX 等重型依赖。
+`@superagent/client-shell`（源码目录：`packages/client-shell`）是 Electron 渲染进程主壳应用，基于 React 19、Tailwind CSS v4 与客户端 Cordis 微内核（`@deepseek-ai/cordis`）。单一渲染包通过 URL Hash 识别 12 类 `WindowRole`，并按角色动态懒加载 `@superagent/builtin-plugins/client/*` 与自身合成器组件，避免非聊天窗口加载 KaTeX 等重型依赖。
 
 - **Workspace 依赖**：`@superagent/shared`（构建期经别名指向 `packages/shared/src/client.ts`）、`@superagent/builtin-plugins`。
 - **关键外部依赖**：`@deepseek-ai/cordis`、`react`、`react-dom`、`lucide-react`、`katex`。
@@ -23,7 +23,7 @@ packages/client-shell/
     ├── client-kernel.ts                # HostRpcService 与 Client Cordis Context
     ├── window-hash.ts                  # Hash 查询参数解析器（displayId/topbarMode/pluginId/tab）
     ├── desktop-blank-click.ts          # 空白桌面点击显隐桌面防误触纯逻辑
-    ├── App.tsx                         # 按 WindowRole 分发 9 类视图与合成器编排
+    ├── App.tsx                         # 按 WindowRole 分发 12 类视图与合成器编排
     ├── recovery/
     │   └── RecoveryApp.tsx             # 紧急恢复模式界面（#recovery）
     └── compositor/
@@ -70,6 +70,8 @@ packages/client-shell/
 | `edge-dock` | `EdgeDockApp`（内置槽位转入 `NotificationEdgeDrawer`） | 顶部贴边自动隐藏抽屉窗 |
 | `parked-window` | `ParkedWindowApp` | 右上角挂起小窗预览宿主（配合宿主 Win32 DWM 实时缩略图） |
 | `tray-popup` | `TrayPopupApp` | 系统托盘横排弹层（双源展示第三方代理图标与系统区图标，并经 `shell.reportTrayPopupItemRects` 上报图标物理矩形供 `Shell_NotifyIconGetRect` 使用） |
+| `overlay-dock` | `OverlayDockApp` | 智能叠加模式底部统一任务栏 Dock（取代下方 Windows 任务栏，整合语音、设置、文件、聊天、路由、搜索、`PluginsPopover`、通知、稳定排序外部窗口列表、系统托盘溢出与退出按钮；无 `#desktop` 时主动发心跳并托管隐藏 `TrialSandboxRunner`） |
+| `widget-window` | `WidgetWindowApp` | 智能叠加模式独立无边框紧凑挂件小窗（承载 Tier 1 `IframeSlot` / Tier 2 `Tier2Slot`、悬停标题条、图钉置顶与右下角缩放） |
 | `recovery` | `RecoveryApp` | 紧急恢复中心 |
 
 ---
@@ -90,6 +92,8 @@ packages/client-shell/
 | `notification-edge-drawer.tsx` | 路由通知顶部下拉抽屉：渲染短暂倒计时进度条、悬停暂停、常驻通知、多行展开、历史列表与通知按钮动作；通过 `ResizeObserver` 动态回传抽屉高度至宿主 `edgeDock`。 |
 | `parked-window-app.tsx` | `#parked-window` 卡片框，接收 `parked:state` 事件并同步 DWM 实时缩略图占位区域与聚焦态高亮环。 |
 | `tray-popup-app.tsx` | `#tray-popup` 横排托盘弹层，订阅 `tray-popup:state` / `os:tray-updated`，渲染 `flashing` / `isSelf` 标记并通过 `shell.reportTrayPopupItemRects` 回报图标物理屏幕矩形。 |
+| `overlay-dock-app.tsx` | `#overlay-dock` 底部统一任务栏 Dock 与 `PluginsPopover`（沿用 `DeckDockBar` 度量，左侧固定功能区 + 中间外部/最小化窗口稳定图标栏 + 右侧 `⌃` 系统托盘溢出与退出按钮；含 `edge-dock` 展开态标记、`canvas-widget` 小窗总开关/显隐/置顶/重置居中/AI 魔改/新建小窗与上限提示），无 `#desktop` 时负责上报心跳与挂载隐藏 `TrialSandboxRunner`。 |
+| `widget-window-app.tsx` | `#widget-window` 独立紧凑挂件小窗外壳（置底态 zero shadow，置顶态单层 `desk-popover`），悬停顶部拖拽标题条与缩放手柄回写 `widgetWindow.updateBounds`。 |
 | `trial-sandbox-runner.tsx` | 在隐藏沙箱中试挂载 AI 新生成或修复的挂件源码并上报 `agent.reportTrialResult`。 |
 
 ---

@@ -4,6 +4,7 @@ export interface WindowHashParams {
   displayId?: string
   topbarMode?: SecondaryTopbarMode
   pluginId?: string
+  nodeId?: string
   tab?: AgentSettingsTab
 }
 
@@ -22,6 +23,7 @@ export function parseWindowHashParams(
   const params = new URLSearchParams(raw.slice(queryIndex + 1))
   const displayId = params.get('displayId') || undefined
   const pluginId = params.get('pluginId') || undefined
+  const nodeId = params.get('nodeId') || undefined
   const mode = params.get('topbarMode')
   const topbarMode: SecondaryTopbarMode | undefined =
     mode === 'full' || mode === 'minimal' || mode === 'none' ? mode : undefined
@@ -37,5 +39,5 @@ export function parseWindowHashParams(
     rawTab === 'remote'
       ? rawTab
       : undefined
-  return { displayId, topbarMode, pluginId, tab }
+  return { displayId, topbarMode, pluginId, nodeId, tab }
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import net from 'node:net'
+import os from 'node:os'
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import {
@@ -475,6 +476,7 @@ export class NamedPipeTransport implements NativeCoreTransport {
     this.stderrLines = []
     this.stderrBuf = ''
     const child = spawn(this.opts.binaryPath, ['--serve'], {
+      cwd: os.tmpdir(),
       stdio: ['pipe', 'ignore', 'pipe'],
       windowsHide: true,
     })

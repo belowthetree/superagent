@@ -4,6 +4,7 @@ import {
   THEME_PRESETS,
   classifyToolGroup,
   getDeckDirections,
+  isSmartOverlayMode,
   type AgentToolGroupId,
   type AgentToolSummary,
   type AgentToolsPolicyConfig,
@@ -510,15 +511,26 @@ export function registerBuiltinDesktopTools(
     },
   })
 
+  const SMART_OVERLAY_WM_REJECT = {
+    ok: false,
+    error: '当前处于智能叠加模式，不干预外部窗口排布',
+  } as const
+
   add<{ mode: LayoutMode }>({
     name: 'wm.set_mode',
     source: 'builtin',
     risk: 'mutate',
-    description: '切换外部窗口管理布局模式（agent-deck 智能优先模式 / free / tiling / grid / monocle）',
+    description:
+      '切换外部窗口管理布局模式（agent-deck 智能优先模式 / smart-overlay 智能叠加模式 / free / tiling / grid / monocle）',
     inputSchema: {
       type: 'object',
       required: ['mode'],
-      properties: { mode: { type: 'string', enum: ['agent-deck', 'free', 'tiling', 'grid', 'monocle'] } },
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['agent-deck', 'smart-overlay', 'free', 'tiling', 'grid', 'monocle'],
+        },
+      },
     },
     execute: async (input) => requireWm().setMode(input.mode),
   })
@@ -548,9 +560,11 @@ export function registerBuiltinDesktopTools(
         },
       },
     },
-    execute: async (input) => ({
-      focusedHwnd: requireWm().moveFocus(normalizeHyprDirection(input.direction)),
-    }),
+    execute: async (input) => {
+      const wm = requireWm()
+      if (isSmartOverlayMode(wm.getMode())) return SMART_OVERLAY_WM_REJECT
+      return { focusedHwnd: wm.moveFocus(normalizeHyprDirection(input.direction)) }
+    },
   })
 
   add<{ direction: string }>({
@@ -568,9 +582,11 @@ export function registerBuiltinDesktopTools(
         },
       },
     },
-    execute: async (input) => ({
-      ok: requireWm().swapWindow(normalizeHyprDirection(input.direction)),
-    }),
+    execute: async (input) => {
+      const wm = requireWm()
+      if (isSmartOverlayMode(wm.getMode())) return SMART_OVERLAY_WM_REJECT
+      return { ok: wm.swapWindow(normalizeHyprDirection(input.direction)) }
+    },
   })
 
   add<{ displayId?: string; allDisplays?: boolean }>({
@@ -639,6 +655,7 @@ export function registerBuiltinDesktopTools(
     },
     execute: async (input) => {
       const wm = requireWm()
+      if (isSmartOverlayMode(wm.getMode())) return SMART_OVERLAY_WM_REJECT
       const cur = wm.getDeckState(input.displayId)
       const { enterDir, returnDir } = getDeckDirections(cur.pagerSide)
       switch (input.action) {
@@ -705,11 +722,15 @@ export function registerBuiltinDesktopTools(
         targetDisplayId: { type: 'string' },
       },
     },
-    execute: async (input) => ({
-      ok: requireWm().moveWindowToDisplay(input.hwnd, input.targetDisplayId),
-      hwnd: input.hwnd,
-      targetDisplayId: input.targetDisplayId,
-    }),
+    execute: async (input) => {
+      const wm = requireWm()
+      if (isSmartOverlayMode(wm.getMode())) return SMART_OVERLAY_WM_REJECT
+      return {
+        ok: wm.moveWindowToDisplay(input.hwnd, input.targetDisplayId),
+        hwnd: input.hwnd,
+        targetDisplayId: input.targetDisplayId,
+      }
+    },
   })
 
   add<{ hwnd: string }>({
@@ -722,7 +743,11 @@ export function registerBuiltinDesktopTools(
       required: ['hwnd'],
       properties: { hwnd: { type: 'string' } },
     },
-    execute: async (input) => requireWm().toggleFloating(input.hwnd),
+    execute: async (input) => {
+      const wm = requireWm()
+      if (isSmartOverlayMode(wm.getMode())) return SMART_OVERLAY_WM_REJECT
+      return wm.toggleFloating(input.hwnd)
+    },
   })
 
   add<{ presetId?: ThemePresetId; tokens?: Partial<ThemeTokens> }>({

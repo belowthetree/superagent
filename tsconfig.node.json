@@ -17,8 +17,6 @@
     "packages/builtin-plugins/src/plugin-window-manager/**/*.ts",
     "packages/builtin-plugins/src/plugin-window-switcher/**/*.ts",
     "packages/builtin-plugins/src/plugin-launcher/**/*.ts",
-    "packages/builtin-plugins/src/plugin-clock-note/**/*.ts",
-    "packages/builtin-plugins/src/plugin-tier2-demo/**/*.ts",
     "packages/builtin-plugins/src/plugin-remote-bridge/**/*.ts",
     "packages/remote-protocol/src/**/*.ts",
     "packages/remote-relay/src/**/*.ts",

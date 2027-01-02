@@ -1,10 +1,11 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { WindowRole } from '@superagent/shared'
+import type { OverlayDrawerPhase, WindowRole } from '@superagent/shared'
 
 export const VOICE_ALLOWED_WINDOW_ROLES: ReadonlySet<WindowRole> = new Set<WindowRole>([
   'desktop',
   'overlay',
+  'overlay-dock',
   'agent-home',
   'agent-settings',
 ])
@@ -181,16 +182,27 @@ export interface FocusableWindowLike {
   isVisible?: () => boolean
 }
 
+export interface SmartOverlayComposerDrawerLike {
+  active: boolean
+  phase: OverlayDrawerPhase | null
+  window?: FocusableWindowLike | null
+  boundsMode?: 'hidden' | 'full' | 'peek' | 'thin-handle'
+  hasPendingSlideOut?: boolean
+}
+
 export interface AgentComposerFocusBundleLike {
   agentHomeWindow?: FocusableWindowLike | null
   overlayWindow?: FocusableWindowLike | null
-  agentHomeBoundsMode?: 'hidden' | 'full' | 'peek'
+  agentHomeBoundsMode?: 'hidden' | 'full' | 'peek' | 'thin-handle'
   deckPhase?: string | null
+  overlayDrawerActive?: boolean
+  overlayDrawerPhase?: OverlayDrawerPhase | null
   hasPendingSlideOut?: boolean
 }
 
 export interface ActiveAgentComposerProbeInput {
   activeOverlayView: string | null
+  smartOverlayDrawer?: SmartOverlayComposerDrawerLike | null
   bundles: ReadonlyArray<AgentComposerFocusBundleLike>
 }
 
@@ -209,14 +221,35 @@ function isAliveFocusedWindow(win: FocusableWindowLike | null | undefined): bool
 export function evaluateCanDeliverToActiveAgentComposer(
   input: ActiveAgentComposerProbeInput
 ): boolean {
-  for (const bundle of input.bundles) {
+  const globalOverlayActive = Boolean(input.smartOverlayDrawer?.active)
+  if (globalOverlayActive) {
+    const d = input.smartOverlayDrawer!
     if (
-      (bundle.agentHomeBoundsMode === undefined || bundle.agentHomeBoundsMode === 'full') &&
-      (bundle.deckPhase === undefined || bundle.deckPhase === 'home') &&
-      !bundle.hasPendingSlideOut &&
-      isAliveFocusedWindow(bundle.agentHomeWindow)
+      (d.boundsMode === undefined || d.boundsMode === 'full') &&
+      d.phase === 'home' &&
+      !d.hasPendingSlideOut &&
+      isAliveFocusedWindow(d.window)
     ) {
       return true
+    }
+  }
+  for (const bundle of input.bundles) {
+    if (!globalOverlayActive) {
+      const useOverlayDrawer =
+        bundle.overlayDrawerActive !== undefined
+          ? bundle.overlayDrawerActive
+          : bundle.overlayDrawerPhase !== undefined
+      const phaseReady = useOverlayDrawer
+        ? bundle.overlayDrawerPhase === 'home'
+        : bundle.deckPhase === undefined || bundle.deckPhase === 'home'
+      if (
+        (bundle.agentHomeBoundsMode === undefined || bundle.agentHomeBoundsMode === 'full') &&
+        phaseReady &&
+        !bundle.hasPendingSlideOut &&
+        isAliveFocusedWindow(bundle.agentHomeWindow)
+      ) {
+        return true
+      }
     }
     if (
       input.activeOverlayView === 'agent' &&

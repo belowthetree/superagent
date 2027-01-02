@@ -10,6 +10,9 @@ import {
   OSBridgeService,
   PluginProtocolService,
   SandboxHostService,
+  isPathEqualOrInside,
+  resolveAppLaunchCwd,
+  resolveDetachedWorkingDir,
   type HostRuntimeDeps,
 } from '@superagent/host-kernel'
 
@@ -350,5 +353,104 @@ describe('Phase 2/4/5: Sandbox isolation, circuit breaker, .deskp & OS bridge', 
       expect(apps.some((a) => a.path === 'notepad.exe')).toBe(true)
     }
     await ctx.fiber.dispose()
+  })
+})
+
+describe('install directory CWD detachment helpers', () => {
+  it('matches exact and nested paths without matching sibling prefixes', () => {
+    const installDir = 'E:\\Project\\superagent\\dist\\superagent-win-x64'
+    expect(isPathEqualOrInside(installDir, installDir, 'win32')).toBe(true)
+    expect(
+      isPathEqualOrInside(
+        'e:\\project\\superagent\\dist\\superagent-win-x64\\resources\\',
+        `${installDir}\\`,
+        'win32'
+      )
+    ).toBe(true)
+    expect(
+      isPathEqualOrInside(
+        'E:\\Project\\superagent\\dist\\superagent-win-x64-old',
+        installDir,
+        'win32'
+      )
+    ).toBe(false)
+    expect(isPathEqualOrInside('C:\\Users\\demo', 'C:\\', 'win32')).toBe(true)
+  })
+
+  it('detaches only when cwd is inside installDir and skips unsafe fallbacks', () => {
+    const installDir = 'E:\\Project\\superagent\\dist\\superagent-win-x64'
+    expect(
+      resolveDetachedWorkingDir({
+        currentCwd: 'C:\\Users\\demo',
+        installDir,
+        homeDir: 'C:\\Users\\demo',
+        platform: 'win32',
+        dirExists: () => true,
+      })
+    ).toBeNull()
+
+    expect(
+      resolveDetachedWorkingDir({
+        currentCwd: installDir,
+        installDir,
+        homeDir: 'C:\\Users\\demo',
+        userdataDir: 'C:\\Users\\demo\\AppData\\Roaming\\superagent\\userdata',
+        tempDir: 'C:\\Temp',
+        platform: 'win32',
+        dirExists: () => true,
+      })
+    ).toBe('C:\\Users\\demo')
+
+    expect(
+      resolveDetachedWorkingDir({
+        currentCwd: `${installDir}\\resources`,
+        installDir,
+        homeDir: `${installDir}\\home`,
+        userdataDir: 'C:\\Users\\demo\\AppData\\Roaming\\superagent\\userdata',
+        tempDir: 'C:\\Temp',
+        platform: 'win32',
+        dirExists: (d) => d === 'C:\\Temp' || d === `${installDir}\\home`,
+      })
+    ).toBe('C:\\Temp')
+  })
+
+  it('resolves safe app launch cwd outside installDir', () => {
+    const installDir = 'E:\\Project\\superagent\\dist\\superagent-win-x64'
+    const existing = new Set([
+      'C:\\Program Files\\App',
+      `${installDir}\\tools`,
+      'C:\\Users\\demo',
+      'C:\\Temp',
+    ])
+
+    expect(
+      resolveAppLaunchCwd('C:\\Program Files\\App\\app.exe', {
+        installDir,
+        homeDir: 'C:\\Users\\demo',
+        tempDir: 'C:\\Temp',
+        platform: 'win32',
+        dirExists: (d) => existing.has(d),
+      })
+    ).toBe('C:\\Program Files\\App')
+
+    expect(
+      resolveAppLaunchCwd(`${installDir}\\tools\\helper.exe`, {
+        installDir,
+        homeDir: 'C:\\Users\\demo',
+        tempDir: 'C:\\Temp',
+        platform: 'win32',
+        dirExists: (d) => existing.has(d),
+      })
+    ).toBe('C:\\Users\\demo')
+
+    expect(
+      resolveAppLaunchCwd('notepad.exe', {
+        installDir,
+        homeDir: 'C:\\Users\\demo',
+        tempDir: 'C:\\Temp',
+        platform: 'win32',
+        dirExists: (d) => existing.has(d),
+      })
+    ).toBe('C:\\Users\\demo')
   })
 })

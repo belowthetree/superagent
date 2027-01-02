@@ -2,6 +2,7 @@ import type { DeskPluginManifest, PluginPermission, PluginRect } from './manifes
 import type { AppearanceConfig, LayoutMode, SimpleRect, SnapZone, ThemeTokens } from './scene-schema'
 import type { DwindleConfig, SplitAxis } from './dwindle-tree'
 import type { DeckConfig } from './deck-layout'
+import type { SmartOverlayConfig, SmartOverlayConfigPatch } from './smart-overlay'
 import type { MonitorsConfig } from './display'
 import type { WindowRule } from './window-rules'
 import type { AgentConfig, ReasoningOptionItem } from './agent'
@@ -18,7 +19,19 @@ import type {
   TriggerProgressSnapshot,
 } from './router'
 
-export type WindowRole = 'desktop' | 'topbar' | 'overlay' | 'recovery' | 'agent-home' | 'agent-settings' | 'explorer' | 'edge-dock' | 'parked-window' | 'tray-popup'
+export type WindowRole =
+  | 'desktop'
+  | 'topbar'
+  | 'overlay'
+  | 'recovery'
+  | 'agent-home'
+  | 'agent-settings'
+  | 'explorer'
+  | 'edge-dock'
+  | 'parked-window'
+  | 'tray-popup'
+  | 'overlay-dock'
+  | 'widget-window'
 
 export type SystemTrayItemSource = 'pinned' | 'overflow' | 'system'
 export type SystemTrayItemKind = 'app' | 'system'
@@ -758,6 +771,7 @@ export interface DeskBundleConfig {
   windowLayoutMode?: LayoutMode
   dwindle?: Partial<DwindleConfig>
   deck?: Partial<DeckConfig>
+  smartOverlay?: SmartOverlayConfigPatch
   floatingProcesses?: string[]
   windowRules?: WindowRule[]
   altTabTakeover?: boolean
@@ -781,6 +795,7 @@ export interface DeskPatchConfig {
   windowLayoutMode?: LayoutMode
   dwindle?: Partial<DwindleConfig>
   deck?: Partial<DeckConfig>
+  smartOverlay?: SmartOverlayConfigPatch
   floatingProcesses?: string[]
   windowRules?: WindowRule[]
   altTabTakeover?: boolean
@@ -807,6 +822,7 @@ export interface MergedDeskConfig {
   windowLayoutMode: LayoutMode
   dwindle: DwindleConfig
   deck: DeckConfig
+  smartOverlay: SmartOverlayConfig
   floatingProcesses: string[]
   windowRules: WindowRule[]
   altTabTakeover: boolean

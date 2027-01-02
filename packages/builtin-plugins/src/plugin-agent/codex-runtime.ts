@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import os from 'node:os'
 import path from 'node:path'
 import {
   expandEnvPlaceholders,
@@ -124,7 +125,15 @@ function killProcessTree(pid: number | undefined, proc: { kill: () => boolean })
 function resolveAbsoluteCwd(rawCwd?: string): string {
   const trimmed = rawCwd?.trim()
   if (trimmed) return path.resolve(trimmed)
-  return process.cwd()
+  const cur = path.resolve(process.cwd())
+  const execDir = path.resolve(path.dirname(process.execPath))
+  const curCmp = process.platform === 'win32' ? cur.toLowerCase() : cur
+  const execCmp = process.platform === 'win32' ? execDir.toLowerCase() : execDir
+  const prefix = execCmp.endsWith(path.sep) ? execCmp : execCmp + path.sep
+  if (curCmp === execCmp || curCmp.startsWith(prefix)) {
+    return path.resolve(os.homedir() || os.tmpdir() || cur)
+  }
+  return cur
 }
 
 function resolveSpawnEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {

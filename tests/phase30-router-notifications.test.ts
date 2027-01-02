@@ -823,14 +823,18 @@ describe('Phase 30: NotificationCenterService & EdgeDock integration', () => {
     expect(env.overlayCalls.at(-1)?.ctx?.focusSessionId).toBe('ses-target-1')
   })
 
-  it('9. completely removes builtin.edge-drawer-demo from default config and built-in plugin registrations', async () => {
+  it('9. completely removes builtin.edge-drawer-demo and demo widgets from default config and built-in plugin registrations', async () => {
     const env = await createNotificationEnv()
     const merged = await env.configPatch.getMerged()
     expect(merged.plugins['builtin.edge-drawer-demo']).toBeUndefined()
+    expect(merged.plugins['builtin.clock-note']).toBeUndefined()
+    expect(merged.plugins['builtin.tier2-monitor']).toBeUndefined()
 
     await registerBuiltinHostPlugins(env.ctx)
     const ids = env.ctx.sandboxHost.listPlugins().map((p) => p.manifest.id)
     expect(ids).not.toContain('builtin.edge-drawer-demo')
+    expect(ids).not.toContain('builtin.clock-note')
+    expect(ids).not.toContain('builtin.tier2-monitor')
   })
 
   it('10. renders NotificationEdgeDrawer and StatusBarPlugin bell cleanly in zh-CN & en-US SSR', async () => {

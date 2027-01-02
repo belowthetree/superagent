@@ -22,6 +22,7 @@ import {
   isUncOrNetworkPath,
   listFallbackLogicalDrives,
   rankFallbackFiles,
+  resolveAppLaunchCwd,
   resolveSystemAppIconTarget,
   scanFallbackApplications,
   withTimeout,
@@ -307,11 +308,19 @@ export async function launchOsApp(electronDeps: ElectronOsDeps, target: string):
       return true
     }
     if (/^https?:\/\//i.test(target)) return openOsExternal(electronDeps, target)
+    const launchCwd = resolveAppLaunchCwd(target, {
+      installDir: path.dirname(process.execPath),
+    })
     if (process.platform === 'darwin' && target.endsWith('.app')) {
-      spawn('open', [target], { detached: true, stdio: 'ignore' }).unref()
+      spawn('open', [target], { detached: true, stdio: 'ignore', cwd: launchCwd }).unref()
       return true
     }
-    spawn(target, [], { detached: true, stdio: 'ignore', shell: target.includes(' ') }).unref()
+    spawn(target, [], {
+      detached: true,
+      stdio: 'ignore',
+      shell: target.includes(' '),
+      cwd: launchCwd,
+    }).unref()
     return true
   } catch {
     return electronDeps.shell ? (await electronDeps.shell.openPath(target)) === '' : false

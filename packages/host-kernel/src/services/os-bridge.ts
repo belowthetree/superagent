@@ -32,15 +32,34 @@ import { BinaryBlobCollector, NATIVE_SHUTDOWN_TIMEOUT_MS, NativeReadMirror } fro
 import { loadInprocShim, packHwndArrayBuffer } from './inproc-shim'
 import { PER_FILE_ICON_EXTS } from './win32-constants'
 import {
+  applyHookProfileToFlags,
+  buildNativeHookConfigFromFlags,
+  buildShowDesktopTransition,
+  buildTopmostBandScanResult,
   buildWin32MonitorsSignature,
   clampWindowPosLParamToBottom,
   clearTaskbarTakeoverLedger,
+  computeBottomAppBarRectPx,
+  computeTopAppBarRectPx,
+  createDefaultHookFlags,
+  createInitialShowDesktopState,
+  demoteMruWindow,
+  executeShowDesktopToggleState,
   findDesktopFloorHwnd,
+  formatAltTabHookStatusMessage,
   isHwndAtSafeDesktopBottom,
+  mapStartAltTabOptionsToProfile,
   planShowDesktopToggle,
   readTaskbarTakeoverLedger,
+  recordMruDestroyed,
+  recordMruForeground,
+  recordMruMinimized,
   resolveSafeDesktopBottomInsertAfter,
   sortWindowsByMru,
+  type HookFlags,
+  type MruWindowState,
+  type ShowDesktopRuntimeState,
+  type StartAltTabHookOptions,
   type TaskbarTakeoverJournal,
 } from './os-bridge-helpers'
 import {
@@ -96,15 +115,11 @@ export class OSBridgeService extends Service {
   private readonly externalEdgeDrawerHwnds = new Set<string>()
   private readonly managedDesktopHwnds = new Set<bigint>()
   private readonly displaySnapshotState: { displays: DisplayMetrics[] } = { displays: [] }
-  private readonly mruState: { order: string[]; minimized: Set<string> } = { order: [], minimized: new Set() }
+  private readonly mruState: MruWindowState = { order: [], minimized: new Set() }
   private readonly appBarState = new Map<string, AppBarEntry>()
   private readonly clipboardState: { timer: NodeJS.Timeout | null; lastText: string } = { timer: null, lastText: '' }
-  private readonly showDesktopState = {
-    active: false, scope: 'all' as ShowDesktopScope, displayId: null as string | null,
-    minimizedHwnds: [] as string[], prevForegroundHwnd: null as string | null, lastRestoredHwnds: [] as string[],
-    savedMruOrder: null as string[] | null, mruGuardUntil: 0,
-  }
-  private readonly hookFlags = { altTab: false, winD: true, winE: false, winS: true, winW: false, winQ: true, tilingWin: false, winArrow: false }
+  private readonly showDesktopState: ShowDesktopRuntimeState = createInitialShowDesktopState()
+  private readonly hookFlags: HookFlags = createDefaultHookFlags()
   private hookOnEvent: ((ev: AltTabHookEvent) => void) | null = null
   private hookMessage = process.platform === 'win32' ? 'Alt+Tab 接管未启动' : '当前平台不支持 Win32 钩子'
   private overlayClickCatcher: { overlayHwnd: string; keepHwnds: string[] } | null = null
@@ -124,6 +139,7 @@ export class OSBridgeService extends Service {
   private nativeUnsubBlob: (() => void) | null = null
   private appBarNotifyHandler: ((code: number, displayId?: string) => void) | null = null
   private monitorsChangedHandler: (() => void) | null = null
+  private reconnectedHandler: (() => void) | null = null
   private rebooting = false
   private layoutEpoch = 1
   private trayBackendMode: TrayBackendMode = 'proxy'
@@ -158,7 +174,7 @@ export class OSBridgeService extends Service {
   }
   private getShim() { return loadInprocShim(this.ownerCtx.hostDeps.repoRoot) }
   private readHwnd(win: Electron.BrowserWindow | null): bigint {
-    if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return 0n
+    if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed()) || typeof win.getNativeWindowHandle !== 'function') return 0n
     const b = win.getNativeWindowHandle()
     return b.length >= 8 ? b.readBigUInt64LE(0) : BigInt(b.readUInt32LE(0))
   }
@@ -211,10 +227,12 @@ export class OSBridgeService extends Service {
     this.nativeUnsubEvent = transport.onEvent((event, payload) => {
       if (event === 'hook.event' && payload && typeof payload === 'object') this.hookOnEvent?.(payload as AltTabHookEvent)
       else if (event === 'mirror.delta' && payload && typeof payload === 'object') {
+        const rec = payload as Record<string, unknown>
         const prevMonSig = buildWin32MonitorsSignature(this.nativeMirror.monitors)
-        this.nativeMirror.applyDelta(payload as Record<string, unknown>)
+        this.nativeMirror.applyDelta(rec)
         if (this.nativeMirror.desktopAttachStatus) this.attachStatus = this.nativeMirror.desktopAttachStatus
         if (buildWin32MonitorsSignature(this.nativeMirror.monitors) !== prevMonSig) this.monitorsChangedHandler?.()
+        if (Array.isArray(rec.windowsSnapshot) || typeof rec.foregroundHwnd === 'string') this.ownerCtx.emit('os:windows-changed')
       } else if (event === 'taskbar.status' && payload && typeof payload === 'object') {
         const rec = payload as { snapshotEpoch?: number; taskbarState?: NativeTaskbarMirrorState }
         this.nativeMirror.applyDelta(rec)
@@ -228,7 +246,7 @@ export class OSBridgeService extends Service {
       } else if (event === 'transport:disconnected') {
         this.blobCollector.clear()
       } else if (event === 'transport:reconnected') {
-        void this.syncNativeMirror().then(() => { this.pushWmConfig(); this.pushNativeHookConfig(); this.sendOverlayClickCatcher(); this.setTrayBackend(this.trayBackendMode); this.setOsdTakeoverEnabled(this.osdTakeoverEnabled) })
+        void this.syncNativeMirror().then(() => { this.pushWmConfig(); this.pushNativeHookConfig(); this.sendOverlayClickCatcher(); this.setTrayBackend(this.trayBackendMode); this.setOsdTakeoverEnabled(this.osdTakeoverEnabled); this.reconnectedHandler?.() })
       }
     })
     if (transport.isConnected()) void this.syncNativeMirror()
@@ -249,13 +267,14 @@ export class OSBridgeService extends Service {
     })
   }
   private buildNativeHookConfig(): NativeHookConfig {
-    return { altTabEnabled: this.hookFlags.altTab, winDEnabled: this.hookFlags.winD, winEEnabled: this.hookFlags.winE, winSEnabled: this.hookFlags.winS, winWEnabled: this.hookFlags.winW, winQEnabled: this.hookFlags.winQ, winTapEnabled: true, tilingWinEnabled: this.hookFlags.tilingWin, winArrowEnabled: this.hookFlags.winArrow }
+    return buildNativeHookConfigFromFlags(this.hookFlags)
   }
   private pushNativeHookConfig(): void { if (this.isRustTransportActive()) this.nativeTransport!.fire('hook.configure', this.buildNativeHookConfig()) }
   private sendOverlayClickCatcher(): void { if (this.isRustTransportActive()) this.nativeTransport!.fire('hook.setOverlayCatcher', this.overlayClickCatcher ?? { overlayHwnd: null, keepHwnds: [] }) }
 
   setAppBarNotifyHandler(handler: ((code: number, displayId?: string) => void) | null): void { this.appBarNotifyHandler = handler }
   setWin32MonitorsChangedHandler(handler: (() => void) | null): void { this.monitorsChangedHandler = handler }
+  setReconnectedHandler(handler: (() => void) | null): void { this.reconnectedHandler = handler }
   getNativeTransport(): NativeCoreTransport | null { return this.nativeTransport }
   async refreshNativeMirror(timeoutMs = 800): Promise<boolean> {
     if (!this.isRustTransportActive()) return false
@@ -280,6 +299,7 @@ export class OSBridgeService extends Service {
         this.nativeMirror.applySessionSync(snap)
         if (snap.taskbarState) this.taskbarState = { mode: snap.taskbarState.mode, taskbarHiddenByUs: snap.taskbarState.taskbarHidden, autoHideChangedByUs: snap.taskbarState.autoHideChangedByUs, prevAutoHideState: snap.taskbarState.prevAutoHideState, message: snap.taskbarState.message }
         if (this.nativeMirror.desktopAttachStatus) this.attachStatus = this.nativeMirror.desktopAttachStatus
+        this.ownerCtx.emit('os:windows-changed')
       }
       return snap ?? null
     } catch { return null }
@@ -369,20 +389,23 @@ export class OSBridgeService extends Service {
   isAppBarSupported(): boolean { return process.platform === 'win32' && this.isRustTransportActive() }
   registerTopAppBar(win: Electron.BrowserWindow, displayBounds: SimpleRect, scaleFactor: number, heightDip: number, options?: { displayId?: string; boundsPx?: SimpleRect }): { ok: boolean; dipBounds: SimpleRect } {
     const displayId = options?.displayId ?? 'primary'
-    const sf = scaleFactor > 0 ? scaleFactor : 1
     const fallbackDip: SimpleRect = { x: displayBounds.x, y: displayBounds.y, w: displayBounds.w, h: heightDip }
     if (!this.isRustTransportActive() || !this.canMutateOs() || win.isDestroyed()) return { ok: false, dipBounds: fallbackDip }
-    const leftPx = options?.boundsPx ? options.boundsPx.x : Math.round(displayBounds.x * sf)
-    const topPx = options?.boundsPx ? options.boundsPx.y : Math.round(displayBounds.y * sf)
-    const rightPx = options?.boundsPx ? options.boundsPx.x + options.boundsPx.w : Math.round((displayBounds.x + displayBounds.w) * sf)
-    const heightPx = Math.round(heightDip * sf)
-    const barW = Math.max(320, rightPx - leftPx)
-    const barH = Math.max(16, heightPx)
+    const { leftPx, topPx, rightPx, heightPx, rectPx, dipBounds } = computeTopAppBarRectPx(displayBounds, scaleFactor, heightDip, options?.boundsPx)
     const hwnd = this.readHwnd(win)
-    this.appBarState.set(displayId, { registeredHwnd: hwnd, heightDip, rectPx: { x: leftPx, y: topPx, w: barW, h: barH } })
-    this.nativeTransport!.fire('appbar.register', { displayId, left: leftPx, top: topPx, right: rightPx, bottom: topPx + heightPx })
-    this.nativeTransport!.fire('wm.raiseTopmost', { hwnd: hwnd.toString(), rectPx: { x: leftPx, y: topPx, w: barW, h: barH } })
-    return { ok: true, dipBounds: { x: Math.round(leftPx / sf), y: Math.round(topPx / sf), w: Math.max(320, Math.round(barW / sf)), h: heightDip } }
+    this.appBarState.set(displayId, { registeredHwnd: hwnd, heightDip, rectPx })
+    this.nativeTransport!.fire('appbar.register', { displayId, edge: 'top', left: leftPx, top: topPx, right: rightPx, bottom: topPx + heightPx })
+    this.nativeTransport!.fire('wm.raiseTopmost', { hwnd: hwnd.toString(), rectPx })
+    return { ok: true, dipBounds }
+  }
+  registerBottomAppBar(displayBounds: SimpleRect, scaleFactor: number, heightDip: number, options?: { displayId?: string; boundsPx?: SimpleRect }): { ok: boolean; dipBounds: SimpleRect } {
+    const displayId = options?.displayId ?? 'primary'
+    const fallbackDip: SimpleRect = { x: displayBounds.x, y: displayBounds.y + displayBounds.h - heightDip, w: displayBounds.w, h: heightDip }
+    if (!this.isRustTransportActive() || !this.canMutateOs()) return { ok: false, dipBounds: fallbackDip }
+    const { leftPx, topPx, rightPx, bottomPx, rectPx, dipBounds } = computeBottomAppBarRectPx(displayBounds, scaleFactor, heightDip, options?.boundsPx)
+    this.appBarState.set(displayId, { registeredHwnd: 0n, heightDip, rectPx })
+    this.nativeTransport!.fire('appbar.register', { displayId, edge: 'bottom', left: leftPx, top: topPx, right: rightPx, bottom: bottomPx })
+    return { ok: true, dipBounds }
   }
   enforceTopAppBarBounds(win: Electron.BrowserWindow, displayId = 'primary', options?: { forceTopmost?: boolean }): boolean {
     const entry = this.appBarState.get(displayId)
@@ -487,42 +510,15 @@ export class OSBridgeService extends Service {
 
   getShowDesktopState(): ShowDesktopState { return { active: this.showDesktopState.active, minimizedCount: this.showDesktopState.minimizedHwnds.length } }
   getShowDesktopTransition() {
-    const scope = this.showDesktopState.scope
-    const base: { active: boolean; minimizedHwnds: string[]; restoredHwnds: string[]; scope: ShowDesktopScope; displayId?: string } = {
-      active: this.showDesktopState.active, minimizedHwnds: [...this.showDesktopState.minimizedHwnds], restoredHwnds: [...this.showDesktopState.lastRestoredHwnds], scope,
-    }
-    if (scope !== 'active-monitor') Object.defineProperty(base, 'scope', { value: scope, enumerable: false, configurable: true, writable: true })
-    else if (this.showDesktopState.displayId) base.displayId = this.showDesktopState.displayId
-    return base
+    return buildShowDesktopTransition(this.showDesktopState)
   }
   getMruOrder(): string[] { return [...this.mruState.order] }
   toggleShowSuperagentDesktop(options?: { scope?: ShowDesktopScope; activeDisplayId?: string; excludeDisplayIds?: readonly string[]; excludeHwnds?: readonly string[] }): ShowDesktopState {
-    const scope: ShowDesktopScope = options?.scope ?? 'all'
-    const excluded = options?.excludeDisplayIds?.length ? new Set(options.excludeDisplayIds) : null
-    const excludedHwnds = options?.excludeHwnds?.length ? new Set(options.excludeHwnds) : null
-    this.showDesktopState.scope = scope
-    this.showDesktopState.displayId = scope === 'active-monitor' ? (options?.activeDisplayId ?? null) : null
-    const scoped = this.listOpenWindows().filter((w) => !excludedHwnds?.has(w.hwnd) && !(excluded && w.displayId && excluded.has(w.displayId)) && (scope !== 'active-monitor' || !options?.activeDisplayId || w.displayId === options.activeDisplayId))
-    const plan = planShowDesktopToggle(scoped, this.showDesktopState.minimizedHwnds)
-    if (plan.action === 'minimize') {
-      const visibleSet = new Set(plan.hwnds)
-      this.showDesktopState.savedMruOrder = [...plan.hwnds, ...this.mruState.order.filter((h) => !visibleSet.has(h))].slice(0, 64)
-      this.showDesktopState.mruGuardUntil = Date.now() + 1500
-      this.showDesktopState.minimizedHwnds = plan.hwnds; this.showDesktopState.prevForegroundHwnd = plan.prevForegroundHwnd ?? null
-      this.showDesktopState.lastRestoredHwnds = []; this.showDesktopState.active = true
-      if (this.isRustTransportActive() && this.canMutateOs()) this.nativeTransport!.fire('wm.showDesktopBatch', { minimizeHwnds: plan.hwnds, restoreHwnds: [] })
-    } else if (plan.action === 'restore') {
-      const prevFg = this.showDesktopState.prevForegroundHwnd
-      if (this.showDesktopState.savedMruOrder) {
-        const seen = new Set(this.showDesktopState.savedMruOrder)
-        this.mruState.order = [...this.showDesktopState.savedMruOrder, ...this.mruState.order.filter((h) => !seen.has(h))].slice(0, 64)
-      }
-      this.showDesktopState.lastRestoredHwnds = [...plan.hwnds]
-      this.showDesktopState.mruGuardUntil = Date.now() + 800
-      for (const h of plan.hwnds) this.mruState.minimized.delete(h)
-      this.showDesktopState.minimizedHwnds = []; this.showDesktopState.prevForegroundHwnd = null; this.showDesktopState.savedMruOrder = null; this.showDesktopState.active = false
-      if (this.isRustTransportActive() && this.canMutateOs()) this.nativeTransport!.fire('wm.showDesktopBatch', { minimizeHwnds: [], restoreHwnds: plan.hwnds, focusHwnd: prevFg })
-    } else { this.showDesktopState.lastRestoredHwnds = []; this.showDesktopState.active = true }
+    const result = executeShowDesktopToggleState(this.showDesktopState, this.mruState, this.listOpenWindows(), options)
+    if (this.isRustTransportActive() && this.canMutateOs()) {
+      if (result.action === 'minimize') this.nativeTransport!.fire('wm.showDesktopBatch', { minimizeHwnds: result.hwnds, restoreHwnds: [] })
+      else if (result.action === 'restore') this.nativeTransport!.fire('wm.showDesktopBatch', { minimizeHwnds: [], restoreHwnds: result.hwnds, focusHwnd: result.prevForegroundHwnd ?? null })
+    }
     const next = this.getShowDesktopState()
     this.ownerCtx.gateway.broadcast('os:show-desktop-changed', next)
     return next
@@ -551,6 +547,18 @@ export class OSBridgeService extends Service {
       this.nativeTransport!.fire('wm.pinToBottom', { hwnd: hwnd.toString(), boundsPx: target }, { layoutEpoch: this.nextEpoch() })
     }
     return this.setLocalAttachStatus({ supported: true, attached: true, mode: 'bottom-lock', message: '已锁定至桌面底层 (高于 WorkerW/Progman)' })
+  }
+  pinWidgetWindowToBottom(win: Electron.BrowserWindow, boundsPx?: SimpleRect): boolean {
+    if (process.platform === 'darwin') { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); win.setAlwaysOnTop(false); return true }
+    const hwnd = this.readHwnd(win); if (hwnd === 0n) return false
+    this.managedDesktopHwnds.add(hwnd)
+    if (this.isRustTransportActive() && this.canMutateOs()) this.nativeTransport!.fire('wm.pinToBottom', { hwnd: hwnd.toString(), boundsPx }, { layoutEpoch: this.nextEpoch() })
+    return true
+  }
+  unpinWidgetWindowFromBottom(win: Electron.BrowserWindow, cachedHwnd?: bigint): void {
+    if (process.platform === 'darwin' && !win.isDestroyed()) win.setVisibleOnAllWorkspaces(false)
+    const hwnd = cachedHwnd && cachedHwnd !== 0n ? cachedHwnd : this.readHwnd(win)
+    if (hwnd !== 0n) this.managedDesktopHwnds.delete(hwnd)
   }
   clampWindowPosToBottom(lParam: Buffer | null | undefined, options?: { preventActivate?: boolean; hwnd?: bigint }): boolean {
     if (process.platform !== 'win32' || !lParam || !this.canMutateOs()) return false
@@ -638,41 +646,17 @@ export class OSBridgeService extends Service {
     if (m && m.hwnd === hwnd.toString() && m.rootOwnerHwnd) { try { return BigInt(m.rootOwnerHwnd) } catch { return hwnd } }
     return hwnd
   }
-  recordWindowForeground(hwndStr: string): void {
-    if (!hwndStr || hwndStr === '0') return
-    this.mruState.minimized.delete(hwndStr)
-    if (Date.now() < this.showDesktopState.mruGuardUntil && (this.showDesktopState.lastRestoredHwnds.includes(hwndStr) || this.showDesktopState.minimizedHwnds.includes(hwndStr))) return
-    const i = this.mruState.order.indexOf(hwndStr)
-    if (i === 0) return
-    if (i > 0) this.mruState.order.splice(i, 1)
-    this.mruState.order.unshift(hwndStr)
-    if (this.mruState.order.length > 64) this.mruState.order.length = 64
-  }
-  demoteWindowInMru(hwndStr: string): void {
-    if (!hwndStr || hwndStr === '0') return
-    const i = this.mruState.order.indexOf(hwndStr)
-    if (i >= 0) this.mruState.order.splice(i, 1)
-    this.mruState.order.push(hwndStr)
-    if (this.mruState.order.length > 64) this.mruState.order.splice(0, this.mruState.order.length - 64)
-  }
-  recordWindowMinimized(hwndStr: string): void {
-    if (!hwndStr || hwndStr === '0') return
-    this.mruState.minimized.add(hwndStr)
-    if (Date.now() < this.showDesktopState.mruGuardUntil && this.showDesktopState.minimizedHwnds.includes(hwndStr)) return
-    const i = this.mruState.order.indexOf(hwndStr)
-    if (i >= 0) { this.mruState.order.splice(i, 1); this.mruState.order.push(hwndStr) }
-  }
+  recordWindowForeground(hwndStr: string): void { recordMruForeground(this.mruState, this.showDesktopState, hwndStr) }
+  demoteWindowInMru(hwndStr: string): void { demoteMruWindow(this.mruState, hwndStr) }
+  recordWindowMinimized(hwndStr: string): void { recordMruMinimized(this.mruState, this.showDesktopState, hwndStr) }
   recordWindowRestored(hwndStr: string): void { if (hwndStr && hwndStr !== '0') this.mruState.minimized.delete(hwndStr) }
   recordWindowDestroyed(hwndStr: string): void {
-    if (!hwndStr || hwndStr === '0') return
-    this.externalEdgeDrawerHwnds.delete(hwndStr); this.mruState.minimized.delete(hwndStr)
-    const i = this.mruState.order.indexOf(hwndStr); if (i >= 0) this.mruState.order.splice(i, 1)
+    if (hwndStr && hwndStr !== '0') this.externalEdgeDrawerHwnds.delete(hwndStr)
+    recordMruDestroyed(this.mruState, hwndStr)
   }
   scanTopmostBand(trackedShellHwnds?: ReadonlySet<string>): TopmostBandScanResult {
     const entry = this.nativeMirror.topmostBandSnapshot[0] as { externalWindows?: TopmostExternalWindowInfo[]; shellZByHwnd?: Record<string, number> } | undefined
-    const shellZByHwnd = new Map<string, number>()
-    if (entry?.shellZByHwnd) for (const [k, v] of Object.entries(entry.shellZByHwnd)) if (!trackedShellHwnds || trackedShellHwnds.has(k)) shellZByHwnd.set(k, v)
-    return { externalWindows: entry?.externalWindows ? entry.externalWindows.map((w) => ({ ...w, boundsPx: { ...w.boundsPx } })) : [], shellZByHwnd }
+    return buildTopmostBandScanResult(entry, trackedShellHwnds)
   }
   placeExternalWindowAfter(hwndStr: string, insertAfterHwndStr: string): boolean {
     if (!this.isRustTransportActive() || !this.canMutateOs() || !hwndStr || !insertAfterHwndStr) return false
@@ -724,6 +708,16 @@ export class OSBridgeService extends Service {
 
   getAltTabHookStatus(): AltTabHookStatus { return { supported: process.platform === 'win32', running: this.isRustTransportActive(), enabled: this.hookFlags.altTab, message: this.hookMessage } }
   setOverlayClickCatcher(overlayHwnd: string | null, keepHwnds: string[] = []): void { this.overlayClickCatcher = overlayHwnd ? { overlayHwnd, keepHwnds: [...keepHwnds] } : null; this.sendOverlayClickCatcher() }
+  getHookConfig(): NativeHookConfig { return this.buildNativeHookConfig() }
+  setHookProfile(profile: Partial<NativeHookConfig>): NativeHookConfig {
+    applyHookProfileToFlags(this.hookFlags, profile)
+    this.pushNativeHookConfig()
+    if (profile.altTabEnabled !== undefined) {
+      this.hookMessage = formatAltTabHookStatusMessage(this.isRustTransportActive(), this.hookFlags.altTab)
+      this.ownerCtx.gateway.broadcast('os:alt-tab-status', this.getAltTabHookStatus())
+    }
+    return this.buildNativeHookConfig()
+  }
   isWinEHotkeysEnabled() { return this.hookFlags.winE }
   setWinEHotkeysEnabled(e: boolean) { this.hookFlags.winE = Boolean(e); this.pushNativeHookConfig() }
   isWinSHotkeysEnabled() { return this.hookFlags.winS }
@@ -736,17 +730,10 @@ export class OSBridgeService extends Service {
   setTilingWinHotkeysEnabled(e: boolean) { this.hookFlags.tilingWin = Boolean(e); this.pushNativeHookConfig() }
   isWinArrowHotkeysEnabled() { return this.hookFlags.winArrow }
   setWinArrowHotkeysEnabled(e: boolean) { this.hookFlags.winArrow = Boolean(e); this.pushNativeHookConfig() }
-  startAltTabHook(_bin: string, onEvent: (ev: AltTabHookEvent) => void, o?: { pauseAltTab?: boolean; pauseWinD?: boolean; enableTilingWin?: boolean; enableWinArrow?: boolean; enableWinE?: boolean; enableWinS?: boolean; enableWinW?: boolean; enableWinQ?: boolean }): AltTabHookStatus {
-    this.hookOnEvent = onEvent; this.hookFlags.altTab = !o?.pauseAltTab; this.hookFlags.winD = !o?.pauseWinD
-    if (o?.enableWinE !== undefined) this.hookFlags.winE = Boolean(o.enableWinE)
-    if (o?.enableWinS !== undefined) this.hookFlags.winS = Boolean(o.enableWinS)
-    if (o?.enableWinW !== undefined) this.hookFlags.winW = Boolean(o.enableWinW)
-    if (o?.enableWinQ !== undefined) this.hookFlags.winQ = Boolean(o.enableWinQ)
-    if (o?.enableTilingWin !== undefined) this.hookFlags.tilingWin = Boolean(o.enableTilingWin)
-    if (o?.enableWinArrow !== undefined) this.hookFlags.winArrow = Boolean(o.enableWinArrow)
-    this.pushNativeHookConfig(); this.sendOverlayClickCatcher()
-    this.hookMessage = this.isRustTransportActive() ? (this.hookFlags.altTab ? 'rust-native · 已接管 Alt+Tab 窗口切换' : 'rust-native · Alt+Tab 钩子已暂停') : 'Rust 原生底座未连接'
-    this.ownerCtx.gateway.broadcast('os:alt-tab-status', this.getAltTabHookStatus())
+  startAltTabHook(_bin: string, onEvent: (ev: AltTabHookEvent) => void, o?: StartAltTabHookOptions): AltTabHookStatus {
+    this.hookOnEvent = onEvent
+    this.setHookProfile(mapStartAltTabOptionsToProfile(o))
+    this.sendOverlayClickCatcher()
     return this.getAltTabHookStatus()
   }
   stopAltTabHook(): void { this.hookFlags.altTab = false; this.hookOnEvent = null; if (this.isRustTransportActive()) this.pushNativeHookConfig() }

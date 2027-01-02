@@ -795,7 +795,16 @@ function resolveAbsoluteCwd(
   env: NodeJS.ProcessEnv = process.env
 ): string {
   const expanded = rawCwd?.trim() ? expandEnvPlaceholders(rawCwd.trim(), env).trim() : ''
-  return path.resolve(expanded || process.cwd())
+  if (expanded) return path.resolve(expanded)
+  const cur = path.resolve(process.cwd())
+  const execDir = path.resolve(path.dirname(process.execPath))
+  const curCmp = process.platform === 'win32' ? cur.toLowerCase() : cur
+  const execCmp = process.platform === 'win32' ? execDir.toLowerCase() : execDir
+  const prefix = execCmp.endsWith(path.sep) ? execCmp : execCmp + path.sep
+  if (curCmp === execCmp || curCmp.startsWith(prefix)) {
+    return path.resolve(os.homedir() || os.tmpdir() || cur)
+  }
+  return cur
 }
 
 function stripOuterQuotes(raw: string): string {
