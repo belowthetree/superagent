@@ -200,14 +200,53 @@ describe('Router Agent Skills System', () => {
       'tools-unavailable'
     )
 
-    // Newly created custom router still keeps minimal default (includeDesktopTools: false)
-    const customMinimal = await agentRouter.createRouter({ name: 'Minimal Custom Router' })
-    expect(customMinimal.toolPolicy.includeDesktopTools).toBe(false)
-    expect(customMinimal.toolPolicy.allow).toEqual(['router.*'])
-    const customAll = await agentRouter.listSkills(customMinimal.id, { includeDisabled: true })
-    expect(customAll.find((s) => s.id === 'guide-widgets-memory')?.disabledReason).toBe(
+    // Newly created custom router defaults to allowing router.*, widget.*, plugin.* (desktop/mcp remain off)
+    const customDefault = await agentRouter.createRouter({ name: 'Default Custom Router' })
+    expect(customDefault.toolPolicy.allow).toEqual(['router.*', 'widget.*', 'plugin.*'])
+    expect(customDefault.toolPolicy.includeDesktopTools).toBe(true)
+    expect(customDefault.toolPolicy.includePluginTools).toBe(true)
+    expect(customDefault.toolPolicy.includeMcpTools).toBe(false)
+    const customDefaultEnabled = await agentRouter.listSkills(customDefault.id)
+    expect(customDefaultEnabled.map((s) => s.id)).toContain('guide-plugin-development')
+    expect(customDefaultEnabled.map((s) => s.id)).toContain('guide-widgets-memory')
+    const customDefaultAll = await agentRouter.listSkills(customDefault.id, { includeDisabled: true })
+    expect(customDefaultAll.find((s) => s.id === 'guide-desktop-windows')?.disabledReason).toBe(
       'tools-unavailable'
     )
+
+    // Register a source: 'plugin' tool -> default custom router unlocks guide-mcp-plugins without policy changes
+    const unregisterPluginTool = agent.registerTool({
+      name: 'plugin.demo.ping',
+      source: 'plugin',
+      description: 'demo plugin tool',
+      risk: 'read',
+      inputSchema: { type: 'object', properties: {} },
+      execute: async () => ({ ok: true }),
+    })
+    try {
+      const customWithPlugin = await agentRouter.listSkills(customDefault.id)
+      expect(customWithPlugin.map((s) => s.id)).toContain('guide-mcp-plugins')
+
+      // Explicitly narrowed router keeps guide-widgets-memory and guide-mcp-plugins disabled
+      const customNarrow = await agentRouter.createRouter({
+        name: 'Narrow Custom Router',
+        toolPolicy: {
+          allow: ['router.*'],
+          includeDesktopTools: false,
+          includePluginTools: false,
+          includeMcpTools: false,
+        },
+      })
+      const narrowAll = await agentRouter.listSkills(customNarrow.id, { includeDisabled: true })
+      expect(narrowAll.find((s) => s.id === 'guide-widgets-memory')?.disabledReason).toBe(
+        'tools-unavailable'
+      )
+      expect(narrowAll.find((s) => s.id === 'guide-mcp-plugins')?.disabledReason).toBe(
+        'tools-unavailable'
+      )
+    } finally {
+      unregisterPluginTool()
+    }
 
     // Enable desktop & widget tools -> unlocks desktop + widgets/memory guides
     await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {

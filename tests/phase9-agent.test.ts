@@ -484,9 +484,11 @@ describe('Phase 9.2: Agent ReAct loop, Tool Registry & tiered approvals', () => 
     })
 
     expect(agent.listTools().some((t) => t.name === 'plugin.ext.demo-tool.ping')).toBe(true)
+    expect(agent.listTools().some((t) => t.name === 'plugin.destroy')).toBe(true)
 
     ctx.sandboxHost.circuitBreak('ext.demo-tool', 'test disable')
     expect(agent.listTools().some((t) => t.name === 'plugin.ext.demo-tool.ping')).toBe(false)
+    expect(agent.listTools().some((t) => t.name === 'plugin.destroy')).toBe(true)
 
     await ctx.fiber.dispose()
   })
