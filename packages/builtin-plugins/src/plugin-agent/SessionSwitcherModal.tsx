@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react'
 import { Loader2, MessageSquare, Route } from 'lucide-react'
-import type { AgentSessionMeta, AgentWorkspace } from '@superagent/shared'
+import type { AgentSessionMeta, AgentWorkspace, RouterAgentConfig } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
 export interface SessionSwitcherModalProps {
@@ -12,6 +12,7 @@ export interface SessionSwitcherModalProps {
   pendingApprovalSessionIds: ReadonlySet<string>
   pendingQuestionSessionIds?: ReadonlySet<string>
   groupTabCountBySessionId?: ReadonlyMap<string, number>
+  routersById?: ReadonlyMap<string, Pick<RouterAgentConfig, 'id' | 'name' | 'parentRouterId' | 'archived'>>
   onHover: (index: number) => void
   onSelect: (sessionId: string) => void
   onCancel: () => void
@@ -36,6 +37,7 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
   pendingApprovalSessionIds,
   pendingQuestionSessionIds,
   groupTabCountBySessionId,
+  routersById,
   onHover,
   onSelect,
   onCancel,
@@ -120,6 +122,11 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
                   : l('待审批', 'Awaiting approval')
             const isRunning = runningSessionIds.has(ses.id)
             const isRouter = ses.sessionKind === 'router'
+            const routerMeta = isRouter && ses.routerId ? routersById?.get(ses.routerId) : undefined
+            const parentRouterName =
+              routerMeta?.parentRouterId
+                ? (routersById?.get(routerMeta.parentRouterId)?.name ?? routerMeta.parentRouterId)
+                : null
             const ws = ses.workspaceId ? workspacesById.get(ses.workspaceId) : undefined
 
             return (
@@ -187,7 +194,21 @@ export const SessionSwitcherModal: React.FC<SessionSwitcherModalProps> = ({
                     {isActive && (
                       <span className="desk-chip desk-chip-accent shrink-0">{l('当前', 'Active')}</span>
                     )}
-                    {isRouter && <span className="desk-chip shrink-0">{l('路由', 'Router')}</span>}
+                    {isRouter &&
+                      (parentRouterName ? (
+                        <span className="desk-chip shrink-0">
+                          {l('子路由 · {parent}', 'Subrouter · {parent}', {
+                            parent: parentRouterName,
+                          })}
+                        </span>
+                      ) : (
+                        <span className="desk-chip shrink-0">{l('路由', 'Router')}</span>
+                      ))}
+                    {isRouter && routerMeta?.archived && (
+                      <span className="desk-chip desk-chip-warning shrink-0">
+                        {l('已归档', 'Archived')}
+                      </span>
+                    )}
                     {ws && (
                       <span className="desk-chip shrink-0 inline-flex items-center gap-1">
                         <span

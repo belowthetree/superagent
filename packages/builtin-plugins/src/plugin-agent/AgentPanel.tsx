@@ -97,6 +97,7 @@ import {
   type RouterEvent,
   type RouterExecuteCommandResult,
   type RouterSkillMeta,
+  type RouterStatusSummary,
   type SessionUsageSummary,
   type ToolRiskLevel,
   type VoiceTranscriptDeliveredEvent,
@@ -945,6 +946,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [inlineNotice, setInlineNotice] = useState<string | null>(null)
   const [memories, setMemories] = useState<AgentMemoryEntry[]>([])
   const [routers, setRouters] = useState<RouterAgentConfig[]>([])
+  const [routerStatus, setRouterStatus] = useState<RouterStatusSummary | null>(null)
+  const [selectedArchivedSubrouterId, setSelectedArchivedSubrouterId] = useState<string | null>(null)
+  const routersRef = useRef(routers)
+  routersRef.current = routers
+  const routersById = useMemo(() => {
+    const map = new Map<string, RouterAgentConfig>()
+    for (const r of routers) map.set(r.id, r)
+    return map
+  }, [routers])
 
   const [input, setInput] = useState('')
   const [pendingImages, setPendingImages] = useState<ComposerPendingImage[]>([])
@@ -1758,6 +1768,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const loadSession = useCallback(
     async (sessionId: string, opts?: { switchedFromCache?: boolean }) => {
+      setSelectedArchivedSubrouterId(null)
       const seq = ++loadSessionSeqRef.current
       const runStartSeqBefore = runStartSeqRef.current
       const reqCursor = sessionViewCursorByIdRef.current.get(sessionId)
@@ -2143,9 +2154,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return { enabledLlms, enabledAcps }
   }, [rpc, isSearchRoleSession])
 
+  const refreshRouterStatus = useCallback(async () => {
+    const st = await rpc.invoke<RouterStatusSummary | null>('router.getStatus').catch(() => null)
+    if (st && Array.isArray(st.routers)) setRouterStatus(st)
+  }, [rpc])
+
   const refreshRouters = useCallback(async () => {
-    const rList = await rpc.invoke<RouterAgentConfig[]>('router.list').catch(() => [])
+    const [rList, st] = await Promise.all([
+      rpc.invoke<RouterAgentConfig[]>('router.list').catch(() => []),
+      rpc.invoke<RouterStatusSummary | null>('router.getStatus').catch(() => null),
+    ])
     if (Array.isArray(rList)) setRouters(rList)
+    if (st && Array.isArray(st.routers)) setRouterStatus(st)
   }, [rpc])
 
   useEffect(() => {
@@ -2285,6 +2305,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   )
 
   useEffect(() => {
+    let routerRefreshTimer: ReturnType<typeof setTimeout> | null = null
+    let routerStatusTimer: ReturnType<typeof setTimeout> | null = null
+    let pendingStatusPayload: RouterStatusSummary | null = null
+
     const unsubs = [
       rpc.on<AgentStatusSummary>('agent:status', (st) => {
         if (st) {
@@ -2364,7 +2388,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         void refreshMeta()
       }),
       rpc.on('router:updated', () => {
-        void refreshRouters()
+        if (routerRefreshTimer) clearTimeout(routerRefreshTimer)
+        routerRefreshTimer = setTimeout(() => {
+          routerRefreshTimer = null
+          void refreshRouters()
+        }, 300)
         if (
           activeSessionRef.current?.sessionKind === 'router' &&
           activeSessionRef.current.id &&
@@ -2372,6 +2400,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         ) {
           void loadSession(activeSessionRef.current.id)
         }
+      }),
+      rpc.on<RouterStatusSummary>('router:status', (st) => {
+        if (!st || !Array.isArray(st.routers)) return
+        pendingStatusPayload = st
+        if (routerStatusTimer) return
+        routerStatusTimer = setTimeout(() => {
+          routerStatusTimer = null
+          if (pendingStatusPayload) {
+            setRouterStatus(pendingStatusPayload)
+            pendingStatusPayload = null
+          }
+        }, 300)
       }),
       rpc.on('agent:tools-updated', () => {
         setToolsRefreshTick((t) => t + 1)
@@ -2678,6 +2718,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }),
     ]
     return () => {
+      if (routerRefreshTimer) clearTimeout(routerRefreshTimer)
+      if (routerStatusTimer) clearTimeout(routerStatusTimer)
       for (const u of unsubs) u()
     }
   }, [
@@ -3298,6 +3340,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return
     }
     if (initialContext.focusSessionId) {
+      setSelectedArchivedSubrouterId(null)
       activeSessionIdRef.current = initialContext.focusSessionId
       setActiveSessionId(initialContext.focusSessionId)
       void loadSession(initialContext.focusSessionId)
@@ -4013,7 +4056,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     () => (slashQuery ? filterSlashCommands(availableSlashCommands, slashQuery.query) : []),
     [slashQuery, availableSlashCommands]
   )
-  const isCurrentSessionReadOnly = Boolean(activeSession?.archived || activeSession?.tabArchived)
+  const activeRouterForSession = useMemo(
+    () =>
+      activeSession?.sessionKind === 'router' && activeSession.routerId
+        ? routersById.get(activeSession.routerId)
+        : undefined,
+    [activeSession?.sessionKind, activeSession?.routerId, routersById]
+  )
+  const selectedArchivedSubrouter = useMemo(
+    () => (selectedArchivedSubrouterId ? routersById.get(selectedArchivedSubrouterId) : undefined),
+    [selectedArchivedSubrouterId, routersById]
+  )
+  const activeSidebarRouterId =
+    selectedArchivedSubrouterId ??
+    (activeSession?.sessionKind === 'router' ? (activeSession.routerId ?? null) : null)
+  const isEmptyArchivedSubrouterView = Boolean(
+    selectedArchivedSubrouterId && !activeSession && selectedArchivedSubrouter?.archived
+  )
+  const isCurrentSessionReadOnly = Boolean(
+    activeSession?.archived ||
+      activeSession?.tabArchived ||
+      activeRouterForSession?.archived ||
+      isEmptyArchivedSubrouterView
+  )
   isCurrentSessionReadOnlyRef.current = isCurrentSessionReadOnly
 
   const currentVoiceSessionKey = activeSessionId ?? DRAFT_NEW_KEY
@@ -4221,7 +4286,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, [rpc, fileSearchCwd, cursorPos])
 
   const handleTriggerAtButton = useCallback(() => {
-    if (activeSessionRef.current?.archived || activeSessionRef.current?.tabArchived) return
+    if (isCurrentSessionReadOnlyRef.current) return
     const liveText = inputRef.current
     const liveCursor = textareaRef.current?.selectionStart ?? cursorPos
     const next = insertAtTrigger(liveText, liveCursor)
@@ -4355,6 +4420,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleSelectSession = useCallback(
     (id: string, opts?: { focusComposer?: boolean }) => {
+      setSelectedArchivedSubrouterId(null)
       if (id === activeSessionIdRef.current && activeSessionRef.current?.id === id) {
         if (opts?.focusComposer) {
           requestAnimationFrame(() => textareaRef.current?.focus())
@@ -4575,6 +4641,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               primarySearchRouterSessionId: primarySearchRouterSessionIdRef.current,
               visitTimes: sessionVisitTimesRef.current,
               activeTabByGroup: activeTabByGroupRef.current,
+              routers: routersRef.current,
             }).map((s) => s.id)
         const next = openOrStepSessionSwitcher(switcherStateRef.current, {
           orderedSessionIds,
@@ -4695,6 +4762,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleCreateSession = async (workspaceId?: string) => {
     if (creatingSessionRef.current) return
+    setSelectedArchivedSubrouterId(null)
     creatingSessionRef.current = true
     try {
       const targetWs = workspaceId
@@ -5095,6 +5163,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleRestoreSession = useCallback(
     async (ses: Pick<AgentSessionMeta, 'id' | 'title' | 'sessionKind'>) => {
+      setSelectedArchivedSubrouterId(null)
       if (ses.sessionKind === 'router') {
         const restored = await rpc
           .invoke<AgentSessionDetail | null>('router.restoreSession', ses.id)
@@ -5141,10 +5210,105 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [rpc, refreshSessions, refreshRouters, loadSession, flushDraftImmediate, showNotice, l]
   )
 
-  const handleResetPrimarySearchRouter = useCallback(async () => {
+  const handleSelectRouter = useCallback(
+    async (routerId: string) => {
+      const targetRouter = routersRef.current.find((r) => r.id === routerId)
+      const ses = await rpc
+        .invoke<AgentSessionDetail | null>('router.ensureSession', routerId)
+        .catch(() => null)
+      if (ses) {
+        setSelectedArchivedSubrouterId(null)
+        userChangedTargetForSessionRef.current = false
+        switchDraftForSession(ses.id)
+        setPendingUserMessage(null)
+        setQueuedMessages([])
+        setErrorBanner(null)
+        flushDraftImmediate(null)
+        activeSessionIdRef.current = ses.id
+        activeSessionRef.current = ses
+        cacheSessionDetail(ses)
+        setActiveSessionId(ses.id)
+        setActiveSession(ses)
+        touchKeepAlive(ses.id)
+        void refreshSessions()
+        void loadSession(ses.id, { switchedFromCache: true })
+        if (!targetRouter?.archived) {
+          requestAnimationFrame(() => textareaRef.current?.focus())
+        }
+        return
+      }
+      if (targetRouter?.archived) {
+        loadSessionSeqRef.current += 1
+        setPendingUserMessage(null)
+        setQueuedMessages([])
+        setErrorBanner(null)
+        flushDraftImmediate(null)
+        activeSessionIdRef.current = null
+        activeSessionRef.current = null
+        setActiveSessionId(null)
+        setActiveSession(null)
+        setSelectedArchivedSubrouterId(routerId)
+        return
+      }
+      showNotice(
+        l(
+          '无法打开该路由会话（路由可能已停用或父路由已停用）',
+          'Cannot open router session (router or its parent may be disabled)'
+        )
+      )
+    },
+    [rpc, switchDraftForSession, flushDraftImmediate, cacheSessionDetail, touchKeepAlive, refreshSessions, loadSession, showNotice, l]
+  )
+
+  const handleRestoreSubrouter = useCallback(
+    async (routerId: string) => {
+      const res = await rpc
+        .invoke<{ ok: boolean; router?: RouterAgentConfig; errorCode?: string; error?: string }>(
+          'router.restoreSubrouter',
+          routerId,
+          { clampToParent: true }
+        )
+        .catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }))
+      if (!res?.ok) {
+        if (res && 'errorCode' in res && res.errorCode === 'SCOPE_REQUIRES_EXPLICIT_OVERRIDE') {
+          showNotice(
+            l(
+              '父路由作用域已收紧，请前往「设置 → 智能体」调整子路由作用域后恢复',
+              'Parent scope was tightened. Please adjust the subrouter scope in Settings → Agents to restore.'
+            )
+          )
+        } else {
+          showNotice(res?.error || l('恢复子路由失败', 'Failed to restore subrouter'))
+        }
+        return
+      }
+      const restoredName = ('router' in res ? res.router?.name : undefined) ?? routerId
+      await Promise.all([refreshRouters(), refreshRouterStatus(), refreshSessions()])
+      if (selectedArchivedSubrouterId === routerId) {
+        setSelectedArchivedSubrouterId(null)
+        void handleSelectRouter(routerId)
+      }
+      showNotice(l('已恢复子路由「{name}」', 'Restored subrouter "{name}"', { name: restoredName }))
+    },
+    [rpc, refreshRouters, refreshRouterStatus, refreshSessions, selectedArchivedSubrouterId, handleSelectRouter, showNotice, l]
+  )
+
+  useEffect(() => {
+    if (!selectedArchivedSubrouterId || routers.length === 0) return
+    const target = routers.find((r) => r.id === selectedArchivedSubrouterId)
+    if (!target) {
+      setSelectedArchivedSubrouterId(null)
+    } else if (!target.archived) {
+      setSelectedArchivedSubrouterId(null)
+      void handleSelectRouter(target.id)
+    }
+  }, [selectedArchivedSubrouterId, routers, handleSelectRouter])
+
+  const handleResetRouterSession = useCallback(async (routerId?: string) => {
     const binding = agentConfigRef.current?.agents?.searchAgent
     const targetRouterId =
-      binding?.routerId === undefined ? DEFAULT_SEARCH_ROUTER_ID : binding.routerId.trim()
+      routerId?.trim() ||
+      (binding?.routerId === undefined ? DEFAULT_SEARCH_ROUTER_ID : binding.routerId.trim())
     if (!targetRouterId) {
       showNotice(l('当前未启用搜索路由', 'Search router is currently disabled'))
       return
@@ -5181,6 +5345,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return
     }
     loadSessionSeqRef.current += 1
+    setSelectedArchivedSubrouterId(null)
     userChangedTargetForSessionRef.current = false
     draftTextBySessionRef.current.delete(activeSessionIdRef.current ?? DRAFT_NEW_KEY)
     flushDraftImmediate(null)
@@ -5602,12 +5767,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             activeSessionId={activeSessionId}
             primarySearchRouterSessionId={primarySearchRouterSessionId}
             activeTabByGroup={activeTabByGroupRef.current}
+            routers={routers}
+            routerStatus={routerStatus}
+            activeRouterId={activeSidebarRouterId}
             agentStatus={agentStatus}
             pendingApprovalSessionIds={pendingApprovalSessionIds}
             pendingQuestionSessionIds={pendingQuestionSessionIds}
             width={sidebarWidth}
             onResizeWidth={handleResizeSidebar}
             onSelectSession={(id) => handleSelectSession(id)}
+            onSelectRouter={(rid) => void handleSelectRouter(rid)}
+            onRestoreSubrouter={(rid) => void handleRestoreSubrouter(rid)}
             onCreateSession={(wsId) => {
               userOverrodeSearchRoleRef.current = true
               void handleCreateSession(wsId)
@@ -5630,8 +5800,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             onRestoreSession={(ses) => {
               void handleRestoreSession(ses)
             }}
-            onResetRouterSession={() => {
-              void handleResetPrimarySearchRouter()
+            onResetRouterSession={(rid) => {
+              void handleResetRouterSession(rid)
             }}
             onDeleteSession={(id) => {
               const targetMeta = sessionsRef.current.find((s) => s.id === id)
@@ -5842,7 +6012,42 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   }`
             }
           >
-          {keepAlivePool.mountedIds.length === 0 || !activeSessionId ? (
+          {isEmptyArchivedSubrouterView && selectedArchivedSubrouterId ? (
+            <div
+              data-archived-subrouter-empty="true"
+              className="flex-1 min-h-0 flex items-center justify-center p-6"
+            >
+              <div
+                className="max-w-[420px] w-full rounded-lg p-5 flex flex-col items-center gap-3 text-center"
+                style={{
+                  background: 'var(--desk-bg-card-solid)',
+                  border: '1px solid var(--desk-border)',
+                }}
+              >
+                <Archive size={22} style={{ color: 'var(--desk-text-secondary)' }} />
+                <div className="font-semibold text-[length:var(--desk-fs-md)]">
+                  {selectedArchivedSubrouter?.name ?? selectedArchivedSubrouterId}
+                </div>
+                <div
+                  className="text-[length:var(--desk-fs-sm)]"
+                  style={{ color: 'var(--desk-text-secondary)' }}
+                >
+                  {l(
+                    '该子路由已归档，且暂无历史消息记录（只读视图）。',
+                    'This subrouter is archived and has no message history yet (read-only view).'
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRestoreSubrouter(selectedArchivedSubrouterId)}
+                  className="desk-btn desk-btn-sm desk-btn-primary desk-pressable inline-flex items-center gap-1"
+                >
+                  <ArchiveRestore size={12} />
+                  <span>{l('恢复子路由', 'Restore Subrouter')}</span>
+                </button>
+              </div>
+            </div>
+          ) : keepAlivePool.mountedIds.length === 0 || !activeSessionId ? (
             <ConversationStream
               activeSessionId={activeSessionId}
               messagesSessionId={activeSession?.id ?? null}
@@ -6151,7 +6356,40 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   </button>
                 </div>
               )}
-              {Boolean(activeSession?.archived) && activeSession && (
+              {Boolean(activeRouterForSession?.archived) && activeRouterForSession && (
+                <div
+                  data-archived-subrouter-banner="true"
+                  className="mb-2 rounded-lg border px-3 py-2 flex items-center justify-between gap-2 text-[length:var(--desk-fs-sm)]"
+                  style={{
+                    background: 'var(--desk-bg-control)',
+                    borderColor: 'var(--desk-separator)',
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Archive
+                      size={13}
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                      className="shrink-0"
+                    />
+                    <span className="truncate">
+                      {l(
+                        '子路由「{name}」已归档（只读预览）',
+                        'Subrouter "{name}" is archived (read-only preview)',
+                        { name: activeRouterForSession.name }
+                      )}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreSubrouter(activeRouterForSession.id)}
+                    className="desk-btn desk-btn-sm desk-btn-primary desk-pressable inline-flex items-center gap-1 shrink-0"
+                  >
+                    <ArchiveRestore size={12} />
+                    <span>{l('恢复子路由', 'Restore Subrouter')}</span>
+                  </button>
+                </div>
+              )}
+              {Boolean(activeSession?.archived) && activeSession && !activeRouterForSession?.archived && (
                 <div
                   className="mb-2 rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
                   style={{
@@ -6592,15 +6830,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 disabled={isCurrentSessionReadOnly}
                 placeholder={
                   isCurrentSessionReadOnly
-                    ? activeSession?.tabArchived && !activeSession?.archived
+                    ? activeRouterForSession?.archived || isEmptyArchivedSubrouterView
                       ? l(
-                          '该 Agent 页签已归档（只读预览），恢复后可继续对话...',
-                          'This Agent tab is archived (read-only preview). Restore to continue...'
+                          '该子路由已归档（只读预览），恢复子路由后可继续对话...',
+                          'This subrouter is archived (read-only preview). Restore the subrouter to continue...'
                         )
-                      : l(
-                          '已归档会话（只读预览），恢复后可继续对话...',
-                          'Archived session (read-only preview). Restore to continue...'
-                        )
+                      : activeSession?.tabArchived && !activeSession?.archived
+                        ? l(
+                            '该 Agent 页签已归档（只读预览），恢复后可继续对话...',
+                            'This Agent tab is archived (read-only preview). Restore to continue...'
+                          )
+                        : l(
+                            '已归档会话（只读预览），恢复后可继续对话...',
+                            'Archived session (read-only preview). Restore to continue...'
+                          )
                     : l(
                         '输入指令，键入 @ 引用文件，或 / 查看可用命令...',
                         'Type a message, @ to mention files, or / for commands...'
@@ -7254,6 +7497,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           pendingApprovalSessionIds={pendingApprovalSessionIds}
           pendingQuestionSessionIds={pendingQuestionSessionIds}
           groupTabCountBySessionId={groupTabCountBySessionId}
+          routersById={routersById}
           onHover={(idx) => {
             const target = switcherSessions[idx]
             if (!target) return

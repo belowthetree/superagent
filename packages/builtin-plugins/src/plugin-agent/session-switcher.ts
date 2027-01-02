@@ -1,4 +1,8 @@
-import { DEFAULT_SEARCH_ROUTER_ID, type AgentSessionMeta } from '@superagent/shared'
+import {
+  DEFAULT_SEARCH_ROUTER_ID,
+  type AgentSessionMeta,
+  type RouterAgentConfig,
+} from '@superagent/shared'
 
 export interface SessionSwitcherState {
   open: boolean
@@ -18,6 +22,7 @@ export interface BuildRecentSessionsOptions {
   primarySearchRouterSessionId?: string
   visitTimes?: ReadonlyMap<string, number>
   activeTabByGroup?: ReadonlyMap<string, string>
+  routers?: readonly Pick<RouterAgentConfig, 'id' | 'parentRouterId' | 'archived' | 'persistentSessionId'>[]
 }
 
 export function buildRecentSwitchableSessions(
@@ -29,8 +34,10 @@ export function buildRecentSwitchableSessions(
     primarySearchRouterSessionId,
     visitTimes,
     activeTabByGroup,
+    routers,
   } = opts
 
+  const routersById = routers ? new Map(routers.map((r) => [r.id, r])) : null
   const routerSessions = sessions.filter((s) => !s.archived && s.sessionKind === 'router')
   const primaryRouter =
     (primarySearchRouterSessionId
@@ -41,8 +48,14 @@ export function buildRecentSwitchableSessions(
   const primaryRouterId = primaryRouter?.id ?? null
 
   const activeRouters = routerSessions.filter((s) => {
-    if (primaryRouterId && s.id === primaryRouterId) return true
     if (activeSessionId && s.id === activeSessionId) return true
+    const r = routersById && s.routerId ? routersById.get(s.routerId) : undefined
+    if (r?.archived) return false
+    if (primaryRouterId && s.id === primaryRouterId) return true
+    if (r?.parentRouterId && !r.archived) {
+      if (r.persistentSessionId && s.id === r.persistentSessionId) return true
+      if (visitTimes?.has(s.id)) return true
+    }
     return false
   })
 

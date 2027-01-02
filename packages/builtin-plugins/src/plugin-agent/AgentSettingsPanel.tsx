@@ -42,6 +42,7 @@ import {
   DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY,
   DEFAULT_EXTERNAL_MCP_SERVER_CONFIG,
   DEFAULT_ROUTER_SKILL_POLICY,
+  DEFAULT_ROUTER_TOOL_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
   DEFAULT_SEARCH_ROUTER_MEMORY_POLICY,
   LLM_API_PROTOCOL_OPTIONS,
@@ -1554,7 +1555,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           : undefined
       void refreshRouterSkills(skillsTargetRouterId || undefined, {
         toolPolicy: {
-          allow: allow.length > 0 ? allow : ['router.*'],
+          allow: allow.length > 0 ? allow : [...DEFAULT_ROUTER_TOOL_POLICY.allow],
           includeDesktopTools: draftIncludeDesktop,
           includePluginTools: draftIncludePlugin,
           includeMcpTools: draftIncludeMcp,
@@ -3168,13 +3169,96 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     }
   }
 
+  const handleRestoreSubrouter = async (r: RouterAgentConfig) => {
+    try {
+      const res = await rpc.invoke<{
+        ok: boolean
+        router?: RouterAgentConfig
+        errorCode?: string
+        error?: string
+      }>('router.restoreSubrouter', r.id, { clampToParent: true })
+      if (!res?.ok) {
+        if (res?.errorCode === 'SCOPE_REQUIRES_EXPLICIT_OVERRIDE') {
+          routerNotice.showError(
+            l(
+              '父路由作用域已收紧，请先编辑该子路由的作用域并保存，再执行恢复。',
+              'Parent scope was tightened. Please edit and save this subrouter scope before restoring.'
+            )
+          )
+          setSelectedRouterId(r.id)
+          openRouterDraft(
+            {
+              id: r.id,
+              name: r.name,
+              description: r.description ?? '',
+              enabled: r.enabled,
+              priority: r.priority,
+              providerEncoded: encodeRouterRuntime(r.runtime),
+              modelId: r.runtime?.modelId ?? '',
+              reasoningEffort: r.runtime?.reasoningEffort ?? 'default',
+              scopeMode: r.scope.mode,
+              scopeTargets: (
+                r.scope.workspaceIds ??
+                r.scope.tags ??
+                r.scope.pathPatterns ??
+                []
+              ).join(', '),
+              allowCreateWorkspace: Boolean(r.scope.allowCreateWorkspace),
+              sessionStrategy: r.sessionStrategy,
+              toolAllow: (r.toolPolicy?.allow ?? DEFAULT_ROUTER_TOOL_POLICY.allow).join(', '),
+              includeDesktopTools: Boolean(r.toolPolicy?.includeDesktopTools),
+              includePluginTools: Boolean(r.toolPolicy?.includePluginTools),
+              includeMcpTools: Boolean(r.toolPolicy?.includeMcpTools),
+              memoryPolicy: r.memoryPolicy
+                ? { ...r.memoryPolicy }
+                : { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
+              skillPolicy: r.skillPolicy
+                ? {
+                    ...DEFAULT_ROUTER_SKILL_POLICY,
+                    ...r.skillPolicy,
+                    ...(r.skillPolicy.allow ? { allow: [...r.skillPolicy.allow] } : {}),
+                    ...(r.skillPolicy.deny ? { deny: [...r.skillPolicy.deny] } : {}),
+                  }
+                : { ...DEFAULT_ROUTER_SKILL_POLICY },
+              systemPrompt: r.systemPrompt,
+            },
+            Boolean(r.runtime?.modelId)
+          )
+          return
+        }
+        routerNotice.showError(res?.error || l('恢复子路由失败', 'Failed to restore subrouter'))
+        return
+      }
+      routerNotice.showSuccess(
+        l('已恢复子路由「{name}」', 'Restored subrouter "{name}"', { name: r.name })
+      )
+      await refreshRouters()
+    } catch (err) {
+      routerNotice.showError(
+        l('恢复子路由失败：{msg}', 'Failed to restore subrouter: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    }
+  }
+
   const handleDeleteRouter = (r: RouterAgentConfig) => {
+    const childList = routers.filter((x) => x.parentRouterId === r.id)
+    const archivedChildCount = childList.filter((x) => x.archived).length
+    const activeChildCount = childList.length - archivedChildCount
     requestConfirm({
       title: l('删除路由「{name}」？', 'Delete router "{name}"?', { name: r.name }),
-      description: l(
-        '删除后无法撤销：该路由下的触发器会一并停止并删除，绑定到它的搜索入口将回落到默认路由。',
-        'This cannot be undone. Its triggers are stopped and deleted, and any search binding falls back to the default router.'
-      ),
+      description:
+        childList.length > 0
+          ? l(
+              '删除后无法撤销：将连带永久删除下属 {total} 个子路由（活跃 {active}，已归档 {archived}）及其全部触发器，绑定到它的搜索入口将回落到默认路由。',
+              'This cannot be undone. {total} subrouter(s) ({active} active, {archived} archived) and all triggers will be permanently deleted, and any search binding falls back to the default router.',
+              { total: childList.length, active: activeChildCount, archived: archivedChildCount }
+            )
+          : l(
+              '删除后无法撤销：该路由下的触发器会一并停止并删除，绑定到它的搜索入口将回落到默认路由。',
+              'This cannot be undone. Its triggers are stopped and deleted, and any search binding falls back to the default router.'
+            ),
       confirmLabel: l('删除', 'Delete'),
       danger: true,
       onConfirm: async () => {
@@ -3314,7 +3398,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       sessionStrategy: routerDraft.sessionStrategy,
       toolPolicy: {
         ...(existing?.toolPolicy ?? {}),
-        allow: toolAllow.length > 0 ? toolAllow : ['router.*'],
+        allow: toolAllow.length > 0 ? toolAllow : [...DEFAULT_ROUTER_TOOL_POLICY.allow],
         includeDesktopTools: routerDraft.includeDesktopTools,
         includePluginTools: routerDraft.includePluginTools,
         includeMcpTools: routerDraft.includeMcpTools,
@@ -5094,7 +5178,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   <input
                     aria-label={l('路由工具白名单', 'Router tool allowlist')}
                     className="desk-field h-8 text-[12px]"
-                    placeholder={l('工具白名单（逗号分隔，默认 router.*）', 'Tool allowlist (comma-separated, default router.*)')}
+                    placeholder={l('工具白名单（逗号分隔，默认 router.*, widget.*, plugin.*）', 'Tool allowlist (comma-separated, default router.*, widget.*, plugin.*)')}
                     value={routerDraft.toolAllow}
                     onChange={(e) =>
                       setRouterDraft((d) => (d ? { ...d, toolAllow: e.target.value } : d))
@@ -5143,7 +5227,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       '提示：启用上述开关后，还需在上方工具白名单包含对应前缀（如 ',
                       'Note: After enabling the toggles above, also include the matching prefixes in the tool allowlist (e.g. '
                     )}
-                    <code>desktop.*, widget.*, memory.*, mcp.*</code>
+                    <code>desktop.*, widget.*, plugin.*, memory.*, mcp.*</code>
                     {l(' 或 ', ' or ')}
                     <code>*</code>
                     {l('），对应工具与内置指引技能才会解锁。', ') to unlock those tools and built-in guide skills.')}
@@ -5857,10 +5941,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             scopeTargets: '',
                             allowCreateWorkspace: false,
                             sessionStrategy: 'persistent',
-                            toolAllow: 'router.*',
-                            includeDesktopTools: false,
-                            includePluginTools: false,
-                            includeMcpTools: false,
+                            toolAllow: DEFAULT_ROUTER_TOOL_POLICY.allow.join(', '),
+                            includeDesktopTools: Boolean(DEFAULT_ROUTER_TOOL_POLICY.includeDesktopTools),
+                            includePluginTools: Boolean(DEFAULT_ROUTER_TOOL_POLICY.includePluginTools),
+                            includeMcpTools: Boolean(DEFAULT_ROUTER_TOOL_POLICY.includeMcpTools),
                             memoryPolicy: { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
                             skillPolicy: { ...DEFAULT_ROUTER_SKILL_POLICY },
                             systemPrompt: '',
@@ -5930,6 +6014,20 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 {l('默认', 'Default')}
                               </span>
                             )}
+                            {r.parentRouterId && (
+                              <span className="desk-chip">
+                                {l('子路由 · 隶属 {parent}', 'Subrouter · {parent}', {
+                                  parent:
+                                    routers.find((x) => x.id === r.parentRouterId)?.name ??
+                                    r.parentRouterId,
+                                })}
+                              </span>
+                            )}
+                            {r.archived && (
+                              <span className="desk-chip desk-chip-warning">
+                                {l('已归档', 'Archived')}
+                              </span>
+                            )}
                             <span className="desk-chip">{r.scope.mode}</span>
                             <span className="desk-chip">P{r.priority}</span>
                             <span className="desk-chip">
@@ -5974,11 +6072,20 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             onClick={(e) => e.stopPropagation()}
                           >
                             <PillSwitch
-                              checked={r.enabled}
+                              checked={r.enabled && !r.archived}
                               ariaLabel={l(`启用路由 ${r.name}`, `Enable router ${r.name}`)}
-                              disabled={togglingRouterId === r.id}
+                              disabled={togglingRouterId === r.id || Boolean(r.archived)}
                               onChange={(next) => void handleToggleRouterEnabled(r, next)}
                             />
+                            {r.archived && r.parentRouterId && (
+                              <button
+                                type="button"
+                                className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+                                onClick={() => void handleRestoreSubrouter(r)}
+                              >
+                                {l('恢复', 'Restore')}
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="desk-btn desk-btn-sm desk-pressable"
@@ -6010,7 +6117,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                     ).join(', '),
                                     allowCreateWorkspace: Boolean(r.scope.allowCreateWorkspace),
                                     sessionStrategy: r.sessionStrategy,
-                                    toolAllow: (r.toolPolicy?.allow ?? ['router.*']).join(', '),
+                                    toolAllow: (r.toolPolicy?.allow ?? DEFAULT_ROUTER_TOOL_POLICY.allow).join(', '),
                                     includeDesktopTools: Boolean(r.toolPolicy?.includeDesktopTools),
                                     includePluginTools: Boolean(r.toolPolicy?.includePluginTools),
                                     includeMcpTools: Boolean(r.toolPolicy?.includeMcpTools),

@@ -24,13 +24,45 @@ import {
   type AgentSessionMeta,
   type AgentStatusSummary,
   type AgentWorkspace,
+  type RouterAgentConfig,
+  type RouterStatusSummary,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
+import {
+  buildRouterTree,
+  formatRouterBriefLine,
+  getSubrouterAlertTone,
+  type RouterBriefSummaryLike,
+} from './router-tree'
 import {
   buildSidebarSessionItems,
   resolveSidebarGroupTargetSessionId,
   type SidebarSessionItem,
 } from './session-groups'
+
+const EXPANDED_ROUTERS_STORAGE_KEY = 'superagent:sidebar:expanded-routers:v1'
+
+function loadExpandedRouterIds(): Set<string> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return new Set()
+    const raw = window.localStorage.getItem(EXPANDED_ROUTERS_STORAGE_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((v): v is string => typeof v === 'string' && v.length > 0))
+  } catch {
+    return new Set()
+  }
+}
+
+function saveExpandedRouterIds(ids: ReadonlySet<string>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    window.localStorage.setItem(EXPANDED_ROUTERS_STORAGE_KEY, JSON.stringify([...ids]))
+  } catch {
+    // ignore storage quota / SSR errors
+  }
+}
 
 export type SidebarGroupMode = 'workspace' | 'status' | 'timeline'
 
@@ -55,19 +87,24 @@ export interface WorkspaceSidebarProps {
   activeSessionId: string | null
   primarySearchRouterSessionId?: string
   activeTabByGroup?: ReadonlyMap<string, string>
+  routers?: RouterAgentConfig[]
+  routerStatus?: RouterStatusSummary | null
+  activeRouterId?: string | null
   agentStatus: AgentStatusSummary
   pendingApprovalSessionIds: ReadonlySet<string>
   pendingQuestionSessionIds?: ReadonlySet<string>
   width: number
   onResizeWidth: (w: number) => void
   onSelectSession: (sessionId: string) => void
+  onSelectRouter?: (routerId: string) => void
+  onRestoreSubrouter?: (routerId: string) => void
   onCreateSession: (workspaceId?: string) => void
   onPinSession: (sessionId: string, pinned: boolean) => void
   onRenameSession: (sessionId: string, title: string) => void
   onMoveSession: (sessionId: string, workspaceId: string | null) => void
   onArchiveSession?: (sessionId: string) => void
   onRestoreSession?: (session: AgentSessionMeta) => void
-  onResetRouterSession?: () => void
+  onResetRouterSession?: (routerId?: string) => void
   onDeleteSession: (sessionId: string) => void
   onCreateWorkspace: (input: {
     name: string
@@ -147,12 +184,17 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   activeSessionId,
   primarySearchRouterSessionId,
   activeTabByGroup,
+  routers,
+  routerStatus,
+  activeRouterId,
   agentStatus,
   pendingApprovalSessionIds,
   pendingQuestionSessionIds,
   width,
   onResizeWidth,
   onSelectSession,
+  onSelectRouter,
+  onRestoreSubrouter,
   onCreateSession,
   onPinSession,
   onRenameSession,
@@ -169,12 +211,19 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   onNotify,
 }) => {
   const { l, t } = useI18n()
+  const lang: 'zh' | 'en' = l('zh', 'en') === 'en' ? 'en' : 'zh'
   const [search, setSearch] = useState('')
   const [groupMode, setGroupMode] = useState<SidebarGroupMode>('workspace')
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false)
   const [ungroupedCollapsed, setUngroupedCollapsed] = useState(false)
   const [archivedCollapsed, setArchivedCollapsed] = useState(true)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
+  const [expandedRouterIds, setExpandedRouterIds] = useState<Set<string>>(() =>
+    loadExpandedRouterIds()
+  )
+  const [expandedArchivedParentIds, setExpandedArchivedParentIds] = useState<Set<string>>(
+    () => new Set()
+  )
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
   const [wsMenuId, setWsMenuId] = useState<string | null>(null)
@@ -295,9 +344,142 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     })
   }, [sidebarGrouped.activeItems, sidebarItemByRepId, search, wsById])
 
+  const archivedSubrouterIds = useMemo(() => {
+    const set = new Set<string>()
+    for (const r of routers ?? []) {
+      if (r.parentRouterId && r.archived) set.add(r.id)
+    }
+    return set
+  }, [routers])
+
+  const useMultiRouterSection = Boolean(routers && routers.length > 0 && onSelectRouter)
+
+  const routerTree = useMemo(() => {
+    if (!useMultiRouterSection || !routers) return []
+    const statusMap = new Map<string, RouterStatusSummary['routers'][number]>()
+    for (const sr of routerStatus?.routers ?? []) statusMap.set(sr.id, sr)
+    const enriched = routers.map((r) => {
+      const st = statusMap.get(r.id)
+      const effectiveEnabled =
+        st?.effectiveEnabled ??
+        (!r.archived &&
+          r.enabled &&
+          (!r.parentRouterId ||
+            (() => {
+              const p = routers.find((x) => x.id === r.parentRouterId)
+              return Boolean(p && !p.archived && p.enabled)
+            })()))
+      return {
+        ...r,
+        effectiveEnabled,
+        activeRuns: st?.activeRuns ?? 0,
+        waitingApprovalCount: st?.waitingApprovalCount ?? 0,
+        hasError: Boolean(st?.hasError),
+        unreadMailboxCount: st?.unreadMailboxCount ?? 0,
+        selfRunStatus: st?.selfRunStatus ?? 'idle',
+        lastSessionPreview: st?.lastSessionPreview,
+        statusBrief: r.statusBrief ?? st?.statusBrief,
+        activeChildRouterCount: st?.activeChildRouterCount,
+        archivedChildRouterCount: st?.archivedChildRouterCount,
+        childRouterCount: st?.childRouterCount,
+      }
+    })
+    return buildRouterTree(enriched)
+  }, [useMultiRouterSection, routers, routerStatus])
+
+  const toggleRouterExpanded = (routerId: string) => {
+    setExpandedRouterIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(routerId)) next.delete(routerId)
+      else next.add(routerId)
+      saveExpandedRouterIds(next)
+      return next
+    })
+  }
+
+  const toggleArchivedParentExpanded = (parentId: string) => {
+    setExpandedArchivedParentIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(parentId)) next.delete(parentId)
+      else next.add(parentId)
+      return next
+    })
+  }
+
+  const routerTreeView = useMemo(() => {
+    const q = search.trim()
+    const matchItem = (r: {
+      name: string
+      description?: string
+      statusBrief?: { text: string }
+      lastSessionPreview?: string
+    }) => {
+      if (!q) return true
+      return (
+        fuzzyMatches(r.name, q) ||
+        fuzzyMatches(r.description ?? '', q, { allowTypo: false, strictTightness: true }) ||
+        fuzzyMatches(r.statusBrief?.text ?? '', q, { allowTypo: false, strictTightness: true }) ||
+        fuzzyMatches(r.lastSessionPreview ?? '', q, { allowTypo: false, strictTightness: true })
+      )
+    }
+
+    const activeRouterMeta = activeSessionId
+      ? sessions.find((s) => s.id === activeSessionId)?.routerId
+      : undefined
+    const selectedId = activeRouterId ?? activeRouterMeta ?? null
+
+    const visibleNodes = []
+    for (const node of routerTree) {
+      const parentMatches = matchItem(node.router)
+      const matchedActive = q ? node.activeChildren.filter(matchItem) : node.activeChildren
+      const matchedArchived = q ? node.archivedChildren.filter(matchItem) : node.archivedChildren
+      if (q && !parentMatches && matchedActive.length === 0 && matchedArchived.length === 0) {
+        continue
+      }
+      const activeToShow = q && !parentMatches ? matchedActive : node.activeChildren
+      const archivedToShow = q && !parentMatches ? matchedArchived : node.archivedChildren
+      const hasSelectedActiveChild = Boolean(
+        selectedId && node.activeChildren.some((c) => c.id === selectedId)
+      )
+      const hasSelectedArchivedChild = Boolean(
+        selectedId && node.archivedChildren.some((c) => c.id === selectedId)
+      )
+      const hasSearchChildMatch = Boolean(
+        q && (matchedActive.length > 0 || matchedArchived.length > 0)
+      )
+      const hasSearchArchivedMatch = Boolean(q && matchedArchived.length > 0)
+      visibleNodes.push({
+        node,
+        activeToShow,
+        archivedToShow,
+        expanded:
+          expandedRouterIds.has(node.router.id) ||
+          hasSelectedActiveChild ||
+          hasSelectedArchivedChild ||
+          hasSearchChildMatch,
+        archivedExpanded:
+          expandedArchivedParentIds.has(node.router.id) ||
+          hasSelectedArchivedChild ||
+          hasSearchArchivedMatch,
+      })
+    }
+    return { visibleNodes, selectedId }
+  }, [
+    routerTree,
+    search,
+    activeSessionId,
+    sessions,
+    activeRouterId,
+    expandedRouterIds,
+    expandedArchivedParentIds,
+  ])
+
   const archivedSessions = useMemo(() => {
     const archivedRouters = sessions.filter(
-      (s) => Boolean(s.archived) && s.sessionKind === 'router'
+      (s) =>
+        Boolean(s.archived) &&
+        s.sessionKind === 'router' &&
+        !(s.routerId && archivedSubrouterIds.has(s.routerId))
     )
     const archivedWorkerReps = sidebarGrouped.archivedItems.map((it) => it.representative)
     const allArchived = [...archivedRouters, ...archivedWorkerReps].sort(
@@ -316,7 +498,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         fuzzyMatches(routerText, q)
       )
     })
-  }, [sessions, sidebarGrouped.archivedItems, search, wsById, l])
+  }, [sessions, archivedSubrouterIds, sidebarGrouped.archivedItems, search, wsById, l])
 
   const archivedExpanded =
     !archivedCollapsed ||
@@ -1008,8 +1190,332 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
 
       {/* 可滚动的投影列表 */}
       <div className="flex-1 overflow-y-auto px-1.5 pb-2 flex flex-col gap-2">
-        {/* 搜索主路由独立入口（隔离于普通工作区与未分组会话） */}
-        {primaryRouterSession && (
+        {/* 路由分区：多路由模式展示两级树（默认折叠）+ 单行简要情况 + 已归档子路由；否则回退主搜索路由 */}
+        {useMultiRouterSection && routerTreeView.visibleNodes.length > 0 && (
+          <div className="flex flex-col gap-0.5" data-router-tree="true">
+            <div
+              className="flex items-center gap-1 px-1.5 py-0.5 text-[length:var(--desk-fs-xs)] font-semibold"
+              style={{ color: 'var(--desk-text-secondary)' }}
+            >
+              <Route size={11} style={{ color: 'var(--desk-accent)' }} />
+              <span className="flex-1 truncate">{l('路由', 'Routers')}</span>
+              <span className="tabular-nums opacity-70">{routerTreeView.visibleNodes.length}</span>
+            </div>
+            {routerTreeView.visibleNodes.map(
+              ({ node, activeToShow, archivedToShow, expanded, archivedExpanded: archOpen }) => {
+                const r = node.router
+                const hasChildren =
+                  node.activeChildren.length > 0 || node.archivedChildren.length > 0
+                const isSelected =
+                  routerTreeView.selectedId === r.id ||
+                  (Boolean(r.persistentSessionId) && r.persistentSessionId === activeSessionId)
+                const brief = formatRouterBriefLine(
+                  {
+                    ...r,
+                    activeChildRouterCount: node.activeChildren.length,
+                  } satisfies RouterBriefSummaryLike,
+                  lang === 'en' ? 'en' : 'zh'
+                )
+                const collapsedAlert = !expanded
+                  ? getSubrouterAlertTone(node.activeChildren)
+                  : null
+                const renderStatusIndicator = (item: typeof r) => {
+                  if (item.waitingApprovalCount > 0 || item.selfRunStatus === 'waiting-approval') {
+                    return (
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ background: 'var(--desk-warning)' }}
+                      />
+                    )
+                  }
+                  if (item.hasError || item.selfRunStatus === 'error') {
+                    return (
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ background: 'var(--desk-danger)' }}
+                      />
+                    )
+                  }
+                  if (
+                    item.activeRuns > 0 ||
+                    item.selfRunStatus === 'running' ||
+                    item.selfRunStatus === 'queued'
+                  ) {
+                    return (
+                      <Loader2
+                        size={11}
+                        className="animate-spin shrink-0"
+                        style={{ color: 'var(--desk-info)' }}
+                      />
+                    )
+                  }
+                  if (item.archived || !item.effectiveEnabled) {
+                    return (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ background: 'var(--desk-text-tertiary)' }}
+                      />
+                    )
+                  }
+                  return (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ background: 'var(--desk-success)' }}
+                    />
+                  )
+                }
+
+                const alertColor =
+                  collapsedAlert === 'warning'
+                    ? 'var(--desk-warning)'
+                    : collapsedAlert === 'danger'
+                      ? 'var(--desk-danger)'
+                      : collapsedAlert === 'info'
+                        ? 'var(--desk-info)'
+                        : undefined
+
+                return (
+                  <div key={r.id} className="flex flex-col gap-0.5" data-router-node={r.id}>
+                    <div
+                      onClick={() => onSelectRouter?.(r.id)}
+                      className="group rounded-lg px-2 py-1.5 cursor-pointer flex flex-col gap-0.5 transition-colors"
+                      style={{
+                        fontSize: 'var(--desk-fs-sm)',
+                        background: isSelected ? 'var(--desk-accent-soft)' : 'transparent',
+                        border: isSelected
+                          ? '1px solid var(--desk-border-active)'
+                          : '1px solid transparent',
+                        opacity: r.effectiveEnabled ? 1 : 0.72,
+                      }}
+                    >
+                      <div className="flex items-center gap-1 min-w-0">
+                        {hasChildren ? (
+                          <button
+                            type="button"
+                            aria-expanded={expanded}
+                            aria-label={
+                              expanded
+                                ? l('收起 {name} 的子路由', 'Collapse subrouters of {name}', {
+                                    name: r.name,
+                                  })
+                                : l('展开 {name} 的子路由', 'Expand subrouters of {name}', {
+                                    name: r.name,
+                                  })
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              toggleRouterExpanded(r.id)
+                            }}
+                            className="p-0.5 rounded-xs shrink-0 cursor-pointer"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          >
+                            {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          </button>
+                        ) : (
+                          <span className="w-4 shrink-0" />
+                        )}
+                        <span className="w-3 h-3 shrink-0 flex items-center justify-center">
+                          {renderStatusIndicator(r)}
+                        </span>
+                        <span className="font-medium truncate flex-1">{r.name}</span>
+                        {node.activeChildren.length > 0 && (
+                          <span
+                            className="desk-chip h-4 px-1 text-[length:var(--desk-fs-xs)] tabular-nums shrink-0 inline-flex items-center gap-1"
+                            title={l('{count} 个活跃子路由', '{count} active subrouters', {
+                              count: node.activeChildren.length,
+                            })}
+                          >
+                            {alertColor && (
+                              <span
+                                data-subrouter-alert={collapsedAlert}
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ background: alertColor }}
+                              />
+                            )}
+                            <span>
+                              {l('{count} 子', '{count} sub', { count: node.activeChildren.length })}
+                            </span>
+                          </span>
+                        )}
+                        {onResetRouterSession && r.effectiveEnabled && (
+                          <button
+                            type="button"
+                            title={l('新建路由会话（归档当前会话）', 'New router session (archives current)')}
+                            aria-label={l('为 {name} 新建会话', 'New session for {name}', {
+                              name: r.name,
+                            })}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onResetRouterSession(r.id)
+                            }}
+                            className="hidden group-hover:inline-flex p-0.5 rounded-xs shrink-0 cursor-pointer"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          >
+                            <Plus size={11} />
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        className="pl-5 flex items-center gap-1 min-w-0 text-[length:var(--desk-fs-xs)]"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                        title={brief.text}
+                      >
+                        <span className="truncate flex-1">{brief.text}</span>
+                      </div>
+                    </div>
+
+                    {expanded && hasChildren && (
+                      <div
+                        className="ml-3 pl-2 flex flex-col gap-0.5"
+                        style={{ borderLeft: '1px solid var(--desk-separator)' }}
+                      >
+                        {activeToShow.map((child) => {
+                          const childSelected =
+                            routerTreeView.selectedId === child.id ||
+                            (Boolean(child.persistentSessionId) &&
+                              child.persistentSessionId === activeSessionId)
+                          const childBrief = formatRouterBriefLine(
+                            child,
+                            lang === 'en' ? 'en' : 'zh'
+                          )
+                          return (
+                            <div
+                              key={child.id}
+                              data-subrouter-row={child.id}
+                              onClick={() => onSelectRouter?.(child.id)}
+                              className="group rounded-md px-2 py-1 cursor-pointer flex flex-col gap-0.5 transition-colors"
+                              style={{
+                                fontSize: 'var(--desk-fs-sm)',
+                                background: childSelected
+                                  ? 'var(--desk-accent-soft)'
+                                  : 'transparent',
+                                border: childSelected
+                                  ? '1px solid var(--desk-border-active)'
+                                  : '1px solid transparent',
+                                opacity: child.effectiveEnabled ? 1 : 0.72,
+                              }}
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="w-3 h-3 shrink-0 flex items-center justify-center">
+                                  {renderStatusIndicator(child)}
+                                </span>
+                                <span className="font-medium truncate flex-1">{child.name}</span>
+                                {onResetRouterSession && child.effectiveEnabled && (
+                                  <button
+                                    type="button"
+                                    title={l('新建子路由会话', 'New subrouter session')}
+                                    aria-label={l('为 {name} 新建会话', 'New session for {name}', {
+                                      name: child.name,
+                                    })}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      onResetRouterSession(child.id)
+                                    }}
+                                    className="hidden group-hover:inline-flex p-0.5 rounded-xs shrink-0 cursor-pointer"
+                                    style={{ color: 'var(--desk-text-secondary)' }}
+                                  >
+                                    <Plus size={11} />
+                                  </button>
+                                )}
+                              </div>
+                              <div
+                                className="pl-4 truncate text-[length:var(--desk-fs-xs)]"
+                                style={{ color: 'var(--desk-text-secondary)' }}
+                                title={childBrief.text}
+                              >
+                                {childBrief.text}
+                              </div>
+                            </div>
+                          )
+                        })}
+
+                        {archivedToShow.length > 0 && (
+                          <div className="flex flex-col gap-0.5 pt-0.5">
+                            <button
+                              type="button"
+                              aria-expanded={archOpen}
+                              data-archived-subrouters-toggle={r.id}
+                              onClick={() => toggleArchivedParentExpanded(r.id)}
+                              className="flex items-center gap-1 px-1.5 py-0.5 text-[length:var(--desk-fs-xs)] cursor-pointer rounded-xs"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                            >
+                              {archOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                              <Archive size={10} />
+                              <span className="truncate tabular-nums">
+                                {l('已归档子路由 ({count})', 'Archived subrouters ({count})', {
+                                  count: archivedToShow.length,
+                                })}
+                              </span>
+                            </button>
+                            {archOpen &&
+                              archivedToShow.map((child) => {
+                                const childSelected = routerTreeView.selectedId === child.id
+                                const childBrief = formatRouterBriefLine(
+                                  child,
+                                  lang === 'en' ? 'en' : 'zh'
+                                )
+                                return (
+                                  <div
+                                    key={child.id}
+                                    data-archived-subrouter-row={child.id}
+                                    onClick={() => onSelectRouter?.(child.id)}
+                                    className="group rounded-md px-2 py-1 cursor-pointer flex flex-col gap-0.5 transition-colors opacity-75 hover:opacity-100"
+                                    style={{
+                                      fontSize: 'var(--desk-fs-sm)',
+                                      background: childSelected
+                                        ? 'var(--desk-accent-soft)'
+                                        : 'transparent',
+                                      border: childSelected
+                                        ? '1px solid var(--desk-border-active)'
+                                        : '1px solid transparent',
+                                    }}
+                                  >
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <Archive
+                                        size={10}
+                                        className="shrink-0"
+                                        style={{ color: 'var(--desk-text-secondary)' }}
+                                      />
+                                      <span className="truncate flex-1">{child.name}</span>
+                                      {onRestoreSubrouter && (
+                                        <button
+                                          type="button"
+                                          title={l('恢复子路由', 'Restore subrouter')}
+                                          aria-label={l('恢复 {name}', 'Restore {name}', {
+                                            name: child.name,
+                                          })}
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            onRestoreSubrouter(child.id)
+                                          }}
+                                          className="hidden group-hover:inline-flex p-0.5 rounded-xs shrink-0 cursor-pointer"
+                                          style={{ color: 'var(--desk-accent)' }}
+                                        >
+                                          <ArchiveRestore size={10} />
+                                        </button>
+                                      )}
+                                    </div>
+                                    <div
+                                      className="pl-4 truncate text-[length:var(--desk-fs-xs)]"
+                                      style={{ color: 'var(--desk-text-secondary)' }}
+                                    >
+                                      {childBrief.text}
+                                    </div>
+                                  </div>
+                                )
+                              })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+            )}
+          </div>
+        )}
+
+        {!useMultiRouterSection && primaryRouterSession && (
           <div className="flex flex-col gap-0.5">
             <div
               className="group flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] font-semibold"
@@ -1397,7 +1903,10 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           </div>
         )}
 
-        {filteredSessions.length === 0 && !primaryRouterSession && archivedSessions.length === 0 && (
+        {filteredSessions.length === 0 &&
+          !primaryRouterSession &&
+          !(useMultiRouterSection && routerTreeView.visibleNodes.length > 0) &&
+          archivedSessions.length === 0 && (
           <div
             className="text-[11px] text-center py-6 px-2"
             style={{ color: 'var(--desk-text-secondary)' }}

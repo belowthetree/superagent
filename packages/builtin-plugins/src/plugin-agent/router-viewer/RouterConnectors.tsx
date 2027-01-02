@@ -17,6 +17,7 @@ export interface RouterConnectorsProps {
   pagerSide: DeckPagerSide
   selectedRouterId: string | null
   items: RouterConnectorItem[]
+  layoutVersion?: string
   reducedMotion?: boolean
 }
 
@@ -45,6 +46,7 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
   pagerSide,
   selectedRouterId,
   items,
+  layoutVersion,
   reducedMotion = false,
 }) => {
   const pathRefs = useRef<Partial<Record<'hook' | 'working' | 'progress', SVGPathElement | null>>>({})
@@ -154,7 +156,7 @@ export const RouterConnectors: React.FC<RouterConnectorsProps> = ({
 
   useEffect(() => {
     scheduleRef.current?.()
-  }, [items])
+  }, [items, layoutVersion])
 
   return (
     <svg

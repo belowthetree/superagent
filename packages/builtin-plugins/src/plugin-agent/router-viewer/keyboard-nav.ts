@@ -1,4 +1,5 @@
 import type { DeckPagerSide, RouterViewerDetail, RouterViewerSessionSummary } from '@superagent/shared'
+import type { RouterTreeItemLike, RouterTreeNode } from '../router-tree'
 
 export type ViewerFocusZone = 'routers' | 'lanes'
 export type ViewerLaneId = 'hook' | 'working' | 'progress'
@@ -32,17 +33,42 @@ export function filterViewerSessions<
 export interface ViewerCursorItem {
   key: string
   lane: ViewerLaneId
-  kind: 'hook' | 'workspace' | 'session' | 'dispatch' | 'trigger' | 'progress-item' | 'progress-group'
+  kind:
+    | 'hook'
+    | 'child-router'
+    | 'workspace'
+    | 'session'
+    | 'dispatch'
+    | 'trigger'
+    | 'progress-item'
+    | 'progress-group'
   id: string
   triggerId?: string
   itemId?: string
 }
+
+export type ViewerRouterNavNode =
+  | {
+      kind: 'router'
+      routerId: string
+      parentId?: string
+      isArchived?: boolean
+      hasChildren?: boolean
+    }
+  | {
+      kind: 'archived-group'
+      parentId: string
+      childIds: string[]
+    }
 
 export interface RouterViewerNavState {
   zone: ViewerFocusZone
   selectedRouterId: string | null
   activeItemKey: string | null
   expandedKeys: string[]
+  expandedRouterIds?: string[]
+  expandedArchivedParentIds?: string[]
+  focusedArchivedGroupParentId?: string | null
   drawerItem: {
     key: string
     kind: 'progress-item' | 'hook' | 'trigger'
@@ -56,9 +82,79 @@ export type RouterViewerNavEffect =
   | { type: 'exit-to-home' }
   | { type: 'open-router-session'; routerId: string }
   | { type: 'open-session'; sessionId: string }
+  | { type: 'select-router'; routerId: string }
   | { type: 'toggle-hook'; hookId: string }
   | { type: 'fetch-item-detail'; triggerId: string; itemId: string }
   | { type: 'refresh' }
+
+export function buildVisibleRouterNodes<T extends RouterTreeItemLike>(
+  tree: readonly RouterTreeNode<T>[],
+  expandedRouterIds: readonly string[],
+  expandedArchivedParentIds: readonly string[]
+): ViewerRouterNavNode[] {
+  const expanded = new Set(expandedRouterIds)
+  const expandedArchived = new Set(expandedArchivedParentIds)
+  const nodes: ViewerRouterNavNode[] = []
+  for (const node of tree) {
+    const hasChildren = node.activeChildren.length > 0 || node.archivedChildren.length > 0
+    nodes.push({
+      kind: 'router',
+      routerId: node.router.id,
+      hasChildren,
+    })
+    if (hasChildren && expanded.has(node.router.id)) {
+      for (const child of node.activeChildren) {
+        nodes.push({
+          kind: 'router',
+          routerId: child.id,
+          parentId: node.router.id,
+          isArchived: false,
+        })
+      }
+      if (node.archivedChildren.length > 0) {
+        const childIds = node.archivedChildren.map((c) => c.id)
+        nodes.push({
+          kind: 'archived-group',
+          parentId: node.router.id,
+          childIds,
+        })
+        if (expandedArchived.has(node.router.id)) {
+          for (const child of node.archivedChildren) {
+            nodes.push({
+              kind: 'router',
+              routerId: child.id,
+              parentId: node.router.id,
+              isArchived: true,
+            })
+          }
+        }
+      }
+    }
+  }
+  return nodes
+}
+
+export function collapseRouterNodeInNav(
+  state: RouterViewerNavState,
+  parentId: string,
+  childIds: readonly string[]
+): RouterViewerNavState {
+  const nextExpanded = (state.expandedRouterIds ?? []).filter((id) => id !== parentId)
+  const childSelected = Boolean(state.selectedRouterId && childIds.includes(state.selectedRouterId))
+  const archivedGroupFocused = state.focusedArchivedGroupParentId === parentId
+  return {
+    ...state,
+    expandedRouterIds: nextExpanded,
+    ...(childSelected || archivedGroupFocused
+      ? {
+          selectedRouterId: parentId,
+          focusedArchivedGroupParentId: null,
+          activeItemKey: null,
+          drawerItem: null,
+        }
+      : {}),
+  }
+}
 
 export interface RouterViewerNavResult {
   state: RouterViewerNavState
@@ -102,6 +198,14 @@ export function buildViewerCursorItems(
   }
 
   // Lane 2: Working Agent
+  for (const child of detail.childRouters ?? []) {
+    items.push({
+      key: `child-router:${child.id}`,
+      lane: 'working',
+      kind: 'child-router',
+      id: child.id,
+    })
+  }
   for (const ws of detail.workspaces) {
     items.push({
       key: `workspace:${ws.id}`,
@@ -196,6 +300,8 @@ export function reduceRouterViewerNav(
     pagerSide: DeckPagerSide
     routerIds: readonly string[]
     items: readonly ViewerCursorItem[]
+    visibleRouterNodes?: readonly ViewerRouterNavNode[]
+    routerParentById?: ReadonlyMap<string, string>
   }
 ): RouterViewerNavResult {
   // 绝不拦截系统修饰键组合（例如 Win+左/右/上/下/D）
@@ -212,37 +318,120 @@ export function reduceRouterViewerNav(
   }
 
   if (state.zone === 'routers') {
-    const rIds = ctx.routerIds
-    const curIdx = state.selectedRouterId ? rIds.indexOf(state.selectedRouterId) : -1
+    const navNodes: readonly ViewerRouterNavNode[] =
+      ctx.visibleRouterNodes ??
+      ctx.routerIds.map((routerId) => ({ kind: 'router' as const, routerId }))
+    const curIdx = state.focusedArchivedGroupParentId
+      ? navNodes.findIndex(
+          (n) => n.kind === 'archived-group' && n.parentId === state.focusedArchivedGroupParentId
+        )
+      : state.selectedRouterId
+        ? navNodes.findIndex((n) => n.kind === 'router' && n.routerId === state.selectedRouterId)
+        : -1
+    const focusedNode = curIdx >= 0 ? navNodes[curIdx] : null
 
-    if (key === 'ArrowDown' || key === 'j' || key === 'J') {
-      if (rIds.length === 0) return { state, effect: { type: 'none' }, handled: true }
-      const nextIdx = moveInList(rIds, curIdx, 1)
-      return {
-        state: {
+    const applyNavNode = (node: ViewerRouterNavNode): RouterViewerNavState => {
+      if (node.kind === 'archived-group') {
+        return {
           ...state,
-          selectedRouterId: rIds[nextIdx],
+          selectedRouterId: node.parentId,
+          focusedArchivedGroupParentId: node.parentId,
           activeItemKey: null,
           drawerItem: null,
-        },
+        }
+      }
+      return {
+        ...state,
+        selectedRouterId: node.routerId,
+        focusedArchivedGroupParentId: null,
+        activeItemKey: null,
+        drawerItem: null,
+      }
+    }
+
+    if (key === 'ArrowDown' || key === 'j' || key === 'J') {
+      if (navNodes.length === 0) return { state, effect: { type: 'none' }, handled: true }
+      const nextIdx = moveInList(navNodes, curIdx, 1)
+      return {
+        state: applyNavNode(navNodes[nextIdx]),
         effect: { type: 'none' },
         handled: true,
       }
     }
 
     if (key === 'ArrowUp' || key === 'k' || key === 'K') {
-      if (rIds.length === 0) return { state, effect: { type: 'none' }, handled: true }
-      const nextIdx = moveInList(rIds, curIdx, -1)
+      if (navNodes.length === 0) return { state, effect: { type: 'none' }, handled: true }
+      const nextIdx = moveInList(navNodes, curIdx, -1)
       return {
-        state: {
-          ...state,
-          selectedRouterId: rIds[nextIdx],
-          activeItemKey: null,
-          drawerItem: null,
-        },
+        state: applyNavNode(navNodes[nextIdx]),
         effect: { type: 'none' },
         handled: true,
       }
+    }
+
+    if (
+      focusedNode &&
+      (key === ' ' || (key === 'Enter' && focusedNode.kind === 'archived-group'))
+    ) {
+      if (focusedNode.kind === 'archived-group') {
+        const curArch = state.expandedArchivedParentIds ?? []
+        const isOpen = curArch.includes(focusedNode.parentId)
+        if (isOpen) {
+          const childSelected = Boolean(
+            state.selectedRouterId && focusedNode.childIds.includes(state.selectedRouterId)
+          )
+          return {
+            state: {
+              ...state,
+              expandedArchivedParentIds: curArch.filter((id) => id !== focusedNode.parentId),
+              ...(childSelected ? { selectedRouterId: focusedNode.parentId } : {}),
+            },
+            effect: { type: 'none' },
+            handled: true,
+          }
+        }
+        return {
+          state: {
+            ...state,
+            expandedArchivedParentIds: [...curArch, focusedNode.parentId],
+          },
+          effect: { type: 'none' },
+          handled: true,
+        }
+      }
+      if (focusedNode.kind === 'router' && focusedNode.hasChildren) {
+        const curExp = state.expandedRouterIds ?? []
+        const isOpen = curExp.includes(focusedNode.routerId)
+        if (isOpen) {
+          const childIds: string[] = []
+          for (const n of navNodes) {
+            if (n.kind === 'router' && n.parentId === focusedNode.routerId) {
+              childIds.push(n.routerId)
+            } else if (n.kind === 'archived-group' && n.parentId === focusedNode.routerId) {
+              childIds.push(...n.childIds)
+            }
+          }
+          if (ctx.routerParentById) {
+            for (const [cid, pid] of ctx.routerParentById.entries()) {
+              if (pid === focusedNode.routerId && !childIds.includes(cid)) childIds.push(cid)
+            }
+          }
+          return {
+            state: collapseRouterNodeInNav(state, focusedNode.routerId, childIds),
+            effect: { type: 'none' },
+            handled: true,
+          }
+        }
+        return {
+          state: {
+            ...state,
+            expandedRouterIds: [...curExp, focusedNode.routerId],
+          },
+          effect: { type: 'none' },
+          handled: true,
+        }
+      }
+      return { state, effect: { type: 'none' }, handled: true }
     }
 
     if (key === intoLanesKey || key === 'Enter' || key === 'Tab') {
@@ -261,7 +450,7 @@ export function reduceRouterViewerNav(
     }
 
     if (key === 'o' || key === 'O') {
-      if (!state.selectedRouterId) {
+      if (focusedNode?.kind === 'archived-group' || !state.selectedRouterId) {
         return { state, effect: { type: 'none' }, handled: true }
       }
       return {
@@ -414,6 +603,14 @@ export function reduceRouterViewerNav(
       return {
         state,
         effect: { type: 'open-session', sessionId: active.id },
+        handled: true,
+      }
+    }
+
+    if (active.kind === 'child-router') {
+      return {
+        state,
+        effect: { type: 'select-router', routerId: active.id },
         handled: true,
       }
     }

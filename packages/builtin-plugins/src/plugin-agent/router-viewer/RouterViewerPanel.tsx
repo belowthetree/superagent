@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertCircle,
+  Archive,
+  ArchiveRestore,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -26,9 +28,11 @@ import {
 } from 'lucide-react'
 import {
   getDeckDirections,
+  type AgentSessionDetail,
   type AgentStatusSummary,
   type DeckPagerSide,
   type ProgressStatus,
+  type RouterAgentConfig,
   type RouterEvent,
   type RouterHookPoint,
   type RouterHooksUpdatedEvent,
@@ -42,6 +46,7 @@ import {
   type TriggerProgressSnapshot,
 } from '@superagent/shared'
 import type { AgentPanelRpcLike } from '../AgentPanel'
+import { buildRouterTree, formatRouterBriefLine, getSubrouterAlertTone } from '../router-tree'
 import {
   RouterDetailRendererRegistry,
   resolveProgressCustomViewSpec,
@@ -51,6 +56,8 @@ import {
   MAX_VISIBLE_VIEWER_DISPATCHES,
   MAX_VISIBLE_VIEWER_SESSIONS,
   buildViewerCursorItems,
+  buildVisibleRouterNodes,
+  collapseRouterNodeInNav,
   filterViewerSessions,
   isEditableTarget,
   isWorkingViewerSession,
@@ -78,7 +85,7 @@ export interface RouterViewerPanelProps {
 
 function StatusDot({ status }: { status?: ProgressStatus | 'active' | 'paused' | 'stopped' | 'error' | 'idle' | 'waiting-approval' | 'queued' }) {
   if (status === 'running' || status === 'queued') {
-    return <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--desk-accent)' }} />
+    return <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--desk-info)' }} />
   }
   if (status === 'success' || status === 'active') {
     return <CheckCircle2 size={12} className="shrink-0" style={{ color: 'var(--desk-success)' }} />
@@ -92,8 +99,9 @@ function StatusDot({ status }: { status?: ProgressStatus | 'active' | 'paused' |
   return <Clock size={12} className="shrink-0" style={{ color: 'var(--desk-text-secondary)' }} />
 }
 
-function toneBadgeStyle(tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'): React.CSSProperties {
+function toneBadgeStyle(tone?: 'neutral' | 'accent' | 'info' | 'success' | 'warning' | 'danger'): React.CSSProperties {
   if (tone === 'accent') return { background: 'var(--desk-accent-soft)', color: 'var(--desk-accent)' }
+  if (tone === 'info') return { background: 'var(--desk-info-soft)', color: 'var(--desk-info)' }
   if (tone === 'success') return { background: 'var(--desk-success-soft)', color: 'var(--desk-success)' }
   if (tone === 'warning') return { background: 'var(--desk-warning-soft)', color: 'var(--desk-warning)' }
   if (tone === 'danger') return { background: 'var(--desk-danger-soft)', color: 'var(--desk-danger)' }
@@ -122,7 +130,7 @@ const SESSION_STATUS_LABELS: Record<string, { zh: string; en: string }> = {
 const PROGRESS_STATUS_BAR_COLOR: Record<ProgressStatus, string> = {
   idle: 'var(--desk-border)',
   queued: 'var(--desk-warning)',
-  running: 'var(--desk-accent)',
+  running: 'var(--desk-info)',
   success: 'var(--desk-success)',
   warning: 'var(--desk-warning)',
   failed: 'var(--desk-danger)',
@@ -142,6 +150,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
   initialDetail = null,
 }) => {
   const { l, t, formatDateTime } = useI18n()
+  const lang: 'zh' | 'en' = l('zh', 'en') === 'en' ? 'en' : 'zh'
   const isMirrored = pagerSide === 'left'
   const { enterDir } = getDeckDirections(pagerSide)
   const intoLanesLabel = isMirrored ? '→' : '←'
@@ -162,6 +171,9 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
     selectedRouterId: initialDetail?.router.id ?? initialOverview?.routers[0]?.id ?? null,
     activeItemKey: null,
     expandedKeys: [],
+    expandedRouterIds: [],
+    expandedArchivedParentIds: [],
+    focusedArchivedGroupParentId: null,
     drawerItem: null,
   })
 
@@ -251,12 +263,14 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
     try {
       await loadOverview()
       if (rid) {
-        const triggers = detailRef.current?.triggers ?? []
-        await Promise.allSettled(
-          triggers
-            .filter((t) => t.config.enabled)
-            .map((t) => rpc.invoke('router.refreshTriggerProgress', t.config.id))
-        )
+        if (!detailRef.current?.router.archived) {
+          const triggers = detailRef.current?.triggers ?? []
+          await Promise.allSettled(
+            triggers
+              .filter((t) => t.config.enabled)
+              .map((t) => rpc.invoke('router.refreshTriggerProgress', t.config.id))
+          )
+        }
         await loadDetail(rid)
       }
       showToast(l('已刷新路由与触发器进度', 'Refreshed router and trigger progress'))
@@ -296,15 +310,6 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
   useEffect(() => {
     setSessionFilterOverride(null)
   }, [nav.selectedRouterId, active])
-
-  useEffect(() => {
-    if (!preferredRouterId) return
-    setNav((prev) =>
-      prev.selectedRouterId === preferredRouterId
-        ? prev
-        : { ...prev, selectedRouterId: preferredRouterId, activeItemKey: null }
-    )
-  }, [preferredRouterId])
 
   // 90s TTL 查看器活跃租约：每 30s 续租，失焦/隐藏/离开即刻释放
   useEffect(() => {
@@ -404,7 +409,62 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
   }, [active, rpc, loadOverview, loadDetail])
 
   const routerList = overview?.routers ?? []
+  const routerTree = useMemo(() => buildRouterTree(routerList), [routerList])
+  const routerParentById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const r of routerList) {
+      if (r.parentRouterId) map.set(r.id, r.parentRouterId)
+    }
+    return map
+  }, [routerList])
+  const expandedRouterIds = nav.expandedRouterIds ?? []
+  const expandedArchivedParentIds = nav.expandedArchivedParentIds ?? []
+  const visibleRouterNodes = useMemo(
+    () => buildVisibleRouterNodes(routerTree, expandedRouterIds, expandedArchivedParentIds),
+    [routerTree, expandedRouterIds, expandedArchivedParentIds]
+  )
+  const layoutVersion = useMemo(
+    () =>
+      `${routerList.length}|${expandedRouterIds.join(',')}|${expandedArchivedParentIds.join(',')}|${nav.focusedArchivedGroupParentId ?? ''}`,
+    [routerList.length, expandedRouterIds, expandedArchivedParentIds, nav.focusedArchivedGroupParentId]
+  )
   const routerIds = useMemo(() => routerList.map((r) => r.id), [routerList])
+  const routerNameById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const r of routerList) map.set(r.id, r.name)
+    return map
+  }, [routerList])
+
+  useEffect(() => {
+    if (!preferredRouterId) return
+    const parentId = routerParentById.get(preferredRouterId)
+    setNav((prev) => {
+      const nextExp =
+        parentId && !(prev.expandedRouterIds ?? []).includes(parentId)
+          ? [...(prev.expandedRouterIds ?? []), parentId]
+          : prev.expandedRouterIds
+      const isArch = routerList.find((r) => r.id === preferredRouterId)?.archived
+      const nextArch =
+        parentId && isArch && !(prev.expandedArchivedParentIds ?? []).includes(parentId)
+          ? [...(prev.expandedArchivedParentIds ?? []), parentId]
+          : prev.expandedArchivedParentIds
+      if (
+        prev.selectedRouterId === preferredRouterId &&
+        nextExp === prev.expandedRouterIds &&
+        nextArch === prev.expandedArchivedParentIds
+      ) {
+        return prev
+      }
+      return {
+        ...prev,
+        selectedRouterId: preferredRouterId,
+        focusedArchivedGroupParentId: null,
+        activeItemKey: null,
+        expandedRouterIds: nextExp,
+        expandedArchivedParentIds: nextArch,
+      }
+    })
+  }, [preferredRouterId, routerParentById, routerList])
   const allSessions = useMemo(() => detail?.sessions ?? [], [detail?.sessions])
   const workingSessions = useMemo(() => allSessions.filter(isWorkingViewerSession), [allSessions])
   const effectiveSessionFilter = useMemo(
@@ -461,6 +521,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
 
   const handleToggleHook = useCallback(
     async (hookId: string) => {
+      if (detailRef.current?.router.archived) return
       const cur = detailRef.current?.hooks.find((h) => h.id === hookId)
       if (!cur || !cur.configurable) return
       try {
@@ -484,6 +545,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
 
   const handleToggleTrigger = useCallback(
     async (triggerId: string, enabled: boolean) => {
+      if (detailRef.current?.router.archived) return
       try {
         await rpc.invoke('router.toggleTrigger', triggerId, enabled)
         const rid = navRef.current.selectedRouterId
@@ -498,6 +560,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
 
   const handleRunAction = useCallback(
     async (triggerId: string, itemId: string, action: TriggerProgressAction) => {
+      if (action.kind === 'dispatch-router' && detailRef.current?.router.archived) return
       if (action.kind === 'copy') {
         try {
           await navigator.clipboard?.writeText(action.copyText ?? '')
@@ -538,18 +601,69 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
     [rpc, onOpenSession, showToast, l]
   )
 
+  const openingRouterSessionRef = useRef(false)
   const handleOpenRouterSession = useCallback(
-    (routerId: string) => {
-      const targetId =
-        (detailRef.current?.router.id === routerId ? detailRef.current.routerSession?.id : undefined) ??
-        overview?.routers.find((r) => r.id === routerId)?.persistentSessionId
-      if (targetId) {
-        onOpenSession(targetId)
-      } else {
-        showToast(l('该路由暂无历史调度会话', 'No previous router session yet'))
+    async (routerId: string) => {
+      if (openingRouterSessionRef.current) return
+      openingRouterSessionRef.current = true
+      try {
+        const ses = await rpc
+          .invoke<AgentSessionDetail | null>('router.ensureSession', routerId)
+          .catch(() => null)
+        if (ses?.id) {
+          onOpenSession(ses.id)
+          return
+        }
+        const meta = routerList.find((r) => r.id === routerId)
+        if (meta?.archived) {
+          showToast(l('该路由暂无历史调度会话', 'No previous router session yet'))
+        } else {
+          showToast(
+            l('无法打开路由会话（路由可能已停用）', 'Cannot open router session (router may be disabled)')
+          )
+        }
+      } finally {
+        openingRouterSessionRef.current = false
       }
     },
-    [overview, onOpenSession, showToast, l]
+    [rpc, routerList, onOpenSession, showToast, l]
+  )
+
+  const handleRestoreSubrouter = useCallback(
+    async (routerId: string) => {
+      try {
+        const res = await rpc.invoke<{
+          ok: boolean
+          router?: RouterAgentConfig
+          errorCode?: string
+          error?: string
+        }>('router.restoreSubrouter', routerId, { clampToParent: true })
+        if (!res?.ok) {
+          if (res?.errorCode === 'SCOPE_REQUIRES_EXPLICIT_OVERRIDE') {
+            showToast(
+              l(
+                '父路由作用域已收紧，请前往设置页调整子路由作用域后恢复',
+                'Parent scope tightened; adjust subrouter scope in Settings to restore'
+              )
+            )
+          } else {
+            showToast(res?.error || l('恢复子路由失败', 'Failed to restore subrouter'))
+          }
+          return
+        }
+        showToast(
+          l('已恢复子路由「{name}」', 'Restored subrouter "{name}"', {
+            name: res.router?.name ?? routerId,
+          })
+        )
+        await loadOverview()
+        const rid = navRef.current.selectedRouterId
+        if (rid) await loadDetail(rid)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err))
+      }
+    },
+    [rpc, loadOverview, loadDetail, showToast, l]
   )
 
   // 全局查看器键盘监听（仅 active 时激活）
@@ -570,6 +684,8 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
           pagerSide,
           routerIds,
           items: cursorItems,
+          visibleRouterNodes,
+          routerParentById,
         }
       )
       if (!res.handled) return
@@ -578,9 +694,24 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
       if (res.effect.type === 'exit-to-home') {
         onReturnToChat()
       } else if (res.effect.type === 'open-router-session') {
-        handleOpenRouterSession(res.effect.routerId)
+        void handleOpenRouterSession(res.effect.routerId)
       } else if (res.effect.type === 'open-session') {
         onOpenSession(res.effect.sessionId)
+      } else if (res.effect.type === 'select-router') {
+        const targetId = res.effect.routerId
+        const parentId = routerParentById.get(targetId)
+        setNav((prev) => ({
+          ...prev,
+          zone: 'routers',
+          selectedRouterId: targetId,
+          focusedArchivedGroupParentId: null,
+          activeItemKey: null,
+          drawerItem: null,
+          expandedRouterIds:
+            parentId && !(prev.expandedRouterIds ?? []).includes(parentId)
+              ? [...(prev.expandedRouterIds ?? []), parentId]
+              : prev.expandedRouterIds,
+        }))
       } else if (res.effect.type === 'toggle-hook') {
         void handleToggleHook(res.effect.hookId)
       } else if (res.effect.type === 'fetch-item-detail') {
@@ -601,6 +732,8 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
     pagerSide,
     routerIds,
     cursorItems,
+    visibleRouterNodes,
+    routerParentById,
     onReturnToChat,
     onOpenSession,
     handleOpenRouterSession,
@@ -796,7 +929,36 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             {l('路由 Agent 查看器', 'Router Agent Viewer')}
           </span>
           {detail?.router && (
-            <span className="desk-chip truncate">{detail.router.name}</span>
+            <div className="flex items-center gap-1 min-w-0">
+              {detail.parentRouter && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNav((prev) => ({
+                        ...prev,
+                        zone: 'routers',
+                        selectedRouterId: detail.parentRouter!.id,
+                        focusedArchivedGroupParentId: null,
+                        activeItemKey: null,
+                        drawerItem: null,
+                      }))
+                    }}
+                    className="desk-chip cursor-pointer shrink-0 hover:opacity-80"
+                    title={l('返回父路由', 'Go to parent router')}
+                  >
+                    {detail.parentRouter.name}
+                  </button>
+                  <span style={{ color: 'var(--desk-text-tertiary)' }}>›</span>
+                </>
+              )}
+              <span className="desk-chip truncate">{detail.router.name}</span>
+              {detail.router.archived && (
+                <span className="desk-chip desk-chip-warning shrink-0">
+                  {l('已归档', 'Archived')}
+                </span>
+              )}
+            </div>
           )}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -849,6 +1011,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
           pagerSide={pagerSide}
           selectedRouterId={nav.selectedRouterId}
           items={connectorItems}
+          layoutVersion={layoutVersion}
           reducedMotion={reducedMotion}
         />
 
@@ -975,7 +1138,7 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                       </div>
                       <button
                         type="button"
-                        disabled={!hook.configurable}
+                        disabled={!hook.configurable || Boolean(detail?.router.archived)}
                         onClick={(e) => {
                           e.stopPropagation()
                           void handleToggleHook(hook.id)
@@ -1059,6 +1222,76 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                 </span>
               </div>
             </div>
+
+            {detail?.childRouters && detail.childRouters.length > 0 && (
+              <div className="flex flex-col gap-1" data-viewer-child-routers="true">
+                <div
+                  className="font-medium"
+                  style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+                >
+                  {l('受控子路由', 'Controlled Subrouters')}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {detail.childRouters.map((child) => {
+                    const key = `child-router:${child.id}`
+                    const isFocused = nav.zone === 'lanes' && nav.activeItemKey === key
+                    const cBrief = formatRouterBriefLine(child, lang === 'en' ? 'en' : 'zh')
+                    return (
+                      <button
+                        key={child.id}
+                        type="button"
+                        ref={(el) => {
+                          if (el) itemElsRef.current.set(key, el)
+                          else itemElsRef.current.delete(key)
+                        }}
+                        onClick={() => {
+                          const pid = detail.router.id
+                          setNav((prev) => ({
+                            ...prev,
+                            zone: 'routers',
+                            selectedRouterId: child.id,
+                            focusedArchivedGroupParentId: null,
+                            activeItemKey: null,
+                            drawerItem: null,
+                            expandedRouterIds: (prev.expandedRouterIds ?? []).includes(pid)
+                              ? prev.expandedRouterIds
+                              : [...(prev.expandedRouterIds ?? []), pid],
+                          }))
+                        }}
+                        className="rounded-md px-2.5 py-1.5 flex items-center gap-1.5 cursor-pointer text-left max-w-[240px]"
+                        style={{
+                          background: 'var(--desk-bg-solid)',
+                          border: `1px solid ${isFocused ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
+                          fontSize: 'var(--desk-fs-xs)',
+                        }}
+                        title={cBrief.text}
+                      >
+                        <StatusDot
+                          status={
+                            child.hasError
+                              ? 'error'
+                              : child.waitingApprovalCount > 0
+                                ? 'waiting-approval'
+                                : child.activeSessionCount > 0 || child.selfRunStatus === 'running'
+                                  ? 'running'
+                                  : child.effectiveEnabled === false || !child.enabled
+                                    ? 'paused'
+                                    : 'success'
+                          }
+                        />
+                        <span className="font-medium truncate">{child.name}</span>
+                        <span
+                          className="truncate"
+                          style={{ color: 'var(--desk-text-secondary)' }}
+                        >
+                          {cBrief.text}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
 
             {detail && detail.workspaces.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
@@ -1189,11 +1422,14 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                     disp.targetKind === 'session'
                       ? allSessions.find((s) => s.id === disp.targetId)
                       : undefined
-                  const targetLabel = targetSes
-                    ? targetSes.groupTitle && targetSes.tabLabel
-                      ? `${targetSes.groupTitle} · ${targetSes.tabLabel}`
-                      : targetSes.title || disp.targetId
-                    : disp.targetId
+                  const targetLabel =
+                    disp.targetKind === 'router'
+                      ? (routerNameById.get(disp.targetId) ?? disp.targetId)
+                      : targetSes
+                        ? targetSes.groupTitle && targetSes.tabLabel
+                          ? `${targetSes.groupTitle} · ${targetSes.tabLabel}`
+                          : targetSes.title || disp.targetId
+                        : disp.targetId
                   return (
                     <div
                       key={disp.dispatchId}
@@ -1303,22 +1539,24 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
+                          disabled={Boolean(detail?.router.archived)}
                           onClick={(e) => {
                             e.stopPropagation()
                             void rpc.invoke('router.refreshTriggerProgress', trg.config.id)
                           }}
-                          className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost"
+                          className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost disabled:opacity-40"
                           title={l('立即刷新该触发器进度', 'Refresh this trigger progress now')}
                         >
                           <RefreshCw size={12} />
                         </button>
                         <button
                           type="button"
+                          disabled={Boolean(detail?.router.archived)}
                           onClick={(e) => {
                             e.stopPropagation()
                             void handleToggleTrigger(trg.config.id, !trg.config.enabled)
                           }}
-                          className="desk-btn desk-btn-sm"
+                          className="desk-btn desk-btn-sm disabled:opacity-40"
                           title={trg.config.enabled ? l('暂停触发器', 'Pause trigger') : l('启用触发器', 'Enable trigger')}
                         >
                           {trg.config.enabled ? <Square size={10} /> : <Play size={10} />}
@@ -1468,11 +1706,14 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
                                       <button
                                         key={act.id}
                                         type="button"
+                                        disabled={Boolean(
+                                          detail?.router.archived && act.kind === 'dispatch-router'
+                                        )}
                                         onClick={(e) => {
                                           e.stopPropagation()
                                           void handleRunAction(trg.config.id, item.id, act)
                                         }}
-                                        className={`desk-btn desk-btn-sm ${act.kind === 'dispatch-router' ? 'desk-btn-primary' : ''}`}
+                                        className={`desk-btn desk-btn-sm ${act.kind === 'dispatch-router' ? 'desk-btn-primary' : ''} disabled:opacity-40`}
                                       >
                                         {act.kind === 'open-url' && <ExternalLink size={11} />}
                                         {act.kind === 'copy' && <Copy size={11} />}
@@ -1592,85 +1833,343 @@ export const RouterViewerPanel: React.FC<RouterViewerPanelProps> = ({
             ref={routersScrollRef}
             className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-2 pr-0.5"
           >
-            {routerList.map((r) => {
-              const selected = r.id === nav.selectedRouterId
-              return (
-                <div
-                  key={r.id}
-                  ref={(el) => {
-                    if (selected) selectedRouterElRef.current = el
-                  }}
-                  onClick={() => {
-                    setNav((prev) => ({
-                      ...prev,
-                      zone: 'routers',
-                      selectedRouterId: r.id,
-                      activeItemKey: null,
-                      drawerItem: null,
-                    }))
-                  }}
-                  className="rounded-xl p-3 cursor-pointer flex flex-col gap-1.5"
-                  style={{
-                    background: 'var(--desk-bg-card-solid)',
-                    border: `${selected ? '2px' : '1px'} solid ${selected ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
-                    opacity: r.enabled ? 1 : 0.65,
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <StatusDot
-                        status={
-                          r.hasError
-                            ? 'error'
-                            : r.waitingApprovalCount > 0
-                              ? 'waiting-approval'
-                              : r.activeSessionCount > 0 || r.runningProgressCount > 0
-                                ? 'running'
-                                : r.enabled
-                                  ? 'success'
-                                  : 'paused'
-                        }
-                      />
-                      <span className="font-semibold truncate" style={{ fontSize: 'var(--desk-fs-sm)' }}>
-                        {r.name}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        handleOpenRouterSession(r.id)
-                      }}
-                      className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
-                      title={l('打开路由会话 (o)', 'Open router session (o)')}
-                      aria-label={l('打开 {name} 会话', 'Open {name} session', { name: r.name })}
-                    >
-                      <MessageSquare size={12} />
-                    </button>
-                  </div>
+            {routerTree.map((node) => {
+              const r = node.router
+              const selected =
+                r.id === nav.selectedRouterId && !nav.focusedArchivedGroupParentId
+              const hasChildren =
+                node.activeChildren.length > 0 || node.archivedChildren.length > 0
+              const isExpanded = expandedRouterIds.includes(r.id)
+              const isArchExpanded = expandedArchivedParentIds.includes(r.id)
+              const isArchGroupFocused = nav.focusedArchivedGroupParentId === r.id
+              const collapsedAlert = !isExpanded
+                ? getSubrouterAlertTone(node.activeChildren)
+                : null
+              const alertColor =
+                collapsedAlert === 'warning'
+                  ? 'var(--desk-warning)'
+                  : collapsedAlert === 'danger'
+                    ? 'var(--desk-danger)'
+                    : collapsedAlert === 'info'
+                      ? 'var(--desk-info)'
+                      : undefined
+              const brief = formatRouterBriefLine(
+                {
+                  ...r,
+                  activeChildRouterCount: node.activeChildren.length,
+                },
+                lang === 'en' ? 'en' : 'zh'
+              )
+              const renderChildCard = (child: typeof r, archived: boolean) => {
+                const cSelected =
+                  child.id === nav.selectedRouterId && !nav.focusedArchivedGroupParentId
+                const cBrief = formatRouterBriefLine(child, lang === 'en' ? 'en' : 'zh')
+                return (
                   <div
-                    className="flex flex-wrap items-center gap-1.5 tabular-nums"
-                    style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+                    key={child.id}
+                    data-viewer-subrouter={child.id}
+                    ref={(el) => {
+                      if (cSelected) selectedRouterElRef.current = el
+                    }}
+                    onClick={() => {
+                      setNav((prev) => ({
+                        ...prev,
+                        zone: 'routers',
+                        selectedRouterId: child.id,
+                        focusedArchivedGroupParentId: null,
+                        activeItemKey: null,
+                        drawerItem: null,
+                      }))
+                    }}
+                    className={`rounded-md px-2.5 py-2 cursor-pointer flex flex-col gap-1 ${
+                      archived ? 'opacity-75 hover:opacity-100' : ''
+                    }`}
+                    style={{
+                      background: 'var(--desk-bg-card-solid)',
+                      border: `${cSelected ? '2px' : '1px'} solid ${cSelected ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
+                      opacity: archived ? undefined : child.effectiveEnabled === false ? 0.65 : 1,
+                    }}
                   >
-                    <span>{l('{count} 工作区', '{count} workspaces', { count: r.workspaceCount })}</span>
-                    <span>·</span>
-                    <span>{l('{count} 运行', '{count} running', { count: r.activeSessionCount })}</span>
-                    {r.runningProgressCount > 0 && (
-                      <span className="desk-chip" style={toneBadgeStyle('accent')}>
-                        CI {r.runningProgressCount}
-                      </span>
-                    )}
-                    {r.waitingApprovalCount > 0 && (
-                      <span className="desk-chip" style={toneBadgeStyle('warning')}>
-                        {l('审批 {count}', 'Approval {count}', { count: r.waitingApprovalCount })}
-                      </span>
-                    )}
-                    {r.errorTriggerCount > 0 && (
-                      <span className="desk-chip" style={toneBadgeStyle('danger')}>
-                        {l('异常 {count}', 'Error {count}', { count: r.errorTriggerCount })}
-                      </span>
-                    )}
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {archived ? (
+                          <Archive
+                            size={11}
+                            className="shrink-0"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          />
+                        ) : (
+                          <StatusDot
+                            status={
+                              child.hasError
+                                ? 'error'
+                                : child.waitingApprovalCount > 0
+                                  ? 'waiting-approval'
+                                  : child.activeSessionCount > 0 || child.runningProgressCount > 0
+                                    ? 'running'
+                                    : child.effectiveEnabled === false || !child.enabled
+                                      ? 'paused'
+                                      : 'success'
+                            }
+                          />
+                        )}
+                        <span
+                          className="font-medium truncate"
+                          style={{ fontSize: 'var(--desk-fs-sm)' }}
+                        >
+                          {child.name}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        {archived && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void handleRestoreSubrouter(child.id)
+                            }}
+                            className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
+                            title={l('恢复子路由', 'Restore subrouter')}
+                            aria-label={l('恢复 {name}', 'Restore {name}', { name: child.name })}
+                          >
+                            <ArchiveRestore size={11} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleOpenRouterSession(child.id)
+                          }}
+                          className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
+                          title={l('打开路由会话 (o)', 'Open router session (o)')}
+                          aria-label={l('打开 {name} 会话', 'Open {name} session', {
+                            name: child.name,
+                          })}
+                        >
+                          <MessageSquare size={11} />
+                        </button>
+                      </div>
+                    </div>
+                    <div
+                      className="truncate text-[length:var(--desk-fs-xs)]"
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                      title={cBrief.text}
+                    >
+                      {cBrief.text}
+                    </div>
                   </div>
+                )
+              }
+
+              return (
+                <div key={r.id} className="flex flex-col gap-1.5">
+                  <div
+                    data-viewer-router={r.id}
+                    ref={(el) => {
+                      if (r.id === nav.selectedRouterId) selectedRouterElRef.current = el
+                    }}
+                    onClick={() => {
+                      setNav((prev) => ({
+                        ...prev,
+                        zone: 'routers',
+                        selectedRouterId: r.id,
+                        focusedArchivedGroupParentId: null,
+                        activeItemKey: null,
+                        drawerItem: null,
+                      }))
+                    }}
+                    className="rounded-lg p-3 cursor-pointer flex flex-col gap-1.5"
+                    style={{
+                      background: 'var(--desk-bg-card-solid)',
+                      border: `${selected ? '2px' : '1px'} solid ${selected ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
+                      opacity: r.enabled ? 1 : 0.65,
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {hasChildren && (
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            aria-label={
+                              isExpanded
+                                ? l('收起 {name} 的子路由', 'Collapse subrouters of {name}', {
+                                    name: r.name,
+                                  })
+                                : l('展开 {name} 的子路由', 'Expand subrouters of {name}', {
+                                    name: r.name,
+                                  })
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setNav((prev) => {
+                                if ((prev.expandedRouterIds ?? []).includes(r.id)) {
+                                  const childIds = [
+                                    ...node.activeChildren.map((c) => c.id),
+                                    ...node.archivedChildren.map((c) => c.id),
+                                  ]
+                                  return collapseRouterNodeInNav(prev, r.id, childIds)
+                                }
+                                return {
+                                  ...prev,
+                                  expandedRouterIds: [...(prev.expandedRouterIds ?? []), r.id],
+                                }
+                              })
+                            }}
+                            className="p-0.5 rounded-xs shrink-0 cursor-pointer"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          >
+                            {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          </button>
+                        )}
+                        <StatusDot
+                          status={
+                            r.hasError
+                              ? 'error'
+                              : r.waitingApprovalCount > 0
+                                ? 'waiting-approval'
+                                : r.activeSessionCount > 0 || r.runningProgressCount > 0
+                                  ? 'running'
+                                  : r.enabled
+                                    ? 'success'
+                                    : 'paused'
+                          }
+                        />
+                        <span
+                          className="font-semibold truncate"
+                          style={{ fontSize: 'var(--desk-fs-sm)' }}
+                        >
+                          {r.name}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {node.activeChildren.length > 0 && (
+                          <span
+                            className="desk-chip tabular-nums inline-flex items-center gap-1"
+                            title={l('{count} 个活跃子路由', '{count} active subrouters', {
+                              count: node.activeChildren.length,
+                            })}
+                          >
+                            {alertColor && (
+                              <span
+                                data-subrouter-alert={collapsedAlert}
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ background: alertColor }}
+                              />
+                            )}
+                            <span>
+                              {l('{count} 子', '{count} sub', {
+                                count: node.activeChildren.length,
+                              })}
+                            </span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleOpenRouterSession(r.id)
+                          }}
+                          className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost shrink-0"
+                          title={l('打开路由会话 (o)', 'Open router session (o)')}
+                          aria-label={l('打开 {name} 会话', 'Open {name} session', { name: r.name })}
+                        >
+                          <MessageSquare size={12} />
+                        </button>
+                      </div>
+                    </div>
+                    <div
+                      className="truncate text-[length:var(--desk-fs-xs)]"
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                      title={brief.text}
+                    >
+                      {brief.text}
+                    </div>
+                    <div
+                      className="flex flex-wrap items-center gap-1.5 tabular-nums"
+                      style={{ fontSize: 'var(--desk-fs-xs)', color: 'var(--desk-text-secondary)' }}
+                    >
+                      <span>{l('{count} 工作区', '{count} workspaces', { count: r.workspaceCount })}</span>
+                      <span>·</span>
+                      <span>{l('{count} 运行', '{count} running', { count: r.activeSessionCount })}</span>
+                      {r.runningProgressCount > 0 && (
+                        <span className="desk-chip" style={toneBadgeStyle('info')}>
+                          CI {r.runningProgressCount}
+                        </span>
+                      )}
+                      {r.waitingApprovalCount > 0 && (
+                        <span className="desk-chip" style={toneBadgeStyle('warning')}>
+                          {l('审批 {count}', 'Approval {count}', { count: r.waitingApprovalCount })}
+                        </span>
+                      )}
+                      {r.errorTriggerCount > 0 && (
+                        <span className="desk-chip" style={toneBadgeStyle('danger')}>
+                          {l('异常 {count}', 'Error {count}', { count: r.errorTriggerCount })}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {isExpanded && hasChildren && (
+                    <div
+                      className="ml-3 pl-2 flex flex-col gap-1.5"
+                      style={{ borderLeft: '1px solid var(--desk-separator)' }}
+                    >
+                      {node.activeChildren.map((child) => renderChildCard(child, false))}
+                      {node.archivedChildren.length > 0 && (
+                        <div className="flex flex-col gap-1">
+                          <button
+                            type="button"
+                            data-viewer-archived-group={r.id}
+                            aria-expanded={isArchExpanded}
+                            onClick={() => {
+                              setNav((prev) => {
+                                const cur = prev.expandedArchivedParentIds ?? []
+                                if (cur.includes(r.id)) {
+                                  const childIds = node.archivedChildren.map((c) => c.id)
+                                  const childSel = Boolean(
+                                    prev.selectedRouterId && childIds.includes(prev.selectedRouterId)
+                                  )
+                                  return {
+                                    ...prev,
+                                    focusedArchivedGroupParentId: r.id,
+                                    expandedArchivedParentIds: cur.filter((id) => id !== r.id),
+                                    ...(childSel ? { selectedRouterId: r.id } : {}),
+                                  }
+                                }
+                                return {
+                                  ...prev,
+                                  focusedArchivedGroupParentId: r.id,
+                                  expandedArchivedParentIds: [...cur, r.id],
+                                }
+                              })
+                            }}
+                            className="rounded-md px-2 py-1 flex items-center gap-1 text-[length:var(--desk-fs-xs)] cursor-pointer text-left"
+                            style={{
+                              background: 'var(--desk-bg-control)',
+                              border: `1px solid ${isArchGroupFocused ? 'var(--desk-accent)' : 'var(--desk-border)'}`,
+                              color: 'var(--desk-text-secondary)',
+                            }}
+                          >
+                            {isArchExpanded ? (
+                              <ChevronDown size={11} className="shrink-0" />
+                            ) : (
+                              <ChevronRight size={11} className="shrink-0" />
+                            )}
+                            <Archive size={10} className="shrink-0" />
+                            <span className="truncate tabular-nums">
+                              {l('已归档子路由 ({count})', 'Archived subrouters ({count})', {
+                                count: node.archivedChildren.length,
+                              })}
+                            </span>
+                          </button>
+                          {isArchExpanded &&
+                            node.archivedChildren.map((child) => renderChildCard(child, true))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )
             })}
