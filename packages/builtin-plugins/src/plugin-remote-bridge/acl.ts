@@ -10,6 +10,7 @@ import {
 } from '@superagent/remote-protocol'
 import {
   PANE_REMOTE_BUDGET_BYTES,
+  RestoreSubrouterInputSchema,
   SafeHttpUrlSchema,
   SessionPaneOpenFileInputSchema,
   SessionPaneOpenInputSchema,
@@ -18,8 +19,10 @@ import {
   type GetRemainingQuotasOptions,
   type LlmProviderConfig,
   type RemotePermission,
+  type RestoreSubrouterOptions,
   type RouterExecuteCommandRequest,
   type RouterSkillListOptions,
+  type RouterStatusBriefTone,
   type SessionPaneOpenFileInput,
   type SessionPaneOpenInput,
 } from '@superagent/shared'
@@ -184,15 +187,21 @@ async function assertSessionKindPermission(
   mode: 'read' | 'write'
 ): Promise<'worker' | 'router'> {
   let sessionKind: 'worker' | 'router' | undefined
+  let routerId: string | undefined
   if (typeof rc.ctx.agent.getSessionMeta === 'function') {
-    sessionKind = (await rc.ctx.agent.getSessionMeta(sessionId))?.sessionKind
+    const meta = await rc.ctx.agent.getSessionMeta(sessionId)
+    sessionKind = meta?.sessionKind
+    routerId = meta?.routerId
   } else {
     const listed = await rc.ctx.agent.listSessions().catch(() => [])
     const hit = listed.find((s) => s.id === sessionId)
     if (hit) {
       sessionKind = hit.sessionKind
+      routerId = hit.routerId
     } else {
-      sessionKind = (await rc.ctx.agent.getSession(sessionId))?.sessionKind
+      const detail = await rc.ctx.agent.getSession(sessionId)
+      sessionKind = detail?.sessionKind
+      routerId = detail?.routerId
     }
   }
   const kind: 'worker' | 'router' = sessionKind === 'router' ? 'router' : 'worker'
@@ -200,6 +209,15 @@ async function assertSessionKindPermission(
     const required: RemotePermission = mode === 'read' ? 'router.read' : 'router.operate'
     if (!rc.permissions.has(required)) {
       throw new RemoteRpcError('PERMISSION_DENIED', `Permission required: ${required}`)
+    }
+    if (mode === 'write' && routerId) {
+      const owner = await rc.ctx.get('agentRouter')?.getRouter(routerId)
+      if (owner?.archived) {
+        throw new RemoteRpcError(
+          'SUBROUTER_ARCHIVED',
+          '归档子路由的历史会话为只读，禁止修改'
+        )
+      }
     }
   } else {
     const required: RemotePermission = mode === 'read' ? 'sessions.read' : 'sessions.write'
@@ -989,8 +1007,19 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
         throw new RemoteRpcError('PERMISSION_DENIED', 'Permission required: sessions.delete')
       }
       const detail = await rc.ctx.agent.getSession(sessionId)
-      if (detail?.sessionKind === 'router' && !rc.permissions.has('router.operate')) {
-        throw new RemoteRpcError('PERMISSION_DENIED', 'Permission required: router.operate')
+      if (detail?.sessionKind === 'router') {
+        if (!rc.permissions.has('router.operate')) {
+          throw new RemoteRpcError('PERMISSION_DENIED', 'Permission required: router.operate')
+        }
+        if (detail.routerId) {
+          const owner = await rc.ctx.get('agentRouter')?.getRouter(detail.routerId)
+          if (owner?.archived) {
+            throw new RemoteRpcError(
+              'SUBROUTER_ARCHIVED',
+              '归档子路由的历史会话为只读，无法删除'
+            )
+          }
+        }
       }
       return rc.ctx.agent.deleteSession(sessionId)
     },
@@ -1079,6 +1108,22 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
       return requireRouterService(rc.ctx).readSkill(asStr(obj, 'skillId'), optStr(obj, 'routerId'))
     },
   },
+  'router.listRouterSessions': {
+    permission: 'router.read',
+    handler: (rc, params) => {
+      const obj = asObj(params)
+      const routerId = asStr(obj, 'routerId')
+      const rawLimit = obj.limit
+      const limit =
+        typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0
+          ? Math.max(1, Math.min(200, Math.round(rawLimit)))
+          : undefined
+      return requireRouterService(rc.ctx).listRouterSessions(
+        routerId,
+        limit !== undefined ? { limit } : undefined
+      )
+    },
+  },
 
   // ---- router.operate ----
   'router.executeCommand': {
@@ -1106,8 +1151,83 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
       if (!detail || detail.sessionKind !== 'router') {
         throw new RemoteRpcError('NOT_FOUND', 'Target router session not found')
       }
+      if (detail.routerId) {
+        const ownerRouter = await rc.ctx.get('agentRouter')?.getRouter(detail.routerId)
+        if (ownerRouter?.archived) {
+          throw new RemoteRpcError(
+            'SUBROUTER_ARCHIVED',
+            '归档子路由的历史会话为只读，无法归档或恢复'
+          )
+        }
+      }
       const archived = obj.archived === undefined ? true : Boolean(obj.archived)
       return rc.ctx.agent.archiveSession(sessionId, archived)
+    },
+  },
+  'router.ensureSession': {
+    permission: 'router.operate',
+    handler: (rc, params) =>
+      requireRouterService(rc.ctx).ensureSession(asStr(asObj(params), 'routerId')),
+  },
+  'router.archiveSubrouter': {
+    permission: 'router.operate',
+    handler: (rc, params) => {
+      const obj = asObj(params)
+      return requireRouterService(rc.ctx).archiveSubrouter(
+        asStr(obj, 'routerId'),
+        obj.forceCancel !== undefined ? { forceCancel: Boolean(obj.forceCancel) } : undefined
+      )
+    },
+  },
+  'router.restoreSubrouter': {
+    permission: 'router.operate',
+    handler: (rc, params) => {
+      const parsed = RestoreSubrouterInputSchema.safeParse(asObj(params))
+      if (!parsed.success) {
+        throw new RemoteRpcError(
+          'INVALID_PARAMS',
+          parsed.error.issues.map((i) => i.message).join('; ') || 'Invalid restoreSubrouter params'
+        )
+      }
+      const { routerId, clampToParent, scope, toolPolicy, approvalPolicy, limits } = parsed.data
+      const opts: RestoreSubrouterOptions = {
+        ...(clampToParent !== undefined ? { clampToParent } : {}),
+        ...(scope !== undefined ? { scope } : {}),
+        ...(toolPolicy !== undefined ? { toolPolicy } : {}),
+        ...(approvalPolicy !== undefined ? { approvalPolicy } : {}),
+        ...(limits !== undefined ? { limits } : {}),
+      }
+      return requireRouterService(rc.ctx).restoreSubrouter(routerId, opts)
+    },
+  },
+  'router.setStatusBrief': {
+    permission: 'router.operate',
+    handler: async (rc, params) => {
+      const obj = asObj(params)
+      const routerId = asStr(obj, 'routerId')
+      const allowedTones = new Set<RouterStatusBriefTone>([
+        'neutral',
+        'info',
+        'success',
+        'warning',
+        'danger',
+      ])
+      if (obj.tone !== undefined && (typeof obj.tone !== 'string' || !allowedTones.has(obj.tone as RouterStatusBriefTone))) {
+        throw new RemoteRpcError('INVALID_PARAMS', 'Invalid status brief tone')
+      }
+      try {
+        return await requireRouterService(rc.ctx).setStatusBrief(routerId, {
+          ...(typeof obj.text === 'string' ? { text: obj.text } : {}),
+          ...(typeof obj.tone === 'string' ? { tone: obj.tone as RouterStatusBriefTone } : {}),
+          ...(obj.clear !== undefined ? { clear: Boolean(obj.clear) } : {}),
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('SUBROUTER_ARCHIVED')) {
+          throw new RemoteRpcError('SUBROUTER_ARCHIVED', msg)
+        }
+        throw err
+      }
     },
   },
   'router.restoreSession': {
@@ -1123,18 +1243,31 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
   },
   'router.probeTrigger': {
     permission: 'router.operate',
-    handler: (rc, params) => {
+    handler: async (rc, params) => {
       const obj = asObj(params)
-      return requireRouterService(rc.ctx).probeTrigger(
+      const res = await requireRouterService(rc.ctx).probeTrigger(
         asStr(obj, 'id'),
         obj.dryRun !== undefined ? { dryRun: Boolean(obj.dryRun) } : undefined
       )
+      if (!res.ok && res.error === 'SUBROUTER_ARCHIVED') {
+        throw new RemoteRpcError('SUBROUTER_ARCHIVED', res.summary)
+      }
+      return res
     },
   },
   'router.refreshTriggerProgress': {
     permission: 'router.operate',
-    handler: (rc, params) =>
-      requireRouterService(rc.ctx).refreshTriggerProgress(asStr(asObj(params), 'triggerId')),
+    handler: async (rc, params) => {
+      try {
+        return await requireRouterService(rc.ctx).refreshTriggerProgress(asStr(asObj(params), 'triggerId'))
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('SUBROUTER_ARCHIVED')) {
+          throw new RemoteRpcError('SUBROUTER_ARCHIVED', msg)
+        }
+        throw err
+      }
+    },
   },
   'router.runTriggerProgressAction': {
     permission: 'router.operate',

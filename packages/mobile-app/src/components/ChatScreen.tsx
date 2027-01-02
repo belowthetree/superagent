@@ -700,6 +700,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   }, [])
 
   const meta = timeline?.sessionMeta ?? null
+  const owningRouterEntry = useMemo(
+    () =>
+      meta?.sessionKind === 'router' && meta.routerId
+        ? snapshot?.routers.find((r) => r.summary.id === meta.routerId) ?? null
+        : null,
+    [meta?.sessionKind, meta?.routerId, snapshot?.routers]
+  )
+  const isArchivedSubrouter = Boolean(owningRouterEntry?.summary.archived)
+  const isComposerReadOnly = Boolean(isArchivedSubrouter || meta?.archived || meta?.tabArchived)
+  const [restoringSubrouter, setRestoringSubrouter] = useState(false)
   const isRunActive = Boolean(timeline?.activeRun && !timeline.activeRun.finishing)
   const snapshotQuestionSessionIds = useMemo(
     () => new Set((snapshot?.pendingQuestions ?? []).map((q) => q.sessionId)),
@@ -927,7 +937,42 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     [invoke, sessionId, lazyImages]
   )
 
+  const handleRestoreOwningSubrouter = async () => {
+    const rid = owningRouterEntry?.summary.id
+    if (!rid || restoringSubrouter) return
+    setRestoringSubrouter(true)
+    setError(null)
+    try {
+      const res = await invoke<{ ok: boolean; errorCode?: string; error?: string }>(
+        'router.restoreSubrouter',
+        { routerId: rid, clampToParent: true }
+      )
+      if (!res?.ok) {
+        if (res?.errorCode === 'SCOPE_REQUIRES_EXPLICIT_OVERRIDE') {
+          setError('父路由作用域已收紧，请在桌面端「设置 → 智能体」调整子路由作用域后恢复')
+        } else {
+          setError(res?.error || '恢复子路由失败')
+        }
+        return
+      }
+      await onRefreshDirectory?.().catch(() => undefined)
+      setNotice('已恢复子路由')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRestoringSubrouter(false)
+    }
+  }
+
   const handleSend = async () => {
+    if (isComposerReadOnly) {
+      setNotice(
+        isArchivedSubrouter
+          ? '该子路由已归档（只读），请先恢复后再发送'
+          : '当前会话已归档（只读），请先恢复后再发送'
+      )
+      return
+    }
     const text = input.trim()
     if (!text && pendingImages.length === 0) return
     setSending(true)
@@ -1534,12 +1579,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {discoveryModels.length > 0 && (
             <select
+              disabled={isComposerReadOnly}
               value={selectedModel}
               onChange={(e) => {
                 userEditedComposerRef.current.model = true
                 setSelectedModel(e.target.value)
               }}
-              className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto shrink-0"
+              className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto shrink-0 disabled:opacity-60"
             >
               {discoveryModels.map((m) => (
                 <option key={m.id} value={m.id}>
@@ -1556,12 +1602,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 <Shield size={12} style={{ color: 'var(--desk-text-secondary)' }} />
               )}
               <select
+                disabled={isComposerReadOnly}
                 value={selectedMode}
                 onChange={(e) => {
                   userEditedComposerRef.current.mode = true
                   setSelectedMode(e.target.value)
                 }}
-                className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto"
+                className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto disabled:opacity-60"
                 style={{
                   color: activeModeObj?.isDangerous ? 'var(--desk-danger)' : undefined,
                   borderColor: activeModeObj?.isDangerous ? 'var(--desk-danger)' : undefined,
@@ -1577,12 +1624,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           )}
           {reasoningOptions.length > 0 && (
             <select
+              disabled={isComposerReadOnly}
               value={selectedEffort}
               onChange={(e) => {
                 userEditedComposerRef.current.effort = true
                 setSelectedEffort(e.target.value)
               }}
-              className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto shrink-0"
+              className="m-field py-1 px-2 text-[length:var(--desk-fs-xs)] w-auto shrink-0 disabled:opacity-60"
             >
               <option value="">思考：默认</option>
               {reasoningOptions.map((o) => (
@@ -1594,6 +1642,24 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           )}
         </div>
 
+        {/* Archived subrouter read-only banner */}
+        {isArchivedSubrouter && owningRouterEntry && (
+          <div className="m-card p-2.5 flex items-center justify-between gap-2">
+            <span className="text-[length:var(--desk-fs-xs)] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+              子路由「{owningRouterEntry.summary.name}」已归档（只读预览）
+            </span>
+            <button
+              type="button"
+              disabled={restoringSubrouter}
+              onClick={() => void handleRestoreOwningSubrouter()}
+              className="m-btn m-btn-primary text-[length:var(--desk-fs-xs)] py-1 px-2 shrink-0"
+            >
+              <ArchiveRestore size={12} />
+              <span>{restoringSubrouter ? '恢复中…' : '恢复子路由'}</span>
+            </button>
+          </div>
+        )}
+
         {/* Input row */}
         <div className="flex items-end gap-2">
           <input
@@ -1602,6 +1668,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             accept="image/*"
             multiple
             className="hidden"
+            disabled={isComposerReadOnly}
             onChange={(e) => {
               void handleImagePick(e.target.files)
               e.target.value = ''
@@ -1609,14 +1676,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           />
           <button
             type="button"
+            disabled={isComposerReadOnly}
             onClick={() => fileInputRef.current?.click()}
-            className="m-btn p-2.5 shrink-0"
+            className="m-btn p-2.5 shrink-0 disabled:opacity-50"
             aria-label="选择图片"
           >
             <ImagePlus size={16} />
           </button>
           <textarea
             rows={1}
+            disabled={isComposerReadOnly}
             value={input}
             onChange={(e) => updateInput(e.target.value)}
             onFocus={() => {
@@ -1624,8 +1693,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
               }, 180)
             }}
-            placeholder="发送消息（/ 指令，@ 文件）…"
-            className="m-field flex-1 max-h-[120px] resize-none py-2"
+            placeholder={
+              isArchivedSubrouter
+                ? '该子路由已归档（只读）'
+                : '发送消息（/ 指令，@ 文件）…'
+            }
+            className="m-field flex-1 max-h-[120px] resize-none py-2 disabled:opacity-60"
           />
           {isRunActive && timeline?.activeRun && !input.trim() && pendingImages.length === 0 ? (
             <button
@@ -1639,9 +1712,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           ) : (
             <button
               type="button"
-              disabled={sending || (!input.trim() && pendingImages.length === 0)}
+              disabled={isComposerReadOnly || sending || (!input.trim() && pendingImages.length === 0)}
               onClick={() => void handleSend()}
-              className="m-btn m-btn-primary p-2.5 shrink-0"
+              className="m-btn m-btn-primary p-2.5 shrink-0 disabled:opacity-50"
               aria-label="发送"
             >
               {sending ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}

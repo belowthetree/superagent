@@ -35,6 +35,8 @@ export interface RouterDetailScreenProps {
   snapshot: RemoteDirectorySnapshot | null
   invoke: <T = unknown>(method: string, params?: unknown) => Promise<T>
   onBack: () => void
+  onSelectRouter?: (routerId: string) => void
+  onRefreshDirectory?: () => Promise<unknown> | void
   onOpenSession: (sessionId: string) => void
   onSendToRouter: (routerId: string, prompt: string) => Promise<void>
 }
@@ -44,18 +46,33 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
   snapshot,
   invoke,
   onBack,
+  onSelectRouter,
+  onRefreshDirectory,
   onOpenSession,
   onSendToRouter,
 }) => {
   const [tab, setTab] = useState<DetailTab>('sessions')
   const [detail, setDetail] = useState<RouterViewerDetail | null>(null)
   const [loading, setLoading] = useState(false)
+  const [restoring, setRestoring] = useState(false)
+  const [restoreMsg, setRestoreMsg] = useState<string | null>(null)
   const [lazyDetails, setLazyDetails] = useState<Record<string, TriggerDetailBlock[]>>({})
   const [loadingItemId, setLoadingItemId] = useState<string | null>(null)
   const [probeMsg, setProbeMsg] = useState<Record<string, string>>({})
   const [error, setError] = useState<string | null>(null)
 
   const entry = useMemo(() => findRouterEntry(snapshot, routerId), [snapshot, routerId])
+  const isArchived = Boolean(entry?.summary.archived ?? detail?.router.archived)
+  const parentId =
+    entry?.summary.parentRouterId ??
+    detail?.parentRouter?.id ??
+    detail?.router.parentRouterId
+  const parentName =
+    detail?.parentRouter?.name ??
+    entry?.summary.parentRouterName ??
+    (parentId ? findRouterEntry(snapshot, parentId)?.summary.name : undefined) ??
+    parentId
+  const statusBrief = detail?.router.statusBrief ?? entry?.summary.statusBrief
   const sessionsVm = useMemo(
     () => (entry && snapshot ? buildRouterSessionsViewModel(entry, snapshot.workspaces) : null),
     [entry, snapshot]
@@ -73,6 +90,37 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
       setLoading(false)
     }
   }, [invoke, routerId])
+
+  const handleRestoreSubrouter = async () => {
+    if (restoring) return
+    setRestoring(true)
+    setRestoreMsg(null)
+    setError(null)
+    try {
+      const res = await invoke<{
+        ok: boolean
+        errorCode?: string
+        error?: string
+      }>('router.restoreSubrouter', { routerId, clampToParent: true })
+      if (!res?.ok) {
+        if (res?.errorCode === 'SCOPE_REQUIRES_EXPLICIT_OVERRIDE') {
+          setError('父路由作用域已收紧，请在桌面端「设置 → 智能体」调整子路由作用域后恢复')
+        } else {
+          setError(res?.error || '恢复子路由失败')
+        }
+        return
+      }
+      setRestoreMsg('已恢复该子路由')
+      await Promise.all([
+        refreshDetail(),
+        Promise.resolve(onRefreshDirectory?.()).catch(() => undefined),
+      ])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRestoring(false)
+    }
+  }
 
   useEffect(() => {
     void refreshDetail()
@@ -166,11 +214,28 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
           <ArrowLeft size={20} />
         </button>
         <div className="flex-1 min-w-0">
-          <div className="font-semibold text-[length:var(--desk-fs-lg)] truncate">
-            {entry?.summary.name ?? detail?.router.name ?? routerId}
+          <div className="flex items-center gap-1.5 min-w-0">
+            <div className="font-semibold text-[length:var(--desk-fs-lg)] truncate">
+              {entry?.summary.name ?? detail?.router.name ?? routerId}
+            </div>
+            {isArchived && <span className="m-chip m-chip-warning shrink-0">已归档</span>}
           </div>
-          <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>
-            作用域：{entry?.summary.scopeMode ?? detail?.router.scope.mode ?? '—'}
+          <div className="flex items-center gap-1 text-[length:var(--desk-fs-xs)] truncate" style={{ color: 'var(--desk-text-secondary)' }}>
+            {parentId && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onSelectRouter?.(parentId)}
+                  className="underline shrink-0"
+                >
+                  {parentName}
+                </button>
+                <span>›</span>
+              </>
+            )}
+            <span className="truncate">
+              作用域：{entry?.summary.scopeMode ?? detail?.router.scope.mode ?? '—'}
+            </span>
           </div>
         </div>
         <button
@@ -215,6 +280,38 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
         {error && (
           <div className="m-card p-2.5 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-danger)', borderColor: 'var(--desk-danger)' }}>
             {error}
+          </div>
+        )}
+        {restoreMsg && (
+          <div className="m-card p-2.5 text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-success)' }}>
+            {restoreMsg}
+          </div>
+        )}
+        {isArchived && (
+          <div className="m-card p-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Archive size={15} className="shrink-0" style={{ color: 'var(--desk-text-secondary)' }} />
+              <span className="text-[length:var(--desk-fs-sm)] truncate">
+                该子路由已归档（只读查看）
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={restoring}
+              onClick={() => void handleRestoreSubrouter()}
+              className="m-btn m-btn-primary text-[length:var(--desk-fs-xs)] py-1.5 px-2.5 shrink-0"
+            >
+              <ArchiveRestore size={12} />
+              <span>{restoring ? '恢复中…' : '恢复子路由'}</span>
+            </button>
+          </div>
+        )}
+        {statusBrief?.text && (
+          <div
+            className="m-card px-3 py-2 text-[length:var(--desk-fs-sm)]"
+            style={{ color: 'var(--desk-text-secondary)' }}
+          >
+            {statusBrief.text}
           </div>
         )}
 
@@ -267,14 +364,16 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                       {formatRelativeTimestamp(s.updatedAt)} · {s.messageCount} 条消息
                     </div>
                   </button>
-                  <button
-                    type="button"
-                    className="m-btn p-1.5"
-                    aria-label="归档"
-                    onClick={() => void invoke('router.archiveSession', { sessionId: s.id, archived: true }).then(() => refreshDetail())}
-                  >
-                    <Archive size={13} />
-                  </button>
+                  {!isArchived && (
+                    <button
+                      type="button"
+                      className="m-btn p-1.5"
+                      aria-label="归档"
+                      onClick={() => void invoke('router.archiveSession', { sessionId: s.id, archived: true }).then(() => refreshDetail())}
+                    >
+                      <Archive size={13} />
+                    </button>
+                  )}
                 </div>
               ))}
               {sessionsVm.backgroundArchivedSessions.map((s) => (
@@ -289,14 +388,16 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                       {formatRelativeTimestamp(s.updatedAt)}
                     </div>
                   </button>
-                  <button
-                    type="button"
-                    className="m-btn p-1.5"
-                    aria-label="恢复"
-                    onClick={() => void invoke('router.restoreSession', { sessionId: s.id }).then(() => refreshDetail())}
-                  >
-                    <ArchiveRestore size={13} />
-                  </button>
+                  {!isArchived && (
+                    <button
+                      type="button"
+                      className="m-btn p-1.5"
+                      aria-label="恢复"
+                      onClick={() => void invoke('router.restoreSession', { sessionId: s.id }).then(() => refreshDetail())}
+                    >
+                      <ArchiveRestore size={13} />
+                    </button>
+                  )}
                 </div>
               ))}
               {sessionsVm.backgroundActiveSessions.length === 0 &&
@@ -400,7 +501,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                           {loaded ? '已加载详情' : '查看 Jobs / Steps'}
                         </button>
                       )}
-                      {item.status === 'failed' && (
+                      {!isArchived && item.status === 'failed' && (
                         <button
                           type="button"
                           className="m-btn m-btn-danger text-[length:var(--desk-fs-xs)] py-1 px-2"
@@ -429,17 +530,19 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                       <span className="font-semibold text-[length:var(--desk-fs-base)] truncate">{trg.config.name}</span>
                       <span className="m-chip text-[length:var(--desk-fs-xs)]">{trg.config.providerType}</span>
                     </div>
-                    <button
-                      type="button"
-                      className="m-btn p-1.5"
-                      onClick={() =>
-                        void invoke('router.refreshTriggerProgress', { triggerId: trg.config.id }).then(() =>
-                          refreshDetail()
-                        )
-                      }
-                    >
-                      <RefreshCw size={12} />
-                    </button>
+                    {!isArchived && (
+                      <button
+                        type="button"
+                        className="m-btn p-1.5"
+                        onClick={() =>
+                          void invoke('router.refreshTriggerProgress', { triggerId: trg.config.id }).then(() =>
+                            refreshDetail()
+                          )
+                        }
+                      >
+                        <RefreshCw size={12} />
+                      </button>
+                    )}
                   </div>
                   {snap?.headline && (
                     <div className="text-[length:var(--desk-fs-sm)]" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -488,6 +591,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   {hook.configurable && (
                     <input
                       type="checkbox"
+                      disabled={isArchived}
                       checked={hook.enabled}
                       onChange={() =>
                         void invoke('router.setHookEnabled', {
@@ -528,6 +632,7 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   </div>
                   <input
                     type="checkbox"
+                    disabled={isArchived}
                     checked={trg.config.enabled}
                     onChange={() =>
                       void invoke('router.toggleTrigger', {
@@ -549,22 +654,24 @@ export const RouterDetailScreen: React.FC<RouterDetailScreenProps> = ({
                   >
                     {trg.runtime.status}
                   </span>
-                  <button
-                    type="button"
-                    className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-2"
-                    onClick={() =>
-                      void invoke<{ ok: boolean; summary?: string; error?: string }>('router.probeTrigger', {
-                        id: trg.config.id,
-                      }).then((res) => {
-                        setProbeMsg((prev) => ({
-                          ...prev,
-                          [trg.config.id]: res.ok ? `探测正常：${res.summary ?? 'OK'}` : `失败：${res.error ?? 'Error'}`,
-                        }))
-                      })
-                    }
-                  >
-                    手动 Probe
-                  </button>
+                  {!isArchived && (
+                    <button
+                      type="button"
+                      className="m-btn text-[length:var(--desk-fs-xs)] py-1 px-2"
+                      onClick={() =>
+                        void invoke<{ ok: boolean; summary?: string; error?: string }>('router.probeTrigger', {
+                          id: trg.config.id,
+                        }).then((res) => {
+                          setProbeMsg((prev) => ({
+                            ...prev,
+                            [trg.config.id]: res.ok ? `探测正常：${res.summary ?? 'OK'}` : `失败：${res.error ?? 'Error'}`,
+                          }))
+                        })
+                      }
+                    >
+                      手动 Probe
+                    </button>
+                  )}
                 </div>
                 {probeMsg[trg.config.id] && (
                   <div className="text-[length:var(--desk-fs-xs)]" style={{ color: 'var(--desk-text-secondary)' }}>

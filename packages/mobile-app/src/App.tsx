@@ -311,6 +311,8 @@ export const App: React.FC = () => {
           snapshot={snap.directory}
           invoke={invoke}
           onBack={() => setActiveRouterId(null)}
+          onSelectRouter={(rid) => setActiveRouterId(rid)}
+          onRefreshDirectory={handleRefreshDirectory}
           onOpenSession={(sid) => setActiveChatSessionId(sid)}
           onSendToRouter={handleSendToRouter}
         />
