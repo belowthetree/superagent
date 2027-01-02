@@ -11,6 +11,7 @@ declare const sampleRate: number
 
 const TARGET_SAMPLE_RATE = 16_000
 const CHUNK_SAMPLES = 1_600 // 100ms @ 16kHz
+const LEVEL_WINDOW_SAMPLES = 320 // 20ms @ 16kHz：只用于波形动效的细粒度电平
 
 class SuperagentPcmCaptureProcessor extends AudioWorkletProcessor {
   private readonly ratio: number
@@ -20,6 +21,8 @@ class SuperagentPcmCaptureProcessor extends AudioWorkletProcessor {
   private prevSample = 0
   private hasPrev = false
   private stopped = false
+  private levelSumSq = 0
+  private levelCount = 0
 
   constructor() {
     super()
@@ -36,6 +39,14 @@ class SuperagentPcmCaptureProcessor extends AudioWorkletProcessor {
   private pushSample(sample: number): void {
     const clamped = Math.max(-1, Math.min(1, sample))
     this.buffer[this.bufferLen++] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff)
+    // 细粒度电平：每 20ms 单独上报一次 RMS，供波形按钮实时跟随人声（不携带 PCM，开销极小）
+    this.levelSumSq += clamped * clamped
+    this.levelCount += 1
+    if (this.levelCount >= LEVEL_WINDOW_SAMPLES) {
+      this.port.postMessage({ type: 'level', rms: Math.sqrt(this.levelSumSq / this.levelCount) })
+      this.levelSumSq = 0
+      this.levelCount = 0
+    }
     if (this.bufferLen >= CHUNK_SAMPLES) {
       this.flush()
     }

@@ -181,6 +181,9 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   const [chatBusy, setChatBusy] = useState(false)
   const [fileResults, setFileResults] = useState<OsFileInfo[]>([])
   const [resolvedIcons, setResolvedIcons] = useState<Record<string, string>>({})
+  // 「打开搜索框时自动开始录音」开关：乐观值 + 保存中标记（真实值以 voice.state.config 为准）
+  const [autoListenDraft, setAutoListenDraft] = useState<boolean | null>(null)
+  const [savingAutoListen, setSavingAutoListen] = useState(false)
   const dialogRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const chatInputRef = useRef<HTMLInputElement>(null)
@@ -206,6 +209,26 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
   })
   const voiceRef = useRef(voice)
   voiceRef.current = voice
+
+  // 宿主广播的新配置到达后丢弃乐观值，避免与真实值不一致
+  const persistedAutoListen = voice.state.config.autoListenOnLauncherOpen
+  useEffect(() => {
+    setAutoListenDraft(null)
+  }, [persistedAutoListen])
+  const autoListenOn = autoListenDraft ?? persistedAutoListen
+
+  const handleToggleAutoListen = () => {
+    if (!voiceRpc || savingAutoListen) return
+    const next = !autoListenOn
+    // 开关只对「下次打开」生效：本次已打开的搜索框不会因为打开开关而立刻开始录音
+    autoListenFiredRef.current = true
+    setAutoListenDraft(next)
+    setSavingAutoListen(true)
+    void voiceRpc
+      .invoke('voice.updateConfig', { autoListenOnLauncherOpen: next })
+      .catch(() => setAutoListenDraft(null))
+      .finally(() => setSavingAutoListen(false))
+  }
 
   const providers = useMemo(() => {
     const defaults = createDefaultSpotlightProviders(locale)
@@ -512,6 +535,43 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
     }
   }
 
+  // 语音按钮取代搜索框左侧的放大镜图标；语音不可用时回落到放大镜，避免前导空位
+  const voiceButton =
+    voiceRpc && voice.enabled ? (
+      <VoiceWaveButton
+        variant="launcher"
+        phase={voice.visualPhase}
+        levelRef={voice.levelRef}
+        elapsedSeconds={voice.elapsedSeconds}
+        errorMessage={voice.errorMessage}
+        onClick={() => {
+          const action = resolveVoiceButtonClickAction(voice.visualPhase, voice.errorCode)
+          if (action === 'voice-settings') {
+            onOpenVoiceSettings?.()
+            return
+          }
+          if (action === 'mic-privacy') {
+            if (onOpenMicPrivacy) {
+              onOpenMicPrivacy()
+            } else {
+              onOpenVoiceSettings?.()
+            }
+            return
+          }
+          autoListenFiredRef.current = true
+          voice.toggle('launcher-manual')
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          if (voice.isActive) {
+            voice.cancel({ silent: true })
+          } else if (onOpenVoiceSettings) {
+            onOpenVoiceSettings()
+          }
+        }}
+      />
+    ) : null
+
   return (
     <div
       className={`fixed inset-0 flex items-start justify-center pt-[calc(var(--desk-overlay-vh,100vh)_*_0.22)] px-4 ${motionClass(exiting, 'fade')}`}
@@ -632,7 +692,9 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                 borderBottom: trimmedQuery ? '1px solid var(--desk-separator)' : 'none',
               }}
             >
-              <Search size={20} style={{ color: 'var(--desk-text-secondary)' }} className="shrink-0" />
+              {voiceButton ?? (
+                <Search size={20} style={{ color: 'var(--desk-text-secondary)' }} className="shrink-0" />
+              )}
               <input
                 ref={inputRef}
                 autoFocus
@@ -674,40 +736,6 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                 className="flex-1 bg-transparent outline-none text-[17px] placeholder:text-[var(--desk-text-secondary)]"
                 style={{ color: 'var(--desk-text-primary)' }}
               />
-              {voiceRpc && voice.enabled && (
-                <VoiceWaveButton
-                  variant="launcher"
-                  phase={voice.visualPhase}
-                  levelRef={voice.levelRef}
-                  elapsedSeconds={voice.elapsedSeconds}
-                  errorMessage={voice.errorMessage}
-                  onClick={() => {
-                    const action = resolveVoiceButtonClickAction(voice.visualPhase, voice.errorCode)
-                    if (action === 'voice-settings') {
-                      onOpenVoiceSettings?.()
-                      return
-                    }
-                    if (action === 'mic-privacy') {
-                      if (onOpenMicPrivacy) {
-                        onOpenMicPrivacy()
-                      } else {
-                        onOpenVoiceSettings?.()
-                      }
-                      return
-                    }
-                    autoListenFiredRef.current = true
-                    voice.toggle('launcher-manual')
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    if (voice.isActive) {
-                      voice.cancel({ silent: true })
-                    } else if (onOpenVoiceSettings) {
-                      onOpenVoiceSettings()
-                    }
-                  }}
-                />
-              )}
               <button
                 onClick={enterAgentChat}
                 className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable shrink-0"
@@ -820,7 +848,31 @@ export const LauncherPlugin: React.FC<LauncherPluginProps> = ({
                 <kbd className="desk-kbd ml-1">Ctrl+↵</kbd> {l('与智体对话', 'Ask Agent')}
                 <kbd className="desk-kbd ml-1">Esc</kbd> {l('关闭', 'Close')}
               </span>
-              {layoutMode === 'tiling' && <span>{l('平铺模式', 'Tiling Mode')}</span>}
+              <span className="flex items-center gap-3">
+                {voiceRpc && voice.enabled && (
+                  <span className="flex items-center gap-1.5">
+                    <span>{l('打开时自动录音', 'Auto-record on open')}</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoListenOn}
+                      aria-label={l(
+                        '打开搜索框时自动开始录音',
+                        'Start recording automatically when the search box opens'
+                      )}
+                      title={l(
+                        '打开搜索框时自动开始录音（只对下次打开生效）',
+                        'Start recording automatically when the search box opens (applies to the next open)'
+                      )}
+                      disabled={savingAutoListen}
+                      data-on={autoListenOn ? 'true' : 'false'}
+                      onClick={handleToggleAutoListen}
+                      className="desk-switch"
+                    />
+                  </span>
+                )}
+                {layoutMode === 'tiling' && <span>{l('平铺模式', 'Tiling Mode')}</span>}
+              </span>
             </div>
           </>
         )}

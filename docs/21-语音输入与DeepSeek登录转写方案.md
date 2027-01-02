@@ -700,3 +700,9 @@ Phase 34 四个里程碑（M1–M4）已按本方案全部落地：
 - **定向回归**：8 个测试文件、**142/142 用例全部通过**（`phase34-voice-asr` 20、`phase34-deepseek-account` 13、`phase34-voice-ui-state` 16、`phase33-session-dynamic-panes` 29、`phase24-dock-topbar-codex` 10、`launchpad-navigation` 10、`phase10-agent-deck` 39、`flat-ui-guard` 5）。
 - **全量测试（`pnpm vitest run --maxWorkers=4`）**：**66 个测试文件、681/681 用例全部通过**（耗时 28.28s）。
 - **人工巡检说明**：本轮 CLI 环境未执行真机 Electron 桌面浅/深双主题目视巡检及物理麦克风录音/拔插测试，交付后请按 §8.2(4) 清单完成人工复核。
+
+### 9.3 后续优化：搜索框语音入口与声波动效
+
+- **波形按钮位置**：Spotlight 搜索框的波形按钮移到左侧前导位，取代放大镜图标（语音不可用时回落到放大镜）。
+- **录音动效跟随真实电平**：`pcm-capture.worklet.ts` 每 20ms 额外上报一次 `{ type: 'level', rms }`（不携带 PCM）；`audio-capture.ts` 用它驱动 `onLevel`，100ms chunk RMS 只喂 VAD（避免把细粒度电平冲成台阶），`MediaRecorder` 回退路径的采样间隔由 50ms 收紧到 40ms；`VoiceWaveButton.tsx` 录音态改为「中心柱 = 当前电平（快起慢落的包络），外侧各圈 = 稍早的电平」的由内向外扩散波形，静音时回落到 `WAVE_FLOOR`；`prefers-reduced-motion` 下仍为静态轮廓。纯函数 `toPerceivedVoiceLevel` / `computeVoiceWaveScales` 有单测。
+- **搜索框内开关**：底部提示行新增「打开时自动录音」开关，直接写 `voice.updateConfig.autoListenOnLauncherOpen`（与「设置 → 语音输入 → 触发行为与静音检测」里的开关是同一配置项），只对下次打开生效。

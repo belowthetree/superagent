@@ -284,6 +284,61 @@ describe('Phase 34 M3 · Dock 最左侧波形按钮、独立分隔线、6 态与
     expect(lpHtml).toContain('data-voice-wave-button="true"')
     expect(lpHtml).toContain('data-deck-hud-voice-separator="true"')
   })
+
+  it('drives recording bars from the live level with center-out history', async () => {
+    const btnModPath: string = '../packages/builtin-plugins/src/plugin-voice/VoiceWaveButton'
+    const { toPerceivedVoiceLevel, computeVoiceWaveScales, getVoiceWaveBarWeights } =
+      (await import(btnModPath)) as {
+        toPerceivedVoiceLevel: (rms: number) => number
+        computeVoiceWaveScales: (
+          ringLevels: readonly number[],
+          weights: readonly number[],
+          floor?: number
+        ) => number[]
+        getVoiceWaveBarWeights: (variant: string, phase: string) => readonly number[]
+      }
+
+    // 感知映射：静音 / 非法值为 0，随电平单调递增并封顶 1
+    expect(toPerceivedVoiceLevel(0)).toBe(0)
+    expect(toPerceivedVoiceLevel(-1)).toBe(0)
+    expect(toPerceivedVoiceLevel(Number.NaN)).toBe(0)
+    const quiet = toPerceivedVoiceLevel(0.01)
+    const normal = toPerceivedVoiceLevel(0.05)
+    const loud = toPerceivedVoiceLevel(0.15)
+    expect(quiet).toBeGreaterThan(0)
+    expect(normal).toBeGreaterThan(quiet)
+    expect(loud).toBeGreaterThan(normal)
+    expect(toPerceivedVoiceLevel(5)).toBe(1)
+
+    // 静音：所有柱子回落到同一个 floor（仍可见，表示正在监听）
+    const dockWeights = getVoiceWaveBarWeights('dock', 'recording')
+    const silent = computeVoiceWaveScales([0, 0, 0], dockWeights)
+    expect(silent).toHaveLength(dockWeights.length)
+    expect(Math.min(...silent)).toBeGreaterThan(0)
+    expect(new Set(silent.map((v) => v.toFixed(4))).size).toBe(1)
+
+    // 满幅（floor=0）：轮廓等于 weights
+    expect(computeVoiceWaveScales([1, 1, 1], dockWeights, 0)).toEqual([...dockWeights])
+
+    // 声波由中心向外扩散：中心柱最高，越往外越旧、越低
+    const centerOnly = computeVoiceWaveScales([1, 0.5, 0], dockWeights)
+    expect(centerOnly[2]).toBeCloseTo(1, 5)
+    expect(centerOnly[1]).toBeCloseTo(centerOnly[3], 5)
+    expect(centerOnly[0]).toBeCloseTo(centerOnly[4], 5)
+    expect(centerOnly[1]).toBeLessThan(centerOnly[2])
+    expect(centerOnly[0]).toBeLessThan(centerOnly[1])
+
+    // 12 根柱子的 launcher 录音态：环形电平由中心向外映射（轮廓本身不对称）
+    const launcherWeights = getVoiceWaveBarWeights('launcher', 'recording')
+    const floor = computeVoiceWaveScales([0], launcherWeights)[0]
+    const launcher = computeVoiceWaveScales([1, 0, 0, 0, 0, 0], launcherWeights)
+    expect(launcher).toHaveLength(12)
+    expect(launcher[5]).toBeGreaterThan(floor)
+    expect(launcher[6]).toBeGreaterThan(floor)
+    for (const i of [0, 1, 2, 3, 4, 7, 8, 9, 10, 11]) {
+      expect(launcher[i]).toBeCloseTo(floor, 5)
+    }
+  })
 })
 
 describe('Phase 34 M3 · WS_EX_NOACTIVATE 保活与 Dock 临时全局 Escape 热键', () => {

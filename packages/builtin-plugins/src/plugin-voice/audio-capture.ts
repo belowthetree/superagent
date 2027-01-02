@@ -358,10 +358,15 @@ export async function createAudioCaptureSession(
     return disposalPromise
   }
 
-  const pushRms = (rms: number): void => {
+  const emitLevel = (rms: number): void => {
+    if (stopped) return
+    options.onLevel?.(Math.min(1, Math.max(0, rms)))
+  }
+
+  const pushRms = (rms: number, emit = true): void => {
     if (stopped) return
     const normalized = Math.min(1, Math.max(0, rms))
-    options.onLevel?.(normalized)
+    if (emit) emitLevel(normalized)
     const decision = vad.pushFrame(normalized, Date.now())
     if (decision !== 'continue') {
       handleAuto(decision)
@@ -396,6 +401,11 @@ export async function createAudioCaptureSession(
           outputChannelCount: [1],
         })
         workletNode.port.onmessage = (event: MessageEvent<{ type?: string; pcm16?: Int16Array; rms?: number }>) => {
+          // 细粒度电平帧（20ms）：只驱动波形动效
+          if (event.data?.type === 'level') {
+            emitLevel(event.data.rms ?? 0)
+            return
+          }
           if (event.data?.type !== 'chunk' || !event.data.pcm16) return
           const chunk = event.data.pcm16
           if (collectedSamples < maxSamples) {
@@ -404,7 +414,8 @@ export async function createAudioCaptureSession(
             pcmChunks.push(sliced)
             collectedSamples += sliced.length
           }
-          pushRms(event.data.rms ?? 0)
+          // chunk RMS 是 100ms 均值：只喂 VAD，避免把细粒度电平冲成台阶
+          pushRms(event.data.rms ?? 0, false)
         }
         silentGain = audioCtx.createGain()
         silentGain.gain.value = 0
@@ -440,7 +451,7 @@ export async function createAudioCaptureSession(
           sumSq += timeDomain[i] * timeDomain[i]
         }
         pushRms(Math.sqrt(sumSq / timeDomain.length))
-      }, 50)
+      }, 40)
 
       mediaRecorder = new MediaRecorder(stream)
       mediaRecorder.ondataavailable = (ev: BlobEvent) => {

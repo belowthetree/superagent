@@ -23,6 +23,38 @@ export function getVoiceWaveBarWeights(
   return DOCK_BAR_WEIGHTS
 }
 
+/** 录音电平 → 感知强度：语音 RMS 通常落在 0.02–0.2，先放大再压缩，小声也能看出起伏、大声不至于长期顶满。 */
+const LEVEL_GAIN = 6
+const LEVEL_EXPONENT = 0.65
+/** 包络跟随：起音快（跟住音节）、回落慢（留出余韵）。 */
+const ATTACK_MS = 35
+const RELEASE_MS = 170
+/** 静音时的柱高占比：留一点高度表示「正在监听」。 */
+const WAVE_FLOOR = 0.18
+
+export function toPerceivedVoiceLevel(rms: number): number {
+  if (!Number.isFinite(rms) || rms <= 0) return 0
+  return Math.min(1, Math.pow(rms * LEVEL_GAIN, LEVEL_EXPONENT))
+}
+
+/**
+ * 由中心向外的环形电平（`ringLevels[0]` 为最新，越往后越旧）映射到每根柱子的 scaleY：
+ * 中心柱跟随当前电平，电平像声波一样逐圈向外扩散；`weights` 决定满幅时的轮廓。
+ */
+export function computeVoiceWaveScales(
+  ringLevels: readonly number[],
+  weights: readonly number[],
+  floor: number = WAVE_FLOOR
+): number[] {
+  const center = (weights.length - 1) / 2
+  const lastRing = Math.max(0, ringLevels.length - 1)
+  return weights.map((weight, idx) => {
+    const ring = Math.min(lastRing, Math.floor(Math.abs(idx - center)))
+    const level = Math.min(1, Math.max(0, ringLevels[ring] ?? 0))
+    return floor + (1 - floor) * level * weight
+  })
+}
+
 export interface VoiceWaveButtonProps {
   variant: 'dock' | 'launcher'
   phase: VoiceButtonVisualPhase
@@ -78,25 +110,43 @@ export const VoiceWaveButton: React.FC<VoiceWaveButtonProps> = ({
       })
       return
     }
+
+    // 录音态：柱子高度完全由麦克风电平驱动。
+    // - 中心柱 = 当前电平（快起慢落的包络），外侧各圈 = 稍早的电平，形成由内向外扩散的声波；
+    // - 静音时全部回落到 WAVE_FLOOR，说话时按 weights 轮廓顶起。
+    const ringCount = Math.ceil(visibleBars.length / 2)
+    const history: number[] = new Array(ringCount).fill(0)
+    const stepMs = variant === 'launcher' ? 70 : 90
+    let smooth = 0
+    let lastTs = 0
+    let lastPushTs = 0
     let rafId = 0
-    let smoothLevel = 0
+
     const tick = (ts: number) => {
-      const target = Math.min(1, Math.max(0, levelRef?.current ?? 0))
-      smoothLevel += (target - smoothLevel) * 0.35
-      const boost = Math.min(1, smoothLevel * 6.5)
+      const dt = lastTs === 0 ? 16 : Math.min(100, Math.max(0, ts - lastTs))
+      lastTs = ts
+      const target = toPerceivedVoiceLevel(levelRef?.current ?? 0)
+      const k = 1 - Math.exp(-dt / (target > smooth ? ATTACK_MS : RELEASE_MS))
+      smooth += (target - smooth) * k
+      if (ts - lastPushTs >= stepMs) {
+        lastPushTs = ts
+        history.unshift(smooth)
+        history.length = ringCount
+      } else {
+        history[0] = smooth
+      }
+      const scales = computeVoiceWaveScales(history, visibleBars)
       for (let i = 0; i < visibleBars.length; i += 1) {
         const el = barRefs.current[i]
         if (!el) continue
-        const wave = 0.5 + 0.5 * Math.sin(ts * 0.01 + i * 0.85)
-        const base = visibleBars[i] * 0.35
-        const scale = Math.max(0.22, Math.min(1, base + boost * (0.35 + 0.55 * wave * visibleBars[i])))
-        el.style.transform = `scaleY(${scale.toFixed(3)})`
+        el.style.transform = `scaleY(${scales[i].toFixed(3)})`
       }
       rafId = requestAnimationFrame(tick)
     }
+
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [isRecording, reducedMotion, levelRef, visibleBars])
+  }, [isRecording, reducedMotion, levelRef, visibleBars, variant])
 
   const defaultTitle = isUnconfigured
     ? l('未配置语音识别凭据，点击前往设置', 'Voice recognition is not configured. Click to open settings.')
@@ -200,7 +250,8 @@ export const VoiceWaveButton: React.FC<VoiceWaveButtonProps> = ({
                 height: `${barHeightPx}px`,
                 background: 'currentColor',
                 transformOrigin: 'center',
-                transform: `scaleY(${weight})`,
+                // 录音态首帧从静音高度起步（随后由 rAF 按电平驱动），其余状态用静态轮廓
+                transform: `scaleY(${isRecording ? WAVE_FLOOR : weight})`,
                 transitionProperty: 'transform, opacity',
                 transitionDuration: isRecording ? '0ms' : 'var(--desk-duration-base)',
                 transitionTimingFunction: 'var(--desk-ease-out)',
