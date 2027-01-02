@@ -30,6 +30,7 @@ import {
   parseMultiFileUnifiedDiff,
   resolveLowlightLanguageName,
   splitHastToLineTokens,
+  splitHighlightTokensForSearch,
   type AgentFileSuggestionEntry,
   type AgentFileSuggestionsResponse,
   type AgentPaneEvent,
@@ -57,6 +58,7 @@ export const MOBILE_GALLERY_MAX_CONCURRENCY = 2
 export const MOBILE_THUMBNAIL_MAX_EDGE_PX = 320
 export const MOBILE_PREVIEW_MAX_EDGE_PX = 1600
 const MOBILE_MAX_RENDERED_DIFF_LINES = 1500
+const MOBILE_MAX_HIGHLIGHTED_CODE_LINES = 4000
 const MOBILE_WINDOW_RADIUS = 300
 const MOBILE_WINDOW_EXPAND_STEP = 400
 
@@ -87,40 +89,30 @@ function renderMobileTokens(
   needle: string,
   keyPrefix: string
 ): React.ReactNode {
-  const renderPiece = (text: string, className: string | undefined, key: string): React.ReactNode => {
-    if (!needle || !text) {
-      return className ? <span key={key} className={className}>{text}</span> : text
-    }
-    const lower = text.toLowerCase()
-    let pos = 0
-    let idx = lower.indexOf(needle, pos)
-    if (idx < 0) {
-      return className ? <span key={key} className={className}>{text}</span> : text
-    }
-    const parts: React.ReactNode[] = []
-    let segIdx = 0
-    while (idx >= 0) {
-      if (idx > pos) parts.push(text.slice(pos, idx))
-      parts.push(
-        <mark
-          key={`${key}-m${segIdx}`}
-          className="rounded-xs px-0"
-          style={{ background: 'var(--desk-warning-soft)', color: 'inherit' }}
-        >
-          {text.slice(idx, idx + needle.length)}
-        </mark>
-      )
-      pos = idx + needle.length
-      segIdx += 1
-      idx = lower.indexOf(needle, pos)
-    }
-    if (pos < text.length) parts.push(text.slice(pos))
-    return className ? <span key={key} className={className}>{parts}</span> : <React.Fragment key={key}>{parts}</React.Fragment>
-  }
-  if (!tokens || tokens.length === 0) {
-    return fallback ? renderPiece(fallback, undefined, `${keyPrefix}-f`) : ' '
-  }
-  return tokens.map((tok, i) => renderPiece(tok.text, tok.className, `${keyPrefix}-t${i}`))
+  const slices = splitHighlightTokensForSearch(tokens, fallback, needle)
+  if (slices.length === 0) return ' '
+  return slices.map((slice, i) => {
+    const inner = slice.matched ? (
+      <mark
+        key={`${keyPrefix}-m${i}`}
+        className="rounded-xs px-0"
+        style={{ background: 'var(--desk-warning-soft)', color: 'inherit' }}
+      >
+        {slice.text}
+      </mark>
+    ) : (
+      slice.text
+    )
+    return slice.className ? (
+      <span key={`${keyPrefix}-t${i}`} className={slice.className}>
+        {inner}
+      </span>
+    ) : slice.matched ? (
+      inner
+    ) : (
+      <React.Fragment key={`${keyPrefix}-t${i}`}>{inner}</React.Fragment>
+    )
+  })
 }
 
 const MobileMarkdownPane: React.FC<{
@@ -142,15 +134,21 @@ const MobileMarkdownPane: React.FC<{
   const [windowRange, setWindowRange] = useState<{ start: number; end: number }>(() =>
     computeMobileWindow(lines.length, hlStart)
   )
+  const [expandAllSource, setExpandAllSource] = useState(false)
   const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(hlStart ?? null)
   const sourceScrollRef = useRef<HTMLDivElement>(null)
   const previewScrollRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    setExpandAllSource(false)
     if (hlStart) {
       setViewMode('source')
       setWindowRange(computeMobileWindow(lines.length, hlStart))
       setPendingScrollLine(hlStart)
+    } else {
+      setViewMode('preview')
+      setWindowRange(computeMobileWindow(lines.length, undefined))
+      setPendingScrollLine(null)
     }
   }, [pane.id, pane.revision, hlStart, lines.length])
 
@@ -172,16 +170,19 @@ const MobileMarkdownPane: React.FC<{
   }, [isUntrusted, onOpenFile, filePath])
 
   const clampedWindow = useMemo(() => {
-    if (lines.length <= MOBILE_MAX_RENDERED_DIFF_LINES) return { start: 0, end: lines.length }
+    if (expandAllSource || lines.length <= MOBILE_MAX_RENDERED_DIFF_LINES) {
+      return { start: 0, end: lines.length }
+    }
     const start = Math.max(0, Math.min(windowRange.start, Math.max(0, lines.length - 1)))
     const end = Math.max(start + 1, Math.min(lines.length, windowRange.end))
     return { start, end }
-  }, [lines.length, windowRange])
+  }, [expandAllSource, lines.length, windowRange])
 
   const sourceTokens = useMemo<HighlightLineToken[][] | null>(() => {
     if (viewMode !== 'source') return null
+    const slice = lines.slice(clampedWindow.start, clampedWindow.end)
+    if (slice.length > MOBILE_MAX_HIGHLIGHTED_CODE_LINES) return null
     try {
-      const slice = lines.slice(clampedWindow.start, clampedWindow.end)
       const tree = lowlight.highlight('markdown', slice.join('\n')) as HighlightHastNode
       return splitHastToLineTokens(tree)
     } catch {
@@ -274,6 +275,26 @@ const MobileMarkdownPane: React.FC<{
           className="mobile-md flex-1 min-h-0 overflow-auto font-mono py-2"
           style={{ background: 'var(--desk-code-bg)', fontSize: 'var(--desk-fs-code)' }}
         >
+          {clampedWindow.start > 0 && (
+            <div
+              data-md-window-top="true"
+              className="px-3 py-1.5 mb-1 flex items-center gap-2 text-[length:var(--desk-fs-xs)]"
+              style={{ background: 'var(--desk-bg-sunken)', borderBottom: '1px solid var(--desk-separator)' }}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setWindowRange((w) => ({
+                    ...w,
+                    start: Math.max(0, w.start - MOBILE_WINDOW_EXPAND_STEP),
+                  }))
+                }
+                className="m-btn h-7 text-[length:var(--desk-fs-xs)] tabular-nums"
+              >
+                显示前 {Math.min(MOBILE_WINDOW_EXPAND_STEP, clampedWindow.start)} 行
+              </button>
+            </div>
+          )}
           {lines.slice(clampedWindow.start, clampedWindow.end).map((line, offset) => {
             const lineNo = clampedWindow.start + offset + 1
             const hi =
@@ -301,6 +322,33 @@ const MobileMarkdownPane: React.FC<{
               </div>
             )
           })}
+          {clampedWindow.end < lines.length && (
+            <div
+              data-md-window-bottom="true"
+              className="px-3 py-1.5 mt-1 flex items-center gap-2 text-[length:var(--desk-fs-xs)]"
+              style={{ background: 'var(--desk-bg-sunken)', borderTop: '1px solid var(--desk-separator)' }}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setWindowRange((w) => ({
+                    ...w,
+                    end: Math.min(lines.length, w.end + MOBILE_WINDOW_EXPAND_STEP),
+                  }))
+                }
+                className="m-btn h-7 text-[length:var(--desk-fs-xs)] tabular-nums"
+              >
+                显示后 {Math.min(MOBILE_WINDOW_EXPAND_STEP, lines.length - clampedWindow.end)} 行
+              </button>
+              <button
+                type="button"
+                onClick={() => setExpandAllSource(true)}
+                className="m-btn h-7 text-[length:var(--desk-fs-xs)] tabular-nums"
+              >
+                展开全部 ({lines.length})
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <div ref={previewScrollRef} className="flex-1 min-h-0 overflow-auto p-3 flex flex-col gap-3">
@@ -330,28 +378,6 @@ const MobileMarkdownPane: React.FC<{
     </div>
   )
 })
-
-const MOBILE_LANG_ALIASES: Record<string, string> = {
-  tsx: 'typescript',
-  mts: 'typescript',
-  cts: 'typescript',
-  jsx: 'javascript',
-  mjs: 'javascript',
-  cjs: 'javascript',
-  jsonc: 'json',
-  json5: 'json',
-  html: 'xml',
-  htm: 'xml',
-  mdx: 'markdown',
-  yml: 'yaml',
-  sh: 'bash',
-  shell: 'bash',
-  zsh: 'bash',
-  py: 'python',
-  rs: 'rust',
-  kt: 'kotlin',
-  cs: 'csharp',
-}
 
 const CONTROLLED_BITMAP_DATA_RE = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i
 
@@ -477,13 +503,6 @@ export function createConcurrencyLimiter(maxConcurrency: number): <T>(task: () =
       if (active < limit) run()
       else queue.push(run)
     })
-}
-
-function resolveLang(rawLang?: string, filePath?: string): string | null {
-  const candidate = (rawLang || inferCodeLanguageFromPath(filePath) || '').toLowerCase().trim()
-  if (!candidate) return null
-  const normalized = MOBILE_LANG_ALIASES[candidate] ?? candidate
-  return lowlight.registered(normalized) ? normalized : null
 }
 
 interface HastLike {
@@ -1032,7 +1051,7 @@ const MobileDiffCodePane: React.FC<{
   const codeWindowTokens = useMemo<HighlightLineToken[][] | null>(() => {
     if (!codePayload || !lang) return null
     const slice = codeLines.slice(effectiveCodeWindow.start, effectiveCodeWindow.end)
-    if (slice.length > MOBILE_MAX_RENDERED_DIFF_LINES) return null
+    if (slice.length > MOBILE_MAX_HIGHLIGHTED_CODE_LINES) return null
     try {
       const tree = lowlight.highlight(lang, slice.join('\n')) as HighlightHastNode
       return splitHastToLineTokens(tree)

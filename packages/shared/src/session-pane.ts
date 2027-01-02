@@ -898,6 +898,18 @@ function extractLineRangeSuffix(raw: string): { path: string; startLine?: number
       }
     }
   }
+  const colonColMatch = /^(.*):(\d+):(\d+)(?:-(\d+)(?::\d+)?)?$/.exec(raw)
+  if (colonColMatch && colonColMatch[1] && !/^[a-zA-Z]$/.test(colonColMatch[1])) {
+    const startLine = Number.parseInt(colonColMatch[2], 10)
+    const endRaw = colonColMatch[4] ? Number.parseInt(colonColMatch[4], 10) : undefined
+    if (Number.isFinite(startLine) && startLine > 0) {
+      return {
+        path: colonColMatch[1],
+        startLine,
+        ...(endRaw && endRaw >= startLine ? { endLine: endRaw } : {}),
+      }
+    }
+  }
   const colonMatch = /^(.*):(\d+)(?:-(\d+))?$/.exec(raw)
   if (colonMatch && colonMatch[1] && !/^[a-zA-Z]$/.test(colonMatch[1])) {
     const startLine = Number.parseInt(colonMatch[2], 10)
@@ -956,8 +968,12 @@ export function parseChatFileLinkTarget(rawUrl: string): ChatFileLinkTarget | nu
     }
   }
 
-  // Reject any other explicit URI scheme (keep Windows drive letters like E:\...)
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+  // Reject any other explicit URI scheme (keep Windows drive letters like E:\... and file:line[:col] refs)
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) &&
+    !/^[a-zA-Z]:[\\/]/.test(trimmed) &&
+    !/^[^:/\\]+:\d+(?::\d+(?:-\d+(?::\d+)?)?|-\d+)?$/.test(trimmed)
+  ) {
     return null
   }
 
@@ -1033,10 +1049,11 @@ const TEXT_FILE_REF_BODY_CHAR_RE = /^[^\s<>'"`()[\]{}，。、；：！？（）
 const TEXT_FILE_REF_PREFIX_RE = /(?:[a-zA-Z]:[\\/]|\.{1,2}[\\/]|\/|[a-zA-Z0-9._-]+[\\/])/y
 const TEXT_FILE_REF_PREV_REJECT_RE = /[a-zA-Z0-9_.@:/\\]/
 const TEXT_FILE_REF_NEXT_REJECT_RE = /[a-zA-Z0-9_./\\-]/
-const TEXT_FILE_REF_EXT_END_RE = /\.([a-zA-Z0-9]+)(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)?/gi
+const TEXT_FILE_REF_EXT_END_RE =
+  /\.([a-zA-Z0-9]+)(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+(?:-\d+(?::\d+)?)?|-\d+)?)?/gi
 const TEXT_FILE_REF_DOMAIN_RE = /^(?:www\.|.*\.(?:com|org|net|io|dev|cn|gov|edu|app|ai|gg|me|co))$/i
 const TEXT_FILE_REF_ROOT_NAME_RE =
-  /(?:README\.md|CHANGELOG\.md|package\.json|tsconfig\.json|Cargo\.toml|Dockerfile|Makefile)(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)?/iy
+  /(?:README\.md|CHANGELOG\.md|package\.json|tsconfig\.json|Cargo\.toml|Dockerfile|Makefile)(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+(?:-\d+(?::\d+)?)?|-\d+)?)?/iy
 const TEXT_FILE_REF_ROOT_PREV_REJECT_RE = /[a-zA-Z0-9_.@:/\\-]/
 
 function isAsciiPathStartAllowed(text: string, idx: number): boolean {
@@ -1219,6 +1236,65 @@ export interface MarkdownOutlineHeading {
   line: number
 }
 
+function stripRealHtmlCommentsOutsideCodeSpans(line: string): {
+  sanitized: string
+  openedUnclosedComment: boolean
+} {
+  let out = ''
+  let i = 0
+  const unclosedTickLens = new Set<number>()
+  while (i < line.length) {
+    const ch = line[i]
+    if (ch === '\\' && i + 1 < line.length) {
+      out += line.slice(i, i + 2)
+      i += 2
+      continue
+    }
+    if (ch === '`') {
+      let tickEnd = i
+      while (tickEnd < line.length && line[tickEnd] === '`') tickEnd += 1
+      const tickLen = tickEnd - i
+      if (!unclosedTickLens.has(tickLen)) {
+        let j = tickEnd
+        let closeStart = -1
+        while (j < line.length) {
+          if (line[j] === '`') {
+            let runEnd = j
+            while (runEnd < line.length && line[runEnd] === '`') runEnd += 1
+            if (runEnd - j === tickLen) {
+              closeStart = j
+              break
+            }
+            j = runEnd
+          } else {
+            j += 1
+          }
+        }
+        if (closeStart >= 0) {
+          out += line.slice(i, closeStart + tickLen)
+          i = closeStart + tickLen
+          continue
+        }
+        unclosedTickLens.add(tickLen)
+      }
+      out += line.slice(i, tickEnd)
+      i = tickEnd
+      continue
+    }
+    if (line.startsWith('<!--', i)) {
+      const closeIdx = line.indexOf('-->', i + 4)
+      if (closeIdx < 0) {
+        return { sanitized: out, openedUnclosedComment: true }
+      }
+      i = closeIdx + 3
+      continue
+    }
+    out += ch
+    i += 1
+  }
+  return { sanitized: out, openedUnclosedComment: false }
+}
+
 export function extractMarkdownOutline(markdown: string): MarkdownOutlineHeading[] {
   if (!markdown) return []
   const normalized = markdown.replace(/\r\n?/g, '\n')
@@ -1228,21 +1304,91 @@ export function extractMarkdownOutline(markdown: string): MarkdownOutlineHeading
   const headings: MarkdownOutlineHeading[] = []
   let fenceChar: '`' | '~' | null = null
   let fenceLen = 0
+  let inHtmlComment = false
+  let prevSetextCandidate: { prefix: string; text: string; line: number } | null = null
+
+  const splitBlockquotePrefix = (line: string): { prefix: string; body: string } => {
+    const m = /^((?:[ \t]{0,3}>[ \t]?)*)(.*)$/.exec(line)
+    return { prefix: m?.[1] ?? '', body: m?.[2] ?? line }
+  }
+  const normalizeBqLevel = (prefix: string): string => prefix.replace(/[^>]/g, '')
+  const isSetextCandidateBody = (body: string): boolean => {
+    const trimmed = body.trim()
+    if (!trimmed) return false
+    if (/^#{1,6}(?:[ \t]|$)/.test(trimmed)) return false
+    if (/^(?:[-*+][ \t]|\d+[.)][ \t])/.test(trimmed)) return false
+    if (/^\|/.test(trimmed)) return false
+    if (/^(?:`{3,}|~{3,})/.test(trimmed)) return false
+    if (/^(?:[-*_][ \t]*){3,}$/.test(trimmed)) return false
+    if (/^<!--/.test(trimmed)) return false
+    return true
+  }
 
   for (let i = startIdx; i < lines.length; i += 1) {
-    const line = lines[i]
+    const rawLine = lines[i]
+    const { prefix, body } = splitBlockquotePrefix(rawLine)
+    const bqLevel = normalizeBqLevel(prefix)
+
     if (fenceChar !== null) {
       const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`)
-      if (closeRe.test(line)) fenceChar = null
+      if (closeRe.test(body)) fenceChar = null
+      prevSetextCandidate = null
       continue
     }
-    const openMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+
+    let workingBody = body
+    let closedCommentOnLine = false
+    if (inHtmlComment) {
+      const endIdx = body.indexOf('-->')
+      if (endIdx < 0) {
+        prevSetextCandidate = null
+        continue
+      }
+      inHtmlComment = false
+      prevSetextCandidate = null
+      closedCommentOnLine = true
+      workingBody = body.slice(endIdx + 3).trimStart()
+      if (!workingBody) continue
+    }
+
+    const openMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(workingBody)
     if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
       fenceChar = openMatch[1][0] as '`' | '~'
       fenceLen = openMatch[1].length
+      prevSetextCandidate = null
       continue
     }
-    const hMatch = /^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(line)
+
+    const { sanitized: sanitizedBody, openedUnclosedComment } =
+      stripRealHtmlCommentsOutsideCodeSpans(workingBody)
+    if (openedUnclosedComment) {
+      inHtmlComment = true
+    }
+    if (!sanitizedBody.trim()) {
+      prevSetextCandidate = null
+      continue
+    }
+
+    const setextMatch = /^[ \t]{0,3}(=+|-+)[ \t]*$/.exec(sanitizedBody)
+    if (
+      setextMatch &&
+      prevSetextCandidate &&
+      prevSetextCandidate.prefix === bqLevel &&
+      prevSetextCandidate.line === i
+    ) {
+      const level = setextMatch[1][0] === '=' ? 1 : 2
+      const cleaned = stripInlineMarkdownFormatting(prevSetextCandidate.text)
+      headings.push({
+        index: headings.length,
+        level: level as 1 | 2,
+        text: cleaned || prevSetextCandidate.text,
+        line: prevSetextCandidate.line,
+      })
+      prevSetextCandidate = null
+      continue
+    }
+
+    const hMatch = /^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(sanitizedBody)
     if (hMatch) {
       const cleaned = stripInlineMarkdownFormatting(hMatch[2].trim())
       headings.push({
@@ -1251,6 +1397,14 @@ export function extractMarkdownOutline(markdown: string): MarkdownOutlineHeading
         text: cleaned || hMatch[2].trim(),
         line: i + 1,
       })
+      prevSetextCandidate = null
+      continue
+    }
+
+    if (!openedUnclosedComment && !closedCommentOnLine && isSetextCandidateBody(sanitizedBody)) {
+      prevSetextCandidate = { prefix: bqLevel, text: sanitizedBody.trim(), line: i + 1 }
+    } else {
+      prevSetextCandidate = null
     }
   }
   return headings
@@ -1263,8 +1417,20 @@ export function resolveRelativeWorkspacePath(baseFilePath: string, targetPath: s
   if (normTarget.startsWith('/') || /^[a-zA-Z]:\//.test(normTarget)) {
     return normTarget
   }
-  const lastSlash = normBase.lastIndexOf('/')
-  const baseDir = lastSlash >= 0 ? normBase.slice(0, lastSlash) : ''
+
+  let rootPrefix = ''
+  let baseRest = normBase
+  const driveMatch = /^([a-zA-Z]:)\/(.*)$/.exec(normBase)
+  if (driveMatch) {
+    rootPrefix = `${driveMatch[1]}/`
+    baseRest = driveMatch[2]
+  } else if (normBase.startsWith('/')) {
+    rootPrefix = '/'
+    baseRest = normBase.slice(1)
+  }
+
+  const lastSlash = baseRest.lastIndexOf('/')
+  const baseDir = lastSlash >= 0 ? baseRest.slice(0, lastSlash) : ''
   const combined = baseDir ? `${baseDir}/${normTarget}` : normTarget
   const parts = combined.split('/')
   const resolved: string[] = []
@@ -1273,12 +1439,12 @@ export function resolveRelativeWorkspacePath(baseFilePath: string, targetPath: s
     if (seg === '..') {
       if (resolved.length > 0 && resolved[resolved.length - 1] !== '..') {
         resolved.pop()
-      } else {
+      } else if (!rootPrefix) {
         resolved.push('..')
       }
       continue
     }
     resolved.push(seg)
   }
-  return resolved.join('/')
+  return `${rootPrefix}${resolved.join('/')}`
 }

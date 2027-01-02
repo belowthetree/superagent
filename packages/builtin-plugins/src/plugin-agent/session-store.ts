@@ -1582,11 +1582,15 @@ export class AgentSessionStore {
   async appendMessage(
     sessionId: string,
     msg: Omit<AgentSessionMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: number },
-    opts?: { markUnreadIfActive?: boolean }
+    opts?: {
+      markUnreadIfActive?: boolean | (() => boolean)
+      onWritten?: (info: { unreadChanged: boolean; unread: boolean; groupId?: string }) => void
+    }
   ): Promise<AgentSessionMessage> {
     return this.enqueue(async () => {
       const raw = await this.loadSessionRaw(sessionId)
       if (!raw) throw new Error(`Session not found: ${sessionId}`)
+      const prevUnread = Boolean(raw.unread)
       const entry: AgentSessionMessage = {
         ...msg,
         id: msg.id ?? `msg-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
@@ -1597,7 +1601,11 @@ export class AgentSessionStore {
         messages: [...raw.messages, entry],
         updatedAt: Date.now(),
       }
-      if (opts?.markUnreadIfActive && !detail.archived && !detail.tabArchived) {
+      const wantUnread =
+        typeof opts?.markUnreadIfActive === 'function'
+          ? Boolean(opts.markUnreadIfActive())
+          : Boolean(opts?.markUnreadIfActive)
+      if (wantUnread && !detail.archived && !detail.tabArchived) {
         detail.unread = true
       }
       if (
@@ -1624,6 +1632,11 @@ export class AgentSessionStore {
               }
             }
             await this.batchWriteDetailsUnlocked(allMembers, index)
+            opts?.onWritten?.({
+              unreadChanged: !prevUnread && Boolean(detail.unread),
+              unread: Boolean(detail.unread),
+              ...(detail.groupId ? { groupId: detail.groupId } : {}),
+            })
             return entry
           }
         } else if (isDefaultSessionTitle(detail.title)) {
@@ -1631,6 +1644,11 @@ export class AgentSessionStore {
         }
       }
       await this.writeSessionUnlocked(detail)
+      opts?.onWritten?.({
+        unreadChanged: !prevUnread && Boolean(detail.unread),
+        unread: Boolean(detail.unread),
+        ...(detail.groupId ? { groupId: detail.groupId } : {}),
+      })
       return entry
     })
   }

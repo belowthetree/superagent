@@ -11,6 +11,7 @@ import {
 import {
   PANE_REMOTE_BUDGET_BYTES,
   SafeHttpUrlSchema,
+  SessionPaneOpenFileInputSchema,
   SessionPaneOpenInputSchema,
   type AgentApprovalDecision,
   type AgentQuestionResponse,
@@ -467,21 +468,16 @@ const REMOTE_RPC_ALLOWLIST: Record<string, RpcRule> = {
     handler: async (rc, params) => {
       const obj = asObj(params)
       const sessionId = asStr(obj, 'sessionId')
-      const filePath = asStr(obj, 'filePath')
-      await assertSessionKindPermission(rc, sessionId, 'write')
-      const input: SessionPaneOpenFileInput = {
-        filePath,
-        ...(optStr(obj, 'baseFilePath') ? { baseFilePath: optStr(obj, 'baseFilePath') } : {}),
-        ...(typeof obj.startLine === 'number' && Number.isInteger(obj.startLine) && obj.startLine >= 1
-          ? { startLine: obj.startLine }
-          : {}),
-        ...(typeof obj.endLine === 'number' && Number.isInteger(obj.endLine) && obj.endLine >= 1
-          ? { endLine: obj.endLine }
-          : {}),
-        ...(optStr(obj, 'title') ? { title: optStr(obj, 'title') } : {}),
-        ...(optStr(obj, 'paneId') ? { paneId: optStr(obj, 'paneId') } : {}),
+      const inputRaw = obj.input && typeof obj.input === 'object' ? obj.input : obj
+      const parsed = SessionPaneOpenFileInputSchema.safeParse(inputRaw)
+      if (!parsed.success) {
+        throw new RemoteRpcError(
+          'INVALID_PARAMS',
+          parsed.error.issues[0]?.message ?? 'Invalid openSessionFilePane params'
+        )
       }
-      return rc.ctx.agent.openSessionFilePane(sessionId, input)
+      await assertSessionKindPermission(rc, sessionId, 'write')
+      return rc.ctx.agent.openSessionFilePane(sessionId, parsed.data as SessionPaneOpenFileInput)
     },
   },
   'agent.listSessionPanes': {

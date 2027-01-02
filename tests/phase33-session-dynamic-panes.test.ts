@@ -41,7 +41,9 @@ import {
   DEFAULT_SEARCH_ROUTER_TOOL_POLICY,
   MAX_OPEN_PANES_PER_SESSION,
   MAX_OPEN_PANES_UNTRUSTED,
+  MAX_PANE_IMAGE_SNAPSHOT_THRESHOLD_BYTES,
   MAX_PANE_MERMAID_CHARS,
+  MAX_PANE_TEXT_BYTES,
   MAX_RECENTLY_CLOSED_PANES,
   PANE_EVENT_COALESCE_MS,
   PANE_REMOTE_ASSET_MAX_DATA_URL_BYTES,
@@ -63,6 +65,7 @@ import {
   resolvePaneLayoutMode,
   resolveRelativeWorkspacePath,
   splitHastToLineTokens,
+  splitHighlightTokensForSearch,
   splitTextWithFileRefs,
   stripExternalHttpImagesFromMarkdown,
   stripInlineMarkdownFormatting,
@@ -3577,5 +3580,285 @@ describe('Phase 33.4–33.5: 远程网桥 ACL、降采样 DI、事件路由与�
     expect(bigCodeHtml).toContain('data-code-line="1200"')
     expect(bigCodeHtml).toContain('hljs-keyword')
     expect(bigCodeHtml).not.toContain('data-code-line="1"')
+  })
+
+  it('审查修复回归（P1-1..4 / P2-1..4 / P3-1..2）：有界读取、污点读写分离、:line:col、跨 Token 搜索、大纲对齐与 ACL 对称性', async () => {
+    // 1) P1-3: :line:col 识别（裸文本 / 行内代码 / 显式链接）
+    expect(parseChatFileLinkTarget('packages/shared/src/agent.ts:42:15')).toEqual({
+      filePath: 'packages/shared/src/agent.ts',
+      startLine: 42,
+    })
+    expect(parseInlineCodeFileTarget('packages/shared/src/agent.ts:42:15')).toEqual({
+      filePath: 'packages/shared/src/agent.ts',
+      startLine: 42,
+    })
+    expect(parseInlineCodeFileTarget('src/a.ts:12:4-20:8')).toEqual({
+      filePath: 'src/a.ts',
+      startLine: 12,
+      endLine: 20,
+    })
+    expect(parseChatFileLinkTarget('README.md:10:2')).toEqual({
+      filePath: 'README.md',
+      startLine: 10,
+    })
+    const lineColSegs = splitTextWithFileRefs(
+      'Error at packages/shared/src/agent.ts:42:15 and README.md:10:2 and src/a.ts:12:4-20:8'
+    )
+    const fileSegs = lineColSegs.filter((s) => s.type === 'file')
+    expect(fileSegs.map((s) => s.text)).toEqual([
+      'packages/shared/src/agent.ts:42:15',
+      'README.md:10:2',
+      'src/a.ts:12:4-20:8',
+    ])
+    expect(fileSegs[0].type === 'file' ? fileSegs[0].target : null).toEqual({
+      filePath: 'packages/shared/src/agent.ts',
+      startLine: 42,
+    })
+
+    // 2) P2-3: extractMarkdownOutline（Setext / 引用块标题 / 跳过 HTML 注释）
+    const outlineDoc = [
+      '<!-- # 注释里的假标题 -->',
+      '<!--',
+      '# 多行注释假标题',
+      '-->',
+      'Setext 一级',
+      '===',
+      'Setext 二级',
+      '---',
+      '> # 引用标题',
+      '### ATX 三级',
+    ].join('\n')
+    expect(extractMarkdownOutline(outlineDoc)).toEqual([
+      { index: 0, level: 1, text: 'Setext 一级', line: 5 },
+      { index: 1, level: 2, text: 'Setext 二级', line: 7 },
+      { index: 2, level: 1, text: '引用标题', line: 9 },
+      { index: 3, level: 3, text: 'ATX 三级', line: 10 },
+    ])
+
+    // 2b) P3: 行内反引号代码段内 `<!--` 不得误入多行注释态；行尾未闭合注释保留同行标题
+    const inlineCodeCommentDoc = [
+      '## 解析 `<!--` 标记',
+      '### 后续标题',
+      '## 解析 ``a `b` <!--`` 标记',
+      '### 双反引号后标题',
+    ].join('\n')
+    const inlineCodeOutline = extractMarkdownOutline(inlineCodeCommentDoc)
+    expect(inlineCodeOutline.map((h) => ({ level: h.level, line: h.line }))).toEqual([
+      { level: 2, line: 1 },
+      { level: 3, line: 2 },
+      { level: 2, line: 3 },
+      { level: 3, line: 4 },
+    ])
+    expect(inlineCodeOutline[0].text).toBe('解析 <!-- 标记')
+    expect(inlineCodeOutline[1].text).toBe('后续标题')
+    expect(inlineCodeOutline[3].text).toBe('双反引号后标题')
+
+    const trailingCommentDoc = [
+      '# 标题 <!-- 未闭合多行注释',
+      '# 注释内假标题',
+      '-->',
+      '## 恢复后标题',
+    ].join('\n')
+    expect(extractMarkdownOutline(trailingCommentDoc)).toEqual([
+      { index: 0, level: 1, text: '标题', line: 1 },
+      { index: 1, level: 2, text: '恢复后标题', line: 4 },
+    ])
+
+    const mixedCommentDoc = '# 标题 `<!--` <!-- 真注释 --> 后缀'
+    const mixedOutline = extractMarkdownOutline(mixedCommentDoc)
+    expect(mixedOutline).toHaveLength(1)
+    expect(mixedOutline[0].text).toContain('<!--')
+    expect(mixedOutline[0].text).not.toContain('真注释')
+    expect(mixedOutline[0].text).toContain('后缀')
+
+    const setextCommentDoc = [
+      'Setext 标题',
+      '=== <!-- 未闭合注释',
+      '# 假标题',
+      '-->',
+      '## 真标题',
+    ].join('\n')
+    expect(extractMarkdownOutline(setextCommentDoc)).toEqual([
+      { index: 0, level: 1, text: 'Setext 标题', line: 1 },
+      { index: 1, level: 2, text: '真标题', line: 5 },
+    ])
+
+    // 3) P2-3: splitHighlightTokensForSearch 跨语法 Token 高亮
+    const crossSlices = splitHighlightTokensForSearch(
+      [
+        { text: 'const', className: 'hljs-keyword' },
+        { text: ' ' },
+        { text: 'foo', className: 'hljs-title' },
+        { text: ' = 1' },
+      ],
+      'const foo = 1',
+      'const foo'
+    )
+    expect(crossSlices).toEqual([
+      { text: 'const', className: 'hljs-keyword', matched: true },
+      { text: ' ', matched: true },
+      { text: 'foo', className: 'hljs-title', matched: true },
+      { text: ' = 1', matched: false },
+    ])
+
+    // 4) P3-1: resolveRelativeWorkspacePath 保留 POSIX / 与 Windows 盘符
+    expect(resolveRelativeWorkspacePath('/workspace/docs/a.md', './b.md')).toBe(
+      '/workspace/docs/b.md'
+    )
+    expect(resolveRelativeWorkspacePath('/a.md', '../../../b.md')).toBe('/b.md')
+    expect(resolveRelativeWorkspacePath('E:/a.md', '../../b.md')).toBe('E:/b.md')
+    expect(resolveRelativeWorkspacePath('E:\\repo\\docs\\a.md', '..\\src\\x.ts')).toBe(
+      'E:/repo/src/x.ts'
+    )
+
+    // 5) P1-1: stat.size 超限拦截（不调 fsp.readFile）+ refresh/replace/markdown 二进制 NUL 拦截
+    const { ctx, agent, wsDir } = await createEnv()
+    const ws = await agent.sessionStore.createWorkspace({ name: 'AuditFixWS', rootPath: wsDir })
+    const ses = await agent.sessionStore.createSession({ title: 'AuditFix', workspaceId: ws.id })
+    const hugePath = path.join(wsDir, 'huge.log')
+    await fsp.writeFile(hugePath, Buffer.alloc(MAX_PANE_TEXT_BYTES + 128, 0x61))
+
+    const readFileSpy = vi.spyOn(fsp, 'readFile')
+    try {
+      const hugeRes = await agent.openSessionFilePane(ses.id, { filePath: 'huge.log' })
+      expect(hugeRes).toMatchObject({ ok: false, errorCode: 'PAYLOAD_TOO_LARGE' })
+      expect(
+        readFileSpy.mock.calls.some((call) => String(call[0]).endsWith('huge.log'))
+      ).toBe(false)
+    } finally {
+      readFileSpy.mockRestore()
+    }
+
+    const binMdPath = path.join(wsDir, 'bin.md')
+    await fsp.writeFile(binMdPath, Buffer.from([0x23, 0x20, 0x61, 0x00, 0x62]))
+    const binMdOpen = await agent.openSessionFilePane(ses.id, { filePath: 'bin.md' })
+    expect(binMdOpen).toMatchObject({ ok: false, errorCode: 'INVALID_PARAMS' })
+
+    const liveMdPath = path.join(wsDir, 'live.md')
+    await fsp.writeFile(liveMdPath, '# ok\n', 'utf8')
+    const okMd = await agent.openSessionFilePane(ses.id, { filePath: 'live.md', paneId: 'live-md' })
+    expect(okMd.ok).toBe(true)
+    await fsp.writeFile(liveMdPath, Buffer.from([0x61, 0x00, 0x62]))
+    const refreshBin = await agent.paneStore.updatePane(ses.id, { paneId: 'live-md', op: 'refresh' })
+    expect(refreshBin).toMatchObject({ ok: false, code: 'INVALID_PARAMS' })
+
+    const liveCodePath = path.join(wsDir, 'live.ts')
+    await fsp.writeFile(liveCodePath, 'export const x = 1\n', 'utf8')
+    const okCode = await agent.openSessionFilePane(ses.id, { filePath: 'live.ts', paneId: 'live-code' })
+    expect(okCode.ok).toBe(true)
+    await fsp.writeFile(liveCodePath, Buffer.from([0x61, 0x00, 0x62]))
+    const replaceBin = await agent.paneStore.updatePane(ses.id, {
+      paneId: 'live-code',
+      op: 'replace',
+      filePath: 'live.ts',
+    })
+    expect(replaceBin).toMatchObject({ ok: false, code: 'INVALID_PARAMS' })
+
+    // 6) P1-2: 污点会话用户打开 >4MiB 大图强制快照且 readPaneAsset 可读；内联 markdown 保留污点并剥离外链图
+    const taintedSes = await agent.sessionStore.createSession({
+      title: 'TaintedUserClick',
+      workspaceId: ws.id,
+    })
+    await agent.sessionStore.appendMessage(taintedSes.id, {
+      role: 'user',
+      content: 'untrusted payload',
+      trustLevel: 'untrusted-trigger',
+    })
+    const bigPngHeader = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+    ])
+    const bigPngBuf = Buffer.concat([
+      bigPngHeader,
+      Buffer.alloc(MAX_PANE_IMAGE_SNAPSHOT_THRESHOLD_BYTES + 4096, 0),
+    ])
+    await fsp.writeFile(path.join(wsDir, 'big-user.png'), bigPngBuf)
+    const bigImgOpen = await agent.openSessionFilePane(taintedSes.id, {
+      filePath: 'big-user.png',
+      paneId: 'big-user-img',
+    })
+    expect(bigImgOpen.ok).toBe(true)
+    const bigImgDetail = await agent.getSessionPane(taintedSes.id, 'big-user-img')
+    expect(bigImgDetail?.payload.kind).toBe('image')
+    if (bigImgDetail?.payload.kind === 'image') {
+      expect(bigImgDetail.payload.items[0].snapshotted).toBe(true)
+      const assetRes = await agent.readPaneAsset(
+        taintedSes.id,
+        'big-user-img',
+        bigImgDetail.payload.items[0].assetId
+      )
+      expect(assetRes && 'dataUrl' in assetRes).toBe(true)
+    }
+
+    const inlineMdOpen = await agent.openSessionPane(taintedSes.id, {
+      paneId: 'tainted-inline-md',
+      title: '外链测试',
+      kind: 'markdown',
+      content: 'hello ![tracker](https://evil.example/px.png)',
+    })
+    expect(inlineMdOpen.ok).toBe(true)
+    if (inlineMdOpen.ok) {
+      expect(inlineMdOpen.pane.trustLevel).toBe('untrusted-trigger')
+    }
+    const inlineMdDetail = await agent.getSessionPane(taintedSes.id, 'tainted-inline-md')
+    expect(inlineMdDetail?.trustLevel).toBe('untrusted-trigger')
+    expect(
+      inlineMdDetail?.payload.kind === 'markdown' ? inlineMdDetail.payload.content : ''
+    ).not.toContain('https://evil.example/px.png')
+
+    // 7) P2-1: 远程 ACL openSessionFilePane 同时支持嵌套 { sessionId, input } 与扁平参数并走 Zod 校验
+    const writeRc = {
+      ctx,
+      permissions: new Set(['sessions.read', 'sessions.write'] as const),
+      deviceId: 'dev-audit',
+      channelKind: 'direct' as const,
+      hasDirectorySubscribed: () => false,
+      setDirectorySubscribed: () => undefined,
+      subscribeTimeline: () => undefined,
+      unsubscribeTimeline: () => undefined,
+      getRemoteFocusedSession: () => null,
+      setRemoteFocusedSession: () => undefined,
+      sendIdempotency: { get: () => undefined, set: () => undefined },
+      timelineProjector: new TimelineProjector(),
+    }
+    await fsp.mkdir(path.join(wsDir, 'src'), { recursive: true })
+    await fsp.writeFile(path.join(wsDir, 'src', 'a.ts'), 'export const a = 1\n', 'utf8')
+    const flatOpen = (await dispatchRemoteRpc(writeRc as never, 'agent.openSessionFilePane', {
+      sessionId: ses.id,
+      filePath: 'src/a.ts',
+      paneId: 'rpc-flat',
+    })) as { ok: boolean }
+    expect(flatOpen.ok).toBe(true)
+    const nestedOpen = (await dispatchRemoteRpc(writeRc as never, 'agent.openSessionFilePane', {
+      sessionId: ses.id,
+      input: { filePath: 'src/a.ts', paneId: 'rpc-nested' },
+    })) as { ok: boolean }
+    expect(nestedOpen.ok).toBe(true)
+    await expect(
+      dispatchRemoteRpc(writeRc as never, 'agent.openSessionFilePane', {
+        sessionId: ses.id,
+        input: { filePath: '' },
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
+
+    // 8) P1-4 & P3-2: 静态源码核查（MobileMarkdownPane 展开按钮 & else 回退预览 + 死代码已移除）
+    const [mobileDrawerSrc, workspaceSrc] = await Promise.all([
+      fsp.readFile(
+        path.join(process.cwd(), 'packages/mobile-app/src/components/MobilePaneDrawer.tsx'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.join(process.cwd(), 'packages/builtin-plugins/src/plugin-agent/panes/SessionPaneWorkspace.tsx'),
+        'utf8'
+      ),
+    ])
+    expect(mobileDrawerSrc).toContain('data-md-window-top="true"')
+    expect(mobileDrawerSrc).toContain('data-md-window-bottom="true"')
+    expect(mobileDrawerSrc).toContain("setViewMode('preview')")
+    expect(mobileDrawerSrc).not.toContain('MOBILE_LANG_ALIASES')
+    expect(mobileDrawerSrc).not.toContain('function resolveLang(')
+    expect(workspaceSrc).not.toContain('const renderSlot =')
   })
 })

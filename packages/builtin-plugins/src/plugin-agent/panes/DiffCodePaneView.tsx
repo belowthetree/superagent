@@ -20,6 +20,7 @@ import {
   parseMultiFileUnifiedDiff,
   resolveLowlightLanguageName,
   splitHastToLineTokens,
+  splitHighlightTokensForSearch,
   type HighlightHastNode,
   type HighlightLineToken,
   type PaneDiffLine,
@@ -33,6 +34,7 @@ import {
 import { useI18n } from '../../i18n'
 
 const MAX_RENDERED_DIFF_LINES = 1500
+const MAX_HIGHLIGHTED_CODE_WINDOW_LINES = 4000
 const CODE_WINDOW_RADIUS = 300
 const CODE_WINDOW_EXPAND_STEP = 400
 const lowlight = createLowlight(lowlightCommon)
@@ -71,40 +73,30 @@ function renderTokenSlice(
   needle: string,
   keyPrefix: string
 ): React.ReactNode {
-  const renderPiece = (text: string, className: string | undefined, key: string): React.ReactNode => {
-    if (!needle || !text) {
-      return className ? <span key={key} className={className}>{text}</span> : text
-    }
-    const lower = text.toLowerCase()
-    let pos = 0
-    let idx = lower.indexOf(needle, pos)
-    if (idx < 0) {
-      return className ? <span key={key} className={className}>{text}</span> : text
-    }
-    const parts: React.ReactNode[] = []
-    let segIdx = 0
-    while (idx >= 0) {
-      if (idx > pos) parts.push(text.slice(pos, idx))
-      parts.push(
-        <mark
-          key={`${key}-m${segIdx}`}
-          className="rounded-xs px-0"
-          style={{ background: 'var(--desk-warning-soft)', color: 'inherit' }}
-        >
-          {text.slice(idx, idx + needle.length)}
-        </mark>
-      )
-      pos = idx + needle.length
-      segIdx += 1
-      idx = lower.indexOf(needle, pos)
-    }
-    if (pos < text.length) parts.push(text.slice(pos))
-    return className ? <span key={key} className={className}>{parts}</span> : <React.Fragment key={key}>{parts}</React.Fragment>
-  }
-  if (!tokens || tokens.length === 0) {
-    return fallback ? renderPiece(fallback, undefined, `${keyPrefix}-f`) : ' '
-  }
-  return tokens.map((tok, i) => renderPiece(tok.text, tok.className, `${keyPrefix}-t${i}`))
+  const slices = splitHighlightTokensForSearch(tokens, fallback, needle)
+  if (slices.length === 0) return ' '
+  return slices.map((slice, i) => {
+    const inner = slice.matched ? (
+      <mark
+        key={`${keyPrefix}-m${i}`}
+        className="rounded-xs px-0"
+        style={{ background: 'var(--desk-warning-soft)', color: 'inherit' }}
+      >
+        {slice.text}
+      </mark>
+    ) : (
+      slice.text
+    )
+    return slice.className ? (
+      <span key={`${keyPrefix}-t${i}`} className={slice.className}>
+        {inner}
+      </span>
+    ) : slice.matched ? (
+      inner
+    ) : (
+      <React.Fragment key={`${keyPrefix}-t${i}`}>{inner}</React.Fragment>
+    )
+  })
 }
 
 interface HastLikeNode {
@@ -408,7 +400,7 @@ const DiffCodePaneViewInner: React.FC<DiffCodePaneViewProps> = ({
   const highlightedWindowTokens = useMemo(() => {
     if (!codePayload) return null
     const slice = codeLines.slice(effectiveCodeWindow.start, effectiveCodeWindow.end)
-    if (slice.length > MAX_RENDERED_DIFF_LINES) return null
+    if (slice.length > MAX_HIGHLIGHTED_CODE_WINDOW_LINES) return null
     return highlightCodeBlockTokens(slice, codeLang)
   }, [codePayload, codeLines, effectiveCodeWindow, codeLang])
 
@@ -711,6 +703,7 @@ const DiffCodePaneViewInner: React.FC<DiffCodePaneViewProps> = ({
                   if (jump) {
                     const s = Math.max(1, Math.min(codeLines.length, jump.startLine))
                     const end = Math.max(s, Math.min(codeLines.length, jump.endLine))
+                    setSelectionAnchor(s)
                     setSelectedRange([s, end])
                     ensureCodeLineVisibleAndScroll(s)
                     return

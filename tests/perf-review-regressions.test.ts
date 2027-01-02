@@ -1004,4 +1004,199 @@ describe('Performance optimization review regressions (P0 / P1 / P2)', () => {
     expect(edgeDockAppSrc).toContain('if (!isBuiltinNotificationsSlot)')
     expect(notifDrawerSrc).toContain('if (!isDrawerVisible || !hasState)')
   })
+
+  it('Audit fix P2-4: stabilizeConversationEntries compares toolCall detail/args/progressMessages and appendMessage checks unread transition inside serialized lock', async () => {
+    const base: AgentSessionMessage[] = [
+      { id: 'u1', role: 'user', content: 'run todo', createdAt: 1 },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: '',
+        createdAt: 2,
+        blocks: [
+          {
+            kind: 'tool-call',
+            toolCall: {
+              id: 'tc-todo',
+              name: 'update_steps',
+              source: 'builtin',
+              risk: 'read',
+              args: { steps: [{ title: 'A', status: 'in_progress' }] },
+              detail: { type: 'plan', items: [{ text: 'A', status: 'in_progress' }] } as never,
+              progressMessages: ['step 1'],
+              status: 'running',
+            },
+          },
+        ],
+      },
+    ]
+    const prev = buildConversationTurns(base)
+    const mutated = buildConversationTurns([
+      base[0],
+      {
+        ...base[1],
+        blocks: [
+          {
+            kind: 'tool-call',
+            toolCall: {
+              id: 'tc-todo',
+              name: 'update_steps',
+              source: 'builtin',
+              risk: 'read',
+              args: { steps: [{ title: 'A', status: 'done' }] },
+              detail: { type: 'plan', items: [{ text: 'A', status: 'done' }] } as never,
+              progressMessages: ['step 2'],
+              status: 'running',
+            },
+          },
+        ],
+      },
+    ])
+    const stabilized = stabilizeConversationEntries(prev, mutated)
+    expect(stabilized[0]).not.toBe(prev[0])
+
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-unread-lock-'))
+    tempDirs.push(dir)
+    const store = new AgentSessionStore(dir)
+    const ses = await store.createSession({ title: 'ColdLock' })
+
+    // 模拟排队期间用户刚聚焦该会话 -> 锁内求值返回 false，不应写入 unread: true
+    let focusedNow = false
+    const cbResults: Array<{ unreadChanged: boolean; unread: boolean }> = []
+    const lockBlocker = store.markSessionUnread(ses.id, false)
+    const pendingAppend = store.appendMessage(
+      ses.id,
+      { role: 'assistant', content: 'done' },
+      {
+        markUnreadIfActive: () => !focusedNow,
+        onWritten: (info) => cbResults.push(info),
+      }
+    )
+    focusedNow = true
+    await Promise.all([lockBlocker, pendingAppend])
+    expect(cbResults).toEqual([{ unreadChanged: false, unread: false }])
+    expect((await store.getSessionMeta(ses.id))?.unread).toBeUndefined()
+
+    // 模拟冷会话不在 index.json 中时仍能准确回报 unreadChanged: true
+    await fsp.writeFile(store.indexPath, '[]', 'utf8')
+    const storeCold = new AgentSessionStore(dir)
+    const coldEvents: Array<{ unreadChanged: boolean; unread: boolean }> = []
+    await storeCold.appendMessage(
+      ses.id,
+      { role: 'assistant', content: 'cold reply' },
+      {
+        markUnreadIfActive: () => true,
+        onWritten: (info) => coldEvents.push(info),
+      }
+    )
+    expect(coldEvents).toEqual([{ unreadChanged: true, unread: true }])
+    expect((await storeCold.getSessionMeta(ses.id))?.unread).toBe(true)
+  })
+
+  it('Audit fix P2: resolveAgentStatusDraftSyncAction prevents hidden agent:status from bypassing deferred loadSession', async () => {
+    const panelModPath: string = '../packages/builtin-plugins/src/plugin-agent/AgentPanel'
+    const { resolveAgentStatusDraftSyncAction } = (await import(panelModPath)) as {
+      resolveAgentStatusDraftSyncAction: (params: {
+        active: boolean
+        activeSessionId: string | null
+        draft: { sessionId: string; runId: string; startedAt: number } | null
+        activeRuns: readonly { runId: string }[]
+        pendingFinishedRunId: string | null
+        now?: number
+      }) => 'none' | 'load' | 'defer'
+    }
+    const draft = { sessionId: 'ses-1', runId: 'run-1', startedAt: 1000 }
+    const now = 3000 // elapsed 2000ms > 1500ms
+
+    // Active panel -> load
+    expect(
+      resolveAgentStatusDraftSyncAction({
+        active: true,
+        activeSessionId: 'ses-1',
+        draft,
+        activeRuns: [],
+        pendingFinishedRunId: null,
+        now,
+      })
+    ).toBe('load')
+
+    // Hidden panel after run-done already recorded pendingFinishedRunId -> none (skip loadSession)
+    expect(
+      resolveAgentStatusDraftSyncAction({
+        active: false,
+        activeSessionId: 'ses-1',
+        draft,
+        activeRuns: [],
+        pendingFinishedRunId: 'run-1',
+        now,
+      })
+    ).toBe('none')
+
+    // Hidden panel when run-done was missed -> defer instead of loading in background
+    expect(
+      resolveAgentStatusDraftSyncAction({
+        active: false,
+        activeSessionId: 'ses-1',
+        draft,
+        activeRuns: [],
+        pendingFinishedRunId: null,
+        now,
+      })
+    ).toBe('defer')
+
+    // Edge cases: <= 1500ms / still in activeRuns / other session / null draft
+    expect(
+      resolveAgentStatusDraftSyncAction({
+        active: true,
+        activeSessionId: 'ses-1',
+        draft,
+        activeRuns: [],
+        pendingFinishedRunId: null,
+        now: 2500,
+      })
+    ).toBe('none')
+    expect(
+      resolveAgentStatusDraftSyncAction({
+        active: true,
+        activeSessionId: 'ses-1',
+        draft,
+        activeRuns: [{ runId: 'run-1' }],
+        pendingFinishedRunId: null,
+        now,
+      })
+    ).toBe('none')
+    expect(
+      resolveAgentStatusDraftSyncAction({
+        active: true,
+        activeSessionId: 'ses-2',
+        draft,
+        activeRuns: [],
+        pendingFinishedRunId: null,
+        now,
+      })
+    ).toBe('none')
+    expect(
+      resolveAgentStatusDraftSyncAction({
+        active: false,
+        activeSessionId: 'ses-1',
+        draft: null,
+        activeRuns: [],
+        pendingFinishedRunId: null,
+        now,
+      })
+    ).toBe('none')
+
+    // Static guard: AgentPanel agent:status listener routes through resolveAgentStatusDraftSyncAction
+    const agentPanelSrc = await fsp.readFile(
+      path.resolve(__dirname, '../packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx'),
+      'utf8'
+    )
+    const statusIdx = agentPanelSrc.indexOf("rpc.on<AgentStatusSummary>('agent:status'")
+    expect(statusIdx).toBeGreaterThan(-1)
+    const statusBlock = agentPanelSrc.slice(statusIdx, statusIdx + 850)
+    expect(statusBlock).toContain('resolveAgentStatusDraftSyncAction(')
+    expect(statusBlock).toContain("action === 'load'")
+    expect(statusBlock).toContain("action === 'defer'")
+    expect(statusBlock).toContain('deferred.pendingFinishedRunId = curDraft.runId')
+  })
 })

@@ -486,6 +486,31 @@ export function shouldSendExplicitComposerTargetForSession(params: {
   )
 }
 
+export function resolveAgentStatusDraftSyncAction(params: {
+  active: boolean
+  activeSessionId: string | null
+  draft: { sessionId: string; runId: string; startedAt: number } | null
+  activeRuns: readonly { runId: string }[]
+  pendingFinishedRunId: string | null
+  now?: number
+}): 'none' | 'load' | 'defer' {
+  const { active, activeSessionId, draft, activeRuns, pendingFinishedRunId, now = Date.now() } =
+    params
+  if (
+    !draft ||
+    !activeSessionId ||
+    draft.sessionId !== activeSessionId ||
+    activeRuns.some((r) => r.runId === draft.runId) ||
+    now - draft.startedAt <= 1500
+  ) {
+    return 'none'
+  }
+  if (!active) {
+    return pendingFinishedRunId === draft.runId ? 'none' : 'defer'
+  }
+  return 'load'
+}
+
 function formatJson(value: unknown): string {
   if (typeof value === 'string') return value
   try {
@@ -918,9 +943,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const refreshSessionsPendingRef = useRef(false)
   const deferredSyncOnActivateRef = useRef<{
     sessions: boolean
+    lastSessionsEvent: AgentSessionsUpdatedEvent | null
     sessionId: string | null
     actionsSessionId: string | null
-  }>({ sessions: false, sessionId: null, actionsSessionId: null })
+    pendingFinishedRunId: string | null
+  }>({
+    sessions: false,
+    lastSessionsEvent: null,
+    sessionId: null,
+    actionsSessionId: null,
+    pendingFinishedRunId: null,
+  })
   const pendingUserMessageRef = useRef<PendingUserMessage | null>(pendingUserMessage)
   const inputRef = useRef(input)
   const draftVersionRef = useRef(0)
@@ -2087,6 +2120,93 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   }, [rpc, refreshSessions, refreshMeta, refreshRouters, loadSession, initialContext?.role, initialContext?.autoSend])
 
+  const reconcileActiveSessionWithMetaList = useCallback(
+    (latest: AgentSessionMeta[], ev?: AgentSessionsUpdatedEvent | null) => {
+      const curId = activeSessionIdRef.current
+      if (!curId) return
+      const curMeta = latest.find((s) => s.id === curId)
+      if (
+        !curMeta ||
+        (ev?.reason === 'tab-archived' && ev.sessionId === curId && curMeta.tabArchived)
+      ) {
+        if (!curMeta) {
+          const fallback =
+            latest.find((s) => !s.archived && !s.tabArchived && s.sessionKind !== 'router') ??
+            latest.find((s) => !s.archived && !s.tabArchived)
+          if (fallback) {
+            void loadSession(fallback.id)
+          } else {
+            loadSessionSeqRef.current += 1
+            activeSessionIdRef.current = null
+            activeSessionRef.current = null
+            setActiveSessionId(null)
+            setActiveSession(null)
+          }
+        } else if (curMeta.tabArchived && ev?.reason === 'tab-archived' && ev.sessionId === curId) {
+          const tabs = getGroupTabs(
+            sessionsRef.current.length > 0 ? sessionsRef.current : latest,
+            curMeta.groupId ?? curId,
+            curMeta
+          )
+          const nextId =
+            resolveNextTabAfterArchive(tabs.activeTabs, curId) ??
+            latest.find(
+              (s) =>
+                s.groupId === curMeta.groupId && !s.archived && !s.tabArchived && s.id !== curId
+            )?.id
+          if (nextId) void loadSession(nextId)
+        }
+        return
+      }
+      if (
+        activeSessionRef.current?.id === curMeta.id &&
+        curMeta.messageCount < activeSessionRef.current.messageCount &&
+        !pendingDraftRef.current
+      ) {
+        void loadSession(curMeta.id)
+        return
+      }
+      // 不抢夺焦点，仅同步当前会话/组元信息字段
+      setActiveSession((cur) => {
+        if (!cur || cur.id !== curMeta.id) return cur
+        const changed =
+          cur.title !== curMeta.title ||
+          cur.groupId !== curMeta.groupId ||
+          cur.groupTitle !== curMeta.groupTitle ||
+          cur.tabOrder !== curMeta.tabOrder ||
+          cur.tabLabel !== curMeta.tabLabel ||
+          cur.tabLabelCustom !== curMeta.tabLabelCustom ||
+          cur.firstUserPrompt !== curMeta.firstUserPrompt ||
+          cur.tabArchived !== curMeta.tabArchived ||
+          cur.archived !== curMeta.archived ||
+          cur.pinned !== curMeta.pinned ||
+          cur.unread !== curMeta.unread ||
+          cur.workspaceId !== curMeta.workspaceId ||
+          cur.openPaneCount !== curMeta.openPaneCount
+        if (!changed) return cur
+        return {
+          ...cur,
+          title: curMeta.title,
+          groupId: curMeta.groupId,
+          groupTitle: curMeta.groupTitle,
+          tabOrder: curMeta.tabOrder,
+          tabLabel: curMeta.tabLabel,
+          tabLabelCustom: curMeta.tabLabelCustom,
+          firstUserPrompt: curMeta.firstUserPrompt,
+          tabArchived: curMeta.tabArchived,
+          archived: curMeta.archived,
+          pinned: curMeta.pinned,
+          unread: curMeta.unread,
+          workspaceId: curMeta.workspaceId,
+          ...(curMeta.openPaneCount !== undefined
+            ? { openPaneCount: curMeta.openPaneCount }
+            : { openPaneCount: undefined }),
+        }
+      })
+    },
+    [loadSession]
+  )
+
   useEffect(() => {
     const unsubs = [
       rpc.on<AgentStatusSummary>('agent:status', (st) => {
@@ -2094,14 +2214,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setAgentStatus(st)
           const curDraft = pendingDraftRef.current
           const curSessionId = activeSessionIdRef.current
-          if (
-            curDraft &&
-            curSessionId &&
-            curDraft.sessionId === curSessionId &&
-            !st.activeRuns.some((r) => r.runId === curDraft.runId) &&
-            Date.now() - curDraft.startedAt > 1500
-          ) {
+          const deferred = deferredSyncOnActivateRef.current
+          const action = resolveAgentStatusDraftSyncAction({
+            active: activePropRef.current,
+            activeSessionId: curSessionId,
+            draft: curDraft,
+            activeRuns: st.activeRuns,
+            pendingFinishedRunId: deferred.pendingFinishedRunId,
+          })
+          if (action === 'load' && curSessionId) {
             void loadSession(curSessionId)
+          } else if (action === 'defer' && curSessionId && curDraft) {
+            deferred.sessionId = curSessionId
+            deferred.pendingFinishedRunId = curDraft.runId
           }
         }
       }),
@@ -2122,91 +2247,28 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }),
       rpc.on<AgentSessionsUpdatedEvent>('agent:sessions-updated', (ev) => {
         if (!activePropRef.current) {
-          deferredSyncOnActivateRef.current.sessions = true
-          if (ev?.sessionId && ev.sessionId === activeSessionIdRef.current) {
-            deferredSyncOnActivateRef.current.sessionId = ev.sessionId
+          const deferred = deferredSyncOnActivateRef.current
+          deferred.sessions = true
+          if (ev) {
+            const curId = activeSessionIdRef.current
+            const isTabArchiveForActive = ev.reason === 'tab-archived' && ev.sessionId === curId
+            const prevIsTabArchiveForActive =
+              deferred.lastSessionsEvent?.reason === 'tab-archived' &&
+              deferred.lastSessionsEvent?.sessionId === curId
+            if (isTabArchiveForActive || !prevIsTabArchiveForActive) {
+              deferred.lastSessionsEvent = ev
+            }
+            if (
+              ev.sessionId === curId ||
+              (ev.groupId && ev.groupId === activeSessionRef.current?.groupId)
+            ) {
+              deferred.sessionId = curId
+            }
           }
           return
         }
         void refreshSessions().then((latest) => {
-          const curId = activeSessionIdRef.current
-          if (!curId) return
-          const curMeta = latest.find((s) => s.id === curId)
-          if (!curMeta || (ev?.reason === 'tab-archived' && ev.sessionId === curId && curMeta.tabArchived)) {
-            if (!curMeta) {
-              const fallback =
-                latest.find((s) => !s.archived && !s.tabArchived && s.sessionKind !== 'router') ??
-                latest.find((s) => !s.archived && !s.tabArchived)
-              if (fallback) {
-                void loadSession(fallback.id)
-              } else {
-                loadSessionSeqRef.current += 1
-                activeSessionIdRef.current = null
-                activeSessionRef.current = null
-                setActiveSessionId(null)
-                setActiveSession(null)
-              }
-            } else if (curMeta.tabArchived && ev?.reason === 'tab-archived' && ev.sessionId === curId) {
-              const tabs = getGroupTabs(
-                sessionsRef.current.length > 0 ? sessionsRef.current : latest,
-                curMeta.groupId ?? curId,
-                curMeta
-              )
-              const nextId =
-                resolveNextTabAfterArchive(tabs.activeTabs, curId) ??
-                latest.find(
-                  (s) =>
-                    s.groupId === curMeta.groupId && !s.archived && !s.tabArchived && s.id !== curId
-                )?.id
-              if (nextId) void loadSession(nextId)
-            }
-            return
-          }
-          if (
-            activeSessionRef.current?.id === curMeta.id &&
-            curMeta.messageCount < activeSessionRef.current.messageCount &&
-            !pendingDraftRef.current
-          ) {
-            void loadSession(curMeta.id)
-            return
-          }
-          // 不抢夺焦点，仅同步当前会话/组元信息字段
-          setActiveSession((cur) => {
-            if (!cur || cur.id !== curMeta.id) return cur
-            const changed =
-              cur.title !== curMeta.title ||
-              cur.groupId !== curMeta.groupId ||
-              cur.groupTitle !== curMeta.groupTitle ||
-              cur.tabOrder !== curMeta.tabOrder ||
-              cur.tabLabel !== curMeta.tabLabel ||
-              cur.tabLabelCustom !== curMeta.tabLabelCustom ||
-              cur.firstUserPrompt !== curMeta.firstUserPrompt ||
-              cur.tabArchived !== curMeta.tabArchived ||
-              cur.archived !== curMeta.archived ||
-              cur.pinned !== curMeta.pinned ||
-              cur.unread !== curMeta.unread ||
-              cur.workspaceId !== curMeta.workspaceId ||
-              cur.openPaneCount !== curMeta.openPaneCount
-            if (!changed) return cur
-            return {
-              ...cur,
-              title: curMeta.title,
-              groupId: curMeta.groupId,
-              groupTitle: curMeta.groupTitle,
-              tabOrder: curMeta.tabOrder,
-              tabLabel: curMeta.tabLabel,
-              tabLabelCustom: curMeta.tabLabelCustom,
-              firstUserPrompt: curMeta.firstUserPrompt,
-              tabArchived: curMeta.tabArchived,
-              archived: curMeta.archived,
-              pinned: curMeta.pinned,
-              unread: curMeta.unread,
-              workspaceId: curMeta.workspaceId,
-              ...(curMeta.openPaneCount !== undefined
-                ? { openPaneCount: curMeta.openPaneCount }
-                : { openPaneCount: undefined }),
-            }
-          })
+          reconcileActiveSessionWithMetaList(latest, ev)
         })
       }),
       rpc.on<LlmProviderConfig | null>('llm:provider-changed', (p) => {
@@ -2345,6 +2407,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         switch (ev.type) {
           case 'run-start': {
             runStartSeqRef.current += 1
+            const nextRunDraft: StreamingDraft = {
+              runId: ev.runId,
+              sessionId: ev.sessionId,
+              runtimeId: ev.runtimeId,
+              startedAt: ev.ts,
+              blocks: [],
+            }
+            if (!activePropRef.current) {
+              if (draftRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(draftRafRef.current)
+                draftRafRef.current = null
+              }
+              pendingDraftRef.current = nextRunDraft
+              draftRef.current = nextRunDraft
+              pendingUserMessageRef.current = null
+              deferredSyncOnActivateRef.current.sessionId = ev.sessionId
+              deferredSyncOnActivateRef.current.pendingFinishedRunId = null
+              break
+            }
             setErrorBanner(null)
             const startedUserMsg = ev.userMessage
             if (startedUserMsg) {
@@ -2362,13 +2443,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 return next
               })
             }
-            flushDraftImmediate({
-              runId: ev.runId,
-              sessionId: ev.sessionId,
-              runtimeId: ev.runtimeId,
-              startedAt: ev.ts,
-              blocks: [],
-            })
+            flushDraftImmediate(nextRunDraft)
             void loadSession(ev.sessionId)
             break
           }
@@ -2414,6 +2489,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 blocks: applyAgentEventToBlocks([], ev),
               }
             }
+            if (!activePropRef.current) {
+              pendingDraftRef.current = nextDraft
+              draftRef.current = nextDraft
+              break
+            }
             flushDraftImmediate(nextDraft)
             break
           }
@@ -2423,13 +2503,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 cancelAnimationFrame(draftRafRef.current)
                 draftRafRef.current = null
               }
-              if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
-                pendingDraftRef.current = null
-                draftRef.current = null
-              }
               deferredSyncOnActivateRef.current.sessions = true
               deferredSyncOnActivateRef.current.sessionId = ev.sessionId
               deferredSyncOnActivateRef.current.actionsSessionId = ev.sessionId
+              deferredSyncOnActivateRef.current.pendingFinishedRunId = ev.runId
               break
             }
             void loadSession(ev.sessionId).finally(() => {
@@ -2446,15 +2523,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 cancelAnimationFrame(draftRafRef.current)
                 draftRafRef.current = null
               }
-              if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
-                pendingDraftRef.current = null
-                draftRef.current = null
-              }
               setPendingUserMessage(null)
               setErrorBanner({ message: ev.error, fallbackRuntimeId: ev.fallbackRuntimeId })
               deferredSyncOnActivateRef.current.sessions = true
               deferredSyncOnActivateRef.current.sessionId = ev.sessionId
               deferredSyncOnActivateRef.current.actionsSessionId = ev.sessionId
+              deferredSyncOnActivateRef.current.pendingFinishedRunId = ev.runId
               break
             }
             if (!pendingDraftRef.current || pendingDraftRef.current.runId === ev.runId) {
@@ -2475,11 +2549,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 cancelAnimationFrame(draftRafRef.current)
                 draftRafRef.current = null
               }
-              pendingDraftRef.current = null
-              draftRef.current = null
               deferredSyncOnActivateRef.current.sessions = true
               deferredSyncOnActivateRef.current.sessionId = ev.sessionId
               deferredSyncOnActivateRef.current.actionsSessionId = ev.sessionId
+              deferredSyncOnActivateRef.current.pendingFinishedRunId = ev.runId
               break
             }
             flushDraftImmediate(null)
@@ -2495,26 +2568,62 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return () => {
       for (const u of unsubs) u()
     }
-  }, [rpc, loadSession, refreshSessions, refreshRouters, refreshMeta, refreshSessionActionsState])
+  }, [
+    rpc,
+    loadSession,
+    refreshSessions,
+    refreshRouters,
+    refreshMeta,
+    refreshSessionActionsState,
+    reconcileActiveSessionWithMetaList,
+  ])
 
   useEffect(() => {
     if (!active) return
     const deferred = deferredSyncOnActivateRef.current
-    if (!deferred.sessions && !deferred.sessionId && !deferred.actionsSessionId) return
+    if (
+      !deferred.sessions &&
+      !deferred.sessionId &&
+      !deferred.actionsSessionId &&
+      !deferred.pendingFinishedRunId
+    ) {
+      return
+    }
     const needSessions = deferred.sessions
+    const lastEv = deferred.lastSessionsEvent
     const needSessionId = deferred.sessionId
     const needActionsId = deferred.actionsSessionId
+    const pendingFinishedRunId = deferred.pendingFinishedRunId
     deferred.sessions = false
+    deferred.lastSessionsEvent = null
     deferred.sessionId = null
     deferred.actionsSessionId = null
-    if (needSessions) void refreshSessions()
+    deferred.pendingFinishedRunId = null
+    if (needSessions) {
+      void refreshSessions().then((latest) => {
+        reconcileActiveSessionWithMetaList(latest, lastEv)
+      })
+    }
     if (needSessionId && needSessionId === activeSessionIdRef.current) {
-      void loadSession(needSessionId)
+      void loadSession(needSessionId).finally(() => {
+        if (pendingFinishedRunId && pendingDraftRef.current?.runId === pendingFinishedRunId) {
+          flushDraftImmediate(null)
+        }
+      })
+    } else if (pendingFinishedRunId && pendingDraftRef.current?.runId === pendingFinishedRunId) {
+      flushDraftImmediate(null)
     }
     if (needActionsId && needActionsId === activeSessionIdRef.current) {
       void refreshSessionActionsState(needActionsId)
     }
-  }, [active, refreshSessions, loadSession, refreshSessionActionsState])
+  }, [
+    active,
+    refreshSessions,
+    loadSession,
+    refreshSessionActionsState,
+    reconcileActiveSessionWithMetaList,
+    flushDraftImmediate,
+  ])
 
   useEffect(() => {
     if (!activeSessionId) {

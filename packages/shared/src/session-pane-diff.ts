@@ -734,3 +734,106 @@ export function buildSplitDiffRows(hunks: readonly PaneDiffHunk[]): SplitDiffRow
   }
   return rows
 }
+
+export interface SearchHighlightSlice {
+  text: string
+  className?: string
+  matched: boolean
+}
+
+/**
+ * Splits syntax-highlighted tokens along full-line search match boundaries so queries
+ * spanning multiple syntax tokens (e.g. `const foo`, `import {`, `a.b`) highlight accurately.
+ */
+export function splitHighlightTokensForSearch(
+  tokens: readonly HighlightLineToken[] | undefined,
+  fallbackLine: string,
+  needleLower: string
+): SearchHighlightSlice[] {
+  const base: readonly HighlightLineToken[] =
+    tokens && tokens.length > 0
+      ? tokens
+      : fallbackLine
+        ? [{ text: fallbackLine }]
+        : []
+  if (base.length === 0) return []
+  if (!needleLower) {
+    return base.map((tok) => ({
+      text: tok.text,
+      ...(tok.className ? { className: tok.className } : {}),
+      matched: false,
+    }))
+  }
+
+  let fullText = ''
+  for (let i = 0; i < base.length; i += 1) {
+    fullText += base[i].text
+  }
+  const lower = fullText.toLowerCase()
+  const ranges: Array<[number, number]> = []
+  let pos = 0
+  let hit = lower.indexOf(needleLower, pos)
+  while (hit >= 0) {
+    ranges.push([hit, hit + needleLower.length])
+    pos = hit + needleLower.length
+    hit = lower.indexOf(needleLower, pos)
+  }
+  if (ranges.length === 0) {
+    return base.map((tok) => ({
+      text: tok.text,
+      ...(tok.className ? { className: tok.className } : {}),
+      matched: false,
+    }))
+  }
+
+  const out: SearchHighlightSlice[] = []
+  let cursor = 0
+  let rangeIdx = 0
+  for (let i = 0; i < base.length; i += 1) {
+    const tok = base[i]
+    const tokStart = cursor
+    const tokEnd = cursor + tok.text.length
+    cursor = tokEnd
+    if (!tok.text) continue
+
+    let localPos = tokStart
+    while (rangeIdx < ranges.length && ranges[rangeIdx][1] <= tokStart) {
+      rangeIdx += 1
+    }
+    let rIdx = rangeIdx
+    while (rIdx < ranges.length && ranges[rIdx][0] < tokEnd) {
+      const [mStart, mEnd] = ranges[rIdx]
+      const overlapStart = Math.max(tokStart, mStart)
+      const overlapEnd = Math.min(tokEnd, mEnd)
+      if (overlapStart > localPos) {
+        out.push({
+          text: tok.text.slice(localPos - tokStart, overlapStart - tokStart),
+          ...(tok.className ? { className: tok.className } : {}),
+          matched: false,
+        })
+      }
+      if (overlapEnd > overlapStart) {
+        out.push({
+          text: tok.text.slice(overlapStart - tokStart, overlapEnd - tokStart),
+          ...(tok.className ? { className: tok.className } : {}),
+          matched: true,
+        })
+      }
+      localPos = overlapEnd
+      if (mEnd <= tokEnd) {
+        rIdx += 1
+      } else {
+        break
+      }
+    }
+    if (localPos < tokEnd) {
+      out.push({
+        text: tok.text.slice(localPos - tokStart),
+        ...(tok.className ? { className: tok.className } : {}),
+        matched: false,
+      })
+    }
+    rangeIdx = rIdx
+  }
+  return out
+}

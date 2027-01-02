@@ -795,6 +795,43 @@ function areStringArraysEqual(
   return true
 }
 
+function areJsonValuesEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true
+  if (depth >= 8) return false
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i += 1) {
+      if (!areJsonValuesEqual(a[i], b[i], depth + 1)) return false
+    }
+    return true
+  }
+  const objA = a as Record<string, unknown>
+  const objB = b as Record<string, unknown>
+  const keysA = Object.keys(objA)
+  const keysB = Object.keys(objB)
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]
+    if (!Object.prototype.hasOwnProperty.call(objB, k)) return false
+    if (!areJsonValuesEqual(objA[k], objB[k], depth + 1)) return false
+  }
+  return true
+}
+
+function areLocationsEqual(
+  a: ReadonlyArray<{ path?: string; line?: number }> | undefined,
+  b: ReadonlyArray<{ path?: string; line?: number }> | undefined
+): boolean {
+  if (a === b) return true
+  if ((a?.length ?? 0) !== (b?.length ?? 0)) return false
+  if (!a || !b) return true
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].path !== b[i].path || a[i].line !== b[i].line) return false
+  }
+  return true
+}
+
 function areBlocksEquivalent(a: AgentMessageBlock, b: AgentMessageBlock): boolean {
   if (a === b) return true
   if (a.kind !== b.kind) return false
@@ -812,9 +849,11 @@ function areBlocksEquivalent(a: AgentMessageBlock, b: AgentMessageBlock): boolea
       tcA.detailDeferred === tcB.detailDeferred &&
       tcA.durationMs === tcB.durationMs &&
       tcA.title === tcB.title &&
-      (tcA.progressMessages?.length ?? 0) === (tcB.progressMessages?.length ?? 0) &&
-      (tcA.locations?.length ?? 0) === (tcB.locations?.length ?? 0) &&
-      tcA.result === tcB.result
+      areStringArraysEqual(tcA.progressMessages, tcB.progressMessages) &&
+      areLocationsEqual(tcA.locations, tcB.locations) &&
+      areJsonValuesEqual(tcA.args, tcB.args) &&
+      areJsonValuesEqual(tcA.detail, tcB.detail) &&
+      areJsonValuesEqual(tcA.result, tcB.result)
     )
   }
   if ((a.kind === 'text' || a.kind === 'thought') && (b.kind === 'text' || b.kind === 'thought')) {

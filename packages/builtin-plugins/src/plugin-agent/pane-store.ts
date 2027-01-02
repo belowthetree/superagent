@@ -241,6 +241,41 @@ const defaultGitRunner: PaneGitCommandRunner = async (args, cwd) => {
  * - `items/<paneId>.json` 单栏独立载荷按需读取
  * - `assets/<assetId>.<ext>` 独立二进制位图资产 + 串行队列内引用集合 GC
  */
+function isDirectWorkspaceFileOpenInput(input: SessionPaneOpenInput): boolean {
+  if (input.kind === 'image') {
+    return (
+      Array.isArray(input.images) &&
+      input.images.length > 0 &&
+      input.images.every((img) => img.source === 'workspace-file')
+    )
+  }
+  if (input.kind === 'markdown') {
+    return Boolean(input.filePath) && input.content === undefined
+  }
+  if (input.kind === 'code') {
+    return Boolean(input.filePath) && input.code === undefined
+  }
+  if (input.kind === 'diff') {
+    return input.diffSource === 'git'
+  }
+  return false
+}
+
+function mapLocalFsError(err: unknown): { code: SessionPaneErrorCode; error: string } {
+  const errCode = (err as NodeJS.ErrnoException)?.code
+  const msg = err instanceof Error ? err.message : String(err)
+  if (errCode === 'ENOENT') {
+    return { code: 'FILE_NOT_FOUND', error: msg }
+  }
+  if (errCode === 'EISDIR') {
+    return { code: 'INVALID_PARAMS', error: msg }
+  }
+  if (errCode === 'ERR_FS_FILE_TOO_LARGE') {
+    return { code: 'PAYLOAD_TOO_LARGE', error: msg }
+  }
+  return { code: 'PATH_OUT_OF_WORKSPACE', error: msg }
+}
+
 export class SessionPaneStore {
   readonly panesDir: string
   private readonly sessionStore: AgentSessionStore
@@ -725,6 +760,70 @@ export class SessionPaneStore {
     }
   }
 
+  private async readBoundedLocalFile(
+    absPath: string,
+    maxBytes: number,
+    opts: { label: string; rejectBinary?: boolean }
+  ): Promise<PaneOpResult<{ buffer: Buffer }>> {
+    let fh: Awaited<ReturnType<typeof fsp.open>>
+    try {
+      fh = await fsp.open(absPath, 'r')
+    } catch (err) {
+      const mapped = mapLocalFsError(err)
+      return { ok: false, code: mapped.code, error: mapped.error }
+    }
+    try {
+      const st = await fh.stat()
+      if (st.isDirectory()) {
+        return {
+          ok: false,
+          code: 'INVALID_PARAMS',
+          error: `目标路径是目录，无法在分栏中预览`,
+        }
+      }
+      if (st.size > maxBytes) {
+        return {
+          ok: false,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: `${opts.label}超出上限 ${formatCompactBytes(maxBytes)}`,
+        }
+      }
+      const chunks: Buffer[] = []
+      let total = 0
+      const chunkSize = Math.min(64 * 1024, Math.max(1, maxBytes + 1))
+      while (total <= maxBytes) {
+        const remaining = maxBytes + 1 - total
+        const allocSize = Math.min(chunkSize, remaining)
+        const buf = Buffer.allocUnsafe(allocSize)
+        const { bytesRead } = await fh.read(buf, 0, allocSize, total)
+        if (bytesRead <= 0) break
+        total += bytesRead
+        if (total > maxBytes) {
+          return {
+            ok: false,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: `${opts.label}超出上限 ${formatCompactBytes(maxBytes)}`,
+          }
+        }
+        chunks.push(bytesRead === buf.byteLength ? buf : buf.subarray(0, bytesRead))
+      }
+      const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total)
+      if (opts.rejectBinary && buffer.subarray(0, 8192).includes(0)) {
+        return {
+          ok: false,
+          code: 'INVALID_PARAMS',
+          error: `二进制文件不支持${opts.label}预览`,
+        }
+      }
+      return { ok: true, buffer }
+    } catch (err) {
+      const mapped = mapLocalFsError(err)
+      return { ok: false, code: mapped.code, error: mapped.error }
+    } finally {
+      await fh.close().catch(() => undefined)
+    }
+  }
+
   private async isSessionTainted(
     sessionId: string,
     callerTrustLevel?: RouterTrustLevel,
@@ -835,8 +934,14 @@ export class SessionPaneStore {
     sessionId: string,
     rawImages: readonly SessionPaneImageInput[],
     isTainted: boolean,
-    opts: { manifest: StoredManifest; targetPaneId: string }
+    opts: {
+      manifest: StoredManifest
+      targetPaneId: string
+      blockLocalRead?: boolean
+      forceSnapshotWorkspaceImages?: boolean
+    }
   ): Promise<PaneOpResult<{ items: SessionPaneImageItem[]; writtenAssetFiles: string[] }>> {
+    const blockLocalRead = opts.blockLocalRead ?? isTainted
     const maxImages = isTainted ? MAX_PANE_IMAGES_UNTRUSTED : MAX_PANE_IMAGES
     const maxSingle = isTainted ? MAX_PANE_IMAGE_BYTES_UNTRUSTED : MAX_PANE_IMAGE_BYTES
     const maxTotal = isTainted ? MAX_PANE_IMAGES_TOTAL_BYTES_UNTRUSTED : MAX_PANE_IMAGES_TOTAL_BYTES
@@ -878,7 +983,7 @@ export class SessionPaneStore {
       batchUsedAssetIds.add(assetId)
 
       if (inp.source === 'workspace-file') {
-        if (isTainted) {
+        if (blockLocalRead) {
           return {
             ok: false,
             code: 'UNTRUSTED_LOCAL_READ_FORBIDDEN',
@@ -889,23 +994,14 @@ export class SessionPaneStore {
         if (!check.ok) {
           return { ok: false, code: 'PATH_OUT_OF_WORKSPACE', error: check.error }
         }
-        let buf: Buffer
-        try {
-          buf = await fsp.readFile(check.absPath)
-        } catch (err) {
-          return {
-            ok: false,
-            code: 'PATH_OUT_OF_WORKSPACE',
-            error: err instanceof Error ? err.message : String(err),
-          }
+        const readRes = await this.readBoundedLocalFile(check.absPath, maxSingle, {
+          label: '图片',
+          rejectBinary: false,
+        })
+        if (!readRes.ok) {
+          return readRes
         }
-        if (buf.byteLength > maxSingle) {
-          return {
-            ok: false,
-            code: 'PAYLOAD_TOO_LARGE',
-            error: `图片超过单张上限 ${formatCompactBytes(maxSingle)}`,
-          }
-        }
+        const buf = readRes.buffer
         totalBytes += buf.byteLength
         if (totalBytes > maxTotal) {
           return {
@@ -923,7 +1019,9 @@ export class SessionPaneStore {
           }
         }
         const shouldSnapshot =
-          inp.snapshot !== false && buf.byteLength <= MAX_PANE_IMAGE_SNAPSHOT_THRESHOLD_BYTES
+          inp.snapshot !== false &&
+          (opts.forceSnapshotWorkspaceImages === true ||
+            buf.byteLength <= MAX_PANE_IMAGE_SNAPSHOT_THRESHOLD_BYTES)
         if (shouldSnapshot) {
           const ext = ASSET_EXT_BY_MIME[detected.mimeType]
           const destPath = path.join(this.assetsDir(sessionId), `${assetId}.${ext}`)
@@ -1073,8 +1171,16 @@ export class SessionPaneStore {
     sessionId: string,
     input: SessionPaneOpenInput,
     isTainted: boolean,
-    ctx: { manifest: StoredManifest; targetPaneId: string }
+    ctx: {
+      manifest: StoredManifest
+      targetPaneId: string
+      blockLocalRead?: boolean
+      contentTainted?: boolean
+      forceSnapshotWorkspaceImages?: boolean
+    }
   ): Promise<PaneOpResult<{ payload: SessionPanePayload }>> {
+    const blockLocalRead = ctx.blockLocalRead ?? isTainted
+    const contentTainted = ctx.contentTainted ?? isTainted
     const maxText = isTainted ? MAX_PANE_TEXT_BYTES_UNTRUSTED : MAX_PANE_TEXT_BYTES
     const maxDiffFiles = isTainted ? MAX_PANE_DIFF_FILES_UNTRUSTED : MAX_PANE_DIFF_FILES
 
@@ -1083,7 +1189,7 @@ export class SessionPaneStore {
       let resolvedFilePath: string | undefined
       let snapshotted: boolean | undefined
       if (input.filePath) {
-        if (isTainted) {
+        if (blockLocalRead) {
           return {
             ok: false,
             code: 'UNTRUSTED_LOCAL_READ_FORBIDDEN',
@@ -1096,29 +1202,18 @@ export class SessionPaneStore {
         }
         resolvedFilePath = check.relPath
         if (input.content === undefined) {
-          let buf: Buffer
-          try {
-            buf = await fsp.readFile(check.absPath)
-          } catch (err) {
-            const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
-            return {
-              ok: false,
-              code: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
-              error: err instanceof Error ? err.message : String(err),
-            }
+          const readRes = await this.readBoundedLocalFile(check.absPath, maxText, {
+            label: 'markdown 文件',
+            rejectBinary: true,
+          })
+          if (!readRes.ok) {
+            return readRes
           }
-          if (buf.byteLength > maxText) {
-            return {
-              ok: false,
-              code: 'PAYLOAD_TOO_LARGE',
-              error: `markdown 文件超出上限 ${formatCompactBytes(maxText)}`,
-            }
-          }
-          content = buf.toString('utf8')
+          content = readRes.buffer.toString('utf8')
           snapshotted = input.snapshot !== false
         }
       }
-      if (isTainted) {
+      if (contentTainted) {
         content = stripExternalHttpImagesFromMarkdown(content)
       }
       if (utf8ByteLength(content) > maxText) {
@@ -1150,7 +1245,7 @@ export class SessionPaneStore {
       let resolvedFilePath: string | undefined
       let snapshotted: boolean | undefined
       if (input.filePath) {
-        if (isTainted) {
+        if (blockLocalRead) {
           return {
             ok: false,
             code: 'UNTRUSTED_LOCAL_READ_FORBIDDEN',
@@ -1163,32 +1258,14 @@ export class SessionPaneStore {
         }
         resolvedFilePath = check.relPath
         if (input.code === undefined) {
-          let buf: Buffer
-          try {
-            buf = await fsp.readFile(check.absPath)
-          } catch (err) {
-            const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
-            return {
-              ok: false,
-              code: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
-              error: err instanceof Error ? err.message : String(err),
-            }
+          const readRes = await this.readBoundedLocalFile(check.absPath, maxText, {
+            label: '代码文件',
+            rejectBinary: true,
+          })
+          if (!readRes.ok) {
+            return readRes
           }
-          if (buf.byteLength > maxText) {
-            return {
-              ok: false,
-              code: 'PAYLOAD_TOO_LARGE',
-              error: `代码文件超出上限 ${formatCompactBytes(maxText)}`,
-            }
-          }
-          if (buf.subarray(0, 8192).includes(0)) {
-            return {
-              ok: false,
-              code: 'INVALID_PARAMS',
-              error: '二进制文件不支持文本代码预览',
-            }
-          }
-          code = buf.toString('utf8')
+          code = readRes.buffer.toString('utf8')
           snapshotted = input.snapshot !== false
         }
       }
@@ -1214,7 +1291,10 @@ export class SessionPaneStore {
     }
 
     if (input.kind === 'image') {
-      const res = await this.ingestImageItems(sessionId, input.images ?? [], isTainted, ctx)
+      const res = await this.ingestImageItems(sessionId, input.images ?? [], isTainted, {
+        ...ctx,
+        blockLocalRead,
+      })
       if (!res.ok) return res
       return {
         ok: true,
@@ -1237,7 +1317,7 @@ export class SessionPaneStore {
       const viewMode = input.diffViewMode ?? 'unified'
 
       if (diffSource === 'git') {
-        if (isTainted) {
+        if (blockLocalRead) {
           return {
             ok: false,
             code: 'UNTRUSTED_LOCAL_READ_FORBIDDEN',
@@ -1407,16 +1487,22 @@ export class SessionPaneStore {
       const paneId = input.paneId ?? makePaneId()
       const existingIdx = manifest.panes.findIndex((p) => p.id === paneId)
       const existingSummary = existingIdx >= 0 ? manifest.panes[existingIdx] : null
-      const isTainted =
-        opts?.userInitiated === true
-          ? false
-          : await this.isSessionTainted(sessionId, opts?.trustLevel, existingSummary)
+      const sessionOrPaneTainted = await this.isSessionTainted(
+        sessionId,
+        opts?.trustLevel,
+        existingSummary
+      )
+      const isUserInitiated = opts?.userInitiated === true
+      const blockLocalRead = sessionOrPaneTainted && !isUserInitiated
+      const contentTainted =
+        sessionOrPaneTainted && !(isUserInitiated && isDirectWorkspaceFileOpenInput(input))
+      const enforceUntrustedQuotas = blockLocalRead
 
-      if (!this.checkAndRecordRateLimit(sessionId, isTainted)) {
+      if (!this.checkAndRecordRateLimit(sessionId, enforceUntrustedQuotas)) {
         return { ok: false, code: 'PANE_RATE_LIMITED', error: '分栏操作过于频繁，请稍后重试' }
       }
 
-      const maxOpen = isTainted ? MAX_OPEN_PANES_UNTRUSTED : MAX_OPEN_PANES_PER_SESSION
+      const maxOpen = enforceUntrustedQuotas ? MAX_OPEN_PANES_UNTRUSTED : MAX_OPEN_PANES_PER_SESSION
       if (existingIdx < 0 && manifest.panes.length >= maxOpen) {
         return {
           ok: false,
@@ -1425,13 +1511,16 @@ export class SessionPaneStore {
         }
       }
 
-      const built = await this.buildPayloadFromOpenInput(sessionId, input, isTainted, {
+      const built = await this.buildPayloadFromOpenInput(sessionId, input, enforceUntrustedQuotas, {
         manifest,
         targetPaneId: paneId,
+        blockLocalRead,
+        contentTainted,
+        forceSnapshotWorkspaceImages: isUserInitiated && sessionOrPaneTainted,
       })
       if (!built.ok) return built
 
-      const maxDisk = isTainted
+      const maxDisk = enforceUntrustedQuotas
         ? MAX_SESSION_PANES_TOTAL_BYTES_UNTRUSTED
         : MAX_SESSION_PANES_TOTAL_BYTES
       const now = Date.now()
@@ -1449,7 +1538,7 @@ export class SessionPaneStore {
             ? { pinned: existingSummary.pinned }
             : {}),
         unread: true,
-        ...(isTainted ? { trustLevel: 'untrusted-trigger' as const } : {}),
+        ...(contentTainted ? { trustLevel: 'untrusted-trigger' as const } : {}),
         sourceHint: deriveSourceHint(built.payload),
         approxBytes: computePayloadApproxBytes(built.payload),
         createdAt: existingSummary?.createdAt ?? now,
@@ -1523,7 +1612,11 @@ export class SessionPaneStore {
         await this.notifyOpenPaneCount(sessionId, manifest.panes.length)
       }
 
-      const effectiveFocus = isTainted ? false : input.focus !== false
+      const effectiveFocus = isUserInitiated
+        ? input.focus !== false
+        : contentTainted
+          ? false
+          : input.focus !== false
       this.emitImmediate({
         type: 'pane-opened',
         sessionId,
@@ -1626,9 +1719,21 @@ export class SessionPaneStore {
     const title = (input.title?.trim() || baseName || 'file').slice(0, 64)
     const dot = baseName.lastIndexOf('.')
     const ext = dot >= 0 ? baseName.slice(dot + 1).toLowerCase() : ''
+    const isImageExt =
+      ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' || ext === 'gif'
+    const earlyMaxBytes = isImageExt ? MAX_PANE_IMAGE_BYTES : MAX_PANE_TEXT_BYTES
+    if (st.size > earlyMaxBytes) {
+      const manifest = await this.readManifestUnlocked(sessionId).catch(() => ({ paneRevision: 0 }))
+      return {
+        ok: false,
+        paneRevision: manifest.paneRevision,
+        errorCode: 'PAYLOAD_TOO_LARGE',
+        error: `${isImageExt ? '图片' : '文件'}超出上限 ${formatCompactBytes(earlyMaxBytes)}`,
+      }
+    }
 
     let res: PaneOpResult<{ pane: SessionPaneSummary; paneRevision: number; focus: boolean }>
-    if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' || ext === 'gif') {
+    if (isImageExt) {
       res = await this.openPane(
         sessionId,
         {
@@ -1786,49 +1891,23 @@ export class SessionPaneStore {
           if (!check.ok) {
             return { ok: false, code: 'PATH_OUT_OF_WORKSPACE', error: check.error }
           }
-          let buf: Buffer
-          try {
-            buf = await fsp.readFile(check.absPath)
-          } catch (err) {
-            const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
-            return {
-              ok: false,
-              code: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
-              error: err instanceof Error ? err.message : String(err),
-            }
-          }
-          if (buf.byteLength > maxText) {
-            return {
-              ok: false,
-              code: 'PAYLOAD_TOO_LARGE',
-              error: `markdown 文件超出上限 ${formatCompactBytes(maxText)}`,
-            }
-          }
-          nextPayload = { ...existing.payload, content: buf.toString('utf8') }
+          const readRes = await this.readBoundedLocalFile(check.absPath, maxText, {
+            label: 'markdown 文件',
+            rejectBinary: true,
+          })
+          if (!readRes.ok) return readRes
+          nextPayload = { ...existing.payload, content: readRes.buffer.toString('utf8') }
         } else if (existing.payload.kind === 'code' && existing.payload.filePath) {
           const check = await this.resolveAllowedReadPath(sessionId, existing.payload.filePath)
           if (!check.ok) {
             return { ok: false, code: 'PATH_OUT_OF_WORKSPACE', error: check.error }
           }
-          let buf: Buffer
-          try {
-            buf = await fsp.readFile(check.absPath)
-          } catch (err) {
-            const isNotFound = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
-            return {
-              ok: false,
-              code: isNotFound ? 'FILE_NOT_FOUND' : 'PATH_OUT_OF_WORKSPACE',
-              error: err instanceof Error ? err.message : String(err),
-            }
-          }
-          if (buf.byteLength > maxText) {
-            return {
-              ok: false,
-              code: 'PAYLOAD_TOO_LARGE',
-              error: `代码文件超出上限 ${formatCompactBytes(maxText)}`,
-            }
-          }
-          nextPayload = { ...existing.payload, code: buf.toString('utf8') }
+          const readRes = await this.readBoundedLocalFile(check.absPath, maxText, {
+            label: '代码文件',
+            rejectBinary: true,
+          })
+          if (!readRes.ok) return readRes
+          nextPayload = { ...existing.payload, code: readRes.buffer.toString('utf8') }
         } else if (existing.payload.kind === 'image') {
           const refreshedItems: SessionPaneImageItem[] = []
           const pendingWrites: Array<{ path: string; buffer: Buffer }> = []
@@ -1840,23 +1919,12 @@ export class SessionPaneStore {
               if (!check.ok) {
                 return { ok: false, code: 'PATH_OUT_OF_WORKSPACE', error: check.error }
               }
-              let buf: Buffer
-              try {
-                buf = await fsp.readFile(check.absPath)
-              } catch (err) {
-                return {
-                  ok: false,
-                  code: 'PATH_OUT_OF_WORKSPACE',
-                  error: err instanceof Error ? err.message : String(err),
-                }
-              }
-              if (buf.byteLength > MAX_PANE_IMAGE_BYTES) {
-                return {
-                  ok: false,
-                  code: 'PAYLOAD_TOO_LARGE',
-                  error: `图片超过单张上限 ${formatCompactBytes(MAX_PANE_IMAGE_BYTES)}`,
-                }
-              }
+              const readRes = await this.readBoundedLocalFile(check.absPath, MAX_PANE_IMAGE_BYTES, {
+                label: '图片',
+                rejectBinary: false,
+              })
+              if (!readRes.ok) return readRes
+              const buf = readRes.buffer
               totalBytes += buf.byteLength
               if (totalBytes > MAX_PANE_IMAGES_TOTAL_BYTES) {
                 return {
@@ -2027,6 +2095,25 @@ export class SessionPaneStore {
         // replace
         if (existing.payload.kind === 'markdown') {
           let content = input.content ?? existing.payload.content
+          let filePath = existing.payload.filePath
+          if (input.filePath && input.content === undefined) {
+            if (isTainted) {
+              return {
+                ok: false,
+                code: 'UNTRUSTED_LOCAL_READ_FORBIDDEN',
+                error: '不可信触发源禁止读取工作区本地 Markdown 文件',
+              }
+            }
+            const check = await this.resolveAllowedReadPath(sessionId, input.filePath)
+            if (!check.ok) return { ok: false, code: 'PATH_OUT_OF_WORKSPACE', error: check.error }
+            filePath = check.relPath
+            const readRes = await this.readBoundedLocalFile(check.absPath, maxText, {
+              label: 'markdown 文件',
+              rejectBinary: true,
+            })
+            if (!readRes.ok) return readRes
+            content = readRes.buffer.toString('utf8')
+          }
           if (isTainted) content = stripExternalHttpImagesFromMarkdown(content)
           if (utf8ByteLength(content) > maxText) {
             return {
@@ -2038,6 +2125,7 @@ export class SessionPaneStore {
           nextPayload = {
             ...existing.payload,
             content,
+            ...(filePath ? { filePath } : {}),
             ...(input.tocEnabled !== undefined ? { tocEnabled: input.tocEnabled } : {}),
           }
         } else if (existing.payload.kind === 'code') {
@@ -2054,15 +2142,12 @@ export class SessionPaneStore {
             const check = await this.resolveAllowedReadPath(sessionId, input.filePath)
             if (!check.ok) return { ok: false, code: 'PATH_OUT_OF_WORKSPACE', error: check.error }
             filePath = check.relPath
-            try {
-              code = await fsp.readFile(check.absPath, 'utf8')
-            } catch (err) {
-              return {
-                ok: false,
-                code: 'PATH_OUT_OF_WORKSPACE',
-                error: err instanceof Error ? err.message : String(err),
-              }
-            }
+            const readRes = await this.readBoundedLocalFile(check.absPath, maxText, {
+              label: '代码文件',
+              rejectBinary: true,
+            })
+            if (!readRes.ok) return readRes
+            code = readRes.buffer.toString('utf8')
           }
           if (utf8ByteLength(code) > maxText) {
             return {
@@ -2546,11 +2631,15 @@ export class SessionPaneStore {
       if (!check.ok) {
         return { errorCode: 'PATH_OUT_OF_WORKSPACE', error: check.error }
       }
-      try {
-        buffer = await fsp.readFile(check.absPath)
-      } catch {
-        return null
+      const readRes = await this.readBoundedLocalFile(check.absPath, MAX_PANE_IMAGE_BYTES, {
+        label: '图片',
+        rejectBinary: false,
+      })
+      if (!readRes.ok) {
+        if (readRes.code === 'FILE_NOT_FOUND') return null
+        return { errorCode: readRes.code, error: readRes.error }
       }
+      buffer = readRes.buffer
     } else {
       return null
     }

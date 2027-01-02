@@ -5,6 +5,7 @@ import {
   extractMarkdownOutline,
   parseMarkdownFrontmatter,
   splitHastToLineTokens,
+  splitHighlightTokensForSearch,
   type ChatFileLinkTarget,
   type HighlightHastNode,
   type HighlightLineToken,
@@ -21,6 +22,7 @@ import {
 const LazyMermaidBlockView = React.lazy(() => import('./MermaidBlockView'))
 const mdLowlight = createLowlight(lowlightCommon)
 const MD_WINDOW_THRESHOLD = 1500
+const MAX_HIGHLIGHTED_MD_WINDOW_LINES = 4000
 const MD_WINDOW_RADIUS = 300
 const MD_WINDOW_EXPAND_STEP = 400
 
@@ -96,41 +98,30 @@ function renderTokensWithSearch(
   needle: string,
   keyPrefix: string
 ): React.ReactNode {
-  const renderPiece = (text: string, className: string | undefined, key: string): React.ReactNode => {
-    if (!needle || !text) {
-      return className ? <span key={key} className={className}>{text}</span> : text
-    }
-    const lower = text.toLowerCase()
-    let pos = 0
-    let idx = lower.indexOf(needle, pos)
-    if (idx < 0) {
-      return className ? <span key={key} className={className}>{text}</span> : text
-    }
-    const parts: React.ReactNode[] = []
-    let segIdx = 0
-    while (idx >= 0) {
-      if (idx > pos) parts.push(text.slice(pos, idx))
-      parts.push(
-        <mark
-          key={`${key}-m${segIdx}`}
-          className="rounded-xs px-0"
-          style={{ background: 'var(--desk-warning-soft)', color: 'inherit' }}
-        >
-          {text.slice(idx, idx + needle.length)}
-        </mark>
-      )
-      pos = idx + needle.length
-      segIdx += 1
-      idx = lower.indexOf(needle, pos)
-    }
-    if (pos < text.length) parts.push(text.slice(pos))
-    return className ? <span key={key} className={className}>{parts}</span> : <React.Fragment key={key}>{parts}</React.Fragment>
-  }
-
-  if (!tokens || tokens.length === 0) {
-    return fallback ? renderPiece(fallback, undefined, `${keyPrefix}-f`) : ' '
-  }
-  return tokens.map((tok, i) => renderPiece(tok.text, tok.className, `${keyPrefix}-t${i}`))
+  const slices = splitHighlightTokensForSearch(tokens, fallback, needle)
+  if (slices.length === 0) return ' '
+  return slices.map((slice, i) => {
+    const inner = slice.matched ? (
+      <mark
+        key={`${keyPrefix}-m${i}`}
+        className="rounded-xs px-0"
+        style={{ background: 'var(--desk-warning-soft)', color: 'inherit' }}
+      >
+        {slice.text}
+      </mark>
+    ) : (
+      slice.text
+    )
+    return slice.className ? (
+      <span key={`${keyPrefix}-t${i}`} className={slice.className}>
+        {inner}
+      </span>
+    ) : slice.matched ? (
+      inner
+    ) : (
+      <React.Fragment key={`${keyPrefix}-t${i}`}>{inner}</React.Fragment>
+    )
+  })
 }
 
 function computeCenteredWindow(
@@ -297,7 +288,7 @@ const MarkdownPaneViewInner: React.FC<MarkdownPaneViewProps> = ({
   const sourceTokensByLine = useMemo<HighlightLineToken[][] | null>(() => {
     if (viewMode !== 'source') return null
     const slice = sourceLines.slice(clampedWindow.start, clampedWindow.end)
-    if (slice.length > MD_WINDOW_THRESHOLD && !mdLowlight.registered('markdown')) return null
+    if (slice.length > MAX_HIGHLIGHTED_MD_WINDOW_LINES) return null
     try {
       const tree = mdLowlight.highlight('markdown', slice.join('\n')) as HighlightHastNode
       return splitHastToLineTokens(tree)

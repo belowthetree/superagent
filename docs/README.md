@@ -256,7 +256,7 @@ flowchart LR
 - [`14-路由Agent技能系统与工具使用指引.md`](./14-路由Agent技能系统与工具使用指引.md) — 渐进式技能系统（内置指引与自定义 `SKILL.md`）
 - [`15-路由通知中心与顶部下拉通知窗.md`](./15-路由通知中心与顶部下拉通知窗.md) — `ctx.notifications` 与顶部下拉通知抽屉
 - [`16-会话多Agent页签与路由协同管理.md`](./16-会话多Agent页签与路由协同管理.md) — 普通会话多 Agent 页签组（`grp-...`）与路由协同 API
-- [`20-聊天界面Agent动态分栏展示方案.md`](./20-聊天界面Agent动态分栏展示方案.md) — 聊天界面 Agent 动态分栏（Markdown/Mermaid/图片/Diff 富展示、`session.pane.*` 会话强隔离、独立懒加载存储与移动端适配，Phase 33 已实现）
+- [`20-聊天界面Agent动态分栏展示方案.md`](./20-聊天界面Agent动态分栏展示方案.md) — 聊天界面动态分栏（纯用户主动打开、Markdown/Mermaid/图片/Diff 富展示、11 项 Host/Remote RPC 与会话隔离、独立懒加载存储与移动端适配，Phase 33 已实现）
 
 ### 移动端与远程连接
 - [`17-移动端远程连接与APK客户端架构.md`](./17-移动端远程连接与APK客户端架构.md) — Android APK、Noise `NK` 端到端加密与零知识中继架构
