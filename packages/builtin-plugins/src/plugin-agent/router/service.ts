@@ -1,14 +1,19 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import {
+  DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY,
   DEFAULT_ROUTER_LIMITS,
   DEFAULT_ROUTER_SKILL_POLICY,
   DEFAULT_ROUTER_TOOL_POLICY,
   DEFAULT_SEARCH_ROUTER_ID,
   DEFAULT_SEARCH_ROUTER_TOOL_POLICY,
   MAX_MEMORY_LINES,
+  CreateSubrouterInputSchema,
   RouterAgentConfigInputSchema,
   TriggerInstanceConfigInputSchema,
+  UpdateSubrouterInputSchema,
+  isRouterEffectivelyEnabled,
   normalizeMemoryLine,
+  sanitizeRouterBriefText,
   sanitizeTriggerDetailBlocks,
   sanitizeTriggerProgressSnapshot,
   validateWithSchema,
@@ -18,7 +23,9 @@ import {
   type AgentMessageProvenance,
   type AgentSessionDetail,
   type AgentSessionMemorySnapshot,
+  type AgentSessionMeta,
   type AgentToolSummary,
+  type RestoreSubrouterOptions,
   type RouterAgentConfig,
   type RouterBuiltinPipelineSummary,
   type RouterCommandInvocation,
@@ -27,10 +34,15 @@ import {
   type RouterExecuteCommandRequest,
   type RouterExecuteCommandResult,
   type RouterHookRuntimeRecord,
+  type RouterLimits,
+  type RouterOperationalErrorCode,
+  type RouterRuntimeConfig,
   type RouterSkillDetail,
   type RouterSkillListOptions,
   type RouterSkillMeta,
+  type RouterStatusBriefTone,
   type RouterStatusSummary,
+  type RouterToolPolicy,
   type RouterTrustLevel,
   type RouterViewerDetail,
   type RouterViewerOverview,
@@ -38,6 +50,7 @@ import {
   type RouterViewerRouterSummary,
   type RouterViewerSessionSummary,
   type RouterViewerWorkspaceSummary,
+  type RouterWorkspaceScope,
   type SandboxEmitTriggerInput,
   type TriggerDetailBlock,
   type TriggerEvent,
@@ -55,11 +68,16 @@ import type {
   TriggerProviderRuntime,
   TriggerRuntimeHelpers,
 } from '@superagent/host-kernel'
-import { RouterStore } from './store'
-import { ScopeGuard } from './scope-guard'
+import { RouterStore, RouterStoreError } from './store'
+import {
+  ScopeGuard,
+  clampSubrouterScopeToParent,
+  validateSubrouterScope,
+} from './scope-guard'
 import {
   RouterHookEngine,
   renderProgressActionPrompt,
+  renderUntrustedMailboxPrompt,
   renderUntrustedNotificationActionPrompt,
 } from './hook-engine'
 import {
@@ -72,7 +90,7 @@ import { AgentCommBus } from './comm-bus'
 import { TriggerProviderRegistry } from './trigger-registry'
 import { registerRouterTools } from './router-tools'
 import { RouterSkillRegistry, formatInvokedSkillBlock } from './skill-registry'
-import { isRouterToolSummaryAllowed } from '../tool-registry'
+import { isRouterToolSummaryAllowed, matchToolPattern } from '../tool-registry'
 import { createGitLocalTriggerProvider, type GitCommandRunner } from './triggers/git-local'
 import {
   createGithubRepoTriggerProvider,
@@ -107,6 +125,229 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 7)}`
 }
 
+const APPROVAL_STRICTNESS: Record<'trusted' | 'balanced' | 'strict', number> = {
+  trusted: 0,
+  balanced: 1,
+  strict: 2,
+}
+
+function stricterApprovalPolicy(
+  a?: 'strict' | 'balanced' | 'trusted',
+  b?: 'strict' | 'balanced' | 'trusted'
+): 'strict' | 'balanced' | 'trusted' | undefined {
+  if (!a) return b
+  if (!b) return a
+  return APPROVAL_STRICTNESS[a] >= APPROVAL_STRICTNESS[b] ? a : b
+}
+
+function isToolPatternCovered(childPat: string, parentAllow: string[]): boolean {
+  if (parentAllow.includes('*')) return true
+  if (parentAllow.includes(childPat)) return true
+  const starIdx = childPat.indexOf('*')
+  if (starIdx < 0) {
+    return parentAllow.some((p) => matchToolPattern(p, childPat))
+  }
+  const childPrefix = childPat.slice(0, starIdx)
+  const childSuffix = childPat.slice(starIdx + 1)
+  return parentAllow.some((p) => {
+    const pStar = p.indexOf('*')
+    if (pStar < 0) return false
+    const pPrefix = p.slice(0, pStar)
+    const pSuffix = p.slice(pStar + 1)
+    if (pSuffix && pSuffix !== childSuffix) return false
+    return childPrefix.startsWith(pPrefix)
+  })
+}
+
+function validateToolPolicyNonEscalation(
+  parentTp: RouterToolPolicy,
+  childTp: RouterToolPolicy
+): { ok: true } | { ok: false; code: string; message: string } {
+  if (childTp.includeDesktopTools && !parentTp.includeDesktopTools) {
+    return {
+      ok: false,
+      code: 'TOOL_POLICY_ESCALATION_FORBIDDEN',
+      message: '子路由不能开启 includeDesktopTools（父路由已关闭）',
+    }
+  }
+  if (childTp.includePluginTools && !parentTp.includePluginTools) {
+    return {
+      ok: false,
+      code: 'TOOL_POLICY_ESCALATION_FORBIDDEN',
+      message: '子路由不能开启 includePluginTools（父路由已关闭）',
+    }
+  }
+  if (childTp.includeMcpTools && !parentTp.includeMcpTools) {
+    return {
+      ok: false,
+      code: 'TOOL_POLICY_ESCALATION_FORBIDDEN',
+      message: '子路由不能开启 includeMcpTools（父路由已关闭）',
+    }
+  }
+  const parentAllow =
+    Array.isArray(parentTp.allow) && parentTp.allow.length > 0
+      ? parentTp.allow
+      : DEFAULT_ROUTER_TOOL_POLICY.allow
+  for (const pat of childTp.allow ?? []) {
+    if (!isToolPatternCovered(pat, parentAllow)) {
+      return {
+        ok: false,
+        code: 'TOOL_POLICY_ESCALATION_FORBIDDEN',
+        message: `子路由 toolPolicy.allow 条目超出父路由权限范围: ${pat}`,
+      }
+    }
+  }
+  return { ok: true }
+}
+
+function validateApprovalPolicyNonEscalation(
+  parentPolicy: 'strict' | 'balanced' | 'trusted' | undefined,
+  childPolicy: 'strict' | 'balanced' | 'trusted' | undefined
+): { ok: true } | { ok: false; code: string; message: string } {
+  if (parentPolicy && childPolicy && APPROVAL_STRICTNESS[childPolicy] < APPROVAL_STRICTNESS[parentPolicy]) {
+    return {
+      ok: false,
+      code: 'APPROVAL_POLICY_ESCALATION_FORBIDDEN',
+      message: `子路由 approvalPolicy (${childPolicy}) 不能宽松于父路由 (${parentPolicy})`,
+    }
+  }
+  return { ok: true }
+}
+
+function validateLimitsNonEscalation(
+  parentLimits: RouterLimits,
+  childLimits: RouterLimits
+): { ok: true } | { ok: false; code: string; message: string } {
+  if (childLimits.maxStepsPerRun > parentLimits.maxStepsPerRun) {
+    return {
+      ok: false,
+      code: 'LIMITS_ESCALATION_FORBIDDEN',
+      message: `子路由 maxStepsPerRun (${childLimits.maxStepsPerRun}) 不能高于父路由 (${parentLimits.maxStepsPerRun})`,
+    }
+  }
+  if (childLimits.maxConcurrentRuns > parentLimits.maxConcurrentRuns) {
+    return {
+      ok: false,
+      code: 'LIMITS_ESCALATION_FORBIDDEN',
+      message: `子路由 maxConcurrentRuns (${childLimits.maxConcurrentRuns}) 不能高于父路由 (${parentLimits.maxConcurrentRuns})`,
+    }
+  }
+  if (childLimits.maxTriggersPerMinute > parentLimits.maxTriggersPerMinute) {
+    return {
+      ok: false,
+      code: 'LIMITS_ESCALATION_FORBIDDEN',
+      message: `子路由 maxTriggersPerMinute (${childLimits.maxTriggersPerMinute}) 不能高于父路由 (${parentLimits.maxTriggersPerMinute})`,
+    }
+  }
+  if (childLimits.maxDelegationDepth > parentLimits.maxDelegationDepth) {
+    return {
+      ok: false,
+      code: 'LIMITS_ESCALATION_FORBIDDEN',
+      message: `子路由 maxDelegationDepth (${childLimits.maxDelegationDepth}) 不能高于父路由 (${parentLimits.maxDelegationDepth})`,
+    }
+  }
+  return { ok: true }
+}
+
+function clampToolPolicyToParent(
+  parentTp: RouterToolPolicy,
+  childTp: RouterToolPolicy
+): RouterToolPolicy {
+  const parentAllow =
+    Array.isArray(parentTp.allow) && parentTp.allow.length > 0
+      ? parentTp.allow
+      : DEFAULT_ROUTER_TOOL_POLICY.allow
+  const filteredAllow = (childTp.allow ?? []).filter((pat) => isToolPatternCovered(pat, parentAllow))
+  const deny = Array.from(new Set([...(parentTp.deny ?? []), ...(childTp.deny ?? [])]))
+  return {
+    allow: filteredAllow.length > 0 ? filteredAllow : [...parentAllow],
+    ...(deny.length > 0 ? { deny } : {}),
+    includeDesktopTools: Boolean(childTp.includeDesktopTools && parentTp.includeDesktopTools),
+    includePluginTools: Boolean(childTp.includePluginTools && parentTp.includePluginTools),
+    includeMcpTools: Boolean(childTp.includeMcpTools && parentTp.includeMcpTools),
+  }
+}
+
+function clampLimitsToParent(parentLimits: RouterLimits, childLimits: RouterLimits): RouterLimits {
+  return {
+    maxStepsPerRun: Math.min(childLimits.maxStepsPerRun, parentLimits.maxStepsPerRun),
+    maxConcurrentRuns: Math.min(childLimits.maxConcurrentRuns, parentLimits.maxConcurrentRuns),
+    queuePolicy: childLimits.queuePolicy,
+    maxDelegationDepth: Math.min(childLimits.maxDelegationDepth, parentLimits.maxDelegationDepth),
+    maxTriggersPerMinute: Math.min(
+      childLimits.maxTriggersPerMinute,
+      parentLimits.maxTriggersPerMinute
+    ),
+  }
+}
+
+function normalizeScopeForPersistence(scope: RouterWorkspaceScope): RouterWorkspaceScope {
+  const next = structuredClone(scope)
+  for (const k of Object.keys(next) as Array<keyof typeof next>) {
+    if (next[k] === undefined) delete next[k]
+  }
+  if (next.mode !== 'explicit') delete next.workspaceIds
+  if (next.mode !== 'tags') {
+    delete next.tags
+    delete next.tagMatch
+  }
+  if (next.mode !== 'path-glob') delete next.pathPatterns
+  return next
+}
+
+function mergeRouterToolPolicyForValidation(
+  curTp: RouterToolPolicy,
+  patchTp: Partial<RouterToolPolicy> | undefined,
+  routerId: string
+): RouterToolPolicy {
+  if (!patchTp) return curTp
+  const defaultTp =
+    routerId === DEFAULT_SEARCH_ROUTER_ID
+      ? DEFAULT_SEARCH_ROUTER_TOOL_POLICY
+      : DEFAULT_ROUTER_TOOL_POLICY
+  return {
+    ...curTp,
+    ...patchTp,
+    allow:
+      Array.isArray(patchTp.allow) && patchTp.allow.length > 0
+        ? [...patchTp.allow]
+        : curTp.allow.length > 0
+          ? [...curTp.allow]
+          : [...defaultTp.allow],
+  }
+}
+
+function isInheritingRuntimeConfig(rt?: RouterRuntimeConfig): boolean {
+  if (!rt) return true
+  if (rt.providerKind === 'acp') return false
+  if (rt.runtimeId && rt.runtimeId !== 'builtin') return false
+  if (rt.providerId) return false
+  return true
+}
+
+function escapePromptXmlAttr(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+function formatSessionPreview(
+  ses: AgentSessionMeta | undefined,
+  routerName: string
+): string | undefined {
+  if (!ses) return undefined
+  const preview = sanitizeRouterBriefText(ses.lastPreview ?? '')
+  if (preview) return preview.slice(0, 80)
+  const title = ses.title?.trim()
+  if (title && title !== routerName.trim()) {
+    const clean = sanitizeRouterBriefText(title)
+    return clean ? clean.slice(0, 80) : undefined
+  }
+  return undefined
+}
+
 export class AgentRouterService extends Service implements AgentRouterServiceContract {
   static readonly provide = 'agentRouter'
   static readonly inject = ['agent', 'configPatch', 'gateway', 'sandboxHost', 'hostDeps']
@@ -137,6 +378,7 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
   private readonly progressBroadcastTimers = new Map<string, NodeJS.Timeout>()
   private readonly activeTriggersMeta = new Map<string, TriggerInstanceConfig>()
   private readonly lastViewerActiveByTrigger = new Map<string, boolean>()
+  private readonly archivingRouterIds = new Set<string>()
   private hooksBroadcastTimer: NodeJS.Timeout | null = null
   private viewerActiveLease: {
     routerId?: string
@@ -166,6 +408,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         return list.find((s) => s.id === id) ?? null
       },
       listSessions: () => ctx.agent.listSessions(),
+      getRouter: (id) => this.store.getRouterSync(id),
+      listChildRouterIds: (parentId) => this.store.listChildRouterIdsSync(parentId),
     })
     this.hookEngine = new RouterHookEngine()
     this.memoryDistiller = new RouterMemoryDistiller({
@@ -259,7 +503,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       scopeGuard: this.scopeGuard,
       hookEngine: this.hookEngine,
       getRouter: (id) => this.store.getRouter(id),
+      assertRouterOperational: (routerId) => this.assertRouterOperational(routerId),
       getActiveRouterRunCount: (routerId) => this.activeRunsByRouter.get(routerId)?.size ?? 0,
+      getEffectiveLimits: (router) => this.getEffectiveLimitsForRouter(router),
       scheduleMailboxWakeup: (routerId, preferredSessionId) => {
         this.scheduleMailboxWakeup(routerId, preferredSessionId)
       },
@@ -282,7 +528,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
           dispatchId: args.dispatchId,
         }
         const activeCount = this.activeRunsByRouter.get(args.targetRouter.id)?.size ?? 0
-        if (activeCount >= Math.max(1, args.targetRouter.limits.maxConcurrentRuns)) {
+        const targetLimits = this.getEffectiveLimitsForRouter(args.targetRouter)
+        if (activeCount >= Math.max(1, targetLimits.maxConcurrentRuns)) {
           const session = await this.resolveRouterSession(args.targetRouter, {
             correlationId: args.correlationId,
           })
@@ -346,6 +593,17 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         },
       listSkills: (routerId, skillOpts) => this.listSkills(routerId, skillOpts),
       readSkill: (skillId, routerId) => this.readSkill(skillId, routerId),
+      createSubrouter: (parentRouterId, input) => this.createSubrouter(parentRouterId, input),
+      listChildRouters: (parentRouterId, listOpts) =>
+        this.store.listChildRouters(parentRouterId, listOpts),
+      getChildRouterStats: (routerId) => this.getSubrouterQuickStats(routerId),
+      updateSubrouter: (parentRouterId, input) => this.updateSubrouter(parentRouterId, input),
+      toggleSubrouter: (parentRouterId, routerId, enabled) =>
+        this.toggleSubrouter(parentRouterId, routerId, enabled),
+      archiveSubrouter: (routerId, archiveOpts) => this.archiveSubrouter(routerId, archiveOpts),
+      restoreSubrouter: (routerId, restoreOpts) => this.restoreSubrouter(routerId, restoreOpts),
+      setStatusBrief: (routerId, briefInput) => this.setStatusBrief(routerId, briefInput),
+      listRouterSessions: (routerId, sessOpts) => this.listRouterSessions(routerId, sessOpts),
     })
 
     this.registerRpcs()
@@ -392,8 +650,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     for (const trg of triggers) {
       this.ensureTriggerStatus(trg)
       if (trg.enabled) {
-        const router = await this.store.getRouter(trg.routerId)
-        if (router?.enabled) {
+        const op = await this.assertRouterOperational(trg.routerId)
+        if (op.ok) {
           void this.startTriggerInstance(trg).catch(() => undefined)
         }
       }
@@ -442,6 +700,23 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     )
     gw.expose('router.restoreSession', (sessionId: string) =>
       this.restoreRouterSession(sessionId)
+    )
+    gw.expose('router.ensureSession', (routerId: string) => this.ensureSession(routerId))
+    gw.expose('router.archiveSubrouter', (routerId: string, opts?: { forceCancel?: boolean }) =>
+      this.archiveSubrouter(routerId, opts)
+    )
+    gw.expose('router.restoreSubrouter', (routerId: string, opts?: RestoreSubrouterOptions) =>
+      this.restoreSubrouter(routerId, opts)
+    )
+    gw.expose(
+      'router.setStatusBrief',
+      (
+        routerId: string,
+        input: { text?: string; tone?: RouterStatusBriefTone; clear?: boolean }
+      ) => this.setStatusBrief(routerId, input)
+    )
+    gw.expose('router.listRouterSessions', (routerId: string, opts?: { limit?: number }) =>
+      this.listRouterSessions(routerId, opts)
     )
     gw.expose('router.listTriggerProviders', () => this.listTriggerProviders())
     gw.expose('router.listTriggers', (routerId?: string) => this.listTriggers(routerId))
@@ -542,12 +817,940 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     return this.store.getRouter(id)
   }
 
+  getRouterSync(id: string): RouterAgentConfig | null {
+    return this.store.getRouterSync(id)
+  }
+
+  getParentToolPolicySync(routerId: string): RouterToolPolicy | undefined {
+    return this.store.getParentToolPolicySync(routerId)
+  }
+
+  isRouterEffectivelyEnabledSync(routerId: string): boolean {
+    if (this.archivingRouterIds.has(routerId)) return false
+    const router = this.store.getRouterSync(routerId)
+    if (!router) return false
+    if (router.parentRouterId && this.archivingRouterIds.has(router.parentRouterId)) {
+      return false
+    }
+    const parent = router.parentRouterId
+      ? this.store.getRouterSync(router.parentRouterId)
+      : undefined
+    return isRouterEffectivelyEnabled(router, parent)
+  }
+
+  async assertRouterOperational(
+    routerId: string
+  ): Promise<
+    | { ok: true; router: RouterAgentConfig; parent?: RouterAgentConfig }
+    | { ok: false; code: RouterOperationalErrorCode; message: string }
+  > {
+    if (this.archivingRouterIds.has(routerId)) {
+      return {
+        ok: false,
+        code: 'ROUTER_ARCHIVING',
+        message: `路由 ${routerId} 正在归档/停止中，暂不接受新任务`,
+      }
+    }
+    const router = await this.store.getRouter(routerId)
+    if (!router) {
+      return { ok: false, code: 'NOT_FOUND', message: `未找到路由: ${routerId}` }
+    }
+    if (router.archived) {
+      return {
+        ok: false,
+        code: 'SUBROUTER_ARCHIVED',
+        message: `子路由「${router.name}」已归档，处于只读状态`,
+      }
+    }
+    if (router.parentRouterId) {
+      if (this.archivingRouterIds.has(router.parentRouterId)) {
+        return {
+          ok: false,
+          code: 'ROUTER_ARCHIVING',
+          message: `父路由 ${router.parentRouterId} 正在停止/移除中`,
+        }
+      }
+      const parent = await this.store.getRouter(router.parentRouterId)
+      if (!parent) {
+        return {
+          ok: false,
+          code: 'PARENT_ROUTER_DISABLED',
+          message: `父路由 ${router.parentRouterId} 不存在，子路由「${router.name}」不可用`,
+        }
+      }
+      if (parent.archived) {
+        return {
+          ok: false,
+          code: 'PARENT_ROUTER_ARCHIVED',
+          message: `父路由「${parent.name}」已归档，子路由「${router.name}」不可用`,
+        }
+      }
+      if (!parent.enabled) {
+        return {
+          ok: false,
+          code: 'PARENT_ROUTER_DISABLED',
+          message: `父路由「${parent.name}」已停用，子路由「${router.name}」暂不可用`,
+        }
+      }
+      if (!router.enabled) {
+        return {
+          ok: false,
+          code: 'ROUTER_DISABLED',
+          message: `子路由「${router.name}」未启用`,
+        }
+      }
+      return { ok: true, router, parent }
+    }
+    if (!router.enabled) {
+      return {
+        ok: false,
+        code: 'ROUTER_DISABLED',
+        message: `路由「${router.name}」未启用`,
+      }
+    }
+    return { ok: true, router }
+  }
+
+  private async resolveSubrouterRuntimeInput(
+    subagentId?: string,
+    runtime?: Partial<RouterRuntimeConfig>
+  ): Promise<
+    | { ok: true; runtime?: RouterRuntimeConfig; sourceSubagentId?: string }
+    | { ok: false; code: string; message: string }
+  > {
+    if (subagentId && runtime) {
+      return { ok: false, code: 'INVALID_INPUT', message: 'subagentId 与 runtime 不能同时传入' }
+    }
+    const cfg = await this.ownerCtx.agent.getConfig().catch(() => null)
+    if (subagentId) {
+      const sub = (cfg?.agents?.subagents ?? []).find((s) => s.id === subagentId.trim())
+      if (!sub) {
+        return { ok: false, code: 'SUBAGENT_NOT_FOUND', message: `未找到子智能体: ${subagentId}` }
+      }
+      if (sub.enabled === false) {
+        return { ok: false, code: 'SUBAGENT_DISABLED', message: `子智能体「${sub.name}」已停用` }
+      }
+      if (sub.providerKind === 'acp') {
+        const ext = cfg?.externalRuntimes?.[sub.providerId]
+        const available = ext
+          ? ext.enabled !== false
+          : (await this.ownerCtx.agent.listRuntimes().catch(() => [])).some(
+              (r) => r.id === sub.providerId
+            )
+        if (!available) {
+          return {
+            ok: false,
+            code: 'SUBAGENT_UNAVAILABLE',
+            message: `子智能体关联的 ACP 运行时 ${sub.providerId} 当前不可用`,
+          }
+        }
+        return {
+          ok: true,
+          sourceSubagentId: sub.id,
+          runtime: {
+            runtimeId: sub.providerId,
+            providerKind: 'acp',
+            providerId: sub.providerId,
+            ...(sub.modelId ? { modelId: sub.modelId } : {}),
+            ...(sub.reasoningEffort ? { reasoningEffort: sub.reasoningEffort } : {}),
+          },
+        }
+      }
+      const llm = this.ownerCtx.get('llm')
+      const matched = llm?.listProviders().find((p) => p.id === sub.providerId && p.enabled !== false)
+      if (!matched) {
+        return {
+          ok: false,
+          code: 'SUBAGENT_UNAVAILABLE',
+          message: `子智能体关联的 LLM 提供商 ${sub.providerId} 不存在或未启用`,
+        }
+      }
+      return {
+        ok: true,
+        sourceSubagentId: sub.id,
+        runtime: {
+          runtimeId: 'builtin',
+          providerKind: 'llm',
+          providerId: sub.providerId,
+          ...(sub.modelId ? { modelId: sub.modelId } : {}),
+          ...(sub.reasoningEffort ? { reasoningEffort: sub.reasoningEffort } : {}),
+        },
+      }
+    }
+    if (runtime) {
+      const rtId = runtime.runtimeId?.trim() || 'builtin'
+      const isAcp = runtime.providerKind === 'acp' || (rtId !== 'builtin' && runtime.providerKind !== 'llm')
+      if (isAcp) {
+        const targetId = runtime.providerId?.trim() || rtId
+        const ext = cfg?.externalRuntimes?.[targetId]
+        const available = ext
+          ? ext.enabled !== false
+          : (await this.ownerCtx.agent.listRuntimes().catch(() => [])).some((r) => r.id === targetId)
+        if (!targetId || targetId === 'builtin' || !available) {
+          return {
+            ok: false,
+            code: 'RUNTIME_UNAVAILABLE',
+            message: `ACP 运行时 ${targetId} 不存在或未启用`,
+          }
+        }
+        return {
+          ok: true,
+          runtime: {
+            runtimeId: targetId,
+            providerKind: 'acp',
+            providerId: targetId,
+            ...(runtime.modelId ? { modelId: runtime.modelId } : {}),
+            ...(runtime.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+          },
+        }
+      }
+      if (runtime.providerId) {
+        const llm = this.ownerCtx.get('llm')
+        const matched = llm
+          ?.listProviders()
+          .find((p) => p.id === runtime.providerId && p.enabled !== false)
+        if (!matched) {
+          return {
+            ok: false,
+            code: 'RUNTIME_UNAVAILABLE',
+            message: `LLM 提供商 ${runtime.providerId} 不存在或未启用`,
+          }
+        }
+      }
+      return {
+        ok: true,
+        runtime: {
+          runtimeId: 'builtin',
+          ...(runtime.providerId ? { providerKind: 'llm' as const, providerId: runtime.providerId } : {}),
+          ...(runtime.modelId ? { modelId: runtime.modelId } : {}),
+          ...(runtime.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+        },
+      }
+    }
+    return { ok: true }
+  }
+
+  private async getGlobalApprovalPolicy(): Promise<'strict' | 'balanced' | 'trusted'> {
+    const cfg = await this.ownerCtx.agent.getConfig().catch(() => null)
+    return cfg?.approvalPolicy ?? 'balanced'
+  }
+
+  getEffectiveLimits(
+    router: RouterAgentConfig,
+    parent?: RouterAgentConfig | null
+  ): RouterLimits {
+    if (!parent) return router.limits
+    return clampLimitsToParent(parent.limits, router.limits)
+  }
+
+  private getEffectiveLimitsForRouter(router: RouterAgentConfig): RouterLimits {
+    if (!router.parentRouterId) return router.limits
+    const parent = this.store.getRouterSync(router.parentRouterId)
+    return this.getEffectiveLimits(router, parent)
+  }
+
+  private async syncPersistentSessionTarget(
+    r: RouterAgentConfig,
+    respectOverridden = false
+  ): Promise<void> {
+    if (!r.persistentSessionId || !this.ownerCtx.get('agent')) return
+    const target = await this.resolveRouterExecutionTarget(
+      r,
+      r.id === DEFAULT_SEARCH_ROUTER_ID
+    ).catch(() => null)
+    if (!target) return
+    const existingSes = await this.ownerCtx.agent
+      .getSession(r.persistentSessionId)
+      .catch(() => null)
+    if (!existingSes) return
+    if (respectOverridden && existingSes.routerTargetOverridden) return
+    const nextRuntime = target.runtimeId || 'builtin'
+    const runtimeChanged = existingSes.runtimeId !== nextRuntime
+    await this.ownerCtx.agent
+      .updateSessionTarget(existingSes.id, {
+        runtimeId: nextRuntime,
+        providerKind: nextRuntime === 'builtin' ? 'llm' : 'acp',
+        providerId: nextRuntime === 'builtin' ? target.providerId : nextRuntime,
+        modelId: target.model ?? (nextRuntime !== 'builtin' ? 'default' : undefined),
+        clearModelId: nextRuntime === 'builtin' && !target.model,
+        reasoningEffort: target.reasoningEffort,
+        clearReasoningEffort: !target.reasoningEffort,
+        clearModeId: nextRuntime === 'builtin' || runtimeChanged,
+        routerTargetOverridden: false,
+      })
+      .catch(() => undefined)
+  }
+
+  private async validateSubrouterConstraints(
+    parent: RouterAgentConfig,
+    candidate: {
+      scope: RouterWorkspaceScope
+      toolPolicy: RouterToolPolicy
+      approvalPolicy?: 'strict' | 'balanced' | 'trusted'
+      limits: RouterLimits
+    }
+  ): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
+    const scopeCheck = await validateSubrouterScope(parent, candidate.scope, {
+      getWorkspace: async (id) => {
+        const list = await this.ownerCtx.agent.listWorkspaces()
+        return list.find((w) => w.id === id) ?? null
+      },
+      listChildRouterIds: (parentId) => this.store.listChildRouterIdsSync(parentId),
+    })
+    if (!scopeCheck.ok) return scopeCheck
+    const tpCheck = validateToolPolicyNonEscalation(parent.toolPolicy, candidate.toolPolicy)
+    if (!tpCheck.ok) return tpCheck
+    const parentEffectivePolicy =
+      parent.approvalPolicy ?? (await this.getGlobalApprovalPolicy())
+    if (candidate.approvalPolicy !== undefined) {
+      const apCheck = validateApprovalPolicyNonEscalation(
+        parentEffectivePolicy,
+        candidate.approvalPolicy
+      )
+      if (!apCheck.ok) return apCheck
+    }
+    return validateLimitsNonEscalation(parent.limits, candidate.limits)
+  }
+
+  async createSubrouter(
+    parentRouterId: string,
+    rawInput: Record<string, unknown>
+  ): Promise<
+    | { ok: true; router: RouterAgentConfig }
+    | { ok: false; code: string; message: string }
+  > {
+    await this.readyPromise
+    const parent = await this.store.getRouter(parentRouterId)
+    if (!parent) {
+      return { ok: false, code: 'PARENT_ROUTER_NOT_FOUND', message: `未找到父路由: ${parentRouterId}` }
+    }
+    if (parent.parentRouterId) {
+      return {
+        ok: false,
+        code: 'SUBROUTER_NESTING_FORBIDDEN',
+        message: '受控子路由禁止再创建下一级子路由',
+      }
+    }
+    if (parent.archived) {
+      return { ok: false, code: 'PARENT_ROUTER_ARCHIVED', message: '父路由已归档，无法创建子路由' }
+    }
+    const parsed = CreateSubrouterInputSchema.safeParse(rawInput)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: parsed.error.issues
+          .map((i) => `${i.path.join('.') || 'input'}: ${i.message}`)
+          .join('; '),
+      }
+    }
+    const input = parsed.data
+    const rtRes = await this.resolveSubrouterRuntimeInput(input.subagentId, input.runtime)
+    if (!rtRes.ok) return rtRes
+
+    // 省略字段逐项默认继承父路由（严禁套用 RouterAgentConfigInputSchema 宽松默认值）
+    const inheritedScope: RouterWorkspaceScope = structuredClone(parent.scope)
+    inheritedScope.delegateToRouterIds = []
+    const scope: RouterWorkspaceScope = input.scope
+      ? {
+          ...(input.scope.mode ? {} : inheritedScope),
+          ...structuredClone(input.scope),
+          mode: input.scope.mode ?? inheritedScope.mode,
+          ...(input.scope.includeUngrouped === undefined
+            ? { includeUngrouped: inheritedScope.includeUngrouped }
+            : {}),
+          ...(input.scope.allowCreateWorkspace === undefined
+            ? { allowCreateWorkspace: inheritedScope.allowCreateWorkspace }
+            : {}),
+          ...(input.scope.allowedRootPaths === undefined && inheritedScope.allowedRootPaths
+            ? { allowedRootPaths: [...inheritedScope.allowedRootPaths] }
+            : {}),
+          delegateToRouterIds: input.scope.delegateToRouterIds
+            ? [...input.scope.delegateToRouterIds]
+            : [],
+        }
+      : inheritedScope
+
+    const parentTp = parent.toolPolicy
+    const toolPolicy: RouterToolPolicy = input.toolPolicy
+      ? {
+          allow:
+            Array.isArray(input.toolPolicy.allow) && input.toolPolicy.allow.length > 0
+              ? [...input.toolPolicy.allow]
+              : [...parentTp.allow],
+          ...(parentTp.deny || input.toolPolicy.deny
+            ? {
+                deny: Array.from(
+                  new Set([...(parentTp.deny ?? []), ...(input.toolPolicy.deny ?? [])])
+                ),
+              }
+            : {}),
+          includeDesktopTools:
+            input.toolPolicy.includeDesktopTools ?? parentTp.includeDesktopTools,
+          includePluginTools:
+            input.toolPolicy.includePluginTools ?? parentTp.includePluginTools,
+          includeMcpTools: input.toolPolicy.includeMcpTools ?? parentTp.includeMcpTools,
+        }
+      : structuredClone(parentTp)
+
+    const approvalPolicy = input.approvalPolicy ?? parent.approvalPolicy
+    const limits: RouterLimits = {
+      ...parent.limits,
+      ...(input.limits ?? {}),
+    }
+
+    const check = await this.validateSubrouterConstraints(parent, {
+      scope,
+      toolPolicy,
+      approvalPolicy,
+      limits,
+    })
+    if (!check.ok) return check
+
+    try {
+      const created = await this.store.createRouter({
+        name: input.name,
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        enabled: input.enabled ?? true,
+        priority: Math.min(parent.priority, 50),
+        runtime: rtRes.runtime ?? { runtimeId: 'builtin' },
+        systemPrompt: input.systemPrompt,
+        sessionStrategy: input.sessionStrategy ?? 'persistent',
+        scope,
+        toolPolicy,
+        ...(approvalPolicy ? { approvalPolicy } : {}),
+        // 子路由 memoryPolicy 固定默认关闭，防止并发蒸馏污染全局单一 memory.json
+        memoryPolicy: { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
+        ...(parent.skillPolicy ? { skillPolicy: structuredClone(parent.skillPolicy) } : {}),
+        limits,
+        parentRouterId: parent.id,
+        ...(rtRes.sourceSubagentId ? { sourceSubagentId: rtRes.sourceSubagentId } : {}),
+      })
+      this.broadcastUpdated()
+      return { ok: true, router: created }
+    } catch (err) {
+      if (err instanceof RouterStoreError) {
+        return { ok: false, code: err.code, message: err.message }
+      }
+      return {
+        ok: false,
+        code: 'ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  async updateSubrouter(
+    parentRouterId: string,
+    rawInput: Record<string, unknown>
+  ): Promise<
+    | { ok: true; router: RouterAgentConfig }
+    | { ok: false; code: string; message: string }
+  > {
+    await this.readyPromise
+    const parsed = UpdateSubrouterInputSchema.safeParse(rawInput)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: parsed.error.issues
+          .map((i) => `${i.path.join('.') || 'input'}: ${i.message}`)
+          .join('; '),
+      }
+    }
+    const input = parsed.data
+    const target = await this.store.getRouter(input.routerId)
+    if (!target || target.parentRouterId !== parentRouterId) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        message: `未找到隶属于当前路由的子路由: ${input.routerId}`,
+      }
+    }
+    if (target.archived) {
+      return {
+        ok: false,
+        code: 'SUBROUTER_ARCHIVED',
+        message: '该子路由已归档，如需收敛并恢复请调用 router.subrouter.restore',
+      }
+    }
+    const parent = await this.store.getRouter(parentRouterId)
+    if (!parent) {
+      return { ok: false, code: 'PARENT_ROUTER_NOT_FOUND', message: `未找到父路由: ${parentRouterId}` }
+    }
+
+    const rtRes =
+      input.subagentId || input.runtime
+        ? await this.resolveSubrouterRuntimeInput(input.subagentId, input.runtime)
+        : { ok: true as const }
+    if (!rtRes.ok) return rtRes
+
+    const nextScope: RouterWorkspaceScope = input.scope
+      ? normalizeScopeForPersistence({
+          ...(input.scope.mode && input.scope.mode !== target.scope.mode ? {} : target.scope),
+          ...input.scope,
+          mode: input.scope.mode ?? target.scope.mode,
+        })
+      : target.scope
+    const nextToolPolicy: RouterToolPolicy = mergeRouterToolPolicyForValidation(
+      target.toolPolicy,
+      input.toolPolicy,
+      target.id
+    )
+    const nextApprovalPolicy = input.approvalPolicy ?? target.approvalPolicy
+    const nextLimits: RouterLimits = input.limits
+      ? { ...target.limits, ...input.limits }
+      : target.limits
+
+    const check = await this.validateSubrouterConstraints(parent, {
+      scope: nextScope,
+      toolPolicy: nextToolPolicy,
+      approvalPolicy: nextApprovalPolicy,
+      limits: nextLimits,
+    })
+    if (!check.ok) return check
+
+    const patch: Partial<RouterAgentConfig> = {
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
+      ...(input.scope ? { scope: nextScope } : {}),
+      ...(input.toolPolicy ? { toolPolicy: nextToolPolicy } : {}),
+      ...(input.approvalPolicy ? { approvalPolicy: nextApprovalPolicy } : {}),
+      ...(input.limits ? { limits: nextLimits } : {}),
+    }
+    if (rtRes.runtime) {
+      patch.runtime = rtRes.runtime
+      patch.sourceSubagentId = rtRes.sourceSubagentId
+    }
+    if (input.statusBrief) {
+      if (input.statusBrief.clear) {
+        patch.statusBrief = undefined
+      } else {
+        const cleaned = sanitizeRouterBriefText(input.statusBrief.text ?? '')
+        if (!cleaned) {
+          return { ok: false, code: 'INVALID_INPUT', message: 'statusBrief.text 不能为空' }
+        }
+        patch.statusBrief = {
+          text: cleaned,
+          ...(input.statusBrief.tone ? { tone: input.statusBrief.tone } : {}),
+          updatedAt: Date.now(),
+        }
+      }
+    }
+
+    const updated = await this.store.updateRouter(target.id, patch)
+    if (!updated) {
+      return { ok: false, code: 'NOT_FOUND', message: `未找到子路由: ${target.id}` }
+    }
+    if (patch.runtime) {
+      await this.syncPersistentSessionTarget(updated, false)
+    }
+    this.broadcastUpdated()
+    return { ok: true, router: updated }
+  }
+
+  async toggleSubrouter(
+    parentRouterId: string,
+    routerId: string,
+    enabled: boolean
+  ): Promise<
+    | { ok: true; router: RouterAgentConfig }
+    | { ok: false; code: string; message: string }
+  > {
+    await this.readyPromise
+    const target = await this.store.getRouter(routerId)
+    if (!target || target.parentRouterId !== parentRouterId) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        message: `未找到隶属于当前路由的子路由: ${routerId}`,
+      }
+    }
+    if (target.archived) {
+      return {
+        ok: false,
+        code: 'SUBROUTER_ARCHIVED',
+        message: '已归档子路由不能直接启停，请先调用 router.subrouter.restore 恢复',
+      }
+    }
+    const updated = await this.store.updateRouter(routerId, { enabled })
+    if (!updated) {
+      return { ok: false, code: 'NOT_FOUND', message: `未找到子路由: ${routerId}` }
+    }
+    const triggers = await this.store.listTriggers(routerId)
+    if (!enabled) {
+      this.externalTriggerQueues.delete(routerId)
+      for (const t of triggers) {
+        await this.stopTriggerInstance(t.id)
+      }
+    } else {
+      const op = await this.assertRouterOperational(routerId)
+      if (op.ok) {
+        for (const t of triggers) {
+          if (t.enabled && this.triggerStatuses.get(t.id)?.status !== 'active') {
+            void this.startTriggerInstance(t).catch(() => undefined)
+          }
+        }
+        void this.drainRouterQueue(routerId)
+      }
+    }
+    this.broadcastUpdated()
+    return { ok: true, router: updated }
+  }
+
+  private async stopRouterRuntimeResources(routerId: string, reason: string): Promise<void> {
+    this.externalTriggerQueues.delete(routerId)
+    this.pendingMailboxWakeups.delete(routerId)
+    const triggers = await this.store.listTriggers(routerId)
+    for (const t of triggers) {
+      await this.stopTriggerInstance(t.id)
+    }
+    const agentSvc = this.ownerCtx.get('agent')
+    const clearPreReservedRuns = async () => {
+      const activeSet = this.activeRunsByRouter.get(routerId)
+      if (!activeSet || activeSet.size === 0) return
+      const runIds = Array.from(activeSet)
+      this.activeRunsByRouter.delete(routerId)
+      for (const rid of runIds) {
+        this.activeRunMeta.delete(rid)
+      }
+      if (agentSvc) {
+        await Promise.allSettled(
+          runIds.map((rid) => agentSvc.cancelRun(rid).catch(() => undefined))
+        )
+      }
+    }
+    // 先清理并取消全部预占 preRunId，防止在途 executeRouterTurn 继续通过 activeRunMeta 检查
+    await clearPreReservedRuns()
+    if (agentSvc) {
+      const allSessions = await agentSvc.listSessions().catch(() => [])
+      const routerSessions = allSessions.filter(
+        (s) => s.sessionKind === 'router' && s.routerId === routerId && !s.archived
+      )
+      await Promise.allSettled(routerSessions.map((s) => agentSvc.stopSessionRuntime(s.id)))
+      // 再次兜底清理等待期间可能残留的预占/活跃 runId
+      await clearPreReservedRuns()
+    }
+    const keyPrefix = `${routerId}:`
+    for (const key of Array.from(this.correlationSessionMap.keys())) {
+      if (key.startsWith(keyPrefix)) {
+        this.correlationSessionMap.delete(key)
+      }
+    }
+    await this.commBus.cancelInFlightDispatchesToRouter(routerId, reason)
+  }
+
+  async archiveSubrouter(
+    routerId: string,
+    opts?: { forceCancel?: boolean; callerRouterId?: string }
+  ): Promise<{ ok: boolean; router?: RouterAgentConfig; errorCode?: string; error?: string }> {
+    await this.readyPromise
+    // Step 1: 校验归属与幂等性
+    if (routerId === DEFAULT_SEARCH_ROUTER_ID) {
+      return {
+        ok: false,
+        errorCode: 'DEFAULT_ROUTER_PROTECTED',
+        error: `默认搜索路由 ${DEFAULT_SEARCH_ROUTER_ID} 不允许归档`,
+      }
+    }
+    const target = await this.store.getRouter(routerId)
+    if (!target) {
+      return { ok: false, errorCode: 'NOT_FOUND', error: `未找到路由: ${routerId}` }
+    }
+    if (!target.parentRouterId) {
+      return {
+        ok: false,
+        errorCode: 'NOT_A_SUBROUTER',
+        error: '仅受控子路由支持软归档',
+      }
+    }
+    if (opts?.callerRouterId && target.parentRouterId !== opts.callerRouterId) {
+      return {
+        ok: false,
+        errorCode: 'NOT_FOUND',
+        error: `未找到隶属于当前路由的子路由: ${routerId}`,
+      }
+    }
+    if (target.archived) {
+      return { ok: true, router: target }
+    }
+    if (this.archivingRouterIds.has(target.id)) {
+      return {
+        ok: false,
+        errorCode: 'ROUTER_ARCHIVING',
+        error: `子路由「${target.name}」正在归档中`,
+      }
+    }
+
+    // Step 2: 加排他锁；Step 3-4: 停触发器 + 全会话停机 + 在途派发收敛
+    this.archivingRouterIds.add(target.id)
+    try {
+      await this.stopRouterRuntimeResources(target.id, '目标子路由已归档')
+      // Step 5: 原子写盘软归档（保留 persistentSessionId 与全部历史会话/派发记录）
+      const archived = await this.store.updateRouter(target.id, {
+        archived: true,
+        archivedAt: Date.now(),
+        enabled: false,
+      })
+      return { ok: true, router: archived ?? target }
+    } catch (err) {
+      if (err instanceof RouterStoreError) {
+        return { ok: false, errorCode: err.code, error: err.message }
+      }
+      return {
+        ok: false,
+        errorCode: 'ERROR',
+        error: err instanceof Error ? err.message : String(err),
+      }
+    } finally {
+      // Step 6: 释放锁并广播
+      this.archivingRouterIds.delete(target.id)
+      this.broadcastUpdated()
+    }
+  }
+
+  async restoreSubrouter(
+    routerId: string,
+    opts?: RestoreSubrouterOptions & { callerRouterId?: string }
+  ): Promise<{ ok: boolean; router?: RouterAgentConfig; errorCode?: string; error?: string }> {
+    await this.readyPromise
+    const target = await this.store.getRouter(routerId)
+    if (!target) {
+      return { ok: false, errorCode: 'NOT_FOUND', error: `未找到路由: ${routerId}` }
+    }
+    if (!target.parentRouterId) {
+      return { ok: false, errorCode: 'NOT_A_SUBROUTER', error: '仅受控子路由支持恢复' }
+    }
+    if (opts?.callerRouterId && target.parentRouterId !== opts.callerRouterId) {
+      return {
+        ok: false,
+        errorCode: 'NOT_FOUND',
+        error: `未找到隶属于当前路由的子路由: ${routerId}`,
+      }
+    }
+    if (!target.archived) {
+      return { ok: true, router: target }
+    }
+    const parent = await this.store.getRouter(target.parentRouterId)
+    if (!parent) {
+      return {
+        ok: false,
+        errorCode: 'PARENT_ROUTER_NOT_FOUND',
+        error: `未找到父路由: ${target.parentRouterId}`,
+      }
+    }
+    if (parent.archived) {
+      return {
+        ok: false,
+        errorCode: 'PARENT_ROUTER_ARCHIVED',
+        error: `父路由「${parent.name}」已归档，无法恢复子路由`,
+      }
+    }
+
+    // 先合并显式覆盖字段
+    let nextScope: RouterWorkspaceScope = opts?.scope
+      ? normalizeScopeForPersistence({
+          ...(opts.scope.mode && opts.scope.mode !== target.scope.mode ? {} : target.scope),
+          ...opts.scope,
+          mode: opts.scope.mode ?? target.scope.mode,
+        })
+      : normalizeScopeForPersistence(target.scope)
+    let nextToolPolicy: RouterToolPolicy = mergeRouterToolPolicyForValidation(
+      target.toolPolicy,
+      opts?.toolPolicy,
+      target.id
+    )
+    let nextApprovalPolicy = opts?.approvalPolicy ?? target.approvalPolicy
+    let nextLimits: RouterLimits = opts?.limits
+      ? { ...target.limits, ...opts.limits }
+      : { ...target.limits }
+
+    if (opts?.clampToParent) {
+      const clampedScope = await clampSubrouterScopeToParent(parent, nextScope, {
+        getWorkspace: async (id) => {
+          const list = await this.ownerCtx.agent.listWorkspaces()
+          return list.find((w) => w.id === id) ?? null
+        },
+        listChildRouterIds: (parentId) => this.store.listChildRouterIdsSync(parentId),
+      })
+      if (!clampedScope.ok) {
+        return {
+          ok: false,
+          errorCode: clampedScope.code,
+          error: clampedScope.message,
+        }
+      }
+      nextScope = normalizeScopeForPersistence(clampedScope.scope)
+      nextToolPolicy = clampToolPolicyToParent(parent.toolPolicy, nextToolPolicy)
+      const parentEffectivePolicy =
+        parent.approvalPolicy ?? (await this.getGlobalApprovalPolicy())
+      nextApprovalPolicy =
+        nextApprovalPolicy !== undefined
+          ? stricterApprovalPolicy(parentEffectivePolicy, nextApprovalPolicy)
+          : parent.approvalPolicy
+      nextLimits = clampLimitsToParent(parent.limits, nextLimits)
+    } else {
+      const check = await this.validateSubrouterConstraints(parent, {
+        scope: nextScope,
+        toolPolicy: nextToolPolicy,
+        approvalPolicy: nextApprovalPolicy,
+        limits: nextLimits,
+      })
+      if (!check.ok) {
+        return { ok: false, errorCode: check.code, error: check.message }
+      }
+    }
+
+    try {
+      const restored = await this.store.updateRouter(target.id, {
+        archived: false,
+        enabled: true,
+        scope: nextScope,
+        toolPolicy: nextToolPolicy,
+        ...(nextApprovalPolicy ? { approvalPolicy: nextApprovalPolicy } : {}),
+        limits: nextLimits,
+      })
+      if (!restored) {
+        return { ok: false, errorCode: 'NOT_FOUND', error: `未找到子路由: ${target.id}` }
+      }
+      const op = await this.assertRouterOperational(restored.id)
+      if (op.ok) {
+        const triggers = await this.store.listTriggers(restored.id)
+        for (const t of triggers) {
+          if (t.enabled && this.triggerStatuses.get(t.id)?.status !== 'active') {
+            void this.startTriggerInstance(t).catch(() => undefined)
+          }
+        }
+        void this.drainRouterQueue(restored.id)
+      }
+      this.broadcastUpdated()
+      return { ok: true, router: restored }
+    } catch (err) {
+      if (err instanceof RouterStoreError) {
+        return { ok: false, errorCode: err.code, error: err.message }
+      }
+      return {
+        ok: false,
+        errorCode: 'ERROR',
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  async ensureSession(routerId: string): Promise<AgentSessionDetail | null> {
+    await this.readyPromise
+    const router = await this.store.getRouter(routerId)
+    if (!router) return null
+    if (router.archived) {
+      // 已归档子路由仅查找已有历史会话（优先 persistentSessionId），绝不新建空会话
+      if (router.persistentSessionId) {
+        const persisted = await this.ownerCtx.agent
+          .getSession(router.persistentSessionId)
+          .catch(() => null)
+        if (persisted && persisted.sessionKind === 'router' && persisted.routerId === router.id) {
+          return persisted
+        }
+      }
+      const sessions = await this.listRouterSessions(routerId, { limit: 1 })
+      if (sessions.length === 0) return null
+      return this.ownerCtx.agent.getSession(sessions[0].id)
+    }
+    return this.resolveRouterSession(router)
+  }
+
+  async listRouterSessions(
+    routerId: string,
+    opts?: { limit?: number }
+  ): Promise<AgentSessionMeta[]> {
+    await this.readyPromise
+    const agentSvc = this.ownerCtx.get('agent')
+    if (!agentSvc) return []
+    const all = await agentSvc.listSessions().catch(() => [])
+    const limit = opts?.limit && opts.limit > 0 ? Math.min(200, Math.floor(opts.limit)) : 100
+    return all
+      .filter((s) => s.sessionKind === 'router' && s.routerId === routerId)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit)
+  }
+
+  async setStatusBrief(
+    routerId: string,
+    input: { text?: string; tone?: RouterStatusBriefTone; clear?: boolean }
+  ): Promise<RouterAgentConfig | null> {
+    await this.readyPromise
+    const router = await this.store.getRouter(routerId)
+    if (!router) return null
+    if (router.archived) {
+      throw new Error('SUBROUTER_ARCHIVED: 已归档子路由为只读，无法更新简要状态')
+    }
+    if (input.clear) {
+      const updated = await this.store.updateRouter(routerId, { statusBrief: undefined })
+      if (updated) this.broadcastUpdated()
+      return updated
+    }
+    const text = sanitizeRouterBriefText(input.text ?? '')
+    if (!text) return router
+    const updated = await this.store.updateRouter(routerId, {
+      statusBrief: {
+        text,
+        ...(input.tone ? { tone: input.tone } : {}),
+        updatedAt: Date.now(),
+      },
+    })
+    if (updated) this.broadcastUpdated()
+    return updated
+  }
+
+  private async getSubrouterQuickStats(routerId: string): Promise<{
+    activeRuns: number
+    queuedCount: number
+    triggerCount: number
+    activeTriggerCount: number
+    sessionCount: number
+    unreadMailboxCount: number
+    effectiveEnabled: boolean
+  }> {
+    const router = await this.store.getRouter(routerId)
+    const parent = router?.parentRouterId
+      ? await this.store.getRouter(router.parentRouterId)
+      : undefined
+    const triggers = await this.store.listTriggers(routerId)
+    const sessions = await this.listRouterSessions(routerId, { limit: 200 })
+    const activeTriggerCount = triggers.filter(
+      (t) => this.triggerStatuses.get(t.id)?.status === 'active'
+    ).length
+    return {
+      activeRuns: this.activeRunsByRouter.get(routerId)?.size ?? 0,
+      queuedCount: this.externalTriggerQueues.get(routerId)?.length ?? 0,
+      triggerCount: triggers.length,
+      activeTriggerCount,
+      sessionCount: sessions.length,
+      unreadMailboxCount: await this.store.countUnreadMailbox(routerId),
+      effectiveEnabled: router ? isRouterEffectivelyEnabled(router, parent) : false,
+    }
+  }
+
   async createRouter(
     input: Partial<RouterAgentConfig> & { name: string }
   ): Promise<RouterAgentConfig> {
     await this.readyPromise
     const check = validateWithSchema(RouterAgentConfigInputSchema, input)
     if (!check.ok) throw new Error(check.error)
+    if (check.data.parentRouterId) {
+      const parent = await this.store.getRouter(check.data.parentRouterId)
+      if (parent && !parent.archived && !parent.parentRouterId) {
+        const subCheck = await this.validateSubrouterConstraints(parent, {
+          scope: check.data.scope,
+          toolPolicy: check.data.toolPolicy,
+          approvalPolicy: check.data.approvalPolicy,
+          limits: check.data.limits,
+        })
+        if (!subCheck.ok) {
+          throw new Error(`${subCheck.code}: ${subCheck.message}`)
+        }
+      }
+    }
     const created = await this.store.createRouter({
       ...check.data,
       scope: check.data.scope,
@@ -563,38 +1766,66 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     patch: Partial<RouterAgentConfig>
   ): Promise<RouterAgentConfig | null> {
     await this.readyPromise
-    const updated = await this.store.updateRouter(id, patch)
-    if (!updated) return null
-    if (patch.runtime && updated.persistentSessionId && this.ownerCtx.get('agent')) {
-      const target = await this.resolveRouterExecutionTarget(
-        updated,
-        updated.id === DEFAULT_SEARCH_ROUTER_ID
-      ).catch(() => null)
-      if (target) {
-        const existingSes = await this.ownerCtx.agent
-          .getSession(updated.persistentSessionId)
-          .catch(() => null)
-        if (existingSes) {
-          const nextRuntime = target.runtimeId || 'builtin'
-          const runtimeChanged = existingSes.runtimeId !== nextRuntime
-          await this.ownerCtx.agent
-            .updateSessionTarget(existingSes.id, {
-              runtimeId: nextRuntime,
-              providerKind: nextRuntime === 'builtin' ? 'llm' : 'acp',
-              providerId: nextRuntime === 'builtin' ? target.providerId : nextRuntime,
-              modelId: target.model ?? (nextRuntime !== 'builtin' ? 'default' : undefined),
-              clearModelId: nextRuntime === 'builtin' && !target.model,
-              reasoningEffort: target.reasoningEffort,
-              clearReasoningEffort: !target.reasoningEffort,
-              clearModeId: nextRuntime === 'builtin' || runtimeChanged,
-              routerTargetOverridden: false,
-            })
-            .catch(() => undefined)
+    const cur = await this.store.getRouter(id)
+    if (!cur) return null
+
+    const normalizedPatch: Partial<RouterAgentConfig> = { ...patch }
+    if (patch.scope) {
+      normalizedPatch.scope = normalizeScopeForPersistence({
+        ...(patch.scope.mode && patch.scope.mode !== cur.scope.mode ? {} : cur.scope),
+        ...patch.scope,
+        mode: patch.scope.mode ?? cur.scope.mode,
+      })
+    }
+    if (patch.toolPolicy) {
+      normalizedPatch.toolPolicy = mergeRouterToolPolicyForValidation(
+        cur.toolPolicy,
+        patch.toolPolicy,
+        cur.id
+      )
+    }
+
+    // 设置页允许修改已归档子路由配置，但仍须校验对父路由的不越权约束
+    if (cur.parentRouterId && (normalizedPatch.scope || normalizedPatch.toolPolicy || normalizedPatch.approvalPolicy || normalizedPatch.limits)) {
+      const parent = await this.store.getRouter(cur.parentRouterId)
+      if (parent) {
+        const nextScope: RouterWorkspaceScope = normalizedPatch.scope ?? cur.scope
+        const nextTp: RouterToolPolicy = normalizedPatch.toolPolicy ?? cur.toolPolicy
+        const nextAp = normalizedPatch.approvalPolicy ?? cur.approvalPolicy
+        const nextLimits: RouterLimits = normalizedPatch.limits
+          ? { ...cur.limits, ...normalizedPatch.limits }
+          : cur.limits
+        const check = await this.validateSubrouterConstraints(parent, {
+          scope: nextScope,
+          toolPolicy: nextTp,
+          approvalPolicy: nextAp,
+          limits: nextLimits,
+        })
+        if (!check.ok) {
+          throw new Error(`${check.code}: ${check.message}`)
         }
       }
     }
+
+    const updated = await this.store.updateRouter(id, normalizedPatch)
+    if (!updated) return null
+
+    if (patch.runtime) {
+      await this.syncPersistentSessionTarget(updated, false)
+      // 父路由修改 runtime 时，联动更新默认继承模式的未归档子路由持久会话
+      if (!updated.parentRouterId) {
+        const children = await this.store.listChildRouters(updated.id, { includeArchived: false })
+        for (const child of children) {
+          if (isInheritingRuntimeConfig(child.runtime)) {
+            await this.syncPersistentSessionTarget(child, true)
+          }
+        }
+      }
+    }
+
     const triggers = await this.store.listTriggers(id)
-    if (!updated.enabled) {
+    const op = await this.assertRouterOperational(id)
+    if (!op.ok) {
       for (const t of triggers) {
         await this.stopTriggerInstance(t.id)
       }
@@ -605,21 +1836,80 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         }
       }
     }
+
+    // 级联处理顶层父路由启停（绝不改写子路由自身 enabled 字段）
+    if (!updated.parentRouterId) {
+      const children = await this.store.listChildRouters(updated.id, { includeArchived: false })
+      for (const child of children) {
+        const childTriggers = await this.store.listTriggers(child.id)
+        if (!updated.enabled || updated.archived) {
+          this.externalTriggerQueues.delete(child.id)
+          for (const ct of childTriggers) {
+            await this.stopTriggerInstance(ct.id)
+          }
+        } else if (child.enabled) {
+          for (const ct of childTriggers) {
+            if (ct.enabled && this.triggerStatuses.get(ct.id)?.status !== 'active') {
+              void this.startTriggerInstance(ct).catch(() => undefined)
+            }
+          }
+          void this.drainRouterQueue(child.id)
+        }
+      }
+    }
+
     this.broadcastUpdated()
     return updated
   }
 
   async deleteRouter(id: string): Promise<boolean> {
     await this.readyPromise
-    const triggers = await this.store.listTriggers(id)
-    for (const t of triggers) {
-      await this.stopTriggerInstance(t.id)
-      await this.store.deleteTrigger(t.id)
-      this.triggerStatuses.delete(t.id)
+    if (id === DEFAULT_SEARCH_ROUTER_ID) {
+      throw new RouterStoreError(
+        'DEFAULT_ROUTER_PROTECTED',
+        `默认搜索路由 ${DEFAULT_SEARCH_ROUTER_ID} 不允许物理删除`
+      )
     }
-    const ok = await this.store.deleteRouter(id)
-    if (ok) this.broadcastUpdated()
-    return ok
+    const existing = await this.store.getRouter(id)
+    if (!existing) return false
+
+    const children = await this.store.listChildRouters(id, { includeArchived: true })
+    const allIds = [...children.map((c) => c.id), id]
+    for (const rid of allIds) {
+      this.archivingRouterIds.add(rid)
+    }
+    try {
+      for (const rid of allIds) {
+        await this.stopRouterRuntimeResources(rid, '所属路由已删除')
+        const triggers = await this.store.listTriggers(rid)
+        for (const t of triggers) {
+          await this.store.deleteTrigger(t.id)
+          this.triggerStatuses.delete(t.id)
+        }
+      }
+      // 归档保留相关活跃路由会话（不删历史）
+      const agentSvc = this.ownerCtx.get('agent')
+      if (agentSvc) {
+        const allSessions = await agentSvc.listSessions().catch(() => [])
+        const idSet = new Set(allIds)
+        const toArchive = allSessions.filter(
+          (s) => s.sessionKind === 'router' && s.routerId && idSet.has(s.routerId) && !s.archived
+        )
+        await Promise.allSettled(
+          toArchive.map((s) => agentSvc.archiveSession(s.id, true).catch(() => undefined))
+        )
+      }
+      for (const child of children) {
+        await this.store.deleteRouter(child.id)
+      }
+      const ok = await this.store.deleteRouter(id)
+      if (ok) this.broadcastUpdated()
+      return ok
+    } finally {
+      for (const rid of allIds) {
+        this.archivingRouterIds.delete(rid)
+      }
+    }
   }
 
   // ---- Trigger Provider & Instance Management ----
@@ -685,6 +1975,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     if (!check.ok) throw new Error(check.error)
     const router = await this.store.getRouter(check.data.routerId)
     if (!router) throw new Error(`未找到目标路由: ${check.data.routerId}`)
+    if (router.archived) {
+      throw new Error(`SUBROUTER_ARCHIVED: 子路由「${router.name}」已归档，禁止创建触发器`)
+    }
     const validatedConfig = this.validateTriggerConfig(check.data.providerType, check.data.config)
 
     const created = await this.store.createTrigger({
@@ -692,7 +1985,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       config: validatedConfig,
     })
     this.ensureTriggerStatus(created)
-    if (created.enabled && router.enabled) {
+    const op = await this.assertRouterOperational(created.routerId)
+    if (created.enabled && op.ok) {
       await this.startTriggerInstance(created)
     }
     this.broadcastUpdated()
@@ -706,6 +2000,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     await this.readyPromise
     const cur = await this.store.getTrigger(id)
     if (!cur) return null
+    const targetRouterId = patch.routerId ?? cur.routerId
+    const targetRouter = await this.store.getRouter(targetRouterId)
+    if (targetRouter?.archived) {
+      throw new Error(`SUBROUTER_ARCHIVED: 子路由「${targetRouter.name}」已归档，禁止修改触发器`)
+    }
     const nextProviderType = patch.providerType ?? cur.providerType
     const nextConfig =
       patch.config !== undefined
@@ -718,8 +2017,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     })
     if (!updated) return null
     await this.stopTriggerInstance(id)
-    const router = await this.store.getRouter(updated.routerId)
-    if (updated.enabled && router?.enabled) {
+    const op = await this.assertRouterOperational(updated.routerId)
+    if (updated.enabled && op.ok) {
       await this.startTriggerInstance(updated)
     }
     this.broadcastUpdated()
@@ -728,6 +2027,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
   async toggleTrigger(id: string, enabled: boolean): Promise<TriggerInstanceConfig | null> {
     await this.readyPromise
+    const cur = await this.store.getTrigger(id)
+    if (!cur) return null
+    const targetRouter = await this.store.getRouter(cur.routerId)
+    if (targetRouter?.archived) {
+      throw new Error(`SUBROUTER_ARCHIVED: 子路由「${targetRouter.name}」已归档，禁止启停触发器`)
+    }
     const updated = await this.store.updateTrigger(id, { enabled })
     if (!updated) return null
     if (!enabled) {
@@ -735,8 +2040,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       const st = this.ensureTriggerStatus(updated)
       st.status = 'paused'
     } else {
-      const router = await this.store.getRouter(updated.routerId)
-      if (router?.enabled) {
+      const op = await this.assertRouterOperational(updated.routerId)
+      if (op.ok) {
         await this.startTriggerInstance(updated)
       }
     }
@@ -760,6 +2065,14 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     await this.readyPromise
     const trg = await this.store.getTrigger(id)
     if (!trg) return { ok: false, summary: `未找到触发器 ${id}`, error: 'NOT_FOUND' }
+    const ownerRouter = await this.store.getRouter(trg.routerId)
+    if (ownerRouter?.archived) {
+      return {
+        ok: false,
+        summary: `子路由「${ownerRouter.name}」已归档，无法探测触发器`,
+        error: 'SUBROUTER_ARCHIVED',
+      }
+    }
     const provider = this.triggerRegistry.get(trg.providerType)
     if (!provider) {
       return {
@@ -982,9 +2295,10 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     return this.hookEngine.processTriggerEvent(event, trigger, {
       scopeGuard: this.scopeGuard,
       getRouter: (id) => this.store.getRouter(id),
+      assertRouterOperational: (routerId) => this.assertRouterOperational(routerId),
       getTrigger: (id) => this.store.getTrigger(id),
       disableOnceTrigger: async (id) => {
-        await this.toggleTrigger(id, false)
+        await this.toggleTrigger(id, false).catch(() => undefined)
       },
       dispatchToRouter: async ({ router, trigger: trg, event: ev, prompt }) => {
         const turn: QueuedTriggerTurn = {
@@ -1004,8 +2318,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
           trigger: trg,
         }
         const activeCount = this.activeRunsByRouter.get(router.id)?.size ?? 0
-        if (activeCount >= Math.max(1, router.limits.maxConcurrentRuns)) {
-          this.enqueueExternalTurn(router.id, turn, router.limits.queuePolicy)
+        const routerLimits = this.getEffectiveLimitsForRouter(router)
+        if (activeCount >= Math.max(1, routerLimits.maxConcurrentRuns)) {
+          this.enqueueExternalTurn(router.id, turn, routerLimits.queuePolicy)
           this.broadcastUpdated()
           return
         }
@@ -1034,6 +2349,10 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
     if (!target || !target.enabled) {
       return { ok: true, dropped: true, error: `无已启用的触发器订阅 ${payload.providerType}` }
+    }
+    const op = await this.assertRouterOperational(payload.routerId ?? target.routerId)
+    if (!op.ok) {
+      return { ok: true, dropped: true, error: op.message }
     }
     const event: TriggerEvent = {
       eventId: makeId('evt'),
@@ -1113,10 +2432,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
 
   private async drainRouterQueue(routerId: string): Promise<void> {
     if (this.disposed) return
-    const router = await this.store.getRouter(routerId)
-    if (!router || !router.enabled) return
+    const op = await this.assertRouterOperational(routerId)
+    if (!op.ok) return
+    const router = op.router
     const activeCount = this.activeRunsByRouter.get(routerId)?.size ?? 0
-    if (activeCount >= Math.max(1, router.limits.maxConcurrentRuns)) return
+    const routerLimits = this.getEffectiveLimits(router, op.parent)
+    if (activeCount >= Math.max(1, routerLimits.maxConcurrentRuns)) return
 
     // P1-3 / P1-4：按会话顺序批处理消费未读 Mailbox 回执（永不 drop，直至全部排空）
     const pendingSessions = this.pendingMailboxWakeups.get(routerId)
@@ -1133,13 +2454,19 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       if (this.disposed || !this.ownerCtx.get('agent')) return
       if (unread.length > 0) {
         const hasUntrusted = unread.some((m) => m.trustLevel === 'untrusted-trigger')
-        const lines = unread.map((m, idx) => {
-          const tabTag = m.tabLabel
-            ? ` (${m.tabLabel}${m.tabOrder !== undefined ? `#${m.tabOrder + 1}` : ''})`
-            : ''
-          return `${idx + 1}. [${m.fromKind}:${m.fromId}${tabTag}] ${m.summary}\n${m.content}`
-        })
-        const prompt = `收到 ${unread.length} 条子会话/委托回执（Mailbox）：\n\n${lines.join('\n\n')}\n\n请基于以上结果向用户或后续步骤汇总处理。`
+        let prompt: string
+        if (hasUntrusted) {
+          prompt = `收到 ${unread.length} 条包含不可信外部来源的回执/上报（Mailbox）：\n\n${renderUntrustedMailboxPrompt(unread)}\n\n请审慎基于以上客观信息向用户或后续步骤汇总处理。`
+        } else {
+          const lines = unread.map((m, idx) => {
+            const tabTag = m.tabLabel
+              ? ` (${m.tabLabel}${m.tabOrder !== undefined ? `#${m.tabOrder + 1}` : ''})`
+              : ''
+            const fromTag = m.fromRouterName ? `${m.fromRouterName}(${m.fromId})` : m.fromId
+            return `${idx + 1}. [${m.fromKind}:${fromTag}${tabTag}] ${m.summary}\n${m.content}`
+          })
+          prompt = `收到 ${unread.length} 条子会话/委托回执（Mailbox）：\n\n${lines.join('\n\n')}\n\n请基于以上结果向用户或后续步骤汇总处理。`
+        }
         await this.executeRouterTurn(router, {
           routerId: router.id,
           prompt,
@@ -1245,7 +2572,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     router: RouterAgentConfig,
     isSearchEntry: boolean,
     req?: AgentSendMessageRequest,
-    opts?: { allowRequestTargetOverride?: boolean; session?: AgentSessionDetail | null }
+    opts?: {
+      allowRequestTargetOverride?: boolean
+      session?: AgentSessionDetail | null
+      visitedIds?: Set<string>
+    }
   ): Promise<{
     runtimeId: string
     providerId?: string
@@ -1377,7 +2708,23 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
     }
 
-    // 3) 继承模式：搜索入口/默认搜索路由优先继承 searchAgent（支持 LLM 与已启用的 ACP）
+    // 3) 继承模式：子路由默认递归继承父路由运行时；搜索入口/默认搜索路由继承 searchAgent
+    if (router.parentRouterId && isInheritingRuntimeConfig(router.runtime)) {
+      const visited = opts?.visitedIds ?? new Set<string>()
+      if (!visited.has(router.parentRouterId)) {
+        visited.add(router.id)
+        const parent = await this.store.getRouter(router.parentRouterId)
+        if (parent) {
+          return this.resolveRouterExecutionTarget(
+            parent,
+            parent.id === DEFAULT_SEARCH_ROUTER_ID,
+            req,
+            { allowRequestTargetOverride: false, session: null, visitedIds: visited }
+          )
+        }
+      }
+    }
+
     if (isSearchEntry || router.id === DEFAULT_SEARCH_ROUTER_ID) {
       const cfg = await this.ownerCtx.agent.getConfig()
       const binding = cfg.agents?.searchAgent
@@ -1446,6 +2793,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     isSearchEntry = false,
     allowRequestTargetOverride = false
   ): Promise<AgentSendMessageResult> {
+    if (this.disposed || !this.isRouterEffectivelyEnabledSync(router.id)) {
+      throw new Error('ROUTER_ARCHIVING: 路由不可用或正在归档')
+    }
     const session = await this.resolveRouterSession(router, {
       preferredSessionId: turn.sessionId,
       correlationId: turn.correlationId,
@@ -1539,12 +2889,60 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
           : DEFAULT_ROUTER_TOOL_POLICY
       const toolPolicy =
         router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : defaultTp
+      const parentRouter = router.parentRouterId
+        ? await this.store.getRouter(router.parentRouterId)
+        : null
+      const globalPolicy = cfg?.approvalPolicy ?? 'balanced'
+      const effectiveApprovalPolicy = parentRouter
+        ? stricterApprovalPolicy(
+            parentRouter.approvalPolicy ?? globalPolicy,
+            router.approvalPolicy ?? globalPolicy
+          )
+        : router.approvalPolicy
+      const effectiveLimits = this.getEffectiveLimits(router, parentRouter)
       const allowedTools = this.getAllowedToolsForRouter(router, cfg, target.runtimeId)
       const skillsPromptBlock = this.skillRegistry.formatPromptBlock(router, allowedTools)
       if (skillsPromptBlock) {
         effectiveSystemPrompt = effectiveSystemPrompt
           ? `${effectiveSystemPrompt}\n\n${skillsPromptBlock}`
           : skillsPromptBlock
+      }
+      if (!router.parentRouterId) {
+        const allChildren = await this.store.listChildRouters(router.id, {
+          includeArchived: true,
+        })
+        const activeChildren = allChildren.filter((c) => !c.archived)
+        const archivedCount = allChildren.length - activeChildren.length
+        if (activeChildren.length > 0 || archivedCount > 0) {
+          const lines = activeChildren.map((c) => {
+            const brief = c.statusBrief?.text
+              ? ` | 简要情况: ${escapePromptXmlAttr(c.statusBrief.text)}`
+              : ''
+            return `- routerId="${escapePromptXmlAttr(c.id)}" | 名称: ${escapePromptXmlAttr(c.name)} | enabled: ${c.enabled}${brief}`
+          })
+          const block = [
+            '<managed_subrouters>',
+            `当前受控子路由（活跃 ${activeChildren.length} 个，已归档 ${archivedCount} 个）：`,
+            ...(lines.length > 0 ? lines : ['- （暂无活跃子路由）']),
+            '提示：可调用 router.subrouter.* 管理子路由（删除请使用 router.subrouter.archive 软归档保留历史），派发任务请调用 router.comm.delegate_router。',
+            '</managed_subrouters>',
+          ].join('\n')
+          effectiveSystemPrompt = effectiveSystemPrompt
+            ? `${effectiveSystemPrompt}\n\n${block}`
+            : block
+        }
+      } else if (parentRouter) {
+        const parentBlock = [
+          '<parent_router_context>',
+          `你当前是受控子路由（parentRouterId="${escapePromptXmlAttr(parentRouter.id)}"，父路由名称: "${escapePromptXmlAttr(parentRouter.name)}"）。`,
+          '- 禁止尝试创建下一级子路由；',
+          '- 请使用 router.parent.report（非阻塞上报进度/阻塞/结果）或 router.parent.ask（向父路由请示决策）与父路由协同；',
+          '- 可使用 router.status.set 更新自身简要情况行，便于用户与父路由快速了解进展。',
+          '</parent_router_context>',
+        ].join('\n')
+        effectiveSystemPrompt = effectiveSystemPrompt
+          ? `${effectiveSystemPrompt}\n\n${parentBlock}`
+          : parentBlock
       }
       const enabledSubagents = (cfg?.agents?.subagents ?? []).filter((s) => s.enabled !== false)
       if (enabledSubagents.length > 0) {
@@ -1572,8 +2970,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
             : turnSystemHint
         }
       }
-      if (this.disposed || !this.activeRunMeta.has(preRunId)) {
-        throw new Error('Router run aborted')
+      if (
+        this.disposed ||
+        !this.activeRunMeta.has(preRunId) ||
+        !this.isRouterEffectivelyEnabledSync(router.id)
+      ) {
+        throw new Error('ROUTER_ARCHIVING: 路由已停用或正在归档，已中止启动新回合')
       }
 
       sendRes = await this.ownerCtx.agent.sendMessage({
@@ -1595,12 +2997,18 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         visitedRouterIds: turn.visitedRouterIds,
         internalRouterRun: {
           routerId: router.id,
+          isSubrouter: Boolean(router.parentRouterId),
+          ...(parentRouter ? { parentRouterId: parentRouter.id, parentToolPolicy: parentRouter.toolPolicy } : {}),
+          useLiveToolPolicy: true,
           systemPrompt: effectiveSystemPrompt,
           ...(turnSystemHint ? { turnSystemHint } : {}),
           toolPolicy,
           skillsEnabled: router.skillPolicy?.enabled !== false,
-          maxSteps: Math.max(1, router.limits?.maxStepsPerRun ?? DEFAULT_ROUTER_LIMITS.maxStepsPerRun),
-          approvalPolicy: router.approvalPolicy,
+          maxSteps: Math.max(
+            1,
+            effectiveLimits?.maxStepsPerRun ?? DEFAULT_ROUTER_LIMITS.maxStepsPerRun
+          ),
+          approvalPolicy: effectiveApprovalPolicy,
           trustLevel: turn.trustLevel,
           traceId: turn.traceId,
           correlationId: turn.correlationId,
@@ -1694,10 +3102,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     req: AgentSendMessageRequest
   ): Promise<AgentSendMessageResult> {
     await this.readyPromise
-    const router = await this.store.getRouter(routerId)
-    if (!router || !router.enabled) {
-      throw new Error(`搜索路由 ${routerId} 不存在或未启用`)
+    const op = await this.assertRouterOperational(routerId)
+    if (!op.ok) {
+      throw new Error(`${op.code}: ${op.message}`)
     }
+    const router = op.router
     return this.executeRouterTurn(
       router,
       {
@@ -1725,10 +3134,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     req: AgentSendMessageRequest
   ): Promise<AgentSendMessageResult> {
     await this.readyPromise
-    const router = await this.store.getRouter(routerId)
-    if (!router || !router.enabled) {
-      throw new Error(`路由 Agent ${routerId} 不存在或未启用`)
+    const op = await this.assertRouterOperational(routerId)
+    if (!op.ok) {
+      throw new Error(`${op.code}: ${op.message}`)
     }
+    const router = op.router
     return this.executeRouterTurn(
       router,
       {
@@ -1762,10 +3172,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     }
   ): Promise<{ sessionId: string; runId?: string; queued?: boolean }> {
     await this.readyPromise
-    const router = await this.store.getRouter(routerId)
-    if (!router || !router.enabled) {
-      throw new Error(`路由 Agent ${routerId} 不存在或未启用`)
+    const op = await this.assertRouterOperational(routerId)
+    if (!op.ok) {
+      throw new Error(`${op.code}: ${op.message}`)
     }
+    const router = op.router
     const trustLevel: RouterTrustLevel = input.trustLevel ?? 'trusted-user'
     const isUntrusted = trustLevel === 'untrusted-trigger'
     const effectivePrompt = isUntrusted
@@ -1794,7 +3205,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       visitedRouterIds: [router.id],
     }
     const activeCount = this.activeRunsByRouter.get(router.id)?.size ?? 0
-    if (activeCount >= Math.max(1, router.limits.maxConcurrentRuns)) {
+    const routerLimits = this.getEffectiveLimitsForRouter(router)
+    if (activeCount >= Math.max(1, routerLimits.maxConcurrentRuns)) {
       const session = await this.resolveRouterSession(router)
       turn.sessionId = session.id
       this.enqueueExternalTurn(router.id, turn, 'queue')
@@ -1815,10 +3227,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     if (!cmdName) {
       return { ok: false, command: '', message: '指令名称不能为空' }
     }
-    const router = await this.store.getRouter(req.routerId)
-    if (!router || !router.enabled) {
-      throw new Error(`路由 Agent ${req.routerId} 不存在或未启用`)
+    const op = await this.assertRouterOperational(req.routerId)
+    if (!op.ok) {
+      throw new Error(`${op.code}: ${op.message}`)
     }
+    const router = op.router
     if (cmdName !== 'new' && cmdName !== 'clear' && cmdName !== 'compact') {
       return {
         ok: false,
@@ -1991,6 +3404,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     }
     const router = await this.store.getRouter(target.routerId)
     if (!router) return null
+    if (router.archived) {
+      throw new Error(`SUBROUTER_ARCHIVED: 子路由「${router.name}」已归档，禁止修改会话指针`)
+    }
     const displacedId =
       router.sessionStrategy === 'persistent' &&
       router.persistentSessionId &&
@@ -2037,13 +3453,67 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     await this.readyPromise
     const routers = await this.store.listRouters()
     const triggers = await this.store.listTriggers()
+    const byId = new Map(routers.map((r) => [r.id, r]))
+    const agentSvc = this.ownerCtx.get('agent')
+    const agentStatus = agentSvc?.getStatus()
+    const sessions = agentSvc ? await agentSvc.listSessions().catch(() => []) : []
+    const activeBySession = new Map((agentStatus?.activeRuns ?? []).map((r) => [r.sessionId, r]))
+    const latestSessionByRouter = new Map<string, AgentSessionMeta>()
+    for (const s of sessions) {
+      if (s.sessionKind !== 'router' || !s.routerId) continue
+      const prev = latestSessionByRouter.get(s.routerId)
+      if (!prev || s.updatedAt > prev.updatedAt) {
+        latestSessionByRouter.set(s.routerId, s)
+      }
+    }
+
     let activeRunCount = 0
     let queuedEventCount = 0
-    const routerRows = []
+    const routerRows: RouterStatusSummary['routers'] = []
     for (const r of routers) {
+      const parent = r.parentRouterId ? byId.get(r.parentRouterId) : undefined
+      const effectiveEnabled =
+        !this.archivingRouterIds.has(r.id) &&
+        !(r.parentRouterId && this.archivingRouterIds.has(r.parentRouterId)) &&
+        isRouterEffectivelyEnabled(r, parent)
+      const children = routers.filter((c) => c.parentRouterId === r.id)
+      const activeChildren = children.filter((c) => !c.archived)
+      const archivedChildren = children.filter((c) => Boolean(c.archived))
+      const activeChildRouterCount = activeChildren.filter(
+        (c) => (this.activeRunsByRouter.get(c.id)?.size ?? 0) > 0
+      ).length
+
       const ar = this.activeRunsByRouter.get(r.id)?.size ?? 0
       const qc = this.externalTriggerQueues.get(r.id)?.length ?? 0
       const mb = await this.store.countUnreadMailbox(r.id)
+      let waitingApprovalCount = 0
+      let hasError = false
+      let selfRunStatus: RouterStatusSummary['routers'][number]['selfRunStatus'] = 'idle'
+      for (const s of sessions) {
+        if (s.sessionKind === 'router' && s.routerId === r.id) {
+          const run = activeBySession.get(s.id)
+          if (run?.status === 'waiting-approval') {
+            waitingApprovalCount += 1
+            selfRunStatus = 'waiting-approval'
+          } else if (run?.status === 'running' && selfRunStatus === 'idle') {
+            selfRunStatus = 'running'
+          } else if (run?.status === 'error') {
+            hasError = true
+            if (selfRunStatus === 'idle') selfRunStatus = 'error'
+          }
+        }
+      }
+      if (selfRunStatus === 'idle' && ar > 0) selfRunStatus = 'running'
+      if (selfRunStatus === 'idle' && qc > 0) selfRunStatus = 'queued'
+      for (const t of triggers) {
+        if (t.routerId === r.id && this.ensureTriggerStatus(t).status === 'error') {
+          hasError = true
+        }
+      }
+      const latestSes =
+        (r.persistentSessionId ? sessions.find((s) => s.id === r.persistentSessionId) : undefined) ??
+        latestSessionByRouter.get(r.id)
+
       activeRunCount += ar
       queuedEventCount += qc
       routerRows.push({
@@ -2053,12 +3523,26 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         activeRuns: ar,
         queuedCount: qc,
         unreadMailboxCount: mb,
+        ...(r.parentRouterId ? { parentRouterId: r.parentRouterId } : {}),
+        ...(r.archived ? { archived: true } : {}),
+        ...(r.archivedAt !== undefined ? { archivedAt: r.archivedAt } : {}),
+        effectiveEnabled,
+        childRouterCount: activeChildren.length,
+        archivedChildRouterCount: archivedChildren.length,
+        activeChildRouterCount,
+        selfRunStatus,
+        waitingApprovalCount,
+        hasError,
+        ...(r.statusBrief ? { statusBrief: r.statusBrief } : {}),
+        ...(formatSessionPreview(latestSes, r.name)
+          ? { lastSessionPreview: formatSessionPreview(latestSes, r.name) }
+          : {}),
       })
     }
     const triggerStatuses = triggers.map((t) => ({ ...this.ensureTriggerStatus(t) }))
     return {
       routerCount: routers.length,
-      enabledRouterCount: routers.filter((r) => r.enabled).length,
+      enabledRouterCount: routerRows.filter((r) => r.effectiveEnabled).length,
       triggerCount: triggers.length,
       activeTriggerCount: triggerStatuses.filter((t) => t.status === 'active').length,
       errorTriggerCount: triggerStatuses.filter((t) => t.status === 'error').length,
@@ -2104,9 +3588,15 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         : DEFAULT_ROUTER_TOOL_POLICY
     const toolPolicy =
       router.toolPolicy?.allow?.length > 0 ? router.toolPolicy : defaultTp
+    const isSubrouter = Boolean(router.parentRouterId)
+    const parentToolPolicy = isSubrouter
+      ? this.store.getParentToolPolicySync(router.id)
+      : undefined
     return this.ownerCtx.agent.listTools().filter((tool) =>
       isRouterToolSummaryAllowed(tool, {
         toolPolicy,
+        isSubrouter,
+        parentToolPolicy,
         skillsEnabled: router.skillPolicy?.enabled !== false,
         toolsConfig: cfg?.tools,
         runtimeId,
@@ -2223,11 +3713,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     router: RouterAgentConfig,
     enabledSkillCount?: number
   ): RouterBuiltinPipelineSummary {
+    const effectiveLimits = this.getEffectiveLimitsForRouter(router)
     return {
-      maxTriggersPerMinute: router.limits.maxTriggersPerMinute,
-      maxConcurrentRuns: router.limits.maxConcurrentRuns,
-      queuePolicy: router.limits.queuePolicy,
-      maxDelegationDepth: router.limits.maxDelegationDepth,
+      maxTriggersPerMinute: effectiveLimits.maxTriggersPerMinute,
+      maxConcurrentRuns: effectiveLimits.maxConcurrentRuns,
+      queuePolicy: effectiveLimits.queuePolicy,
+      maxDelegationDepth: effectiveLimits.maxDelegationDepth,
       approvalPolicy: router.approvalPolicy ?? 'balanced',
       untrustedTaintClamped: true,
       scopeMode: router.scope.mode,
@@ -2267,6 +3758,136 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     return out
   }
 
+  private async buildViewerRouterSummary(
+    router: RouterAgentConfig,
+    sharedCtx: {
+      routers: RouterAgentConfig[]
+      byId: Map<string, RouterAgentConfig>
+      triggers: TriggerInstanceConfig[]
+      workspaces: Awaited<ReturnType<Context['agent']['listWorkspaces']>>
+      sessions: AgentSessionMeta[]
+      activeBySession: Map<string, ReturnType<Context['agent']['getStatus']>['activeRuns'][number]>
+    }
+  ): Promise<RouterViewerRouterSummary> {
+    const parent = router.parentRouterId ? sharedCtx.byId.get(router.parentRouterId) : undefined
+    const effectiveEnabled =
+      !this.archivingRouterIds.has(router.id) &&
+      !(router.parentRouterId && this.archivingRouterIds.has(router.parentRouterId)) &&
+      isRouterEffectivelyEnabled(router, parent)
+    const children = sharedCtx.routers.filter((c) => c.parentRouterId === router.id)
+    const activeChildren = children.filter((c) => !c.archived)
+    const archivedChildren = children.filter((c) => Boolean(c.archived))
+    const activeChildRouterCount = activeChildren.filter(
+      (c) => (this.activeRunsByRouter.get(c.id)?.size ?? 0) > 0
+    ).length
+    const scopedWs: typeof sharedCtx.workspaces = []
+    for (const ws of sharedCtx.workspaces) {
+      if (await this.scopeGuard.isWorkspaceInScope(router, ws)) {
+        scopedWs.push(ws)
+      }
+    }
+    const scopedWsIds = new Set(scopedWs.map((w) => w.id))
+    const allowUngrouped = await this.scopeGuard.isUngroupedAllowed(router)
+    const scopedSessions = sharedCtx.sessions.filter((s) => {
+      if (s.archived || s.tabArchived) return false
+      if (s.sessionKind === 'router') return s.routerId === router.id
+      if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
+      return allowUngrouped
+    })
+    let activeSessionCount = 0
+    let waitingApprovalCount = 0
+    let hasError = false
+    let selfRunStatus: RouterViewerRouterSummary['selfRunStatus'] = 'idle'
+    for (const s of scopedSessions) {
+      const run = sharedCtx.activeBySession.get(s.id)
+      if (run) {
+        activeSessionCount += 1
+        if (run.status === 'waiting-approval') {
+          waitingApprovalCount += 1
+          if (s.sessionKind === 'router') selfRunStatus = 'waiting-approval'
+        } else if (
+          run.status === 'running' &&
+          s.sessionKind === 'router' &&
+          selfRunStatus === 'idle'
+        ) {
+          selfRunStatus = 'running'
+        } else if (run.status === 'error') {
+          hasError = true
+          if (s.sessionKind === 'router' && selfRunStatus === 'idle') selfRunStatus = 'error'
+        }
+      }
+    }
+    if (selfRunStatus === 'idle' && (this.activeRunsByRouter.get(router.id)?.size ?? 0) > 0) {
+      selfRunStatus = 'running'
+    }
+    if (selfRunStatus === 'idle' && (this.externalTriggerQueues.get(router.id)?.length ?? 0) > 0) {
+      selfRunStatus = 'queued'
+    }
+    const latestSes =
+      (router.persistentSessionId
+        ? sharedCtx.sessions.find((s) => s.id === router.persistentSessionId)
+        : undefined) ??
+      sharedCtx.sessions
+        .filter((s) => s.sessionKind === 'router' && s.routerId === router.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt)[0]
+    const rTriggers = sharedCtx.triggers.filter((t) => t.routerId === router.id)
+    let activeTriggerCount = 0
+    let errorTriggerCount = 0
+    let runningProgressCount = 0
+    for (const t of rTriggers) {
+      const st = this.ensureTriggerStatus(t)
+      if (st.status === 'active') activeTriggerCount += 1
+      if (st.status === 'error') {
+        errorTriggerCount += 1
+        hasError = true
+      }
+      const snap = this.progressSnapshots.get(t.id)
+      if (snap) {
+        if (snap.overallStatus === 'failed') hasError = true
+        runningProgressCount += snap.items.filter(
+          (it) => it.status === 'running' || it.status === 'queued'
+        ).length
+      }
+    }
+    const unreadMailboxCount = await this.store.countUnreadMailbox(router.id)
+    const routerHooks = this.hookEngine.listHookRecords(router.id)
+    if (routerHooks.some((h) => h.errorCount > 0)) hasError = true
+    const preview = formatSessionPreview(latestSes, router.name)
+
+    return {
+      id: router.id,
+      name: router.name,
+      description: router.description,
+      enabled: router.enabled,
+      runtimeId: router.runtime.runtimeId,
+      providerKind: router.runtime.providerKind,
+      providerId: router.runtime.providerId,
+      modelId: router.runtime.modelId,
+      scopeMode: router.scope.mode,
+      persistentSessionId: router.persistentSessionId,
+      workspaceCount: scopedWs.length,
+      activeSessionCount,
+      waitingApprovalCount,
+      activeTriggerCount,
+      errorTriggerCount,
+      runningProgressCount,
+      unreadMailboxCount,
+      hasError,
+      ...(router.parentRouterId ? { parentRouterId: router.parentRouterId } : {}),
+      ...(parent ? { parentRouterName: parent.name } : {}),
+      ...(router.archived ? { archived: true } : {}),
+      ...(router.archivedAt !== undefined ? { archivedAt: router.archivedAt } : {}),
+      effectiveEnabled,
+      childRouterIds: activeChildren.map((c) => c.id),
+      childRouterCount: activeChildren.length,
+      archivedChildRouterCount: archivedChildren.length,
+      activeChildRouterCount,
+      selfRunStatus,
+      ...(router.statusBrief ? { statusBrief: router.statusBrief } : {}),
+      ...(preview ? { lastSessionPreview: preview } : {}),
+    }
+  }
+
   async getViewerOverview(): Promise<RouterViewerOverview> {
     await this.readyPromise
     const routers = await this.store.listRouters()
@@ -2275,76 +3896,17 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     const sessions = await this.ownerCtx.agent.listSessions()
     const agentStatus = await this.ownerCtx.agent.getStatus()
     const activeBySession = new Map(agentStatus.activeRuns.map((r) => [r.sessionId, r]))
-
+    const sharedCtx = {
+      routers,
+      byId: new Map(routers.map((r) => [r.id, r])),
+      triggers,
+      workspaces,
+      sessions,
+      activeBySession,
+    }
     const rows: RouterViewerRouterSummary[] = []
     for (const router of routers) {
-      const scopedWs: typeof workspaces = []
-      for (const ws of workspaces) {
-        if (await this.scopeGuard.isWorkspaceInScope(router, ws)) {
-          scopedWs.push(ws)
-        }
-      }
-      const scopedWsIds = new Set(scopedWs.map((w) => w.id))
-      const scopedSessions = sessions.filter((s) => {
-        if (s.archived || s.tabArchived) return false
-        if (s.sessionKind === 'router') return s.routerId === router.id
-        if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
-        return Boolean(router.scope.includeUngrouped)
-      })
-      let activeSessionCount = 0
-      let waitingApprovalCount = 0
-      let hasError = false
-      for (const s of scopedSessions) {
-        const run = activeBySession.get(s.id)
-        if (run) {
-          activeSessionCount += 1
-          if (run.status === 'waiting-approval') waitingApprovalCount += 1
-          else if (run.status === 'error') hasError = true
-        }
-      }
-      const rTriggers = triggers.filter((t) => t.routerId === router.id)
-      let activeTriggerCount = 0
-      let errorTriggerCount = 0
-      let runningProgressCount = 0
-      for (const t of rTriggers) {
-        const st = this.ensureTriggerStatus(t)
-        if (st.status === 'active') activeTriggerCount += 1
-        if (st.status === 'error') {
-          errorTriggerCount += 1
-          hasError = true
-        }
-        const snap = this.progressSnapshots.get(t.id)
-        if (snap) {
-          if (snap.overallStatus === 'failed') hasError = true
-          runningProgressCount += snap.items.filter(
-            (it) => it.status === 'running' || it.status === 'queued'
-          ).length
-        }
-      }
-      const unreadMailboxCount = await this.store.countUnreadMailbox(router.id)
-      const routerHooks = this.hookEngine.listHookRecords(router.id)
-      if (routerHooks.some((h) => h.errorCount > 0)) hasError = true
-
-      rows.push({
-        id: router.id,
-        name: router.name,
-        description: router.description,
-        enabled: router.enabled,
-        runtimeId: router.runtime.runtimeId,
-        providerKind: router.runtime.providerKind,
-        providerId: router.runtime.providerId,
-        modelId: router.runtime.modelId,
-        scopeMode: router.scope.mode,
-        persistentSessionId: router.persistentSessionId,
-        workspaceCount: scopedWs.length,
-        activeSessionCount,
-        waitingApprovalCount,
-        activeTriggerCount,
-        errorTriggerCount,
-        runningProgressCount,
-        unreadMailboxCount,
-        hasError,
-      })
+      rows.push(await this.buildViewerRouterSummary(router, sharedCtx))
     }
     return { routers: rows, ts: Date.now() }
   }
@@ -2424,11 +3986,12 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         .filter((s) => !s.archived && s.sessionKind === 'router' && s.routerId === router.id)
         .sort((a, b) => b.updatedAt - a.updatedAt)[0]
 
+    const allowUngrouped = await this.scopeGuard.isUngroupedAllowed(router)
     const workerSessions = sessions
       .filter((s) => {
         if (s.archived || s.tabArchived || s.sessionKind === 'router') return false
         if (s.workspaceId) return scopedWsIds.has(s.workspaceId)
-        return Boolean(router.scope.includeUngrouped)
+        return allowUngrouped
       })
       .sort((a, b) => {
         const aActive = activeBySession.has(a.id) ? 1 : 0
@@ -2455,7 +4018,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       }
     })
 
-    const rTriggers = await this.store.listTriggers(router.id)
+    const allRouters = await this.store.listRouters()
+    const allTriggers = await this.store.listTriggers()
+    const rTriggers = allTriggers.filter((t) => t.routerId === router.id)
     const triggerEntries = rTriggers.map((trg) => {
       const provider = this.triggerRegistry.get(trg.providerType)
       return {
@@ -2467,6 +4032,27 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         pluginDetailViews: this.collectMatchingPluginDetailViews(trg.providerType),
       }
     })
+
+    const sharedCtx = {
+      routers: allRouters,
+      byId: new Map(allRouters.map((r) => [r.id, r])),
+      triggers: allTriggers,
+      workspaces,
+      sessions,
+      activeBySession,
+    }
+    const parentRaw = router.parentRouterId ? sharedCtx.byId.get(router.parentRouterId) : undefined
+    const parentSummary = parentRaw
+      ? await this.buildViewerRouterSummary(parentRaw, sharedCtx)
+      : undefined
+    const childSummaries: RouterViewerRouterSummary[] = []
+    const archivedChildSummaries: RouterViewerRouterSummary[] = []
+    for (const candidate of allRouters) {
+      if (candidate.parentRouterId !== router.id) continue
+      const sum = await this.buildViewerRouterSummary(candidate, sharedCtx)
+      if (candidate.archived) archivedChildSummaries.push(sum)
+      else childSummaries.push(sum)
+    }
 
     return {
       router,
@@ -2481,6 +4067,16 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       dispatches: await this.store.listDispatches({ routerId: router.id, limit: 20 }),
       unreadMailboxCount: await this.store.countUnreadMailbox(router.id),
       triggers: triggerEntries,
+      parentRouter: parentSummary
+        ? {
+            id: parentSummary.id,
+            name: parentSummary.name,
+            enabled: parentSummary.enabled,
+            persistentSessionId: parentSummary.persistentSessionId,
+          }
+        : null,
+      childRouters: childSummaries,
+      archivedChildRouters: archivedChildSummaries,
       ts: Date.now(),
     }
   }
@@ -2489,6 +4085,10 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     await this.readyPromise
     const trg = await this.store.getTrigger(triggerId)
     if (!trg) return null
+    const ownerRouter = await this.store.getRouter(trg.routerId)
+    if (ownerRouter?.archived) {
+      throw new Error('SUBROUTER_ARCHIVED: 已归档子路由为只读，无法刷新触发器进度')
+    }
     const provider = this.triggerRegistry.get(trg.providerType)
     const st = this.ensureTriggerStatus(trg)
     if (!provider?.getProgressSnapshot) {
@@ -2513,6 +4113,10 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     await this.readyPromise
     const trg = await this.store.getTrigger(triggerId)
     if (!trg) return null
+    const ownerRouter = await this.store.getRouter(trg.routerId)
+    if (ownerRouter?.archived) {
+      throw new Error('SUBROUTER_ARCHIVED: 已归档子路由为只读，无法刷新触发器进度')
+    }
     const provider = this.triggerRegistry.get(trg.providerType)
     const st = this.ensureTriggerStatus(trg)
     if (!provider?.fetchItemDetail) return null
@@ -2558,10 +4162,11 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
     }
 
     if (action.kind === 'dispatch-router') {
-      const router = await this.store.getRouter(trg.routerId)
-      if (!router || !router.enabled) {
-        return { ok: false, message: `所属路由 ${trg.routerId} 未启用` }
+      const op = await this.assertRouterOperational(trg.routerId)
+      if (!op.ok) {
+        return { ok: false, message: op.message }
       }
+      const router = op.router
       const fullPrompt = (
         action.prompt || `请分析触发器「${trg.name}」的进度条目：${item?.title ?? itemId}`
       ).slice(0, 4000)
@@ -2606,9 +4211,9 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
       if (beforeRoute.overrideRouterIds && beforeRoute.overrideRouterIds.length > 0) {
         let resolved: RouterAgentConfig | null = null
         for (const rid of beforeRoute.overrideRouterIds) {
-          const candidate = rid === router.id ? router : await this.store.getRouter(rid)
-          if (candidate && candidate.enabled) {
-            resolved = candidate
+          const op = await this.assertRouterOperational(rid)
+          if (op.ok) {
+            resolved = op.router
             break
           }
         }
@@ -2642,7 +4247,8 @@ export class AgentRouterService extends Service implements AgentRouterServiceCon
         trigger: trg,
       }
       const activeCount = this.activeRunsByRouter.get(targetRouter.id)?.size ?? 0
-      if (activeCount >= Math.max(1, targetRouter.limits.maxConcurrentRuns)) {
+      const targetLimits = this.getEffectiveLimitsForRouter(targetRouter)
+      if (activeCount >= Math.max(1, targetLimits.maxConcurrentRuns)) {
         // 用户在 UI 显式点击触发：即便配置 queuePolicy === 'drop'，也按 queue 保达
         const session = await this.resolveRouterSession(targetRouter, {
           preferredSessionId: targetRouter.persistentSessionId,

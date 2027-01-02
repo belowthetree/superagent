@@ -9,15 +9,40 @@ import {
   DEFAULT_SEARCH_ROUTER_ID,
   DEFAULT_SEARCH_ROUTER_MEMORY_POLICY,
   DEFAULT_SEARCH_ROUTER_TOOL_POLICY,
+  MAX_ACTIVE_SUBROUTERS_PER_PARENT,
+  MAX_TOTAL_SUBROUTERS_PER_PARENT,
+  sanitizeRouterBriefText,
   type AgentCommEnvelope,
   type AgentCommStatus,
   type RouterAgentConfig,
   type RouterMailboxMessage,
   type RouterMemoryPolicy,
   type RouterSkillPolicy,
+  type RouterStatusBrief,
   type RouterToolPolicy,
   type TriggerInstanceConfig,
 } from '@superagent/shared'
+
+export class RouterStoreError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'RouterStoreError'
+    this.code = code
+  }
+}
+
+function normalizeStatusBrief(brief?: RouterStatusBrief): RouterStatusBrief | undefined {
+  if (!brief || typeof brief.text !== 'string') return undefined
+  const text = sanitizeRouterBriefText(brief.text)
+  if (!text) return undefined
+  return {
+    text,
+    ...(brief.tone ? { tone: brief.tone } : {}),
+    updatedAt: Number.isFinite(brief.updatedAt) ? brief.updatedAt : Date.now(),
+  }
+}
 
 function getDefaultToolPolicyForRouterId(id: string): RouterToolPolicy {
   return id === DEFAULT_SEARCH_ROUTER_ID
@@ -183,6 +208,7 @@ export class RouterStore {
       } else {
         this.routersCache = routers.map((r) => {
           const defaultTp = getDefaultToolPolicyForRouterId(r.id)
+          const brief = normalizeStatusBrief(r.statusBrief)
           return {
             ...r,
             toolPolicy: {
@@ -195,8 +221,14 @@ export class RouterStore {
                 r.toolPolicy?.includeDesktopTools !== undefined
                   ? Boolean(r.toolPolicy.includeDesktopTools)
                   : Boolean(defaultTp.includeDesktopTools),
-              includePluginTools: Boolean(r.toolPolicy?.includePluginTools),
-              includeMcpTools: Boolean(r.toolPolicy?.includeMcpTools),
+              includePluginTools:
+                r.toolPolicy?.includePluginTools !== undefined
+                  ? Boolean(r.toolPolicy.includePluginTools)
+                  : Boolean(defaultTp.includePluginTools),
+              includeMcpTools:
+                r.toolPolicy?.includeMcpTools !== undefined
+                  ? Boolean(r.toolPolicy.includeMcpTools)
+                  : Boolean(defaultTp.includeMcpTools),
             },
             memoryPolicy: normalizeMemoryPolicy(
               r.memoryPolicy,
@@ -209,8 +241,12 @@ export class RouterStore {
               ...DEFAULT_ROUTER_LIMITS,
               ...(r.limits ?? {}),
             },
+            ...(brief ? { statusBrief: brief } : {}),
           }
         })
+        if (this.selfHealHierarchyUnlocked()) {
+          await this.persistRoutersUnlocked()
+        }
       }
 
       const triggers = await this.readJson<TriggerInstanceConfig[]>(this.triggersPath, [])
@@ -307,6 +343,76 @@ export class RouterStore {
     return changed
   }
 
+  private selfHealHierarchyUnlocked(): boolean {
+    let changed = false
+    const byId = new Map<string, RouterAgentConfig>()
+    for (const r of this.routersCache) {
+      byId.set(r.id, r)
+    }
+
+    // 保护默认搜索路由：清除任何非法 parentRouterId / archived 标记
+    const defaultRouter = byId.get(DEFAULT_SEARCH_ROUTER_ID)
+    if (defaultRouter) {
+      if (defaultRouter.parentRouterId || defaultRouter.archived || defaultRouter.archivedAt !== undefined) {
+        console.warn(
+          `[router-store] self-heal: clearing illegal parentRouterId/archived flags on ${DEFAULT_SEARCH_ROUTER_ID}`
+        )
+        delete defaultRouter.parentRouterId
+        delete defaultRouter.archived
+        delete defaultRouter.archivedAt
+        changed = true
+      }
+    }
+
+    // 检测孤儿、自指、深度 >= 2 以及任意长度的互指环
+    const toHeal = new Map<string, string>()
+    for (const r of this.routersCache) {
+      if (!r.parentRouterId) continue
+      const visited = new Set<string>([r.id])
+      let cur: RouterAgentConfig | undefined = r
+      let depth = 0
+      while (cur?.parentRouterId) {
+        const pid = cur.parentRouterId
+        if (pid === cur.id) {
+          toHeal.set(r.id, 'self-reference')
+          break
+        }
+        if (visited.has(pid)) {
+          // 互指环：将环上所有节点一并治愈
+          for (const nodeId of visited) {
+            toHeal.set(nodeId, 'cycle')
+          }
+          break
+        }
+        const parent = byId.get(pid)
+        if (!parent) {
+          toHeal.set(r.id, `orphan:${pid}`)
+          break
+        }
+        depth += 1
+        if (depth >= 2) {
+          toHeal.set(r.id, `depth>=2:${pid}`)
+          break
+        }
+        visited.add(pid)
+        cur = parent
+      }
+    }
+
+    for (const [id, reason] of toHeal) {
+      const r = byId.get(id)
+      if (!r || !r.parentRouterId) continue
+      console.warn(
+        `[router-store] self-heal router "${r.id}" (${reason}): clearing parentRouterId="${r.parentRouterId}" and setting enabled=false`
+      )
+      delete r.parentRouterId
+      r.enabled = false
+      changed = true
+    }
+
+    return changed
+  }
+
   private async persistRoutersUnlocked(): Promise<void> {
     await writeAtomic(this.routersPath, JSON.stringify(this.routersCache, null, 2))
   }
@@ -343,6 +449,37 @@ export class RouterStore {
     return found ? structuredClone(found) : null
   }
 
+  getRouterSync(id: string): RouterAgentConfig | null {
+    const found = this.routersCache.find((r) => r.id === id)
+    return found ? structuredClone(found) : null
+  }
+
+  listChildRouterIdsSync(parentId: string, opts?: { includeArchived?: boolean }): string[] {
+    const includeArchived = opts?.includeArchived ?? true
+    return this.routersCache
+      .filter((r) => r.parentRouterId === parentId && (includeArchived || !r.archived))
+      .map((r) => r.id)
+  }
+
+  getParentToolPolicySync(routerId: string): RouterToolPolicy | undefined {
+    const router = this.routersCache.find((r) => r.id === routerId)
+    if (!router?.parentRouterId) return undefined
+    const parent = this.routersCache.find((r) => r.id === router.parentRouterId)
+    return parent ? structuredClone(parent.toolPolicy) : undefined
+  }
+
+  async listChildRouters(
+    parentId: string,
+    opts?: { includeArchived?: boolean }
+  ): Promise<RouterAgentConfig[]> {
+    await this.init()
+    const includeArchived = opts?.includeArchived ?? false
+    return this.routersCache
+      .filter((r) => r.parentRouterId === parentId && (includeArchived || !r.archived))
+      .map((r) => structuredClone(r))
+      .sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt)
+  }
+
   async createRouter(
     input: Omit<RouterAgentConfig, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }
   ): Promise<RouterAgentConfig> {
@@ -352,9 +489,50 @@ export class RouterStore {
       const id =
         input.id?.trim() || `router-${now.toString(36)}-${Math.random().toString(16).slice(2, 6)}`
       if (this.routersCache.some((r) => r.id === id)) {
-        throw new Error(`路由 Agent ID 已存在: ${id}`)
+        throw new RouterStoreError('DUPLICATE_ROUTER_ID', `路由 Agent ID 已存在: ${id}`)
+      }
+      const parentRouterId = input.parentRouterId?.trim() || undefined
+      if (parentRouterId) {
+        if (id === DEFAULT_SEARCH_ROUTER_ID) {
+          throw new RouterStoreError(
+            'DEFAULT_ROUTER_PROTECTED',
+            `默认搜索路由 ${DEFAULT_SEARCH_ROUTER_ID} 不允许设为子路由`
+          )
+        }
+        if (parentRouterId === id) {
+          throw new RouterStoreError('SUBROUTER_NESTING_FORBIDDEN', '子路由禁止引用自身作为父路由')
+        }
+        const parent = this.routersCache.find((r) => r.id === parentRouterId)
+        if (!parent) {
+          throw new RouterStoreError('PARENT_ROUTER_NOT_FOUND', `未找到父路由: ${parentRouterId}`)
+        }
+        if (parent.archived) {
+          throw new RouterStoreError('PARENT_ROUTER_ARCHIVED', `父路由 ${parentRouterId} 已归档`)
+        }
+        if (parent.parentRouterId) {
+          throw new RouterStoreError(
+            'SUBROUTER_NESTING_FORBIDDEN',
+            `路由 ${parentRouterId} 本身是子路由，仅支持两级树结构`
+          )
+        }
+        const allChildren = this.routersCache.filter((r) => r.parentRouterId === parentRouterId)
+        if (allChildren.length >= MAX_TOTAL_SUBROUTERS_PER_PARENT) {
+          throw new RouterStoreError(
+            'MAX_TOTAL_SUBROUTERS_REACHED',
+            `父路由名下子路由总数（含已归档）已达上限 ${MAX_TOTAL_SUBROUTERS_PER_PARENT}`
+          )
+        }
+        const activeChildrenCount = allChildren.filter((r) => !r.archived).length
+        if (!input.archived && activeChildrenCount >= MAX_ACTIVE_SUBROUTERS_PER_PARENT) {
+          throw new RouterStoreError(
+            'MAX_ACTIVE_SUBROUTERS_REACHED',
+            `父路由名下活跃子路由已达上限 ${MAX_ACTIVE_SUBROUTERS_PER_PARENT}`
+          )
+        }
       }
       const defaultTp = getDefaultToolPolicyForRouterId(id)
+      const brief = normalizeStatusBrief(input.statusBrief)
+      const sourceSubagentId = input.sourceSubagentId?.trim() || undefined
       const created: RouterAgentConfig = {
         ...structuredClone(input),
         id,
@@ -368,7 +546,7 @@ export class RouterStore {
         },
         memoryPolicy: normalizeMemoryPolicy(
           input.memoryPolicy,
-          id === DEFAULT_SEARCH_ROUTER_ID
+          id === DEFAULT_SEARCH_ROUTER_ID && !parentRouterId
             ? DEFAULT_SEARCH_ROUTER_MEMORY_POLICY
             : DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY
         ),
@@ -379,6 +557,19 @@ export class RouterStore {
         },
         createdAt: now,
         updatedAt: now,
+      }
+      if (parentRouterId) created.parentRouterId = parentRouterId
+      else delete created.parentRouterId
+      if (sourceSubagentId) created.sourceSubagentId = sourceSubagentId
+      else delete created.sourceSubagentId
+      if (brief) created.statusBrief = brief
+      else delete created.statusBrief
+      if (created.archived) {
+        created.enabled = false
+        created.archivedAt = created.archivedAt ?? now
+      } else {
+        delete created.archived
+        delete created.archivedAt
       }
       this.routersCache.push(created)
       await this.persistRoutersUnlocked()
@@ -395,6 +586,77 @@ export class RouterStore {
       const idx = this.routersCache.findIndex((r) => r.id === id)
       if (idx < 0) return null
       const cur = this.routersCache[idx]
+
+      if (cur.id === DEFAULT_SEARCH_ROUTER_ID) {
+        if ('parentRouterId' in patch && patch.parentRouterId !== undefined) {
+          throw new RouterStoreError(
+            'DEFAULT_ROUTER_PROTECTED',
+            `默认搜索路由 ${DEFAULT_SEARCH_ROUTER_ID} 不允许设为子路由`
+          )
+        }
+        if (patch.archived === true) {
+          throw new RouterStoreError(
+            'DEFAULT_ROUTER_PROTECTED',
+            `默认搜索路由 ${DEFAULT_SEARCH_ROUTER_ID} 不允许归档`
+          )
+        }
+      }
+
+      if ('parentRouterId' in patch && patch.parentRouterId !== cur.parentRouterId) {
+        const nextParentId = patch.parentRouterId?.trim() || undefined
+        if (nextParentId !== cur.parentRouterId) {
+          if (nextParentId) {
+            if (nextParentId === cur.id) {
+              throw new RouterStoreError('SUBROUTER_NESTING_FORBIDDEN', '禁止将路由设为自身父路由')
+            }
+            const hasChildren = this.routersCache.some((r) => r.parentRouterId === cur.id)
+            if (hasChildren) {
+              throw new RouterStoreError(
+                'SUBROUTER_NESTING_FORBIDDEN',
+                '该路由名下已有子路由（含已归档），禁止挂载为子路由'
+              )
+            }
+            const targetParent = this.routersCache.find((r) => r.id === nextParentId)
+            if (targetParent?.parentRouterId) {
+              throw new RouterStoreError(
+                'SUBROUTER_NESTING_FORBIDDEN',
+                `目标父路由 ${nextParentId} 本身是子路由，仅支持两级树结构`
+              )
+            }
+          }
+          throw new RouterStoreError(
+            'PARENT_ROUTER_IMMUTABLE',
+            'parentRouterId 创建后不可变，不允许设置、变更或清空'
+          )
+        }
+      }
+
+      // 恢复已归档子路由时校验父路由状态与活跃上限
+      if (cur.archived && patch.archived === false && cur.parentRouterId) {
+        const parent = this.routersCache.find((r) => r.id === cur.parentRouterId)
+        if (!parent) {
+          throw new RouterStoreError(
+            'PARENT_ROUTER_NOT_FOUND',
+            `未找到父路由: ${cur.parentRouterId}`
+          )
+        }
+        if (parent.archived) {
+          throw new RouterStoreError(
+            'PARENT_ROUTER_ARCHIVED',
+            `父路由 ${cur.parentRouterId} 已归档，无法恢复子路由`
+          )
+        }
+        const activeSiblings = this.routersCache.filter(
+          (r) => r.parentRouterId === cur.parentRouterId && !r.archived && r.id !== cur.id
+        ).length
+        if (activeSiblings >= MAX_ACTIVE_SUBROUTERS_PER_PARENT) {
+          throw new RouterStoreError(
+            'MAX_ACTIVE_SUBROUTERS_REACHED',
+            `父路由名下活跃子路由已达上限 ${MAX_ACTIVE_SUBROUTERS_PER_PARENT}`
+          )
+        }
+      }
+
       const next: RouterAgentConfig = {
         ...cur,
         ...patch,
@@ -402,8 +664,11 @@ export class RouterStore {
         runtime: patch.runtime ? { ...patch.runtime } : cur.runtime,
         scope: (() => {
           if (!patch.scope) return cur.scope
-          const nextScope = { ...cur.scope, ...patch.scope }
-          // P1-5：切换 scope.mode 时清理互斥目标字段，避免残留旧条件
+          const nextScope = structuredClone(patch.scope)
+          for (const k of Object.keys(nextScope) as Array<keyof typeof nextScope>) {
+            if (nextScope[k] === undefined) delete nextScope[k]
+          }
+          // P1-5 / P0-2：整块替换 scope 并清理互斥目标字段，避免浅合并复活旧越权字段
           if (nextScope.mode !== 'explicit') delete nextScope.workspaceIds
           if (nextScope.mode !== 'tags') {
             delete nextScope.tags
@@ -445,6 +710,28 @@ export class RouterStore {
         createdAt: cur.createdAt,
         updatedAt: Date.now(),
       }
+      if (cur.parentRouterId) next.parentRouterId = cur.parentRouterId
+      else delete next.parentRouterId
+      if ('sourceSubagentId' in patch) {
+        const cleaned = patch.sourceSubagentId?.trim()
+        if (cleaned) next.sourceSubagentId = cleaned
+        else delete next.sourceSubagentId
+      }
+      if ('statusBrief' in patch) {
+        const brief = normalizeStatusBrief(patch.statusBrief)
+        if (brief) next.statusBrief = brief
+        else delete next.statusBrief
+      }
+      if (patch.archived === true) {
+        next.archived = true
+        next.archivedAt = patch.archivedAt ?? cur.archivedAt ?? Date.now()
+        next.enabled = false
+      } else if (patch.archived === false) {
+        delete next.archived
+        delete next.archivedAt
+      } else if ('archivedAt' in patch && patch.archivedAt === undefined) {
+        delete next.archivedAt
+      }
       this.routersCache[idx] = next
       await this.persistRoutersUnlocked()
       return structuredClone(next)
@@ -454,6 +741,12 @@ export class RouterStore {
   async deleteRouter(id: string): Promise<boolean> {
     await this.init()
     return this.enqueue(async () => {
+      if (id === DEFAULT_SEARCH_ROUTER_ID) {
+        throw new RouterStoreError(
+          'DEFAULT_ROUTER_PROTECTED',
+          `默认搜索路由 ${DEFAULT_SEARCH_ROUTER_ID} 不允许物理删除`
+        )
+      }
       const before = this.routersCache.length
       this.routersCache = this.routersCache.filter((r) => r.id !== id)
       if (this.routersCache.length === before) return false

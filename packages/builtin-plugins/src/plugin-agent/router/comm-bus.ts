@@ -1,16 +1,19 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type {
-  AgentCommEnvelope,
-  AgentCommStatus,
-  AgentEvent,
-  RouterAgentConfig,
-  RouterMailboxMessage,
-  RouterTrustLevel,
+import {
+  isRouterEffectivelyEnabled,
+  type AgentCommEnvelope,
+  type AgentCommStatus,
+  type AgentEvent,
+  type RouterAgentConfig,
+  type RouterLimits,
+  type RouterMailboxMessage,
+  type RouterOperationalErrorCode,
+  type RouterTrustLevel,
 } from '@superagent/shared'
 import type { AgentToolContext } from '@superagent/host-kernel'
 import { RouterStore, isTerminalDispatchStatus } from './store'
 import type { ScopeGuard } from './scope-guard'
-import type { RouterHookEngine } from './hook-engine'
+import { renderUntrustedDelegationPrompt, type RouterHookEngine } from './hook-engine'
 
 export interface CommBusDeps {
   ctx: Context
@@ -18,7 +21,14 @@ export interface CommBusDeps {
   scopeGuard: ScopeGuard
   hookEngine: RouterHookEngine
   getRouter(id: string): Promise<RouterAgentConfig | null>
+  assertRouterOperational?(
+    routerId: string
+  ): Promise<
+    | { ok: true; router: RouterAgentConfig; parent?: RouterAgentConfig }
+    | { ok: false; code: RouterOperationalErrorCode; message: string }
+  >
   getActiveRouterRunCount(routerId: string): number
+  getEffectiveLimits?(router: RouterAgentConfig): RouterLimits
   scheduleMailboxWakeup(routerId: string, preferredSessionId?: string): void
   dispatchToTargetRouter(args: {
     targetRouter: RouterAgentConfig
@@ -32,6 +42,7 @@ export interface CommBusDeps {
     trustLevel: RouterTrustLevel
     dispatchId: string
     deliverBackToRouter: boolean
+    mode?: 'delegate' | 'ask-parent'
   }): Promise<{ sessionId: string; runId?: string; queued?: boolean }>
   onDispatchUpdated(env: AgentCommEnvelope): void
 }
@@ -76,6 +87,10 @@ export class AgentCommBus {
     }
     this.waiters.clear()
     this.runIdToDispatchId.clear()
+  }
+
+  private resolveEffectiveLimits(router: RouterAgentConfig): RouterLimits {
+    return this.deps.getEffectiveLimits ? this.deps.getEffectiveLimits(router) : router.limits
   }
 
   private wakeWaiters(dispatchId: string): void {
@@ -155,16 +170,19 @@ export class AgentCommBus {
         })
       }
 
-      if (env.deliverBackToRouter) {
+      if (env.deliverBackToRouter && fromRouter && !fromRouter.archived) {
         const preview =
           env.status === 'completed'
             ? (env.resultText ?? '').slice(0, 1500)
             : env.error || env.status
+        const targetRouter =
+          env.targetKind === 'router' ? await this.deps.getRouter(env.targetId) : null
         await this.deps.store.pushMailbox({
           routerId: env.fromRouterId,
           routerSessionId: env.fromRouterSessionId || undefined,
           fromKind: env.targetKind === 'router' ? 'router' : 'worker',
           fromId: env.targetId,
+          ...(targetRouter ? { fromRouterName: targetRouter.name } : {}),
           dispatchId: env.dispatchId,
           correlationId: env.correlationId,
           traceId: env.traceId,
@@ -183,6 +201,74 @@ export class AgentCommBus {
 
   trackRouterDispatchRun(dispatchId: string, runId: string): void {
     this.runIdToDispatchId.set(runId, dispatchId)
+  }
+
+  private async checkOperational(
+    routerId: string
+  ): Promise<
+    | { ok: true; router: RouterAgentConfig; parent?: RouterAgentConfig }
+    | { ok: false; code: RouterOperationalErrorCode; message: string }
+  > {
+    if (this.deps.assertRouterOperational) {
+      return this.deps.assertRouterOperational(routerId)
+    }
+    const router = await this.deps.getRouter(routerId)
+    if (!router) {
+      return { ok: false, code: 'NOT_FOUND', message: `未找到路由: ${routerId}` }
+    }
+    const parent = router.parentRouterId
+      ? await this.deps.getRouter(router.parentRouterId)
+      : undefined
+    if (!isRouterEffectivelyEnabled(router, parent)) {
+      if (router.archived) {
+        return {
+          ok: false,
+          code: 'SUBROUTER_ARCHIVED',
+          message: `子路由「${router.name}」已归档`,
+        }
+      }
+      if (parent?.archived) {
+        return {
+          ok: false,
+          code: 'PARENT_ROUTER_ARCHIVED',
+          message: `父路由「${parent.name}」已归档`,
+        }
+      }
+      if (router.parentRouterId && (!parent || !parent.enabled)) {
+        return {
+          ok: false,
+          code: 'PARENT_ROUTER_DISABLED',
+          message: `父路由未启用，子路由「${router.name}」当前不可用`,
+        }
+      }
+      return {
+        ok: false,
+        code: 'ROUTER_DISABLED',
+        message: `路由「${router.name}」当前未启用`,
+      }
+    }
+    return { ok: true, router, parent: parent ?? undefined }
+  }
+
+  async cancelInFlightDispatchesToRouter(routerId: string, reason: string): Promise<number> {
+    const dispatches = await this.deps.store.listDispatches({ routerId, limit: 500 })
+    const targets = dispatches.filter(
+      (d) =>
+        d.targetKind === 'router' &&
+        d.targetId === routerId &&
+        !isTerminalDispatchStatus(d.status)
+    )
+    if (targets.length === 0) return 0
+    const targetIds = new Set(targets.map((t) => t.dispatchId))
+    for (const [runId, dspId] of Array.from(this.runIdToDispatchId.entries())) {
+      if (targetIds.has(dspId)) {
+        this.runIdToDispatchId.delete(runId)
+      }
+    }
+    for (const env of targets) {
+      await this.finalizeDispatchWithoutRun(env.dispatchId, 'cancelled', { error: reason })
+    }
+    return targets.length
   }
 
   async finalizeDispatchWithoutRun(
@@ -840,25 +926,43 @@ export class AgentCommBus {
     },
     toolCtx: AgentToolContext
   ): Promise<Record<string, unknown>> {
-    const scopeCheck = this.deps.scopeGuard.assertDelegateAllowed(fromRouter, input.targetRouterId)
+    const maybeTarget = await this.deps.getRouter(input.targetRouterId)
+    const fromParent = fromRouter.parentRouterId
+      ? await this.deps.getRouter(fromRouter.parentRouterId)
+      : undefined
+    const scopeCheck = this.deps.scopeGuard.assertDelegateAllowed(
+      fromRouter,
+      input.targetRouterId,
+      {
+        targetRouter: maybeTarget,
+        parentRouter: fromParent ?? undefined,
+      }
+    )
     if (!scopeCheck.ok) return scopeCheck
 
-    const targetRouter = await this.deps.getRouter(input.targetRouterId)
-    if (!targetRouter || !targetRouter.enabled) {
+    const op = await this.checkOperational(input.targetRouterId)
+    if (!op.ok) {
+      const code =
+        op.code === 'SUBROUTER_ARCHIVED' ||
+        op.code === 'PARENT_ROUTER_DISABLED' ||
+        op.code === 'PARENT_ROUTER_ARCHIVED' ||
+        op.code === 'ROUTER_ARCHIVING'
+          ? op.code
+          : 'ROUTER_UNAVAILABLE'
       return {
         ok: false,
-        code: 'ROUTER_UNAVAILABLE',
-        message: `目标路由 ${input.targetRouterId} 不存在或未启用`,
+        code,
+        message: op.message,
       }
     }
+    const targetRouter = op.router
 
     // P0-4：独立维护 visitedRouterIds 防环集合（不依赖 triggerId）
     const visited = Array.from(new Set([...(toolCtx.visitedRouterIds ?? []), fromRouter.id]))
     const nextDepth = (toolCtx.depth ?? 0) + 1
-    const maxDepth = Math.min(
-      fromRouter.limits.maxDelegationDepth,
-      targetRouter.limits.maxDelegationDepth
-    )
+    const fromLimits = this.resolveEffectiveLimits(fromRouter)
+    const targetLimits = this.resolveEffectiveLimits(targetRouter)
+    const maxDepth = Math.min(fromLimits.maxDelegationDepth, targetLimits.maxDelegationDepth)
     if (visited.includes(targetRouter.id) || nextDepth >= maxDepth) {
       return {
         ok: false,
@@ -873,9 +977,22 @@ export class AgentCommBus {
     const traceId = toolCtx.traceId ?? makeId('trc')
     const trustLevel: RouterTrustLevel = toolCtx.trustLevel ?? 'trusted-user'
     const nextVisited = [...visited, targetRouter.id]
+    const outboundPrompt =
+      trustLevel === 'untrusted-trigger'
+        ? renderUntrustedDelegationPrompt(
+            {
+              fromRouterId: fromRouter.id,
+              fromRouterName: fromRouter.name,
+              kind: 'delegate',
+              traceId,
+              correlationId,
+            },
+            input.prompt
+          )
+        : input.prompt
     const targetBusy =
       this.deps.getActiveRouterRunCount(targetRouter.id) >=
-      Math.max(1, targetRouter.limits.maxConcurrentRuns)
+      Math.max(1, targetLimits.maxConcurrentRuns)
 
     // P0-4：目标路由满载时严禁同步阻塞互等（防止双 Trace A↔B 交叉死锁）
     if (targetBusy && input.busyPolicy === 'reject') {
@@ -899,7 +1016,7 @@ export class AgentCommBus {
       targetKind: 'router',
       targetId: targetRouter.id,
       mode: 'delegate',
-      prompt: input.prompt,
+      prompt: outboundPrompt,
       busyPolicy: input.busyPolicy ?? 'queue',
       onApproval: 'return-pending',
       deliverBackToRouter: asyncOnly,
@@ -914,7 +1031,7 @@ export class AgentCommBus {
       targetRouter,
       fromRouter,
       fromRouterSessionId,
-      prompt: input.prompt,
+      prompt: outboundPrompt,
       correlationId,
       traceId,
       depth: nextDepth,
@@ -922,6 +1039,7 @@ export class AgentCommBus {
       trustLevel,
       dispatchId,
       deliverBackToRouter: asyncOnly,
+      mode: 'delegate',
     })
 
     if (dispatched.runId) {
@@ -974,6 +1092,274 @@ export class AgentCommBus {
       status: finalEnv?.status ?? 'error',
       dispatchId,
       targetRouterId: targetRouter.id,
+      targetSessionId: dispatched.sessionId,
+      resultText: finalEnv?.resultText,
+      error: finalEnv?.error,
+    }
+  }
+
+  async reportToParent(
+    subRouter: RouterAgentConfig,
+    _subRouterSessionId: string,
+    input: {
+      kind?: 'progress' | 'blocker' | 'question' | 'result'
+      summary: string
+      content: string
+      urgent?: boolean
+    },
+    toolCtx: AgentToolContext
+  ): Promise<Record<string, unknown>> {
+    if (!subRouter.parentRouterId) {
+      return {
+        ok: false,
+        code: 'NOT_A_SUBROUTER',
+        message: '仅受控子路由可调用 router.parent.report',
+      }
+    }
+    const parentId = subRouter.parentRouterId
+    const parentCfg = await this.deps.getRouter(parentId)
+    const kindPrefixMap: Record<NonNullable<typeof input.kind>, string> = {
+      progress: '[进度]',
+      blocker: '[阻塞]',
+      question: '[请示]',
+      result: '[结果]',
+    }
+    const rawSummary = input.summary.trim()
+    const prefix = input.kind ? kindPrefixMap[input.kind] : ''
+    const hasExistingTag = /^\s*\[(?:进度|阻塞|请示|结果|progress|blocker|question|result)\]/i.test(
+      rawSummary
+    )
+    const formattedSummary = prefix && !hasExistingTag ? `${prefix} ${rawSummary}` : rawSummary
+    const trustLevel: RouterTrustLevel = toolCtx.trustLevel ?? 'trusted-user'
+
+    const msg = await this.deps.store.pushMailbox({
+      routerId: parentId,
+      routerSessionId: parentCfg?.persistentSessionId || undefined,
+      fromKind: 'router',
+      fromId: subRouter.id,
+      fromRouterName: subRouter.name,
+      ...(input.kind ? { reportKind: input.kind } : {}),
+      correlationId: toolCtx.correlationId,
+      traceId: toolCtx.traceId,
+      trustLevel,
+      summary: formattedSummary,
+      content: input.content,
+    })
+
+    const parentOp = await this.checkOperational(parentId)
+    if (!parentOp.ok) {
+      return {
+        ok: true,
+        messageId: msg.id,
+        parentInactive: true,
+        woken: false,
+        parentStatusCode: parentOp.code,
+      }
+    }
+
+    const shouldWake =
+      input.urgent === true || input.kind === 'blocker' || input.kind === 'question'
+    if (shouldWake) {
+      this.deps.scheduleMailboxWakeup(parentId, parentOp.router.persistentSessionId || undefined)
+    }
+    return {
+      ok: true,
+      messageId: msg.id,
+      woken: shouldWake,
+    }
+  }
+
+  async askParent(
+    subRouter: RouterAgentConfig,
+    subRouterSessionId: string,
+    input: {
+      prompt: string
+      waitMode?: 'sync' | 'async'
+      waitTimeoutMs?: number
+      correlationId?: string
+    },
+    toolCtx: AgentToolContext
+  ): Promise<Record<string, unknown>> {
+    if (!subRouter.parentRouterId) {
+      return {
+        ok: false,
+        code: 'NOT_A_SUBROUTER',
+        message: '仅受控子路由可调用 router.parent.ask',
+      }
+    }
+    const parentId = subRouter.parentRouterId
+    // 守卫 ①：先检父路由可用性，停用/归档立即快失败并映射为 PARENT_ROUTER_* 错误码
+    const parentOp = await this.checkOperational(parentId)
+    if (!parentOp.ok) {
+      const code =
+        parentOp.code === 'ROUTER_DISABLED' || parentOp.code === 'NOT_FOUND'
+          ? 'PARENT_ROUTER_DISABLED'
+          : parentOp.code === 'SUBROUTER_ARCHIVED'
+            ? 'PARENT_ROUTER_ARCHIVED'
+            : parentOp.code
+      return {
+        ok: false,
+        code,
+        message: `${parentOp.message}；如需留痕请改用 router.parent.report`,
+      }
+    }
+    const parentRouter = parentOp.router
+    const trustLevel: RouterTrustLevel = toolCtx.trustLevel ?? 'trusted-user'
+    const correlationId = input.correlationId ?? toolCtx.correlationId ?? makeId('cor')
+    const traceId = toolCtx.traceId ?? makeId('trc')
+    const visited = Array.from(new Set(toolCtx.visitedRouterIds ?? []))
+
+    // 守卫 ②：命中 visitedRouterIds（含异步委托链）降级 Mailbox 并必调 scheduleMailboxWakeup
+    if (visited.includes(parentRouter.id)) {
+      const msg = await this.deps.store.pushMailbox({
+        routerId: parentRouter.id,
+        routerSessionId: parentRouter.persistentSessionId || undefined,
+        fromKind: 'router',
+        fromId: subRouter.id,
+        fromRouterName: subRouter.name,
+        reportKind: 'question',
+        correlationId,
+        traceId,
+        trustLevel,
+        summary: `[请示] 来自子路由「${subRouter.name}」的协同请示`,
+        content: input.prompt,
+      })
+      this.deps.scheduleMailboxWakeup(
+        parentRouter.id,
+        parentRouter.persistentSessionId || undefined
+      )
+      return {
+        ok: true,
+        status: 'delivered-to-parent-mailbox',
+        messageId: msg.id,
+        note: '已投递至父路由收件箱，请勿同回合重试',
+      }
+    }
+
+    const outboundPrompt =
+      trustLevel === 'untrusted-trigger'
+        ? renderUntrustedDelegationPrompt(
+            {
+              fromRouterId: subRouter.id,
+              fromRouterName: subRouter.name,
+              kind: 'ask-parent',
+              traceId,
+              correlationId,
+            },
+            input.prompt
+          )
+        : input.prompt
+
+    const nextDepth = (toolCtx.depth ?? 0) + 1
+    const subLimits = this.resolveEffectiveLimits(subRouter)
+    const parentLimits = this.resolveEffectiveLimits(parentRouter)
+    const maxDepth = Math.min(subLimits.maxDelegationDepth, parentLimits.maxDelegationDepth)
+    if (nextDepth >= maxDepth) {
+      return {
+        ok: false,
+        code: 'CYCLE_DETECTED',
+        message: `超过最大委托深度 (${maxDepth})`,
+        depth: nextDepth,
+        maxDelegationDepth: maxDepth,
+      }
+    }
+    // 转发时必带双 ID，防止父路由在该回合内反向 delegate_router 回子路由造成死锁
+    const nextVisited = Array.from(new Set([...visited, subRouter.id, parentRouter.id]))
+    const parentBusy =
+      this.deps.getActiveRouterRunCount(parentRouter.id) >=
+      Math.max(1, parentLimits.maxConcurrentRuns)
+    // 守卫 ③：父满载或显式异步时降级异步排队
+    const asyncOnly = parentBusy || input.waitMode === 'async'
+    const dispatchId = makeId('dsp')
+    const env: AgentCommEnvelope = {
+      dispatchId,
+      correlationId,
+      traceId,
+      depth: nextDepth,
+      visitedRouterIds: nextVisited,
+      trustLevel,
+      fromRouterId: subRouter.id,
+      fromRouterSessionId: subRouterSessionId,
+      targetKind: 'router',
+      targetId: parentRouter.id,
+      mode: 'ask-parent',
+      prompt: outboundPrompt,
+      busyPolicy: 'queue',
+      onApproval: 'return-pending',
+      deliverBackToRouter: asyncOnly,
+      status: parentBusy ? 'queued' : 'running',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }
+    await this.deps.store.upsertDispatch(env)
+    this.deps.onDispatchUpdated(env)
+
+    const dispatched = await this.deps.dispatchToTargetRouter({
+      targetRouter: parentRouter,
+      fromRouter: subRouter,
+      fromRouterSessionId: subRouterSessionId,
+      prompt: outboundPrompt,
+      correlationId,
+      traceId,
+      depth: nextDepth,
+      visitedRouterIds: nextVisited,
+      trustLevel,
+      dispatchId,
+      deliverBackToRouter: asyncOnly,
+      mode: 'ask-parent',
+    })
+
+    if (dispatched.runId) {
+      this.runIdToDispatchId.set(dispatched.runId, dispatchId)
+    }
+
+    if (asyncOnly) {
+      return {
+        ok: true,
+        status: parentBusy ? 'queued-async' : 'running-async',
+        dispatchId,
+        targetRouterId: parentRouter.id,
+        targetSessionId: dispatched.sessionId,
+      }
+    }
+
+    // 守卫 ④：独立入口且父空闲，同步等待；超时平滑降级 running-async 并置 deliverBackToRouter = true
+    const waitMs = clampWaitMs(input.waitTimeoutMs)
+    const outcome = await this.waitForDispatch(
+      dispatchId,
+      waitMs,
+      'return-pending',
+      toolCtx.signal,
+      () => {
+        if (isToolTimeoutAbort(toolCtx.signal)) return
+        if (dispatched.runId) {
+          void this.deps.ctx.agent.cancelRun(dispatched.runId).catch(() => undefined)
+        }
+        void this.finalizeDispatchWithoutRun(dispatchId, 'cancelled', { error: '子路由已取消请示' })
+      }
+    )
+
+    const downgradedByTimeout =
+      outcome.timedOut || (outcome.aborted && isToolTimeoutAbort(toolCtx.signal))
+    if (downgradedByTimeout && outcome.env && !isTerminalDispatchStatus(outcome.env.status)) {
+      outcome.env.deliverBackToRouter = true
+      outcome.env.updatedAt = Date.now()
+      await this.deps.store.upsertDispatch(outcome.env)
+      return {
+        ok: true,
+        status: 'running-async',
+        dispatchId,
+        targetRouterId: parentRouter.id,
+        targetSessionId: dispatched.sessionId,
+      }
+    }
+
+    const finalEnv = outcome.env
+    return {
+      ok: finalEnv?.status === 'completed',
+      status: finalEnv?.status ?? 'error',
+      dispatchId,
+      targetRouterId: parentRouter.id,
       targetSessionId: dispatched.sessionId,
       resultText: finalEnv?.resultText,
       error: finalEnv?.error,

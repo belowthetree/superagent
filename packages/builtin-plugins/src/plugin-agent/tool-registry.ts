@@ -27,10 +27,27 @@ export { classifyToolGroup }
 export interface ToolFilterOptions {
   callerKind?: 'worker' | 'router'
   toolPolicy?: RouterToolPolicy
+  isSubrouter?: boolean
+  parentToolPolicy?: RouterToolPolicy
   skillsEnabled?: boolean
   hasParentRouter?: boolean
   toolsConfig?: AgentToolsPolicyConfig
   runtimeId?: string
+}
+
+const ROUTER_IDENTITY_SCOPED_PREFIXES = ['router.subrouter.', 'router.parent.']
+const ROUTER_IDENTITY_SCOPED_EXACT = new Set(['router.status.set'])
+const SUBROUTER_AUTO_ALLOW_TOOLS = new Set([
+  'router.parent.report',
+  'router.parent.ask',
+  'router.status.set',
+])
+
+export function isRouterIdentityScopedTool(name: string): boolean {
+  return (
+    ROUTER_IDENTITY_SCOPED_EXACT.has(name) ||
+    ROUTER_IDENTITY_SCOPED_PREFIXES.some((p) => name.startsWith(p))
+  )
 }
 
 export function matchToolPattern(pattern: string, toolName: string): boolean {
@@ -41,50 +58,10 @@ export function matchToolPattern(pattern: string, toolName: string): boolean {
   return new RegExp(`^${escaped}$`).test(toolName)
 }
 
-export function isRouterToolSummaryAllowed(
-  tool: Pick<AgentToolSummary, 'name' | 'source' | 'visibility'>,
-  opts?: {
-    toolPolicy?: RouterToolPolicy
-    skillsEnabled?: boolean
-    toolsConfig?: AgentToolsPolicyConfig
-    runtimeId?: string
-  }
+function matchesPolicyAllow(
+  tool: Pick<AgentToolSummary, 'name' | 'source'>,
+  policy: RouterToolPolicy
 ): boolean {
-  if (opts?.toolsConfig) {
-    if (opts.toolsConfig.enabled === false) return false
-    if (opts.runtimeId && opts.toolsConfig.perRuntime) {
-      const override = opts.toolsConfig.perRuntime[opts.runtimeId]
-      if (override?.enabled === false) return false
-      if (
-        Array.isArray(override?.disabledTools) &&
-        override.disabledTools.includes(tool.name)
-      ) {
-        return false
-      }
-    }
-  }
-
-  const visibility = tool.visibility ?? 'all'
-  if (visibility === 'worker') return false
-  const policy = opts?.toolPolicy ?? DEFAULT_ROUTER_TOOL_POLICY
-  if (policy.deny && policy.deny.some((pat) => matchToolPattern(pat, tool.name))) {
-    return false
-  }
-
-  if (
-    (tool.name === 'router.skill.list' || tool.name === 'router.skill.read') &&
-    opts?.skillsEnabled !== false
-  ) {
-    return true
-  }
-
-  if (opts?.toolsConfig) {
-    const group = classifyToolGroup(tool)
-    if (opts.toolsConfig.groups && opts.toolsConfig.groups[group] === false) {
-      return false
-    }
-  }
-
   const allowList =
     Array.isArray(policy.allow) && policy.allow.length > 0
       ? policy.allow
@@ -103,6 +80,82 @@ export function isRouterToolSummaryAllowed(
   return allowList.some((pat) => matchToolPattern(pat, tool.name))
 }
 
+export function isRouterToolSummaryAllowed(
+  tool: Pick<AgentToolSummary, 'name' | 'source' | 'visibility' | 'routerScope'>,
+  opts?: {
+    toolPolicy?: RouterToolPolicy
+    isSubrouter?: boolean
+    parentToolPolicy?: RouterToolPolicy
+    skillsEnabled?: boolean
+    toolsConfig?: AgentToolsPolicyConfig
+    runtimeId?: string
+  }
+): boolean {
+  // ExternalMcpServer 无 routerId 上下文，屏蔽依赖当前路由身份的工具
+  if (opts?.runtimeId === 'external-mcp' && isRouterIdentityScopedTool(tool.name)) {
+    return false
+  }
+
+  if (opts?.toolsConfig) {
+    if (opts.toolsConfig.enabled === false) return false
+    if (opts.runtimeId && opts.toolsConfig.perRuntime) {
+      const override = opts.toolsConfig.perRuntime[opts.runtimeId]
+      if (override?.enabled === false) return false
+      if (
+        Array.isArray(override?.disabledTools) &&
+        override.disabledTools.includes(tool.name)
+      ) {
+        return false
+      }
+    }
+  }
+
+  const visibility = tool.visibility ?? 'all'
+  if (visibility === 'worker') return false
+
+  // 层级可见性硬隔离（routerScope）
+  const routerScope = tool.routerScope ?? 'all'
+  if (opts?.isSubrouter) {
+    if (routerScope === 'top-level-only') return false
+  } else {
+    if (routerScope === 'subrouter-only') return false
+  }
+
+  const policy = opts?.toolPolicy ?? DEFAULT_ROUTER_TOOL_POLICY
+  const parentPolicy = opts?.isSubrouter ? opts?.parentToolPolicy : undefined
+  // deny 取父子并集
+  if (policy.deny && policy.deny.some((pat) => matchToolPattern(pat, tool.name))) {
+    return false
+  }
+  if (parentPolicy?.deny && parentPolicy.deny.some((pat) => matchToolPattern(pat, tool.name))) {
+    return false
+  }
+
+  if (
+    (tool.name === 'router.skill.list' || tool.name === 'router.skill.read') &&
+    opts?.skillsEnabled !== false
+  ) {
+    return true
+  }
+
+  // 子路由基础通信豁免（仅当未被父/子 deny 显式拒绝）
+  if (opts?.isSubrouter && SUBROUTER_AUTO_ALLOW_TOOLS.has(tool.name)) {
+    return true
+  }
+
+  if (opts?.toolsConfig) {
+    const group = classifyToolGroup(tool)
+    if (opts.toolsConfig.groups && opts.toolsConfig.groups[group] === false) {
+      return false
+    }
+  }
+
+  if (!matchesPolicyAllow(tool, policy)) return false
+  if (parentPolicy && !matchesPolicyAllow(tool, parentPolicy)) return false
+
+  return true
+}
+
 export class AgentToolRegistry {
   private readonly tools = new Map<string, AgentTool>()
 
@@ -119,10 +172,10 @@ export class AgentToolRegistry {
     return this.tools.delete(name)
   }
 
-  unregisterByPrefix(prefix: string): number {
+  unregisterByPrefix(prefix: string, source?: AgentTool['source']): number {
     let removed = 0
-    for (const name of Array.from(this.tools.keys())) {
-      if (name.startsWith(prefix)) {
+    for (const [name, tool] of Array.from(this.tools.entries())) {
+      if (name.startsWith(prefix) && (!source || tool.source === source)) {
         this.tools.delete(name)
         removed += 1
       }
@@ -171,6 +224,8 @@ export class AgentToolRegistry {
     // callerKind === 'router'
     return isRouterToolSummaryAllowed(tool, {
       toolPolicy: filter?.toolPolicy,
+      isSubrouter: filter?.isSubrouter,
+      parentToolPolicy: filter?.parentToolPolicy,
       skillsEnabled: filter?.skillsEnabled,
       toolsConfig: filter?.toolsConfig,
       runtimeId: filter?.runtimeId,
@@ -186,6 +241,8 @@ export class AgentToolRegistry {
         inputSchema: t.inputSchema,
         risk: t.risk,
         visibility: t.visibility ?? 'all',
+        ...(t.routerScope ? { routerScope: t.routerScope } : {}),
+        ...(t.autoApproveWhenTrusted ? { autoApproveWhenTrusted: true } : {}),
         timeoutMs: t.timeoutMs,
         pluginId: t.pluginId,
         serverId: t.serverId,
@@ -899,7 +956,7 @@ export function registerBuiltinDesktopTools(
  * `AgentToolRegistry`，并自动移除已禁用/已销毁/已损坏的插件工具。
  */
 export function syncPluginAgentTools(ctx: Context, registry: AgentToolRegistry): void {
-  registry.unregisterByPrefix('plugin.')
+  registry.unregisterByPrefix('plugin.', 'plugin')
   for (const plugin of ctx.sandboxHost.listPlugins()) {
     if (!plugin.enabled || plugin.status === 'circuit-broken' || plugin.status === 'error') {
       continue

@@ -19,6 +19,7 @@ import {
   estimateModelContextWindow,
   isDefaultSessionTitle,
   isLocalAgentRuntimeConfig,
+  isRouterEffectivelyEnabled,
   isSessionUntrustedTainted,
   truncateToolOutput,
   type AcpTestResult,
@@ -107,12 +108,14 @@ import type {
   AgentServiceContract,
   AgentSessionRunStatus,
   AgentTool,
+  AgentToolApprovalContext,
   AgentToolContext,
 } from '@superagent/host-kernel'
 import { AgentSessionStore, detectImageFormatFromBuffer, sanitizeAttachmentName } from './session-store'
 import { SessionPaneStore } from './pane-store'
 import {
   AgentToolRegistry,
+  isRouterIdentityScopedTool,
   registerBuiltinDesktopTools,
   syncPluginAgentTools,
   validateToolInput,
@@ -490,18 +493,23 @@ export class AgentService extends Service implements AgentServiceContract {
     this.externalMcpServer = new ExternalMcpServer({
       agentDir: this.sessionStore.agentDir,
       listTools: () =>
-        this.toolRegistry.listAllowed({
-          callerKind: 'router',
-          runtimeId: 'external-mcp',
-          toolPolicy: {
-            allow: ['*'],
-            includeDesktopTools: true,
-            includePluginTools: true,
-            includeMcpTools: false,
-          },
-        }),
-      executeTool: (tool, args) =>
-        executeToolWithTimeout(
+        this.toolRegistry
+          .listAllowed({
+            callerKind: 'router',
+            runtimeId: 'external-mcp',
+            toolPolicy: {
+              allow: ['*'],
+              includeDesktopTools: true,
+              includePluginTools: true,
+              includeMcpTools: false,
+            },
+          })
+          .filter((t) => !isRouterIdentityScopedTool(t.name)),
+      executeTool: (tool, args) => {
+        if (isRouterIdentityScopedTool(tool.name)) {
+          throw new Error(`TOOL_FORBIDDEN: 外部 MCP 服务无权调用依赖路由身份的工具 ${tool.name}`)
+        }
+        return executeToolWithTimeout(
           tool,
           args,
           {
@@ -513,7 +521,8 @@ export class AgentService extends Service implements AgentServiceContract {
             trustLevel: 'trusted-user',
           },
           tool.timeoutMs ?? 30_000
-        ),
+        )
+      },
     })
 
     registerBuiltinDesktopTools(ctx, this.toolRegistry, {
@@ -844,13 +853,18 @@ export class AgentService extends Service implements AgentServiceContract {
       this.emitAgentEvent(ev)
     }
 
-    if (lastCtx && toolFilter) {
+    if (lastCtx) {
       this.loopbackMcp.attachActiveRun(info.localSessionId, (hostToolName, args, execOpts) =>
         this.executeHostToolForExternalRun(
           run,
           lastCtx.req,
           lastCtx.cfg,
-          toolFilter,
+          this.buildToolFilter(
+            lastCtx.req,
+            lastCtx.sessionParentRouterId,
+            lastCtx.cfg,
+            run.runtimeId
+          ),
           hostToolName,
           args,
           lastCtx.sessionParentRouterId,
@@ -2006,6 +2020,18 @@ export class AgentService extends Service implements AgentServiceContract {
         entry.adapter.closeSession(sessionId)
       )
     )
+  }
+
+  /**
+   * 完整中止并回收指定会话运行态（防止后台 ACP 复活、清队列/审批/提问、等待退出 5000ms），
+   * 不修改 session.archived 且不删除历史会话文件。
+   */
+  async stopSessionRuntime(sessionId: string): Promise<void> {
+    try {
+      await this.teardownSessionRuntime(sessionId)
+    } finally {
+      this.state.tearingDownSessions.delete(sessionId)
+    }
   }
 
   private buildQueuedItems(sessionId: string): AgentQueuedPromptItem[] {
@@ -4170,7 +4196,13 @@ export class AgentService extends Service implements AgentServiceContract {
           rawRouterId === undefined ? DEFAULT_SEARCH_ROUTER_ID : rawRouterId.trim()
         if (targetRouterId) {
           const targetRouter = await routerSvc.getRouter(targetRouterId)
-          if (targetRouter?.enabled) {
+          const targetParent = targetRouter?.parentRouterId
+            ? await routerSvc.getRouter(targetRouter.parentRouterId)
+            : undefined
+          const targetOperational = routerSvc.isRouterEffectivelyEnabledSync
+            ? routerSvc.isRouterEffectivelyEnabledSync(targetRouterId)
+            : Boolean(targetRouter && isRouterEffectivelyEnabled(targetRouter, targetParent))
+          if (targetRouter && targetOperational) {
             return routerSvc.dispatchFromSearch(targetRouterId, req)
           }
         }
@@ -4871,20 +4903,35 @@ export class AgentService extends Service implements AgentServiceContract {
       toolsConfig: cfg.tools,
       runtimeId,
     }
-    return routerSpec
-      ? {
-          ...base,
-          callerKind: 'router',
-          toolPolicy: routerSpec.toolPolicy,
-          skillsEnabled: routerSpec.skillsEnabled,
-        }
-      : {
-          ...base,
-          callerKind: 'worker',
-          hasParentRouter: Boolean(
-            sessionParentRouterId || req.callerRouterId || req.correlationId
-          ),
-        }
+    if (!routerSpec) {
+      return {
+        ...base,
+        callerKind: 'worker',
+        hasParentRouter: Boolean(
+          sessionParentRouterId || req.callerRouterId || req.correlationId
+        ),
+      }
+    }
+    const routerSvc = this.ownerCtx.get('agentRouter')
+    const liveRouter = routerSvc?.getRouterSync?.(routerSpec.routerId) ?? null
+    const liveIsSubrouter = liveRouter
+      ? Boolean(liveRouter.parentRouterId)
+      : Boolean(routerSpec.isSubrouter)
+    const liveToolPolicy =
+      liveIsSubrouter || routerSpec.useLiveToolPolicy
+        ? (liveRouter?.toolPolicy ?? routerSpec.toolPolicy)
+        : routerSpec.toolPolicy
+    const liveParentToolPolicy = liveIsSubrouter
+      ? routerSvc?.getParentToolPolicySync?.(routerSpec.routerId) ?? routerSpec.parentToolPolicy
+      : undefined
+    return {
+      ...base,
+      callerKind: 'router',
+      toolPolicy: liveToolPolicy,
+      isSubrouter: liveIsSubrouter,
+      parentToolPolicy: liveParentToolPolicy,
+      skillsEnabled: routerSpec.skillsEnabled,
+    }
   }
 
   private async executeHostToolForExternalRun(
@@ -4901,6 +4948,9 @@ export class AgentService extends Service implements AgentServiceContract {
     opts?: { requestSignal?: AbortSignal }
   ): Promise<{ ok: boolean; serializedOutput: string }> {
     const routerSpec = req.internalRouterRun
+    const liveToolFilter = routerSpec
+      ? this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
+      : toolFilter
     const toolCallId = `mcp-host-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
     const startedAt = Date.now()
     const registered = this.toolRegistry.get(hostToolName)
@@ -4939,7 +4989,7 @@ export class AgentService extends Service implements AgentServiceContract {
       toolOutputPayload = { ok: false, error: errText }
       record.status = 'error'
       record.error = errText
-    } else if (!this.toolRegistry.isToolAllowed(registered, toolFilter)) {
+    } else if (!this.toolRegistry.isToolAllowed(registered, liveToolFilter)) {
       errText = `当前上下文无权调用工具: ${hostToolName}`
       toolOutputPayload = { ok: false, code: 'TOOL_FORBIDDEN', error: errText }
       record.status = 'error'
@@ -4952,13 +5002,24 @@ export class AgentService extends Service implements AgentServiceContract {
         record.status = 'error'
         record.error = errText
       } else {
+        const approvalCtx: AgentToolApprovalContext = {
+          routerId:
+            routerSpec?.routerId ??
+            req.callerRouterId ??
+            sessionParentRouterId,
+          sessionId: run.sessionId,
+          runId: run.runId,
+          callerKind: routerSpec ? 'router' : 'worker',
+          trustLevel: run.trustLevel,
+        }
         const decision = await this.requestApproval(
           run,
           cfg,
           toolCallId,
           registered,
           check.value,
-          opts?.requestSignal
+          opts?.requestSignal,
+          approvalCtx
         )
         if (decision === 'cancelled' || run.controller.signal.aborted || opts?.requestSignal?.aborted) {
           record.status = 'cancelled'
@@ -5204,7 +5265,10 @@ export class AgentService extends Service implements AgentServiceContract {
         allowedToolsList.length > 0
           ? [
               await this.loopbackMcp.bindSession(run.sessionId, {
-                listTools: () => this.toolRegistry.listAllowed(toolFilter),
+                listTools: () =>
+                  this.toolRegistry.listAllowed(
+                    this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
+                  ),
                 resolveHostToolName: (mcpName) =>
                   this.toolRegistry
                     .listSummaries()
@@ -5214,7 +5278,7 @@ export class AgentService extends Service implements AgentServiceContract {
                     run,
                     req,
                     cfg,
-                    toolFilter,
+                    this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId),
                     hostToolName,
                     args,
                     sessionParentRouterId,
@@ -5483,7 +5547,8 @@ export class AgentService extends Service implements AgentServiceContract {
     toolCallId: string,
     tool: AgentTool,
     args: unknown,
-    extraAbortSignal?: AbortSignal
+    extraAbortSignal?: AbortSignal,
+    approvalCtx?: AgentToolApprovalContext
   ): Promise<AgentApprovalDecision | 'cancelled'> {
     if (tool.risk === 'read') return 'allow-once'
     if (extraAbortSignal?.aborted || run.controller.signal.aborted) return 'cancelled'
@@ -5498,6 +5563,31 @@ export class AgentService extends Service implements AgentServiceContract {
     if (tool.risk === 'mutate') {
       if (effectivePolicy === 'trusted' && !isUntrusted) return 'allow-once'
       if (effectivePolicy === 'balanced' && !isUntrusted) {
+        if (tool.autoApproveWhenTrusted) {
+          const ctxForPredicate: AgentToolApprovalContext = approvalCtx ?? {
+            sessionId: run.sessionId,
+            runId: run.runId,
+            callerKind: 'worker',
+            trustLevel: run.trustLevel,
+          }
+          let exempted = false
+          try {
+            exempted =
+              typeof tool.autoApproveWhenTrusted === 'function'
+                ? Boolean(await tool.autoApproveWhenTrusted(args, ctxForPredicate))
+                : true
+          } catch (err) {
+            // fail-closed：异步谓词抛错时视为不豁免，回退人工审批
+            console.warn(
+              `[agent] autoApproveWhenTrusted predicate failed for ${tool.name}:`,
+              err
+            )
+            exempted = false
+          }
+          // await 返回后再次校验取消信号，防止异步窗口内已中止却继续放行
+          if (extraAbortSignal?.aborted || run.controller.signal.aborted) return 'cancelled'
+          if (exempted) return 'allow-once'
+        }
         const allowed = this.state.sessionAllowedMutateTools.get(run.sessionId)
         if (allowed?.has(tool.name)) return 'allow-once'
       }
@@ -5639,10 +5729,17 @@ export class AgentService extends Service implements AgentServiceContract {
           : undefined) ?? this.ownerCtx.llm.getActiveProvider()
       const effectiveModelLabel = req.model ?? effectiveProvider?.model ?? ''
 
+      const stepToolFilter = routerSpec
+        ? this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
+        : toolFilter
+      const stepToolDefs = routerSpec
+        ? this.toolRegistry.toLlmToolDefinitions(stepToolFilter)
+        : toolDefs
+
       const llmRes = await this.ownerCtx.llm.chatStream(
         {
           messages: workingMessages,
-          tools: toolDefs,
+          tools: stepToolDefs,
           providerId: req.providerId,
           model: req.model,
           reasoningEffort: req.reasoningEffort,
@@ -5867,12 +5964,15 @@ export class AgentService extends Service implements AgentServiceContract {
         let truncated = false
         let errText: string | undefined
 
+        const execToolFilter = routerSpec
+          ? this.buildToolFilter(req, sessionParentRouterId, cfg, run.runtimeId)
+          : toolFilter
         if (!item.tool) {
           errText = `未找到工具: ${item.name}`
           toolOutputPayload = { ok: false, error: errText }
           item.record.status = 'error'
           item.record.error = errText
-        } else if (!this.toolRegistry.isToolAllowed(item.tool, toolFilter)) {
+        } else if (!this.toolRegistry.isToolAllowed(item.tool, execToolFilter)) {
           errText = `当前上下文无权调用工具: ${item.name}`
           toolOutputPayload = { ok: false, code: 'TOOL_FORBIDDEN', error: errText }
           item.record.status = 'error'
@@ -5885,12 +5985,24 @@ export class AgentService extends Service implements AgentServiceContract {
             item.record.status = 'error'
             item.record.error = errText
           } else {
+            const approvalCtx: AgentToolApprovalContext = {
+              routerId:
+                routerSpec?.routerId ??
+                req.callerRouterId ??
+                sessionParentRouterId,
+              sessionId: run.sessionId,
+              runId: run.runId,
+              callerKind: routerSpec ? 'router' : 'worker',
+              trustLevel: run.trustLevel,
+            }
             const decision = await this.requestApproval(
               run,
               cfg,
               item.id,
               item.tool,
-              check.value
+              check.value,
+              undefined,
+              approvalCtx
             )
             if (decision === 'cancelled' || run.controller.signal.aborted) {
               item.record.status = 'cancelled'
