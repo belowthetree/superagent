@@ -1,6 +1,6 @@
 {
   "name": "@superagent/host-kernel",
-  "version": "0.9.8",
+  "version": "0.9.9",
   "private": true,
   "exports": {
     ".": "./src/index.ts"
