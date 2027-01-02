@@ -67,7 +67,7 @@ packages/host-kernel/
 1. **特权协议预注册**：在 `app.whenReady()` 之前注册 `plugin://` 与只读媒体预览流 `sa-preview://`。
 2. **多屏窗口池创建**：
    - `createShellForDisplay(display)` 为每块受管显示器创建 `DisplayShellBundle`，包含 `createDesktopWindow`（`#desktop`）、`createTopbarWindow`（`#topbar`）、`ensureOverlayWindow`（`#overlay`）与主屏 `ensureAgentHomeWindow`（`#agent-home`）。
-   - 独立辅助窗口：`openExplorerDeck`（`#explorer`）、`openAgentSettingsWindow`（`#agent-settings`）、`openRecoveryWindow`（`#recovery`），以及系统托盘 `createTray()`。
+   - 独立辅助窗口：`openExplorerDeck`（`#explorer`）、`openAgentSettingsWindow`（`#agent-settings`）、`openRecoveryWindow`（`#recovery`），以及系统托盘 `createTray()`。设置窗口在本次运行内记住上次关闭时的位置与尺寸（`close` 时取 `getNormalBounds()`，最小 680×480；记忆矩形在任一显示器工作区内可见面积不足时回落到按工作区居中）。
    - 挂起小窗（`ParkedWindowManager`）与顶部贴边抽屉（`EdgeDockManagerService`）分别管理 `#parked-window` 与 `#edge-dock`。
 3. **`bootHostKernel()` 初始化顺序**：
    - 构建 `HostRuntimeDeps`（`createHostDeps()`）并挂载至 `ctx.hostDeps`。

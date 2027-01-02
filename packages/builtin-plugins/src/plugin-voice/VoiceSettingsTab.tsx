@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   AlertTriangle,
   AudioLines,
@@ -27,6 +27,7 @@ import {
   VOICE_VAD_SPEECH_RMS_MAX,
   VOICE_VAD_SPEECH_RMS_MIN,
   createEmptyDeepSeekAccountState,
+  isSafeVoiceOrigin,
   normalizeVoiceConfig,
   type DeepSeekAccountAttemptView,
   type DeepSeekAccountState,
@@ -38,6 +39,15 @@ import {
   type VoiceStateSnapshot,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
+import {
+  ConfirmDialog,
+  SettingsNoticeBar,
+  handleRadioGroupKeyDown,
+  toErrorText,
+  useConfirmDialog,
+  useDebouncedCallback,
+  useSettingsNotice,
+} from '../settings-ui'
 import type { AgentPanelRpcLike } from '../plugin-agent/AgentPanel'
 
 export interface VoiceSettingsTabProps {
@@ -117,6 +127,33 @@ function getEffectiveAuthLabel(
   }
 }
 
+/** 宿主内部错误码 → 本地化文案；未知码走兜底，不把内部码直接暴露给用户。 */
+function getAttemptErrorText(
+  code: DeepSeekAccountAttemptView['errorCode'] | undefined,
+  l: ReturnType<typeof useI18n>['l']
+): string {
+  switch (code) {
+    case 'network':
+      return l(
+        '网络请求失败，请检查网络或代理后重试',
+        'Network request failed. Check your connection or proxy, then retry.'
+      )
+    case 'protocol':
+      return l(
+        '授权响应不符合预期（上游协议可能已变更）',
+        'Unexpected authorization response (the upstream protocol may have changed).'
+      )
+    case 'storage':
+      return l('无法读写系统安全存储', 'Could not access the OS secure store.')
+    case 'no-response':
+      return l('未收到浏览器授权回调', 'No authorization callback was received from the browser.')
+    case 'expired':
+      return l('授权已过期，请重新登录', 'Authorization expired. Please sign in again.')
+    default:
+      return l('未知错误', 'Unknown error')
+  }
+}
+
 function getAttemptPhaseLabel(
   attempt: DeepSeekAccountAttemptView,
   l: ReturnType<typeof useI18n>['l']
@@ -137,7 +174,9 @@ function getAttemptPhaseLabel(
     case 'expired':
       return l('授权已过期，请重试', 'Authorization expired, please retry')
     case 'failed':
-      return l(`登录失败（${attempt.errorCode ?? 'protocol'}）`, `Sign-in failed (${attempt.errorCode ?? 'protocol'})`)
+      return l('登录失败：{reason}', 'Sign-in failed: {reason}', {
+        reason: getAttemptErrorText(attempt.errorCode, l),
+      })
   }
 }
 
@@ -150,21 +189,92 @@ function isAttemptActive(phase: DeepSeekAccountAttemptView['phase'] | undefined)
   )
 }
 
+/** 端点本地校验：与宿主 `VoiceOriginSchema` 同一规则（无路径 / 查询 / 凭据的 HTTPS 或回环 HTTP）。 */
+function validateOriginDraft(
+  raw: string,
+  l: ReturnType<typeof useI18n>['l']
+): string | null {
+  if (!raw) return null
+  if (isSafeVoiceOrigin(raw)) return null
+  return l(
+    '仅支持无路径 / 查询 / 凭据的 HTTPS 或本机回环 HTTP origin（127.0.0.1 / localhost / [::1]）',
+    'Only HTTPS or loopback HTTP origins without path, query, or credentials are allowed (127.0.0.1 / localhost / [::1]).'
+  )
+}
+
+type BalanceStatus = 'unknown' | 'loading' | 'ready' | 'error'
+
+const StatusChip: React.FC<{
+  loading: boolean
+  unknown: boolean
+  loadingLabel: string
+  unknownLabel: string
+  className: string
+  children: React.ReactNode
+}> = ({ loading, unknown, loadingLabel, unknownLabel, className, children }) => {
+  if (loading) {
+    return (
+      <span className="desk-chip animate-pulse" aria-busy="true">
+        {loadingLabel}
+      </span>
+    )
+  }
+  if (unknown) {
+    return <span className="desk-chip">{unknownLabel}</span>
+  }
+  return <span className={className}>{children}</span>
+}
+
 export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
   const { l } = useI18n()
   const [state, setState] = useState<VoiceStateSnapshot>(createInitialVoiceState)
+  const [loading, setLoading] = useState(true)
+  const [hasSnapshot, setHasSnapshot] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null)
   const [savingCount, setSavingCount] = useState(0)
   const saving = savingCount > 0
-  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [apiKeyBusy, setApiKeyBusy] = useState(false)
+  const [originBusy, setOriginBusy] = useState(false)
+  const [accountBusy, setAccountBusy] = useState(false)
   const [apiKeyDraft, setApiKeyDraft] = useState('')
   const [showApiKey, setShowApiKey] = useState(false)
   const [platformOriginDraft, setPlatformOriginDraft] = useState('')
   const [inferenceOriginDraft, setInferenceOriginDraft] = useState('')
-  const [accountBusy, setAccountBusy] = useState(false)
+  const [originErrors, setOriginErrors] = useState<{
+    platform: string | null
+    inference: string | null
+  }>({ platform: null, inference: null })
+  const [balanceStatus, setBalanceStatus] = useState<BalanceStatus>('unknown')
+  const [balanceError, setBalanceError] = useState<string | null>(null)
+  const [dismissedAttemptKey, setDismissedAttemptKey] = useState<string | null>(null)
   const [nowTs, setNowTs] = useState(() => Date.now())
+
+  const authNotice = useSettingsNotice()
+  const apiKeyNotice = useSettingsNotice()
+  const accountNotice = useSettingsNotice()
+  const triggerNotice = useSettingsNotice()
+  const originNotice = useSettingsNotice()
+  const { dialogProps, requestConfirm } = useConfirmDialog()
+
+  const platformErrorId = useId()
+  const inferenceErrorId = useId()
+
+  const mountedRef = useRef(true)
   const autoRefreshedAccountRef = useRef(false)
+  const refreshSeqRef = useRef(0)
   const configPatchSeqRef = useRef(0)
   const pendingConfigSavesRef = useRef(0)
+  const sliderChangeSeqRef = useRef(0)
+  const sliderDirtyRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const syncDraftsFromConfig = useCallback((cfg: VoiceConfig) => {
     setPlatformOriginDraft(cfg.platformOrigin ?? '')
@@ -175,6 +285,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
     (snapshot: VoiceStateSnapshot | undefined, overwriteOrigins = false) => {
       if (!snapshot) return
       setState(snapshot)
+      setHasSnapshot(true)
       if (overwriteOrigins) {
         syncDraftsFromConfig(snapshot.config)
       }
@@ -182,24 +293,42 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
     [syncDraftsFromConfig]
   )
 
-  const refreshState = useCallback(async () => {
-    try {
-      const snapshot = await rpc.invoke<VoiceStateSnapshot>('voice.getState')
-      if (snapshot) {
-        applySnapshot(snapshot, true)
-        setErrorMsg(null)
+  const refreshState = useCallback(
+    async (opts?: { overwriteOrigins?: boolean }): Promise<boolean> => {
+      const seq = ++refreshSeqRef.current
+      setRefreshing(true)
+      try {
+        const snapshot = await rpc.invoke<VoiceStateSnapshot>('voice.getState')
+        if (!mountedRef.current || seq !== refreshSeqRef.current) return false
+        if (!snapshot) {
+          setLoadError(l('宿主未返回语音状态', 'The host returned no voice state'))
+          return false
+        }
+        applySnapshot(snapshot, opts?.overwriteOrigins === true)
+        setLoadError(null)
+        setLastRefreshedAt(Date.now())
+        return true
+      } catch (err) {
+        if (!mountedRef.current || seq !== refreshSeqRef.current) return false
+        setLoadError(toErrorText(err))
+        return false
+      } finally {
+        if (mountedRef.current && seq === refreshSeqRef.current) {
+          setRefreshing(false)
+          setLoading(false)
+        }
       }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
-    }
-  }, [rpc, applySnapshot])
+    },
+    [rpc, applySnapshot, l]
+  )
 
   useEffect(() => {
-    void refreshState()
+    void refreshState({ overwriteOrigins: true })
     const unsubs = [
       rpc.on<VoiceStateSnapshot>('voice:state-changed', (snapshot) => {
-        if (!snapshot) return
-        if (pendingConfigSavesRef.current > 0) {
+        if (!snapshot || !mountedRef.current) return
+        setHasSnapshot(true)
+        if (pendingConfigSavesRef.current > 0 || sliderDirtyRef.current) {
           setState((prev) => ({
             ...prev,
             credentials: snapshot.credentials,
@@ -211,7 +340,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
         applySnapshot(snapshot, false)
       }),
       rpc.on<DeepSeekAccountState>('voice:account-updated', (account) => {
-        if (!account) return
+        if (!account || !mountedRef.current) return
         setState((prev) => ({ ...prev, account }))
       }),
     ]
@@ -220,28 +349,69 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
     }
   }, [rpc, refreshState, applySnapshot])
 
+  const refreshAccountProfile = useCallback(
+    async (opts?: { auto?: boolean }) => {
+      setBalanceStatus('loading')
+      setBalanceError(null)
+      if (!opts?.auto) setAccountBusy(true)
+      try {
+        const account = await rpc.invoke<DeepSeekAccountState>('voice.accountRefreshProfile')
+        if (!mountedRef.current) return
+        if (!account) {
+          const detail = l('宿主未返回账号资料', 'The host returned no account profile')
+          setBalanceStatus('error')
+          setBalanceError(detail)
+          accountNotice.showError(
+            l('刷新资料与余额失败：{detail}', 'Failed to refresh profile and balance: {detail}', {
+              detail,
+            })
+          )
+          return
+        }
+        setState((prev) => ({ ...prev, account }))
+        setBalanceStatus('ready')
+        accountNotice.clear()
+      } catch (err) {
+        if (!mountedRef.current) return
+        const detail = toErrorText(err)
+        setBalanceStatus('error')
+        setBalanceError(detail)
+        accountNotice.showError(
+          l('刷新资料与余额失败：{detail}', 'Failed to refresh profile and balance: {detail}', {
+            detail,
+          })
+        )
+      } finally {
+        if (mountedRef.current && !opts?.auto) setAccountBusy(false)
+      }
+    },
+    [rpc, accountNotice.showError, accountNotice.clear, l]
+  )
+
   useEffect(() => {
     if (state.account.status !== 'signed-in') {
       autoRefreshedAccountRef.current = false
+      setBalanceStatus('unknown')
+      setBalanceError(null)
       return
     }
-    if (
-      !autoRefreshedAccountRef.current &&
-      state.account.balances.length === 0 &&
-      state.account.bonusBalances.length === 0
-    ) {
-      autoRefreshedAccountRef.current = true
-      void rpc
-        .invoke<DeepSeekAccountState>('voice.accountRefreshProfile')
-        .then((account) => {
-          if (account) setState((prev) => ({ ...prev, account }))
-        })
-        .catch(() => undefined)
+    if (autoRefreshedAccountRef.current) return
+    if (state.account.balances.length > 0 || state.account.bonusBalances.length > 0) {
+      setBalanceStatus('ready')
+      return
     }
-  }, [rpc, state.account.status, state.account.balances.length, state.account.bonusBalances.length])
+    autoRefreshedAccountRef.current = true
+    void refreshAccountProfile({ auto: true })
+  }, [
+    state.account.status,
+    state.account.balances.length,
+    state.account.bonusBalances.length,
+    refreshAccountProfile,
+  ])
 
   useEffect(() => {
     if (!isAttemptActive(state.account.attempt?.phase)) return
+    if (typeof window === 'undefined') return
     const timer = window.setInterval(() => setNowTs(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [state.account.attempt?.phase])
@@ -249,98 +419,197 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
   const patchConfig = useCallback(
     async (
       patch: VoiceConfigPatch,
-      opts?: { overwriteOrigins?: boolean; optimistic?: boolean }
-    ) => {
-      const seq = ++configPatchSeqRef.current
-      pendingConfigSavesRef.current += 1
-      setSavingCount((n) => n + 1)
-      setErrorMsg(null)
-      if (opts?.optimistic) {
-        setState((prev) => ({
-          ...prev,
-          config: applyOptimisticVoicePatch(prev.config, patch),
-        }))
+      opts?: {
+        overwriteOrigins?: boolean
+        scope?: 'config' | 'origin' | 'slider'
+        onSuccess?: () => void
+        onError?: (detail: string) => void
       }
+    ): Promise<boolean> => {
+      const seq = ++configPatchSeqRef.current
+      const scope = opts?.scope ?? 'config'
+      pendingConfigSavesRef.current += 1
+      if (scope === 'origin') setOriginBusy(true)
+      else if (scope === 'config') setSavingCount((n) => n + 1)
       try {
         const nextCfg = await rpc.invoke<VoiceConfig>('voice.updateConfig', patch)
+        if (!mountedRef.current) return false
         if (nextCfg && seq === configPatchSeqRef.current) {
           setState((prev) => ({ ...prev, config: nextCfg }))
           if (opts?.overwriteOrigins) {
             syncDraftsFromConfig(nextCfg)
           }
         }
+        opts?.onSuccess?.()
+        return true
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
-        if (opts?.optimistic) {
-          await refreshState()
-        }
+        if (!mountedRef.current) return false
+        opts?.onError?.(toErrorText(err))
+        return false
       } finally {
         pendingConfigSavesRef.current = Math.max(0, pendingConfigSavesRef.current - 1)
-        setSavingCount((n) => Math.max(0, n - 1))
+        if (mountedRef.current) {
+          if (scope === 'origin') setOriginBusy(false)
+          else if (scope === 'config') setSavingCount((n) => Math.max(0, n - 1))
+        }
       }
     },
-    [rpc, syncDraftsFromConfig, refreshState]
+    [rpc, syncDraftsFromConfig]
+  )
+
+  const patchAuthConfig = useCallback(
+    (patch: VoiceConfigPatch) => {
+      void patchConfig(patch, {
+        scope: 'config',
+        onSuccess: () => authNotice.clear(),
+        onError: (detail) =>
+          authNotice.showError(
+            l('保存设置失败：{detail}', 'Failed to save setting: {detail}', { detail })
+          ),
+      })
+    },
+    [patchConfig, authNotice, l]
+  )
+
+  const patchTriggerConfig = useCallback(
+    (patch: VoiceConfigPatch) => {
+      void patchConfig(patch, {
+        scope: 'config',
+        onSuccess: () => triggerNotice.clear(),
+        onError: (detail) =>
+          triggerNotice.showError(
+            l('保存设置失败：{detail}', 'Failed to save setting: {detail}', { detail })
+          ),
+      })
+    },
+    [patchConfig, triggerNotice, l]
+  )
+
+  // VAD 滑块：本地乐观更新 + 防抖提交，避免拖动期间每个中间值都发一次 RPC。
+  const commitSliderPatch = useDebouncedCallback(
+    ({ patch, seq }: { patch: VoiceConfigPatch; seq: number }) => {
+      void (async () => {
+        const ok = await patchConfig(patch, {
+          scope: 'slider',
+          onSuccess: () => triggerNotice.clear(),
+          onError: (detail) =>
+            triggerNotice.showError(
+              l('保存 VAD 参数失败：{detail}', 'Failed to save VAD setting: {detail}', { detail })
+            ),
+        })
+        if (!mountedRef.current) return
+        if (!ok && sliderChangeSeqRef.current === seq) {
+          // 回读宿主配置撤销乐观值，但绝不覆盖用户尚未提交的端点草稿。
+          await refreshState({ overwriteOrigins: false })
+        }
+        if (sliderChangeSeqRef.current === seq) sliderDirtyRef.current = false
+      })()
+    },
+    250
+  )
+
+  const handleSliderChange = useCallback(
+    (patch: VoiceConfigPatch) => {
+      sliderChangeSeqRef.current += 1
+      sliderDirtyRef.current = true
+      const seq = sliderChangeSeqRef.current
+      setState((prev) => ({
+        ...prev,
+        config: applyOptimisticVoicePatch(prev.config, patch),
+      }))
+      commitSliderPatch({ patch, seq })
+    },
+    [commitSliderPatch]
   )
 
   const handleSaveApiKey = useCallback(async () => {
     const trimmed = apiKeyDraft.trim()
     if (!trimmed) {
-      setErrorMsg(l('请输入有效的 DeepSeek API Key', 'Enter a valid DeepSeek API key'))
+      apiKeyNotice.showError(l('请输入有效的 DeepSeek API Key', 'Enter a valid DeepSeek API key'))
       return
     }
-    setSavingCount((n) => n + 1)
-    setErrorMsg(null)
+    setApiKeyBusy(true)
+    apiKeyNotice.clear()
     try {
       const next = await rpc.invoke<VoiceStateSnapshot>('voice.setApiKey', trimmed)
-      if (next) applySnapshot(next, false)
+      if (!mountedRef.current) return
+      if (!next) {
+        apiKeyNotice.showError(
+          l('宿主未返回最新状态', 'The host returned no updated state')
+        )
+        return
+      }
+      applySnapshot(next, false)
       setApiKeyDraft('')
       setShowApiKey(false)
+      apiKeyNotice.showSuccess(
+        l('API Key 已加密保存', 'API key saved (encrypted)')
+      )
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      if (!mountedRef.current) return
+      apiKeyNotice.showError(
+        l('保存 API Key 失败：{detail}', 'Failed to save API key: {detail}', {
+          detail: toErrorText(err),
+        })
+      )
     } finally {
-      setSavingCount((n) => Math.max(0, n - 1))
+      if (mountedRef.current) setApiKeyBusy(false)
     }
-  }, [rpc, apiKeyDraft, applySnapshot, l])
+  }, [rpc, apiKeyDraft, applySnapshot, apiKeyNotice, l])
 
   const handleClearApiKey = useCallback(async () => {
-    setSavingCount((n) => n + 1)
-    setErrorMsg(null)
+    setApiKeyBusy(true)
+    apiKeyNotice.clear()
     try {
       const next = await rpc.invoke<VoiceStateSnapshot>('voice.clearApiKey')
+      if (!mountedRef.current) return
       if (next) applySnapshot(next, false)
+      apiKeyNotice.showSuccess(
+        l('已清除语音专属 API Key', 'Dedicated voice API key cleared')
+      )
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      if (!mountedRef.current) return
+      apiKeyNotice.showError(
+        l('清除 API Key 失败：{detail}', 'Failed to clear API key: {detail}', {
+          detail: toErrorText(err),
+        })
+      )
     } finally {
-      setSavingCount((n) => Math.max(0, n - 1))
+      if (mountedRef.current) setApiKeyBusy(false)
     }
-  }, [rpc, applySnapshot])
+  }, [rpc, applySnapshot, apiKeyNotice, l])
 
   const handleAccountAction = useCallback(
     async (
-      method:
-        | 'voice.accountStartSignIn'
-        | 'voice.accountCancelSignIn'
-        | 'voice.accountSignOut'
-        | 'voice.accountRefreshProfile',
+      method: 'voice.accountStartSignIn' | 'voice.accountCancelSignIn' | 'voice.accountSignOut',
       arg?: string
     ) => {
       setAccountBusy(true)
-      setErrorMsg(null)
+      accountNotice.clear()
       try {
         const account =
           arg !== undefined
             ? await rpc.invoke<DeepSeekAccountState>(method, arg)
             : await rpc.invoke<DeepSeekAccountState>(method)
+        if (!mountedRef.current) return
         if (account) {
           setState((prev) => ({ ...prev, account }))
         }
+        if (method === 'voice.accountSignOut') {
+          accountNotice.showSuccess(l('已退出登录', 'Signed out'))
+        }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (!mountedRef.current) return
+        accountNotice.showError(
+          l('账号操作失败：{detail}', 'Account action failed: {detail}', {
+            detail: toErrorText(err),
+          })
+        )
       } finally {
-        setAccountBusy(false)
+        if (mountedRef.current) setAccountBusy(false)
       }
     },
-    [rpc]
+    [rpc, accountNotice, l]
   )
 
   const handleOpenExternal = useCallback(
@@ -348,34 +617,125 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
       try {
         await rpc.invoke('os.openExternal', url)
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (!mountedRef.current) return
+        accountNotice.showError(
+          l('无法打开链接：{detail}', 'Could not open link: {detail}', {
+            detail: toErrorText(err),
+          })
+        )
       }
     },
-    [rpc]
+    [rpc, accountNotice, l]
   )
 
   const handleSaveOrigins = useCallback(async () => {
+    const platformRaw = platformOriginDraft.trim()
+    const inferenceRaw = inferenceOriginDraft.trim()
+    const platformError = validateOriginDraft(platformRaw, l)
+    const inferenceError = validateOriginDraft(inferenceRaw, l)
+    if (platformError || inferenceError) {
+      setOriginErrors({ platform: platformError, inference: inferenceError })
+      return
+    }
+    setOriginErrors({ platform: null, inference: null })
     await patchConfig(
       {
-        platformOrigin: platformOriginDraft.trim() || null,
-        inferenceOrigin: inferenceOriginDraft.trim() || null,
+        platformOrigin: platformRaw || null,
+        inferenceOrigin: inferenceRaw || null,
       },
-      { overwriteOrigins: true }
+      {
+        scope: 'origin',
+        overwriteOrigins: true,
+        onSuccess: () => originNotice.showSuccess(l('端点已保存', 'Origins saved')),
+        onError: (detail) =>
+          originNotice.showError(
+            l('保存端点失败：{detail}', 'Failed to save origins: {detail}', { detail })
+          ),
+      }
     )
-  }, [patchConfig, platformOriginDraft, inferenceOriginDraft])
+  }, [patchConfig, platformOriginDraft, inferenceOriginDraft, originNotice, l])
 
   const handleResetOrigins = useCallback(async () => {
+    setOriginErrors({ platform: null, inference: null })
     await patchConfig(
       { platformOrigin: null, inferenceOrigin: null },
-      { overwriteOrigins: true }
+      {
+        scope: 'origin',
+        overwriteOrigins: true,
+        onSuccess: () =>
+          originNotice.showSuccess(l('已恢复默认端点', 'Default origins restored')),
+        onError: (detail) =>
+          originNotice.showError(
+            l('重置端点失败：{detail}', 'Failed to reset origins: {detail}', { detail })
+          ),
+      }
     )
-  }, [patchConfig])
+  }, [patchConfig, originNotice, l])
+
+  const requestSignOut = useCallback(() => {
+    requestConfirm({
+      title: l('退出 DeepSeek 账号登录？', 'Sign out of the DeepSeek account?'),
+      description: l(
+        '本机加密保存的账号令牌会被删除，需要重新在浏览器完成授权才能恢复 Track B。',
+        'The account token encrypted on this machine will be deleted. You must complete the browser authorization again to restore Track B.'
+      ),
+      confirmLabel: l('退出登录', 'Sign Out'),
+      danger: true,
+      onConfirm: async () => {
+        await handleAccountAction('voice.accountSignOut')
+      },
+    })
+  }, [requestConfirm, handleAccountAction, l])
+
+  const requestClearApiKey = useCallback(() => {
+    requestConfirm({
+      title: l('清除语音专属 API Key？', 'Clear the dedicated voice API key?'),
+      description: l(
+        '加密保存在系统安全存储里的专属 Key 会被删除，之后将回退到 LLM 提供商 Key 或 DEEPSEEK_API_KEY 环境变量（若存在）。',
+        'The dedicated key encrypted in the OS secure store will be deleted. Voice input then falls back to the LLM provider key or DEEPSEEK_API_KEY env (if present).'
+      ),
+      confirmLabel: l('清除', 'Clear'),
+      danger: true,
+      onConfirm: async () => {
+        await handleClearApiKey()
+      },
+    })
+  }, [requestConfirm, handleClearApiKey, l])
+
+  const requestResetOrigins = useCallback(() => {
+    requestConfirm({
+      title: l('重置为默认端点？', 'Reset to default origins?'),
+      description: l(
+        '自定义的 Platform / Inference 端点会被删除并恢复官方默认地址；正在进行的登录授权会被取消。',
+        'Custom Platform / Inference origins will be deleted and restored to the official defaults; an in-flight sign-in attempt will be cancelled.'
+      ),
+      confirmLabel: l('重置默认', 'Reset Defaults'),
+      danger: true,
+      onConfirm: async () => {
+        await handleResetOrigins()
+      },
+    })
+  }, [requestConfirm, handleResetOrigins, l])
 
   const cfg = state.config
   const creds = state.credentials
   const account = state.account
-  const attemptActive = isAttemptActive(account.attempt?.phase)
+  const attempt = account.attempt
+  const attemptActive = isAttemptActive(attempt?.phase)
+  const attemptFailed = attempt?.phase === 'failed' || attempt?.phase === 'expired'
+  const attemptKey = attempt ? `${attempt.id}:${attempt.phase}` : null
+  const showAttemptBanner = Boolean(
+    attempt &&
+      (attempt.phase !== 'succeeded' || account.status !== 'signed-in') &&
+      attemptKey !== dismissedAttemptKey
+  )
   const effectiveBadge = getEffectiveAuthLabel(creds.effectiveAuthKind, l)
+  const statusUnknown = !hasSnapshot && !loading
+  const loadingLabel = l('加载中…', 'Loading…')
+  const unknownLabel = l('状态未知', 'Status unknown')
+  const originsDirty =
+    platformOriginDraft.trim() !== (cfg.platformOrigin ?? '') ||
+    inferenceOriginDraft.trim() !== (cfg.inferenceOrigin ?? '')
 
   return (
     <div className="flex flex-col gap-4 max-w-[700px]">
@@ -386,7 +746,15 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             <span className="font-semibold text-[length:var(--desk-fs-lg)]">
               {l('语音输入', 'Voice Input')}
             </span>
-            <span className={effectiveBadge.chipClass}>{effectiveBadge.text}</span>
+            <StatusChip
+              loading={loading}
+              unknown={statusUnknown}
+              loadingLabel={loadingLabel}
+              unknownLabel={unknownLabel}
+              className={effectiveBadge.chipClass}
+            >
+              {effectiveBadge.text}
+            </StatusChip>
           </div>
           <div
             className="mt-1 text-[length:var(--desk-fs-sm)]"
@@ -398,19 +766,33 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             )}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void refreshState()}
-          className="desk-btn desk-btn-sm desk-btn-ghost shrink-0"
-          title={l('刷新语音状态', 'Refresh voice status')}
-        >
-          <RefreshCw size={13} />
-          <span>{l('刷新', 'Refresh')}</span>
-        </button>
+        <div className="flex flex-col items-end gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void refreshState({ overwriteOrigins: !originsDirty })}
+            className="desk-btn desk-btn-sm desk-btn-ghost shrink-0"
+            title={l('刷新语音状态', 'Refresh voice status')}
+          >
+            <RefreshCw size={13} className={refreshing ? 'animate-spin' : undefined} />
+            <span>{l('刷新', 'Refresh')}</span>
+          </button>
+          {lastRefreshedAt !== null && (
+            <span
+              className="text-[length:var(--desk-fs-xs)] tabular-nums"
+              style={{ color: 'var(--desk-text-tertiary)' }}
+            >
+              {l('上次更新 {time}', 'Updated {time}', {
+                time: new Date(lastRefreshedAt).toLocaleTimeString(),
+              })}
+            </span>
+          )}
+        </div>
       </div>
 
-      {errorMsg && (
+      {loadError && (
         <div
+          role="alert"
           className="rounded-lg px-3 py-2 text-[length:var(--desk-fs-xs)] flex items-center justify-between gap-2"
           style={{
             background: 'var(--desk-danger-soft)',
@@ -418,15 +800,29 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             border: '1px solid var(--desk-danger)',
           }}
         >
-          <span>{errorMsg}</span>
-          <button
-            type="button"
-            onClick={() => setErrorMsg(null)}
-            className="desk-icon-btn desk-icon-btn-sm desk-pressable shrink-0"
-            aria-label={l('关闭错误提示', 'Dismiss error')}
-          >
-            <X size={12} />
-          </button>
+          <span className="min-w-0 flex-1 break-words">
+            {l('语音状态加载失败：{detail}', 'Failed to load voice status: {detail}', {
+              detail: loadError,
+            })}
+          </span>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void refreshState({ overwriteOrigins: !originsDirty })}
+              className="desk-btn desk-btn-sm desk-btn-ghost"
+            >
+              {l('重试', 'Retry')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLoadError(null)}
+              className="desk-icon-btn desk-icon-btn-sm desk-pressable"
+              aria-label={l('关闭错误提示', 'Dismiss error')}
+            >
+              <X size={12} />
+            </button>
+          </div>
         </div>
       )}
 
@@ -453,7 +849,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             aria-checked={cfg.enabled}
             aria-label={l('启用语音输入', 'Enable Voice Input')}
             disabled={saving}
-            onClick={() => void patchConfig({ enabled: !cfg.enabled })}
+            onClick={() => patchAuthConfig({ enabled: !cfg.enabled })}
             className="desk-switch"
             data-on={cfg.enabled ? 'true' : 'false'}
           />
@@ -477,28 +873,41 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
                 )}
               </div>
             </div>
-            <div className="desk-segmented">
+            <div
+              className="desk-segmented"
+              role="radiogroup"
+              aria-label={l('鉴权轨道偏好', 'Authentication Track Preference')}
+            >
               {(
                 [
                   { id: 'auto', label: l('自动', 'Auto') },
                   { id: 'api-key', label: l('仅 API Key', 'API Key') },
                   { id: 'account', label: l('仅账号', 'Account') },
                 ] as Array<{ id: VoiceAuthPreference; label: string }>
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void patchConfig({ authPreference: opt.id })}
-                  className="desk-segmented-item"
-                  data-active={cfg.authPreference === opt.id ? 'true' : 'false'}
-                >
-                  {opt.label}
-                </button>
-              ))}
+              ).map((opt) => {
+                const active = cfg.authPreference === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    tabIndex={active ? 0 : -1}
+                    disabled={saving}
+                    onKeyDown={handleRadioGroupKeyDown}
+                    onClick={() => patchAuthConfig({ authPreference: opt.id })}
+                    className="desk-segmented-item"
+                    data-active={active ? 'true' : 'false'}
+                  >
+                    {opt.label}
+                  </button>
+                )
+              })}
             </div>
           </div>
         </div>
+
+        <SettingsNoticeBar notice={authNotice.notice} onDismiss={authNotice.clear} />
       </div>
 
       {/* 卡片 2：Track A（稳定主轨 · API Key） */}
@@ -510,7 +919,11 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
               {l('Track A · DeepSeek API Key（稳定主轨）', 'Track A · DeepSeek API Key (Stable)')}
             </span>
           </div>
-          <span
+          <StatusChip
+            loading={loading}
+            unknown={statusUnknown}
+            loadingLabel={loadingLabel}
+            unknownLabel={unknownLabel}
             className={
               creds.hasVoiceApiKey || creds.hasLlmDeepSeekKey || creds.hasEnvDeepSeekKey
                 ? 'desk-chip desk-chip-success'
@@ -524,7 +937,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
                 : creds.hasEnvDeepSeekKey
                   ? l('复用环境变量', 'Using Env Key')
                   : l('未配置', 'Not Configured')}
-          </span>
+          </StatusChip>
         </div>
 
         <div className="flex flex-col gap-2">
@@ -534,6 +947,11 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
                 type={showApiKey ? 'text' : 'password'}
                 value={apiKeyDraft}
                 onChange={(e) => setApiKeyDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Enter') return
+                  e.preventDefault()
+                  if (!apiKeyBusy && apiKeyDraft.trim()) void handleSaveApiKey()
+                }}
                 placeholder={
                   creds.hasVoiceApiKey
                     ? l('已加密保存专属 Key，输入新值可覆盖', 'Encrypted key saved; enter a new value to replace')
@@ -547,13 +965,14 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
                 onClick={() => setShowApiKey((v) => !v)}
                 className="desk-icon-btn desk-icon-btn-sm desk-pressable absolute right-1.5 top-1/2 -translate-y-1/2"
                 aria-label={showApiKey ? l('隐藏密钥', 'Hide key') : l('显示密钥', 'Show key')}
+                aria-pressed={showApiKey}
               >
                 {showApiKey ? <EyeOff size={13} /> : <Eye size={13} />}
               </button>
             </div>
             <button
               type="button"
-              disabled={saving || !apiKeyDraft.trim()}
+              disabled={apiKeyBusy || !apiKeyDraft.trim()}
               onClick={() => void handleSaveApiKey()}
               className="desk-btn desk-btn-sm desk-btn-primary desk-pressable shrink-0"
             >
@@ -563,8 +982,8 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             {creds.hasVoiceApiKey && (
               <button
                 type="button"
-                disabled={saving}
-                onClick={() => void handleClearApiKey()}
+                disabled={apiKeyBusy}
+                onClick={requestClearApiKey}
                 className="desk-btn desk-btn-sm desk-btn-danger-ghost shrink-0"
               >
                 <Trash2 size={13} />
@@ -573,20 +992,30 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             )}
           </div>
 
+          <SettingsNoticeBar notice={apiKeyNotice.notice} onDismiss={apiKeyNotice.clear} />
+
           <div
             className="flex items-center gap-2 flex-wrap text-[length:var(--desk-fs-xs)]"
             style={{ color: 'var(--desk-text-secondary)' }}
           >
-            <span className={creds.hasVoiceApiKey ? 'desk-chip desk-chip-success' : 'desk-chip'}>
-              {l('专属语音 Key', 'Dedicated Key')}: {creds.hasVoiceApiKey ? l('已就绪', 'Ready') : l('未设', 'None')}
-            </span>
-            <span className={creds.hasLlmDeepSeekKey ? 'desk-chip desk-chip-info' : 'desk-chip'}>
-              {l('LLM Provider Key', 'LLM Provider Key')}:{' '}
-              {creds.hasLlmDeepSeekKey ? l('可复用', 'Available') : l('未检测到', 'Not Found')}
-            </span>
-            <span className={creds.hasEnvDeepSeekKey ? 'desk-chip desk-chip-info' : 'desk-chip'}>
-              DEEPSEEK_API_KEY: {creds.hasEnvDeepSeekKey ? l('已检测', 'Present') : l('未检测', 'Absent')}
-            </span>
+            {loading ? (
+              <span className="desk-chip animate-pulse" aria-busy="true">
+                {loadingLabel}
+              </span>
+            ) : (
+              <>
+                <span className={creds.hasVoiceApiKey ? 'desk-chip desk-chip-success' : 'desk-chip'}>
+                  {l('专属语音 Key', 'Dedicated Key')}: {creds.hasVoiceApiKey ? l('已就绪', 'Ready') : l('未设', 'None')}
+                </span>
+                <span className={creds.hasLlmDeepSeekKey ? 'desk-chip desk-chip-info' : 'desk-chip'}>
+                  {l('LLM Provider Key', 'LLM Provider Key')}:{' '}
+                  {creds.hasLlmDeepSeekKey ? l('可复用', 'Available') : l('未检测到', 'Not Found')}
+                </span>
+                <span className={creds.hasEnvDeepSeekKey ? 'desk-chip desk-chip-info' : 'desk-chip'}>
+                  DEEPSEEK_API_KEY: {creds.hasEnvDeepSeekKey ? l('已检测', 'Present') : l('未检测', 'Absent')}
+                </span>
+              </>
+            )}
           </div>
           <div
             className="text-[length:var(--desk-fs-xs)]"
@@ -610,7 +1039,11 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             </span>
             <span className="desk-chip desk-chip-warning">{l('实验性', 'Experimental')}</span>
           </div>
-          <span
+          <StatusChip
+            loading={loading}
+            unknown={statusUnknown}
+            loadingLabel={loadingLabel}
+            unknownLabel={unknownLabel}
             className={
               account.status === 'signed-in' ? 'desk-chip desk-chip-success' : 'desk-chip'
             }
@@ -618,7 +1051,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             {account.status === 'signed-in'
               ? l('已登录', 'Signed In')
               : l('未登录', 'Signed Out')}
-          </span>
+          </StatusChip>
         </div>
 
         <div
@@ -631,39 +1064,46 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
           )}
         </div>
 
-        {account.attempt && (account.attempt.phase !== 'succeeded' || account.status !== 'signed-in') && (
+        {showAttemptBanner && attempt && (
           <div
+            role={attemptFailed ? 'alert' : 'status'}
             className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-[length:var(--desk-fs-xs)]"
             style={{
-              background:
-                account.attempt.phase === 'failed' || account.attempt.phase === 'expired'
-                  ? 'var(--desk-danger-soft)'
-                  : 'var(--desk-info-soft)',
-              color:
-                account.attempt.phase === 'failed' || account.attempt.phase === 'expired'
-                  ? 'var(--desk-danger)'
-                  : 'var(--desk-info)',
+              background: attemptFailed ? 'var(--desk-danger-soft)' : 'var(--desk-info-soft)',
+              color: attemptFailed ? 'var(--desk-danger)' : 'var(--desk-info)',
             }}
           >
             <div className="flex items-center gap-2 min-w-0">
               {attemptActive && <Loader2 size={13} className="animate-spin shrink-0" />}
-              <span className="truncate">{getAttemptPhaseLabel(account.attempt, l)}</span>
-              {attemptActive && account.attempt.expiresAt && (
+              <span className="min-w-0 flex-1 break-words">{getAttemptPhaseLabel(attempt, l)}</span>
+              {attemptActive && attempt.expiresAt && (
                 <span className="tabular-nums shrink-0">
-                  {formatCountdown(account.attempt.expiresAt, nowTs)}
+                  {formatCountdown(attempt.expiresAt, nowTs)}
                 </span>
               )}
             </div>
-            {attemptActive && (
-              <button
-                type="button"
-                disabled={accountBusy}
-                onClick={() => void handleAccountAction('voice.accountCancelSignIn', account.attempt?.id)}
-                className="desk-btn desk-btn-sm desk-btn-ghost shrink-0"
-              >
-                {l('取消', 'Cancel')}
-              </button>
-            )}
+            <div className="flex items-center gap-1 shrink-0">
+              {attemptActive && (
+                <button
+                  type="button"
+                  disabled={accountBusy}
+                  onClick={() => void handleAccountAction('voice.accountCancelSignIn', attempt.id)}
+                  className="desk-btn desk-btn-sm desk-btn-ghost"
+                >
+                  {l('取消', 'Cancel')}
+                </button>
+              )}
+              {!attemptActive && (
+                <button
+                  type="button"
+                  onClick={() => setDismissedAttemptKey(attemptKey)}
+                  className="desk-icon-btn desk-icon-btn-sm desk-pressable"
+                  aria-label={l('关闭登录提示', 'Dismiss sign-in notice')}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -690,17 +1130,20 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={accountBusy}
-                    onClick={() => void handleAccountAction('voice.accountRefreshProfile')}
+                    disabled={accountBusy || balanceStatus === 'loading'}
+                    onClick={() => void refreshAccountProfile()}
                     className="desk-btn desk-btn-sm desk-btn-ghost"
                   >
-                    <RefreshCw size={12} />
+                    <RefreshCw
+                      size={12}
+                      className={balanceStatus === 'loading' ? 'animate-spin' : undefined}
+                    />
                     <span>{l('刷新资料与余额', 'Refresh')}</span>
                   </button>
                   <button
                     type="button"
                     disabled={accountBusy}
-                    onClick={() => void handleAccountAction('voice.accountSignOut')}
+                    onClick={requestSignOut}
                     className="desk-btn desk-btn-sm desk-btn-danger-ghost"
                   >
                     <LogOut size={12} />
@@ -714,11 +1157,34 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
                   <span style={{ color: 'var(--desk-text-secondary)' }}>
                     {l('充值余额', 'Recharge Balance')}:
                   </span>
-                  <span className="font-medium tabular-nums">
-                    {account.balances.length > 0
-                      ? account.balances.map((w) => `${w.balance} ${w.currency}`).join(' · ')
-                      : l('待刷新', 'Pending')}
-                  </span>
+                  {account.balances.length > 0 ? (
+                    <span className="font-medium tabular-nums">
+                      {account.balances.map((w) => `${w.balance} ${w.currency}`).join(' · ')}
+                    </span>
+                  ) : balanceStatus === 'loading' ? (
+                    <span className="flex items-center gap-1">
+                      <Loader2 size={12} className="animate-spin" />
+                      {l('加载中…', 'Loading…')}
+                    </span>
+                  ) : balanceStatus === 'error' ? (
+                    <span className="flex items-center gap-1.5">
+                      <span style={{ color: 'var(--desk-danger)' }} title={balanceError ?? undefined}>
+                        {l('加载失败', 'Failed to load')}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={accountBusy}
+                        onClick={() => void refreshAccountProfile()}
+                        className="desk-btn desk-btn-sm desk-btn-ghost"
+                      >
+                        {l('重试', 'Retry')}
+                      </button>
+                    </span>
+                  ) : balanceStatus === 'ready' ? (
+                    <span className="font-medium">{l('无余额', 'No balance')}</span>
+                  ) : (
+                    <span className="font-medium">{l('未加载', 'Not loaded')}</span>
+                  )}
                 </div>
                 {account.bonusBalances.length > 0 && (
                   <div className="flex items-center gap-1.5">
@@ -773,6 +1239,8 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             </button>
           </div>
         )}
+
+        <SettingsNoticeBar notice={accountNotice.notice} onDismiss={accountNotice.clear} />
       </div>
 
       {/* 卡片 4：触发行为与 VAD */}
@@ -802,7 +1270,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             aria-checked={cfg.autoListenOnLauncherOpen}
             aria-label={l('打开搜索框时自动开始监听', 'Auto-listen when Launcher opens')}
             disabled={saving}
-            onClick={() => void patchConfig({ autoListenOnLauncherOpen: !cfg.autoListenOnLauncherOpen })}
+            onClick={() => patchTriggerConfig({ autoListenOnLauncherOpen: !cfg.autoListenOnLauncherOpen })}
             className="desk-switch"
             data-on={cfg.autoListenOnLauncherOpen ? 'true' : 'false'}
           />
@@ -823,24 +1291,35 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
               )}
             </div>
           </div>
-          <div className="desk-segmented">
+          <div
+            className="desk-segmented"
+            role="radiogroup"
+            aria-label={l('Dock 波形按钮转写投递目标', 'Dock transcript delivery target')}
+          >
             {(
               [
                 { id: 'launcher-fill', label: l('填入搜索框', 'Launcher') },
                 { id: 'active-target', label: l('活跃输入目标', 'Active Target') },
               ] as Array<{ id: VoiceDockDeliveryMode; label: string }>
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                disabled={saving}
-                onClick={() => void patchConfig({ dockDeliveryMode: opt.id })}
-                className="desk-segmented-item"
-                data-active={cfg.dockDeliveryMode === opt.id ? 'true' : 'false'}
-              >
-                {opt.label}
-              </button>
-            ))}
+            ).map((opt) => {
+              const active = cfg.dockDeliveryMode === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  tabIndex={active ? 0 : -1}
+                  disabled={saving}
+                  onKeyDown={handleRadioGroupKeyDown}
+                  onClick={() => patchTriggerConfig({ dockDeliveryMode: opt.id })}
+                  className="desk-segmented-item"
+                  data-active={active ? 'true' : 'false'}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
           </div>
         </div>
 
@@ -867,7 +1346,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             aria-checked={cfg.vadEnabled}
             aria-label={l('启用静音自动停录', 'Enable silence auto-stop')}
             disabled={saving}
-            onClick={() => void patchConfig({ vadEnabled: !cfg.vadEnabled })}
+            onClick={() => patchTriggerConfig({ vadEnabled: !cfg.vadEnabled })}
             className="desk-switch"
             data-on={cfg.vadEnabled ? 'true' : 'false'}
           />
@@ -889,10 +1368,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
               value={cfg.vadSpeechThresholdRms}
               disabled={!cfg.vadEnabled}
               onChange={(e) =>
-                void patchConfig(
-                  { vadSpeechThresholdRms: Number(e.target.value) },
-                  { optimistic: true }
-                )
+                handleSliderChange({ vadSpeechThresholdRms: Number(e.target.value) })
               }
             />
           </label>
@@ -911,12 +1387,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
               step={100}
               value={cfg.vadSilenceMs}
               disabled={!cfg.vadEnabled}
-              onChange={(e) =>
-                void patchConfig(
-                  { vadSilenceMs: Number(e.target.value) },
-                  { optimistic: true }
-                )
-              }
+              onChange={(e) => handleSliderChange({ vadSilenceMs: Number(e.target.value) })}
             />
           </label>
 
@@ -933,12 +1404,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
               max={VOICE_MAX_DURATION_SECONDS}
               step={5}
               value={cfg.maxDurationSeconds}
-              onChange={(e) =>
-                void patchConfig(
-                  { maxDurationSeconds: Number(e.target.value) },
-                  { optimistic: true }
-                )
-              }
+              onChange={(e) => handleSliderChange({ maxDurationSeconds: Number(e.target.value) })}
             />
           </label>
         </div>
@@ -952,7 +1418,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             <button
               type="button"
               disabled={saving}
-              onClick={() => void patchConfig({ preferredDeviceId: null })}
+              onClick={() => patchTriggerConfig({ preferredDeviceId: null })}
               className="desk-btn desk-btn-sm desk-btn-ghost shrink-0"
             >
               <X size={12} />
@@ -960,6 +1426,8 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             </button>
           </div>
         )}
+
+        <SettingsNoticeBar notice={triggerNotice.notice} onDismiss={triggerNotice.clear} />
       </div>
 
       {/* 卡片 5：高级端点覆盖 */}
@@ -973,8 +1441,8 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
           </div>
           <button
             type="button"
-            disabled={saving || (!cfg.platformOrigin && !cfg.inferenceOrigin && !platformOriginDraft && !inferenceOriginDraft)}
-            onClick={() => void handleResetOrigins()}
+            disabled={originBusy || (!cfg.platformOrigin && !cfg.inferenceOrigin && !platformOriginDraft && !inferenceOriginDraft)}
+            onClick={requestResetOrigins}
             className="desk-btn desk-btn-sm desk-btn-ghost"
           >
             <RotateCcw size={12} />
@@ -990,10 +1458,25 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             <input
               type="text"
               value={platformOriginDraft}
-              onChange={(e) => setPlatformOriginDraft(e.target.value)}
+              onChange={(e) => {
+                setPlatformOriginDraft(e.target.value)
+                setOriginErrors((prev) => ({ ...prev, platform: null }))
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return
+                e.preventDefault()
+                if (!originBusy) void handleSaveOrigins()
+              }}
               placeholder={VOICE_DEFAULT_PLATFORM_ORIGIN}
+              aria-invalid={originErrors.platform ? true : undefined}
+              aria-describedby={originErrors.platform ? platformErrorId : undefined}
               className="desk-field text-[length:var(--desk-fs-xs)] font-mono"
             />
+            {originErrors.platform && (
+              <span id={platformErrorId} style={{ color: 'var(--desk-danger)' }}>
+                {originErrors.platform}
+              </span>
+            )}
           </label>
           <label className="flex flex-col gap-1 text-[length:var(--desk-fs-xs)]">
             <span style={{ color: 'var(--desk-text-secondary)' }}>
@@ -1002,10 +1485,25 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             <input
               type="text"
               value={inferenceOriginDraft}
-              onChange={(e) => setInferenceOriginDraft(e.target.value)}
+              onChange={(e) => {
+                setInferenceOriginDraft(e.target.value)
+                setOriginErrors((prev) => ({ ...prev, inference: null }))
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return
+                e.preventDefault()
+                if (!originBusy) void handleSaveOrigins()
+              }}
               placeholder={VOICE_DEFAULT_INFERENCE_ORIGIN}
+              aria-invalid={originErrors.inference ? true : undefined}
+              aria-describedby={originErrors.inference ? inferenceErrorId : undefined}
               className="desk-field text-[length:var(--desk-fs-xs)] font-mono"
             />
+            {originErrors.inference && (
+              <span id={inferenceErrorId} style={{ color: 'var(--desk-danger)' }}>
+                {originErrors.inference}
+              </span>
+            )}
           </label>
         </div>
         <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1020,7 +1518,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
           </span>
           <button
             type="button"
-            disabled={saving}
+            disabled={originBusy}
             onClick={() => void handleSaveOrigins()}
             className="desk-btn desk-btn-sm desk-pressable shrink-0"
           >
@@ -1028,7 +1526,11 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
             <span>{l('保存端点', 'Save Origins')}</span>
           </button>
         </div>
+
+        <SettingsNoticeBar notice={originNotice.notice} onDismiss={originNotice.clear} />
       </div>
+
+      <ConfirmDialog {...dialogProps} />
     </div>
   )
 }

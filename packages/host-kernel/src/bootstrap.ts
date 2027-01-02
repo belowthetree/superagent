@@ -3464,6 +3464,30 @@ function destroyAgentSettingsWindow(): void {
   }
 }
 
+/** 记忆上次关闭时设置窗口的位置 / 尺寸（仅本次运行内有效）。 */
+let lastAgentSettingsBounds: { x: number; y: number; width: number; height: number } | null = null
+
+const AGENT_SETTINGS_MIN_WIDTH = 680
+const AGENT_SETTINGS_MIN_HEIGHT = 480
+
+/** 记忆的位置必须满足最小尺寸，且仍有足够面积落在某个显示器工作区内（显示器可能已拔掉）。 */
+function isAgentSettingsBoundsUsable(b: {
+  x: number
+  y: number
+  width: number
+  height: number
+}): boolean {
+  if (b.width < AGENT_SETTINGS_MIN_WIDTH || b.height < AGENT_SETTINGS_MIN_HEIGHT) return false
+  try {
+    const wa = screen.getDisplayMatching(b).workArea
+    const overlapW = Math.min(b.x + b.width, wa.x + wa.width) - Math.max(b.x, wa.x)
+    const overlapH = Math.min(b.y + b.height, wa.y + wa.height) - Math.max(b.y, wa.y)
+    return overlapW >= 240 && overlapH >= 160
+  } catch {
+    return false
+  }
+}
+
 function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
   if (panicActive || isSmokeTest || isLivenessTest) return
   overlayFocusController.clearReturnTarget()
@@ -3483,19 +3507,27 @@ function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
 
   const targetId = resolveActiveOverlayDisplayId()
   const wa = getWorkAreaDip(targetId)
-  const width = Math.min(980, Math.max(740, wa.w - 80))
-  const height = Math.min(720, Math.max(540, wa.h - 80))
-  const x = Math.round(wa.x + (wa.w - width) / 2)
-  const y = Math.round(wa.y + (wa.h - height) / 2)
+  const defaultWidth = Math.min(980, Math.max(740, wa.w - 80))
+  const defaultHeight = Math.min(720, Math.max(540, wa.h - 80))
+  const remembered = lastAgentSettingsBounds
+  const bounds =
+    remembered && isAgentSettingsBoundsUsable(remembered)
+      ? remembered
+      : {
+          x: Math.round(wa.x + (wa.w - defaultWidth) / 2),
+          y: Math.round(wa.y + (wa.h - defaultHeight) / 2),
+          width: defaultWidth,
+          height: defaultHeight,
+        }
 
   pendingAgentSettingsTab = opts?.tab ?? null
   const win = new BrowserWindow({
-    x,
-    y,
-    width,
-    height,
-    minWidth: 680,
-    minHeight: 480,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    minWidth: AGENT_SETTINGS_MIN_WIDTH,
+    minHeight: AGENT_SETTINGS_MIN_HEIGHT,
     frame: false,
     transparent: false,
     resizable: true,
@@ -3540,6 +3572,15 @@ function openAgentSettingsWindow(opts?: { tab?: AgentSettingsTab }): void {
       const tab = pendingAgentSettingsTab
       pendingAgentSettingsTab = null
       sendToWindow(win, 'agent-settings:select-tab', { tab })
+    }
+  })
+  win.on('close', () => {
+    if (win.isDestroyed()) return
+    try {
+      // 最大化时 getNormalBounds 返回还原后的尺寸，避免下次直接以最大化尺寸打开
+      lastAgentSettingsBounds = win.getNormalBounds()
+    } catch {
+      // 忽略销毁过程中的竞态
     }
   })
   win.on('closed', () => {

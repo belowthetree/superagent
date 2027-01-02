@@ -65,7 +65,7 @@ packages/client-shell/
 | `topbar` | `StatusBarPlugin` | 每屏顶栏状态栏（支持 `topbarMode`: `full \| minimal \| none`） |
 | `overlay` | `LauncherPlugin`、`LaunchpadPanel`、`AgentPanel`、`WindowSwitcherPlugin`、`SnapPreviewOverlay`、`FocusBorderOverlay`、`DeckHudOverlay`、`HealthMonitor`、`TrialSandboxRunner`、`PermissionModal`、`BundleImportModal` | 透明覆盖层，按激活视图切换 `setOverlayInteractive` 鼠标穿透 |
 | `agent-home` | `AgentHomeShell` | 智能优先模式常驻智体主页与路由查看器 |
-| `agent-settings` | `AgentSettingsPanel` | 独立智体设置窗口，支持通过 `?tab=` 直达指定标签页 |
+| `agent-settings` | `AgentSettingsPanel` | 独立智体设置窗口，支持通过 `?tab=` 直达指定标签页；未带 `tab` 时由面板按 `localStorage`（`sa.agent.settings.lastTab`）恢复上次停留的页签 |
 | `explorer` | `FileExplorerWindow` | 独立三栏文件浏览器牌堆窗口 |
 | `edge-dock` | `EdgeDockApp`（内置槽位转入 `NotificationEdgeDrawer`） | 顶部贴边自动隐藏抽屉窗 |
 | `parked-window` | `ParkedWindowApp` | 右上角挂起小窗预览宿主（配合宿主 Win32 DWM 实时缩略图） |

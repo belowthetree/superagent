@@ -25,6 +25,7 @@ packages/builtin-plugins/
     ├── client.ts             # 全量客户端导出（便于测试与类型引用）
     ├── i18n.tsx              # I18nProvider / useI18n（默认 zh-CN 保障 SSR 单测一致）
     ├── motion.ts             # MOTION_EXIT_MS (140ms) 与 usePresence / usePrefersReducedMotion
+    ├── settings-ui.tsx       # 设置窗口共用交互原语：二次确认弹窗 / 就近状态条 / 弹窗焦点管理 / 方向键导航 / 防抖回调
     ├── client/               # 14 个细粒度角色分包入口（供 client-shell React.lazy 按需加载）
     │   ├── core.ts           # motion + i18n 基础运行库
     │   ├── wallpaper.ts

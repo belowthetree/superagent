@@ -2277,7 +2277,7 @@ const AgentSettingsApp: React.FC<{ rpc: HostRpcService }> = ({ rpc }) => {
       <Suspense fallback={null}>
         <LazyAgentSettingsPanel
           rpc={rpc}
-          initialTab={hashParams.tab ?? 'appearance'}
+          initialTab={hashParams.tab}
           onClose={() => void rpc.invoke('shell.closeAgentSettings')}
           onMinimize={() => void rpc.invoke('shell.minimizeAgentSettings')}
         />

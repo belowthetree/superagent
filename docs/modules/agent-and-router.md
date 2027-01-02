@@ -60,7 +60,7 @@ packages/builtin-plugins/src/
     ├── markdown-plugins.ts           # Remark/Rehype 管线配置（GFM / Math / Highlight）
     ├── AgentHomeShell.tsx            # 智能优先模式智体主页壳
     ├── AgentPanel.tsx                # 浮层对话面板（Alt + A）
-    ├── AgentSettingsPanel.tsx        # 独立设置窗口（外观 / 模型 / 智能体 / 策略 / 用量 / Deck / 远程）
+    ├── AgentSettingsPanel.tsx        # 独立设置窗口（外观 / 模型提供商 / 智能体 / 审批与 MCP / 用量 / 窗口与翻页 / 语音输入 / 移动端连接；共用 ../settings-ui.tsx 原语）
     ├── WorkspaceSidebar.tsx          # 工作区与会话组侧栏
     ├── SessionAgentTabBar.tsx        # 普通会话多 Agent 页签栏
     ├── SessionSwitcherModal.tsx      # Ctrl + Tab 最近会话切换弹窗
@@ -155,6 +155,16 @@ packages/builtin-plugins/src/
 - **安全与污点粘滞**：`ScopeGuard` 校验三白名单路径；图片魔数仅放行位图（拒 SVG）；Git Diff 无 shell `execFile` + `--no-ext-diff --no-textconv --` + Ref 正则；用户显式点击（`opts.userInitiated: true`）可打开受控工作区文件与刷新非污点分栏，但仍硬执行 `ScopeGuard` / 魔数 / 配额 / XSS 校验；`untrusted-trigger` 分栏单向污点粘滞，对落盘及 `restoreClosedPane` 全文剥离外链 `http(s)://` 图片（HTML 实体/平衡括号/引用块感知），不发内联 `appendDelta`，并由 `refreshSessionPane` 硬拒本地读（`UNTRUSTED_LOCAL_READ_FORBIDDEN`）；桌面 `MarkdownPaneView` 额外叠加 `urlTransform` 双保险。
 - **11 项 Host RPC 与实时事件**：`agent.openSessionPane`、`agent.openSessionFilePane`（自动识别 markdown/image/code、生成确定性 `paneId`、目录拒绝、`ENOENT` 返回 `FILE_NOT_FOUND`）、`agent.listSessionPanes`、`getSessionPane`、`readPaneAsset`（支持 `maxEdgePx` 与 `HostRuntimeDeps.resizeImageForRemote` DI）、`closeSessionPane`、`closeAllSessionPanes`、`restoreSessionPane`、`reorderSessionPanes`、`refreshSessionPane`（支持 Markdown `filePath` 刷新）、`setSessionPanePinned`；实时增量经独立事件 `agent:pane-event`（`48ms` 合并节流）推送，`emergencyStopAndCleanup()` 清理定时器，`AgentPanel` 监听 `host:rebooted` 重拉。
 - **分包与 UI 隔离**：通用 `MarkdownMessage.tsx` 不静态引入 `mermaid`；`MermaidBlockView.tsx`（Mermaid v13 纯 SVG + `DOMParser` 白名单递归映射 React 元素，动态读 `--desk-*` / `THEME_PRESETS`）仅由 `MarkdownPaneView.tsx` 懒加载，确保其余 8 类非聊天 `WindowRole`（含 `agent-settings`、`tray-popup`）零引入。`SessionPaneWorkspace` 状态按 `${sessionId}\0${paneId}` 复合键隔离同名 `paneId`，`DiffCodePaneView` 支持 `highlightLines` 自动滚动定位，支持窄窗 3 档降级、`Ctrl+\` 输入法兼容、`Ctrl+Shift+M` 最大化、`Esc` 分层退出及全关恢复入口。
+
+### 6. 独立设置窗口（`AgentSettingsPanel.tsx` + `../settings-ui.tsx`）
+
+- **页签与导航**：8 个页签（外观 / 模型提供商 / 智能体 / 审批与 MCP / 使用情况 / 窗口与翻页 / 语音输入 / 移动端连接）。左侧 `role="tablist"`（纵向）支持方向键 / Home / End 切换，右侧 `role="tabpanel"` 关联；切换页签回到顶部；未带 `?tab=` 时按 `localStorage`（`sa.agent.settings.lastTab`）恢复上次页签；进入「审批与 MCP」「使用情况」时按需刷新。
+- **共用交互原语**（`packages/builtin-plugins/src/settings-ui.tsx`）：`ConfirmDialog` / `useConfirmDialog`（二次确认；危险操作默认焦点落在「取消」，确认期间禁用防连点）、`SettingsNoticeBar` / `useSettingsNotice`（就近状态条，成功 3s 自动消失、失败常驻，`role="status" | "alert"`）、`useModalFocus`（弹窗焦点陷阱、Esc 在 capture 阶段拦截、关闭后焦点还原）、`handleRadioGroupKeyDown`、`useDebouncedCallback`。语音与移动端两个页签共用同一套原语。
+- **Esc 分层与草稿保护**：确认弹窗 → 提供商弹窗 → 内联草稿（路由 / 子智能体 / 触发器）→ 关闭窗口；有未保存草稿时关窗先二次确认，`beforeunload` 兜底系统关闭路径；打开另一个编辑目标或切换弹窗模式前先确认放弃当前草稿；触发器草稿锁定创建时所属的路由。
+- **就地展开编辑**：子智能体与路由列表的「编辑」在**当前项卡片内**展开表单（按钮变「收起」，再点或按 Esc 收起；展开时路由卡片不再充当 `role="button"`，避免表单控件嵌在按钮里），保存 / 删除成功后自动收起；「新建」表单仍在列表下方。
+- **写配置的一致性**：`agent.updateConfig` 统一经 `queueAgentConfigUpdate` 串行化，patch 在队列内基于最新配置计算（消除快速连点的丢失更新），失败回读宿主配置；文本输入改为「草稿 + 失焦 / 回车提交」（按工具名禁用、外部 MCP 监听地址 / 端口、日 / 月配额），滑块防抖提交（字号、Deck、VAD）；`refreshMeta`、用量与额度刷新、模型发现、路由与技能列表均带请求序号守卫，只采纳最后一次请求；保存 / 删除 / 开关 / 测试等操作都有进行中状态与就近的成功 / 失败反馈，失败不再静默或假成功。
+- **破坏性操作二次确认**：删除提供商 / ACP / 路由 / 子智能体 / 触发器、撤销 MCP 令牌、重置用量统计、关闭全部工具 / 外部 MCP / 强制鉴权、关闭当前生效的提供商、新建时覆盖同 ID 配置。
+- **无障碍**：分段控件统一 `role="radiogroup"` + `role="radio"` + `aria-checked` + 方向键导航；弹窗 `role="dialog"` + `aria-modal` + 背景 `inert`；表单控件补可访问名称；路由卡片可键盘聚焦。
 
 ---
 

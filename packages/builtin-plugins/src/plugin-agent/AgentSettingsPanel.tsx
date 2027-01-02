@@ -61,9 +61,11 @@ import {
   type AgentConfig,
   type AgentExternalRuntimeConfig,
   type AgentRoleBinding,
+  type AgentRuntimeToolOverride,
   type AgentSettingsTab,
   type AgentToolGroupId,
   type AgentToolSummary,
+  type AgentToolsPolicyConfig,
   type AppearanceState,
   type DeckConfig,
   type ExternalMcpAccessPreset,
@@ -95,6 +97,16 @@ import {
   type WindowManagerState,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
+import {
+  ConfirmDialog,
+  SettingsNoticeBar,
+  handleRadioGroupKeyDown,
+  toErrorText,
+  useConfirmDialog,
+  useDebouncedCallback,
+  useModalFocus,
+  useSettingsNotice,
+} from '../settings-ui'
 import type { AgentPanelRpcLike } from './AgentPanel'
 import { MarkdownMessage } from './MarkdownMessage'
 import { RemoteBridgeSettingsTab } from '../plugin-remote-bridge/RemoteBridgeSettingsTab'
@@ -112,9 +124,41 @@ export interface AgentSettingsPanelProps {
 let lastUsageOverviewCache: UsageOverviewSnapshot | null = null
 let lastRemainingQuotasCache: RemainingQuotasSnapshot | null = null
 
-function formatQuotaTimestamp(ts: number): string {
+const SETTINGS_LAST_TAB_STORAGE_KEY = 'sa.agent.settings.lastTab'
+const SETTINGS_TAB_IDS: readonly AgentSettingsTab[] = [
+  'appearance',
+  'providers',
+  'agents',
+  'policy',
+  'usage',
+  'deck',
+  'voice',
+  'remote',
+]
+
+/** 读取上次停留的页签；SSR / 存储不可用时返回 undefined。 */
+function readRememberedSettingsTab(): AgentSettingsTab | undefined {
+  if (typeof window === 'undefined') return undefined
   try {
-    return new Date(ts).toLocaleTimeString([], {
+    const raw = window.localStorage.getItem(SETTINGS_LAST_TAB_STORAGE_KEY)
+    return SETTINGS_TAB_IDS.includes(raw as AgentSettingsTab) ? (raw as AgentSettingsTab) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function rememberSettingsTab(tab: AgentSettingsTab): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(SETTINGS_LAST_TAB_STORAGE_KEY, tab)
+  } catch {
+    // 存储不可用时忽略：页签记忆只是便利功能
+  }
+}
+
+function formatQuotaTimestamp(ts: number, t: TranslateT): string {
+  try {
+    return t.formatTime(ts, {
       hour: '2-digit',
       minute: '2-digit',
       second: '2-digit',
@@ -125,12 +169,20 @@ function formatQuotaTimestamp(ts: number): string {
   }
 }
 
-function formatQuotaResetTime(iso?: string): string {
+/** 24 小时内的缓存只显示时间；跨天的缓存补上日期，避免被误读成今天。 */
+function formatQuotaQueriedAt(ts: number, t: TranslateT): string {
+  if (Number.isFinite(ts) && Date.now() - ts > 24 * 60 * 60 * 1000) {
+    return formatTokenTime(ts, t)
+  }
+  return formatQuotaTimestamp(ts, t)
+}
+
+function formatQuotaResetTime(iso: string | undefined, t: TranslateT): string {
   if (!iso) return ''
   try {
     const d = new Date(iso)
     if (Number.isNaN(d.getTime())) return iso
-    return d.toLocaleString([], {
+    return t.formatDateTime(d, {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
@@ -142,7 +194,24 @@ function formatQuotaResetTime(iso?: string): string {
   }
 }
 
+function formatTokenTime(ts: number | undefined, t: TranslateT): string {
+  if (!ts || !Number.isFinite(ts)) return '—'
+  try {
+    return t.formatDateTime(ts, {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+  } catch {
+    return '—'
+  }
+}
+
 type TranslateL = ReturnType<typeof useI18n>['l']
+type TranslateT = ReturnType<typeof useI18n>
 
 function getPolicyOptions(l: TranslateL): Array<{ id: AgentApprovalPolicy; label: string; desc: string }> {
   return [
@@ -221,6 +290,58 @@ function getMcpPresetLabels(l: TranslateL): Record<ExternalMcpAccessPreset, stri
     read: l('只读', 'Read-only'),
     orchestrate: l('编排', 'Orchestrate'),
     full: l('完全', 'Full'),
+  }
+}
+
+function getMcpStatusLabel(status: string, l: TranslateL): string {
+  switch (status) {
+    case 'connected':
+      return l('已连接', 'Connected')
+    case 'error':
+      return l('异常', 'Error')
+    case 'disconnected':
+      return l('未连接', 'Disconnected')
+    default:
+      return status
+  }
+}
+
+function getMcpTransportLabel(transport: string, l: TranslateL): string {
+  switch (transport) {
+    case 'stdio':
+      return l('标准输入输出', 'stdio')
+    case 'http':
+      return l('HTTP', 'HTTP')
+    case 'sse':
+      return l('SSE', 'SSE')
+    default:
+      return transport
+  }
+}
+
+/** `refreshMeta` 各子请求失败时展示用的名称。 */
+function getMetaFailureLabel(key: string, l: TranslateL): string {
+  switch (key) {
+    case 'providers':
+      return l('模型提供商', 'Providers')
+    case 'agentConfig':
+      return l('智能体配置', 'Agent config')
+    case 'mcpHealth':
+      return l('MCP 服务', 'MCP servers')
+    case 'tools':
+      return l('工具列表', 'Tool list')
+    case 'extMcpStatus':
+      return l('外部 MCP 状态', 'External MCP status')
+    case 'extMcpTokens':
+      return l('访问令牌', 'Access tokens')
+    case 'wmState':
+      return l('窗口状态', 'Window state')
+    case 'mergedConfig':
+      return l('合并配置', 'Merged config')
+    case 'appearance':
+      return l('外观', 'Appearance')
+    default:
+      return key
   }
 }
 
@@ -387,6 +508,193 @@ function encodeRouterRuntime(runtime?: RouterAgentConfig['runtime']): string {
   return ''
 }
 
+/** 「智能体」页签的三张内联编辑表单草稿（子智能体 / 路由 / 触发器）。 */
+interface SubagentDraftState {
+  id?: string
+  name: string
+  description: string
+  providerEncoded: string
+  modelId: string
+  reasoningEffort: string
+  enabled: boolean
+}
+
+interface RouterDraftState {
+  id?: string
+  name: string
+  description: string
+  enabled: boolean
+  /** 输入框清空时为 NaN，保存时回落 50（避免「清空 = 0」的静默降级）。 */
+  priority: number
+  providerEncoded: string
+  modelId: string
+  reasoningEffort: string
+  scopeMode: RouterWorkspaceScopeMode
+  scopeTargets: string
+  allowCreateWorkspace: boolean
+  sessionStrategy: 'persistent' | 'per-trigger' | 'per-correlation'
+  toolAllow: string
+  includeDesktopTools: boolean
+  includePluginTools: boolean
+  includeMcpTools: boolean
+  memoryPolicy: RouterMemoryPolicy
+  skillPolicy: RouterSkillPolicy
+  systemPrompt: string
+}
+
+interface TriggerDraftState {
+  /** 打开表单时锁定的目标路由：整张路由卡片可点，不能再靠「当前选中」决定归属。 */
+  routerId: string
+  providerType: string
+  name: string
+  events: string[]
+  workspaceId: string
+  repoPath: string
+  owner: string
+  repo: string
+  authMode: 'gh-cli' | 'token-env' | 'anonymous'
+  tokenEnvVar: string
+  pollIntervalMs: number
+  customConfigJson: string
+}
+
+/** 「添加/编辑提供商」弹窗的三种正文模式。 */
+type ProviderModalMode = 'preset' | 'custom-api' | 'acp'
+
+/** 模型提供商表单草稿；`enabled` 必须显式带上，避免保存时把已关闭的提供商悄悄打开。 */
+interface ProviderDraftState {
+  id: string
+  provider: LlmProviderConfig['provider']
+  api: LlmApiProtocol
+  label: string
+  baseUrl: string
+  model: string
+  models: LlmModelDescriptor[]
+  apiKey: string
+  enabled: boolean
+  isNew?: boolean
+}
+
+/** 本地 ACP 智能体表单草稿。 */
+interface AcpDraftState {
+  id: string
+  protocol?: AgentExternalRuntimeConfig['protocol']
+  label: string
+  command: string
+  argsText: string
+  cwd: string
+  envText: string
+  enabled: boolean
+  isNew?: boolean
+}
+
+/**
+ * 弹窗草稿快照：只取会影响保存结果的字段并固定顺序，
+ * 避免对象键序差异把「没改过」误判成「改过」。
+ */
+function serializeProviderModalDrafts(
+  provider: ProviderDraftState | null,
+  acp: AcpDraftState | null
+): string {
+  return JSON.stringify([
+    provider
+      ? [
+          provider.id,
+          provider.provider,
+          provider.api,
+          provider.label,
+          provider.baseUrl,
+          provider.model,
+          provider.models.map((m) => [m.id, m.label ?? '']),
+          provider.apiKey,
+          provider.enabled,
+          provider.isNew === true,
+        ]
+      : null,
+    acp
+      ? [
+          acp.id,
+          acp.protocol ?? '',
+          acp.label,
+          acp.command,
+          acp.argsText,
+          acp.cwd,
+          acp.envText,
+          acp.enabled,
+          acp.isNew === true,
+        ]
+      : null,
+  ])
+}
+
+/** 与保存时一致的 ID 归一化（小写 + 非法字符折叠成 -）。 */
+function normalizeDraftId(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+}
+
+/** 解析 ACP 环境变量文本：返回有效键值对与格式无效的行号（1 基，空行忽略）。 */
+function parseAcpEnvText(envText: string): {
+  env: Record<string, string>
+  invalidLines: number[]
+} {
+  const env: Record<string, string> = {}
+  const invalidLines: number[] = []
+  envText.split(/\r?\n/).forEach((line, index) => {
+    if (!line.trim()) return
+    const sep = line.indexOf('=')
+    const key = sep > 0 ? line.slice(0, sep).trim() : ''
+    if (!key) {
+      invalidLines.push(index + 1)
+      return
+    }
+    env[key] = line.slice(sep + 1)
+  })
+  return { env, invalidLines }
+}
+
+/** 按预设生成「新建提供商」草稿（每次新建对象，避免与预设共享 models 数组）。 */
+function buildPresetProviderDraft(
+  preset: (typeof THIRD_PARTY_PROVIDER_PRESETS)[number]
+): ProviderDraftState {
+  return {
+    id: preset.id,
+    provider: preset.id,
+    api: preset.api,
+    label: preset.label,
+    baseUrl: preset.baseUrl,
+    model: preset.defaultModel,
+    models: preset.models.map((m) => ({ ...m })),
+    apiKey: '',
+    enabled: true,
+    isNew: true,
+  }
+}
+
+/** 生成一个空白 ACP 草稿（ID 带时间戳后缀，避免与内置项重名）。 */
+function buildNewAcpDraft(): AcpDraftState {
+  return {
+    id: `acp-${Date.now().toString(36).slice(-4)}`,
+    label: '',
+    command: '',
+    argsText: 'acp',
+    cwd: '',
+    envText: '',
+    enabled: true,
+    isNew: true,
+  }
+}
+
+/** 路由列表 / 触发器列表 / 技能列表拉取时的上限，计数与渲染共用同一个值。 */
+const DISPATCH_HISTORY_LIMIT = 20
+
+const ROUTER_PRIORITY_MIN = 0
+const ROUTER_PRIORITY_MAX = 1000
+const ROUTER_PRIORITY_FALLBACK = 50
+
+/** 触发器轮询间隔的取值范围（与宿主 schema 保持一致）。 */
+const TRIGGER_POLL_MIN_MS = 3000
+const TRIGGER_POLL_MAX_MS = 3_600_000
+
 function applyFontVarsLocally(fontSize: number): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
@@ -425,13 +733,14 @@ const PillSwitch: React.FC<{
 
 export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   rpc,
-  initialTab = 'appearance',
+  initialTab,
   initialAgentConfig,
   initialRemainingQuotas,
   onClose,
   onMinimize,
 }) => {
-  const { t, l, locale } = useI18n()
+  const translator = useI18n()
+  const { t, l, locale } = translator
   const policyOptions = useMemo(() => getPolicyOptions(l), [locale, l])
   const fontSizePresets = useMemo(() => getFontSizePresets(l), [locale, l])
   const navItems = useMemo(() => getNavItems(l), [locale, l])
@@ -439,7 +748,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const mcpPresetLabels = useMemo(() => getMcpPresetLabels(l), [locale, l])
   const previewMarkdown = useMemo(() => getPreviewMarkdown(l), [locale, l])
 
-  const [settingsTab, setSettingsTab] = useState<AgentSettingsTab>(initialTab)
+  const [settingsTab, setSettingsTab] = useState<AgentSettingsTab>(
+    () => initialTab ?? readRememberedSettingsTab() ?? 'appearance'
+  )
   const [appearance, setAppearance] = useState<AppearanceState>({
     ...DEFAULT_APPEARANCE_CONFIG,
     systemDark: false,
@@ -473,58 +784,41 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     () => initialRemainingQuotas ?? lastRemainingQuotasCache
   )
   const [loadingQuotas, setLoadingQuotas] = useState(false)
-  const [refreshingQuotaKey, setRefreshingQuotaKey] = useState<string | null>(null)
 
   // 统一的“添加/编辑提供商”弹窗状态（预设 / 自定义 API / 本地 ACP）
-  const [modalMode, setModalMode] = useState<'preset' | 'custom-api' | 'acp' | null>(null)
+  const [modalMode, setModalMode] = useState<ProviderModalMode | null>(null)
   const [selectedPresetId, setSelectedPresetId] = useState<string>(THIRD_PARTY_PROVIDER_PRESETS[0].id)
   const [showApiKey, setShowApiKey] = useState(false)
   const [manualModelInput, setManualModelInput] = useState('')
   const [discoveringModels, setDiscoveringModels] = useState(false)
   const [discoverMsg, setDiscoverMsg] = useState<{ text: string; isError?: boolean } | null>(null)
   const [discoveredIds, setDiscoveredIds] = useState<LlmModelDescriptor[]>([])
-  const [providerDraft, setProviderDraft] = useState<{
-    id: string
-    provider: LlmProviderConfig['provider']
-    api: LlmApiProtocol
-    label: string
-    baseUrl: string
-    model: string
-    models: LlmModelDescriptor[]
-    apiKey: string
-    isNew?: boolean
-  } | null>(null)
-  const [providerMsg, setProviderMsg] = useState<string>('')
+  const [providerDraft, setProviderDraft] = useState<ProviderDraftState | null>(null)
 
   // ACP 智能体编辑器与测试结果状态
-  const [acpDraft, setAcpDraft] = useState<{
-    id: string
-    protocol?: AgentExternalRuntimeConfig['protocol']
-    label: string
-    command: string
-    argsText: string
-    cwd: string
-    envText: string
-    enabled: boolean
-    isNew?: boolean
-  } | null>(null)
+  const [acpDraft, setAcpDraft] = useState<AcpDraftState | null>(null)
   const [acpTestResults, setAcpTestResults] = useState<Record<string, AcpTestResult | 'testing'>>({})
+  // 点过一次保存后才显示必填项行内错误，避免刚打开就标红
+  const [acpSubmitAttempted, setAcpSubmitAttempted] = useState(false)
+  // 每个 ACP 运行时一份测试序号：编辑 / 保存 / 删除后旧结果与在途测试都要作废
+  const acpTestSeqRef = useRef<Record<string, number>>({})
+  /** 清掉某个 ACP 运行时上一次的测试结果，并作废它的在途测试。 */
+  const clearAcpTestResult = useCallback((id: string) => {
+    acpTestSeqRef.current[id] = (acpTestSeqRef.current[id] ?? 0) + 1
+    setAcpTestResults((prev) => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }, [])
 
   // 智能体角色绑定（“搜索智能体”）状态
   const [searchAgentModels, setSearchAgentModels] = useState<ProviderModelsResponse | null>(null)
   const [loadingSearchModels, setLoadingSearchModels] = useState(false)
-  const [agentSavedMsg, setAgentSavedMsg] = useState('')
 
   // 子智能体配置（路由创建的子会话只能从这里选择）
-  const [subagentDraft, setSubagentDraft] = useState<{
-    id?: string
-    name: string
-    description: string
-    providerEncoded: string
-    modelId: string
-    reasoningEffort: string
-    enabled: boolean
-  } | null>(null)
+  const [subagentDraft, setSubagentDraft] = useState<SubagentDraftState | null>(null)
   const [subagentDraftModels, setSubagentDraftModels] = useState<ProviderModelsResponse | null>(null)
   const [loadingSubagentDraftModels, setLoadingSubagentDraftModels] = useState(false)
   const subagentDraftModelsSeqRef = useRef(0)
@@ -540,78 +834,160 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const [selectedRouterId, setSelectedRouterId] = useState<string>(DEFAULT_SEARCH_ROUTER_ID)
   const [routerSkills, setRouterSkills] = useState<RouterSkillMeta[]>([])
   const [reloadingSkills, setReloadingSkills] = useState(false)
+  const [loadingRouterSkills, setLoadingRouterSkills] = useState(false)
   const [toolsRefreshTick, setToolsRefreshTick] = useState(0)
-  const [routerMsg, setRouterMsg] = useState('')
   const [showDispatchHistory, setShowDispatchHistory] = useState(false)
   const [probeResults, setProbeResults] = useState<Record<string, TriggerProbeResult>>({})
-  const [routerDraft, setRouterDraft] = useState<{
-    id?: string
-    name: string
-    description: string
-    enabled: boolean
-    priority: number
-    providerEncoded: string
-    modelId: string
-    reasoningEffort: string
-    scopeMode: RouterWorkspaceScopeMode
-    scopeTargets: string
-    allowCreateWorkspace: boolean
-    sessionStrategy: 'persistent' | 'per-trigger' | 'per-correlation'
-    toolAllow: string
-    includeDesktopTools: boolean
-    includePluginTools: boolean
-    includeMcpTools: boolean
-    memoryPolicy: RouterMemoryPolicy
-    skillPolicy: RouterSkillPolicy
-    systemPrompt: string
-  } | null>(null)
+  const [routerDraft, setRouterDraft] = useState<RouterDraftState | null>(null)
   const [routerDraftModels, setRouterDraftModels] = useState<ProviderModelsResponse | null>(null)
   const [loadingRouterDraftModels, setLoadingRouterDraftModels] = useState(false)
   const routerDraftModelsSeqRef = useRef(0)
-  const [triggerDraft, setTriggerDraft] = useState<{
-    providerType: string
-    name: string
-    events: string[]
-    workspaceId: string
-    repoPath: string
-    owner: string
-    repo: string
-    authMode: 'gh-cli' | 'token-env' | 'anonymous'
-    tokenEnvVar: string
-    pollIntervalMs: number
-    customConfigJson: string
-  } | null>(null)
+  const routerSkillsSeqRef = useRef(0)
+  const [triggerDraft, setTriggerDraft] = useState<TriggerDraftState | null>(null)
+
+  // 有任何尚未保存的编辑表单（弹窗或内联草稿）——用于 Esc 分层与关窗确认。
+  const hasOpenDraft = Boolean(
+    providerDraft || acpDraft || routerDraft || subagentDraft || triggerDraft
+  )
 
   const searchModelsSeqRef = useRef(0)
   const lastLoadedSearchBindingKeyRef = useRef<string | null>(null)
+
+  // ---- 交互增强：请求序号 / 进行中状态 / 就近反馈 / 草稿式输入 ----
+  const mainRef = useRef<HTMLElement | null>(null)
+  const allowCloseRef = useRef(false)
+  const copyTimerRef = useRef<number | null>(null)
+  const tokenSecretTimerRef = useRef<number | null>(null)
+  const metaSeqRef = useRef(0)
+  const usageSeqRef = useRef(0)
+  const quotaSeqRef = useRef(0)
+  const quotaKeySeqRef = useRef<Record<string, number>>({})
+  const fontSeqRef = useRef(0)
+  const deckSeqRef = useRef(0)
+  const configUpdateQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  const agentConfigRef = useRef<AgentConfig | null>(agentConfig)
+  agentConfigRef.current = agentConfig
+  // 「添加/编辑提供商」弹窗：模型发现请求序号（切预设 / 切模式 / 关弹窗都会作废在途请求）
+  const discoverSeqRef = useRef(0)
+  // 弹窗打开（或切换模式 / 预设）时的草稿快照，用于判断是否需要「放弃未保存修改」确认
+  const modalSnapshotRef = useRef('')
+  const modalStateRef = useRef<{
+    mode: ProviderModalMode | null
+    provider: ProviderDraftState | null
+    acp: AcpDraftState | null
+  }>({ mode: null, provider: null, acp: null })
+  modalStateRef.current = { mode: modalMode, provider: providerDraft, acp: acpDraft }
+
+  const { dialogProps: confirmDialogProps, requestConfirm, closeConfirm } = useConfirmDialog()
+  // 确认弹窗叠在提供商弹窗之上时，Esc 会先到提供商弹窗的 useModalFocus，这里据此转交给确认弹窗
+  const confirmStateRef = useRef({ open: false, busy: false })
+  confirmStateRef.current = {
+    open: confirmDialogProps.open,
+    busy: Boolean(confirmDialogProps.busy),
+  }
+  const shellNotice = useSettingsNotice()
+  const appearanceNotice = useSettingsNotice()
+  const deckNotice = useSettingsNotice()
+  const policyNotice = useSettingsNotice()
+  const usageNotice = useSettingsNotice()
+  // 「模型提供商」页签列表与「添加/编辑提供商」弹窗各自的就近反馈
+  const providerNotice = useSettingsNotice()
+  const providerModalNotice = useSettingsNotice()
+  const clearProviderModalNotice = providerModalNotice.clear
+  // 「智能体」页签：按区块就近反馈（搜索绑定 / 子智能体 / 路由 / 触发器）
+  const searchAgentNotice = useSettingsNotice()
+  const subagentNotice = useSettingsNotice()
+  const routerNotice = useSettingsNotice()
+  const triggerNotice = useSettingsNotice()
+  // useSettingsNotice 返回的控制器对象每次渲染都是新引用，但内部回调是稳定的；
+  // 会进 effect 依赖的回调单独取出来，避免「回调身份变化 → effect 反复重跑」。
+  const showRouterError = routerNotice.showError
+  const showRouterSuccess = routerNotice.showSuccess
+
+  const [metaFailures, setMetaFailures] = useState<string[]>([])
+  const [usageLoadError, setUsageLoadError] = useState<string | null>(null)
+  const [quotaLoadError, setQuotaLoadError] = useState<string | null>(null)
+  const [refreshingQuotaKeys, setRefreshingQuotaKeys] = useState<Record<string, boolean>>({})
+  const [reloadingMcp, setReloadingMcp] = useState(false)
+  const [creatingToken, setCreatingToken] = useState(false)
+  const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null)
+  const [createdTokenId, setCreatedTokenId] = useState<string | null>(null)
+  const [createdTokenCopied, setCreatedTokenCopied] = useState(false)
+  const [pendingToolsPolicy, setPendingToolsPolicy] = useState(0)
+  const [savingExtMcp, setSavingExtMcp] = useState(false)
+  const [extMcpHostDraft, setExtMcpHostDraft] = useState<string | null>(null)
+  const [extMcpPortDraft, setExtMcpPortDraft] = useState<string | null>(null)
+  const [disabledToolsDrafts, setDisabledToolsDrafts] = useState<Record<string, string>>({})
+  const [quotaDrafts, setQuotaDrafts] = useState<Record<string, { daily?: string; monthly?: string }>>({})
+  const [resettingUsage, setResettingUsage] = useState(false)
+
+  // 「智能体」页签的进行中状态：请求期间禁用按钮 + 转圈，避免连点重复创建
+  const [savingSearchBinding, setSavingSearchBinding] = useState(false)
+  const [savingSubagent, setSavingSubagent] = useState(false)
+  const [togglingSubagentId, setTogglingSubagentId] = useState<string | null>(null)
+  const [deletingSubagentId, setDeletingSubagentId] = useState<string | null>(null)
+  const [savingRouter, setSavingRouter] = useState(false)
+  const [togglingRouterId, setTogglingRouterId] = useState<string | null>(null)
+  const [deletingRouterId, setDeletingRouterId] = useState<string | null>(null)
+  const [savingTrigger, setSavingTrigger] = useState(false)
+  const [togglingTriggerId, setTogglingTriggerId] = useState<string | null>(null)
+  const [deletingTriggerId, setDeletingTriggerId] = useState<string | null>(null)
+  const [probingTriggerId, setProbingTriggerId] = useState<string | null>(null)
+
+  // 「模型提供商」页签与弹窗的进行中状态：请求期间禁用按钮 + 转圈，避免连点重复提交
+  const [savingProvider, setSavingProvider] = useState(false)
+  const [togglingProviderId, setTogglingProviderId] = useState<string | null>(null)
+  const [activatingProviderId, setActivatingProviderId] = useState<string | null>(null)
+  const [deletingProviderId, setDeletingProviderId] = useState<string | null>(null)
+  const [savingAcp, setSavingAcp] = useState(false)
+  const [togglingAcpId, setTogglingAcpId] = useState<string | null>(null)
+  const [deletingAcpId, setDeletingAcpId] = useState<string | null>(null)
+  const savingModalRef = useRef(false)
+  savingModalRef.current = savingProvider || savingAcp
 
   useEffect(() => {
     if (initialTab) setSettingsTab(initialTab)
   }, [initialTab])
 
   const refreshMeta = useCallback(async () => {
+    const seq = ++metaSeqRef.current
     const [provList, activeProv, cfg, mcp, toolsList, extStatus, extTokens, wmSt, mergedCfg, appSt] = await Promise.all([
-      rpc.invoke<LlmProviderConfig[]>('llm.listProviders').catch(() => []),
+      rpc.invoke<LlmProviderConfig[]>('llm.listProviders').catch(() => null),
       rpc.invoke<LlmProviderConfig | null>('llm.getActiveProvider').catch(() => null),
       rpc.invoke<AgentConfig>('agent.getConfig').catch(() => null),
-      rpc.invoke<McpServerHealth[]>('agent.getMcpHealth').catch(() => []),
-      rpc.invoke<AgentToolSummary[]>('agent.listTools').catch(() => []),
+      rpc.invoke<McpServerHealth[]>('agent.getMcpHealth').catch(() => null),
+      rpc.invoke<AgentToolSummary[]>('agent.listTools').catch(() => null),
       rpc.invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus').catch(() => null),
-      rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => []),
+      rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => null),
       rpc.invoke<WindowManagerState>('wm.getState').catch(() => null),
       rpc.invoke<MergedDeskConfig>('config.getMerged').catch(() => null),
       rpc.invoke<AppearanceState>('shell.getAppearance').catch(() => null),
     ])
+    // 过期响应直接丢弃，避免慢请求用旧快照覆盖新状态
+    if (seq !== metaSeqRef.current) return
+    const failures: string[] = []
+    if (!Array.isArray(provList)) failures.push('providers')
+    if (!cfg) failures.push('agentConfig')
+    if (!Array.isArray(mcp)) failures.push('mcpHealth')
+    if (!Array.isArray(toolsList)) failures.push('tools')
+    if (!extStatus) failures.push('extMcpStatus')
+    if (!Array.isArray(extTokens)) failures.push('extMcpTokens')
+    if (!wmSt) failures.push('wmState')
+    if (!mergedCfg) failures.push('mergedConfig')
+    if (!appSt) failures.push('appearance')
+    setMetaFailures(failures)
     if (wmSt?.mode) setWmMode(wmSt.mode)
     if (mergedCfg?.deck) setDeckConfig(mergedCfg.deck)
-    if (mergedCfg?.monitors?.perMonitor) {
-      const overrides: Record<string, LayoutMode> = {}
-      for (const [k, v] of Object.entries(mergedCfg.monitors.perMonitor)) {
-        if (v?.windowLayoutMode) overrides[k] = v.windowLayoutMode
+    if (mergedCfg) {
+      if (mergedCfg.monitors?.perMonitor) {
+        const overrides: Record<string, LayoutMode> = {}
+        for (const [k, v] of Object.entries(mergedCfg.monitors.perMonitor)) {
+          if (v?.windowLayoutMode) overrides[k] = v.windowLayoutMode
+        }
+        setPerMonitorModes(overrides)
+      } else {
+        setPerMonitorModes({})
       }
-      setPerMonitorModes(overrides)
-    } else {
-      setPerMonitorModes({})
     }
     if (Array.isArray(provList)) setProviders(provList)
     if (activeProv) {
@@ -630,36 +1006,60 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   }, [rpc])
 
   const refreshUsage = useCallback(async () => {
+    const seq = ++usageSeqRef.current
     setLoadingUsage(true)
     try {
-      const snap = await rpc.invoke<UsageOverviewSnapshot>('agent.getUsageOverview').catch(() => null)
+      const snap = await rpc.invoke<UsageOverviewSnapshot>('agent.getUsageOverview')
+      if (seq !== usageSeqRef.current) return
       if (snap) {
         lastUsageOverviewCache = snap
         setUsageOverview(snap)
       }
+      setUsageLoadError(null)
+    } catch (err) {
+      if (seq !== usageSeqRef.current) return
+      setUsageLoadError(toErrorText(err))
     } finally {
-      setLoadingUsage(false)
+      if (seq === usageSeqRef.current) setLoadingUsage(false)
     }
   }, [rpc])
 
   const refreshRemainingQuotas = useCallback(
     async (opts?: { refresh?: boolean; providerKey?: string }) => {
-      if (opts?.providerKey) setRefreshingQuotaKey(opts.providerKey)
+      const key = opts?.providerKey
+      // 全局序号：只有最后一次发起的请求的响应才会写状态（后发起的请求胜出）
+      const seq = ++quotaSeqRef.current
+      const keySeq = key
+        ? (quotaKeySeqRef.current[key] = (quotaKeySeqRef.current[key] ?? 0) + 1)
+        : 0
+      if (key) setRefreshingQuotaKeys((prev) => ({ ...prev, [key]: true }))
       else setLoadingQuotas(true)
       try {
-        const snap = await rpc
-          .invoke<RemainingQuotasSnapshot>('agent.getRemainingQuotas', {
-            refresh: Boolean(opts?.refresh),
-            ...(opts?.providerKey ? { providerKey: opts.providerKey } : {}),
-          })
-          .catch(() => null)
+        const snap = await rpc.invoke<RemainingQuotasSnapshot>('agent.getRemainingQuotas', {
+          refresh: Boolean(opts?.refresh),
+          ...(key ? { providerKey: key } : {}),
+        })
+        if (seq !== quotaSeqRef.current) return
         if (snap) {
           lastRemainingQuotasCache = snap
           setRemainingQuotas(snap)
         }
+        setQuotaLoadError(null)
+      } catch (err) {
+        if (seq !== quotaSeqRef.current) return
+        setQuotaLoadError(toErrorText(err))
       } finally {
-        if (opts?.providerKey) setRefreshingQuotaKey(null)
-        else setLoadingQuotas(false)
+        if (key) {
+          if (quotaKeySeqRef.current[key] === keySeq) {
+            setRefreshingQuotaKeys((prev) => {
+              if (!prev[key]) return prev
+              const next = { ...prev }
+              delete next[key]
+              return next
+            })
+          }
+        }
+        if (seq === quotaSeqRef.current) setLoadingQuotas(false)
       }
     },
     [rpc]
@@ -668,8 +1068,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   useEffect(() => {
     const off = rpc.on<RemainingQuotasSnapshot>('agent:quotas-updated', (snap) => {
       if (!snap) return
-      lastRemainingQuotasCache = snap
-      setRemainingQuotas(snap)
+      setRemainingQuotas((prev) => {
+        // 事件推送与 RPC 响应可能乱序到达：只接受不早于当前快照的数据
+        if (
+          prev &&
+          typeof prev.queriedAt === 'number' &&
+          typeof snap.queriedAt === 'number' &&
+          snap.queriedAt < prev.queriedAt
+        ) {
+          return prev
+        }
+        lastRemainingQuotasCache = snap
+        return snap
+      })
     })
     return off
   }, [rpc])
@@ -681,99 +1092,323 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     }
   }, [settingsTab, refreshUsage, refreshRemainingQuotas])
 
+  // 「审批与 MCP」进入时刷新：工具计数 / MCP 状态 / 令牌可能已在别处变化
+  const prevTabRef = useRef(settingsTab)
+  useEffect(() => {
+    if (prevTabRef.current !== settingsTab && settingsTab === 'policy') void refreshMeta()
+    prevTabRef.current = settingsTab
+  }, [settingsTab, refreshMeta])
+
   const copySecretText = useCallback(
-    async (text: string, flag: string) => {
+    async (text: string, flag: string): Promise<boolean> => {
+      let ok = false
       try {
-        const ok = await rpc.invoke<boolean>('os.writeClipboard', text)
-        if (!ok && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text)
-        }
+        ok = Boolean(await rpc.invoke<boolean>('os.writeClipboard', text))
       } catch {
-        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text).catch(() => undefined)
+        ok = false
+      }
+      if (!ok && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(text)
+          ok = true
+        } catch {
+          ok = false
         }
       }
+      if (!ok) {
+        policyNotice.showError(
+          l('复制失败，请手动选中后复制', 'Copy failed. Please select the text and copy manually.')
+        )
+        return false
+      }
       setCopiedFlag(flag)
-      setTimeout(() => setCopiedFlag((cur) => (cur === flag ? null : cur)), 1500)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setCopiedFlag((cur) => (cur === flag ? null : cur))
+      }, 1500)
+      return true
     },
-    [rpc]
+    [rpc, policyNotice, l]
   )
 
-  const handleUpdateToolsPolicy = async (patch: {
-    enabled?: boolean
-    groups?: Partial<Record<AgentToolGroupId, boolean>>
-    perRuntime?: AgentConfig['tools']['perRuntime']
-  }) => {
-    const cur = agentConfig?.tools ?? DEFAULT_AGENT_TOOLS_POLICY
-    const nextTools = {
-      enabled: patch.enabled ?? cur.enabled,
-      groups: { ...cur.groups, ...(patch.groups ?? {}) },
-      perRuntime: patch.perRuntime ?? cur.perRuntime ?? {},
-    }
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { tools: nextTools })
-      .catch(() => null)
-    if (updated) setAgentConfig(updated)
-  }
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      if (tokenSecretTimerRef.current !== null) window.clearTimeout(tokenSecretTimerRef.current)
+    },
+    []
+  )
 
-  const handleUpdateExternalMcp = async (patch: Partial<ExternalMcpServerConfig>) => {
-    const cur = agentConfig?.externalMcpServer ?? DEFAULT_EXTERNAL_MCP_SERVER_CONFIG
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', {
-        externalMcpServer: { ...cur, ...patch },
-      })
-      .catch(() => null)
-    if (updated) setAgentConfig(updated)
-    const st = await rpc.invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus').catch(() => null)
-    if (st) setExtMcpStatus(st)
-  }
+  /**
+   * 串行化 `agent.updateConfig`：patch 在队列内基于最新配置计算，
+   * 避免快速连点时后一次请求用陈旧闭包覆盖前一次修改（丢失更新）。
+   * 失败时以宿主配置为准重新同步，界面不会停留在错误的乐观态。
+   * 配置尚未加载（或加载失败）时直接拒绝：嵌套 patch 会用默认值覆盖宿主里的真实配置。
+   */
+  const queueAgentConfigUpdate = useCallback(
+    (buildPatch: (latest: AgentConfig | null) => Record<string, unknown>): Promise<AgentConfig | null> => {
+      const run = async (): Promise<AgentConfig | null> => {
+        const latest = agentConfigRef.current
+        if (!latest) {
+          throw new Error(
+            l(
+              '智能体配置尚未加载完成，请稍后再试',
+              'Agent config has not finished loading. Please try again shortly.'
+            )
+          )
+        }
+        const patch = buildPatch(latest)
+        try {
+          const updated = await rpc.invoke<AgentConfig>('agent.updateConfig', patch)
+          if (updated) {
+            agentConfigRef.current = updated
+            setAgentConfig(updated)
+          }
+          return updated ?? null
+        } catch (err) {
+          const fresh = await rpc.invoke<AgentConfig>('agent.getConfig').catch(() => null)
+          if (fresh) {
+            agentConfigRef.current = fresh
+            setAgentConfig(fresh)
+          }
+          throw err
+        }
+      }
+      const task = configUpdateQueueRef.current.then(run, run)
+      configUpdateQueueRef.current = task.catch(() => undefined)
+      return task
+    },
+    [rpc, l]
+  )
 
-  const handleCreateMcpToken = async () => {
-    const name = newTokenName.trim()
-    if (!name) return
-    const res = await rpc
-      .invoke<{ token: string; record: ExternalMcpTokenMeta }>('agent.createExternalMcpToken', {
-        name,
-        preset: newTokenPreset,
-      })
-      .catch(() => null)
-    if (res) {
-      setNewTokenName('')
-      setCreatedTokenSecret(res.token)
-      const [tokens, st] = await Promise.all([
-        rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => []),
-        rpc.invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus').catch(() => null),
-      ])
-      if (Array.isArray(tokens)) setExtMcpTokens(tokens)
+  const handleUpdateToolsPolicy = useCallback(
+    (patch: {
+      enabled?: boolean
+      groups?: Partial<Record<AgentToolGroupId, boolean>>
+      perRuntime?: Record<string, AgentRuntimeToolOverride>
+    }) => {
+      const prev = agentConfigRef.current
+      const cur = prev?.tools ?? DEFAULT_AGENT_TOOLS_POLICY
+      const nextTools: AgentToolsPolicyConfig = {
+        enabled: patch.enabled ?? cur.enabled,
+        groups: { ...cur.groups, ...(patch.groups ?? {}) },
+        perRuntime: { ...(cur.perRuntime ?? {}), ...(patch.perRuntime ?? {}) },
+      }
+      // 乐观更新：开关立即响应；实际写库在队列里串行执行，失败时回读宿主配置
+      if (prev) {
+        const optimistic: AgentConfig = { ...prev, tools: nextTools }
+        agentConfigRef.current = optimistic
+        setAgentConfig(optimistic)
+      }
+      setPendingToolsPolicy((n) => n + 1)
+      void queueAgentConfigUpdate(() => ({ tools: nextTools }))
+        .then(() => undefined)
+        .catch((err) => {
+          policyNotice.showError(
+            l('保存工具策略失败：{msg}', 'Failed to save tool policy: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        })
+        .finally(() => setPendingToolsPolicy((n) => Math.max(0, n - 1)))
+    },
+    [queueAgentConfigUpdate, policyNotice, l]
+  )
+
+  const handleUpdateExternalMcp = useCallback(
+    async (patch: Partial<ExternalMcpServerConfig>) => {
+      setSavingExtMcp(true)
+      try {
+        await queueAgentConfigUpdate((latest) => ({
+          externalMcpServer: {
+            ...(latest?.externalMcpServer ?? DEFAULT_EXTERNAL_MCP_SERVER_CONFIG),
+            ...patch,
+          },
+        }))
+      } catch (err) {
+        policyNotice.showError(
+          l('保存外部 MCP 配置失败：{msg}', 'Failed to save external MCP config: {msg}', {
+            msg: toErrorText(err),
+          })
+        )
+      } finally {
+        setSavingExtMcp(false)
+      }
+      const st = await rpc
+        .invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus')
+        .catch(() => null)
       if (st) setExtMcpStatus(st)
-    }
-  }
+    },
+    [queueAgentConfigUpdate, policyNotice, l, rpc]
+  )
 
-  const handleRevokeMcpToken = async (tokenId: string) => {
-    await rpc.invoke('agent.revokeExternalMcpToken', tokenId).catch(() => undefined)
+  const commitExtMcpHost = useCallback(() => {
+    const raw = extMcpHostDraft
+    setExtMcpHostDraft(null)
+    if (raw === null) return
+    const host = raw.trim()
+    if (!host) {
+      policyNotice.showError(l('监听地址不能为空', 'Host cannot be empty'))
+      return
+    }
+    const cur = agentConfigRef.current?.externalMcpServer ?? DEFAULT_EXTERNAL_MCP_SERVER_CONFIG
+    if (host === cur.host) return
+    void handleUpdateExternalMcp({ host })
+  }, [extMcpHostDraft, handleUpdateExternalMcp, policyNotice, l])
+
+  const commitExtMcpPort = useCallback(() => {
+    const raw = extMcpPortDraft
+    setExtMcpPortDraft(null)
+    if (raw === null) return
+    const port = Number(raw.trim())
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      policyNotice.showError(
+        l('端口需为 1–65535 之间的整数', 'Port must be a whole number between 1 and 65535')
+      )
+      return
+    }
+    const cur = agentConfigRef.current?.externalMcpServer ?? DEFAULT_EXTERNAL_MCP_SERVER_CONFIG
+    if (port === cur.port) return
+    void handleUpdateExternalMcp({ port })
+  }, [extMcpPortDraft, handleUpdateExternalMcp, policyNotice, l])
+
+  const commitDisabledToolsDraft = useCallback(
+    (runtimeId: string) => {
+      const raw = disabledToolsDrafts[runtimeId]
+      if (raw === undefined) return
+      setDisabledToolsDrafts((prev) => {
+        if (!(runtimeId in prev)) return prev
+        const next = { ...prev }
+        delete next[runtimeId]
+        return next
+      })
+      const list = raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const cur = agentConfigRef.current?.tools?.perRuntime?.[runtimeId] ?? {}
+      if (list.join('\u0000') === (cur.disabledTools ?? []).join('\u0000')) return
+      handleUpdateToolsPolicy({
+        perRuntime: { [runtimeId]: { ...cur, disabledTools: list } },
+      })
+    },
+    [disabledToolsDrafts, handleUpdateToolsPolicy]
+  )
+
+  const refreshMcpTokensAndStatus = useCallback(async () => {
     const [tokens, st] = await Promise.all([
-      rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => []),
+      rpc.invoke<ExternalMcpTokenMeta[]>('agent.listExternalMcpTokens').catch(() => null),
       rpc.invoke<ExternalMcpServerStatus>('agent.getExternalMcpStatus').catch(() => null),
     ])
     if (Array.isArray(tokens)) setExtMcpTokens(tokens)
     if (st) setExtMcpStatus(st)
-  }
+  }, [rpc])
+
+  const clearCreatedTokenSecret = useCallback(() => {
+    if (tokenSecretTimerRef.current !== null) {
+      window.clearTimeout(tokenSecretTimerRef.current)
+      tokenSecretTimerRef.current = null
+    }
+    setCreatedTokenSecret(null)
+    setCreatedTokenId(null)
+    setCreatedTokenCopied(false)
+  }, [])
+
+  const handleCreateMcpToken = useCallback(async () => {
+    const name = newTokenName.trim()
+    if (!name || creatingToken) return
+    setCreatingToken(true)
+    try {
+      const res = await rpc.invoke<{ token: string; record: ExternalMcpTokenMeta }>(
+        'agent.createExternalMcpToken',
+        { name, preset: newTokenPreset }
+      )
+      if (!res?.token) throw new Error(l('创建令牌失败', 'Failed to create token'))
+      setNewTokenName('')
+      if (tokenSecretTimerRef.current !== null) {
+        window.clearTimeout(tokenSecretTimerRef.current)
+        tokenSecretTimerRef.current = null
+      }
+      setCreatedTokenSecret(res.token)
+      setCreatedTokenId(res.record?.id ?? null)
+      setCreatedTokenCopied(false)
+      policyNotice.showSuccess(
+        l('令牌已创建，请立即复制并妥善保存', 'Token created. Copy and store it safely now.')
+      )
+      await refreshMcpTokensAndStatus()
+    } catch (err) {
+      policyNotice.showError(
+        l('创建令牌失败：{msg}', 'Failed to create token: {msg}', { msg: toErrorText(err) })
+      )
+    } finally {
+      setCreatingToken(false)
+    }
+  }, [newTokenName, newTokenPreset, creatingToken, rpc, l, policyNotice, refreshMcpTokensAndStatus])
+
+  const handleCopyCreatedToken = useCallback(async () => {
+    if (!createdTokenSecret) return
+    const ok = await copySecretText(createdTokenSecret, 'new-token')
+    if (!ok) return
+    setCreatedTokenCopied(true)
+    // 复制成功后 30 秒自动清除明文，减少暴露时间
+    if (tokenSecretTimerRef.current !== null) window.clearTimeout(tokenSecretTimerRef.current)
+    tokenSecretTimerRef.current = window.setTimeout(() => {
+      tokenSecretTimerRef.current = null
+      clearCreatedTokenSecret()
+    }, 30000)
+  }, [createdTokenSecret, copySecretText, clearCreatedTokenSecret])
+
+  const handleRevokeMcpToken = useCallback(
+    async (tokenId: string) => {
+      setRevokingTokenId(tokenId)
+      try {
+        const ok = await rpc.invoke<boolean>('agent.revokeExternalMcpToken', tokenId)
+        if (ok === false) {
+          policyNotice.showError(
+            l('该令牌不存在或已被撤销', 'Token does not exist or was already revoked')
+          )
+        } else {
+          policyNotice.showSuccess(l('已撤销令牌', 'Token revoked'))
+          if (createdTokenId === tokenId) clearCreatedTokenSecret()
+        }
+      } catch (err) {
+        policyNotice.showError(
+          l('撤销令牌失败：{msg}', 'Failed to revoke token: {msg}', { msg: toErrorText(err) })
+        )
+      } finally {
+        setRevokingTokenId(null)
+      }
+      await refreshMcpTokensAndStatus()
+    },
+    [rpc, l, policyNotice, createdTokenId, clearCreatedTokenSecret, refreshMcpTokensAndStatus]
+  )
+
+  // 选中项放进 ref：refreshRouters 保持稳定身份，避免「选中变化 → 回调重建 → 重新全量拉取」
+  const selectedRouterIdRef = useRef(selectedRouterId)
+  selectedRouterIdRef.current = selectedRouterId
+  const routersSeqRef = useRef(0)
 
   const refreshRouters = useCallback(async () => {
+    const seq = ++routersSeqRef.current
     const [rList, pList, tList, rSt, dList] = await Promise.all([
-      rpc.invoke<RouterAgentConfig[]>('router.list').catch(() => []),
-      rpc.invoke<TriggerProviderSpec[]>('router.listTriggerProviders').catch(() => []),
+      rpc.invoke<RouterAgentConfig[]>('router.list').catch(() => null),
+      rpc.invoke<TriggerProviderSpec[]>('router.listTriggerProviders').catch(() => null),
       rpc
         .invoke<Array<TriggerInstanceConfig & { runtime?: TriggerInstanceStatus }>>(
           'router.listTriggers'
         )
-        .catch(() => []),
+        .catch(() => null),
       rpc.invoke<RouterStatusSummary>('router.getStatus').catch(() => null),
-      rpc.invoke<AgentCommEnvelope[]>('router.listDispatches', { limit: 50 }).catch(() => []),
+      rpc
+        .invoke<AgentCommEnvelope[]>('router.listDispatches', { limit: DISPATCH_HISTORY_LIMIT })
+        .catch(() => null),
     ])
+    // 过期响应直接丢弃；单项失败时保留上一份列表，避免把「加载失败」显示成「空列表」
+    if (seq !== routersSeqRef.current) return
     if (Array.isArray(rList)) {
       setRouters(rList)
-      if (rList.length > 0 && !rList.some((r) => r.id === selectedRouterId)) {
+      if (rList.length > 0 && !rList.some((r) => r.id === selectedRouterIdRef.current)) {
         setSelectedRouterId(rList[0].id)
       }
     }
@@ -781,7 +1416,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     if (Array.isArray(tList)) setTriggers(tList)
     if (rSt) setRouterStatus(rSt)
     if (Array.isArray(dList)) setRouterDispatches(dList)
-  }, [rpc, selectedRouterId])
+  }, [rpc])
 
   const draftToolAllow = routerDraft?.toolAllow ?? ''
   const draftIncludeDesktop = Boolean(routerDraft?.includeDesktopTools)
@@ -794,6 +1429,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     routerDraft?.skillPolicy.maxIndexItems ?? DEFAULT_ROUTER_SKILL_POLICY.maxIndexItems ?? 24
   const isEditingRouterDraft = Boolean(routerDraft)
   const skillsTargetRouterId = isEditingRouterDraft ? (routerDraft?.id ?? '') : selectedRouterId
+  const routerDraftIdentity = routerDraft ? (routerDraft.id ?? '__new__') : ''
 
   const refreshRouterSkills = useCallback(
     async (
@@ -809,28 +1445,91 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         runtimeId?: string
       }
     ) => {
-      const list = await rpc
-        .invoke<RouterSkillMeta[]>('router.listSkills', targetRouterId, {
+      // 序号守卫：工具白名单 / 技能策略连续变化时，只有最后一次请求的响应可以写状态
+      const seq = ++routerSkillsSeqRef.current
+      setLoadingRouterSkills(true)
+      try {
+        const list = await rpc.invoke<RouterSkillMeta[]>('router.listSkills', targetRouterId, {
           includeDisabled: true,
           ...(draftOverride ? { draftOverride } : {}),
         })
-        .catch(() => [])
-      if (Array.isArray(list)) setRouterSkills(list)
+        if (seq !== routerSkillsSeqRef.current) return
+        // 失败时保留上一份列表，避免把「加载失败」显示成「没有技能」
+        if (Array.isArray(list)) setRouterSkills(list)
+      } catch (err) {
+        if (seq !== routerSkillsSeqRef.current) return
+        showRouterError(
+          l('加载路由技能失败：{msg}', 'Failed to load router skills: {msg}', {
+            msg: toErrorText(err),
+          })
+        )
+      } finally {
+        if (seq === routerSkillsSeqRef.current) setLoadingRouterSkills(false)
+      }
     },
-    [rpc]
+    [rpc, showRouterError, l]
   )
+
+  // 技能预览依赖的字符串（工具白名单 / 技能白名单 / 技能黑名单）做防抖：
+  // 每敲一个字符就发一次 router.listSkills 既浪费也会让列表闪烁。
+  const [debouncedSkillQuery, setDebouncedSkillQuery] = useState({
+    toolAllow: '',
+    allowKey: '',
+    denyKey: '',
+  })
+  const applySkillQuery = useCallback(
+    (next: { toolAllow: string; allowKey: string; denyKey: string }) => {
+      setDebouncedSkillQuery((prev) =>
+        prev.toolAllow === next.toolAllow &&
+        prev.allowKey === next.allowKey &&
+        prev.denyKey === next.denyKey
+          ? prev
+          : next
+      )
+    },
+    []
+  )
+  const pushDebouncedSkillQuery = useDebouncedCallback(applySkillQuery, 300)
+  const skillQueryDraftKeyRef = useRef('')
+  // 技能白名单是数组，编辑时必须保留用户敲的原始文本（否则刚输入的逗号会被立刻吃掉）
+  const [skillAllowInput, setSkillAllowInput] = useState<string | null>(null)
+  useEffect(() => {
+    // 打开 / 切换 / 取消草稿时回到草稿里的值
+    setSkillAllowInput(null)
+  }, [routerDraftIdentity])
+  useEffect(() => {
+    const next = {
+      toolAllow: draftToolAllow,
+      allowKey: draftSkillAllowKey,
+      denyKey: draftSkillDenyKey,
+    }
+    // 打开 / 切换 / 取消草稿时立即同步，只有同一张草稿内的连续输入才走防抖
+    if (skillQueryDraftKeyRef.current !== routerDraftIdentity) {
+      skillQueryDraftKeyRef.current = routerDraftIdentity
+      applySkillQuery(next)
+      return
+    }
+    pushDebouncedSkillQuery(next)
+  }, [
+    routerDraftIdentity,
+    draftToolAllow,
+    draftSkillAllowKey,
+    draftSkillDenyKey,
+    applySkillQuery,
+    pushDebouncedSkillQuery,
+  ])
 
   useEffect(() => {
     if (isEditingRouterDraft) {
-      const allow = draftToolAllow
+      const allow = debouncedSkillQuery.toolAllow
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean)
-      const allowSkills = draftSkillAllowKey
-        ? draftSkillAllowKey.split(',').filter(Boolean)
+      const allowSkills = debouncedSkillQuery.allowKey
+        ? debouncedSkillQuery.allowKey.split(',').filter(Boolean)
         : undefined
-      const denySkills = draftSkillDenyKey
-        ? draftSkillDenyKey.split(',').filter(Boolean)
+      const denySkills = debouncedSkillQuery.denyKey
+        ? debouncedSkillQuery.denyKey.split(',').filter(Boolean)
         : undefined
       const runtimeId = draftProviderEncoded.startsWith('acp:')
         ? draftProviderEncoded.slice(4) || undefined
@@ -852,19 +1551,21 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         },
         ...(runtimeId ? { runtimeId } : {}),
       })
-      return
+    } else {
+      void refreshRouterSkills(skillsTargetRouterId || undefined)
     }
-    void refreshRouterSkills(skillsTargetRouterId || undefined)
+    // 依赖变化（含清空模型 / 取消草稿 / 切换路由）时作废在途响应
+    return () => {
+      routerSkillsSeqRef.current += 1
+    }
   }, [
     isEditingRouterDraft,
     skillsTargetRouterId,
-    draftToolAllow,
+    debouncedSkillQuery,
     draftIncludeDesktop,
     draftIncludePlugin,
     draftIncludeMcp,
     draftProviderEncoded,
-    draftSkillAllowKey,
-    draftSkillDenyKey,
     draftSkillMaxItems,
     routers,
     agentConfig,
@@ -873,12 +1574,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   ])
 
   const handleReloadRouterSkills = useCallback(async () => {
+    if (reloadingSkills) return
     setReloadingSkills(true)
     try {
       const res = await rpc.invoke<{ count: number; userCount: number }>('router.reloadSkills')
       setToolsRefreshTick((t) => t + 1)
       if (res) {
-        setRouterMsg(
+        showRouterSuccess(
           l(
             `已重新扫描技能（共 ${res.count} 项，自定义 ${res.userCount} 项）`,
             `Rescanned skills (${res.count} total, ${res.userCount} custom)`
@@ -886,11 +1588,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         )
       }
     } catch (err) {
-      setRouterMsg(err instanceof Error ? err.message : String(err))
+      showRouterError(
+        l('重新扫描技能失败：{msg}', 'Failed to rescan skills: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
     } finally {
       setReloadingSkills(false)
     }
-  }, [rpc, l])
+  }, [rpc, l, showRouterError, showRouterSuccess, reloadingSkills])
 
   useEffect(() => {
     void refreshMeta()
@@ -931,6 +1637,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       }),
       rpc.on('agent:tools-updated', () => {
         setToolsRefreshTick((t) => t + 1)
+        // 工具注册表变化后同步「审批与 MCP」页里的计数
+        void rpc
+          .invoke<AgentToolSummary[]>('agent.listTools')
+          .then((list) => {
+            if (Array.isArray(list)) setRegisteredTools(list)
+          })
+          .catch(() => undefined)
       }),
       rpc.on<RouterStatusSummary>('router:status', (st) => {
         if (st) setRouterStatus(st)
@@ -941,15 +1654,98 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
     }
   }, [rpc, refreshMeta, refreshRouters])
 
-  const closeProviderModal = useCallback(() => {
+  /** 记录弹窗草稿快照（打开 / 切换模式 / 换预设后调用，作为 dirty 判定的基准）。 */
+  const commitProviderModalSnapshot = useCallback(
+    (provider: ProviderDraftState | null, acp: AcpDraftState | null) => {
+      modalSnapshotRef.current = serializeProviderModalDrafts(provider, acp)
+    },
+    []
+  )
+
+  const isProviderModalDirty = useCallback(() => {
+    const cur = modalStateRef.current
+    return serializeProviderModalDrafts(cur.provider, cur.acp) !== modalSnapshotRef.current
+  }, [])
+
+  const confirmDiscardProviderModal = useCallback(
+    (onDiscard: () => void) => {
+      requestConfirm({
+        title: l('放弃未保存的编辑？', 'Discard unsaved edits?'),
+        description: l(
+          '提供商弹窗里还有尚未保存的修改，继续操作会丢弃这些内容。',
+          'There are unsaved changes in the provider dialog. Continuing will discard them.'
+        ),
+        confirmLabel: l('放弃并继续', 'Discard & Continue'),
+        danger: true,
+        onConfirm: onDiscard,
+      })
+    },
+    [requestConfirm, l]
+  )
+
+  /** 硬关闭：复位弹窗全部状态，并作废在途的模型发现请求（被作废的请求不会再来复位 loading）。 */
+  const resetProviderModalState = useCallback(() => {
+    discoverSeqRef.current += 1
+    modalSnapshotRef.current = ''
     setModalMode(null)
     setProviderDraft(null)
     setAcpDraft(null)
     setDiscoverMsg(null)
+    setDiscoveredIds([])
+    setDiscoveringModels(false)
+    setSelectedPresetId(THIRD_PARTY_PROVIDER_PRESETS[0].id)
     setManualModelInput('')
     setShowApiKey(false)
-  }, [])
+    setAcpSubmitAttempted(false)
+    clearProviderModalNotice()
+  }, [clearProviderModalNotice])
 
+  /** 关闭弹窗：有未保存修改时先二次确认，确认后才真正丢弃。 */
+  const closeProviderModal = useCallback(() => {
+    // 确认弹窗叠在提供商弹窗之上时，Esc 先被这里拦到：转交给确认弹窗（等价于取消确认）
+    const confirmState = confirmStateRef.current
+    if (confirmState.open) {
+      if (!confirmState.busy) closeConfirm()
+      return
+    }
+    if (modalStateRef.current.mode === null) return
+    // 保存 / 删除请求进行中不允许关弹窗：否则失败提示会落在已经关闭的弹窗里
+    if (savingModalRef.current) return
+    if (isProviderModalDirty()) {
+      confirmDiscardProviderModal(() => resetProviderModalState())
+      return
+    }
+    resetProviderModalState()
+  }, [
+    closeConfirm,
+    confirmDiscardProviderModal,
+    isProviderModalDirty,
+    resetProviderModalState,
+  ])
+
+  const requestClose = useCallback(() => {
+    if (hasOpenDraft) {
+      requestConfirm({
+        title: l('放弃未保存的编辑？', 'Discard unsaved edits?'),
+        description: l(
+          '设置窗口里还有尚未保存的编辑内容，关闭后将会丢失。',
+          'There are unsaved edits in this settings window. Closing will discard them.'
+        ),
+        confirmLabel: l('放弃并关闭', 'Discard & Close'),
+        danger: true,
+        onConfirm: () => {
+          allowCloseRef.current = true
+          onClose()
+        },
+      })
+      return
+    }
+    allowCloseRef.current = true
+    onClose()
+  }, [hasOpenDraft, requestConfirm, l, onClose])
+
+  // Esc 分层：确认弹窗 → 提供商弹窗 → 内联草稿 → 关闭窗口
+  // （确认弹窗与提供商弹窗由 useModalFocus 在 capture 阶段先行拦截并 preventDefault）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return
@@ -958,11 +1754,48 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         closeProviderModal()
         return
       }
-      onClose()
+      if (routerDraft) {
+        // 走草稿自己的取消逻辑：同时作废在途的模型 / 技能请求
+        cancelRouterDraft()
+        return
+      }
+      if (subagentDraft) {
+        cancelSubagentDraft()
+        return
+      }
+      if (triggerDraft) {
+        setTriggerDraft(null)
+        return
+      }
+      requestClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [modalMode, closeProviderModal, onClose])
+    // cancelRouterDraft / cancelSubagentDraft 只依赖稳定的 setter 与 ref，无需列入依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modalMode, closeProviderModal, routerDraft, subagentDraft, triggerDraft, requestClose])
+
+  // Alt+F4 / 任务栏关闭等系统路径：仍有未保存草稿时交给 Chromium 弹出离开确认
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (allowCloseRef.current || !hasOpenDraft) return
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [hasOpenDraft])
+
+  useEffect(() => {
+    rememberSettingsTab(settingsTab)
+  }, [settingsTab])
+
+  // 切页签回到顶部：<main> 是所有页签共用的滚动容器
+  useEffect(() => {
+    const el = mainRef.current
+    if (!el || typeof el.scrollTo !== 'function') return
+    el.scrollTo({ top: 0, left: 0 })
+  }, [settingsTab])
 
   const handleSetThemeMode = async (themeMode: ThemeMode) => {
     setAppearance((prev) => ({
@@ -970,10 +1803,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       themeMode,
       effectiveTheme: themeMode === 'system' ? (prev.systemDark ? 'dark' : 'light') : themeMode,
     }))
-    const updated = await rpc
-      .invoke<AppearanceState>('shell.setAppearance', { themeMode })
-      .catch(() => null)
-    if (updated) setAppearance((prev) => ({ ...prev, ...updated }))
+    try {
+      const updated = await rpc.invoke<AppearanceState>('shell.setAppearance', { themeMode })
+      if (updated) setAppearance((prev) => ({ ...prev, ...updated }))
+      appearanceNotice.clear()
+    } catch (err) {
+      appearanceNotice.showError(
+        l('切换主题失败：{msg}', 'Failed to switch theme: {msg}', { msg: toErrorText(err) })
+      )
+    }
   }
 
   const handleSetLocale = async (nextLocale: LocaleMode) => {
@@ -982,49 +1820,355 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       locale: nextLocale,
       effectiveLocale: resolveEffectiveLocale(nextLocale, prev.systemLocale),
     }))
-    const updated = await rpc
-      .invoke<AppearanceState>('shell.setAppearance', { locale: nextLocale })
-      .catch(() => null)
-    if (updated) setAppearance((prev) => ({ ...prev, ...updated }))
-  }
-
-  const handleSetFontSize = async (fontSize: number) => {
-    const clamped = Math.min(APPEARANCE_FONT_SIZE_MAX, Math.max(APPEARANCE_FONT_SIZE_MIN, Math.round(fontSize)))
-    setAppearance((prev) => ({ ...prev, fontSize: clamped }))
-    applyFontVarsLocally(clamped)
-    const updated = await rpc
-      .invoke<AppearanceState>('shell.setAppearance', { fontSize: clamped })
-      .catch(() => null)
-    if (updated) {
-      setAppearance((prev) => ({ ...prev, ...updated }))
-      applyFontVarsLocally(updated.fontSize)
+    try {
+      const updated = await rpc.invoke<AppearanceState>('shell.setAppearance', { locale: nextLocale })
+      if (updated) setAppearance((prev) => ({ ...prev, ...updated }))
+      appearanceNotice.clear()
+    } catch (err) {
+      appearanceNotice.showError(
+        l('切换语言失败：{msg}', 'Failed to switch language: {msg}', { msg: toErrorText(err) })
+      )
     }
   }
 
-  const handleToggleLlmEnabled = async (p: LlmProviderConfig, enabled: boolean) => {
-    await rpc.invoke('llm.upsertProvider', {
-      id: p.id,
-      provider: p.provider,
-      api: p.api,
-      label: p.label,
-      baseUrl: p.baseUrl,
-      model: p.model,
-      models: p.models,
-      enabled,
-    })
-    await refreshMeta()
+  // 字号滑块：本地立即生效，写库防抖 250ms，且只采纳最后一次请求的响应
+  const persistFontSize = useDebouncedCallback((clamped: number) => {
+    const seq = ++fontSeqRef.current
+    void rpc
+      .invoke<AppearanceState>('shell.setAppearance', { fontSize: clamped })
+      .then((updated) => {
+        if (seq !== fontSeqRef.current) return
+        if (updated) {
+          setAppearance((prev) => ({ ...prev, ...updated }))
+          applyFontVarsLocally(updated.fontSize)
+        }
+        appearanceNotice.clear()
+      })
+      .catch((err) => {
+        if (seq !== fontSeqRef.current) return
+        appearanceNotice.showError(
+          l('保存字号失败：{msg}', 'Failed to save font size: {msg}', { msg: toErrorText(err) })
+        )
+      })
+  }, 250)
+
+  const handleSetFontSize = (fontSize: number) => {
+    const clamped = Math.min(APPEARANCE_FONT_SIZE_MAX, Math.max(APPEARANCE_FONT_SIZE_MIN, Math.round(fontSize)))
+    setAppearance((prev) => ({ ...prev, fontSize: clamped }))
+    applyFontVarsLocally(clamped)
+    persistFontSize(clamped)
   }
 
-  const handleUpdateDeckConfig = async (partial: Partial<DeckConfig>) => {
-    setDeckConfig((prev) => (prev ? { ...prev, ...partial } : (partial as DeckConfig)))
-    await rpc.invoke('wm.updateDeckConfig', partial).catch(() => undefined)
-    const merged = await rpc.invoke<MergedDeskConfig>('config.getMerged').catch(() => null)
-    if (merged?.deck) setDeckConfig(merged.deck)
+  /** 只改开关时复用列表快照，保留宿主已存的 Key（不传 apiKey 即沿用旧值）。 */
+  const buildProviderTogglePayload = (
+    p: LlmProviderConfig,
+    enabled: boolean
+  ): Omit<LlmProviderConfig, 'hasApiKey'> => ({
+    id: p.id,
+    provider: p.provider,
+    api: p.api,
+    label: p.label,
+    baseUrl: p.baseUrl,
+    model: p.model,
+    models: p.models,
+    enabled,
+  })
+
+  const handleToggleLlmEnabled = async (p: LlmProviderConfig, enabled: boolean) => {
+    if (togglingProviderId) return
+    const run = async () => {
+      setTogglingProviderId(p.id)
+      try {
+        await rpc.invoke('llm.upsertProvider', buildProviderTogglePayload(p, enabled))
+        providerNotice.showSuccess(
+          enabled
+            ? l('已开启提供商「{label}」', 'Enabled provider "{label}"', { label: p.label })
+            : l('已关闭提供商「{label}」', 'Disabled provider "{label}"', { label: p.label })
+        )
+      } catch (err) {
+        providerNotice.showError(
+          l('更新提供商状态失败：{msg}', 'Failed to update provider status: {msg}', {
+            msg: toErrorText(err),
+          })
+        )
+      } finally {
+        setTogglingProviderId(null)
+        await refreshMeta()
+      }
+    }
+    // 关闭当前生效的提供商会触发宿主自动切换到别的提供商，先让用户知情
+    if (!enabled && p.id === activeProviderId) {
+      requestConfirm({
+        title: l('关闭当前生效的提供商「{label}」？', 'Disable the active provider "{label}"?', {
+          label: p.label,
+        }),
+        description: l(
+          '关闭后宿主会自动切换到其他已启用的提供商，后续会话使用的模型可能随之改变。',
+          'Once disabled, the host will switch to another enabled provider, which may change the model used by later sessions.'
+        ),
+        confirmLabel: l('关闭', 'Disable'),
+        danger: true,
+        onConfirm: () => run(),
+      })
+      return
+    }
+    await run()
   }
+
+  /** 设为当前：必要时先开启（宿主允许把已关闭的提供商设成当前，会出现「已关闭 + 当前启用」的矛盾态）。 */
+  const handleSetActiveProvider = async (p: LlmProviderConfig) => {
+    if (activatingProviderId) return
+    setActivatingProviderId(p.id)
+    const needsEnable = p.enabled === false
+    try {
+      if (needsEnable) {
+        try {
+          await rpc.invoke('llm.upsertProvider', buildProviderTogglePayload(p, true))
+        } catch (err) {
+          providerNotice.showError(
+            l('启用提供商「{label}」失败：{msg}', 'Failed to enable provider "{label}": {msg}', {
+              label: p.label,
+              msg: toErrorText(err),
+            })
+          )
+          return
+        }
+      }
+      try {
+        await rpc.invoke('llm.setActiveProvider', p.id)
+      } catch (err) {
+        providerNotice.showError(
+          needsEnable
+            ? l(
+                '提供商「{label}」已开启，但设为当前失败：{msg}',
+                'Provider "{label}" was enabled but could not be set active: {msg}',
+                { label: p.label, msg: toErrorText(err) }
+              )
+            : l('设为当前提供商失败：{msg}', 'Failed to set the active provider: {msg}', {
+                msg: toErrorText(err),
+              })
+        )
+        return
+      }
+      providerNotice.showSuccess(
+        l('已将「{label}」设为当前提供商', 'Set "{label}" as the active provider', {
+          label: p.label,
+        })
+      )
+    } finally {
+      setActivatingProviderId(null)
+      await refreshMeta()
+    }
+  }
+
+  // 窗口与翻页：本地乐观更新 + 防抖写库；只采纳最后一次请求的回读结果
+  const persistDeckConfig = useDebouncedCallback((partial: Partial<DeckConfig>) => {
+    const seq = ++deckSeqRef.current
+    void rpc
+      .invoke('wm.updateDeckConfig', partial)
+      .then(async () => {
+        if (seq !== deckSeqRef.current) return
+        const merged = await rpc.invoke<MergedDeskConfig>('config.getMerged').catch(() => null)
+        if (seq !== deckSeqRef.current) return
+        if (merged?.deck) setDeckConfig(merged.deck)
+        deckNotice.clear()
+      })
+      .catch((err) => {
+        if (seq !== deckSeqRef.current) return
+        deckNotice.showError(
+          l('保存窗口与翻页设置失败：{msg}', 'Failed to save window & pager settings: {msg}', {
+            msg: toErrorText(err),
+          })
+        )
+      })
+  }, 200)
+
+  const handleUpdateDeckConfig = (partial: Partial<DeckConfig>) => {
+    setDeckConfig((prev) => (prev ? { ...prev, ...partial } : (partial as DeckConfig)))
+    persistDeckConfig(partial)
+  }
+
+  const handleSetApprovalPolicy = useCallback(
+    (policy: AgentApprovalPolicy) => {
+      void queueAgentConfigUpdate(() => ({ approvalPolicy: policy }))
+        .then(() => policyNotice.showSuccess(l('已保存审批策略', 'Approval policy saved')))
+        .catch((err) =>
+          policyNotice.showError(
+            l('保存审批策略失败：{msg}', 'Failed to save approval policy: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        )
+    },
+    [queueAgentConfigUpdate, policyNotice, l]
+  )
+
+  const handleToggleMemory = useCallback(
+    (enabled: boolean) => {
+      void queueAgentConfigUpdate(() => ({ memoryEnabled: enabled }))
+        .then(() =>
+          policyNotice.showSuccess(l('已保存长期记忆设置', 'Long-term memory setting saved'))
+        )
+        .catch((err) =>
+          policyNotice.showError(
+            l('保存长期记忆设置失败：{msg}', 'Failed to save long-term memory setting: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        )
+    },
+    [queueAgentConfigUpdate, policyNotice, l]
+  )
+
+  const handleToggleToolsEnabled = useCallback(
+    (next: boolean) => {
+      if (next) {
+        handleUpdateToolsPolicy({ enabled: true })
+        return
+      }
+      requestConfirm({
+        title: l('关闭全部智能体工具？', 'Turn off all agent tools?'),
+        description: l(
+          '关闭后智能体无法调用任何工具（桌面、挂件、记忆、路由、插件、外部 MCP），直到重新开启。',
+          'The agent will not be able to call any tool (desktop, widgets, memory, routers, plugins, external MCP) until you turn this back on.'
+        ),
+        confirmLabel: l('关闭全部工具', 'Turn Off All Tools'),
+        danger: true,
+        onConfirm: () => handleUpdateToolsPolicy({ enabled: false }),
+      })
+    },
+    [handleUpdateToolsPolicy, requestConfirm, l]
+  )
+
+  const handleToggleExtMcpEnabled = useCallback(
+    (next: boolean) => {
+      if (next) {
+        void handleUpdateExternalMcp({ enabled: true })
+        return
+      }
+      requestConfirm({
+        title: l('关闭外部 HTTP MCP 服务器？', 'Turn off the external HTTP MCP server?'),
+        description: l(
+          '已连接的外部客户端（Claude Code / Codex / 脚本）会立即断开。',
+          'Connected external clients (Claude Code / Codex / scripts) will be disconnected immediately.'
+        ),
+        confirmLabel: l('关闭', 'Turn Off'),
+        danger: true,
+        onConfirm: () => handleUpdateExternalMcp({ enabled: false }),
+      })
+    },
+    [handleUpdateExternalMcp, requestConfirm, l]
+  )
+
+  const handleToggleExtMcpAuth = useCallback(
+    (next: boolean) => {
+      if (next) {
+        void handleUpdateExternalMcp({ requireAuth: true })
+        return
+      }
+      requestConfirm({
+        title: l('取消强制 Bearer Token 鉴权？', 'Drop mandatory Bearer Token auth?'),
+        description: l(
+          '取消后，任何能访问该端口的客户端都可按「无鉴权默认预设」调用工具，请仅在受信任的网络环境中这样做。',
+          'Any client that can reach the port will be able to call tools under the no-auth preset. Only do this on a trusted network.'
+        ),
+        confirmLabel: l('取消鉴权', 'Drop Auth'),
+        danger: true,
+        onConfirm: () => handleUpdateExternalMcp({ requireAuth: false }),
+      })
+    },
+    [handleUpdateExternalMcp, requestConfirm, l]
+  )
+
+  const commitQuotaDraft = useCallback(
+    (providerKey: string, field: 'daily' | 'monthly') => {
+      const draft = quotaDrafts[providerKey]?.[field]
+      if (draft === undefined) return
+      setQuotaDrafts((prev) => {
+        const cur = prev[providerKey]
+        if (!cur) return prev
+        const next = { ...prev }
+        const nextEntry = { ...cur }
+        delete nextEntry[field]
+        if (Object.keys(nextEntry).length > 0) next[providerKey] = nextEntry
+        else delete next[providerKey]
+        return next
+      })
+      const raw = draft.trim()
+      const parsed = raw === '' ? 0 : Number(raw)
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        usageNotice.showError(
+          l(
+            '配额需为不小于 0 的整数，留空表示不限额',
+            'Quota must be a whole number ≥ 0; leave blank for unlimited'
+          )
+        )
+        return
+      }
+      const current = agentConfigRef.current?.quotas?.[providerKey] ?? {}
+      const currentValue =
+        field === 'daily' ? current.dailyTokenLimit ?? 0 : current.monthlyTokenLimit ?? 0
+      if (parsed === currentValue) return
+      const patchKey = field === 'daily' ? 'dailyTokenLimit' : 'monthlyTokenLimit'
+      void queueAgentConfigUpdate((latest) => {
+        const latestQuotas = latest?.quotas ?? {}
+        return {
+          quotas: {
+            ...latestQuotas,
+            [providerKey]: {
+              ...(latestQuotas[providerKey] ?? {}),
+              [patchKey]: parsed || undefined,
+            },
+          },
+        }
+      })
+        .then(() => {
+          usageNotice.showSuccess(l('已保存配额', 'Quota saved'))
+          void refreshUsage()
+        })
+        .catch((err) =>
+          usageNotice.showError(
+            l('保存配额失败：{msg}', 'Failed to save quota: {msg}', { msg: toErrorText(err) })
+          )
+        )
+    },
+    [quotaDrafts, queueAgentConfigUpdate, usageNotice, l, refreshUsage]
+  )
+
+  const handleResetUsage = useCallback(() => {
+    requestConfirm({
+      title: l('重置全部用量统计？', 'Reset all usage stats?'),
+      description: l(
+        '将清空全部会话与提供商的累计用量统计，操作无法撤销。',
+        'This clears accumulated usage for all sessions and providers. It cannot be undone.'
+      ),
+      confirmLabel: l('重置统计', 'Reset Stats'),
+      danger: true,
+      onConfirm: async () => {
+        setResettingUsage(true)
+        try {
+          const snap = await rpc.invoke<UsageOverviewSnapshot>('agent.resetUsage', 'all')
+          if (snap) {
+            lastUsageOverviewCache = snap
+            setUsageOverview(snap)
+          }
+          usageNotice.showSuccess(l('已重置用量统计', 'Usage stats reset'))
+        } catch (err) {
+          usageNotice.showError(
+            l('重置用量统计失败：{msg}', 'Failed to reset usage stats: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        } finally {
+          setResettingUsage(false)
+        }
+      },
+    })
+  }, [requestConfirm, l, rpc, usageNotice])
 
   const handleSaveProvider = async (activate = true) => {
-    if (!providerDraft) return
-    const rawId = providerDraft.id.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+    if (!providerDraft || savingProvider) return
+    const rawId = normalizeDraftId(providerDraft.id)
     const id = rawId || `custom-${Date.now().toString(36)}`
     const label = providerDraft.label.trim() || id
     const baseUrl = providerDraft.baseUrl.trim()
@@ -1036,10 +2180,21 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           : []
     const model = providerDraft.model.trim() || modelsList[0]?.id || ''
     if (!baseUrl || !model) {
-      setDiscoverMsg({
-        text: l('请填写 Base URL 并至少配置一个模型 ID', 'Please enter a Base URL and configure at least one model ID'),
-        isError: true,
-      })
+      providerModalNotice.showError(
+        l(
+          '请填写 Base URL 并至少配置一个模型 ID',
+          'Please enter a Base URL and configure at least one model ID'
+        )
+      )
+      return
+    }
+    if (activate && providerDraft.enabled === false) {
+      providerModalNotice.showError(
+        l(
+          '已关闭「启用」开关，无法设为当前提供商；请先开启，或改用「仅保存」。',
+          'The "Enabled" switch is off, so this provider cannot be set active. Turn it on first, or use "Save Only".'
+        )
+      )
       return
     }
     const normalizedModels = modelsList.some((m) => m.id === model)
@@ -1053,76 +2208,240 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       baseUrl,
       model,
       models: normalizedModels,
-      enabled: true,
+      // 沿用表单里的开关值：编辑一个已关闭的提供商时「仅保存」不能把它悄悄打开
+      enabled: providerDraft.enabled,
       ...(providerDraft.apiKey.trim() ? { apiKey: providerDraft.apiKey.trim() } : {}),
     }
-    await rpc.invoke('llm.upsertProvider', payload)
-    if (activate) {
-      await rpc.invoke('llm.setActiveProvider', payload.id)
+    const runSave = async () => {
+      setSavingProvider(true)
+      try {
+        await rpc.invoke('llm.upsertProvider', payload)
+        if (activate) {
+          try {
+            await rpc.invoke('llm.setActiveProvider', payload.id)
+          } catch (err) {
+            // 半成品：已保存但没设成当前 —— 明确提示并保留弹窗，列表里可重试「设为当前」
+            providerModalNotice.showError(
+              l(
+                '提供商「{label}」已保存，但设为当前失败：{msg}。可在列表里重试「设为当前」。',
+                'Provider "{label}" was saved but could not be set active: {msg}. Retry "Set Active" in the list.',
+                { label, msg: toErrorText(err) }
+              )
+            )
+            await refreshMeta()
+            return
+          }
+        }
+        providerNotice.showSuccess(
+          activate
+            ? l('已保存并启用提供商「{label}」', 'Saved and enabled provider "{label}"', { label })
+            : l('已保存提供商「{label}」', 'Saved provider "{label}"', { label })
+        )
+        resetProviderModalState()
+        await refreshMeta()
+      } catch (err) {
+        providerModalNotice.showError(
+          l('保存提供商失败：{msg}', 'Failed to save provider: {msg}', { msg: toErrorText(err) })
+        )
+      } finally {
+        setSavingProvider(false)
+      }
     }
-    setProviderMsg(l(`已保存提供商「${label}」`, `Saved provider "${label}"`))
-    closeProviderModal()
-    await refreshMeta()
+    // 新建时与已有提供商重名（预设默认 ID 就是 deepseek / openai 这类固定值）→ 先确认再覆盖
+    const existing = providerDraft.isNew ? providers.find((p) => p.id === id) : undefined
+    if (existing) {
+      requestConfirm({
+        title: l('覆盖已有提供商「{label}」？', 'Overwrite existing provider "{label}"?', {
+          label: existing.label,
+        }),
+        description: l(
+          '已存在同 ID（{id}）的提供商，继续保存会覆盖它的配置。',
+          'A provider with the same ID ({id}) already exists. Saving will overwrite its configuration.',
+          { id }
+        ),
+        confirmLabel: l('覆盖并保存', 'Overwrite & Save'),
+        danger: true,
+        onConfirm: () => runSave(),
+      })
+      return
+    }
+    await runSave()
   }
 
   const applyPresetToDraft = (presetId: string) => {
-    setSelectedPresetId(presetId)
     const preset = THIRD_PARTY_PROVIDER_PRESETS.find((p) => p.id === presetId)
     if (!preset) return
+    const next = buildPresetProviderDraft(preset)
+    // 换预设等于重置表单：作废在途的模型发现请求，避免旧响应覆盖新表单
+    discoverSeqRef.current += 1
+    setDiscoveringModels(false)
+    setSelectedPresetId(presetId)
     setDiscoverMsg(null)
-    setDiscoveredIds(preset.models)
-    setProviderDraft({
-      id: preset.id,
-      provider: preset.id,
-      api: preset.api,
-      label: preset.label,
-      baseUrl: preset.baseUrl,
-      model: preset.defaultModel,
-      models: preset.models.map((m) => ({ ...m })),
-      apiKey: '',
-      isNew: true,
-    })
+    setDiscoveredIds(preset.models.map((m) => ({ ...m })))
+    setManualModelInput('')
+    setProviderDraft(next)
+    providerModalNotice.clear()
+    commitProviderModalSnapshot(next, modalStateRef.current.acp)
+  }
+
+  /** 换预设会丢弃已填内容（Key / 模型勾选），dirty 时先确认。 */
+  const handleSelectPreset = (presetId: string) => {
+    if (presetId === selectedPresetId) return
+    if (isProviderModalDirty()) {
+      confirmDiscardProviderModal(() => applyPresetToDraft(presetId))
+      return
+    }
+    applyPresetToDraft(presetId)
+  }
+
+  /** 弹窗内三段切换：预设 / 自定义 API 会重建提供商草稿，ACP 段保留已有 ACP 草稿。 */
+  const switchProviderModalMode = (next: ProviderModalMode) => {
+    const cur = modalStateRef.current
+    if (cur.mode === null || cur.mode === next) return
+    const apply = () => {
+      const latest = modalStateRef.current
+      // 切换模式会作废在途的模型发现请求，并复位 loading / 提示
+      discoverSeqRef.current += 1
+      setDiscoveringModels(false)
+      setDiscoverMsg(null)
+      setManualModelInput('')
+      setAcpSubmitAttempted(false)
+      providerModalNotice.clear()
+      if (next === 'preset') {
+        const preset =
+          THIRD_PARTY_PROVIDER_PRESETS.find((p) => p.id === selectedPresetId) ??
+          THIRD_PARTY_PROVIDER_PRESETS[0]
+        const nextProvider = buildPresetProviderDraft(preset)
+        setSelectedPresetId(preset.id)
+        setDiscoveredIds(preset.models.map((m) => ({ ...m })))
+        setProviderDraft(nextProvider)
+        setModalMode('preset')
+        commitProviderModalSnapshot(nextProvider, latest.acp)
+        return
+      }
+      if (next === 'custom-api') {
+        const nextProvider: ProviderDraftState = {
+          id: `custom-${Date.now().toString(36).slice(-4)}`,
+          provider: 'custom',
+          api: 'openai-completions',
+          label: '',
+          baseUrl: '',
+          model: '',
+          models: [],
+          apiKey: '',
+          enabled: true,
+          isNew: true,
+        }
+        setDiscoveredIds([])
+        setProviderDraft(nextProvider)
+        setModalMode('custom-api')
+        commitProviderModalSnapshot(nextProvider, latest.acp)
+        return
+      }
+      const nextAcp = latest.acp ?? buildNewAcpDraft()
+      setAcpDraft(nextAcp)
+      setModalMode('acp')
+      commitProviderModalSnapshot(latest.provider, nextAcp)
+    }
+    if (isProviderModalDirty()) {
+      confirmDiscardProviderModal(apply)
+      return
+    }
+    apply()
   }
 
   const openAddProviderModal = () => {
-    setProviderMsg('')
+    const preset = THIRD_PARTY_PROVIDER_PRESETS[0]
+    const nextProvider = buildPresetProviderDraft(preset)
+    const nextAcp = buildNewAcpDraft()
+    discoverSeqRef.current += 1
+    setDiscoveringModels(false)
+    providerNotice.clear()
+    providerModalNotice.clear()
     setDiscoverMsg(null)
     setManualModelInput('')
     setShowApiKey(false)
-    const preset = THIRD_PARTY_PROVIDER_PRESETS[0]
+    setAcpSubmitAttempted(false)
     setSelectedPresetId(preset.id)
-    setDiscoveredIds(preset.models)
-    setProviderDraft({
-      id: preset.id,
-      provider: preset.id,
-      api: preset.api,
-      label: preset.label,
-      baseUrl: preset.baseUrl,
-      model: preset.defaultModel,
-      models: preset.models.map((m) => ({ ...m })),
-      apiKey: '',
-      isNew: true,
-    })
-    setAcpDraft({
-      id: `acp-${Date.now().toString(36).slice(-4)}`,
-      label: '',
-      command: '',
-      argsText: 'acp',
-      cwd: '',
-      envText: '',
-      enabled: true,
-      isNew: true,
-    })
+    setDiscoveredIds(preset.models.map((m) => ({ ...m })))
+    setProviderDraft(nextProvider)
+    setAcpDraft(nextAcp)
     setModalMode('preset')
+    commitProviderModalSnapshot(nextProvider, nextAcp)
+  }
+
+  const openEditProviderModal = (p: LlmProviderConfig) => {
+    const existingModels =
+      p.models && p.models.length > 0
+        ? p.models.map((m) => ({ ...m }))
+        : p.model
+          ? [{ id: p.model, label: p.model }]
+          : []
+    const next: ProviderDraftState = {
+      id: p.id,
+      provider: p.provider,
+      api: p.api ?? 'openai-completions',
+      label: p.label,
+      baseUrl: p.baseUrl,
+      model: p.model,
+      models: existingModels,
+      apiKey: '',
+      // 编辑入口必须带上当前开关状态，否则「仅保存」会把已关闭的提供商重新打开
+      enabled: p.enabled !== false,
+      isNew: false,
+    }
+    discoverSeqRef.current += 1
+    setDiscoveringModels(false)
+    providerModalNotice.clear()
+    setDiscoverMsg(null)
+    setManualModelInput('')
+    setShowApiKey(false)
+    setAcpSubmitAttempted(false)
+    setDiscoveredIds(existingModels.map((m) => ({ ...m })))
+    setProviderDraft(next)
+    setAcpDraft(null)
+    setModalMode('custom-api')
+    commitProviderModalSnapshot(next, null)
+  }
+
+  const openEditAcpModal = (id: string, cfg: AgentExternalRuntimeConfig) => {
+    const next: AcpDraftState = {
+      id,
+      protocol: cfg.protocol,
+      label: cfg.label ?? '',
+      command: cfg.command ?? '',
+      argsText: (cfg.args ?? []).join(' '),
+      cwd: cfg.cwd ?? '',
+      envText: Object.entries(cfg.env ?? {})
+        .map(([k, v]) => `${k}=${v}`)
+        .join('\n'),
+      enabled: cfg.enabled,
+      isNew: false,
+    }
+    // 命令 / 参数即将被改动：上一次的「连接成功」不再可信
+    clearAcpTestResult(id)
+    discoverSeqRef.current += 1
+    setDiscoveringModels(false)
+    providerModalNotice.clear()
+    setDiscoverMsg(null)
+    setManualModelInput('')
+    setShowApiKey(false)
+    setAcpSubmitAttempted(false)
+    setProviderDraft(null)
+    setAcpDraft(next)
+    setModalMode('acp')
+    commitProviderModalSnapshot(null, next)
   }
 
   const handleDiscoverModels = async () => {
-    if (!providerDraft) return
+    if (!providerDraft || discoveringModels) return
     const baseUrl = providerDraft.baseUrl.trim()
     if (!baseUrl) {
       setDiscoverMsg({ text: l('请先填写 Base URL', 'Please enter a Base URL first'), isError: true })
       return
     }
+    // 序号保护：换预设 / 切模式 / 关弹窗都会作废本次请求，响应回来先比对序号
+    const seq = ++discoverSeqRef.current
     setDiscoveringModels(true)
     setDiscoverMsg(null)
     try {
@@ -1132,19 +2451,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         ...(providerDraft.apiKey.trim() ? { apiKey: providerDraft.apiKey.trim() } : {}),
         providerId: providerDraft.id,
       })
+      if (seq !== discoverSeqRef.current) return
       if (res && res.models.length > 0) {
         setDiscoveredIds(res.models)
-        if (providerDraft.models.length === 0) {
-          setProviderDraft((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  models: res.models.slice(0, 6),
-                  model: prev.model || res.models[0].id,
-                }
-              : prev
-          )
-        }
+        // 条件判断放在函数式更新里：等待期间表单可能已被用户改动
+        setProviderDraft((prev) =>
+          prev && prev.models.length === 0
+            ? {
+                ...prev,
+                models: res.models.slice(0, 6),
+                model: prev.model || res.models[0].id,
+              }
+            : prev
+        )
         setDiscoverMsg({
           text:
             res.source === 'endpoint'
@@ -1167,15 +2486,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         })
       }
     } catch (err) {
+      if (seq !== discoverSeqRef.current) return
       setDiscoverMsg({
-        text: l(
-          `获取失败：${err instanceof Error ? err.message : String(err)}`,
-          `Fetch failed: ${err instanceof Error ? err.message : String(err)}`
-        ),
+        text: l(`获取失败：${toErrorText(err)}`, `Fetch failed: ${toErrorText(err)}`),
         isError: true,
       })
     } finally {
-      setDiscoveringModels(false)
+      // 被作废的请求不要复位 loading：后发起的请求仍在进行中
+      if (seq === discoverSeqRef.current) setDiscoveringModels(false)
     }
   }
 
@@ -1195,13 +2513,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   const handleAddManualModel = () => {
     const id = manualModelInput.trim()
     if (!id || !providerDraft) return
+    if (providerDraft.models.some((m) => m.id === id)) {
+      // 重复添加不再静默无反馈；保留输入内容方便用户改
+      providerModalNotice.showWarning(
+        l('模型「{id}」已在列表中，未重复添加。', 'Model "{id}" is already in the list; it was not added again.', {
+          id,
+        })
+      )
+      return
+    }
     setManualModelInput('')
-    setProviderDraft((prev) => {
-      if (!prev) return prev
-      const exists = prev.models.some((m) => m.id === id)
-      const nextModels = exists ? prev.models : [...prev.models, { id, label: id }]
-      return { ...prev, models: nextModels, model: prev.model || id }
-    })
+    setProviderDraft((prev) =>
+      prev ? { ...prev, models: [...prev.models, { id, label: id }], model: prev.model || id } : prev
+    )
   }
 
   const loadModelsForSearchBinding = useCallback(
@@ -1386,14 +2710,64 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
   const subagentsList: SubagentProfile[] = agentConfig?.agents?.subagents ?? []
 
+  /** 已有未保存草稿时先二次确认，避免打开另一个编辑目标时静默覆盖。 */
+  const confirmDiscardDraft = (what: string, onDiscard: () => void) => {
+    requestConfirm({
+      title: l('放弃未保存的编辑？', 'Discard unsaved edits?'),
+      description: l(
+        '{what}里还有尚未保存的修改，继续操作会丢弃这些内容。',
+        'There are unsaved changes in {what}. Continuing will discard them.',
+        { what }
+      ),
+      confirmLabel: l('放弃并继续', 'Discard & Continue'),
+      danger: true,
+      onConfirm: onDiscard,
+    })
+  }
+
+  const applySubagentDraft = (next: SubagentDraftState, silent: boolean) => {
+    // 作废上一次草稿遗留的在途模型请求，并复位 loading（被作废的请求不会再来复位）
+    subagentDraftModelsSeqRef.current += 1
+    setLoadingSubagentDraftModels(false)
+    setSubagentDraft(next)
+    if (next.providerEncoded) {
+      void loadModelsForSubagentDraft(next.providerEncoded, next.modelId, false, silent)
+    } else {
+      setSubagentDraftModels(null)
+    }
+  }
+
+  const openSubagentDraft = (next: SubagentDraftState, silent: boolean) => {
+    if (subagentDraft) {
+      // 已经在编辑同一个子智能体：不要用列表快照覆盖未保存的修改
+      if (next.id !== undefined && subagentDraft.id === next.id) return
+      confirmDiscardDraft(l('子智能体表单', 'the subagent form'), () =>
+        applySubagentDraft(next, silent)
+      )
+      return
+    }
+    applySubagentDraft(next, silent)
+  }
+
+  const cancelSubagentDraft = () => {
+    subagentDraftModelsSeqRef.current += 1
+    setLoadingSubagentDraftModels(false)
+    setSubagentDraft(null)
+    setSubagentDraftModels(null)
+  }
+
   const handleSaveSubagentDraft = async () => {
-    if (!subagentDraft) return
+    if (!subagentDraft || savingSubagent) return
     const name = subagentDraft.name.trim()
     const sep = subagentDraft.providerEncoded.indexOf(':')
-    if (!name || sep <= 0) return
+    const providerId = sep > 0 ? subagentDraft.providerEncoded.slice(sep + 1).trim() : ''
+    if (!name || !providerId) {
+      subagentNotice.showError(
+        l('请填写子智能体名称并选择提供商', 'Please enter a subagent name and pick a provider')
+      )
+      return
+    }
     const kind = subagentDraft.providerEncoded.slice(0, sep) as 'llm' | 'acp'
-    const providerId = subagentDraft.providerEncoded.slice(sep + 1).trim()
-    if (!providerId) return
     const id =
       subagentDraft.id ||
       `sub-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`
@@ -1419,51 +2793,88 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       ...(nextSubEffort !== undefined ? { reasoningEffort: nextSubEffort } : {}),
       enabled: subagentDraft.enabled,
     }
-    const curList = agentConfig?.agents?.subagents ?? []
-    const exists = curList.some((s) => s.id === id)
-    const nextList = exists
-      ? curList.map((s) => (s.id === id ? nextItem : s))
-      : [...curList, nextItem]
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { agents: { subagents: nextList } })
-      .catch(() => null)
-    if (updated) {
-      setAgentConfig(updated)
-      setSubagentDraft(null)
-      setSubagentDraftModels(null)
-      setAgentSavedMsg(l('已保存子智能体配置', 'Saved subagent profile'))
-      setTimeout(() => setAgentSavedMsg(''), 2000)
+    setSavingSubagent(true)
+    try {
+      // 列表在队列里基于最新配置计算，避免连续保存互相覆盖
+      await queueAgentConfigUpdate((latest) => {
+        const curList = latest?.agents?.subagents ?? []
+        const exists = curList.some((s) => s.id === id)
+        const nextList = exists
+          ? curList.map((s) => (s.id === id ? nextItem : s))
+          : [...curList, nextItem]
+        return { agents: { subagents: nextList } }
+      })
+      cancelSubagentDraft()
+      subagentNotice.showSuccess(l('已保存子智能体配置', 'Saved subagent profile'))
+    } catch (err) {
+      // 失败时保留表单内容，方便改完重试
+      subagentNotice.showError(
+        l('保存子智能体失败：{msg}', 'Failed to save subagent: {msg}', { msg: toErrorText(err) })
+      )
+    } finally {
+      setSavingSubagent(false)
     }
   }
 
   const handleToggleSubagent = async (id: string, enabled: boolean) => {
-    const curList = agentConfig?.agents?.subagents ?? []
-    const nextList = curList.map((s) => (s.id === id ? { ...s, enabled } : s))
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { agents: { subagents: nextList } })
-      .catch(() => null)
-    if (updated) {
-      setAgentConfig(updated)
-      setAgentSavedMsg(l('已更新子智能体状态', 'Updated subagent status'))
-      setTimeout(() => setAgentSavedMsg(''), 2000)
+    if (togglingSubagentId) return
+    setTogglingSubagentId(id)
+    try {
+      await queueAgentConfigUpdate((latest) => ({
+        agents: {
+          subagents: (latest?.agents?.subagents ?? []).map((s) =>
+            s.id === id ? { ...s, enabled } : s
+          ),
+        },
+      }))
+      // 行开关即时写库后同步已打开的草稿，避免保存表单把开关改回旧值
+      setSubagentDraft((d) => (d && d.id === id ? { ...d, enabled } : d))
+      subagentNotice.showSuccess(
+        enabled
+          ? l('已启用子智能体', 'Subagent enabled')
+          : l('已停用子智能体', 'Subagent disabled')
+      )
+    } catch (err) {
+      subagentNotice.showError(
+        l('更新子智能体状态失败：{msg}', 'Failed to update subagent status: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setTogglingSubagentId(null)
     }
   }
 
-  const handleDeleteSubagent = async (id: string) => {
-    const curList = agentConfig?.agents?.subagents ?? []
-    const nextList = curList.filter((s) => s.id !== id)
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { agents: { subagents: nextList } })
-      .catch(() => null)
-    if (updated) {
-      setAgentConfig(updated)
-      if (subagentDraft?.id === id) {
-        setSubagentDraft(null)
-        setSubagentDraftModels(null)
-      }
-      setAgentSavedMsg(l('已删除子智能体', 'Deleted subagent profile'))
-      setTimeout(() => setAgentSavedMsg(''), 2000)
-    }
+  const handleDeleteSubagent = (sub: SubagentProfile) => {
+    requestConfirm({
+      title: l('删除子智能体「{name}」？', 'Delete subagent "{name}"?', { name: sub.name }),
+      description: l(
+        '删除后无法撤销；路由 Agent 将无法再创建该子智能体（已存在的子会话不受影响）。',
+        'This cannot be undone. Router Agents will no longer be able to create this subagent (existing child sessions are unaffected).'
+      ),
+      confirmLabel: l('删除', 'Delete'),
+      danger: true,
+      onConfirm: async () => {
+        setDeletingSubagentId(sub.id)
+        try {
+          await queueAgentConfigUpdate((latest) => ({
+            agents: {
+              subagents: (latest?.agents?.subagents ?? []).filter((s) => s.id !== sub.id),
+            },
+          }))
+          if (subagentDraft?.id === sub.id) cancelSubagentDraft()
+          subagentNotice.showSuccess(l('已删除子智能体', 'Deleted subagent profile'))
+        } catch (err) {
+          subagentNotice.showError(
+            l('删除子智能体失败：{msg}', 'Failed to delete subagent: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        } finally {
+          setDeletingSubagentId(null)
+        }
+      },
+    })
   }
 
   const searchAgentBinding = agentConfig?.agents?.searchAgent ?? null
@@ -1540,135 +2951,248 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   ])
 
   const handleChangeSearchProvider = async (encoded: string) => {
+    if (savingSearchBinding) return
     const keepRouterId =
       searchAgentBinding?.routerId !== undefined
         ? { routerId: searchAgentBinding.routerId }
         : {}
-    if (!encoded) {
-      searchModelsSeqRef.current += 1
-      lastLoadedSearchBindingKeyRef.current = null
-      setSearchAgentModels(null)
-      const updated = await rpc
-        .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: undefined } })
-        .catch(() => null)
-      if (updated) setAgentConfig(updated)
-      return
-    }
-    const sep = encoded.indexOf(':')
-    if (sep <= 0) return
-    const kind = encoded.slice(0, sep) as 'llm' | 'acp'
-    const id = encoded.slice(sep + 1)
-    const fallbackModel =
-      kind === 'llm' ? providers.find((p) => p.id === id)?.model ?? '' : 'default'
-    const nextBinding: AgentRoleBinding = {
-      providerKind: kind,
-      providerId: id,
-      modelId: fallbackModel,
-      reasoningEffort: 'default',
-      ...keepRouterId,
-    }
-    lastLoadedSearchBindingKeyRef.current = makeModelsCacheKey(
-      nextBinding.providerKind,
-      nextBinding.providerId,
-      nextBinding.modelId
-    )
-    const immediateUpdated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: nextBinding } })
-      .catch(() => null)
-    if (immediateUpdated) {
-      setAgentConfig(immediateUpdated)
-      setAgentSavedMsg(l('已保存搜索智能体配置', 'Saved search agent config'))
-      setTimeout(() => setAgentSavedMsg(''), 2000)
-    }
+    // 立刻作废上一个提供商的在途请求并清空列表：否则写库期间下拉里还挂着旧提供商的模型
+    searchModelsSeqRef.current += 1
+    setLoadingSearchModels(false)
+    setSearchAgentModels(null)
+    setSavingSearchBinding(true)
+    try {
+      if (!encoded) {
+        lastLoadedSearchBindingKeyRef.current = null
+        await queueAgentConfigUpdate(() => ({ agents: { searchAgent: undefined } }))
+        searchAgentNotice.showSuccess(l('已清除搜索智能体绑定', 'Cleared search agent binding'))
+        return
+      }
+      const sep = encoded.indexOf(':')
+      if (sep <= 0) return
+      const kind = encoded.slice(0, sep) as 'llm' | 'acp'
+      const id = encoded.slice(sep + 1)
+      const fallbackModel =
+        kind === 'llm' ? providers.find((p) => p.id === id)?.model ?? '' : 'default'
+      const nextBinding: AgentRoleBinding = {
+        providerKind: kind,
+        providerId: id,
+        modelId: fallbackModel,
+        reasoningEffort: 'default',
+        ...keepRouterId,
+      }
+      lastLoadedSearchBindingKeyRef.current = makeModelsCacheKey(
+        nextBinding.providerKind,
+        nextBinding.providerId,
+        nextBinding.modelId
+      )
+      await queueAgentConfigUpdate(() => ({ agents: { searchAgent: nextBinding } }))
+      searchAgentNotice.showSuccess(l('已保存搜索智能体配置', 'Saved search agent config'))
 
-    const res = await loadModelsForSearchBinding(nextBinding, false)
-    if (res === null) return
-    const resolvedModel =
-      res.models.length > 0
-        ? res.models.some((m) => m.id === fallbackModel)
-          ? fallbackModel
-          : res.currentModel && res.models.some((m) => m.id === res.currentModel)
-            ? res.currentModel
-            : res.models[0].id
-        : fallbackModel
-    if (resolvedModel !== fallbackModel) {
-      const finalBinding: AgentRoleBinding = { ...nextBinding, modelId: resolvedModel }
-      const updated = await rpc
-        .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: finalBinding } })
-        .catch(() => null)
-      if (updated) {
+      const res = await loadModelsForSearchBinding(nextBinding, false)
+      if (res === null) return
+      const resolvedModel =
+        res.models.length > 0
+          ? res.models.some((m) => m.id === fallbackModel)
+            ? fallbackModel
+            : res.currentModel && res.models.some((m) => m.id === res.currentModel)
+              ? res.currentModel
+              : res.models[0].id
+          : fallbackModel
+      if (resolvedModel !== fallbackModel) {
+        const finalBinding: AgentRoleBinding = { ...nextBinding, modelId: resolvedModel }
+        await queueAgentConfigUpdate(() => ({ agents: { searchAgent: finalBinding } }))
         lastLoadedSearchBindingKeyRef.current = makeModelsCacheKey(
           finalBinding.providerKind,
           finalBinding.providerId,
           finalBinding.modelId
         )
-        setAgentConfig(updated)
         void loadModelsForSearchBinding(finalBinding, false, true)
-        setAgentSavedMsg(l('已保存搜索智能体配置', 'Saved search agent config'))
-        setTimeout(() => setAgentSavedMsg(''), 2000)
+        searchAgentNotice.showSuccess(l('已保存搜索智能体配置', 'Saved search agent config'))
       }
+    } catch (err) {
+      searchAgentNotice.showError(
+        l('保存搜索智能体配置失败：{msg}', 'Failed to save search agent config: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setSavingSearchBinding(false)
     }
   }
 
   const handleChangeSearchModel = async (modelId: string) => {
-    if (!searchAgentBinding) return
+    if (!searchAgentBinding || savingSearchBinding) return
     const finalBinding: AgentRoleBinding = { ...searchAgentBinding, modelId }
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: finalBinding } })
-      .catch(() => null)
-    if (updated) {
+    setSavingSearchBinding(true)
+    try {
+      await queueAgentConfigUpdate(() => ({ agents: { searchAgent: finalBinding } }))
       lastLoadedSearchBindingKeyRef.current = `${finalBinding.providerKind}:${finalBinding.providerId}:${finalBinding.modelId}`
-      setAgentConfig(updated)
-      setAgentSavedMsg(l('已保存搜索智能体配置', 'Saved search agent config'))
-      setTimeout(() => setAgentSavedMsg(''), 2000)
+      searchAgentNotice.showSuccess(l('已保存搜索智能体配置', 'Saved search agent config'))
       const res = await loadModelsForSearchBinding(finalBinding, false, true)
       if (res) {
         const curEffort = finalBinding.reasoningEffort ?? 'default'
         const nextEffortOptions = resolveReasoningForModel(res, modelId).options
         if (curEffort !== 'default' && !nextEffortOptions.some((o) => o.id === curEffort)) {
+          // 新模型不支持当前思考强度：回落默认，避免保存一个无效组合
           const resetBinding: AgentRoleBinding = { ...finalBinding, reasoningEffort: 'default' }
-          const resetUpdated = await rpc
-            .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: resetBinding } })
-            .catch(() => null)
-          if (resetUpdated) setAgentConfig(resetUpdated)
+          await queueAgentConfigUpdate(() => ({ agents: { searchAgent: resetBinding } }))
         }
       }
+    } catch (err) {
+      searchAgentNotice.showError(
+        l('保存搜索智能体模型失败：{msg}', 'Failed to save search agent model: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setSavingSearchBinding(false)
     }
   }
 
   const handleChangeSearchReasoning = async (reasoningEffort: string) => {
-    if (!searchAgentBinding) return
+    if (!searchAgentBinding || savingSearchBinding) return
     const finalBinding: AgentRoleBinding = { ...searchAgentBinding, reasoningEffort }
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { agents: { searchAgent: finalBinding } })
-      .catch(() => null)
-    if (updated) {
-      setAgentConfig(updated)
-      setAgentSavedMsg(l('已保存搜索智能体配置', 'Saved search agent config'))
-      setTimeout(() => setAgentSavedMsg(''), 2000)
+    setSavingSearchBinding(true)
+    try {
+      await queueAgentConfigUpdate(() => ({ agents: { searchAgent: finalBinding } }))
+      searchAgentNotice.showSuccess(l('已保存搜索智能体配置', 'Saved search agent config'))
+    } catch (err) {
+      searchAgentNotice.showError(
+        l('保存思考强度失败：{msg}', 'Failed to save reasoning effort: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setSavingSearchBinding(false)
     }
   }
 
   const handleChangeSearchRouter = async (routerId: string) => {
+    if (savingSearchBinding) return
     const baseBinding: AgentRoleBinding = searchAgentBinding ?? {
       providerKind: 'llm',
       providerId: activeProviderId || '',
       modelId: activeProviderModel || '',
     }
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', {
+    setSavingSearchBinding(true)
+    try {
+      await queueAgentConfigUpdate(() => ({
         agents: { searchAgent: { ...baseBinding, routerId } },
-      })
-      .catch(() => null)
-    if (updated) {
-      setAgentConfig(updated)
-      setAgentSavedMsg(l('已保存搜索路由绑定', 'Saved search router binding'))
-      setTimeout(() => setAgentSavedMsg(''), 2000)
+      }))
+      searchAgentNotice.showSuccess(l('已保存搜索路由绑定', 'Saved search router binding'))
+    } catch (err) {
+      searchAgentNotice.showError(
+        l('保存搜索路由绑定失败：{msg}', 'Failed to save search router binding: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setSavingSearchBinding(false)
     }
   }
 
+  const applyRouterDraft = (next: RouterDraftState, silent: boolean) => {
+    // 作废上一张草稿遗留的在途请求（模型列表 / 技能列表）并复位 loading
+    routerDraftModelsSeqRef.current += 1
+    routerSkillsSeqRef.current += 1
+    setLoadingRouterDraftModels(false)
+    setLoadingRouterSkills(false)
+    setRouterDraft(next)
+    if (next.providerEncoded) {
+      void loadModelsForRouterDraft(next.providerEncoded, next.modelId, false, silent)
+    } else {
+      setRouterDraftModels(null)
+    }
+  }
+
+  const openRouterDraft = (next: RouterDraftState, silent: boolean) => {
+    if (routerDraft) {
+      // 已经在编辑同一个路由：不要用列表快照覆盖未保存的修改
+      if (next.id !== undefined && routerDraft.id === next.id) return
+      confirmDiscardDraft(l('路由表单', 'the router form'), () => applyRouterDraft(next, silent))
+      return
+    }
+    applyRouterDraft(next, silent)
+  }
+
+  const cancelRouterDraft = () => {
+    routerDraftModelsSeqRef.current += 1
+    routerSkillsSeqRef.current += 1
+    setLoadingRouterDraftModels(false)
+    setLoadingRouterSkills(false)
+    setRouterDraft(null)
+    setRouterDraftModels(null)
+  }
+
+  const handleToggleRouterEnabled = async (r: RouterAgentConfig, next: boolean) => {
+    if (togglingRouterId) return
+    setTogglingRouterId(r.id)
+    try {
+      const updated = await rpc.invoke<RouterAgentConfig | null>('router.update', r.id, {
+        enabled: next,
+      })
+      if (!updated) throw new Error(l('路由不存在或已被删除', 'Router no longer exists'))
+      // 行开关即时写库后同步已打开的草稿，避免保存表单把开关改回旧值
+      setRouterDraft((d) => (d && d.id === r.id ? { ...d, enabled: next } : d))
+      routerNotice.showSuccess(
+        next
+          ? l('已启用路由「{name}」', 'Enabled router "{name}"', { name: r.name })
+          : l('已停用路由「{name}」', 'Disabled router "{name}"', { name: r.name })
+      )
+      await refreshRouters()
+    } catch (err) {
+      routerNotice.showError(
+        l('更新路由状态失败：{msg}', 'Failed to update router status: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setTogglingRouterId(null)
+    }
+  }
+
+  const handleDeleteRouter = (r: RouterAgentConfig) => {
+    requestConfirm({
+      title: l('删除路由「{name}」？', 'Delete router "{name}"?', { name: r.name }),
+      description: l(
+        '删除后无法撤销：该路由下的触发器会一并停止并删除，绑定到它的搜索入口将回落到默认路由。',
+        'This cannot be undone. Its triggers are stopped and deleted, and any search binding falls back to the default router.'
+      ),
+      confirmLabel: l('删除', 'Delete'),
+      danger: true,
+      onConfirm: async () => {
+        setDeletingRouterId(r.id)
+        try {
+          const ok = await rpc.invoke<boolean>('router.delete', r.id)
+          if (ok === false) {
+            throw new Error(l('路由不存在或已被删除', 'Router no longer exists'))
+          }
+          // 正在编辑该路由时一并清掉草稿，避免保存到已删除的路由上
+          if (routerDraft?.id === r.id) cancelRouterDraft()
+          routerNotice.showSuccess(
+            l('已删除路由「{name}」', 'Deleted router "{name}"', { name: r.name })
+          )
+          await refreshRouters()
+        } catch (err) {
+          routerNotice.showError(
+            l('删除路由失败：{msg}', 'Failed to delete router: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        } finally {
+          setDeletingRouterId(null)
+        }
+      },
+    })
+  }
+
   const handleSaveRouterDraft = async () => {
-    if (!routerDraft || !routerDraft.name.trim()) return
+    if (!routerDraft || savingRouter) return
+    if (!routerDraft.name.trim()) {
+      routerNotice.showError(l('请填写路由名称', 'Please enter a router name'))
+      return
+    }
     const existing = routerDraft.id
       ? routers.find((r) => r.id === routerDraft.id)
       : undefined
@@ -1676,6 +3200,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
+    const needsScopeTargets =
+      routerDraft.scopeMode === 'explicit' ||
+      routerDraft.scopeMode === 'tags' ||
+      routerDraft.scopeMode === 'path-glob'
+    if (needsScopeTargets && listTargets.length === 0) {
+      routerNotice.showError(
+        l(
+          '当前范围模式需要至少一个目标（工作区 ID / 标签 / 路径通配），否则该路由不会匹配任何工作区。',
+          'This scope mode needs at least one target (workspace ID / tag / path glob); otherwise the router matches no workspace.'
+        )
+      )
+      return
+    }
     const scope: RouterAgentConfig['scope'] = {
       ...(existing?.scope ?? {}),
       mode: routerDraft.scopeMode,
@@ -1749,7 +3286,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       name: routerDraft.name.trim(),
       description: routerDraft.description.trim() || undefined,
       enabled: routerDraft.enabled,
-      priority: Number.isFinite(routerDraft.priority) ? routerDraft.priority : 50,
+      // 输入框清空（NaN）时回落默认优先级，而不是静默变成 0
+      priority: Number.isFinite(routerDraft.priority)
+        ? Math.min(
+            ROUTER_PRIORITY_MAX,
+            Math.max(ROUTER_PRIORITY_MIN, Math.round(routerDraft.priority))
+          )
+        : ROUTER_PRIORITY_FALLBACK,
       runtime,
       scope,
       sessionStrategy: routerDraft.sessionStrategy,
@@ -1763,59 +3306,137 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       memoryPolicy: { ...routerDraft.memoryPolicy },
       skillPolicy: {
         enabled: routerDraft.skillPolicy.enabled,
-        ...(routerDraft.skillPolicy.allow ? { allow: [...routerDraft.skillPolicy.allow] } : {}),
+        ...(routerDraft.skillPolicy.allow && routerDraft.skillPolicy.allow.length > 0
+          ? { allow: [...routerDraft.skillPolicy.allow] }
+          : {}),
         deny: [...(routerDraft.skillPolicy.deny ?? [])],
         maxIndexItems: routerDraft.skillPolicy.maxIndexItems ?? DEFAULT_ROUTER_SKILL_POLICY.maxIndexItems,
       },
       systemPrompt: routerDraft.systemPrompt,
     }
+    setSavingRouter(true)
     try {
       if (routerDraft.id) {
-        await rpc.invoke('router.update', routerDraft.id, payload)
-        setRouterMsg(l(`已更新路由「${payload.name}」`, `Updated router "${payload.name}"`))
+        const updated = await rpc.invoke<RouterAgentConfig | null>('router.update', routerDraft.id, payload)
+        if (!updated) throw new Error(l('路由不存在或已被删除', 'Router no longer exists'))
+        routerNotice.showSuccess(
+          l('已更新路由「{name}」', 'Updated router "{name}"', { name: payload.name })
+        )
       } else {
         const created = await rpc.invoke<RouterAgentConfig>('router.create', payload)
         if (created?.id) setSelectedRouterId(created.id)
-        setRouterMsg(l(`已新建路由「${payload.name}」`, `Created router "${payload.name}"`))
+        routerNotice.showSuccess(
+          l('已新建路由「{name}」', 'Created router "{name}"', { name: payload.name })
+        )
       }
-      setRouterDraft(null)
+      cancelRouterDraft()
       await refreshRouters()
     } catch (err) {
-      setRouterMsg(err instanceof Error ? err.message : String(err))
+      // 失败时保留表单内容，方便改完重试
+      routerNotice.showError(
+        l('保存路由失败：{msg}', 'Failed to save router: {msg}', { msg: toErrorText(err) })
+      )
+    } finally {
+      setSavingRouter(false)
     }
   }
 
+  const openTriggerDraft = () => {
+    const apply = () => {
+      const firstProv = triggerProviders[0]?.type ?? 'git.local'
+      const firstEvents =
+        triggerProviders
+          .find((p) => p.type === firstProv)
+          ?.events.slice(0, 2)
+          .map((e) => e.name) ?? ['commit']
+      setTriggerDraft({
+        // 锁定目标路由：整张路由卡片可点，不能再靠「当前选中」决定归属
+        routerId: selectedRouterId,
+        providerType: firstProv,
+        name: '',
+        events: firstEvents,
+        workspaceId: '',
+        repoPath: '',
+        owner: '',
+        repo: '',
+        authMode: 'gh-cli',
+        tokenEnvVar: 'GITHUB_TOKEN',
+        pollIntervalMs: firstProv === 'git.local' ? 15000 : 60000,
+        customConfigJson: '{}',
+      })
+    }
+    if (triggerDraft) {
+      confirmDiscardDraft(l('触发器表单', 'the trigger form'), apply)
+      return
+    }
+    apply()
+  }
+
   const handleSaveTriggerDraft = async () => {
-    if (!triggerDraft || !selectedRouterId || !triggerDraft.name.trim()) return
+    if (!triggerDraft || savingTrigger) return
+    const routerId = triggerDraft.routerId
+    if (!routerId) {
+      triggerNotice.showError(l('请先选择目标路由', 'Please pick a target router first'))
+      return
+    }
+    if (!triggerDraft.name.trim()) {
+      triggerNotice.showError(l('请填写触发器名称', 'Please enter a trigger name'))
+      return
+    }
+    if (triggerDraft.events.length === 0) {
+      triggerNotice.showError(l('请至少勾选一个事件', 'Please select at least one event'))
+      return
+    }
+    const clampPoll = (raw: number, min: number, fallback: number): number => {
+      const value = Number.isFinite(raw) ? Math.round(raw) : fallback
+      return Math.min(TRIGGER_POLL_MAX_MS, Math.max(min, value))
+    }
     let config: Record<string, unknown> = {}
     if (triggerDraft.providerType === 'git.local') {
+      if (!triggerDraft.repoPath.trim() && !triggerDraft.workspaceId.trim()) {
+        triggerNotice.showError(
+          l('git.local 触发器需要填写 repoPath 或 workspaceId', 'git.local triggers need a repoPath or workspaceId')
+        )
+        return
+      }
       config = {
         ...(triggerDraft.workspaceId.trim() ? { workspaceId: triggerDraft.workspaceId.trim() } : {}),
         ...(triggerDraft.repoPath.trim() ? { repoPath: triggerDraft.repoPath.trim() } : {}),
-        pollIntervalMs: Math.max(3000, Number(triggerDraft.pollIntervalMs) || 15000),
+        pollIntervalMs: clampPoll(triggerDraft.pollIntervalMs, TRIGGER_POLL_MIN_MS, 15000),
       }
     } else if (triggerDraft.providerType === 'github.repo') {
+      if (!triggerDraft.owner.trim() || !triggerDraft.repo.trim()) {
+        triggerNotice.showError(
+          l('github.repo 触发器需要填写 owner 与 repo', 'github.repo triggers need both owner and repo')
+        )
+        return
+      }
+      const anonymous = triggerDraft.authMode === 'anonymous'
       config = {
         owner: triggerDraft.owner.trim(),
         repo: triggerDraft.repo.trim(),
         authMode: triggerDraft.authMode,
         tokenEnvVar: triggerDraft.tokenEnvVar.trim() || 'GITHUB_TOKEN',
-        pollIntervalMs:
-          triggerDraft.authMode === 'anonymous'
-            ? Math.max(300000, Number(triggerDraft.pollIntervalMs) || 300000)
-            : Math.max(15000, Number(triggerDraft.pollIntervalMs) || 60000),
+        pollIntervalMs: clampPoll(
+          triggerDraft.pollIntervalMs,
+          anonymous ? 300000 : 15000,
+          anonymous ? 300000 : 60000
+        ),
       }
     } else {
       try {
         config = JSON.parse(triggerDraft.customConfigJson || '{}') as Record<string, unknown>
       } catch {
-        setRouterMsg(l('触发器自定义配置 JSON 格式无效', 'Invalid JSON format in custom trigger config'))
+        triggerNotice.showError(
+          l('触发器自定义配置 JSON 格式无效', 'Invalid JSON format in custom trigger config')
+        )
         return
       }
     }
+    setSavingTrigger(true)
     try {
       await rpc.invoke('router.createTrigger', {
-        routerId: selectedRouterId,
+        routerId,
         providerType: triggerDraft.providerType,
         name: triggerDraft.name.trim(),
         events: triggerDraft.events,
@@ -1824,98 +3445,374 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
         ...(triggerDraft.workspaceId.trim() ? { workspaceId: triggerDraft.workspaceId.trim() } : {}),
       })
       setTriggerDraft(null)
-      setRouterMsg(l('已创建并启动触发器', 'Created and started trigger'))
+      triggerNotice.showSuccess(l('已创建并启动触发器', 'Created and started trigger'))
       await refreshRouters()
     } catch (err) {
-      setRouterMsg(err instanceof Error ? err.message : String(err))
+      // 失败时保留表单内容，方便改完重试
+      triggerNotice.showError(
+        l('创建触发器失败：{msg}', 'Failed to create trigger: {msg}', { msg: toErrorText(err) })
+      )
+    } finally {
+      setSavingTrigger(false)
     }
   }
 
-  const handleDeleteProvider = async (id: string) => {
-    await rpc.invoke('llm.deleteProvider', id).catch(() => undefined)
-    setProviderMsg(l(`已删除提供商 ${id}`, `Deleted provider ${id}`))
-    await refreshMeta()
+  const handleToggleTrigger = async (
+    trigger: TriggerInstanceConfig & { runtime?: TriggerInstanceStatus },
+    next: boolean
+  ) => {
+    if (togglingTriggerId) return
+    setTogglingTriggerId(trigger.id)
+    try {
+      const updated = await rpc.invoke<TriggerInstanceConfig | null>(
+        'router.toggleTrigger',
+        trigger.id,
+        next
+      )
+      if (!updated) throw new Error(l('触发器不存在或已被删除', 'Trigger no longer exists'))
+      triggerNotice.showSuccess(
+        next
+          ? l('已启用触发器「{name}」', 'Enabled trigger "{name}"', { name: trigger.name })
+          : l('已停用触发器「{name}」', 'Disabled trigger "{name}"', { name: trigger.name })
+      )
+      await refreshRouters()
+    } catch (err) {
+      triggerNotice.showError(
+        l('更新触发器状态失败：{msg}', 'Failed to update trigger status: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setTogglingTriggerId(null)
+    }
+  }
+
+  const handleProbeTrigger = async (triggerId: string) => {
+    if (probingTriggerId) return
+    setProbingTriggerId(triggerId)
+    try {
+      const res = await rpc.invoke<TriggerProbeResult>('router.probeTrigger', triggerId, {
+        dryRun: true,
+      })
+      if (res) {
+        setProbeResults((prev) => ({ ...prev, [triggerId]: res }))
+      } else {
+        triggerNotice.showWarning(l('探测未返回结果', 'Probe returned no result'))
+      }
+    } catch (err) {
+      triggerNotice.showError(
+        l('探测触发器失败：{msg}', 'Failed to probe trigger: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setProbingTriggerId(null)
+    }
+  }
+
+  const handleDeleteTrigger = (
+    trigger: TriggerInstanceConfig & { runtime?: TriggerInstanceStatus }
+  ) => {
+    requestConfirm({
+      title: l('删除触发器「{name}」？', 'Delete trigger "{name}"?', { name: trigger.name }),
+      description: l(
+        '删除后无法撤销：触发器会立即停止，已产生的历史事件不受影响。',
+        'This cannot be undone. The trigger stops immediately; already delivered events are unaffected.'
+      ),
+      confirmLabel: l('删除', 'Delete'),
+      danger: true,
+      onConfirm: async () => {
+        setDeletingTriggerId(trigger.id)
+        try {
+          const ok = await rpc.invoke<boolean>('router.deleteTrigger', trigger.id)
+          if (ok === false) {
+            throw new Error(l('触发器不存在或已被删除', 'Trigger no longer exists'))
+          }
+          setProbeResults((prev) => {
+            if (!(trigger.id in prev)) return prev
+            const next = { ...prev }
+            delete next[trigger.id]
+            return next
+          })
+          triggerNotice.showSuccess(
+            l('已删除触发器「{name}」', 'Deleted trigger "{name}"', { name: trigger.name })
+          )
+          await refreshRouters()
+        } catch (err) {
+          triggerNotice.showError(
+            l('删除触发器失败：{msg}', 'Failed to delete trigger: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        } finally {
+          setDeletingTriggerId(null)
+        }
+      },
+    })
+  }
+
+  const handleDeleteProvider = (p: LlmProviderConfig) => {
+    if (deletingProviderId) return
+    const isActive = p.id === activeProviderId
+    requestConfirm({
+      title: l('删除提供商「{label}」？', 'Delete provider "{label}"?', { label: p.label }),
+      description: isActive
+        ? l(
+            '该提供商当前正在生效，删除后宿主会自动切换到其他已启用的提供商。删除后无法撤销。',
+            'This provider is currently active. After deletion the host will switch to another enabled provider. This cannot be undone.'
+          )
+        : l('删除后无法撤销。', 'This cannot be undone.'),
+      confirmLabel: l('删除', 'Delete'),
+      danger: true,
+      onConfirm: async () => {
+        setDeletingProviderId(p.id)
+        try {
+          const removed = await rpc.invoke<boolean>('llm.deleteProvider', p.id)
+          if (removed === false) {
+            providerNotice.showWarning(
+              l('提供商「{label}」已不存在', 'Provider "{label}" no longer exists', {
+                label: p.label,
+              })
+            )
+          } else {
+            providerNotice.showSuccess(
+              l('已删除提供商「{label}」', 'Deleted provider "{label}"', { label: p.label })
+            )
+          }
+        } catch (err) {
+          providerNotice.showError(
+            l('删除提供商失败：{msg}', 'Failed to delete provider: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        } finally {
+          setDeletingProviderId(null)
+          await refreshMeta()
+        }
+      },
+    })
   }
 
   const handleSaveAcp = async () => {
-    if (!acpDraft || !agentConfig) return
-    const id = acpDraft.id.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+    if (!acpDraft || savingAcp) return
+    setAcpSubmitAttempted(true)
+    if (!agentConfigRef.current) {
+      providerModalNotice.showError(
+        l(
+          '智能体配置尚未加载完成，请稍后重试。',
+          'The agent configuration has not finished loading. Please try again.'
+        )
+      )
+      return
+    }
+    const id = normalizeDraftId(acpDraft.id)
     const command = acpDraft.command.trim()
-    if (!id || !command) return
+    if (!id || !command) {
+      providerModalNotice.showError(
+        l('请填写 ID 与启动命令', 'Please enter an ID and a launch command')
+      )
+      return
+    }
+    const { env, invalidLines } = parseAcpEnvText(acpDraft.envText)
+    if (invalidLines.length > 0) {
+      // 之前格式写错的行会被静默丢弃；现在拦下来让用户先修正
+      providerModalNotice.showError(
+        l(
+          '环境变量第 {lines} 行格式不正确（应为 KEY=VALUE），请修正后再保存。',
+          'Environment variable line(s) {lines} are malformed (expected KEY=VALUE). Please fix them before saving.',
+          { lines: invalidLines.join(', ') }
+        )
+      )
+      return
+    }
     const args = acpDraft.argsText
       .trim()
       .split(/\s+/)
       .filter(Boolean)
-    const env: Record<string, string> = {}
-    for (const line of acpDraft.envText.split(/\r?\n/)) {
-      const idx = line.indexOf('=')
-      if (idx > 0) {
-        const k = line.slice(0, idx).trim()
-        const v = line.slice(idx + 1)
-        if (k) env[k] = v
+    const label = acpDraft.label.trim() || id
+    const runSave = async () => {
+      setSavingAcp(true)
+      try {
+        await queueAgentConfigUpdate((latest) => {
+          const base = latest?.externalRuntimes ?? {}
+          const prevProto = base[id]?.protocol
+          const entry: AgentExternalRuntimeConfig = {
+            enabled: acpDraft.enabled,
+            protocol:
+              acpDraft.protocol ?? (prevProto === 'codex-app-server' ? 'codex-app-server' : 'acp'),
+            label,
+            command,
+            args,
+            ...(acpDraft.cwd.trim() ? { cwd: acpDraft.cwd.trim() } : {}),
+            ...(Object.keys(env).length > 0 ? { env } : {}),
+          }
+          // externalRuntimes 是整份 map 覆盖：必须在队列里基于最新配置现算
+          return { externalRuntimes: { ...base, [id]: entry } }
+        })
+        clearAcpTestResult(id)
+        providerNotice.showSuccess(
+          l('已保存 ACP 智能体「{label}」', 'Saved ACP agent "{label}"', { label })
+        )
+        resetProviderModalState()
+        await refreshMeta()
+      } catch (err) {
+        // 失败时保留弹窗与表单内容，错误显示在弹窗固定区
+        providerModalNotice.showError(
+          l('保存 ACP 智能体失败：{msg}', 'Failed to save ACP agent: {msg}', {
+            msg: toErrorText(err),
+          })
+        )
+      } finally {
+        setSavingAcp(false)
       }
     }
-    const prevProto = agentConfig.externalRuntimes?.[id]?.protocol
-    const entry: AgentExternalRuntimeConfig = {
-      enabled: acpDraft.enabled,
-      protocol:
-        acpDraft.protocol ?? (prevProto === 'codex-app-server' ? 'codex-app-server' : 'acp'),
-      label: acpDraft.label.trim() || `${id}`,
-      command,
-      args,
-      ...(acpDraft.cwd.trim() ? { cwd: acpDraft.cwd.trim() } : {}),
-      ...(Object.keys(env).length > 0 ? { env } : {}),
+    // 新建时与已有运行时重名 → 先确认再覆盖
+    const existing = acpDraft.isNew ? agentConfigRef.current?.externalRuntimes?.[id] : undefined
+    if (existing) {
+      requestConfirm({
+        title: l('覆盖已有 ACP 智能体「{label}」？', 'Overwrite existing ACP agent "{label}"?', {
+          label: existing.label || id,
+        }),
+        description: l(
+          '已存在同 ID（{id}）的本地智能体，继续保存会覆盖它的配置。',
+          'A local agent with the same ID ({id}) already exists. Saving will overwrite its configuration.',
+          { id }
+        ),
+        confirmLabel: l('覆盖并保存', 'Overwrite & Save'),
+        danger: true,
+        onConfirm: () => runSave(),
+      })
+      return
     }
-    const nextExternal = {
-      ...(agentConfig.externalRuntimes ?? {}),
-      [id]: entry,
-    }
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { externalRuntimes: nextExternal })
-      .catch(() => null)
-    if (updated) setAgentConfig(updated)
-    setProviderMsg(l(`已保存 ACP 智能体「${entry.label}」`, `Saved ACP agent "${entry.label}"`))
-    closeProviderModal()
-    await refreshMeta()
+    await runSave()
   }
 
-  const handleDeleteAcp = async (id: string) => {
-    if (!agentConfig) return
-    const nextExternal = { ...(agentConfig.externalRuntimes ?? {}) }
-    delete nextExternal[id]
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { externalRuntimes: nextExternal })
-      .catch(() => null)
-    if (updated) setAgentConfig(updated)
-    await refreshMeta()
+  const handleDeleteAcp = (id: string, label: string) => {
+    if (deletingAcpId) return
+    const displayLabel = label || id
+    requestConfirm({
+      title: l('删除 ACP 智能体「{label}」？', 'Delete ACP agent "{label}"?', {
+        label: displayLabel,
+      }),
+      description: l(
+        '删除后无法撤销；「智能体」页签与顶栏 Runtime 下拉将不再显示该项。',
+        'This cannot be undone. The agent will no longer appear in the Agents tab or the Runtime dropdown.'
+      ),
+      confirmLabel: l('删除', 'Delete'),
+      danger: true,
+      onConfirm: async () => {
+        if (!agentConfigRef.current) {
+          providerNotice.showError(
+            l(
+              '智能体配置尚未加载完成，请稍后重试。',
+              'The agent configuration has not finished loading. Please try again.'
+            )
+          )
+          return
+        }
+        setDeletingAcpId(id)
+        try {
+          await queueAgentConfigUpdate((latest) => {
+            const next = { ...(latest?.externalRuntimes ?? {}) }
+            delete next[id]
+            return { externalRuntimes: next }
+          })
+          clearAcpTestResult(id)
+          providerNotice.showSuccess(
+            l('已删除 ACP 智能体「{label}」', 'Deleted ACP agent "{label}"', {
+              label: displayLabel,
+            })
+          )
+        } catch (err) {
+          providerNotice.showError(
+            l('删除 ACP 智能体失败：{msg}', 'Failed to delete ACP agent: {msg}', {
+              msg: toErrorText(err),
+            })
+          )
+        } finally {
+          setDeletingAcpId(null)
+          await refreshMeta()
+        }
+      },
+    })
   }
 
   const handleToggleAcpEnabled = async (id: string, enabled: boolean) => {
-    if (!agentConfig) return
-    const cur = agentConfig.externalRuntimes?.[id]
-    if (!cur) return
-    const nextExternal = {
-      ...(agentConfig.externalRuntimes ?? {}),
-      [id]: { ...cur, enabled },
+    if (togglingAcpId) return
+    if (!agentConfigRef.current?.externalRuntimes?.[id]) return
+    setTogglingAcpId(id)
+    try {
+      await queueAgentConfigUpdate((latest) => {
+        const base = latest?.externalRuntimes ?? {}
+        const prev = base[id]
+        return { externalRuntimes: prev ? { ...base, [id]: { ...prev, enabled } } : base }
+      })
+      providerNotice.showSuccess(
+        enabled
+          ? l('已开启 ACP 智能体「{id}」', 'Enabled ACP agent "{id}"', { id })
+          : l('已关闭 ACP 智能体「{id}」', 'Disabled ACP agent "{id}"', { id })
+      )
+    } catch (err) {
+      providerNotice.showError(
+        l('更新 ACP 智能体状态失败：{msg}', 'Failed to update ACP agent status: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setTogglingAcpId(null)
+      await refreshMeta()
     }
-    const updated = await rpc
-      .invoke<AgentConfig>('agent.updateConfig', { externalRuntimes: nextExternal })
-      .catch(() => null)
-    if (updated) setAgentConfig(updated)
-    await refreshMeta()
   }
 
   const handleTestAcp = async (id: string) => {
+    const seq = (acpTestSeqRef.current[id] = (acpTestSeqRef.current[id] ?? 0) + 1)
     setAcpTestResults((prev) => ({ ...prev, [id]: 'testing' }))
-    const res = await rpc
-      .invoke<AcpTestResult>('agent.testAcpRuntime', id)
-      .catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }))
+    let res: AcpTestResult
+    try {
+      const raw = await rpc.invoke<AcpTestResult>('agent.testAcpRuntime', id)
+      // 宿主返回空值时不能只把按钮从「测试中…」变回去：兜底成失败结果并给出文案
+      res = raw ?? {
+        ok: false,
+        error: l('宿主未返回测试结果', 'The host returned no test result'),
+      }
+    } catch (err) {
+      res = { ok: false, error: toErrorText(err) }
+    }
+    // 测试期间该项被编辑 / 保存 / 删除过 → 旧结果作废
+    if (acpTestSeqRef.current[id] !== seq) return
     setAcpTestResults((prev) => ({ ...prev, [id]: res }))
   }
 
+  /** 弹窗内除「手动模型」输入框外，回车触发主操作（输入法组字中的回车不算）。 */
+  const submitProviderOnEnter = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return
+    e.preventDefault()
+    void handleSaveProvider(true)
+  }
+
+  const submitAcpOnEnter = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return
+    e.preventDefault()
+    void handleSaveAcp()
+  }
+
   const handleReloadMcp = async () => {
-    const next = await rpc.invoke<McpServerHealth[]>('agent.reloadMcpServers').catch(() => [])
-    if (Array.isArray(next)) setMcpHealth(next)
+    if (reloadingMcp) return
+    setReloadingMcp(true)
+    try {
+      const next = await rpc.invoke<McpServerHealth[]>('agent.reloadMcpServers')
+      if (Array.isArray(next)) setMcpHealth(next)
+      policyNotice.showSuccess(l('已重连 MCP 服务', 'MCP servers reconnected'))
+    } catch (err) {
+      // 失败时保留原列表，避免把「加载失败」显示成「未配置」
+      policyNotice.showError(
+        l('重连 MCP 服务失败：{msg}', 'Failed to reconnect MCP servers: {msg}', {
+          msg: toErrorText(err),
+        })
+      )
+    } finally {
+      setReloadingMcp(false)
+    }
   }
 
   const detectedSystemLocale = resolveSystemLocale(appearance.systemLocale)
@@ -1969,12 +3866,20 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
   ]
 
   const fontScalePercent = Math.round((appearance.fontSize / 13) * 100)
+  const overlayOpen = modalMode !== null || confirmDialogProps.open
+  const providerModalRef = useModalFocus({
+    open: modalMode !== null,
+    onEscape: () => closeProviderModal(),
+    initialFocusSelector: '[data-modal-autofocus]',
+  })
 
   return (
     <div
       className="relative w-screen h-screen flex flex-col overflow-hidden"
       style={{ background: 'var(--desk-bg-solid)', color: 'var(--desk-text-primary)' }}
     >
+      {/* 弹窗打开时让背景不可聚焦 / 不可点击（inert），焦点只留在弹窗内 */}
+      <div className="flex-1 min-h-0 flex flex-col" inert={overlayOpen || undefined}>
       {/* 独立窗口自定义可拖拽标题栏 */}
       <header
         className="h-12 shrink-0 flex items-center justify-between px-4 select-none"
@@ -2004,7 +3909,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           )}
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
             title={l('关闭 (Esc)', 'Close (Esc)')}
             aria-label={l('关闭设置', 'Close Settings')}
@@ -2016,8 +3921,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
       {/* 主体：左侧导航 + 右侧设置内容 */}
       <div className="flex-1 min-h-0 flex">
-        <nav
+        <div
+          role="tablist"
           aria-label={l('设置导航', 'Settings navigation')}
+          aria-orientation="vertical"
           className="w-[184px] shrink-0 p-3 flex flex-col gap-1 overflow-y-auto"
           style={{
             borderRight: '1px solid var(--desk-separator)',
@@ -2030,11 +3937,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             return (
               <button
                 key={item.id}
+                id={`settings-tab-${item.id}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                aria-controls="settings-tabpanel"
+                tabIndex={active ? 0 : -1}
                 data-active={active}
                 onClick={() => setSettingsTab(item.id)}
+                onKeyDown={handleRadioGroupKeyDown}
                 className="w-full h-9 px-3 rounded-lg flex items-center gap-2.5 text-left transition-colors cursor-pointer desk-pressable"
                 style={{
                   fontSize: 'var(--desk-fs-sm)',
@@ -2048,9 +3959,39 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               </button>
             )
           })}
-        </nav>
+        </div>
 
-        <main className="flex-1 min-w-0 overflow-y-auto p-5 flex flex-col gap-4" style={{ fontSize: 'var(--desk-fs-sm)' }}>
+        <main
+          ref={mainRef}
+          id="settings-tabpanel"
+          role="tabpanel"
+          aria-labelledby={`settings-tab-${settingsTab}`}
+          tabIndex={-1}
+          className="flex-1 min-w-0 overflow-y-auto p-5 flex flex-col gap-4"
+          style={{ fontSize: 'var(--desk-fs-sm)' }}
+        >
+          {metaFailures.length > 0 && (
+            <div className="flex items-start gap-2">
+              <SettingsNoticeBar
+                className="flex-1"
+                notice={{
+                  kind: 'warning',
+                  text: l('部分设置加载失败：{items}', 'Some settings failed to load: {items}', {
+                    items: metaFailures
+                      .map((key) => getMetaFailureLabel(key, l))
+                      .join(l('、', ', ')),
+                  }),
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => void refreshMeta()}
+                className="desk-btn desk-btn-sm shrink-0"
+              >
+                <RefreshCw size={11} /> {t('common.retry')}
+              </button>
+            </div>
+          )}
           {settingsTab === 'appearance' && (
             <div className="flex flex-col gap-4 max-w-[680px]">
               <div>
@@ -2061,6 +4002,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   {t('appearance.subtitle')}
                 </div>
               </div>
+
+              <SettingsNoticeBar notice={appearanceNotice.notice} onDismiss={appearanceNotice.clear} />
 
               {/* 主题模式 */}
               <div className="desk-card p-4 flex flex-col gap-3">
@@ -2077,6 +4020,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         type="button"
                         role="radio"
                         aria-checked={active}
+                        tabIndex={active ? 0 : -1}
+                        onKeyDown={handleRadioGroupKeyDown}
                         onClick={() => void handleSetThemeMode(opt.id)}
                         className="p-3 rounded-xl flex flex-col items-start gap-1.5 text-left transition-colors cursor-pointer desk-pressable"
                         style={{
@@ -2120,6 +4065,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         type="button"
                         role="radio"
                         aria-checked={active}
+                        tabIndex={active ? 0 : -1}
+                        onKeyDown={handleRadioGroupKeyDown}
                         onClick={() => void handleSetLocale(opt.id)}
                         className="p-3 rounded-xl flex flex-col items-start gap-1.5 text-left transition-colors cursor-pointer desk-pressable"
                         style={{
@@ -2275,11 +4222,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   </button>
                 </div>
 
-                {providerMsg && (
-                  <div className="text-[11px] px-2.5 py-1.5 rounded-lg desk-card" style={{ color: 'var(--desk-accent)' }}>
-                    {providerMsg}
-                  </div>
-                )}
+                <SettingsNoticeBar notice={providerNotice.notice} onDismiss={providerNotice.clear} />
 
                 <div
                   className="flex flex-col"
@@ -2288,6 +4231,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   {providers.map((p) => {
                     const isActive = p.id === activeProviderId
                     const modelCount = p.models?.length ?? (p.model ? 1 : 0)
+                    const isToggling = togglingProviderId === p.id
+                    const isActivating = activatingProviderId === p.id
+                    const isDeleting = deletingProviderId === p.id
+                    const rowBusy = isToggling || isActivating || isDeleting
                     return (
                       <div
                         key={`llm-${p.id}`}
@@ -2301,7 +4248,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             <span className={`desk-chip ${p.enabled !== false ? 'desk-chip-success' : ''}`}>
                               {p.enabled !== false ? l('已开启', 'On') : l('已关闭', 'Off')}
                             </span>
-                            {isActive && <span className="desk-chip desk-chip-success">{l('当前启用', 'Active')}</span>}
+                            {isActive &&
+                              (p.enabled !== false ? (
+                                <span className="desk-chip desk-chip-success">{l('当前启用', 'Active')}</span>
+                              ) : (
+                                // 宿主允许「已关闭 + 当前生效」共存：把矛盾态标出来，而不是并排显示两个矛盾标签
+                                <span className="desk-chip desk-chip-warning">
+                                  {l('当前生效（已关闭）', 'Active (disabled)')}
+                                </span>
+                              ))}
                             {p.hasApiKey && <span className="desk-chip">{l('已配置 Key', 'Key Set')}</span>}
                           </div>
                           <div className="text-[11px] font-mono mt-0.5 truncate" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -2316,60 +4271,37 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             checked={p.enabled !== false}
                             onChange={(next) => void handleToggleLlmEnabled(p, next)}
                             ariaLabel={l(`启用 ${p.label}`, `Enable ${p.label}`)}
+                            disabled={rowBusy}
                           />
                           {!isActive && (
                             <button
-                              onClick={() => {
-                                void (async () => {
-                                  if (p.enabled === false) {
-                                    await handleToggleLlmEnabled(p, true)
-                                  }
-                                  await rpc.invoke('llm.setActiveProvider', p.id)
-                                  await refreshMeta()
-                                })()
-                              }}
-                              className="desk-btn desk-btn-sm desk-pressable"
+                              onClick={() => void handleSetActiveProvider(p)}
+                              disabled={rowBusy}
+                              className="desk-btn desk-btn-sm desk-pressable disabled:opacity-45"
                             >
+                              {isActivating && <Loader2 size={11} className="animate-spin" />}
                               {l('设为当前', 'Set Active')}
                             </button>
                           )}
                           <button
-                            onClick={() => {
-                              setProviderMsg('')
-                              setDiscoverMsg(null)
-                              setManualModelInput('')
-                              setShowApiKey(false)
-                              const existingModels =
-                                p.models && p.models.length > 0
-                                  ? p.models.map((m) => ({ ...m }))
-                                  : p.model
-                                    ? [{ id: p.model, label: p.model }]
-                                    : []
-                              setDiscoveredIds(existingModels)
-                              setProviderDraft({
-                                id: p.id,
-                                provider: p.provider,
-                                api: p.api ?? 'openai-completions',
-                                label: p.label,
-                                baseUrl: p.baseUrl,
-                                model: p.model,
-                                models: existingModels,
-                                apiKey: '',
-                                isNew: false,
-                              })
-                              setModalMode('custom-api')
-                            }}
-                            className="desk-btn desk-btn-sm desk-pressable"
+                            onClick={() => openEditProviderModal(p)}
+                            disabled={rowBusy}
+                            className="desk-btn desk-btn-sm desk-pressable disabled:opacity-45"
                           >
                             {t('common.edit')}
                           </button>
                           <button
-                            onClick={() => void handleDeleteProvider(p.id)}
-                            className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
+                            onClick={() => handleDeleteProvider(p)}
+                            disabled={rowBusy}
+                            className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable disabled:opacity-45"
                             title={l('删除提供商', 'Delete provider')}
                             aria-label={l(`删除 ${p.label}`, `Delete ${p.label}`)}
                           >
-                            <Trash2 size={12} />
+                            {isDeleting ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : (
+                              <Trash2 size={12} />
+                            )}
                           </button>
                         </div>
                       </div>
@@ -2379,6 +4311,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   {acpEntries.map(([id, cfg]) => {
                     const testSt = acpTestResults[id]
                     const isBuiltin = builtinAcpSet.has(id)
+                    const isToggling = togglingAcpId === id
+                    const isDeleting = deletingAcpId === id
+                    const rowBusy = isToggling || isDeleting
                     return (
                       <div
                         key={`acp-${id}`}
@@ -2403,44 +4338,35 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               checked={cfg.enabled}
                               onChange={(next) => void handleToggleAcpEnabled(id, next)}
                               ariaLabel={l(`启用 ${cfg.label || id}`, `Enable ${cfg.label || id}`)}
+                              disabled={rowBusy}
                             />
                             <button
                               onClick={() => void handleTestAcp(id)}
-                              disabled={testSt === 'testing'}
-                              className="desk-btn desk-btn-sm desk-pressable"
+                              disabled={testSt === 'testing' || rowBusy}
+                              className="desk-btn desk-btn-sm desk-pressable disabled:opacity-45"
                             >
                               {testSt === 'testing' ? l('测试中...', 'Testing...') : l('测试连接', 'Test Connection')}
                             </button>
                             <button
-                              onClick={() => {
-                                setProviderMsg('')
-                                setAcpDraft({
-                                  id,
-                                  protocol: cfg.protocol,
-                                  label: cfg.label ?? '',
-                                  command: cfg.command ?? '',
-                                  argsText: (cfg.args ?? []).join(' '),
-                                  cwd: cfg.cwd ?? '',
-                                  envText: Object.entries(cfg.env ?? {})
-                                    .map(([k, v]) => `${k}=${v}`)
-                                    .join('\n'),
-                                  enabled: cfg.enabled,
-                                  isNew: false,
-                                })
-                                setModalMode('acp')
-                              }}
-                              className="desk-btn desk-btn-sm desk-pressable"
+                              onClick={() => openEditAcpModal(id, cfg)}
+                              disabled={rowBusy}
+                              className="desk-btn desk-btn-sm desk-pressable disabled:opacity-45"
                             >
                               {t('common.edit')}
                             </button>
                             {!isBuiltin && (
                               <button
-                                onClick={() => void handleDeleteAcp(id)}
-                                className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
+                                onClick={() => handleDeleteAcp(id, cfg.label || id)}
+                                disabled={rowBusy}
+                                className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable disabled:opacity-45"
                                 title={t('common.delete')}
                                 aria-label={l(`删除 ${id}`, `Delete ${id}`)}
                               >
-                                <Trash2 size={12} />
+                                {isDeleting ? (
+                                  <Loader2 size={12} className="animate-spin" />
+                                ) : (
+                                  <Trash2 size={12} />
+                                )}
                               </button>
                             )}
                           </div>
@@ -2452,6 +4378,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         {testSt && testSt !== 'testing' && (
                           <div
                             className="text-[11px]"
+                            role={testSt.ok ? 'status' : 'alert'}
                             style={{ color: testSt.ok ? 'var(--desk-success)' : 'var(--desk-danger)' }}
                           >
                             {testSt.ok
@@ -2465,6 +4392,23 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       </div>
                     )
                   })}
+
+                  {providers.length === 0 && acpEntries.length === 0 && (
+                    <div className="desk-empty text-center">
+                      <div className="text-[12px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                        {l(
+                          '还没有模型提供商或本地 ACP 智能体。添加一个提供商后即可在会话里选择模型。',
+                          'No model providers or local ACP agents yet. Add a provider to pick models in conversations.'
+                        )}
+                      </div>
+                      <button
+                        onClick={openAddProviderModal}
+                        className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+                      >
+                        <Plus size={12} /> {l('添加第一个提供商', 'Add your first provider')}
+                      </button>
+                    </div>
+                  )}
                 </div>
               </>
             )
@@ -2528,6 +4472,957 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               return l('跟随全局默认模型', 'Follow global default model')
             })()
 
+            /** 子智能体编辑表单；inline=true 时作为「当前项展开」嵌在该项卡片内。 */
+            const renderSubagentForm = (inline: boolean) => {
+              if (!subagentDraft) return null
+              const subModels = subagentDraftModels?.models ?? []
+              const hasSubModel = subModels.some((m) => m.id === subagentDraft.modelId)
+              const resolvedSubReasoning = resolveReasoningForModel(
+                subagentDraftModels,
+                subagentDraft.modelId
+              )
+              const subEffortOpts = buildSettingsReasoningOptions(
+                resolvedSubReasoning.options,
+                resolvedSubReasoning.current,
+                l
+              )
+              const effectiveSubEffort = resolveEffectiveSettingsEffort(
+                subEffortOpts,
+                subagentDraft.reasoningEffort
+              )
+              const canSaveSubagent = Boolean(
+                subagentDraft.name.trim() && subagentDraft.providerEncoded.includes(':')
+              )
+              return (
+                <div
+                  className={
+                    inline
+                      ? 'flex flex-col gap-2.5 pt-2.5'
+                      : 'desk-card p-3.5 flex flex-col gap-2.5'
+                  }
+                  style={inline ? { borderTop: '1px solid var(--desk-separator)' } : undefined}
+                >
+                  {!inline && (
+                    <div className="font-semibold text-[12px]">
+                      {subagentDraft.id
+                        ? l('编辑子智能体', 'Edit Subagent')
+                        : l('新建子智能体', 'New Subagent')}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      aria-label={l('子智能体名称', 'Subagent name')}
+                      className="desk-field h-8 text-[12px]"
+                      placeholder={l('名称（如：代码诊断代理）', 'Name (e.g., Code Diagnostics)')}
+                      value={subagentDraft.name}
+                      onChange={(e) =>
+                        setSubagentDraft((d) => (d ? { ...d, name: e.target.value } : d))
+                      }
+                    />
+                    <select
+                      aria-label={l('子智能体提供商', 'Subagent provider')}
+                      className="desk-field h-8 text-[12px] py-0 px-2.5"
+                      value={subagentDraft.providerEncoded}
+                      onChange={(e) => {
+                        const encoded = e.target.value
+                        if (!encoded) {
+                          // 清空模型：作废在途请求，避免慢响应把旧提供商的模型写回来
+                          subagentDraftModelsSeqRef.current += 1
+                          setLoadingSubagentDraftModels(false)
+                          setSubagentDraft((d) =>
+                            d
+                              ? {
+                                  ...d,
+                                  providerEncoded: '',
+                                  modelId: '',
+                                  reasoningEffort: 'default',
+                                }
+                              : d
+                          )
+                          setSubagentDraftModels(null)
+                          return
+                        }
+                        const sep = encoded.indexOf(':')
+                        const kind = encoded.slice(0, sep) as 'llm' | 'acp'
+                        const pid = encoded.slice(sep + 1)
+                        const fallbackModel =
+                          kind === 'llm'
+                            ? providers.find((p) => p.id === pid)?.model ?? ''
+                            : 'default'
+                        setSubagentDraft((d) =>
+                          d
+                            ? {
+                                ...d,
+                                providerEncoded: encoded,
+                                modelId: fallbackModel,
+                                reasoningEffort: 'default',
+                              }
+                            : d
+                        )
+                        void loadModelsForSubagentDraft(encoded, fallbackModel, false).then(
+                          (res) => {
+                            if (!res || res.models.length === 0) return
+                            const resolved = res.models.some((m) => m.id === fallbackModel)
+                              ? fallbackModel
+                              : res.currentModel &&
+                                  res.models.some((m) => m.id === res.currentModel)
+                                ? res.currentModel
+                                : res.models[0].id
+                            setSubagentDraft((d) =>
+                              d && d.providerEncoded === encoded
+                                ? { ...d, modelId: resolved }
+                                : d
+                            )
+                          }
+                        )
+                      }}
+                    >
+                      <option value="">{l('选择提供商...', 'Select provider...')}</option>
+                      <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
+                        {providers.map((p) => (
+                          <option key={`sub-llm-${p.id}`} value={`llm:${p.id}`}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {acpEntries.length > 0 && (
+                        <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
+                          {acpEntries.map(([id, cfg]) => (
+                            <option key={`sub-acp-${id}`} value={`acp:${id}`}>
+                              {cfg.label || `${id} (ACP)`}
+                              {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </div>
+
+                  {subagentDraft.providerEncoded && (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <select
+                        aria-label={l('子智能体模型', 'Subagent model')}
+                        className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[160px] disabled:opacity-60"
+                        disabled={loadingSubagentDraftModels}
+                        value={subagentDraft.modelId}
+                        onChange={(e) => {
+                          const nextModel = e.target.value
+                          setSubagentDraft((d) => (d ? { ...d, modelId: nextModel } : d))
+                          void loadModelsForSubagentDraft(
+                            subagentDraft.providerEncoded,
+                            nextModel,
+                            false,
+                            true
+                          ).then((res) => {
+                            if (!res) return
+                            const nextOpts = resolveReasoningForModel(res, nextModel).options
+                            setSubagentDraft((d) =>
+                              d &&
+                              d.modelId === nextModel &&
+                              d.reasoningEffort !== 'default' &&
+                              !nextOpts.some((o) => o.id === d.reasoningEffort)
+                                ? { ...d, reasoningEffort: 'default' }
+                                : d
+                            )
+                          })
+                        }}
+                      >
+                        {loadingSubagentDraftModels && (
+                          <option value={subagentDraft.modelId}>
+                            {l('正在加载模型...', 'Loading models...')}
+                          </option>
+                        )}
+                        {!loadingSubagentDraftModels &&
+                          subModels.length === 0 &&
+                          !subagentDraft.modelId && (
+                            <option value="">{l('暂无可用模型', 'No models available')}</option>
+                          )}
+                        {!hasSubModel && subagentDraft.modelId && (
+                          <option value={subagentDraft.modelId}>
+                            {formatAcpModelDisplay(subagentDraft.modelId)}
+                          </option>
+                        )}
+                        {subModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {formatModelOptionLabel(m)}
+                          </option>
+                        ))}
+                      </select>
+                      {subEffortOpts.length > 0 && (
+                        <>
+                          <span
+                            className="text-[11px] shrink-0 pl-1"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          >
+                            {l('思考强度', 'Reasoning')}
+                          </span>
+                          <select
+                            aria-label={l('子智能体思考强度', 'Subagent reasoning effort')}
+                            className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
+                            value={effectiveSubEffort}
+                            onChange={(e) =>
+                              setSubagentDraft((d) =>
+                                d ? { ...d, reasoningEffort: e.target.value } : d
+                              )
+                            }
+                          >
+                            {subEffortOpts.map((o) => (
+                              <option key={o.id} value={o.id}>
+                                {getReasoningOptionLabel(o, l)}
+                              </option>
+                            ))}
+                          </select>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        disabled={loadingSubagentDraftModels}
+                        onClick={() =>
+                          void loadModelsForSubagentDraft(
+                            subagentDraft.providerEncoded,
+                            subagentDraft.modelId,
+                            true
+                          )
+                        }
+                        className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
+                        title={l('刷新模型列表', 'Refresh model list')}
+                        aria-label={l('刷新子智能体模型列表', 'Refresh subagent model list')}
+                      >
+                        {loadingSubagentDraftModels ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <RefreshCw size={12} />
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  <textarea
+                    aria-label={l('子智能体用途描述', 'Subagent purpose description')}
+                    className="desk-field text-[12px] py-1.5 min-h-[60px] resize-y"
+                    placeholder={l(
+                      '用途描述（告诉路由 Agent 何时选择该子智能体，例如：负责仓库代码修改、Git 与 CI 失败排查）',
+                      'Purpose description (guides Router Agents on when to pick this subagent, e.g., code editing, Git, and CI diagnostics)'
+                    )}
+                    value={subagentDraft.description}
+                    onChange={(e) =>
+                      setSubagentDraft((d) => (d ? { ...d, description: e.target.value } : d))
+                    }
+                  />
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <label className="flex items-center gap-2 text-[11.5px] cursor-pointer select-none">
+                      <PillSwitch
+                        checked={subagentDraft.enabled}
+                        ariaLabel={l('启用该子智能体', 'Enable this subagent')}
+                        onChange={(next) =>
+                          setSubagentDraft((d) => (d ? { ...d, enabled: next } : d))
+                        }
+                      />
+                      <span>{l('启用', 'Enabled')}</span>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        className="desk-btn desk-btn-sm desk-pressable"
+                        disabled={savingSubagent}
+                        onClick={cancelSubagentDraft}
+                      >
+                        {t('common.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canSaveSubagent || savingSubagent}
+                        className="desk-btn desk-btn-sm desk-btn-primary desk-pressable disabled:opacity-50"
+                        onClick={() => void handleSaveSubagentDraft()}
+                      >
+                        {savingSubagent && <Loader2 size={12} className="animate-spin" />}
+                        {t('common.save')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )
+            }
+
+            /** 路由编辑表单；inline=true 时作为「当前项展开」嵌在该项卡片内。 */
+            const renderRouterForm = (inline: boolean) => {
+              if (!routerDraft) return null
+              return (
+                <div
+                  className={
+                    inline
+                      ? 'flex flex-col gap-2.5 pt-2.5'
+                      : 'desk-card p-3.5 flex flex-col gap-2.5'
+                  }
+                  style={inline ? { borderTop: '1px solid var(--desk-separator)' } : undefined}
+                >
+                  {!inline && (
+                    <div className="font-semibold text-[12px]">
+                      {routerDraft.id ? l('编辑路由 Agent', 'Edit Router Agent') : l('新建路由 Agent', 'New Router Agent')}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      aria-label={l('路由名称', 'Router name')}
+                      className="desk-field h-8 text-[12px]"
+                      placeholder={l('路由名称', 'Router name')}
+                      value={routerDraft.name}
+                      onChange={(e) =>
+                        setRouterDraft((d) => (d ? { ...d, name: e.target.value } : d))
+                      }
+                    />
+                    <input
+                      aria-label={l('路由优先级', 'Router priority')}
+                      className="desk-field h-8 text-[12px]"
+                      type="number"
+                      min={ROUTER_PRIORITY_MIN}
+                      max={ROUTER_PRIORITY_MAX}
+                      step={1}
+                      placeholder={l('优先级', 'Priority')}
+                      // 清空时保持 NaN（保存回落默认值），而不是静默变成 0
+                      value={Number.isFinite(routerDraft.priority) ? routerDraft.priority : ''}
+                      onChange={(e) => {
+                        const raw = e.target.value
+                        setRouterDraft((d) =>
+                          d ? { ...d, priority: raw === '' ? Number.NaN : Number(raw) } : d
+                        )
+                      }}
+                    />
+                    <select
+                      aria-label={l('路由工作区范围模式', 'Router workspace scope mode')}
+                      className="desk-field h-8 text-[12px]"
+                      value={routerDraft.scopeMode}
+                      onChange={(e) =>
+                        setRouterDraft((d) =>
+                          d
+                            ? {
+                                ...d,
+                                scopeMode: e.target.value as RouterWorkspaceScopeMode,
+                              }
+                            : d
+                        )
+                      }
+                    >
+                      <option value="all">{l('全部工作区 (all)', 'All workspaces (all)')}</option>
+                      <option value="explicit">{l('指定 ID (explicit)', 'Explicit IDs (explicit)')}</option>
+                      <option value="tags">{l('按标签 (tags)', 'By tags (tags)')}</option>
+                      <option value="path-glob">{l('按路径 (path-glob)', 'By path glob (path-glob)')}</option>
+                      <option value="owned">{l('仅自有 (owned)', 'Owned only (owned)')}</option>
+                    </select>
+                    <select
+                      aria-label={l('路由会话策略', 'Router session strategy')}
+                      className="desk-field h-8 text-[12px]"
+                      value={routerDraft.sessionStrategy}
+                      onChange={(e) =>
+                        setRouterDraft((d) =>
+                          d
+                            ? {
+                                ...d,
+                                sessionStrategy: e.target.value as
+                                  | 'persistent'
+                                  | 'per-trigger'
+                                  | 'per-correlation',
+                              }
+                            : d
+                        )
+                      }
+                    >
+                      <option value="persistent">{l('持久化会话 (persistent)', 'Persistent session (persistent)')}</option>
+                      <option value="per-trigger">{l('按触发新建 (per-trigger)', 'New per trigger (per-trigger)')}</option>
+                      <option value="per-correlation">{l('按关联复用 (per-correlation)', 'Reuse by correlation (per-correlation)')}</option>
+                    </select>
+                  </div>
+                  {routerDraft.scopeMode !== 'all' && routerDraft.scopeMode !== 'owned' && (
+                    <div className="flex flex-col gap-1">
+                      <input
+                        aria-label={l('路由范围目标', 'Router scope targets')}
+                        className="desk-field h-8 text-[12px]"
+                        placeholder={l(
+                          '范围目标（逗号分隔 workspaceIds / tags / pathPatterns）',
+                          'Scope targets (comma-separated workspaceIds / tags / pathPatterns)'
+                        )}
+                        value={routerDraft.scopeTargets}
+                        onChange={(e) =>
+                          setRouterDraft((d) =>
+                            d ? { ...d, scopeTargets: e.target.value } : d
+                          )
+                        }
+                      />
+                      {routerDraft.scopeTargets.trim() === '' && (
+                        <div className="text-[10.5px]" style={{ color: 'var(--desk-warning)' }}>
+                          {l(
+                            '当前范围模式需要至少一个目标，否则该路由不会匹配任何工作区，保存时会被拦截。',
+                            'This scope mode needs at least one target; otherwise the router matches no workspace and saving is blocked.'
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {(() => {
+                    const draftModels = routerDraftModels?.models ?? []
+                    const hasDraftModel = draftModels.some(
+                      (m) => m.id === routerDraft.modelId
+                    )
+                    const resolvedDraftReasoning = resolveReasoningForModel(
+                      routerDraftModels,
+                      routerDraft.modelId
+                    )
+                    const draftEffortOpts = buildSettingsReasoningOptions(
+                      resolvedDraftReasoning.options,
+                      resolvedDraftReasoning.current,
+                      l
+                    )
+                    const effectiveDraftEffort = resolveEffectiveSettingsEffort(
+                      draftEffortOpts,
+                      routerDraft.reasoningEffort
+                    )
+                    const usesAcpDirect =
+                      routerDraft.providerEncoded.startsWith('acp:') ||
+                      (!routerDraft.providerEncoded &&
+                        routerDraft.id === DEFAULT_SEARCH_ROUTER_ID &&
+                        searchAgentBinding?.providerKind === 'acp')
+                    return (
+                      <div className="flex flex-col gap-1.5">
+                        <div className="text-[11px] font-medium" style={{ color: 'var(--desk-text-secondary)' }}>
+                          {l('模型供应商与模型', 'Model Provider & Model')}
+                        </div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <select
+                            aria-label={l('路由模型供应商', 'Router model provider')}
+                            className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[200px]"
+                            value={routerDraft.providerEncoded}
+                            onChange={(e) => {
+                              const encoded = e.target.value
+                              if (!encoded) {
+                                // 清空模型：作废在途请求，避免慢响应把旧提供商的模型 / 技能写回来
+                                routerDraftModelsSeqRef.current += 1
+                                routerSkillsSeqRef.current += 1
+                                setLoadingRouterDraftModels(false)
+                                setLoadingRouterSkills(false)
+                                setRouterDraft((d) =>
+                                  d
+                                    ? {
+                                        ...d,
+                                        providerEncoded: '',
+                                        modelId: '',
+                                        reasoningEffort: 'default',
+                                      }
+                                    : d
+                                )
+                                setRouterDraftModels(null)
+                                return
+                              }
+                              const sep = encoded.indexOf(':')
+                              const kind = encoded.slice(0, sep) as 'llm' | 'acp'
+                              const pid = encoded.slice(sep + 1)
+                              const fallbackModel =
+                                kind === 'llm'
+                                  ? providers.find((p) => p.id === pid)?.model ?? ''
+                                  : 'default'
+                              setRouterDraft((d) =>
+                                d
+                                  ? {
+                                      ...d,
+                                      providerEncoded: encoded,
+                                      modelId: fallbackModel,
+                                      reasoningEffort: 'default',
+                                    }
+                                  : d
+                              )
+                              void loadModelsForRouterDraft(encoded, fallbackModel, false).then(
+                                (res) => {
+                                  if (!res || res.models.length === 0) return
+                                  const resolved = res.models.some((m) => m.id === fallbackModel)
+                                    ? fallbackModel
+                                    : res.currentModel &&
+                                        res.models.some((m) => m.id === res.currentModel)
+                                      ? res.currentModel
+                                      : res.models[0].id
+                                  setRouterDraft((d) =>
+                                    d && d.providerEncoded === encoded
+                                      ? { ...d, modelId: resolved }
+                                      : d
+                                  )
+                                }
+                              )
+                            }}
+                          >
+                            <option value="">
+                              {l('跟随默认模型（无单独指定）', 'Follow default model (unassigned)')}
+                            </option>
+                            <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
+                              {providers.map((p) => (
+                                <option key={`r-opt-llm-${p.id}`} value={`llm:${p.id}`}>
+                                  {p.label}
+                                </option>
+                              ))}
+                            </optgroup>
+                            {acpEntries.length > 0 && (
+                              <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
+                                {acpEntries.map(([id, cfg]) => (
+                                  <option key={`r-opt-acp-${id}`} value={`acp:${id}`}>
+                                    {cfg.label || `${id} (ACP)`}
+                                    {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                          </select>
+
+                          {routerDraft.providerEncoded && (
+                            <>
+                              <select
+                                aria-label={l('路由模型', 'Router model')}
+                                className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
+                                value={routerDraft.modelId}
+                                disabled={loadingRouterDraftModels}
+                                onChange={(e) => {
+                                  const nextModel = e.target.value
+                                  setRouterDraft((d) =>
+                                    d ? { ...d, modelId: nextModel } : d
+                                  )
+                                  void loadModelsForRouterDraft(
+                                    routerDraft.providerEncoded,
+                                    nextModel,
+                                    false,
+                                    true
+                                  ).then((res) => {
+                                    if (!res) return
+                                    const nextOpts = resolveReasoningForModel(res, nextModel).options
+                                    setRouterDraft((d) =>
+                                      d &&
+                                      d.modelId === nextModel &&
+                                      d.reasoningEffort !== 'default' &&
+                                      !nextOpts.some((o) => o.id === d.reasoningEffort)
+                                        ? { ...d, reasoningEffort: 'default' }
+                                        : d
+                                    )
+                                  })
+                                }}
+                              >
+                                {loadingRouterDraftModels && (
+                                  <option value={routerDraft.modelId}>
+                                    {l('正在加载模型...', 'Loading models...')}
+                                  </option>
+                                )}
+                                {!loadingRouterDraftModels &&
+                                  draftModels.length === 0 &&
+                                  !routerDraft.modelId && (
+                                    <option value="">{l('暂无可用模型', 'No models available')}</option>
+                                  )}
+                                {!hasDraftModel && routerDraft.modelId && (
+                                  <option value={routerDraft.modelId}>
+                                    {formatAcpModelDisplay(routerDraft.modelId)}
+                                  </option>
+                                )}
+                                {draftModels.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {formatModelOptionLabel(m)}
+                                  </option>
+                                ))}
+                              </select>
+                              {draftEffortOpts.length > 0 && (
+                                <select
+                                  aria-label={l('路由思考强度', 'Router reasoning effort')}
+                                  className="desk-field h-8 text-[12px] py-0 px-2.5 w-[108px] shrink-0"
+                                  value={effectiveDraftEffort}
+                                  onChange={(e) =>
+                                    setRouterDraft((d) =>
+                                      d ? { ...d, reasoningEffort: e.target.value } : d
+                                    )
+                                  }
+                                >
+                                  {draftEffortOpts.map((o) => (
+                                    <option key={o.id} value={o.id}>
+                                      {getReasoningOptionLabel(o, l)}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              <button
+                                type="button"
+                                disabled={loadingRouterDraftModels}
+                                onClick={() =>
+                                  void loadModelsForRouterDraft(
+                                    routerDraft.providerEncoded,
+                                    routerDraft.modelId,
+                                    true
+                                  )
+                                }
+                                className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
+                                title={l('刷新模型列表', 'Refresh model list')}
+                                aria-label={l('刷新路由模型列表', 'Refresh router model list')}
+                              >
+                                {loadingRouterDraftModels ? (
+                                  <Loader2 size={12} className="animate-spin" />
+                                ) : (
+                                  <RefreshCw size={12} />
+                                )}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        {usesAcpDirect && (
+                          <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                            {l(
+                              '提示：当前路由将通过内置本地 MCP 桥接向外部 ACP 智能体注入允许的宿主工具（如 router.* 编排工具），并继续受作用域与审批策略管控。',
+                              'Note: This router exposes allowed host tools (such as router.* orchestration tools) to the external ACP agent via the built-in local MCP bridge, still governed by scope and approval policies.'
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })()}
+                  <input
+                    aria-label={l('路由工具白名单', 'Router tool allowlist')}
+                    className="desk-field h-8 text-[12px]"
+                    placeholder={l('工具白名单（逗号分隔，默认 router.*）', 'Tool allowlist (comma-separated, default router.*)')}
+                    value={routerDraft.toolAllow}
+                    onChange={(e) =>
+                      setRouterDraft((d) => (d ? { ...d, toolAllow: e.target.value } : d))
+                    }
+                  />
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11.5px]">
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={routerDraft.includeDesktopTools}
+                        onChange={(e) =>
+                          setRouterDraft((d) =>
+                            d ? { ...d, includeDesktopTools: e.target.checked } : d
+                          )
+                        }
+                      />
+                      <span>{l('内置桌面/挂件/记忆工具 (includeDesktopTools)', 'Built-in desktop/widget/memory tools (includeDesktopTools)')}</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={routerDraft.includePluginTools}
+                        onChange={(e) =>
+                          setRouterDraft((d) =>
+                            d ? { ...d, includePluginTools: e.target.checked } : d
+                          )
+                        }
+                      />
+                      <span>{l('插件工具 (includePluginTools)', 'Plugin tools (includePluginTools)')}</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={routerDraft.includeMcpTools}
+                        onChange={(e) =>
+                          setRouterDraft((d) =>
+                            d ? { ...d, includeMcpTools: e.target.checked } : d
+                          )
+                        }
+                      />
+                      <span>{l('外部 MCP 工具 (includeMcpTools)', 'External MCP tools (includeMcpTools)')}</span>
+                    </label>
+                  </div>
+                  <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                    {l(
+                      '提示：启用上述开关后，还需在上方工具白名单包含对应前缀（如 ',
+                      'Note: After enabling the toggles above, also include the matching prefixes in the tool allowlist (e.g. '
+                    )}
+                    <code>desktop.*, widget.*, memory.*, mcp.*</code>
+                    {l(' 或 ', ' or ')}
+                    <code>*</code>
+                    {l('），对应工具与内置指引技能才会解锁。', ') to unlock those tools and built-in guide skills.')}
+                  </div>
+                  <label className="flex items-center gap-2 text-[11.5px] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={routerDraft.allowCreateWorkspace}
+                      onChange={(e) =>
+                        setRouterDraft((d) =>
+                          d ? { ...d, allowCreateWorkspace: e.target.checked } : d
+                        )
+                      }
+                    />
+                    <span>{l('允许该路由新建工作区', 'Allow this router to create workspaces')}</span>
+                  </label>
+                  <div
+                    className="rounded-lg p-2.5 flex flex-col gap-1.5"
+                    style={{
+                      background: 'var(--desk-bg-control)',
+                      border: '1px solid var(--desk-separator)',
+                    }}
+                  >
+                    <label className="flex items-center gap-2 text-[11.5px] font-medium cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={routerDraft.memoryPolicy.enabled}
+                        onChange={(e) =>
+                          setRouterDraft((d) =>
+                            d
+                              ? {
+                                  ...d,
+                                  memoryPolicy: {
+                                    ...d.memoryPolicy,
+                                    enabled: e.target.checked,
+                                  },
+                                }
+                              : d
+                          )
+                        }
+                      />
+                      <span>{l('启用长期记忆策略（与右侧记忆抽屉共用，最多 20 行）', 'Enable long-term memory policy (shared with memory drawer, max 20 lines)')}</span>
+                    </label>
+                    {routerDraft.memoryPolicy.enabled && (
+                      <div className="pl-5 flex flex-col gap-1 text-[11px]">
+                        <label className="flex items-center gap-2 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={routerDraft.memoryPolicy.injectOnNewSession}
+                            onChange={(e) =>
+                              setRouterDraft((d) =>
+                                d
+                                  ? {
+                                      ...d,
+                                      memoryPolicy: {
+                                        ...d.memoryPolicy,
+                                        injectOnNewSession: e.target.checked,
+                                      },
+                                    }
+                                  : d
+                              )
+                            }
+                          />
+                          <span>{l('新建路由会话时自动注入并锁定记忆快照', 'Auto-inject and lock a memory snapshot for new router sessions')}</span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={routerDraft.memoryPolicy.distillOnReset}
+                            onChange={(e) =>
+                              setRouterDraft((d) =>
+                                d
+                                  ? {
+                                      ...d,
+                                      memoryPolicy: {
+                                        ...d.memoryPolicy,
+                                        distillOnReset: e.target.checked,
+                                      },
+                                    }
+                                  : d
+                              )
+                            }
+                          />
+                          <span>{l('使用 /new、/clear 或新建路由会话时后台提炼更新记忆', 'Distill and update memory in the background on /new, /clear, or new router session')}</span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                  <div
+                    className="rounded-lg p-2.5 flex flex-col gap-2"
+                    style={{
+                      background: 'var(--desk-bg-control)',
+                      border: '1px solid var(--desk-separator)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <label className="flex items-center gap-2 text-[11.5px] font-medium cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={routerDraft.skillPolicy.enabled}
+                          onChange={(e) =>
+                            setRouterDraft((d) =>
+                              d
+                                ? {
+                                    ...d,
+                                    skillPolicy: {
+                                      ...d.skillPolicy,
+                                      enabled: e.target.checked,
+                                    },
+                                  }
+                                : d
+                            )
+                          }
+                        />
+                        <span>{l('启用路由技能系统（按需加载工具使用指引与自定义技能）', 'Enable router skills system (load tool guides and custom skills on demand)')}</span>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={reloadingSkills}
+                        onClick={() => void handleReloadRouterSkills()}
+                        className="desk-btn desk-btn-sm desk-pressable shrink-0"
+                      >
+                        <RefreshCw size={11} className={reloadingSkills ? 'animate-spin' : undefined} />
+                        <span>{l('重新扫描', 'Rescan')}</span>
+                      </button>
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {l('自定义技能目录：', 'Custom skills directory: ')}
+                      <code>userdata/agent/skills/&lt;skill-id&gt;/SKILL.md</code>
+                    </div>
+                    {routerDraft.skillPolicy.enabled && (
+                      <input
+                        aria-label={l('技能白名单', 'Skill allowlist')}
+                        className="desk-field h-7 text-[11px] font-mono"
+                        placeholder={l(
+                          '技能白名单（逗号分隔的技能 ID，留空 = 允许全部）',
+                          'Skill allowlist (comma-separated skill IDs; blank = allow all)'
+                        )}
+                        value={
+                          skillAllowInput ?? (routerDraft.skillPolicy.allow ?? []).join(', ')
+                        }
+                        onChange={(e) => {
+                          const raw = e.target.value
+                          setSkillAllowInput(raw)
+                          const list = raw
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                          setRouterDraft((d) =>
+                            d
+                              ? {
+                                  ...d,
+                                  skillPolicy: {
+                                    ...d.skillPolicy,
+                                    allow: list.length > 0 ? list : undefined,
+                                  },
+                                }
+                              : d
+                          )
+                        }}
+                      />
+                    )}
+                    {routerDraft.skillPolicy.enabled && (
+                      <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                        {l(
+                          '勾选 = 允许该技能；标记「不在白名单」的技能需先加入上方白名单才可勾选。',
+                          'Checked = allowed. Skills marked "Not in allowlist" must be added to the allowlist above before they can be checked.'
+                        )}
+                      </div>
+                    )}
+                    {routerDraft.skillPolicy.enabled && loadingRouterSkills && (
+                      <div
+                        className="flex items-center gap-1.5 text-[10.5px]"
+                        style={{ color: 'var(--desk-text-secondary)' }}
+                      >
+                        <Loader2 size={11} className="animate-spin" />
+                        {l('正在按当前草稿预览可用技能...', 'Previewing skills for the current draft...')}
+                      </div>
+                    )}
+                    {routerDraft.skillPolicy.enabled && routerSkills.length > 0 && (
+                      <div className="flex flex-col gap-1 max-h-[200px] overflow-y-auto pr-0.5">
+                        {routerSkills.map((sk) => {
+                          const deniedSet = new Set(routerDraft.skillPolicy.deny ?? [])
+                          // 「不在白名单」的技能实际不可用：显示为未勾选且不可勾选，避免与真实策略不一致
+                          const notAllowed = sk.disabledReason === 'not-allowed'
+                          const checked = !notAllowed && !deniedSet.has(sk.id)
+                          const reasonLabel =
+                            sk.disabledReason === 'tools-unavailable'
+                              ? l('未放行对应工具', 'Required tools not allowed')
+                              : sk.disabledReason === 'router-mismatch'
+                                ? l('不适用此路由', 'Not applicable to this router')
+                                : sk.disabledReason === 'not-allowed'
+                                  ? l('不在白名单', 'Not in allowlist')
+                                  : sk.disabledReason === 'policy-disabled'
+                                    ? l('策略已关闭', 'Disabled by policy')
+                                    : null
+                          return (
+                            <label
+                              key={sk.id}
+                              className={`flex items-start gap-2 rounded-md px-2 py-1.5 select-none ${
+                                notAllowed ? 'cursor-not-allowed' : 'cursor-pointer'
+                              }`}
+                              style={{
+                                background: 'var(--desk-bg-raised)',
+                                border: '1px solid var(--desk-border)',
+                                opacity: sk.disabledReason === 'tools-unavailable' || notAllowed ? 0.72 : 1,
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                className="mt-0.5 shrink-0"
+                                checked={checked}
+                                disabled={notAllowed}
+                                aria-label={l(`允许技能 ${sk.name}`, `Allow skill ${sk.name}`)}
+                                onChange={(e) => {
+                                  const nextDenied = new Set(routerDraft.skillPolicy.deny ?? [])
+                                  if (e.target.checked) nextDenied.delete(sk.id)
+                                  else nextDenied.add(sk.id)
+                                  setRouterDraft((d) =>
+                                    d
+                                      ? {
+                                          ...d,
+                                          skillPolicy: {
+                                            ...d.skillPolicy,
+                                            deny: Array.from(nextDenied),
+                                          },
+                                        }
+                                      : d
+                                  )
+                                }}
+                              />
+                              <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-[11.5px] font-medium">{sk.name}</span>
+                                  <code
+                                    className="text-[10px]"
+                                    style={{ color: 'var(--desk-text-secondary)' }}
+                                  >
+                                    {sk.id}
+                                  </code>
+                                  <span className="desk-chip">
+                                    {sk.source === 'user' ? l('自定义', 'Custom') : l('内置', 'Built-in')}
+                                  </span>
+                                  {reasonLabel && (
+                                    <span className="desk-chip desk-chip-warning">{reasonLabel}</span>
+                                  )}
+                                </div>
+                                <div
+                                  className="text-[10.5px] leading-snug"
+                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                >
+                                  {sk.description}
+                                </div>
+                              </div>
+                            </label>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                  <textarea
+                    rows={3}
+                    aria-label={l('路由 System Prompt', 'Router System Prompt')}
+                    className="desk-field text-[12px]"
+                    placeholder={l('路由 System Prompt', 'Router System Prompt')}
+                    value={routerDraft.systemPrompt}
+                    onChange={(e) =>
+                      setRouterDraft((d) =>
+                        d ? { ...d, systemPrompt: e.target.value } : d
+                      )
+                    }
+                  />
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      className="desk-btn desk-btn-sm"
+                      disabled={savingRouter}
+                      onClick={cancelRouterDraft}
+                    >
+                      {t('common.cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      className="desk-btn desk-btn-sm desk-btn-primary disabled:opacity-50"
+                      disabled={savingRouter}
+                      onClick={() => void handleSaveRouterDraft()}
+                    >
+                      {savingRouter && <Loader2 size={12} className="animate-spin" />}
+                      {l('保存路由', 'Save Router')}
+                    </button>
+                  </div>
+                </div>
+              )
+            }
+
             return (
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
@@ -2542,9 +5437,6 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       )}
                     </div>
                   </div>
-                  {agentSavedMsg && (
-                    <span className="desk-chip desk-chip-success shrink-0">{agentSavedMsg}</span>
-                  )}
                 </div>
 
                 <div className="desk-card px-4 py-3 flex flex-col gap-2.5">
@@ -2572,8 +5464,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     <select
                       aria-label={l('Spotlight 搜索执行方式', 'Spotlight search target')}
                       value={boundRouterId}
+                      disabled={savingSearchBinding}
                       onChange={(e) => void handleChangeSearchRouter(e.target.value)}
-                      className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[220px] shrink-0"
+                      className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[220px] shrink-0 disabled:opacity-60"
                     >
                       <option value="">{l('不使用路由（直连模型）', 'No router (direct model)')}</option>
                       {routers.map((r) => (
@@ -2612,8 +5505,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <select
                           aria-label={l('搜索智能体提供商', 'Search agent provider')}
                           value={selectedProviderValue}
+                          disabled={savingSearchBinding}
                           onChange={(e) => void handleChangeSearchProvider(e.target.value)}
-                          className="desk-field h-8 text-[12px] py-0 px-2.5 w-[190px] shrink-0"
+                          className="desk-field h-8 text-[12px] py-0 px-2.5 w-[190px] shrink-0 disabled:opacity-60"
                         >
                           <option value="">{l('选择提供商...', 'Select provider...')}</option>
                           <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
@@ -2640,16 +5534,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             <select
                               aria-label={l('搜索智能体模型', 'Search agent model')}
                               value={currentModelValue}
-                              disabled={loadingSearchModels}
+                              disabled={loadingSearchModels || savingSearchBinding}
                               onChange={(e) => void handleChangeSearchModel(e.target.value)}
                               className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
                             >
-                              {loadingSearchModels && (
+                              {(loadingSearchModels || savingSearchBinding) && (
                                 <option value={currentModelValue}>
                                   {l('正在加载模型...', 'Loading models...')}
                                 </option>
                               )}
                               {!loadingSearchModels &&
+                                !savingSearchBinding &&
                                 availableModels.length === 0 &&
                                 !currentModelValue && (
                                   <option value="">{l('暂无可用模型', 'No models available')}</option>
@@ -2677,8 +5572,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   aria-label={l('搜索智能体思考强度', 'Search agent reasoning effort')}
                                   title={l('思考强度', 'Reasoning effort')}
                                   value={effectiveEffortValue}
+                                  disabled={savingSearchBinding}
                                   onChange={(e) => void handleChangeSearchReasoning(e.target.value)}
-                                  className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
+                                  className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0 disabled:opacity-60"
                                 >
                                   {effortOptions.map((o) => (
                                     <option key={o.id} value={o.id}>
@@ -2689,16 +5585,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               </>
                             )}
                             <button
+                              type="button"
                               onClick={() =>
                                 searchAgentBinding &&
                                 void loadModelsForSearchBinding(searchAgentBinding, true)
                               }
-                              disabled={loadingSearchModels}
+                              disabled={loadingSearchModels || savingSearchBinding}
                               className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
                               title={l('刷新模型列表', 'Refresh model list')}
                               aria-label={l('刷新模型列表', 'Refresh model list')}
                             >
-                              {loadingSearchModels ? (
+                              {loadingSearchModels || savingSearchBinding ? (
                                 <Loader2 size={12} className="animate-spin" />
                               ) : (
                                 <RefreshCw size={12} />
@@ -2716,18 +5613,25 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                           )}
                         </div>
                       )}
-                      {selectedProviderValue && !loadingSearchModels && searchAgentModels && (
-                        <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                          {l('模型来源：', 'Model source: ')}
-                          {searchAgentModels.source === 'endpoint'
-                            ? l('API 实时获取', 'Live from API')
-                            : searchAgentModels.source === 'acp'
-                              ? l('ACP 智能体上报', 'Reported by ACP agent')
-                              : l('内置目录 / 默认值', 'Built-in catalog / default')}
-                        </div>
-                      )}
+                      {selectedProviderValue &&
+                        !loadingSearchModels &&
+                        !savingSearchBinding &&
+                        searchAgentModels && (
+                          <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                            {l('模型来源：', 'Model source: ')}
+                            {searchAgentModels.source === 'endpoint'
+                              ? l('API 实时获取', 'Live from API')
+                              : searchAgentModels.source === 'acp'
+                                ? l('ACP 智能体上报', 'Reported by ACP agent')
+                                : l('内置目录 / 默认值', 'Built-in catalog / default')}
+                          </div>
+                        )}
                     </div>
                   )}
+                  <SettingsNoticeBar
+                    notice={searchAgentNotice.notice}
+                    onDismiss={searchAgentNotice.clear}
+                  />
                 </div>
 
                 <div className="flex items-center justify-between gap-2 pt-2">
@@ -2748,19 +5652,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         providers.find((p) => p.enabled !== false) ?? providers[0]
                       const encoded = defaultProvider ? `llm:${defaultProvider.id}` : ''
                       const defaultModel = defaultProvider?.model ?? ''
-                      setSubagentDraft({
-                        name: '',
-                        description: '',
-                        providerEncoded: encoded,
-                        modelId: defaultModel,
-                        reasoningEffort: 'default',
-                        enabled: true,
-                      })
-                      if (encoded) {
-                        void loadModelsForSubagentDraft(encoded, defaultModel, false)
-                      } else {
-                        setSubagentDraftModels(null)
-                      }
+                      openSubagentDraft(
+                        {
+                          name: '',
+                          description: '',
+                          providerEncoded: encoded,
+                          modelId: defaultModel,
+                          reasoningEffort: 'default',
+                          enabled: true,
+                        },
+                        false
+                      )
                     }}
                   >
                     <Plus size={12} /> {l('新建子智能体', 'New Subagent')}
@@ -2790,345 +5692,114 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         sub.reasoningEffort && sub.reasoningEffort !== 'default'
                           ? sub.reasoningEffort
                           : l('默认', 'Default')
+                      const isEditing = subagentDraft?.id === sub.id
                       return (
                         <div
                           key={sub.id}
-                          className="desk-card px-3.5 py-2.5 flex items-start justify-between gap-3"
+                          className="desk-card px-3.5 py-2.5 flex flex-col gap-2.5"
                           style={{
-                            borderColor:
-                              subagentDraft?.id === sub.id ? 'var(--desk-border-active)' : undefined,
+                            borderColor: isEditing ? 'var(--desk-border-active)' : undefined,
                           }}
                         >
-                          <div className="min-w-0 flex-1 flex flex-col gap-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-semibold text-[12.5px] truncate">{sub.name}</span>
-                              <span className="desk-chip">
-                                {sub.providerKind === 'acp' ? 'ACP' : 'LLM'} · {provLabel}
-                              </span>
-                              {sub.modelId && (
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1 flex flex-col gap-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-semibold text-[12.5px] truncate">{sub.name}</span>
                                 <span className="desk-chip">
-                                  {formatAcpModelDisplay(sub.modelId)}
+                                  {sub.providerKind === 'acp' ? 'ACP' : 'LLM'} · {provLabel}
                                 </span>
-                              )}
-                              {sub.reasoningEffort && sub.reasoningEffort !== 'default' && (
-                                <span className="desk-chip">
-                                  {l('思考', 'Reasoning')}: {effortLabel}
-                                </span>
+                                {sub.modelId && (
+                                  <span className="desk-chip">
+                                    {formatAcpModelDisplay(sub.modelId)}
+                                  </span>
+                                )}
+                                {sub.reasoningEffort && sub.reasoningEffort !== 'default' && (
+                                  <span className="desk-chip">
+                                    {l('思考', 'Reasoning')}: {effortLabel}
+                                  </span>
+                                )}
+                              </div>
+                              {sub.description && (
+                                <div
+                                  className="text-[11px] leading-snug"
+                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                >
+                                  {sub.description}
+                                </div>
                               )}
                             </div>
-                            {sub.description && (
-                              <div
-                                className="text-[11px] leading-snug"
-                                style={{ color: 'var(--desk-text-secondary)' }}
+                            <div className="flex items-center gap-2 shrink-0">
+                              <PillSwitch
+                                checked={sub.enabled !== false}
+                                ariaLabel={l(`启用子智能体 ${sub.name}`, `Enable subagent ${sub.name}`)}
+                                disabled={togglingSubagentId === sub.id}
+                                onChange={(next) => void handleToggleSubagent(sub.id, next)}
+                              />
+                              <button
+                                type="button"
+                                className="desk-btn desk-btn-sm desk-pressable"
+                                aria-expanded={isEditing}
+                                onClick={() => {
+                                  if (isEditing) {
+                                    // 已展开：再点一次收起（等价于表单里的「取消」）
+                                    cancelSubagentDraft()
+                                    return
+                                  }
+                                  const encoded = `${sub.providerKind}:${sub.providerId}`
+                                  openSubagentDraft(
+                                    {
+                                      id: sub.id,
+                                      name: sub.name,
+                                      description: sub.description,
+                                      providerEncoded: encoded,
+                                      modelId: sub.modelId,
+                                      reasoningEffort: sub.reasoningEffort ?? 'default',
+                                      enabled: sub.enabled !== false,
+                                    },
+                                    Boolean(sub.modelId)
+                                  )
+                                }}
                               >
-                                {sub.description}
-                              </div>
-                            )}
+                                {isEditing ? l('收起', 'Collapse') : t('common.edit')}
+                              </button>
+                              <button
+                                type="button"
+                                className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
+                                aria-label={l(`删除子智能体 ${sub.name}`, `Delete subagent ${sub.name}`)}
+                                disabled={deletingSubagentId === sub.id}
+                                onClick={() => handleDeleteSubagent(sub)}
+                              >
+                                {deletingSubagentId === sub.id ? (
+                                  <Loader2 size={12} className="animate-spin" />
+                                ) : (
+                                  <Trash2 size={12} />
+                                )}
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <PillSwitch
-                              checked={sub.enabled !== false}
-                              ariaLabel={l(`启用子智能体 ${sub.name}`, `Enable subagent ${sub.name}`)}
-                              onChange={(next) => void handleToggleSubagent(sub.id, next)}
-                            />
-                            <button
-                              type="button"
-                              className="desk-btn desk-btn-sm desk-pressable"
-                              onClick={() => {
-                                const encoded = `${sub.providerKind}:${sub.providerId}`
-                                setSubagentDraft({
-                                  id: sub.id,
-                                  name: sub.name,
-                                  description: sub.description,
-                                  providerEncoded: encoded,
-                                  modelId: sub.modelId,
-                                  reasoningEffort: sub.reasoningEffort ?? 'default',
-                                  enabled: sub.enabled !== false,
-                                })
-                                void loadModelsForSubagentDraft(
-                                  encoded,
-                                  sub.modelId,
-                                  false,
-                                  Boolean(sub.modelId)
-                                )
-                              }}
-                            >
-                              {t('common.edit')}
-                            </button>
-                            <button
-                              type="button"
-                              className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
-                              aria-label={l(`删除子智能体 ${sub.name}`, `Delete subagent ${sub.name}`)}
-                              onClick={() => void handleDeleteSubagent(sub.id)}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
+                          {isEditing && (
+                            <>
+                              <SettingsNoticeBar
+                                notice={subagentNotice.notice}
+                                onDismiss={subagentNotice.clear}
+                              />
+                              {renderSubagentForm(true)}
+                            </>
+                          )}
                         </div>
                       )
                     })}
                   </div>
                 )}
 
-                {subagentDraft && (() => {
-                  const subModels = subagentDraftModels?.models ?? []
-                  const hasSubModel = subModels.some((m) => m.id === subagentDraft.modelId)
-                  const resolvedSubReasoning = resolveReasoningForModel(
-                    subagentDraftModels,
-                    subagentDraft.modelId
-                  )
-                  const subEffortOpts = buildSettingsReasoningOptions(
-                    resolvedSubReasoning.options,
-                    resolvedSubReasoning.current,
-                    l
-                  )
-                  const effectiveSubEffort = resolveEffectiveSettingsEffort(
-                    subEffortOpts,
-                    subagentDraft.reasoningEffort
-                  )
-                  const canSaveSubagent = Boolean(
-                    subagentDraft.name.trim() && subagentDraft.providerEncoded.includes(':')
-                  )
-                  return (
-                    <div className="desk-card p-3.5 flex flex-col gap-2.5">
-                      <div className="font-semibold text-[12px]">
-                        {subagentDraft.id
-                          ? l('编辑子智能体', 'Edit Subagent')
-                          : l('新建子智能体', 'New Subagent')}
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <input
-                          aria-label={l('子智能体名称', 'Subagent name')}
-                          className="desk-field h-8 text-[12px]"
-                          placeholder={l('名称（如：代码诊断代理）', 'Name (e.g., Code Diagnostics)')}
-                          value={subagentDraft.name}
-                          onChange={(e) =>
-                            setSubagentDraft((d) => (d ? { ...d, name: e.target.value } : d))
-                          }
-                        />
-                        <select
-                          aria-label={l('子智能体提供商', 'Subagent provider')}
-                          className="desk-field h-8 text-[12px] py-0 px-2.5"
-                          value={subagentDraft.providerEncoded}
-                          onChange={(e) => {
-                            const encoded = e.target.value
-                            if (!encoded) {
-                              setSubagentDraft((d) =>
-                                d
-                                  ? {
-                                      ...d,
-                                      providerEncoded: '',
-                                      modelId: '',
-                                      reasoningEffort: 'default',
-                                    }
-                                  : d
-                              )
-                              setSubagentDraftModels(null)
-                              return
-                            }
-                            const sep = encoded.indexOf(':')
-                            const kind = encoded.slice(0, sep) as 'llm' | 'acp'
-                            const pid = encoded.slice(sep + 1)
-                            const fallbackModel =
-                              kind === 'llm'
-                                ? providers.find((p) => p.id === pid)?.model ?? ''
-                                : 'default'
-                            setSubagentDraft((d) =>
-                              d
-                                ? {
-                                    ...d,
-                                    providerEncoded: encoded,
-                                    modelId: fallbackModel,
-                                    reasoningEffort: 'default',
-                                  }
-                                : d
-                            )
-                            void loadModelsForSubagentDraft(encoded, fallbackModel, false).then(
-                              (res) => {
-                                if (!res || res.models.length === 0) return
-                                const resolved = res.models.some((m) => m.id === fallbackModel)
-                                  ? fallbackModel
-                                  : res.currentModel &&
-                                      res.models.some((m) => m.id === res.currentModel)
-                                    ? res.currentModel
-                                    : res.models[0].id
-                                setSubagentDraft((d) =>
-                                  d && d.providerEncoded === encoded
-                                    ? { ...d, modelId: resolved }
-                                    : d
-                                )
-                              }
-                            )
-                          }}
-                        >
-                          <option value="">{l('选择提供商...', 'Select provider...')}</option>
-                          <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
-                            {providers.map((p) => (
-                              <option key={`sub-llm-${p.id}`} value={`llm:${p.id}`}>
-                                {p.label}
-                              </option>
-                            ))}
-                          </optgroup>
-                          {acpEntries.length > 0 && (
-                            <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
-                              {acpEntries.map(([id, cfg]) => (
-                                <option key={`sub-acp-${id}`} value={`acp:${id}`}>
-                                  {cfg.label || `${id} (ACP)`}
-                                  {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
-                                </option>
-                              ))}
-                            </optgroup>
-                          )}
-                        </select>
-                      </div>
+                {(!subagentDraft || subagentDraft.id === undefined) && (
+                  <SettingsNoticeBar
+                    notice={subagentNotice.notice}
+                    onDismiss={subagentNotice.clear}
+                  />
+                )}
 
-                      {subagentDraft.providerEncoded && (
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <select
-                            aria-label={l('子智能体模型', 'Subagent model')}
-                            className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[160px] disabled:opacity-60"
-                            disabled={loadingSubagentDraftModels}
-                            value={subagentDraft.modelId}
-                            onChange={(e) => {
-                              const nextModel = e.target.value
-                              setSubagentDraft((d) => (d ? { ...d, modelId: nextModel } : d))
-                              void loadModelsForSubagentDraft(
-                                subagentDraft.providerEncoded,
-                                nextModel,
-                                false,
-                                true
-                              ).then((res) => {
-                                if (!res) return
-                                const nextOpts = resolveReasoningForModel(res, nextModel).options
-                                setSubagentDraft((d) =>
-                                  d &&
-                                  d.modelId === nextModel &&
-                                  d.reasoningEffort !== 'default' &&
-                                  !nextOpts.some((o) => o.id === d.reasoningEffort)
-                                    ? { ...d, reasoningEffort: 'default' }
-                                    : d
-                                )
-                              })
-                            }}
-                          >
-                            {loadingSubagentDraftModels && (
-                              <option value={subagentDraft.modelId}>
-                                {l('正在加载模型...', 'Loading models...')}
-                              </option>
-                            )}
-                            {!loadingSubagentDraftModels &&
-                              subModels.length === 0 &&
-                              !subagentDraft.modelId && (
-                                <option value="">{l('暂无可用模型', 'No models available')}</option>
-                              )}
-                            {!hasSubModel && subagentDraft.modelId && (
-                              <option value={subagentDraft.modelId}>
-                                {formatAcpModelDisplay(subagentDraft.modelId)}
-                              </option>
-                            )}
-                            {subModels.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {formatModelOptionLabel(m)}
-                              </option>
-                            ))}
-                          </select>
-                          {subEffortOpts.length > 0 && (
-                            <>
-                              <span
-                                className="text-[11px] shrink-0 pl-1"
-                                style={{ color: 'var(--desk-text-secondary)' }}
-                              >
-                                {l('思考强度', 'Reasoning')}
-                              </span>
-                              <select
-                                aria-label={l('子智能体思考强度', 'Subagent reasoning effort')}
-                                className="desk-field h-8 text-[12px] py-0 px-2.5 w-[112px] shrink-0"
-                                value={effectiveSubEffort}
-                                onChange={(e) =>
-                                  setSubagentDraft((d) =>
-                                    d ? { ...d, reasoningEffort: e.target.value } : d
-                                  )
-                                }
-                              >
-                                {subEffortOpts.map((o) => (
-                                  <option key={o.id} value={o.id}>
-                                    {getReasoningOptionLabel(o, l)}
-                                  </option>
-                                ))}
-                              </select>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            disabled={loadingSubagentDraftModels}
-                            onClick={() =>
-                              void loadModelsForSubagentDraft(
-                                subagentDraft.providerEncoded,
-                                subagentDraft.modelId,
-                                true
-                              )
-                            }
-                            className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
-                            title={l('刷新模型列表', 'Refresh model list')}
-                            aria-label={l('刷新子智能体模型列表', 'Refresh subagent model list')}
-                          >
-                            {loadingSubagentDraftModels ? (
-                              <Loader2 size={12} className="animate-spin" />
-                            ) : (
-                              <RefreshCw size={12} />
-                            )}
-                          </button>
-                        </div>
-                      )}
-
-                      <textarea
-                        aria-label={l('子智能体用途描述', 'Subagent purpose description')}
-                        className="desk-field text-[12px] py-1.5 min-h-[60px] resize-y"
-                        placeholder={l(
-                          '用途描述（告诉路由 Agent 何时选择该子智能体，例如：负责仓库代码修改、Git 与 CI 失败排查）',
-                          'Purpose description (guides Router Agents on when to pick this subagent, e.g., code editing, Git, and CI diagnostics)'
-                        )}
-                        value={subagentDraft.description}
-                        onChange={(e) =>
-                          setSubagentDraft((d) => (d ? { ...d, description: e.target.value } : d))
-                        }
-                      />
-
-                      <div className="flex items-center justify-between gap-2 pt-0.5">
-                        <label className="flex items-center gap-2 text-[11.5px] cursor-pointer select-none">
-                          <PillSwitch
-                            checked={subagentDraft.enabled}
-                            ariaLabel={l('启用该子智能体', 'Enable this subagent')}
-                            onChange={(next) =>
-                              setSubagentDraft((d) => (d ? { ...d, enabled: next } : d))
-                            }
-                          />
-                          <span>{l('启用', 'Enabled')}</span>
-                        </label>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            className="desk-btn desk-btn-sm desk-pressable"
-                            onClick={() => {
-                              setSubagentDraft(null)
-                              setSubagentDraftModels(null)
-                            }}
-                          >
-                            {t('common.cancel')}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!canSaveSubagent}
-                            className="desk-btn desk-btn-sm desk-btn-primary desk-pressable disabled:opacity-50"
-                            onClick={() => void handleSaveSubagentDraft()}
-                          >
-                            {t('common.save')}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })()}
+                {subagentDraft && subagentDraft.id === undefined && renderSubagentForm(false)}
 
                 <div className="flex items-center justify-between gap-2 pt-2">
                   <div>
@@ -3145,36 +5816,42 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       type="button"
                       onClick={() => setShowDispatchHistory((v) => !v)}
                       className="desk-btn desk-btn-sm desk-pressable"
+                      aria-expanded={showDispatchHistory}
                     >
                       {showDispatchHistory
                         ? l('隐藏历史', 'Hide History')
-                        : l(`调度历史 (${routerDispatches.length})`, `History (${routerDispatches.length})`)}
+                        : l(
+                            `全局调度历史 (${routerDispatches.length})`,
+                            `Global History (${routerDispatches.length})`
+                          )}
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setRouterDraft({
-                          name: '',
-                          description: '',
-                          enabled: true,
-                          priority: 50,
-                          providerEncoded: '',
-                          modelId: '',
-                          reasoningEffort: 'default',
-                          scopeMode: 'explicit',
-                          scopeTargets: '',
-                          allowCreateWorkspace: false,
-                          sessionStrategy: 'persistent',
-                          toolAllow: 'router.*',
-                          includeDesktopTools: false,
-                          includePluginTools: false,
-                          includeMcpTools: false,
-                          memoryPolicy: { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
-                          skillPolicy: { ...DEFAULT_ROUTER_SKILL_POLICY },
-                          systemPrompt: '',
-                        })
-                        setRouterDraftModels(null)
-                      }}
+                      onClick={() =>
+                        openRouterDraft(
+                          {
+                            name: '',
+                            description: '',
+                            enabled: true,
+                            priority: ROUTER_PRIORITY_FALLBACK,
+                            providerEncoded: '',
+                            modelId: '',
+                            reasoningEffort: 'default',
+                            scopeMode: 'explicit',
+                            scopeTargets: '',
+                            allowCreateWorkspace: false,
+                            sessionStrategy: 'persistent',
+                            toolAllow: 'router.*',
+                            includeDesktopTools: false,
+                            includePluginTools: false,
+                            includeMcpTools: false,
+                            memoryPolicy: { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
+                            skillPolicy: { ...DEFAULT_ROUTER_SKILL_POLICY },
+                            systemPrompt: '',
+                          },
+                          false
+                        )
+                      }
                       className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
                     >
                       <Plus size={12} /> {l('新建路由', 'New Router')}
@@ -3182,735 +5859,202 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   </div>
                 </div>
 
-                {routerMsg && (
-                  <div className="text-[11px] px-2" style={{ color: 'var(--desk-accent)' }}>
-                    {routerMsg}
-                  </div>
-                )}
-
                 <div className="flex flex-col gap-2">
+                  {routers.length === 0 && (
+                    <div
+                      className="desk-card px-4 py-3 text-[11.5px]"
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                    >
+                      {l(
+                        '暂无路由 Agent。点击「新建路由」添加一个，或重启宿主以恢复默认搜索路由。',
+                        'No Router Agents yet. Use "New Router" to add one, or restart the host to restore the default search router.'
+                      )}
+                    </div>
+                  )}
                   {routers.map((r) => {
                     const st = routerStatus?.routers.find((x) => x.id === r.id)
                     const isSelected = r.id === selectedRouterId
+                    const isEditing = routerDraft?.id === r.id
                     return (
                       <div
                         key={r.id}
-                        onClick={() => setSelectedRouterId(r.id)}
-                        className="desk-card px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer"
+                        className="desk-card px-3.5 py-2.5 flex flex-col gap-2.5"
                         style={{
-                          borderColor: isSelected ? 'var(--desk-border-active)' : undefined,
+                          borderColor:
+                            isSelected || isEditing ? 'var(--desk-border-active)' : undefined,
                         }}
                       >
-                        <div className="min-w-0 flex items-center gap-2 flex-wrap">
-                          <span className="font-semibold text-[12.5px] truncate">{r.name}</span>
-                          <span className="desk-chip">{r.scope.mode}</span>
-                          <span className="desk-chip">P{r.priority}</span>
-                          <span className="desk-chip">
-                            {(() => {
-                              const enc = encodeRouterRuntime(r.runtime)
-                              if (!enc) {
-                                if (r.id === DEFAULT_SEARCH_ROUTER_ID && searchAgentBinding?.providerId) {
-                                  const label =
-                                    searchAgentBinding.providerKind === 'acp'
-                                      ? agentConfig?.externalRuntimes?.[searchAgentBinding.providerId]?.label ||
-                                        searchAgentBinding.providerId
-                                      : providers.find((p) => p.id === searchAgentBinding.providerId)?.label ||
-                                        searchAgentBinding.providerId
-                                  return l(
-                                    `跟随搜索智能体 · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`,
-                                    `Follow Search Agent · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`
-                                  )
-                                }
-                                return l('跟随全局默认模型', 'Follow global default model')
-                              }
-                              const sep = enc.indexOf(':')
-                              const kind = enc.slice(0, sep)
-                              const pid = enc.slice(sep + 1)
-                              const label =
-                                kind === 'acp'
-                                  ? agentConfig?.externalRuntimes?.[pid]?.label || pid
-                                  : providers.find((p) => p.id === pid)?.label || pid
-                              return `${kind === 'acp' ? 'ACP' : 'LLM'} · ${label}${r.runtime.modelId ? ` / ${formatAcpModelDisplay(r.runtime.modelId)}` : ''}`
-                            })()}
-                          </span>
-                          {st && (st.activeRuns > 0 || st.queuedCount > 0) && (
-                            <span className="desk-chip">
-                              {l(
-                                `运行 ${st.activeRuns} / 排队 ${st.queuedCount}`,
-                                `Running ${st.activeRuns} / Queued ${st.queuedCount}`
-                              )}
-                            </span>
-                          )}
-                        </div>
+                        {/* 展开编辑时整张卡片不再充当按钮（表单控件不能嵌在 role="button" 里） */}
                         <div
-                          className="flex items-center gap-2 shrink-0"
-                          onClick={(e) => e.stopPropagation()}
+                          role={isEditing ? undefined : 'button'}
+                          tabIndex={isEditing ? undefined : 0}
+                          aria-pressed={isEditing ? undefined : isSelected}
+                          aria-label={l(`选择路由 ${r.name}`, `Select router ${r.name}`)}
+                          onClick={isEditing ? undefined : () => setSelectedRouterId(r.id)}
+                          onKeyDown={
+                            isEditing
+                              ? undefined
+                              : (e) => {
+                                  // 只在卡片本身获得焦点时响应，避免抢走行内按钮的 Enter / 空格
+                                  if (e.target !== e.currentTarget) return
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault()
+                                    setSelectedRouterId(r.id)
+                                  }
+                                }
+                          }
+                          className={`flex items-center justify-between gap-3 ${
+                            isEditing ? '' : 'cursor-pointer'
+                          }`}
                         >
-                          <PillSwitch
-                            checked={r.enabled}
-                            ariaLabel={l(`启用路由 ${r.name}`, `Enable router ${r.name}`)}
-                            onChange={(next) => {
-                              void rpc
-                                .invoke('router.update', r.id, { enabled: next })
-                                .then(() => refreshRouters())
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="desk-btn desk-btn-sm desk-pressable"
-                            onClick={() => {
-                              const encoded = encodeRouterRuntime(r.runtime)
-                              setSelectedRouterId(r.id)
-                              setRouterDraft({
-                                id: r.id,
-                                name: r.name,
-                                description: r.description ?? '',
-                                enabled: r.enabled,
-                                priority: r.priority,
-                                providerEncoded: encoded,
-                                modelId: r.runtime?.modelId ?? '',
-                                reasoningEffort: r.runtime?.reasoningEffort ?? 'default',
-                                scopeMode: r.scope.mode,
-                                scopeTargets: (
-                                  r.scope.workspaceIds ??
-                                  r.scope.tags ??
-                                  r.scope.pathPatterns ??
-                                  []
-                                ).join(', '),
-                                allowCreateWorkspace: Boolean(r.scope.allowCreateWorkspace),
-                                sessionStrategy: r.sessionStrategy,
-                                toolAllow: (r.toolPolicy?.allow ?? ['router.*']).join(', '),
-                                includeDesktopTools: Boolean(r.toolPolicy?.includeDesktopTools),
-                                includePluginTools: Boolean(r.toolPolicy?.includePluginTools),
-                                includeMcpTools: Boolean(r.toolPolicy?.includeMcpTools),
-                                memoryPolicy: r.memoryPolicy
-                                  ? { ...r.memoryPolicy }
-                                  : r.id === DEFAULT_SEARCH_ROUTER_ID
-                                    ? { ...DEFAULT_SEARCH_ROUTER_MEMORY_POLICY }
-                                    : { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
-                                skillPolicy: r.skillPolicy
-                                  ? {
-                                      ...DEFAULT_ROUTER_SKILL_POLICY,
-                                      ...r.skillPolicy,
-                                      ...(r.skillPolicy.allow ? { allow: [...r.skillPolicy.allow] } : {}),
-                                      ...(r.skillPolicy.deny ? { deny: [...r.skillPolicy.deny] } : {}),
-                                    }
-                                  : { ...DEFAULT_ROUTER_SKILL_POLICY },
-                                systemPrompt: r.systemPrompt,
-                              })
-                              if (encoded) {
-                                void loadModelsForRouterDraft(
-                                  encoded,
-                                  r.runtime?.modelId,
-                                  false,
-                                  Boolean(r.runtime?.modelId)
-                                )
-                              } else {
-                                setRouterDraftModels(null)
-                              }
-                            }}
+                          <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-[12.5px] truncate">{r.name}</span>
+                            {r.id === DEFAULT_SEARCH_ROUTER_ID && (
+                              <span className="desk-chip desk-chip-accent">
+                                {l('默认', 'Default')}
+                              </span>
+                            )}
+                            <span className="desk-chip">{r.scope.mode}</span>
+                            <span className="desk-chip">P{r.priority}</span>
+                            <span className="desk-chip">
+                              {(() => {
+                                const enc = encodeRouterRuntime(r.runtime)
+                                if (!enc) {
+                                  if (r.id === DEFAULT_SEARCH_ROUTER_ID && searchAgentBinding?.providerId) {
+                                    const label =
+                                      searchAgentBinding.providerKind === 'acp'
+                                        ? agentConfig?.externalRuntimes?.[searchAgentBinding.providerId]?.label ||
+                                          searchAgentBinding.providerId
+                                        : providers.find((p) => p.id === searchAgentBinding.providerId)?.label ||
+                                          searchAgentBinding.providerId
+                                    return l(
+                                      `跟随搜索智能体 · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`,
+                                      `Follow Search Agent · ${label}${searchAgentBinding.modelId ? ` / ${formatAcpModelDisplay(searchAgentBinding.modelId)}` : ''}`
+                                    )
+                                  }
+                                  return l('跟随全局默认模型', 'Follow global default model')
+                                }
+                                const sep = enc.indexOf(':')
+                                const kind = enc.slice(0, sep)
+                                const pid = enc.slice(sep + 1)
+                                const label =
+                                  kind === 'acp'
+                                    ? agentConfig?.externalRuntimes?.[pid]?.label || pid
+                                    : providers.find((p) => p.id === pid)?.label || pid
+                                return `${kind === 'acp' ? 'ACP' : 'LLM'} · ${label}${r.runtime.modelId ? ` / ${formatAcpModelDisplay(r.runtime.modelId)}` : ''}`
+                              })()}
+                            </span>
+                            {st && (st.activeRuns > 0 || st.queuedCount > 0) && (
+                              <span className="desk-chip">
+                                {l(
+                                  `运行 ${st.activeRuns} / 排队 ${st.queuedCount}`,
+                                  `Running ${st.activeRuns} / Queued ${st.queuedCount}`
+                                )}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className="flex items-center gap-2 shrink-0"
+                            onClick={(e) => e.stopPropagation()}
                           >
-                            {t('common.edit')}
-                          </button>
-                          {r.id !== DEFAULT_SEARCH_ROUTER_ID && (
+                            <PillSwitch
+                              checked={r.enabled}
+                              ariaLabel={l(`启用路由 ${r.name}`, `Enable router ${r.name}`)}
+                              disabled={togglingRouterId === r.id}
+                              onChange={(next) => void handleToggleRouterEnabled(r, next)}
+                            />
                             <button
                               type="button"
-                              className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
-                              aria-label={l(`删除路由 ${r.name}`, `Delete router ${r.name}`)}
+                              className="desk-btn desk-btn-sm desk-pressable"
+                              aria-expanded={isEditing}
                               onClick={() => {
-                                void rpc
-                                  .invoke('router.delete', r.id)
-                                  .then(() => refreshRouters())
+                                if (isEditing) {
+                                  // 已展开：再点一次收起（等价于表单里的「取消」）
+                                  cancelRouterDraft()
+                                  return
+                                }
+                                const encoded = encodeRouterRuntime(r.runtime)
+                                setSelectedRouterId(r.id)
+                                openRouterDraft(
+                                  {
+                                    id: r.id,
+                                    name: r.name,
+                                    description: r.description ?? '',
+                                    enabled: r.enabled,
+                                    priority: r.priority,
+                                    providerEncoded: encoded,
+                                    modelId: r.runtime?.modelId ?? '',
+                                    reasoningEffort: r.runtime?.reasoningEffort ?? 'default',
+                                    scopeMode: r.scope.mode,
+                                    scopeTargets: (
+                                      r.scope.workspaceIds ??
+                                      r.scope.tags ??
+                                      r.scope.pathPatterns ??
+                                      []
+                                    ).join(', '),
+                                    allowCreateWorkspace: Boolean(r.scope.allowCreateWorkspace),
+                                    sessionStrategy: r.sessionStrategy,
+                                    toolAllow: (r.toolPolicy?.allow ?? ['router.*']).join(', '),
+                                    includeDesktopTools: Boolean(r.toolPolicy?.includeDesktopTools),
+                                    includePluginTools: Boolean(r.toolPolicy?.includePluginTools),
+                                    includeMcpTools: Boolean(r.toolPolicy?.includeMcpTools),
+                                    memoryPolicy: r.memoryPolicy
+                                      ? { ...r.memoryPolicy }
+                                      : r.id === DEFAULT_SEARCH_ROUTER_ID
+                                        ? { ...DEFAULT_SEARCH_ROUTER_MEMORY_POLICY }
+                                        : { ...DEFAULT_CUSTOM_ROUTER_MEMORY_POLICY },
+                                    skillPolicy: r.skillPolicy
+                                      ? {
+                                          ...DEFAULT_ROUTER_SKILL_POLICY,
+                                          ...r.skillPolicy,
+                                          ...(r.skillPolicy.allow ? { allow: [...r.skillPolicy.allow] } : {}),
+                                          ...(r.skillPolicy.deny ? { deny: [...r.skillPolicy.deny] } : {}),
+                                        }
+                                      : { ...DEFAULT_ROUTER_SKILL_POLICY },
+                                    systemPrompt: r.systemPrompt,
+                                  },
+                                  Boolean(r.runtime?.modelId)
+                                )
                               }}
                             >
-                              <Trash2 size={12} />
+                              {isEditing ? l('收起', 'Collapse') : t('common.edit')}
                             </button>
-                          )}
+                            {r.id !== DEFAULT_SEARCH_ROUTER_ID && (
+                              <button
+                                type="button"
+                                className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon desk-pressable"
+                                aria-label={l(`删除路由 ${r.name}`, `Delete router ${r.name}`)}
+                                disabled={deletingRouterId === r.id}
+                                onClick={() => handleDeleteRouter(r)}
+                              >
+                                {deletingRouterId === r.id ? (
+                                  <Loader2 size={12} className="animate-spin" />
+                                ) : (
+                                  <Trash2 size={12} />
+                                )}
+                              </button>
+                            )}
+                          </div>
                         </div>
+                        {isEditing && (
+                          <>
+                            <SettingsNoticeBar
+                              notice={routerNotice.notice}
+                              onDismiss={routerNotice.clear}
+                            />
+                            {renderRouterForm(true)}
+                          </>
+                        )}
                       </div>
                     )
                   })}
                 </div>
 
-                {routerDraft && (
-                  <div className="desk-card p-3.5 flex flex-col gap-2.5">
-                    <div className="font-semibold text-[12px]">
-                      {routerDraft.id ? l('编辑路由 Agent', 'Edit Router Agent') : l('新建路由 Agent', 'New Router Agent')}
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        className="desk-field h-8 text-[12px]"
-                        placeholder={l('路由名称', 'Router name')}
-                        value={routerDraft.name}
-                        onChange={(e) =>
-                          setRouterDraft((d) => (d ? { ...d, name: e.target.value } : d))
-                        }
-                      />
-                      <input
-                        className="desk-field h-8 text-[12px]"
-                        type="number"
-                        placeholder={l('优先级', 'Priority')}
-                        value={routerDraft.priority}
-                        onChange={(e) =>
-                          setRouterDraft((d) =>
-                            d ? { ...d, priority: Number(e.target.value) || 0 } : d
-                          )
-                        }
-                      />
-                      <select
-                        className="desk-field h-8 text-[12px]"
-                        value={routerDraft.scopeMode}
-                        onChange={(e) =>
-                          setRouterDraft((d) =>
-                            d
-                              ? {
-                                  ...d,
-                                  scopeMode: e.target.value as RouterWorkspaceScopeMode,
-                                }
-                              : d
-                          )
-                        }
-                      >
-                        <option value="all">{l('全部工作区 (all)', 'All workspaces (all)')}</option>
-                        <option value="explicit">{l('指定 ID (explicit)', 'Explicit IDs (explicit)')}</option>
-                        <option value="tags">{l('按标签 (tags)', 'By tags (tags)')}</option>
-                        <option value="path-glob">{l('按路径 (path-glob)', 'By path glob (path-glob)')}</option>
-                        <option value="owned">{l('仅自有 (owned)', 'Owned only (owned)')}</option>
-                      </select>
-                      <select
-                        className="desk-field h-8 text-[12px]"
-                        value={routerDraft.sessionStrategy}
-                        onChange={(e) =>
-                          setRouterDraft((d) =>
-                            d
-                              ? {
-                                  ...d,
-                                  sessionStrategy: e.target.value as
-                                    | 'persistent'
-                                    | 'per-trigger'
-                                    | 'per-correlation',
-                                }
-                              : d
-                          )
-                        }
-                      >
-                        <option value="persistent">{l('持久化会话 (persistent)', 'Persistent session (persistent)')}</option>
-                        <option value="per-trigger">{l('按触发新建 (per-trigger)', 'New per trigger (per-trigger)')}</option>
-                        <option value="per-correlation">{l('按关联复用 (per-correlation)', 'Reuse by correlation (per-correlation)')}</option>
-                      </select>
-                    </div>
-                    {routerDraft.scopeMode !== 'all' && routerDraft.scopeMode !== 'owned' && (
-                      <input
-                        className="desk-field h-8 text-[12px]"
-                        placeholder={l(
-                          '范围目标（逗号分隔 workspaceIds / tags / pathPatterns）',
-                          'Scope targets (comma-separated workspaceIds / tags / pathPatterns)'
-                        )}
-                        value={routerDraft.scopeTargets}
-                        onChange={(e) =>
-                          setRouterDraft((d) =>
-                            d ? { ...d, scopeTargets: e.target.value } : d
-                          )
-                        }
-                      />
-                    )}
-
-                    {(() => {
-                      const draftModels = routerDraftModels?.models ?? []
-                      const hasDraftModel = draftModels.some(
-                        (m) => m.id === routerDraft.modelId
-                      )
-                      const resolvedDraftReasoning = resolveReasoningForModel(
-                        routerDraftModels,
-                        routerDraft.modelId
-                      )
-                      const draftEffortOpts = buildSettingsReasoningOptions(
-                        resolvedDraftReasoning.options,
-                        resolvedDraftReasoning.current,
-                        l
-                      )
-                      const effectiveDraftEffort = resolveEffectiveSettingsEffort(
-                        draftEffortOpts,
-                        routerDraft.reasoningEffort
-                      )
-                      const usesAcpDirect =
-                        routerDraft.providerEncoded.startsWith('acp:') ||
-                        (!routerDraft.providerEncoded &&
-                          routerDraft.id === DEFAULT_SEARCH_ROUTER_ID &&
-                          searchAgentBinding?.providerKind === 'acp')
-                      return (
-                        <div className="flex flex-col gap-1.5">
-                          <div className="text-[11px] font-medium" style={{ color: 'var(--desk-text-secondary)' }}>
-                            {l('模型供应商与模型', 'Model Provider & Model')}
-                          </div>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <select
-                              aria-label={l('路由模型供应商', 'Router model provider')}
-                              className="desk-field h-8 text-[12px] py-0 px-2.5 min-w-[200px]"
-                              value={routerDraft.providerEncoded}
-                              onChange={(e) => {
-                                const encoded = e.target.value
-                                if (!encoded) {
-                                  setRouterDraft((d) =>
-                                    d
-                                      ? {
-                                          ...d,
-                                          providerEncoded: '',
-                                          modelId: '',
-                                          reasoningEffort: 'default',
-                                        }
-                                      : d
-                                  )
-                                  setRouterDraftModels(null)
-                                  return
-                                }
-                                const sep = encoded.indexOf(':')
-                                const kind = encoded.slice(0, sep) as 'llm' | 'acp'
-                                const pid = encoded.slice(sep + 1)
-                                const fallbackModel =
-                                  kind === 'llm'
-                                    ? providers.find((p) => p.id === pid)?.model ?? ''
-                                    : 'default'
-                                setRouterDraft((d) =>
-                                  d
-                                    ? {
-                                        ...d,
-                                        providerEncoded: encoded,
-                                        modelId: fallbackModel,
-                                        reasoningEffort: 'default',
-                                      }
-                                    : d
-                                )
-                                void loadModelsForRouterDraft(encoded, fallbackModel, false).then(
-                                  (res) => {
-                                    if (!res || res.models.length === 0) return
-                                    const resolved = res.models.some((m) => m.id === fallbackModel)
-                                      ? fallbackModel
-                                      : res.currentModel &&
-                                          res.models.some((m) => m.id === res.currentModel)
-                                        ? res.currentModel
-                                        : res.models[0].id
-                                    setRouterDraft((d) =>
-                                      d && d.providerEncoded === encoded
-                                        ? { ...d, modelId: resolved }
-                                        : d
-                                    )
-                                  }
-                                )
-                              }}
-                            >
-                              <option value="">
-                                {l('跟随默认模型（无单独指定）', 'Follow default model (unassigned)')}
-                              </option>
-                              <optgroup label={l('模型 API 提供商', 'Model API Providers')}>
-                                {providers.map((p) => (
-                                  <option key={`r-opt-llm-${p.id}`} value={`llm:${p.id}`}>
-                                    {p.label}
-                                  </option>
-                                ))}
-                              </optgroup>
-                              {acpEntries.length > 0 && (
-                                <optgroup label={l('本地 ACP 智能体', 'Local ACP Agents')}>
-                                  {acpEntries.map(([id, cfg]) => (
-                                    <option key={`r-opt-acp-${id}`} value={`acp:${id}`}>
-                                      {cfg.label || `${id} (ACP)`}
-                                      {!cfg.enabled ? l('（未开启）', ' (Off)') : ''}
-                                    </option>
-                                  ))}
-                                </optgroup>
-                              )}
-                            </select>
-
-                            {routerDraft.providerEncoded && (
-                              <>
-                                <select
-                                  aria-label={l('路由模型', 'Router model')}
-                                  className="desk-field h-8 text-[12px] py-0 px-2.5 flex-1 min-w-[140px] disabled:opacity-60"
-                                  value={routerDraft.modelId}
-                                  disabled={loadingRouterDraftModels}
-                                  onChange={(e) => {
-                                    const nextModel = e.target.value
-                                    setRouterDraft((d) =>
-                                      d ? { ...d, modelId: nextModel } : d
-                                    )
-                                    void loadModelsForRouterDraft(
-                                      routerDraft.providerEncoded,
-                                      nextModel,
-                                      false,
-                                      true
-                                    ).then((res) => {
-                                      if (!res) return
-                                      const nextOpts = resolveReasoningForModel(res, nextModel).options
-                                      setRouterDraft((d) =>
-                                        d &&
-                                        d.modelId === nextModel &&
-                                        d.reasoningEffort !== 'default' &&
-                                        !nextOpts.some((o) => o.id === d.reasoningEffort)
-                                          ? { ...d, reasoningEffort: 'default' }
-                                          : d
-                                      )
-                                    })
-                                  }}
-                                >
-                                  {loadingRouterDraftModels && (
-                                    <option value={routerDraft.modelId}>
-                                      {l('正在加载模型...', 'Loading models...')}
-                                    </option>
-                                  )}
-                                  {!loadingRouterDraftModels &&
-                                    draftModels.length === 0 &&
-                                    !routerDraft.modelId && (
-                                      <option value="">{l('暂无可用模型', 'No models available')}</option>
-                                    )}
-                                  {!hasDraftModel && routerDraft.modelId && (
-                                    <option value={routerDraft.modelId}>
-                                      {formatAcpModelDisplay(routerDraft.modelId)}
-                                    </option>
-                                  )}
-                                  {draftModels.map((m) => (
-                                    <option key={m.id} value={m.id}>
-                                      {formatModelOptionLabel(m)}
-                                    </option>
-                                  ))}
-                                </select>
-                                {draftEffortOpts.length > 0 && (
-                                  <select
-                                    aria-label={l('路由思考强度', 'Router reasoning effort')}
-                                    className="desk-field h-8 text-[12px] py-0 px-2.5 w-[108px] shrink-0"
-                                    value={effectiveDraftEffort}
-                                    onChange={(e) =>
-                                      setRouterDraft((d) =>
-                                        d ? { ...d, reasoningEffort: e.target.value } : d
-                                      )
-                                    }
-                                  >
-                                    {draftEffortOpts.map((o) => (
-                                      <option key={o.id} value={o.id}>
-                                        {getReasoningOptionLabel(o, l)}
-                                      </option>
-                                    ))}
-                                  </select>
-                                )}
-                                <button
-                                  type="button"
-                                  disabled={loadingRouterDraftModels}
-                                  onClick={() =>
-                                    void loadModelsForRouterDraft(
-                                      routerDraft.providerEncoded,
-                                      routerDraft.modelId,
-                                      true
-                                    )
-                                  }
-                                  className="desk-btn desk-btn-sm desk-btn-icon desk-pressable shrink-0"
-                                  title={l('刷新模型列表', 'Refresh model list')}
-                                  aria-label={l('刷新路由模型列表', 'Refresh router model list')}
-                                >
-                                  {loadingRouterDraftModels ? (
-                                    <Loader2 size={12} className="animate-spin" />
-                                  ) : (
-                                    <RefreshCw size={12} />
-                                  )}
-                                </button>
-                              </>
-                            )}
-                          </div>
-                          {usesAcpDirect && (
-                            <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                              {l(
-                                '提示：当前路由将通过内置本地 MCP 桥接向外部 ACP 智能体注入允许的宿主工具（如 router.* 编排工具），并继续受作用域与审批策略管控。',
-                                'Note: This router exposes allowed host tools (such as router.* orchestration tools) to the external ACP agent via the built-in local MCP bridge, still governed by scope and approval policies.'
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )
-                    })()}
-                    <input
-                      className="desk-field h-8 text-[12px]"
-                      placeholder={l('工具白名单（逗号分隔，默认 router.*）', 'Tool allowlist (comma-separated, default router.*)')}
-                      value={routerDraft.toolAllow}
-                      onChange={(e) =>
-                        setRouterDraft((d) => (d ? { ...d, toolAllow: e.target.value } : d))
-                      }
-                    />
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11.5px]">
-                      <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={routerDraft.includeDesktopTools}
-                          onChange={(e) =>
-                            setRouterDraft((d) =>
-                              d ? { ...d, includeDesktopTools: e.target.checked } : d
-                            )
-                          }
-                        />
-                        <span>{l('内置桌面/挂件/记忆工具 (includeDesktopTools)', 'Built-in desktop/widget/memory tools (includeDesktopTools)')}</span>
-                      </label>
-                      <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={routerDraft.includePluginTools}
-                          onChange={(e) =>
-                            setRouterDraft((d) =>
-                              d ? { ...d, includePluginTools: e.target.checked } : d
-                            )
-                          }
-                        />
-                        <span>{l('插件工具 (includePluginTools)', 'Plugin tools (includePluginTools)')}</span>
-                      </label>
-                      <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={routerDraft.includeMcpTools}
-                          onChange={(e) =>
-                            setRouterDraft((d) =>
-                              d ? { ...d, includeMcpTools: e.target.checked } : d
-                            )
-                          }
-                        />
-                        <span>{l('外部 MCP 工具 (includeMcpTools)', 'External MCP tools (includeMcpTools)')}</span>
-                      </label>
-                    </div>
-                    <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                      {l(
-                        '提示：启用上述开关后，还需在上方工具白名单包含对应前缀（如 ',
-                        'Note: After enabling the toggles above, also include the matching prefixes in the tool allowlist (e.g. '
-                      )}
-                      <code>desktop.*, widget.*, memory.*, mcp.*</code>
-                      {l(' 或 ', ' or ')}
-                      <code>*</code>
-                      {l('），对应工具与内置指引技能才会解锁。', ') to unlock those tools and built-in guide skills.')}
-                    </div>
-                    <label className="flex items-center gap-2 text-[11.5px] cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={routerDraft.allowCreateWorkspace}
-                        onChange={(e) =>
-                          setRouterDraft((d) =>
-                            d ? { ...d, allowCreateWorkspace: e.target.checked } : d
-                          )
-                        }
-                      />
-                      <span>{l('允许该路由新建工作区', 'Allow this router to create workspaces')}</span>
-                    </label>
-                    <div
-                      className="rounded-lg p-2.5 flex flex-col gap-1.5"
-                      style={{
-                        background: 'var(--desk-bg-control)',
-                        border: '1px solid var(--desk-separator)',
-                      }}
-                    >
-                      <label className="flex items-center gap-2 text-[11.5px] font-medium cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={routerDraft.memoryPolicy.enabled}
-                          onChange={(e) =>
-                            setRouterDraft((d) =>
-                              d
-                                ? {
-                                    ...d,
-                                    memoryPolicy: {
-                                      ...d.memoryPolicy,
-                                      enabled: e.target.checked,
-                                    },
-                                  }
-                                : d
-                            )
-                          }
-                        />
-                        <span>{l('启用长期记忆策略（与右侧记忆抽屉共用，最多 20 行）', 'Enable long-term memory policy (shared with memory drawer, max 20 lines)')}</span>
-                      </label>
-                      {routerDraft.memoryPolicy.enabled && (
-                        <div className="pl-5 flex flex-col gap-1 text-[11px]">
-                          <label className="flex items-center gap-2 cursor-pointer select-none">
-                            <input
-                              type="checkbox"
-                              checked={routerDraft.memoryPolicy.injectOnNewSession}
-                              onChange={(e) =>
-                                setRouterDraft((d) =>
-                                  d
-                                    ? {
-                                        ...d,
-                                        memoryPolicy: {
-                                          ...d.memoryPolicy,
-                                          injectOnNewSession: e.target.checked,
-                                        },
-                                      }
-                                    : d
-                                )
-                              }
-                            />
-                            <span>{l('新建路由会话时自动注入并锁定记忆快照', 'Auto-inject and lock a memory snapshot for new router sessions')}</span>
-                          </label>
-                          <label className="flex items-center gap-2 cursor-pointer select-none">
-                            <input
-                              type="checkbox"
-                              checked={routerDraft.memoryPolicy.distillOnReset}
-                              onChange={(e) =>
-                                setRouterDraft((d) =>
-                                  d
-                                    ? {
-                                        ...d,
-                                        memoryPolicy: {
-                                          ...d.memoryPolicy,
-                                          distillOnReset: e.target.checked,
-                                        },
-                                      }
-                                    : d
-                                )
-                              }
-                            />
-                            <span>{l('使用 /new、/clear 或新建路由会话时后台提炼更新记忆', 'Distill and update memory in the background on /new, /clear, or new router session')}</span>
-                          </label>
-                        </div>
-                      )}
-                    </div>
-                    <div
-                      className="rounded-lg p-2.5 flex flex-col gap-2"
-                      style={{
-                        background: 'var(--desk-bg-control)',
-                        border: '1px solid var(--desk-separator)',
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <label className="flex items-center gap-2 text-[11.5px] font-medium cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={routerDraft.skillPolicy.enabled}
-                            onChange={(e) =>
-                              setRouterDraft((d) =>
-                                d
-                                  ? {
-                                      ...d,
-                                      skillPolicy: {
-                                        ...d.skillPolicy,
-                                        enabled: e.target.checked,
-                                      },
-                                    }
-                                  : d
-                              )
-                            }
-                          />
-                          <span>{l('启用路由技能系统（按需加载工具使用指引与自定义技能）', 'Enable router skills system (load tool guides and custom skills on demand)')}</span>
-                        </label>
-                        <button
-                          type="button"
-                          disabled={reloadingSkills}
-                          onClick={() => void handleReloadRouterSkills()}
-                          className="desk-btn desk-btn-sm desk-pressable shrink-0"
-                        >
-                          <RefreshCw size={11} className={reloadingSkills ? 'animate-spin' : undefined} />
-                          <span>{l('重新扫描', 'Rescan')}</span>
-                        </button>
-                      </div>
-                      <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                        {l('自定义技能目录：', 'Custom skills directory: ')}
-                        <code>userdata/agent/skills/&lt;skill-id&gt;/SKILL.md</code>
-                      </div>
-                      {routerDraft.skillPolicy.enabled && routerSkills.length > 0 && (
-                        <div className="flex flex-col gap-1 max-h-[200px] overflow-y-auto pr-0.5">
-                          {routerSkills.map((sk) => {
-                            const deniedSet = new Set(routerDraft.skillPolicy.deny ?? [])
-                            const checked = !deniedSet.has(sk.id)
-                            const reasonLabel =
-                              sk.disabledReason === 'tools-unavailable'
-                                ? l('未放行对应工具', 'Required tools not allowed')
-                                : sk.disabledReason === 'router-mismatch'
-                                  ? l('不适用此路由', 'Not applicable to this router')
-                                  : sk.disabledReason === 'not-allowed'
-                                    ? l('不在白名单', 'Not in allowlist')
-                                    : sk.disabledReason === 'policy-disabled'
-                                      ? l('策略已关闭', 'Disabled by policy')
-                                      : null
-                            return (
-                              <label
-                                key={sk.id}
-                                className="flex items-start gap-2 rounded-md px-2 py-1.5 cursor-pointer select-none"
-                                style={{
-                                  background: 'var(--desk-bg-raised)',
-                                  border: '1px solid var(--desk-border)',
-                                  opacity: sk.disabledReason === 'tools-unavailable' ? 0.72 : 1,
-                                }}
-                              >
-                                <input
-                                  type="checkbox"
-                                  className="mt-0.5 shrink-0"
-                                  checked={checked}
-                                  onChange={(e) => {
-                                    const nextDenied = new Set(routerDraft.skillPolicy.deny ?? [])
-                                    if (e.target.checked) nextDenied.delete(sk.id)
-                                    else nextDenied.add(sk.id)
-                                    setRouterDraft((d) =>
-                                      d
-                                        ? {
-                                            ...d,
-                                            skillPolicy: {
-                                              ...d.skillPolicy,
-                                              deny: Array.from(nextDenied),
-                                            },
-                                          }
-                                        : d
-                                    )
-                                  }}
-                                />
-                                <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="text-[11.5px] font-medium">{sk.name}</span>
-                                    <code
-                                      className="text-[10px]"
-                                      style={{ color: 'var(--desk-text-secondary)' }}
-                                    >
-                                      {sk.id}
-                                    </code>
-                                    <span className="desk-chip">
-                                      {sk.source === 'user' ? l('自定义', 'Custom') : l('内置', 'Built-in')}
-                                    </span>
-                                    {reasonLabel && (
-                                      <span className="desk-chip desk-chip-warning">{reasonLabel}</span>
-                                    )}
-                                  </div>
-                                  <div
-                                    className="text-[10.5px] leading-snug"
-                                    style={{ color: 'var(--desk-text-secondary)' }}
-                                  >
-                                    {sk.description}
-                                  </div>
-                                </div>
-                              </label>
-                            )
-                          })}
-                        </div>
-                      )}
-                    </div>
-                    <textarea
-                      rows={3}
-                      className="desk-field text-[12px]"
-                      placeholder={l('路由 System Prompt', 'Router System Prompt')}
-                      value={routerDraft.systemPrompt}
-                      onChange={(e) =>
-                        setRouterDraft((d) =>
-                          d ? { ...d, systemPrompt: e.target.value } : d
-                        )
-                      }
-                    />
-                    <div className="flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        className="desk-btn desk-btn-sm"
-                        onClick={() => setRouterDraft(null)}
-                      >
-                        {t('common.cancel')}
-                      </button>
-                      <button
-                        type="button"
-                        className="desk-btn desk-btn-sm desk-btn-primary"
-                        onClick={() => void handleSaveRouterDraft()}
-                      >
-                        {l('保存路由', 'Save Router')}
-                      </button>
-                    </div>
-                  </div>
+                {(!routerDraft || routerDraft.id === undefined) && (
+                  <SettingsNoticeBar notice={routerNotice.notice} onDismiss={routerNotice.clear} />
                 )}
+
+                {routerDraft && routerDraft.id === undefined && renderRouterForm(false)}
 
                 {(() => {
                   const routerTriggers = triggers.filter(
@@ -3929,32 +6073,22 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <button
                           type="button"
                           className="desk-btn desk-btn-sm desk-pressable"
-                          onClick={() => {
-                            const firstProv =
-                              triggerProviders[0]?.type ?? 'git.local'
-                            const firstEvents =
-                              triggerProviders
-                                .find((p) => p.type === firstProv)
-                                ?.events.slice(0, 2)
-                                .map((e) => e.name) ?? ['commit']
-                            setTriggerDraft({
-                              providerType: firstProv,
-                              name: '',
-                              events: firstEvents,
-                              workspaceId: '',
-                              repoPath: '',
-                              owner: '',
-                              repo: '',
-                              authMode: 'gh-cli',
-                              tokenEnvVar: 'GITHUB_TOKEN',
-                              pollIntervalMs: firstProv === 'git.local' ? 15000 : 60000,
-                              customConfigJson: '{}',
-                            })
-                          }}
+                          disabled={!selectedRouterId}
+                          title={
+                            !selectedRouterId
+                              ? l('请先在上方选择一个路由', 'Pick a router above first')
+                              : undefined
+                          }
+                          onClick={openTriggerDraft}
                         >
                           <Plus size={12} /> {l('添加触发器', 'Add Trigger')}
                         </button>
                       </div>
+
+                      <SettingsNoticeBar
+                        notice={triggerNotice.notice}
+                        onDismiss={triggerNotice.clear}
+                      />
 
                       {routerTriggers.length === 0 ? (
                         <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
@@ -3994,45 +6128,32 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   <PillSwitch
                                     checked={t.enabled}
                                     ariaLabel={l(`启用触发器 ${t.name}`, `Enable trigger ${t.name}`)}
-                                    onChange={(next) => {
-                                      void rpc
-                                        .invoke('router.toggleTrigger', t.id, next)
-                                        .then(() => refreshRouters())
-                                    }}
+                                    disabled={togglingTriggerId === t.id}
+                                    onChange={(next) => void handleToggleTrigger(t, next)}
                                   />
                                   <button
                                     type="button"
                                     className="desk-btn desk-btn-sm"
-                                    onClick={() => {
-                                      void rpc
-                                        .invoke<TriggerProbeResult>(
-                                          'router.probeTrigger',
-                                          t.id,
-                                          { dryRun: true }
-                                        )
-                                        .then((res) => {
-                                          if (res) {
-                                            setProbeResults((prev) => ({
-                                              ...prev,
-                                              [t.id]: res,
-                                            }))
-                                          }
-                                        })
-                                    }}
+                                    disabled={probingTriggerId === t.id}
+                                    onClick={() => void handleProbeTrigger(t.id)}
                                   >
+                                    {probingTriggerId === t.id ? (
+                                      <Loader2 size={12} className="animate-spin" />
+                                    ) : null}
                                     {l('探测', 'Probe')}
                                   </button>
                                   <button
                                     type="button"
                                     className="desk-btn desk-btn-sm desk-btn-danger desk-btn-icon"
                                     aria-label={l(`删除触发器 ${t.name}`, `Delete trigger ${t.name}`)}
-                                    onClick={() => {
-                                      void rpc
-                                        .invoke('router.deleteTrigger', t.id)
-                                        .then(() => refreshRouters())
-                                    }}
+                                    disabled={deletingTriggerId === t.id}
+                                    onClick={() => handleDeleteTrigger(t)}
                                   >
-                                    <Trash2 size={12} />
+                                    {deletingTriggerId === t.id ? (
+                                      <Loader2 size={12} className="animate-spin" />
+                                    ) : (
+                                      <Trash2 size={12} />
+                                    )}
                                   </button>
                                 </div>
                               </div>
@@ -4065,13 +6186,33 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         const spec = triggerProviders.find(
                           (p) => p.type === triggerDraft.providerType
                         )
+                        const draftRouterName =
+                          routers.find((r) => r.id === triggerDraft.routerId)?.name ??
+                          triggerDraft.routerId
+                        const isBuiltinTrigger =
+                          triggerDraft.providerType === 'git.local' ||
+                          triggerDraft.providerType === 'github.repo'
+                        const pollMin =
+                          triggerDraft.providerType === 'github.repo'
+                            ? triggerDraft.authMode === 'anonymous'
+                              ? 300000
+                              : 15000
+                            : TRIGGER_POLL_MIN_MS
                         return (
                           <div
                             className="pt-2.5 flex flex-col gap-2"
                             style={{ borderTop: '1px solid var(--desk-separator)' }}
                           >
+                            <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                              {l(
+                                '将创建到路由：{name}（保存时按此路由提交，不随上方选中项变化）',
+                                'Will be created on router: {name} (saved to this router regardless of the selection above)',
+                                { name: draftRouterName }
+                              )}
+                            </div>
                             <div className="grid grid-cols-2 gap-2">
                               <select
+                                aria-label={l('触发器类型', 'Trigger provider type')}
                                 className="desk-field h-8 text-[12px]"
                                 value={triggerDraft.providerType}
                                 onChange={(e) => {
@@ -4101,6 +6242,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 ))}
                               </select>
                               <input
+                                aria-label={l('触发器名称', 'Trigger name')}
                                 className="desk-field h-8 text-[12px]"
                                 placeholder={l('触发器名称', 'Trigger name')}
                                 value={triggerDraft.name}
@@ -4114,6 +6256,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             {triggerDraft.providerType === 'git.local' && (
                               <div className="grid grid-cols-2 gap-2">
                                 <input
+                                  aria-label={l('本地仓库路径 repoPath', 'Local repo path (repoPath)')}
                                   className="desk-field h-8 text-[12px]"
                                   placeholder={l('repoPath（本地仓库路径）', 'repoPath (local repo path)')}
                                   value={triggerDraft.repoPath}
@@ -4124,6 +6267,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   }
                                 />
                                 <input
+                                  aria-label={l('工作区 ID workspaceId', 'Workspace ID (workspaceId)')}
                                   className="desk-field h-8 text-[12px]"
                                   placeholder={l('或 workspaceId', 'or workspaceId')}
                                   value={triggerDraft.workspaceId}
@@ -4138,6 +6282,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             {triggerDraft.providerType === 'github.repo' && (
                               <div className="grid grid-cols-3 gap-2">
                                 <input
+                                  aria-label={l('GitHub owner', 'GitHub owner')}
                                   className="desk-field h-8 text-[12px]"
                                   placeholder="owner"
                                   value={triggerDraft.owner}
@@ -4148,6 +6293,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   }
                                 />
                                 <input
+                                  aria-label={l('GitHub repo', 'GitHub repo')}
                                   className="desk-field h-8 text-[12px]"
                                   placeholder="repo"
                                   value={triggerDraft.repo}
@@ -4158,6 +6304,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                   }
                                 />
                                 <select
+                                  aria-label={l('GitHub 鉴权方式', 'GitHub auth mode')}
                                   className="desk-field h-8 text-[12px]"
                                   value={triggerDraft.authMode}
                                   onChange={(e) =>
@@ -4180,10 +6327,72 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 </select>
                               </div>
                             )}
+                            {triggerDraft.providerType === 'github.repo' &&
+                              triggerDraft.authMode === 'token-env' && (
+                                <input
+                                  aria-label={l('Token 环境变量名', 'Token environment variable name')}
+                                  className="desk-field h-8 text-[12px] font-mono"
+                                  placeholder={l(
+                                    'tokenEnvVar（默认 GITHUB_TOKEN）',
+                                    'tokenEnvVar (default GITHUB_TOKEN)'
+                                  )}
+                                  value={triggerDraft.tokenEnvVar}
+                                  onChange={(e) =>
+                                    setTriggerDraft((d) =>
+                                      d ? { ...d, tokenEnvVar: e.target.value } : d
+                                    )
+                                  }
+                                />
+                              )}
+                            {isBuiltinTrigger && (
+                              <label className="flex items-center gap-2 text-[11.5px]">
+                                <span
+                                  className="shrink-0"
+                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                >
+                                  {l('轮询间隔 (ms)', 'Poll interval (ms)')}
+                                </span>
+                                <input
+                                  aria-label={l('触发器轮询间隔（毫秒）', 'Trigger poll interval (ms)')}
+                                  type="number"
+                                  min={pollMin}
+                                  max={TRIGGER_POLL_MAX_MS}
+                                  step={1000}
+                                  className="desk-field h-8 text-[12px] w-[140px]"
+                                  value={
+                                    Number.isFinite(triggerDraft.pollIntervalMs)
+                                      ? triggerDraft.pollIntervalMs
+                                      : ''
+                                  }
+                                  onChange={(e) => {
+                                    const raw = e.target.value
+                                    setTriggerDraft((d) =>
+                                      d
+                                        ? {
+                                            ...d,
+                                            pollIntervalMs:
+                                              raw === '' ? Number.NaN : Number(raw),
+                                          }
+                                        : d
+                                    )
+                                  }}
+                                />
+                                <span
+                                  className="text-[10.5px]"
+                                  style={{ color: 'var(--desk-text-secondary)' }}
+                                >
+                                  {l(
+                                    `范围 ${pollMin}–${TRIGGER_POLL_MAX_MS}`,
+                                    `Range ${pollMin}–${TRIGGER_POLL_MAX_MS}`
+                                  )}
+                                </span>
+                              </label>
+                            )}
                             {triggerDraft.providerType !== 'git.local' &&
                               triggerDraft.providerType !== 'github.repo' && (
                                 <textarea
                                   rows={2}
+                                  aria-label={l('触发器自定义配置 JSON', 'Custom trigger config JSON')}
                                   className="desk-field text-[11.5px] font-mono"
                                   value={triggerDraft.customConfigJson}
                                   onChange={(e) =>
@@ -4225,15 +6434,18 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               <button
                                 type="button"
                                 className="desk-btn desk-btn-sm"
+                                disabled={savingTrigger}
                                 onClick={() => setTriggerDraft(null)}
                               >
                                 {t('common.cancel')}
                               </button>
                               <button
                                 type="button"
-                                className="desk-btn desk-btn-sm desk-btn-primary"
+                                className="desk-btn desk-btn-sm desk-btn-primary disabled:opacity-50"
+                                disabled={savingTrigger}
                                 onClick={() => void handleSaveTriggerDraft()}
                               >
+                                {savingTrigger && <Loader2 size={12} className="animate-spin" />}
                                 {l('保存并启动', 'Save & Start')}
                               </button>
                             </div>
@@ -4246,7 +6458,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
                 {showDispatchHistory && (
                   <div className="desk-card p-3 flex flex-col gap-1.5">
-                    <div className="font-semibold text-[12px]">{l('最近调度历史', 'Recent Dispatch History')}</div>
+                    <div className="font-semibold text-[12px]">
+                      {l('最近调度历史（全部路由）', 'Recent Dispatch History (all routers)')}
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {l(
+                        `展示最近 ${DISPATCH_HISTORY_LIMIT} 条跨路由调度记录，不按当前选中路由过滤。`,
+                        `Shows the latest ${DISPATCH_HISTORY_LIMIT} cross-router dispatches; not filtered by the selected router.`
+                      )}
+                    </div>
                     {routerDispatches.length === 0 ? (
                       <div
                         className="text-[11px]"
@@ -4255,7 +6475,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         {l('暂无调度记录', 'No dispatch records yet')}
                       </div>
                     ) : (
-                      routerDispatches.slice(0, 20).map((d) => (
+                      routerDispatches.slice(0, DISPATCH_HISTORY_LIMIT).map((d) => (
                         <div
                           key={d.dispatchId}
                           className="text-[11px] flex items-center justify-between gap-2 py-1"
@@ -4307,26 +6527,35 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
             ]
             return (
             <div className="flex flex-col gap-4 max-w-[660px]">
+              <SettingsNoticeBar notice={policyNotice.notice} onDismiss={policyNotice.clear} />
               <div className="flex flex-col gap-1.5">
                 <div className="font-semibold" style={{ fontSize: 'var(--desk-fs-md)' }}>
                   {l('工具审批策略', 'Tool Approval Policy')}
                 </div>
-                <div className="desk-segmented w-full" role="group">
-                  {policyOptions.map((opt) => (
-                    <button
-                      key={opt.id}
-                      data-active={agentConfig?.approvalPolicy === opt.id}
-                      onClick={() => {
-                        void rpc
-                          .invoke<AgentConfig>('agent.updateConfig', { approvalPolicy: opt.id })
-                          .then((cfg) => cfg && setAgentConfig(cfg))
-                      }}
-                      className="desk-segmented-item flex-1 justify-center text-[11.5px]"
-                      title={opt.desc}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                <div
+                  className="desk-segmented w-full"
+                  role="radiogroup"
+                  aria-label={l('工具审批策略', 'Tool Approval Policy')}
+                >
+                  {policyOptions.map((opt) => {
+                    const active = agentConfig?.approvalPolicy === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        tabIndex={active ? 0 : -1}
+                        data-active={active}
+                        onKeyDown={handleRadioGroupKeyDown}
+                        onClick={() => handleSetApprovalPolicy(opt.id)}
+                        className="desk-segmented-item flex-1 justify-center text-[11.5px]"
+                        title={opt.desc}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--desk-text-secondary)' }}>
                   {policyOptions.find((p) => p.id === agentConfig?.approvalPolicy)?.desc ??
@@ -4342,11 +6571,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 <input
                   type="checkbox"
                   checked={agentConfig?.memoryEnabled !== false}
-                  onChange={(e) => {
-                    void rpc
-                      .invoke<AgentConfig>('agent.updateConfig', { memoryEnabled: e.target.checked })
-                      .then((cfg) => cfg && setAgentConfig(cfg))
-                  }}
+                  onChange={(e) => handleToggleMemory(e.target.checked)}
                 />
               </label>
 
@@ -4355,6 +6580,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
+                    aria-expanded={toolsExpanded}
+                    aria-controls="settings-tools-panel"
                     onClick={() => setToolsExpanded((v) => !v)}
                     className="flex items-center gap-1.5 text-left cursor-pointer min-w-0"
                   >
@@ -4362,6 +6589,13 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     <Wrench size={14} style={{ color: 'var(--desk-accent)' }} />
                     <span className="font-semibold text-[13px]">{l('智能体工具', 'Agent Tools')}</span>
                     <span className="desk-chip tabular-nums">{registeredTools.length}</span>
+                    {pendingToolsPolicy > 0 && (
+                      <Loader2
+                        size={12}
+                        className="animate-spin"
+                        aria-label={l('保存中', 'Saving')}
+                      />
+                    )}
                   </button>
                   <label className="flex items-center gap-2 text-[11.5px] cursor-pointer shrink-0">
                     <span>{l('启用工具', 'Enable Tools')}</span>
@@ -4372,13 +6606,17 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       data-on={toolsPolicy.enabled}
                       aria-label={l('启用工具', 'Enable Tools')}
                       className="desk-switch"
-                      onClick={() => void handleUpdateToolsPolicy({ enabled: !toolsPolicy.enabled })}
+                      onClick={() => handleToggleToolsEnabled(!toolsPolicy.enabled)}
                     />
                   </label>
                 </div>
 
                 {toolsExpanded && (
-                  <div className="flex flex-col gap-2 pt-1" style={{ borderTop: '1px solid var(--desk-separator)' }}>
+                  <div
+                    id="settings-tools-panel"
+                    className="flex flex-col gap-2 pt-1"
+                    style={{ borderTop: '1px solid var(--desk-separator)' }}
+                  >
                     <div className="grid grid-cols-2 gap-2">
                       {AGENT_TOOL_GROUP_IDS.map((gid) => {
                         const meta = toolGroupMeta[gid]
@@ -4406,9 +6644,14 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               aria-checked={on}
                               data-on={on}
                               disabled={!toolsPolicy.enabled}
+                              title={
+                                !toolsPolicy.enabled
+                                  ? l('请先开启「启用工具」', 'Turn on "Enable Tools" first')
+                                  : undefined
+                              }
                               aria-label={l(`切换工具组：${meta.title}`, `Toggle tool group: ${meta.title}`)}
                               className="desk-switch shrink-0 mt-0.5"
-                              onClick={() => void handleUpdateToolsPolicy({ groups: { [gid]: !on } })}
+                              onClick={() => handleUpdateToolsPolicy({ groups: { [gid]: !on } })}
                             />
                           </div>
                         )
@@ -4436,33 +6679,42 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 aria-checked={rtEnabled}
                                 data-on={rtEnabled}
                                 disabled={!toolsPolicy.enabled}
+                                title={
+                                  !toolsPolicy.enabled
+                                    ? l('请先开启「启用工具」', 'Turn on "Enable Tools" first')
+                                    : undefined
+                                }
                                 aria-label={l(`为 ${rt.id} 启用宿主工具`, `Enable host tools for ${rt.id}`)}
                                 className="desk-switch"
                                 onClick={() =>
-                                  void handleUpdateToolsPolicy({
-                                    perRuntime: {
-                                      ...(toolsPolicy.perRuntime ?? {}),
-                                      [rt.id]: { ...override, enabled: !rtEnabled },
-                                    },
+                                  handleUpdateToolsPolicy({
+                                    perRuntime: { [rt.id]: { ...override, enabled: !rtEnabled } },
                                   })
                                 }
                               />
                             </div>
                             <input
                               type="text"
-                              value={(override.disabledTools ?? []).join(', ')}
-                              onChange={(e) => {
-                                const list = e.target.value
-                                  .split(',')
-                                  .map((s) => s.trim())
-                                  .filter(Boolean)
-                                void handleUpdateToolsPolicy({
-                                  perRuntime: {
-                                    ...(toolsPolicy.perRuntime ?? {}),
-                                    [rt.id]: { ...override, disabledTools: list },
-                                  },
-                                })
+                              value={
+                                disabledToolsDrafts[rt.id] ?? (override.disabledTools ?? []).join(', ')
+                              }
+                              onChange={(e) =>
+                                setDisabledToolsDrafts((prev) => ({
+                                  ...prev,
+                                  [rt.id]: e.target.value,
+                                }))
+                              }
+                              onBlur={() => commitDisabledToolsDraft(rt.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault()
+                                  commitDisabledToolsDraft(rt.id)
+                                }
                               }}
+                              aria-label={l(
+                                `为 ${rt.id} 按工具名禁用`,
+                                `Disable tools by name for ${rt.id}`
+                              )}
                               placeholder={l(
                                 '按工具名禁用（逗号分隔，如 os.close_window, config.patch）',
                                 'Disable by tool name (comma-separated, e.g. os.close_window, config.patch)'
@@ -4496,7 +6748,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         ? l('运行中', 'Running')
                         : extMcpStatus?.lastError
                           ? l('异常', 'Error')
-                          : l('已关闭', 'Stopped')}
+                          : metaFailures.includes('extMcpStatus')
+                            ? l('状态未知', 'Status unknown')
+                            : l('已关闭', 'Stopped')}
                     </span>
                   </div>
                   <button
@@ -4504,9 +6758,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     role="switch"
                     aria-checked={extCfg.enabled}
                     data-on={extCfg.enabled}
+                    disabled={savingExtMcp}
                     aria-label={l('启用外部 HTTP MCP 服务器', 'Enable external HTTP MCP server')}
                     className="desk-switch"
-                    onClick={() => void handleUpdateExternalMcp({ enabled: !extCfg.enabled })}
+                    onClick={() => handleToggleExtMcpEnabled(!extCfg.enabled)}
                   />
                 </div>
 
@@ -4545,8 +6800,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     <span style={{ color: 'var(--desk-text-secondary)' }}>{l('监听地址', 'Host')}</span>
                     <input
                       type="text"
-                      value={extCfg.host}
-                      onChange={(e) => void handleUpdateExternalMcp({ host: e.target.value })}
+                      value={extMcpHostDraft ?? extCfg.host}
+                      onChange={(e) => setExtMcpHostDraft(e.target.value)}
+                      onBlur={commitExtMcpHost}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          commitExtMcpHost()
+                        }
+                      }}
+                      disabled={savingExtMcp}
                       className="desk-field h-7 text-[11px] font-mono"
                     />
                   </label>
@@ -4556,10 +6819,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       type="number"
                       min={1}
                       max={65535}
-                      value={extCfg.port}
-                      onChange={(e) =>
-                        void handleUpdateExternalMcp({ port: Number(e.target.value) || 19380 })
-                      }
+                      value={extMcpPortDraft ?? String(extCfg.port)}
+                      onChange={(e) => setExtMcpPortDraft(e.target.value)}
+                      onBlur={commitExtMcpPort}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          commitExtMcpPort()
+                        }
+                      }}
+                      disabled={savingExtMcp}
                       className="desk-field h-7 text-[11px] font-mono"
                     />
                   </label>
@@ -4567,6 +6836,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     <span style={{ color: 'var(--desk-text-secondary)' }}>{l('无鉴权默认预设', 'No-auth Preset')}</span>
                     <select
                       value={extCfg.defaultPreset}
+                      disabled={savingExtMcp}
                       onChange={(e) =>
                         void handleUpdateExternalMcp({
                           defaultPreset: e.target.value as ExternalMcpAccessPreset,
@@ -4580,6 +6850,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     </select>
                   </label>
                 </div>
+                <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  {l(
+                    '监听地址与端口在失焦或按回车后生效，修改会重启 MCP 服务并断开现有连接。',
+                    'Host and port apply on blur or Enter; changing them restarts the MCP server and drops existing connections.'
+                  )}
+                </div>
 
                 <label className="flex items-center justify-between text-[11.5px] cursor-pointer">
                   <span>{l('强制 Bearer Token 鉴权', 'Require Bearer Token Auth')}</span>
@@ -4588,9 +6864,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     role="switch"
                     aria-checked={extCfg.requireAuth}
                     data-on={extCfg.requireAuth}
+                    disabled={savingExtMcp}
                     aria-label={l('强制 Bearer Token 鉴权', 'Require Bearer Token Auth')}
                     className="desk-switch"
-                    onClick={() => void handleUpdateExternalMcp({ requireAuth: !extCfg.requireAuth })}
+                    onClick={() => handleToggleExtMcpAuth(!extCfg.requireAuth)}
                   />
                 </label>
 
@@ -4613,12 +6890,29 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         </code>
                         <button
                           type="button"
-                          onClick={() => void copySecretText(createdTokenSecret, 'new-token')}
+                          onClick={() => void handleCopyCreatedToken()}
                           className="desk-btn desk-btn-sm shrink-0"
                         >
                           {copiedFlag === 'new-token' ? <Check size={11} /> : <Copy size={11} />}
                           <span>{copiedFlag === 'new-token' ? t('common.copied') : t('common.copy')}</span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={clearCreatedTokenSecret}
+                          className="desk-btn desk-btn-sm desk-btn-ghost shrink-0"
+                          aria-label={l('我已保存，隐藏令牌', 'I saved it, hide the token')}
+                        >
+                          <X size={11} />
+                          <span>{l('我已保存', 'Saved')}</span>
+                        </button>
+                      </div>
+                      <div className="text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                        {createdTokenCopied
+                          ? l('已复制，30 秒后自动隐藏。', 'Copied. It will be hidden in 30 seconds.')
+                          : l(
+                              '关闭此提示或再次创建令牌后将无法再次查看。',
+                              'Once you dismiss this or create another token, it cannot be viewed again.'
+                            )}
                       </div>
                     </div>
                   )}
@@ -4628,12 +6922,21 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       type="text"
                       value={newTokenName}
                       onChange={(e) => setNewTokenName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newTokenName.trim() && !creatingToken) {
+                          e.preventDefault()
+                          void handleCreateMcpToken()
+                        }
+                      }}
+                      disabled={creatingToken}
+                      aria-label={l('令牌名称', 'Token name')}
                       placeholder={l('令牌名称（如 Claude Code）', 'Token name (e.g. Claude Code)')}
                       className="desk-field h-7 text-[11px] flex-1"
                     />
                     <select
                       value={newTokenPreset}
                       onChange={(e) => setNewTokenPreset(e.target.value as ExternalMcpAccessPreset)}
+                      aria-label={l('令牌权限预设', 'Token permission preset')}
                       className="desk-field h-7 text-[11px] w-[96px]"
                     >
                       <option value="read">{mcpPresetLabels.read}</option>
@@ -4642,15 +6945,41 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     </select>
                     <button
                       type="button"
-                      disabled={!newTokenName.trim()}
-                      onClick={() => void handleCreateMcpToken()}
+                      disabled={!newTokenName.trim() || creatingToken}
+                      onClick={() => {
+                        if (createdTokenSecret && !createdTokenCopied) {
+                          requestConfirm({
+                            title: l('仍有未复制的新令牌', 'New token not copied yet'),
+                            description: l(
+                              '继续创建会覆盖当前显示的令牌明文，且无法再次查看。',
+                              'Creating another token replaces the visible secret, which cannot be viewed again.'
+                            ),
+                            confirmLabel: l('仍然创建', 'Create anyway'),
+                            danger: true,
+                            onConfirm: () => handleCreateMcpToken(),
+                          })
+                          return
+                        }
+                        void handleCreateMcpToken()
+                      }}
                       className="desk-btn desk-btn-sm desk-btn-primary shrink-0"
                     >
-                      <Plus size={12} /> {l('创建', 'Create')}
+                      {creatingToken ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Plus size={12} />
+                      )}{' '}
+                      {l('创建', 'Create')}
                     </button>
                   </div>
 
-                  {extMcpTokens.length > 0 && (
+                  {extMcpTokens.length === 0 ? (
+                    <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {metaFailures.includes('extMcpTokens')
+                        ? l('令牌列表加载失败，可点击上方重试。', 'Failed to load tokens. Use Retry above.')
+                        : l('尚未创建访问令牌。', 'No access tokens yet.')}
+                    </div>
+                  ) : (
                     <div className="flex flex-col gap-1">
                       {extMcpTokens.map((tok) => (
                         <div
@@ -4668,12 +6997,44 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             <div className="font-mono text-[10px]" style={{ color: 'var(--desk-text-secondary)' }}>
                               {tok.prefix}***
                             </div>
+                            <div
+                              className="text-[10px] tabular-nums"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                            >
+                              {l('创建于 {time}', 'Created {time}', {
+                                time: formatTokenTime(tok.createdAt, translator),
+                              })}
+                              {' · '}
+                              {tok.lastUsedAt
+                                ? l('最后使用 {time}', 'Last used {time}', {
+                                    time: formatTokenTime(tok.lastUsedAt, translator),
+                                  })
+                                : l('从未使用', 'Never used')}
+                            </div>
                           </div>
                           <button
                             type="button"
-                            onClick={() => void handleRevokeMcpToken(tok.id)}
+                            disabled={revokingTokenId === tok.id}
+                            onClick={() =>
+                              requestConfirm({
+                                title: l('撤销令牌「{name}」？', 'Revoke token "{name}"?', {
+                                  name: tok.name,
+                                }),
+                                description: l(
+                                  '使用该令牌的外部客户端将立即失去访问权限，操作无法撤销。',
+                                  'External clients using this token lose access immediately. This cannot be undone.'
+                                ),
+                                confirmLabel: l('撤销', 'Revoke'),
+                                danger: true,
+                                onConfirm: () => handleRevokeMcpToken(tok.id),
+                              })
+                            }
+                            aria-label={l('撤销令牌 {name}', 'Revoke token {name}', { name: tok.name })}
                             className="desk-btn desk-btn-sm desk-btn-danger shrink-0"
                           >
+                            {revokingTokenId === tok.id && (
+                              <Loader2 size={11} className="animate-spin" />
+                            )}
                             {l('撤销', 'Revoke')}
                           </button>
                         </div>
@@ -4687,18 +7048,22 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="font-semibold">{l('MCP 外部工具服务（客户端连接）', 'External MCP Tool Servers (Client Connections)')}</span>
                   <button
+                    type="button"
+                    disabled={reloadingMcp}
                     onClick={() => void handleReloadMcp()}
                     className="desk-btn desk-btn-sm desk-btn-ghost desk-pressable"
                   >
-                    <RefreshCw size={11} /> {l('重连', 'Reconnect')}
+                    <RefreshCw size={11} className={reloadingMcp ? 'animate-spin' : ''} /> {l('重连', 'Reconnect')}
                   </button>
                 </div>
                 {mcpHealth.length === 0 ? (
                   <div className="text-[11px] desk-card p-3" style={{ color: 'var(--desk-text-secondary)' }}>
-                    {l(
-                      '未配置 MCP 服务，可在 desk.patch.yml 的 agent.mcpServers 中添加。',
-                      'No MCP servers configured. Add them under agent.mcpServers in desk.patch.yml.'
-                    )}
+                    {metaFailures.includes('mcpHealth')
+                      ? l('MCP 服务状态加载失败，可点击上方重试。', 'Failed to load MCP server status. Use Retry above.')
+                      : l(
+                          '未配置 MCP 服务，可在 desk.patch.yml 的 agent.mcpServers 中添加。',
+                          'No MCP servers configured. Add them under agent.mcpServers in desk.patch.yml.'
+                        )}
                   </div>
                 ) : (
                   mcpHealth.map((h) => (
@@ -4714,11 +7079,11 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 : ''
                           }`}
                         >
-                          {h.status}
+                          {getMcpStatusLabel(h.status, l)}
                         </span>
                       </div>
                       <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
-                        {h.transport} · {l(`${h.toolCount} 工具`, `${h.toolCount} tool${h.toolCount === 1 ? '' : 's'}`)}
+                        {getMcpTransportLabel(h.transport, l)} · {l(`${h.toolCount} 工具`, `${h.toolCount} tool${h.toolCount === 1 ? '' : 's'}`)}
                         {h.latencyMs !== undefined ? ` · ${h.latencyMs}ms` : ''}
                         {h.pid ? ` · PID ${h.pid}` : ''}
                       </div>
@@ -4748,10 +7113,22 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       'Track token consumption, context window usage, and quota progress across providers and sessions'
                     )}
                   </div>
+                  {usageOverview?.updatedAt ? (
+                    <div
+                      className="text-[10.5px] tabular-nums"
+                      style={{ color: 'var(--desk-text-secondary)' }}
+                    >
+                      {l('上次更新 {time}', 'Last updated {time}', {
+                        time: formatTokenTime(usageOverview.updatedAt, translator),
+                      })}
+                    </div>
+                  ) : null}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={loadingUsage || loadingQuotas}
+                    aria-busy={loadingUsage || loadingQuotas}
                     onClick={() => {
                       void refreshUsage()
                       void refreshRemainingQuotas({ refresh: true })
@@ -4762,22 +7139,38 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      void rpc
-                        .invoke<UsageOverviewSnapshot>('agent.resetUsage', 'all')
-                        .then((snap) => {
-                          if (!snap) return
-                          lastUsageOverviewCache = snap
-                          setUsageOverview(snap)
-                        })
-                        .catch(() => undefined)
-                    }}
+                    disabled={resettingUsage}
+                    onClick={handleResetUsage}
                     className="desk-btn desk-btn-sm desk-btn-danger desk-pressable"
                   >
+                    {resettingUsage && <Loader2 size={11} className="animate-spin" />}
                     {l('重置统计', 'Reset Stats')}
                   </button>
                 </div>
               </div>
+
+              <SettingsNoticeBar notice={usageNotice.notice} onDismiss={usageNotice.clear} />
+
+              {usageLoadError && (
+                <div
+                  role="alert"
+                  className="desk-card p-3 text-[11.5px] flex items-center justify-between gap-2"
+                  style={{ color: 'var(--desk-danger)' }}
+                >
+                  <span>
+                    {l('用量统计加载失败：{msg}', 'Failed to load usage stats: {msg}', {
+                      msg: usageLoadError,
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshUsage()}
+                    className="desk-btn desk-btn-sm shrink-0"
+                  >
+                    {t('common.retry')}
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-4 gap-2.5">
                 {[
@@ -4810,7 +7203,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         style={{ color: 'var(--desk-text-secondary)' }}
                       >
                         {l('上次查询 {time}', 'Last queried {time}', {
-                          time: formatQuotaTimestamp(remainingQuotas.queriedAt),
+                          time: formatQuotaQueriedAt(remainingQuotas.queriedAt, translator),
                         })}
                         {remainingQuotas.cached ? ` · ${l('内存缓存', 'In-memory cache')}` : ''}
                       </span>
@@ -4827,6 +7220,27 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     {l('刷新额度', 'Refresh Quota')}
                   </button>
                 </div>
+
+                {quotaLoadError && (
+                  <div
+                    role="alert"
+                    className="desk-card p-3 text-[11.5px] flex items-center justify-between gap-2"
+                    style={{ color: 'var(--desk-danger)' }}
+                  >
+                    <span>
+                      {l('额度查询失败：{msg}', 'Failed to query quotas: {msg}', {
+                        msg: quotaLoadError,
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void refreshRemainingQuotas({ refresh: true })}
+                      className="desk-btn desk-btn-sm shrink-0"
+                    >
+                      {t('common.retry')}
+                    </button>
+                  </div>
+                )}
 
                 {loadingQuotas && !(remainingQuotas?.items.length) ? (
                   <div
@@ -4849,7 +7263,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 ) : (
                   <div className="flex flex-col gap-2">
                     {remainingQuotas.items.map((item) => {
-                      const isItemLoading = refreshingQuotaKey === item.providerKey
+                      const isItemLoading = refreshingQuotaKeys[item.providerKey] === true
                       return (
                         <div
                           key={item.providerKey}
@@ -4890,6 +7304,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                             </div>
                           ) : (
                             <>
+                              {item.buckets.length === 0 &&
+                                !(item.balances && item.balances.length > 0) && (
+                                  <div
+                                    className="text-[11px]"
+                                    style={{ color: 'var(--desk-text-secondary)' }}
+                                  >
+                                    {l('该提供商暂未返回额度数据。', 'This provider returned no quota data.')}
+                                  </div>
+                                )}
                               {item.buckets.length > 0 && (
                                 <div className="grid grid-cols-2 gap-2.5">
                                   {item.buckets.map((b) => {
@@ -4908,7 +7331,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                         : b.window === 'weekly'
                                           ? l('周剩余额度', 'Weekly Limit Remaining')
                                           : b.label
-                                    const resetLabel = formatQuotaResetTime(b.resetAt)
+                                    const resetLabel = formatQuotaResetTime(b.resetAt, translator)
                                     return (
                                       <div
                                         key={b.id}
@@ -4997,6 +7420,12 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
               <div className="flex flex-col gap-2">
                 <div className="font-semibold text-[12.5px]">{l('提供商用量与配额', 'Provider Usage & Quotas')}</div>
+                <div className="text-[10.5px]" style={{ color: 'var(--desk-text-secondary)' }}>
+                  {l(
+                    '配额在失焦或按回车后生效；留空或 0 表示不限额。',
+                    'Quotas apply on blur or Enter; leave blank or 0 for unlimited.'
+                  )}
+                </div>
                 {(usageOverview?.providers ?? []).length === 0 ? (
                   <div className="desk-card p-4 text-[11.5px] text-center" style={{ color: 'var(--desk-text-secondary)' }}>
                     {l('暂无用量记录，发送对话后会自动累计', 'No usage recorded yet. Usage accumulates automatically as you chat.')}
@@ -5052,25 +7481,29 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               <input
                                 type="number"
                                 min={0}
-                                value={dailyLimit || ''}
-                                onChange={(e) => {
-                                  const nextLimit = Math.max(0, Number(e.target.value) || 0)
-                                  const prevQuotas = agentConfig?.quotas ?? {}
-                                  void rpc
-                                    .invoke<AgentConfig>('agent.updateConfig', {
-                                      quotas: {
-                                        ...prevQuotas,
-                                        [p.providerKey]: {
-                                          ...(prevQuotas[p.providerKey] ?? {}),
-                                          dailyTokenLimit: nextLimit || undefined,
-                                        },
-                                      },
-                                    })
-                                    .then((cfg) => {
-                                      if (cfg) setAgentConfig(cfg)
-                                      void refreshUsage()
-                                    })
+                                value={
+                                  quotaDrafts[p.providerKey]?.daily ??
+                                  (dailyLimit ? String(dailyLimit) : '')
+                                }
+                                onChange={(e) =>
+                                  setQuotaDrafts((prev) => ({
+                                    ...prev,
+                                    [p.providerKey]: {
+                                      ...(prev[p.providerKey] ?? {}),
+                                      daily: e.target.value,
+                                    },
+                                  }))
+                                }
+                                onBlur={() => commitQuotaDraft(p.providerKey, 'daily')}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    commitQuotaDraft(p.providerKey, 'daily')
+                                  }
                                 }}
+                                aria-label={l('{name} 日配额', '{name} daily limit', {
+                                  name: p.providerLabel || p.providerId,
+                                })}
                                 placeholder={l('日配额', 'Daily limit')}
                                 className="desk-field h-6 w-24 text-[10.5px] tabular-nums"
                               />
@@ -5118,25 +7551,29 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               <input
                                 type="number"
                                 min={0}
-                                value={monthlyLimit || ''}
-                                onChange={(e) => {
-                                  const nextLimit = Math.max(0, Number(e.target.value) || 0)
-                                  const prevQuotas = agentConfig?.quotas ?? {}
-                                  void rpc
-                                    .invoke<AgentConfig>('agent.updateConfig', {
-                                      quotas: {
-                                        ...prevQuotas,
-                                        [p.providerKey]: {
-                                          ...(prevQuotas[p.providerKey] ?? {}),
-                                          monthlyTokenLimit: nextLimit || undefined,
-                                        },
-                                      },
-                                    })
-                                    .then((cfg) => {
-                                      if (cfg) setAgentConfig(cfg)
-                                      void refreshUsage()
-                                    })
+                                value={
+                                  quotaDrafts[p.providerKey]?.monthly ??
+                                  (monthlyLimit ? String(monthlyLimit) : '')
+                                }
+                                onChange={(e) =>
+                                  setQuotaDrafts((prev) => ({
+                                    ...prev,
+                                    [p.providerKey]: {
+                                      ...(prev[p.providerKey] ?? {}),
+                                      monthly: e.target.value,
+                                    },
+                                  }))
+                                }
+                                onBlur={() => commitQuotaDraft(p.providerKey, 'monthly')}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    commitQuotaDraft(p.providerKey, 'monthly')
+                                  }
                                 }}
+                                aria-label={l('{name} 月配额', '{name} monthly limit', {
+                                  name: p.providerLabel || p.providerId,
+                                })}
                                 placeholder={l('月配额', 'Monthly limit')}
                                 className="desk-field h-6 w-24 text-[10.5px] tabular-nums"
                               />
@@ -5185,10 +7622,19 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
 
               {(usageOverview?.sessions ?? []).length > 0 && (
                 <div className="flex flex-col gap-2">
-                  <div className="font-semibold text-[12.5px]">{l('会话上下文占用明细', 'Session Context Breakdown')}</div>
-                  <div className="desk-card overflow-hidden">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-[12.5px]">{l('会话上下文占用明细', 'Session Context Breakdown')}</div>
+                    {usageOverview!.sessions.length > 20 && (
+                      <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
+                        {l('仅显示前 20 条，共 {total} 条', 'Showing first 20 of {total}', {
+                          total: usageOverview!.sessions.length,
+                        })}
+                      </div>
+                    )}
+                  </div>
+                  <div className="desk-card overflow-auto max-h-[420px]">
                     <table className="w-full text-[11px] border-collapse tabular-nums">
-                      <thead style={{ background: 'var(--desk-bg-surface)' }}>
+                      <thead className="sticky top-0 z-10" style={{ background: 'var(--desk-bg-surface)' }}>
                         <tr>
                           <th className="text-left px-3 py-1.5 font-medium">{l('会话', 'Session')}</th>
                           <th className="text-left px-2 py-1.5 font-medium">{l('模型', 'Model')}</th>
@@ -5205,10 +7651,16 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               : null
                           return (
                             <tr key={s.sessionId} style={{ borderTop: '1px solid var(--desk-separator)' }}>
-                              <td className="px-3 py-1.5 truncate max-w-[180px]">
+                              <td
+                                className="px-3 py-1.5 truncate max-w-[180px]"
+                                title={s.sessionTitle || s.sessionId}
+                              >
                                 {s.sessionTitle || s.sessionId}
                               </td>
-                              <td className="px-2 py-1.5 font-mono text-[10px] truncate max-w-[140px]">
+                              <td
+                                className="px-2 py-1.5 font-mono text-[10px] truncate max-w-[140px]"
+                                title={s.model ? formatAcpModelDisplay(s.model) : s.runtimeId}
+                              >
                                 {s.model ? formatAcpModelDisplay(s.model) : s.runtimeId}
                               </td>
                               <td className="px-2 py-1.5 text-right">{s.turnCount}</td>
@@ -5233,6 +7685,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           {settingsTab === 'remote' && <RemoteBridgeSettingsTab rpc={rpc} />}
           {settingsTab === 'deck' && (
             <div className="flex flex-col gap-3 max-w-[640px]">
+              <SettingsNoticeBar notice={deckNotice.notice} onDismiss={deckNotice.clear} />
               {(wmMode !== 'agent-deck' || Object.keys(perMonitorModes).length > 0) && (
                 <div className="flex flex-col gap-2">
                   {wmMode !== 'agent-deck' && (
@@ -5395,6 +7848,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                   <span className="text-[12px]">{l('主页态新开窗口行为', 'New Window Behavior on Home')}</span>
                   <select
                     value={deckConfig?.onNewWindowInHome ?? 'enter-deck'}
+                    aria-label={l('主页态新开窗口行为', 'New Window Behavior on Home')}
                     onChange={(e) =>
                       void handleUpdateDeckConfig({
                         onNewWindowInHome: e.target.value as DeckConfig['onNewWindowInHome'],
@@ -5464,23 +7918,30 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           )}
         </main>
       </div>
+      </div>
 
       {/* 不透明实色“添加/编辑提供商”弹窗 */}
       {modalMode && (
         <div
           className="absolute inset-0 flex items-center justify-center p-6 desk-scrim"
           style={{ zIndex: 1100 }}
-          onMouseDown={(e) => {
+          onClick={(e) => {
             if (e.target === e.currentTarget) closeProviderModal()
           }}
         >
-          <div className="w-full max-w-[640px] max-h-full flex flex-col overflow-hidden desk-surface-solid desk-modal rounded-2xl">
+          <div
+            ref={providerModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settings-provider-modal-title"
+            className="w-full max-w-[640px] max-h-full flex flex-col overflow-hidden desk-surface-solid desk-modal rounded-2xl"
+          >
             <div
               className="px-5 py-3.5 flex items-center justify-between gap-3 shrink-0"
               style={{ borderBottom: '1px solid var(--desk-separator)' }}
             >
               <div>
-                <div className="font-semibold text-[14px]">
+                <div id="settings-provider-modal-title" className="font-semibold text-[14px]">
                   {modalMode === 'acp'
                     ? acpDraft?.isNew
                       ? l('添加本地 ACP 智能体', 'Add Local ACP Agent')
@@ -5497,6 +7958,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 </div>
               </div>
               <button
+                type="button"
                 onClick={closeProviderModal}
                 className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"
                 aria-label={l('关闭弹窗', 'Close dialog')}
@@ -5510,56 +7972,40 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                 className="px-5 pt-3 pb-2 shrink-0"
                 style={{ borderBottom: '1px solid var(--desk-separator)' }}
               >
-                <div className="desk-segmented w-full" role="tablist">
+                <div
+                  className="desk-segmented w-full"
+                  role="tablist"
+                  aria-label={l('添加方式', 'Add mode')}
+                >
                   <button
+                    type="button"
+                    role="tab"
+                    aria-selected={modalMode === 'preset'}
                     data-active={modalMode === 'preset'}
-                    onClick={() => {
-                      setModalMode('preset')
-                      if (providerDraft?.isNew) applyPresetToDraft(selectedPresetId)
-                    }}
+                    onKeyDown={handleRadioGroupKeyDown}
+                    onClick={() => switchProviderModalMode('preset')}
                     className="desk-segmented-item flex-1 justify-center text-[12px]"
                   >
                     {l('第三方模型提供商', 'Provider Presets')}
                   </button>
                   <button
+                    type="button"
+                    role="tab"
+                    aria-selected={modalMode === 'custom-api'}
                     data-active={modalMode === 'custom-api'}
-                    onClick={() => {
-                      setModalMode('custom-api')
-                      setDiscoverMsg(null)
-                      setDiscoveredIds([])
-                      setProviderDraft({
-                        id: `custom-${Date.now().toString(36).slice(-4)}`,
-                        provider: 'custom',
-                        api: 'openai-completions',
-                        label: '',
-                        baseUrl: '',
-                        model: '',
-                        models: [],
-                        apiKey: '',
-                        isNew: true,
-                      })
-                    }}
+                    onKeyDown={handleRadioGroupKeyDown}
+                    onClick={() => switchProviderModalMode('custom-api')}
                     className="desk-segmented-item flex-1 justify-center text-[12px]"
                   >
                     {l('自定义模型 API', 'Custom Model API')}
                   </button>
                   <button
+                    type="button"
+                    role="tab"
+                    aria-selected={modalMode === 'acp'}
                     data-active={modalMode === 'acp'}
-                    onClick={() => {
-                      setModalMode('acp')
-                      if (!acpDraft) {
-                        setAcpDraft({
-                          id: `acp-${Date.now().toString(36).slice(-4)}`,
-                          label: '',
-                          command: '',
-                          argsText: 'acp',
-                          cwd: '',
-                          envText: '',
-                          enabled: true,
-                          isNew: true,
-                        })
-                      }
-                    }}
+                    onKeyDown={handleRadioGroupKeyDown}
+                    onClick={() => switchProviderModalMode('acp')}
                     className="desk-segmented-item flex-1 justify-center text-[12px]"
                   >
                     {l('本地 ACP 智能体', 'Local ACP Agent')}
@@ -5581,7 +8027,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <span style={{ color: 'var(--desk-text-secondary)' }}>{l('选择第三方提供商', 'Choose a Provider Preset')}</span>
                         <select
                           value={selectedPresetId}
-                          onChange={(e) => applyPresetToDraft(e.target.value)}
+                          data-modal-autofocus
+                          onChange={(e) => handleSelectPreset(e.target.value)}
                           className="desk-field h-8 text-[12px]"
                         >
                           {THIRD_PARTY_PROVIDER_PRESETS.map((preset) => (
@@ -5612,6 +8059,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <input
                           value={providerDraft.id}
                           disabled={!providerDraft.isNew}
+                          data-modal-autofocus={providerDraft.isNew ? true : undefined}
+                          onKeyDown={submitProviderOnEnter}
                           onChange={(e) =>
                             setProviderDraft({
                               ...providerDraft,
@@ -5626,6 +8075,9 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <span style={{ color: 'var(--desk-text-secondary)' }}>{l('显示名称', 'Display Name')}</span>
                         <input
                           value={providerDraft.label}
+                          // 编辑已有提供商时 ID 不可改，焦点落在第一个可编辑输入框
+                          data-modal-autofocus={providerDraft.isNew ? undefined : true}
+                          onKeyDown={submitProviderOnEnter}
                           onChange={(e) => setProviderDraft({ ...providerDraft, label: e.target.value })}
                           placeholder={l('例如：公司网关 / SiliconFlow', 'e.g. Company Gateway / SiliconFlow')}
                           className="desk-field h-8 text-[12px]"
@@ -5660,6 +8112,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       <span style={{ color: 'var(--desk-text-secondary)' }}>Base URL</span>
                       <input
                         value={providerDraft.baseUrl}
+                        onKeyDown={submitProviderOnEnter}
                         onChange={(e) => setProviderDraft({ ...providerDraft, baseUrl: e.target.value })}
                         placeholder={protoMeta.placeholder}
                         className="desk-field h-8 text-[12px] font-mono"
@@ -5677,6 +8130,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         <input
                           type={showApiKey ? 'text' : 'password'}
                           value={providerDraft.apiKey}
+                          onKeyDown={submitProviderOnEnter}
                           onChange={(e) => setProviderDraft({ ...providerDraft, apiKey: e.target.value })}
                           placeholder="sk-..."
                           className="desk-field h-8 text-[12px] font-mono flex-1"
@@ -5725,6 +8179,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       {discoverMsg && (
                         <div
                           className="text-[11px]"
+                          role={discoverMsg.isError ? 'alert' : 'status'}
                           style={{
                             color: discoverMsg.isError
                               ? 'var(--desk-warning)'
@@ -5743,6 +8198,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                               <button
                                 key={`disc-${item.id}`}
                                 type="button"
+                                aria-pressed={selected}
                                 onClick={() => toggleModelInDraft(item)}
                                 className={`desk-chip cursor-pointer ${selected ? 'desk-chip-success' : ''}`}
                               >
@@ -5757,9 +8213,10 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                       <div className="flex items-center gap-1.5">
                         <input
                           value={manualModelInput}
+                          aria-label={l('手动输入 Model ID', 'Enter a Model ID manually')}
                           onChange={(e) => setManualModelInput(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                               e.preventDefault()
                               handleAddManualModel()
                             }
@@ -5791,6 +8248,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   <button
                                     type="button"
+                                    aria-pressed={isDefault}
                                     onClick={() => setProviderDraft({ ...providerDraft, model: m.id })}
                                     className={`desk-chip cursor-pointer ${isDefault ? 'desk-chip-success' : ''}`}
                                   >
@@ -5801,6 +8259,7 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                     onClick={() => toggleModelInDraft(m)}
                                     className="opacity-70 hover:opacity-100 cursor-pointer"
                                     title={l('移除模型', 'Remove model')}
+                                    aria-label={l('移除模型 {id}', 'Remove model {id}', { id: m.id })}
                                   >
                                     <X size={11} />
                                   </button>
@@ -5811,93 +8270,153 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                         </div>
                       )}
                     </div>
+
+                    <label className="flex items-center gap-2 text-[11.5px] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={providerDraft.enabled}
+                        onChange={(e) =>
+                          setProviderDraft({ ...providerDraft, enabled: e.target.checked })
+                        }
+                      />
+                      <span>
+                        {l(
+                          '启用该提供商（关闭后保存不会把它重新打开，也不会被自动切换选中）',
+                          'Enable this provider (a disabled provider stays disabled when saved and is skipped during automatic switching)'
+                        )}
+                      </span>
+                    </label>
                   </>
                 )
               })()}
 
-              {modalMode === 'acp' && acpDraft && (
-                <>
-                  <div className="grid grid-cols-2 gap-3">
+              {modalMode === 'acp' && acpDraft && (() => {
+                const idInvalid = acpSubmitAttempted && !normalizeDraftId(acpDraft.id)
+                const commandInvalid = acpSubmitAttempted && !acpDraft.command.trim()
+                const envInvalidLines = parseAcpEnvText(acpDraft.envText).invalidLines
+                return (
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="flex flex-col gap-1 text-[11.5px]">
+                        <span style={{ color: 'var(--desk-text-secondary)' }}>ID</span>
+                        <input
+                          value={acpDraft.id}
+                          disabled={!acpDraft.isNew}
+                          data-modal-autofocus={acpDraft.isNew ? true : undefined}
+                          aria-invalid={idInvalid || undefined}
+                          onKeyDown={submitAcpOnEnter}
+                          onChange={(e) => setAcpDraft({ ...acpDraft, id: e.target.value })}
+                          placeholder="my-acp-agent"
+                          className="desk-field h-8 text-[12px] font-mono disabled:opacity-60"
+                        />
+                        {idInvalid && (
+                          <span className="text-[11px]" role="alert" style={{ color: 'var(--desk-danger)' }}>
+                            {l('请填写 ID', 'Please enter an ID')}
+                          </span>
+                        )}
+                      </label>
+                      <label className="flex flex-col gap-1 text-[11.5px]">
+                        <span style={{ color: 'var(--desk-text-secondary)' }}>{l('显示名称', 'Display Name')}</span>
+                        <input
+                          value={acpDraft.label}
+                          // 编辑已有智能体时 ID 不可改，焦点落在第一个可编辑输入框
+                          data-modal-autofocus={acpDraft.isNew ? undefined : true}
+                          onKeyDown={submitAcpOnEnter}
+                          onChange={(e) => setAcpDraft({ ...acpDraft, label: e.target.value })}
+                          placeholder={l('例如：OpenCode / Claude Code', 'e.g. OpenCode / Claude Code')}
+                          className="desk-field h-8 text-[12px]"
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="flex flex-col gap-1 text-[11.5px]">
+                        <span style={{ color: 'var(--desk-text-secondary)' }}>{l('启动命令 (command)', 'Command')}</span>
+                        <input
+                          value={acpDraft.command}
+                          aria-invalid={commandInvalid || undefined}
+                          onKeyDown={submitAcpOnEnter}
+                          onChange={(e) => setAcpDraft({ ...acpDraft, command: e.target.value })}
+                          placeholder="opencode / agy / dsh"
+                          className="desk-field h-8 text-[12px] font-mono"
+                        />
+                        {commandInvalid && (
+                          <span className="text-[11px]" role="alert" style={{ color: 'var(--desk-danger)' }}>
+                            {l('请填写启动命令', 'Please enter a launch command')}
+                          </span>
+                        )}
+                      </label>
+                      <label className="flex flex-col gap-1 text-[11.5px]">
+                        <span style={{ color: 'var(--desk-text-secondary)' }}>{l('参数 (args，空格分隔)', 'Arguments (space-separated)')}</span>
+                        <input
+                          value={acpDraft.argsText}
+                          onKeyDown={submitAcpOnEnter}
+                          onChange={(e) => setAcpDraft({ ...acpDraft, argsText: e.target.value })}
+                          placeholder={l('acp 或 --profile acp', 'acp or --profile acp')}
+                          className="desk-field h-8 text-[12px] font-mono"
+                        />
+                      </label>
+                    </div>
                     <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: 'var(--desk-text-secondary)' }}>ID</span>
+                      <span style={{ color: 'var(--desk-text-secondary)' }}>{l('工作目录 cwd（可选）', 'Working Directory cwd (optional)')}</span>
                       <input
-                        value={acpDraft.id}
-                        disabled={!acpDraft.isNew}
-                        onChange={(e) => setAcpDraft({ ...acpDraft, id: e.target.value })}
-                        placeholder="my-acp-agent"
-                        className="desk-field h-8 text-[12px] font-mono disabled:opacity-60"
-                      />
-                    </label>
-                    <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: 'var(--desk-text-secondary)' }}>{l('显示名称', 'Display Name')}</span>
-                      <input
-                        value={acpDraft.label}
-                        onChange={(e) => setAcpDraft({ ...acpDraft, label: e.target.value })}
-                        placeholder={l('例如：OpenCode / Claude Code', 'e.g. OpenCode / Claude Code')}
-                        className="desk-field h-8 text-[12px]"
-                      />
-                    </label>
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: 'var(--desk-text-secondary)' }}>{l('启动命令 (command)', 'Command')}</span>
-                      <input
-                        value={acpDraft.command}
-                        onChange={(e) => setAcpDraft({ ...acpDraft, command: e.target.value })}
-                        placeholder="opencode / agy / dsh"
+                        value={acpDraft.cwd}
+                        onKeyDown={submitAcpOnEnter}
+                        onChange={(e) => setAcpDraft({ ...acpDraft, cwd: e.target.value })}
+                        placeholder="E:/Project/my-repo"
                         className="desk-field h-8 text-[12px] font-mono"
                       />
                     </label>
                     <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: 'var(--desk-text-secondary)' }}>{l('参数 (args，空格分隔)', 'Arguments (space-separated)')}</span>
-                      <input
-                        value={acpDraft.argsText}
-                        onChange={(e) => setAcpDraft({ ...acpDraft, argsText: e.target.value })}
-                        placeholder={l('acp 或 --profile acp', 'acp or --profile acp')}
-                        className="desk-field h-8 text-[12px] font-mono"
+                      <span style={{ color: 'var(--desk-text-secondary)' }}>
+                        {l(
+                          `环境变量（每行 KEY=VALUE，支持 \${ENV_VAR}）`,
+                          `Environment variables (KEY=VALUE per line, supports \${ENV_VAR})`
+                        )}
+                      </span>
+                      <textarea
+                        rows={2}
+                        value={acpDraft.envText}
+                        aria-invalid={envInvalidLines.length > 0 || undefined}
+                        onChange={(e) => setAcpDraft({ ...acpDraft, envText: e.target.value })}
+                        placeholder="API_KEY=${MY_KEY}"
+                        className="desk-field text-[11.5px] font-mono resize-none"
                       />
+                      {envInvalidLines.length > 0 && (
+                        <span className="text-[11px]" role="status" style={{ color: 'var(--desk-warning)' }}>
+                          {l(
+                            '第 {lines} 行格式不正确（应为 KEY=VALUE），保存前需要修正。',
+                            'Line(s) {lines} are malformed (expected KEY=VALUE) and must be fixed before saving.',
+                            { lines: envInvalidLines.join(', ') }
+                          )}
+                        </span>
+                      )}
                     </label>
-                  </div>
-                  <label className="flex flex-col gap-1 text-[11.5px]">
-                    <span style={{ color: 'var(--desk-text-secondary)' }}>{l('工作目录 cwd（可选）', 'Working Directory cwd (optional)')}</span>
-                    <input
-                      value={acpDraft.cwd}
-                      onChange={(e) => setAcpDraft({ ...acpDraft, cwd: e.target.value })}
-                      placeholder="E:/Project/my-repo"
-                      className="desk-field h-8 text-[12px] font-mono"
-                    />
-                  </label>
-                  <label className="flex flex-col gap-1 text-[11.5px]">
-                    <span style={{ color: 'var(--desk-text-secondary)' }}>
-                      {l(
-                        `环境变量（每行 KEY=VALUE，支持 \${ENV_VAR}）`,
-                        `Environment variables (KEY=VALUE per line, supports \${ENV_VAR})`
-                      )}
-                    </span>
-                    <textarea
-                      rows={2}
-                      value={acpDraft.envText}
-                      onChange={(e) => setAcpDraft({ ...acpDraft, envText: e.target.value })}
-                      placeholder="API_KEY=${MY_KEY}"
-                      className="desk-field text-[11.5px] font-mono resize-none"
-                    />
-                  </label>
-                  <label className="flex items-center gap-2 text-[11.5px] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={acpDraft.enabled}
-                      onChange={(e) => setAcpDraft({ ...acpDraft, enabled: e.target.checked })}
-                    />
-                    <span>
-                      {l(
-                        '启用该本地 ACP 智能体（可在顶栏 Runtime 下拉与「智能体」页签中选择）',
-                        'Enable this local ACP agent (selectable in the Runtime dropdown and Agents tab)'
-                      )}
-                    </span>
-                  </label>
-                </>
-              )}
+                    <label className="flex items-center gap-2 text-[11.5px] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={acpDraft.enabled}
+                        onChange={(e) => setAcpDraft({ ...acpDraft, enabled: e.target.checked })}
+                      />
+                      <span>
+                        {l(
+                          '启用该本地 ACP 智能体（可在顶栏 Runtime 下拉与「智能体」页签中选择）',
+                          'Enable this local ACP agent (selectable in the Runtime dropdown and Agents tab)'
+                        )}
+                      </span>
+                    </label>
+                  </>
+                )
+              })()}
             </div>
+
+            {providerModalNotice.notice && (
+              <div className="px-5 pt-3 shrink-0">
+                <SettingsNoticeBar
+                  notice={providerModalNotice.notice}
+                  onDismiss={providerModalNotice.clear}
+                />
+              </div>
+            )}
 
             <div
               className="px-5 py-3 flex items-center justify-end gap-2 shrink-0"
@@ -5909,22 +8428,33 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
               {modalMode === 'acp' ? (
                 <button
                   onClick={() => void handleSaveAcp()}
-                  className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+                  disabled={savingAcp || !agentConfig}
+                  title={
+                    !agentConfig
+                      ? l('智能体配置尚未加载完成', 'The agent configuration is still loading')
+                      : undefined
+                  }
+                  className="desk-btn desk-btn-sm desk-btn-primary desk-pressable disabled:opacity-45"
                 >
+                  {savingAcp && <Loader2 size={11} className="animate-spin" />}
                   {l('保存 ACP 配置', 'Save ACP Config')}
                 </button>
               ) : (
                 <>
                   <button
                     onClick={() => void handleSaveProvider(false)}
-                    className="desk-btn desk-btn-sm desk-pressable"
+                    disabled={savingProvider}
+                    className="desk-btn desk-btn-sm desk-pressable disabled:opacity-45"
                   >
+                    {savingProvider && <Loader2 size={11} className="animate-spin" />}
                     {l('仅保存', 'Save Only')}
                   </button>
                   <button
                     onClick={() => void handleSaveProvider(true)}
-                    className="desk-btn desk-btn-sm desk-btn-primary desk-pressable"
+                    disabled={savingProvider}
+                    className="desk-btn desk-btn-sm desk-btn-primary desk-pressable disabled:opacity-45"
                   >
+                    {savingProvider && <Loader2 size={11} className="animate-spin" />}
                     {l('保存并启用', 'Save & Enable')}
                   </button>
                 </>
@@ -5933,6 +8463,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmDialog {...confirmDialogProps} />
     </div>
   )
 }

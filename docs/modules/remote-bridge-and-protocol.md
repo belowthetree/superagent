@@ -103,6 +103,13 @@ packages/builtin-plugins/src/plugin-remote-bridge/
 └── RemoteBridgeSettingsTab.tsx # 设置页「远程连接」管理标签页
 ```
 
+### 设置页交互（`RemoteBridgeSettingsTab.tsx`）
+
+- 配对邀请：宿主限制最多 5 个有效邀请，界面只保留最新一张；新建前先 `cancelPairingInvite` 作废本地已知（含 `localStorage` 记住的上一个 `inviteId`，不落盘 URI / 令牌）的旧邀请，避免触顶后无法取消；活跃邀请期间检测到新设备即标记邀请已使用。
+- 吊销设备、关闭总开关、轮换路由密钥均二次确认（`settings-ui.tsx` 的 `ConfirmDialog`）；设备权限勾选为乐观更新 + 失败回滚，请求期间禁用该设备的复选框。
+- `getConfig` / `getStatus` / `listDevices` 改 `Promise.allSettled` 逐项应用，区分「加载失败」与「暂无设备 / 已关闭」；保存计数用计数器而非布尔，端口与监听地址本地校验（不再静默改写）；「允许局域网直连」直接绑定 `config.allowLanDirect`。
+- 已知缺口（需宿主侧配合）：没有「列出有效邀请」接口；`rotateRelayRoute` 不作废已有邀请；`revokeDevice` / `cancelPairingInvite` 只返回 boolean；触顶等错误为硬编码中文。
+
 ### 安全与 ACL 机制（`acl.ts`）
 
 - 默认关闭（`DEFAULT_REMOTE_BRIDGE_CONFIG.enabled = false`），需用户在设置页主动开启。
