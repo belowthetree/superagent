@@ -4,16 +4,32 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-An **AI-native microkernel desktop shell** for Windows 11, uniting smart-first spatial window management, multi-router agent orchestration, and tiered sandboxed widgets.
+**superagent — A Next-Generation Way to Collaborate with Agents.** An AI-native microkernel desktop shell for Windows 11 where multi-router agents autonomously maintain and evolve projects, everyday interaction centers on Agent conversation, and every app and capability is a modular plugin.
 
 ![superagent](./docs/assets/poster.png)
 
-## Core Features
+## Core Capabilities
 
-- **Smart-First Spatial Desktop (`agent-deck`)**: Keeps Agent Home centered while external windows stack cleanly into a navigable card deck (`Win + ← / →`), supports floating parked thumbnails (`Win + ↑` / `Win + W`), quick switch to chat (`Win + S`), flat show-desktop (`Win + D`), Spotlight (`Alt + Space`), Launchpad (`Win`), a three-column parchment file explorer (`Win + E`), and edge pull-down drawers — backed by the native C hook `sa-key-hook.exe` and a hardware panic hatch (`Ctrl + Alt + Shift + Esc`).
-- **Unified Desktop Agent (Builtin LLM · ACP · MCP)**: Multi-workspace sessions with archive/restore, `Ctrl + Tab` recent session switcher, slash commands (`/new`, `/clear`, `/compact`, `/memory`, `/settings`), usage tracking, and tiered tool approvals. Connects DeepSeek / OpenAI / Anthropic / Google / Ollama, external ACP agents (`opencode` / `agy` / `dsh` / `codex`), and bidirectional MCP (Loopback + Streamable HTTP Server).
-- **Multi-Router Agents, Triggers, Hooks & Memory**: Scoped router agents (`router.*` tools & skills), pluggable triggers (built-in `git.local`, `github.repo`, and sandboxed plugin triggers), 8-point & command hooks (distilling 20-line router long-term memory in the background on `/new`/`/clear` and locking snapshots per session), plus a three-lane Router Viewer (`Hook` · `Working Agent` · `Progress`) with collapsible finished CI runs.
-- **Dual Cordis Microkernel & Tiered Sandbox**: In-process hot-rebootable host/client kernels, Tier 1 widgets (`esbuild` JIT + `iframe` + `node:vm`), Tier 2 heavy widgets (`WebContentsView` + `utilityProcess`), `.deskp` v2 prebuilt bundles, and an AI widget creation / self-healing studio.
+### 1. Autonomous Maintenance & Development (Triggers · Hooks · Multi-Router Scheduling)
+
+- **Pluggable Triggers**: Built-in `git.local` (commits and workspace status), `github.repo` (CI runs and jobs), and sandboxed plugin triggers (`plugin.*`). External events are strictly wrapped and escaped inside `<trigger_event nonce="...">` security fences.
+- **8-Point & Command Hook Engine (`RouterHookEngine`)**: Covers `before-trigger` / `before-route` / `before-dispatch` / `after-dispatch` / `after-run` / `on-error` plus `before-command` / `after-command`, with runtime enable/disable toggles and `continue / patch / drop / block` interception. On `/new` and `/clear`, a background distiller compresses **20-line router long-term memory** and injects it on the next session's first turn behind a `4000ms` readiness barrier.
+- **Scoped Multi-Router Scheduling & Tri-Lane Viewer**: Orchestrates collaboration with `ScopeGuard` (`realpath` workspace isolation), deadlock-guarded `AgentCommBus` cross-session/cross-router messaging, progressive skills (built-in guides + custom `SKILL.md`), and `38` `router.*` tools. The **three-lane Router Viewer** (`Hook` · `Working Agent` · `Progress`, finished CI folded by default) and the top edge notification drawer surface the full loop from trigger to green regression.
+
+### 2. Agent-First Conversational Experience
+
+- **Smart-First Spatial Desktop (`agent-deck`)**: Keeps Agent Home centered (`Win + S`) while external windows stack cleanly into a navigable right-hand card deck (`Win + ← / →`), paired with top-right parked thumbnails (`Win + ↑` / `Win + W`), Spotlight search (`Alt + Space`, `Ctrl + Enter` asks the default search router), Launchpad (`Win`), a three-column file explorer (`Win + E`), and native voice transcription (DeepSeek ASR / `dsh` login) — backed by the native C hook `sa-key-hook.exe` and hardware panic hatch (`Ctrl + Alt + Shift + Esc`).
+- **Multi-Runtime Sessions & Bidirectional MCP**: Group multiple Agent tabs inside a single session (`grp-...`, `Alt + 1..9` to switch), run Builtin LLMs (DeepSeek / OpenAI / Anthropic / Google / Ollama) alongside external ACP agents (`opencode` / `agy` / `dsh`) and Codex, and unify tools over bidirectional MCP (`superagent-host` loopback + Streamable HTTP Server). Includes `@` file mentions, slash commands (`/new`, `/clear`, `/compact`, `/memory`, `/settings`), `Shift + Tab` mode and approval cycling, and context-window usage tracking.
+- **On-Demand Dynamic Split Panes & Remote Collaboration**: Click file links, code blocks, or diffs right inside chat to open the dynamic split pane (`Ctrl + \`) for Unified/Split Diff, Markdown/Mermaid, images, and structured logs without leaving context. Stay connected from Android APK clients over Noise `NK` E2EE, Ed25519 device auth, and a zero-knowledge relay.
+
+### 3. Everything Is a Plugin: Dual Cordis Microkernel & Tiered Sandbox
+
+- **Dual Cordis Microkernel**: Both Main and Renderer run `@deepseek-ai/cordis` kernels with `desk.bundle.yml` + `desk.patch.yml` config overlays, atomic writes, watchdog rollback, and in-process hot reboot.
+- **Three-Tier Isolation (Tier 0 / Tier 1 / Tier 2)**:
+  - **Tier 0 Built-In Core Plugins**: Window manager (`agent-deck` / Dwindle `tiling` / `grid` / `free` / `monocle`), three-column file explorer, Spotlight, Launchpad, status bar, wallpaper, voice ASR, LLM / multi-router, and remote bridge are all loaded as modular plugins.
+  - **Tier 1 Lightweight Sandbox Widgets (`source-jit` / `.deskp` v1)**: Single-file React 19 TSX compiled in-memory by the built-in `esbuild` JIT and rendered in `plugin://` `iframe`s; powers the **conversational AI widget self-healing pipeline** (`widget.create`: contract inspection → codegen → JIT compile → `1500ms` hidden trial mount with up to 3 auto-heal rounds → atomic hot mount).
+  - **Tier 2 Isolated Heavy Plugins (`prebuilt-bundle` / `.deskp` v2)**: Dedicated `WebContentsView` + `utilityProcess` (restricted `node:vm` with `--permission`), static lexical scanning, `16` least-privilege permissions, and heartbeat-driven hang circuit breaking.
+- **Mount Modes & Ecosystem Extensions**: Supports `canvas-widget` desktop widgets and `edge-dock` top pull-down drawers, and natively exposes `routerTriggers`, `routerDetailViews`, and `agentTools` extension slots.
 
 ## Key Shortcuts
 
@@ -28,6 +44,8 @@ An **AI-native microkernel desktop shell** for Windows 11, uniting smart-first s
 | `Win` | Open Launchpad app panel |
 | `Alt + Space` | Toggle Spotlight search (`Ctrl + Enter` asks the search router) |
 | `Alt + A` / `Alt + E` | Open Agent overlay / toggle desktop edit mode |
+| `Alt + 1..9` | Switch tabs inside a multi-agent session group |
+| `Ctrl + \` | Toggle / switch session dynamic split pane |
 | `Ctrl + Tab` | Switch between recent Agent sessions |
 | `Ctrl + L` | Quick focus chat input box |
 | `Shift + Tab` | Cycle agent mode / approval policy in the chat input |
@@ -39,23 +57,24 @@ Requires **Windows 11**, **Node.js >= 22**, **pnpm**, and **MinGW-w64 `gcc`** or
 
 ```bash
 pnpm install
-pnpm dev        # Build shared runtime, native hook, and start Electron
+pnpm dev        # Build shared runtime, compile native components, and start Electron
 pnpm build      # Full production build
 pnpm typecheck  # Type-check node & web configs
 pnpm test       # Run Vitest suite
 ```
 
-> Exit any running `superagent` instance before rebuilding if you modified `packages/host-kernel/native/key-hook.c`, so `sa-key-hook.exe` is not locked.
+> Exit any running `superagent` instance before rebuilding if you modified `packages/host-kernel/native/key-hook.c`, so `sa-key-hook.exe` is not locked. Rust (`cargo` / `rustc`) is optional for the `native/` core (`sa-native-core.exe`); build scripts automatically skip it when absent.
 
 ## Architecture, Structure & Release
 
 Architecture & module reference index: [`docs/README.md`](./docs/README.md) (structure, dependency graphs, runtime topology & 9 module docs, in Chinese)
 
-Topic design docs index (18 guides, in Chinese): [`docs/设计方案.md`](./docs/设计方案.md)
+Topic design docs index (21 guides, in Chinese): [`docs/设计方案.md`](./docs/设计方案.md)
 
 ```text
 superagent/
-├── docs/                # Architecture/module docs (README.md, modules/), design guides (01~18) & poster
+├── docs/                # Architecture/module docs (README.md, modules/), design guides (01~21) & poster
+├── native/              # Rust native core workspace (optional, builds sa-native-core.exe)
 ├── packages/
 │   ├── shared/          # Schemas, RPC protocol, layout math & router/remote contracts
 │   ├── host-kernel/     # Cordis host kernel, IPC, JIT, sandbox host, OSBridge & key-hook.c

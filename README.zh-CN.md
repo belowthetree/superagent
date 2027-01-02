@@ -4,16 +4,32 @@
 
 [English](./README.md) | **简体中文**
 
-面向 Windows 11 的 **AI 原生微内核桌面壳**，融合智能优先空间窗口管理、多路由智体编排与分级插件沙箱。
+**superagent——新一代智能体协作方式。** 面向 Windows 11 的 AI 原生微内核桌面壳：让项目通过多路由自动维护与演化，让桌面交互回到以 Agent 对话为核心，并让一切应用与功能皆为可插拔、可自愈的插件。
 
 ![superagent](./docs/assets/poster.png)
 
-## 核心特性
+## 核心能力
 
-- **智能优先空间桌面（`agent-deck`）**：智体主页居中，外部窗口卡片化堆叠翻页（`Win + ← / →`），支持右上角窗口挂起小窗（`Win + ↑` / `Win + W`）、快速切换到聊天界面（`Win + S`）、轻拟物显桌面（`Win + D`）、Spotlight 搜索（`Alt + Space`）、启动台（`Win`）、三栏羊皮纸文件浏览器（`Win + E`）与边缘下拉抽屉；配合独立 C 钩子 `sa-key-hook.exe` 与硬件级逃生舱（`Ctrl + Alt + Shift + Esc`）。
-- **统一桌面智体（Builtin LLM · ACP · MCP）**：支持工作区与会话归档/恢复、`Ctrl + Tab` 最近会话切换、斜杠指令（`/new`、`/clear`、`/compact`、`/memory`、`/settings`）、用量监控与分层审批；兼容 DeepSeek / OpenAI / Anthropic / Google / Ollama、外部 ACP 智能体（`opencode` / `agy` / `dsh` / `codex`）及双向 MCP（Loopback + Streamable HTTP Server）。
-- **多路由 Agent、触发器、Hook 与长期记忆**：作用域受控的路由 Agent（`router.*` 工具与技能指引）、可插拔触发器（内置 `git.local`、`github.repo` 与插件扩展）、8 埋点及指令 Hook（`/new`、`/clear` 后台蒸馏 20 行路由长期记忆并在新会话锁定注入），以及三轨路由查看器（`Hook` · `Working Agent` · `Progress`，已结束 CI 默认折叠）。
-- **双端 Cordis 微内核与分级沙箱**：支持进程内热重启宿主/渲染双核；Tier 1（`esbuild` JIT + `iframe` + `node:vm`）与 Tier 2（`WebContentsView` + `utilityProcess`）分级隔离；支持 `.deskp` v2 预构建插件包与 AI 造物自愈工作台。
+### 1. 路由驱动的自动维护与开发（触发器 · Hook · 多智体调度）
+
+- **可插拔触发器（Triggers）**：内置 `git.local`（提交与工作区状态）、`github.repo`（CI Runs / Jobs）及沙箱插件扩展触发器（`plugin.*`），外部事件统一经 `<trigger_event nonce="...">` 安全围栏转义隔离。
+- **八大埋点与指令 Hook 引擎（`RouterHookEngine`）**：覆盖 `before-trigger` / `before-route` / `before-dispatch` / `after-dispatch` / `after-run` / `on-error` 与 `before-command` / `after-command`，支持动态启停与 `continue / patch / drop / block` 拦截；执行 `/new`、`/clear` 时在后台异步蒸馏 **20 行路由长期记忆**，并在新会话首轮经 `4000ms` 就绪屏障自动注入。
+- **受控多路由调度与三轨查看器**：基于 `ScopeGuard`（`realpath` 工作区硬隔离）、防死锁 `AgentCommBus` 跨会话/跨路由通信总线、渐进式技能系统（内置指引 + 自定义 `SKILL.md`）与 `38` 项 `router.*` 工具自动编排协作；**三轨路由查看器**（`Hook` · `Working Agent` · `Progress`，已结束 CI 默认折叠）与顶部下拉通知中心实时呈现从触发到修复回归的完整闭环。
+
+### 2. 以 Agent 对话为主的交互体验
+
+- **智能优先空间桌面（`agent-deck`）**：智体主页居中常驻（`Win + S`），外部窗口卡片化堆叠于右侧翻页（`Win + ← / →`），配合右上角挂起小窗（`Win + ↑` / `Win + W`）、Spotlight 全局搜索（`Alt + Space`，`Ctrl + Enter` 直达默认搜索路由）、启动台（`Win`）、三栏文件浏览器（`Win + E`）与原生语音输入转写（DeepSeek ASR / `dsh` 登录），底层由独立原生钩子 `sa-key-hook.exe` 与硬件级逃生舱（`Ctrl + Alt + Shift + Esc`）保障。
+- **多运行时会话与双向 MCP**：单会话支持多 Agent 页签组（`grp-...`，`Alt + 1..9` 切换），并行调度 Builtin 大模型（DeepSeek / OpenAI / Anthropic / Google / Ollama）、外部 ACP 智能体（`opencode` / `agy` / `dsh`）与 Codex，并通过双向 MCP（`superagent-host` 环回 + Streamable HTTP Server）统一工具生态；支持 `@` 文件引用、斜杠指令（`/new`、`/clear`、`/compact`、`/memory`、`/settings`）、`Shift + Tab` 模式与分层审批切换、上下文用量监控。
+- **按需动态分栏与离座协同**：点击对话中的文件链接、代码块或 Diff 即可在右侧展开动态分栏（`Ctrl + \`），即时审阅 Unified/Split Diff、Markdown / Mermaid、图片与结构化日志而无需离开上下文；通过 Noise `NK` 端到端加密、Ed25519 设备鉴权、零知识中继与 Android APK 支持移动端随时查看与审批。
+
+### 3. 强大的插件系统：一切应用、一切功能皆插件
+
+- **双端 Cordis 微内核**：主进程与渲染进程均基于 `@deepseek-ai/cordis` 装配，支持 `desk.bundle.yml` + `desk.patch.yml` 配置叠加、原子写盘、看门狗回滚与进程内热重启。
+- **三级隔离体系（Tier 0 / Tier 1 / Tier 2）**：
+  - **Tier 0 官方核心内置**：窗口管理（`agent-deck` / Dwindle `tiling` / `grid` / `free` / `monocle`）、三栏文件浏览器、Spotlight、启动台、顶栏状态栏、壁纸、语音转写、LLM / 多路由与远程网桥全部以模块化插件按需加载。
+  - **Tier 1 轻量沙箱挂件（`source-jit` / `.deskp` v1）**：单文件 React 19 TSX 经主进程内置 `esbuild` 内存 JIT 转译并运行于 `plugin://` `iframe`；支持**对话式 AI 造挂件自愈管线**（`widget.create`：契约自省 → 生成源码 → JIT 编译 → `1500ms` 隐藏试挂载与最多 3 轮自动修复 → 落盘热挂载）。
+  - **Tier 2 独立进程重型插件（`prebuilt-bundle` / `.deskp` v2）**：独立 `WebContentsView` + `utilityProcess`（受限 `node:vm` 与 `--permission`），结合静态词法扫描、`16` 项最小权限授权与心跳卡死熔断。
+- **多形态挂载与生态扩展**：支持 `canvas-widget` 桌面画布挂件、`edge-dock` 顶部贴边下拉抽屉，并原生开放 `routerTriggers`、`routerDetailViews` 与 `agentTools` 扩展槽位。
 
 ## 常用快捷键
 
@@ -23,11 +39,13 @@
 | `Shift + Win + ← / →` | 将当前窗口直接移至左/右相邻显示器（屏幕工作区），无相邻屏时循环切换 |
 | `Win + ↑` / `Win + W` | 将当前窗口挂起至右上角 / 切换聚焦至挂起小窗 |
 | `Win + S` | 快速切换到智体聊天界面 |
-| `Win + D` | 显示轻拟物桌面 / 还原外部窗口 |
+| `Win + D` | 扁平化显示桌面 / 还原外部窗口 |
 | `Win + E` | 呼出 / 隐藏独立羊皮纸文件浏览器牌堆 |
 | `Win` | 打开启动台应用面板 |
 | `Alt + Space` | 打开 Spotlight 搜索（`Ctrl + Enter` 向搜索路由提问） |
 | `Alt + A` / `Alt + E` | 呼出智体浮层 / 切换桌面编辑模式 |
+| `Alt + 1..9` | 切换多 Agent 会话组内的页签 |
+| `Ctrl + \` | 展开 / 切换会话右侧动态分栏 |
 | `Ctrl + Tab` | 在最近会话间快速切换 |
 | `Ctrl + L` | 聊天界面快速聚焦到输入框 |
 | `Shift + Tab` | 聊天输入框内快速循环切换智能体模式 / 审批策略 |
@@ -39,23 +57,24 @@
 
 ```bash
 pnpm install
-pnpm dev        # 构建共享运行时、编译原生钩子并启动 Electron
+pnpm dev        # 构建共享运行时、编译原生组件并启动 Electron
 pnpm build      # 完整生产构建
 pnpm typecheck  # 类型检查（node & web）
 pnpm test       # 运行 Vitest 测试
 ```
 
-> 若修改了 `packages/host-kernel/native/key-hook.c`，请先退出正在运行的 `superagent` 实例再构建，避免 `sa-key-hook.exe` 被占用。
+> 若修改了 `packages/host-kernel/native/key-hook.c`，请先退出正在运行的 `superagent` 实例再构建，避免 `sa-key-hook.exe` 被占用。如需启用 `native/` 下的 Rust 原生底座（`sa-native-core.exe`），可额外安装 Rust 工具链（`cargo` / `rustc`）；缺失时构建脚本会自动跳过。
 
 ## 架构文档、目录与发版
 
 架构与模块文档总入口：[`docs/README.md`](./docs/README.md)（含目录结构、模块依赖图、运行时拓扑与 9 篇模块参考文档）
 
-专题设计文档索引（18 篇专题）：[`docs/设计方案.md`](./docs/设计方案.md)
+专题设计文档索引（21 篇专题）：[`docs/设计方案.md`](./docs/设计方案.md)
 
 ```text
 superagent/
-├── docs/                # 架构与模块文档（README.md、modules/）、专题设计（01~18）与海报
+├── docs/                # 架构与模块文档（README.md、modules/）、专题设计（01~21）与海报
+├── native/              # Rust 原生底座工作区（可选，编译为 sa-native-core.exe）
 ├── packages/
 │   ├── shared/          # 共享 Schema、RPC 协议、布局算法与路由/远程契约
 │   ├── host-kernel/     # Cordis 宿主微内核、IPC、JIT、沙箱宿主、OSBridge 与 key-hook.c
