@@ -575,6 +575,364 @@ describe('Phase 34 M3 · VAD 起音保护与音频采集回退/音轨释放', ()
     expect(vad4.pushFrame(0.0, 5000)).toBe('stop-max-duration')
   })
 
+  it('stops on silence with an adaptive threshold when the noise floor sits above the absolute threshold', async () => {
+    const captureModPath: string = '../packages/builtin-plugins/src/plugin-voice/audio-capture'
+    const { VoiceActivityDetector } = (await import(captureModPath)) as {
+      VoiceActivityDetector: new (opts: {
+        enabled: boolean
+        speechThresholdRms: number
+        silenceMs: number
+        minSpeechOnsetMs?: number
+        noSpeechTimeoutMs?: number
+        maxDurationMs?: number
+      }) => {
+        spoken: boolean
+        pushFrame(rms: number, nowMs: number): string
+      }
+    }
+
+    const vad = new VoiceActivityDetector({
+      enabled: true,
+      speechThresholdRms: 0.025,
+      silenceMs: 1000,
+    })
+    let t = 0
+
+    // 1) AGC 把底噪抬到 0.03（高于绝对阈值 0.025）：起音只看绝对阈值，200ms 后进入已开口态
+    for (let i = 0; i < 5; i += 1) {
+      expect(vad.pushFrame(0.03, t)).toBe('continue')
+      t += 100
+    }
+    expect(vad.spoken).toBe(true)
+
+    // 2) 说话 1s（0.12 / 0.15 交替）：自适应门限低于语音电平，不会误判为静音
+    for (let i = 0; i < 10; i += 1) {
+      expect(vad.pushFrame(i % 2 === 0 ? 0.12 : 0.15, t)).toBe('continue')
+      t += 100
+    }
+
+    // 3) 回到 0.03 的底噪：门限 = 底噪 + 0.3 × (峰值 − 底噪) 高于底噪，静默满 1s 后 stop-silence
+    const decisions: string[] = []
+    for (let i = 0; i < 12; i += 1) {
+      decisions.push(vad.pushFrame(0.03, t))
+      t += 100
+    }
+    expect(decisions.slice(0, 9).every((d) => d === 'continue')).toBe(true)
+    expect(decisions).toContain('stop-silence')
+  })
+
+  it('tolerates inter-syllable dips during onset while still rejecting isolated clicks', async () => {
+    const captureModPath: string = '../packages/builtin-plugins/src/plugin-voice/audio-capture'
+    const { VoiceActivityDetector } = (await import(captureModPath)) as {
+      VoiceActivityDetector: new (opts: {
+        enabled: boolean
+        speechThresholdRms: number
+        silenceMs: number
+        minSpeechOnsetMs?: number
+        noSpeechTimeoutMs?: number
+        maxDurationMs?: number
+      }) => {
+        spoken: boolean
+        pushFrame(rms: number, nowMs: number): string
+      }
+    }
+
+    // 1) 100ms worklet chunk 序列：中间夹 1 帧轻辅音/短停顿（<= 200ms），仍能累计进入已开口态并停录
+    const workletVad = new VoiceActivityDetector({
+      enabled: true,
+      speechThresholdRms: 0.025,
+      silenceMs: 1000,
+    })
+    expect(workletVad.pushFrame(0.06, 0)).toBe('continue')
+    expect(workletVad.pushFrame(0.06, 100)).toBe('continue')
+    expect(workletVad.pushFrame(0.004, 200)).toBe('continue')
+    expect(workletVad.pushFrame(0.06, 300)).toBe('continue')
+    expect(workletVad.spoken).toBe(true)
+    const workletDecisions: string[] = []
+    for (let t = 400; t <= 1400; t += 100) {
+      workletDecisions.push(workletVad.pushFrame(0.002, t))
+    }
+    expect(workletDecisions.slice(0, 9).every((d) => d === 'continue')).toBe(true)
+    expect(workletDecisions).toContain('stop-silence')
+
+    // 2) 40ms MediaRecorder 帧序列：音节间短停顿（80ms）不打断起音累计
+    const mrVad = new VoiceActivityDetector({
+      enabled: true,
+      speechThresholdRms: 0.025,
+      silenceMs: 1000,
+    })
+    const mrFrames: Array<[number, number]> = [
+      [0, 0.05],
+      [40, 0.05],
+      [80, 0.05],
+      [120, 0.005],
+      [160, 0.005],
+      [200, 0.05],
+      [240, 0.05],
+      [280, 0.05],
+    ]
+    for (const [t, rms] of mrFrames) {
+      expect(mrVad.pushFrame(rms, t)).toBe('continue')
+    }
+    expect(mrVad.spoken).toBe(true)
+    let mrStopped = false
+    for (let t = 320; t <= 1400; t += 40) {
+      if (mrVad.pushFrame(0.002, t) === 'stop-silence') {
+        mrStopped = true
+        break
+      }
+    }
+    expect(mrStopped).toBe(true)
+
+    // 3) 两声孤立短噪声（< 180ms）间隔 > 200ms，不能进入已开口态
+    const clickVad = new VoiceActivityDetector({
+      enabled: true,
+      speechThresholdRms: 0.025,
+      silenceMs: 1000,
+    })
+    expect(clickVad.pushFrame(0.09, 0)).toBe('continue')
+    expect(clickVad.pushFrame(0.09, 80)).toBe('continue')
+    expect(clickVad.pushFrame(0.002, 160)).toBe('continue')
+    expect(clickVad.pushFrame(0.002, 320)).toBe('continue')
+    expect(clickVad.pushFrame(0.002, 420)).toBe('continue')
+    expect(clickVad.pushFrame(0.09, 500)).toBe('continue')
+    expect(clickVad.pushFrame(0.09, 580)).toBe('continue')
+    expect(clickVad.pushFrame(0.002, 660)).toBe('continue')
+    expect(clickVad.spoken).toBe(false)
+  })
+
+  it('detects quiet-mic speech below the default absolute threshold including immediate speech at t=0', async () => {
+    const captureModPath: string = '../packages/builtin-plugins/src/plugin-voice/audio-capture'
+    const { VoiceActivityDetector } = (await import(captureModPath)) as {
+      VoiceActivityDetector: new (opts: {
+        enabled: boolean
+        speechThresholdRms: number
+        silenceMs: number
+        minSpeechOnsetMs?: number
+        noSpeechTimeoutMs?: number
+        maxDurationMs?: number
+      }) => {
+        spoken: boolean
+        pushFrame(rms: number, nowMs: number): string
+      }
+    }
+
+    // Case A: 先 300ms 静音（0.001），再轻声说话（0.015 < 0.025），最后回到静音停录
+    const vadA = new VoiceActivityDetector({
+      enabled: true,
+      speechThresholdRms: 0.025,
+      silenceMs: 1000,
+    })
+    let t = 0
+    for (let i = 0; i < 4; i += 1) {
+      expect(vadA.pushFrame(0.001, t)).toBe('continue')
+      t += 100
+    }
+    for (let i = 0; i < 10; i += 1) {
+      expect(vadA.pushFrame(0.015, t)).toBe('continue')
+      t += 100
+    }
+    expect(vadA.spoken).toBe(true)
+    const decisionsA: string[] = []
+    for (let i = 0; i < 12; i += 1) {
+      decisionsA.push(vadA.pushFrame(0.001, t))
+      t += 100
+    }
+    expect(decisionsA).not.toContain('cancel-no-speech')
+    expect(decisionsA).toContain('stop-silence')
+
+    // Case B: t=0 立刻轻声说话 1s（0.015），说完回到 0.001 静音：回溯起音检测触发 stop-silence
+    const vadB = new VoiceActivityDetector({
+      enabled: true,
+      speechThresholdRms: 0.025,
+      silenceMs: 1000,
+    })
+    t = 0
+    const decisionsB: string[] = []
+    for (let i = 0; i < 10; i += 1) {
+      decisionsB.push(vadB.pushFrame(0.015, t))
+      t += 100
+    }
+    for (let i = 0; i < 12; i += 1) {
+      decisionsB.push(vadB.pushFrame(0.001, t))
+      t += 100
+    }
+    expect(vadB.spoken).toBe(true)
+    expect(decisionsB).not.toContain('cancel-no-speech')
+    expect(decisionsB).toContain('stop-silence')
+  })
+
+  it('does not cut off normal speech after a loud transient or during sustained speech', async () => {
+    const captureModPath: string = '../packages/builtin-plugins/src/plugin-voice/audio-capture'
+    const { VoiceActivityDetector } = (await import(captureModPath)) as {
+      VoiceActivityDetector: new (opts: {
+        enabled: boolean
+        speechThresholdRms: number
+        silenceMs: number
+        minSpeechOnsetMs?: number
+        noSpeechTimeoutMs?: number
+        maxDurationMs?: number
+      }) => {
+        spoken: boolean
+        pushFrame(rms: number, nowMs: number): string
+      }
+    }
+
+    // 1) 安静底噪 0.002 -> 单次大声/咳嗽 0.30 -> 正常音量 0.05 持续 1.5s，不能误切
+    const transientVad = new VoiceActivityDetector({
+      enabled: true,
+      speechThresholdRms: 0.025,
+      silenceMs: 1000,
+    })
+    let t = 0
+    for (let i = 0; i < 4; i += 1) {
+      expect(transientVad.pushFrame(0.002, t)).toBe('continue')
+      t += 100
+    }
+    for (let i = 0; i < 3; i += 1) {
+      expect(transientVad.pushFrame(0.3, t)).toBe('continue')
+      t += 100
+    }
+    expect(transientVad.spoken).toBe(true)
+    for (let i = 0; i < 15; i += 1) {
+      expect(transientVad.pushFrame(0.05, t)).toBe('continue')
+      t += 100
+    }
+    const transientStop: string[] = []
+    for (let i = 0; i < 12; i += 1) {
+      transientStop.push(transientVad.pushFrame(0.002, t))
+      t += 100
+    }
+    expect(transientStop).toContain('stop-silence')
+
+    // 2) 长句（超过窗口时长）：底噪帧滚出窗口后音量略降（0.12 -> 0.08），不能误切
+    const longVad = new VoiceActivityDetector({
+      enabled: true,
+      speechThresholdRms: 0.025,
+      silenceMs: 1000,
+    })
+    t = 0
+    for (let i = 0; i < 4; i += 1) {
+      expect(longVad.pushFrame(0.002, t)).toBe('continue')
+      t += 100
+    }
+    for (let i = 0; i < 30; i += 1) {
+      expect(longVad.pushFrame(0.12, t)).toBe('continue')
+      t += 100
+    }
+    for (let i = 0; i < 15; i += 1) {
+      expect(longVad.pushFrame(0.08, t)).toBe('continue')
+      t += 100
+    }
+    const longStop: string[] = []
+    for (let i = 0; i < 12; i += 1) {
+      longStop.push(longVad.pushFrame(0.002, t))
+      t += 100
+    }
+    expect(longStop).toContain('stop-silence')
+  })
+
+  it('falls back to MediaRecorder with fftSize 2048 and silent gain destination when worklet addModule throws AbortError', async () => {
+    const captureModPath: string = '../packages/builtin-plugins/src/plugin-voice/audio-capture'
+    const { createAudioCaptureSession } = (await import(captureModPath)) as {
+      createAudioCaptureSession: (opts: Record<string, unknown>) => Promise<{
+        pipeline: string
+        stop: () => Promise<unknown>
+        dispose: () => Promise<void>
+      }>
+    }
+
+    const track = {
+      id: 'trk-abort-fallback',
+      readyState: 'live',
+      stop: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      getSettings: () => ({ deviceId: 'mic-default' }),
+    }
+    const stream = {
+      getTracks: () => [track],
+      getAudioTracks: () => [track],
+    }
+    const destination = { id: 'dest' }
+    const gainConnect = vi.fn()
+    const gainDisconnect = vi.fn()
+    const silentGain = { gain: { value: 1 }, connect: gainConnect, disconnect: gainDisconnect }
+    const analyserConnect = vi.fn()
+    const analyserDisconnect = vi.fn()
+    const analyser = {
+      fftSize: 0,
+      connect: analyserConnect,
+      disconnect: analyserDisconnect,
+      getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0),
+    }
+    const sourceConnect = vi.fn()
+    const closeMock = vi.fn(async () => undefined)
+
+    vi.stubGlobal('window', {
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    })
+    vi.stubGlobal('navigator', {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => stream),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    })
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        state = 'running'
+        destination = destination
+        audioWorklet = {
+          addModule: async () => {
+            const err = new Error('The user aborted a request')
+            err.name = 'AbortError'
+            throw err
+          },
+        }
+        createMediaStreamSource = () => ({ connect: sourceConnect, disconnect: vi.fn() })
+        createAnalyser = () => analyser
+        createGain = () => silentGain
+        close = closeMock
+      }
+    )
+    vi.stubGlobal('AudioWorkletNode', class {})
+    vi.stubGlobal(
+      'MediaRecorder',
+      class {
+        state = 'recording'
+        mimeType = 'audio/webm'
+        ondataavailable: unknown = null
+        start = vi.fn()
+        stop = vi.fn(() => {
+          this.state = 'inactive'
+        })
+        addEventListener = vi.fn()
+      }
+    )
+
+    const session = await createAudioCaptureSession({
+      maxDurationSeconds: 30,
+      vad: { enabled: true, speechThresholdRms: 0.025, silenceMs: 1400 },
+    })
+    expect(session.pipeline).toBe('mediarecorder')
+    expect(analyser.fftSize).toBe(2048)
+    expect(sourceConnect).toHaveBeenCalledWith(analyser)
+    expect(silentGain.gain.value).toBe(0)
+    expect(analyserConnect).toHaveBeenCalledWith(silentGain)
+    expect(gainConnect).toHaveBeenCalledWith(destination)
+
+    await session.dispose()
+    expect(gainDisconnect).toHaveBeenCalledTimes(1)
+    expect(analyserDisconnect).toHaveBeenCalledTimes(1)
+    expect(track.stop).toHaveBeenCalledTimes(1)
+    expect(closeMock).toHaveBeenCalledTimes(1)
+  })
+
   it('stops tracks on mid-flight abort, falls back from missing preferredDeviceId, and falls back to MediaRecorder when AudioWorklet fails', async () => {
     const captureModPath: string = '../packages/builtin-plugins/src/plugin-voice/audio-capture'
     const { createAudioCaptureSession } = (await import(captureModPath)) as {
@@ -882,6 +1240,7 @@ describe('Phase 34 M3 · Review 回归保障 (P1-1~P1-3 / P2-1~P2-2)', () => {
     expect(resolveVoiceButtonClickAction('error', 'api-key-invalid')).toBe('voice-settings')
     expect(resolveVoiceButtonClickAction('error', 'mic-denied')).toBe('mic-privacy')
     expect(resolveVoiceButtonClickAction('error', 'timeout')).toBe('toggle')
+    expect(resolveVoiceButtonClickAction('error', 'no-speech')).toBe('toggle')
     expect(resolveVoiceButtonClickAction('idle', null)).toBe('toggle')
     expect(resolveVoiceButtonClickAction('recording', null)).toBe('toggle')
 

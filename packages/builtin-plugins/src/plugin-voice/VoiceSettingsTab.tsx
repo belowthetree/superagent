@@ -1335,8 +1335,8 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({ rpc }) => {
               style={{ color: 'var(--desk-text-secondary)' }}
             >
               {l(
-                '检测到开口后再持续静音达到阈值时自动结束录音并转写。',
-                'Automatically stops recording and transcribes after sustained silence following speech.'
+                '检测到开口后再持续静音达到阈值时自动结束录音并转写。起音与静音判定均会按环境底噪自适应，低增益安静麦克风与被自动增益抬高的底噪都能正常识别并停录。',
+                'Automatically stops recording and transcribes after sustained silence following speech. Both onset and silence detection adapt to the ambient noise floor, so quiet low-gain mics and AGC-boosted noise floors both detect speech and stop cleanly.'
               )}
             </div>
           </div>

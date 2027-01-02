@@ -19,6 +19,10 @@ import {
   type AudioCaptureSession,
   type VadDecision,
 } from './audio-capture'
+import { useI18n } from '../i18n'
+
+/** 渲染端可见的语音错误码：宿主错误码 + 麦克风权限 / 设备丢失 / 未检测到人声（纯前端提示）。 */
+export type VoiceCaptureErrorCode = SpeechFailureCode | 'mic-denied' | 'device-lost' | 'no-speech'
 
 export interface VoiceRpcLike {
   invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T>
@@ -120,7 +124,7 @@ export type VoiceButtonClickAction = 'voice-settings' | 'mic-privacy' | 'toggle'
 
 export function resolveVoiceButtonClickAction(
   visualPhase: VoiceButtonVisualPhase,
-  errorCode: SpeechFailureCode | 'mic-denied' | 'device-lost' | null
+  errorCode: VoiceCaptureErrorCode | null
 ): VoiceButtonClickAction {
   if (visualPhase === 'unconfigured') return 'voice-settings'
   if (visualPhase === 'error') {
@@ -316,7 +320,7 @@ export interface VoiceCaptureHandle {
   credentialsReady: boolean
   phase: VoiceSessionPhase
   visualPhase: VoiceButtonVisualPhase
-  errorCode: SpeechFailureCode | 'mic-denied' | 'device-lost' | null
+  errorCode: VoiceCaptureErrorCode | null
   errorMessage: string | null
   triggerSource: VoiceTriggerSource | null
   isActive: boolean
@@ -331,10 +335,11 @@ export interface VoiceCaptureHandle {
 
 export function useVoiceCapture(options: UseVoiceCaptureOptions): VoiceCaptureHandle {
   const { rpc, source, ownerWindowRole, ownerDisplayId, autoDeliver = true } = options
+  const { l } = useI18n()
 
   const [state, setState] = useState<VoiceStateSnapshot>(createFallbackVoiceState)
   const [phase, setPhase] = useState<VoiceSessionPhase>('idle')
-  const [errorCode, setErrorCode] = useState<SpeechFailureCode | 'mic-denied' | 'device-lost' | null>(null)
+  const [errorCode, setErrorCode] = useState<VoiceCaptureErrorCode | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [triggerSource, setTriggerSource] = useState<VoiceTriggerSource | null>(null)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
@@ -409,6 +414,17 @@ export function useVoiceCapture(options: UseVoiceCaptureOptions): VoiceCaptureHa
     }
     return null
   }, [rpc])
+
+  /** 「没有可转写内容」的短暂提示（未检测到人声 / 转写结果为空），2.5s 后自动恢复。 */
+  const showNoSpeechHint = useCallback(
+    (message: string) => {
+      setPhase('error')
+      setErrorCode('no-speech')
+      setErrorMessage(message)
+      scheduleErrorReset()
+    },
+    [scheduleErrorReset]
+  )
 
   const cancel = useCallback(
     (opts?: { silent?: boolean }) => {
@@ -497,6 +513,8 @@ export function useVoiceCapture(options: UseVoiceCaptureOptions): VoiceCaptureHa
             })
             .catch(() => undefined)
         }
+      } else {
+        showNoSpeechHint(l('未识别到文字', 'No speech recognized'))
       }
     } catch (err) {
       if (gen !== generationRef.current) return
@@ -526,7 +544,7 @@ export function useVoiceCapture(options: UseVoiceCaptureOptions): VoiceCaptureHa
       onErrorRef.current?.('invalid-audio', message)
       scheduleErrorReset()
     }
-  }, [rpc, source, autoDeliver, cancel, reportStateThrottled, scheduleErrorReset])
+  }, [rpc, source, autoDeliver, cancel, reportStateThrottled, scheduleErrorReset, showNoSpeechHint, l])
 
   const start = useCallback(
     async (overrideSource?: VoiceTriggerSource): Promise<boolean> => {
@@ -591,9 +609,12 @@ export function useVoiceCapture(options: UseVoiceCaptureOptions): VoiceCaptureHa
             if (gen !== generationRef.current) return
             if (reason === 'cancel-no-speech') {
               cancel({ silent: true })
-            } else {
-              void stop()
+              showNoSpeechHint(
+                l('未检测到人声，已取消录音', 'No speech detected; recording cancelled')
+              )
+              return
             }
+            void stop()
           },
           onDeviceFallback: () => {
             void rpc.invoke('voice.updateConfig', { preferredDeviceId: null }).catch(() => undefined)
@@ -661,7 +682,19 @@ export function useVoiceCapture(options: UseVoiceCaptureOptions): VoiceCaptureHa
         return false
       }
     },
-    [rpc, source, ownerWindowRole, ownerDisplayId, clearErrorTimer, reportStateThrottled, scheduleErrorReset, cancel, stop]
+    [
+      rpc,
+      source,
+      ownerWindowRole,
+      ownerDisplayId,
+      clearErrorTimer,
+      reportStateThrottled,
+      scheduleErrorReset,
+      cancel,
+      stop,
+      showNoSpeechHint,
+      l,
+    ]
   )
 
   const toggle = useCallback(

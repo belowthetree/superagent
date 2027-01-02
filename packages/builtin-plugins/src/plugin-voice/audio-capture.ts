@@ -21,11 +21,31 @@ export interface VadOptions {
   maxDurationMs?: number
 }
 
+/** 开口后判定「还在说话」的自适应门限：底噪 + 0.3 × (语音峰值 − 底噪)。 */
+export const VOICE_VAD_DYNAMIC_RATIO = 0.3
+/** 自适应门限相对底噪的上限倍数，避免单次大声/爆音把门限抬得过高而误切正常音量。 */
+export const VOICE_VAD_DYNAMIC_FLOOR_MULTIPLIER = 1.6
+/** 起音阶段允许的音节间短停顿（ms），避免辅音/停顿清零起音累计。 */
+export const VOICE_VAD_ONSET_GAP_MS = 200
+/** 起音阶段首帧或停顿后恢复帧的时长计入上限（ms），防止大帧间隔误判起音。 */
+export const VOICE_VAD_ONSET_FRAME_CAP_MS = 100
+/** 安静环境下自适应降低起音门限时的下限 RMS，防止底噪误触发。 */
+export const VOICE_VAD_ADAPTIVE_MIN_RMS = 0.008
+/** 计算底噪基线前至少经历的时长（ms）与帧数。 */
+export const VOICE_VAD_BASELINE_MIN_MS = 200
+export const VOICE_VAD_BASELINE_MIN_FRAMES = 3
+/** 电平统计窗口至少覆盖「静音等待 + 1.5s」，保证判定停录时窗口里仍有语音帧。 */
+export const VOICE_VAD_WINDOW_MIN_MS = 2_000
+export const VOICE_VAD_WINDOW_MARGIN_MS = 1_500
+
 /**
- * 纯逻辑语音活动检测状态机（带起音保护，零 DOM 依赖便于单测）。
- * - 连续语音 `< minSpeechOnsetMs`（默认 180ms）不进入已开口态，防止键盘/短噪声误切停录；
- * - 未开口前连续 `noSpeechTimeoutMs`（默认 10s）无声返回 `'cancel-no-speech'`；
- * - 开口后持续静音达 `silenceMs` 返回 `'stop-silence'`；
+ * 纯逻辑语音活动检测状态机（带起音保护与自适应门限，零 DOM 依赖便于单测）。
+ * - 起音：允许音节间短停顿（`<= VOICE_VAD_ONSET_GAP_MS`），累计语音达 `minSpeechOnsetMs`（默认 180ms）
+ *   才进入已开口态；安静环境下会根据低底噪基线自适应下调起音门限，并支持回溯识别开口即说的轻声语句；
+ * - 未开口前连续 `noSpeechTimeoutMs`（默认 10s）无声（且不处于起音过程中）返回 `'cancel-no-speech'`；
+ * - 开口后按**有界自适应门限**判定静音：电平低于
+ *   `max(基础门限, min(受限底噪 × 1.6, 受限底噪 + 0.3 × (语音峰值 − 受限底噪)))`
+ *   持续达 `silenceMs` 返回 `'stop-silence'`，同时兼容 AGC 高底噪与安静低增益麦克风，并避免长句或爆音误切；
  * - 达 `maxDurationMs` 硬截断返回 `'stop-max-duration'`。
  */
 export class VoiceActivityDetector {
@@ -35,11 +55,17 @@ export class VoiceActivityDetector {
   private readonly minSpeechOnsetMs: number
   private readonly noSpeechTimeoutMs: number
   private readonly maxDurationMs: number
+  private readonly windowMs: number
 
   private startedAtMs: number | null = null
-  private speechStartMs: number | null = null
+  private prevFrameMs: number | null = null
+  private prevFrameWasSpeech = false
+  private onsetSpeechMs = 0
+  private onsetLastSpeechMs: number | null = null
   private lastSpeechMs: number | null = null
   private hasSpoken = false
+  private baselineFloor: number | null = null
+  private readonly frames: Array<{ at: number; level: number }> = []
 
   constructor(options: VadOptions) {
     this.enabled = options.enabled
@@ -48,10 +74,91 @@ export class VoiceActivityDetector {
     this.minSpeechOnsetMs = options.minSpeechOnsetMs ?? VOICE_DEFAULT_MIN_SPEECH_ONSET_MS
     this.noSpeechTimeoutMs = options.noSpeechTimeoutMs ?? VOICE_DEFAULT_NO_SPEECH_TIMEOUT_MS
     this.maxDurationMs = options.maxDurationMs ?? VOICE_MAX_DURATION_SECONDS * 1000
+    this.windowMs = Math.max(VOICE_VAD_WINDOW_MIN_MS, this.silenceMs + VOICE_VAD_WINDOW_MARGIN_MS)
   }
 
   get spoken(): boolean {
     return this.hasSpoken
+  }
+
+  private pushWindow(level: number, nowMs: number): void {
+    this.frames.push({ at: nowMs, level })
+    const cutoff = nowMs - this.windowMs
+    while (this.frames.length > 1 && this.frames[0].at < cutoff) {
+      this.frames.shift()
+    }
+  }
+
+  /** 窗口内的底噪（10 分位）与语音峰值（次大值，忽略单帧爆音）。 */
+  private windowStats(): { floor: number; peak: number } {
+    const n = this.frames.length
+    if (n === 0) return { floor: 0, peak: 0 }
+    const levels = this.frames.map((f) => f.level).sort((a, b) => a - b)
+    return {
+      floor: levels[Math.min(n - 1, Math.floor(n * 0.1))],
+      peak: levels[n >= 2 ? n - 2 : n - 1],
+    }
+  }
+
+  private effectiveBaseThreshold(): number {
+    if (this.baselineFloor !== null && this.baselineFloor < this.speechThresholdRms * 0.25) {
+      return Math.min(
+        this.speechThresholdRms,
+        Math.max(
+          VOICE_VAD_ADAPTIVE_MIN_RMS,
+          this.baselineFloor * 4,
+          this.speechThresholdRms * 0.4
+        )
+      )
+    }
+    return this.speechThresholdRms
+  }
+
+  private tryRetroactiveOnset(threshold: number): boolean {
+    let prevAt: number | null = null
+    let prevWasSpeech = false
+    let accumMs = 0
+    let lastActiveAt: number | null = null
+    let detected = false
+    let lastSpeechAt: number | null = null
+
+    for (const f of this.frames) {
+      const rawDt = prevAt === null ? 0 : Math.max(0, f.at - prevAt)
+      if (f.level >= threshold) {
+        if (
+          lastActiveAt !== null &&
+          (prevWasSpeech || f.at - lastActiveAt <= VOICE_VAD_ONSET_GAP_MS)
+        ) {
+          accumMs += prevWasSpeech ? rawDt : Math.min(rawDt, VOICE_VAD_ONSET_FRAME_CAP_MS)
+        } else {
+          accumMs = Math.min(rawDt, VOICE_VAD_ONSET_FRAME_CAP_MS)
+        }
+        lastActiveAt = f.at
+        prevWasSpeech = true
+        if (accumMs >= this.minSpeechOnsetMs) {
+          detected = true
+          lastSpeechAt = f.at
+        }
+      } else {
+        prevWasSpeech = false
+        if (
+          !detected &&
+          lastActiveAt !== null &&
+          f.at - lastActiveAt > VOICE_VAD_ONSET_GAP_MS
+        ) {
+          accumMs = 0
+          lastActiveAt = null
+        }
+      }
+      prevAt = f.at
+    }
+
+    if (detected && lastSpeechAt !== null) {
+      this.hasSpoken = true
+      this.lastSpeechMs = lastSpeechAt
+      return true
+    }
+    return false
   }
 
   pushFrame(rms: number, nowMs: number): VadDecision {
@@ -66,25 +173,78 @@ export class VoiceActivityDetector {
     }
 
     const level = Number.isFinite(rms) ? Math.max(0, rms) : 0
-    if (level >= this.speechThresholdRms) {
-      if (this.speechStartMs === null) {
-        this.speechStartMs = nowMs
-      }
-      this.lastSpeechMs = nowMs
-      if (!this.hasSpoken && nowMs - this.speechStartMs >= this.minSpeechOnsetMs) {
-        this.hasSpoken = true
-      }
-      return 'continue'
-    }
+    this.pushWindow(level, nowMs)
 
     if (!this.hasSpoken) {
-      this.speechStartMs = null
-      if (nowMs - this.startedAtMs >= this.noSpeechTimeoutMs) {
-        return 'cancel-no-speech'
+      const prevBase = this.effectiveBaseThreshold()
+      if (
+        this.frames.length >= VOICE_VAD_BASELINE_MIN_FRAMES &&
+        nowMs - this.startedAtMs >= VOICE_VAD_BASELINE_MIN_MS
+      ) {
+        const { floor } = this.windowStats()
+        this.baselineFloor =
+          this.baselineFloor === null ? floor : Math.min(this.baselineFloor, floor)
       }
-      return 'continue'
+      const baseThreshold = this.effectiveBaseThreshold()
+      const retroactivelyDetected =
+        baseThreshold < prevBase && this.tryRetroactiveOnset(baseThreshold)
+
+      if (!retroactivelyDetected) {
+        const rawDt = this.prevFrameMs === null ? 0 : Math.max(0, nowMs - this.prevFrameMs)
+        if (level >= baseThreshold) {
+          if (
+            this.onsetLastSpeechMs !== null &&
+            (this.prevFrameWasSpeech || nowMs - this.onsetLastSpeechMs <= VOICE_VAD_ONSET_GAP_MS)
+          ) {
+            this.onsetSpeechMs += this.prevFrameWasSpeech
+              ? rawDt
+              : Math.min(rawDt, VOICE_VAD_ONSET_FRAME_CAP_MS)
+          } else {
+            this.onsetSpeechMs = Math.min(rawDt, VOICE_VAD_ONSET_FRAME_CAP_MS)
+          }
+          this.onsetLastSpeechMs = nowMs
+          this.lastSpeechMs = nowMs
+          this.prevFrameWasSpeech = true
+          if (this.onsetSpeechMs >= this.minSpeechOnsetMs) {
+            this.hasSpoken = true
+          }
+          this.prevFrameMs = nowMs
+          return 'continue'
+        }
+        this.prevFrameWasSpeech = false
+        if (
+          this.onsetLastSpeechMs !== null &&
+          nowMs - this.onsetLastSpeechMs > VOICE_VAD_ONSET_GAP_MS
+        ) {
+          this.onsetSpeechMs = 0
+          this.onsetLastSpeechMs = null
+        }
+        this.prevFrameMs = nowMs
+        if (
+          this.onsetLastSpeechMs === null &&
+          nowMs - this.startedAtMs >= this.noSpeechTimeoutMs
+        ) {
+          return 'cancel-no-speech'
+        }
+        return 'continue'
+      }
     }
 
+    // 已开口：有界自适应门限——兼顾 AGC 高底噪与安静麦克风，且不被爆音或长句抬高误切
+    this.prevFrameMs = nowMs
+    const { floor, peak } = this.windowStats()
+    const baseThreshold = this.effectiveBaseThreshold()
+    const noiseFloorCap = Math.max(this.baselineFloor ?? 0, this.speechThresholdRms * 1.2)
+    const cappedFloor = Math.min(floor, noiseFloorCap)
+    const dynamicThreshold = Math.min(
+      cappedFloor * VOICE_VAD_DYNAMIC_FLOOR_MULTIPLIER,
+      cappedFloor + VOICE_VAD_DYNAMIC_RATIO * Math.max(0, peak - cappedFloor)
+    )
+    const effective = Math.max(baseThreshold, dynamicThreshold)
+    if (level >= effective) {
+      this.lastSpeechMs = nowMs
+      return 'continue'
+    }
     if (this.lastSpeechMs !== null && nowMs - this.lastSpeechMs >= this.silenceMs) {
       return 'stop-silence'
     }
@@ -425,7 +585,7 @@ export async function createAudioCaptureSession(
         workletReady = true
         pipeline = 'worklet'
       } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') {
+        if (stopped || options.signal?.aborted) {
           throw err
         }
         workletNode = null
@@ -440,8 +600,18 @@ export async function createAudioCaptureSession(
       }
       pipeline = 'mediarecorder'
       analyser = audioCtx.createAnalyser()
-      analyser.fftSize = 1024
+      analyser.fftSize = 2048
       sourceNode.connect(analyser)
+      if (
+        typeof analyser.connect === 'function' &&
+        typeof audioCtx.createGain === 'function' &&
+        audioCtx.destination
+      ) {
+        silentGain = audioCtx.createGain()
+        silentGain.gain.value = 0
+        analyser.connect(silentGain)
+        silentGain.connect(audioCtx.destination)
+      }
       const timeDomain = new Float32Array(analyser.fftSize)
       levelTimer = window.setInterval(() => {
         if (!analyser || stopped) return
